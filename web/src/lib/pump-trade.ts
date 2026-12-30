@@ -8,10 +8,10 @@ import type { PumpCoin } from "./pump.ts";
 
 export const PUMP = new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
 export const PUMP_SWAP = new PublicKey("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
-const FEES = new PublicKey("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ");
+export const FEES = new PublicKey("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ");
 
 /** The address that a program keeps something at. */
-const at = (program: PublicKey, ...words: (string | PublicKey)[]) =>
+export const at = (program: PublicKey, ...words: (string | PublicKey)[]) =>
   PublicKey.findProgramAddressSync(words.map((word) => (typeof word === "string" ? Buffer.from(word) : word.toBytes())), program)[0];
 
 /** What holds for every coin: each program's settings, and its fees. */
@@ -21,17 +21,17 @@ export const SETTINGS = {
   pool: at(PUMP_SWAP, "global_config"),
   poolFees: at(FEES, "fee_config", PUMP_SWAP),
 };
-const CURVE_EVENTS = at(PUMP, "__event_authority");
-const POOL_EVENTS = at(PUMP_SWAP, "__event_authority");
+export const CURVE_EVENTS = at(PUMP, "__event_authority");
+export const POOL_EVENTS = at(PUMP_SWAP, "__event_authority");
 
 export const curveOf = (mint: PublicKey) => at(PUMP, "bonding-curve", mint);
 /** Who opens the pool of a coin whose curve is sold out. Anybody can open another one, but not with this name. */
 export const openerOf = (mint: PublicKey) => at(PUMP, "pool-authority", mint);
 export const poolOf = (mint: PublicKey, quote: PublicKey) => at(PUMP_SWAP, "pool", "\0\0", openerOf(mint), mint, quote);
 
-const read = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false });
-const write = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: true });
-const pay = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: true, isWritable: true });
+export const read = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false });
+export const write = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: true });
+export const pay = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: true, isWritable: true });
 
 /** The eight bytes an instruction is known by, two amounts of 64 bits with the low byte first, and answers to yes-or-no questions. */
 function data(tag: string, first: bigint, second: bigint, ...flags: number[]): Buffer {
@@ -272,6 +272,90 @@ export function pumpCore(user: PublicKey, { coin, buys, amount, out, least }: Pu
     // Pump.fun's wallets have accounts for SOL. For another token this can be the first swap that pays them something.
     ...(sol ? [] : [makeAccount(user, new PublicKey(coin.sliceTo), quote)]),
     ...(coin.pool ? inPool(swap) : [onCurve(swap)]),
+  ];
+}
+
+/** One step of a way through several coins: a coin, what it is paired with, and the curve or pool in between. */
+export interface Hop {
+  base: MintOf;
+  quote: MintOf;
+  at: "curve" | "pool";
+}
+
+const tokenOf = ({ mint, newer }: { mint: string; newer: boolean }): MintOf => ({ mint: new PublicKey(mint), program: newer ? TOKEN_2022 : TOKEN });
+/** The steps between a coin and the money at the end of its way, the coin first. */
+export const hopsOf = (way: readonly PumpCoin[]): Hop[] => way.map((coin) => ({ base: tokenOf(coin), quote: tokenOf(coin.quote), at: coin.pool ? "pool" : "curve" }));
+
+export interface WayOrder {
+  /** The coin first, and the one that is paired with the money last. */
+  hops: readonly Hop[];
+  buys: boolean;
+  amount: bigint;
+  /** What has to arrive at the end of the way. */
+  least: bigint;
+  /** The wallet of pump.fun that gets a part of its fee. */
+  sliceTo: PublicKey;
+  /** The user's account for the money, if it is another than the usual one. */
+  purse?: PublicKey;
+}
+
+/** Swaps through several coins at once: from the money up to the coin, or from the coin down to the money. The least that has
+ *  to arrive holds for the end of the way, not for each step. Both token accounts of the user have to be there. */
+export function multiHop(user: PublicKey, { hops, buys, amount, least, sliceTo, purse }: WayOrder): TransactionInstruction {
+  const way = buys ? hops.toReversed() : hops;
+  const [coin, money] = [hops[0].base, hops[hops.length - 1].quote];
+  const [mine, spent] = [accountOf(user, coin), purse ?? accountOf(user, money)];
+  return new TransactionInstruction({
+    programId: PUMP_SWAP,
+    keys: [
+      pay(user),
+      write(buys ? spent : mine),
+      write(buys ? mine : spent),
+      read(SETTINGS.pool),
+      read(SETTINGS.poolFees),
+      write(at(PUMP_SWAP, "user_volume_accumulator", user)),
+      write(accountOf(sliceTo, money)),
+      read(TOKEN),
+      read(TOKEN_2022),
+      read(SystemProgram.programId),
+      read(POOL_EVENTS),
+      read(PUMP_SWAP),
+      read(PUMP),
+      read(SETTINGS.curve),
+      read(SETTINGS.curveFees),
+      read(CURVE_EVENTS),
+      ...way.flatMap((hop): AccountMeta[] => {
+        const venue = hop.at === "curve" ? curveOf(hop.base.mint) : poolOf(hop.base.mint, hop.quote.mint);
+        return [read(hop.base.mint), read(hop.quote.mint), write(venue), write(accountOf(venue, hop.base)), write(accountOf(venue, hop.quote))];
+      }),
+    ],
+    data: data("2b644913e9f66f94", amount, least),
+  });
+}
+
+/** Whether SOL has to lie in a token account for such a way. A curve takes it out of the wallet itself, a pool does not. */
+export const wrapsSol = (way: readonly PumpCoin[]) => way[way.length - 1].pool !== null;
+
+/** What a swap through several coins needs, without the SOL's token account: that one has to be there in any case. */
+export function wayCore(user: PublicKey, way: readonly PumpCoin[], order: Pick<WayOrder, "buys" | "amount" | "least">): TransactionInstruction[] {
+  const last = way[way.length - 1];
+  const [coin, money, sliceTo] = [tokenOf(way[0]), tokenOf(last.quote), new PublicKey(last.sliceTo)];
+  const sol = money.mint.equals(WSOL);
+  return [
+    ...(order.buys ? [makeAccount(user, user, coin)] : sol ? [] : [makeAccount(user, user, money)]),
+    // Pump.fun's wallets have accounts for SOL. For another token this can be the first swap that pays them something.
+    ...(sol ? [] : [makeAccount(user, sliceTo, money)]),
+    multiHop(user, { ...order, hops: hopsOf(way), sliceTo }),
+  ];
+}
+
+/** Everything that swaps through several coins, from the token accounts that it needs to the SOL that comes back. */
+export function waySwap(user: PublicKey, way: readonly PumpCoin[], order: Pick<WayOrder, "buys" | "amount" | "least">): TransactionInstruction[] {
+  const sol = way[way.length - 1].quote.mint === WSOL.toBase58();
+  return [
+    ...(!sol ? [] : order.buys && wrapsSol(way) ? wrap(user, order.amount) : [makeAccount(user, user, SOL)]),
+    ...wayCore(user, way, order),
+    ...(sol ? [unwrap(user)] : []),
   ];
 }
 

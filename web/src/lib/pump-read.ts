@@ -68,6 +68,20 @@ export async function readCoin(mint: PublicKey, get: Get): Promise<PumpCoin | nu
   return coinOf(mint, pair, seen);
 }
 
+/** So many coins may stand on each other, the one that is asked for among them. Pump.fun itself stops earlier. */
+const RUNGS = 6;
+
+/** One coin of pump.fun, and if it is paired with another one, all those below it as well. */
+export async function readLadder(mint: PublicKey, get: Get): Promise<PumpCoin | null> {
+  const coin = await readCoin(mint, get);
+  const under: PumpCoin[] = [];
+  for (let last = coin; last && under.length < RUNGS - 1 && last.quote.mint !== USDC && !SOLS.includes(last.quote.mint); ) {
+    last = await readCoin(new PublicKey(last.quote.mint), get);
+    if (last) under.push(last);
+  }
+  return coin && under.length ? { ...coin, under } : coin;
+}
+
 /** What a coin trades against, and which programs its tokens belong to. Null if it is none of pump.fun. */
 async function pairOf(mint: PublicKey, seen: Seen, get: Get): Promise<Pair | null> {
   const [coin, curve, pool] = [mint, curveOf(mint), poolOf(mint, WSOL)].map(seen);
@@ -106,6 +120,35 @@ async function look(mint: PublicKey, pairs: Pair[], get: Get): Promise<Seen> {
   return (key) => seen.get(key.toBase58());
 }
 
+/** Any of pump.fun's wallets will do for SOL, and if everybody took the same one, all would wait for it. For another token the
+ *  first one is the most likely to have an account already. */
+const oneOf = (list: PublicKey[], sol: boolean) => (sol ? any(list) : list[0]).toBase58();
+
+/** A coin that is not there yet, as pump.fun would make it with this pair: `start` is what its curve counts as paid already,
+ *  and `fee` what its creator gets, 0 for the usual rate. Null if the pair is no token. */
+export async function newCoin(pair: PublicKey, { start, fee, counts, sells, all }: Record<"start" | "counts" | "sells" | "all", bigint> & { fee: number }, get: Get): Promise<PumpCoin | null> {
+  const still = [pair, SETTINGS.curve, SETTINGS.curveFees];
+  const [money, global, fees, clock] = await get([...still, SYSVAR_CLOCK_PUBKEY], still);
+  if (money === null || (money && ![TOKEN, TOKEN_2022].some((program) => program.toBase58() === money.owner))) return null;
+  if (!money || !global || !fees || !clock) throw unread();
+  const [settings, sol] = [book(global), pair.equals(WSOL)];
+  const charge = charged(book(fees), pair.toBase58(), (start * all) / counts);
+  return {
+    mint: "",
+    decimals: 6,
+    newer: true,
+    quote: { mint: pair.toBase58(), decimals: money.data[44], newer: money.owner === TOKEN_2022.toBase58(), tax: taxOf(money, book(clock).u64(16)) },
+    at: "curve",
+    curve: { coins: String(counts), quote: String(start), left: String(sells), raised: "0", holds: String(all), toll: String(sol ? settings.u64(146) : 0n) },
+    pool: null,
+    rates: fee ? { ...charge, creator: fee } : charge,
+    slice: Number(settings.u64(997)),
+    sliceTo: oneOf(settings.keys(741, 8), sol),
+    cashback: null,
+    mayhem: false,
+  };
+}
+
 /** The coin that these accounts make. */
 function coinOf(mint: PublicKey, pair: Pair, seen: Seen): PumpCoin {
   const at = placesOf(mint, pair);
@@ -138,13 +181,9 @@ function coinOf(mint: PublicKey, pair: Pair, seen: Seen): PumpCoin {
   if (creator.equals(PublicKey.default)) charge.creator = 0;
 
   const sol = pair.quote.mint.equals(WSOL);
-  const slices = settings.keys(inPool ? 643 : 741, 8);
   const houses = inPool
     ? mayhem ? settings.keys(385, 1).concat(settings.keys(418, 7)) : settings.keys(57, 8)
     : mayhem ? settings.keys(483, 1).concat(settings.keys(516, 7)) : settings.keys(41, 1).concat(settings.keys(162, 7));
-  // Any of them will do for SOL, and if everybody took the same one, all would wait for it. For another token the
-  // first one is the most likely to have an account already.
-  const one = (list: PublicKey[]) => (sol ? any(list) : list[0]).toBase58();
   return {
     mint: mint.toBase58(),
     decimals: coin.data[44],
@@ -155,8 +194,8 @@ function coinOf(mint: PublicKey, pair: Pair, seen: Seen): PumpCoin {
     pool: inPool && { coins: String(coins), quote: String(quote), extra: String(extra), owed: String(inPool.u64(271) + inPool.u64(279)), small: inPool.size < 300 },
     rates: charge,
     slice: Number(settings.u64(inPool ? 899 : 997)),
-    sliceTo: one(slices),
-    cashback: cashback ? { creator: creator.toBase58(), houseTo: one(houses) } : null,
+    sliceTo: oneOf(settings.keys(inPool ? 643 : 741, 8), sol),
+    cashback: cashback ? { creator: creator.toBase58(), houseTo: oneOf(houses, sol) } : null,
     mayhem,
   };
 }

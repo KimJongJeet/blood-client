@@ -61,6 +61,8 @@ export interface PumpCoin {
   cashback: { creator: string; houseTo: string } | null;
   /** An agent of pump.fun trades along. Such a curve stops when it is sold out and does not sell from the pool behind it. */
   mayhem: boolean;
+  /** For a coin that is paired with another coin of pump.fun: that one, then what that one is paired with, and so on. */
+  under?: PumpCoin[];
 }
 
 export interface Fill {
