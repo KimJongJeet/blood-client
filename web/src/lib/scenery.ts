@@ -103,3 +103,17 @@ export function castle(still: Field, left: number, foot: number, size = 1): [x: 
   tower(38, 12, 11, 0, [[4, 4], [8, 4]]);
   return panes;
 }
+
+const WINGS = [["#...#", "#####", "..#.."], ["..#..", "#####", "#...#"]];
+const FLOCK: [behind: number, beside: number][] = [[0, 0], [11, -7], [13, 5], [22, -3], [27, 7]];
+
+/** A few bats that fly by every 21 seconds, for `paint`: from the right to the left through a place `wide` pixels to both sides
+ *  of `x`, and only where they are `seen`. Black, so they need a moon behind them. */
+export function bats(field: Field, seconds: number, x: number, y: number, wide: number, seen?: (x: number, y: number) => boolean) {
+  const along = ((seconds + 4) % 21) / 9;
+  if (along > 1) return;
+  for (const [i, [behind, beside]] of FLOCK.entries()) {
+    const [x0, y0] = [Math.round(x + wide * (1.2 - 2.6 * along) + behind), Math.round(y + 16 * along + beside + Math.sin(seconds * 1.3 + i * 1.7) * 2)];
+    for (const [row, line] of WINGS[Math.floor(seconds * 7 + i * 0.6) % 2].entries()) for (let k = 0; k < line.length; k++) if (line[k] === "#" && (!seen || seen(x0 + k, y0 + row))) field.dot(x0 + k, y0 + row, 0);
+  }
+}

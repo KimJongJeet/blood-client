@@ -1,16 +1,15 @@
 import type { Metadata } from "next";
-import { TraceDebuggerClient } from "@/components/trace/TraceDebuggerClient";
+import { TraceClient } from "@/components/trace/TraceClient";
 
 export const metadata: Metadata = {
-  title: "sBPF Time-Travel Debugger · Blood Client",
-  description:
-    "Zero-login Solana sBPF v0-v3 step-through debugger with physical shred arrival telemetry, deterministic CU flamegraph, CPI call tree, local ELF .symtab overlay, and byte-level account diffs.",
+  title: "Trace · Blood Client",
+  description: "Paste a Solana transaction and watch it run again, one program after the other.",
 };
 
-export default function TraceIndexPage() {
+export default function TracePage() {
   return (
-    <main className="mx-auto w-full max-w-[1440px] px-3.5 py-5 sm:px-5 sm:py-6">
-      <TraceDebuggerClient />
+    <main className="wrap pt-6 sm:pt-7">
+      <TraceClient />
     </main>
   );
 }

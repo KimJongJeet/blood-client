@@ -3,7 +3,7 @@
 
 import type { Place, Show } from "./panorama";
 import { drawn, type Field, mix, noise, wavy } from "./pixels";
-import { hills, moon } from "./scenery";
+import { bats, hills, moon } from "./scenery";
 
 export type Turn = "idle" | "works" | "done" | "refused";
 
@@ -99,7 +99,7 @@ export class Laboratory implements Show {
     moon(still, middle + Math.round(half * 0.08), spring - Math.round(r * 0.9), r);
     hills(still, bench - 18, 26, 31, 3, 6);
     hills(still, bench - 2, 20, 57, 1, 4);
-    this.flock = { x: middle, y: spring - r, wide: half };
+    this.flock = { x: middle, y: spring - r - 4, wide: half };
     this.wall(still, middle, half, spring);
     this.table(still);
 
@@ -143,7 +143,7 @@ export class Laboratory implements Show {
   paint(field: Field, seconds: number) {
     const step = Math.min(Math.max(seconds - this.clock, 0), 1);
     this.clock = seconds;
-    this.bats(field, seconds);
+    bats(field, seconds, this.flock.x, this.flock.y, this.flock.wide, (x, y) => this.out(x, y) < -1);
     this.flow(step);
 
     flame(field, this.lamp.x, this.lamp.y, this.turns[1] === "works" && this.wet[1] === 1 ? 13 : 6, seconds, 3);
@@ -249,18 +249,6 @@ export class Laboratory implements Show {
     for (const [n, dx] of [-0.6, 0.1, 0.8].entries()) field.rect(Math.round(lx + dx * lies), this.bench + 2, 2, Math.round(lies * (0.4 + 0.5 * noise(n + 40))), 0);
   }
 
-  private bats(field: Field, seconds: number) {
-    const along = ((seconds + 4) % 21) / 9;
-    if (along > 1) return;
-    const { x, y, wide } = this.flock;
-    for (const [i, [behind, beside]] of FLOCK.entries()) {
-      const bx = Math.round(x + wide * (1.2 - 2.6 * along) + behind);
-      const by = Math.round(y - 4 + 16 * along + beside + Math.sin(seconds * 1.3 + i * 1.7) * 2);
-      const wings = BAT[Math.floor(seconds * 7 + i * 0.6) % 2];
-      for (const [row, line] of wings.entries()) for (let k = 0; k < line.length; k++) if (line[k] === "#" && this.out(bx + k, by + row) < -1) field.dot(bx + k, by + row, 0);
-    }
-  }
-
   // What stands still.
 
   /** Stone around the window. Its frame is laid of wedges, and the moon lights the inner edge. */
@@ -314,8 +302,6 @@ const CRACKS: [x: number, y: number][][] = [
   [[0.12, 0.14], [0, -0.42], [-0.32, -0.66]],
   [[0.3, 0.38], [-0.08, 0.6], [-0.2, 0.9]],
 ];
-const BAT = [["#...#", "#####", "..#.."], ["..#..", "#####", "#...#"]];
-const FLOCK: [x: number, y: number][] = [[0, 0], [11, -7], [13, 5], [22, -3], [27, 7]];
 
 /** Old books under the first vessel. */
 function pile(still: Field, x: number, foot: number, high: number) {

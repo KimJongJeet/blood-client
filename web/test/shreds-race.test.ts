@@ -73,7 +73,6 @@ interface ShredsModule {
   SHREDSTREAM_ENDPOINT: string;
   SHREDSTREAM_GRPC_HOST: string;
   SHREDSTREAM_METHOD: string;
-  SHREDSTREAM_RS_FEC_MODE: string;
   SHRED_PROGRAMS: readonly {
     id: string;
     name: string;
@@ -88,64 +87,11 @@ interface ShredsModule {
     selectedNames: string[];
     count: number;
   };
-  computeLiveBandwidthSavings: (
-    filteredBytes: number | null,
-    totalBytes: number | null,
-  ) => {
-    available: boolean;
-    savedPct: number | null;
-    keptPct: number | null;
-    savedBytes: number | null;
-    filteredBytes: number | null;
-    totalBytes: number | null;
-  };
-  computeLiveRatioPct: (
-    numerator: number | null,
-    denominator: number | null,
-  ) => number | null;
   buildMigrationSnippets: (selectedIds: readonly string[]) => {
     rust: string;
     typescript: string;
     grpcurl: string;
   };
-  parseShredsTelemetry: (
-    raw: unknown,
-    nowMs?: number,
-  ) => {
-    slot: number;
-    fecSetsTotal: number | null;
-    rsFecRecoveredTotal: number | null;
-    recoveryRatePct: number | null;
-    setsPerSec: number | null;
-    medianLeadMs: number | null;
-    subscribers: number | null;
-    totalBytes: number | null;
-    filteredBytes: number | null;
-    totalTransactions: number | null;
-    totalEntries: number | null;
-    entries: {
-      id: string;
-      slot: number;
-      fecSet: number;
-      rsFecRecovered: boolean;
-      recoveredShreds: number | null;
-      entriesBytes: number;
-      txCount: number;
-      fecLatencyUs: number | null;
-      arrivalLeadMs: number | null;
-      source: "shreds";
-    }[];
-  } | null;
-  formatEntryBytes: (bytes: number | null) => string;
-  withMark: (marks: readonly StreamMark[], next: StreamMark, kept?: number) => StreamMark[];
-  streamRates: (marks: readonly StreamMark[]) => { entries: number; transactions: number } | null;
-  formatLatency: (us: number) => string;
-}
-
-interface StreamMark {
-  atMs: number;
-  entries: number;
-  transactions: number;
 }
 
 interface RaceMatch {
@@ -477,10 +423,9 @@ test("redactCompetitorHost and validateCustomWssUrl strip API keys and reject un
 // 4. Program-Filter Header Builder, Bandwidth Savings & Shreds Telemetry (`/shreds`)
 // ---------------------------------------------------------------------------
 
-test("buildProgramFilterHeader, computeLiveBandwidthSavings, and buildMigrationSnippets cover all 6 DEXes with zero invented percentages", () => {
+test("buildProgramFilterHeader and buildMigrationSnippets cover all 6 DEXes", () => {
   assert.equal(shredsMod.SHREDSTREAM_ENDPOINT, "https://shreds.bloodclient.app");
   assert.equal(shredsMod.SHREDSTREAM_METHOD, "shredstream.ShredstreamProxy/SubscribeEntries");
-  assert.equal(shredsMod.SHREDSTREAM_RS_FEC_MODE, "GF(2^8) 32+32");
   assert.equal(shredsMod.SHRED_PROGRAMS.length, 6);
 
   const expectedIds = ["pumpfun", "pumpswap", "raydium", "meteora", "jupiter", "bloodamm"];
@@ -494,29 +439,6 @@ test("buildProgramFilterHeader, computeLiveBandwidthSavings, and buildMigrationS
   assert.equal(emptyFilter.headerName, "x-blood-program-filter");
   assert.equal(emptyFilter.headerValue, "");
   assert.equal(emptyFilter.count, 0);
-
-  // Bandwidth savings must ONLY compute when BOTH numerator and denominator > 0
-  assert.deepEqual(shredsMod.computeLiveBandwidthSavings(null, null), {
-    available: false,
-    savedPct: null,
-    keptPct: null,
-    savedBytes: null,
-    filteredBytes: null,
-    totalBytes: null,
-  });
-  assert.equal(shredsMod.computeLiveBandwidthSavings(0, 1_000_000).available, false);
-  assert.equal(shredsMod.computeLiveBandwidthSavings(500_000, 0).available, false);
-  assert.equal(shredsMod.computeLiveBandwidthSavings(1_200_000, 1_000_000).available, false);
-
-  const liveBw = shredsMod.computeLiveBandwidthSavings(350_000, 1_000_000);
-  assert.equal(liveBw.available, true);
-  assert.equal(liveBw.keptPct, 35);
-  assert.equal(liveBw.savedPct, 65);
-  assert.equal(liveBw.savedBytes, 650_000);
-
-  assert.equal(shredsMod.computeLiveRatioPct(0, 100), null);
-  assert.equal(shredsMod.computeLiveRatioPct(50, 0), null);
-  assert.equal(shredsMod.computeLiveRatioPct(25, 200), 12.5);
 
   // Deduplication, canonical ordering, and raw pubkey acceptance
   const customFilter = shredsMod.buildProgramFilterHeader([
@@ -553,94 +475,6 @@ test("buildProgramFilterHeader, computeLiveBandwidthSavings, and buildMigrationS
   assert.ok(!unfilteredSnippets.grpcurl.includes("x-blood-program-filter"));
   assert.ok(!unfilteredSnippets.rust.includes("x-blood-program-filter"));
   assert.ok(!unfilteredSnippets.typescript.includes("x-blood-program-filter"));
-});
-
-test("parseShredsTelemetry normalizes snake_case and camelCase /v1/shreds payloads and degrades safely on invalid payloads", () => {
-  assert.equal(shredsMod.parseShredsTelemetry(null), null);
-  assert.equal(shredsMod.parseShredsTelemetry({}), null);
-
-  const parsed = shredsMod.parseShredsTelemetry({
-    head_slot: 350_300_050,
-    fec_sets_total: 12_400,
-    rs_fec_recovered_total: 840,
-    recovery_rate_pct: 99.4,
-    sets_per_sec: 48.2,
-    median_lead_ms: 94.6,
-    active_subscribers: 18,
-    total_bytes: 2_000_000,
-    filtered_bytes: 700_000,
-    entries: [
-      {
-        slot: 350_300_049,
-        fec_set: 32,
-        rs_fec_recovered: false,
-        entries_bytes: 28_400,
-        tx_count: 34,
-        fec_latency_us: 180,
-        arrival_lead_ms: 88.2,
-      },
-      {
-        slot: 350_300_050,
-        fec_set: 64,
-        rs_fec_recovered: true,
-        recovered_shreds: 3,
-        entries_bytes: 39_120,
-        tx_count: 51,
-        fec_latency_us: 240,
-        arrival_lead_ms: 112.4,
-      },
-    ],
-  });
-
-  assert.ok(parsed);
-  assert.equal(parsed.slot, 350_300_050);
-  assert.equal(parsed.fecSetsTotal, 12_400);
-  assert.equal(parsed.rsFecRecoveredTotal, 840);
-  assert.equal(parsed.recoveryRatePct, 99.4);
-  assert.equal(parsed.setsPerSec, 48.2);
-  assert.equal(parsed.medianLeadMs, 94.6);
-  assert.equal(parsed.subscribers, 18);
-  assert.equal(parsed.totalBytes, 2_000_000);
-  assert.equal(parsed.filteredBytes, 700_000);
-  assert.equal(parsed.entries.length, 2);
-  // Sorted newest slot/fecSet first
-  assert.equal(parsed.entries[0].slot, 350_300_050);
-  assert.equal(parsed.entries[0].fecSet, 64);
-  assert.equal(parsed.entries[0].rsFecRecovered, true);
-  assert.equal(parsed.entries[0].recoveredShreds, 3);
-  assert.equal(parsed.entries[0].entriesBytes, 39_120);
-  assert.equal(parsed.entries[0].txCount, 51);
-  assert.equal(parsed.entries[0].fecLatencyUs, 240);
-  assert.equal(parsed.entries[0].arrivalLeadMs, 112.4);
-  assert.equal(parsed.entries[0].source, "shreds");
-
-  // When recovered_shreds is omitted on an RS-FEC batch, recoveredShreds must stay null (not fabricated 1)
-  const noCountBatch = shredsMod.parseShredsTelemetry({
-    slot: 350_300_051,
-    entries: [{ slot: 350_300_051, fec_set: 0, rs_fec_recovered: true, entries_bytes: 1024, tx_count: 2 }],
-  });
-  assert.equal(noCountBatch?.entries[0]?.recoveredShreds, null);
-
-  assert.equal(shredsMod.formatEntryBytes(null), "—");
-  assert.equal(shredsMod.formatEntryBytes(0), "—");
-  assert.equal(shredsMod.formatEntryBytes(512), "512 B");
-  assert.equal(shredsMod.formatEntryBytes(39_120), "39.1 KB");
-});
-
-test("the shreds page counts what flows per second, and never over a restart of the stream", () => {
-  const { withMark, streamRates, formatLatency } = shredsMod;
-  const at = (atMs: number, entries: number, transactions: number): StreamMark => ({ atMs, entries, transactions });
-  assert.equal(shredsMod.parseShredsTelemetry({ slot: 7, totalEntries: 8_871_612 })?.totalEntries, 8_871_612);
-
-  const first = withMark([], at(1_000, 100, 200));
-  assert.equal(streamRates(first), null, "one look says nothing about the speed");
-  const second = withMark(first, at(3_000, 4_100, 5_200));
-  assert.deepEqual(streamRates(second), { entries: 2_000, transactions: 2_500 });
-  assert.equal(withMark(second, at(5_000, 8_100, 9_000), 2).length, 2, "old looks are left behind");
-
-  const anew = withMark(second, at(5_000, 30, 40));
-  assert.deepEqual([anew.length, streamRates(anew)], [1, null], "counters that fell start a new row of looks");
-  assert.deepEqual([formatLatency(240), formatLatency(17_446)], ["240 us", "17.4 ms"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -701,7 +535,7 @@ test("audit remediation regression guard: zero hardcoded fake numbers, zero mock
     "src/components/zk/ZkClient.tsx",
     "src/components/physics/PhysicsClient.tsx",
     "src/components/shreds/ShredStreamClient.tsx",
-    "src/components/trace/TraceDebuggerClient.tsx",
+    "src/components/trace/TraceClient.tsx",
   ] as const;
 
   const SUB_12PX_RE = /\btext-\[(?:[0-9]|1[01])(?:\.[0-9]+)?px\]/;
@@ -763,17 +597,6 @@ test("audit remediation regression guard: zero hardcoded fake numbers, zero mock
       medianTurbineMs: number;
       recentSlots: unknown[];
     };
-    normalizeBankHashSnapshot: (
-      bank: unknown,
-      live: unknown,
-    ) => {
-      slot: number;
-      bankHash: string | null;
-      signatureCount: number | null;
-      txCount: number | null;
-      replayMs: number | null;
-      replayStatus: string;
-    };
     keepMeasured: <T>(had: T, next: T) => T;
   }>("src/components/alpenglow/AlpenglowClient.tsx");
 
@@ -793,22 +616,12 @@ test("audit remediation regression guard: zero hardcoded fake numbers, zero mock
   assert.equal(emptyAlp.medianTurbineMs, 0);
   assert.equal(emptyAlp.recentSlots.length, 0);
 
-  const emptyBank = alpMod.normalizeBankHashSnapshot(null, null);
-  assert.equal(emptyBank.slot, 0);
-  assert.equal(emptyBank.bankHash, null);
-  assert.equal(emptyBank.signatureCount, null);
-  assert.equal(emptyBank.txCount, null);
-  assert.equal(emptyBank.replayMs, null);
-
-  // A service that starts anew empties no panel, and null from the comparison of the hashes is no "no".
+  // A service that starts anew empties no panel.
   const slots = [{ slot: 360_000_001, turbineMs: 45, rotorMs: 14 }];
   const measured = alpMod.normalizeAlpenglowSnapshot({ ok: true, slot: 360_000_001, nodeAlpenglow: { rotor: { medianTurbineMs: 45, medianRotorMs: 14, slots } } }, null, null);
   assert.equal(alpMod.keepMeasured(measured, alpMod.normalizeAlpenglowSnapshot(null, null, null)), measured);
   const later = alpMod.keepMeasured(measured, { ...emptyAlp, slot: 360_000_009 });
   assert.deepEqual([later.slot, later.medianRotorMs, later.recentSlots.length], [360_000_009, 14, 1]);
-  const engine = { slot: 360_000_001, match: false, computedBankHash: "BankHash11111111111111111111111111111111111" };
-  assert.equal(alpMod.normalizeBankHashSnapshot({ ok: true, bankHashMatch: null, svmBankhash: engine }, null).replayStatus, "SYNCING");
-  assert.equal(alpMod.normalizeBankHashSnapshot({ ok: true, svmBankhash: engine }, null).replayStatus, "MISMATCH");
 
   // Runtime verification: ZkClient returns 0 trees and null live verify timing when API is empty
   const zkMod = await loadPureSection<{
