@@ -8,7 +8,7 @@ use axum::response::Response;
 use axum::Router;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +51,10 @@ pub(super) struct Archive {
     pub requests: AtomicU64,
     /// `/snapshot.tar.*` points here instead of to the name of the archive.
     pub points_to: Mutex<Option<String>>,
+    /// `/incremental-snapshot.tar.bz2` points to this name.
+    newest_layer: Mutex<Option<String>>,
+    /// More files. With them all goes well, and nothing is written down.
+    others: Mutex<HashMap<String, Bytes>>,
 }
 
 impl Archive {
@@ -66,7 +70,19 @@ impl Archive {
             sent: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             points_to: Mutex::default(),
+            newest_layer: Mutex::default(),
+            others: Mutex::default(),
         })
+    }
+
+    pub fn has_file(&self, name: &str, bytes: &[u8]) {
+        let bytes = Bytes::copy_from_slice(bytes);
+        self.others.lock().unwrap().insert(name.to_string(), bytes);
+    }
+
+    pub fn has_layer(&self, name: &str, bytes: &[u8]) {
+        self.has_file(name, bytes);
+        *self.newest_layer.lock().unwrap() = Some(name.to_string());
     }
 
     pub fn trouble(&self, troubles: impl IntoIterator<Item = Trouble>) {
@@ -139,13 +155,18 @@ async fn answer(
 ) -> Response {
     archive.requests.fetch_add(1, Ordering::Relaxed);
     let name = archive.name.lock().unwrap().clone();
-    if uri.path() == "/snapshot.tar.zst" || uri.path() == "/snapshot.tar.bz2" {
-        let to = archive
-            .points_to
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| format!("/{name}"));
+    let points_to = match uri.path() {
+        "/snapshot.tar.zst" | "/snapshot.tar.bz2" => {
+            let to = archive.points_to.lock().unwrap().clone();
+            Some(to.unwrap_or_else(|| format!("/{name}")))
+        }
+        "/incremental-snapshot.tar.bz2" => {
+            let to = archive.newest_layer.lock().unwrap().clone();
+            to.map(|name| format!("/{name}"))
+        }
+        _ => None,
+    };
+    if let Some(to) = points_to {
         let mut answer = plain(StatusCode::FOUND);
         answer
             .headers_mut()
@@ -153,7 +174,15 @@ async fn answer(
         return answer;
     }
     if uri.path() != format!("/{name}") {
-        return plain(StatusCode::NOT_FOUND);
+        let other = archive.others.lock().unwrap().get(&uri.path()[1..]).cloned();
+        let Some(bytes) = other else {
+            return plain(StatusCode::NOT_FOUND);
+        };
+        let length = bytes.len().into();
+        let is_head = method == Method::HEAD;
+        let mut answer = Response::new(if is_head { Body::empty() } else { Body::from(bytes) });
+        answer.headers_mut().insert(header::CONTENT_LENGTH, length);
+        return answer;
     }
 
     let bytes = Arc::clone(&archive.bytes.lock().unwrap());

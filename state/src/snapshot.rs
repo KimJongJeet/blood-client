@@ -299,6 +299,16 @@ impl Footing {
         self.full == 0 || !self.carries
     }
 
+    /// The slot of the full snapshot that the layers do not follow any more, 0 if there is none. To load it again, or
+    /// an older one, would end the same way.
+    fn left_behind(&self) -> u64 {
+        if self.carries {
+            0
+        } else {
+            self.full
+        }
+    }
+
     /// Why the full snapshot does not count yet.
     fn missing(&self) -> Option<String> {
         let Self {
@@ -488,7 +498,7 @@ impl Bootstrap {
                 if self.db.is_snapshot_ready() && footing.needs_full() {
                     self.db.clear_snapshot_ready()?;
                 }
-                match self.load_one(footing.base, failures == 0).await {
+                match self.load_one(footing, failures == 0).await {
                     Ok(slot) => {
                         info!(snapshot_slot = slot, "full snapshot loaded");
                         wanted = false;
@@ -582,9 +592,10 @@ impl Bootstrap {
         }
     }
 
-    /// Brings in one full snapshot and returns its slot. What is on the own disk goes first. `base` is the base of the
-    /// newest layer: it could not follow an archive below that.
-    async fn load_one(self: &Arc<Self>, base: u64, first_try: bool) -> Result<u64> {
+    /// Brings in one full snapshot and returns its slot. What is on the own disk goes first, even if the newest layers
+    /// begin above it: the state goes back to the slot of the archive, and `heal.rs` puts the layers on top from there.
+    async fn load_one(self: &Arc<Self>, footing: Footing, first_try: bool) -> Result<u64> {
+        let above = footing.left_behind();
         {
             let mut p = self.progress.write().await;
             p.status = "discovering".to_string();
@@ -595,19 +606,16 @@ impl Bootstrap {
             p.owner_tokens_loaded = 0;
         }
         let mut failed = Vec::new();
-        if let Some(slot) = fastload::finished_slot(&self.db) {
-            // It takes minutes and no download. As long as there is nothing else, an older one is good as well.
-            if slot >= base || self.db.full_slot() == 0 {
-                match self.take_over(slot).await {
-                    Ok(()) => return Ok(slot),
-                    Err(e) => failed.push(e.context(format!(
-                        "the finished load of slot {slot} was not taken over"
-                    ))),
-                }
+        if let Some(slot) = fastload::finished_slot(&self.db).filter(|slot| *slot > above) {
+            match self.take_over(slot).await {
+                Ok(()) => return Ok(slot),
+                Err(e) => failed.push(
+                    e.context(format!("the finished load of slot {slot} was not taken over")),
+                ),
             }
         }
         if let Some(path) = &self.files.given {
-            match self.load_given(path, base, first_try).await {
+            match self.load_given(path, above, first_try).await {
                 Ok(slot) => return Ok(slot),
                 Err(e) => failed.push(e.context(format!("{} was not loaded", path.display()))),
             }
@@ -619,11 +627,11 @@ impl Bootstrap {
             }
         }
         for note in fetch::notes(&self.files.dir) {
-            if note.is_whole(&self.files.dir) && fits(&note.name, base).is_ok() {
+            if note.is_whole(&self.files.dir) && fits(&note.name, above).is_ok() {
                 return self.load_own(&note).await;
             }
         }
-        self.load_from_peer(base).await.map_err(|e| {
+        self.load_from_peer(footing.base, above).await.map_err(|e| {
             let all: Vec<String> = std::iter::once(e)
                 .chain(failed)
                 .map(|e| format!("{e:#}"))
@@ -646,8 +654,8 @@ impl Bootstrap {
     }
 
     /// Loads the archive that `SNAPSHOT_FILE` names. It is only read.
-    async fn load_given(&self, path: &Path, base: u64, first_try: bool) -> Result<u64> {
-        let slot = fits(&file_name(path), base)?;
+    async fn load_given(&self, path: &Path, above: u64, first_try: bool) -> Result<u64> {
+        let slot = fits(&file_name(path), above)?;
         let origin = path.display().to_string();
         if self.is_broken(&origin) {
             bail!("it could not be loaded before");
@@ -690,25 +698,25 @@ impl Bootstrap {
     }
 
     /// Downloads the archive of a peer and loads it while it comes in.
-    async fn load_from_peer(self: &Arc<Self>, base: u64) -> Result<u64> {
+    async fn load_from_peer(self: &Arc<Self>, base: u64, above: u64) -> Result<u64> {
         let dir = &self.files.dir;
-        let offers = self.offers_to_load(base).await?;
-        // A download that was begun goes on, if a peer still has the file.
-        let begun = fetch::notes(dir);
-        let offer = offers
-            .iter()
-            .find(|offer| {
-                begun
-                    .iter()
-                    .any(|note| note.safe > 0 && note.name == offer.name && note.total == offer.total)
-            })
-            .or(offers.first())
-            .context("no peer has a full snapshot that can be used")?
-            .clone();
-        for note in begun.iter().filter(|note| note.name != offer.name) {
+        let offer = match self.offer_of_begun(above).await {
+            Some(offer) => offer,
+            None => {
+                let offers = self.offers_to_load(base, above).await?;
+                let begun = fetch::notes(dir);
+                let goes_on = |offer: &&Offer| {
+                    let same = |note: &fetch::Note| note.name == offer.name && note.total == offer.total;
+                    begun.iter().any(|note| note.safe > 0 && same(note))
+                };
+                let best = offers.iter().find(goes_on).or(offers.first());
+                best.context("no peer has a full snapshot that can be used")?.clone()
+            }
+        };
+        for note in fetch::notes(dir).iter().filter(|note| note.name != offer.name) {
             fetch::remove(dir, &note.name);
         }
-        let slot = fits(&offer.name, base)?;
+        let slot = fits(&offer.name, above)?;
         let part = fetch::PartFile::open(dir, &offer)?;
         self.check_room(offer.total, offer.total - part.written())?;
         info!(
@@ -870,28 +878,75 @@ impl Bootstrap {
         });
     }
 
-    /// The archives with a slot of at least `base`, the best one first.
-    async fn offers_to_load(&self, base: u64) -> Result<Vec<Offer>> {
+    /// A download that was begun before a restart goes on, if its peer still has the file. By now the peer may offer a
+    /// newer one, but the layer that leads there stays as long as the file does.
+    async fn offer_of_begun(&self, above: u64) -> Option<Offer> {
+        for note in fetch::notes(&self.files.dir) {
+            if note.safe == 0 || fits(&note.name, above).is_err() {
+                continue;
+            }
+            let peer = RawPeer {
+                base_url: note.url.clone(),
+                rtt_ms: 0.0,
+                is_explicit: true,
+            };
+            let Some(found) = probe_archive(&self.probe_client, &peer, &note.url).await else {
+                continue;
+            };
+            let offer = offer_of(&found);
+            let is_same = (&offer.name, offer.total, &offer.etag) == (&note.name, note.total, &note.etag);
+            let let_us_down = self.letdowns.lock().unwrap().contains_key(&offer.peer);
+            if is_same && !let_us_down && !self.is_broken(&origin(&offer.url, offer.etag.as_deref())) {
+                return Some(offer);
+            }
+        }
+        None
+    }
+
+    /// The archives that can be loaded, the best one first. The newest layers begin at slot `base`. What lies below
+    /// that is only taken if there is nothing else, and if its peer still makes layers for it.
+    async fn offers_to_load(&self, base: u64, above: u64) -> Result<Vec<Offer>> {
         let all = self.offers_by_peers().await;
         if all.is_empty() {
             bail!("no peer offers a full snapshot");
         }
         let found = all.len();
-        let fitting: Vec<SnapshotCandidate> = all
+        let (mut fitting, older): (Vec<_>, Vec<_>) = all
             .into_iter()
             .filter(|c| {
                 c.total_bytes > 0
-                    && fits(&c.name, base).is_ok()
+                    && fits(&c.name, above).is_ok()
                     && !self.is_broken(&origin(&c.final_url, c.etag.as_deref()))
             })
-            .collect();
+            .partition(|c| c.snapshot_slot >= base || self.cfg.explicit_url.is_some());
         if fitting.is_empty() {
-            bail!("none of the {found} full snapshots of the peers can be used (needed: slot {base} or later)");
+            fitting = stream::iter(older)
+                .map(|c| async move { self.has_layers(&c).await.then_some(c) })
+                .buffer_unordered(HEAD_PROBE_CONCURRENCY)
+                .filter_map(|c| async move { c })
+                .collect()
+                .await;
+        }
+        if fitting.is_empty() {
+            bail!("none of the {found} full snapshots of the peers can be used: the newest layers begin at slot {base}");
         }
         let letdowns = self.letdowns.lock().unwrap().clone();
         let ranked =
             benchmark_and_rank(&self.stream_client, fitting, &letdowns, self.cfg.min_speed_mbps).await;
         Ok(ranked.iter().map(offer_of).collect())
+    }
+
+    /// Whether the newest layer of the peer begins at its own full snapshot.
+    async fn has_layers(&self, full: &SnapshotCandidate) -> bool {
+        let at = Url::parse(&full.final_url).and_then(|url| url.join("/incremental-snapshot.tar.bz2"));
+        let Ok(at) = at else {
+            return false;
+        };
+        let begins_there = format!("incremental-snapshot-{}-", full.snapshot_slot);
+        matches!(
+            head_following_redirects(&self.probe_client, at.as_str()).await,
+            HeadProbeOutcome::Found { name, .. } if name.starts_with(&begins_there)
+        )
     }
 
     async fn offers_by_peers(&self) -> Vec<SnapshotCandidate> {
@@ -905,8 +960,9 @@ impl Bootstrap {
     }
 }
 
-/// The slot of the archive called `name`, if it can be used on top of layers that begin at slot `base`.
-fn fits(name: &str, base: u64) -> Result<u64> {
+/// The slot of the archive called `name`, if it can be loaded and is newer than the one at slot `above`, which the
+/// layers have left behind.
+fn fits(name: &str, above: u64) -> Result<u64> {
     if is_incremental_snapshot_url(name) {
         bail!("it is not a full snapshot");
     }
@@ -915,8 +971,8 @@ fn fits(name: &str, base: u64) -> Result<u64> {
     }
     let slot =
         extract_snapshot_slot_from_filename(name).context("its name does not tell the slot")?;
-    if slot < base {
-        bail!("its slot {slot} lies below the snapshot layers, which begin at slot {base}");
+    if slot <= above {
+        bail!("the layers do not follow the full snapshot at slot {above} any more, and this one is of slot {slot}");
     }
     Ok(slot)
 }
@@ -2267,8 +2323,6 @@ mod tests {
     use axum::response::{IntoResponse, Redirect, Response};
     use axum::routing::get;
     use axum::Router;
-    use bzip2::write::BzEncoder;
-    use bzip2::Compression as BzCompression;
     use std::io::Write;
     use tempfile::tempdir;
     use tokio::net::TcpListener;
@@ -2488,7 +2542,7 @@ mod tests {
 
         let mut bench = Bench::with_peers(&[]);
         bench.cfg.extra_peers = vec![format!("127.0.0.1:{}", addr.port())];
-        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), snap_slot);
+        assert_eq!(bench.load_one().await.unwrap(), snap_slot);
         let db = &bench.db;
         assert_eq!(db.full_slot(), snap_slot);
         assert!(!bench.active.load(Ordering::Acquire));
@@ -2519,8 +2573,8 @@ mod tests {
 
     #[test]
     fn only_full_archives_that_the_loader_can_read_are_used() {
-        assert_eq!(fits("snapshot-300-Hash.tar.zst", 300).unwrap(), 300);
-        assert!(fits("snapshot-300-Hash.tar.zst", 301).is_err());
+        assert_eq!(fits("snapshot-300-Hash.tar.zst", 299).unwrap(), 300);
+        assert!(fits("snapshot-300-Hash.tar.zst", 300).is_err());
         assert!(fits("snapshot-300-Hash.tar.bz2", 0).is_err());
         assert!(fits("incremental-snapshot-200-300-Hash.tar.zst", 0).is_err());
         assert!(fits("snapshot.tar.zst", 0).is_err());
@@ -3026,7 +3080,7 @@ mod tests {
             "http://127.0.0.1:{}/full-snapshot-300012000-ManifestHash.tar.zst",
             addr.port()
         ));
-        bench.bootstrap().load_one(0, true).await.unwrap();
+        bench.load_one().await.unwrap();
         let db = &bench.db;
 
         let stored_acct = db.get_account(&acct_pk).unwrap().unwrap();
@@ -3158,7 +3212,7 @@ mod tests {
             "http://127.0.0.1:{}/full-snapshot-467000000-BankHash.tar.zst",
             addr.port()
         ));
-        bench.bootstrap().load_one(0, true).await.unwrap();
+        bench.load_one().await.unwrap();
         let db = &bench.db;
 
         assert_eq!(db.get_bank_supply().unwrap(), Some(cap));
@@ -3279,6 +3333,10 @@ mod tests {
                 Arc::clone(&self.active),
             )
             .unwrap()
+        }
+
+        async fn load_one(&self) -> Result<u64> {
+            self.bootstrap().load_one(Footing::of(&self.db), true).await
         }
 
         fn start(&self) -> JoinHandle<Result<()>> {
@@ -3407,7 +3465,7 @@ mod tests {
             .trouble([Trouble::BreakAfter(700_000), Trouble::BreakAfter(500_000)]);
         let bench = Bench::with_peers(&[&peer]);
 
-        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), SLOT);
+        assert_eq!(bench.load_one().await.unwrap(), SLOT);
 
         assert_eq!(lamports(&bench.db), Some(5));
         assert_eq!(bench.db.full_slot(), SLOT);
@@ -3499,7 +3557,7 @@ mod tests {
         let next = SLOT + 25_000;
         bench.put_layer(next, next + 100, true);
         let now = bench.waits_for("can be used").await;
-        assert!(now.reason.unwrap().contains("needed: slot 300025500 or later"));
+        assert!(now.reason.unwrap().contains("the newest layers begin at slot 300025500"));
         assert!(!bench.db.is_snapshot_ready());
 
         *peer.archive.bytes.lock().unwrap() = Arc::new(small_archive_of(next, 6));
@@ -3519,8 +3577,7 @@ mod tests {
         let bench = Bench::with_peers(&[]);
         let folder = bench.finish_load(&small_archive(5));
 
-        // The layers already begin above it. It is still better than nothing.
-        assert_eq!(bench.bootstrap().load_one(SLOT + 1, true).await.unwrap(), SLOT);
+        assert_eq!(bench.load_one().await.unwrap(), SLOT);
         assert_eq!((bench.db.full_slot(), lamports(&bench.db)), (SLOT, Some(5)));
         assert!(!folder.exists());
         assert_eq!(bench.progress.read().await.accounts_loaded, 21);
@@ -3564,7 +3621,7 @@ mod tests {
                     "an own download" => bench.finish_download(archive.clone()).await,
                     _ => *peer.archive.bytes.lock().unwrap() = Arc::new(archive.clone()),
                 }
-                let loaded = bench.bootstrap().load_one(0, true).await;
+                let loaded = bench.load_one().await;
                 assert_eq!(loaded.is_ok(), is_good, "{source}: {loaded:?}");
                 let rows = [in_both, closed, only_in_archive]
                     .map(|key| bench.db.get_account(&key).unwrap().map(|a| a.lamports));
@@ -3583,7 +3640,7 @@ mod tests {
         let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
         let mut bench = Bench::with_peers(&[&peer]);
         bench.files.spare = u64::MAX / 2;
-        let why = format!("{:#}", bench.bootstrap().load_one(0, true).await.unwrap_err());
+        let why = format!("{:#}", bench.load_one().await.unwrap_err());
         assert!(why.contains("GB free, a full snapshot of"), "{why}");
         assert!(peer.archive.seen().is_empty());
     }
@@ -3599,7 +3656,8 @@ mod tests {
         std::fs::write(&part, &bytes[..bytes.len() / 2]).unwrap();
 
         let bootstrap = bench.bootstrap();
-        let loading = tokio::spawn(async move { bootstrap.load_one(0, true).await });
+        let footing = Footing::of(&bench.db);
+        let loading = tokio::spawn(async move { bootstrap.load_one(footing, true).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!loading.is_finished());
         assert!(bench.active.load(Ordering::Acquire));
@@ -3622,7 +3680,7 @@ mod tests {
         let mut bench = Bench::with_peers(&[&peer]);
         // The same name: that the given file is broken says nothing about the one of the peer.
         bench.files.given = Some(path.clone());
-        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), SLOT);
+        assert_eq!(bench.load_one().await.unwrap(), SLOT);
         assert_eq!(lamports(&bench.db), Some(5));
         assert_eq!(std::fs::read(&path).unwrap(), b"this is no archive at all");
     }
@@ -3636,14 +3694,15 @@ mod tests {
         let bench = Bench::with_peers(&[&peer]);
         let bootstrap = bench.bootstrap();
 
-        let why = format!("{:#}", bootstrap.load_one(0, true).await.unwrap_err());
+        let footing = Footing::of(&bench.db);
+        let why = format!("{:#}", bootstrap.load_one(footing, true).await.unwrap_err());
         assert!(why.contains("without its end marker"), "{why}");
         assert_eq!(bench.db.full_slot(), 0);
         assert_eq!(peer.archive.seen().len(), 1);
         assert_eq!(bench.files_left(), 0);
 
         // It is not tried again and again.
-        let why = format!("{:#}", bootstrap.load_one(0, false).await.unwrap_err());
+        let why = format!("{:#}", bootstrap.load_one(footing, false).await.unwrap_err());
         assert!(why.contains("can be used"), "{why}");
         assert_eq!(peer.archive.seen().len(), 1);
     }
@@ -3681,18 +3740,136 @@ mod tests {
         let bench = Bench::with_peers(&[]);
         bench.finish_download(small_archive(5)).await;
 
-        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), SLOT);
+        assert_eq!(bench.load_one().await.unwrap(), SLOT);
         assert_eq!(lamports(&bench.db), Some(5));
         assert_eq!(bench.files_left(), 0);
     }
 
+    /// A service that has just started gets the newest layer within seconds, long before its full snapshot.
     #[tokio::test]
-    async fn archives_below_the_layers_are_not_loaded() {
+    async fn what_is_on_the_disk_is_loaded_even_if_the_layers_begin_above_it() {
+        for source in ["a finished load", "a given file", "an own download"] {
+            let folder = tempdir().unwrap();
+            let given = folder.path().join(NAME);
+            let mut bench = Bench::with_peers(&[]);
+            bench.put_layer(SLOT + 25_000, SLOT + 25_100, false);
+            let prepare = async |bench: &mut Bench| match source {
+                "a finished load" => _ = bench.finish_load(&small_archive(5)),
+                "an own download" => bench.finish_download(small_archive(5)).await,
+                _ => {
+                    std::fs::write(&given, small_archive(5)).unwrap();
+                    bench.files.given = Some(given.clone());
+                }
+            };
+            prepare(&mut bench).await;
+            assert_eq!(bench.load_one().await.unwrap(), SLOT, "{source}");
+            assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (SLOT, Some(5)), "{source}");
+
+            // But not once more, if the layers did not find the way from there.
+            bench.put_layer(SLOT + 50_000, SLOT + 50_100, true);
+            prepare(&mut bench).await;
+            assert!(bench.load_one().await.is_err(), "{source}");
+            assert_eq!(bench.db.exact_slot(), SLOT + 50_100, "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_archive_of_a_peer_is_loaded_if_the_peer_still_makes_layers_for_it() {
         let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
         let bench = Bench::with_peers(&[&peer]);
-        let why = format!("{:#}", bench.bootstrap().load_one(SLOT + 1, true).await.unwrap_err());
-        assert!(why.contains("needed: slot 300000501 or later"), "{why}");
+        bench.put_layer(SLOT + 25_000, SLOT + 25_100, false);
+        let why = format!("{:#}", bench.load_one().await.unwrap_err());
+        assert!(why.contains("the newest layers begin at slot 300025500"), "{why}");
+
+        peer.archive.has_layer(&format!("incremental-snapshot-{}-{}-Hash.tar.zst", SLOT - 9, SLOT + 25_200), b"");
+        assert!(bench.load_one().await.is_err());
         assert!(peer.archive.seen().is_empty());
+
+        peer.archive.has_layer(&format!("incremental-snapshot-{SLOT}-{}-Hash.tar.zst", SLOT + 25_200), b"");
+        assert_eq!(bench.load_one().await.unwrap(), SLOT);
+    }
+
+    #[tokio::test]
+    async fn a_begun_download_goes_on_although_the_peer_has_a_newer_archive() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let bench = Bench::with_peers(&[&peer]);
+        // What a process leaves that ended in the middle of a download.
+        let begin = || {
+            let (dir, offer) = (&bench.files.dir, peer.offer());
+            let note = fetch::Note {
+                name: offer.name,
+                url: offer.url,
+                etag: offer.etag,
+                total: offer.total,
+                safe: 1_000_000,
+            };
+            std::fs::create_dir_all(dir).unwrap();
+            let bytes = Arc::clone(&peer.archive.bytes.lock().unwrap());
+            std::fs::write(dir.join(format!("{NAME}.part")), &bytes[..1_000_000]).unwrap();
+            let note = serde_json::to_vec(&note).unwrap();
+            std::fs::write(dir.join(format!("{NAME}.json")), note).unwrap();
+        };
+        begin();
+        let newer = format!("snapshot-{}-Hash.tar.zst", SLOT + 25_000);
+        peer.archive.has_file(&newer, &small_archive_of(SLOT + 25_000, 6));
+        *peer.archive.points_to.lock().unwrap() = Some(format!("/{newer}"));
+
+        assert_eq!(bench.load_one().await.unwrap(), SLOT);
+        let ranges: Vec<_> = peer.archive.seen().into_iter().map(|get| get.range).collect();
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].is_some());
+
+        // Under the same name lies something else now.
+        begin();
+        *peer.archive.etag.lock().unwrap() = Some("\"two\"".into());
+        assert_eq!(bench.load_one().await.unwrap(), SLOT + 25_000);
+        assert_eq!((lamports(&bench.db), bench.files_left()), (Some(6), 0));
+    }
+
+    /// Both loops, as in the service: `heal.rs` brings the layers, and this one the full snapshot below them.
+    #[tokio::test]
+    async fn the_full_snapshot_and_the_layers_find_each_other() {
+        let hash = bs58::encode([9u8; 32]).into_string();
+        let (old, new, tip) = (SLOT, SLOT + 25_000, SLOT + 25_300);
+        let layer_name = |base: u64, slot: u64| format!("incremental-snapshot-{base}-{slot}-{hash}.tar.zst");
+        let layer = |slot: u64, accounts: &[([u8; 32], u64)]| {
+            let of = |(key, lamports): &([u8; 32], u64)| {
+                encode_appendvec_record(1, key, *lamports, 0, &[0x99u8; 32], false, &[0u8; 32], b"")
+            };
+            let accounts = accounts.iter().flat_map(of).collect();
+            compress_zstd_multiframe(&build_synthetic_snapshot_tar(
+                slot,
+                &[(&format!("accounts/{slot}.0"), accounts)],
+            ))
+        };
+        // The peer is one full snapshot further than the load that lies in the folder of the store.
+        let archive = Archive::new(&format!("snapshot-{new}-{hash}.tar.zst"), small_archive_of(new, 6));
+        let peer = Peer::start(archive).await;
+        peer.archive.has_file(&layer_name(old, new), &layer(new, &[([0x77; 32], 7), ([3; 32], 0)]));
+        peer.archive.has_layer(&layer_name(new, tip), &layer(tip, &[([4; 32], 9)]));
+        let bench = Bench::with_peers(&[&peer]);
+        bench.finish_load(&small_archive(5));
+        bench.record_block(tip + 1, tip);
+
+        let config = crate::heal::HealConfig {
+            dir: bench.files.dir.with_file_name("layers"),
+            pause: Duration::from_secs(1),
+            peers: bench.cfg.extra_peers.clone(),
+            node_url: String::new(),
+        };
+        let healing = tokio::spawn(crate::heal::run(Arc::clone(&bench.db), config));
+        let running = bench.start();
+        bench.is_ready().await;
+
+        assert_eq!((bench.db.full_slot(), bench.db.exact_slot()), (old, tip));
+        let rows = [[5; 32], [0x77; 32], [3; 32], [4; 32]]
+            .map(|key| bench.db.read_exact(&[key]).unwrap().accounts.remove(0));
+        let lamports = rows.each_ref().map(|a| a.row.as_ref().map_or(0, |row| row.lamports));
+        assert_eq!(lamports, [1, 7, 0, 9]);
+        // The full archive of the peer was not needed.
+        assert!(peer.archive.seen().is_empty());
+        healing.abort();
+        running.abort();
     }
 
     #[tokio::test]
@@ -3752,7 +3929,7 @@ mod tests {
         bench.cfg.node_url = node;
         let mut found: Vec<String> = bench
             .bootstrap()
-            .offers_to_load(0)
+            .offers_to_load(0, 0)
             .await
             .unwrap()
             .into_iter()
@@ -3765,9 +3942,9 @@ mod tests {
         let own = Peer::start(Archive::new(NAME, bytes)).await;
         bench.cfg.extra_peers.push(own.addr.clone());
         let bootstrap = bench.bootstrap();
-        assert_eq!(bootstrap.offers_to_load(0).await.unwrap()[0].peer, own.addr);
+        assert_eq!(bootstrap.offers_to_load(0, 0).await.unwrap()[0].peer, own.addr);
         bootstrap.letdowns.lock().unwrap().insert(own.addr.clone(), 1);
-        let offers = bootstrap.offers_to_load(0).await.unwrap();
+        let offers = bootstrap.offers_to_load(0, 0).await.unwrap();
         assert_eq!(offers.last().unwrap().peer, own.addr);
         drop(server);
     }
@@ -3781,10 +3958,10 @@ mod tests {
         let peers = |offers: Vec<Offer>| -> Vec<String> {
             offers.into_iter().map(|offer| offer.peer).collect()
         };
-        let offers = bootstrap.offers_to_load(0).await.unwrap();
+        let offers = bootstrap.offers_to_load(0, 0).await.unwrap();
         assert_eq!(peers(offers), [new.addr.clone()]);
         bootstrap.letdowns.lock().unwrap().insert(new.addr.clone(), 1);
-        let offers = bootstrap.offers_to_load(0).await.unwrap();
+        let offers = bootstrap.offers_to_load(0, 0).await.unwrap();
         assert_eq!(peers(offers), [old.addr.clone(), new.addr.clone()]);
     }
 
@@ -3817,7 +3994,7 @@ mod tests {
         const PART: u64 = 1 << 30;
         let mut bench = Bench::with_peers(&[]);
         bench.cfg = SnapshotConfig::from_env(std::env::var("NODE_URL").unwrap_or_default());
-        let offers = bench.bootstrap().offers_to_load(0).await.unwrap();
+        let offers = bench.bootstrap().offers_to_load(0, 0).await.unwrap();
         for offer in &offers {
             println!("{} {} {} {:?}", offer.peer, offer.name, offer.total, offer.etag);
         }
