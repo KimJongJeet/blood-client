@@ -58,9 +58,16 @@ test "a block that is missing on the way is asked for again, and none runs befor
     for slot in f.asks(1000) { f.came(slot, if slot == 110 { [] } else { plain(slot, slot - 1) }) }
     // 111 says that it is built on 110.
     assert f.slots()?.len() == 0 && f.lacks.contains("110") && f.last == 100
-    let again = f.asks(1000)
-    assert again.len() == 50 && again[0] == 101
-    for slot in again { f.came(slot, plain(slot, slot - 1)) }
+    // Nothing else is asked for, however many blocks wait already, and as long as it is not there it is asked for again and again.
+    for _ in 0..3 {
+        assert f.asks(10) == [110] && !f.rests()
+        f.came(110, [])
+        assert f.slots()?.len() == 0
+    }
+    // What stands in front of it may run in the meantime.
+    f.tip = 200
+    assert f.asks(1000)[0] == 110
+    f.came(110, plain(110, 109))
     let out = f.slots()?
     assert out.len() == 18 && out[0] == 101 && out[17] == 118
     // Meanwhile nobody is asked.
@@ -68,6 +75,33 @@ test "a block that is missing on the way is asked for again, and none runs befor
     f.tip = 140
     for slot in f.asks(1000) { f.came(slot, if slot == 101 { [] } else { plain(slot, slot - 1) }) }
     assert f.slots()?.len() == 0 && f.asks(1000).len() == 0
+}
+
+test "a server that was not there is asked once more, and that is not the end of the chain" {
+    let f = Feed.behind(100, 120)
+    f.rest_ns = 0
+    f.tip = 5_000
+    for slot in f.asks(1000) { f.came(slot, if slot < 110 { plain(slot, slot - 1) } else { [] }) }
+    // Nobody knows whether 109 is the last one of them.
+    f.again()
+    assert f.slots()? == [101, 102, 103, 104, 105, 106, 107, 108, 109] && !f.over() && f.rests()
+    f.again()
+    assert f.lacks.contains("behind slot 109") && f.tries == 1
+    let more = f.asks(1000)
+    assert more[0] == 110 && more[more.len() - 1] == 152
+    for slot in more { f.came(slot, if slot % 5 == 0 { [] } else { plain(slot, if slot % 5 == 1 { slot - 2 } else { slot - 1 }) }) }
+    assert f.slots()? == [111, 112, 113, 114, 116, 117, 118, 119] && f.over() && f.tries == 0
+    f.again()
+    assert f.asks(1000).len() == 0
+    // Or it is the last block that it has.
+    let f = Feed.behind(100, 120)
+    f.rest_ns = 0
+    f.tip = 5_000
+    for slot in f.asks(1000) { f.came(slot, if slot <= 120 { plain(slot, slot - 1) } else { [] }) }
+    assert f.slots()?.len() == 20 && !f.over()
+    f.again()
+    f.close()
+    assert f.over() && f.last == 120 && f.asks(1000).len() == 0
 }
 
 test "a chain that leads past the last block is another one" {
@@ -227,7 +261,7 @@ priv fn woken(file: [u8]) -> Live {
 
 /// Lets the engine run the blocks as `svm replay` does it, from statues that have nothing else. The first block is the one of the accounts. The clerk
 /// for all that no block waits for asks one that has them of slot `aside`.
-priv fn Live.replays(mut l: Live, world: Store, blocks: [Vec<u8>], aside: u64 = STILL) needs { std.sys.Threads, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { NoReplay, std.sys.IoError } {
+priv fn Live.replays(mut l: Live, world: Store, blocks: [Vec<u8>], aside: u64 = STILL) needs { std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { NoReplay, std.sys.IoError } {
     let stop = std.sys.Signals.open([std.sys.Signal.Usr2])?
     defer { let _ = try std.sys.Signals.close(move stop) }
     let side = hire_statue(aside, world, [])?
@@ -236,11 +270,14 @@ priv fn Live.replays(mut l: Live, world: Store, blocks: [Vec<u8>], aside: u64 = 
     defer { for one in move crew { one.dismiss() } }
     let porters: Vec<Clerk> = []
     defer { for one in move porters { one.dismiss() } }
-    for _ in 0..2 { crew.push(hire_statue(STILL, world, [])?); porters.push(hire_statue(STILL, world, blocks)?) }
     let feed = Feed.behind(STILL, slot_of(blocks[blocks.len() - 1]))
+    // One more tells that the chain has kept the last one.
+    let all = blocks.to_vec()
+    all.push(plain(feed.end + 1, feed.end))
+    for _ in 0..2 { crew.push(hire_statue(STILL, world, [])?); porters.push(hire_statue(STILL, world, all)?) }
     feed.tip = feed.end + REPLAY_SURE
     l.replay_begin(crew.len(), blocks[0])
-    l.replay_blocks(mut feed, crew, side, porters, "", stop)?
+    l.replay_blocks(mut feed, crew, side, porters, ReplayWay { from: "", to: "", accounts: "", blocks: "" }, stop, .End)?
 }
 
 /// Lets the engine run the same blocks as the live one does that was there: each comes through the pipe when it is made.
@@ -293,6 +330,71 @@ test "a replay makes of the blocks what an engine makes of them that was there" 
         l.market.cut_holes(STILL_AT)
         assert l.holes_of(who(1)) == [(1_800_000_000, STILL_AT.to_u32())]
         assert l.holes_of(who(50)) == [(1_800_000_000, STILL_AT.to_u32()), (STILL_AT.to_u32() + 2, STILL_AT.to_u32() + 4)]
+    }
+}
+
+test "a replay that begins before the market ends tells it nothing twice" {
+    let file = market_before()
+    let blocks: Vec<Vec<u8>> = [
+        filled(10_000, 9_999, []),
+        filled(10_001, 10_000, [pricing(120, STILL_AT)]),
+        filled(10_003, 10_001, [swapping(true, 5 * SOL, 20_000_000_000)]),
+        filled(10_005, 10_003, [swapping(false, 2 * SOL, 10_000_000_000)]),
+        filled(10_009, 10_005, [swapping(true, SOL, 4_000_000_000)]),
+    ]
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let world = world_then()?
+        let there = woken(file)
+        there.watches(world.store, blocks)?
+        // Somebody has seen the first two trades himself and saved the market then. The accounts are older than that.
+        let gone = woken(file)
+        gone.watches(world.store, blocks[0..4])?
+        assert gone.market.trades == 4 && gone.market.slot == 10_005
+        let l = woken(gone.market.snapshot())
+        l.replays(world.store, blocks)?
+        assert l.fill.at == 10_009 && l.market.trades == 5 && l.fill.unknown == 0
+        assert l.holes_of(who(50)) == there.holes_of(who(50)) && l.holes_of(who(1)) == there.holes_of(who(1))
+        assert l.volume_of(who(51)) == there.volume_of(who(51))
+        for i in 0..2 {
+            let (a, b) = (l.market.coins[i].clone(), there.market.coins[i].clone())
+            assert a.price == b.price && a.inside == b.inside && a.traded == b.traded && a.holders == b.holders && a.heard == b.heard
+            assert a.trades.len() == b.trades.len() && a.wallets.len() == b.wallets.len() && a.minutes.len() == b.minutes.len()
+            for k in 0..a.minutes.len() {
+                let (one, other) = (a.minutes[k], b.minutes[k])
+                assert one.at == other.at && one.buys == other.buys && one.sells == other.sells && one.bought == other.bought && one.sold == other.sold
+                assert one.high == other.high && one.low == other.low && one.close == other.close
+            }
+        }
+    }
+}
+
+test "the accounts at the end are held against those of the chain" {
+    let file = market_before()
+    let blocks: Vec<Vec<u8>> = [
+        filled(10_000, 9_999, []),
+        filled(10_001, 10_000, [pricing(120, STILL_AT)]),
+        filled(10_003, 10_001, [swapping(true, 5 * SOL, 20_000_000_000), draft(who(31), [sending(who(31), who(32), SOL)], who(99))]),
+    ]
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let world = world_then()?
+        let l = woken(file)
+        l.replays(world.store, blocks)?
+        let truth = small_bank()
+        for i in 0..l.bank.store.kept.len() { truth.store.put(l.bank.store.kept[i].key, l.bank.store.kept[i].account.clone()) }
+        // Here somebody has a SOL too many, somebody else is in doubt for nothing, and nobody has written to a third one.
+        l.bank.store.put(who(31), Account { owner: SYSTEM, lamports: l.bank.store.balance(who(31)) + SOL, data: [], executable: false })
+        l.bank.store.spoil(who(32))
+        l.bank.store.put(who(77), Account { owner: SYSTEM, lamports: 77, data: [], executable: false })
+        let right = l.doubts.right
+        assert l.bank.store.touched(who(77)) == 0 && l.bank.store.touched(who(31)) == 10_003
+        let stop = std.sys.Signals.open([std.sys.Signal.Usr2])?
+        defer { let _ = try std.sys.Signals.close(move stop) }
+        let crew: Vec<Clerk> = [hire_statue(10_003, truth.store, [])?]
+        defer { for one in move crew { one.dismiss() } }
+        l.hold_against(crew, stop)
+        assert l.bank.store.balance(who(31)) == truth.store.balance(who(31)) && l.doubts.wrong == 1 && l.doubts.right > right
+        assert l.bank.store.sure(who(32)) && l.bank.store.balance(who(77)) == 77
+        assert l.fill.notes.len() == 0
     }
 }
 
@@ -467,9 +569,30 @@ test "a replay takes nothing from elsewhere, and writes over nothing" {
             ("$here.in", "$here.out", "http://127.0.0.1:1", "http://127.0.0.1:1", "is there already"),
             ("$here.in", "$here.in", "http://127.0.0.1:1", "http://127.0.0.1:1", "is there already"),
         ] {
-            let why = try { replay_file(from, to, accounts, blocks, std.u64.MAX, "$here.list", Scale.standard(), stop)?; "" } catch { NoReplay { why } => why, _ => "something else" }
+            let why = try { replay_file(ReplayWay { from: from.clone(), to: to.clone(), accounts: accounts.clone(), blocks: blocks.clone(), list: "$here.list" }, Scale.standard(), stop)?; "" } catch { NoReplay { why } => why, _ => "something else" }
             assert why.contains(says)
         }
         assert std.bytes.eq(std.sys.Fs.read("$here.in")?, market_before()) && std.bytes.eq(std.sys.Fs.read("$here.out")?, b"somebody's")
+    }
+}
+
+test "a replay does not guess for those who are in doubt" {
+    for frozen in [true, false] {
+        let l = calm_live()
+        l.bank = small_bank()
+        l.bank.store.whole = true
+        l.fill.phase = .Run
+        l.fill.frozen = frozen
+        l.doubts.ready = true
+        // Whoever pays for the first one has nothing, and we are not sure of that. The live engine guesses that there was something, and learns
+        // from the chain what it was. The second one can pay.
+        l.bank.store.put(who(31), Account { owner: SYSTEM, lamports: 0, data: [], executable: false })
+        l.bank.store.put(who(32), Account { owner: SYSTEM, lamports: 3 * SOL, data: [], executable: false })
+        l.bank.store.put(who(33), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false })
+        l.bank.store.spoil(who(31))
+        l.bank.store.spoil(who(32))
+        let txs = [draft(who(31), [sending(who(31), who(33), 2 * SOL)], who(99)), draft(who(32), [sending(who(32), who(33), SOL)], who(99))]
+        let _ = l.take(make_pipe_block_frame(1_001, 1_000, 1_800_000_001_000, who(9), txs, .None))
+        assert l.bank.store.balance(who(33)) == if frozen { 2 * SOL } else { 4 * SOL }
     }
 }
