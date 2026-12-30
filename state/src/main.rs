@@ -246,6 +246,10 @@ async fn serve_unix_listener(
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(("fastload", rest)) = args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest)) {
+        return db::fastload::run_cli(rest);
+    }
     let rt = build_tokio_runtime()?;
     rt.block_on(async_main())
 }

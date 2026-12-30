@@ -29,7 +29,7 @@ use crate::solana::{
 };
 use crate::types::{
     decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
-    parse_token_account_meta, SnapshotProgress, StoredAccount, SPL_TOKEN_PROGRAM_ID,
+    parse_token_account_meta, StoredAccount, SPL_TOKEN_PROGRAM_ID,
     SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
     VOTE_PROGRAM_ID, WRAPPED_SOL_MINT,
 };
@@ -8389,7 +8389,6 @@ impl RpcEngine {
             self.fetch_node_json("/market/explorer/overview", false),
             self.fetch_normalized_fees(None),
         );
-        let fallback_slot = self.head_slot_local();
         let live_slot = live_opt.as_deref().and_then(parse_live_slot).unwrap_or(0);
         let recent = bh_opt
             .as_deref()

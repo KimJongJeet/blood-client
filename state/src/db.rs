@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "fastload.rs"]
+pub(crate) mod fastload;
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, SlotState};
@@ -50,7 +52,6 @@ const CF_PROOFS: &str = "proofs";
 /// Bounded rolling retention window for `CF_PROOFS` (last 20,000 slots, auto-pruned).
 pub const MAX_STORED_PROOF_SLOTS: u64 = 20_000;
 
-#[allow(dead_code)]
 const ALL_CFS: [&str; 12] = [
     CF_ACCOUNTS,
     CF_OWNER_TOKENS,
@@ -1038,6 +1039,98 @@ impl DbSiliconTuning {
     }
 }
 
+/// Options of a column family. The open store and the files that `fastload` writes outside of it use the same.
+fn column_family_options(
+    name: &str,
+    block_cache: &Cache,
+    is_prod: bool,
+    tuning: DbSiliconTuning,
+) -> Options {
+    let primary_wb = if is_prod {
+        256 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
+    let secondary_wb = if is_prod {
+        64 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    let small_wb = if is_prod {
+        16 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+
+    let make_cf_opts = |wb_size: usize,
+                        bloom: bool,
+                        prefix32: bool,
+                        hash_data_block: bool,
+                        hot_point_cf: bool,
+                        bottommost_compression: DBCompressionType|
+     -> Options {
+        let mut opts = Options::default();
+        opts.set_write_buffer_size(wb_size);
+        opts.set_max_write_buffer_number(if is_prod { 4 } else { 2 });
+        opts.set_memtable_huge_page_size(ROCKSDB_MEMTABLE_HUGE_PAGE_BYTES);
+        opts.set_compression_type(DBCompressionType::Lz4);
+        // Existing Zstd SST files remain transparently readable while newly compacted
+        // hot point-lookup/index SSTs decompress ~5x faster with LZ4.
+        opts.set_bottommost_compression_type(bottommost_compression);
+
+        let mut block_opts = BlockBasedOptions::default();
+        block_opts.set_block_cache(block_cache);
+        if hot_point_cf && tuning.pin_index_filter {
+            // Pin 100% of SST index + filter blocks permanently in TableReader RAM
+            // (`max_open_files = -1`, `max_file_opening_threads = 16`), eliminating
+            // index/filter cache misses on cold point lookups and prefix probes.
+            block_opts.set_cache_index_and_filter_blocks(false);
+        } else {
+            // RocksDB 8.10 (librocksdb-sys 0.16) enables cache_index_and_filter_blocks_with_high_priority = true by default.
+            block_opts.set_cache_index_and_filter_blocks(true);
+            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+            block_opts.set_pin_top_level_index_and_filter(true);
+        }
+        if bloom {
+            if hot_point_cf {
+                // Hybrid Ribbon filter: fast Bloom for L0/L1, ~30% smaller Ribbon for L2+,
+                // 100% backwards-compatible with existing Bloom SSTs via BuiltinFilterPolicy.
+                block_opts.set_hybrid_ribbon_filter(10.0, 2);
+            } else {
+                block_opts.set_bloom_filter(10.0, false);
+            }
+        }
+        if hash_data_block {
+            block_opts.set_data_block_index_type(DataBlockIndexType::BinaryAndHash);
+            block_opts.set_data_block_hash_ratio(0.75);
+        }
+        if prefix32 {
+            opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(32));
+            opts.set_memtable_prefix_bloom_ratio(0.1);
+            block_opts.set_whole_key_filtering(false);
+        }
+        opts.set_block_based_table_factory(&block_opts);
+        opts
+    };
+
+    match name {
+        CF_ACCOUNTS => make_cf_opts(primary_wb, true, false, true, true, DBCompressionType::Lz4),
+        CF_OWNER_TOKENS => make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4),
+        CF_OWNER_BY_TOKEN => make_cf_opts(secondary_wb, true, false, true, true, DBCompressionType::Lz4),
+        CF_BLOCKS => make_cf_opts(secondary_wb, false, false, false, false, DBCompressionType::Zstd),
+        CF_TXS => make_cf_opts(primary_wb, true, false, false, false, DBCompressionType::Zstd),
+        CF_ADDR_SIGS => make_cf_opts(secondary_wb, true, true, false, false, DBCompressionType::Lz4),
+        CF_EPOCH_STAKES | CF_PROOFS => {
+            make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4)
+        }
+        CF_PROGRAM_ACCOUNTS | CF_MINT_HOLDERS => {
+            make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4)
+        }
+        // CF_DIRTY_SLOTS, CF_META
+        _ => make_cf_opts(small_wb, false, false, false, false, DBCompressionType::Lz4),
+    }
+}
+
 /// Decodes `(lamports, slot, sure, stale)` directly from the fixed 67-byte bincode 1.x header of
 /// `StoredAccount` without heap-allocating `data: Vec<u8>`.
 #[inline]
@@ -1471,6 +1564,7 @@ impl PendingAltReindex {
 pub struct StateDb {
     db: Arc<DB>,
     path: PathBuf,
+    account_set: fastload::AccountSet,
     account_write_lock: Mutex<()>,
     block_write_lock: Mutex<()>,
     proof_write_lock: Mutex<()>,
@@ -1552,126 +1646,18 @@ impl StateDb {
         };
         db_opts.set_max_total_wal_size(max_wal_bytes);
 
-        let primary_wb = if is_prod {
-            256 * 1024 * 1024
-        } else {
-            16 * 1024 * 1024
+        let cf_options = fastload::CfOptions {
+            block_cache,
+            is_prod,
+            tuning,
         };
-        let secondary_wb = if is_prod {
-            64 * 1024 * 1024
-        } else {
-            8 * 1024 * 1024
-        };
-        let small_wb = if is_prod {
-            16 * 1024 * 1024
-        } else {
-            4 * 1024 * 1024
-        };
-
-        let make_cf_opts = |wb_size: usize,
-                            bloom: bool,
-                            prefix32: bool,
-                            hash_data_block: bool,
-                            hot_point_cf: bool,
-                            bottommost_compression: DBCompressionType|
-         -> Options {
-            let mut opts = Options::default();
-            opts.set_write_buffer_size(wb_size);
-            opts.set_max_write_buffer_number(if is_prod { 4 } else { 2 });
-            opts.set_memtable_huge_page_size(ROCKSDB_MEMTABLE_HUGE_PAGE_BYTES);
-            opts.set_compression_type(DBCompressionType::Lz4);
-            // Existing Zstd SST files remain transparently readable while newly compacted
-            // hot point-lookup/index SSTs decompress ~5x faster with LZ4.
-            opts.set_bottommost_compression_type(bottommost_compression);
-
-            let mut block_opts = BlockBasedOptions::default();
-            block_opts.set_block_cache(&block_cache);
-            if hot_point_cf && tuning.pin_index_filter {
-                // Pin 100% of SST index + filter blocks permanently in TableReader RAM
-                // (`max_open_files = -1`, `max_file_opening_threads = 16`), eliminating
-                // index/filter cache misses on cold point lookups and prefix probes.
-                block_opts.set_cache_index_and_filter_blocks(false);
-            } else {
-                // RocksDB 8.10 (librocksdb-sys 0.16) enables cache_index_and_filter_blocks_with_high_priority = true by default.
-                block_opts.set_cache_index_and_filter_blocks(true);
-                block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
-                block_opts.set_pin_top_level_index_and_filter(true);
-            }
-            if bloom {
-                if hot_point_cf {
-                    // Hybrid Ribbon filter: fast Bloom for L0/L1, ~30% smaller Ribbon for L2+,
-                    // 100% backwards-compatible with existing Bloom SSTs via BuiltinFilterPolicy.
-                    block_opts.set_hybrid_ribbon_filter(10.0, 2);
-                } else {
-                    block_opts.set_bloom_filter(10.0, false);
-                }
-            }
-            if hash_data_block {
-                block_opts.set_data_block_index_type(DataBlockIndexType::BinaryAndHash);
-                block_opts.set_data_block_hash_ratio(0.75);
-            }
-            if prefix32 {
-                opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(32));
-                opts.set_memtable_prefix_bloom_ratio(0.1);
-                block_opts.set_whole_key_filtering(false);
-            }
-            opts.set_block_based_table_factory(&block_opts);
-            opts
-        };
-
-        let cf_descriptors = vec![
-            ColumnFamilyDescriptor::new(
-                CF_ACCOUNTS,
-                make_cf_opts(primary_wb, true, false, true, true, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_OWNER_TOKENS,
-                make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_OWNER_BY_TOKEN,
-                make_cf_opts(secondary_wb, true, false, true, true, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_BLOCKS,
-                make_cf_opts(secondary_wb, false, false, false, false, DBCompressionType::Zstd),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_TXS,
-                make_cf_opts(primary_wb, true, false, false, false, DBCompressionType::Zstd),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_ADDR_SIGS,
-                make_cf_opts(secondary_wb, true, true, false, false, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_DIRTY_SLOTS,
-                make_cf_opts(small_wb, false, false, false, false, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_META,
-                make_cf_opts(small_wb, false, false, false, false, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_EPOCH_STAKES,
-                make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_PROGRAM_ACCOUNTS,
-                make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_MINT_HOLDERS,
-                make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4),
-            ),
-            ColumnFamilyDescriptor::new(
-                CF_PROOFS,
-                make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4),
-            ),
-        ];
+        let cf_descriptors = fastload::families_to_open(&db_opts, path)
+            .into_iter()
+            .map(|name| ColumnFamilyDescriptor::new(name, cf_options.of(name)));
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)
             .with_context(|| format!("failed to open rocksdb at {}", path.display()))?;
+        let account_set = fastload::AccountSet::open(&db, cf_options)?;
 
         let (latest_proof_slot, proofs_count) = {
             let cf_proofs = db
@@ -1751,6 +1737,7 @@ impl StateDb {
         Ok(Self {
             db: Arc::new(db),
             path: path.to_path_buf(),
+            account_set,
             account_write_lock: Mutex::new(()),
             block_write_lock: Mutex::new(()),
             proof_write_lock: Mutex::new(()),
@@ -1787,7 +1774,7 @@ impl StateDb {
     #[inline]
     fn cf(&self, name: &str) -> Result<Arc<BoundColumnFamily<'_>>> {
         self.db
-            .cf_handle(name)
+            .cf_handle(self.account_set.name_of(name))
             .ok_or_else(|| anyhow!("missing column family: {name}"))
     }
 
@@ -2352,6 +2339,12 @@ impl StateDb {
             });
         }
 
+        let _guard = self
+            .account_write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db account write lock poisoned"))?;
+
+        // Under the lock, because a finished full load swaps these column families (`fastload.rs`).
         let cf_accounts = self.cf(CF_ACCOUNTS)?;
         let cf_owner_tokens = self.cf(CF_OWNER_TOKENS)?;
         let cf_owner_by_token = self.cf(CF_OWNER_BY_TOKEN)?;
@@ -2359,11 +2352,6 @@ impl StateDb {
         let cf_program_accounts = self.cf(CF_PROGRAM_ACCOUNTS)?;
         let cf_mint_holders = self.cf(CF_MINT_HOLDERS)?;
         let cf_meta = self.cf(CF_META)?;
-
-        let _guard = self
-            .account_write_lock
-            .lock()
-            .map_err(|_| anyhow!("state db account write lock poisoned"))?;
 
         let existing_accounts = self
             .db
@@ -2674,12 +2662,12 @@ impl StateDb {
         if keys.is_empty() {
             return Ok(0);
         }
-        let cf_accounts = self.cf(CF_ACCOUNTS)?;
-        let cf_meta = self.cf(CF_META)?;
         let _guard = self
             .account_write_lock
             .lock()
             .map_err(|_| anyhow!("state db account write lock poisoned"))?;
+        let cf_accounts = self.cf(CF_ACCOUNTS)?;
+        let cf_meta = self.cf(CF_META)?;
 
         let mut unique = Vec::with_capacity(keys.len());
         let mut seen = HashSet::with_capacity(keys.len());
@@ -3713,14 +3701,14 @@ impl StateDb {
     /// newly-created post-snapshot accounts not present in `CF_ACCOUNTS`), deletes processed
     /// `dirty_slots` entries `<= snap_slot`, and returns the number of accounts reconciled.
     pub fn reconcile_dirty_since(&self, snap_slot: u64) -> Result<u64> {
-        let cf_dirty = self.cf(CF_DIRTY_SLOTS)?;
-        let cf_accounts = self.cf(CF_ACCOUNTS)?;
-        let cf_meta = self.cf(CF_META)?;
-
         let _guard = self
             .account_write_lock
             .lock()
             .map_err(|_| anyhow!("state db account write lock poisoned"))?;
+
+        let cf_dirty = self.cf(CF_DIRTY_SLOTS)?;
+        let cf_accounts = self.cf(CF_ACCOUNTS)?;
+        let cf_meta = self.cf(CF_META)?;
 
         let mut old_dirty_keys: Vec<Vec<u8>> = Vec::new();
         let mut dirty_pubkeys: HashMap<[u8; 32], u64> = HashMap::new();
@@ -3918,7 +3906,6 @@ impl StateDb {
         self.snapshot_ready.store(true, Ordering::Release);
         self.stake_vote_mirrored.store(true, Ordering::Release);
 
-        let _ = ALL_CFS; // keep constant referenced
         Ok(())
     }
 
@@ -5524,6 +5511,14 @@ impl StateDb {
         self.db
             .put_cf_opt(&cf_meta, META_FULL_SLOT, slot.to_le_bytes(), &wopts)?;
         Ok(())
+    }
+
+    /// Replaces all rows of accounts by those of the full snapshot of `slot`; `swap` does it. If the process dies
+    /// on the way, the store does not say that it knows anything.
+    pub(crate) fn start_over(&self, slot: u64, swap: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.set_full_slot(0)?;
+        swap()?;
+        self.set_full_slot(slot)
     }
 
     /// Lowest slot from which the applied layers reach `exact_slot()` without a gap.

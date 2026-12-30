@@ -152,6 +152,29 @@ pub fn parse_appendvec_with<F>(
 where
     F: FnMut([u8; 32], StoredAccount),
 {
+    scan_appendvec(buf, |_, meta, data| {
+        on_account(
+            meta.pubkey,
+            StoredAccount {
+                slot,
+                lamports: meta.lamports,
+                owner: meta.owner,
+                executable: meta.executable,
+                rent_epoch: meta.rent_epoch,
+                sure: true,
+                stale: false,
+                data: data.to_vec(),
+            },
+        );
+    })
+}
+
+/// The same scan without a copy: `on_record` gets the offset of each valid record, its header and its
+/// data as they lie in `buf`.
+pub fn scan_appendvec<F>(buf: &[u8], mut on_record: F) -> AppendVecParseReport
+where
+    F: FnMut(usize, &AppendVecHeader, &[u8]),
+{
     let mut report = AppendVecParseReport::default();
     let mut offset: usize = 0;
 
@@ -181,23 +204,7 @@ where
             break;
         }
 
-        let data = if meta.data_len == 0 {
-            Vec::new()
-        } else {
-            buf[header_end..data_end].to_vec()
-        };
-
-        let stored = StoredAccount {
-            slot,
-            lamports: meta.lamports,
-            owner: meta.owner,
-            executable: meta.executable,
-            rent_epoch: meta.rent_epoch,
-            sure: true,
-            stale: false,
-            data,
-        };
-        on_account(meta.pubkey, stored);
+        on_record(offset, &meta, &buf[header_end..data_end]);
         report.accounts_parsed += 1;
 
         let stored_size = calculate_stored_size(meta.data_len);
@@ -215,6 +222,26 @@ where
     }
 
     report
+}
+
+/// How much of the beginning of `buf` is whole records, and whether the scan of this AppendVec ends there
+/// for good (unused capacity or a broken header) instead of only for want of more bytes. A large AppendVec
+/// is cut with this into pieces that can be scanned on their own.
+pub fn whole_records_len(buf: &[u8]) -> (usize, bool) {
+    let mut offset = 0usize;
+    while offset + STORE_META_OVERHEAD <= buf.len() {
+        let hdr: &[u8; STORE_META_OVERHEAD] =
+            buf[offset..offset + STORE_META_OVERHEAD].try_into().unwrap();
+        let HeaderDecode::Record(meta) = decode_header(hdr) else {
+            return (offset, true);
+        };
+        let next = offset + calculate_stored_size(meta.data_len);
+        if next > buf.len() {
+            break;
+        }
+        offset = next;
+    }
+    (offset, false)
 }
 
 /// Streams an AppendVec directly from any `std::io::Read` (such as a `tar::Entry`) without

@@ -202,6 +202,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "itoa",
+ "libc",
+ "lz4-sys",
  "memmap2",
  "parking_lot",
  "prost",
