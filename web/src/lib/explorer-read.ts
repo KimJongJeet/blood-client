@@ -2648,6 +2648,7 @@ export function parseStateAddressAccount(raw: unknown): ParsedStateAddressAccoun
  * Parses Blood State NVMe `GET /state/tokens/<address>?limit=200` JSON into sorted non-zero
  * `ExplorerNvmeToken` entries enriched with Blood SVM `positions` metadata and valuation.
  * Zero-balance empty ATAs are filtered out of `tokens` and counted in `emptyCount`.
+ * A list that was refused or cut before the first token is null: nobody knows whether there is one.
  */
 export function parseStateAddressTokens(
   raw: unknown,
@@ -2754,6 +2755,7 @@ export function parseStateAddressTokens(
     return a.mint.localeCompare(b.mint) || a.pubkey.localeCompare(b.pubkey);
   });
 
+  if (!complete && tokens.length === 0) return null;
   return {
     slot,
     complete,

@@ -389,14 +389,15 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
         }
       : {
           label: "Tracked Holdings",
+          // Without the list, none that were seen here does not mean that there are none.
           value:
             stats.holdingsUsd > 0
               ? dollars(stats.holdingsUsd)
               : stats.holdingsCount > 0
                 ? "<$0.01"
-                : "$0",
+                : "-",
           tone: stats.holdingsCount > 0 ? "text-bone" : "text-white/50",
-          sub: `${count(stats.holdingsCount)} ${stats.holdingsCount === 1 ? "coin" : "coins"}`,
+          sub: stats.holdingsCount > 0 ? `${count(stats.holdingsCount)} ${stats.holdingsCount === 1 ? "coin" : "coins"}` : "-",
         };
 
     return [
@@ -1456,14 +1457,8 @@ function AddressNvmeTokensTable({
   if (tokens.length === 0) {
     return (
       <ExplorerEmpty
-        title={loaded ? "No SPL or Token-2022 balances" : "NVMe token index unavailable"}
-        detail={
-          !loaded
-            ? "Blood State's NVMe token index did not return balances for this address."
-            : complete === false
-              ? "The NVMe token index is still syncing additional token accounts for this address."
-              : "No non-zero SPL or Token-2022 token accounts are currently held by this address in Blood State's NVMe index."
-        }
+        title={loaded ? "No SPL or Token-2022 balances" : "The tokens cannot be read right now"}
+        detail={loaded ? "No non-zero SPL or Token-2022 token accounts are currently held by this address in Blood State's NVMe index." : undefined}
       />
     );
   }
@@ -1481,7 +1476,7 @@ function AddressNvmeTokensTable({
             ·
           </span>
           <span className="text-white/45">
-            Blood State NVMe{complete === false ? " (partial snapshot)" : ""}
+            Blood State NVMe
           </span>
         </span>
         {tokens.length > 8 && (
@@ -1696,12 +1691,8 @@ function AddressNvmeSignaturesTable({
   if (signatures.length === 0) {
     return (
       <ExplorerEmpty
-        title={loaded ? "No on-chain signatures indexed" : "NVMe signature index unavailable"}
-        detail={
-          loaded
-            ? "Recent transactions involving this address in Blood State's NVMe signature index will appear here."
-            : "Blood State's NVMe signature index did not return transaction history for this address."
-        }
+        title={loaded ? "No on-chain signatures indexed" : "The signatures cannot be read right now"}
+        detail={loaded ? "Recent transactions involving this address in Blood State's NVMe signature index will appear here." : undefined}
       />
     );
   }

@@ -135,8 +135,14 @@ test("after a swap a wallet shows what the engine has seen, long before the next
 test("a list that nobody can read is not an empty wallet, and without the SOL there is no wallet at all", async () => {
   const only = await wallet({ "/state/accounts": state({ ...chain, ...me }) });
   assert.deepEqual([only.status, only.body.sol, only.body.tokens, only.body.complete], [200, "2500000000", [], false]);
+  // The list of a wallet with very many tokens is cut, refused, or takes longer than anybody waits.
   const part = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: listed("7000000", false) });
   assert.deepEqual([held(part.body), part.body.complete], [[[BLOOD, "7000000"]], false]);
+  const refused = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: () => ({ slot: X, complete: false, total: null, tokens: [] }) });
+  assert.deepEqual([refused.status, refused.body.sol, refused.body.tokens, refused.body.complete], [200, "2500000000", [], false]);
+  const slow = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: mute });
+  assert.deepEqual([slow.status, slow.body.sol, slow.body.tokens, slow.body.complete], [200, "2500000000", [], false]);
+  assert.ok(slow.ms < 4_000, `${slow.ms}`);
   const none = await wallet({ [`/state/tokens/${ME}`]: listed("7000000") });
   assert.deepEqual([none.status, none.body], [502, { error: "The wallet cannot be read right now." }]);
 });

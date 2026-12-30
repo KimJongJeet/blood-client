@@ -458,19 +458,20 @@ function ExternalAccount({
 }) {
   const held = useHoldings();
   const common = useCommon();
-  const [fetched, setFetched] = useState<{ address: string | null; sol: bigint | null; tokens: Held[] }>({
+  const [fetched, setFetched] = useState<{ address: string | null; sol: bigint | null; tokens: Held[]; whole: boolean }>({
     address: null,
     sol: null,
     tokens: [],
+    whole: false,
   });
 
   // Fetch external wallet holdings directly when it is not the active global signer (e.g. while Instant mode is active).
   useEffect(() => {
     if (held.owner === address && held.sol !== null) return;
     let active = true;
-    void ask<{ sol: string; tokens: Held[] }>(`/api/wallet/${address}`)
+    void ask<{ sol: string; tokens: Held[]; complete: boolean }>(`/api/wallet/${address}`)
       .then((data) => {
-        if (active) setFetched({ address, sol: BigInt(data.sol), tokens: data.tokens });
+        if (active) setFetched({ address, sol: BigInt(data.sol), tokens: data.tokens, whole: data.complete });
       })
       .catch(() => {
         // Leave last known values if RPC fetch fails.
@@ -481,7 +482,7 @@ function ExternalAccount({
   }, [address, held.owner, held.sol]);
 
   const sol = held.owner === address ? held.sol : fetched.address === address ? fetched.sol : null;
-  const tokens = held.owner === address ? held.tokens : fetched.address === address ? fetched.tokens : [];
+  const { tokens, whole } = held.owner === address ? held : fetched;
   const solana = common.find(({ mint }) => mint === SOL_MINT);
   const rows: Held[] = sol === null || !solana ? [] : [{ ...solana, amount: String(sol) }, ...tokens.filter(({ mint }) => mint !== SOL_MINT)];
   const total = rows.reduce((sum, { price, amount, decimals }) => sum + (price ?? 0) * toNumber(amount, decimals), 0);
@@ -539,6 +540,7 @@ function ExternalAccount({
             </li>
           );
         })}
+        {rows.length === 1 && !whole && <li className="flex min-h-[56px] items-center px-1 text-[15px] text-white/60">The tokens cannot be read right now.</li>}
       </ul>
 
       <div className="mt-3 grid grid-cols-2 gap-3 text-[16px] font-semibold">

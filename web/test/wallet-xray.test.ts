@@ -991,6 +991,14 @@ test("parseStateAddressTokens parses SPL & Token-2022 entries, enriches SVM posi
   assert.equal(parseStateAddressTokens({ slot: 100 }), null);
 });
 
+test("a token list that was refused is not one without tokens", () => {
+  assert.equal(parseStateAddressTokens({ slot: 100, complete: false, total: null, tokens: [] }), null);
+  assert.deepEqual(parseStateAddressTokens({ slot: 100, complete: true, total: 0, tokens: [] })?.tokens, []);
+  const row = { pubkey: WALLET_A, mint: WALLET_C, amount: "5", decimals: 0, program: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" };
+  // One that was cut shows what is there, and none of it may be all that was looked at.
+  assert.deepEqual([1, 0].map((n) => parseStateAddressTokens({ slot: 100, complete: false, total: 4_312, tokens: [{ ...row, amount: String(n) }] })?.tokens.length), [1, undefined]);
+});
+
 test("parseStateAddressSignatures parses NVMe signature entries, preserves 3-state status/execVerified/ok/err, deduplicates, and rejects malformed items", () => {
   const parsed = parseStateAddressSignatures({
     slot: 345_720_000,

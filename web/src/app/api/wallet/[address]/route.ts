@@ -14,8 +14,8 @@ export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 /** So many token accounts of a wallet are listed, and so many of them the engine is asked about. */
 const [MOST_LISTED, MOST_ASKED] = [1_000, 300];
-/** The list of a wallet that has hundreds of thousands of them takes this long. */
-const LIST_MS = 9_000;
+/** A list that takes longer, of a wallet with tens of thousands of them, is left out. The SOL does not wait for it. */
+const LIST_MS = 2_500;
 /** The pools only tell whether a token is a share of one of them. */
 const POOLS_MS = 1_000;
 

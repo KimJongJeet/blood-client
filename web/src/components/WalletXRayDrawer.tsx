@@ -564,7 +564,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                       Tokens
                     </dt>
                     <dd className="mt-1 truncate font-mono text-[14px] font-semibold tabular-nums text-bone">
-                      {count(tokenCount)}
+                      {tokenCount > 0 || activeData.nvmeTokens ? count(tokenCount) : "-"}
                       {activeData.nvmeTokensComplete === false ? "+" : ""}
                     </dd>
                     <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/40">
@@ -723,6 +723,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                   {tab === "tokens" && (
                     <XRayTokensList
                       nvmeTokens={nvmeTokens}
+                      unread={!activeData.nvmeTokens}
                       positions={fallbackPositions}
                       rpcTokens={activeData.rpcTokens}
                       positionByMint={positionByMint}
@@ -780,12 +781,15 @@ export function WalletXRayDrawer(): React.JSX.Element {
 
 function XRayTokensList({
   nvmeTokens,
+  unread,
   positions,
   rpcTokens,
   positionByMint,
   onNavigate,
 }: {
   nvmeTokens: ExplorerNvmeToken[];
+  /** Nobody could read the list. */
+  unread: boolean;
   positions: ExplorerAddressPosition[];
   rpcTokens: { mint: string; amount: number }[];
   positionByMint: ReadonlyMap<string, ExplorerAddressPosition>;
@@ -949,10 +953,12 @@ function XRayTokensList({
 
   return (
     <div className="px-6 py-12 text-center">
-      <p className="text-[13.5px] font-semibold text-bone">No token holdings</p>
-      <p className="mt-1 text-[12px] text-white/45">
-        No non-zero SPL or Token-2022 balances indexed for this wallet.
-      </p>
+      <p className="text-[13.5px] font-semibold text-bone">{unread ? "The tokens cannot be read right now" : "No token holdings"}</p>
+      {!unread && (
+        <p className="mt-1 text-[12px] text-white/45">
+          No non-zero SPL or Token-2022 balances indexed for this wallet.
+        </p>
+      )}
     </div>
   );
 }
