@@ -25,9 +25,11 @@ const time = (v: unknown): number | null => {
 /** The stretches of time that end a row, and how many seconds they last. */
 const STRETCHES: readonly [name: Frame, lasts: number][] = [["5m", 300], ["1h", 3_600], ["6h", 21_600], ["24h", 86_400]];
 
+/** What a coin costs in the coin that it is paired with, and the block that this is of. */
+export type Latest = { price: number; slot: number };
 /** A coin as our node reckons it. `whole`: the node has seen every trade since the first one. `full` are the stretches of time that it has seen from their
  *  beginning; in the others there was more than it knows. */
-export type Ours = { market: Market; whole: boolean; full: readonly Frame[] };
+export type Ours = { market: Market; whole: boolean; full: readonly Frame[]; latest: Latest | null };
 /** `at` is when the last block was made, `since` when the node began to count, `sol` what a SOL costs in dollars. */
 export type OurCoins = { at: number; since: number; sol: number | null; coins: Ours[] };
 
@@ -48,8 +50,21 @@ function stretch(v: unknown): Stats {
   };
 }
 
+function latestOf(price: unknown, at: unknown): Latest | null {
+  const [cost, slot] = [number(price), whole(at)];
+  return cost && slot ? { price: cost, slot } : null;
+}
+
+/** Answers do not come in the order of the blocks that they are of. A coin costs what the latest of them says, and all else comes out of its row. */
+export function priced(ours: Ours, latest: Latest | null | undefined): Ours {
+  const { market, latest: its } = ours;
+  if (!latest || !its || latest.slot <= its.slot) return ours;
+  const now = (worth: number | null) => worth && (worth * latest.price) / its.price;
+  return { ...ours, latest, market: { ...market, price: now(market.price), cap: now(market.cap), fdv: now(market.fdv) } };
+}
+
 function readRow(row: unknown[], at: number, since: number): Ours | null {
-  const [mint, called, ticker, made, price, , coins, liquidity, holders, top, dev, early, curve, bonded, pool, , maker, makerCoins, makerBonded, mayhem] = row;
+  const [mint, called, ticker, made, price, own, coins, liquidity, holders, top, dev, early, curve, bonded, pool, , maker, makerCoins, makerBonded, mayhem] = row;
   if (!isAddress(mint)) return null;
   const [name, symbol] = [text(called, 60), text(ticker, 20)];
   const [cost, supply, born] = [number(price) || null, number(coins, 0, MANY) || null, time(made)];
@@ -63,6 +78,7 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
   return {
     whole: seen,
     full: STRETCHES.filter(([, lasts]) => seen || since + lasts * 1000 <= at).map(([frame]) => frame),
+    latest: latestOf(own, row[27]),
     market: {
       mint,
       name: name || symbol || short(mint, 4),
@@ -227,7 +243,7 @@ export function readOurTraders(answer: unknown): Trader[] | null {
 }
 
 /** Candles of the market cap or the price, in dollars or SOL. The node keeps them in what the coin trades against, together with what that cost. */
-export function readOurCandles(answer: unknown, { what, unit }: Pick<Cut, "what" | "unit">): { whole: boolean; candles: Candle[] } | null {
+export function readOurCandles(answer: unknown, { what, unit }: Pick<Cut, "what" | "unit">): { whole: boolean; candles: Candle[]; latest: Latest | null } | null {
   const page = record(answer);
   if (!Array.isArray(page.candles)) return null;
   const [supply, sol] = [number(page.supply, 0, MANY) ?? 0, number(page.sol) ?? 0];
@@ -238,7 +254,7 @@ export function readOurCandles(answer: unknown, { what, unit }: Pick<Cut, "what"
     if (!at || !open || !close || !times) return [];
     return [{ time: at, open: open * times, high: Math.max(high, open, close) * times, low: Math.min(low || open, open, close) * times, close: close * times, volume: volume * money }];
   });
-  return { whole: isWhole(page), candles };
+  return { whole: isWhole(page), candles, latest: latestOf(list(page.candles.at(-1))[4], page.knownSlot) };
 }
 
 /** What the coin itself says: its names, and the address of the page where its maker has put the rest. */

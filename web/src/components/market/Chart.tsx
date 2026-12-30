@@ -1,10 +1,10 @@
 "use client";
 
 import { ArrowLineRight, BellRinging, X } from "@phosphor-icons/react";
-import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Cut } from "@/lib/candles";
 import { plain } from "@/lib/format";
-import type { Market } from "@/lib/market";
+import { type Market, marketNow } from "@/lib/market";
 import { age, amount, dollars, price } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { hasChart, type Now } from "@/lib/unread/merge";
@@ -78,8 +78,13 @@ function Board({
 }: ChartProps) {
   const box = useRef<HTMLDivElement>(null);
   const tracks = useRef(new Map<string, Track>());
-  const now = useRef<Now | null>(null);
-  now.current = market?.elsewhere && market.price ? { price: market.price, supply: market.supply, sol } : null;
+  // An answer that has just come may be later than what stands on the page.
+  const now = useRef<() => Now | null>(() => null);
+  now.current = () => {
+    const its = market?.elsewhere ? market : (marketNow(mint) ?? market);
+    return its?.price ? { price: its.price, supply: its.supply, sol } : null;
+  };
+  const move = useRef<() => void>(undefined);
   const [drawing, setDrawing] = useState<Drawing | null>(null);
   const [state, setState] = useState<State>("wait");
   const choice = useChoice(market);
@@ -140,9 +145,14 @@ function Board({
   }, [drawing, showVolume, market?.elsewhere, showGrid, showWatermark, hideAll]);
 
   useEffect(() => {
-    if (drawing && step && shown) return follow(drawing, tracks.current, { mint, step, what, unit }, () => now.current, setState);
-    drawing?.clear();
+    if (!drawing || !step || !shown) return drawing?.clear();
+    const following = follow(drawing, tracks.current, { mint, step, what, unit }, () => now.current(), setState);
+    move.current = following.move;
+    return following.stop;
   }, [drawing, mint, step, what, unit, shown]);
+
+  // The last candle ends at the price that the head of the page shows, in the same moment.
+  useLayoutEffect(() => move.current?.(), [market?.price, market?.supply, sol]);
 
   const ticker = plain(market?.symbol ?? "", 12);
   useEffect(() => drawing?.name(ticker), [drawing, ticker]);

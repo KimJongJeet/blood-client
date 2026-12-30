@@ -1,4 +1,4 @@
-import { type OurTrades, readOurTrades } from "./ours-read.ts";
+import { type Latest, type OurTrades, readOurTrades } from "./ours-read.ts";
 
 // A coin's candles: served strictly by our own Blood SVM engine (`/api/candles/[mint]` -> `/api/market/candles`).
 
@@ -83,7 +83,7 @@ export function mergeCandleSeries(older: readonly Candle[], newer: readonly Cand
 }
 
 /** Candles computed directly by our Blood SVM engine, via `/api/candles/[mint]`. Null if it knows of none. Throws if nobody answers. */
-export async function fromOurs(cut: Cut, count: number, before: number | null, signal: AbortSignal): Promise<{ whole: boolean; candles: Candle[] } | null> {
+export async function fromOurs(cut: Cut, count: number, before: number | null, signal: AbortSignal): Promise<{ whole: boolean; candles: Candle[]; latest: Latest | null } | null> {
   if (signal.aborted) return null;
   const clamped = Math.min(Math.max(Math.round(count), 1), 1000);
   const params = new URLSearchParams({
@@ -101,8 +101,9 @@ export async function fromOurs(cut: Cut, count: number, before: number | null, s
   const response = await fetch(`/api/candles/${encodeURIComponent(cut.mint)}?${params.toString()}`, within(signal, OURS_TIMEOUT_MS));
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`/api/candles says ${response.status}`);
-  const body = (await response.json()) as { whole?: unknown; candles?: unknown };
-  return { whole: body.whole === true, candles: clean(body.candles) };
+  const { whole, candles, latest } = (await response.json()) as { whole?: unknown; candles?: unknown; latest?: Partial<Latest> | null };
+  const known = good(latest?.price) && good(latest?.slot) ? { price: latest.price, slot: latest.slot } : null;
+  return { whole: whole === true, candles: clean(candles), latest: known };
 }
 
 /** Where the last candle stands that began at `time` or before, or -1. */

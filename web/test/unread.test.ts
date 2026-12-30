@@ -124,6 +124,10 @@ test("the candles end at what the coin costs now", () => {
   assert.deepEqual(untilNow([candle], cut, now, 780_000), [candle, { time: 780, open: 2, high: 2.5, low: 2, close: 2.5, volume: 0 }]);
   assert.deepEqual(untilNow([candle], cut, { ...now, price: 0.5 }, 700_000)[1], { time: 660, open: 2, high: 2, low: 0.5, close: 0.5, volume: 0 });
   assert.equal(untilNow([candle], { ...cut, what: "cap" }, now, 600_000)[0].close, 25);
+  // It costs what it did, or as good as that: no trade, no candle.
+  const all = [candle];
+  for (const price of [2, 2.0019]) assert.equal(untilNow(all, cut, { ...now, price }, 780_000), all);
+  assert.deepEqual([untilNow(all, cut, { ...now, price: 2 }, 659_000) === all, untilNow(all, cut, { ...now, price: 2.0019 }, 659_000)[0].close], [true, 2.0019]);
   assert.equal(untilNow([candle], { ...cut, what: "cap", unit: "sol" }, now, 600_000)[0].close, 0.5);
   // Nobody says what it costs, or what a SOL does.
   assert.deepEqual([untilNow([candle], cut, null, 780_000), untilNow([candle], { ...cut, unit: "sol" }, { ...now, sol: null }, 780_000), untilNow([], cut, now)], [[candle], [candle], []]);
@@ -136,7 +140,8 @@ test("the engine's own numbers stand wherever there is enough behind its price, 
   assert.deepEqual([market === its, main, pools?.pools.length], [true, null, 4]);
   // No other pools, or nobody has said yet.
   assert.deepEqual(withUnread(its, LITTLE, undefined, null), { market: its, pools: LITTLE, main: null });
-  assert.equal(withUnread(its, LITTLE, undefined, undefined).market, its);
+  // Its price stands at once, and what lies in all its pools once all of them are known.
+  assert.deepEqual(withUnread(its, LITTLE, undefined, undefined), { market: { ...its, liquidity: null }, pools: { ...LITTLE, liquidity: null }, main: null });
   assert.deepEqual(says(withUnread(row(), LITTLE, undefined, null).market), says(row()));
 });
 
@@ -165,5 +170,5 @@ test("a pool is as deep as its smaller side, and a price with next to nothing be
 test("only a coin that is older than the engine and large, or has next to nothing where the engine looks, is asked about", () => {
   const made = NOW - 3_600;
   assert.deepEqual([row(), row({ 7: 1_650_000, 29: 0 }), row({ 4: 0.0005, 7: 60_000, 29: 0 }), row({ 3: made })].map((market) => mayHave(market, LITTLE)), [true, true, false, false]);
-  assert.deepEqual([mayHave(null, null), mayHave(null, LITTLE), mayHave(null, { ...LITTLE, pools: [] })], [false, false, true]);
+  assert.deepEqual([mayHave(null, null), mayHave(null, LITTLE), mayHave(null, { ...LITTLE, pools: [] })], [undefined, undefined, true]);
 });

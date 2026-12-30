@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { due, LANES, type Lane, MOST, rank, wait, type Want } from "./market-plan";
 import { isAddress, merge, record, SOL } from "./market-read";
 import { ourCoins } from "./ours";
-import { both, type OurCoins, type Ours } from "./ours-read";
+import { both, type Latest, type OurCoins, type Ours, priced } from "./ours-read";
 import { polled } from "./polled";
 
 // Live prices, volumes, holders and stats come strictly from our own Blood node (`/api/market/*`),
@@ -95,6 +95,9 @@ const ABOUT_QUEUE_MAX = 24;
 let known = NOTHING;
 let ourSol: number | null = null;
 const oursByMint = new Map<string, Ours>();
+/** What each coin cost in the latest block that anybody has told us about. */
+const prices = new Map<string, Latest>();
+const later = (mint: string, { slot }: Latest) => slot > (prices.get(mint)?.slot ?? 0);
 const aboutByMint = new Map<string, AboutMeta>();
 const aboutAsked = new Set<string>();
 const aboutQueue: string[] = [];
@@ -117,7 +120,7 @@ function prune(next: Map<string, Market>) {
   for (const mint of next.keys()) {
     if (next.size <= REMEMBERED * 0.8) break;
     if (!wanted.has(mint)) {
-      for (const map of [next, oursByMint, aboutByMint, asked]) map.delete(mint);
+      for (const map of [next, oursByMint, prices, aboutByMint, asked]) map.delete(mint);
       aboutAsked.delete(mint);
     }
   }
@@ -237,12 +240,27 @@ function learnOurs(page: OurCoins | null) {
   }
   const touched: string[] = [];
   for (const one of page.coins) {
-    oursByMint.set(one.market.mint, one);
-    touched.push(one.market.mint);
+    const { market: { mint }, latest } = one;
+    oursByMint.set(mint, priced(one, prices.get(mint)));
+    if (latest && later(mint, latest)) prices.set(mint, latest);
+    touched.push(mint);
   }
   if (touched.length) commit(touched);
   else if (solChanged) notify();
 }
+
+/** The candles of a coin come more often than its row. If they are of a later block, the whole page has the price from there. */
+export function hear(mint: string, latest: Latest) {
+  if (!later(mint, latest)) return;
+  prices.set(mint, latest);
+  const had = oursByMint.get(mint);
+  if (!had) return;
+  oursByMint.set(mint, priced(had, latest));
+  commit([mint]);
+}
+
+/** What is known of a coin at this moment. */
+export const marketNow = (mint: string): Market | null => known.get(mint) ?? null;
 
 async function fetchOurs(lane: Lane, mints: string[]): Promise<string[]> {
   const seen = new Set<string>();

@@ -1,4 +1,5 @@
 import { type Candle, type Cut, fromOurs, lasts, mergeCandleSeries } from "@/lib/candles";
+import { hear } from "@/lib/market";
 import { type Now, untilNow } from "@/lib/unread/merge";
 import type { Drawing, Track } from "./draw";
 
@@ -25,8 +26,8 @@ const bloodState = new WeakMap<Track, BloodMeta>();
 const keyOf = ({ step, what, unit }: Cut) => `${step} ${what} ${unit}`;
 
 /** Shows a cut and keeps it up to date strictly from Blood SVM. `tracks` holds what was shown of the coin before, and `now` says what the
- *  coin costs if its last candle does not. */
-export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, now: () => Now | null, tell: (state: State) => void): () => void {
+ *  coin costs on the rest of the page. `move` is for whoever knows that this has changed. */
+export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, now: () => Now | null, tell: (state: State) => void): { stop: () => void; move: () => void } {
   const end = new AbortController();
   const { signal } = end;
   let track = tracks.get(keyOf(cut));
@@ -47,6 +48,7 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, n
 
     const own = await fromOurs(cut, count, null, signal);
     if (signal.aborted) return;
+    if (own?.latest) hear(cut.mint, own.latest);
     // A node that knows nothing of the coin any more does not take back what is on the chart.
     if (!own && track?.candles.length) return;
 
@@ -88,9 +90,9 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, n
     const own = await fromOurs(cut, count, null, signal);
     if (signal.aborted) return;
     if (!own) return begin();
+    if (own.latest) hear(cut.mint, own.latest);
     if (own.whole && !known.ours) known.ours = true;
-    const fresh = untilNow(now() ? mergeCandleSeries(known.candles.slice(-count), own.candles) : own.candles, cut, now());
-    if (signal.aborted) return;
+    const fresh = untilNow(mergeCandleSeries(known.candles.slice(-count), own.candles), cut, now());
     known.asked = asked;
     drawing.add(known, fresh);
   };
@@ -175,10 +177,16 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, n
   }
   void round();
 
-  return () => {
+  const stop = () => {
     end.abort();
     clearTimeout(timer);
     document.removeEventListener("visibilitychange", back);
     drawing.edge = () => {};
   };
+  const move = () => {
+    const last = track?.candles.slice(-1) ?? [];
+    const fresh = untilNow(last, cut, now());
+    if (track && fresh !== last && !signal.aborted) drawing.add(track, fresh);
+  };
+  return { stop, move };
 }

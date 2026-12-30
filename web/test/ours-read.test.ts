@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { both, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurPools, readOurTraders, readOurTrades, stillOnCurve } from "../src/lib/ours-read.ts";
+import { both, priced, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurPools, readOurTraders, readOurTrades, stillOnCurve } from "../src/lib/ours-read.ts";
 import type { Market } from "../src/lib/market.ts";
 
 const MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
@@ -51,6 +51,24 @@ test("shows no market cap if next to no money lies behind the price", () => {
   assert.equal(hollow.fdv, null);
   // Everything else about it stays.
   assert.deepEqual({ ...hollow, cap: real.cap, fdv: real.fdv }, real);
+});
+
+test("a coin costs what the latest block says, whichever answer that came with", () => {
+  const read = (price: number | null, own: number | null, ...slot: number[]) =>
+    readCoins({ at: 1_800_004_000, since: 1_800_000_000, sol: 50, rows: [[MINT, "Blood", "BLOOD", 0, price, own, 1_000_000_000, 12_000, null, null, null, null, 100, 0, null, null, null, 0, 0, 0, 1_800_003_990, stat, stat, stat, stat, stat, 1_800_004_000, ...slot]] })!.coins[0];
+  const { latest } = readOurCandles({ whole: 1, supply: 1_000_000_000, sol: 50, knownSlot: 400_000_007, candles: [[1_800_003_900, 0.00001, 0.00002, 0.00001, 0.000011, 10, 49], [1_800_003_960, 0.000011, 0.000013, 0.00001, 0.000012, 10, 50]] }, { what: "cap", unit: "sol" })!;
+  assert.deepEqual(latest, { price: 0.000012, slot: 400_000_007 });
+
+  const row = read(0.0005, 0.00001, 400_000_000);
+  const { market, ...rest } = priced(row, latest);
+  assert.deepEqual([market.price, market.cap, market.fdv].map((worth) => Number(worth?.toPrecision(12))), [0.0006, 600_000, 600_000]);
+  assert.deepEqual([market.liquidity, market.stats, rest.latest], [row.market.liquidity, row.market.stats, latest]);
+  // An answer of the same block, or of one before, takes nothing back.
+  for (const slot of [400_000_007, 400_000_008]) { const own = read(0.0005, 0.00001, slot); assert.equal(priced(own, latest), own); }
+  // A coin whose price nobody can tell has none because of its candles either.
+  assert.equal(priced(read(null, 0.00001, 400_000_000), latest).market.price, null);
+  for (const own of [read(0.0005, null, 400_000_000), read(0.0005, 0.00001)]) assert.equal(priced(own, latest), own);
+  assert.equal(readOurCandles({ whole: 0, supply: 1, sol: 50, knownSlot: 400_000_007, candles: [] }, { what: "cap", unit: "usd" })!.latest, null);
 });
 
 test("merges our live figures over external metadata and respects timeframe coverage", () => {

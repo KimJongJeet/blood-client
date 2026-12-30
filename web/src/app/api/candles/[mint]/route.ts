@@ -187,7 +187,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
         if (candles.length > 0) {
           writeWarmEntry(cacheKey, parsed.whole, candles, before, now);
           return Response.json(
-            { whole: parsed.whole, candles, source: "blood-svm" },
+            { whole: parsed.whole, candles, latest: before === null ? parsed.latest : null, source: "blood-svm" },
             { status: 200, headers: BLOOD_HEADERS },
           );
         }

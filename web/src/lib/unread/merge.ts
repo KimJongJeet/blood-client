@@ -21,9 +21,9 @@ export function worthOf([deepest]: readonly UnreadPool[], supply: number | null)
 
 /** A coin that is worth this much may have most of its money in such pools, although the engine reads another one. */
 const LARGE = 1_000_000;
-/** Whether a coin may have any. What the engine has seen from its first trade on is traded where it looks. */
-export const mayHave = (market: Market | null, pools: Pools | null): boolean =>
-  market ? market.made === null && (market.cap === null || market.cap >= LARGE) : pools?.pools.length === 0;
+/** Whether a coin may have any, undefined as long as nothing is known of it. What the engine has seen from its first trade on is traded where it looks. */
+export const mayHave = (market: Market | null, pools: Pools | null): boolean | undefined =>
+  market ? market.made === null && (market.cap === null || market.cap >= LARGE) : pools?.pools.length === 0 || undefined;
 
 /** Traders keep the price of a small pool this close to that of the deepest one, as long as somebody looks after it. */
 const CLOSE = 0.03;
@@ -59,8 +59,10 @@ type Whole = { market: Market | null; pools: Pools | null; main: UnreadPool | nu
  * there are any.
  */
 export function withUnread(market: Market | null, pools: Pools | null, token: Token | null | undefined, unread: Unread | null | undefined): Whole {
-  if (unread === undefined && market && market.cap === null) {
-    return { market: { ...market, price: null, liquidity: null, stats: NO_STATS, minute: undefined, elsewhere: null }, pools: pools && { ...pools, liquidity: null }, main: null };
+  // What may turn into another number in a moment is not there yet.
+  if (unread === undefined) {
+    const empty = market?.cap === null ? { price: null, stats: NO_STATS, minute: undefined, elsewhere: null } : {};
+    return { market: market && { ...market, liquidity: null, ...empty }, pools: pools && { ...pools, liquidity: null }, main: null };
   }
   // Once the engine reads such a pool itself, it stands in its own list.
   const known = new Set(pools?.pools.map(({ address }) => address));
@@ -86,12 +88,15 @@ export function withUnread(market: Market | null, pools: Pools | null, token: To
 
 /** What the coin costs now, and what turns that into what a chart shows. */
 export type Now = { price: number; supply: number | null; sol: number | null };
-/** Candles that end at what the coin costs now. If nobody has traded since the last one, there is one more. */
+/** SOL moves all the time, and the price of a coin in dollars with it. Less than this is not worth a candle. */
+const MOVED = 0.001;
+/** Candles that end at what the coin costs now. If nobody has traded since the last one and it costs something else, there is one more. */
 export function untilNow(candles: Candle[], { step, what, unit }: Cut, now: Now | null, at = Date.now()): Candle[] {
   const last = candles.at(-1);
   const close = now ? (now.price * (what === "cap" ? (now.supply ?? 0) : 1)) / (unit === "sol" ? (now.sol ?? 0) : 1) : 0;
   if (!last || !Number.isFinite(close) || close <= 0) return candles;
   const time = Math.floor(at / 1000 / lasts(step)) * lasts(step);
+  if (last.time < time ? Math.abs(close / last.close - 1) < MOVED : last.close === close) return candles;
   const { open, high, low, volume } = last.time < time ? { open: last.close, high: last.close, low: last.close, volume: 0 } : last;
   const end = { time: Math.max(last.time, time), open, high: Math.max(high, close), low: Math.min(low, close), close, volume };
   return [...(last.time < time ? candles : candles.slice(0, -1)), end];
