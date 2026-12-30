@@ -120,6 +120,15 @@ test("it failed, or nobody says anything for a minute", async () => {
   assert.ok(silence.took >= 60_000 && silence.took < 62_000);
 });
 
+test("once it is in a block, whoever waits hears how it went even if that takes more than a minute", async () => {
+  const { end, took } = await play({ node: () => read(700), rpc: (at) => ({ status: at < 85_000 ? "unknown" : "done", slot: SLOT }) });
+  assert.equal(end, `${SENT} In block 486,871,228, 0.7 s after it was sent.`);
+  assert.ok(took >= 85_000 && took < 88_000);
+  const nobody = await play({ node: () => read(700), rpc: () => ({ status: "unknown", slot: SLOT }) });
+  assert.match(nobody.end, /^No: It is in block 486,871,228, but nobody has said yet whether it went through\./);
+  assert.ok(nobody.took >= 150_000 && nobody.took < 153_000);
+});
+
 test("only our node's own page is read", () => {
   assert.deepEqual(readSent({ leaders: 2, signature: "S", state: "waiting" }), { leaders: 2, over: false });
   assert.deepEqual(readSent({ leaders: 0, state: "over" }), { leaders: 0, over: true });

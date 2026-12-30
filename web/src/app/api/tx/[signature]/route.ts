@@ -68,6 +68,7 @@ function hasUnverifiedFlag(obj: Record<string, unknown>): boolean {
  * - Immediately classifies any `ok: false` or non-null `err` / `meta.err` as `"failed"`.
  * - Classifies `execVerified: false`, `meta: null`, `bloodUnverified: true`, `verified: false`,
  *   `executed: false`, or any response lacking explicit execution confirmation as `"unverified"`.
+ * - The engine names the units of what it has run. Without any it has only seen the transaction.
  */
 function inspectSvmTx(raw: unknown, expectedSignature: string): TierInspection {
   if (!isPlainObject(raw)) return { kind: "none" };
@@ -110,6 +111,7 @@ function inspectSvmTx(raw: unknown, expectedSignature: string): TierInspection {
     raw.executed === true ||
     inner.verified === true ||
     raw.verified === true ||
+    (typeof inner.units === "number" && inner.units > 0) ||
     hasVerifiedMeta;
 
   if (okTrue && slot !== undefined && explicitlyExecuted) {
@@ -163,11 +165,11 @@ function inspectStateTx(raw: unknown, expectedSignature: string): TierInspection
     return slot !== undefined || raw.found === true ? { kind: "unverified", slot } : { kind: "none" };
   }
 
-  if (rawErr !== null || raw.ok === false || raw.ok === 0) {
+  if (rawErr !== null || raw.ok === false || raw.ok === 0 || raw.status === "failed") {
     return { kind: "failed", slot, err: rawErr ?? { Custom: 0 }, logs };
   }
 
-  if (raw.ok === true || raw.ok === 1 || (metaObj !== null && metaObj.err === null)) {
+  if (raw.ok === true || raw.ok === 1 || raw.status === "ok" || (metaObj !== null && metaObj.err === null)) {
     return { kind: "verified_done", slot };
   }
 
@@ -222,48 +224,22 @@ export async function GET(request: Request, { params }: RouteContext<"/api/tx/[s
   const svm = inspectSvmTx(parseJsonSafe(svmBody), signature);
   const state = inspectStateTx(parseJsonSafe(stateBody), signature);
 
-  // 1. Blood SVM or Blood State explicitly verified execution success.
-  if (svm.kind === "verified_done") {
-    return Response.json(
-      { status: "done", slot: svm.slot ?? state.slot ?? node?.slot, node } satisfies VerifiedLook,
-      {
-        headers: {
-          "cache-control": "no-store",
-          "X-Blood-Source": "blood-svm",
-          "X-Blood-Rpc-Calls": "0",
-          "X-Blood-Verified": "1",
-        },
-      },
-    );
-  }
-
-  if (state.kind === "verified_done") {
-    return Response.json(
-      { status: "done", slot: state.slot ?? svm.slot ?? node?.slot, node } satisfies VerifiedLook,
-      {
-        headers: {
-          "cache-control": "no-store",
-          "X-Blood-Source": "blood-state",
-          "X-Blood-Rpc-Calls": "0",
-          "X-Blood-Verified": "1",
-        },
-      },
-    );
-  }
-
-  // 2. Blood SVM or Blood State explicitly reported execution failure.
-  if (svm.kind === "failed") {
+  // 1. What became of it. The state server has it out of the validators' own snapshots within about a minute, and until then
+  // the engine says how it went when it ran the block.
+  for (const [source, one] of [["blood-state", state], ["blood-svm", svm]] as const) {
+    if (one.kind !== "verified_done" && one.kind !== "failed") continue;
+    const failed = one.kind === "failed";
     return Response.json(
       {
-        status: "failed",
-        error: why({ err: svm.err, logs: svm.logs }),
-        slot: svm.slot ?? state.slot ?? node?.slot,
+        status: failed ? "failed" : "done",
+        ...(failed && { error: why({ err: one.err, logs: one.logs }) }),
+        slot: one.slot ?? svm.slot ?? state.slot ?? node?.slot,
         node,
       } satisfies VerifiedLook,
       {
         headers: {
           "cache-control": "no-store",
-          "X-Blood-Source": "blood-svm",
+          "X-Blood-Source": source,
           "X-Blood-Rpc-Calls": "0",
           "X-Blood-Verified": "1",
         },
@@ -271,26 +247,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/tx/[s
     );
   }
 
-  if (state.kind === "failed") {
-    return Response.json(
-      {
-        status: "failed",
-        error: why({ err: state.err, logs: state.logs }),
-        slot: state.slot ?? svm.slot ?? node?.slot,
-        node,
-      } satisfies VerifiedLook,
-      {
-        headers: {
-          "cache-control": "no-store",
-          "X-Blood-Source": "blood-state",
-          "X-Blood-Rpc-Calls": "0",
-          "X-Blood-Verified": "1",
-        },
-      },
-    );
-  }
-
-  // 3. Query Blood Chain batch status (our own Blood RPC / Blood Node / Blood State only).
+  // 2. Query Blood Chain batch status (our own Blood RPC / Blood Node / Blood State only).
   const chainRes = await bloodGetSignatureStatuses([signature]).catch(() => null);
   const seen = chainRes?.value[0] ?? null;
   const chainSource = chainRes?.source ?? null;
@@ -331,7 +288,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/tx/[s
     );
   }
 
-  // 4. Seen by Blood Node, Blood SVM, or Blood State without verified execution (e.g. execVerified: false / meta: null / -32016):
+  // 3. Seen by Blood Node, Blood SVM, or Blood State without verified execution (e.g. execVerified: false / meta: null / -32016):
   // Return honest `"unknown"` with `unverified: true` — NEVER `"done"`, NEVER calling external RPCs.
   const knownSlot = asPositiveSlot(seen?.slot) ?? svm.slot ?? state.slot ?? node?.slot;
   if (seen || svm.kind === "unverified" || state.kind === "unverified" || node) {
@@ -360,7 +317,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/tx/[s
     );
   }
 
-  // 5. Blood services answered cleanly and have not seen this signature yet.
+  // 4. Blood services answered cleanly and have not seen this signature yet.
   if (svmBody !== undefined || stateBody !== null || chainRes !== null) {
     return Response.json(
       { status: "pending", node } satisfies VerifiedLook,

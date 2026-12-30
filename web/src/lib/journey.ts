@@ -2,7 +2,8 @@ import { Said } from "./ask.ts";
 
 // What becomes of a transaction once it is signed. Our node takes it straight to whoever leads and looks for it in the
 // blocks. If it does not turn up there in time, an RPC server sends it as well: the same signature lands only once.
-// Whether it went through is always the RPC server's word, because our node reads transactions and does not run them.
+// Whether it went through is the word of our engine, which runs the blocks, or of the validators' own snapshots, which our
+// state server reads: that takes up to a minute and a half.
 
 /** What our node knows about a transaction. */
 export interface Sent {
@@ -53,7 +54,11 @@ export interface Journey extends Omit<Sent, "over"> {
 export const HELP_MS = 4_000;
 /** A blockhash is good for 150 blocks, which is less than this. */
 export const PATIENCE_MS = 60_000;
+/** Once it is in a block, somebody will know how it went before this is over. */
+const TRUTH_MS = 150_000;
 const STEP_MS = 400;
+/** Who has the block and no word after a while asks less often. */
+const [CALM_MS, CALM_STEP_MS] = [10_000, 1_500];
 
 const count = (x: unknown) => (typeof x === "number" && Number.isSafeInteger(x) && x >= 0 ? x : undefined);
 
@@ -105,6 +110,7 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
   };
 
   const waitStep = () => {
+    const step = journey.slot !== undefined && Date.now() - start > CALM_MS ? CALM_STEP_MS : STEP_MS;
     if (live.woke) {
       live.woke = false;
       return Promise.resolve();
@@ -117,7 +123,7 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
         live.woke = false;
         resolve();
       };
-      const timer = setTimeout(done, STEP_MS);
+      const timer = setTimeout(done, step);
       live.wake = done;
     });
   };
@@ -142,7 +148,7 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
   }
 
   try {
-    for (; Date.now() - start < PATIENCE_MS; await waitStep()) {
+    for (; Date.now() - start < (journey.slot === undefined ? PATIENCE_MS : TRUTH_MS); await waitStep()) {
       live.woke = false;
       const seen = await look(signature).catch(() => null);
       if (seen) {
