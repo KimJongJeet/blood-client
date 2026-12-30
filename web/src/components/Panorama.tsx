@@ -6,8 +6,9 @@ import { usePixels } from "@/lib/use-pixels";
 
 /** The top of an inner page that is one large living picture, as on the front page: the title and one sentence stand in it,
  *  `children` is what one can do, and `over` lies over the free part of the picture. With a `card` that stands on the
- *  right, as the swap card does on the front page, and the picture is about what is left under the words. `pace` is how often a second it is painted. */
-export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 20, over, card, children }: { title: string; lead: string; show: Show; high?: string; pace?: number; over?: ReactNode; card?: ReactNode; children?: ReactNode }) {
+ *  right, as the swap card does on the front page, and the picture is about what is left under the words. With `whole` the
+ *  picture is the page: it fills the window under the menu. `pace` is how often a second it is painted. */
+export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 20, whole = false, over, card, children }: { title: string; lead: string; show: Show; high?: string; pace?: number; whole?: boolean; over?: ReactNode; card?: ReactNode; children?: ReactNode }) {
   const night = useRef<Night>(null);
   night.current ??= new Night();
   const frame = useRef<HTMLElement>(null);
@@ -38,9 +39,9 @@ export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 
 
   if (card) {
     return (
-      <header ref={frame} className="relative overflow-hidden rounded-[22px] bg-black">
+      <header ref={frame} className={`relative overflow-hidden bg-black ${whole ? "lg:flex lg:min-h-[calc(100dvh-61px)] lg:items-center" : "rounded-[22px]"}`}>
         {picture}
-        <div className={`relative grid grid-cols-[minmax(0,1fr)] gap-x-6 p-3.5 pt-9 sm:p-8 lg:grid-cols-[minmax(0,1fr)_440px] lg:p-10 xl:grid-cols-[minmax(0,1fr)_462px] xl:p-[55px] ${high}`}>
+        <div className={`relative grid grid-cols-[minmax(0,1fr)] gap-x-6 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_462px] ${whole ? "wrap py-9 lg:py-5" : `p-3.5 pt-9 sm:p-8 lg:p-10 xl:p-[55px] ${high}`}`}>
           <div className="flex flex-col max-sm:px-2">
             {said}
             <div ref={room} className="relative h-[230px] sm:h-[300px] lg:h-auto lg:min-h-[200px] lg:flex-1">{over}</div>

@@ -67,7 +67,7 @@ export function OpenPool() {
   };
 
   return (
-    <div className="card self-start rounded-[24px] border-white/14 bg-[#0a0a0b] p-3.5 pt-4 max-sm:-mx-3 sm:p-6">
+    <div className="card self-start rounded-[24px] border-white/14 bg-[#0a0a0b] p-3.5 pt-4 max-sm:-mx-3 sm:p-6 lg:[@media(height<700px)]:py-4">
       <h2 className="font-display text-[28px] leading-[1.13]">Open a pool</h2>
       {([0, 1] as const).map((i) => (
         <AmountGlass key={i} name={i ? "And" : "You put in"} token={pair[i]} text={texts[i]} onType={type(i)} onPick={pick(i)} balance={balances[i]} most={usable(pair[i], balances[i] ?? 0n, KEEP)} price={prices[i]} level={levelOf(units[i], balances[i], amounts[i] * (prices[i] ?? 1))} seconds={0.7} className={i ? "mt-2" : "mt-4"} />
@@ -82,7 +82,7 @@ export function OpenPool() {
       <Act stage={stage} onClick={() => void act()} done="The pool is open">
         Open the pool
       </Act>
-      <p className="mt-3.5 min-h-6 text-center text-[16px] text-white/65">
+      <p className="mt-3.5 min-h-6 text-center text-[16px] text-white/65 lg:[@media(height<700px)]:hidden">
         Its accounts keep about 0.004 SOL
       </p>
     </div>

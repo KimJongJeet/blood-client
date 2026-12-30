@@ -11,9 +11,10 @@ import { Way } from "./Way";
 
 const COIN_TERMINAL_PATH = /^\/(?:screener\/)?[1-9A-HJ-NP-Za-km-z]{32,44}\/?$/;
 
-/** The page ends in blood. */
+/** The page ends in blood. Not /pools: it is one window high, and nothing comes after it. */
 export function Footer() {
   const pathname = usePathname();
+  if (pathname === "/pools") return null;
   const isCoinTerminal = pathname ? COIN_TERMINAL_PATH.test(pathname) : false;
 
   return (
