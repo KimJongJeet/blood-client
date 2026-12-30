@@ -9,8 +9,8 @@ import { ADDRESS } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
 
-/** An app that shows a link waits only a moment for the picture. */
-const ANSWER_MS = 1_200;
+/** An app that shows a link gives up after some seconds, and most cards are here long before. */
+const ANSWER_MS = 3_000;
 /** So often one address may ask in a minute. The bot of a chat app comes for everybody who uses that app. */
 const MOST = 60;
 
@@ -31,7 +31,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
     const card = cardOf(mint, host.includes("localhost") ? origin : mainOf(host));
     // One that takes longer than this answer is there for the next who asks.
     after(() => card);
-    drawn = await inTime(card, ANSWER_MS, { bytes: null, seconds: 5 });
+    drawn = await inTime(card, ANSWER_MS, { bytes: null, seconds: 2 });
   }
   const headers = { "cache-control": drawn.seconds ? `public, max-age=0, s-maxage=${drawn.seconds}` : "no-store" };
   const bytes = drawn.bytes ?? (await ofTheSite());

@@ -720,7 +720,7 @@ test("proxy.ts answers preview bots with ONLY image tags (og:image + twitter:ima
     { url: "https://bloodclient.app/explorer/address/7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", host: "bloodclient.app", shows: SITE },
   ];
 
-  // Before the answer it fetches the coin's own picture, and here there is none.
+  // Before the answer it has the card drawn, and here nobody does that.
   const { fetch: realFetch } = globalThis;
   globalThis.fetch = async () => new Response(null, { status: 404 });
   t.after(() => void (globalThis.fetch = realFetch));

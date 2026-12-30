@@ -13,7 +13,7 @@ const PICTURE = "/og.jpg?v=9";
 const COIN = /^\/[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** Apps keep a picture for as long as they like, so the card of a coin gets a new address every ten minutes. */
 const CARD_MS = 600_000;
-/** So long a bot may wait for its answer while the coin's own picture is on its way to us, and so often in a minute. */
+/** So long a bot may wait for its answer while the card is drawn, and so often in a minute. */
 const [HEAD_START_MS, HEAD_STARTS] = [1_000, 60];
 const WIDTH = 1200;
 const HEIGHT = 630;
@@ -41,17 +41,17 @@ export async function proxy(request: NextRequest) {
   if (!PREVIEW_BOTS.test(request.headers.get("user-agent") ?? "")) return lead(request);
 
   const [origin, coin] = [previewOriginFor(request), coinOf(request.nextUrl.pathname, request.headers.get("host") ?? "")];
-  // A moment later the bot comes for the card. What its maker has put somewhere far away is fetched before that.
+  const picture = `${origin}${coin ? `/screener${coin}/card.jpg?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
+  // A moment later the bot comes for the card, so it is drawn right now: what belongs on it can take a while the first time.
   if (coin && !isTooMuch(request, "head-start", HEAD_STARTS)) {
-    const own = fetch(`${origin}/api/coin-image${coin}`, { signal: AbortSignal.timeout(HEAD_START_MS) });
-    await own.then((answer) => answer.arrayBuffer()).catch(() => undefined);
+    const card = fetch(picture, { signal: AbortSignal.timeout(HEAD_START_MS) });
+    await card.then((answer) => answer.arrayBuffer()).catch(() => undefined);
   }
 
   const meta = (property: string, content: string | number) =>
     `<meta property="${property}" content="${escapeAttr(String(content))}">`;
   const named = (name: string, content: string) =>
     `<meta name="${name}" content="${escapeAttr(content)}">`;
-  const picture = `${origin}${coin ? `/screener${coin}/card.jpg?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
   const tags =
     meta("og:image", picture) +
     meta("og:image:type", "image/jpeg") +

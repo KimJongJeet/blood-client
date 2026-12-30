@@ -21,6 +21,8 @@ registerHooks({
   resolve: (specifier, context, next) => next(specifier === "next/server" && (context as { parentURL?: string }).parentURL?.includes("/src/proxy.ts") ? "next/server.js" : specifier, context),
   load: (url, context, next) => {
     const [file] = url.split("?");
+    // What the pools say that our engine does not read has tests of its own.
+    if (file.endsWith("/src/lib/unread/server.ts")) return { format: "module", source: "export const readUnread = (mint) => globalThis.unread(mint);", shortCircuit: true };
     if (!file.endsWith("/src/lib/drips.ts")) return next(url, context);
     const { outputText } = ts.transpileModule(readFileSync(fileURLToPath(file), "utf8"), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
     return { format: "module", source: outputText, shortCircuit: true };
@@ -172,7 +174,7 @@ async function link(more?: Record<string, Page>) {
   return { ...home, open, questions: () => [...home.asked.values()].reduce((sum, times) => sum + times, 0) };
 }
 const FOR_A_MINUTE = "public, max-age=0, s-maxage=60";
-const FOR_A_MOMENT = "public, max-age=0, s-maxage=5";
+const FOR_A_MOMENT = "public, max-age=0, s-maxage=2";
 
 describe("the link of a coin", () => {
   test("shows its card, drawn once for everybody who asks within a minute", async () => {
@@ -205,8 +207,24 @@ describe("the link of a coin", () => {
       // The picture of the site is read from the disk only once.
       await open(OTHER);
       const { isOurs, kept, ms } = await open();
-      assert.deepEqual([isOurs, kept, ms <= 1_200], [true, FOR_A_MOMENT, true], `${ms} ms`);
+      assert.deepEqual([isOurs, kept, ms <= 1_500], [true, FOR_A_MOMENT, true], `${ms} ms`);
     }
+  });
+
+  test("has the candles even if the first question for them gets lost on its way", async () => {
+    let times = 0;
+    const answer = pages()["/market/candles/*"];
+    const whole = await (await link()).open();
+    for (const lost of [mute, (() => new Response("", { status: 502 })) as Page]) {
+      times = 0;
+      const { bytes, kept, ms } = await (await link({ "/market/candles/*": (body) => (times++ ? answer(body) : lost(body)) })).open();
+      assert.deepEqual([bytes.equals(whole.bytes), kept, times, ms <= 700], [true, FOR_A_MINUTE, 2, true], `${ms} ms`);
+    }
+    // Somebody has traded it today, so an engine that has no candle at all has not found them yet.
+    const none: Page = () => ({ at: AT, whole: 1, sol: 59, supply: 982_827_650, candles: [] });
+    assert.equal((await (await link({ "/market/candles/*": none })).open()).kept, FOR_A_MOMENT);
+    const quiet = await link({ "/market/candles/*": none, [`/market/of/${COIN}`]: () => ({ at: AT, since: 1_798_453_281, sol: 59, rows: [row({ 25: null })] }) });
+    assert.equal((await quiet.open()).kept, FOR_A_MINUTE);
   });
 
   test("does without a picture or candles that are late, and has them soon after", async () => {
@@ -214,19 +232,21 @@ describe("the link of a coin", () => {
     const { open } = await link({ [PICTURE]: () => (late ? mute("") : new Response(new Uint8Array(PNG))) });
     const { now } = Date;
     const poor = await open();
-    assert.deepEqual([poor.isOurs, poor.kept, poor.ms <= 1_000], [false, FOR_A_MOMENT, true], `${poor.ms} ms`);
+    assert.deepEqual([poor.isOurs, poor.kept, poor.ms <= 2_500], [false, FOR_A_MOMENT, true], `${poor.ms} ms`);
     late = false;
-    Date.now = () => now() + 6_000;
+    // Two seconds after that answer, which itself has taken two and a half.
+    Date.now = () => now() + 5_000;
     const good = await open().finally(() => (Date.now = now));
     assert.deepEqual([good.isOurs, good.kept, good.bytes.equals(poor.bytes)], [false, FOR_A_MINUTE, false]);
 
     const { isOurs, kept, ms } = await (await link({ "/market/candles/*": mute })).open();
-    assert.deepEqual([isOurs, kept, ms <= 1_000], [false, FOR_A_MOMENT, true], `${ms} ms`);
+    assert.deepEqual([isOurs, kept, ms <= 2_500], [false, FOR_A_MOMENT, true], `${ms} ms`);
   });
 
   test("has no hole where a coin has no picture, or one that is broken", async () => {
     const none = await (await link({ [PICTURE]: () => new Response("", { status: 404 }) })).open();
-    assert.deepEqual([none.isOurs, none.kept], [false, FOR_A_MINUTE]);
+    // A new one can have it in a moment.
+    assert.deepEqual([none.isOurs, none.kept], [false, FOR_A_MOMENT]);
     const broken = await (await link({ [PICTURE]: () => new Response("no picture") })).open();
     assert.ok(!broken.isOurs && broken.bytes.equals(none.bytes));
   });
@@ -237,6 +257,35 @@ describe("the link of a coin", () => {
     assert.ok(!isOurs && ![...hollow.asked.keys()].some((path) => path.startsWith("/market/candles/")));
     const bare = await link({ [`/market/of/${COIN}`]: () => ({ at: AT, since: 1_798_453_281, sol: 59, rows: [row({ 4: null, 25: null })] }) });
     assert.ok(bytes.equals((await bare.open()).bytes), "neither a value nor a change");
+  });
+
+  test("tells of an old coin what its page tells, out of the pools that our engine does not read", async () => {
+    const told = globalThis as unknown as { unread: (mint: string) => Promise<unknown> };
+    const [price, money] = [0.00025, 40_000];
+    const pool = { address: OTHER, dex: "Orca", against: "SOL", price, money, coins: money / price };
+    /** Its card if the engine has `own` about it, and the other pools `say` this. */
+    const cardWith = async (own: Record<number, unknown>, say: () => Promise<unknown>, candles?: Page) => {
+      told.unread = say;
+      const { open, asked } = await link({ [`/market/of/${COIN}`]: () => ({ at: AT, since: 1_798_453_281, sol: 59, rows: [row(own)] }), ...(candles && { "/market/candles/*": candles }) });
+      return { ...(await open()), hasAsked: [...asked.keys()].some((path) => path.startsWith("/market/candles/")) };
+    };
+    const never = () => assert.fail("nobody asks for them");
+    const NO_CANDLES: Page = () => ({ at: AT, whole: 1, sol: 59, supply: 982_827_650, candles: [] });
+    const [QUIET, LIVELY] = [[0, 0, 0, 0, 0, 0, 0, 0], [5, 9, 9, 900, 900, 9, 1, 1]];
+
+    // The engine's own pool is nearly empty and nobody trades there: what the others say it is worth, and no more than that.
+    const plain = await cardWith({ 25: null }, never, NO_CANDLES);
+    const old = await cardWith({ 3: 0, 4: 0.0002, 24: QUIET, 29: 1 }, async () => ({ supply: 982_827_650, pools: [pool] }));
+    assert.ok(old.bytes.equals(plain.bytes) && old.kept === FOR_A_MINUTE);
+    // One that goes along with them has the coin's candles and its change.
+    const along = await cardWith({ 3: 0, 4: price, 24: LIVELY, 29: 1 }, async () => ({ supply: 982_827_650, pools: [pool] }));
+    assert.ok(along.bytes.equals((await cardWith({ 3: 0 }, never)).bytes) && along.hasAsked);
+    // There are none, or nobody can say so: then it is not told, and in the second case only for a moment.
+    const bare = await cardWith({ 29: 1 }, never);
+    for (const [say, kept] of [[async () => null, FOR_A_MINUTE], [() => Promise.reject(new Error()), FOR_A_MOMENT], [() => new Promise(() => {}), FOR_A_MOMENT]] as const) {
+      const card = await cardWith({ 3: 0, 24: LIVELY, 29: 1 }, say);
+      assert.deepEqual([card.bytes.equals(bare.bytes), card.kept, card.ms <= 2_500], [true, kept, true], `${card.ms} ms`);
+    }
   });
 
   test("stays what it is however often somebody asks", async () => {
@@ -250,8 +299,9 @@ describe("the link of a coin", () => {
 });
 
 const [main, screener] = ["bloodclient.app", "screener.bloodclient.app"];
-async function bots(own: Page = () => new Response("", { status: 404 })) {
-  const { load, asked } = site({ [PICTURE]: own });
+const CARD = `https://bloodclient.app/screener/${COIN}/card.jpg?`;
+async function bots(card: Page = () => new Response("", { status: 404 })) {
+  const { load, asked } = site({ [`${CARD}*`]: card });
   const { NextRequest } = await import("next/server.js");
   const { proxy } = await load<{ proxy: (request: object) => Promise<Response> }>("proxy.ts");
   return { asked, ask: (host: string, path: string, agent: string) => proxy(new NextRequest(`https://${host}${path}`, { headers: { host, "user-agent": agent } })) };
@@ -284,20 +334,21 @@ describe("the bots that make a preview of a link", () => {
     assert.equal(asked.size, 0);
   });
 
-  test("get their answer once the coin's own picture is here, and do not wait long for it", async () => {
-    for (const [own, least, most] of [[() => new Response(new Uint8Array(PNG)), 0, 0], [() => new Response("", { status: 404 }), 0, 0], [mute, 1_000, 1_000]] as [Page, number, number][]) {
-      const { ask, asked } = await bots(own);
+  test("get their answer once the card is drawn, and do not wait long for it", async () => {
+    for (const [card, wait] of [[() => new Response(new Uint8Array(PNG)), 0], [() => new Response("", { status: 404 }), 0], [mute, 1_000]] as [Page, number][]) {
+      const { ask, asked } = await bots(card);
       const [answer, ms] = await took(() => ask(screener, `/${COIN}`, "TelegramBot (like TwitterBot)"));
-      assert.match(await answer.text(), /card\.jpg/);
-      assert.deepEqual([...asked], [[PICTURE, 1]]);
-      assert.ok(ms >= least && ms <= most, `${ms} ms`);
+      // It is the very address that the bot comes for in a moment.
+      const [, picture] = (await answer.text()).match(/og:image" content="([^"]+)"/)!;
+      assert.deepEqual([[...asked], picture.startsWith(CARD), ms], [[[picture, 1]], true, wait]);
     }
     const { ask, asked } = await bots();
     await ask(main, "/launchpad", "TelegramBot (like TwitterBot)");
     assert.equal(asked.size, 0);
-    // Whoever only says that he is a bot cannot send us after pictures for ever.
+    // Whoever only says that he is a bot cannot have us draw for ever.
     for (let i = 0; i < 70; i++) assert.match(await (await ask(main, `/screener/${COIN}`, "Twitterbot/1.0")).text(), /card\.jpg/);
-    assert.ok(asked.get(PICTURE)! <= 60, `${asked.get(PICTURE)} times`);
+    const times = [...asked.values()].reduce((sum, one) => sum + one, 0);
+    assert.ok(times > 50 && times <= 60, `${times} times`);
   });
 
   test("find the picture where the proxy does not stand in the way", () => {

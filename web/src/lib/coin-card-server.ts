@@ -6,25 +6,28 @@ import { type Candle, clean } from "./candles";
 import { type Card, FACE, HIGH, type Image, paintCard, WIDE } from "./coin-card";
 import { short } from "./format";
 import { letter } from "./letters";
+import type { Market } from "./market";
 import { dollars } from "./money";
 import { readMarket } from "./node";
 import { OURS, readRows } from "./now-price";
-import { type Ours, readCoins, readOurCandles } from "./ours-read";
+import { readCoins, readOurCandles } from "./ours-read";
 import { inTime } from "./patience";
 import { pictureOf } from "./picture";
 import { INK } from "./pixels";
 import { moreSigns } from "./signs";
+import { hasChart, mayHave, withUnread } from "./unread/merge";
+import { readUnread } from "./unread/server";
 
 // The card of a coin as a file, drawn from what our own engine says at this moment.
 
 /** A card, or null if there is none, and for how many seconds that is true. */
 export type Drawn = { bytes: Uint8Array<ArrayBuffer> | null; seconds: number };
 
-/** Most stand for a minute. What came out poor because somebody was late is tried again soon. */
-const [STANDS, POOR] = [60, 5];
-/** So long after the question the coin's picture and its candles have to be here. A new picture comes from wherever its maker has
- *  put it, and that can take seconds. */
-const READY_MS = 800;
+/** Most stand for a minute. One that lacks a part is only for those who ask at the same moment, and the next is drawn anew. */
+const [STANDS, POOR] = [60, 2];
+/** So long our engine may think whether there is such a coin, and so long after the question all parts of its card have to be here.
+ *  That is time enough to ask twice, and for a new picture to come from wherever its maker has put it. */
+const [SAYS_MS, READY_MS] = [1_500, 2_500];
 /** The lengths of our engine's candles in seconds, and how many of them are enough for a whole life. */
 const LENGTHS = [1, 15, 60, 300, 900, 3_600, 14_400, 86_400];
 const ENOUGH = 300;
@@ -60,18 +63,12 @@ const mark = () =>
 
 /** Whether next to nothing lies behind its price, so that our engine does not say what all of it is worth. Then the way that the
  *  price has gone there says nothing either. */
-const isHollow = ({ market: { price, supply, cap } }: Ours) => price === null || (supply !== null && cap === null);
+const isHollow = ({ price, supply, cap }: Market) => price === null || (supply !== null && cap === null);
 
-/** What there is to write about it. A coin that nobody has named goes by its address on our pages, and here by nothing. */
-function wordsOf(coin: Ours): Omit<Card, "candles"> {
-  const { mint, symbol, name, cap, stats } = coin.market;
+/** A coin that nobody has named goes by its address on our pages, and here by nothing. */
+function namesOf({ mint, symbol, name }: Market): Pick<Card, "ticker" | "name"> {
   const nameless = short(mint, 4);
-  return {
-    ticker: symbol === nameless ? null : `$${symbol.replace(/^\$+/, "")}`,
-    name: name === nameless || name === symbol ? null : name,
-    cap: cap ? dollars(cap) : null,
-    change: coin.full.includes("24h") && !isHollow(coin) ? stats["24h"].change : null,
-  };
+  return { ticker: symbol === nameless ? null : `$${symbol.replace(/^\$+/, "")}`, name: name === nameless || name === symbol ? null : name };
 }
 
 let [drawn, since] = [0, 0];
@@ -83,29 +80,42 @@ function isEnough(): boolean {
 
 async function draw(mint: string, home: string): Promise<Drawn> {
   const ready = Date.now() + READY_MS;
-  const page = await readRows(`/market/of/${mint}`, 3, true);
+  const page = await inTime(readRows(`/market/of/${mint}`, 3, true), SAYS_MS, undefined);
   const seen = page ? readCoins(JSON.parse(page)) : null;
   if (!seen) return { bytes: null, seconds: POOR };
   const coin = seen.coins.find(({ market }) => market.mint === mint);
   if (!coin) return { bytes: null, seconds: STANDS };
   if (isEnough()) return { bytes: null, seconds: POOR };
 
-  const words = wordsOf(coin);
-  const isPlain = [...`${words.ticker ?? ""}${words.name ?? ""}`].every(letter);
+  const names = namesOf(coin.market);
+  const isPlain = [...`${names.ticker ?? ""}${names.name ?? ""}`].every(letter);
+  // Most of an old coin can lie in pools that the engine does not read. Then they say what it is worth, as on its page.
+  const isElsewhere = coin.market.cap === null && mayHave(coin.market, null);
   const left = Math.max(ready - Date.now(), 100);
-  const [face, candles, corner, more] = await Promise.all([
+  const [face, unread, life, corner, more] = await Promise.all([
     inTime(faceOf(mint, home), left, undefined),
-    isHollow(coin) ? [] : inTime(lifeOf(mint, seen.at - (coin.market.made ?? seen.since)), left, undefined),
+    isElsewhere ? inTime(readUnread(mint).catch(() => undefined), left, undefined) : null,
+    isHollow(coin.market) && !isElsewhere ? [] : inTime(lifeOf(mint, seen.at - (coin.market.made ?? seen.since)), left, undefined),
     mark(),
     isPlain ? () => undefined : moreSigns(),
   ]);
+  const market = withUnread(coin.market, null, null, unread).market ?? coin.market;
+  const card: Card = {
+    ...names,
+    cap: market.cap ? dollars(market.cap) : null,
+    change: coin.full.includes("24h") && !isHollow(market) ? market.stats["24h"].change : null,
+    candles: (!isHollow(market) && hasChart(market) && life) || [],
+  };
   // The picture of $BLOOD is the logo already.
-  const pixels = paintCard({ ...words, candles: candles ?? [] }, face ?? null, face && mint === OURS ? null : corner, more);
+  const pixels = paintCard(card, face ?? null, face && mint === OURS ? null : corner, more);
   const file = await sharp(new Uint8Array(pixels.buffer), { raw: { width: WIDE, height: HIGH, channels: 4 } })
     .removeAlpha()
     .jpeg({ quality: 90, chromaSubsampling: "4:4:4" })
     .toBuffer();
-  return { bytes: new Uint8Array(file), seconds: face === undefined || !candles ? POOR : STANDS };
+  // Without a single candle although somebody has traded it, our engine has not found them yet.
+  const { buys, sells } = coin.market.stats["24h"];
+  const isWhole = face && unread !== undefined && life && (life.length || isHollow(coin.market) || !(buys + sells));
+  return { bytes: new Uint8Array(file), seconds: isWhole ? STANDS : POOR };
 }
 
 const kept = new Map<string, { until: number; card: Promise<Drawn> }>();
