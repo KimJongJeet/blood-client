@@ -2406,6 +2406,7 @@ impl StateDb {
 mod tests {
     use super::*;
     use crate::appendvec::{encode_appendvec_record, parse_appendvec_with};
+    use crate::exact_tests::layer;
     use tempfile::tempdir;
 
     const SLOT: u64 = 5_000;
@@ -3003,11 +3004,11 @@ mod tests {
         let db = StateDb::open(dir.path(), 64).unwrap();
         // Now the rows of accounts are in the families of the second set.
         load_small(&db, &archive(&some_appendvecs(10)[..4])).unwrap();
-        let mut rows = accounts_of(&db);
-        rows.iter_mut().for_each(|(_, account)| (account.slot, account.lamports) = (SLOT + 1, account.lamports + 1));
-        db.put_accounts_batch(&rows).unwrap();
+        let mut changed = accounts_of(&db);
+        changed.iter_mut().for_each(|(_, account)| account.lamports += 1);
+        db.write_half_a_layer_for_tests(layer(SLOT, SLOT + 9, &changed));
         let rows = accounts_of(&db);
-        assert!(rows.iter().all(|(_, account)| account.slot > SLOT));
+        assert!(rows.iter().zip(&changed).all(|((_, row), (_, new))| row.lamports == new.lamports));
 
         assert!(db.flush_memtables().unwrap() > 0);
         assert_eq!(db.flush_memtables().unwrap(), 0);
