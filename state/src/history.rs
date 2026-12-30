@@ -51,8 +51,10 @@ const PAUSE: Duration = Duration::from_secs(600);
 /// another block takes the place of a block, the rows of the first one stay, and they must not name what is in the second.
 /// The rows of older versions have everything in them, at least 85 bytes.
 const SHORT_ROW: usize = 4;
-/// A list is read by several threads if it goes through many blocks, by one for each so many of them.
+/// A list is read by several threads if it goes through many blocks, by one for each so many of them. So are the
+/// transactions of a whole block: they lie all over the disk, and one thread would wait for one after the other.
 const BLOCKS_PER_READER: usize = 16;
+const TXS_PER_READER: usize = if cfg!(test) { 2 } else { 32 };
 const MOST_READERS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +333,10 @@ impl StateDb {
 
     /// The same for many.
     pub(super) fn tx_rows(&self, signatures: &[[u8; 64]]) -> Result<Vec<Option<Vec<u8>>>> {
+        side_by_side(signatures, TXS_PER_READER, |signatures| self.read_tx_rows(signatures))
+    }
+
+    fn read_tx_rows(&self, signatures: &[[u8; 64]]) -> Result<Vec<Option<Vec<u8>>>> {
         let mut rows = vec![None; signatures.len()];
         let mut open: Vec<usize> = (0..signatures.len()).collect();
         for (_, cf) in self.volumes_of(Volume::txs) {
@@ -432,20 +438,7 @@ impl StateDb {
             }
             Ok(entries)
         };
-        let readers = blocks.len().div_ceil(BLOCKS_PER_READER).min(MOST_READERS);
-        let mut entries = if readers < 2 {
-            read(&blocks)?
-        } else {
-            let parts: Vec<Result<Vec<AddrSigEntry>>> = std::thread::scope(|scope| {
-                let part = blocks.len().div_ceil(readers);
-                let readers: Vec<_> = blocks.chunks(part).map(|blocks| scope.spawn(move || read(blocks))).collect();
-                let join = |reader: std::thread::ScopedJoinHandle<'_, _>| {
-                    reader.join().unwrap_or_else(|_| Err(anyhow!("a reader of a signature list panicked")))
-                };
-                readers.into_iter().map(join).collect()
-            });
-            parts.into_iter().collect::<Result<Vec<_>>>()?.concat()
-        };
+        let mut entries = side_by_side(&blocks, BLOCKS_PER_READER, read)?;
         let mut results = self.results();
         for entry in &mut entries {
             (entry.exec_verified, entry.err) = results.of(entry.slot, entry.tx_index)?;
@@ -653,6 +646,28 @@ fn is_linked(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_linked(_path: &Path) -> bool {
     false
+}
+
+/// What `read` makes of all these, in their order: by several threads if they are many, by one for each `part` of them.
+fn side_by_side<T: Sync, R: Send>(
+    all: &[T],
+    part: usize,
+    read: impl Fn(&[T]) -> Result<Vec<R>> + Sync,
+) -> Result<Vec<R>> {
+    let readers = all.len().div_ceil(part).min(MOST_READERS);
+    if readers < 2 {
+        return read(all);
+    }
+    std::thread::scope(|scope| {
+        let read = &read;
+        let readers: Vec<_> =
+            all.chunks(all.len().div_ceil(readers)).map(|part| scope.spawn(move || read(part))).collect();
+        let mut out = Vec::with_capacity(all.len());
+        for reader in readers {
+            out.extend(reader.join().unwrap_or_else(|_| Err(anyhow!("a reader of the history panicked")))?);
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(test)]

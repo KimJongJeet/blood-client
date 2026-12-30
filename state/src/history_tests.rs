@@ -251,6 +251,19 @@ fn a_long_list_is_read_by_several_threads_in_its_order() {
 }
 
 #[test]
+fn the_transactions_of_many_signatures_come_in_the_order_of_the_question() {
+    let (_dir, db) = store(101..=135);
+    let slot = |row: Option<Vec<u8>>| row.map(|raw| crate::types::decode_stored_tx(&raw).unwrap().slot);
+    // They are in several volumes, and one of them in none.
+    for many in [0, 1, 2, 3, 5, 16, 17, 34] {
+        let asked: Vec<u64> = (0..many).map(|n| 101 + n * 13 % 36).collect();
+        let signatures: Vec<[u8; 64]> = asked.iter().map(|slot| signature(*slot, 1)).collect();
+        let found: Vec<_> = db.tx_rows(&signatures).unwrap().into_iter().map(slot).collect();
+        assert_eq!(found, asked.iter().map(|slot| Some(*slot).filter(|slot| *slot <= 135)).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn what_the_transactions_did_goes_before_any_of_them() {
     // Ten volumes.
     let (dir, db) = store(101..=195);
