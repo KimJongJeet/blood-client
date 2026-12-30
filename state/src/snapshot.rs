@@ -587,6 +587,8 @@ impl Bootstrap {
                 self.show_ready().await;
                 continue;
             }
+            // A layer or a link may have settled what an earlier process has begun an archive for.
+            self.delete_archives(&footing);
             self.pause(self.times.guard).await;
         };
         warn!("the next full snapshot is needed: {why}");
@@ -685,23 +687,27 @@ impl Bootstrap {
         if let Err(e) = self.delete_leftovers(exact).await {
             warn!("{e:#}");
         }
-        if !self.files.keep {
-            // A process that ended right after a load has left its archive. One that is newer than all we have was
-            // begun because nothing followed. That can happen again, and then it goes on. So does one that is read for
-            // accounts in doubt.
-            let footing = Footing::of(&self.db);
-            for note in fetch::notes(&self.files.dir) {
-                let settles = fits(&note.name, 0).is_ok_and(|slot| footing.doubts_at(slot));
-                if fits(&note.name, exact).is_err() && !settles {
-                    fetch::remove(&self.files.dir, &note.name);
-                }
-            }
-        }
+        self.delete_archives(&Footing::of(&self.db));
         let mut p = self.progress.write().await;
         p.status = "ready".to_string();
         p.snapshot_slot = self.db.snapshot_slot();
         p.reason = None;
         p.last_error = None;
+    }
+
+    /// Deletes the archives that nobody needs any more. A process that ended right after a load has left its own. One
+    /// that is newer than all we have was begun because nothing followed. That can happen again, and then it goes on. So
+    /// does one that is read for accounts in doubt.
+    fn delete_archives(&self, now: &Footing) {
+        if self.files.keep {
+            return;
+        }
+        for note in fetch::notes(&self.files.dir) {
+            let settles = fits(&note.name, 0).is_ok_and(|slot| now.doubts_at(slot));
+            if fits(&note.name, now.exact).is_err() && !settles {
+                fetch::remove(&self.files.dir, &note.name);
+            }
+        }
     }
 
     /// Publishes why the snapshot is not ready. The log gets that when something else is missing, or once an hour.
@@ -3609,6 +3615,7 @@ mod tests {
         active: Arc<AtomicBool>,
         cfg: SnapshotConfig,
         files: ArchiveFiles,
+        times: Times,
         _dir: tempfile::TempDir,
     }
 
@@ -3630,6 +3637,7 @@ mod tests {
                     spare: 0,
                     ..ArchiveFiles::from_env(&db)
                 },
+                times: quick_times(),
                 db,
                 _dir: dir,
             }
@@ -3646,7 +3654,7 @@ mod tests {
                 Arc::clone(&self.db),
                 self.cfg.clone(),
                 self.files.clone(),
-                quick_times(),
+                self.times.clone(),
                 Arc::clone(&self.progress),
                 Arc::clone(&self.active),
             )
@@ -4069,9 +4077,9 @@ mod tests {
         running.abort();
     }
 
-    #[tokio::test]
-    async fn after_a_restart_the_archive_for_the_accounts_in_doubt_goes_on() {
-        let (bench, peer, _) = in_doubt_after_a_gap().await;
+    /// The same, and a process has begun to download the archive and has ended.
+    async fn with_a_begun_archive() -> (Bench, Peer, u64) {
+        let (bench, peer, next) = in_doubt_after_a_gap().await;
         peer.archive.trouble([Trouble::SilentAfter(1_500_000)]);
         let running = bench.start();
         while fetch::notes(&bench.files.dir).iter().all(|note| note.safe < 1_000_000) {
@@ -4081,13 +4089,40 @@ mod tests {
         let _ = running.await;
         // The task of the download ends a little later.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let before = peer.archive.seen().len();
+        (bench, peer, next)
+    }
 
+    #[tokio::test]
+    async fn after_a_restart_the_archive_for_the_accounts_in_doubt_goes_on() {
+        let (bench, peer, _) = with_a_begun_archive().await;
+        let before = peer.archive.seen().len();
         let running = bench.start();
         until_nothing_is_in_doubt(&bench).await;
         assert_eq!(lamports(&bench.db), Some(6));
         let seen = peer.archive.seen();
         assert!(seen[before..].iter().all(|request| request.range.is_some()), "{seen:?}");
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_an_earlier_process_has_begun_goes_when_nobody_is_in_doubt_any_more() {
+        let (mut bench, peer, next) = with_a_begun_archive().await;
+        let before = peer.archive.seen().len();
+        // It does not go on at once, and before that a layer settles everything.
+        bench.times.doubt = Duration::from_secs(3600);
+        let running = bench.start();
+        bench.is_ready().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(bench.files_left() > 0);
+        let account = crate::exact::tests::account(0, 7, b"");
+        let layer = crate::exact_tests::layer(next, next + 200, &[([0x77; 32], account)]);
+        bench.db.apply_layer(layer, false).unwrap();
+        let started = Instant::now();
+        while bench.files_left() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "the archive is still there");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!((peer.archive.seen().len(), lamports(&bench.db)), (before, Some(7)));
         running.abort();
     }
 
