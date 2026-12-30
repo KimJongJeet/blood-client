@@ -107,38 +107,6 @@ fn token_accounts_with_nothing_in_them_are_listed_all_or_not_at_all() {
 }
 
 #[test]
-fn the_token_accounts_of_a_wallet_are_read_from_its_own_list() {
-    let of = |wallet: u8, program: Key| {
-        let mut row = token(5);
-        row.owner = program;
-        row.data[OWNER..OWNER + 32].copy_from_slice(&[wallet; 32]);
-        row
-    };
-    let spl = |wallet| of(wallet, SPL_TOKEN_PROGRAM_ID);
-    let others: Vec<_> = (10..60).map(|n| (n, spl(8))).collect();
-    let (_dir, db) = store(&[&[(1, spl(7)), (2, spl(7)), (3, of(7, TOKEN_2022_PROGRAM_ID))], &others[..]].concat());
-    let wanted = Wanted {
-        program: SPL_TOKEN_PROGRAM_ID,
-        data_size: Some(165),
-        memcmp: vec![(OWNER, vec![7; 32])],
-        ..Wanted::default()
-    };
-    assert_eq!(list(&db, &wanted), [1, 2]);
-    let few = Most { looks: 4, ..Most::everything() };
-    assert_eq!(db.picture_as_it_is().page(&wanted, None, &few).unwrap().end, End::All);
-
-    change(&db, 110, &[(1, spl(8)), (4, spl(7))]);
-    assert_eq!(list(&db, &wanted), [2, 4]);
-    // Beside a filter for the amount too, and with one that begins before the owner.
-    let (amount, both) = ([&[7; 32][..], &5u64.to_le_bytes()].concat(), [&MINT[8..], &[7; 32]].concat());
-    for memcmp in [(OWNER, amount), (8, both)] {
-        assert_eq!(list(&db, &Wanted { memcmp: vec![memcmp], ..wanted.clone() }), [2, 4]);
-    }
-    let none = Wanted { memcmp: vec![(OWNER, vec![7; 32]), (OWNER, vec![8; 32])], ..wanted };
-    assert!(list(&db, &none).is_empty());
-}
-
-#[test]
 fn a_page_goes_on_where_the_last_one_ended_whatever_has_become_of_its_last_account() {
     let amounts = [60, 50, 40, 30, 20, 10];
     let rows: Vec<_> = (1..).zip(amounts.map(token)).collect();

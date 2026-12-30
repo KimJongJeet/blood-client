@@ -14,7 +14,6 @@ import { connectWallet, wallet } from "@/lib/wallet";
 import { Act, busy } from "../trade/Act";
 import { AmountGlass, levelOf, usable } from "../trade/AmountGlass";
 import { Rates } from "../trade/Rates";
-import { Cares } from "./Cares";
 
 const FEES = [25, 50, 100, 200];
 /** Opening leaves about 0.004 SOL in the new accounts, and some has to stay for fees. */
@@ -76,7 +75,6 @@ export function OpenPool() {
       <p className="mt-3.5 flex min-h-8 items-center px-1 text-[16px] font-medium tabular-nums text-white/85">
         {amounts[0] && amounts[1] ? `1 ${pair[0].symbol} = ${nice(amounts[1] / amounts[0])} ${pair[1].symbol}, the first price` : "The two amounts set the first price"}
       </p>
-      <Cares a={pair[0]} b={pair[1]} has={[units[0], units[1]]} />
       <p className="mb-2.5 mt-2 flex justify-between gap-4 px-1 text-[16px] font-medium text-white/85">
         Fee on every swap <Link href="/docs/amm-fees" className="text-white transition-colors hover:text-accent">How fees work</Link>
       </p>

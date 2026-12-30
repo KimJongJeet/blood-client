@@ -7,7 +7,7 @@ import { FEE_EVENTS, MAYHEM, QUOTES } from "./pump.ts";
 // Our table of addresses on the chain. What every launch names stands in it, so that a launch fits into the shorter kind of
 // transaction, which every wallet signs.
 
-/** Where it is, once `scripts/launch-table.mjs` has made it. Until then only wallets that sign the longer kind can launch. */
+/** Where it is, once `npm run pad:table` has made it. Until then only wallets that sign the longer kind can launch. */
 export const TABLE: string | null = null;
 
 const BLOOD: MintOf = { mint: new PublicKey("SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump"), program: TOKEN_2022 };

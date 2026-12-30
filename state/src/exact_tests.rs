@@ -1290,20 +1290,6 @@ pub fn tx(writable: &[Key], lookups: Vec<AddressTableLookup>, instructions: Vec<
     }
 }
 
-/// A transaction that calls `program` with some accounts to write and others only to read.
-pub fn call(program: Key, write: &[Key], read: &[Key]) -> ParsedTx {
-    let mut all_keys = [write, read].concat();
-    let accounts: Vec<u8> = (0..all_keys.len() as u8).collect();
-    let call = CompiledInstruction { program_id_index: accounts.len() as u8, accounts, data: Vec::new() };
-    all_keys.push(program);
-    ParsedTx {
-        static_key_count: all_keys.len(),
-        effective_writable: (0..all_keys.len()).map(|i| i < write.len()).collect(),
-        all_keys,
-        ..tx(write, Vec::new(), vec![call])
-    }
-}
-
 pub fn table(addresses: &[Key]) -> StoredAccount {
     let mut data = vec![0u8; 56];
     data[0] = 1;

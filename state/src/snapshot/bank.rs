@@ -39,10 +39,6 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// So many peers are asked in one round.
 const PEERS_PER_ROUND: usize = 4;
 
-/// So far may a peer be ahead of the newest recorded block. One that names a slot beyond that has made it up, and
-/// would be asked before all others.
-const AHEAD_SLOTS: u64 = 300;
-
 /// Reads the header of a new bank from the peers whenever the height of the newest block is not known.
 pub async fn keep_height_known(db: Arc<StateDb>, cfg: SnapshotConfig, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
@@ -75,8 +71,7 @@ async fn learn_height(db: &StateDb, cfg: &SnapshotConfig, from: u64) -> Result<M
         .user_agent("blood-state/0.1")
         .build()?;
     let mut offers = discover_manifest_candidates(&probe, &client, cfg).await?;
-    let known = from..=db.indexed_slot() + AHEAD_SLOTS;
-    offers.retain(|offer| known.contains(&offer.snapshot_slot));
+    offers.retain(|offer| offer.snapshot_slot >= from);
     offers.sort_by_key(|offer| std::cmp::Reverse(offer.snapshot_slot));
 
     let mut why = anyhow!("no peer has a snapshot from slot {from} or above it yet");
@@ -216,27 +211,6 @@ mod tests {
             out.extend_from_slice(&noise.to_le_bytes());
         }
         out
-    }
-
-    #[tokio::test]
-    async fn a_peer_that_names_a_slot_far_ahead_is_not_asked() {
-        let dir = tempdir().unwrap();
-        let db = StateDb::open(dir.path(), 8).unwrap();
-        db.note_bank_anchor(HOLE - 10, 465_778_870, 573_000_000).unwrap();
-        record(&db, HOLE - 9..=HOLE);
-        record(&db, HOLE + 51..=HOLE + 80);
-        // More of them than are asked in one round, with a height that could be.
-        let mut peers = Vec::new();
-        for ahead in 0..=PEERS_PER_ROUND as u64 {
-            peers.push(peer(HOLE + 400 + ahead, 465_779_200 + ahead, 573_002_000).await);
-        }
-        peers.push(peer(HOLE + 60, 465_778_937, 573_001_100).await);
-        let names: Vec<&str> = peers.iter().map(|(name, _)| name.as_str()).collect();
-        let header = learn_height(&db, &config(&names), HOLE + 50).await.unwrap();
-        assert_eq!(header.slot, HOLE + 60);
-        let asked = peers.iter().map(|(_, asked)| asked.load(Ordering::Relaxed));
-        assert_eq!(asked.collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1]);
-        assert_eq!(db.block_height_at(HOLE + 80), Some(465_778_957));
     }
 
     fn archive(slot: u64, height: u64, transactions: u64) -> Vec<u8> {

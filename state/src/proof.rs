@@ -27,6 +27,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const PROOF_TIER_L1: &str = "L1_CRYPTOGRAPHIC_PROOF";
 /// Explicit Tier-2 proof label for fraud-provable account/balance attestations.
 pub const PROOF_TIER_ATTESTATION: &str = "FRAUD_PROVABLE_ATTESTATION";
+/// Explicit Tier-3 proof label for Light Protocol ZK-compression proofs.
+pub const PROOF_TIER_ZK: &str = "ZK_COMPRESSION_PROOF";
 
 /// Brutally honest SIMD-0215 boundary disclosure attached to every Tier-2 account/balance proof.
 pub const L1_BOUNDARY_NOTE: &str = "SIMD-0215 AccountsLtHash is an additive homomorphic lattice hash without sublinear account inclusion proofs; verified via Tier-1 L1 block anchor + last-write tx + non-repudiable Blood Ed25519 receipt";

@@ -509,7 +509,7 @@ fn extract_cu_price(parsed: &ParsedTx) -> u64 {
             continue;
         }
         if parsed.all_keys[pidx] == COMPUTE_BUDGET_PROGRAM_ID
-            && ix.data.len() >= 9
+            && ix.data.len() == 9
             && ix.data[0] == 3
         {
             cu_price = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
@@ -796,9 +796,9 @@ fn prepare_and_persist_block(
         }
     }
 
-    // 1b. Tell the watcher of Light which transactions came by.
+    // 1b. Feed Sovereign Light Protocol ZK-Compression Watcher from every verified block.
     if let Some(zk_ref) = zk {
-        zk_ref.observe_block(slot, &non_vote_parsed);
+        zk_ref.observe_block(slot, block_time, &non_vote_parsed);
     }
 
     // 1c. Feed zero-hop in-process FeeOracle AND TipFloorOracle from every indexed block,
@@ -842,9 +842,6 @@ fn prepare_and_persist_block(
         tx_count: block.tx_count,
         signatures,
     };
-
-    // What programs have made in this block is in no list yet, see `rpc/newer.rs`.
-    db.note_calls(slot, &non_vote_parsed);
 
     // 2. Atomically persist block + non-vote txs + full static/ALT addr_sigs.
     db.put_block_with_touches(
@@ -2075,28 +2072,6 @@ mod tests {
     }
 
     #[test]
-    fn a_block_tells_with_which_accounts_it_has_called_the_programs_that_are_listed_by_address() {
-        let dir = tempdir().unwrap();
-        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
-        let fees = decode_pubkey("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ").unwrap();
-        let [maker, split, other] = [[0x21; 32], [0x22; 32], [0x23; 32]];
-        let block = BtapBlock {
-            slot: 501,
-            parent_slot: 500,
-            block_time: 1_750_000_501,
-            blockhash: [0xCC; 32],
-            tx_count: 2,
-            raw_txs: vec![
-                build_simple_legacy_tx(0xA1, maker, split, fees, &[1]),
-                build_simple_legacy_tx(0xA2, maker, other, [0x99; 32], &[1]),
-            ],
-        };
-        process_block(&db, block, false, None).unwrap();
-        assert_eq!(db.called_since_exact(&fees), [(maker, 501), (split, 501)]);
-        assert_eq!(db.called_since_exact(&[0x99; 32]), []);
-    }
-
-    #[test]
     fn process_block_skips_votes_applies_chained_fast_path_and_hydrates_from_svm() {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
@@ -2472,10 +2447,9 @@ mod tests {
         xfer.extend_from_slice(&2u32.to_le_bytes());
         xfer.extend_from_slice(&100_000u64.to_le_bytes());
 
-        let mut price_ix = Vec::with_capacity(10);
+        let mut price_ix = Vec::with_capacity(9);
         price_ix.push(3u8); // SetComputeUnitPrice
         price_ix.extend_from_slice(&cu_price.to_le_bytes());
-        price_ix.push(0); // Solana does not mind a byte behind the price
 
         let mut raw = Vec::new();
         raw.push(1); // 1 signature
@@ -3077,8 +3051,9 @@ mod tests {
 
         process_block_with_zk(&db, block, false, None, Some(Arc::clone(&zk))).unwrap();
         let status = zk.status_json(&db);
-        assert_eq!(status["seen"]["transactions"], 1u64);
-        assert_eq!(status["seen"]["newestSlot"], 600_001u64);
+        assert_eq!(status["metrics"]["totalCompressedTxs"], 1u64);
+        assert_eq!(status["metrics"]["lightSystemTxs"], 1u64);
+        assert_eq!(status["metrics"]["lastCompressedSlot"], 600_001u64);
     }
 
     #[test]

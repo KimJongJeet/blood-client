@@ -691,15 +691,14 @@ fn compute_transaction_fee_parts(
         {
             sigs = sigs.saturating_add(ix.data[0] as u64);
         } else if *prog == COMPUTE_BUDGET_PROGRAM_ID && !ix.data.is_empty() {
-            // Solana reads the number and does not mind what stands behind it.
             match ix.data[0] {
                 // SetComputeUnitLimit
-                2 if ix.data.len() >= 5 => {
+                2 if ix.data.len() == 5 => {
                     let lim = u32::from_le_bytes(ix.data[1..5].try_into().unwrap()) as u64;
                     cu_limit_override = Some(lim);
                 }
                 // SetComputeUnitPrice (micro-lamports per CU)
-                3 if ix.data.len() >= 9 => {
+                3 if ix.data.len() == 9 => {
                     cu_price = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
                 }
                 _ => {}
@@ -1870,17 +1869,6 @@ mod tests {
         assert_eq!(map[&alice].lamports, 10_000_000 - 10_000 - 1_500_000);
         assert_eq!(map[&bob].lamports, 2_000_000 + 1_500_000);
         assert_eq!(map[&alice].slot, 11);
-    }
-
-    #[test]
-    fn a_compute_budget_counts_with_bytes_behind_its_number() {
-        // As in 22PLYRC4F62zaq7FaFHr…: a limit of 1,000,000 in eight bytes instead of four.
-        let limit = [2, 0x40, 0x42, 0x0f, 0, 0, 0, 0, 0];
-        let price = [3, 100, 0, 0, 0, 0, 0, 0, 0, 7];
-        let keys = [[0x10; 32], COMPUTE_BUDGET_PROGRAM_ID];
-        let raw = build_legacy_tx(&[[0x55; 64]], 0, 1, &keys, &[(1, &[], &limit), (1, &[], &price)]);
-        let parsed = parse_transaction_with_lookup(&raw, |_| None).unwrap();
-        assert_eq!((parsed.fee, parsed.priority_fee_lamports), (5_100, 100));
     }
 
     #[test]

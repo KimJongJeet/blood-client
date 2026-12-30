@@ -1,15 +1,14 @@
 //! The lists (accounts of a program, of a mint, of a token owner) while a layer is written, and those that are
 //! in doubt.
 //!
-//! Four indexes in the database have the lists. A layer is visible at once, but its rows take seconds, up to a
+//! Three indexes in the database have the lists. A layer is visible at once, but its rows take seconds, up to a
 //! minute, and meanwhile the indexes are partly old and partly new. What is read from them is right all the
 //! same: the index rows of every account that the layer changes are skipped, whatever they say, and the rows
 //! that the layer will write for these accounts come in at their places.
 
 use super::{
-    fields, mint_holder_key, mint_holder_val, owner_token_key, program_account_key, program_account_meta,
-    CachedOwnerTokenList, StateDb, CF_ACCOUNTS, CF_FIELDS, CF_MINT_HOLDERS, CF_OWNER_TOKENS,
-    CF_PROGRAM_ACCOUNTS,
+    mint_holder_key, mint_holder_val, owner_token_key, program_account_key, program_account_meta,
+    CachedOwnerTokenList, StateDb, CF_ACCOUNTS, CF_MINT_HOLDERS, CF_OWNER_TOKENS, CF_PROGRAM_ACCOUNTS,
 };
 use crate::exact::{Key, KeyState, Layer, View};
 use crate::types::{parse_token_account_meta, OwnerTokenEntry, StoredAccount, SYSTEM_PROGRAM_ID};
@@ -23,14 +22,12 @@ use std::sync::Arc;
 /// Of more accounts in doubt nobody looks up what they were. Then all lists are in doubt.
 const MOST_KNOWN_DOUBTS: usize = 1_000_000;
 
-/// In each of the four the last 32 bytes of a key are the account, and the first 32 say whose list it is.
+/// In each of the three the last 32 bytes of a key are the account, and the first 32 say whose list it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Index {
     Programs,
     Mints,
     Owners,
-    /// By an address at a fixed place, see `fields.rs`.
-    Fields,
 }
 
 impl Index {
@@ -39,7 +36,6 @@ impl Index {
             Self::Programs => CF_PROGRAM_ACCOUNTS,
             Self::Mints => CF_MINT_HOLDERS,
             Self::Owners => CF_OWNER_TOKENS,
-            Self::Fields => CF_FIELDS,
         }
     }
 }
@@ -55,7 +51,6 @@ pub struct NewRows {
     programs: Vec<[u8; 64]>,
     mints: Vec<[u8; 72]>,
     owners: Vec<[u8; 64]>,
-    fields: Vec<[u8; 64]>,
 }
 
 impl NewRows {
@@ -81,19 +76,12 @@ impl NewRows {
         let (mut owners, mut mints): (Vec<[u8; 64]>, Vec<[u8; 72]>) = tokens.unzip();
         owners.par_sort_unstable();
         mints.par_sort_unstable();
-        let rows = |key| {
-            let account = open(key)?;
-            Some(fields::rows_of(&account.owner, key, account.data))
-        };
-        let mut fields: Vec<[u8; 64]> = changed.par_iter().filter_map(rows).flatten_iter().collect();
-        fields.par_sort_unstable();
         Self {
             layer: Arc::clone(layer),
             changed,
             programs,
             mints,
             owners,
-            fields,
         }
     }
 
@@ -118,7 +106,6 @@ impl NewRows {
             Index::Programs => from(&self.programs, start, back),
             Index::Mints => from(&self.mints, start, back),
             Index::Owners => from(&self.owners, start, back),
-            Index::Fields => from(&self.fields, start, back),
         };
         Box::new(keys.filter_map(move |key| Some((key.into(), self.value(index, account_of(key)?)?))))
     }
@@ -128,9 +115,6 @@ impl NewRows {
         let (account, slot) = (self.layer.find(key)?, self.layer.slot);
         if index == Index::Programs {
             return Some(program_account_meta(slot, account.data).into());
-        }
-        if index == Index::Fields {
-            return Some(Box::default());
         }
         let (mint, owner, amount, program) = parse_token_account_meta(&account.owner, account.data)?;
         if index == Index::Mints {

@@ -20,7 +20,7 @@
 
 # Blood Client
 
-A Solana client written in [Blood](https://github.com/anomalyco/blood) and Rust. It reads every block from the network itself and checks it, keeps the accounts, runs the transactions, and serves a site, a screener and an RPC from that.
+A Solana client written in [Blood](https://github.com/anomalyco/blood) and Rust. It reads every block from the network itself and checks it, keeps the accounts, runs the trades of coins, and serves a site, a screener and an RPC from that.
 
 No RPC provider, no indexer and no price API stands behind any of it. Blocks, accounts and prices come from Solana's own peer-to-peer network. Only the MEV Shield needs somebody else: Jito.
 
@@ -36,7 +36,7 @@ No RPC provider, no indexer and no price API stands behind any of it. Blocks, ac
 | --- | --- |
 | **Blocks** | The node joins gossip, takes in shreds over Turbine and asks other validators for the ones that are missing. It checks the Merkle proof and the leader's signature of every set of shreds, the chain of hashes, and the signature of every transaction. |
 | **Accounts** | Snapshots that validators hand out: a full one, and about once a minute the newest incremental one on top of it. The blocks after that tell which accounts may have changed since. |
-| **Coins** | Our engine takes those accounts and runs every transaction of every block on them, in a virtual machine of our own. Prices, candles and quotes are what comes out. |
+| **Coins** | Our engine takes those accounts and runs the trades of the coin programs from there, block by block, in a virtual machine of our own. Prices, candles and quotes are what comes out. |
 | **Names and pictures** | The coin's own metadata. The picture and the description lie where the coin's creator has put them, and are fetched from there. |
 
 ### An account answer says for which slot it is right
@@ -60,11 +60,11 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 
 | | |
 | --- | --- |
-| **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>Every transaction of every block, run by our own engine, and the prices of coins out of that<br>Which wallets bought a coin together, each time with the transaction<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs of blocks and transactions that your browser checks by itself<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
-| **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
-| **Not yet** | A bank hash of our own that matches the chain's, and with it a result for every transaction that needs nobody else's word<br>Proofs of compressed accounts: our RPC cannot read those yet<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
+| **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>The trades of the coin programs, run by our own engine<br>Which wallets bought a coin together, each time with the transaction<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs of blocks and transactions that your browser checks by itself<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
+| **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program, the Prop-AMM<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
+| **Not yet** | Running every transaction of the chain, and with it a bank hash of our own that matches the chain's<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
 
-A block brings transactions, but not how they ended. Our engine runs them, but it holds only the accounts that blocks have named since it began, so the RPC does not take its word for a result. The validators' snapshots tell it about a minute later, and it counts once two of them say the same. Until then `getTransaction` answers with `meta: null`, and `getSignatureStatuses` with `null`, as for a transaction that is in no block. With `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known. After that, `meta` has the error and the fee. Balances and logs are not recorded, so they stay empty. What is not known is never shown as a success.
+A block brings transactions, but not how they ended, and not every one of them runs here. The validators' snapshots tell it about a minute later, and it counts once two of them say the same. Until then `getTransaction` answers with `meta: null`, and `getSignatureStatuses` with `null`, as for a transaction that is in no block. With `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known. After that, `meta` has the error and the fee. Balances and logs are not recorded, so they stay empty. What is not known is never shown as a success.
 
 Transactions with a Jito tip also go to Jito's block engine, which is where validators take them from. The speed comparisons on [`/race`](https://bloodclient.app/race) and [`/rpc`](https://bloodclient.app/rpc) ask another RPC, the one you pick, from your browser and only when you press the button. Apart from that and the pictures of the coins, nothing here asks another service.
 
@@ -77,7 +77,7 @@ Transactions with a Jito tip also go to Jito's block engine, which is where vali
 | [`state/`](state) | Rust | Accounts, blocks and transactions in RocksDB, and the RPC, WebSocket and gRPC servers |
 | [`web/`](web) | TypeScript, Next.js | The site and the screener |
 | [`amm/`](amm) | Blood | The swap program on mainnet |
-| [`propamm/`](propamm), [`blood-solana/`](blood-solana) | Blood | Demonstrations: a market maker program, and a library whose types refuse eight mistakes before a program is built |
+| [`propamm/`](propamm), [`blood-solana/`](blood-solana) | Blood | A market maker program, and an SDK whose types refuse eight common exploits before a program is built |
 | [`studio/`](studio) | Rust | The compiler behind [`/studio`](https://bloodclient.app/studio) |
 | [`packages/verify/`](packages/verify) | TypeScript | Checks our proofs in a browser or in Node.js, without dependencies |
 | [`blood-edge/`](blood-edge), [`edge/`](edge) | Rust, TypeScript | A relay and a Cloudflare worker that can stand in front of the RPC |
@@ -114,9 +114,9 @@ The package refuses every signer that you have not named. Name the leader of the
 bash svm/sbpf-suite/run.sh
 ```
 
-In 22 of the 32 benchmarks of their crate our JIT is faster than theirs, by up to 11.8x. In nine it is slower, among them the ones with system calls, and a transfer of the SPL token program runs at 0.86x. Theirs takes two precautions against hostile programs that ours does not take. [The table](svm/sbpf-suite/README.md#how-fast-it-is) has every one of them, also without those two, and `bash svm/sbpf-suite/speed.sh` measures it again on your machine.
+In 22 of the 32 benchmarks that their crate has, our JIT is faster than theirs, by up to 11.8x. In nine it is slower, most of all where a program does little else than call its host. `bash svm/sbpf-suite/speed.sh` measures it again on your machine.
 
-[svm/sbpf-suite](svm/sbpf-suite/README.md) also says what the suite covers and what it does not. The node itself does not run on the JIT yet.
+[svm/sbpf-suite](svm/sbpf-suite/README.md) has both tables, and says how they were measured, what the suite covers and what it does not. The node itself does not run on the JIT yet.
 
 ## The swap program
 

@@ -10,7 +10,6 @@ import { Glass } from "../Glass";
 import { Act, busy } from "../trade/Act";
 import { AmountGlass, levelOf, usable } from "../trade/AmountGlass";
 import { TokenFace } from "../trade/TokenPicker";
-import { Cares } from "./Cares";
 
 /** Others may swap between the look at the page and the deposit: a hundredth less than shown is still fine. */
 const nearly = (n: bigint) => (n * 99n) / 100n;
@@ -24,7 +23,7 @@ const TABS = [["add", "Add"], ["take", "Take out"]] as const;
 export function Fill({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
   const [tab, setTab] = useState<(typeof TABS)[number][0]>("add");
   return (
-    <div className="card self-start rounded-[24px] border-white/14 bg-[#0a0a0b] p-3.5 pt-4 max-sm:-mx-3 sm:p-6 lg:[@media(height<700px)]:py-4">
+    <div className="card self-start rounded-[24px] border-white/14 bg-[#0a0a0b] p-3.5 pt-4 max-sm:-mx-3 sm:p-6 lg:sticky lg:top-[100px]">
       <div className="flex items-center justify-between gap-4">
         <h2 className="font-display text-[28px] leading-[1.13]">Liquidity</h2>
         <div className="flex gap-0.5 rounded-[12px] bg-white/[0.07] p-1">
@@ -96,7 +95,6 @@ function Add({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
       <p className="mt-3.5 flex min-h-8 items-center justify-between gap-4 px-1 text-[16px] font-medium text-white/85">
         Your part of the pool <span className="tabular-nums">{got ? percent(part) : "…"}</span>
       </p>
-      <Cares a={pool.a} b={pool.b} has={free ? [units[0], units[1]] : [books.a.has, books.b.has]} />
       <Act stage={stage} tell={late(setStage, onDone)} onClick={() => void act()} done="It is in the pool">
         {stage?.at === "done" ? "Add more" : got ? "Add liquidity" : "Enter an amount"}
       </Act>

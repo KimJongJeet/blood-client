@@ -31,9 +31,6 @@ use std::time::{Duration, Instant};
 
 #[path = "fastload.rs"]
 pub(crate) mod fastload;
-#[path = "fields.rs"]
-mod fields;
-pub use fields::keep_fields_filled;
 #[path = "lists.rs"]
 pub mod lists;
 use lists::{Index, NewRows};
@@ -72,8 +69,6 @@ const CF_META: &str = "meta";
 const CF_EPOCH_STAKES: &str = "epoch_stakes";
 const CF_PROGRAM_ACCOUNTS: &str = "program_accounts";
 const CF_MINT_HOLDERS: &str = "mint_holders";
-/// See `fields.rs`.
-const CF_FIELDS: &str = "program_fields";
 const CF_PROOFS: &str = "proofs";
 
 /// Bounded rolling retention window for `CF_PROOFS` (last 20,000 slots, auto-pruned).
@@ -81,7 +76,7 @@ pub const MAX_STORED_PROOF_SLOTS: u64 = 20_000;
 /// The shred leaves of more slots than that are deleted as one range.
 const MOST_SINGLE_DELETES: u64 = 1_000;
 
-const ALL_CFS: [&str; 13] = [
+const ALL_CFS: [&str; 12] = [
     CF_ACCOUNTS,
     CF_OWNER_TOKENS,
     CF_OWNER_BY_TOKEN,
@@ -93,7 +88,6 @@ const ALL_CFS: [&str; 13] = [
     CF_EPOCH_STAKES,
     CF_PROGRAM_ACCOUNTS,
     CF_MINT_HOLDERS,
-    CF_FIELDS,
     CF_PROOFS,
 ];
 
@@ -1170,7 +1164,7 @@ fn column_family_options(
         CF_EPOCH_STAKES | CF_PROOFS => {
             make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4)
         }
-        CF_PROGRAM_ACCOUNTS | CF_MINT_HOLDERS | CF_FIELDS => {
+        CF_PROGRAM_ACCOUNTS | CF_MINT_HOLDERS => {
             make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4)
         }
         // CF_DIRTY_SLOTS, CF_META
@@ -1743,9 +1737,6 @@ pub struct StateDb {
     stake_vote_mirrored: AtomicBool,
     indexes_ready: AtomicBool,
     empty_holders: AtomicBool,
-    /// The places of `fields.rs` that are listed, a bit for each.
-    fields: AtomicU64,
-    calls: Mutex<fields::Calls>,
     snapshot_slot: AtomicU64,
     indexed_slot: AtomicU64,
     latest_proof_slot: AtomicU64,
@@ -1876,18 +1867,16 @@ impl StateDb {
             )
         };
 
-        let (empty_holders, fields) = {
+        let empty_holders = {
             let meta = db.cf_handle(CF_META).ok_or_else(|| anyhow!("missing meta column family"))?;
             let accounts = db
                 .cf_handle(account_set.name_of(CF_ACCOUNTS))
                 .ok_or_else(|| anyhow!("missing accounts column family"))?;
             // Whatever comes into a new store is listed from the beginning.
-            let is_new = db.iterator_cf(&accounts, IteratorMode::Start).next().is_none();
-            if is_new {
+            if db.iterator_cf(&accounts, IteratorMode::Start).next().is_none() {
                 db.put_cf(&meta, META_EMPTY_HOLDERS, [1u8])?;
             }
-            let empty_holders = db.get_cf(&meta, META_EMPTY_HOLDERS)?.as_deref() == Some(&[1]);
-            (empty_holders, fields::Fields::load(&db, &meta, is_new)?)
+            db.get_cf(&meta, META_EMPTY_HOLDERS)?.as_deref() == Some(&[1])
         };
 
         let chain = height::Chain::load(&db)?;
@@ -1929,8 +1918,6 @@ impl StateDb {
             stake_vote_mirrored: AtomicBool::new(stake_vote_mirrored),
             indexes_ready: AtomicBool::new(indexes_ready),
             empty_holders: AtomicBool::new(empty_holders),
-            fields: AtomicU64::new(fields.0),
-            calls: Mutex::default(),
             snapshot_slot: AtomicU64::new(snapshot_slot),
             indexed_slot: AtomicU64::new(indexed_slot),
             latest_proof_slot: AtomicU64::new(latest_proof_slot),
@@ -2637,7 +2624,6 @@ impl StateDb {
         let cf_epoch_stakes = self.cf(CF_EPOCH_STAKES)?;
         let cf_program_accounts = self.cf(CF_PROGRAM_ACCOUNTS)?;
         let cf_mint_holders = self.cf(CF_MINT_HOLDERS)?;
-        let cf_fields = self.cf(CF_FIELDS)?;
         let cf_meta = self.cf(CF_META)?;
 
         let keys: Vec<[u8; 32]> = prepared.iter().map(|p| p.key).collect();
@@ -2772,13 +2758,6 @@ impl StateDb {
                     program_account_meta(item.acct.slot, &item.acct.data),
                 );
             }
-            let had_fields = existing_acc_bytes
-                .as_deref()
-                .map_or_else(Vec::new, |raw| fields::rows_of_stored(&item.key, raw));
-            let has_fields = next_prog_owner.map_or_else(Vec::new, |owner| {
-                fields::rows_of(&owner, &item.key, &item.acct.data)
-            });
-            fields::move_rows(&mut batch, &cf_fields, &had_fields, &has_fields, disable_wal);
             if let Some((mint, new_owner, amount, program)) = item.token_meta {
                 batch.put_cf(
                     &cf_mint_holders,

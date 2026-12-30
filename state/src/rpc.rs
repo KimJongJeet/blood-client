@@ -10,9 +10,6 @@ mod chain;
 mod extensions;
 mod fees;
 mod instructions;
-mod native;
-mod newer;
-mod preflight;
 pub(crate) mod programs;
 mod refusal;
 mod signatures;
@@ -33,7 +30,7 @@ use crate::manifest::decode_bank_inflation_json;
 use crate::proof::{
     build_epoch_validators_json, build_tier2_account_proof_json, decode_hex, prove_block,
     prove_newest_block, EpochValidators, NoProof, ProofSigner, L1_BOUNDARY_NOTE,
-    PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
+    PROOF_TIER_ATTESTATION, PROOF_TIER_L1, PROOF_TIER_ZK,
 };
 use crate::schedule::{
     aggregate_vote_stakes, compute_epoch_leader_schedule_with_first_slot,
@@ -52,8 +49,8 @@ use crate::types::{
     VOTE_PROGRAM_ID, WRAPPED_SOL_MINT,
 };
 use crate::zk::{
-    bn254_pairing_check_be, decode_crypto_bytes, verify_groth16_bn254_raw, Groth16VerifyOutcome,
-    ZkWatcher, NOT_READ,
+    bn254_pairing_check_be, decode_crypto_bytes, format_compressed_account_json,
+    verify_groth16_bn254_raw, Groth16VerifyOutcome, ZkWatcher,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
@@ -677,7 +674,6 @@ pub struct RpcEngine {
     svm_stale_memo: SvmStaleMemo,
     sample_cache: Arc<SampleCache>,
     looks: programs::Looks,
-    newer: newer::Newer,
 }
 
 impl Drop for RpcEngine {
@@ -1149,7 +1145,6 @@ impl RpcEngine {
             svm_stale_memo: SvmStaleMemo::new(),
             sample_cache: Arc::default(),
             looks: programs::Looks::default(),
-            newer: newer::Newer::default(),
         }
     }
 
@@ -2492,12 +2487,19 @@ impl RpcEngine {
                     .or_else(|| r.get("context").and_then(|c| c.get("slot")).and_then(Value::as_u64))
                     .or_else(|| r.get("slot").and_then(Value::as_u64))
             });
+        let result_compressed_hash = val
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.get("hash"))
+            .and_then(Value::as_str)
+            .and_then(decode_pubkey);
         let answered_blockhash = ["/result/value/blockhash", "/result/blockhash"]
             .iter()
             .find_map(|path| val.pointer(path))
             .cloned();
 
         let db = Arc::clone(&self.db);
+        let zk = self.zk_watcher();
         let active_bls = self.schedule.active_bls_set();
         let method_owned = method.to_string();
         let params_owned = params.clone();
@@ -2514,6 +2516,11 @@ impl RpcEngine {
                 "getBlock" => {
                     let slot = param_arr_get(&params_owned, 0).and_then(Value::as_u64)?;
                     prove_block(&db, slot, "block", bls, None).ok()?
+                }
+                "getCompressedAccount" => {
+                    let hash = result_compressed_hash?;
+                    let view = zk.get_compressed_account_proof(&hash)?;
+                    return Some((serde_json::to_value(view).ok()?, PROOF_TIER_ZK));
                 }
                 "getLatestBlockhash" | "getSlot" => {
                     let kind = if method_owned == "getLatestBlockhash" {
@@ -2800,8 +2807,9 @@ impl RpcEngine {
             "blood_getEpochValidators" => {
                 self.rpc_blood_get_epoch_validators(id, &params).await
             }
-            "getCompressedAccount" | "getCompressedAccountProof" => {
-                self.refuse_compressed_account(id, &params)
+            "getCompressedAccount" => self.rpc_get_compressed_account(id, &params).await,
+            "getCompressedAccountProof" => {
+                self.rpc_get_compressed_account_proof(id, &params).await
             }
             "blood_verifyGroth16" => self.rpc_blood_verify_groth16(id, &params).await,
             _ => DispatchOutcome {
@@ -2926,10 +2934,10 @@ impl RpcEngine {
             }
         } else {
             let mut values = Vec::with_capacity(read.rows.len());
-            for (key, row) in keys.iter().zip(&read.rows) {
+            for row in &read.rows {
                 values.push(match row {
                     Some(acct) => {
-                        match encode_account_value(key, acct, encoding, data_slice, &units) {
+                        match encode_account_value(acct, encoding, data_slice, &units) {
                             Ok(value) => value,
                             Err(msg) => return refuse(id, msg),
                         }
@@ -4828,9 +4836,39 @@ impl RpcEngine {
             };
         }
 
-        if skip_preflight != Some(true) {
-            if let Err(refusal) = self.preflight(&wire, first_sig).await {
-                return refusal.outcome(id);
+        // Optional local preflight simulation when caller explicitly sets `skipPreflight: false`.
+        if skip_preflight == Some(false) {
+            if let Some(sim) = self
+                .post_node_json(
+                    "/market/rpc/simulate",
+                    "application/octet-stream",
+                    wire.clone(),
+                    true,
+                )
+                .await
+            {
+                let sure = sim.get("sure").and_then(Value::as_bool) == Some(true);
+                let sim_err = sim.get("err").filter(|v| !v.is_null());
+                if sure {
+                    if let Some(err_val) = sim_err {
+                        let logs = sim
+                            .get("logs")
+                            .cloned()
+                            .unwrap_or_else(|| Value::Array(Vec::new()));
+                        return DispatchOutcome {
+                            payload: RpcResponsePayload::Json(make_rpc_error(
+                                id,
+                                ERR_SEND_ERROR,
+                                "Transaction simulation failed",
+                                Some(json!({
+                                    "err": err_val,
+                                    "logs": logs,
+                                })),
+                            )),
+                            source: "blood-svm",
+                        };
+                    }
+                }
             }
         }
 
@@ -4999,10 +5037,9 @@ impl RpcEngine {
         if want_inner {
             sim_path.push_str("?inner=1");
         }
-        if let Some(wanted) = wanted.as_ref().filter(|w| !w.keys.is_empty()) {
+        if let Some(wanted) = wanted.as_ref().filter(|w| !w.addresses.is_empty()) {
             sim_path.push_str(if want_inner { "&after=" } else { "?after=" });
-            let addresses: Vec<String> = wanted.keys.iter().map(encode_pubkey).collect();
-            sim_path.push_str(&addresses.join(","));
+            sim_path.push_str(&wanted.addresses.join(","));
         }
 
         let mut sim = match self
@@ -5068,7 +5105,7 @@ impl RpcEngine {
         // A transaction that fails changes nothing, and a node names no account then.
         let accounts = match &wanted {
             None => Value::Null,
-            Some(wanted) if !err_val.is_null() => json!(vec![Value::Null; wanted.keys.len()]),
+            Some(wanted) if !err_val.is_null() => json!(vec![Value::Null; wanted.addresses.len()]),
             Some(wanted) => match self.simulated_accounts(&id, &sim, slot, wanted).await {
                 Ok(accounts) => accounts,
                 Err(refusal) => return refusal,
@@ -5131,7 +5168,7 @@ impl RpcEngine {
         slot: u64,
         wanted: &SimulatedAccounts,
     ) -> Result<Value, DispatchOutcome> {
-        let count = wanted.keys.len();
+        let count = wanted.addresses.len();
         let after = sim["after"].as_array().map_or(&[][..], Vec::as_slice);
         if after.len() != count {
             let why = "The engine does not tell how the accounts stand after the run";
@@ -5143,11 +5180,11 @@ impl RpcEngine {
             if told["known"].as_bool() != Some(true) {
                 rest.push(i);
             } else if let Some(account) = parse_simulated_account(&told["account"], slot) {
-                out[i] = encode_pushed_account(&wanted.keys[i], &account, wanted.encoding, Some(&self.db));
+                out[i] = encode_pushed_account(&account, wanted.encoding, Some(&self.db));
             }
         }
         if !rest.is_empty() {
-            let keys: Vec<String> = rest.iter().map(|i| encode_pubkey(&wanted.keys[*i])).collect();
+            let keys: Vec<&str> = rest.iter().map(|i| wanted.addresses[*i].as_str()).collect();
             let params = json!([keys, { "encoding": wanted.encoding_name }]);
             let DispatchOutcome { payload, source } =
                 self.rpc_get_multiple_accounts(id.clone(), &params).await;
@@ -6308,6 +6345,7 @@ impl RpcEngine {
         }
 
         let db = Arc::clone(&self.db);
+        let zk = self.zk_watcher();
         let active_bls = self.schedule.active_bls_set();
 
         type Refusal = (i64, String, Option<Value>);
@@ -6333,12 +6371,25 @@ impl RpcEngine {
                     prove_block(&db, tx.slot, "tx", bls, Some(&tx)).map_err(none)
                 }
                 "compressed" | "compressedaccount" | "zk" => {
-                    let asked = hash_opt.as_deref().or(address_opt.as_deref()).ok_or_else(|| {
-                        invalid("Expected hash or address for compressedAccount proof")
-                    })?;
-                    decode_pubkey_or_hex32(asked)
-                        .ok_or_else(|| invalid("Invalid compressed account hash or address"))?;
-                    Err((ERR_SERVER_ERROR, NOT_READ.to_string(), None))
+                    let hash = if let Some(h_str) = hash_opt.as_deref() {
+                        decode_pubkey_or_hex32(h_str)
+                            .ok_or_else(|| invalid("Invalid compressed account hash"))?
+                    } else if let Some(a_str) = address_opt.as_deref() {
+                        let addr = decode_pubkey_or_hex32(a_str)
+                            .ok_or_else(|| invalid("Invalid compressed account address"))?;
+                        match zk.get_compressed_account(None, Some(&addr)) {
+                            Some(rec) => rec.hash,
+                            None => return Ok(Value::Null),
+                        }
+                    } else {
+                        return Err(invalid(
+                            "Expected hash or address for compressedAccount proof",
+                        ));
+                    };
+                    match zk.get_compressed_account_proof(&hash) {
+                        Some(view) => Ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+                        None => Ok(Value::Null),
+                    }
                 }
                 _ => Err(invalid(
                     "Unsupported proof type: use block, tx, account, compressedAccount, or epoch",
@@ -6429,12 +6480,61 @@ impl RpcEngine {
         self.answer_epoch_validators(id, epoch_opt, limit_opt).await
     }
 
-    /// Compressed accounts cannot be read here yet. `null` would say that there is none.
-    fn refuse_compressed_account(&self, id: Value, params: &Value) -> DispatchOutcome {
-        match parse_compressed_account_selector(params) {
-            Ok(_) => err_outcome(id, ERR_SERVER_ERROR, NOT_READ, "blood-state"),
-            Err(msg) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        }
+    async fn rpc_get_compressed_account(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let (hash_opt, addr_opt) = match parse_compressed_account_selector(params) {
+            Ok(sel) => sel,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+        let zk = self.zk_watcher();
+        let slot = self.head_slot_local();
+        let value = zk
+            .get_compressed_account(hash_opt.as_ref(), addr_opt.as_ref())
+            .map(|rec| format_compressed_account_json(&rec))
+            .unwrap_or(Value::Null);
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": value,
+            }),
+            "blood-state",
+        )
+    }
+
+    async fn rpc_get_compressed_account_proof(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let (hash_opt, addr_opt) = match parse_compressed_account_selector(params) {
+            Ok(sel) => sel,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+        let zk = self.zk_watcher();
+        let slot = self.head_slot_local();
+        let resolved_hash = match hash_opt {
+            Some(h) => Some(h),
+            None => addr_opt
+                .as_ref()
+                .and_then(|a| zk.get_compressed_account(None, Some(a)))
+                .map(|r| r.hash),
+        };
+        let value = resolved_hash
+            .and_then(|h| zk.get_compressed_account_proof(&h))
+            .and_then(|v| serde_json::to_value(v).ok())
+            .unwrap_or(Value::Null);
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": value,
+            }),
+            "blood-state",
+        )
     }
 
     async fn rpc_blood_verify_groth16(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -7485,7 +7585,7 @@ fn stream_token_accounts_response(
                     out.extend_from_slice(ibuf.format(acct.data.len()).as_bytes());
                     out.push(b'}');
                 } else {
-                    let fallback = encode_json_parsed_account_data(&entry.token_account, acct, data_slice, units);
+                    let fallback = encode_json_parsed_account_data(acct, data_slice, units);
                     let _ = serde_json::to_writer(&mut out, &fallback);
                 }
             }
@@ -8040,7 +8140,6 @@ fn known_mint_decimals(
 
 /// An account for the subscribers, in the same form as in an answer to a question.
 pub(crate) fn encode_pushed_account(
-    key: &[u8; 32],
     acct: &StoredAccount,
     form: impl Into<AccountForm>,
     db: Option<&StateDb>,
@@ -8058,7 +8157,7 @@ pub(crate) fn encode_pushed_account(
         Vec::new()
     };
     let units = db.and_then(|db| units::units_at(db, &mints, acct.slot).ok()).unwrap_or_default();
-    encode_account_value(key, acct, encoding, form.slice, &units).unwrap_or(Value::Null)
+    encode_account_value(acct, encoding, form.slice, &units).unwrap_or(Value::Null)
 }
 
 /// Encodes a list as `{ pubkey, account }` entries. The inner error is a mistake of the caller.
@@ -8076,7 +8175,7 @@ fn encode_account_list(
     Ok(rows
         .iter()
         .map(|(key, row)| {
-            encode_account_value(key, row, encoding, data_slice, &units)
+            encode_account_value(row, encoding, data_slice, &units)
                 .map(|account| json!({ "pubkey": encode_pubkey(key), "account": account }))
         })
         .collect())
@@ -8110,7 +8209,6 @@ fn slice_bytes(data: &[u8], data_slice: Option<DataSlice>) -> &[u8] {
 }
 
 fn encode_account_value(
-    key: &[u8; 32],
     acct: &StoredAccount,
     encoding: AccountEncoding,
     data_slice: Option<DataSlice>,
@@ -8144,7 +8242,7 @@ fn encode_account_value(
             json!([bs58::encode(slice).into_string(), "base58"])
         }
         AccountEncoding::JsonParsed => {
-            encode_json_parsed_account_data(key, acct, data_slice, units)
+            encode_json_parsed_account_data(acct, data_slice, units)
         }
     };
 
@@ -8161,7 +8259,6 @@ fn encode_account_value(
 /// Like Agave: what cannot be parsed, a token account of a mint we do not know included, is given
 /// as base64.
 fn encode_json_parsed_account_data(
-    key: &[u8; 32],
     acct: &StoredAccount,
     data_slice: Option<DataSlice>,
     units: &MintUnits,
@@ -8177,10 +8274,7 @@ fn encode_json_parsed_account_data(
     } else if acct.owner == SPL_TOKEN_PROGRAM_ID {
         "spl-token"
     } else {
-        let Some((program, parsed)) = native::in_words(key, &acct.owner, &acct.data) else {
-            return raw();
-        };
-        return json!({ "parsed": parsed, "program": program, "space": acct.data.len() });
+        return raw();
     };
     let parsed = |kind: &str, mut info: Map<String, Value>| {
         let extensions = extensions::extensions(acct);
@@ -8367,18 +8461,11 @@ fn parse_svm_account_response_with_batch(
     fallback_slot: u64,
     batch_bank_hash_verified: bool,
 ) -> Option<(u64, Option<StoredAccount>)> {
-    svm_item_bank_hash_verified(raw, batch_bank_hash_verified)
-        .then(|| sure_account_of_engine(raw, fallback_slot))
-        .flatten()
-}
-
-/// An account of which the engine has seen every transaction. Whether the chain has come to the same is not said here.
-fn sure_account_of_engine(raw: &Value, fallback_slot: u64) -> Option<EngineAccount> {
     let obj = raw.as_object()?;
     let known = obj.get("known").and_then(Value::as_bool)?;
     let sure = obj.get("sure").and_then(Value::as_bool)?;
     let stale = obj.get("stale").and_then(Value::as_bool).unwrap_or(false);
-    if !known || !sure || stale {
+    if !known || !sure || stale || !svm_item_bank_hash_verified(raw, batch_bank_hash_verified) {
         return None;
     }
     if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
@@ -8964,7 +9051,7 @@ fn encode_simulate_bundle_payload(wire_txs: &[Vec<u8>]) -> Vec<u8> {
 
 /// Which accounts the caller of `simulateTransaction` wants to see as they stand after the run, and how.
 struct SimulatedAccounts {
-    keys: Vec<[u8; 32]>,
+    addresses: Vec<String>,
     encoding: crate::events::AccountEncoding,
     encoding_name: &'static str,
 }
@@ -8996,16 +9083,17 @@ fn parse_simulated_accounts(
     if list.len() > MAX_ACCOUNTS_BATCH {
         return Err("Too many accounts provided; max 100");
     }
-    let keys = list
+    let addresses = list
         .iter()
         .map(|item| {
             item.as_str()
                 .and_then(decode_pubkey)
+                .map(|key| encode_pubkey(&key))
                 .ok_or("Invalid Solana address in accounts.addresses")
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(SimulatedAccounts {
-        keys,
+        addresses,
         encoding,
         encoding_name,
     }))
@@ -12030,6 +12118,7 @@ mod tests {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
         use crate::proof::tests::{parent_block, put_real_block, real_block, two_transactions};
         use crate::proof::{encode_hex, sha256};
+        use crate::zk::CANONICAL_V2_STATE_TREE_1;
 
         assert_eq!(SUPPORTED_METHODS.len(), 72);
 
@@ -12267,8 +12356,19 @@ mod tests {
             L1_BOUNDARY_NOTE
         );
 
-        // 5. A compressed account cannot be read yet, and nobody is told that it does not exist.
-        let asked = encode_pubkey(&sha256(b"rpc-zk-leaf-1"));
+        // 5. `getCompressedAccount`, `getCompressedAccountProof`, and `blood_verifyGroth16`
+        let c_hash = sha256(b"rpc-zk-leaf-1");
+        let c_addr = sha256(b"rpc-zk-addr-1");
+        zk.upsert_compressed_account(
+            c_hash,
+            Some(c_addr),
+            alice,
+            1_234_567,
+            CANONICAL_V2_STATE_TREE_1,
+            1000,
+            sig_bytes,
+            vec![1, 2, 3, 4],
+        );
 
         // Build a valid BN254 EIP-197 empty-pair & generator-negation pairing check (e(G1,G2)*e(-G1,G2)==1).
         let mut g1_pos = [0u8; 64];
@@ -12297,29 +12397,19 @@ mod tests {
 
         let req_zk = Bytes::from(
             serde_json::to_vec(&json!([
-                { "jsonrpc": "2.0", "id": 20, "method": "blood_verifyGroth16", "params": [{ "pairingInputHex": encode_hex(&pairing_ok) }] },
-                { "jsonrpc": "2.0", "id": 21, "method": "getCompressedAccount", "params": [{ "address": asked }] },
-                { "jsonrpc": "2.0", "id": 22, "method": "getCompressedAccount", "params": [{ "hash": asked }, { "bloodProof": true }] },
-                { "jsonrpc": "2.0", "id": 23, "method": "getCompressedAccountProof", "params": [{ "hash": asked }] },
-                { "jsonrpc": "2.0", "id": 24, "method": "blood_getProof", "params": [{ "type": "compressedAccount", "hash": asked }] },
-                { "jsonrpc": "2.0", "id": 25, "method": "blood_getProof", "params": [{ "type": "compressedAccount", "address": asked }] },
-                { "jsonrpc": "2.0", "id": 26, "method": "getCompressedAccount", "params": [{ "hash": "no hash" }] },
-                { "jsonrpc": "2.0", "id": 27, "method": "blood_getProof", "params": [{ "type": "compressedAccount", "hash": "no hash" }] }
+                { "jsonrpc": "2.0", "id": 20, "method": "getCompressedAccount", "params": [{ "address": encode_pubkey(&c_addr) }] },
+                { "jsonrpc": "2.0", "id": 21, "method": "getCompressedAccountProof", "params": [{ "hash": encode_pubkey(&c_hash) }] },
+                { "jsonrpc": "2.0", "id": 22, "method": "blood_verifyGroth16", "params": [{ "pairingInputHex": encode_hex(&pairing_ok) }] }
             ]))
             .unwrap(),
         );
         let (_, _, body_zk) =
             read_response_json(engine.handle_post(&HeaderMap::new(), req_zk).await).await;
-        assert_eq!(body_zk[0]["result"]["valid"], true);
-        assert_eq!(body_zk[0]["result"]["curve"], "BN254");
-        for answer in &body_zk.as_array().unwrap()[1..6] {
-            assert!(answer.get("result").is_none(), "{answer}");
-            assert_eq!(answer["error"]["code"], ERR_SERVER_ERROR);
-            assert_eq!(answer["error"]["message"], NOT_READ);
-        }
-        for answer in &body_zk.as_array().unwrap()[6..] {
-            assert_eq!(answer["error"]["code"], ERR_INVALID_PARAMS, "{answer}");
-        }
+        assert_eq!(body_zk[0]["result"]["value"]["lamports"], 1_234_567u64);
+        assert_eq!(body_zk[1]["result"]["value"]["tier"], PROOF_TIER_ZK);
+        assert_eq!(body_zk[1]["result"]["value"]["verified"], true);
+        assert_eq!(body_zk[2]["result"]["valid"], true);
+        assert_eq!(body_zk[2]["result"]["curve"], "BN254");
     }
 
     #[tokio::test]

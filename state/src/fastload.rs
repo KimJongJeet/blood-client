@@ -20,7 +20,6 @@
 //!
 //! This is a child module of `db` because it writes the rows of `db` with the encoders and options of `db`.
 
-use super::fields::Fields;
 use super::*;
 use crate::appendvec::{
     extract_snapshot_slot_from_filename, parse_appendvec_path_slot, scan_appendvec, whole_records_len,
@@ -62,13 +61,12 @@ const WIDE_KEY: usize = 72;
 
 /// Column families that a load fills completely, with the names that they have in the second set
 /// ([`AccountSet`]).
-const LOADED_CFS: [(&str, &str); 7] = [
+const LOADED_CFS: [(&str, &str); 6] = [
     (CF_ACCOUNTS, "accounts~2"),
     (CF_OWNER_BY_TOKEN, "owner_by_token~2"),
     (CF_OWNER_TOKENS, "owner_tokens~2"),
     (CF_PROGRAM_ACCOUNTS, "program_accounts~2"),
     (CF_MINT_HOLDERS, "mint_holders~2"),
-    (CF_FIELDS, "program_fields~2"),
     (CF_EPOCH_STAKES, "epoch_stakes~2"),
 ];
 
@@ -138,9 +136,6 @@ pub struct FastloadReport {
     /// The index by mint has the token accounts with nothing in them too. Older loads left them out.
     #[serde(default)]
     pub empty_holders: bool,
-    /// The places for which the index by address has every account. A load can be older than some of them.
-    #[serde(default)]
-    pub fields: Vec<String>,
     /// Hash of the sum of all accounts, if the bank has the same sum in its manifest. It is the one in the name of
     /// the archive.
     #[serde(default)]
@@ -327,7 +322,6 @@ enum Index {
     OwnerTokens,
     ProgramAccounts,
     MintHolders,
-    Fields,
     Mirror,
 }
 
@@ -355,9 +349,6 @@ where
             &program_account_key(&owner, key),
             &program_account_meta(slot, data),
         )?;
-        for row in fields::rows_of(&owner, key, data) {
-            put(Index::Fields, &row, &[])?;
-        }
     }
     let Some((mint, holder, amount, program)) = parse_token_account_meta(&owner, data) else {
         return Ok(false);
@@ -1192,13 +1183,12 @@ fn memory_now_and_peak() -> (u64, u64) {
     (field("VmRSS:"), field("VmHWM:"))
 }
 
-/// Keys of the four large index column families that are partitioned, taken from some of the accounts.
+/// Keys of the three partitioned index column families, taken from some of the accounts.
 #[derive(Default)]
 struct Sample {
     owner_tokens: Vec<[u8; WIDE_KEY]>,
     program_accounts: Vec<[u8; WIDE_KEY]>,
     mint_holders: Vec<[u8; WIDE_KEY]>,
-    fields: Vec<[u8; WIDE_KEY]>,
 }
 
 impl Sample {
@@ -1208,7 +1198,6 @@ impl Sample {
                 Index::OwnerTokens => self.owner_tokens.push(wide_key(key)),
                 Index::ProgramAccounts => self.program_accounts.push(wide_key(key)),
                 Index::MintHolders => self.mint_holders.push(wide_key(key)),
-                Index::Fields => self.fields.push(wide_key(key)),
                 Index::OwnerByToken | Index::Mirror => {}
             }
             Ok(())
@@ -1220,7 +1209,6 @@ impl Sample {
         self.owner_tokens.extend(other.owner_tokens);
         self.program_accounts.extend(other.program_accounts);
         self.mint_holders.extend(other.mint_holders);
-        self.fields.extend(other.fields);
     }
 }
 
@@ -1346,7 +1334,6 @@ impl Load {
             IndexPartitions::new(&self.cfg.tmp, CF_OWNER_TOKENS, sample.owner_tokens, parts),
             IndexPartitions::new(&self.cfg.tmp, CF_PROGRAM_ACCOUNTS, sample.program_accounts, parts),
             IndexPartitions::new(&self.cfg.tmp, CF_MINT_HOLDERS, sample.mint_holders, parts),
-            IndexPartitions::new(&self.cfg.tmp, CF_FIELDS, sample.fields, parts),
             // Stake and vote accounts are few enough for one partition.
             IndexPartitions::new(&self.cfg.tmp, CF_EPOCH_STAKES, Vec::new(), 1),
         ];
@@ -1375,7 +1362,6 @@ impl Load {
             lamports: self.lamports.load(Ordering::Relaxed),
             capitalization,
             empty_holders: true,
-            fields: Fields::all().names(),
             hash,
             files,
             seconds: self.started.elapsed().as_secs_f64(),
@@ -1640,7 +1626,7 @@ impl Load {
         &self,
         from: &Partitions,
         snapshot_slot: u64,
-        index: &[IndexPartitions; 5],
+        index: &[IndexPartitions; 4],
     ) -> Result<BTreeMap<String, Vec<LoadedFile>>> {
         let next = AtomicU64::new(0);
         let failed = AtomicBool::new(false);
@@ -1692,7 +1678,7 @@ impl Load {
         snapshot_slot: u64,
         raw: &mut [u8],
         order: &[(u64, u64)],
-        index: &[IndexPartitions; 5],
+        index: &[IndexPartitions; 4],
         spread: &mut [Spreader<'_>],
     ) -> Result<[(&'static str, Vec<LoadedFile>); 2]> {
         let mut accounts = Sink::new(self, CF_ACCOUNTS, &self.options[CF_ACCOUNTS], part);
@@ -1721,8 +1707,7 @@ impl Load {
                     Index::OwnerTokens => 0,
                     Index::ProgramAccounts => 1,
                     Index::MintHolders => 2,
-                    Index::Fields => 3,
-                    Index::Mirror => 4,
+                    Index::Mirror => 3,
                 };
                 rows += 1;
                 let mut head = [0u8; ROW_HEAD];
@@ -1746,7 +1731,7 @@ impl Load {
 
     // ---- 3. index partitions -> index column families ----------------------
 
-    fn sort_indexes(&self, index: &[IndexPartitions; 5]) -> Result<Vec<(String, Vec<LoadedFile>)>> {
+    fn sort_indexes(&self, index: &[IndexPartitions; 4]) -> Result<Vec<(String, Vec<LoadedFile>)>> {
         let jobs: Vec<(&IndexPartitions, usize)> = index
             .iter()
             .flat_map(|i| (0..i.parts.parts.len()).map(move |part| (i, part)))
@@ -2013,15 +1998,9 @@ impl AccountSet {
             options,
         };
         for (first, _) in LOADED_CFS {
-            let name = set.name_of(first);
-            if db.cf_handle(name).is_some() {
-                continue;
+            if db.cf_handle(set.name_of(first)).is_none() {
+                bail!("missing column family: {}", set.name_of(first));
             }
-            if first != CF_FIELDS {
-                bail!("missing column family: {name}");
-            }
-            // The store is older than this one. It is filled in the background, see `fill_fields`.
-            db.create_cf(name, &set.options.of(name))?;
         }
         set.drop_other(db)?;
         Ok(set)
@@ -2353,8 +2332,6 @@ impl StateDb {
         batch.put_cf(&meta, META_STAKE_VOTE_MIRRORED, [1u8]);
         batch.put_cf(&meta, META_INDEXES_READY, [1u8]);
         batch.put_cf(&meta, META_EMPTY_HOLDERS, [report.empty_holders as u8]);
-        let fields = Fields::named(&report.fields);
-        fields.put(&mut batch, &meta);
         let mut wopts = WriteOptions::default();
         wopts.set_sync(true);
         self.db.write_opt(batch, &wopts)?;
@@ -2367,7 +2344,6 @@ impl StateDb {
         self.stake_vote_mirrored.store(true, Ordering::Release);
         self.indexes_ready.store(true, Ordering::Release);
         self.empty_holders.store(report.empty_holders, Ordering::Release);
-        self.fields.store(fields.0, Ordering::Release);
         self.forget_cached_rows();
         // What accounts were before a block was read from the old rows.
         let mut ring = self.prestate_ring.write();
@@ -3034,7 +3010,7 @@ mod tests {
         load(io::empty(), &db, SLOT, &|| true, &|_| {}).unwrap();
         assert_indexes_fit(&db);
         assert!(!out.exists());
-        assert!(db.picture_as_it_is().knows_empty && db.knows_all_fields());
+        assert!(db.picture_as_it_is().knows_empty);
     }
 
     #[test]
@@ -3051,34 +3027,6 @@ mod tests {
         assert!(!db.picture_as_it_is().knows_empty);
         drop(db);
         assert!(!StateDb::open(dir.path(), 64).unwrap().picture_as_it_is().knows_empty);
-    }
-
-    #[test]
-    fn a_store_that_is_older_than_the_lists_by_address_gets_them_afterwards() {
-        let archive = archive(&some_appendvecs(10)[..4]);
-        let dir = tempdir().unwrap();
-        let (path, out) = (dir.path().join("db"), dir.path().join("out"));
-        // Each hand-over puts the other set in use.
-        for name in ["program_fields~2", "program_fields"] {
-            run(&small(out.clone()), source(&archive), &|_| {}).unwrap();
-            let mut report: serde_json::Value =
-                serde_json::from_slice(&fs::read(out.join(REPORT_FILE)).unwrap()).unwrap();
-            assert_eq!(report["fields"].as_array_mut().map(std::mem::take).unwrap().len(), Fields::all().names().len());
-            assert!(report["files"].as_object_mut().unwrap().remove(CF_FIELDS).is_some());
-            fs::write(out.join(REPORT_FILE), report.to_string()).unwrap();
-            let db = StateDb::open(&path, 64).unwrap();
-            db.adopt_fastload(&out).unwrap();
-            assert!(!db.knows_all_fields());
-            db.db.drop_cf(name).unwrap();
-            drop(db);
-
-            let db = StateDb::open(&path, 64).unwrap();
-            assert!(!db.knows_all_fields() && rows_of(&db, CF_FIELDS).is_empty());
-            assert_eq!(db.account_set.name_of(CF_FIELDS), name);
-            db.fill_fields(&AtomicBool::new(false)).unwrap();
-            assert!(db.knows_all_fields());
-            assert_indexes_fit(&db);
-        }
     }
 
     #[test]

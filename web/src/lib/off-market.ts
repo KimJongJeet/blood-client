@@ -23,16 +23,13 @@ export function offMarket({ from, to, pays, out, impact, fee }: Deal, payPrice: 
   return share > 1 ? 1 - share : Math.max(1 - share / ((1 - impact) * (1 - fee)), 0);
 }
 
-/** What tokens cost at this moment. The number behind the address makes the site look again, but not for every visitor by himself. */
-export function pricesNow(mints: string[], signal?: AbortSignal): Promise<(number | null)[]> {
-  const now = Math.floor(Date.now() / 10_000);
-  return Promise.all(mints.map((mint) => ask<{ token: Token }>(`/api/tokens/${mint}?${now}`, { signal }).then(({ token }) => token.price)));
-}
-
-/** The same with the prices of this moment. Those on the page may be a minute old, and a coin goes far in one. */
+/** The same with the prices of this moment. Those on the page may be a minute old, and a coin goes far in one. The number
+ *  behind the address makes the site look again, but not for every visitor by himself. */
 export async function offNow(deal: Deal, known: number, signal: AbortSignal): Promise<number | null> {
+  const now = Math.floor(Date.now() / 10_000);
+  const cost = ({ mint }: Token) => ask<{ token: Token }>(`/api/tokens/${mint}?${now}`, { signal }).then(({ token }) => token.price);
   try {
-    const [pay, get] = await pricesNow([deal.from.mint, deal.to.mint], signal);
+    const [pay, get] = await Promise.all([cost(deal.from), cost(deal.to)]);
     return offMarket(deal, pay, get);
   } catch {
     return Math.abs(known) < FAR ? null : known;
