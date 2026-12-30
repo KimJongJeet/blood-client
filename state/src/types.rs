@@ -62,7 +62,7 @@ pub const INCINERATOR_ID: [u8; 32] =
 
 /// Custom serde adapter for fixed `[u8; 64]` arrays so both `bincode` (64 raw bytes)
 /// and `serde_json` (64-element array) serialize identically to `[u8; 32]`.
-mod serde_sig64 {
+pub(crate) mod serde_sig64 {
     use serde::de::{Error, SeqAccess, Visitor};
     use serde::ser::SerializeTuple;
     use serde::{Deserializer, Serializer};

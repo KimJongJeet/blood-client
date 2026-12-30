@@ -7,6 +7,7 @@
 
 mod blocks;
 mod chain;
+pub(crate) mod compressed;
 mod extensions;
 mod fees;
 mod instructions;
@@ -111,6 +112,8 @@ const SPL_TOKEN_ACCOUNT_SPACE: usize = 165;
 const NODE_HTTP_TIMEOUT: Duration = Duration::from_millis(2_500);
 const NODE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const FINALIZED_SLOT_LAG: u64 = 32;
+/// What a caller hears if the engine does not answer at all.
+const ENGINE_AWAY: &str = "Blood SVM simulator unavailable";
 const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 /// The least that can be delegated is one lamport, and one SOL as soon as this feature is active.
 const STAKE_RAISE_MINIMUM_DELEGATION_TO_1_SOL: [u8; 32] =
@@ -2800,9 +2803,8 @@ impl RpcEngine {
             "blood_getEpochValidators" => {
                 self.rpc_blood_get_epoch_validators(id, &params).await
             }
-            "getCompressedAccount" | "getCompressedAccountProof" => {
-                self.refuse_compressed_account(id, &params)
-            }
+            "getCompressedAccount" => self.rpc_get_compressed_account(id, &params, false).await,
+            "getCompressedAccountProof" => self.rpc_get_compressed_account(id, &params, true).await,
             "blood_verifyGroth16" => self.rpc_blood_verify_groth16(id, &params).await,
             _ => DispatchOutcome {
                 payload: RpcResponsePayload::Json(make_rpc_error(
@@ -5014,7 +5016,7 @@ impl RpcEngine {
                 return err_outcome(
                     id,
                     ERR_SERVER_ERROR,
-                    "Blood SVM simulator unavailable",
+                    ENGINE_AWAY,
                     "blood-svm",
                 );
             }
@@ -6308,6 +6310,7 @@ impl RpcEngine {
         }
 
         let db = Arc::clone(&self.db);
+        let zk = self.zk_watcher();
         let active_bls = self.schedule.active_bls_set();
 
         type Refusal = (i64, String, Option<Value>);
@@ -6333,12 +6336,19 @@ impl RpcEngine {
                     prove_block(&db, tx.slot, "tx", bls, Some(&tx)).map_err(none)
                 }
                 "compressed" | "compressedaccount" | "zk" => {
-                    let asked = hash_opt.as_deref().or(address_opt.as_deref()).ok_or_else(|| {
-                        invalid("Expected hash or address for compressedAccount proof")
-                    })?;
-                    decode_pubkey_or_hex32(asked)
-                        .ok_or_else(|| invalid("Invalid compressed account hash or address"))?;
-                    Err((ERR_SERVER_ERROR, NOT_READ.to_string(), None))
+                    let key = |text: Option<String>| {
+                        let read = |text: String| {
+                            decode_pubkey_or_hex32(&text)
+                                .ok_or_else(|| invalid("Invalid compressed account hash or address"))
+                        };
+                        text.map(read).transpose()
+                    };
+                    let (hash, address) = (key(hash_opt)?, key(address_opt)?);
+                    if hash.is_none() && address.is_none() {
+                        return Err(invalid("Expected hash or address for compressedAccount proof"));
+                    }
+                    let asked = compressed::Asked { db: &db, zk: &zk, hash, address };
+                    asked.bundle().map_err(|why| (why.code, why.message, why.data))
                 }
                 _ => Err(invalid(
                     "Unsupported proof type: use block, tx, account, compressedAccount, or epoch",
@@ -6427,14 +6437,6 @@ impl RpcEngine {
         }
 
         self.answer_epoch_validators(id, epoch_opt, limit_opt).await
-    }
-
-    /// Compressed accounts cannot be read here yet. `null` would say that there is none.
-    fn refuse_compressed_account(&self, id: Value, params: &Value) -> DispatchOutcome {
-        match parse_compressed_account_selector(params) {
-            Ok(_) => err_outcome(id, ERR_SERVER_ERROR, NOT_READ, "blood-state"),
-            Err(msg) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        }
     }
 
     async fn rpc_blood_verify_groth16(&self, id: Value, params: &Value) -> DispatchOutcome {

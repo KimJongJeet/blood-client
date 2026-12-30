@@ -52,6 +52,9 @@ pub use programs::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};
 #[path = "results.rs"]
 mod results;
 pub use results::{Heard, OpenBlock};
+#[path = "zk/rows.rs"]
+mod compressed;
+pub use compressed::{Kind, Rows};
 #[cfg(test)]
 pub(crate) use results::tests as result_tests;
 

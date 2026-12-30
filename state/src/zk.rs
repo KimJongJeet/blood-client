@@ -1,14 +1,23 @@
 //! What we know of Light's compressed accounts, and a check of Groth16 proofs over BN254.
 //!
 //! The roots of Light's trees are read out of its own accounts, as they stand in our state. The compressed accounts
-//! themselves cannot be read here yet, and that is what every question about them is told.
+//! themselves come out of the transactions that made them: `calls` reads them there, `trees` finds their place,
+//! `accounts` keeps them and answers.
+
+pub mod accounts;
+pub mod calls;
+mod hash;
+pub mod reader;
+#[cfg(test)]
+pub(crate) mod sample;
+mod trees;
 
 use crate::db::StateDb;
 use crate::proof::{decode_hex, encode_hex};
 use crate::solana::ParsedTx;
-use crate::types::{decode_base58_32, encode_pubkey, encode_signature};
+use crate::types::{decode_base58_32, encode_pubkey, encode_signature, StoredAccount};
 use anyhow::{bail, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -84,8 +93,8 @@ const LIGHT_V2_ROOT_HISTORY_OFFSET: usize = 680;
 /// 680 + 24B `[current_index, length, capacity]` = 704.
 const LIGHT_V2_ROOT_HISTORY_DATA_OFFSET: usize = 704;
 
-/// What somebody is told who asks for a compressed account.
-pub const NOT_READ: &str = "Our node cannot read the compressed accounts of Light yet. \
+/// What somebody is told who asks for a compressed account before the first of them are read.
+pub const NOT_READ: &str = "Our node has not read any compressed accounts of Light yet. \
     That does not mean that this one does not exist.";
 
 #[inline]
@@ -343,7 +352,6 @@ fn u256_from_be(b: &[u8], at: usize) -> [u64; 4] {
     ]
 }
 
-#[cfg(test)]
 fn u256_store_be(out: &mut [u8], at: usize, x: [u64; 4]) {
     out[at..at + 8].copy_from_slice(&x[3].to_be_bytes());
     out[at + 8..at + 16].copy_from_slice(&x[2].to_be_bytes());
@@ -1597,10 +1605,13 @@ struct Seen {
     groth16_valid: u64,
 }
 
-/// Looks out for transactions of Light.
+/// Looks out for transactions of Light, and knows the accounts that they made.
 #[derive(Default)]
 pub struct ZkWatcher {
     seen: RwLock<Seen>,
+    light: RwLock<accounts::Light>,
+    /// Held while a transaction is taken in.
+    taking: Mutex<()>,
 }
 
 impl ZkWatcher {
@@ -1629,13 +1640,17 @@ impl ZkWatcher {
         seen.groth16_valid += u64::from(valid);
     }
 
-    /// The answer of `GET /v1/zk/status`: the roots as they stand in the accounts of the trees, and what came by.
+    /// The answer of `GET /v1/zk/status`: the roots as they stand in the accounts of the trees, what came by, and
+    /// which accounts are known.
     pub fn status_json(&self, db: &StateDb) -> Value {
         let seen = self.seen.read().clone();
-        let trees: Vec<TreeRootSnapshot> = CANONICAL_TREES
+        let mut known = self.known_trees();
+        let mut trees: Vec<TreeRootSnapshot> = CANONICAL_TREES
             .iter()
-            .map(|(name, key, kind)| read_tree_root_from_db(db, name, key, kind))
+            .map(|(name, key, kind)| known.remove(key).unwrap_or_else(|| read_tree_root_from_db(db, name, key, kind)))
             .collect();
+        trees.extend(known.into_values());
+        let accounts = self.accounts_json(db).ok().flatten();
         json!({
             "ok": true,
             "slot": db.indexed_slot().max(db.snapshot_slot()),
@@ -1645,7 +1660,7 @@ impl ZkWatcher {
                 "compressedToken": encode_pubkey(&LIGHT_COMPRESSED_TOKEN_PROGRAM_ID),
             },
             "trees": trees,
-            "compressedAccounts": { "readable": false, "why": NOT_READ },
+            "compressedAccounts": accounts.unwrap_or_else(|| json!({ "readable": false, "why": NOT_READ })),
             // Without a block that was looked at, nothing was counted.
             "seen": seen.since_slot.map(|since| json!({
                 "sinceSlot": since,
@@ -1670,8 +1685,17 @@ pub fn read_tree_root_from_db(
     tree_pubkey: &[u8; 32],
     kind: &str,
 ) -> TreeRootSnapshot {
+    tree_snapshot(name, tree_pubkey, kind, db.get_account(tree_pubkey).ok().flatten().as_ref())
+}
+
+fn tree_snapshot(
+    name: &str,
+    tree_pubkey: &[u8; 32],
+    kind: &str,
+    account: Option<&StoredAccount>,
+) -> TreeRootSnapshot {
     let tree_b58 = encode_pubkey(tree_pubkey);
-    match db.get_account(tree_pubkey).ok().flatten() {
+    match account {
         Some(acct) if acct.lamports > 0 => {
             match extract_onchain_tree_root(&acct.owner, &acct.data) {
                 Ok(parsed) => {

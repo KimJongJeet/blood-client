@@ -411,6 +411,14 @@ async fn async_main() -> Result<()> {
         Arc::clone(&shutdown_flag),
     ));
 
+    // Reads which compressed accounts the transactions of Light made.
+    let compressed_handle = tokio::spawn(zk::reader::keep_accounts_read(
+        Arc::clone(&db),
+        Arc::clone(&rpc),
+        Arc::clone(&zk),
+        Arc::clone(&shutdown_flag),
+    ));
+
     // The oldest transactions make room for new ones when the disk gets full.
     let history_handle = tokio::spawn(db::keep_disk_free(Arc::clone(&db), Arc::clone(&shutdown_flag)));
     let fields_handle = tokio::spawn(db::keep_fields_filled(Arc::clone(&db), Arc::clone(&shutdown_flag)));
@@ -594,6 +602,7 @@ async fn async_main() -> Result<()> {
     height_handle.abort();
     results_handle.abort();
     effects_handle.abort();
+    compressed_handle.abort();
     history_handle.abort();
     fields_handle.abort();
     if let Some(heal_handle) = heal_handle {
@@ -606,6 +615,7 @@ async fn async_main() -> Result<()> {
     let _ = spec_handle.await;
     let _ = height_handle.await;
     let _ = results_handle.await;
+    let _ = compressed_handle.await;
     let _ = prophet_handle.await;
     let _ = bls_scanner_handle.await;
     leave(&db)
