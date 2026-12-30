@@ -220,7 +220,7 @@ export function ShredStreamClient() {
     const echo = new Echo(BEHIND);
     const poll = async () => {
       if (document.hidden) return;
-      const answer = await fetch(atNode(ARRIVALS_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null), () => null);
+      const answer = await fetch(atNode(ARRIVALS_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
       const arrivals = readArrivals(answer);
       if (!arrivals.length) return;
       echo.hear(arrivals, performance.now() / 1000);

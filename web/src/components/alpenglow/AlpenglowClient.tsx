@@ -372,7 +372,7 @@ export function AlpenglowClient() {
   const [burning, setBurning] = useState(ROTOR_TOTAL_SHREDS);
 
   const poll = useCallback(async () => {
-    const answer = await fetch(atNode(ALPENGLOW_API_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null), () => null);
+    const answer = await fetch(atNode(ALPENGLOW_API_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
     setSeen((had) => keepMeasured(had, normalizeAlpenglowSnapshot(answer, null, null)));
   }, []);
   useEffect(() => {

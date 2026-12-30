@@ -32,7 +32,7 @@ export function Top({ slug, title, lead }: { slug: Slug; title: string; lead: st
       const { asks } = scene;
       const ask = async () => {
         if (!asks) return;
-        const answer = document.hidden || asks.wants?.() === false ? null : await fetch(asks.at, { signal: AbortSignal.timeout(4_000) }).then((r) => (r.ok ? r.json() : null), () => null);
+        const answer = document.hidden || asks.wants?.() === false ? null : await fetch(asks.at, { signal: AbortSignal.timeout(4_000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
         if (gone) return;
         if (answer) asks.take(answer, now());
         round = setTimeout(ask, asks.every * 1000);

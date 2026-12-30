@@ -35,7 +35,7 @@ export function PhysicsClient() {
     let gone = false;
     /** The newest whole block whose hash we know as well. Without an answer the one we have shines on, and we ask again. */
     const next = async () => {
-      const answer = await fetch(atNode(ARRIVALS_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null), () => null);
+      const answer = await fetch(atNode(ARRIVALS_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
       if (gone) return;
       const whole = readArrivals(answer).filter(({ whole, first }) => whole !== null && first !== null);
       const found = whole.findLast(({ slot }) => known.current.some(([seen]) => seen === slot)) ?? whole.at(-1);
