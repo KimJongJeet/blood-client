@@ -1440,12 +1440,17 @@ fn ingest_tar_stream<R: Read>(
     })
 }
 
-/// Stores what the bank manifest (`snapshots/<slot>/<slot>`) of an archive says about supply, inflation and
-/// the stakes of the epochs. A manifest that cannot be read is no reason to give up an archive, so that is
+/// Stores what the bank manifest (`snapshots/<slot>/<slot>`) of an archive says about supply, inflation, block
+/// height and the stakes of the epochs. A manifest that cannot be read is no reason to give up an archive, so that is
 /// only logged; an error means that the store could not be written.
 pub(crate) fn persist_manifest(db: &StateDb, slot: u64, manifest: &[u8]) -> Result<()> {
     match parse_manifest_bank_header(manifest, Some(slot)) {
         Ok(hdr) => {
+            if let Err(err) =
+                db.note_bank_anchor(hdr.slot, hdr.block_height, hdr.transaction_count)
+            {
+                warn!(manifest_slot = slot, error = %err, "failed persisting the Bank block height");
+            }
             db.put_bank_supply(hdr.capitalization)
                 .context("failed persisting Bank capitalization")?;
             match encode_bank_inflation_json(&hdr.inflation) {
@@ -3108,6 +3113,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(db.get_bank_supply().unwrap(), Some(cap));
+        assert_eq!(db.block_height_at(snap_slot), Some(445_000_000));
+        assert_eq!(db.transaction_count_at(snap_slot), Some(1_000));
         let infl_bytes = db
             .get_bank_inflation()
             .unwrap()
