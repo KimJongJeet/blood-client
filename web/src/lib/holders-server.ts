@@ -10,6 +10,7 @@ import { postState, readMarketPage, readState } from "./node";
 import { KINDS } from "./ours-read";
 import { bytesOf, RpcError } from "./rpc";
 import { isBurnAddress, isLockAccount, MARKET_PROGRAMS, PUMP_PROGRAM, SIGNS_FOR, TOKEN_2022_PROGRAM, TOKEN_PROGRAM } from "./safety-read";
+import { slotPace } from "./slot-pace";
 import { parseJsonSafe } from "./wallet-hybrid";
 
 // Who holds a coin. The engine knows it of every coin that it has followed from the first trade on without a gap, and what each
@@ -78,7 +79,7 @@ async function outOfAccounts(mint: string): Promise<Held | null> {
   const owners = largest.map(({ address, amount, accounts }, i): Owner => ({ address, coins: coins(amount), rank: null, ...their[i], ...named(address, their[i].program), ...(accounts > 1 ? { accounts } : {}) }));
   // Nobody else has any if there are no more accounts, or if the last one is empty already.
   const exact = accounts.length > 0 && (accounts.length < AMONG || !accounts.at(-1)!.amount);
-  return { slot, at: null, exact, supply: coins(facts.amount), count: exact ? owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length : null, owners };
+  return { slot, at: null, pace: null, exact, supply: coins(facts.amount), count: exact ? owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length : null, owners };
 }
 
 /** What lies in these wallets and whose they are, as far as somebody can tell. */
@@ -143,15 +144,16 @@ export async function readOwners(mint: string, owners: readonly string[]): Promi
 }
 
 async function countHeld(mint: string): Promise<Held | null> {
-  const [held, engine, about] = await Promise.all([
+  const [held, engine, about, pace] = await Promise.all([
     askHeld(mint, `limit=${AMONG}`).then((held) => held ?? outOfAccounts(mint)).catch(() => undefined),
     readMarketPage(`/market/holders/${mint}`, SECONDS),
     readMarketPage(`/market/of/${mint}`, SECONDS),
+    slotPace(),
   ]);
   const [page, row] = [parseJsonSafe(engine.text), list(list(record(parseJsonSafe(about.text)).rows)[0])];
-  const now = caughtUp(held ?? null, page, Number(row[3]) * 1000);
+  const now = caughtUp(held ?? null, page, Number(row[3]) * 1000, pace);
   if (!now && held === undefined) throw new RpcError("The holders cannot be read right now");
-  if (!now || now === held) return now && { ...now, at: timeOf(now.slot, page ?? parseJsonSafe(about.text)) };
+  if (!now || now === held) return now && { ...now, pace, at: timeOf(now.slot, page ?? parseJsonSafe(about.text), pace) };
   // The engine does not say what else these have, and whose they are.
   const strange = now.owners.filter(({ program }) => program === null);
   const their = new Map((await accountsOf(strange.map(({ address }) => address)).catch(() => [])).map((one, i) => [strange[i].address, one]));

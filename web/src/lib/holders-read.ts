@@ -62,11 +62,16 @@ export type Step = {
 /** Wallets that belong together, as the map draws them. */
 export type Tied = { id: string; name: string; colour: string; kind: "bundle" | "linked" };
 
-/** Somebody who holds the coin, or did. `place` is his in the list, 1 has the most, and null if nobody has counted that far. `late`
- *  is how many slots after the coin's first one he came. */
-export type Row = { address: string; place: number | null; kind: "wallet" | "vault"; name: string | null; coins: number; sol: number | null; did: Did | null; from: Step | null; late: number | null; marks: Mark[]; tied: Tied | null };
+/** How long after the coin's first trade somebody came: in slots, in milliseconds, and as which of the buyers. */
+export type Came = { slots: number | null; ms: number | null; turn: number | null };
+
+/** Somebody who holds the coin, or did. `place` is his in the list, 1 has the most, and null if nobody has counted that far. */
+export type Row = { address: string; place: number | null; kind: "wallet" | "vault"; name: string | null; coins: number; sol: number | null; did: Did | null; from: Step | null; came: Came | null; marks: Mark[]; tied: Tied | null };
 /** What lies in a pool or in a lock, was burned, or belongs to pump.fun's agent, which trades along in a Mayhem coin. */
-export type Apart = { address: string; kind: "pool" | "lock" | "burn" | "agent"; name: string; coins: number };
+export type Apart = { address: string; kind: "pool" | "lock" | "burn" | "agent"; name: string; coins: number; lock?: Lock };
+/** What a lock says about itself: when its first coins come free and when the last ones do, and whether somebody may end it before.
+ *  `until` may have passed, and nobody has taken them out yet. What nobody can read there is null. */
+export type Lock = { from: number | null; until: number; cancelable: boolean | null };
 
 /** So many wallets and their share of the supply in percent. */
 export type Part = { wallets: number; share: number };
@@ -96,8 +101,8 @@ export const NO_PAST: Past = { hour: null, day: null, points: [] };
 
 /** `next` is where the following rows begin, `total` how many there are of this kind. */
 export type Page = Head & { rows: Row[]; total: number; next: number | null };
-/** One of them alone, and what its figures are measured by. */
-export type One = Pick<Head, "supply" | "whole" | "since"> & { row: Row | null };
+/** One of them alone, when its coins were counted, and what its figures are measured by. */
+export type One = Pick<Head, "slot" | "supply" | "whole" | "since"> & { row: Row | null };
 
 /** Coins that one wallet gave the other without a sale. */
 export type Passed = { from: string; to: string; coins: number; at: number | null; tx: string | null };
@@ -120,12 +125,23 @@ export const FIRST_VIEW: Record<Whom, View> = { holders: first("holders", "share
 
 /** An owner as the state server counts it. `rank` is its place among the holders, and pools and locks have none. `slot` is where it was
  *  counted, if not with the others, and `accounts` in how many they lie, if that is more than one. */
-export type Owner = { address: string; coins: number; rank: number | null; lamports: number | null; program: string | null; kind: Kind; name: string | null; slot?: number; accounts?: number };
-/** `at` is when the slot was, if somebody can tell. */
-export type Held = { slot: number; at: number | null; exact: boolean; supply: number; count: number | null; owners: Owner[] };
+export type Owner = { address: string; coins: number; rank: number | null; lamports: number | null; program: string | null; kind: Kind; name: string | null; slot?: number; accounts?: number; lock?: Lock };
+/** `at` is when the slot was, and `pace` how many milliseconds one takes, if somebody can tell. */
+export type Held = { slot: number; at: number | null; pace: number | null; exact: boolean; supply: number; count: number | null; owners: Owner[] };
 
 const KINDS: Record<string, Kind> = { wallet: "wallet", program: "vault", pool: "pool", locked: "lock", burned: "burn" };
 const raw = (v: unknown, decimals: number): number | null => (typeof v === "string" && /^\d{1,30}$/.test(v) ? Number(v) / 10 ** decimals : null);
+/** Seconds as milliseconds. */
+const time = (v: unknown): number | null => {
+  const at = number(v, 1, 1e11);
+  return at === null ? null : at * 1000;
+};
+/** Until when it holds. Not every lock tells. */
+function readLock(owner: unknown): { lock?: Lock } {
+  const { from, until, cancelable } = record(owner);
+  const end = time(until);
+  return end === null ? {} : { lock: { from: time(from), until: end, cancelable: typeof cancelable === "boolean" ? cancelable : null } };
+}
 
 /** `/state/holders/<mint>`: the owners of a coin, the largest first. Null if this is no such page. */
 export function readHeld(answer: unknown): Held | null {
@@ -138,24 +154,16 @@ export function readHeld(answer: unknown): Held | null {
     const { owner, amount, rank, lamports, program, kind, name, accounts } = record(one);
     const coins = raw(amount, decimals);
     if (!isAddress(owner) || !coins) return [];
-    return [{ address: owner, coins, rank: whole(rank) || null, lamports: number(lamports, 0, MANY), program: isAddress(program) ? program : null, kind: KINDS[String(kind)] ?? "vault", name: text(name, 40) || null, ...((whole(accounts) ?? 0) > 1 ? { accounts: whole(accounts)! } : {}) }];
+    return [{ address: owner, coins, rank: whole(rank) || null, lamports: number(lamports, 0, MANY), program: isAddress(program) ? program : null, kind: KINDS[String(kind)] ?? "vault", name: text(name, 40) || null, ...((whole(accounts) ?? 0) > 1 ? { accounts: whole(accounts)! } : {}), ...readLock(one) }];
   });
-  return { slot, at: null, exact: page.complete === true, supply, count: whole(page.holderCount), owners };
+  return { slot, at: null, pace: null, exact: page.complete === true, supply, count: whole(page.holderCount), owners };
 }
 
 // ---- What the engine says
 
-/** Seconds as milliseconds. */
-const time = (v: unknown): number | null => {
-  const at = number(v, 1, 1e11);
-  return at === null ? null : at * 1000;
-};
-
 /** What the state server says lies a minute or two behind the chain. Of a coin that was younger than this by then, hardly
  *  anything is as it was. */
 const YOUNG = 600_000;
-/** So many milliseconds a slot takes: measured on December 30 over 39,000 of them, and the same over two days. */
-export const SLOT = 216.3;
 /** So many holders fit on the engine's page. */
 const FULL = 100;
 const CODES: readonly Kind[] = ["wallet", "pool", "pool", "lock"];
@@ -165,26 +173,33 @@ export function untilOf(answer: unknown): number | null {
   const page = record(answer);
   return time(page.known) ?? time(page.at);
 }
-/** When a slot was, by a page of the engine: it says which one it had reached by when, and that of every first SOL. The nearest one counts. */
-export function timeOf(slot: number, answer: unknown): number | null {
+/** How long it took from one slot to another. */
+const stretch = (from: number, to: number, pace: number | null): number | null => (from === to ? 0 : pace && (to - from) * pace);
+/** When a slot was, by a page of the engine: it says which one it had reached by when, and that of every first SOL. It is reckoned from the
+ *  nearest one, with so many milliseconds to a slot. */
+export function timeOf(slot: number, answer: unknown, pace: number | null): number | null {
   const page = record(answer);
   const known = [[untilOf(page), whole(page.knownSlot)], ...list(page.funders).map((row) => [time(list(row)[3]), whole(list(row)[4])])];
   const far = ([, one]: (number | null)[]) => Math.abs(one! - slot);
   const near = known.filter(([at, one]) => at && one).reduce<(number | null)[] | null>((best, one) => (best && far(best) <= far(one) ? best : one), null);
-  return near && near[0]! - (near[1]! - slot) * SLOT;
+  const since = near && stretch(near[1]!, slot, pace);
+  return since === null ? null : near![0]! + since;
 }
 /** When somebody was counted. */
-export const countedAt = (held: Pick<Held, "at" | "slot">, slot = held.slot): number | null => (held.at === null ? null : held.at + (slot - held.slot) * SLOT);
+export function countedAt(held: Pick<Held, "at" | "slot" | "pace">, slot = held.slot): number | null {
+  const since = stretch(held.slot, slot, held.pace);
+  return held.at === null || since === null ? null : held.at + since;
+}
 
 /** The owners of a coin as they are now. Whoever has traded one of the last minutes is in the books of the engine alone, and those
  *  begin with its first trade: `answer` is its page about the holders, and `born` is when the coin was made. Of every other
  *  coin the count of the state server stands. */
-export function caughtUp(held: Held | null, answer: unknown, born: number): Held | null {
+export function caughtUp(held: Held | null, answer: unknown, born: number, pace: number | null): Held | null {
   const page = record(answer);
   const [slot, supply] = [whole(page.knownSlot), number(page.supply, 0, MANY)];
-  const at = timeOf(slot ?? 0, page);
+  const at = timeOf(slot ?? 0, page, pace);
   if (page.whole !== 1 || !Array.isArray(page.wallets) || !at || !slot || !supply || !(born > 0)) return held;
-  if (held?.owners.length && timeOf(held.slot, page)! - born > YOUNG) return held;
+  if (held?.owners.length && (timeOf(held.slot, page, pace) ?? at) - born > YOUNG) return held;
   const had = new Map(held?.owners.map((one) => [one.address, one]));
   const owners = page.wallets.flatMap((row): Owner[] => {
     const [address, code, amount] = list(row);
@@ -196,9 +211,9 @@ export function caughtUp(held: Held | null, answer: unknown, born: number): Held
   if (!owners.length) return held;
   owners.sort((a, b) => b.coins - a.coins);
   // Who is not on a page with room left has nothing any more. Next to a full one nobody else has more than its last.
-  if (page.wallets.length < FULL) return { slot, at, exact: true, supply, count: owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length, owners };
+  if (page.wallets.length < FULL) return { slot, at, pace, exact: true, supply, count: owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length, owners };
   const [seen, last] = [new Set(owners.map(({ address }) => address)), owners.at(-1)!.coins];
-  return { slot, at, exact: false, supply, count: null, owners: [...owners, ...held?.owners.filter(({ address, coins }) => !seen.has(address) && coins <= last) ?? []] };
+  return { slot, at, pace, exact: false, supply, count: null, owners: [...owners, ...held?.owners.filter(({ address, coins }) => !seen.has(address) && coins <= last) ?? []] };
 }
 
 const signature = (v: unknown): string | null => (typeof v === "string" && SIGNATURE.test(v) ? v : null);
@@ -232,12 +247,12 @@ export const readOldSteps = (answer: unknown): Step[] =>
     return readStep({ wallet, funder, sol, at }) ?? [];
   });
 
-const nothing = (page: Record<string, unknown>, maker: unknown): Known => ({ did: new Map(), from: new Map(), came: new Map(), early: new Set(), maker: isAddress(maker) ? maker : null, price: number(page.price) || null, whole: page.whole === 1, since: time(page.since), at: untilOf(page), when: (slot) => slot && timeOf(slot, page) });
+const nothing = (page: Record<string, unknown>, maker: unknown, pace: number | null = null): Known => ({ did: new Map(), from: new Map(), came: new Map(), early: new Set(), maker: isAddress(maker) ? maker : null, price: number(page.price) || null, whole: page.whole === 1, since: time(page.since), at: untilOf(page), when: (slot) => slot && timeOf(slot, page, pace) });
 const note = (known: Known, step: Step | null) => {
   if (step && !known.from.has(step.wallet)) known.from.set(step.wallet, step);
 };
 const arrive = (known: Known, page: Record<string, unknown>, wallet: string, slot: number | null) => {
-  const born = whole(page.birthSlot);
+  const born = whole(page.birthSlot) || whole(record(page.launch).slot);
   if (born && slot) known.came.set(wallet, Math.max(slot - born, 0));
 };
 
@@ -251,12 +266,15 @@ export function readWallets(answer: unknown): Known | null {
     if (!isAddress(one.wallet)) continue;
     if (one.early === 1) known.early.add(one.wallet);
     arrive(known, page, one.wallet, whole(one.firstSlot));
+    const [holds, bought, sold, received] = [one.held, one.bought, one.sold, one.received].map((v) => number(v, 0, MANY));
+    // More went out than anybody saw coming in, so the rest came unseen.
+    const unseen = one.part === 1 || holds === null || bought === null ? 0 : holds + (sold ?? 0) + (number(one.gave, 0, MANY) ?? 0) - bought;
     known.did.set(one.wallet, {
-      holds: number(one.held, 0, MANY),
+      holds,
       buys: whole(one.buys),
       sells: whole(one.sells),
-      bought: number(one.bought, 0, MANY),
-      sold: number(one.sold, 0, MANY),
+      bought,
+      sold,
       paid: number(one.paidUsd),
       got: number(one.gotUsd),
       part: one.part === 1,
@@ -266,7 +284,7 @@ export function readWallets(answer: unknown): Known | null {
       last: time(one.last),
       tx: signature(one.firstSignature),
       slot: whole(one.firstSlot) || null,
-      received: number(one.received, 0, MANY),
+      received: received === null ? null : Math.max(received, unseen),
     });
   }
   for (const row of page.funders) note(known, readStep(row));
@@ -274,12 +292,12 @@ export function readWallets(answer: unknown): Known | null {
 }
 
 /** The same out of the pages that the engine has had all along: the holders or the traders of a coin, and its forensics. They
- *  tell what a hundred wallets did, and not when. */
-export function readOldPages(pages: { holders?: unknown; traders?: unknown; forensics?: unknown }): Known | null {
+ *  tell what a hundred wallets did, and of when it was only the slot. */
+export function readOldPages(pages: { holders?: unknown; traders?: unknown; forensics?: unknown }, pace: number | null): Known | null {
   const all = [pages.holders, pages.traders].map(record).filter((page) => Array.isArray(page.wallets) && page.held !== 1);
   const forensics = record(pages.forensics);
   if (!all.length && !Array.isArray(forensics.wallets)) return null;
-  const known = { ...nothing(all[0] ?? forensics, forensics.maker), when: nothing(forensics, null).when };
+  const known = { ...nothing(all[0] ?? forensics, forensics.maker), when: nothing(forensics, null, pace).when };
   const slots = new Map(list(forensics.wallets).map((row) => [String(list(row)[0]), whole(list(row)[2]) || null]));
   for (const [wallet, slot] of slots) if (isAddress(wallet)) arrive(known, forensics, wallet, slot);
   for (const row of all.flatMap((page) => list(page.wallets))) {
@@ -311,6 +329,35 @@ export const readTape = (answer: unknown): Traded[] =>
     const [, tx, at, buy, usd, , coins] = list(row);
     return time(at) ? [{ tx: String(tx), at: time(at)!, buy: buy === 1, usd: number(usd) ?? 0, coins: number(coins, 0, MANY) ?? 0 }] : [];
   });
+
+/** `/market/trades/<mint>/<upto>`, the first pages of the tape: who bought first, as which one and how long after the coin's first trade, and
+ *  what they did on these pages. Nobody if that trade is not on them. */
+export function readFirst(pages: readonly unknown[]): { came: Map<string, Came>; did: Map<string, Booked> } {
+  const rows = pages.flatMap((page) => list(record(page).trades).map(list)).sort(([a], [b]) => Number(a) - Number(b));
+  const born = rows[0]?.[0] === 0 ? time(rows[0][2]) : null;
+  const [came, theirs] = [new Map<string, Came>(), new Map<string, unknown[]>()];
+  if (born !== null) {
+    for (const row of rows) {
+      const [, , at, buy, , , , , wallet] = row;
+      if (!isAddress(wallet)) continue;
+      if (buy === 1 && !came.has(wallet)) came.set(wallet, { slots: null, ms: Math.max((time(at) ?? born) - born, 0), turn: came.size + 1 });
+      theirs.set(wallet, [row, ...(theirs.get(wallet) ?? [])]);
+    }
+  }
+  // They may have gone on after that.
+  const did = [...came.keys()].flatMap((wallet): [string, Booked][] => {
+    const trades = readTape({ trades: theirs.get(wallet) });
+    return trades.length ? [[wallet, { ...booked(trades), part: true }]] : [];
+  });
+  return { came, did: new Map(did) };
+}
+
+/** The tape knows the order in which they came, and only of some of them somebody has written down the slot. But whoever was quicker than
+ *  one of the first block was in it as well. */
+export function inFirstBlock(tape: ReadonlyMap<string, Came>, isIn: (address: string) => boolean): Map<string, Came> {
+  const last = Math.max(0, ...[...tape].flatMap(([address, { ms, turn }]) => (isIn(address) && ms! <= 1_000 ? [turn!] : [])));
+  return new Map([...tape].map(([address, came]) => [address, came.turn! <= last ? { ...came, slots: 0 } : came]));
+}
 
 /** The books of somebody who has made these trades and no others. */
 function booked(trades: readonly Traded[]): Booked {
@@ -346,20 +393,19 @@ export function allOf(row: Booked | undefined, sum: Booked | null, tape: readonl
   return { ...sum, bought, sold, paid, got, received, first: Math.min(first ?? Infinity, sum.first ?? Infinity) || null, tx, last: kept?.last ?? row?.last ?? null };
 }
 
-const readPassed = (from: unknown, to: unknown, coins: unknown, at: unknown, tx: unknown): Passed[] =>
-  isAddress(from) && isAddress(to) && from !== to ? [{ from, to, coins: number(coins, 0, MANY) ?? 0, at: time(at), tx: signature(tx) }] : [];
-/** The coins that went from one wallet to another, out of the page about wallets or out of the one about forensics. */
-export const readTransfers = (answer: unknown): Passed[] =>
-  list(record(answer).transfers).flatMap((row) => {
-    if (Array.isArray(row)) return readPassed(row[0], row[1], row[2], null, null);
-    const one = record(row);
-    return readPassed(one.from, one.to, one.coins, one.at, one.signature);
+/** The coins that went from one wallet to another, out of the page about wallets or out of the one about forensics. That one knows
+ *  only the slot. */
+export const readTransfers = (answer: unknown, pace: number | null): Passed[] =>
+  list(record(answer).transfers).flatMap((row): Passed[] => {
+    const { from, to, coins, at, slot, signature: tx } = Array.isArray(row) ? { from: row[0], to: row[1], coins: row[2], at: null, slot: row[3], signature: null } : record(row);
+    if (!isAddress(from) || !isAddress(to) || from === to) return [];
+    return [{ from, to, coins: number(coins, 0, MANY) ?? 0, at: time(at) ?? (whole(slot) ? timeOf(whole(slot)!, answer, pace) : null), tx: signature(tx) }];
   });
 
 /** `/market/marks/<mint>`: who was there first, and whose wallet was new. Null where nobody has looked. */
 export function readMarks(answer: unknown): Record<"sniper" | "fresh", string[] | null> {
   const page = record(answer);
-  const named = (v: unknown) => (Array.isArray(record(v).wallets) ? list(record(v).wallets).filter(isAddress) : null);
+  const named = (v: unknown) => (whole(record(v).count) === null ? null : list(record(v).wallets).filter(isAddress));
   return { sniper: named(page.early), fresh: named(page.fresh) };
 }
 
@@ -384,7 +430,7 @@ export function fromMap({ bubbles, places, groups, maker, supply }: Pick<Picture
     .map(({ address, name, held }, i): Row => {
       const group = tied.get(address) ?? null;
       const marks = MARKS.filter((mark) => (mark === "dev" ? address === maker : mark === "bundled" ? group?.kind === "bundle" : mark === "linked" ? group : mark === "whale" && held >= WHALE));
-      return { address, place: i + 1, kind: "wallet", name, coins: (held / 100) * supply, sol: null, did: null, from: null, late: null, marks, tied: group };
+      return { address, place: i + 1, kind: "wallet", name, coins: (held / 100) * supply, sol: null, did: null, from: null, came: null, marks, tied: group };
     });
 }
 
@@ -443,12 +489,24 @@ export function spreadOf(rows: Pick<Row, "coins">[], apart: Apart[], supply: num
   return { top10, top50, top100, pools, agent, locked, rest: { wallets: Math.max((count ?? rows.length) - named.reduce((all, { wallets }) => all + wallets, 0), 0), share } };
 }
 
+/** Most of a year. A day farther away than that needs its year. */
+const FAR_MS = 330 * 86_400_000;
+export const dayOf = (at: number, now = at) => new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric", ...(Math.abs(at - now) > FAR_MS ? { year: "numeric" } : {}) });
+/** Until when a lock holds. */
+export function lockSays({ from, until, cancelable }: Lock, now: number): string {
+  if (until <= now) return `Free since ${dayOf(until, now)}`;
+  // Where everything comes at once, the first coins do so with the last ones.
+  return `Locked until ${dayOf(until, now)}${from !== null && until - from > 3_600_000 ? ", bit by bit" : ""}${cancelable ? ", can be ended before" : ""}`;
+}
+
 /** What nobody knows stands at the end, whichever way the rest goes. */
 const inOrder = (up: boolean) => (a: number | null, b: number | null) => (a === null || b === null ? Number(a === null) - Number(b === null) : up ? a - b : b - a);
 
-/** Puts rows in another order. Those that are alike in it stay as they were. */
 /** Within so many slots of the coin's first one somebody is a sniper, by the engine as well as by the map. */
 const AT_ONCE = 4;
+/** Whoever is not among the first buyers of the tape came after all of them. */
+const LATER = 1e6;
+/** Puts rows in another order. Those that are alike in it stay as they were. */
 export function sorted(rows: Row[], { sort, up }: Pick<View, "sort" | "up">, price: number | null, supply: number): Row[] {
   const order = inOrder(up);
   if (sort === "from") {
@@ -468,7 +526,7 @@ export function sorted(rows: Row[], { sort, up }: Pick<View, "sort" | "up">, pri
     held: ({ did }) => (did?.first && !did.part ? -did.first : null),
     traded: ({ did }) => did?.last ?? null,
     sol: ({ sol }) => sol,
-    came: ({ late, marks }) => (late !== null ? -late : marks.includes("sniper") ? -AT_ONCE : null),
+    came: ({ came, marks }) => (came ? -(came.turn ?? LATER + (came.slots ?? 0)) : marks.includes("sniper") ? -LATER - AT_ONCE : null),
   };
   return rows.map((row) => ({ row, n: value[sort](row) })).sort((a, b) => order(a.n, b.n)).map(({ row }) => row);
 }

@@ -1,8 +1,8 @@
 "use client";
 
 import { MagnifyingGlass, X } from "@phosphor-icons/react";
+import { part as shareOf } from "@/lib/forensics/words";
 import { type Mark, MARKS, type Page, type View } from "@/lib/holders-read";
-import { percent } from "@/lib/money";
 import { BundlerMark, ClusterMark, DevMark, FreshWalletMark, SniperMark, WhaleMark } from "../../icons/WalletRoleIcons";
 import { many } from "../parts";
 
@@ -35,7 +35,7 @@ export function Sieve({ page, view, onView }: { page: Page | null; view: View; o
               <Sign size={14} className={part.wallets ? "" : "opacity-50 grayscale"} />
               {all}
               <span className={`tabular-nums ${part.wallets ? "text-white/90" : ""}`}>{many(part.wallets)}</span>
-              {part.wallets > 0 && <span className="tabular-nums text-white/50">{percent(part.share, false)}</span>}
+              {part.wallets > 0 && <span className="tabular-nums text-white/50">{shareOf(part.share)}</span>}
             </button>
           );
         })}

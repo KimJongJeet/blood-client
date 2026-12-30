@@ -10,7 +10,7 @@ import { isGone, line, part, tell } from "@/lib/forensics/words";
 import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import { useHolder } from "@/lib/holders";
-import { type Row, soldAll } from "@/lib/holders-read";
+import { dayOf, type Row, soldAll } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
 import { summarizeWalletTerminals, type WalletTerminalSummary } from "@/lib/trade-origin";
@@ -24,7 +24,7 @@ import { WalletRoleGlyph, WalletRoleIcons } from "../../icons/WalletRoleIcons";
 import { Tag } from "../forensics/Says";
 import { useCopy, useNow } from "../parts";
 import type { Shown } from "../WalletHoverCard";
-import { day, leastSays, madeSays, times } from "./columns";
+import { leastSays, madeSays, times } from "./columns";
 
 type Props = {
   shown: Shown;
@@ -236,7 +236,7 @@ function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars
   const did = row?.did ?? null;
   const more = did?.part ? "+" : "";
   const lacks = did?.part ? leastSays(true, since) : all?.today && !inDollars ? "In SOL at today's price" : undefined;
-  const dark = since === null ? undefined : `Our books begin on ${day(since)}`;
+  const dark = since === null ? undefined : `Our books begin on ${dayOf(since)}`;
   const { profit = null } = all ?? {};
   const out = did?.sold && did.got && supply ? (did.got / did.sold) * supply : null;
   const cells: Cell[] = [
@@ -245,9 +245,9 @@ function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars
       : { name: "Bought", value: did?.buys || (did && !did.part) ? <Money of={all?.bought ?? null} inDollars={inDollars} more={more} /> : null, below: did?.buys ? times(did.buys, "buy", did.part) : undefined, says: lacks ?? dark },
     { name: "Sold", value: did?.sells || (did && !did.part) ? <Money of={all?.sold ?? null} inDollars={inDollars} more={more} /> : null, below: did?.sells ? times(did.sells, "sell", did.part) : undefined, says: lacks ?? dark },
     { name: "Profit", value: profit && <Money of={profit} inDollars={inDollars} signed />, below: profit?.percent == null ? undefined : percent(profit.percent), tone: !profit || !profit.usd ? undefined : profit.usd > 0 ? "text-up" : "text-down", says: profit ? madeSays(did, since) : dark },
-    { name: "Holds", value: all && row && (row.coins ? percent(all.share, false) : soldAll(row) ? "Sold all" : "None left"), below: row?.coins ? <Money of={all?.worth ?? null} inDollars={inDollars} /> : undefined, bar: all?.left ?? null, says: all?.left == null ? undefined : `${Math.round(all.left * 100)}% of all that it had is left` },
+    { name: "Holds", value: all && row && (row.coins ? part(all.share) : soldAll(row) ? "Sold all" : "None left"), below: row?.coins ? <Money of={all?.worth ?? null} inDollars={inDollars} /> : undefined, bar: all?.left ?? null, says: all?.left == null ? undefined : `${Math.round(all.left * 100)}% of all that it had is left` },
     { name: "Entry", value: did?.entry ? dollars(did.entry) : null, below: out && did?.entry ? `out ${dollars(out)}` : "mcap", says: did?.entry ? "The market cap at which it bought on average" : dark },
-    { name: "Held", value: did?.first && !did.part ? age((now - did.first) / 1000) : null, below: did?.first && !did.part ? `since ${now - did.first < 86_400_000 ? new Date(did.first).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : day(did.first)}` : undefined, says: dark },
+    { name: "Held", value: did?.first && !did.part ? age((now - did.first) / 1000) : null, below: did?.first && !did.part ? `since ${now - did.first < 86_400_000 ? new Date(did.first).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : dayOf(did.first)}` : undefined, says: dark },
   ];
   return (
     <dl className="grid grid-cols-3 gap-px bg-white/10">

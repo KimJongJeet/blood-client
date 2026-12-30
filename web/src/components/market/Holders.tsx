@@ -16,7 +16,7 @@ const BLANK = Array.from({ length: 12 }, (_, i) => i);
 /** What the map knows of a holder before the list has come. */
 const MAPPED = new Set(["place", "wallet", "share", "worth"]);
 /** What stands there if nobody is in the list. */
-const EMPTY: Record<Whom, string> = { holders: "Nobody holds it yet.", traders: "Our books have no trades of it.", early: "Our books do not go back to its first trades." };
+const EMPTY: Record<Whom, string> = { holders: "Nobody holds it right now.", traders: "Our books have no trades of it.", early: "Our books do not go back to its first trades." };
 const ROW = "grid h-[36px] items-center px-3 text-[13px] leading-[16px] tabular-nums";
 
 type Shared = { mint: string; market: Market | null; onPick: (wallet: string) => void; onMap?: (wallet: string) => void };
@@ -39,7 +39,12 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
 
   const page = pages?.[0] ?? null;
   const { picture } = usePicture(mint);
-  const early = useMemo(() => (page || !picture || view !== FIRST_VIEW.holders ? null : fromMap(picture)), [page, picture, view]);
+  const early = useMemo(() => {
+    const rows = page || !picture || view !== FIRST_VIEW.holders ? [] : fromMap(picture);
+    return rows.length ? rows : null;
+  }, [page, picture, view]);
+  /** Nobody has found an owner, and nobody can say that there is none. */
+  const uncounted = page !== null && who === "holders" && !page.total && page.count === null && !view.only && !view.find;
   const columns = useMemo(() => columnsFor(who, width - 24, page?.rows ?? null), [who, width, page]);
   const template = templateOf(columns);
   const supply = page?.supply ?? (early ? picture!.supply : 1);
@@ -86,8 +91,8 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
                 </div>
               ))}
       </div>
-      {lost && !pages && <p role="status" className="px-6 py-10 text-center text-[14px] text-white/60">This cannot be read right now.</p>}
-      {page && !page.total && <p className="px-6 py-10 text-center text-[14px] text-white/60">{view.find ? "None of them fits this." : view.only ? "None of them holds it any more." : EMPTY[who]}</p>}
+      {((lost && !pages) || uncounted) && <p role="status" className="px-6 py-10 text-center text-[14px] text-white/60">This cannot be read right now.</p>}
+      {page && !page.total && !uncounted && <p className="px-6 py-10 text-center text-[14px] text-white/60">{view.find ? "None of them fits this." : view.only ? "None of them holds it any more." : EMPTY[who]}</p>}
       {pages && <End key={pages.length} more={more} busy={busy} says={page && who === "holders" && page.total > 0 && !view.only && !view.find && view.sort !== "share" && page.count !== null && page.count > page.among ? `The ${many(page.among)} largest of ${many(page.count)}` : null} />}
     </div>
   );

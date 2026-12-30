@@ -1,6 +1,6 @@
-import { long } from "@/lib/forensics/words";
+import { long, part } from "@/lib/forensics/words";
 import { short } from "@/lib/format";
-import { type Did, profitOf, type Row, SLOT, type Sort, soldAll, type Whom } from "@/lib/holders-read";
+import { dayOf, type Did, profitOf, type Row, type Sort, soldAll, type Whom } from "@/lib/holders-read";
 import { age, amount, dollars, percent } from "@/lib/money";
 import { SolMark } from "../../icons/BrandIcons";
 import { MARK_LOOK } from "./Sieve";
@@ -20,19 +20,21 @@ const Two = ({ top, below, says, tone = "text-white/90" }: { top: React.ReactNod
   </span>
 );
 /** There may be more of it than anybody has seen. */
-const least = (of: string, part: boolean) => (part ? `${of}+` : of);
-export const day = (at: number) => new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+const least = (of: string, part: boolean) => (part && !of.startsWith("<") ? `${of}+` : of);
 /** What the plus means. */
-export const leastSays = (part: boolean, since: number | null) => (part ? `At least this much: ${since === null ? "not every trade of it is in our books" : `our books begin on ${day(since)}`}.` : undefined);
+export const leastSays = (part: boolean, since: number | null) => (part ? `At least this much: ${since === null ? "not every trade of it is in our books" : `our books begin on ${dayOf(since)}`}.` : undefined);
 /** What a profit is made of, and since when. */
-export const madeSays = (did: Did | null, since: number | null) => `What it sold, and what it still has of the coins that it bought${did?.part && since !== null ? ` since our books begin on ${day(since)}` : ""}`;
-const signed = (n: number) => `${n > 0 ? "+" : ""}${dollars(n)}`;
+export const madeSays = (did: Did | null, since: number | null) => `What it sold, and what it still has of the coins that it bought${did?.part && since !== null ? ` since our books begin on ${dayOf(since)}` : ""}`;
+/** A gain or a loss. Less than a cent is neither. */
+export const signed = (n: number) => `${n >= 0.01 ? "+" : ""}${dollars(Math.abs(n) < 0.01 ? Math.abs(n) : n)}`;
 const ago = (at: number, now: number) => age((now - at) / 1000);
 /** Coins that somebody sent it cost nobody knows what, and count for nothing. */
 const given = (did: Did | null) => (did?.received && did.received > (did.bought ?? 0) / 100 ? `. The ${amount(did.received)} that it was sent do not count` : "");
 /** "1 buy", "12 buys", "12+ buys" */
 export const times = (n: number, one: string, isLeast = false) => `${amount(n)}${isLeast ? "+" : ""} ${one}${n === 1 && !isLeast ? "" : "s"}`;
 
+/** How long that is. The trades have whole seconds, and a slot is a fraction of one. */
+const soon = (ms: number, isSharp: boolean) => (isSharp && ms < 9_950 ? `${(ms / 1000).toFixed(1)}\u00a0s` : ms < 1_000 ? "<1\u00a0s" : long(ms / 1000));
 export const PLACE: Column = { id: "place", name: "#", least: 26, slim: 20, grow: 0, left: true, cell: ({ place }) => <span className="text-white/45">{place ?? "-"}</span> };
 /** So many marks need so much room for their words, or all of them are signs. */
 const ROOMY = ["", "@max-[132px]:sr-only", "@max-[196px]:sr-only", "@max-[260px]:sr-only"];
@@ -77,7 +79,7 @@ const MORE: Column[] = [
       const share = (row.coins / supply) * 100;
       return (
         <>
-          {row.coins ? <span className="block font-semibold">{percent(share, false)}</span> : <span className="block truncate text-white/50">{soldAll(row) ? "Sold all" : "None left"}</span>}
+          {row.coins ? <span className="block font-semibold">{part(share)}</span> : <span className="block truncate text-white/50">{soldAll(row) ? "Sold all" : "None left"}</span>}
           <span aria-hidden className="mt-[5px] block h-[4px] bg-white/[0.08]">
             <span className="ml-auto block h-full bg-blood" style={{ width: `${Math.min((share / most) * 100, 100)}%` }} />
           </span>
@@ -88,9 +90,12 @@ const MORE: Column[] = [
   { id: "worth", name: "Worth", least: 66, slim: 58, grow: 1, cell: ({ coins }, { price }) => (coins ? <Two top={dollars(price === null ? null : coins * price)} below={amount(coins)} /> : <Nobody />) },
   {
     id: "came", name: "Came", says: "How long after the first block of the coin", sort: "came", least: 74, grow: 1,
-    cell: ({ late, marks }) => {
-      if (late === null) return marks.includes("sniper") ? <Two top="At once" below="first blocks" /> : <Nobody />;
-      return <Two top={late ? long((late * SLOT) / 1000) : "Block 0"} below={!late ? "at launch" : late < 1000 ? times(late, "block") : undefined} />;
+    cell: ({ came, marks }) => {
+      if (!came) return marks.includes("sniper") ? <Two top="At once" below="first blocks" /> : <Nobody />;
+      const { slots, ms } = came;
+      if (slots === 0) return <Two top="Block 0" below="at launch" />;
+      if (ms === null) return slots === null ? <Nobody /> : <Two top={times(slots, "block")} />;
+      return <Two top={soon(ms, slots !== null)} below={slots !== null && slots < 1000 ? times(slots, "block") : undefined} />;
     },
   },
   {
@@ -138,7 +143,7 @@ const ORDER: Record<Whom, readonly string[]> = { holders: [], traders: ["profit"
 
 /** The columns that fit into so many pixels. What is not known of anybody takes nobody's room. */
 export function columnsFor(who: Whom, width: number, rows: readonly Row[] | null): Column[] {
-  const known: Record<string, (row: Row) => unknown> = { from: ({ from }) => from, held: ({ did }) => did?.first, entry: ({ did }) => did?.entry, bought: ({ did }) => did?.buys, sold: ({ did }) => did?.sells, profit: ({ did }) => did?.realized !== null && did, sol: ({ sol }) => sol !== null, came: ({ late, marks }) => late !== null || marks.includes("sniper") };
+  const known: Record<string, (row: Row) => unknown> = { from: ({ from }) => from, held: ({ did }) => did?.first && !did.part, entry: ({ did }) => did?.entry, bought: ({ did }) => did?.buys, sold: ({ did }) => did?.sells, profit: ({ did }) => did?.realized !== null && did, sol: ({ sol }) => sol !== null, came: ({ came, marks }) => came !== null || marks.includes("sniper") };
   const cut = (column: Column): Column => (width < 380 && column.slim ? { ...column, least: column.slim } : column);
   const [number, wallet, ...others] = [PLACE, WALLET, ...MORE].map(cut);
   let room = width - number.least - wallet.least - 2 * GAP - TAIL;

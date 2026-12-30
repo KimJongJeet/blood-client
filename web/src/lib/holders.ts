@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { type About, FIRST_VIEW, type One, type Page, type Row, type View } from "./holders-read";
 import { polled } from "./polled";
 
@@ -75,13 +75,14 @@ export function useHolderList(mint: string, { who, sort, up, only, find }: View)
   const query = new URLSearchParams({ ...(who === "holders" ? {} : { who }), ...(sort === FIRST_VIEW[who].sort ? {} : { sort }), ...(up ? { up: "1" } : {}), ...(only ? { only } : {}), ...(find ? { find } : {}) }).toString();
   const key = `/api/holders/${mint}${query && `?${query}`}`;
   const loaded = lists.use(key);
+  const read = useSyncExternalStore(onRead, () => reads, () => 0);
   const more = useCallback(() => void loadMore(key), [key]);
   const pages = useMemo(() => {
     if (!loaded.pages.length) return null;
     // Between two pages somebody may have moved from one to the other.
     const seen = new Set<string>();
-    return loaded.pages.map((page) => ({ ...page, rows: page.rows.filter(({ address }: Row) => !seen.has(address) && seen.add(address)) }));
-  }, [loaded]);
+    return loaded.pages.map((page) => ({ ...page, rows: page.rows.filter(({ address }: Row) => !seen.has(address) && seen.add(address)).map((row) => (read ? newest(mint, row, page.slot) : row)) }));
+  }, [loaded, mint, read]);
   return { pages, more: loaded.pages.at(-1)?.next ? more : null, busy: loaded.busy, lost: loaded.lost === true };
 }
 
@@ -89,12 +90,30 @@ export function useHolderList(mint: string, { who, sort, up, only, find }: View)
 
 /** Whoever only passes over a wallet does not want to know anything about it. */
 const STAYS_MS = 140;
+const aloneAt = (mint: string, wallet: string) => `/api/holders/${mint}?one=${wallet}`;
 /** Undefined while it is looked up, null if it cannot be read. */
 const alone = polled<One | null | undefined>(10_000, undefined, async (key, had) => {
   if (!key) return (now) => now;
   const one = await again<One>(key).catch(() => had ?? null);
+  queueMicrotask(() => {
+    reads++;
+    for (const tell of readers) tell();
+  });
   return () => one;
 });
+/** How often somebody was read alone, for the lists that he stands in. */
+let reads = 0;
+const readers = new Set<() => void>();
+function onRead(tell: () => void) {
+  readers.add(tell);
+  return () => void readers.delete(tell);
+}
+/** The row of a list with what was read of that wallet alone, as long as that is newer: the list and the card beside it never say two
+ *  different things. */
+function newest(mint: string, row: Row, slot: number): Row {
+  const one = alone.get(aloneAt(mint, row.address));
+  return one?.row && one.slot > slot ? { ...row, coins: one.row.coins, sol: one.row.sol, did: one.row.did } : row;
+}
 /** What one wallet has and did with the coin, wherever somebody meets it. What the list knows of it stands until it is read alone. */
 export function useHolder(mint: string, wallet: string): One | null | undefined {
   const [stays, setStays] = useState(false);
@@ -102,11 +121,11 @@ export function useHolder(mint: string, wallet: string): One | null | undefined 
     const timer = setTimeout(setStays, STAYS_MS, true);
     return () => clearTimeout(timer);
   }, []);
-  const one = alone.use(stays ? `/api/holders/${mint}?one=${wallet}` : "");
+  const one = alone.use(stays ? aloneAt(mint, wallet) : "");
   if (one) return one;
   for (const page of lists.get(`/api/holders/${mint}`).pages) {
     const row = page.rows.find(({ address }) => address === wallet);
-    if (row) return { row, supply: page.supply, whole: page.whole, since: page.since };
+    if (row) return { row, slot: page.slot, supply: page.supply, whole: page.whole, since: page.since };
   }
   return one;
 }

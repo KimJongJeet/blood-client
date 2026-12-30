@@ -3,12 +3,13 @@ import { MAYHEM_AGENT, MAYHEM_NAME } from "./forensics/known";
 import { newOnes } from "./forensics/report";
 import { readPicture } from "./forensics/server";
 import { isGone } from "./forensics/words";
-import { type About, allOf, type Apart, countedAt, FIRST_VIEW, found, type Head, type Held, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readLine, readMarks, readOldPages, readOldSteps, readPosition, readTape, readTransfers, readWallets, type Row, SLOT, sorted, spreadOf, type Step, type Tied, type View, WHALE } from "./holders-read";
+import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readFirst, readLine, readMarks, readOldPages, readOldSteps, readPosition, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Tied, type View, WHALE } from "./holders-read";
 import { askHeld, readHeldBy, readNow, readOwners, readWhose } from "./holders-server";
 import { lastGood } from "./last-good";
 import { isAddress, list, record } from "./market-read";
 import { readMarket, readMarketPage, RESTART_SECONDS } from "./node";
 import { isLockAccount } from "./safety-read";
+import { slotPace } from "./slot-pace";
 import { parseJsonSafe } from "./wallet-hybrid";
 
 // The page of a coin's holders. The state server has all of them with what they hold, the engine knows what they did with it, and
@@ -17,8 +18,8 @@ import { parseJsonSafe } from "./wallet-hybrid";
 /** So many rows are on a page, so many of the largest are read at once and can be put in any order, and so many addresses fit
  *  into one question. */
 const [ROWS, AMONG, ASKED] = [100, 1_000, 100];
-/** Whoever came within the first hour is early, and the quickest ones stand on top. */
-const EARLY_SLOTS = Math.round(3_600_000 / SLOT);
+/** Whoever came within the first hour is early. The tape has a hundred trades on a page, and most of them bought in the first ones. */
+const [EARLY_MS, FIRST_TRADES] = [3_600_000, [100, 200, 300]];
 /** How long an answer counts as new. */
 const [DID_SECONDS, MARKS_SECONDS] = [10, 20];
 
@@ -37,8 +38,8 @@ function askKnown(mint: string, wallets: readonly string[], part: number | strin
 
 const pageOf = async (path: string, seconds = DID_SECONDS) => parseJsonSafe((await readMarketPage(path, seconds)).text);
 async function oldPages(mint: string): Promise<Known | null> {
-  const [holders, traders, forensics] = await Promise.all(["holders", "traders", "forensics"].map((what) => pageOf(`/market/${what}/${mint}`)));
-  return readOldPages({ holders, traders, forensics });
+  const [pace, holders, traders, forensics] = await Promise.all([slotPace(), ...["holders", "traders", "forensics"].map((what) => pageOf(`/market/${what}/${mint}`))]);
+  return readOldPages({ holders, traders, forensics }, pace);
 }
 
 /** What the engine knows of these wallets. An engine without that page tells it of a hundred of them on its older ones. */
@@ -76,7 +77,7 @@ const isHolder = (one: Owner) => ["wallet", "vault"].includes(kindOf(one));
 const apartOf = (held: Held) =>
   held.owners.flatMap((one): Apart[] => {
     const kind = kindOf(one);
-    return kind === "wallet" || kind === "vault" ? [] : [{ address: one.address, kind, name: kind === "agent" ? MAYHEM_NAME : (one.name ?? (kind === "pool" ? "Pool" : kind === "lock" ? "Locked" : "Burned")), coins: one.coins }];
+    return kind === "wallet" || kind === "vault" ? [] : [{ address: one.address, kind, name: kind === "agent" ? MAYHEM_NAME : (one.name ?? (kind === "pool" ? "Pool" : kind === "lock" ? "Locked" : "Burned")), coins: one.coins, ...(one.lock ? { lock: one.lock } : {}) }];
   });
 
 const cut = (n: number | null) => (n === null ? null : Number(n.toPrecision(9)));
@@ -92,9 +93,20 @@ async function tradersOf(mint: string): Promise<string[]> {
   });
 }
 
-/** What a row is made of: how many coins there are, who is drawn on the map, and who carries which mark. */
-type Facts = { supply: number; drawn: Drawn | null; carriers: Partial<Record<Mark, ReadonlySet<string>>> };
+/** The first buyers, as long as the engine still has the trades that the coin began with. */
+const firstOnes = async (mint: string) => readFirst(await Promise.all(FIRST_TRADES.map((upto) => pageOf(`/market/trades/${mint}/${upto}`, 30))));
+
+/** What a row is made of: how many coins there are and how long a slot takes, who is drawn on the map, who came first by the tape and what
+ *  they did then, and who carries which mark. */
+type Facts = { supply: number; pace: number | null; drawn: Drawn | null; tape: ReadonlyMap<string, Came>; first: Known["did"]; carriers: Partial<Record<Mark, ReadonlySet<string>>> };
 const isWhale = ({ kind, coins }: Pick<Row | Owner, "kind" | "coins">, supply: number) => kind === "wallet" && (coins / supply) * 100 >= WHALE;
+const slotsOf = (address: string, known: Known | null, drawn: Drawn | null) => drawn?.late.get(address) ?? known?.came.get(address) ?? null;
+/** What the blocks say counts more than the seconds of the tape. */
+function cameOf(address: string, known: Known | null, { pace, drawn, tape }: Facts): Came | null {
+  const first = tape.get(address);
+  const slots = slotsOf(address, known, drawn) ?? first?.slots ?? null;
+  return slots === null ? (first ?? null) : { slots, ms: pace === null ? (first?.ms ?? null) : slots * pace, turn: first?.turn ?? null };
+}
 const rowOf = (one: Owner, place: number | null, { supply, drawn, carriers }: Facts): Row => ({
   address: one.address,
   place,
@@ -104,15 +116,15 @@ const rowOf = (one: Owner, place: number | null, { supply, drawn, carriers }: Fa
   sol: one.lamports === null || one.kind !== "wallet" ? null : one.lamports / 1e9,
   did: null,
   from: null,
-  late: drawn?.late.get(one.address) ?? null,
+  came: null,
   marks: MARKS.filter((mark) => (mark === "whale" ? isWhale(one, supply) : carriers[mark]?.has(one.address))),
   tied: drawn?.tied.get(one.address) ?? null,
 });
 /** A row with what the engine knows of it. `at` is when its coins were counted. Who has none and never did anything is not there. */
-function told(row: Row, known: Known | null, at: number | null, supply: number): Row[] {
-  const did = known?.did.get(row.address);
-  if (!row.coins && !did) return [];
-  return [{ ...row, late: row.late ?? known?.came.get(row.address) ?? null, did: did ? matched(did, row.coins, supply, at) : null, from: known?.from.get(row.address) ?? null }];
+function told(row: Row, known: Known | null, at: number | null, facts: Facts): Row[] {
+  const [did, came] = [known?.did.get(row.address) ?? facts.first.get(row.address), cameOf(row.address, known, facts)];
+  if (!row.coins && !did && !facts.tape.has(row.address)) return [];
+  return [{ ...row, came, did: did ? matched(did, row.coins, facts.supply, at) : null, from: known?.from.get(row.address) ?? null }];
 }
 /** The list is a minute or two old. A wallet that is looked at alone is read as it is right now, if it has no second account. */
 const nowOf = (mint: string, wallet: string) => readNow(mint, wallet).catch(() => null);
@@ -127,18 +139,20 @@ export async function readOne(mint: string, wallet: string): Promise<One | null>
   const one = listed ? { ...listed, lamports: whose?.lamports ?? listed.lamports } : now && whose?.kind === "wallet" ? whose : (await readOwners(mint, [wallet]))[0];
   const carriers = Object.fromEntries(([["dev", known?.maker === wallet], ["sniper", known?.early.has(wallet)]] as const).flatMap(([mark, is]) => (is ? [[mark, new Set([wallet])]] : [])));
   const as = one && now && isAlone(one) ? { ...one, coins: now.coins, slot: now.slot } : one;
-  const row = as && told(rowOf(as, null, { supply, drawn: null, carriers }), known, countedAt(held, as.slot), supply)[0];
-  return { supply, whole: known?.whole ?? false, since: known?.since ?? null, row: row ? short(row) : null };
+  const facts: Facts = { supply, pace: held.pace, drawn: null, tape: new Map(), first: new Map(), carriers };
+  const row = as && told(rowOf(as, null, facts), known, countedAt(held, as.slot), facts)[0];
+  return { slot: as?.slot ?? held.slot, supply, whole: known?.whole ?? false, since: known?.since ?? null, row: row ? short(row) : null };
 }
 
 /** A page of a coin's list, in the order that somebody wants to see it. Null if nobody knows the coin, and it throws if nobody answers. */
 export async function readPage(mint: string, { who, sort, up, only, find }: View, from: number): Promise<Page | null> {
-  const [held, drawn, marks, past, best] = await Promise.all([
+  const [held, drawn, marks, past, best, tape] = await Promise.all([
     readHeldBy(mint),
     drawnOf(mint),
     readMarket(`/market/marks/${mint}`, MARKS_SECONDS).then((text) => readMarks(parseJsonSafe(text))),
     readMarket(`/market/line/${mint}`, MARKS_SECONDS).then((text) => (text ? readLine(parseJsonSafe(text)) : NO_PAST)),
     who === "traders" ? tradersOf(mint) : [],
+    who === "early" ? firstOnes(mint) : readFirst([]),
   ]);
   if (!held) return null;
   const { supply } = held;
@@ -158,7 +172,8 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
   // A list that is not about the holders names those whom it is about, and so does whoever looks for one address. They may have
   // sold everything.
   const alone = isAddress(find.trim()) ? find.trim() : null;
-  const came = who === "early" ? [...(drawn?.late ?? []), ...(firstKnown?.came ?? [])].flatMap(([address, late]) => (late <= EARLY_SLOTS ? [address] : [])) : [];
+  const facts: Facts = { supply, pace: held.pace, drawn, tape: inFirstBlock(tape.came, (address) => slotsOf(address, firstKnown, drawn) === 0), first: tape.did, carriers };
+  const came = who === "early" ? [...tape.came.keys(), ...(drawn?.late.keys() ?? []), ...(firstKnown?.came.keys() ?? [])].filter((address) => (cameOf(address, firstKnown, facts)?.ms ?? Infinity) <= EARLY_MS) : [];
   const named = new Set(who === "early" ? [...(sniper ?? []), ...came] : best);
 
   // Whoever stands out may hold too little to be among the largest.
@@ -170,7 +185,6 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
   // Somebody may look for what is no holder as well, by its whole address.
   const aside = held.owners.filter((one) => one.address === alone && !isHolder(one));
 
-  const facts: Facts = { supply, drawn, carriers };
   const byShare = (a: { coins: number }, b: { coins: number }) => b.coins - a.coins;
   const first = largest.map((one, i) => rowOf(one, i + 1, facts));
   const everybody = [...first, ...others.map((one) => rowOf(one, one.rank && one.rank - moved, facts)).sort(byShare), ...aside.map((one) => rowOf(one, null, facts))];
@@ -179,12 +193,12 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
     const counted = ({ address }: Row) => countedAt(held, owners.get(address)?.slot);
     if (rows.length !== 1) {
       const known = books ?? (await knownOf(mint, rows.map(({ address }) => address)));
-      return rows.flatMap((row) => told(row, known, counted(row), supply));
+      return rows.flatMap((row) => told(row, known, counted(row), facts));
     }
     const [row] = rows;
     const one = owners.get(row.address);
     const [known, now] = await Promise.all([knownAlone(mint, row.address), one && isAlone(one) ? nowOf(mint, row.address) : null]);
-    return one && now ? told({ ...rowOf({ ...one, coins: now.coins }, row.place, facts) }, known, countedAt(held, now.slot), supply) : told(row, known, counted(row), supply);
+    return one && now ? told(rowOf({ ...one, coins: now.coins }, row.place, facts), known, countedAt(held, now.slot), facts) : told(row, known, counted(row), facts);
   };
 
   const price = firstKnown?.price ?? null;
@@ -243,6 +257,6 @@ export async function readAbout(mint: string, wallet: string): Promise<About> {
 
   const way: Step[] = [];
   for (let at = steps.get(wallet); at && way.length < 3 && !way.some(({ wallet }) => wallet === at?.wallet); at = steps.get(at.by)) way.push(at);
-  const passed = readTransfers(page ?? parseJsonSafe(forensics)).filter(({ from, to }) => from === wallet || to === wallet);
+  const passed = readTransfers(page ?? parseJsonSafe(forensics), await slotPace()).filter(({ from, to }) => from === wallet || to === wallet);
   return { way, passed: passed.sort((a, b) => b.coins - a.coins).slice(0, 12) };
 }

@@ -13,7 +13,7 @@ import { age, amount, dollars } from "@/lib/money";
 import { polled } from "@/lib/polled";
 import { type Trade, useTradesOf } from "@/lib/trades";
 import { useCopy } from "../parts";
-import { type Facts, leastSays } from "./columns";
+import { type Facts, leastSays, signed } from "./columns";
 
 type Doings = { onPick: (wallet: string) => void; onMap?: (wallet: string) => void; onRow: (wallet: string) => void };
 /** How high the lines are that stay at the top of the table. */
@@ -65,7 +65,6 @@ function useLater(ms: number) {
 }
 
 const Title = ({ children }: { children: React.ReactNode }) => <h4 className="mb-1 truncate text-[13px] font-medium text-white/50">{children}</h4>;
-const signed = (n: number) => `${n > 0 ? "+" : ""}${dollars(n)}`;
 const toneOf = (n: number) => (n > 0 ? "text-up" : n < 0 ? "text-down" : "text-white/80");
 
 /** The figures that have no room in the row. What nobody knows is left out. */
