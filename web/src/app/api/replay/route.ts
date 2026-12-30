@@ -29,6 +29,8 @@ type ReplayPayload = {
   blocks: number;
   seen: number;
   ran: number;
+  /** Transactions run in an average block. Unlike the counters it does not fall when the engine starts anew. */
+  perBlock: number;
   passed: number;
   coins: number;
   made: number;
@@ -85,15 +87,17 @@ export async function GET(request: Request) {
     .slice(0, MOST_RECENT)
     .map(({ index: _, ...coin }) => coin);
 
+  const [blocks, ran] = [whole(state.blocks) ?? 0, whole(state.ran) ?? 0];
   const payload: ReplayPayload = {
     ready: state.ready === true || state.ready === 1,
     slot: whole(state.slot) ?? 0,
     at: whole(state.at) ?? 0,
     since: whole(state.since) ?? 0,
     sol,
-    blocks: whole(state.blocks) ?? 0,
+    blocks,
     seen: whole(state.seen) ?? 0,
-    ran: whole(state.ran) ?? 0,
+    ran,
+    perBlock: blocks > 0 ? Math.round(ran / blocks) : 0,
     passed: whole(state.passed) ?? 0,
     coins: whole(state.coins) ?? 0,
     made: whole(state.made) ?? 0,

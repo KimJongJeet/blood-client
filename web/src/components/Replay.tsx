@@ -31,6 +31,7 @@ type ReplayData = {
   blocks: number;
   seen: number;
   ran: number;
+  perBlock: number;
   passed: number;
   coins: number;
   made: number;
@@ -131,9 +132,9 @@ export function Replay() {
       {data && (
         <Figures
           items={[
-            [<NumberFlow key="ran" value={data.passed} locales="en-US" />, "transactions run"],
+            [<NumberFlow key="ran" value={data.perBlock} locales="en-US" />, "transactions in a block"],
+            [<NumberFlow key="block" value={data.meanUs / 1000} format={WHOLE} suffix=" ms" locales="en-US" />, "to run them all"],
             [<NumberFlow key="trades" value={data.trades} locales="en-US" />, "trades priced"],
-            [<NumberFlow key="block" value={data.meanUs / 1000} format={WHOLE} suffix=" ms" locales="en-US" />, "for a whole block"],
             ...(data.sol ? [[<NumberFlow key="sol" value={data.sol} format={USD} locales="en-US" />, "SOL, out of its trades"] as [ReactNode, string]] : []),
           ]}
         />
@@ -181,10 +182,10 @@ export function ReplayStrip({ className = "" }: { className?: string }) {
   const { data } = useReplay(2000);
 
   const metrics: { label: string; value: number | undefined; format?: Format; suffix?: string }[] = [
-    { label: "transactions run", value: data?.passed, format: WHOLE },
-    { label: "blocks run", value: data?.blocks, format: WHOLE },
-    { label: "for a whole block", value: data ? data.meanUs / 1000 : undefined, format: WHOLE, suffix: " ms" },
+    { label: "transactions in a block", value: data?.perBlock, format: WHOLE },
+    { label: "to run them all", value: data ? data.meanUs / 1000 : undefined, format: WHOLE, suffix: " ms" },
     { label: "trades priced", value: data?.trades, format: WHOLE },
+    { label: "coins followed", value: data?.coins, format: WHOLE },
   ];
 
   return (

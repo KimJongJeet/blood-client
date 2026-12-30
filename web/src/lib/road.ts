@@ -15,7 +15,7 @@ export type Step = {
 };
 
 export const STEPS: readonly Step[] = [
-  { name: "Every block", says: "Our node reads each block of Solana and checks it.", done: true, href: "/verify", shows: ["/api/explorer/overview", "passedBlocks", "blocks since its last start"] },
+  { name: "Every block", says: "Our node reads each block of Solana and checks it.", done: true, href: "/verify", shows: ["/api/explorer/overview", "slot", "the newest one"] },
   { name: "Swap", says: "Trade coins here, straight from your own wallet.", done: true, href: "/" },
   { name: "Fast lane", says: "Your swap goes straight to whoever makes the next block.", done: true, href: "/docs/quic" },
   { name: "Screener", says: "New coins, prices and charts, read out of the blocks.", done: true, href: "/screener", shows: ["/api/explorer/overview", "svmTrades", "trades read"] },
@@ -25,12 +25,12 @@ export const STEPS: readonly Step[] = [
   { name: "Every account", says: "All balances of Solana lie on our own server.", done: true, href: "/docs/svm-state", shows: ["/api/explorer/overview", "accounts", "accounts"] },
   { name: "Own RPC", says: "71 methods for wallets and bots, answered by our own server.", done: true, href: "/rpc" },
   { name: "Proofs", says: "Ask our node for a proof, and your browser checks it.", done: true, href: "/verify-rpc" },
-  { name: "Every transaction", says: "Being built: we run each one, votes too, and need nobody's result.", building: true, href: "/replay", shows: ["/api/replay", "ran", "run so far"] },
+  { name: "Every transaction", says: "Being built: we run each one, and will need nobody's result.", building: true, href: "/replay", shows: ["/api/replay", "perBlock", "run in an average block"] },
   { name: "Voting", says: "Later our node votes on every block, as Solana's validators do." },
   { name: "Closer to you", says: "More servers, one of them near you, so everything loads faster." },
   { name: "Limit orders", says: "Will buy or sell by itself once your price is there." },
   { name: "Copy trading", says: "Will follow a wallet and trade whenever it trades." },
-  { name: "Launchpad", says: "You will launch a coin here, paired with any coin you like.", building: true, href: "/launchpad" },
+  { name: "Launchpad", says: "You will launch a coin here, paired with any coin pump.fun takes.", building: true, href: "/launchpad" },
 ];
 
 /** Where we are: the first lantern that does not burn yet. */
