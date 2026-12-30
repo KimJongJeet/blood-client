@@ -141,6 +141,18 @@ pub(super) struct AnswerSlot {
     min_context_slot: Option<u64>,
 }
 
+impl AnswerSlot {
+    /// Refuses the call if it wants an answer from a later slot.
+    pub(super) fn check(self) -> Result<Self, Refusal> {
+        if self.min_context_slot.is_some_and(|min| self.slot < min) {
+            let message = "Minimum context slot has not been reached";
+            let data = json!({ "contextSlot": self.slot });
+            return Err(Refusal::new(ERR_MIN_CONTEXT_SLOT, message).with(data));
+        }
+        Ok(self)
+    }
+}
+
 impl RpcEngine {
     /// The slot that a commitment stands for: that of the newest recorded block, or the newest finalized one.
     pub(super) async fn chain_slot(&self, commitment: CommitmentLevel) -> u64 {
@@ -164,17 +176,12 @@ impl RpcEngine {
         let commitment = commitment_param(params, index)?;
         let min_context_slot =
             min_context_slot(param_arr_get(params, index)).map_err(Refusal::params)?;
-        let slot = self.chain_slot(commitment).await;
-        if min_context_slot.is_some_and(|min| slot < min) {
-            let message = "Minimum context slot has not been reached";
-            let data = json!({ "contextSlot": slot });
-            return Err(Refusal::new(ERR_MIN_CONTEXT_SLOT, message).with(data));
-        }
-        Ok(AnswerSlot {
-            slot,
+        let at = AnswerSlot {
+            slot: self.chain_slot(commitment).await,
             finalized: commitment == CommitmentLevel::Finalized,
             min_context_slot,
-        })
+        };
+        at.check()
     }
 
     pub(super) async fn rpc_get_block_height(&self, id: Value, params: &Value) -> DispatchOutcome {

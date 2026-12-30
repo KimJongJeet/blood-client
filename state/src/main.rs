@@ -390,6 +390,14 @@ async fn async_main() -> Result<()> {
         Arc::clone(&shutdown_flag),
     ));
 
+    // Reads from the peers' snapshots how the recorded transactions ended.
+    let results_handle = tokio::spawn(snapshot::results::keep_results_known(
+        Arc::clone(&db),
+        Arc::clone(&hub),
+        prophet_snapshot_config.clone(),
+        Arc::clone(&shutdown_flag),
+    ));
+
     // Puts the newest incremental snapshots of the peers on top, again and again, so the accounts stay exact.
     let heal_handle = heal::HealConfig::from_env(&db, &prophet_snapshot_config)
         .map(|config| tokio::spawn(heal::run(Arc::clone(&db), Arc::clone(&hub), config)));
@@ -562,6 +570,7 @@ async fn async_main() -> Result<()> {
     tap_handle.abort();
     spec_handle.abort();
     height_handle.abort();
+    results_handle.abort();
     if let Some(heal_handle) = heal_handle {
         heal_handle.abort();
         let _ = heal_handle.await;
@@ -571,6 +580,7 @@ async fn async_main() -> Result<()> {
     let _ = tap_handle.await;
     let _ = spec_handle.await;
     let _ = height_handle.await;
+    let _ = results_handle.await;
     let _ = prophet_handle.await;
     let _ = bls_scanner_handle.await;
     drop(app_state);

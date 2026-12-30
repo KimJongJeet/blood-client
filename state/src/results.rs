@@ -1,0 +1,818 @@
+//! How the recorded transactions ended: as two peers tell it, or unknown.
+//!
+//! A block lists its transactions, but not what became of them. Every validator remembers that for the last 300
+//! blocks in its status cache, and a copy of the cache is in every snapshot it hands out: a piece of each
+//! signature, with the error of the transaction or without one.
+//!
+//! Nothing in an archive proves this copy, the hash in its name covers the accounts only. So a result counts
+//! when two different peers tell the same. A transaction that a cache does not name is unknown and not fine:
+//! some validators write caches without signatures and without errors.
+//!
+//! The results of a block are one small row in the meta column family, and everybody who reads a transaction
+//! gets them from there. The flag and the error in the stored transaction itself do not count. Older versions
+//! wrote there what the engine alone had said.
+
+use super::height::{key, slot_of};
+use super::{StateDb, CF_META};
+use crate::types::{decode_signature, StoredBlock, StoredTx};
+use anyhow::{bail, ensure, Context, Result};
+use parking_lot::Mutex;
+use rocksdb::{Direction, IteratorMode, WriteBatch, DB};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::warn;
+
+const ROW_PREFIX: &[u8; 4] = b"res:";
+
+/// If so many peers contradict each other about a transaction, its result stays unknown.
+const MOST_PEERS: usize = 4;
+
+/// What a single peer told is forgotten when the chain is so many slots further.
+const TOLD_SLOTS: u64 = 1_000;
+
+/// Without new results for so many slots, something is wrong with them. Before that they are only late.
+const LATE_SLOTS: u64 = 1_500;
+
+/// Bytes of a signature that a status cache keeps.
+const PIECE: usize = 20;
+
+/// How a transaction ended: with an error, in the JSON of Solana, or without one.
+type Ending = Option<String>;
+
+/// The results of one block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Row {
+    blockhash: [u8; 32],
+    txs: u32,
+    /// Every error that occurs, once.
+    errors: Vec<String>,
+    /// The place of each failed transaction in the block, and that of its error in `errors`.
+    failed: Vec<(u16, u16)>,
+    /// The places of the transactions whose result is unknown.
+    unknown: Vec<u16>,
+}
+
+impl Row {
+    fn new(blockhash: [u8; 32], endings: &[Option<Ending>]) -> Self {
+        let mut row = Self {
+            blockhash,
+            txs: endings.len() as u32,
+            errors: Vec::new(),
+            failed: Vec::new(),
+            unknown: Vec::new(),
+        };
+        let mut numbers: HashMap<&str, u16> = HashMap::new();
+        for (place, ending) in endings.iter().enumerate() {
+            match ending {
+                None => row.unknown.push(place as u16),
+                Some(None) => {}
+                Some(Some(error)) => {
+                    let number = *numbers.entry(error).or_insert_with(|| {
+                        row.errors.push(error.clone());
+                        row.errors.len() as u16 - 1
+                    });
+                    row.failed.push((place as u16, number));
+                }
+            }
+        }
+        row
+    }
+
+    fn ending(&self, place: u32) -> Option<Ending> {
+        if place >= self.txs {
+            return None;
+        }
+        let place = place as u16;
+        if self.unknown.binary_search(&place).is_ok() {
+            return None;
+        }
+        match self.failed.binary_search_by_key(&place, |(failed, _)| *failed) {
+            Ok(at) => Some(Some(self.errors.get(usize::from(self.failed[at].1))?.clone())),
+            Err(_) => Some(None),
+        }
+    }
+}
+
+/// Looks up results, and keeps those of the block that it saw last.
+pub(super) struct Results<'a> {
+    db: &'a StateDb,
+    seen: Option<(u64, Option<Row>)>,
+}
+
+impl Results<'_> {
+    /// The result of the transaction at `place` in the block of `slot`, as the readers hand it out: whether it
+    /// is known, and the error if there is one.
+    pub(super) fn of(&mut self, slot: u64, place: u32) -> Result<(bool, Option<String>)> {
+        if self.seen.as_ref().is_none_or(|(seen, _)| *seen != slot) {
+            self.seen = Some((slot, self.db.results_row(slot)?));
+        }
+        let row = self.seen.as_ref().and_then(|(_, row)| row.as_ref());
+        let ending = row.and_then(|row| row.ending(place));
+        Ok((ending.is_some(), ending.flatten()))
+    }
+}
+
+/// What one peer tells about one block.
+struct Telling {
+    peer: String,
+    blockhash: [u8; 32],
+    endings: Vec<Option<Ending>>,
+}
+
+/// What was told about blocks that need more peers.
+pub(super) struct Told {
+    blocks: Mutex<BTreeMap<u64, Vec<Telling>>>,
+    /// The newest block with results.
+    newest: AtomicU64,
+}
+
+impl Told {
+    pub(super) fn load(db: &DB) -> Result<Self> {
+        let meta = db.cf_handle(CF_META).context("missing meta column family")?;
+        let last = key(ROW_PREFIX, u64::MAX);
+        let mut rows = db.iterator_cf(&meta, IteratorMode::From(&last, Direction::Reverse));
+        let newest = rows.next().transpose()?.and_then(|(key, _)| slot_of(ROW_PREFIX, &key));
+        Ok(Self {
+            blocks: Mutex::default(),
+            newest: AtomicU64::new(newest.unwrap_or(0)),
+        })
+    }
+}
+
+/// The endings that two of the peers agree about, and whether the peers contradict each other elsewhere.
+fn agreed(told: &[Telling]) -> (Vec<Option<Ending>>, bool) {
+    let mut disputed = false;
+    let endings = (0..told[0].endings.len()).map(|place| {
+        let heard: Vec<&Ending> = told.iter().filter_map(|t| t.endings[place].as_ref()).collect();
+        let twice = heard.iter().enumerate().find(|(n, ending)| heard[..*n].contains(ending));
+        disputed |= twice.is_none() && heard.len() > 1;
+        twice.map(|(_, ending)| (*ending).clone())
+    });
+    let endings = endings.collect();
+    (endings, disputed)
+}
+
+/// A recorded block that somebody should tell the results of.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenBlock {
+    pub slot: u64,
+    /// The peers that have told theirs.
+    pub told_by: Vec<String>,
+}
+
+/// What came of a status cache.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Heard {
+    /// Recorded transactions from the blocks of the cache whose results were open.
+    pub asked: usize,
+    /// So many of them the cache names.
+    pub named: usize,
+    /// The blocks that have their results now.
+    pub settled: Vec<u64>,
+}
+
+impl StateDb {
+    pub(super) fn results(&self) -> Results<'_> {
+        Results { db: self, seen: None }
+    }
+
+    /// The results of the block that the chain has at `slot`.
+    fn results_row(&self, slot: u64) -> Result<Option<Row>> {
+        let meta = self.cf(CF_META)?;
+        let Some(raw) = self.db.get_cf(&meta, key(ROW_PREFIX, slot))? else {
+            return Ok(None);
+        };
+        let row: Row = bincode::deserialize(&raw).context("failed to decode the results of a block")?;
+        let block = self.chain_block(slot)?;
+        Ok(block.filter(|block| block.blockhash == row.blockhash).map(|_| row))
+    }
+
+    /// Adds the results that came together with a block to the batch that writes it.
+    pub(super) fn add_known_results(
+        &self,
+        batch: &mut WriteBatch,
+        block: &StoredBlock,
+        txs: &[StoredTx],
+    ) -> Result<()> {
+        let known = txs.iter().filter(|tx| tx.exec_verified);
+        let known: Vec<_> = known.map(|tx| (tx.tx_index, tx.err.clone())).collect();
+        if known.is_empty() {
+            return Ok(());
+        }
+        let blockhash = crate::types::decode_pubkey(&block.blockhash).unwrap_or_default();
+        let old = self.results_row(block.slot)?.filter(|row| row.blockhash == blockhash);
+        let txs = known.iter().map(|(place, _)| place + 1).max().unwrap_or(0).max(block.tx_count);
+        let mut endings: Vec<Option<Ending>> =
+            (0..txs).map(|place| old.as_ref().and_then(|row| row.ending(place))).collect();
+        for (place, ending) in known {
+            endings[place as usize] = Some(ending);
+        }
+        self.put_results(batch, block.slot, &Row::new(blockhash, &endings))
+    }
+
+    fn put_results(&self, batch: &mut WriteBatch, slot: u64, row: &Row) -> Result<()> {
+        let raw = bincode::serialize(row).context("failed to encode the results of a block")?;
+        batch.put_cf(&self.cf(CF_META)?, key(ROW_PREFIX, slot), raw);
+        self.told.newest.fetch_max(slot, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Up to where the results are there if `slot` is the newest block that counts. They come about a minute
+    /// after a block, so somebody who needs them gets what was known at that slot. If they are missing for
+    /// longer, the answer is `slot` itself.
+    pub fn results_until(&self, slot: u64) -> u64 {
+        let newest = self.told.newest.load(Ordering::Acquire);
+        if newest < slot && slot - newest <= LATE_SLOTS {
+            newest
+        } else {
+            slot
+        }
+    }
+
+    /// The blocks of the last `slots` slots whose results are not all told yet, from old to new.
+    pub fn blocks_without_results(&self, slots: u64) -> Result<Vec<OpenBlock>> {
+        let newest = self.indexed_slot();
+        let mut open = Vec::new();
+        for block in self.chain_blocks(newest.saturating_sub(slots), newest, usize::MAX)? {
+            // A vote has a place in its block, but is not among the stored transactions.
+            if !block.voteless || block.tx_count == 0 || block.tx_count > u32::from(u16::MAX) {
+                continue;
+            }
+            let told = self.told.blocks.lock();
+            let told_by = told.get(&block.slot).map(|told| told.iter().map(|t| t.peer.clone()).collect());
+            drop(told);
+            match told_by {
+                Some(told_by) => open.push(OpenBlock { slot: block.slot, told_by }),
+                None if self.results_row(block.slot)?.is_none() => {
+                    open.push(OpenBlock { slot: block.slot, told_by: Vec::new() });
+                }
+                None => {}
+            }
+        }
+        Ok(open)
+    }
+
+    /// Takes in the status cache from a snapshot of `peer`.
+    pub fn hear_results(&self, peer: &str, status_cache: &[u8]) -> Result<Heard> {
+        let newest = self.indexed_slot();
+        let open = self.blocks_without_results(TOLD_SLOTS)?;
+        let open: BTreeMap<u64, OpenBlock> = open.into_iter().map(|open| (open.slot, open)).collect();
+        let tellings = read_status_cache(status_cache, |slot| {
+            if !open.contains_key(&slot) {
+                return Ok(None);
+            }
+            let (Some(chain), Some(block)) = (self.chain_block(slot)?, self.get_block(slot)?) else {
+                return Ok(None);
+            };
+            let signatures = block.signatures.iter().map(|text| decode_signature(text));
+            let signatures: Option<Vec<_>> = signatures.collect();
+            Ok(signatures.map(|signatures| Listener::new(chain.blockhash, signatures)))
+        })?;
+
+        let mut heard = Heard::default();
+        let mut batch = WriteBatch::default();
+        let mut blocks = self.told.blocks.lock();
+        for (slot, listener) in tellings {
+            let named = listener.endings.iter().flatten().count();
+            heard.asked += listener.endings.len();
+            heard.named += named;
+            if named == 0 {
+                continue;
+            }
+            let telling = Telling {
+                peer: peer.to_string(),
+                blockhash: listener.blockhash,
+                endings: listener.endings,
+            };
+            let told = blocks.entry(slot).or_default();
+            told.retain(|other| other.peer != peer && other.blockhash == telling.blockhash);
+            told.push(telling);
+            if told.len() < 2 {
+                continue;
+            }
+            let (endings, disputed) = agreed(told);
+            if disputed {
+                let peers: Vec<&str> = told.iter().map(|t| t.peer.as_str()).collect();
+                warn!(slot, ?peers, "the peers contradict each other about the results of a block");
+            }
+            self.put_results(&mut batch, slot, &Row::new(told[0].blockhash, &endings))?;
+            if !disputed || told.len() >= MOST_PEERS {
+                blocks.remove(&slot);
+            }
+            heard.settled.push(slot);
+        }
+        self.db.write(batch)?;
+        *blocks = blocks.split_off(&newest.saturating_sub(TOLD_SLOTS));
+        Ok(heard)
+    }
+
+    /// Sets the result of one transaction, as if two peers had told it.
+    #[cfg(test)]
+    pub fn update_tx_verified_status(&self, signature: &[u8; 64], err: Option<String>) -> Result<()> {
+        let Some(mut tx) = self.get_tx(signature)? else {
+            return Ok(());
+        };
+        let block = self.get_block(tx.slot)?.context("the transaction has no block")?;
+        (tx.exec_verified, tx.err) = (true, err);
+        let mut batch = WriteBatch::default();
+        self.add_known_results(&mut batch, &block, &[tx])?;
+        self.db.write(batch)?;
+        Ok(())
+    }
+}
+
+/// Finds the transactions of one block among the pieces of a status cache.
+struct Listener {
+    blockhash: [u8; 32],
+    signatures: Vec<[u8; 64]>,
+    /// The place of every signature by its piece, for each byte where the pieces of this cache begin.
+    places: HashMap<usize, HashMap<[u8; PIECE], usize>>,
+    endings: Vec<Option<Ending>>,
+}
+
+impl Listener {
+    fn new(blockhash: [u8; 32], signatures: Vec<[u8; 64]>) -> Self {
+        Self {
+            blockhash,
+            endings: vec![None; signatures.len()],
+            signatures,
+            places: HashMap::new(),
+        }
+    }
+
+    fn hear(&mut self, from: usize, piece: [u8; PIECE], ending: Ending) {
+        let places = self.places.entry(from).or_insert_with(|| {
+            let pieces = self.signatures.iter().map(|s| s[from..from + PIECE].try_into().unwrap());
+            pieces.zip(0..).collect()
+        });
+        if let Some(place) = places.get(&piece) {
+            self.endings[*place] = Some(ending);
+        }
+    }
+}
+
+/// Reads a status cache as validators write it, with bincode: for every slot a map from the blockhash that the
+/// transactions were built on to the pieces of their message hashes and signatures. `listen` says who wants to
+/// hear about a slot.
+fn read_status_cache(
+    raw: &[u8],
+    mut listen: impl FnMut(u64) -> Result<Option<Listener>>,
+) -> Result<Vec<(u64, Listener)>> {
+    let mut raw = Raw(raw);
+    let mut listeners = Vec::new();
+    for _ in 0..raw.u64()? {
+        let slot = raw.u64()?;
+        let is_root = raw.u8()? != 0;
+        let mut listener = if is_root { listen(slot)? } else { None };
+        for _ in 0..raw.u64()? {
+            let _blockhash = raw.array::<32>()?;
+            // Validators cut a key that is too short for the common beginning from its last bytes.
+            let from = usize::try_from(raw.u64()?)?.min(64 - PIECE - 1);
+            for _ in 0..raw.u64()? {
+                let piece = raw.array()?;
+                let ending = match raw.u32()? {
+                    0 => None,
+                    1 => Some(raw.transaction_error()?),
+                    other => bail!("{other} is neither a success nor an error"),
+                };
+                if let Some(listener) = &mut listener {
+                    listener.hear(from, piece, ending);
+                }
+            }
+        }
+        listeners.extend(listener.map(|listener| (slot, listener)));
+    }
+    ensure!(raw.0.is_empty(), "{} bytes follow the end of the status cache", raw.0.len());
+    Ok(listeners)
+}
+
+/// The rest of a status cache.
+struct Raw<'a>(&'a [u8]);
+
+impl Raw<'_> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (array, rest) = self.0.split_first_chunk().context("the status cache ends too early")?;
+        self.0 = rest;
+        Ok(*array)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    /// A `TransactionError` in the words of Solana's JSON.
+    fn transaction_error(&mut self) -> Result<String> {
+        let number = self.u32()?;
+        let error = match number {
+            8 => json!({ "InstructionError": [self.u8()?, self.instruction_error()?] }),
+            30 => json!({ "DuplicateInstruction": self.u8()? }),
+            31 => json!({ "InsufficientFundsForRent": { "account_index": self.u8()? } }),
+            35 => json!({
+                "ProgramExecutionTemporarilyRestricted": { "account_index": self.u8()? }
+            }),
+            _ => json!(TRANSACTION_ERRORS
+                .get(number as usize)
+                .with_context(|| format!("there is no transaction error {number}"))?),
+        };
+        Ok(error.to_string())
+    }
+
+    fn instruction_error(&mut self) -> Result<serde_json::Value> {
+        let number = self.u32()?;
+        Ok(match number {
+            25 => json!({ "Custom": self.u32()? }),
+            44 => match self.text() {
+                Some(text) => json!({ "BorshIoError": text }),
+                None => json!("BorshIoError"),
+            },
+            _ => json!(INSTRUCTION_ERRORS
+                .get(number as usize)
+                .with_context(|| format!("there is no instruction error {number}"))?),
+        })
+    }
+
+    /// Older validators write a short text here, newer ones nothing. What follows then are the bytes of a hash
+    /// or a slot, and neither can be taken for the length of a short text.
+    fn text(&mut self) -> Option<String> {
+        let (length, rest) = self.0.split_first_chunk()?;
+        let length = usize::try_from(u64::from_le_bytes(*length)).ok().filter(|n| *n <= 1_024)?;
+        let text = std::str::from_utf8(rest.get(..length)?).ok()?;
+        self.0 = &rest[length..];
+        Some(text.to_string())
+    }
+}
+
+/// The names in the order of Solana's `TransactionError`. Those with fields are read apart.
+const TRANSACTION_ERRORS: [&str; 39] = [
+    "AccountInUse",
+    "AccountLoadedTwice",
+    "AccountNotFound",
+    "ProgramAccountNotFound",
+    "InsufficientFundsForFee",
+    "InvalidAccountForFee",
+    "AlreadyProcessed",
+    "BlockhashNotFound",
+    "InstructionError",
+    "CallChainTooDeep",
+    "MissingSignatureForFee",
+    "InvalidAccountIndex",
+    "SignatureFailure",
+    "InvalidProgramForExecution",
+    "SanitizeFailure",
+    "ClusterMaintenance",
+    "AccountBorrowOutstanding",
+    "WouldExceedMaxBlockCostLimit",
+    "UnsupportedVersion",
+    "InvalidWritableAccount",
+    "WouldExceedMaxAccountCostLimit",
+    "WouldExceedAccountDataBlockLimit",
+    "TooManyAccountLocks",
+    "AddressLookupTableNotFound",
+    "InvalidAddressLookupTableOwner",
+    "InvalidAddressLookupTableData",
+    "InvalidAddressLookupTableIndex",
+    "InvalidRentPayingAccount",
+    "WouldExceedMaxVoteCostLimit",
+    "WouldExceedAccountDataTotalLimit",
+    "DuplicateInstruction",
+    "InsufficientFundsForRent",
+    "MaxLoadedAccountsDataSizeExceeded",
+    "InvalidLoadedAccountsDataSizeLimit",
+    "ResanitizationNeeded",
+    "ProgramExecutionTemporarilyRestricted",
+    "UnbalancedTransaction",
+    "ProgramCacheHitMaxLimit",
+    "CommitCancelled",
+];
+
+/// The same for `InstructionError`.
+const INSTRUCTION_ERRORS: [&str; 54] = [
+    "GenericError",
+    "InvalidArgument",
+    "InvalidInstructionData",
+    "InvalidAccountData",
+    "AccountDataTooSmall",
+    "InsufficientFunds",
+    "IncorrectProgramId",
+    "MissingRequiredSignature",
+    "AccountAlreadyInitialized",
+    "UninitializedAccount",
+    "UnbalancedInstruction",
+    "ModifiedProgramId",
+    "ExternalAccountLamportSpend",
+    "ExternalAccountDataModified",
+    "ReadonlyLamportChange",
+    "ReadonlyDataModified",
+    "DuplicateAccountIndex",
+    "ExecutableModified",
+    "RentEpochModified",
+    "NotEnoughAccountKeys",
+    "AccountDataSizeChanged",
+    "AccountNotExecutable",
+    "AccountBorrowFailed",
+    "AccountBorrowOutstanding",
+    "DuplicateAccountOutOfSync",
+    "Custom",
+    "InvalidError",
+    "ExecutableDataModified",
+    "ExecutableLamportChange",
+    "ExecutableAccountNotRentExempt",
+    "UnsupportedProgramId",
+    "CallDepth",
+    "MissingAccount",
+    "ReentrancyNotAllowed",
+    "MaxSeedLengthExceeded",
+    "InvalidSeeds",
+    "InvalidRealloc",
+    "ComputationalBudgetExceeded",
+    "PrivilegeEscalation",
+    "ProgramEnvironmentSetupFailure",
+    "ProgramFailedToComplete",
+    "ProgramFailedToCompile",
+    "Immutable",
+    "IncorrectAuthority",
+    "BorshIoError",
+    "AccountNotRentExempt",
+    "InvalidAccountOwner",
+    "ArithmeticOverflow",
+    "UnsupportedSysvar",
+    "IllegalOwner",
+    "MaxAccountsDataAllocationsExceeded",
+    "MaxAccountsExceeded",
+    "MaxInstructionTraceLengthExceeded",
+    "BuiltinProgramsMustConsumeComputeUnits",
+];
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::CF_TXS;
+    use super::*;
+    use crate::types::{encode_pubkey, encode_signature};
+    use tempfile::{tempdir, TempDir};
+
+    const SLOT: u64 = 487_790_400;
+
+    /// `Custom(1)` in the first instruction, as a status cache has it.
+    pub(crate) const CUSTOM_1: &[u8] = &[8, 0, 0, 0, 0, 25, 0, 0, 0, 1, 0, 0, 0];
+    pub(crate) const CUSTOM_1_JSON: &str = r#"{"InstructionError":[0,{"Custom":1}]}"#;
+
+    pub(crate) fn signature(slot: u64, place: u8) -> [u8; 64] {
+        let mut out = [place + 1; 64];
+        out[..8].copy_from_slice(&slot.to_le_bytes());
+        out[60..].copy_from_slice(&(slot as u32).to_le_bytes());
+        out
+    }
+
+    /// Records a block of `txs` transactions whose results are unknown.
+    pub(crate) fn record(db: &StateDb, slot: u64, txs: u8) {
+        put(db, slot, [slot as u8; 32], txs, false);
+    }
+
+    fn put(db: &StateDb, slot: u64, blockhash: [u8; 32], txs: u8, exec_verified: bool) {
+        let txs: Vec<StoredTx> = (0..txs)
+            .map(|place| StoredTx {
+                signature: signature(slot, place),
+                slot,
+                tx_index: u32::from(place),
+                block_time: 1_800_000_000,
+                fee: 5_000,
+                err: None,
+                signers: vec![[0x41; 32]],
+                writable: vec![[0x41; 32]],
+                programs: Vec::new(),
+                raw: Vec::new(),
+                exec_verified,
+            })
+            .collect();
+        let block = StoredBlock {
+            slot,
+            blockhash: encode_pubkey(&blockhash),
+            parent_slot: slot - 1,
+            block_time: 1_800_000_000,
+            tx_count: txs.len() as u32,
+            signatures: txs.iter().map(|tx| encode_signature(&tx.signature)).collect(),
+        };
+        db.put_block_and_txs(&block, &txs).unwrap();
+    }
+
+    /// The status cache of a validator that has these blocks: in each the place of a transaction, and its error.
+    pub(crate) fn status_cache(blocks: &[(u64, &[(u8, Option<&[u8]>)])], from: usize) -> Vec<u8> {
+        let mut out = (blocks.len() as u64).to_le_bytes().to_vec();
+        for (slot, txs) in blocks {
+            out.extend(slot.to_le_bytes());
+            out.push(1);
+            out.extend(1u64.to_le_bytes());
+            out.extend([0x77; 32]);
+            out.extend((from as u64).to_le_bytes());
+            out.extend((2 * txs.len() as u64).to_le_bytes());
+            for (place, error) in *txs {
+                let signature = signature(*slot, *place);
+                let message_hash = [!place; 20];
+                for piece in [&message_hash[..], &signature[from..from + 20]] {
+                    out.extend(piece);
+                    out.extend(u32::from(error.is_some()).to_le_bytes());
+                    out.extend(error.unwrap_or_default());
+                }
+            }
+        }
+        out
+    }
+
+    fn open() -> (TempDir, StateDb) {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        (dir, db)
+    }
+
+    /// What the readers say about the transactions of a block: `?`, `ok`, or the error.
+    fn endings(db: &StateDb, slot: u64, txs: u8) -> Vec<String> {
+        let word = |known: bool, err: Option<String>| match (known, err) {
+            (false, None) => "?".to_string(),
+            (true, None) => "ok".to_string(),
+            (true, Some(err)) => err,
+            (false, Some(err)) => panic!("{err} of an unknown result"),
+        };
+        let signatures: Vec<_> = (0..txs).map(|place| signature(slot, place)).collect();
+        let one = |signature| db.get_tx(signature).unwrap().unwrap();
+        let out: Vec<_> = signatures.iter().map(one).map(|tx| word(tx.exec_verified, tx.err)).collect();
+        let many = db.get_txs_status_batch_verified(&signatures).unwrap().into_iter().flatten();
+        assert_eq!(many.map(|(_, err, known)| word(known, err)).collect::<Vec<_>>(), out);
+        let listed = db.get_signatures_for_address(&[0x41; 32], 1_000, None, None).unwrap();
+        let listed = listed.into_iter().rev().filter(|tx| tx.slot == slot);
+        assert_eq!(listed.map(|tx| word(tx.exec_verified, tx.err)).collect::<Vec<_>>(), out);
+        out
+    }
+
+    #[test]
+    fn a_result_counts_when_two_peers_tell_it() {
+        let (dir, db) = open();
+        record(&db, SLOT, 4);
+        let told: &[(u8, Option<&[u8]>)] = &[(0, None), (1, Some(CUSTOM_1)), (2, None)];
+        let cache = status_cache(&[(SLOT, told), (SLOT + 1, told)], 0);
+        assert_eq!(db.blocks_without_results(600).unwrap().len(), 1);
+
+        let heard = db.hear_results("10.0.0.1", &cache).unwrap();
+        assert_eq!((heard.asked, heard.named, heard.settled), (4, 3, vec![]));
+        // The same peer again is still one peer.
+        assert!(db.hear_results("10.0.0.1", &cache).unwrap().settled.is_empty());
+        assert_eq!(endings(&db, SLOT, 4), ["?", "?", "?", "?"]);
+        let open = db.blocks_without_results(600).unwrap();
+        assert_eq!(open, [OpenBlock { slot: SLOT, told_by: vec!["10.0.0.1".to_string()] }]);
+
+        // Another validator begins its pieces somewhere else.
+        let other = status_cache(&[(SLOT, told)], 43);
+        assert_eq!(db.hear_results("10.0.0.2", &other).unwrap().settled, [SLOT]);
+        // Nobody named the last transaction, so nobody says that it went well.
+        assert_eq!(endings(&db, SLOT, 4), ["ok", CUSTOM_1_JSON, "ok", "?"]);
+        assert!(db.blocks_without_results(600).unwrap().is_empty());
+        drop(db);
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        assert_eq!(endings(&db, SLOT, 4), ["ok", CUSTOM_1_JSON, "ok", "?"]);
+        assert_eq!(db.results_until(SLOT + 9), SLOT);
+    }
+
+    #[test]
+    fn when_peers_contradict_each_other_the_next_one_decides() {
+        let (_dir, db) = open();
+        record(&db, SLOT, 2);
+        let fine = status_cache(&[(SLOT, &[(0, None), (1, None)])], 0);
+        let failed = status_cache(&[(SLOT, &[(0, None), (1, Some(CUSTOM_1))])], 0);
+        db.hear_results("10.0.0.1", &fine).unwrap();
+        db.hear_results("10.0.0.2", &failed).unwrap();
+        assert_eq!(endings(&db, SLOT, 2), ["ok", "?"]);
+        assert_eq!(db.blocks_without_results(600).unwrap()[0].told_by.len(), 2);
+        db.hear_results("10.0.0.3", &failed).unwrap();
+        assert_eq!(endings(&db, SLOT, 2), ["ok", CUSTOM_1_JSON]);
+        assert!(db.blocks_without_results(600).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_cache_that_does_not_name_our_transactions_tells_nothing() {
+        let (_dir, db) = open();
+        record(&db, SLOT, 2);
+        // Only the pieces of other signatures, and no errors: both could be read as "all went well".
+        let foreign = status_cache(&[(SLOT, &[(7, None), (8, None)])], 0);
+        for peer in ["10.0.0.1", "10.0.0.2"] {
+            let heard = db.hear_results(peer, &foreign).unwrap();
+            assert_eq!((heard.asked, heard.named, heard.settled), (2, 0, vec![]));
+        }
+        assert_eq!(endings(&db, SLOT, 2), ["?", "?"]);
+        assert!(db.blocks_without_results(600).unwrap()[0].told_by.is_empty());
+    }
+
+    #[test]
+    fn a_cache_that_is_cut_off_or_goes_on_is_refused() {
+        let (_dir, db) = open();
+        record(&db, SLOT, 2);
+        let whole = status_cache(&[(SLOT, &[(0, Some(CUSTOM_1)), (1, None)])], 0);
+        for length in 0..whole.len() {
+            assert!(db.hear_results("10.0.0.1", &whole[..length]).is_err(), "{length}");
+        }
+        assert!(db.hear_results("10.0.0.1", &[&whole[..], &[0]].concat()).is_err());
+        assert!(db.blocks_without_results(600).unwrap()[0].told_by.is_empty());
+        db.hear_results("10.0.0.1", &whole).unwrap();
+        assert_eq!(db.blocks_without_results(600).unwrap()[0].told_by, ["10.0.0.1"]);
+    }
+
+    #[test]
+    fn a_result_belongs_to_its_block() {
+        let (_dir, db) = open();
+        put(&db, SLOT, [1; 32], 2, true);
+        assert_eq!(endings(&db, SLOT, 2), ["ok", "ok"]);
+        // Another block in the same slot, with the same transactions.
+        put(&db, SLOT, [2; 32], 2, false);
+        assert_eq!(endings(&db, SLOT, 2), ["?", "?"]);
+        assert_eq!(db.blocks_without_results(600).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_older_versions_wrote_into_a_transaction_does_not_count() {
+        let (_dir, db) = open();
+        record(&db, SLOT, 1);
+        let signature = signature(SLOT, 0);
+        let mut tx = db.get_tx(&signature).unwrap().unwrap();
+        tx.exec_verified = true;
+        let txs = db.cf(CF_TXS).unwrap();
+        db.db.put_cf(&txs, signature, bincode::serialize(&tx).unwrap()).unwrap();
+        assert!(!db.get_tx(&signature).unwrap().unwrap().exec_verified);
+    }
+
+    #[test]
+    fn errors_are_named_as_solana_names_them() {
+        let read = |raw: &[u8]| -> Result<(String, usize)> {
+            let mut raw = Raw(raw);
+            Ok((raw.transaction_error()?, raw.0.len()))
+        };
+        let slot = SLOT.to_le_bytes();
+        for (raw, rest, json) in [
+            (&[0, 0, 0, 0][..], &[][..], r#""AccountInUse""#),
+            (&[7, 0, 0, 0], &[], r#""BlockhashNotFound""#),
+            (&[38, 0, 0, 0], &[], r#""CommitCancelled""#),
+            (CUSTOM_1, &[], CUSTOM_1_JSON),
+            (&[8, 0, 0, 0, 2, 25, 0, 0, 0, 0x71, 0x17, 0, 0], &[], r#"{"InstructionError":[2,{"Custom":6001}]}"#),
+            (&[8, 0, 0, 0, 0, 1, 0, 0, 0], &[], r#"{"InstructionError":[0,"InvalidArgument"]}"#),
+            (&[8, 0, 0, 0, 3, 40, 0, 0, 0], &[], r#"{"InstructionError":[3,"ProgramFailedToComplete"]}"#),
+            (
+                &[8, 0, 0, 0, 1, 53, 0, 0, 0],
+                &[],
+                r#"{"InstructionError":[1,"BuiltinProgramsMustConsumeComputeUnits"]}"#,
+            ),
+            // With a text from older validators, without one from newer ones, whatever follows.
+            (
+                &[8, 0, 0, 0, 1, 44, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, b'U', b'n', b'k', b'n', b'o', b'w', b'n'],
+                &[5; 20],
+                r#"{"InstructionError":[1,{"BorshIoError":"Unknown"}]}"#,
+            ),
+            (&[8, 0, 0, 0, 1, 44, 0, 0, 0], &[0x9c; 20], r#"{"InstructionError":[1,"BorshIoError"]}"#),
+            (&[8, 0, 0, 0, 1, 44, 0, 0, 0], &slot, r#"{"InstructionError":[1,"BorshIoError"]}"#),
+            (&[8, 0, 0, 0, 1, 44, 0, 0, 0], &[], r#"{"InstructionError":[1,"BorshIoError"]}"#),
+            (&[30, 0, 0, 0, 3], &[], r#"{"DuplicateInstruction":3}"#),
+            (&[31, 0, 0, 0, 4], &[], r#"{"InsufficientFundsForRent":{"account_index":4}}"#),
+            (&[35, 0, 0, 0, 1], &[], r#"{"ProgramExecutionTemporarilyRestricted":{"account_index":1}}"#),
+        ] {
+            let read = read(&[raw, rest].concat()).unwrap();
+            assert_eq!(read, (json.to_string(), rest.len()), "{raw:?}");
+        }
+        // An error that we do not know could be of any length, so nothing after it can be read.
+        assert!(read(&[39, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(read(&[8, 0, 0, 0, 0, 54, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn the_row_of_a_full_block_is_small() {
+        let errors = [CUSTOM_1_JSON, r#"{"InstructionError":[3,{"Custom":6001}]}"#, r#""AccountNotFound""#];
+        let endings: Vec<Option<Ending>> = (0..700)
+            .map(|place| (place != 13).then(|| (place % 4 == 0).then(|| errors[place % 3].to_string())))
+            .collect();
+        let row = Row::new([7; 32], &endings);
+        assert_eq!((row.failed.len(), row.errors.len(), &row.unknown[..]), (175, 3, &[13][..]));
+        let raw = bincode::serialize(&row).unwrap();
+        assert!(raw.len() < 1_000, "{} bytes", raw.len());
+        let row: Row = bincode::deserialize(&raw).unwrap();
+        let read: Vec<_> = (0..700).map(|place| row.ending(place)).collect();
+        assert_eq!(read, endings);
+        assert_eq!(row.ending(700), None);
+        assert_eq!(row.ending(u32::from(u16::MAX) + 2), None);
+    }
+
+    #[test]
+    fn results_are_late_for_a_while_and_then_missing() {
+        let (_dir, db) = open();
+        record(&db, SLOT, 1);
+        assert_eq!(db.results_until(SLOT), SLOT);
+        db.update_tx_verified_status(&signature(SLOT, 0), None).unwrap();
+        assert_eq!(db.results_until(SLOT - 3), SLOT - 3);
+        assert_eq!(db.results_until(SLOT + 400), SLOT);
+        assert_eq!(db.results_until(SLOT + 1_501), SLOT + 1_501);
+    }
+}

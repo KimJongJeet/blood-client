@@ -1,10 +1,15 @@
 //! `getSignatureStatuses` and `getSignaturesForAddress`: which transactions are on the chain, and how they
 //! ended.
 //!
-//! That a transaction is in a block is known at once, how it ended only later. Neither answer has a way to
-//! say so: null instead of a status means that the transaction has not landed, and who believes that pays
-//! twice; `err: null` means that all went well. So a call that comes to such a transaction is refused, and
+//! That a transaction is in a block is known at once, how it ended about a minute later. Neither answer has a
+//! way to say so: null instead of a status means that the transaction has not landed, and who believes that
+//! pays twice; `err: null` means that all went well. So a call that comes to such a transaction is refused, and
 //! told which ones they are. With `includeUnverified` it gets them, without `err`.
+//!
+//! A list leaves out the newest blocks, whose results are still on their way. Else there would be none for an
+//! address that is in every block. And it ends above a transaction whose result nobody will tell any more,
+//! because its block is from a time when nobody asked for results. Who then asks for what comes next is refused,
+//! so whoever reads on until a page is empty does not take that for the first transaction of the address.
 
 use super::refusal::{Refusal, ERR_MIN_CONTEXT_SLOT};
 use super::transactions::memos;
@@ -51,8 +56,8 @@ impl Open {
         self.0.push(json!({ "signature": encode_signature(signature), "slot": slot }));
     }
 
-    fn refuse_unless(self, include: bool) -> Result<(), Refusal> {
-        if self.0.is_empty() || include {
+    fn refuse_unless(self, fine: bool) -> Result<(), Refusal> {
+        if self.0.is_empty() || fine {
             return Ok(());
         }
         let message = "The transaction is in a block, but it is not known yet how it ended";
@@ -181,8 +186,8 @@ impl RpcEngine {
             Ok(call) => call,
             Err(refusal) => return refusal.outcome(id),
         };
-        let newest = match self.answer_slot(params, 1).await {
-            Ok(at) => at.slot,
+        let mut at = match self.answer_slot(params, 1).await {
+            Ok(at) => at,
             Err(refusal) => return refusal.outcome(id),
         };
         let finalized = self.chain_slot(CommitmentLevel::Finalized).await;
@@ -193,8 +198,12 @@ impl RpcEngine {
                     return Err(Refusal::params("The transaction of before is not recorded here"));
                 }
             }
+            if !call.include {
+                at.slot = db.results_until(at.slot);
+                at.check()?;
+            }
             let listed = db.signatures_for_address_up_to(
-                newest,
+                at.slot,
                 &call.address,
                 call.limit,
                 call.before.as_ref(),
@@ -203,6 +212,10 @@ impl RpcEngine {
             let mut open = Open::default();
             let mut list = Vec::with_capacity(listed.len());
             for tx in listed {
+                if !tx.exec_verified && !call.include {
+                    open.add(&tx.signature, tx.slot);
+                    break;
+                }
                 let memo = db.get_tx(&tx.signature)?.and_then(|tx| memos(&tx.raw));
                 let mut entry = json!({
                     "signature": encode_signature(&tx.signature),
@@ -216,12 +229,10 @@ impl RpcEngine {
                 }
                 if tx.exec_verified {
                     entry["err"] = err_option_to_json(tx.err);
-                } else {
-                    open.add(&tx.signature, tx.slot);
                 }
                 list.push(entry);
             }
-            open.refuse_unless(call.include)?;
+            open.refuse_unless(!list.is_empty())?;
             Ok(Value::Array(list))
         })
         .await
@@ -429,22 +440,58 @@ mod tests {
         put(&db, SLOT, SLOT - 1, &[known.clone()]);
         put(&db, SLOT + 1, SLOT, &[open.clone()]);
         let which = json!([{ "signature": encode_signature(&open.signature), "slot": SLOT + 1 }]);
-        let address = encode_pubkey(&PAYER);
-        let before = json!({ "before": encode_signature(&open.signature) });
-        for (method, params) in [
-            ("getSignatureStatuses", json!([names(&[&known, &open])])),
-            ("getSignaturesForAddress", json!([address])),
-        ] {
-            let refused = call(&engine, method, params).await;
-            assert_eq!(refused["error"]["code"], -32016, "{method}");
-            assert_eq!(refused["error"]["data"]["unverifiedSignatures"], which, "{method}");
-        }
-        let older = call(&engine, "getSignaturesForAddress", json!([address, before])).await;
+        let both = || json!([names(&[&known, &open])]);
+        let refused = call(&engine, "getSignatureStatuses", both()).await;
+        assert_eq!(refused["error"]["code"], -32016);
+        assert_eq!(refused["error"]["data"]["unverifiedSignatures"], which);
+        let alone = call(&engine, "getSignatureStatuses", json!([names(&[&known])])).await;
+        assert_eq!(alone["result"]["value"][0]["err"], Value::Null);
+        let with = json!([both()[0], { "includeUnverified": true }]);
+        let statuses = call(&engine, "getSignatureStatuses", with).await;
+        assert_eq!(statuses["result"]["value"][1].get("err"), None);
+        assert_eq!(statuses["result"]["value"][1]["execVerified"], false);
+    }
+
+    #[tokio::test]
+    async fn a_list_ends_before_the_blocks_whose_results_are_on_their_way() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let (known, open) = (tx(SLOT, 0, Some(Ok(())), None), tx(SLOT + 1, 0, None, None));
+        put(&db, SLOT, SLOT - 1, &[known.clone()]);
+        put(&db, SLOT + 1, SLOT, &[open.clone()]);
+        let list = |config: Value| {
+            call(&engine, "getSignaturesForAddress", json!([encode_pubkey(&PAYER), config]))
+        };
+        assert_eq!(listed(&list(json!({})).await), names(&[&known]));
+        // Who needs the newer slot is told that the list does not reach it.
+        let refused = list(json!({ "minContextSlot": SLOT + 1 })).await;
+        assert_eq!(refused["error"]["code"], -32016);
+        assert_eq!(refused["error"]["data"]["contextSlot"], SLOT);
+
+        let all = list(json!({ "includeUnverified": true })).await;
+        assert_eq!(listed(&all), names(&[&open, &known]));
+        assert_eq!(all["result"][0].get("err"), None);
+        assert_eq!(all["result"][0]["execVerified"], false);
+        assert_eq!(all["result"][1]["execVerified"], true);
+
+        // After five minutes nobody will tell how it ended.
+        put(&db, SLOT + 1_502, SLOT + 1, &[]);
+        let refuses = |refused: Value| {
+            assert_eq!(refused["error"]["code"], -32016);
+            assert_eq!(
+                refused["error"]["data"]["unverifiedSignatures"],
+                json!([{ "signature": encode_signature(&open.signature), "slot": SLOT + 1 }])
+            );
+        };
+        refuses(list(json!({})).await);
+        let older = list(json!({ "before": encode_signature(&open.signature) })).await;
         assert_eq!(listed(&older), names(&[&known]));
-        let with = json!([address, { "includeUnverified": true }]);
-        let list = call(&engine, "getSignaturesForAddress", with).await;
-        assert_eq!(list["result"][0].get("err"), None);
-        assert_eq!(list["result"][0]["execVerified"], false);
-        assert_eq!(list["result"][1]["execVerified"], true);
+
+        // The list goes down to it, and does not say that nothing comes after that.
+        let new = tx(SLOT + 1_503, 0, Some(Ok(())), None);
+        put(&db, SLOT + 1_503, SLOT + 1_502, &[new.clone()]);
+        assert_eq!(listed(&list(json!({})).await), names(&[&new]));
+        refuses(list(json!({ "before": encode_signature(&new.signature) })).await);
+        let all = list(json!({ "includeUnverified": true })).await;
+        assert_eq!(listed(&all), names(&[&new, &open, &known]));
     }
 }

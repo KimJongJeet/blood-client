@@ -247,3 +247,31 @@ fn an_account_in_doubt_is_no_news() {
     bench.new_layer(101, 103, &[(A, sol(12)), (B, sol(3))]);
     assert_eq!(bench.heard(), [(a, 103, 12)]);
 }
+
+#[test]
+fn who_waits_for_a_signature_hears_its_result_once() {
+    let mut bench = bench(&[]);
+    let (first, other) = ([1; 64], [2; 64]);
+    let sub = bench.hub.subscribe_signature(bench.client, first).unwrap();
+    bench.hub.subscribe_signature(bench.client, other).unwrap();
+    let mut awaited = bench.hub.awaited_signatures();
+    awaited.sort();
+    assert_eq!(awaited, [first, other]);
+
+    let err = r#"{"InstructionError":[0,{"Custom":1}]}"#;
+    bench.hub.publish_signature_result(&first, 77, Some(err));
+    let heard: Value = serde_json::from_str(&bench.inbox.try_recv().unwrap()).unwrap();
+    assert_eq!(heard["method"], "signatureNotification");
+    assert_eq!(heard["params"]["subscription"], sub);
+    let failed = json!({ "err": { "InstructionError": [0, { "Custom": 1 }] } });
+    assert_eq!(
+        heard["params"]["result"],
+        json!({ "context": { "slot": 77 }, "value": failed })
+    );
+
+    // The subscription is over, and the other one goes on.
+    bench.hub.publish_signature_result(&first, 77, Some(err));
+    assert!(bench.inbox.try_recv().is_err());
+    assert_eq!(bench.hub.awaited_signatures(), [other]);
+    assert_eq!(bench.hub.stats().subscriptions, 1);
+}

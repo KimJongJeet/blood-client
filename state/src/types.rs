@@ -583,7 +583,6 @@ pub fn decode_addr_sig_entry_with_legacy_flag(
 
 /// Decodes a bincode-serialized [`AddrSigEntry`] from `CF_ADDR_SIGS`, supporting both current V2
 /// rows (with trailing `exec_verified: bool`) and legacy V1 rows (decoding with `exec_verified = false`).
-#[allow(dead_code)]
 pub fn decode_addr_sig_entry(raw: &[u8]) -> Result<AddrSigEntry, bincode::Error> {
     decode_addr_sig_entry_with_legacy_flag(raw).map(|(entry, _)| entry)
 }

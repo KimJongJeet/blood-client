@@ -3,7 +3,7 @@ use crate::exact::{
     Layer, Step, Touches, Unfinished, View, TOUCH_KEY_LEN,
 };
 use crate::types::{
-    decode_addr_sig_entry_with_legacy_flag, decode_base58_32, decode_stored_tx,
+    decode_addr_sig_entry, decode_base58_32, decode_stored_tx,
     parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress, StateStats,
     StoredAccount, StoredBlock, StoredTx, ALT_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID,
     SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022,
@@ -31,6 +31,11 @@ pub(crate) mod fastload;
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, SlotState};
+#[path = "results.rs"]
+mod results;
+pub use results::Heard;
+#[cfg(test)]
+pub(crate) use results::tests as result_tests;
 
 pub const STAKE_PROGRAM_ID: [u8; 32] =
     decode_base58_32("Stake11111111111111111111111111111111111111");
@@ -1706,6 +1711,8 @@ pub struct StateDb {
     proof_write_lock: Mutex<()>,
     /// Block heights along the recorded blocks, see `height.rs`.
     chain: height::Chain,
+    /// How the recorded transactions ended, see `results.rs`.
+    told: results::Told,
     hot_accounts: HotAccountCache,
     alt_cache: AltTableCache,
     pending_alt_reindex: RwLock<PendingAltReindex>,
@@ -1845,6 +1852,7 @@ impl StateDb {
         };
 
         let chain = height::Chain::load(&db)?;
+        let told = results::Told::load(&db)?;
         let exact = ExactState::new(load_view(&db)?);
 
         let hot_cache_mb = env_usize_opt("STATE_HOT_CACHE_MB").unwrap_or(HOT_ACCOUNT_DEFAULT_MB);
@@ -1866,6 +1874,7 @@ impl StateDb {
             block_write_lock: Mutex::new(()),
             proof_write_lock: Mutex::new(()),
             chain,
+            told,
             hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
             alt_cache: AltTableCache::new(),
             pending_alt_reindex: RwLock::new(PendingAltReindex::default()),
@@ -3687,6 +3696,7 @@ impl StateDb {
         batch.put_cf(&cf_meta, META_TXS_COUNT, new_txs.to_le_bytes());
         batch.put_cf(&cf_meta, META_SIGS_COUNT, new_sigs.to_le_bytes());
         self.add_to_chain(&mut batch, block)?;
+        self.add_known_results(&mut batch, block, txs)?;
         if let Some(touches) = touches {
             batch.put_cf(
                 &self.cf(CF_DIRTY_SLOTS)?,
@@ -3721,86 +3731,17 @@ impl StateDb {
         }
     }
 
-    /// Reads a stored transaction by 64-byte signature, cleanly decoding legacy `CF_TXS` rows
-    /// lacking `exec_verified` as `exec_verified = false`.
+    /// Reads a stored transaction by 64-byte signature, with its result if that is known.
     pub fn get_tx(&self, sig: &[u8; 64]) -> Result<Option<StoredTx>> {
         let cf = self.cf(CF_TXS)?;
         match self.db.get_cf(&cf, sig)? {
             Some(raw) => {
-                let tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
+                let mut tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
+                (tx.exec_verified, tx.err) = self.results().of(tx.slot, tx.tx_index)?;
                 Ok(Some(tx))
             }
             None => Ok(None),
         }
-    }
-
-    /// Persists a verified SVM/confirmed execution verdict (`err` + `exec_verified = true`) back
-    /// to `CF_TXS` and updates matching `CF_ADDR_SIGS` index rows atomically.
-    pub fn update_tx_verified_status(&self, sig: &[u8; 64], err: Option<String>) -> Result<()> {
-        let cf_txs = self.cf(CF_TXS)?;
-        let cf_addr_sigs = self.cf(CF_ADDR_SIGS)?;
-
-        let _guard = self
-            .block_write_lock
-            .lock()
-            .map_err(|_| anyhow!("state db block write lock poisoned"))?;
-
-        let Some(raw) = self.db.get_cf(&cf_txs, sig)? else {
-            return Ok(());
-        };
-        let mut tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
-        tx.err = err;
-        tx.exec_verified = true;
-
-        let encoded_tx = bincode::serialize(&tx).context("failed to encode StoredTx")?;
-        let sig_entry = AddrSigEntry {
-            signature: tx.signature,
-            slot: tx.slot,
-            tx_index: tx.tx_index,
-            block_time: tx.block_time,
-            err: tx.err.clone(),
-            exec_verified: true,
-        };
-        let encoded_addr_sig =
-            bincode::serialize(&sig_entry).context("failed to encode AddrSigEntry")?;
-        let indexed_addrs = self.collect_all_indexed_keys_for_stored_tx(&tx);
-
-        let mut batch = WriteBatch::default();
-        batch.put_cf(&cf_txs, sig, &encoded_tx);
-        for addr in indexed_addrs {
-            batch.put_cf(
-                &cf_addr_sigs,
-                addr_sig_key(&addr, tx.slot, tx.tx_index),
-                &encoded_addr_sig,
-            );
-        }
-        self.db.write(batch)?;
-        Ok(())
-    }
-
-    /// Batch-reads transaction statuses (`(slot, err)`) using RocksDB `multi_get_cf`.
-    pub fn get_txs_status_batch(
-        &self,
-        sigs: &[[u8; 64]],
-    ) -> Result<Vec<Option<(u64, Option<String>)>>> {
-        if sigs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let cf = self.cf(CF_TXS)?;
-        let results = self
-            .db
-            .multi_get_cf(sigs.iter().map(|s| (&cf, s.as_slice())));
-        let mut out = Vec::with_capacity(sigs.len());
-        for res in results {
-            match res? {
-                Some(raw) => {
-                    let tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
-                    out.push(Some((tx.slot, tx.err)));
-                }
-                None => out.push(None),
-            }
-        }
-        Ok(out)
     }
 
     /// Batch-reads transaction statuses including the `exec_verified` flag (`(slot, err, exec_verified)`).
@@ -3816,11 +3757,13 @@ impl StateDb {
             .db
             .multi_get_cf(sigs.iter().map(|s| (&cf, s.as_slice())));
         let mut out = Vec::with_capacity(sigs.len());
+        let mut endings = self.results();
         for res in results {
             match res? {
                 Some(raw) => {
                     let tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
-                    out.push(Some((tx.slot, tx.err, tx.exec_verified)));
+                    let (verified, err) = endings.of(tx.slot, tx.tx_index)?;
+                    out.push(Some((tx.slot, err, verified)));
                 }
                 None => out.push(None),
             }
@@ -3884,7 +3827,7 @@ impl StateDb {
         );
 
         let mut out = Vec::with_capacity(limit.min(128));
-        let mut legacy_indices: Vec<usize> = Vec::new();
+        let mut results = self.results();
         // The slot that was looked at last, and whether its block is still part of the chain.
         let mut looked_at = (u64::MAX, false);
 
@@ -3893,8 +3836,7 @@ impl StateDb {
             if k.len() != 44 || &k[0..32] != addr {
                 break;
             }
-            let (entry, is_legacy) = decode_addr_sig_entry_with_legacy_flag(&v)
-                .context("failed to decode AddrSigEntry")?;
+            let mut entry = decode_addr_sig_entry(&v).context("failed to decode AddrSigEntry")?;
 
             if before.is_some_and(|before| entry.signature == *before) {
                 continue;
@@ -3917,33 +3859,10 @@ impl StateDb {
                 }
             }
 
-            if is_legacy {
-                legacy_indices.push(out.len());
-            }
+            (entry.exec_verified, entry.err) = results.of(entry.slot, entry.tx_index)?;
             out.push(entry);
             if out.len() >= limit {
                 break;
-            }
-        }
-
-        // Cross-check legacy V1 `CF_ADDR_SIGS` rows (written without trailing `exec_verified`)
-        // against `CF_TXS` in a single batch so already-verified transactions report `exec_verified = true`.
-        if !legacy_indices.is_empty() {
-            let cf_txs = self.cf(CF_TXS)?;
-            let fetched = self.db.multi_get_cf(
-                legacy_indices
-                    .iter()
-                    .map(|&i| (&cf_txs, out[i].signature.as_slice())),
-            );
-            for (idx, res) in legacy_indices.into_iter().zip(fetched.into_iter()) {
-                if let Some(raw_tx) = res? {
-                    if let Ok(tx) = decode_stored_tx(&raw_tx) {
-                        out[idx].exec_verified = tx.exec_verified;
-                        if tx.exec_verified {
-                            out[idx].err = tx.err;
-                        }
-                    }
-                }
             }
         }
 
@@ -7069,7 +6988,7 @@ mod tests {
                     writable: vec![addr, other],
                     programs: vec![SYSTEM_PROGRAM_ID],
                     raw: vec![tag],
-                    exec_verified: false,
+                    exec_verified: true,
                 })
                 .collect();
 
@@ -7092,10 +7011,10 @@ mod tests {
         assert!(db.get_tx(&mk_sig(2)).unwrap().unwrap().err.is_some());
 
         let statuses = db
-            .get_txs_status_batch(&[mk_sig(1), mk_sig(2), mk_sig(99)])
+            .get_txs_status_batch_verified(&[mk_sig(1), mk_sig(2), mk_sig(99)])
             .unwrap();
-        assert_eq!(statuses[0], Some((10, None)));
-        assert_eq!(statuses[1], Some((10, Some("InsufficientFunds".to_string()))));
+        assert_eq!(statuses[0], Some((10, None, true)));
+        assert_eq!(statuses[1], Some((10, Some("InsufficientFunds".to_string()), true)));
         assert_eq!(statuses[2], None);
 
         // Full newest-first order: (slot 11, idx 1) -> (slot 10, idx 2) -> (slot 10, idx 0)

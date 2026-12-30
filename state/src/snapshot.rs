@@ -11,6 +11,7 @@
 
 pub mod bank;
 mod fetch;
+pub mod results;
 #[cfg(test)]
 mod test_peer;
 

@@ -2637,6 +2637,42 @@ impl SubscriptionHub {
         }
     }
 
+    /// The signatures that subscribers wait for.
+    pub fn awaited_signatures(&self) -> Vec<[u8; 64]> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.signature_subs.keys().copied().collect()
+    }
+
+    /// Tells everybody who waits for `signature` how its transaction ended. That ends their subscriptions.
+    pub fn publish_signature_result(&self, signature: &[u8; 64], slot: u64, err: Option<&str>) {
+        let result = json!({
+            "context": { "slot": slot },
+            "value": { "err": err_to_json(err) },
+        })
+        .to_string();
+        let mut deliveries = Vec::new();
+        {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let inner = &mut *guard;
+            for sub in inner.signature_subs.remove(signature).unwrap_or_default() {
+                let Some(client) = inner.clients.get_mut(&sub.client_id) else {
+                    continue;
+                };
+                if client.subs.remove(&sub.sub_id).is_none() {
+                    continue;
+                }
+                inner.total_subscriptions = inner.total_subscriptions.saturating_sub(1);
+                if sub.commitment == Commitment::Processed {
+                    self.processed_subs.fetch_sub(1, Ordering::Relaxed);
+                }
+                let message = build_notification("signatureNotification", &result, sub.sub_id);
+                deliveries.push((client.sender.clone(), message));
+            }
+        }
+        let sent = deliveries.into_iter().filter_map(|(to, message)| to.try_send(message).ok());
+        self.notifications_sent.fetch_add(sent.count() as u64, Ordering::Relaxed);
+    }
+
     /// Returns a point-in-time snapshot of hub client, subscription, and notification metrics.
     pub fn stats(&self) -> WsStats {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());

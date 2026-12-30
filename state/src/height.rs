@@ -212,14 +212,14 @@ struct BlockHead<'a> {
     signatures: u64,
 }
 
-fn key(prefix: &[u8; 4], slot: u64) -> [u8; 12] {
+pub(super) fn key(prefix: &[u8; 4], slot: u64) -> [u8; 12] {
     let mut out = [0u8; 12];
     out[..4].copy_from_slice(prefix);
     out[4..].copy_from_slice(&slot.to_be_bytes());
     out
 }
 
-fn slot_of(prefix: &[u8; 4], key: &[u8]) -> Option<u64> {
+pub(super) fn slot_of(prefix: &[u8; 4], key: &[u8]) -> Option<u64> {
     let slot = key.strip_prefix(prefix)?;
     Some(u64::from_be_bytes(slot.try_into().ok()?))
 }
