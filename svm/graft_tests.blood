@@ -1,0 +1,222 @@
+namespace svm
+
+// What comes out of a graft has to be the market of an engine that has never been away.
+//
+// There is one story of nine thousand seconds: six coins, two dozen wallets, trades, and coins that are sent to somebody. One engine hears all of it. A
+// second one is away for a while, and a third one begins where the second one left and ends some time after it was back. The market of the second one and
+// that of the third one together have to be that of the first one.
+
+/// The second in which one engine goes away, in which it is back, with which the other one ends, and with which the story does.
+priv const TALE_FROM: u64 = 2_000
+priv const TALE_BACK: u64 = 5_000
+priv const TALE_END: u64 = 6_030
+priv const TALE_LAST: u64 = 9_500
+priv const TALE_ZERO: u64 = 1_800_000_000
+priv const TALE_FANS: u64 = 24
+/// When each of the coins is made. One is made while the engine is away, and so is the next one, which nobody trades any more when it is back.
+priv const TALE_BORN: [u64; 6] = [1, 1, 2_500, 3_000, 7_000, 1]
+/// When each of them is traded for the last time.
+priv const TALE_OVER: [u64; 6] = [9_500, 4_000, 9_500, 4_500, 9_500, 9_500]
+
+/// One thing that happens. `coins`: how many change hands, none if the coin is made. `other`: who gets them, if they are not traded. `had`: what the first
+/// one has before, `inside` and `coins_inside`: what is in the curve afterwards.
+@derive(Copy)
+priv struct TaleStep { at: u64, coin: u64, fan: u64, other: u64, buy: bool, money: u64, coins: u64, inside: u64, coins_inside: u64, had: u64, others_had: u64 }
+
+priv fn tale_coin(n: u64) -> Key { synth_key(n, 0xc0) }
+priv fn tale_fan(n: u64) -> Key { synth_key(n, 0xfa) }
+priv fn tale_purse(who: Key) -> Key { Key { bytes: std.crypto.sha256(who.bytes) } }
+
+/// How far away the one sits who gets coins in second `at`. Some send to each other before the second engine is away and later on, some before and while it
+/// is, some while it is and later on, but nobody all three: then no list tells when it was how much.
+priv fn tale_reach(at: u64, r: u64) -> u64 {
+    if at < TALE_FROM { return 1 + r % 8 }
+    if at < TALE_BACK { return 5 + r % 8 }
+    if at < TALE_END { return 17 + r % 4 }
+    if r % 3 == 0 { 1 + r % 4 } else { 9 + r % 8 }
+}
+
+/// The whole story. All sums are such that they can be added in any order.
+priv fn tale() -> Vec<TaleStep> {
+    let out: Vec<TaleStep> = []
+    let dice: u64 = 88_172_645_463_325_252
+    let curves: Vec<(u64, u64)> = Vec.filled(TALE_BORN.len(), (1_073_000_000_000_000, 30_000_000_000))
+    let purses: Vec<u64> = Vec.filled(TALE_BORN.len() * TALE_FANS, 0)
+    for at in 1..TALE_LAST {
+        for coin in 0..TALE_BORN.len() {
+            if at == TALE_BORN[coin] {
+                out.push(TaleStep { at, coin, fan: 0, other: NO_PLACE, buy: true, money: 0, coins: 0, inside: 30_000_000_000, coins_inside: 1_073_000_000_000_000, had: 0, others_had: 0 })
+            }
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            let r = dice >> 24
+            // One of them rests for more than an hour.
+            if r % 7 != 0 || at <= TALE_BORN[coin] || at >= TALE_OVER[coin] || coin == 5 && at > 1_500 && at < 8_000 { continue }
+            let fan = r / 7 % TALE_FANS
+            let other = (fan + tale_reach(at, r / 1_000)) % TALE_FANS
+            let (money, coins, has) = ((1 + r / 11 % 8) * 250_000_000, (1 + r / 13 % 512) * 1_024_000_000, purses[coin * TALE_FANS + fan])
+            let step = TaleStep { at, coin, fan, other: NO_PLACE, buy: r / 17 % 5 < 3, money, coins, inside: curves[coin].1, coins_inside: curves[coin].0, had: has, others_had: purses[coin * TALE_FANS + other] }
+            if r / 19 % 9 == 0 && has >= coins && fan != other {
+                step.other = other
+                purses[coin * TALE_FANS + fan] -= coins
+                purses[coin * TALE_FANS + other] += coins
+            } else {
+                // Nobody sells what he has not, and now and then somebody sells all of it.
+                if !step.buy { step.coins = if r / 23 % 4 == 0 { has } else { less(coins, has) } }
+                if step.coins == 0 || !step.buy && step.inside < 30_000_000_000 + money || step.buy && step.coins_inside < 300_000_000_000_000 { continue }
+                if step.buy { step.inside += money; step.coins_inside -= coins } else { step.inside -= money; step.coins_inside += step.coins }
+                purses[coin * TALE_FANS + fan] = if step.buy { has + coins } else { has - step.coins }
+                curves[coin] = (step.coins_inside, step.inside)
+            }
+            out.push(step)
+        }
+    }
+    out
+}
+
+/// The accounts of a coin as the chain has them after this step.
+priv fn tale_stands(mut l: Live, s: TaleStep) {
+    let mint = tale_coin(s.coin)
+    put_curve(mut l.bank.store, mint, s.coins_inside, s.inside, false)
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    let is = l.bank.store.account(mint) ?? Account { owner: TOKEN, lamports: 0, data: [], executable: false }
+    l.bank.store.put(mint, Account { owner: TOKEN_2022, lamports: is.lamports, data: is.data.clone(), executable: false })
+}
+
+priv fn tale_slot(at: u64) -> u64 { 1_000 + at * 4 }
+priv fn tale_clock(mut l: Live, at: u64) { l.market.now = TALE_ZERO + at; l.market.slot = tale_slot(at) }
+
+/// The engine hears what happens from second `from` until second `to`.
+priv fn tale_hear(mut l: Live, tale: [TaleStep], from: u64, to: u64) {
+    for i in 0..tale.len() {
+        let s = tale[i]
+        if s.at < from || s.at >= to { continue }
+        tale_clock(mut l, s.at)
+        let (mint, fan) = (tale_coin(s.coin), tale_fan(s.fan))
+        if s.coins == 0 {
+            l.market.births(l.bank.store, [birth_named(mint, tale_fan(s.coin % 2), "Drop ${s.coin}", "DROP${s.coin}", "https://example.com/${s.coin}.json", false)])
+            tale_stands(mut l, s)
+            l.market.hold([Holding { account: tale_purse(curve_of(mint)), mint, owner: curve_of(mint), before: 0, after: s.coins_inside }])
+            continue
+        }
+        if s.other != NO_PLACE {
+            let other = tale_fan(s.other)
+            l.market.hold([Holding { account: tale_purse(fan), mint, owner: fan, before: s.had, after: s.had - s.coins }, Holding { account: tale_purse(other), mint, owner: other, before: s.others_had, after: s.others_had + s.coins }])
+            continue
+        }
+        tale_stands(mut l, s)
+        let seal: [u8; 64] = [0; 64]
+        let (hash, curve) = (std.crypto.sha256([(i & 0xff).to_u8(), (i >> 8 & 0xff).to_u8(), (i >> 16 & 0xff).to_u8()]), curve_of(mint))
+        for k in 0..64 { seal[k] = hash[k % 32] }
+        l.market.hold([
+            Holding { account: tale_purse(fan), mint, owner: fan, before: s.had, after: if s.buy { s.had + s.coins } else { s.had - s.coins } },
+            Holding { account: tale_purse(curve), mint, owner: curve, before: if s.buy { s.coins_inside + s.coins } else { s.coins_inside - s.coins }, after: s.coins_inside },
+        ])
+        l.market.hear(l.bank.store, [deal_told(mint, fan, s.buy, s.money, s.coins, s.inside, s.coins_inside, 0, SYSTEM, (0, 0))], seal)
+    }
+}
+
+/// The engine is there again at second `at`, and reads how all coins stand by then. It meets those that it does not know if somebody still trades them.
+priv fn tale_back(mut l: Live, tale: [TaleStep], at: u64) {
+    tale_clock(mut l, at)
+    for coin in 0..TALE_BORN.len() {
+        let last: Option<TaleStep> = .None
+        for s in tale { if s.at < at && s.coin == coin && s.other == NO_PLACE { last = .Some(s) } }
+        let .Some(s) = last else { continue }
+        tale_stands(mut l, s)
+        if l.market.find(tale_coin(coin)) is .None && at < TALE_OVER[coin] { let _ = l.adopt(tale_coin(coin), [], l.market.slot) }
+        if l.market.find(tale_coin(coin)) is .Some(place) { let _ = l.market.confirm(l.bank.store, place) }
+    }
+}
+
+/// An engine that begins with this market file.
+priv fn tale_engine(file: [u8]) -> Live {
+    let l = calm_live()
+    l.market = Market.restore_with(file, std.crypto.SipKey.from_bytes([3; 16]), Scale.bare_metal()) ?? Market.new(std.crypto.SipKey.from_bytes([3; 16]))
+    l
+}
+
+/// The three engines: the one that hears everything, the one that is away from `TALE_FROM` until `back`, and the one that ends with `TALE_END`.
+priv struct TaleTold { all: Live, live: Live, donor: Live }
+
+priv fn tale_told(tale: [TaleStep], back: u64) -> TaleTold {
+    let all = calm_live()
+    tale_hear(mut all, tale, 0, TALE_FROM)
+    tale_clock(mut all, TALE_FROM - 1)
+    let base = all.market.snapshot()
+    let (live, donor) = (tale_engine(base), tale_engine(base))
+    tale_back(mut donor, tale, TALE_FROM)
+    tale_hear(mut donor, tale, TALE_FROM, TALE_END)
+    tale_clock(mut donor, TALE_END - 1)
+    tale_back(mut live, tale, back)
+    tale_hear(mut live, tale, back, TALE_LAST)
+    tale_clock(mut live, TALE_LAST)
+    tale_hear(mut all, tale, TALE_FROM, TALE_LAST)
+    tale_clock(mut all, TALE_LAST)
+    TaleTold { all: move all, live: move live, donor: move donor }
+}
+
+/// The market as another engine reads it from its file.
+priv fn tale_again(m: Market) -> Market { Market.restore_with(m.snapshot(), std.crypto.SipKey.from_bytes([3; 16]), Scale.bare_metal()) ?? Market.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+/// The first bar that is another one, but for its holders. Nothing if there is none.
+priv fn bars_differ(a: [CoinBar], b: [CoinBar]) -> str {
+    for i in 0..less(a.len(), b.len()) { if !a[i].same_but_holders(b[i]) { return "at ${a[i].at.to_u64() - TALE_ZERO}: ${a[i].buys} buys and not ${b[i].buys}, ${a[i].sells} sells and not ${b[i].sells}, open ${a[i].open} ${b[i].open}, close ${a[i].close} ${b[i].close}, next to ${b[i].at.to_u64() - TALE_ZERO}" } }
+    if a.len() != b.len() { "${a.len()} of them and not ${b.len()}" } else { "" }
+}
+
+/// What is another one in `a` than in `b` of this coin, but for the holders of old candles. Nothing if it is the same.
+priv fn tale_differs(a: Market, b: Market, mint: Key) -> str {
+    let (.Some(i), .Some(k)) = (a.find(mint), b.find(mint)) else { return "one of them does not have it" }
+    let x: view Coin = a.coins[i]
+    let y: view Coin = b.coins[k]
+    if x.name != y.name || x.symbol != y.symbol || x.uri != y.uri { return "name" }
+    if x.maker != y.maker || x.made != y.made || x.slot != y.slot { return "made" }
+    if bars_differ(x.seconds, y.seconds) != "" { return "seconds ${bars_differ(x.seconds, y.seconds)}" }
+    if bars_differ(x.minutes, y.minutes) != "" { return "minutes ${bars_differ(x.minutes, y.minutes)}" }
+    if bars_differ(x.hours, y.hours) != "" { return "hours ${bars_differ(x.hours, y.hours)}" }
+    if x.price.to_bits() != y.price.to_bits() || x.inside.to_bits() != y.inside.to_bits() { return "price" }
+    if x.traded != y.traded || x.trades.len() != y.trades.len() { return "traded ${x.traded} and not ${y.traded}" }
+    for j in 0..x.trades.len() {
+        let (s, t) = (x.trades[j], y.trades[j])
+        if s.at != t.at || s.buy != t.buy || s.money != t.money || s.coins != t.coins || s.price != t.price || s.seal[0..8] != t.seal[0..8] { return "trade $j" }
+        if x.wallets[s.who.to_u64()].key != y.wallets[t.who.to_u64()].key { return "who has made trade $j" }
+    }
+    if x.wallets.len() != y.wallets.len() { return "${x.wallets.len()} wallets and not ${y.wallets.len()}" }
+    for t in y.wallets {
+        let .Some(at) = x.who.get_cloned(t.key) else { return "a wallet is missing" }
+        let s = x.wallets[at.to_u64()]
+        if s.amount != t.amount {
+            let n = 99u64
+            for f in 0u64..24 { if tale_fan(f) == t.key { n = f } }
+            let text = "${x.symbol} ${s.amount / 1_024_000_000} ${t.amount / 1_024_000_000}"
+            for q in x.transfers { if x.wallets[q.from.to_u64()].key == t.key || x.wallets[q.to.to_u64()].key == t.key { if q.slot > 9_000 { text = "$text ${q.from}>${q.to} ${q.amount / 1_024_000_000} ${q.slot}" } } }
+            text = "$text AND "
+            for q in y.transfers { if y.wallets[q.from.to_u64()].key == t.key || y.wallets[q.to.to_u64()].key == t.key { if q.slot > 9_000 { text = "$text ${q.from}>${q.to} ${q.amount / 1_024_000_000} ${q.slot}" } } }
+            return text
+        }
+        if s.buys != t.buys || s.sells != t.sells || s.bought != t.bought || s.sold != t.sold || s.coins_bought != t.coins_bought || s.coins_sold != t.coins_sold { return "the books of a wallet" }
+        if s.first != t.first || s.last != t.last || s.early != t.early || s.first_slot != t.first_slot || s.received != t.received { return "since when a wallet is there" }
+    }
+    if x.holders != y.holders || x.whole != y.whole { return "${x.holders} holders and not ${y.holders}" }
+    if x.transfers.len() != y.transfers.len() { return "${x.transfers.len()} transfers and not ${y.transfers.len()}" }
+    if x.holes.len() != y.holes.len() { return "${x.holes.len()} holes and not ${y.holes.len()}" }
+    ""
+}
+
+test "a market that has been away has everything again with the help of one that was there" {
+    let story = tale()
+    let t = tale_told(story, TALE_BACK)
+    // It does lack what it should lack, or this would prove nothing.
+    for n in [0u64, 1, 2, 3] { assert tale_differs(t.live.market, t.all.market, tale_coin(n)) != "" }
+    let live = tale_again(t.live.market)
+    let done = live.graft(tale_again(t.donor.market), TALE_ZERO + TALE_FROM - 1)?
+    assert done.joined == 3 && done.fresh == 1 && done.left == 0
+    for market in [tale_again(live), move live] {
+        assert market.coins.len() == 6
+        for n in 0u64..6 {
+            assert "$n ${tale_differs(market, t.all.market, tale_coin(n))}" == "$n "
+        }
+        assert market.trades == t.all.market.trades && market.made == t.all.market.made
+        for n in [0u64, 1] { assert market.makers.get_cloned(tale_fan(n)) == t.all.market.makers.get_cloned(tale_fan(n)) }
+    }
+}
