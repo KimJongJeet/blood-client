@@ -136,7 +136,9 @@ The node finds these by itself, in the blocks:
 
 It follows 2,000 coins. A "buy" is one that was sent: the node does not run transactions, so it cannot say whether it went through.
 
-The engine ([`svm/`](../svm)) does run them. It takes the accounts of a pool from the state server, which has them from the validators' snapshots, and runs every transaction of every block from there. Prices, volume, candles, trades, holders and pools come from the swaps among them at pump.fun, PumpSwap, Raydium and Meteora, and from nowhere else. After a stop or a missing block it does not know what a pool holds until its accounts have come again. Then it says when the last price was true and gives none for now, and in the chart that time stays a hole.
+The engine ([`svm/`](../svm)) does run them. It takes the accounts of a pool from the state server, which has them from the validators' snapshots, and runs every transaction of every block from there. Prices, volume, candles, trades and pools come from the swaps among them at pump.fun, PumpSwap, Raydium and Meteora, and from nowhere else. After a stop or a missing block it does not know what a pool holds until its accounts have come again. Then it says when the last price was true and gives none for now, and in the chart that time stays a hole.
+
+The holders come from the state server. It counts the token accounts of a coin by owner and tells apart what lies in pools, in locks and at dead addresses, for those are no holders. What each of them paid and made comes from the engine, as far back as it has followed the coin.
 
 The engine also finds the new coins of two more launchpads, Meteora DBC and Raydium LaunchLab, and tells them in the same form as the node does those of pump.fun (`/market/pads`). `/api/coins` lays the two lists together.
 
@@ -150,7 +152,7 @@ The list has a tab with the coins you gave a star. They stay in your browser. It
 
 - **A bundle** is a proof: they bought in one transaction, or in one bundle.
 - **Linked** are wallets of which one sent the other coins, whose money ends up in one place after they have sold, or that got their first SOL from the same purse.
-- **Nothing** follows from a purse that has started more than a hundred wallets, such as an exchange, a bridge or a bot, nor from buying in the same slot.
+- **Nothing** follows from a purse that has started more than a hundred wallets, such as an exchange, a bridge or a bot, nor from buying in the same slot. The till of a market that the engine does not know ties nobody either: it is an address without a key. And whoever changed coins with three or more of them ties nobody as long as it is not known who that is.
 
 Every line on the map says why it is there and links the transaction, so that you can look for yourself. The map can be played back from the launch to now. Of a coin that is older than the engine's books the first trades are missing. Then the sums say that they are the least it can be, and the page does not claim that nobody bundled the launch.
 

@@ -126,6 +126,7 @@ export async function BloodRpcApi() {
             ["An account that was just written", "at `context.slot`, up to a minute back"],
             ["Holders, accounts of a wallet or of a program", "at `context.slot`, up to a minute back"],
             ["How a transaction ended", "about a minute after its block, when two validators have told the same"],
+            ["Its balances, calls and logs", "a minute or two after its block, if what our engine saw fits the chain. So far that is about half of them"],
             ["What we do not know exactly", "never guessed: the error `-32016`"],
           ])}
         />
@@ -172,7 +173,7 @@ export async function BloodRpcApi() {
           widths="minmax(0,0.8fr) minmax(0,1.2fr)"
           dense
           rows={rows([
-            ["`getTransaction`, `getBlock`", "`meta` is `null` until the result is known. Then it has the error and the fee. Balances and logs are empty."],
+            ["`getTransaction`, `getBlock`", "`meta` is `null` until the result is known. Then it has the error and the fee, and soon after the balances, calls and logs of our engine, if they fit the chain. Otherwise these stay empty."],
             ["`getSignatureStatuses`", "`null` until the result is known, `-32016` if nobody can tell it any more. `includeUnverified: true` shows it all the same."],
             ["`getSignaturesForAddress`", "One with an unknown result is not in the list. It stands in `blood.unverifiedSignatures`."],
             ["`getBlockHeight`, `getEpochInfo`, `isBlockhashValid`", "Speak for the last block with known results, so that nobody signs twice."],
