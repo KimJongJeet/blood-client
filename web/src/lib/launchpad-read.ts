@@ -1,3 +1,4 @@
+import { short } from "./format.ts";
 import type { Fees } from "./launchpad-form.ts";
 import type { Ours } from "./ours-read.ts";
 import { SOL_MINT } from "./token.ts";
@@ -17,7 +18,7 @@ export type PadCoin = Omit<Launched, "burn"> & {
   cap: number | null;
   /** How its price moved in a day, and the dollars that were traded in it. */
   change: number | null;
-  volume: number;
+  volume: number | null;
   /** How full its curve is, in percent. */
   curve: number;
   /** Whether it left the curve for a pool of its own. */
@@ -34,9 +35,22 @@ export function cardOf({ market, full }: Ours, { pair, fees }: Omit<Launched, "m
   return { mint, pair, fees, name, symbol, cap, change: full.includes("24h") ? day.change : null, volume: day.bought + day.sold, curve: bonded ? 100 : Math.min(curve ?? 0, 100), bonded, made };
 }
 
+/** What the chain itself says of a coin on pump.fun: how many coins its curve has left to sell, whether it is sold out, and when
+ *  it was made. */
+export type Told = { left: number; sold: boolean; made: number | null };
+/** A curve sells so many coins, and then it is full. */
+const SELLS = 793_100_000_000_000;
+
+/** The card of a coin that our engine does not know, or knows no more. What only the engine can say stays open. */
+export function quietCard({ mint, pair, fees }: Launched, named: { name: string; symbol: string } | undefined, told: Told | null): PadCoin {
+  const { name, symbol } = named ?? { name: short(mint, 4), symbol: short(mint, 4) };
+  const { left, sold, made } = told ?? { left: SELLS, sold: false, made: null };
+  return { mint, pair, fees, name, symbol, cap: null, change: null, volume: null, curve: sold ? 100 : Math.min(Math.max((1 - left / SELLS) * 100, 0), 100), bonded: sold, made };
+}
+
 export const SORTS = [["new", "New"], ["cap", "Market cap"], ["volume", "Volume"]] as const;
 export type Sort = (typeof SORTS)[number][0];
-const BY: Record<Sort, (coin: PadCoin) => number> = { new: ({ made }) => made ?? 0, cap: ({ cap }) => cap ?? 0, volume: ({ volume }) => volume };
+const BY: Record<Sort, (coin: PadCoin) => number> = { new: ({ made }) => made ?? 0, cap: ({ cap }) => cap ?? 0, volume: ({ volume }) => volume ?? 0 };
 
 /** The cards in the order asked for, ours before all others. With words, only what has them in its name or is the address. */
 export function shown({ ours, coins }: PadPage, sort: Sort, words = ""): PadCoin[] {

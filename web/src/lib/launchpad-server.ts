@@ -1,9 +1,11 @@
 import "server-only";
 import { PublicKey } from "@solana/web3.js";
 import { WSOL } from "./amm";
+import { book } from "./book";
 import { lastGood } from "./last-good";
-import type { Launched } from "./launchpad-read";
+import { type Launched, type PadCoin, quietCard, type Told } from "./launchpad-read";
 import { readNodeDirect } from "./node";
+import { names, namesOf } from "./pad/names";
 import { FINDS_OURS, isOurs, readSplit } from "./pad/ours";
 import { curveOf, FEES } from "./pump-trade";
 import { type Account, bytesOf, rpc } from "./rpc";
@@ -12,24 +14,32 @@ import { type Account, bytesOf, rpc } from "./rpc";
 
 /** So many accounts are asked for at once. */
 const ONCE = 100;
-/** Where a curve says what it is paired with. Nothing but zeros stands for SOL. */
-const PAIR = { offset: 83, length: 32 };
+/** Where a curve has what. Its pair is nothing but zeros for SOL. */
+const CURVE = { left: 24, sold: 48, pair: 83, slot: 166 };
 /** The rules hold for good, so an old answer will do for a long time. */
 const RULES_MS = 24 * 60 * 60_000;
+const SLOT_MS = 400;
+
+/** The curves of these coins, as they are right now. One that cannot be seen is left out. */
+async function curvesOf(mints: string[]): Promise<{ slot: number; curves: Map<string, Buffer> }> {
+  const curves = new Map<string, Buffer>();
+  let slot = 0;
+  for (let i = 0; i < mints.length; i += ONCE) {
+    const some = mints.slice(i, i + ONCE);
+    const { context, value } = await rpc<{ context: { slot: number }; value: (Account | null)[] }>("getMultipleAccounts", some.map((mint) => curveOf(new PublicKey(mint)).toBase58()), { commitment: "processed", encoding: "base64" });
+    slot = Math.max(slot, context.slot);
+    value.forEach((account, at) => account && curves.set(some[at], bytesOf(account)));
+  }
+  return { slot, curves };
+}
 
 /** What a coin is paired with stays as it is, so nobody asks twice. */
 const pairs = new Map<string, string>();
 async function learnPairs(mints: string[]): Promise<void> {
-  const open = mints.filter((mint) => !pairs.has(mint));
-  for (let i = 0; i < open.length; i += ONCE) {
-    const some = open.slice(i, i + ONCE);
-    const keys = some.map((mint) => curveOf(new PublicKey(mint)).toBase58());
-    const { value } = await rpc<{ value: (Account | null)[] }>("getMultipleAccounts", keys, { commitment: "processed", encoding: "base64", dataSlice: PAIR });
-    value.forEach((account, at) => {
-      if (!account) return;
-      const pair = new PublicKey(bytesOf(account));
-      pairs.set(some[at], pair.equals(PublicKey.default) ? WSOL.toBase58() : pair.toBase58());
-    });
+  const { curves } = await curvesOf(mints.filter((mint) => !pairs.has(mint)));
+  for (const [mint, data] of curves) {
+    const pair = book({ data }).key(CURVE.pair);
+    pairs.set(mint, (pair.equals(PublicKey.default) ? WSOL : pair).toBase58());
   }
 }
 
@@ -53,4 +63,24 @@ export async function ourCoins(): Promise<Launched[]> {
   await learnPairs(mints);
   // One that is this new may lack its curve for a moment. It is there with the next look.
   return mints.flatMap((mint) => (pairs.has(mint) ? [{ mint, pair: pairs.get(mint)!, ...(known.get(mint) ?? { fees: "creator", burn: null }) }] : []));
+}
+
+function readTold(data: Buffer, slot: number): Told {
+  const { flag, u64 } = book({ data });
+  const born = Number(u64(CURVE.slot));
+  return { left: Number(u64(CURVE.left)), sold: flag(CURVE.sold), made: born ? Math.round(Date.now() - Math.max(slot - born, 0) * SLOT_MS) : null };
+}
+
+/** The cards of coins that our engine does not know, out of what the chain says of them. */
+export async function quietCoins(some: Launched[]): Promise<Map<string, PadCoin>> {
+  const mints = some.map(({ mint }) => mint);
+  if (!mints.length) return new Map();
+  // A coin that nobody can name still has its address.
+  const [{ slot, curves }] = await Promise.all([curvesOf(mints), namesOf(mints).catch(() => null)]);
+  return new Map(
+    some.map((launched) => {
+      const curve = curves.get(launched.mint);
+      return [launched.mint, quietCard(launched, names.get(launched.mint), curve ? readTold(curve, slot) : null)];
+    }),
+  );
 }

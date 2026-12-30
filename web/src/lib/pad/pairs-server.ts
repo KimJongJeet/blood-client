@@ -8,8 +8,8 @@ import { priceOf } from "../pump";
 import { charged } from "../pump-read";
 import { SETTINGS } from "../pump-trade";
 import { feeOver } from "../pump-way";
-import { SOL_MINT, type Token, USDC_MINT } from "../token";
-import { facts } from "../token-facts";
+import { SOL_MINT, USDC_MINT } from "../token";
+import { namesOf } from "./names";
 import { type Born, bornWith, pairsIn, rateOf } from "./pair-read";
 import { QUOTES } from "./pump";
 import { capsOf, CURVE, type PairTerms, reachOf, sidesOf } from "./terms";
@@ -17,22 +17,13 @@ import { capsOf, CURVE, type PairTerms, reachOf, sidesOf } from "./terms";
 // What a new coin can be paired with, and what that means for it. Which tokens there are stands on the chain, in the settings of
 // pump.fun. What they cost comes from our own engine.
 
-/** So many tokens are named in one question, and so many get their price in one. */
-const [NAMED, PRICED] = [100, 64];
+/** So many tokens get their price in one question. */
+const PRICED = 64;
 /** Pump.fun changes its list once in a while, and prices move. */
 const LIST_MS = 30_000;
 
 const pages = <T>(all: T[], size: number) => Array.from({ length: Math.ceil(all.length / size) }, (_, i) => all.slice(i * size, (i + 1) * size));
 const inDollars = (units: number, decimals: number, price: number) => (units / 10 ** decimals) * price;
-
-/** The name of a token stays what it is. One that has only its address so far is asked for again. */
-const names = new Map<string, Token>();
-const nameless = (mint: string) => names.get(mint)?.symbol.includes("…") ?? true;
-async function named(mints: string[]): Promise<void> {
-  for (const some of pages(mints.filter(nameless), NAMED)) {
-    for (const [mint, token] of await facts(some)) names.set(mint, token);
-  }
-}
 
 /** Dollars for each of these tokens, as far as our engine knows it. */
 async function priced(mints: string[]): Promise<Map<string, number>> {
@@ -63,7 +54,7 @@ async function readList(get: Get): Promise<List> {
   if (!settings || !curveFees || !quotes) throw unread();
   const [fees, rate, pairs] = [book(curveFees), rateOf(settings), pairsIn(settings, quotes)];
   const mints = [...pairs.keys()];
-  const [prices] = await Promise.all([priced(mints), named(mints)]);
+  const [prices, names] = await Promise.all([priced(mints), namesOf(mints)]);
   const known = mints.flatMap((mint) => (names.has(mint) ? [{ token: names.get(mint)!, ...pairs.get(mint)! }] : []));
   // Pump.fun gives every token of its list the same start in dollars. Where our engine has no price, that says what one costs.
   const worths = known.flatMap(({ token, start, listed }) => (listed && prices.has(token.mint) ? [inDollars(Number(start), token.decimals, prices.get(token.mint)!)] : [])).sort((a, b) => a - b);
@@ -107,8 +98,7 @@ export async function pairOf(mint: string): Promise<{ pair: PairTerms; born: Bor
     if (plain) return { pair: plain, born };
     throw unread();
   }
-  await named([mint]);
-  const token = names.get(mint);
+  const token = (await namesOf([mint])).get(mint);
   if (!token) throw unread();
   const caps = capsOf(BigInt(coin.curve!.quote));
   return {

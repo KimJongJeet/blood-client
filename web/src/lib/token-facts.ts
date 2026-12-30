@@ -265,7 +265,8 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
 
         const symbol = dasSymbol || aboutSymbol || chainSymbol || priorSymbol || fallbackName;
         const name = dasName || aboutName || chainName || priorName || symbol;
-        const freshPrice = das?.token.price ?? (mint === OURS ? (await coinInDollars(ourSol))?.price : null);
+        // Without its price a token still has its name, and so have all the others.
+        const freshPrice = das?.token.price ?? (mint === OURS ? (await coinInDollars(ourSol).catch(() => null))?.price : null);
         learn({
           mint,
           symbol,
