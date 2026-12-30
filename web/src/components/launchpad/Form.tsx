@@ -34,6 +34,14 @@ const on = (x: number, y: number, wide: number, high: number) => ({ left: `${(x 
 const SIDE = "transition-opacity duration-300 xl:absolute";
 const GONE = "max-xl:hidden xl:opacity-0";
 const COUNT: [Stage, string][] = [["signing", "Sign"], ["sending", "On its way"], ["out", "Lift-off"]];
+/** In a low window the plate and the button share one row, and the picture has more room. */
+const LOW = {
+  grid: "xl:[@media(max-height:699px)]:grid-cols-[minmax(0,1fr)_auto_280px]",
+  halves: "xl:[@media(max-height:699px)]:grid-cols-2",
+  foot: "xl:[@media(max-height:699px)]:contents",
+  line: "xl:[@media(max-height:699px)]:col-span-full xl:[@media(max-height:699px)]:mt-0",
+};
+const TALL = "h-[58px] xl:[@media(max-height:699px)]:h-[74px]";
 /** How long the last word of the countdown stands before the way to the coin is open. */
 const AWAY_MS = 1800;
 
@@ -148,7 +156,7 @@ export function Form({ open, onClose }: { open: boolean; onClose: () => void }) 
           <button type="button" onClick={close} aria-label="Close" className="absolute right-4 top-6 grid size-11 place-items-center rounded-full border border-white/25 bg-black/70 text-white/85 transition-colors hover:bg-blood hover:text-white">
             <X size={20} weight="bold" />
           </button>
-          <div className="-mt-2.5 grid gap-x-2.5 gap-y-5 px-4 xl:grid-cols-[minmax(0,1fr)_auto] xl:gap-y-3 xl:px-7 xl:pb-5">
+          <div className={`-mt-2.5 grid gap-x-2.5 gap-y-5 px-4 xl:grid-cols-[minmax(0,1fr)_auto] xl:gap-y-3 xl:px-7 xl:pb-5 ${still ? LOW.halves : LOW.grid}`}>
             <Plate {...fields} />
             <div data-side inert={still} className={`${SIDE} grid gap-5 xl:left-7 xl:top-[86px] xl:w-[312px] xl:gap-3.5 ${still ? GONE : ""}`}>
               <PairRow {...fields} />
@@ -159,17 +167,17 @@ export function Form({ open, onClose }: { open: boolean; onClose: () => void }) 
             </div>
             {!still && <MoreButton open={more} onToggle={() => setMore(!more)} />}
             {more && !still && <div className={`${SIDE} xl:right-7 xl:top-[80px] xl:w-[517px]`}><More {...fields} /></div>}
-            <div className="z-10 bg-black max-xl:sticky max-xl:bottom-0 max-xl:-mx-4 max-xl:px-4 max-xl:pb-3 max-xl:pt-2.5 max-xl:shadow-[0_-14px_18px_-2px_#000] xl:col-span-2">
+            <div className={`z-10 bg-black max-xl:sticky max-xl:bottom-0 max-xl:-mx-4 max-xl:px-4 max-xl:pb-3 max-xl:pt-2.5 max-xl:shadow-[0_-14px_18px_-2px_#000] xl:col-span-2 ${LOW.foot}`}>
               {coin ? (
-                <ButtonLink href={`/screener/${coin}`} className="h-[58px] w-full rounded-[13px] text-[20px]">Open the coin</ButtonLink>
+                <ButtonLink href={`/screener/${coin}`} className={`${TALL} w-full rounded-[13px] text-[20px]`}>Open the coin</ButtonLink>
               ) : stage !== "open" ? (
                 <Countdown stage={stage} />
               ) : wrong?.wallet ? (
-                <Button onClick={() => openWalletDialog("instant")} className="h-[58px] w-full rounded-[13px] text-[20px]">Open the Instant Wallet</Button>
+                <Button onClick={() => openWalletDialog("instant")} className={`${TALL} w-full rounded-[13px] text-[20px]`}>Open the Instant Wallet</Button>
               ) : (
-                <Button onClick={() => void go()} className="h-[58px] w-full rounded-[13px] text-[20px]">Launch</Button>
+                <Button onClick={() => void go()} className={`${TALL} w-full rounded-[13px] text-[20px]`}>Launch</Button>
               )}
-              <p aria-live="polite" className="mt-2 flex min-h-[48px] items-center justify-center gap-2 text-center text-[16px] leading-[1.5] text-white/75 sm:min-h-[24px]">
+              <p aria-live="polite" className={`mt-2 flex min-h-[48px] items-center justify-center gap-2 text-center text-[16px] leading-[1.5] text-white/75 sm:min-h-[24px] ${LOW.line}`}>
                 {wrong ? <span className="flex items-center gap-2 text-white"><WarningCircle size={20} weight="fill" className="shrink-0 text-accent" />{wrong.why}</span> : coin ? <Address mint={coin} /> : example(draft)}
               </p>
             </div>
@@ -200,7 +208,7 @@ function Scene({ stand, face, busy, risen, title, onPicture }: Shown) {
       const phone = matchMedia("(width < 80rem)").matches;
       const all = box(frame.current);
       const [buy, fees] = ["first-buy", "fees-go"].map((id) => document.getElementById(id)!);
-      stand.pump = phone ? null : box(buy.parentElement!);
+      [stand.pump, stand.words] = phone ? [null, null] : [buy.parentElement!, buy.parentElement!.previousElementSibling!].map(box);
       // The rocket stands between what is chosen on its left and on its right.
       const room = phone ? all : { ...all, left: box(buy.closest(`[data-side]`)!).right, right: box(fees.closest(`[data-side]`)!).left };
       night.build(field, stand, { words: box(words.current!), also: phone ? undefined : box(fees), room, phone });
@@ -214,7 +222,7 @@ function Scene({ stand, face, busy, risen, title, onPicture }: Shown) {
     hull.current.style.transform = `translate(${(at.x + off.x) * size}px, ${(at.y + Math.round(off.y)) * size}px)`;
   });
   return (
-    <div ref={frame} className="relative h-[372px] shrink-0 overflow-hidden xl:h-auto xl:min-h-0 xl:flex-1">
+    <div ref={frame} className="relative h-[372px] shrink-0 overflow-hidden xl:h-auto xl:min-h-[391px] xl:flex-1">
       <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />
       <span ref={disc} aria-hidden className={`absolute bg-black transition-opacity duration-700 [transition-timing-function:steps(7)] ${risen ? "" : "opacity-0"}`}>{face && <img src={face} alt="" className="size-full object-cover" />}</span>
       <h2 ref={words} className="absolute left-4 top-8 font-display text-[25px] leading-[1.1] sm:text-[30px] xl:left-7">{title}</h2>
@@ -246,7 +254,7 @@ function Address({ mint }: { mint: string }) {
 function Countdown({ stage }: { stage: Stage }) {
   const now = COUNT.findIndex(([name]) => name === stage);
   return (
-    <ol className="grid h-[58px] grid-cols-3 gap-2.5">
+    <ol className={`grid grid-cols-3 gap-2.5 ${TALL}`}>
       {COUNT.map(([name, word], i) => (
         <li key={name} aria-current={i === now ? "step" : undefined} className={`pixel-box relative isolate flex items-center justify-center gap-x-2.5 overflow-hidden text-[15px] font-semibold max-sm:flex-col sm:text-[18px] ${i > now ? "text-white/60" : "[--edge:#ff8470]"}`}>
           <span aria-hidden className={`absolute inset-0 -z-10 origin-bottom bg-blood transition-transform duration-500 ease-out ${i > now ? "scale-y-0" : ""} ${i === now && name !== "out" ? "animate-pulse" : ""}`} />

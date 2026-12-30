@@ -20,6 +20,7 @@ registerHooks({
 const { Liftoff } = await import("../src/lib/liftoff.ts");
 const { Rocket, ROCKET, shrunk } = await import("../src/lib/rocket.ts");
 const { Panorama } = await import("../src/lib/panorama.ts");
+const { Stand } = await import("../src/lib/stand.ts");
 const { CLEAR, Field, INK, SPILL } = await import("../src/lib/pixels.ts");
 
 const [wide, high] = [393, 108];
@@ -104,6 +105,27 @@ describe("The launchpad on a phone", () => {
       assert.ok(moon.x + moon.r < width, `${width}: the moon ends at ${moon.x + moon.r}`);
       const highest = Math.min(ground - 93, moon.y - moon.r);
       assert.ok(highest > top - button.high - 5, `${width}: something is as high as ${highest}`);
+    }
+  });
+});
+
+describe("The tanks beside the launch form", () => {
+  /** What stands over them in a window, whose picture has pixels of this size: the box of the first buy, and the words under it. */
+  const over = (size: number) => [[242, 327], [180, 350]].map(([right, bottom]) => ({ left: 28 / size, top: 0, right: right / size, bottom: bottom / size }));
+
+  it("never reach up to the words over them, and the large one is always there", () => {
+    for (const [size, lowest, highest] of [[4, 98, 116], [5, 94, 111], [6, 95, 103]]) {
+      for (let high = lowest; high <= highest; high++) {
+        const stand = new Stand();
+        [stand.pump, stand.words] = over(size);
+        const width = Math.round(1250 / size);
+        new Panorama().build(new Field(width, high), stand, { words: { left: 7, top: 6, right: 45, bottom: 14 }, room: { left: 340 / size, top: 0, right: 705 / size, bottom: high }, phone: false });
+        const { globes } = (stand as unknown as { gantry: { globes: { x: number; y: number; r: number }[] } }).gantry;
+        assert.ok(globes.length > 0 && globes[0].r > 7, `${size} and ${high}: ${JSON.stringify(globes)}`);
+        for (const { x, y, r } of globes) {
+          for (const { right, bottom } of over(size)) assert.ok(Math.hypot(Math.max(x - right, 0), Math.max(y - bottom, 0)) > r + 1, `${size} and ${high}: one of ${r} at ${x}, ${y} touches ${right}, ${bottom}`);
+        }
+      }
     }
   });
 });

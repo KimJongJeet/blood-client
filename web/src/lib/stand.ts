@@ -25,8 +25,9 @@ export class Stand implements Show {
   fees: Fees = "creator";
   /** Whether the picture of the coin lies over the round window. */
   worn = false;
-  /** The box that the blood comes from, in pixels of the picture. */
+  /** The box that the blood comes from, in pixels of the picture, and the words under it. */
   pump: Box | null = null;
+  words: Box | null = null;
   /** How far the rocket has moved from its place. */
   readonly off = { x: 0, y: 0 };
   /** Where its upper left corner stands otherwise. */
@@ -70,7 +71,7 @@ export class Stand implements Show {
     this.moon.x = x + (phone ? 20 : 2);
     this.moon.y = r + 11;
     moon(still, this.moon.x, this.moon.y, r);
-    this.gantry = new Gantry(still, x, ground, this.moon, true);
+    this.gantry = new Gantry(still, x, ground, this.moon, true, [this.pump, this.words].filter((box) => box !== null));
     this.outlet = new Outlet(still, x + 22, width, ground);
     this.at.x = x - ROCKET.middle;
     this.at.y = ground - 5 - ROCKET.high;
@@ -160,6 +161,7 @@ export class Stand implements Show {
     const { x, ground, pump } = this;
     if (!pump || this.stage !== "open") return;
     const [px, end] = [x - 63, ground - 27];
+    if (px > pump.right) return;
     for (let y = pump.bottom; y < end; y++) {
       const full = pumping && (((y - seconds * 40) % 12) + 12) % 12 < 5;
       field.dot(px - 1, y, 1);

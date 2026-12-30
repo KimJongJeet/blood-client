@@ -1,6 +1,7 @@
 // What stands around the rocket of the launchpad: the tower with its lamps, arms and hoses, the glass tanks that keep the
 // blood, a bunker, the rails and a barbed fence. Every place is counted from the middle of the rocket and from the ground.
 
+import type { Box } from "./panorama";
 import { drawn, type Field, mix } from "./pixels";
 import { castle, hills } from "./scenery";
 import { GRID } from "./smoke";
@@ -39,15 +40,22 @@ export class Gantry {
   private readonly waves = new Int8Array(32);
   private readonly found: Lit[] = [];
 
-  /** `free` leaves out the castle, for a picture that has something of its own to the right of the rocket. */
-  constructor(still: Field, private readonly x: number, private readonly ground: number, moon: { x: number; y: number; r: number }, free = false) {
+  /** `free` leaves out the castle and the bunker, for a picture that has something of its own in their places. A tank that would
+   *  touch one of the boxes `over` it is smaller, and not there if hardly anything of it were left. */
+  constructor(still: Field, private readonly x: number, private readonly ground: number, moon: { x: number; y: number; r: number }, free = false, over: Box[] = []) {
     const far = Math.round(moon.x + moon.r * 1.36);
     const panes = still.width - far > 26 && !free ? castle(still, far, ground - 6, 0.7) : [];
     hills(still, ground - 2, 13, 21, 1, 4);
     for (const [px, py, high] of panes) still.rect(px, py, 1, high, 11);
     this.floor(still, moon);
-    this.bunker(still);
-    for (const [gx, up, r] of GLOBES) if (x + gx - r > 1) this.globe(still, x + gx, ground - up, r);
+    if (!free) this.bunker(still);
+    for (const [gx, up, most] of GLOBES) {
+      const middle = (r: number) => ground - up + most - r;
+      const clear = (r: number) => over.every(({ right, bottom }) => Math.hypot(Math.max(x + gx - right, 0), Math.max(middle(r) - bottom, 0)) >= r + 2);
+      let r = most;
+      while (r > 4 && !clear(r)) r--;
+      if (r > 4 && x + gx - r > 1) this.globe(still, x + gx, middle(r), r);
+    }
     this.tower(still);
     this.haze(still);
     this.wire(still);
