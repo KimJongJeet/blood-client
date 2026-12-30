@@ -53,7 +53,8 @@ export class Circuit {
 
     // The bag, and where the vein has to arrive.
     const wide = room.right - room.left;
-    const width = Math.round(Math.min(wide * 0.4, 43)) | 1;
+    // On a narrow card the bag is smaller, so that the words beside it keep their room.
+    const width = Math.round(Math.min(wide * 0.4, wide - 62, 43)) | 1;
     const height = Math.round(width * 1.26);
     const full = Math.floor(this.level + 1e-6);
     const shown = Math.min(full, BEHIND);

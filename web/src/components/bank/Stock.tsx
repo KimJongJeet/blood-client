@@ -17,7 +17,7 @@ export function Stock({ bank, room, onLook }: { bank: Bank | null; room: RefObje
     <section ref={room} className="relative min-h-[452px] overflow-hidden rounded-[20px] border border-blood/40 bg-[#20070d] p-5 sm:p-8">
       <div className="w-[46%]">
         <h2 className="text-balance text-[18px] font-semibold leading-snug [overflow-wrap:anywhere] sm:text-[20px]">{bank?.coin ? `${ticker(bank)} bought back` : "Bought back"}</h2>
-        <p className="figures mt-3 whitespace-nowrap text-[clamp(2.5rem,3.6vw,3.2rem)]">
+        <p className="figures mt-3 whitespace-nowrap text-[clamp(2.4rem,3.2vw,2.8rem)]">
           {bank ? <NumberFlow value={bank.bought} format={COMPACT} locales="en-US" /> : "…"}
         </p>
         {bank?.coin ? (
