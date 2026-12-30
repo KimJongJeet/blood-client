@@ -187,7 +187,7 @@ impl Judge {
         self.txs.push(Tx { end: self.steps.len(), fits: false });
     }
 
-    /// The next one has failed, and the engine says nothing of it, or something wrong. It has paid its fee.
+    /// The next one has failed, and the engine says nothing of it, or something wrong. It has paid `fee`, and nothing else.
     pub(super) fn pay(&mut self, payer: &Key, fee: u64) {
         let now = self.numbers.get(payer).and_then(|number| self.accounts[*number as usize].now);
         let paid = now.and_then(|now| Some((now, Stand { lamports: now.lamports.checked_sub(fee)?, ..now })));

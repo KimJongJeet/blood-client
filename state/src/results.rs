@@ -126,6 +126,15 @@ impl Results<'_> {
         let ending = row.and_then(|row| row.ending(place));
         Ok((ending.is_some(), ending.flatten()))
     }
+
+    /// Writes into a stored transaction how it has ended, as far as that is known, and what it has paid.
+    pub(super) fn complete(&mut self, tx: &mut StoredTx) -> Result<()> {
+        (tx.exec_verified, tx.err) = self.of(tx.slot, tx.tx_index)?;
+        if !has_paid(tx.err.as_deref()) {
+            tx.fee = 0;
+        }
+        Ok(())
+    }
 }
 
 /// What one peer tells about one block.
@@ -571,6 +580,21 @@ pub fn error_in_bincode(json: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// What Solana looks at before it takes the fee: the payer, and the blockhash or the nonce. With one of these errors a
+/// transaction is in its block for nothing.
+const UNPAID_ERRORS: [&str; 5] = [
+    r#""AccountNotFound""#,
+    r#""InsufficientFundsForFee""#,
+    r#""InvalidAccountForFee""#,
+    r#""AlreadyProcessed""#,
+    r#""BlockhashNotFound""#,
+];
+
+/// Whether a transaction with this error, or without one, has paid its fee.
+pub(super) fn has_paid(err: Option<&str>) -> bool {
+    !err.is_some_and(|err| UNPAID_ERRORS.contains(&err))
+}
+
 /// An error without fields is only its name.
 fn name_and_fields(error: &serde_json::Value) -> Option<(&str, &serde_json::Value)> {
     match error {
@@ -962,6 +986,25 @@ pub(crate) mod tests {
         let txs = db.cf(CF_TXS).unwrap();
         db.db.put_cf(&txs, signature, bincode::serialize(&tx).unwrap()).unwrap();
         assert!(!db.get_tx(&signature).unwrap().unwrap().exec_verified);
+    }
+
+    #[test]
+    fn a_transaction_that_could_not_pay_shows_no_fee() {
+        let (_dir, db) = open();
+        record(&db, SLOT, 1);
+        let signature = signature(SLOT, 0);
+        let fees = |err: Option<&str>| {
+            db.update_tx_verified_status(&signature, err.map(String::from)).unwrap();
+            let of_block = db.txs_with_results(SLOT).unwrap().unwrap();
+            [db.get_tx(&signature).unwrap().unwrap().fee, of_block[0].fee]
+        };
+        for err in ["AccountNotFound", "InsufficientFundsForFee", "InvalidAccountForFee"] {
+            assert_eq!(fees(Some(&format!("\"{err}\""))), [0; 2], "{err}");
+        }
+        let no_rent = r#"{"InsufficientFundsForRent":{"account_index":0}}"#;
+        for err in [None, Some(CUSTOM_1_JSON), Some(no_rent), Some(r#""ProgramAccountNotFound""#)] {
+            assert_eq!(fees(err), [5_000; 2], "{err:?}");
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::frame::{Frame, Order, NO_SUM};
 use super::judge::{Change, Judge, Stand};
 use super::{Call, Effect, Judged, Purse, PACKING};
-use crate::db::results::Results;
+use crate::db::results::{has_paid, Results};
 use crate::db::{ChainBlock, Picture, StateDb};
 use crate::exact::{Key, KeyState};
 use crate::rpc::units::decimals_of;
@@ -244,7 +244,7 @@ impl<'a> Window<'a> {
                         effects.push(effect);
                     }
                 }
-                None if has_failed(&ending) => self.judge.pay(&parsed.all_keys[0], parsed.fee),
+                None if has_failed(&ending) => self.judge.pay(&parsed.all_keys[0], paid(parsed, &ending)),
                 None => self.judge.miss(parsed.writable.iter()),
             }
             self.next += 1;
@@ -310,8 +310,9 @@ impl<'a> Window<'a> {
         }
 
         let sum = |of: fn(&Change) -> u64| changes.iter().map(|change| u128::from(of(change))).sum::<u128>();
-        let takes_its_fee = effect.fee == parsed.fee
-            && sum(|change| change.before.lamports) == sum(|change| change.after.lamports) + u128::from(parsed.fee);
+        let fee = paid(parsed, ending);
+        let takes_its_fee = effect.fee == fee
+            && sum(|change| change.before.lamports) == sum(|change| change.after.lamports) + u128::from(fee);
         let (is_known, err) = ending;
         let ends_as_told = *is_known && is_same(err.as_deref(), effect.err);
         let mut has_decimals = true;
@@ -328,7 +329,7 @@ impl<'a> Window<'a> {
             // Nothing can have gone from one of its accounts to another one.
             let (payer, others) = changes.split_first_mut().context("a transaction without an account")?;
             if !fits || others.iter().any(|change| change.before != change.after) {
-                self.judge.pay(&keys[0], parsed.fee);
+                self.judge.pay(&keys[0], fee);
                 return Ok(false);
             }
             payer.only_pays = true;
@@ -360,6 +361,15 @@ type Ending = (bool, Option<String>);
 
 fn has_failed((is_known, err): &Ending) -> bool {
     *is_known && err.is_some()
+}
+
+/// What a transaction has paid. That is nothing if Solana has refused its payer.
+fn paid(parsed: &ParsedTx, (_, err): &Ending) -> u64 {
+    if has_paid(err.as_deref()) {
+        parsed.fee
+    } else {
+        0
+    }
 }
 
 /// Whether a transaction calls Jito's program for the tips, and beside it only programs that move nothing.

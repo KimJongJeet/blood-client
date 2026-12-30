@@ -3845,7 +3845,7 @@ impl StateDb {
         match self.tx_row(sig)? {
             Some(raw) => {
                 let mut tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
-                (tx.exec_verified, tx.err) = self.results().of(tx.slot, tx.tx_index)?;
+                self.results().complete(&mut tx)?;
                 Ok(Some(tx))
             }
             None => Ok(None),

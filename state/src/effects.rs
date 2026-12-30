@@ -246,7 +246,7 @@ impl StateDb {
         };
         let mut results = self.results();
         for tx in &mut txs {
-            (tx.exec_verified, tx.err) = results.of(slot, tx.tx_index)?;
+            results.complete(tx)?;
         }
         Ok(Some(txs))
     }

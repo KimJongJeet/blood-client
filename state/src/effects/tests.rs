@@ -778,6 +778,40 @@ fn a_failed_transaction_has_taken_its_fee_and_nothing_else_whatever_the_engine_s
 }
 
 #[test]
+fn a_transaction_that_could_not_pay_has_changed_nothing() {
+    const NO_FEE: &str = r#""InsufficientFundsForFee""#;
+    let went = |said: Option<Effect<'static>>, end: u64| {
+        let tx = |slot, from: Key, to: Key, ending, said| Tx {
+            raw: raw(signature(slot, 0), &[from, to, SYSTEM_PROGRAM_ID], 1, &[]),
+            ending: Some(ending),
+            said,
+        };
+        // The payer keeps less than a fee, and the friend sends him something later.
+        let sends = effect(&[1_000_000, 50, 1], &[(0, 2_000), (1, 993_050)]);
+        let gives = effect(&[993_050, 2_000, 1], &[(0, 987_050), (1, 3_000)]);
+        let blocks = BTreeMap::from([
+            (101, vec![tx(101, PAYER, FRIEND, None, Some(sends))]),
+            (102, vec![tx(102, PAYER, FRIEND, Some(NO_FEE), said)]),
+            (103, vec![tx(103, FRIEND, PAYER, None, Some(gives))]),
+            (104, Vec::new()),
+        ]);
+        let ends = [(PAYER, end), (FRIEND, 987_050)];
+        let changes = ends.map(|(key, sum)| (key, row(SYSTEM_PROGRAM_ID, sum, Vec::new())));
+        let (report, counting, ..) = went(&blocks, &frames(&blocks), &changes);
+        (report.other_sum, counting)
+    };
+    assert_eq!(went(None, 3_000), (0, [vec![0], vec![], vec![0]]));
+    // The engine says the same, or that he has lost what he had.
+    let mut said = effect(&[2_000, 993_050, 1], &[]);
+    (said.err, said.fee) = (Some(NO_FEE), 0);
+    assert_eq!(went(Some(said.clone()), 3_000), (0, [vec![0], vec![0], vec![0]]));
+    (said.fee, said.after) = (2_000, vec![(0, 0)]);
+    assert_eq!(went(Some(said), 3_000), (1, [vec![0], vec![], vec![0]]));
+    // The chain says that something has changed after all.
+    assert_eq!(went(None, 1_000), (0, <[Vec<u32>; 3]>::default()));
+}
+
+#[test]
 fn a_failed_transaction_empties_nothing() {
     // Nothing is said of what the looker has done with an account that is not there. Then the payer fails with it.
     let ends = |engine: u64, chain: u64| {
