@@ -59,7 +59,7 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use rand::RngCore;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -82,6 +82,7 @@ const REWARD_SLOTS: u64 = 4_096;
 const MAX_STEPS: usize = 4_096;
 /// First bytes of the 32 byte head of a touch row.
 const TOUCH_MAGIC: &[u8; 4] = b"TCH1";
+const MAX_UNREADABLE: usize = 1_000;
 /// Length of the key of a touch row in `dirty_slots`: slot, start of the blockhash, b'T'.
 pub const TOUCH_KEY_LEN: usize = 17;
 
@@ -751,6 +752,8 @@ pub struct TouchIndex {
     contiguous: AtomicU64,
     /// Recorded blocks with accounts that we could not name yet.
     open: Mutex<Vec<Touches>>,
+    /// The last ones with a transaction that could not be read.
+    unreadable: Mutex<VecDeque<u64>>,
 }
 
 impl Default for TouchIndex {
@@ -762,6 +765,7 @@ impl Default for TouchIndex {
             chain: Mutex::default(),
             contiguous: AtomicU64::new(0),
             open: Mutex::default(),
+            unreadable: Mutex::default(),
         }
     }
 }
@@ -783,6 +787,11 @@ impl TouchIndex {
                 known.extend(addresses.iter().map(|address| (touches.slot, *address)));
             }
         }
+        if touches.unreadable {
+            let mut slots = self.unreadable.lock();
+            slots.truncate(MAX_UNREADABLE - 1);
+            slots.push_front(touches.slot);
+        }
         chain.add(touches.slot, touches.parent, touches.complete());
         self.contiguous.store(chain.top(), Ordering::Release);
         if !touches.open.is_empty() {
@@ -792,6 +801,11 @@ impl TouchIndex {
                 ..touches.clone()
             });
         }
+    }
+
+    /// Whether a transaction of the block that was recorded for this slot is missing, because nobody could read it.
+    pub fn is_unreadable(&self, slot: u64) -> bool {
+        self.unreadable.lock().contains(&slot)
     }
 
     /// Blocks after X with accounts that we could not name yet. They have to be recorded again.

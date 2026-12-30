@@ -87,6 +87,7 @@ impl TxForm {
     pub(super) fn write(&self, tx: &StoredTx, effect: Option<&Effect<'_>>, db: &StateDb) -> Result<Value, Refusal> {
         let is_words = self.encoding == Encoding::JsonParsed;
         let parsed = parse(tx, db, is_words || tx.exec_verified);
+        let effect = effect.filter(|_| names_all(parsed.as_ref()));
         let transaction = match (self.encoding, &parsed) {
             (Encoding::Json | Encoding::JsonParsed, Some(parsed)) => {
                 let message = if is_words && parsed.alt_resolved {
@@ -133,7 +134,9 @@ impl TxForm {
         effect: Option<&Effect<'_>>,
         db: &StateDb,
     ) -> Result<Value, Refusal> {
-        let transaction = parse(tx, db, true).map_or_else(
+        let parsed = parse(tx, db, true);
+        let effect = effect.filter(|_| names_all(parsed.as_ref()));
+        let transaction = parsed.map_or_else(
             || in_base64(tx),
             |parsed| {
                 let mut transaction = json!({
@@ -179,6 +182,17 @@ fn parse(tx: &StoredTx, db: &StateDb, with_tables: bool) -> Option<ParsedTx> {
     }
 }
 
+/// Whether all accounts of the transaction have a name. A lookup table can be gone since, and then nobody could tell whose
+/// balances those of its accounts are.
+fn names_all(parsed: Option<&ParsedTx>) -> bool {
+    parsed.is_some_and(|parsed| parsed.alt_resolved)
+}
+
+/// Whether the balances of a transaction are in its `meta`.
+pub(super) fn has_balances(meta: &Value) -> bool {
+    meta["preBalances"].as_array().is_some_and(|sums| !sums.is_empty())
+}
+
 /// The version in the first byte of the message, none for the oldest kind of transaction. The message stands
 /// behind the signatures, and from version 1 on in front of them.
 fn version(raw: &[u8]) -> Option<u8> {
@@ -212,7 +226,7 @@ pub(super) fn note_of(effects: Option<&Effects>, transactions: usize) -> Map<Str
         return Map::new();
     };
     let (after, up_to) = effects.window;
-    let note = json!({ "transactions": transactions, "checkedBetweenSlots": [after, up_to] });
+    let note = json!({ "transactions": transactions, "balancesCheckedBetweenSlots": [after, up_to] });
     Map::from_iter([("engine".to_string(), note)])
 }
 
@@ -483,7 +497,8 @@ impl RpcEngine {
             let mut answer = form.write(&tx, effect, db)?;
             answer["slot"] = json!(tx.slot);
             answer["blockTime"] = json!((tx.block_time > 0).then_some(tx.block_time));
-            Ok((answer, note_of(effects.as_ref(), effect.iter().count())))
+            let known = usize::from(has_balances(&answer["meta"]));
+            Ok((answer, note_of(effects.as_ref(), known)))
         })
         .await
     }
@@ -565,14 +580,14 @@ mod tests {
         signatures
     }
 
-    /// Puts `keys` at their places into a lookup table.
-    fn put_table(db: &StateDb, table: &str, keys: &[(usize, [u8; 32])]) {
-        let length = keys.iter().map(|(place, _)| place + 1).max().unwrap();
+    /// A lookup table with `keys` at their places.
+    fn table_with(keys: &[(usize, [u8; 32])]) -> StoredAccount {
+        let length = keys.iter().map(|(place, _)| place + 1).max().unwrap_or(0);
         let mut data = vec![0; 56 + length * 32];
         for (place, key) in keys {
             data[56 + place * 32..][..32].copy_from_slice(key);
         }
-        let account = StoredAccount {
+        StoredAccount {
             slot: SLOT - 1,
             lamports: 1,
             owner: ALT_PROGRAM_ID,
@@ -581,8 +596,11 @@ mod tests {
             sure: true,
             stale: false,
             data,
-        };
-        db.put_account(&decode_base58_32(table), &account).unwrap();
+        }
+    }
+
+    fn put_table(db: &StateDb, table: &str, keys: &[(usize, [u8; 32])]) {
+        db.put_account(&decode_base58_32(table), &table_with(keys)).unwrap();
     }
 
     const USDT: [u8; 32] = decode_base58_32("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");
@@ -1065,8 +1083,9 @@ mod tests {
             },
         });
         assert_eq!(answer["result"]["meta"], known);
+        let whole = known.clone();
         let note = |transactions: u64| {
-            json!({ "engine": { "transactions": transactions, "checkedBetweenSlots": [SLOT - 1, SLOT] } })
+            json!({ "engine": { "transactions": transactions, "balancesCheckedBetweenSlots": [SLOT - 1, SLOT] } })
         };
         assert_eq!(answer["blood"], note(1));
 
@@ -1119,6 +1138,20 @@ mod tests {
         }
         assert_eq!((&accounts["result"]["transactions"][1]["meta"], &accounts["blood"]), (&known, &note(1)));
         assert_eq!(block("signatures").await.get("blood"), None);
+
+        // Without its lookup table nobody could say whose balances these are.
+        let table = decode_base58_32("BsCN5mSd41m8xHUjxpoYjAW3omyXXHBqdsynb4wkbUiv");
+        db.put_account(&table, &StoredAccount { lamports: 0, data: Vec::new(), ..table_with(&[]) }).unwrap();
+        for encoding in ["json", "base64"] {
+            let answer = ask(1, encoding).await;
+            let meta = &answer["result"]["meta"];
+            assert_eq!((&meta["err"], &meta["preBalances"], answer.get("blood")), (&Value::Null, &json!([]), None), "{encoding}");
+        }
+        let accounts = block("accounts").await;
+        let meta = &accounts["result"]["transactions"][1]["meta"];
+        assert_eq!((&meta["preBalances"], accounts.get("blood")), (&json!([]), None));
+        put_table(&db, "BsCN5mSd41m8xHUjxpoYjAW3omyXXHBqdsynb4wkbUiv", &[(75, USDT)]);
+        assert_eq!(ask(1, "json").await["result"]["meta"], whole);
 
         // As soon as the peers say something else, it counts no more.
         ended(1, Some("\"AccountNotFound\""));

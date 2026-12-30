@@ -2,11 +2,17 @@
 //!
 //! The engine only writes that down while somebody asks, and it keeps little more than a minute. So the blocks wait here.
 //! After a start the first question goes from the exact slot on, and the first window begins there.
+//!
+//! The chain only vouches for the balances and the results. For the rest it takes an engine that is right about itself, so
+//! nothing counts that it takes back while the block waits here.
 
 use super::window::{self, Report};
-use super::{frame, TOLD_WITHIN};
+use super::frame::Head;
+use super::TOLD_WITHIN;
+use crate::db::fastload::lower_priority;
 use crate::db::{Picture, StateDb};
 use anyhow::{Context, Result};
+use futures_util::future::join_all;
 use parking_lot::Mutex;
 use reqwest::{Client, StatusCode};
 use std::collections::BTreeMap;
@@ -23,6 +29,11 @@ const NO_ANSWER: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
+/// So many blocks we ask for at once if there is more than one. On a busy machine an answer can take seconds.
+const MOST_AT_ONCE: u64 = 8;
+/// So many bytes may wait, which is about a thousand blocks.
+const MOST_WAITING: usize = 256 * 1024 * 1024;
+
 /// The blocks that wait, each one packed.
 pub(super) type Waiting = Mutex<BTreeMap<u64, Vec<u8>>>;
 
@@ -34,7 +45,10 @@ pub async fn keep_effects_known(db: Arc<StateDb>, node_url: String, stop: Arc<At
     let waiting = Arc::new(Waiting::default());
     let judge = {
         let (db, waiting, stop) = (Arc::clone(&db), Arc::clone(&waiting), Arc::clone(&stop));
-        let judge = move || keep_judging(&db, &waiting, &stop);
+        let judge = move || {
+            lower_priority();
+            keep_judging(&db, &waiting, &stop)
+        };
         std::thread::Builder::new().name("effects".to_string()).spawn(judge)
     };
     if let Err(err) = judge {
@@ -46,7 +60,7 @@ pub async fn keep_effects_known(db: Arc<StateDb>, node_url: String, stop: Arc<At
 pub(super) async fn keep_asking(db: &StateDb, node_url: &str, waiting: &Waiting, stop: &AtomicBool) {
     let client = Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(20)).build();
     let client = client.unwrap_or_default();
-    let mut newest = 0;
+    let (mut newest, mut at_once) = (0, 1);
     while !stop.load(Ordering::Acquire) {
         let exact = db.exact_slot();
         if exact == 0 {
@@ -54,34 +68,65 @@ pub(super) async fn keep_asking(db: &StateDb, node_url: &str, waiting: &Waiting,
             continue;
         }
         newest = newest.max(exact);
-        match ask(&client, node_url, newest).await {
-            Ok(Some((slot, packed))) => {
-                newest = slot;
-                let mut waiting = waiting.lock();
-                waiting.insert(slot, packed);
-                // Each of them takes about 250 KB.
-                *waiting = waiting.split_off(&slot.saturating_sub(TOLD_WITHIN));
+        // It gives the first block behind a slot, and there is one in almost every slot.
+        let answers = join_all((newest..newest + at_once).map(|slot| ask(&client, node_url, slot))).await;
+        at_once = (at_once * 2).min(MOST_AT_ONCE);
+        let mut pause = None;
+        for answer in answers {
+            match answer {
+                Ok(Some(told)) => {
+                    newest = newest.max(told.head.slot);
+                    put(&mut waiting.lock(), told, MOST_WAITING);
+                }
+                Ok(None) => pause = Some(NEXT_BLOCK),
+                Err(err) => {
+                    tracing::debug!(error = %format!("{err:#}"), "the engine does not tell what it saw");
+                    pause = Some(NO_ANSWER);
+                    // Those behind it are asked for once more, so that none is left out.
+                    break;
+                }
             }
-            Ok(None) => sleep(NEXT_BLOCK).await,
-            Err(err) => {
-                tracing::debug!(error = %format!("{err:#}"), "the engine does not tell what it saw");
-                sleep(NO_ANSWER).await;
-            }
+        }
+        if let Some(pause) = pause {
+            at_once = 1;
+            sleep(pause).await;
         }
     }
 }
 
+/// A block that the engine has told.
+pub(super) struct Told {
+    pub head: Head,
+    pub packed: Vec<u8>,
+}
+
+/// Lets a new block wait. Those that the engine takes back have to go, and those that are too old, and the oldest ones if
+/// there is more than `most`.
+pub(super) fn put(waiting: &mut BTreeMap<u64, Vec<u8>>, told: Told, most: usize) {
+    let Head { slot, wrong_from } = told.head;
+    waiting.insert(slot, told.packed);
+    if wrong_from > 0 {
+        waiting.split_off(&wrong_from);
+    }
+    *waiting = waiting.split_off(&slot.saturating_sub(TOLD_WITHIN));
+    let mut bytes: usize = waiting.values().map(Vec::len).sum();
+    while bytes > most {
+        let Some((_, oldest)) = waiting.pop_first() else { break };
+        bytes -= oldest.len();
+    }
+}
+
 /// The first block behind `slot`, or `None` if the engine has none yet.
-async fn ask(client: &Client, node_url: &str, slot: u64) -> Result<Option<(u64, Vec<u8>)>> {
+async fn ask(client: &Client, node_url: &str, slot: u64) -> Result<Option<Told>> {
     let answer = client.get(format!("{node_url}/market/results/{slot}")).send().await?;
     if answer.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let raw = answer.error_for_status()?.bytes().await?;
-    let (next, _) = frame::slots(&raw)?;
-    anyhow::ensure!(next > slot, "asked for the block behind {slot}, got {next}");
+    let head = Head::read(&raw)?;
+    anyhow::ensure!(head.slot > slot, "asked for the block behind {slot}, got {}", head.slot);
     let packed = tokio::task::spawn_blocking(move || zstd::encode_all(&raw[..], 1)).await?;
-    Ok(Some((next, packed.context("failed to pack a block")?)))
+    Ok(Some(Told { head, packed: packed.context("failed to pack a block")? }))
 }
 
 fn keep_judging(db: &StateDb, waiting: &Waiting, stop: &AtomicBool) {
@@ -144,6 +189,7 @@ fn tell(report: &Report, after: u64, up_to: u64, took: Duration) {
     info!(
         after,
         up_to,
+        hole = report.hole,
         blocks = report.blocks,
         told_blocks = report.told_blocks,
         transactions = report.txs,
@@ -151,6 +197,7 @@ fn tell(report: &Report, after: u64, up_to: u64, took: Duration) {
         counted = report.counted,
         other_result = report.other_result,
         other_sum = report.other_sum,
+        no_decimals = report.no_decimals,
         accounts = report.accounts,
         torn = report.torn,
         ended_otherwise = report.ended_otherwise,

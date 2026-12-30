@@ -4,7 +4,7 @@ use super::{Call, Effect, Key, Purse};
 use anyhow::{bail, ensure, Result};
 
 const MARK: &[u8; 4] = b"BRES";
-/// Two slots stand in front of the block: how far the engine has checked itself. We do that on our own.
+/// So many bytes stand in front of the block, see [`Head`].
 const AHEAD: usize = 16;
 /// Stands for a sum that the engine does not know.
 pub(super) const NO_SUM: u64 = u64::MAX;
@@ -29,18 +29,29 @@ pub(super) struct Frame<'a> {
     pub txs: Vec<([u8; 64], Effect<'a>)>,
 }
 
-/// The slot of a block, and that of its parent.
-pub(super) fn slots(raw: &[u8]) -> Result<(u64, u64)> {
-    let mut raw = Raw(raw);
-    raw.take(AHEAD)?;
-    ensure!(raw.take(MARK.len())? == MARK, "this is no block of the engine");
-    raw.u8()?;
-    Ok((raw.u64()?, raw.u64()?))
+/// Where a block stands, and what the engine says of itself in front of it.
+pub(super) struct Head {
+    pub slot: u64,
+    /// From this block on it was wrong, or it had to begin anew there and has not gone over it once more yet. 0 if all
+    /// is well.
+    pub wrong_from: u64,
+}
+
+impl Head {
+    pub(super) fn read(raw: &[u8]) -> Result<Self> {
+        let mut raw = Raw(raw);
+        // Up to here a second run has come to the same. We find that out on our own.
+        raw.u64()?;
+        let wrong_from = raw.u64()?;
+        ensure!(raw.take(MARK.len())? == MARK, "this is no block of the engine");
+        raw.u8()?;
+        Ok(Self { slot: raw.u64()?, wrong_from })
+    }
 }
 
 impl<'a> Frame<'a> {
     pub(super) fn read(raw: &'a [u8]) -> Result<Self> {
-        let (slot, _) = slots(raw)?;
+        let Head { slot, .. } = Head::read(raw)?;
         let mut raw = Raw(&raw[AHEAD + MARK.len()..]);
         let order = match raw.u8()? {
             1 => Order::Tables,

@@ -1,13 +1,13 @@
 //! Goes through all blocks between two exact slots with what the engine says of them.
 
 use super::frame::{Frame, Order, NO_SUM};
-use super::judge::{Judge, Stand};
+use super::judge::{Change, Judge, Stand};
 use super::{Call, Effect, Judged, Purse, PACKING};
 use crate::db::results::Results;
 use crate::db::{ChainBlock, Picture, StateDb};
 use crate::exact::{Key, KeyState};
 use crate::rpc::units::decimals_of;
-use crate::solana::{parse_transaction_with_lookup, ParsedTx};
+use crate::solana::{parse_transaction_with_lookup, ParsedTx, Rent, SYSVAR_RENT_ID};
 use crate::types::{decode_base58_32, StoredAccount, StoredTx, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WRAPPED_SOL_MINT};
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -19,12 +19,16 @@ use std::hash::{BuildHasher, Hasher};
 const INSTRUCTIONS_SYSVAR: Key = decode_base58_32("Sysvar1nstructions1111111111111111111111111");
 /// The engine does not know the decimals of the mint.
 const NO_DECIMALS: u8 = 255;
+const TOKEN_PROGRAMS: [Key; 2] = [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
 /// So many accounts are read at a time.
 const READ_AT_ONCE: usize = 8_192;
 
 /// What came of a window.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Report {
+    /// The last slot in front of which a block is missing, or of whose block not everything is known that it has written.
+    /// Nothing counts that came before.
+    pub hole: Option<u64>,
     pub blocks: usize,
     /// So many of them the engine has told.
     pub told_blocks: usize,
@@ -36,6 +40,8 @@ pub(super) struct Report {
     pub other_result: usize,
     /// Those that do not take just their fee.
     pub other_sum: usize,
+    /// Those with a mint whose decimals nobody knows.
+    pub no_decimals: usize,
     pub accounts: usize,
     pub torn: usize,
     pub ended_otherwise: usize,
@@ -54,7 +60,12 @@ struct Window<'a> {
     db: &'a StateDb,
     first: &'a Picture<'a>,
     last: &'a Picture<'a>,
+    rent: Rent,
     judge: Judge,
+    /// There was a hole, so what the accounts had in front of the window does not say what they had behind it.
+    has_hole: bool,
+    /// The blocks since then.
+    blocks: Vec<Block>,
     results: Results<'a>,
     /// Makes the fingerprints of the token accounts.
     state: KeyState,
@@ -73,23 +84,37 @@ pub(super) fn judge(
     last: &Picture<'_>,
     frames: &BTreeMap<u64, Vec<u8>>,
 ) -> Result<Report> {
+    let chain = db.chain_blocks(first.slot + 1, last.slot, usize::MAX)?;
+    let rent = last.exact_account(&SYSVAR_RENT_ID)?.and_then(|row| Rent::read(&row.data)).context("the rent is not known")?;
     let mut window = Window {
         db,
         first,
         last,
-        judge: Judge::default(),
+        rent,
+        judge: Judge::new(&rent),
+        has_hole: false,
+        blocks: Vec::with_capacity(chain.len()),
         results: db.results(),
         state: KeyState::default(),
         tables: RefCell::default(),
         decimals: HashMap::from([(WRAPPED_SOL_MINT, Some(9))]),
         next: 0,
-        report: Report::default(),
+        report: Report { blocks: chain.len(), ..Report::default() },
     };
-    let mut blocks = Vec::new();
-    for chain in db.chain_blocks(first.slot + 1, last.slot, usize::MAX)? {
-        blocks.push(window.go_through(&chain, frames.get(&chain.slot))?);
+    let mut parent = first.slot;
+    for chain in &chain {
+        if chain.parent_slot != parent {
+            window.begin_anew(chain.slot);
+        }
+        parent = chain.slot;
+        if !window.go_through(chain, frames.get(&chain.slot))? {
+            window.begin_anew(chain.slot);
+        }
     }
-    let Window { judge, state, mut report, .. } = window;
+    if parent != last.slot {
+        window.begin_anew(last.slot);
+    }
+    let Window { judge, state, mut blocks, mut report, .. } = window;
     let verdict = judge.verdict(|keys| stands(last, &state, keys))?;
     report.accounts = verdict.accounts;
     report.torn = verdict.torn;
@@ -137,25 +162,56 @@ fn purse_print(state: &KeyState, mint: &Key, owner: &Key, program: &Key) -> u64 
     hasher.finish().max(1)
 }
 
+/// Whether coins of this mint were made or burned by a transaction with these token accounts. The last piece does not
+/// count, there is never more of an NFT. Neither does wrapped SOL: its lamports show where it went.
+fn is_made(purses: &[Purse], mint: &Key) -> bool {
+    let sum = |of: fn(&Purse) -> Option<u64>| {
+        let amounts = purses.iter().filter(|purse| purse.mint == *mint).filter_map(of);
+        amounts.map(u128::from).sum::<u128>()
+    };
+    let (had, has) = (sum(Purse::had), sum(Purse::has));
+    had != has && had.max(has) > 1 && *mint != WRAPPED_SOL_MINT
+}
+
 impl<'a> Window<'a> {
-    fn go_through(&mut self, chain: &ChainBlock, frame: Option<&Vec<u8>>) -> Result<Block> {
-        let txs = self.db.txs_in(chain.slot)?;
+    /// Not everything is known that was written in front of `slot`, or in it. What has come from there, and whether
+    /// something has taken it back, does not have to show at the end.
+    fn begin_anew(&mut self, slot: u64) {
+        self.report.hole = Some(slot);
+        self.has_hole = true;
+        self.judge = Judge::new(&self.rent);
+        self.blocks.clear();
+        self.next = 0;
+    }
+
+    /// Hands the next block to the judge. False if we do not know everything that it could have written.
+    fn go_through(&mut self, chain: &ChainBlock, frame: Option<&Vec<u8>>) -> Result<bool> {
+        if self.db.exact.touch.is_unreadable(chain.slot) {
+            return Ok(false);
+        }
+        let Some(txs) = self.db.txs_in(chain.slot)? else {
+            return Ok(false);
+        };
+        let parse = |tx: &StoredTx| {
+            parse_transaction_with_lookup(&tx.raw, |key| self.table(key)).filter(|parsed| parsed.alt_resolved)
+        };
+        let Some(parsed) = txs.iter().map(parse).collect::<Option<Vec<ParsedTx>>>() else {
+            return Ok(false);
+        };
         let raw = frame.map(|frame| zstd::decode_all(frame.as_slice())).transpose().context("failed to unpack a block")?;
         let frame = raw.as_deref().map(Frame::read).transpose()?;
         // The engine can have run a block that the chain has left behind.
         let frame = frame.filter(|frame| (frame.slot, frame.blockhash) == (chain.slot, chain.blockhash));
-        self.report.blocks += 1;
         self.report.told_blocks += usize::from(frame.is_some());
         self.report.txs += txs.len();
         let order = frame.as_ref().map_or(Order::Solana, |frame| frame.order);
         let mut told: HashMap<[u8; 64], Effect<'_>> =
             frame.map(|frame| frame.txs.into_iter().collect()).unwrap_or_default();
 
-        let parsed: Vec<Option<ParsedTx>> =
-            txs.iter().map(|tx| parse_transaction_with_lookup(&tx.raw, |key| self.table(key))).collect();
-        let named = parsed.iter().flatten().flat_map(|tx| &tx.all_keys).filter(|key| **key != INSTRUCTIONS_SYSVAR);
+        let named = parsed.iter().flat_map(|tx| &tx.all_keys).filter(|key| **key != INSTRUCTIONS_SYSVAR);
         let new = self.judge.unknown(named);
-        for (key, stand) in new.iter().zip(stands(self.first, &self.state, &new)?) {
+        let had = if self.has_hole { vec![None; new.len()] } else { stands(self.first, &self.state, &new)? };
+        for (key, stand) in new.iter().zip(had) {
             self.judge.meet(*key, stand);
         }
 
@@ -167,24 +223,24 @@ impl<'a> Window<'a> {
         };
         let mut effects = Vec::with_capacity(told.len());
         for (tx, parsed) in txs.iter().zip(&parsed) {
-            let effect = match (told.remove(&tx.signature), parsed) {
-                (Some(effect), Some(parsed)) => self.take(tx, parsed, effect, order)?,
-                _ => None,
+            let effect = match told.remove(&tx.signature) {
+                Some(effect) => self.take(tx, parsed, effect, order)?,
+                None => None,
             };
-            if effect.is_none() {
-                let writes = parsed.iter().flat_map(|tx| &tx.writable);
-                self.judge.miss(writes);
-            }
-            if let Some(effect) = effect {
-                self.report.told += 1;
-                block.numbers.push(self.next);
-                effects.push(effect);
+            match effect {
+                Some(effect) => {
+                    self.report.told += 1;
+                    block.numbers.push(self.next);
+                    effects.push(effect);
+                }
+                None => self.judge.miss(parsed.writable.iter()),
             }
             self.next += 1;
         }
         let body = bincode::serialize(&effects).context("failed to encode what a block did")?;
         block.body = zstd::encode_all(body.as_slice(), PACKING).context("failed to pack what a block did")?;
-        Ok(block)
+        self.blocks.push(block);
+        Ok(true)
     }
 
     /// A lookup table with everything that was ever in it. It only grows, until it is closed.
@@ -207,7 +263,7 @@ impl<'a> Window<'a> {
         order: Order,
     ) -> Result<Option<Effect<'e>>> {
         let keys = &parsed.all_keys;
-        if !parsed.alt_resolved || effect.before.len() != keys.len() {
+        if effect.before.len() != keys.len() {
             return Ok(None);
         }
         if order == Order::Tables {
@@ -228,55 +284,59 @@ impl<'a> Window<'a> {
         }
         effect.place = tx.tx_index;
 
-        let mut stands: Vec<(Stand, Stand)> = Vec::with_capacity(keys.len());
-        stands.extend(effect.before.iter().map(|sum| {
+        let mut changes: Vec<Change> = Vec::with_capacity(keys.len());
+        changes.extend(effect.before.iter().map(|sum| {
             let stand = Stand { lamports: *sum, ..Stand::default() };
-            (stand, stand)
+            Change { before: stand, after: stand, made: false }
         }));
         for (account, sum) in &effect.after {
-            stands[usize::from(*account)].1.lamports = *sum;
+            changes[usize::from(*account)].after.lamports = *sum;
         }
         for purse in &effect.purses {
-            let (before, after) = &mut stands[usize::from(purse.account)];
+            let change = &mut changes[usize::from(purse.account)];
             let print = purse_print(&self.state, &purse.mint, &purse.owner, &purse.program());
-            for (stand, amount) in [(before, purse.had()), (after, purse.has())] {
+            for (stand, amount) in [(&mut change.before, purse.had()), (&mut change.after, purse.has())] {
                 if let Some(amount) = amount {
                     (stand.purse, stand.amount) = (print, amount);
                 }
             }
+            change.made |= is_made(&effect.purses, &purse.mint);
+        }
+        // Solana only looks for token accounts if the transaction names one of their programs.
+        if !keys.iter().any(|key| TOKEN_PROGRAMS.contains(key)) {
+            effect.purses.clear();
         }
 
-        let sum = |of: fn(&(Stand, Stand)) -> u64| stands.iter().map(|stand| u128::from(of(stand))).sum::<u128>();
+        let sum = |of: fn(&Change) -> u64| changes.iter().map(|change| u128::from(of(change))).sum::<u128>();
         let takes_its_fee = effect.fee == parsed.fee
-            && sum(|(before, _)| before.lamports) == sum(|(_, after)| after.lamports) + u128::from(parsed.fee);
+            && sum(|change| change.before.lamports) == sum(|change| change.after.lamports) + u128::from(parsed.fee);
         let ends_as_told = match self.results.of(tx.slot, tx.tx_index)? {
             (true, err) => is_same(err.as_deref(), effect.err),
             (false, _) => false,
         };
+        let mut has_decimals = true;
+        for purse in &mut effect.purses {
+            has_decimals &= self.name_decimals(purse);
+        }
         self.report.other_sum += usize::from(!takes_its_fee);
         self.report.other_result += usize::from(!ends_as_told);
-        let named = keys.iter().zip(&stands).filter(|(key, _)| **key != INSTRUCTIONS_SYSVAR);
-        self.judge.hear(named.map(|(key, (before, after))| (key, *before, *after)), takes_its_fee && ends_as_told);
-
-        // Solana only looks for token accounts if the transaction names one of their programs.
-        if !keys.iter().any(|key| [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].contains(key)) {
-            effect.purses.clear();
-        }
-        let mut purses = std::mem::take(&mut effect.purses);
-        purses.retain_mut(|purse| self.name_decimals(purse));
-        effect.purses = purses;
+        self.report.no_decimals += usize::from(!has_decimals);
+        let named = keys.iter().zip(changes).filter(|(key, _)| **key != INSTRUCTIONS_SYSVAR);
+        self.judge.hear(named, takes_its_fee && ends_as_told && has_decimals);
         Ok(Some(effect))
     }
 
-    /// Fills in the decimals if the engine did not know them. False if the mint does not exist.
+    /// Fills in the decimals if the engine did not know them, because the mint is gone by now. It can be so short-lived
+    /// that no exact slot has it, like the NFT of a position. Then an earlier transaction has told them. False if nobody
+    /// has.
     fn name_decimals(&mut self, purse: &mut Purse) -> bool {
         if purse.decimals != NO_DECIMALS {
+            self.decimals.insert(purse.mint, Some(purse.decimals));
             return true;
         }
         let known = self.decimals.entry(purse.mint).or_insert_with(|| {
-            let read = |picture: &Picture<'_>| picture.account(&purse.mint).ok().flatten();
-            let mint = read(self.last).or_else(|| read(self.first))?;
-            decimals_of(&mint)
+            let read = |picture: &Picture<'_>| decimals_of(&picture.account(&purse.mint).ok().flatten()?);
+            read(self.first).or_else(|| read(self.last))
         });
         known.map(|decimals| purse.decimals = decimals).is_some()
     }

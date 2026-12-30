@@ -4,7 +4,8 @@
 //! A block says nothing of that, and no peer tells it. Our own engine runs every transaction and hands out what it saw,
 //! block after block. But an engine can be wrong. So a block waits until the next layer of the exact accounts is there,
 //! and then everything between the two exact slots is held against the chain, see `judge.rs`. What does not fit is not
-//! told.
+//! told. What the chain can vouch for are the balances and the result. The units, the log, the calls and what was returned
+//! are the engine's word, of a transaction whose balances are right.
 //!
 //! Every block has one row, in a family of its own for each volume of the history. It goes with the volume at the latest,
 //! and earlier if the disk gets full, see `history.rs`.
@@ -193,10 +194,13 @@ impl StateDb {
         Ok(())
     }
 
-    /// The stored transactions of a block in their order.
-    fn txs_in(&self, slot: u64) -> Result<Vec<StoredTx>> {
-        let signatures = self.get_block(slot)?.map(|block| block.signatures).unwrap_or_default();
-        let signatures: Vec<[u8; 64]> = signatures.iter().filter_map(|text| decode_signature(text)).collect();
+    /// The stored transactions of a block in their order. `None` if one is missing: its row can name another block, which
+    /// the chain has left behind.
+    fn txs_in(&self, slot: u64) -> Result<Option<Vec<StoredTx>>> {
+        let Some(block) = self.get_block(slot)? else {
+            return Ok(None);
+        };
+        let signatures: Vec<[u8; 64]> = block.signatures.iter().filter_map(|text| decode_signature(text)).collect();
         let mut txs = Vec::with_capacity(signatures.len());
         for raw in self.tx_rows(&signatures)?.into_iter().flatten() {
             let tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
@@ -205,7 +209,7 @@ impl StateDb {
             }
         }
         txs.sort_by_key(|tx| tx.tx_index);
-        Ok(txs)
+        Ok((txs.len() == block.signatures.len()).then_some(txs))
     }
 
     /// The store at the newest exact slot, if that is after `slot` and all its rows are written.

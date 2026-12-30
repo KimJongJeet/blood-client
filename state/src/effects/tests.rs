@@ -1,10 +1,13 @@
 //! Tests of what counts of the engine's numbers, from its bytes to the store.
 
+use super::super::frame::Head;
 use super::super::judge::Judge;
-use super::super::listen::{is_ready, keep_asking, look, Waiting};
-use super::super::Effects;
+use super::super::listen::{is_ready, keep_asking, look, put, Told, Waiting};
+use super::super::{Effects, TOLD_WITHIN};
 use super::*;
+use crate::exact::Touches;
 use crate::exact_tests::layer;
+use crate::solana::rent_sysvar;
 use crate::types::{encode_pubkey, encode_signature, StoredBlock, ALT_PROGRAM_ID, SYSTEM_PROGRAM_ID};
 use axum::extract::Path;
 use axum::http::StatusCode;
@@ -124,9 +127,11 @@ fn a_block_is_read_as_the_engine_has_written_it() {
     let mut second = effect(&[1], &[]);
     (second.err, second.calls, second.log) = (Some("\"AccountNotFound\""), None, None);
     let txs = [([1; 64], first.clone()), ([2; 64], second.clone())];
-    let raw = frame(1, [105, 103], [9; 32], &txs);
+    let mut raw = frame(1, [105, 103], [9; 32], &txs);
+    (raw[0], raw[8]) = (90, 101);
 
-    assert_eq!(super::super::frame::slots(&raw).unwrap(), (105, 103));
+    let head = Head::read(&raw).unwrap();
+    assert_eq!((head.slot, head.wrong_from), (105, 101));
     let read = Frame::read(&raw).unwrap();
     assert_eq!((read.slot, read.blockhash, read.order), (105, [9; 32], Order::Tables));
     assert_eq!(read.txs, txs);
@@ -159,6 +164,8 @@ enum Said<'a> {
     Told(&'a [(Key, Stand, Stand)]),
     /// The same, but something else is wrong about it.
     Unfit(&'a [(Key, Stand, Stand)]),
+    /// The same, and all coins that came or went were made or burned.
+    Made(&'a [(Key, Stand, Stand)]),
     /// Nothing is said of a transaction that writes these.
     Missed(&'a [Key]),
 }
@@ -166,18 +173,27 @@ use Said::*;
 
 /// Which transactions count, how many accounts are torn, and how many end otherwise.
 fn judged(begin: &[(Key, Stand)], txs: &[Said<'_>], end: &[(Key, Stand)]) -> (Vec<bool>, usize, usize) {
-    let mut judge = Judge::default();
+    let mut judge = Judge::new(&Rent::read(&rent_sysvar(2_575).data).unwrap());
     begin.iter().for_each(|(key, stand)| judge.meet(*key, Some(*stand)));
+    // Of the others nobody knows what they had.
+    let others: Vec<Key> = judge.unknown(end.iter().map(|(key, _)| key));
+    others.iter().for_each(|key| judge.meet(*key, None));
     for tx in txs {
-        match tx {
-            Told(stands) => judge.hear(stands.iter().map(|(key, before, after)| (key, *before, *after)), true),
-            Unfit(stands) => judge.hear(stands.iter().map(|(key, before, after)| (key, *before, *after)), false),
-            Missed(keys) => judge.miss(keys.iter()),
-        }
+        let (stands, fits, made) = match tx {
+            Told(stands) => (stands, true, false),
+            Unfit(stands) => (stands, false, false),
+            Made(stands) => (stands, true, true),
+            Missed(keys) => {
+                judge.miss(keys.iter());
+                continue;
+            }
+        };
+        let changes = stands.iter().map(|(key, before, after)| (key, Change { before: *before, after: *after, made }));
+        judge.hear(changes, fits);
     }
     let end: HashMap<Key, Stand> = end.iter().copied().collect();
     let verdict = judge.verdict(|keys| Ok(keys.iter().map(|key| end.get(key).copied()).collect())).unwrap();
-    assert_eq!(verdict.accounts, begin.len());
+    assert_eq!(verdict.accounts, begin.len() + others.len());
     (verdict.counts, verdict.torn, verdict.ended_otherwise)
 }
 
@@ -250,6 +266,76 @@ fn what_was_in_an_emptied_account_is_proven_by_where_it_went() {
 }
 
 #[test]
+fn an_account_with_just_its_rent_left_is_like_an_emptied_one() {
+    let swept = |left: u64, went: u64| {
+        let begin = [(A, sol(9)), (B, sol(left + 5)), (C, sol(1))];
+        let txs = [
+            Told(&[(A, sol(9), sol(8)), (B, sol(left + 5), sol(left + 6))]),
+            Told(&[(B, sol(left + 6), sol(left)), (C, sol(1), sol(7))]),
+        ];
+        judged(&begin, &txs, &[(A, sol(8)), (B, sol(left)), (C, sol(1 + went))]).0
+    };
+    for left in [0, 128 * 2_575, (128 + 40) * 2_575, 128 * 6_960] {
+        assert_eq!(swept(left, 6), [true; 2]);
+        // More has come out of it than the engine says, so there was more in it, and it does not show there.
+        assert_eq!(swept(left, 7), [false; 2], "{left}");
+    }
+    // Any other sum depends on what was there before.
+    assert_eq!(swept(128 * 2_575 + 1, 7), [true, false]);
+
+    // If more is left than nothing, it could be too much, and the end does not show it.
+    let missed = |left: u64| {
+        let txs = [
+            Told(&[(A, sol(left + 5), sol(left)), (B, sol(1), sol(6))]),
+            Missed(&[A]),
+            Told(&[(A, sol(3), sol(2))]),
+        ];
+        judged(&[(A, sol(left + 5)), (B, sol(1))], &txs, &[(A, sol(2)), (B, sol(6))]).0
+    };
+    assert_eq!([missed(0), missed(128 * 2_575)], [[true, false, true], [false, false, true]]);
+
+    // Most token accounts always have just that. Whoever does not touch it has not taken anything out.
+    let rent = 293 * 6_960;
+    let txs = [Told(&[(A, sol(rent), sol(rent))]), Unfit(&[(A, sol(rent), sol(rent)), (B, sol(1), sol(2))])];
+    assert_eq!(judged(&[(A, sol(rent)), (B, sol(1))], &txs, &[(A, sol(rent)), (B, sol(2))]).0, [true, false]);
+}
+
+#[test]
+fn an_account_with_a_single_coin_left_is_like_an_emptied_one() {
+    let sold = |left: u64, went: u64| {
+        let begin = [(A, coins(9)), (B, coins(left + 5)), (C, coins(1))];
+        let txs = [
+            Told(&[(A, coins(9), coins(8)), (B, coins(left + 5), coins(left + 6))]),
+            Told(&[(B, coins(left + 6), coins(left)), (C, coins(1), coins(7))]),
+        ];
+        judged(&begin, &txs, &[(A, coins(8)), (B, coins(left)), (C, coins(1 + went))]).0
+    };
+    assert_eq!([sold(1, 6), sold(1, 7), sold(2, 7)], [vec![true; 2], vec![false; 2], vec![true, false]]);
+}
+
+#[test]
+fn burned_coins_count_only_if_all_is_proven_that_made_their_number() {
+    let begin = [(A, coins(0)), (B, coins(10))];
+    let txs = [
+        Told(&[(B, coins(10), coins(4)), (A, coins(0), coins(6))]),
+        Told(&[(A, coins(6), coins(6))]),
+        Made(&[(A, coins(6), coins(0))]),
+    ];
+    assert_eq!(judged(&begin, &txs, &[(A, coins(0)), (B, coins(4))]).0, [true; 3]);
+    // B has given more than the engine says, so there were more of them to burn.
+    assert_eq!(judged(&begin, &txs, &[(A, coins(0)), (B, coins(3))]).0, [false; 3]);
+
+    let of_one = |had: u64, txs: &[Said<'_>]| judged(&[(A, coins(had))], txs, &[(A, coins(0))]).0;
+    assert_eq!(of_one(6, &[Made(&[(A, coins(6), coins(0))])]), [true]);
+    // Nothing shows how many were burned first, how many were made, or how many came.
+    assert_eq!(of_one(6, &[Made(&[(A, coins(6), coins(2))]), Made(&[(A, coins(2), coins(0))])]), [false; 2]);
+    assert_eq!(judged(&[(A, coins(6))], &[Missed(&[A]), Made(&[(A, coins(9), coins(1))])], &[(A, coins(1))]).0, [false; 2]);
+    assert_eq!(judged(&[], &[Made(&[(A, coins(6), coins(0))])], &[(A, coins(0))]).0, [false]);
+    assert_eq!(of_one(0, &[Made(&[(A, coins(0), coins(6))]), Made(&[(A, coins(6), coins(0))])]), [false; 2]);
+    assert_eq!(of_one(0, &[Missed(&[A]), Made(&[(A, coins(6), coins(0))])]), [false; 2]);
+}
+
+#[test]
 fn nothing_counts_in_front_of_a_transaction_of_which_nothing_is_said() {
     let begin = [(A, sol(10)), (B, sol(1))];
     let txs = [
@@ -314,6 +400,7 @@ fn store() -> (TempDir, StateDb) {
     let mut mint = vec![0; 82];
     (mint[44], mint[45]) = (6, 1);
     let rows = [
+        (SYSVAR_RENT_ID, rent_sysvar(2_575)),
         (PAYER, row(SYSTEM_PROGRAM_ID, 1_000_000, Vec::new())),
         (FRIEND, row(SYSTEM_PROGRAM_ID, 50, Vec::new())),
         (LOOKER, row(SYSTEM_PROGRAM_ID, 90_000, Vec::new())),
@@ -356,6 +443,7 @@ fn raw(signature: [u8; 64], keys: &[Key], read_only: u8, tables: &[(Key, &[u8], 
 
 /// A recorded transaction, and what the engine says of it.
 struct Tx {
+    /// Empty if the block names it, but its row is not there.
     raw: Vec<u8>,
     /// How it has ended, if the peers have told that.
     ending: Option<Option<&'static str>>,
@@ -374,6 +462,7 @@ fn put_block(db: &StateDb, slot: u64, txs: &[Tx]) {
     let stored: Vec<StoredTx> = txs
         .iter()
         .enumerate()
+        .filter(|(_, tx)| !tx.raw.is_empty())
         .map(|(place, tx)| StoredTx {
             signature: signature(slot, place),
             slot,
@@ -394,7 +483,7 @@ fn put_block(db: &StateDb, slot: u64, txs: &[Tx]) {
         parent_slot: slot - 1,
         block_time: 1_800_000_000,
         tx_count: txs.len() as u32,
-        signatures: stored.iter().map(|tx| encode_signature(&tx.signature)).collect(),
+        signatures: (0..txs.len()).map(|place| encode_signature(&signature(slot, place))).collect(),
     };
     db.put_block_and_txs(&block, &stored).unwrap();
 }
@@ -616,6 +705,90 @@ fn a_block_that_the_engine_does_not_tell_is_no_reason_to_believe_what_was_before
 }
 
 #[test]
+fn nothing_counts_in_front_of_something_that_nobody_knows() {
+    let count = |change: &dyn Fn(&mut BTreeMap<u64, Vec<Tx>>)| {
+        let mut there = blocks();
+        change(&mut there);
+        let (report, counting, ..) = went(&there, &frames(&blocks()), &changes());
+        assert_eq!(report.counted, counting.concat().len());
+        (report.hole, counting.map(|places| places.len()))
+    };
+    assert_eq!(count(&|_| ()), (None, [1, 2, 1]));
+    // No block is there for one of the slots, and the next one names it.
+    let missing = |slot: u64| count(&|blocks| drop(blocks.remove(&slot)));
+    assert_eq!(missing(101), (Some(102), [0, 2, 1]));
+    assert_eq!(missing(102), (Some(103), [0, 0, 1]));
+    assert_eq!([103, 104].map(missing), [(Some(104), [0; 3]); 2]);
+    // A transaction of a block has no row, or one that nobody can read.
+    for raw in [Vec::new(), vec![7]] {
+        let without = |slot: u64| count(&|blocks| blocks.get_mut(&slot).unwrap()[0].raw = raw.clone());
+        assert_eq!(without(101), (Some(101), [0, 2, 1]));
+        assert_eq!(without(102), (Some(102), [0, 0, 1]));
+    }
+}
+
+#[test]
+fn nothing_counts_in_front_of_a_block_with_a_transaction_that_could_not_be_read() {
+    let blocks = blocks();
+    let (_dir, db) = store();
+    let first = db.settled_picture(0).unwrap();
+    blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
+    for (slot, unreadable) in [(101, true), (102, false)] {
+        db.exact.touch.record(&Touches { slot, parent: slot - 1, unreadable, ..Touches::default() });
+    }
+    db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
+    let report = judge(&db, &first, &db.settled_picture(X1).unwrap(), &frames(&blocks)).unwrap();
+    assert_eq!((report.hole, report.counted), (Some(101), 3));
+}
+
+#[test]
+fn a_mint_that_is_gone_before_the_next_exact_slot_has_its_decimals() {
+    const NFT: Key = [0x0B; 32];
+    const HOLDER: Key = [0x0C; 32];
+    let keys = [LOOKER, NFT, HOLDER, SPL_TOKEN_PROGRAM_ID];
+    let went = |decimals: [u8; 2]| {
+        let mut makes = effect(&[90_000, 0, 0, 1], &[(0, 65_000), (1, 10_000), (2, 10_000)]);
+        let mut burns = effect(&[65_000, 10_000, 10_000, 1], &[(0, 80_000), (1, 0), (2, 0)]);
+        makes.purses = vec![purse(2, NFT, LOOKER, [None, Some(1)])];
+        burns.purses = vec![purse(2, NFT, LOOKER, [Some(1), None])];
+        [&mut makes, &mut burns].into_iter().zip(decimals).for_each(|(said, known)| said.purses[0].decimals = known);
+        let (mut blocks, mut changes) = (blocks(), changes());
+        let txs = [makes, burns].into_iter().enumerate().map(|(place, said)| Tx {
+            raw: raw(signature(103, place), &keys, 1, &[]),
+            ending: Some(None),
+            said: Some(said),
+        });
+        blocks.insert(103, txs.collect());
+        changes[2].1.lamports = 80_000;
+        let (report, counting, _dir, db) = went(&blocks, &frames(&blocks), &changes);
+        let decimals = db.effects(103).unwrap().map_or_else(Vec::new, |effects| {
+            effects.read().unwrap().iter().flat_map(|effect| &effect.purses).map(|purse| purse.decimals).collect()
+        });
+        (report.no_decimals, counting[2].clone(), decimals)
+    };
+    // The engine reads the mint behind the transaction, and the second one has closed it.
+    assert_eq!(went([3, NO_DECIMALS]), (0, vec![0, 1], vec![3, 3]));
+    // If nobody has them, nothing is told, rather than all but that.
+    assert_eq!(went([NO_DECIMALS; 2]), (2, vec![], vec![]));
+}
+
+#[test]
+fn only_so_many_blocks_and_so_many_bytes_wait() {
+    let mut waiting = BTreeMap::new();
+    let mut slots_with = |slot, wrong_from| {
+        put(&mut waiting, Told { head: Head { slot, wrong_from }, packed: vec![7; 10] }, 30);
+        waiting.keys().copied().collect::<Vec<u64>>()
+    };
+    assert_eq!([1, 2, 3].map(|slot| slots_with(slot, 0))[2], [1, 2, 3]);
+    assert_eq!(slots_with(4, 0), [2, 3, 4]);
+    // The engine takes back what it has told from the third one on. What it tells later is right again.
+    assert_eq!(slots_with(5, 3), [2]);
+    assert_eq!(slots_with(6, 7), [2, 6]);
+    assert_eq!(slots_with(7, 0), [2, 6, 7]);
+    assert_eq!(slots_with(TOLD_WITHIN + 6, 0), [6, 7, TOLD_WITHIN + 6]);
+}
+
+#[test]
 fn a_window_is_judged_when_its_last_exact_slot_is_there() {
     let blocks = blocks();
     let (_dir, db) = store();
@@ -653,7 +826,7 @@ async fn node(blocks: Arc<Lock<BTreeMap<u64, Vec<u8>>>>, asked: Arc<Lock<Vec<u64
 }
 
 #[tokio::test]
-async fn the_engine_is_asked_for_one_block_after_the_other() {
+async fn the_engine_is_asked_for_every_block() {
     let raw = |slot: u64| frame(1, [slot, slot - 1], blockhash(slot), &[]);
     let told = Arc::new(Lock::new(BTreeMap::from([99, 101, 102, 104].map(|slot| (slot, raw(slot))))));
     let asked = Arc::new(Lock::default());
@@ -677,7 +850,10 @@ async fn the_engine_is_asked_for_one_block_after_the_other() {
         }
     };
     wait_for(104).await;
-    assert_eq!(asked.lock()[..4], [100, 101, 102, 104]);
+    // There was one, so it asks for the next two at once.
+    let mut first = asked.lock()[..3].to_vec();
+    first.sort_unstable();
+    assert_eq!(first, [100, 101, 102]);
     assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [101, 102, 104]);
     assert_eq!(zstd::decode_all(&waiting.lock()[&102][..]).unwrap(), raw(102));
 
@@ -687,10 +863,16 @@ async fn the_engine_is_asked_for_one_block_after_the_other() {
     told.lock().insert(105, raw(105));
     wait_for(105).await;
     assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [101, 102, 104, 105]);
+    // With this one the engine says that it was wrong before.
+    let mut takes_back = raw(106);
+    takes_back[8..16].copy_from_slice(&105u64.to_le_bytes());
+    told.lock().extend([(106, takes_back), (107, raw(107))]);
+    wait_for(107).await;
+    assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [101, 102, 104, 107]);
     // After a long pause the old ones are of no use any more.
     told.lock().insert(2_103, raw(2_103));
     wait_for(2_103).await;
-    assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [104, 105, 2_103]);
+    assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [104, 107, 2_103]);
     stop.store(true, Ordering::Release);
     asking.await.unwrap();
 }

@@ -9,7 +9,7 @@ use super::refusal::{
     commitment_param, missing_slots, no_params, slot_param, word_param, Refusal,
     ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED,
 };
-use super::transactions::{effect_of, note_of, TxForm};
+use super::transactions::{effect_of, has_balances, note_of, TxForm};
 use super::{
     encode_pubkey, ok_outcome, param_arr_get, CommitmentLevel, DispatchOutcome, RpcEngine,
     ERR_SERVER_ERROR, MAX_GET_BLOCKS_RANGE, RPC_API_VERSION,
@@ -112,7 +112,6 @@ impl BlockForm {
             details => {
                 let effects = db.effects(slot)?;
                 let list = effects.as_ref().map(Effects::read).transpose()?.unwrap_or_default();
-                let mut known = 0;
                 let mut transactions = Vec::with_capacity(block.signatures.len());
                 for text in &block.signatures {
                     let signature = decode_signature(text)
@@ -121,13 +120,13 @@ impl BlockForm {
                         format!("transaction {text} of slot {slot} is not recorded")
                     })?;
                     let effect = effect_of(&tx, &list);
-                    known += effect.iter().count();
                     transactions.push(if details == "accounts" {
                         self.transactions.write_accounts(&tx, effect, db)?
                     } else {
                         self.transactions.write(&tx, effect, db)?
                     });
                 }
+                let known = transactions.iter().filter(|tx| has_balances(&tx["meta"])).count();
                 answer["transactions"] = Value::Array(transactions);
                 note = note_of(effects.as_ref(), known);
             }
@@ -147,10 +146,7 @@ pub(super) fn is_lasting(answer: &Value, slot: u64, finalized: u64) -> bool {
     let parent_unknown = answer.get("previousBlockhash").and_then(Value::as_str)
         == Some(encode_pubkey(&NO_BLOCKHASH).as_str());
     let transactions = answer.get("transactions").and_then(Value::as_array);
-    let is_whole = |meta: &Value| {
-        let has_balances = meta["preBalances"].as_array().is_some_and(|sums| !sums.is_empty());
-        !meta.is_null() && (has_balances || slot + TOLD_WITHIN <= finalized)
-    };
+    let is_whole = |meta: &Value| !meta.is_null() && (has_balances(meta) || slot + TOLD_WITHIN <= finalized);
     slot <= finalized
         && !answer.is_null()
         && !parent_unknown
