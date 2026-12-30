@@ -2515,8 +2515,7 @@ impl StateDb {
         items: &[([u8; 32], &StoredAccount)],
         source: RowSource,
     ) -> Result<(u64, u64)> {
-        // Then rows come from snapshots only. What we have computed ourselves is never called exact.
-        let is_refused = || source == RowSource::Live && self.exact_slot() > 0;
+        let is_refused = || source == RowSource::Live && self.takes_snapshots_only();
         if is_refused() {
             return Ok((0, 0));
         }
@@ -2918,8 +2917,8 @@ impl StateDb {
         if keys.is_empty() {
             return Ok(0);
         }
-        // Once there is an exact slot, a row keeps its value at that slot and the mark stands beside it.
-        if self.exact_slot() > 0 {
+        // Then a row keeps its value, and the mark stands beside it.
+        if self.takes_snapshots_only() {
             self.exact.touch.mark(keys, slot);
             return Ok(keys.len() as u64);
         }
@@ -5138,6 +5137,17 @@ impl StateDb {
             && view.covers_all()
             && view.lost.is_empty()
             && self.exact.unfinished.lock().layers.is_empty()
+    }
+
+    /// From now on rows come from snapshots only, also as long as there is no exact slot yet.
+    pub fn take_snapshots_only(&self) {
+        self.exact.snapshots_only.store(true, Ordering::Release);
+    }
+
+    /// Whether that is so. What we have computed ourselves could be wrong, and once some layers have followed nobody
+    /// could tell such a row from the row of a layer any more.
+    pub fn takes_snapshots_only(&self) -> bool {
+        self.exact_slot() > 0 || self.exact.snapshots_only.load(Ordering::Acquire)
     }
 
     /// We know every account at the exact slot `slot`, but no layer of any peer follows it any more. What we know

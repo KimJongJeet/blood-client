@@ -146,9 +146,9 @@ fn a_layer_with_a_base_below_the_full_snapshot_is_refused() {
     let report = db.apply_layer(layer(80, 200, &[(A, sol(10))]), true).unwrap();
     assert!(report.started_over && !db.covers_all());
     assert!(read(&db, A).exact && !read(&db, B).exact && !read(&db, D).exact);
-    // A layer on the base of the full snapshot makes it whole again.
+    // Not even a layer on the base of the full snapshot makes it whole again.
     db.apply_layer(layer(100, 210, &[(A, sol(10)), (B, sol(0))]), true).unwrap();
-    assert!(db.covers_all() && read(&db, D).exact);
+    assert!(!db.covers_all() && !read(&db, D).exact);
     assert_eq!((lamports(&read(&db, B)), read(&db, B).exact), (None, true));
 }
 
@@ -624,6 +624,23 @@ fn if_a_full_snapshot_cannot_come_in_the_old_state_is_in_use_again() {
     assert_eq!((right(&db, A), right(&db, B)), (Some((Some(10), 200)), Some((Some(5), 200))));
     db.apply_layer(layer(100, 210, &[(A, sol(11))]), false).unwrap();
     assert_eq!((db.saved_exact_slot_for_tests(), right(&db, B)), (210, Some((Some(5), 210))));
+}
+
+#[test]
+fn after_a_fresh_start_the_lists_wait_for_a_new_full_snapshot() {
+    let (_dir, db) = with_full(&[(D, 1)]);
+    db.set_snapshot_ready(100).unwrap();
+    let (mint, alice) = ([5u8; 32], [6u8; 32]);
+    // A was opened after the full snapshot, and is closed before 300.
+    db.apply_layer(layer(100, 200, &[(A, token(mint, alice, 50))]), false).unwrap();
+    assert!(db.lists_exact());
+    // The link is missing, so we start over. Later another peer has a layer on the base of our full snapshot.
+    assert!(db.apply_layer(layer(250, 300, &[(B, sol(5))]), true).unwrap().started_over);
+    record(&db, 301, 300, &[B]);
+    db.apply_layer(layer(100, 301, &[(B, sol(6))]), false).unwrap();
+    // Nothing has told us that A is gone.
+    assert_eq!(db.get_owner_tokens(&alice, None, None, 10).unwrap().len(), 1);
+    assert!(!db.lists_exact() && !read(&db, A).exact);
 }
 
 #[test]

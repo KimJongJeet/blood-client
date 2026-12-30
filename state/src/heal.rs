@@ -292,6 +292,7 @@ impl Healer {
         cfg: HealConfig,
         times: Times,
     ) -> Result<Self> {
+        db.take_snapshots_only();
         let client = |policy| {
             Client::builder()
                 .redirect(policy)
@@ -1392,6 +1393,22 @@ mod tests {
         assert!(bench.round().await.unwrap());
         assert_eq!(bench.exact(&[A]), (2_000, vec![Some(2)]));
         assert!(kept.symlink_metadata().is_err(), "half a link is kept");
+    }
+
+    #[tokio::test]
+    async fn what_we_have_computed_before_the_first_layer_is_not_exact_after_the_second() {
+        let bench = bench(&[]);
+        // The engine says that there is no such account as A, and a block has written C.
+        bench.db.put_accounts_batch(&[(A, StoredAccount { slot: 2_050, ..account(0, 0, b"") })]).unwrap();
+        bench.db.mark_accounts_stale(&[C], 2_050).unwrap();
+        let layer = |slot| {
+            let mut layer = Layer::new(2_000, slot);
+            layer.add_file(1_999, file(&[has(B, slot)])).unwrap();
+            layer
+        };
+        bench.db.apply_layer(layer(2_040), false).unwrap();
+        bench.db.apply_layer(layer(2_100), false).unwrap();
+        assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![None, Some(2_100), None]));
     }
 
     #[tokio::test]

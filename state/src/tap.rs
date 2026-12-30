@@ -857,8 +857,8 @@ fn prepare_and_persist_block(
     };
 
     // 3. Account state maintenance: dirty-slot log while snapshot loads, live fast-path + stale once ready.
-    if db.exact_slot() > 0 {
-        // Rows come from snapshots only, and the marks of this block are already set.
+    if db.takes_snapshots_only() {
+        // The marks of this block are already set.
     } else if snapshot_active {
         let mut all_writable = Vec::new();
         for wkeys in &non_vote_writable_per_tx {

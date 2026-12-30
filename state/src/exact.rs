@@ -392,8 +392,12 @@ pub struct View {
 
 impl View {
     /// The full snapshot and the layers together know every account at X, except those in `lost`.
+    ///
+    /// After a fresh start that is over, even if a later layer has the base of the full snapshot. There can still be
+    /// rows of accounts that only the layers before the fresh start have listed, also in the lists, and no layer will
+    /// ever name those that have been closed.
     pub fn covers_all(&self) -> bool {
-        self.fits(self.full)
+        self.first == self.full + 1 && self.fits(self.full)
     }
 
     /// Whether that is so with a full snapshot of this slot.
@@ -929,6 +933,8 @@ pub struct ExactState {
     pub index_epoch: AtomicU64,
     /// The exact slot that no layer of any peer follows any more, 0 if there is none.
     pub stranded: AtomicU64,
+    /// Rows come from snapshots only, also while there is no exact slot yet.
+    pub snapshots_only: AtomicBool,
     pub touch: TouchIndex,
     /// Accounts that the runtime writes without a transaction, see `runtime_written`.
     pub runtime: ArcSwap<HashSet<Key>>,
@@ -958,6 +964,7 @@ impl ExactState {
             epoch: AtomicU64::new(0),
             index_epoch: AtomicU64::new(0),
             stranded: AtomicU64::new(0),
+            snapshots_only: AtomicBool::new(false),
             touch,
             runtime: ArcSwap::from_pointee(HashSet::new()),
             last: Mutex::default(),
@@ -1259,15 +1266,17 @@ pub mod tests {
         assert!(!view.exact(&k, None) && !view.partial(&k, None));
         assert!(!view.exact(&k, Some(&torn)));
 
-        view.full = 100;
+        (view.full, view.first) = (100, 101);
         assert!(view.exact(&k, Some(&from_full)) && view.exact(&k, None));
         // No layer starts at this full snapshot: what was closed since then is still in it.
-        view.full = 101;
+        (view.full, view.first) = (101, 102);
         assert!(view.exact(&k, Some(&from_layer)));
         assert!(!view.exact(&k, Some(&from_full)) && !view.exact(&k, None));
-        // A row of a layer before the last fresh start.
-        view.full = 100;
-        assert!(!view.exact(&k, Some(&account(150, 5, b""))));
+        // After a fresh start only the layers since then count, whatever their base is.
+        (view.full, view.first) = (100, 200);
+        assert!(view.exact(&k, Some(&from_layer)));
+        let before = account(150, 5, b"");
+        assert!([None, Some(&from_full), Some(&before)].iter().all(|row| !view.exact(&k, *row)));
 
         view.lost = Arc::new(HashMap::from([(k, 250)]));
         assert!(!view.exact(&k, Some(&from_layer)) && !view.exact(&k, None));
