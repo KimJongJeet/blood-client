@@ -2202,6 +2202,11 @@ pub async fn sync_epoch_stakes_from_manifest(
     let fallback_es = manager.epoch_schedule();
     let outcome = tokio::task::spawn_blocking(move || {
         if let Some(hdr) = bank_header {
+            if let Err(err) =
+                db_clone.note_bank_anchor(hdr.slot, hdr.block_height, hdr.transaction_count)
+            {
+                warn!(snapshot_slot, error = %err, "failed persisting block height from P2P manifest");
+            }
             if let Err(err) = db_clone.put_bank_supply(hdr.capitalization) {
                 warn!(
                     snapshot_slot,

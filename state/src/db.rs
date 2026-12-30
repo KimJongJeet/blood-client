@@ -21,6 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "height.rs"]
+mod height;
+pub use height::{BlockhashAge, ChainBlock, SlotState};
+
 pub const STAKE_PROGRAM_ID: [u8; 32] =
     decode_base58_32("Stake11111111111111111111111111111111111111");
 pub const SYSVAR_CLOCK_ID: [u8; 32] =
@@ -1470,6 +1474,8 @@ pub struct StateDb {
     account_write_lock: Mutex<()>,
     block_write_lock: Mutex<()>,
     proof_write_lock: Mutex<()>,
+    /// Block heights along the recorded blocks, see `height.rs`.
+    chain: height::Chain,
     hot_accounts: HotAccountCache,
     alt_cache: AltTableCache,
     pending_alt_reindex: RwLock<PendingAltReindex>,
@@ -1731,6 +1737,8 @@ impl StateDb {
             )
         };
 
+        let chain = height::Chain::load(&db)?;
+
         let hot_cache_mb = env_usize_opt("STATE_HOT_CACHE_MB").unwrap_or(HOT_ACCOUNT_DEFAULT_MB);
         let owner_token_cache_mb = env_usize_opt("STATE_OWNER_TOKEN_CACHE_MB").unwrap_or_else(|| {
             if hot_cache_mb >= 2048 {
@@ -1746,6 +1754,7 @@ impl StateDb {
             account_write_lock: Mutex::new(()),
             block_write_lock: Mutex::new(()),
             proof_write_lock: Mutex::new(()),
+            chain,
             hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
             alt_cache: AltTableCache::new(),
             pending_alt_reindex: RwLock::new(PendingAltReindex::default()),
@@ -3427,6 +3436,7 @@ impl StateDb {
         batch.put_cf(&cf_meta, META_BLOCKS_COUNT, new_blocks.to_le_bytes());
         batch.put_cf(&cf_meta, META_TXS_COUNT, new_txs.to_le_bytes());
         batch.put_cf(&cf_meta, META_SIGS_COUNT, new_sigs.to_le_bytes());
+        self.add_to_chain(&mut batch, block)?;
 
         self.db.write(batch)?;
 

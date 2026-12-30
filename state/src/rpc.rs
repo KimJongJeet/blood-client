@@ -5,6 +5,9 @@
 //! state, in-process `ScheduleManager` / `JitoRelay`, and localhost Blood Node /
 //! Blood SVM with zero external RPC calls (`X-Blood-Rpc-Calls: 0`).
 
+mod chain;
+
+use self::chain::{asks_for_newest, epoch_info, RecentBlockhash};
 use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
 use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
@@ -125,10 +128,8 @@ const SIMD_0525_SLOT_TIME_FEATURES: [([u8; 32], f64); 4] = [
 const LIVE_CACHE_TTL: Duration = Duration::from_millis(250);
 const BLOCKHASH_CACHE_TTL: Duration = Duration::from_millis(250);
 const FEES_CACHE_TTL: Duration = Duration::from_millis(350);
-const EPOCH_CACHE_TTL: Duration = Duration::from_millis(500);
 const WARM_REFRESH_LIVE_INTERVAL: Duration = Duration::from_millis(150);
 const WARM_REFRESH_BLOCKHASH_INTERVAL: Duration = Duration::from_millis(150);
-const WARM_REFRESH_EPOCH_INTERVAL: Duration = Duration::from_millis(300);
 const WARM_REFRESH_FEES_INTERVAL: Duration = Duration::from_millis(250);
 const WARM_REFRESH_TIMEOUT: Duration = Duration::from_millis(1_000);
 const SWR_STALE_WINDOW: Duration = Duration::from_secs(4);
@@ -474,8 +475,6 @@ struct HotTemplates {
     genesis_hash: HotTemplate,
     tip_accounts: HotTemplate,
     latest_blockhash: Option<HotTemplate>,
-    epoch_info: Option<HotTemplate>,
-    block_height: Option<HotTemplate>,
     priority_fee_estimate: Option<HotTemplate>,
     priority_fees_full: Option<HotTemplate>,
     fee_oracle_slot: u64,
@@ -483,7 +482,6 @@ struct HotTemplates {
     live: Option<HotTemplate>,
     overview: Option<HotTemplate>,
     last_live_slot: u64,
-    last_block_height: u64,
     last_blockhash: Option<String>,
     last_valid_block_height: u64,
     last_leader_region: Option<String>,
@@ -509,8 +507,6 @@ impl HotTemplates {
             genesis_hash: HotTemplate::static_bytes(&genesis_bytes, "blood-state"),
             tip_accounts: HotTemplate::static_bytes(&tips_bytes, "blood-jito"),
             latest_blockhash: None,
-            epoch_info: None,
-            block_height: None,
             priority_fee_estimate: None,
             priority_fees_full: None,
             fee_oracle_slot: 0,
@@ -518,7 +514,6 @@ impl HotTemplates {
             live: None,
             overview: None,
             last_live_slot: 0,
-            last_block_height: 0,
             last_blockhash: None,
             last_valid_block_height: 0,
             last_leader_region: None,
@@ -658,7 +653,6 @@ pub struct RpcEngine {
     live_cache: Arc<SwrCacheSlot>,
     blockhash_cache: Arc<SwrCacheSlot>,
     fees_cache: Arc<SwrCacheSlot>,
-    epoch_cache: Arc<SwrCacheSlot>,
     overview_cache: Arc<SwrCacheSlot>,
     alpenglow_cache: Arc<SwrCacheSlot>,
     votor_finalized_slot: AtomicU64,
@@ -683,69 +677,6 @@ fn fnv1a_hash_str(s: &str) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
-}
-
-fn build_latest_blockhash_result(
-    bh: &Value,
-    epoch_opt: Option<&Value>,
-    fallback_slot: u64,
-) -> Option<(Value, u64, String, u64)> {
-    let blockhash = bh
-        .get("blockhash")
-        .and_then(Value::as_str)
-        .filter(|s| decode_pubkey(s).is_some())?;
-    let slot = json_u64_any(bh, &["slot"]).unwrap_or(fallback_slot);
-    let left = json_u64_any(bh, &["left"]).unwrap_or(150);
-    let fallback_last_valid = json_u64_any(
-        bh,
-        &["valid_until_slot", "validUntilSlot", "lastValidBlockHeight"],
-    )
-    .unwrap_or_else(|| slot.saturating_add(left));
-
-    let last_valid_block_height = epoch_opt
-        .filter(|ep| ep.get("anchored").and_then(Value::as_bool) == Some(true))
-        .and_then(|ep| json_u64_any(ep, &["blockHeight", "block_height"]))
-        .map(|h| h.saturating_add(left))
-        .unwrap_or(fallback_last_valid);
-
-    let val = json!({
-        "context": {
-            "apiVersion": RPC_API_VERSION,
-            "slot": slot,
-        },
-        "value": {
-            "blockhash": blockhash,
-            "lastValidBlockHeight": last_valid_block_height,
-        }
-    });
-    Some((val, slot, blockhash.to_string(), last_valid_block_height))
-}
-
-fn build_epoch_info_result(epoch: &Value) -> Option<(Value, u64)> {
-    if epoch.get("anchored").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let (Some(slot), Some(block_height), Some(ep), Some(slot_index)) = (
-        json_u64_any(epoch, &["slot", "absoluteSlot"]),
-        json_u64_any(epoch, &["blockHeight", "block_height"]),
-        json_u64_any(epoch, &["epoch"]),
-        json_u64_any(epoch, &["slotIndex", "slot_index"]),
-    ) else {
-        return None;
-    };
-    let slots_in_epoch = json_u64_any(epoch, &["slotsInEpoch", "slots_in_epoch"])
-        .filter(|&v| v > 0)
-        .unwrap_or(432_000);
-    let tx_count = json_u64_any(epoch, &["transactionCount", "transaction_count"]);
-    let val = json!({
-        "absoluteSlot": slot,
-        "blockHeight": block_height,
-        "epoch": ep,
-        "slotIndex": slot_index,
-        "slotsInEpoch": slots_in_epoch,
-        "transactionCount": tx_count,
-    });
-    Some((val, block_height))
 }
 
 fn normalize_jito_region_hint(raw: &str) -> Option<String> {
@@ -803,11 +734,6 @@ fn build_blood_live_value(
     let epoch = es.get_epoch(slot);
     let slot_index = es.get_slot_index_in_epoch(slot);
     let slots_in_epoch = es.get_slots_in_epoch(epoch);
-    let block_height = if tpl.last_block_height > 0 {
-        tpl.last_block_height
-    } else {
-        slot
-    };
     let sched_status = schedule.status();
     let fees_obj = match tpl.last_fee_tiers {
         Some([min, economy, standard, fast, turbo, ultra, max]) => json!({
@@ -825,7 +751,7 @@ fn build_blood_live_value(
 
     json!({
         "slot": slot,
-        "blockHeight": block_height,
+        "blockHeight": db.block_height_at(db.indexed_slot()),
         "epoch": epoch,
         "slotIndex": slot_index,
         "slotsInEpoch": slots_in_epoch,
@@ -885,14 +811,9 @@ fn maybe_publish_blood_state(
         }),
         None => Value::Null,
     };
-    let block_height = if snap.last_block_height > 0 {
-        snap.last_block_height
-    } else {
-        slot
-    };
     let delta = json!({
         "slot": slot,
-        "blockHeight": block_height,
+        "blockHeight": db.block_height_at(db.indexed_slot()),
         "blockhash": snap.last_blockhash,
         "lastValidBlockHeight": if snap.last_valid_block_height > 0 { json!(snap.last_valid_block_height) } else { Value::Null },
         "fees": fees_json,
@@ -944,7 +865,6 @@ impl RpcEngine {
         let live_cache = SwrCacheSlot::new();
         let blockhash_cache = SwrCacheSlot::new();
         let fees_cache = SwrCacheSlot::new();
-        let epoch_cache = SwrCacheSlot::new();
         let overview_cache = SwrCacheSlot::new();
         let alpenglow_cache = SwrCacheSlot::new();
         let hub = Arc::new(ArcSwapOption::empty());
@@ -989,18 +909,12 @@ impl RpcEngine {
                             {
                                 let live_arc = bg_live.store(val, LIVE_CACHE_TTL).await;
                                 let live_slot = parse_live_slot(&live_arc).unwrap_or(0);
-                                let live_bh = parse_live_block_height(&live_arc).unwrap_or(0);
                                 let leader_region = parse_leader_region_hint(&live_arc);
                                 let ov_opt = bg_overview.peek_recent(Duration::from_secs(10)).await;
                                 bg_tpl.rcu(|old| {
                                     let mut next = (**old).clone();
                                     if live_slot > 0 {
                                         next.last_live_slot = next.last_live_slot.max(live_slot);
-                                    }
-                                    if live_bh > 0 && next.block_height.is_none() {
-                                        next.last_block_height = next.last_block_height.max(live_bh);
-                                        next.block_height =
-                                            HotTemplate::dynamic_value(&json!(live_bh), "blood-node");
                                     }
                                     next.last_leader_region = leader_region.clone();
                                     let live_payload = build_blood_live_value(
@@ -1026,7 +940,6 @@ impl RpcEngine {
                     let bg_node_url = normalized_node_url.clone();
                     let bg_send_key = normalized_send_key.clone();
                     let bg_bh = Arc::clone(&blockhash_cache);
-                    let bg_epoch = Arc::clone(&epoch_cache);
                     let bg_tpl = Arc::clone(&templates);
                     let bg_db = Arc::clone(&db);
                     let bg_sched = Arc::clone(&schedule);
@@ -1050,26 +963,18 @@ impl RpcEngine {
                             .await
                             {
                                 let bh_arc = bg_bh.store(val, BLOCKHASH_CACHE_TTL).await;
-                                let ep_opt = bg_epoch.peek_recent(SWR_CRITICAL_STALE_WINDOW).await;
-                                let fallback_slot =
-                                    bg_db.indexed_slot().max(bg_db.snapshot_slot());
-                                if let Some((res_val, slot, bh_str, lvh)) =
-                                    build_latest_blockhash_result(
-                                        &bh_arc,
-                                        ep_opt.as_deref(),
-                                        fallback_slot,
-                                    )
-                                {
-                                    let baked =
-                                        HotTemplate::dynamic_value(&res_val, "blood-node");
+                                if let Some(found) = RecentBlockhash::from_node(&bg_db, &bh_arc) {
+                                    let baked = HotTemplate::dynamic_value(
+                                        &found.to_result(),
+                                        "blood-node",
+                                    );
                                     bg_tpl.rcu(|old| {
                                         let mut next = (**old).clone();
                                         next.latest_blockhash = baked.clone();
-                                        if slot > 0 {
-                                            next.last_live_slot = next.last_live_slot.max(slot);
-                                        }
-                                        next.last_blockhash = Some(bh_str.clone());
-                                        next.last_valid_block_height = lvh;
+                                        next.last_live_slot = next.last_live_slot.max(found.slot);
+                                        next.last_blockhash = Some(found.hash.clone());
+                                        next.last_valid_block_height =
+                                            found.last_valid_block_height;
                                         next
                                     });
                                     maybe_publish_blood_state(&bg_hub, &bg_db, &bg_sched, &bg_tpl);
@@ -1079,71 +984,7 @@ impl RpcEngine {
                     }));
                 }
 
-                // Task 3: Independent `/market/rpc/epoch` refresher (300 ms)
-                {
-                    let bg_client = client.clone();
-                    let bg_node_url = normalized_node_url.clone();
-                    let bg_send_key = normalized_send_key.clone();
-                    let bg_epoch = Arc::clone(&epoch_cache);
-                    let bg_bh = Arc::clone(&blockhash_cache);
-                    let bg_tpl = Arc::clone(&templates);
-                    let bg_db = Arc::clone(&db);
-                    warm_refreshers.push(handle.spawn(async move {
-                        tokio::time::sleep(WARM_REFRESH_LIVE_INTERVAL).await;
-                        let mut interval = tokio::time::interval(WARM_REFRESH_EPOCH_INTERVAL);
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        loop {
-                            interval.tick().await;
-                            if let Ok(Some(val)) = tokio::time::timeout(
-                                WARM_REFRESH_TIMEOUT,
-                                fetch_node_json_with(
-                                    &bg_client,
-                                    &bg_node_url,
-                                    &bg_send_key,
-                                    "/market/rpc/epoch",
-                                    false,
-                                ),
-                            )
-                            .await
-                            {
-                                let ep_arc = bg_epoch.store(val, EPOCH_CACHE_TTL).await;
-                                if let Some((ep_val, bh)) = build_epoch_info_result(&ep_arc) {
-                                    let ep_tpl =
-                                        HotTemplate::dynamic_value(&ep_val, "blood-svm");
-                                    let bh_height_tpl =
-                                        HotTemplate::dynamic_value(&json!(bh), "blood-svm");
-                                    let cached_bh =
-                                        bg_bh.peek_recent(SWR_CRITICAL_STALE_WINDOW).await;
-                                    let fallback_slot =
-                                        bg_db.indexed_slot().max(bg_db.snapshot_slot());
-                                    let updated_bh = cached_bh.as_deref().and_then(|raw_bh| {
-                                        build_latest_blockhash_result(
-                                            raw_bh,
-                                            Some(ep_arc.as_ref()),
-                                            fallback_slot,
-                                        )
-                                    });
-                                    bg_tpl.rcu(|old| {
-                                        let mut next = (**old).clone();
-                                        next.epoch_info = ep_tpl.clone();
-                                        next.block_height = bh_height_tpl.clone();
-                                        next.last_block_height = bh;
-                                        if let Some((ref res_val, _, ref bh_str, lvh)) = updated_bh
-                                        {
-                                            next.latest_blockhash =
-                                                HotTemplate::dynamic_value(res_val, "blood-node");
-                                            next.last_blockhash = Some(bh_str.clone());
-                                            next.last_valid_block_height = lvh;
-                                        }
-                                        next
-                                    });
-                                }
-                            }
-                        }
-                    }));
-                }
-
-                // Task 4: Independent 0-hop `FeeOracle` + `/market/rpc/fees` + schedule + overview refresher (250 ms)
+                // Task 3: Independent 0-hop `FeeOracle` + `/market/rpc/fees` + schedule + overview refresher (250 ms)
                 {
                     let bg_client = client.clone();
                     let bg_node_url = normalized_node_url.clone();
@@ -1285,7 +1126,6 @@ impl RpcEngine {
             live_cache,
             blockhash_cache,
             fees_cache,
-            epoch_cache,
             overview_cache,
             alpenglow_cache,
             votor_finalized_slot: AtomicU64::new(0),
@@ -2190,9 +2030,7 @@ impl RpcEngine {
                 ))
             }
             "getSlot" => {
-                if !is_optional_config_params_raw(params_raw)
-                    || params_raw_has_finalized(params_raw)
-                {
+                if !asks_for_newest(params_raw) {
                     return None;
                 }
                 let local = self.head_slot_local();
@@ -2213,33 +2051,25 @@ impl RpcEngine {
                 Some((splice_rpc_result(id_raw, s.as_bytes()), source))
             }
             "getBlockHeight" => {
-                if !is_optional_config_params_raw(params_raw)
-                    || params_raw_has_finalized(params_raw)
-                {
+                if !asks_for_newest(params_raw) {
                     return None;
                 }
-                let entry = tpl.block_height.as_ref()?;
-                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
-                    return None;
-                }
-                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+                let height = self.db.block_height_at(self.db.indexed_slot())?;
+                let mut ibuf = itoa::Buffer::new();
+                let s = ibuf.format(height);
+                Some((splice_rpc_result(id_raw, s.as_bytes()), "blood-state"))
             }
             "getEpochInfo" => {
-                if !is_optional_config_params_raw(params_raw)
-                    || params_raw_has_finalized(params_raw)
-                {
+                let slot = self.db.indexed_slot();
+                if slot == 0 || !asks_for_newest(params_raw) {
                     return None;
                 }
-                let entry = tpl.epoch_info.as_ref()?;
-                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
-                    return None;
-                }
-                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+                let info = epoch_info(&self.db, &self.schedule, slot);
+                let info = serde_json::to_vec(&info).ok()?;
+                Some((splice_rpc_result(id_raw, &info), "blood-state"))
             }
             "getLatestBlockhash" => {
-                if !is_optional_config_params_raw(params_raw)
-                    || params_raw_has_finalized(params_raw)
-                {
+                if !asks_for_newest(params_raw) {
                     return None;
                 }
                 let entry = tpl.latest_blockhash.as_ref()?;
@@ -2450,16 +2280,6 @@ impl RpcEngine {
     async fn cached_priority_fee(&self) -> Option<Arc<Value>> {
         self.get_cached_json(&self.fees_cache, "/market/rpc/fees", FEES_CACHE_TTL, false)
             .await
-    }
-
-    async fn cached_epoch(&self) -> Option<Arc<Value>> {
-        self.get_cached_json(
-            &self.epoch_cache,
-            "/market/rpc/epoch",
-            EPOCH_CACHE_TTL,
-            false,
-        )
-        .await
     }
 
     /// Returns the highest known slot by taking `max(cached_node_slot, db_head_slot)`
@@ -3069,289 +2889,6 @@ impl RpcEngine {
             return ok_outcome(id, json!(out_slot), source);
         }
         err_outcome(id, ERR_SERVER_ERROR, "Live slot unavailable", "blood-node")
-    }
-
-    async fn rpc_get_block_height(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 0)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm"),
-        };
-        if let Some(epoch) = self.cached_epoch().await {
-            if epoch.get("anchored").and_then(Value::as_bool) == Some(true) {
-                if let Some(bh) = json_u64_any(&epoch, &["blockHeight", "block_height"]) {
-                    let tip_slot = json_u64_any(&epoch, &["slot", "absoluteSlot"])
-                        .unwrap_or_else(|| self.head_slot_local().max(bh));
-                    if commitment == CommitmentLevel::Finalized {
-                        let fin_slot = self.resolve_finalized_slot(tip_slot).await;
-                        let fin_bh = compute_anchored_block_height(fin_slot, Some((tip_slot, bh)));
-                        return ok_outcome(id, json!(fin_bh), "blood-svm");
-                    }
-                    let val = json!(bh);
-                    if let Some(baked) = HotTemplate::dynamic_value(&val, "blood-svm") {
-                        self.templates.rcu(|old| {
-                            let mut next = (**old).clone();
-                            next.block_height = Some(baked.clone());
-                            next.last_block_height = bh;
-                            next
-                        });
-                    }
-                    return ok_outcome(id, val, "blood-svm");
-                }
-            }
-        }
-        if let Some(live) = self.cached_live().await {
-            if let Some(bh) = parse_live_block_height(&live) {
-                if commitment == CommitmentLevel::Finalized {
-                    let tip_slot = parse_live_slot(&live).unwrap_or(bh);
-                    let fin_slot = self.resolve_finalized_slot(tip_slot).await;
-                    let fin_bh = bh.saturating_sub(tip_slot.saturating_sub(fin_slot));
-                    return ok_outcome(id, json!(fin_bh), "blood-node");
-                }
-                return ok_outcome(id, json!(bh), "blood-node");
-            }
-        }
-        let local = self.head_slot_local();
-        if local > 0 {
-            let out_bh = if commitment == CommitmentLevel::Finalized {
-                self.resolve_finalized_slot(local).await
-            } else {
-                local
-            };
-            return ok_outcome(id, json!(out_bh), "blood-state");
-        }
-        err_outcome(
-            id,
-            ERR_SERVER_ERROR,
-            "Block height unavailable",
-            "blood-node",
-        )
-    }
-
-    async fn rpc_get_epoch_info(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm");
-        }
-        if let Some(epoch) = self.cached_epoch().await {
-            if let Some((val, bh)) = build_epoch_info_result(&epoch) {
-                if let Some(baked) = HotTemplate::dynamic_value(&val, "blood-svm") {
-                    self.templates.rcu(|old| {
-                        let mut next = (**old).clone();
-                        next.epoch_info = Some(baked.clone());
-                        next.last_block_height = bh;
-                        next
-                    });
-                }
-                return ok_outcome(id, val, "blood-svm");
-            }
-        }
-
-        let (live_slot, live_height) = match self.cached_live().await {
-            Some(live) => (parse_live_slot(&live), parse_live_block_height(&live)),
-            None => (None, None),
-        };
-        let local = self.head_slot_local();
-        let (slot, source) = match live_slot {
-            Some(s) => (s, "blood-node"),
-            None if local > 0 => (local, "blood-state"),
-            None => {
-                return err_outcome(
-                    id,
-                    ERR_SERVER_ERROR,
-                    "Epoch info unavailable",
-                    "blood-node",
-                );
-            }
-        };
-        let es = self.schedule.epoch_schedule();
-        let ep = es.get_epoch(slot);
-        let slot_index = es.get_slot_index_in_epoch(slot);
-        let slots_in_epoch = es.get_slots_in_epoch(ep);
-        let block_height = live_height.unwrap_or(slot);
-
-        ok_outcome(
-            id,
-            json!({
-                "absoluteSlot": slot,
-                "blockHeight": block_height,
-                "epoch": ep,
-                "slotIndex": slot_index,
-                "slotsInEpoch": slots_in_epoch,
-                "transactionCount": Value::Null,
-            }),
-            source,
-        )
-    }
-
-    async fn rpc_get_latest_blockhash(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-node");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 0)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-node"),
-        };
-
-        if commitment == CommitmentLevel::Finalized {
-            let tip_slot = self.current_slot().await.max(self.head_slot_local());
-            let fin_slot = self.resolve_finalized_slot(tip_slot).await;
-            let anchor = self.resolve_block_height_anchor().await;
-            let db = Arc::clone(&self.db);
-            let fin_blk = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(u64, String)>> {
-                let floor = fin_slot.saturating_sub(128);
-                let mut s = fin_slot;
-                loop {
-                    if let Some(blk) = db.get_block(s)? {
-                        if !blk.blockhash.is_empty() {
-                            return Ok(Some((blk.slot, blk.blockhash)));
-                        }
-                    }
-                    if s == floor || s == 0 {
-                        break;
-                    }
-                    s -= 1;
-                }
-                Ok(None)
-            })
-            .await;
-
-            if let Ok(Ok(Some((blk_slot, blk_hash)))) = fin_blk {
-                let last_valid = compute_anchored_block_height(blk_slot, anchor).saturating_add(150);
-                return ok_outcome(
-                    id,
-                    json!({
-                        "context": {
-                            "apiVersion": RPC_API_VERSION,
-                            "slot": blk_slot,
-                        },
-                        "value": {
-                            "blockhash": blk_hash,
-                            "lastValidBlockHeight": last_valid,
-                        }
-                    }),
-                    "blood-state",
-                );
-            }
-            // Fall back to cached blockhash with finalized slot context if local block history
-            // hasn't retained `fin_slot` yet.
-            let (bh_opt, epoch_opt) = tokio::join!(self.cached_blockhash(), self.cached_epoch());
-            if let Some(bh) = bh_opt {
-                if let Some((_, slot, bh_str, lvh)) = build_latest_blockhash_result(
-                    &bh,
-                    epoch_opt.as_deref(),
-                    self.head_slot_local(),
-                ) {
-                    let lag = slot.saturating_sub(fin_slot);
-                    return ok_outcome(
-                        id,
-                        json!({
-                            "context": {
-                                "apiVersion": RPC_API_VERSION,
-                                "slot": fin_slot,
-                            },
-                            "value": {
-                                "blockhash": bh_str,
-                                "lastValidBlockHeight": lvh.saturating_sub(lag),
-                            }
-                        }),
-                        "blood-node",
-                    );
-                }
-            }
-            return err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Finalized blockhash unavailable",
-                "blood-state",
-            );
-        }
-
-        let (bh_opt, epoch_opt) = tokio::join!(self.cached_blockhash(), self.cached_epoch());
-        let Some(bh) = bh_opt else {
-            return err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Latest blockhash unavailable",
-                "blood-node",
-            );
-        };
-        let Some((val, slot, bh_str, lvh)) = build_latest_blockhash_result(
-            &bh,
-            epoch_opt.as_deref(),
-            self.head_slot_local(),
-        ) else {
-            return err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Invalid blockhash payload from local node",
-                "blood-node",
-            );
-        };
-
-        if let Some(baked) = HotTemplate::dynamic_value(&val, "blood-node") {
-            self.templates.rcu(|old| {
-                let mut next = (**old).clone();
-                next.latest_blockhash = Some(baked.clone());
-                if slot > 0 {
-                    next.last_live_slot = next.last_live_slot.max(slot);
-                }
-                next.last_blockhash = Some(bh_str.clone());
-                next.last_valid_block_height = lvh;
-                next
-            });
-        }
-
-        ok_outcome(id, val, "blood-node")
-    }
-
-    async fn rpc_is_blockhash_valid(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(hash) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid blockhash parameter", "blood-node");
-        };
-        if decode_pubkey(hash).is_none() {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid blockhash parameter", "blood-node");
-        }
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-node");
-        }
-
-        let Some(raw) = self
-            .fetch_node_json(&format!("/blockhash/{hash}"), true)
-            .await
-        else {
-            return err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Blockhash validity check unavailable",
-                "blood-node",
-            );
-        };
-        let Some(valid) = raw.get("valid").and_then(Value::as_bool) else {
-            return err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Invalid blockhash validity response from local node",
-                "blood-node",
-            );
-        };
-        let slot = match json_u64_any(&raw, &["slot"]).filter(|&s| s > 0) {
-            Some(s) => s,
-            None => self.current_slot().await,
-        };
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": slot,
-                },
-                "value": valid,
-            }),
-            "blood-node",
-        )
     }
 
     // -----------------------------------------------------------------------
@@ -5446,9 +4983,6 @@ impl RpcEngine {
             }
         }
 
-        // Resolve live epoch/slot blockHeight anchor before building the response.
-        let anchor = self.resolve_block_height_anchor().await;
-
         let db = Arc::clone(&self.db);
         let td_owned = tx_details.to_string();
         let enc_owned = encoding.to_string();
@@ -5474,7 +5008,6 @@ impl RpcEngine {
             }
             let previous_blockhash = parent_hash.unwrap_or_default();
 
-            let block_height = compute_anchored_block_height(blk.slot, anchor);
             let block_time = if blk.block_time > 0 {
                 json!(blk.block_time)
             } else {
@@ -5482,6 +5015,7 @@ impl RpcEngine {
             };
 
             let mut obj = Map::new();
+            let block_height = db.block_height_at(blk.slot);
             obj.insert("blockHeight".to_string(), json!(block_height));
             obj.insert("blockTime".to_string(), block_time);
             obj.insert("blockhash".to_string(), json!(blk.blockhash));
@@ -5578,57 +5112,6 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
     // Zero-Index Standard Solana RPC Methods (Rent, Genesis, Schedule, Votes, Block Ranges)
     // -----------------------------------------------------------------------
-
-    async fn resolve_block_height_anchor(&self) -> Option<(u64, u64)> {
-        if let Some(ep) = self.epoch_cache.peek_recent(SWR_CRITICAL_STALE_WINDOW).await {
-            if ep.get("anchored").and_then(Value::as_bool) == Some(true) {
-                if let (Some(slot), Some(bh)) = (
-                    json_u64_any(&ep, &["slot", "absoluteSlot"]),
-                    json_u64_any(&ep, &["blockHeight", "block_height"]),
-                ) {
-                    if slot > 0 && bh > 0 && slot >= bh {
-                        return Some((slot, bh));
-                    }
-                }
-            }
-        }
-
-        {
-            let tpl = self.templates.load();
-            if tpl.last_live_slot > 0
-                && tpl.last_block_height > 0
-                && tpl.last_live_slot >= tpl.last_block_height
-            {
-                return Some((tpl.last_live_slot, tpl.last_block_height));
-            }
-        }
-
-        if let Some(ep) = self.cached_epoch().await {
-            if ep.get("anchored").and_then(Value::as_bool) == Some(true) {
-                if let (Some(slot), Some(bh)) = (
-                    json_u64_any(&ep, &["slot", "absoluteSlot"]),
-                    json_u64_any(&ep, &["blockHeight", "block_height"]),
-                ) {
-                    if slot > 0 && bh > 0 && slot >= bh {
-                        return Some((slot, bh));
-                    }
-                }
-            }
-        }
-
-        if let Some(live) = self.cached_live().await {
-            if let (Some(slot), Some(bh)) = (
-                parse_live_slot(&live),
-                json_u64_any(&live, &["blockHeight", "block_height"]).filter(|&v| v > 0),
-            ) {
-                if slot >= bh {
-                    return Some((slot, bh));
-                }
-            }
-        }
-
-        None
-    }
 
     fn rpc_get_minimum_balance_for_rent_exemption(
         &self,
@@ -6624,27 +6107,6 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
     // Additional Standard Solana JSON-RPC Methods (Full Ecosystem Compatibility)
     // -----------------------------------------------------------------------
-
-    async fn rpc_get_transaction_count(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 0)) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        if let Some(epoch) = self.cached_epoch().await {
-            if let Some(tc) = json_u64_any(&epoch, &["transactionCount", "transaction_count"]) {
-                return ok_outcome(id, json!(tc), "blood-svm");
-            }
-        }
-        let db = Arc::clone(&self.db);
-        let count = tokio::task::spawn_blocking(move || {
-            db.stats(SnapshotProgress::default()).txs_count
-        })
-        .await
-        .unwrap_or(0);
-        ok_outcome(id, json!(count), "blood-state")
-    }
 
     async fn rpc_get_fee_for_message(&self, id: Value, params: &Value) -> DispatchOutcome {
         let Some(msg_b64) = param_arr_get(params, 0).and_then(Value::as_str) else {
@@ -10317,25 +9779,18 @@ impl RpcEngine {
         );
         let fallback_slot = self.head_slot_local();
         let live_slot = live_opt.as_deref().and_then(parse_live_slot).unwrap_or(0);
-        let live_bh = live_opt
+        let recent = bh_opt
             .as_deref()
-            .and_then(parse_live_block_height)
-            .unwrap_or(0);
-        let parsed_bh = bh_opt
-            .as_deref()
-            .and_then(|raw| build_latest_blockhash_result(raw, None, fallback_slot));
+            .and_then(|raw| RecentBlockhash::from_node(&self.db, raw));
 
         let mut next = (**self.templates.load()).clone();
         if live_slot > 0 {
             next.last_live_slot = next.last_live_slot.max(live_slot);
         }
-        if live_bh > 0 {
-            next.last_block_height = next.last_block_height.max(live_bh);
-        }
-        if let Some((_, s, bh_str, lvh)) = parsed_bh {
-            next.last_live_slot = next.last_live_slot.max(s);
-            next.last_blockhash = Some(bh_str);
-            next.last_valid_block_height = lvh;
+        if let Some(recent) = recent {
+            next.last_live_slot = next.last_live_slot.max(recent.slot);
+            next.last_blockhash = Some(recent.hash);
+            next.last_valid_block_height = recent.last_valid_block_height;
         }
         if let Some(ref f) = fees_opt {
             next.last_fee_tiers = Some([
@@ -10369,7 +9824,6 @@ impl RpcEngine {
                 let mut updated = (**old).clone();
                 updated.live = Some(baked.clone());
                 updated.last_live_slot = updated.last_live_slot.max(next.last_live_slot);
-                updated.last_block_height = updated.last_block_height.max(next.last_block_height);
                 if next.last_blockhash.is_some() {
                     updated.last_blockhash = next.last_blockhash.clone();
                     updated.last_valid_block_height = next.last_valid_block_height;
@@ -11495,54 +10949,6 @@ fn is_empty_object_or_null_params_raw(params_raw: Option<&str>) -> bool {
     false
 }
 
-/// Checks whether raw JSON `params` is empty/null, `[null]`, or `[{...}]` (a single optional config object).
-fn is_optional_config_params_raw(params_raw: Option<&str>) -> bool {
-    if is_empty_or_null_params_raw(params_raw) {
-        return true;
-    }
-    let Some(s) = params_raw.map(str::trim) else {
-        return true;
-    };
-    let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) else {
-        return false;
-    };
-    let t = inner.trim();
-    if t == "null" {
-        return true;
-    }
-    // Single config object `[ {...} ]` without a second top-level array element:
-    if t.starts_with('{') && t.ends_with('}') {
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut escape = false;
-        for (idx, b) in t.bytes().enumerate() {
-            if in_str {
-                if escape {
-                    escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-                continue;
-            }
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        // Must be the very last character (no `, {...}` trailing item).
-                        return idx + 1 == t.len();
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
 #[inline]
 fn splice_rpc_result(id_raw: &str, result_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + id_raw.len() + result_bytes.len());
@@ -11596,14 +11002,6 @@ fn parse_fast_get_balance_pubkey(params_raw: Option<&str>) -> Option<[u8; 32]> {
         }
     }
     decode_pubkey(pk_str)
-}
-
-#[inline]
-fn params_raw_has_finalized(params_raw: Option<&str>) -> bool {
-    let Some(raw) = params_raw else {
-        return false;
-    };
-    raw.contains("\"finalized\"") || raw.contains("\"root\"") || raw.contains("\"max\"")
 }
 
 #[inline]
@@ -12739,12 +12137,6 @@ fn parse_live_slot(raw: &Value) -> Option<u64> {
     }
 }
 
-fn parse_live_block_height(raw: &Value) -> Option<u64> {
-    json_u64_any(raw, &["blockHeight", "block_height"])
-        .filter(|&v| v > 0)
-        .or_else(|| parse_live_slot(raw))
-}
-
 #[inline]
 fn svm_bank_hash_verified(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else {
@@ -13073,18 +12465,6 @@ fn format_stored_tx_as_rpc(
     })
 }
 
-fn compute_anchored_block_height(slot: u64, anchor: Option<(u64, u64)>) -> u64 {
-    if let Some((anchor_slot, anchor_bh)) = anchor {
-        if anchor_slot > 0 && anchor_bh > 0 && anchor_slot >= anchor_bh {
-            let offset = anchor_slot - anchor_bh;
-            if slot >= offset {
-                return slot - offset;
-            }
-        }
-    }
-    slot
-}
-
 fn extract_vote_account_commission(data: &[u8]) -> Option<u8> {
     if data.len() < 4 {
         return None;
@@ -13363,7 +12743,7 @@ fn format_svm_block_as_rpc(slot: u64, raw: &Value, tx_details: &str) -> Option<V
     let block_time = at_ms.map(|v| if v > 1_000_000_000_000 { v / 1000 } else { v });
 
     let mut out = Map::new();
-    out.insert("blockHeight".to_string(), json!(blk_slot));
+    out.insert("blockHeight".to_string(), Value::Null);
     out.insert("blockTime".to_string(), json!(block_time));
     out.insert("blockhash".to_string(), json!(blockhash));
     out.insert("parentSlot".to_string(), json!(parent_slot));
@@ -15067,8 +14447,10 @@ mod tests {
     #[tokio::test]
     async fn health_version_slot_epoch_and_blockhash_cached() {
         let (mock_url, counters) = spawn_mock_node("secret-key", String::new(), String::new()).await;
-        let (engine, _db, _dir) = build_engine(mock_url, "secret-key");
+        let (engine, db, _dir) = build_engine(mock_url, "secret-key");
         let headers = HeaderMap::new();
+        // The heights that the node and the engine tell are not true, only the one of the manifest is.
+        db.note_bank_anchor(320_000_500, 300_000_400, 5_000_000).unwrap();
 
         // Batch of 5 hot methods
         let payload = serde_json::to_vec(&json!([
@@ -15092,15 +14474,16 @@ mod tests {
         assert_eq!(arr[1]["result"]["blood-svm"], true);
         assert_eq!(arr[2]["result"], 320_000_500u64);
         assert_eq!(arr[3]["result"]["epoch"], 740u64);
-        assert_eq!(arr[3]["result"]["blockHeight"], 298_000_123u64);
+        assert_eq!(arr[3]["result"]["blockHeight"], 300_000_400u64);
+        assert_eq!(arr[3]["result"]["transactionCount"], 5_000_000u64);
         assert_eq!(
             arr[4]["result"]["value"]["blockhash"],
             encode_pubkey(&[0x55u8; 32])
         );
-        // Anchored epoch blockHeight (298_000_123) + left (142) = 298_000_265
+        // The height of its block and 150 more.
         assert_eq!(
             arr[4]["result"]["value"]["lastValidBlockHeight"],
-            298_000_265u64
+            300_000_550u64
         );
 
         // Second call within 250ms TTL must hit in-memory cache (no extra /live or /blockhash fetches).
@@ -15910,19 +15293,6 @@ mod tests {
                 }),
             )
             .route(
-                "/market/rpc/epoch",
-                get(|| async {
-                    Json(json!({
-                        "slot": 400_000_100u64,
-                        "blockHeight": 380_000_100u64,
-                        "epoch": 920u64,
-                        "slotIndex": 100u64,
-                        "slotsInEpoch": 432_000u64,
-                        "anchored": true
-                    }))
-                }),
-            )
-            .route(
                 "/market/rpc/fees",
                 get(|| async {
                     Json(json!({
@@ -15951,12 +15321,11 @@ mod tests {
 
         let (engine, db, _dir) = build_engine(format!("http://{addr}"), "k");
 
-        // 1. Wait ~220 ms with zero incoming RPC requests: proactive 150 ms warm refresher must populate all 4 caches.
+        // 1. Wait ~220 ms with zero incoming RPC requests: proactive 150 ms warm refresher must populate all 3 caches.
         tokio::time::sleep(Duration::from_millis(230)).await;
         assert!(live_hits.load(Ordering::SeqCst) >= 1);
         assert!(engine.live_cache.entry.read().await.is_some());
         assert!(engine.blockhash_cache.entry.read().await.is_some());
-        assert!(engine.epoch_cache.entry.read().await.is_some());
         assert!(engine.fees_cache.entry.read().await.is_some());
 
         // 2. getSlot must take max(cached_node_slot, db.indexed_slot()) to reflect live BTAP tip immediately.
@@ -17169,10 +16538,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rpc_get_block_hydrates_real_txs_previous_blockhash_and_anchored_height() {
+    async fn rpc_get_block_hydrates_real_txs_previous_blockhash_and_height() {
         let (mock_url, _) = spawn_mock_node("k", String::new(), String::new()).await;
         let (engine, db, _dir) = build_engine(mock_url, "k");
         let headers = HeaderMap::new();
+        db.note_bank_anchor(320_000_499, 300_000_399, 5_000_000).unwrap();
 
         let parent_bh = encode_pubkey(&[0x44u8; 32]);
         let child_bh = encode_pubkey(&[0x55u8; 32]);
@@ -17227,7 +16597,7 @@ mod tests {
         let blk_full = &res_gb[0]["result"];
         assert_eq!(blk_full["blockhash"], child_bh);
         assert_eq!(blk_full["previousBlockhash"], parent_bh);
-        assert_eq!(blk_full["blockHeight"], 298_000_123u64);
+        assert_eq!(blk_full["blockHeight"], 300_000_400u64);
         let full_tx = &blk_full["transactions"][0];
         assert_eq!(full_tx["meta"]["fee"], 15_000u64);
         assert_eq!(full_tx["version"], "legacy");
@@ -17919,7 +17289,8 @@ mod tests {
         let fin_hash = encode_pubkey(&[0x31u8; 32]);
         let tip_hash = encode_pubkey(&[0x32u8; 32]);
 
-        // Seed block at slot 500_000 (finalized) and tip block at slot 500_100 (head).
+        // Seed block at slot 500_050 (finalized) and tip block at slot 500_100 (head).
+        db.note_bank_anchor(500_050, 400_000, 5_000_000).unwrap();
         db.put_account(
             &alice,
             &StoredAccount {
@@ -17936,16 +17307,16 @@ mod tests {
         .unwrap();
         db.put_block_and_txs(
             &StoredBlock {
-                slot: 500_000,
+                slot: 500_050,
                 blockhash: fin_hash.clone(),
-                parent_slot: 499_999,
+                parent_slot: 500_049,
                 block_time: 1_770_000_000,
                 tx_count: 1,
                 signatures: vec![sig_old_b58.clone()],
             },
             &[StoredTx {
                 signature: sig_old,
-                slot: 500_000,
+                slot: 500_050,
                 tx_index: 0,
                 block_time: 1_770_000_000,
                 fee: 5_000,
@@ -17962,7 +17333,7 @@ mod tests {
             &StoredBlock {
                 slot: 500_100,
                 blockhash: tip_hash.clone(),
-                parent_slot: 500_099,
+                parent_slot: 500_050,
                 block_time: 1_770_000_040,
                 tx_count: 1,
                 signatures: vec![sig_tip_b58.clone()],
@@ -17992,16 +17363,17 @@ mod tests {
             { "jsonrpc": "2.0", "id": 4, "method": "getBalance", "params": [alice_b58, { "commitment": "finalized" }] },
             { "jsonrpc": "2.0", "id": 5, "method": "getAccountInfo", "params": [alice_b58, { "commitment": "finalized" }] },
             { "jsonrpc": "2.0", "id": 6, "method": "getBlock", "params": [500_100u64, { "commitment": "finalized", "transactionDetails": "none" }] },
-            { "jsonrpc": "2.0", "id": 7, "method": "getBlock", "params": [500_000u64, { "commitment": "finalized", "transactionDetails": "none" }] },
+            { "jsonrpc": "2.0", "id": 7, "method": "getBlock", "params": [500_050u64, { "commitment": "finalized", "transactionDetails": "none" }] },
             { "jsonrpc": "2.0", "id": 8, "method": "getSignatureStatuses", "params": [[sig_old_b58, sig_tip_b58]] }
         ]))
         .unwrap();
         let (_, _, res) =
             read_response_json(engine.handle_post(&headers, Bytes::from(req_default)).await).await;
         assert_eq!(res[0]["result"], 500_068u64);
-        assert_eq!(res[1]["result"], 500_068u64);
-        assert_eq!(res[2]["result"]["context"]["slot"], 500_000u64);
+        assert_eq!(res[1]["result"], 400_000u64);
+        assert_eq!(res[2]["result"]["context"]["slot"], 500_050u64);
         assert_eq!(res[2]["result"]["value"]["blockhash"], fin_hash);
+        assert_eq!(res[2]["result"]["value"]["lastValidBlockHeight"], 400_150u64);
         assert_eq!(res[3]["result"]["context"]["slot"], 500_068u64);
         assert_eq!(res[3]["result"]["value"], 4_000_000_000u64);
         assert_eq!(res[4]["result"]["context"]["slot"], 500_068u64);
@@ -18099,6 +17471,7 @@ mod tests {
             .unwrap();
         }
         db.set_snapshot_ready(first_slot + 4).unwrap();
+        db.note_bank_anchor(first_slot, 300_000_000, 9_000_000).unwrap();
         db.put_bank_supply(640_100_000_000_000_000).unwrap();
         let infl_bytes = crate::manifest::encode_bank_inflation_json(
             &crate::manifest::BankInflationConfig {
@@ -18192,7 +17565,7 @@ mod tests {
             );
         }
 
-        assert!(res[0]["result"].is_u64());
+        assert_eq!(res[0]["result"], 9_000_040u64);
         assert_eq!(res[1]["result"]["value"], 10_000u64);
         assert_eq!(res[2]["result"]["slotsPerEpoch"], 432_000u64);
         assert_eq!(res[3]["result"]["initial"], 0.08);

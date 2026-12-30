@@ -362,6 +362,8 @@ pub struct ManifestBankHeader {
     pub parent_slot: u64,
     pub epoch: u64,
     pub block_height: u64,
+    /// All transactions since genesis, those of this bank included.
+    pub transaction_count: u64,
     pub capitalization: u64,
     pub slots_per_year: f64,
     pub inflation: BankInflationConfig,
@@ -611,7 +613,7 @@ pub fn parse_manifest_bank_header(
         .ok_or_else(|| anyhow::anyhow!("truncated hard_forks entries"))?;
 
     // 5. transaction_count, tick_height, signature_count, capitalization, max_tick_height
-    let _transaction_count = cur
+    let transaction_count = cur
         .read_u64_le()
         .ok_or_else(|| anyhow::anyhow!("truncated transaction_count"))?;
     let _tick_height = cur
@@ -816,6 +818,7 @@ pub fn parse_manifest_bank_header(
             parent_slot,
             epoch: resolved_epoch,
             block_height,
+            transaction_count,
             capitalization,
             slots_per_year,
             inflation: BankInflationConfig {
@@ -2409,6 +2412,7 @@ mod tests {
         assert_eq!(hdr.parent_slot, 466_999_999);
         assert_eq!(hdr.epoch, 1_081);
         assert_eq!(hdr.block_height, 445_000_000);
+        assert_eq!(hdr.transaction_count, 450_000_000_000);
         assert_eq!(hdr.capitalization, cap);
         assert!((hdr.slots_per_year - spy).abs() < 1e-6);
         assert_eq!(hdr.inflation.initial, 0.08);
