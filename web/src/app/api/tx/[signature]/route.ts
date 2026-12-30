@@ -206,7 +206,7 @@ function isUnverifiedBloodChainStatus(
 
 /**
  * Resolves a transaction's verified execution status (`"done"`, `"failed"`, `"unknown"`, or `"pending"`).
- * Queries strictly our own Blood Node, Blood SVM, and Blood State — ZERO external RPC or Helius fallbacks.
+ * Queries only our own node, engine and state.
  * Strict safety invariant: NEVER returns `"done"` when `execVerified === false`, `err !== null`,
  * `meta === null`, `-32016`, or when only non-executing shred/NVMe storage observed the signature.
  */

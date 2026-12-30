@@ -4,7 +4,7 @@ import type { Market, Stats } from "./market.ts";
 import type { Trader } from "./traders.ts";
 import type { Trade } from "./trades.ts";
 
-// Jupiter's answers, read with care: the names, links and figures in them were made by strangers. What makes no sense is
+// Answers about coins, read with care: the names, links and figures in them were made by strangers. What makes no sense is
 // left out. Nothing here needs a browser, so the tests can run it (`web/test/`).
 
 type Raw = Record<string, unknown>;
@@ -67,7 +67,7 @@ const X = /^(www\.|mobile\.)?(x|twitter)\.com$/;
 const TELEGRAM = /^(www\.)?(t|telegram)\.(me|dog)$/;
 const DISCORD = /^(www\.)?(discord\.(gg|com))$/;
 
-/** A stretch without a trade: Jupiter leaves it out. */
+/** A stretch without a trade: it is left out of the answer. */
 const QUIET: Stats = { change: null, buys: 0, sells: 0, bought: 0, sold: 0, traders: 0, holders: null, liquidity: null };
 
 function stats(v: unknown): Stats {

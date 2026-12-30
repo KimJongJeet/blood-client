@@ -5,7 +5,7 @@ import type { Trade } from "./trades.ts";
 /** The first hundred coins are asked for this often, the others that often. Milliseconds. */
 export const FAST = 4_000;
 export const SLOW = 16_000;
-/** Jupiter takes this many addresses in one question. */
+/** This many addresses go into one question. */
 export const CALL = 100;
 /** More coins than this are not followed at a time. */
 export const MOST = 500;

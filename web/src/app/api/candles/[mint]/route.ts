@@ -29,21 +29,18 @@ const COUNT_INT = /^\d{1,4}$/;
 const BLOOD_HEADERS = {
   "X-Blood-Source": "blood-svm",
   "X-Blood-Rpc-Calls": "0",
-  "X-Blood-Jupiter-Calls": "0",
   "cache-control": `public, max-age=0, s-maxage=2, stale-while-revalidate=10, stale-if-error=${RESTART_SECONDS}`,
 } as const;
 
 const NONE_HEADERS = {
   "X-Blood-Source": "none",
   "X-Blood-Rpc-Calls": "0",
-  "X-Blood-Jupiter-Calls": "0",
   "cache-control": "public, max-age=0, s-maxage=3",
 } as const;
 
 const UNAVAILABLE_HEADERS = {
   "X-Blood-Source": "none",
   "X-Blood-Rpc-Calls": "0",
-  "X-Blood-Jupiter-Calls": "0",
   "cache-control": "no-store",
 } as const;
 
@@ -114,9 +111,8 @@ function serveFromWarmCache(key: string, count: number, before: number | null, n
 }
 
 /**
- * Zero-Jupiter, Zero-RPC Screener Candles API (`GET /api/candles/[mint]`).
- * Reads live OHLCV candles directly from our Blood SVM price engine (`/market/candles/...`)
- * and keeps a bounded warm ring cache so that a chart stands while the engine starts again.
+ * The candles of a coin (`GET /api/candles/[mint]`), from our own price engine (`/market/candles/...`).
+ * The last answers are kept for a while, so that a chart stands while the engine starts again.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ mint: string }> }) {
   if (isTooMuch(request, "candles", CANDLES_RATE_LIMIT)) {

@@ -88,7 +88,6 @@ function respond(
         "cache-control": `public, max-age=0, s-maxage=${cacheSeconds}, stale-while-revalidate=${cacheSeconds * 5}`,
         "X-Blood-Source": source,
         "X-Blood-Rpc-Calls": "0",
-        "X-Blood-Jupiter-Calls": "0",
         "X-Blood-Latency-Ms": String(latencyMs),
       },
     },
