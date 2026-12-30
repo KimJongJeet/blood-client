@@ -15,8 +15,8 @@ const CHAIN: readonly Method[] = [
   ["getIdentity", "", "The key our node carries in gossip."],
   ["getGenesisHash", "", "The genesis hash of mainnet."],
   ["getSlot", "{ commitment? }", "The newest slot."],
-  ["getBlockHeight", "{ commitment? }", "The height of that block, or an error while it is not known."],
-  ["getEpochInfo", "{ commitment? }", "The epoch, how far it has come, the height and the number of transactions."],
+  ["getBlockHeight", "{ commitment? }", "The height of a recent block. It can lag a minute behind `getSlot`."],
+  ["getEpochInfo", "{ commitment? }", "The epoch, how far it has come, the height and the number of transactions. It can lag in the same way."],
   ["getEpochSchedule", "", "How slots are divided into epochs."],
   ["getTransactionCount", "{ commitment? }", "All transactions since genesis, or `null` while the total is not known."],
   ["getLatestBlockhash", "{ commitment? }", "The newest blockhash and the last height at which it is good."],
@@ -24,7 +24,7 @@ const CHAIN: readonly Method[] = [
   ["getSlotLeader", "{ commitment? }", "Whose turn it is."],
   ["getSlotLeaders", "startSlot, limit", "The leaders of up to 5,000 slots in a row."],
   ["getLeaderSchedule", "slot?, { identity? }", "The turns of an epoch, of everybody or of one validator."],
-  ["getVoteAccounts", "{ votePubkey? }", "The validators of the epoch with their stake and commission. Their last votes and credits are not followed here."],
+  ["getVoteAccounts", "{ votePubkey? }", "The validators of the epoch with their stake, commission, credits and last vote, as the newest snapshot has them."],
   ["getClusterNodes", "", "The nodes that gossip knows, with addresses and versions."],
   ["getRecentPerformanceSamples", "limit?", "Slots and transactions of each of the last minutes, up to 720."],
   ["getMaxRetransmitSlot", "", "The newest slot of our node."],
@@ -32,9 +32,7 @@ const CHAIN: readonly Method[] = [
   ["getMinimumBalanceForRentExemption", "size", "The lamports an account of this size has to hold."],
   ["getInflationGovernor", "", "The rules of inflation."],
   ["getInflationRate", "", "Inflation in this epoch."],
-  ["getInflationReward", "addresses, { epoch? }", "Rewards of past epochs are not kept here."],
-  ["getSupply", "", "`total` comes from the snapshot. What does not circulate is not told apart."],
-  ["getLargestAccounts", "", "The largest accounts of the whole chain are not kept here."],
+  ["getSupply", "", "`total`, as it was at `context.slot`. How much of it circulates is not known here, so those fields are `null`."],
   ["getStakeMinimumDelegation", "", "The least that can be staked."],
   ["getStakeActivation", "stakeAccount, { epoch? }", "How much of a stake is active."],
 ];
@@ -43,8 +41,8 @@ const ACCOUNTS: readonly Method[] = [
   ["getAccountInfo", "address, { encoding?, dataSlice?, commitment?, minContextSlot? }", "The account, or `null` if there is none."],
   ["getMultipleAccounts", "addresses, { encoding?, dataSlice?, commitment?, minContextSlot? }", "Up to 100 accounts, all as they were at the same slot."],
   ["getBalance", "address, { commitment?, minContextSlot? }", "Its lamports."],
-  ["getProgramAccounts", "program, { filters?, encoding?, dataSlice?, withContext? }", "All accounts of a program that pass the filters `dataSize` and `memcmp`."],
-  ["getProgramAccountsV2", "program, { limit?, paginationKey?, filters?, encoding?, dataSlice? }", "The same in pages of up to 10,000 accounts."],
+  ["getProgramAccounts", "program, { filters?, encoding?, dataSlice?, withContext? }", "All accounts of a program that pass the filters `dataSize`, `memcmp` and `tokenAccountState`."],
+  ["getProgramAccountsV2", "program, { limit?, paginationKey?, changedSinceSlot?, filters?, encoding?, dataSlice? }", "The same in pages of up to 10,000 accounts."],
   ["getTokenAccountsByOwner", "owner, { mint } or { programId }, { encoding? }", "The token accounts of a wallet, those of Token-2022 too."],
   ["getTokenAccountsByDelegate", "delegate, { mint } or { programId }, { encoding? }", "The token accounts this address may spend from."],
   ["getTokenAccountBalance", "tokenAccount", "What one token account holds."],
@@ -54,7 +52,7 @@ const ACCOUNTS: readonly Method[] = [
 ];
 
 const LEDGER: readonly Method[] = [
-  ["getBlock", "slot, { encoding?, transactionDetails?, commitment? }", "A recorded block with `full`, `accounts`, `signatures` or no transactions."],
+  ["getBlock", "slot, { encoding?, transactionDetails?, commitment?, maxSupportedTransactionVersion? }", "A recorded block with `full`, `accounts`, `signatures` or no transactions."],
   ["getBlockTime", "slot", "When the block was made."],
   ["getBlocks", "startSlot, endSlot?, { commitment? }", "The slots that have a block, over at most 500,000 slots."],
   ["getBlocksWithLimit", "startSlot, limit, { commitment? }", "The next slots that have a block."],
@@ -63,9 +61,9 @@ const LEDGER: readonly Method[] = [
   ["getFirstAvailableBlock", "", "The first block recorded here."],
   ["minimumLedgerSlot", "", "The same slot."],
   ["getHighestSnapshotSlot", "", "The slot of the full snapshot the accounts were loaded from."],
-  ["getTransaction", "signature, { encoding?, commitment? }", "A recorded transaction, or `null` if it is not here."],
+  ["getTransaction", "signature, { encoding?, commitment?, maxSupportedTransactionVersion? }", "A recorded transaction, or `null` if it is not here."],
   ["getSignatureStatuses", "signatures, { includeUnverified? }", "How up to 256 transactions ended."],
-  ["getFeeForMessage", "message, { commitment? }", "5,000 lamports for each signature. A priority fee is not added."],
+  ["getFeeForMessage", "message, { commitment? }", "5,000 lamports for each signature and the priority fee, or `null` if the blockhash is too old."],
   ["simulateTransaction", "transaction, { encoding?, innerInstructions? }", "Runs the transaction in our engine and sends nothing."],
   ["sendTransaction", "transaction, { encoding?, skipPreflight?, jito?, bundleOnly? }", "Sends it over QUIC to the leaders whose turn is next. `jito`, or a tip to Jito in the transaction, takes the way through Jito as well. `bundleOnly` takes that one alone."],
 ];
@@ -174,9 +172,9 @@ const PROGRAM_SUBSCRIBE = `{
 
 const QUICKSTART_TS = `import { Connection, PublicKey } from "@solana/web3.js";
 
-const connection = new Connection("https://rpc.bloodclient.app", {
+const connection = new Connection("https://node.bloodclient.app/state/rpc", {
   commitment: "confirmed",
-  wsEndpoint: "wss://rpc.bloodclient.app/ws",
+  wsEndpoint: "wss://node.bloodclient.app/state/ws",
 });
 
 const wallet = new PublicKey("86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY");
@@ -185,7 +183,7 @@ const wallet = new PublicKey("86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY");
 const { context, value: lamports } = await connection.getBalanceAndContext(wallet);
 console.log(lamports, "lamports at slot", context.slot);
 
-// Called when a transaction that ran here changes the wallet.
+// Called when a new snapshot has another value, about a minute after the change.
 const id = connection.onAccountChange(wallet, (account, { slot }) => {
   console.log(account.lamports, "lamports at slot", slot);
 });
@@ -193,7 +191,7 @@ const id = connection.onAccountChange(wallet, (account, { slot }) => {
 await connection.removeAccountChangeListener(id);`;
 
 const QUICKSTART_CURL = `# Two questions in one request. With text/plain a browser asks for no permission first.
-curl -i https://rpc.bloodclient.app \\
+curl -i https://node.bloodclient.app/state/rpc \\
   -H "Content-Type: text/plain" \\
   -d '[
     { "jsonrpc": "2.0", "id": 1, "method": "getSlot" },
@@ -201,8 +199,8 @@ curl -i https://rpc.bloodclient.app \\
   ]'
 
 # The same without JSON.
-curl https://rpc.bloodclient.app/v1/slot
-curl https://rpc.bloodclient.app/v1/blockhash`;
+curl https://node.bloodclient.app/state/v1/slot
+curl https://node.bloodclient.app/state/v1/blockhash`;
 
 export async function BloodRpcApi() {
   return (
@@ -220,10 +218,9 @@ export async function BloodRpcApi() {
           widths="150px minmax(0,1.2fr) minmax(0,1fr)"
           dense
           rows={[
-            ["JSON-RPC", <C key="a">https://rpc.bloodclient.app</C>, <>One request or a batch, by <C>POST</C>.</>],
-            ["The same server", <C key="a">https://node.bloodclient.app/state/rpc</C>, "Without the CDN that stands in front of the first address."],
-            ["WebSocket", <><C>wss://rpc.bloodclient.app/ws</C><br /><C>wss://node.bloodclient.app/state/ws</C></>, <><A href="#websocket">Subscriptions</A> and every method.</>],
-            ["GET", <C key="a">https://rpc.bloodclient.app/v1/slot</C>, <><C>slot</C>, <C>blockhash</C>, <C>fees</C>, <C>tip-floor</C>, <C>schedule</C>, <C>live</C>, <C>tx/…</C>, <C>block/…</C></>],
+            ["JSON-RPC", <C key="a">https://node.bloodclient.app/state/rpc</C>, <>One request or a batch, by <C>POST</C>.</>],
+            ["WebSocket", <C key="a">wss://node.bloodclient.app/state/ws</C>, <><A href="#websocket">Subscriptions</A> and every method.</>],
+            ["GET", <C key="a">https://node.bloodclient.app/state/v1/slot</C>, <><C>slot</C>, <C>blockhash</C>, <C>fees</C>, <C>tip-floor</C>, <C>schedule</C>, <C>live</C>, <C>tx/…</C>, <C>block/…</C></>],
             ["Yellowstone gRPC", <C key="a">https://grpc.bloodclient.app:443</C>, <><C>geyser.Geyser</C>, for clients of that interface.</>],
             ["ShredStream", <C key="a">https://shreds.bloodclient.app:443</C>, "Entries of a block while it still comes in, before anything ran."],
             ["This site", <C key="a">https://bloodclient.app/api/rpc</C>, "30 of the methods, ten in a batch."],
@@ -239,12 +236,15 @@ export async function BloodRpcApi() {
           </p>
         </Callout>
 
-        <Callout look="open" title="Transactions that did not run here">
+        <Callout look="rule" title="How a transaction ended">
           <p>
-            A block brings transactions, but not how they ended. That is known only for those our own engine ran. For
-            the others <C>getTransaction</C> and <C>getBlock</C> answer with <C>meta: null</C>, and{" "}
-            <C>getSignatureStatuses</C> with <C>-32016</C>. With <C>includeUnverified: true</C> it answers{" "}
-            <C>execVerified: false</C> instead. An <C>err: null</C> that nobody has checked is never sent.
+            A block brings transactions, but not how they ended. The snapshots of the validators tell that about a
+            minute later, and it counts once two of them say the same. Until then <C>getTransaction</C> and{" "}
+            <C>getBlock</C> answer with <C>meta: null</C>, and <C>getSignatureStatuses</C> names no result. With{" "}
+            <C>includeUnverified: true</C> it says that the transaction is in a block, and <C>execVerified: false</C>.
+          </p>
+          <p>
+            <C>meta</C> then has the error and the fee. Balances and logs are not recorded, so they stay empty.
           </p>
         </Callout>
 
@@ -257,9 +257,10 @@ export async function BloodRpcApi() {
             [<C key="c">-32001</C>, "The block is older than the first one recorded here."],
             [<C key="c">-32002</C>, "The transaction failed in the simulation, or nobody took it."],
             [<C key="c">-32004</C>, "The block is not here."],
-            [<C key="c">-32005</C>, <>Too many requests, or a list longer than 50,000 accounts. For programs there is <C>getProgramAccountsV2</C>.</>],
+            [<C key="c">-32005</C>, "Too many requests, or a list that does not fit into one answer."],
             [<C key="c">-32007</C>, "The slot was skipped, it has no block."],
             [<C key="c">-32008</C>, "There is no snapshot yet."],
+            [<C key="c">-32015</C>, <>The transaction is of version 1, as many are today. Ask with <C>maxSupportedTransactionVersion: 1</C>.</>],
             [<C key="c">-32016</C>, <>Not known exactly, or <C>minContextSlot</C> is not reached.</>],
             [<><C>-32600</C>, <C>-32601</C>, <C>-32602</C>, <C>-32700</C></>, "The request is too large or malformed, the method does not exist, a parameter is wrong, the body is not JSON."],
             [<><C>-32000</C>, <C>-32603</C></>, "Something is missing or broken on our side."],
@@ -281,8 +282,24 @@ export async function BloodRpcApi() {
         </P>
 
         <Methods label="Accounts and tokens" rows={ACCOUNTS} />
+        <Callout look="note" title="Long lists">
+          <p>
+            Up to 50,000 accounts or 64 MB fit into one answer. A longer list is not cut short, it is the error{" "}
+            <C>-32005</C>. <C>getProgramAccountsV2</C> gives it page by page: with <C>limit</C>, and with the{" "}
+            <C>paginationKey</C> of the last page. A look through a large program can take 30 seconds, and a caller has
+            one of them at a time.
+          </p>
+          <p>
+            <C>blood</C> next to <C>result</C> says what is special about a list. With <C>emptyAccountsLeftOut</C> the
+            empty token accounts of a mint are missing. With <C>pageBeforeSlot</C> the last page was from an older
+            snapshot.
+          </p>
+        </Callout>
         <Methods label="Blocks and transactions" rows={LEDGER} />
         <Methods label="The chain" rows={CHAIN} />
+        <P>
+          <C>getInflationReward</C> and <C>getLargestAccounts</C> are not answered. What they ask for is not kept here.
+        </P>
         <Methods label="Priority fees" rows={FEES} />
         <Methods label="Assets" rows={ASSETS} />
         <Methods label="Bundles" rows={JITO} />
@@ -312,7 +329,7 @@ export async function BloodRpcApi() {
           ]}
         />
 
-        <Code code={FEE_ESTIMATE_REQ} file="POST https://rpc.bloodclient.app" lang="json" />
+        <Code code={FEE_ESTIMATE_REQ} file="POST https://node.bloodclient.app/state/rpc" lang="json" />
         <Code code={FEE_ESTIMATE_RES} file="Micro-lamports for a compute unit" lang="json" />
       </Part>
 
@@ -331,10 +348,10 @@ export async function BloodRpcApi() {
             [<C key="s">slotSubscribe</C>, "Every new slot with its parent and the root."],
             [<C key="s">rootSubscribe</C>, "Every new root."],
             [<C key="s">blockSubscribe</C>, <><span className="mb-1 block"><C>{'"all" or { mentionsAccountOrProgram }, { transactionDetails?, encoding? }'}</C></span>Every new block.</>],
-            [<C key="s">signatureSubscribe</C>, <><span className="mb-1 block"><C>{"signature, { commitment? }"}</C></span>How a transaction ended, once, if it ran here.</>],
-            [<C key="s">accountSubscribe</C>, <><span className="mb-1 block"><C>{"address, { encoding?, commitment? }"}</C></span>The account after a transaction that ran here changed it.</>],
+            [<C key="s">signatureSubscribe</C>, <><span className="mb-1 block"><C>{"signature, { commitment? }"}</C></span>How a transaction ended, once, as soon as that is known.</>],
+            [<C key="s">accountSubscribe</C>, <><span className="mb-1 block"><C>{"address, { encoding?, commitment? }"}</C></span>The account, whenever a new snapshot has another value for it.</>],
             [<C key="s">programSubscribe</C>, <><span className="mb-1 block"><C>{"program, { encoding?, filters? }"}</C></span>The same for all accounts of a program. Up to eight filters.</>],
-            [<C key="s">logsSubscribe</C>, <><span className="mb-1 block"><C>{'"all" or { mentions: [address] }, { commitment? }'}</C></span>The logs of transactions that ran here.</>],
+            [<C key="s">logsSubscribe</C>, <><span className="mb-1 block"><C>{'"all" or { mentions: [address] }, { commitment? }'}</C></span>Nothing yet. Logs are known only once every transaction runs here.</>],
             [<C key="s">bloodStateSubscribe</C>, "Slot, blockhash, fees, schedule and the state of our node in one message."],
           ]}
         />

@@ -230,7 +230,7 @@ test("groups(), beside(), hrefOf(), and search() work seamlessly across all 19 c
     ["cluster", "/docs/forensics"],
     ["spoof", "/docs/forensics"],
     ["xray", "/docs/forensics"],
-    ["jupiter", "/docs/forensics"],
+    ["bubble map", "/docs/forensics"],
   ];
 
   for (const [query, expectedPrefix] of expectedSearchHits) {
@@ -427,7 +427,7 @@ test("Roadmap and Docs sources contain zero bare-metal IPs, private Fly URLs, or
   }
 });
 
-test("Honest RPC, roadmap, and typography guards: 70+ methods, no false zero-RPC homepage claims, honest Turbine/BankHash statuses, and >=12px fonts", async () => {
+test("Honest RPC, roadmap, and typography guards: the methods, no false zero-RPC homepage claims, replay and voting still open, and >=12px fonts", async () => {
   const { ROADMAP_PHASES } = await loadRoadModule();
   assert.ok(Array.isArray(ROADMAP_PHASES));
 
@@ -436,11 +436,11 @@ test("Honest RPC, roadmap, and typography guards: 70+ methods, no false zero-RPC
   const bankhash = deliverables.find((item) => item.id === "bankhash-lthash-replay");
   assert.ok(turbine, "road.ts must include native-turbine deliverable");
   assert.ok(bankhash, "road.ts must include bankhash-lthash-replay deliverable");
-  assert.notEqual(
-    turbine.status,
-    "shipped",
-    "road.ts must NOT mark unstaked Turbine reception as shipped live",
-  );
+  // Shreds come in over Turbine since the node has a public port: tvuShreds in its /live counts them.
+  assert.equal(turbine.status, "shipped");
+  const voting = deliverables.find((item) => item.id === "validator-consensus-voting");
+  assert.ok(voting, "road.ts must include validator-consensus-voting deliverable");
+  assert.notEqual(voting.status, "shipped", "road.ts must NOT mark voting as live");
   assert.notEqual(
     bankhash.status,
     "shipped",
@@ -494,7 +494,7 @@ test("Honest RPC, roadmap, and typography guards: 70+ methods, no false zero-RPC
     assert.ok(workbenchSrc.includes(method), `RpcWorkbench.tsx must document ${method}`);
   }
 
-  for (const token of ["70+", "finalized", "-32005", "getProgramAccountsV2", "err: null"]) {
+  for (const token of ["finalized", "-32005", "getProgramAccountsV2"]) {
     assert.ok(docSrc.includes(token), `BloodRpcApi.tsx must document ${token}`);
     assert.ok(workbenchSrc.includes(token), `RpcWorkbench.tsx must document ${token}`);
   }

@@ -230,6 +230,99 @@ pub fn Machine.charge(mut m: Machine, units: u64) -> Option<()> {
     key
 }`,
   },
+  tip: {
+    file: "web/src/lib/carry.ts",
+    text: raw`export function attachJitoTip(
+  web3: typeof import("@solana/web3.js"),
+  user: PublicKey,
+  order: Order,
+  tipLamports: number,
+  priorityFeeMicroLamports?: number,
+): Order {
+  const lamports = Number.isFinite(tipLamports) ? Math.floor(tipLamports) : 0;
+  if (lamports <= 0 || hasJitoTipInstruction(order)) return order;
+
+  const tipIx = web3.SystemProgram.transfer({
+    fromPubkey: user,
+    toPubkey: new web3.PublicKey(pickJitoTipAccount()),
+    lamports,
+  });
+
+  const withTip: Order = { ...order, instructions: [...order.instructions, tipIx] };
+  if (measureOrder(web3, user, withTip, priorityFeeMicroLamports) <= MAX_TX_BYTES) {
+    return withTip;
+  }
+
+  const first = order.instructions[0];
+  if (first && first.programId.toBase58() === MEMO_V2_ID) {
+    return { ...order, instructions: [...order.instructions.slice(1), tipIx] };
+  }
+
+  return withTip;
+}`,
+  },
+  decoy: {
+    file: "svm/origin.blood",
+    text: raw`pub fn is_flat_decoy_fee(paid: u64, trade_sol: u64) -> bool {
+    if paid == 1 { return true }
+    if paid == 1_000 && (trade_sol == 0 || trade_sol > 250_000) { return true }
+    // 101,000 lamports (~0.000101 SOL) is a documented Solana terminal-spoof constant; only allow it
+    // inside the narrow 0.007..0.022 SOL trade band where a genuine 0.5%-1.5% fee naturally lands near 101k.
+    if paid == 101_000 && (trade_sol == 0 || trade_sol < 7_000_000 || trade_sol > 22_000_000) { return true }
+    false
+}`,
+  },
+  hello: {
+    file: "handshake.blood",
+    text: raw`pub fn Handshake.start(host: [u8; 32], trust: Trust, random: [u8; 32], half: [u8; 32], parameters: [u8]) -> (Handshake, Vec<u8>) {
+    let more = std.bytes.Bytes.with_capacity(256)
+    push_extension(mut more, VERSIONS, [2, 0x03, 0x04])
+    push_extension(mut more, SUPPORTED_GROUPS, [0, 2, 0x00, 0x1d])
+    push_extension(mut more, SIGNATURE_KINDS, [0, 2, 0x08, 0x07])
+    let share = std.bytes.Bytes.with_capacity(38)
+    share.push_bytes([0, 36, 0x00, 0x1d, 0, 32])
+    share.push_bytes(std.crypto.x25519_public(half))
+    push_extension(mut more, KEY_SHARE, share)
+    let trade = std.bytes.Bytes.with_capacity(13)
+    trade.push_u16_be(SOLANA_TPU.len().to_u16())
+    trade.push_bytes(SOLANA_TPU)
+    push_extension(mut more, PROTOCOLS, trade)
+    push_extension(mut more, QUIC_PARAMETERS, parameters)
+
+    let body = std.bytes.Bytes.with_capacity(320)
+    body.push_u16_be(TLS_1_2)
+    body.push_bytes(random)
+    // No session of before, one suite, no compression.
+    body.push_bytes([0, 0, 2, 0x13, 0x01, 1, 0])
+    body.push_u16_be(more.len().to_u16())
+    body.push_bytes(more)
+    let hello = std.bytes.Bytes.with_capacity(320)
+    push_message(mut hello, HELLO, body)
+    let said = std.crypto.Sha256.new()
+    said.update(hello)
+    (Handshake { client: [0; 32], server: [0; 32], parameters: [], shown: .None, host, trust, half, due: .Hello, said, root: [0; 32], asked: false }, hello.into_vec())
+}`,
+  },
+  parcels: {
+    file: "quic.blood",
+    text: raw`        while !l.parcels[place].left.list.is_empty() {
+            let (from, end) = l.parcels[place].left.list[0]
+            let hdr = 1 + vint_size(place * 4 + 2) + vint_size(from) + vint_size(end - from)
+            if frames.len() + hdr + 1 > room { return }
+            let avail = room - frames.len() - hdr
+            if !frames.is_empty() && end - from > avail && from == 0 && end - from + hdr + l.front_size(AT_LAST) + TAG_SIZE <= DATAGRAM_1RTT { return }
+            let to = std.num.min(end, from + avail)
+            // It says where the piece belongs and how long it is, and the last one that it is the last.
+            frames.push_byte(if to == size { 0x0f } else { 0x0e })
+            push_vint(mut frames, place * 4 + 2)
+            push_vint(mut frames, from)
+            push_vint(mut frames, to - from)
+            frames.push_bytes(l.parcels[place].body[from..to])
+            l.parcels[place].left.cut(from, to)
+            l.parcels[place].sent = std.num.max(l.parcels[place].sent, to)
+            parts.push(.Parcel { place, from, to })
+        }`,
+  },
 } as const satisfies Record<string, Quote>;
 
 export type QuoteName = keyof typeof QUOTES;

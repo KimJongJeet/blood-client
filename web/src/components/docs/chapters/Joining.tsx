@@ -93,7 +93,7 @@ export function Joining() {
 
       <Part id="sockets">
         <Table
-          label="The four sockets of the node"
+          label="The sockets of the node"
           head={["Socket", "Port", "Who speaks first"]}
           named={[1]}
           widths="150px 200px minmax(0,1fr)"
@@ -101,11 +101,13 @@ export function Joining() {
             ["Gossip, UDP", "any that is free", "We do. With GOSSIP_PORT set the node lists itself, and others may call."],
             ["Repair, UDP", "any that is free", "We do, always."],
             ["Leaders, UDP", "any that is free", "We do, when somebody signs a swap."],
+            ["Turbine, UDP", "TVU_PORT", "The network does: it sends shreds to a node that lists this port. Without one, repair brings them all."],
             ["Feed, TCP", "4790, this machine only", "Whoever reads the feed. PORT and HOST move it."],
           ]}
         />
-        <Callout title="No open port">
-          The node starts every conversation, and answers come back the way the question went. So it works behind a home router, with nothing forwarded.
+        <Callout title="It works without an open port">
+          At home the node starts every conversation, and answers come back the way the question went. So it works behind a router, with nothing forwarded. Our
+          server has a public address: there the node lists itself, and shreds come in by themselves.
         </Callout>
         <P>
           Every ten minutes one more question leaves through the gossip socket, to a time server. The clock of a PC is easily half a second off, and every block

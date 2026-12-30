@@ -7,7 +7,7 @@ import { Suspects } from "../figures/Suspects";
 import { Hashing } from "../Hashing";
 import { Strips } from "../Strips";
 import { Table } from "../Table";
-import { C, Callout, P } from "../Text";
+import { A, C, Callout, P } from "../Text";
 
 const Part = partsOf("leader");
 
@@ -17,9 +17,9 @@ export function Leader() {
       <Part id="whose">
         <Suspects />
         <P>
-          Nobody tells the node whose turn it is, because that follows from the stakes. But the leader signed the first set of its block, and its key is in the
-          roster. So the node tries the keys of all nodes that take in blocks, and begins with those it saw lead most often. The one that fits holds for all four
-          slots of the turn.
+          Whose turn it is follows from the stakes, and our server <A href="/docs/quic#schedule">draws the list</A> for every epoch. Until the node has it, after a
+          start or alone on a PC, it finds the leader without: the leader signed the first set of its block, and its key is in the roster. So the node tries the keys
+          of all nodes that take in blocks, and begins with those it saw lead most often. The one that fits holds for all four slots of the turn.
         </P>
         <Source name="suspects" />
       </Part>
@@ -77,9 +77,9 @@ export function Leader() {
       </Part>
 
       <Part id="open">
-        <Callout look="open" title="It does not say whose turn it was">
-          That the leader signed every set shows that one node made the block, and that nobody changed it. Whether it was this node&apos;s turn follows from the
-          stakes, and the stakes need replay. Until then the site says who made a block, never that it was theirs to make.
+        <Callout look="open" title="The stakes are not our own">
+          That the leader signed every set shows that one node made the block, and that nobody changed it. That it was this node&apos;s turn follows from the
+          stakes. We take those from the snapshots of the validators. To work them out ourselves, every transaction would have to run here.
         </Callout>
         <P>
           Our block was made by <span className="font-mono text-[#ffc9a8]">{short(sample.leader, 6)}</span>, and the next one by{" "}

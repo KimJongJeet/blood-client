@@ -68,9 +68,9 @@ export function Limits() {
 
       <Part id="open">
         <Callout look="open" title="Three helpers that lie together">
-          Once Prophet QUIC locks <C>strict: true</C> from P2P frozen <C>EpochStakes</C> and live self-audit, shreds signed by any non-scheduled key are dropped
-          immediately at the gate (<C>strict_rejects</C>), closing this spoof vector. The {AGREE}-helper quorum (<C>AGREE</C>, out of {HELPERS}) remains solely
-          as an unscheduled cold-boot fallback before the epoch schedule loads.
+          As long as the node does not know yet whose turn it is, {AGREE} helpers out of {HELPERS} that say the same are enough for it to believe in a block.
+          That is so in the first moments after a start. As soon as it has the list of leaders, and real blocks have shown that the list is right, it drops
+          whatever another key has signed.
         </Callout>
         <Callout look="open" title="A roster full of strangers">
           Keys cost nothing. Somebody can make thousands of nodes that answer pings and take a place in the roster. Until ten minutes after they fall silent, they count
@@ -100,27 +100,25 @@ export function Limits() {
       <Part id="cost">
         <Figures
           items={[
-            ["0.28 s", "behind the leader, median"],
-            ["31%", "of one core (blood-node)"],
-            ["11 MB", "resident memory (blood-node)"],
-            ["209", "of 209 blocks as on Solana"],
+            ["1 core", "the node"],
+            ["2 cores", "the engine"],
+            ["2 cores", "accounts and RPC"],
+            ["594 GB", "the database"],
           ]}
         />
         <P>
-          The standalone Blood Node baseline was measured in Frankfurt: 2,207 consecutive blocks assembled without a miss, 209 cross-checked directly against
-          Solana&apos;s own record with matching parent, leader, and transaction counts, and a worst-case verification lag of 0.49 s at roughly 4.2 MB/s inbound.
-          The entire P2P and verification loop stays inside 11 MB of RAM and 31% of a single core.
+          All of it runs on one machine in Amsterdam, an AMD Ryzen 9 7950X with 124 GiB of memory and two NVMe drives. This is what it took on 30 December
+          2026, with everybody&apos;s questions on top. The node held 1.2 GiB, most of it the blocks of the last minutes for those who come late. The engine held
+          7 GiB, the accounts 34 GiB, and most of that is there to answer faster.
         </P>
         <P>
-          The full Level 3 production stack—running <C>blood-node</C>, the <C>svm/</C> sBPF runtime, and the Rust/RocksDB <C>blood-state</C> daemon
-          together—operates on dedicated Amsterdam bare-metal hardware: an AMD Ryzen 9 7950X, 124 GiB RAM, and dual 1.7 TiB NVMe data volumes storing 1.25B+
-          mainnet accounts, 771M+ SPL token entries, and 58M+ indexed signatures. RocksDB enforces a strict 2 GiB <C>max_total_wal_size</C> cap so low-volume
-          column families flush cleanly and never accumulate unbounded WAL files across multi-week uptimes.
+          The node alone needs far less. In its first days, on a small machine in Frankfurt, it read 2,207 blocks in a row without missing one, half a second
+          behind the leader at most, with 31% of a core and 11 MB. 209 of them were compared with Solana&apos;s own record, and all were the same.
         </P>
         <Buffer rows={[["Linux as it comes", "208 KB", 18], ["With a wider room", "8 MB", 0]]} />
         <P>
           In a data centre a neighbour&apos;s whole answer lands at once, faster than the node reads. What does not fit into the socket&apos;s waiting room is
-          thrown away by the kernel, before the node ever sees it. Widening the UDP receive buffer to 8 MB eliminates those drops completely.
+          thrown away by the kernel, before the node ever sees it. With a waiting room of 8 MB nothing was lost any more.
         </P>
       </Part>
     </Chapter>

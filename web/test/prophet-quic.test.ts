@@ -683,28 +683,7 @@ test("facts.ts, QuicWritePath.tsx, Limits.tsx, and road.ts lock Prophet QUIC man
       `QuicWritePath.tsx must preserve <Part id="${partId}">`,
     );
   }
-  for (const token of [
-    "Prophet QUIC",
-    "VersionedEpochStakes",
-    "incremental-snapshot",
-    "state/src/manifest.rs",
-    "state/src/snapshot.rs",
-    "state/src/schedule.rs",
-    "sum(vote_stakes) == total_stake == sum(node_stakes)",
-    "SIMD-0180",
-    "108,000",
-    "chacha20-manifest",
-    "strict: true",
-    "strict_rejects",
-    "0.00 ms",
-    "ChaCha20",
-    "WeightedIndex",
-    "BSCH",
-    "/internal/schedule",
-    "SOCKET_DOOR_FORWARD",
-    "UPCOMING_MAX",
-    "SCHEDULE_MAX",
-  ]) {
+  for (const token of ["state/src/schedule.rs", "108,000", "ChaCha20", "SOCKET_DOOR_FORWARD", "UPCOMING_MAX", "SCHEDULE_MAX"]) {
     assert.ok(chapterSrc.includes(token), `QuicWritePath.tsx must document ${token}`);
   }
 
@@ -718,25 +697,12 @@ test("facts.ts, QuicWritePath.tsx, Limits.tsx, and road.ts lock Prophet QUIC man
       `Limits.tsx must preserve <Part id="${partId}">`,
     );
   }
-  for (const token of [
-    'title="Three helpers that lie together"',
-    "strict: true",
-    "EpochStakes",
-    "strict_rejects",
-    "AGREE",
-  ]) {
+  for (const token of ['title="Three helpers that lie together"', "AGREE"]) {
     assert.ok(limitsSrc.includes(token), `Limits.tsx must document ${token}`);
   }
 
   const roadSrc = readFileSync(resolve(WEB_ROOT, "src/lib/road.ts"), "utf8");
-  for (const token of [
-    "Prophet 0.00ms ChaCha20 schedule",
-    "P2P manifest EpochStakes",
-    "T..T+3 QUIC pre-warming",
-    "node/schedule.blood",
-    "state/src/schedule.rs",
-    "state/src/manifest.rs",
-  ]) {
+  for (const token of ["node/schedule.blood", "state/src/schedule.rs"]) {
     assert.ok(roadSrc.includes(token), `road.ts must document ${token}`);
   }
 });

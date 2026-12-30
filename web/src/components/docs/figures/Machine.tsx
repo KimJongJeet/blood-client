@@ -33,11 +33,11 @@ export function Machine() {
   const small = [150, 290, 430] as const;
   return (
     <Flow
-      label="The node: packets from other nodes, from helpers and from this site wake one queue, which hands them to gossip, ledger and feed. All of it runs in one thread."
+      label="The node: packets from other nodes, from helpers and from this site wake one queue, which hands them to gossip, ledger and feed. One loop does it all."
       wide={{
         size: [696, 456],
         boxes: [
-          { at: [208, 4], size: [486, 448], title: "One thread", look: "frame" },
+          { at: [208, 4], size: [486, 448], title: "One loop", look: "frame" },
           { at: [0, 4], size: [148, 48], title: "Entrypoint" },
           { at: [226, 74], size: [98, 362], title: "Queue", lines: ["a packet", "or 50 ms", "wakes it"], look: "heart" },
           ...rows(tops, 90, { out: 0, in: 366, end: 0 }, { out: 148, in: 140 }),
@@ -57,7 +57,7 @@ export function Machine() {
       tall={{
         size: [343, 548],
         boxes: [
-          { at: [132, 84], size: [210, 460], title: "One thread", look: "frame" },
+          { at: [132, 84], size: [210, 460], title: "One loop", look: "frame" },
           { at: [0, 2], size: [118, 46], title: "Entrypoint" },
           { at: [144, 134], size: [70, 396], title: "Queue", look: "heart" },
           ...rows(small, 92, { out: 0, in: 240, end: 0 }, { out: 104, in: 94 }).map((box, i) => (i < 3 ? box : { ...box, lines: undefined })),

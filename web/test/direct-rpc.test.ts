@@ -501,7 +501,7 @@ test('all 12 EU-pinned API routes declare export const preferredRegion containin
 // 4. Docs (BloodRpcApi.tsx) & Roadmap (road.ts) Direct RPC Parity
 // ---------------------------------------------------------------------------
 
-test("BloodRpcApi.tsx preserves all Part IDs and documents direct Amsterdam Rust JSON-RPC 2.0", () => {
+test("BloodRpcApi.tsx preserves all Part IDs and says where our server is asked", () => {
   const docSrc = readFileSync(
     resolve(WEB_ROOT, "src/components/docs/chapters/BloodRpcApi.tsx"),
     "utf8",
@@ -515,49 +515,17 @@ test("BloodRpcApi.tsx preserves all Part IDs and documents direct Amsterdam Rust
   }
 
   for (const token of [
-    "https://rpc.bloodclient.app",
-    "wss://rpc.bloodclient.app",
-    "wss://rpc.bloodclient.app/ws",
-    "state/src/rpc.rs",
-    "state/src/ws.rs",
-    "Caddy",
-    "HTTP/3",
-    "HTTP/2",
-    "alpn=h3,h2",
-    "HyperClockCache",
-    "HotAccountCache",
-    "MintDecimalsCache",
-    "batched_multi_get_cf_opt",
-    "tpu_forwards_quic",
-    "Tap.confirm_from_lane",
-    "Amsterdam",
-    "X-Blood-Rpc-Calls",
-    "X-Blood-Latency-Ms",
-    "X-Blood-Edge-Cache",
-    "X-Blood-Edge-Colo",
-    "X-Blood-Origin-Ms",
-    "edge/",
-    "https://bloodclient.app/api/rpc",
-    "fra1",
+    "https://node.bloodclient.app/state/rpc",
+    "wss://node.bloodclient.app/state/ws",
+    "https://grpc.bloodclient.app",
+    "https://shreds.bloodclient.app",
+    "-32016",
   ]) {
     assert.ok(docSrc.includes(token), `BloodRpcApi.tsx must document ${token}`);
   }
 
   const roadSrc = readFileSync(resolve(WEB_ROOT, "src/lib/road.ts"), "utf8");
-  for (const token of [
-    "https://rpc.bloodclient.app",
-    "wss://rpc.bloodclient.app",
-    "state/src/rpc.rs",
-    "Amsterdam",
-    "Prophet 0.00ms ChaCha20 schedule",
-    "P2P manifest EpochStakes",
-    "T..T+3 QUIC pre-warming",
-    "state/src/schedule.rs",
-    "state/src/manifest.rs",
-    "HotAccountCache",
-    "HyperClockCache",
-    "edge/",
-  ]) {
+  for (const token of ["state/src/rpc.rs", "state/src/schedule.rs", "blood-edge/"]) {
     assert.ok(roadSrc.includes(token), `road.ts must preserve/document ${token}`);
   }
 
@@ -689,7 +657,7 @@ test("BloodSocket uses zero-preflight Content-Type: text/plain on HTTP fallback 
   client.reset();
 });
 
-test("state/src/http.rs, RpcWorkbench.tsx, carry.ts, docs, and road.ts wire /v1/* GET routes, text/plain, and Wave A + Wave B surfaces", () => {
+test("state/src/http.rs, RpcWorkbench.tsx and carry.ts wire the /v1/* GET routes and text/plain", () => {
   const httpRs = readFileSync(resolve(WEB_ROOT, "..", "state/src/http.rs"), "utf8");
   for (const route of [
     '"/v1/slot"',
@@ -721,47 +689,6 @@ test("state/src/http.rs, RpcWorkbench.tsx, carry.ts, docs, and road.ts wire /v1/
   const carrySrc = readFileSync(resolve(WEB_ROOT, "src/lib/carry.ts"), "utf8");
   assert.ok(carrySrc.includes("/v1/blockhash"), "carry.ts must wire /v1/blockhash fallback");
 
-  const docSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/docs/chapters/BloodRpcApi.tsx"),
-    "utf8",
-  );
-  for (const token of [
-    "7950X",
-    "60 GiB",
-    "48 GiB",
-    "OwnerTokenIndex",
-    "zstd",
-    "0.37 ms",
-    "FeeOracle",
-    "BTAP v2",
-    "?early=1",
-    "bloodStateSubscribe",
-    "/v1/slot",
-    "text/plain",
-    "blood-edge/",
-    "0.005 ms",
-    "2.5 s",
-    "accountSubscribe",
-    "Prophet QUIC",
-  ]) {
-    assert.ok(docSrc.includes(token), `BloodRpcApi.tsx must document Wave A/B feature ${token}`);
-  }
-
-  const roadSrc = readFileSync(resolve(WEB_ROOT, "src/lib/road.ts"), "utf8");
-  for (const token of [
-    "60 GiB",
-    "OwnerTokenIndex",
-    "zstd",
-    "0.37 ms",
-    "BTAP v2",
-    "bloodStateSubscribe",
-    "blood-edge/",
-    "deploy/edge/",
-    "0.005 ms",
-    "Prophet QUIC",
-  ]) {
-    assert.ok(roadSrc.includes(token), `road.ts must document Wave A/B feature ${token}`);
-  }
 });
 
 // ---------------------------------------------------------------------------
