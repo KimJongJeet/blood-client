@@ -667,7 +667,7 @@ test("normalizeSchedulePayload normalizes chacha20-manifest strict payload with 
 // 4. Docs constants, Zero-RPC route guard, and security/UI hygiene audit
 // ---------------------------------------------------------------------------
 
-test("facts.ts, QuicWritePath.tsx, Limits.tsx, and road.ts lock Prophet QUIC manifest docs and preserve all Part IDs", () => {
+test("facts.ts, QuicWritePath.tsx, and Limits.tsx lock Prophet QUIC manifest docs and preserve all Part IDs", () => {
   assert.equal(SCHEDULE_MAX, 256);
   assert.equal(SCHEDULE_POST_MAX, 65_536);
   assert.equal(UPCOMING_MAX, 6);
@@ -699,11 +699,6 @@ test("facts.ts, QuicWritePath.tsx, Limits.tsx, and road.ts lock Prophet QUIC man
   }
   for (const token of ['title="Three helpers that lie together"', "AGREE"]) {
     assert.ok(limitsSrc.includes(token), `Limits.tsx must document ${token}`);
-  }
-
-  const roadSrc = readFileSync(resolve(WEB_ROOT, "src/lib/road.ts"), "utf8");
-  for (const token of ["node/schedule.blood", "state/src/schedule.rs"]) {
-    assert.ok(roadSrc.includes(token), `road.ts must document ${token}`);
   }
 });
 

@@ -1,82 +1,15 @@
-// The night of /roadmap: a road climbs from the harbour up to the castle, with a lantern for every step (`lib/lanterns.ts`).
+// The night of /roadmap: a road climbs from the harbour up to the castle, with a lantern for every step (`lib/road.ts`).
 // What is done burns, what is being built flickers, the rest is dark, and a coach stands where we are. The front page shows
 // the same road as a strip.
 
+import { castle, lights } from "./castle";
 import { bank } from "./clouds";
-import { HERE, STEPS } from "./lanterns";
+import { coach, moored, turned } from "./coach";
 import type { Place, Show } from "./panorama";
-import { CLEAR, drawn, Field, mix, noise, wavy } from "./pixels";
+import { CLEAR, Field, mix, noise, wavy } from "./pixels";
+import { HERE } from "./road";
 import { moon } from "./scenery";
-
-type Spot = readonly [x: number, y: number];
-type Lantern = { step: number; x: number; y: number; size: 0 | 1 | 2 };
-/** The bends of the road from the harbour to the gate and the lanterns along it, so that the page can write the names beside
- *  them without asking the picture. Down it is a part of the free room, across it a part of the room as well on a phone, and
- *  of the whole picture where that is wide. */
-export type Way = { bends: Spot[]; lanterns: Lantern[] };
-
-/** The road as a line through its bends, `FINE` pieces between two of them. */
-const FINE = 160;
-function trace(bends: readonly Spot[]): Spot[] {
-  const line: Spot[] = [];
-  for (let i = 0; i + 1 < bends.length; i++) {
-    const [a, b, c, d] = [bends[Math.max(i - 1, 0)], bends[i], bends[i + 1], bends[Math.min(i + 2, bends.length - 1)]];
-    for (let k = 0; k < FINE; k++) {
-      const t = k / FINE;
-      const at = (n: 0 | 1) => 0.5 * (2 * b[n] + (c[n] - a[n]) * t + (2 * a[n] - 5 * b[n] + 4 * c[n] - d[n]) * t * t + (3 * b[n] - a[n] - 3 * c[n] + d[n]) * t ** 3);
-      line.push([at(0), at(1)]);
-    }
-  }
-  line.push(bends[bends.length - 1]);
-  return line;
-}
-
-/** Three rows up a mountain, for a wide picture. Every lantern stands on its row, `x` along it. */
-function wide(): Way {
-  const bends: Spot[] = [[0.139, 0.945], [0.25, 0.925], [0.44, 0.945], [0.635, 0.905], [0.833, 0.92], [0.957, 0.83], [0.876, 0.725], [0.716, 0.69], [0.556, 0.715], [0.406, 0.66], [0.347, 0.57], [0.42, 0.495], [0.545, 0.468], [0.7, 0.45], [0.845, 0.4]];
-  const line = trace(bends);
-  const rows: [from: number, to: number, size: 0 | 1 | 2, at: number[]][] = [[0, 5, 2, [0.23, 0.38, 0.53, 0.68, 0.828]], [5, 10, 1, [0.882, 0.776, 0.67, 0.455]], [10, 14, 0, [0.402, 0.51, 0.615, 0.715]]];
-  const lanterns = rows.flatMap(([from, to, size, at]) =>
-    at.map((x) => {
-      const row = line.slice(from * FINE, to * FINE + 1);
-      const near = row.reduce((best, spot) => (Math.abs(spot[0] - x) < Math.abs(best[0] - x) ? spot : best));
-      return { x, y: near[1], size };
-    }),
-  );
-  return { bends, lanterns: lanterns.map((lantern, step) => ({ ...lantern, step })) };
-}
-
-/** Seven rows with two lanterns each, for a high and narrow one. */
-function tall(): Way {
-  const [first, pitch, ends] = [0.815, 0.1087, [0.98, 0.02, 1.0, 0.0, 0.97, 0.04]];
-  const bends: Spot[] = [[0.1, 0.924]];
-  const lanterns: Lantern[] = [];
-  for (let step = 0; step < STEPS.length; step++) {
-    const row = step >> 1;
-    const [left, y] = [(row + step) % 2 === 0, first - pitch * row];
-    // The coach needs its room before the lantern where we are.
-    const x = row !== HERE >> 1 || HERE % 2 ? (left ? 0.27 : 0.74) : step === HERE ? 0.5 : 0.87;
-    if (step % 2 === 0) bends.push([left ? 0.21 : 0.8, y + 0.002]);
-    else bends.push([left ? 0.2 : 0.81, y - 0.004], [ends[row], y - pitch / 2]);
-    lanterns.push({ step, x, y, size: 2 });
-  }
-  bends.push([0.66, 0.151]);
-  return { bends, lanterns };
-}
-
-/** The strip of the front page: one row from edge to edge, and on a phone only the part of it around the coach. */
-function strip(from: number, to: number, size: 0 | 1 | 2): Way {
-  const bends: Spot[] = [[-0.02, 0.7], [0.2, 0.68], [0.5, 0.7], [0.78, 0.66], [0.93, 0.6]];
-  const line = trace(bends);
-  const lanterns = STEPS.slice(from, to).map((_, i): Lantern => {
-    const x = 0.12 + (0.7 * i) / (to - from - 1);
-    return { step: from + i, x, y: line.find((spot) => spot[0] >= x)![1], size };
-  });
-  return { bends, lanterns };
-}
-
-export const WAYS = { wide: wide(), tall: tall() };
-export const STRIPS = { wide: strip(0, STEPS.length, 1), tall: strip(HERE - 2, HERE + 2, 2) };
+import { type Lantern, type Spot, STRIPS, trace, type Way, WAYS } from "./way";
 
 const LAMPS = [
   `
@@ -144,9 +77,11 @@ export class Road implements Show {
   /** Where the lanterns stand. */
   private spots: Spot[] = [];
   private posts: Post[] = [];
-  private panes: [x: number, y: number, high: number][] = [];
+  private panes: ReturnType<typeof castle> = [];
   private stand = 0;
   private began = -1;
+  private painted = 0;
+  private arrived = false;
   private sea = { top: 0, right: 0 };
   /** Where the water can be seen, with its ink plus one. */
   private wet = new Uint8Array(0);
@@ -154,10 +89,11 @@ export class Road implements Show {
   private flags: Field[] = [];
   private coach!: { on: Looks; back: Looks };
 
-  constructor(private readonly ways: { wide: Way; tall: Way } = WAYS) {}
+  /** `strip` is for the front page: one row, and the castle small in the distance. */
+  constructor(private readonly strip = false) {}
 
   build(still: Field, { room, phone }: Place) {
-    const way = phone ? this.ways.tall : this.ways.wide;
+    const way = (this.strip ? STRIPS : WAYS)[phone ? "tall" : "wide"];
     const to = ([x, y]: Spot): Spot => [phone ? room.left + x * (room.right - room.left) : x * still.width, room.top + y * (room.bottom - room.top)];
     const line = trace(way.bends).map(to);
     // One place for every pixel of the way, so that the coach drives at an even pace.
@@ -169,6 +105,13 @@ export class Road implements Show {
     this.spots = way.lanterns.map(({ x, y }) => to([x, y]));
     const gate = to(way.bends[way.bends.length - 1]);
     const pier = to(way.bends[0]);
+    const on = { rides: [0, 1].map((beat) => coach(beat, false)), stands: [0, 1].map((beat) => coach(beat, true)) };
+    this.coach = { on, back: { rides: on.rides.map(turned), stands: on.stands.map(turned) } };
+    if (this.strip) {
+      this.distance(still, phone ? [still.width * 0.79, Math.max(still.height * 0.42, 40)] : gate);
+      this.hillsides(still, false);
+      return this.lamps(still, way, to);
+    }
 
     // Behind everything: the sky over the sea, the moon behind the castle, clouds.
     const horizon = Math.round(phone ? gate[1] + 16 : pier[1] - 30);
@@ -179,7 +122,7 @@ export class Road implements Show {
     bank(still, gate[0] + 14, still.width + 12, Math.round(gate[1]) + 14, 30, 41, [7, 6, 5, 4]);
     if (!phone) this.water(still, horizon, Math.round(pier[0] + 70));
 
-    this.castle(still, Math.round(gate[0] - 33), Math.round(gate[1]) + 1);
+    this.panes = castle(still, Math.round(gate[0]), Math.round(gate[1]) + 1);
     this.hillsides(still, phone);
     if (phone) this.water(still, Math.round(pier[1]) + 4, still.width);
 
@@ -188,8 +131,20 @@ export class Road implements Show {
     this.lamps(still, way, to);
     for (let i = 0; i < this.wet.length; i++) if (this.wet[i] && still.at[i] !== this.wet[i] - 1) this.wet[i] = 0;
     this.flags = [0, 1].map(moored);
-    const on = { rides: [0, 1].map((beat) => coach(beat, false)), stands: [0, 1].map((beat) => coach(beat, true)) };
-    this.coach = { on, back: { rides: on.rides.map(turned), stands: on.stands.map(turned) } };
+  }
+
+  /** Behind the strip: a glow, and the castle small on a hill of its own. */
+  private distance(still: Field, [x0, y0]: Spot) {
+    const [x, foot] = [Math.round(x0), Math.round(y0)];
+    for (let y = 0; y < still.height; y++) for (let k = 0; k < still.width; k++) still.dot(k, y, mix(0.15 + 5.2 * Math.min(y / (still.height * 0.72), 1) ** 2.2, k, y));
+    moon(still, x + 1, foot - 17, 15);
+    bank(still, x - 96, x - 14, foot + 9, 17, 11, [7, 6, 5, 4]);
+    bank(still, x + 12, still.width + 40, foot + 9, 19, 41, [7, 6, 5, 4]);
+    this.panes = castle(still, x, foot + 1, 0.62);
+    for (let k = 0; k < still.width; k++) {
+      const top = Math.round(foot + 1 + Math.max(Math.abs(k - x) - 23, 0) ** 1.15 * 0.24 + 2.4 * wavy(k / 7, 61) * Math.min(Math.abs(k - x) / 40, 1));
+      for (let y = top; y < still.height; y++) still.dot(k, y, y === top ? 5 : mix(3.4 - Math.min((y - top) / 9, 1.3), k, y));
+    }
   }
 
   /** Every stretch of the road that runs one way lies on a hill of its own. The far ones come first. */
@@ -306,40 +261,6 @@ export class Road implements Show {
     }
   }
 
-  private castle(still: Field, x: number, foot: number) {
-    this.panes = [];
-    const tower = (left: number, wide: number, high: number, roof: number, panes: Spot[] = []) => {
-      const top = foot - high;
-      still.rect(x + left, top, wide, high + 3, 1);
-      still.rect(x + left, top, 1, high, 6);
-      still.rect(x + left + 1, top, 1, high, 3);
-      if (roof) {
-        still.rect(x + left - 1, top, wide + 2, 1, 5);
-        for (let j = 0; j < roof; j++) {
-          const half = ((wide + 1) / 2) * (1 - j / roof);
-          const middle = left + (wide - 1) / 2;
-          const [from, to] = [Math.round(middle - half), Math.round(middle + half)];
-          still.rect(x + from, top - 1 - j, to - from + 1, 1, 0);
-          still.dot(x + from, top - 1 - j, 7);
-        }
-        still.rect(x + left + Math.floor((wide - 1) / 2), top - roof - 3, 1, 3, 1);
-      } else for (let k = left - 1; k < left + wide + 1; k += 3) still.rect(x + k, top - 2, 2, 3, k < left ? 5 : 1);
-      for (const [px, py] of panes) this.panes.push([x + left + px, top + py, 2]);
-    };
-    tower(40, 11, 27, 13, [[5, 6], [5, 14]]);
-    tower(15, 7, 29, 11, [[3, 6], [3, 13]]);
-    tower(10, 46, 16, 0, [[4, 4], [38, 4], [43, 4]]);
-    tower(25, 14, 36, 17, [[4, 6], [9, 6], [4, 14], [9, 14]]);
-    tower(56, 9, 19, 10, [[4, 5]]);
-    tower(1, 9, 21, 10, [[4, 6], [4, 13]]);
-    tower(0, 68, 8, 0);
-    // The gate.
-    still.rect(x + 30, foot - 8, 6, 9, 9);
-    still.rect(x + 31, foot - 9, 4, 1, 9);
-    for (const k of [31, 34]) still.rect(x + k, foot - 9, 1, 10, 6);
-    still.rect(x + 30, foot - 5, 6, 1, 6);
-  }
-
   private lamps(still: Field, way: Way, to: (spot: Spot) => Spot) {
     const { width, height } = still;
     const before = still.at.slice();
@@ -388,18 +309,19 @@ export class Road implements Show {
   }
 
   paint(field: Field, seconds: number) {
-    if (this.began < 0) this.began = seconds + 0.6;
+    // The ride begins when somebody looks, not when the page has loaded.
+    if (this.began < 0 || (!this.arrived && seconds - this.painted > 1.5)) this.began = seconds + 0.6;
+    this.painted = seconds;
     const t = this.calm ? 1 : Math.min(Math.max((seconds - this.began) / 5, 0), 1);
+    if (t === 1) this.arrived = true;
     const at = this.stand * (t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) ** 2);
 
-    this.panes.forEach(([x, y, high], i) => {
-      const dim = noise(i * 57 + Math.floor(seconds * 1.7 + i * 0.37) * 131) > 0.86;
-      field.rect(x, y, 1, high, dim ? 8 : 11);
-      field.dot(x, y + high, dim ? 7 : 9);
-    });
-    this.glints(field, seconds);
-    field.lay(this.flags[Math.floor(seconds * 3) % 2], this.ship.x, this.ship.y - 37 + Math.round(Math.sin(seconds * 1.1)));
-    this.bats(field, seconds);
+    lights(field, this.panes, seconds);
+    if (!this.strip) {
+      this.glints(field, seconds);
+      field.lay(this.flags[Math.floor(seconds * 3) % 2], this.ship.x, this.ship.y - 37 + Math.round(Math.sin(seconds * 1.1)));
+      this.bats(field, seconds);
+    }
 
     for (const post of this.posts) {
       const beat = noise(Math.floor(seconds * 9) * 13 + post.step * 7);
@@ -449,135 +371,3 @@ export class Road implements Show {
 }
 
 const BAT: Spot[][] = [[[-2, -1], [-1, 0], [0, 0], [1, 0], [2, -1], [0, 1]], [[-2, 1], [-1, 0], [0, 0], [1, 0], [2, 1], [0, 1]]];
-
-const HORSE = {
-  stands: `
-...........c....
-..........dcc...
-.........dccc7..
-........ddcccccc
-.......ddcc..ccb
-8..cccccdcc.....
-8ccccccccc......
-8ccccccccb......
-.ccccccccb......
-.cb..bb.cb......
-.c...b..c.......
-.c...b..c.......
-.b...b..b.......`,
-  nods: `
-................
-...........c....
-..........dcc...
-.........dccc7..
-........ddcccccc
-8..cccccdcc..ccb
-8ccccccccc......
-8ccccccccb......
-.ccccccccb......
-.cb..bb.cb......
-.c...b..c.......
-.c...b..c.......
-.b...b..b.......`,
-  runs: `
-...........c....
-..........dcc...
-.........dccc7..
-88......ddcccccc
-..8....ddcc..ccb
-..8ccccccccc....
-..ccccccccc.....
-..cccccccccc....
-.ccb.....bccc...
-.cb.......b.cc..
-cb.........b..c.
-c...........b...
-................`,
-  gathers: `
-................
-...........c....
-..........dcc...
-88.......dccc7..
-..8.....ddcccccc
-..8cccccdcc..ccb
-..ccccccccc.....
-..ccccccccb.....
-...cccccccb.....
-...bcc.bccc.....
-....cc.bc.......
-...cc...cc......
-................`,
-};
-const BOX = `
-.................55
-...............555.
-.......1111....4c4.
-...22222222222..44.
-..211111111111244..
-.777777777777744...
-..8111181111814444.
-..81bb18bb118.44...
-..81bb18bb118......
-..81111811118......
-..88888888888......
-...877777778.......`;
-
-/** The coach on its way to the right: two pale horses before a red box. `beat` is one of two pictures. */
-function coach(beat: number, stands: boolean): Field {
-  const field = new Field(48, 19);
-  field.lay(drawn(BOX), 0, 1);
-  for (const [x, y, r] of [[5, 14, 4], [13, 15, 3]] as const) {
-    for (let k = 0; k < 24; k++) field.dot(Math.round(x + r * Math.cos((k * Math.PI) / 12)), Math.round(y + r * Math.sin((k * Math.PI) / 12)), 10);
-    for (let k = 0; k < 2; k++) {
-      const turn = (k * Math.PI) / 2 + (beat && !stands ? Math.PI / 4 : 0);
-      field.line(Math.round(x - (r - 1) * Math.cos(turn)), Math.round(y - (r - 1) * Math.sin(turn)), Math.round(x + (r - 1) * Math.cos(turn)), Math.round(y + (r - 1) * Math.sin(turn)), 6);
-    }
-    field.dot(x, y, 12);
-  }
-  field.line(15, 12, 26, 10, 5);
-  field.line(18, 6, 34, 8, 6);
-  const [first, second] = stands ? [HORSE.stands, beat ? HORSE.nods : HORSE.stands] : beat ? [HORSE.runs, HORSE.gathers] : [HORSE.gathers, HORSE.runs];
-  // The far one a shade darker, and a thin shadow of the near one on it.
-  const [away, near] = [drawn(first), drawn(second)];
-  for (let i = 0; i < away.at.length; i++) if (away.at[i] !== CLEAR) away.at[i] = Math.max(away.at[i] - 2, 6);
-  field.lay(away, 32, 4);
-  for (let y = 0; y < near.height; y++) for (let x = 0; x < near.width; x++) if (near.at[y * near.width + x] !== CLEAR) for (const [dx, dy] of [[1, 0], [-1, 0], [0, -1]]) if (field.at[(y + 6 + dy) * field.width + x + 24 + dx] < CLEAR) field.dot(x + 24 + dx, y + 6 + dy, 2);
-  field.lay(near, 24, 6);
-  return field;
-}
-
-/** The same picture to the other side. */
-function turned(field: Field): Field {
-  const other = new Field(field.width, field.height);
-  for (let y = 0; y < field.height; y++) for (let x = 0; x < field.width; x++) other.at[y * field.width + field.width - 1 - x] = field.at[y * field.width + x];
-  return other;
-}
-
-/** The ship at the pier, its sails rolled up. `flag` is one of the two pictures of its pennant. */
-function moored(flag: number): Field {
-  const ship = new Field(52, 46);
-  for (const [x0, y0, x1, y1] of [[17, 3, 2, 29], [17, 3, 32, 6], [32, 5, 50, 25], [17, 5, 9, 31], [17, 5, 25, 31], [32, 7, 26, 31], [32, 7, 39, 31]]) ship.line(x0, y0, x1, y1, 2);
-  ship.rect(17, 1, 2, 32, 0);
-  ship.rect(32, 4, 2, 29, 0);
-  ship.line(40, 32, 51, 25, 0);
-  for (const [mast, y, half] of [[17, 9, 7], [17, 18, 10], [32, 11, 6], [32, 19, 9]] as const) {
-    ship.rect(mast - half, y, half * 2 + 2, 1, 0);
-    // A sail rolled up under its yard.
-    for (let k = -half + 1; k <= half; k++) {
-      ship.dot(mast + k, y + 1, noise(k + mast * y) > 0.3 ? 12 : 11);
-      if (noise(k * 3 + mast * y) > 0.25) ship.dot(mast + k, y + 2, (k + half) % 5 === 0 ? 8 : 10);
-    }
-  }
-  for (let k = 0; k < 8; k++) ship.rect(19 + k, 1 + ((k + flag * 2) % 4 > 1 ? 1 : 0), 1, 3 - Math.floor(k / 4), 8);
-  ship.poly([[1, 28], [9, 28], [10, 32], [32, 33], [44, 29], [42, 35], [37, 43], [6, 43], [2, 37]], 1);
-  ship.line(1, 28, 9, 28, 8);
-  ship.line(10, 32, 32, 33, 8);
-  ship.line(32, 33, 43, 29, 8);
-  ship.line(4, 37, 40, 37, 3);
-  for (const x of [11, 17, 23, 29, 35]) {
-    ship.rect(x, 35, 2, 2, 11);
-    ship.dot(x + 1, 36, 9);
-  }
-  ship.rect(4, 31, 2, 2, 12);
-  return ship;
-}

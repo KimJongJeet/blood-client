@@ -1,7 +1,7 @@
 import { CoinBand } from "@/components/Coin";
 import { Explore } from "@/components/Explore";
 import { Nodes } from "@/components/Nodes";
-import { Roadmap } from "@/components/Roadmap";
+import { RoadStrip } from "@/components/road/Strip";
 import { Scene } from "@/components/Scene";
 import { Verified } from "@/components/Verified";
 
@@ -12,7 +12,7 @@ export default function Home() {
       <CoinBand />
       <Verified />
       <Nodes />
-      <Roadmap />
+      <RoadStrip />
       <Explore />
     </main>
   );

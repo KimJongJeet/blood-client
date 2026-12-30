@@ -471,7 +471,7 @@ test('all 12 EU-pinned API routes declare export const preferredRegion containin
 });
 
 // ---------------------------------------------------------------------------
-// 4. Docs (BloodRpcApi.tsx) & Roadmap (road.ts) Direct RPC Parity
+// 4. Docs (BloodRpcApi.tsx) Direct RPC Parity
 // ---------------------------------------------------------------------------
 
 test("BloodRpcApi.tsx preserves all Part IDs and says where our server is asked", () => {
@@ -495,11 +495,6 @@ test("BloodRpcApi.tsx preserves all Part IDs and says where our server is asked"
     "-32016",
   ]) {
     assert.ok(docSrc.includes(token), `BloodRpcApi.tsx must document ${token}`);
-  }
-
-  const roadSrc = readFileSync(resolve(WEB_ROOT, "src/lib/road.ts"), "utf8");
-  for (const token of ["state/src/rpc.rs", "state/src/schedule.rs", "blood-edge/"]) {
-    assert.ok(roadSrc.includes(token), `road.ts must preserve/document ${token}`);
   }
 
   const repoRoot = resolve(WEB_ROOT, "..");

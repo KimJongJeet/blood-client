@@ -4,9 +4,10 @@ import { ArrowRight } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import Link from "next/link";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
-import { Road, WAYS } from "@/lib/climb";
+import { Road } from "@/lib/climb";
 import { useFeed } from "@/lib/feed";
-import { HERE, STEPS } from "@/lib/lanterns";
+import { HERE, STEPS } from "@/lib/road";
+import { WAYS } from "@/lib/way";
 import { Panorama } from "../Panorama";
 
 /** From the foot of a lantern to the end of its name, for the three sizes in the wide picture. */

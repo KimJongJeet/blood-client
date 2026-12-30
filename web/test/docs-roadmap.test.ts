@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ART, GRID } from "../src/lib/docs/art.ts";
 import { beside, CHAPTERS, chapterOf, groups, hrefOf, search } from "../src/lib/docs/chapters.ts";
+import { HERE, STEPS } from "../src/lib/road.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = resolve(__dirname, "..");
@@ -58,62 +59,17 @@ const NEW_CHAPTER_SPECS: Record<
   },
 };
 
-interface RoadModule {
-  STEPS: { name: string; says: string; done?: boolean }[];
-  ROADMAP_METRICS?: readonly { label: string; value: string; sub: string; tone: string }[];
-  ROADMAP_PHASES?: readonly {
-    id: string;
-    code: string;
-    title: string;
-    status: string;
-    deliverables: readonly {
-      id: string;
-      title: string;
-      links: readonly { label: string; href: string; kind: string }[];
-    }[];
-  }[];
-  paintRoad: (
-    field: { width: number; height: number; dot: (x: number, y: number, ink: number) => void },
-    seconds: number,
-    stations: number[],
-  ) => void;
-}
-
 type ResolveHook = (
   specifier: string,
   context: { parentURL?: string },
   nextResolve: (specifier: string, context: { parentURL?: string }) => unknown,
 ) => unknown;
 
-let roadModulePromise: Promise<RoadModule> | null = null;
-let roadHooksRegistered = false;
-
-/**
- * Loads `web/src/lib/road.ts` under Node's native TypeScript runner by stubbing its `./pixels`
- * import (which uses TypeScript parameter properties outside strip-only mode).
- */
-function loadRoadModule(): Promise<RoadModule> {
-  if (!roadHooksRegistered) {
-    roadHooksRegistered = true;
-    const registerHooks = (
-      nodeModule as typeof nodeModule & {
-        registerHooks?: (hooks: { resolve?: ResolveHook }) => void;
-      }
-    ).registerHooks;
-    registerHooks?.({
-      resolve(specifier, context, nextResolve) {
-        if (specifier === "./pixels" && context.parentURL?.endsWith("/road.ts")) {
-          return {
-            shortCircuit: true,
-            url: "data:text/javascript,export const CLEAR=0;export const mix=(n)=>Math.round(n);export const noise=(n)=>Math.abs(Math.sin(n+1))%1;",
-          };
-        }
-        return nextResolve(specifier, context);
-      },
-    });
-  }
-  roadModulePromise ??= import("../src/lib/road.ts") as unknown as Promise<RoadModule>;
-  return roadModulePromise;
+/** `lib/way.ts` leaves out the ending of the file it needs, as the site's own code does. */
+async function loadWays() {
+  const { registerHooks } = nodeModule as unknown as { registerHooks: (hooks: { resolve: ResolveHook }) => void };
+  registerHooks({ resolve: (specifier, context, next) => next(specifier === "./road" ? "./road.ts" : specifier, context) });
+  return import("../src/lib/way.ts");
 }
 
 /** Standard X.509 / ASN.1 OIDs that legitimately use 4 dotted numeric arcs (not IPv4 addresses). */
@@ -326,70 +282,32 @@ test("chapters/index.ts maps all 19 slugs in DRAWN and all 5 new chapter files m
   }
 });
 
-test("road.ts STEPS keeps done milestones contiguous before upcoming ones, paints cleanly, and links valid docs slugs", async () => {
-  const { STEPS, ROADMAP_PHASES, paintRoad } = await loadRoadModule();
+test("the steps of the roadmap: what is done stands first, one short sentence each, and every link leads somewhere", () => {
+  assert.ok(HERE >= 1 && HERE < STEPS.length, "something is done, and something is to come");
+  STEPS.forEach(({ name, says, done, href }, i) => {
+    assert.equal(done === true, i < HERE, `"${name}": the coach stands before the first lantern that does not burn`);
+    assert.ok(name.trim() && says.trim(), "every step has a name and a sentence");
+    assert.ok(says.split(/\s+/).length <= 12, `"${name}" is told in twelve words at most`);
+    assert.ok(!done || href, `"${name}" is done, so one can go and see it`);
+    if (href?.startsWith("/docs/")) assert.ok(chapterOf(href.slice(6)), `${href} is a chapter`);
+    else if (href) assert.ok(existsSync(resolve(WEB_ROOT, "src/app", `.${href}`, "page.tsx")), `${href} is a page`);
+  });
+});
 
-  assert.ok(STEPS.length >= 6, "STEPS must define the milestone arc");
-  let seenUpcoming = false;
-  let doneCount = 0;
-
-  for (const step of STEPS) {
-    assert.ok(step.name.trim().length > 0, "Each roadmap step must have a name");
-    assert.ok(step.says.trim().length > 0, "Each roadmap step must have a summary");
-    if (step.done) {
-      assert.equal(
-        seenUpcoming,
-        false,
-        `Done step "${step.name}" cannot follow an upcoming step (paintRoad requires contiguous done prefix)`,
-      );
-      doneCount += 1;
-    } else {
-      seenUpcoming = true;
-    }
+test("every step has its lantern on the road, in the wide picture and in the narrow one", async () => {
+  const { STRIPS, WAYS } = await loadWays();
+  for (const { lanterns } of [WAYS.wide, WAYS.tall, STRIPS.wide]) {
+    assert.deepEqual(lanterns.map(({ step }) => step), STEPS.map((_, i) => i), "a new step needs its place in lib/way.ts");
+    for (const { x, y } of lanterns) assert.ok(x > 0 && x < 1 && y > 0 && y < 1, "it stands in the picture");
   }
-
-  assert.ok(doneCount >= 1 && doneCount < STEPS.length, "STEPS must include both shipped and upcoming milestones");
-
-  // Smoke-test paintRoad on both desktop (wide) and mobile (tall) canvas geometries.
-  for (const [width, height] of [[320, 21], [21, 240]] as const) {
-    let written = 0;
-    const field = {
-      width,
-      height,
-      dot(x: number, y: number, ink: number) {
-        assert.equal(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(ink), true);
-        if (x >= 0 && x < width && y >= 0 && y < height) written += 1;
-      },
-    };
-    const span = Math.max(width, height);
-    const stations = STEPS.map((_, i) => Math.round(14 + (i * (span - 28)) / STEPS.length));
-    paintRoad(field, 1.25, stations);
-    assert.ok(written > 100, `paintRoad(${width}x${height}) must paint pixel vein and stations`);
-  }
-
-  // Every /docs/... link in ROADMAP_PHASES must resolve to a real chapter in CHAPTERS.
-  if (Array.isArray(ROADMAP_PHASES)) {
-    assert.ok(ROADMAP_PHASES.length > 0, "ROADMAP_PHASES must be non-empty");
-    for (const phase of ROADMAP_PHASES) {
-      for (const item of phase.deliverables) {
-        for (const link of item.links) {
-          if (link.href.startsWith("/docs")) {
-            const slug = link.href === "/docs" ? "" : link.href.replace(/^\/docs\//, "").split("#")[0];
-            assert.ok(
-              chapterOf(slug),
-              `Roadmap deliverable "${item.id}" references missing docs chapter "${link.href}"`,
-            );
-          }
-        }
-      }
-    }
-  }
+  assert.ok(STRIPS.tall.lanterns.some(({ step }) => step === HERE), "a phone sees where we are");
 });
 
 test("Roadmap and Docs sources contain zero bare-metal IPs, private Fly URLs, or emojis", () => {
   const filesToAudit = [
     "src/lib/road.ts",
-    "src/components/Roadmap.tsx",
+    "src/components/road/Climb.tsx",
+    "src/components/road/Strip.tsx",
     "src/lib/docs/chapters.ts",
     "src/lib/docs/art.ts",
     "src/components/docs/chapters/index.ts",
@@ -428,24 +346,8 @@ test("Roadmap and Docs sources contain zero bare-metal IPs, private Fly URLs, or
 });
 
 test("Honest RPC, roadmap, and typography guards: the methods, no false zero-RPC homepage claims, replay and voting still open, and >=12px fonts", async () => {
-  const { ROADMAP_PHASES } = await loadRoadModule();
-  assert.ok(Array.isArray(ROADMAP_PHASES));
-
-  const deliverables = ROADMAP_PHASES.flatMap((phase) => phase.deliverables);
-  const turbine = deliverables.find((item) => item.id === "native-turbine");
-  const bankhash = deliverables.find((item) => item.id === "bankhash-lthash-replay");
-  assert.ok(turbine, "road.ts must include native-turbine deliverable");
-  assert.ok(bankhash, "road.ts must include bankhash-lthash-replay deliverable");
-  // Shreds come in over Turbine since the node has a public port: tvuShreds in its /live counts them.
-  assert.equal(turbine.status, "shipped");
-  const voting = deliverables.find((item) => item.id === "validator-consensus-voting");
-  assert.ok(voting, "road.ts must include validator-consensus-voting deliverable");
-  assert.notEqual(voting.status, "shipped", "road.ts must NOT mark voting as live");
-  assert.notEqual(
-    bankhash.status,
-    "shipped",
-    "road.ts must NOT mark full mainnet 1.25B-account BankHash replay as shipped live",
-  );
+  // Running every transaction to the same bank hash, and voting, are still open.
+  for (const name of ["Every transaction", "Voting"]) assert.equal(STEPS.find((step) => step.name === name)?.done ?? false, false, `road.ts must not say that "${name}" is done`);
 
   // Scene.tsx must not make blanket "No RPC" or "zero external RPC" homepage claims
   const sceneSrc = readFileSync(resolve(WEB_ROOT, "src/components/Scene.tsx"), "utf8");
