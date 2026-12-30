@@ -132,7 +132,7 @@ pub fn Pipe.post(mut n: Pipe, path: [u8], body: [u8]) -> Option<u64> {
 }
 
 /// A block for the program: its slot, the one it is built on, when it was made and how much later we were done with it, its last
-/// hash, how many transactions it has, and each of them the way it was signed, behind its length.
+/// hash, how many transactions it has, each of them the way it was signed, behind its length, and the bank hash that it names at its end.
 priv fn block_frame(x: Reading, slot: u64, parent: u64, late_ms: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(x.body.len() + 128)
     out.push_u32_le(0)
@@ -155,6 +155,7 @@ priv fn block_frame(x: Reading, slot: u64, parent: u64, late_ms: u64) -> std.byt
         out.push_bytes(x.body.view_range(from, to))
         i = last + 1
     }
+    out.push_bytes(x.bank_hash)
     let size = (out.len() - 4).to_u32()
     out.put_u32_le(0, size)
     out

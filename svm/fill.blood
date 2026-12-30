@@ -26,8 +26,9 @@ priv const FILL_LOOK_NS: u64 = 1_000_000_000
 /// So long blocks are read or run before somebody looks at the line again.
 priv const FILL_READ_NS: u64 = 40_000_000
 priv const FILL_RUN_NS: u64 = 80_000_000
-/// The transactions of one block may take so long in all.
-priv const FILL_PATIENCE_NS: u64 = 2_000_000_000
+/// The transactions of one block may take so long in all. The chain itself says how much a block may do, so this is only for a machine that stands still:
+/// whatever is not run any more throws doubt on every account that it names.
+priv const FILL_PATIENCE_NS: u64 = 60_000_000_000
 /// How many coins have a price from the first block on: so many of those that were traded last, and of those that were traded most.
 priv const FILL_FIRST: u64 = 3_000
 /// How often the log hears how things go.

@@ -1005,6 +1005,24 @@ test "Bank.enter switches from legacy SlotHashes fallback to parent_bank_hash on
     assert c2.unix_timestamp == 1_700_000_002
 }
 
+test "programs see the bank hash that the parent block names, not the one that we have reckoned" {
+    let b = consensus_bank(6000, 1_800_000_000, [], 10 * BH_SOL)
+    let (told, last) = (bh_hash(77, 1), bh_hash(95, 6000))
+    let fr = b.freeze_slot_bank_hash(last, .None, .Some(told.bytes))
+    assert !fr.matched && !b.bank_hash_verified && fr.computed_bank_hash != told.bytes
+    b.enter_block_slot(6001, 6000, 1_800_000_000_000_000_000, 1_800_000_000_200_000_000, last)
+    assert slot_hashes_get(b.store.sysvar(SLOT_HASHES) ?? b"", 6000) == .Some(told)
+    // The next one does not say what it has come to. The hash of the one before is not taken for it.
+    let own = b.freeze_slot_bank_hash(bh_hash(95, 6001), .None, .None)
+    b.enter_block_slot(6002, 6001, 1_800_000_000_200_000_000, 1_800_000_000_400_000_000, bh_hash(95, 6001))
+    let hashes: [u8] = b.store.sysvar(SLOT_HASHES) ?? b""
+    assert slot_hashes_get(hashes, 6001) == .Some(Key { bytes: own.computed_bank_hash }) && slot_hashes_get(hashes, 6000) == .Some(told)
+    // The server tells it with the proof of a block.
+    assert read_proof_reply(std.bytes.of_str("{\"slot\":6000,\"blockId\":\"x\",\"bankHash\":\"${told.text()}\",\"proof\":[]}")) == .Some(told)
+    assert read_proof_reply(b"{\"slot\":6000,\"bankHash\":null}") is .None && read_proof_reply(b"{\"slot\":6000}") is .None && read_proof_reply(b"no") is .None
+    assert read_proof_reply(b"{\"bankHash\":\"11111111111111111111111111111111\"}") is .None
+}
+
 test "SealevelSchedule enforces barrier on unresolved ALT and matches bit-for-bit across 1, 2, and 8 workers" {
     let w: Vec<Key> = []
     for i in 0u8..12 { w.push(bh_key(10, i)) }

@@ -113,6 +113,9 @@ pub struct BankHashTracker {
     last_divergence_reason: str = ""
     last_divergence_log: str = ""
     last_divergence_keys: Vec<Key> = []
+    /// The bank hash that the last block itself names, and which block that was. The chain agreed on that one, whatever we have reckoned.
+    told_slot: u64 = 0
+    told_hash: [u8; 32] = [0u8; 32]
 }
 
 pub fn BankHashTracker.new(initial_lthash: LtHash) -> BankHashTracker {
@@ -413,11 +416,17 @@ priv fn Bank.roll_slot_hashes_checked(mut b: Bank, parent_slot: u64, parent_bank
 }
 
 /// Prepends `(parent_slot, parent_bank_hash)` to rolling `SysvarSlotHashes` (`u64 len` + up to 512 descending entries).
-/// Uses checked `slot_hashes_roll_parent_bank_hash` whenever an active non-zero `parent_bank_hash` is tracked,
+/// Takes the hash that the parent block names in its footer. Programs draw lots from it, so with any other one they give another result than on the chain.
+/// Without one it uses checked `slot_hashes_roll_parent_bank_hash` whenever an active non-zero `parent_bank_hash` is tracked,
 /// and preserves legacy fixture compatibility via `slot_hashes_add` when unanchored (`parent_bank_hash == 0`).
 priv fn Bank.roll_slot_hashes(mut b: Bank, parent_slot: u64, poh_hash: Key) {
     let existing: [u8] = b.store.sysvar(SLOT_HASHES) ?? b""
     let zero: [u8; 32] = [0u8; 32]
+    if b.tracker.told_slot == parent_slot && !std.bytes.eq(b.tracker.told_hash, zero) {
+        let next = slot_hashes_add(existing, parent_slot, Key { bytes: b.tracker.told_hash })
+        b.write_sysvar(SLOT_HASHES, move next)
+        return
+    }
     if !std.bytes.eq(b.tracker.parent_bank_hash, zero) {
         let pbh = Key { bytes: b.tracker.parent_bank_hash }
         if pbh != poh_hash {
@@ -854,6 +863,8 @@ pub fn Bank.freeze_slot_bank_hash(
         footer_present = true
         footer_bytes = fbh
         b.tracker.last_footer_bank_hash = fbh
+        b.tracker.told_slot = slot
+        b.tracker.told_hash = fbh
         let hash_eq = std.bytes.eq(computed, fbh)
         matched = hash_eq && block_clean
         b.tracker.last_match = matched

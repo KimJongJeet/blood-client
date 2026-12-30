@@ -9,7 +9,7 @@ priv fn piped(frame: [u8]) -> Vec<Vec<u8>> {
         let size = r.u16_le() ?? 0
         if r.take(size.to_u64()) is .Some(raw) { out.push(raw.to_vec()) }
     }
-    assert r.remaining() == 0
+    assert r.remaining() == 32
     out
 }
 
@@ -51,8 +51,12 @@ test "a block goes through the pipe when the network has built on it" {
 test "every transaction of a real block goes through the pipe whole" {
     provide { std.sys.Host } {
         let x = real_block(1)?.read(.None)?
-        let sent = piped(block_frame(x, 1, 0, 0))
+        let frame = block_frame(x, 1, 0, 0)
+        let sent = piped(frame)
         assert sent.len() == x.transactions && sent.len() == 247
+        // The program needs the hash that the block names: other programs draw lots from it.
+        let zero: [u8; 32] = [0; 32]
+        assert x.bank_hash != zero && frame.view_of()[frame.len() - 32..frame.len()].eq(x.bank_hash)
         let (older, newest) = (0u64, 0u64)
         for raw in sent {
             let r = std.bytes.Reader.new(raw)

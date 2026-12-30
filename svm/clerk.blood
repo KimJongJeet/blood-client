@@ -50,6 +50,7 @@ priv const REPLY_MOST: u64 = 96 * 1024 * 1024
 priv const REPLY_MS: u64 = 60_000
 priv const EPOCH_REPLY_MOST: u64 = 65_536
 priv const EPOCH_REPLY_MS: u64 = 10_000
+priv const PROOF_MOST: u64 = 4 * 1024 * 1024
 /// How many questions wait for the clerk, and how many answers for us.
 priv const CLERK_LINE: u64 = 8
 
@@ -91,6 +92,7 @@ priv const CLERK_LINE: u64 = 8
 @derive(std.Json) priv struct RpcBlockTx { transaction: Vec<str> }
 @derive(std.Json) priv struct RpcBlock { blockhash: str, parentSlot: u64, blockTime: Option<u64> = .None, transactions: Vec<RpcBlockTx> }
 @derive(std.Json) priv struct RpcBlockReply { result: Option<RpcBlock> = .None }
+@derive(std.Json) priv struct BlockProof { bankHash: Option<str> = .None }
 
 /// Validates that `url` targets strictly a local loopback HTTP endpoint (`127.0.0.1`, `localhost`, or `[::1]`).
 /// Rejects HTTPS, external hostnames, public IPs, empty strings, and `@` userinfo authority spoofing.
@@ -333,8 +335,32 @@ priv fn fetch_epoch_info(url: str) -> Option<(u64, u64, u64)> needs { http.Clien
     }
 }
 
-/// A block as our own state server has recorded it, the way the node's pipe sends one. Empty if there is none.
+/// The bank hash that a block names at its end, as our own state server has recorded it. A `getBlock` leaves it out.
+priv fn fetch_bank_hash(url: str, slot: u64) -> Option<Key> needs { http.Client } {
+    let request = http.ClientRequest.get(if url.ends_with("/") { "${url}state/v1/proof/block/$slot" } else { "$url/state/v1/proof/block/$slot" })
+        .with_timeout(http.ClientTimeout { total_ms: EPOCH_REPLY_MS }).with_max_response_bytes(PROOF_MOST)
+    match (try http.Client.execute(request)) {
+        .Ok(reply) => if reply.status == 200 { read_proof_reply(reply.body) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// Finds the bank hash in the proof of a block.
+pub fn read_proof_reply(text: [u8]) -> Option<Key> {
+    let reply: Option<BlockProof> = try { .Some(std.json.decode_bytes<BlockProof>(text)?) } catch { std.json.Bad { .. } => .None }
+    let out = page_key(std.bytes.of_str((move reply)?.bankHash?))?
+    if out == SYSTEM { .None } else { .Some(out) }
+}
+
+/// A block as our own state server has recorded it, the way the node's pipe sends one, with its bank hash at the end if that is known. Empty if there is
+/// none.
 priv fn fetch_block(url: str, slot: u64) -> Vec<u8> needs { http.Client } {
+    let out = fetch_transactions(url, slot)
+    if out.len() > 0 && fetch_bank_hash(url, slot) is .Some(hash) { out.push_bytes(hash.bytes) }
+    out
+}
+
+priv fn fetch_transactions(url: str, slot: u64) -> Vec<u8> needs { http.Client } {
     if !clerk_is_local_url(url) { return [] }
     let request = http.ClientRequest.post(url)
         .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBlock\",\"params\":[$slot,{\"encoding\":\"base64\",\"transactionDetails\":\"full\",\"rewards\":false,\"maxSupportedTransactionVersion\":1}]}")
