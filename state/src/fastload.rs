@@ -1902,7 +1902,8 @@ pub struct LoadSummary {
 /// is visible before the end. It blocks for as long as the archive takes, and some minutes more.
 ///
 /// If a finished load of this slot lies in the folder of the store ([`finished_slot`]), that one is taken and
-/// `source` is not read. One that cannot be handed over is put aside, so it does not stand in the way again.
+/// `source` is not read. One that cannot be handed over is put aside, so it does not stand in the way again. It
+/// stays where it is if only the disk is full, or something like that: then the next call takes it.
 ///
 /// `is_needed` is asked right before the hand-over. If the store has found something better meanwhile, it stays.
 pub fn load<R: Read + Send>(
@@ -1913,18 +1914,14 @@ pub fn load<R: Read + Send>(
     on_progress: &(dyn Fn(LoadProgress) + Sync),
 ) -> Result<LoadSummary> {
     let dir = folder_of(db);
-    let aside = dir.with_extension("refused");
     let mut refused = String::new();
     if finished_slot(db) == Some(url_slot) {
-        match db.adopt_fastload(&dir) {
+        match hand_over(db) {
             Ok(report) => return Ok(LoadSummary::of(&report, 0)),
+            Err(e) if finished_slot(db) == Some(url_slot) => return Err(e),
             Err(e) => {
-                warn!("the finished load in {} is not usable: {e:#}", dir.display());
-                refused = format!("; the finished load there is not usable: {e:#}");
-                if aside.exists() {
-                    fs::remove_dir_all(&aside)?;
-                }
-                fs::rename(&dir, &aside)?;
+                warn!("{e:#}");
+                refused = format!("; {e:#}");
             }
         }
     }
@@ -1950,11 +1947,37 @@ pub fn load<R: Read + Send>(
         fs::remove_dir_all(&dir)?;
         bail!("the full snapshot of slot {url_slot} is not needed any more");
     }
-    let report = db.adopt_fastload(&dir)?;
-    if aside.exists() {
-        let _ = fs::remove_dir_all(&aside);
-    }
+    let report = hand_over(db)?;
     Ok(LoadSummary::of(&report, bytes.into_inner()))
+}
+
+/// Hands over the finished load in the folder of the store, and puts it aside if it cannot be used.
+fn hand_over(db: &StateDb) -> Result<FastloadReport> {
+    let (dir, aside) = (folder_of(db), folder_of_refused(db));
+    let error = match db.adopt_fastload(&dir) {
+        Ok(report) => {
+            let _ = fs::remove_dir_all(&aside);
+            return Ok(report);
+        }
+        Err(e) => e,
+    };
+    if passes(&error) {
+        return Err(error.context(format!("the finished load in {} has to wait", dir.display())));
+    }
+    if aside.exists() {
+        fs::remove_dir_all(&aside)?;
+    }
+    fs::rename(&dir, &aside)?;
+    Err(error.context(format!("the finished load in {} is not usable", dir.display())))
+}
+
+/// Whether an error has nothing to do with the files of a load and may be over at the next try. RocksDB tells the
+/// reason only in words, and they are the same as those of the system.
+fn passes(error: &anyhow::Error) -> bool {
+    let why = format!("{error:#}");
+    ["No space left on device", "Disk quota exceeded", "Too many open files", "Cannot allocate memory"]
+        .iter()
+        .any(|reason| why.contains(reason))
 }
 
 impl LoadSummary {
@@ -1971,12 +1994,51 @@ impl LoadSummary {
 /// The slot of a finished load that waits in the folder of the store: one from before a restart, or one that was
 /// made elsewhere and put there. [`load`] with this slot hands it over without reading its source.
 pub fn finished_slot(db: &StateDb) -> Option<u64> {
-    let report = read_report(&folder_of(db)).ok()?;
+    finished_in(&folder_of(db))
+}
+
+fn finished_in(dir: &Path) -> Option<u64> {
+    let report = read_report(dir).ok()?;
     report.whole_archive.then_some(report.snapshot_slot)
+}
+
+/// Gives a load that was put aside another chance. Its fault may be over, for example if it belonged to somebody
+/// else.
+pub fn bring_back_refused(db: &StateDb) -> Result<()> {
+    let (dir, aside) = (folder_of(db), folder_of_refused(db));
+    if aside.exists() && !dir.exists() {
+        fs::rename(&aside, &dir)?;
+    }
+    Ok(())
+}
+
+/// Deletes the load that was put aside. `false` if there is none.
+pub fn delete_refused(db: &StateDb) -> Result<bool> {
+    let aside = folder_of_refused(db);
+    Ok(aside.exists() && delete(&aside).map(|()| true)?)
+}
+
+/// Deletes what loads have left in the folder of the store, but not a finished one that is newer than `slot`.
+pub fn delete_leftovers(db: &StateDb, slot: u64) -> Result<()> {
+    for dir in [folder_of(db), folder_of_refused(db)] {
+        if dir.exists() && finished_in(&dir).is_none_or(|finished| finished <= slot) {
+            delete(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn delete(dir: &Path) -> Result<()> {
+    info!("deleting {}, nobody needs it any more", dir.display());
+    fs::remove_dir_all(dir).with_context(|| format!("failed to delete {}", dir.display()))
 }
 
 fn folder_of(db: &StateDb) -> PathBuf {
     db.path.join("fastload")
+}
+
+fn folder_of_refused(db: &StateDb) -> PathBuf {
+    db.path.join("fastload.refused")
 }
 
 fn read_report(dir: &Path) -> Result<FastloadReport> {
@@ -2014,6 +2076,8 @@ impl StateDb {
         let slot = report.snapshot_slot;
         let set = &self.account_set;
         info!(slot, accounts = report.accounts, "hand-over of a full load begins");
+        #[cfg(test)]
+        self.break_here(crate::exact::Broken::HandOver)?;
 
         self.fill_other_set(dir, report)?;
         // The records of epochs go to the set that is in use; the swap takes them along.
@@ -2037,7 +2101,10 @@ impl StateDb {
         // the whole store. Its files go now, the rest at the next start.
         for (cf, _) in LOADED_CFS {
             if let Some(cf) = self.db.cf_handle(set.other_name_of(cf)?) {
-                self.db.delete_file_in_range_cf(&cf, [0u8; WIDE_KEY], [0xffu8; WIDE_KEY])?;
+                let deleted = self.db.delete_file_in_range_cf(&cf, [0u8; WIDE_KEY], [0xffu8; WIDE_KEY]);
+                if let Err(e) = deleted {
+                    warn!(error = %e, "the former rows take room until the next start");
+                }
             }
         }
         info!(seconds = started.elapsed().as_secs(), "hand-over of a full load is done");
@@ -2753,6 +2820,41 @@ mod tests {
         load(&archive(vecs)[..], &db, SLOT, &|| true, &|_| {}).unwrap();
         assert_indexes_fit(&db);
         assert!(!dir.path().join("fastload.refused").exists());
+    }
+
+    #[test]
+    fn a_finished_load_is_not_put_aside_for_a_full_disk() {
+        let vecs = &some_appendvecs(17)[..4];
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        db.break_next_write_for_tests(crate::exact::Broken::HandOver);
+        let error = load(&archive(vecs)[..], &db, SLOT, &|| true, &|_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("has to wait"), "{error:#}");
+        assert_eq!((finished_slot(&db), db.full_slot()), (Some(SLOT), 0));
+        db.break_next_write_for_tests(crate::exact::Broken::HandOver);
+        assert!(load(io::empty(), &db, SLOT, &|| true, &|_| {}).is_err());
+        load(io::empty(), &db, SLOT, &|| true, &|_| {}).unwrap();
+        assert_indexes_fit(&db);
+    }
+
+    #[test]
+    fn only_a_newer_finished_load_is_not_deleted() {
+        let vecs = &some_appendvecs(18)[..4];
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        let folders = [dir.path().join("fastload"), dir.path().join("fastload.refused")];
+        for folder in &folders {
+            fs::create_dir_all(folder.join("parts")).unwrap();
+        }
+        delete_leftovers(&db, 0).unwrap();
+        assert!(!folders.iter().any(|folder| folder.exists()));
+        for folder in &folders {
+            run(&small(folder.clone()), source(&archive(vecs)), &|_| {}).unwrap();
+        }
+        delete_leftovers(&db, SLOT - 1).unwrap();
+        assert!(folders.iter().all(|folder| finished_in(folder) == Some(SLOT)));
+        delete_leftovers(&db, SLOT).unwrap();
+        assert!(!folders.iter().any(|folder| folder.exists()));
     }
 
     #[test]

@@ -609,6 +609,24 @@ fn an_account_of_a_layer_that_was_written_out_late_is_still_known_as_listed_afte
 }
 
 #[test]
+fn if_a_full_snapshot_cannot_come_in_the_old_state_is_in_use_again() {
+    let (_dir, db) = with_full(&[(A, 1), (B, 5)]);
+    db.set_snapshot_ready(100).unwrap();
+    db.apply_layer(layer(100, 200, &[(A, sol(10))]), false).unwrap();
+    // The disk is full, also for what is written after that.
+    let refused = db.start_over(900, || {
+        db.break_next_write_for_tests(Broken::View);
+        anyhow::bail!("the disk is full")
+    });
+    assert!(format!("{:#}", refused.unwrap_err()).contains("the disk is full"));
+    assert!(db.covers_all() && db.lists_exact());
+    assert_eq!((db.exact_slot(), db.full_slot(), db.index_epoch() % 2), (200, 100, 0));
+    assert_eq!((right(&db, A), right(&db, B)), (Some((Some(10), 200)), Some((Some(5), 200))));
+    db.apply_layer(layer(100, 210, &[(A, sol(11))]), false).unwrap();
+    assert_eq!((db.saved_exact_slot_for_tests(), right(&db, B)), (210, Some((Some(5), 210))));
+}
+
+#[test]
 fn an_older_layer_or_an_empty_one_is_refused() {
     let (_dir, db) = open();
     db.apply_layer(layer(80, 200, &[(A, sol(10))]), false).unwrap();

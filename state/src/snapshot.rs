@@ -603,10 +603,13 @@ impl Bootstrap {
 
     async fn show_ready(&self) {
         self.active.store(false, Ordering::Release);
+        let exact = self.db.exact_slot();
+        if let Err(e) = self.delete_leftovers(exact).await {
+            warn!("{e:#}");
+        }
         if !self.files.keep {
             // A process that ended right after a load has left its archive. One that is newer than all we have was
             // begun because nothing followed. That can happen again, and then it goes on.
-            let exact = self.db.exact_slot();
             for note in fetch::notes(&self.files.dir) {
                 if fits(&note.name, exact).is_err() {
                     fetch::remove(&self.files.dir, &note.name);
@@ -663,18 +666,26 @@ impl Bootstrap {
             p.accounts_loaded = 0;
             p.owner_tokens_loaded = 0;
         }
+        if first_try {
+            fastload::bring_back_refused(&self.db)?;
+        }
+        // As long as a finished load lies there, nothing is wrong with it. It only has to wait for its hand-over.
+        let finished = || fastload::finished_slot(&self.db).filter(|slot| *slot > above);
         let mut failed = Vec::new();
-        if let Some(slot) = fastload::finished_slot(&self.db).filter(|slot| *slot > above) {
+        if let Some(slot) = finished() {
             match self.take_over(slot).await {
                 Ok(()) => return Ok(slot),
+                Err(e) if finished().is_some() => return Err(e),
                 Err(e) => failed.push(
                     e.context(format!("the finished load of slot {slot} was not taken over")),
                 ),
             }
         }
+        self.delete_leftovers(above).await?;
         if let Some(path) = &self.files.given {
             match self.load_given(path, above, first_try).await {
                 Ok(slot) => return Ok(slot),
+                Err(e) if finished().is_some() => return Err(e),
                 Err(e) => failed.push(e.context(format!("{} was not loaded", path.display()))),
             }
         }
@@ -696,6 +707,13 @@ impl Bootstrap {
                 .collect();
             anyhow!(all.join("; "))
         })
+    }
+
+    /// Deletes what a load has left that did not come to its end, or that is not newer than `slot`. It takes several
+    /// times the room of an archive.
+    async fn delete_leftovers(&self, slot: u64) -> Result<()> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || fastload::delete_leftovers(&db, slot)).await?
     }
 
     /// Takes over a load that was finished before a restart, or that was made elsewhere and put into the folder of the
@@ -721,7 +739,7 @@ impl Bootstrap {
         let watch = &self.times.watch;
         let wait = if first_try { watch.appear } else { Duration::ZERO };
         let file = fetch::open_given(path, wait, watch).await?;
-        self.check_room(file.metadata()?.len(), 0)?;
+        self.make_room(file.metadata()?.len(), 0).await?;
         let (reporter, growth) = Growth::start();
         let _follow = AbortOnDrop::new(tokio::spawn(fetch::follow(
             Arc::clone(&file),
@@ -737,7 +755,7 @@ impl Bootstrap {
     /// Loads an archive that an earlier run has downloaded.
     async fn load_own(&self, note: &fetch::Note) -> Result<u64> {
         let slot = fits(&note.name, 0)?;
-        self.check_room(note.total, 0)?;
+        self.make_room(note.total, 0).await?;
         let path = self.files.dir.join(&note.name);
         let file = Arc::new(
             File::open(&path).with_context(|| format!("failed to open {}", path.display()))?,
@@ -776,7 +794,7 @@ impl Bootstrap {
         }
         let slot = fits(&offer.name, above)?;
         let part = fetch::PartFile::open(dir, &offer)?;
-        self.check_room(offer.total, offer.total - part.written())?;
+        self.make_room(offer.total, offer.total - part.written()).await?;
         info!(
             peer = %offer.peer,
             url = %offer.url,
@@ -828,6 +846,18 @@ impl Bootstrap {
         }
         loaded?;
         Ok(slot)
+    }
+
+    /// Checks the room for a load. If there is too little, a load that was put aside has to go.
+    async fn make_room(&self, archive: u64, still_to_come: u64) -> Result<()> {
+        let Err(e) = self.check_room(archive, still_to_come) else {
+            return Ok(());
+        };
+        let db = Arc::clone(&self.db);
+        if !tokio::task::spawn_blocking(move || fastload::delete_refused(&db)).await?? {
+            return Err(e);
+        }
+        self.check_room(archive, still_to_come)
     }
 
     /// The store lives on the same disk. A load must not fill it.
@@ -3590,6 +3620,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_load_has_left_does_not_take_the_room_of_the_next_one() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let mut bench = Bench::with_peers(&[&peer]);
+        let folder = bench.db.folder().join("fastload");
+        let refused = bench.db.folder().join("fastload.refused");
+        bench.files.spare = u64::MAX / 2;
+        // The process ended in the middle of a load.
+        std::fs::create_dir_all(folder.join("parts")).unwrap();
+        assert!(format!("{:#}", bench.load_one().await.unwrap_err()).contains("GB free"));
+        assert!(!folder.exists());
+
+        // One file of a finished load is gone, so it is put aside, and then it has to make room.
+        bench.finish_load(&small_archive(5));
+        std::fs::remove_file(folder.join("manifest.bin")).unwrap();
+        let why = format!("{:#}", bench.load_one().await.unwrap_err());
+        assert!(why.contains("GB free") && why.contains("was not taken over"), "{why}");
+        assert!(!folder.exists() && !refused.exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_load_waits_for_its_hand_over_while_the_disk_is_full() {
+        let newer = format!("snapshot-{}-Hash.tar.zst", SLOT + 25_000);
+        let peer = Peer::start(Archive::new(&newer, small_archive_of(SLOT + 25_000, 6))).await;
+        let bench = Bench::with_peers(&[&peer]);
+        bench.finish_load(&small_archive(5));
+        bench.db.break_next_write_for_tests(crate::exact::Broken::HandOver);
+        let running = bench.start();
+        bench.waits_for("no incremental layer lies on the full snapshot at slot 300000500").await;
+        assert!(peer.archive.seen().is_empty());
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_load_that_was_put_aside_gets_another_chance_at_the_next_start() {
+        let bench = Bench::with_peers(&[]);
+        let folder = bench.finish_load(&small_archive(5));
+        std::fs::rename(&folder, folder.with_extension("refused")).unwrap();
+        assert_eq!(bench.load_one().await.unwrap(), SLOT);
+    }
+
+    #[tokio::test]
     async fn a_disk_that_is_full_for_a_moment_does_not_end_the_bootstrap() {
         let bench = Bench::with_peers(&[]);
         bench.finish_load(&small_archive(5));
@@ -3734,8 +3805,11 @@ mod tests {
         let (bench, peer, _) = ready_with_a_newer_peer().await;
         let part = fetch::PartFile::open(&bench.files.dir, &peer.offer()).unwrap();
         drop(part);
+        // The load of it ended in the middle.
+        let half = bench.db.folder().join("fastload");
+        std::fs::create_dir_all(half.join("parts")).unwrap();
         bench.bootstrap().until_ready().await.unwrap();
-        assert_eq!(bench.files_left(), 2);
+        assert_eq!((bench.files_left(), half.exists()), (2, false));
         // Once the state is newer it is of no use.
         bench.put_layer(SLOT + 100, SLOT + 25_000, false);
         bench.bootstrap().until_ready().await.unwrap();

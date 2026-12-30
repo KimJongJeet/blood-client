@@ -5401,14 +5401,15 @@ impl StateDb {
             ..View::default()
         });
         if let Err(err) = swap() {
-            let saved = View {
-                layer: None,
-                ..old.clone()
-            };
-            if old.layer.is_none() {
-                self.save_view(&saved)?;
+            // The old rows are in use again. If the disk does not take that now, the next layer brings it there.
+            let is_written = old.layer.is_none();
+            self.show_view(old.clone());
+            if is_written {
+                self.exact.index_epoch.fetch_add(1, Ordering::SeqCst);
+                if let Err(e) = self.save_view(&old) {
+                    tracing::warn!(error = %format!("{e:#}"), "the exact slot is not on the disk until the next layer comes");
+                }
             }
-            self.show_view(old);
             return Err(err);
         }
         let view = View {
@@ -5811,6 +5812,8 @@ impl StateDb {
     }
 
     fn save_view(&self, view: &View) -> Result<()> {
+        #[cfg(test)]
+        self.break_here(Broken::View)?;
         let mut state = Vec::with_capacity(24 + view.steps.len() * 16);
         for n in [view.slot, view.first, view.full] {
             state.extend_from_slice(&n.to_le_bytes());
@@ -5942,9 +5945,9 @@ impl StateDb {
             return Ok(());
         }
         *broken = None;
-        // An error that comes out of RocksDB itself.
-        self.db.create_cf(CF_META, &Options::default())?;
-        unreachable!("the column family is there already")
+        // An error that comes out of RocksDB itself, with the words of a full disk.
+        let there_already = self.db.create_cf(CF_META, &Options::default());
+        Err(there_already.unwrap_err()).context("No space left on device")
     }
 
     /// What is on disk if the process ends after some rows of a layer: the rows, but not the new exact slot.

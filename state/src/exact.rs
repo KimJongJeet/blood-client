@@ -909,14 +909,16 @@ impl Unfinished {
     }
 }
 
-/// Where the disk fails in a test: while a layer is judged and not visible yet, when its keys or its rows are
-/// written, or when the full snapshot is marked as ready.
+/// Where the disk fails in a test: while a layer is judged and not visible yet, when its keys, its rows or the
+/// view are written, when a full snapshot is handed over, or when it is marked as ready.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Broken {
     Judge,
     Keys,
     Rows,
+    View,
+    HandOver,
     Mark,
 }
 
