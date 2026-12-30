@@ -196,7 +196,7 @@ test("a figure that is orange above has its word below, and one that is red is b
   }
   // SOCK on December 31, 2026: it said 0, and that nothing was found against it, below 7.32% in orange.
   const sock = of({ top10Pct: 17.2, forensics: people({ groups: [7.09, 0.23] }), market: { ...HEALTHY, money: 41_600, cap: 310_000, top: 525_000 } });
-  assert.deepEqual([sock.score, sock.risks], [8, [{ name: "Linked wallets hold 7%", bad: false, says: "2 groups of wallets that belong together hold 7.3% of it." }]]);
+  assert.deepEqual([sock.score, sock.risks], [8, [{ name: "Linked wallets hold 7%", bad: false, says: "2 groups of linked wallets hold 7.3% of it." }]]);
 });
 
 test("linked and new wallets count beside the launch bundle, and nobody twice", () => {
@@ -204,10 +204,10 @@ test("linked and new wallets count beside the launch bundle, and nobody twice", 
   assert.deepEqual(scored([2, 1.9]).risks, []);
   const many = scored([14.5]);
   assert.equal(many.score, 24);
-  assert.deepEqual(many.risks, [{ name: "Linked wallets hold 15%", bad: false, says: "1 group of wallets that belong together holds 14.5% of it." }]);
+  assert.deepEqual(many.risks, [{ name: "Linked wallets hold 15%", bad: false, says: "1 group of linked wallets holds 14.5% of it." }]);
   const most = scored([20, 13.2]);
   assert.equal(most.score, 45);
-  assert.deepEqual(most.risks, [{ name: "Linked wallets hold 33%", bad: true, says: "2 groups of wallets that belong together hold 33.2% of it." }]);
+  assert.deepEqual(most.risks, [{ name: "Linked wallets hold 33%", bad: true, says: "2 groups of linked wallets hold 33.2% of it." }]);
 
   // The first group is the launch bundle: what it holds is said once.
   const both = scored([24, 10], { groups: 1, wallets: 6, took: 26, held: 24, passed: 0 });

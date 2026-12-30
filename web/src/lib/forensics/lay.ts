@@ -27,6 +27,10 @@ const closest = (width: number, height: number) => Math.min(width, height) / (UN
 /** Where only a few are, the smallest of them can be a little larger. */
 const leastOf = (count: number) => Math.max(LEAST, Math.min(LEAST * 2, 100 / count));
 
+/** Whoever has ties to more than so many is the middle of a flower: they do not lie in a ring around it but fill the ground, each as far
+ *  around from the last one as the seeds of a sunflower. So much more room than its own disc each of them gets there. */
+const [CROWD, SEED, ROOM] = [48, Math.PI * (3 - Math.sqrt(5)), 1.36];
+
 /** Always the same number between 0 and 1 for the same address. */
 export function lot(address: string): number {
   let h = 2166136261;
@@ -163,6 +167,17 @@ function island(ids: string[], links: readonly Link[], r: Map<string, number>, g
       const [id, from, to] = queue.shift()!;
       const at = spots.get(id)!;
       const next = [...near.get(id)!].filter((one) => !spots.has(one)).sort((a, b) => near.get(b)!.size - near.get(a)!.size || lot(a) - lot(b));
+      if (next.length > CROWD) {
+        let ground = (at.r + reach * 0.6) ** 2;
+        next.sort((a, b) => r.get(b)! - r.get(a)!).forEach((one, i) => {
+          const own = (r.get(one)! + gap / 2) ** 2 * ROOM;
+          const far = Math.sqrt(ground + own / 2);
+          ground += own;
+          place(one, at.x + Math.cos(i * SEED) * far, at.y + Math.sin(i * SEED) * far);
+          queue.push([one, i * SEED - Math.PI / 2.2, i * SEED + Math.PI / 2.2]);
+        });
+        continue;
+      }
       next.forEach((one, i) => {
         const turn = from + ((to - from) * (i + 0.5)) / next.length;
         const far = at.r + r.get(one)! + reach;
@@ -172,8 +187,10 @@ function island(ids: string[], links: readonly Link[], r: Map<string, number>, g
     }
   }
   const all = ids.map((id) => spots.get(id)!);
-  const ties = links.flatMap(({ from, to }) => (spots.has(from) && spots.has(to) ? [[spots.get(from)!, spots.get(to)!] as const] : []));
-  const rounds = all.length > 60 ? 90 : 200;
+  const crowded = (id: string) => near.get(id)!.size > CROWD;
+  const flower = ids.some(crowded);
+  const ties = links.flatMap(({ from, to }) => (spots.has(from) && spots.has(to) && !crowded(from) && !crowded(to) ? [[spots.get(from)!, spots.get(to)!] as const] : []));
+  const rounds = flower ? 40 : all.length > 60 ? 90 : 200;
   for (let round = 0; round < rounds; round++) {
     const cool = 1 - round / (rounds * 1.1);
     for (const [a, b] of ties) {
@@ -182,7 +199,7 @@ function island(ids: string[], links: readonly Link[], r: Map<string, number>, g
       const pull = ((d - (a.r + b.r + reach)) / d) * 0.24 * cool;
       a.x += dx * pull; a.y += dy * pull; b.x -= dx * pull; b.y -= dy * pull;
     }
-    for (const one of all) (one.x *= 1 - 0.012 * cool), (one.y *= 1 - 0.012 * cool);
+    if (!flower) for (const one of all) (one.x *= 1 - 0.012 * cool), (one.y *= 1 - 0.012 * cool);
     apart(all, gap);
   }
   // It lies along the longer side of the map.

@@ -44,10 +44,10 @@ function Row({ group, open, onOpen, ...shared }: Shared & { group: Group; open: 
   }, [open]);
   return (
     <li ref={here} className={open ? "bg-white/[0.03]" : ""}>
-      <button type="button" onClick={onOpen} aria-expanded={open} className="grid w-full grid-cols-[auto_1fr_auto_auto] gap-x-2.5 px-3 py-2 text-left transition-colors hover:bg-white/[0.05]">
+      <button type="button" onClick={onOpen} aria-expanded={open} className="grid w-full grid-cols-[auto_1fr_auto_auto] gap-x-2 px-3 py-2 text-left transition-colors hover:bg-white/[0.05]">
         <Tag group={group} className="mt-px" />
         <span className="min-w-0 truncate text-[14px] font-semibold leading-5 text-white">
-          {group.maker ? <><span className="text-accent">Creator</span> and {wallets(group.wallets.length - 1)}</> : wallets(group.wallets.length)}
+          {group.maker ? <><span className="text-accent">Creator</span> + {wallets(group.wallets.length - 1)}</> : wallets(group.wallets.length)}
         </span>
         <span className="text-right text-[14px] font-semibold leading-5 tabular-nums text-white">{isGone(group.held) ? "sold all" : `holds ${part(group.held)}`}</span>
         <CaretDown size={12} weight="bold" className={`mt-1 text-white/45 transition-transform ${open ? "rotate-180" : ""}`} />

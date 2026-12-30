@@ -27,7 +27,7 @@ import { elsewhere } from "@/lib/block";
 import type { Picture } from "@/lib/forensics/judge";
 import { LIMITS } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
-import { isGone, part, rest, wallets } from "@/lib/forensics/words";
+import { isGone, part, rest, verdict, wallets } from "@/lib/forensics/words";
 import { plain, short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
@@ -71,7 +71,7 @@ function togetherOf(picture: Picture | null, score: number | null): { name: stri
   }
   if (picture?.groups.length) {
     const held = picture.groups.reduce((sum, group) => sum + group.held, 0);
-    return { name: "Linked hold", value: rest(held), ink: ink(held, LIMITS.linked), good: isGone(held), says: `${wallets(picture.groups.reduce((sum, group) => sum + group.wallets.length, 0))} belong together and hold ${rest(held)}. Open the bubble map` };
+    return { name: "Linked hold", value: rest(held), ink: ink(held, LIMITS.linked), good: isGone(held), says: `${Object.values(verdict(picture, "SOL")).join(" ")} Open the bubble map` };
   }
   if (picture?.watched) return { name: "Bundled", value: "0%", ink: "text-up", good: true, says: "Nobody bundled the launch. Open the bubble map" };
   return { name: "Risk", value: score === null ? null : `${Math.round(score)}/100`, ink: score === null ? "text-white/35" : ink(score, [31, 61]), good: score !== null && score <= 30, says: "Open the bubble map" };

@@ -41,6 +41,8 @@ export const shareText = (share: number) => (share >= 9.95 ? `${Number(share.toF
 /** From the map to the window. */
 export const seen = ({ camera, width, height }: Pick<Scene, "camera" | "width" | "height">, { x, y, r }: Spot): Spot => ({ x: (x - camera.x) * camera.zoom + width / 2, y: (y - camera.y) * camera.zoom + height / 2, r: r * camera.zoom });
 
+/** A group with more lines than this is a star of thin ones, or nobody would see its wallets for the lines. */
+const CROWD = 40;
 /** Only what really went from one to the other gets a head. */
 const HEADS: Record<Tie, boolean> = { tx: false, bundle: false, side: false, coins: true, money: true, funder: true };
 /** A hint is a broken line, a fact a whole one. */
@@ -86,6 +88,8 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
     }
   }
 
+  const lines = new Map<string | null, number>();
+  for (const { from } of picture.links) lines.set(groupOf.get(from) ?? null, (lines.get(groupOf.get(from) ?? null) ?? 0) + 1);
   // Two arrows between the same two run side by side.
   const ways = new Set(picture.links.flatMap(({ from, to, tie }) => (HEADS[tie] ? [`${from}>${to}`] : [])));
   for (const link of picture.links) {
@@ -95,7 +99,8 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
     const hot = aimedLink === link || (aimed !== null && (link.from === aimed || link.to === aimed));
     const ink = inks.get(group ?? "") ?? "#a9a9b2";
     const beside = HEADS[link.tie] && ways.has(`${link.to}>${link.from}`) ? 4.5 * small : 0;
-    drawLink(ctx, a, b, link, away(group) ? blend(PANEL, ink, 0.25) : hot ? WHITE : ink, hot ? 2.25 : 1.5, small, beside);
+    const thin = (lines.get(group) ?? 0) > CROWD;
+    drawLink(ctx, a, b, link, away(group) ? blend(PANEL, ink, thin ? 0.12 : 0.25) : hot ? (thin ? blend(PANEL, WHITE, 0.6) : WHITE) : thin ? blend(PANEL, ink, 0.4) : ink, thin ? 1 : hot ? 2.25 : 1.5, small, beside, !thin);
   }
 
   ctx.textAlign = "center";
@@ -107,6 +112,10 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
     // Whoever is alone has no ring: what it has now is all that there is to see.
     drawBubble(ctx, { spot, own: bubble.group || shares ? radius(has(bubble) ?? 0) * camera.zoom : spot.r, held: has(bubble), colour: bubble.group ? (inks.get(bubble.group) ?? null) : null, hot: bubble.address === aimed, faint: away(bubble.group), maker: bubble.maker, font: words ? font : null });
   }
+  // The star of the creator lies on whatever is beside it.
+  const maker = picture.bubbles.find((one) => one.maker && (!tied || one.group));
+  const its = maker && at(maker.address);
+  if (its) drawStar(ctx, its.x + Math.max(its.r, 6) * 0.72, its.y + Math.max(its.r, 6) * 0.72, away(maker.group) ? "#55555c" : WHITE);
   for (const knot of picture.knots) {
     const spot = at(knot.id);
     const ink = inks.get(knot.group) ?? WHITE;
@@ -124,12 +133,12 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
 }
 
 /** `beside`: so far to the right of the straight way. */
-function drawLink(ctx: CanvasRenderingContext2D, a: Spot, b: Spot, link: Link, ink: string, wide: number, small: number, beside: number) {
+function drawLink(ctx: CanvasRenderingContext2D, a: Spot, b: Spot, link: Link, ink: string, wide: number, small: number, beside: number, heads: boolean) {
   const [dx, dy] = [b.x - a.x, b.y - a.y];
   const d = Math.hypot(dx, dy);
   if (d <= a.r + b.r) return;
   const [ux, uy] = [dx / d, dy / d];
-  const head = HEADS[link.tie] ? 6 * small : 0;
+  const head = heads && HEADS[link.tie] ? 6 * small : 0;
   const [sx, sy] = [-uy * beside, ux * beside];
   // Beside the middle a circle ends a little earlier.
   const edge = (r: number) => Math.sqrt(Math.max(r * r - beside * beside, 0));
@@ -180,7 +189,6 @@ function drawBubble(ctx: CanvasRenderingContext2D, { spot: { x, y, r }, own, hel
     disc(ctx, x, y, Math.max(r, inner) + 1.5);
     ctx.stroke();
   }
-  if (maker) drawStar(ctx, x + Math.max(r, inner, 6) * 0.72, y + Math.max(r, inner, 6) * 0.72, faint ? "#55555c" : WHITE);
   if (!font || faint || !held || held <= 0) return;
   const text = shareText(held);
   const place = numberAt(text.length, inner, colour ? r : 0);

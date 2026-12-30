@@ -57,8 +57,8 @@ export type Group = {
   /** All that they ever bought. */
   bought: number | null;
   tookFor: number;
-  /** The most that one of them gave the others, or got from them, without a sale, and how many others that were. */
-  sent: { share: number; others: number; gave: boolean };
+  /** The most that one of them gave the others, or got from them, without a sale, how many others that were, and whether that one is the creator. */
+  sent: { share: number; others: number; gave: boolean; maker: boolean };
   held: number;
   paid: number | null;
   got: number | null;
@@ -322,7 +322,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
       took: sum(wallets, (one) => took.get(one)),
       bought: sure(them, (one) => (one?.bought == null ? null : percent(one.bought))),
       tookFor: sum(mine, ({ tie: kind, sol }) => (kind === "tx" || kind === "bundle" ? sol : 0)),
-      sent: mostSent(mine.filter(({ tie: kind }) => kind === "coins")),
+      sent: mostSent(mine.filter(({ tie: kind }) => kind === "coins"), books.maker),
       held: sum(wallets, heldBy),
       paid: sure(them, (one) => one?.paid),
       got: sure(them, (one) => one?.got),
@@ -404,15 +404,15 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
 }
 
 /** Of all who gave coins away or got some, the one with the most. */
-function mostSent(links: readonly Link[]): Group["sent"] {
-  let most: Group["sent"] = { share: 0, others: 0, gave: true };
+function mostSent(links: readonly Link[], maker: string | null): Group["sent"] {
+  let most: Group["sent"] = { share: 0, others: 0, gave: true, maker: false };
   for (const [mine, theirs, gave] of [["from", "to", true], ["to", "from", false]] as const) {
     const each = new Map<string, { share: number; others: Set<string> }>();
     for (const link of links) {
       const one = each.get(link[mine]) ?? { share: 0, others: new Set() };
       each.set(link[mine], { share: one.share + (link.coins ?? 0), others: one.others.add(link[theirs]) });
     }
-    for (const { share, others } of each.values()) if (share > most.share) most = { share, others: others.size, gave };
+    for (const [one, { share, others }] of each) if (share > most.share) most = { share, others: others.size, gave, maker: one === maker };
   }
   return most;
 }

@@ -132,9 +132,9 @@ function tellWallet(bubble: Bubble, picture: Picture, symbol: string, group: Gro
 
 /** What the wallets of a group have in common, the strongest first. `much`: with how much it was. */
 function reasons(group: Group, much = false): string[] {
-  const { share, others, gave } = group.sent;
+  const { share, others, gave, maker } = group.sent;
   // One that splits what it has over many, or many that bring it to one, is another thing than two that send it to and fro.
-  const sent = others < 3 ? `sent each other ${part(share)}` : gave ? `one sent ${part(share)} to ${others} others` : `${others} sent ${part(share)} to one of them`;
+  const sent = others < 3 ? `sent each other ${part(share)}` : gave ? `${maker ? "the creator" : "one"} sent ${part(share)} to ${others} others` : `${others} sent ${part(share)} to ${maker ? "the creator" : "one of them"}`;
   const count = group.proofs.filter(({ tie }) => tie === "tx").length;
   const words: Record<Tie, string> = {
     bundle: "bought in one bundle",
@@ -155,9 +155,9 @@ export function why(group: Group): string {
 
 /** One short line about a group: the strongest reason alone, with how much it was. */
 export function line(group: Group): string {
-  const { share, others, gave } = group.sent;
+  const { share, others, gave, maker } = group.sent;
   if (group.proven) return `${wallets(group.wallets.length)} bundled ${part(group.took)}`;
-  if (group.ties[0] === "coins" && others > 2) return gave ? `1 wallet sent ${part(share)} to ${others} others` : `${others} wallets sent ${part(share)} to one`;
+  if (group.ties[0] === "coins" && others > 2) return gave ? `${maker ? "Creator" : "1 wallet"} sent ${part(share)} to ${others} others` : `${others} wallets sent ${part(share)} to ${maker ? "the creator" : "one"}`;
   return `${wallets(group.wallets.length)} ${reasons(group, true)[0]}`;
 }
 
@@ -172,6 +172,9 @@ export function how(group: Group): string {
   return [first, ...more].join(", ");
 }
 
+/** Whoever sent its coins to more than so many may have handed them out to strangers. What it did is certain, and that they belong together is not. */
+const HANDED_OUT = 12;
+
 /** The first thing that a trader wants to know, and what else there is to say. */
 export function verdict(picture: Picture, symbol: string): { bold: string; rest: string } {
   const { verdict: found, groups, watched } = picture;
@@ -182,6 +185,11 @@ export function verdict(picture: Picture, symbol: string): { bold: string; rest:
   }
   const people = groups.reduce((sum, one) => sum + one.wallets.length, 0);
   const held = groups.reduce((sum, one) => sum + one.held, 0);
+  const [first, ...others] = groups;
+  if (first?.sent.gave && first.sent.others > HANDED_OUT) {
+    const more = others.length ? ` ${others.length} more ${others.length === 1 ? "group holds" : "groups hold"} ${rest(held - first.held)}.` : "";
+    return { bold: `${first.sent.maker ? "The creator" : "One wallet"} sent ${part(first.sent.share)} to ${wallets(first.sent.others)}.`, rest: `Together they hold ${rest(first.held)}.${more}` };
+  }
   const says = people ? `${wallets(people)} in ${groups.length} ${groups.length === 1 ? "group" : "groups"} belong together. They hold ${rest(held)}.` : "";
   return watched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No holder is tied to another one.", rest: "" };
 }

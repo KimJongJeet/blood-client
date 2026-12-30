@@ -179,6 +179,13 @@ test("the sentence says how much was bundled, by how many, for how much, and wha
   const later = [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]], { slot: BORN + 150, at: LAUNCH + 60 })];
   assert.equal(says(see({ groups: later }, [has(1, 31_000)])), "Nobody bundled the launch. 2 wallets in 1 group belong together. They hold 3.10%.");
   assert.equal(says(see({ launch: null, seen: {} }, [has(1, 31_000)])), "No holder is tied to another one.");
+
+  // A creator that sent its coins to many is no bundle, and that these belong together nobody can know: only what it did.
+  const many = (from: string, n: number) => Array.from({ length: n }, (_, i) => ({ from, to: W(100 + i), coins: 20_000, times: 1, at: LAUNCH + 60, signature: TX(100 + i) }));
+  const holders = (n: number) => [has(MAKER, 10_000), ...Array.from({ length: n }, (_, i) => has(100 + i, 21_000))];
+  assert.equal(says(see({ transfers: many(MAKER, 13) }, holders(13))), "The creator sent 26% to 13 wallets. Together they hold 28.3%.");
+  assert.equal(says(see({ transfers: many(W(1), 13), groups: later }, [...holders(13), has(2, 3_000)])), "One wallet sent 26% to 13 wallets. Together they hold 27.6%.");
+  assert.equal(says(see({ transfers: many(MAKER, 12) }, holders(12))), "Nobody bundled the launch. 13 wallets in 1 group belong together. They hold 26.2%.");
 });
 
 test("a group says first how much it is about, and one that splits its coins is told apart from two that pass them to and fro", () => {
@@ -264,6 +271,17 @@ test("on the map nobody lies on anybody else, every group has its sign, and the 
     const [a, b] = picture.bubbles.filter(({ group, held }) => !group && held! > 0.2);
     assert.ok(Math.abs(map.spots.get(a.address)!.r / map.spots.get(b.address)!.r - radius(a.held!) / radius(b.held!)) < 1e-9);
   }
+});
+
+test("around whoever gave to hundreds they lie like the seeds of a sunflower, and none of them on another one", () => {
+  // Three creators as they were found on December 31, 2026, that sent 395, 150 and 100 wallets their coins.
+  const given = (n: number, coins: (i: number) => number) =>
+    see({ transfers: Array.from({ length: n }, (_, i) => ({ from: MAKER, to: W(100 + i), coins: coins(i), times: 1, at: LAUNCH + 60, signature: TX(100 + i) })) }, [has(MAKER, 500), ...Array.from({ length: n }, (_, i) => has(100 + i, coins(i))), has(1, 3_000), has(2, 900)]);
+  for (const picture of [given(395, (i) => 1_000 + ((i * 577) % 2_000)), given(150, (i) => 2_670 + ((i * 1_013) % 10_900)), given(100, () => 873)])
+    for (const [wide, high] of [[505, 200], [400, 420], [1_100, 760], [340, 300]]) {
+      const map = lay(picture, wide, high);
+      assert.deepEqual(clashes(map, wide, high), [0, 0, 0], `${picture.bubbles.length} in ${wide} by ${high}`);
+    }
 });
 
 test("whoever has next to nothing is a dot, and only whoever has a lot fills the window", () => {
