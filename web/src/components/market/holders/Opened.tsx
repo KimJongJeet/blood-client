@@ -8,7 +8,7 @@ import { usePicture } from "@/lib/forensics/use";
 import { isGone, part, tell, why } from "@/lib/forensics/words";
 import { short } from "@/lib/format";
 import { useAbout } from "@/lib/holders";
-import { type About, profitOf, type Row, SERVES, strangersOf } from "@/lib/holders-read";
+import { type About, type Burn, profitOf, type Row, SERVES, strangersOf } from "@/lib/holders-read";
 import { age, amount, dollars } from "@/lib/money";
 import { polled } from "@/lib/polled";
 import { type Trade, useTradesOf } from "@/lib/trades";
@@ -42,7 +42,7 @@ export function Opened({ mint, row, facts, made, shown, onPick, onMap, onRow }: 
   return (
     <div ref={place} className="border-t border-white/[0.06] px-3 pb-3 pt-2 text-[13px]">
       <div className="flex items-start gap-4 max-md:flex-col max-md:gap-2">
-        <Numbers {...{ row, facts, shown }} trades={stranger ? null : trades} />
+        <Numbers {...{ row, facts, shown }} trades={stranger ? null : trades} burn={about?.burn ?? null} />
         <Tools address={row.address} onPick={onPick} onMap={row.tied && onMap ? onMap : undefined} />
       </div>
       <div className="mt-1.5 grid gap-x-6 gap-y-4 @min-[700px]:flex">
@@ -75,8 +75,11 @@ function useLater(ms: number) {
 const Title = ({ children }: { children: React.ReactNode }) => <h4 className="mb-1 truncate text-[13px] font-medium text-white/50">{children}</h4>;
 const toneOf = (n: number) => (n > 0 ? "text-up" : n < 0 ? "text-down" : "text-white/80");
 
+/** From this percent of the supply on it is worth a word that somebody burned coins. Bots burn a few crumbs to close an account. */
+const BURNED = 0.01;
+
 /** The figures that have no room in the row. What nobody knows is left out. */
-function Numbers({ row, facts: { price, supply, now, since }, trades, shown }: { row: Row; facts: Facts; trades: Trade[] | null; shown: readonly string[] }) {
+function Numbers({ row, facts: { price, supply, now, since }, trades, burn, shown }: { row: Row; facts: Facts; trades: Trade[] | null; burn: Burn | null; shown: readonly string[] }) {
   const { did, sol } = row;
   const made = profitOf(row, price, supply);
   const last = trades?.[0]?.at ?? did?.last ?? null;
@@ -89,6 +92,11 @@ function Numbers({ row, facts: { price, supply, now, since }, trades, shown }: {
   if (did?.bought) all.push(["Coins bought", `${amount(did.bought)}${plus}`, undefined, leastSays(did.part, since)]);
   if (did?.sold) all.push(["Coins sold", `${amount(did.sold)}${plus}`, undefined, leastSays(did.part, since)]);
   if (did?.received) all.push(["Received", amount(did.received)]);
+  const burned = ((did?.burned ?? 0) / supply) * 100;
+  if (burned >= BURNED) {
+    const says = `${amount(did!.burned!)}, ${part(burned)}`;
+    all.push(["Burned", burn?.tx ? <a href={elsewhere("tx", burn.tx)} target="_blank" rel="noreferrer nofollow" className="inline-flex items-center gap-1 underline-offset-2 hover:underline">{says}<ArrowUpRight size={12} weight="bold" aria-hidden /></a> : says]);
+  }
   if (did?.first && !did.part && !shown.includes("held")) all.push(["Holds since", age((now - did.first) / 1000)]);
   if (last) all.push(["Last trade", `${age((now - last) / 1000)} ago`]);
   if (sol !== null && !shown.includes("sol")) all.push(["In the wallet", `${amount(sol)} SOL`]);

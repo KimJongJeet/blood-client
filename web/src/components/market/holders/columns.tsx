@@ -12,6 +12,8 @@ export type Facts = { price: number | null; supply: number; most: number; now: n
 export type Column = { id: string; name: string; says?: string; sort?: Sort; least: number; slim?: number; grow: number; left?: true; head?: React.ReactNode; cell: (row: Row, facts: Facts) => React.ReactNode };
 
 const Nobody = () => <span className="text-white/30">-</span>;
+/** That it is none is known as well. */
+const None = () => <span className="text-white/50">0</span>;
 /** The figure, and under it what goes with it. */
 const Two = ({ top, below, says, tone = "text-white/90" }: { top: React.ReactNode; below?: React.ReactNode; says?: string; tone?: string }) => (
   <span title={says} className="block">
@@ -116,7 +118,7 @@ const MORE: Column[] = [
       return did.received ? <Two top={amount(did.received)} below="received" /> : <Nobody />;
     },
   },
-  { id: "sold", name: "Sold", sort: "sold", least: 72, grow: 1, cell: ({ did }, { since }) => (did?.sells ? <Two top={least(unpriced(did.got, did.sold) ?? dollars(did.got), did.part)} below={times(did.sells, "sell", did.part)} says={leastSays(did.part, since)} /> : <Nobody />) },
+  { id: "sold", name: "Sold", sort: "sold", least: 72, grow: 1, cell: ({ did }, { since }) => (did?.sells ? <Two top={least(unpriced(did.got, did.sold) ?? dollars(did.got), did.part)} below={times(did.sells, "sell", did.part)} says={leastSays(did.part, since)} /> : did?.sells === 0 && !did.part ? <None /> : <Nobody />) },
   {
     id: "entry", name: "Entry", says: "The market cap at which it bought on average", sort: "entry", least: 68, grow: 1,
     cell: ({ did }, { supply }) => {

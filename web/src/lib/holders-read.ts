@@ -46,6 +46,8 @@ export type Did = {
   slot: number | null;
   /** Coins that came without a trade. */
   received: number | null;
+  /** Coins that it burned itself, if it did and somebody saw it. */
+  burned?: number;
 };
 
 /** A step on the way of the money: who sent a wallet its first SOL. */
@@ -114,9 +116,11 @@ export type One = Pick<Head, "slot" | "supply" | "whole" | "since"> & { row: Row
 
 /** Coins that one wallet gave the other without a sale. */
 export type Passed = { from: string; to: string; coins: number; at: number | null; tx: string | null };
-/** What the open row of a wallet tells besides: how its first SOL came, three steps at most, and the coins that it got or gave
- *  away. */
-export type About = { way: Step[]; passed: Passed[] };
+/** The transaction in which a wallet burned coins for the first time. */
+export type Burn = { wallet: string; at: number | null; tx: string | null };
+/** What the open row of a wallet tells besides: how its first SOL came, three steps at most, the coins that it got or gave
+ *  away, and where to see that it burned some. */
+export type About = { way: Step[]; passed: Passed[]; burn?: Burn | null };
 
 /** Whom a list is about: those who hold the coin, the hundred who made the most with it, or those who came first. */
 export const WHOM = ["holders", "traders", "early"] as const;
@@ -280,8 +284,8 @@ export function readWallets(answer: unknown): Known | null {
     if (!isAddress(one.wallet)) continue;
     if (one.early === 1) known.early.add(one.wallet);
     arrive(known, page, one.wallet, whole(one.firstSlot));
-    const [has, bought, sold, received, gave] = [one.held, one.bought, one.sold, one.received, one.gave].map((v) => number(v, 0, MANY));
-    const [part, gone] = [one.part === 1, (sold ?? 0) + (gave ?? 0)];
+    const [has, bought, sold, received, gave, burned] = [one.held, one.bought, one.sold, one.received, one.gave, one.burned].map((v) => number(v, 0, MANY));
+    const [part, gone] = [one.part === 1, (sold ?? 0) + (gave ?? 0) + (burned ?? 0)];
     known.did.set(one.wallet, {
       // Where a trade may have escaped, this is what it would have if none had. The chain says whether that is so.
       holds: !part ? has : bought === null ? null : bought + (received ?? 0) - gone,
@@ -300,6 +304,7 @@ export function readWallets(answer: unknown): Known | null {
       slot: whole(one.firstSlot) || null,
       // More went out than anybody saw coming in, so the rest came unseen.
       received: received === null || part || has === null || bought === null ? received : Math.max(received, has + gone - bought),
+      ...(burned ? { burned } : {}),
     });
   }
   for (const row of page.funders) note(known, readStep(row));
@@ -416,6 +421,13 @@ export const readTransfers = (answer: unknown, pace: number | null): Passed[] =>
     const { from, to, coins, at, slot, signature: tx } = Array.isArray(row) ? { from: row[0], to: row[1], coins: row[2], at: null, slot: row[3], signature: null } : record(row);
     if (!isAddress(from) || !isAddress(to) || from === to) return [];
     return [{ from, to, coins: number(coins, 0, MANY) ?? 0, at: time(at) ?? (whole(slot) ? timeOf(whole(slot)!, answer, pace) : null), tx: signature(tx) }];
+  });
+
+/** Which of the wallets on such a page have burned some of the coins, and where that can be seen. */
+export const readBurns = (answer: unknown, pace: number | null): Burn[] =>
+  list(record(answer).burned).flatMap((row): Burn[] => {
+    const { wallet, at, slot, signature: tx } = record(row);
+    return isAddress(wallet) ? [{ wallet, at: time(at) ?? (whole(slot) ? timeOf(whole(slot)!, answer, pace) : null), tx: signature(tx) }] : [];
   });
 
 /** `/market/marks/<mint>`: who was there first. Null if nobody knows, for a list without a number may lack somebody. */
@@ -545,7 +557,8 @@ const inOrder = (up: boolean) => (a: number | null, b: number | null) => (a === 
 const AT_ONCE = 4;
 /** Whoever is not among the first buyers of the tape came after all of them. */
 const LATER = 1e6;
-/** Puts rows in another order. Those that are alike in it stay as they were. */
+/** Puts rows in another order. Those that are alike in it stay as they were. That nobody has seen somebody buy or sell says nothing
+ *  if not all of its trades were seen. */
 export function sorted(rows: Row[], { sort, up }: Pick<View, "sort" | "up">, price: number | null, supply: number): Row[] {
   const order = inOrder(up);
   if (sort === "from") {
@@ -558,8 +571,8 @@ export function sorted(rows: Row[], { sort, up }: Pick<View, "sort" | "up">, pri
   const value: Record<Exclude<Sort, "from">, (row: Row) => number | null> = {
     share: ({ coins }) => coins,
     entry: ({ did }) => did?.entry ?? null,
-    bought: ({ did }) => did?.paid ?? null,
-    sold: ({ did }) => did?.got ?? null,
+    bought: ({ did }) => (did?.buys || did?.part === false ? did.paid : null),
+    sold: ({ did }) => (did?.sells || did?.part === false ? did.got : null),
     profit: (row) => profitOf(row, price, supply)?.all ?? null,
     // Whoever has held it longest came first.
     held: ({ did }) => (did?.first && !did.part ? -did.first : null),

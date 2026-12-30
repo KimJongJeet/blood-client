@@ -5,7 +5,7 @@ import { newOnes } from "./forensics/report";
 import { readPicture } from "./forensics/server";
 import { isProgram } from "./forensics/strangers-server";
 import { isGone } from "./forensics/words";
-import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readFirst, readLine, readOldPages, readOldSteps, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Stranger, strangersOf, type Tied, type View, WHALE } from "./holders-read";
+import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readBurns, readFirst, readLine, readOldPages, readOldSteps, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Stranger, strangersOf, type Tied, type View, WHALE } from "./holders-read";
 import { askHeld, readHeldBy, readNow, readOwners, readWhose } from "./holders-server";
 import { lastGood } from "./last-good";
 import type { Market } from "./market";
@@ -92,7 +92,7 @@ const apartOf = (held: Held) =>
 
 const cut = (n: number | null) => (n === null ? null : Number(n.toPrecision(9)));
 /** Nine digits are enough for everything here, and half as long to send. */
-const short = (row: Row): Row => ({ ...row, coins: cut(row.coins)!, sol: cut(row.sol), did: row.did && { ...row.did, bought: cut(row.did.bought), sold: cut(row.did.sold), paid: cut(row.did.paid), got: cut(row.did.got), entry: cut(row.did.entry), realized: cut(row.did.realized), received: cut(row.did.received) } });
+const short = (row: Row): Row => ({ ...row, coins: cut(row.coins)!, sol: cut(row.sol), did: row.did && { ...row.did, bought: cut(row.did.bought), sold: cut(row.did.sold), paid: cut(row.did.paid), got: cut(row.did.got), entry: cut(row.did.entry), realized: cut(row.did.realized), received: cut(row.did.received), ...(row.did.burned ? { burned: cut(row.did.burned)! } : {}) } });
 
 /** Those who made the most with a coin by the books of the engine, whatever they still have. */
 async function tradersOf(mint: string): Promise<string[]> {
@@ -298,6 +298,7 @@ export async function readAbout(mint: string, wallet: string): Promise<About> {
 
   const way: Step[] = [];
   for (let at = steps.get(wallet); at && way.length < 3 && !way.some(({ wallet }) => wallet === at?.wallet); at = steps.get(at.by)) way.push(at);
-  const passed = readTransfers(page ?? parseJsonSafe(forensics), await slotPace()).filter(({ from, to }) => from === wallet || to === wallet);
-  return { way, passed: passed.sort((a, b) => b.coins - a.coins).slice(0, 12) };
+  const [told, pace] = [page ?? parseJsonSafe(forensics), await slotPace()];
+  const passed = readTransfers(told, pace).filter(({ from, to }) => from === wallet || to === wallet);
+  return { way, passed: passed.sort((a, b) => b.coins - a.coins).slice(0, 12), burn: readBurns(told, pace).find((one) => one.wallet === wallet) ?? null };
 }

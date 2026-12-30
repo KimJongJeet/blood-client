@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowDown, ArrowUp, CaretDown } from "@phosphor-icons/react";
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type RefObject, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { usePicture } from "@/lib/forensics/use";
 import { useHolderList } from "@/lib/holders";
 import { FIRST_VIEW, fromMap, type Row, type View, type Whom } from "@/lib/holders-read";
@@ -43,6 +43,8 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
     const rows = page || !picture || view !== FIRST_VIEW.holders ? [] : fromMap(picture);
     return rows.length ? rows : null;
   }, [page, picture, view]);
+  /** The rows still are what somebody asked for before. */
+  const old = !lost && (!fresh || view !== asked);
   /** Nobody has found an owner, and nobody can say that there is none. */
   const uncounted = page !== null && who === "holders" && !page.total && page.count === null && !view.only && !view.find;
   const columns = useMemo(() => columnsFor(who, width - 24, page?.rows ?? null), [who, width, page]);
@@ -79,7 +81,7 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
           {columns.map((column) => <Name key={column.id} column={column} view={view} onView={change} />)}
         </div>
       </div>
-      <div aria-busy={!fresh && !lost} className={`transition-opacity duration-200 ${pages && !fresh ? "opacity-45" : ""}`}>
+      <div aria-busy={old} className={`transition-opacity duration-200 ${pages && old ? "opacity-45" : ""}`}>
         {pages
           ? pages.map(({ rows }, i) => <Hundred key={i} rows={rows} {...all} />)
           : early
@@ -93,7 +95,7 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
       </div>
       {((lost && !pages) || uncounted) && <p role="status" className="px-6 py-10 text-center text-[14px] text-white/60">This cannot be read right now.</p>}
       {page && !page.total && !uncounted && <p className="px-6 py-10 text-center text-[14px] text-white/60">{view.find ? "None of them fits this." : view.only ? "None of them holds it any more." : EMPTY[who]}</p>}
-      {pages && <End key={pages.length} more={more} busy={busy} says={page && who === "holders" && page.total > 0 && !view.only && !view.find && view.sort !== "share" && page.count !== null && page.count > page.among ? `The ${many(page.among)} largest of ${many(page.count)}` : null} />}
+      {pages && <End more={more} busy={busy} says={page && who === "holders" && page.total > 0 && !view.only && !view.find && view.sort !== "share" && page.count !== null && page.count > page.among ? `The ${many(page.among)} largest of ${many(page.count)}` : null} />}
     </div>
   );
 }
@@ -109,6 +111,17 @@ function useWidth() {
     return () => watch.disconnect();
   }, []);
   return [box, width] as const;
+}
+
+/** Says whether the element is in the part of the list that can be seen, or so near to it, and says it again as soon as that changes.
+ *  A page that is busy hears of several changes at once: the last one counts. */
+function useNear(place: RefObject<HTMLElement | null>, margin: number, onNear: ((near: boolean) => void) | null) {
+  useEffect(() => {
+    if (!place.current || !onNear) return;
+    const watch = new IntersectionObserver((seen) => onNear(seen[seen.length - 1].isIntersecting), { root: place.current.closest("[data-holders]"), rootMargin: `${margin}px` });
+    watch.observe(place.current);
+    return () => watch.disconnect();
+  }, [place, margin, onNear]);
 }
 
 /** The name of a column. A click puts the list in its order, and another one turns that round. */
@@ -143,12 +156,7 @@ function Hundred(props: Lines) {
   const [near, setNear] = useState(true);
   const [facts, setFacts] = useState(props.facts);
   if (near && facts !== props.facts && Object.entries(props.facts).some(([name, value]) => facts[name as keyof Facts] !== value)) setFacts(props.facts);
-  useEffect(() => {
-    if (!place.current) return;
-    const watch = new IntersectionObserver(([{ isIntersecting }]) => setNear(isIntersecting), { rootMargin: "300px" });
-    watch.observe(place.current);
-    return () => watch.disconnect();
-  }, []);
+  useNear(place, 300, setNear);
   return (
     <ol ref={place}>
       <Rows {...props} facts={facts} />
@@ -172,15 +180,10 @@ const Line = memo(function Line({ row, columns, template, facts, isOpen, waits, 
   );
 });
 
-/** The end of what has been read. Whoever comes near it gets more. */
+/** The end of what has been read. Whoever comes near it gets more, and whoever is still there when that has come gets more again. */
 function End({ more, busy, says }: { more: (() => void) | null; busy: boolean; says: string | null }) {
   const here = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!here.current || !more) return;
-    const watch = new IntersectionObserver(([{ isIntersecting }]) => isIntersecting && more(), { rootMargin: "600px" });
-    watch.observe(here.current);
-    return () => watch.disconnect();
-  }, [more]);
+  useNear(here, 600, useMemo(() => (more && !busy ? (near) => void (near && more()) : null), [more, busy]));
   return (
     <div ref={here} className={`grid place-items-center text-[13px] text-white/45 ${more || says ? "h-[46px]" : ""}`}>
       {more ? busy && <span className="size-4 animate-spin rounded-full border-2 border-white/15 border-t-blood" /> : says}

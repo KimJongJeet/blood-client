@@ -68,7 +68,8 @@ async function loadMore(key: string) {
   const from = had.pages.at(-1)?.next;
   if (had.busy || !from) return;
   lists.set(key, (now) => ({ ...now, busy: true }));
-  const page = await ask<Page>(at(key, from)).catch(() => null);
+  // Whoever still looks at the end asks again as soon as this is over, so a failure takes its time.
+  const page = await again<Page>(at(key, from)).catch(() => later(5_000).then(() => null));
   lists.set(key, (now) => ({ ...now, busy: false, pages: page && now.pages.length === had.pages.length ? [...now.pages, page] : now.pages }));
 }
 

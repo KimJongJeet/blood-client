@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MAYHEM_AGENT } from "../src/lib/forensics/known.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
-import { allOf, type Booked, caughtUp, countNow, type Did, found, fromMap, type Held, lockSays, matched, type One, type Owner, type Page, profitOf, readFirst, readHeld, readLine, readOldPages, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
+import { allOf, type Booked, caughtUp, countNow, type Did, found, fromMap, type Held, lockSays, matched, type One, type Owner, type Page, profitOf, readBurns, readFirst, readHeld, readLine, readOldPages, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
 import { site } from "./site.ts";
 
 const [A, B, C, POOL, FROM] = ["CkcJNUNHcoiayLHGD9436Lz9QSUwqDTvREtsANAHLj6Y", "EFAmoHKE5YekcoJHtLBenfGjcRQeG18T1ngBUxGwBsie", "6voV55NhP8eCq6Zbwrj1s6kXAic11aVYFy2dQ77DoRih", "HyMgQzmmG4TwUY59CXMPsdiPFsXbyeQHsrStH2bV5tx9", "FpwQQhQQoEaVu3WU2qZMfF1hx48YyfwsLoRgXG83E99Q"];
@@ -516,6 +516,20 @@ test("a list goes in every order, and what nobody knows stands at its end", () =
   assert.deepEqual(order("sol"), [3, 1, 2, 4]);
   // Two that were paid by the same one stand together.
   assert.deepEqual(order("from"), [2, 3, 4, 1]);
+  // Whoever is known to have sold nothing has sold the least. Of the others whose trades are not all there, nobody knows it.
+  const sales = [{ sells: 2, sold: 5, got: 8 }, { sells: 0, got: 0 }, { sells: 0, got: 0, part: true }, { buys: 0, paid: 0, sells: 1, sold: 1, got: 2, part: true }].map((some, i) => row([A, B, C, POOL][i], 9 - i, { place: i + 1, did: known(some) }));
+  const both = (sort: "sold" | "bought") => [false, true].map((up) => sorted(sales, { sort, up }, 0.3, SUPPLY).map(({ place }) => place));
+  assert.deepEqual(both("sold"), [[1, 4, 2, 3], [2, 4, 1, 3]]);
+  assert.deepEqual(both("bought").map((order) => order[3]), [4, 4]);
+});
+
+test("coins that somebody burned are gone without a sale, and the books still add up", () => {
+  const one = { wallet: A, held: 60, buys: 2, sells: 1, bought: 100, sold: 10, paidUsd: 10, gotUsd: 2, received: 0, gave: 5, burned: 25, part: 0, first: 1_798_600_000, last: 1_798_600_100 };
+  const page = { whole: 1, wallets: [one, { ...one, wallet: B, held: 85, burned: 0 }, { ...one, wallet: C, held: null, part: 1 }], funders: [], burned: [{ wallet: A, coins: 25, times: 2, slot: 487_000_000, at: 1_798_600_050, signature: TX }] };
+  const { did } = readWallets(page)!;
+  assert.deepEqual([A, B, C].map((wallet) => [did.get(wallet)?.burned, did.get(wallet)?.received, did.get(wallet)?.holds]), [[25, 0, 60], [undefined, 0, 85], [25, 0, 60]]);
+  assert.deepEqual([A, C].map((wallet) => matched(did.get(wallet)!, 60, SUPPLY).entry), [100_000, 100_000]);
+  assert.deepEqual([readBurns(page, null), readBurns({}, null)], [[{ wallet: A, at: 1_798_600_050_000, tx: TX }], []]);
 });
 
 test("a wallet is found by any part of its address", () => {
