@@ -41,6 +41,8 @@ priv const FILL_SIDE: u64 = 3
 /// thing at once.
 pub const FILL_CREW: u64 = 8
 pub const FILL_EACH: u64 = 2
+/// The order that adds addresses to a lookup table.
+priv const TABLE_GROWS: u32 = 2
 /// Where the transactions of a block begin in the frame that the pipe sends: behind the kind, slot, parent, two times, the last hash and how many.
 priv const FRAME_HEAD: u64 = 69
 
@@ -72,6 +74,9 @@ priv struct Errand { number: u64, aim: Aim, keys: Vec<Key>, block: u64, until: u
 /// Blocks that are being fetched, from `lo` to `hi`, and those that have come.
 priv struct Hole { lo: u64, hi: u64, left: u64, got: Vec<Parcel>, tries: u64 }
 
+/// What a block that has not been run will add to a lookup table.
+priv struct Plan { slot: u64, table: Key, adds: Vec<Key> }
+
 /// How a kind of transactions fared, for the log. `clean`: everything that they named was known.
 @derive(Copy)
 priv struct Fared { program: Key, why: u64, clean: bool, times: u64 }
@@ -87,6 +92,8 @@ pub struct Fill {
     /// The blocks that have not been run, the oldest first, and the slot of the last one that was.
     parcels: Vec<Parcel> = []
     at: u64 = 0
+    /// What those blocks add to lookup tables, in their order.
+    plans: Vec<Plan> = []
     /// The slot for which everything was read before the first block ran, when that was, and the slot of the newest snapshot that the server told of.
     base: u64 = 0
     base_ms: u64 = 0
@@ -171,6 +178,7 @@ priv fn Live.start_over(mut l: Live, why: str) {
     for i in 0..l.fill.road.len() { l.fill.road[i].aim = .Void }
     for i in 0..l.fill.side.len() { l.fill.side[i].aim = .Void }
     for i in 0..l.fill.parcels.len() { l.fill.parcels[i].read = 0; l.fill.parcels[i].wait = 0 }
+    l.fill.plans = []
     l.fill.asked = std.SecureMap.with_key(secret)
     l.fill.absent = std.SecureMap.with_key(secret)
     l.fill.voters = std.SecureMap.with_key(secret)
@@ -449,6 +457,7 @@ priv fn Live.rebase(mut l: Live, to: u64) -> bool {
     l.fill.at = to
     Vec.drop_front(mut l.fill.parcels, at + 1)
     for i in 0..l.fill.parcels.len() { l.fill.parcels[i].read = 0; l.fill.parcels[i].wait = 0 }
+    l.fill.plans = []
     l.ask_start()
     true
 }
@@ -463,21 +472,52 @@ priv fn next_tx(frame: [u8], mut at: u64) -> Option<(u64, u64)> {
     .Some((from, to))
 }
 
-/// What a transaction names, and whether it may write to it. `false` if a lookup table is missing or too short, then that is not all.
-pub fn Store.named(s: Store, t: Transaction, raw: [u8], mut keys: Vec<Key>, mut writes: Vec<bool>) -> bool {
+/// What a transaction names, and whether it may write to it. What a lookup table does not have yet may be in `plans`. `false` if it is not there either,
+/// then that is not all.
+pub fn Store.named(s: Store, t: Transaction, raw: [u8], plans: [Plan], mut keys: Vec<Key>, mut writes: Vec<bool>) -> bool {
     for i in 0..t.keys.len() { keys.push(t.keys[i]); writes.push(t.writable[i]) }
     let whole = true
     for one in t.lendings {
         let stands = s.place(one.table)
-        if stands == NO_PLACE { whole = false; continue }
-        let table: view Account = s.kept[stands].account
+        let has: u64 = if stands == NO_PLACE || s.kept[stands].account.data.len() < ALT_META_SIZE { 0 } else { (s.kept[stands].account.data.len() - ALT_META_SIZE) / 32 }
         for i in 0..one.writables + one.readables {
             let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
-            let at = ALT_META_SIZE + raw[place].to_u64() * 32
-            if at + 32 <= table.data.len() { keys.push(key_at(table.data, at)); writes.push(i < one.writables) } else { whole = false }
+            let index = raw[place].to_u64()
+            let found: Option<Key> = if index < has {
+                .Some(key_at(s.kept[stands].account.data, ALT_META_SIZE + index * 32))
+            } else {
+                planned(plans, one.table, index - has)
+            }
+            if found is .Some(key) { keys.push(key); writes.push(i < one.writables) } else { whole = false }
         }
     }
     whole
+}
+
+/// The address that comes to stand at `index` behind those that a lookup table has.
+priv fn planned(plans: [Plan], table: Key, index: u64) -> Option<Key> {
+    let left = index
+    for i in 0..plans.len() {
+        if plans[i].table != table { continue }
+        if left < plans[i].adds.len() { return .Some(plans[i].adds[left]) }
+        left -= plans[i].adds.len()
+    }
+    .None
+}
+
+/// Writes down what a transaction adds to lookup tables.
+priv fn Live.plan(mut l: Live, t: Transaction, raw: [u8], slot: u64) {
+    for order in t.orders {
+        if order.count == 0 || order.program >= t.keys.len() || t.keys[order.program] != LOOKUP_TABLE { continue }
+        let data: [u8] = raw[order.data..order.data + order.length]
+        if data.len() < 12 || std.bytes.load_u32_le(data, 0) != TABLE_GROWS { continue }
+        let table = raw[order.accounts].to_u64()
+        let many = std.bytes.load_u64_le(data, 4)
+        if table >= t.keys.len() || many > 256 || data.len() < 12 + many * 32 { continue }
+        let adds: Vec<Key> = []
+        for i in 0..many { adds.push(key_at(data, 12 + i * 32)) }
+        l.fill.plans.push(Plan { slot, table: t.keys[table], adds: move adds })
+    }
 }
 
 /// Forgets every account that a block may have written to. `false` if nobody can say which those are.
@@ -492,7 +532,7 @@ priv fn Live.forget_written(mut l: Live, i: u64) -> bool {
         let .Some(t) = read_transaction(raw) else { continue }
         let keys: Vec<Key> = []
         let writes: Vec<bool> = []
-        if !l.bank.store.named(t, raw, mut keys, mut writes) { return false }
+        if !l.bank.store.named(t, raw, [], mut keys, mut writes) { return false }
         for k in 0..keys.len() { if writes[k] && !keys[k].native() && !keys[k].reserved() { l.bank.store.remove(keys[k]) } }
     }
     true
@@ -516,12 +556,13 @@ priv fn Live.read_parcel(mut l: Live, i: u64, mut list: Vec<Key>) {
             continue
         }
         if read == 0 {
+            l.plan(t, raw, l.fill.parcels[i].slot)
             for one in t.lendings { wait = std.num.max(wait, l.want(one.table, mut list)) }
             continue
         }
         let keys: Vec<Key> = []
         let writes: Vec<bool> = []
-        if !l.bank.store.named(t, raw, mut keys, mut writes) { dark = true }
+        if !l.bank.store.named(t, raw, l.fill.plans, mut keys, mut writes) { dark = true }
         for one in keys { wait = std.num.max(wait, l.want(one, mut list)) }
     }
     l.fill.parcels[i].frame = move frame
@@ -707,6 +748,7 @@ priv fn Live.run_parcels(mut l: Live) {
         l.fill.deaf = one.slot <= l.fill.heard
         let _ = l.take(one.frame)
         l.fill.at = one.slot
+        while l.fill.plans.len() > 0 && l.fill.plans[0].slot <= one.slot { let _ = taken(mut l.fill.plans, 0) }
         // The prices are still those from before. Now the store is there too.
         if l.fill.deaf && one.slot >= l.fill.heard { for place in 0..l.market.coins.len() { let _ = l.confirm(place) } }
         l.fill.deaf = false
