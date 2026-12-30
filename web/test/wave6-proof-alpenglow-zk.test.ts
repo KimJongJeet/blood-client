@@ -70,9 +70,30 @@ async function loadPureSection<T>(relFromWeb: string): Promise<T> {
   return (await import(dataUrl)) as T;
 }
 
+// Structural types mirroring @bloodclient/verify (kept local so Vercel web-only tsc builds cleanly
+// when .vercelignore excludes /packages, while runtime tests still import the real package below).
+interface VerifyCheckItem {
+  name: string;
+  ok: boolean;
+  elapsedMs: number;
+  detail: string;
+}
+interface VerifyProofResultShape {
+  valid: boolean;
+  tier: string;
+  checks: VerifyCheckItem[];
+  totalMs: number;
+}
+interface VerifySdkModule {
+  verifyBloodProof: (proof: Record<string, unknown>) => Promise<VerifyProofResultShape>;
+  verifyBlockIdBranch: (...args: unknown[]) => Promise<boolean>;
+  verifyLeaderFecSeal: (...args: unknown[]) => Promise<boolean>;
+  verifyAttestationReceipt: (...args: unknown[]) => Promise<boolean>;
+}
+
 // Import real @bloodclient/verify package directly from packages/verify/index.ts
 const verifyPkgUrl = pathToFileURL(resolve(REPO_ROOT, "packages/verify/index.ts")).href;
-const verifySdk = (await import(verifyPkgUrl)) as typeof import("../../packages/verify/index.ts");
+const verifySdk = (await import(verifyPkgUrl)) as VerifySdkModule;
 
 interface VerifyRpcPureModule {
   generateSelfSignedWebCryptoProof: (opts: {
@@ -98,7 +119,7 @@ interface VerifyRpcPureModule {
     txSignatureOffset?: number;
     accountReceipt?: {
       bloodAttestPubkey: Uint8Array;
-      fields: import("../../packages/verify/index.ts").AttestationReceiptFields;
+      fields: Record<string, unknown>;
       signature64: Uint8Array;
     };
   }>;
@@ -292,7 +313,7 @@ test("@bloodclient/verify SDK and VerifyRpcClient achieve bit-for-bit parity on 
       `VerifyRpcClient check ${expectedFailCheck} must fail for ${attack}`,
     );
     assert.equal(
-      sdkRes.checks.find((c) => c.name === expectedFailCheck)?.ok,
+      sdkRes.checks.find((c: VerifyCheckItem) => c.name === expectedFailCheck)?.ok,
       false,
       `SDK check ${expectedFailCheck} must fail for ${attack}`,
     );
