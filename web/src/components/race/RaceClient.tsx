@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "@/components/Banner";
 import { ExplorerSection } from "@/components/explorer/ExplorerParts";
 import { toClipboard } from "@/lib/clipboard";
+import { atNode } from "@/lib/door";
 import { count, short } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
@@ -563,7 +564,7 @@ export function formatRaceProof(
   const safeCompetitor = redactCompetitorHost(competitorLabel);
   const stats = computeRaceStats(matches);
   const lines: string[] = [
-    `Blood Client Pre-Block Time Machine: rpc.bloodclient.app/ws vs ${safeCompetitor}`,
+    `Blood Client Pre-Block Time Machine: Blood Client WebSocket vs ${safeCompetitor}`,
     `Filter: ${filterLabel} | Commitment: processed | Client-clock deltaMs = competitor - blood`,
   ];
 
@@ -648,13 +649,15 @@ const OSCILLOSCOPE_WINDOW = 20;
 
 function safeHostFromUrl(rawUrl: string): string {
   try {
-    return new URL(rawUrl).hostname || "rpc.bloodclient.app";
+    return new URL(rawUrl).hostname || "node.bloodclient.app";
   } catch {
-    return "rpc.bloodclient.app";
+    return "node.bloodclient.app";
   }
 }
 
-const BLOOD_WS_HOST = safeHostFromUrl(BLOOD_WS_ENDPOINT);
+/** The left rail goes to the node itself, not through the CDN in front of it. */
+const BLOOD_RAIL_URL = atNode(BLOOD_WS_ENDPOINT);
+const BLOOD_RAIL_LABEL = BLOOD_RAIL_URL.replace(/^wss?:\/\//, "");
 
 function truncateCanvasText(
   ctx: CanvasRenderingContext2D,
@@ -806,7 +809,7 @@ function renderRaceProofCanvas(opts: {
   ctx.textAlign = "right";
   ctx.font = `600 12.5px ${fonts.mono}`;
   ctx.fillStyle = "rgba(247, 244, 243, 0.80)";
-  const routeLine = `Direct · ${BLOOD_WS_HOST}/ws · ${opts.filterLabel}`;
+  const routeLine = `Direct · ${BLOOD_RAIL_LABEL} · ${opts.filterLabel}`;
   ctx.fillText(truncateCanvasText(ctx, routeLine, 380), rightEdge, 50);
 
   ctx.font = `500 12px ${fonts.mono}`;
@@ -1269,7 +1272,7 @@ export function RaceClient() {
 
     // 1. Open Blood WebSocket directly from browser
     try {
-      const bws = new WebSocket(BLOOD_WS_ENDPOINT);
+      const bws = new WebSocket(BLOOD_RAIL_URL);
       bloodWsRef.current = bws;
 
       bws.onopen = () => {
@@ -1677,7 +1680,7 @@ export function RaceClient() {
                   {specSupported === true ? " · spec active" : ""}
                 </span>
               </div>
-              <p className="mt-0.5 truncate text-bone">{BLOOD_WS_ENDPOINT}</p>
+              <p className="mt-0.5 truncate text-bone">{BLOOD_RAIL_URL}</p>
               {bloodError && <p className="mt-0.5 truncate text-down">{bloodError}</p>}
             </div>
 

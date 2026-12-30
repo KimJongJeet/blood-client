@@ -31,6 +31,7 @@ import {
   ExplorerSection,
   ExternalSolanaLink,
 } from "@/components/explorer/ExplorerParts";
+import { atNode } from "@/lib/door";
 import {
   type ExplorerOverviewData,
   type ExplorerTxDetailData,
@@ -1845,7 +1846,7 @@ export function TraceDebuggerClient({
       let fallbackReason = "svm trace worker is currently unavailable for this signature.";
 
       try {
-        const directRes = await fetch(`${TRACE_API_BASE}/${encodeURIComponent(sig)}`, {
+        const directRes = await fetch(atNode(`${TRACE_API_BASE}/${encodeURIComponent(sig)}`), {
           signal: controller.signal,
           cache: "no-store",
         });

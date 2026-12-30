@@ -16,6 +16,7 @@ import {
   ExplorerSection,
 } from "@/components/explorer/ExplorerParts";
 import { clientName } from "@/lib/clients";
+import { atNode } from "@/lib/door";
 import { count, short } from "@/lib/format";
 
 // === PURE PHYSICS HELPERS ===
@@ -761,7 +762,7 @@ export function PhysicsClient(): React.JSX.Element {
 
   const pollOnce = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(PHYSICS_URL, {
+      const res = await fetch(atNode(PHYSICS_URL), {
         signal,
         cache: "no-store",
       });

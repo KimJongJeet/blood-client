@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import nodeModule from "node:module";
 import { dirname, resolve } from "node:path";
 import { afterEach, test } from "node:test";
@@ -56,6 +56,20 @@ test("the RPC's public name leads to the node itself, everything else stays as i
   for (const other of ["/api/explorer/overview", "https://rpc.bloodclient.app.example.com/v1", "http://127.0.0.1:4795/v1", "https://solana-rpc.publicnode.com"]) {
     assert.equal(atNode(other), other);
   }
+});
+
+test("whatever opens a connection to the RPC's public name opens it at the node, and a browser may", () => {
+  const src = resolve(dirname(fileURLToPath(import.meta.url)), "../src");
+  const code = readdirSync(src, { recursive: true, encoding: "utf8" })
+    .filter((file) => /\.tsx?$/.test(file) && !/\bdocs\b/.test(file))
+    .map((file) => ({ file: file.replaceAll("\\", "/"), text: readFileSync(resolve(src, file), "utf8") }));
+  const named = /\/\/rpc\.bloodclient\.app|\b(DEFAULT_WS_URL|BLOOD_SOCKET_WS_URL|BLOOD_DIRECT_RPC_URL|DIRECT_BLOOD_RPC_ENDPOINT)\b/;
+  const asking = code.filter(({ text }) => named.test(text) && /\bfetch\(|new WebSocket\(/.test(text));
+  assert.ok(asking.length > 10, "The list is about the pages that ask the node themselves");
+  // The server's own way is `rpcDoors`, which the tests below are about.
+  assert.deepEqual(asking.filter(({ file, text }) => !/\batNode\(/.test(text) && file !== "lib/rpc.ts").map(({ file }) => file), []);
+  const rules = readFileSync(resolve(src, "../next.config.ts"), "utf8");
+  for (const host of ["https://*.bloodclient.app", "wss://*.bloodclient.app"]) assert.ok(rules.includes(host), `A browser may not ask ${host}`);
 });
 
 test("the server asks its own node first, and the name behind the CDN last", () => {

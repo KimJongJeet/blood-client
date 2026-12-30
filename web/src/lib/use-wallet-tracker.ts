@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect } from "react";
+import { atNode } from "@/lib/door";
 import { DEFAULT_WS_URL } from "@/lib/stream-read";
 import { createStore } from "./store";
 import {
@@ -312,7 +313,7 @@ function openSharedSocket(): void {
 
   let ws: WebSocket;
   try {
-    ws = new WebSocket(DEFAULT_WS_URL);
+    ws = new WebSocket(atNode(DEFAULT_WS_URL));
   } catch {
     scheduleReconnect();
     return;

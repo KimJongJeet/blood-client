@@ -2,6 +2,8 @@
 // Free of Next.js, React, `server-only`, and path aliases so both Client Components
 // and Node unit tests (`node --test`) import it directly.
 
+import { atNode } from "./door.ts";
+
 export type CompetitorPreset = "publicnode" | "solana" | "custom";
 export type BenchmarkSide = "blood" | "competitor";
 export type BenchmarkPhase = "warmup" | "racing";
@@ -157,7 +159,8 @@ export const DIRECT_BLOOD_RPC_ENDPOINT =
 export const FALLBACK_BLOOD_RPC_ENDPOINT = "/api/rpc";
 export const BENCHMARK_WARMUP_METHOD = "getHealth";
 
-const DEFAULT_BLOOD_ENDPOINT = DIRECT_BLOOD_RPC_ENDPOINT;
+/** What is measured: the node itself, not the CDN in front of it. */
+export const MEASURED_BLOOD_ENDPOINT = atNode(DIRECT_BLOOD_RPC_ENDPOINT);
 const CALL_TIMEOUT_MS = 8_000;
 const WARMUP_TIMEOUT_MS = 4_000;
 const MAX_CUSTOM_URL_LEN = 260;
@@ -427,7 +430,7 @@ export function formatBenchmarkProof(
   const safeCompetitor = sanitizeCompetitorLabel(competitorLabel);
   const summary = computeBenchmarkSummary(rows);
   const lines: string[] = [
-    `Blood RPC (rpc.bloodclient.app) vs ${safeCompetitor} (Solana Mainnet)`,
+    `Blood RPC vs ${safeCompetitor} (Solana Mainnet)`,
   ];
 
   if (rows.length === 0) {
@@ -478,7 +481,7 @@ export function formatBenchmarkProof(
     lines.push(`Summary${sharedTag}: ${bloodSummary} vs ${compSummary}${speedupPart}`);
   }
 
-  lines.push("Endpoint: https://rpc.bloodclient.app | Live test: https://bloodclient.app/rpc");
+  lines.push(`Endpoint: ${MEASURED_BLOOD_ENDPOINT} | Live test: https://bloodclient.app/rpc`);
   return lines.join("\n");
 }
 
@@ -925,7 +928,7 @@ export async function runRpcBenchmark(opts: {
     typeof opts.bloodEndpoint === "string" && opts.bloodEndpoint.trim().length > 0
       ? opts.bloodEndpoint.trim()
       : null;
-  let activeBloodEndpoint = customBloodEndpoint ?? DEFAULT_BLOOD_ENDPOINT;
+  let activeBloodEndpoint = customBloodEndpoint ?? MEASURED_BLOOD_ENDPOINT;
   const allowFallback =
     customBloodEndpoint === null && activeBloodEndpoint !== FALLBACK_BLOOD_RPC_ENDPOINT;
   const total = BENCHMARK_CASES.length;

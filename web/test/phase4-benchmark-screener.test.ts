@@ -547,7 +547,7 @@ test("runRpcBenchmark runs symmetric warm-up, streams onSide progressively befor
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const body = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
 
-    if (url === "https://rpc.bloodclient.app" || url === "/api/rpc") {
+    if (url === "https://node.bloodclient.app/state/rpc" || url === "/api/rpc") {
       bloodMethods.push(body.method);
       const resultByMethod: Record<string, unknown> = {
         getHealth: "ok",

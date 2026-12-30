@@ -20,7 +20,7 @@ import {
   COMPETITOR_PRESETS,
   type CompetitorPreset,
   computeBenchmarkSummary,
-  DIRECT_BLOOD_RPC_ENDPOINT,
+  MEASURED_BLOOD_ENDPOINT,
   formatBenchmarkProof,
   runRpcBenchmark,
   validateCustomRpcUrl,
@@ -41,7 +41,7 @@ function safeHostname(rawUrl: string): string | null {
   }
 }
 
-const BLOOD_DIRECT_HOST = safeHostname(DIRECT_BLOOD_RPC_ENDPOINT) ?? "rpc.bloodclient.app";
+const BLOOD_DIRECT_HOST = safeHostname(MEASURED_BLOOD_ENDPOINT) ?? "node.bloodclient.app";
 const PROOF_CARD_WIDTH = 1200;
 const PROOF_CARD_HEIGHT = 675;
 const PROOF_CARD_SCALE = 2;
@@ -726,7 +726,7 @@ function renderDelta(
 
 /**
  * Interactive browser-measured head-to-head benchmark comparing direct Blood RPC
- * (`https://rpc.bloodclient.app`) against PublicNode, Solana Mainnet, or any user-supplied HTTPS RPC endpoint.
+ * (`MEASURED_BLOOD_ENDPOINT`) against PublicNode, Solana Mainnet, or any user-supplied HTTPS RPC endpoint.
  */
 export function RpcBenchmark() {
   const [preset, setPreset] = useState<CompetitorPreset>("publicnode");

@@ -19,6 +19,7 @@ import {
   getCachedBlockhash,
   resolveFastBlockhash,
 } from "../src/lib/carry.ts";
+import { atNode } from "../src/lib/door.ts";
 import {
   getActivePriorityFeeMicroLamports,
   ingestBloodSocketPriorityFees,
@@ -160,7 +161,7 @@ test("BloodSocket is strictly SSR-safe when window is undefined and opens lazily
     (globalThis as { window?: unknown }).window = { location: { hostname: "bloodclient.app" } };
     const unsubA = subscribeBloodState(() => {});
     assert.equal(MockWebSocket.instances.length, 1);
-    assert.equal(MockWebSocket.instances[0].url, BLOOD_SOCKET_WS_URL);
+    assert.equal(MockWebSocket.instances[0].url, atNode(BLOOD_SOCKET_WS_URL));
     assert.equal(bloodSocket.getRefCount(), 1);
 
     const unsubB = subscribeBloodState(() => {});
@@ -412,7 +413,7 @@ test("BloodSocket callRpcOverWs correlates concurrent numeric IDs over WS and fa
   assert.equal(coldRes.source, "blood-state");
   assert.equal(coldRes.rpcCalls, "0");
   assert.equal(httpCalls.length, 1);
-  assert.equal(httpCalls[0].url, "https://rpc.bloodclient.app");
+  assert.equal(httpCalls[0].url, "https://node.bloodclient.app/state/rpc");
   assert.equal(httpCalls[0].contentType, "text/plain");
 
   // Open socket and attach subscriber.
@@ -532,7 +533,7 @@ test("carry.ts resolveFastBlockhash returns 0.00 ms RAM BloodSocket blockhash wh
     assert.deepEqual(fast, { blockhash: HASH_A, source: "blood-socket" });
     assert.equal(fetchCount, 0);
 
-    // 2. Stale RAM blockhash (>= 12s old) -> hits direct GET https://rpc.bloodclient.app/v1/blockhash (zero custom preflight headers).
+    // 2. Stale RAM blockhash (>= 12s old) -> hits direct GET /v1/blockhash at the node (zero custom preflight headers).
     assert.equal(getCachedBlockhash(snapTime + 12_000), null);
     const directCalls: { url: string; headers: Headers }[] = [];
     const directFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -547,7 +548,7 @@ test("carry.ts resolveFastBlockhash returns 0.00 ms RAM BloodSocket blockhash wh
     const fromEdge = await resolveFastBlockhash({ now: snapTime + 12_500, fetcher: directFetch });
     assert.deepEqual(fromEdge, { blockhash: HASH_B, source: "direct-edge" });
     assert.equal(directCalls.length, 1);
-    assert.equal(directCalls[0].url, `${BLOOD_DIRECT_RPC_URL.replace(/\/+$/, "")}/v1/blockhash`);
+    assert.equal(directCalls[0].url, atNode(`${BLOOD_DIRECT_RPC_URL.replace(/\/+$/, "")}/v1/blockhash`));
     assert.equal(directCalls[0].headers.get("content-type"), null, "GET /v1/blockhash must stay CORS-safelisted with zero preflight headers");
 
     // 3. Direct /v1/blockhash fails (404 / network error) -> graceful fallback to /api/blockhash.
@@ -570,7 +571,7 @@ test("carry.ts resolveFastBlockhash returns 0.00 ms RAM BloodSocket blockhash wh
     const fromApi = await resolveFastBlockhash({ now: snapTime + 15_000, fetcher: fallbackFetch });
     assert.deepEqual(fromApi, { blockhash: HASH_C, source: "api-fallback" });
     assert.deepEqual(fallbackUrls, [
-      `${BLOOD_DIRECT_RPC_URL.replace(/\/+$/, "")}/v1/blockhash`,
+      atNode(`${BLOOD_DIRECT_RPC_URL.replace(/\/+$/, "")}/v1/blockhash`),
       "/api/blockhash",
     ]);
   } finally {

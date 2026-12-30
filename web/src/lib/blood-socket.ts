@@ -1,8 +1,10 @@
-// SSR-safe singleton multiplexed WebSocket client for Blood RPC (`wss://rpc.bloodclient.app/ws`).
+// SSR-safe singleton multiplexed WebSocket client for Blood RPC (`wss://rpc.bloodclient.app/ws`), asked at the node itself.
 // Automatically subscribes to `bloodStateSubscribe` (gracefully ignoring `-32601` on older peers),
 // caches the latest pushed chain state in RAM for 0.00 ms reads, multiplexes unary JSON-RPC calls
 // over the live socket with zero-preflight `text/plain` HTTP fallback, and reference-counts its
 // connection lifecycle so it only opens in the browser while at least one consumer is attached.
+
+import { atNode } from "./door.ts";
 
 export const BLOOD_SOCKET_WS_URL =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
@@ -533,7 +535,8 @@ export class BloodSocketClient {
 
     let ws: WebSocket;
     try {
-      ws = this.wsFactory ? this.wsFactory(this.wsUrl) : new WebSocket(this.wsUrl);
+      const address = atNode(this.wsUrl);
+      ws = this.wsFactory ? this.wsFactory(address) : new WebSocket(address);
     } catch {
       this.scheduleReconnect();
       return;
@@ -896,7 +899,7 @@ export class BloodSocketClient {
     };
 
     try {
-      return await postOnce(this.rpcUrl);
+      return await postOnce(atNode(this.rpcUrl));
     } catch (err) {
       const canFallback =
         this.fallbackRpcUrl !== null &&

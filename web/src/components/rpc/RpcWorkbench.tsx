@@ -15,6 +15,7 @@ import {
   subscribeBloodState,
 } from "@/lib/blood-socket";
 import { toClipboard } from "@/lib/clipboard";
+import { atNode } from "@/lib/door";
 import type { ExplorerOverviewData } from "@/lib/explorer-read";
 import { count } from "@/lib/format";
 import { age } from "@/lib/money";
@@ -30,9 +31,9 @@ const RPC_ENDPOINT =
 const FALLBACK_RPC_ENDPOINT = "/api/rpc";
 const RPC_ENDPOINT_HOST = (() => {
   try {
-    return new URL(RPC_ENDPOINT).host || "rpc.bloodclient.app";
+    return new URL(atNode(RPC_ENDPOINT)).host || "node.bloodclient.app";
   } catch {
-    return "rpc.bloodclient.app";
+    return "node.bloodclient.app";
   }
 })();
 const WS_ENDPOINT =
@@ -1105,7 +1106,7 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
       fallbackPath: string,
       timeoutMs = 3_500,
     ): Promise<unknown | null> => {
-      const direct = await fetchJson(`${DIRECT_API_BASE}${directPath}`, {
+      const direct = await fetchJson(atNode(`${DIRECT_API_BASE}${directPath}`), {
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (direct !== null) return direct;
@@ -1335,7 +1336,7 @@ export function RpcWorkbench() {
     try {
       let outcome: { res: Response; elapsed: number; rawText: string };
       try {
-        outcome = await postJsonRpc(RPC_ENDPOINT);
+        outcome = await postJsonRpc(atNode(RPC_ENDPOINT));
       } catch (directErr) {
         if (RPC_ENDPOINT === FALLBACK_RPC_ENDPOINT) throw directErr;
         outcome = await postJsonRpc(FALLBACK_RPC_ENDPOINT);
@@ -1368,7 +1369,7 @@ export function RpcWorkbench() {
         source: null,
         rpcCalls: null,
         body: "",
-        error: err instanceof Error ? err.message : `Failed to reach ${RPC_ENDPOINT}.`,
+        error: err instanceof Error ? err.message : "There is no answer right now.",
       });
     } finally {
       setSending(false);
@@ -2175,7 +2176,7 @@ console.log(await res.json());`,
           {/* Active transport endpoint strip */}
           <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-white/[0.02] px-3.5 py-1.5 font-mono text-[12px] text-white/60">
             <span className="truncate">
-              {transport === "sse" ? `GET ${SSE_PATH}` : WS_ENDPOINT}
+              {transport === "sse" ? `GET ${SSE_PATH}` : atNode(WS_ENDPOINT)}
             </span>
             <span className="shrink-0">latest {MAX_STREAM_ROWS} rows</span>
           </div>

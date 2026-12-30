@@ -9,6 +9,7 @@ import {
   ExplorerMetricStrip,
   ExplorerSection,
 } from "@/components/explorer/ExplorerParts";
+import { atNode } from "@/lib/door";
 import { count, short } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
@@ -635,7 +636,7 @@ export function AlpenglowClient() {
     setRefreshing(true);
     const fetchJson = async (url: string): Promise<unknown | null> => {
       try {
-        const res = await fetch(url, {
+        const res = await fetch(atNode(url), {
           cache: "no-store",
           signal: AbortSignal.timeout(3_000),
         });

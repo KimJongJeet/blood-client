@@ -22,6 +22,7 @@ import {
   subscribeBloodState,
 } from "@/lib/blood-socket";
 import { toClipboard } from "@/lib/clipboard";
+import { atNode } from "@/lib/door";
 import { count } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
@@ -756,7 +757,7 @@ export function ShredStreamClient() {
 
     const fetchJson = async (url: string, timeoutMs = 3_500): Promise<unknown | null> => {
       try {
-        const res = await fetch(url, {
+        const res = await fetch(atNode(url), {
           cache: "no-store",
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -1177,7 +1178,7 @@ export function ShredStreamClient() {
         </ul>
 
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] text-white/55">
-          <span>Telemetry source: GET {SHREDSTREAM_TELEMETRY_URL}</span>
+          <span>Telemetry source: GET {atNode(SHREDSTREAM_TELEMETRY_URL)}</span>
           {telemetry?.totalBytes && telemetry.totalBytes > 0 && (
             <span>Observed bytes: {formatEntryBytes(telemetry.totalBytes)}</span>
           )}

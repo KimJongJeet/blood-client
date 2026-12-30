@@ -3,6 +3,7 @@ import { test } from "node:test";
 import * as web3 from "@solana/web3.js";
 import { PublicKey } from "@solana/web3.js";
 import { measureOrder, watchSignatureViaWs } from "../src/lib/carry.ts";
+import { atNode } from "../src/lib/door.ts";
 import { follow, inWords, type Journey } from "../src/lib/journey.ts";
 import {
   clampPriorityFee,
@@ -359,7 +360,7 @@ test("watchSignatureViaWs subscribes, invokes onLanded on signatureNotification,
     const unwatch = watchSignatureViaWs(SIG, (slot) => landed.push(slot));
     assert.equal(MockWebSocket.instances.length, 1);
     const ws = MockWebSocket.instances[0];
-    assert.equal(ws.url, DEFAULT_WS_URL);
+    assert.equal(ws.url, atNode(DEFAULT_WS_URL));
 
     ws.onopen?.();
     assert.deepEqual(ws.sent, [buildWsSubscribe(1, "signatureSubscribe", [SIG])]);

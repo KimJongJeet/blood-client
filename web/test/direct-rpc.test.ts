@@ -13,12 +13,14 @@ import {
   BLOOD_SOCKET_WS_URL,
   BloodSocketClient,
 } from "../src/lib/blood-socket.ts";
+import { atNode } from "../src/lib/door.ts";
 import {
   BENCHMARK_CASES,
   BENCHMARK_WARMUP_METHOD,
   DIRECT_BLOOD_RPC_ENDPOINT,
   executeRpcCall,
   FALLBACK_BLOOD_RPC_ENDPOINT,
+  MEASURED_BLOOD_ENDPOINT,
   runRpcBenchmark,
 } from "../src/lib/rpc-benchmark.ts";
 
@@ -104,19 +106,19 @@ test("rpc-benchmark.ts and blood-rpc.ts export direct https://rpc.bloodclient.ap
   assert.doesNotMatch(BLOOD_WS_ENDPOINT, /fly\.dev/i);
 });
 
-test("layout.tsx preconnects and dns-prefetches https://rpc.bloodclient.app cleanly in <head>", () => {
+test("layout.tsx preconnects and dns-prefetches https://node.bloodclient.app cleanly in <head>", () => {
   const layoutSrc = readFileSync(resolve(WEB_ROOT, "src/app/layout.tsx"), "utf8");
   assert.ok(
-    layoutSrc.includes('<link rel="preconnect" href="https://rpc.bloodclient.app" crossOrigin="anonymous" />'),
-    "layout.tsx must preconnect to https://rpc.bloodclient.app with crossOrigin=\"anonymous\"",
+    layoutSrc.includes('<link rel="preconnect" href="https://node.bloodclient.app" crossOrigin="anonymous" />'),
+    "layout.tsx must preconnect to https://node.bloodclient.app with crossOrigin=\"anonymous\"",
   );
   assert.ok(
-    layoutSrc.includes('<link rel="dns-prefetch" href="https://rpc.bloodclient.app" />'),
-    "layout.tsx must dns-prefetch https://rpc.bloodclient.app",
+    layoutSrc.includes('<link rel="dns-prefetch" href="https://node.bloodclient.app" />'),
+    "layout.tsx must dns-prefetch https://node.bloodclient.app",
   );
 });
 
-test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with symmetric warm-up and zero /api/rpc fallback calls", async () => {
+test("runRpcBenchmark hits MEASURED_BLOOD_ENDPOINT directly on success with symmetric warm-up and zero /api/rpc fallback calls", async () => {
   const originalFetch = globalThis.fetch;
   const bloodUrlsCalled: string[] = [];
   const bloodMethodsCalled: string[] = [];
@@ -126,7 +128,7 @@ test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with sy
     const url = extractUrl(input);
     const body = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
 
-    if (url === DIRECT_BLOOD_RPC_ENDPOINT || url === FALLBACK_BLOOD_RPC_ENDPOINT) {
+    if (url === MEASURED_BLOOD_ENDPOINT || url === FALLBACK_BLOOD_RPC_ENDPOINT) {
       bloodUrlsCalled.push(url);
       bloodMethodsCalled.push(body.method);
       return new Response(
@@ -165,8 +167,8 @@ test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with sy
     assert.equal(peerMethodsCalled[0], BENCHMARK_WARMUP_METHOD);
     assert.equal(peerMethodsCalled.length, BENCHMARK_CASES.length + 1);
     assert.ok(
-      bloodUrlsCalled.every((u) => u === DIRECT_BLOOD_RPC_ENDPOINT),
-      `Expected every Blood request to hit ${DIRECT_BLOOD_RPC_ENDPOINT}, saw: ${bloodUrlsCalled.join(", ")}`,
+      bloodUrlsCalled.every((u) => u === MEASURED_BLOOD_ENDPOINT),
+      `Expected every Blood request to hit ${MEASURED_BLOOD_ENDPOINT}, saw: ${bloodUrlsCalled.join(", ")}`,
     );
     assert.ok(
       rows.every(
@@ -191,7 +193,7 @@ test("runRpcBenchmark falls back automatically to /api/rpc on default network fa
     const url = extractUrl(input);
     const body = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
 
-    if (url === DIRECT_BLOOD_RPC_ENDPOINT) {
+    if (url === MEASURED_BLOOD_ENDPOINT) {
       directAttempts.push(body.method);
       throw new TypeError("Failed to fetch");
     }
@@ -264,7 +266,7 @@ test("runRpcBenchmark does NOT silently fall back to /api/rpc for explicit custo
       throw new TypeError("Failed to fetch");
     }
 
-    if (url === DIRECT_BLOOD_RPC_ENDPOINT) {
+    if (url === MEASURED_BLOOD_ENDPOINT) {
       return new Response(
         JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32000, message: "Upstream error" } }),
         { status: 502, headers: { "content-type": "application/json" } },
@@ -464,8 +466,8 @@ test("RpcWorkbench.tsx uses direct https://rpc.bloodclient.app + wss://rpc.blood
     "utf8",
   );
   assert.ok(
-    benchmarkSrc.includes("DIRECT_BLOOD_RPC_ENDPOINT"),
-    "RpcBenchmark.tsx must wire DIRECT_BLOOD_RPC_ENDPOINT",
+    benchmarkSrc.includes("MEASURED_BLOOD_ENDPOINT"),
+    "RpcBenchmark.tsx must wire MEASURED_BLOOD_ENDPOINT",
   );
   assert.ok(
     benchmarkSrc.includes('id="speed-test"'),
@@ -656,13 +658,13 @@ test("BloodSocket uses zero-preflight Content-Type: text/plain on HTTP fallback 
     webSocketFactory: () => mockWs as unknown as WebSocket,
   });
 
-  // Closed WS -> zero-preflight POST text/plain directly to https://rpc.bloodclient.app
+  // Closed WS -> zero-preflight POST text/plain directly to the node
   const httpRes = await client.callRpc<number>("getSlot", [{ commitment: "confirmed" }]);
   assert.equal(httpRes.transport, "http");
   assert.equal(httpRes.result, 490_500_000);
   assert.equal(httpRes.rpcCalls, "0");
   assert.equal(seenHttp.length, 1);
-  assert.equal(seenHttp[0].url, EXPECTED_DIRECT_HTTP);
+  assert.equal(seenHttp[0].url, atNode(EXPECTED_DIRECT_HTTP));
   assert.equal(seenHttp[0].contentType, "text/plain");
 
   // Open WS -> auto-subscribes bloodStateSubscribe and serves multiplexed unary RPC with zero HTTP calls

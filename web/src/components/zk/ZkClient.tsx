@@ -17,6 +17,7 @@ import {
   ExplorerSection,
 } from "@/components/explorer/ExplorerParts";
 import { toClipboard } from "@/lib/clipboard";
+import { atNode } from "@/lib/door";
 import { count, short } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
@@ -541,7 +542,7 @@ export function ZkClient() {
     setRefreshing(true);
     const fetchJson = async (url: string): Promise<unknown | null> => {
       try {
-        const res = await fetch(url, {
+        const res = await fetch(atNode(url), {
           cache: "no-store",
           signal: AbortSignal.timeout(3_000),
         });
@@ -583,7 +584,7 @@ export function ZkClient() {
       setLookupBusy(true);
       const t0 = performance.now();
       try {
-        const res = await fetch(ZK_RPC_ENDPOINT, {
+        const res = await fetch(atNode(ZK_RPC_ENDPOINT), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(req.body),
@@ -608,7 +609,7 @@ export function ZkClient() {
           latencyMs,
           sourceHeader: null,
           rpcCallsHeader: null,
-          error: err instanceof Error ? err.message : "Network error contacting rpc.bloodclient.app",
+          error: err instanceof Error ? err.message : "There is no answer right now.",
           hash: null,
           address: null,
           owner: null,
@@ -904,7 +905,7 @@ export function ZkClient() {
             })}
           </div>
           <span className="font-mono text-[12px] text-white/55">
-            POST {ZK_RPC_ENDPOINT} · Light System {short(LIGHT_SYSTEM_PROGRAM_ID, 4)}
+            POST {atNode(ZK_RPC_ENDPOINT)} · Light System {short(LIGHT_SYSTEM_PROGRAM_ID, 4)}
           </span>
         </div>
 

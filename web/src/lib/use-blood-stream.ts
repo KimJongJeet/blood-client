@@ -6,6 +6,7 @@ import {
   type BloodSocketTransport,
   subscribeBloodState,
 } from "./blood-socket";
+import { atNode } from "./door";
 import {
   ALL_STREAM_CHANNELS,
   buildWsSubscribe,
@@ -486,7 +487,7 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
       setStatus(isReconnect ? "reconnecting" : "connecting");
 
       try {
-        socket = new WebSocket(targetWsUrl);
+        socket = new WebSocket(atNode(targetWsUrl));
       } catch {
         if (!everOpened) {
           triggerWsFallback();

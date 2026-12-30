@@ -1,3 +1,4 @@
+import { atNode } from "@/lib/door";
 import { isTooMuch } from "@/lib/pace";
 import { refuse } from "@/lib/rpc";
 import {
@@ -161,7 +162,7 @@ export async function GET(request: Request) {
         formatSseFrame("hello", {
           connectedAt: startedAt,
           channels: [...channels],
-          wsUrl: DEFAULT_WS_URL,
+          wsUrl: atNode(DEFAULT_WS_URL),
         }),
       );
 

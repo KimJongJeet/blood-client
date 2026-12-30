@@ -2,6 +2,7 @@ import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js
 import { ask, Said } from "./ask.ts";
 import { calcSolanaRentExemption } from "./blood-chain-pure.ts";
 import { BLOOD_DIRECT_RPC_URL, getBloodStateSnapshot } from "./blood-socket.ts";
+import { atNode } from "./door.ts";
 import { JITO_TIP_ACCOUNTS } from "./jito.ts";
 import { follow, type Given, type Journey, type Look, PATIENCE_MS } from "./journey.ts";
 import { pickJitoTipAccount } from "./mev-shield.ts";
@@ -53,7 +54,7 @@ const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 const JITO_TIP_SET = new Set<string>(JITO_TIP_ACCOUNTS);
 /** Maximum age (ms) for an in-RAM `BloodSocket` blockhash to be reused immediately at 0.00 ms. */
 export const BLOCKHASH_CACHE_MAX_AGE_MS = 12_000;
-const DIRECT_BLOCKHASH_URL = `${BLOOD_DIRECT_RPC_URL.replace(/\/+$/, "")}/v1/blockhash`;
+const DIRECT_BLOCKHASH_URL = atNode(`${BLOOD_DIRECT_RPC_URL.replace(/\/+$/, "")}/v1/blockhash`);
 const DIRECT_BLOCKHASH_TIMEOUT_MS = 3_500;
 const BLOCKHASH_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** Conservative compute estimates for non-venue legs when sizing combined 2-hop transactions. */
@@ -105,7 +106,7 @@ export interface FastBlockhashResult {
 /**
  * Resolves a fresh blockhash with zero-RTT RAM fast-path:
  * 1. `BloodSocket` in-RAM pushed blockhash (<12s old) -> 0.00 ms, 0 network requests.
- * 2. Direct `GET https://rpc.bloodclient.app/v1/blockhash` (CORS-safelisted GET, zero preflight).
+ * 2. Direct `GET /v1/blockhash` at our node (CORS-safelisted GET, zero preflight).
  * 3. Graceful fallback to `/api/blockhash`.
  */
 export async function resolveFastBlockhash(options?: {
@@ -247,7 +248,7 @@ export function watchSignatureViaWs(signature: string, onLanded: (slot: number) 
 
   let ws: WebSocket;
   try {
-    ws = new WebSocket(resolveSignatureWsUrl());
+    ws = new WebSocket(atNode(resolveSignatureWsUrl()));
   } catch {
     return () => {};
   }
