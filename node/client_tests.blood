@@ -87,6 +87,19 @@ test "a ping from somebody we asked gets a pong and the question again" {
     assert c.outbox.len() == 3 && c.outbox[2].to == address(3)
 }
 
+test "a ping that has waited in line while we asked again is answered as well" {
+    let c = client()
+    c.tick(after(100))
+    assert c.outbox.len() == 1 && c.outbox[0].to == address(250)
+    c.outbox.clear()
+    let ping = std.bytes.Bytes.new()
+    push_ping(mut ping, identity(7), [9; 32])
+    // It came in before the question went out, and is read after it.
+    c.on_packet(address(250), ping, after(40))
+    assert c.outbox.len() == 2
+    assert read_packet(c.outbox[0].body) is .Pong { .. }
+}
+
 test "only the pong we wait for is a heartbeat" {
     let c = client()
     meet(mut c, 1)

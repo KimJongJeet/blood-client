@@ -151,7 +151,8 @@ priv fn Client.on_ping(mut c: Client, from: std.sys.SocketAddr, key: [u8; 32], t
     push_pong(mut body, c.me, token)
     c.outbox.push(Letter { to: from, body: move body })
     for i in 0..c.asked.len() {
-        if c.asked[i].to == from && now.ns - c.asked[i].ns < 5 * SECOND_NS {
+        // A ping waits in line since `now`, so it may be older than a question that a tick has sent meanwhile.
+        if c.asked[i].to == from && now.ns < c.asked[i].ns + 5 * SECOND_NS {
             c.asked[i].ns = 0
             if c.roster.find(key) is .Some(at) { c.roster.nodes[at].warm_ns = now.ns }
             c.pull_from(from, now)
