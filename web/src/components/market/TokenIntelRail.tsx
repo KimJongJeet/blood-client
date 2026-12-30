@@ -142,7 +142,7 @@ const tone = (share: number | null, [orange, red]: readonly [number, number]) =>
 function Figures({ market, safety, picture }: { market: Market | null; safety: SafetyReport | null; picture: Picture | null }) {
   const standing = picture && standingOf(picture);
   const top = standing?.top10 ?? market?.top ?? safety?.top10Pct ?? null;
-  const maker = standing?.maker ?? market?.dev ?? safety?.devPct ?? null;
+  const maker = standing?.maker ?? safety?.devPct ?? null;
   const snipers = standing ? standing.snipers : (market?.snipers ?? safety?.snipersPct ?? null);
   const payer = picture?.origin.map(({ address }) => whoIs(address)).find(Boolean) ?? null;
   const found = picture?.verdict ?? null;

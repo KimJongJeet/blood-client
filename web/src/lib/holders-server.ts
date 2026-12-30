@@ -162,7 +162,7 @@ async function countHeld(mint: string): Promise<Held | null> {
     slotPace(),
   ]);
   const [page, row] = [parseJsonSafe(engine.text), list(list(record(parseJsonSafe(about.text)).rows)[0])];
-  const now = caughtUp(held ?? null, page, Number(row[3]) * 1000, pace);
+  const now = caughtUp(held ?? null, page, Number(row[3]) * 1000, pace, Number(row[20]) * 1000 || Infinity);
   if (!now && held === undefined) throw new RpcError("The holders cannot be read right now");
   if (!now || now === held) return now && { ...now, pace, at: timeOf(now.slot, page ?? parseJsonSafe(about.text), pace) };
   // The engine does not say what else these have, and whose they are.

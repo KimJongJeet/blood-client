@@ -471,13 +471,12 @@ test("computeHolderConcentration excludes pool vaults, curves, burns, lockers, a
   const curvePda = base58(filledKey(112));
   const clmmPoolPda = base58(filledKey(113));
   const whale = base58(filledKey(114));
-  const creator = base58(filledKey(115));
+  const holder2 = base58(filledKey(115));
   const holder3 = base58(filledKey(116));
 
   const res = computeHolderConcentration({
     supply: 1_000_000n,
     excludeAddresses: new Set([poolVault, curvePda]),
-    creatorAddress: creator,
     holders: [
       { tokenAccount: poolVault, owner: base58(filledKey(120)), amount: 400_000n }, // excluded vault
       { tokenAccount: base58(filledKey(121)), owner: curvePda, amount: 100_000n }, // excluded curve
@@ -488,8 +487,8 @@ test("computeHolderConcentration excludes pool vaults, curves, burns, lockers, a
       // Whale split across two token accounts: 8% + 7% = 15%
       { tokenAccount: base58(filledKey(126)), owner: whale, amount: 80_000n },
       { tokenAccount: base58(filledKey(127)), owner: whale, amount: 70_000n },
-      // Creator holds 6%
-      { tokenAccount: base58(filledKey(128)), owner: creator, amount: 60_000n },
+      // Second wallet holds 6%
+      { tokenAccount: base58(filledKey(128)), owner: holder2, amount: 60_000n },
       // Third wallet holds 4%
       { tokenAccount: base58(filledKey(129)), owner: holder3, amount: 40_000n },
     ],
@@ -498,23 +497,12 @@ test("computeHolderConcentration excludes pool vaults, curves, burns, lockers, a
   assert.deepEqual(res, {
     top10Pct: 25,
     top1Pct: 15,
-    devPct: 6,
   });
-
-  // Explicit creatorBalance (e.g. from creator ATA outside top 12) overrides cleanly.
-  const zeroDev = computeHolderConcentration({
-    supply: 1_000_000n,
-    creatorAddress: creator,
-    creatorBalance: 0n,
-    holders: [{ tokenAccount: base58(filledKey(130)), owner: whale, amount: 100_000n }],
-  });
-  assert.deepEqual(zeroDev, { top10Pct: 10, top1Pct: 10, devPct: 0 });
 
   // Zero supply yields nulls safely.
   assert.deepEqual(computeHolderConcentration({ supply: 0n, holders: [] }), {
     top10Pct: null,
     top1Pct: null,
-    devPct: null,
   });
 });
 

@@ -172,6 +172,8 @@ export function readHeld(answer: unknown): Held | null {
 /** What the state server says lies a minute or two behind the chain. Of a coin that was younger than this by then, hardly
  *  anything is as it was. */
 const YOUNG = 600_000;
+/** When a slot was is only reckoned, so whatever was this long before it was before it for sure. */
+const SURE = 5_000;
 /** So many holders fit on the engine's page. */
 const FULL = 100;
 const CODES: readonly Kind[] = ["wallet", "pool", "pool", "lock"];
@@ -200,14 +202,15 @@ export function countedAt(held: Pick<Held, "at" | "slot" | "pace">, slot = held.
 }
 
 /** The owners of a coin as they are now. Whoever has traded one of the last minutes is in the books of the engine alone, and those
- *  begin with its first trade: `answer` is its page about the holders, and `born` is when the coin was made. Of every other
- *  coin the count of the state server stands. */
-export function caughtUp(held: Held | null, answer: unknown, born: number, pace: number | null): Held | null {
+ *  begin with its first trade: `answer` is its page about the holders, `born` is when the coin was made, and `traded` when
+ *  somebody traded it last. Of every other coin the count of the state server stands, even if there is none right now. */
+export function caughtUp(held: Held | null, answer: unknown, born: number, pace: number | null, traded = Infinity): Held | null {
   const page = record(answer);
   const [slot, supply] = [whole(page.knownSlot), number(page.supply, 0, MANY)];
   const at = timeOf(slot ?? 0, page, pace);
   if (page.whole !== 1 || !Array.isArray(page.wallets) || !at || !slot || !supply || !(born > 0)) return held;
-  if (held?.owners.length && (timeOf(held.slot, page, pace) ?? at) - born > YOUNG) return held;
+  const counted = held && timeOf(held.slot, page, pace);
+  if ((counted ?? at) - born > YOUNG || (held?.owners.length && counted && traded < counted - SURE)) return held;
   const had = new Map(held?.owners.map((one) => [one.address, one]));
   const owners = page.wallets.flatMap((row): Owner[] => {
     const [address, code, amount] = list(row);
@@ -216,7 +219,8 @@ export function caughtUp(held: Held | null, answer: unknown, born: number, pace:
     const one = had.get(address);
     return [{ address, coins, rank: null, lamports: one?.lamports ?? null, program: one?.program ?? null, kind: one && one.kind !== "wallet" ? one.kind : (CODES[whole(code) ?? 0] ?? "wallet"), name: one?.name ?? null }];
   });
-  if (!owners.length) return held;
+  // What they have together cannot be more than there is. Then the books have missed how some of it went.
+  if (!owners.length || owners.reduce((sum, { coins }) => sum + coins, 0) > supply * 1.001) return held;
   owners.sort((a, b) => b.coins - a.coins);
   // Who is not on a page with room left has nothing any more. Next to a full one nobody else has more than its last.
   if (page.wallets.length < FULL) return { slot, at, pace, exact: true, supply, count: owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length, owners };

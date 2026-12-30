@@ -59,12 +59,17 @@ test("a coin of the last minutes is held by whom the engine says, and an older o
   assert.equal(caughtUp(null, page, (NOW - 20) * 1000, PACE)?.owners.length, 3);
   // What the engine has not seen from the first trade on, or what is older, stays as it was counted.
   for (const [answer, born] of [[page, NOW - 3_600], [{ ...page, whole: 0 }, NOW - 300], [null, NOW - 300], [page, 0], [{ ...page, wallets: [] }, NOW - 300]] as const) assert.equal(caughtUp(held, answer, born * 1000, PACE), held);
-  assert.equal(caughtUp(null, null, 0, PACE), null);
+  assert.deepEqual([caughtUp(null, null, 0, PACE), caughtUp(null, page, (NOW - 3_600) * 1000, PACE)], [null, null]);
+  // Nobody has traded it since it was counted, so the count is as good as new. When a slot was is only reckoned, so two seconds prove nothing.
+  assert.equal(caughtUp(held, page, (NOW - 300) * 1000, PACE, (NOW - 100) * 1000), held);
+  assert.equal(caughtUp(held, page, (NOW - 300) * 1000, PACE, (NOW - 52) * 1000)?.owners.length, 3);
+  // They have more together than there is, so the books have missed a sale.
+  assert.equal(caughtUp(held, { ...page, wallets: [...page.wallets, [B, 0, 300_000]] }, (NOW - 300) * 1000, PACE), held);
   // Without a measure of the slots nobody can tell when the list was made, but the page of the engine says how old the coin is by now.
   assert.deepEqual([caughtUp(held, page, (NOW - 300) * 1000, null)?.owners.length, caughtUp(held, page, (NOW - 700) * 1000, null)], [3, held]);
   // On a full page there is no room for everybody: those behind it stay, and whoever would stand before its last has sold.
   const many = Array.from({ length: 100 }, (_, i) => [`${"1".repeat(41)}${String(i + 10).replaceAll("0", "z")}`, 0, 20_000 - i]);
-  const full = caughtUp(held, { ...page, wallets: many }, (NOW - 300) * 1000, PACE);
+  const full = caughtUp(held, { ...page, supply: 2 * SUPPLY, wallets: many }, (NOW - 300) * 1000, PACE);
   assert.deepEqual([full?.owners.length, full?.owners.at(-1)?.address, full?.exact, full?.count], [101, B, false, null]);
 });
 
@@ -159,6 +164,47 @@ test("a wallet has what lies in all of its accounts, and if those cannot be read
   // Nobody says which accounts it has, so the row of the list stands.
   answers = false;
   assert.deepEqual([await has(ELSEWHERE), await has(MOVED)], [[837_503.652, 487_966_960], [926_531.065, 487_966_960]]);
+});
+
+test("what the creator has comes out of the accounts in every place, whatever the engine's books still give it", async () => {
+  // As our servers told it on the morning of 31 December: the creator had sold everything while the engine was away for two hours.
+  const [MINT, MAKER, POOL, FIRST] = ["54XPNsstD7vv8TozX6cJQAnZMNyo36GpJy382ngapump", "FcSCwPNo9jEi6T2hpJyS6Qyf7gnbCQBMRp9j4EQq4G58", "9dp6pBoppCUeLMqBJzj112GbnvGYNCTEKdje3TyhyP9", "9NaE5Xe3hYBCMyrVJqSJzSviAh9yrgBsnrEyxPvyGk6P"];
+  const [at, SLOT, supply] = [1_798_671_073, 487_966_660, 994_431_100];
+  const books = [[POOL, 2, 979_997_300, 0, 0, 0, 0, 0, 0, 0], [MAKER, 0, 761_070_460, 5_032.774, 5_030.26, 793_100_000, 32_029_552, 1, 29, 1], [FIRST, 0, 5_169_419.5, 524.54114, 366.5666, 11_914_178, 6_744_758.5, 46, 3, 0]];
+  const holder = (owner: string, amount: string, kind = "wallet") => ({ owner, amount, accounts: 1, wallet: kind === "wallet", program: "11111111111111111111111111111111", rank: null, lamports: 1_214_558_930, kind, name: null });
+  const listed = (complete: boolean) => ({ mint: MINT, slot: SLOT, complete, decimals: 6, supply: "994431106135948", holderCount: 41, holders: [holder(POOL, "980037408570090", "pool"), holder(FIRST, "5169419334468")], next: null });
+  const engine = {
+    [`/market/of/${MINT}`]: () => ({ at, since: 1_798_453_281, sol: 59.88713, rows: [[MINT, "Maxcoin", "MAX", 1_798_601_641, 1.2114069e-6, 2.0228168e-8, supply, 134.13852, 94, 91.22516, 76.53325, 13.266663, 100, 1_798_601_641, POOL, null, MAKER, 17, 16, 0, 1_798_659_804]] }),
+    [`/market/holders/${MINT}`]: () => ({ at, whole: 1, known: at, knownSlot: 487_966_948, holes: [], supply, price: 1.2114069e-6, wallets: books }),
+  };
+  const forensics = {
+    [`/market/forensics/${MINT}`]: () => ({
+      at, whole: 1, known: at, knownSlot: 487_966_950, holes: [], birthSlot: 487_645_872, maker: MAKER, supply, wallets: [[MAKER, 761_070_460, 487_645_872, 1, 29, 0, 1], [FIRST, 5_169_419.5, 487_759_292, 46, 3, 0, 0]], funders: [], transfers: [],
+      safety: { mintable: false, freezable: false, mutable: false, transferFeePct: null, permanentDelegate: false, transferHook: false, defaultFrozen: false, closeAuthority: false, lockKind: "burned", locked: 100, lpMint: "LxSE95bQmbkQLXPMURLSfXS6fZZL8ZbRkrUtmthwLtH" },
+    }),
+  };
+  /** What the risk says that the creator has, how often it warns of that, and what the map says. */
+  const said = async (pages: Parameters<typeof site>[0]) => {
+    const { get } = site(pages);
+    const [{ body }, { body: map }] = [await get("safety/[mint]", { mint: MINT }), await get("forensics/[mint]", { mint: MINT })];
+    return [body.devPct, (body.risks as { name: string }[]).filter(({ name }) => name.startsWith("Creator")).length, map.makerHeld ?? null];
+  };
+  assert.deepEqual(await said({ ...engine, ...forensics, [`/state/holders/${MINT}`]: () => listed(true) }), [0, 0, 0]);
+  // There are more holders than the list names, so the creator is asked for alone.
+  let times = 0;
+  assert.deepEqual(await said({ ...engine, ...forensics, [`/state/holders/${MINT}`]: () => (times++ ? { ...listed(false), holders: [holder(MAKER, "9944311061359")] } : listed(false)) }), [1, 0, 1]);
+  // While the state server says nothing, nobody knows it.
+  assert.deepEqual(await said({ ...engine, ...forensics }), [null, 0, null]);
+
+  // Where the engine has no page about who belongs together, the creator is counted all the same.
+  const coin = Buffer.alloc(82);
+  coin.writeBigUInt64LE(994_431_106_135_948n, 36);
+  coin.writeUInt8(6, 44);
+  coin.writeUInt8(1, 45);
+  const account = (address: string) => (address === MINT ? { dataBase64: coin.toString("base64"), executable: false, lamports: 1, owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", space: 82 } : null);
+  const accounts = { "/state/accounts": (body: string) => ({ slot: SLOT, exactSlot: SLOT, accounts: body.split("\n").filter(Boolean).map((address) => ({ account: account(address), known: true, sure: true, slot: SLOT, stale: false })) }) };
+  assert.deepEqual((await said({ ...engine, ...accounts, [`/state/holders/${MINT}`]: () => ({ ...listed(true), holders: [holder(MAKER, "9944311061359")] }) })).slice(0, 2), [1, 0]);
+  assert.deepEqual((await said({ ...engine, ...accounts })).slice(0, 2), [null, 0]);
 });
 
 test("the map's holders stand in the list until it has come, without what is not known yet", () => {

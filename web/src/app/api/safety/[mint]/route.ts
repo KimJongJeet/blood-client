@@ -1,10 +1,11 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
-import { accountOf, TOKEN, TOKEN_2022, WSOL } from "@/lib/amm";
+import { WSOL } from "@/lib/amm";
 import { bloodGetMultipleAccounts, bloodGetTokenSupply } from "@/lib/blood-chain";
 import { type BloodSource, mergeBloodSources } from "@/lib/blood-rpc";
 import { parseNodeForensics } from "@/lib/forensics-read";
 import { asReport, standingOf } from "@/lib/forensics/report";
 import { readPicture } from "@/lib/forensics/server";
+import { readOwners } from "@/lib/holders-server";
 import { readMarket } from "@/lib/node";
 import { type Ours, readCoins, readOurHolders, readOurPools, stillOnCurve } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
@@ -248,7 +249,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       lockKind,
       top10Pct,
       top1Pct,
-      devPct: ours?.market.dev ?? null,
+      devPct: null,
       snipersPct: ours?.market.snipers ?? null,
       lpMint: lockKind === "curve" ? null : nodeSafety.lpMint,
     });
@@ -303,7 +304,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       lockKind,
       top10Pct,
       top1Pct,
-      devPct: ours?.market.dev ?? null,
+      devPct: null,
       snipersPct: ours?.market.snipers ?? null,
       lpMint: lockKind === "curve" ? null : (nodeSafety?.lpMint ?? null),
     });
@@ -410,18 +411,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const creatorAddress =
     ours?.market.maker ?? pumpSwapState?.coinCreator ?? primaryPool?.coinCreator ?? pumpCurve?.creator ?? null;
 
-  let creatorAta: string | null = null;
-  if (!hasNodeWholeHolders && creatorAddress && ours?.market.dev == null && mintSafety.supply > 0n) {
-    try {
-      creatorAta = accountOf(new PublicKey(creatorAddress), {
-        mint: mintKey,
-        program: mintSafety.isToken2022 ? TOKEN_2022 : TOKEN,
-      }).toBase58();
-    } catch {
-      creatorAta = null;
-    }
-  }
-
   const needPoolVaultCheck =
     !onBondingCurve &&
     primaryPool !== null &&
@@ -429,7 +418,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     (primaryPool.poolLpSupply === null || primaryPool.poolLpSupply <= primaryPool.protocolMinLp) &&
     primaryPool.vaults !== null;
 
-  // Wave 4a: resolve token account owners for top mint holders, top LP holders, creator ATA, and vaults in ONE batch.
+  // Wave 4a: resolve token account owners for top mint holders, top LP holders, and vaults in ONE batch.
   const batchAddresses: string[] = [];
   const batchIndex = new Map<string, number>();
   const enqueue = (addr: string | null | undefined) => {
@@ -442,13 +431,17 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   if (lpMintSupply !== null && lpMintSupply > 0n) {
     for (const entry of largestLpAccounts ?? []) enqueue(entry.address);
   }
-  enqueue(creatorAta);
   if (needPoolVaultCheck && primaryPool?.vaults) {
     enqueue(primaryPool.vaults[0]);
     enqueue(primaryPool.vaults[1]);
   }
 
-  const resolvedTokenAccounts = await fetchAccountsSafe(batchAddresses, tracker);
+  // What the creator has is counted like everything that somebody holds. The engine may have missed how its coins went, so until
+  // they are counted nobody knows it.
+  const [resolvedTokenAccounts, creator] = await Promise.all([
+    fetchAccountsSafe(batchAddresses, tracker),
+    creatorAddress && standing?.maker == null ? readOwners(mint, [creatorAddress]).then(([one]) => one ?? null, () => null) : null,
+  ]);
   const getTokenAccount = (addr: string) => {
     if (!resolvedTokenAccounts) return null;
     const idx = batchIndex.get(addr);
@@ -517,7 +510,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   // Compute holder concentration (Blood node when whole, on-chain largest accounts otherwise).
   let top10Pct: number | null = ours?.whole ? ours.market.top : null;
   let top1Pct: number | null = null;
-  let devPct: number | null = ours?.market.dev ?? null;
   const snipersPct: number | null = ours?.market.snipers ?? null;
 
   const excludeOwners = new Set<string>([pumpCurveAddr, pumpSwapPoolAddr]);
@@ -576,40 +568,13 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       top10Pct = ours?.market.top ?? null;
     }
   } else if (chainHolders.length > 0 && mintSafety.supply > 0n) {
-    // Combine creator's balance cleanly without double-counting if creatorAta is already in top 20.
-    let creatorBalance: bigint | null = null;
-    if (creatorAddress && devPct === null) {
-      let sum = 0n;
-      let sawCreator = false;
-      let sawCreatorAtaInTop = false;
-      for (const h of chainHolders) {
-        if (h.owner === creatorAddress) {
-          sum += h.amount;
-          sawCreator = true;
-          if (creatorAta && h.tokenAccount === creatorAta) sawCreatorAtaInTop = true;
-        }
-      }
-      if (creatorAta && !sawCreatorAtaInTop && resolvedTokenAccounts) {
-        const idx = batchIndex.get(creatorAta);
-        if (idx !== undefined) {
-          const parsedAta = getTokenAccount(creatorAta);
-          sum += parsedAta?.amount ?? 0n;
-          sawCreator = true;
-        }
-      }
-      if (sawCreator) creatorBalance = sum;
-    }
-
     const concentration = computeHolderConcentration({
       supply: mintSafety.supply,
       holders: chainHolders,
       excludeAddresses: excludeOwners,
-      creatorAddress,
-      creatorBalance,
     });
     top10Pct = concentration.top10Pct;
     top1Pct = concentration.top1Pct;
-    if (devPct === null) devPct = concentration.devPct;
   }
 
   const report = scored({
@@ -625,7 +590,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     lockKind: lpLock.lockKind,
     top10Pct,
     top1Pct,
-    devPct,
+    devPct: creator && mintSafety.supply > 0n ? (creator.coins / (Number(mintSafety.supply) / 10 ** mintSafety.decimals)) * 100 : null,
     snipersPct,
     lpMint: onBondingCurve ? null : (primaryPool?.lpMint ?? null),
   });

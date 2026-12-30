@@ -52,10 +52,12 @@ async function draw(mint: string): Promise<Picture | null | undefined> {
   const holdings = held?.owners.map(holdingOf) ?? books.traders.flatMap(({ wallet, held }) => (held ? [holdingOf({ address: wallet, coins: held, kind: "wallet", name: null })] : [])).sort((a, b) => b.coins - a.coins);
   const strangers = await strangersIn(books, holdings);
   const picture = judge(books, holdings, held?.exact, strangers);
-  if (!held) return picture;
-  // Whoever belongs to a group and is not among the largest is asked for by name, whatever the books say that it has.
+  // On the map the books stand in for the accounts, but what only they give the creator is no reason to warn of anybody.
+  if (!held) return { ...picture, makerHeld: null };
+  // Whoever belongs to a group and is not among the largest is asked for by name, and so is the creator, whatever the books say that they have.
   const among = new Set(holdings.map(({ address }) => address));
-  const missing = held.exact ? [] : picture.bubbles.map(({ address }) => address).filter((address) => !among.has(address));
+  const named = new Set([...picture.bubbles.map(({ address }) => address), ...(picture.maker ? [picture.maker] : [])]);
+  const missing = held.exact ? [] : [...named].filter((address) => !among.has(address));
   const parts = Array.from({ length: Math.ceil(missing.length / ASKED) }, (_, i) => missing.slice(i * ASKED, (i + 1) * ASKED));
   const more = (await Promise.all(parts.map(async (part) => {
     const answer = await askHeld(mint, `owners=${part.join()}`).catch(() => null);

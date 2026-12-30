@@ -97,14 +97,11 @@ export type ConcentrationInput = {
   supply: bigint;
   holders: ChainHolder[];
   excludeAddresses?: ReadonlySet<string>;
-  creatorAddress?: string | null;
-  creatorBalance?: bigint | null;
 };
 
 export type ConcentrationResult = {
   top10Pct: number | null;
   top1Pct: number | null;
-  devPct: number | null;
 };
 
 export const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -511,11 +508,11 @@ export function classifyLpLock(input: LpLockInput): { locked: number | null; loc
 }
 
 /**
- * Computes non-market Top 10, Top 1, and creator concentration percentages from on-chain token accounts.
+ * Computes non-market Top 10 and Top 1 concentration percentages from on-chain token accounts.
  * Excludes pool vaults, bonding curves, burn sinks, lock escrows, and DEX program PDAs.
  */
 export function computeHolderConcentration(input: ConcentrationInput): ConcentrationResult {
-  if (input.supply <= 0n) return { top10Pct: null, top1Pct: null, devPct: null };
+  if (input.supply <= 0n) return { top10Pct: null, top1Pct: null };
 
   const excluded = input.excludeAddresses;
   const byWallet = new Map<string, bigint>();
@@ -539,16 +536,8 @@ export function computeHolderConcentration(input: ConcentrationInput): Concentra
   const top1 = sorted[0] ?? 0n;
   const top10 = sorted.slice(0, 10).reduce((sum, amt) => sum + amt, 0n);
 
-  let devPct: number | null = null;
-  if (input.creatorBalance !== undefined && input.creatorBalance !== null && input.creatorBalance >= 0n) {
-    devPct = ratioPct(input.creatorBalance, input.supply);
-  } else if (input.creatorAddress && byWallet.has(input.creatorAddress)) {
-    devPct = ratioPct(byWallet.get(input.creatorAddress) ?? 0n, input.supply);
-  }
-
   return {
     top10Pct: ratioPct(top10, input.supply),
     top1Pct: ratioPct(top1, input.supply),
-    devPct,
   };
 }

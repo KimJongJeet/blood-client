@@ -159,6 +159,9 @@ test("pump.fun's agent is an address of its program, and none of the holders, sn
   assert.deepEqual(members(picture), [[W(1), W(2)]]);
   // Whoever came with the fifth slot is no sniper, and neither is the creator.
   assert.deepEqual(standingOf(picture), { top10: 7.5, top1: 4, maker: 0.5, snipers: 4, listed: false });
+  // The books give the creator three quarters of it. Whether it still has them only its accounts can say.
+  const books = readBooks(page({ wallets: [{ ...trader(0, { held: 760_000, bought: 793_000, sold: 33_000 }), wallet: MAKER }] }))!;
+  assert.deepEqual([judge(books, [has(1, 40_000)]), judge(books, [has(1, 40_000)], true), judge(books, [has(1, 40_000), has(MAKER, 20_000)])].map((one) => standingOf(one).maker), [null, 0, 2]);
   // It holds the coin, and still nobody does.
   const agent = holdingOf({ address: MAYHEM_AGENT, coins: 600_000, kind: "wallet", name: null });
   const curve = (coins: number) => holdingOf({ address: W(9), coins, kind: "pool", name: "pump.fun" });

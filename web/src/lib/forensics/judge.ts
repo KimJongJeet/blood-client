@@ -80,6 +80,8 @@ export type Picture = {
   price: number | null;
   supply: number;
   maker: string | null;
+  /** What the creator has by its accounts, in percent of the supply. Null if nobody has asked them. */
+  makerHeld: number | null;
   /** Who gave the creator its first SOL, and who gave that one its: up to three steps back. */
   origin: { address: string; sol: number; at: number | null }[];
   launch: Books["launch"];
@@ -377,6 +379,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
   const origin: Picture["origin"] = [];
   for (let one = payer.get(books.maker ?? ""); one && origin.length < 3; one = payer.get(one.funder)) origin.push({ address: one.funder, sol: one.sol, at: one.at });
 
+  const makerCoins = books.maker === null ? null : counted(books.maker);
   const rootOf = new Map(groups.map(({ id, wallets }) => [circles.root(wallets[0]), id]));
   const kept = links.filter(({ from }) => rootOf.has(circles.root(from)));
   return {
@@ -387,6 +390,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
     price: books.price,
     supply,
     maker: books.maker,
+    makerHeld: makerCoins === null ? null : percent(makerCoins),
     origin,
     launch: books.launch,
     pace: books.pace,
