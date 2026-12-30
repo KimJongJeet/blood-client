@@ -7,7 +7,9 @@
 //!    before, every other one is what the transaction before it has left there, and the last one is that of the next
 //!    exact slot. An account for which that does not hold is broken. Mostly somebody else has changed it, a vote for
 //!    example or the fees of a block, and then nobody can tell whether the engine was right about the rest of it.
-//! 2. It takes its fee out of its accounts and nothing else, and it has ended as two peers say.
+//! 2. It takes its fee out of its accounts and nothing else, and it has ended as two peers say. If they say that it has
+//!    failed, then the first account has paid the fee, and nothing else has happened. That is so whatever the engine says
+//!    of it, even if that is nothing. So it leaves nothing in doubt.
 //! 3. An account that is emptied says nothing any more about what was in it. That has gone to other accounts of the
 //!    transaction that has emptied it, and if all are right that it can write to, it was right as well. If one is not,
 //!    then nothing counts that names the emptied account from the time when it was filled. The same goes for one that has
@@ -25,6 +27,7 @@
 use crate::exact::{Key, KeyMap};
 use crate::solana::Rent;
 use anyhow::Result;
+use std::iter::once;
 
 /// What an account has: its lamports, and what is in it if it is a token account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,7 +45,7 @@ pub(super) struct Change {
     pub after: Stand,
     /// The transaction can write to it.
     pub writable: bool,
-    /// It has at most paid the fee, and cannot have got anything.
+    /// It has at most paid the fee, and can neither have got nor given anything else.
     pub only_pays: bool,
     /// The transaction leaves just this in it, however much there was.
     pub is_drained: bool,
@@ -182,6 +185,14 @@ impl Judge {
             self.steps.push(Step { account, writable: true, ..Step::default() });
         }
         self.txs.push(Tx { end: self.steps.len(), fits: false });
+    }
+
+    /// The next one has failed, and the engine says nothing of it, or something wrong. It has paid its fee.
+    pub(super) fn pay(&mut self, payer: &Key, fee: u64) {
+        let now = self.numbers.get(payer).and_then(|number| self.accounts[*number as usize].now);
+        let paid = now.and_then(|now| Some((now, Stand { lamports: now.lamports.checked_sub(fee)?, ..now })));
+        let Some((before, after)) = paid else { return self.miss(once(payer)) };
+        self.hear(once((payer, Change { before, after, writable: true, only_pays: true, ..Change::default() })), true);
     }
 
     /// The window is over. `ends` gives what the accounts have at the exact slot behind it.

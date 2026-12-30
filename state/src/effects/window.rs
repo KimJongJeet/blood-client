@@ -236,13 +236,15 @@ impl<'a> Window<'a> {
         };
         let mut effects = Vec::with_capacity(told.len());
         for (tx, parsed) in txs.iter().zip(&parsed) {
+            let ending = self.results.of(tx.slot, tx.tx_index)?;
             match told.remove(&tx.signature).and_then(|effect| whole(effect, parsed, order)) {
                 Some(mut effect) => {
-                    if self.hear(tx, parsed, &mut effect)? {
+                    if self.hear(tx, parsed, &mut effect, &ending)? {
                         block.numbers.push(self.next);
                         effects.push(effect);
                     }
                 }
+                None if has_failed(&ending) => self.judge.pay(&parsed.all_keys[0], parsed.fee),
                 None => self.judge.miss(parsed.writable.iter()),
             }
             self.next += 1;
@@ -263,8 +265,8 @@ impl<'a> Window<'a> {
     }
 
     /// Hands to the judge what a transaction did. False if nobody can be told of it, because nobody knows the decimals of
-    /// one of its mints.
-    fn hear(&mut self, tx: &StoredTx, parsed: &ParsedTx, effect: &mut Effect<'_>) -> Result<bool> {
+    /// one of its mints, or because it has failed otherwise than the engine says.
+    fn hear(&mut self, tx: &StoredTx, parsed: &ParsedTx, effect: &mut Effect<'_>, ending: &Ending) -> Result<bool> {
         let keys = &parsed.all_keys;
         effect.place = tx.tx_index;
 
@@ -310,8 +312,8 @@ impl<'a> Window<'a> {
         let sum = |of: fn(&Change) -> u64| changes.iter().map(|change| u128::from(of(change))).sum::<u128>();
         let takes_its_fee = effect.fee == parsed.fee
             && sum(|change| change.before.lamports) == sum(|change| change.after.lamports) + u128::from(parsed.fee);
-        let (is_known, err) = self.results.of(tx.slot, tx.tx_index)?;
-        let ends_as_told = is_known && is_same(err.as_deref(), effect.err);
+        let (is_known, err) = ending;
+        let ends_as_told = *is_known && is_same(err.as_deref(), effect.err);
         let mut has_decimals = true;
         for purse in &mut effect.purses {
             has_decimals &= self.name_decimals(purse);
@@ -319,10 +321,21 @@ impl<'a> Window<'a> {
         self.report.told += 1;
         self.report.other_sum += usize::from(!takes_its_fee);
         self.report.no_result += usize::from(!is_known);
-        self.report.other_result += usize::from(is_known && !ends_as_told);
+        self.report.other_result += usize::from(*is_known && !ends_as_told);
         self.report.no_decimals += usize::from(!has_decimals);
+        let fits = takes_its_fee && ends_as_told;
+        if has_failed(ending) {
+            // Nothing can have gone from one of its accounts to another one.
+            let (payer, others) = changes.split_first_mut().context("a transaction without an account")?;
+            if !fits || others.iter().any(|change| change.before != change.after) {
+                self.judge.pay(&keys[0], parsed.fee);
+                return Ok(false);
+            }
+            payer.only_pays = true;
+            others.iter_mut().for_each(|change| change.writable = false);
+        }
         let named = keys.iter().zip(changes).filter(|(key, _)| **key != INSTRUCTIONS_SYSVAR);
-        self.judge.hear(named, takes_its_fee && ends_as_told);
+        self.judge.hear(named, fits);
         Ok(has_decimals)
     }
 
@@ -340,6 +353,13 @@ impl<'a> Window<'a> {
         });
         known.map(|decimals| purse.decimals = decimals).is_some()
     }
+}
+
+/// Whether two peers have told how a transaction has ended, and its error if it has failed.
+type Ending = (bool, Option<String>);
+
+fn has_failed((is_known, err): &Ending) -> bool {
+    *is_known && err.is_some()
 }
 
 /// Whether a transaction calls Jito's program for the tips, and beside it only programs that move nothing.

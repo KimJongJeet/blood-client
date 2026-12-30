@@ -175,6 +175,8 @@ enum Said<'a> {
     Tips(&'a [(Key, Stand, Stand)]),
     /// Nothing is said of a transaction that writes these.
     Missed(&'a [Key]),
+    /// It has failed, and this one has paid so much for it.
+    Paid(Key, u64),
 }
 use Said::*;
 
@@ -190,6 +192,10 @@ fn judged(begin: &[(Key, Stand)], txs: &[Said<'_>], end: &[(Key, Stand)]) -> (Ve
             Told(stands) | Unfit(stands) | Made(stands) | Tips(stands) => stands,
             Missed(keys) => {
                 judge.miss(keys.iter());
+                continue;
+            }
+            Paid(key, fee) => {
+                judge.pay(key, *fee);
                 continue;
             }
         };
@@ -423,6 +429,29 @@ fn nothing_counts_in_front_of_a_transaction_of_which_nothing_is_said() {
     // An account that was empty before is proven up to there.
     let txs = [Told(&[(A, sol(10), sol(0)), (B, sol(1), sol(11))]), Missed(&[A]), Told(&[(A, sol(3), sol(3))])];
     assert_eq!(judged(&begin, &txs, &[(A, sol(3)), (B, sol(11))]).0, [true, false, true]);
+}
+
+#[test]
+fn a_failed_transaction_costs_its_fee_and_leaves_nothing_in_doubt() {
+    let (begin, end) = ([(A, sol(10)), (B, sol(1))], [(A, sol(0)), (B, sol(8))]);
+    let costs = |fee: u64| {
+        let txs = [
+            Told(&[(A, sol(10), sol(9)), (B, sol(1), sol(2))]),
+            Paid(A, fee),
+            Told(&[(A, sol(6), sol(0)), (B, sol(2), sol(8))]),
+        ];
+        judged(&begin, &txs, &end)
+    };
+    assert_eq!(costs(3), (vec![true; 3], 0, 0));
+    // The engine goes on as if it had cost something else.
+    assert_eq!(costs(2), (vec![false; 3], 1, 0));
+
+    // Nobody could have paid so much, or nobody knows what he had. That says nothing about any other account.
+    let txs = [Told(&[(A, sol(10), sol(9))]), Told(&[(B, sol(1), sol(2))]), Paid(A, 10), Told(&[(B, sol(2), sol(3))])];
+    let end = [(A, sol(9)), (B, sol(3))];
+    assert_eq!(judged(&begin, &txs, &end).0, [false, true, false, true]);
+    assert_eq!(judged(&begin[1..], &txs[1..], &end[1..]).0, [true, false, true]);
+    assert_eq!(judged(&begin[1..], &[Paid(A, 1), txs[1]], &[(A, sol(9)), (B, sol(2))]).0, [false, true]);
 }
 
 const X1: u64 = 100;
@@ -713,14 +742,65 @@ fn a_transaction_counts_only_with_the_result_that_the_peers_tell() {
     // The engine says that it has failed.
     let (report, counting) = with(|blocks, _| blocks.get_mut(&101).unwrap()[0].said.as_mut().unwrap().err = Some(FAILED));
     assert_eq!((report.other_result, counting), (1, [vec![], vec![0, 1], vec![0]]));
-    // Or with another error, or that it has not failed at all. Then nothing counts either that came before it.
+    // Or with another error, or that it has not failed at all.
     for said in [Some("\"AccountNotFound\""), None] {
         let (report, counting) = with(|blocks, _| blocks.get_mut(&102).unwrap()[1].said.as_mut().unwrap().err = said);
-        assert_eq!((report.other_result, counting), (1, [vec![], vec![], vec![0]]));
+        assert_eq!((report.other_result, counting), (1, [vec![0], vec![0], vec![0]]));
     }
     // Nobody has told it yet.
     let (report, counting) = with(|blocks, _| blocks.get_mut(&102).unwrap()[0].ending = None);
     assert_eq!((report.no_result, report.other_result, counting), (1, 0, [vec![], vec![1], vec![0]]));
+}
+
+#[test]
+fn a_failed_transaction_has_taken_its_fee_and_nothing_else_whatever_the_engine_says() {
+    let all_but_it = [vec![0], vec![0], vec![0]];
+    let silent = |ending| {
+        let (report, counting) = with(|blocks, _| {
+            let tx = &mut blocks.get_mut(&102).unwrap()[1];
+            (tx.said, tx.ending) = (None, ending);
+        });
+        assert_eq!((report.told, report.counted), (3, counting.concat().len()));
+        counting
+    };
+    assert_eq!(silent(Some(Some(FAILED))), all_but_it);
+    // It has not failed, or nobody knows it. Then it can have changed everything that it can write to.
+    assert_eq!([Some(None), None].map(silent), [[vec![], vec![], vec![0]], [vec![], vec![], vec![0]]]);
+
+    // The engine says that it has sent something to the friend.
+    for err in [None, Some(FAILED)] {
+        let (_, counting) = with(|blocks, _| {
+            let said = blocks.get_mut(&102).unwrap()[1].said.as_mut().unwrap();
+            (said.err, said.after) = (err, vec![(0, 984_980), (1, 70)]);
+        });
+        assert_eq!(counting, all_but_it);
+    }
+}
+
+#[test]
+fn a_failed_transaction_empties_nothing() {
+    // Nothing is said of what the looker has done with an account that is not there. Then the payer fails with it.
+    let ends = |engine: u64, chain: u64| {
+        const NEW: Key = [10; 32];
+        let mut fails = effect(&[1_000_000, engine, 1], &[(0, 995_000)]);
+        fails.err = Some(FAILED);
+        let tx = |slot, payer: Key, ending, said| Tx {
+            raw: raw(signature(slot, 0), &[payer, NEW, SYSTEM_PROGRAM_ID], 1, &[]),
+            ending: Some(ending),
+            said,
+        };
+        let blocks = BTreeMap::from([
+            (101, vec![tx(101, LOOKER, None, None)]),
+            (102, vec![tx(102, PAYER, Some(FAILED), Some(fails))]),
+            (103, Vec::new()),
+            (104, Vec::new()),
+        ]);
+        let ends = [(LOOKER, 85_000), (PAYER, 995_000), (NEW, chain)];
+        let changes = ends.map(|(key, sum)| (key, row(SYSTEM_PROGRAM_ID, sum, Vec::new())));
+        went(&blocks, &frames(&blocks), &changes).1
+    };
+    assert_eq!([ends(0, 0), ends(7, 7)], [[vec![], vec![0], vec![]], [vec![], vec![0], vec![]]]);
+    assert_eq!([ends(0, 7), ends(7, 0)], <[[Vec<u32>; 3]; 2]>::default());
 }
 
 #[test]
@@ -834,7 +914,11 @@ fn a_block_that_the_engine_does_not_tell_is_no_reason_to_believe_what_was_before
         |effect| effect.calls = Some(vec![Call { outer: 0, height: 2, program: 3, accounts: &[], data: &[] }]),
     ];
     for (n, change) in wrong.into_iter().enumerate() {
-        let (report, counting) = with(|blocks, _| change(blocks.get_mut(&102).unwrap()[1].said.as_mut().unwrap()));
+        let (report, counting) = with(|blocks, _| {
+            let tx = &mut blocks.get_mut(&102).unwrap()[1];
+            tx.ending = Some(None);
+            change(tx.said.as_mut().unwrap());
+        });
         assert_eq!((report.told, counting), (3, [vec![], vec![], vec![0]]), "{n}");
     }
 }
