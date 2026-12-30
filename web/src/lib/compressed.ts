@@ -97,6 +97,8 @@ export async function prove(text: string, ask: Ask): Promise<Found> {
   const [{ computeCompressedAccountHash, poseidonHash }, token] = await Promise.all([import("./verify-package.ts"), tokenOf(account, ask)]);
   const started = performance.now();
   let at = computeCompressedAccountHash({ ...account, lamports: String(account.lamports) }, queue !== undefined);
+  // The node chooses what it answers with. A good proof of something else is no answer, and the address is a part of the hash.
+  if (base58(at) !== text && account.address !== text) throw new Error("Our node has answered with another account.");
   if (queue !== undefined && queueOffset !== undefined) {
     const ms = performance.now() - started;
     const before = Math.min(BEFORE, account.leafIndex - firstOfHalf(await piece(ask, queue, 0, 464), account.leafIndex));

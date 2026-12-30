@@ -66,6 +66,13 @@ test("a V2 account has no way to a root: it stands in the queue, behind those th
   assert.equal((await prove(waiting.hash, node({ leaf: new Uint8Array(32).fill(9) }))).holds, false);
 });
 
+test("a good proof of another account than the one that was asked for is refused", async () => {
+  const honest = node();
+  const liar = (method: string, params: unknown) => honest(method, method.startsWith("getCompressed") ? [{ hash: account.hash }] : params);
+  for (const asked of [waiting.hash, waiting.address, account.owner]) await assert.rejects(prove(asked, liar), /another account/);
+  assert.equal((await prove(account.hash, liar)).holds, true);
+});
+
 test("what the node says about an account it does not know is said as it is", async () => {
   await assert.rejects(prove("unknown", node()), /^Error: Our node does not know this compressed account\.$/);
 });

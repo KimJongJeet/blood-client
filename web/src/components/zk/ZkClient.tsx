@@ -118,8 +118,8 @@ export function ZkClient() {
     <>
       <Proof
         title="The trees"
-        heads={[["Tree"], ["Holds", "max-lg:hidden"], ["Leaves made"], ["Height", "max-lg:hidden"], ["Root"], ["Last written", "text-right max-sm:hidden"]]}
-        columns="grid-cols-[6.4rem_minmax(0,1fr)_6.2rem] sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.2fr)_7rem] lg:grid-cols-[minmax(0,1.3fr)_minmax(0,0.9fr)_minmax(0,0.8fr)_4.5rem_minmax(0,1.3fr)_7rem]"
+        heads={[["Tree"], ["Holds", "max-lg:hidden"], ["Leaves"], ["Height", "max-lg:hidden"], ["Root"], ["Last written", "text-right max-sm:hidden"]]}
+        columns="grid-cols-[6.6rem_minmax(0,1fr)_7rem] sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.2fr)_7rem] lg:grid-cols-[minmax(0,1.3fr)_minmax(0,0.9fr)_minmax(0,0.8fr)_4.5rem_minmax(0,1.3fr)_7rem]"
         rows={Math.max(listed.length, 4)}
         lines={listed.map(({ address, kind, leaves, height, root, slot }) => ({
           key: address,
@@ -142,7 +142,7 @@ export function ZkClient() {
     <Proof
       title="Newest transactions"
       heads={[["Transaction"], ["Block"], ["Ago", "text-right"]]}
-      columns="grid-cols-[minmax(0,1fr)_6.6rem_3.6rem] sm:grid-cols-[minmax(0,1fr)_7rem_6rem]"
+      columns="grid-cols-[minmax(0,1fr)_6.1rem_3.1rem] sm:grid-cols-[minmax(0,1fr)_7rem_6rem]"
       rows={ROWS}
       lines={changes.slice(0, ROWS + 1).map(({ signature, slot, blockTime }) => ({
         key: signature,
