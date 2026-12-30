@@ -4,8 +4,8 @@ import { CaretDown } from "@phosphor-icons/react";
 import { useRef, useState } from "react";
 import { CircuitView } from "./CircuitView";
 import { Fees } from "./Fees";
+import { Hall } from "./Hall";
 import { Ledger, type Tab } from "./Ledger";
-import { NextBuy } from "./NextBuy";
 import { Round } from "./Round";
 import { Stock, Waiting } from "./Stock";
 import { useBank } from "./use-bank";
@@ -17,7 +17,7 @@ const NOTES: [string, string][] = [
   ["Dollars and days", "Dollars are at today's price, also for the fees of last week. A day starts at midnight UTC."],
 ];
 
-/** The whole page under its title. */
+/** The whole page. */
 export function BloodBank() {
   const bank = useBank();
   const [tab, setTab] = useState<Tab>("buys");
@@ -32,13 +32,13 @@ export function BloodBank() {
 
   return (
     <div className="grid gap-5">
+      <Hall bank={bank} />
       <div className="relative grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[1.45fr_1fr] lg:grid-rows-[1fr_auto] xl:grid-cols-[1.72fr_1fr]">
         <Fees bank={bank} vein={vein} className="lg:row-span-2" />
         <Stock bank={bank} room={room} onLook={() => look("buys")} />
         <Waiting bank={bank} onLook={() => look("claims")} />
         <CircuitView bank={bank} vein={vein} room={room} />
       </div>
-      <NextBuy bank={bank} />
       {bank?.coin && <Ledger bank={bank} tab={tab} onTab={setTab} place={ledger} />}
       {bank && !bank.coin && (
         <section className="card p-5 sm:p-8">
