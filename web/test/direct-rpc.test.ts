@@ -559,43 +559,44 @@ test("BloodRpcApi.tsx preserves all Part IDs and documents direct Amsterdam Rust
     assert.ok(roadSrc.includes(token), `road.ts must preserve/document ${token}`);
   }
 
-  const releasePath = resolve(WEB_ROOT, "..", "scripts/release.mjs");
-  if (existsSync(releasePath)) {
-    const releaseSrc = readFileSync(releasePath, "utf8");
-    assert.ok(releaseSrc.includes('copy(join(ROOT, "edge"), "edge")'), "release.mjs must mirror edge/");
-    assert.ok(
-      releaseSrc.includes('copy(join(ROOT, "blood-edge"), "blood-edge")'),
-      "release.mjs must mirror blood-edge/",
-    );
-    assert.ok(
-      releaseSrc.includes('copy(join(ROOT, "deploy", "edge"), join("deploy", "edge"))'),
-      "release.mjs must mirror deploy/edge/ templates",
-    );
-    assert.ok(releaseSrc.includes("\\.wrangler"), "release.mjs must exclude .wrangler");
-    assert.ok(releaseSrc.includes("\\.dev\\.vars"), "release.mjs must exclude .dev.vars");
-  } else {
-    // Public repository checkout: scripts/release.mjs stays private-only because it holds
-    // rewrite rules for private hostnames/IPs. Verify the mirrored public outputs directly.
-    assert.equal(existsSync(resolve(WEB_ROOT, "..", "edge")), true, "public repo must include edge/");
+  const repoRoot = resolve(WEB_ROOT, "..");
+  for (const requiredRel of [
+    "edge/package.json",
+    "edge/wrangler.toml",
+    "edge/src/index.ts",
+    "blood-edge/Cargo.toml",
+    "deploy/edge/blood-edge.service",
+    "deploy/edge/Caddyfile.edge",
+    "deploy/ci/ci.yml",
+    "packages/verify/package.json",
+    "state/Cargo.toml",
+  ]) {
     assert.equal(
-      existsSync(resolve(WEB_ROOT, "..", "blood-edge")),
+      existsSync(resolve(repoRoot, requiredRel)),
       true,
-      "public repo must include blood-edge/",
+      `repository must include ${requiredRel}`,
     );
-    assert.equal(
-      existsSync(resolve(WEB_ROOT, "..", "deploy/edge")),
-      true,
-      "public repo must include deploy/edge/",
-    );
-    assert.equal(
-      existsSync(resolve(WEB_ROOT, "..", "edge/.wrangler")),
-      false,
-      "public repo must exclude edge/.wrangler",
-    );
-    assert.equal(
-      existsSync(resolve(WEB_ROOT, "..", "edge/.dev.vars")),
-      false,
-      "public repo must exclude edge/.dev.vars",
+  }
+  assert.equal(
+    existsSync(resolve(repoRoot, "edge/.dev.vars")),
+    false,
+    "repository must exclude edge/.dev.vars",
+  );
+
+  const wranglerSrc = readFileSync(resolve(repoRoot, "edge/wrangler.toml"), "utf8");
+  assert.doesNotMatch(wranglerSrc, /\bfly\.dev\b|\bflycast\b|\.[a-z0-9-]+\.internal\b/i);
+  assert.deepEqual(findLeakedIpv4(wranglerSrc), [], "edge/wrangler.toml must not leak IPv4 addresses");
+
+  const ciSrc = readFileSync(resolve(repoRoot, "deploy/ci/ci.yml"), "utf8");
+  assert.equal(
+    ciSrc.includes("scripts/release.mjs"),
+    false,
+    "deploy/ci/ci.yml must not reference private-only scripts/release.mjs",
+  );
+  for (const auditedDir of ['"edge"', '"packages/verify"', '"web"', '"state"']) {
+    assert.ok(
+      ciSrc.includes(auditedDir),
+      `deploy/ci/ci.yml hygiene check must audit ${auditedDir} directly`,
     );
   }
 });

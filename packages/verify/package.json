@@ -3,21 +3,36 @@
   "version": "0.1.0",
   "description": "Zero-dependency browser and Node.js WebCrypto verifier for Blood Client Solana L1 block_id Merkle proofs, leader Ed25519 FEC seals, and non-repudiable Tier-2 attestation receipts.",
   "type": "module",
-  "main": "./index.ts",
-  "types": "./index.ts",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./index.ts",
-      "import": "./index.ts",
-      "default": "./index.ts"
-    }
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
+    "dist",
     "index.ts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "test": "node --test verify.test.ts"
+    "build": "tsc index.ts --target ES2022 --module NodeNext --moduleResolution NodeNext --declaration --declarationMap --sourceMap --strict --lib ES2022,DOM --outDir dist",
+    "test": "node --test verify.test.ts",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/blood-client/blood-client.git",
+    "directory": "packages/verify"
+  },
+  "homepage": "https://bloodclient.app/verify-rpc",
+  "bugs": {
+    "url": "https://github.com/blood-client/blood-client/issues"
   },
   "keywords": [
     "solana",
@@ -30,8 +45,14 @@
     "zero-dependency"
   ],
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
-  "dependencies": {}
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
 }

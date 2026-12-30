@@ -1,8 +1,10 @@
 # Blood Client Continuous Integration
 #
 # Runs automated checks for the Rust NVMe state engine (`state/`), Rust Push-Edge
-# and write-relay (`blood-edge/`), Cloudflare edge worker (`edge/`), Next.js web
-# frontend and docs consistency checker (`web/`), and Docker / CLI smoke checks.
+# and write-relay (`blood-edge/`), Rust sandboxed Studio compiler (`studio/`),
+# Cloudflare edge worker (`edge/`), `@bloodclient/verify` SDK (`packages/verify/`),
+# Next.js web frontend and docs consistency checker (`web/`), public-repo hygiene,
+# and Docker / CLI smoke checks.
 #
 # Note on Blood 0.0.23 packages (`node/`, `svm/`, `amm/`):
 # Blood 0.0.23 is pre-alpha and is not distributed via Ubuntu apt repositories.
@@ -89,6 +91,27 @@ jobs:
       - name: Check blood-edge release profile
         run: cargo check --release --manifest-path blood-edge/Cargo.toml
 
+  rust-studio:
+    name: Rust Sandboxed Studio Compiler (studio/)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio
+
+      - name: Test blood-studio
+        run: cargo test --manifest-path studio/Cargo.toml
+
+      - name: Check blood-studio release profile
+        run: cargo check --release --manifest-path studio/Cargo.toml
+
   edge-worker:
     name: Edge Worker Tests (edge/)
     runs-on: ubuntu-latest
@@ -103,6 +126,24 @@ jobs:
 
       - name: Run edge worker test suite
         run: npm --prefix edge test
+
+  verify-sdk:
+    name: Proof Verifier SDK (@bloodclient/verify)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run @bloodclient/verify test suite
+        run: node --test packages/verify/verify.test.ts
+
+      - name: Dry-run npm tarball contents
+        run: npm pack ./packages/verify --dry-run
 
   web-checks:
     name: Web Typecheck, Docs Sync & Tests (web/)
@@ -147,12 +188,72 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Validate CLI script syntax
+      - name: Validate CLI syntax & public-repo hygiene
         run: |
           bash -n scripts/bloodclient-cli.sh
-          if [ -f scripts/release.mjs ]; then
-            node --check scripts/release.mjs
-          fi
+          node --input-type=module <<'EOF'
+          import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+          import { join } from "node:path";
+
+          const TARGETS = ["edge", "packages/verify", "web", "state"];
+          const SKIP_DIRS = new Set(["node_modules", "target", ".next", ".git"]);
+          const SKIP_BIN = /\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|so|bin|tgz|lock)$/i;
+          const FORBIDDEN_NAMES = [
+            /^\.wrangler$/,
+            /^\.dev\.vars(\..+)?$/,
+            /^\.env(\.(?!example$).+)?$/,
+            /-keypair\.json$/,
+            /^(AGENTS|CLAUDE)\.md$/,
+          ];
+          const LEAK_RULES = [
+            ["workstation path", /\/mnt\/c\/Users\/|[A-Za-z]:[\\/]Users[\\/](?!runner\b)|\/home\/[a-z0-9_-]+\/build\//i],
+            ["private Fly hostname", /\bplasmaclient-(?:heart|node)\.fly\.dev\b/i],
+            ["private key block", /-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----/],
+            ["live API token", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
+          ];
+
+          const errors = [];
+          let scanned = 0;
+
+          function walk(rel) {
+            if (!existsSync(rel)) {
+              errors.push(`missing required directory: ${rel}`);
+              return;
+            }
+            for (const name of readdirSync(rel)) {
+              if (SKIP_DIRS.has(name)) continue;
+              const next = join(rel, name);
+              let forbidden = false;
+              for (const re of FORBIDDEN_NAMES) {
+                if (re.test(name)) {
+                  errors.push(`forbidden artifact in public repo: ${next}`);
+                  forbidden = true;
+                }
+              }
+              const st = statSync(next);
+              if (st.isDirectory()) {
+                if (!forbidden) walk(next);
+                continue;
+              }
+              if (forbidden || SKIP_BIN.test(name)) continue;
+              const text = readFileSync(next, "utf8");
+              scanned += 1;
+              for (const [label, re] of LEAK_RULES) {
+                if (re.test(text)) {
+                  errors.push(`leaked ${label}: ${next}`);
+                }
+              }
+            }
+          }
+
+          for (const dir of TARGETS) walk(dir);
+          if (scanned === 0) errors.push("hygiene audit scanned 0 files");
+          if (errors.length > 0) {
+            console.error(errors.join("\n"));
+            process.exit(1);
+          }
+          console.log(`public-repo hygiene OK (${scanned} files scanned across ${TARGETS.join(", ")})`);
+          EOF
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
