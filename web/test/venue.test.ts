@@ -148,6 +148,27 @@ test("one program that does not answer does not hide the pools of the others", a
   }
 });
 
+test("pools that were found once stay while nobody can look for them, and go when they are gone", async () => {
+  const deaf: Find = async () => Promise.reject(new Error("no answer"));
+  const { now } = Date;
+  try {
+    for (const pair of withPools) {
+      Date.now = now;
+      const { chain: { find, get }, coin, other } = renamed(pair);
+      const read = async (by: Find) => (await readVenues(coin, other, by, get)).map(({ address }) => address);
+      const all = await read(find);
+      assert.ok(all.length);
+      // The list is old by then.
+      Date.now = () => now() + 11 * 60_000;
+      assert.deepEqual(await read(deaf), all);
+      Date.now = () => now() + 22 * 60_000;
+      assert.deepEqual(await read(async () => []), []);
+    }
+  } finally {
+    Date.now = now;
+  }
+});
+
 test("pools that somebody has seen are found without asking the programs", async () => {
   for (const pair of withPools) {
     const { chain: { find, get }, coin, other, pools } = renamed(pair);

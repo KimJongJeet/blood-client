@@ -313,12 +313,14 @@ async function spotsSeen(coin: PublicKey, seen: Seen, get: Get): Promise<Spot[]>
 
 /**
  * Everything that is found, each pool once, and whether everybody has answered. One program that cannot be asked does not
- * hide the pools of the others, but if there is nothing at all, it is not known that there is nothing.
+ * hide the pools of the others, nor those that were found `before`, but if there is nothing at all, it is not known that there
+ * is nothing.
  */
-async function gather(asked: Promise<Spot[]>[]): Promise<{ spots: Spot[]; whole: boolean }> {
+async function gather(asked: Promise<Spot[]>[], before: Spot[] = []): Promise<{ spots: Spot[]; whole: boolean }> {
   const answers = await Promise.allSettled(asked);
-  const spots = new Map(answers.flatMap((one) => (one.status === "fulfilled" ? one.value.map((spot) => [spot.address.toBase58(), spot] as const) : [])));
   const failed = answers.find((one) => one.status === "rejected");
+  const found = answers.flatMap((one) => (one.status === "fulfilled" ? one.value : []));
+  const spots = new Map([...found, ...(failed ? before : [])].map((spot) => [spot.address.toBase58(), spot] as const));
   if (!spots.size && failed) throw failed.reason;
   return { spots: [...spots.values()], whole: !failed };
 }
@@ -342,7 +344,8 @@ async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get, s
     return [[[a, one], [b, other]], [[a, other], [b, one]]];
   };
   const ofBoth = ({ mints }: Spot) => [one, other].every((mint) => mints.some((its) => its.equals(mint)));
-  const all = await gather([...KINDS.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find))), spotsSeen(one, seen, get).then((some) => some.filter(ofBoth))]);
+  const asked = [...KINDS.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find))), spotsSeen(one, seen, get).then((some) => some.filter(ofBoth))];
+  const all = await gather(asked, old?.spots);
   const deep = (await byDepth(all.spots, other, get)).map(({ spot }) => spot);
   const spots = KINDS.flatMap((kind) => deep.filter((spot) => spot.kind === kind).slice(0, CLOSE));
   known.delete(name);
