@@ -14,6 +14,7 @@ import { inTable } from "../src/lib/pad/table.ts";
 import { HOUSE } from "../src/lib/pad/terms.ts";
 import { FEES, PUMP, PUMP_SWAP } from "../src/lib/pump-trade.ts";
 import { buyThrough, wayTo } from "../src/lib/pump-way.ts";
+import { type Phantom, withPhantom } from "./phantom.ts";
 import { type Page, site } from "./site.ts";
 
 // A launch from the form to the chain: how it is put together for a wallet, what the wallet is asked, and what is said of the end.
@@ -180,11 +181,7 @@ const NODE_PAGES = { "/state/accounts": state, "/market/rpc/accounts": engine, "
 
 type Run = { err: unknown; logs: string[]; unitsConsumed: number };
 /** What the made-up world does. Each launch gets its own. */
-interface World {
-  /** The versions that the wallet says it signs. */
-  versions: (number | "legacy")[];
-  /** What the wallet does with a transaction instead of only signing it. */
-  signs?: (transaction: VersionedTransaction) => VersionedTransaction;
+interface World extends Omit<Phantom, "user"> {
   /** How the trial ends, once for each transaction. */
   trial?: (count: number) => Run[] | null;
   /** How the transactions end on the chain, in their order. One that is "gone" was never seen, and its time is up. */
@@ -196,40 +193,10 @@ const fine = (count: number): Run[] => Array.from({ length: count }, () => ({ er
 let copies = 0;
 
 /** Runs a whole launch of the site as it is, in a browser, with a wallet and a node that are made up. */
-async function launched({ versions, signs = (one) => (one.sign([user]), one), trial = fine, ends = [], form }: World) {
+async function launched({ versions, signs, trial = fine, ends = [], form }: World) {
   const home = site(NODE_PAGES);
   const nodeFetch = globalThis.fetch;
-  const [sent, asked, posted]: [VersionedTransaction[], number[], { path: string; body: unknown }[]] = [[], [], []];
-  const account = { address: user.publicKey.toBase58(), chains: ["solana:mainnet"] };
-  const signer = {
-    name: "Phantom",
-    chains: ["solana:mainnet"],
-    accounts: [account],
-    features: {
-      "standard:connect": { connect: async () => ({ accounts: [account] }) },
-      "solana:signTransaction": {
-        supportedTransactionVersions: versions,
-        signTransaction: async (...inputs: { transaction: Uint8Array }[]) => (asked.push(inputs.length), inputs.map(({ transaction }) => ({ signedTransaction: close(signs(open(transaction))) }))),
-      },
-    },
-  };
-  const provider = {
-    publicKey: user.publicKey,
-    connect: async () => ({ publicKey: user.publicKey }),
-    disconnect: async () => undefined,
-    signTransaction: async (one: VersionedTransaction) => (asked.push(1), signs(one)),
-    signAllTransactions: async (all: VersionedTransaction[]) => (asked.push(all.length), all.map(signs)),
-  };
-  const page = {
-    location: { hostname: "bloodclient.app", href: "https://bloodclient.app/launchpad", origin: "https://bloodclient.app" },
-    phantom: { solana: provider },
-    addEventListener: () => undefined,
-    dispatchEvent: (event: CustomEvent) => (event.type === "wallet-standard:app-ready" && event.detail.register(signer), true),
-  };
-  const before = { window: Object.getOwnPropertyDescriptor(globalThis, "window"), WebSocket: globalThis.WebSocket };
-  Object.defineProperty(globalThis, "window", { value: page, configurable: true });
-  Reflect.deleteProperty(globalThis, "WebSocket");
-
+  const [sent, posted]: [VersionedTransaction[], { path: string; body: unknown }[]] = [[], []];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const path = url.replace("https://node.bloodclient.app", "");
@@ -264,11 +231,11 @@ async function launched({ versions, signs = (one) => (one.sign([user]), one), tr
   const steps: string[] = [];
   const copy = `launch-${++copies}`;
   const load = <T,>(path: string) => import(`${new URL(`../src/${path}`, import.meta.url).href}?copy=${copy}`) as Promise<T>;
-  try {
+  return withPhantom({ user, versions, signs }, async (asked) => {
     const { chooseWallet, findWallets, wallet } = await load<typeof import("../src/lib/wallet.ts")>("lib/wallet.ts");
     findWallets();
     await chooseWallet("phantom");
-    assert.equal(wallet.get().address, account.address);
+    assert.equal(wallet.get().address, user.publicKey.toBase58());
     const { launch, Unsure } = await load<typeof import("../src/lib/pad/launch.ts")>("lib/pad/launch.ts");
     const picture = new File([new Uint8Array([1, 2, 3])], "coin.png", { type: "image/png" });
     const wish: LaunchForm = { name: TEXT.name, symbol: TEXT.symbol, description: "A coin.", website: "", x: "https://x.com/coin", telegram: "", picture, sol: 0.5, pair: SOL, fees: "creator", burn: null, ...form };
@@ -277,11 +244,7 @@ async function launched({ versions, signs = (one) => (one.sign([user]), one), tr
       (error: Error) => ({ out: null, error, unsure: error instanceof Unsure }),
     );
     return { ...end, steps, sent, asked, posted };
-  } finally {
-    if (before.window) Object.defineProperty(globalThis, "window", before.window);
-    else Reflect.deleteProperty(globalThis, "window");
-    globalThis.WebSocket = before.WebSocket;
-  }
+  });
 }
 
 /** The new coin's address, out of the transaction that makes it. */

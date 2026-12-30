@@ -10,8 +10,7 @@ import type { Market } from "@/lib/market";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
 import type { WalletPosition } from "@/lib/position";
-import { feeOf } from "@/lib/pump";
-import { afterMiss, type Asked, feeWords, pumpCoin, quote, venuesOf } from "@/lib/quote";
+import { afterMiss, type Asked, feeWords, payFor, pumpCoin, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import {
@@ -20,7 +19,7 @@ import {
   subscribeTradeWallet,
 } from "@/lib/trade-wallet";
 import { useMevShield } from "@/lib/use-mev-shield";
-import { connectWallet, openWalletDialog, setWalletMode, useWalletOptions, wallet } from "@/lib/wallet";
+import { connectWallet, openWalletDialog, setWalletMode, signsLarge, useWalletOptions, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
 import { SolMark, UsdcMark, VenueMark } from "../icons/BrandIcons";
 import { Act, busy } from "../trade/Act";
@@ -184,13 +183,16 @@ function unitsForPercent(balance: bigint, pct: number): bigint {
   return (balance * BigInt(Math.round(pct * 100))) / 10_000n;
 }
 
+/** Where a step of a swap happens, without the token that it leads to: that one may be called anything. */
+const placeOf = (step: string) => step.split(" to ")[0];
+
 /** Resolves the native quote asset for a coin: SOL by default, USDC for SOL itself, or non-SOL quote if paired elsewhere. With it
  *  comes what a swap on pump.fun costs, if the coin is one of theirs. */
 async function payerOf(mint: string): Promise<{ payer: Token; fee: number | null }> {
   if (mint === SOL_MINT) return { payer: USDC_TOKEN, fee: null };
   const coin = await pumpCoin(mint).then((one) => (one?.at === "away" ? null : one), () => null);
-  const other = coin ? coin.quote.mint : (await venuesOf(mint, SOL_MINT).catch(() => null))?.against;
-  return { payer: (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN, fee: coin && feeOf(coin) };
+  const { mint: other, fee } = coin ? await payFor(coin) : { mint: (await venuesOf(mint, SOL_MINT).catch(() => null))?.against, fee: null };
+  return { payer: (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN, fee };
 }
 
 /** Blood-native coin-page execution module: Buy/Sell modes, one-click presets, live routing, and embedded position strip. */
@@ -445,7 +447,7 @@ export function TradeBox({
     immediateQuote.current = false;
     let timer = setTimeout(async () => {
       try {
-        const best = await quote(known.current, from, to, units, slippage, stop.signal);
+        const best = await quote(known.current, from, to, units, slippage, stop.signal, signsLarge());
         if (!stop.signal.aborted) setAsked({ key, quote: best, why: null, at: Date.now() });
       } catch (error) {
         if (stop.signal.aborted) return;
@@ -632,7 +634,7 @@ export function TradeBox({
       setFetchingNow(true);
       try {
         const stop = new AbortController();
-        ready = await quote(known.current, from, to, units, slippage, stop.signal);
+        ready = await quote(known.current, from, to, units, slippage, stop.signal, signsLarge());
         setAsked({ key, quote: ready, why: null, at: Date.now() });
       } catch (error) {
         setFetchingNow(false);
@@ -1003,7 +1005,7 @@ export function TradeBox({
                   : "border-transparent text-white/70 hover:border-white/20 hover:text-white"
               }`}
             >
-              {best?.way[0] && <VenueMark venue={best.way[0]} size={12} className="shrink-0" />}
+              {best?.way[0] && <VenueMark venue={placeOf(best.way[0])} size={12} className="shrink-0" />}
               Route
               <CaretDown size={11} weight="bold" className={`transition-transform duration-200 ${routeOpen ? "rotate-180" : ""}`} />
             </button>
@@ -1283,7 +1285,7 @@ export function TradeBox({
                       {best.way.map((hop, idx) => (
                         <span key={`${idx}-${hop}`} className="inline-flex items-center gap-1">
                           {idx > 0 && <span className="text-white/35">-&gt;</span>}
-                          <VenueMark venue={hop} size={12} className="shrink-0" />
+                          <VenueMark venue={placeOf(hop)} size={12} className="shrink-0" />
                           <span>{hop}</span>
                         </span>
                       ))}

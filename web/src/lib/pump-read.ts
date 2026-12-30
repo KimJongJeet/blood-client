@@ -71,15 +71,20 @@ export async function readCoin(mint: PublicKey, get: Get): Promise<PumpCoin | nu
 /** So many coins may stand on each other, the one that is asked for among them. Pump.fun itself stops earlier. */
 const RUNGS = 6;
 
-/** One coin of pump.fun, and if it is paired with another one, all those below it as well. */
-export async function readLadder(mint: PublicKey, get: Get): Promise<PumpCoin | null> {
-  const coin = await readCoin(mint, get);
+/** The same coin with all those below it, if it is paired with another coin of pump.fun. */
+export async function onRungs(coin: PumpCoin, get: Get): Promise<PumpCoin> {
   const under: PumpCoin[] = [];
-  for (let last = coin; last && under.length < RUNGS - 1 && last.quote.mint !== USDC && !SOLS.includes(last.quote.mint); ) {
+  for (let last: PumpCoin | null = coin; last && under.length < RUNGS - 1 && last.quote.mint !== USDC && !SOLS.includes(last.quote.mint); ) {
     last = await readCoin(new PublicKey(last.quote.mint), get);
     if (last) under.push(last);
   }
-  return coin && under.length ? { ...coin, under } : coin;
+  return under.length ? { ...coin, under } : coin;
+}
+
+/** One coin of pump.fun, and if it is paired with another one, all those below it as well. */
+export async function readLadder(mint: PublicKey, get: Get): Promise<PumpCoin | null> {
+  const coin = await readCoin(mint, get);
+  return coin && onRungs(coin, get);
 }
 
 /** What a coin trades against, and which programs its tokens belong to. Null if it is none of pump.fun. */

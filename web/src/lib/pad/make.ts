@@ -3,7 +3,7 @@ import { accountOf, TOKEN_2022 } from "../amm.ts";
 import { ask, Said, sleep, Unsaid } from "../ask.ts";
 import { base58 } from "../base58.ts";
 import { callRpcOverWs } from "../blood-socket.ts";
-import { buildSwapOrders, deliver, resolveFastBlockhash, unsigned } from "../carry.ts";
+import { buildSwapOrders, deliver, OtherWallet, resolveFastBlockhash, unsigned } from "../carry.ts";
 import { type Journey, Untold } from "../journey.ts";
 import type { LaunchForm } from "../launchpad-form.ts";
 import { resolveLivePriorityFeeMicroLamports } from "../priority-fee.ts";
@@ -14,7 +14,7 @@ import { SOL_MINT, type Token, USDC_MINT } from "../token.ts";
 import { signWritten, walletName } from "../wallet.ts";
 import { why } from "../why.ts";
 import { type FirstBuy, type Launch, type Paper, put, ROOM, UNITS, writeDown } from "./build.ts";
-import { OtherWallet, Unsure } from "./launch.ts";
+import { Unsure } from "./launch.ts";
 import { close, open } from "./message.ts";
 import { askPair } from "./pairs.ts";
 
@@ -32,7 +32,7 @@ const [PRICE_MS, TRIAL_MS] = [10_000, 15_000];
 
 /** What a first buy of so much SOL can be, the best first. It goes straight up to the coin if its way ends in SOL. If it does not,
  *  or if that is too long for a wallet, SOL first buys the token that does stand at the end, or the pair itself. */
-async function* plansFor(coin: PumpCoin, spend: bigint, user: string): AsyncGenerator<FirstBuy> {
+async function* plansFor(coin: PumpCoin, spend: bigint, user: string, long: boolean): AsyncGenerator<FirstBuy> {
   const direct = wayTo(coin, SOL_MINT);
   const straight = direct && buyThrough(direct, spend);
   if (straight) yield { way: direct, amount: spend, out: straight.out, slips: ANY, swaps: [] };
@@ -43,9 +43,9 @@ async function* plansFor(coin: PumpCoin, spend: bigint, user: string): AsyncGene
     if (!way) continue;
     try {
       const token = money === USDC_MINT ? BRIDGE_USDC : (await ask<{ token: Token }>(`/api/tokens/${money}`)).token;
-      const swap = await quote([], BRIDGE_SOL, token, spend, SWAP_SLIP, AbortSignal.timeout(PRICE_MS));
+      const swap = await quote([], BRIDGE_SOL, token, spend, SWAP_SLIP, AbortSignal.timeout(PRICE_MS), long);
       const fill = buyThrough(way, swap.least);
-      if (fill) yield { way, amount: swap.least, out: fill.out, slips: ANY, swaps: (await buildSwapOrders(user, swap)).map(({ instructions }) => instructions) };
+      if (fill) yield { way, amount: swap.least, out: fill.out, slips: ANY, swaps: (await buildSwapOrders(user, swap, { long })).map(({ instructions }) => instructions) };
     } catch (error) {
       // Nobody sells this one for SOL, or nobody can say so right now.
       if (!(error instanceof Said)) throw error;
@@ -124,7 +124,7 @@ export async function prepare({ form, mint, uri, rest, memo, paper }: Wish): Pro
     let [first, draft]: [FirstBuy | null, Launch | null] = [null, null];
     if (spend > 0n) {
       try {
-        for await (first of plansFor({ ...born.coin, mint: mint.toBase58() }, spend, user.toBase58())) if ((draft = await put(paper, coin, first, memo))) break;
+        for await (first of plansFor({ ...born.coin, mint: mint.toBase58() }, spend, user.toBase58(), paper.large)) if ((draft = await put(paper, coin, first, memo))) break;
       } catch (error) {
         // One that is there and does not fit stays the reason, whatever became of the others.
         if (!first) throw error;

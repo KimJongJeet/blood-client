@@ -2,7 +2,7 @@ import { type AddressLookupTableAccount, ComputeBudgetProgram, PublicKey, System
 import { ASSOCIATED, makeAccount, type MintOf, TOKEN, TOKEN_2022, WSOL } from "../amm.ts";
 import type { PumpCoin } from "../pump.ts";
 import { emptiedBy } from "../pump-way.ts";
-import { hopsOf, multiHop, pumpCore, read, wayCore, wrapsSol, write as writes } from "../pump-trade.ts";
+import { hopsIn, hopsOf, multiHop, pumpCore, read, wayCore, wrapsSol, write as writes } from "../pump-trade.ts";
 import { messageV0, messageV1, transactionV1, V0_BYTES, V1_BYTES } from "./message.ts";
 import type { Born } from "./pair-read.ts";
 import { create, openSplit, type Pair, setSplit, type Share, splitOf, sweep, vaultOf } from "./pump.ts";
@@ -102,12 +102,11 @@ async function buyPiece(user: PublicKey, mint: PublicKey, { way, amount, out }: 
 }
 
 const OWN = [SystemProgram.programId, TOKEN, TOKEN_2022, MEMO, ComputeBudgetProgram.programId];
-/** Somebody else's steps: a new token account takes five instructions, and no exchange takes more than ten. */
-const swapPiece = (steps: TransactionInstruction[]): Piece => ({
-  steps,
-  calls: steps.reduce((sum, { programId }) => sum + (programId.equals(ASSOCIATED) ? 5 : OWN.some((own) => own.equals(programId)) ? 1 : 10), 0),
-  mine: 1,
-});
+/** One of somebody else's steps: a new token account takes five instructions, a swap through several coins two for each and two
+ *  more for each that it sells out, and no other exchange takes more than ten. */
+const callsOf = (step: TransactionInstruction): number =>
+  step.programId.equals(ASSOCIATED) ? 5 : OWN.some((own) => own.equals(step.programId)) ? 1 : hopsIn(step) ? 5 + 4 * hopsIn(step) : 10;
+const swapPiece = (steps: TransactionInstruction[]): Piece => ({ steps, calls: steps.reduce((sum, step) => sum + callsOf(step), 0), mine: 1 });
 
 /** Says beside the coin what becomes of its fees, for everybody to read. */
 const memoPiece = (words: string): Piece => ({ steps: [new TransactionInstruction({ programId: MEMO, keys: [], data: Buffer.from(words) })], calls: 1, mine: 0 });

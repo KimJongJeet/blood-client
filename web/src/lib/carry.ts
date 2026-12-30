@@ -9,7 +9,7 @@ import { pickJitoTipAccount } from "./mev-shield.ts";
 import { clampPriorityFee, DEFAULT_PRIORITY_FEE_UL } from "./priority-fee-read.ts";
 import type { Quote } from "./quote.ts";
 import { buildWsSubscribe, DEFAULT_WS_URL, LOCAL_WS_URL, parseWsNotification } from "./stream-read.ts";
-import { SOL_MINT, type Token } from "./token.ts";
+import { SOL_MINT, type Token, USDC_MINT } from "./token.ts";
 import { CLOSED } from "./why.ts";
 
 // Everything a visitor signs: built here, signed in the wallet, and followed on its way to the chain until it is done.
@@ -45,6 +45,16 @@ export interface SwapOptions {
   jitoTipLamports?: number;
   /** Run 0-RPC local sBPF dry-run before broadcasting so doomed swaps do not burn gas or Jito tips. */
   dryRun?: boolean;
+  /** Whether the wallet signs transactions of version 1, which may be three times as long. */
+  long?: boolean;
+}
+
+/** The active wallet does not sign transactions as long as this one, and there is no way in shorter ones. The site's own wallet
+ *  does: `openWalletDialog("instant")` leads there. */
+export class OtherWallet extends Said {
+  constructor(name: string) {
+    super(`${name} cannot sign this one yet. Use the Blood Instant Wallet.`);
+  }
 }
 
 /** Room for the checks that a wallet puts in front of a transaction, what nearly every swap may use together with that, and
@@ -70,6 +80,8 @@ const DIRECT_BLOCKHASH_TIMEOUT_MS = 3_500;
 const BLOCKHASH_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** Conservative compute estimates for non-venue legs when sizing combined 2-hop transactions. */
 const [POOL_WORK, PUMP_WORK, CURVE_WORK] = [100_000, 180_000, 120_000];
+/** The same for a swap through several coins of pump.fun: each of them, and once for all. */
+const [RUNG_WORK, WAY_WORK] = [60_000, 60_000];
 
 const chain = () => ask<{ blockhash: string; rent: { pool: number; mint: number } | null; open: boolean }>("/api/blockhash?pools", { cache: "no-store" });
 
@@ -173,9 +185,12 @@ export interface Order {
   elsewhere?: true;
   /** What it needs at the most, if that may be more than usual. */
   work?: number;
+  /** Set if the usual kind of transaction has no room for it. */
+  long?: true;
 }
 
-/** Measures the serialized legacy wire size of a transaction carrying `order` (including compute budget instructions and signatures). */
+/** Measures the serialized legacy wire size of a transaction carrying `order` (including compute budget instructions and signatures).
+ *  Without end if it is so long that the library cannot write it down at all. */
 export function measureOrder(
   web3: typeof import("@solana/web3.js"),
   user: PublicKey,
@@ -189,7 +204,12 @@ export function measureOrder(
     ...order.instructions,
   );
   const message = made.compileMessage();
-  return 1 + message.header.numRequiredSignatures * 64 + message.serialize().length;
+  try {
+    return 1 + message.header.numRequiredSignatures * 64 + message.serialize().length;
+  } catch (error) {
+    if (error instanceof RangeError) return Infinity;
+    throw error;
+  }
 }
 
 function hasJitoTipInstruction(order: Order): boolean {
@@ -229,7 +249,7 @@ export function attachJitoTip(
   });
 
   const withTip: Order = { ...order, instructions: [...order.instructions, tipIx] };
-  if (measureOrder(web3, user, withTip, priorityFeeMicroLamports) <= MAX_TX_BYTES) {
+  if (order.long || measureOrder(web3, user, withTip, priorityFeeMicroLamports) <= MAX_TX_BYTES) {
     return withTip;
   }
 
@@ -404,8 +424,20 @@ async function through(
   if (!open) throw new Said(CLOSED);
   const feePayer = new web3.PublicKey(user);
   const finalOrder = tipLamports > 0 ? attachJitoTip(web3, feePayer, order, tipLamports, microLamports) : order;
+  const units = Math.min(Math.max(UNITS, ROOM + (finalOrder.work ?? 0)), MOST_UNITS);
+  if (finalOrder.long) {
+    const [{ writeDown }, { open: read, V0_BYTES, V1_BYTES }, { readTables }] = await Promise.all([import("./pad/build.ts"), import("./pad/message.ts"), import("./pad/table.ts")]);
+    const large = walletMod.signsLarge();
+    const written = writeDown({ user: feePayer, large, adds: false, tables: large ? [] : await readTables(), price: microLamports }, finalOrder.instructions, units, blockhash);
+    if (!written || written.length > (large ? V1_BYTES : V0_BYTES)) throw new OtherWallet(walletMod.walletName());
+    tell({ at: "signing", step, steps });
+    const [bytes] = await walletMod.signWritten([written]).catch((error: unknown) => {
+      throw unsigned(error);
+    });
+    return deliver(bytes, base58(read(bytes).signatures[0]), (journey) => tell({ at: "sending", step, steps, journey }), options);
+  }
   const made = new web3.Transaction({ feePayer, recentBlockhash: blockhash } as never).add(
-    web3.ComputeBudgetProgram.setComputeUnitLimit({ units: Math.min(Math.max(UNITS, ROOM + (finalOrder.work ?? 0)), MOST_UNITS) }),
+    web3.ComputeBudgetProgram.setComputeUnitLimit({ units }),
     web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
     ...finalOrder.instructions,
   );
@@ -481,17 +513,20 @@ async function tools() {
   return { web3, amm, mintOf, key: (text: string) => new web3.PublicKey(text) };
 }
 
+/** Whether a leg ends or starts on a pump.fun curve, which deals in native SOL. */
+const onCurve = ({ pump, through }: Quote): boolean => (pump?.coin ?? through?.way.at(-1))?.pool === null;
+
 /** Whether a single-leg swap expects its input SOL wrapped as WSOL rather than native SOL on a pump.fun curve. */
-function takesWsol(leg: Quote): boolean {
-  if (leg.from.mint !== SOL_MINT) return false;
-  return !(leg.pump && leg.pump.coin.pool === null);
-}
+const takesWsol = (leg: Quote): boolean => leg.from.mint === SOL_MINT && !onCurve(leg);
 
 /** Whether a single-leg swap pays out SOL wrapped as WSOL rather than native SOL on a pump.fun curve. */
-function givesWsol(leg: Quote): boolean {
-  if (leg.to.mint !== SOL_MINT) return false;
-  return !(leg.pump && leg.pump.coin.pool === null);
-}
+const givesWsol = (leg: Quote): boolean => leg.to.mint === SOL_MINT && !onCurve(leg);
+
+/** Whether a leg wants to see an account for SOL, although it takes the SOL out of the wallet itself or puts it there. */
+const wantsPurse = (leg: Quote): boolean => Boolean(leg.through) && onCurve(leg) && [leg.from.mint, leg.to.mint].includes(SOL_MINT);
+
+/** What a swap through several coins needs. */
+const workOver = ({ length }: { length: number }) => WAY_WORK + RUNG_WORK * length;
 
 /** Core instructions (output ATA creation + swap, without WSOL wrap/unwrap) and compute work estimate for a single leg. */
 async function buildLegCore(t: Tools, me: PublicKey, leg: Quote): Promise<{ instructions: TransactionInstruction[]; work: number }> {
@@ -501,6 +536,12 @@ async function buildLegCore(t: Tools, me: PublicKey, leg: Quote): Promise<{ inst
       instructions: pumpCore(me, { ...leg.pump, amount: leg.amount, out: leg.out, least: leg.least }),
       work: PUMP_WORK,
     };
+  }
+  if (leg.through) {
+    const { wayCore } = await import("./pump-trade.ts");
+    const { way, buys } = leg.through;
+    const purse = wantsPurse(leg) ? [t.amm.makeAccount(me, me, t.amm.SOL)] : [];
+    return { instructions: [...purse, ...wayCore(me, way, { buys, amount: leg.amount, least: leg.least })], work: workOver(way) };
   }
   if (leg.launchCurve) {
     const { launchCurveCore } = await import("./launch-curves-trade.ts");
@@ -539,6 +580,11 @@ async function buildSingleOrder(t: Tools, me: PublicKey, leg: Quote): Promise<Or
     const { pumpSwap } = await import("./pump-trade.ts");
     return { instructions: pumpSwap(me, { ...leg.pump, amount: leg.amount, out: leg.out, least: leg.least }), elsewhere: true };
   }
+  if (leg.through) {
+    const { waySwap } = await import("./pump-trade.ts");
+    const { way, buys } = leg.through;
+    return { instructions: waySwap(me, way, { buys, amount: leg.amount, least: leg.least }), elsewhere: true, work: workOver(way) };
+  }
   if (leg.launchCurve) {
     const { launchCurveSwap } = await import("./launch-curves-trade.ts");
     const { curve, buys } = leg.launchCurve;
@@ -563,7 +609,8 @@ async function buildSingleOrder(t: Tools, me: PublicKey, leg: Quote): Promise<Or
 
 /**
  * Builds a 2-hop swap as a single atomic transaction when it fits within Solana's 1,232-byte limit and 1,400,000 CU
- * ceiling, falling back to two sequential standalone orders otherwise.
+ * ceiling, falling back to two sequential standalone orders otherwise. Where a coin stands on another one, a wallet that
+ * signs longer transactions gets a single one as well.
  */
 async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote, options?: SwapOptions): Promise<Order[]> {
   const { bridge, first, second } = quote.hop!;
@@ -596,7 +643,7 @@ async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote, options?: S
 
   // Leg 2 consumes `second.amount` (`=== first.least`) and enforces `second.least`.
   instructions.push(...leg2.instructions);
-  if (givesWsol(second)) wsolOpen = true;
+  if (givesWsol(second) || wantsPurse(first) || wantsPurse(second)) wsolOpen = true;
 
   // Unwrap WSOL once at the end if any WSOL account was opened and remains open.
   if (wsolOpen) instructions.push(t.amm.unwrap(me));
@@ -612,20 +659,29 @@ async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote, options?: S
   if (ROOM + work <= MOST_UNITS && measureOrder(t.web3, me, sizedAtomic, options?.priorityFeeMicroLamports) <= MAX_TX_BYTES) {
     return [atomic];
   }
+  const stands = first.through || second.through || ![SOL_MINT, USDC_MINT].includes(bridge.mint);
+  if (stands && options?.long && ROOM + work <= MOST_UNITS && (await fitsLong(t, me, sizedAtomic))) return [{ ...atomic, long: true }];
 
   // Exceeds single-transaction size or compute limit: split into two sequential orders.
   return Promise.all([buildSingleOrder(t, me, first), buildSingleOrder(t, me, second)]);
 }
 
+/** Whether an order fits into a transaction of version 1, with a memo on top. */
+async function fitsLong(t: Tools, me: PublicKey, { instructions }: Order): Promise<boolean> {
+  const [{ writeDown }, { V1_BYTES }] = await Promise.all([import("./pad/build.ts"), import("./pad/message.ts")]);
+  const written = writeDown({ user: me, large: true, adds: false, tables: [], price: TIP }, [bloodMemo(t), ...instructions]);
+  return written !== null && written.length <= V1_BYTES;
+}
+
+/** Marks an order that the usual kind of transaction has no room for. */
+const sized = (t: Tools, me: PublicKey, order: Order): Order => (order.long || measureOrder(t.web3, me, order) <= MAX_TX_BYTES ? order : { ...order, long: true });
+
+const bloodMemo = (t: Tools): TransactionInstruction => new t.web3.TransactionInstruction({ programId: t.key(MEMO_V2_ID), keys: [], data: Buffer.from(BLOOD_MEMO_BYTES) });
+
 /** Appends a zero-fee 5-byte Blood Client memo when it fits safely inside Solana's 1,232-byte packet limit. */
 function tagBloodSwap(t: Tools, me: PublicKey, order: Order): Order {
-  const memoIx = new t.web3.TransactionInstruction({
-    programId: t.key(MEMO_V2_ID),
-    keys: [],
-    data: Buffer.from(BLOOD_MEMO_BYTES),
-  });
-  const tagged: Order = { ...order, instructions: [memoIx, ...order.instructions] };
-  return measureOrder(t.web3, me, tagged) <= MAX_TX_BYTES ? tagged : order;
+  const tagged: Order = { ...order, instructions: [bloodMemo(t), ...order.instructions] };
+  return order.long || measureOrder(t.web3, me, tagged) <= MAX_TX_BYTES ? tagged : order;
 }
 
 /** Builds the transaction order(s) for any quote: single atomic order when possible, two sequential orders on overflow. */
@@ -635,13 +691,13 @@ export async function buildSwapOrders(user: string, quote: Quote, options?: Swap
   const raw = quote.hop ? await buildHopOrders(t, me, quote, options) : [await buildSingleOrder(t, me, quote)];
   const tipLamports = resolveJitoTipLamports(options);
   return raw.map((order) => {
-    const tagged = tagBloodSwap(t, me, order);
-    return tipLamports > 0 ? attachJitoTip(t.web3, me, tagged, tipLamports, options?.priorityFeeMicroLamports) : tagged;
+    const tagged = tagBloodSwap(t, me, sized(t, me, order));
+    return tipLamports > 0 ? sized(t, me, attachJitoTip(t.web3, me, tagged, tipLamports, options?.priorityFeeMicroLamports)) : tagged;
   });
 }
 
 export async function doSwap(user: string, quote: Quote, tell: Tell, options?: SwapOptions) {
-  const done = await run(user, tell, () => buildSwapOrders(user, quote, options), "active", options);
+  const done = await run(user, tell, async () => buildSwapOrders(user, quote, { ...options, long: (await import("./wallet")).signsLarge() }), "active", options);
   const { slot } = done;
   if (slot) void import("./holdings").then(({ showSwap }) => showSwap(user, slot, quote));
   return done;

@@ -1,6 +1,7 @@
 import { Said } from "../ask.ts";
 import { type LaunchForm, SELF } from "../launchpad-form.ts";
 
+export { OtherWallet } from "../carry.ts";
 export { firstBuy } from "./pairs.ts";
 
 /** The coin may be out, or it is, and something else about it is not as it should be. It must not be launched a second time before
@@ -12,14 +13,6 @@ export class Unsure extends Error {
     super(why);
     this.mint = mint;
     this.signature = signature;
-  }
-}
-
-/** The active wallet does not sign transactions as long as this launch needs, and there is no way in shorter ones. The site's own
- *  wallet does: `openWalletDialog("instant")` leads there. */
-export class OtherWallet extends Said {
-  constructor(name: string) {
-    super(`${name} cannot sign this one yet. Use the Blood Instant Wallet.`);
   }
 }
 

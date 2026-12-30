@@ -3,7 +3,7 @@ import { lastGood } from "@/lib/last-good";
 import { isTooMuch } from "@/lib/pace";
 import { priceReads } from "@/lib/price-read";
 import type { PumpCoin } from "@/lib/pump";
-import { readCoin } from "@/lib/pump-read";
+import { onRungs, readCoin } from "@/lib/pump-read";
 import { ADDRESS, refuse } from "@/lib/rpc";
 
 /** A price is old after a second. Whoever comes in the next one still gets this answer, while the CDN asks for a new one. */
@@ -25,7 +25,11 @@ export async function GET(request: Request, { params }: RouteContext<"/api/curve
 
   const { get, origin } = priceReads();
   try {
-    const { coin, from } = await answers(mint, async () => ({ coin: await readCoin(key, get), from: origin() }));
+    const { coin, from } = await answers(mint, async () => {
+      const coin = await readCoin(key, get);
+      // Without those below it, it can still be swapped for what it is paired with.
+      return { coin: coin && (await onRungs(coin, get).catch(() => coin)), from: origin() };
+    });
     const headers = { ...KEEP, ...from };
     // A no is kept for as short as a price is: a coin that is being launched right now is there in a moment.
     return coin

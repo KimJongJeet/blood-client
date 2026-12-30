@@ -2,11 +2,13 @@ import { ask, Said, Unsaid } from "./ask.ts";
 import { trade } from "./curve.ts";
 import { fillLaunchCurve, LAUNCH_CURVE_NAME, type LaunchCurve, launchCurveFee } from "./launch-curves.ts";
 import { buy, feeOf, type PumpCoin, sell } from "./pump.ts";
+import { buyThrough, canGo, feeOver, rungsOf, sellThrough, wayTo } from "./pump-way.ts";
 import { type PoolSide, type PoolView, percent, SOL_MINT, type Token, toNumber, USDC_MINT } from "./token.ts";
 import { EXCHANGE, fillAt, takeOf, type Venue } from "./venue.ts";
 
 // What a swap would bring: from the pools of this AMM, on pump.fun, where a coin has a curve first and a pool later, and
-// from the pools of Raydium and Meteora. The best one wins.
+// from the pools of Raydium and Meteora. The best one wins. A coin of pump.fun may be paired with another one: then pump.fun
+// goes through all of them at once.
 
 export interface Quote {
   from: Token;
@@ -27,6 +29,8 @@ export interface Quote {
   pool: { view: PoolView; into: PoolSide; outOf: PoolSide } | null;
   /** Set when pump.fun does. */
   pump: { coin: PumpCoin; buys: boolean } | null;
+  /** Set when pump.fun does, through several of its coins at once. The one that is meant comes first. */
+  through?: { way: PumpCoin[]; buys: boolean } | null;
   /** Set when a pool of Raydium or Meteora does. `forward` is a swap of its first token into its second, and `turns` says how
    *  much work it is. */
   venue: { at: Venue; forward: boolean; turns: number } | null;
@@ -143,6 +147,26 @@ export function fromPump(coin: PumpCoin, from: Token, to: Token, amount: bigint,
   return { from, to, amount, pays, out, least: last ? out : least(out, slippage), impact, fee: feeOf(coin), way, pool: null, pump: { coin, buys }, venue: null, hop: null };
 }
 
+/** What tokens are called, as far as somebody has asked. A name stays what it is. */
+const names = new Map([[SOL_MINT, "SOL"], [USDC_MINT, "USDC"]]);
+const called = (mint: string): string => names.get(mint) ?? `${mint.slice(0, 4)}…`;
+
+/** What pump.fun makes of an amount when the coin is not paired with the other token, but with a coin that is, or with one
+ *  that is paired with such a coin, and so on. It is one swap: what has to arrive counts for its end. */
+export function fromWay(coin: PumpCoin, from: Token, to: Token, amount: bigint, slippage: number, long = false): Quote | null {
+  const buys = coin.mint === to.mint;
+  const way = wayTo(coin, buys ? from.mint : to.mint);
+  const fill = way && way.length > 1 && canGo(way, long) ? (buys ? buyThrough : sellThrough)(way, amount) : null;
+  if (!way || !fill) return null;
+  const { pays, out, impact } = fill;
+  const steps = way.map(({ pool, mint, quote }) => {
+    const next = buys ? mint : quote.mint;
+    const place = pool ? "PumpSwap pool" : "pump.fun curve";
+    return next === to.mint ? place : `${place} to ${called(next)}`;
+  });
+  return { from, to, amount, pays, out, least: least(out, slippage), impact, fee: feeOver(way), way: buys ? steps.reverse() : steps, pool: null, pump: null, through: { way, buys }, venue: null, hop: null };
+}
+
 /** The best of the pools of Raydium and Meteora, or null if none of them can do it. */
 export function fromVenues(venues: Venue[], from: Token, to: Token, amount: bigint, slippage: number): Quote | null {
   let best: Quote | null = null;
@@ -190,11 +214,13 @@ export interface DirectSources {
   soldCurve?: LaunchCurve | null;
   boughtCurve?: LaunchCurve | null;
   venues?: Venue[];
+  /** Whether whoever swaps signs transactions of any length. */
+  long?: boolean;
 }
 
 /** Pure direct quote selection across our pools, pump.fun, LaunchLab/DBC curves, and external venues for a single leg. */
 export function quoteDirect(
-  { pools, sold = null, bought = null, soldCurve = null, boughtCurve = null, venues = [] }: DirectSources,
+  { pools, sold = null, bought = null, soldCurve = null, boughtCurve = null, venues = [], long }: DirectSources,
   from: Token,
   to: Token,
   amount: bigint,
@@ -215,6 +241,8 @@ export function quoteDirect(
   const offers = [
     fromPools(pools, from, to, amount, slippage),
     coin && fromPump(coin, from, to, amount, slippage),
+    coin || !bought ? null : fromWay(bought, from, to, amount, slippage, long),
+    coin || !sold ? null : fromWay(sold, from, to, amount, slippage, long),
     curve && fromLaunchCurve(curve, from, to, amount, slippage),
     venues.length ? fromVenues(venues, from, to, amount, slippage) : null,
   ];
@@ -225,15 +253,18 @@ export interface BridgeSources {
   pools: PoolView[];
   sold?: PumpCoin | null;
   bought?: PumpCoin | null;
+  /** The token in between, if that is a coin of pump.fun as well. */
+  between?: PumpCoin | null;
   soldCurve?: LaunchCurve | null;
   boughtCurve?: LaunchCurve | null;
   firstVenues?: Venue[];
   secondVenues?: Venue[];
+  long?: boolean;
 }
 
 /** Pure 2-hop quote routing `from -> bridge -> to`, passing leg 1's minimum output into leg 2. */
 export function quoteViaBridge(
-  { pools, sold = null, bought = null, soldCurve = null, boughtCurve = null, firstVenues = [], secondVenues = [] }: BridgeSources,
+  { pools, sold = null, bought = null, between = null, soldCurve = null, boughtCurve = null, firstVenues = [], secondVenues = [], long }: BridgeSources,
   from: Token,
   bridge: Token,
   to: Token,
@@ -242,9 +273,9 @@ export function quoteViaBridge(
 ): Quote | null {
   if (from.mint === bridge.mint || to.mint === bridge.mint || from.mint === to.mint || amount <= 0n) return null;
   const [firstSlip, secondSlip] = splitSlippage(slippage);
-  const first = quoteDirect({ pools, sold, bought: null, soldCurve, boughtCurve: null, venues: firstVenues }, from, bridge, amount, firstSlip);
+  const first = quoteDirect({ pools, sold, bought: between, soldCurve, boughtCurve: null, venues: firstVenues, long }, from, bridge, amount, firstSlip);
   if (!first || first.least <= 0n) return null;
-  const second = quoteDirect({ pools, sold: null, bought, soldCurve: null, boughtCurve, venues: secondVenues }, bridge, to, first.least, secondSlip);
+  const second = quoteDirect({ pools, sold: between, bought, soldCurve: null, boughtCurve, venues: secondVenues, long }, bridge, to, first.least, secondSlip);
   if (!second || second.out <= 0n) return null;
   return combineHop(bridge, first, second);
 }
@@ -287,9 +318,54 @@ export const venuesOf = (one: string, other: string, signal?: AbortSignal) => as
 
 /** What people call a token. If nobody can say, its address has to do. */
 async function nameOf(mint: string): Promise<string> {
-  if (mint === SOL_MINT) return "SOL";
-  if (mint === USDC_MINT) return "USDC";
-  return ask<{ token: Token }>(`/api/tokens/${mint}`).then(({ token }) => token.symbol, () => mint);
+  const known = names.get(mint);
+  if (known) return known;
+  return ask<{ token: Token }>(`/api/tokens/${mint}`).then(({ token }) => (names.set(mint, token.symbol), token.symbol), () => mint);
+}
+
+/** Whether pump.fun gets from a coin to that token in one swap, and back. */
+const reaches = (coin: PumpCoin | null, money: string, long: boolean): boolean => {
+  const way = coin && wayTo(coin, money);
+  return way !== null && (way.length === 1 || canGo(way, long));
+};
+
+/** What a coin of pump.fun is paid with at first, and what a swap for that costs, if that is known before there is a price. It is
+ *  what the coin is paired with if that is SOL or USDC. Most people have nothing else, so it is SOL for any other coin, unless
+ *  it is sure that nobody has it for that. */
+export async function payFor(coin: PumpCoin): Promise<{ mint: string; fee: number | null }> {
+  const [pair, way] = [coin.quote.mint, wayTo(coin, SOL_MINT)];
+  if (MONEY.includes(pair)) return { mint: pair, fee: feeOf(coin) };
+  if (way && canGo(way)) return { mint: SOL_MINT, fee: feeOver(way) };
+  const end = rungsOf(coin).at(-1)!.quote.mint;
+  const some = way || end === USDC_MINT || (await venuesOf(end, SOL_MINT).then(({ venues }) => venues.length > 0, () => true));
+  return some ? { mint: SOL_MINT, fee: null } : { mint: pair, fee: feeOf(coin) };
+}
+
+/** A token that a coin of pump.fun stands on. A swap can change over there, between two of its halves. */
+export interface Gate {
+  at: PumpCoin["quote"];
+  /** The coin of pump.fun that this token is, if it is one, with all those below it. */
+  coin: PumpCoin | null;
+  /** Which of the two halves pump.fun does not do itself. */
+  asks: "first" | "second" | null;
+}
+
+/** Where a swap may change over because of what its coins stand on. SOL and USDC are not among them: those are tried in any
+ *  case. Nobody else is asked for a half as long as a coin has a way to one of the two. */
+export function gatesFor(from: Token, to: Token, sold: PumpCoin | null, bought: PumpCoin | null, long = false): Gate[] {
+  if (reaches(bought, from.mint, long) || reaches(sold, to.mint, long)) return [];
+  const gates = new Map<string, Gate>();
+  for (const one of [bought, sold]) {
+    const [rungs, stuck] = [one ? rungsOf(one) : [], !MONEY.some((money) => reaches(one, money, long))];
+    for (const [i, { quote: at }] of rungs.entries()) {
+      if ([from.mint, to.mint, ...MONEY].includes(at.mint) || gates.has(at.mint) || !reaches(one, at.mint, long)) continue;
+      const coin = rungs[i + 1] ? { ...rungs[i + 1], under: rungs.slice(i + 2) } : null;
+      const first = reaches(sold, at.mint, long) || reaches(coin, from.mint, long);
+      const second = reaches(bought, at.mint, long) || reaches(coin, to.mint, long);
+      if ((first && second) || stuck) gates.set(at.mint, { at, coin, asks: first && second ? null : first ? "second" : "first" });
+    }
+  }
+  return [...gates.values()];
 }
 
 /** Why there is no price, in a sentence. `sold` and `bought` are what pump.fun has on the two sides. */
@@ -300,8 +376,10 @@ async function refusal(from: Token, to: Token, sold: PumpCoin | null, bought: Pu
   if (venues.length) return scarce;
   if (against && (!coin || coin.at === "away")) return MONEY.includes(from.mint) ? `${to.symbol} can only be bought with ${await nameOf(against)}.` : `${from.symbol} can only be sold for ${await nameOf(against)}.`;
   if (!coin || coin.at === "away") return `There is no pool for ${from.symbol} and ${to.symbol} here yet.`;
-  if (coin.quote.mint !== other.mint) return `${token.symbol} can only be ${buys ? "bought with" : "sold for"} ${await nameOf(coin.quote.mint)}.`;
-  return coin.at === "moving" ? `The curve of ${token.symbol} is sold out, and its pool opens in a moment.` : scarce;
+  const way = wayTo(coin, other.mint) ?? [];
+  const shut = way.find(({ at }) => at === "moving");
+  if (shut) return `The curve of ${shut.mint === token.mint ? token.symbol : await nameOf(shut.mint)} is sold out, and its pool opens in a moment.`;
+  return way.length === 1 || canGo(way) ? scarce : `${token.symbol} can only be ${buys ? "bought with" : "sold for"} ${await nameOf(coin.quote.mint)}.`;
 }
 
 /** Whoever has a price waits no longer than this for those who may have a better one. In a moment they are all asked again. */
@@ -359,9 +437,9 @@ const SILENT = "There is no price right now. Try again.";
 
 /**
  * `slippage` is in hundredths of a percent, and `known` are the pools of this AMM, or null if they could not be read yet.
- * Throws a sentence when nobody can do the swap.
+ * `long` says that whoever swaps signs transactions of any length. Throws a sentence when nobody can do the swap.
  */
-export async function quote(known: PoolView[] | null, from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
+export async function quote(known: PoolView[] | null, from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal, long = false): Promise<Quote> {
   const pools = known ?? [];
   const bridges = bridgesFor(from, to);
   // The pair itself, and the two halves of every way around it.
@@ -372,21 +450,41 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
     soldCurve: null as LaunchCurve | null,
     boughtCurve: null as LaunchCurve | null,
     venues: pairs.map((): Elsewhere | null => null),
+    gates: [] as (Omit<BridgeSources, "pools"> & Pick<Gate, "at">)[],
+    long,
   };
+  for (const { mint, symbol } of [from, to]) names.set(mint, symbol);
   const best = (units = amount): Quote | null => {
     const [direct, ...halves] = has.venues.map((one) => one?.venues);
     const straight = quoteDirect({ ...has, pools, venues: direct }, from, to, units, slippage);
     const around = bridges.map((bridge, i) => quoteViaBridge({ ...has, pools, firstVenues: halves[2 * i], secondVenues: halves[2 * i + 1] }, from, bridge, to, units, slippage));
-    return around.reduce(better, straight);
+    const over = has.gates.map(({ at, ...gate }) => {
+      const symbol = called(at.mint);
+      return quoteViaBridge({ ...has, ...gate, pools }, from, { ...at, symbol, name: symbol, image: null, price: null }, to, units, slippage);
+    });
+    return [...around, ...over].reduce(better, straight);
+  };
+  /** What there is to know beyond that when a coin of pump.fun is paired with another one. */
+  const further = async () => {
+    const { sold, bought } = has;
+    const below = [sold, bought].flatMap((coin) => (coin ? rungsOf(coin).map(({ quote }) => quote.mint) : []));
+    await Promise.all([
+      ...[...new Set(below)].map(nameOf),
+      ...gatesFor(from, to, sold, bought, long).map(async ({ at, coin, asks }) => {
+        const { venues } = asks ? await venuesOf(asks === "first" ? from.mint : to.mint, at.mint, signal) : { venues: [] };
+        has.gates.push({ at, between: coin, [asks === "first" ? "firstVenues" : "secondVenues"]: venues });
+      }),
+    ]);
   };
   /** Nobody has a price for this amount, but there is one for more of the same. */
   const isTooSmall = () => TIMES.some((times) => best(amount * times) !== null);
 
+  const coins = [pumpCoin(from.mint, signal).then((coin) => (has.sold = coin)), pumpCoin(to.mint, signal).then((coin) => (has.bought = coin))];
   const answers = await hear(
     [
-      pumpCoin(from.mint, signal).then((coin) => (has.sold = coin)),
-      pumpCoin(to.mint, signal).then((coin) => (has.bought = coin)),
+      ...coins,
       ...pairs.map(([one, other], i) => venuesOf(one.mint, other.mint, signal).then((some) => (has.venues[i] = some))),
+      Promise.all(coins).then(further),
     ],
     () => {
       const price = best();
@@ -414,5 +512,9 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
   for (const one of [...answers, ...curves]) if (one.status === "rejected") throw one.reason;
   const pair = [from.mint, to.mint];
   if (!known || pools.some(({ old, a, b }) => old && pair.includes(a.mint) && pair.includes(b.mint))) throw new Unsaid(SILENT);
+  // Each of the two can be had for SOL, but one stands on so many coins that there is no room for the other half beside it.
+  const inSol = [has.sold && wayTo(has.sold, SOL_MINT), has.bought && wayTo(has.bought, SOL_MINT)];
+  const both = bridges[0]?.mint === SOL_MINT && inSol.every((way, i) => way || has.venues[1 + i]?.venues.length);
+  if (both && inSol.some((way) => way && way.length > 1 && !canGo(way, long))) throw new Said(`Swap ${from.symbol} for SOL first.`);
   throw new Said(await refusal(from, to, has.sold, has.bought, has.venues[0]!));
 }

@@ -9,12 +9,12 @@ import { amountOf, useHoldings } from "@/lib/holdings";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { OFF, offMarket, offNow } from "@/lib/off-market";
 import { usePools } from "@/lib/pools";
-import { afterMiss, type Asked, HEAVY, priceIn, pumpCoin, quote, type Quote, venuesOf } from "@/lib/quote";
+import { afterMiss, type Asked, HEAVY, payFor, priceIn, pumpCoin, quote, type Quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import { getTradeWalletState, SERVER_TRADE_WALLET_STATE, subscribeTradeWallet } from "@/lib/trade-wallet";
 import { useMevShield } from "@/lib/use-mev-shield";
-import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
+import { connectWallet, openWalletDialog, setWalletMode, signsLarge, wallet } from "@/lib/wallet";
 import { Pixels } from "../Pixels";
 import { Hatch } from "../swap/Hatch";
 import { Choices, Key, KEY, LIT, Switch, WORDS } from "../swap/Key";
@@ -44,7 +44,7 @@ const short = (n: number) => (nice(n).length > 8 ? brief(n) : nice(n));
 /** What a coin is paid with: SOL, unless it trades against something else. */
 async function payerOf(mint: string): Promise<Token> {
   const coin = await pumpCoin(mint).catch(() => null);
-  const other = coin && coin.at !== "away" ? coin.quote.mint : (await venuesOf(mint, SOL_MINT).catch(() => null))?.against;
+  const other = coin && coin.at !== "away" ? (await payFor(coin)).mint : (await venuesOf(mint, SOL_MINT).catch(() => null))?.against;
   return (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN;
 }
 
@@ -52,7 +52,7 @@ async function payerOf(mint: string): Promise<Token> {
  *  looks wrong by them is looked up again before anybody hears of it. Where a coin of pump.fun trades is its market. */
 function useOff(key: string, best: Quote | null, payPrice: number | null, getPrice: number | null): number | null {
   const [sure, setSure] = useState<{ key: string; off: number | null }>({ key: "", off: null });
-  const off = best && !best.pump ? offMarket(best, payPrice, getPrice) : null;
+  const off = best && !best.pump && !best.through ? offMarket(best, payPrice, getPrice) : null;
   const odd = off !== null && Math.abs(off) >= OFF;
   useEffect(() => {
     if (!best || !odd) return;
@@ -118,7 +118,7 @@ export function SwapCard() {
     const stop = new AbortController();
     let timer = setTimeout(async () => {
       try {
-        const best = await quote(known.current, from, to, units, slippage, stop.signal);
+        const best = await quote(known.current, from, to, units, slippage, stop.signal, signsLarge());
         if (!stop.signal.aborted) setAsked({ key, quote: best, why: null, at: Date.now() });
       } catch (error) {
         if (stop.signal.aborted) return;

@@ -299,6 +299,12 @@ export interface WayOrder {
   purse?: PublicKey;
 }
 
+/** How the instruction for it begins, how many accounts it always names, and how many more for each coin. */
+const [THROUGH, FIXED, PER_HOP] = ["2b644913e9f66f94", 16, 5];
+/** How many coins an instruction goes through, or 0 if it is another one. */
+export const hopsIn = ({ programId, keys, data }: TransactionInstruction): number =>
+  programId.equals(PUMP_SWAP) && data.subarray(0, 8).toString("hex") === THROUGH ? (keys.length - FIXED) / PER_HOP : 0;
+
 /** Swaps through several coins at once: from the money up to the coin, or from the coin down to the money. The least that has
  *  to arrive holds for the end of the way, not for each step. Both token accounts of the user have to be there. */
 export function multiHop(user: PublicKey, { hops, buys, amount, least, sliceTo, purse }: WayOrder): TransactionInstruction {
@@ -329,7 +335,7 @@ export function multiHop(user: PublicKey, { hops, buys, amount, least, sliceTo, 
         return [read(hop.base.mint), read(hop.quote.mint), write(venue), write(accountOf(venue, hop.base)), write(accountOf(venue, hop.quote))];
       }),
     ],
-    data: data("2b644913e9f66f94", amount, least),
+    data: data(THROUGH, amount, least),
   });
 }
 

@@ -17,7 +17,7 @@ import {
   subscribeTradeWallet,
 } from "@/lib/trade-wallet";
 import { useMevShield } from "@/lib/use-mev-shield";
-import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
+import { connectWallet, openWalletDialog, setWalletMode, signsLarge, wallet } from "@/lib/wallet";
 import { SolMark } from "../icons/BrandIcons";
 import { Way } from "../Way";
 import type { Line } from "./lines";
@@ -277,7 +277,7 @@ async function executeQuickBuy(line: Line) {
     const priorityFeeMicroLamports = resolveQuickBuyFeeMicroLamports(priorityTier, liveFees?.tiers);
     const mev = loadMevShieldConfig();
     const jitoTipLamports = mev.enabled ? solToTipLamports(mev.tipSol) : 0;
-    const best = await quote(pools, SOL_TOKEN, target, units, slippageBps, AbortSignal.timeout(12_000));
+    const best = await quote(pools, SOL_TOKEN, target, units, slippageBps, AbortSignal.timeout(12_000), signsLarge());
     const deal: Deal = {
       symbol: label,
       out: nice(toNumber(best.out, best.to.decimals)),
