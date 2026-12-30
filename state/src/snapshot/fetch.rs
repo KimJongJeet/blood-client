@@ -48,6 +48,10 @@ const SAMPLE_BYTES: u64 = 64 << 10;
 pub(super) struct Patience {
     /// A connection that brings nothing for so long counts as broken.
     pub stall: Duration,
+    /// So does one that brings less than `least` bytes in this time ...
+    pub window: Duration,
+    /// ... because the layers of the peers would be on a newer snapshot long before the archive is here.
+    pub least: u64,
     /// Wait after the first break. It doubles with every further one in a row ...
     pub first_wait: Duration,
     /// ... up to this.
@@ -66,6 +70,8 @@ impl Default for Patience {
     fn default() -> Self {
         Self {
             stall: Duration::from_secs(10),
+            window: Duration::from_secs(60),
+            least: 256 << 20,
             first_wait: Duration::from_millis(500),
             longest_wait: Duration::from_secs(60),
             progress: 16 << 20,
@@ -443,6 +449,8 @@ enum Step {
     Whole,
     /// The connection is broken. The peer may still have the file.
     Broke(String),
+    /// The connection is too slow. That it has brought something does not make it a good one.
+    Slow(String),
     /// The peer no longer has the file, or it has another one.
     Gone(String),
 }
@@ -471,7 +479,8 @@ impl Download {
         loop {
             let before = part.at;
             let step = self.go_on(&offer, &mut part, out).await?;
-            if part.at - before >= self.patience.progress {
+            let is_slow = matches!(step, Step::Slow(_));
+            if part.at - before >= self.patience.progress && !is_slow {
                 breaks = 0;
             }
             breaks += 1;
@@ -481,7 +490,7 @@ impl Download {
                     out.finish();
                     return Ok(());
                 }
-                Step::Broke(why) => (why, false),
+                Step::Broke(why) | Step::Slow(why) => (why, false),
                 Step::Gone(why) => (why, true),
             };
             warn!(
@@ -565,6 +574,7 @@ impl Download {
 
         let mut body = answer.bytes_stream();
         let mut piece: Vec<u8> = Vec::with_capacity(PIECE);
+        let mut window = (Instant::now(), at);
         let step = loop {
             let mut chunk = match timeout(stall, body.next()).await {
                 Ok(Some(Ok(chunk))) => chunk,
@@ -590,6 +600,13 @@ impl Download {
                 let full = std::mem::replace(&mut piece, Vec::with_capacity(PIECE));
                 part.write(full, self.patience.sync_every).await?;
                 out.grew_to(part.at);
+            }
+            let (took, came) = (window.0.elapsed(), at - window.1);
+            if took >= self.patience.window {
+                if came < self.patience.least {
+                    break Step::Slow(format!("only {} MB came in {} seconds", came >> 20, took.as_secs()));
+                }
+                window = (Instant::now(), at);
             }
         };
         if !piece.is_empty() {

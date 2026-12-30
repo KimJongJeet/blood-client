@@ -8,6 +8,8 @@ const NAME: &str = "snapshot-300000500-Hash.tar.zst";
 fn quick() -> Patience {
     Patience {
         stall: Duration::from_millis(400),
+        window: Duration::from_secs(60),
+        least: 0,
         first_wait: Duration::from_millis(5),
         longest_wait: Duration::from_millis(20),
         progress: 1,
@@ -146,6 +148,28 @@ async fn another_peer_goes_on_only_with_the_very_same_file() {
     let last = same.archive.seen().pop().unwrap();
     assert_eq!(last.if_range.as_deref(), Some("\"of another machine\""));
     assert_eq!(last.status, 206);
+}
+
+#[tokio::test]
+async fn a_peer_that_only_trickles_is_left_for_another_one() {
+    let bytes = noise(2_000_000, 8);
+    let peer = Peer::start(Archive::new(NAME, bytes.clone())).await;
+    // Every connection brings something, so none of them would count as a break.
+    peer.archive.trouble([Trouble::TrickleAfter(300_000); 3]);
+    let same = Peer::start(Archive::new(NAME, bytes.clone())).await;
+    let dir = tempdir().unwrap();
+    let patience = Patience {
+        window: Duration::from_millis(50),
+        least: 500_000,
+        ..quick()
+    };
+
+    let (result, got) = download(dir.path(), &peer, vec![same.offer()], patience).await;
+
+    result.unwrap();
+    assert!(got.unwrap() == bytes);
+    assert_eq!(peer.archive.seen().len(), 3);
+    assert_eq!(same.archive.seen().pop().unwrap().status, 206);
 }
 
 #[tokio::test]

@@ -3360,6 +3360,8 @@ mod tests {
         Times {
             patience: fetch::Patience {
                 stall: Duration::from_millis(500),
+                window: Duration::from_secs(60),
+                least: 0,
                 first_wait: Duration::from_millis(5),
                 longest_wait: Duration::from_millis(20),
                 progress: 1,

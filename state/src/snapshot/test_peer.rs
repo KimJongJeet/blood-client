@@ -23,6 +23,8 @@ pub(super) enum Trouble {
     ChangeAfter(u64),
     /// After so many bytes nothing more comes, but the connection stays.
     SilentAfter(u64),
+    /// After so many bytes only one comes now and then.
+    TrickleAfter(u64),
     /// This answer instead of the file.
     Status(u16),
 }
@@ -248,10 +250,11 @@ async fn answer(
 
     let (sends, then_silent) = match trouble {
         Some(Trouble::BreakAfter(n) | Trouble::ChangeAfter(n)) => (n.min(to - from), false),
-        Some(Trouble::SilentAfter(n)) => (n.min(to - from), true),
+        Some(Trouble::SilentAfter(n) | Trouble::TrickleAfter(n)) => (n.min(to - from), true),
         _ => (to - from, false),
     };
     let breaks = sends < to - from;
+    let rest = Bytes::copy_from_slice(&bytes[(from + sends) as usize..to as usize]);
     let pieces = (from..from + sends).step_by(16 << 10).map({
         let archive = Arc::clone(&archive);
         move |at| {
@@ -260,7 +263,16 @@ async fn answer(
             Ok(Bytes::copy_from_slice(&bytes[at as usize..end as usize]))
         }
     });
-    let body = if then_silent {
+    let body = if let Some(Trouble::TrickleAfter(_)) = trouble {
+        let drops = stream::iter(0..rest.len()).then(move |i| {
+            let drop = rest.slice(i..=i);
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                io::Result::Ok(drop)
+            }
+        });
+        Body::from_stream(stream::iter(pieces).chain(drops))
+    } else if then_silent {
         Body::from_stream(stream::iter(pieces).chain(stream::pending::<io::Result<Bytes>>()))
     } else {
         let end = breaks.then(|| Err(io::Error::other("the connection breaks")));

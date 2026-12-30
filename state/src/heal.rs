@@ -208,6 +208,10 @@ fn choose<T: Ord>(
         .map(|(_, offer)| offer)
 }
 
+/// A peer that sends less than so many bytes in a second is left. When a layer came in so slowly, many newer ones
+/// would be there already.
+const SLOWEST: f64 = 1e6;
+
 /// What the loop remembers about a peer.
 #[derive(Debug, Clone, Copy, Default)]
 struct PeerNote {
@@ -624,6 +628,7 @@ impl Healer {
 
         let mut body = response.bytes_stream();
         let mut bytes = 0;
+        let mut window = (Instant::now(), 0);
         loop {
             let Ok(piece) = timeout(self.times.stall, body.next()).await else {
                 bail!("nothing came for {} seconds after {bytes} bytes", self.times.stall.as_secs_f64());
@@ -631,6 +636,13 @@ impl Healer {
             let Some(piece) = piece else { break };
             let piece = piece.with_context(|| format!("the download broke after {bytes} bytes"))?;
             bytes += piece.len() as u64;
+            let (took, came) = (window.0.elapsed(), bytes - window.1);
+            if took >= self.times.stall {
+                if (came as f64) < SLOWEST * took.as_secs_f64() {
+                    bail!("only {came} bytes came in {} seconds", took.as_secs_f64());
+                }
+                window = (Instant::now(), bytes);
+            }
             // The reader has found something wrong, and says it below.
             if send.send(Ok(piece)).await.is_err() {
                 break;
@@ -882,6 +894,8 @@ mod tests {
         asked: Vec<String>,
         /// The connection breaks after half of the next file.
         breaks: bool,
+        /// Only a byte comes now and then.
+        trickles: bool,
     }
 
     /// A peer with some files. It breaks off, or has something else inside, on demand.
@@ -925,6 +939,13 @@ mod tests {
                 let half = bytes::Bytes::copy_from_slice(&body[..body.len() / 2]);
                 let pieces = [Ok(half), Err(io::Error::other("the connection breaks"))];
                 return (size, Body::from_stream(stream::iter(pieces))).into_response();
+            }
+            if files.trickles {
+                let bytes = stream::iter(body).then(|byte| async move {
+                    sleep(Duration::from_millis(50)).await;
+                    Ok::<_, io::Error>(bytes::Bytes::copy_from_slice(&[byte]))
+                });
+                return (size, Body::from_stream(bytes)).into_response();
             }
             (size, body).into_response()
         }
@@ -1409,6 +1430,19 @@ mod tests {
         bench.db.apply_layer(layer(2_040), false).unwrap();
         bench.db.apply_layer(layer(2_100), false).unwrap();
         assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![None, Some(2_100), None]));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_only_trickles_is_left() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        peer.files.lock().unwrap().trickles = true;
+        bench.healer.times.stall = Duration::from_millis(300);
+        let why = timeout(Duration::from_secs(5), bench.round()).await.expect("still loading");
+        assert!(format!("{:#}", why.unwrap_err()).contains("bytes came in"));
+        assert_eq!(bench.healer.peers[&peer.addr].failures, 1);
     }
 
     #[tokio::test]
