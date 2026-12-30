@@ -83,6 +83,8 @@ export type Picture = {
   /** Who gave the creator its first SOL, and who gave that one its: up to three steps back. */
   origin: { address: string; sol: number; at: number | null }[];
   launch: Books["launch"];
+  /** How many seconds a slot takes. */
+  pace: number;
   /** The engine watched the launch, so no group is missing. */
   watched: boolean;
   verdict: Verdict | null;
@@ -102,8 +104,8 @@ export type Picture = {
 const FEW = 100;
 /** Less than so many percent of the supply is no split of anything. */
 const CRUMB = 0.05;
-/** So many slots after the first one it is still the launch: four seconds. */
-export const LAUNCH_SLOTS = 10;
+/** For so many seconds after its first trade it is still the launch. */
+const AT_LAUNCH = 4;
 /** Nobody can look at more bubbles than these. */
 export const MOST = 300;
 
@@ -326,7 +328,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
       got: sure(them, (one) => one?.got),
       part: wallets.some((one) => !isWhole(one)),
       at: first,
-      launch: born !== null && buys.some(({ slot }) => slot <= born + LAUNCH_SLOTS),
+      launch: books.launch !== null && first !== null && first - books.launch.at <= AT_LAUNCH,
       payers: [...payers.values()].sort((a, b) => b.wallets - a.wallets || (b.sol ?? 0) - (a.sol ?? 0)),
       proofs: [...proofs.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)),
     };
@@ -381,6 +383,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
     maker: books.maker,
     origin,
     launch: books.launch,
+    pace: books.pace,
     watched: books.launch !== null && books.seen.tx,
     verdict: verdictOf(groups, bubbles),
     groups,

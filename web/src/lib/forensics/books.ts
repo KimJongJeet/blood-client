@@ -12,7 +12,6 @@ export type Buy = { wallet: string; coins: number; paid: number; by: number };
 export type Bought = {
   id: string;
   kind: Kind;
-  slot: number;
   at: number;
   txs: number;
   signatures: string[];
@@ -69,6 +68,8 @@ export type Books = {
   supply: number;
   price: number | null;
   launch: { slot: number; at: number; signature: string | null } | null;
+  /** How many seconds a slot takes. */
+  pace: number;
   /** Kinds of groups that the engine looked for from the coin's first block on. */
   seen: { tx: boolean; bundle: boolean };
   groups: Bought[];
@@ -90,12 +91,22 @@ const coins = (v: unknown) => number(v, 0, MANY);
 const time = (v: unknown) => whole(v) || null;
 const yes = (v: unknown) => v === 1 || v === true;
 
+/** A block gives its time in whole seconds, so two of them tell the pace only if they lie so many seconds apart. */
+const APART = 120;
+/** So long a slot took over the twelve hours before December 31, 2026. */
+const PACE = 0.2164;
+/** How many seconds a slot takes between two blocks. If they are too close together, it is what was measured last. */
+export function paceOf(first: { slot: number; at: number } | null, slot: number | null, at: number | null): number {
+  const pace = first && slot && at && at - first.at >= APART ? (at - first.at) / (slot - first.slot) : 0;
+  return pace > 0.05 && pace < 2 ? pace : PACE;
+}
+
 const KINDS: readonly string[] = ["tx", "bundle", "slot"];
 
 function readGroup(raw: unknown): Bought[] {
   const one = record(raw);
-  const [slot, at] = [time(one.slot), time(one.at)];
-  if (!KINDS.includes(String(one.kind)) || slot === null || at === null) return [];
+  const at = time(one.at);
+  if (!KINDS.includes(String(one.kind)) || at === null) return [];
   const signatures = list(one.signatures).map(signature);
   const buys = list(one.wallets).flatMap((row): Buy[] => {
     const [wallet, much, paid, by] = list(row);
@@ -108,7 +119,6 @@ function readGroup(raw: unknown): Bought[] {
   return [{
     id: String(one.id).slice(0, 80),
     kind: one.kind === "slot" && one.why === "neighbours" ? "side" : (one.kind as Kind),
-    slot,
     at,
     txs: whole(one.txs) ?? signatures.length,
     signatures: signatures as string[],
@@ -152,8 +162,9 @@ export function readBooks(answer: unknown): Books | null {
   const page = record(answer);
   const supply = coins(page.supply);
   if (!isAddress(page.mint) || !supply || !Array.isArray(page.groups)) return null;
-  const launch = record(page.launch);
-  const born = time(launch.slot);
+  const raw = record(page.launch);
+  const born = time(raw.slot);
+  const launch = born === null ? null : { slot: born, at: time(raw.at) ?? 0, signature: signature(raw.signature) };
   // The rows of moves name a trader by its place in the engine's list, so none may be dropped from it before they are read.
   const rows = list(page.wallets).map(readTrader);
   const places = new Map<number, number>();
@@ -166,7 +177,8 @@ export function readBooks(answer: unknown): Books | null {
     maker: address(page.maker),
     supply,
     price: number(page.price) || null,
-    launch: born === null ? null : { slot: born, at: time(launch.at) ?? 0, signature: signature(launch.signature) },
+    launch,
+    pace: paceOf(launch, whole(page.knownSlot), whole(page.known)),
     seen: { tx: yes(record(page.seen).tx), bundle: yes(record(page.seen).bundle) },
     groups: page.groups.flatMap(readGroup),
     traders,

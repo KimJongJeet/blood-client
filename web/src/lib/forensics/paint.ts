@@ -183,12 +183,23 @@ function drawBubble(ctx: CanvasRenderingContext2D, { spot: { x, y, r }, own, hel
   if (maker) drawStar(ctx, x + Math.max(r, inner, 6) * 0.72, y + Math.max(r, inner, 6) * 0.72, faint ? "#55555c" : WHITE);
   if (!font || faint || !held || held <= 0) return;
   const text = shareText(held);
-  const size = Math.min(Math.max(inner * 0.42, LETTERS), 22);
-  // A letter is about half as wide as it is high.
-  if (Math.max(inner, colour ? r * 0.94 : 0) * 1.72 < text.length * size * 0.56) return;
-  ctx.font = `600 ${size}px ${font}`;
+  const place = numberAt(text.length, inner, colour ? r : 0);
+  if (!place) return;
+  ctx.font = `600 ${place.size}px ${font}`;
   ctx.fillStyle = WHITE;
-  ctx.fillText(text, x, y + size * 0.05);
+  // The star of the creator lies below, so theirs stands above.
+  ctx.fillText(text, x, y + place.off * (maker ? -1 : 1) + place.size * 0.05);
+}
+
+/** How large the number of a bubble is, and how far from its middle: in what the wallet has now, or if that is too small for it,
+ *  beside it in the ring of what it once had. Null if there is no room. */
+export function numberAt(letters: number, inner: number, ring: number): { size: number; off: number } | null {
+  const size = Math.min(Math.max(inner * 0.42, LETTERS), 22);
+  // A letter is about half as wide as it is high, and a digit fills three quarters of its height.
+  const [wide, half] = [letters * size * 0.56, size * 0.37];
+  if (inner * 1.72 >= wide) return { size, off: 0 };
+  const off = inner + 3 + half;
+  return Math.hypot(wide / 2, off + half) <= ring - 2 ? { size, off } : null;
 }
 
 function disc(ctx: CanvasRenderingContext2D, x: number, y: number, r: number) {

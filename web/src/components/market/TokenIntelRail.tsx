@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import type { Group, Picture } from "@/lib/forensics/judge";
 import { whoIs } from "@/lib/forensics/known";
-import { newOnes, standingOf } from "@/lib/forensics/report";
+import { LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
 import { EMPTY, how, isEmpty, isGone, line, part, rest, wallets } from "@/lib/forensics/words";
 import { hasLeft } from "@/lib/left-curve";
@@ -135,9 +135,9 @@ const GroupRow = ({ group, onOpen }: { group: Group; onOpen: () => void }) => (
   </li>
 );
 
-/** Red from `bad` on, orange from `warn` on, green if it is nothing. */
-const tone = (share: number | null, warn: number, bad: number) =>
-  share === null ? "text-white/35" : share >= bad ? "text-down" : share >= warn ? "text-accent" : isGone(share) ? "text-up" : "text-white";
+/** Orange and red from its limits on, and green if it is nothing. */
+const tone = (share: number | null, [orange, red]: readonly [number, number]) =>
+  share === null ? "text-white/35" : share >= red ? "text-down" : share >= orange ? "text-accent" : isGone(share) ? "text-up" : "text-white";
 
 function Figures({ market, safety, picture }: { market: Market | null; safety: SafetyReport | null; picture: Picture | null }) {
   const standing = picture && standingOf(picture);
@@ -153,26 +153,26 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
   const fresh = picture && newOnes(picture);
   return (
     <dl className="grid shrink-0 grid-cols-3 gap-px bg-white/10">
-      <Figure name="Top 10" value={part(top)} ink={tone(top, 35, 55)} says="What the ten largest holders have, without pools and locks" />
+      <Figure name="Top 10" value={part(top)} ink={tone(top, LIMITS.top10)} says="What the ten largest holders have, without pools and locks" />
       <Figure
         name="Creator"
         value={part(maker)}
-        ink={tone(maker, 5, 15)}
+        ink={tone(maker, LIMITS.maker)}
         more={payer ? `via ${payer.label}` : undefined}
         moreInk={payer?.kind === "mixer" ? "text-down" : payer?.kind === "bridge" ? "text-accent" : undefined}
         says={`What the creator still holds${payer ? `. Its first SOL came from ${payer.label}` : ""}`}
       />
-      <Figure name="Snipers" value={part(snipers)} ink={tone(snipers, 10, 25)} says="What those who bought in the first moments still hold" />
+      <Figure name="Snipers" value={part(snipers)} ink={tone(snipers, LIMITS.snipers)} says="What those who bought in the first moments still hold" />
       <Figure
         name="Bundled"
         value={found ? part(found.took) : picture?.watched ? "0%" : "-"}
         ink={found ? "text-white" : picture?.watched ? "text-up" : "text-white/35"}
         more={left !== null ? `holds ${rest(left)}` : picture?.watched ? "nobody" : "-"}
-        moreInk={left !== null ? tone(left, 2, 8) : undefined}
+        moreInk={left !== null ? tone(left, LIMITS.left) : undefined}
         says={found ? `${wallets(found.wallets)} bundled ${part(found.took)} at the launch, and this is what they hold of it now` : "Bought together at the launch"}
       />
-      <Figure name="Linked" value={rest(linked)} ink={tone(linked, 6, 15)} more={picture ? `${groups.length} ${groups.length === 1 ? "group" : "groups"}` : "-"} says="What all wallets hold that belong together" />
-      <Figure name="New wallets" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, 10, 20)} more={fresh ? wallets(fresh.wallets.length) : "-"} says="Holders that got their first SOL less than a day before they bought" />
+      <Figure name="Linked" value={rest(linked)} ink={tone(linked, LIMITS.linked)} more={picture ? `${groups.length} ${groups.length === 1 ? "group" : "groups"}` : "-"} says="What all wallets hold that belong together" />
+      <Figure name="New wallets" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? wallets(fresh.wallets.length) : "-"} says="Holders that got their first SOL less than a day before they bought" />
     </dl>
   );
 }

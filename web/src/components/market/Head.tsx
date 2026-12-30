@@ -25,6 +25,7 @@ import {
 import Link from "next/link";
 import { elsewhere } from "@/lib/block";
 import type { Picture } from "@/lib/forensics/judge";
+import { LIMITS } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
 import { isGone, part, rest, wallets } from "@/lib/forensics/words";
 import { plain, short } from "@/lib/format";
@@ -62,18 +63,18 @@ function formatTax(pct: number): string {
 
 /** What the wallets that belong together have, in a word and a number, or the risk while nobody knows that. */
 function togetherOf(picture: Picture | null, score: number | null): { name: string; value: string | null; ink: string; good: boolean; says: string } {
-  const ink = (share: number, warn: number, bad: number) => (share >= bad ? "text-down" : share >= warn ? "text-accent" : isGone(share) ? "text-up" : "text-bone");
+  const ink = (share: number, [orange, red]: readonly [number, number]) => (share >= red ? "text-down" : share >= orange ? "text-accent" : isGone(share) ? "text-up" : "text-bone");
   const found = picture?.verdict;
   if (found) {
     const left = found.held + found.passed;
-    return { name: `Bundled ${part(found.took)}`, value: `holds ${rest(left)}`, ink: ink(left, 2, 8), good: isGone(left), says: `${wallets(found.wallets)} bundled ${part(found.took)} at the launch and hold ${rest(left)} now. Open the bubble map` };
+    return { name: `Bundled ${part(found.took)}`, value: `holds ${rest(left)}`, ink: ink(left, LIMITS.left), good: isGone(left), says: `${wallets(found.wallets)} bundled ${part(found.took)} at the launch and hold ${rest(left)} now. Open the bubble map` };
   }
   if (picture?.groups.length) {
     const held = picture.groups.reduce((sum, group) => sum + group.held, 0);
-    return { name: "Linked hold", value: rest(held), ink: ink(held, 6, 15), good: isGone(held), says: `${wallets(picture.groups.reduce((sum, group) => sum + group.wallets.length, 0))} belong together and hold ${rest(held)}. Open the bubble map` };
+    return { name: "Linked hold", value: rest(held), ink: ink(held, LIMITS.linked), good: isGone(held), says: `${wallets(picture.groups.reduce((sum, group) => sum + group.wallets.length, 0))} belong together and hold ${rest(held)}. Open the bubble map` };
   }
   if (picture?.watched) return { name: "Bundled", value: "0%", ink: "text-up", good: true, says: "Nobody bundled the launch. Open the bubble map" };
-  return { name: "Risk", value: score === null ? null : `${Math.round(score)}/100`, ink: score === null ? "text-white/35" : ink(score, 31, 61), good: score !== null && score <= 30, says: "Open the bubble map" };
+  return { name: "Risk", value: score === null ? null : `${Math.round(score)}/100`, ink: score === null ? "text-white/35" : ink(score, [31, 61]), good: score !== null && score <= 30, says: "Open the bubble map" };
 }
 
 /** High-density Blood trading terminal header strip with identity, protocol marks, telemetry KPIs, and ATH drawdown. */

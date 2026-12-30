@@ -8,8 +8,8 @@ import { whoIs } from "./known.ts";
 const DAY = 86_400;
 /** Whoever reads this wants the ones who matter, not three hundred. */
 const MOST = 80;
-/** So many slots after the first one somebody still counts as early: a minute. */
-const EARLY_SLOTS = 150;
+/** For so many seconds after its first block somebody still counts as early. */
+const EARLY = 60;
 const KIND = { tx: "bundle", bundle: "bundle", side: "sync", coins: "transfer", money: "transfer", funder: "funder" } as const satisfies Record<Tie, string>;
 
 /** Its first SOL came less than a day before it bought, or before the launch if nobody knows when it bought. Null if nobody knows who paid. */
@@ -26,7 +26,7 @@ export function newOnes({ bubbles, launch }: Picture): { wallets: string[]; held
 }
 
 /** Whoever bought within so many slots of the coin's own one was there before anybody could have seen it. The engine counts them the same way. */
-const AT_ONCE = 4;
+export const AT_ONCE = 4;
 
 /** What the ten largest have, the largest alone, the creator, and those who were there at once, in percent of the supply. Pools, locks and
  *  pump.fun's agent are none of them. Null is not known. `listed`: more of it lies on exchanges than in pools. */
@@ -42,13 +42,19 @@ export function standingOf({ bubbles, places, watched }: Picture): { top10: numb
   };
 }
 
+/** From so many percent of the supply on a figure turns orange, and from so many on red. The risk counts from the same places, so that
+ *  it never says that there is nothing while a figure above it is red. */
+export const LIMITS = { top10: [35, 55], maker: [5, 15], snipers: [10, 25], left: [2, 8], linked: [6, 15], fresh: [10, 20] } as const;
+
 const round = (share: number) => Math.min(Math.round(Math.max(share, 0) * 1000) / 1000, 100);
 
 export function asReport(picture: Picture): ForensicsReport {
-  const { groups, bubbles, links, launch, verdict, origin } = picture;
+  const { groups, bubbles, links, launch, pace, verdict, origin } = picture;
   const number = new Map(groups.map(({ id }, i) => [id, i + 1]));
   const groupOf = (one: Bubble): Group | null => groups.find(({ id }) => id === one.group) ?? null;
   const bucket = (them: readonly Bubble[]): ForensicsBucket => ({ count: them.length, pct: round(them.reduce((sum, { held }) => sum + (held ?? 0), 0)), wallets: them.map(({ address }) => address) });
+
+  const isEarly = ({ late }: Bubble) => late !== null && late * pace <= EARLY;
 
   const got = new Map<string, number>();
   for (const { to, tie, coins } of links) if (tie === "coins") got.set(to, (got.get(to) ?? 0) + (coins ?? 0));
@@ -80,14 +86,14 @@ export function asReport(picture: Picture): ForensicsReport {
       funderKind: one.funder ? (known?.kind ?? "wallet") : null,
       fundedAt: one.funder?.at ?? null,
       fundedSol: one.funder?.sol ?? null,
-      slotDelta: one.late !== null && one.late <= EARLY_SLOTS ? one.late : null,
+      slotDelta: isEarly(one) ? one.late : null,
       buys: one.buys ?? 0,
       sells: one.sells ?? 0,
       receivedPct: round(got.get(one.address) ?? 0),
     };
   };
   // Whoever is in a group comes first, then the early ones, then the largest.
-  const rank = ({ group, late }: Bubble) => (group ? 0 : late !== null && late <= EARLY_SLOTS ? 1 : 2);
+  const rank = (one: Bubble) => (one.group ? 0 : isEarly(one) ? 1 : 2);
   const nodes = bubbles.filter(({ held }) => held !== null).map((one, i) => ({ one, i })).sort((a, b) => rank(a.one) - rank(b.one) || a.i - b.i).slice(0, MOST).map(({ one }) => nodeOf(one));
 
   const launched = groups.filter((group) => group.launch);

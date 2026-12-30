@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { type Cut, type Own, ownTrades } from "@/lib/candles";
+import { AT_ONCE } from "@/lib/forensics/report";
 import type { Market } from "@/lib/market";
 import type { SafetyReport } from "@/lib/more";
 import { createStore } from "@/lib/store";
@@ -13,8 +14,6 @@ import type { ChartLine, ChartMarkEvent, Drawing, MarkRole } from "./draw";
 const CREATOR_POLL_MS = 30_000;
 /** Minimum USD size for whale markers when enabled. */
 const WHALE_MIN_USD = 1_000;
-/** Maximum slot delta from token birth for classifying early sniper wallets from forensics. */
-const SNIPER_MAX_SLOT_DELTA = 12;
 const STORAGE_KEY = "blood:chart:overlays";
 
 export type OverlayMarks = Record<MarkRole, boolean>;
@@ -257,7 +256,7 @@ export function Overlays({
     for (const node of nodes) {
       if (node.isHub) continue;
       if (creatorWallets.has(node.address) || bundlerWallets.has(node.address)) continue;
-      if (node.slotDelta !== null && node.slotDelta >= 0 && node.slotDelta <= SNIPER_MAX_SLOT_DELTA) {
+      if (node.slotDelta !== null && node.slotDelta >= 0 && node.slotDelta <= AT_ONCE) {
         set.add(node.address);
       }
     }

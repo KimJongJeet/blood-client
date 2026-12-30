@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { LIMITS } from "../src/lib/forensics/report.ts";
 import type { ForensicsReport, FunderKind } from "../src/lib/forensics-read.ts";
 import { backerOf, type Facts, marketOf, type Standing, scoreSafety } from "../src/lib/risk.ts";
 
@@ -74,9 +75,9 @@ test("a coin that is traded on exchanges, or in pools that nobody here reads, is
   const facts: Partial<Facts> = { top10Pct: 81.31, top1Pct: 63.14, devPct: null, snipersPct: null, locked: 1.5, lockKind: "unlocked" };
   const trump = of({ ...facts, market: { ...HEALTHY, money: 2_462_000, only: false, seen: false, cap: 750_640_000, top: 775_000_000, hour: null, quiet: null } });
   assert.equal(trump.score, 70);
-  assert.deepEqual(names(trump), ["Top 10 hold a lot", "One wallet holds a lot"]);
+  assert.deepEqual(names(trump), ["Top 10 hold 81%", "One wallet holds 63%"]);
   // The same coin if its pools were all there is.
-  assert.deepEqual(names(of({ ...facts, market: { ...HEALTHY, money: 2_462_000, cap: 750_640_000 } })), ["Liquidity can be pulled", "Top 10 hold a lot", "One wallet holds a lot", "Low liquidity for its cap"]);
+  assert.deepEqual(names(of({ ...facts, market: { ...HEALTHY, money: 2_462_000, cap: 750_640_000 } })), ["Liquidity can be pulled", "Top 10 hold 81%", "One wallet holds 63%", "Low liquidity for its cap"]);
   assert.equal(at({ money: 20, only: false }).score, 0);
 });
 
@@ -122,11 +123,12 @@ test("what somebody is still allowed to do with a coin counts by itself", () => 
     [{ locked: 50, lockKind: "unlocked" }, 21, "Liquidity is partly unlocked", false],
     [{ mutable: true }, 5, "Name can change", false],
     [{ closeAuthority: true }, 5, "Mint can be closed", false],
-    [{ top10Pct: 65 }, 45, "Top 10 hold a lot", true],
-    [{ top10Pct: 35 }, 6, "Top 10 hold a lot", false],
-    [{ top1Pct: 30 }, 36, "One wallet holds a lot", true],
-    [{ devPct: 15 }, 28, "Creator holds a lot", true],
-    [{ snipersPct: 20 }, 30, "Snipers hold a lot", true],
+    [{ top10Pct: 75 }, 45, "Top 10 hold 75%", true],
+    [{ top10Pct: 65 }, 35, "Top 10 hold 65%", true],
+    [{ top10Pct: 38.4 }, 8, "Top 10 hold 38%", false],
+    [{ top1Pct: 30 }, 36, "One wallet holds 30%", true],
+    [{ devPct: 15 }, 25, "Creator holds 15%", true],
+    [{ snipersPct: 20 }, 18, "Snipers hold 20%", false],
   ];
   for (const [facts, score, name, bad] of alone) {
     const one = of(facts);
@@ -134,7 +136,7 @@ test("what somebody is still allowed to do with a coin counts by itself", () => 
     assert.deepEqual(one.risks.map((risk) => [risk.name, risk.bad]), [[name, bad]]);
     assert.ok(one.risks[0].says.length > 20, name);
   }
-  for (const none of [{ transferFeePct: 0 }, { locked: 80, lockKind: "unlocked" as const }, { locked: 0, lockKind: null }, { top10Pct: 30 }, { top1Pct: 10 }, { devPct: 4 }, { snipersPct: 4 }]) assert.equal(of(none).score, 0);
+  for (const none of [{ transferFeePct: 0 }, { locked: 80, lockKind: "unlocked" as const }, { locked: 0, lockKind: null }, { top10Pct: 34 }, { top1Pct: 10 }, { devPct: 4 }, { snipersPct: 9 }]) assert.equal(of(none).score, 0);
 });
 
 test("a second thing takes its part of what the first has left, the heaviest is said first, and eight are enough", () => {
@@ -145,13 +147,13 @@ test("a second thing takes its part of what the first has left, the heaviest is 
 
   const all = of({
     mintable: true, freezable: true, mutable: true, transferFeePct: 12, permanentDelegate: true, transferHook: true, defaultFrozen: true, closeAuthority: true,
-    locked: 0, lockKind: "unlocked", top10Pct: 65, top1Pct: 30, devPct: 15, snipersPct: 20, market: { ...HEALTHY, money: 0, hour: 0 },
+    locked: 0, lockKind: "unlocked", top10Pct: 65, top1Pct: 30, devPct: 15, snipersPct: 25, market: { ...HEALTHY, money: 0, hour: 0 },
     forensics: people({ groups: [24.5, 33.2], launch: { groups: 1, wallets: 6, took: 31, held: 24.5, passed: 0 }, fresh: [8, 40] }),
   });
   assert.equal(all.score, 100);
   assert.equal(all.risks.length, 8);
   assert.ok(all.risks.every(({ bad }) => bad));
-  assert.deepEqual(names(all).slice(0, 2), ["Coins can be taken back", "Bundle still holds"]);
+  assert.deepEqual(names(all).slice(0, 2), ["Coins can be taken back", "Bundle still holds 25%"]);
 });
 
 test("a launch bundle weighs by what it dumped and by what it still has", () => {
@@ -164,12 +166,12 @@ test("a launch bundle weighs by what it dumped and by what it still has", () => 
   assert.deepEqual(sold.risks, [{ name: "Bundled and dumped", bad: true, says: "9 wallets bundled 30% of it at the launch. They have sold all of it." }]);
 
   const some = scored({ groups: 1, wallets: 4, took: 12, held: 3.1, passed: 0 });
-  assert.equal(some.score, 16);
-  assert.deepEqual(some.risks, [{ name: "Bundle still holds", bad: false, says: "4 wallets bundled 12% of it at the launch. They hold 3.1% now." }]);
+  assert.equal(some.score, 18);
+  assert.deepEqual(some.risks, [{ name: "Bundle still holds 3%", bad: false, says: "4 wallets bundled 12% of it at the launch. They hold 3.1% now." }]);
 
   // Whoever got the coins from those who bundled holds them for them.
   const passed = scored({ groups: 1, wallets: 4, took: 12, held: 3, passed: 6.5 });
-  assert.equal(passed.score, 29);
+  assert.equal(passed.score, 30);
   assert.equal(passed.risks[0].bad, true);
   assert.match(passed.risks[0].says, /They hold 3% now, and 6\.5% lies with wallets they sent coins to\./);
 
@@ -178,26 +180,45 @@ test("a launch bundle weighs by what it dumped and by what it still has", () => 
   assert.equal(all.risks[0].bad, true);
 });
 
+test("a figure that is orange above has its word below, and one that is red is bad", () => {
+  const facts: Record<keyof typeof LIMITS, (share: number) => Partial<Facts>> = {
+    top10: (top10Pct) => ({ top10Pct }),
+    maker: (devPct) => ({ devPct }),
+    snipers: (snipersPct) => ({ snipersPct }),
+    left: (held) => ({ forensics: people({ groups: [held], launch: { groups: 1, wallets: 3, took: held, held, passed: 0 } }) }),
+    linked: (held) => ({ forensics: people({ groups: [held] }) }),
+    fresh: (held) => ({ forensics: people({ fresh: [3, held] }) }),
+  };
+  for (const name of Object.keys(facts) as (keyof typeof LIMITS)[]) {
+    const [orange, red] = LIMITS[name];
+    const said = (share: number) => of(facts[name](share)).risks.map(({ bad }) => bad);
+    assert.deepEqual([said(orange - 0.1), said(orange), said(red - 0.1), said(red)], [[], [false], [false], [true]], name);
+  }
+  // SOCK on December 31, 2026: it said 0, and that nothing was found against it, below 7.32% in orange.
+  const sock = of({ top10Pct: 17.2, forensics: people({ groups: [7.09, 0.23] }), market: { ...HEALTHY, money: 41_600, cap: 310_000, top: 525_000 } });
+  assert.deepEqual([sock.score, sock.risks], [8, [{ name: "Linked wallets hold 7%", bad: false, says: "2 groups of wallets that belong together hold 7.3% of it." }]]);
+});
+
 test("linked and new wallets count beside the launch bundle, and nobody twice", () => {
   const scored = (groups: number[], launch?: Launch) => of({ forensics: people({ groups, launch }) });
   assert.deepEqual(scored([2, 1.9]).risks, []);
   const many = scored([14.5]);
-  assert.equal(many.score, 17);
-  assert.deepEqual(many.risks, [{ name: "Linked wallets hold a lot", bad: false, says: "1 group of wallets that belong together holds 14.5% of it." }]);
+  assert.equal(many.score, 24);
+  assert.deepEqual(many.risks, [{ name: "Linked wallets hold 15%", bad: false, says: "1 group of wallets that belong together holds 14.5% of it." }]);
   const most = scored([20, 13.2]);
   assert.equal(most.score, 45);
-  assert.deepEqual(most.risks, [{ name: "Linked wallets hold a lot", bad: true, says: "2 groups of wallets that belong together hold 33.2% of it." }]);
+  assert.deepEqual(most.risks, [{ name: "Linked wallets hold 33%", bad: true, says: "2 groups of wallets that belong together hold 33.2% of it." }]);
 
   // The first group is the launch bundle: what it holds is said once.
   const both = scored([24, 10], { groups: 1, wallets: 6, took: 26, held: 24, passed: 0 });
-  assert.equal(both.score, 68);
-  assert.deepEqual(names(both), ["Bundle still holds", "Linked wallets hold a lot"]);
+  assert.equal(both.score, 70);
+  assert.deepEqual(names(both), ["Bundle still holds 24%", "Linked wallets hold 10%"]);
   assert.match(both.risks[1].says, /^1 group .* holds 10% of it\.$/);
 
   const fresh = of({ forensics: people({ fresh: [8, 22] }) });
-  assert.equal(fresh.score, 14);
-  assert.deepEqual(fresh.risks, [{ name: "New wallets hold a lot", bad: false, says: "8 wallets that got their first SOL less than a day before buying hold 22% of it." }]);
-  assert.deepEqual(of({ forensics: people({ fresh: [1, 40] }) }).risks, [{ name: "New wallets hold a lot", bad: true, says: "1 wallet that got its first SOL less than a day before buying holds 40% of it." }]);
+  assert.equal(fresh.score, 29);
+  assert.deepEqual(fresh.risks, [{ name: "New wallets hold 22%", bad: true, says: "8 wallets that got their first SOL less than a day before buying hold 22% of it." }]);
+  assert.deepEqual(of({ forensics: people({ fresh: [1, 40] }) }).risks, [{ name: "New wallets hold 40%", bad: true, says: "1 wallet that got its first SOL less than a day before buying holds 40% of it." }]);
 });
 
 test("a creator whose first SOL came out of a mixer or over a bridge, itself or one wallet before", () => {

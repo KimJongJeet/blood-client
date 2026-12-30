@@ -311,6 +311,19 @@ test("looking back, everybody has what he had then, and at the end what he has n
   assert.equal(pastOf(see({ ...some, movesSince: null }, [])), null);
 });
 
+test("early is the first minute, however fast the slots go by", () => {
+  const early = (some: Record<string, unknown>) => {
+    const wallets = [100, 150, 151, 277, 278].map((after, i) => trader(i + 1, { firstSlot: BORN + after }));
+    const report = asReport(see({ wallets, ...some }, [1, 2, 3, 4, 5].map((who) => has(who, 9_000 - who))));
+    return report.nodes.flatMap(({ slotDelta }) => slotDelta ?? []);
+  };
+  assert.deepEqual(early({ known: LAUNCH + 4_000, knownSlot: BORN + 10_000 }), [100, 150]);
+  assert.deepEqual(early({ known: LAUNCH + 2_163, knownSlot: BORN + 10_000 }), [100, 150, 151, 277]);
+  // Of a coin that is a few seconds old nobody can measure it, so it is what it was over two days.
+  assert.deepEqual(early({ known: LAUNCH + 9, knownSlot: BORN + 20 }), [100, 150, 151, 277]);
+  assert.deepEqual(early({}), [100, 150, 151, 277]);
+});
+
 test("the rest of the page gets the same groups, numbers and shares as the map", () => {
   const picture = see({
     groups: [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]]), together("tx", 2, [2], [[4, 30_000, 1, 0], [5, 30_000, 1, 0]], { slot: BORN + 900, at: LAUNCH + 360 })],

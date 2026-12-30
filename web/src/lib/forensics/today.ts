@@ -1,5 +1,5 @@
 import { isAddress, list, number, record, whole } from "../market-read.ts";
-import type { Books, Bought, Move, Trader } from "./books.ts";
+import { type Books, type Bought, type Move, paceOf, type Trader } from "./books.ts";
 
 // Until the engine has its page about bundles: the same books out of its older pages. They know the signature of every trade,
 // so whoever bought in one transaction is found. A bundle of several transactions is not, and nobody knows whom else a funder paid.
@@ -27,10 +27,8 @@ export function booksOfToday(mint: string, forensics: unknown, trades: readonly 
     const wallets = new Set(buys.map(({ wallet }) => wallet));
     if (wallets.size < 2) return [];
     const [{ at }] = buys;
-    // The page gives seconds, and four slots go by in most of them.
-    const slot = born === null || launched === null ? 0 : born + Math.round((at - launched) * 2.5);
     return [{
-      id: signature, kind: "tx", slot, at, txs: 1, signatures: [signature], payers: [], tip: null, tips: 0, maker: maker !== null && wallets.has(maker), of: wallets.size,
+      id: signature, kind: "tx", at, txs: 1, signatures: [signature], payers: [], tip: null, tips: 0, maker: maker !== null && wallets.has(maker), of: wallets.size,
       coins: buys.reduce((sum, { coins }) => sum + coins, 0), paid: buys.reduce((sum, { money }) => sum + money, 0),
       buys: buys.map(({ wallet, coins, money }) => ({ wallet, coins, paid: money, by: 0 })),
     }];
@@ -53,6 +51,7 @@ export function booksOfToday(mint: string, forensics: unknown, trades: readonly 
       part: !all, first: one.first ?? at, firstSignature: one.firstSignature ?? signature,
     });
   }
+  const launch = known ? { slot: born, at: launched ?? 0, signature: rows[0].signature } : null;
   const order = [...traders.keys()];
   const place = new Map(order.map((wallet, i) => [wallet, i]));
   return {
@@ -63,7 +62,8 @@ export function booksOfToday(mint: string, forensics: unknown, trades: readonly 
     maker,
     supply,
     price,
-    launch: known ? { slot: born, at: launched ?? 0, signature: rows[0].signature } : null,
+    launch,
+    pace: paceOf(launch, whole(page.knownSlot), whole(page.known)),
     seen: { tx: known, bundle: false },
     groups,
     traders: [...traders.values()],

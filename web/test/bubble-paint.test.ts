@@ -4,7 +4,7 @@ import test from "node:test";
 import type { Bubble, Group, Knot, Link, Picture } from "../src/lib/forensics/judge.ts";
 import { TIES_BY_WEIGHT } from "../src/lib/forensics/judge.ts";
 import { fit, keep, lay, type Map2D } from "../src/lib/forensics/lay.ts";
-import { type Aim, paint, type Scene, under } from "../src/lib/forensics/paint.ts";
+import { type Aim, numberAt, paint, type Scene, seen, under } from "../src/lib/forensics/paint.ts";
 
 // The browser throws at a circle with a radius below zero, and one such circle once took the whole page of a coin with it.
 // So the map is painted here on a canvas that is as strict as the browser and stricter, at every size that the page has.
@@ -42,9 +42,11 @@ const RADII: Record<string, number[]> = { arc: [2], arcTo: [4], ellipse: [2, 3],
 /** A canvas that throws at everything that is no number, and at every radius below zero. */
 function strict() {
   const calls = new Map<string, number>();
+  const texts: [text: string, x: number, y: number][] = [];
   const context = new Proxy({} as Record<string, unknown>, {
     get: (_, name: string) => (...given: unknown[]) => {
       calls.set(name, (calls.get(name) ?? 0) + 1);
+      if (name === "fillText") texts.push(given as [string, number, number]);
       given.flat().forEach((one, i) => {
         if (typeof one === "number" && !Number.isFinite(one)) throw new TypeError(`${name}: argument ${i} is ${one}`);
         if (typeof one === "number" && one < 0 && RADII[name]?.includes(i)) throw new RangeError(`IndexSizeError: ${name}: the radius provided (${one}) is negative`);
@@ -56,7 +58,7 @@ function strict() {
       return true;
     },
   });
-  return { context: context as unknown as CanvasRenderingContext2D, calls };
+  return { context: context as unknown as CanvasRenderingContext2D, calls, texts };
 }
 
 type Look = Pick<Scene, "aim" | "group" | "tied" | "shares">;
@@ -104,6 +106,31 @@ test("while newcomers grow into the map, and after trades that moved nobody, it 
     const after = keep(map, sold, 300 / 130, false);
     if (after) assert.doesNotThrow(() => draw(sold, after, 300, 130, false, 1, PLAIN), `${picture.mint}, all sold`);
   }
+});
+
+test("the number of a wallet lies in what it has, or beside a dot that is too small for it, and never on it", () => {
+  // The creator has next to nothing left of 6 %, the second still has all, and the third next to nothing of 6 %.
+  const picture = pictureOf({ name: "dots", bubbles: [[0.02, 6, 0, 1], [6, 6, 0, 0], [0.03, 6, 0, 0], [0.04, 0.05, 0, 0]], groups: [[0, [0, 1, 2, 3]]], knots: [], links: [[0, 1, 2], [2, 1, 2], [3, 1, 2]] });
+  const map = lay(picture, 505, 420, true);
+  const { context, texts } = strict();
+  const scene: Scene = { picture, map, camera: fit(map, 505, 420, true), width: 505, height: 420, font: "Inter", words: true, ...PLAIN };
+  paint(context, scene);
+  const far = (i: number, text: string) => {
+    const [, x, y] = texts.find(([one]) => one === text)!;
+    const spot = seen(scene, map.spots.get(`dots${i}`)!);
+    assert.ok(Math.abs(x - spot.x) < 1 && Math.abs(y - spot.y) + 5 < spot.r, `${text} lies in the ring`);
+    return y - spot.y;
+  };
+  assert.ok(far(0, "0.02%") < -8, "the creator's stands above, for the star lies below");
+  assert.ok(far(2, "0.03%") > 8);
+  assert.ok(Math.abs(far(1, "6.0%")) < 2);
+  assert.equal(texts.some(([text]) => text === "0.04%"), false);
+  for (let inner = 1; inner < 60; inner += 0.5)
+    for (let ring = inner; ring < 90; ring += 0.5) {
+      const place = numberAt(5, inner, ring);
+      if (place?.off) assert.ok(place.off - place.size * 0.37 >= inner + 2.9 && place.off + place.size * 0.37 < ring);
+      else if (place) assert.ok(5 * place.size * 0.56 <= inner * 1.72);
+    }
 });
 
 test("everybody who holds the coin is drawn, and every group has its sign", () => {

@@ -1,4 +1,5 @@
 import type { ForensicsReport } from "./forensics-read.ts";
+import { LIMITS } from "./forensics/report.ts";
 import { list, number, record } from "./market-read.ts";
 import { age, dollars } from "./money.ts";
 import { readCoins, readOurCandles, readOurPools } from "./ours-read.ts";
@@ -100,6 +101,10 @@ const share = (value: number) => `${Number(value.toFixed(value < 1 ? 2 : 1))}%`;
 const [LEAST, BAD] = [5, 25];
 /** Above this nobody takes a coin for a safe one. */
 const LOOKS_SAFE = 30;
+/** What somebody holds takes as much as is worth a word where its figure turns orange, and as much as is bad where it turns red. */
+const held = (value: number, [orange, red]: readonly [number, number], most: number) => (value < orange ? 0 : Math.min(LEAST + ((value - orange) / (red - orange)) * (BAD - LEAST), most));
+/** In a name stands about how much it is, and in the sentence exactly. */
+const about = (value: number) => `${Math.round(value)}%`;
 
 type Take = (weight: number, name: string, says: string) => void;
 
@@ -151,22 +156,22 @@ function weigh({ forensics, market, defaultFrozen, closeAuthority, ...facts }: F
   const left = launch ? launch.held + launch.passed : 0;
   if (launch) {
     const now = left < 0.005 ? "They have sold all of it." : `They hold ${share(launch.held)} now${launch.passed >= 0.005 ? `, and ${share(launch.passed)} lies with wallets they sent coins to` : ""}.`;
-    take(both(65 * slope(left, 1, 20), 45 * slope(launch.took - left, 3, 30)), left < launch.took / 10 ? "Bundled and dumped" : "Bundle still holds", `${launch.wallets} wallets bundled ${share(launch.took)} of it at the launch. ${now}`);
+    take(both(held(left, LIMITS.left, 65), 45 * slope(launch.took - left, 3, 30)), left < launch.took / 10 ? "Bundled and dumped" : `Bundle still holds ${about(left)}`, `${launch.wallets} wallets bundled ${share(launch.took)} of it at the launch. ${now}`);
   }
 
   // Who can sell a lot at once.
   if (forensics) {
     const groups = Math.max(forensics.clusters.length - (launch?.groups ?? 0), 0);
     const linked = groups ? Math.max(forensics.clusteredPct - left, 0) : 0;
-    take(45 * slope(linked, 5, 30), "Linked wallets hold a lot", `${groups} ${groups === 1 ? "group" : "groups"} of wallets that belong together ${groups === 1 ? "holds" : "hold"} ${share(linked)} of it.`);
+    take(held(linked, LIMITS.linked, 45), `Linked wallets hold ${about(linked)}`, `${groups} ${groups === 1 ? "group" : "groups"} of wallets that belong together ${groups === 1 ? "holds" : "hold"} ${share(linked)} of it.`);
     const { count, pct } = forensics.freshWallets;
-    take(30 * slope(pct, 10, 35), "New wallets hold a lot", `${count} ${count === 1 ? "wallet that got its" : "wallets that got their"} first SOL less than a day before buying ${count === 1 ? "holds" : "hold"} ${share(pct)} of it.`);
+    take(held(pct, LIMITS.fresh, 30), `New wallets hold ${about(pct)}`, `${count} ${count === 1 ? "wallet that got its" : "wallets that got their"} first SOL less than a day before buying ${count === 1 ? "holds" : "hold"} ${share(pct)} of it.`);
   }
   const { top10Pct, top1Pct, devPct, snipersPct, locked, transferFeePct } = facts;
-  if (top10Pct !== null) take(45 * slope(top10Pct, 30, 65), "Top 10 hold a lot", `The ten largest wallets hold ${share(top10Pct)} of it.`);
-  if (top1Pct !== null) take(45 * slope(top1Pct, 10, 35), "One wallet holds a lot", `The largest wallet holds ${share(top1Pct)} of it.`);
-  if (devPct !== null) take(40 * slope(devPct, 4, 20), "Creator holds a lot", `The creator still holds ${share(devPct)} of it.`);
-  if (snipersPct !== null) take(30 * slope(snipersPct, 4, 20), "Snipers hold a lot", `Those who bought in the first moments hold ${share(snipersPct)} of it.`);
+  if (top10Pct !== null) take(held(top10Pct, LIMITS.top10, 45), `Top 10 hold ${about(top10Pct)}`, `The ten largest wallets hold ${share(top10Pct)} of it.`);
+  if (top1Pct !== null) take(45 * slope(top1Pct, 10, 35), `One wallet holds ${about(top1Pct)}`, `The largest wallet holds ${share(top1Pct)} of it.`);
+  if (devPct !== null) take(held(devPct, LIMITS.maker, 40), `Creator holds ${about(devPct)}`, `The creator still holds ${share(devPct)} of it.`);
+  if (snipersPct !== null) take(held(snipersPct, LIMITS.snipers, 30), `Snipers hold ${about(snipersPct)}`, `Those who bought in the first moments hold ${share(snipersPct)} of it.`);
 
   // What somebody is still allowed to do with it.
   if (facts.permanentDelegate) take(70, "Coins can be taken back", "One address can move or burn the coins of every wallet.");
