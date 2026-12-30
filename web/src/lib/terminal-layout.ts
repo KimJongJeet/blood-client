@@ -15,7 +15,7 @@ export const ALL_TERMINAL_TABS: readonly (readonly [id: TerminalTab, label: stri
   Object.freeze(["holders", "Holders"] as const),
   Object.freeze(["traders", "Traders"] as const),
   Object.freeze(["early", "Early"] as const),
-  Object.freeze(["clusters", "Clusters"] as const),
+  Object.freeze(["clusters", "Bubble map"] as const),
   Object.freeze(["dev", "Dev"] as const),
   Object.freeze(["pools", "Pools"] as const),
   Object.freeze(["blocks", "Blocks"] as const),

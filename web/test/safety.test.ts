@@ -22,8 +22,9 @@ const CLEAN_BASE = {
 const EMPTY_BUCKET: ForensicsBucket = { count: 0, pct: 0, wallets: [] };
 
 function buildDetectiveForensics(overrides: {
-  multiHopTrees?: { count: number; pct: number };
-  syncWaves?: { count: number; pct: number };
+  launch?: NonNullable<ForensicsReport["launch"]>;
+  /** What each group of wallets that belong together holds. */
+  groups?: number[];
   creatorFunder?: {
     address: string;
     label: string | null;
@@ -43,28 +44,11 @@ function buildDetectiveForensics(overrides: {
     hiddenSplits: EMPTY_BUCKET,
     freshWallets: EMPTY_BUCKET,
     bridgeFunded: EMPTY_BUCKET,
-    clusteredPct: 0,
-    clusters: [],
+    clusteredPct: (overrides.groups ?? []).reduce((sum, held) => sum + held, 0),
+    clusters: (overrides.groups ?? []).map((totalPct, i) => ({ id: i + 1, kind: "transfer" as const, label: `Group ${i + 1}`, root: null, wallets: [], totalPct, count: 2 })),
     nodes: [],
     edges: [],
-    ...(overrides.multiHopTrees
-      ? {
-          multiHopTrees: {
-            count: overrides.multiHopTrees.count,
-            pct: overrides.multiHopTrees.pct,
-            wallets: [],
-          },
-        }
-      : {}),
-    ...(overrides.syncWaves
-      ? {
-          syncWaves: {
-            count: overrides.syncWaves.count,
-            pct: overrides.syncWaves.pct,
-            wallets: [],
-          },
-        }
-      : {}),
+    launch: overrides.launch ?? null,
     ...(overrides.creatorFunder !== undefined ? { creatorFunder: overrides.creatorFunder } : {}),
   };
 }
@@ -77,86 +61,61 @@ function assertNoVendorMentions(report: ReturnType<typeof scoreSafety>): void {
   }
 }
 
-test("scoreSafety flags 2-hop funding trees and severe multi-hop sybil networks cleanly", () => {
-  // Below thresholds (pct < 3 or count < 2) should add zero risk.
-  const tinyPct = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ multiHopTrees: { count: 3, pct: 2.9 } }),
-  });
-  assert.equal(tinyPct.score, 0);
-  assert.deepEqual(tinyPct.risks, []);
+test("a launch bundle weighs as much as is left of it", () => {
+  const scored = (launch: NonNullable<ForensicsReport["launch"]>) => {
+    const left = launch.held + launch.passed;
+    return scoreSafety({ ...CLEAN_BASE, forensics: buildDetectiveForensics({ launch, groups: [left] }) });
+  };
 
-  const singleWallet = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ multiHopTrees: { count: 1, pct: 15 } }),
-  });
-  assert.equal(singleWallet.score, 0);
-  assert.deepEqual(singleWallet.risks, []);
+  // Next to nothing was bought together, and it is sold.
+  const tiny = scored({ groups: 1, wallets: 2, took: 1.4, held: 0, passed: 0 });
+  assert.equal(tiny.score, 0);
+  assert.deepEqual(tiny.risks, []);
 
-  // Warning tier: >= 2 wallets and 3%..9.99% supply.
-  const warnTree = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ multiHopTrees: { count: 4, pct: 6.5 } }),
-  });
-  assert.equal(warnTree.score, 12);
-  assert.equal(warnTree.risks.length, 1);
-  assert.equal(warnTree.risks[0].bad, false);
-  assert.equal(warnTree.risks[0].name, "2-hop funding tree");
-  assert.match(warnTree.risks[0].says, /4 wallets.*2-hop funder.*6\.5%/);
-  assertNoVendorMentions(warnTree);
+  // Much was bundled, but nobody can sell it any more.
+  const sold = scored({ groups: 3, wallets: 9, took: 30, held: 0, passed: 0 });
+  assert.equal(sold.score, 5);
+  assert.deepEqual(sold.risks, [{ name: "Launch was bundled", bad: false, says: "9 wallets bundled 30% of supply at the launch. They have sold all of it." }]);
 
-  // Severe tier: >= 2 wallets and >= 10% supply.
-  const severeTree = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ multiHopTrees: { count: 7, pct: 18.4 } }),
-  });
-  assert.equal(severeTree.score, 25);
-  assert.equal(severeTree.risks.length, 1);
-  assert.equal(severeTree.risks[0].bad, true);
-  assert.equal(severeTree.risks[0].name, "Multi-hop sybil network");
-  assert.match(severeTree.risks[0].says, /7 wallets.*2-hop funder.*18\.4%/);
-  assertNoVendorMentions(severeTree);
+  const some = scored({ groups: 1, wallets: 4, took: 12, held: 3.1, passed: 0 });
+  assert.equal(some.score, 10);
+  assert.deepEqual(some.risks.map(({ name, bad }) => [name, bad]), [["Launch bundle still holds", false]]);
+  assert.match(some.risks[0].says, /4 wallets bundled 12% of supply at the launch\. They hold 3\.1% now\./);
+
+  // Whoever got the coins from those who bundled holds them for them.
+  const passed = scored({ groups: 1, wallets: 4, took: 12, held: 3, passed: 6.5 });
+  assert.equal(passed.score, 18);
+  assert.equal(passed.risks[0].bad, true);
+  assert.match(passed.risks[0].says, /They hold 3% now, and 6\.5% lies with wallets they sent coins to\./);
+
+  const all = scored({ groups: 2, wallets: 12, took: 27, held: 24, passed: 0 });
+  assert.equal(all.score, 30);
+  assert.equal(all.risks[0].bad, true);
+  assertNoVendorMentions(all);
 });
 
-test("scoreSafety flags synchronized buy waves at warning and severe thresholds", () => {
-  // Below thresholds (count < 3 or pct < 3) should add zero risk.
-  const twoWallets = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ syncWaves: { count: 2, pct: 12 } }),
-  });
-  assert.equal(twoWallets.score, 0);
-  assert.deepEqual(twoWallets.risks, []);
+test("linked wallets count beside the launch bundle, and never twice", () => {
+  const scored = (groups: number[], launch?: NonNullable<ForensicsReport["launch"]>) => scoreSafety({ ...CLEAN_BASE, forensics: buildDetectiveForensics({ groups, launch }) });
 
-  const lowPct = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ syncWaves: { count: 5, pct: 2.5 } }),
-  });
-  assert.equal(lowPct.score, 0);
-  assert.deepEqual(lowPct.risks, []);
+  assert.deepEqual(scored([2, 1.9]).risks, []);
 
-  // Warning tier: >= 3 wallets and 3%..9.99%.
-  const warnWave = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ syncWaves: { count: 4, pct: 7.2 } }),
-  });
-  assert.equal(warnWave.score, 10);
-  assert.equal(warnWave.risks.length, 1);
-  assert.equal(warnWave.risks[0].bad, false);
-  assert.equal(warnWave.risks[0].name, "Synchronized buy wave");
-  assert.match(warnWave.risks[0].says, /4 wallets.*7\.2%/);
-  assertNoVendorMentions(warnWave);
+  const few = scored([3, 3.5]);
+  assert.equal(few.score, 6);
+  assert.deepEqual(few.risks, [{ name: "Linked wallets", bad: false, says: "2 groups of wallets that belong together hold 6.5% of supply." }]);
 
-  // Severe tier: >= 3 wallets and >= 10%.
-  const severeWave = scoreSafety({
-    ...CLEAN_BASE,
-    forensics: buildDetectiveForensics({ syncWaves: { count: 6, pct: 14.8 } }),
-  });
-  assert.equal(severeWave.score, 20);
-  assert.equal(severeWave.risks.length, 1);
-  assert.equal(severeWave.risks[0].bad, true);
-  assert.equal(severeWave.risks[0].name, "Synchronized buy wave");
-  assert.match(severeWave.risks[0].says, /6 wallets.*14\.8%/);
-  assertNoVendorMentions(severeWave);
+  const many = scored([14.5]);
+  assert.equal(many.score, 12);
+  assert.match(many.risks[0].says, /^1 group of wallets that belong together holds 14\.5% of supply\.$/);
+
+  const most = scored([20, 13.2]);
+  assert.equal(most.score, 25);
+  assert.equal(most.risks[0].bad, true);
+
+  // The first group is the launch bundle: what it holds is said once.
+  const both = scored([24, 5], { groups: 1, wallets: 6, took: 26, held: 24, passed: 0 });
+  assert.equal(both.score, 36);
+  assert.deepEqual(both.risks.map(({ name }) => name), ["Launch bundle still holds", "Linked wallets"]);
+  assert.match(both.risks[1].says, /^1 group .* holds 5% of supply\.$/);
 });
 
 test("scoreSafety flags creator funded via mixer (bad) or bridge (warn) across Hop-1 and Hop-2", () => {
@@ -271,12 +230,12 @@ test("scoreSafety flags creator funded via mixer (bad) or bridge (warn) across H
   assert.equal(normalCex.score, 0);
   assert.deepEqual(normalCex.risks, []);
 
-  // Combined severe 2-hop sybil + sync wave + mixer-funded creator all stack and sort cleanly.
+  // A bundle that still holds, linked wallets and a creator paid by a mixer all stack and sort cleanly.
   const combined = scoreSafety({
     ...CLEAN_BASE,
     forensics: buildDetectiveForensics({
-      multiHopTrees: { count: 5, pct: 15 }, // +25 bad
-      syncWaves: { count: 4, pct: 11 }, // +20 bad
+      launch: { groups: 1, wallets: 5, took: 22, held: 21, passed: 0 }, // +30 bad
+      groups: [21, 26], // +25 bad
       creatorFunder: {
         address: "4AV2Qzp3N4c9RfzyEbNZs2wqWfW4EwKnnxFAZCndvfGh",
         label: "Privacy Cash",
@@ -289,7 +248,7 @@ test("scoreSafety flags creator funded via mixer (bad) or bridge (warn) across H
       }, // +25 bad
     }),
   });
-  assert.equal(combined.score, 70);
+  assert.equal(combined.score, 80);
   assert.equal(combined.risks.length, 3);
   assert.ok(combined.risks.every((r) => r.bad === true));
   assertNoVendorMentions(combined);

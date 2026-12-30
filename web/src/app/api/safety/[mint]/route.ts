@@ -3,7 +3,8 @@ import { accountOf, TOKEN, TOKEN_2022, WSOL } from "@/lib/amm";
 import { bloodGetMultipleAccounts, bloodGetTokenSupply } from "@/lib/blood-chain";
 import { type BloodSource, mergeBloodSources } from "@/lib/blood-rpc";
 import { parseNodeForensics } from "@/lib/forensics-read";
-import { analyzeCoinForensics } from "@/lib/forensics-server";
+import { asReport } from "@/lib/forensics/report";
+import { readPicture } from "@/lib/forensics/server";
 import { readMarket } from "@/lib/node";
 import { type Ours, readCoins, readOurHolders, readOurPools, stillOnCurve } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
@@ -38,7 +39,6 @@ const DEGRADED_TTL_MS = 10_000;
 const NOT_FOUND_TTL_MS = 10_000;
 const TOP_ACCOUNTS_LIMIT = 20;
 const EXTRA_POOLS_LIMIT = 5;
-const OUR_HOLDERS_LIMIT = 50;
 
 const CACHE_OK = "public, max-age=0, s-maxage=30, stale-while-revalidate=120";
 const CACHE_DEGRADED = "public, max-age=0, s-maxage=10, stale-while-revalidate=30";
@@ -136,11 +136,7 @@ type RawNodeHolder = {
   amount: number;
 };
 
-/**
- * Extracts positive-balance holders from Blood node `/market/holders/<mint>` — using `readOurHolders`
- * when the coin is `whole`, and falling back to raw non-zero wallet rows for older coins so the
- * forensics graph can still merge Blood node holders with live RPC largest accounts.
- */
+/** Positive-balance holders from our node, out of the raw rows for a coin that it has not known from the start. */
 function extractNodeHolders(
   ourHolders: ReturnType<typeof readOurHolders>,
   holdersJson: unknown,
@@ -181,12 +177,15 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const pumpSwapPoolAddr = pumpSwapPoolPda.toBase58();
 
   // Wave 1: query ONLY our Blood node first — zero RPC calls when Blood SVM already holds the full coin state.
-  const [ofRaw, poolsRaw, holdersRaw, forensicsRaw] = await Promise.all([
+  const [ofRaw, poolsRaw, holdersRaw, forensicsRaw, picture] = await Promise.all([
     readMarket(`/market/of/${mint}`, 5),
     readMarket(`/market/pools/${mint}`, 5),
     readMarket(`/market/holders/${mint}`, 5),
     readMarket(`/market/forensics/${mint}`, 5),
+    readPicture(mint).catch(() => null),
   ]);
+  // The same analysis as the map, so that the risk never says anything else.
+  const forensics = picture ? asReport(picture) : null;
 
   const ourPage = readCoins(parseJsonSafe(ofRaw));
   const ours: Ours | null = ourPage?.coins.find((one) => one.market.mint === mint) ?? null;
@@ -202,17 +201,8 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
 
   // Zero-RPC Fast Path: when Blood SVM has seen this coin from Block 0 (`whole`) AND decoded its live
   // mint authorities, Token-2022 extensions, and curve/LP burn state directly from SVM RAM, serve the
-  // entire safety + 2-hop funding forensics report with ZERO RPC calls!
+  // entire safety report with ZERO RPC calls!
   if (hasNodeWholeHolders && ourHolders && nodeSafety && (nodeSafety.lockKind !== null || nodeOnBondingCurve)) {
-    const excludeOwners = new Set<string>([pumpCurveAddr, pumpSwapPoolAddr]);
-    for (const pool of ourPools?.pools ?? []) excludeOwners.add(pool.address);
-    if (ours?.market.pool) excludeOwners.add(ours.market.pool);
-    for (const h of nodeHolders) {
-      if (h.kind === "curve" || h.kind === "pool" || isBurnAddress(h.address) || isLockAccount(h.address)) {
-        excludeOwners.add(h.address);
-      }
-    }
-
     const supplyWhole = nodeForensics?.supply ?? ours?.market.supply ?? null;
     let top10Pct: number | null = ours?.market.top ?? null;
     let top1Pct: number | null = null;
@@ -225,24 +215,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
         top10Pct = Math.min(100, (nonMarket.slice(0, 10).reduce((sum, h) => sum + h.amount, 0) / supplyWhole) * 100);
       }
     }
-
-    const poolMadeAt =
-      ourPools?.pools.reduce<number | null>(
-        (earliest, pool) => (pool.made !== null && (earliest === null || pool.made < earliest) ? pool.made : earliest),
-        null,
-      ) ?? null;
-    const madeAt = ours?.market.made ?? poolMadeAt;
-    const creatorAddress = ours?.market.maker ?? nodeForensics?.maker ?? null;
-
-    const forensics = await analyzeCoinForensics({
-      mint,
-      creator: creatorAddress,
-      madeAt,
-      supply: supplyWhole,
-      excludeOwners,
-      nodeData: nodeForensics,
-      skipRpc: true,
-    }).catch(() => null);
 
     const lockKind = nodeSafety.lockKind ?? (nodeOnBondingCurve ? "curve" : null);
     const locked = lockKind !== null ? (nodeSafety.locked ?? 100) : null;
@@ -284,17 +256,8 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const [mintThere] = coreAccounts ?? [];
   if (!coreAccounts || mintThere === undefined || (mintThere === null && ours)) {
     // Even if every upstream RPC fails simultaneously, serve Blood SVM's own zero-RPC
-    // holder distribution and forensics graph whenever our node tracks this coin.
+    // holder distribution whenever our node tracks this coin.
     if (!ours && !ourPools && nodeHolders.length === 0) return { status: 502 };
-
-    const excludeOwners = new Set<string>([pumpCurveAddr, pumpSwapPoolAddr]);
-    for (const pool of ourPools?.pools ?? []) excludeOwners.add(pool.address);
-    if (ours?.market.pool) excludeOwners.add(ours.market.pool);
-    for (const h of nodeHolders) {
-      if (h.kind === "curve" || h.kind === "pool" || isBurnAddress(h.address) || isLockAccount(h.address)) {
-        excludeOwners.add(h.address);
-      }
-    }
 
     const supplyWhole = nodeForensics?.supply ?? ours?.market.supply ?? null;
     const onBondingCurve = nodeOnBondingCurve;
@@ -310,23 +273,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
         ours?.market.top ??
         Math.min(100, (nonMarket.slice(0, 10).reduce((sum, h) => sum + h.amount, 0) / supplyWhole) * 100);
     }
-
-    const poolMadeAt =
-      ourPools?.pools.reduce<number | null>(
-        (earliest, pool) => (pool.made !== null && (earliest === null || pool.made < earliest) ? pool.made : earliest),
-        null,
-      ) ?? null;
-    const madeAt = ours?.market.made ?? poolMadeAt;
-
-    const forensics = await analyzeCoinForensics({
-      mint,
-      creator: ours?.market.maker ?? nodeForensics?.maker ?? null,
-      madeAt,
-      supply: supplyWhole,
-      excludeOwners,
-      nodeData: nodeForensics,
-      skipRpc: true,
-    }).catch(() => null);
 
     const lockKind = nodeSafety?.lockKind ?? (onBondingCurve ? "curve" : null);
     const report = scoreSafety({
@@ -575,10 +521,8 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     }
   }
 
-  // Always resolve RPC chainHolders when fetched so live shares and discovered DEX/lock exclusions
-  // are available for both concentration metrics and the merged forensics holder list.
+  // Whoever owns one account that counts for the market owns no other one as a person.
   const chainHolders: ChainHolder[] = [];
-  const chainByOwner = new Map<string, bigint>();
   if (largestMintAccounts && mintSafety.supply > 0n) {
     for (const entry of largestMintAccounts) {
       const owner = mintOwners.get(entry.address) ?? null;
@@ -600,10 +544,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       const isExcludedProgram = Boolean(holder.ownerProgram && MARKET_PROGRAMS.has(holder.ownerProgram));
       if (isExcludedAccount || isExcludedOwner || isExcludedProgram) {
         if (holder.owner) excludeOwners.add(holder.owner);
-        continue;
-      }
-      if (holder.owner) {
-        chainByOwner.set(holder.owner, (chainByOwner.get(holder.owner) ?? 0n) + holder.amount);
       }
     }
   }
@@ -657,106 +597,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     top1Pct = concentration.top1Pct;
     if (devPct === null) devPct = concentration.devPct;
   }
-
-  const rawSupplyWhole = mintSafety.supply > 0n ? Number(mintSafety.supply) / 10 ** mintSafety.decimals : null;
-  const supplyWhole =
-    rawSupplyWhole !== null && Number.isFinite(rawSupplyWhole) && rawSupplyWhole > 0
-      ? rawSupplyWhole
-      : (ours?.market.supply ?? null);
-
-  // Build up to 50 real-balance holders for the forensics graph without ever trusting synthetic
-  // `whole === false` pre-tracking balances from Blood node:
-  // - When `hasNodeWholeHolders` is true, Blood node balances are exact from genesis.
-  // - Otherwise combine live `getTokenLargestAccounts` (top 20) + ONE batched `getMultipleAccounts`
-  //   lookup of ATAs for up to 30 extra active Blood-node wallets so older coins still get 35-48
-  //   100% exact on-chain holder balances!
-  const fallbackByOwner = new Map<string, number>();
-  if (hasNodeWholeHolders && supplyWhole && supplyWhole > 0 && nodeHolders.length > 0) {
-    const nodeNonMarket = nodeHolders
-      .filter(
-        (h) =>
-          h.kind === "wallet" &&
-          h.amount > 0 &&
-          !excludeOwners.has(h.address) &&
-          !MARKET_AUTHORITIES.has(h.address) &&
-          !isBurnAddress(h.address) &&
-          !isLockAccount(h.address),
-      )
-      .sort((a, b) => b.amount - a.amount)
-      .slice(0, OUR_HOLDERS_LIMIT);
-    for (const h of nodeNonMarket) {
-      const pct = Math.round(Math.min(100, (h.amount / supplyWhole) * 100) * 1000) / 1000;
-      if (pct > 0) fallbackByOwner.set(h.address, pct);
-    }
-  }
-  if (mintSafety.supply > 0n && chainByOwner.size > 0) {
-    for (const [address, amount] of chainByOwner) {
-      const pct =
-        Math.round(Math.min(100, Number((amount * 1_000_000n) / mintSafety.supply) / 10_000) * 1000) / 1000;
-      if (pct > 0) fallbackByOwner.set(address, pct);
-    }
-  }
-  if (!hasNodeWholeHolders && mintSafety.supply > 0n && nodeHolders.length > 0 && fallbackByOwner.size < OUR_HOLDERS_LIMIT) {
-    const tokenProgram = mintSafety.isToken2022 ? TOKEN_2022 : TOKEN;
-    const extraLimit = chainByOwner.size === 0 ? OUR_HOLDERS_LIMIT : 30;
-    const extraWallets: { owner: string; ata: string }[] = [];
-    for (const h of nodeHolders) {
-      if (extraWallets.length >= extraLimit) break;
-      if (
-        h.kind !== "wallet" ||
-        fallbackByOwner.has(h.address) ||
-        excludeOwners.has(h.address) ||
-        MARKET_AUTHORITIES.has(h.address) ||
-        isBurnAddress(h.address) ||
-        isLockAccount(h.address)
-      ) {
-        continue;
-      }
-      try {
-        const ata = accountOf(new PublicKey(h.address), { mint: mintKey, program: tokenProgram }).toBase58();
-        extraWallets.push({ owner: h.address, ata });
-      } catch {
-        // Ignore malformed addresses.
-      }
-    }
-    if (extraWallets.length > 0) {
-      const extraAccs = await fetchAccountsSafe(
-        extraWallets.map((w) => w.ata),
-        tracker,
-      );
-      if (extraAccs) {
-        for (let i = 0; i < extraWallets.length; i++) {
-          const acc = extraAccs[i];
-          if (!acc) continue;
-          const parsed = parseTokenAccount(bytesOf(acc), acc.owner);
-          if (!parsed || parsed.amount <= 0n) continue;
-          const pct =
-            Math.round(Math.min(100, Number((parsed.amount * 1_000_000n) / mintSafety.supply) / 10_000) * 1000) / 1000;
-          if (pct > 0) fallbackByOwner.set(extraWallets[i].owner, pct);
-        }
-      }
-    }
-  }
-  const fallbackHolders = [...fallbackByOwner.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, OUR_HOLDERS_LIMIT)
-    .map(([address, pct]) => ({ address, pct }));
-  const poolMadeAt =
-    ourPools?.pools.reduce<number | null>(
-      (earliest, pool) => (pool.made !== null && (earliest === null || pool.made < earliest) ? pool.made : earliest),
-      null,
-    ) ?? null;
-  const madeAt = ours?.market.made ?? poolMadeAt;
-
-  const forensics = await analyzeCoinForensics({
-    mint,
-    creator: creatorAddress,
-    madeAt,
-    supply: supplyWhole,
-    excludeOwners,
-    fallbackHolders: fallbackHolders.length > 0 ? fallbackHolders : undefined,
-    nodeData: nodeForensics,
-  }).catch(() => null);
 
   const report = scoreSafety({
     mintable: mintSafety.mintable,

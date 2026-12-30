@@ -11,6 +11,7 @@ import {
 } from "@phosphor-icons/react";
 import { type CSSProperties, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
+import { usePicture } from "@/lib/forensics/use";
 import { plain } from "@/lib/format";
 import { amountOf, useHoldings } from "@/lib/holdings";
 import type { LaunchPage } from "@/lib/launch";
@@ -58,10 +59,10 @@ import { ButtonLink } from "../Button";
 import { Pixels } from "../Pixels";
 import { Way } from "../Way";
 import { Chart } from "./Chart";
-import { ClusterMap, EMPTY_FORENSICS } from "./ClusterMap";
 import { DevTokensTab } from "./DevTokensTab";
 import { EarlyBuyers } from "./EarlyBuyers";
 import { Figures } from "./Figures";
+import { Forensics } from "./forensics/Forensics";
 import { Head } from "./Head";
 import { Holders } from "./Holders";
 import { LiveTape } from "./LiveTape";
@@ -78,6 +79,8 @@ import { EVERY, type Kind, Kinds, Trades } from "./Trades";
 import { WalletInspectorProvider } from "./WalletHoverCard";
 
 const DESKTOP_MEDIA_QUERY = "(min-width: 1280px)";
+
+type Seek = { wallet: string; on: "holders" | "clusters" } | null;
 
 function scrollToRef(ref: RefObject<HTMLElement | null>) {
   const reduced =
@@ -116,6 +119,8 @@ export function CoinPage({ mint }: { mint: string }) {
   const [tab, setTab] = useState<TerminalTab>("holders");
   const [kind, setKind] = useState<Kind>(EVERY);
   const [who, setWho] = useState<string | null>(null);
+  /** The wallet that the map has sent somebody to the holders for, or the other way round. */
+  const [seek, setSeek] = useState<Seek>(null);
   const [ath, setAth] = useState<number | null>(null);
   const [quickOrder, setQuickOrder] = useState<QuickOrder | null>(null);
   const [showTape, setShowTape] = useState(true);
@@ -291,6 +296,7 @@ export function CoinPage({ mint }: { mint: string }) {
   const selectTab = useCallback(
     (next: TerminalTab) => {
       userPickedTabRef.current = true;
+      setSeek(null);
       const resolved =
         isDesktop && showTape && next === "trades"
           ? defaultBottomTab({ isDesktop: true, showTape: true, hasPosition })
@@ -317,6 +323,22 @@ export function CoinPage({ mint }: { mint: string }) {
     setWorkbenchExpand((prev) => prev || "clusters");
     scrollIfStacked(tablesRef);
   }, []);
+
+  const openMap = useCallback(
+    (wallet: string) => {
+      openClusters();
+      setSeek({ wallet, on: "clusters" });
+    },
+    [openClusters],
+  );
+
+  const openRow = useCallback(
+    (wallet: string) => {
+      openTab("holders");
+      setSeek({ wallet, on: "holders" });
+    },
+    [openTab],
+  );
 
   const toggleTape = useCallback(() => {
     const nextShowTape = !showTape;
@@ -557,6 +579,7 @@ export function CoinPage({ mint }: { mint: string }) {
               <Tables
                 mint={mint}
                 symbol={symbol}
+                pair={place?.symbol || "SOL"}
                 market={market}
                 pools={pools}
                 safety={safety}
@@ -575,6 +598,8 @@ export function CoinPage({ mint }: { mint: string }) {
                 who={who}
                 onWho={setWho}
                 onPickWallet={pickWallet}
+                seek={seek}
+                onRow={openRow}
                 showTape={showTape}
                 onToggleTape={toggleTape}
                 expanded={expanded}
@@ -664,7 +689,7 @@ export function CoinPage({ mint }: { mint: string }) {
                   place={place}
                   safety={safety}
                   symbol={symbol}
-                  onOpenClusters={openClusters}
+                  onMap={(wallet) => (wallet ? openMap(wallet) : openClusters())}
                 />
               </div>
             </div>
@@ -703,6 +728,7 @@ export function CoinPage({ mint }: { mint: string }) {
 function Tables({
   mint,
   symbol,
+  pair,
   market,
   pools,
   safety,
@@ -721,6 +747,8 @@ function Tables({
   who,
   onWho,
   onPickWallet,
+  seek,
+  onRow,
   showTape,
   onToggleTape,
   expanded,
@@ -732,6 +760,7 @@ function Tables({
 }: {
   mint: string;
   symbol: string;
+  pair: string;
   market: Market | null;
   pools: AllPools | null;
   safety: SafetyReport | null;
@@ -750,6 +779,8 @@ function Tables({
   who: string | null;
   onWho: (wallet: string | null) => void;
   onPickWallet: (wallet: string) => void;
+  seek: Seek;
+  onRow: (wallet: string) => void;
   showTape: boolean;
   onToggleTape: () => void;
   expanded: boolean;
@@ -766,6 +797,8 @@ function Tables({
     return count > 0 ? count : null;
   }, [safety]);
 
+  const { picture } = usePicture(mint);
+
   const maskedTradeCount = useMemo(() => {
     const trades = tradesPage.trades;
     if (!trades?.length) return 0;
@@ -779,7 +812,7 @@ function Tables({
   const counts: Partial<Record<TerminalTab, number | null>> = {
     holders: market?.holders ?? null,
     early: earlyCount,
-    clusters: safety?.forensics?.clusters.length || null,
+    clusters: picture?.groups.length || null,
     dev: makerHistory && makerHistory.made > 0 ? makerHistory.made : null,
     pools: pools && pools.pools.length > 0 ? pools.pools.length : null,
   };
@@ -952,12 +985,7 @@ function Tables({
       )}
 
       {tab === "clusters" && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:thin]">
-          <ClusterMap
-            report={safety ? (safety.forensics ?? EMPTY_FORENSICS) : null}
-            onPick={onPickWallet}
-          />
-        </div>
+        <Forensics mint={mint} pair={pair} focus={seek?.on === "clusters" ? seek.wallet : null} onRow={onRow} />
       )}
 
       {tab === "dev" && <DevTokensTab mint={mint} maker={market?.maker ?? null} />}

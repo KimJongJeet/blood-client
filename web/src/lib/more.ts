@@ -166,6 +166,13 @@ function readCreatorFunder(raw: unknown): NonNullable<ForensicsReport["creatorFu
   };
 }
 
+function readLaunchBundle(raw: unknown): ForensicsReport["launch"] {
+  if (!isPlainObject(raw)) return null;
+  const [took, held, passed] = [share(raw.took), share(raw.held), share(raw.passed)];
+  if (took === null || held === null) return null;
+  return { groups: whole(raw.groups) ?? 1, wallets: whole(raw.wallets) ?? 0, took, held, passed: passed ?? 0 };
+}
+
 /** Validates and sanitizes an optional forensics payload so malformed JSON never crashes the UI. */
 function readForensicsReport(raw: unknown): ForensicsReport | null {
   if (!isPlainObject(raw)) return null;
@@ -221,6 +228,7 @@ function readForensicsReport(raw: unknown): ForensicsReport | null {
     ...(syncWaves ? { syncWaves } : {}),
     ...(cabalPct !== null ? { cabalPct } : {}),
     creatorFunder,
+    launch: readLaunchBundle(raw.launch),
     clusteredPct,
     clusters,
     nodes,

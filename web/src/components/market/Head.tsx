@@ -24,6 +24,9 @@ import {
 } from "@phosphor-icons/react";
 import Link from "next/link";
 import { elsewhere } from "@/lib/block";
+import type { Picture } from "@/lib/forensics/judge";
+import { usePicture } from "@/lib/forensics/use";
+import { isGone, part, rest, wallets } from "@/lib/forensics/words";
 import { plain, short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
@@ -53,11 +56,20 @@ function formatTax(pct: number): string {
   return `${Number(pct.toFixed(2))}%`;
 }
 
-function formatCabalPct(pct: number): string {
-  if (pct === 0) return "0%";
-  if (pct < 0.1) return "<0.1%";
-  const rounded = Math.round(pct * 10) / 10;
-  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`;
+/** What the wallets that belong together have, in a word and a number, or the risk while nobody knows that. */
+function togetherOf(picture: Picture | null, score: number | null): { name: string; value: string | null; ink: string; good: boolean; says: string } {
+  const ink = (share: number, warn: number, bad: number) => (share >= bad ? "text-down" : share >= warn ? "text-accent" : isGone(share) ? "text-up" : "text-bone");
+  const found = picture?.verdict;
+  if (found) {
+    const left = found.held + found.passed;
+    return { name: `Bundled ${part(found.took)}`, value: `holds ${rest(left)}`, ink: ink(left, 2, 8), good: isGone(left), says: `${wallets(found.wallets)} bundled ${part(found.took)} at the launch and hold ${rest(left)} now. Open the bubble map` };
+  }
+  if (picture?.groups.length) {
+    const held = picture.groups.reduce((sum, group) => sum + group.held, 0);
+    return { name: "Linked hold", value: rest(held), ink: ink(held, 6, 15), good: isGone(held), says: `${wallets(picture.groups.reduce((sum, group) => sum + group.wallets.length, 0))} belong together and hold ${rest(held)}. Open the bubble map` };
+  }
+  if (picture?.watched) return { name: "Bundled", value: "0%", ink: "text-up", good: true, says: "Nobody bundled the launch. Open the bubble map" };
+  return { name: "Risk", value: score === null ? null : `${Math.round(score)}/100`, ink: score === null ? "text-white/35" : ink(score, 31, 61), good: score !== null && score <= 30, says: "Open the bubble map" };
 }
 
 /** High-density Blood trading terminal header strip with identity, protocol marks, telemetry KPIs, and ATH drawdown. */
@@ -143,37 +155,7 @@ export function Head({
           ? "-99.9%"
           : `-${Math.round((1 - athRatio) * 100)}%`;
 
-  const forensics = safety?.forensics ?? null;
-  const rawCabalPct = forensics?.cabalPct ?? forensics?.clusteredPct ?? null;
-  const cabalPct =
-    rawCabalPct != null && Number.isFinite(rawCabalPct)
-      ? Math.min(100, Math.max(0, rawCabalPct))
-      : null;
-  const score = safety?.score ?? null;
-
-  const cabalLabel = cabalPct !== null ? "Cabal" : "Audit";
-  const cabalTone =
-    cabalPct !== null
-      ? cabalPct >= 15
-        ? "text-down"
-        : cabalPct >= 6
-          ? "text-accent"
-          : cabalPct === 0
-            ? "text-up"
-            : "text-bone"
-      : score !== null
-        ? score > 60
-          ? "text-down"
-          : score > 30
-            ? "text-accent"
-            : "text-up"
-        : "text-white/35";
-  const cabalTitle =
-    cabalPct !== null
-      ? `Linked cabal clusters: ${formatCabalPct(cabalPct)}${score !== null ? ` · Risk ${Math.round(score)}/100` : ""} — Open cluster forensics`
-      : score !== null
-        ? `On-chain risk score ${Math.round(score)}/100 — Open cluster forensics`
-        : "Open holder cluster forensics";
+  const together = togetherOf(usePicture(mint).picture, safety?.score ?? null);
 
   return (
     <section
@@ -432,36 +414,27 @@ export function Head({
             <button
               type="button"
               onClick={onOpenClusters}
-              title={cabalTitle}
-              aria-label={cabalTitle}
+              title={together.says}
+              aria-label={together.says}
               className="flex size-full flex-col justify-center px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.04] focus-visible:-outline-offset-2 xl:px-3"
             >
               <span className="flex h-[14px] items-center whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
-                {cabalLabel}
+                {together.name}
               </span>
               <span
-                className={`mt-1 flex h-[20px] items-center gap-1 whitespace-nowrap text-[13.5px] font-semibold leading-none ${cabalTone}`}
+                className={`mt-1 flex h-[20px] items-center gap-1 whitespace-nowrap text-[13.5px] font-semibold leading-none ${together.ink}`}
               >
-                {cabalPct !== null ? (
-                  <>
-                    {cabalPct === 0 ? (
-                      <ShieldCheck size={12} weight="fill" aria-hidden className="shrink-0" />
-                    ) : (
-                      <Graph size={12} weight="bold" aria-hidden className="shrink-0" />
-                    )}
-                    <span>{formatCabalPct(cabalPct)}</span>
-                  </>
-                ) : score !== null ? (
-                  <>
-                    {score <= 30 ? (
-                      <ShieldCheck size={12} weight="fill" aria-hidden className="shrink-0" />
-                    ) : (
-                      <Graph size={12} weight="bold" aria-hidden className="shrink-0" />
-                    )}
-                    <span>{Math.round(score)}/100</span>
-                  </>
-                ) : (
+                {together.value === null ? (
                   <Quiet>-</Quiet>
+                ) : (
+                  <>
+                    {together.good ? (
+                      <ShieldCheck size={12} weight="fill" aria-hidden className="shrink-0" />
+                    ) : (
+                      <Graph size={12} weight="bold" aria-hidden className="shrink-0" />
+                    )}
+                    <span>{together.value}</span>
+                  </>
                 )}
               </span>
             </button>

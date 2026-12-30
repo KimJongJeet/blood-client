@@ -1,0 +1,118 @@
+import type { CreatorFunderSummary, ForensicsBucket, ForensicsNode, ForensicsReport, HolderRole } from "../forensics-read.ts";
+import type { Bubble, Group, Picture, Tie } from "./judge.ts";
+import { whoIs } from "./known.ts";
+
+// The same picture in the shape that the risk, the trades, the early buyers and the wallet's card read, so that all of the page
+// says the same as the map.
+
+const DAY = 86_400;
+/** Whoever reads this wants the ones who matter, not three hundred. */
+const MOST = 80;
+/** So many slots after the first one somebody still counts as early: a minute. */
+const EARLY_SLOTS = 150;
+const KIND = { tx: "bundle", bundle: "bundle", coins: "transfer", money: "transfer", funder: "funder" } as const satisfies Record<Tie, string>;
+
+/** Its first SOL came less than a day before it bought, or before the launch if nobody knows when it bought. Null if nobody knows who paid. */
+export function isNew({ funder, first }: Bubble, launch: Picture["launch"]): boolean | null {
+  const from = first ?? launch?.at ?? null;
+  return funder?.at == null || from === null ? null : funder.at > from - DAY;
+}
+
+/** The wallets that are new, and what they hold. Null if nobody can tell. */
+export function newOnes({ bubbles, launch }: Picture): { wallets: string[]; held: number } | null {
+  const known = bubbles.filter((one) => isNew(one, launch) !== null);
+  const them = known.filter((one) => isNew(one, launch) && (one.held ?? 0) > 0);
+  return known.length ? { wallets: them.map(({ address }) => address), held: them.reduce((sum, { held }) => sum + (held ?? 0), 0) } : null;
+}
+
+const round = (share: number) => Math.min(Math.round(Math.max(share, 0) * 1000) / 1000, 100);
+
+export function asReport(picture: Picture): ForensicsReport {
+  const { groups, bubbles, links, launch, verdict, origin } = picture;
+  const number = new Map(groups.map(({ id }, i) => [id, i + 1]));
+  const groupOf = (one: Bubble): Group | null => groups.find(({ id }) => id === one.group) ?? null;
+  const bucket = (them: readonly Bubble[]): ForensicsBucket => ({ count: them.length, pct: round(them.reduce((sum, { held }) => sum + (held ?? 0), 0)), wallets: them.map(({ address }) => address) });
+
+  const got = new Map<string, number>();
+  for (const { to, tie, coins } of links) if (tie === "coins") got.set(to, (got.get(to) ?? 0) + (coins ?? 0));
+  const together = bubbles.filter(({ took }) => took > 0);
+  const atLaunch = together.filter((one) => groupOf(one)?.launch);
+  const later = together.filter((one) => !groupOf(one)?.launch);
+  const hidden = bubbles.filter(({ address, took }) => took === 0 && got.has(address));
+  const fresh = newOnes(picture);
+  const isFresh = new Set(fresh?.wallets);
+
+  const rolesOf = (one: Bubble): HolderRole[] => {
+    const roles: HolderRole[] = one.maker ? ["creator"] : [];
+    if (atLaunch.includes(one)) roles.push("bundler");
+    if (later.includes(one)) roles.push("delayed");
+    if (hidden.includes(one)) roles.push("hidden");
+    if (isFresh.has(one.address)) roles.push("fresh");
+    if (one.group && !roles.length) roles.push("cluster");
+    return roles;
+  };
+  const nodeOf = (one: Bubble): ForensicsNode => {
+    const known = one.funder && whoIs(one.funder.address);
+    return {
+      address: one.address,
+      pct: round(one.held ?? 0),
+      roles: rolesOf(one),
+      clusterId: one.group ? (number.get(one.group) ?? null) : null,
+      funder: one.funder?.address ?? null,
+      funderLabel: known?.label ?? null,
+      funderKind: one.funder ? (known?.kind ?? "wallet") : null,
+      fundedAt: one.funder?.at ?? null,
+      fundedSol: one.funder?.sol ?? null,
+      slotDelta: one.late !== null && one.late <= EARLY_SLOTS ? one.late : null,
+      buys: one.buys ?? 0,
+      sells: one.sells ?? 0,
+      receivedPct: round(got.get(one.address) ?? 0),
+    };
+  };
+  // Whoever is in a group comes first, then the early ones, then the largest.
+  const rank = ({ group, late }: Bubble) => (group ? 0 : late !== null && late <= EARLY_SLOTS ? 1 : 2);
+  const nodes = bubbles.filter(({ held }) => held !== null).map((one, i) => ({ one, i })).sort((a, b) => rank(a.one) - rank(b.one) || a.i - b.i).slice(0, MOST).map(({ one }) => nodeOf(one));
+
+  const launched = groups.filter((group) => group.launch);
+  const clustered = round(groups.reduce((sum, { held }) => sum + held, 0));
+  return {
+    birthSlot: launch?.slot ?? null,
+    analyzedHolders: bubbles.length,
+    block0Bundlers: bucket(atLaunch),
+    delayedBundlers: bucket(later),
+    hiddenSplits: bucket(hidden),
+    freshWallets: fresh ? { count: fresh.wallets.length, pct: round(fresh.held), wallets: fresh.wallets } : bucket([]),
+    bridgeFunded: bucket(bubbles.filter(({ funder }) => funder && ["bridge", "mixer"].includes(whoIs(funder.address)?.kind ?? ""))),
+    clusteredPct: clustered,
+    cabalPct: clustered,
+    launch: verdict && { groups: launched.length, wallets: verdict.wallets, took: round(verdict.took), held: round(verdict.held), passed: round(verdict.passed) },
+    clusters: groups.map((group, i) => ({
+      id: i + 1,
+      kind: KIND[group.ties[0]],
+      label: group.name,
+      root: group.payers[0]?.wallets > 1 ? group.payers[0].address : null,
+      rootLabel: group.payers[0]?.wallets > 1 ? group.payers[0].name : null,
+      wallets: group.wallets,
+      totalPct: round(group.held),
+      count: group.wallets.length,
+    })),
+    nodes,
+    edges: links.flatMap(({ from, to, tie, coins, sol }) => {
+      const seated = (id: string) => bubbles.some(({ address }) => address === id);
+      return seated(from) && seated(to) ? [{ from, to, kind: KIND[tie], label: tie, sol, pct: coins, directed: true }] : [];
+    }).slice(0, 160),
+    creatorFunder: payerOf(origin),
+  };
+}
+
+/** Who paid the creator, and the one behind that purse, if it is somebody whom everybody knows. */
+function payerOf([first, ...rest]: Picture["origin"]): CreatorFunderSummary | null {
+  if (!first) return null;
+  const known = whoIs(first.address);
+  const behind = known ? null : (rest.find(({ address }) => whoIs(address)) ?? rest[0] ?? null);
+  const name = behind && whoIs(behind.address);
+  return {
+    address: first.address, label: known?.label ?? null, kind: known?.kind ?? "wallet", fundedSol: first.sol, fundedAt: first.at,
+    grandparent: behind?.address ?? null, grandparentLabel: name?.label ?? null, grandparentKind: behind ? (name?.kind ?? "wallet") : null,
+  };
+}

@@ -662,153 +662,36 @@ export function scoreSafety(input: SafetyScoreInput): SafetyReport {
 
   const forensics = input.forensics ?? null;
   if (forensics) {
-    const block0Pct = roundPct(forensics.block0Bundlers.pct);
-    const block0Count = forensics.block0Bundlers.count;
-    if (block0Pct >= 20) {
-      add(
-        30,
-        true,
-        "Heavy launch bundle",
-        `${block0Count} block-0 ${block0Count === 1 ? "wallet holds" : "wallets hold"} ${formatPct(block0Pct)}% of supply.`,
-      );
-    } else if (block0Pct >= 8) {
-      add(
-        15,
-        false,
-        "Launch bundle detected",
-        `${block0Count} block-0 ${block0Count === 1 ? "wallet holds" : "wallets hold"} ${formatPct(block0Pct)}% of supply.`,
-      );
+    // What was bundled at the launch counts by what is left of it, for that is what can still be sold.
+    const { launch } = forensics;
+    const left = roundPct((launch?.held ?? 0) + (launch?.passed ?? 0));
+    if (launch) {
+      const took = roundPct(launch.took);
+      const [held, passed] = [roundPct(launch.held), roundPct(launch.passed)];
+      const now =
+        left <= 0
+          ? "They have sold all of it."
+          : `They hold ${formatPct(held)}% now${passed > 0 ? `, and ${formatPct(passed)}% lies with wallets they sent coins to` : ""}.`;
+      const says = `${launch.wallets} wallets bundled ${formatPct(took)}% of supply at the launch. ${now}`;
+      if (left >= 20) add(30, true, "Launch bundle still holds", says);
+      else if (left >= 8) add(18, true, "Launch bundle still holds", says);
+      else if (left >= 2) add(10, false, "Launch bundle still holds", says);
+      else if (took >= 5) add(5, false, "Launch was bundled", says);
     }
 
-    const delayedPct = roundPct(forensics.delayedBundlers.pct);
-    const delayedCount = forensics.delayedBundlers.count;
-    if (delayedPct >= 15) {
-      add(
-        15,
-        true,
-        "Early sniper wave",
-        `${delayedCount} early launch ${delayedCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(delayedPct)}% of supply.`,
-      );
-    } else if (delayedPct >= 6) {
-      add(
-        8,
-        false,
-        "Delayed launch buyers",
-        `${delayedCount} early launch ${delayedCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(delayedPct)}% of supply.`,
-      );
-    }
-
-    const hiddenPct = roundPct(forensics.hiddenSplits.pct);
-    const hiddenCount = forensics.hiddenSplits.count;
-    if (hiddenPct >= 12) {
-      add(
-        30,
-        true,
-        "Hidden transfer splits",
-        `${hiddenCount} zero-buy ${hiddenCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(hiddenPct)}% received by direct transfer.`,
-      );
-    } else if (hiddenPct >= 4) {
-      add(
-        15,
-        false,
-        "Direct transfer splits",
-        `${hiddenCount} ${hiddenCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(hiddenPct)}% received without buying.`,
-      );
-    }
-
-    const clusteredPct = roundPct(forensics.clusteredPct);
-    const clusterCount = forensics.clusters.length;
-    if (clusteredPct >= 25) {
-      add(
-        25,
-        true,
-        "Large linked wallet cluster",
-        `${clusterCount} connected ${clusterCount === 1 ? "group holds" : "groups hold"} ${formatPct(clusteredPct)}% of supply.`,
-      );
-    } else if (clusteredPct >= 12) {
-      add(
-        12,
-        false,
-        "Linked wallet clusters",
-        `${clusterCount} connected ${clusterCount === 1 ? "group holds" : "groups hold"} ${formatPct(clusteredPct)}% of supply.`,
-      );
-    }
-
-    const bridgePct = roundPct(forensics.bridgeFunded.pct);
-    const bridgeCount = forensics.bridgeFunded.count;
-    if (bridgePct >= 10) {
-      add(
-        20,
-        true,
-        "Bridge / CEX-washed cluster",
-        `${bridgeCount} ${bridgeCount === 1 ? "wallet" : "wallets"} funded via bridges or coordinated CEX withdrawals ${bridgeCount === 1 ? "holds" : "hold"} ${formatPct(bridgePct)}%.`,
-      );
-    } else if (bridgePct >= 4) {
-      add(
-        10,
-        false,
-        "Bridge / CEX-funded wallets",
-        `${bridgeCount} ${bridgeCount === 1 ? "wallet" : "wallets"} funded via bridges or coordinated CEX withdrawals ${bridgeCount === 1 ? "holds" : "hold"} ${formatPct(bridgePct)}%.`,
-      );
-    }
+    // Everybody else who belongs together.
+    const linkedPct = roundPct(Math.max(forensics.clusteredPct - left, 0));
+    const linkedCount = Math.max(forensics.clusters.length - (launch?.groups ?? 0), 0);
+    const linkedSays = `${linkedCount} ${linkedCount === 1 ? "group" : "groups"} of wallets that belong together ${linkedCount === 1 ? "holds" : "hold"} ${formatPct(linkedPct)}% of supply.`;
+    if (linkedCount > 0 && linkedPct >= 25) add(25, true, "Linked wallets hold a lot", linkedSays);
+    else if (linkedCount > 0 && linkedPct >= 12) add(12, false, "Linked wallets", linkedSays);
+    else if (linkedCount > 0 && linkedPct >= 4) add(6, false, "Linked wallets", linkedSays);
 
     const freshPct = roundPct(forensics.freshWallets.pct);
     const freshCount = forensics.freshWallets.count;
-    if (freshPct >= 20) {
-      add(
-        15,
-        true,
-        "Fresh wallet concentration",
-        `${freshCount} ${freshCount === 1 ? "wallet" : "wallets"} funded <24h before launch ${freshCount === 1 ? "holds" : "hold"} ${formatPct(freshPct)}%.`,
-      );
-    } else if (freshPct >= 10) {
-      add(
-        8,
-        false,
-        "Fresh launch wallets",
-        `${freshCount} ${freshCount === 1 ? "wallet" : "wallets"} funded <24h before launch ${freshCount === 1 ? "holds" : "hold"} ${formatPct(freshPct)}%.`,
-      );
-    }
-
-    if (forensics.multiHopTrees) {
-      const hop2Pct = roundPct(forensics.multiHopTrees.pct);
-      const hop2Count = forensics.multiHopTrees.count;
-      if (hop2Count >= 2 && hop2Pct >= 10) {
-        add(
-          25,
-          true,
-          "Multi-hop sybil network",
-          `${hop2Count} wallets trace back to a shared 2-hop funder holding ${formatPct(hop2Pct)}% of supply.`,
-        );
-      } else if (hop2Count >= 2 && hop2Pct >= 3) {
-        add(
-          12,
-          false,
-          "2-hop funding tree",
-          `${hop2Count} wallets trace back to a shared 2-hop funder holding ${formatPct(hop2Pct)}% of supply.`,
-        );
-      }
-    }
-
-    if (forensics.syncWaves) {
-      const syncPct = roundPct(forensics.syncWaves.pct);
-      const syncCount = forensics.syncWaves.count;
-      if (syncCount >= 3 && syncPct >= 10) {
-        add(
-          20,
-          true,
-          "Synchronized buy wave",
-          `${syncCount} wallets bought in the same launch slot window holding ${formatPct(syncPct)}% of supply.`,
-        );
-      } else if (syncCount >= 3 && syncPct >= 3) {
-        add(
-          10,
-          false,
-          "Synchronized buy wave",
-          `${syncCount} wallets bought in the same launch slot window holding ${formatPct(syncPct)}% of supply.`,
-        );
-      }
-    }
+    const freshSays = `${freshCount} ${freshCount === 1 ? "wallet" : "wallets"} that got ${freshCount === 1 ? "its" : "their"} first SOL less than a day before buying ${freshCount === 1 ? "holds" : "hold"} ${formatPct(freshPct)}%.`;
+    if (freshPct >= 20) add(15, true, "New wallets hold a lot", freshSays);
+    else if (freshPct >= 10) add(8, false, "New wallets", freshSays);
 
     if (forensics.creatorFunder) {
       const cf = forensics.creatorFunder;

@@ -1,0 +1,85 @@
+import "server-only";
+import { readHolders } from "../holders-server";
+import { list, number, record } from "../market-read";
+import { readMarket, readState } from "../node";
+import { readBooks } from "./books";
+import { readHoldings, readOldHoldings } from "./holdings";
+import { type Holding, judge, MOST, type Picture } from "./judge";
+import { booksOfToday } from "./today";
+
+// The picture of who belongs together, out of our own engine's books and our own state server's accounts.
+
+/** A picture is good for so long. Whoever asks for it meanwhile gets the same. */
+const FRESH_MS = 8_000;
+/** While the engine is away the last one stands in for this long. */
+const STANDS_MS = 600_000;
+const KEPT = 200;
+
+const kept = new Map<string, { at: number; picture: Picture | null; asking: Promise<Picture | null | undefined> | null }>();
+
+function parse(text: string | null | undefined): unknown {
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function holdingsOf(mint: string): Promise<Holding[] | null> {
+  const all = readHoldings(parse(await readState(`/state/holders/${mint}?limit=${MOST + 40}`, 5)));
+  return all ?? readOldHoldings(parse(await readHolders(mint, 5)));
+}
+
+/** The books out of the older pages, until the engine has the new one. */
+async function olderBooks(mint: string) {
+  const [forensics, of, ...pages] = await Promise.all([
+    readMarket(`/market/forensics/${mint}`, 5),
+    readMarket(`/market/of/${mint}`, 5),
+    ...[100, 200, 300].map((upto) => readMarket(`/market/trades/${mint}/${upto}`, 30)),
+  ]);
+  if (forensics === undefined) return undefined;
+  // Trade number 0 is the first one ever, and they come the last one first.
+  const rows = pages.flatMap((page, i) => list(record(parse(page)).trades).filter((row) => Number(list(row)[0]) >= i * 100).reverse());
+  const whole = record(parse(forensics)).whole === 1 && Number(list(rows[0])[0]) === 0;
+  const coin = list(list(record(parse(of)).rows)[0]);
+  return booksOfToday(mint, parse(forensics), whole ? rows : [], number(coin[4]) || null, rows.length < 300);
+}
+
+async function draw(mint: string): Promise<Picture | null | undefined> {
+  const [page, holdings] = await Promise.all([readMarket(`/market/bundles/${mint}`, 5), holdingsOf(mint).catch(() => null)]);
+  const books = readBooks(parse(page)) ?? (await olderBooks(mint));
+  if (!books) return books;
+  return judge(books, holdings ?? books.traders.flatMap(({ wallet, held }) => (held ? [{ address: wallet, coins: held, place: null }] : [])).sort((a, b) => b.coins - a.coins));
+}
+
+/** Null if nobody knows the coin, undefined if nobody answers. */
+export async function readPicture(mint: string): Promise<Picture | null | undefined> {
+  const had = kept.get(mint);
+  if (had?.asking) return had.asking;
+  if (had && Date.now() - had.at < FRESH_MS) return had.picture;
+  const asking = draw(mint).catch(() => undefined);
+  if (kept.size >= KEPT) kept.delete(kept.keys().next().value!);
+  kept.set(mint, { at: had?.at ?? 0, picture: had?.picture ?? null, asking });
+  const picture = await asking;
+  const last = had?.picture && Date.now() - had.at < STANDS_MS ? had.picture : undefined;
+  if (picture === undefined) {
+    if (had && last) kept.set(mint, { ...had, asking: null });
+    else kept.delete(mint);
+    return last;
+  }
+  kept.set(mint, { at: Date.now(), picture, asking: null });
+  return picture;
+}
+
+/** What a table says about a wallet that belongs to a group: the same name and the same colour as on the map. */
+export type Mark = { id: string; name: string; colour: string; kind: "bundle" | "linked"; wallets: number; share: number };
+
+/** The groups by their wallets, null while nobody knows them. */
+export async function readGroups(mint: string): Promise<ReadonlyMap<string, Mark> | null> {
+  const picture = await readPicture(mint);
+  if (!picture) return null;
+  return new Map(picture.groups.flatMap(({ id, name, colour, proven, wallets, held }) => {
+    const mark: Mark = { id, name, colour, kind: proven ? "bundle" : "linked", wallets: wallets.length, share: held };
+    return wallets.map((wallet) => [wallet, mark] as const);
+  }));
+}
