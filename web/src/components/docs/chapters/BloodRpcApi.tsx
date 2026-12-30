@@ -95,7 +95,7 @@ const BLOOD: readonly Method[] = [
   ["blood_getExplorerOverview", "", "The newest blocks and transactions."],
   ["blood_getFundingAncestry", "address", "Which wallet paid the first SOL into this one, and who paid into that one."],
   ["blood_getTerminalSpoofs", "address", "Trades of a wallet that carry the mark of a terminal they did not come from."],
-  ["blood_getProof", "slot, signature or address", "A proof you can check yourself with `packages/verify` from our repository."],
+  ["blood_getProof", "slot, signature or address", "A proof you can check yourself with `packages/verify` from our repository. For a transaction it shows that it is in the block, not that it succeeded."],
   ["blood_getEpochValidators", "{ epoch?, limit? }", "The validators of an epoch, in the order of their stake."],
   ["getCompressedAccount", "{ hash } or { address }", "A compressed account, if a transaction that ran here has written it. `null` otherwise."],
   ["getCompressedAccountProof", "{ hash } or { address }", "The Merkle path of such an account."],

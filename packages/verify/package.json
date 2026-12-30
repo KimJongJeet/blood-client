@@ -1,7 +1,7 @@
 {
   "name": "@bloodclient/verify",
-  "version": "0.1.0",
-  "description": "Zero-dependency browser and Node.js WebCrypto verifier for Blood Client Solana L1 block_id Merkle proofs, leader Ed25519 FEC seals, and non-repudiable Tier-2 attestation receipts.",
+  "version": "0.2.0",
+  "description": "Zero-dependency browser and Node.js WebCrypto verifier for Blood Client Solana L1 block proofs, transactions at their place in the entries of a block, leader Ed25519 FEC seals, and non-repudiable Tier-2 attestation receipts.",
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",

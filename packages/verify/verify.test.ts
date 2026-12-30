@@ -4,7 +4,7 @@ import { test } from "node:test";
 import {
   BLOOD_MAINNET_ATTESTATION_PUBKEY,
   type BloodProofBundle,
-  type BlockShredLeafInput,
+  type BloodProofVerificationResult,
   computeAccountCommitmentV2,
   computeBlockId,
   decodeBase58,
@@ -14,11 +14,13 @@ import {
   encodeBase64,
   encodeBloodProofReceiptV2,
   encodeHex,
+  type EntrySetInput,
   extractBlockIdBranch,
   extractMerkleBranch,
   MERKLE_STEP_BYTES,
   merkleTreeNode,
   parseSolanaDataShred,
+  parseSolanaTransaction,
   PROOF_TIERS,
   sha256,
   shredLeafHash,
@@ -26,7 +28,6 @@ import {
   SOLANA_DATA_SHRED_SIZE,
   SOLANA_MERKLE_SHREDS_LEAF_PREFIX,
   SOLANA_MERKLE_SHREDS_NODE_PREFIX,
-  type TxShredLeafInput,
   verifyAttestationReceipt,
   verifyBlockIdBranch,
   verifyBloodProof,
@@ -176,218 +177,269 @@ async function sealSolanaFecSet(
   return { fecRoot, fecSeal, branches };
 }
 
-/**
- * Constructs real V2 fixtures using genuine 1203B Solana Chained Merkle data shreds across 3 FEC sets:
- * - FEC set 0 (shreds 0..31): shred 31 ends with first 28 bytes of `splitTxSig`
- * - FEC set 1 (shreds 32..63): shred 32 starts with remaining 36 bytes of `splitTxSig` AND holds `singleTxSig` at offset 80
- * - FEC set 2 (shreds 64..95): tick shred 64 embeds `lastBlockhash` at raw offset 104 (`88 + 16`)
- */
-async function buildRealV2ProofSuite(variant: 0x96 | 0xb6 = 0x96) {
-  const leader = await generateEd25519Keypair();
-  const attestKey = await generateEd25519Keypair();
-  const slot = 395_920_118;
+function u64(value: number): Uint8Array {
+  const out = new Uint8Array(8);
+  writeU64LE(out, 0, BigInt(value));
+  return out;
+}
+
+function text(words: string): Uint8Array {
+  return new TextEncoder().encode(words);
+}
+
+type Signer = Awaited<ReturnType<typeof generateEd25519Keypair>>;
+
+interface SignedTransaction {
+  bytes: Uint8Array;
+  /** Its first signature. */
+  id: Uint8Array;
+  signatures: Uint8Array[];
+}
+
+/** A transaction with one instruction that carries `data`, really signed by all of `signers`. */
+async function signTransaction(
+  format: "legacy" | "v0" | "v1",
+  signers: Signer[],
+  data: Uint8Array,
+): Promise<SignedTransaction> {
+  const count = signers.length;
+  const program = await sha256(text("some-program"));
+  const keys = Buffer.concat([...signers.map((signer) => signer.publicKeyBytes), program]);
+  const recentBlockhash = await sha256(text("recent-blockhash"));
+  const shortLength = (value: number) => (value < 0x80 ? [value] : [(value & 0x7f) | 0x80, value >>> 7]);
+  let message: Uint8Array;
+  if (format === "v1") {
+    const settings = [0x1f, 0, 0, 0];
+    message = Buffer.concat([
+      Buffer.from([0x81, count, 0, 1, ...settings]),
+      recentBlockhash,
+      Buffer.from([1, count + 1]),
+      keys,
+      new Uint8Array(5 * 4),
+      Buffer.from([count, 1, data.byteLength & 0xff, data.byteLength >>> 8]),
+      Buffer.from([0]),
+      data,
+    ]);
+  } else {
+    message = Buffer.concat([
+      Buffer.from([...(format === "v0" ? [0x80] : []), count, 0, 1, count + 1]),
+      keys,
+      recentBlockhash,
+      Buffer.from([1, count, 1, 0, ...shortLength(data.byteLength)]),
+      data,
+      ...(format === "v0" ? [Buffer.from([1]), await sha256(text("table")), Buffer.from([2, 5, 6, 1, 7])] : []),
+    ]);
+  }
+  const signatures = await Promise.all(signers.map((signer) => signEd25519(signer.privateKey, message)));
+  const bytes =
+    format === "v1"
+      ? Buffer.concat([message, ...signatures])
+      : Buffer.concat([Buffer.from([count]), ...signatures, message]);
+  return { bytes: new Uint8Array(bytes), id: signatures[0], signatures };
+}
+
+/** An entry batch: how many entries, then each with one hash and its transactions. */
+function entryBatch(...entries: SignedTransaction[][]): Uint8Array {
+  const parts = entries.map((transactions, i) =>
+    Buffer.concat([
+      u64(1),
+      new Uint8Array(32).fill(i + 1),
+      u64(transactions.length),
+      ...transactions.map((transaction) => transaction.bytes),
+    ]),
+  );
+  return new Uint8Array(Buffer.concat([u64(entries.length), ...parts]));
+}
+
+/** What a block begins with and what comes before its closing tick: a batch without entries. */
+function blockMarker(name: string): Uint8Array {
+  return new Uint8Array(Buffer.concat([u64(0), text(name)]));
+}
+
+interface BuiltBlock {
+  slot: number;
+  leader: Signer;
+  parentSlot: number;
+  parentBlockId: Uint8Array;
+  blockId: Uint8Array;
+  lastBlockhash: Uint8Array;
+  shreds: Uint8Array[];
+  sets: Awaited<ReturnType<typeof sealSolanaFecSet>>[];
+  /** Every batch with the shred that it begins in. */
+  batches: { bytes: Uint8Array; firstShred: number }[];
+  /** How much data one shred holds. */
+  room: number;
+}
+
+/** Shreds a block the way that a leader does: every batch fills whole FEC sets, and the last one is the closing tick. */
+async function buildBlock(
+  leader: Signer,
+  slot: number,
+  entryBatches: Uint8Array[],
+  variant: 0x96 | 0xb6 = 0x96,
+): Promise<BuiltBlock> {
   const parentSlot = slot - 1;
-  const parentBlockId = await sha256(new TextEncoder().encode("parent-block-id-395920117"));
-  const lastBlockhash = await sha256(new TextEncoder().encode("mainnet-poh-last-tick-395920118"));
-  const bankHash = await sha256(new TextEncoder().encode("simd-0223-bank-hash-395920118"));
-
-  const singleTxSig = new Uint8Array(64);
-  const splitTxSig = new Uint8Array(64);
-  for (let i = 0; i < 64; i += 1) {
-    singleTxSig[i] = (i * 19 + 7) & 0xff;
-    splitTxSig[i] = (i * 23 + 41) & 0xff;
-  }
-
-  // FEC set 0: shred 31 ends with bytes [0..28] of splitTxSig (payload length 200 -> offset 172)
-  const fec0Shreds: Uint8Array[] = [];
-  for (let i = 0; i < 32; i += 1) {
-    const payload = new Uint8Array(200).fill(0xaa);
-    if (i === 31) {
-      payload.set(splitTxSig.subarray(0, 28), 172);
+  const parentBlockId = await sha256(text(`parent-block-id-${parentSlot}`));
+  const lastBlockhash = await sha256(text(`mainnet-poh-last-tick-${slot}`));
+  const tick = new Uint8Array(Buffer.concat([u64(1), u64(1), lastBlockhash, u64(0)]));
+  const all = [blockMarker("header"), ...entryBatches, blockMarker("footer"), tick];
+  const room = (variant === 0xb6 ? 1019 : 1083) - 32 - SOLANA_DATA_SHRED_HEADER_LEN;
+  const shreds: Uint8Array[] = [];
+  const sets: BuiltBlock["sets"] = [];
+  const batches: BuiltBlock["batches"] = [];
+  for (const bytes of all) {
+    batches.push({ bytes, firstShred: shreds.length });
+    const setCount = Math.max(1, Math.ceil(bytes.byteLength / (32 * room)));
+    for (let set = 0; set < setCount; set += 1) {
+      const chainedRoot = sets.at(-1)?.fecRoot ?? parentBlockId;
+      const ends = set < setCount - 1 ? 0 : bytes === tick ? 0xc0 : 0x40;
+      const ofSet = Array.from({ length: 32 }, (_, place) => {
+        const at = (set * 32 + place) * room;
+        return buildRawSolanaDataShred({
+          slot,
+          shredIndex: shreds.length + place,
+          flags: place === 31 ? ends : 0,
+          dataPayload: bytes.subarray(at, at + room),
+          chainedRoot,
+          variant,
+        });
+      });
+      sets.push(await sealSolanaFecSet(ofSet, leader.privateKey, variant));
+      shreds.push(...ofSet);
     }
-    fec0Shreds.push(
-      buildRawSolanaDataShred({
-        slot,
-        shredIndex: i,
-        flags: 0x00,
-        dataPayload: payload,
-        chainedRoot: parentBlockId,
-        variant,
-      }),
-    );
   }
-  const fec0 = await sealSolanaFecSet(fec0Shreds, leader.privateKey, variant);
+  const fecRoots = sets.map((set) => set.fecRoot);
+  const blockId = await computeBlockId(fecRoots, parentSlot, parentBlockId);
+  return { slot, leader, parentSlot, parentBlockId, blockId, lastBlockhash, shreds, sets, batches, room };
+}
 
-  // FEC set 1: shred 32 starts with bytes [28..64] of splitTxSig AND embeds singleTxSig at offset 80
-  const fec1Shreds: Uint8Array[] = [];
-  for (let i = 0; i < 32; i += 1) {
-    const payload = new Uint8Array(220).fill(0xbb);
-    if (i === 0) {
-      payload.set(splitTxSig.subarray(28, 64), 0);
-      payload.set(singleTxSig, 80);
-    }
-    fec1Shreds.push(
-      buildRawSolanaDataShred({
-        slot,
-        shredIndex: 32 + i,
-        flags: i === 31 ? 0x40 : 0x00,
-        dataPayload: payload,
-        chainedRoot: fec0.fecRoot,
-        variant,
-      }),
-    );
-  }
-  const fec1 = await sealSolanaFecSet(fec1Shreds, leader.privateKey, variant);
+async function branchOfSet(block: BuiltBlock, fecIndex: number): Promise<Uint8Array[]> {
+  const fecRoots = block.sets.map((set) => set.fecRoot);
+  const { branch20B } = await extractBlockIdBranch(fecRoots, block.parentSlot, block.parentBlockId, fecIndex);
+  return branch20B;
+}
 
-  // FEC set 2: tick shred 64 embeds lastBlockhash at data offset 16 (raw offset 88 + 16 = 104)
-  const fec2Shreds: Uint8Array[] = [];
-  for (let i = 0; i < 32; i += 1) {
-    const payload = new Uint8Array(56);
-    if (i === 0) {
-      writeU64LE(payload, 0, 1n);
-      writeU64LE(payload, 8, 1n);
-      payload.set(lastBlockhash, 16);
-    }
-    fec2Shreds.push(
-      buildRawSolanaDataShred({
-        slot,
-        shredIndex: 64 + i,
-        flags: i === 31 ? 0xc0 : 0x00,
-        dataPayload: payload,
-        chainedRoot: fec1.fecRoot,
-        variant,
-      }),
-    );
-  }
-  const fec2 = await sealSolanaFecSet(fec2Shreds, leader.privateKey, variant);
-
-  const fecRoots = [fec0.fecRoot, fec1.fecRoot, fec2.fecRoot];
-  const { blockId, branch20B: tickBlockBranch } = await extractBlockIdBranch(
-    fecRoots,
-    parentSlot,
-    parentBlockId,
-    2,
-  );
-  const { branch20B: fec0BlockBranch } = await extractBlockIdBranch(
-    fecRoots,
-    parentSlot,
-    parentBlockId,
-    0,
-  );
-  const { branch20B: fec1BlockBranch } = await extractBlockIdBranch(
-    fecRoots,
-    parentSlot,
-    parentBlockId,
-    1,
-  );
-  assert.equal(encodeHex(blockId), encodeHex(await computeBlockId(fecRoots, parentSlot, parentBlockId)));
-
-  const shredLeaf: BlockShredLeafInput = {
-    slot,
-    fecSetIndex: 64,
-    shredIndexInSet: 0,
-    blockhashOffset: 104,
-    shredBytesHex: encodeHex(fec2Shreds[0]),
-    shredBranch20B: toWireBranch(fec2.branches[0], 0),
-    fecRoot: encodeBase58(fec2.fecRoot),
-    fecSeal: encodeBase58(fec2.fecSeal),
-  };
-
-  const blockProof: BloodProofBundle = {
-    proofVersion: 2,
+/** The block proof that `state/src/proof.rs` gives out. */
+async function proveBlock(block: BuiltBlock): Promise<BloodProofBundle> {
+  const fecIndex = block.sets.length - 1;
+  const { fecRoot, fecSeal, branches } = block.sets[fecIndex];
+  return {
+    proofVersion: 3,
     tier: PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF,
     kind: "block",
-    slot,
-    leader: leader.publicKeyBase58,
-    blockId: encodeBase58(blockId),
-    lastBlockhash: encodeBase58(lastBlockhash),
-    fecIndex: 2,
-    fecRoot: encodeBase58(fec2.fecRoot),
-    fecSeal: encodeBase58(fec2.fecSeal),
-    blockIdBranch: toWireBranch(tickBlockBranch, 2),
-    shredLeaf,
-    chainedRoot: encodeBase58(fec1.fecRoot),
-    chainedPrevFecRoot: encodeBase58(fec1.fecRoot),
-    unverified: {
-      parentSlot,
-      madeMs: 1_770_000_000_400,
-      bankHash: encodeBase58(bankHash),
-      sigCount: 2,
-      fecCount: 3,
-      fecSealVerified: true,
-      blockIdBranchVerified: true,
-      blockIdTreeMode: "shred_merkle_20_parent_tied",
-      shredCount: 96,
-    },
-  };
-
-  const singleTxLeaf: TxShredLeafInput = {
-    slot,
-    fecSetIndex: 32,
-    fecIndex: 1,
-    shredIndexInSet: 0,
-    shredBytesHex: encodeHex(fec1Shreds[0]),
-    shredBranch20B: toWireBranch(fec1.branches[0], 0),
-    fecRoot: encodeBase58(fec1.fecRoot),
-    fecSeal: encodeBase58(fec1.fecSeal),
-    blockIdBranch: toWireBranch(fec1BlockBranch, 1),
-    signatureOffsetInConcat: 80,
-  };
-
-  const singleTxProof: BloodProofBundle = {
-    ...blockProof,
-    kind: "tx",
-    txSignature: encodeBase58(singleTxSig),
-    txShredLeaves: [singleTxLeaf],
-    unverified: {
-      ...blockProof.unverified,
-      txIndex: 1,
-      txHash: encodeBase58(await sha256(singleTxSig)),
-      blockTime: 1_770_000_000,
-      fee: 5_000,
-    },
-  };
-
-  const splitTxLeaves: TxShredLeafInput[] = [
-    {
-      slot,
-      fecSetIndex: 0,
-      fecIndex: 0,
-      shredIndexInSet: 31,
-      shredBytesHex: encodeHex(fec0Shreds[31]),
-      shredBranch20B: toWireBranch(fec0.branches[31], 31),
-      fecRoot: encodeBase58(fec0.fecRoot),
-      fecSeal: encodeBase58(fec0.fecSeal),
-      blockIdBranch: toWireBranch(fec0BlockBranch, 0),
-      signatureOffsetInConcat: 172,
-    },
-    {
-      slot,
-      fecSetIndex: 32,
-      fecIndex: 1,
+    slot: block.slot,
+    leader: block.leader.publicKeyBase58,
+    blockId: encodeBase58(block.blockId),
+    lastBlockhash: encodeBase58(block.lastBlockhash),
+    fecIndex,
+    fecRoot: encodeBase58(fecRoot),
+    fecSeal: encodeBase58(fecSeal),
+    blockIdBranch: toWireBranch(await branchOfSet(block, fecIndex), fecIndex),
+    shredLeaf: {
+      slot: block.slot,
+      fecSetIndex: fecIndex * 32,
       shredIndexInSet: 0,
-      shredBytesHex: encodeHex(fec1Shreds[0]),
-      shredBranch20B: toWireBranch(fec1.branches[0], 0),
-      fecRoot: encodeBase58(fec1.fecRoot),
-      fecSeal: encodeBase58(fec1.fecSeal),
-      blockIdBranch: toWireBranch(fec1BlockBranch, 1),
-      signatureOffsetInConcat: 172,
+      blockhashOffset: 104,
+      shredBytesHex: encodeHex(block.shreds[fecIndex * 32]),
+      shredBranch20B: toWireBranch(branches[0], 0),
+      fecRoot: encodeBase58(fecRoot),
+      fecSeal: encodeBase58(fecSeal),
     },
-  ];
-
-  const splitTxProof: BloodProofBundle = {
-    ...blockProof,
-    kind: "tx",
-    txSignature: encodeBase58(splitTxSig),
-    txShredLeaves: splitTxLeaves,
-    unverified: {
-      ...blockProof.unverified,
-      txIndex: 0,
-      txHash: encodeBase58(await sha256(splitTxSig)),
-      blockTime: 1_770_000_000,
-      fee: 5_000,
-    },
+    lastShred: encodeBase64(block.shreds[fecIndex * 32 + 31]),
+    unverified: { parentSlot: block.parentSlot, fecCount: block.sets.length },
   };
+}
+
+/** A transaction proof that shows the shreds `from..=to`, whether they are the right ones or not. */
+async function proveWithShreds(
+  block: BuiltBlock,
+  transaction: Pick<SignedTransaction, "bytes" | "id">,
+  from: number,
+  to: number,
+): Promise<BloodProofBundle> {
+  const entrySets: EntrySetInput[] = [];
+  for (let fecIndex = Math.floor(from / 32); fecIndex <= Math.floor(to / 32); fecIndex += 1) {
+    entrySets.push({ fecIndex, blockIdBranch: (await branchOfSet(block, fecIndex)).map(encodeHex) });
+  }
+  return {
+    ...(await proveBlock(block)),
+    kind: "tx",
+    txSignature: encodeBase58(transaction.id),
+    transaction: encodeBase64(transaction.bytes),
+    entryShreds: block.shreds.slice(from, to + 1).map(encodeBase64),
+    entrySets,
+  };
+}
+
+/** The transaction proof that `state/src/proof.rs` gives out: from the end of the batch before to its last byte. */
+async function proveTransaction(
+  block: BuiltBlock,
+  transaction: Pick<SignedTransaction, "bytes" | "id">,
+): Promise<BloodProofBundle> {
+  for (const { bytes, firstShred } of block.batches) {
+    const at = Buffer.from(bytes).indexOf(transaction.bytes);
+    if (at < 0) continue;
+    const lastByte = at + transaction.bytes.byteLength - 1;
+    return proveWithShreds(block, transaction, firstShred - 1, firstShred + Math.floor(lastByte / block.room));
+  }
+  throw new Error("The transaction is not in this block.");
+}
+
+/** The step of a verdict that failed, and why. */
+function failure(verdict: BloodProofVerificationResult): string {
+  const { name, detail } = verdict.checks.find((check) => !check.ok) ?? { name: "nothing", detail: "failed" };
+  return `${name}: ${detail}`;
+}
+
+/**
+ * A real block of six FEC sets out of genuine 1203B Solana Chained Merkle data shreds, and proofs out of it:
+ * - set 0: what every block begins with, set 4: what comes before the end
+ * - set 1: a batch with \`single\` (legacy) between votes
+ * - sets 2 and 3: a longer batch, in which \`split\` (v0, two signers) lies in the shreds of both sets
+ * - set 5: the closing tick, which has \`lastBlockhash\`
+ */
+async function buildProofSuite(variant: 0x96 | 0xb6 = 0x96) {
+  const leader = await generateEd25519Keypair();
+  const attestKey = await generateEd25519Keypair();
+  const [voter, payer, partner] = await Promise.all([0, 1, 2].map(generateEd25519Keypair));
+  const slot = 395_920_118;
+  const bankHash = await sha256(text(`simd-0223-bank-hash-${slot}`));
+
+  const votes = await Promise.all(
+    [0, 1, 2, 3].map((n) => signTransaction("legacy", [voter], text(`vote for slot ${slot - n}`))),
+  );
+  const single = await signTransaction("legacy", [payer], text("a payment"));
+  const split = await signTransaction("v0", [payer, partner], new Uint8Array(700).fill(0x5a));
+  // Transactions of the newest format are the largest ones, so they fill the shreds up to the end of set 2.
+  const room = (variant === 0xb6 ? 1019 : 1083) - 32 - SOLANA_DATA_SHRED_HEADER_LEN;
+  const head = entryBatch([votes[2]], []).byteLength;
+  const wide = 32 * room - head - 400;
+  const each = Math.floor(wide / 8);
+  const overhead = (await signTransaction("v1", [voter], new Uint8Array(0))).bytes.byteLength;
+  const fillers = await Promise.all(
+    Array.from({ length: 8 }, (_, n) => signTransaction("v1", [voter], new Uint8Array(each - overhead).fill(n))),
+  );
+  const block = await buildBlock(
+    leader,
+    slot,
+    [entryBatch([votes[0], single], [votes[1]]), entryBatch([votes[2]], [...fillers, split, votes[3]])],
+    variant,
+  );
+  assert.equal(block.sets.length, 6);
+
+  const blockProof: BloodProofBundle = {
+    ...(await proveBlock(block)),
+    chainedRoot: encodeBase58(block.sets[4].fecRoot),
+    chainedPrevFecRoot: encodeBase58(block.sets[4].fecRoot),
+  };
+  const singleTxProof = await proveTransaction(block, single);
+  const splitTxProof = await proveTransaction(block, split);
+  assert.deepEqual(singleTxProof.entrySets!.map((set) => set.fecIndex), [0, 1]);
+  assert.deepEqual(splitTxProof.entrySets!.map((set) => set.fecIndex), [1, 2, 3]);
+  const { blockId, lastBlockhash, parentSlot, parentBlockId } = block;
+  const fecRoots = block.sets.map((set) => set.fecRoot);
+  const lastSet = block.sets[5];
+  const singleTxSig = single.id;
 
   // Account Proof V2 (exists = true, lamports = 9.47 SOL, rentEpoch = u64::MAX string!)
   const accountPubkey = await sha256(new TextEncoder().encode("victim-wallet-9-47-sol"));
@@ -530,17 +582,15 @@ async function buildRealV2ProofSuite(variant: 0x96 | 0xb6 = 0x96) {
     parentBlockId,
     lastBlockhash,
     bankHash,
+    payer,
+    votes,
+    single,
+    split,
     singleTxSig,
-    splitTxSig,
+    block,
     fecRoots,
-    fec0,
-    fec1,
-    fec2,
-    fec0Shreds,
-    fec1Shreds,
-    fec2Shreds,
+    lastSet,
     blockId,
-    tickBlockBranch,
     blockProof,
     singleTxProof,
     splitTxProof,
@@ -594,7 +644,7 @@ test("merkleTreeNode enforces exact 20-byte truncation and SOLANA_MERKLE_SHREDS_
 });
 
 test("verifyBlockIdBranch verifies odd-sized Solana block_id trees and strictly rejects fecIndex/isRight/alias tampering", async () => {
-  const fx = await buildRealV2ProofSuite();
+  const fx = await buildProofSuite();
 
   for (let i = 0; i < fx.fecRoots.length; i += 1) {
     const { branch20B } = await extractBlockIdBranch(
@@ -621,21 +671,21 @@ test("verifyBlockIdBranch verifies odd-sized Solana block_id trees and strictly 
 });
 
 test("verifyLeaderFecSeal and verifyAttestationReceipt verify real WebCrypto Ed25519 signatures and reject 1-bit tamper", async () => {
-  const fx = await buildRealV2ProofSuite();
+  const fx = await buildProofSuite();
 
   const goodSeal = await verifyLeaderFecSeal(
     fx.leader.publicKeyBase58,
-    encodeBase58(fx.fec2.fecRoot),
-    encodeBase58(fx.fec2.fecSeal),
+    encodeBase58(fx.lastSet.fecRoot),
+    encodeBase58(fx.lastSet.fecSeal),
   );
   assert.equal(goodSeal.ok, true);
   assert.equal(
-    (await verifyLeaderFecSeal(fx.leader.publicKeyBytes, fx.fec2.fecRoot, flipBit(fx.fec2.fecSeal, 0)))
+    (await verifyLeaderFecSeal(fx.leader.publicKeyBytes, fx.lastSet.fecRoot, flipBit(fx.lastSet.fecSeal, 0)))
       .ok,
     false,
   );
   assert.equal(
-    (await verifyLeaderFecSeal(fx.leader.publicKeyBytes, flipBit(fx.fec2.fecRoot, 31), fx.fec2.fecSeal))
+    (await verifyLeaderFecSeal(fx.leader.publicKeyBytes, flipBit(fx.lastSet.fecRoot, 31), fx.lastSet.fecSeal))
       .ok,
     false,
   );
@@ -662,7 +712,7 @@ test("verifyLeaderFecSeal and verifyAttestationReceipt verify real WebCrypto Ed2
 });
 
 test("AUTOMATED FIELD-MUTATION LOOP: 100% of top-level & nested receipt fields on Account Proof V2 (exists=true & exists=false) reject tampering", async () => {
-  const fx = await buildRealV2ProofSuite();
+  const fx = await buildProofSuite();
 
   // Baseline valid Account Proof V2 passes with trusted_pinned
   const cleanRes = await verifyBloodProof(fx.accountProof, fx.pinnedOpts);
@@ -778,7 +828,7 @@ test("AUTOMATED FIELD-MUTATION LOOP: 100% of top-level & nested receipt fields o
 });
 
 test("AUTOMATED FIELD-MUTATION LOOP: 100% of top-level & shredLeaf fields on Tier-1 Block Proof reject tampering (and missing shredLeaf fails closed)", async () => {
-  const fx = await buildRealV2ProofSuite();
+  const fx = await buildProofSuite();
 
   const cleanRes = await verifyBloodProof(fx.blockProof, fx.pinnedOpts);
   assert.equal(cleanRes.valid, true, JSON.stringify(cleanRes.checks));
@@ -802,7 +852,7 @@ test("AUTOMATED FIELD-MUTATION LOOP: 100% of top-level & shredLeaf fields on Tie
 
   // Automated loop over EVERY SINGLE TOP-LEVEL KEY outside `unverified`
   const topKeys = Object.keys(fx.blockProof).filter((k) => k !== "unverified");
-  assert.equal(topKeys.length, 14, `Expected 14 signed top-level fields on Block Proof, got ${topKeys.join(", ")}`);
+  assert.equal(topKeys.length, 15, `Expected 15 signed top-level fields on Block Proof, got ${topKeys.join(", ")}`);
 
   const mutations: Record<string, (c: Record<string, unknown>) => void> = {
     proofVersion: (c) => { c.proofVersion = 1; },
@@ -824,6 +874,7 @@ test("AUTOMATED FIELD-MUTATION LOOP: 100% of top-level & shredLeaf fields on Tie
       const sl = c.shredLeaf as Record<string, unknown>;
       sl.shredBytesHex = flipHexBit(sl.shredBytesHex as string, 110, 0x01);
     },
+    lastShred: (c) => { c.lastShred = encodeBase64(fx.block.shreds[4 * 32 + 31]); },
     chainedRoot: (c) => { c.chainedRoot = flipBase58Bit(c.chainedRoot as string, 0); },
     chainedPrevFecRoot: (c) => { c.chainedPrevFecRoot = flipBase58Bit(c.chainedPrevFecRoot as string, 0); },
   };
@@ -871,121 +922,508 @@ test("AUTOMATED FIELD-MUTATION LOOP: 100% of top-level & shredLeaf fields on Tie
   b64Clone.shredLeaf!.shredBytesBase64 = encodeBase64(rawTickBytes);
   assert.equal((await verifyBloodProof(b64Clone, fx.pinnedOpts)).valid, true);
 
-  const resignedFx = await buildRealV2ProofSuite(0xb6);
-  const resignedParsed = parseSolanaDataShred(resignedFx.fec2Shreds[0]);
+  const resignedFx = await buildProofSuite(0xb6);
+  const resignedParsed = parseSolanaDataShred(resignedFx.block.shreds[5 * 32]);
   assert.equal(resignedParsed.variant, 0xb6);
   assert.equal(resignedParsed.proofOff, 1019);
   assert.equal((await verifyBloodProof(resignedFx.blockProof, resignedFx.pinnedOpts)).valid, true);
 });
 
-test("AUTOMATED FIELD-MUTATION LOOP: 100% of top-level & nested fields on 1-shred AND 2-shred split Tx Proofs reject tampering", async () => {
-  const fx = await buildRealV2ProofSuite();
-
-  // 1. Clean 1-shred and 2-shred split Tx proofs pass with trusted_pinned
-  const singleRes = await verifyBloodProof(fx.singleTxProof, fx.pinnedOpts);
-  assert.equal(singleRes.valid, true, JSON.stringify(singleRes.checks));
-  assert.equal(singleRes.trustLevel, "trusted_pinned");
-
-  const splitRes = await verifyBloodProof(fx.splitTxProof, fx.pinnedOpts);
-  assert.equal(splitRes.valid, true, JSON.stringify(splitRes.checks));
-  assert.equal(splitRes.trustLevel, "trusted_pinned");
-  assert.ok(splitRes.checks.some((c) => c.name === "tx_signature_in_shred" && c.ok));
-
-  // 2. Missing txShredLeaves MUST fail closed with MISSING_TX_SHRED_LEAF
-  const missingTxLeaves = structuredClone(fx.splitTxProof);
-  delete missingTxLeaves.txShredLeaves;
-  const missTxRes = await verifyBloodProof(missingTxLeaves, fx.pinnedOpts);
-  assert.equal(missTxRes.valid, false);
-  assert.match(
-    missTxRes.checks.find((c) => c.name === "tx_signature_in_shred")?.detail ?? "",
-    /MISSING_TX_SHRED_LEAF/,
-  );
-
-  // 3. Automated loop over EVERY SINGLE TOP-LEVEL KEY outside `unverified` on 2-shred split Tx Proof
-  const topKeys = Object.keys(fx.splitTxProof).filter((k) => k !== "unverified");
-  assert.equal(topKeys.length, 16, `Expected 16 signed top-level fields on Tx Proof, got ${topKeys.join(", ")}`);
-
-  const mutations: Record<string, (c: Record<string, unknown>) => void> = {
-    proofVersion: (c) => { c.proofVersion = 3; },
-    tier: (c) => { c.tier = PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION; },
-    kind: (c) => { c.kind = "block"; }, // block does not allow txSignature / txShredLeaves!
-    slot: (c) => { c.slot = (c.slot as number) + 1; },
-    leader: (c) => { c.leader = flipBase58Bit(c.leader as string, 0); },
-    blockId: (c) => { c.blockId = flipBase58Bit(c.blockId as string, 0); },
-    lastBlockhash: (c) => { c.lastBlockhash = flipBase58Bit(c.lastBlockhash as string, 0); },
-    fecIndex: (c) => { c.fecIndex = 0; },
-    fecRoot: (c) => { c.fecRoot = flipBase58Bit(c.fecRoot as string, 0); },
-    fecSeal: (c) => { c.fecSeal = flipBase58Bit(c.fecSeal as string, 0); },
-    blockIdBranch: (c) => {
-      const br = c.blockIdBranch as Array<{ sibling: string; siblingHex: string; isRight: boolean }>;
-      br[0].siblingHex = flipHexBit(br[0].siblingHex, 0, 0x01);
-      br[0].sibling = encodeBase58(decodeHex(br[0].siblingHex));
-    },
-    shredLeaf: (c) => { c.shredLeaf = undefined; },
-    chainedRoot: (c) => { c.chainedRoot = flipBase58Bit(c.chainedRoot as string, 0); },
-    chainedPrevFecRoot: (c) => { c.chainedPrevFecRoot = flipBase58Bit(c.chainedPrevFecRoot as string, 0); },
-    txSignature: (c) => { c.txSignature = flipBase58Bit(c.txSignature as string, 0); },
-    txShredLeaves: (c) => {
-      const arr = c.txShredLeaves as Array<Record<string, unknown>>;
-      arr[1].signatureOffsetInConcat = (arr[1].signatureOffsetInConcat as number) + 1;
-    },
-  };
-
-  for (const key of topKeys) {
-    assert.ok(mutations[key], `Missing mutation handler for Tx Proof top-level key "${key}"`);
-    const clone = structuredClone(fx.splitTxProof) as unknown as Record<string, unknown>;
-    mutations[key](clone);
-    const res = await verifyBloodProof(clone as unknown as BloodProofBundle, fx.pinnedOpts);
-    assert.equal(
-      res.valid,
-      false,
-      `Mutating Split Tx Proof top-level key "${key}" MUST return valid: false`,
-    );
-    assert.equal(res.trustLevel, "untrusted_rejected");
+test("AUTOMATED FIELD-MUTATION LOOP: every top-level & nested field of a Transaction Proof is bound, for a transaction in 1 and in 2 FEC sets", async () => {
+  for (const variant of [0x96, 0xb6] as const) {
+    const fx = await buildProofSuite(variant);
+    for (const [name, clean] of Object.entries({ single: fx.singleTxProof, split: fx.splitTxProof })) {
+      const verdict = await verifyBloodProof(clean, fx.pinnedOpts);
+      assert.equal(verdict.valid, true, `${name}: ${failure(verdict)}`);
+      assert.equal(verdict.trustLevel, "trusted_pinned");
+      assert.equal(verdict.transaction!.signature, clean.txSignature);
+      assert.equal(encodeBase64(verdict.transaction!.bytes), clean.transaction);
+      assert.deepEqual(
+        verdict.checks.map((check) => check.name).slice(-5),
+        ["entry_shreds", "entry_sets_in_block", "entry_batch_start", "transaction_in_entries", "transaction_signatures"],
+      );
+    }
   }
-
-  // 4. Mutate EVERY nested field inside BOTH `txShredLeaves[0]` and `txShredLeaves[1]`
-  const txLeafKeys = Object.keys(fx.splitTxProof.txShredLeaves![0]);
-  const txLeafMutations: Record<string, (leaf: Record<string, unknown>) => void> = {
-    slot: (l) => { l.slot = (l.slot as number) + 1; },
-    fecSetIndex: (l) => { l.fecSetIndex = 999; },
-    fecIndex: (l) => { l.fecIndex = 2; },
-    shredIndexInSet: (l) => { l.shredIndexInSet = 15; },
-    shredBytesHex: (l) => { l.shredBytesHex = flipHexBit(l.shredBytesHex as string, 95, 0x01); },
-    shredBranch20B: (l) => {
-      const br = l.shredBranch20B as Array<{ sibling: string; siblingHex: string; isRight: boolean }>;
-      br[0].siblingHex = flipHexBit(br[0].siblingHex, 0, 0x01);
-      br[0].sibling = encodeBase58(decodeHex(br[0].siblingHex));
-    },
-    fecRoot: (l) => { l.fecRoot = flipBase58Bit(l.fecRoot as string, 0); },
-    fecSeal: (l) => { l.fecSeal = flipBase58Bit(l.fecSeal as string, 0); },
-    blockIdBranch: (l) => {
-      const br = l.blockIdBranch as Array<{ sibling: string; siblingHex: string; isRight: boolean }>;
-      br[0].siblingHex = flipHexBit(br[0].siblingHex, 0, 0x01);
-      br[0].sibling = encodeBase58(decodeHex(br[0].siblingHex));
-    },
-    signatureOffsetInConcat: (l) => { l.signatureOffsetInConcat = 0; },
+  const fx = await buildProofSuite();
+  const clean = { ...fx.splitTxProof, chainedRoot: fx.blockProof.chainedRoot, chainedPrevFecRoot: fx.blockProof.chainedRoot };
+  assert.equal((await verifyBloodProof(clean, fx.pinnedOpts)).valid, true);
+  // Raw bytes instead of Base64 are the same proof.
+  const raw = {
+    ...clean,
+    lastShred: decodeBase64(clean.lastShred as string),
+    transaction: decodeBase64(clean.transaction as string),
+    entryShreds: clean.entryShreds!.map((shred) => decodeBase64(shred as string)),
   };
-  for (const idx of [0, 1] as const) {
-    for (const k of txLeafKeys) {
-      const clone = structuredClone(fx.splitTxProof);
-      txLeafMutations[k](clone.txShredLeaves![idx] as unknown as Record<string, unknown>);
-      const res = await verifyBloodProof(clone, fx.pinnedOpts);
-      assert.equal(res.valid, false, `Mutating txShredLeaves[${idx}].${k} MUST fail`);
+  assert.equal((await verifyBloodProof(raw, fx.pinnedOpts)).valid, true);
+
+  const flipShred = (proof: BloodProofBundle, index: number, byte: number): BloodProofBundle => {
+    const entryShreds = [...proof.entryShreds!];
+    entryShreds[index] = flipBit(decodeBase64(entryShreds[index] as string), byte);
+    return { ...proof, entryShreds };
+  };
+  const flipLast = (byte: number) => ({ ...clean, lastShred: flipBit(raw.lastShred, byte) });
+  const [firstSet, ...otherSets] = clean.entrySets!;
+  const branch = firstSet.blockIdBranch as string[];
+  const mutations: Record<string, BloodProofBundle[]> = {
+    proofVersion: [{ ...clean, proofVersion: 1 }, { ...clean, proofVersion: 4 }],
+    tier: [{ ...clean, tier: PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION }],
+    kind: [{ ...clean, kind: "block" }],
+    slot: [{ ...clean, slot: fx.slot + 1 }],
+    leader: [{ ...clean, leader: flipBase58Bit(clean.leader as string) }],
+    blockId: [{ ...clean, blockId: flipBase58Bit(clean.blockId as string) }],
+    lastBlockhash: [{ ...clean, lastBlockhash: flipBase58Bit(clean.lastBlockhash as string) }],
+    fecIndex: [{ ...clean, fecIndex: 4 }],
+    fecRoot: [{ ...clean, fecRoot: flipBase58Bit(clean.fecRoot as string) }],
+    fecSeal: [{ ...clean, fecSeal: flipBase58Bit(clean.fecSeal as string) }],
+    blockIdBranch: [{ ...clean, blockIdBranch: clean.blockIdBranch!.slice(1) }],
+    shredLeaf: [{ ...clean, shredLeaf: undefined }],
+    lastShred: [
+      { ...clean, lastShred: undefined },
+      // Another shred of the same set, and one that only ends a batch.
+      { ...clean, lastShred: fx.block.shreds[5 * 32 + 30] },
+      { ...clean, lastShred: fx.block.shreds[4 * 32 + 31] },
+      ...[0, 64, 85, 86, 90, 1060, 1202].map(flipLast),
+    ],
+    chainedRoot: [{ ...clean, chainedRoot: flipBase58Bit(clean.chainedRoot as string) }],
+    chainedPrevFecRoot: [{ ...clean, chainedPrevFecRoot: flipBase58Bit(clean.chainedPrevFecRoot as string) }],
+    txSignature: [
+      { ...clean, txSignature: undefined },
+      { ...clean, txSignature: flipBase58Bit(clean.txSignature as string) },
+    ],
+    transaction: [
+      { ...clean, transaction: undefined },
+      ...[0, 1, 200, raw.transaction.byteLength - 1].map((at) => ({ ...clean, transaction: flipBit(raw.transaction, at) })),
+      { ...clean, transaction: raw.transaction.slice(1) },
+    ],
+    entryShreds: [
+      { ...clean, entryShreds: undefined },
+      { ...clean, entryShreds: [] },
+      { ...clean, entryShreds: clean.entryShreds!.slice(0, 1) },
+      { ...clean, entryShreds: clean.entryShreds!.slice(0, -1) },
+      { ...clean, entryShreds: clean.entryShreds!.toReversed() },
+      { ...clean, entryShreds: clean.entryShreds!.toSpliced(7, 1) },
+      { ...clean, entryShreds: clean.entryShreds!.toSpliced(7, 0, clean.entryShreds![7]) },
+      ...[0, 1, 20, clean.entryShreds!.length - 1].flatMap((index) =>
+        [0, 64, 65, 73, 79, 83, 85, 86, 88, 300, 1060, 1083, 1202].map((byte) => flipShred(clean, index, byte)),
+      ),
+    ],
+    entrySets: [
+      { ...clean, entrySets: undefined },
+      { ...clean, entrySets: otherSets },
+      { ...clean, entrySets: [...otherSets, firstSet] },
+      { ...clean, entrySets: [{ ...firstSet, fecIndex: 0 }, ...otherSets] },
+      { ...clean, entrySets: [{ ...firstSet, blockIdBranch: [flipHexBit(branch[0], 3), ...branch.slice(1)] }, ...otherSets] },
+      { ...clean, entrySets: [{ ...firstSet, blockIdBranch: branch.slice(1) }, ...otherSets] },
+      { ...clean, entrySets: [{ ...firstSet, note: "unbound" } as EntrySetInput, ...otherSets] },
+    ],
+  };
+  const topKeys = Object.keys(clean).filter((key) => key !== "unverified");
+  assert.equal(topKeys.length, 19, `Expected 19 bound top-level fields on a Transaction Proof, got ${topKeys.join(", ")}`);
+  for (const key of topKeys) {
+    assert.ok(mutations[key], `Missing mutations of Transaction Proof top-level key "${key}"`);
+    for (const [i, mutated] of mutations[key].entries()) {
+      const verdict = await verifyBloodProof(mutated, fx.pinnedOpts);
+      assert.equal(verdict.valid, false, `Mutation ${i} of Transaction Proof top-level key "${key}" MUST be refused`);
+      assert.equal(verdict.trustLevel, "untrusted_rejected");
+      assert.equal(verdict.transaction, undefined);
+    }
+  }
+  const unbound = await verifyBloodProof({ ...clean, txShredLeaves: [] } as BloodProofBundle, fx.pinnedOpts);
+  assert.match(failure(unbound), /UNKNOWN_UNSIGNED_FIELD.*txShredLeaves/);
+});
+
+test("OLD FORM: a proof of version 2 is refused as not proven, whatever it says", async () => {
+  const file = new URL("./fixtures/old-form-proofs.json", import.meta.url);
+  const { about: _about, epoch, account, ...proofs } = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(Object.keys(proofs), ["block", "transaction", "splitTransaction", "mainnetTransaction"]);
+  for (const [name, proof] of Object.entries<BloodProofBundle>(proofs)) {
+    for (const options of [{}, { trustedLeaders: [proof.leader!] }, { allowUntrustedSelfSigned: true }]) {
+      const verdict = await verifyBloodProof(proof, options);
+      assert.equal(verdict.valid, false, name);
+      assert.equal(verdict.trustLevel, "not_proven", name);
+      assert.match(failure(verdict), /^proof_form: NOT_PROVEN: /, name);
     }
   }
 
-  // 5. Reversing shred order (non-consecutive indices 32 then 31) MUST be rejected
-  const reversedSplit = structuredClone(fx.splitTxProof);
-  reversedSplit.txShredLeaves = [
-    reversedSplit.txShredLeaves![1],
-    reversedSplit.txShredLeaves![0],
-  ];
-  assert.equal((await verifyBloodProof(reversedSplit, fx.pinnedOpts)).valid, false);
+  // This is why: in a real shred of mainnet, any other 64 bytes passed as the signature of a transaction, too. The
+  // place was the server's word, and what stands there can be written by anybody, in a memo.
+  const { txShredLeaves, txSignature } = proofs.mainnetTransaction;
+  const [leaf] = txShredLeaves;
+  const shred = decodeHex(leaf.shredBytesHex);
+  const at = SOLANA_DATA_SHRED_HEADER_LEN + leaf.signatureOffsetInConcat;
+  assert.equal(encodeBase58(shred.subarray(at, at + 64)), txSignature);
+  const forged = structuredClone(proofs.mainnetTransaction);
+  forged.txSignature = encodeBase58(shred.subarray(at + 100, at + 164));
+  forged.txShredLeaves[0].signatureOffsetInConcat += 100;
+  assert.equal((await verifyBloodProof(forged, { trustedLeaders: [forged.leader] })).trustLevel, "not_proven");
+  // Calling it by the new number does not help.
+  const renamed = await verifyBloodProof({ ...forged, proofVersion: 3 }, { trustedLeaders: [forged.leader] });
+  assert.equal(renamed.trustLevel, "untrusted_rejected");
+
+  // A receipt is as good as before, but the block that it is anchored to is not proven.
+  const pins = { trustedLeaders: [account.l1BlockAnchor.leader], trustedAttestationPubkeys: [epoch.attestationPubkey] };
+  const receipt = await verifyBloodProof(account, pins);
+  assert.equal(receipt.valid, false);
+  assert.equal(receipt.trustLevel, "not_proven");
+  assert.deepEqual(
+    receipt.checks.filter((check) => !check.ok).map((check) => check.name),
+    ["l1BlockAnchor.proof_form", "l1_block_anchor_binding"],
+  );
+  const changed = await verifyBloodProof({ ...account, lamports: "1" }, pins);
+  assert.equal(changed.trustLevel, "untrusted_rejected");
+});
+
+test("FORGERY: only the id of a transaction that the entries lead to is accepted, no other bytes of its shreds", async () => {
+  const fx = await buildProofSuite();
+  const { block, single, split, votes } = fx;
+  const refused = async (forged: BloodProofBundle, why: RegExp): Promise<void> => {
+    const verdict = await verifyBloodProof(forged, fx.pinnedOpts);
+    assert.equal(verdict.valid, false);
+    assert.equal(verdict.trustLevel, "untrusted_rejected");
+    assert.match(failure(verdict), why);
+  };
+
+  // Every other 64 bytes of the shred that holds the payment, named as its signature.
+  const batch = block.batches[1];
+  const own = Buffer.from(batch.bytes).indexOf(single.id);
+  for (let at = 0; at + 64 <= Math.min(batch.bytes.byteLength, block.room); at += 1) {
+    const id = batch.bytes.subarray(at, at + 64);
+    if (at === own || votes.some((vote) => Buffer.from(vote.id).equals(id))) continue;
+    await refused({ ...fx.singleTxProof, txSignature: encodeBase58(id) }, /^transaction_in_entries: NOT_IN_ENTRIES/);
+  }
+  // The second signer's signature is no id either.
+  assert.equal(split.signatures.length, 2);
+  await refused(
+    { ...fx.splitTxProof, txSignature: encodeBase58(split.signatures[1]) },
+    /^transaction_in_entries: NOT_IN_ENTRIES/,
+  );
+  // The id of another transaction of the same batch, with this one's bytes, and the other way round.
+  await refused({ ...fx.singleTxProof, txSignature: encodeBase58(votes[0].id) }, /not the one that stands in the block/);
+  await refused({ ...fx.singleTxProof, transaction: encodeBase64(votes[0].bytes) }, /not the one that stands in the block/);
+  // A transaction of another batch, or of no block at all.
+  const never = await signTransaction("legacy", [fx.payer], text("a payment that never landed"));
+  for (const foreign of [split, never]) {
+    const forged = { txSignature: encodeBase58(foreign.id), transaction: encodeBase64(foreign.bytes) };
+    await refused({ ...fx.singleTxProof, ...forged }, /^transaction_in_entries: NOT_IN_ENTRIES/);
+  }
+
+  // The last FEC set holds nothing but the closing tick.
+  await refused(
+    await proveWithShreds(block, single, 5 * 32 - 1, 5 * 32),
+    /^entry_shreds: FEC set 5 does not come before the last one of the block/,
+  );
+
+  // The votes around the payment are transactions like all others.
+  for (const vote of votes) {
+    const verdict = await verifyBloodProof(await proveTransaction(block, vote), fx.pinnedOpts);
+    assert.equal(verdict.valid, true, failure(verdict));
+    assert.equal(verdict.transaction!.signature, encodeBase58(vote.id));
+  }
+});
+
+test("FORGERY: a payment that never landed, written into the data of a transaction that did", async () => {
+  const [leader, payer, thief] = await Promise.all([0, 1, 2].map(generateEd25519Keypair));
+  const pins = { trustedLeaders: [leader.publicKeyBase58] };
+  const never = await signTransaction("legacy", [payer], text("a payment that never landed"));
+  const room = 963;
+
+  // The thief's data is what a whole batch with the payment looks like, and it begins exactly where a shred does.
+  const fake = entryBatch([never]);
+  const data = new Uint8Array(3 * room).fill(0x20);
+  const blank = entryBatch([await signTransaction("v1", [thief], data)]);
+  data.set(fake, 2 * room - Buffer.from(blank).indexOf(data));
+  const memo = await signTransaction("v1", [thief], data);
+  const block = await buildBlock(leader, 395_920_200, [entryBatch([memo])]);
+  const start = block.batches[1].firstShred;
+  assert.deepEqual(parseSolanaDataShred(block.shreds[start + 2]).dataPayload.slice(0, fake.byteLength), fake);
+  assert.equal((await verifyBloodProof(await proveTransaction(block, memo), pins)).valid, true);
+
+  for (const [from, to, why] of [
+    // From the true start of the batch, the entries lead to the thief's transaction and past the payment.
+    [start - 1, start + 2, /^transaction_in_entries: /],
+    [start - 1, start + 3, /^transaction_in_entries: NOT_IN_ENTRIES/],
+    // Too late: the shred before does not end a batch, and without it nothing says that one begins.
+    [start + 1, start + 2, /^entry_batch_start: BATCH_START_NOT_SHOWN/],
+    [start + 2, start + 2, /^entry_batch_start: BATCH_START_NOT_SHOWN/],
+    [start + 2, start + 3, /^entry_batch_start: BATCH_START_NOT_SHOWN/],
+  ] as const) {
+    const verdict = await verifyBloodProof(await proveWithShreds(block, never, from, to), pins);
+    assert.equal(verdict.valid, false);
+    assert.match(failure(verdict), why);
+  }
+  // Nor does it help to put a shred in front that does end a batch, but not this one.
+  const skipping = await proveWithShreds(block, never, start + 2, start + 2);
+  skipping.entryShreds = [encodeBase64(block.shreds[start - 1]), ...skipping.entryShreds!];
+  assert.match(failure(await verifyBloodProof(skipping, pins)), /^entry_shreds: Shred #34 does not follow shred #31/);
+  // Or to go on behind the end of a batch.
+  const across = await proveWithShreds(block, memo, start - 33 + 1, start);
+  assert.match(failure(await verifyBloodProof(across, pins)), /^entry_batch_start: The entry batch ends in shred #31/);
+});
+
+test("FORGERY: what the same leader has sealed for another slot, or in another version of the block, does not fit in", async () => {
+  const [leader, payer] = await Promise.all([0, 1].map(generateEd25519Keypair));
+  const pins = { trustedLeaders: [leader.publicKeyBase58] };
+  const [first, second, payment] = await Promise.all(
+    ["first", "second", "payment"].map((words) => signTransaction("legacy", [payer], text(words))),
+  );
+  const slot = 395_920_250;
+  const kept = await buildBlock(leader, slot, [entryBatch([first]), entryBatch([second])]);
+  const twin = await buildBlock(leader, slot, [entryBatch([second]), entryBatch([payment])]);
+  const next = await buildBlock(leader, slot + 1, [entryBatch([first]), entryBatch([payment])]);
+  const clean = await proveWithShreds(kept, second, 63, 64);
+  assert.equal((await verifyBloodProof(clean, pins)).valid, true);
+  const { txSignature, transaction } = await proveTransaction(twin, payment);
+  for (const [entryShreds, why] of [
+    [[kept.shreds[63], next.shreds[64]], /^entry_shreds: Shred #64 belongs to slot 395920251, not to 395920250/],
+    [[kept.shreds[63], twin.shreds[64]], /^entry_shreds: FEC set 2 is not chained to set 1 before it/],
+    [[twin.shreds[63], twin.shreds[64]], /^entry_sets_in_block: FEC set 1: /],
+  ] as const) {
+    const forged = { ...clean, txSignature, transaction, entryShreds: entryShreds.map(encodeBase64) };
+    assert.match(failure(await verifyBloodProof(forged, pins)), why);
+  }
+});
+
+test("FORGERY: a block_id tree of any other shape than that of the block is refused, although every branch leads to its root", async () => {
+  const { block, singleTxProof: clean, pinnedOpts } = await buildProofSuite();
+  const refused = async (forged: BloodProofBundle, why: RegExp): Promise<void> => {
+    assert.match(failure(await verifyBloodProof(forged, pinnedOpts)), why);
+  };
+  const made = new Uint8Array(20).fill(7);
+  const last = await branchOfSet(block, 5);
+
+  // One level more on top.
+  await refused(
+    {
+      ...clean,
+      blockId: encodeBase58(await merkleTreeNode(block.blockId, made)),
+      blockIdBranch: toWireBranch([...last, made], 5),
+      entrySets: clean.entrySets!.map(({ fecIndex, blockIdBranch }) => ({
+        fecIndex,
+        blockIdBranch: [...blockIdBranch, encodeHex(made)],
+      })),
+    },
+    /^block_id_merkle_branch: The tree over 6 FEC sets and the parent has 3 levels, the branch has 4/,
+  );
+
+  // One level more only over the half with the transaction.
+  const [first] = await branchOfSet(block, 0);
+  const [second, quarter, right] = await branchOfSet(block, 1);
+  const left = await merkleTreeNode(await merkleTreeNode(second, block.sets[1].fecRoot), quarter);
+  assert.deepEqual(await merkleTreeNode(left, right), block.blockId);
+  const deeper = await merkleTreeNode(left, made);
+  await refused(
+    {
+      ...clean,
+      blockId: encodeBase58(await merkleTreeNode(deeper, right)),
+      blockIdBranch: toWireBranch([last[0], last[1], deeper.slice(0, 20)], 5),
+      entrySets: [first, second].map((sibling, fecIndex) => ({
+        fecIndex,
+        blockIdBranch: [sibling, quarter, made, right].map(encodeHex),
+      })),
+    },
+    /^entry_sets_in_block: entrySets\[0\] is not the branch of FEC set 0 in the block_id tree/,
+  );
+
+  // The set of the transaction in the place of another one, and then the last set.
+  const [a, b, c, d, e, f] = block.sets.map((set) => set.fecRoot);
+  const branchIn = async (roots: Uint8Array[], fecIndex: number) =>
+    (await extractBlockIdBranch(roots, block.parentSlot, block.parentBlockId, fecIndex)).branch20B;
+  const mixed = [a, d, c, b, e, f];
+  await refused(
+    {
+      ...clean,
+      blockId: encodeBase58(await computeBlockId(mixed, block.parentSlot, block.parentBlockId)),
+      blockIdBranch: toWireBranch(await branchIn(mixed, 5), 5),
+      entrySets: [
+        { fecIndex: 0, blockIdBranch: (await branchIn(mixed, 0)).map(encodeHex) },
+        { fecIndex: 3, blockIdBranch: (await branchIn(mixed, 3)).map(encodeHex) },
+      ],
+    },
+    /^entry_sets_in_block: entrySets\[1\] is not the branch of FEC set 1 in the block_id tree/,
+  );
+  const moved = [a, b, c, d, f, e];
+  await refused(
+    {
+      ...clean,
+      fecIndex: 4,
+      blockId: encodeBase58(await computeBlockId(moved, block.parentSlot, block.parentBlockId)),
+      blockIdBranch: toWireBranch(await branchIn(moved, 4), 4),
+    },
+    /^shred_leaf_merkle: shredLeaf metadata .* conflicts with shred header or block proof/,
+  );
+});
+
+test("FORGERY: bytes behind the counted entries and transactions are not in the block", async () => {
+  const [leader, payer] = await Promise.all([0, 1].map(generateEd25519Keypair));
+  const pins = { trustedLeaders: [leader.publicKeyBase58] };
+  const [counted, behind] = await Promise.all(
+    ["counted", "behind"].map((words) => signTransaction("legacy", [payer], text(words))),
+  );
+  // The leader has sealed all of these bytes, but the count of the entries, or of the transactions, says one.
+  const oneEntry = entryBatch([counted], [behind]);
+  oneEntry.set(u64(1), 0);
+  const oneTransaction = entryBatch([counted, behind]);
+  oneTransaction.set(u64(1), 8 + 8 + 32);
+  const noEntry = entryBatch([behind]);
+  noEntry.set(u64(0), 0);
+  for (const [batch, hasCounted] of [[oneEntry, true], [oneTransaction, true], [noEntry, false]] as const) {
+    const block = await buildBlock(leader, 395_920_300, [batch]);
+    if (hasCounted) assert.equal((await verifyBloodProof(await proveTransaction(block, counted), pins)).valid, true);
+    const verdict = await verifyBloodProof(await proveTransaction(block, behind), pins);
+    assert.match(failure(verdict), /^transaction_in_entries: NOT_IN_ENTRIES/);
+  }
+  // A count that promises more than there is leads into the zeros behind the batch, not to a transaction.
+  const tooMany = entryBatch([counted]);
+  tooMany.set(u64(2 ** 40), 0);
+  const block = await buildBlock(leader, 395_920_301, [tooMany]);
+  const verdict = await verifyBloodProof(await proveWithShreds(block, behind, 31, 32), pins);
+  assert.match(failure(verdict), /^transaction_in_entries: The bytes end at/);
+});
+
+test("FORGERY: a leader cannot put words into the mouth of a signer, nor close a block with a hash from elsewhere", async () => {
+  const [leader, payer] = await Promise.all([0, 1].map(generateEd25519Keypair));
+  const pins = { trustedLeaders: [leader.publicKeyBase58] };
+  const payment = await signTransaction("legacy", [payer], text("pay 1 SOL"));
+  const more = { ...payment, bytes: new Uint8Array(payment.bytes) };
+  more.bytes.set(text("pay 9 SOL"), more.bytes.byteLength - 9);
+  const block = await buildBlock(leader, 395_920_400, [entryBatch([more])]);
+  const unsigned = await verifyBloodProof(await proveTransaction(block, more), pins);
+  assert.match(failure(unsigned), /^transaction_signatures: Signature 1 is not that of /);
+
+  // Set 1 begins with what looks like a closing tick, but there is more in its shred, or it is not the last set.
+  const hash = await sha256(text("a blockhash that never was"));
+  const tick = Buffer.concat([u64(1), u64(1), hash, u64(0)]);
+  for (const batch of [Buffer.concat([tick, new Uint8Array(100)]), tick]) {
+    const other = await buildBlock(leader, 395_920_401, [new Uint8Array(batch)]);
+    const clean = await proveBlock(other);
+    const { fecRoot, fecSeal, branches } = other.sets[1];
+    const [root, seal] = [encodeBase58(fecRoot), encodeBase58(fecSeal)];
+    const forged: BloodProofBundle = {
+      ...clean,
+      lastBlockhash: encodeBase58(hash),
+      fecIndex: 1,
+      fecRoot: root,
+      fecSeal: seal,
+      blockIdBranch: toWireBranch(await branchOfSet(other, 1), 1),
+      shredLeaf: {
+        ...clean.shredLeaf!,
+        fecSetIndex: 32,
+        shredBytesHex: encodeHex(other.shreds[32]),
+        shredBranch20B: toWireBranch(branches[0], 0),
+        fecRoot: root,
+        fecSeal: seal,
+      },
+    };
+    assert.equal((await verifyBloodProof(clean, pins)).valid, true);
+    for (const lastShred of [clean.lastShred, encodeBase64(other.shreds[63])]) {
+      const verdict = await verifyBloodProof({ ...forged, lastShred }, pins);
+      const failed = verdict.checks.filter((check) => !check.ok).map((check) => check.name);
+      assert.ok(failed.includes("block_end"), failed.join(", "));
+      assert.equal(failed.includes("blockhash_commitment"), batch.byteLength > tick.byteLength);
+    }
+  }
+});
+
+test("TRANSACTION FORMATS: legacy, v0 and v1 are read as the node reads them, and what it refuses is refused", async () => {
+  const signers = await Promise.all([0, 1].map(generateEd25519Keypair));
+  for (const format of ["legacy", "v0", "v1"] as const) {
+    const signed = await signTransaction(format, signers, new Uint8Array(300).fill(7));
+    const parsed = parseSolanaTransaction(signed.bytes);
+    assert.deepEqual(parsed.signatures, signed.signatures);
+    assert.deepEqual(parsed.signers, signers.map((signer) => signer.publicKeyBytes));
+    assert.deepEqual(parsed.bytes, signed.bytes);
+    assert.equal(parsed.message.byteLength, signed.bytes.byteLength - 128 - (format === "v1" ? 0 : 1));
+    for (const end of [0, 1, 64, 130, 200, signed.bytes.byteLength - 1]) {
+      assert.throws(() => parseSolanaTransaction(signed.bytes.slice(0, end)), `${format} cut at ${end}`);
+    }
+    assert.throws(() => parseSolanaTransaction(new Uint8Array([...signed.bytes, 0])), /left behind/);
+  }
+
+  const { bytes: legacy } = await signTransaction("legacy", signers, new Uint8Array(10));
+  const { bytes: v0 } = await signTransaction("v0", signers, new Uint8Array(10));
+  const { bytes: v1 } = await signTransaction("v1", signers, new Uint8Array(10));
+  const message = 1 + 128;
+  const instructions = message + 4 + 3 * 32 + 32;
+  const change = (bytes: Uint8Array, at: number, ...by: number[]) => {
+    const out = bytes.slice();
+    out.set(by, at);
+    return out;
+  };
+  const lookups = v0.byteLength - 38;
+  assert.equal(v0[lookups], 1);
+  const heads = 8 + 32 + 2 + 3 * 32 + 20;
+  assert.equal(v1[heads], 2);
+  for (const [what, bytes] of Object.entries({
+    "no signature": change(legacy, 0, 0),
+    "128 signatures": change(legacy, 0, 0x80),
+    "a version that does not exist": change(v0, message, 0x82),
+    "more signatures than signers": change(legacy, message, 1),
+    "signers that are all read-only": change(legacy, message + 1, 2),
+    "more accounts than keys": change(legacy, message + 2, 2),
+    "a length that is not in its shortest form": change(legacy, message + 3, 0x83, 0x00),
+    "the fee payer as program": change(legacy, instructions + 1, 0),
+    "a program that is not there": change(legacy, instructions + 1, 3),
+    "an account that is not there": change(legacy, instructions + 3, 3),
+    "a table that nothing is looked up in": new Uint8Array([...v0.slice(0, lookups + 33), 0, 0]),
+    "v1 without signers": change(v1, 1, 0),
+    "v1 with a sixth setting": change(v1, 4, 0x3f),
+    "v1 with half of the first setting": change(v1, 4, 0x1e),
+    "v1 with 65 keys": change(v1, 8 + 32 + 1, 65),
+    "v1 with the fee payer as program": change(v1, heads, 0),
+    "v1 with an account that is not there": change(v1, heads + 4, 3),
+  })) {
+    assert.throws(() => parseSolanaTransaction(bytes), what);
+  }
+  const wide = await signTransaction("legacy", signers, new Uint8Array(1_000));
+  assert.throws(() => parseSolanaTransaction(wide.bytes), /too many/);
+  const widest = await signTransaction("v1", signers, new Uint8Array(4_096));
+  assert.throws(() => parseSolanaTransaction(widest.bytes), /too many/);
+});
+
+test("MAINNET: every transaction of a real entry batch is found at its place, and none of the others in its stead", async () => {
+  const file = new URL("./fixtures/mainnet-batch.json", import.meta.url);
+  const { proof, transactions }: { proof: BloodProofBundle; transactions: string[] } = JSON.parse(
+    await readFile(file, "utf8"),
+  );
+  const pins = { trustedLeaders: [proof.leader!] };
+  const [closer, ...batchShreds] = proof.entryShreds as string[];
+  const batch = Buffer.concat(batchShreds.map((shred) => parseSolanaDataShred(decodeBase64(shred)).dataPayload));
+  /** The proof of the n-th transaction, with as many shreds as it needs. */
+  const proofOf = (n: number): BloodProofBundle => {
+    const bytes = decodeBase64(transactions[n]);
+    const end = batch.indexOf(bytes) + bytes.byteLength;
+    let shown = 0;
+    let count = 0;
+    while (shown < end) shown += parseSolanaDataShred(decodeBase64(batchShreds[count++])).dataPayload.byteLength;
+    return {
+      ...proof,
+      txSignature: encodeBase58(parseSolanaTransaction(bytes).signatures[0]),
+      transaction: transactions[n],
+      entryShreds: [closer, ...batchShreds.slice(0, count)],
+    };
+  };
+  assert.equal(transactions.length, 28);
+  const proofs = transactions.map((_, n) => proofOf(n));
+  for (const [n, one] of proofs.entries()) {
+    const verdict = await verifyBloodProof(one, pins);
+    assert.equal(verdict.valid, true, `transaction ${n}: ${failure(verdict)}`);
+    assert.equal(verdict.transaction!.signature, one.txSignature);
+    const other = proofs[(n + 1) % proofs.length];
+    for (const forged of [
+      { ...one, txSignature: other.txSignature },
+      { ...one, transaction: other.transaction },
+      // More shreds than it takes.
+      { ...one, entryShreds: proof.entryShreds },
+      // All shreds but the one that ends the batch before.
+      { ...one, entryShreds: one.entryShreds!.slice(1), entrySets: one.entrySets!.slice(1) },
+    ]) {
+      assert.equal((await verifyBloodProof(forged, pins)).valid, false, `transaction ${n}`);
+    }
+  }
 });
 
 test("SECURITY: fail-closed authority pinning, epoch root pinning, and 09a6eca opaque proof rejection", async () => {
-  const fx = await buildRealV2ProofSuite();
+  const fx = await buildProofSuite();
   const rogue = await generateEd25519Keypair();
 
   // 1. Default options (no pins) MUST reject with UNTRUSTED_SIGNER
@@ -1159,7 +1597,8 @@ test("CROSS-LANGUAGE PROOFS: what state/src/http.rs serves at /v1/proof/* holds 
     assert.equal(refused.valid, false, name);
     assert.equal(refused.trustLevel, "untrusted_rejected", name);
   }
-  assert.equal(proofs.splitTransaction.txShredLeaves.length, 2);
+  assert.equal(proofs.transaction.entrySets.length, 2);
+  assert.equal(proofs.splitTransaction.entrySets.length, 3);
   assert.equal(proofs.account.lamports, "12345678901234567");
   assert.equal(proofs.noAccount.exists, false);
 });

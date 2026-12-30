@@ -7,9 +7,12 @@
  * Cryptographic honesty & fail-closed security model:
  * - Tier 1 (`L1_CRYPTOGRAPHIC_PROOF`): Block & transaction proofs anchored to leader-signed
  *   FEC roots, 20-byte-truncated SHA-256 `block_id` Merkle trees (`node/shred.blood`), AND
- *   mandatory authenticated raw Solana Merkle data shreds (`shredLeaf` / `txShredLeaves`).
- *   Slot, blockhash, and transaction signatures are verified directly inside Merkle-hashed
- *   shred bytes — never taken on faith from JSON.
+ *   mandatory authenticated raw Solana Merkle data shreds. The slot and the blockhash are read
+ *   out of the last FEC set of the block, a transaction out of its entries, which are followed
+ *   from the start of their batch up to it — nothing is taken on faith from JSON.
+ *   Proven is that a transaction is IN THE BLOCK that this leader has sealed for this slot. Not
+ *   proven is that it succeeded (failed transactions are in blocks too), nor that the cluster
+ *   has kept the block.
  * - Tier 1 (`L1_POSEIDON_MERKLE_PROOF`): Light Protocol compressed accounts with canonical
  *   V2 BN254 Poseidon Merkle path + 128B BN254 Groth16 proof + pinned on-chain roots.
  * - Tier 2 (`FRAUD_PROVABLE_ATTESTATION`): Raw L1 Solana account reads. Reconstructs BOTH
@@ -478,6 +481,64 @@ export function parseSolanaDataShred(raw: Uint8Array): ParsedSolanaDataShred {
   };
 }
 
+/** Levels of the tree over the 32 data and 32 coding shreds of an FEC set. */
+const SHRED_TREE_LEVELS = 6;
+/** A block has at most this many data shreds. */
+const MAX_DATA_SHREDS = 32_768;
+/** The last shred of an entry batch, and of the block, says so in its header. */
+const SHRED_ENDS_BATCH = 0x40;
+const SHRED_ENDS_BLOCK = 0x80;
+
+/** A whole data shred, and what follows from its own bytes. */
+interface WholeDataShred extends ParsedSolanaDataShred {
+  chainedRoot: Uint8Array;
+  /** Which FEC set of the block it belongs to, counted from 0. */
+  fecIndex: number;
+  /** The root of this set, which the shred leads to by the siblings that it carries itself. */
+  fecRoot: Uint8Array;
+}
+
+/**
+ * Reads a whole data shred and follows its own Merkle branch to the root of its FEC set. Refuses exactly what
+ * `node/shred.blood::read_shred` refuses, so a proof never rests on a shred that a validator throws away.
+ */
+async function readWholeDataShred(raw: Uint8Array): Promise<WholeDataShred> {
+  if (raw.byteLength !== SOLANA_DATA_SHRED_SIZE) {
+    throw new Error(`A whole data shred has ${SOLANA_DATA_SHRED_SIZE} bytes, not ${raw.byteLength}.`);
+  }
+  const shred = parseSolanaDataShred(raw);
+  const { chainedRoot, flags, shredIndex, shredIndexInSet } = shred;
+  if (chainedRoot === null || shred.proofSteps !== SHRED_TREE_LEVELS) {
+    throw new Error(`Unsupported Solana Merkle data shred variant 0x${shred.variant.toString(16)}.`);
+  }
+  const parentOffset = readU16LE(raw, 83);
+  if (shredIndex >= MAX_DATA_SHREDS || parentOffset === 0 || BigInt(parentOffset) > shred.slot) {
+    throw new Error(`Shred #${shredIndex} has an index or a parent that no block can have.`);
+  }
+  const endsBatch = (flags & SHRED_ENDS_BATCH) !== 0;
+  const endsBlock = (flags & SHRED_ENDS_BLOCK) !== 0;
+  if ((endsBatch && shredIndexInSet !== SOLANA_FEC_SET_DATA_SHREDS - 1) || (endsBlock && !endsBatch)) {
+    throw new Error(`Shred #${shredIndex} ends a batch or the block in the middle of its FEC set.`);
+  }
+  let fecRoot = await shredLeafHash(shred.leafPayload);
+  for (let level = 0; level < SHRED_TREE_LEVELS; level += 1) {
+    const at = shred.proofOff + level * MERKLE_STEP_BYTES;
+    const sibling = raw.subarray(at, at + MERKLE_STEP_BYTES);
+    fecRoot =
+      ((shredIndexInSet >>> level) & 1) === 0
+        ? await merkleTreeNode(fecRoot, sibling)
+        : await merkleTreeNode(sibling, fecRoot);
+  }
+  return { ...shred, chainedRoot, fecIndex: shred.fecSetIndex / SOLANA_FEC_SET_DATA_SHREDS, fecRoot };
+}
+
+/** Levels of the `block_id` tree: one leaf for every FEC set and one more for the parent of the block. */
+function blockIdTreeLevels(fecCount: number): number {
+  let levels = 0;
+  for (let nodes = fecCount + 1; nodes > 1; nodes = Math.ceil(nodes / 2)) levels += 1;
+  return levels;
+}
+
 function decodeRawShredInput(leaf: {
   shredBytesHex?: string;
   shredBytesBase64?: string;
@@ -508,6 +569,214 @@ function decodeRawShredInput(leaf: {
     throw new Error("Missing raw shred bytes (shredBytesHex / shredBytesBase64 / shredPayload).");
   }
   return raw;
+}
+
+// ============================================================================
+// Solana Transactions & Entry Batches (`node/transaction.blood`, `node/block.blood` parity)
+// ============================================================================
+
+/** Largest transaction of the two older formats, and of transaction v1 (SIMD-0385). */
+const MAX_TRANSACTION_LEN = 1_232;
+const MAX_TRANSACTION_V1_LEN = 4_096;
+const TRANSACTION_V1_PREFIX = 0x81;
+
+/** Reads bytes from front to back and throws where they end too early. */
+class WireReader {
+  readonly bytes: Uint8Array;
+  at = 0;
+
+  constructor(bytes: Uint8Array) {
+    this.bytes = bytes;
+  }
+
+  take(length: number): Uint8Array {
+    const from = this.at;
+    if (length > this.bytes.byteLength - from) {
+      throw new Error(`The bytes end at ${this.bytes.byteLength}, but ${length} more were due from ${from} on.`);
+    }
+    this.at = from + length;
+    return this.bytes.subarray(from, this.at);
+  }
+
+  u8(): number {
+    return this.take(1)[0];
+  }
+
+  u64(): bigint {
+    return readU64LE(this.take(8), 0);
+  }
+
+  /** A length of at most 16 bits as LEB128, and only in its shortest form. */
+  shortLength(): number {
+    let value = 0;
+    for (let shift = 0; shift < 16; shift += 7) {
+      const byte = this.u8();
+      value |= (byte & 0x7f) << shift;
+      if (value > 0xffff || (byte === 0 && shift > 0)) break;
+      if ((byte & 0x80) === 0) return value;
+    }
+    throw new Error(`Invalid compact length at byte ${this.at - 1}.`);
+  }
+}
+
+export interface ParsedSolanaTransaction {
+  /** The whole transaction as it lies in the block, which is also how it goes over the wire. */
+  bytes: Uint8Array;
+  /** The part that its signers have signed. */
+  message: Uint8Array;
+  /** The keys that have to sign, in order. The first one pays the fee. */
+  signers: Uint8Array[];
+  /** Their signatures in the same order. The first one is the id of the transaction. */
+  signatures: Uint8Array[];
+}
+
+function cutInPieces(bytes: Uint8Array, length: number): Uint8Array[] {
+  const pieces: Uint8Array[] = [];
+  for (let at = 0; at < bytes.byteLength; at += length) {
+    pieces.push(bytes.subarray(at, at + length));
+  }
+  return pieces;
+}
+
+function malformedTransaction(from: number, why: string): Error {
+  return new Error(`Malformed transaction at byte ${from}: ${why}.`);
+}
+
+/** Reads a transaction from the entries, and refuses exactly what `node/transaction.blood::read_transaction` refuses. */
+function readTransaction(r: WireReader): ParsedSolanaTransaction {
+  const from = r.at;
+  const signatureCount = r.u8();
+  if (signatureCount === TRANSACTION_V1_PREFIX) return readTransactionV1(r, from);
+  if (signatureCount === 0 || signatureCount > 0x7f) {
+    throw malformedTransaction(from, `it cannot have ${signatureCount} signatures`);
+  }
+  const signatures = r.take(signatureCount * 64);
+  const messageFrom = r.at;
+  const lead = r.u8();
+  if (lead > 0x80) throw malformedTransaction(from, `unknown version ${lead - 0x80}`);
+  const versioned = lead === 0x80;
+  const signerCount = versioned ? r.u8() : lead;
+  const readonlySigners = r.u8();
+  const readonlyOthers = r.u8();
+  const keyCount = r.shortLength();
+  if (
+    signerCount !== signatureCount ||
+    readonlySigners >= signerCount ||
+    signerCount + readonlyOthers > keyCount
+  ) {
+    throw malformedTransaction(from, "the counts at the top of its message do not fit together");
+  }
+  const signers = r.take(keyCount * 32).subarray(0, signerCount * 32);
+  r.take(32); // the recent blockhash
+  let highestAccount = 0;
+  for (let left = r.shortLength(); left > 0; left -= 1) {
+    const program = r.u8();
+    if (program === 0 || program >= keyCount) {
+      throw malformedTransaction(from, `an instruction calls account ${program}`);
+    }
+    for (const account of r.take(r.shortLength())) {
+      highestAccount = Math.max(highestAccount, account);
+    }
+    r.take(r.shortLength());
+  }
+  let accountCount = keyCount;
+  if (versioned) {
+    for (let left = r.shortLength(); left > 0; left -= 1) {
+      r.take(32); // the address of the table
+      const writable = r.take(r.shortLength()).byteLength;
+      const readonly = r.take(r.shortLength()).byteLength;
+      if (writable + readonly === 0) throw malformedTransaction(from, "a lookup table that nothing is looked up in");
+      accountCount += writable + readonly;
+    }
+  }
+  if (highestAccount >= accountCount || accountCount > 256) {
+    throw malformedTransaction(from, "an instruction names an account that it does not have");
+  }
+  if (r.at - from > MAX_TRANSACTION_LEN) throw malformedTransaction(from, `${r.at - from} bytes are too many`);
+  return {
+    bytes: r.bytes.subarray(from, r.at),
+    message: r.bytes.subarray(messageFrom, r.at),
+    signers: cutInPieces(signers, 32),
+    signatures: cutInPieces(signatures, 64),
+  };
+}
+
+/** Transaction v1 (SIMD-0385): the message first, its lists cut in columns, and the signatures behind it. */
+function readTransactionV1(r: WireReader, from: number): ParsedSolanaTransaction {
+  const signerCount = r.u8();
+  const readonlySigners = r.u8();
+  const readonlyOthers = r.u8();
+  const settings = readU32LE(r.take(4), 0);
+  // Five settings exist, and the first two make one number.
+  if (settings > 0x1f || (settings & 1) !== ((settings >>> 1) & 1)) {
+    throw malformedTransaction(from, `unknown settings 0x${settings.toString(16)}`);
+  }
+  r.take(32); // the recent blockhash
+  const instructionCount = r.u8();
+  const keyCount = r.u8();
+  if (readonlySigners >= signerCount || keyCount > 64 || signerCount + readonlyOthers > keyCount) {
+    throw malformedTransaction(from, "the counts at the top of its message do not fit together");
+  }
+  const signers = r.take(keyCount * 32).subarray(0, signerCount * 32);
+  for (let bit = 0; bit < 5; bit += 1) {
+    if (((settings >>> bit) & 1) === 1) r.take(4);
+  }
+  const heads = r.take(instructionCount * 4);
+  for (let head = 0; head < heads.byteLength; head += 4) {
+    const program = heads[head];
+    if (program === 0 || program >= keyCount || r.take(heads[head + 1]).some((account) => account >= keyCount)) {
+      throw malformedTransaction(from, "an instruction names an account that it does not have");
+    }
+    r.take(readU16LE(heads, head + 2));
+  }
+  const message = r.bytes.subarray(from, r.at);
+  const signatures = r.take(signerCount * 64);
+  if (r.at - from > MAX_TRANSACTION_V1_LEN) throw malformedTransaction(from, `${r.at - from} bytes are too many`);
+  return {
+    bytes: r.bytes.subarray(from, r.at),
+    message,
+    signers: cutInPieces(signers, 32),
+    signatures: cutInPieces(signatures, 64),
+  };
+}
+
+/** Parses the wire bytes of one transaction, in any of Solana's three formats (legacy, v0, v1). */
+export function parseSolanaTransaction(raw: Uint8Array): ParsedSolanaTransaction {
+  const r = new WireReader(raw);
+  const transaction = readTransaction(r);
+  if (r.at !== raw.byteLength) throw malformedTransaction(0, `${raw.byteLength - r.at} bytes are left behind it`);
+  return transaction;
+}
+
+/** A transaction at its place in an entry batch. */
+interface PlacedTransaction {
+  transaction: ParsedSolanaTransaction;
+  /** Its entry in the batch and its place in this entry, both counted from 1. */
+  entry: number;
+  place: number;
+  /** Where its last byte ends in the batch. */
+  end: number;
+}
+
+/**
+ * Reads an entry batch from its first byte up to the transaction with this id: a count of entries, and in each entry
+ * a count of hashes, a hash, a count of transactions and these transactions. Whatever lies behind the counted ones,
+ * or inside a transaction, is none of them, even if it looks like one.
+ */
+function findInEntryBatch(batch: Uint8Array, id: Uint8Array): PlacedTransaction | null {
+  const r = new WireReader(batch);
+  const entryCount = r.u64();
+  for (let entry = 1; BigInt(entry) <= entryCount; entry += 1) {
+    r.take(8 + 32); // how many hashes, and the last one
+    const transactionCount = r.u64();
+    for (let place = 1; BigInt(place) <= transactionCount; place += 1) {
+      const transaction = readTransaction(r);
+      if (constantTimeEqual(transaction.signatures[0], id)) {
+        return { transaction, entry, place, end: r.at };
+      }
+    }
+  }
+  return null;
 }
 
 // ============================================================================
@@ -825,6 +1094,16 @@ export interface SignatureVerifyResult {
   detail: string;
 }
 
+async function isEd25519Signature(
+  pubkey: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array,
+): Promise<boolean> {
+  const subtle = getSubtle();
+  const key = await subtle.importKey("raw", toBufferSource(pubkey), { name: "Ed25519" }, false, ["verify"]);
+  return subtle.verify("Ed25519", key, toBufferSource(signature), toBufferSource(message));
+}
+
 /**
  * Verifies a Solana leader's 64-byte Ed25519 signature over a 32-byte FEC set Merkle root
  * using standard WebCrypto (`crypto.subtle` Ed25519).
@@ -840,19 +1119,7 @@ export async function verifyLeaderFecSeal(
     const rootBytes = decodeBytes(fecRoot, 32);
     const sealBytes = decodeBytes(fecSeal64, 64);
 
-    const key = await getSubtle().importKey(
-      "raw",
-      toBufferSource(pubBytes),
-      { name: "Ed25519" },
-      false,
-      ["verify"],
-    );
-    const ok = await getSubtle().verify(
-      "Ed25519",
-      key,
-      toBufferSource(sealBytes),
-      toBufferSource(rootBytes),
-    );
+    const ok = await isEd25519Signature(pubBytes, rootBytes, sealBytes);
     return {
       ok,
       elapsedMs: roundMs(nowMs() - t0),
@@ -1103,7 +1370,17 @@ export async function verifyAttestationReceipt(
 export type BloodProofTrustLevel =
   | "trusted_pinned"
   | "untrusted_self_signed"
-  | "untrusted_rejected";
+  | "untrusted_rejected"
+  /** Nothing in it is wrong, but it is of a form that does not show what it claims. */
+  | "not_proven";
+
+/** The form that block and transaction proofs have, and the one that account receipts have. */
+export const BLOCK_PROOF_VERSION = 3;
+export const ACCOUNT_PROOF_VERSION = 2;
+/** The form that block and transaction proofs had before. It is refused as `not_proven`. */
+const OLD_BLOCK_PROOF_VERSION = 2;
+/** The detail of a check that ends in `not_proven` begins like this. */
+const NOT_PROVEN = "NOT_PROVEN:";
 
 export interface EpochInclusionProof {
   /** Leaf hash inside the epoch validator set Merkle tree. */
@@ -1154,20 +1431,10 @@ export interface BlockShredLeafInput {
   fecSeal: BytesInput;
 }
 
-/** Authenticated data shred leaf (1 or 2 consecutive shreds) required on every Tier-1 tx proof. */
-export interface TxShredLeafInput {
-  slot: U64Input;
-  fecSetIndex: number;
+/** An FEC set that shreds of a transaction proof belong to, and its way up to the `block_id`. */
+export interface EntrySetInput {
   fecIndex: number;
-  shredIndexInSet: number;
-  shredBytesHex?: string;
-  shredBytesBase64?: string;
-  shredPayload?: BytesInput;
-  shredBranch20B: readonly BranchStepInput[];
-  fecRoot: BytesInput;
-  fecSeal: BytesInput;
   blockIdBranch: readonly BranchStepInput[];
-  signatureOffsetInConcat: number;
 }
 
 export interface BloodProofReceiptV2Input {
@@ -1201,8 +1468,18 @@ export interface BloodProofBundle {
   chainedPrevFecRoot?: BytesInput;
   chainedRoot?: BytesInput;
   shredLeaf?: BlockShredLeafInput;
+  /** The last shred of the block (raw bytes, or Base64). It says that no FEC set comes behind its own. */
+  lastShred?: Uint8Array | string;
   txSignature?: BytesInput;
-  txShredLeaves?: readonly TxShredLeafInput[];
+  /** The wire bytes of the transaction (raw, or Base64). */
+  transaction?: Uint8Array | string;
+  /**
+   * Whole data shreds (raw, or Base64), one after the other: the one that ends the entry batch before, unless the
+   * batch opens the block, and those of the batch up to the last byte of the transaction.
+   */
+  entryShreds?: readonly (Uint8Array | string)[];
+  /** The FEC sets of the `entryShreds`, in the same order. */
+  entrySets?: readonly EntrySetInput[];
 
   // Optional Epoch pinning
   epochValidatorSetRoot?: BytesInput;
@@ -1252,12 +1529,22 @@ export interface VerificationCheck {
   expected?: string;
 }
 
+/** The transaction as it was read out of the block. */
+export interface ProvenTransaction {
+  /** Its id in Base58. Compare it with the one that you have asked for. */
+  signature: string;
+  /** Its wire bytes, for example for `VersionedTransaction.deserialize`. */
+  bytes: Uint8Array;
+}
+
 export interface BloodProofVerificationResult {
   valid: boolean;
   tier: BloodProofTier;
   trustLevel: BloodProofTrustLevel;
   checks: VerificationCheck[];
   totalMs: number;
+  /** Only on a valid transaction proof. That it is in the block does not say that it succeeded. */
+  transaction?: ProvenTransaction;
 }
 
 const ALLOWED_BLOCK_KEYS = new Set([
@@ -1277,6 +1564,7 @@ const ALLOWED_BLOCK_KEYS = new Set([
   "blockIdBranch",
   "branch20B",
   "shredLeaf",
+  "lastShred",
   "chainedPrevFecRoot",
   "chainedRoot",
   "epochValidatorSetRoot",
@@ -1287,8 +1575,13 @@ const ALLOWED_BLOCK_KEYS = new Set([
 const ALLOWED_TX_KEYS = new Set([
   ...ALLOWED_BLOCK_KEYS,
   "txSignature",
-  "txShredLeaves",
+  "transaction",
+  "entryShreds",
+  "entrySets",
 ]);
+
+/** What a transaction proof of the old form had on top. */
+const OLD_TX_KEYS = new Set([...ALLOWED_TX_KEYS, "txShredLeaves"]);
 
 const ALLOWED_ACCOUNT_KEYS = new Set([
   "proofVersion",
@@ -1342,20 +1635,7 @@ const ALLOWED_SHRED_LEAF_KEYS = new Set([
   "fecSeal",
 ]);
 
-const ALLOWED_TX_SHRED_LEAF_KEYS = new Set([
-  "slot",
-  "fecSetIndex",
-  "fecIndex",
-  "shredIndexInSet",
-  "shredBytesHex",
-  "shredBytesBase64",
-  "shredPayload",
-  "shredBranch20B",
-  "fecRoot",
-  "fecSeal",
-  "blockIdBranch",
-  "signatureOffsetInConcat",
-]);
+const ALLOWED_ENTRY_SET_KEYS = new Set(["fecIndex", "blockIdBranch"]);
 
 const ALLOWED_RECEIPT_V2_KEYS = new Set([
   "version",
@@ -1409,6 +1689,179 @@ function resolveAliasedBytes(
   return out;
 }
 
+// ============================================================================
+// A Transaction at Its Place in a Block
+// ============================================================================
+
+/** What a transaction proof builds on: the parts of the block proof that have been checked before. */
+interface ProvenBlock {
+  slot: bigint;
+  leader: Uint8Array;
+  blockId: Uint8Array;
+  /** The shred with the closing tick. No FEC set of the block comes behind its own. */
+  tick: WholeDataShred;
+}
+
+function decodePayload(input: Uint8Array | string | undefined, label: string): Uint8Array {
+  if (input instanceof Uint8Array) return input;
+  if (typeof input !== "string") throw new Error(`Missing ${label}.`);
+  return decodeBase64(input);
+}
+
+/**
+ * Follows a transaction proof from the start of an entry batch to the transaction: the shreds in between, one after
+ * the other, each sealed by the leader; the counted entries in them; the transaction that the entries lead to, byte
+ * for byte the one that the proof shows; the signatures of its signers. That its 64-byte id stands somewhere in a
+ * shred is not enough, anybody can write 64 bytes into a memo.
+ *
+ * Pushes one check for every step and stops at the first one that fails.
+ */
+async function verifyTransactionInBlock(
+  proof: BloodProofBundle,
+  block: ProvenBlock,
+  checks: VerificationCheck[],
+): Promise<ProvenTransaction | null> {
+  let name = "entry_shreds";
+  let started = nowMs();
+  const pass = (detail: string, values: Pick<VerificationCheck, "computed" | "expected">): void => {
+    checks.push({ name, ok: true, elapsedMs: roundMs(nowMs() - started), detail, ...values });
+    started = nowMs();
+  };
+  try {
+    if (proof.txSignature === undefined) throw new Error("Missing txSignature on a transaction proof.");
+    const id = decodeBytes(proof.txSignature, 64);
+    const shown = decodePayload(proof.transaction, "transaction");
+    if (!Array.isArray(proof.entryShreds) || proof.entryShreds.length === 0) {
+      throw new Error("MISSING_ENTRY_SHREDS: a transaction proof needs the shreds from the start of its entry batch on.");
+    }
+    if (proof.entryShreds.length > MAX_DATA_SHREDS) throw new Error("More entryShreds than a block can have.");
+    const shreds = await Promise.all(
+      proof.entryShreds.map((raw, i) => readWholeDataShred(decodePayload(raw, `entryShreds[${i}]`))),
+    );
+
+    // One shred of each FEC set, in the order of the block.
+    const sets: WholeDataShred[] = [];
+    for (let i = 0; i < shreds.length; i += 1) {
+      const shred = shreds[i];
+      if (shred.slot !== block.slot) {
+        throw new Error(`Shred #${shred.shredIndex} belongs to slot ${shred.slot}, not to ${block.slot}.`);
+      }
+      if (i > 0 && shred.shredIndex !== shreds[i - 1].shredIndex + 1) {
+        throw new Error(`Shred #${shred.shredIndex} does not follow shred #${shreds[i - 1].shredIndex}.`);
+      }
+      const set = sets.at(-1);
+      if (set?.fecIndex === shred.fecIndex) {
+        if (
+          !constantTimeEqual(shred.fecRoot, set.fecRoot) ||
+          !constantTimeEqual(shred.headerSeal, set.headerSeal)
+        ) {
+          throw new Error(`The shreds of FEC set ${set.fecIndex} do not lead to one sealed root.`);
+        }
+        continue;
+      }
+      if (set && !constantTimeEqual(shred.chainedRoot, set.fecRoot)) {
+        throw new Error(`FEC set ${shred.fecIndex} is not chained to set ${set.fecIndex} before it.`);
+      }
+      const seal = await verifyLeaderFecSeal(block.leader, shred.fecRoot, shred.headerSeal);
+      if (!seal.ok) throw new Error(`FEC set ${shred.fecIndex}: ${seal.detail}.`);
+      sets.push(shred);
+    }
+    const lastShred = shreds[shreds.length - 1];
+    if (lastShred.fecIndex >= block.tick.fecIndex) {
+      throw new Error(`FEC set ${lastShred.fecIndex} does not come before the last one of the block.`);
+    }
+    pass(
+      `${shreds.length} shreds follow one another, each leads to the root of its FEC set that the leader has sealed (${sets.length} set(s))`,
+      { computed: `#${shreds[0].shredIndex}..#${lastShred.shredIndex}` },
+    );
+
+    name = "entry_sets_in_block";
+    if (!Array.isArray(proof.entrySets) || proof.entrySets.length !== sets.length) {
+      throw new Error(`entrySets has to name the ${sets.length} FEC set(s) of the entryShreds.`);
+    }
+    const levels = blockIdTreeLevels(block.tick.fecIndex + 1);
+    for (let i = 0; i < sets.length; i += 1) {
+      const entrySet: EntrySetInput | null = proof.entrySets[i];
+      if (typeof entrySet !== "object" || entrySet === null) throw new Error(`entrySets[${i}] must be an object.`);
+      const unknown = findUnknownKeys({ ...entrySet }, ALLOWED_ENTRY_SET_KEYS);
+      if (unknown.length > 0) {
+        throw new Error(`UNKNOWN_UNSIGNED_FIELD: entrySets[${i}] has unknown key(s): ${unknown.join(", ")}`);
+      }
+      const { fecIndex, blockIdBranch } = entrySet;
+      if (fecIndex !== sets[i].fecIndex || !Array.isArray(blockIdBranch) || blockIdBranch.length !== levels) {
+        throw new Error(`entrySets[${i}] is not the branch of FEC set ${sets[i].fecIndex} in the block_id tree.`);
+      }
+      const branch = await verifyBlockIdBranch(sets[i].fecRoot, fecIndex, blockIdBranch, block.blockId);
+      if (!branch.ok) throw new Error(`FEC set ${fecIndex}: ${branch.detail}.`);
+    }
+    pass(`FEC set(s) ${sets.map((set) => set.fecIndex).join(", ")} lead to the block_id`, {
+      computed: encodeBase58(block.blockId),
+      expected: encodeBase58(block.blockId),
+    });
+
+    // A batch begins with the block, or behind the shred that ends the batch before.
+    name = "entry_batch_start";
+    const opensBlock = shreds[0].shredIndex === 0;
+    if (!opensBlock && (shreds[0].flags & SHRED_ENDS_BATCH) === 0) {
+      throw new Error(
+        `BATCH_START_NOT_SHOWN: shred #${shreds[0].shredIndex} does not end an entry batch, so the entries do not have to begin behind it.`,
+      );
+    }
+    const batchShreds = opensBlock ? shreds : shreds.slice(1);
+    const early = batchShreds.slice(0, -1).find((shred) => (shred.flags & SHRED_ENDS_BATCH) !== 0);
+    if (batchShreds.length === 0 || early) {
+      throw new Error(
+        early
+          ? `The entry batch ends in shred #${early.shredIndex}, the proof goes on behind it.`
+          : "No shred of the entry batch is shown.",
+      );
+    }
+    pass(
+      opensBlock
+        ? "The entry batch is the first one of the block"
+        : `Shred #${shreds[0].shredIndex} ends the entry batch before, so this one begins in shred #${batchShreds[0].shredIndex}`,
+      { computed: `#${batchShreds[0].shredIndex}` },
+    );
+
+    name = "transaction_in_entries";
+    const batch = concatBytes(...batchShreds.map((shred) => shred.dataPayload));
+    const found = findInEntryBatch(batch, id);
+    if (found === null) {
+      throw new Error("NOT_IN_ENTRIES: none of the transactions of this entry batch has this signature as its id.");
+    }
+    const { transaction } = found;
+    if (!constantTimeEqual(transaction.bytes, shown)) {
+      throw new Error("The transaction that the proof shows is not the one that stands in the block.");
+    }
+    if (found.end <= batch.byteLength - batchShreds[batchShreds.length - 1].dataPayload.byteLength) {
+      throw new Error("The proof shows shreds behind the end of the transaction.");
+    }
+    pass(
+      `The entries lead to it: transaction ${found.place} of entry ${found.entry} of the batch, ${shown.byteLength} bytes, exactly those that the proof shows`,
+      { computed: encodeBase58(transaction.signatures[0]), expected: encodeBase58(id) },
+    );
+
+    name = "transaction_signatures";
+    for (let i = 0; i < transaction.signers.length; i += 1) {
+      if (!(await isEd25519Signature(transaction.signers[i], transaction.message, transaction.signatures[i]))) {
+        throw new Error(`Signature ${i + 1} is not that of ${encodeBase58(transaction.signers[i])} over this message.`);
+      }
+    }
+    pass(`All ${transaction.signers.length} signature(s) are those of its signers over this very message`, {
+      computed: encodeBase58(transaction.signers[0]),
+    });
+    return { signature: encodeBase58(id), bytes: transaction.bytes.slice() };
+  } catch (err) {
+    checks.push({
+      name,
+      ok: false,
+      elapsedMs: roundMs(nowMs() - started),
+      detail: err instanceof Error ? err.message : "Invalid transaction proof",
+    });
+    return null;
+  }
+}
+
 /**
  * Verifies a full Blood proof bundle (Tier-1 L1 block/tx proof with mandatory authenticated
  * Solana shreds, Tier-1 Light Protocol Poseidon proof, or Tier-2 Account Proof V2 with full
@@ -1420,6 +1873,8 @@ function resolveAliasedBytes(
  *   mismatched field causes `valid: false`.
  * - Signers inside a proof are UNTRUSTED unless pinned via `options.trustedLeaders` and/or
  *   `options.trustedAttestationPubkeys` (or explicit `allowUntrustedSelfSigned: true` for tests).
+ * - A block or transaction proof of version 2 is refused with `trustLevel: "not_proven"`, and so is a
+ *   receipt whose only fault is that its anchor is one.
  */
 export async function verifyBloodProof(
   proof: BloodProofBundle,
@@ -1433,6 +1888,7 @@ export async function verifyBloodProof(
   let selfSignedOptIns = 0;
   let authorityRejected = false;
   let signatureFailed = false;
+  let transaction: ProvenTransaction | null = null;
 
   if (typeof proof !== "object" || proof === null || Array.isArray(proof)) {
     return {
@@ -1481,10 +1937,13 @@ export async function verifyBloodProof(
   }
 
   // 0. Strict top-level field binding check (every field outside `unverified` MUST be bound!)
+  const isOldForm = isTier1BlockOrTx && proof.proofVersion === OLD_BLOCK_PROOF_VERSION;
   const allowedKeys = isAccountKind
     ? ALLOWED_ACCOUNT_KEYS
     : isTxKind
-      ? ALLOWED_TX_KEYS
+      ? isOldForm
+        ? OLD_TX_KEYS
+        : ALLOWED_TX_KEYS
       : isBlockKind
         ? ALLOWED_BLOCK_KEYS
         : ALLOWED_COMPRESSED_KEYS;
@@ -1498,7 +1957,28 @@ export async function verifyBloodProof(
     });
   }
 
-  // Validate `tier` and `proofVersion` when present (and require `proofVersion === 2` on block/tx/account)
+  // The old form ends here: whatever is in it does not show what it claims
+  if (isOldForm) {
+    checks.push({
+      name: "proof_form",
+      ok: false,
+      elapsedMs: roundMs(nowMs() - startTotal),
+      detail: isTxKind
+        ? `${NOT_PROVEN} a transaction proof of version 2 shows only that the 64 bytes of the signature stand somewhere in a shred, and anybody can write them into a memo. Version ${BLOCK_PROOF_VERSION} follows the entries up to the transaction.`
+        : `${NOT_PROVEN} a block proof of version 2 does not show that its blockhash comes from the end of the block. Version ${BLOCK_PROOF_VERSION} does.`,
+      computed: String(BLOCK_PROOF_VERSION),
+      expected: String(proof.proofVersion),
+    });
+    return {
+      valid: false,
+      tier,
+      trustLevel: unknownTop.length > 0 ? "untrusted_rejected" : "not_proven",
+      checks,
+      totalMs: roundMs(nowMs() - startTotal),
+    };
+  }
+
+  // Validate `tier` when present, and require the `proofVersion` of the kind on block/tx/account
   if (proof.tier !== undefined && proof.tier !== tier) {
     checks.push({
       name: "strict_field_binding",
@@ -1509,13 +1989,14 @@ export async function verifyBloodProof(
       expected: String(proof.tier),
     });
   }
-  if ((isTier1BlockOrTx || isAccountKind) && proof.proofVersion !== 2) {
+  const proofVersion = isAccountKind ? ACCOUNT_PROOF_VERSION : BLOCK_PROOF_VERSION;
+  if ((isTier1BlockOrTx || isAccountKind) && proof.proofVersion !== proofVersion) {
     checks.push({
       name: "strict_field_binding",
       ok: false,
       elapsedMs: 0,
-      detail: `Expected proofVersion 2, received ${String(proof.proofVersion)}`,
-      computed: "2",
+      detail: `Expected proofVersion ${proofVersion}, received ${String(proof.proofVersion)}`,
+      computed: String(proofVersion),
       expected: String(proof.proofVersion),
     });
   }
@@ -1572,7 +2053,7 @@ export async function verifyBloodProof(
     }
 
     // 1. Mandatory `shredLeaf` verification (NEVER silently skip!)
-    let parsedTickShred: ParsedSolanaDataShred | null = null;
+    let tick: WholeDataShred | null = null;
     const tLeaf = nowMs();
     if (!proof.shredLeaf || typeof proof.shredLeaf !== "object") {
       checks.push({
@@ -1596,8 +2077,8 @@ export async function verifyBloodProof(
       }
       try {
         const rawTick = decodeRawShredInput(proof.shredLeaf);
-        const parsed = parseSolanaDataShred(rawTick);
-        parsedTickShred = parsed;
+        const parsed = await readWholeDataShred(rawTick);
+        tick = parsed;
 
         const leafSlot = parseU64(proof.shredLeaf.slot, "shredLeaf.slot");
         const slotOk =
@@ -1613,49 +2094,51 @@ export async function verifyBloodProof(
           expected: proofSlot?.toString() ?? String(proof.slot),
         });
 
-        // Validate shredLeaf metadata matches raw shred header + top-level FEC root/seal
+        // Validate shredLeaf metadata matches raw shred header + top-level FEC index/root/seal
         const leafFecRoot = decodeBytes(proof.shredLeaf.fecRoot, 32);
         const leafFecSeal = decodeBytes(proof.shredLeaf.fecSeal, 64);
         const headerMetaOk =
           proof.shredLeaf.shredIndexInSet === parsed.shredIndexInSet &&
           proof.shredLeaf.fecSetIndex === parsed.fecSetIndex &&
+          proof.fecIndex === parsed.fecIndex &&
           constantTimeEqual(parsed.headerSeal, leafFecSeal) &&
           (fecRootBytes === null || constantTimeEqual(leafFecRoot, fecRootBytes)) &&
           (fecSealBytes === null || constantTimeEqual(leafFecSeal, fecSealBytes));
 
-        // Verify blockhash bytes inside authenticated shred data payload `[88..dataEnd]`
-        const bhOff = proof.shredLeaf.blockhashOffset;
-        const bhOffValid =
-          Number.isSafeInteger(bhOff) &&
-          bhOff >= SOLANA_DATA_SHRED_HEADER_LEN &&
-          bhOff + 32 <= parsed.dataEnd;
-        const bhSlice = bhOffValid ? rawTick.subarray(bhOff, bhOff + 32) : new Uint8Array(0);
+        // A block ends in one tick, alone in the last FEC set: a batch of one entry, one hash, no transactions.
+        // This hash is the blockhash, and it always stands at the same place.
+        const payload = parsed.dataPayload;
+        const isTick =
+          parsed.shredIndexInSet === 0 &&
+          payload.byteLength === 8 + 8 + 32 + 8 &&
+          readU64LE(payload, 0) === 1n &&
+          readU64LE(payload, 8) === 1n &&
+          readU64LE(payload, 48) === 0n;
+        const hashOffset = SOLANA_DATA_SHRED_HEADER_LEN + 16;
+        const bhOffsetOk = proof.shredLeaf.blockhashOffset === hashOffset;
+        const tickHash = isTick ? payload.subarray(16, 48) : new Uint8Array(0);
         const bhMatch =
-          bhOffValid &&
-          blockhashBytes !== null &&
-          bhSlice.byteLength === 32 &&
-          constantTimeEqual(bhSlice, blockhashBytes);
-
+          isTick && bhOffsetOk && blockhashBytes !== null && constantTimeEqual(tickHash, blockhashBytes);
         checks.push({
           name: "blockhash_commitment",
           ok: bhMatch,
           elapsedMs: roundMs(nowMs() - tLeaf),
           detail: bhMatch
-            ? `Blockhash bytes at shred offset ${bhOff} match authenticated tick shred payload`
-            : !bhOffValid
-              ? `blockhashOffset ${String(bhOff)} outside authenticated shred data range [${SOLANA_DATA_SHRED_HEADER_LEN}..${parsed.dataEnd}]`
-              : "Claimed blockhash does not match bytes inside the authenticated FEC tick shred",
-          computed: bhSlice.byteLength === 32 ? encodeBase58(bhSlice) : "out_of_bounds",
+            ? "The block closes with a tick of this hash, which makes it the blockhash"
+            : !isTick
+              ? "The shred does not hold the closing tick of a block (one entry with one hash and no transactions, at the start of its FEC set)"
+              : !bhOffsetOk
+                ? `blockhashOffset ${String(proof.shredLeaf.blockhashOffset)} is not ${hashOffset}, where the closing tick has its hash`
+                : "Claimed blockhash is not the hash of the closing tick",
+          computed: isTick ? encodeBase58(tickHash) : "no_closing_tick",
           expected: blockhashBytes ? encodeBase58(blockhashBytes) : String(proof.lastBlockhash ?? proof.blockhash),
         });
 
-        // Verify embedded trailer siblings if full 1203B shred and matching proofSteps
-        let embeddedProofOk = true;
-        if (
-          rawTick.byteLength === SOLANA_DATA_SHRED_SIZE &&
+        // The shred carries its siblings itself, `shredBranch20B` has to be the same ones
+        let embeddedProofOk =
           Array.isArray(proof.shredLeaf.shredBranch20B) &&
-          proof.shredLeaf.shredBranch20B.length === parsed.proofSteps
-        ) {
+          proof.shredLeaf.shredBranch20B.length === parsed.proofSteps;
+        if (embeddedProofOk) {
           for (let step = 0; step < parsed.proofSteps; step += 1) {
             const at = parsed.proofOff + step * MERKLE_STEP_BYTES;
             const embeddedSib = rawTick.subarray(at, at + MERKLE_STEP_BYTES);
@@ -1702,6 +2185,34 @@ export async function verifyBloodProof(
           detail: err instanceof Error ? err.message : "Invalid shredLeaf commitment",
         });
       }
+    }
+
+    // 1b. The last shred of the same FEC set says that the block ends with it
+    if (tick) {
+      const tEnd = nowMs();
+      let detail = "No FEC set comes behind the one with the closing tick";
+      let ok = false;
+      try {
+        if (proof.lastShred === undefined) {
+          throw new Error("MISSING_LAST_SHRED: Tier-1 block/tx proofs require the last shred of the block");
+        }
+        const last = await readWholeDataShred(decodePayload(proof.lastShred, "lastShred"));
+        if (
+          last.slot !== tick.slot ||
+          last.fecIndex !== tick.fecIndex ||
+          !constantTimeEqual(last.fecRoot, tick.fecRoot) ||
+          !constantTimeEqual(last.headerSeal, tick.headerSeal)
+        ) {
+          throw new Error("lastShred does not belong to the FEC set with the closing tick");
+        }
+        if ((last.flags & SHRED_ENDS_BLOCK) === 0 || last.dataPayload.byteLength > 0) {
+          throw new Error(`Shred #${last.shredIndex} does not end the block`);
+        }
+        ok = true;
+      } catch (err) {
+        detail = err instanceof Error ? err.message : "Invalid lastShred";
+      }
+      checks.push({ name: "block_end", ok, elapsedMs: roundMs(nowMs() - tEnd), detail });
     }
 
     // 2. Leader Ed25519 FEC seal + fail-closed leader authority pinning
@@ -1790,11 +2301,15 @@ export async function verifyBloodProof(
         branchInput,
         blockIdBytes,
       );
+      const levels = blockIdTreeLevels(proof.fecIndex + 1);
+      const levelsOk = branchInput.length === levels;
       checks.push({
         name: "block_id_merkle_branch",
-        ok: branchRes.ok,
+        ok: branchRes.ok && levelsOk,
         elapsedMs: branchRes.elapsedMs,
-        detail: branchRes.detail,
+        detail: levelsOk
+          ? branchRes.detail
+          : `The tree over ${proof.fecIndex + 1} FEC sets and the parent has ${levels} levels, the branch has ${branchInput.length}`,
         computed: branchRes.computedBlockIdBase58,
         expected: branchRes.expectedBlockIdBase58,
       });
@@ -1811,10 +2326,10 @@ export async function verifyBloodProof(
     if (proof.chainedRoot !== undefined || proof.chainedPrevFecRoot !== undefined) {
       const tChain = nowMs();
       try {
-        if (!parsedTickShred || !parsedTickShred.chainedRoot) {
-          throw new Error("Shred is not a chained Merkle shred; cannot bind chainedRoot.");
+        if (!tick) {
+          throw new Error("No authenticated shred to bind chainedRoot to.");
         }
-        const shredChained = parsedTickShred.chainedRoot;
+        const shredChained = tick.chainedRoot;
         let ok = true;
         if (proof.chainedRoot !== undefined) {
           ok = ok && constantTimeEqual(decodeBytes(proof.chainedRoot, 32), shredChained);
@@ -1844,222 +2359,13 @@ export async function verifyBloodProof(
       }
     }
 
-    // 5. Mandatory `txShredLeaves` verification for `kind === "tx" | "transaction"` (1 or 2 consecutive shreds)
-    if (isTxKind) {
-      const tTx = nowMs();
-      if (proof.txSignature === undefined) {
-        checks.push({
-          name: "tx_signature_in_shred",
-          ok: false,
-          elapsedMs: roundMs(nowMs() - tTx),
-          detail: "Missing txSignature on transaction proof",
-        });
-      } else if (
-        !Array.isArray(proof.txShredLeaves) ||
-        proof.txShredLeaves.length < 1 ||
-        proof.txShredLeaves.length > 2
-      ) {
-        checks.push({
-          name: "tx_signature_in_shred",
-          ok: false,
-          elapsedMs: roundMs(nowMs() - tTx),
-          detail:
-            "MISSING_TX_SHRED_LEAF: Transaction proofs require 1 or 2 consecutive authenticated txShredLeaves",
-        });
-      } else {
-        try {
-          const expectedTxSig = decodeBytes(proof.txSignature, 64);
-          const parsedLeaves: ParsedSolanaDataShred[] = [];
-          const cleanPayloads: Uint8Array[] = [];
-          let sigOffset: number | null = null;
-          let allTxLeavesOk = true;
-          let txFailureDetail = "";
-
-          for (let i = 0; i < proof.txShredLeaves.length; i += 1) {
-            const leaf = proof.txShredLeaves[i];
-            if (!leaf || typeof leaf !== "object") {
-              throw new Error(`txShredLeaves[${i}] must be an object.`);
-            }
-            const unknownLeaf = findUnknownKeys(
-              leaf as unknown as Record<string, unknown>,
-              ALLOWED_TX_SHRED_LEAF_KEYS,
-            );
-            if (unknownLeaf.length > 0) {
-              throw new Error(
-                `UNKNOWN_UNSIGNED_FIELD: txShredLeaves[${i}] has unknown key(s): ${unknownLeaf.join(", ")}`,
-              );
-            }
-            if (!Number.isSafeInteger(leaf.signatureOffsetInConcat) || leaf.signatureOffsetInConcat < 0) {
-              throw new Error(`txShredLeaves[${i}].signatureOffsetInConcat must be a non-negative integer.`);
-            }
-            if (sigOffset === null) {
-              sigOffset = leaf.signatureOffsetInConcat;
-            } else if (sigOffset !== leaf.signatureOffsetInConcat) {
-              throw new Error(
-                `txShredLeaves signatureOffsetInConcat mismatch (${sigOffset} vs ${leaf.signatureOffsetInConcat}).`,
-              );
-            }
-
-            const raw = decodeRawShredInput(leaf);
-            const parsed = parseSolanaDataShred(raw);
-            const leafSlot = parseU64(leaf.slot, `txShredLeaves[${i}].slot`);
-            if (proofSlot === null || parsed.slot !== proofSlot || leafSlot !== proofSlot) {
-              allTxLeavesOk = false;
-              txFailureDetail = `txShredLeaves[${i}] header slot (${parsed.slot.toString()}) / slot (${leafSlot.toString()}) does not match proof.slot (${proofSlot?.toString() ?? "invalid"})`;
-              break;
-            }
-
-            const leafFecRoot = decodeBytes(leaf.fecRoot, 32);
-            const leafFecSeal = decodeBytes(leaf.fecSeal, 64);
-
-            if (
-              leaf.shredIndexInSet !== parsed.shredIndexInSet ||
-              leaf.fecSetIndex !== parsed.fecSetIndex ||
-              !constantTimeEqual(parsed.headerSeal, leafFecSeal)
-            ) {
-              allTxLeavesOk = false;
-              txFailureDetail = `txShredLeaves[${i}] metadata conflicts with raw shred header`;
-              break;
-            }
-
-            // Embedded proof trailer parity check for full 1203B shred
-            if (
-              raw.byteLength === SOLANA_DATA_SHRED_SIZE &&
-              Array.isArray(leaf.shredBranch20B) &&
-              leaf.shredBranch20B.length === parsed.proofSteps
-            ) {
-              for (let step = 0; step < parsed.proofSteps; step += 1) {
-                const at = parsed.proofOff + step * MERKLE_STEP_BYTES;
-                const embeddedSib = raw.subarray(at, at + MERKLE_STEP_BYTES);
-                const expectedStep = decodeBranchStep(
-                  leaf.shredBranch20B[step],
-                  step,
-                  ((parsed.shredIndexInSet >>> step) & 1) === 0,
-                );
-                if (!constantTimeEqual(embeddedSib, expectedStep.sibling)) {
-                  allTxLeavesOk = false;
-                  txFailureDetail = `txShredLeaves[${i}] raw embedded Merkle proof diverged from shredBranch20B`;
-                  break;
-                }
-              }
-              if (!allTxLeavesOk) break;
-            }
-
-            // 1. shredLeafHash(raw[64..proofOff]) + shredBranch20B -> leaf.fecRoot
-            const lh = await shredLeafHash(parsed.leafPayload);
-            const leafBr = await verifyBlockIdBranch(
-              lh,
-              leaf.shredIndexInSet,
-              leaf.shredBranch20B,
-              leafFecRoot,
-            );
-            if (!leafBr.ok) {
-              allTxLeavesOk = false;
-              txFailureDetail = `txShredLeaves[${i}] shred Merkle branch failed: ${leafBr.detail}`;
-              break;
-            }
-
-            // 2. Ed25519(leader, leaf.fecRoot, leaf.fecSeal)
-            if (!leaderBytes) {
-              signatureFailed = true;
-              allTxLeavesOk = false;
-              txFailureDetail = "Missing leader pubkey to verify txShredLeaves FEC seal";
-              break;
-            }
-            const leafSealRes = await verifyLeaderFecSeal(leaderBytes, leafFecRoot, leafFecSeal);
-            if (!leafSealRes.ok) {
-              signatureFailed = true;
-              allTxLeavesOk = false;
-              txFailureDetail = `txShredLeaves[${i}] Ed25519 leader FEC seal invalid`;
-              break;
-            }
-
-            // 3. leaf.fecRoot + leaf.blockIdBranch -> proof.blockId
-            if (!blockIdBytes || !Array.isArray(leaf.blockIdBranch)) {
-              allTxLeavesOk = false;
-              txFailureDetail = `txShredLeaves[${i}] missing blockIdBranch or blockId`;
-              break;
-            }
-            const bidBr = await verifyBlockIdBranch(
-              leafFecRoot,
-              leaf.fecIndex,
-              leaf.blockIdBranch,
-              blockIdBytes,
-            );
-            if (!bidBr.ok) {
-              allTxLeavesOk = false;
-              txFailureDetail = `txShredLeaves[${i}] blockIdBranch failed: ${bidBr.detail}`;
-              break;
-            }
-
-            parsedLeaves.push(parsed);
-            cleanPayloads.push(parsed.dataPayload);
-          }
-
-          if (!allTxLeavesOk) {
-            checks.push({
-              name: "tx_signature_in_shred",
-              ok: false,
-              elapsedMs: roundMs(nowMs() - tTx),
-              detail: txFailureDetail,
-            });
-          } else {
-            // Check strict consecutiveness when 2 shreds carry a split signature
-            if (parsedLeaves.length === 2) {
-              if (parsedLeaves[1].shredIndex !== parsedLeaves[0].shredIndex + 1) {
-                throw new Error(
-                  `Split tx shreds must be consecutive (got shred #${parsedLeaves[0].shredIndex} and #${parsedLeaves[1].shredIndex}).`,
-                );
-              }
-              if ((parsedLeaves[0].flags & 0x40) !== 0) {
-                throw new Error(
-                  "Split tx signature cannot cross a DATA_COMPLETE_SHRED (0x40) boundary.",
-                );
-              }
-              const p0Len = cleanPayloads[0].byteLength;
-              if (sigOffset === null || sigOffset >= p0Len || sigOffset + 64 <= p0Len) {
-                throw new Error(
-                  `2-shred tx proof signatureOffsetInConcat (${String(sigOffset)}) does not span the shred boundary (payload0=${p0Len}B).`,
-                );
-              }
-            }
-
-            const concatPayload =
-              cleanPayloads.length === 1
-                ? cleanPayloads[0]
-                : concatBytes(cleanPayloads[0], cleanPayloads[1]);
-            const off = sigOffset ?? 0;
-            if (off + 64 > concatPayload.byteLength) {
-              checks.push({
-                name: "tx_signature_in_shred",
-                ok: false,
-                elapsedMs: roundMs(nowMs() - tTx),
-                detail: `signatureOffsetInConcat (${off}..${off + 64}) exceeds concatenated clean shred payload (${concatPayload.byteLength}B)`,
-              });
-            } else {
-              const extractedSig = concatPayload.subarray(off, off + 64);
-              const sigOk = constantTimeEqual(extractedSig, expectedTxSig);
-              checks.push({
-                name: "tx_signature_in_shred",
-                ok: sigOk,
-                elapsedMs: roundMs(nowMs() - tTx),
-                detail: sigOk
-                  ? `64B txSignature verified at offset ${off} across ${cleanPayloads.length} authenticated data shred(s)`
-                  : `txSignature mismatch at offset ${off} inside authenticated shred payload`,
-                computed: encodeBase58(extractedSig),
-                expected: encodeBase58(expectedTxSig),
-              });
-            }
-          }
-        } catch (err) {
-          checks.push({
-            name: "tx_signature_in_shred",
-            ok: false,
-            elapsedMs: roundMs(nowMs() - tTx),
-            detail: err instanceof Error ? err.message : "Invalid txShredLeaves payload",
-          });
-        }
-      }
+    // 5. A transaction at its place in the entries, only to be followed once the block itself is read
+    if (isTxKind && tick && leaderBytes && blockIdBytes) {
+      transaction = await verifyTransactionInBlock(
+        proof,
+        { slot: tick.slot, leader: leaderBytes, blockId: blockIdBytes, tick },
+        checks,
+      );
     }
   }
 
@@ -2358,6 +2664,7 @@ export async function verifyBloodProof(
               name: `l1BlockAnchor.${c.name}`,
             });
           }
+          const anchorNotProven = anchorVerdict.trustLevel === "not_proven";
           if (anchorVerdict.trustLevel === "untrusted_rejected") {
             authorityRejected = true;
           } else if (anchorVerdict.trustLevel === "untrusted_self_signed") {
@@ -2378,6 +2685,11 @@ export async function verifyBloodProof(
               : `l1BlockAnchor (slot=${subSlot.toString()}, blockId=${encodeBase58(subBid).slice(0, 8)}...) diverged from receipt anchor`;
           } catch (err) {
             anchorBindDetail = err instanceof Error ? err.message : anchorBindDetail;
+          }
+          if (anchorBindOk && !anchorVerdict.valid) {
+            anchorBindDetail = anchorNotProven
+              ? `${NOT_PROVEN} the receipt names a block that its l1BlockAnchor does not prove`
+              : "The receipt names this block, but its l1BlockAnchor does not hold";
           }
           checks.push({
             name: "l1_block_anchor_binding",
@@ -2620,10 +2932,13 @@ export async function verifyBloodProof(
     });
   }
 
-  const allChecksOk = checks.length > 0 && checks.every((c) => c.ok);
+  const failed = checks.filter((c) => !c.ok);
+  const allChecksOk = checks.length > 0 && failed.length === 0;
   let trustLevel: BloodProofTrustLevel;
   if (authorityRejected || signatureFailed || !allChecksOk) {
-    trustLevel = "untrusted_rejected";
+    const onlyNotProven =
+      !authorityRejected && !signatureFailed && failed.every((c) => c.detail.startsWith(NOT_PROVEN));
+    trustLevel = onlyNotProven ? "not_proven" : "untrusted_rejected";
   } else if (selfSignedOptIns > 0) {
     trustLevel = "untrusted_self_signed";
   } else if (pinnedAuthorityMatches > 0) {
@@ -2641,5 +2956,6 @@ export async function verifyBloodProof(
     trustLevel,
     checks,
     totalMs: roundMs(nowMs() - startTotal),
+    ...(valid && transaction ? { transaction } : {}),
   };
 }

@@ -98,12 +98,13 @@ GitHub does not know `.blood` files yet, so its language bar shows only Rust and
 
 ## Proofs
 
-The RPC can prove what it says, and [`@bloodclient/verify`](packages/verify) checks it without trusting us:
+The RPC can prove a part of what it says, and [`@bloodclient/verify`](packages/verify) checks it on your side:
 
-- **Blocks, blockhashes and transactions:** the shreds themselves, with their Merkle path up to the signature of the slot's leader.
+- **Blocks and blockhashes:** the shreds that end the block, with their Merkle path up to the signature of the slot's leader.
+- **Transactions:** the shreds from the start of their entries on, so that you read the transaction at its place yourself. It shows that the transaction is in the block, not that it succeeded.
 - **Accounts:** a receipt with our signature. Solana has no short proof for a single account, so this one does not prove that the value is right. It proves that we said it, for that slot. The key is `5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm`.
 
-The package refuses every signer that you have not named. [`/verify-rpc`](https://bloodclient.app/verify-rpc) shows it at work.
+The package refuses every signer that you have not named. Name the leader of the slot from a schedule that is not ours, and you need not trust us. [`/verify-rpc`](https://bloodclient.app/verify-rpc) shows it at work.
 
 ## The swap program
 

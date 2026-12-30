@@ -1,6 +1,14 @@
 # @bloodclient/verify
 
-Zero-dependency TypeScript cryptographic verifier for Blood Client proofs across modern browsers and Node.js 22+/24+. Uses strictly WebCrypto (`crypto.subtle` SHA-256 + Ed25519) and an embedded Base58/Hex/Base64 codec.
+Zero-dependency TypeScript cryptographic verifier for Blood Client proofs across modern browsers and Node.js 22+/24+. Uses strictly WebCrypto (`crypto.subtle` SHA-256 + Ed25519) and an embedded Base58/Hex/Base64 codec. It is one file: copy `index.ts` (Node.js runs it as it is from 22.18 on), or build it with `npm --prefix packages/verify run build`.
+
+## What a Proof Shows, and What It Does Not
+
+| Proof | Shown, once it is valid and the right authority is pinned | Not shown |
+| --- | --- | --- |
+| `block`, `blockhash` | This leader has sealed a block for this slot, and it ends with this blockhash. | That the cluster has kept the block. The `blockId` is the root that the sealed FEC sets lead to with the branches in the proof. The leader does not sign it, only a finality certificate of the cluster does, and the proof carries none. |
+| `tx`, `transaction` | This transaction, byte for byte and signed by its signers, is **in the block** that this leader has sealed for this slot. | **That it succeeded.** Failed transactions are in blocks too. Ask for its result, for example with `getTransaction`. And again: that the cluster has kept the block. |
+| `account` | Our node has signed exactly this answer, so it cannot be denied later. | That the answer is right. It is the word of our node, not a proof out of the chain. |
 
 ## Official Mainnet Attestation Public Key
 
@@ -26,7 +34,7 @@ console.log(BLOOD_MAINNET_ATTESTATION_PUBKEY);
 `verifyBloodProof(proof, options)` is **strictly fail-closed by default**:
 
 1. **Mandatory Authority Pinning:**
-   - **Tier-1 `block` / `blockhash` / `tx` / `transaction` proofs:** Pin `options.trustedLeaders` (expected slot leader or active epoch validator roster from `/v1/proof/epoch`). Unpinned or mismatched leaders fail with `UNTRUSTED_SIGNER` and `trustLevel: "untrusted_rejected"`.
+   - **Tier-1 `block` / `blockhash` / `tx` / `transaction` proofs:** Pin `options.trustedLeaders`. Best is the one leader of the slot, from a leader schedule that you did not get from us (your own node, `solana leader-schedule`). With the validator roster of `/v1/proof/epoch` you take our word for who the validators are, and any of them passes as the leader of any slot. Unpinned or mismatched leaders fail with `UNTRUSTED_SIGNER` and `trustLevel: "untrusted_rejected"`.
    - **Tier-2 `account` receipts:** Pin `options.trustedAttestationPubkeys` (e.g. `[BLOOD_MAINNET_ATTESTATION_PUBKEY]`). Unpinned or mismatched signers fail with `UNTRUSTED_SIGNER`.
    - **Optional Epoch Root Pinning:** Pass `options.trustedEpochValidatorSetRoot` to verify `epochValidatorSetRoot` and optional `epochInclusionProof`.
    - **Local Harnesses Only:** Pass `{ allowUntrustedSelfSigned: true }` to verify ephemeral self-signed fixtures; `trustLevel` is always `"untrusted_self_signed"`.
@@ -35,11 +43,13 @@ console.log(BLOOD_MAINNET_ATTESTATION_PUBKEY);
    - Rebuilds `accountHash` from `pubkey`, `slot`, `exists`, `accountSlot`, `lamports`, `owner`, `executable`, `rentEpoch`, `space`, `dataSha256`, `sure`, and `stale`, and asserts exact equality against `proof.accountHash`.
    - Rebuilds `payloadHash = SHA-256(BLOOD_PROOF_RECEIPT_V2 || ...)` from `pubkey`, `slot`, `accountHash`, `sure`, `stale`, `anchorSlot`, `anchorBlockId`, `anchorBankHash`, `lastWriteSig`, and `receipt.timestampMs`, and verifies the pinned Ed25519 signature over the **rebuilt** digest.
    - Mutating any user-visible account field (such as `lamports`, `owner`, `slot`, `sure`, `stale`, `rentEpoch`, `space`, `dataSha256`, `lastWriteSig`, or `timestampMs`) causes immediate rejection (`valid: false`).
-3. **Mandatory Authenticated Solana Shreds (`shredLeaf` / `txShredLeaves`):**
-   - **Block proofs REQUIRE `shredLeaf`** (missing `shredLeaf` fails closed with `MISSING_SHRED_LEAF`). Verifies shred header slot (`bytes 65..73 LE == proof.slot`), exact `blockhash` bytes at `blockhashOffset` inside the authenticated shred payload, `shredLeafHash(raw[64..proofOff])` + `shredBranch20B` -> `fecRoot`, leader Ed25519 `fecSeal` over `fecRoot`, and `fecRoot` + `blockIdBranch` -> `blockId`.
-   - **Transaction proofs REQUIRE `txShredLeaves` (1 or 2 consecutive shreds) AND `shredLeaf`** (missing fails closed with `MISSING_TX_SHRED_LEAF`). Verifies every shred's header slot, shred Merkle branch, leader Ed25519 FEC seal, and `blockIdBranch`, strips Solana Merkle data shred headers/trailers cleanly, verifies consecutiveness across 2-shred split signatures, and confirms the exact 64-byte `txSignature` at `signatureOffsetInConcat`.
+3. **Mandatory Authenticated Solana Shreds (`proofVersion: 3`):**
+   - Every shred is a whole one of 1203 bytes. It is refused if a validator would refuse it, its own Merkle branch leads to the root of its FEC set, and the leader's Ed25519 seal over this root is checked. Its slot, its index and where a batch or the block ends are read out of its header, which the tree covers.
+   - **Block proofs REQUIRE `shredLeaf` and `lastShred`** (missing ones fail closed with `MISSING_SHRED_LEAF` / `MISSING_LAST_SHRED`), the first and the last data shred of the last FEC set. The last one has to say that the block ends with it, the first one has to hold nothing but the closing tick: one entry with one hash and no transactions. This hash is the `lastBlockhash`. `fecRoot` + `blockIdBranch` lead to the `blockId`.
+   - **Transaction proofs REQUIRE `transaction`, `entryShreds` and `entrySets` on top** (without shreds they fail closed with `MISSING_ENTRY_SHREDS`). `entryShreds` are the shred that ends the entry batch before (`BATCH_START_NOT_SHOWN` if it does not) and, without a gap, those of the batch up to the last byte of the transaction. The verifier reads the entries from the first byte of the batch, transaction by transaction and never beyond their counts, until it comes to the one whose first signature is `txSignature` (`NOT_IN_ENTRIES` if there is none). It has to be `transaction` byte for byte, and every signature in it has to be that of its signer over this very message. `entrySets` hold the branch of each FEC set up to the same `blockId`.
+   - **Proofs of version 2 are refused with `trustLevel: "not_proven"`.** They carried only the shred with the 64 bytes of the signature and said where to look. Anybody can write 64 bytes into a memo, so that showed nothing.
 4. **Strict Top-Level Field Binding:**
-   - Every top-level field outside `"unverified"` MUST be cryptographically verified. Decorative or informational metadata (human notes, node self-check flags, `txIndex`, `txHash`, `blockTime`, `bankHash`, `shredCount`) lives strictly inside `"unverified"`. Any unknown top-level field outside `"unverified"` fails closed with `UNKNOWN_UNSIGNED_FIELD`.
+   - Every top-level field outside `"unverified"` MUST be cryptographically verified. Decorative or informational metadata (human notes, node self-check flags, `parentSlot`, `txIndex`, `txHash`, `blockTime`, `fee`, `bankHash`, `shredCount`) lives strictly inside `"unverified"`. Any unknown top-level field outside `"unverified"` fails closed with `UNKNOWN_UNSIGNED_FIELD`.
 
 ### `trustLevel` Values
 
@@ -47,21 +57,50 @@ console.log(BLOOD_MAINNET_ATTESTATION_PUBKEY);
 | --- | --- |
 | `"trusted_pinned"` | Every cryptographic check passed AND every signer matched a caller-pinned authority. |
 | `"untrusted_self_signed"` | Math verified under explicit `allowUntrustedSelfSigned: true` without pinned authority trust. |
+| `"not_proven"` | It does not show what it claims, whatever is in it: a block or transaction proof of version 2, or a receipt whose only fault is that its anchor is one (`valid: false`). Ask for a new one. |
 | `"untrusted_rejected"` | Missing/mismatched authority pin (`UNTRUSTED_SIGNER`), missing shred leaf, tampered field, unknown unsigned field, or invalid signature (`valid: false`). |
 
 ## Cryptographic Honesty Model
 
-1. **Tier 1 (`L1_CRYPTOGRAPHIC_PROOF`)** — Trustless cryptographic verification directly against pinned Solana leader signatures, authenticated raw Merkle data shreds, and 20-byte-truncated SHA-256 `block_id` branches.
+1. **Tier 1 (`L1_CRYPTOGRAPHIC_PROOF`)** — Checked against the seals of the pinned Solana leaders, in authenticated raw Merkle data shreds and 20-byte-truncated SHA-256 `block_id` branches. It is as good as your pin: with a leader schedule from somebody else, nothing in it is our word.
 2. **Tier 1 (`L1_POSEIDON_MERKLE_PROOF`)** — Light Protocol compressed accounts verified against canonical V2 BN254 Poseidon state roots (`computed_root == onchain_root`), pinned `trustedOnchainRoots`, and 128-byte BN254 Groth16 proofs.
-3. **Tier 2 (`FRAUD_PROVABLE_ATTESTATION`)** — Raw L1 Solana account reads (`getAccountInfo`, `getBalance`). Solana's SIMD-0215 `AccountsLtHash` is a flat 2,048-byte additive homomorphic lattice hash without sublinear `O(log N)` inclusion proofs. Blood commits every account field into `BLOOD_ACCOUNT_STATE_V2` and signs `BLOOD_PROOF_RECEIPT_V2` with its pinned Ed25519 attestation key (`5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm`), anchored to a Tier-1 L1 block proof.
+3. **Tier 2 (`FRAUD_PROVABLE_ATTESTATION`)** — Raw L1 Solana account reads (`getAccountInfo`, `getBalance`). Solana's SIMD-0215 `AccountsLtHash` is a flat 2,048-byte additive homomorphic lattice hash without sublinear `O(log N)` inclusion proofs. Blood commits every account field into `BLOOD_ACCOUNT_STATE_V2` and signs `BLOOD_PROOF_RECEIPT_V2` with its pinned Ed25519 attestation key (`5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm`), anchored to a Tier-1 L1 block proof. The anchor shows the block, not that the account is in it.
 
 ## Quick Start
 
-### Tier-1 Block Proof (with Pinned Leaders)
+### Tier-1 Transaction Proof (with the Pinned Leader of the Slot)
 
 ```ts
 import { verifyBloodProof } from "@bloodclient/verify";
 
+const signature = "the signature that you want to look up";
+const proof = await fetch(`https://rpc.bloodclient.app/v1/proof/tx/${signature}`).then((r) => r.json());
+
+// Whose turn was this slot? Ask somebody who is not us, for example your own node.
+const leader = await fetch("http://127.0.0.1:8899", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlotLeaders", params: [proof.slot, 1] }),
+})
+  .then((r) => r.json())
+  .then((answer) => answer.result[0]);
+
+const verdict = await verifyBloodProof(proof, { trustedLeaders: [leader] });
+
+// A valid proof of another transaction is no answer to your question.
+if (!verdict.valid || verdict.transaction?.signature !== signature) {
+  throw new Error(`Not shown to be in the block (${verdict.trustLevel})`);
+}
+// It is in the block. Whether it succeeded is another question.
+console.log(verdict.transaction.bytes);
+```
+
+### Tier-1 Block Proof (with the Validator Roster)
+
+```ts
+import { verifyBloodProof } from "@bloodclient/verify";
+
+// This takes our word for who the validators are.
 const epoch = await fetch("https://rpc.bloodclient.app/v1/proof/epoch").then((r) => r.json());
 const trustedLeaders = (epoch.validators ?? []).map((v: { nodePubkey: string }) => v.nodePubkey);
 
