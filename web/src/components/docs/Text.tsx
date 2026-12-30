@@ -8,7 +8,7 @@ export function P({ children }: { children: React.ReactNode }) {
 
 /** Bytes and code inside a sentence. */
 export function C({ children }: { children: React.ReactNode }) {
-  return <code className="break-words [overflow-wrap:anywhere] font-mono text-[0.94em] text-[#ffc9a8]">{children}</code>;
+  return <code className="[overflow-wrap:anywhere] font-mono text-[0.94em] text-[#ffc9a8]">{children}</code>;
 }
 
 /** A link inside a sentence. */

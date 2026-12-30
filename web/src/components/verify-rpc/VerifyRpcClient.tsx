@@ -2041,7 +2041,7 @@ export function parseEpochAuthorityPayload(
     leaderScheduleHash: null,
     bloodAttestPubkey: null,
     validatorNodePubkeys: [],
-    errorReason: errorReason ?? "Live /v1/proof/epoch endpoint unavailable",
+    errorReason: errorReason ?? "The proof of the epoch cannot be read right now.",
   };
 }
 
@@ -2291,7 +2291,7 @@ export function VerifyRpcClient() {
       const statusOutcome = epochOutcome.ok ? null : await fetchJsonWithStatus(PROOF_STATUS_URL);
 
       const epochErr = !epochOutcome.ok
-        ? `/v1/proof/epoch returned ${epochOutcome.error ?? "unavailable"}`
+        ? `The proof of the epoch cannot be read right now${epochOutcome.error ? ` (${epochOutcome.error})` : ""}.`
         : null;
       const authority = parseEpochAuthorityPayload(
         epochOutcome.data,
@@ -2302,7 +2302,7 @@ export function VerifyRpcClient() {
 
       if (targetTab === "epoch") {
         if (authority.source !== "mainnet-api") {
-          setLiveFetchError(authority.errorReason ?? "/v1/proof/epoch unavailable");
+          setLiveFetchError(authority.errorReason);
         }
         setLoading(false);
         return;
@@ -2425,15 +2425,15 @@ export function VerifyRpcClient() {
 
     return [
       {
-        label: "Browser WebCrypto Verdict",
+        label: "Browser Verdict",
         value: words.value,
-        sub: `${passed}/${total} checks · ${words.trust}`,
+        sub: `${passed} of ${total} checks passed`,
         tone: words.tone,
       },
       {
         label: "Client Verify Time",
         value: `${verdict.totalMs.toFixed(2)} ms`,
-        sub: "Local browser SHA-256 + Ed25519",
+        sub: "SHA-256 + Ed25519",
         tone: verdict.totalMs < 15 ? "text-up" : "text-bone",
       },
       {
@@ -2446,7 +2446,7 @@ export function VerifyRpcClient() {
             : outcome === "rejected"
               ? "Untrusted Rejected"
               : words.value,
-        sub: `${words.trust} · ${tierLabel}`,
+        sub: words.trust,
         tone:
           verdict.trustLevel === "trusted_pinned"
             ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
@@ -2639,7 +2639,7 @@ export function VerifyRpcClient() {
                   Leader Authority · {pinning.leaderPinSource ?? "Not pinned, the leader of this slot could not be looked up"}
                 </p>
                 <div className="mt-1 flex items-center gap-1.5">
-                  <span className="truncate font-mono text-[12.5px] text-bone">
+                  <span className="min-w-0 break-all font-mono text-[12.5px] text-bone">
                     {pinning.leaderPubkeyBase58}
                   </span>
                   <CopyHashButton value={pinning.leaderPubkeyBase58} />
@@ -2651,7 +2651,7 @@ export function VerifyRpcClient() {
                 Official Attestation Authority · {pinning.attestPinSource}
               </p>
               <div className="mt-1 flex items-center gap-1.5">
-                <span className="truncate font-mono text-[12.5px] text-bone">
+                <span className="min-w-0 break-all font-mono text-[12.5px] text-bone">
                   {pinning.attestPubkeyBase58}
                 </span>
                 <CopyHashButton value={pinning.attestPubkeyBase58} />
@@ -3049,10 +3049,10 @@ export function VerifyRpcClient() {
                 {!chk.ok && (chk.computed || chk.expected) && (
                   <div className="mt-2 ml-6 space-y-1 rounded-[8px] border border-down/30 bg-down/[0.06] px-3 py-2 font-mono text-[12px]">
                     {chk.computed && (
-                      <p className="truncate text-down">reconstructed: {chk.computed}</p>
+                      <p className="break-all text-down">reconstructed: {chk.computed}</p>
                     )}
                     {chk.expected && (
-                      <p className="truncate text-white/75">claimed: {chk.expected}</p>
+                      <p className="break-all text-white/75">claimed: {chk.expected}</p>
                     )}
                   </div>
                 )}
@@ -3076,7 +3076,7 @@ export function VerifyRpcClient() {
                 <div className="px-4 py-3">
                   <p className="text-[12px] text-white/55">Leader Authority Pubkey (Ed25519)</p>
                   <div className="mt-1 flex items-center justify-between gap-2">
-                    <span className="truncate font-mono text-[12.5px] text-bone">
+                    <span className="min-w-0 break-all font-mono text-[12.5px] text-bone">
                       {String(activeAnchorBlock.leader ?? activeAnchorBlock.leaderPubkey)}
                     </span>
                     <CopyHashButton
@@ -3089,7 +3089,7 @@ export function VerifyRpcClient() {
                 <div className="px-4 py-3">
                   <p className="text-[12px] text-white/55">Signed FEC Root (32B leaf)</p>
                   <div className="mt-1 flex items-center justify-between gap-2">
-                    <span className="truncate font-mono text-[12.5px] text-bone">
+                    <span className="min-w-0 break-all font-mono text-[12.5px] text-bone">
                       {activeAnchorBlock.fecRoot}
                     </span>
                     <CopyHashButton value={activeAnchorBlock.fecRoot} />
@@ -3105,10 +3105,10 @@ export function VerifyRpcClient() {
                     </span>
                     <span className="text-white/45">20B sibling</span>
                   </div>
-                  <p className="mt-1 truncate font-mono text-[12px] text-white/75">
+                  <p className="mt-1 break-all font-mono text-[12px] text-white/75">
                     sib: {st.sibling20BHex}
                   </p>
-                  <p className="truncate font-mono text-[12px] text-accent">
+                  <p className="break-all font-mono text-[12px] text-accent">
                     out: {st.parentHashHex.slice(0, 40)}…
                   </p>
                 </div>
@@ -3130,10 +3130,10 @@ export function VerifyRpcClient() {
                         : "DIVERGED"}
                     </span>
                   </div>
-                  <p className="mt-1 truncate font-mono text-[12px] text-bone">
+                  <p className="mt-1 break-all font-mono text-[12px] text-bone">
                     got: {verdict.computedBlockIdBase58}
                   </p>
-                  <p className="truncate font-mono text-[12px] text-white/55">
+                  <p className="break-all font-mono text-[12px] text-white/55">
                     exp: {verdict.expectedBlockIdBase58}
                   </p>
                 </div>

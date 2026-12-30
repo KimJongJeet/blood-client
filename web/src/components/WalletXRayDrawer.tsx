@@ -510,7 +510,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
               </div>
             ) : error && !activeData ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
-                <p className="text-[14px] font-semibold text-bone">X-Ray unavailable</p>
+                <p className="text-[14px] font-semibold text-bone">This wallet cannot be read right now</p>
                 <p className="max-w-[34ch] text-[12.5px] text-white/50">{error}</p>
                 <button
                   type="button"

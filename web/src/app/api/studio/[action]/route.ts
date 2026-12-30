@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 
 export const MAX_STUDIO_SOURCE_BYTES = 32 * 1024;
 export const OFFLINE_COMPILER_NOTICE =
-  "Live compiler offline — showing pre-compiled preset artifacts only; custom source edits require live sandboxed backend";
+  "Your own code cannot be compiled right now. The six programs of the studio still open and run.";
 const STUDIO_RATE_LIMIT_PER_MIN = 120;
 const PROXY_TIMEOUT_MS = 6_000;
 

@@ -195,7 +195,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
   const toastBottomPosition = onMobileCoinPage ? "bottom-[76px] xl:bottom-4" : "bottom-4";
 
   const statusText =
-    wallets.length === 0 ? "Idle" : connected ? "Live" : "Connecting";
+    wallets.length === 0 ? "Idle" : connected ? "Live" : "…";
   const statusTone =
     wallets.length === 0
       ? "text-white/40"

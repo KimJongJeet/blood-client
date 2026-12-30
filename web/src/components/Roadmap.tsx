@@ -275,7 +275,7 @@ export function Roadmap({ full = false }: { full?: boolean }) {
 
                         {/* Middle column: concise technical spec & verified invariants */}
                         <div className="min-w-0">
-                          <p className="text-[15px] leading-[1.58] text-white/78">{item.summary}</p>
+                          <p className="text-[15px] leading-[1.58] text-white/78 [overflow-wrap:anywhere]">{item.summary}</p>
                           <p className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[12.5px] tabular-nums text-white/60">
                             {item.specs.map((spec, specIdx) => (
                               <span key={spec} className="inline-flex items-center gap-2.5">

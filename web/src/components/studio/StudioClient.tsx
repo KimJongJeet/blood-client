@@ -30,7 +30,7 @@ import {
 } from "@/components/studio/presets";
 
 const OFFLINE_COMPILER_NOTICE =
-  "Live compiler offline — showing pre-compiled preset artifacts only; custom source edits require live sandboxed backend";
+  "Your own code cannot be compiled right now. The six programs of the studio still open and run.";
 
 type StudioExecutionMode =
   | "preset_preview"
@@ -302,7 +302,6 @@ export function StudioClient() {
   const [busyAction, setBusyAction] = useState<"check" | "compile" | "run" | null>(null);
   const [compilerConnected, setCompilerConnected] = useState<boolean>(false);
   const [backendSandboxed, setBackendSandboxed] = useState<boolean>(false);
-  const [backendMode, setBackendMode] = useState<StudioExecutionMode>("preset_preview");
 
   const gutterRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -315,16 +314,13 @@ export function StudioClient() {
         if (!active || !data) return;
         const connected = Boolean(data.compilerConnected ?? data.live_backend_online);
         const sandboxed = Boolean(data.sandboxed);
-        const mode = parseStudioMode(data.mode, connected, sandboxed);
         setCompilerConnected(connected);
         setBackendSandboxed(sandboxed);
-        setBackendMode(mode);
       })
       .catch(() => {
         if (active) {
           setCompilerConnected(false);
           setBackendSandboxed(false);
-          setBackendMode("preset_preview");
         }
       });
     return () => {
@@ -355,7 +351,6 @@ export function StudioClient() {
       const mode = parseStudioMode(data.mode, connected, sandboxed);
       setCompilerConnected(connected);
       setBackendSandboxed(sandboxed);
-      setBackendMode(mode);
 
       if (data.backend_offline) {
         setCheckState({
@@ -404,7 +399,6 @@ export function StudioClient() {
     } catch {
       setCompilerConnected(false);
       setBackendSandboxed(false);
-      setBackendMode("preset_preview");
       setCheckState({
         ok: false,
         elapsedMs: 0,
@@ -433,7 +427,6 @@ export function StudioClient() {
       const mode = parseStudioMode(data.mode, connected, sandboxed);
       setCompilerConnected(connected);
       setBackendSandboxed(sandboxed);
-      setBackendMode(mode);
 
       if (data.backend_offline) {
         setCheckState({
@@ -515,7 +508,6 @@ export function StudioClient() {
     } catch {
       setCompilerConnected(false);
       setBackendSandboxed(false);
-      setBackendMode("preset_preview");
       setCheckState((prev) => ({
         ...prev,
         mode: "preset_preview",
@@ -548,7 +540,6 @@ export function StudioClient() {
       const mode = parseStudioMode(data.mode, connected, sandboxed);
       setCompilerConnected(connected);
       setBackendSandboxed(sandboxed);
-      setBackendMode(mode);
 
       if (data.backend_offline) {
         setRunState((prev) => ({
@@ -592,7 +583,6 @@ export function StudioClient() {
     } catch {
       setCompilerConnected(false);
       setBackendSandboxed(false);
-      setBackendMode("preset_preview");
       setRunState((prev) => ({
         ...prev,
         mode: "preset_preview",
@@ -644,28 +634,28 @@ export function StudioClient() {
       {
         label: "Compiled ELF (sBPF v3)",
         value: formatBytes(compileState.elfSizeBytes),
-        sub: `${instructionCount} sBPF insns · ${compileState.rentExemptSol.toFixed(6)} SOL rent · ${compileState.elapsedMs} ms`,
+        sub: `${instructionCount} insns · ${compileState.rentExemptSol.toFixed(4)} SOL rent`,
       },
       {
         label: "Blood SVM Compute",
         value: `${formatNum(activeBloodCu)} CU`,
-        sub: `${cuBudgetPct.toFixed(3)}% of ${formatNum(cuBudget)} budget · exit ${runState.returnCode}`,
+        sub: `${cuBudgetPct.toFixed(2)}% of budget · exit ${runState.returnCode}`,
         tone: activeBloodCu < 200 ? "text-up" : "text-bone",
       },
       {
         label: "Blood 0.0.23 Check",
         value: checkState.offlineNotice
-          ? "Preset Preview"
+          ? "—"
           : checkState.ok
             ? `Pass · ${checkState.elapsedMs} ms`
             : primaryDiag?.code ?? "Refused",
         sub: checkState.ok
-          ? `caps: [] · 0 errors · ${checkState.mode === "live_sandboxed" ? "live_sandboxed" : "preset_preview"}`
+          ? "caps: [] · 0 errors"
           : primaryDiag
             ? `Refused in ${checkState.elapsedMs} ms at line ${primaryDiag.line ?? "?"}`
-            : "Custom source edits require live sandboxed backend",
+            : undefined,
         tone: checkState.offlineNotice
-          ? "text-[#fbbf24]"
+          ? "text-white/60"
           : checkState.ok
             ? "text-up"
             : "text-down",
@@ -673,39 +663,26 @@ export function StudioClient() {
       {
         label: "Stripped LLVM IR",
         value: `${compileState.globalsCount} globals · ${compileState.tlsCount} TLS`,
-        sub: `${compileState.rodataSizeBytes} B .rodata · ${compileState.textSizeBytes} B .text · ${compileState.irLines} lines`,
+        sub: `${compileState.rodataSizeBytes} B .rodata · ${compileState.textSizeBytes} B .text`,
       },
     ],
     [
       activeBloodCu,
       checkState.elapsedMs,
-      checkState.mode,
       checkState.offlineNotice,
       checkState.ok,
-      compileState.elapsedMs,
       compileState.elfSizeBytes,
       compileState.globalsCount,
-      compileState.irLines,
       compileState.rentExemptSol,
       compileState.rodataSizeBytes,
       compileState.textSizeBytes,
       compileState.tlsCount,
-      cuBudget,
       cuBudgetPct,
       instructionCount,
       primaryDiag,
       runState.returnCode,
     ],
   );
-
-  const backendStatusText =
-    backendMode === "live_sandboxed" && compilerConnected
-      ? "Live sandboxed compiler connected (bubblewrap)"
-      : backendMode === "sandbox_unavailable"
-        ? "Live compiler sandbox unavailable — refusing unsandboxed execution"
-        : backendMode === "live_unsandboxed_dev" && compilerConnected
-          ? "Live compiler connected (local unsandboxed)"
-          : "Live compiler offline";
 
   return (
     <div className="space-y-5 pb-14">
@@ -715,31 +692,7 @@ export function StudioClient() {
         art={STUDIO_HERO_ART}
       />
 
-      {!compilerConnected && (
-        <div
-          role="status"
-          className="flex items-start gap-2.5 rounded-[12px] border border-[#fbbf24]/30 bg-[#1a1406] px-4 py-3 text-[13px] text-[#fde68a]"
-        >
-          <Warning size={16} weight="bold" className="mt-0.5 shrink-0 text-[#fbbf24]" aria-hidden />
-          <p className="leading-snug">{OFFLINE_COMPILER_NOTICE}</p>
-        </div>
-      )}
-
-      {compilerConnected && backendMode === "sandbox_unavailable" && (
-        <div
-          role="alert"
-          className="flex items-start gap-2.5 rounded-[12px] border border-blood/50 bg-[#1f070a] px-4 py-3 text-[13px] text-bone"
-        >
-          <Warning size={16} weight="bold" className="mt-0.5 shrink-0 text-down" aria-hidden />
-          <p className="leading-snug">
-            SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is required on the compiler host; refusing unsandboxed execution.
-          </p>
-        </div>
-      )}
-
-      {compilerConnected && (
-        <>
-          <ExplorerMetricStrip items={kpiItems} />
+      <ExplorerMetricStrip items={kpiItems} />
 
       {/* Preset selector bar */}
       <section className="overflow-hidden rounded-[14px] border border-white/10 bg-panel">
@@ -752,13 +705,9 @@ export function StudioClient() {
               6 presets · Blood 0.0.23 + Solana LLVM v3
             </span>
           </div>
-          <span
-            className={`font-mono text-[12px] ${
-              compilerConnected && backendSandboxed ? "text-up" : "text-[#fbbf24]"
-            }`}
-          >
-            {backendStatusText}
-          </span>
+          {compilerConnected && backendSandboxed && (
+            <span className="font-mono text-[12px] text-up">Live compiler · bubblewrap sandbox</span>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -779,7 +728,7 @@ export function StudioClient() {
                 <span className="font-mono text-[12px] text-white/50 tabular-nums">
                   0{idx + 1} · {item.category}
                 </span>
-                <span className="mt-1 line-clamp-1 text-[13px] font-semibold leading-snug">
+                <span className="mt-1 text-[13px] font-semibold leading-snug">
                   {item.shortTitle}
                 </span>
                 <span className="mt-1 font-mono text-[12px] text-white/60 tabular-nums">
@@ -794,7 +743,7 @@ export function StudioClient() {
           <p className="text-white/75">
             <span className="font-semibold text-bone">{preset.title}:</span> {preset.summary}
           </p>
-          <span className="shrink-0 font-mono text-[12px] text-white/50">
+          <span className="min-w-0 font-mono text-[12px] text-white/50 [overflow-wrap:anywhere]">
             caps: [] · target sbf-solana-solana · -mcpu=v3 -Oz
           </span>
         </div>
@@ -909,6 +858,8 @@ export function StudioClient() {
               ref={editorRef}
               value={source}
               aria-label="Blood 0.0.23 source code editor"
+              // A long line scrolls: wrapped, it would push the text away from its numbers.
+              wrap="off"
               spellCheck={false}
               autoCapitalize="off"
               autoComplete="off"
@@ -944,10 +895,7 @@ export function StudioClient() {
             {checkState.offlineNotice ? (
               <div className="flex items-start gap-2.5 border-l-2 border-[#fbbf24] pl-3">
                 <Warning size={16} weight="bold" className="mt-0.5 shrink-0 text-[#fbbf24]" aria-hidden />
-                <div className="min-w-0">
-                  <p className="font-semibold text-[#fbbf24]">Live compiler offline</p>
-                  <p className="mt-0.5 text-white/70">{checkState.offlineNotice}</p>
-                </div>
+                <p className="min-w-0 text-white/80">{checkState.offlineNotice}</p>
               </div>
             ) : !checkState.ok && primaryDiag ? (
               <div className="space-y-3">
@@ -993,14 +941,7 @@ export function StudioClient() {
                     Blood 0.0.23 check passed · 0 errors · {checkState.elapsedMs} ms
                   </span>
                 </div>
-                <span className="font-mono text-[12px] text-white/55">
-                  {checkState.mode === "live_sandboxed"
-                    ? "live_sandboxed compiler"
-                    : checkState.mode === "live_unsandboxed_dev"
-                      ? "live_unsandboxed_dev compiler"
-                      : "preset_preview artifact"}{" "}
-                  · caps: []
-                </span>
+                <span className="font-mono text-[12px] text-white/55">caps: []</span>
               </div>
             )}
           </div>
@@ -1027,7 +968,7 @@ export function StudioClient() {
               {compileState.functionCount} fn · {compileState.irLines} lines
             </span>
           </div>
-          <div className="h-[448px] flex-1 overflow-auto bg-ink p-3 font-mono text-[12px]">
+          <div className="flex-[1_0_448px] overflow-auto bg-ink p-3 font-mono text-[12px]">
             {irLines.map((line, idx) => renderIrLine(line, idx))}
           </div>
         </ExplorerSection>
@@ -1066,7 +1007,7 @@ export function StudioClient() {
             </span>
           </div>
 
-          <div className="h-[296px] flex-1 overflow-auto bg-ink p-3 font-mono text-[12px]">
+          <div className="flex-[1_0_296px] overflow-auto bg-ink p-3 font-mono text-[12px]">
             {disasmLines.map((line, idx) => renderDisasmLine(line, idx))}
           </div>
 
@@ -1263,8 +1204,6 @@ export function StudioClient() {
           </div>
         </ExplorerSection>
       </div>
-        </>
-      )}
     </div>
   );
 }

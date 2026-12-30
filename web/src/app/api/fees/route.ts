@@ -64,7 +64,7 @@ export async function GET(request: Request) {
 
   if (!outcome.ok) {
     return Response.json(
-      { error: "Priority fee oracle is temporarily unavailable." },
+      { error: "The fees cannot be read right now." },
       {
         status: 503,
         headers: {

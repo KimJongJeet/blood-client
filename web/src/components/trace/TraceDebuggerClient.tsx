@@ -1843,8 +1843,6 @@ export function TraceDebuggerClient({
     setStepIndex(0);
 
     async function loadTrace(sig: string) {
-      let fallbackReason = "svm trace worker is currently unavailable for this signature.";
-
       try {
         const directRes = await fetch(atNode(`${TRACE_API_BASE}/${encodeURIComponent(sig)}`), {
           signal: controller.signal,
@@ -1860,13 +1858,9 @@ export function TraceDebuggerClient({
             setLoading(false);
             return;
           }
-          fallbackReason = "svm trace worker returned an empty frame; reconstructed from Blood Explorer.";
-        } else {
-          fallbackReason = `svm trace worker returned HTTP ${directRes.status}; showing Blood Explorer reconstruction.`;
         }
       } catch {
         if (controller.signal.aborted) return;
-        fallbackReason = "svm trace worker unreachable; showing Blood Explorer reconstruction.";
       }
 
       // Graceful fallback to /api/explorer/tx/<sig>?full=1
@@ -1889,7 +1883,7 @@ export function TraceDebuggerClient({
           );
         }
         const txDetail = (await expRes.json()) as ExplorerTxDetailData;
-        const reconstructed = buildFallbackTraceFromExplorer(sig, txDetail, fallbackReason);
+        const reconstructed = buildFallbackTraceFromExplorer(sig, txDetail, "Put together from the logs of the transaction.");
         setTrace(reconstructed);
         setSelectedDiffPubkey(reconstructed.accountDiffs[0]?.pubkey ?? null);
         setStepIndex(reconstructed.faultStepIndex ?? 0);
@@ -2116,7 +2110,7 @@ export function TraceDebuggerClient({
         label: "State Mode",
         value: trace.arrival.stateMode,
         tone: isExactPreState ? "text-up" : "text-[#fbbf24]",
-        sub: isExactPreState ? PRE_STATE_NOTICE : "Replayed against current tip state",
+        sub: isExactPreState ? PRE_STATE_NOTICE : "On the current state",
       },
     ];
   }, [trace]);
@@ -2419,12 +2413,12 @@ export function TraceDebuggerClient({
                             left: `${node.startPct}%`,
                             width: `${Math.max(4, Math.min(100 - node.startPct, node.widthPct))}%`,
                           }}
-                          className={`absolute top-0 flex h-8 items-center justify-between gap-2 overflow-hidden border px-2 text-left font-mono text-[12px] transition-colors hover:brightness-125 ${tone} ${
+                          className={`@container absolute top-0 flex h-8 items-center justify-between gap-2 overflow-hidden border px-2 text-left font-mono text-[12px] transition-colors hover:brightness-125 ${tone} ${
                             selected ? "ring-1 ring-white" : ""
                           }`}
                         >
                           <span className="truncate font-semibold">{node.label}</span>
-                          <span className="shrink-0 tabular-nums opacity-80">
+                          <span className="hidden shrink-0 tabular-nums opacity-80 @[220px]:inline">
                             {count(node.cu)} CU ({node.sharePct.toFixed(1)}%)
                           </span>
                         </button>

@@ -450,7 +450,8 @@ function compactStreamSummary(event: StreamEvent): string {
     return s.replace(/^Block\s+#[\d,]+\s*·\s*/i, "");
   }
   if (event.channel === "slot") {
-    return s.replace(/^Slot\s+#[\d,]+\s*·\s*/i, "");
+    // The row has the slot itself beside it, and its parent is the one before: the root is the news.
+    return s.replace(/^Slot\s+#[\d,]+\s*·\s*/i, "").replace(/^parent\s+#[\d,]+\s*·\s*/i, "");
   }
   if (event.channel === "fundings") {
     return s
@@ -1013,7 +1014,6 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
     schedule: ScheduleTelemetry | null;
     ramAccounts: number | null;
     wsSlot: number | null;
-    offline: boolean;
   }>({
     fees: null,
     live: null,
@@ -1021,7 +1021,6 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
     schedule: null,
     ramAccounts: null,
     wsSlot: null,
-    offline: false,
   });
 
   useEffect(() => {
@@ -1075,7 +1074,6 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
           snap.slot !== null && (prev.wsSlot === null || snap.slot > prev.wsSlot)
             ? snap.slot
             : prev.wsSlot,
-        offline: false,
       }));
     };
 
@@ -1177,7 +1175,6 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
           null;
 
         if (!stopped) {
-          const anyOk = Boolean(fees || live || overview || wsOpen);
           setState((prev) => ({
             fees: mergeFees(fees, prev.fees),
             live: live ?? prev.live,
@@ -1185,7 +1182,6 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
             schedule: scheduleData ?? prev.schedule,
             ramAccounts: ramAccounts ?? prev.ramAccounts,
             wsSlot: prev.wsSlot,
-            offline: !anyOk && !prev.live && !prev.fees,
           }));
         }
       } finally {
@@ -1215,8 +1211,7 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
 
 /** Interactive Blood RPC & Live Infrastructure Workbench (`/rpc`). */
 export function RpcWorkbench() {
-  const { fees, live, overview, schedule, ramAccounts, wsSlot, offline } =
-    useRpcTelemetry(FALLBACK_POLL_MS);
+  const { fees, live, overview, schedule, ramAccounts, wsSlot } = useRpcTelemetry(FALLBACK_POLL_MS);
 
   // Live mainnet addresses and slot sourced from Blood Explorer overview + WS/live with `$BLOOD` fallbacks.
   const liveContext = useMemo(() => {
@@ -1681,40 +1676,27 @@ console.log(await res.json());`,
     [liveContext],
   );
 
-  const streamStatusLabel =
+  const [streamStatusLabel, streamStatusTone] =
     stream.status === "live"
-      ? "Live"
+      ? ["Live", "text-up"]
       : stream.status === "paused"
-        ? "Paused"
-        : stream.status === "reconnecting"
-          ? "Reconnecting…"
-          : stream.status === "error"
-            ? "Offline"
-            : "Connecting…";
-
-  const streamStatusTone =
-    stream.status === "live"
-      ? "text-up"
-      : stream.status === "paused"
-        ? "text-[#fbbf24]"
-        : stream.status === "reconnecting" || stream.status === "error"
-          ? "text-down"
-          : "text-white/60";
+        ? ["Paused", "text-[#fbbf24]"]
+        : ["…", "text-white/60"];
 
   return (
     <div className="min-w-0 space-y-5">
       {/* 1. 2-Column Endpoint Strip */}
       <section
         aria-label="Blood RPC endpoints"
-        className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-white/10 bg-white/10 md:grid-cols-2"
+        className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-white/10 bg-white/10 lg:grid-cols-2"
       >
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
             <span className="shrink-0 font-medium text-white/65">JSON-RPC 2.0</span>
-            <span className="truncate font-mono text-[12px] text-up">Blood-first NVMe · QUIC · Jito · 70+ methods</span>
+            <span className="truncate font-mono text-[12px] text-up"><span className="max-sm:hidden">Blood-first NVMe · QUIC · Jito · </span>70+ methods</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
-            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
+            <code className="min-w-0 flex-1 break-all font-mono text-[12px] font-semibold text-bone sm:truncate sm:text-[14px]">
               {RPC_ENDPOINT}
             </code>
             <CopyHashButton value={RPC_ENDPOINT} label="Copy" compactMobile className="shrink-0" />
@@ -1735,7 +1717,7 @@ console.log(await res.json());`,
             </a>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
-            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
+            <code className="min-w-0 flex-1 break-all font-mono text-[12px] font-semibold text-bone sm:truncate sm:text-[14px]">
               {WS_ENDPOINT}
             </code>
             <CopyHashButton value={WS_ENDPOINT} label="Copy" compactMobile className="shrink-0" />
@@ -1773,9 +1755,7 @@ console.log(await res.json());`,
           <span className="font-mono text-[12px] tabular-nums text-white/65">
             {fees?.slot
               ? `20-slot window${fees.samples ? ` · ${count(fees.samples)} paid txs` : ""} · blood-svm (0 external RPC)`
-              : offline
-                ? "Reconnecting to Blood SVM…"
-                : "Reading live Blood SVM blocks…"}
+              : "20-slot window"}
           </span>
         }
       >
@@ -2217,11 +2197,7 @@ console.log(await res.json());`,
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center px-5 py-12 text-center">
               <p className="text-[13.5px] font-semibold text-bone">
-                {stream.status === "reconnecting" || stream.status === "error"
-                  ? "Reconnecting to Blood push stream"
-                  : stream.status === "paused"
-                    ? "Stream paused"
-                    : "Listening for live Blood push frames"}
+                {stream.status === "paused" ? "Stream paused" : "…"}
               </p>
               <p className="mt-1.5 max-w-[34ch] text-[12.5px] leading-relaxed text-white/60">
                 {transport === "sse"
@@ -2309,12 +2285,12 @@ console.log(await res.json());`,
                           type="button"
                           onClick={() => handleMatrixTry(row.preset!)}
                           title={`Load ${row.method} in playground`}
-                          className="truncate text-left font-mono text-[12.5px] font-semibold text-bone transition-colors hover:text-accent"
+                          className="min-w-0 text-left font-mono text-[12.5px] font-semibold text-bone transition-colors [overflow-wrap:anywhere] hover:text-accent"
                         >
                           {row.method}
                         </button>
                       ) : (
-                        <span className="truncate font-mono text-[12.5px] font-semibold text-bone">
+                        <span className="min-w-0 font-mono text-[12.5px] font-semibold text-bone [overflow-wrap:anywhere]">
                           {row.method}
                         </span>
                       )}
@@ -2329,7 +2305,7 @@ console.log(await res.json());`,
 
                   <p
                     title={row.detail ?? row.engine}
-                    className="mt-0.5 truncate text-[12px] text-white/65 sm:mt-0 sm:text-[12.5px] sm:text-white/75"
+                    className="mt-0.5 text-[12px] text-white/65 sm:mt-0 sm:text-[12.5px] sm:text-white/75"
                   >
                     {row.engine}
                   </p>

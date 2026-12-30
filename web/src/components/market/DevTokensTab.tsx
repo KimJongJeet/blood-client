@@ -20,7 +20,7 @@ export function DevTokensTab({ mint, maker }: { mint: string; maker: string | nu
   if (!maker) {
     return (
       <div className="grid min-h-0 flex-1 place-items-center px-6 py-14 text-center">
-        <p className="text-[15px] text-white/60">Creator wallet is unavailable for this coin.</p>
+        <p className="text-[15px] text-white/60">The creator of this coin is not known.</p>
       </div>
     );
   }

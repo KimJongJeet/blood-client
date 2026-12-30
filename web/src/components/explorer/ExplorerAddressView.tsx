@@ -231,7 +231,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
     const m = data.mintInfo;
     const safety = m.safety;
 
-    let authorityValue: React.ReactNode = "Pending";
+    let authorityValue: React.ReactNode = "—";
     let authorityTone = "text-white/45";
     let authoritySub: React.ReactNode = undefined;
 
@@ -476,9 +476,9 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
   if (error || !data) {
     return (
       <ExplorerShell section="Address">
-        <ExplorerSection title="Address Lookup Unavailable">
+        <ExplorerSection title="Address">
           <ExplorerEmpty
-            title="Could not load address intelligence"
+            title="This address cannot be read right now"
             detail={error ?? undefined}
             action={
               <div className="flex flex-wrap items-center justify-center gap-3">
@@ -704,13 +704,13 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                 <span className="inline-flex items-center gap-1.5">
                   <GitBranch size={13} weight="bold" className="shrink-0 text-white/35" aria-hidden />
                   <span className="font-medium text-white/75">Funding:</span>
-                  <span>No live SOL funding edge indexed</span>
+                  <span>No transfer recorded</span>
                 </span>
                 <span aria-hidden className="hidden text-white/25 sm:inline">
                   ·
                 </span>
                 <span>
-                  <span className="font-medium text-white/75">Terminals:</span> No router fingerprints recorded
+                  <span className="font-medium text-white/75">Terminals:</span> None recorded
                 </span>
               </div>
               <span className="font-mono text-[12px] text-white/40">Blood SVM</span>

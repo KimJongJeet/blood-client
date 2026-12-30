@@ -280,8 +280,8 @@ export function Replay() {
               {data
                 ? `${(data.meanUs / 1000).toFixed(1)} ms mean per block · ${count(data.lateMs)} ms behind chain`
                 : offline
-                  ? "Replay engine is temporarily unreachable"
-                  : "Waiting for live replay blocks…"}
+                  ? "The blocks cannot be read right now"
+                  : "\u00A0"}
             </p>
           </div>
         </div>
@@ -300,9 +300,7 @@ export function Replay() {
         <p className="bg-panel px-5 py-5 text-[17px] text-white/70 sm:px-9 lg:col-span-2">
           {data
             ? `Tracking since ${formatSince(data.since)} · ${count(data.made)} new launches seen from birth · ${data.venues > 0 ? `${count(data.venues)} DEX pools indexed · ` : ""}state persisted on disk`
-            : offline
-              ? "Waiting for the node's Blood replay engine to come back online."
-              : "Connecting to the node's live Blood replay feed…"}
+            : "\u00A0"}
         </p>
       </section>
 
@@ -310,7 +308,7 @@ export function Replay() {
         <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1 border-b border-white/10 bg-white/[0.045] px-5 py-4 sm:px-7">
           <h2 className="text-[17px] font-semibold text-white">Computed straight from the blocks</h2>
           <p className="tabular-nums text-[15px] text-white/55">
-            {data && data.slot > 0 ? `Slot ${count(data.slot)}` : "Waiting for blocks"}
+            {data && data.slot > 0 ? `Slot ${count(data.slot)}` : ""}
           </p>
         </div>
 
@@ -352,9 +350,7 @@ export function Replay() {
             })
           ) : (
             <li className="px-5 py-8 text-[16px] text-white/60 sm:px-7">
-              {offline
-                ? "Replay engine is temporarily unreachable."
-                : "Waiting for newly priced coins from the Blood VM…"}
+              {offline || data ? "The coins cannot be read right now" : "…"}
             </li>
           )}
         </ul>

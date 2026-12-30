@@ -110,7 +110,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
           if (!controller.signal.aborted) {
             setData(null);
             setError({
-              title: body?.skipped ? `Slot #${count(slot)} has no block` : res.status === 404 ? `Block #${count(slot)} is not here` : "Could not load block",
+              title: body?.skipped ? `Slot #${count(slot)} has no block` : res.status === 404 ? `Block #${count(slot)} is not here` : "This block cannot be read right now",
               message: body?.error,
             });
             setLoading(false);
@@ -127,7 +127,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
       } catch {
         if (!controller.signal.aborted) {
           setData(null);
-          setError({ title: "Could not load block", message: "Check your connection and try again." });
+          setError({ title: "This block cannot be read right now", message: "Check your connection and try again." });
           setLoading(false);
         }
       }
@@ -295,7 +295,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
         {loading && !data ? (
           <ExplorerLoading label={`Reading block #${count(slot)} from Blood node…`} />
         ) : error ? (
-          <ExplorerSection title="Block Unavailable">
+          <ExplorerSection title="Block">
             <ExplorerEmpty
               title={error.title}
               detail={error.message}
