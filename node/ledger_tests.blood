@@ -832,3 +832,56 @@ test "Turbine on_tvu_packet accepts 1203B and 1228B padded data shreds and leade
     }
     assert found_ahead
 }
+
+test "Turbine TVU fast pre-filter, ahead-of-lane Ed25519 budget cap, bad-root dedup, and LANE_MAX guard prevent event-loop stalls" {
+    let l = Ledger.new(7, 50093, no_courier())
+    let leader_cur = identity(11)
+    let leader_ahead = identity(12)
+    let leader_far = identity(13)
+    let cur_slot: u64 = 1000
+    let ahead_slot: u64 = 1008 // within TVU_AHEAD_MAX (12)
+    let far_slot: u64 = 1030   // beyond TVU_AHEAD_MAX (would have filled LANE_MAX=32 and triggered l.land!)
+
+    l.schedule.entries.push(ScheduledTurn { turn: cur_slot / TURN, key: leader_cur.key, stake: 1 })
+    l.schedule.entries.push(ScheduledTurn { turn: ahead_slot / TURN, key: leader_ahead.key, stake: 1 })
+    l.schedule.entries.push(ScheduledTurn { turn: far_slot / TURN, key: leader_far.key, stake: 1 })
+
+    let base = genesis(cur_slot - 1)
+    let m_cur = make(leader_cur, cur_slot, base, DAWN, 1)
+    let m_ahead = make(leader_ahead, ahead_slot, m_cur, DAWN + 1600, 1)
+    let m_far = make(leader_far, far_slot, m_ahead, DAWN + 6000, 1)
+    l.open(cur_slot, START)
+
+    // 1. Pre-filter drops duplicate data shreds and out-of-window old slots without running Merkle hashes.
+    assert l.on_tvu_packet(address(1), m_cur.shreds[0], START)
+    let drops_before = l.tvu_prefilter_drops
+    assert !l.on_tvu_packet(address(1), m_cur.shreds[0], START)
+    assert l.tvu_prefilter_drops == drops_before + 1
+
+    // 2. Far-ahead shred (slot 1030, 30 slots ahead) is rejected by TVU_AHEAD_MAX guard and NEVER bloats lane to LANE_MAX!
+    assert !l.on_tvu_packet(address(2), m_far.shreds[0], START)
+    assert l.lane.len() == 1 && l.tvu_ahead_ed25519_checks == 0
+
+    // 3. Repeated forged shreds for the same ahead-of-lane (slot, root) trigger AT MOST 1 Ed25519 check via bad-root dedup!
+    let forged = m_ahead.shreds[0].clone()
+    forged[0] ^= 0xff
+    for _ in 0..20 {
+        assert !l.on_tvu_packet(address(3), forged, START)
+    }
+    assert l.tvu_ahead_ed25519_checks == 1 && l.lane.len() == 1
+
+    // 4. Distinct forged ahead-of-lane roots are strictly capped at TVU_AHEAD_VERIFY_BUDGET per window!
+    for k in 0u8..32 {
+        let f_alt = m_ahead.shreds[0].clone()
+        // Flip a byte in the proof sibling to produce a distinct Merkle root each iteration.
+        f_alt[1083] ^= (k + 1)
+        let _ = l.on_tvu_packet(address(4), f_alt, START)
+    }
+    assert l.tvu_ahead_ed25519_checks <= TVU_AHEAD_VERIFY_BUDGET && l.lane.len() == 1
+
+    // 5. After window advances past PLAN_NS (10ms), budget resets and a genuine ahead-of-lane shred opens cleanly!
+    let later_t = after(20)
+    assert l.on_tvu_packet(address(2), m_ahead.shreds[0], later_t)
+    assert l.lane.len() == 9 && l.lane[8].block.slot == ahead_slot
+    assert l.lane[8].block.has(0)
+}

@@ -17,10 +17,15 @@ priv const TICK_NS: u64 = 50_000_000
 /// Packets taken from one socket before the other gets its turn. An answer costs a few microseconds, so
 /// a full burst of them is over within one millisecond or two.
 priv const BURST: u64 = 512
+/// Tighter per-turn cap for Turbine TVU bursts so noisy TVU traffic never starves Repair, VerifyPool, BSHM, or WS.
+priv const TVU_BURST: u64 = 128
+priv const TVU_BUDGET_NS: u64 = 250_000
 
-/// Gossip packets that may wait here, and how long we work on them before we look at the sockets again.
+/// Gossip packets that may wait here, and bounded per-turn budget so inbound Gossip bursts never stall blocks.
 priv const HELD_MAX: u64 = 8192
 priv const HELD_NS: u64 = 500_000
+priv const GOSSIP_BUDGET_NS: u64 = 250_000
+priv const GOSSIP_SLICE_MAX: u64 = 8
 
 /// TCP accept queue depth for the HTTP/WebSocket/pipe listener behind a reverse proxy.
 priv const LISTEN_BACKLOG: i32 = 1024
@@ -395,7 +400,12 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let desk = Desk.new()
     desk.loopback_listener = is_loopback_addr(web_addr)
-    let pages = Pages { live: render_live(mut c, l, start), nodes: render_nodes(c, start), coins: render_coins(l.coins, start) }
+    let pages = Pages {
+        live: render_live(mut c, l, start)
+        nodes: render_nodes(c, start)
+        coins: render_coins(l.coins, start)
+        cluster_nodes: render_cluster_nodes(c, start)
+    }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let inbox = std.bytes.Bytes.with_capacity(2048)
     let held: std.VecDeque<Held> = std.VecDeque.new()
@@ -436,23 +446,39 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
             l.courier.tick(c.roster, watch.now())
             deliver(courier, mut l.courier.outbox)
         }
-        // Pass 2 (read-path & network maintenance): Turbine TVU ingress, bounded shred repair, gossip collection, and TCP accepts.
+        // Pass 2a (block-closing repair shreds first): requested missing shreds take priority over noisy Turbine bursts.
+        for event in ready {
+            if event.token.raw == REPAIR {
+                let at = watch.now()
+                let until = at.ns + HELD_NS
+                for k in 0..BURST {
+                    let .Some(from) = next_packet(repair, mut inbox) else { break }
+                    if (k & 15) == 15 {
+                        at = watch.now()
+                        if at.ns >= until {
+                            l.on_packet(c.me, from, inbox, at)
+                            break
+                        }
+                    }
+                    l.on_packet(c.me, from, inbox, at)
+                }
+            }
+        }
+        // Pass 2b (bounded Turbine TVU ingress, gossip collection, and TCP accepts).
         for event in ready {
             if event.token.raw == TVU {
-                let until = watch.now().ns + HELD_NS
-                for _ in 0..BURST {
+                let at = watch.now()
+                let until = at.ns + TVU_BUDGET_NS
+                for k in 0..TVU_BURST {
                     let .Some(from) = next_packet(tvu, mut inbox) else { break }
-                    let at = watch.now()
+                    if (k & 15) == 15 {
+                        at = watch.now()
+                        if at.ns >= until {
+                            let _ = l.on_tvu_packet(from, inbox, at)
+                            break
+                        }
+                    }
                     let _ = l.on_tvu_packet(from, inbox, at)
-                    if at.ns >= until { break }
-                }
-            } else if event.token.raw == REPAIR {
-                let until = watch.now().ns + HELD_NS
-                for _ in 0..BURST {
-                    let .Some(from) = next_packet(repair, mut inbox) else { break }
-                    let at = watch.now()
-                    l.on_packet(c.me, from, inbox, at)
-                    if at.ns >= until { break }
                 }
             } else if event.token.raw == GOSSIP {
                 collect(gossip, watch, mut held)
@@ -460,18 +486,26 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
                 desk.welcome(listener, mut poll, watch.now())
             }
         }
+        // Immediately parse any newly completed block, dispatch/drain VerifyPool, and push BSHM + WS
+        // BEFORE background Gossip Ed25519 verification or 1s/5s JSON rendering so block latency never stalls.
+        let _ = l.read_one()
         pump_verify(mut l, verify_pool, watch.now())
-        // If shred ends_block just switched active_turn to T+1 or emitted BTAP v2 early frames, flush immediately.
         if l.courier.wants_flush() {
             l.courier.tick(c.roster, watch.now())
             deliver(courier, mut l.courier.outbox)
         }
-        if !l.tap.early_ready.is_empty() { flush_tap_and_shm(mut desk, mut l, mut shm_ring, mut poll, watch.now().ns) }
+        l.tap.confirm_from_lane(l.lane, l.past)
+        if !l.tap.early_ready.is_empty() || !l.tap.ready.is_empty() {
+            flush_tap_and_shm(mut desk, mut l, mut shm_ring, mut poll, watch.now().ns)
+        }
+        if !desk.ws_clients.is_empty() { desk.notify_blocks(mut l, mut poll) }
         now = watch.now()
-        let until = now.ns + HELD_NS
-        while now.ns < until {
+        let until = now.ns + GOSSIP_BUDGET_NS
+        let gossip_done: u64 = 0
+        while now.ns < until && gossip_done < GOSSIP_SLICE_MAX {
             let .Some(one) = held.pop_front() else { break }
             if watch.server == .Some(one.from) { watch.hear(one.body, one.at) } else { c.on_packet(one.from, one.body, one.at) }
+            gossip_done += 1
             now = watch.now()
         }
         if now.ns >= tick_at {
@@ -496,13 +530,14 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         } else if seconds >= 5 {
             seconds = 0
             pages.nodes = render_nodes(c, now)
+            pages.cluster_nodes = render_cluster_nodes(c, now)
             if gossip_port > 0 {
                 let _ = broadcast_self_contact(mut c, now, CONTACT_PUSH_FANOUT)
                 c.stats.sent += deliver(gossip, mut c.outbox)
             }
-        } else {
-            busy = l.work(c.me, mut c.roster, now)
         }
+        // Always run one ledger work slice every turn (never skip on 1s/5s housekeeping ticks).
+        busy = l.work(c.me, mut c.roster, watch.now())
         pump_verify(mut l, verify_pool, watch.now())
         deliver(repair, mut l.outbox)
         l.courier.tick(c.roster, watch.now())

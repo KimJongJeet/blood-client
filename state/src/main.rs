@@ -227,9 +227,10 @@ async fn serve_unix_listener(
                     }
                 };
                 let io = TokioIo::new(stream);
-                let svc = router
-                    .clone()
-                    .map_request(|req: hyper::Request<Incoming>| req.map(axum::body::Body::new));
+                let svc = router.clone().map_request(|mut req: hyper::Request<Incoming>| {
+                    req.extensions_mut().insert(crate::http::TrustedUnixPeer);
+                    req.map(axum::body::Body::new)
+                });
                 let hyper_svc = TowerToHyperService::new(svc);
                 tokio::spawn(async move {
                     if let Err(err) = Builder::new(TokioExecutor::new())
@@ -585,6 +586,90 @@ mod main_tests {
         client.read_to_string(&mut resp).await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {resp}");
         assert!(resp.ends_with("pong"), "unexpected body: {resp}");
+
+        let _ = tx.send(true);
+        server_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tdd_8_unix_socket_listener_enforces_anti_spoof_rate_limit() {
+        use crate::http::{build_router_with_rate_limiter, IpTokenBucketLimiter};
+        use crate::jito::{JitoConfig, JitoRelay};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("blood-state-rl-test.sock");
+        let listener = bind_unix_listener(&sock_path).expect("bind unix socket");
+
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(events::SubscriptionHub::new());
+        let zk = Arc::new(zk::ZkWatcher::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            String::new(),
+            String::new(),
+        ));
+        let state = Arc::new(AppState {
+            db,
+            hub,
+            zk,
+            jito,
+            schedule,
+            rpc,
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
+        });
+
+        let limiter = Arc::new(IpTokenBucketLimiter::new(1.0, 2.0));
+        let router = build_router_with_rate_limiter(state, limiter);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(serve_unix_listener(listener, router, rx));
+
+        let send_unix = |headers: &str| {
+            let sock_path = sock_path.clone();
+            let req = format!(
+                "GET /state/health HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n"
+            );
+            async move {
+                let mut client = tokio::net::UnixStream::connect(&sock_path)
+                    .await
+                    .expect("connect unix");
+                client.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = String::new();
+                client.read_to_string(&mut resp).await.unwrap();
+                resp
+            }
+        };
+
+        // Direct attacker behind Caddy on unix socket spoofing CF-Connecting-IP: 127.0.0.1!
+        for _ in 0..2 {
+            let r = send_unix("CF-Connecting-IP: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.77\r\n").await;
+            assert!(r.starts_with("HTTP/1.1 200"), "expected 200, got: {r}");
+        }
+        let blocked = send_unix("CF-Connecting-IP: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.77\r\n").await;
+        assert!(
+            blocked.starts_with("HTTP/1.1 429"),
+            "unix socket MUST enforce anti-spoof rate limit on spoofed CF-Connecting-IP: 127.0.0.1, got: {blocked}"
+        );
+
+        // Legitimate Cloudflare-proxied user via Caddy (`X-Blood-Real-Peer: 104.16.10.20`) IS tracked by CF-Connecting-IP!
+        for _ in 0..2 {
+            let r = send_unix("CF-Connecting-IP: 203.0.113.45\r\nX-Blood-Real-Peer: 104.16.10.20\r\n").await;
+            assert!(r.starts_with("HTTP/1.1 200"), "expected 200, got: {r}");
+        }
+        let cf_blocked = send_unix("CF-Connecting-IP: 203.0.113.45\r\nX-Blood-Real-Peer: 104.16.10.20\r\n").await;
+        assert!(
+            cf_blocked.starts_with("HTTP/1.1 429"),
+            "Cloudflare-proxied client over unix socket must enforce burst per CF-Connecting-IP, got: {cf_blocked}"
+        );
 
         let _ = tx.send(true);
         server_task.await.unwrap();

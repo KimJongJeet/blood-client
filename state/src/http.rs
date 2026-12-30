@@ -9,7 +9,7 @@ use crate::proof::{
     build_unanchored_block_fallback_json, encode_hex, PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
 };
 use crate::rpc::{
-    extract_client_ip, handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine, RpcGetQuery,
+    handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine, RpcGetQuery,
 };
 use crate::schedule::{ScheduleManager, ScheduleStatusResponse};
 use crate::snapshot::{run_snapshot_bootstrap, SnapshotConfig};
@@ -22,7 +22,7 @@ use crate::types::{
 use crate::zk::ZkWatcher;
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -32,7 +32,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,7 +59,9 @@ const JITO_ERR_RATE_LIMITED: i64 = -32097;
 const JITO_ERR_SERVER: i64 = -32000;
 
 const DEFAULT_BLOOD_SVM_BIN: &str = "/opt/bloodclient/svm";
-const TRACE_MAX_CONCURRENCY: usize = 2;
+const TRACE_MAX_CONCURRENCY: usize = 8;
+const TRACE_MAX_QUEUE_DEPTH: usize = 32;
+const TRACE_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const TRACE_TIMEOUT: Duration = Duration::from_millis(250);
 const TRACE_REPLAY_BODY_LIMIT: usize = 262_144;
 const TRACE_MAX_TOTAL_ACCOUNT_BYTES: usize = 32 * 1024 * 1024;
@@ -93,7 +95,11 @@ struct PhysicsSlotCache {
 /// Shared runtime state for `/v1/physics` SWR caching and bounded local `svm trace` execution.
 pub struct TracePhysicsRuntime {
     svm_bin: PathBuf,
+    max_concurrency: usize,
+    max_queue_depth: usize,
+    queue_wait_timeout: Duration,
     trace_sem: Arc<Semaphore>,
+    trace_queue_sem: Arc<Semaphore>,
     trace_timeout: Duration,
     node_client: reqwest::Client,
     physics_latest: Arc<parking_lot::RwLock<Option<CachedPhysicsBody>>>,
@@ -108,10 +114,48 @@ impl TracePhysicsRuntime {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_BLOOD_SVM_BIN.to_string());
-        Self::with_config(PathBuf::from(bin), TRACE_MAX_CONCURRENCY, TRACE_TIMEOUT)
+        let max_concurrency = std::env::var("BLOOD_TRACE_MAX_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(TRACE_MAX_CONCURRENCY);
+        let max_queue_depth = std::env::var("BLOOD_TRACE_MAX_QUEUE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(TRACE_MAX_QUEUE_DEPTH);
+        let queue_wait_ms = std::env::var("BLOOD_TRACE_QUEUE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(TRACE_QUEUE_WAIT_TIMEOUT.as_millis() as u64);
+        Self::with_full_config(
+            PathBuf::from(bin),
+            max_concurrency,
+            max_queue_depth,
+            Duration::from_millis(queue_wait_ms),
+            TRACE_TIMEOUT,
+        )
     }
 
     pub fn with_config(svm_bin: PathBuf, max_concurrency: usize, trace_timeout: Duration) -> Self {
+        Self::with_full_config(
+            svm_bin,
+            max_concurrency,
+            TRACE_MAX_QUEUE_DEPTH,
+            TRACE_QUEUE_WAIT_TIMEOUT,
+            trace_timeout,
+        )
+    }
+
+    pub fn with_full_config(
+        svm_bin: PathBuf,
+        max_concurrency: usize,
+        max_queue_depth: usize,
+        queue_wait_timeout: Duration,
+        trace_timeout: Duration,
+    ) -> Self {
+        let safe_concurrency = max_concurrency.max(1);
+        let total_slots = safe_concurrency.saturating_add(max_queue_depth);
         let node_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(300))
             .timeout(Duration::from_millis(1_500))
@@ -119,7 +163,11 @@ impl TracePhysicsRuntime {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             svm_bin,
-            trace_sem: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            max_concurrency: safe_concurrency,
+            max_queue_depth,
+            queue_wait_timeout,
+            trace_sem: Arc::new(Semaphore::new(safe_concurrency)),
+            trace_queue_sem: Arc::new(Semaphore::new(total_slots)),
             trace_timeout,
             node_client,
             physics_latest: Arc::new(parking_lot::RwLock::new(None)),
@@ -247,8 +295,24 @@ pub fn spawn_snapshot_if_idle(state: &Arc<AppState>) -> bool {
     true
 }
 
-const DEFAULT_RPC_RATE_LIMIT_RPS: f64 = 120.0;
+const DEFAULT_RPC_RATE_LIMIT_RPS: f64 = 500.0;
 const RATE_LIMIT_MAX_BUCKETS: usize = 16_384;
+
+/// Request extension inserted by the local Unix domain socket listener (`main.rs`) to identify
+/// connections arriving from the trusted local Caddy reverse proxy (`unix//run/bloodclient/state.sock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedUnixPeer;
+
+/// Resolved rate-limit client identity produced by [`resolve_rate_limit_identity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitIdentity {
+    /// Effective IP bucket key charged by [`IpTokenBucketLimiter`].
+    pub client_ip: IpAddr,
+    /// `true` ONLY for genuine direct loopback connections with ZERO proxy/forwarding headers.
+    /// NEVER `true` when `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`, or `X-Blood-Real-Peer`
+    /// is present — even if a spoofed header claims `127.0.0.1` or `::1`.
+    pub exempt_loopback: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct TokenBucketState {
@@ -256,11 +320,85 @@ struct TokenBucketState {
     last_refill: Instant,
 }
 
-/// In-process per-IP token-bucket rate limiter for all HTTP routes.
+/// Official Cloudflare IPv4 edge CIDRs (https://www.cloudflare.com/ips-v4/).
+const CLOUDFLARE_IPV4_CIDRS: [([u8; 4], u32); 15] = [
+    ([173, 245, 48, 0], 20),
+    ([103, 21, 244, 0], 22),
+    ([103, 22, 200, 0], 22),
+    ([103, 31, 4, 0], 22),
+    ([141, 101, 64, 0], 18),
+    ([108, 162, 192, 0], 18),
+    ([190, 93, 240, 0], 20),
+    ([188, 114, 96, 0], 20),
+    ([197, 234, 240, 0], 22),
+    ([198, 41, 128, 0], 17),
+    ([162, 158, 0, 0], 15),
+    ([104, 16, 0, 0], 13),
+    ([104, 24, 0, 0], 14),
+    ([172, 64, 0, 0], 13),
+    ([131, 0, 72, 0], 22),
+];
+
+/// Official Cloudflare IPv6 edge CIDRs (https://www.cloudflare.com/ips-v6/).
+const CLOUDFLARE_IPV6_CIDRS: [([u16; 8], u32); 7] = [
+    ([0x2400, 0xcb00, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2606, 0x4700, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2803, 0xf800, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2405, 0xb500, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2405, 0x8100, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2a06, 0x98c0, 0, 0, 0, 0, 0, 0], 29),
+    ([0x2c0f, 0xf248, 0, 0, 0, 0, 0, 0], 32),
+];
+
+#[inline]
+fn ipv4_in_cidr(ip: Ipv4Addr, net: [u8; 4], prefix_len: u32) -> bool {
+    let mask = if prefix_len == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix_len)
+    };
+    (u32::from(ip) & mask) == (u32::from(Ipv4Addr::from(net)) & mask)
+}
+
+#[inline]
+fn ipv6_in_cidr(ip: Ipv6Addr, net: [u16; 8], prefix_len: u32) -> bool {
+    let mask = if prefix_len == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - prefix_len)
+    };
+    let net_v6 = Ipv6Addr::new(
+        net[0], net[1], net[2], net[3], net[4], net[5], net[6], net[7],
+    );
+    (u128::from(ip) & mask) == (u128::from(net_v6) & mask)
+}
+
+/// Returns `true` iff `ip` falls within one of Cloudflare's official published IPv4 or IPv6 CIDRs
+/// (including IPv4-mapped IPv6 addresses like `::ffff:104.16.0.1`).
+pub fn is_cloudflare_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => CLOUDFLARE_IPV4_CIDRS
+            .iter()
+            .any(|&(net, prefix)| ipv4_in_cidr(v4, net, prefix)),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                CLOUDFLARE_IPV4_CIDRS
+                    .iter()
+                    .any(|&(net, prefix)| ipv4_in_cidr(v4, net, prefix))
+            } else {
+                CLOUDFLARE_IPV6_CIDRS
+                    .iter()
+                    .any(|&(net, prefix)| ipv6_in_cidr(v6, net, prefix))
+            }
+        }
+    }
+}
+
+/// Single authoritative per-IP token-bucket rate limiter for all HTTP routes.
 ///
-/// Respects `CF-Connecting-IP`, then the first IP in `X-Forwarded-For`, then peer socket IP,
-/// and always exempts localhost loopback (`127.0.0.1` / `::1`) so local node and health checks
-/// are never throttled.
+/// Strictly validates trusted proxy origin (`is_cloudflare_ip` / local Unix or loopback Caddy
+/// proxy) before ever consulting `CF-Connecting-IP`, and NEVER exempts a request based on a
+/// spoofable forwarding header claiming `127.0.0.1` or `::1`.
 pub struct IpTokenBucketLimiter {
     rps: f64,
     burst: f64,
@@ -268,14 +406,20 @@ pub struct IpTokenBucketLimiter {
 }
 
 impl IpTokenBucketLimiter {
-    /// Creates a token-bucket rate limiter from `BLOOD_RPC_RATE_LIMIT_RPS` (default 120 RPS, burst 240).
+    /// Creates a token-bucket rate limiter from `BLOOD_RPC_RATE_LIMIT_RPS` (default 500 RPS,
+    /// burst 1000, optional `BLOOD_RPC_RATE_LIMIT_BURST` override).
     pub fn from_env() -> Self {
         let rps = std::env::var("BLOOD_RPC_RATE_LIMIT_RPS")
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(DEFAULT_RPC_RATE_LIMIT_RPS);
-        Self::new(rps, rps * 2.0)
+        let burst = std::env::var("BLOOD_RPC_RATE_LIMIT_BURST")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .unwrap_or(rps * 2.0);
+        Self::new(rps, burst)
     }
 
     /// Creates a token-bucket rate limiter with explicit refill rate (`rps`) and maximum `burst`.
@@ -297,11 +441,24 @@ impl IpTokenBucketLimiter {
         }
     }
 
-    /// Checks and consumes one token for `ip` at `now`. Loopback IPs are always exempt.
+    /// Checks and consumes one token for `identity` at `now`.
+    /// Exempts ONLY when `identity.exempt_loopback` is `true` (direct localhost with NO proxy headers).
+    pub fn check_identity(&self, identity: RateLimitIdentity, now: Instant) -> bool {
+        if identity.exempt_loopback {
+            return true;
+        }
+        self.consume_bucket(identity.client_ip, now)
+    }
+
+    /// Checks and consumes one token for direct `ip` at `now`. Direct loopback IPs are exempt.
     pub fn check_ip(&self, ip: IpAddr, now: Instant) -> bool {
         if ip.is_loopback() {
             return true;
         }
+        self.consume_bucket(ip, now)
+    }
+
+    fn consume_bucket(&self, ip: IpAddr, now: Instant) -> bool {
         let mut map = self.buckets.lock();
         if !map.contains_key(&ip) && map.len() >= RATE_LIMIT_MAX_BUCKETS {
             // Evict idle buckets that have fully refilled to bound memory under IP-spoofing floods.
@@ -354,40 +511,149 @@ fn parse_ip_header_token(raw: &str) -> Option<IpAddr> {
     None
 }
 
-/// Extracts client IP strictly prioritizing `CF-Connecting-IP`, then first `X-Forwarded-For`,
-/// then peer socket address, falling back to localhost loopback.
-pub fn extract_rate_limit_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> IpAddr {
-    if let Some(cf_ip) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_ip_header_token)
-    {
-        return cf_ip;
-    }
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        for part in xff.split(',') {
-            if let Some(ip) = parse_ip_header_token(part) {
-                return ip;
+fn parse_all_xff_ips(headers: &HeaderMap) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                if let Some(ip) = parse_ip_header_token(part) {
+                    out.push(ip);
+                }
             }
         }
     }
+    out
+}
+
+/// Resolves the effective client IP and loopback-exemption flag with strict anti-spoofing rules:
+///
+/// 1. Direct TCP peer that is NOT loopback:
+///    - NEVER exempt (`exempt_loopback = false`).
+///    - If peer IP is an official Cloudflare CIDR (`is_cloudflare_ip`), trusts `CF-Connecting-IP`
+///      (falling back to rightmost non-Cloudflare XFF IP, then peer IP).
+///    - Otherwise ignores ALL forwarding headers (`CF-Connecting-IP`, `X-Forwarded-For`,
+///      `X-Real-IP`, `X-Blood-Real-Peer`) and keys strictly on the TCP socket peer IP.
+/// 2. Local Unix socket (`is_unix_peer`) or loopback TCP proxy (`127.0.0.1` / `::1`):
+///    - Genuine direct localhost requests (loopback TCP with ZERO forwarding headers) get
+///      `exempt_loopback = true`.
+///    - Any request carrying ANY forwarding header (`CF-Connecting-IP`, `X-Forwarded-For`,
+///      `X-Real-IP`, `X-Blood-Real-Peer`) ALWAYS has `exempt_loopback = false` (even if a header
+///      claims `127.0.0.1` or `::1`!).
+///    - Reads the immediate remote peer observed by Caddy from `X-Blood-Real-Peer` or the last
+///      (rightmost) hop of `X-Forwarded-For` (or `X-Real-IP`).
+///    - Trusts `CF-Connecting-IP` ONLY when that immediate Caddy peer is an official Cloudflare IP!
+///      If Caddy forwarded a direct non-Cloudflare public client, `CF-Connecting-IP` is IGNORED and
+///      rate limiting keys strictly on Caddy's real remote peer IP.
+pub fn resolve_rate_limit_identity(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    is_unix_peer: bool,
+) -> RateLimitIdentity {
+    let has_proxy_header = headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("x-blood-real-peer");
+
+    let cf_ip = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_ip_header_token);
+    let xff_ips = parse_all_xff_ips(headers);
+
+    // Case 1: Direct non-loopback TCP connection.
     if let Some(addr) = peer {
-        return addr.ip();
+        let peer_ip = addr.ip();
+        if !peer_ip.is_loopback() {
+            if is_cloudflare_ip(peer_ip) {
+                let effective = cf_ip
+                    .or_else(|| xff_ips.iter().rev().copied().find(|&ip| !is_cloudflare_ip(ip)))
+                    .or_else(|| xff_ips.first().copied())
+                    .unwrap_or(peer_ip);
+                return RateLimitIdentity {
+                    client_ip: effective,
+                    exempt_loopback: false,
+                };
+            }
+            // Untrusted public / LAN peer: ignore ALL client-supplied forwarding headers!
+            return RateLimitIdentity {
+                client_ip: peer_ip,
+                exempt_loopback: false,
+            };
+        }
     }
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
+
+    // Case 2: Trusted local proxy (Unix domain socket or loopback TCP) or direct localhost.
+    let local_ip = peer
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    if !has_proxy_header {
+        // Direct localhost TCP request (or in-process test without ConnectInfo) with zero proxy
+        // headers -> exempt; Unix socket with missing proxy headers is NOT exempt (fail closed).
+        return RateLimitIdentity {
+            client_ip: local_ip,
+            exempt_loopback: !is_unix_peer,
+        };
+    }
+
+    // Any request with forwarding headers is NEVER loopback-exempt!
+    let real_peer_hdr = headers
+        .get("x-blood-real-peer")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_ip_header_token);
+    let x_real_ip_hdr = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_ip_header_token);
+
+    // Caddy sets `X-Blood-Real-Peer` or appends the immediate remote peer as the rightmost XFF hop.
+    let upstream_hop = real_peer_hdr
+        .or_else(|| xff_ips.last().copied())
+        .or(x_real_ip_hdr);
+
+    if let Some(hop_ip) = upstream_hop {
+        if is_cloudflare_ip(hop_ip) {
+            let effective = cf_ip
+                .or_else(|| xff_ips.iter().rev().copied().find(|&ip| !is_cloudflare_ip(ip)))
+                .or_else(|| xff_ips.first().copied())
+                .unwrap_or(hop_ip);
+            return RateLimitIdentity {
+                client_ip: effective,
+                exempt_loopback: false,
+            };
+        }
+        // Direct non-Cloudflare client hit Caddy: IGNORE spoofed CF-Connecting-IP and charge `hop_ip`!
+        return RateLimitIdentity {
+            client_ip: hop_ip,
+            exempt_loopback: false,
+        };
+    }
+
+    // Forwarding header present (e.g. bare spoofed `CF-Connecting-IP`) with NO trusted peer hop:
+    // IGNORE `CF-Connecting-IP` and charge the local peer bucket without loopback exemption!
+    RateLimitIdentity {
+        client_ip: local_ip,
+        exempt_loopback: false,
+    }
+}
+
+/// Extracts the effective client IP for rate limiting using [`resolve_rate_limit_identity`].
+pub fn extract_rate_limit_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> IpAddr {
+    resolve_rate_limit_identity(headers, peer, false).client_ip
 }
 
 async fn rate_limit_middleware(
     State(limiter): State<Arc<IpTokenBucketLimiter>>,
-    req: Request<axum::body::Body>,
+    mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0);
-    let client_ip = extract_rate_limit_ip(req.headers(), peer);
-    if !limiter.check_ip(client_ip, Instant::now()) {
+    let is_unix_peer = req.extensions().get::<TrustedUnixPeer>().is_some();
+    let identity = resolve_rate_limit_identity(req.headers(), peer, is_unix_peer);
+    if !limiter.check_identity(identity, Instant::now()) {
         let mut resp = cors_json_response(
             StatusCode::TOO_MANY_REQUESTS,
             "no-store",
@@ -408,6 +674,7 @@ async fn rate_limit_middleware(
         );
         return resp;
     }
+    req.extensions_mut().insert(identity);
     next.run(req).await
 }
 
@@ -613,6 +880,7 @@ pub fn build_router_with_rate_limiter(
         .route("/state/accounts", post(handle_post_accounts))
         .route("/state/tokens/:owner", get(handle_get_tokens))
         .route("/state/signatures/:address", get(handle_get_signatures))
+        .route("/state/address/:address", get(handle_get_address))
         .route("/state/statuses", post(handle_post_statuses))
         .route("/state/tx/:sig", get(handle_get_tx))
         .route("/state/block/:slot", get(handle_get_block))
@@ -765,7 +1033,10 @@ struct SignaturesQuery {
 struct SignatureItemResponse {
     signature: String,
     slot: u64,
-    err: Value,
+    exec_verified: bool,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    err: Option<Value>,
     memo: Option<String>,
     block_time: i64,
     confirmation_status: &'static str,
@@ -782,11 +1053,25 @@ struct SignaturesResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AddressResponse {
+    slot: u64,
+    address: String,
+    account: AccountLookupResponse,
+    complete: bool,
+    indexed_since: Option<u64>,
+    signatures: Vec<SignatureItemResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct StatusItemResponse {
     signature: String,
     found: bool,
     slot: u64,
-    err: Value,
+    exec_verified: bool,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    err: Option<Value>,
     confirmation_status: &'static str,
 }
 
@@ -804,10 +1089,23 @@ struct TxResponse {
     slot: u64,
     block_time: i64,
     fee: u64,
-    err: Value,
+    exec_verified: bool,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    err: Option<Value>,
     raw_base64: String,
     signers: Vec<String>,
     programs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockTxSummaryResponse {
+    signature: String,
+    exec_verified: bool,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    err: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -820,6 +1118,7 @@ struct BlockResponse {
     block_time: i64,
     tx_count: u32,
     signatures: Vec<String>,
+    transactions: Vec<BlockTxSummaryResponse>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -958,6 +1257,26 @@ fn err_option_to_json(err: Option<String>) -> Value {
     match err {
         None => Value::Null,
         Some(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
+    }
+}
+
+#[inline]
+fn tx_exec_status(exec_verified: bool, err: Option<&str>) -> &'static str {
+    if !exec_verified {
+        "unknown"
+    } else if err.is_none() {
+        "ok"
+    } else {
+        "failed"
+    }
+}
+
+#[inline]
+fn tx_exec_err_json(exec_verified: bool, err: Option<String>) -> Option<Value> {
+    if !exec_verified {
+        None
+    } else {
+        Some(err_option_to_json(err))
     }
 }
 
@@ -1268,12 +1587,15 @@ struct V1BlockQuery {
 
 async fn handle_root_get(
     ws: Option<WebSocketUpgrade>,
+    identity: Option<Extension<RateLimitIdentity>>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     query: Query<RpcGetQuery>,
 ) -> Response {
     if let Some(ws) = ws {
-        let client_ip = extract_client_ip(&headers);
+        let client_ip = identity
+            .map(|Extension(id)| id.client_ip)
+            .unwrap_or_else(|| extract_rate_limit_ip(&headers, None));
         return crate::ws::handle_ws_upgrade(
             ws,
             Arc::clone(&state.hub),
@@ -1288,10 +1610,13 @@ async fn handle_root_get(
 
 async fn ws_endpoint(
     ws: WebSocketUpgrade,
+    identity: Option<Extension<RateLimitIdentity>>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = identity
+        .map(|Extension(id)| id.client_ip)
+        .unwrap_or_else(|| extract_rate_limit_ip(&headers, None));
     crate::ws::handle_ws_upgrade(
         ws,
         Arc::clone(&state.hub),
@@ -1390,8 +1715,121 @@ async fn handle_v1_live(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     state.rpc.handle_v1_live(&headers).await
 }
 
+fn stamp_tx_object_exec_status(
+    obj: &mut serde_json::Map<String, Value>,
+    db_override: Option<(bool, bool)>,
+) {
+    let (exec_verified, failed) = if let Some(meta) = obj.get("meta") {
+        if let Some(meta_obj) = meta.as_object() {
+            let has_err = meta_obj.get("err").is_some_and(|e| !e.is_null());
+            (true, has_err)
+        } else {
+            (false, false)
+        }
+    } else if let Some(explicit) = obj.get("execVerified").and_then(Value::as_bool) {
+        let has_err = obj.get("err").is_some_and(|e| !e.is_null());
+        (explicit, explicit && has_err)
+    } else if let Some((ver, fail)) = db_override {
+        (ver, ver && fail)
+    } else {
+        (false, false)
+    };
+
+    obj.insert("execVerified".to_string(), Value::Bool(exec_verified));
+    obj.insert(
+        "status".to_string(),
+        Value::String(
+            if !exec_verified {
+                "unknown"
+            } else if failed {
+                "failed"
+            } else {
+                "ok"
+            }
+            .to_string(),
+        ),
+    );
+    if !exec_verified {
+        if obj.get("ok") == Some(&Value::Bool(true)) {
+            obj.remove("ok");
+        }
+        if obj.get("err") == Some(&Value::Null) {
+            obj.remove("err");
+        }
+    }
+}
+
+async fn enrich_v1_json_response<F>(resp: Response, transform: F) -> Response
+where
+    F: FnOnce(&mut Value),
+{
+    if resp.status() != StatusCode::OK {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let is_zstd = parts
+        .headers
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| enc.eq_ignore_ascii_case("zstd"));
+
+    let Ok(bytes) = axum::body::to_bytes(body, 32 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let raw_json = if is_zstd {
+        match zstd::decode_all(bytes.as_ref()) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                return axum::http::Response::from_parts(parts, axum::body::Body::from(bytes));
+            }
+        }
+    } else {
+        bytes.to_vec()
+    };
+
+    let Ok(mut val) = serde_json::from_slice::<Value>(&raw_json) else {
+        return axum::http::Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    transform(&mut val);
+    let Ok(mut out_bytes) = serde_json::to_vec(&val) else {
+        return axum::http::Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    if is_zstd {
+        match zstd::encode_all(out_bytes.as_slice(), 3) {
+            Ok(comp) => out_bytes = comp,
+            Err(_) => {
+                parts.headers.remove(axum::http::header::CONTENT_ENCODING);
+            }
+        }
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::http::Response::from_parts(parts, axum::body::Body::from(out_bytes))
+}
+
 async fn handle_v1_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    state.rpc.handle_v1_overview(&headers).await
+    let resp = state.rpc.handle_v1_overview(&headers).await;
+    let db = Arc::clone(&state.db);
+    enrich_v1_json_response(resp, move |val| {
+        let Some(root) = val.as_object_mut() else {
+            return;
+        };
+        for field in ["txs", "transactions"] {
+            if let Some(arr) = root.get_mut(field).and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        let db_override = obj
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .and_then(decode_signature)
+                            .and_then(|sig| db.get_tx(&sig).ok().flatten())
+                            .map(|tx| (tx.exec_verified, tx.err.is_some()));
+                        stamp_tx_object_exec_status(obj, db_override);
+                    }
+                }
+            }
+        }
+    })
+    .await
 }
 
 async fn handle_v1_tx(
@@ -1400,10 +1838,16 @@ async fn handle_v1_tx(
     Path(sig): Path<String>,
     Query(q): Query<V1TxQuery>,
 ) -> Response {
-    state
+    let resp = state
         .rpc
         .handle_v1_tx(&headers, &sig, q.encoding.as_deref())
-        .await
+        .await;
+    enrich_v1_json_response(resp, |val| {
+        if let Some(obj) = val.as_object_mut() {
+            stamp_tx_object_exec_status(obj, None);
+        }
+    })
+    .await
 }
 
 async fn handle_v1_block(
@@ -1412,10 +1856,24 @@ async fn handle_v1_block(
     Path(slot): Path<String>,
     Query(q): Query<V1BlockQuery>,
 ) -> Response {
-    state
+    let resp = state
         .rpc
         .handle_v1_block(&headers, &slot, q.transaction_details.as_deref())
-        .await
+        .await;
+    enrich_v1_json_response(resp, |val| {
+        if let Some(txs) = val
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut("transactions"))
+            .and_then(Value::as_array_mut)
+        {
+            for item in txs.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    stamp_tx_object_exec_status(obj, None);
+                }
+            }
+        }
+    })
+    .await
 }
 
 fn cors_json_response(
@@ -2362,6 +2820,48 @@ struct PreparedTraceInput {
     stdin_json: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct TracePrepareError {
+    status: StatusCode,
+    code: Option<&'static str>,
+    state_mode: Option<&'static str>,
+    error: String,
+}
+
+impl TracePrepareError {
+    fn simple(status: StatusCode, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: None,
+            state_mode: None,
+            error: error.into(),
+        }
+    }
+
+    fn prestate_unavailable() -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: Some("PRESTATE_UNAVAILABLE"),
+            state_mode: Some("unavailable"),
+            error: "Historical pre-state for this slot is outside the 256-slot undo window; refusing inaccurate tip-state replay."
+                .to_string(),
+        }
+    }
+
+    fn into_response(self) -> Response {
+        let mut body = serde_json::Map::new();
+        body.insert("ok".to_string(), Value::Bool(false));
+        if let Some(code) = self.code {
+            body.insert("code".to_string(), Value::String(code.to_string()));
+        }
+        if let Some(mode) = self.state_mode {
+            body.insert("stateMode".to_string(), Value::String(mode.to_string()));
+        }
+        body.insert("error".to_string(), Value::String(self.error));
+        cors_json_response(self.status, "no-store", None, Value::Object(body).to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_trace_from_db(
     db: &StateDb,
@@ -2375,11 +2875,11 @@ fn prepare_trace_from_db(
     overrides: Vec<([u8; 32], StoredAccount)>,
     original_status_verified: Option<bool>,
     original_err: Option<Value>,
-) -> Result<PreparedTraceInput, (StatusCode, String)> {
+) -> Result<PreparedTraceInput, TracePrepareError> {
     let parsed = parse_transaction(&raw_tx, db).ok_or_else(|| {
-        (
+        TracePrepareError::simple(
             StatusCode::BAD_REQUEST,
-            "failed to parse Solana wire transaction".to_string(),
+            "failed to parse Solana wire transaction",
         )
     })?;
 
@@ -2456,7 +2956,7 @@ fn prepare_trace_from_db(
 
     if !fallback_keys.is_empty() {
         let loaded_primary = db.multi_get_accounts_arc(&fallback_keys).map_err(|e| {
-            (
+            TracePrepareError::simple(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("StateDb multi_get error: {e}"),
             )
@@ -2476,11 +2976,14 @@ fn prepare_trace_from_db(
     // 3. Batch-load BPFLoaderUpgradeable ProgramData ELF accounts straight from local RocksDB (0 RPC!),
     //    also checking pre-state undo ring first for historical traces.
     let mut program_data_loaded = 0usize;
+    let mut restored_pd_from_prestate: HashSet<[u8; 32]> = HashSet::new();
+    let all_programdata_keys = programdata_keys.clone();
     if !programdata_keys.is_empty() {
         let mut pd_fallback: Vec<[u8; 32]> = Vec::new();
         if is_historical_from_db {
             for &pd_key in &programdata_keys {
                 if let Some(maybe_pre_pd) = db.get_account_prestate_at_slot(&pd_key, slot) {
+                    restored_pd_from_prestate.insert(pd_key);
                     if let Some(pre_pd) = maybe_pre_pd {
                         program_data_loaded += 1;
                         account_map.insert(pd_key, pre_pd);
@@ -2494,7 +2997,7 @@ fn prepare_trace_from_db(
         }
         if !pd_fallback.is_empty() {
             let loaded_pd = db.multi_get_accounts_arc(&pd_fallback).map_err(|e| {
-                (
+                TracePrepareError::simple(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("StateDb ProgramData load error: {e}"),
                 )
@@ -2514,37 +3017,64 @@ fn prepare_trace_from_db(
         account_map.insert(k, acct);
     }
 
-    // 5. Determine explicit `stateMode: "pre_state" | "tip_replay"`.
-    //    For historical txs: "pre_state" when at least one touched account was restored from
-    //    the pre-state undo ring and every remaining touched non-sysvar account is unchanged
-    //    since before `slot` (or also restored from the undo ring), else "tip_replay".
-    let state_mode: &'static str = match explicit_state_mode {
-        Some("pre_state") => "pre_state",
-        Some("tip_replay") => "tip_replay",
-        _ if !is_historical_from_db => "pre_state",
-        _ if has_overrides => "pre_state",
-        _ => {
-            let mut saw_touched = false;
-            let mut all_touched_prestate = !restored_from_prestate.is_empty();
-            if all_touched_prestate {
-                for k in &keys {
-                    if sysvar_set.contains(k) {
-                        continue;
-                    }
-                    saw_touched = true;
-                    if restored_from_prestate.contains(k) {
-                        continue;
-                    }
-                    if !account_map.get(k).is_some_and(|a| a.slot < slot) {
-                        all_touched_prestate = false;
-                        break;
-                    }
+    // 5. Strict historical pre-state honesty:
+    //    For historical txs (`is_historical_from_db && !has_overrides`), verify that all touched
+    //    non-sysvar accounts (and ProgramData ELFs) were either restored from the 256-slot
+    //    Pre-State Undo Ring or provably unchanged since before `slot` (`a.slot < slot`).
+    //    When pre-state is unavailable, REFUSE inaccurate tip-state replay with HTTP 422
+    //    `PRESTATE_UNAVAILABLE` unless the caller explicitly requested `stateMode: "tip_replay"`
+    //    on `POST /v1/trace/replay`.
+    let mut saw_touched = false;
+    let mut all_prestate_found = !restored_from_prestate.is_empty();
+    if all_prestate_found {
+        for k in &keys {
+            if sysvar_set.contains(k)
+                || *k == SYSTEM_PROGRAM_ID
+                || *k == crate::solana::BPF_LOADER_UPGRADEABLE
+                || *k == crate::types::ALT_PROGRAM_ID
+                || *k == crate::types::COMPUTE_BUDGET_PROGRAM_ID
+                || *k == crate::types::VOTE_PROGRAM_ID
+                || *k == crate::db::STAKE_PROGRAM_ID
+            {
+                continue;
+            }
+            saw_touched = true;
+            if restored_from_prestate.contains(k) {
+                continue;
+            }
+            if !account_map.get(k).is_some_and(|a| a.slot < slot) {
+                all_prestate_found = false;
+                break;
+            }
+        }
+        if all_prestate_found {
+            for pd_k in &all_programdata_keys {
+                if restored_pd_from_prestate.contains(pd_k) {
+                    continue;
+                }
+                if !account_map.get(pd_k).is_some_and(|a| a.slot < slot) {
+                    all_prestate_found = false;
+                    break;
                 }
             }
-            if saw_touched && all_touched_prestate {
+        }
+    }
+    let all_prestate_found = saw_touched && all_prestate_found;
+
+    let state_mode: &'static str = match explicit_state_mode {
+        Some("tip_replay") => "tip_replay",
+        Some("pre_state") => {
+            if is_historical_from_db && !has_overrides && !all_prestate_found {
+                return Err(TracePrepareError::prestate_unavailable());
+            }
+            "pre_state"
+        }
+        _ if !is_historical_from_db || has_overrides => "pre_state",
+        _ => {
+            if all_prestate_found {
                 "pre_state"
             } else {
-                "tip_replay"
+                return Err(TracePrepareError::prestate_unavailable());
             }
         }
     };
@@ -2558,9 +3088,9 @@ fn prepare_trace_from_db(
         let acct = &account_map[&k];
         total_data_bytes = total_data_bytes.saturating_add(acct.data.len());
         if total_data_bytes > TRACE_MAX_TOTAL_ACCOUNT_BYTES {
-            return Err((
+            return Err(TracePrepareError::simple(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "referenced accounts + ProgramData ELFs exceed 32 MiB trace cap".to_string(),
+                "referenced accounts + ProgramData ELFs exceed 32 MiB trace cap",
             ));
         }
         accounts_out.push(TraceRequestAccount {
@@ -2590,7 +3120,7 @@ fn prepare_trace_from_db(
         accounts: accounts_out,
     };
     let stdin_json = serde_json::to_vec(&req_obj).map_err(|e| {
-        (
+        TracePrepareError::simple(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to encode trace request JSON: {e}"),
         )
@@ -2616,7 +3146,8 @@ async fn execute_svm_trace(
 ) -> Response {
     let slot_physics_fut = fetch_slot_physics_optional_json(state, prepared.slot);
 
-    let Ok(_permit) = Arc::clone(&state.trace.trace_sem).try_acquire_owned() else {
+    // 1. Bounded wait queue admission check (`max_concurrency + max_queue_depth` total permits).
+    let Ok(_queue_permit) = Arc::clone(&state.trace.trace_queue_sem).try_acquire_owned() else {
         let slot_physics = slot_physics_fut.await;
         return cors_json_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2624,7 +3155,10 @@ async fn execute_svm_trace(
             None,
             serde_json::json!({
                 "ok": false,
-                "error": "svm trace concurrency limit reached (max 2 in-flight)",
+                "error": format!(
+                    "svm trace queue full (max {} in-flight, {} queued)",
+                    state.trace.max_concurrency, state.trace.max_queue_depth
+                ),
                 "signature": prepared.signature,
                 "slot": prepared.slot,
                 "stateMode": prepared.state_mode,
@@ -2635,6 +3169,59 @@ async fn execute_svm_trace(
             })
             .to_string(),
         );
+    };
+
+    // 2. Async FIFO wait for an execution permit up to `queue_wait_timeout` (default 15s).
+    let _permit = match tokio::time::timeout(
+        state.trace.queue_wait_timeout,
+        Arc::clone(&state.trace.trace_sem).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            let slot_physics = slot_physics_fut.await;
+            return cors_json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "svm trace scheduler unavailable",
+                    "signature": prepared.signature,
+                    "slot": prepared.slot,
+                    "stateMode": prepared.state_mode,
+                    "slotPhysics": slot_physics,
+                    "accountsLoaded": prepared.accounts_loaded,
+                    "programDataLoaded": prepared.program_data_loaded,
+                    "altTablesLoaded": prepared.alt_tables_loaded,
+                })
+                .to_string(),
+            );
+        }
+        Err(_) => {
+            let slot_physics = slot_physics_fut.await;
+            return cors_json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!(
+                        "svm trace wait queue timed out after {}ms",
+                        state.trace.queue_wait_timeout.as_millis()
+                    ),
+                    "signature": prepared.signature,
+                    "slot": prepared.slot,
+                    "stateMode": prepared.state_mode,
+                    "slotPhysics": slot_physics,
+                    "accountsLoaded": prepared.accounts_loaded,
+                    "programDataLoaded": prepared.program_data_loaded,
+                    "altTablesLoaded": prepared.alt_tables_loaded,
+                })
+                .to_string(),
+            );
+        }
     };
 
     let started = Instant::now();
@@ -2896,11 +3483,16 @@ async fn handle_v1_trace_sig(
     let prep_res = tokio::task::spawn_blocking(move || {
         let tx = db
             .get_tx(&sig_bytes)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("StateDb error: {e}")))?
+            .map_err(|e| {
+                TracePrepareError::simple(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("StateDb error: {e}"),
+                )
+            })?
             .ok_or_else(|| {
-                (
+                TracePrepareError::simple(
                     StatusCode::NOT_FOUND,
-                    "transaction not found in local StateDb".to_string(),
+                    "transaction not found in local StateDb",
                 )
             })?;
         prepare_trace_from_db(
@@ -2914,21 +3506,14 @@ async fn handle_v1_trace_sig(
             window,
             Vec::new(),
             Some(tx.exec_verified),
-            Some(err_option_to_json(tx.err)),
+            tx_exec_err_json(tx.exec_verified, tx.err),
         )
     })
     .await;
 
     let prepared = match prep_res {
         Ok(Ok(p)) => p,
-        Ok(Err((status, msg))) => {
-            return cors_json_response(
-                status,
-                "no-store",
-                None,
-                serde_json::json!({ "ok": false, "error": msg }).to_string(),
-            );
-        }
+        Ok(Err(err)) => return err.into_response(),
         Err(e) => {
             return cors_json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3154,11 +3739,16 @@ async fn handle_v1_trace_replay(
             let (sig_s, sig_b) = sig_lookup.unwrap();
             let tx = db
                 .get_tx(&sig_b)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("StateDb error: {e}")))?
+                .map_err(|e| {
+                    TracePrepareError::simple(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("StateDb error: {e}"),
+                    )
+                })?
                 .ok_or_else(|| {
-                    (
+                    TracePrepareError::simple(
                         StatusCode::NOT_FOUND,
-                        "transaction not found in local StateDb".to_string(),
+                        "transaction not found in local StateDb",
                     )
                 })?;
             let eff_slot = slot_override.unwrap_or(tx.slot);
@@ -3173,7 +3763,7 @@ async fn handle_v1_trace_replay(
                 window,
                 parsed_overrides,
                 Some(tx.exec_verified),
-                Some(err_option_to_json(tx.err)),
+                tx_exec_err_json(tx.exec_verified, tx.err),
             )
         }
     })
@@ -3181,14 +3771,7 @@ async fn handle_v1_trace_replay(
 
     let prepared = match prep_res {
         Ok(Ok(p)) => p,
-        Ok(Err((status, msg))) => {
-            return cors_json_response(
-                status,
-                "no-store",
-                None,
-                serde_json::json!({ "ok": false, "error": msg }).to_string(),
-            );
-        }
+        Ok(Err(err)) => return err.into_response(),
         Err(e) => {
             return cors_json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3530,20 +4113,123 @@ async fn handle_get_signatures(
         let snap = db.snapshot_slot();
         let indexed_since = if snap > 0 { Some(snap) } else { None };
         let rows = db.get_signatures_for_address(&addr, limit, before.as_ref(), until.as_ref())?;
+        let sig_keys: Vec<[u8; 64]> = rows.iter().map(|r| r.signature).collect();
+        let verified_statuses = db.get_txs_status_batch_verified(&sig_keys)?;
         let signatures = rows
             .into_iter()
-            .map(|r| SignatureItemResponse {
-                signature: encode_signature(&r.signature),
-                slot: r.slot,
-                err: err_option_to_json(r.err),
-                memo: None,
-                block_time: r.block_time,
-                confirmation_status: "confirmed",
+            .zip(verified_statuses.into_iter())
+            .map(|(r, maybe_st)| {
+                let (exec_verified, eff_err) = match maybe_st {
+                    Some((_, tx_err, ver)) => (ver, tx_err),
+                    None => (false, r.err),
+                };
+                let status = tx_exec_status(exec_verified, eff_err.as_deref());
+                let err = tx_exec_err_json(exec_verified, eff_err);
+                SignatureItemResponse {
+                    signature: encode_signature(&r.signature),
+                    slot: r.slot,
+                    exec_verified,
+                    status,
+                    err,
+                    memo: None,
+                    block_time: r.block_time,
+                    confirmation_status: "confirmed",
+                }
             })
             .collect();
 
         Ok(SignaturesResponse {
             slot: head,
+            complete: false,
+            indexed_since,
+            signatures,
+        })
+    })
+    .await
+    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?
+    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+
+    Ok(Json(resp))
+}
+
+async fn handle_get_address(
+    State(state): State<Arc<AppState>>,
+    Path(addr_str): Path<String>,
+    Query(query): Query<SignaturesQuery>,
+) -> Result<Json<AddressResponse>, (StatusCode, Json<ErrorBody>)> {
+    let addr = decode_pubkey(&addr_str)
+        .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid Solana address"))?;
+
+    let before = match query
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => Some(
+            decode_signature(s)
+                .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid before signature"))?,
+        ),
+        None => None,
+    };
+
+    let until = match query
+        .until
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => Some(
+            decode_signature(s)
+                .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid until signature"))?,
+        ),
+        None => None,
+    };
+
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_SIGS_LIMIT)
+        .min(MAX_SIGS_LIMIT);
+
+    let db = Arc::clone(&state.db);
+    let addr_out = addr_str.clone();
+    let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<AddressResponse> {
+        let head = head_slot(db.as_ref());
+        let snap = db.snapshot_slot();
+        let snap_ready = db.is_snapshot_ready();
+        let indexed_since = if snap > 0 { Some(snap) } else { None };
+        let stored_acct = db.get_account(&addr)?;
+        let account = build_account_lookup(head, snap_ready, stored_acct);
+        let rows = db.get_signatures_for_address(&addr, limit, before.as_ref(), until.as_ref())?;
+        let sig_keys: Vec<[u8; 64]> = rows.iter().map(|r| r.signature).collect();
+        let verified_statuses = db.get_txs_status_batch_verified(&sig_keys)?;
+        let signatures = rows
+            .into_iter()
+            .zip(verified_statuses.into_iter())
+            .map(|(r, maybe_st)| {
+                let (exec_verified, eff_err) = match maybe_st {
+                    Some((_, tx_err, ver)) => (ver, tx_err),
+                    None => (false, r.err),
+                };
+                let status = tx_exec_status(exec_verified, eff_err.as_deref());
+                let err = tx_exec_err_json(exec_verified, eff_err);
+                SignatureItemResponse {
+                    signature: encode_signature(&r.signature),
+                    slot: r.slot,
+                    exec_verified,
+                    status,
+                    err,
+                    memo: None,
+                    block_time: r.block_time,
+                    confirmation_status: "confirmed",
+                }
+            })
+            .collect();
+
+        Ok(AddressResponse {
+            slot: head,
+            address: addr_out,
+            account,
             complete: false,
             indexed_since,
             signatures,
@@ -3586,27 +4272,31 @@ async fn handle_post_statuses(
             }
         }
 
-        let fetched = db.get_txs_status_batch(&valid_sigs)?;
+        let fetched = db.get_txs_status_batch_verified(&valid_sigs)?;
         let mut out: Vec<StatusItemResponse> = tokens
             .iter()
             .map(|sig_str| StatusItemResponse {
                 signature: sig_str.clone(),
                 found: false,
                 slot: 0,
-                err: Value::Null,
+                exec_verified: false,
+                status: "not_found",
+                err: None,
                 confirmation_status: "confirmed",
             })
             .collect();
 
         let mut max_slot = head;
         for (pos, maybe_status) in valid_positions.into_iter().zip(fetched.into_iter()) {
-            if let Some((tx_slot, err_opt)) = maybe_status {
+            if let Some((tx_slot, err_opt, exec_verified)) = maybe_status {
                 if tx_slot > max_slot {
                     max_slot = tx_slot;
                 }
                 out[pos].found = true;
                 out[pos].slot = tx_slot;
-                out[pos].err = err_option_to_json(err_opt);
+                out[pos].exec_verified = exec_verified;
+                out[pos].status = tx_exec_status(exec_verified, err_opt.as_deref());
+                out[pos].err = tx_exec_err_json(exec_verified, err_opt);
             }
         }
 
@@ -3642,12 +4332,17 @@ async fn handle_get_tx(
         ));
     };
 
+    let status = tx_exec_status(tx.exec_verified, tx.err.as_deref());
+    let err = tx_exec_err_json(tx.exec_verified, tx.err);
+
     Ok(Json(TxResponse {
         found: true,
         slot: tx.slot,
         block_time: tx.block_time,
         fee: tx.fee,
-        err: err_option_to_json(tx.err),
+        exec_verified: tx.exec_verified,
+        status,
+        err,
         raw_base64: base64::engine::general_purpose::STANDARD.encode(&tx.raw),
         signers: tx.signers.iter().map(encode_pubkey).collect(),
         programs: tx.programs.iter().map(encode_pubkey).collect(),
@@ -3663,24 +4358,56 @@ async fn handle_get_block(
         .map_err(|_| error_response(StatusCode::BAD_REQUEST, "invalid slot number"))?;
 
     let db = Arc::clone(&state.db);
-    let found = tokio::task::spawn_blocking(move || db.get_block(slot))
-        .await
-        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?
-        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+    let found = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<BlockResponse>> {
+        let Some(blk) = db.get_block(slot)? else {
+            return Ok(None);
+        };
+        let mut valid_sigs = Vec::with_capacity(blk.signatures.len());
+        let mut valid_pos = Vec::with_capacity(blk.signatures.len());
+        for (idx, s) in blk.signatures.iter().enumerate() {
+            if let Some(sb) = decode_signature(s) {
+                valid_sigs.push(sb);
+                valid_pos.push(idx);
+            }
+        }
+        let fetched = db.get_txs_status_batch_verified(&valid_sigs)?;
+        let mut transactions: Vec<BlockTxSummaryResponse> = blk
+            .signatures
+            .iter()
+            .map(|sig| BlockTxSummaryResponse {
+                signature: sig.clone(),
+                exec_verified: false,
+                status: "unknown",
+                err: None,
+            })
+            .collect();
+        for (pos, maybe_st) in valid_pos.into_iter().zip(fetched.into_iter()) {
+            if let Some((_, err_opt, exec_verified)) = maybe_st {
+                transactions[pos].exec_verified = exec_verified;
+                transactions[pos].status = tx_exec_status(exec_verified, err_opt.as_deref());
+                transactions[pos].err = tx_exec_err_json(exec_verified, err_opt);
+            }
+        }
+        Ok(Some(BlockResponse {
+            found: true,
+            slot: blk.slot,
+            blockhash: blk.blockhash,
+            parent_slot: blk.parent_slot,
+            block_time: blk.block_time,
+            tx_count: blk.tx_count,
+            signatures: blk.signatures,
+            transactions,
+        }))
+    })
+    .await
+    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?
+    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
 
-    let Some(blk) = found else {
+    let Some(resp) = found else {
         return Err(error_response(StatusCode::NOT_FOUND, "block not found"));
     };
 
-    Ok(Json(BlockResponse {
-        found: true,
-        slot: blk.slot,
-        blockhash: blk.blockhash,
-        parent_slot: blk.parent_slot,
-        block_time: blk.block_time,
-        tx_count: blk.tx_count,
-        signatures: blk.signatures,
-    }))
+    Ok(Json(resp))
 }
 
 async fn handle_seed(
@@ -5622,11 +6349,26 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         pd_elf_data[0..4].copy_from_slice(&3u32.to_le_bytes()); // UpgradeableLoaderState::ProgramData
         pd_elf_data[45..49].copy_from_slice(b"\x7fELF");
 
+        // Seed pre-slot `payer` at 800_000_004 first so updating at 800_000_005 captures authentic pre-state!
+        db.put_account(
+            &payer,
+            &StoredAccount {
+                slot: 800_000_004,
+                lamports: 10_005_000,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: Vec::new(),
+            },
+        )
+        .unwrap();
         db.put_accounts_batch(&[
             (
                 payer,
                 StoredAccount {
-                    slot: 800_000_005, // updated at tx slot -> tip_replay!
+                    slot: 800_000_005, // updated at tx slot -> undo ring captures 10_005_000 pre-state!
                     lamports: 10_000_000,
                     owner: SYSTEM_PROGRAM_ID,
                     executable: false,
@@ -5717,10 +6459,27 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         )
         .unwrap();
 
+        // Record pre-state undo-ring entry for `payer` (mutated at tx slot 800_000_005)
+        // so `GET /v1/trace/:sig` runs with accurate pre-state (without undo ring it returns 422!).
+        db.record_account_prestate(
+            800_000_005,
+            payer,
+            Some(StoredAccount {
+                slot: 800_000_004,
+                lamports: 10_005_000,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: Vec::new(),
+            }),
+        );
+
         #[cfg(unix)]
         {
             // GET /v1/trace/:sig -> loads ALT + ProgramData ELF from RocksDB, runs mock svm trace,
-            // enriches with slotPhysics and stateMode: "tip_replay".
+            // enriches with slotPhysics and stateMode: "pre_state".
             let r_trace = client
                 .get(format!("{base}/v1/trace/{sig_b58}"))
                 .send()
@@ -5735,7 +6494,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             assert_eq!(j_trace["ok"], true);
             assert_eq!(j_trace["signature"], sig_b58);
             assert_eq!(j_trace["slot"], 800_000_005u64);
-            assert_eq!(j_trace["stateMode"], "tip_replay");
+            assert_eq!(j_trace["stateMode"], "pre_state");
             assert_eq!(j_trace["units_consumed"], 31_415);
             assert_eq!(j_trace["unitsConsumed"], 31_415);
             assert_eq!(j_trace["totalCu"], 31_415);
@@ -5781,7 +6540,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             assert_eq!(j_replay["slotPhysics"]["slot"], 800_000_005u64);
             assert_eq!(j_replay["programDataLoaded"], 1);
 
-            // Slow binary (> 250ms timeout) -> 504 Gateway Timeout graceful JSON!
+            // Slow binary (> 120ms timeout) -> 504 Gateway Timeout graceful JSON!
             let slow_state = Arc::new(AppState {
                 db: Arc::clone(&db),
                 hub: Arc::clone(&hub),
@@ -5793,9 +6552,11 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                 snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
                 snapshot_active: Arc::new(AtomicBool::new(false)),
                 snapshot_config: SnapshotConfig::default(),
-                trace: Arc::new(TracePhysicsRuntime::with_config(
+                trace: Arc::new(TracePhysicsRuntime::with_full_config(
                     slow_svm_path,
                     2,
+                    0, // zero queue depth -> 3rd simultaneous call hits 429 queue full
+                    Duration::from_millis(50),
                     Duration::from_millis(120),
                 )),
             });
@@ -5812,9 +6573,9 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             assert_eq!(r_timeout.status(), StatusCode::GATEWAY_TIMEOUT);
             let j_timeout: Value = r_timeout.json().await.unwrap();
             assert_eq!(j_timeout["ok"], false);
-            assert_eq!(j_timeout["stateMode"], "tip_replay");
+            assert_eq!(j_timeout["stateMode"], "pre_state");
 
-            // Bounded semaphore concurrency (=2): 3 simultaneous trace calls -> 2 time out, 1 gets 429!
+            // Bounded queue overflow (max_concurrency=2, max_queue=0): 3 simultaneous trace calls -> 1 gets 429!
             let u = format!("http://{slow_addr}/v1/trace/{sig_b58}");
             let (ra, rb, rc) = tokio::join!(
                 client.get(&u).send(),
@@ -5828,7 +6589,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             ];
             assert!(
                 statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
-                "expected 429 when >2 concurrent traces run, got {statuses:?}"
+                "expected 429 when bounded trace queue overflows, got {statuses:?}"
             );
             slow_srv.abort();
         }
@@ -5864,7 +6625,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(r_miss.status(), StatusCode::SERVICE_UNAVAILABLE);
         let j_miss: Value = r_miss.json().await.unwrap();
         assert_eq!(j_miss["ok"], false);
-        assert_eq!(j_miss["stateMode"], "tip_replay");
+        assert_eq!(j_miss["stateMode"], "pre_state");
         assert_eq!(j_miss["programDataLoaded"], 1);
         assert_eq!(j_miss["slotPhysics"]["leader"], "Leader111");
 
@@ -6015,11 +6776,27 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let alice = [0x19u8; 32];
         let sig_bytes = [0x6Au8; 64];
         let sig_b58 = encode_signature(&sig_bytes);
-        let mut tree_data = vec![0u8; 64];
         let tree_root = sha256(b"v2-tree-root-900001");
-        tree_data[8..16].copy_from_slice(&55u64.to_le_bytes());
-        tree_data[16..24].copy_from_slice(&12u64.to_le_bytes());
-        tree_data[24..56].copy_from_slice(&tree_root);
+        // Build an authentic Light Protocol V1 StateMerkleTreeAccount buffer (height=26, roots cap=2, last_index=0).
+        let h_v1: usize = 26;
+        let changelog_entry_sz = ((33 * h_v1 + 7) / 8) * 8 + 8; // 872
+        let filled_sz = h_v1 * 32; // 832
+        let roots_off = 384 + filled_sz + changelog_entry_sz; // changelog_cap = 1
+        let mut tree_data = vec![0u8; roots_off + 2 * 32];
+        tree_data[0..8].copy_from_slice(&[0xac, 0x2b, 0xac, 0xba, 0x1d, 0x49, 0xdb, 0x54]);
+        tree_data[224..232].copy_from_slice(&(h_v1 as u64).to_le_bytes());
+        tree_data[232..240].copy_from_slice(&0u64.to_le_bytes());
+        tree_data[240..248].copy_from_slice(&55u64.to_le_bytes());
+        tree_data[248..256].copy_from_slice(&12u64.to_le_bytes());
+        tree_data[288..296].copy_from_slice(&(h_v1 as u64).to_le_bytes());
+        tree_data[296..304].copy_from_slice(&(h_v1 as u64).to_le_bytes());
+        tree_data[304..312].copy_from_slice(&1u64.to_le_bytes());
+        tree_data[312..320].copy_from_slice(&1u64.to_le_bytes());
+        tree_data[336..344].copy_from_slice(&2u64.to_le_bytes());
+        tree_data[344..352].copy_from_slice(&1u64.to_le_bytes());
+        tree_data[352..360].copy_from_slice(&0u64.to_le_bytes());
+        tree_data[360..368].copy_from_slice(&0u64.to_le_bytes());
+        tree_data[roots_off..roots_off + 32].copy_from_slice(&tree_root);
         db.put_accounts_batch(&[
             (
                 alice,
@@ -6122,8 +6899,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let j_blk: Value = r_blk.json().await.unwrap();
         assert_eq!(j_blk["tier"], PROOF_TIER_L1);
         assert_eq!(j_blk["fecIndex"], 1u64);
-        assert_eq!(j_blk["fecSealVerified"], true);
-        assert_eq!(j_blk["blockIdBranchVerified"], true);
+        assert_eq!(j_blk["unverified"]["fecSealVerified"], true);
+        assert_eq!(j_blk["unverified"]["blockIdBranchVerified"], true);
 
         // 5. /v1/proof/tx/:sig
         let r_tx = client
@@ -6149,9 +6926,10 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         );
         let j_acc: Value = r_acc.json().await.unwrap();
         assert_eq!(j_acc["tier"], PROOF_TIER_ATTESTATION);
-        assert_eq!(j_acc["l1BoundaryNote"], L1_BOUNDARY_NOTE);
+        assert_eq!(j_acc["proofVersion"], 2);
+        assert_eq!(j_acc["unverified"]["l1BoundaryNote"], L1_BOUNDARY_NOTE);
         assert_eq!(j_acc["lastWriteSig"], sig_b58);
-        assert_eq!(j_acc["receipt"]["verified"], true);
+        assert_eq!(j_acc["unverified"]["verifiedByNode"], true);
 
         // 7. /v1/zk/status & /state/v1/zk/status
         for p in ["/v1/zk/status", "/state/v1/zk/status"] {
@@ -6224,12 +7002,12 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             assert_eq!(resp.status(), StatusCode::OK);
         }
 
-        // 2. CF-Connecting-IP takes precedence over X-Forwarded-For and enforces burst 2.
+        // 2. CF-Connecting-IP is trusted ONLY when forwarded from an official Cloudflare peer IP!
         for _ in 0..2 {
             let resp = client
                 .get(format!("{base}/state/health"))
                 .header("cf-connecting-ip", "203.0.113.10")
-                .header("x-forwarded-for", "198.51.100.77")
+                .header("x-forwarded-for", "203.0.113.10, 104.16.10.20")
                 .send()
                 .await
                 .unwrap();
@@ -6239,7 +7017,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let limited = client
             .get(format!("{base}/state/health"))
             .header("cf-connecting-ip", "203.0.113.10")
-            .header("x-forwarded-for", "198.51.100.99")
+            .header("x-blood-real-peer", "172.64.5.9")
             .send()
             .await
             .unwrap();
@@ -6248,28 +7026,48 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let body: Value = limited.json().await.unwrap();
         assert_eq!(body["error"]["code"], -32005);
 
-        // 3. A different external IP via X-Forwarded-For has its own independent bucket.
+        // 3. A different direct external IP via Caddy X-Forwarded-For uses rightmost real remote IP.
         let other = client
             .get(format!("{base}/state/health"))
-            .header("x-forwarded-for", "198.51.100.42, 10.0.0.1")
+            .header("x-forwarded-for", "10.0.0.1, 198.51.100.42")
             .send()
             .await
             .unwrap();
         assert_eq!(other.status(), StatusCode::OK);
 
-        // 4. Explicit loopback header extraction check for IPv4 & IPv6.
+        // 4. Loopback header NEVER sets exempt_loopback=true; direct loopback without headers DOES.
         let mut h_v6 = HeaderMap::new();
         h_v6.insert("x-forwarded-for", HeaderValue::from_static("::1"));
-        assert_eq!(
-            extract_rate_limit_ip(&h_v6, None),
-            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        let v6_id = resolve_rate_limit_identity(
+            &h_v6,
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
+            false,
         );
-        let lim = IpTokenBucketLimiter::new(1.0, 1.0);
-        let now = Instant::now();
-        for _ in 0..5 {
-            assert!(lim.check_ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), now));
-            assert!(lim.check_ip(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), now));
-        }
+        assert_eq!(v6_id.client_ip, IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert!(!v6_id.exempt_loopback);
+
+        // Direct arbitrary public peer ignores ALL forwarding headers completely!
+        let mut spoof_hdrs = HeaderMap::new();
+        spoof_hdrs.insert("cf-connecting-ip", HeaderValue::from_static("127.0.0.1"));
+        spoof_hdrs.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1, 104.16.0.1"));
+        spoof_hdrs.insert("x-blood-real-peer", HeaderValue::from_static("104.16.0.1"));
+        let attacker_peer = SocketAddr::from(([198, 51, 100, 9], 54321));
+        let attacker_id = resolve_rate_limit_identity(&spoof_hdrs, Some(attacker_peer), false);
+        assert_eq!(attacker_id.client_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
+        assert!(!attacker_id.exempt_loopback);
+
+        // Official Cloudflare IPv4 & IPv6 CIDR verification.
+        assert!(is_cloudflare_ip("173.245.48.1".parse().unwrap()));
+        assert!(is_cloudflare_ip("104.16.0.1".parse().unwrap()));
+        assert!(is_cloudflare_ip("172.64.0.1".parse().unwrap()));
+        assert!(is_cloudflare_ip("131.0.72.1".parse().unwrap()));
+        assert!(is_cloudflare_ip("2606:4700::1".parse().unwrap()));
+        assert!(is_cloudflare_ip("2a06:98c0::1".parse().unwrap()));
+        assert!(is_cloudflare_ip("::ffff:104.16.0.5".parse().unwrap()));
+        assert!(!is_cloudflare_ip("198.51.100.9".parse().unwrap()));
+        assert!(!is_cloudflare_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_cloudflare_ip("::1".parse().unwrap()));
+        assert!(!is_cloudflare_ip("8.8.8.8".parse().unwrap()));
 
         srv.abort();
     }
@@ -6428,8 +7226,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         db.put_accounts_batch(&[(payer, tip_payer), (SYSTEM_PROGRAM_ID, pre_sys.clone())])
             .unwrap();
 
-        // Without undo-ring entries -> stateMode falls back to "tip_replay".
-        let tip_prep = prepare_trace_from_db(
+        // Without undo-ring entries -> historical trace MUST refuse tip replay with 422 PRESTATE_UNAVAILABLE!
+        let missing_pre_err = prepare_trace_from_db(
             db.as_ref(),
             raw_tx.clone(),
             910_005,
@@ -6440,7 +7238,27 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             None,
             Vec::new(),
             Some(false),
-            Some(Value::String("{\"Custom\":42}".to_string())),
+            None,
+        )
+        .err()
+        .expect("missing pre-state must return PRESTATE_UNAVAILABLE error");
+        assert_eq!(missing_pre_err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(missing_pre_err.code, Some("PRESTATE_UNAVAILABLE"));
+        assert_eq!(missing_pre_err.state_mode, Some("unavailable"));
+
+        // Explicit `stateMode: "tip_replay"` (POST /v1/trace/replay opt-in) still works when requested explicitly.
+        let tip_prep = prepare_trace_from_db(
+            db.as_ref(),
+            raw_tx.clone(),
+            910_005,
+            1_760_910_005,
+            Some(encode_signature(&sig)),
+            true,
+            Some("tip_replay"),
+            None,
+            Vec::new(),
+            Some(false),
+            None,
         )
         .unwrap();
         assert_eq!(tip_prep.state_mode, "tip_replay");
@@ -6475,6 +7293,599 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             .find(|a| a["pubkey"] == payer_b58)
             .unwrap();
         assert_eq!(payer_entry["lamports"], 9_000_000u64);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tdd_2d_state_and_v1_routes_emit_exec_verified_and_honest_unknown_status() {
+        let (base, state, _dir) = spawn_test_server("").await;
+        let client = reqwest::Client::new();
+
+        let signer = [0x61u8; 32];
+        let mut sig_unver = [0u8; 64];
+        sig_unver[0] = 0xAA;
+        let mut sig_ok = [0u8; 64];
+        sig_ok[0] = 0xBB;
+        let mut sig_fail = [0u8; 64];
+        sig_fail[0] = 0xCC;
+
+        let sig_unver_b58 = encode_signature(&sig_unver);
+        let sig_ok_b58 = encode_signature(&sig_ok);
+        let sig_fail_b58 = encode_signature(&sig_fail);
+
+        state
+            .db
+            .put_block_and_txs(
+                &StoredBlock {
+                    slot: 420_001,
+                    blockhash: encode_pubkey(&[0x77; 32]),
+                    parent_slot: 420_000,
+                    block_time: 1_760_420_001,
+                    tx_count: 3,
+                    signatures: vec![
+                        sig_unver_b58.clone(),
+                        sig_ok_b58.clone(),
+                        sig_fail_b58.clone(),
+                    ],
+                },
+                &[
+                    StoredTx {
+                        signature: sig_unver,
+                        slot: 420_001,
+                        tx_index: 0,
+                        block_time: 1_760_420_001,
+                        fee: 5_000,
+                        err: None,
+                        exec_verified: false,
+                        signers: vec![signer],
+                        writable: vec![signer],
+                        programs: vec![SYSTEM_PROGRAM_ID],
+                        raw: vec![1, 2, 3],
+                    },
+                    StoredTx {
+                        signature: sig_ok,
+                        slot: 420_001,
+                        tx_index: 1,
+                        block_time: 1_760_420_001,
+                        fee: 5_000,
+                        err: None,
+                        exec_verified: true,
+                        signers: vec![signer],
+                        writable: vec![signer],
+                        programs: vec![SYSTEM_PROGRAM_ID],
+                        raw: vec![4, 5, 6],
+                    },
+                    StoredTx {
+                        signature: sig_fail,
+                        slot: 420_001,
+                        tx_index: 2,
+                        block_time: 1_760_420_001,
+                        fee: 5_000,
+                        err: Some(r#"{"Custom":7}"#.to_string()),
+                        exec_verified: true,
+                        signers: vec![signer],
+                        writable: vec![signer],
+                        programs: vec![SYSTEM_PROGRAM_ID],
+                        raw: vec![7, 8, 9],
+                    },
+                ],
+            )
+            .unwrap();
+
+        // 1. /state/tx/:sig MUST include execVerified + status and NEVER emit err: null for unverified tx!
+        let r_unver: Value = client
+            .get(format!("{base}/state/tx/{sig_unver_b58}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_unver["execVerified"], false);
+        assert_eq!(r_unver["status"], "unknown");
+        assert!(
+            r_unver.as_object().unwrap().get("err").is_none(),
+            "unverified /state/tx MUST NOT emit err: null pretending success, got: {r_unver}"
+        );
+
+        let r_ok: Value = client
+            .get(format!("{base}/state/tx/{sig_ok_b58}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_ok["execVerified"], true);
+        assert_eq!(r_ok["status"], "ok");
+        assert!(r_ok["err"].is_null());
+
+        let r_fail: Value = client
+            .get(format!("{base}/state/tx/{sig_fail_b58}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_fail["execVerified"], true);
+        assert_eq!(r_fail["status"], "failed");
+        assert_eq!(r_fail["err"]["Custom"], 7);
+
+        // 2. /state/block/:slot MUST include per-tx execVerified & status!
+        let r_blk: Value = client
+            .get(format!("{base}/state/block/420001"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let blk_txs = r_blk["transactions"].as_array().expect("block transactions array");
+        assert_eq!(blk_txs.len(), 3);
+        assert_eq!(blk_txs[0]["execVerified"], false);
+        assert_eq!(blk_txs[0]["status"], "unknown");
+        assert!(blk_txs[0].as_object().unwrap().get("err").is_none());
+        assert_eq!(blk_txs[1]["execVerified"], true);
+        assert_eq!(blk_txs[1]["status"], "ok");
+        assert_eq!(blk_txs[2]["execVerified"], true);
+        assert_eq!(blk_txs[2]["status"], "failed");
+
+        // 3. /state/signatures/:address MUST include execVerified & status without err: null for unverified!
+        let r_sigs: Value = client
+            .get(format!("{base}/state/signatures/{}", encode_pubkey(&signer)))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let unver_row = r_sigs["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["signature"] == sig_unver_b58)
+            .expect("unverified sig row");
+        assert_eq!(unver_row["execVerified"], false);
+        assert_eq!(unver_row["status"], "unknown");
+        assert!(unver_row.as_object().unwrap().get("err").is_none());
+
+        // 3b. /state/address/:address and POST /state/statuses MUST also include execVerified & status!
+        let r_addr: Value = client
+            .get(format!("{base}/state/address/{}", encode_pubkey(&signer)))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let addr_unver = r_addr["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["signature"] == sig_unver_b58)
+            .expect("address unverified row");
+        assert_eq!(addr_unver["execVerified"], false);
+        assert_eq!(addr_unver["status"], "unknown");
+        assert!(addr_unver.as_object().unwrap().get("err").is_none());
+
+        let r_statuses: Value = client
+            .post(format!("{base}/state/statuses"))
+            .body(format!("{sig_unver_b58},{sig_ok_b58},{sig_fail_b58}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_statuses["statuses"][0]["execVerified"], false);
+        assert_eq!(r_statuses["statuses"][0]["status"], "unknown");
+        assert!(r_statuses["statuses"][0].as_object().unwrap().get("err").is_none());
+        assert_eq!(r_statuses["statuses"][1]["execVerified"], true);
+        assert_eq!(r_statuses["statuses"][1]["status"], "ok");
+        assert!(r_statuses["statuses"][1]["err"].is_null());
+        assert_eq!(r_statuses["statuses"][2]["execVerified"], true);
+        assert_eq!(r_statuses["statuses"][2]["status"], "failed");
+
+        // 4. /v1/tx/:sig and /v1/block/:slot MUST include explicit execVerified & status!
+        let v1_tx_unver: Value = client
+            .get(format!("{base}/v1/tx/{sig_unver_b58}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v1_tx_unver["execVerified"], false);
+        assert_eq!(v1_tx_unver["status"], "unknown");
+
+        let v1_blk: Value = client
+            .get(format!("{base}/v1/block/420001"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let v1_blk_txs = v1_blk["transactions"].as_array().unwrap();
+        assert_eq!(v1_blk_txs[0]["execVerified"], false);
+        assert_eq!(v1_blk_txs[0]["status"], "unknown");
+        assert_eq!(v1_blk_txs[1]["execVerified"], true);
+        assert_eq!(v1_blk_txs[1]["status"], "ok");
+        assert_eq!(v1_blk_txs[2]["execVerified"], true);
+        assert_eq!(v1_blk_txs[2]["status"], "failed");
+
+        // 5. /v1/overview MUST enrich object tx rows with explicit execVerified & honest status
+        //    (never pretending ok: true or err: null for unverified rows)!
+        let ov_unver = sig_unver_b58.clone();
+        let ov_ok = sig_ok_b58.clone();
+        let ov_fail = sig_fail_b58.clone();
+        let mock_ov_router = Router::new().route(
+            "/market/explorer/overview",
+            get(move || {
+                let u = ov_unver.clone();
+                let o = ov_ok.clone();
+                let f = ov_fail.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "slot": 420_001u64,
+                        "blocks": [],
+                        "txs": [
+                            { "signature": u, "ok": true, "err": Value::Null },
+                            { "signature": o },
+                            { "signature": f }
+                        ]
+                    }))
+                }
+            }),
+        );
+        let mock_ov_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_ov_addr = mock_ov_listener.local_addr().unwrap();
+        let mock_ov_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_ov_listener, mock_ov_router).await;
+        });
+
+        let ov_rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&state.db),
+            Arc::clone(&state.jito),
+            Arc::clone(&state.schedule),
+            format!("http://{mock_ov_addr}"),
+            String::new(),
+        ));
+        let ov_state = Arc::new(AppState {
+            db: Arc::clone(&state.db),
+            hub: Arc::clone(&state.hub),
+            zk: Arc::clone(&state.zk),
+            jito: Arc::clone(&state.jito),
+            schedule: Arc::clone(&state.schedule),
+            rpc: ov_rpc,
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::clone(&state.trace),
+        });
+        let ov_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ov_addr = ov_listener.local_addr().unwrap();
+        let ov_srv = tokio::spawn(async move {
+            let _ = axum::serve(ov_listener, build_router(ov_state)).await;
+        });
+
+        let v1_ov: Value = client
+            .get(format!("http://{ov_addr}/v1/overview"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ov_txs = v1_ov["txs"].as_array().unwrap();
+        assert_eq!(ov_txs[0]["execVerified"], false);
+        assert_eq!(ov_txs[0]["status"], "unknown");
+        assert!(ov_txs[0].as_object().unwrap().get("ok").is_none());
+        assert!(ov_txs[0].as_object().unwrap().get("err").is_none());
+        assert_eq!(ov_txs[1]["execVerified"], true);
+        assert_eq!(ov_txs[1]["status"], "ok");
+        assert_eq!(ov_txs[2]["execVerified"], true);
+        assert_eq!(ov_txs[2]["status"], "failed");
+
+        ov_srv.abort();
+        mock_ov_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tdd_5_trace_refuses_tip_replay_with_422_and_queues_concurrent_requests() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let zk = Arc::new(ZkWatcher::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            String::new(),
+            String::new(),
+        ));
+
+        let payer = [0x44u8; 32];
+        let sig = [0x88u8; 64];
+        let sig_b58 = encode_signature(&sig);
+        let mut raw_tx = Vec::new();
+        raw_tx.push(1);
+        raw_tx.extend_from_slice(&sig);
+        raw_tx.extend_from_slice(&[1, 0, 1]);
+        raw_tx.push(2);
+        raw_tx.extend_from_slice(&payer);
+        raw_tx.extend_from_slice(&SYSTEM_PROGRAM_ID);
+        raw_tx.extend_from_slice(&[0xABu8; 32]);
+        raw_tx.push(0);
+
+        // Tip state is at slot 920_010 while tx executed at slot 920_005 (outside pre-state undo ring!).
+        db.put_accounts_batch(&[
+            (
+                payer,
+                StoredAccount {
+                    slot: 920_010,
+                    lamports: 100,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                SYSTEM_PROGRAM_ID,
+                StoredAccount {
+                    slot: 920_000,
+                    lamports: 1,
+                    owner: [0u8; 32],
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+        ])
+        .unwrap();
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 920_005,
+                blockhash: encode_pubkey(&[0xABu8; 32]),
+                parent_slot: 920_004,
+                block_time: 1_760_920_005,
+                tx_count: 1,
+                signatures: vec![sig_b58.clone()],
+            },
+            &[StoredTx {
+                signature: sig,
+                slot: 920_005,
+                tx_index: 0,
+                block_time: 1_760_920_005,
+                fee: 5_000,
+                err: None,
+                exec_verified: true,
+                signers: vec![payer],
+                writable: vec![payer],
+                programs: vec![SYSTEM_PROGRAM_ID],
+                raw: raw_tx,
+            }],
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let mock_svm_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("queued-mock-svm");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\nsleep 0.06\nprintf '{\"ok\":true,\"err\":null,\"units_consumed\":500}\\n'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        #[cfg(not(unix))]
+        let mock_svm_path = dir.path().join("missing-svm");
+
+        let state = Arc::new(AppState {
+            db: Arc::clone(&db),
+            hub,
+            zk,
+            jito,
+            schedule,
+            rpc,
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::with_config(
+                mock_svm_path,
+                2,
+                Duration::from_secs(2),
+            )),
+        });
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/v1/trace/{sig_b58}");
+
+        // 1. Without pre-state in the 256-slot undo ring -> MUST return 422 PRESTATE_UNAVAILABLE!
+        let r_unavail = client.get(&url).send().await.unwrap();
+        assert_eq!(
+            r_unavail.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "missing pre-state MUST return HTTP 422 instead of inaccurate tip-state replay"
+        );
+        let j_unavail: Value = r_unavail.json().await.unwrap();
+        assert_eq!(j_unavail["ok"], false);
+        assert_eq!(j_unavail["code"], "PRESTATE_UNAVAILABLE");
+        assert_eq!(j_unavail["stateMode"], "unavailable");
+
+        // 2. Now seed pre-state undo ring and fire 4 simultaneous requests against max_concurrency=2:
+        //    bounded async wait queue MUST let all 4 succeed (zero premature 429)!
+        #[cfg(unix)]
+        {
+            db.record_account_prestate(
+                920_005,
+                payer,
+                Some(StoredAccount {
+                    slot: 920_004,
+                    lamports: 9_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                }),
+            );
+            let (r1, r2, r3, r4) = tokio::join!(
+                client.get(&url).send(),
+                client.get(&url).send(),
+                client.get(&url).send(),
+                client.get(&url).send()
+            );
+            for (idx, r) in [r1, r2, r3, r4].into_iter().enumerate() {
+                let resp = r.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "queued trace request #{idx} must wait in bounded queue and succeed, not 429"
+                );
+            }
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tdd_8_spoofed_cf_connecting_ip_loopback_cannot_bypass_rate_limit() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let zk = Arc::new(ZkWatcher::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            "http://127.0.0.1:1".to_string(),
+            String::new(),
+        ));
+        let state = Arc::new(AppState {
+            db,
+            hub,
+            zk,
+            jito,
+            schedule,
+            rpc,
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
+        });
+
+        let limiter = Arc::new(IpTokenBucketLimiter::new(1.0, 2.0));
+        let router = build_router_with_rate_limiter(state, limiter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Spoofed `CF-Connecting-IP: 127.0.0.1` MUST NOT exempt client from rate limiting!
+        for _ in 0..2 {
+            let resp = client
+                .get(format!("{base}/state/health"))
+                .header("cf-connecting-ip", "127.0.0.1")
+                .header("x-forwarded-for", "198.51.100.55")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let blocked = client
+            .get(format!("{base}/state/health"))
+            .header("cf-connecting-ip", "127.0.0.1")
+            .header("x-forwarded-for", "198.51.100.55")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "spoofed CF-Connecting-IP: 127.0.0.1 MUST NOT bypass rate limit!"
+        );
+
+        // 2. Direct attacker rotating fake CF-Connecting-IP behind non-Cloudflare XFF MUST STILL hit 429!
+        for fake_ip in ["203.0.113.1", "203.0.113.2"] {
+            let resp = client
+                .get(format!("{base}/state/health"))
+                .header("cf-connecting-ip", fake_ip)
+                .header("x-forwarded-for", "198.51.100.88")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let rotated_blocked = client
+            .get(format!("{base}/state/health"))
+            .header("cf-connecting-ip", "203.0.113.3")
+            .header("x-forwarded-for", "198.51.100.88")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            rotated_blocked.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "rotating CF-Connecting-IP from non-Cloudflare peer MUST be ignored and hit 429"
+        );
+
+        // 3. Even a bare spoofed `CF-Connecting-IP: 127.0.0.1` with NO XFF MUST NOT bypass rate limit!
+        for _ in 0..2 {
+            let resp = client
+                .get(format!("{base}/state/health"))
+                .header("cf-connecting-ip", "127.0.0.1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let bare_cf_blocked = client
+            .get(format!("{base}/state/health"))
+            .header("cf-connecting-ip", "127.0.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bare_cf_blocked.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "bare spoofed CF-Connecting-IP: 127.0.0.1 MUST NOT trigger loopback exemption"
+        );
+
+        // 4. Verify TRACE_MAX_CONCURRENCY default is raised to 8 and default rate limit RPS is 500.
+        assert_eq!(TRACE_MAX_CONCURRENCY, 8);
+        assert_eq!(DEFAULT_RPC_RATE_LIMIT_RPS, 500.0);
 
         srv.abort();
     }
