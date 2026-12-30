@@ -2515,6 +2515,10 @@ impl RpcEngine {
             .and_then(|v| v.get("hash"))
             .and_then(Value::as_str)
             .and_then(decode_pubkey);
+        let answered_blockhash = ["/result/value/blockhash", "/result/blockhash"]
+            .iter()
+            .find_map(|path| val.pointer(path))
+            .cloned();
 
         let db = Arc::clone(&self.db);
         let zk = self.zk_watcher();
@@ -2531,7 +2535,7 @@ impl RpcEngine {
                     let tx = db.get_tx(&sig).ok().flatten()?;
                     prove_block(&db, tx.slot, "tx", bls, Some(&tx)).ok()?
                 }
-                "getBlock" | "getBlockTime" => {
+                "getBlock" => {
                     let slot = param_arr_get(&params_owned, 0).and_then(Value::as_u64)?;
                     prove_block(&db, slot, "block", bls, None).ok()?
                 }
@@ -2540,7 +2544,7 @@ impl RpcEngine {
                     let view = zk.get_compressed_account_proof(&hash)?;
                     return Some((serde_json::to_value(view).ok()?, PROOF_TIER_ZK));
                 }
-                "getLatestBlockhash" | "getSlot" | "getBlockHeight" => {
+                "getLatestBlockhash" | "getSlot" => {
                     let kind = if method_owned == "getLatestBlockhash" {
                         "blockhash"
                     } else {
@@ -2548,9 +2552,12 @@ impl RpcEngine {
                     };
                     prove_block(&db, result_slot_hint?, kind, bls, None).ok()?
                 }
-                // A block proves nothing about a list or a price, so there is nothing to put beside them.
+                // A block proves nothing about a list or a price, and neither its height nor its time is in its proof.
                 _ => return None,
             };
+            if answered_blockhash.is_some_and(|answered| proof["lastBlockhash"] != answered) {
+                return None;
+            }
             Some((proof, PROOF_TIER_L1))
         })
         .await
@@ -12114,7 +12121,8 @@ mod tests {
         let parent = parent_block(&leader_seed, 999);
         db.put_block_proof(&parent).unwrap();
         let sig_bytes = decode_signature(&build_minimal_signed_tx(0x7A).1).unwrap();
-        put_real_block(&db, &leader_seed, 1000, &parent, &sig_bytes);
+        let record = put_real_block(&db, &leader_seed, 1000, &parent, &sig_bytes);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
 
         let alice = [0x11u8; 32];
         let (raw_tx, sig_b58) = build_minimal_signed_tx(0x7A);
@@ -12135,9 +12143,9 @@ mod tests {
         db.put_block_and_txs(
             &StoredBlock {
                 slot: 1000,
-                blockhash: encode_pubkey(&sha256(b"bh-1000")),
+                blockhash: encode_pubkey(&record.last_blockhash),
                 parent_slot: 999,
-                block_time: 1_760_001_000,
+                block_time: now,
                 tx_count: 1,
                 signatures: vec![sig_b58.clone()],
             },
@@ -12145,7 +12153,7 @@ mod tests {
                 signature: sig_bytes,
                 slot: 1000,
                 tx_index: 0,
-                block_time: 1_760_001_000,
+                block_time: now,
                 fee: 5_000,
                 err: None,
                 exec_verified: true,
@@ -12157,6 +12165,7 @@ mod tests {
         )
         .unwrap();
         complete_snapshot(&db, 1000);
+        db.note_bank_anchor(1000, 900, 5_000).unwrap();
 
         // 1. Opt-in `X-Blood-Proof: 1` on getBalance -> honest Tier-2 FRAUD_PROVABLE_ATTESTATION!
         let mut proof_headers = HeaderMap::new();
@@ -12261,6 +12270,8 @@ mod tests {
             ("getHealth", json!([])),
             ("getSignaturesForAddress", json!([alice_b58])),
             ("getTokenAccountsByOwner", json!([alice_b58, { "programId": SPL_TOKEN_PROGRAM_STR }])),
+            ("getBlockHeight", json!([])),
+            ("getBlockTime", json!([1000u64])),
         ] {
             let (_, headers, answer) = read_response_json(ask(method, params).await).await;
             assert!(headers.get("x-blood-proof-tier").is_none(), "{method}");
@@ -12273,6 +12284,18 @@ mod tests {
         let (_, headers, slot) = read_response_json(ask("getSlot", json!([])).await).await;
         assert_eq!(headers.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
         assert_eq!((&slot["result"], &slot["bloodProof"]["slot"]), (&json!(1000), &json!(1000)));
+        let (_, headers, newest) = read_response_json(ask("getLatestBlockhash", json!([])).await).await;
+        assert_eq!(headers.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
+        assert_eq!(newest["result"]["value"]["blockhash"], newest["result"]["bloodProof"]["lastBlockhash"]);
+        // The proof of another block of the same slot is no proof of this one.
+        let mut other = record.clone();
+        other.last_blockhash = [9; 32];
+        db.put_block_proof(&other).unwrap();
+        for (method, params) in [("getBlock", json!([1000u64])), ("getLatestBlockhash", json!([]))] {
+            let (_, headers, answer) = read_response_json(ask(method, params).await).await;
+            assert!(headers.get("x-blood-proof-tier").is_none() && answer["error"].is_null(), "{method}: {answer}");
+        }
+        db.put_block_proof(&record).unwrap();
         // The newest block has no proof yet, and that of the one before says nothing about it.
         crate::rpc::exact::tests::block(&db, 1001, 1000, &[]);
         let (_, headers, slot) = read_response_json(ask("getSlot", json!([])).await).await;
