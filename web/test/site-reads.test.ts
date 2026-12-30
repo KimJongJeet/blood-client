@@ -236,6 +236,29 @@ test("pools of others that could not be looked for are looked for again right aw
   }
 });
 
+test("our own servers are told that this site is asking, and nobody else is", async () => {
+  const told: [string, string | null][] = [];
+  const page = (name: string, answer: unknown): Page => (_, headers) => { told.push([name, headers!.get("x-send-key")]); return answer; };
+  const { load } = site({
+    ...{ "/live": page("/live", {}), "/market/state": page("/market/state", {}), "/state/health": page("/state/health", {}), "/state/accounts": page("/state/accounts", {}) },
+    ...{ "rpc getSlot": page("the RPC", X), "rpc getEpochInfo": page("the RPC, away", new Response("", { status: 502 })) },
+    "https://rpc.bloodclient.app/": page("the CDN", { jsonrpc: "2.0", id: 1, result: { epoch: 1 } }),
+  });
+  process.env.SEND_KEY = "a key of this verification";
+  try {
+    const { readNode, readMarket, readState, postState } = await load<typeof import("../src/lib/node.ts")>("lib/node.ts");
+    const { rpc } = await load<typeof import("../src/lib/rpc.ts")>("lib/rpc.ts");
+    await Promise.all([readNode("/live", 1), readMarket("/market/state", 1), readState("/state/health"), postState("/state/accounts", "[]"), rpc("getSlot")]);
+    assert.deepEqual(told.map(([name]) => name).sort(), ["/live", "/market/state", "/state/accounts", "/state/health", "the RPC"]);
+    assert.ok(told.every(([, key]) => key === "a key of this verification"));
+    told.length = 0;
+    assert.deepEqual(await rpc("getEpochInfo"), { epoch: 1 });
+    assert.deepEqual(told.at(-1), ["the CDN", null]);
+  } finally {
+    delete process.env.SEND_KEY;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Who holds a coin
 // ---------------------------------------------------------------------------

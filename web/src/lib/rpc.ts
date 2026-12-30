@@ -6,11 +6,11 @@ import { twice } from "./patience";
 // https://rpc.bloodclient.app. Strictly zero outside RPC providers, never falling back to Helius or third-party endpoints.
 
 const DEFAULT_BLOOD_RPC_URL = "https://rpc.bloodclient.app";
-const DOORS = rpcDoors(
-  process.env.STATE_URL?.trim() || process.env.NODE_URL,
-  process.env.BLOOD_RPC_URL ?? process.env.NEXT_PUBLIC_RPC_URL,
-  DEFAULT_BLOOD_RPC_URL,
-);
+const HOME = (process.env.STATE_URL?.trim() || process.env.NODE_URL?.trim() || "").replace(/\/+$/, "");
+const DOORS = rpcDoors(HOME, process.env.BLOOD_RPC_URL ?? process.env.NEXT_PUBLIC_RPC_URL, DEFAULT_BLOOD_RPC_URL);
+const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
+/** Our own server lets this site ask as often as it has to. Nobody else is told the key. */
+const headersFor = (door: string) => ({ "content-type": "application/json", ...(SEND_KEY && HOME && door === `${HOME}/state/rpc` ? { "x-send-key": SEND_KEY } : {}) });
 
 const RPC_TIMEOUT_MS = 8_000;
 /** Without an answer after this long, a question goes out once more. */
@@ -64,9 +64,10 @@ async function callBloodEndpoint<T>(
   try {
     const answer = await fetch(endpoint, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: headersFor(endpoint),
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       cache: "no-store",
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
 

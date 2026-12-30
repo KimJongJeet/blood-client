@@ -292,6 +292,9 @@ export function normalizeSchedulePayload(
 const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
 const STATE_URL = (process.env.STATE_URL ?? "").trim().replace(/\/+$/, "") || NODE_URL;
 const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
+/** Tells our own servers that this site is asking. Without it all of its visitors together count as one caller. It goes to the
+ *  two addresses above and to nobody else, so whoever sends it must not follow a redirect. */
+const OURS: Record<string, string> = SEND_KEY ? { "x-send-key": SEND_KEY } : {};
 
 /** The last good answer of each page, served while the node restarts. */
 const last = new Map<string, string>();
@@ -306,7 +309,7 @@ const STATE_CACHE_MOST = 1_000;
 /** Reads a page. If it does not come within a moment, it is asked for once more, and undefined means that nobody answers. */
 const page = (url: string, timeoutMs: number) =>
   twice(async (ms) => {
-    const response = await fetch(url, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(ms) });
+    const response = await fetch(url, { headers: OURS, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(ms) });
     return response.status >= 500 ? undefined : { ok: response.ok, status: response.status, text: response.ok ? await response.text() : "" };
   }, timeoutMs, Math.max(500, timeoutMs / 5));
 
@@ -335,6 +338,7 @@ export function readNode(
 export async function readNodeDirect(path: string, timeoutMs = 2_500): Promise<string | null> {
   try {
     const response = await fetch(NODE_URL + path, {
+      headers: OURS,
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
@@ -378,10 +382,7 @@ export async function postMarket(
   timeoutMs = 3_000,
 ): Promise<string | null> {
   try {
-    const headers: Record<string, string> = {
-      "content-type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/octet-stream",
-    };
-    if (SEND_KEY) headers["x-send-key"] = SEND_KEY;
+    const headers = { "content-type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/octet-stream", ...OURS };
     const payload: BodyInit = typeof body === "string" ? body : new Uint8Array(body);
     const response = await fetch(NODE_URL + path, {
       method: "POST",
@@ -439,8 +440,7 @@ export async function postState(
           ? "application/json; charset=utf-8"
           : "text/plain; charset=utf-8"
         : "application/octet-stream";
-    const headers: Record<string, string> = { "content-type": contentType };
-    if (SEND_KEY) headers["x-send-key"] = SEND_KEY;
+    const headers = { "content-type": contentType, ...OURS };
     const payload: BodyInit = typeof body === "string" ? body : new Uint8Array(body);
     const response = await fetch(STATE_URL + path, {
       method: "POST",
