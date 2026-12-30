@@ -2,10 +2,13 @@
 //! stored rows, as the next layer (`exact.rs` says what that means).
 //!
 //! * We follow the newest base that a peer has, because its layers are the smallest.
-//! * A peer that has made a new full snapshot offers layers on that one only. But it still has the last layer
-//!   on the old base, which ends exactly where the new base begins: the link. Its name follows from the names
-//!   of the two full snapshots. It goes first, and it stays on our disk, because we need it once more if the
-//!   state goes back to an older slot, as it does when a full snapshot was loaded.
+//! * A peer that has made a new full snapshot offers layers on that one only. But it has one more layer that
+//!   ends exactly where the new base begins: the link. Its name follows from the names of the two full
+//!   snapshots. It starts from the peer's last full snapshot or from an older one, so we ask for it with
+//!   every base that we have followed. It goes first, and it stays on our disk, because we need it once more
+//!   if the state goes back to an older slot, as it does when a full snapshot was loaded.
+//! * Layers with other bases leave accounts in doubt. So we rather wait for the next one on a base of ours,
+//!   or for the link, as long as our exact slot is still recent enough to answer from.
 //! * These are other people's validators. So there is one download at a time, the peers with the same file take
 //!   turns, and on average it is not more than 8 MB/s. Only while something is wrong it goes faster: at the
 //!   start, and if a block is missing.
@@ -41,6 +44,10 @@ use tracing::{info, warn};
 const BYTES_PER_SECOND: f64 = 8e6;
 /// If the peers are so many slots ahead, their layer is taken at once. It is less than two minutes.
 const FAR_BEHIND: u64 = 500;
+/// A layer that would leave accounts in doubt is taken if it is so many slots ahead. That is three and a half
+/// minutes. The smallest layers come every 300 slots, a new full snapshot takes a minute, and readers get no
+/// lists any more if the exact slot is 1,500 slots old.
+const PATIENCE: u64 = 1_000;
 /// Between two downloads, even if something is wrong.
 const SHORTEST_PAUSE: Duration = Duration::from_secs(20);
 /// Links that stay on the disk, about 330 MB each. One comes every 90 minutes.
@@ -167,12 +174,14 @@ impl Offer {
 }
 
 /// The best of the offers that follow the exact slot: what follows by itself goes before what could leave
-/// accounts in doubt, a link before the layers that do not lead to a newer base, then the newest base, whose
-/// layers are the smallest, then the newest slot. `rested` says which of the peers with the same file had more
-/// time since we were there.
+/// accounts in doubt, then what starts before the accounts that are in doubt already (`doubt` is the oldest
+/// slot at which one of them was right), because it settles them. Then a link goes before the layers that do
+/// not lead to a newer base, then the newest base, whose layers are the smallest, then the newest slot.
+/// `rested` says which of the peers with the same file had more time since we were there.
 fn choose<T: Ord>(
     offers: &[Offer],
     exact_slot: u64,
+    doubt: Option<u64>,
     fit: impl Fn(&Name) -> Fit,
     rested: impl Fn(&Offer) -> T,
 ) -> Option<&Offer> {
@@ -188,7 +197,8 @@ fn choose<T: Ord>(
         .max_by_key(|(fit, offer)| {
             let name = &offer.name;
             let is_here = matches!(offer.place, Place::Disk(_));
-            (*fit, leads_on(name), name.base, name.slot, is_here, rested(offer))
+            let settles = doubt.is_some_and(|slot| name.base <= slot);
+            (*fit, settles, leads_on(name), name.base, name.slot, is_here, rested(offer))
         })
         .map(|(_, offer)| offer)
 }
@@ -249,19 +259,9 @@ pub async fn run(db: Arc<StateDb>, hub: Arc<SubscriptionHub>, cfg: HealConfig) {
         "heal loop started"
     );
     loop {
-        if Instant::now() >= healer.next || healer.is_urgent() {
-            match healer.round().await {
-                // The first layer on the new base is there already.
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(err) => {
-                    let why = format!("{err:#}");
-                    warn!(error = %why, exact_slot = healer.db.exact_slot(), "no new snapshot layer");
-                    healer.db.update_heal_status(|status| status.last_error = Some(why));
-                }
-            }
+        if !healer.look().await {
+            sleep(healer.times.look).await;
         }
-        sleep(healer.times.look).await;
     }
 }
 
@@ -295,6 +295,27 @@ impl Healer {
         })
     }
 
+    /// Looks whether there is something to do, and does it. `true` if the next look should follow at once.
+    async fn look(&mut self) -> bool {
+        // A block that was read while a new layer became visible does not know the address tables of that.
+        if let Err(err) = self.db.name_open_accounts(None) {
+            warn!(error = %format!("{err:#}"), "the accounts of some blocks stay unknown");
+        }
+        if Instant::now() < self.next && !self.is_urgent() {
+            return false;
+        }
+        match self.round().await {
+            // The first layer on the new base is there already.
+            Ok(leads_on) => leads_on,
+            Err(err) => {
+                let why = format!("{err:#}");
+                warn!(error = %why, exact_slot = self.db.exact_slot(), "no new snapshot layer");
+                self.db.update_heal_status(|status| status.last_error = Some(why));
+                false
+            }
+        }
+    }
+
     /// Something is wrong that a layer would mend, so it is worth asking the peers more often.
     fn is_urgent(&self) -> bool {
         let exact = self.db.exact_slot();
@@ -314,14 +335,17 @@ impl Healer {
     /// Takes one layer if there is a new one. `true` if the next one should follow at once.
     async fn round(&mut self) -> Result<bool> {
         let began = Instant::now();
-        let (exact, base) = (self.db.exact_slot(), self.db.layer_base());
+        let (exact, starts) = (self.db.exact_slot(), self.db.link_starts());
         let mut offers = self.on_disk();
-        offers.extend(self.offers_of_peers(exact, base).await);
+        offers.extend(self.offers_of_peers(exact, &starts).await);
         let mut chosen = self.best(&offers, exact);
         if chosen.is_none() && self.strangers_asked.is_none_or(|at| at.elapsed() >= STRANGERS_EVERY) {
             self.strangers_asked = Some(Instant::now());
-            offers.extend(self.offers_of_strangers(exact, base).await);
+            offers.extend(self.offers_of_strangers(exact, &starts).await);
             chosen = self.best(&offers, exact);
+        }
+        if chosen.as_ref().is_some_and(|offer| self.can_wait(offer, &offers, exact)) {
+            return Ok(false);
         }
         let mut starts_over = false;
         if chosen.is_some() {
@@ -330,7 +354,8 @@ impl Healer {
             let since = *self.nothing_since.get_or_insert_with(Instant::now);
             starts_over = since.elapsed() >= self.times.give_up;
             if starts_over {
-                chosen = choose(&offers, exact, |_| Fit::Clean, |o| Reverse(self.note(o).used)).cloned();
+                chosen =
+                    choose(&offers, exact, None, |_| Fit::Clean, |o| Reverse(self.note(o).used)).cloned();
             } else {
                 self.db.update_heal_status(|status| {
                     status.last_error = Some(format!("no layer follows the exact slot {exact}"));
@@ -378,8 +403,24 @@ impl Healer {
     }
 
     fn best(&self, offers: &[Offer], exact: u64) -> Option<Offer> {
-        let fit = |name: &Name| self.db.layer_fit(name.base, name.slot);
-        choose(offers, exact, fit, |offer| Reverse(self.note(offer).used)).cloned()
+        let doubt = self.db.oldest_doubt();
+        choose(offers, exact, doubt, |name| self.fit(name), |offer| Reverse(self.note(offer).used)).cloned()
+    }
+
+    fn fit(&self, name: &Name) -> Fit {
+        self.db.layer_fit(name.base, name.slot)
+    }
+
+    /// Whether to leave the best offer for now, because something may come that leaves nothing in doubt: the
+    /// next layer on a base of ours, or the link to the new full snapshot of a peer.
+    fn can_wait(&self, offer: &Offer, offers: &[Offer], exact: u64) -> bool {
+        let is_early = offer.name.slot <= exact + PATIENCE;
+        match self.fit(&offer.name) {
+            Fit::Clean | Fit::StartsOver => false,
+            Fit::Above | Fit::Below => is_early,
+            // No link leads to a base that we have passed. So it depends on whether a peer follows us still.
+            Fit::Beside => is_early && offers.iter().any(|other| self.db.has_followed(other.name.base)),
+        }
     }
 
     /// The peer, or the file, is left alone for a while, longer with every further failure.
@@ -409,7 +450,7 @@ impl Healer {
             .collect()
     }
 
-    async fn offers_of_peers(&self, exact: u64, base: u64) -> Vec<Offer> {
+    async fn offers_of_peers(&self, exact: u64, starts: &[u64]) -> Vec<Offer> {
         let peers: Vec<String> = self
             .cfg
             .peers
@@ -420,18 +461,18 @@ impl Healer {
                 note.and_then(|n| n.leave_until).is_none_or(|until| Instant::now() >= until)
             })
             .collect();
-        self.ask(peers, exact, base).await
+        self.ask(peers, exact, starts).await
     }
 
     /// Peers that only the gossip knows. Their file counts if two of them have it, or one of our own peers.
-    async fn offers_of_strangers(&self, exact: u64, base: u64) -> Vec<Offer> {
+    async fn offers_of_strangers(&self, exact: u64, starts: &[u64]) -> Vec<Offer> {
         let Ok(known) = fetch_blood_node_peers(&self.client, &self.cfg.node_url).await else {
             return Vec::new();
         };
         let mut peers: Vec<_> = known.into_iter().map(|peer| (peer.rtt_ms, peer.base_url)).collect();
         peers.sort_by(|a, b| a.0.total_cmp(&b.0));
         peers.truncate(STRANGERS);
-        let found = self.ask(peers.into_iter().map(|(_, url)| url).collect(), exact, base).await;
+        let found = self.ask(peers.into_iter().map(|(_, url)| url).collect(), exact, starts).await;
         let mut hosts: HashMap<&Name, HashSet<&str>> = HashMap::new();
         for offer in &found {
             let host = offer.label().split(':').next().unwrap_or_default();
@@ -440,11 +481,11 @@ impl Healer {
         found.iter().filter(|offer| hosts[&offer.name].len() > 1).cloned().collect()
     }
 
-    async fn ask(&self, peers: Vec<String>, exact: u64, base: u64) -> Vec<Offer> {
+    async fn ask(&self, peers: Vec<String>, exact: u64, starts: &[u64]) -> Vec<Offer> {
         let answers = stream::iter(peers).map(|peer| {
             let probe = self.probe.clone();
             async move {
-                timeout(ANSWER_TIMEOUT, offers_of(&probe, &peer, exact, base)).await.unwrap_or_default()
+                timeout(ANSWER_TIMEOUT, offers_of(&probe, &peer, exact, starts)).await.unwrap_or_default()
             }
         });
         answers.buffer_unordered(16).concat().await
@@ -572,7 +613,7 @@ impl Healer {
 
 /// The newest layer of a peer. If its base is above the exact slot, also the link from there or from the base
 /// that we follow, if the peer has it.
-async fn offers_of(probe: &Client, peer: &str, exact: u64, base: u64) -> Vec<Offer> {
+async fn offers_of(probe: &Client, peer: &str, exact: u64, starts: &[u64]) -> Vec<Offer> {
     let label = peer_label_from_url(peer);
     let ask = |url: String| async move {
         match head_following_redirects(probe, &url).await {
@@ -590,9 +631,6 @@ async fn offers_of(probe: &Client, peer: &str, exact: u64, base: u64) -> Vec<Off
     };
     let new_base = name.base;
     let mut found = vec![offer(name, url)];
-    let mut starts = vec![exact, base];
-    starts.dedup();
-    starts.retain(|start| *start > 0);
     if new_base <= exact || starts.is_empty() {
         return found;
     }
@@ -602,7 +640,7 @@ async fn offers_of(probe: &Client, peer: &str, exact: u64, base: u64) -> Vec<Off
     let Some((slot, hash)) = full_name(&file).filter(|(slot, _)| *slot > exact) else {
         return found;
     };
-    for start in starts {
+    for &start in starts {
         let link = Name { base: start, slot, hash: hash.clone() };
         let folder = &url[..url.rfind('/').map_or(0, |at| at + 1)];
         if let Some((url, _)) = ask(format!("{folder}{link}")).await {
@@ -676,7 +714,9 @@ fn unpack(source: impl Read, name: &Name) -> Result<Unpacked> {
 mod tests {
     use super::*;
     use crate::exact::tests::{account, file};
-    use crate::types::StoredAccount;
+    use crate::exact::Touches;
+    use crate::solana::AddressTableLookup;
+    use crate::types::{StoredAccount, StoredBlock};
     use axum::body::Body;
     use axum::extract::State;
     use axum::http::{header, StatusCode, Uri};
@@ -729,11 +769,11 @@ mod tests {
         // We are at 150 and follow the base 100.
         let fit = |name: &Name| match name.base {
             100 | 150 => Fit::Clean,
-            101..150 => Fit::Below,
+            101..150 => Fit::Beside,
             _ => Fit::StartsOver,
         };
         let pick = |offers: &[Offer]| {
-            choose(offers, 150, fit, |_| 0).map(|o| (o.name.base, o.name.slot, o.label().to_string()))
+            choose(offers, 150, None, fit, |_| 0).map(|o| (o.name.base, o.name.slot, o.label().to_string()))
         };
         let own = |base, slot, peer: &str| Some((base, slot, peer.to_string()));
         assert_eq!(pick(&[]), None);
@@ -751,13 +791,15 @@ mod tests {
 
         // At the very beginning everything will do, and the newest base is the fastest.
         let first = [at(100, 160, "a"), at(160, 180, "b"), at(50, 190, "c")];
-        assert_eq!(choose(&first, 0, |_| Fit::Clean, |_| 0), Some(&first[1]));
+        assert_eq!(choose(&first, 0, None, |_| Fit::Clean, |_| 0), Some(&first[1]));
+        // A layer that starts before the accounts in doubt settles them.
+        assert_eq!(choose(&first, 0, Some(110), |_| Fit::Clean, |_| 0), Some(&first[0]));
         // Peers with the same file take turns, and a file on the disk costs nobody anything.
         let same = [at(100, 170, "a"), at(100, 170, "b"), at(100, 170, "c")];
-        assert_eq!(choose(&same, 150, fit, |o| o.label() == "b"), Some(&same[1]));
+        assert_eq!(choose(&same, 150, None, fit, |o| o.label() == "b"), Some(&same[1]));
         let disk = Offer { place: Place::Disk("x".into()), ..same[0].clone() };
         let with_disk = [same[0].clone(), disk.clone(), same[1].clone()];
-        assert_eq!(choose(&with_disk, 150, fit, |o| o.label() == "b"), Some(&disk));
+        assert_eq!(choose(&with_disk, 150, None, fit, |o| o.label() == "b"), Some(&disk));
     }
 
     fn archive(slot: u64, accounts: &[(Key, StoredAccount)]) -> Vec<u8> {
@@ -896,6 +938,34 @@ mod tests {
             self.db.bulk_put_snapshot_batch(accounts).unwrap();
             self.db.set_full_slot(slot).unwrap();
         }
+
+        /// The accounts of a block with one transaction that names some by themselves and some by a table.
+        fn touches(&self, slot: u64, keys: &[Key], in_tables: &[(Key, u8)]) -> Touches {
+            let lookups = in_tables.iter().map(|(table, index)| AddressTableLookup {
+                account_key: *table,
+                writable_indexes: vec![*index],
+                readonly_indexes: Vec::new(),
+            });
+            let writable = [&[[0xEE; 32]], keys].concat();
+            let tx = crate::exact_tests::tx(&writable, lookups.collect(), Vec::new());
+            self.db.touches_of(slot, slot - 1, &[7; 32], [Some(&tx)].into_iter())
+        }
+
+        fn put(&self, touches: &Touches) {
+            let block = StoredBlock {
+                slot: touches.slot,
+                blockhash: format!("x{}", touches.slot),
+                parent_slot: touches.parent,
+                block_time: 1,
+                tx_count: 1,
+                signatures: Vec::new(),
+            };
+            self.db.put_block_with_touches(&block, &[], &[], Some(touches)).unwrap();
+        }
+
+        fn record(&self, slot: u64, keys: &[Key]) {
+            self.put(&self.touches(slot, keys, &[]));
+        }
     }
 
     const A: Key = [1; 32];
@@ -942,6 +1012,107 @@ mod tests {
         assert!(!bench.round().await.unwrap());
         assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![Some(2), Some(3), Some(0)]));
         assert_eq!(peer.asked(), [name(2_000, 2_100).to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_link_may_start_from_any_base_that_we_have_followed() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(100, &[has(A, 1), has(B, 1), has(C, 1)]);
+        peer.keep(100, 110, &[has(A, 2)]);
+        peer.offer(110, 112, &[has(C, 2)]);
+        while bench.round().await.unwrap() {}
+        assert_eq!(bench.exact(&[A, B, C]), (112, vec![Some(2), Some(1), Some(2)]));
+
+        // The peer has a link to its next full snapshot, but it starts from the first one. The layer does not
+        // list C, which was closed. What the blocks have touched is known up to the new base.
+        for slot in 113..=122 {
+            bench.record(slot, if slot == 114 { &[B, C] } else { &[] });
+        }
+        peer.keep(100, 120, &[has(A, 2), has(B, 3)]);
+        peer.offer(120, 122, &[has(A, 4)]);
+        peer.asked();
+        while bench.round().await.unwrap() {}
+        assert_eq!(peer.asked(), [name(100, 120).to_string(), name(120, 122).to_string()]);
+        assert_eq!(bench.exact(&[A, B, C]), (122, vec![Some(4), Some(3), Some(0)]));
+        assert_eq!(bench.db.oldest_doubt(), None);
+    }
+
+    #[tokio::test]
+    async fn a_layer_that_leaves_accounts_in_doubt_is_taken_only_after_a_while() {
+        let (ours, other) = (Peer::start().await, Peer::start().await);
+        let mut bench = bench(&[&ours, &other]);
+        bench.load_full(100, &[has(A, 1), has(B, 1)]);
+        ours.offer(100, 110, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        for slot in 111..=1_120 {
+            bench.record(slot, if slot == 111 { &[B] } else { &[] });
+        }
+
+        // The base of the other peer lies below our full snapshot. B could have been opened after it, and
+        // closed in the block 111.
+        other.offer(50, 120, &[has(A, 2)]);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!((bench.db.exact_slot(), other.asked().len()), (110, 0));
+        // Our peer has no layer for a while: better a few accounts in doubt than an old slot.
+        other.offer(50, 1_111, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.db.exact_slot(), 1_111);
+        assert_eq!(bench.db.oldest_doubt(), Some(110));
+
+        // As soon as our peer is back we follow it again, and not the base of the layer before.
+        other.offer(50, 1_120, &[has(A, 2)]);
+        ours.offer(100, 1_118, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A, B]), (1_118, vec![Some(2), Some(1)]));
+        assert_eq!(bench.db.oldest_doubt(), None);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.db.exact_slot(), 1_118);
+    }
+
+    #[tokio::test]
+    async fn a_new_full_snapshot_of_a_peer_waits_for_its_link() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(100, &[has(A, 1), has(B, 1)]);
+        for slot in 101..=1_200 {
+            bench.record(slot, if slot == 111 { &[B] } else { &[] });
+        }
+        peer.offer(120, 130, &[has(A, 2)]);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A, B]), (100, vec![Some(1), Some(1)]));
+        // There it is.
+        peer.keep(100, 120, &[has(B, 7)]);
+        while bench.round().await.unwrap() {}
+        assert_eq!(bench.exact(&[A, B]), (130, vec![Some(2), Some(7)]));
+
+        // The next one has none.
+        peer.offer(140, 1_130, &[has(A, 3)]);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.db.exact_slot(), 130);
+        peer.offer(140, 1_131, &[has(A, 3)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A, B]), (1_131, vec![Some(3), Some(7)]));
+    }
+
+    #[tokio::test]
+    async fn a_block_that_was_read_with_the_tables_of_the_layer_before_is_named_in_the_next_look() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(100, &[has(A, 1)]);
+        let table: Key = [9; 32];
+        let block = bench.touches(111, &[], &[(table, 0)]);
+        assert_eq!(block.open.len(), 1);
+        peer.offer(100, 110, &[(table, crate::exact_tests::table(&[A]))]);
+        bench.round().await.unwrap();
+        // It was read before the layer became visible, and is recorded only now.
+        bench.put(&block);
+        assert_eq!(bench.db.contiguous_slot(), 110);
+
+        bench.healer.next = Instant::now() + Duration::from_secs(60);
+        assert!(!bench.healer.look().await);
+        assert_eq!(bench.db.contiguous_slot(), 111);
+        assert!(bench.db.touched_since_exact(&A));
     }
 
     #[tokio::test]

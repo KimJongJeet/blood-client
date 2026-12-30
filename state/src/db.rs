@@ -105,6 +105,8 @@ const META_EXACT_LOST: &[u8] = b"exact_lost";
 const LAYER_KEYS: u8 = 0xff;
 /// Rows of a layer per write batch. Other writers wait for one batch at most.
 const LAYER_WRITE_BATCH: usize = 4_096;
+/// A peer is asked for the links from so many slots at most.
+const MOST_LINK_STARTS: usize = 8;
 /// So many recorded slots are looked at after a start without an exact slot.
 const TOUCH_RELOAD_SLOTS: u64 = 5_000;
 const BLOCK_SHRED_LEAVES_PREFIX: u8 = b'S';
@@ -1594,9 +1596,12 @@ pub enum Fit {
     StartsOver,
     /// Its base is above X. Only the recorded blocks tell what was written in between, and not the values.
     Above,
-    /// Its base is another one below X. A few accounts could be in doubt after it.
+    /// Its base is below the full snapshot. An account that only the full one has could have been opened
+    /// after this base, and then the layer does not say that it was closed. Thousands would be in doubt.
     Below,
-    /// Its base is X, or the base of the layer before.
+    /// Its base is between the full snapshot and X, but not one of ours. Fewer would be in doubt.
+    Beside,
+    /// Its base is X, or one that we have followed, the full snapshot itself included.
     Clean,
 }
 
@@ -5194,16 +5199,43 @@ impl StateDb {
         let view = self.exact.view.load();
         let last_is_known = self.exact.last.lock().slot == view.slot;
         let told = self.exact.touch.connects(slot);
-        let is_last_base = last_is_known && view.steps.last().is_some_and(|step| step.base == base);
-        if view.slot == 0 || base == view.slot || is_last_base {
+        if view.slot == 0 || base == view.slot {
             Fit::Clean
         } else if !view.follows(base, told) || !(told || last_is_known) {
             Fit::StartsOver
-        } else if base < view.slot {
+        } else if view.has_followed(base) {
+            Fit::Clean
+        } else if base > view.slot {
+            Fit::Above
+        } else if view.is_below_full(base) {
             Fit::Below
         } else {
-            Fit::Above
+            Fit::Beside
         }
+    }
+
+    /// Whether layers with this base are among those that we follow, see [`Fit::Clean`].
+    pub fn has_followed(&self, base: u64) -> bool {
+        self.exact.view.load().has_followed(base)
+    }
+
+    /// The slots at which a link to a new full snapshot can begin: X and the bases that we have followed, the
+    /// newest first. The full snapshot is always among them, as the last one.
+    pub fn link_starts(&self) -> Vec<u64> {
+        let view = self.exact.view.load();
+        let followed = view.steps.iter().map(|step| step.base).filter(|base| view.has_followed(*base));
+        let mut starts: Vec<u64> = followed.chain([view.slot]).filter(|slot| *slot > 0).collect();
+        starts.sort_unstable_by(|a, b| b.cmp(a));
+        starts.dedup();
+        while starts.len() > MOST_LINK_STARTS {
+            starts.remove(MOST_LINK_STARTS - 1);
+        }
+        starts
+    }
+
+    /// The oldest slot at which an account in doubt was right for the last time.
+    pub fn oldest_doubt(&self) -> Option<u64> {
+        self.exact.view.load().lost.values().min().copied()
     }
 
     /// Whether every account is known at the exact slot, up to a few in doubt.
@@ -5425,7 +5457,7 @@ impl StateDb {
     }
 
     /// Tries once more to name the accounts of recorded blocks that stood behind unknown address tables.
-    fn name_open_accounts(&self, newer: Option<&Layer>) -> Result<()> {
+    pub fn name_open_accounts(&self, newer: Option<&Layer>) -> Result<()> {
         let view = self.exact.view.load_full();
         let cf = self.cf(CF_DIRTY_SLOTS)?;
         for mut touches in self.exact.touch.take_open() {
@@ -5590,6 +5622,8 @@ impl StateDb {
             unfinished.layers.iter().map(|step| step.base).collect()
         };
         self.show_view(view);
+        // Blocks that were read before that moment and recorded since.
+        self.name_open_accounts(Some(&layer))?;
         report.visible = started.elapsed();
 
         let seen = Instant::now();

@@ -433,20 +433,36 @@ impl View {
         told || base == self.slot || (base < self.slot && last.is_some_and(|step| step.base <= base))
     }
 
+    /// A silent layer tells what has become of the rows of the full snapshot if its base is not below this
+    /// slot. As long as the full snapshot is not in, it will be the one of a base that we have followed.
+    fn full_since(&self) -> u64 {
+        if self.covers_all() {
+            self.full
+        } else {
+            self.steps.iter().map(|step| step.base).max().unwrap_or(0)
+        }
+    }
+
+    /// Whether the full snapshot is newer than this base.
+    pub fn is_below_full(&self, base: u64) -> bool {
+        base < self.full_since()
+    }
+
+    /// Whether we have followed layers with this base, and it is not below the full snapshot. The full
+    /// snapshot itself is such a base.
+    pub fn has_followed(&self, base: u64) -> bool {
+        !self.is_below_full(base) && self.steps.iter().any(|step| step.base == base)
+    }
+
     /// What has become of an account with this stored value, which was right at some slot >= `base`, if a
     /// later layer with this base does not list it. `in_last`: the newest layer has listed it.
     pub fn fate(&self, base: u64, row: Option<&StoredAccount>, in_last: bool) -> Fate {
         let there = row.filter(|row| row.lamports > 0);
         let Some(from_layer) = row.filter(|row| row.slot >= self.first) else {
-            // No layer has listed it, so it has been unchanged since the full snapshot. If that is not in
-            // yet, it will be the one of a base that we have followed.
-            let since = if self.covers_all() {
-                self.full
-            } else {
-                self.steps.iter().map(|step| step.base).max().unwrap_or(0)
-            };
+            // No layer has listed it, so it has been unchanged since the full snapshot.
             let gone = there.is_none() && self.covers_all();
-            return if gone || base >= since { Fate::Unchanged } else { Fate::Unclear };
+            let is_told = gone || !self.is_below_full(base);
+            return if is_told { Fate::Unchanged } else { Fate::Unclear };
         };
         if there.is_none() {
             return Fate::Unchanged;

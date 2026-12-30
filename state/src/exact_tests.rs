@@ -603,7 +603,7 @@ fn validators_and_vote_accounts_count_as_touched_all_the_time() {
     assert_eq!(touched(&db), [(true, 200), (true, 200), (false, 201)]);
 }
 
-fn tx(writable: &[Key], lookups: Vec<AddressTableLookup>, instructions: Vec<CompiledInstruction>) -> ParsedTx {
+pub fn tx(writable: &[Key], lookups: Vec<AddressTableLookup>, instructions: Vec<CompiledInstruction>) -> ParsedTx {
     let mut all_keys = writable.to_vec();
     all_keys.push(ALT_PROGRAM_ID);
     ParsedTx {
@@ -629,7 +629,7 @@ fn tx(writable: &[Key], lookups: Vec<AddressTableLookup>, instructions: Vec<Comp
     }
 }
 
-fn table(addresses: &[Key]) -> StoredAccount {
+pub fn table(addresses: &[Key]) -> StoredAccount {
     let mut data = vec![0u8; 56];
     data[0] = 1;
     data.extend(addresses.iter().flatten());
