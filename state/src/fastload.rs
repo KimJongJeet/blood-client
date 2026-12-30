@@ -25,6 +25,7 @@ use crate::appendvec::{
     extract_snapshot_slot_from_filename, parse_appendvec_path_slot, scan_appendvec, whole_records_len,
     AppendVecHeader,
 };
+use crate::lattice::Lattice;
 use crate::manifest::{parse_manifest_bank_header, parse_manifest_tar_path};
 use rocksdb::{IngestExternalFileOptions, SstFileWriter};
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,10 @@ pub struct FastloadReport {
     /// What the bank says they are, if its manifest could be read.
     #[serde(default)]
     pub capitalization: Option<u64>,
+    /// Hash of the sum of all accounts, if the bank has the same sum in its manifest. It is the one in the name of
+    /// the archive.
+    #[serde(default)]
+    pub hash: Option<String>,
     /// Finished files by column family.
     pub files: BTreeMap<String, Vec<LoadedFile>>,
     pub seconds: f64,
@@ -186,7 +191,7 @@ impl Source<ArchiveFile> {
     }
 }
 
-/// Entry of the subcommand.
+/// Entry of the subcommand. `--check <folder>` reads a finished load once more, see [`check_finished`].
 pub fn run_cli(args: &[String]) -> Result<()> {
     let mut named: HashMap<&str, &str> = HashMap::new();
     for pair in args.chunks(2) {
@@ -196,6 +201,12 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         named.insert(name.as_str(), value.as_str());
     }
     let mut path = |name: &str| named.remove(name).map(PathBuf::from);
+    if let Some(dir) = path("--check") {
+        let tmp = path("--tmp").unwrap_or_else(|| dir.join("tmp"));
+        let threads = named.remove("--threads").map_or(Ok(FastloadConfig::new(dir.clone()).threads), str::parse)?;
+        println!("{}", check_finished(&dir, &tmp, threads)?);
+        return Ok(());
+    }
     let file = path("--file").ok_or_else(|| anyhow!("--file <snapshot.tar.zst> is missing"))?;
     let out = path("--out").ok_or_else(|| anyhow!("--out <folder> is missing"))?;
     let mut cfg = FastloadConfig::new(out);
@@ -1210,6 +1221,8 @@ struct Load {
     deleted: AtomicU64,
     token_accounts: AtomicU64,
     lamports: AtomicU64,
+    /// The sum of the accounts that have been sorted.
+    sum: Mutex<Lattice>,
     index_rows_in: AtomicU64,
     index_rows_out: AtomicU64,
     partitions_now: AtomicU64,
@@ -1241,6 +1254,7 @@ impl Load {
             deleted: AtomicU64::new(0),
             token_accounts: AtomicU64::new(0),
             lamports: AtomicU64::new(0),
+            sum: Mutex::default(),
             index_rows_in: AtomicU64::new(0),
             index_rows_out: AtomicU64::new(0),
             partitions_now: AtomicU64::new(0),
@@ -1316,7 +1330,7 @@ impl Load {
         ];
         let mut files = self.sort_accounts(&accounts, archive.snapshot_slot, &index)?;
         drop(accounts);
-        let capitalization = self.check_capitalization(&archive)?;
+        let (capitalization, hash) = self.compare_with_bank(&archive)?.unzip();
 
         self.stage("sorting the indexes");
         for (cf, more) in self.sort_indexes(&index)? {
@@ -1338,6 +1352,7 @@ impl Load {
             token_accounts: self.token_accounts.load(Ordering::Relaxed),
             lamports: self.lamports.load(Ordering::Relaxed),
             capitalization,
+            hash,
             files,
             seconds: self.started.elapsed().as_secs_f64(),
             peak_memory: memory_now_and_peak().1,
@@ -1346,9 +1361,9 @@ impl Load {
         })
     }
 
-    /// All accounts together hold exactly the lamports that the bank counts in its manifest. If one is missing, or
-    /// stands there in an old version, the sums differ.
-    fn check_capitalization(&self, archive: &ArchiveFacts) -> Result<Option<u64>> {
+    /// All accounts together hold exactly the lamports that the bank counts in its manifest, and add up to the sum
+    /// that it has there. If one is missing or too many, or stands there in an old version, that is not so.
+    fn compare_with_bank(&self, archive: &ArchiveFacts) -> Result<Option<(u64, String)>> {
         if !archive.whole {
             return Ok(None);
         }
@@ -1364,7 +1379,8 @@ impl Load {
         if accounts != bank {
             bail!("the accounts hold {accounts} lamports together, but the bank counts {bank}");
         }
-        Ok(Some(bank))
+        let hash = the_same_sum(&self.sum.lock().unwrap(), &manifest)?;
+        Ok(Some((bank, hash)))
     }
 
     /// Runs `work` on every worker thread and returns what they have made, or the first error.
@@ -1659,6 +1675,7 @@ impl Load {
         let mut owners = Sink::new(self, CF_OWNER_BY_TOKEN, &self.options[CF_OWNER_BY_TOKEN], part);
         let (mut kept, mut deleted, mut tokens, mut rows) = (0u64, 0u64, 0u64, 0u64);
         let mut lamports = 0u64;
+        let mut sum = Lattice::default();
         for &(_, at) in order {
             let at = at as usize;
             let (head, value) = raw[at..].split_at_mut(RECORD_HEAD);
@@ -1668,6 +1685,7 @@ impl Load {
             row[0..8].copy_from_slice(&snapshot_slot.to_le_bytes());
             let row = &*row;
             accounts.put(k, row)?;
+            add_row(&mut sum, k, row)?;
             kept += 1;
             match u64::from_le_bytes(row[8..16].try_into().unwrap()) {
                 0 => deleted += 1,
@@ -1693,6 +1711,7 @@ impl Load {
         self.deleted.fetch_add(deleted, Ordering::Relaxed);
         self.token_accounts.fetch_add(tokens, Ordering::Relaxed);
         self.lamports.fetch_add(lamports, Ordering::Relaxed);
+        self.sum.lock().unwrap().add(&sum);
         self.index_rows_in.fetch_add(rows, Ordering::Relaxed);
         Ok([
             (CF_ACCOUNTS, accounts.finish()?),
@@ -1784,6 +1803,94 @@ impl Load {
         }
         sink.finish()
     }
+}
+
+// ============================================================================
+// The sum of all accounts
+// ============================================================================
+
+/// Adds a row of `accounts` as it is stored.
+fn add_row(sum: &mut Lattice, key: &[u8; 32], row: &[u8]) -> Result<()> {
+    let head = row.first_chunk::<STORED_ACCOUNT_HEADER_BYTES>().ok_or_else(|| anyhow!("a row is too short"))?;
+    let lamports = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    let owner = head[16..48].try_into().unwrap();
+    sum.add_account(key, lamports, owner, head[48] != 0, &row[STORED_ACCOUNT_HEADER_BYTES..]);
+    Ok(())
+}
+
+/// The hash of `sum`, if the bank has the same one in its manifest.
+fn the_same_sum(sum: &Lattice, manifest: &[u8]) -> Result<String> {
+    let hash = sum.name();
+    if Lattice::in_manifest(manifest, &hash).is_none() {
+        bail!("the accounts add up to {hash}, which is not the sum that the bank has in its manifest");
+    }
+    Ok(hash)
+}
+
+/// Reads the accounts of a finished load once more, from the files that the store takes over, and returns the hash of
+/// their sum. It is an error if the bank has another one, or if the number of rows is not the one in the report.
+fn check_finished(dir: &Path, tmp: &Path, threads: usize) -> Result<String> {
+    /// The first bits of the key tell to which part an account belongs.
+    const PARTS: u32 = 4096;
+    let report = read_report(dir)?;
+    let options = CfOptions {
+        block_cache: Cache::new_lru_cache(256 << 20),
+        is_prod: true,
+        tuning: DbSiliconTuning::default(),
+    };
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true);
+    db_opts.set_use_direct_reads(cfg!(target_os = "linux"));
+    let links = tmp.join("links");
+    fs::create_dir_all(&links)?;
+    let db = DB::open_cf_with_opts(
+        &db_opts,
+        tmp.join("db"),
+        [("default", Options::default()), (CF_ACCOUNTS, options.of(CF_ACCOUNTS))],
+    )?;
+    let accounts = || db.cf_handle(CF_ACCOUNTS).ok_or_else(|| anyhow!("missing column family: {CF_ACCOUNTS}"));
+    ingest_files(&db, &accounts()?, dir, &links, report.files.get(CF_ACCOUNTS).map_or(&[], Vec::as_slice))?;
+
+    let next = AtomicU64::new(0);
+    let read = || -> Result<(Lattice, u64)> {
+        lower_priority();
+        let cf = accounts()?;
+        let (mut sum, mut rows) = (Lattice::default(), 0);
+        loop {
+            let part = next.fetch_add(1, Ordering::Relaxed) as u32;
+            if part >= PARTS {
+                return Ok((sum, rows));
+            }
+            let begin = |part: u32| (part * (u32::MAX / PARTS + 1)).to_be_bytes();
+            let mut ropts = ReadOptions::default();
+            ropts.fill_cache(false);
+            ropts.set_total_order_seek(true);
+            ropts.set_readahead_size(READ_BYTES);
+            if part + 1 < PARTS {
+                ropts.set_iterate_upper_bound(begin(part + 1));
+            }
+            for row in db.iterator_cf_opt(&cf, ropts, IteratorMode::From(&begin(part), Direction::Forward)) {
+                let (key, row) = row?;
+                add_row(&mut sum, key.as_ref().try_into()?, &row)?;
+                rows += 1;
+            }
+        }
+    };
+    let (mut sum, mut rows) = (Lattice::default(), 0);
+    std::thread::scope(|scope| -> Result<()> {
+        let readers: Vec<_> = (0..threads.max(1)).map(|_| scope.spawn(read)).collect();
+        for reader in readers {
+            let (some, more) = reader.join().map_err(|_| anyhow!("a reader has panicked"))??;
+            sum.add(&some);
+            rows += more;
+        }
+        Ok(())
+    })?;
+    if rows != report.accounts {
+        bail!("the files hold {rows} accounts, not {}", report.accounts);
+    }
+    the_same_sum(&sum, &fs::read(dir.join(MANIFEST_FILE))?)
 }
 
 // ============================================================================
@@ -2047,6 +2154,36 @@ fn read_report(dir: &Path) -> Result<FastloadReport> {
     serde_json::from_slice(&json).with_context(|| format!("failed to read {}", path.display()))
 }
 
+/// Lets RocksDB take `files` of `dir` over into `cf`. It gets hard links, which it moves away from `links`.
+fn ingest_files(
+    db: &DB,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    dir: &Path,
+    links: &Path,
+    files: &[LoadedFile],
+) -> Result<()> {
+    let mut opts = IngestExternalFileOptions::default();
+    opts.set_move_files(true);
+    for files in files.chunks(FILES_PER_INGEST) {
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            let from = dir.join(&file.name);
+            let size = fs::metadata(&from)
+                .with_context(|| format!("missing file {}", from.display()))?
+                .len();
+            if size != file.bytes {
+                bail!("{} has {size} bytes, not {}", from.display(), file.bytes);
+            }
+            let link = links.join(&file.name);
+            fs::hard_link(&from, &link)?;
+            paths.push(link);
+        }
+        db.ingest_external_file_cf_opts(cf, &opts, paths)
+            .context("RocksDB did not take the finished files")?;
+    }
+    Ok(())
+}
+
 impl StateDb {
     /// Puts a finished load in the place of all rows of accounts and deletes its folder.
     ///
@@ -2190,28 +2327,8 @@ impl StateDb {
         })?;
         fs::remove_file(&probe)?;
 
-        let mut opts = IngestExternalFileOptions::default();
-        opts.set_move_files(true);
         for (cf, files) in &report.files {
-            let cf = self.other_cf(cf)?;
-            for files in files.chunks(FILES_PER_INGEST) {
-                let mut paths = Vec::with_capacity(files.len());
-                for file in files {
-                    let from = dir.join(&file.name);
-                    let size = fs::metadata(&from)
-                        .with_context(|| format!("missing file {}", from.display()))?
-                        .len();
-                    if size != file.bytes {
-                        bail!("{} has {size} bytes, not {}", from.display(), file.bytes);
-                    }
-                    let link = links.join(&file.name);
-                    fs::hard_link(&from, &link)?;
-                    paths.push(link);
-                }
-                self.db
-                    .ingest_external_file_cf_opts(&cf, &opts, paths)
-                    .context("RocksDB did not take the finished files")?;
-            }
+            ingest_files(&self.db, &self.other_cf(cf)?, dir, &links, files)?;
         }
         fs::remove_dir(&links)?;
         Ok(())
@@ -2569,21 +2686,44 @@ mod tests {
     }
 
     #[test]
-    fn the_accounts_must_hold_what_the_bank_counts() {
+    fn the_accounts_must_be_those_of_the_bank() {
         let vecs = some_appendvecs(14);
         let dir = tempdir().unwrap();
         let expected = StateDb::open(&dir.path().join("expected"), 64).unwrap();
         put_with_the_other_loader(&expected, &vecs);
-        let sum: u64 = accounts_of(&expected).iter().map(|(_, acct)| acct.lamports).sum();
-        let archive = |sum| zstd_of(&tar_with(Some((SLOT, bank_manifest(SLOT, sum))), &vecs));
+        let accounts = accounts_of(&expected);
+        let lamports: u64 = accounts.iter().map(|(_, acct)| acct.lamports).sum();
+        let mut sum = Lattice::default();
+        accounts.iter().for_each(|(key, acct)| sum.add(&Lattice::of_row(key, acct)));
+        let load = |name: &str, lamports, sum: &Lattice| {
+            let manifest = [bank_manifest(SLOT, lamports), sum.to_bytes(), vec![0; 100]].concat();
+            let archive = zstd_of(&tar_with(Some((SLOT, manifest)), &vecs));
+            run(&small(dir.path().join(name)), source(&archive), &|_| {})
+        };
 
-        let report = run(&small(dir.path().join("right")), source(&archive(sum)), &|_| {}).unwrap();
-        assert_eq!((report.lamports, report.capitalization), (sum, Some(sum)));
+        let report = load("right", lamports, &sum).unwrap();
+        assert_eq!((report.lamports, report.capitalization), (lamports, Some(lamports)));
+        assert_eq!(report.hash, Some(sum.name()));
 
-        let wrong = dir.path().join("wrong");
-        let error = run(&small(wrong.clone()), source(&archive(sum + 1)), &|_| {}).unwrap_err();
+        let error = load("lamports", lamports + 1, &sum).unwrap_err();
         assert!(error.to_string().contains("lamports"), "{error:#}");
-        assert!(!wrong.join(REPORT_FILE).exists());
+        // The same lamports, but not the same accounts.
+        let (key, acct) = accounts.iter().find(|(_, acct)| acct.lamports > 0).unwrap();
+        sum.sub(&Lattice::of_row(key, acct));
+        sum.add(&Lattice::of(key, acct.lamports, &acct.owner, !acct.executable, &acct.data));
+        let error = load("sum", lamports, &sum).unwrap_err();
+        assert!(error.to_string().contains("not the sum"), "{error:#}");
+        for wrong in ["lamports", "sum"] {
+            assert!(!dir.path().join(wrong).join(REPORT_FILE).exists(), "{wrong}");
+        }
+
+        // The files themselves say the same, and one that is not right is found.
+        let (right, tmp) = (dir.path().join("right"), dir.path().join("tmp"));
+        assert_eq!(Some(check_finished(&right, &tmp, 3).unwrap()), report.hash);
+        fs::write(right.join(MANIFEST_FILE), sum.to_bytes()).unwrap();
+        fs::remove_dir_all(&tmp).unwrap();
+        let error = check_finished(&right, &tmp, 3).unwrap_err();
+        assert!(error.to_string().contains("not the sum"), "{error:#}");
     }
 
     #[test]
