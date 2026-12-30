@@ -46,8 +46,9 @@ export async function ourCoins(path: string): Promise<OurCoins | null> {
   return askCoins(path);
 }
 
-export async function ourTrades(mint: string, before?: string | null): Promise<OurTrades | null> {
-  const path = before && /^\d{1,12}$/.test(before) ? `trades/${mint}/${before}` : `trades/${mint}`;
+/** The newest hundred, those before one of them, or only the last few. */
+export async function ourTrades(mint: string, which?: string | null): Promise<OurTrades | null> {
+  const path = which && /^(\d{1,12}|last)$/.test(which) ? `trades/${mint}/${which}` : `trades/${mint}`;
   const raw = await askOurs(path);
   return raw ? readOurTrades(raw) : null;
 }

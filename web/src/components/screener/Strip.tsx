@@ -4,7 +4,7 @@ import { ArrowUpRight } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { Way } from "@/components/Way";
 import { PICTURES } from "@/lib/art";
-import type { Launches } from "@/lib/launches";
+import type { Launches } from "@/lib/launch";
 import { useSol } from "@/lib/market";
 import { Night } from "@/lib/night";
 import { usePixels } from "@/lib/use-pixels";
@@ -41,29 +41,24 @@ function formatFee(microLamports: number | null): string {
 /** The top of the page: its name, what goes on right now, and the way to any other coin. */
 export function Strip({ launches }: { launches: Launches | null }) {
   const sol = useSol();
-  const sseFeeStd = launches?.liveFeeStd ?? null;
-  const [polledFeeStd, setPolledFeeStd] = useState<number | null>(null);
-  const hasSseFee = useRef(sseFeeStd !== null);
-  hasSseFee.current = sseFeeStd !== null;
+  const [feeStd, setFeeStd] = useState<number | null>(null);
 
   useEffect(() => {
     let gone = false;
     let timer: ReturnType<typeof setTimeout>;
-    let first = true;
 
     const ask = async () => {
-      if (!gone && !document.hidden && (first || !hasSseFee.current)) {
+      if (!gone && !document.hidden) {
         try {
           const answer = await fetch("/api/fees", { signal: AbortSignal.timeout(5_000) });
           if (answer.ok) {
             const fee = readOracleStandard(await answer.json());
-            if (fee !== null && !gone) setPolledFeeStd(fee);
+            if (fee !== null && !gone) setFeeStd(fee);
           }
         } catch {
-          // Silent fallback; retries on the next 8s tick when SSE has no fee.
+          // The next round asks again.
         }
       }
-      first = false;
       if (!gone) timer = setTimeout(ask, FEE_POLL_MS);
     };
 
@@ -101,11 +96,7 @@ export function Strip({ launches }: { launches: Launches | null }) {
     [launches ? launches.coins.length.toLocaleString("en-US") : "-", "followed"],
     [sol === null ? "-" : `$${sol.toFixed(2)}`, "SOL"],
   ];
-  const pushLive = Boolean(launches?.pushLive);
-  const feeStd = sseFeeStd ?? polledFeeStd;
-  const feeTitle = pushLive
-    ? "Live Blood-first SVM priority fee (p50) · Native push active · Click to open Blood RPC & WebSocket workbench"
-    : "Live Blood-first SVM priority fee (p50) · Click to open Blood RPC & WebSocket workbench";
+  const feeTitle = "Live Blood-first SVM priority fee (p50) · Click to open Blood RPC & WebSocket workbench";
 
   return (
     <header className="relative z-[25]">

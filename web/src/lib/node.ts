@@ -301,8 +301,8 @@ const OURS: Record<string, string> = SEND_KEY ? { "x-send-key": SEND_KEY } : {};
 const last = new Map<string, string>();
 /** The last question for each page and how long its answer counts as new. An address with a question mark in it gets past the
  *  CDN, but no further than this. */
-const asked = new Map<string, { until: number; answer: Promise<string | null> }>();
-const marketAsked = new Map<string, { until: number; answer: Promise<string | null | undefined> }>();
+const asked = new Map<string, { at: number; answer: Promise<string | null> }>();
+const marketAsked = new Map<string, { at: number; until: number; answer: Promise<string | null | undefined> }>();
 const stateAsked = new Map<string, { until: number; answer: Promise<string | null> }>();
 const MARKET_CACHE_MOST = 1_000;
 const STATE_CACHE_MOST = 1_000;
@@ -328,10 +328,11 @@ export function readNode(
   path: "/live" | "/nodes" | "/coins" | "/schedule",
   seconds: number,
 ): Promise<string | null> {
+  const now = Date.now();
   const before = asked.get(path);
-  if (before && before.until > Date.now()) return before.answer;
+  if (before && now - before.at < seconds * 1000) return before.answer;
   const answer = look(path);
-  asked.set(path, { until: Date.now() + seconds * 1000, answer });
+  asked.set(path, { at: now, answer });
   return answer;
 }
 
@@ -361,12 +362,13 @@ export async function readCoin(mint: string): Promise<string | null | undefined>
 export function readMarket(path: string, seconds: number): Promise<string | null | undefined> {
   const now = Date.now();
   const before = marketAsked.get(path);
-  if (before && before.until > now) return before.answer;
+  // One page is asked for by several, and not all of them are content with an old answer.
+  if (before && before.until > now && now - before.at < seconds * 1000) return before.answer;
   if (marketAsked.size >= MARKET_CACHE_MOST) {
     for (const [key, value] of marketAsked) if (value.until <= now || marketAsked.size >= MARKET_CACHE_MOST) marketAsked.delete(key);
   }
   const answer = ask(path).then((said) => (said?.status === 404 ? null : said?.ok ? said.text : undefined));
-  marketAsked.set(path, { until: now + seconds * 1000, answer });
+  marketAsked.set(path, { at: now, until: now + seconds * 1000, answer });
   answer.then((value) => {
     if (value === undefined && marketAsked.get(path)?.answer === answer) {
       marketAsked.delete(path);

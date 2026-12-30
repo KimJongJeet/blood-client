@@ -93,8 +93,17 @@ async function read(mint: string, next?: string | null): Promise<Pages> {
   return { trades: ours.trades, next: ours.next };
 }
 
-const reader = polled<State>(2_500, NOTHING, async (mint, had) => {
-  let came = isAddress(mint) ? await read(mint) : { trades: [], next: null };
+/** The newest page. Whoever has one gets by with the last few trades, as long as none is missing between the two. */
+export async function newest(mint: string, had: Pages): Promise<Pages> {
+  if (!had.trades?.length) return read(mint);
+  const trades = (await ourTrades(mint, "last"))?.trades ?? [];
+  const last = { trades, next: trades.at(-1)?.id ?? null };
+  return trades.length && meet(had, last) ? last : read(mint);
+}
+
+/** Asked for every second. Everybody who looks at the coin gets the same answer, out of the CDN. */
+const reader = polled<State>(1_000, NOTHING, async (mint, had) => {
+  let came = isAddress(mint) ? await newest(mint, had) : { trades: [], next: null };
   for (let pages = 1; pages < PAGES && !meet(had, came) && came.next; pages++) came = extend(came, await read(mint, came.next));
   return (now) => {
     const joined = join(now, came);
@@ -133,7 +142,7 @@ async function older(mint: string) {
   });
 }
 
-/** The coin's trades, asked for every few seconds while somebody looks. A thousand are kept. */
+/** The coin's trades, for as long as somebody looks. A thousand are kept. */
 export function useTrades(mint: string): Trades {
   const { trades, next, busy } = reader.use(mint);
   const more = useCallback(() => void older(mint), [mint]);

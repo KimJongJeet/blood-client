@@ -11,11 +11,14 @@ export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 const NEWEST = 100;
 const BUSIEST = 60;
 const MOST_NAMED = 20;
+/** Whoever has them already and asks every second for the `?newest` gets no more than this. */
+const JUST_NOW = 12;
 /** An answer older than this is the last one of a node that has gone quiet. */
 const QUIET_MS = 15_000;
 
-export async function GET() {
-  const page = await readNode("/coins", 2);
+export async function GET(request: Request) {
+  const few = new URL(request.url).searchParams.has("newest");
+  const page = await readNode("/coins", 1);
   if (!page) return refuse("The node cannot be reached right now.", 503);
   const { at: told, coins } = JSON.parse(page) as { at: number; coins: Launch[] };
   // The coins of such an answer still stand, but none of them is new any more, and nothing is known about the last minutes.
@@ -31,8 +34,8 @@ export async function GET() {
     at,
     minute: clean.filter((coin) => coin[1] > at - 60_000).length,
     late: quiet ? 0 : (late[late.length >> 1] ?? 0),
-    newest: clean.slice(0, NEWEST),
-    busiest: [...new Set([...older.toSorted(byActivity).slice(0, BUSIEST), ...older.toSorted(byCount).slice(0, MOST_NAMED)])],
+    newest: clean.slice(0, few ? JUST_NOW : NEWEST),
+    busiest: few ? [] : [...new Set([...older.toSorted(byActivity).slice(0, BUSIEST), ...older.toSorted(byCount).slice(0, MOST_NAMED)])],
   };
-  return shared(body, 2);
+  return shared(body, few ? 1 : 2);
 }

@@ -51,7 +51,6 @@ import {
   type WorkspaceBounds,
 } from "@/lib/terminal-panes";
 import { type Token, toNumber } from "@/lib/token";
-import { MASK_KIND, ORIGIN, toMaskKindCode, toOriginCode } from "@/lib/trade-origin";
 import { useTraders } from "@/lib/traders";
 import { type Trade, type Trades as TradesPage, useTrades, useTradesOf } from "@/lib/trades";
 import { openWalletDialog, wallet } from "@/lib/wallet";
@@ -79,301 +78,6 @@ import { EVERY, type Kind, Kinds, Trades } from "./Trades";
 import { WalletInspectorProvider } from "./WalletHoverCard";
 
 const DESKTOP_MEDIA_QUERY = "(min-width: 1280px)";
-const PUSH_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const MAX_PUSHED_TRADES = 25;
-const MAX_PUSHED_ORIGINS = 64;
-const MAX_PUSH_SEEN_IDS = 256;
-
-type PushedOrigin = Pick<Trade, "origin" | "masked" | "maskKind">;
-
-interface MintPushState {
-  pushConnected: boolean;
-  pushEvents: number;
-  pushedTrades: Trade[];
-  pushedOrigins: ReadonlyMap<string, PushedOrigin>;
-}
-
-const EMPTY_ORIGINS: ReadonlyMap<string, PushedOrigin> = new Map();
-
-/**
- * Lightweight tab-visibility-aware Blood SVM SSE push stream (`/api/stream?channels=swaps,spoofs`)
- * for zero-lag coin terminal acceleration: dispatches `blood:mint-activity`, enriches spoof/origin
- * attribution immediately, and feeds live swaps into the terminal ahead of the 2.5s poll cycle.
- */
-function useMintPushStream(
-  mint: string,
-  livePrice: number | null,
-  solPrice: number | null,
-): MintPushState {
-  const [pushConnected, setPushConnected] = useState(false);
-  const [pushEvents, setPushEvents] = useState(0);
-  const [pushedTrades, setPushedTrades] = useState<Trade[]>([]);
-  const [pushedOrigins, setPushedOrigins] = useState<ReadonlyMap<string, PushedOrigin>>(EMPTY_ORIGINS);
-
-  const livePricesRef = useRef({ price: livePrice, sol: solPrice });
-  livePricesRef.current = { price: livePrice, sol: solPrice };
-
-  useEffect(() => {
-    setPushConnected(false);
-    setPushEvents(0);
-    setPushedTrades([]);
-    setPushedOrigins(EMPTY_ORIGINS);
-
-    if (typeof window === "undefined" || typeof EventSource === "undefined" || !mint) {
-      return;
-    }
-
-    let cancelled = false;
-    let source: EventSource | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let attempts = 0;
-    let lastSlot = 0;
-    const seenEventIds = new Set<string>();
-
-    const clearTimer = () => {
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-    };
-
-    const closeSource = () => {
-      clearTimer();
-      if (source) {
-        source.close();
-        source = null;
-      }
-    };
-
-    const handleFrame = (rawEvent: Event) => {
-      if (cancelled) return;
-      const rawData = (rawEvent as MessageEvent<string>).data;
-      if (typeof rawData !== "string") return;
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawData);
-      } catch {
-        return;
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      const ev = parsed as Record<string, unknown>;
-      const channel = ev.channel === "swaps" || ev.channel === "spoofs" ? ev.channel : null;
-      const slot =
-        typeof ev.slot === "number" && Number.isFinite(ev.slot) && ev.slot > 0
-          ? Math.floor(ev.slot)
-          : 0;
-      const at =
-        typeof ev.at === "number" && Number.isFinite(ev.at) && ev.at > 0 ? ev.at : Date.now();
-      const payload =
-        ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
-          ? (ev.payload as Record<string, unknown>)
-          : null;
-      if (!channel || !payload) return;
-
-      attempts = 0;
-      setPushConnected(true);
-      if (slot > lastSlot) lastSlot = slot;
-
-      if (payload.mint !== mint) return;
-
-      const sig = typeof payload.sig === "string" && payload.sig.trim().length >= 8 ? payload.sig.trim() : null;
-      const eventId =
-        typeof ev.id === "string" && ev.id.length > 0
-          ? ev.id
-          : `${channel}-${sig ?? `${slot}-${at}`}`;
-
-      if (!seenEventIds.has(eventId)) {
-        seenEventIds.add(eventId);
-        while (seenEventIds.size > MAX_PUSH_SEEN_IDS) {
-          const oldest = seenEventIds.values().next().value;
-          if (oldest === undefined) break;
-          seenEventIds.delete(oldest);
-        }
-        setPushEvents((count) => count + 1);
-      }
-
-      try {
-        window.dispatchEvent(
-          new CustomEvent("blood:mint-activity", {
-            detail: { mint, slot, channel, ...(sig ? { sig } : {}) },
-          }),
-        );
-      } catch {
-        // Ignore CustomEvent failures in restricted browser contexts.
-      }
-
-      const origin = toOriginCode(payload.origin);
-      const masked = toOriginCode(payload.masked);
-      const maskKind = toMaskKindCode(payload.maskKind);
-      const hasAttr = origin !== ORIGIN.NONE || masked !== ORIGIN.NONE || maskKind !== MASK_KIND.NONE;
-
-      if (sig && hasAttr) {
-        setPushedOrigins((prev) => {
-          const had = prev.get(sig);
-          const mergedOrigin = origin !== ORIGIN.NONE ? origin : had?.origin;
-          const mergedMasked = masked !== ORIGIN.NONE ? masked : had?.masked;
-          const mergedMaskKind = maskKind !== MASK_KIND.NONE ? maskKind : had?.maskKind;
-          if (
-            had &&
-            had.origin === mergedOrigin &&
-            had.masked === mergedMasked &&
-            had.maskKind === mergedMaskKind
-          ) {
-            return prev;
-          }
-          const next = new Map(prev);
-          next.set(sig, {
-            ...(mergedOrigin ? { origin: mergedOrigin } : {}),
-            ...(mergedMasked ? { masked: mergedMasked } : {}),
-            ...(mergedMaskKind ? { maskKind: mergedMaskKind } : {}),
-          });
-          while (next.size > MAX_PUSHED_ORIGINS) {
-            const oldestKey = next.keys().next().value;
-            if (oldestKey === undefined) break;
-            next.delete(oldestKey);
-          }
-          return next;
-        });
-      }
-
-      const ok =
-        (payload.ok === true || payload.ok === 1) &&
-        payload.status !== "unknown" &&
-        payload.status !== "failed" &&
-        payload.execVerified !== false;
-      const kind = payload.kind;
-      const signer =
-        typeof payload.signer === "string" && PUSH_ADDRESS_RE.test(payload.signer)
-          ? payload.signer
-          : null;
-      const rawSol =
-        typeof payload.sol === "number" && Number.isFinite(payload.sol) && payload.sol > 0
-          ? payload.sol
-          : null;
-      const rawUsd =
-        typeof payload.usd === "number" && Number.isFinite(payload.usd) && payload.usd > 0
-          ? payload.usd
-          : null;
-      const { price: curPrice, sol: curSol } = livePricesRef.current;
-      const usd =
-        rawUsd ?? (rawSol !== null && curSol !== null && curSol > 0 ? rawSol * curSol : null);
-
-      if (
-        ok &&
-        sig &&
-        signer &&
-        (kind === "buy" || kind === "sell") &&
-        usd !== null &&
-        usd > 0 &&
-        curPrice !== null &&
-        curPrice > 0
-      ) {
-        const pushedTrade: Trade = {
-          id: `push-${sig}`,
-          tx: sig,
-          at,
-          buy: kind === "buy",
-          usd,
-          sol: rawSol ?? (curSol !== null && curSol > 0 ? usd / curSol : null),
-          amount: usd / curPrice,
-          price: curPrice,
-          trader: signer,
-          ...(origin !== ORIGIN.NONE ? { origin } : {}),
-          ...(masked !== ORIGIN.NONE ? { masked } : {}),
-          ...(maskKind !== MASK_KIND.NONE ? { maskKind } : {}),
-        };
-        setPushedTrades((prev) => {
-          const existingIndex = prev.findIndex((item) => item.tx === sig);
-          if (existingIndex >= 0) {
-            const existing = prev[existingIndex];
-            const nextOrigin = pushedTrade.origin ?? existing.origin;
-            const nextMasked = pushedTrade.masked ?? existing.masked;
-            const nextMaskKind = pushedTrade.maskKind ?? existing.maskKind;
-            if (
-              existing.origin === nextOrigin &&
-              existing.masked === nextMasked &&
-              existing.maskKind === nextMaskKind
-            ) {
-              return prev;
-            }
-            const copy = [...prev];
-            copy[existingIndex] = {
-              ...existing,
-              ...(nextOrigin ? { origin: nextOrigin } : {}),
-              ...(nextMasked ? { masked: nextMasked } : {}),
-              ...(nextMaskKind ? { maskKind: nextMaskKind } : {}),
-            };
-            return copy;
-          }
-          return [pushedTrade, ...prev].slice(0, MAX_PUSHED_TRADES);
-        });
-      }
-    };
-
-    const connect = () => {
-      if (cancelled || document.hidden) return;
-      closeSource();
-      const url =
-        lastSlot > 0
-          ? `/api/stream?channels=swaps,spoofs&since=${lastSlot}`
-          : "/api/stream?channels=swaps,spoofs";
-      try {
-        source = new EventSource(url);
-      } catch {
-        setPushConnected(false);
-        return;
-      }
-
-      source.addEventListener("hello", () => {
-        if (cancelled) return;
-        attempts = 0;
-        setPushConnected(true);
-      });
-      source.addEventListener("swaps", handleFrame);
-      source.addEventListener("spoofs", handleFrame);
-      source.addEventListener("reconnect", () => {
-        if (cancelled) return;
-        closeSource();
-        attempts = 0;
-        if (!document.hidden) {
-          reconnectTimer = setTimeout(connect, 400);
-        }
-      });
-      source.onerror = () => {
-        if (cancelled) return;
-        closeSource();
-        setPushConnected(false);
-        if (document.hidden) return;
-        attempts += 1;
-        const delay = Math.min(1_500 * 2 ** (attempts - 1), 15_000);
-        reconnectTimer = setTimeout(connect, delay);
-      };
-    };
-
-    const onVisibilityChange = () => {
-      if (cancelled) return;
-      if (document.hidden) {
-        closeSource();
-        setPushConnected(false);
-      } else if (!source) {
-        attempts = 0;
-        connect();
-      }
-    };
-
-    if (!document.hidden) connect();
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
-    return () => {
-      cancelled = true;
-      closeSource();
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [mint]);
-
-  return { pushConnected, pushEvents, pushedTrades, pushedOrigins };
-}
 
 function scrollToRef(ref: RefObject<HTMLElement | null>) {
   const reduced =
@@ -395,59 +99,12 @@ export function CoinPage({ mint }: { mint: string }) {
   const place = usePlace(mint);
   const pools = usePoolsOf(mint);
   const safety = useChecked(mint);
-  const rawTradesPage = useTrades(mint);
+  const tradesPage = useTrades(mint);
   const traders = useTraders(mint);
   const makerHistory = useMaker(market?.maker ?? null);
 
   // The market knows it best, even when it says that nobody does. The last trade is no price of now.
   const priceNow = market ? market.price : (token?.price ?? null);
-  const { pushConnected, pushEvents, pushedTrades, pushedOrigins } = useMintPushStream(
-    mint,
-    priceNow,
-    sol,
-  );
-
-  // Merge zero-lag Blood SVM SSE push swaps & spoof attribution onto the polled trade stream.
-  const tradesPage = useMemo<TradesPage>(() => {
-    const polledTrades = rawTradesPage.trades;
-    if (!polledTrades || (pushedTrades.length === 0 && pushedOrigins.size === 0)) {
-      return rawTradesPage;
-    }
-
-    const polledTxSet = new Set<string>();
-    let enrichedChanged = false;
-    const enrichedPolled = polledTrades.map((trade) => {
-      polledTxSet.add(trade.tx);
-      const hit = pushedOrigins.get(trade.tx);
-      if (!hit) return trade;
-      const nextOrigin = trade.origin || hit.origin;
-      const nextMasked = trade.masked || hit.masked;
-      const nextMaskKind = trade.maskKind || hit.maskKind;
-      if (
-        nextOrigin === trade.origin &&
-        nextMasked === trade.masked &&
-        nextMaskKind === trade.maskKind
-      ) {
-        return trade;
-      }
-      enrichedChanged = true;
-      return {
-        ...trade,
-        ...(nextOrigin ? { origin: nextOrigin } : {}),
-        ...(nextMasked ? { masked: nextMasked } : {}),
-        ...(nextMaskKind ? { maskKind: nextMaskKind } : {}),
-      };
-    });
-
-    const freshPushed = pushedTrades.filter((trade) => !polledTxSet.has(trade.tx));
-    if (freshPushed.length === 0 && !enrichedChanged) {
-      return rawTradesPage;
-    }
-    return {
-      ...rawTradesPage,
-      trades: freshPushed.length > 0 ? [...freshPushed, ...enrichedPolled] : enrichedPolled,
-    };
-  }, [rawTradesPage, pushedTrades, pushedOrigins]);
 
   const { address: walletAddress } = wallet.use();
   const connected = Boolean(walletAddress);
@@ -925,8 +582,6 @@ export function CoinPage({ mint }: { mint: string }) {
                 hasCustomLayout={hasCustomLayout}
                 onResetLayout={handleResetAllPanes}
                 onQuickSell={handleQuickSell}
-                pushConnected={pushConnected}
-                pushEvents={pushEvents}
                 sectionRef={tablesRef}
               />
             </div>
@@ -1073,8 +728,6 @@ function Tables({
   hasCustomLayout,
   onResetLayout,
   onQuickSell,
-  pushConnected,
-  pushEvents,
   sectionRef,
 }: {
   mint: string;
@@ -1104,8 +757,6 @@ function Tables({
   hasCustomLayout: boolean;
   onResetLayout: () => void;
   onQuickSell: (pct: number) => void;
-  pushConnected: boolean;
-  pushEvents: number;
   sectionRef: RefObject<HTMLElement | null>;
 }) {
   const earlyCount = useMemo(() => {
@@ -1198,19 +849,10 @@ function Tables({
           )}
           <Way
             href="/rpc"
-            title={
-              pushConnected
-                ? pushEvents > 0
-                  ? `Blood SVM live push stream active (${pushEvents} live ${pushEvents === 1 ? "event" : "events"} on this coin) · Open Blood RPC`
-                  : "Blood SVM live push stream active · Open Blood RPC"
-                : "Open Blood RPC (Direct QUIC + WebSocket)"
-            }
+            title="Open Blood RPC (Direct QUIC + WebSocket)"
             className="hidden h-[26px] shrink-0 items-center gap-0.5 whitespace-nowrap rounded-[6px] px-1.5 text-[12px] font-medium tabular-nums text-white/65 transition-colors hover:bg-white/[0.06] hover:text-white xl:inline-flex"
           >
-            <span className="hidden min-[1400px]:inline">
-              {pushConnected ? (pushEvents > 0 ? `QUIC + WS · ${pushEvents}` : "QUIC + WS") : "RPC"}
-            </span>
-            <span className="min-[1400px]:hidden">RPC</span>
+            RPC
             <ArrowUpRight size={11} weight="bold" aria-hidden className="shrink-0 opacity-60" />
           </Way>
           {hasCustomLayout && (

@@ -44,12 +44,12 @@ async function fetchNodeJson(path: string, signal: AbortSignal): Promise<Record<
 }
 
 /**
- * Fetches the latest Blood SVM stream delta with zero external RPC calls.
+ * Fetches the latest Blood SVM stream page with zero external RPC calls.
  * Falls back cleanly to `/market/explorer/overview` + `/live` during rolling deploys.
  */
-async function readStreamSnapshot(lastSlot: number, signal: AbortSignal): Promise<Record<string, unknown> | null> {
-  const streamPath = lastSlot > 0 ? `/market/rpc/stream/${lastSlot}` : "/market/rpc/stream";
-  const primary = await fetchNodeJson(streamPath, signal);
+async function askNode(): Promise<Record<string, unknown> | null> {
+  const signal = AbortSignal.timeout(2 * FETCH_TIMEOUT_MS);
+  const primary = await fetchNodeJson("/market/rpc/stream", signal);
   if (primary) return primary;
 
   const [overview, live] = await Promise.all([
@@ -69,6 +69,13 @@ async function readStreamSnapshot(lastSlot: number, signal: AbortSignal): Promis
     slot: Math.max(extractSnapshotSlot(overview), extractSnapshotSlot(live)),
     blocks: hasOverviewBlocks ? overview?.blocks : (live?.blocks ?? []),
   };
+}
+
+let beat: { until: number; page: Promise<Record<string, unknown> | null> } | undefined;
+/** What the node says right now. However many streams are open here, it is asked once in a beat. */
+function readStreamSnapshot(): Promise<Record<string, unknown> | null> {
+  if (!beat || beat.until <= Date.now()) beat = { until: Date.now() + POLL_INTERVAL_MS, page: askNode() };
+  return beat.page;
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -97,7 +104,8 @@ export async function GET(request: Request) {
 
   const url = new URL(request.url);
   const channels = parseChannels(url.searchParams.get("channels"));
-  let lastSlot = parseSinceSlot(url.searchParams.get("since"));
+  const since = parseSinceSlot(url.searchParams.get("since"));
+  let lastSlot = since;
 
   const encoder = new TextEncoder();
   const seenIds = new Set<string>();
@@ -174,7 +182,7 @@ export async function GET(request: Request) {
             return;
           }
 
-          const snapshot = await readStreamSnapshot(lastSlot, streamAbort.signal);
+          const snapshot = await readStreamSnapshot();
           if (closed || streamAbort.signal.aborted) return;
 
           if (snapshot) {
@@ -185,6 +193,7 @@ export async function GET(request: Request) {
             // Emit oldest-to-newest so clients prepending each frame preserve newest-first order.
             for (let i = delta.length - 1; i >= 0; i--) {
               const ev = delta[i];
+              if (ev.slot <= since) continue;
               if (!send(formatSseFrame(ev.channel, ev, ev.id))) return;
             }
           }

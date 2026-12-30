@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, useSyncExternalStore } from "react";
-import type { Launches } from "@/lib/launches";
+import type { Launches } from "@/lib/launch";
 import { age } from "@/lib/money";
 
 // The node's time. A browser's own clock may be wrong, and an answer is a little old when it gets here.
