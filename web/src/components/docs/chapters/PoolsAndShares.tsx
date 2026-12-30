@@ -68,7 +68,7 @@ export function PoolsAndShares() {
       <Part id="first">
         <Square />
         <P>
-          Whoever deposits first also sets the price: 900 SOL next to 24,000 USDC means 26.67 USDC for one SOL. If that is off, the first trader takes the difference.
+          Whoever deposits first also sets the price: 500 SOL next to 30,000 USDC means 60 USDC for one SOL. If that is off, the first trader takes the difference.
         </P>
       </Part>
 

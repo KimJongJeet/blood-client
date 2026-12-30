@@ -23,6 +23,7 @@ export class Night {
   private still = new Field(0, 0);
   private drips!: Drips;
   private stars: { x: number; y: number; ink: number; phase: number }[] = [];
+  private blocks: { x: number; y: number; ink: number }[] = [];
   private painted = 0;
   private next = 0;
 
@@ -56,7 +57,7 @@ export class Night {
       const subject = drawn(art);
       still.lay(subject, Math.round(x0 - subject.width / 2), Math.round(y0 - subject.height / 2));
     }
-    if (cells) this.lay(cells);
+    this.blocks = cells ? this.lay(cells, words.right > width * 0.725) : [];
   }
 
   paint(field: Field, seconds: number) {
@@ -64,6 +65,11 @@ export class Night {
     this.painted = seconds;
     field.at.set(this.still.at);
     for (const { x, y, ink, phase } of this.stars) if (Math.sin(seconds * 0.9 + phase * 7) > -0.7) field.dot(x, y, ink);
+    // A light runs through a chapter's picture, from its upper left to its lower right.
+    for (const { x, y, ink } of this.blocks) {
+      const light = Math.sin((x + y * 1.6) / 14 - seconds * 1.9);
+      field.rect(x, y, PITCH - 1, PITCH - 1, light > 0.55 ? Math.min(ink + (light > 0.86 ? 2 : 1), 13) : ink);
+    }
     if (seconds > this.next) {
       this.next = seconds + REST * (0.6 + noise(Math.floor(seconds * 7)));
       this.drips.bleed(1);
@@ -89,15 +95,18 @@ export class Night {
     }
   }
 
-  /** A chapter's picture stands on the right and fades out towards the title. */
-  private lay(cells: readonly Cell[]) {
+  /** A chapter's picture stands on the right and fades out towards the title, or in full under the words where those are as
+   *  wide as the panel. */
+  private lay(cells: readonly Cell[], beneath: boolean) {
     const { still } = this;
-    const [left, top] = [still.width - GRID[0] * PITCH - 5, Math.round((still.height - GRID[1] * PITCH) / 2) + 2];
+    const blocks: typeof this.blocks = [];
+    const [left, top] = [still.width - GRID[0] * PITCH - 5, beneath ? still.height - GRID[1] * PITCH - 6 : Math.round((still.height - GRID[1] * PITCH) / 2) + 2];
     const clear = still.width * 0.44;
     for (const [column, row, full] of cells) {
       const [x, y] = [left + Math.round(column * PITCH), top + Math.round(row * PITCH)];
-      const strength = Math.min(Math.max((x - clear) / (still.width * 0.32), 0), 1);
-      if (strength > 0.04) still.rect(x, y, PITCH - 1, PITCH - 1, Math.round(2 + (1.4 + full * 8) * strength));
+      const strength = beneath ? 1 : Math.min(Math.max((x - clear) / (still.width * 0.32), 0), 1);
+      if (strength > 0.04) blocks.push({ x, y, ink: Math.round(2 + (1.4 + full * 8) * strength) });
     }
+    return blocks;
   }
 }

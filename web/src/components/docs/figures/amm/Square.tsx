@@ -14,8 +14,8 @@ const [WIDTH, FLOOR] = [640, 236];
 
 /** The first deposit as a rectangle, and the square of the same area. Its side is the number of shares. */
 export function Square() {
-  const [a, setA] = useState(900);
-  const [b, setB] = useState(24_000);
+  const [a, setA] = useState(500);
+  const [b, setB] = useState(30_000);
   const shares = root(BigInt(a) * 10n ** 9n * BigInt(b) * 10n ** 6n);
   const [w, h] = [(a / A_MAX) * WIDE, (b / B_MAX) * HIGH];
   const side = Math.sqrt(w * h);
