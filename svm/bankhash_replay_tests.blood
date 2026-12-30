@@ -1169,6 +1169,7 @@ test "TDD-5: full-replay mode executes every non-coin tx via Sealevel parallel w
     ref_b.anchor_bank_hash(init_slot, pbh0, base_lt)
     ref_b.enter_block_slot(7001, init_slot, init_ms * 1_000_000, (init_ms + 400) * 1_000_000, poh0)
     for tx in block1_txs { let _ = ref_b.run(tx) }
+    ref_b.leave_block_slot((init_ms + 400) * 1_000_000)
     let ref_fr1 = ref_b.freeze_slot_bank_hash(poh1, .Simd0096 { leader }, .None)
 
     // Feed slot 7001 with true BlockFooterV1.bank_hash into Live (threaded Sealevel execution!).

@@ -35,6 +35,7 @@ priv const RPC_BATCH_HYDRATE_MAX: u64 = 100
 priv struct ReplaySlot {
     slot: u64
     parent: u64
+    /// What the clock showed to its transactions.
     time: u64
     parent_hash: Key
     bytes: u64
@@ -705,28 +706,6 @@ pub fn Live.replay_covers(l: Live, since_slot: u64) -> bool {
     since_slot >= l.replay[0].parent
 }
 
-priv fn set_clock_sysvar(mut store: Store, slot: u64, time: u64) {
-    let schedule = store.epoch_schedule()
-    let proposed_ts = time.to_i64()
-    let next = match store.clock_sysvar() {
-        .Some(parent) => if parent.unix_timestamp != 0 || parent.slot != 0 {
-            let delta = if slot > parent.slot { (slot - parent.slot).to_i64() } else { 1i64 }
-            derive_clock_simd0326(parent, slot, proposed_ts, delta, schedule)
-        } else {
-            let epoch = schedule.get_epoch(slot)
-            let lse = schedule.get_leader_schedule_epoch(slot)
-            let epoch_start = if parent.epoch_start_timestamp != 0 { parent.epoch_start_timestamp } else { proposed_ts }
-            ClockSysvar { slot, epoch_start_timestamp: epoch_start, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
-        },
-        .None => {
-            let epoch = schedule.get_epoch(slot)
-            let lse = schedule.get_leader_schedule_epoch(slot)
-            ClockSysvar { slot, epoch_start_timestamp: proposed_ts, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
-        },
-    }
-    store.set_sysvar(CLOCK, encode_clock(next))
-}
-
 /// Checks if a raw transaction in the replay ring writes any non-reserved key in `targets`, resolving ALTs if needed.
 priv fn inspect_replay_tx(store: Store, raw: [u8], targets: [Key]) -> (bool, bool, Vec<Key>, Vec<bool>) {
     let .Some(t) = read_transaction(raw) else { return (false, false, [], []) }
@@ -784,7 +763,7 @@ pub fn Live.replay_recent(mut l: Live, since_slot: u64, keys: [Key]) {
         l.bank.store.slot = blk_slot
         l.bank.spent = 0
         l.bank.nonce = durable(blk_parent_hash)
-        set_clock_sysvar(mut l.bank.store, blk_slot, blk_time)
+        l.bank.store.set_run_clock(blk_slot, blk_time)
 
         let tx_len = l.replay[si].txs.len()
         for ti in 0..tx_len {
@@ -1112,6 +1091,7 @@ priv fn Live.finish_block(
     parallel_waves: u64,
     mode_override: Option<str>,
 ) {
+    l.bank.leave_block_slot(l.last_made_ns)
     l.bank.tracker.last_block_had_gap = gap
     l.bank.tracker.last_block_executed_txs = stats.executed
     l.bank.tracker.last_block_unknown_txs = stats.unknown
@@ -1195,7 +1175,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     }
     let parent_hash = l.before
     let proposed_ns = made_ms.saturating_mul(1_000_000)
-    l.bank.enter_block_slot(slot, parent, l.last_made_ns, proposed_ns, parent_hash)
+    l.bank.enter_block_slot(slot, parent, if gap { 0 } else { l.last_made_ns }, proposed_ns, parent_hash)
     l.last_made_ns = proposed_ns
     let tx_count = r.u32_le()?
     if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
@@ -1205,7 +1185,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let ran_before = l.count.ran
     let passed_before = l.count.passed
     let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
-    let ring_slot = ReplaySlot { slot, parent, time: made_ms / 1000, parent_hash, bytes: 0, txs: [] }
+    let ring_slot = ReplaySlot { slot, parent, time: l.bank.store.run_time(), parent_hash, bytes: 0, txs: [] }
     let stats = BlockExecStats { executed: 0, unknown: 0, failed: 0, suspect_keys: [], mutated_keys: [] }
     let parallel_waves: u64 = 1
     let mode_override: Option<str> = .None
@@ -1276,7 +1256,7 @@ priv fn Live.block_threaded(mut l: Live, mut r: std.bytes.Reader) -> Option<()> 
     }
     let parent_hash = l.before
     let proposed_ns = made_ms.saturating_mul(1_000_000)
-    l.bank.enter_block_slot(slot, parent, l.last_made_ns, proposed_ns, parent_hash)
+    l.bank.enter_block_slot(slot, parent, if gap { 0 } else { l.last_made_ns }, proposed_ns, parent_hash)
     l.last_made_ns = proposed_ns
     let tx_count = r.u32_le()?
     if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
@@ -1286,7 +1266,7 @@ priv fn Live.block_threaded(mut l: Live, mut r: std.bytes.Reader) -> Option<()> 
     let ran_before = l.count.ran
     let passed_before = l.count.passed
     let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
-    let ring_slot = ReplaySlot { slot, parent, time: made_ms / 1000, parent_hash, bytes: 0, txs: [] }
+    let ring_slot = ReplaySlot { slot, parent, time: l.bank.store.run_time(), parent_hash, bytes: 0, txs: [] }
     let stats = BlockExecStats { executed: 0, unknown: 0, failed: 0, suspect_keys: [], mutated_keys: [] }
 
     let block_raws: Vec<Vec<u8>> = Vec.with_capacity(tx_count.to_u64())

@@ -504,6 +504,20 @@ priv fn Bank.update_clock_from_footer_ns(mut b: Bank, slot: u64, parent_time_ns:
     b.sync_tracker_lthash()
 }
 
+/// The clock that the transactions of `slot` see: it shows their own slot and the time of its parent. A block says at its end when it was made, and the
+/// chain's clock takes that over when all of its transactions have run (`Bank.leave_block_slot`).
+pub fn Store.set_run_clock(mut s: Store, slot: u64, time: u64) {
+    let schedule = s.epoch_schedule()
+    let start = match s.clock_sysvar() { .Some(was) => was.epoch_start_timestamp, .None => 0 }
+    s.set_sysvar(CLOCK, encode_clock(ClockSysvar {
+        slot, epoch_start_timestamp: if start != 0 { start } else { time.to_i64() },
+        epoch: schedule.get_epoch(slot), leader_schedule_epoch: schedule.get_leader_schedule_epoch(slot), unix_timestamp: time.to_i64(),
+    }))
+}
+
+/// The time that programs see, in seconds. 0 if there is no clock.
+pub fn Store.run_time(s: Store) -> u64 { match s.clock_sysvar() { .Some(clock) => if clock.unix_timestamp > 0 { clock.unix_timestamp.to_u64() } else { 0 }, .None => 0 } }
+
 /// Prepends `(hash, SIGNATURE_FEE)` to rolling `SysvarRecentBlockhashes` (`u64 len` + up to 150 `([u8; 32] hash, u64 fee)` entries).
 priv fn Bank.roll_recent_blockhashes(mut b: Bank, hash: Key) {
     let old_entries: Vec<(Key, u64)> = []
@@ -599,8 +613,8 @@ pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
     }
 }
 
-/// Advances the bank into `slot` using nanosecond block timestamps (`parent_time_ns`, `proposed_time_ns`),
-/// Alpenglow SIMD-0326 clamping (`DEFAULT_NS_PER_SLOT`), `SysvarSlotHistory`, and active `parent_bank_hash` rolling.
+/// Advances the bank into `slot` using nanosecond block timestamps, `SysvarSlotHistory`, and active `parent_bank_hash` rolling.
+/// Its transactions see `parent_time_ns`. If that is 0 nobody knows when the parent was made, and they see the block's own time.
 pub fn Bank.enter_block_slot(
     mut b: Bank,
     slot: u64,
@@ -614,7 +628,8 @@ pub fn Bank.enter_block_slot(
     if slot != prev_slot { b.spent = 0 }
     b.store.slot = slot
     b.store.sweep()
-    b.update_clock_from_footer_ns(slot, parent_time_ns, proposed_time_ns, DEFAULT_NS_PER_SLOT)
+    b.store.set_run_clock(slot, (if parent_time_ns > 0 && parent_time_ns < proposed_time_ns { parent_time_ns } else { proposed_time_ns }) / 1_000_000_000)
+    b.sync_tracker_lthash()
     if slot != prev_slot {
         b.tracker.slot = slot
         b.tracker.parent_slot = parent_slot
@@ -629,6 +644,16 @@ pub fn Bank.enter_block_slot(
         let _ = b.update_slot_history(parent_slot, slot)
         b.sync_tracker_lthash()
     }
+}
+
+/// All transactions of the block have run. From here on the clock shows when the block itself was made.
+pub fn Bank.leave_block_slot(mut b: Bank, time_ns: u64) {
+    let .Some(clock) = b.store.clock_sysvar() else { return }
+    let time = (time_ns / 1_000_000_000).to_i64()
+    if time > clock.unix_timestamp { clock.unix_timestamp = time }
+    if clock.epoch > b.store.epoch_schedule().get_epoch(b.tracker.parent_slot) { clock.epoch_start_timestamp = clock.unix_timestamp }
+    b.store.set_sysvar(CLOCK, encode_clock(clock))
+    b.sync_tracker_lthash()
 }
 
 /// Strict mainnet consensus slot transition enforcing `slot_hashes_roll_parent_bank_hash` (rejecting zero or
@@ -2331,28 +2356,6 @@ priv fn spec_is_vote_only(t: Transaction) -> bool {
     true
 }
 
-priv fn spec_set_clock(mut store: Store, slot: u64, time: u64) {
-    let schedule = store.epoch_schedule()
-    let proposed_ts = time.to_i64()
-    let next = match store.clock_sysvar() {
-        .Some(parent) => if parent.unix_timestamp != 0 || parent.slot != 0 {
-            let delta = if slot > parent.slot { (slot - parent.slot).to_i64() } else { 1i64 }
-            derive_clock_simd0326(parent, slot, proposed_ts, delta, schedule)
-        } else {
-            let epoch = schedule.get_epoch(slot)
-            let lse = schedule.get_leader_schedule_epoch(slot)
-            let epoch_start = if parent.epoch_start_timestamp != 0 { parent.epoch_start_timestamp } else { proposed_ts }
-            ClockSysvar { slot, epoch_start_timestamp: epoch_start, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
-        },
-        .None => {
-            let epoch = schedule.get_epoch(slot)
-            let lse = schedule.get_leader_schedule_epoch(slot)
-            ClockSysvar { slot, epoch_start_timestamp: proposed_ts, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
-        },
-    }
-    store.set_sysvar(CLOCK, encode_clock(next))
-}
-
 /// Whether `b` currently holds an active reversible speculative overlay.
 pub fn Bank.has_spec(b: Bank) -> bool { b.spec is .Some }
 
@@ -2414,7 +2417,8 @@ pub fn Bank.spec_begin(mut b: Bank, slot: u64, parent: u64, time: u64, parent_ha
     b.store.slot = slot
     b.nonce = durable(parent_hash)
     b.spent = 0
-    spec_set_clock(mut b.store, slot, time)
+    // If its parent is the last block that has run, the clock shows the parent's time already.
+    b.store.set_run_clock(slot, if saved_slot == parent && b.store.run_time() > 0 { b.store.run_time() } else { time })
 
     let now_ns = std.perf.now_ns()
     let seed: [u8; 16] = [0; 16]

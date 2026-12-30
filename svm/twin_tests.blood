@@ -111,6 +111,44 @@ test "an engine that starts from a snapshot knows every wallet that the blocks s
     assert l.bank.store.sure(who(3)) && l.bank.store.balance(who(3)) == 30 * SOL - 5_000
 }
 
+/// A program that goes through only if the clock shows the time which the instruction names.
+priv fn time_teller() -> Vec<u8> {
+    trace_build_v3_elf([
+        word(0x79, 6, 1, 16, 0),
+        word(0xbf, 1, 10, 0, 0),
+        word(0x07, 1, 0, 0, -40),
+        word(0x85, 0, 0, 0, syscall("sol_get_clock_sysvar").to_i64()),
+        word(0x79, 0, 10, -8, 0),
+        word(0x1f, 0, 6, 0, 0),
+        LEAVE,
+    ])
+}
+
+/// Pays `sol` if the clock shows `ms`.
+priv fn paid_at(ms: u64, sol: u64, tag: u8) -> Vec<u8> {
+    let seconds: Vec<u8> = []
+    seconds.push_u64_le(ms / 1000)
+    spec_t_tx_with_sig(who(1), [Step { program: who(70), accounts: [], data: move seconds }, sending(who(1), who(2), sol * SOL)], who(99), tag)
+}
+
+test "the transactions of a block see the time of its parent, and whoever comes after the block its own" {
+    let (f, l) = begun()?
+    l.bank.store.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: time_teller(), executable: true })
+    let parent = l.last_made_ns / 1_000_000
+    let own = parent + 2_000
+    let had = l.bank.store.balance(who(2))
+    // Two seconds lie between the blocks. Whoever names the time of the block itself is wrong.
+    assert l.take(make_pipe_block_frame(102, 101, own, who(98), [paid_at(own, 5, 71), paid_at(parent, 1, 72)], .None)) is .None
+    assert l.market.slot == 102
+    assert l.bank.store.balance(who(2)) == had + SOL
+    assert l.bank.store.run_time() == own / 1000
+    // A simulation runs after the block.
+    assert l.bank.simulate(paid_at(own, 1, 73), false).refusal is .None && l.bank.simulate(paid_at(parent, 1, 74), false).refusal is .Some
+    // Nobody knows when the parent of a block behind a hole was made. Then its own time is nearer than that of the last one we have seen.
+    assert l.take(make_pipe_block_frame(200, 199, own + 60_000, who(97), [], .None)) is .None
+    assert l.bank.store.run_time() == own / 1000 + 60
+}
+
 test "what a later block names is known however many blocks have run before its answer comes" {
     let (f, l) = begun()?
     // The first of two blocks needs nothing that is not there. It runs at once, the other one waits for a wallet.
