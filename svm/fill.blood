@@ -39,6 +39,8 @@ pub const FILL_REJOIN: u64 = 64
 /// and with what we have in doubt no price moves.
 pub const FILL_DIM: u64 = 3_000
 priv const FILL_DIM_OLD: u64 = 600
+/// So many slots behind the server's newest snapshot the second run gives up what it has and goes on from that one.
+priv const FILL_LEAP: u64 = 400
 /// How often the log hears how things go.
 priv const FILL_TELL_NS: u64 = 60_000_000_000
 /// How often a block that is missing is asked for before everything begins once more.
@@ -178,6 +180,7 @@ pub struct Fill {
     clear_at: u64 = 0
     dim_most: u64 = FILL_DIM
     dim_old: u64 = FILL_DIM_OLD
+    leap: u64 = FILL_LEAP
     /// The last slot with a transaction that names accounts by a lookup table which nobody here could read. Nobody knows what it has written to.
     blind: u64 = 0
     /// Transactions that are in a block though nobody can pay for them, and what the log has heard of those and of others that make no sense.
@@ -930,7 +933,7 @@ priv fn Live.run_parcels(mut l: Live) {
         // The prices are still those from before. Now the store is there too.
         if l.fill.deaf && one.slot >= l.fill.heard { l.confirm_all() }
         l.fill.deaf = false
-        if l.gone_dim() { return }
+        if l.gone_dim() || l.leaps() { return }
         if std.perf.now_ns() - start > FILL_RUN_NS { break }
     }
     if !l.fill.caught && l.fill.parcels.len() <= 1 {
@@ -955,6 +958,14 @@ priv fn Live.gone_dim(mut l: Live) -> bool {
     if bright || l.fill.frozen || l.fill.clear_at < l.fill.base { l.fill.clear_at = l.fill.at; return false }
     if l.fill.at < l.fill.clear_at + l.fill.dim_most || l.fill.newest + l.fill.dim_old < l.fill.at { return false }
     l.start_over("most transactions have been in doubt since slot ${l.fill.clear_at}")
+    true
+}
+
+/// The second run is there to bring what the chain says. On a machine that is late it can take so long that the server has a much younger snapshot before the
+/// blocks up to there have run. They need not run then: it begins once more, with that one. The live engine has to hear of every trade, so it never does.
+priv fn Live.leaps(mut l: Live) -> bool {
+    if l.fill.heard != NO_PLACE || l.fill.newest <= l.fill.at + l.fill.leap { return false }
+    l.run_again(l.fill.newest - 1)
     true
 }
 

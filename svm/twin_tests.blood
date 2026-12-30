@@ -1012,6 +1012,35 @@ priv fn Fake.over_again(mut f: Fake) -> Option<Hand> fails { BadSeed } {
     second.hand_over()
 }
 
+test "a second run that is far behind a younger snapshot goes on from that one" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL)])
+    let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    let live = fake_live()?
+    second.fill.leap = 3
+    live.fill.leap = 3
+    for slot in 101u64..=110 { f.sends(who(1), who(slot.to_u8()), SOL, slot.to_u8(), false); let _ = f.shut() }
+    // Each block names a wallet that nobody has asked for before, and the answer says how old the snapshot is that it comes from.
+    for slot in 101u64..=102 { second.receive(f.blocks[slot - 100]); live.receive(f.blocks[slot - 100]) }
+    f.serves(mut second, false)
+    f.serves(mut live, true)
+    assert second.fill.base == 100 && second.fill.at == 102 && live.fill.base == 100 && live.fill.at == 102
+    // Three blocks are not worth it.
+    f.at = 106
+    second.receive(f.blocks[3])
+    live.receive(f.blocks[3])
+    f.serves(mut second, false)
+    f.serves(mut live, true)
+    assert second.fill.newest == 106 && second.fill.at == 103 && second.fill.base == 100
+    f.at = 108
+    for slot in 104u64..=110 { second.receive(f.blocks[slot - 100]); live.receive(f.blocks[slot - 100]) }
+    f.serves(mut second, false)
+    f.serves(mut live, true)
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    assert hand.base == 108 && hand.at == 110 && hand.store.balance(who(1)) == f.has(110, who(1)) && hand.store.balance(who(110)) == SOL
+    // The live one has run every single block.
+    assert live.fill.base == 100 && live.fill.at == 110 && live.bank.store.balance(who(1)) == f.has(110, who(1))
+}
+
 test "whoever is in doubt is asked for even if there are always blocks that wait for a lookup table" {
     let (f, l) = begun()?
     // Nobody can run this one.
