@@ -6,7 +6,8 @@ namespace svm
 /// that never change. `lost`: a block that the server does not have, `fetched`: which ones it was asked for.
 priv struct Fake {
     at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key>, others: Store,
-    lost: u64 = 0, fetched: Vec<u64> = [],
+    /// The block that the server never gets, the ones that somebody has asked for, and accounts that it cannot tell anything about.
+    lost: u64 = 0, fetched: Vec<u64> = [], mute: Vec<Key> = [],
 }
 
 priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
@@ -111,7 +112,7 @@ priv fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
         } else if has > 0 { .Some(Account { owner: SYSTEM, lamports: has, data: [], executable: false }) } else { .None })
     }
     let grades: Vec<u8> = []
-    for _ in ask.keys { grades.push(GRADE_EXACT) }
+    for one in ask.keys { grades.push(if holds(f.mute, one) { GRADE_UNKNOWN } else { GRADE_EXACT }) }
     Answer { slot: f.at, keys: move ask.keys, accounts: move accounts, grades: move grades, from: f.at, number: ask.number }
 }
 
@@ -532,6 +533,49 @@ test "a wallet that signs in every block comes out of doubt with the second run,
     l.receive(f.shut())
     f.serves(mut l, true)
     assert l.fill.shaky == 6 && l.bank.store.sure(who(1)) && l.bank.store.balance(who(1)) == f.has(109, who(1))
+}
+
+test "whoever is in doubt and never named again is asked for until the server knows him" {
+    let (f, l) = begun()?
+    // Nobody can run this one. After that wallet 3 is quiet.
+    f.hides(who(3), who(2), 4)
+    l.receive(f.shut())
+    for i in 0u8..6 { f.sends(who(1), who(4), SOL, 5 + i, false); l.receive(f.shut()) }
+    f.serves(mut l, true)
+    assert l.fill.at == 108 && !l.bank.store.sure(who(3))
+    f.mute = [who(3)]
+    f.at = 104
+    l.fill.newest = 104
+    f.serves(mut l, true)
+    assert !l.bank.store.sure(who(3))
+    f.mute = []
+    f.at = 106
+    l.fill.newest = 106
+    f.serves(mut l, true)
+    assert l.bank.store.sure(who(3)) && l.bank.store.balance(who(3)) == f.has(106, who(3))
+}
+
+/// One of many wallets.
+priv fn nth(n: u64) -> Key {
+    let bytes = [3u8; 32]
+    for i in 0u64..8 { bytes[i] = (n >> (8 * i) & 0xff).to_u8() }
+    Key { bytes }
+}
+
+test "none of the accounts in doubt is forgotten, however many they are and however often one gets well again" {
+    let s = Store.new(std.crypto.SipKey.from_bytes([9; 16]))
+    s.track_lthash = false
+    s.whole = true
+    let many = 210_000u64
+    for n in 0..many { s.put(nth(n), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false }) }
+    for n in 0..many { s.spoil(nth(n)) }
+    assert s.sick.len() == many
+    for _ in 0..2 * many { s.fresh(nth(0)); s.spoil(nth(0)) }
+    assert s.sick.len() < 3 * many && s.sick.len() >= many
+    let there: Vec<bool> = []
+    for _ in 0..many { there.push(false) }
+    for k in s.sick { there[std.bytes.load_u64_le(k.bytes, 0)] = true }
+    for n in 0..many { assert there[n] }
 }
 
 test "what was wrong without anybody knowing is put right and counted" {

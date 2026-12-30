@@ -75,8 +75,8 @@ pub struct Store {
     unhashed: u64 = 0
 }
 
-/// How many accounts of which we have lost track are remembered.
-priv const SICK_MOST: u64 = 200_000
+/// So many more than twice of all accounts may stand among those that we have lost track of, before they are put together anew.
+priv const SICK_ROOM: u64 = 1_000
 
 /// The programs that need no machine, with the names that Solana gives them.
 priv const NATIVES: [(Key, str); 9] = [
@@ -161,7 +161,13 @@ pub fn Store.spoil(mut s: Store, key: Key) {
 
 /// Remembers the account at `place` if it was known as it is up to now.
 fn Store.sicken(mut s: Store, place: u64) {
-    if s.whole && !s.kept[place].stale && !s.kept[place].guessed && !s.kept[place].vague && s.sick.len() < SICK_MOST { s.sick.push(s.kept[place].key) }
+    if !s.whole || s.kept[place].stale || s.kept[place].guessed || s.kept[place].vague { return }
+    // Whoever got well and lost again stands there twice. None may be left out: nobody would ever ask for it, and whatever names it would be in doubt.
+    if s.sick.len() >= 2 * s.kept.len() + SICK_ROOM {
+        s.sick = []
+        for one in s.kept { if one.stale || one.guessed || one.vague { s.sick.push(one.key) } }
+    }
+    s.sick.push(s.kept[place].key)
 }
 
 /// A validator has paid the fee of a vote. It is the one that gets the fees of a block when it is its turn to make one, and we do not follow those.

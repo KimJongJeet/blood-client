@@ -4,9 +4,9 @@
 ///
 /// Everything is little endian. In front of the block stand two slots (`u64`): up to the first one, a second run from a snapshot of the chain has come
 /// to the same accounts as we have; from the second one on, it has not (0: all is well). That slot is there as well if the block ran after the engine had
-/// to begin anew, and before a second run from a younger snapshot has gone over it: then it is the first one that ran. The block begins with `BRES`, the version (`u8`), its slot and
-/// its parent (`u64`), its hash (32 bytes), its time in milliseconds (`u64`) and the number of transactions (`u32`). Of a transaction we only tell if
-/// everything that it names was certain before it ran:
+/// to begin anew, and before a second run from a younger snapshot has gone over it: then it is the first one that ran. The block begins with `BRES`, the
+/// version (`u8`), its slot and its parent (`u64`), its hash (32 bytes), its time in milliseconds (`u64`) and the number of transactions (`u32`). Of a
+/// transaction we only tell if everything that it names was certain before it ran:
 ///
 /// - its signature (64 bytes), how it ended (`u8`: 1 well, 2 not) and what is written down of it (`u8`: 1 its log, 2 whom it called);
 /// - why it failed, the way Solana writes it (`u16` and so many bytes), its units and its fee (`u64`);

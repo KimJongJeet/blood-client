@@ -741,7 +741,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
             if side && grade == GRADE_EXACT { l.compare(one, std.mem.take(mut answer.accounts[i]), from) }
             continue
         }
-        if grade == GRADE_UNKNOWN { if !known { l.fill.absent.insert(one, from) }; continue }
+        if grade == GRADE_UNKNOWN { if known { l.bank.store.sick.push(one) } else { l.fill.absent.insert(one, from) }; continue }
         // No transaction may have written to it between `from` and now.
         let right = grade == GRADE_EXACT && (l.fill.voters.get_cloned(one) ?? 0) <= from && if known {
             l.bank.store.touched(one) <= from && from <= l.fill.at
