@@ -970,6 +970,10 @@ pub fn build_bwrap_args(
         "--unshare-net".into(),
         "--die-with-parent".into(),
         "--new-session".into(),
+        // Drop every capability inside the user namespace too. bwrap runs the build as a fake root
+        // in its own userns, where caps mean nothing on the host; dropping them is one more wall in
+        // case a later kernel ever lets one of those caps reach out.
+        "--cap-drop".into(), "ALL".into(),
         "--ro-bind".into(), "/usr".into(), "/usr".into(),
         "--ro-bind".into(), "/lib".into(), "/lib".into(),
         "--ro-bind".into(), "/bin".into(), "/bin".into(),
@@ -1994,6 +1998,8 @@ pub fn main() {}
             "--unshare-net",
             "--die-with-parent",
             "--new-session",
+            "--cap-drop",
+            "ALL",
             "--proc",
             "/proc",
             "--dev",
