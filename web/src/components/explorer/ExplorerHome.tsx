@@ -1,9 +1,8 @@
 "use client";
 
 import NumberFlow from "@number-flow/react";
-import { motion } from "motion/react";
 import Link from "next/link";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Face } from "@/components/Picture";
 import { Pixels } from "@/components/Pixels";
 import { WAGONS } from "@/lib/art-explorer";
@@ -14,6 +13,7 @@ import type { Past } from "@/lib/feed-types";
 import { count, plain, short } from "@/lib/format";
 import { age, dollars } from "@/lib/money";
 import { ExplorerSearch } from "./ExplorerSearch";
+import { List, Row, tint } from "./Rows";
 import { Train } from "./Train";
 
 const POLL_MS = 4_000;
@@ -70,7 +70,7 @@ export function ExplorerHome() {
 
       <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
         <Blocks past={past} held={held} />
-        <Trades txs={data?.txs} held={held} away={away} />
+        <Trades txs={data?.txs} held={held} away={away || data?.svmReady === false} />
       </div>
     </>
   );
@@ -85,24 +85,6 @@ function Large({ label, value }: { label: string; value: number | null | undefin
   );
 }
 
-function List({ title, children, empty }: { title: string; children: ReactNode; empty?: string }) {
-  return (
-    <section className="card p-5 sm:p-8">
-      <h2 className="font-display text-[28px] leading-[1.13]">{title}</h2>
-      {/* As high as all of its rows from the start, so that nothing below it moves. */}
-      <ul className="mt-4 divide-y divide-white/10" style={{ minHeight: ROWS * 64 }}>
-        {children}
-        {empty && <li className="py-5 text-[17px] text-white/65">{empty}</li>}
-      </ul>
-    </section>
-  );
-}
-
-/** A row that comes in softly, one after the other. */
-const Row = ({ at, children }: { at: number; children: ReactNode }) => (
-  <motion.li initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4, delay: at * 0.05 }}>{children}</motion.li>
-);
-
 /** Both lists stay as they are while the pointer is on them, or nobody could hit a row. */
 function Blocks({ past, held }: { past: Past[]; held: boolean }) {
   const [{ rows, at }, setShown] = useState<{ rows: Past[]; at: number }>({ rows: [], at: 0 });
@@ -110,7 +92,7 @@ function Blocks({ past, held }: { past: Past[]; held: boolean }) {
     if (past.length && (!rows.length || (!held && Date.now() - at > POLL_MS - 500))) setShown({ rows: past.slice(-ROWS).reverse(), at: Date.now() });
   }, [past, held, rows, at]);
   return (
-    <List title="Newest blocks">
+    <List title="Newest blocks" rows={ROWS}>
       {rows.map(([slot, , [, leader], , transactions], i) => (
         <Row key={slot} at={i}>
           <Link href={`/explorer/block/${slot}`} prefetch={false} className="flex h-[63px] items-center gap-4 text-[17px] transition-colors hover:text-accent">
@@ -132,13 +114,13 @@ function Trades({ txs, held, away }: { txs: ExplorerTxSummary[] | undefined; hel
     if (newest.length) setShown((had) => (held && had.rows.length ? had : { rows: newest, at: Date.now() }));
   }, [newest, held]);
   return (
-    <List title="Newest trades" empty={away && !rows.length ? "There is no answer right now." : undefined}>
+    <List title="Newest trades" rows={ROWS} empty={away && !rows.length ? "There is no answer right now." : undefined}>
       {rows.map((tx, i) => (
         <Row key={tx.sig} at={i}>
           <Link href={`/explorer/tx/${tx.sig}`} prefetch={false} className="flex h-[63px] items-center gap-4 text-[17px] transition-colors hover:text-accent">
             {tx.mint ? <Face mint={tx.mint} className="size-10 rounded-[9px]" /> : <span className="size-10 shrink-0" />}
             <span className="min-w-0 flex-1 truncate">
-              <span className={tx.kind === "buy" ? "text-up" : tx.kind === "sell" ? "text-down" : "text-white/75"}>{WHAT[tx.kind]}</span> <span className="font-semibold">{plain(tx.symbol ?? "", 14) || (tx.mint ? short(tx.mint, 4) : "SOL")}</span>
+              <span className={tint(tx)}>{WHAT[tx.kind]}</span> <span className="font-semibold">{plain(tx.symbol ?? "", 14) || (tx.mint ? short(tx.mint, 4) : "SOL")}</span>
             </span>
             <span className="w-[120px] truncate text-white/60 max-sm:hidden">{tx.signer ? short(tx.signer, 4) : ""}</span>
             <span className="figures w-[86px] text-right text-[19px]">{dollars(tx.usd)}</span>

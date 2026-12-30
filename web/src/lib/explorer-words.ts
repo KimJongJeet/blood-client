@@ -97,6 +97,12 @@ export function told({ program, programName, type }: ExplorerInstructionSummary,
   return name && (kind === "buy" || kind === "sell") ? `Traded on ${name}` : `Used ${name ?? "a program"}`;
 }
 
+/** Which instruction a transaction failed at, as Solana writes it down: `{"InstructionError":[1,{"Custom":6003}]}`. */
+export const stumble = (err: string | null): number | null => {
+  const at = err?.match(/InstructionError\W+(\d+)/)?.[1];
+  return at ? Number(at) : null;
+};
+
 /** Everybody who is in a transaction, once: who signed it first, the programs last. */
 export function everyone(tx: Pick<ExplorerTxDetailData, "signer" | "signers" | "programs" | "instructions">): { address: string; signs: boolean; program: string | null }[] {
   const signers = new Set([...(tx.signer ? [tx.signer] : []), ...(tx.signers ?? [])]);

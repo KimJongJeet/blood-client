@@ -73,7 +73,7 @@ export function ExplorerTxView({ sig }: { sig: string }) {
           ["Error", tx?.err && <span className="break-all font-mono text-[16px] text-down">{tx.err}</span>],
         ]}
       />
-      {tx && tx.instructions.length > 0 && <Instructions all={tx.instructions} kind={tx.kind} mint={tx.mint} after={<ButtonLink look="quiet" href={`/trace/${sig}`}>Run it again</ButtonLink>} />}
+      {tx && tx.instructions.length > 0 && <Instructions all={tx.instructions} kind={tx.kind} mint={tx.mint} err={tx.err} after={<ButtonLink look="quiet" href={`/trace/${sig}`}>Run it again</ButtonLink>} />}
       {tx && tx.solChanges.length + tx.tokenChanges.length > 0 && <Changes all={[...tx.solChanges, ...tx.tokenChanges]} />}
       {tx && tx.instructions.length > 0 && (
         <section className="card mt-5 p-5 sm:p-8">

@@ -5,16 +5,16 @@ import { Face } from "@/components/Picture";
 import { Pixels } from "@/components/Pixels";
 import { DROP } from "@/lib/art";
 import { type ExplorerBalanceDelta, type ExplorerInstructionSummary, type ExplorerTxSummary, programLabel } from "@/lib/explorer-read";
-import { sol, told } from "@/lib/explorer-words";
+import { sol, stumble, told } from "@/lib/explorer-words";
 import { short } from "@/lib/format";
 import { amount } from "@/lib/money";
 import { resolveVenueMeta } from "@/lib/venue-meta";
 
 /** Everything that a transaction did, one instruction after the other: in plain words, by its program, and with its accounts. */
-export const Instructions = ({ all, kind, mint, after }: { all: ExplorerInstructionSummary[]; kind: ExplorerTxSummary["kind"]; mint: string | null; after?: ReactNode }) => (
+export const Instructions = ({ all, kind, mint, err, after }: { all: ExplorerInstructionSummary[]; kind: ExplorerTxSummary["kind"]; mint: string | null; err: string | null; after?: ReactNode }) => (
   <section className="card mt-5 p-5 sm:p-8">
     <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-      <h2 className="font-display text-[28px] leading-[1.13]">What it did</h2>
+      <h2 className="font-display text-[28px] leading-[1.13]">{err ? "What it tried" : "What it did"}</h2>
       {after}
     </div>
     <ol className="mt-4 divide-y divide-white/10 text-[17px]">
@@ -29,7 +29,7 @@ export const Instructions = ({ all, kind, mint, after }: { all: ExplorerInstruct
             </span>
             <div className="min-w-0 flex-1">
               <p className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-0.5 pt-1.5">
-                <span className="font-semibold">{said}</span>
+                <span className="font-semibold">{said}{stumble(err) === i && <span className="ml-3 text-down">Failed here</span>}</span>
                 <span className="text-white/65">
                   <Link href={`/explorer/address/${one.program}`} prefetch={false} title={one.program} className="transition-colors hover:text-accent">{name ?? <span className="font-mono text-[16px]">{short(one.program, 6)}</span>}</Link>
                   {one.type && <span className="ml-2.5 font-mono text-[16px]">{one.type}</span>}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExplorerInstructionSummary, ExplorerTxDetailData } from "../src/lib/explorer-read.ts";
-import { about, coinName, did, ends, everyone, purpose, receiver, since, sol, told as say, treasures, won, worth } from "../src/lib/explorer-words.ts";
+import { about, coinName, did, ends, everyone, purpose, receiver, since, sol, stumble, told as say, treasures, won, worth } from "../src/lib/explorer-words.ts";
 
 const [SYSTEM, TOKEN, ATA, BUDGET, SWAP] = ["11111111111111111111111111111111", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", "ComputeBudget111111111111111111111111111111", "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"];
 const [WSOL, COIN, BOT] = ["So11111111111111111111111111111111111111112", "4cfya5iBCvuBhijhBMTY5aTfvNBqKnLPR7Uc2ZGkpump", "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB"];
@@ -72,6 +72,10 @@ test("every instruction is told in plain words, by the program it is for", () =>
   const all = [told(BUDGET, "setComputeUnitLimit"), told(ATA, "createIdempotent"), told(SYSTEM, "transfer"), told(TOKEN, "transferChecked"), told(TOKEN, "syncNative"), told(TOKEN, "somethingNew"), told(SWAP, null), told(BOT, null)];
   assert.deepEqual(all.map((one) => say(one, "buy")), ["Set the fee", "Opened a coin account", "Sent SOL", "Sent coins", "Wrapped SOL", "Moved coins", "Traded on PumpSwap", "Used a program"]);
   assert.equal(say(told(SWAP, null), "transfer"), "Used PumpSwap");
+});
+
+test("a transaction that failed says at which instruction", () => {
+  assert.deepEqual([stumble('{"InstructionError":[1,{"Custom":6003}]}'), stumble('{"InstructionError":[0,"InvalidAccountData"]}'), stumble("InstructionError(12, Custom(1))"), stumble('"BlockhashNotFound"'), stumble(null)], [1, 0, 12, null, null]);
 });
 
 test("everybody in a transaction is named once, who signed it first and the programs last", () => {
