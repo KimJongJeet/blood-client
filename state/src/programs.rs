@@ -1,4 +1,5 @@
-//! Lists of the accounts of a program, out of the indexes by program, by mint and by address (`fields.rs`).
+//! Lists of the accounts of a program, out of the indexes by program, by mint, by token owner and by address
+//! (`fields.rs`).
 
 use super::fields::{self, Fields};
 use super::lists::{Index, ListOf};
@@ -17,7 +18,8 @@ const LOOK_AT_ONCE: usize = if cfg!(test) { 8 } else { 32_768 };
 pub const MOST_BYTES: usize = if cfg!(test) { 1_000_000 } else { 64 * 1024 * 1024 };
 /// Of two lists that have at least so many entries any one will do.
 const LONG_LIST: usize = if cfg!(test) { 3 } else { 1_000 };
-/// Where a token account has its amount.
+/// Where a token account has its owner and its amount.
+const OWNER: usize = 32;
 const AMOUNT: std::ops::Range<usize> = 64..72;
 
 /// Which accounts of a program are asked for.
@@ -116,10 +118,20 @@ impl Most {
 }
 
 impl Wanted {
+    fn is_of_tokens(&self) -> bool {
+        let is_token = [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].contains(&self.program);
+        is_token && self.data_size.is_none_or(|size| size >= 165)
+    }
+
+    /// The wallet whose token accounts are asked for.
+    fn token_owner(&self) -> Option<Key> {
+        let owner = |(at, bytes): &(usize, Vec<u8>)| fields::address_in(bytes, OWNER.checked_sub(*at)?).copied();
+        self.memcmp.iter().find_map(owner).filter(|_| self.is_of_tokens())
+    }
+
     /// The mint whose token accounts are asked for. `Err` if two are: no account has two mints.
     pub fn mint(&self) -> Result<Option<Key>, ()> {
-        let is_token = [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].contains(&self.program);
-        if !is_token || self.data_size.is_some_and(|size| size < 165) {
+        if !self.is_of_tokens() {
             return Ok(None);
         }
         let mut mints = self
@@ -292,9 +304,10 @@ impl Picture<'_> {
         let Ok(mint) = wanted.mint() else {
             return Ok(page);
         };
-        let (index, prefix) = match mint {
-            Some(mint) => (Index::Mints, mint),
-            None => match self.field_list(wanted)? {
+        let (index, prefix) = match (mint, wanted.token_owner()) {
+            (Some(mint), _) => (Index::Mints, mint),
+            (None, Some(owner)) => (Index::Owners, owner),
+            (None, None) => match self.field_list(wanted)? {
                 Some(list) => (Index::Fields, list),
                 None => (Index::Programs, wanted.program),
             },
@@ -334,14 +347,15 @@ impl Picture<'_> {
                 }
                 looks += 1;
                 last = Some(place);
-                // An entry of a list by address says nothing about the account, and that is as good as it fits.
-                let may_fit = match mint {
-                    Some(_) => value.get(32).is_none_or(|of| *of == tag),
-                    None => wanted.may_fit(&value),
+                let may_fit = match index {
+                    Index::Mints => value.get(32).is_none_or(|of| *of == tag),
+                    Index::Programs => wanted.may_fit(&value),
+                    // These lists are short, and what their entries say about the account does not matter.
+                    Index::Owners | Index::Fields => true,
                 };
                 if may_fit {
                     maybe.push(place);
-                    if mint.is_none() && value.len() >= 12 {
+                    if index == Index::Programs && value.len() >= 12 {
                         bytes += u32::from_le_bytes(value[8..12].try_into().unwrap()) as usize;
                     }
                 }
