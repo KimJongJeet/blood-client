@@ -16,6 +16,8 @@ const PART: usize = 64;
 const LOOK_AT_ONCE: usize = if cfg!(test) { 8 } else { 32_768 };
 /// So much data the accounts of one page have at most.
 pub const MOST_BYTES: usize = if cfg!(test) { 1_000_000 } else { 64 * 1024 * 1024 };
+/// So much is read ahead where whole column families are gone through.
+const READ_AHEAD: usize = 4 * 1024 * 1024;
 /// Of two lists that have at least so many entries any one will do.
 const LONG_LIST: usize = if cfg!(test) { 3 } else { 1_000 };
 /// Where a token account has its owner and its amount.
@@ -424,7 +426,7 @@ impl Picture<'_> {
     }
 
     /// What `of` makes of every account, or of its absence. `None` for one that is in doubt at the slot of the picture.
-    pub(super) fn known<T: Send>(
+    pub fn known<T: Send>(
         &self,
         keys: &[Key],
         of: impl Fn(Option<&StoredAccount>) -> T + Sync,
@@ -466,6 +468,15 @@ impl Picture<'_> {
             rows.extend(part?);
         }
         Ok(rows)
+    }
+
+    /// All accounts of the Stake program that have data, in no order. That is one walk along the disk.
+    pub fn stakes(&self) -> Result<impl Iterator<Item = Result<(Key, StoredAccount)>> + '_> {
+        let mut options = self.options();
+        options.set_total_order_seek(true);
+        options.set_readahead_size(READ_AHEAD);
+        options.fill_cache(false);
+        self.db.stakes(&self.view, options)
     }
 
     /// One account that exists.

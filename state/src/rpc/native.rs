@@ -67,10 +67,19 @@ fn fee(lamports: u64) -> Value {
     json!({ "lamportsPerSignature": lamports.to_string() })
 }
 
+/// The slot, the time at which its epoch began, the epoch, the last epoch with a schedule, and the time.
+type Clock = (u64, i64, u64, u64, i64);
+
+/// The epoch and the time that the clock shows.
+pub(super) fn epoch_and_time(clock: &[u8]) -> Option<(u64, i64)> {
+    let (_, _, epoch, _, now): Clock = read(clock)?;
+    Some((epoch, now))
+}
+
 fn sysvar(key: &Key, data: &[u8]) -> Option<Words> {
     Some(match *key {
         SYSVAR_CLOCK_ID => {
-            let (slot, epoch_start, epoch, schedule_epoch, now): (u64, i64, u64, u64, i64) = read(data)?;
+            let (slot, epoch_start, epoch, schedule_epoch, now): Clock = read(data)?;
             let info = json!({
                 "slot": slot,
                 "epoch": epoch,
@@ -177,12 +186,13 @@ enum StakeState {
 }
 
 #[derive(Deserialize)]
-struct StakeMeta {
+pub(super) struct StakeMeta {
     reserve: u64,
     staker: Key,
-    withdrawer: Key,
-    lockup_time: i64,
-    lockup_epoch: u64,
+    pub withdrawer: Key,
+    /// Nobody but the custodian gets it before both this time and this epoch.
+    pub lockup_time: i64,
+    pub lockup_epoch: u64,
     custodian: Key,
 }
 
@@ -194,6 +204,14 @@ struct Delegation {
     deactivation_epoch: u64,
     _reserved: u64,
     credits_observed: u64,
+}
+
+/// Who may take the lamports of a stake, and from when on. `None` if it is not set up.
+pub(super) fn stake_meta(data: &[u8]) -> Option<StakeMeta> {
+    match read(data)? {
+        StakeState::Initialized(meta) | StakeState::Delegated(meta, ..) => Some(meta),
+        StakeState::Uninitialized | StakeState::RewardsPool => None,
+    }
 }
 
 fn stake(data: &[u8]) -> Option<Words> {

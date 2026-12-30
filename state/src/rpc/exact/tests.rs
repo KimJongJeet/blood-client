@@ -470,9 +470,11 @@ async fn a_token_program_that_there_is_not_is_no_empty_list() {
     }
 }
 
-fn clock(now: i64) -> StoredAccount {
-    let data = [&[0; 32][..], &now.to_le_bytes()].concat();
-    account(decode_pubkey("Sysvar1111111111111111111111111111111111111").unwrap(), 1, data)
+/// The clock as the bank writes it.
+pub(crate) fn clock(epoch: u64, now: i64) -> StoredAccount {
+    let data = [&[0; 16][..], &epoch.to_le_bytes(), &[0; 8], &now.to_le_bytes()].concat();
+    let owner = decode_pubkey("Sysvar1111111111111111111111111111111111111").unwrap();
+    StoredAccount { slot: 1, ..account(owner, 1, data) }
 }
 
 /// Tokenized shares are split by a multiplier in the mint, from a certain time on.
@@ -484,7 +486,7 @@ async fn multiplied_amounts_are_those_of_the_slot_of_the_answer() {
     snapshot(&db, X, &[
         (MINT, shares),
         (BOB, of_token(token(MINT, ALICE, 150_000_000))),
-        (SYSVAR_CLOCK_ID, clock(999)),
+        (SYSVAR_CLOCK_ID, clock(0, 999)),
     ]);
     block(&db, X + 1, X, &[]);
 
@@ -512,7 +514,7 @@ async fn multiplied_amounts_are_those_of_the_slot_of_the_answer() {
     }
 
     // Nobody has written the mint, but its time has come.
-    snapshot(&db, X + 1, &[(SYSVAR_CLOCK_ID, clock(1_000))]);
+    snapshot(&db, X + 1, &[(SYSVAR_CLOCK_ID, clock(0, 1_000))]);
     for (method, params, place, shown) in &questions {
         let answer = ask(&engine, method, params.clone()).await;
         let amount = answer["result"].pointer(place).unwrap_or_else(|| panic!("{method}: {answer}"));

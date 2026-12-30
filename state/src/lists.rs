@@ -8,8 +8,8 @@
 
 use super::{
     fields, mint_holder_key, mint_holder_val, owner_token_key, program_account_key, program_account_meta,
-    CachedOwnerTokenList, StateDb, CF_ACCOUNTS, CF_FIELDS, CF_MINT_HOLDERS, CF_OWNER_TOKENS,
-    CF_PROGRAM_ACCOUNTS,
+    CachedOwnerTokenList, StateDb, CF_ACCOUNTS, CF_EPOCH_STAKES, CF_FIELDS, CF_MINT_HOLDERS, CF_OWNER_TOKENS,
+    CF_PROGRAM_ACCOUNTS, MIRROR_PREFIX_STAKE, STAKE_PROGRAM_ID,
 };
 use crate::exact::{Key, KeyState, Layer, View};
 use crate::types::{parse_token_account_meta, OwnerTokenEntry, StoredAccount, SYSTEM_PROGRAM_ID};
@@ -121,6 +121,13 @@ impl NewRows {
             Index::Fields => from(&self.fields, start, back),
         };
         Box::new(keys.filter_map(move |key| Some((key.into(), self.value(index, account_of(key)?)?))))
+    }
+
+    /// The accounts of the Stake program that the layer writes.
+    fn stakes(&self) -> impl Iterator<Item = (Key, StoredAccount)> + '_ {
+        let rows = self.rows_from(Index::Programs, &STAKE_PROGRAM_ID, false);
+        let rows = rows.take_while(|(key, _)| key.starts_with(&STAKE_PROGRAM_ID));
+        rows.filter_map(|(key, _)| account_of(&key).and_then(|key| Some((*key, self.layer.row(key)?))))
     }
 
     /// What stands in the row of an account, the same as `write_accounts_internal` will write.
@@ -258,6 +265,29 @@ impl StateDb {
                 stored.next()
             }
         }))
+    }
+
+    /// All accounts of the Stake program that have data, as they are when the newest layer has been written out. They
+    /// also stand side by side in a column family of their own, so nobody has to look for each of them.
+    pub(super) fn stakes<'a>(
+        &'a self,
+        view: &'a View,
+        mut options: ReadOptions,
+    ) -> Result<impl Iterator<Item = Result<(Key, StoredAccount)>> + 'a> {
+        let new = view.new_rows.as_deref();
+        let is_old = move |key: &Key| new.is_some_and(|new| new.changed.contains(key));
+        options.set_iterate_upper_bound(vec![MIRROR_PREFIX_STAKE + 1]);
+        let from = IteratorMode::From(&[MIRROR_PREFIX_STAKE], Direction::Forward);
+        let stored = self.db.iterator_cf_opt(&self.cf(CF_EPOCH_STAKES)?, options, from).filter_map(move |row| {
+            let (key, row) = match row {
+                Ok(row) => row,
+                Err(err) => return Some(Err(err.into())),
+            };
+            let key = account_of(&key).filter(|key| !is_old(key))?;
+            let account = bincode::deserialize(&row).context("failed to decode StoredAccount");
+            Some(account.map(|account| (*key, account)))
+        });
+        Ok(new.into_iter().flat_map(NewRows::stakes).map(Ok).chain(stored))
     }
 
     /// Whether every list is complete at the exact slot.

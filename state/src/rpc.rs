@@ -681,6 +681,7 @@ pub struct RpcEngine {
     sample_cache: Arc<SampleCache>,
     looks: programs::Looks,
     newer: newer::Newer,
+    supply: supply::LastCount,
 }
 
 impl Drop for RpcEngine {
@@ -1153,6 +1154,7 @@ impl RpcEngine {
             sample_cache: Arc::default(),
             looks: programs::Looks::default(),
             newer: newer::Newer::default(),
+            supply: supply::LastCount::default(),
         }
     }
 
@@ -9569,7 +9571,7 @@ fn format_das_assets_by_owner_json(
 
 #[cfg(test)]
 mod tests {
-    use super::exact::tests::{block, complete_snapshot, snapshot};
+    use super::exact::tests::{block, clock, complete_snapshot, snapshot};
     use super::*;
     use crate::solana::rent_sysvar;
     use crate::jito::JitoConfig;
@@ -12808,6 +12810,7 @@ mod tests {
                     data: vec![0u8; 64],
                 },
             ),
+            (crate::db::SYSVAR_CLOCK_ID, clock(epoch, 1_775_000_080)),
         ])
         .unwrap();
 
@@ -13582,7 +13585,7 @@ mod tests {
             },
         )
         .unwrap();
-        complete_snapshot(&db, 467_000_000);
+        snapshot(&db, 467_000_000, &[(crate::db::SYSVAR_CLOCK_ID, clock(1_081, 1_782_000_000))]);
 
         let post_batch = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 10, "method": "getSupply" },

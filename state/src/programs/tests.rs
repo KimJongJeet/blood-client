@@ -1,4 +1,5 @@
 use super::*;
+use crate::exact::Broken;
 use crate::exact_tests::layer;
 use tempfile::{tempdir, TempDir};
 
@@ -136,6 +137,33 @@ fn the_token_accounts_of_a_wallet_are_read_from_its_own_list() {
     }
     let none = Wanted { memcmp: vec![(OWNER, vec![7; 32]), (OWNER, vec![8; 32])], ..wanted };
     assert!(list(&db, &none).is_empty());
+}
+
+#[test]
+fn the_stakes_of_a_picture_are_those_of_its_slot() {
+    let stake = |n: u8| row(STAKE_PROGRAM_ID, vec![n]);
+    let (_dir, db) = store(&[(1, stake(1)), (2, stake(2)), (3, stake(3)), (4, row(PROGRAM, vec![4]))]);
+    let stakes = |picture: &Picture<'_>| {
+        let found = picture.stakes().unwrap().map(|stake| stake.map(|(key, account)| (key[0], account.data[0])));
+        let mut found = found.collect::<Result<Vec<_>>>().unwrap();
+        found.sort_unstable();
+        found
+    };
+    let first = db.picture_as_it_is();
+    let (before, after) = ([(1, 1), (2, 2), (3, 3)], [(1, 10), (4, 40), (5, 50)]);
+    assert_eq!(stakes(&first), before);
+
+    // One is closed, one goes to another program, and one comes from there.
+    let closed = StoredAccount { lamports: 0, ..row([0; 32], vec![]) };
+    let rows = [(1, stake(10)), (2, closed), (3, row(PROGRAM, vec![3])), (4, stake(40)), (5, stake(50))];
+    let rows = rows.map(|(n, row)| ([n; 32], row));
+    db.break_next_write_for_tests(Broken::MoreRows);
+    assert!(db.apply_layer(layer(100, 200, &rows), false).is_err());
+    let second = db.picture_as_it_is();
+    assert_eq!((second.slot, stakes(&second)), (200, after.to_vec()));
+    db.write_out_layer_for_tests();
+    assert_eq!(stakes(&db.picture_as_it_is()), after);
+    assert_eq!((stakes(&first), stakes(&second)), (before.to_vec(), after.to_vec()));
 }
 
 #[test]

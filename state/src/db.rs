@@ -132,6 +132,8 @@ const META_EMPTY_HOLDERS: &[u8] = b"empty_holders";
 const META_PROOF_SIGNER_SEED: &[u8] = b"proof_signer_seed";
 const META_PROOF_SIGNER_SEED_V2: &[u8] = b"proof_signer_seed_v2";
 const META_BANK_SUPPLY: &[u8] = b"bank_supply";
+/// So many banks are remembered with the lamports that they counted. The newest one is mostly ahead of the accounts.
+const KNOWN_BANK_SUPPLIES: usize = 8;
 const META_BANK_INFLATION: &[u8] = b"bank_inflation";
 /// Exact slot, slot of the first layer, full slot, then base and slot of each applied layer, all `u64` LE.
 const META_EXACT: &[u8] = b"exact_state";
@@ -4945,24 +4947,38 @@ impl StateDb {
         Ok(None)
     }
 
-    /// Keeps how many lamports the bank of `slot` counted, unless it is known for a later slot already.
+    /// Keeps how many lamports the bank of `slot` counted, beside the last ones that are known.
     pub fn put_bank_supply(&self, slot: u64, lamports: u64) -> Result<()> {
-        if self.get_bank_supply()?.is_some_and(|(known, _)| known > slot) {
-            return Ok(());
-        }
-        let row = [slot.to_le_bytes(), lamports.to_le_bytes()].concat();
+        let mut known = self.bank_supplies()?;
+        known.retain(|(of, _)| *of != slot);
+        known.push((slot, lamports));
+        known.sort_unstable_by_key(|(of, _)| std::cmp::Reverse(*of));
+        known.truncate(KNOWN_BANK_SUPPLIES);
+        let row: Vec<u8> = known.iter().flat_map(|(of, lamports)| [*of, *lamports]).flat_map(u64::to_le_bytes).collect();
         self.db.put_cf(&self.cf(CF_META)?, META_BANK_SUPPLY, row)?;
         Ok(())
     }
 
-    /// The slot of a bank and the lamports that it counted. Rows of older versions had no slot, so they do not
-    /// count.
+    /// The lamports that the bank of `slot` counted.
+    pub fn bank_supply_at(&self, slot: u64) -> Result<Option<u64>> {
+        let known = self.bank_supplies()?;
+        Ok(known.iter().find(|(of, _)| *of == slot).map(|(_, lamports)| *lamports))
+    }
+
+    /// The slots of the last banks and the lamports that they counted, the newest first. Rows of older versions had no
+    /// slot, so they do not count.
+    fn bank_supplies(&self) -> Result<Vec<(u64, u64)>> {
+        let row = self.db.get_cf(&self.cf(CF_META)?, META_BANK_SUPPLY)?.unwrap_or_default();
+        if row.len() % 16 != 0 {
+            return Ok(Vec::new());
+        }
+        let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+        Ok(row.chunks_exact(16).map(|pair| (number(&pair[..8]), number(&pair[8..]))).collect())
+    }
+
+    #[cfg(test)]
     pub fn get_bank_supply(&self) -> Result<Option<(u64, u64)>> {
-        let row = self.db.get_cf(&self.cf(CF_META)?, META_BANK_SUPPLY)?;
-        Ok(row.and_then(|row| <[u8; 16]>::try_from(row).ok()).map(|row| {
-            let number = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| row[at + i]));
-            (number(0), number(8))
-        }))
+        Ok(self.bank_supplies()?.first().copied())
     }
 
     /// Persists the serialized snapshot/bank inflation schedule JSON bytes in `CF_META`.
