@@ -4,8 +4,7 @@ import * as nodeModule from "node:module";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ART, GRID } from "../src/lib/docs/art.ts";
-import { beside, CHAPTERS, chapterOf, groups, hrefOf, search } from "../src/lib/docs/chapters.ts";
+import { beside, CHAPTERS, chapterOf, groups, hrefOf, search, stillOf } from "../src/lib/docs/chapters.ts";
 import { METHODS } from "../src/lib/methods.ts";
 import { HERE, STEPS } from "../src/lib/road.ts";
 
@@ -66,12 +65,11 @@ type ResolveHook = (
   nextResolve: (specifier: string, context: { parentURL?: string }) => unknown,
 ) => unknown;
 
-/** `lib/way.ts` leaves out the ending of the file it needs, as the site's own code does. */
-async function loadWays() {
-  const { registerHooks } = nodeModule as unknown as { registerHooks: (hooks: { resolve: ResolveHook }) => void };
-  registerHooks({ resolve: (specifier, context, next) => next(specifier === "./road" ? "./road.ts" : specifier, context) });
-  return import("../src/lib/way.ts");
-}
+/** The site's own code leaves out the endings of the files it needs. */
+const { registerHooks } = nodeModule as unknown as { registerHooks: (hooks: { resolve: ResolveHook }) => void };
+registerHooks({ resolve: (specifier, context, next) => next(/^\.{1,2}\/[\w/-]+$/.test(specifier) ? `${specifier}.ts` : specifier, context) });
+const loadWays = () => import("../src/lib/way.ts");
+const loadScenes = () => import("../src/lib/docs/scenes.ts");
 
 /** Standard X.509 / ASN.1 OIDs that legitimately use 4 dotted numeric arcs (not IPv4 addresses). */
 const ALLOWED_ASN1_OIDS = new Set(["1.3.101.110", "1.3.101.111", "1.3.101.112", "1.3.101.113", "2.5.4.3"]);
@@ -200,41 +198,10 @@ test("groups(), beside(), hrefOf(), and search() work seamlessly across all 19 c
   }
 });
 
-test("ART defines valid in-bounds 44x13 pixel patterns with >= 12 non-empty cells for all 19 chapters", () => {
-  const artKeys = Object.keys(ART);
-  assert.equal(artKeys.length, CHAPTERS.length);
-
-  for (const chapter of CHAPTERS) {
-    const render = ART[chapter.slug];
-    assert.equal(typeof render, "function", `ART["${chapter.slug}"] must be a function`);
-
-    const cells = render();
-    assert.ok(Array.isArray(cells) && cells.length >= 12, `ART["${chapter.slug}"] must emit >= 12 cells`);
-
-    let nonEmpty = 0;
-    let minX = Infinity;
-    let maxX = -Infinity;
-
-    for (const [x, y, full] of cells) {
-      assert.equal(Number.isFinite(x), true, `ART["${chapter.slug}"] x must be finite`);
-      assert.equal(Number.isFinite(y), true, `ART["${chapter.slug}"] y must be finite`);
-      assert.equal(Number.isFinite(full), true, `ART["${chapter.slug}"] full must be finite`);
-      assert.ok(x >= 0 && x < GRID[0], `ART["${chapter.slug}"] x=${x} out of [0, ${GRID[0]})`);
-      assert.ok(y >= 0 && y < GRID[1], `ART["${chapter.slug}"] y=${y} out of [0, ${GRID[1]})`);
-      assert.ok(full >= 0 && full <= 1, `ART["${chapter.slug}"] full=${full} out of [0, 1]`);
-      if (full > 0) nonEmpty += 1;
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-    }
-
-    assert.ok(
-      nonEmpty >= 12,
-      `ART["${chapter.slug}"] must contain at least 12 non-empty cells (got ${nonEmpty})`,
-    );
-    const wide = maxX - minX + 1;
-    assert.equal(Number.isFinite(minX), true);
-    assert.equal(Number.isFinite(wide) && wide >= 1, true);
-  }
+test("every chapter has a scene for its top and the picture of it for its card", async () => {
+  const { SCENES } = await loadScenes();
+  assert.deepEqual(Object.keys(SCENES).sort(), CHAPTERS.map(({ slug }) => slug as string).sort());
+  for (const { slug } of CHAPTERS) assert.ok(existsSync(resolve(WEB_ROOT, `public${stillOf(slug)}`)), `scripts/docs-stills.mjs paints ${stillOf(slug)}`);
 });
 
 test("chapters/index.ts maps all 19 slugs in DRAWN and all 5 new chapter files match their declared slugs and Part IDs", () => {
@@ -315,7 +282,7 @@ test("Roadmap and Docs sources contain zero bare-metal IPs, private Fly URLs, or
     "src/components/road/Climb.tsx",
     "src/components/road/Strip.tsx",
     "src/lib/docs/chapters.ts",
-    "src/lib/docs/art.ts",
+    "src/lib/docs/scenes.ts",
     "src/components/docs/chapters/index.ts",
     ...Object.values(NEW_CHAPTER_SPECS).map((spec) => spec.file),
   ];
