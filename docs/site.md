@@ -75,7 +75,7 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/live` | The state of the node: blocks, rates, round trips | 1 s |
 | `/api/nodes` | The list of nodes. It is long, so it has a route of its own | 10 s |
 | `/api/coins`, `/api/coins/[mint]` | New coins as the node reads them in the blocks, and one of them with the last 60 transactions that name it | 2 s |
-| `/api/market/[...path]` | Prices, volume, trades, holders, pools and candles, from the engine | 2 to 30 s |
+| `/api/market/[...path]` | Prices, volume, trades, holders, pools and candles, from the engine. Beside a list of coins stand their links, and what an old coin costs in the pools that our engine does not run yet | 2 to 30 s |
 | `/api/candles/[mint]` | The candles of a coin, from the engine | 2 s |
 | `/api/explorer/…` | The explorer's overview, a block with all of its transactions, a transaction, an address | 1 to 60 s, an old block 1 hour |
 | `/api/rpc` | The RPC under the site's own address, with fewer methods | Never |
@@ -84,7 +84,6 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/about/[mint]` | Name, picture, description and links of a coin. They are read from the mint's metadata; the file behind it lies where the coin's creator has put it, on IPFS or Arweave as a rule | 1 hour |
 | `/api/coin-image/[mint]` | The picture of a coin, fetched by our server from the address in its metadata | 1 day |
 | `/api/holders/[mint]` | Who holds a coin, who made the most with it and who came first, a hundred at a time in the order you ask for, and what is known of one of them: what it paid, made and sold, and who sent it its first SOL | 2 s, 15 s |
-| `/api/unread/[mint]` | What an old coin costs in the pools that our engine does not run yet, and what lies in them | 2 s, 1 minute without any |
 | `/api/forensics/[mint]` | Which wallets bought a coin together, which passed it on, and what they still hold | 8 s |
 | `/api/safety/[mint]`, `/api/maker/[wallet]` | How much speaks against buying a coin, from 0 to 100, and what that is; and what else its creator has launched | 30 s |
 | `/api/tokens`, `/api/tokens/[mint]`, `/api/tokens/search` | The tokens of the swap card | 15 to 20 s |
