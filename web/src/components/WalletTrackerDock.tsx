@@ -30,8 +30,8 @@ import { Way } from "./Way";
 
 type DockTab = "feed" | "wallets";
 
-function actionTone(action: TrackedActionKind, ok: boolean): string {
-  if (!ok) return "text-down";
+function actionTone(action: TrackedActionKind, ok: boolean | null): string {
+  if (ok === false) return "text-down";
   switch (action) {
     case "pump":
       return "text-up";
@@ -52,7 +52,7 @@ function formatEventAge(timestamp: number, now: number | null): string {
 }
 
 /**
- * Live Wallet Tracker popover & transient toast layer powered by Blood Geyser WS (`logsSubscribe`).
+ * The panel of the wallet tracker, and the short notice when a tracked wallet does something.
  * Toggled cleanly from the top navigation bar via `WALLET_TRACKER_TOGGLE_EVENT` so no persistent
  * floating button ever collides with page content or mobile tables.
  */
@@ -130,17 +130,9 @@ export function WalletTrackerDock(): React.JSX.Element | null {
   }, [open, editingAddress]);
 
   const handleToggle = useCallback(() => {
-    setOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        clearUnread();
-        if (wallets.length === 0) {
-          setTab("wallets");
-        }
-      }
-      return next;
-    });
-  }, [clearUnread, wallets.length]);
+    if (!open && wallets.length === 0) setTab("wallets");
+    setOpen(!open);
+  }, [open, wallets.length]);
 
   useEffect(() => {
     const onToggle = () => handleToggle();
@@ -207,7 +199,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
 
   return (
     <>
-      {/* Transient live activity toast (only mounted while a live WS alert is active) */}
+      {/* The notice, for a few seconds */}
       <AnimatePresence>
         {latestToast && !open && (
           <div
@@ -324,7 +316,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                         <>
                           <p className="text-[13px] font-medium text-bone">No wallets tracked yet</p>
                           <p className="mt-1 text-[12px] text-white/45">
-                            Add a Solana wallet to stream real-time Geyser activity.
+                            Add a wallet to see what it does, as it happens.
                           </p>
                           <button
                             type="button"
@@ -338,11 +330,11 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                       ) : (
                         <>
                           <p className="text-[13px] font-medium text-bone">
-                            {connected ? "Listening live on Geyser WS" : "Connecting to Blood Geyser WS…"}
+                            {connected ? "Nothing yet" : "Connecting…"}
                           </p>
                           <p className="mt-1 font-mono text-[12px] tabular-nums text-white/45">
                             Watching {count(wallets.length)}{" "}
-                            {wallets.length === 1 ? "wallet" : "wallets"} · waiting for confirmed logs
+                            {wallets.length === 1 ? "wallet" : "wallets"}
                           </p>
                         </>
                       )}
@@ -372,7 +364,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                               >
                                 {ev.actionLabel}
                               </span>
-                              {!ev.ok && (
+                              {ev.ok === false && (
                                 <span className="shrink-0 font-mono text-[12px] font-semibold text-down">
                                   Fail
                                 </span>
@@ -462,7 +454,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                   <div className="max-h-[250px] overflow-y-auto overscroll-contain [scrollbar-width:thin]">
                     {wallets.length === 0 ? (
                       <div className="px-4 py-6 text-center text-[12px] text-white/45">
-                        Track up to {MAX_TRACKED_WALLETS} wallets for live Geyser alerts.
+                        You can track up to {MAX_TRACKED_WALLETS} wallets.
                       </div>
                     ) : (
                       <ul className="divide-y divide-white/[0.06]">

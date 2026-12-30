@@ -114,6 +114,11 @@ export async function ForensicsEngine() {
           Balances and token accounts come from our database, swaps and profit from the engine. So the profit counts the
           trades that ran here. What a wallet did before that, or with coins the engine does not follow, is not in it.
         </P>
+        <P>
+          The tracker in the header follows up to 25 wallets that you choose. Your browser asks our server every few seconds, so
+          a transaction shows up a moment after its block. That it failed is known later, up to a minute or so. The list stays in
+          your browser.
+        </P>
       </Part>
 
       <Part id="screener">

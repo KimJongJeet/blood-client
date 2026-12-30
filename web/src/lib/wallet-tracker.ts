@@ -1,4 +1,4 @@
-// Pure Live Wallet Tracker persistence, validation, X-Ray event bridge, and Solana logsNotification classifier.
+// The tracked wallets: the list in this browser, what our RPC is asked about them, and what is new in its answers.
 // Kept free of `"use client"`, React, and path aliases so Node unit tests (`node --test`) import it directly.
 
 export const TRACKED_WALLETS_STORAGE_KEY = "blood.trackedWallets.v1";
@@ -24,27 +24,45 @@ export interface TrackedActivityEvent {
   slot: number;
   action: TrackedActionKind;
   actionLabel: string;
-  ok: boolean;
+  /** Null as long as nobody has said how it ended. That takes up to a minute after its block. */
+  ok: boolean | null;
   timestamp: number;
 }
+
+/** A transaction out of a wallet's list. `at` is the time of its block in milliseconds. */
+export interface ListedTransaction {
+  signature: string;
+  slot: number;
+  at: number | null;
+  ok: boolean | null;
+}
+
+/** One that was not in the list before. The first look at a wallet is quiet: what was there already is no news. */
+export interface NewTransaction extends ListedTransaction {
+  wallet: TrackedWallet;
+  quiet: boolean;
+}
+
+/** How many of a wallet's transactions a look lists, and how many new ones of them are shown at most. */
+const LISTED = 10;
+const SHOWN = 5;
+const SEEN_MAX = 2_000;
 
 const BASE58_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
 const MAX_LABEL_LENGTH = 24;
 
-const PROGRAM_LINE_RE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44})\b/;
-const TRANSFER_INSTRUCTION_RE = /\bInstruction:\s*Transfer(?:Checked)?\b/i;
-const NON_TRANSFER_TOKEN_INSTRUCTION_RE =
-  /\bInstruction:\s*(?:Approve|ApproveChecked|Revoke|Burn|BurnChecked|CloseAccount|MintTo|MintToChecked|SetAuthority|InitializeMint|InitializeMint2|InitializeAccount|InitializeAccount2|InitializeAccount3|FreezeAccount|ThawAccount|SyncNative)\b/i;
+const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
+const TRANSFER_RE = /^transfer/i;
 
-const PUMP_PROGRAMS: readonly string[] = [
+const PUMP_PROGRAMS = new Set<string>([
   "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", // Pump.fun bonding curve
   "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA", // PumpSwap AMM
   "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ", // Pump.fun Fees
   "MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e", // Pump.fun Mayhem
-];
+]);
 
-const SWAP_PROGRAMS: readonly string[] = [
+const SWAP_PROGRAMS = new Set<string>([
   "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm", // Blood AMM
   "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4", // Jupiter v6
   "JUP4Fb2cqiRUcaTHdrPC8h2gNsA2ETXiPDD33WcGuJB", // Jupiter v4
@@ -66,7 +84,7 @@ const SWAP_PROGRAMS: readonly string[] = [
   "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma", // OKX DEX
   "HV1KXxWFaSeriyFvXyx48FqG9BoFbfinB8njCJonqP7K", // OKX Router
   "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH", // DFlow
-];
+]);
 
 const TRANSFER_PROGRAMS = new Set<string>([
   "11111111111111111111111111111111", // System Program
@@ -286,109 +304,102 @@ export function toggleWalletTracker(): void {
   dispatchWindowEvent(WALLET_TRACKER_TOGGLE_EVENT);
 }
 
-function classifyLogLines(logs: readonly string[]): { action: TrackedActionKind; actionLabel: string } {
-  for (const line of logs) {
-    for (const programId of PUMP_PROGRAMS) {
-      if (line.includes(programId)) {
-        return { action: "pump", actionLabel: "Pump.fun" };
-      }
-    }
-  }
+// What our RPC is asked. The list goes up to the newest block: a wallet's transaction stands in it a moment after it was made,
+// while the value of its account comes with the next snapshot, a minute or two later.
 
-  for (const line of logs) {
-    for (const programId of SWAP_PROGRAMS) {
-      if (line.includes(programId)) {
-        return { action: "swap", actionLabel: "DEX Swap" };
-      }
-    }
-  }
+type Raw = Record<string, unknown>;
+const record = (value: unknown): Raw | null => (value && typeof value === "object" && !Array.isArray(value) ? (value as Raw) : null);
+const whole = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0);
 
-  let hasExplicitTransfer = false;
-  let hasNonTransferTokenInstruction = false;
-  let hasTransferProgram = false;
-  let hasOtherProgram = false;
-
-  for (const line of logs) {
-    if (TRANSFER_INSTRUCTION_RE.test(line)) {
-      hasExplicitTransfer = true;
-    } else if (NON_TRANSFER_TOKEN_INSTRUCTION_RE.test(line)) {
-      hasNonTransferTokenInstruction = true;
-    }
-
-    const match = PROGRAM_LINE_RE.exec(line);
-    if (match) {
-      const programId = match[1];
-      if (TRANSFER_PROGRAMS.has(programId)) {
-        hasTransferProgram = true;
-      } else if (!HELPER_PROGRAMS.has(programId)) {
-        hasOtherProgram = true;
-      }
-    }
-  }
-
-  if (hasExplicitTransfer || (hasTransferProgram && !hasOtherProgram && !hasNonTransferTokenInstruction)) {
-    return { action: "transfer", actionLabel: "Transfer" };
-  }
-
-  return { action: "tx", actionLabel: "On-chain tx" };
+/** The newest transactions of every wallet in one question, those as well of which nobody knows yet how they ended. */
+export function askLists(wallets: readonly TrackedWallet[]): object[] {
+  const options = { limit: LISTED, includeUnverified: true, commitment: "confirmed" };
+  return wallets.map(({ address }, id) => ({ jsonrpc: "2.0", id, method: "getSignaturesForAddress", params: [address, options] }));
 }
 
-/**
- * Parses and classifies a standard Solana JSON-RPC `logsNotification` frame
- * from `wss://node.bloodclient.app/ws` into a normalized `TrackedActivityEvent`.
- */
-export function classifyLogsNotification(
-  wallet: TrackedWallet,
-  msg: unknown,
-  now?: number,
-): TrackedActivityEvent | null {
-  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return null;
-  const frame = msg as Record<string, unknown>;
-  if (frame.method !== "logsNotification") return null;
+/** What is in these transactions. */
+export function askTransactions(signatures: readonly string[]): object[] {
+  const options = { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, includeUnverified: true, commitment: "confirmed" };
+  return signatures.map((signature, id) => ({ jsonrpc: "2.0", id, method: "getTransaction", params: [signature, options] }));
+}
 
-  const params = frame.params;
-  if (!params || typeof params !== "object" || Array.isArray(params)) return null;
+/** The answers in the order of the questions, whatever order they came in. What has none is null. */
+export function readBatch(answer: unknown, size: number): unknown[] {
+  const results: unknown[] = Array.from({ length: size }, () => null);
+  for (const item of Array.isArray(answer) ? answer : []) {
+    const one = record(item);
+    if (one && typeof one.id === "number" && Number.isInteger(one.id) && one.id >= 0 && one.id < size && !one.error) results[one.id] = one.result ?? null;
+  }
+  return results;
+}
 
-  const result = (params as Record<string, unknown>).result;
-  if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+/** A wallet's list, the newest first. Null if there was no answer, which is not the same as an empty one. */
+export function readListed(list: unknown): ListedTransaction[] | null {
+  if (!Array.isArray(list)) return null;
+  return list.flatMap((item): ListedTransaction[] => {
+    const one = record(item);
+    const signature = typeof one?.signature === "string" ? one.signature : "";
+    if (!one || !SIGNATURE_RE.test(signature)) return [];
+    const known = "err" in one && one.execVerified !== false;
+    return [{ signature, slot: whole(one.slot), at: whole(one.blockTime) * 1_000 || null, ok: known ? one.err === null : null }];
+  });
+}
 
-  const resultObj = result as Record<string, unknown>;
-  const value = resultObj.value;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+/** What was not there at the look before. It remembers in `looked` and `seen`, so nothing comes twice. */
+export function whatIsNew(wallets: readonly TrackedWallet[], lists: readonly (ListedTransaction[] | null)[], looked: Set<string>, seen: Set<string>): NewTransaction[] {
+  const found = wallets.flatMap((wallet, i) => {
+    const list = lists[i];
+    if (!list) return [];
+    const quiet = !looked.has(wallet.address);
+    looked.add(wallet.address);
+    const fresh = list.filter(({ signature }) => !seen.has(`${wallet.address}:${signature}`));
+    for (const { signature } of fresh) seen.add(`${wallet.address}:${signature}`);
+    return fresh.slice(0, SHOWN).map((one) => ({ ...one, wallet, quiet }));
+  });
+  for (const oldest of seen) {
+    if (seen.size <= SEEN_MAX) break;
+    seen.delete(oldest);
+  }
+  return found;
+}
 
-  const valueObj = value as Record<string, unknown>;
-  const rawSig = typeof valueObj.signature === "string" ? valueObj.signature.trim() : "";
-  if (rawSig.length < 8 || rawSig.length > 128 || /\s/.test(rawSig)) return null;
+/** What a transaction did, told by the programs it names. */
+export function classifyTransaction(transaction: unknown): { action: TrackedActionKind; actionLabel: string } {
+  const message = record(record(record(transaction)?.transaction)?.message);
+  const keys = (Array.isArray(message?.accountKeys) ? message.accountKeys : []).map((key) => (typeof key === "string" ? key : record(key)?.pubkey));
+  if (keys.some((key) => typeof key === "string" && PUMP_PROGRAMS.has(key))) return { action: "pump", actionLabel: "Pump.fun" };
+  if (keys.some((key) => typeof key === "string" && SWAP_PROGRAMS.has(key))) return { action: "swap", actionLabel: "Swap" };
 
-  const context =
-    resultObj.context && typeof resultObj.context === "object" && !Array.isArray(resultObj.context)
-      ? (resultObj.context as Record<string, unknown>)
-      : null;
-  const rawSlot = context?.slot ?? resultObj.slot;
-  const slot =
-    typeof rawSlot === "number" && Number.isFinite(rawSlot) && rawSlot >= 0
-      ? Math.floor(rawSlot)
-      : 0;
+  const calls = (Array.isArray(message?.instructions) ? message.instructions : [])
+    .map(record)
+    .filter((call): call is Raw => typeof call?.programId === "string" && !HELPER_PROGRAMS.has(call.programId));
+  const moves = calls.some((call) => TRANSFER_RE.test(String(record(call.parsed)?.type ?? "")));
+  if (moves && calls.every((call) => TRANSFER_PROGRAMS.has(String(call.programId)))) return { action: "transfer", actionLabel: "Transfer" };
+  return { action: "tx", actionLabel: "Transaction" };
+}
 
-  const ok = valueObj.err === null || valueObj.err === undefined;
-  const logs = Array.isArray(valueObj.logs)
-    ? valueObj.logs.filter((entry): entry is string => typeof entry === "string")
-    : [];
-
-  const { action, actionLabel } = classifyLogLines(logs);
-  const timestamp =
-    typeof now === "number" && Number.isFinite(now) ? Math.floor(now) : Date.now();
-  const walletAddress = wallet.address.trim();
-
+/** A line of the feed. */
+export function activityOf({ wallet, signature, slot, at, ok }: NewTransaction, transaction: unknown, now = Date.now()): TrackedActivityEvent {
   return {
-    id: `${walletAddress}:${rawSig}`,
-    wallet: walletAddress,
-    label: normalizeLabel(wallet.label, walletAddress),
-    signature: rawSig,
+    id: `${wallet.address}:${signature}`,
+    wallet: wallet.address,
+    label: normalizeLabel(wallet.label, wallet.address),
+    signature,
     slot,
-    action,
-    actionLabel,
+    ...classifyTransaction(transaction),
     ok,
-    timestamp,
+    timestamp: at ?? now,
   };
+}
+
+/** The feed with new lines in it, the newest first. */
+export function withActivity(events: readonly TrackedActivityEvent[], fresh: readonly TrackedActivityEvent[]): TrackedActivityEvent[] {
+  return [...fresh, ...events].sort((a, b) => b.slot - a.slot).slice(0, MAX_TRACKED_EVENTS);
+}
+
+/** The feed with how the open ones ended, as far as the lists know it by now. The same feed if they say nothing new. */
+export function withOutcomes(events: TrackedActivityEvent[], wallets: readonly TrackedWallet[], lists: readonly (ListedTransaction[] | null)[]): TrackedActivityEvent[] {
+  const ended = new Map<string, boolean | null>(wallets.flatMap(({ address }, i) => (lists[i] ?? []).filter(({ ok }) => ok !== null).map(({ signature, ok }) => [`${address}:${signature}`, ok] as const)));
+  if (!events.some(({ id, ok }) => ok === null && ended.has(id))) return events;
+  return events.map((event) => (event.ok === null && ended.has(event.id) ? { ...event, ok: ended.get(event.id) ?? null } : event));
 }

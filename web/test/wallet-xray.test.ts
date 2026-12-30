@@ -7,13 +7,19 @@ import {
   parseStateAddressTokens,
 } from "../src/lib/explorer-read.ts";
 import {
+  activityOf,
   addTrackedWallet,
-  classifyLogsNotification,
+  askLists,
+  askTransactions,
+  classifyTransaction,
   isValidSolanaAddress,
   isWalletTracked,
   loadTrackedWallets,
+  MAX_TRACKED_EVENTS,
   MAX_TRACKED_WALLETS,
   openWalletXRay,
+  readBatch,
+  readListed,
   removeTrackedWallet,
   renameTrackedWallet,
   saveTrackedWallets,
@@ -21,6 +27,9 @@ import {
   type TrackedWallet,
   WALLET_TRACKER_CHANGE_EVENT,
   WALLET_XRAY_OPEN_EVENT,
+  whatIsNew,
+  withActivity,
+  withOutcomes,
 } from "../src/lib/wallet-tracker.ts";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -181,39 +190,6 @@ function withMockBrowserEnv(
       delete (globalThis as Record<string, unknown>).localStorage;
     }
   }
-}
-
-function makeLogsFrame(overrides?: {
-  signature?: unknown;
-  err?: unknown;
-  logs?: unknown;
-  slot?: unknown;
-  method?: unknown;
-  omitContext?: boolean;
-}): Record<string, unknown> {
-  const result: Record<string, unknown> = {
-    value: {
-      signature: overrides && "signature" in overrides ? overrides.signature : SIG_A,
-      err: overrides && "err" in overrides ? overrides.err : null,
-      logs: overrides && "logs" in overrides ? overrides.logs : [],
-    },
-  };
-  if (!overrides?.omitContext) {
-    result.context = {
-      slot: overrides && "slot" in overrides ? overrides.slot : 345_678_901,
-    };
-  } else if (overrides && "slot" in overrides) {
-    result.slot = overrides.slot;
-  }
-
-  return {
-    jsonrpc: "2.0",
-    method: overrides && "method" in overrides ? overrides.method : "logsNotification",
-    params: {
-      result,
-      subscription: 42,
-    },
-  };
 }
 
 function makePosition(overrides: Partial<ExplorerAddressPosition> & { mint: string }): ExplorerAddressPosition {
@@ -449,219 +425,101 @@ test("loadTrackedWallets recovers gracefully from corrupt localStorage JSON, inv
 });
 
 // ============================================================================
-// 2. Live Geyser logsNotification classifier (classifyLogsNotification)
+// 2. What a tracked wallet does: the questions, the lists, the news
 // ============================================================================
 
-test("classifyLogsNotification classifies Pump.fun and PumpSwap logs as pump with highest priority", () => {
-  const wallet: TrackedWallet = { address: WALLET_A, label: "Trenches", addedAt: 1_700_000_000 };
+const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+const PUMP_SWAP = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+const METEORA = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG";
+const ROUTER = "proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u";
 
-  const pumpFunEvent = classifyLogsNotification(
-    wallet,
-    makeLogsFrame({
-      signature: SIG_A,
-      slot: 345_678_910,
-      logs: [
-        `Program ${COMPUTE_BUDGET_PROGRAM} invoke [1]`,
-        `Program ${COMPUTE_BUDGET_PROGRAM} success`,
-        `Program ${PUMP_PROGRAM} invoke [1]`,
-        "Program log: Instruction: Buy",
-        `Program ${PUMP_PROGRAM} success`,
-      ],
-    }),
-    1_750_000_000_123.8,
-  );
+/** A transaction as our RPC gives it: every program stands in the keys, those that are called stand in the instructions. */
+const made = (calls: { programId: string; type?: string }[], alsoNamed: string[] = []) => ({
+  slot: 487_837_057,
+  meta: null,
+  transaction: {
+    message: {
+      accountKeys: [WALLET_A, ...calls.map(({ programId }) => programId), ...alsoNamed].map((pubkey) => ({ pubkey, signer: false, writable: false })),
+      instructions: calls.map(({ programId, type }) => (type ? { programId, parsed: { type, info: {} } } : { programId, accounts: [], data: "" })),
+    },
+  },
+});
+const tracked = (address: string, label = "Whale"): TrackedWallet => ({ address, label, addedAt: 1 });
+const row = (signature: string, slot: number, more: Record<string, unknown> = {}) => ({ signature, slot, blockTime: 1_798_642_923, confirmationStatus: "confirmed", memo: null, execVerified: false, ...more });
 
-  assert.deepEqual(pumpFunEvent, {
-    id: `${WALLET_A}:${SIG_A}`,
-    wallet: WALLET_A,
-    label: "Trenches",
-    signature: SIG_A,
-    slot: 345_678_910,
-    action: "pump",
-    actionLabel: "Pump.fun",
-    ok: true,
-    timestamp: 1_750_000_000_123,
-  });
-
-  // PumpSwap and multi-program route containing both Jupiter + Pump.fun still classify as "pump"
-  const pumpSwapEvent = classifyLogsNotification(
-    wallet,
-    makeLogsFrame({
-      signature: SIG_B,
-      slot: 345_678_911,
-      logs: [
-        `Program ${JUPITER_V6_PROGRAM} invoke [1]`,
-        `Program ${PUMPSWAP_PROGRAM} invoke [2]`,
-        `Program ${PUMPSWAP_PROGRAM} success`,
-        `Program ${JUPITER_V6_PROGRAM} success`,
-      ],
-    }),
-    1_750_000_000_500,
-  );
-  assert.equal(pumpSwapEvent?.action, "pump");
-  assert.equal(pumpSwapEvent?.actionLabel, "Pump.fun");
-  assert.equal(pumpSwapEvent?.ok, true);
+test("all tracked wallets are asked for in one question, up to the newest block", () => {
+  const lists = askLists([tracked(WALLET_A), tracked(WALLET_B)]) as { id: number; method: string; params: [string, Record<string, unknown>] }[];
+  assert.deepEqual(lists.map(({ id, method, params }) => [id, method, params[0]]), [[0, "getSignaturesForAddress", WALLET_A], [1, "getSignaturesForAddress", WALLET_B]]);
+  // Without this the list ends where the outcomes are known, about a minute ago.
+  for (const { params } of lists) assert.equal(params[1].includeUnverified, true);
+  const [one] = askTransactions([SIG_A]) as { method: string; params: [string, Record<string, unknown>] }[];
+  assert.deepEqual([one.method, one.params[0], one.params[1].maxSupportedTransactionVersion, one.params[1].includeUnverified], ["getTransaction", SIG_A, 1, true]);
 });
 
-test("classifyLogsNotification classifies Raydium, Meteora, Jupiter, and Blood AMM logs as swap", () => {
-  const wallet: TrackedWallet = { address: WALLET_B, label: "MM Bot", addedAt: 1_700_000_000 };
-  const swapPrograms = [
-    ["Raydium AMM v4", RAYDIUM_V4_PROGRAM],
-    ["Meteora DLMM", METEORA_DLMM_PROGRAM],
-    ["Jupiter v6", JUPITER_V6_PROGRAM],
-    ["Blood AMM", BLOOD_AMM_PROGRAM],
-  ] as const;
-
-  for (const [name, programId] of swapPrograms) {
-    const event = classifyLogsNotification(
-      wallet,
-      makeLogsFrame({
-        signature: SIG_A,
-        slot: 345_679_000,
-        logs: [
-          `Program ${COMPUTE_BUDGET_PROGRAM} invoke [1]`,
-          `Program ${programId} invoke [1]`,
-          "Program log: Instruction: Swap",
-          `Program ${SPL_TOKEN_PROGRAM} invoke [2]`,
-          "Program log: Instruction: Transfer",
-          `Program ${SPL_TOKEN_PROGRAM} success`,
-          `Program ${programId} success`,
-        ],
-      }),
-      1_750_000_001_000,
-    );
-    assert.ok(event, `Expected ${name} frame to classify`);
-    assert.equal(event.action, "swap", `Expected ${name} to classify as swap`);
-    assert.equal(event.actionLabel, "DEX Swap");
-    assert.equal(event.ok, true);
-  }
+test("the answers of a batch are put in the order of the questions, and a refused one is no empty list", () => {
+  const answer = [{ jsonrpc: "2.0", id: 1, result: [] }, { jsonrpc: "2.0", id: 0, error: { code: -32016, message: "not known" } }, { id: 7, result: "stray" }, null];
+  assert.deepEqual(readBatch(answer, 2), [null, []]);
+  assert.deepEqual(readBatch({ error: { code: -32005 } }, 2), [null, null]);
+  assert.equal(readListed(null), null);
+  assert.deepEqual(readListed([]), []);
 });
 
-test("classifyLogsNotification classifies SPL Token, Token-2022, and System transfers as transfer", () => {
-  const wallet: TrackedWallet = { address: WALLET_C, label: "Treasury", addedAt: 1_700_000_000 };
-
-  // Pure System Program transfer with Compute Budget helper
-  const solTransfer = classifyLogsNotification(
-    wallet,
-    makeLogsFrame({
-      signature: SIG_A,
-      slot: 345_680_001,
-      logs: [
-        `Program ${COMPUTE_BUDGET_PROGRAM} invoke [1]`,
-        `Program ${COMPUTE_BUDGET_PROGRAM} success`,
-        `Program ${SYSTEM_PROGRAM} invoke [1]`,
-        `Program ${SYSTEM_PROGRAM} success`,
-      ],
-    }),
-    1_750_000_002_000,
-  );
-  assert.equal(solTransfer?.action, "transfer");
-  assert.equal(solTransfer?.actionLabel, "Transfer");
-
-  // SPL Token TransferChecked with ATA creation helper
-  const splTransfer = classifyLogsNotification(
-    wallet,
-    makeLogsFrame({
-      signature: SIG_B,
-      slot: 345_680_002,
-      logs: [
-        `Program ${ATA_PROGRAM} invoke [1]`,
-        `Program ${ATA_PROGRAM} success`,
-        `Program ${SPL_TOKEN_PROGRAM} invoke [1]`,
-        "Program log: Instruction: TransferChecked",
-        `Program ${SPL_TOKEN_PROGRAM} success`,
-      ],
-    }),
-    1_750_000_002_500,
-  );
-  assert.equal(splTransfer?.action, "transfer");
-  assert.equal(splTransfer?.actionLabel, "Transfer");
-
-  // Token-2022 transfer
-  const token22Transfer = classifyLogsNotification(
-    wallet,
-    makeLogsFrame({
-      signature: SIG_C,
-      slot: 345_680_003,
-      logs: [
-        `Program ${TOKEN_2022_PROGRAM} invoke [1]`,
-        "Program log: Instruction: Transfer",
-        `Program ${TOKEN_2022_PROGRAM} success`,
-      ],
-    }),
-    1_750_000_003_000,
-  );
-  assert.equal(token22Transfer?.action, "transfer");
-  assert.equal(token22Transfer?.actionLabel, "Transfer");
+test("a list says how a transaction ended only when somebody has told", () => {
+  const read = readListed([row(SIG_A, 30), row(SIG_B, 20, { execVerified: true, err: null }), row(SIG_C, 10, { execVerified: true, err: { InstructionError: [2, { Custom: 6042 }] } }), { signature: "short" }, null]);
+  assert.deepEqual(read?.map(({ signature, slot, ok }) => [signature, slot, ok]), [[SIG_A, 30, null], [SIG_B, 20, true], [SIG_C, 10, false]]);
+  assert.equal(read?.[0].at, 1_798_642_923_000);
+  // One that claims to have ended well, and is not verified, is still open.
+  assert.equal(readListed([row(SIG_A, 30, { err: null })])?.[0].ok, null);
 });
 
-test("classifyLogsNotification classifies generic/non-transfer logs as tx, tracks failed err, and drops malformed frames", () => {
-  const wallet: TrackedWallet = { address: WALLET_D, label: "", addedAt: 1_700_000_000 };
+test("the first look at a wallet is quiet, what comes after it is news, and nothing comes twice", () => {
+  const [looked, seen] = [new Set<string>(), new Set<string>()];
+  const wallets = [tracked(WALLET_A), tracked(WALLET_B)];
+  const first = whatIsNew(wallets, [readListed([row(SIG_A, 10)]), null], looked, seen);
+  assert.deepEqual(first.map(({ signature, quiet }) => [signature, quiet]), [[SIG_A, true]]);
+  // The second wallet had no answer. Its first look is still to come, and quiet as well.
+  const second = whatIsNew(wallets, [readListed([row(SIG_B, 11), row(SIG_A, 10)]), readListed([row(SIG_C, 9)])], looked, seen);
+  assert.deepEqual(second.map(({ wallet, signature, quiet }) => [wallet.address, signature, quiet]), [[WALLET_A, SIG_B, false], [WALLET_B, SIG_C, true]]);
+  assert.deepEqual(whatIsNew(wallets, [readListed([row(SIG_B, 11), row(SIG_A, 10)]), readListed([row(SIG_C, 9)])], looked, seen), []);
+  // A wallet that sends all the time does not flood the feed.
+  const many = Array.from({ length: 10 }, (_, i) => row(SIG_C.slice(0, 80) + "abcdefghij"[i] + "1", 20 - i));
+  assert.equal(whatIsNew([wallets[0]], [readListed(many)], looked, seen).length, 5);
+});
 
-  // Generic Memo program with non-null error object -> action: "tx", ok: false
-  const failedGeneric = classifyLogsNotification(
-    wallet,
-    makeLogsFrame({
-      signature: SIG_A,
-      slot: 345_681_000,
-      err: { InstructionError: [0, { Custom: 6001 }] },
-      logs: [
-        `Program ${MEMO_V2_PROGRAM} invoke [1]`,
-        "Program log: Memo (len 12): \"hello blood\"",
-        `Program ${MEMO_V2_PROGRAM} failed: custom program error: 0x1771`,
-      ],
-    }),
-    1_750_000_004_000,
-  );
-  assert.ok(failedGeneric);
-  assert.equal(failedGeneric.action, "tx");
-  assert.equal(failedGeneric.actionLabel, "On-chain tx");
-  assert.equal(failedGeneric.ok, false);
-  assert.equal(failedGeneric.label, `${WALLET_D.slice(0, 4)}…${WALLET_D.slice(-4)}`);
+test("a transaction is told by its programs, the inner ones as well", () => {
+  const kind = (...args: Parameters<typeof made>) => classifyTransaction(made(...args)).action;
+  assert.equal(kind([{ programId: COMPUTE_BUDGET_PROGRAM }, { programId: PUMP }]), "pump");
+  assert.equal(kind([{ programId: ROUTER }], [PUMP_SWAP]), "pump", "through somebody's router");
+  assert.equal(kind([{ programId: METEORA }]), "swap");
+  assert.equal(kind([{ programId: ROUTER }], [METEORA]), "swap");
+  assert.equal(kind([{ programId: COMPUTE_BUDGET_PROGRAM }, { programId: SYSTEM_PROGRAM, type: "transfer" }]), "transfer");
+  assert.equal(kind([{ programId: SPL_TOKEN_PROGRAM, type: "transferChecked" }]), "transfer");
+  assert.equal(kind([{ programId: TOKEN_2022_PROGRAM, type: "transferCheckedWithFee" }]), "transfer");
+  assert.equal(kind([{ programId: SPL_TOKEN_PROGRAM, type: "closeAccount" }]), "tx");
+  assert.equal(kind([{ programId: SYSTEM_PROGRAM, type: "transfer" }, { programId: ROUTER }]), "tx", "a transfer beside a program that nobody here knows");
+  assert.deepEqual(classifyTransaction(null), { action: "tx", actionLabel: "Transaction" });
+  assert.equal(classifyTransaction({ transaction: { message: { accountKeys: "none", instructions: 5 } } }).action, "tx");
+});
 
-  // Non-transfer SPL Token instruction (Approve / Burn) should not be misclassified as transfer
-  const burnEvent = classifyLogsNotification(
-    wallet,
-    makeLogsFrame({
-      signature: SIG_B,
-      slot: 345_681_001,
-      omitContext: true,
-      err: "InsufficientFunds",
-      logs: [
-        `Program ${SPL_TOKEN_PROGRAM} invoke [1]`,
-        "Program log: Instruction: Burn",
-        `Program ${SPL_TOKEN_PROGRAM} failed`,
-      ],
-    }),
-    1_750_000_004_500,
-  );
-  assert.ok(burnEvent);
-  assert.equal(burnEvent.action, "tx");
-  assert.equal(burnEvent.ok, false);
-  assert.equal(burnEvent.slot, 345_681_001);
+test("a line of the feed learns later that its transaction failed", () => {
+  const wallet = tracked(WALLET_A);
+  const [found] = whatIsNew([wallet], [readListed([row(SIG_A, 30)])], new Set(), new Set());
+  const line = activityOf(found, made([{ programId: PUMP }]));
+  assert.deepEqual([line.id, line.label, line.action, line.ok, line.timestamp], [`${WALLET_A}:${SIG_A}`, "Whale", "pump", null, 1_798_642_923_000]);
+  assert.equal(activityOf({ ...found, at: null }, null, 5).timestamp, 5);
 
-  // Malformed and unrelated WebSocket frames return null safely
-  const invalidFrames: unknown[] = [
-    null,
-    undefined,
-    "logsNotification",
-    42,
-    [],
-    { jsonrpc: "2.0", id: 1, result: 99 },
-    makeLogsFrame({ method: "accountNotification" }),
-    makeLogsFrame({ method: "slotNotification" }),
-    { jsonrpc: "2.0", method: "logsNotification", params: null },
-    { jsonrpc: "2.0", method: "logsNotification", params: { result: null } },
-    { jsonrpc: "2.0", method: "logsNotification", params: { result: { value: null } } },
-    makeLogsFrame({ signature: "" }),
-    makeLogsFrame({ signature: "short" }),
-    makeLogsFrame({ signature: "has space inside signature" }),
-    makeLogsFrame({ signature: "a".repeat(129) }),
-  ];
+  const feed = withActivity([], [line]);
+  assert.equal(withOutcomes(feed, [wallet], [readListed([row(SIG_A, 30)])]), feed, "nothing new, so the feed stays the same one");
+  const later = withOutcomes(feed, [wallet], [readListed([row(SIG_A, 30, { execVerified: true, err: { InstructionError: [0, "Custom"] } })])]);
+  assert.equal(later[0].ok, false);
+  assert.equal(withOutcomes(later, [wallet], [null])[0].ok, false);
+});
 
-  for (const frame of invalidFrames) {
-    assert.equal(classifyLogsNotification(wallet, frame, 1_750_000_005_000), null);
-  }
+test("the feed is in the order of the chain, and it has an end", () => {
+  const line = (slot: number) => activityOf({ wallet: tracked(WALLET_A), quiet: false, signature: SIG_A, slot, at: null, ok: null }, null, slot);
+  const feed = withActivity([line(5), line(3)], [line(4), line(9)]);
+  assert.deepEqual(feed.map(({ slot }) => slot), [9, 5, 4, 3]);
+  assert.equal(withActivity(Array.from({ length: MAX_TRACKED_EVENTS }, (_, i) => line(i)), [line(1_000)]).length, MAX_TRACKED_EVENTS);
 });
 
 // ============================================================================

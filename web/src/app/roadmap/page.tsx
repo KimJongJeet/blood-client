@@ -5,7 +5,7 @@ import { Roadmap } from "@/components/Roadmap";
 export const metadata: Metadata = {
   title: "Technical Roadmap | Blood Client",
   description:
-    "Shipped production systems across Blood Client P2P networking, sBPF SVM, Level 3 NVMe state, Blood RPC, and Jito MEV Shield — plus the remaining path to Turbine and full consensus.",
+    "What of Blood Client runs today, what is being built, and what comes after that.",
 };
 
 export default function At() {
@@ -13,7 +13,7 @@ export default function At() {
     <Page
       picture="roadmap"
       title="Technical Roadmap"
-      lead="Shipped production systems across client, SVM, Level 3 NVMe state, RPC, and Jito MEV — plus the remaining path to full consensus."
+      lead="What runs today, what is being built, and what comes after that."
     >
       <Roadmap full />
     </Page>
