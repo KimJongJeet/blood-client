@@ -10,8 +10,8 @@ const read = (folder, before = "") =>
 const node = read("node");
 const files = { ...node };
 for (const folder of ["amm/", "svm/", "state/src/", "web/src/lib/"]) Object.assign(files, read(folder, folder));
-// node/dig_main.blood is a program of its own, with constants of the same names as the node's.
-const source = Object.entries(node).filter(([name]) => name !== "dig_main.blood").map(([, text]) => text).join("\n");
+// The digger and the shelf are programs of their own, with constants of the same names as the node's.
+const source = Object.entries(node).filter(([name]) => !/^(dig|shelf)_main\.blood$/.test(name)).map(([, text]) => text).join("\n");
 const wrong = [];
 
 // Collect every `const NAME: TYPE = EXPR` in `node/*.blood` so expressions like `HEADER_MAX + RPC_SEED_MAX + 16` resolve cleanly.
