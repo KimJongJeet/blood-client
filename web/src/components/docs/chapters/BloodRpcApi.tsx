@@ -126,7 +126,7 @@ export async function BloodRpcApi() {
             ["An account that was just written", "at `context.slot`, up to a minute back"],
             ["Holders, accounts of a wallet or of a program", "at `context.slot`, up to a minute back"],
             ["How a transaction ended", "about a minute after its block, when two validators have told the same"],
-            ["Its balances, calls and logs", "a minute or two after its block, if what our engine saw fits the chain. So far that is about half of them"],
+            ["Its balances, calls and logs", "a minute or two after its block, if what our engine saw fits the chain. That is so for more than 99 of 100 transactions"],
             ["What we do not know exactly", "never guessed: the error `-32016`"],
           ])}
         />

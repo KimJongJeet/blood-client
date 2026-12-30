@@ -66,8 +66,9 @@ export function SvmAndState() {
         </P>
         <Source name="charge" />
         <P>
-          62 test vectors run against this machine. We wrote them ourselves, in the format of Firedancer, another client
-          of Solana. They lie in <C>svm/conformance</C>.
+          Firedancer, another client of Solana, keeps test vectors that every client has to pass: what goes in, and all that
+          has to come out. The 7,576 for system calls all agree with this machine, and so far 1,769 of the 1,955 for the
+          loader. 62 more are our own. One command in <C>svm/conformance</C> fetches the official ones and runs them.
         </P>
         <Callout look="open" title="Not there yet">
           <p>
