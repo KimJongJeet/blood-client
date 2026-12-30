@@ -14,6 +14,9 @@ export const OFFLINE_COMPILER_NOTICE =
   "Your own code cannot be compiled right now. The six programs of the studio still open and run.";
 const STUDIO_RATE_LIMIT_PER_MIN = 120;
 const PROXY_TIMEOUT_MS = 6_000;
+/** A step of the compiler may wait ten seconds for its turn and run for twenty: with less patience than this a busy compiler looks like none at all. */
+const WORK_TIMEOUT_MS = 45_000;
+export const maxDuration = 60;
 
 const FORBIDDEN_SANDBOX_TOKENS: readonly [string, string][] = [
   ["allow_ffi", "manifest escalation `allow_ffi` is forbidden in Blood Studio"],
@@ -193,7 +196,7 @@ async function proxyToStudioBackend(
   body?: unknown,
 ): Promise<{ status: number; data: unknown } | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), method === "POST" ? WORK_TIMEOUT_MS : PROXY_TIMEOUT_MS);
   try {
     const res = await fetch(resolveStudioEndpoint(compilerUrl, action), {
       method,

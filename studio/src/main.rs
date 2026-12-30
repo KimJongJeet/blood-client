@@ -103,7 +103,7 @@ fn error_status_for(err: &ValidationError) -> StatusCode {
     match err.code.as_str() {
         SANDBOX_UNAVAILABLE_CODE => StatusCode::SERVICE_UNAVAILABLE,
         "source_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited" | "studio_busy" => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::BAD_REQUEST,
     }
 }

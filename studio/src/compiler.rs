@@ -3,23 +3,38 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 pub const BLOOD_VERSION: &str = "0.0.23";
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
 pub const MAX_ELF_BYTES: usize = 256 * 1024;
 pub const MAX_CMD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-pub const HARD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one step of the pipeline may run. A build takes 2 to 5 seconds, and more than 10 when the machine is busy.
+pub const HARD_TIMEOUT: Duration = Duration::from_secs(20);
+/// What one process of the pipeline may take of the machine. The compiler needs a third of this memory. Its addresses are
+/// not limited: it reserves 2 GB of them and uses few.
+pub const PROCESS_LIMITS: &[&str] = &["--data=1073741824", "--cpu=20", "--fsize=67108864", "--core=0"];
+/// Processes of visitors that run at the same time. The others wait for their turn.
+pub const MAX_PARALLEL: usize = 3;
+pub const TURN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CACHE_ENTRIES: usize = 256;
 pub const RENT_LAMPORTS_PER_BYTE_YEAR: u64 = 6_960;
 pub const ACCOUNT_STORAGE_OVERHEAD: u64 = 128;
 pub const SANDBOX_UNAVAILABLE_CODE: &str = "SANDBOX_UNAVAILABLE";
 pub const SANDBOX_UNAVAILABLE_MESSAGE: &str =
     "SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is required; refusing unsandboxed execution";
+
+/// Checks the source and builds it in one sandbox. The build then finds the work of the check in the compiler's cache,
+/// which ends with the sandbox: without it the same build takes more than ten times as much of the processor.
+const CHECK_AND_BUILD: &str = r#""$0" check >&2 && exec "$0" build "$@""#;
+
+static TURNS: Semaphore = Semaphore::const_new(MAX_PARALLEL);
 
 /// Exact sBPF v3 linker script matching Solana's official v3 program layout.
 pub const PROGRAM_LD: &str = r#"/* The shape of a program of version 3, as in Solana's own compiler. */
@@ -1028,8 +1043,11 @@ pub fn build_bwrap_args(
         "--setenv".into(), "TMPDIR".into(), "/tmp".into(),
         "--setenv".into(), "HOME".into(), home,
         "--".into(),
-        program.to_string_lossy().to_string(),
+        "/usr/bin/prlimit".into(),
     ]);
+    out.extend(PROCESS_LIMITS.iter().map(|s| (*s).to_string()));
+    out.push("--".into());
+    out.push(program.to_string_lossy().to_string());
     out.extend(args.iter().map(|s| (*s).to_string()));
     out
 }
@@ -1066,6 +1084,21 @@ async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// What ran in the sandbox could write to the folder of its program, so a name in there may be a link to anywhere by now, or a pipe that
+/// never ends. The service, which stands outside, reads plain files only and never writes through a link.
+fn read_own(path: &Path, failure_code: &str) -> Result<Vec<u8>, ValidationError> {
+    std::fs::symlink_metadata(path)
+        .and_then(|meta| if meta.is_file() { std::fs::read(path) } else { Err(std::io::Error::other("not a plain file")) })
+        .map_err(|e| ValidationError { code: failure_code.into(), message: e.to_string() })
+}
+
+fn write_own(path: &Path, text: &str) -> Result<(), ValidationError> {
+    let _ = std::fs::remove_file(path);
+    std::fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|e| ValidationError { code: "sandbox_io".into(), message: e.to_string() })
+}
+
 async fn run_cmd_timeout(
     cfg: &ToolchainConfig,
     program: &Path,
@@ -1074,6 +1107,10 @@ async fn run_cmd_timeout(
     failure_code: &str,
 ) -> Result<(i32, String, String), ValidationError> {
     let bwrap_opt = cfg.resolve_sandbox()?;
+    let _turn = tokio::time::timeout(TURN_TIMEOUT, TURNS.acquire()).await.map_err(|_| ValidationError {
+        code: "studio_busy".into(),
+        message: "The compiler is busy with other programs. Try again in a few seconds.".into(),
+    })?;
 
     let mut cmd = match bwrap_opt {
         Some(bwrap) => {
@@ -1127,11 +1164,7 @@ async fn run_cmd_timeout(
                     err_handle.abort();
                     return Err(ValidationError {
                         code: "output_limit_exceeded".into(),
-                        message: format!(
-                            "process {} exceeded {} byte sandbox output limit",
-                            program.display(),
-                            MAX_CMD_OUTPUT_BYTES
-                        ),
+                        message: format!("A step of the build printed more than {MAX_CMD_OUTPUT_BYTES} bytes and was stopped."),
                     });
                 }
                 let e = err_handle
@@ -1161,11 +1194,7 @@ async fn run_cmd_timeout(
                     out_handle.abort();
                     return Err(ValidationError {
                         code: "output_limit_exceeded".into(),
-                        message: format!(
-                            "process {} exceeded {} byte sandbox output limit",
-                            program.display(),
-                            MAX_CMD_OUTPUT_BYTES
-                        ),
+                        message: format!("A step of the build printed more than {MAX_CMD_OUTPUT_BYTES} bytes and was stopped."),
                     });
                 }
                 let o = out_handle
@@ -1186,11 +1215,7 @@ async fn run_cmd_timeout(
             let _ = child.kill().await;
             return Err(ValidationError {
                 code: "output_limit_exceeded".into(),
-                message: format!(
-                    "process {} exceeded {} byte sandbox output limit",
-                    program.display(),
-                    MAX_CMD_OUTPUT_BYTES
-                ),
+                message: format!("A step of the build printed more than {MAX_CMD_OUTPUT_BYTES} bytes and was stopped."),
             });
         }
 
@@ -1212,11 +1237,7 @@ async fn run_cmd_timeout(
             let _ = child.kill().await;
             Err(ValidationError {
                 code: "sandbox_timeout".into(),
-                message: format!(
-                    "process {} exceeded {}s sandbox timeout",
-                    program.display(),
-                    HARD_TIMEOUT.as_secs()
-                ),
+                message: format!("A step of the build took longer than {} seconds and was stopped.", HARD_TIMEOUT.as_secs()),
             })
         }
     }
@@ -1374,10 +1395,11 @@ pub async fn compile_source(
     let ir_dir = dir.join("ir");
     let entry_sym = format!("{}.main", validated.entry_pkg);
     let ir_dir_s = ir_dir.to_string_lossy().to_string();
+    let blood_s = cfg.blood_bin.to_string_lossy().to_string();
     let (status, stdout, stderr) = run_cmd_timeout(
         cfg,
-        &cfg.blood_bin,
-        &["build", &entry_sym, "--target", "linux-arm64", "--emit", "ir", "-o", &ir_dir_s],
+        Path::new("/bin/sh"),
+        &["-c", CHECK_AND_BUILD, &blood_s, &entry_sym, "--target", "linux-arm64", "--emit", "ir", "-o", &ir_dir_s],
         dir,
         "blood_build_failed",
     )
@@ -1428,17 +1450,11 @@ pub async fn compile_source(
         });
     }
 
-    let linked_ir = std::fs::read_to_string(&linked_path).map_err(|e| ValidationError {
-        code: "ir_read_failed".into(),
-        message: e.to_string(),
-    })?;
+    let linked_ir = String::from_utf8_lossy(&read_own(&linked_path, "ir_read_failed")?).into_owned();
     let solana_ir = retarget_ir(&linked_ir);
     let solana_path = dir.join("solana.ll");
     let small_path = dir.join("small.ll");
-    std::fs::write(&solana_path, &solana_ir).map_err(|e| ValidationError {
-        code: "sandbox_io".into(),
-        message: e.to_string(),
-    })?;
+    write_own(&solana_path, &solana_ir)?;
 
     let solana_s = solana_path.to_string_lossy().to_string();
     let small_s = small_path.to_string_lossy().to_string();
@@ -1500,10 +1516,7 @@ pub async fn compile_source(
         });
     }
 
-    let opt_ir_raw = std::fs::read_to_string(&out_ll).map_err(|e| ValidationError {
-        code: "ir_read_failed".into(),
-        message: e.to_string(),
-    })?;
+    let opt_ir_raw = String::from_utf8_lossy(&read_own(&out_ll, "ir_read_failed")?).into_owned();
     if !opt_ir_raw.contains("@entrypoint(") {
         return Err(ValidationError {
             code: "missing_entrypoint".into(),
@@ -1525,10 +1538,7 @@ pub async fn compile_source(
     }
 
     let patched_ir = patch_ir_syscalls(&opt_ir_raw);
-    std::fs::write(&out_ll, &patched_ir).map_err(|e| ValidationError {
-        code: "sandbox_io".into(),
-        message: e.to_string(),
-    })?;
+    write_own(&out_ll, &patched_ir)?;
 
     let (st, _, err) = run_cmd_timeout(
         cfg,
@@ -1606,10 +1616,7 @@ pub async fn compile_source(
         });
     }
 
-    let so_bytes = std::fs::read(&out_so).map_err(|e| ValidationError {
-        code: "elf_read_failed".into(),
-        message: e.to_string(),
-    })?;
+    let so_bytes = read_own(&out_so, "elf_read_failed")?;
     let (_, objdump_out, _) = run_cmd_timeout(
         cfg,
         &cfg.solana_llvm_bin.join("llvm-objdump"),
@@ -1961,6 +1968,18 @@ pub fn main() {}
     }
 
     #[test]
+    fn the_service_follows_no_link_out_of_a_program_folder() {
+        let (inside, outside) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (link, other) = (inside.path().join("solana.ll"), outside.path().join("key"));
+        std::fs::write(&other, "secret").unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(read_own(&link, "ir_read_failed").unwrap_err().code, "ir_read_failed");
+        write_own(&link, "code").unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "secret");
+        assert_eq!(read_own(&link, "ir_read_failed").unwrap(), b"code");
+    }
+
+    #[test]
     fn bwrap_args_enforce_strong_isolation_flags() {
         let cfg = ToolchainConfig::from_env_lookup(|_| None);
         let args = build_bwrap_args(
@@ -1993,5 +2012,8 @@ pub fn main() {}
                 "build_bwrap_args must include {required}; got: {args:?}"
             );
         }
+        // Whatever runs in the sandbox is started by `prlimit`, with every limit.
+        let limited = [&["/usr/bin/prlimit"], PROCESS_LIMITS, &["--", "/usr/bin/true", "--flag"]].concat();
+        assert!(args.ends_with(&limited.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{args:?}");
     }
 }
