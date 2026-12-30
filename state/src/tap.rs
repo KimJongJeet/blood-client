@@ -1377,6 +1377,29 @@ struct BlockCommitterDeps {
     send_key: String,
 }
 
+/// So many proofs and shred leaves may wait to be written. That is a minute of blocks, and half a gigabyte.
+const MOST_WRITES_ASIDE: usize = 512;
+static WRITES_ASIDE: Semaphore = Semaphore::const_new(MOST_WRITES_ASIDE);
+static WRITE_ASIDE: Semaphore = Semaphore::const_new(1);
+
+/// Writes the proof or the shred leaves of a block, one after the other. They wait for the same lock anyway, and who
+/// waits for a lock in `spawn_blocking` holds one of the threads that all others need too: the store once stood still
+/// because all of them did.
+fn write_aside(slot: u64, write: impl FnOnce() -> Result<()> + Send + 'static) {
+    let Ok(place) = WRITES_ASIDE.try_acquire() else {
+        return warn!(slot, "a proof is not kept, too many wait to be written");
+    };
+    tokio::spawn(async move {
+        let _place = place;
+        let _turn = WRITE_ASIDE.acquire().await;
+        match tokio::task::spawn_blocking(write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(slot, error = %err, "failed to persist a proof into CF_PROOFS"),
+            Err(err) => warn!(slot, error = %err, "writing a proof panicked"),
+        }
+    });
+}
+
 /// Spawns a single dedicated ordered block-committer task consuming `BtapBlock`s from a bounded
 /// FIFO `mpsc::channel(BLOCK_COMMIT_QUEUE_CAPACITY)` so `run_tap_loop` never freezes reading
 /// `EARLY_SLOT` / `EARLY_BATCH` frames during RocksDB block persistence while strictly preserving
@@ -1672,30 +1695,12 @@ pub async fn run_tap_loop(
                                         hub.publish_slot_abort(slot, parent_slot, reason);
                                     }
                                     BtapFrame::BlockProof(proof) => {
-                                        let db_proof = Arc::clone(&db);
-                                        tokio::task::spawn_blocking(move || {
-                                            if let Err(err) = db_proof.put_block_proof(&proof) {
-                                                warn!(
-                                                    slot = proof.slot,
-                                                    error = %err,
-                                                    "failed to persist BSHM BLOCK_PROOF into CF_PROOFS"
-                                                );
-                                            }
-                                        });
+                                        let db = Arc::clone(&db);
+                                        write_aside(proof.slot, move || db.put_block_proof(&proof).map(drop));
                                     }
                                     BtapFrame::BlockShreds { slot, payload } => {
-                                        let db_shreds = Arc::clone(&db);
-                                        tokio::task::spawn_blocking(move || {
-                                            if let Err(err) =
-                                                db_shreds.put_block_shred_leaves(slot, &payload)
-                                            {
-                                                warn!(
-                                                    slot,
-                                                    error = %err,
-                                                    "failed to persist BSHM BLOCK_SHREDS into CF_PROOFS"
-                                                );
-                                            }
-                                        });
+                                        let db = Arc::clone(&db);
+                                        write_aside(slot, move || db.put_block_shred_leaves(slot, &payload));
                                     }
                                     BtapFrame::Block(block) => {
                                         if !tap_early && hub.has_processed_subs() {
@@ -1847,31 +1852,13 @@ pub async fn run_tap_loop(
                                     }
                                     Ok(Some(BtapFrame::BlockProof(proof))) => {
                                         backoff_ms = 500;
-                                        let db_proof = Arc::clone(&db);
-                                        tokio::task::spawn_blocking(move || {
-                                            if let Err(err) = db_proof.put_block_proof(&proof) {
-                                                warn!(
-                                                    slot = proof.slot,
-                                                    error = %err,
-                                                    "failed to persist HTTP BTAP BLOCK_PROOF into CF_PROOFS"
-                                                );
-                                            }
-                                        });
+                                        let db = Arc::clone(&db);
+                                        write_aside(proof.slot, move || db.put_block_proof(&proof).map(drop));
                                     }
                                     Ok(Some(BtapFrame::BlockShreds { slot, payload })) => {
                                         backoff_ms = 500;
-                                        let db_shreds = Arc::clone(&db);
-                                        tokio::task::spawn_blocking(move || {
-                                            if let Err(err) =
-                                                db_shreds.put_block_shred_leaves(slot, &payload)
-                                            {
-                                                warn!(
-                                                    slot,
-                                                    error = %err,
-                                                    "failed to persist HTTP BTAP BLOCK_SHREDS into CF_PROOFS"
-                                                );
-                                            }
-                                        });
+                                        let db = Arc::clone(&db);
+                                        write_aside(slot, move || db.put_block_shred_leaves(slot, &payload));
                                     }
                                     Ok(Some(BtapFrame::Block(block))) => {
                                         backoff_ms = 500;
@@ -1976,6 +1963,36 @@ mod tests {
         raw.push(ix_data.len() as u8);
         raw.extend_from_slice(ix_data);
         raw
+    }
+
+    #[test]
+    fn proofs_that_wait_leave_the_threads_to_others() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().max_blocking_threads(2).enable_all().build().unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        runtime.block_on(async {
+            for slot in 0..6 {
+                let (wait, written) = (Arc::clone(&wait), Arc::clone(&written));
+                write_aside(slot, move || {
+                    wait.lock().unwrap().recv()?;
+                    written.lock().unwrap().push(slot);
+                    Ok(())
+                });
+            }
+            // The first one is stuck. Everything else that needs a thread goes on.
+            for _ in 0..20 {
+                let other = tokio::task::spawn_blocking(|| 1);
+                tokio::time::timeout(Duration::from_secs(10), other).await.expect("no thread is free").unwrap();
+            }
+            (0..6).for_each(|_| go.send(()).unwrap());
+            while written.lock().unwrap().len() < 6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let mut written = written.lock().unwrap().clone();
+        written.sort_unstable();
+        assert_eq!(written, [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

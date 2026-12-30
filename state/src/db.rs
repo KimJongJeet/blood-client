@@ -56,6 +56,8 @@ const CF_PROOFS: &str = "proofs";
 
 /// Bounded rolling retention window for `CF_PROOFS` (last 20,000 slots, auto-pruned).
 pub const MAX_STORED_PROOF_SLOTS: u64 = 20_000;
+/// The shred leaves of more slots than that are deleted as one range.
+const MOST_SINGLE_DELETES: u64 = 1_000;
 
 const ALL_CFS: [&str; 12] = [
     CF_ACCOUNTS,
@@ -1718,6 +1720,8 @@ pub struct StateDb {
     indexed_slot: AtomicU64,
     latest_proof_slot: AtomicU64,
     proofs_count: AtomicU64,
+    /// No proof and no shred leaves are left below this slot. Changed only under `proof_write_lock`.
+    proofs_from: AtomicU64,
     accounts_count: AtomicU64,
     owner_tokens_count: AtomicU64,
     blocks_count: AtomicU64,
@@ -1793,7 +1797,7 @@ impl StateDb {
             .with_context(|| format!("failed to open rocksdb at {}", path.display()))?;
         let account_set = fastload::AccountSet::open(&db, cf_options)?;
 
-        let (latest_proof_slot, proofs_count) = count_block_proofs(&db)?;
+        let (first_proof_slot, latest_proof_slot, proofs_count) = count_block_proofs(&db)?;
 
         let (
             snapshot_ready,
@@ -1879,6 +1883,10 @@ impl StateDb {
             indexed_slot: AtomicU64::new(indexed_slot),
             latest_proof_slot: AtomicU64::new(latest_proof_slot),
             proofs_count: AtomicU64::new(proofs_count),
+            // Leaves can lie there without a proof, but none before the window.
+            proofs_from: AtomicU64::new(
+                first_proof_slot.min(latest_proof_slot.saturating_sub(MAX_STORED_PROOF_SLOTS)),
+            ),
             accounts_count: AtomicU64::new(accounts_count),
             owner_tokens_count: AtomicU64::new(owner_tokens_count),
             blocks_count: AtomicU64::new(blocks_count),
@@ -4963,73 +4971,56 @@ impl StateDb {
         proof: &crate::proof::StoredBlockProof,
         max_slots: u64,
     ) -> Result<u64> {
-        let cap = max_slots.max(1);
         let encoded = bincode::serialize(proof).context("failed to encode StoredBlockProof")?;
-        let cf_proofs = self.cf(CF_PROOFS)?;
-        let slot_key = proof.slot.to_be_bytes();
+        let key = proof.slot.to_be_bytes();
 
         let _guard = self
             .proof_write_lock
             .lock()
             .map_err(|_| anyhow!("state db proof write lock poisoned"))?;
 
-        let existed = self.db.get_cf(&cf_proofs, slot_key)?.is_some();
-        let prev_latest = self.latest_proof_slot.load(Ordering::Relaxed);
-        let new_latest = prev_latest.max(proof.slot);
-        let mut count = if existed {
-            self.proofs_count.load(Ordering::Relaxed)
-        } else {
-            self.proofs_count.load(Ordering::Relaxed).saturating_add(1)
-        };
+        let is_new = self.db.get_cf(&self.cf(CF_PROOFS)?, key)?.is_none();
+        let newest = self.latest_proof_slot.load(Ordering::Relaxed).max(proof.slot);
+        let pruned = self.put_proof_row(proof.slot, &key, &encoded, newest, max_slots)?;
+        let count = self.proofs_count.load(Ordering::Relaxed) + u64::from(is_new);
+        self.latest_proof_slot.store(newest, Ordering::Release);
+        self.proofs_count.store(count.saturating_sub(pruned), Ordering::Release);
+        Ok(pruned)
+    }
 
+    /// Writes a row that belongs to `slot` and deletes the proofs and shred leaves that are out of the window of
+    /// `cap` slots up to `newest`. Returns how many proofs that were. `proof_write_lock` must be held.
+    ///
+    /// Nothing below `proofs_from` is looked at. The leaves of a block are half a megabyte, and what is deleted
+    /// lies in the files until a compaction comes by: an iterator would read all of it, to step over it. For the
+    /// same reason the leaves are deleted by their slot, without a look whether there are any.
+    fn put_proof_row(&self, slot: u64, key: &[u8], row: &[u8], newest: u64, cap: u64) -> Result<u64> {
+        let cf = self.cf(CF_PROOFS)?;
+        let from = self.proofs_from.load(Ordering::Relaxed);
+        let to = (newest + 1).saturating_sub(cap.max(1));
         let mut batch = WriteBatch::default();
-        batch.put_cf(&cf_proofs, slot_key, &encoded);
-
-        let cutoff = new_latest.saturating_sub(cap);
-        let mut pruned: u64 = 0;
-
-        if cutoff > 0 || count > cap {
-            for item in self.db.iterator_cf(&cf_proofs, IteratorMode::Start) {
-                let (k, _) = item?;
-                if k.len() != 8 {
-                    continue;
-                }
-                let s = u64::from_be_bytes(k.as_ref().try_into().unwrap());
-                if s == proof.slot {
-                    continue;
-                }
-                if s <= cutoff || count > cap {
-                    batch.delete_cf(&cf_proofs, &k);
-                    batch.delete_cf(&cf_proofs, block_shred_leaves_key(s));
+        let mut pruned = 0;
+        if from < to {
+            let mut ropts = ReadOptions::default();
+            ropts.set_iterate_upper_bound(to.to_be_bytes());
+            let start = from.to_be_bytes();
+            for row in self.db.iterator_cf_opt(&cf, ropts, IteratorMode::From(&start, Direction::Forward)) {
+                let (old, _) = row?;
+                if old.len() == 8 && *old != slot.to_be_bytes() {
+                    batch.delete_cf(&cf, &old);
                     pruned += 1;
-                    count = count.saturating_sub(1);
-                } else {
-                    break;
                 }
             }
-            if cutoff > 0 {
-                let start_shreds = block_shred_leaves_key(0);
-                for item in self
-                    .db
-                    .iterator_cf(&cf_proofs, IteratorMode::From(&start_shreds, Direction::Forward))
-                {
-                    let (k, _) = item?;
-                    if k.len() != 9 || k[0] != BLOCK_SHRED_LEAVES_PREFIX {
-                        break;
-                    }
-                    let s = u64::from_be_bytes(k[1..9].try_into().unwrap());
-                    if s <= cutoff {
-                        batch.delete_cf(&cf_proofs, &k);
-                    } else {
-                        break;
-                    }
-                }
+            if to - from <= MOST_SINGLE_DELETES {
+                (from..to).for_each(|old| batch.delete_cf(&cf, block_shred_leaves_key(old)));
+            } else {
+                batch.delete_range_cf(&cf, block_shred_leaves_key(from), block_shred_leaves_key(to));
             }
         }
-
+        // Behind the deletes, so that a row that comes too late is there until the next one.
+        batch.put_cf(&cf, key, row);
         self.db.write(batch)?;
-        self.latest_proof_slot.store(new_latest, Ordering::Release);
-        self.proofs_count.store(count, Ordering::Release);
+        self.proofs_from.store(from.max(to).min(slot), Ordering::Relaxed);
         Ok(pruned)
     }
 
@@ -5115,46 +5106,14 @@ impl StateDb {
         raw: &[u8],
         max_slots: u64,
     ) -> Result<u64> {
-        let cap = max_slots.max(1);
-        let cf_proofs = self.cf(CF_PROOFS)?;
-        let key = block_shred_leaves_key(slot);
-
         let _guard = self
             .proof_write_lock
             .lock()
             .map_err(|_| anyhow!("state db proof write lock poisoned"))?;
 
-        let mut batch = WriteBatch::default();
-        batch.put_cf(&cf_proofs, key, raw);
-
         let newest = self.latest_proof_slot.load(Ordering::Relaxed).max(slot);
-        let cutoff = newest.saturating_sub(cap);
-        let mut pruned: u64 = 0;
-
-        if cutoff > 0 {
-            let start_shreds = block_shred_leaves_key(0);
-            for item in self
-                .db
-                .iterator_cf(&cf_proofs, IteratorMode::From(&start_shreds, Direction::Forward))
-            {
-                let (k, _) = item?;
-                if k.len() != 9 || k[0] != BLOCK_SHRED_LEAVES_PREFIX {
-                    break;
-                }
-                let s = u64::from_be_bytes(k[1..9].try_into().unwrap());
-                if s == slot {
-                    continue;
-                }
-                if s <= cutoff {
-                    batch.delete_cf(&cf_proofs, &k);
-                    pruned += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        self.db.write(batch)?;
+        let pruned = self.put_proof_row(slot, &block_shred_leaves_key(slot), raw, newest, max_slots)?;
+        self.proofs_count.fetch_sub(pruned, Ordering::Release);
         Ok(pruned)
     }
 
@@ -6702,26 +6661,29 @@ fn parse_proof_signer_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
-#[inline]
-/// The newest slot with a block proof, and how many slots have one. The iterator ends before the shred leaves:
-/// they lie behind the proofs, are 300 times as large, and a start has no use for them.
-fn count_block_proofs(db: &DB) -> Result<(u64, u64)> {
+/// The oldest and the newest slot with a block proof, and how many slots have one. The iterator ends before the
+/// shred leaves: they lie behind the proofs, are 300 times as large, and a start has no use for them.
+fn count_block_proofs(db: &DB) -> Result<(u64, u64, u64)> {
     let cf = db
         .cf_handle(CF_PROOFS)
         .ok_or_else(|| anyhow!("missing proofs column family"))?;
     let mut ropts = ReadOptions::default();
     ropts.set_iterate_upper_bound(vec![BLOCK_SHRED_LEAVES_PREFIX]);
-    let (mut latest, mut count) = (0, 0);
+    let (mut first, mut latest, mut count) = (0, 0, 0);
     for item in db.iterator_cf_opt(&cf, ropts, IteratorMode::Start) {
         let (k, _) = item?;
         if let Ok(slot) = <[u8; 8]>::try_from(k.as_ref()) {
             latest = u64::from_be_bytes(slot);
+            if count == 0 {
+                first = latest;
+            }
             count += 1;
         }
     }
-    Ok((latest, count))
+    Ok((first, latest, count))
 }
 
+#[inline]
 fn block_shred_leaves_key(slot: u64) -> [u8; 9] {
     let mut key = [0u8; 9];
     key[0] = BLOCK_SHRED_LEAVES_PREFIX;
@@ -9320,6 +9282,85 @@ mod tests {
         drop(db);
         let db = StateDb::open(dir.path(), 8).unwrap();
         assert_eq!((db.latest_proof_slot(), db.proofs_count()), (139, 40));
+    }
+
+    fn proof_of(slot: u64) -> crate::proof::StoredBlockProof {
+        crate::proof::StoredBlockProof {
+            slot,
+            parent_slot: slot - 1,
+            made_ms: 0,
+            sig_count: 1,
+            leader: [1; 32],
+            block_id: [2; 32],
+            bank_hash: [3; 32],
+            last_blockhash: [4; 32],
+            fec_sets: Vec::new(),
+        }
+    }
+
+    /// The slots with a proof and those with shred leaves.
+    fn proofs_in(db: &StateDb) -> (Vec<u64>, Vec<u64>) {
+        let (mut proofs, mut leaves) = (Vec::new(), Vec::new());
+        for row in db.db.iterator_cf(&db.cf(CF_PROOFS).unwrap(), IteratorMode::Start) {
+            let key = row.unwrap().0;
+            let slot = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+            if key.len() == 8 { &mut proofs } else { &mut leaves }.push(slot);
+        }
+        (proofs, leaves)
+    }
+
+    #[test]
+    fn proofs_that_were_deleted_are_not_looked_at_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        let put = |db: &StateDb, slot| {
+            db.put_block_shred_leaves_with_cap(slot, &[7; 1_000], 5).unwrap();
+            db.put_block_proof_with_cap(&proof_of(slot), 5).unwrap();
+        };
+        (100..120).for_each(|slot| put(&db, slot));
+        // They lie where everything is deleted already. Who finds them has walked over all that, for every block.
+        let cf = db.cf(CF_PROOFS).unwrap();
+        db.db.put_cf(&cf, 101u64.to_be_bytes(), [1]).unwrap();
+        db.db.put_cf(&cf, block_shred_leaves_key(101), [1]).unwrap();
+        (120..125).for_each(|slot| put(&db, slot));
+        let kept = vec![101, 120, 121, 122, 123, 124];
+        assert_eq!(proofs_in(&db), (kept.clone(), kept));
+        assert_eq!((db.latest_proof_slot(), db.proofs_count()), (124, 5));
+    }
+
+    #[test]
+    fn only_the_window_of_proofs_is_kept_whatever_comes_in_which_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        let leaves = |db: &StateDb, slot| db.put_block_shred_leaves_with_cap(slot, &[7], 5).unwrap();
+        let proof = |db: &StateDb, slot| db.put_block_proof_with_cap(&proof_of(slot), 5).unwrap();
+        for slot in [100, 101, 103, 104, 106] {
+            leaves(&db, slot);
+            proof(&db, slot);
+        }
+        assert_eq!(proofs_in(&db), (vec![103, 104, 106], vec![103, 104, 106]));
+        // The same block once more, and leaves that are ahead of their proof.
+        assert_eq!(proof(&db, 106), 0);
+        assert_eq!(leaves(&db, 108), 1);
+        assert_eq!(proofs_in(&db), (vec![104, 106], vec![104, 106, 108]));
+        assert_eq!((db.latest_proof_slot(), db.proofs_count()), (106, 2));
+        // One that comes far too late is gone with the next one.
+        proof(&db, 50);
+        leaves(&db, 51);
+        proof(&db, 109);
+        assert_eq!(proofs_in(&db), (vec![106, 109], vec![106, 108]));
+        assert_eq!(db.proofs_count(), 2);
+        // After a hole that is longer than the list of single deletes, and after a start.
+        leaves(&db, 109 + 3 * MOST_SINGLE_DELETES);
+        assert_eq!(proofs_in(&db), (vec![], vec![109 + 3 * MOST_SINGLE_DELETES]));
+        let slot = 109 + 3 * MOST_SINGLE_DELETES;
+        proof(&db, slot);
+        drop(db);
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        assert_eq!((db.latest_proof_slot(), db.proofs_count()), (slot, 1));
+        proof(&db, slot + 6);
+        assert_eq!(proofs_in(&db), (vec![slot + 6], vec![]));
+        assert_eq!(db.proofs_count(), 1);
     }
 
     #[test]

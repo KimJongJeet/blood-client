@@ -2055,6 +2055,8 @@ impl StateDb {
         let second = !set.second.load(Ordering::Acquire);
         let meta = self.cf(CF_META)?;
         batch.put_cf(&meta, META_ACCOUNT_SET, [second as u8]);
+        // A store that was ready before is hours behind now, until the layers lie on the new load.
+        batch.put_cf(&meta, META_SNAPSHOT_READY, [0u8]);
         batch.put_cf(&meta, META_ACCOUNTS_COUNT, report.accounts.to_le_bytes());
         batch.put_cf(&meta, META_OWNER_TOKENS_COUNT, report.token_accounts.to_le_bytes());
         batch.put_cf(&meta, META_STAKE_VOTE_MIRRORED, [1u8]);
@@ -2063,6 +2065,7 @@ impl StateDb {
         wopts.set_sync(true);
         self.db.write_opt(batch, &wopts)?;
 
+        self.snapshot_ready.store(false, Ordering::Release);
         set.second.store(second, Ordering::Release);
         self.accounts_count.store(report.accounts, Ordering::Release);
         self.owner_tokens_count
@@ -2698,6 +2701,20 @@ mod tests {
         load(io::empty(), &db, SLOT, &|_| {}).unwrap();
         assert_indexes_fit(&db);
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn a_store_that_was_ready_waits_for_the_layers_after_another_hand_over() {
+        let archive = archive(&some_appendvecs(10)[..4]);
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        load_small(&db, &archive).unwrap();
+        db.set_snapshot_ready(SLOT).unwrap();
+        load_small(&db, &archive).unwrap();
+        assert!(!db.is_snapshot_ready());
+        assert_indexes_fit(&db);
+        drop(db);
+        assert!(!StateDb::open(dir.path(), 64).unwrap().is_snapshot_ready());
     }
 
     #[test]
