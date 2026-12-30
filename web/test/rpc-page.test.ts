@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { askRpc, readAnswer } from "../src/lib/ask-rpc.ts";
-import { METHODS } from "../src/lib/methods.ts";
+import { findMethods, METHODS } from "../src/lib/methods.ts";
 import { slotIn } from "../src/lib/slots.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -75,6 +75,15 @@ test("every drop on the wall is a method that our server knows, once", () => {
   assert.deepEqual(of("getAsset").params("mint"), { id: "mint" });
   assert.deepEqual(of("getMultipleAccounts").params("a, b"), [["a", "b"], { encoding: "base64" }]);
   assert.throws(() => of("blood_verifyGroth16").params("{"));
+});
+
+test("a method is found by any part of its name, and what begins like it comes first", () => {
+  const found = (text: string) => findMethods(text).map((i) => METHODS[i].name);
+  assert.equal(found("getProgramAccounts")[0], "getProgramAccounts");
+  assert.equal(found("program accounts")[0], "getProgramAccounts");
+  assert.equal(found("BLOCK")[0], "getBlock");
+  assert.ok(found("token").length > 3 && found("token").every((name) => /token/i.test(name)));
+  assert.deepEqual([found(""), found("  "), found("nothing like it")], [[], [], []]);
 });
 
 test("only a slot message of the socket is a slot", () => {

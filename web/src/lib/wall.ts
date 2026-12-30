@@ -1,5 +1,6 @@
 // The wall of /rpc: a drop for every method of our RPC. They hang from pipes, swell under the pointer, and the one that is
-// chosen turns to bone. One that is clicked falls, and another grows in its place.
+// chosen turns to bone. One that is clicked falls, and another grows in its place. While somebody looks for a method, only what
+// fits is lit.
 
 import { Field } from "./pixels";
 
@@ -7,8 +8,8 @@ import { Field } from "./pixels";
 export const CELL = { wide: 20, high: 22, dot: 3 };
 const GRAVITY = 260;
 const SIZES = [3, 5, 7, 9, 11, 13];
-/** Inks of a drop: its light, body and shade, for one at rest, under the pointer, and chosen. */
-const TINTS = [[10, 8, 7, 6], [12, 9, 8, 7], [13, 12, 11, 10]];
+/** Inks of a drop: its light, body and shade, for one at rest, under the pointer or found, chosen, and one that does not fit. */
+const TINTS = [[10, 8, 7, 6], [12, 9, 8, 7], [13, 12, 11, 10], [5, 4, 3, 3]];
 
 const shapes = new Map<number, Field>();
 /** A drop as wide as this, straight on. */
@@ -37,6 +38,8 @@ function drop(wide: number, tint: number): Field {
 export class Wall {
   chosen = 0;
   over: number | null = null;
+  /** Those that fit what is typed. */
+  found: number[] | null = null;
   private grown: number[] = [];
   private falls: { x: number; y: number; fast: number; tint: number }[] = [];
   private splashes: { x: number; age: number }[] = [];
@@ -72,9 +75,9 @@ export class Wall {
     for (let i = 0; i < this.count; i++) {
       this.grown[i] = Math.min(this.grown[i] + step * 1.1, 1);
       if (this.grown[i] <= 0) continue;
-      const tint = i === this.chosen ? 2 : i === this.over ? 1 : 0;
+      const tint = this.found ? (i === this.over ? 2 : this.found.includes(i) ? 1 : 3) : i === this.chosen ? 2 : i === this.over ? 1 : 0;
       const breath = 0.9 + 0.1 * Math.sin(seconds * 1.3 + i * 1.7);
-      const size = tint ? 5 : Math.min(Math.floor(this.grown[i] * breath * 4.9), 4);
+      const size = tint === 3 ? 2 : tint ? 5 : Math.min(Math.floor(this.grown[i] * breath * 4.9), 4);
       const shape = drop(SIZES[size], tint);
       const [x, y] = spot(i);
       field.lay(shape, x + ((CELL.wide - shape.width) >> 1), y + 3);

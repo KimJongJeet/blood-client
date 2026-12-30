@@ -88,3 +88,18 @@ export const METHODS: readonly Method[] = [
   bare("blood_getExplorerOverview"),
   one("blood_verifyGroth16", "Parameters", (value) => JSON.parse(value)),
 ];
+
+const letters = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/** The places in `METHODS` of those that somebody may mean: what begins like it first, with or without its "get". */
+export function findMethods(text: string): number[] {
+  const wanted = letters(text);
+  if (!wanted) return [];
+  return METHODS.map(({ name }, i) => {
+    const plain = letters(name);
+    return { i, at: Math.min(...[plain, plain.replace(/^(get|blood)/, "")].map((one) => one.indexOf(wanted)).filter((at) => at >= 0)), over: plain.length - wanted.length };
+  })
+    .filter(({ at }) => at !== Infinity)
+    .sort((a, b) => a.at - b.at || a.over - b.over || a.i - b.i)
+    .map(({ i }) => i);
+}
