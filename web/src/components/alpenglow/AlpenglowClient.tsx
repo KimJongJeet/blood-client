@@ -3,9 +3,12 @@
 import NumberFlow from "@number-flow/react";
 import { useCallback, useEffect, useState } from "react";
 import { Figures } from "@/components/Figures";
+import { Leader } from "@/components/Leader";
 import { Panorama } from "@/components/Panorama";
+import { BlockLink, Facts, Proof } from "@/components/Proof";
 import { Beacons } from "@/lib/beacons";
 import { atNode } from "@/lib/door";
+import { count, short } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
 
@@ -628,6 +631,7 @@ export function formatFailureProb(prob: number): string {
 // --- PURE_TESTABLE_END ---
 
 const POLL_MS = 2_500;
+const ROWS = 6;
 
 export function AlpenglowClient() {
   const [seen, setSeen] = useState<AlpenglowSnapshot>(() => normalizeAlpenglowSnapshot(null, null, null));
@@ -681,6 +685,27 @@ export function AlpenglowClient() {
           [seen.blsValidatorsLoaded ? <NumberFlow key="ready" value={seen.blsValidatorsLoaded} /> : "…", "validators ready"],
         ]}
       />
+
+      <div className="mt-5 grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[minmax(0,1.42fr)_minmax(0,1fr)]">
+        <Proof
+          title="Block by block"
+          heads={[["Block"], ["Leader"], ["Today", "text-right"], ["Over the fires", "text-right max-sm:hidden"]]}
+          columns="grid-cols-[6.6rem_minmax(0,1fr)_4rem] sm:grid-cols-[6.6rem_minmax(0,1fr)_5rem_8rem]"
+          rows={ROWS}
+          lines={seen.recentSlots.slice(0, ROWS + 1).map(({ slot, leader, turbineMs, rotorMs }) => ({ key: `${slot}`, cells: [<BlockLink key="block" slot={slot} />, <Leader key="leader" name={leader} />, `${turbineMs} ms`, `${rotorMs} ms`] }))}
+        />
+        <Facts
+          title="Who is ready"
+          items={[
+            ["Epoch", seen.epoch ? count(seen.epoch) : null],
+            ["Validators", seen.totalValidators ? `${count(seen.blsValidatorsLoaded)} of ${count(seen.totalValidators)}` : null],
+            ["Their stake", seen.activeStakeSol ? `${count(Math.round(seen.activeStakeSol))} SOL` : null],
+            ["Pieces of a block", count(ROTOR_TOTAL_SHREDS)],
+            ["Enough to rebuild it", count(ROTOR_REQUIRED_SHREDS)],
+            ["Root of the set", seen.validatorSetRoot ? <span title={seen.validatorSetRoot}>{short(seen.validatorSetRoot, 6)}</span> : null],
+          ]}
+        />
+      </div>
     </>
   );
 }

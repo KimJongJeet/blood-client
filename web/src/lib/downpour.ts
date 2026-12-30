@@ -17,7 +17,9 @@ const SPLASHES = 80;
 /** Seconds that a window stays lit. */
 const LIT = 9;
 
-type Due = { at: number; data: number; coding: number; whole: boolean; heavy: boolean };
+/** A shred that came in: of which block, its place in it, who sent it, and milliseconds after the first one of its block. */
+export type Fallen = { slot: number; shred: number; leader: string; after: number };
+type Due = { at: number; data: number; coding: number; whole: boolean; heavy: boolean; fallen: Fallen | null };
 
 export class Downpour implements Show {
   glow = 8.6;
@@ -25,6 +27,8 @@ export class Downpour implements Show {
   drops = 0;
   /** Shreds that fell into the glass. */
   caught = 0;
+  /** The last one that fell. */
+  last: Fallen | null = null;
 
   private due: Due[] = [];
   private known = new Set<string>();
@@ -50,19 +54,19 @@ export class Downpour implements Show {
 
   /** What the node wrote down about the newest blocks. */
   hear(arrivals: Arrival[], echo: Echo) {
-    for (const { slot, sets, whole, transactions } of arrivals) {
-      for (const { index, from, pieces, coding } of sets) {
+    for (const { slot, leader, sets, first, whole, transactions } of arrivals) {
+      for (const { index, from, pieces, coding, shred } of sets) {
         const key = `${slot}/${index}`;
         if (this.known.has(key)) continue;
         this.known.add(key);
-        this.due.push({ at: echo.at(from), data: pieces - coding, coding, whole: false, heavy: false });
+        this.due.push({ at: echo.at(from), data: pieces - coding, coding, whole: false, heavy: false, fallen: { slot, shred, leader, after: (from - first!) * 1000 } });
       }
       if (whole === null || this.known.has(`${slot}`)) continue;
       this.known.add(`${slot}`);
       // The fullest block of the last forty strikes the tower.
       const heavy = this.sizes.length > 12 && transactions > Math.max(...this.sizes);
       this.sizes = [...this.sizes, transactions].slice(-40);
-      this.due.push({ at: echo.at(whole), data: 0, coding: 0, whole: true, heavy });
+      this.due.push({ at: echo.at(whole), data: 0, coding: 0, whole: true, heavy, fallen: null });
     }
     if (this.known.size > 6_000) this.known = new Set([...this.known].slice(-3_000));
     this.due.sort((a, b) => a.at - b.at);
@@ -104,7 +108,7 @@ export class Downpour implements Show {
 
   private arrive(seconds: number) {
     let done = 0;
-    for (const { at, data, coding, whole, heavy } of this.due) {
+    for (const { at, data, coding, whole, heavy, fallen } of this.due) {
       if (at > seconds) break;
       done++;
       // Whoever comes back to the page after a while does not get the rain of a whole minute at once.
@@ -114,6 +118,7 @@ export class Downpour implements Show {
         this.light(at);
         if (heavy && !late && seconds - this.bolt.since > 5) this.bolt = { since: seconds, aside: (noise(this.ticks) - 0.3) * 90, seed: this.ticks };
       } else if (!late) {
+        this.last = fallen;
         this.rest[0] += data;
         this.rest[1] += coding;
         for (; this.rest[0] >= DROP; this.rest[0] -= DROP) this.drip(0);

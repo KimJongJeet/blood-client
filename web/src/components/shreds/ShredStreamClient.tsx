@@ -4,10 +4,10 @@ import NumberFlow from "@number-flow/react";
 import { Check, Copy } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { Figures } from "@/components/Figures";
-import { Fold } from "@/components/Fold";
 import { VenueMark } from "@/components/icons/BrandIcons";
 import { TerminalGlyph } from "@/components/icons/TerminalIcons";
 import { Panorama } from "@/components/Panorama";
+import { Falling } from "@/components/shreds/Falling";
 import { ARRIVALS_URL, Echo, pace, readArrivals } from "@/lib/arrivals";
 import { toClipboard } from "@/lib/clipboard";
 import { atNode } from "@/lib/door";
@@ -605,9 +605,10 @@ export function ShredStreamClient() {
           [<NumberFlow key="caught" value={caught} locales="en-US" />, "in your glass"],
         ]}
       />
-      <Fold name="Connect">
+      <div className="mt-5 grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[minmax(0,1.42fr)_minmax(0,1fr)]">
         <Connect />
-      </Fold>
+        <Falling rain={rain} />
+      </div>
     </>
   );
 }
@@ -644,10 +645,11 @@ function Connect() {
   const [language, setLanguage] = useState<MigrationLang>("rust");
   const [done, copy] = useCopied();
   const code = buildMigrationSnippets(only)[language];
-  const big = (on: boolean) => `flex h-[52px] items-center gap-3 rounded-[13px] px-4 text-[17px] font-semibold transition-colors ${on ? "bg-bone text-[#a90f1b]" : "bg-white/8 text-white hover:bg-white/14"}`;
+  const big = (on: boolean) => `flex h-[50px] items-center gap-2.5 rounded-[13px] px-4 text-[17px] font-semibold transition-colors ${on ? "bg-bone text-[#a90f1b]" : "bg-white/8 text-white hover:bg-white/14"}`;
   return (
-    <>
-      <div className="flex flex-wrap gap-2.5">
+    <section className="card p-5 sm:p-8">
+      <h2 className="font-display text-[28px] leading-[1.13]">Connect</h2>
+      <div className="mt-5 flex flex-wrap gap-2.5">
         <button type="button" aria-pressed={!only.length} onClick={() => setOnly([])} className={big(!only.length)}>Everything</button>
         {SHRED_PROGRAMS.map(({ id, shortLabel }) => {
           const on = only.includes(id);
@@ -658,7 +660,7 @@ function Connect() {
           );
         })}
       </div>
-      <div className="mt-7 flex items-center justify-between gap-4">
+      <div className="mt-5 flex items-center justify-between gap-4">
         <div className="flex gap-5">
           {LANGUAGES.map(([key, name]) => (
             <button key={key} type="button" aria-pressed={language === key} onClick={() => setLanguage(key)} className={`h-11 text-[18px] font-semibold ${language === key ? "text-white" : "text-white/50 hover:text-white"}`}>{name}</button>
@@ -667,6 +669,6 @@ function Connect() {
         <button type="button" onClick={() => copy(code)} className="h-11 text-[17px] font-semibold text-accent hover:text-white">{done ? "Copied" : "Copy"}</button>
       </div>
       <pre className="mt-2 overflow-x-auto rounded-[13px] bg-black p-5 font-mono text-[15px] leading-[1.7] text-[#ffdac8]">{code}</pre>
-    </>
+    </section>
   );
 }

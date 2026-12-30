@@ -4,10 +4,10 @@
 export const ARRIVALS_URL = "https://rpc.bloodclient.app/v1/physics";
 
 /** A set of shreds: any 32 of its 64 are enough, and `coding` of those that came are the ones that mend a gap. Times are
- *  seconds on the clock of the node. */
-export type Batch = { index: number; from: number; to: number; pieces: number; coding: number; transactions: number };
+ *  seconds on the clock of the node, and `shred` is the last one of the block's own shreds that came in for it. */
+export type Batch = { index: number; from: number; to: number; pieces: number; coding: number; mended: number; transactions: number; shred: number };
 /** A block on its way through the node. What has not happened yet is null. */
-export type Arrival = { slot: number; sets: Batch[]; first: number | null; whole: number | null; checked: number | null; done: number | null; kept: number | null; transactions: number };
+export type Arrival = { slot: number; leader: string; sets: Batch[]; first: number | null; whole: number | null; checked: number | null; done: number | null; kept: number | null; transactions: number };
 
 type Raw = Record<string, unknown>;
 const list = (value: unknown): Raw[] => (Array.isArray(value) ? value.filter((one): one is Raw => typeof one === "object" && one !== null) : []);
@@ -24,12 +24,14 @@ export function readArrivals(raw: unknown): Arrival[] {
     const sets = list(block.sets).flatMap((set): Batch[] => {
       const [from, to] = [when(set.first_shred_us), when(set.close_us)];
       if (from === null || to === null) return [];
+      const index = number(set.set_idx) ?? 0;
       const pieces = (number(set.turbine_count) ?? 0) + (number(set.repair_count) ?? 0);
-      return [{ index: number(set.set_idx) ?? 0, from, to, pieces, coding: Math.min(number(set.coding_count) ?? 0, pieces), transactions: number(set.tx_count) ?? 0 }];
+      return [{ index, from, to, pieces, coding: Math.min(number(set.coding_count) ?? 0, pieces), mended: number(set.fec_recovered_count) ?? 0, transactions: number(set.tx_count) ?? 0, shred: index * 32 + 31 - Math.clz32(((number(set.data_mask) ?? 0) & ~(number(set.fec_mask) ?? 0)) || 1) }];
     });
     const passed = block.phase === "passed";
     arrivals.push({
       slot,
+      leader: typeof block.leader === "string" ? block.leader : "",
       sets: sets.sort((a, b) => a.from - b.from),
       first: sets.length ? Math.min(...sets.map(({ from }) => from)) : null,
       whole: passed && sets.length ? Math.max(...sets.map(({ to }) => to)) : null,
