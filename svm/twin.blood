@@ -228,6 +228,7 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     for one in l.bank.store.kept {
         if one.touched > one.proven && one.touched <= hand.base && !one.stale && !one.guessed && !one.vague { l.fill.check.push(one.key) }
     }
+    l.look_after_coins()
     // One from the same snapshot says nothing about what is in that.
     if hand.base > l.fill.base { l.results.judge(hand.base, hand.at, right, wrong) }
     l.fill.runs += 1
@@ -237,6 +238,17 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     l.fill.run_us = (std.perf.now_ns() - start) / 1000
     l.fill.cured += cured
     l.fill.notes.push("second run: from ${hand.base} to ${hand.at} in ${hand.took_ms} ms, ${hand.store.len()} accounts: $right right, $wrong wrong, $cured no longer in doubt, $fresh new, ${l.fill.check.len()} to compare; taken in ${l.fill.run_us} us")
+}
+
+/// Coins whose price is in doubt are looked after once more: whatever the store does not have of their curves and pools is asked for, and if it has all of
+/// it, that says how they stand. A transaction may have named accounts that nobody ever got to know, and without this such a coin would wait until somebody
+/// trades it.
+priv fn Live.look_after_coins(mut l: Live) {
+    for i in 0..l.market.coins.len() {
+        if !l.market.coins[i].followed || l.market.coins[i].open_at == 0 { continue }
+        if l.market.coins[i].parts.len() > 0 { l.fill.coins.push(l.market.coins[i].mint) }
+        if l.market.coins[i].lead != SYSTEM { l.fill.pools.push(l.market.coins[i].lead) }
+    }
 }
 
 /// What we have of the account goes back to what the chain said of the end of block `slot`.

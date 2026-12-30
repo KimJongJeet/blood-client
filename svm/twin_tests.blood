@@ -234,6 +234,23 @@ test "a block that was missing does not run on what the server knew after it" {
     for one in 1u8..=7 { assert one == 5 || l.bank.store.sure(who(one)) && l.bank.store.balance(who(one)) == f.has(105, who(one)) }
 }
 
+test "a block that was missing does not run on what the server knew at its end" {
+    let (f, l) = begun()?
+    f.sends(who(1), who(4), 10 * SOL, 2, false)
+    let _ = f.shut()
+    f.sends(who(4), who(6), SOL, 3, false)
+    f.lost = 102
+    l.receive(f.shut())
+    f.at = 102
+    for _ in 0..FILL_TRIES { l.fill.pause = 0; f.serves(mut l, false) }
+    assert l.fill.at == 101 && l.bank.store.sure(who(4)) && l.bank.store.balance(who(4)) == f.has(102, who(4))
+    f.lost = 0
+    l.fill.pause = 0
+    f.serves(mut l, false)
+    // It would have its ten SOL twice.
+    assert l.fill.at == 103 && !l.bank.store.sure(who(4)) && !l.bank.store.sure(who(6)) && l.fill.shaky == 2
+}
+
 test "blocks that nobody has are given up after a while, and the engine begins behind them" {
     let (f, l) = begun()?
     for mark in 2u8..4 { f.sends(who(1), who(2), SOL, mark, false); let _ = f.shut() }
@@ -615,6 +632,77 @@ test "whoever is in doubt and never named again is asked for until the server kn
     assert l.bank.store.sure(who(3)) && l.bank.store.balance(who(3)) == f.has(106, who(3))
 }
 
+test "a doubt from before the server's newest snapshot ends with the next block that names the account, and spreads no further" {
+    let (f, l) = begun()?
+    // Nobody can run this one. After that both wallets are quiet, and no clerk has time for them.
+    f.hides(who(3), who(2), 4)
+    l.receive(f.shut())
+    f.sends(who(1), who(4), SOL, 5, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && !l.bank.store.sure(who(3)) && !l.bank.store.sure(who(2)) && l.fill.shaky == 0
+    // A snapshot that is older than that one is no help.
+    f.sends(who(2), who(5), SOL, 6, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.shaky == 1 && !l.bank.store.sure(who(5))
+    f.at = 103
+    l.fill.newest = 103
+    f.asked = []
+    f.sends(who(3), who(6), SOL, 7, false)
+    f.sends(who(2), who(7), SOL, 8, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.shaky == 2 && !l.bank.store.sure(who(2)) && !l.bank.store.sure(who(7)) && !holds(f.asked, who(2))
+    for one in [3u8, 6] { assert l.bank.store.sure(who(one)) && l.bank.store.balance(who(one)) == f.has(105, who(one)) }
+}
+
+test "what the server does not know is not asked for with every block that names it" {
+    let (f, l) = begun()?
+    f.hides(who(3), who(2), 4)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    f.mute = [who(3)]
+    f.asked = []
+    for i in 0u8..5 {
+        f.at = f.last()
+        l.fill.newest = f.last()
+        f.sends(who(1), who(3), SOL, 5 + i, false)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+    }
+    let times: u64 = 0
+    for one in f.asked { if one == who(3) { times += 1 } }
+    assert times == 1 && l.fill.at == 107 && !l.bank.store.sure(who(3))
+}
+
+test "no block waits for a word about an account in doubt that cannot be right" {
+    let (f, l) = begun()?
+    f.sends(who(1), who(3), SOL, 5, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    f.at = 102
+    l.fill.newest = 102
+    f.asked = []
+    // One wallet that a vote has named since that snapshot, and what the chain says about itself, which is another thing with every block.
+    l.bank.store.spoil(who(3))
+    l.bank.store.spoil(SLOT_HASHES)
+    l.fill.voters.insert(who(3), 103)
+    let step = sending(who(1), who(3), SOL)
+    step.accounts.push((SLOT_HASHES, false, false))
+    f.open.push(spec_t_tx_with_sig(who(1), [move step], who(99), 6))
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && f.asked.len() == 0
+    // A snapshot from behind the blocks that wait says what those have done as well.
+    l.fill.voters.insert(who(3), 1)
+    l.fill.newest = 110
+    f.sends(who(1), who(3), SOL, 7, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 104 && f.asked.len() == 0
+}
+
 /// One of many wallets.
 priv fn nth(n: u64) -> Key {
     let bytes = [3u8; 32]
@@ -820,6 +908,26 @@ test "what an older engine gave away is taken back, and the chain says how much 
     assert l.market.amount_of(mint, rich) == 4_000 && l.market.amount_of(mint, poor) == 0 && l.market.amount_of(mint, fan) == 1_000
     assert l.market.amount_of(mint, whale) == 610_000_000_000_000 && l.market.coins[l.market.find(mint) ?? 0].holders == 3
     assert l.market.odd.len() == 0 && !l.bank.store.knows(purse_of(rich, mint, TOKEN))
+}
+
+test "a coin in doubt is looked after with every second run, and does not wait until somebody trades it" {
+    let (f, l) = begun()?
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    l.market.births(l.bank.store, [birth(who(40), who(41))])
+    met_in_pool(mut l.market, mut f.others, 60, who(50), 0.004, 100)
+    put_curve(mut f.others, who(40), 700_000_000_000_000, 35 * SOL, false)
+    let (own, led) = (l.market.find(who(40)) ?? NO_PLACE, l.market.find(who(50)) ?? NO_PLACE)
+    assert l.market.coins[own].followed && l.market.coins[led].followed && l.market.coins[led].lead == who(60)
+    // A transaction that nobody could run has named accounts of both, and the store has none of them.
+    l.market.coins[own].counted = true
+    for one in [own, led] { l.market.coins[one].open_at = l.market.now }
+    f.serves(mut l, true)
+    assert l.market.coins[own].open_at > 0 && l.market.coins[led].open_at > 0 && !l.bank.store.knows(curve_of(who(40)))
+    let .Some(hand) = f.over_again()? else { assert false; return }
+    l.take_over(mut hand)
+    f.serves(mut l, true)
+    assert l.market.coins[own].open_at == 0 && l.market.coins[led].open_at == 0 && l.bank.store.sure(curve_of(who(40))) && l.bank.store.sure(who(60))
 }
 
 test "every pool of another venue is read when there is time" {

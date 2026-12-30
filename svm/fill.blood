@@ -488,12 +488,20 @@ priv fn Live.ask_hole(mut l: Live, move hole: Hole) {
     l.fill.hole = .Some(move hole)
 }
 
+/// Whether there is a doubt about the account at `place` that the server can end: nobody has written to it since the server's newest snapshot. Then the block
+/// that names it waits for the server's word like for an account that nobody has named before, and an old doubt spreads no further.
+priv fn Live.curable(l: Live, place: u64) -> bool {
+    let k: view Kept = l.bank.store.kept[place]
+    if no_doubt(k) || l.fill.frozen || k.touched > l.fill.newest || l.fill.newest > l.fill.at || k.key.reserved() { return false }
+    (l.fill.voters.get_cloned(k.key) ?? 0) <= l.fill.newest
+}
+
 /// Asks for the account in the next questions, unless the store has it or somebody is at it. Gives the number of the question that brings it, 0 if none
 /// does.
 priv fn Live.want(mut l: Live, one: Key, mut list: Vec<Key>) -> u64 {
     if one == INSTRUCTIONS || one.native() { return 0 }
     let place = l.bank.store.place(one)
-    if place != NO_PLACE {
+    if place != NO_PLACE && !l.curable(place) {
         // The code of a program stands in an account that nobody names. The server may not have known that one when the program itself came, and as long as
         // it is missing, whoever calls the program is in doubt.
         if l.bank.store.kept[place].code is .Ready { .. } { return 0 }
@@ -775,7 +783,9 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
             if side && grade == GRADE_EXACT { l.compare(one, std.mem.take(mut answer.accounts[i]), from) }
             continue
         }
-        if grade == GRADE_UNKNOWN { if known { l.bank.store.sick.push(one) } else { l.fill.absent.insert(one, from) }; continue }
+        // The blocks that name it do not wait for the same word again and again.
+        if grade != GRADE_EXACT { l.fill.absent.insert(one, from) }
+        if grade == GRADE_UNKNOWN { if known { l.bank.store.sick.push(one) }; continue }
         // No transaction may have written to it between `from` and now.
         let right = grade == GRADE_EXACT && (l.fill.voters.get_cloned(one) ?? 0) <= from && if known {
             l.bank.store.touched(one) <= from && from <= l.fill.at
@@ -1097,7 +1107,7 @@ priv fn Live.pick_coins(mut l: Live, mut keys: Vec<Key>, mut coins: Vec<Key>) {
     }
     while l.fill.coins.len() > 0 {
         let .Some(place) = l.market.find(l.fill.coins[l.fill.coins.len() - 1]) else { let _ = l.fill.coins.try_pop(); continue }
-        if !l.market.coins[place].followed || !l.market.coins[place].counted {
+        if !l.market.coins[place].followed || !l.market.coins[place].counted || l.market.coins[place].open_at > 0 {
             let more: Vec<Key> = []
             for one in l.market.coins[place].parts { if !l.bank.store.knows(one) { more.push(one) } }
             for one in l.market.coins[place].sides { if !l.bank.store.knows(one) { more.push(one) } }
