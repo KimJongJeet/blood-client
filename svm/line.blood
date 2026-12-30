@@ -927,13 +927,7 @@ priv fn is_vote_only(t: Transaction, keys: [Key]) -> bool {
 
 /// Checks whether an `Outcome` represents an `Unknown` / incomplete / unsupported execution that invalidates bank_hash verification.
 priv fn outcome_is_unknown(o: Outcome) -> bool {
-    if o.doubt { return true }
-    match o.refusal {
-        .None => false,
-        .Some(.Unknown) => true,
-        .Some(.Instruction { index: _, why }) => why == UNSUPPORTED_PROGRAM || why == UNSUPPORTED_SYSVAR,
-        .Some(_) => false,
-    }
+    o.doubt || o.refusal == .Some(.Unknown)
 }
 
 /// Collects stale accounts and resolved keys/writables for a raw transaction before full-replay execution.

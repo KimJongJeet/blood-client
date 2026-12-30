@@ -210,12 +210,12 @@ priv fn Run.sibling(mut r: Run, mut m: Machine, program: Program, frame: Frame) 
 }
 
 /// Tells a program what one of the chain's own accounts says, `size` bytes as they stand in memory.
-priv fn Run.tell(r: Run, store: Store, mut m: Machine, frame: Frame, key: Key, size: u64) -> u64 fails { Wrong, Broke, Words } {
+priv fn Run.tell(mut r: Run, store: Store, mut m: Machine, frame: Frame, key: Key, size: u64) -> u64 fails { Wrong, Broke, Words } {
     pay(mut m, 100 + size)?
     let at = m.register(1)
     if frame.old { fail Words { text: "Unaligned pointer" } }
     if at >= INPUT_AT { fail Words { text: "Invalid pointer" } }
-    let .Some(data) = store.sysvar(key) else { fail UNSUPPORTED_SYSVAR }
+    let .Some(data) = store.sysvar(key) else { r.doubt = true; fail UNSUPPORTED_SYSVAR }
     let out: Vec<u8> = Vec.zeroed_u8(size)
     // In memory a number starts at a multiple of its size, in the account right behind the last one.
     for i in 0..less(data.len(), size) { out[if key == SCHEDULE && i > 16 { i + 7 } else { i }] = data[i] }

@@ -216,11 +216,20 @@ pub fn Run.step(mut r: Run, store: Store, program: u64, move roles: Vec<Role>, m
     ended
 }
 
+/// Whether the account that an instruction calls is no program that runs. Solana says so as well, of a wallet for example. Where only we cannot run it, or
+/// know nothing of it, the outcome is in doubt.
+priv fn Run.no_program(mut r: Run, frame: Frame) -> bool {
+    let owner = r.held[frame.program].owner
+    let ours = if owner == NATIVE_LOADER { !frame.id.native() } else { owner == FOURTH_LOADER }
+    if ours || r.held[frame.program].place == NO_PLACE { r.doubt = true }
+    ours || owner != NATIVE_LOADER && !owner.loads()
+}
+
 /// Runs the program of an instruction, with the lines around it in the log.
 priv fn Run.perform(mut r: Run, store: Store, mut frame: Frame, data: [u8]) -> Option<Wrong> {
     let owner = r.held[frame.program].owner
     let native = owner == NATIVE_LOADER
-    if native && !frame.id.native() || !native && (!owner.loads() || owner == FOURTH_LOADER) { return .Some(UNSUPPORTED_PROGRAM) }
+    if r.no_program(frame) { return .Some(UNSUPPORTED_PROGRAM) }
     r.answer.clear()
     r.answerer = frame.id
     if r.logging { r.say_key("Program ", frame.id, " invoke [${r.stack.len()}]") }
@@ -241,6 +250,22 @@ priv fn Run.perform(mut r: Run, store: Store, mut frame: Frame, data: [u8]) -> O
     ended
 }
 
+/// Whether nobody can call the program in that account, because it has been closed or because somebody has deployed it in this very block. Otherwise it is
+/// us who cannot read it.
+priv fn Run.shut(r: Run, store: Store, program: u64) -> bool {
+    let one: view Held = r.held[program]
+    if one.owner != THIRD_LOADER || one.place == NO_PLACE { return false }
+    // What somebody has loaded up, or the data of a program. Those are no programs themselves.
+    if one.data.len() < 36 || std.bytes.load_u32_le(one.data, 0) != 2 { return true }
+    let home = key_at(one.data, 4)
+    for other in r.held { if other.key == home { return other.place != NO_PLACE && not_yet(other.lamports, other.data, store.slot) } }
+    let place = store.place(home)
+    place != NO_PLACE && not_yet(store.kept[place].account.lamports, store.kept[place].account.data, store.slot)
+}
+
+/// Whether the data of a program are gone, or can be called from the next block on only.
+priv fn not_yet(lamports: u64, data: [u8], slot: u64) -> bool { lamports == 0 || data.len() <= 45 || slot > 0 && std.bytes.load_u64_le(data, 4) == slot }
+
 /// Why a program stopped before its end. `drain` says that Solana takes all units that are left.
 priv enum Halt { Wrong { why: Wrong }, Words { text: str }, Broke { why: Fault, drain: bool } }
 
@@ -248,6 +273,7 @@ priv enum Halt { Wrong { why: Wrong }, Words { text: str }, Broke { why: Fault, 
 priv fn Run.interpret(mut r: Run, store: Store, mut frame: Frame, data: [u8]) fails { Wrong, Words } {
     let .Ready { at } = r.held[frame.program].code else {
         r.say(b"Program is not deployed")
+        if !r.shut(store, frame.program) { r.doubt = true }
         fail UNSUPPORTED_PROGRAM
     }
     frame.old = r.held[frame.program].owner == FIRST_LOADER
@@ -339,7 +365,7 @@ priv fn Run.step_traced(mut r: Run, store: Store, program: u64, move roles: Vec<
 priv fn Run.perform_traced(mut r: Run, store: Store, mut frame: Frame, data: [u8]) -> Option<Wrong> {
     let owner = r.held[frame.program].owner
     let native = owner == NATIVE_LOADER
-    if native && !frame.id.native() || !native && (!owner.loads() || owner == FOURTH_LOADER) { return .Some(UNSUPPORTED_PROGRAM) }
+    if r.no_program(frame) { return .Some(UNSUPPORTED_PROGRAM) }
     r.answer.clear()
     r.answerer = frame.id
 
@@ -406,6 +432,7 @@ priv fn Run.perform_traced(mut r: Run, store: Store, mut frame: Frame, data: [u8
 priv fn Run.interpret_traced(mut r: Run, store: Store, mut frame: Frame, data: [u8]) fails { Wrong, Words } {
     let .Ready { at } = r.held[frame.program].code else {
         r.say(b"Program is not deployed")
+        if !r.shut(store, frame.program) { r.doubt = true }
         fail UNSUPPORTED_PROGRAM
     }
     frame.old = r.held[frame.program].owner == FIRST_LOADER

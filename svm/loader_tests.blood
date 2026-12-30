@@ -72,6 +72,55 @@ test "an upgrade gives a program's data the length of the new program and hands 
     }
 }
 
+/// A program that calls the account which is handed to it.
+priv fn lt_caller() -> Vec<u8> {
+    trace_build_v3_elf([
+        word(0xbf, 2, 1, 0, 0),
+        word(0x07, 2, 0, 0, 16),
+        word(0x7b, 10, 2, -40, 0),
+        word(0x7a, 10, 0, -32, 0),
+        word(0x7a, 10, 0, -24, 0),
+        word(0x7a, 10, 0, -16, 0),
+        word(0x7a, 10, 0, -8, 0),
+        word(0xbf, 1, 10, 0, 0),
+        word(0x07, 1, 0, 0, -40),
+        word(0xb7, 2, 0, 0, 0),
+        word(0xb7, 3, 0, 0, 0),
+        word(0xb7, 4, 0, 0, 0),
+        word(0xb7, 5, 0, 0, 0),
+        word(0x85, 0, 0, 0, syscall("sol_invoke_signed_c").to_i64()),
+        LEAVE,
+    ])
+}
+
+test "whoever calls what is no program fails for certain, as on mainnet, unless it is only us who cannot run it" {
+    // Transaction 744 of slot 487904584 failed there with UnsupportedProgramId, and the engine took that for something it does not know.
+    let b = pc_test_bank()
+    let (payer, caller) = (pc_test_key(1, 1), pc_test_key(8, 1))
+    b.store.put(caller, Account { owner: SECOND_LOADER, lamports: PC_TEST_SOL, data: lt_caller(), executable: true })
+    let runs = pc_test_key(8, 2)
+    let _ = lt_program(mut b, runs, payer, lt_elf(0, 200), PC_TEST_SOL)
+    let closed = pc_test_key(8, 3)
+    let gone = lt_program(mut b, closed, payer, lt_elf(0, 200), PC_TEST_SOL)
+    b.store.put(gone, Account { owner: SYSTEM, lamports: 0, data: [], executable: false })
+    let young = pc_test_key(8, 4)
+    let home = lt_program(mut b, young, payer, lt_elf(0, 200), PC_TEST_SOL)
+    b.store.put(home, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: loader_home(100, payer, lt_elf(0, 200), 245), executable: false })
+    let odd = pc_test_key(8, 5)
+    let _ = lt_program(mut b, odd, payer, [7u8; 200], PC_TEST_SOL)
+    let fourth = pc_test_key(8, 6)
+    b.store.put(fourth, Account { owner: FOURTH_LOADER, lamports: PC_TEST_SOL, data: lt_elf(0, 200), executable: true })
+    let purse = pc_test_key(8, 7)
+    b.store.put(purse, Account { owner: TOKEN, lamports: PC_TEST_SOL, data: Vec.zeroed_u8(165), executable: false })
+    // A wallet, a token account, a closed program, its data and one that somebody has deployed in this block do not run on Solana either.
+    for (called, certain) in [(pc_test_key(1, 2), true), (purse, true), (closed, true), (home, true), (young, true), (odd, false), (fourth, false), (pc_test_key(8, 8), false)] {
+        let done = b.run(pc_test_draft(payer, [PcStep { program: caller, accounts: [(called, false, false)], data: [] }], pc_test_key(9, 100)))
+        assert lt_why(done) == .Some(UNSUPPORTED_PROGRAM) && done.doubt == !certain && outcome_is_unknown(done) == !certain
+    }
+    let done = b.run(pc_test_draft(payer, [PcStep { program: caller, accounts: [(runs, false, false)], data: [] }], pc_test_key(9, 100)))
+    assert done.refusal is .None && !done.doubt
+}
+
 test "an upgrade that the lamports of both accounts cannot pay for changes nothing" {
     let b = pc_test_bank()
     let payer = pc_test_key(1, 1)

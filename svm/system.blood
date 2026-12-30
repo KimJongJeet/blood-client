@@ -285,9 +285,9 @@ priv fn Run.names(r: Run, frame: Frame, i: u64, key: Key) fails { Wrong } {
     if r.key_of(frame, i) != key { fail INVALID_ARGUMENT }
 }
 
-priv fn Run.recent(r: Run, store: Store, frame: Frame, i: u64) fails { Wrong } {
+priv fn Run.recent(mut r: Run, store: Store, frame: Frame, i: u64) fails { Wrong } {
     r.names(frame, i, BLOCKHASHES)?
-    let .Some(data) = store.sysvar(BLOCKHASHES) else { fail UNSUPPORTED_SYSVAR }
+    let .Some(data) = store.sysvar(BLOCKHASHES) else { r.doubt = true; fail UNSUPPORTED_SYSVAR }
     if data.len() < 8 || std.bytes.load_u64_le(data, 0) == 0 { fail NO_BLOCKHASHES }
 }
 
