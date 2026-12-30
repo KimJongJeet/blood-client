@@ -273,3 +273,42 @@ fn room_is_made_only_if_the_disk_gets_it() {
     let err = db.make_room(u64::MAX).unwrap_err().to_string();
     assert!(err.contains("as short as it can be"), "{err}");
 }
+
+/// `HISTORY_STORE` is a copy of a real store, made of hard links. Its oldest volume is deleted.
+#[test]
+#[ignore = "needs a copy of a real store"]
+fn the_oldest_volume_of_a_real_store_goes() {
+    let path = std::path::PathBuf::from(std::env::var("HISTORY_STORE").unwrap());
+    let db = StateDb::open(&path, 2_048).unwrap();
+    let (first, tip) = (db.first_recorded_slot().unwrap(), db.indexed_slot());
+    println!("blocks {first} to {tip}, volumes {:?}, counts {:?}", volumes(&db), counts(&db));
+    // Two more volumes, so that the first one may go.
+    db.history.set_volume_slots(1);
+    put(&db, tip + 1, 0, &[&[A], &[A, B]]);
+    put(&db, tip + 2, 0, &[&[A], &[A, B]]);
+    let (before, old) = (counts(&db), db.get_block(first).unwrap().unwrap());
+    let old_tx = decode_signature(&old.signatures[0]).unwrap();
+    assert_eq!(db.get_tx(&old_tx).unwrap().unwrap().slot, first);
+
+    println!("volumes {:?}, the oldest has {:?} bytes (all, not linked)", volumes(&db), db.oldest_volume_bytes().unwrap());
+    let began = std::time::Instant::now();
+    let gone = db.drop_oldest_volume().unwrap().unwrap();
+    println!("{gone:?} in {:?}", began.elapsed());
+
+    let after = counts(&db);
+    assert_eq!([before[0] - after[0], before[1] - after[1]], [gone.blocks, gone.txs]);
+    // What the counts say is what is really there.
+    let blocks = db.db.iterator_cf(&db.cf(CF_BLOCKS).unwrap(), IteratorMode::Start).count() as u64;
+    let txs: u64 = db.volumes_of(Volume::txs).map(|(_, cf)| db.db.iterator_cf(&cf, IteratorMode::Start).count() as u64).sum();
+    println!("counted {blocks} blocks and {txs} transactions, the counts say {after:?}");
+    assert_eq!([blocks, txs], [after[0], after[1]]);
+    assert!(db.first_recorded_slot().unwrap() >= gone.first);
+    assert_eq!(db.slot_state(first).unwrap(), SlotState::Before);
+    assert!(db.get_block(first).unwrap().is_none() && db.get_tx(&old_tx).unwrap().is_none());
+    assert_eq!(list(&db, &A, 10, None, None), both(tip + 1..=tip + 2));
+    drop(db);
+    let began = std::time::Instant::now();
+    let db = StateDb::open(&path, 2_048).unwrap();
+    println!("opened again in {:?}, volumes {:?}, counts {:?}", began.elapsed(), volumes(&db), counts(&db));
+    assert_eq!(counts(&db), after);
+}
