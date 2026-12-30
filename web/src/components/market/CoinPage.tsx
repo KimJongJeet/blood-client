@@ -44,7 +44,6 @@ import {
   MIN_RAIL_WIDTH,
   MIN_TAPE_WIDTH,
   type PaneSizes,
-  resizeBubbleDivider,
   resizeChartDivider,
   resizeRailDivider,
   resizeTapeDivider,
@@ -808,27 +807,6 @@ export function CoinPage({ mint }: { mint: string }) {
     savePaneSizes(next);
   }, [viewportWidth]);
 
-  const handleBubbleDrag = useCallback((deltaY: number) => {
-    const next = resizeBubbleDivider(dragOriginRef.current, deltaY);
-    latestPanesRef.current = next;
-    setPanes(next);
-  }, []);
-
-  const handleBubbleStep = useCallback((deltaY: number) => {
-    const next = resizeBubbleDivider(latestPanesRef.current, deltaY);
-    latestPanesRef.current = next;
-    setPanes(next);
-    savePaneSizes(next);
-  }, []);
-
-  const handleBubbleReset = useCallback(() => {
-    const base = defaultPaneSizes(viewportWidth);
-    const next = { ...latestPanesRef.current, bubbleHeight: base.bubbleHeight };
-    latestPanesRef.current = next;
-    setPanes(next);
-    savePaneSizes(next);
-  }, [viewportWidth]);
-
   const handleResetAllPanes = useCallback(() => {
     const base = defaultPaneSizes(viewportWidth);
     setWorkbenchExpand(false);
@@ -1023,7 +1001,8 @@ export function CoinPage({ mint }: { mint: string }) {
                 )}
               </div>
 
-              <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:flex-[1_0_auto] xl:flex-col">
+              {/* Never longer than the room that is left: the rail does not scroll. */}
+              <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:min-h-[130px] xl:flex-1 xl:basis-0 xl:flex-col">
                 <TokenIntelRail
                   mint={mint}
                   market={market}
@@ -1031,12 +1010,6 @@ export function CoinPage({ mint }: { mint: string }) {
                   safety={safety}
                   symbol={symbol}
                   onOpenClusters={openClusters}
-                  bubbleHeight={effectivePanes.bubbleHeight}
-                  onBubbleDragStart={beginPaneDrag}
-                  onBubbleDrag={handleBubbleDrag}
-                  onBubbleDragEnd={commitPanes}
-                  onBubbleStep={handleBubbleStep}
-                  onBubbleReset={handleBubbleReset}
                 />
               </div>
             </div>

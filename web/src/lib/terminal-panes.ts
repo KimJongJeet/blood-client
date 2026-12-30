@@ -7,8 +7,6 @@ export type PaneSizes = {
   railWidth: number;
   /** Chart height ratio (0..1) of the left column; remainder goes to the bottom workbench. */
   chartRatio: number;
-  /** Compact Blood Bubble Map height in pixels inside TokenIntelRail. */
-  bubbleHeight: number;
 };
 
 export type WorkspaceBounds = {
@@ -34,15 +32,11 @@ export const MIN_CHART_RATIO = 0.24;
 export const MAX_CHART_RATIO = 0.8;
 export const EXPANDED_CHART_RATIO = 0.34;
 
-export const MIN_BUBBLE_HEIGHT = 84;
-export const MAX_BUBBLE_HEIGHT = 340;
-
 export const DEFAULT_TAPE_WIDTH_XL = 284;
 export const DEFAULT_TAPE_WIDTH_2XL = 300;
 export const DEFAULT_RAIL_WIDTH_XL = 332;
 export const DEFAULT_RAIL_WIDTH_2XL = 348;
 export const DEFAULT_CHART_RATIO = 0.6;
-export const DEFAULT_BUBBLE_HEIGHT = 122;
 
 function clamp(n: number, lo: number, hi: number): number {
   if (!Number.isFinite(n)) return lo;
@@ -61,7 +55,6 @@ export function defaultPaneSizes(viewportWidth = 1440): PaneSizes {
     tapeWidth: wide ? DEFAULT_TAPE_WIDTH_2XL : DEFAULT_TAPE_WIDTH_XL,
     railWidth: wide ? DEFAULT_RAIL_WIDTH_2XL : DEFAULT_RAIL_WIDTH_XL,
     chartRatio: DEFAULT_CHART_RATIO,
-    bubbleHeight: DEFAULT_BUBBLE_HEIGHT,
   };
 }
 
@@ -78,7 +71,7 @@ export function chartRatioRange(workspaceHeight: number): { min: number; max: nu
 }
 
 /**
- * Clamps all four pane dimensions safely within the current desktop workspace so the Chart never collapses
+ * Clamps all three pane dimensions safely within the current desktop workspace so the Chart never collapses
  * below MIN_CHART_WIDTH / MIN_CHART_HEIGHT and the viewport never overflows horizontally.
  */
 export function clampPaneSizes(sizes: PaneSizes, bounds: WorkspaceBounds): PaneSizes {
@@ -112,9 +105,8 @@ export function clampPaneSizes(sizes: PaneSizes, bounds: WorkspaceBounds): PaneS
 
   const ratioBounds = chartRatioRange(bounds.height);
   const chartRatio = roundRatio(clamp(sizes.chartRatio, ratioBounds.min, ratioBounds.max));
-  const bubbleHeight = Math.round(clamp(sizes.bubbleHeight, MIN_BUBBLE_HEIGHT, MAX_BUBBLE_HEIGHT));
 
-  return { tapeWidth, railWidth, chartRatio, bubbleHeight };
+  return { tapeWidth, railWidth, chartRatio };
 }
 
 /**
@@ -174,23 +166,13 @@ export function resizeChartDivider(
   return { ...start, chartRatio: nextRatio };
 }
 
-/**
- * Resizes the embedded Blood Bubble Map inside TokenIntelRail vertically.
- * Dragging down (deltaY > 0) expands the Bubble Map; dragging up (deltaY < 0) shrinks it.
- */
-export function resizeBubbleDivider(start: PaneSizes, deltaY: number): PaneSizes {
-  const nextBubble = Math.round(clamp(start.bubbleHeight + deltaY, MIN_BUBBLE_HEIGHT, MAX_BUBBLE_HEIGHT));
-  return { ...start, bubbleHeight: nextBubble };
-}
-
-/** True when all four pane values match the default desktop layout within rounding tolerance. */
+/** True when all three pane values match the default desktop layout within rounding tolerance. */
 export function isDefaultPaneSizes(sizes: PaneSizes, viewportWidth = 1440): boolean {
   const base = defaultPaneSizes(viewportWidth);
   return (
     Math.abs(sizes.tapeWidth - base.tapeWidth) <= 1 &&
     Math.abs(sizes.railWidth - base.railWidth) <= 1 &&
-    Math.abs(sizes.chartRatio - base.chartRatio) <= 0.005 &&
-    Math.abs(sizes.bubbleHeight - base.bubbleHeight) <= 1
+    Math.abs(sizes.chartRatio - base.chartRatio) <= 0.005
   );
 }
 
@@ -206,7 +188,6 @@ export function parsePaneSizes(raw: string | null, viewportWidth = 1440): PaneSi
       tapeWidth: num(parsed.tapeWidth, base.tapeWidth),
       railWidth: num(parsed.railWidth, base.railWidth),
       chartRatio: num(parsed.chartRatio, base.chartRatio),
-      bubbleHeight: num(parsed.bubbleHeight, base.bubbleHeight),
     };
   } catch {
     return null;

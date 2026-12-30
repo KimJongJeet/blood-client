@@ -205,7 +205,6 @@ const GRAPH_FILTERS: readonly { id: GraphFilterId; label: string }[] = [
 ];
 
 const VIEWBOX = {
-  compactDefault: { width: 320, height: 176 },
   inline: { width: 760, height: 460 },
   fullscreen: { width: 960, height: 600 },
 } as const;
@@ -384,9 +383,12 @@ function roleSummaryText(node: ForensicsNode): string {
   return labels.join(" · ");
 }
 
+/** The line under the small map, and the least height at which the map above it can be read. */
+const COMPACT_FOOT = 33;
+const COMPACT_LEAST = 56;
+
 function compactDimensions(compactHeight: number): { width: number; height: number } {
-  if (compactHeight === 176) return VIEWBOX.compactDefault;
-  return { width: 344, height: clamp(Math.round(compactHeight), 84, 340) };
+  return { width: 344, height: clamp(Math.round((compactHeight - COMPACT_FOOT) / 4) * 4, 84, 340) };
 }
 
 function buildClusterEvidence(cluster: ForensicsCluster): string {
@@ -489,12 +491,13 @@ function severityScore(node: ForensicsNode): number {
 export function ClusterMap({
   report,
   compact = false,
-  compactHeight = 176,
+  compactHeight = 209,
   onPick,
   onOpenClusters,
 }: {
   report: ForensicsReport | null;
   compact?: boolean;
+  /** Pixels for the small map and the line under it. In less than a map needs only the line stands. */
   compactHeight?: number;
   onPick?: (wallet: string) => void;
   onOpenClusters?: () => void;
@@ -857,10 +860,14 @@ export function ClusterMap({
         : short(hoverNode.address, 4)
       : null;
 
+    if (compactHeight < COMPACT_FOOT) return null;
+    const drawing = compactHeight - COMPACT_FOOT;
+
     return (
       <div className="overflow-hidden border-t border-white/10 bg-ink">
+        {drawing >= COMPACT_LEAST && (
         <div
-          style={{ height: compactHeight }}
+          style={{ height: drawing }}
           className="relative w-full overflow-hidden"
         >
           <ClusterMapGraph
@@ -909,9 +916,10 @@ export function ClusterMap({
             </div>
           )}
         </div>
+        )}
 
         {/* Clean single-row compact footer: bare typography + 1 clickable control */}
-        <div className="flex min-h-8 items-center justify-between gap-2 border-t border-white/10 bg-panel px-2.5 py-1 text-[12px]">
+        <div className="flex h-8 items-center justify-between gap-2 border-t border-white/10 bg-panel px-2.5 py-1 text-[12px]">
           <div className="min-w-0 flex-1 truncate tabular-nums">
             {clusters.length > 0 ? (
               <span className="text-white/65">

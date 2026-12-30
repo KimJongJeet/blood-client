@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   clampPaneSizes,
-  DEFAULT_BUBBLE_HEIGHT,
   DEFAULT_CHART_RATIO,
   DEFAULT_RAIL_WIDTH_2XL,
   DEFAULT_RAIL_WIDTH_XL,
@@ -10,17 +9,14 @@ import {
   DEFAULT_TAPE_WIDTH_XL,
   defaultPaneSizes,
   isDefaultPaneSizes,
-  MAX_BUBBLE_HEIGHT,
   MAX_RAIL_WIDTH,
   MAX_TAPE_WIDTH,
-  MIN_BUBBLE_HEIGHT,
   MIN_CHART_HEIGHT,
   MIN_CHART_WIDTH,
   MIN_RAIL_WIDTH,
   MIN_TABLES_HEIGHT,
   MIN_TAPE_WIDTH,
   parsePaneSizes,
-  resizeBubbleDivider,
   resizeChartDivider,
   resizeRailDivider,
   resizeTapeDivider,
@@ -31,7 +27,6 @@ test("defaultPaneSizes scales cleanly between xl (1440) and 2xl (1600+)", () => 
   assert.equal(xl.tapeWidth, DEFAULT_TAPE_WIDTH_XL);
   assert.equal(xl.railWidth, DEFAULT_RAIL_WIDTH_XL);
   assert.equal(xl.chartRatio, DEFAULT_CHART_RATIO);
-  assert.equal(xl.bubbleHeight, DEFAULT_BUBBLE_HEIGHT);
   assert.equal(isDefaultPaneSizes(xl, 1440), true);
 
   const wide = defaultPaneSizes(1920);
@@ -41,7 +36,7 @@ test("defaultPaneSizes scales cleanly between xl (1440) and 2xl (1600+)", () => 
 });
 
 test("clampPaneSizes always preserves MIN_CHART_WIDTH even when shrinking from 1920 to 1280", () => {
-  const huge = { tapeWidth: 460, railWidth: 520, chartRatio: 0.95, bubbleHeight: 900 };
+  const huge = { tapeWidth: 460, railWidth: 520, chartRatio: 0.95 };
   const clamped = clampPaneSizes(huge, { width: 1280, height: 740, showTape: true });
 
   assert.ok(1280 - clamped.tapeWidth - clamped.railWidth >= MIN_CHART_WIDTH);
@@ -49,7 +44,6 @@ test("clampPaneSizes always preserves MIN_CHART_WIDTH even when shrinking from 1
   assert.ok(clamped.railWidth >= MIN_RAIL_WIDTH && clamped.railWidth <= MAX_RAIL_WIDTH);
   assert.ok(clamped.chartRatio * 740 >= MIN_CHART_HEIGHT);
   assert.ok((1 - clamped.chartRatio) * 740 >= MIN_TABLES_HEIGHT);
-  assert.equal(clamped.bubbleHeight, MAX_BUBBLE_HEIGHT);
 });
 
 test("resizeTapeDivider widens left, narrows right, and respects chart minimum width", () => {
@@ -103,13 +97,6 @@ test("resizeChartDivider moves smoothly up/down and enforces chart & workbench m
   assert.ok((1 - maxChart.chartRatio) * bounds.height >= MIN_TABLES_HEIGHT - 1);
 });
 
-test("resizeBubbleDivider clamps cleanly between MIN_BUBBLE_HEIGHT and MAX_BUBBLE_HEIGHT", () => {
-  const base = defaultPaneSizes(1440);
-  assert.equal(resizeBubbleDivider(base, 78).bubbleHeight, 200);
-  assert.equal(resizeBubbleDivider(base, -500).bubbleHeight, MIN_BUBBLE_HEIGHT);
-  assert.equal(resizeBubbleDivider(base, 500).bubbleHeight, MAX_BUBBLE_HEIGHT);
-});
-
 test("parsePaneSizes recovers gracefully from partial or malformed persisted payloads", () => {
   assert.equal(parsePaneSizes(null, 1440), null);
   assert.equal(parsePaneSizes("not-json", 1440), null);
@@ -119,6 +106,5 @@ test("parsePaneSizes recovers gracefully from partial or malformed persisted pay
     tapeWidth: 340,
     railWidth: DEFAULT_RAIL_WIDTH_XL,
     chartRatio: DEFAULT_CHART_RATIO,
-    bubbleHeight: DEFAULT_BUBBLE_HEIGHT,
   });
 });

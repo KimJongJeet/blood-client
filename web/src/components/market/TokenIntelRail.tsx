@@ -26,7 +26,6 @@ import { mix } from "@/lib/pixels";
 import { usePixels } from "@/lib/use-pixels";
 import { resolveVenueMeta, VenueMark } from "../icons/BrandIcons";
 import { ClusterMap, EMPTY_FORENSICS } from "./ClusterMap";
-import { SplitHandle } from "./SplitHandle";
 import { AddressRow, Quiet, safe, useNow } from "./parts";
 import type { Place } from "./pool";
 import {
@@ -82,12 +81,6 @@ export function TokenIntelRail({
   safety,
   symbol,
   onOpenClusters,
-  bubbleHeight = 122,
-  onBubbleDragStart,
-  onBubbleDrag,
-  onBubbleDragEnd,
-  onBubbleStep,
-  onBubbleReset,
 }: {
   mint: string;
   market: Market | null;
@@ -95,14 +88,9 @@ export function TokenIntelRail({
   safety: SafetyReport | null;
   symbol: string;
   onOpenClusters: () => void;
-  bubbleHeight?: number;
-  onBubbleDragStart?: () => void;
-  onBubbleDrag?: (deltaY: number) => void;
-  onBubbleDragEnd?: () => void;
-  onBubbleStep?: (deltaY: number) => void;
-  onBubbleReset?: () => void;
 }) {
   const [tab, setTab] = useState<RailTab>("intel");
+  const [mapRoom, mapHeight] = useMapRoom(tab);
   const now = useNow();
 
   useEffect(() => {
@@ -322,7 +310,7 @@ export function TokenIntelRail({
   return (
     <section
       aria-label="Token intel and links"
-      className="max-xl:card flex min-h-0 flex-1 flex-col overflow-hidden bg-panel"
+      className="max-xl:card flex min-h-0 flex-1 flex-col overflow-hidden bg-panel xl:[container-type:size]"
     >
       {/* Top sub-tab header bar */}
       <header className="flex h-[34px] shrink-0 items-center justify-between gap-2 border-b border-white/10 px-2.5">
@@ -369,12 +357,12 @@ export function TokenIntelRail({
         </div>
       </header>
 
-      {/* Scroll-safe tab body inside single-viewport right rail */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:thin]">
+      {/* On a wide screen everything stands in the room there is: the map takes what is left, and in a low window the lesser rows go. */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {tab === "intel" ? (
-          <div className="flex min-h-full flex-col">
+          <div className="flex min-h-0 flex-1 flex-col">
             {/* 3x2 hairline holders & forensics matrix */}
-            <dl className="grid grid-cols-3 gap-px bg-white/10">
+            <dl className="grid shrink-0 grid-cols-3 gap-px bg-white/10">
               <MatrixCell
                 label="Top 10"
                 icon={<UsersThree size={12} weight="bold" aria-hidden className="shrink-0 text-[#9c9ca6]" />}
@@ -425,31 +413,18 @@ export function TokenIntelRail({
             </dl>
 
             {/* Embedded compact interactive holder cluster graph */}
-            <ClusterMap
-              report={safety ? (safety.forensics ?? EMPTY_FORENSICS) : null}
-              compact
-              compactHeight={bubbleHeight}
-              onOpenClusters={onOpenClusters}
-            />
+            <div ref={mapRoom} className="overflow-hidden max-xl:h-[155px] xl:min-h-0 xl:flex-1 xl:basis-0">
+              <ClusterMap
+                report={safety ? (safety.forensics ?? EMPTY_FORENSICS) : null}
+                compact
+                compactHeight={mapHeight}
+                onOpenClusters={onOpenClusters}
+              />
+            </div>
 
             {/* Compact real findings + single-line clean authorities summary */}
-            <div className="relative border-t border-white/10 px-3 py-1">
-              {onBubbleDrag && (
-                <SplitHandle
-                  orientation="horizontal"
-                  label="Resize bubble map height"
-                  valueNow={bubbleHeight}
-                  valueMin={84}
-                  valueMax={340}
-                  onDragStart={onBubbleDragStart}
-                  onDrag={onBubbleDrag}
-                  onDragEnd={onBubbleDragEnd}
-                  onStep={onBubbleStep}
-                  onReset={onBubbleReset}
-                  className="hidden xl:flex"
-                />
-              )}
-              <ul className="text-[12.5px]">
+            <div className="shrink-0 border-t border-white/10 px-3 py-1">
+              <ul className="text-[12.5px] [@container_(height<326px)]:[&>li:nth-child(n+3)]:hidden [@container_(height<304px)]:[&>li:nth-child(n+2)]:hidden">
                 {displayedFindings.map((item) => {
                   if (item.kind === "cluster") {
                     const { cluster } = item;
@@ -535,7 +510,7 @@ export function TokenIntelRail({
               </ul>
 
               {(cleanSummary.length > 0 || transferFeePct !== null) && (
-                <p className="truncate pt-1 text-[12px] leading-tight text-white/65">
+                <p className="truncate pt-1 text-[12px] leading-tight text-white/65 [@container_(height<282px)]:hidden">
                   {cleanSummary.join(" · ")}
                   {transferFeePct !== null && (
                     <>
@@ -550,7 +525,7 @@ export function TokenIntelRail({
             </div>
 
             {/* Compact dual Risk meter + Blood pixel Curve glass tube footer */}
-            <div className="grid gap-1.5 border-t border-white/10 px-3 py-1.5">
+            <div className="grid shrink-0 gap-1.5 border-t border-white/10 px-3 py-1.5">
               {/* 10-step Blood risk meter */}
               <div className="flex items-center gap-2.5 text-[12px] leading-none">
                 <span className="shrink-0 text-white/65">Risk</span>
@@ -645,6 +620,19 @@ export function TokenIntelRail({
   );
 }
 
+/** The height that is left for the map on a wide screen, where the rail is as high as the window, and a fixed one on a phone. */
+function useMapRoom(tab: RailTab): [room: React.RefObject<HTMLDivElement | null>, height: number] {
+  const room = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState(155);
+  useEffect(() => {
+    if (!room.current) return;
+    const watch = new ResizeObserver(([{ contentRect }]) => setHeight(Math.floor(contentRect.height)));
+    watch.observe(room.current);
+    return () => watch.disconnect();
+  }, [tab]);
+  return [room, height];
+}
+
 /** One compact hairline cell in the 3x2 holders & forensics matrix. */
 function MatrixCell({
   label,
@@ -715,10 +703,9 @@ function InfoLinksTab({
   );
 
   return (
-    <div className="flex flex-col">
-
+    <div className="flex min-h-0 flex-1 flex-col">
       {/* Copyable canonical on-chain addresses */}
-      <dl className="border-b border-white/10 py-1 pl-3 pr-1">
+      <dl className="shrink-0 border-b border-white/10 py-1 pl-3 pr-1">
         <AddressRow name="Coin" address={mint} />
         <AddressRow
           name={place?.curve && !market?.pool ? "Curve" : "Pool"}
@@ -728,7 +715,7 @@ function InfoLinksTab({
       </dl>
 
       {/* Launch age, insiders share, and transfer tax */}
-      <dl className="border-b border-white/10 px-3 py-1.5">
+      <dl className="shrink-0 border-b border-white/10 px-3 py-1.5">
         <FactLine name="Made">
           {market?.made != null && (
             <>
@@ -755,7 +742,7 @@ function InfoLinksTab({
 
       {/* Bare external project links when available */}
       {links.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-white/10 px-3 py-2 text-[12.5px]">
+        <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-white/10 px-3 py-2 text-[12.5px]">
           {links.map(({ label, href, icon: Icon }) => (
             <a
               key={label}
@@ -805,11 +792,11 @@ function AboutSection({ mint, symbol }: { mint: string; symbol: string }) {
   if (!says) return null;
 
   return (
-    <div className="px-3 py-2.5">
-      <h3 className="text-[12.5px] font-semibold text-white/85">About {symbol || "it"}</h3>
+    <div className="flex min-h-0 flex-col items-start px-3 py-2.5">
+      <h3 className="shrink-0 text-[12.5px] font-semibold text-white/85">About {symbol || "it"}</h3>
       <p
-        className={`mt-1 whitespace-pre-line break-words text-[12.5px] leading-relaxed text-white/65 ${
-          open ? "" : "line-clamp-5"
+        className={`mt-1 min-h-0 whitespace-pre-line break-words text-[12.5px] leading-relaxed text-white/65 ${
+          open ? "xl:overflow-y-auto xl:[scrollbar-width:thin]" : "line-clamp-5"
         }`}
       >
         {says}
@@ -819,7 +806,7 @@ function AboutSection({ mint, symbol }: { mint: string; symbol: string }) {
           type="button"
           onClick={() => setOpen((prev) => !prev)}
           aria-expanded={open}
-          className="mt-1 h-7 text-[12.5px] font-semibold text-accent transition-colors hover:text-white"
+          className="mt-1 h-7 shrink-0 text-[12.5px] font-semibold text-accent transition-colors hover:text-white"
         >
           {open ? "Show less" : "Show more"}
         </button>
