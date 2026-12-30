@@ -1,0 +1,281 @@
+/// The second run.
+///
+/// Some transaction will always be beyond the live engine, and from there doubt spreads, because everybody who trades writes to the same few accounts.
+/// One that is written to in every block can never be asked for: the server's word is always older than the last transaction. It would be in doubt for
+/// good.
+///
+/// So a second engine, on a thread of its own, does all the time what the live one did when it started. As soon as the state server has a newer
+/// snapshot it reads everything for that block, runs the blocks since then, and when it has come to the newest one it hands its accounts over. It has no
+/// market and tells nobody of a trade. The live engine takes the accounts in between two blocks. So no doubt gets older than the time between two
+/// snapshots and what one such run takes, whatever its reason was.
+///
+/// It also shows what was wrong without anybody knowing. Where both are sure of an account and say something else, the second run is right, for it
+/// began later with what the chain said. And whatever nobody has written to since the server's snapshot is compared with that one.
+namespace svm
+
+/// How many blocks wait for the second run at the most. It fetches the others from the server.
+priv const TWIN_LINE: u64 = 64
+/// So long it waits for a block before it looks after its clerks.
+priv const TWIN_WAIT_NS: u64 = 500_000
+/// So many accounts that were wrong are named in the log after each run.
+priv const TWIN_NAMES: u64 = 12
+
+/// All accounts that the second run knows, as they are at the end of block `at`. It has begun with what the chain said at the end of `base`.
+pub struct Hand { store: Store, at: u64, base: u64, took_ms: u64 }
+
+priv enum TwinWord {
+    /// A block, as it came through the pipe.
+    Block { frame: Vec<u8> }
+    /// The live engine has run another block in the meantime. Whoever gets the accounts back goes on with them, and tries again after the next one.
+    Late { hand: Hand }
+    /// The live engine has what it needs. The rest may go, and the next run may begin.
+    Done { hand: Hand }
+}
+
+/// Our end of the line to the second run.
+pub linear struct Twin {
+    words: std.sync.Sink<TwinWord>
+    hands: std.sync.Channel<Hand>
+    thread: std.sys.Thread<()>
+}
+
+priv linear struct TwinDesk {
+    world: Vec<u8>
+    seed: [u8; 16]
+    words: std.sync.Channel<TwinWord>
+    hands: std.sync.Sink<Hand>
+    crew: Vec<Clerk>
+}
+
+/// Starts the second run with clerks of its own. `world`: the addresses that the live engine begins with.
+pub fn Twin.start(world: [u8], server: str) -> Twin needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let seed: [u8; 16] = [0; 16]
+    if (try std.sys.Random.bytes(16)) is .Ok(dice) { for i in 0..16 { seed[i] = dice[i] } }
+    let crew: Vec<Clerk> = []
+    for _ in 0..FILL_CREW {
+        match (try hire_with(server, FILL_EACH)) {
+            .Ok(one) => crew.push(move one),
+            .Err(why) => { for one in move crew { one.dismiss() }; fail why },
+        }
+    }
+    let words = std.sync.Channel.new<TwinWord>(TWIN_LINE)
+    let hands = std.sync.Channel.new<Hand>(1)
+    let (to_twin, to_us) = (words.sink(), hands.sink())
+    match std.sys.Thread.spawn(TwinDesk { world: world.to_vec(), seed, words: move words, hands: move to_us, crew: move crew }, std.sys.Thread.Options {}, { move desk => twin_works(move desk) }) {
+        .Ok(thread) => Twin { words: move to_twin, hands: move hands, thread: move thread },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let TwinDesk { world: _, seed: _, words: line, hands: back, crew: staff } = move arg
+            for one in move staff { one.dismiss() }
+            std.sync.Channel.release(move line)
+            std.sync.Sink.release(move back)
+            std.sync.Sink.release(move to_twin)
+            std.sync.Channel.release(move hands)
+            fail error
+        },
+    }
+}
+
+/// Ends the second run.
+pub fn Twin.dismiss(move t: Twin) {
+    let Twin { words, hands, thread } = move t
+    std.sync.Sink.release(move words)
+    std.sync.Channel.close(hands)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move hands)
+}
+
+/// One run after the other, until nobody sends blocks any more.
+priv fn twin_works(move desk: TwinDesk) needs { std.sys.Stdio } {
+    let TwinDesk { world, seed, words, hands, crew } = move desk
+    let made: Option<Live> = try { .Some(second_live(world, std.crypto.SipKey.from_bytes(seed), crew.len())?) } catch { BadSeed { .. } => .None }
+    if move made is .Some(l) {
+        // Whether the live engine has the accounts.
+        let away = false
+        while true {
+            let word: Option<TwinWord> = match words.recv_timeout(if !away && l.fill_busy() { 0 } else { TWIN_WAIT_NS }) {
+                .Ok(one) => .Some(move one),
+                .Err(why) => { if why is .Closed { break }; .None },
+            }
+            match move word {
+                .Some(.Block { frame }) => l.receive(frame),
+                .Some(.Late { hand }) => { let Hand { store, at: _, base: _, took_ms: _ } = move hand; l.bank.store = move store; away = false },
+                .Some(.Done { hand }) => { l.run_again(hand.base); away = false },
+                .None => {},
+            }
+            if away { continue }
+            l.tend_crew(crew)
+            for note in move std.mem.take(mut l.fill.notes) { if !note.starts_with("fill:") { std.sys.Stdio.eprintln(note) } }
+            if l.hand_over() is .Some(hand) { away = true; if hands.send(move hand) is .Err(_) { break } }
+        }
+    }
+    for one in move crew { one.dismiss() }
+    std.sync.Channel.release(move words)
+    std.sync.Sink.release(move hands)
+}
+
+/// An engine that never tells its market of anything.
+pub fn second_live(world: [u8], secret: std.crypto.SipKey, crew: u64) -> Live fails { BadSeed } {
+    let l = Live.new(world, secret)?
+    l.apply_scale(Scale.bare_metal())
+    l.fill.heard = NO_PLACE
+    l.fill_begin(crew)
+    l
+}
+
+/// The next run begins with the first snapshot that is younger than `base`.
+pub fn Live.run_again(mut l: Live, base: u64) {
+    l.fill.after = base
+    l.start_over("once more")
+}
+
+/// The accounts, if all blocks have run that there are. Whoever takes them has them: the engine goes on when it gets them back.
+pub fn Live.hand_over(mut l: Live) -> Option<Hand> {
+    if l.fill.phase != .Run || !l.fill.caught || l.fill.parcels.len() > 0 { return .None }
+    let store = std.mem.replace(mut l.bank.store, Store.new(l.market.secret))
+    .Some(Hand { store: move store, at: l.fill.at, base: l.fill.base, took_ms: (std.perf.now_ns() - l.fill.begun) / 1_000_000 })
+}
+
+/// Sends the second run a block. If it has too many already, it fetches this one from the server.
+fn Twin.hears(t: Twin, frame: [u8]) { let _ = t.words.try_send(.Block { frame: frame.to_vec() }) }
+
+/// Takes what the second run has brought as soon as both stand at the end of the same block.
+fn Live.join_twin(mut l: Live, twin: Twin) {
+    if l.hand is .None { match twin.hands.try_recv() { .Ok(hand) => l.hand = .Some(move hand), .Err(_) => return } }
+    let .Some(hand) = l.hand.take() else { return }
+    if l.fill.phase == .Run && hand.at > l.fill.at { l.hand = .Some(move hand); return }
+    if l.fill.phase != .Run || hand.at < l.fill.at { l.fill.late += 1; let _ = twin.words.send(.Late { hand: move hand }); return }
+    l.take_over(mut hand)
+    let _ = twin.words.send(.Done { hand: move hand })
+}
+
+/// Whether two accounts are the same. One without lamports does not exist, whatever is left in it.
+priv fn same_account(a: view Account, b: view Account) -> bool {
+    if a.lamports == 0 && b.lamports == 0 { return true }
+    a.lamports == b.lamports && a.owner == b.owner && a.executable == b.executable && a.data.view_of().eq(b.data)
+}
+
+/// The accounts of the second run, for the end of the block that has just run here.
+pub fn Live.take_over(mut l: Live, mut hand: Hand) {
+    let start = std.perf.now_ns()
+    l.unwind()
+    let gone: Vec<bool> = Vec.with_capacity(hand.store.kept.len())
+    for _ in 0..hand.store.kept.len() { gone.push(false) }
+    for place in hand.store.free { gone[place] = true }
+    let told: Vec<Key> = []
+    let (right, wrong, cured, fresh) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..hand.store.kept.len() {
+        if gone[i] { continue }
+        let key = hand.store.kept[i].key
+        if key.native() { continue }
+        // What the chain says about itself we only follow roughly: nobody tells us the hash of a bank.
+        let own = holds(SYSVARS_READ, key) || key == SLOT_HISTORY
+        let sure = !hand.store.kept[i].stale && !hand.store.kept[i].guessed && !hand.store.kept[i].vague
+        let place = l.bank.store.place(key)
+        if place == NO_PLACE {
+            l.bank.store.put_at(key, std.mem.replace(mut hand.store.kept[i].account, nobody()), hand.base)
+            place = l.bank.store.place(key)
+            if place == NO_PLACE { continue }
+            fresh += 1
+            l.bank.store.doubt_like(place, hand.store.kept[i])
+            l.bank.store.kept[place].touched = hand.store.kept[i].touched
+            if sure { l.bank.store.prove(key, hand.base) }
+            told.push(key)
+            continue
+        }
+        let was = l.bank.store.sure(key)
+        if same_account(l.bank.store.kept[place].account, hand.store.kept[i].account) {
+            if sure && was && !own { right += 1 }
+            if sure && !was { cured += 1; told.push(key) }
+            if sure || !was { l.bank.store.doubt_like(place, hand.store.kept[i]) }
+        } else if sure || !was {
+            if own {} else if sure && was {
+                wrong += 1
+                if wrong <= TWIN_NAMES { l.fill.notes.push("second run: ${difference(key, l.bank.store.kept[place], hand.store.kept[i].account)}") }
+            } else if sure { cured += 1 }
+            l.rehold(key, place, hand.store.kept[i].account)
+            l.bank.store.replace(place, std.mem.replace(mut hand.store.kept[i].account, nobody()), hand.store.kept[i].changed)
+            l.bank.store.doubt_like(place, hand.store.kept[i])
+            told.push(key)
+        }
+        l.bank.store.kept[place].touched = std.num.max(l.bank.store.kept[place].touched, hand.store.kept[i].touched)
+        if sure { l.bank.store.prove(key, hand.base) }
+    }
+    l.fill.newest = std.num.max(l.fill.newest, hand.base)
+    l.bank.store.read_sysvars()
+    l.doubts.right += right
+    l.doubts.wrong += wrong
+    l.confirm_keys(told)
+    // What nobody has written to since the snapshot is compared with that one itself.
+    l.fill.check = []
+    for one in l.bank.store.kept {
+        if one.touched > one.proven && one.touched <= hand.base && !one.stale && !one.guessed && !one.vague { l.fill.check.push(one.key) }
+    }
+    l.fill.runs += 1
+    l.fill.run_base = hand.base
+    l.fill.run_at = hand.at
+    l.fill.run_ms = hand.took_ms
+    l.fill.run_us = (std.perf.now_ns() - start) / 1000
+    l.fill.cured += cured
+    l.fill.notes.push("second run: from ${hand.base} to ${hand.at} in ${hand.took_ms} ms, ${hand.store.len()} accounts: $right right, $wrong wrong, $cured no longer in doubt, $fresh new, ${l.fill.check.len()} to compare; taken in ${l.fill.run_us} us")
+}
+
+/// What we have of the account goes back to what the chain said of the end of block `slot`.
+fn Store.prove(mut s: Store, key: Key, slot: u64) {
+    let place = s.place(key)
+    if place != NO_PLACE { s.kept[place].proven = std.num.max(s.kept[place].proven, slot) }
+}
+
+priv fn nobody() -> Account { Account { owner: SYSTEM, lamports: 0, data: [], executable: false } }
+
+/// The account at `place` is as much in doubt as `other` is.
+priv fn Store.doubt_like(mut s: Store, place: u64, other: view Kept) {
+    if other.stale || other.guessed || other.vague { s.sicken(place) }
+    s.kept[place].stale = other.stale
+    s.kept[place].guessed = other.guessed
+    s.kept[place].vague = other.vague
+}
+
+/// Puts another account in the place of one that the store has.
+priv fn Store.replace(mut s: Store, place: u64, move account: Account, changed: u64) {
+    s.weigh(s.kept[place].account.data.len(), account.data.len())
+    s.kept[place].account = move account
+    s.kept[place].changed = changed
+    s.unread(place)
+}
+
+/// Somebody has more or less of a coin than the market thinks.
+priv fn Live.rehold(mut l: Live, key: Key, place: u64, now: view Account) {
+    let before = read_holding(l.bank.store.kept[place].account.owner, l.bank.store.kept[place].account.data)
+    let after = read_holding(now.owner, now.data)
+    if before == after || l.fill.at < l.fill.heard { return }
+    if before is .Some(h) { l.market.hold([Holding { account: key, mint: h.0, owner: h.1, before: h.2, after: 0 }]) }
+    if after is .Some(h) { l.market.hold([Holding { account: key, mint: h.0, owner: h.1, before: 0, after: h.2 }]) }
+}
+
+/// What the log says of an account that was wrong.
+priv fn difference(key: Key, ours: view Kept, is: view Account) -> str {
+    let (first, many) = (0u64, 0u64)
+    for i in 0..less(ours.account.data.len(), is.data.len()) {
+        if ours.account.data[i] == is.data[i] { continue }
+        if many == 0 { first = i }
+        many += 1
+    }
+    "${key.text()} of ${is.owner.text()} was wrong: ${ours.account.lamports} and not ${is.lamports} lamports, ${ours.account.data.len()} and not ${is.data.len()} bytes, $many of them other ones from $first on, last named in ${ours.touched}"
+}
+
+/// The server says how an account of which we are sure stood at the end of block `from`.
+pub fn Live.compare(mut l: Live, one: Key, move told: Option<Account>, from: u64) {
+    let place = l.bank.store.place(one)
+    if place == NO_PLACE || from > l.fill.at || l.bank.store.kept[place].touched > from || (l.fill.voters.get_cloned(one) ?? 0) > from { return }
+    let is = move told ?? nobody()
+    l.bank.store.prove(one, from)
+    if same_account(l.bank.store.kept[place].account, is) { l.doubts.right += 1; return }
+    l.doubts.wrong += 1
+    l.fill.named += 1
+    if l.fill.named <= 400 { l.fill.notes.push("the chain: ${difference(one, l.bank.store.kept[place], is)}") }
+    l.rehold(one, place, is)
+    l.bank.store.replace(place, move is, from)
+    if holds(SYSVARS_READ, one) { l.bank.store.read_sysvars() }
+    l.confirm_keys([one])
+}

@@ -1,0 +1,229 @@
+/// The start from a snapshot (`fill.blood`) and the second run (`twin.blood`), with a chain that is small enough to reckon with by hand.
+namespace svm
+
+/// A chain on which wallets send SOL to each other, and the state server beside it. `at`: the slot of its newest snapshot. `stands`: what every wallet has
+/// at the end of each slot. `secret`: a program that no engine here can run, and that gives somebody ten lamports whenever it is called.
+priv struct Fake { at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key> }
+
+priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
+
+priv fn Fake.new(first: u64, wallets: [(Key, u64)]) -> Fake {
+    let begin = spec_t_confirmed_block_frame(first, first - 1, 1_800_000_000_000 + first * 200, Key { bytes: [first.to_u8(); 32] }, [])
+    Fake { at: first, first, blocks: [move begin], stands: [wallets.to_vec()], now: wallets.to_vec(), open: [], asked: [] }
+}
+
+priv fn Fake.last(f: Fake) -> u64 { f.first + f.blocks.len() - 1 }
+
+priv fn Fake.has(f: Fake, slot: u64, one: Key) -> u64 {
+    for w in f.stands[slot - f.first] { if w.0 == one { return w.1 } }
+    0
+}
+
+priv fn Fake.moves(mut f: Fake, one: Key, more: u64, less_by: u64) {
+    for i in 0..f.now.len() { if f.now[i].0 == one { f.now[i].1 = f.now[i].1 + more - less_by; return } }
+    f.now.push((one, more - less_by))
+}
+
+/// A transaction that everybody can run. `failing`: it wants more than there is, so it only costs the fee.
+priv fn Fake.sends(mut f: Fake, from: Key, to: Key, lamports: u64, mark: u8, failing: bool) {
+    f.open.push(spec_t_tx_with_sig(from, [sending(from, to, lamports)], who(99), mark))
+    f.moves(from, 0, 5_000)
+    if failing { return }
+    f.moves(from, 0, lamports)
+    f.moves(to, lamports, 0)
+}
+
+/// A transaction that nobody here can run.
+priv fn Fake.hides(mut f: Fake, from: Key, to: Key, mark: u8) {
+    f.open.push(spec_t_tx_with_sig(from, [Step { program: SECRET, accounts: [(from, true, true), (to, false, true)], data: [1] }], who(99), mark))
+    f.moves(from, 0, 5_010)
+    f.moves(to, 10, 0)
+}
+
+priv fn Fake.shut(mut f: Fake) -> Vec<u8> {
+    let slot = f.first + f.blocks.len()
+    let txs = std.mem.take(mut f.open)
+    let frame = spec_t_confirmed_block_frame(slot, slot - 1, 1_800_000_000_000 + slot * 200, Key { bytes: [slot.to_u8(); 32] }, txs)
+    f.blocks.push(frame.clone())
+    f.stands.push(f.now.clone())
+    frame
+}
+
+/// What the state server says: every account exactly as it was at the end of its newest snapshot.
+priv fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
+    if ask.block > 0 {
+        let there = ask.block >= f.first && ask.block <= f.last()
+        return Answer { slot: 0, keys: [], accounts: [], block: ask.block, frame: if there { f.blocks[ask.block - f.first].clone() } else { [] }, number: ask.number }
+    }
+    let accounts: Vec<Option<Account>> = []
+    for one in ask.keys {
+        f.asked.push(one)
+        let has = f.has(f.at, one)
+        accounts.push(if one == SECRET {
+            .Some(Account { owner: FOURTH_LOADER, lamports: SOL, data: [1, 2, 3], executable: true })
+        } else if one == CLOCK {
+            .Some(Account { owner: SYSVAR, lamports: SOL, data: Vec.zeroed_u8(40), executable: false })
+        } else if has > 0 { .Some(Account { owner: SYSTEM, lamports: has, data: [], executable: false }) } else { .None })
+    }
+    let grades: Vec<u8> = []
+    for _ in ask.keys { grades.push(GRADE_EXACT) }
+    Answer { slot: f.at, keys: move ask.keys, accounts: move accounts, grades: move grades, from: f.at, number: ask.number }
+}
+
+/// Lets an engine work until it has nothing to do and nothing to ask.
+priv fn Fake.serves(mut f: Fake, mut l: Live, aside: bool) {
+    for _ in 0..500 {
+        l.fill_turn()
+        let idle = true
+        while l.fill_next() is .Some((_, ask)) { idle = false; l.fill_back(f.answers(move ask)) }
+        while aside { match l.side_next() { .Some(ask) => { idle = false; l.side_back(f.answers(move ask)) }, .None => break } }
+        if idle && !l.fill_busy() { return }
+    }
+}
+
+priv fn fake_live() -> Live fails { BadSeed } {
+    let l = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    // This one has a market, and it hears of everything.
+    l.fill.heard = 0
+    l
+}
+
+/// Three wallets, and a live engine that has started at slot 100 and run the first block.
+priv fn begun() -> (Fake, Live) fails { BadSeed } {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL)])
+    let l = fake_live()?
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    (move f, move l)
+}
+
+test "an engine that starts from a snapshot knows every wallet that the blocks since then name" {
+    let (f, l) = begun()?
+    assert l.fill.phase == .Run && l.fill.at == 101 && l.fill.base == 100
+    assert l.bank.store.sure(who(1)) && l.bank.store.balance(who(1)) == f.has(101, who(1))
+    assert l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == 21 * SOL
+    // It wants more than there is: that costs the fee, and leaves nobody in doubt.
+    f.sends(who(3), who(4), 90 * SOL, 2, true)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 102 && l.fill.failed == 1 && l.fill.shaky + l.fill.unknown == 0
+    assert l.bank.store.sure(who(3)) && l.bank.store.balance(who(3)) == 30 * SOL - 5_000
+}
+
+test "a transaction whose payer has nothing is in a block, does nothing, and leaves nobody in doubt" {
+    let (f, l) = begun()?
+    f.open.push(spec_t_tx_with_sig(who(7), [sending(who(7), who(2), SOL)], who(99), 3))
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 102 && l.fill.unpaid == 1 && l.fill.shaky + l.fill.unknown == 0
+    assert l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == 21 * SOL
+}
+
+test "a wallet that signs in every block comes out of doubt with the second run, and never without it" {
+    let (f, l) = begun()?
+    f.hides(who(1), who(2), 4)
+    l.receive(f.shut())
+    for i in 0..6 {
+        f.sends(who(1), who(3), SOL + i, 5 + i.to_u8(), false)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+    }
+    assert l.fill.at == 108 && l.fill.unknown == 1 && l.fill.shaky == 6
+    assert !l.bank.store.sure(who(1)) && l.bank.store.balance(who(1)) != f.has(108, who(1))
+    // The server has a younger snapshot. Asking for the wallet does not help: it has signed since.
+    f.at = 104
+    l.fill.newest = 104
+    f.serves(mut l, true)
+    assert !l.bank.store.sure(who(1)) && !l.bank.store.sure(who(3))
+
+    let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    for slot in 107..=108 { second.receive(f.blocks[slot - 100]) }
+    assert second.hand_over() is .None
+    f.serves(mut second, false)
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    assert hand.base == 104 && hand.at == 108
+    l.take_over(mut hand)
+    for n in 1u64..=3 { assert l.bank.store.sure(who(n.to_u8())) && l.bank.store.balance(who(n.to_u8())) == f.has(108, who(n.to_u8())) }
+    assert l.fill.runs == 1 && l.fill.cured >= 2 && l.doubts.wrong == 0
+    // From here on it knows how every transaction ends.
+    f.sends(who(1), who(2), SOL, 20, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.shaky == 6 && l.bank.store.sure(who(1)) && l.bank.store.balance(who(1)) == f.has(109, who(1))
+}
+
+test "what was wrong without anybody knowing is put right and counted" {
+    let (f, l) = begun()?
+    // Of the wallets that the later blocks name, and of one that nobody uses any more.
+    f.sends(who(3), who(5), 2 * SOL, 6, false)
+    l.receive(f.shut())
+    for i in 0..4 { f.sends(who(1), who(2), SOL, 7 + i.to_u8(), false); l.receive(f.shut()) }
+    f.serves(mut l, true)
+    assert l.fill.at == 106
+    let (busy, quiet) = (l.bank.store.place(who(2)), l.bank.store.place(who(5)))
+    l.bank.store.kept[busy].account.lamports += 77
+    l.bank.store.kept[quiet].account.lamports -= 55
+    f.at = 104
+
+    let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    for slot in 101..=106 { second.receive(f.blocks[slot - 100]) }
+    f.serves(mut second, false)
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    l.take_over(mut hand)
+    assert l.doubts.wrong == 1 && l.bank.store.balance(who(2)) == f.has(106, who(2))
+    // The second run has not heard of the other one. The server's word about it is still true, so it is compared with that.
+    assert holds(l.fill.check, who(5)) && !holds(l.fill.check, who(2)) && l.bank.store.balance(who(5)) == 2 * SOL - 55
+    let right = l.doubts.right
+    f.serves(mut l, true)
+    assert l.fill.check.len() == 0 && l.doubts.wrong == 2 && l.doubts.right > right
+    assert l.bank.store.sure(who(5)) && l.bank.store.balance(who(5)) == 2 * SOL
+    // Nobody asks for them again as long as nothing happens to them.
+    f.asked = []
+    f.at = 106
+    second.bank.store = move hand.store
+    second.run_again(104)
+    for slot in 101..=106 { second.receive(f.blocks[slot - 100]) }
+    f.sends(who(1), who(2), SOL, 30, false)
+    let frame = f.shut()
+    second.receive(frame)
+    l.receive(frame)
+    f.serves(mut l, true)
+    assert !holds(f.asked, who(5))
+}
+
+test "the next run waits for a younger snapshot" {
+    let (f, _) = begun()?
+    let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    second.receive(f.blocks[1])
+    f.serves(mut second, false)
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    assert hand.base == 100 && hand.at == 101
+    second.run_again(hand.base)
+    f.sends(who(1), who(2), SOL, 8, false)
+    second.receive(f.shut())
+    f.serves(mut second, false)
+    assert second.fill.phase == .Look && second.hand_over() is .None
+    f.sends(who(1), who(2), SOL, 9, false)
+    second.receive(f.shut())
+    f.at = 102
+    second.fill.pause = 0
+    f.serves(mut second, false)
+    let .Some(next) = second.hand_over() else { assert false; return }
+    assert next.base == 102 && next.at == 103 && next.store.balance(who(1)) == f.has(103, who(1))
+}
+
+test "whoever comes too late goes on with the accounts that he had" {
+    let (f, _) = begun()?
+    let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    second.receive(f.blocks[1])
+    f.serves(mut second, false)
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    let Hand { store, at: _, base: _, took_ms: _ } = move hand
+    second.bank.store = move store
+    f.sends(who(1), who(2), SOL, 8, false)
+    second.receive(f.shut())
+    f.serves(mut second, false)
+    let .Some(again) = second.hand_over() else { assert false; return }
+    assert again.base == 100 && again.at == 102 && again.store.balance(who(2)) == f.has(102, who(2))
+}

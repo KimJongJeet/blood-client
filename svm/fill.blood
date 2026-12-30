@@ -21,6 +21,8 @@ priv const FILL_MUTE_NS: u64 = 4_000_000_000
 /// After a question without an answer nobody is asked for so long, and before everything begins once more it takes so long.
 priv const FILL_PAUSE_NS: u64 = 250_000_000
 priv const FILL_REST_NS: u64 = 2_000_000_000
+/// How long nobody asks whether the server has a newer snapshot after it had none.
+priv const FILL_LOOK_NS: u64 = 1_000_000_000
 /// So long blocks are read or run before somebody looks at the line again.
 priv const FILL_READ_NS: u64 = 40_000_000
 priv const FILL_RUN_NS: u64 = 80_000_000
@@ -150,6 +152,21 @@ pub struct Fill {
     fared: Vec<Fared> = []
     taints: Vec<Taint> = []
     told: u64 = 0
+    /// The second run (`twin.blood`): nothing begins before the server has a snapshot that is younger than this slot.
+    after: u64 = 0
+    /// Accounts that nobody has written to since the last snapshot, but since they were compared with one.
+    check: Vec<Key> = []
+    /// How many second runs were taken over and how many came too late; for the last one: from which slot to which it went, how long it took in
+    /// milliseconds, and how long the live engine then stood still in microseconds. Accounts whose doubt has ended with that, and how many the chain
+    /// had otherwise.
+    runs: u64 = 0
+    late: u64 = 0
+    run_base: u64 = 0
+    run_at: u64 = 0
+    run_ms: u64 = 0
+    run_us: u64 = 0
+    cured: u64 = 0
+    named: u64 = 0
 }
 
 pub fn Fill.off() -> Fill {
@@ -170,7 +187,7 @@ pub fn Live.fill_begin(mut l: Live, crew: u64) {
     l.start_over("starting")
 }
 
-priv fn Live.start_over(mut l: Live, why: str) {
+fn Live.start_over(mut l: Live, why: str) {
     let secret = l.market.secret
     l.fill.notes.push("fill: $why")
     l.unwind()
@@ -211,7 +228,7 @@ priv fn Live.empty_store(mut l: Live) {
 }
 
 /// Nothing may be put into the store while a block that is not finished yet has its way with it.
-priv fn Live.unwind(mut l: Live) {
+fn Live.unwind(mut l: Live) {
     let .Some((slot, parent)) = l.bank.spec_slot() else { return }
     let known = for one in l.fill.parcels { if one.slot == slot && one.parent == parent { break true } } else { false }
     let back = if known { l.bank.spec_reconcile_confirmed(slot, parent) } else { l.bank.spec_rollback(SPEC_ABORT_SUPERSEDED) }
@@ -269,11 +286,16 @@ priv fn Live.unsent(mut l: Live) {
 
 /// Takes what the clerks bring, goes on with the work, and hands them their next questions.
 fn Live.tend(mut l: Live, crew: Vec<Clerk>, side: Clerk) {
-    for i in 0..crew.len() { while true { match crew[i].answers.try_recv() { .Ok(answer) => l.fill_back(move answer), .Err(_) => break } } }
     while true { match side.answers.try_recv() { .Ok(answer) => l.side_back(move answer), .Err(_) => break } }
+    l.tend_crew(crew)
+    while l.side_next() is .Some(ask) { if side.asks.try_send(move ask) is .Err(_) { l.side_unsent(); break } }
+}
+
+/// The same without the clerk for whom no block waits.
+fn Live.tend_crew(mut l: Live, crew: Vec<Clerk>) {
+    for i in 0..crew.len() { while true { match crew[i].answers.try_recv() { .Ok(answer) => l.fill_back(move answer), .Err(_) => break } } }
     l.fill_turn()
     while l.fill_next() is .Some((who, ask)) { if crew[who].asks.try_send(move ask) is .Err(_) { l.unsent(); break } }
-    while l.side_next() is .Some(ask) { if side.asks.try_send(move ask) is .Err(_) { l.side_unsent(); break } }
 }
 
 /// Whoever waits for question `number` waits for `later` too.
@@ -325,7 +347,15 @@ pub fn Live.fill_back(mut l: Live, move answer: Answer) {
     l.fill.spoke = std.perf.now_ns()
     let from = answer.since()
     l.fill.newest = std.num.max(l.fill.newest, from)
-    if errand.aim == .Look { l.fill.at = from; l.fill.back = l.fill.all_back(); return }
+    if errand.aim == .Look {
+        if from > l.fill.after { l.fill.at = from } else {
+            // It is still the snapshot that the last run began with.
+            l.fill.pause = std.perf.now_ns() + FILL_LOOK_NS
+            let _ = l.errand(.Look, [CLOCK], 0, NO_PLACE)
+        }
+        l.fill.back = l.fill.all_back()
+        return
+    }
     if l.fill.phase == .Read && from > l.fill.base && !l.rebase(from) {
         l.fill.pause = std.perf.now_ns() + FILL_REST_NS
         l.start_over("the server's snapshot is of a block that we do not have ($from)")
@@ -605,8 +635,11 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         if side && number != NO_PLACE && number > 0 { continue }
         let _ = l.fill.asked.remove(one)
         let known = l.bank.store.knows(one)
-        if known && l.bank.store.sure(one) { continue }
         let grade = answer.grade(i)
+        if known && l.bank.store.sure(one) {
+            if side && grade == GRADE_EXACT { l.compare(one, std.mem.take(mut answer.accounts[i]), from) }
+            continue
+        }
         if grade == GRADE_UNKNOWN { if !known { l.fill.absent.insert(one, from) }; continue }
         // No transaction may have written to it between `from` and now.
         let right = grade == GRADE_EXACT && (l.fill.voters.get_cloned(one) ?? 0) <= from && if known {
@@ -631,7 +664,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         if venue_pool_deps(is.owner, is.data).len() > 0 { pools.push(one) }
         l.bank.store.put_at(one, move is, from)
         if errand.aim == .Start { l.bank.store.pin(one) }
-        if !right { l.bank.store.spoil(one) }
+        if right { l.bank.store.prove(one, from) } else { l.bank.store.spoil(one) }
         if before == after || l.fill.at < l.fill.heard { continue }
         // One at a time: nobody has sent anything to anybody.
         if before is .Some(h) { l.market.hold([Holding { account: one, mint: h.0, owner: h.1, before: h.2, after: 0 }]) }
@@ -801,6 +834,10 @@ pub fn Live.side_next(mut l: Live) -> Option<Ask> {
     while keys.len() < ASK_MOST { match l.fill.extra.try_pop() { .Some(one) => if !l.bank.store.knows(one) && !holds(keys, one) { keys.push(one) }, .None => break } }
     if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_sick(mut keys) }
     if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_coins(mut keys, mut coins) }
+    while keys.len() < ASK_MOST {
+        let .Some(one) = l.fill.check.try_pop() else { break }
+        if l.bank.store.sure(one) && l.bank.store.touched(one) <= l.fill.newest && !l.fill.asked.contains(one) && !holds(keys, one) { keys.push(one) }
+    }
     if keys.len() == 0 { return .None }
     for one in keys { if !l.fill.asked.contains(one) { l.fill.asked.insert(one, NO_PLACE) } }
     l.fill.side.push(Errand { number: 0, aim: .Side, keys: keys.clone(), block: 0, until, coins: move coins })
@@ -1106,5 +1143,5 @@ pub fn Fill.report(f: Fill) -> str {
 pub fn Fill.text(f: Fill) -> str {
     if !f.on() { return "" }
     let phase = match f.phase { .Off => "off", .Look => "look", .Fetch => "fetch", .Read => "read", .Run => "run" }
-    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()}"
+    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
 }

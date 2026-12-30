@@ -122,7 +122,7 @@ test "a price from before a stop is not handed out as the one of now" {
     for path in ["/market/new", "/market/top/5m", "/market/top/1h", "/market/top/24h"] { assert !paged(l, path).contains(mint.text()) }
     // Whoever asks for it still finds it, and what was traded back then.
     assert paged(l, "/market/find/drop").contains(mint.text()) && paged(l, "/market/trades/${mint.text()}").contains(who(3).text())
-    assert paged(l, "/market/state").ends_with(",\"solAt\":1800003600,\"followed\":0,\"old\":1,\"gaps\":1,\"gapFrom\":1800000000,\"gapTo\":1800003600}")
+    assert paged(l, "/market/state").ends_with(",\"solAt\":1800003600,\"followed\":0,\"old\":1,\"inDoubt\":0,\"oldestDoubt\":0,\"gaps\":1,\"gapFrom\":1800000000,\"gapTo\":1800003600}")
     // No candle since.
     let candles = paged(l, "/market/candles/${mint.text()}/60/100")
     assert candles.contains("\"known\":1800000000,\"knownSlot\":1000,\"holes\":[]") && l.market.coins[place].minutes.len() == 1

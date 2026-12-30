@@ -465,12 +465,13 @@ pub fn Market.is_old(m: Market, place: u64) -> bool {
 /// For the state page: when somebody said last what a SOL costs, how many coins we follow, how many have no price of now, how often blocks were
 /// missing, and from when until when the last time.
 pub fn Market.truth_text(m: Market) -> str {
-    let (followed, old) = (0u64, 0u64)
+    let (followed, old, open, since) = (0u64, 0u64, 0u64, m.now)
     for i in 0..m.coins.len() {
         if m.coins[i].followed { followed += 1 }
+        if m.coins[i].followed && m.coins[i].open_at > 0 { open += 1; since = less(since, m.coins[i].open_at) }
         if m.is_old(i) { old += 1 }
     }
-    ",\"solAt\":${m.sol_at},\"followed\":$followed,\"old\":$old,\"gaps\":${m.gaps},\"gapFrom\":${m.gap_from},\"gapTo\":${m.gap_to}"
+    ",\"solAt\":${m.sol_at},\"followed\":$followed,\"old\":$old,\"inDoubt\":$open,\"oldestDoubt\":${m.now - since},\"gaps\":${m.gaps},\"gapFrom\":${m.gap_from},\"gapTo\":${m.gap_to}"
 }
 
 /// What a whole coin costs in dollars now, 0 if we do not know that.

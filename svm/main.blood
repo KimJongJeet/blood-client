@@ -44,8 +44,11 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             let crew: Vec<Clerk> = []
             defer { for one in move crew { one.dismiss() } }
             if scale.run_all { for _ in 0..FILL_CREW { crew.push(hire_with(server, FILL_EACH)?) } }
+            // Every transaction runs once more, a minute later (`twin.blood`). It takes as much memory again and a third of a core.
+            let twin: Option<Twin> = if scale.run_all && !clerk.idle && std.sys.Env.var_non_empty("SVM_SECOND_RUN") != .Some("0") { .Some(Twin.start(world, server)?) } else { .None }
+            defer { if move twin is .Some(t) { t.dismiss() } }
             let wrong: Option<str> = try {
-                follow(world, args[2], word, clerk, crew, stop, state_path, store_path, move scale)?
+                follow(world, args[2], word, clerk, crew, twin, stop, state_path, store_path, move scale)?
                 .None
             } catch {
                 std.sys.IoError { kind, path } => .Some(if kind is .WouldBlock { "another engine holds $path" } else { "$path: $kind" }),

@@ -278,6 +278,8 @@ pub struct Live {
     saved_with: u64 = 0
     /// How the engine comes by everything that the blocks name (`fill.blood`).
     fill: Fill = Fill.off()
+    /// What the second run has brought, while it is ahead of us (`twin.blood`).
+    hand: Option<Hand> = .None
 }
 
 /// Per-block execution outcome counters and suspect/mutated keys collected for strict bank_hash verification.
@@ -1842,6 +1844,7 @@ pub fn follow(
     word: str,
     clerk: Clerk,
     crew: Vec<Clerk>,
+    twin: Option<Twin>,
     stop: std.sys.SignalWatcher,
     state_path: str,
     store_path: str,
@@ -1896,7 +1899,7 @@ pub fn follow(
     let last_save = std.perf.now_ns()
     let last_store_save = last_save
     while !l.asked_to_stop(stop) {
-        match (try l.talk(at, word, clerk, crew, saver, mut last_save, store_saver, mut last_store_save, stop)) {
+        match (try l.talk(at, word, clerk, crew, twin, saver, mut last_save, store_saver, mut last_store_save, stop)) {
             .Ok(_) => {},
             .Err(why) => { std.sys.Stdio.eprintln("the line broke: $why") },
         }
@@ -1949,6 +1952,7 @@ priv fn Live.talk(
     word: str,
     clerk: Clerk,
     crew: Vec<Clerk>,
+    twin: Option<Twin>,
     saver: Option<Saver>,
     mut last_save: u64,
     store_saver: Option<Saver>,
@@ -2019,6 +2023,7 @@ priv fn Live.talk(
         let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         if greeted && l.fill.on() {
             l.see_clerk(clerk, crew)
+            if twin is .Some(t) { l.join_twin(t) }
             for note in move std.mem.take(mut l.fill.notes) { std.sys.Stdio.eprintln(note) }
         }
         if events.is_empty() { continue }
@@ -2040,6 +2045,7 @@ priv fn Live.talk(
             if heard.len() < from + 4 + size { break }
             if l.fill.on() && heard.view_range(from + 4, from + 5).eq(b"\x01") {
                 l.receive(heard.view_range(from + 4, from + 4 + size))
+                if twin is .Some(t) { t.hears(heard.view_range(from + 4, from + 4 + size)) }
                 from += 4 + size
                 continue
             }
