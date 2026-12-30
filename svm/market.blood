@@ -457,11 +457,11 @@ pub fn Market.note(mut m: Market, place: u64, deal: CoinDeal) {
     m.coins[place].trade(deal, rate, m.coin_seconds_max, m.coin_minutes_max, m.coin_hours_max, m.coin_wallets_max, m.coin_trades_max)
 }
 
-/// When the price of a coin was last true, and in which slot. That is now, as long as we follow it.
+/// When the price of a coin was last true, and in which slot. That is now, as long as we follow it and no transaction is open that may have changed it.
 pub fn Market.true_at(m: Market, place: u64) -> (u64, u64) {
     let c: view Coin = m.coins[place]
     if !c.followed { return (c.known_at, c.known_slot) }
-    if m.is_old(place) { (c.open_at, c.open_slot) } else { (m.now, m.slot) }
+    if c.open_at > 0 { (c.open_at, c.open_slot) } else { (m.now, m.slot) }
 }
 
 /// Whether the price of a coin is one of the past: blocks are missing, or a transaction, and the chain has not told since how its curve or pool stands.

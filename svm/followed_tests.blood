@@ -226,8 +226,9 @@ test "a transaction that nobody can run holds a price back only if the chain doe
     let .Some(t) = read_transaction(raw) else { assert false; return }
     l.doubt(t, raw, keys, [true, true, false], [9; 64], false)
     assert !l.bank.store.sure(curve_of(mint)) && l.market.coins[place].open_at == 1_800_000_000 && !l.market.is_old(place)
+    // It is still told what the coin cost then, but not that this is what it costs now.
     l.market.now += PRICE_OPEN - 1
-    assert cells(l, mint)[4] != "null"
+    assert cells(l, mint)[4] != "null" && cells(l, mint)[26] == "1800000000" && cells(l, mint)[27] == "1000"
     l.market.now += 1
     assert cells(l, mint)[4] == "null" && cells(l, mint)[26] == "1800000000"
     put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)

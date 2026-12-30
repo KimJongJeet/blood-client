@@ -121,11 +121,10 @@ priv fn save_truth(mut out: std.bytes.Bytes, m: Market, coins_count: u64, venues
     out.push_u64_le(m.gap_from)
     out.push_u64_le(m.gap_to)
     for i in 0..coins_count {
-        let c: view Coin = m.coins[i]
-        let (at, slot) = if c.followed && c.open_at > 0 { (c.open_at, c.open_slot) } else { m.true_at(i) }
+        let (at, slot) = m.true_at(i)
         out.push_u64_le(at)
         out.push_u64_le(slot)
-        save_holes(mut out, c.holes)
+        save_holes(mut out, m.coins[i].holes)
     }
     for i in 0..venues_count {
         let p: view VenuePool = m.venues.pools[i]
