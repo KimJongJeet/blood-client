@@ -312,6 +312,13 @@ pub fn Block.let_go(mut b: Block) {
     b.fec = []
 }
 
+/// Gives back what only a proof of shred `index` would need: its bytes as they were signed, and its way to the root.
+pub fn Block.forget_ways(mut b: Block, index: u64) {
+    if index >= b.raw_leaves.len() { return }
+    b.raw_leaves[index] = []
+    b.raw_branches[index] = []
+}
+
 /// Whether FEC set `set` already holds coding shred `pos`.
 pub fn Block.has_coding_pos(b: Block, set: u64, pos: u64) -> bool {
     if set >= b.fec.len() || pos >= FEC_MAX_CODING { return false }

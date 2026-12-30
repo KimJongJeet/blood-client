@@ -1,0 +1,121 @@
+namespace bloodclient
+
+/// The leaders of the slots behind `before` up to `after`.
+priv fn leaders_between(before: u64, after: u64) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for slot in before + 1..=after { out.push(leader_of(slot).key) }
+    out
+}
+
+priv fn block_at(w: Crowd, slot: u64) -> u64 {
+    for i in 0..w.blocks.len() { if w.blocks[i].slot == slot { return i } }
+    0
+}
+
+/// The gap between two blocks of the crowd.
+priv fn gap_between(w: Crowd, before: u64, after: u64) -> Vec<Gap> {
+    let last = w.blocks[block_at(w, before)].last
+    let next = w.blocks[block_at(w, after)].last
+    let out: Vec<Gap> = []
+    if Gap.new(before, .Some(last), after, next, leaders_between(before, after)) is .Some(gap) { out.push(move gap) }
+    out
+}
+
+/// Lets the digger ask the sixty nodes for `ms` milliseconds, or until it is done. An answer is there twenty milliseconds after its question.
+priv fn dig_for(mut d: Digger, c: Client, mut w: Crowd, ms: u64) {
+    let t: u64 = 100_000
+    let until = t + ms
+    while t < until && !d.is_done() {
+        let now = moment(t)
+        for one in move std.mem.take(mut w.mail) {
+            if one.at > t { w.mail.push(move one); continue }
+            d.on_packet(c.me, address(one.from), one.body, now)
+        }
+        while d.work() {}
+        d.tick(c.me, 200, now)
+        for letter in std.mem.take(mut d.outbox) {
+            let .V4(ip) = letter.to.ip() else { continue }
+            let n = ip.octets()[3]
+            if answer_of(mut w, n, letter.body, now) is .Some(body) { w.mail.push(Mail { at: t + 20, from: n, body: move body }) }
+        }
+        t += 10
+    }
+}
+
+priv fn digger_for(c: Client, move gaps: Vec<Gap>) -> Digger {
+    let d = Digger.new(7, 50093)
+    d.meet(c.roster)
+    d.gaps = move gaps
+    d
+}
+
+/// The frames in the tale of a gap: which kind, and which slot.
+priv fn frames_of(tale: [u8]) -> Vec<(u8, u64)> {
+    let out: Vec<(u8, u64)> = []
+    let at: u64 = 0
+    while at < tale.len() {
+        let size = 8 + std.bytes.load_u32_le(tale, at + 4).to_u64()
+        out.push((tap_frame_type(tale[at..at + size]), tap_frame_slot(tale[at..at + size])))
+        at += size
+    }
+    out
+}
+
+test "the blocks of a gap come back in order, and a slot without one is passed over" {
+    let c = client_in_a_crowd()
+    let w = crowd(chain(1030, [1008, 1011, 1012]))
+    let d = digger_for(c, gap_between(w, 1005, 1014))
+    dig_for(mut d, c, mut w, 5_000)
+    assert d.gaps[0].state == .Whole && d.gaps[0].blocks == 5 && d.gaps[0].transactions == 5
+    // Every block and then its proof, as the tap tells them.
+    let want: Vec<(u8, u64)> = []
+    for slot in [1006u64, 1007, 1009, 1010, 1013] {
+        want.push((1, slot))
+        want.push((6, slot))
+    }
+    let tale = d.gaps[0].tale()
+    assert frames_of(tale) == want
+    // The first frame is the one a live node would have made: its parent and its last hash.
+    let first = w.blocks[block_at(w, 1006)].last
+    assert std.bytes.load_u64_le(tale, 17) == 1005 && key_of(tale[33..65]) == first
+}
+
+test "nodes that lie change nothing about a gap" {
+    let c = client_in_a_crowd()
+    let w = crowd(chain(1020, []))
+    w.liars = true
+    let d = digger_for(c, gap_between(w, 1002, 1009))
+    dig_for(mut d, c, mut w, 20_000)
+    assert d.gaps[0].state == .Whole && d.gaps[0].blocks == 6 && w.bent_sent > 0
+}
+
+test "a gap whose ends do not belong to the chain stays open" {
+    let c = client_in_a_crowd()
+    let w = crowd(chain(1020, []))
+    // The block after the gap has another last hash than the one we have there.
+    let other = gap_between(w, 1002, 1006)
+    other[0].next = [9; 32]
+    let d = digger_for(c, move other)
+    dig_for(mut d, c, mut w, 60_000)
+    assert d.gaps[0].state == .Broken { slot: 1006 } && d.gaps[0].blocks == 0
+    // The one before it as well.
+    let wrong = gap_between(w, 1002, 1006)
+    wrong[0].last = .Some([9; 32])
+    let e = digger_for(c, move wrong)
+    w = crowd(chain(1020, []))
+    dig_for(mut e, c, mut w, 60_000)
+    assert e.gaps[0].state == .Broken { slot: 1003 }
+    // If nobody knows its last hash, the names of the blocks have to do.
+    let unknown = gap_between(w, 1002, 1006)
+    unknown[0].last = .None
+    let f = digger_for(c, move unknown)
+    w = crowd(chain(1020, []))
+    dig_for(mut f, c, mut w, 60_000)
+    assert f.gaps[0].state == .Whole && f.gaps[0].blocks == 3
+}
+
+test "a gap is at least one slot long and has a leader for each" {
+    assert Gap.new(1000, .None, 1001, [1; 32], [[1; 32]]) is .None
+    assert Gap.new(1000, .None, 1003, [1; 32], [[1; 32]]) is .None
+    assert Gap.new(1000, .None, 1002, [1; 32], [[1; 32], [1; 32]]) is .Some(_)
+}

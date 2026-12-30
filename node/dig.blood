@@ -1,0 +1,347 @@
+/// Old blocks that nobody here holds any more, asked back from other validators over the repair protocol. Like
+/// the rest of the decisions this touches no socket and no clock.
+///
+/// A validator keeps its blocks for hours and answers for an old one as fast as for a new one. A gap lies
+/// between two blocks that we have. The later one names the block it is built on, by slot and by name, and so
+/// does that one, until the chain arrives at the earlier of our two. So nothing gets in that does not belong
+/// there, and a slot that the chain passes over had no block.
+namespace bloodclient
+
+/// Somebody we ask. It opens when it took our pong or gave an answer.
+@derive(Copy)
+priv struct Source {
+    key: [u8; 32]
+    at: std.sys.SocketAddr
+    is_open: bool
+    pinged_ns: u64
+    knocked_ns: u64
+    knocks: u64
+    asked: u64
+    answered: u64
+}
+
+/// A slot of a gap. `due` says for each shred when the answer to our last question is overdue.
+priv struct Pit {
+    block: Block
+    due: Vec<u64>
+    probed_ns: u64
+}
+
+/// How far a gap has come. `Broken` tells the slot where the chain does not fit.
+@derive(Copy, Eq, Show)
+pub enum Dug { Digging, Whole, Broken { slot: u64 } }
+
+/// What lies between the blocks `before` and `after`, which we have. `last` and `next` are their last hashes. If the
+/// first one is not known, the way back ends with the name of that block.
+/// `leaders` leads who makes the blocks behind `before`, slot for slot. `at` is the slot that the way back has
+/// arrived at. `frames` holds what the tap would have said, the latest block first.
+pub struct Gap {
+    before: u64
+    last: Option<[u8; 32]>
+    after: u64
+    next: [u8; 32]
+    leaders: Vec<[u8; 32]>
+    pits: Vec<Option<Pit>>
+    at: u64
+    state: Dug
+    frames: Vec<std.bytes.Bytes>
+    blocks: u64
+    transactions: u64
+    again: u64
+}
+
+/// The questions and answers of every gap. The nodes take turns, so that each gets a few questions a second.
+pub struct Digger {
+    outbox: Vec<Letter>
+    version: u16
+    sources: Vec<Source>
+    index: std.SecureMap<u64, u64>
+    turn: u64
+    open: u64
+    gaps: Vec<Gap>
+    cache: FecCache
+    rng: std.rand.Rng
+    asked: u64
+    answered: u64
+}
+
+/// How many slots of a gap we dig at once, and how many blocks we give up as another version before the gap is broken.
+priv const PITS: u64 = 48
+priv const AGAIN_MAX: u64 = 8
+
+/// How long an answer may take, and how long we wait until we ask others how far a block goes.
+priv const DIG_WAIT_NS: u64 = 700_000_000
+priv const DIG_PROBE_NS: u64 = 400_000_000
+priv const DIG_PROBES: u64 = 3
+
+/// How often we knock at a door that stays shut, and how long we wait in between.
+priv const DIG_KNOCKS: u64 = 3
+priv const DIG_KNOCK_NS: u64 = 2_100_000_000
+priv const DIG_KNOCKS_A_TICK: u64 = 24
+
+/// After so many questions a node has to have answered every fourth.
+priv const DIG_TRIAL: u64 = 12
+
+/// `leaders` starts with the slot behind `before` and ends with `after`.
+pub fn Gap.new(before: u64, last: Option<[u8; 32]>, after: u64, next: [u8; 32], move leaders: Vec<[u8; 32]>) -> Option<Gap> {
+    if after <= before + 1 || leaders.len() != after - before { return .None }
+    let pits: Vec<Option<Pit>> = Vec.with_capacity(leaders.len())
+    for _ in 0..leaders.len() { pits.push(.None) }
+    .Some(Gap { before, last, after, next, leaders: move leaders, pits: move pits, at: after, state: .Digging, frames: [], blocks: 0, transactions: 0, again: 0 })
+}
+
+/// The slots of the gap that have a place, and `None` for all others.
+priv fn Gap.place(g: Gap, slot: u64) -> Option<u64> {
+    if slot <= g.before || slot > g.at { return .None }
+    .Some(slot - g.before - 1)
+}
+
+/// Starts the block of a slot over, because it is not the one the chain goes through.
+priv fn Gap.start_over(mut g: Gap, slot: u64) {
+    let .Some(i) = g.place(slot) else { return }
+    g.pits[i] = .None
+    g.again += 1
+    if g.again > AGAIN_MAX { g.state = .Broken { slot } }
+}
+
+/// The block of a slot, if all of it is here.
+priv fn Gap.whole(g: Gap, slot: u64) -> Option<u64> {
+    let i = g.place(slot)?
+    match g.pits[i] {
+        .Some(pit) => if pit.block.is_whole() { .Some(i) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Goes one block back on the chain, if it and the one it is built on are here. Says whether it did something.
+priv fn Gap.step(mut g: Gap) -> bool {
+    if g.state != .Digging { return false }
+    let slot = g.at
+    let .Some(i) = g.whole(slot) else { return false }
+    let .Some(pit) = g.pits[i].take() else { return false }
+    let parent = pit.block.parent
+    let start: Option<[u8; 32]> = if parent <= g.before {
+        g.last
+    } else {
+        let .Some(p) = g.whole(parent) else { g.pits[i] = .Some(move pit); return false }
+        let id: Option<[u8; 32]> = .None
+        let last: Option<[u8; 32]> = .None
+        if g.pits[p] is .Some(below) {
+            id = below.block.id()
+            last = below.block.last_hash()
+        }
+        if id is .None || id != pit.block.parent_id() {
+            g.pits[i] = .Some(move pit)
+            g.start_over(parent)
+            return true
+        }
+        last
+    }
+    // The first one has to be the block that we have, and none may pass over the other one.
+    if parent < g.before || (slot == g.after && pit.block.last_hash() != .Some(g.next)) {
+        g.start_over(slot)
+        return true
+    }
+    match (try pit.block.read(start)) {
+        .Ok(reading) => {
+            if slot != g.after {
+                let id = pit.block.id() ?? [0; 32]
+                g.frames.push(tap_block_proof_frame(pit.block.proof_artifact(reading, id)))
+                g.frames.push(tap_block_frame(reading, slot, parent, tap_block_time(reading.made_ms, 0)))
+                g.blocks += 1
+                g.transactions += reading.transactions
+            }
+        },
+        .Err(_) => { g.state = .Broken { slot }; return true },
+    }
+    g.at = parent
+    if parent == g.before { g.state = .Whole }
+    true
+}
+
+/// What the tap would have said about the blocks of the gap, from the first to the last.
+pub fn Gap.tale(g: Gap) -> Vec<u8> {
+    let size: u64 = 0
+    for frame in g.frames { size += frame.len() }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let i = g.frames.len()
+    while i > 0 {
+        i -= 1
+        out.push_bytes(g.frames[i])
+    }
+    out
+}
+
+pub fn Digger.new(seed: u64, version: u16) -> Digger {
+    let rng = std.rand.seeded(seed)
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16 { secret[i] = (rng.next() >> 56).to_u8() }
+    Digger {
+        outbox: []
+        version
+        sources: []
+        index: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(secret))
+        turn: 0
+        open: 0
+        gaps: []
+        cache: FecCache.new()
+        rng
+        asked: 0
+        answered: 0
+    }
+}
+
+/// Learns of the nodes in the roster that answer questions. They take their places by chance, so that neighbours are not
+/// asked one after the other.
+pub fn Digger.meet(mut d: Digger, roster: Roster) {
+    for node in roster.nodes {
+        let .Some(at) = door(node) else { continue }
+        if d.index.contains(spot(at)) { continue }
+        let last = d.sources.len()
+        d.sources.push(Source { key: node.contact.key, at, is_open: false, pinged_ns: 0, knocked_ns: 0, knocks: 0, asked: 0, answered: 0 })
+        let other = d.rng.below(last + 1)
+        if other != last {
+            let moved = d.sources[other]
+            d.sources[other] = d.sources[last]
+            d.sources[last] = moved
+            d.index.insert(spot(moved.at), last)
+        }
+        d.index.insert(spot(at), other)
+    }
+}
+
+/// Whether every gap has come to its end.
+pub fn Digger.is_done(d: Digger) -> bool {
+    for g in d.gaps { if g.state == .Digging { return false } }
+    true
+}
+
+/// The next node whose turn it is.
+priv fn Digger.next(mut d: Digger) -> Option<u64> {
+    for _ in 0..d.sources.len() {
+        d.turn = (d.turn + 1) % d.sources.len()
+        let one = d.sources[d.turn]
+        if one.is_open && (one.asked < DIG_TRIAL || one.answered * 4 >= one.asked) { return .Some(d.turn) }
+    }
+    .None
+}
+
+priv fn Digger.send(mut d: Digger, me: Identity, i: u64, wish: Wish, now: Now) {
+    let body = std.bytes.Bytes.with_capacity(160)
+    push_request(mut body, me, d.sources[i].key, wish, 0, now)
+    d.outbox.push(Letter { to: d.sources[i].at, body: move body })
+}
+
+/// Knocks at a few doors that are still shut. The first question makes a node check our address.
+priv fn Digger.knock(mut d: Digger, me: Identity, slot: u64, now: Now) {
+    let left = DIG_KNOCKS_A_TICK
+    for i in 0..d.sources.len() {
+        if left == 0 { return }
+        let one = d.sources[i]
+        if one.is_open || one.knocks == DIG_KNOCKS || (one.knocks > 0 && now.ns - one.knocked_ns < DIG_KNOCK_NS) { continue }
+        d.sources[i].knocks += 1
+        d.sources[i].knocked_ns = now.ns
+        d.send(me, i, .Last { slot }, now)
+        left -= 1
+    }
+}
+
+/// Asks up to `most` questions, the latest slots of the first gap first.
+pub fn Digger.tick(mut d: Digger, me: Identity, most: u64, now: Now) {
+    let left = most
+    for k in 0..d.gaps.len() {
+        if d.gaps[k].state != .Digging { continue }
+        if left == most { d.knock(me, d.gaps[k].at, now) }
+        let slot = d.gaps[k].at
+        let pits = PITS
+        while slot > d.gaps[k].before && pits > 0 {
+            if left == 0 { return }
+            left = d.dig(me, k, slot, left, now)
+            slot -= 1
+            pits -= 1
+        }
+    }
+}
+
+/// Asks for what is missing of one slot and says how many questions are left.
+priv fn Digger.dig(mut d: Digger, me: Identity, k: u64, slot: u64, most: u64, now: Now) -> u64 {
+    let left = most
+    let i = slot - d.gaps[k].before - 1
+    let pit = d.gaps[k].pits[i].take() ?? Pit { block: Block.new(slot, d.gaps[k].leaders[i]), due: [], probed_ns: 0 }
+    if !pit.block.ended && (pit.probed_ns == 0 || now.ns - pit.probed_ns >= DIG_PROBE_NS) {
+        for _ in 0..DIG_PROBES {
+            if left == 0 { break }
+            let .Some(who) = d.next() else { break }
+            d.asked += 1
+            d.sources[who].asked += 1
+            d.send(me, who, .Last { slot }, now)
+            pit.probed_ns = now.ns
+            left -= 1
+        }
+    }
+    let size = pit.block.size()
+    while pit.due.len() < size { pit.due.push(0) }
+    if pit.block.missing > 0 {
+        for index in 0..size {
+            if left == 0 { break }
+            if pit.due[index] > now.ns || pit.block.has(index) { continue }
+            let .Some(who) = d.next() else { break }
+            d.asked += 1
+            d.sources[who].asked += 1
+            d.send(me, who, .Shred { slot, index }, now)
+            pit.due[index] = now.ns + DIG_WAIT_NS
+            left -= 1
+        }
+    }
+    d.gaps[k].pits[i] = .Some(move pit)
+    left
+}
+
+/// Takes in what a node sent: a ping, which gets its pong, or a shred.
+pub fn Digger.on_packet(mut d: Digger, me: Identity, from: std.sys.SocketAddr, packet: [u8], now: Now) {
+    let .Some(i) = d.index.get_cloned(spot(from)) else { return }
+    if packet.len() == 132 {
+        let last = d.sources[i].pinged_ns
+        if (last > 0 && now.ns - last < HELPER_PING_NS) || key_of(packet[4..36]) != d.sources[i].key { return }
+        d.sources[i].pinged_ns = now.ns
+        let .Some(token) = read_repair_ping(packet) else { return }
+        let body = std.bytes.Bytes.with_capacity(132)
+        push_repair_pong(mut body, me, token)
+        d.outbox.push(Letter { to: from, body: move body })
+        d.greet(i)
+        return
+    }
+    if packet.len() != SHRED_SIZE + 4 { return }
+    let bytes = packet[0..SHRED_SIZE]
+    d.sources[i].answered += 1
+    d.answered += 1
+    d.greet(i)
+    let slot = std.bytes.load_u64_le(bytes, 65)
+    let index = std.bytes.load_u32_le(bytes, 73).to_u64()
+    for k in 0..d.gaps.len() {
+        if d.gaps[k].state != .Digging { continue }
+        let .Some(p) = d.gaps[k].place(slot) else { continue }
+        let .Some(pit) = d.gaps[k].pits[p].take() else { return }
+        if index >= pit.block.size() || !pit.block.has(index) {
+            if read_shred(bytes) is .Some(s) && s.version == d.version {
+                let _ = pit.block.take_cached(s, bytes, d.cache)
+                // Nobody asks us for the way from a shred to its root.
+                pit.block.forget_ways(index)
+            }
+        }
+        d.gaps[k].pits[p] = .Some(move pit)
+        return
+    }
+}
+
+priv fn Digger.greet(mut d: Digger, i: u64) {
+    if d.sources[i].is_open { return }
+    d.sources[i].is_open = true
+    d.open += 1
+}
+
+/// Reads one block if one is ready. The loop looks after the network between two of these.
+pub fn Digger.work(mut d: Digger) -> bool {
+    for k in 0..d.gaps.len() { if d.gaps[k].step() { return true } }
+    false
+}
