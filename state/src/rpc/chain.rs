@@ -423,7 +423,7 @@ pub(super) mod tests {
 
     /// Records blocks as `(slot, parent)` with ten transactions each, all of them votes. So nobody waits for
     /// their results.
-    fn record(db: &StateDb, blocks: &[(u64, u64)]) {
+    pub(in crate::rpc) fn record(db: &StateDb, blocks: &[(u64, u64)]) {
         for (slot, parent) in blocks {
             let block = StoredBlock {
                 slot: *slot,

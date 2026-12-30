@@ -10,6 +10,7 @@ mod chain;
 mod extensions;
 mod fees;
 mod instructions;
+mod preflight;
 pub(crate) mod programs;
 mod refusal;
 mod signatures;
@@ -4836,39 +4837,9 @@ impl RpcEngine {
             };
         }
 
-        // Optional local preflight simulation when caller explicitly sets `skipPreflight: false`.
-        if skip_preflight == Some(false) {
-            if let Some(sim) = self
-                .post_node_json(
-                    "/market/rpc/simulate",
-                    "application/octet-stream",
-                    wire.clone(),
-                    true,
-                )
-                .await
-            {
-                let sure = sim.get("sure").and_then(Value::as_bool) == Some(true);
-                let sim_err = sim.get("err").filter(|v| !v.is_null());
-                if sure {
-                    if let Some(err_val) = sim_err {
-                        let logs = sim
-                            .get("logs")
-                            .cloned()
-                            .unwrap_or_else(|| Value::Array(Vec::new()));
-                        return DispatchOutcome {
-                            payload: RpcResponsePayload::Json(make_rpc_error(
-                                id,
-                                ERR_SEND_ERROR,
-                                "Transaction simulation failed",
-                                Some(json!({
-                                    "err": err_val,
-                                    "logs": logs,
-                                })),
-                            )),
-                            source: "blood-svm",
-                        };
-                    }
-                }
+        if skip_preflight != Some(true) {
+            if let Err(refusal) = self.preflight(&wire, first_sig).await {
+                return refusal.outcome(id);
             }
         }
 
