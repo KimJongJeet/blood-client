@@ -24,5 +24,6 @@ export async function Code({ code, file, lang = "blood" }: { code: string; file?
 /** Lines of our own source, kept in `lib/docs/quotes.ts`. */
 export function Source({ name }: { name: QuoteName }) {
   const { file, text } = QUOTES[name];
-  return <Code code={text} file={file.includes("/") ? file : `node/${file}`} />;
+  const lang = file.endsWith(".rs") ? "rust" : file.endsWith(".ts") ? "typescript" : "blood";
+  return <Code code={text} file={file.includes("/") ? file : `node/${file}`} lang={lang} />;
 }

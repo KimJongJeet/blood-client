@@ -6,9 +6,10 @@ import { QUOTES } from "./quotes.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..", "..", "..");
 const read = (folder, before = "") =>
-  Object.fromEntries(readdirSync(join(ROOT, folder)).filter((name) => name.endsWith(".blood")).map((name) => [before + name, readFileSync(join(ROOT, folder, name), "utf8").replaceAll("\r\n", "\n")]));
+  Object.fromEntries(readdirSync(join(ROOT, folder)).filter((name) => /\.(blood|rs|ts)$/.test(name)).map((name) => [before + name, readFileSync(join(ROOT, folder, name), "utf8").replaceAll("\r\n", "\n")]));
 const node = read("node");
-const files = { ...node, ...read("amm", "amm/") };
+const files = { ...node };
+for (const folder of ["amm/", "svm/", "state/src/", "web/src/lib/"]) Object.assign(files, read(folder, folder));
 const source = Object.values(node).join("\n");
 const wrong = [];
 

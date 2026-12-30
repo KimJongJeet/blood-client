@@ -1,5 +1,5 @@
-// Lines of the source of the node and of the AMM ("amm/..."), copied exactly. Only node/packet.blood travels with the
-// site, so the docs keep their own copy; `node web/src/lib/docs/check.mjs` says when one of them no longer stands in its file.
+// Lines of the source, copied exactly. A file without a folder is one of the node. Only node/packet.blood travels with
+// the site, so the docs keep their own copy; `node web/src/lib/docs/check.mjs` says when one of them no longer stands in its file.
 
 const raw = String.raw;
 
@@ -207,6 +207,28 @@ priv fn check_books(pool: Account, side: Side, vault: Account) needs { std.Unsaf
             at = at + 8
         }
     }`,
+  },
+  charge: {
+    file: "svm/machine.blood",
+    text: raw`/// Takes units for a system call. ${"`None`"} if there are not enough: then nothing is left.
+pub fn Machine.charge(mut m: Machine, units: u64) -> Option<()> {
+    if units > m.units {
+        m.units = 0
+        return .None
+    }
+    m.units -= units
+    .Some(())
+}`,
+  },
+  addressKey: {
+    file: "state/src/db.rs",
+    text: raw`fn addr_sig_key(addr: &[u8; 32], slot: u64, tx_index: u32) -> [u8; 44] {
+    let mut key = [0u8; 44];
+    key[0..32].copy_from_slice(addr);
+    key[32..40].copy_from_slice(&(!slot).to_be_bytes());
+    key[40..44].copy_from_slice(&(!tx_index).to_be_bytes());
+    key
+}`,
   },
 } as const satisfies Record<string, Quote>;
 
