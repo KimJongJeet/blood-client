@@ -2,7 +2,7 @@
 //! the shared memory ring went around before they were read. Each of these leaves a hole in the recorded chain,
 //! and the node keeps the blocks of the last minutes: `GET /tap?from=<slot>&to=<slot>`.
 
-use super::{try_decode_btap_v2_frame, BtapBlock, BtapFrame};
+use super::{try_decode_btap_v2_frame, write_aside, BtapBlock, BtapFrame};
 use crate::db::{Hole, StateDb};
 use anyhow::{Context, Result};
 use bytes::BytesMut;
@@ -134,7 +134,7 @@ impl Replay {
                     }
                     BtapFrame::BlockProof(proof) => {
                         let db = Arc::clone(&self.db);
-                        tokio::task::spawn_blocking(move || db.put_block_proof(&proof)).await??;
+                        write_aside(proof.slot, move || db.put_block_proof(&proof).map(drop));
                     }
                     _ => {}
                 }
