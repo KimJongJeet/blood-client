@@ -49,6 +49,10 @@ const PLACES: &[(Address, &[usize])] = &[
     (ALT_PROGRAM_ID, &[22]),
     // Names: the name above it, its owner.
     (decode_base58_32("namesLPneVptA9Z5rqUDD9tMTWEJwofgaYwp8cawRkX"), &[0, 32]),
+    // Our own AMM: both mints of a pool.
+    (decode_base58_32("PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm"), &[16, 48]),
+    // Streamflow: the mint of what is locked.
+    (decode_base58_32("strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m"), &[177]),
 ];
 
 /// The places for which every account has its rows, a tag for each.

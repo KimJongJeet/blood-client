@@ -46,6 +46,9 @@ pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
 #[path = "history.rs"]
 mod history;
 pub use history::keep_disk_free;
+#[path = "holders.rs"]
+mod holders;
+pub use holders::{Count, Kind, MintFacts, OwnerAccount, TOP};
 #[path = "programs.rs"]
 mod programs;
 pub use programs::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};

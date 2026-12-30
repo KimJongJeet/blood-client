@@ -117,7 +117,7 @@ impl Drop for Gone {
 }
 
 /// Why a list is not answered.
-enum NoList {
+pub(super) enum NoList {
     NotExact(NotExact),
     Refused(i64, &'static str),
 }
@@ -221,7 +221,7 @@ fn parse_page_key(by_mint: bool, text: &str) -> Option<(Place, Option<u64>)> {
 
 impl RpcEngine {
     /// Runs `read` as a quick look. If that was not enough (`None`), it runs once more as a long one.
-    async fn look_through<T, F>(&self, list: ListOf, at: ReadAt, read: F) -> Result<(u64, T), NoList>
+    pub(super) async fn look_through<T, F>(&self, list: ListOf, at: ReadAt, read: F) -> Result<(u64, T), NoList>
     where
         T: Send + 'static,
         F: Fn(&Picture, Most) -> anyhow::Result<Option<T>> + Send + Sync + 'static,
@@ -251,6 +251,32 @@ impl RpcEngine {
             }
         }
         Err(NoList::Refused(ERR_RATE_LIMITED, TOO_LONG_MSG))
+    }
+
+    /// One long look at the rows as they are now, for a list that is in doubt.
+    pub(super) async fn look_in_doubt<T, F>(&self, read: F) -> Result<T, NoList>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Picture, Most) -> anyhow::Result<Option<T>> + Send + 'static,
+    {
+        let turn = self.looks.long.turn().await;
+        let turn = turn.ok_or(NoList::Refused(ERR_RATE_LIMITED, NO_TURN_MSG))?;
+        let gone = Gone::default();
+        let most = Most {
+            until: Some(Instant::now() + LOOK_TIME),
+            gone: Arc::clone(&gone.0),
+            ..Most::everything()
+        };
+        let db = Arc::clone(&self.db);
+        let look = move || {
+            let _turn = turn;
+            read(&db.picture_as_it_is(), most)
+        };
+        match tokio::task::spawn_blocking(look).await {
+            Ok(Ok(found)) => found.ok_or(NoList::Refused(ERR_RATE_LIMITED, TOO_LONG_MSG)),
+            Ok(Err(err)) => Err(NotExact::Failed(format!("state db error: {err}")).into()),
+            Err(err) => Err(NotExact::Failed(format!("blocking task error: {err}")).into()),
+        }
     }
 
     pub(super) async fn rpc_get_program_accounts(

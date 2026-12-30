@@ -10,6 +10,7 @@ mod chain;
 pub(crate) mod compressed;
 mod extensions;
 mod fees;
+pub(crate) mod holders;
 mod instructions;
 mod native;
 mod newer;
@@ -682,6 +683,7 @@ pub struct RpcEngine {
     looks: programs::Looks,
     newer: newer::Newer,
     supply: supply::LastCount,
+    holders: holders::Kept,
 }
 
 impl Drop for RpcEngine {
@@ -1155,6 +1157,7 @@ impl RpcEngine {
             looks: programs::Looks::default(),
             newer: newer::Newer::default(),
             supply: supply::LastCount::default(),
+            holders: holders::Kept::default(),
         }
     }
 

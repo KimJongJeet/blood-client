@@ -10,6 +10,7 @@ use crate::proof::{
     PROOF_TIER_L1,
 };
 use crate::rpc::exact::{self, NotExact, ReadAt};
+use crate::rpc::holders::{Holders, HoldersQuery};
 use crate::rpc::units::units_at;
 use crate::rpc::{
     handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine, RpcGetQuery,
@@ -932,6 +933,7 @@ pub fn build_router_with_rate_limiter(
         .route("/state/account/:pubkey", get(handle_get_account))
         .route("/state/accounts", accounts_route)
         .route("/state/tokens/:owner", get(handle_get_tokens))
+        .route("/state/holders/:mint", get(handle_get_holders))
         .route("/state/signatures/:address", get(handle_get_signatures))
         .route("/state/address/:address", get(handle_get_address))
         .route("/state/statuses", post(handle_post_statuses))
@@ -3948,6 +3950,19 @@ async fn handle_get_tokens(
         total,
         tokens,
     }))
+}
+
+/// Who holds the coins of a mint, see `rpc/holders.rs`.
+async fn handle_get_holders(
+    State(state): State<Arc<AppState>>,
+    allowance: Option<Extension<Allowance>>,
+    Path(mint): Path<String>,
+    Query(query): Query<HoldersQuery>,
+) -> Result<Json<Holders>, (StatusCode, Json<ErrorBody>)> {
+    let mint = decode_pubkey(&mint).ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid mint"))?;
+    let caller = allowance.map(|Extension(allowance)| allowance.address());
+    let holders = crate::rpc::programs::asked_by(caller, state.rpc.holders(mint, &query)).await;
+    holders.map(Json).map_err(|(status, why)| error_response(status, why))
 }
 
 /// The `limit` token accounts of an owner with the most in them, and how many there are. Nobody looks for the
@@ -6984,6 +6999,53 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(read("?limit=3").await, (all[..3].to_vec(), 6.into(), false.into()));
         let other_program = format!("?program={}", encode_pubkey(&mint));
         assert_eq!(read(&other_program).await, (Vec::new(), 0.into(), true.into()));
+    }
+
+    #[tokio::test]
+    async fn the_holders_of_a_coin_are_read_by_its_mint() {
+        let (base, state, _dir) = spawn_test_server("").await;
+        let (mint, alice) = ([0x52; 32], decode_pubkey("83astBRguLMdt2h5U1Tpdq5tjFoJ6noeGwaY3mDLVcri").unwrap());
+        let read = |what: String| {
+            let url = format!("{base}/state/holders/{what}");
+            async move {
+                let answer = reqwest::get(url).await.unwrap();
+                (answer.status().as_u16(), answer.json::<Value>().await.unwrap())
+            }
+        };
+        let sentence = |text: &str| serde_json::json!({ "ok": false, "error": text });
+        assert_eq!(read(encode_pubkey(&mint)).await, (503, sentence("the state is still loading")));
+
+        let row = |data: Vec<u8>| StoredAccount {
+            slot: 90,
+            lamports: 2_039_280,
+            owner: SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data,
+        };
+        let mut coin = vec![0; 82];
+        (coin[36], coin[44], coin[45]) = (12, 6, 1);
+        let token = |amount: u8| {
+            let mut data = vec![0; 165];
+            data[..32].copy_from_slice(&mint);
+            data[32..64].copy_from_slice(&alice);
+            (data[64], data[108]) = (amount, 1);
+            row(data)
+        };
+        snapshot(&state.db, 100, &[(mint, row(coin)), ([1; 32], token(5)), ([2; 32], token(7))]);
+
+        let (status, answer) = read(format!("{}?limit=5", encode_pubkey(&mint))).await;
+        assert_eq!((status, &answer["slot"], &answer["complete"]), (200, &100.into(), &true.into()));
+        assert_eq!((&answer["supply"], &answer["top"]["10"]), (&"12".into(), &"12".into()));
+        let holder = &answer["holders"][0];
+        assert_eq!((&holder["amount"], &holder["accounts"], &holder["rank"]), (&"12".into(), &2.into(), &1.into()));
+
+        assert_eq!(read(encode_pubkey(&alice)).await, (404, sentence("there is no such mint")));
+        assert_eq!(read("nothing".to_string()).await, (400, sentence("invalid mint")));
+        let wrong = read(format!("{}?after=5", encode_pubkey(&mint))).await;
+        assert_eq!(wrong, (400, sentence("after must be the next of another page")));
     }
 
     #[tokio::test]

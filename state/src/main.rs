@@ -3,6 +3,7 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod appendvec;
+mod curve;
 mod db;
 mod events;
 mod exact;

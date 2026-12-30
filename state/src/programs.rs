@@ -10,10 +10,10 @@ use rocksdb::SnapshotWithThreadMode;
 type Key = [u8; 32];
 
 /// So many accounts are read at a time, in parts side by side.
-const READ_AT_ONCE: usize = if cfg!(test) { 4 } else { 1_024 };
+pub(super) const READ_AT_ONCE: usize = if cfg!(test) { 4 } else { 1_024 };
 const PART: usize = 64;
 /// After so many entries of an index the clock is looked at again.
-const LOOK_AT_ONCE: usize = if cfg!(test) { 8 } else { 32_768 };
+pub(super) const LOOK_AT_ONCE: usize = if cfg!(test) { 8 } else { 32_768 };
 /// So much data the accounts of one page have at most.
 pub const MOST_BYTES: usize = if cfg!(test) { 1_000_000 } else { 64 * 1024 * 1024 };
 /// So much is read ahead where whole column families are gone through.
@@ -114,7 +114,7 @@ impl Most {
         }
     }
 
-    fn is_over(&self) -> bool {
+    pub(super) fn is_over(&self) -> bool {
         self.gone.load(Ordering::Relaxed) || self.until.is_some_and(|until| Instant::now() >= until)
     }
 }
@@ -209,7 +209,7 @@ fn is_used_token_account(data: &[u8]) -> bool {
 }
 
 /// Threads of its own for looks through whole programs, so that small reads never wait behind them.
-fn look_pool() -> &'static rayon::ThreadPool {
+pub(super) fn look_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
@@ -275,7 +275,7 @@ impl Picture<'_> {
     }
 
     /// The entries of the list that begins with `prefix`, from `start` on or back from there.
-    fn entries(
+    pub(super) fn entries(
         &self,
         index: Index,
         prefix: &Key,
@@ -417,7 +417,7 @@ impl Picture<'_> {
     }
 
     /// Reads many accounts side by side and keeps those that `fit`.
-    fn accounts(
+    pub(super) fn accounts(
         &self,
         keys: &[Key],
         fits: impl Fn(&StoredAccount) -> bool + Sync,
@@ -489,6 +489,11 @@ impl Picture<'_> {
     /// doubt.
     pub fn exact_account(&self, key: &Key) -> Result<Option<StoredAccount>> {
         Ok(self.account(key)?.filter(|row| self.view.exact(key, Some(row))))
+    }
+
+    /// Whether this row, or the absence of the account, is right at the slot of the picture.
+    pub(super) fn is_right(&self, key: &Key, row: Option<&StoredAccount>) -> bool {
+        self.view.exact(key, row)
     }
 
     /// The `most` token accounts of a mint with the highest amounts. Of two with the same amount the one with the
