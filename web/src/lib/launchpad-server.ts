@@ -9,6 +9,7 @@ import { names, namesOf } from "./pad/names";
 import { FINDS_OURS, isOurs, readSplit } from "./pad/ours";
 import { curveOf, FEES } from "./pump-trade";
 import { type Account, bytesOf, rpc } from "./rpc";
+import { slotPace } from "./slot-pace";
 
 // All coins that came out of our launchpad, as the chain has them right now: one question to our own node finds their splits.
 
@@ -18,7 +19,6 @@ const ONCE = 100;
 const CURVE = { left: 24, sold: 48, pair: 83, slot: 166 };
 /** The rules hold for good, so an old answer will do for a long time. */
 const RULES_MS = 24 * 60 * 60_000;
-const SLOT_MS = 400;
 
 /** The curves of these coins, as they are right now. One that cannot be seen is left out. */
 async function curvesOf(mints: string[]): Promise<{ slot: number; curves: Map<string, Buffer> }> {
@@ -65,10 +65,11 @@ export async function ourCoins(): Promise<Launched[]> {
   return mints.flatMap((mint) => (pairs.has(mint) ? [{ mint, pair: pairs.get(mint)!, ...(known.get(mint) ?? { fees: "creator", burn: null }) }] : []));
 }
 
-function readTold(data: Buffer, slot: number): Told {
+/** The curve knows the slot in which it was made. When that was says the pace of the slots since then. */
+function readTold(data: Buffer, slot: number, pace: number | null): Told {
   const { flag, u64 } = book({ data });
   const born = Number(u64(CURVE.slot));
-  return { left: Number(u64(CURVE.left)), sold: flag(CURVE.sold), made: born ? Math.round(Date.now() - Math.max(slot - born, 0) * SLOT_MS) : null };
+  return { left: Number(u64(CURVE.left)), sold: flag(CURVE.sold), made: born && pace ? Math.round(Date.now() - Math.max(slot - born, 0) * pace) : null };
 }
 
 /** The cards of coins that our engine does not know, out of what the chain says of them. */
@@ -76,11 +77,11 @@ export async function quietCoins(some: Launched[]): Promise<Map<string, PadCoin>
   const mints = some.map(({ mint }) => mint);
   if (!mints.length) return new Map();
   // A coin that nobody can name still has its address.
-  const [{ slot, curves }] = await Promise.all([curvesOf(mints), namesOf(mints).catch(() => null)]);
+  const [{ slot, curves }, pace] = await Promise.all([curvesOf(mints), slotPace(), namesOf(mints).catch(() => null)]);
   return new Map(
     some.map((launched) => {
       const curve = curves.get(launched.mint);
-      return [launched.mint, quietCard(launched, names.get(launched.mint), curve ? readTold(curve, slot) : null)];
+      return [launched.mint, quietCard(launched, names.get(launched.mint), curve ? readTold(curve, slot, pace) : null)];
     }),
   );
 }

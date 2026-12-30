@@ -99,6 +99,8 @@ function pad(coins: Made[], more: Record<string, Page> = {}) {
       const [keys] = JSON.parse(body) as [string[]];
       return { context: { slot: 1_000_000 }, value: keys.map((key) => (curves.get(key) ? base64(curves.get(key) as Buffer, PUMP.toBase58()) : null)) };
     },
+    // Four slots in a second.
+    "rpc getRecentPerformanceSamples": () => Array.from({ length: 60 }, () => ({ numSlots: 240, samplePeriodSecs: 60 })),
     ...Object.fromEntries(coins.filter(({ name }) => name).map(({ mint, name }) => [`/market/rpc/asset/${mint}`, () => ({ found: true, id: mint, name, symbol: name!.slice(0, 4).toUpperCase(), decimals: 6, tokenProgram: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", uri: "" })])),
     ...more,
   });
@@ -171,12 +173,17 @@ test("no coin of ours ever drops out because the engine does not know it: then i
     const { made, ...rest } = red;
     assert.deepEqual(rest, { mint: SIX[0].mint, pair: SOL, fees: "creator", name: "Red Moon", symbol: "RED", curve: 0, bonded: false, ...none });
     // A thousand slots ago.
-    assert.ok(Math.abs(before - 400_000 - made!) < 60_000, what);
+    assert.ok(Math.abs(before - 250_000 - made!) < 20_000, what);
     assert.ok(Math.abs(blue.curve - 25) < 1e-6 && !blue.bonded && blue.pair === BLOOD);
     assert.deepEqual([full.curve, full.bonded], [100, true]);
     assert.equal(nameless.symbol, `${SIX[3].mint.slice(0, 4)}…${SIX[3].mint.slice(-4)}`);
     assert.equal(ours?.mint, BLOOD);
   }
+});
+
+test("while nobody can tell how long a slot takes, nobody is told when a coin came out", async () => {
+  const { body } = await pad(SIX, { "/market/of/*": engine(), "rpc getRecentPerformanceSamples": () => [] }).get("launchpad", {});
+  assert.deepEqual((body as unknown as PadPage).coins.map(({ made }) => made), SIX.map(() => null));
 });
 
 test("what the engine knows keeps its numbers, beside those that it does not know", async () => {
