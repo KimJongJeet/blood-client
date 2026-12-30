@@ -180,7 +180,6 @@ export async function BloodRpcApi() {
             ["`getTokenLargestAccounts`", "With `blood.emptyAccountsLeftOut`, empty accounts of the coin are missing."],
             ["`sendTransaction`", "Tried here first, and not sent if it must fail. `skipPreflight: true` leaves that out. Goes over QUIC to the next leaders. `jito: true` adds Jito, `bundleOnly: true` takes Jito alone."],
             ["`simulateTransaction`", "Runs in our own engine."],
-            ["`getSupply`", "Only `total`."],
             ["`getBlockCommitment`", "Only the stake of the epoch."],
             ["`getInflationReward`, `getLargestAccounts`", "Not answered."],
           ])}
