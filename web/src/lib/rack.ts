@@ -190,17 +190,18 @@ export class Rack {
     return strip;
   }
 
-  /** Under the four tubes of a leader: who it is, and the first of its slots. */
+  /** Under the four tubes of a leader: who it is, and the first of its slots. One who made no block at all leaves a gap,
+   *  and that has to say so, or it looks as if we had missed them. */
   private lines(context: CanvasRenderingContext2D, x: number, first: number, wide: number, height: number) {
     const leader = [0, 1, 2, 3].map((i) => this.rows.get(first + i)).find((row) => row !== undefined)?.[2];
-    if (!leader) return;
+    if (!leader && [0, TURN - 1].some((i) => gap(this.past, first + i) !== "empty")) return;
     const y = height - LINES + 11;
     context.fillStyle = "rgba(255,255,255,0.16)";
     context.fillRect(x, y, wide, 2);
     context.textBaseline = "alphabetic";
     context.font = `600 15px ${this.family}`;
     context.fillStyle = "rgba(255,255,255,0.86)";
-    context.fillText(short(leader[1], 4), x, y + 20);
+    context.fillText(leader ? short(leader[1], 4) : "No block", x, y + 20);
     context.font = `400 15px ${this.family}`;
     context.fillStyle = "rgba(255,255,255,0.56)";
     context.fillText(count(first), x, y + 40);
