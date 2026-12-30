@@ -1,4 +1,4 @@
-use super::super::exact::tests::complete_snapshot;
+use super::super::exact::tests::{block, complete_snapshot};
 use super::super::tests::{build_engine, read_response_json};
 use super::super::RpcEngine;
 use super::*;
@@ -232,4 +232,54 @@ async fn a_bundle_that_stops_at_an_account_in_doubt_gets_the_account_and_runs_ag
     assert_eq!(answer["result"]["value"]["summary"], "succeeded", "{answer}");
     assert_eq!(answer["result"]["value"]["transactionResults"].as_array().map(Vec::len), Some(3));
     assert_eq!(*seeds.lock().unwrap(), doubted);
+}
+
+#[tokio::test]
+async fn the_engine_gets_an_account_that_it_doubts_even_if_it_could_run_without() {
+    // Both may have changed since the engine has seen them. One is known here, the other one was written to by a block.
+    let (known, hot) = ([0xC1; 32], [0xC2; 32]);
+    let seeds = Arc::new(Mutex::new(Vec::<Bytes>::new()));
+    let run = || {
+        let seeds = Arc::clone(&seeds);
+        post(move || async move {
+            let is_told = !seeds.lock().unwrap().is_empty();
+            let units = if is_told { 200 } else { 150 };
+            let stale: Vec<String> = [hot, known].iter().take(2 - usize::from(is_told)).map(encode_pubkey).collect();
+            let mut said = json!({ "err": null, "logs": [], "unitsConsumed": units });
+            said["results"] = json!([said.clone()]);
+            for (name, value) in [("slot", json!(SLOT)), ("sure", json!(false)), ("doubt", json!(false)), ("missing", json!([])), ("stale", json!(stale))] {
+                said[name] = value;
+            }
+            Json(said)
+        })
+    };
+    let heard = Arc::clone(&seeds);
+    let seed = post(move |body: Bytes| async move {
+        heard.lock().unwrap().push(body);
+        Json(json!({ "ok": true }))
+    });
+    let router = Router::new()
+        .route("/market/rpc/simulate", run())
+        .route("/market/rpc/simulate-bundle", run())
+        .route("/market/rpc/seed", seed);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let (engine, db, _dir) = build_engine(url, "seed-key");
+    let row = StoredAccount { lamports: 5_000_000, rent_epoch: u64::MAX, ..nobody(SLOT - 7) };
+    db.put_accounts_batch(&[(known, row.clone()), (hot, row)]).unwrap();
+    complete_snapshot(&db, SLOT - 7);
+    block(&db, SLOT - 6, SLOT - 7, &[hot]);
+
+    let wire = text(&signed(0, 1));
+    for (method, params, units) in [
+        ("simulateTransaction", json!([wire]), "/result/value/unitsConsumed"),
+        ("simulateBundle", json!([[wire]]), "/result/value/transactionResults/0/unitsConsumed"),
+    ] {
+        seeds.lock().unwrap().clear();
+        let answer = ask(&engine, method, params).await;
+        assert_eq!(answer.pointer(units), Some(&json!(200)), "{answer}");
+        let given = seeds.lock().unwrap();
+        assert_eq!((given.len(), &given[0][8..10], &given[0][10..42]), (1, &[1, 0][..], &known[..]), "{method}");
+    }
 }

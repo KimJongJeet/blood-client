@@ -5029,20 +5029,16 @@ impl RpcEngine {
             }
         };
 
-        // The engine reads by itself what it lacks before it answers. What it still names is handed to it.
+        // The engine reads by itself what it lacks before it answers. What it still lacks or doubts is handed to it if it
+        // is known exactly here, and it runs again. For the others its word stands.
         let mut hydrated_from_state = false;
-        if !simulation_ran(&sim) {
-            let needed = collect_missing_and_stale_keys(&sim);
-            if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
-                if self.hydrate_svm_from_nvme(&needed).await {
-                    if let Some(retried) = self
-                        .post_node_json(&sim_path, "application/octet-stream", wire, true)
-                        .await
-                    {
-                        sim = retried;
-                        hydrated_from_state = true;
-                    }
-                }
+        if self.hydrate_svm_from_nvme(&collect_missing_and_stale_keys(&sim)).await {
+            if let Some(retried) = self
+                .post_node_json(&sim_path, "application/octet-stream", wire, true)
+                .await
+            {
+                sim = retried;
+                hydrated_from_state = true;
             }
         }
 
@@ -5494,11 +5490,8 @@ impl RpcEngine {
         let mut hydrated_from_state = false;
         let run = || self.post_node_json(&sim_path, "application/octet-stream", payload.clone(), true);
         if let Some(mut sim) = run().await {
-            // It may stop at each of the transactions for want of an account.
+            // The same, but it may stop at each of the transactions for want of an account.
             for _ in 0..wire_txs.len() {
-                if simulation_ran(&sim) && bundle_ran(&sim, wire_txs.len()) {
-                    break;
-                }
                 if !self.hydrate_svm_from_nvme(&collect_missing_and_stale_keys(&sim)).await {
                     break;
                 }
