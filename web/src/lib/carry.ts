@@ -459,10 +459,14 @@ const [LATE_MS, LATE_STEP_MS] = [120_000, 2_000];
 
 /** Goes on asking how one ended that is "unknown", as long as somebody wants to know, and tells it. */
 export async function askOn({ step, steps, journey }: Unknown, tell: Tell, wanted: () => boolean): Promise<void> {
-  for (const start = Date.now(); wanted() && Date.now() - start < LATE_MS; await sleep(LATE_STEP_MS)) {
+  const start = Date.now();
+  while (wanted() && Date.now() - start < LATE_MS) {
     const look = await lookAt(journey.signature).catch(() => null);
     if (!wanted()) return;
-    if (look?.status !== "done" && look?.status !== "failed") continue;
+    if (look?.status !== "done" && look?.status !== "failed") {
+      await sleep(LATE_STEP_MS);
+      continue;
+    }
     readAgain();
     if (look.status === "failed") return tell({ at: "failed", why: look.error ?? "It failed on the chain." });
     // What was to come after it has never been signed.

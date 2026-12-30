@@ -1,6 +1,7 @@
 // What a visitor is told of everything they sign: from the function behind the button through this site's own routes to the
 // pages of our node, which are made up here like the clock. That something worked or failed needs somebody who knows it.
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { mock, test } from "node:test";
 import { Keypair, type Transaction } from "@solana/web3.js";
 import type { Deal } from "../src/components/screener/quick-buy-notice.ts";
@@ -273,4 +274,15 @@ test("a transaction that somebody may have is looked for, whatever became of the
   assert.deepEqual(refused.stages.at(-1), { at: "failed", why: MOVED });
   const away = await play(plain, { answer: () => Response.json({ error: "Too much at once. Wait a minute." }, { status: 429 }) });
   assert.deepEqual(away.stages.at(-1), { at: "failed", why: "Too much at once. Wait a minute." });
+});
+
+test("no loop awaits an imported function in its own head: the bundler leaves the name unbound there", () => {
+  const src = new URL("../src/", import.meta.url);
+  const files = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => /\.tsx?$/.test(file));
+  const lost = files.flatMap((file) => {
+    const code = readFileSync(new URL(file.replaceAll("\\", "/"), src), "utf8");
+    const imported = [...code.matchAll(/^import (?!type )[^;]*?\{([^}]*)\}/gm)].flatMap(([, names]) => names.split(",").map((name) => name.trim().split(/ as /).at(-1)));
+    return [...code.matchAll(/\bfor \([^;{}]*;[^;{}]*;\s*await (\w+)/g)].filter(([, name]) => imported.includes(name)).map(([, name]) => `${file}: ${name}`);
+  });
+  assert.deepEqual(lost, []);
 });
