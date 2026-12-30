@@ -909,9 +909,9 @@ pub fn Live.replay_recent(mut l: Live, since_slot: u64, keys: [Key]) {
     if saved_clock is .Some(clock_bytes) { l.bank.store.set_sysvar(CLOCK, clock_bytes) }
 }
 
-/// Whether every instruction in `t` invokes only the Solana Vote program.
+/// Whether every instruction in `t` invokes only the Solana Vote program. One without any instruction is no vote: it runs, and pays the tip in its terms.
 priv fn is_vote_only(t: Transaction, keys: [Key]) -> bool {
-    if t.orders.len() == 0 { return true }
+    if t.orders.len() == 0 { return false }
     for order in t.orders {
         if order.program >= keys.len() { return false }
         if keys[order.program] != VOTE { return false }

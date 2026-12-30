@@ -2408,7 +2408,7 @@ priv fn spec_primary_sig(raw: [u8], signers: u64) -> [u8; 64] {
 }
 
 priv fn spec_is_vote_only(t: Transaction) -> bool {
-    if t.orders.len() == 0 { return true }
+    if t.orders.len() == 0 { return false }
     for order in t.orders {
         if order.program >= t.keys.len() { return false }
         if t.keys[order.program] != VOTE { return false }

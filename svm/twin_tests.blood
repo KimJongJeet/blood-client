@@ -40,6 +40,24 @@ priv fn Fake.hides(mut f: Fake, from: Key, to: Key, mark: u8) {
     f.moves(to, 10, 0)
 }
 
+/// A transaction of the youngest kind that does nothing and pays a tip for it. On the chain there are a few of them in every block.
+priv fn Fake.tips(mut f: Fake, from: Key, tip: u64, mark: u8) {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes([0x81, 1, 0, 1])
+    out.push_u32_le(15)
+    out.push_bytes(who(99).bytes)
+    out.push_bytes([0, 2])
+    out.push_bytes(from.bytes)
+    out.push_bytes(SYSTEM.bytes)
+    // It asks for no units at all, and for a kilobyte of accounts.
+    out.push_u64_le(tip)
+    out.push_u32_le(0)
+    out.push_u32_le(1024)
+    for _ in 0..64 { out.push_byte(mark) }
+    f.open.push(out.into_vec())
+    f.moves(from, 0, 5_000 + tip)
+}
+
 priv fn Fake.shut(mut f: Fake) -> Vec<u8> {
     let slot = f.first + f.blocks.len()
     let txs = std.mem.take(mut f.open)
@@ -213,6 +231,15 @@ test "a transaction whose payer has nothing is in a block, does nothing, and lea
     f.serves(mut l, true)
     assert l.fill.at == 102 && l.fill.unpaid == 1 && l.fill.shaky + l.fill.unknown == 0
     assert l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == 21 * SOL
+}
+
+test "a transaction without any instruction is no vote: it pays its tip, and its payer stays certain" {
+    let (f, l) = begun()?
+    f.tips(who(1), 18_000, 3)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 102 && l.fill.fine == 2 && l.fill.shaky + l.fill.unknown + l.fill.failed == 0
+    assert l.bank.store.sure(who(1)) && l.bank.store.balance(who(1)) == f.has(102, who(1))
 }
 
 test "a wallet that signs in every block comes out of doubt with the second run, and never without it" {
