@@ -1,15 +1,21 @@
 //! Fetches the blocks that were missed: while the state server restarted, while it had no connection, or because
 //! the shared memory ring went around before they were read. Each of these leaves a hole in the recorded chain,
 //! and the node keeps the blocks of the last minutes: `GET /tap?from=<slot>&to=<slot>`.
+//!
+//! Older ones come from files. `node/blood.sh dig` builds a program that asks other validators for them and writes
+//! down what the tap would have said. Files `*.btap` in the folder `missed` beside the database are read as soon as
+//! they are there, and then end in `.taken`.
 
 use super::{try_decode_btap_v2_frame, write_aside, BtapBlock, BtapFrame};
 use crate::db::{Hole, StateDb};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use bytes::BytesMut;
 use futures_util::StreamExt;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::Sender;
 use tokio::time::{sleep, timeout, Instant};
 use tracing::{info, warn};
@@ -28,6 +34,7 @@ const SILENCE: Duration = Duration::from_secs(10);
 
 pub(super) struct Replay {
     db: Arc<StateDb>,
+    files: PathBuf,
     url: String,
     send_key: String,
     committer: Sender<BtapBlock>,
@@ -48,6 +55,7 @@ impl Replay {
         committer: Sender<BtapBlock>,
     ) -> Result<Self> {
         Ok(Self {
+            files: db.folder().with_file_name("missed"),
             db,
             url: format!("{}/tap", node_url.trim_end_matches('/')),
             send_key,
@@ -70,6 +78,10 @@ impl Replay {
         // A database without exact accounts takes balances from its blocks, one after the other. There a late
         // block would do harm.
         if self.db.exact_slot() == 0 && self.db.is_snapshot_ready() {
+            return;
+        }
+        // What comes from a file is recorded before anybody is asked for the rest.
+        if self.read_files().await {
             return;
         }
         let holes = self.db.holes(self.db.indexed_slot().saturating_sub(REACH_SLOTS));
@@ -109,6 +121,41 @@ impl Replay {
         }
     }
 
+    /// Says whether there was a file.
+    async fn read_files(&self) -> bool {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.files).await else { return false };
+        let mut files = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            files.push(entry.path());
+        }
+        files.retain(|file| file.extension().is_some_and(|ending| ending == "btap"));
+        files.sort();
+        for file in &files {
+            let taken = file.with_extension("taken");
+            let read = match tokio::fs::rename(file, &taken).await {
+                Ok(()) => self.read_file(&taken).await,
+                Err(err) => Err(err.into()),
+            };
+            let file = file.display();
+            match read {
+                Ok(blocks) => info!(%file, blocks, "took the missed blocks from a file"),
+                Err(err) => warn!(%file, error = format!("{err:#}"), "cannot take the missed blocks from a file"),
+            }
+        }
+        !files.is_empty()
+    }
+
+    async fn read_file(&self, file: &Path) -> Result<usize> {
+        let mut file = tokio::fs::File::open(file).await?;
+        let mut buffer = BytesMut::with_capacity(1 << 20);
+        let mut blocks = 0;
+        while file.read_buf(&mut buffer).await? > 0 {
+            blocks += self.take_frames(&mut buffer).await?;
+        }
+        ensure!(buffer.is_empty(), "the file ends in the middle of a block, {blocks} are taken");
+        Ok(blocks)
+    }
+
     /// Hands the blocks of a hole that the node still has to the committer. Returns how many these are, and the
     /// first slot that the node keeps.
     async fn fetch(&self, hole: Hole) -> Result<(usize, u64)> {
@@ -126,21 +173,28 @@ impl Replay {
         let mut blocks = 0;
         while let Some(piece) = timeout(SILENCE, body.next()).await.context("the node went silent")? {
             buffer.extend_from_slice(&piece?);
-            while let Some(frame) = try_decode_btap_v2_frame(&mut buffer)? {
-                match frame {
-                    BtapFrame::Block(block) => {
-                        self.committer.send(block).await.context("the committer has stopped")?;
-                        blocks += 1;
-                    }
-                    BtapFrame::BlockProof(proof) => {
-                        let db = Arc::clone(&self.db);
-                        write_aside(proof.slot, move || db.put_block_proof(&proof).map(drop));
-                    }
-                    _ => {}
-                }
-            }
+            blocks += self.take_frames(&mut buffer).await?;
         }
         Ok((blocks, kept_from))
+    }
+
+    /// Hands every whole block of the buffer to the committer and returns how many these are.
+    async fn take_frames(&self, buffer: &mut BytesMut) -> Result<usize> {
+        let mut blocks = 0;
+        while let Some(frame) = try_decode_btap_v2_frame(buffer)? {
+            match frame {
+                BtapFrame::Block(block) => {
+                    self.committer.send(block).await.context("the committer has stopped")?;
+                    blocks += 1;
+                }
+                BtapFrame::BlockProof(proof) => {
+                    let db = Arc::clone(&self.db);
+                    write_aside(proof.slot, move || db.put_block_proof(&proof).map(drop));
+                }
+                _ => {}
+            }
+        }
+        Ok(blocks)
     }
 }
 
@@ -198,6 +252,15 @@ mod tests {
     /// Records the blocks 1,001 and 1,002 and then 1,010, looks for the hole `rounds` times, and says what the
     /// node was asked and which slots are recorded after that.
     async fn replayed(kept: Vec<(u64, u64)>, rounds: usize) -> (Arc<StateDb>, Vec<(u64, u64)>, Vec<u64>) {
+        replayed_with(kept, rounds, &[]).await
+    }
+
+    /// The same with a file beside the database.
+    async fn replayed_with(
+        kept: Vec<(u64, u64)>,
+        rounds: usize,
+        file: &[u8],
+    ) -> (Arc<StateDb>, Vec<(u64, u64)>, Vec<u64>) {
         let node = Arc::new(Node { kept, asked: Mutex::default() });
         let app = axum::Router::new().route("/tap", get(tap)).with_state(Arc::clone(&node));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -205,7 +268,12 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
         let dir = tempdir().unwrap();
-        let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
+        let db = Arc::new(StateDb::open(&dir.path().join("db"), 8).unwrap());
+        let files = dir.path().join("missed");
+        if !file.is_empty() {
+            std::fs::create_dir(&files).unwrap();
+            std::fs::write(files.join("1002-1010.btap"), file).unwrap();
+        }
         let hub = Arc::new(SubscriptionHub::new());
         let mut events = hub.subscribe_grpc();
         let (live, missed, committer) =
@@ -231,6 +299,11 @@ mod tests {
         drop((live, replay));
         committer.await.unwrap();
         server.abort();
+        if !file.is_empty() {
+            // It is read once.
+            let left: Vec<_> = std::fs::read_dir(&files).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(left, ["1002-1010.taken"]);
+        }
 
         // Subscribers have heard of the live blocks only.
         let mut heard = Vec::new();
@@ -259,6 +332,22 @@ mod tests {
         // The transactions are there too.
         let tx = db.get_tx(&[1_005u64 as u8; 64]).unwrap().unwrap();
         assert_eq!((tx.slot, tx.exec_verified), (1_005, false));
+    }
+
+    #[tokio::test]
+    async fn the_blocks_of_a_hole_come_from_a_file_too() {
+        let blocks = [(1_003, 1_002), (1_004, 1_003), (1_006, 1_004), (1_007, 1_006), (1_009, 1_007)];
+        let file: Vec<u8> = blocks.into_iter().flat_map(|(slot, parent)| frame(slot, parent)).collect();
+        let node = vec![(1_010, 1_009)];
+        let (db, asked, recorded) = replayed_with(node.clone(), 3, &file).await;
+        assert_eq!(asked, []);
+        assert_eq!(recorded, [1_001, 1_002, 1_003, 1_004, 1_006, 1_007, 1_009, 1_010]);
+        assert!(db.holes(0).is_empty());
+
+        // Half a file gives the blocks that are whole.
+        let (db, _, recorded) = replayed_with(node, 3, &file[..file.len() - 1]).await;
+        assert_eq!(recorded, [1_001, 1_002, 1_003, 1_004, 1_006, 1_007, 1_010]);
+        assert_eq!(db.holes(0), [Hole { from: 1_008, to: 1_009 }]);
     }
 
     #[tokio::test]
