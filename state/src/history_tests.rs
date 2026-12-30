@@ -1,7 +1,8 @@
 use super::super::effects::tests::{effect, put_effects};
 use super::super::{SlotState, ALL_CFS};
 use super::*;
-use crate::types::{encode_pubkey, encode_signature};
+use crate::exact_tests::layer;
+use crate::types::{encode_pubkey, encode_signature, ALT_PROGRAM_ID, SYSTEM_PROGRAM_ID};
 use tempfile::{tempdir, TempDir};
 
 const A: [u8; 32] = [0xA1; 32];
@@ -194,6 +195,56 @@ fn nothing_is_left_of_a_volume_that_was_not_finished() {
     let first = db.db.cf_handle(CF_ADDR_SIGS).unwrap();
     assert!(db.db.iterator_cf(&first, IteratorMode::Start).next().is_none());
     assert!(db.get_tx(&signature(105, 0)).unwrap().is_none());
+}
+
+#[test]
+fn a_closed_lookup_table_stays_as_long_as_what_has_used_it() {
+    const TABLE: [u8; 32] = [0xC3; 32];
+    let row = |lamports: u64, owner: [u8; 32], data: Vec<u8>| StoredAccount {
+        slot: 100,
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: u64::MAX,
+        sure: true,
+        stale: false,
+        data,
+    };
+    let dir = tempdir().unwrap();
+    let db = open(&dir);
+    let table = row(1, ALT_PROGRAM_ID, [vec![0; 56], A.to_vec(), B.to_vec()].concat());
+    db.bulk_put_snapshot_batch(&[(TABLE, table)]).unwrap();
+    db.set_full_slot(100).unwrap();
+    db.set_snapshot_ready(100).unwrap();
+    (101..=115).for_each(|slot| put(&db, slot, 0, &[&[A]]));
+
+    fn names(db: &StateDb) -> Option<Vec<[u8; 32]>> {
+        db.get_alt_table_cached(&TABLE).map(|names| names.to_vec())
+    }
+    fn is_there(db: &StateDb) {
+        assert_eq!(names(db), Some(vec![A, B]));
+    }
+    is_there(&db);
+    // It is closed at once, and a moment later its row is written.
+    db.read_before_commit_for_tests(|db| {
+        assert_eq!(db.get_account(&TABLE).unwrap().map_or(0, |table| table.lamports), 0);
+        is_there(db);
+    });
+    db.apply_layer(layer(100, 115, &[(TABLE, row(0, SYSTEM_PROGRAM_ID, Vec::new()))]), false).unwrap();
+    is_there(&db);
+    (116..=135).for_each(|slot| put(&db, slot, 0, &[&[A]]));
+    assert_eq!(volumes(&db), [0, 111, 121, 131]);
+    drop(db);
+
+    // The last block that can have used it is in the second volume.
+    let left = |expected: Option<Vec<[u8; 32]>>| {
+        let db = open(&dir);
+        assert_eq!(names(&db), expected);
+        db.drop_oldest_volume().unwrap().unwrap();
+    };
+    left(Some(vec![A, B]));
+    left(Some(vec![A, B]));
+    assert_eq!(names(&open(&dir)), None);
 }
 
 #[test]

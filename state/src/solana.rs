@@ -440,7 +440,7 @@ pub fn parse_v1_transaction(raw: &[u8]) -> Option<ParsedTx> {
 /// Decodes a raw Solana wire transaction (Legacy, Versioned v0, or SIMD-0385 Versioned v1)
 /// and resolves any Address Lookup Tables from `db`. Never panics on malformed input.
 pub fn parse_transaction(raw: &[u8], db: &StateDb) -> Option<ParsedTx> {
-    parse_transaction_with_lookup(raw, |key| db.get_account(key).ok().flatten())
+    parse_transaction_with_lookup(raw, |key| db.get_alt_stored_account_cached(key))
 }
 
 /// Decodes a raw Solana wire transaction using a custom account lookup closure for ALT resolution.

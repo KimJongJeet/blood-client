@@ -5,9 +5,9 @@
 //! engine, and only if they fit the chain, see `effects.rs`. Until then the lists of the balances are empty and the others
 //! null.
 //!
-//! The addresses that a transaction takes from a lookup table stand in the table, not in its bytes. If the
-//! table has been closed since, they are not known any more. Then the transaction is written as with `json`,
-//! which names the table and the places in it.
+//! The addresses that a transaction takes from a lookup table stand in the table, not in its bytes. If we do not have the
+//! table, because it was closed before our first slot, they are not known. Then the transaction is written as with
+//! `json`, which names the table and the places in it.
 //!
 //! Bytes that this program cannot read, of a kind that is newer than it, are given as they are in base64, so
 //! that the rest of their block can still be told.
@@ -182,8 +182,8 @@ fn parse(tx: &StoredTx, db: &StateDb, with_tables: bool) -> Option<ParsedTx> {
     }
 }
 
-/// Whether all accounts of the transaction have a name. A lookup table can be gone since, and then nobody could tell whose
-/// balances those of its accounts are.
+/// Whether all accounts of the transaction have a name. We may never have had one of its lookup tables, and then nobody
+/// could tell whose balances those of its accounts are.
 fn names_all(parsed: Option<&ParsedTx>) -> bool {
     parsed.is_some_and(|parsed| parsed.alt_resolved)
 }
@@ -1139,9 +1139,14 @@ mod tests {
         assert_eq!((&accounts["result"]["transactions"][1]["meta"], &accounts["blood"]), (&known, &note(1)));
         assert_eq!(block("signatures").await.get("blood"), None);
 
-        // Without its lookup table nobody could say whose balances these are.
-        let table = decode_base58_32("BsCN5mSd41m8xHUjxpoYjAW3omyXXHBqdsynb4wkbUiv");
-        db.put_account(&table, &StoredAccount { lamports: 0, data: Vec::new(), ..table_with(&[]) }).unwrap();
+        // The names stay when a lookup table is closed.
+        let table = "BsCN5mSd41m8xHUjxpoYjAW3omyXXHBqdsynb4wkbUiv";
+        let closed = StoredAccount { lamports: 0, owner: SYSTEM_PROGRAM_ID, data: Vec::new(), ..table_with(&[]) };
+        db.put_account(&decode_base58_32(table), &closed).unwrap();
+        assert_eq!(ask(1, "json").await["result"]["meta"], whole);
+
+        // If the table does not have them, nobody could say whose balances these are.
+        put_table(&db, table, &[(74, USDT)]);
         for encoding in ["json", "base64"] {
             let answer = ask(1, encoding).await;
             let meta = &answer["result"]["meta"];
@@ -1150,7 +1155,7 @@ mod tests {
         let accounts = block("accounts").await;
         let meta = &accounts["result"]["transactions"][1]["meta"];
         assert_eq!((&meta["preBalances"], accounts.get("blood")), (&json!([]), None));
-        put_table(&db, "BsCN5mSd41m8xHUjxpoYjAW3omyXXHBqdsynb4wkbUiv", &[(75, USDT)]);
+        put_table(&db, table, &[(75, USDT)]);
         assert_eq!(ask(1, "json").await["result"]["meta"], whole);
 
         // As soon as the peers say something else, it counts no more.

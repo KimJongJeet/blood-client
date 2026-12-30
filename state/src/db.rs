@@ -275,6 +275,11 @@ fn is_same_value(a: &[u8], b: &[u8]) -> bool {
     a.get(8..49) == b.get(8..49) && a.get(57..) == b.get(57..)
 }
 
+/// Whether a row of `accounts` is a lookup table.
+fn is_table_row(raw: &[u8]) -> bool {
+    raw.get(16..48) == Some(&ALT_PROGRAM_ID[..]) && raw.len() >= STORED_ACCOUNT_HEADER_BYTES + ALT_ACCOUNT_HEADER_LEN
+}
+
 const MINT_DECIMALS_SHARDS: usize = 64;
 const MINT_DECIMALS_SHARD_MASK: usize = MINT_DECIMALS_SHARDS - 1;
 /// 64 shards * 16,500 = 1,056,000 cached SPL/Token-2022 mints (~50 MiB total RAM).
@@ -2005,15 +2010,16 @@ impl StateDb {
         self.prestate_ring.read().get_at_slot(pubkey, slot)
     }
 
+    /// A lookup table. Once it is closed, with the last that it had: no other one can ever have the same address.
     fn load_alt_table_cached(&self, key: &[u8; 32]) -> Option<CachedAltTable> {
-        if let Some(layer) = &self.exact.view.load().layer {
-            if let Some(row) = layer.row(key) {
-                let addresses = Arc::new(parse_alt_addresses(&row)?);
-                return Some(CachedAltTable {
-                    account: Arc::new(row),
-                    addresses,
-                });
-            }
+        let read = |account: Arc<StoredAccount>| {
+            let addresses = Arc::new(parse_alt_addresses(&account)?);
+            Some(CachedAltTable { account, addresses })
+        };
+        // If the layer has closed it, the stored row still has it.
+        let newest = self.exact.view.load().layer.as_ref().and_then(|layer| layer.row(key));
+        if let Some(table) = newest.and_then(|row| read(Arc::new(row))) {
+            return Some(table);
         }
         let epoch_before = match self.alt_cache.get_or_epoch(key) {
             CacheLookup::Hit(entry) => return entry,
@@ -2035,13 +2041,7 @@ impl StateDb {
             }
         };
 
-        let cached = acct_opt.and_then(|acct| {
-            let addrs = parse_alt_addresses(&acct)?;
-            Some(CachedAltTable {
-                account: acct,
-                addresses: Arc::new(addrs),
-            })
-        });
+        let cached = acct_opt.and_then(&read).or_else(|| read(Arc::new(self.closed_table(key)?)));
         self.alt_cache
             .insert_if_epoch_matches(*key, cached.clone(), epoch_before);
         cached
@@ -2723,6 +2723,11 @@ impl StateDb {
                 }
             }
 
+            if let Some(raw) = existing_acc_bytes.as_deref().filter(|raw| is_table_row(raw)) {
+                if !is_table_row(&item.encoded_acct) {
+                    self.keep_closed_table(&mut batch, &item.key, raw)?;
+                }
+            }
             batch.put_cf(&cf_accounts, item.key, &item.encoded_acct);
             written_indices.push(prep_idx);
             accounts_written += 1;

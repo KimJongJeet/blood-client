@@ -13,12 +13,16 @@
 //!
 //! The first volume is the pair of families that every store has, with everything from before there were volumes.
 //!
+//! A transaction can name accounts by their place in a lookup table, and nobody could tell who they are once the table is
+//! closed. So the last that it had is kept beside the transactions of the newest volume, under its address, which is
+//! shorter than a signature. Whatever has used the table is in that volume or in an older one, so it goes before it.
+//!
 //! In a list, nearly every row is short. Its key names the address, the slot and the place in the block, so it is enough
 //! to say which signature of the block it is. The signature itself is read from the block.
 
 use super::fastload::CfOptions;
 use super::{addr_sig_key, next_prefix_32, StateDb, CF_ADDR_SIGS, CF_BLOCKS, CF_EFFECTS, CF_META, CF_TXS};
-use crate::types::{decode_addr_sig_entry, decode_signature, AddrSigEntry, StoredBlock, StoredTx};
+use crate::types::{decode_addr_sig_entry, decode_signature, AddrSigEntry, StoredAccount, StoredBlock, StoredTx};
 use anyhow::{anyhow, bail, Context, Result};
 use arc_swap::ArcSwap;
 use rocksdb::{
@@ -350,6 +354,19 @@ impl StateDb {
             open.retain(|n| rows[*n].is_none());
         }
         Ok(rows)
+    }
+
+    /// Keeps the row of a lookup table that is closed by the same batch.
+    pub(super) fn keep_closed_table(&self, batch: &mut WriteBatch, key: &[u8; 32], row: &[u8]) -> Result<()> {
+        let newest = self.history.volumes.load().last().map(Volume::txs).context("the history has no volume")?;
+        batch.put_cf(&self.cf(&newest)?, key, row);
+        Ok(())
+    }
+
+    /// The last that a lookup table had, if it is closed.
+    pub(super) fn closed_table(&self, key: &[u8; 32]) -> Option<StoredAccount> {
+        let row = self.volumes_of(Volume::txs).find_map(|(_, cf)| self.db.get_cf(&cf, key).ok().flatten())?;
+        bincode::deserialize(&row).ok()
     }
 
     /// Returns newest-first transaction signatures touching `addr`, without the ones after slot `newest`, supporting
