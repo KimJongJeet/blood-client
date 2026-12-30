@@ -277,8 +277,9 @@ struct Healer {
     strangers_asked: Option<Instant>,
     /// Then we went back to an older base the last time.
     stepped_back: Option<Instant>,
-    /// The accounts in doubt that a link to this base has not settled either, see `settle_by_link`.
-    not_in_link: (u64, Arc<HashMap<Key, u64>>),
+    /// The links to the base of the newest layer or to a later one that we have read, each with the accounts that were still in doubt after
+    /// it, see `settle_by_link`.
+    read_links: HashMap<Name, Arc<HashMap<Key, u64>>>,
     /// The exact slot that nothing follows, for how long, and when we have seen that for the last time.
     nothing_follows: Option<(u64, Duration, Instant)>,
     last_download: Option<Instant>,
@@ -332,7 +333,7 @@ impl Healer {
             store: PeerNote::default(),
             strangers_asked: None,
             stepped_back: None,
-            not_in_link: Default::default(),
+            read_links: HashMap::new(),
             nothing_follows: None,
             last_download: None,
             next: Instant::now(),
@@ -466,19 +467,16 @@ impl Healer {
         }
     }
 
-    /// Looks up the accounts in doubt in the link that ends at the base of the newest layer. If nobody has it now, a
-    /// peer that comes to this base later will.
+    /// Looks up the accounts in doubt in a link that ends at the base of the newest layer. If nobody has one now, a peer
+    /// that comes to this base later will. If some stay in doubt, the next round tries one that begins earlier.
     async fn settle_by_link(&mut self) -> Result<()> {
         let (base, lost) = self.db.in_doubt();
-        let is_known = |(key, since)| self.not_in_link.1.get(key) == Some(since);
-        if !self.db.covers_all() || self.not_in_link.0 == base && lost.iter().all(is_known) {
+        self.read_links.retain(|link, _| link.slot >= base);
+        if lost.is_empty() || !self.db.covers_all() {
             return Ok(());
         }
-        let Some(oldest) = lost.values().min().copied() else {
-            return Ok(());
-        };
         let began = Instant::now();
-        let Some((link, Unpacked { layer, bytes, .. })) = self.link_to(base, Some(oldest)).await? else {
+        let Some((link, Unpacked { layer, bytes, .. })) = self.link_to(base, &lost).await? else {
             return Ok(());
         };
         let db = Arc::clone(&self.db);
@@ -494,7 +492,7 @@ impl Healer {
             seconds = began.elapsed().as_secs_f64(),
             "the link settles accounts in doubt"
         );
-        self.not_in_link = (base, left);
+        self.read_links.insert(link.name, left);
         Ok(())
     }
 
@@ -509,7 +507,7 @@ impl Healer {
         if self.on_disk().iter().any(|link| link.name.slot == base) {
             return Ok(());
         }
-        if let Some((link, unpacked)) = self.link_to(base, None).await? {
+        if let Some((link, unpacked)) = self.link_to(base, &HashMap::new()).await? {
             info!(
                 base = link.name.base,
                 slot = base,
@@ -517,31 +515,37 @@ impl Healer {
                 megabytes = unpacked.bytes / 1_000_000,
                 "the link to the next base is kept"
             );
+            // Not again and again if the disk does not take it.
+            self.read_links.entry(link.name).or_default();
         }
         Ok(())
     }
 
-    /// The link that ends at `base`, from our disk or from somebody who has it, and then it stays on our disk. If
-    /// accounts are in doubt already, `doubt` is the oldest slot at which one of them was right.
-    async fn link_to(&mut self, base: u64, doubt: Option<u64>) -> Result<Option<(Offer, Unpacked)>> {
+    /// A link that ends at `base`, from our disk or from somebody who has it, and then it stays on our disk. It must be
+    /// new to one of the accounts in doubt, `lost`, which are there with the slots at which they were right.
+    async fn link_to(&mut self, base: u64, lost: &HashMap<Key, u64>) -> Result<Option<(Offer, Unpacked)>> {
         let mut starts = self.db.link_starts();
         starts.retain(|start| *start < base);
+        let read = self.read_links.clone();
+        let is_new = |link: &Offer| {
+            let left = read.get(&link.name);
+            let is_new = |left: &HashMap<_, _>| lost.iter().any(|(key, since)| left.get(key) != Some(since));
+            link.name.slot == base && left.is_none_or(|left| is_new(left))
+        };
         let mut links = self.on_disk();
-        links.retain(|link| link.name.slot == base);
-        if links.is_empty() && starts.is_empty() {
-            return Ok(None);
-        }
-        if links.is_empty() {
+        links.retain(is_new);
+        if links.is_empty() && !starts.is_empty() {
             links = self.offers_of_peers(base - 1, &starts).await;
-            links.retain(|link| link.name.slot == base);
-        }
-        let may_ask = self.strangers_asked.is_none_or(|at| at.elapsed() >= STRANGERS_EVERY);
-        if links.is_empty() && doubt.is_some() && may_ask {
-            self.strangers_asked = Some(Instant::now());
-            links = self.offers_of_strangers(base - 1, &starts).await;
-            links.retain(|link| link.name.slot == base);
+            links.retain(is_new);
+            let may_ask = self.strangers_asked.is_none_or(|at| at.elapsed() >= STRANGERS_EVERY);
+            if links.is_empty() && !lost.is_empty() && may_ask {
+                self.strangers_asked = Some(Instant::now());
+                links = self.offers_of_strangers(base - 1, &starts).await;
+                links.retain(is_new);
+            }
         }
         // It knows an account that it does not list only if ours was right at its base or later.
+        let doubt = lost.values().min().copied();
         let settles = |link: &Offer| doubt.is_none_or(|slot| link.name.base <= slot);
         let order = |link: &&Offer| (settles(link), link.name.base, Reverse(self.note(link).used));
         let Some(link) = links.iter().max_by_key(order).cloned() else {
@@ -1209,6 +1213,7 @@ mod tests {
     const A: Key = [1; 32];
     const B: Key = [2; 32];
     const C: Key = [3; 32];
+    const D: Key = [4; 32];
 
     fn has(key: Key, lamports: u64) -> (Key, StoredAccount) {
         (key, account(0, lamports, b"data"))
@@ -1816,6 +1821,60 @@ mod tests {
         let asked = [name(1_000, 2_000), name(2_000, 2_100), name(1_000, 2_000), name(2_000, 2_200)];
         assert_eq!(peer.asked(), asked.map(|name| name.to_string()));
         assert_eq!(bench.healer.on_disk().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_one_link_does_not_settle_another_one_does_that_begins_earlier() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        // The blocks are known, but there was no link to 1,500 when we came there. A was closed before.
+        record(&bench.db, 1_200, 1_100, &[A, B]);
+        record(&bench.db, 2_101, 1_200, &[]);
+        peer.offer(1_500, 2_101, &[has(C, 3)]);
+        bench.round().await.unwrap();
+        assert_eq!(doubts(&bench).1, 2);
+        peer.asked();
+        // The link from there does not know what they were at 1,500. One from 1,000 does, and it comes later.
+        peer.keep(1_500, 2_100, &[has(C, 3)]);
+        for (slot, parent, left) in [(2_200, 2_101, 2), (2_300, 2_200, 0), (2_400, 2_300, 0)] {
+            record(&bench.db, slot, parent, &[]);
+            peer.offer(2_100, slot, &[has(D, slot)]);
+            bench.round().await.unwrap();
+            assert_eq!(doubts(&bench).1, left, "at {slot}");
+            peer.keep(1_000, 2_100, &[has(A, 0), has(C, 3)]);
+        }
+        assert_eq!(bench.exact(&[A, B, C]), (2_400, vec![Some(0), Some(1), Some(3)]));
+        let asked = [(2_100, 2_200), (1_500, 2_100), (2_100, 2_300), (1_000, 2_100), (2_100, 2_400)];
+        assert_eq!(peer.asked(), asked.map(|(base, slot)| name(base, slot).to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_link_that_the_disk_does_not_take_is_not_downloaded_again_and_again() {
+        let (peer, mut bench) = past_a_new_base().await;
+        let old = Peer::start().await;
+        bench.healer.cfg.peers.push(old.addr.clone());
+        peer.keep(1_000, 2_000, &[has(A, 2)]);
+        let dir = bench.healer.cfg.dir.clone();
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join(name(1_000, 2_000).to_string()).with_extension("part");
+        for slot in [2_110, 2_120, 2_130] {
+            // Everything that is written there fails with "no space left on device".
+            let _ = fs::remove_file(&part);
+            std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+            old.offer(1_000, slot, &[has(A, 2), has(B, 5), has(C, 3)]);
+            bench.round().await.unwrap();
+            assert_eq!(bench.healer.on_disk().len(), 0);
+        }
+        assert_eq!(peer.asked(), [name(1_000, 2_000).to_string()]);
+        // When it is needed it is loaded once more.
+        peer.offer(2_000, 2_200, &[has(B, 6)]);
+        bench.healer.cfg.peers.pop();
+        bench.round().await.unwrap();
+        assert_eq!((doubts(&bench), peer.asked().len()), ((2_200, 0, true), 2));
     }
 
     #[tokio::test]
