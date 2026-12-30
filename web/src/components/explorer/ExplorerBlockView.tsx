@@ -63,8 +63,10 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
   }, [wagon]);
 
   const lead = skipped ? "Its leader made no block here." : gone ? gone : block ? `Made${block.leader ? ` by ${block.leaderName || short(block.leader, 4)},` : ""} ${since(block.at)}.` : "One block of Solana.";
+  // Only an engine that has run a block knows its trades and new coins. Of an older one the chain tells no more than what was in it.
+  const known: [number | null, string][] = block ? (block.ran === null ? [[block.txCount, "transactions"], [block.signatures, "signatures"]] : [[block.txCount, "transactions"], [block.swaps, "trades"], [block.births, "new coins"], [block.lateMs, "ms to reach us"]]) : [];
   const figures: [string, string][] = block
-    ? ([[block.txCount, "transactions"], [block.swaps, "trades"], [block.births, "new coins"], [block.lateMs, "ms to reach us"]] as [number | null, string][]).filter((one): one is [number, string] => one[0] !== null).map(([n, label]) => [count(n), label])
+    ? known.filter((one): one is [number, string] => one[0] !== null).map(([n, label]) => [count(n), label])
     : ["transactions", "trades", "new coins", "ms to reach us"].map((label) => ["…", label]);
 
   return (
