@@ -502,6 +502,65 @@ test "the page about bundles names the proof, the wallets and where their SOL ca
     assert at(shy, "seen")? == "{\"tx\":0,\"bundle\":0,\"slot\":0}" && long(shy, "groups")? == 2 && at(shy, "wallets.0.part")? == "1"
 }
 
+test "coins that somebody burns went to nobody, and his books add up all the same" {
+    let (l, mint, place) = launch()
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    let (curve, three) = (l.market.coins[place].curve, (l.market.coins[place].who.get_cloned(who(3)) ?? 0).to_u64())
+    // First some of them in a transaction of its own, then what is left behind a sale, to close the account. Another one sends some away with the same order.
+    l.begins(1400)
+    l.goes(5, 7, 100, [who(3)], 0, [], [has(mint, who(3), 1_000_000_000_000, 700_000_000_000)])
+    l.begins(1500)
+    l.goes(6, 8, 100, [who(3)], 0, [sold(mint, who(3), 600_000_000_000, 80_000_000)], [has(mint, who(3), 700_000_000_000, 0), has(mint, curve, 5_000_000_000_000, 5_600_000_000_000)])
+    l.goes(7, 9, 100, [who(4)], 0, [], [has(mint, who(4), 1_000_000_000_000, 500_000_000_000), gets(mint, who(31), 200_000_000_000)])
+    l.market.group_up()
+    let burnt: Vec<CoinTransfer> = []
+    for t in l.market.coins[place].transfers { if t.from == t.to { burnt.push(t) } }
+    assert burnt.len() == 2 && burnt[0].from.to_u64() == three && burnt[0].amount == 400_000_000_000 && burnt[0].times == 2 && burnt[0].seal == seal_at(1400, 5) && burnt[0].at == 1_800_000_400
+    assert burnt[1].amount == 300_000_000_000 && burnt[1].seal == seal_at(1500, 7) && l.market.coins[place].transfers.len() == 3
+    assert l.market.coins[place].wallets[three].gave == 400_000_000_000 && l.market.coins[place].wallets[three].received == 0 && l.market.coins[place].wallets[three].amount == 0
+    let .Some(back) = Market.restore(l.market.snapshot(), std.crypto.SipKey.from_bytes([5; 16])) else { assert false; return }
+    let asked = "/market/wallets/${mint.text()}/${who(3).text()},${who(4).text()},${who(31).text()}"
+    for page in [paged(l, asked), door(back, l.bank.store, asked), paged(l, "/market/bundles/${mint.text()}")] {
+        assert is_page(page) && long(page, "burned")? == 2 && at(page, "burned.0.wallet")? == who(3).text() && near(many(page, "burned.0.coins")?, 400_000.0) && at(page, "burned.0.times")? == "2"
+        assert at(page, "burned.0.signature")? == page_seal(seal_at(1400, 5)) && at(page, "burned.1.wallet")? == who(4).text() && near(many(page, "burned.1.coins")?, 300_000.0)
+        assert long(page, "transfers")? == 1 && at(page, "transfers.0.from")? == who(4).text() && at(page, "transfers.0.to")? == who(31).text() && near(many(page, "transfers.0.coins")?, 200_000.0)
+    }
+    let page = paged(l, asked)
+    for (at_one, held, gave, ashes) in [(0u64, 0.0f64, 0.0f64, 400_000.0f64), (1, 500_000.0, 200_000.0, 300_000.0), (2, 200_000.0, 0.0, 0.0)] {
+        assert at(page, "wallets.$at_one.part")? == "0" && (many(page, "wallets.$at_one.held")? - held).abs() < 0.1 && (many(page, "wallets.$at_one.gave")? - gave).abs() < 0.1 && (many(page, "wallets.$at_one.burned")? - ashes).abs() < 0.1
+    }
+    assert many(page, "wallets.2.received")? > 199_999.0 && !door(l.market, l.bank.store, "/market/forensics/${mint.text()}").contains("[\"${who(3).text()}\",\"${who(3).text()}\"")
+    // Once the list is half full nobody is written into it who has burnt some. His books still add up.
+    l.market.coin_transfers_max = 6
+    l.begins(1600)
+    l.goes(5, 7, 100, [who(5)], 0, [], [loses(mint, who(5), 1_000_000_000_000)])
+    let late = paged(l, "/market/wallets/${mint.text()}/${who(5).text()},${who(3).text()}")
+    assert l.market.coins[place].transfers.len() == 3 && at(late, "wallets.0.part")? == "0" && at(late, "wallets.0.burned")? == "null" && near(many(late, "wallets.0.gave")?, 1_000_000.0) && near(many(late, "wallets.1.burned")?, 400_000.0)
+}
+
+test "nobody can tell what is burnt of a coin that keeps a fee, or lets somebody hide some" {
+    for (kind, burns) in [(1u8, false), (4, false), (18, true)] {
+        let (l, mint, place) = launch()
+        // A mint of the younger program with an extension of 64 bytes before one more.
+        let data = Vec.zeroed_u8(166 + 68 + 36)
+        data.put_u64_le(36, 1_000_000_000_000_000)
+        data[44] = 6
+        data[45] = 1
+        data[165] = 1
+        data[166] = 19
+        data[168] = 64
+        data[234] = kind
+        data[236] = 32
+        l.bank.store.put(mint, Account { owner: TOKEN_2022, lamports: 1_461_600, data: move data, executable: false })
+        l.begins(1400)
+        l.goes(5, 7, 100, [who(3)], 0, [], [has(mint, who(3), 1_000_000_000_000, 700_000_000_000)])
+        l.goes(6, 8, 100, [who(4)], 0, [], [has(mint, who(4), 1_000_000_000_000, 0), gets(mint, who(31), 990_000_000_000)])
+        let three = (l.market.coins[place].who.get_cloned(who(3)) ?? 0).to_u64()
+        assert l.market.coins[place].wallets[three].gave == if burns { 300_000_000_000 } else { 0 }
+        assert l.market.coins[place].transfers.len() == if burns { 3 } else { 1 }
+    }
+}
+
 test "coins that went over a market or an exchange tie nobody" {
     let (l, mint, place) = launch()
     l.begins(1400)

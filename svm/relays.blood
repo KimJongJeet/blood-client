@@ -23,7 +23,7 @@ pub struct Tips { jito: u64 = 0, other: u64 = 0, lane: u64 = 0, relay: u8 = 0 }
 pub const NO_TIPS: Tips = Tips { jito: 0, other: 0, lane: 0, relay: 0 }
 
 /// In the order of their bytes. The first eight of each are enough to tell them apart.
-priv const RELAYS: [(Key, u8); 140] = [
+priv const RELAYS: [(Key, u8); 142] = [
     (key("NEXTbLoCkB51HpLBLojQfpyVAMorm3zzKg7w9NFdqid"), RELAY_NEXT),
     (key("NeXTBLoCKs9F1y5PJS9CKrFNNLU1keHW71rfh7KgA1X"), RELAY_NEXT),
     (key("NexTBLockJYZ7QD7p2byrUa6df8ndV2WSd8GkbWqfbb"), RELAY_NEXT),
@@ -32,8 +32,10 @@ priv const RELAYS: [(Key, u8); 140] = [
     (key("Node14HHycwa2UcQUf88NrZVthyWBKNbofnaQbW4sLx"), RELAY_NAMELESS),
     (key("Node15ygMa7UruUpcEBzMSGXcYuAnkNiq6pys5mAukR"), RELAY_NAMELESS),
     (key("Node16PwMZ5ioZ3qXN6HPxn1VdEzbrWPYsAsKgUF8no"), RELAY_NAMELESS),
+    (key("Node1H5SG2b7Qa9KRrDGtPfffQ8JsdYePur4RcJViqq"), RELAY_NAMELESS),
     (key("SPeEDmkHkN3A2roSZf6aZyEMsmrGqTHKqwP51y2Y4rV"), RELAY_NAMELESS),
     (key("SPeEdva37vW8vRtqgYjprQs1g3965icfVN5Rt7SMAyh"), RELAY_NAMELESS),
+    (key("Sp4JHSh9cksfzXbgK7Pq2ovtn8LirLQydaJKTsiNT77"), RELAY_NAMELESS),
     (key("SpEEdz8S1KorkMZqjMUxfxrmWwofmp6ReNP2Nx6CUmq"), RELAY_NAMELESS),
     (key("SpEediGKLbbXndSYTzwmz6Z3NDgHQLDcTDEvGFkSMH9"), RELAY_NAMELESS),
     (key("SpeeDy3GJM4wcrQmk1itRFWgidvxX4rwjTLMv78wwjE"), RELAY_NAMELESS),

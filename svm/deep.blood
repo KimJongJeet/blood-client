@@ -252,6 +252,11 @@ priv fn Market.push_wallets(m: Market, store: Store, place: u64, seats: Seats, a
         if counts[at] == 0 { firsts[at] = i }
         counts[at] += 1
     }
+    // Once the list of transfers is half full, whoever has burnt some for the first time is not in there any more. The largest number stands for that.
+    let burnt: Vec<u64> = Vec.filled(seats.list.len(), if c.transfers.len() < m.coin_transfers_max / 2 { 0u64 } else { std.u64.MAX })
+    for i in 0..c.transfers.len() {
+        if c.transfers[i].from == c.transfers[i].to && seats.has(c.transfers[i].from) { burnt[seats.at[c.transfers[i].from.to_u64()].to_u64()] = c.transfers[i].amount }
+    }
     let ids: Vec<Vec<str>> = []
     for _ in 0..seats.list.len() { ids.push([]) }
     for i in 0..c.groups.len() { if c.groups[i].of > 1 { seats.name(c.groups[i], 0, mut ids) } }
@@ -266,7 +271,7 @@ priv fn Market.push_wallets(m: Market, store: Store, place: u64, seats: Seats, a
         let trades = c.wallets[asked[i]].buys + c.wallets[asked[i]].sells
         let seal: [u8; 64] = if at < firsts.len() && firsts[at] != NO_PLACE && counts[at] == trades { c.trades[firsts[at]].seal } else { [0; 64] }
         let names: [str] = if at < ids.len() { ids[at] } else { none }
-        c.push_wallet(asked[i], price, all, seal, names, mut out)
+        c.push_wallet(asked[i], price, all, seal, names, if at < burnt.len() { burnt[at] } else { std.u64.MAX }, mut out)
     }
     out.push_byte(']')
 }
@@ -292,8 +297,8 @@ priv fn Coin.adds_up(c: Coin, w: CoinWallet) -> bool {
 }
 
 /// What one wallet has done. `price` is the one of now in dollars, 0 if nobody knows it; `all`: how many of the coin there are; `seal`: the signature of its
-/// first trade. What it has got as a gift has cost it nothing.
-priv fn Coin.push_wallet(c: Coin, at: u64, price: f64, all: f64, seal: [u8; 64], groups: [str], mut out: std.bytes.Bytes) {
+/// first trade; `burnt`: how many it has burnt, the largest number if nobody knows. What it has got as a gift has cost it nothing.
+priv fn Coin.push_wallet(c: Coin, at: u64, price: f64, all: f64, seal: [u8; 64], groups: [str], burnt: u64, mut out: std.bytes.Bytes) {
     let w = c.wallets[at]
     let (known, traded, none) = (c.is_known() && c.adds_up(w), w.buys + w.sells > 0, std.f64.NAN)
     let tells = known || traded
@@ -326,7 +331,9 @@ priv fn Coin.push_wallet(c: Coin, at: u64, price: f64, all: f64, seal: [u8; 64],
     deep_seal(mut out, "firstSignature", seal)
     deep_time(mut out, "last", w.last.to_u64())
     deep_figure(mut out, "received", w.received.to_f64() / c.small)
-    deep_figure(mut out, "gave", if w.gave == std.u64.MAX { none } else { w.gave.to_f64() / c.small })
+    let ashes = burnt < std.u64.MAX
+    deep_figure(mut out, "gave", if w.gave == std.u64.MAX { none } else if ashes { (w.gave - less(burnt, w.gave)).to_f64() / c.small } else { w.gave.to_f64() / c.small })
+    deep_figure(mut out, "burned", if !ashes || burnt == 0 && !known { none } else { burnt.to_f64() / c.small })
     deep_flag(mut out, "early", w.early)
     deep_flag(mut out, "maker", c.maker != SYSTEM && w.key == c.maker)
     deep_count(mut out, "terminal", w.origin.to_u64())
@@ -379,7 +386,7 @@ priv fn Market.push_transfers(m: Market, store: Store, place: u64, seats: Seats,
     for i in 0..c.transfers.len() {
         let t = c.transfers[i]
         if t.from.to_u64() >= c.wallets.len() || t.to.to_u64() >= c.wallets.len() || !seats.has(t.from) && !seats.has(t.to) { continue }
-        if c.wallets[t.from.to_u64()].spot > 0 || c.wallets[t.to.to_u64()].spot > 0 { continue }
+        if t.from == t.to || c.wallets[t.from.to_u64()].spot > 0 || c.wallets[t.to.to_u64()].spot > 0 { continue }
         scores.push((std.u64.MAX - t.amount, i))
     }
     scores.sort_by(|a, b| std.Ord.cmp(a, b))
@@ -403,6 +410,26 @@ priv fn Market.push_transfers(m: Market, store: Store, place: u64, seats: Seats,
         deep_key(mut out, "to", c.wallets[t.to.to_u64()].key)
         deep_figure(mut out, "coins", t.amount.to_f64() / c.small)
         deep_count(mut out, "times", if t.at == 0 { std.u64.MAX } else { t.times.to_u64() })
+        deep_time(mut out, "slot", t.slot)
+        deep_time(mut out, "at", t.at.to_u64())
+        deep_seal(mut out, "signature", t.seal)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Who of these wallets has burnt some of the coin.
+priv fn Coin.push_burned(c: Coin, seats: Seats, mut out: std.bytes.Bytes) {
+    out.push_str(",\"burned\":[")
+    let some = false
+    for i in 0..c.transfers.len() {
+        let t = c.transfers[i]
+        if t.from != t.to || !seats.has(t.from) { continue }
+        out.push_str(if some { ",{\"wallet\":" } else { "{\"wallet\":" })
+        some = true
+        page_quoted(mut out, c.wallets[t.from.to_u64()].key.text())
+        deep_figure(mut out, "coins", t.amount.to_f64() / c.small)
+        deep_count(mut out, "times", t.times.to_u64())
         deep_time(mut out, "slot", t.slot)
         deep_time(mut out, "at", t.at.to_u64())
         deep_seal(mut out, "signature", t.seal)
@@ -507,6 +534,7 @@ pub fn Market.page_bundles(m: Market, store: Store, place: u64) -> Vec<u8> {
     if c.maker != SYSTEM && !holds(keys, c.maker) { keys.push(c.maker) }
     m.push_funders(store, keys, mut out)
     m.push_transfers(store, place, seats, mut out)
+    c.push_burned(seats, mut out)
     m.push_paid(store, place, seats, mut out)
     out.push_str(",\"collectors\":[]")
     m.push_funded(store, keys, mut out)
@@ -562,6 +590,7 @@ pub fn Market.page_deep(m: Market, store: Store, place: u64, wallets: [Key]) -> 
     m.push_wallets(store, place, seats, asked, c.old_groups(), mut out)
     m.push_funders(store, keys, mut out)
     m.push_transfers(store, place, seats, mut out)
+    c.push_burned(seats, mut out)
     m.push_paid(store, place, seats, mut out)
     out.push_byte('}')
     out.into_vec()

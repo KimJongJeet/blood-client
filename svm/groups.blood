@@ -65,14 +65,15 @@ pub struct Notes {
     place: u32
     steps: Vec<Landed>
     deals: Vec<Dealt>
-    /// Who has signed the last one, and whose coins it has changed.
+    /// Who has signed the last one, whose coins it has changed, and which coins it has burnt some of, and how many.
     signers: Vec<Key>
     shifts: Vec<Shift>
+    burnt: Vec<(Key, u64)>
     served: std.SecureMap<Key, Served>
 }
 
 pub fn Notes.new(secret: std.crypto.SipKey) -> Notes {
-    Notes { place: 0, steps: [], deals: [], signers: [], shifts: [], served: std.SecureMap.with_key(secret) }
+    Notes { place: 0, steps: [], deals: [], signers: [], shifts: [], burnt: [], served: std.SecureMap.with_key(secret) }
 }
 
 /// One purchase of a group. `tx`: which of its transactions that was.
@@ -119,6 +120,7 @@ pub fn Market.new_block(mut m: Market) {
     m.notes.deals.clear()
     m.notes.signers.clear()
     m.notes.shifts.clear()
+    m.notes.burnt.clear()
 }
 
 /// In which way a transaction was made: the programs that it calls, what it wants from the two of pump.fun, and its budget, in whatever order and however
@@ -146,6 +148,7 @@ priv fn way_of(t: Transaction, raw: [u8], keys: [Key]) -> u64 {
 /// A transaction went through. This comes before all that is told about it. `deep`: somebody may have traded in it.
 pub fn Market.landed(mut m: Market, t: Transaction, raw: [u8], keys: [Key], seal: [u8; 64], fee: u64, tips: Tips, deep: bool) {
     m.notes.shifts.clear()
+    m.notes.burnt.clear()
     m.notes.signers.clear()
     if keys.len() == 0 { return }
     for i in 0..less(t.signers, keys.len()) { m.notes.signers.push(keys[i]) }
@@ -167,6 +170,61 @@ pub fn Market.note_shifts(mut m: Market, holdings: [Holding]) {
         if h.after > h.before { one.more = add_sat_u64(one.more, h.after - h.before) } else { one.fewer = add_sat_u64(one.fewer, h.before - h.after) }
         m.notes.shifts[at] = one
     }
+}
+
+/// Finds the coins of which the last transaction has burnt some: nobody has got what somebody has fewer of. Of a coin that takes a fee of what is sent, or
+/// lets somebody hide how many he has, no balance tells that.
+pub fn Market.note_burnt(mut m: Market, store: Store) {
+    m.notes.burnt.clear()
+    for i in 0..m.notes.shifts.len() {
+        let mint = m.notes.shifts[i].mint
+        let (more, fewer, first) = (0u64, 0u64, true)
+        for k in 0..m.notes.shifts.len() {
+            let h = m.notes.shifts[k]
+            if h.mint != mint { continue }
+            if k < i { first = false; break }
+            more = add_sat_u64(more, h.more)
+            fewer = add_sat_u64(fewer, h.fewer)
+        }
+        if !first || fewer <= more { continue }
+        if m.find(mint) is .None { continue }
+        let .Some(is) = store.account(mint) else { continue }
+        if !is.lays_aside() { m.notes.burnt.push((mint, fewer - more)) }
+    }
+}
+
+/// So many of a coin are burnt, and nobody has traded it in that transaction.
+priv fn Market.burn_all(mut m: Market, mint: Key, units: u64) {
+    let .Some(place) = m.find(mint) else { return }
+    // If a market has a part in it, nobody knows who has got what from whom.
+    for h in m.notes.shifts {
+        if h.mint != mint { continue }
+        if m.coins[place].who.get_cloned(h.owner) is .Some(at) { if m.coins[place].wallets[at.to_u64()].spot > 0 { return } }
+    }
+    // What somebody has fewer of and nobody has got is left with the last ones (`hold`).
+    let (left, k) = (units, m.notes.shifts.len())
+    while k > 0 && left > 0 {
+        k -= 1
+        let h = m.notes.shifts[k]
+        if h.mint != mint || h.fewer <= h.more { continue }
+        let .Some(at) = m.coins[place].who.get_cloned(h.owner) else { continue }
+        let some = less(left, h.fewer - h.more)
+        m.burn(place, at.to_u64(), some)
+        left -= some
+    }
+}
+
+/// Whether coins of the younger token program can lie where no balance tells it: the fee of whoever sends some, and what somebody hides.
+priv fn Account.lays_aside(a: Account) -> bool {
+    if a.owner != TOKEN_2022 || a.data.len() <= 166 || a.data[165] != 1 { return false }
+    let at: u64 = 166
+    while at + 4 <= a.data.len() {
+        let kind = std.bytes.load_u16_le(a.data, at)
+        if kind == 1 || kind == 4 { return true }
+        if kind == 0 { return false }
+        at += 4 + std.bytes.load_u16_le(a.data, at + 2).to_u64()
+    }
+    false
 }
 
 /// All trades that the two programs of pump.fun tell of in a transaction.
@@ -250,28 +308,41 @@ pub fn Market.give(mut m: Market, place: u64, from: u64, to: u64, amount: u64) {
     if from == to || amount == 0 { return }
     let had = m.coins[place].wallets[to].received
     m.coins[place].wallets[to].received = add_sat_u64(had, amount)
+    m.part_with(place, from, to, amount)
+}
+
+/// A wallet has burnt some of its coins. Among the transfers that stands as one to itself, as long as they leave room for the real ones.
+priv fn Market.burn(mut m: Market, place: u64, who: u64, amount: u64) {
+    if amount > 0 && m.coins[place].wallets[who].spot == 0 { m.part_with(place, who, who, amount) }
+}
+
+/// A wallet has fewer coins now and has sold none.
+priv fn Market.part_with(mut m: Market, place: u64, from: u64, to: u64, amount: u64) {
     let gave = m.coins[place].wallets[from].gave
     // The largest number stands for one that nobody knows.
     if gave != std.u64.MAX { m.coins[place].wallets[from].gave = less(add_sat_u64(gave, amount), std.u64.MAX - 1) }
     let last = m.notes.steps.len()
     let seal: [u8; 64] = if last > 0 { m.notes.steps[last - 1].seal } else { [0; 64] }
     let at = if last > 0 { m.now.to_u32() } else { 0 }
-    m.coins[place].record_transfer(CoinTransfer { from: from.to_u32(), to: to.to_u32(), amount, slot: m.slot, at, seal }, m.coin_transfers_max)
+    m.coins[place].record_transfer(CoinTransfer { from: from.to_u32(), to: to.to_u32(), amount, slot: m.slot, at, seal }, if from == to { m.coin_transfers_max / 2 } else { m.coin_transfers_max })
 }
 
 /// All trades of the last transaction are written down. Whoever has more coins now than he bought in it, while another one has fewer, has them from that one:
-/// who wants to hide buys with one wallet and sends the coins on to others at once.
+/// who wants to hide buys with one wallet and sends the coins on to others at once. What nobody has got is burnt.
 pub fn Market.hand_over(mut m: Market) {
     let (last, all) = (m.notes.steps.len(), m.notes.deals.len())
     let from = all
     while from > 0 && m.notes.deals[from - 1].step.to_u64() + 1 == last { from -= 1 }
-    if from == all { return }
     let done: Vec<Key> = []
     for i in from..all {
         let mint = m.notes.deals[i].mint
         if holds(done, mint) { continue }
         done.push(mint)
         m.pass_on(mint, from)
+    }
+    for i in 0..m.notes.burnt.len() {
+        let (mint, units) = m.notes.burnt[i]
+        if !holds(done, mint) { m.burn_all(mint, units) }
     }
     for i in from..all { m.pay_for(i) }
 }
@@ -366,6 +437,16 @@ priv fn Market.pass_on(mut m: Market, mint: Key, from: u64) {
         takers[t] = (takers[t].0, due - moved)
         // What is left of the last one is no gift of its own.
         if due - moved < most / 10 { t += 1 }
+    }
+    // What nobody has got may be burnt: many bots do that with their last few, to close the account.
+    let gone: u64 = 0
+    for one in m.notes.burnt { if one.0 == mint { gone = one.1; break } }
+    let b = givers.len()
+    while b > 0 && gone > 0 {
+        b -= 1
+        let some = less(gone, givers[b].1 - givers[b].2)
+        m.burn(place, givers[b].0, some)
+        gone -= some
     }
     if m.notes.shifts.len() == 0 { return }
     for i in from..m.notes.deals.len() {

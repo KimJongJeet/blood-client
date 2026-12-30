@@ -111,6 +111,7 @@ pub fn Market.hold_in(mut m: Market, store: Store, keys: [Key], holdings: [Holdi
         if at != NO_PLACE { if m.coins[place].wallets[at].spot == 0 { m.coins[place].no_holder(at, spot) } }
     }
     m.hold(holdings)
+    if keys.len() > 0 { m.note_burnt(store) }
 }
 
 /// The same for a coin that comes out of a file. If the engine that has written it counted somebody else as a holder, or left somebody out, it did so in all
@@ -156,7 +157,7 @@ priv fn Coin.drop_pool_gifts(mut c: Coin) {
         let one = c.transfers[i]
         let (from, to) = (one.from.to_u64(), one.to.to_u64())
         if from >= c.wallets.len() || to >= c.wallets.len() || c.wallets[from].spot == 0 && c.wallets[to].spot == 0 { kept.push(one); continue }
-        c.wallets[to].received -= less(one.amount, c.wallets[to].received)
+        if from != to { c.wallets[to].received -= less(one.amount, c.wallets[to].received) }
         if c.wallets[from].gave != std.u64.MAX { c.wallets[from].gave -= less(one.amount, c.wallets[from].gave) }
     }
     c.transfers = move kept

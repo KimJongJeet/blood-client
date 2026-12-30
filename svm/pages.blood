@@ -984,7 +984,7 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
         let tr = c.transfers[i]
         let from_i = tr.from.to_u64()
         let to_i = tr.to.to_u64()
-        if from_i >= c.wallets.len() || to_i >= c.wallets.len() || c.wallets[from_i].spot > 0 || c.wallets[to_i].spot > 0 { continue }
+        if from_i >= c.wallets.len() || to_i >= c.wallets.len() || from_i == to_i || c.wallets[from_i].spot > 0 || c.wallets[to_i].spot > 0 { continue }
         if !t_first { out.push_byte(',') }
         t_first = false
         out.push_byte('[')

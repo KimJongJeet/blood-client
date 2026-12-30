@@ -388,9 +388,12 @@ priv fn Market.join_transfers(mut m: Market, place: u64, theirs: [CoinTransfer],
         let more = if late { one.amount } else if had is .Some(_) { one.amount - less(before, one.amount) } else { 0 }
         let missed = if late { before } else { before - less(one.amount, before) }
         out[a].went = add_sat_u64(out[a].went, more)
-        out[b].came = add_sat_u64(out[b].came, more)
         out[a].went_before = add_sat_u64(out[a].went_before, missed)
-        out[b].came_before = add_sat_u64(out[b].came_before, missed)
+        // What a wallet has burnt has come to nobody.
+        if a != b {
+            out[b].came = add_sat_u64(out[b].came, more)
+            out[b].came_before = add_sat_u64(out[b].came_before, missed)
+        }
         m.coins[place].transfers[i].amount = add_sat_u64(one.amount, missed)
         if had is .Some(k) {
             m.coins[place].transfers[i].times = if late { one.times + theirs[k].times } else { std.num.max(one.times, theirs[k].times) }
@@ -405,7 +408,7 @@ priv fn Market.join_transfers(mut m: Market, place: u64, theirs: [CoinTransfer],
         let (a, b) = (seats[one.from.to_u64()].to_u64(), seats[one.to.to_u64()].to_u64())
         if a >= out.len() || b >= out.len() || ours.contains(a << 32 | b) { continue }
         out[a].went_before = add_sat_u64(out[a].went_before, one.amount)
-        out[b].came_before = add_sat_u64(out[b].came_before, one.amount)
+        if a != b { out[b].came_before = add_sat_u64(out[b].came_before, one.amount) }
         if m.coins[place].transfers.len() >= m.coin_transfers_max { continue }
         let own = one
         own.from = a.to_u32()
