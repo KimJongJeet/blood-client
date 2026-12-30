@@ -5,11 +5,13 @@ import { newOnes } from "./forensics/report";
 import { readPicture } from "./forensics/server";
 import { isProgram } from "./forensics/strangers-server";
 import { isGone } from "./forensics/words";
-import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readFirst, readLine, readMarks, readOldPages, readOldSteps, readPosition, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Stranger, strangersOf, type Tied, type View, WHALE } from "./holders-read";
+import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readFirst, readLine, readOldPages, readOldSteps, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Stranger, strangersOf, type Tied, type View, WHALE } from "./holders-read";
 import { askHeld, readHeldBy, readNow, readOwners, readWhose } from "./holders-server";
 import { lastGood } from "./last-good";
-import { isAddress, list, record, whole } from "./market-read";
+import type { Market } from "./market";
+import { isAddress, list, record } from "./market-read";
 import { readMarket, readMarketPage, RESTART_SECONDS } from "./node";
+import { readCoins } from "./ours-read";
 import { isLockAccount } from "./safety-read";
 import { slotPace } from "./slot-pace";
 import { parseJsonSafe } from "./wallet-hybrid";
@@ -104,9 +106,14 @@ async function tradersOf(mint: string): Promise<string[]> {
 /** The first buyers, as long as the engine still has the trades that the coin began with. */
 const firstOnes = async (mint: string) => readFirst(await Promise.all(FIRST_TRADES.map((upto) => pageOf(`/market/trades/${mint}/${upto}`, 30))));
 
-/** What a row is made of: how many coins there are and how long a slot takes, who is drawn on the map, who came first by the tape and what
- *  they did then, and who carries which mark. */
-type Facts = { supply: number; pace: number | null; drawn: Drawn | null; tape: ReadonlyMap<string, Came>; first: Known["did"]; carriers: Partial<Record<Mark, ReadonlySet<string>>> };
+const marketOf = async (mint: string): Promise<Market | null> => readCoins(await pageOf(`/market/of/${mint}`, ABOUT_SECONDS))?.coins[0]?.market ?? null;
+/** Of an old coin the engine may read nothing but a small pool, beside those that it is traded in. It says so itself: next to no money
+ *  lies behind its price. Whatever somebody did there is not all that he did. */
+const isBeside = (market: Market | null) => market !== null && market.made === null && market.cap === null;
+
+/** What a row is made of: how many coins there are and how long a slot takes, whether the engine sees only a small part of the trades, who
+ *  is drawn on the map, who came first by the tape and what they did then, and who carries which mark. */
+type Facts = { supply: number; pace: number | null; beside: boolean; drawn: Drawn | null; tape: ReadonlyMap<string, Came>; first: Known["did"]; carriers: Partial<Record<Mark, ReadonlySet<string>>> };
 const slotsOf = (address: string, known: Known | null, drawn: Drawn | null) => drawn?.late.get(address) ?? known?.came.get(address) ?? null;
 /** What the blocks say counts more than the seconds of the tape. */
 function cameOf(address: string, known: Known | null, { pace, drawn, tape }: Facts): Came | null {
@@ -139,7 +146,7 @@ function told(row: Row, known: Known | null, at: number | null, facts: Facts): R
   if (isStranger(row)) return row.coins ? [{ ...row, from: known?.from.get(row.address) ?? null }] : [];
   const [did, came] = [known?.did.get(row.address) ?? facts.first.get(row.address), cameOf(row.address, known, facts)];
   if (!row.coins && !did && !facts.tape.has(row.address)) return [];
-  return [{ ...row, came, did: did ? matched(did, row.coins, facts.supply, at) : null, from: known?.from.get(row.address) ?? null }];
+  return [{ ...row, came, did: did ? matched(facts.beside ? { ...did, holds: null } : did, row.coins, facts.supply, at) : null, from: known?.from.get(row.address) ?? null }];
 }
 /** The list is a minute or two old. A wallet that is looked at alone is read as it is right now, if it has no second account. */
 const nowOf = (mint: string, wallet: string) => readNow(mint, wallet).catch(() => null);
@@ -147,25 +154,25 @@ const isAlone = (one: Owner) => one.kind === "wallet" && !one.accounts;
 
 /** One wallet that somebody looks at, whether it is on the list or not. Null if nobody knows the coin, and it throws if nobody answers. */
 export async function readOne(mint: string, wallet: string): Promise<One | null> {
-  const [held, known, now, whose] = await Promise.all([readHeldBy(mint, true), knownAlone(mint, wallet), nowOf(mint, wallet), readWhose(wallet)]);
+  const [held, market, known, now, whose] = await Promise.all([readHeldBy(mint, true), marketOf(mint), knownAlone(mint, wallet), nowOf(mint, wallet), readWhose(wallet)]);
   if (!held) return null;
   const { supply } = held;
   const listed = held.owners.find(({ address }) => address === wallet);
   const one = listed ? { ...listed, lamports: whose?.lamports ?? listed.lamports } : now && whose?.kind === "wallet" ? whose : (await readOwners(mint, [wallet]))[0];
   const carriers = Object.fromEntries(([["dev", known?.maker === wallet], ["sniper", known?.early.has(wallet)]] as const).flatMap(([mark, is]) => (is ? [[mark, new Set([wallet])]] : [])));
   const as = one && now && isAlone(one) ? { ...one, coins: now.coins, slot: now.slot } : one;
-  const facts: Facts = { supply, pace: held.pace, drawn: null, tape: new Map(), first: new Map(), carriers };
+  const facts: Facts = { supply, pace: held.pace, beside: isBeside(market), drawn: null, tape: new Map(), first: new Map(), carriers };
   const row = as && told(rowOf(as, null, facts), known, countedAt(held, as.slot), facts)[0];
-  return { slot: as?.slot ?? held.slot, supply, whole: known?.whole ?? false, since: known?.since ?? null, row: row ? short(row) : null };
+  return { slot: as?.slot ?? held.slot, supply, whole: known?.whole ?? false, since: (!facts.beside && known?.since) || null, row: row ? short(row) : null };
 }
 
 /** A page of a coin's list, in the order that somebody wants to see it. Null if nobody knows the coin, and it throws if nobody answers. */
 export async function readPage(mint: string, { who, sort, up, only, find }: View, from: number): Promise<Page | null> {
-  const [held, about, drawn, marks, past, best, tape] = await Promise.all([
+  const [held, market, drawn, snipers, past, best, tape] = await Promise.all([
     readHeldBy(mint),
-    pageOf(`/market/of/${mint}`, ABOUT_SECONDS),
+    marketOf(mint),
     drawnOf(mint),
-    readMarket(`/market/marks/${mint}`, MARKS_SECONDS).then((text) => readMarks(parseJsonSafe(text))),
+    readMarket(`/market/marks/${mint}`, MARKS_SECONDS).then((text) => readSnipers(parseJsonSafe(text))),
     readMarket(`/market/line/${mint}`, MARKS_SECONDS).then((text) => (text ? readLine(parseJsonSafe(text)) : NO_PAST)),
     who === "traders" ? tradersOf(mint) : [],
     who === "early" ? firstOnes(mint) : readFirst([]),
@@ -176,19 +183,21 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
   const largest = held.owners.filter(isHolder);
   const moved = held.owners.filter((one) => (one.kind === "wallet" || one.kind === "vault") && !isHolder(one)).length;
   const firstKnown = await knownOf(mint, largest.slice(0, sort === "share" || who !== "holders" ? ROWS : AMONG).map(({ address }) => address));
-  const [maker, sniper] = [firstKnown?.maker ?? null, marks.sniper ?? (firstKnown?.early.size ? [...firstKnown.early] : null)];
+  const [maker, sniper] = [firstKnown?.maker ?? null, snipers ?? (firstKnown?.early.size ? [...firstKnown.early] : null)];
   const bundled = new Set([...(drawn?.tied ?? [])].flatMap(([wallet, { kind }]) => (kind === "bundle" ? [wallet] : [])));
+  // Where nobody watched the launch, some may belong together and nobody knows it.
+  const linked = new Set(drawn?.tied.keys());
   const carriers: Facts["carriers"] = {
     ...(maker ? { dev: new Set([maker]) } : {}),
     ...(sniper ? { sniper: new Set(sniper) } : {}),
-    ...(drawn && (drawn.watched || bundled.size) ? { bundled } : {}),
-    ...(drawn ? { linked: new Set(drawn.tied.keys()) } : {}),
+    ...(drawn?.watched || bundled.size ? { bundled } : {}),
+    ...(drawn?.watched || linked.size ? { linked } : {}),
     ...(drawn?.fresh ? { fresh: new Set(drawn.fresh) } : {}),
   };
   // A list that is not about the holders names those whom it is about, and so does whoever looks for one address. They may have
   // sold everything.
   const alone = isAddress(find.trim()) ? find.trim() : null;
-  const facts: Facts = { supply, pace: held.pace, drawn, tape: inFirstBlock(tape.came, (address) => slotsOf(address, firstKnown, drawn) === 0), first: tape.did, carriers };
+  const facts: Facts = { supply, pace: held.pace, beside: isBeside(market), drawn, tape: inFirstBlock(tape.came, (address) => slotsOf(address, firstKnown, drawn) === 0), first: tape.did, carriers };
   const came = who === "early" ? [...tape.came.keys(), ...(drawn?.late.keys() ?? []), ...(firstKnown?.came.keys() ?? [])].filter((address) => (cameOf(address, firstKnown, facts)?.ms ?? Infinity) <= EARLY_MS) : [];
   const named = new Set((who === "early" ? [...(sniper ?? []), ...came] : best).filter((address) => !isProgram(address)));
 
@@ -236,19 +245,21 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
     const drawnToo = !theirs && (mark === "bundled" || mark === "linked" || mark === "fresh");
     return drawnToo ? { ...all, share: [...(carriers[mark] ?? [])].reduce((sum, address) => sum + (drawn?.held.get(address) ?? 0), 0) } : all;
   };
+  // Of a launch that nobody watched some snipers may be known. That none of those is here does not say that there is none.
+  const marks = MARKS.filter((mark) => mark === "whale" || carriers[mark]).map((mark) => [mark, markOf(mark)] as const);
   const besides = [...apart, ...served].sort(byShare);
   const head: Head = {
     slot: held.slot,
     exact: held.exact,
     supply,
     count,
-    books: whole(list(list(record(about).rows)[0])[8]),
+    books: market?.holders ?? null,
     past,
     spread: spreadOf(first.filter(({ address }) => !strange.has(address)), besides, supply, count === null ? null : count - strange.size),
     apart: besides.slice(0, 30),
-    marks: Object.fromEntries(MARKS.filter((mark) => mark === "whale" || carriers[mark]).map((mark) => [mark, markOf(mark)])),
+    marks: Object.fromEntries(marks.filter(([mark, { wallets }]) => wallets || mark !== "sniper" || drawn?.watched)),
     whole: firstKnown?.whole ?? false,
-    since: firstKnown?.since ?? null,
+    since: (!facts.beside && firstKnown?.since) || null,
     among: theirs ? theirs.length : first.length,
   };
 

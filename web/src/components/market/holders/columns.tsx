@@ -19,6 +19,8 @@ const Two = ({ top, below, says, tone = "text-white/90" }: { top: React.ReactNod
     {below != null && <span className="block truncate text-white/50">{below}</span>}
   </span>
 );
+/** The coins that somebody bought or sold, if nobody knows for how many dollars. */
+export const unpriced = (usd: number | null, coins: number | null) => (usd === null && coins ? amount(coins) : null);
 /** There may be more of it than anybody has seen. */
 const least = (of: string, part: boolean) => (part && !of.startsWith("<") ? `${of}+` : of);
 /** What the plus means. */
@@ -110,11 +112,11 @@ const MORE: Column[] = [
     id: "bought", name: "Bought", sort: "bought", least: 72, grow: 1,
     cell: ({ did }, { since }) => {
       if (!did || did.buys === null) return <Nobody />;
-      if (did.buys) return <Two top={least(dollars(did.paid), did.part)} below={times(did.buys, "buy", did.part)} says={leastSays(did.part, since)} />;
+      if (did.buys) return <Two top={least(unpriced(did.paid, did.bought) ?? dollars(did.paid), did.part)} below={times(did.buys, "buy", did.part)} says={leastSays(did.part, since)} />;
       return did.received ? <Two top={amount(did.received)} below="received" /> : <Nobody />;
     },
   },
-  { id: "sold", name: "Sold", sort: "sold", least: 72, grow: 1, cell: ({ did }, { since }) => (did?.sells ? <Two top={least(dollars(did.got), did.part)} below={times(did.sells, "sell", did.part)} says={leastSays(did.part, since)} /> : <Nobody />) },
+  { id: "sold", name: "Sold", sort: "sold", least: 72, grow: 1, cell: ({ did }, { since }) => (did?.sells ? <Two top={least(unpriced(did.got, did.sold) ?? dollars(did.got), did.part)} below={times(did.sells, "sell", did.part)} says={leastSays(did.part, since)} /> : <Nobody />) },
   {
     id: "entry", name: "Entry", says: "The market cap at which it bought on average", sort: "entry", least: 68, grow: 1,
     cell: ({ did }, { supply }) => {

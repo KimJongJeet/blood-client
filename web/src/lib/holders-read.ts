@@ -37,6 +37,8 @@ export type Did = {
   realized: number | null;
   /** What it has made in all by the engine's own reckoning, where nobody says how many coins it bought. */
   gain?: { usd: number; percent: number } | null;
+  /** The coins that it has by the books, if it has traded since it was counted. */
+  left?: number;
   first: number | null;
   last: number | null;
   /** Its first trade, and the slot that it was in. */
@@ -222,6 +224,8 @@ export function caughtUp(held: Held | null, answer: unknown, born: number, pace:
   return { slot, at, pace, exact: false, supply, count: null, owners: [...owners, ...held?.owners.filter(({ address, coins }) => !seen.has(address) && coins <= last) ?? []] };
 }
 
+/** Of a coin that trades against another one the engine may not know the dollars. Then it has a zero there, although coins were traded. */
+const priced = (usd: number | null, traded: number | null): number | null => (usd === 0 && traded ? null : usd);
 const signature = (v: unknown): string | null => (typeof v === "string" && SIGNATURE.test(v) ? v : null);
 
 /** What the engine's books say of a wallet, and how many coins it has by them. */
@@ -272,25 +276,26 @@ export function readWallets(answer: unknown): Known | null {
     if (!isAddress(one.wallet)) continue;
     if (one.early === 1) known.early.add(one.wallet);
     arrive(known, page, one.wallet, whole(one.firstSlot));
-    const [holds, bought, sold, received] = [one.held, one.bought, one.sold, one.received].map((v) => number(v, 0, MANY));
-    // More went out than anybody saw coming in, so the rest came unseen.
-    const unseen = one.part === 1 || holds === null || bought === null ? 0 : holds + (sold ?? 0) + (number(one.gave, 0, MANY) ?? 0) - bought;
+    const [has, bought, sold, received, gave] = [one.held, one.bought, one.sold, one.received, one.gave].map((v) => number(v, 0, MANY));
+    const [part, gone] = [one.part === 1, (sold ?? 0) + (gave ?? 0)];
     known.did.set(one.wallet, {
-      holds,
+      // Where a trade may have escaped, this is what it would have if none had. The chain says whether that is so.
+      holds: !part ? has : bought === null ? null : bought + (received ?? 0) - gone,
       buys: whole(one.buys),
       sells: whole(one.sells),
       bought,
       sold,
       paid: number(one.paidUsd),
       got: number(one.gotUsd),
-      part: one.part === 1,
+      part,
       entry: number(one.entryCap) || null,
       realized: number(one.realizedUsd, -1e15),
       first: time(one.first),
       last: time(one.last),
       tx: signature(one.firstSignature),
       slot: whole(one.firstSlot) || null,
-      received: received === null ? null : Math.max(received, unseen),
+      // More went out than anybody saw coming in, so the rest came unseen.
+      received: received === null || part || has === null || bought === null ? received : Math.max(received, has + gone - bought),
     });
   }
   for (const row of page.funders) note(known, readStep(row));
@@ -318,7 +323,7 @@ export function readOldPages(pages: { holders?: unknown; traders?: unknown; fore
     const holds = number(coins, 0, MANY);
     const received = known.whole && holds !== null ? Math.max(holds + (sold ?? 0) - (bought ?? 0), 0) : null;
     const slot = slots.get(address) ?? null;
-    known.did.set(address, { holds, buys, sells, bought, sold, paid, got, part: !known.whole, entry: null, realized: null, first: known.when(slot), last: null, tx: null, slot, received });
+    known.did.set(address, { holds, buys, sells, bought, sold, paid: priced(paid, buys), got: priced(got, sells), part: !known.whole, entry: null, realized: null, first: known.when(slot), last: null, tx: null, slot, received });
   }
   for (const row of list(forensics.funders)) {
     const [wallet, funder, sol, at] = list(row);
@@ -371,7 +376,7 @@ function booked(trades: readonly Traded[]): Booked {
   const [buys, sells] = [trades.filter(({ buy }) => buy), trades.filter(({ buy }) => !buy)];
   const sum = (some: readonly Traded[], of: "usd" | "coins") => some.reduce((all, one) => all + one[of], 0);
   const [bought, sold, oldest] = [sum(buys, "coins"), sum(sells, "coins"), trades[trades.length - 1]];
-  return { holds: bought - sold, buys: buys.length, sells: sells.length, bought, sold, paid: sum(buys, "usd"), got: sum(sells, "usd"), part: false, entry: null, realized: null, first: oldest.at, last: trades[0].at, tx: oldest.tx, slot: null, received: 0 };
+  return { holds: bought - sold, buys: buys.length, sells: sells.length, bought, sold, paid: priced(sum(buys, "usd"), buys.length), got: priced(sum(sells, "usd"), sells.length), part: false, entry: null, realized: null, first: oldest.at, last: trades[0].at, tx: oldest.tx, slot: null, received: 0 };
 }
 
 /** What the page about an address says of its trades of one coin: how many there were, and the dollars. It does not say how many coins it
@@ -385,7 +390,7 @@ export function readPosition(answer: unknown, mint: string, { whole: known, when
   const [back, cost] = [(got ?? 0) + (worth ?? 0), (got ?? 0) + (worth ?? 0) - (made ?? 0)];
   // Coins that it did not buy cost nobody knows what. The engine takes them out, and then it has made less than came back.
   const all = made !== null && buys && (worth || !holds) && cost > 0 && made >= back - (paid ?? 0) - 1e-5 * Math.max(back, paid ?? 0);
-  return { holds, buys, sells, bought: null, sold: null, paid, got, part: !known, entry: null, realized: null, gain: all ? { usd: made, percent: (made / cost) * 100 } : null, first: when(slot), last: null, tx: null, slot, received: known ? received : null };
+  return { holds, buys, sells, bought: null, sold: null, paid: priced(paid, buys), got: priced(got, sells), part: !known, entry: null, realized: null, gain: all ? { usd: made, percent: (made / cost) * 100 } : null, first: when(slot), last: null, tx: null, slot, received: known ? received : null };
 }
 
 /** What one wallet did, out of three pages that tell a part of it each: `row` is its own among the hundred, `sum` is what the page about its
@@ -409,11 +414,11 @@ export const readTransfers = (answer: unknown, pace: number | null): Passed[] =>
     return [{ from, to, coins: number(coins, 0, MANY) ?? 0, at: time(at) ?? (whole(slot) ? timeOf(whole(slot)!, answer, pace) : null), tx: signature(tx) }];
   });
 
-/** `/market/marks/<mint>`: who was there first, and whose wallet was new. Null where nobody has looked. */
-export function readMarks(answer: unknown): Record<"sniper" | "fresh", string[] | null> {
-  const page = record(answer);
-  const named = (v: unknown) => (whole(record(v).count) === null ? null : list(record(v).wallets).filter(isAddress));
-  return { sniper: named(page.early), fresh: named(page.fresh) };
+/** `/market/marks/<mint>`: who was there first. Null if nobody knows, for a list without a number may lack somebody. */
+export function readSnipers(answer: unknown): string[] | null {
+  const { count, wallets } = record(record(answer).early);
+  const named = list(wallets).filter(isAddress);
+  return whole(count) === null && !named.length ? null : named;
 }
 
 /** `/market/line/<mint>`: how many more there are than an hour and a day ago, by the engine alone. It counts them in every minute in which
@@ -471,23 +476,24 @@ const same = (a: number, b: number, of = 0) => Math.abs(a - b) <= 1e-6 * Math.ma
 const ABOUT = 10_000;
 
 /** What somebody did, next to the coins that he had `at` a time. If the books have another amount than the chain, they lack something, and
- *  their sums are the least it can be. Coins that came without a trade cost what nobody here knows, and as soon as he sells
- *  nobody can tell which ones went. */
+ *  their sums are the least it can be. Whoever has traded since then has another one by now, and that says nothing against them. Coins that
+ *  came without a trade cost what nobody here knows, and as soon as he sells nobody can tell which ones went. */
 export function matched({ holds, ...did }: Booked, coins: number, supply: number, at: number | null = null): Did {
   const { paid, got, bought, sold } = did;
   const received = did.received ?? 0;
   const lacking: Did = { ...did, part: true, entry: null, realized: null, gain: null };
-  const agreed = holds !== null && same(holds, coins, Math.max(bought ?? 0, received));
-  // Whoever has traded since he was counted has something else by now, and that says nothing against the books.
-  const since = !agreed && at !== null && did.last !== null && did.last > at - ABOUT;
-  if (!agreed && !since) return lacking;
-  if (since) did.gain = null;
+  if (holds === null) return lacking;
+  if (!same(holds, coins, Math.max(bought ?? 0, received))) {
+    if (did.part || at === null || did.last === null || did.last <= at - ABOUT) return lacking;
+    did.left = holds;
+  }
   if (bought === null) return did;
-  // Of an older coin he may have had some before the books begin. If all that he has and has sold was bought since, he had none.
-  if (did.part && (since || coins + (sold ?? 0) > bought * (1 + 1e-5))) return lacking;
+  // Of an older coin he may have had some before the books begin, and nobody says what came without a trade. If all that he has and has
+  // sold was bought since, he had none.
+  if (did.part && did.received === null && coins + (sold ?? 0) > bought * (1 + 1e-5)) return lacking;
   if (!paid || !bought) return { ...did, entry: null, realized: null };
   const cost = paid / bought;
-  return { ...did, entry: did.entry ?? cost * supply, realized: since || (received > bought / 100 && sold) ? null : (did.realized ?? (got ?? 0) - (sold ?? 0) * cost) };
+  return { ...did, entry: did.entry ?? cost * supply, realized: received > bought / 100 && sold ? null : (did.realized ?? (got ?? 0) - (sold ?? 0) * cost) };
 }
 
 /** Whether somebody who has nothing left has sold it. He may have sent it to somebody else. */
@@ -502,7 +508,7 @@ export function profitOf({ did, coins }: Pick<Row, "coins" | "did">, price: numb
   if (!did) return null;
   if (did.entry === null || did.realized === null) return did.gain ? { realized: null, open: null, all: did.gain.usd, percent: did.gain.percent } : null;
   const [cost, sold] = [did.entry / supply, did.sold ?? 0];
-  const own = Math.min(coins, Math.max((did.bought ?? 0) - sold, 0));
+  const own = Math.min(did.left ?? coins, Math.max((did.bought ?? 0) - sold, 0));
   const open = !own ? 0 : price === null ? null : own * (price - cost);
   const all = open === null ? null : did.realized + open;
   return { realized: did.realized, open, all, percent: all === null || !(sold + own) ? null : (all / ((sold + own) * cost)) * 100 };

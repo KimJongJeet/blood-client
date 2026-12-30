@@ -24,7 +24,7 @@ import { WalletRoleGlyph, WalletRoleIcons } from "../../icons/WalletRoleIcons";
 import { Tag } from "../forensics/Says";
 import { useCopy, useNow } from "../parts";
 import type { Shown } from "../WalletHoverCard";
-import { leastSays, madeSays, times } from "./columns";
+import { leastSays, madeSays, times, unpriced } from "./columns";
 
 type Props = {
   shown: Shown;
@@ -244,6 +244,7 @@ function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars
   const lacks = did?.part ? leastSays(true, since) : all?.today && !inDollars ? "In SOL at today's price" : undefined;
   const dark = since === null ? undefined : `Our books begin on ${dayOf(since)}`;
   const { profit = null } = all ?? {};
+  const [bought, sold] = did ? [unpriced(did.paid, did.bought), unpriced(did.got, did.sold)] : [];
   const out = did?.sold && did.got && supply ? (did.got / did.sold) * supply : null;
   const its: Cell[] = [
     { name: "Holds", value: all && part(all.share) },
@@ -253,8 +254,8 @@ function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars
   const cells: Cell[] = servesOthers ? its : [
     did?.received && !did.buys
       ? { name: "Received", value: amount(did.received), below: "without buying" }
-      : { name: "Bought", value: did?.buys || (did && !did.part) ? <Money of={all?.bought ?? null} inDollars={inDollars} more={more} /> : null, below: did?.buys ? times(did.buys, "buy", did.part) : undefined, says: lacks ?? dark },
-    { name: "Sold", value: did?.sells || (did && !did.part) ? <Money of={all?.sold ?? null} inDollars={inDollars} more={more} /> : null, below: did?.sells ? times(did.sells, "sell", did.part) : undefined, says: lacks ?? dark },
+      : { name: "Bought", value: did?.buys || (did && !did.part) ? (bought && bought + more) || <Money of={all?.bought ?? null} inDollars={inDollars} more={more} /> : null, below: did?.buys ? times(did.buys, "buy", did.part) : undefined, says: lacks ?? dark },
+    { name: "Sold", value: did?.sells || (did && !did.part) ? (sold && sold + more) || <Money of={all?.sold ?? null} inDollars={inDollars} more={more} /> : null, below: did?.sells ? times(did.sells, "sell", did.part) : undefined, says: lacks ?? dark },
     { name: "Profit", value: profit && <Money of={profit} inDollars={inDollars} signed />, below: profit?.percent == null ? undefined : percent(profit.percent), tone: !profit || !profit.usd ? undefined : profit.usd > 0 ? "text-up" : "text-down", says: profit ? madeSays(did, since) : dark },
     { name: "Holds", value: all && row && (row.coins ? part(all.share) : soldAll(row) ? "Sold all" : "None left"), below: row?.coins ? <Money of={all?.worth ?? null} inDollars={inDollars} /> : undefined, bar: all?.left ?? null, says: all?.left == null ? undefined : `${Math.round(all.left * 100)}% of all that it had is left` },
     { name: "Entry", value: did?.entry ? dollars(did.entry) : null, below: out && did?.entry ? `out ${dollars(out)}` : "mcap", says: did?.entry ? "The market cap at which it bought on average" : dark },
@@ -293,10 +294,10 @@ function Last({ trades, waits, sol, supply, now, inDollars }: { trades: Trade[];
             <span className={`inline-flex min-w-0 items-center gap-1.5 truncate font-semibold ${one.buy ? "text-up" : "text-down"}`}>
               <span className="sr-only">{one.buy ? "Bought for" : "Sold for"}</span>
               {Boolean(one.origin || one.masked) && <TerminalOriginMark origin={one.origin} masked={one.masked} maskKind={one.maskKind} size={14} showSpoofGlyph={Boolean(one.masked)} disableTooltip />}
-              <Money of={{ usd: one.usd, sol: one.sol ?? (sol ? one.usd / sol : null) }} inDollars={inDollars} />
+              <Money of={one.usd ? { usd: one.usd, sol: one.sol ?? (sol ? one.usd / sol : null) } : null} inDollars={inDollars} />
             </span>
             <span className="truncate text-right text-white/60">{amount(one.amount)}</span>
-            <span className="truncate text-right">{supply ? dollars(one.price * supply) : "-"}</span>
+            <span className="truncate text-right">{supply && one.price ? dollars(one.price * supply) : "-"}</span>
             <span className="text-right text-white/60">{age((now - one.at) / 1000)}</span>
           </li>
         ))}

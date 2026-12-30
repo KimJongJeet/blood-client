@@ -212,8 +212,8 @@ function Last({ trades, older, first, facts: { supply, now }, hot, onHot, onAll 
                 className={`grid h-[23px] grid-cols-[30px_minmax(0,1fr)_minmax(0,1.15fr)_30px_12px] items-center gap-x-2 rounded-[4px] px-1.5 tabular-nums transition-colors hover:bg-white/[0.07] ${hot === one.id ? "bg-white/[0.07]" : ""}`}
               >
                 <span className={`font-medium ${one.buy ? "text-up" : "text-down"}`}>{one.buy ? "Buy" : "Sell"}</span>
-                <span className="truncate text-right font-semibold">{dollars(one.usd)}</span>
-                <span className="truncate text-right text-white/60">at {dollars(one.price * supply)}</span>
+                <span className="truncate text-right font-semibold">{one.usd ? dollars(one.usd) : amount(one.amount)}</span>
+                <span className="truncate text-right text-white/60">{one.price ? `at ${dollars(one.price * supply)}` : ""}</span>
                 <span className="text-right text-white/50">{age((now - one.at) / 1000)}</span>
                 <ArrowUpRight size={12} weight="bold" aria-hidden className="text-white/40" />
               </a>
