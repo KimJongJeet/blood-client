@@ -29,8 +29,10 @@ priv enum Code {
 }
 
 /// An account, and the slots in which a transaction last named it and last changed it. `stale`: a transaction that was not run here may have
-/// changed it. `guessed`: its balance or data came from speculative execution and has not been confirmed from the chain.
-priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool }
+/// changed it. `guessed`: its balance or data came from speculative execution and has not been confirmed from the chain. `touched`: the slot of the
+/// last transaction that may have written to it, whatever became of that one. `vague`: only its lamports may differ a little from what we think, all
+/// else about it is right. The transactions that it takes part in end in the same way nevertheless.
+priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool, touched: u64 = 0, vague: bool = false }
 
 /// A program that is ready to run. The younger loader keeps its bytes in a second account, `home`; `size` is what loading that
 /// one counts for.
@@ -59,7 +61,19 @@ pub struct Store {
     lthash: LtHash = LtHash { limbs: [0u16; 1024] }
     /// Whether `Store` mutations incrementally update `lthash` via `mix_out(old)` / `mix_in(new)`.
     track_lthash: bool = true
+    /// Whether every transaction runs here (`fill.blood`): then `sick` collects the accounts that we knew as they are and do not any more.
+    whole: bool = false
+    sick: Vec<Key> = []
+    /// Whether the store has come to the newest block with every transaction since it was filled. What is neither stale nor guessed is right then.
+    current: bool = false
+    /// Accounts that nobody has used since this slot may have been forgotten.
+    swept: u64 = 0
+    /// Everything was there for this slot when the first block ran.
+    settled: u64 = 0
 }
+
+/// How many accounts of which we have lost track are remembered.
+priv const SICK_MOST: u64 = 200_000
 
 /// The programs that need no machine, with the names that Solana gives them.
 priv const NATIVES: [(Key, str); 9] = [
@@ -105,6 +119,12 @@ pub fn Store.knows(s: Store, key: Key) -> bool { s.places.contains(key) }
 /// Whether we know an account as it is now.
 pub fn Store.sure(s: Store, key: Key) -> bool {
     let place = s.place(key)
+    place != NO_PLACE && !s.kept[place].stale && !s.kept[place].guessed && !s.kept[place].vague
+}
+
+/// Whether we know enough of an account to say how a transaction ends that names it.
+pub fn Store.firm(s: Store, key: Key) -> bool {
+    let place = s.place(key)
     place != NO_PLACE && !s.kept[place].stale && !s.kept[place].guessed
 }
 
@@ -123,13 +143,78 @@ pub fn Store.is_guessed(s: Store, key: Key) -> bool {
 /// Marks the account as holding speculative/guessed state until refreshed from authoritative chain data.
 pub fn Store.mark_guessed(mut s: Store, key: Key) {
     let place = s.place(key)
-    if place != NO_PLACE { s.kept[place].guessed = true }
+    if place == NO_PLACE { return }
+    s.sicken(place)
+    s.kept[place].guessed = true
 }
 
 /// Somebody may have changed the account, and we have not seen to what.
 pub fn Store.spoil(mut s: Store, key: Key) {
     let place = s.place(key)
-    if place != NO_PLACE { s.kept[place].stale = true }
+    if place == NO_PLACE { return }
+    s.sicken(place)
+    s.kept[place].stale = true
+}
+
+/// Remembers the account at `place` if it was known as it is up to now.
+priv fn Store.sicken(mut s: Store, place: u64) {
+    if s.whole && !s.kept[place].stale && !s.kept[place].guessed && !s.kept[place].vague && s.sick.len() < SICK_MOST { s.sick.push(s.kept[place].key) }
+}
+
+/// A validator has paid the fee of a vote. It is the one that gets the fees of a block when it is its turn to make one, and we do not follow those.
+pub fn Store.pay(mut s: Store, key: Key, fee: u64) {
+    let place = s.place(key)
+    if place == NO_PLACE { return }
+    s.kept[place].account.lamports -= less(fee, s.kept[place].account.lamports)
+    s.kept[place].changed = s.slot
+    s.kept[place].touched = s.slot
+    s.blur(place)
+}
+
+/// Whether it is all but the lamports that we know of the account.
+pub fn Store.vague(s: Store, key: Key) -> bool {
+    let place = s.place(key)
+    place != NO_PLACE && s.kept[place].vague
+}
+
+/// The account may have a few lamports more or less than we think.
+priv fn Store.blur(mut s: Store, place: u64) {
+    s.sicken(place)
+    s.kept[place].vague = true
+}
+
+/// A transaction may have written to the account, and nobody knows how it ended. `keys` is what it names, `signer` whether it has the account's word,
+/// and `passed` whether it went through here. Data changes only through the program that the account belongs to.
+pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passed: bool) {
+    let place = s.place(key)
+    if place == NO_PLACE { return }
+    let (owner, lamports, size) = (s.kept[place].account.owner, s.kept[place].account.lamports, s.kept[place].account.data.len())
+    // A program, or the settings of one: whoever trades names them, and next to nobody can change them.
+    if s.kept[place].used == FOREVER && size > 0 && owner != TOKEN && owner != TOKEN_2022 && s.kept[place].changed <= s.settled { return }
+    let open = if owner == SYSTEM && size == 0 { signer || lamports == 0 } else { holds(keys, owner) }
+    if !open { s.blur(place); return }
+    s.sicken(place)
+    if passed { s.kept[place].guessed = true } else { s.kept[place].stale = true }
+}
+
+/// The account is one that only votes write to, and nobody runs those here.
+pub fn Store.fade(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place == NO_PLACE { return }
+    s.kept[place].stale = true
+    s.kept[place].touched = s.slot
+}
+
+/// A transaction that may write to the account has come by in this slot.
+pub fn Store.touch(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place != NO_PLACE { s.kept[place].touched = s.slot }
+}
+
+/// The slot of the last transaction that may have written to the account, 0 if there was none.
+pub fn Store.touched(s: Store, key: Key) -> u64 {
+    let place = s.place(key)
+    if place == NO_PLACE { 0 } else { s.kept[place].touched }
 }
 
 /// Blocks are missing: whatever somebody may write to can be another one by now. What is pinned stays, the programs and settings.
@@ -141,6 +226,7 @@ fn Store.fresh(mut s: Store, key: Key) {
     if place != NO_PLACE {
         s.kept[place].stale = false
         s.kept[place].guessed = false
+        s.kept[place].vague = false
     }
 }
 
@@ -276,6 +362,7 @@ pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
         s.mix_lthash_delta(old_h, new_h)
         s.kept[place].stale = false
         s.kept[place].guessed = false
+        s.kept[place].vague = false
         s.kept[place].changed = slot
         if s.kept[place].used != FOREVER { s.kept[place].used = std.num.max(s.kept[place].used, slot) }
         s.unread(place)
@@ -314,6 +401,7 @@ pub fn Store.remove(mut s: Store, key: Key) {
     s.kept[place].account = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
     s.kept[place].stale = false
     s.kept[place].guessed = false
+    s.kept[place].vague = false
     s.unread(place)
     s.kept[place].used = FOREVER
     s.free.push(place)
@@ -326,6 +414,7 @@ pub fn Store.sweep(mut s: Store) {
     let oldest = s.slot
     for one in s.kept { oldest = less(oldest, one.used) }
     let line = oldest + (s.slot - oldest) / 2
+    s.swept = std.num.max(s.swept, line)
     for i in 0..s.kept.len() { if s.kept[i].used <= line { s.remove(s.kept[i].key) } }
 }
 

@@ -148,7 +148,7 @@ pub fn Doubts.apply_scale(mut d: Doubts, scale: Scale) {
 
 /// How pump.fun marks a curve and PumpSwap a pool.
 priv const CURVE_MARK: u64 = 0x60ac_d860_37f8_b717
-priv const POOL_MARK: u64 = 0xbc16_6b11_046d_9af1
+priv const POOL_MARK: u64 = 0xbc6d_b111_046d_9af1
 /// Upgradeable programs that must have their code loaded before the first transaction runs.
 priv const PUMP_FEES: Key = key("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")
 priv const MEMO_V2: Key = key("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
@@ -288,6 +288,7 @@ priv fn Live.find_unsure(l: Live, mint: Key) -> u64 {
 
 /// A transaction needed an account that we do not know, or not as it is now.
 pub fn Live.lack(mut l: Live, one: Key) {
+    if l.fill.on() { l.later(one); return }
     let slot = l.market.slot
     if l.doubts.known.get_cloned(one) is .Some(place) {
         if place < l.doubts.lacks.len() { l.doubts.lacks[place].times += 1; l.doubts.lacks[place].slot = slot }
@@ -310,6 +311,7 @@ pub fn Live.lack(mut l: Live, one: Key) {
 /// High-priority hydration request triggered by an RPC miss; picked ahead of regular lacks on the next ask.
 pub fn Live.rpc_lack(mut l: Live, one: Key) {
     if one == INSTRUCTIONS || one.native() || one.reserved() || l.bank.store.sure(one) { return }
+    if l.fill.on() { l.somebody_asks(one); return }
     if l.doubts.known.get_cloned(one) is .Some(place) {
         if place == NO_PLACE { return }
     }
@@ -460,6 +462,7 @@ priv fn Live.put_back(mut l: Live, keys: [Key]) {
 
 /// Somebody wants to see a coin. If we do not know it, it is looked for.
 pub fn Live.wish_for(mut l: Live, mint: Key) {
+    if l.fill.on() { l.look_at(mint) }
     if mint == WRAPPED || mint == USDC || l.market.index.contains(mint) || l.doubts.wishes.len() >= l.doubts.wishes_most { return }
     if l.doubts.none.get_cloned(mint) is .Some(when) { if when + WISH_AGAIN > l.market.slot { return } }
     for one in l.doubts.wishes { if one.mint == mint { return } }
@@ -596,6 +599,7 @@ priv fn Live.sent(mut l: Live, move keys: Vec<Key>, move coins: Vec<Key>, least:
 
 /// The clerk is back. If he has nothing, the question is asked again.
 pub fn Live.answered(mut l: Live, move answer: Answer) {
+    answer = l.sift(move answer)
     if !l.doubts.ready {
         l.doubts.early -= less(1, l.doubts.early)
         if answer.slot == 0 || answer.accounts.len() != answer.keys.len() { l.put_back(answer.keys) } else { l.doubts.letters.push(Letter { answer: move answer, number: NO_PLACE, coins: [] }) }
@@ -611,6 +615,23 @@ pub fn Live.answered(mut l: Live, move answer: Answer) {
         return
     }
     l.doubts.letters.push(Letter { answer: move answer, number, coins: move coins })
+}
+
+/// Leaves out of an answer what the server does not know for sure: that may be asked for once more. The rest was so at the end of one slot. Before the
+/// first transaction is run, an account out of a snapshot that is not complete is better than none.
+priv fn Live.sift(mut l: Live, move answer: Answer) -> Answer {
+    if answer.slot == 0 || answer.accounts.len() != answer.keys.len() { return move answer }
+    let slot = answer.since()
+    let Answer { slot: _, keys, accounts, grades, from: _, block: _, frame: _, number: _ } = move answer
+    let out = Answer { slot, keys: [], accounts: [] }
+    for i in 0..keys.len() {
+        let grade = if grades.len() == 0 { GRADE_EXACT } else { grades[i] }
+        if grade == GRADE_UNKNOWN || grade == GRADE_PARTIAL && l.doubts.ready { l.unmark(keys[i]); continue }
+        out.keys.push(keys[i])
+        out.accounts.push(std.mem.take(mut accounts[i]))
+        out.grades.push(grade)
+    }
+    move out
 }
 
 /// The account may be asked for once more.
@@ -788,6 +809,7 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
             .None => l.bank.store.put_empty_at(one, slot),
         }
         l.unmark(one)
+        if answer.grade(i) == GRADE_PARTIAL { l.bank.store.spoil(one) }
         if !l.doubts.ready || l.is_venue_home(one) { l.bank.store.pin(one) }
         if l.doubts.ready && slot < l.market.slot && !holds(replay_keys, one) { replay_keys.push(one) }
     }
@@ -879,7 +901,7 @@ pub fn Coin.restate(mut c: Coin, is: Stand) {
 
 /// Takes in a coin that is older than we are, or whose creation we could not run, from what the store has. Gives the accounts that are missing
 /// for that, and none if there is no such coin.
-priv fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec<Key> {
+fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec<Key> {
     if l.market.index.contains(mint) { return [] }
     let curve = curve_of(mint)
     let .Some(a) = l.bank.store.account(curve) else { return [curve, mint] }
@@ -949,7 +971,7 @@ priv fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec
 }
 
 /// What is in a token account.
-priv fn Store.holding(s: Store, one: Key) -> Option<(Key, Key, u64)> {
+fn Store.holding(s: Store, one: Key) -> Option<(Key, Key, u64)> {
     let place = s.place(one)
     if place == NO_PLACE { return .None }
     read_holding(s.kept[place].account.owner, s.kept[place].account.data)

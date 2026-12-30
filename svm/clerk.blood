@@ -8,18 +8,34 @@ namespace svm
 /// Default local `blood-state` loopback endpoint.
 pub const DEFAULT_LOCAL_STATE_URL: str = "http://127.0.0.1:8090"
 
-/// Accounts to read, and the slot that the local state server has to have come to; 0 for whichever it is in.
-pub struct Ask { keys: Vec<Key>, least: u64 }
+/// Accounts to read, and the slot that the local state server has to have come to; 0 for whichever it is in. With `block`, a whole block instead.
+/// The answer carries the same `number`.
+pub struct Ask { keys: Vec<Key>, least: u64, block: u64 = 0, number: u64 = 0 }
+
+/// What an answer is worth for one account: the server does not know it, has it out of a snapshot that is not complete, or knows it exactly.
+pub const GRADE_UNKNOWN: u8 = 0
+pub const GRADE_PARTIAL: u8 = 1
+pub const GRADE_EXACT: u8 = 2
 
 /// The accounts as they stood when `slot` was over; `None` for one that does not exist. Slot 0: unavailable/unknown.
-pub struct Answer { slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>> }
+///
+/// `grades` says what each of them is worth; without any, all are exact. `from`: from that slot on each exact one was as it is at `slot` (0: the
+/// same as `slot`). `block`: the block that was asked for, and `frame` that block the way the node's pipe sends one, empty if the server has none.
+pub struct Answer { slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>>, grades: Vec<u8> = [], from: u64 = 0, block: u64 = 0, frame: Vec<u8> = [], number: u64 = 0 }
 
-/// Our end of the line to the clerk.
+/// What the answer is worth for its account number `i`.
+pub fn Answer.grade(a: Answer, i: u64) -> u8 { if a.grades.len() == 0 { GRADE_EXACT } else if i < a.grades.len() { a.grades[i] } else { GRADE_UNKNOWN } }
+
+/// The slot at which all exact accounts of the answer are right.
+pub fn Answer.since(a: Answer) -> u64 { if a.from > 0 { a.from } else { a.slot } }
+
+/// Our end of the line to the clerk. `idle`: there is no state server that he could ask.
 pub linear struct Clerk {
     asks: std.sync.Sink<Ask>
     answers: std.sync.Channel<Answer>
     epochs: std.sync.Channel<Option<(u64, u64, u64)>>
     thread: std.sys.Thread<()>
+    idle: bool
 }
 
 priv linear struct ClerkDesk {
@@ -53,18 +69,28 @@ priv const CLERK_LINE: u64 = 8
     dataBase64: str = ""
 }
 
+/// One account of a reply. `exact`: its value is right at `slot`; a server that does not say so yet means it with `known`, `sure` and not `stale`.
+/// `partial`: out of a snapshot that is still being loaded.
 @derive(std.Json) priv struct StateAccountItem {
     slot: u64
     known: bool
     sure: bool
     stale: bool
+    exact: Option<bool> = .None
+    partial: bool = false
     account: Option<StateAccountData> = .None
 }
 
+/// `exactSlot`: the slot of the newest snapshot that was taken in completely. Every exact account is right at that slot too.
 @derive(std.Json) priv struct StateAccountsBatchReply {
     slot: u64
+    exactSlot: Option<u64> = .None
     accounts: Vec<StateAccountItem>
 }
+
+@derive(std.Json) priv struct RpcBlockTx { transaction: Vec<str> }
+@derive(std.Json) priv struct RpcBlock { blockhash: str, parentSlot: u64, blockTime: Option<u64> = .None, transactions: Vec<RpcBlockTx> }
+@derive(std.Json) priv struct RpcBlockReply { result: Option<RpcBlock> = .None }
 
 /// Validates that `url` targets strictly a local loopback HTTP endpoint (`127.0.0.1`, `localhost`, or `[::1]`).
 /// Rejects HTTPS, external hostnames, public IPs, empty strings, and `@` userinfo authority spoofing.
@@ -120,13 +146,14 @@ pub fn clerk_resolve_url(configured_url: str, state_url_env: Option<str>) -> Opt
 /// with bounded channel capacity `depth`. Non-local URLs are refused cleanly with zero outbound calls.
 pub fn hire_with(url: str, depth: u64) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Env } fails { std.sys.IoError } {
     let resolved = clerk_resolve_url(url, std.sys.Env.var_non_empty("STATE_URL")) ?? ""
+    let idle = resolved == ""
     let cap = std.num.max(depth, 2)
     let asks = std.sync.Channel.new<Ask>(cap)
     let answers = std.sync.Channel.new<Answer>(cap)
     let epochs = std.sync.Channel.new<Option<(u64, u64, u64)>>(2)
     let (to_clerk, to_us, to_epochs) = (asks.sink(), answers.sink(), epochs.sink())
     match std.sys.Thread.spawn(ClerkDesk { url: move resolved, asks: move asks, answers: move to_us, epochs: move to_epochs }, std.sys.Thread.Options {}, { move desk => clerk_works(move desk) }) {
-        .Ok(thread) => Clerk { asks: move to_clerk, answers: move answers, epochs: move epochs, thread: move thread },
+        .Ok(thread) => Clerk { asks: move to_clerk, answers: move answers, epochs: move epochs, thread: move thread, idle },
         .Err(refused) => {
             let std.sys.Thread.SpawnError { arg, error } = move refused
             let ClerkDesk { url: _, asks: line, answers: back, epochs: ep_back } = move arg
@@ -143,7 +170,7 @@ pub fn hire_with(url: str, depth: u64) -> Clerk needs { std.sys.Threads, std.sys
 
 /// Lets the clerk go when he is done with what he is at.
 pub fn Clerk.dismiss(move c: Clerk) {
-    let Clerk { asks, answers, epochs, thread } = move c
+    let Clerk { asks, answers, epochs, thread, idle: _ } = move c
     std.sync.Sink.release(move asks)
     std.sync.Channel.close(answers)
     std.sync.Channel.close(epochs)
@@ -182,6 +209,11 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
         while true {
             match (try asks.recv()) {
                 .Ok(ask) => {
+                    if ask.block > 0 {
+                        let frame: Vec<u8> = if local_ok { fetch_block(url, ask.block) } else { [] }
+                        let _ = answers.send(Answer { slot: 0, keys: [], accounts: [], block: ask.block, frame: move frame, number: ask.number })
+                        continue
+                    }
                     if ask.keys.len() == 0 {
                         let info: Option<(u64, u64, u64)> = if local_ok {
                             fetch_epoch_info(url)
@@ -196,6 +228,7 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
                     } else {
                         Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
                     }
+                    out.number = ask.number
                     let _ = answers.send(move out)
                 },
                 .Err(_) => break,
@@ -295,16 +328,57 @@ priv fn fetch_epoch_info(url: str) -> Option<(u64, u64, u64)> needs { http.Clien
     }
 }
 
-/// Decodes a `blood-state` `POST /state/accounts` JSON response into an `Answer`.
-/// Returns `.None` (unavailable) if any requested account is unknown, stale, or unsure in local RocksDB.
+/// A block as our own state server has recorded it, the way the node's pipe sends one. Empty if there is none.
+priv fn fetch_block(url: str, slot: u64) -> Vec<u8> needs { http.Client } {
+    if !clerk_is_local_url(url) { return [] }
+    let request = http.ClientRequest.post(url)
+        .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBlock\",\"params\":[$slot,{\"encoding\":\"base64\",\"transactionDetails\":\"full\",\"rewards\":false,\"maxSupportedTransactionVersion\":1}]}")
+        .with_timeout(http.ClientTimeout { total_ms: EPOCH_REPLY_MS })
+        .with_max_response_bytes(REPLY_MOST)
+    match (try http.Client.execute(request)) {
+        .Ok(reply) => if reply.status == 200 { read_block_reply(reply.body, slot) ?? [] } else { [] },
+        .Err(_) => [],
+    }
+}
+
+/// Turns the reply to a `getBlock` into the frame that the pipe sends for a block (`Live.block`).
+pub fn read_block_reply(text: [u8], slot: u64) -> Option<Vec<u8>> {
+    let reply: Option<RpcBlockReply> = try { .Some(std.json.decode_bytes<RpcBlockReply>(text)?) } catch { std.json.Bad { .. } => .None }
+    let said = (move reply)?.result?
+    if said.parentSlot >= slot { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len() * 3 / 4 + 64)
+    out.push_byte(1)
+    out.push_u64_le(slot)
+    out.push_u64_le(said.parentSlot)
+    out.push_u64_le((said.blockTime ?? 0) * 1000)
+    out.push_u64_le(0)
+    out.push_bytes(key(said.blockhash).bytes)
+    out.push_u32_le(said.transactions.len().to_u32())
+    for one in said.transactions {
+        if one.transaction.len() == 0 { return .None }
+        let raw: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(one.transaction[0]), .Standard)?) } catch { std.Malformed { .. } => .None }
+        let bytes = (move raw)?
+        if bytes.len() > 65_535 { return .None }
+        out.push_u16_le(bytes.len().to_u16())
+        out.push_bytes(bytes)
+    }
+    .Some(out.into_vec())
+}
+
+/// Decodes a `blood-state` `POST /state/accounts` JSON response into an `Answer`, each account with what it is worth.
+/// Returns `.None` (unavailable) only if the reply does not fit the question.
 pub fn read_state_accounts_reply(text: [u8], ask: Ask) -> Option<Answer> {
     let reply: Option<StateAccountsBatchReply> = try { .Some(std.json.decode_bytes<StateAccountsBatchReply>(text)?) } catch { std.json.Bad { .. } => .None }
     let said = (move reply)?
     if said.slot == 0 || said.accounts.len() != ask.keys.len() { return .None }
-    if ask.least > 0 && said.slot < ask.least { return .None }
-    let out = Answer { slot: said.slot, keys: ask.keys.clone(), accounts: Vec.with_capacity<Option<Account>>(ask.keys.len()) }
+    let count = ask.keys.len()
+    let out = Answer { slot: said.slot, keys: ask.keys.clone(), accounts: Vec.with_capacity<Option<Account>>(count), grades: Vec.with_capacity_u8(count), from: 0 }
+    let least = said.slot
     for item in said.accounts {
-        if !item.known || !item.sure || item.stale { return .None }
+        let exact = item.exact ?? (item.known && item.sure && !item.stale)
+        let grade = if exact { GRADE_EXACT } else if item.partial || item.known && item.account is .Some { GRADE_PARTIAL } else { GRADE_UNKNOWN }
+        if exact { least = less(least, item.slot) }
+        out.grades.push(grade)
         let .Some(a) = item.account else { out.accounts.push(.None); continue }
         let data: Vec<u8> = if a.dataBase64.len() == 0 {
             []
@@ -314,6 +388,8 @@ pub fn read_state_accounts_reply(text: [u8], ask: Ask) -> Option<Answer> {
         }
         out.accounts.push(.Some(Account { owner: key(a.owner), lamports: a.lamports, data: move data, executable: a.executable }))
     }
+    // An account that has not been touched since the newest snapshot is exact at a later slot, and so it was at that of the snapshot.
+    out.from = match said.exactSlot { .Some(x) => if x > 0 { less(x, least) } else { least }, .None => least }
     .Some(move out)
 }
 

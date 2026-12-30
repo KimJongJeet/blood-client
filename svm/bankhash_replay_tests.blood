@@ -1084,13 +1084,19 @@ test "TDD-6: clerk.blood has zero external RPC URLs, enforces local blood-state 
     let .Some(a0) = ans.accounts[0].clone() else { assert false; return }
     assert a0.owner == TOKEN && a0.lamports == 42_000 && std.bytes.eq(a0.data, [1u8, 2, 3])
 
-    // Unknown, stale, unsure, or slot < least from local blood-state MUST return .None (unavailable, never false empty!).
+    // Whatever local blood-state does not know, or not for sure, is graded as such, never taken for an account that does not exist.
     let unk_state = "{\"slot\":555,\"accounts\":[{\"slot\":555,\"known\":false,\"sure\":false,\"stale\":false,\"account\":null},{\"slot\":555,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null}]}"
     let stale_state = "{\"slot\":555,\"accounts\":[{\"slot\":555,\"known\":true,\"sure\":false,\"stale\":true,\"account\":null},{\"slot\":555,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null}]}"
     let old_state = "{\"slot\":499,\"accounts\":[{\"slot\":499,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null},{\"slot\":499,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null}]}"
-    assert read_state_accounts_reply(std.bytes.of_str(unk_state), ask) is .None
-    assert read_state_accounts_reply(std.bytes.of_str(stale_state), ask) is .None
-    assert read_state_accounts_reply(std.bytes.of_str(old_state), ask) is .None
+    let .Some(unk) = read_state_accounts_reply(std.bytes.of_str(unk_state), ask) else { assert false; return }
+    assert unk.grade(0) == GRADE_UNKNOWN && unk.grade(1) == GRADE_EXACT
+    let .Some(stale) = read_state_accounts_reply(std.bytes.of_str(stale_state), ask) else { assert false; return }
+    assert stale.grade(0) == GRADE_UNKNOWN && stale.grade(1) == GRADE_EXACT
+    // An answer from before the slot that we hoped for still tells when it was true.
+    let .Some(old) = read_state_accounts_reply(std.bytes.of_str(old_state), ask) else { assert false; return }
+    assert old.since() == 499 && old.grade(0) == GRADE_EXACT
+    // A reply that does not fit the question says nothing.
+    assert read_state_accounts_reply(std.bytes.of_str(good_state), Ask { keys: [k1], least: 0 }) is .None
 
     // Live Clerk hired with an external URL refuses to call out and immediately replies unavailable (slot 0 / None).
     provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {

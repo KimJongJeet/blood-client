@@ -124,6 +124,8 @@ pub struct Scale {
     save_every_ns: u64
     store_save_max_bytes: u64
     store_save_every_ns: u64
+    /// Whether every transaction but the votes is run, whatever it is about (`fill.blood`). Takes a fifth to a half of a core.
+    run_all: bool = false
 }
 
 /// Default container-safe profile (matches prior 2 GB Fly limits and unit test expectations).
@@ -233,6 +235,7 @@ pub fn Scale.bare_metal() -> Scale {
         save_every_ns: BM_SAVE_EVERY_NS,
         store_save_max_bytes: BM_STORE_SAVE_MAX_BYTES,
         store_save_every_ns: STORE_SAVE_EVERY_NS,
+        run_all: true,
     }
 }
 

@@ -258,6 +258,8 @@ pub struct Live {
     full_replay_collector: FeeCollector = .None
     /// Queued human-readable bank_hash divergence diagnostics flushed to stderr by `Live.talk`.
     pending_divergence_logs: Vec<str> = []
+    /// How the engine comes by everything that the blocks name (`fill.blood`).
+    fill: Fill = Fill.off()
 }
 
 /// Per-block execution outcome counters and suspect/mutated keys collected for strict bank_hash verification.
@@ -517,6 +519,7 @@ priv fn Live.state(l: Live) -> Vec<u8> {
     let out = std.bytes.of_str(text)
     let _ = out.try_pop()
     out.push_str(l.market.truth_text())
+    out.push_str(l.fill.text())
     out.push_byte('}')
     out
 }
@@ -1093,6 +1096,7 @@ priv fn Live.finish_block(
     l.bank.tracker.replay_us = l.count.last_ns / 1000
     l.bank.tracker.parallel_waves = if parallel_waves > 0 { parallel_waves } else { 1 }
     if mode_override is .Some(m) { l.bank.tracker.mode = m.clone() }
+    if l.fill.deaf { return }
     l.market.fees.finish_block(slot, l.market.now)
     l.market.explorer.record_block(ExpBlock {
         slot,
@@ -1276,7 +1280,7 @@ priv fn Live.program_loaded(l: Live, prog: Key) -> bool {
 }
 
 /// Whether an account says that a transaction has to do with pump.fun / PumpSwap / Blood AMM coins or lookup tables.
-priv fn Live.cares_coin(l: Live, one: Key) -> bool {
+fn Live.cares_coin(l: Live, one: Key) -> bool {
     if one == PUMP || one == BLOOD_AMM || one == LOOKUP_TABLE || l.market.spots.contains(one) { return true }
     if l.market.index.get_cloned(one) is .Some(p) {
         if l.market.coins[p].curve != SYSTEM { return true }
@@ -1294,7 +1298,7 @@ priv fn Live.cares_coin(l: Live, one: Key) -> bool {
 }
 
 /// Whether an account belongs to Raydium v4, Raydium CPMM, Meteora DAMM v2, or a known external venue pool.
-priv fn Live.cares_venue(l: Live, one: Key) -> bool {
+fn Live.cares_venue(l: Live, one: Key) -> bool {
     if is_venue_program(one) { return l.program_loaded(one) }
     l.market.venues.by_pool.contains(one)
 }
@@ -1329,12 +1333,14 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
         ring_slot.bytes += raw.len()
         ring_slot.txs.push(raw.to_vec())
     }
+    if l.fill.deaf { l.step_all(t, raw, keys, writes, blind, mut acc, mut stats); return }
     let key_cap = if blind { t.own } else { keys.len() }
     let fund_len_before = l.market.funders.ring.len()
     let fund_cur_before = l.market.funders.cursor
     l.market.hear_funders(l.bank.store, t, raw, keys, writes, key_cap)
     l.market.exp_record_step_funding(t, raw, keys, fund_len_before, fund_cur_before, mut acc)
     l.market.fees.hear_tx(t, raw, keys, writes)
+    if l.fill.on() { l.step_all(t, raw, keys, writes, blind, mut acc, mut stats); return }
     let want_coin = false
     let want_venue = false
     if l.doubts.ready {
@@ -1417,9 +1423,10 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
     l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
 }
 
-/// Hands the clerk the next question, takes what he brings, and anchors `blockHeight`/`transactionCount` once on boot or after any gap.
-priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
-    while true {
+/// Hands the clerks their next questions, takes what they bring, and anchors `blockHeight`/`transactionCount` once on boot or after any gap.
+priv fn Live.see_clerk(mut l: Live, clerk: Clerk, crew: Vec<Clerk>) {
+    if l.fill.on() { l.tend(crew, clerk) }
+    while !l.fill.on() {
         match clerk.answers.try_recv() { .Ok(answer) => l.answered(move answer), .Err(_) => break }
     }
     while clerk.take_epoch() is .Some(reply) {
@@ -1439,6 +1446,7 @@ priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
             }
         }
     }
+    if l.fill.on() { return }
     while l.ask() is .Some(ask) {
         let keys = ask.keys.clone()
         if clerk.asks.try_send(move ask) is .Err(_) { l.answered(Answer { slot: 0, keys: move keys, accounts: [] }); break }
@@ -1766,6 +1774,7 @@ pub fn follow(
     address: str,
     word: str,
     clerk: Clerk,
+    crew: Vec<Clerk>,
     state_path: str,
     store_path: str,
     move scale: Scale,
@@ -1807,6 +1816,7 @@ pub fn follow(
             .Err(why) => { std.sys.Stdio.eprintln("starting fresh ($state_path: $why)") },
         }
     }
+    if crew.len() > 0 && !l.full_replay && !clerk.idle { l.fill_begin(crew.len()) }
     let saver: Option<Saver> = if state_path != "" {
         match (try Saver.start(state_path)) {
             .Ok(s) => .Some(move s),
@@ -1824,7 +1834,7 @@ pub fn follow(
     let last_save = std.perf.now_ns()
     let last_store_save = last_save
     while true {
-        match (try l.talk(at, word, clerk, saver, mut last_save, store_saver, mut last_store_save)) {
+        match (try l.talk(at, word, clerk, crew, saver, mut last_save, store_saver, mut last_store_save)) {
             .Ok(_) => {},
             .Err(why) => { std.sys.Stdio.eprintln("the line broke: $why") },
         }
@@ -1858,6 +1868,7 @@ priv fn Live.talk(
     at: std.sys.SocketAddr,
     word: str,
     clerk: Clerk,
+    crew: Vec<Clerk>,
     saver: Option<Saver>,
     mut last_save: u64,
     store_saver: Option<Saver>,
@@ -1910,7 +1921,7 @@ priv fn Live.talk(
                     }
                 }
             }
-            let cur_btap = std.mem.replace(mut btap_shm, .None)
+            let cur_btap = if l.fill.behind() { Option<ShmReader>.None } else { std.mem.replace(mut btap_shm, .None) }
             if move cur_btap is .Some(reader) {
                 let _ = l.poll_btap_shm(mut reader, mut spec_shm)
                 let discard = std.mem.replace(mut btap_shm, .Some(move reader))
@@ -1921,8 +1932,12 @@ priv fn Live.talk(
         }
 
         events.clear()
-        let wait_ns = if greeted && btap_shm is .Some { SPEC_POLL_ACTIVE_NS } else { SPEC_POLL_IDLE_NS }
+        let wait_ns = if greeted && l.fill_busy() { 0 } else if greeted && (btap_shm is .Some || l.fill.on()) { SPEC_POLL_ACTIVE_NS } else { SPEC_POLL_IDLE_NS }
         let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        if greeted && l.fill.on() {
+            l.see_clerk(clerk, crew)
+            for note in move std.mem.take(mut l.fill.notes) { std.sys.Stdio.eprintln(note) }
+        }
         if events.is_empty() { continue }
 
         if std.sys.Net.recv_upto(line, mut heard, LINE_TAKE)? == 0 { return }
@@ -1940,6 +1955,11 @@ priv fn Live.talk(
             let size = std.bytes.load_u32_le(heard, from).to_u64()
             if size == 0 || size > LINE_MOST { fail std.sys.io(.Invalid, "the node says something odd") }
             if heard.len() < from + 4 + size { break }
+            if l.fill.on() && heard.view_range(from + 4, from + 5).eq(b"\x01") {
+                l.receive(heard.view_range(from + 4, from + 4 + size))
+                from += 4 + size
+                continue
+            }
             let back = l.take_threaded(heard.view_range(from + 4, from + 4 + size))
             from += 4 + size
             if !l.pending_divergence_logs.is_empty() {
@@ -1948,10 +1968,10 @@ priv fn Live.talk(
             }
             if back is .Some(text) { std.sys.Net.send(line, text)? }
             l.flush_spec_rollbacks(mut spec_shm)
-            l.see_clerk(clerk)
+            if !l.fill.on() { l.see_clerk(clerk, crew) }
         }
         heard.consume(from)
-        l.maybe_save(saver, mut last_save, store_saver, mut last_store_save)
+        if !l.fill.behind() { l.maybe_save(saver, mut last_save, store_saver, mut last_store_save) }
     }
 }
 

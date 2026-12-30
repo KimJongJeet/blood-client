@@ -802,10 +802,9 @@ priv fn rpc_push_unknown_account(mut out: std.bytes.Bytes, slot: u64, bank_hash_
 }
 
 /// Emits one local SVM account payload JSON object for a pre-resolved store slot `place` at `slot`.
-/// Strict verification invariant: `"sure":true` and `"bankHashVerified":true` are emitted ONLY when
-/// `bank_hash_verified` is true (the block's computed `bank_hash` matched `BlockFooterV1.bank_hash` with zero
-/// gaps and zero unknown transactions) AND the account is non-stale, non-guessed, and non-truncated.
-/// Whenever `!bank_hash_verified`, `"sure":false` AND `"bankHashVerified":false` are ALWAYS emitted.
+/// `"bankHashVerified":true` is emitted ONLY when the block's computed `bank_hash` matched `BlockFooterV1.bank_hash` with zero gaps and zero
+/// unknown transactions. `"sure":true` says less: the account is non-stale, non-guessed and non-truncated, and either that hash is verified or
+/// the store is `current`, which means that every transaction up to `slot` has run here since the account was read from our own state server.
 priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, place: u64, batch_budget: u64, bank_hash_verified: bool) {
     if place == NO_PLACE {
         rpc_push_unknown_account(mut out, slot, bank_hash_verified)
@@ -814,7 +813,7 @@ priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, p
 
     let k: view Kept = store.kept[place]
     let a: view Account = k.account
-    let sure = bank_hash_verified && !k.stale && !k.guessed
+    let sure = (bank_hash_verified || store.current) && !k.stale && !k.guessed && !k.vague
     let stale = k.stale || k.guessed
 
     out.push_str("{\"slot\":")
@@ -897,7 +896,7 @@ priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key, include_toke
     let changed_slot: u64 = 0
     if known {
         let k: view Kept = store.kept[place]
-        sure = bank_hash_verified && !k.stale && !k.guessed
+        sure = (bank_hash_verified || store.current) && !k.stale && !k.guessed && !k.vague
         stale = k.stale || k.guessed
         lamports = k.account.lamports
         changed_slot = k.changed
