@@ -69,6 +69,45 @@ test("a block with transactions of version 1 is on its page, with a count of tho
   assert.equal(parseRpcBlock(SLOT, { ...block, transactions: [passed, seen] })?.block.passed, null);
 });
 
+test("a block shows every one of its transactions, whoever has them", async () => {
+  // Four hundred and twenty, and every tenth of them is a vote.
+  const VOTE = "Vote111111111111111111111111111111111111111";
+  const sigs = Array.from({ length: 420 }, (_, i) => SIG.slice(0, -3) + String.fromCharCode(65 + (i % 8), 65 + ((i >> 3) % 8), 65 + (i >> 6)));
+  const one = (sig: string, i: number) => ({ meta: { err: null, fee: 5_000 }, version: 1, transaction: { signatures: [sig], message: { ...seen.transaction.message, instructions: [{ programId: i % 10 ? SYSTEM : VOTE, accounts: [PAYER], data: "" }] } } });
+  const block = { blockhash: HASH, previousBlockhash: HASH, parentSlot: SLOT - 1, blockTime: 1_798_600_000, transactions: sigs.map(one), rewards: [] };
+  const written = { found: true, slot: SLOT, blockhash: HASH, parentSlot: SLOT - 1, blockTime: 1_798_600_000, txCount: 420, signatures: sigs, transactions: sigs.map((signature) => ({ signature, execVerified: true, status: "ok", err: null })) };
+  const page = async (pages: Record<string, Page>) => {
+    const { timed, asked } = site({ "/market/explorer/block/*": missing, "/state/block/*": () => written, "rpc getBlock": versioned(block), ...pages });
+    const { status, body, headers, ms } = await timed("explorer/block/[slot]", { slot: String(SLOT) });
+    assert.equal(status, 200);
+    const { txs, block: head } = body as unknown as ExplorerBlockDetailData;
+    assert.equal(head.txCount, 420);
+    assert.equal(new Set(txs.map(({ sig }) => sig)).size, txs.length);
+    return { txs, ms, asked, keeps: /s-maxage=(\d+)/.exec(headers.get("cache-control") ?? "")?.[1] };
+  };
+
+  const old = await page({});
+  assert.deepEqual([old.txs.length, old.txs.filter(({ signer, ok }) => signer === PAYER && ok).length, old.keeps], [420, 420, "3600"]);
+  assert.ok(old.txs.slice(378).every(({ sig }) => sigs.indexOf(sig) % 10 === 0), "the votes come last");
+  assert.deepEqual([old.asked.get("rpc getBlock"), old.asked.get(`/state/block/${SLOT}`)], [1, undefined]);
+  // As long as nobody knows how one of them ended, somebody may know it in a minute.
+  assert.equal((await page({ "rpc getBlock": versioned({ ...block, transactions: [...block.transactions.slice(1), { ...seen, transaction: { ...seen.transaction, signatures: [sigs[0]] } }] }) })).keeps, "60");
+
+  // Without our RPC the state still has every signature, and how it ended.
+  const short = await page({ "rpc getBlock": () => new Response("", { status: 502 }) });
+  assert.deepEqual([short.txs.length, short.txs.every(({ ok }) => ok)], [420, true]);
+
+  // What the engine knows of it stands in front, as the engine tells it.
+  const trade = [sigs[300], SLOT, 1_798_600_000, true, 1, PAYER, HASH, "COIN", 2, 300, 0, 0, 0, 90_000, 5_000];
+  const engine = { "/market/explorer/block/*": () => ({ block: { slot: SLOT, txCount: 420, ran: 420 }, txs: [trade] }) };
+  const fresh = await page(engine);
+  assert.deepEqual([fresh.txs.length, fresh.txs[0].sig, fresh.txs[0].kind, fresh.txs[0].symbol], [420, sigs[300], "buy", "COIN"]);
+  // And it is there soon, also when nobody says the rest.
+  const alone = await page({ ...engine, "rpc getBlock": mute });
+  assert.equal(alone.txs.length, 1);
+  assert.ok(alone.ms < 3_000, String(alone.ms));
+});
+
 test("a payment that the engine has only written down is not one that went well", () => {
   const payment = { sig: SIG, slot: SLOT, at: 1_798_600_000, ok: true, kind: 4, signer: PAYER, sol: 2, units: 0 };
   const written = parseSvmTx({ tx: payment });
@@ -177,6 +216,20 @@ test("a coin without a price has no worth and no gain, and then nobody knows the
   assert.deepEqual(await page(position(1_000, 40, 10)), [40, 10, 10]);
 });
 
+test("whoever has never traded has won nothing, whatever was sent to them", async () => {
+  const page = async (buys: number) => {
+    const gift = [HASH, "COIN", "Coin", 1_000, 216, 0, 0, 216, buys, 0, 0, SLOT, 0];
+    const known = { address: PAYER, sol: 60, positions: [gift], trades: [], stats: { coinsTraded: 1, buys, sells: 0, pnlUsd: 216 } };
+    const { body } = await site({
+      [`/market/explorer/address/${PAYER}`]: () => known,
+      [`/state/tokens/${PAYER}`]: () => ({ slot: SLOT, complete: true, total: 1, tokens: [{ pubkey: SYSTEM, mint: HASH, amount: "1000", decimals: 0, program: "spl-token" }] }),
+    }).get("explorer/address/[address]", { address: PAYER });
+    return [parseSvmAddress(PAYER, known)?.stats.pnlUsd, (body as unknown as ExplorerAddressData).stats.pnlUsd];
+  };
+  assert.deepEqual(await page(0), [null, null]);
+  assert.deepEqual(await page(1), [216, 216]);
+});
+
 test("a wallet holds what the chain says, not what the engine had to guess, and without the whole list nobody knows its gain", async () => {
   const guessed = [HASH, "COIN", "Coin", 1_000_000_000, 280_000, 178, 1_058, 280_880, 1, 5, 0, SLOT, 0];
   const page = async (tokens: unknown, position = guessed) => {
@@ -216,20 +269,6 @@ test("the explorer's front page takes the leaders and the head from the state se
 
 test("a figure that one answer does not have stays as it was", () => {
   const last = { at: 5, solPrice: 60, slot: SLOT, passedBlocks: 12, missedBlocks: 3, nodes: 900, svmReady: true, svmCoins: 60_000, svmTrades: 9, svmFunders: 8, svmMeanUs: 700, blocks: [{ slot: SLOT }], txs: [{ sig: SIG }], fundings: [] } as unknown as ExplorerOverviewData;
-test("whoever has never traded has won nothing, whatever was sent to them", async () => {
-  const page = async (buys: number) => {
-    const gift = [HASH, "COIN", "Coin", 1_000, 216, 0, 0, 216, buys, 0, 0, SLOT, 0];
-    const known = { address: PAYER, sol: 60, positions: [gift], trades: [], stats: { coinsTraded: 1, buys, sells: 0, pnlUsd: 216 } };
-    const { body } = await site({
-      [`/market/explorer/address/${PAYER}`]: () => known,
-      [`/state/tokens/${PAYER}`]: () => ({ slot: SLOT, complete: true, total: 1, tokens: [{ pubkey: SYSTEM, mint: HASH, amount: "1000", decimals: 0, program: "spl-token" }] }),
-    }).get("explorer/address/[address]", { address: PAYER });
-    return [parseSvmAddress(PAYER, known)?.stats.pnlUsd, (body as unknown as ExplorerAddressData).stats.pnlUsd];
-  };
-  assert.deepEqual(await page(0), [null, null]);
-  assert.deepEqual(await page(1), [216, 216]);
-});
-
   const next = { ...last, at: 6, slot: SLOT + 1, passedBlocks: 13, solPrice: null, svmCoins: null, txs: [], blocks: [{ slot: SLOT + 1 }] } as unknown as ExplorerOverviewData;
   assert.equal(keepKnown(next, null), next);
   assert.deepEqual(keepKnown(next, last), { ...next, solPrice: 60, svmCoins: 60_000, txs: last.txs });

@@ -5,19 +5,26 @@ import {
   parseSlotLeadersRange,
   parseStateBlockDetail,
   parseSvmBlock,
+  withOthers,
 } from "@/lib/explorer-read";
 import { count } from "@/lib/format";
 import { postState, readMarket, readNode, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
-import { refuse, rpc, RpcError, shared } from "@/lib/rpc";
+import { inTime } from "@/lib/patience";
+import { refuse, RpcError, rpcSlowly, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const SLOT_RE = /^\d{1,12}$/;
 const MOST_REQUESTS = 120;
+/** So long the page waits for a whole block, and for what our engine has not kept of one that it knows. */
+const [WHOLE_MS, REST_MS] = [8_000, 1_500];
+const WHOLE = { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, transactionDetails: "full", rewards: true };
+/** With these our RPC says that there is no such block. */
+const NONE = [-32001, -32004, -32007, -32009];
 
-type BlockBloodSource = "blood-svm" | "blood-state" | "blood-node" | "rpc-fallback";
+type BlockBloodSource = "blood-svm" | "blood-state" | "blood-node";
 
 function parseJson(raw: string | null | undefined): unknown {
   if (!raw) return null;
@@ -85,9 +92,8 @@ function without(slot: number, tip: number, why: unknown): Response {
 }
 
 /**
- * Block detail endpoint. Blood-first across Blood SVM, Level 3 Blood State NVMe,
- * Blood Node `/live`, and local Prophet leader schedule, and then `getBlock` of our own RPC,
- * which has every block since our snapshot whole.
+ * A block with all its transactions. Our own RPC has every one since our snapshot whole, and our engine knows more about what
+ * was traded in the last ones.
  */
 export async function GET(
   request: Request,
@@ -106,57 +112,48 @@ export async function GET(
     return refuse("Invalid slot number.", 400);
   }
 
-  // 1. Query Blood SVM, Blood Node `/live`, Blood State NVMe, and Prophet schedule in parallel.
-  const [svmText, liveText, stateText, scheduleText] = await Promise.all([
+  // It is several megabytes, so nobody asks for it twice.
+  const asked = rpcSlowly<unknown>("getBlock", slotNum, WHOLE).then(
+    (block) => ({ block, error: null as unknown }),
+    (error: unknown) => ({ block: null, error }),
+  );
+  const [svmText, liveText, scheduleText] = await Promise.all([
     readMarket(`/market/explorer/block/${slotNum}`, 5),
     readNode("/live", 1),
-    readState(`/state/block/${slotNum}`, 10),
     readState("/state/v1/schedule", 5),
   ]);
+  const [svmJson, liveJson, schedule] = [svmText, liveText, scheduleText].map(parseJson);
+  const leaderSources = { schedule };
 
-  const svmJson = parseJson(svmText);
-  const liveJson = parseJson(liveText);
-  const stateJson = parseJson(stateText);
-  const scheduleJson = parseJson(scheduleText);
-  const leaderSources = { schedule: scheduleJson };
-
-  // 2. Prefer Blood SVM when it has the slot (includes sBPF execution & swap/spoof telemetry).
-  if (parseSvmBlock(slotNum, svmJson, null)) {
-    const blood = await enrichBlockLeaderFromProphet(
-      parseSvmBlock(slotNum, svmJson, liveJson, leaderSources)!,
-      scheduleJson,
-    );
-    return respondWithHeaders(blood, 5, "blood-svm", 0);
+  // 1. One that our engine still has, and what it has not kept of it behind that.
+  const known = parseSvmBlock(slotNum, svmJson, null) && parseSvmBlock(slotNum, svmJson, liveJson, leaderSources);
+  if (known) {
+    const rest = await inTime(asked, REST_MS, null);
+    const blood = await enrichBlockLeaderFromProphet(withOthers(known, parseRpcBlock(slotNum, rest?.block)), schedule);
+    return respondWithHeaders(blood, 5, "blood-svm", 1);
   }
 
-  // 3. Otherwise serve directly from Level 3 Blood State NVMe (enriched with `/live` + Prophet leader).
-  const stateBlock = parseStateBlockDetail(slotNum, stateJson, liveJson, leaderSources);
+  // 2. An older one. Once everybody knows how all of it ended it never changes again.
+  const { block, error } = await inTime(asked, WHOLE_MS, { block: null, error: null });
+  const whole = parseRpcBlock(slotNum, block, leaderSources);
+  if (whole) {
+    const enriched = await enrichBlockLeaderFromProphet(whole, schedule);
+    return respondWithHeaders(enriched, whole.txs.every(({ ok }) => ok !== null) ? 3_600 : 60, "blood-state", 1);
+  }
+
+  // 3. Without it, what the state has written down of it: every signature, and how it ended.
+  const none = error instanceof RpcError && error.code !== null && NONE.includes(error.code);
+  const stateBlock = none ? null : parseStateBlockDetail(slotNum, parseJson(await readState(`/state/block/${slotNum}`, 10)), liveJson, leaderSources);
   if (stateBlock) {
-    const enriched = await enrichBlockLeaderFromProphet(stateBlock, scheduleJson);
-    return respondWithHeaders(enriched, 10, "blood-state", 0);
+    const enriched = await enrichBlockLeaderFromProphet(stateBlock, schedule);
+    return respondWithHeaders(enriched, 10, "blood-state", 1);
   }
 
-  // 4. Serve brand-new slots already present in Blood Node `/live`.
+  // 4. A new one that only our node has seen yet.
   const liveBlock = parseSvmBlock(slotNum, null, liveJson, leaderSources);
   if (liveBlock) {
-    const enriched = await enrichBlockLeaderFromProphet(liveBlock, scheduleJson);
-    return respondWithHeaders(enriched, 5, "blood-node", 0);
+    const enriched = await enrichBlockLeaderFromProphet(liveBlock, schedule);
+    return respondWithHeaders(enriched, 5, "blood-node", 1);
   }
-
-  // 5. Older slots from our RPC (request rewards so fee leader is populated).
-  try {
-    const rpcBlock = await rpc<unknown>("getBlock", slotNum, {
-      encoding: "jsonParsed",
-      maxSupportedTransactionVersion: 1,
-      transactionDetails: "full",
-      rewards: true,
-    });
-    const parsed = parseRpcBlock(slotNum, rpcBlock, leaderSources);
-    if (!parsed) return without(slotNum, 0, null);
-    const enriched = await enrichBlockLeaderFromProphet(parsed, scheduleJson);
-    return respondWithHeaders(enriched, 60, "rpc-fallback", 1);
-  } catch (err) {
-    const tip = Number((liveJson as { slot?: unknown } | null)?.slot);
-    return without(slotNum, tip, err);
-  }
+  return without(slotNum, Number((liveJson as { slot?: unknown } | null)?.slot), error);
 }

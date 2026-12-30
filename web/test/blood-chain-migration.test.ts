@@ -430,9 +430,9 @@ test("parseStateBlockDetail parses Blood State NVMe blocks, enriches with /live 
   assert.equal(parsed.txs[2].fee, 5_000);
   assert.equal(parsed.txs[2].at, 1_750_000_001_000);
 
-  // Caps rendered txs at 160 while preserving total valid signature count
+  // All of them are there, however many they are, and with how they ended where the state says that
   const manySigs = Array.from({ length: 200 }, (_, idx) => makeValidSig(idx));
-  const capped = parseStateBlockDetail(slot, {
+  const many = {
     found: true,
     slot,
     blockhash: SYSTEM_PROGRAM, // placeholder hash normalized to null
@@ -440,11 +440,15 @@ test("parseStateBlockDetail parses Blood State NVMe blocks, enriches with /live 
     blockTime: 1_750_000_000,
     txCount: 200,
     signatures: manySigs,
-  });
-  assert.ok(capped);
-  assert.equal(capped.block.hash, null);
-  assert.equal(capped.txs.length, 160);
-  assert.equal(capped.block.signatures, 200);
+  };
+  const all = parseStateBlockDetail(slot, many);
+  assert.ok(all);
+  assert.equal(all.block.hash, null);
+  assert.equal(all.txs.length, 200);
+  assert.equal(all.block.signatures, 200);
+  const ended = manySigs.map((signature, idx) => ({ signature, execVerified: true, status: idx % 4 ? "ok" : "failed", err: idx % 4 ? null : "CustomError" }));
+  const told = parseStateBlockDetail(slot, { ...many, transactions: ended })!;
+  assert.deepEqual([told.txs.length, told.txs.filter(({ ok }) => ok === true).length, told.txs.filter(({ ok }) => ok === false).length], [200, 150, 50]);
 
   // Rejection cases
   assert.equal(parseStateBlockDetail(slot, { found: false, slot }), null);

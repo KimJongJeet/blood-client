@@ -1449,6 +1449,16 @@ export function parseSvmBlock(
   return null;
 }
 
+/**
+ * A block of the engine with all that is in it. The engine keeps only the transactions that mean something to it, and knows
+ * more about them than anybody else, so they come first and the others after them.
+ */
+export function withOthers(known: ExplorerBlockDetailData, whole: ExplorerBlockDetailData | null): ExplorerBlockDetailData {
+  if (!whole) return known;
+  const has = new Set(known.txs.map(({ sig }) => sig));
+  return { ...known, txs: [...known.txs, ...whole.txs.filter(({ sig }) => !has.has(sig))] };
+}
+
 function extractRpcAccountKeys(tx: Raw): { keys: string[]; signers: Set<string> } {
   const message = record(record(tx.transaction).message);
   const meta = record(tx.meta);
@@ -1886,8 +1896,8 @@ export function parseRpcBlock(
   let fundings = 0;
   let signatures = 0;
 
-  const interesting: ExplorerTxSummary[] = [];
-  const other: ExplorerTxSummary[] = [];
+  const txs: ExplorerTxSummary[] = [];
+  const votes: ExplorerTxSummary[] = [];
   const VOTE_PROGRAM = "Vote111111111111111111111111111111111111111";
 
   for (const item of rawTxs) {
@@ -1927,14 +1937,12 @@ export function parseRpcBlock(
     };
 
     const isVoteOnly = detail.instructions.length > 0 && detail.instructions.every((ix) => ix.program === VOTE_PROGRAM);
-    if (!isVoteOnly && interesting.length < 160) {
-      interesting.push(summary);
-    } else if (other.length < 40) {
-      other.push(summary);
+    if (!isVoteOnly) {
+      txs.push(summary);
+    } else {
+      votes.push(summary);
     }
   }
-
-  const txs = interesting.length >= 160 ? interesting : [...interesting, ...other].slice(0, 160);
 
   const [block] = applyLeaderFallbacks(
     [
@@ -1964,7 +1972,7 @@ export function parseRpcBlock(
 
   return {
     block,
-    txs,
+    txs: [...txs, ...votes],
   };
 }
 
@@ -2392,6 +2400,8 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
   const derivedHoldingsUsd = positions.reduce((sum, p) => sum + (p.worthUsd ?? 0), 0);
   const pricedAll = positions.every((p) => p.pnlUsd !== null) && (rawStats?.pnlUsd ?? rawStats?.pnl_usd) !== null;
   const derivedPnlUsd = positions.reduce((sum, p) => sum + (p.pnlUsd ?? 0), 0);
+  const buys = nonNegInt(rawStats?.buys ?? derivedBuys);
+  const sells = nonNegInt(rawStats?.sells ?? derivedSells);
   const derivedEarlyCount = positions.filter((p) => p.early).length;
   const derivedHiddenSplitCount = positions.filter((p) => p.received > 0 && p.buys === 0).length;
 
@@ -2400,8 +2410,6 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
     holdingsCount: nonNegInt(rawStats?.holdingsCount ?? rawStats?.holdings_count ?? derivedHoldingsCount),
     buys,
     sells,
-  const buys = nonNegInt(rawStats?.buys ?? derivedBuys);
-  const sells = nonNegInt(rawStats?.sells ?? derivedSells);
     boughtUsd: finiteNonNeg(rawStats?.boughtUsd ?? rawStats?.bought_usd, MAX_USD) ?? derivedBoughtUsd,
     soldUsd: finiteNonNeg(rawStats?.soldUsd ?? rawStats?.sold_usd, MAX_USD) ?? derivedSoldUsd,
     holdingsUsd: finiteNonNeg(rawStats?.holdingsUsd ?? rawStats?.holdings_usd, MAX_USD) ?? derivedHoldingsUsd,
@@ -2870,7 +2878,6 @@ export function parseStateAddressSignatures(raw: unknown): ParsedStateAddressSig
   };
 }
 
-const STATE_BLOCK_TX_LIMIT = 160;
 const BASE64_DECODE = new Int8Array(128).fill(-1);
 {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -3305,7 +3312,9 @@ export function parseStateBlockDetail(
   const seen = new Set<string>();
   let totalValidSigs = 0;
 
-  for (const entry of list(obj.signatures)) {
+  // The state lists them twice: only with their signatures, and with how they ended.
+  const rows = list(obj.transactions);
+  for (const entry of rows.length ? rows : list(obj.signatures)) {
     let sig: string | null = null;
     let ok: boolean | null = null;
     let status: ExplorerTxStatus = "unknown";
@@ -3333,27 +3342,25 @@ export function parseStateBlockDetail(
     seen.add(sig);
     totalValidSigs += 1;
 
-    if (txs.length < STATE_BLOCK_TX_LIMIT) {
-      txs.push({
-        sig,
-        slot,
-        at: itemAt,
-        ok,
-        status,
-        execVerified,
-        kind: "other",
-        signer,
-        mint: null,
-        symbol: null,
-        sol: null,
-        usd: null,
-        origin: ORIGIN.NONE,
-        masked: ORIGIN.NONE,
-        maskKind: MASK_KIND.NONE,
-        units: null,
-        fee,
-      });
-    }
+    txs.push({
+      sig,
+      slot,
+      at: itemAt,
+      ok,
+      status,
+      execVerified,
+      kind: "other",
+      signer,
+      mint: null,
+      symbol: null,
+      sol: null,
+      usd: null,
+      origin: ORIGIN.NONE,
+      masked: ORIGIN.NONE,
+      maskKind: MASK_KIND.NONE,
+      units: null,
+      fee,
+    });
   }
 
   const txCount = nonNegIntOrNull(obj.txCount ?? obj.tx_count) ?? liveMeta?.txCount ?? totalValidSigs;
