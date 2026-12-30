@@ -613,3 +613,93 @@ test "Mayhem's agent is no holder, no sniper and in no bundle, however much it w
     assert paged(l, "/market/holders/${mint.text()}").contains("[\"${MAYHEM_AGENT.text()}\",3,1002000000.0,") && paged(l, "/market/holders/${mint.text()}").contains(",null,\"Mayhem agent\"]")
     assert !paged(l, "/market/bundles/${mint.text()}").contains(MAYHEM_AGENT.text()) && !paged(l, "/market/traders/${mint.text()}").contains(MAYHEM_AGENT.text())
 }
+
+/// What the books of a coin say about its groups, who has paid for whom, and what everybody has paid, got and sent on: every line with addresses, in a fixed order.
+priv fn notes_told(m: Market, mint: Key) -> str {
+    let .Some(place) = m.find(mint) else { return "nobody knows it" }
+    let c: view Coin = m.coins[place]
+    let lines: Vec<str> = []
+    for g in c.groups {
+        let line = "group ${g.slot} ${g.place} ${g.kind} ${g.near} ${g.at} ${g.txs} ${g.tips} ${g.tip} ${g.of} ${g.money} ${g.seals.len()} ${g.payers.len()}"
+        for b in g.buys { line = "$line, ${c.wallets[b.who.to_u64()].key.text()} ${b.coins} ${b.money} ${b.dollars} ${b.tx}" }
+        lines.push(move line)
+    }
+    for p in c.paid { lines.push("paid ${p.payer.text()} ${c.wallets[p.who.to_u64()].key.text()} ${p.units} ${p.times} ${p.at} ${p.slot} ${page_seal(p.seal)}") }
+    // Whoever meets a coin late has its curve in the books as well.
+    for w in c.wallets { if w.spot == 0 { lines.push("wallet ${w.key.text()} ${w.amount} ${w.buys} ${w.sells} ${w.paid} ${w.got} ${w.gave}") } }
+    for t in c.transfers {
+        lines.push("transfer ${c.wallets[t.from.to_u64()].key.text()} ${c.wallets[t.to.to_u64()].key.text()} ${t.amount} ${t.times} ${t.at} ${t.slot} ${page_seal(t.seal)}")
+    }
+    lines.sort_by(|a, b| std.Ord.cmp(a, b))
+    let out = "${c.noted} ${c.born_place} ${page_seal(c.born_seal)} ${c.forgotten} ${c.missed} ${c.whole}"
+    for one in lines { out = "$out\n$one" }
+    out
+}
+
+/// What happens to two coins from slot `from` on, before slot `to`. The second one is made in slot 1300.
+priv fn Live.plays(mut l: Live, mint: Key, other: Key, from: u64, to: u64) {
+    for slot in [1200u64, 1300, 1400, 1550, 1700] {
+        if slot < from || slot >= to { continue }
+        l.begins(slot)
+        if slot == 1200 {
+            l.buys(4, 5, 100, who(12), mint, TIP)
+            l.buys(5, 5, 100, who(14), mint, 0)
+            l.goes(9, 6, 100, [who(33)], 0, [bought(mint, who(33), 2_000_000, 100_000)], [gets(mint, LONA, 2_000_000)])
+        } else if slot == 1300 {
+            l.goes(10, 1, 100, [who(61), other], 0, [birth(other, who(61)), bought(other, who(61), 30_000_000_000_000, 1_000_000_000)], [gets(other, who(61), 30_000_000_000_000)])
+            l.buys(11, 1, 100, who(62), other, TIP)
+        } else if slot == 1400 {
+            l.goes(4, 6, 100, [who(3)], 0, [sold(mint, who(3), 500_000_000_000, 80_000_000)], [has(mint, who(3), 1_000_000_000_000, 500_000_000_000)])
+            l.goes(5, 7, 100, [who(3)], 0, [], [has(mint, who(3), 500_000_000_000, 300_000_000_000), gets(mint, who(31), 200_000_000_000)])
+        } else if slot == 1550 {
+            l.buys(6, 5, 100, who(16), mint, TIP)
+            l.buys(7, 5, 100, who(19), mint, 0)
+            l.buys(8, 8, 100, who(64), other, 0)
+        } else {
+            l.buys(2, 5, 100, who(20), mint, TIP)
+            l.buys(3, 5, 100, who(21), mint, 0)
+            l.goes(5, 6, 100, [who(33)], 0, [bought(mint, who(33), 3_000_000, 100_000)], [has(mint, LONA, 2_000_000, 5_000_000)])
+            l.goes(6, 7, 100, [who(3)], 0, [], [has(mint, who(3), 300_000_000_000, 200_000_000_000), has(mint, who(31), 200_000_000_000, 300_000_000_000)])
+            l.goes(7, 9, 100, [who(12)], 0, [sold(mint, who(12), 400_000_000_000, 50_000_000)], [has(mint, who(12), 1_000_000_000_000, 600_000_000_000)])
+        }
+        l.market.group_up()
+    }
+}
+
+/// The engine is there again in this slot, and reads how these coins stand.
+priv fn Live.is_back(mut l: Live, slot: u64, coins: [Key]) {
+    l.begins(slot)
+    for mint in coins {
+        put_curve(mut l.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, false)
+        put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+        let is = l.bank.store.account(mint) ?? Account { owner: TOKEN, lamports: 0, data: [], executable: false }
+        l.bank.store.put(mint, Account { owner: TOKEN_2022, lamports: is.lamports, data: is.data.clone(), executable: false })
+        if l.market.find(mint) is .None { let _ = l.adopt(mint, [], slot) }
+        if l.market.find(mint) is .Some(place) { assert l.market.confirm(l.bank.store, place) }
+    }
+}
+
+test "a graft knows who bought together while the engine was away, and what that cost only if one of the two has seen all of it" {
+    let (all, mint, _) = launch()
+    let other = who(60)
+    let base = all.market.snapshot()
+    let from = all.market.now
+    let (live, donor) = (tale_engine(base), tale_engine(base))
+    donor.is_back(1100, [mint])
+    donor.plays(mint, other, 1100, 1600)
+    donor.begins(1600)
+    live.is_back(1500, [mint, other])
+    live.plays(mint, other, 1500, 1800)
+    all.plays(mint, other, 1100, 1800)
+    for one in [mint, other] { assert notes_told(live.market, one) != notes_told(all.market, one) }
+    let whole = tale_again(live.market)
+    let done = whole.graft(tale_again(donor.market), from)?
+    assert done.joined == 2 && done.left == 0
+    for market in [tale_again(whole), move whole] {
+        for one in [mint, other] { assert notes_told(market, one) == notes_told(all.market, one) }
+        // Both have seen a part of the first one. The donor has seen all of the second one.
+        let (.Some(i), .Some(k)) = (market.find(mint), market.find(other)) else { assert false; return }
+        assert market.coins[i].groups.len() == 5 && market.coins[i].fees == std.u64.MAX && market.coins[k].groups.len() == 1
+        assert market.coins[k].fees == all.market.coins[all.market.find(other) ?? 0].fees && market.coins[k].fees > 0 && market.coins[k].fees != std.u64.MAX
+    }
+}

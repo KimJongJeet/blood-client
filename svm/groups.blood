@@ -557,7 +557,7 @@ priv fn Market.push_launch(mut m: Market, place: u64, steps: [Landed], buys: [De
 pub fn Coin.at_launch(c: Coin, slot: u64) -> bool { c.slot > 0 && slot >= c.slot && slot - c.slot <= GROUP_LAUNCH }
 
 /// Keeps a group. If there are too many, the one of the later ones for which the least was paid leaves.
-priv fn Coin.add_group(mut c: Coin, move g: CoinGroup) {
+fn Coin.add_group(mut c: Coin, move g: CoinGroup) {
     if c.groups.len() < GROUPS_MOST { c.groups.push(move g); return }
     let launch = c.at_launch(g.slot)
     let least = NO_PLACE
