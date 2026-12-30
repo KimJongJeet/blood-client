@@ -91,7 +91,7 @@ export function ExplorerSearch({ className = "" }: { className?: string }) {
   return (
     <div ref={around} className={`relative w-[calc(100vw-74px)] sm:w-[26rem] ${className}`}>
       <form onSubmit={submit} role="search" className="flex h-[58px] items-center gap-3 rounded-[14px] border border-white/20 bg-black/75 pl-4 pr-1.5 transition-colors focus-within:border-white/45">
-        <MagnifyingGlass size={22} weight="bold" aria-hidden className="shrink-0 text-white/60" />
+        <MagnifyingGlass size={22} weight="bold" aria-hidden className="shrink-0 text-white/60 max-sm:hidden" />
         <input
           ref={field}
           role="combobox"
@@ -110,14 +110,14 @@ export function ExplorerSearch({ className = "" }: { className?: string }) {
           placeholder="Address, block or coin"
           spellCheck={false}
           autoComplete="off"
-          className="h-full w-0 min-w-0 flex-1 bg-transparent text-[18px] text-bone outline-none placeholder:text-white/50"
+          className="h-full w-0 min-w-0 flex-1 bg-transparent text-[16px] text-bone outline-none sm:text-[18px] placeholder:text-white/50"
         />
         {text && (
           <button type="button" aria-label="Clear" onClick={() => { setText(""); field.current?.focus(); }} className="grid size-10 shrink-0 place-items-center rounded-[10px] text-white/60 transition-colors hover:text-white">
             <X size={19} weight="bold" />
           </button>
         )}
-        <button type="submit" disabled={!href && !coins.length} className="h-[46px] shrink-0 rounded-[11px] bg-blood px-5 text-[17px] font-[650] text-white transition-opacity disabled:opacity-50">Find it</button>
+        <button type="submit" disabled={!href && !coins.length} className="h-[46px] shrink-0 rounded-[11px] bg-blood px-4 text-[17px] sm:px-5 font-[650] text-white transition-opacity disabled:opacity-50">Find it</button>
       </form>
 
       {shown && (
