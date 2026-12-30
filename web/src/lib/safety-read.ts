@@ -196,7 +196,8 @@ export const MARKET_AUTHORITIES: ReadonlySet<string> = new Set(Object.keys(SIGNS
 const PUMP_CURVE_DISC = [0x17, 0xb7, 0xf8, 0x37, 0x60, 0xd8, 0xac, 0x60] as const;
 const PUMP_SWAP_POOL_DISC = [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc] as const;
 const CPMM_MIN_LP = 100n;
-const DEAD_PREFIX = /^dead/i;
+/** Somebody wrote this address by hand, and nobody has a key for it. One that only begins with "dead" anybody can have in seconds. */
+const NOBODYS = /1{20}$/;
 
 function matchesDisc(bytes: Uint8Array, disc: readonly number[]): boolean {
   if (bytes.length < disc.length) return false;
@@ -234,13 +235,13 @@ function formatPct(value: number): string {
   return Number.isInteger(oneDecimal) ? String(oneDecimal) : oneDecimal.toFixed(1);
 }
 
-/** Returns true if an address is a known burn sink (system program, incinerator, or dead* vanity sink). */
+/** Returns true if nobody can ever move what an address holds (system program, incinerator, or an address without a key). */
 export function isBurnAddress(address: string): boolean {
   if (!address) return false;
-  return BURN_ADDRESSES.has(address) || (address.length >= 32 && DEAD_PREFIX.test(address));
+  return BURN_ADDRESSES.has(address) || (address.length >= 32 && NOBODYS.test(address));
 }
 
-/** Returns true if a holder wallet or its owning on-chain program is a recognized LP/token locker, or one of the bank's own locks. */
+/** Returns true if a holder wallet or its owning on-chain program is a recognized LP/token locker, or one of our own coin's locks. */
 export function isLockAccount(owner: string, ownerProgram?: string | null): boolean {
   if (owner && (LOCK_PROGRAMS.has(owner) || LOCK_AUTHORITIES.has(owner) || LOCKS?.accounts.includes(owner))) return true;
   if (ownerProgram && LOCK_PROGRAMS.has(ownerProgram)) return true;

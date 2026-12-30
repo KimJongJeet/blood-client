@@ -17,7 +17,7 @@ let locked: Bank["locked"];
 async function readLock() {
   if (!LOCKS) return;
   try {
-    const { value } = await bloodGetMultipleAccounts([COIN, ...LOCKS.accounts]);
+    const { value } = await bloodGetMultipleAccounts([COIN, ...LOCKS.bank]);
     const [mint, ...accounts] = value;
     if (!mint || accounts.includes(undefined)) return;
     const held = accounts.map((account) => account && bytesOf(account)).filter((data) => data && data.length >= 72 && base58(data.subarray(0, 32)) === COIN);

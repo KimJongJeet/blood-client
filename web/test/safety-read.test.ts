@@ -434,6 +434,12 @@ test("classifyLpLock handles bonding curves, zero-supply PumpSwap burn, Raydium 
     { locked: 95, lockKind: "burned" },
   );
 
+  // Whoever wants an address that begins with "dead" has one in seconds, and can sell from it.
+  assert.deepEqual(
+    classifyLpLock({ lpMintSupply: 1_000n, holders: [{ owner: "deadDpxmKjWRdtAQQqBGyTVBLw3WJXJnEbKFoXJVPpuA", amount: 950n }, { owner: walletA, amount: 50n }] }),
+    { locked: 0, lockKind: "unlocked" },
+  );
+
   // Streamflow escrow PDA (detected via ownerProgram) + Raydium Lock authority PDA
   assert.deepEqual(
     classifyLpLock({
