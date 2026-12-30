@@ -47,7 +47,7 @@ Without `STATE_URL` and `NODE_URL` the site asks our public RPC for balances and
 | `/screener`, `/screener/[mint]` | The live list of coins, and a page for each with its chart, trades and holders, a map of who belongs together, and a box to trade it | Engine, node, RPC |
 | `/swap`, `/pools`, `/pools/[address]` | Swaps, and the pools of our own program: open one, add and take out liquidity | RPC, engine |
 | `/launchpad` | The coins of the launchpad, each a vessel that fills with blood. Its door is still shut: nobody can start one yet | Engine, RPC |
-| `/alpenglow`, `/zk` | Solana's next way to agree on blocks, and its compressed accounts: the trees they lie in, out of our own state. The page can prove a single one in the browser as soon as the RPC can read them, which it cannot yet | Node, state server |
+| `/alpenglow`, `/zk` | Solana's next way to agree on blocks, and its compressed accounts: the trees they lie in, out of our own state. The page proves a single one in the browser, if it was made since our node reads them | Node, state server |
 | `/studio` | Blood in the browser: write a program, compile and run it | Compiler |
 | `/bank` | Figures about the project's coin | The service at `HEART_URL`. Without it the page stays empty |
 | `/docs`, `/docs/[slug]` | How the node, the engine, the RPC and the swap program work | `lib/docs/`, `components/docs/` |

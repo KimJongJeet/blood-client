@@ -5,7 +5,8 @@
 
 use super::refusal::Refusal;
 use super::*;
-use crate::zk::accounts::{Answer, How, Progress, Proof, SPENT_SINCE};
+use crate::proof::encode_hex;
+use crate::zk::accounts::{Account, Answer, How, Progress, Proof, SPENT_SINCE};
 use base64::engine::general_purpose::STANDARD;
 
 type Key = [u8; 32];
@@ -58,14 +59,7 @@ impl RpcEngine {
                     let by = by.map(|by| json!({ "slot": by.slot, "signature": encode_signature(&by.signature) }));
                     Ok((value(read.to, Value::Null), Map::from_iter([("spent".to_string(), json!(by))])))
                 }
-                Answer::Unread { at, leaf } => Err(asked.refusal(format!(
-                    "This compressed account exists, as leaf {leaf} in {}. But our node knows what the accounts hold \
-                     only from the transactions of the slots {} to {}, and the one that made this account is not \
-                     among them or could not be read.",
-                    encode_pubkey(&at),
-                    read.from,
-                    read.to,
-                ))),
+                Answer::Unread { at, leaf } => Err(asked.unread(&at, leaf, &read)),
                 Answer::Unknown => Err(asked.unknown(&read)),
             }
         })
@@ -112,12 +106,20 @@ impl Asked<'_> {
         ))
     }
 
-    fn prove(&self) -> Result<(Proof, Option<Value>), Refusal> {
+    fn unread(&self, at: &Key, leaf: u32, read: &Progress) -> Refusal {
+        self.refusal(format!(
+            "This compressed account exists, as leaf {leaf} in {}. But our node knows what the accounts hold only from \
+             the transactions of the slots {} to {}, and the one that made this account is not among them or could not \
+             be read.",
+            encode_pubkey(at),
+            read.from,
+            read.to,
+        ))
+    }
+
+    fn prove(&self) -> Result<(Proof, Option<Box<Account>>), Refusal> {
         let (hash, at, leaf, account) = match self.look()? {
-            Answer::Here(account) => {
-                let made = &account.made;
-                (made.hash, made.at(), made.leaf, Some(account.to_json()))
-            }
+            Answer::Here(account) => (account.made.hash, account.made.at(), account.made.leaf, Some(account)),
             Answer::Unread { at, leaf } => (self.hash.unwrap_or_default(), at, leaf, None),
             Answer::Spent(Some(by)) => {
                 return Err(self.refusal(format!(
@@ -167,10 +169,13 @@ impl Asked<'_> {
         Ok(json!({ "context": { "apiVersion": RPC_API_VERSION, "slot": proof.slot }, "value": value }))
     }
 
-    /// The answer of `blood_getProof`: everything that is needed to compute the root of the tree from the contents of
-    /// the account.
+    /// The answer of `blood_getProof`: everything that is needed to compute the root of the tree from what the account
+    /// holds. What nobody can compute stands under `unverified`.
     pub fn bundle(&self) -> Result<Value, Refusal> {
         let (proof, account) = self.prove()?;
+        let Some(account) = account else {
+            return Err(self.unread(&proof.tree, proof.leaf, &self.read()?));
+        };
         let (nodes, root, seq) = match &proof.how {
             How::Way { nodes, root, seq } => (nodes, root, seq),
             How::InQueue { queue, at } => {
@@ -181,18 +186,35 @@ impl Asked<'_> {
                 )));
             }
         };
+        let contents = &account.made.contents;
         Ok(json!({
+            "proofVersion": 1,
+            "tier": "L1_POSEIDON_MERKLE_PROOF",
             "kind": "compressed_account",
-            "slot": proof.slot,
-            "poseidonProof": {
-                "stateTree": encode_pubkey(&proof.tree),
-                "leafHash": encode_pubkey(&proof.hash),
+            "compressedAccount": {
+                "hash": encode_pubkey(&proof.hash),
+                "tree": encode_pubkey(&proof.tree),
                 "leafIndex": proof.leaf,
+                "owner": encode_pubkey(&contents.owner),
+                "lamports": contents.lamports.to_string(),
+                "address": contents.address.map(|address| encode_pubkey(&address)),
+                "data": contents.data.as_ref().map(|data| json!({
+                    "discriminatorHex": encode_hex(&data.discriminator),
+                    "dataHash": encode_pubkey(&data.hash),
+                    "data": STANDARD.encode(&data.bytes),
+                })),
+            },
+            "poseidonProof": {
                 "siblings32B": nodes.iter().map(encode_pubkey).collect::<Vec<_>>(),
                 "onchainRoot": encode_pubkey(root),
-                "rootSeq": seq,
             },
-            "compressedAccount": account,
+            "unverified": {
+                "slot": proof.slot,
+                "rootSeq": seq,
+                "seq": account.made.seq,
+                "slotCreated": account.by.slot,
+                "signature": encode_signature(&account.by.signature),
+            },
         }))
     }
 }
@@ -204,11 +226,11 @@ mod tests {
     use super::super::tests::build_engine;
     use super::*;
     use crate::db::effects::tests::{effect, put_effects};
-    use crate::db::effects::Call;
+    use crate::db::effects::{Call, TOLD_WITHIN};
     use crate::proof::sha256;
     use crate::types::{StoredBlock, StoredTx};
     use crate::zk::accounts::tests::keep_older_nodes;
-    use crate::zk::accounts::{Account, ACCOUNT};
+    use crate::zk::accounts::ACCOUNT;
     use crate::zk::reader::Reader;
     use crate::zk::sample::{self, key, transaction, Sample};
     use crate::zk::{climb, Tree};
@@ -267,6 +289,27 @@ mod tests {
 
     const TRANSFERRED: &str = "3qmnvrTu6Wd4RvP22fgvG2JEg6VA9YoNYvxYmDvY1BNB";
     const CREATED: &str = "3qngVHVPyieAkdd6nqZJDDpuJdmw1CKogrbt4A7gUxjR";
+    /// Of a transaction that is not among the samples.
+    const UNREAD: &str = "2YkkD9Ci9cXrB4QL9zswB5FJjbow8TCMBmXF5YZ3Q2es";
+
+    /// The tests of `packages/verify` have the same answers, and a small tree as `getAccountInfo` tells it.
+    fn check_fixture(proof: &Value, waiting: &Value) {
+        let mut grown = sample::Grown::new();
+        (0..6).for_each(|leaf| grown.put(leaf, [leaf as u8 + 1; 32]));
+        let tree = grown.account(9, 4);
+        let served = json!({
+            "proof": proof,
+            "waiting": waiting,
+            "tree": { "owner": encode_pubkey(&tree.owner), "data": STANDARD.encode(&tree.data) },
+            "root": encode_pubkey(&grown.root),
+        });
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../packages/verify/fixtures/compressed-accounts.json");
+        if std::env::var_os("UPDATE_PROOF_FIXTURE").is_some() {
+            std::fs::write(file, serde_json::to_string_pretty(&served).unwrap() + "\n").unwrap();
+        }
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(served, kept, "write the file anew and run the tests of packages/verify");
+    }
 
     #[tokio::test]
     async fn accounts_out_of_older_blocks_are_read_and_told() {
@@ -308,13 +351,13 @@ mod tests {
         assert_eq!(bundle["kind"], "compressed_account");
         assert_eq!(bundle["poseidonProof"]["siblings32B"], value["proof"]);
         assert_eq!(bundle["poseidonProof"]["onchainRoot"], value["root"]);
-        assert_eq!(bundle["compressedAccount"]["data"]["discriminatorHex"], "0200000000000000");
 
         // The account with an address waits in a queue. Light takes its place there as proof.
         let address = "14QcGm3yqXFPTd6zvEBSdWFeckxArwfwY6gBgRknxEa1";
         let answer = call(&rpc, "getCompressedAccount", json!([{ "address": address }])).await;
         let value = &answer["result"]["value"];
         assert_eq!((value["hash"].as_str(), value["address"].as_str()), (Some(CREATED), Some(address)));
+        check_fixture(&bundle, value);
         let answer = call(&rpc, "getCompressedAccountProof", by_hash(CREATED)).await;
         let value = &answer["result"]["value"];
         assert_eq!((value["proveByIndex"].as_bool(), &value["proof"], &value["root"]), (Some(true), &json!([]), &Value::Null));
@@ -325,6 +368,12 @@ mod tests {
         assert!(why["message"].as_str().unwrap().contains("waits in the queue"), "{why}");
         assert_eq!(why["data"]["upToSlot"], 487_874_100u64);
 
+        // Of one that our node has not read it knows the way, but not what it holds.
+        let unread = json!([{ "type": "compressedAccount", "hash": UNREAD }]);
+        assert!(call(&rpc, "getCompressedAccountProof", by_hash(UNREAD)).await["result"]["value"]["proof"].is_array());
+        let why = call(&rpc, "blood_getProof", unread).await["error"].take();
+        assert!(why["message"].as_str().unwrap().contains("exists, as leaf 60124247 in smt1"), "{why}");
+
         // One that is spent is told with `null`, as everywhere, and by whom beside it.
         let spent = "mUm6LhH8XxPkZc5CzSygjkM722GcJYYuHjCzD6nUpg9";
         let answer = call(&rpc, "getCompressedAccount", by_hash(spent)).await;
@@ -334,8 +383,7 @@ mod tests {
         assert!(why["message"].as_str().unwrap().contains("was spent in slot 487868620"), "{why}");
 
         // One that our node has not read, but whose hash stands in the tree, and one that it knows nothing of.
-        let unread = "2YkkD9Ci9cXrB4QL9zswB5FJjbow8TCMBmXF5YZ3Q2es";
-        for (hash, says) in [(unread, "exists, as leaf 60124247 in smt1"), (address, "An older one may well exist")] {
+        for (hash, says) in [(UNREAD, "exists, as leaf 60124247 in smt1"), (address, "An older one may well exist")] {
             let why = call(&rpc, "getCompressedAccount", by_hash(hash)).await["error"].take();
             assert!(why["message"].as_str().unwrap().contains(says), "{why}");
             assert_eq!(why["data"], json!({
@@ -458,7 +506,8 @@ mod tests {
         let (rpc, db, _dir) = build_engine(engine(&samples).await, "");
         let (rpc, zk) = (Arc::new(rpc), Arc::new(ZkWatcher::new()));
         rpc.attach_zk(Arc::clone(&zk));
-        let newest = all.trees.iter().map(|(_, row)| row.slot).max().unwrap();
+        // So late that nobody tells any more what they did in their blocks.
+        let newest = all.trees.iter().map(|(_, row)| row.slot).max().unwrap() + TOLD_WITHIN;
         db.put_accounts_batch(&all.tables).unwrap();
         record_blocks(&db, &samples, newest);
         snapshot(&db, newest, &all.trees);

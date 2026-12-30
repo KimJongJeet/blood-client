@@ -36,8 +36,8 @@ const OTHERS: readonly (readonly [name: string, params: string, says: string])[]
   ["blood_getSchedule", "", "The epoch of our leader schedule."],
   ["blood_getLive", "", "Slot, peers and blocks of our node."],
   ["blood_getExplorerOverview", "", "The newest blocks and transactions."],
-  ["getCompressedAccount", "{ hash } or { address }", "A compressed account. Nothing yet."],
-  ["getCompressedAccountProof", "{ hash }", "Its Merkle path. Nothing yet."],
+  ["getCompressedAccount", "{ hash } or { address }", "A compressed account of Light, if it was made since our node reads them."],
+  ["getCompressedAccountProof", "{ hash } or { address }", "Its way to a root of its tree, or its place in the queue."],
   ["blood_verifyGroth16", "{ proof, publicInputs, verifyingKey }", "Whether a proof over BN254 holds."],
 ];
 

@@ -1401,7 +1401,30 @@ export interface EpochInclusionProof {
   branch20B: readonly BranchStepInput[];
 }
 
+/**
+ * What you have asked for. The server chooses which proof it sends, and a valid one of something else is no answer to your
+ * question. All that is named here has to be in the proof and the same there, or the proof is refused.
+ */
+export interface ExpectedAnswer {
+  /** The account of an `account` receipt. */
+  pubkey?: BytesInput;
+  /** How old an `account` receipt may be, in milliseconds by the clock of this computer. */
+  maxAgeMs?: number;
+  /** The transaction of a `tx` proof. */
+  signature?: BytesInput;
+  /** The compressed account, by its hash. */
+  hash?: BytesInput;
+  /** The compressed account, by its address. */
+  address?: BytesInput;
+  /** The slot of the block, or the one at which an `account` receipt was made. */
+  slot?: U64Input;
+  blockId?: BytesInput;
+  blockhash?: BytesInput;
+}
+
 export interface VerifyBloodProofOptions {
+  /** What you have asked for. Without it, a valid proof of anything else is valid. */
+  expected?: ExpectedAnswer;
   /**
    * Pinned expected Solana leader pubkey(s) or active epoch validator roster
    * authorized to sign Tier-1 `block` / `blockhash` / `transaction` / `tx` FEC seals.
@@ -1711,6 +1734,50 @@ function parsePinnedKeyList(
     }
   }
   return { provided: true, keys, error: null };
+}
+
+const inBase58 = (length: number) => (value: unknown) => encodeBase58(decodeBytes(value as BytesInput, length));
+
+/** What `expected` can name: where it stands in a proof, and how it is read. The other checks bind each of these fields. */
+const EXPECTED = new Map<string, { of: (proof: BloodProofBundle) => unknown; read: (value: unknown) => string }>([
+  ["pubkey", { of: (proof) => proof.pubkey, read: inBase58(32) }],
+  ["signature", { of: (proof) => proof.txSignature, read: inBase58(64) }],
+  ["hash", { of: (proof) => proof.compressedAccount?.hash, read: inBase58(32) }],
+  ["address", { of: (proof) => proof.compressedAccount?.address, read: inBase58(32) }],
+  ["slot", { of: (proof) => proof.slot, read: (value) => String(parseU64(value, "slot")) }],
+  ["blockId", { of: (proof) => proof.blockId, read: inBase58(32) }],
+  ["blockhash", { of: (proof) => proof.lastBlockhash ?? proof.blockhash, read: inBase58(32) }],
+]);
+
+/** Compares one thing that somebody has asked for with what the proof is about. */
+function compareExpected(proof: BloodProofBundle, what: string, wanted: unknown): VerificationCheck {
+  const started = nowMs();
+  const answer = (ok: boolean, detail: string, values: Pick<VerificationCheck, "computed" | "expected"> = {}) => ({
+    name: `expected_${what}`,
+    ok,
+    elapsedMs: roundMs(nowMs() - started),
+    detail: ok ? detail : `NOT_THE_ANSWER: ${detail}`,
+    ...values,
+  });
+  try {
+    if (wanted === undefined || wanted === null) throw new Error(`options.expected.${what} is empty`);
+    if (what === "maxAgeMs") {
+      if (typeof wanted !== "number" || !(wanted >= 0)) throw new Error("options.expected.maxAgeMs has to be a number of milliseconds");
+      if (!proof.receipt) throw new Error(`This ${proof.kind} proof does not say when it was made`);
+      const age = Date.now() - Number(parseU64(proof.receipt.timestampMs, "receipt.timestampMs"));
+      const detail = `The receipt is ${age} ms old by the clock of this computer, ${wanted} are allowed`;
+      return answer(Math.abs(age) <= wanted, detail, { computed: String(age), expected: String(wanted) });
+    }
+    const known = EXPECTED.get(what);
+    if (!known) throw new Error(`options.expected.${what} is nothing that a proof can be compared with`);
+    const found = known.of(proof);
+    if (found === undefined || found === null) throw new Error(`This ${proof.kind} proof has no ${what}`);
+    const [computed, expected] = [known.read(found), known.read(wanted)];
+    const ok = computed === expected;
+    return answer(ok, `This is${ok ? "" : " not"} the ${what} that you have asked for`, { computed, expected });
+  } catch (err) {
+    return answer(false, err instanceof Error ? err.message : "It cannot be compared");
+  }
 }
 
 function resolveAliasedBytes(
@@ -2236,6 +2303,7 @@ async function verifyCompressedAccount(
  *   `options.trustedAttestationPubkeys` (or explicit `allowUntrustedSelfSigned: true` for tests).
  * - A block or transaction proof of version 2 is refused with `trustLevel: "not_proven"`, and so is a
  *   receipt whose only fault is that its anchor is one.
+ * - With `options.expected` a proof of anything but what you have asked for is refused (`NOT_THE_ANSWER`).
  */
 export async function verifyBloodProof(
   proof: BloodProofBundle,
@@ -3019,9 +3087,10 @@ export async function verifyBloodProof(
             detail: `MISSING_L1_BLOCK_ANCHOR: anchorSlot ${anchorSlotVal.toString()} > 0 requires an authenticated l1BlockAnchor`,
           });
         } else {
+          // The anchor is the proof of a block, nobody has asked for it.
           const anchorVerdict = await verifyBloodProof(
             proof.l1BlockAnchor as BloodProofBundle,
-            options,
+            { ...options, expected: undefined },
           );
           for (const c of anchorVerdict.checks) {
             checks.push({
@@ -3222,6 +3291,23 @@ export async function verifyBloodProof(
         computed: encodeBase58(root),
       });
     }
+  }
+
+  // ==========================================================================
+  // Is it the answer to the question?
+  // ==========================================================================
+  if (options?.expected !== undefined) {
+    const { expected } = options;
+    const named = typeof expected === "object" && expected !== null ? Object.entries(expected) : [];
+    if (named.length === 0) {
+      checks.push({
+        name: "expected",
+        ok: false,
+        elapsedMs: 0,
+        detail: "NOT_THE_ANSWER: options.expected names nothing. It has to be an object such as { pubkey }",
+      });
+    }
+    for (const [what, wanted] of named) checks.push(compareExpected(proof, what, wanted));
   }
 
   if (checks.length === 0) {

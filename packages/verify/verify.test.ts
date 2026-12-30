@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import {
   BLOOD_MAINNET_ATTESTATION_PUBKEY,
   type BloodProofBundle,
@@ -16,6 +16,7 @@ import {
   encodeBloodProofReceiptV2,
   encodeHex,
   type EntrySetInput,
+  type ExpectedAnswer,
   extractBlockIdBranch,
   extractMerkleBranch,
   keccak256,
@@ -392,6 +393,16 @@ async function proveTransaction(
 /** A real compressed account, one that waits in a queue, and a small tree, as state/src/rpc/compressed.rs tells them. */
 async function compressedAccounts(): Promise<any> {
   return JSON.parse(await readFile(new URL("./fixtures/compressed-accounts.json", import.meta.url), "utf8"));
+}
+
+/** The root that a compressed account and the nodes beside its way lead to. */
+function rootAbove({ compressedAccount: account, poseidonProof: way }: any): string {
+  let node = decodeBase58(account.hash);
+  way.siblings32B.forEach((sibling: string, level: number) => {
+    const isRight = Math.floor(account.leafIndex / 2 ** level) % 2 === 1;
+    node = isRight ? poseidonHash(decodeBase58(sibling), node) : poseidonHash(node, decodeBase58(sibling));
+  });
+  return encodeBase58(node);
 }
 
 /** The step of a verdict that failed, and why. */
@@ -1540,6 +1551,90 @@ test("SECURITY: fail-closed authority pinning, epoch root pinning, and 09a6eca o
   assert.equal(emptyRes.trustLevel, "untrusted_rejected");
 });
 
+test("EXPECTED: a valid proof of something else than what was asked for is refused", async () => {
+  const fx = await buildProofSuite();
+  // The real one has no address. So there is a second one with an address, and with the root that it leads to.
+  const { proof: compressed, waiting } = await compressedAccounts();
+  const named = structuredClone(compressed);
+  named.compressedAccount.address = waiting.address;
+  named.compressedAccount.hash = encodeBase58(computeCompressedAccountHash(named.compressedAccount));
+  named.poseidonProof.onchainRoot = rootAbove(named);
+  const pins = { ...fx.pinnedOpts, trustedOnchainRoots: [compressed, named].map((proof) => proof.poseidonProof.onchainRoot) };
+  const ask = (proof: BloodProofBundle, expected: unknown) => verifyBloodProof(proof, { ...pins, expected: expected as ExpectedAnswer });
+  const refused = async (proof: BloodProofBundle, expected: unknown, why: RegExp) => {
+    const verdict = await ask(proof, expected);
+    assert.equal(verdict.valid, false, `${proof.kind} ${Object.keys(Object(expected))}`);
+    assert.equal(verdict.trustLevel, "untrusted_rejected");
+    assert.match(failure(verdict), why);
+  };
+
+  // Each kind of proof with all that can be asked of it.
+  const { blockId, lastBlockhash: blockhash } = fx.blockProof;
+  const block = { slot: fx.slot, blockId, blockhash };
+  const asked: [BloodProofBundle, Record<string, unknown>][] = [
+    [fx.accountProof, { pubkey: fx.accountProof.pubkey, slot: String(fx.accountProof.slot) }],
+    [fx.absentAccountProof, { pubkey: fx.absentAccountProof.pubkey }],
+    [fx.singleTxProof, { signature: fx.singleTxProof.txSignature, ...block }],
+    [fx.splitTxProof, { signature: decodeBase58(String(fx.splitTxProof.txSignature)) }],
+    [fx.blockProof, { ...block, slot: BigInt(fx.slot) }],
+    [compressed, { hash: compressed.compressedAccount.hash }],
+    [named, { hash: named.compressedAccount.hash, address: waiting.address }],
+  ];
+  for (const [proof, expected] of asked) {
+    const verdict = await ask(proof, expected);
+    assert.equal(verdict.valid, true, failure(verdict));
+    assert.equal(verdict.trustLevel, "trusted_pinned");
+    const compared = verdict.checks.filter((check) => check.name.startsWith("expected_"));
+    assert.deepEqual(compared.map((check) => check.name), Object.keys(expected).map((what) => `expected_${what}`));
+
+    // One of them is another one: that alone is enough, and it is said which.
+    for (const [what, wanted] of Object.entries(expected)) {
+      const other = what === "slot" ? BigInt(wanted as bigint) + 1n : flipBase58Bit(typeof wanted === "string" ? wanted : encodeBase58(wanted as Uint8Array), 5);
+      await refused(proof, { ...expected, [what]: other }, new RegExp(`^expected_${what}: NOT_THE_ANSWER: This is not the ${what} `));
+    }
+    // And what only another kind of proof has is missing in this one.
+    for (const [what, wanted] of asked.flatMap(([, others]) => Object.entries(others)).filter(([what]) => !(what in expected) && !(what in block))) {
+      await refused(proof, { [what]: wanted }, new RegExp(`^expected_${what}: NOT_THE_ANSWER: This ${proof.kind} proof has no ${what}$`));
+    }
+  }
+  await refused(fx.singleTxProof, { signature: fx.splitTxProof.txSignature }, /^expected_signature: NOT_THE_ANSWER: /);
+  await refused(compressed, { slot: 1 }, /This compressed_account proof has no slot/);
+
+  // The right question does not make a wrong proof right.
+  assert.equal((await ask({ ...fx.accountProof, lamports: "1" }, { pubkey: fx.accountProof.pubkey })).valid, false);
+
+  // A question with a mistake in it compares nothing, so nothing is the answer to it.
+  const { pubkey } = fx.accountProof;
+  for (const [mistake, why] of [
+    [{}, /names nothing/], [null, /names nothing/], [pubkey, /names nothing/], [{ pubkey: undefined }, /options\.expected\.pubkey is empty/],
+    [{ pubKey: pubkey }, /options\.expected\.pubKey is nothing/], [{ constructor: pubkey }, /is nothing/], [{ pubkey, owner: pubkey }, /is nothing/],
+    [{ pubkey: "short" }, /Expected 32 bytes/], [{ slot: "soon" }, /slot must be/],
+  ] as const) {
+    await refused(fx.accountProof, mistake, why);
+  }
+});
+
+test("EXPECTED: a receipt that is older than allowed is refused, and so is one from the future", async () => {
+  const fx = await buildProofSuite();
+  const { pubkey, receipt } = fx.accountProof;
+  const at = async (ms: number, proof: BloodProofBundle, maxAgeMs: unknown = 60_000) => {
+    mock.timers.enable({ apis: ["Date"], now: Number(receipt!.timestampMs) + ms });
+    try {
+      const verdict = await verifyBloodProof(proof, { ...fx.pinnedOpts, expected: { pubkey, maxAgeMs: maxAgeMs as number } });
+      return verdict.valid || failure(verdict);
+    } finally {
+      mock.timers.reset();
+    }
+  };
+  assert.equal(await at(60_000, fx.accountProof), true);
+  assert.equal(await at(-60_000, fx.accountProof), true);
+  assert.match(String(await at(60_001, fx.accountProof)), /^expected_maxAgeMs: NOT_THE_ANSWER: The receipt is 60001 ms old by the clock/);
+  assert.match(String(await at(-60_001, fx.accountProof)), /^expected_maxAgeMs: NOT_THE_ANSWER: The receipt is -60001 ms old/);
+  for (const mistake of ["60000", NaN, -1]) assert.match(String(await at(0, fx.accountProof, mistake)), /maxAgeMs has to be a number/);
+  const verdict = await verifyBloodProof(fx.blockProof, { ...fx.pinnedOpts, expected: { maxAgeMs: Infinity } });
+  assert.match(failure(verdict), /^expected_maxAgeMs: NOT_THE_ANSWER: This block proof does not say when it was made/);
+});
+
 test("POSEIDON AND KECCAK: what WebCrypto does not have gives what other implementations give", () => {
   const number = (value: number): Uint8Array => decodeHex(value.toString(16).padStart(64, "0"));
   // circomlib, and Solana's own example.
@@ -1696,12 +1791,7 @@ test("FORGERY: a compressed account that somebody makes up leads to a root that 
   assert.match(failure(await verifyBloodProof(forged, options)), /^compressed_account_leaf: /);
   account.hash = encodeBase58(computeCompressedAccountHash(account));
   assert.match(failure(await verifyBloodProof(forged, options)), /^poseidon_state_root: /);
-  let node = decodeBase58(account.hash);
-  way.siblings32B.forEach((sibling: string, level: number) => {
-    const isRight = Math.floor(account.leafIndex / 2 ** level) % 2 === 1;
-    node = isRight ? poseidonHash(decodeBase58(sibling), node) : poseidonHash(node, decodeBase58(sibling));
-  });
-  way.onchainRoot = encodeBase58(node);
+  way.onchainRoot = rootAbove(forged);
   const verdict = await verifyBloodProof(forged, options);
   assert.equal(verdict.trustLevel, "untrusted_rejected");
   assert.match(failure(verdict), /^trusted_poseidon_root: UNTRUSTED_SIGNER/);

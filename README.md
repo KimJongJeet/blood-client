@@ -60,9 +60,9 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 
 | | |
 | --- | --- |
-| **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>Every transaction of every block, run by our own engine, and the prices of coins out of that<br>Which wallets bought a coin together, each time with the transaction<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs of blocks and transactions that your browser checks by itself<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
+| **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>Every transaction of every block, run by our own engine, and the prices of coins out of that<br>Which wallets bought a coin together, each time with the transaction<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs that your browser checks by itself: of blocks, of transactions, and of compressed accounts that were made since our node reads them<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
 | **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
-| **Not yet** | A bank hash of our own that matches the chain's, and with it a result for every transaction that needs nobody else's word<br>Proofs of compressed accounts: our RPC cannot read those yet<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
+| **Not yet** | A bank hash of our own that matches the chain's, and with it a result for every transaction that needs nobody else's word<br>Compressed accounts that were made before our node read them<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
 
 A block brings transactions, but not how they ended. Our engine runs them, but it holds only the accounts that blocks have named since it began, so the RPC does not take its word for a result. The validators' snapshots tell it about a minute later, and it counts once two of them say the same. Until then `getTransaction` answers with `meta: null`, and `getSignatureStatuses` with `null`, as for a transaction that is in no block. With `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known. After that, `meta` has the error and the fee. Balances and logs are not recorded, so they stay empty. What is not known is never shown as a success.
 
@@ -98,13 +98,14 @@ GitHub does not know `.blood` files yet, so its language bar shows only Rust and
 
 ## Proofs
 
-The RPC can prove a part of what it says, and [`@bloodclient/verify`](packages/verify) checks it on your side:
+The RPC can prove a part of what it says, and [`packages/verify`](packages/verify) checks it on your side. It is one file to copy, and not on npm:
 
 - **Blocks and blockhashes:** the shreds that end the block, with their Merkle path up to the signature of the slot's leader.
 - **Transactions:** the shreds from the start of their entries on, so that you read the transaction at its place yourself. It shows that the transaction is in the block, not that it succeeded.
+- **Compressed accounts of Light:** the data and the way from their leaf up to a root of the state tree. Its account on the chain has the same root.
 - **Accounts:** a receipt with our signature. Solana has no short proof for a single account, so this one does not prove that the value is right. It proves that we said it, for that slot. The key is `5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm`.
 
-The package refuses every signer that you have not named. Name the leader of the slot from a schedule that is not ours, and you need not trust us. [`/verify-rpc`](https://bloodclient.app/verify-rpc) shows it at work.
+The package refuses every signer that you have not named. Name the leader of the slot from a schedule that is not ours, and the roots of a tree from a node that is not ours, and you need not trust us. [`/verify-rpc`](https://bloodclient.app/verify-rpc) shows it at work.
 
 ## The JIT
 
