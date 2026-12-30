@@ -4095,7 +4095,11 @@ mod tests {
     async fn what_a_layer_settles_in_the_meantime_is_not_looked_up_any_more() {
         let (bench, peer, next) = in_doubt_after_a_gap().await;
         peer.archive.trouble([Trouble::SilentAfter(1_500_000); 6]);
-        let running = bench.start();
+        let bootstrap = bench.bootstrap();
+        let running = {
+            let bootstrap = Arc::clone(&bootstrap);
+            tokio::spawn(async move { bootstrap.run(false).await })
+        };
         while peer.archive.sent.load(Ordering::Relaxed) < 1_500_000 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -4110,6 +4114,9 @@ mod tests {
         assert_eq!(peer.archive.seen().len(), requests);
         assert!(peer.archive.sent.load(Ordering::Relaxed) < peer.archive.bytes.lock().unwrap().len() as u64);
         assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (next + 200, Some(7)));
+        // Neither the archive nor its peer has done anything wrong.
+        assert!(bootstrap.broken.lock().unwrap().is_empty());
+        assert!(bootstrap.letdowns.lock().unwrap().is_empty());
         running.abort();
     }
 
