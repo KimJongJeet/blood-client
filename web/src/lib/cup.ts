@@ -1,0 +1,66 @@
+// A pale hand that holds a glass into the rain.
+
+import { type Field, drawn } from "./pixels";
+
+const HAND = drawn(`
+..........da..................
+..........da..................
+.........bdda.................
+.....db..bdda.................
+....dddc..da..................
+....dddb.8ddddddcb5...........
+....cddb.9cddddddccb5.........
+....cddb5.9bcccccccccb5.......
+....bddcb8ddddddcb5bccb5......
+.....cddb9cddddddcccbccb5.....
+.....bcdb59bccccccccabccb5....
+......bcb8ddddddcb5bcabcb5....
+.......b59cddddddcccbcabcb5...
+........5.9bcccccccccabbcb5...
+.........8dddddcb5bccbabcb5...
+.........9cddddccccbccbabb5...
+..........9bccccccccbbbabdd...
+...........5999aaabbbbabdddcd.
+.............5559aaabbdddcdcdb
+................599addcdcdbdcd
+.................ddcdcdbdcdb6.
+................dcdbdcdbd66...
+................6bdcdb66......
+.................66655........
+`);
+
+/** Half the width of the glass, row by row, from the rim down. */
+const BOWL = [11, 11, 11, 11, 11, 11, 10, 10, 9, 8, 7, 5, 3];
+/** How high all of it stands above the lower edge of the picture. */
+export const CUP = { half: 11, high: 41 };
+
+/** `x` is the middle of the glass and `y` its rim. `full` goes from 0 to 1, and `shine` is how much it lights up. */
+export function cup(field: Field, x: number, y: number, full: number, shine: number, seconds: number) {
+  const stem = y + BOWL.length - 1;
+  // The sleeve goes out of the picture at the lower edge.
+  for (let k = 19; stem + k < field.height; k++) {
+    const [from, to] = [x + k - 16, x + k + 1];
+    field.rect(from, stem + k, to - from + 1, 1, 1);
+    field.dot(from, stem + k, 7);
+    field.dot(from + 1, stem + k, 3);
+    field.dot(to, stem + k, 8);
+  }
+  field.lay(HAND, x - 10, stem);
+  const level = Math.round((1 - full) * (BOWL.length - 1));
+  for (let k = 0; k < BOWL.length; k++) {
+    const half = BOWL[k];
+    const red = k >= level && full > 0;
+    for (let i = -half; i <= half; i++) {
+      const edge = Math.abs(i) === half || k === BOWL.length - 1;
+      const wave = red && k === level && (i + Math.floor(seconds * 6)) % 5 < 2;
+      if (edge) field.dot(x + i, y + k, shine > 0 ? 13 : i < 0 ? 12 : 10);
+      else if (red) field.dot(x + i, y + k, k === level ? (wave ? 10 : 9) : i < -half + 3 ? 9 : i > half - 3 ? 6 : shine > 0 ? 9 : 7);
+      else field.dot(x + i, y + k, i === -half + 2 ? 5 : 1);
+    }
+  }
+  // The far side of the rim.
+  for (let i = 1 - BOWL[0]; i < BOWL[0]; i++) field.dot(x + i, y, level > 0 ? 9 : 10);
+  // Where the light of the clock sits on the glass.
+  field.rect(x - 8, y + 3, 1, 4, 13);
+  field.dot(x - 7, y + 8, 12);
+}

@@ -1,29 +1,18 @@
 "use client";
 
-import {
-  ArrowUpRight,
-  Check,
-  Copy,
-  Pause,
-  Play,
-  Trash,
-} from "@phosphor-icons/react";
-import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Banner } from "@/components/Banner";
-import {
-  CopyHashButton,
-  ExplorerSection,
-} from "@/components/explorer/ExplorerParts";
-import {
-  bloodSocket,
-  type BloodStateSnapshot,
-  getBloodStateSnapshot,
-  subscribeBloodState,
-} from "@/lib/blood-socket";
+import NumberFlow from "@number-flow/react";
+import { Check, Copy } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { Figures } from "@/components/Figures";
+import { Fold } from "@/components/Fold";
+import { VenueMark } from "@/components/icons/BrandIcons";
+import { TerminalGlyph } from "@/components/icons/TerminalIcons";
+import { Panorama } from "@/components/Panorama";
+import { ARRIVALS_URL, Echo, pace, readArrivals } from "@/lib/arrivals";
 import { toClipboard } from "@/lib/clipboard";
 import { atNode } from "@/lib/door";
-import { count, short } from "@/lib/format";
+import { Downpour } from "@/lib/downpour";
+import { ORIGIN } from "@/lib/trade-origin";
 
 // --- PURE_TESTABLE_BEGIN ---
 
@@ -566,860 +555,118 @@ export function formatEntryBytes(bytes: number | null): string {
 
 // --- PURE_TESTABLE_END ---
 
-const SHREDS_HERO_ART = `
-........................
-..cccccccccccccccccccc..
-..c111111111111111111c..
-..c18818811111dd11dd1c..
-..c18818811a11dd11dd1c..
-..c11111111a111111111c..
-..c1991991aaa1cc11cc1c..
-..c19919911a11cc11cc1c..
-..cbbbbbbbbbbbbbbbbbbc..
-..c111111111111111111c..
-..c1d9118888888811dd1c..
-..c111111111111111111c..
-..c1888811999911aaaa1c..
-..c111111111111111111c..
-..bbbbbbbbbbbbbbbbbbbb..
-......cc........cc......
-.....c88c......c88c.....
-....c89a8c....c89a8c....
-.....c88c......c88c.....
-......cc........cc......
-........................
-........................`;
+const POLL_MS = 1_100;
+/** Seconds between a shred that comes in and its drop, so that no answer is late for its rain. */
+const BEHIND = 2.4;
 
-const LANG_TABS: readonly { key: MigrationLang; label: string }[] = [
-  { key: "rust", label: "Rust (tonic)" },
-  { key: "typescript", label: "TypeScript (@grpc/grpc-js)" },
-  { key: "grpcurl", label: "grpcurl" },
-];
-
-const TRADING_CORE_IDS = ["pumpfun", "pumpswap", "raydium", "meteora"] as const;
-const MAX_TABLE_ROWS = 20;
-const SHREDS_POLL_MS = 2_000;
-const LIVE_SLOT_POLL_MS = 3_500;
-
-function parseSlotNotification(raw: string): { slot: number; parent: number | null } | null {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    const msg = asObj(parsed);
-    if (!msg || msg.method !== "slotNotification") return null;
-    const params = asObj(msg.params);
-    const result = asObj(params?.result);
-    const slot = asNonNegInt(result?.slot);
-    if (slot === null || slot <= 0) return null;
-    return { slot, parent: asNonNegInt(result?.parent) };
-  } catch {
-    return null;
-  }
-}
-
-function compactCount(value: number): string {
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
-  return String(Math.round(value));
-}
-
-function leadBarPct(leadMs: number | null, maxLeadMs: number): number {
-  if (leadMs === null || !Number.isFinite(leadMs) || leadMs <= 0) return 0;
-  return Math.max(8, Math.min(100, Math.round((leadMs / Math.max(maxLeadMs, 1)) * 100)));
-}
-
-/**
- * Post-Jito-sunset drop-in ShredStream workbench (`/shreds`).
- * Polls `https://rpc.bloodclient.app/v1/shreds` for real FEC entry batches and live counters.
- * Never fabricates bandwidth percentages, byte counts, or arrival lead times.
- */
+/** The pieces of every block as our node gets them: a rain to catch, and the address where a program catches it. */
 export function ShredStreamClient() {
-  const [selectedPrograms, setSelectedPrograms] = useState<string[]>([
-    ...TRADING_CORE_IDS,
-  ]);
-  const [langTab, setLangTab] = useState<MigrationLang>("rust");
-  const [paused, setPaused] = useState(false);
-  const [copiedHeader, setCopiedHeader] = useState(false);
-  const [copiedSnippet, setCopiedSnippet] = useState(false);
-
-  const [telemetry, setTelemetry] = useState<ShredsTelemetry | null>(null);
-  const [live, setLive] = useState(false);
-  const [marks, setMarks] = useState<StreamMark[]>([]);
-  const [liveSlot, setLiveSlot] = useState<number>(0);
-  const [liveNodes, setLiveNodes] = useState<number>(0);
-  const [liveRttMs, setLiveRttMs] = useState<number | null>(null);
-  const [entries, setEntries] = useState<ShredFecEntry[]>([]);
-
-  const pausedRef = useRef(paused);
-  const copyHeaderTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const copySnippetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [rain] = useState(() => new Downpour());
+  const [seen, setSeen] = useState<{ pace: number | null; took: number | null }>({ pace: null, took: null });
+  const [caught, setCaught] = useState(0);
 
   useEffect(() => {
-    pausedRef.current = paused;
-  }, [paused]);
-
-  useEffect(() => {
-    return () => {
-      clearTimeout(copyHeaderTimerRef.current);
-      clearTimeout(copySnippetTimerRef.current);
-    };
-  }, []);
-
-  const mergeEntries = useCallback((incoming: readonly ShredFecEntry[]) => {
-    if (pausedRef.current || incoming.length === 0) return;
-    setEntries((prev) => {
-      const byId = new Map<string, ShredFecEntry>();
-      for (const row of incoming) {
-        byId.set(row.id, row);
-      }
-      for (const row of prev) {
-        if (!byId.has(row.id)) byId.set(row.id, row);
-      }
-      return [...byId.values()]
-        .sort((a, b) => (b.slot !== a.slot ? b.slot - a.slot : b.fecSet - a.fecSet))
-        .slice(0, MAX_TABLE_ROWS);
-    });
-  }, []);
-
-  // 1. Live WebSocket `slotSubscribe` + `bloodStateSubscribe` strictly for live chain head slot.
-  useEffect(() => {
-    let cancelled = false;
-    let slotSubId: number | null = null;
-    let slotReqId: number | null = null;
-    let activeTransport: {
-      readonly readyState: number;
-      send: (data: string) => void;
-      nextId: () => number;
-    } | null = null;
-
-    const applySnapshot = (snap: BloodStateSnapshot) => {
-      if (cancelled) return;
-      if (snap.slot !== null && snap.slot > 0) {
-        setLiveSlot((prev) => Math.max(prev, snap.slot!));
-      }
-      const liveRec = asObj(snap.live);
-      if (liveRec) {
-        const nodes = asNonNegInt(liveRec.nodes);
-        const rtt = asNonNegNum(liveRec.rtt);
-        if (nodes !== null && nodes > 0) setLiveNodes(nodes);
-        if (rtt !== null && rtt > 0) setLiveRttMs(round1(rtt));
-      }
-    };
-
-    const unsubState = subscribeBloodState(applySnapshot);
-    applySnapshot(getBloodStateSnapshot());
-
-    const detach = bloodSocket.attachConsumer({
-      onOpen: (transport) => {
-        if (cancelled) return;
-        activeTransport = transport;
-        const id = transport.nextId();
-        slotReqId = id;
-        try {
-          transport.send(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id,
-              method: "slotSubscribe",
-            }),
-          );
-        } catch {
-          slotReqId = null;
-        }
-      },
-      onMessage: (raw) => {
-        if (cancelled) return;
-        const slotFrame = parseSlotNotification(raw);
-        if (!slotFrame) {
-          if (slotReqId !== null) {
-            try {
-              const ack = asObj(JSON.parse(raw));
-              if (ack && ack.id === slotReqId && typeof ack.result === "number") {
-                slotSubId = ack.result;
-                slotReqId = null;
-              }
-            } catch {
-              // Ignore malformed ack.
-            }
-          }
-          return;
-        }
-        setLiveSlot((prev) => Math.max(prev, slotFrame.slot));
-      },
-      onClose: () => {
-        if (cancelled) return;
-        activeTransport = null;
-        slotSubId = null;
-        slotReqId = null;
-      },
-    });
-
-    return () => {
-      cancelled = true;
-      if (slotSubId !== null && activeTransport && activeTransport.readyState === 1) {
-        try {
-          activeTransport.send(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: activeTransport.nextId(),
-              method: "slotUnsubscribe",
-              params: [slotSubId],
-            }),
-          );
-        } catch {
-          // Ignore send failures during unmount.
-        }
-        slotSubId = null;
-      }
-      activeTransport = null;
-      detach();
-      unsubState();
-    };
-  }, []);
-
-  // 2. Poll `https://rpc.bloodclient.app/v1/shreds` strictly for real ShredStream entries & counters.
-  useEffect(() => {
-    let stopped = false;
-    let inFlight = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let lastLivePollAt = 0;
-
-    const fetchJson = async (url: string, timeoutMs = 3_500): Promise<unknown | null> => {
-      try {
-        const res = await fetch(atNode(url), {
-          cache: "no-store",
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (!res.ok) return null;
-        return await res.json();
-      } catch {
-        return null;
-      }
-    };
-
+    const echo = new Echo(BEHIND);
     const poll = async () => {
-      if (stopped || inFlight || document.hidden) return;
-      inFlight = true;
-      try {
-        const shredsRaw = await fetchJson(SHREDSTREAM_TELEMETRY_URL, 3_000);
-        const parsedShreds = parseShredsTelemetry(shredsRaw);
-
-        if (!stopped && parsedShreds) {
-          setTelemetry(parsedShreds);
-          const { totalEntries, totalTransactions } = parsedShreds;
-          if (totalEntries !== null && totalTransactions !== null) {
-            const mark = { atMs: Date.now(), entries: totalEntries, transactions: totalTransactions };
-            setMarks((had) => withMark(had, mark));
-          }
-          if (parsedShreds.slot > 0) {
-            setLiveSlot((prev) => Math.max(prev, parsedShreds.slot));
-          }
-          setLive(parsedShreds.entries.length > 0);
-          mergeEntries(parsedShreds.entries);
-        } else if (!stopped) {
-          setLive(false);
-        }
-
-        // Optionally refresh chain head slot from `/api/live` without fabricating any shred rows.
-        const now = Date.now();
-        if (!stopped && now - lastLivePollAt >= LIVE_SLOT_POLL_MS) {
-          lastLivePollAt = now;
-          const liveRaw = await fetchJson("/api/live", 3_000);
-          const liveRec = asObj(liveRaw);
-          if (!stopped && liveRec) {
-            const s = asNonNegInt(liveRec.slot);
-            const n = asNonNegInt(liveRec.nodes);
-            const r = asNonNegNum(liveRec.rtt);
-            if (s !== null && s > 0) setLiveSlot((prev) => Math.max(prev, s));
-            if (n !== null && n > 0) setLiveNodes(n);
-            if (r !== null && r > 0) setLiveRttMs(round1(r));
-          }
-        }
-      } finally {
-        inFlight = false;
-        if (!stopped && !document.hidden) {
-          timer = setTimeout(poll, SHREDS_POLL_MS);
-        }
-      }
+      if (document.hidden) return;
+      const answer = await fetch(atNode(ARRIVALS_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null), () => null);
+      const arrivals = readArrivals(answer);
+      if (!arrivals.length) return;
+      echo.hear(arrivals, performance.now() / 1000);
+      rain.hear(arrivals, echo);
+      const last = arrivals.findLast(({ whole, first }) => whole !== null && first !== null);
+      setSeen((had) => ({ pace: pace(arrivals) ?? had.pace, took: last ? Math.round((last.whole! - last.first!) * 1000) : had.took }));
     };
-
-    const onVisibility = () => {
-      clearTimeout(timer);
-      if (!document.hidden) void poll();
-    };
-
-    document.addEventListener("visibilitychange", onVisibility);
-    if (!document.hidden) void poll();
-
+    void poll();
+    const asks = setInterval(() => void poll(), POLL_MS);
+    const counts = setInterval(() => setCaught(rain.caught), 400);
     return () => {
-      stopped = true;
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
+      clearInterval(asks);
+      clearInterval(counts);
     };
-  }, [mergeEntries]);
+  }, [rain]);
 
-  const filterResult = useMemo(
-    () => buildProgramFilterHeader(selectedPrograms),
-    [selectedPrograms],
-  );
-  const liveBandwidth = useMemo(
-    () =>
-      computeLiveBandwidthSavings(
-        telemetry?.filteredBytes ?? null,
-        telemetry?.totalBytes ?? null,
-      ),
-    [telemetry?.filteredBytes, telemetry?.totalBytes],
-  );
-  const snippets = useMemo(
-    () => buildMigrationSnippets(selectedPrograms),
-    [selectedPrograms],
-  );
-
-  const toggleProgram = (id: string) => {
-    setSelectedPrograms((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
+  const hold = (event: React.PointerEvent<HTMLElement>) => {
+    const { left, width } = event.currentTarget.getBoundingClientRect();
+    rain.hold((event.clientX - left) / width);
   };
-
-  const handleCopyHeader = async () => {
-    const text =
-      filterResult.count > 0
-        ? `${filterResult.headerName}: ${filterResult.headerValue}`
-        : `${filterResult.headerName}:`;
-    if (!(await toClipboard(text))) return;
-    setCopiedHeader(true);
-    clearTimeout(copyHeaderTimerRef.current);
-    copyHeaderTimerRef.current = setTimeout(() => setCopiedHeader(false), 1500);
-  };
-
-  const handleCopySnippet = async () => {
-    if (!(await toClipboard(snippets[langTab]))) return;
-    setCopiedSnippet(true);
-    clearTimeout(copySnippetTimerRef.current);
-    copySnippetTimerRef.current = setTimeout(() => setCopiedSnippet(false), 1500);
-  };
-
-  const maxRowLeadMs = useMemo(() => {
-    let peak = 1;
-    for (const row of entries) {
-      if (row.arrivalLeadMs !== null && row.arrivalLeadMs > peak) {
-        peak = row.arrivalLeadMs;
-      }
-    }
-    return peak;
-  }, [entries]);
-
-  const medianFecLatencyUs = useMemo(() => {
-    const vals = entries
-      .map((e) => e.fecLatencyUs)
-      .filter((v): v is number => v !== null && v > 0)
-      .sort((a, b) => a - b);
-    if (vals.length === 0) return null;
-    const mid = Math.floor(vals.length / 2);
-    return vals.length % 2 === 1 ? vals[mid] : Math.round((vals[mid - 1] + vals[mid]) / 2);
-  }, [entries]);
-
-  const activeSlot = Math.max(liveSlot, telemetry?.slot ?? 0);
-
-  const kpiItems = useMemo(() => {
-    const rsSub =
-      telemetry?.rsFecRecoveredTotal !== null && telemetry?.rsFecRecoveredTotal !== undefined
-        ? telemetry.recoveryRatePct !== null
-          ? `${telemetry.recoveryRatePct}% recovered`
-          : `${compactCount(telemetry.rsFecRecoveredTotal)} recovered`
-        : "32 data + 32 coding";
-
-    const headSub = liveNodes > 0 ? `${count(liveNodes)} peers` : "";
-
-    const leadValue =
-      telemetry?.medianLeadMs !== null && telemetry?.medianLeadMs !== undefined
-        ? `+${telemetry.medianLeadMs} ms`
-        : medianFecLatencyUs !== null
-          ? formatLatency(medianFecLatencyUs)
-          : liveRttMs !== null
-            ? `${liveRttMs} ms RTT`
-            : "—";
-
-    const leadSub =
-      telemetry?.medianLeadMs !== null && telemetry?.medianLeadMs !== undefined
-        ? "vs standard RPC"
-        : medianFecLatencyUs !== null
-          ? "Median per batch"
-          : "";
-    const rates = streamRates(marks);
-
-    return [
-      {
-        label: "Entries per Second",
-        value: rates ? count(rates.entries) : "…",
-        sub: rates ? `${count(rates.transactions)} tx per second` : "",
-        tone: "text-bone",
-      },
-      {
-        label: "RS-FEC Decoder",
-        value: SHREDSTREAM_RS_FEC_MODE,
-        sub: rsSub,
-        tone: "text-accent",
-      },
-      {
-        label: "Live Chain Head",
-        value: activeSlot > 0 ? `#${count(activeSlot)}` : "—",
-        sub: headSub,
-        tone: activeSlot > 0 ? "text-bone" : "text-white/60",
-      },
-      {
-        label: "Live Stream Timing",
-        value: leadValue,
-        sub: leadSub,
-        tone: leadValue !== "—" ? "text-up" : "text-white/60",
-      },
-    ];
-  }, [activeSlot, liveNodes, liveRttMs, marks, medianFecLatencyUs, telemetry]);
-
-  const streamHeaderRight = useMemo(() => {
-    return (
-      <div className="flex flex-wrap items-center gap-2.5 font-mono text-[12px] tabular-nums">
-        <span className={live ? "font-semibold text-up" : "text-white/60"}>{live ? "Live · " : ""}/v1/shreds</span>
-        <button
-          type="button"
-          onClick={() => setPaused((prev) => !prev)}
-          className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-white/12 bg-ink px-2.5 text-[12px] font-medium text-white/85 transition-colors hover:border-white/25 hover:text-white"
-        >
-          {paused ? (
-            <Play size={11} weight="fill" aria-hidden />
-          ) : (
-            <Pause size={11} weight="fill" aria-hidden />
-          )}
-          <span>{paused ? "Resume" : "Pause"}</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setEntries([])}
-          aria-label="Clear entry stream"
-          title="Clear entry stream"
-          className="inline-grid size-7 place-items-center rounded-[7px] border border-white/12 bg-ink text-white/60 transition-colors hover:border-white/25 hover:text-white"
-        >
-          <Trash size={12} weight="bold" aria-hidden />
-        </button>
-      </div>
-    );
-  }, [live, paused]);
 
   return (
-    <div className="min-w-0 space-y-5 pb-10">
-      <Banner
-        title="Blood ShredStream"
-        lead="Drop-in post-Jito-sunset ShredStream proxy. Mid-slot GF(2^8) 32+32 RS-FEC entries over gRPC with server-side program filtering."
-        art={SHREDS_HERO_ART}
-      />
-
-      {/* 1. 2-Column Endpoint & Protocol Strip */}
-      <section
-        aria-label="Blood ShredStream gRPC endpoints"
-        className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-white/10 bg-white/10 lg:grid-cols-2"
-      >
-        <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
-          <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
-            <span className="shrink-0 font-medium text-white/65">ShredStream Endpoint</span>
-            <span className="truncate font-mono text-[12px] text-up">
-              Drop-in · TLS 1.3<span className="max-sm:hidden"> · 0 External RPC</span>
-            </span>
-          </div>
-          <div className="flex min-w-0 items-center justify-between gap-2.5">
-            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12.5px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
-              {SHREDSTREAM_ENDPOINT}
-            </code>
-            <CopyHashButton
-              value={SHREDSTREAM_ENDPOINT}
-              label="Copy"
-              compactMobile
-              className="shrink-0"
-            />
-          </div>
-        </div>
-
-        <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
-          <div className="flex items-center justify-between gap-2 text-[12px]">
-            <span className="font-medium text-white/65">gRPC Service &amp; Method</span>
-            <Link
-              href="/race"
-              className="inline-flex shrink-0 items-center gap-1 font-mono text-[12px] text-accent transition-colors hover:text-white"
-            >
-              <span>Live WS Race</span>
-              <ArrowUpRight size={12} weight="bold" aria-hidden />
-            </Link>
-          </div>
-          <div className="flex min-w-0 items-center justify-between gap-2.5">
-            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate lg:text-[12.5px] xl:text-[13.5px]">
-              {SHREDSTREAM_METHOD}
-            </code>
-            <CopyHashButton
-              value={SHREDSTREAM_METHOD}
-              label="Copy"
-              compactMobile
-              className="shrink-0"
-            />
-          </div>
-        </div>
-      </section>
-
-      {/* 2. Open Full-Width 4-Column Hairline Telemetry Strip (Bare Typography, Zero Pills) */}
-      <dl
-        aria-label="Live ShredStream telemetry"
-        className="grid grid-cols-2 border-y border-white/10 lg:grid-cols-4 lg:divide-x lg:divide-white/10"
-      >
-        {kpiItems.map((item, idx) => (
-          <div
-            key={item.label}
-            className={`min-w-0 px-3 py-3 sm:px-4 ${
-              idx < 2 ? "max-lg:border-b max-lg:border-white/10" : ""
-            } ${idx % 2 === 1 ? "max-lg:border-l max-lg:border-white/10" : ""}`}
-          >
-            <dt className="text-[12px] font-medium text-white/60">{item.label}</dt>
-            <dd
-              className={`mt-1 truncate font-mono text-[17px] font-bold leading-tight tabular-nums sm:text-[19px] ${item.tone}`}
-            >
-              {item.value}
-            </dd>
-            <p className="mt-0.5 truncate font-mono text-[12px] leading-snug text-white/60">
-              {item.sub}
-            </p>
-          </div>
-        ))}
-      </dl>
-
-      {/* 3. Live Entry Stream Table (Hidden when no live /v1/shreds batches have arrived) */}
-      {entries.length > 0 && (
-      <ExplorerSection title="Live Entry Stream" right={streamHeaderRight} className="min-w-0">
-        <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] font-medium text-white/60 md:grid md:grid-cols-[104px_64px_140px_100px_72px_minmax(0,1fr)] lg:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] md:items-center md:gap-3">
-          <span>Slot</span>
-          <span>FEC Set</span>
-          <span>RS-FEC</span>
-          <span className="text-right">Entries Bytes</span>
-          <span className="text-right">Tx Count</span>
-          <span className="text-right">FEC Latency</span>
-        </div>
-
-        <ul className="divide-y divide-white/[0.07]">
-          {entries.slice(0, MAX_TABLE_ROWS).map((row, idx) => {
-            const fecStatusText = row.rsFecRecovered
-              ? row.recoveredShreds !== null
-                ? `Recovered (+${row.recoveredShreds})`
-                : "Recovered"
-              : "Clean 32/32";
-            const fecStatusTone = row.rsFecRecovered ? "text-[#fbbf24]" : "text-up";
-            const leadPct = leadBarPct(row.arrivalLeadMs, maxRowLeadMs);
-            const timingLabel =
-              row.arrivalLeadMs !== null
-                ? `${row.arrivalLeadMs >= 0 ? "+" : ""}${row.arrivalLeadMs.toFixed(1)} ms`
-                : row.fecLatencyUs !== null
-                  ? formatLatency(row.fecLatencyUs)
-                  : "—";
-
-            return (
-              <li
-                key={row.id}
-                className={`px-4 py-2.5 font-mono text-[12px] tabular-nums transition-colors hover:bg-blood/[0.05] md:grid md:grid-cols-[104px_64px_140px_100px_72px_minmax(0,1fr)] lg:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] md:items-center md:gap-3 md:py-2 ${
-                  idx === 0 ? "border-l-2 border-l-blood bg-blood/[0.045] pl-[14px]" : ""
-                }`}
-              >
-                {/* Slot + Mobile Timing */}
-                <div className="flex items-baseline justify-between gap-2 md:block">
-                  <Link
-                    href={`/explorer/block/${row.slot}`}
-                    className="font-semibold text-bone transition-colors hover:text-accent"
-                  >
-                    #{count(row.slot)}
-                  </Link>
-                  <span className="font-semibold text-up md:hidden">{timingLabel}</span>
-                </div>
-
-                {/* FEC Set */}
-                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] md:mt-0 md:block">
-                  <span className="text-white/75">
-                    <span className="text-white/45 md:hidden">FEC </span>#{row.fecSet}
-                  </span>
-                  <span className={`font-semibold md:hidden ${fecStatusTone}`}>
-                    {fecStatusText}
-                  </span>
-                </div>
-
-                {/* Desktop RS-FEC */}
-                <span className={`hidden font-semibold md:block ${fecStatusTone}`}>
-                  {fecStatusText}
-                </span>
-
-                {/* Entries Bytes */}
-                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-white/75 md:mt-0 md:block md:text-right">
-                  <span className="text-white/50 md:hidden">
-                    {formatEntryBytes(row.entriesBytes)}
-                  </span>
-                  <span className="hidden md:inline">{formatEntryBytes(row.entriesBytes)}</span>
-                  <span className="text-white/70 md:hidden">
-                    {row.txCount > 0 ? `${count(row.txCount)} txs` : "—"}
-                  </span>
-                </div>
-
-                {/* Desktop Tx Count */}
-                <span className="hidden text-right text-bone md:block">
-                  {row.txCount > 0 ? count(row.txCount) : "—"}
-                </span>
-
-                {/* Desktop Arrival Lead / Live FEC Latency */}
-                <div className="hidden items-center justify-end gap-2.5 md:flex">
-                  {leadPct > 0 && (
-                    <div className="h-[4px] w-full max-w-[140px] overflow-hidden rounded-[2px] bg-white/[0.06]">
-                      <div
-                        style={{ width: `${leadPct}%` }}
-                        className={`h-full rounded-[2px] transition-[width] duration-200 ${
-                          row.rsFecRecovered ? "bg-[#fbbf24]/80" : "bg-up/80"
-                        }`}
-                      />
-                    </div>
-                  )}
-                  <span className="w-[84px] shrink-0 text-right font-semibold text-up">
-                    {timingLabel}
-                  </span>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] text-white/55">
-          <span>Telemetry source: GET {atNode(SHREDSTREAM_TELEMETRY_URL)}</span>
-          {telemetry?.totalBytes && telemetry.totalBytes > 0 && (
-            <span>Observed bytes: {formatEntryBytes(telemetry.totalBytes)}</span>
-          )}
-        </div>
-      </ExplorerSection>
-      )}
-
-      {/* 4. 1-Click Jito Migration Panel + Interactive x-blood-program-filter Builder */}
-      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] [&>*]:min-w-0">
-        {/* Left: 1-Click Jito Migration Panel */}
-        <ExplorerSection
-          title="1-Click Jito Migration"
-          right={
-            <button
-              type="button"
-              onClick={() => void handleCopySnippet()}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-white/12 bg-white/[0.02] px-2.5 text-[12px] font-medium transition-colors hover:border-white/25 ${
-                copiedSnippet ? "border-up/40 text-up" : "text-white/75 hover:text-white"
-              }`}
-            >
-              {copiedSnippet ? (
-                <Check size={12} weight="bold" aria-hidden />
-              ) : (
-                <Copy size={12} weight="bold" aria-hidden />
-              )}
-              <span>{copiedSnippet ? "Copied Code" : "Copy Snippet"}</span>
-            </button>
-          }
-          className="min-w-0"
-        >
-          {/* Exact 1-Line Endpoint Diff */}
-          <div className="border-b border-white/10 bg-[#080809] px-4 py-3 font-mono text-[12px] leading-[1.6]">
-            <div className="mb-1.5 flex items-center justify-between gap-2 text-[12px] text-white/55">
-              <span>1-line endpoint diff (jito-labs/shredstream-proxy → Blood ShredStream)</span>
-              <span>Zero proto changes</span>
-            </div>
-            <div className="overflow-x-auto [scrollbar-width:none]">
-              <p className="whitespace-nowrap bg-down/[0.09] px-2.5 py-1 text-down/90">
-                <span className="mr-2 select-none font-bold">-</span>
-                {JITO_DEPRECATED_ENDPOINT}
-              </p>
-              <p className="mt-0.5 whitespace-nowrap bg-up/[0.09] px-2.5 py-1 font-semibold text-up">
-                <span className="mr-2 select-none font-bold">+</span>
-                {SHREDSTREAM_ENDPOINT}
-              </p>
-            </div>
-          </div>
-
-          {/* Client Language Tabs */}
-          <div
-            role="tablist"
-            aria-label="Jito migration client language"
-            className="flex flex-wrap gap-1.5 border-b border-white/10 bg-white/[0.015] px-4 py-2.5"
-          >
-            {LANG_TABS.map((tab) => {
-              const active = langTab === tab.key;
-              return (
-                <button
-                  key={tab.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setLangTab(tab.key)}
-                  className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors ${
-                    active
-                      ? "bg-blood/30 text-bone ring-1 ring-inset ring-accent/70"
-                      : "bg-white/[0.05] text-white/70 hover:bg-white/[0.1] hover:text-white"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Live-Updated Code Block */}
-          <div className="max-w-full overflow-x-auto bg-[#080809] p-4">
-            <pre className="w-max min-w-full font-mono text-[12px] leading-[1.6] text-white/90">
-              <code>{snippets[langTab]}</code>
-            </pre>
-          </div>
-        </ExplorerSection>
-
-        {/* Right: Interactive x-blood-program-filter Builder */}
-        <ExplorerSection
-          title="x-blood-program-filter Builder"
-          right={
-            <span className="font-mono text-[12px] tabular-nums text-white/65">
-              {filterResult.count === 0
-                ? "Unfiltered"
-                : `${filterResult.count} / ${SHRED_PROGRAMS.length} active`}
-            </span>
-          }
-          className="min-w-0"
-        >
-          {/* Quick Preset Controls */}
-          <div className="flex flex-wrap items-center gap-1.5 border-b border-white/10 bg-white/[0.015] px-4 py-2.5">
-            <button
-              type="button"
-              onClick={() => setSelectedPrograms([...TRADING_CORE_IDS])}
-              className="h-7 rounded-[7px] border border-white/12 bg-ink px-2.5 font-mono text-[12px] font-medium text-white/80 transition-colors hover:border-white/25 hover:text-white"
-            >
-              Trading Core
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedPrograms(SHRED_PROGRAMS.map((p) => p.id))}
-              className="h-7 rounded-[7px] border border-white/12 bg-ink px-2.5 font-mono text-[12px] font-medium text-white/80 transition-colors hover:border-white/25 hover:text-white"
-            >
-              All 6 DEXes
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedPrograms([])}
-              className="h-7 rounded-[7px] border border-white/12 bg-ink px-2.5 font-mono text-[12px] font-medium text-white/65 transition-colors hover:border-white/25 hover:text-white"
-            >
-              Clear (Full Stream)
-            </button>
-          </div>
-
-          {/* Program Checkboxes */}
-          <ul className="divide-y divide-white/[0.07]">
-            {SHRED_PROGRAMS.map((prog) => {
-              const checked = selectedPrograms.includes(prog.id);
-              return (
-                <li key={prog.id}>
-                  <label className="flex cursor-pointer items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-white/[0.025]">
-                    <span className="flex min-w-0 items-center gap-3">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleProgram(prog.id)}
-                        className="sr-only"
-                      />
-                      <span
-                        aria-hidden
-                        className={`grid size-4 shrink-0 place-items-center rounded-[4px] border transition-colors ${
-                          checked
-                            ? "border-accent bg-blood text-white"
-                            : "border-white/25 bg-ink text-transparent"
-                        }`}
-                      >
-                        <Check size={11} weight="bold" />
-                      </span>
-                      <span className="min-w-0">
-                        <span className="flex items-baseline gap-2">
-                          <span className="text-[13px] font-semibold text-bone">
-                            {prog.name}
-                          </span>
-                          <span className="font-mono text-[12px] text-white/50">
-                            {prog.category}
-                          </span>
-                        </span>
-                        <span className="block truncate font-mono text-[12px] text-white/55">
-                          {short(prog.programId)}
-                        </span>
-                      </span>
-                    </span>
-                    <span className="shrink-0 font-mono text-[12px] text-white/55">
-                      {checked ? "Included" : "Excluded"}
-                    </span>
-                  </label>
-                </li>
-              );
-            })}
-          </ul>
-
-          {/* Live Bandwidth Savings Readout (Hidden when byte counters are unavailable) */}
-          {liveBandwidth.available && liveBandwidth.savedPct !== null && (
-          <div className="border-t border-white/10 bg-white/[0.015] px-4 py-3">
-            <div className="flex items-baseline justify-between gap-2 font-mono tabular-nums">
-              <span className="text-[12px] text-white/65">Live Filter Savings</span>
-              <span className="text-[15px] font-bold text-up">
-                {liveBandwidth.savedPct.toFixed(1)}%
-              </span>
-            </div>
-
-            {liveBandwidth.keptPct !== null && (
-              <div className="mt-2 h-[6px] w-full overflow-hidden rounded-[2px] bg-white/[0.08]">
-                <div
-                  style={{ width: `${liveBandwidth.keptPct}%` }}
-                  className="h-full rounded-[2px] bg-blood transition-[width] duration-200"
-                />
-              </div>
-            )}
-
-            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[12px] tabular-nums text-white/55">
-              <span>
-                Matched:{" "}
-                <strong className="text-bone">
-                  {formatEntryBytes(liveBandwidth.filteredBytes)}
-                </strong>
-              </span>
-              <span>
-                Total:{" "}
-                <strong className="text-bone">
-                  {formatEntryBytes(liveBandwidth.totalBytes)}
-                </strong>
-              </span>
-            </div>
-          </div>
-          )}
-
-          {/* Copy-Paste gRPC Metadata Header */}
-          <div className="border-t border-white/10 bg-[#080809] px-4 py-3">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="font-mono text-[12px] font-semibold text-accent">
-                {PROGRAM_FILTER_HEADER}
-              </span>
-              <button
-                type="button"
-                onClick={() => void handleCopyHeader()}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-white/12 bg-white/[0.02] px-2.5 font-mono text-[12px] font-medium transition-colors hover:border-white/25 ${
-                  copiedHeader ? "border-up/40 text-up" : "text-white/75 hover:text-white"
-                }`}
-              >
-                {copiedHeader ? (
-                  <Check size={12} weight="bold" aria-hidden />
-                ) : (
-                  <Copy size={12} weight="bold" aria-hidden />
-                )}
-                <span>{copiedHeader ? "Copied Header" : "Copy Header"}</span>
-              </button>
-            </div>
-            <div className="max-h-[144px] overflow-auto rounded-[8px] border border-white/10 bg-ink px-3 py-2 font-mono text-[12px] leading-[1.5] text-white/85 break-all">
-              {filterResult.count > 0
-                ? `${filterResult.headerName}: ${filterResult.headerValue}`
-                : "No filter header — streaming 100% of mainnet entries"}
-            </div>
-          </div>
-        </ExplorerSection>
+    <>
+      <div onPointerMove={hold} onPointerDown={hold} className="touch-pan-y">
+        <Panorama title="Shreds" lead="Catch the blocks while they still fall." show={rain}>
+          <Address />
+        </Panorama>
       </div>
+      <Figures
+        items={[
+          [seen.pace ? <NumberFlow key="pace" value={seen.pace} locales="en-US" /> : "…", "shreds a second"],
+          [seen.took ? <NumberFlow key="took" value={seen.took} suffix=" ms" locales="en-US" /> : "…", "for the last block"],
+          [<NumberFlow key="caught" value={caught} locales="en-US" />, "in your glass"],
+        ]}
+      />
+      <Fold name="Connect">
+        <Connect />
+      </Fold>
+    </>
+  );
+}
+
+function useCopied(): [done: boolean, copy: (text: string) => void] {
+  const [done, setDone] = useState(false);
+  const back = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(back.current), []);
+  return [done, (text) => void toClipboard(text).then((worked) => {
+    if (!worked) return;
+    setDone(true);
+    clearTimeout(back.current);
+    back.current = setTimeout(() => setDone(false), 1_600);
+  })];
+}
+
+function Address() {
+  const [done, copy] = useCopied();
+  return (
+    <div className="flex h-[58px] w-[min(385px,100vw-76px)] items-center gap-2 rounded-[13px] border border-white/25 bg-black/80 pl-4 pr-1.5">
+      <span className="min-w-0 flex-1 truncate text-[16px] font-semibold sm:text-[19px]">{SHREDSTREAM_GRPC_HOST}</span>
+      <button type="button" onClick={() => copy(SHREDSTREAM_GRPC_HOST)} aria-label="Copy the address" className="flex h-[46px] min-w-[46px] items-center justify-center gap-2 rounded-[10px] bg-blood text-base font-[650] text-white sm:px-4">
+        {done ? <Check size={18} weight="bold" /> : <Copy size={18} weight="bold" />} <span className="max-sm:hidden">{done ? "Copied" : "Copy"}</span>
+      </button>
     </div>
+  );
+}
+
+const LANGUAGES: [MigrationLang, string][] = [["rust", "Rust"], ["typescript", "TypeScript"], ["grpcurl", "grpcurl"]];
+
+/** The code that a program connects with, for all of the stream or only for some programs. */
+function Connect() {
+  const [only, setOnly] = useState<string[]>([]);
+  const [language, setLanguage] = useState<MigrationLang>("rust");
+  const [done, copy] = useCopied();
+  const code = buildMigrationSnippets(only)[language];
+  const big = (on: boolean) => `flex h-[52px] items-center gap-3 rounded-[13px] px-4 text-[17px] font-semibold transition-colors ${on ? "bg-bone text-[#a90f1b]" : "bg-white/8 text-white hover:bg-white/14"}`;
+  return (
+    <>
+      <div className="flex flex-wrap gap-2.5">
+        <button type="button" aria-pressed={!only.length} onClick={() => setOnly([])} className={big(!only.length)}>Everything</button>
+        {SHRED_PROGRAMS.map(({ id, shortLabel }) => {
+          const on = only.includes(id);
+          return (
+            <button key={id} type="button" aria-pressed={on} onClick={() => setOnly(on ? only.filter((one) => one !== id) : [...only, id])} className={big(on)}>
+              {id === "jupiter" ? <TerminalGlyph code={ORIGIN.JUPITER} size={22} /> : <VenueMark venue={shortLabel} size={22} />} {shortLabel}
+            </button>
+          );
+        })}
+      </div>
+      <div className="mt-7 flex items-center justify-between gap-4">
+        <div className="flex gap-5">
+          {LANGUAGES.map(([key, name]) => (
+            <button key={key} type="button" aria-pressed={language === key} onClick={() => setLanguage(key)} className={`h-11 text-[18px] font-semibold ${language === key ? "text-white" : "text-white/50 hover:text-white"}`}>{name}</button>
+          ))}
+        </div>
+        <button type="button" onClick={() => copy(code)} className="h-11 text-[17px] font-semibold text-accent hover:text-white">{done ? "Copied" : "Copy"}</button>
+      </div>
+      <pre className="mt-2 overflow-x-auto rounded-[13px] bg-black p-5 font-mono text-[15px] leading-[1.7] text-[#ffdac8]">{code}</pre>
+    </>
   );
 }

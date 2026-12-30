@@ -724,7 +724,7 @@ test("all /shreds and /race files enforce zero emojis, zero leaked IPv4s, zero p
   }
 });
 
-test("RaceClient.tsx implements 2400x1350 HiDPI Canvas2D proof export and ShredStreamClient.tsx wires /v1/shreds with live fallback", () => {
+test("RaceClient.tsx implements 2400x1350 HiDPI Canvas2D proof export and ShredStreamClient.tsx connects to the same stream as its snippets", () => {
   const raceSrc = stripComments(readWebFile("src/components/race/RaceClient.tsx"));
   assert.ok(raceSrc.includes("RACE_PROOF_WIDTH = 1200"));
   assert.ok(raceSrc.includes("RACE_PROOF_HEIGHT = 675"));
@@ -742,13 +742,9 @@ test("RaceClient.tsx implements 2400x1350 HiDPI Canvas2D proof export and ShredS
   assert.ok(raceSrc.includes("bloodSpecSubscribe"));
 
   const shredsSrc = stripComments(readWebFile("src/components/shreds/ShredStreamClient.tsx"));
-  assert.ok(shredsSrc.includes("https://rpc.bloodclient.app/v1/shreds"));
-  assert.ok(shredsSrc.includes("slotSubscribe"));
   assert.ok(shredsSrc.includes("https://shreds.bloodclient.app"));
   assert.ok(shredsSrc.includes("shredstream.ShredstreamProxy/SubscribeEntries"));
-  assert.ok(shredsSrc.includes("GF(2^8) 32+32"));
   assert.ok(shredsSrc.includes("x-blood-program-filter"));
-  assert.ok(shredsSrc.includes("jito-labs/shredstream-proxy"));
 });
 
 test("audit remediation regression guard: zero hardcoded fake numbers, zero mock fallbacks, and zero sub-12px classes across Alpenglow, ZK, Physics, and Shreds", async () => {
