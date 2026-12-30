@@ -1348,110 +1348,7 @@ fn ingest_tar_stream<R: Read>(
                         .read_to_end(&mut manifest_buf)
                         .with_context(|| format!("failed reading snapshot manifest {path_str}"))?;
 
-                    let manifest_len = manifest_buf.len();
-                    match parse_manifest_bank_header(&manifest_buf, Some(mslot)) {
-                        Ok(hdr) => {
-                            if let Err(err) = db.put_bank_supply(hdr.capitalization) {
-                                warn!(
-                                    manifest_slot = mslot,
-                                    capitalization = hdr.capitalization,
-                                    error = %err,
-                                    "failed persisting Bank capitalization to RocksDB"
-                                );
-                            }
-                            match encode_bank_inflation_json(&hdr.inflation) {
-                                Ok(json_bytes) => {
-                                    if let Err(err) = db.put_bank_inflation(&json_bytes) {
-                                        warn!(
-                                            manifest_slot = mslot,
-                                            error = %err,
-                                            "failed persisting Bank inflation config to RocksDB"
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        manifest_slot = mslot,
-                                        error = %err,
-                                        "failed encoding Bank inflation config JSON"
-                                    );
-                                }
-                            }
-                            info!(
-                                manifest_slot = mslot,
-                                capitalization = hdr.capitalization,
-                                slots_per_year = hdr.slots_per_year,
-                                foundation = hdr.inflation.foundation,
-                                "persisted real Bank capitalization and inflation from snapshot manifest"
-                            );
-                        }
-                        Err(err) => {
-                            debug!(
-                                manifest_slot = mslot,
-                                manifest_bytes = manifest_len,
-                                error = %err,
-                                "non-fatal: snapshot manifest did not carry a parseable BankFields header"
-                            );
-                        }
-                    }
-
-                    let parsed = parse_manifest_epoch_stakes(&manifest_buf, None);
-                    drop(manifest_buf);
-
-                    match parsed {
-                        Ok(epochs) => {
-                            let mut persisted_epochs = Vec::with_capacity(epochs.len());
-                            for ep in &epochs {
-                                let mut saved = false;
-                                if !ep.vote_stakes.is_empty() {
-                                    if let Err(err) =
-                                        db.put_epoch_vote_stakes(ep.epoch, &ep.vote_stakes)
-                                    {
-                                        warn!(
-                                            epoch = ep.epoch,
-                                            manifest_slot = mslot,
-                                            error = %err,
-                                            "failed persisting manifest vote stakes to RocksDB"
-                                        );
-                                    } else {
-                                        saved = true;
-                                    }
-                                }
-                                if !ep.node_stakes.is_empty() {
-                                    if let Err(err) = db.put_epoch_stakes(ep.epoch, &ep.node_stakes)
-                                    {
-                                        warn!(
-                                            epoch = ep.epoch,
-                                            manifest_slot = mslot,
-                                            error = %err,
-                                            "failed persisting manifest node stakes to RocksDB"
-                                        );
-                                    } else {
-                                        saved = true;
-                                    }
-                                }
-                                if saved {
-                                    persisted_epochs.push(ep.epoch);
-                                }
-                            }
-                            if !persisted_epochs.is_empty() {
-                                info!(
-                                    manifest_slot = mslot,
-                                    manifest_bytes = manifest_len,
-                                    epochs = ?persisted_epochs,
-                                    "persisted frozen EpochStakes from snapshot manifest"
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                manifest_slot = mslot,
-                                manifest_bytes = manifest_len,
-                                error = %err,
-                                "non-fatal: failed parsing EpochStakes from snapshot manifest; continuing ingest"
-                            );
-                        }
-                    }
+                    persist_manifest(db, mslot, &manifest_buf)?;
                 } else if entry_size > max_bytes_u64 {
                     warn!(
                         manifest_slot = mslot,
@@ -1541,6 +1438,75 @@ fn ingest_tar_stream<R: Read>(
         accounts_loaded,
         owner_tokens_loaded,
     })
+}
+
+/// Stores what the bank manifest (`snapshots/<slot>/<slot>`) of an archive says about supply, inflation and
+/// the stakes of the epochs. A manifest that cannot be read is no reason to give up an archive, so that is
+/// only logged; an error means that the store could not be written.
+pub(crate) fn persist_manifest(db: &StateDb, slot: u64, manifest: &[u8]) -> Result<()> {
+    match parse_manifest_bank_header(manifest, Some(slot)) {
+        Ok(hdr) => {
+            db.put_bank_supply(hdr.capitalization)
+                .context("failed persisting Bank capitalization")?;
+            match encode_bank_inflation_json(&hdr.inflation) {
+                Ok(json_bytes) => db
+                    .put_bank_inflation(&json_bytes)
+                    .context("failed persisting Bank inflation config")?,
+                Err(err) => warn!(
+                    manifest_slot = slot,
+                    error = %err,
+                    "failed encoding Bank inflation config JSON"
+                ),
+            }
+            info!(
+                manifest_slot = slot,
+                capitalization = hdr.capitalization,
+                slots_per_year = hdr.slots_per_year,
+                foundation = hdr.inflation.foundation,
+                "persisted real Bank capitalization and inflation from snapshot manifest"
+            );
+        }
+        Err(err) => debug!(
+            manifest_slot = slot,
+            manifest_bytes = manifest.len(),
+            error = %err,
+            "non-fatal: snapshot manifest did not carry a parseable BankFields header"
+        ),
+    }
+
+    match parse_manifest_epoch_stakes(manifest, None) {
+        Ok(epochs) => {
+            let mut persisted_epochs = Vec::with_capacity(epochs.len());
+            for ep in &epochs {
+                if !ep.vote_stakes.is_empty() {
+                    db.put_epoch_vote_stakes(ep.epoch, &ep.vote_stakes)
+                        .context("failed persisting manifest vote stakes")?;
+                }
+                if !ep.node_stakes.is_empty() {
+                    db.put_epoch_stakes(ep.epoch, &ep.node_stakes)
+                        .context("failed persisting manifest node stakes")?;
+                }
+                if !ep.vote_stakes.is_empty() || !ep.node_stakes.is_empty() {
+                    persisted_epochs.push(ep.epoch);
+                }
+            }
+            if !persisted_epochs.is_empty() {
+                info!(
+                    manifest_slot = slot,
+                    manifest_bytes = manifest.len(),
+                    epochs = ?persisted_epochs,
+                    "persisted frozen EpochStakes from snapshot manifest"
+                );
+            }
+        }
+        Err(err) => warn!(
+            manifest_slot = slot,
+            manifest_bytes = manifest.len(),
+            error = %err,
+            "non-fatal: failed parsing EpochStakes from snapshot manifest; continuing ingest"
+        ),
+    }
+    Ok(())
 }
 
 /// Extracts `<slot>` from `snapshots/<slot>/<slot>` inside a Solana snapshot tar archive.

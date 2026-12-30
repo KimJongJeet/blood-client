@@ -5487,6 +5487,70 @@ impl StateDb {
     }
 }
 
+impl StateDb {
+    /// Takes the ready mark back: the full snapshot no longer carries what lies on top of it.
+    pub fn clear_snapshot_ready(&self) -> Result<()> {
+        let cf_meta = self.cf(CF_META)?;
+        let mut wopts = WriteOptions::default();
+        wopts.set_sync(true);
+        self.db
+            .put_cf_opt(&cf_meta, META_SNAPSHOT_READY, [0u8], &wopts)?;
+        self.snapshot_ready.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
+// >>> Stand-ins of fix/resume. fix/heal has the real ones; drop this block in the merge.
+const META_FULL_SLOT: &[u8] = b"full_slot";
+
+impl StateDb {
+    /// Slot of the full snapshot archive that was read to its end and is durable, 0 if there is none.
+    pub fn full_slot(&self) -> u64 {
+        let read = || -> Result<Option<u64>> {
+            let cf_meta = self.cf(CF_META)?;
+            Ok(self
+                .db
+                .get_cf(&cf_meta, META_FULL_SLOT)?
+                .and_then(|v| v.as_slice().try_into().ok())
+                .map(u64::from_le_bytes))
+        };
+        read().ok().flatten().unwrap_or(0)
+    }
+
+    pub fn set_full_slot(&self, slot: u64) -> Result<()> {
+        let cf_meta = self.cf(CF_META)?;
+        let mut wopts = WriteOptions::default();
+        wopts.set_sync(true);
+        self.db
+            .put_cf_opt(&cf_meta, META_FULL_SLOT, slot.to_le_bytes(), &wopts)?;
+        Ok(())
+    }
+
+    /// Slot of the newest snapshot layer that was applied completely.
+    pub fn exact_slot(&self) -> u64 {
+        self.full_slot()
+    }
+
+    /// Lowest slot from which the applied layers reach `exact_slot()` without a gap.
+    pub fn layer_base(&self) -> u64 {
+        self.full_slot()
+    }
+
+    /// Highest slot up to which the recorded blocks connect, parent by parent, from `exact_slot()`.
+    pub fn contiguous_slot(&self) -> u64 {
+        let mut at = self.exact_slot();
+        for slot in at + 1..=self.indexed_slot() {
+            match self.get_block(slot) {
+                Ok(Some(block)) if block.parent_slot == at => at = slot,
+                Ok(Some(block)) if block.parent_slot > at => break,
+                _ => {}
+            }
+        }
+        at
+    }
+}
+// <<< End of the stand-ins.
+
 /// Parses a proof signer key file accepting either 32 raw bytes or 64 hex chars (optional `0x` + whitespace).
 fn parse_proof_signer_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
     if raw.len() == 32 {
