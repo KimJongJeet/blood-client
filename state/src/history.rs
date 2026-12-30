@@ -21,7 +21,7 @@
 //! to say which signature of the block it is. The signature itself is read from the block.
 
 use super::fastload::CfOptions;
-use super::{addr_sig_key, next_prefix_32, StateDb, CF_ADDR_SIGS, CF_BLOCKS, CF_EFFECTS, CF_META, CF_TXS};
+use super::{addr_sig_key, next_prefix_32, StateDb, CF_ADDR_SIGS, CF_BLOCKS, CF_EFFECTS, CF_LEAVES, CF_META, CF_TXS};
 use crate::types::{decode_addr_sig_entry, decode_signature, AddrSigEntry, StoredAccount, StoredBlock, StoredTx};
 use anyhow::{anyhow, bail, Context, Result};
 use arc_swap::ArcSwap;
@@ -101,7 +101,7 @@ impl Volume {
 
 /// Whether a family belongs to a volume after the first one.
 pub(super) fn is_of_volume(family: &str) -> bool {
-    family.contains('@')
+    family.contains('@') && family != CF_LEAVES
 }
 
 pub(super) struct History {

@@ -1966,7 +1966,8 @@ impl CfOptions {
     /// Options of the column family `name`, whichever set or volume it belongs to.
     pub(super) fn of(&self, name: &str) -> Options {
         let name = name.strip_suffix("~2").unwrap_or(name);
-        let name = name.split_once('@').map_or(name, |(kind, _)| kind);
+        let volume = name.split_once('@').filter(|_| history::is_of_volume(name));
+        let name = volume.map_or(name, |(kind, _)| kind);
         column_family_options(name, &self.block_cache, self.is_prod, self.tuning)
     }
 }
