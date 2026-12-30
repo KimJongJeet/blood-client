@@ -12,11 +12,11 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { address } = await params;
   if (!ADDRESS_RE.test(address)) {
-    return { title: "Address · Explorer, Blood Client" };
+    return { title: "Address, Blood Client" };
   }
   return {
-    title: `${short(address, 4)} · Explorer, Blood Client`,
-    description: `On-chain Solana wallet, mint, SOL funding ancestry, and terminal anti-masking inspection for ${address} on Blood Explorer.`,
+    title: `${short(address, 4)}, Blood Client`,
+    description: "What it holds, what it traded, and who sent it its first SOL.",
   };
 }
 

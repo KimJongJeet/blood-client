@@ -1,9 +1,9 @@
 // What the explorer says about a transaction, in words that need no explaining.
 
 // --- PURE_TESTABLE_BEGIN ---
-import { type ExplorerInstructionSummary, type ExplorerTxDetailData, type ExplorerTxSummary, programLabel } from "./explorer-read.ts";
-import { plain, short } from "./format.ts";
-import { amount } from "./money.ts";
+import { type ExplorerAddressData, type ExplorerInstructionSummary, type ExplorerTxDetailData, type ExplorerTxSummary, programLabel } from "./explorer-read.ts";
+import { count, plain, short } from "./format.ts";
+import { amount, dollars } from "./money.ts";
 
 type Kind = ExplorerTxSummary["kind"];
 
@@ -103,5 +103,38 @@ export function everyone(tx: Pick<ExplorerTxDetailData, "signer" | "signers" | "
   const programs = new Set([...tx.instructions.map(({ program }) => program), ...(tx.programs ?? [])]);
   const others = tx.instructions.flatMap(({ accounts }) => accounts).filter((address) => !signers.has(address) && !programs.has(address));
   return [...new Set([...signers, ...others, ...programs])].map((address) => ({ address, signs: signers.has(address), program: programLabel(address) ?? (programs.has(address) ? "Program" : null) }));
+}
+/** Everything an address holds in dollars, as far as it has a price. */
+export function worth({ solBalance, solPrice, nvmeTokens, stats }: Pick<ExplorerAddressData, "solBalance" | "solPrice" | "nvmeTokens" | "stats">): number {
+  const coins = nvmeTokens?.length ? nvmeTokens.reduce((sum, { mint, uiAmount, valueUsd }) => sum + (valueUsd ?? (mint === WSOL ? uiAmount * (solPrice ?? 0) : 0)), 0) : stats.holdingsUsd;
+  return (solBalance ?? 0) * (solPrice ?? 0) + coins;
+}
+
+/** What a wallet won with its trades. Nobody knows it once a coin was sent to it, or has no price. */
+export const won = ({ stats, positions }: Pick<ExplorerAddressData, "stats" | "positions">): number | null =>
+  !(stats.buys + stats.sells) || positions.some((one) => one.received > 0 || (!one.buys && one.amount > 0)) ? null : stats.pnlUsd;
+
+/** The coins that are worth the most to an address, the first of them first. Its SOL is one of them. */
+export function treasures({ solBalance, solPrice, nvmeTokens }: Pick<ExplorerAddressData, "solBalance" | "solPrice" | "nvmeTokens">, many = 3): string[] {
+  const all = new Map([[WSOL, (solBalance ?? 0) * (solPrice ?? 0)]]);
+  for (const { mint, uiAmount, valueUsd } of nvmeTokens ?? []) all.set(mint, (all.get(mint) ?? 0) + (valueUsd ?? (mint === WSOL ? uiAmount * (solPrice ?? 0) : 0)));
+  return [...all].filter(([, usd]) => usd >= 0.01).sort((a, b) => b[1] - a[1]).slice(0, many).map(([mint]) => mint);
+}
+
+const SORTS: Record<string, string> = { cex: "An exchange's wallet", bridge: "A bridge", mixer: "A mixer", bot: "A bot's wallet" };
+
+/** What an address is: its name, and one sentence. */
+export function about(data: ExplorerAddressData): { title: string; lead: string } {
+  const { kind, mintInfo, account } = data;
+  const name = data.label ?? programLabel(data.address) ?? short(data.address, 4);
+  if (kind === "mint") return { title: (mintInfo && coinName(mintInfo)) || name, lead: mintInfo?.holders ? `A coin that ${count(mintInfo.holders)} wallets hold.` : "A coin on Solana." };
+  if (kind === "program") return { title: name, lead: "A program that runs on Solana." };
+  const all = worth(data);
+  if (kind === "pool") {
+    const coin = data.nvmeTokens?.map(coinName).find(Boolean);
+    return { title: coin ? `${coin} pool` : name, lead: `A pool${account?.ownerName ? ` on ${account.ownerName}` : ""}${all >= 0.01 ? `, worth ${dollars(all)}` : ""}.` };
+  }
+  const what = SORTS[data.labelKind ?? ""] ?? "A wallet";
+  return { title: name, lead: all >= 0.01 ? `${what}, worth ${dollars(all)}.` : `${what}, and it is empty.` };
 }
 // --- PURE_TESTABLE_END ---

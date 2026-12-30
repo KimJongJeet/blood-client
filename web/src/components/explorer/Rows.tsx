@@ -22,19 +22,29 @@ export const TIME: Intl.DateTimeFormatOptions = { month: "short", day: "numeric"
 type Done = Pick<ExplorerTxSummary, "kind" | "status">;
 export const tint = ({ kind, status }: Done) => (status === "failed" || kind === "sell" ? "text-down" : kind === "buy" ? "text-up" : kind === "create" ? "text-[#ffd0a8]" : "text-white/75");
 
-/** Asks one of our own routes. `gone` is what it says when it has nothing. */
-export function useRead<T>(path: string): { data: T | null; gone: string | null; skipped: boolean } {
-  const [answer, setAnswer] = useState<{ data: T | null; gone: string | null; skipped: boolean }>({ data: null, gone: null, skipped: false });
+type Answer<T> = { data: T | null; gone: string | null; skipped: boolean };
+const NONE = { data: null, skipped: false };
+
+/** Asks one of our own routes, and asks again while it has a bad moment. `gone` is what it says when it has nothing. */
+export function useRead<T>(path: string): Answer<T> {
+  const [answer, setAnswer] = useState<Answer<T>>({ ...NONE, gone: null });
   useEffect(() => {
     const stop = new AbortController();
-    fetch(path, { cache: "no-store", signal: stop.signal })
-      .then(async (response) => {
-        const body = await response.json().catch(() => null);
-        if (stop.signal.aborted) return;
-        setAnswer(response.ok && body ? { data: body as T, gone: null, skipped: false } : { data: null, gone: response.status === 404 && body?.error ? body.error : "There is no answer right now.", skipped: body?.skipped === true });
-      })
-      .catch(() => stop.signal.aborted || setAnswer({ data: null, gone: "There is no answer right now.", skipped: false }));
-    return () => stop.abort();
+    let later: ReturnType<typeof setTimeout>;
+    const ask = async (turn: number) => {
+      const response = await fetch(path, { cache: "no-store", signal: stop.signal }).catch(() => null);
+      const body = await response?.json().catch(() => null);
+      if (stop.signal.aborted) return;
+      if (response?.ok && body) return setAnswer({ data: body as T, gone: null, skipped: false });
+      if (response?.status === 404 || response?.status === 400) return setAnswer({ data: null, gone: body?.error ?? "There is nothing here.", skipped: body?.skipped === true });
+      if (turn > 1) setAnswer({ ...NONE, gone: "There is no answer right now." });
+      if (turn < 8) later = setTimeout(() => void ask(turn + 1), turn < 2 ? 1_500 : 6_000);
+    };
+    void ask(0);
+    return () => {
+      stop.abort();
+      clearTimeout(later);
+    };
   }, [path]);
   return answer;
 }
@@ -103,14 +113,16 @@ export function Hash({ value, href, note }: { value: string; href?: string; note
     timer.current = setTimeout(() => setCopied(false), 1500);
   };
   return (
-    <span className="flex min-w-0 items-center gap-1.5">
-      <span className="min-w-0 break-all font-mono text-[15px] leading-[1.45] sm:text-[16px]">
-        {href ? <Link href={href} prefetch={false} className="transition-colors hover:text-accent">{value}</Link> : value}
+    <span className="flex min-w-0 gap-x-1.5 max-sm:flex-col sm:items-center">
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 break-all font-mono text-[15px] leading-[1.45] sm:text-[16px]">
+          {href ? <Link href={href} prefetch={false} className="transition-colors hover:text-accent">{value}</Link> : value}
+        </span>
+        <button type="button" onClick={copy} aria-label={copied ? "Copied" : "Copy"} className={`grid size-9 shrink-0 place-items-center rounded-[9px] transition-colors ${copied ? "text-up" : "text-white/55 hover:text-white"}`}>
+          {copied ? <Check size={18} weight="bold" /> : <Copy size={18} weight="bold" />}
+        </button>
       </span>
-      <button type="button" onClick={copy} aria-label={copied ? "Copied" : "Copy"} className={`grid size-9 shrink-0 place-items-center rounded-[9px] transition-colors ${copied ? "text-up" : "text-white/55 hover:text-white"}`}>
-        {copied ? <Check size={18} weight="bold" /> : <Copy size={18} weight="bold" />}
-      </button>
-      {note && <span className="shrink-0 text-white/65">{note}</span>}
+      {note && <span className="text-white/65 sm:shrink-0">{note}</span>}
     </span>
   );
 }

@@ -4,7 +4,6 @@ import Link from "next/link";
 import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { ButtonLink } from "@/components/Button";
 import { Figures } from "@/components/Figures";
-import { SpoofMaskMark, TerminalGlyph } from "@/components/icons/TerminalIcons";
 import { Panorama } from "@/components/Panorama";
 import { Face } from "@/components/Picture";
 import type { ExplorerTxDetailData } from "@/lib/explorer-read";
@@ -15,6 +14,7 @@ import { amount, dollars, price } from "@/lib/money";
 import { describeTradeOrigin } from "@/lib/trade-origin";
 import { ExplorerSearch } from "./ExplorerSearch";
 import { Changes, Instructions } from "./Instructions";
+import { Glyph, Mask } from "./Mask";
 import { Facts, Hash, TIME, useRead } from "./Rows";
 
 /** One transaction: a drop as large as it was worth, on its way from the one to the other. */
@@ -57,14 +57,7 @@ export function ExplorerTxView({ sig }: { sig: string }) {
       </div>
 
       {!gone && <Figures items={tx ? figures(tx, coin) : ["worth", "SOL", "coins", "a coin"].map((label) => ["…", label])} />}
-      {mask?.isMasked && mask.masked && (
-        <section className="card mt-5 flex items-center gap-5 p-5 text-[18px] leading-[1.45] sm:gap-7 sm:p-8 sm:text-[21px]">
-          <SpoofMaskMark size={56} className="shrink-0" />
-          <p>
-            It pretends to come from <Glyph code={mask.masked.code} /> <b>{mask.masked.name}</b>, but {mask.real.id === "custom-bot" ? <b>a private bot</b> : <><Glyph code={mask.real.code} /> <b>{mask.real.name}</b></>} made it.
-          </p>
-        </section>
-      )}
+      {tx && <Mask real={tx.origin} decoy={tx.masked} maskKind={tx.maskKind} />}
       <Facts
         items={[
           ["Signature", <Hash key="s" value={sig} />],
@@ -117,8 +110,6 @@ function figures(tx: ExplorerTxDetailData, coin: string | null): [string, string
   ];
   return all.filter((one): one is [string, string] => one[0] !== null).slice(0, 4);
 }
-
-const Glyph = ({ code }: { code: number }) => <TerminalGlyph code={code} size={22} className="inline-block align-[-4px]" />;
 
 /** Who stands behind a tower: its picture in the frame, its name on the stone. */
 const Tower = ({ end, word, frame, stone }: { end: End; word: string; frame: CSSProperties; stone: CSSProperties }) => (

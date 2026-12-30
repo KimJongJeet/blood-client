@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExplorerInstructionSummary, ExplorerTxDetailData } from "../src/lib/explorer-read.ts";
-import { coinName, did, ends, everyone, purpose, receiver, since, sol, told as say } from "../src/lib/explorer-words.ts";
+import { about, coinName, did, ends, everyone, purpose, receiver, since, sol, told as say, treasures, won, worth } from "../src/lib/explorer-words.ts";
 
 const [SYSTEM, TOKEN, ATA, BUDGET, SWAP] = ["11111111111111111111111111111111", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", "ComputeBudget111111111111111111111111111111", "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"];
 const [WSOL, COIN, BOT] = ["So11111111111111111111111111111111111111112", "4cfya5iBCvuBhijhBMTY5aTfvNBqKnLPR7Uc2ZGkpump", "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB"];
@@ -79,4 +79,34 @@ test("everybody in a transaction is named once, who signed it first and the prog
   assert.deepEqual(all.map(({ address }) => address), [ME, YOU, YOURS, TOKEN, SYSTEM, BOT, SWAP]);
   assert.deepEqual(all.map(({ program }) => program), [null, null, null, "SPL Token", "System Program", "Program", "PumpSwap"]);
   assert.deepEqual(all.filter(({ signs }) => signs).map(({ address }) => address), [ME]);
+});
+
+const wallet = (more: object) => ({ address: ME, kind: "wallet", label: null, labelKind: null, solBalance: 2, solPrice: 50, account: null, mintInfo: null, nvmeTokens: [], positions: [], stats: { buys: 0, sells: 0, holdingsUsd: 0, pnlUsd: 0 }, ...more }) as never;
+const held = (mint: string, valueUsd: number | null, uiAmount = 1) => ({ mint, symbol: mint === COIN ? "WIF" : null, uiAmount, valueUsd });
+
+test("an address is worth its SOL and every coin that has a price", () => {
+  assert.equal(worth(wallet({})), 100);
+  assert.equal(worth(wallet({ nvmeTokens: [held(COIN, 7), held(YOU, null)] })), 107);
+  assert.equal(worth(wallet({ nvmeTokens: [held(WSOL, null, 3)] })), 250);
+  assert.equal(worth(wallet({ solPrice: null, stats: { holdingsUsd: 12 } })), 12);
+});
+
+test("nobody knows what a wallet won once a coin was sent to it", () => {
+  const stats = { buys: 3, sells: 1, holdingsUsd: 0, pnlUsd: -4 };
+  assert.equal(won(wallet({ stats, positions: [{ received: 0, buys: 3, amount: 5 }] })), -4);
+  assert.equal(won(wallet({ stats, positions: [{ received: 5, buys: 3, amount: 5 }] })), null);
+  assert.equal(won(wallet({ stats, positions: [{ received: 0, buys: 0, amount: 5 }] })), null);
+  assert.equal(won(wallet({})), null);
+});
+
+test("the coins worth the most come first, and SOL and wrapped SOL are one", () => {
+  assert.deepEqual(treasures(wallet({ nvmeTokens: [held(COIN, 120), held(WSOL, null, 1), held(YOU, 0.001)] })), [WSOL, COIN]);
+  assert.deepEqual(treasures(wallet({ solBalance: 0 })), []);
+});
+
+test("an address is told by its name and what it is", () => {
+  assert.deepEqual(about(wallet({ label: "Binance", labelKind: "cex" })), { title: "Binance", lead: "An exchange's wallet, worth $100." });
+  assert.equal(about(wallet({ solBalance: 0 })).lead, "A wallet, and it is empty.");
+  assert.deepEqual(about(wallet({ kind: "mint", mintInfo: { mint: COIN, symbol: "WIF", holders: 1347 } })), { title: "WIF", lead: "A coin that 1,347 wallets hold." });
+  assert.deepEqual(about(wallet({ kind: "pool", account: { ownerName: "PumpSwap" }, nvmeTokens: [held(WSOL, 5), held(COIN, 5)] })), { title: "WIF pool", lead: "A pool on PumpSwap, worth $110." });
 });
