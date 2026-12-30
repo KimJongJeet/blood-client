@@ -3906,7 +3906,8 @@ fn read_owner_tokens(
                 owner: owner_b58.clone(),
                 amount: amount.to_string(),
                 program: encode_pubkey(&row.owner),
-                slot: if account.exact { exact_slot } else { row.slot },
+                // One in doubt was right for the last time before the exact slot.
+                slot: if account.exact { account.slot.min(exact_slot) } else { row.slot },
                 lamports: row.lamports,
                 data_base64: base64::engine::general_purpose::STANDARD.encode(&row.data),
                 decimals: mint_decimals.get(&mint).copied(),
@@ -6835,6 +6836,64 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
 
         srv.abort();
         mock_srv.abort();
+    }
+
+    /// The site gets the tokens of a wallet also while something is missing, but it is told so, and every
+    /// token account has the slot at which it was right.
+    #[tokio::test]
+    async fn the_token_list_says_what_is_missing_and_how_old_each_account_is() {
+        use crate::exact_tests::{layer, record};
+
+        let (base, state, _dir) = spawn_test_server("").await;
+        let db = &state.db;
+        let (alice, mint, sure, lost) = ([0x41u8; 32], [0x42u8; 32], [0x43u8; 32], [0x44u8; 32]);
+        let row = |amount: u64| {
+            let mut data = vec![0u8; 165];
+            data[..32].copy_from_slice(&mint);
+            data[32..64].copy_from_slice(&alice);
+            data[64..72].copy_from_slice(&amount.to_le_bytes());
+            data[108] = 1;
+            StoredAccount {
+                slot: 90,
+                lamports: 2_039_280,
+                owner: SPL_TOKEN_PROGRAM_ID,
+                executable: false,
+                rent_epoch: u64::MAX,
+                sure: true,
+                stale: false,
+                data,
+            }
+        };
+        let read = || async {
+            let url = format!("{base}/state/tokens/{}", encode_pubkey(&alice));
+            let list: serde_json::Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+            let mut tokens: Vec<(String, u64, bool)> = list["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|token| {
+                    let amount = token["amount"].as_str().unwrap().to_string();
+                    (amount, token["slot"].as_u64().unwrap(), token["exact"] == true)
+                })
+                .collect();
+            tokens.sort();
+            (list["exactSlot"].as_u64().unwrap(), list["complete"] == true, tokens)
+        };
+        let token = |amount: &str, slot: u64, exact: bool| (amount.to_string(), slot, exact);
+
+        // The full snapshot is still coming in: these are accounts of a layer, there may be more.
+        db.put_accounts_batch(&[(lost, row(7))]).unwrap();
+        db.apply_layer(layer(80, 100, &[(sure, row(5))]), false).unwrap();
+        assert_eq!(read().await, (100, false, vec![token("5", 100, true), token("7", 90, false)]));
+
+        complete_snapshot(db, 100);
+        assert_eq!(read().await, (100, true, vec![token("5", 100, true), token("7", 100, true)]));
+
+        // A block writes one of them, and the next layer begins only after that block.
+        record(db, 101, 100, &[lost]);
+        record(db, 102, 101, &[sure]);
+        db.apply_layer(layer(101, 102, &[(sure, row(6))]), false).unwrap();
+        assert_eq!(read().await, (102, false, vec![token("6", 102, true), token("7", 100, true)]));
     }
 
     /// What the proof routes serve has to hold in the verifier that visitors use, so it is kept in the file
