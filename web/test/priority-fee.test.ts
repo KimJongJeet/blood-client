@@ -23,6 +23,7 @@ import {
   sanitizePriorityTier,
 } from "../src/lib/priority-fee-read.ts";
 import { buildWsSubscribe, DEFAULT_WS_URL, LOCAL_WS_URL } from "../src/lib/stream-read.ts";
+import { took } from "./clock.ts";
 
 const SLOT = 486_871_228;
 const SIG = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
@@ -211,8 +212,7 @@ test("follow() wakes immediately on WS signatureNotification, takes it for no mo
   let triggerLanded: ((slot: number) => void) | null = null;
   let landedFired = false;
 
-  const startedAt = Date.now();
-  const journey = await follow({
+  const [journey, elapsed] = await took(() => follow({
     give: async () => ({ signature: SIG, by: "node" }),
     look: async () => {
       lookCalls += 1;
@@ -233,11 +233,10 @@ test("follow() wakes immediately on WS signatureNotification, takes it for no mo
         unwatchCalls += 1;
       };
     },
-  });
+  }));
 
-  const elapsed = Date.now() - startedAt;
   assert.equal(lookCalls, 2);
-  assert.ok(elapsed < 390, `the message has to end the sleep of 400 ms, but it took ${elapsed} ms`);
+  assert.ok(elapsed < 50, `the message after 30 ms has to end the sleep of 400 ms, but it took ${elapsed} ms`);
   assert.equal(unwatchCalls, 1);
   assert.equal(journey.slot, SLOT);
   // Told at once, and as something that is still going on.
@@ -251,8 +250,7 @@ test("follow() wakes immediately when WS notification arrives mid-look and clean
   let unwatchCalls = 0;
   let triggerLanded: ((slot: number) => void) | null = null;
 
-  const startedAt = Date.now();
-  await assert.rejects(
+  const [, elapsed] = await took(() => assert.rejects(
     () =>
       follow({
         give: async () => ({ signature: SIG, by: "node" }),
@@ -275,11 +273,10 @@ test("follow() wakes immediately when WS notification arrives mid-look and clean
         },
       }),
     /The price moved\./,
-  );
+  ));
 
-  const elapsed = Date.now() - startedAt;
   assert.equal(lookCalls, 2);
-  assert.ok(elapsed < 220, `expected immediate retry after in-flight WS landing, took ${elapsed}ms`);
+  assert.ok(elapsed < 50, `the message after 25 ms has to end the wait, but it took ${elapsed} ms`);
   assert.equal(unwatchCalls, 1);
 });
 

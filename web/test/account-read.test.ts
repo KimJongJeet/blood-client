@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { clockAt, type Post, readAccounts, type Standing } from "../src/lib/account-read.ts";
 import { parseSvmAccount, standingOf } from "../src/lib/blood-rpc.ts";
 import { twice } from "../src/lib/patience.ts";
+import { took } from "./clock.ts";
 
 // Accounts come from our own two servers, and of each one it has to be known at which slot it is right. A wallet may be shown
 // as it was a minute ago, a swap may not be priced with that.
@@ -43,31 +44,27 @@ function server(slot: number, has: Record<string, Said> | null | ((turn: number)
 const want = (needs: Standing, ...addresses: string[]) => addresses.map((address) => ({ address, needs }));
 /** One that takes a question and never says anything, like a connection that has died. */
 const mute = (): Post => () => new Promise(() => undefined);
-const took = async <T,>(work: Promise<T>): Promise<[T, number]> => {
-  const start = performance.now();
-  return [await work, performance.now() - start];
-};
 
 test("what the engine has is right now, and nobody waits for the other one", async () => {
   const engine = server(T, { [POOL]: running(5), [VAULT]: running(6) });
-  const [{ newest, values }, ms] = await took(readAccounts({ engine, state: mute() }, want("now", POOL, VAULT)));
+  const [{ newest, values }, ms] = await took(() => readAccounts({ engine, state: mute() }, want("now", POOL, VAULT)));
   assert.deepEqual(values.map((one) => [one?.value?.lamports, one?.standing, one?.slot, one?.source]), [[5, "now", T, "blood-svm"], [6, "now", T, "blood-svm"]]);
   assert.deepEqual([newest, engine.asked], [T, [[POOL, VAULT]]]);
-  assert.ok(ms < 150, `${ms}`);
+  assert.ok(ms < 50, `${ms}`);
 });
 
 test("an engine that does not answer holds nobody up", async () => {
-  const [{ values }, ms] = await took(readAccounts({ engine: mute(), state: server(T, { [WALLET]: untouched(7) }) }, want("then", WALLET)));
+  const [{ values }, ms] = await took(() => readAccounts({ engine: mute(), state: server(T, { [WALLET]: untouched(7) }) }, want("then", WALLET)));
   assert.equal(values[0]?.value?.lamports, 7);
-  assert.ok(ms < 400, `${ms}`);
+  assert.ok(ms < 200, `${ms}`);
 });
 
 test("a question that gets lost is asked once more, and one that fails at once", async () => {
   const state = server(T, { [WALLET]: untouched(7) });
-  for (const [lost, most] of [[mute(), 700], [async () => null, 100]] as [Post, number][]) {
+  for (const [lost, most] of [[mute(), 400], [async () => null, 50]] as [Post, number][]) {
     let turn = 0;
     const post: Post = (...question) => (turn++ ? state : lost)(...question);
-    const [{ values }, ms] = await took(readAccounts({ engine: async () => null, state: post }, want("then", WALLET)));
+    const [{ values }, ms] = await took(() => readAccounts({ engine: async () => null, state: post }, want("then", WALLET)));
     assert.deepEqual([values[0]?.value?.lamports, turn], [7, 2]);
     assert.ok(ms < most, `${ms}`);
   }
@@ -75,9 +72,8 @@ test("a question that gets lost is asked once more, and one that fails at once",
 
 test("nobody asks a third time, and nobody waits longer than is said", async () => {
   let turns = 0;
-  const [none, ms] = await took(twice(() => (turns++, new Promise(() => undefined)), 200, 50));
-  assert.deepEqual([none, turns], [undefined, 2]);
-  assert.ok(ms < 400, `${ms}`);
+  const [none, ms] = await took(() => twice(() => (turns++, new Promise(() => undefined)), 200, 50));
+  assert.deepEqual([none, turns, ms], [undefined, 2, 200]);
   // What says no at once has answered, and nobody has to be asked again.
   turns = 0;
   assert.equal(await twice(async () => (turns++, null), 200, 50), null);
@@ -102,17 +98,17 @@ test("an engine that is a little slow still has the word where the other one onl
   const engine = slow(server(T, { [WALLET]: running(5), [POOL]: running(1), [VAULT]: running(2) }));
   // The wallet has just swapped.
   const state = server(T, { [WALLET]: touched(9), [POOL]: touched(10), [VAULT]: touched(20) });
-  const { values: [wallet] } = await readAccounts({ engine, state }, want("then", WALLET));
+  const [{ values: [wallet] }] = await took(() => readAccounts({ engine, state }, want("then", WALLET)));
   assert.deepEqual([wallet?.value?.lamports, wallet?.slot], [5, T]);
-  const pool = await readAccounts({ engine, state }, want("then", POOL, VAULT), true);
+  const [pool] = await took(() => readAccounts({ engine, state }, want("then", POOL, VAULT), true));
   assert.deepEqual(pool.values.map((one) => one?.value?.lamports), [1, 2]);
-  const [{ values }, ms] = await took(readAccounts({ engine, state: server(T, { [WALLET]: untouched(5) }) }, want("then", WALLET)));
+  const [{ values }, ms] = await took(() => readAccounts({ engine, state: server(T, { [WALLET]: untouched(5) }) }, want("then", WALLET)));
   assert.equal(values[0]?.value?.lamports, 5);
-  assert.ok(ms < 280, `${ms}`);
+  assert.ok(ms < 200, `${ms}`);
   // Without a word from it there is the old one, and that before long.
-  const [old, waited] = await took(readAccounts({ engine: mute(), state }, want("then", WALLET)));
+  const [old, waited] = await took(() => readAccounts({ engine: mute(), state }, want("then", WALLET)));
   assert.deepEqual([old.values[0]?.value?.lamports, old.values[0]?.slot], [9, X]);
-  assert.ok(waited < 1_000, `${waited}`);
+  assert.ok(waited < 550, `${waited}`);
 });
 
 test("the two sides of a pool are of the same moment", async () => {
@@ -142,9 +138,9 @@ test("a coin that was launched a moment ago has a price as soon as the engine ha
 
 test("nobody waits for an account that neither of the two has", async () => {
   const [engine, state] = [server(T, {}), server(T, {})];
-  const [{ values }, ms] = await took(readAccounts({ engine, state }, want("now", POOL)));
+  const [{ values }, ms] = await took(() => readAccounts({ engine, state }, want("now", POOL)));
   assert.deepEqual([values, engine.asked.length, state.asked.length], [[undefined], 1, 1]);
-  assert.ok(ms < 150, `${ms}`);
+  assert.ok(ms < 50, `${ms}`);
 });
 
 test("a server that names its last layer and no newer block does not say what is right now", async () => {

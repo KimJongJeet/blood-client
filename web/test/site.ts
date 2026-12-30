@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import nodeModule from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { took } from "./clock.ts";
 
 // Runs the routes of the site as they are, with everything behind them, against a node that a test makes up.
 
@@ -81,16 +82,22 @@ export function site(pages: Record<string, Page>) {
     return GET(new Request(`https://bloodclient.app/api/${route}${search}`), { params: Promise.resolve(params) });
   };
 
+  /** What is in it, if that is JSON. */
+  const get = async (route: string, params: Params, search = ""): Promise<{ status: number; body: Record<string, unknown>; headers: Headers }> => {
+    const answer = await open(route, params, search);
+    return { status: answer.status, body: (await answer.json()) as Record<string, unknown>, headers: answer.headers };
+  };
+
   return {
     asked,
     load,
     open,
-    /** What is in it, if that is JSON, and how long it took. To start the site is not a part of that. */
-    async get(route: string, params: Params, search = ""): Promise<{ status: number; body: Record<string, unknown>; headers: Headers; ms: number }> {
+    get,
+    /** The same, and how many milliseconds a visitor waits for it. To start the site is not a part of that. */
+    async timed(route: string, params: Params, search = "") {
       await load(`app/api/${route}/route.ts`);
-      const start = performance.now();
-      const answer = await open(route, params, search);
-      return { status: answer.status, body: (await answer.json()) as Record<string, unknown>, headers: answer.headers, ms: performance.now() - start };
+      const [answer, ms] = await took(() => get(route, params, search));
+      return { ...answer, ms };
     },
   };
 }

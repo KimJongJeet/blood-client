@@ -47,7 +47,7 @@ const { accounts } = JSON.parse(readFileSync(new URL("./fixtures/pump.json", imp
 const chain: Has = Object.fromEntries(Object.entries(accounts).map(([key, [owner, length, data]]) => [key, { owner, data: Buffer.concat([Buffer.from(data, "base64")], length) }]));
 const curve = (pages: Record<string, Page>) => {
   const home = site(pages);
-  return { ...home, price: () => home.get("curve/[mint]", { mint: BLOOD }) };
+  return { ...home, price: () => home.timed("curve/[mint]", { mint: BLOOD }) };
 };
 const paid = (body: Record<string, unknown>) => (body.coin as { pool: { quote: string } | null } | undefined)?.pool?.quote;
 
@@ -61,7 +61,7 @@ test("the first price of a coin takes one question to the state server, and so d
 });
 
 test("one answer that gets lost or fails is no missing price", async () => {
-  for (const [lost, most] of [[mute, 700], [down, 300]] as const) {
+  for (const [lost, most] of [[mute, 400], [down, 50]] as const) {
     const { price, asked } = curve({ "/state/accounts": turns(lost, state(chain)), "/market/rpc/accounts": engine() });
     const { status, ms } = await price();
     assert.deepEqual([status, asked.get("/state/accounts")], [200, 2]);
@@ -72,13 +72,13 @@ test("one answer that gets lost or fails is no missing price", async () => {
 test("an engine that says nothing does not hold up a price, and nor does a state server that is not needed", async () => {
   const alone = await curve({ "/state/accounts": state(chain), "/market/rpc/accounts": mute }).price();
   assert.equal(alone.status, 200);
-  assert.ok(alone.ms < 750, `${alone.ms}`);
+  assert.ok(alone.ms < 550, `${alone.ms}`);
   // The first time it takes both of them to tell what kind of coin it is.
   const { price } = curve({ "/state/accounts": turns(state(chain), mute), "/market/rpc/accounts": engine(chain) });
   await price();
   const running = await price();
   assert.deepEqual([running.status, running.headers.get("x-blood-slot")], [200, String(T)]);
-  assert.ok(running.ms < 400, `${running.ms}`);
+  assert.ok(running.ms < 50, `${running.ms}`);
 });
 
 test("while a price cannot be read the last good one stands in for a minute, with its own slot, and a no never does", async () => {
@@ -118,7 +118,7 @@ test("the bank outlives a restart of the heart, and nobody gets the zeros of one
 test("without anybody who can tell there is a short error and no price", async () => {
   const { status, body, ms } = await curve({}).price();
   assert.deepEqual([status, body], [502, { error: "There is no price right now. Try again." }]);
-  assert.ok(ms < 300, `${ms}`);
+  assert.ok(ms < 50, `${ms}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -161,7 +161,7 @@ function slip(mint: PublicKey, owner: PublicKey, amount: bigint) {
 }
 const me: Has = { [ME.toBase58()]: { owner: PublicKey.default.toBase58(), data: Buffer.alloc(0), lamports: 2_500_000_000 } };
 const listed = (amount: string, complete = true): Page => () => ({ slot: X, complete, tokens: [{ pubkey: mine, mint: BLOOD, owner: ME.toBase58(), amount, program: newer.toBase58(), slot: X, lamports: 1, dataBase64: "", decimals: 6 }] });
-const wallet = (pages: Record<string, Page>) => site({ "/market/rpc/accounts": engine(), ...pages }).get("wallet/[address]", { address: ME.toBase58() });
+const wallet = (pages: Record<string, Page>) => site({ "/market/rpc/accounts": engine(), ...pages }).timed("wallet/[address]", { address: ME.toBase58() });
 const held = (body: Record<string, unknown>) => (body.tokens as { mint: string; amount: string }[]).map(({ mint, amount }) => [mint, amount]);
 
 test("a wallet shows its SOL and its tokens as they were at the last layer, with the slot", async () => {
@@ -226,7 +226,7 @@ test("a list that nobody can read is not an empty wallet, and without the SOL th
   assert.deepEqual([refused.status, refused.body.sol, refused.body.tokens, refused.body.complete], [200, "2500000000", [], false]);
   const slow = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: mute });
   assert.deepEqual([slow.status, slow.body.sol, slow.body.tokens, slow.body.complete], [200, "2500000000", [], false]);
-  assert.ok(slow.ms < 4_000, `${slow.ms}`);
+  assert.ok(slow.ms < 2_600, `${slow.ms}`);
   const none = await wallet({ [`/state/tokens/${ME}`]: listed("7000000") });
   assert.deepEqual([none.status, none.body], [502, { error: "The wallet cannot be read right now." }]);
 });

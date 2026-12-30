@@ -26,6 +26,7 @@ import {
 } from "../src/lib/quote.ts";
 import { type PoolSide, type PoolView, SOL_MINT, type Token, USDC_MINT } from "../src/lib/token.ts";
 import type { Venue } from "../src/lib/venue.ts";
+import { took } from "./clock.ts";
 
 // Who gets a swap, our own pools, pump.fun or the pools of Raydium and Meteora, and what a visitor is told when nobody can do it. The site's own answers are
 // made up of the same accounts as in pump.test.ts.
@@ -312,13 +313,14 @@ test("a price that is there waits only a moment for those who say nothing, and a
       return site(url);
     }) as typeof fetch;
   };
-  const start = performance.now();
   slow(60_000);
-  assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["PumpSwap pool"]);
-  assert.ok(performance.now() - start < 1_000, `${performance.now() - start}`);
+  const [alone, ms] = await took(() => swap(SOL, BLOOD, 10n ** 9n));
+  assert.deepEqual(alone.way, ["PumpSwap pool"]);
+  assert.ok(ms < 700, `${ms}`);
   elsewhere = { venues: [venue("cpmm", SOL, 10n ** 12n, BLOOD, out * 1_100n)], against: null };
   slow(100);
-  assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["Raydium pool"]);
+  const [better] = await took(() => swap(SOL, BLOOD, 10n ** 9n));
+  assert.deepEqual(better.way, ["Raydium pool"]);
 });
 
 test("a pool of ours with next to nothing in it is no price while somebody else is still asked", async () => {
@@ -333,16 +335,17 @@ test("a pool of ours with next to nothing in it is no price while somebody else 
     }) as typeof fetch;
   };
   slow(1_200);
-  assert.deepEqual((await swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs])).way, ["PumpSwap pool"]);
+  const [late] = await took(() => swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs]));
+  assert.deepEqual(late.way, ["PumpSwap pool"]);
   // As long as somebody who may have more does not answer, there is no price.
   slow(0);
   answers[BLOOD.mint] = [502, "There is no price right now. Try again."];
   await assert.rejects(swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs]), (error) => error instanceof Unsaid);
   // Whoever says no is not waited for.
-  const start = performance.now();
   delete answers[BLOOD.mint];
-  assert.deepEqual((await swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs])).way, ["Blood pool"]);
-  assert.ok(performance.now() - start < 500, `${performance.now() - start}`);
+  const [ours, ms] = await took(() => swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs]));
+  assert.deepEqual(ours.way, ["Blood pool"]);
+  assert.ok(ms < 50, `${ms}`);
 });
 
 test("says what a coin of another exchange can be paid with, and what is wrong with an amount", async () => {

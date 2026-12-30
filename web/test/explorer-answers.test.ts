@@ -124,14 +124,14 @@ test("a transaction that the state server cannot take apart has its instructions
   const bytes = { found: true, slot: SLOT, blockTime: 1_798_600_000, rawBase64: "", signers: [PAYER], programs: [SYSTEM], status: "unknown", execVerified: false };
   const transfer = { program: "system", programId: SYSTEM, parsed: { type: "transfer", info: { source: PAYER, destination: HASH, lamports: 2_000_000_000 } } };
   const whole = { slot: SLOT, blockTime: 1_798_600_000, ...seen, transaction: { ...seen.transaction, message: { ...seen.transaction.message, instructions: [transfer] } } };
-  const page = (getTransaction: Page) => site({ [`/market/explorer/tx/${SIG}`]: missing, [`/state/tx/${SIG}`]: () => bytes, "rpc getTransaction": getTransaction }).get("explorer/tx/[sig]", { sig: SIG });
+  const page = (getTransaction: Page) => site({ [`/market/explorer/tx/${SIG}`]: missing, [`/state/tx/${SIG}`]: () => bytes, "rpc getTransaction": getTransaction }).timed("explorer/tx/[sig]", { sig: SIG });
 
   const { instructions, sol } = (await page(versioned(whole))).body as unknown as ExplorerTxDetailData;
   assert.deepEqual([instructions.map(({ type }) => type), sol], [["transfer"], 2]);
 
   const { status, body, ms } = await page(mute);
   assert.deepEqual([status, body.slot, body.signer], [200, SLOT, PAYER]);
-  assert.ok(ms < 2_500, `${ms} ms`);
+  assert.ok(ms < 1_300, `${ms} ms`);
 });
 
 test("the page of an address leaves out what nobody could read, and does not say that there is none", async () => {

@@ -69,7 +69,7 @@ function lists(pads: Page) {
   const nodes = [...range(1_000, 851)].map((n) => ofPump(n, n === 860 ? 90 : 1));
   return site({ "/coins": () => ({ at: Date.now(), coins: nodes }), "/market/pads": pads });
 }
-const page = async (home: ReturnType<typeof site>, search = "") => (await home.get("coins", {}, search)) as unknown as { status: number; body: LaunchPage; ms: number };
+const page = async (home: ReturnType<typeof site>, search = "") => (await home.timed("coins", {}, search)) as unknown as { status: number; body: LaunchPage; ms: number };
 
 test("new coins of all launchpads stand in one list, by their age", async () => {
   const others = [ofOthers(2_000, 1, 999), ofOthers(2_001, 2, 950), ofOthers(2_002, 1, 0, 700), ofOthers(2_003, 2, 860)];
@@ -106,7 +106,7 @@ test("the coins of pump.fun never wait for the others, and the others stand whil
   // One that takes the question and never says anything.
   const mute = await page(lists(() => new Promise(() => undefined)));
   assert.equal(mute.status, 200);
-  assert.ok(mute.ms < 1_500, `${mute.ms} ms`);
+  assert.ok(mute.ms < 800, `${mute.ms} ms`);
   // One that answered a moment ago and does not any more.
   let away = false;
   const home = lists(() => (away ? new Response("", { status: 503 }) : { at: Math.floor(Date.now() / 1000), coins: [ofOthers(2_000, 1, 999)] }));

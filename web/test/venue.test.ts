@@ -8,6 +8,7 @@ import { USDC_MINT } from "../src/lib/token.ts";
 import { fillAt, type Kind, type Venue } from "../src/lib/venue.ts";
 import { type Find, type Held, readVenues, tradesAgainst } from "../src/lib/venue-read.ts";
 import { venueSwap, workOf } from "../src/lib/venue-trade.ts";
+import { took } from "./clock.ts";
 
 // The pools of Raydium and Meteora. The accounts are recorded from mainnet, and beside them stands what the programs there
 // made of a swap at the same moment, so every figure here has to come out to the last unit.
@@ -253,12 +254,12 @@ test("a program that takes long holds up nobody who has a pool already, and the 
   let answer = () => {};
   const done = new Promise<void>((resolve) => (answer = resolve));
   const read = async () => addressesOf(await readVenues(coin, other, (...asked) => done.then(() => find(...asked)), get, async () => [new PublicKey(pair.pools[0].address)]));
-  const start = performance.now();
-  assert.deepEqual(await read(), [pair.pools[0].address]);
-  assert.ok(performance.now() - start < 1_000);
+  const [first, ms] = await took(read);
+  assert.deepEqual(first, [pair.pools[0].address]);
+  assert.ok(ms < 300, `${ms}`);
   answer();
   const { now } = Date;
-  Date.now = () => now() + 2_100;
+  Date.now = () => now() + ms + 2_100;
   try {
     assert.deepEqual(await read(), addressesOf(pair.pools));
   } finally {

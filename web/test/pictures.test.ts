@@ -6,6 +6,7 @@ import { PublicKey } from "@solana/web3.js";
 import sharp from "sharp";
 import { deriveMetaplexMetadataPda, METAPLEX_METADATA_PROGRAM_ID, waysTo } from "../src/lib/coin-image.ts";
 import { OWN_LOGOS, pictureOf } from "../src/lib/picture.ts";
+import { took } from "./clock.ts";
 import { mute, type Page, site } from "./site.ts";
 
 const { fetch: realFetch } = globalThis;
@@ -147,10 +148,13 @@ test("a file on IPFS is at our mirror too, and one of the two places is enough",
   assert.deepEqual(waysTo("https://10.0.0.7/ipfs/a.png"), []);
 
   const asked = { [`/market/about/${COIN}`]: (() => about(COIN, `https://ipfs.io/ipfs/${CID}`)) as Page, ...maker(`https://pictures.example.com/ipfs/${PICTURE}`) };
-  for (const [name, first, second] of [["refused", down, picture], ["silent", mute, picture], ["the other one is silent", picture, mute]] as const) {
-    const start = performance.now();
-    assert.equal((await open(site({ ...asked, [mirror]: first, [own]: second }))).status, 200, name);
-    assert.ok(performance.now() - start < 4_000, `${name}: nobody waits for a place that does not answer`);
+  const drawing = () => Object.values(sharp.counters()).some(Boolean);
+  for (const [name, first, second, most] of [["refused", down, picture, 50], ["silent", mute, picture, 2_600], ["the other one is silent", picture, mute, 50]] as const) {
+    const home = site({ ...asked, [mirror]: first, [own]: second });
+    await home.load("app/api/coin-image/[mint]/route.ts");
+    const [{ status }, ms] = await took(() => open(home), drawing);
+    assert.equal(status, 200, name);
+    assert.ok(ms < most, `${name}: nobody waits for a place that does not answer, and this took ${ms} ms`);
   }
   // A name that leads into the network of the server is no way at all.
   const inside = site({ ...asked, ...maker("https://inside.example.com/a.png"), "https://inside.example.com/a.png": picture });
