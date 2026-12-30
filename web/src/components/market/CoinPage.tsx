@@ -18,7 +18,7 @@ import { amountOf, useHoldings } from "@/lib/holdings";
 import type { LaunchPage } from "@/lib/launch";
 import { type Market, useMarket, useSol } from "@/lib/market";
 import { dollars, price } from "@/lib/money";
-import { type SafetyReport, useChecked, useMaker, usePoolsOf } from "@/lib/more";
+import { useChecked, useMaker, usePoolsOf } from "@/lib/more";
 import type { Maker, Pools as AllPools } from "@/lib/more-read";
 import { pictureOf } from "@/lib/picture";
 import {
@@ -593,7 +593,6 @@ export function CoinPage({ mint }: { mint: string }) {
                 pair={place?.symbol || "SOL"}
                 market={market}
                 pools={pools}
-                safety={safety}
                 tradesPage={tradesPage}
                 makerHistory={makerHistory}
                 connected={connected}
@@ -749,7 +748,6 @@ function Tables({
   pair,
   market,
   pools,
-  safety,
   tradesPage,
   makerHistory,
   connected,
@@ -782,7 +780,6 @@ function Tables({
   pair: string;
   market: Market | null;
   pools: AllPools | null;
-  safety: SafetyReport | null;
   tradesPage: TradesPage;
   makerHistory: Maker | null;
   connected: boolean;
@@ -810,13 +807,6 @@ function Tables({
   onQuickSell: (pct: number) => void;
   sectionRef: RefObject<HTMLElement | null>;
 }) {
-  const earlyCount = useMemo(() => {
-    const nodes = safety?.forensics?.nodes;
-    if (!nodes) return null;
-    const count = nodes.filter((node) => node.slotDelta !== null).length;
-    return count > 0 ? count : null;
-  }, [safety]);
-
   const { picture } = usePicture(mint);
 
   const maskedTradeCount = useMemo(() => {
@@ -835,7 +825,6 @@ function Tables({
   const counts: Partial<Record<TerminalTab, number | null>> = {
     holders: market?.holders ?? null,
     rounds: roundsCount,
-    early: earlyCount,
     clusters: picture?.groups.length || null,
     dev: makerHistory && makerHistory.made > 0 ? makerHistory.made : null,
     pools: pools && pools.pools.length > 0 ? pools.pools.length : null,
@@ -1004,11 +993,11 @@ function Tables({
         {tab === "rounds" && rounds && <Rounds mint={mint} all={rounds} />}
 
         {tab === "traders" && (
-          <Traders mint={mint} market={market} safety={safety} onPick={onPickWallet} />
+          <Traders mint={mint} market={market} onPick={onPickWallet} />
         )}
 
         {tab === "early" && (
-          <EarlyBuyers market={market} safety={safety} onPick={onPickWallet} />
+          <EarlyBuyers market={market} onPick={onPickWallet} />
         )}
 
         {tab === "clusters" && (
