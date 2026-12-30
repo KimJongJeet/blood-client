@@ -110,7 +110,7 @@ fn fields_of(program: &Address) -> (usize, &'static [Field]) {
 }
 
 /// The address that stands at `at`. Zeros are none: they stand wherever nobody has filled in anything.
-fn address_in(data: &[u8], at: usize) -> Option<&Address> {
+pub(super) fn address_in(data: &[u8], at: usize) -> Option<&Address> {
     let address: &Address = data.get(at..)?.first_chunk()?;
     (*address != [0; 32]).then_some(address)
 }
