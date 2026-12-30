@@ -12,6 +12,9 @@ export function size(bytes: number): string {
   return `${(bytes / 1000 ** step).toFixed(step > 1 ? 1 : 0)} ${units[step]}`;
 }
 
+/** A short time as a number and its unit: whole milliseconds under a second, seconds from there on. */
+export const took = (ms: number): [value: number, unit: string] => (ms < 999.5 ? [Math.round(ms), " ms"] : [Math.round(ms / 100) / 10, " s"]);
+
 /** A length of time in its two largest units. */
 export function span(seconds: number): string {
   const s = Math.max(Math.floor(seconds), 0);

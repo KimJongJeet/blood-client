@@ -5,13 +5,13 @@ import { useEffect, useRef, useState } from "react";
 import { elsewhere, pace } from "@/lib/block";
 import { capColour, clientName } from "@/lib/clients";
 import { useFeed } from "@/lib/feed";
-import { count, short } from "@/lib/format";
+import { count, short, took } from "@/lib/format";
 import { Rack, type Seen } from "@/lib/rack";
 import { useCanvas } from "@/lib/use-canvas";
 import { Note } from "./Note";
 
 const WHOLE: Format = { maximumFractionDigits: 0 };
-const TENTHS: Format = { minimumFractionDigits: 1, maximumFractionDigits: 1 };
+const TENTHS: Format = { maximumFractionDigits: 1 };
 
 /** Every slot of the chain as it goes by, and what they add up to. */
 export function RackView() {
@@ -32,11 +32,12 @@ export function RackView() {
     if (note.current) note.current.style.transform = `translateX(${x}px) translateX(${x > event.currentTarget.clientWidth / 2 ? "calc(-100% - 26px)" : "26px"})`;
   };
   const speed = pace(past);
+  const [late, unit] = speed ? took(speed.late) : [];
   const figures: [label: string, value: number | undefined, format?: Format, unit?: string][] = [
     ["blocks in a row, none left out", live?.run[1]],
     ["transactions a second", speed?.transactions, WHOLE],
     ["signatures verified a second", speed?.signatures, WHOLE],
-    ["from made to verified", speed?.late, TENTHS, " s"],
+    ["from made to verified", late, TENTHS, unit],
   ];
 
   return (
@@ -79,7 +80,7 @@ function Tube({ seen: { slot, row, gap } }: { seen: Seen }) {
       </p>
       <p className="mt-1.5 text-white/80">{count(shreds)} shreds, {count(transactions)} transactions</p>
       <p className="text-white/80">{count(signatures)} signatures, all of them good</p>
-      <p className="mt-1.5 text-white/60">Verified {(late / 1000).toFixed(2)} s after it was made</p>
+      <p className="mt-1.5 text-white/60">Verified {took(late).join("")} after it was made</p>
     </Note>
   );
 }

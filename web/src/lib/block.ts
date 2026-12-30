@@ -21,14 +21,14 @@ export function tally(block: Block | null) {
 
 const total = (rows: Past[], at: 0 | 4 | 5 | 6) => rows.reduce((sum, row) => sum + row[at], 0);
 
-/** What the chain does in a second, and how many seconds it takes from a block's making to its last check. */
+/** What the chain does in a second, and how many milliseconds it takes from a block's making to its last check. */
 export function pace(past: Past[]) {
   const last = past.slice(-32);
   if (last.length < 8) return null;
   // The first one only starts the clock.
   const seconds = Math.max(last.at(-1)![6] - last[0][6], 1) / 1000;
   const late = last.map((row) => row[7]).sort((a, b) => a - b);
-  return { transactions: total(last.slice(1), 4) / seconds, signatures: total(last.slice(1), 5) / seconds, late: late[late.length >> 1] / 1000 };
+  return { transactions: total(last.slice(1), 4) / seconds, signatures: total(last.slice(1), 5) / seconds, late: late[late.length >> 1] };
 }
 
 /** A slot without a block of ours: its leader made none, which the next block says by naming an older one as its

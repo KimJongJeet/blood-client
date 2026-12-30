@@ -1,6 +1,7 @@
 "use client";
 
 import NumberFlow from "@number-flow/react";
+import { took } from "@/lib/format";
 import { useTable } from "@/lib/table";
 import { Badge } from "./Badge";
 import { Steps } from "./Steps";
@@ -18,7 +19,7 @@ export function Table() {
         <div>
           <p className="figures text-[clamp(2.6rem,4.2vw,3.6rem)]">{block ? <NumberFlow value={block.slot} locales="en-US" /> : "…"}</p>
           <p className="mt-3 flex min-h-8 flex-wrap items-center gap-x-2 text-[18px] tabular-nums text-white/75">
-            {block ? `done ${(block.late / 1000).toFixed(2)} s after it was made` : "…"}
+            {block ? `done ${took(block.late).join("")} after it was made` : "…"}
             {block?.leader && <span className="flex gap-2">by <span className="text-white"><Badge node={block.leader} /></span></span>}
           </p>
         </div>
