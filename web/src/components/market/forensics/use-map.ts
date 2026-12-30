@@ -114,7 +114,12 @@ export function useCanvas(scene: Scene | null): RefObject<HTMLCanvasElement | nu
     const [wide, high] = [Math.round(scene.width * dots), Math.round(scene.height * dots)];
     if (node.width !== wide || node.height !== high) [node.width, node.height] = [wide, high];
     ctx.setTransform(dots, 0, 0, dots, 0, 0);
-    paint(ctx, { ...scene, font: getComputedStyle(node).fontFamily });
+    try {
+      paint(ctx, { ...scene, font: getComputedStyle(node).fontFamily });
+    } catch (error) {
+      // A map that cannot be drawn must not take the page of the coin with it.
+      console.error("The map could not be drawn:", error);
+    }
   });
   // The letters of the page may come later than the map.
   const [, again] = useState(0);

@@ -77,7 +77,12 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
       for (const [a, b] of lines) (ctx.moveTo(a.x, a.y), ctx.lineTo(b.x, b.y));
       ctx.stroke();
       ctx.beginPath();
-      for (const { x, y, r } of spots) (ctx.moveTo(x + r + shore + more, y), ctx.arc(x, y, r + shore + more, 0, Math.PI * 2));
+      for (const { x, y, r } of spots) {
+        // On a small map a small wallet with a thin shore is less than nothing, and the browser throws at such a radius.
+        const wide = Math.max(r + shore + more, 0);
+        ctx.moveTo(x + wide, y);
+        ctx.arc(x, y, wide, 0, Math.PI * 2);
+      }
       ctx.fill();
     }
   }
