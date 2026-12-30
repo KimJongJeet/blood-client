@@ -12,13 +12,11 @@ import type {
 } from "./forensics-read";
 import type { Market } from "./market";
 import { isAddress, list, number, picture, record, share, text, whole } from "./market-read";
-import { type Maker, type Pools, readPools } from "./more-read";
+import type { Maker, Pools } from "./more-read";
 import { ourPools } from "./ours";
 import { polled } from "./polled";
 
-// Everything about a coin that its market does not tell. The visitor's browser asks for it, as long as somebody looks.
-
-const POOLS = "https://api.geckoterminal.com/api/v2/networks/solana/tokens";
+// Everything about a coin that its market does not tell, served strictly from our own Blood node.
 
 export type SafetyRisk = { name: string; says: string; bad: boolean };
 export type SafetyReport = {
@@ -294,10 +292,11 @@ function about<T>(every: number, read: (address: string) => Promise<T>) {
   return (address: string | null): T | null => reader.use(address ?? "");
 }
 
+const EMPTY_POOLS: Pools = { pools: [], liquidity: null, people: {} };
+
 export const usePoolsOf = about<Pools>(45_000, async (mint) => {
   const ours = await ourPools(mint);
-  if (ours) return ours;
-  return readPools(mint, await ask(`${POOLS}/${mint}/pools?page=1&include=base_token,quote_token,dex`));
+  return ours ?? EMPTY_POOLS;
 });
 
 /** On-chain safety analysis for a mint from our own `/api/safety/[mint]` route. */
@@ -316,7 +315,7 @@ export const useMaker = about<Maker | null>(60_000, async (wallet) => {
   return readMakerResponse(await answer.json());
 });
 
-/** The banner a coin was given at pump.fun, if it has one there. */
+/** The banner a coin carries in our node's metadata, if any. */
 export const useBanner = about<string | null>(300_000, async (mint) => picture(await ask(`/api/banner/${mint}`)));
 export const useAbout = about<string | null>(600_000, async (mint) => {
   const answer = await fetch(`/api/about/${mint}`, { signal: AbortSignal.timeout(10_000) });

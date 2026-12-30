@@ -347,8 +347,7 @@ export function Roadmap({ full = false }: { full?: boolean }) {
             Inspect every shipped subsystem in code and live on mainnet
           </h2>
           <p className="mt-2 max-w-[66ch] text-[15px] leading-[1.58] text-white/70">
-            All seven shipped milestones run in production on Blood-first NVMe state and direct P2P ingestion,
-            with automatic upstream fallback on cold or edge paths.
+            All eight shipped milestones run in production on Blood bare-metal NVMe state and direct P2P ingestion.
             Trace wire layouts and state internals in the documentation, benchmark endpoints live on Blood RPC,
             or audit the Blood and Rust source tree directly.
           </p>

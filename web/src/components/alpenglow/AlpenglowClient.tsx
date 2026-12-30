@@ -727,7 +727,7 @@ export function AlpenglowClient() {
             : "—",
         sub: hasLiveRotorSamples
           ? `${rotorTolerance.adjustedRotorMs} ms Rotor vs ${alpenglow.medianTurbineMs} ms Turbine`
-          : "Awaiting live Shadow-Rotor slot samples",
+          : "Awaiting live Shadow-Rotor telemetry",
         tone: hasLiveRotorSamples ? "text-accent" : "text-white/60",
       },
       {
@@ -771,7 +771,7 @@ export function AlpenglowClient() {
             </h1>
             <p className="mt-2.5 max-w-[68ch] text-[15px] leading-relaxed text-white/65">
               Live BLS12-381 aggregate certificate telemetry, measured mainnet Turbine vs.
-              1-hop PS-P Rotor relay samples, and deterministic Sealevel{" "}
+              1-hop PS-P Rotor relay measurements, and deterministic Sealevel{" "}
               <code className="font-mono text-[13.5px] text-bone">BlockFooterV1.bank_hash</code>{" "}
               verification strictly from live Blood node endpoints.
             </p>
@@ -798,19 +798,18 @@ export function AlpenglowClient() {
         </div>
       </header>
 
-      {/* Top KPI Strip */}
-      <ExplorerMetricStrip items={kpiItems} />
+      {/* Top KPI Strip (shown strictly when live telemetry exists) */}
+      {alpenglow.source !== "unavailable" && <ExplorerMetricStrip items={kpiItems} />}
 
-      {/* BLS12-381 Validator Set & Votor Thresholds */}
+      {/* BLS12-381 Validator Set & Votor Thresholds (shown strictly when live telemetry exists) */}
+      {alpenglow.source !== "unavailable" && (
       <ExplorerSection
         title="Alpenglow BLS12-381 Validator Set & Votor Quorum Thresholds"
         right={
           <span className="font-mono text-[12px] text-white/55">
             {alpenglow.source === "alpenglow"
               ? "Live /v1/alpenglow"
-              : alpenglow.source === "live-schedule-fallback"
-                ? "Chain Slot Only (/v1/alpenglow unavailable)"
-                : "Awaiting /v1/alpenglow"}
+              : "Chain Slot Only (/v1/alpenglow unavailable)"}
           </span>
         }
         bodyClassName="p-4 space-y-5"
@@ -933,6 +932,7 @@ export function AlpenglowClient() {
           </div>
         </div>
       </ExplorerSection>
+      )}
 
       {/* Turbine Now vs. Rotor Tomorrow PS-P Split Radar + Adversarial Drop Slider */}
       <ExplorerSection
@@ -955,7 +955,7 @@ export function AlpenglowClient() {
                 Adversarial Relay Drop Simulator (0% – 20%)
               </label>
               <p className="mt-0.5 text-[12px] text-white/55">
-                Tests PS-P stake-weighted 1-hop Rotor (32 data + 32 parity slices) against
+                Models PS-P stake-weighted 1-hop Rotor (32 data + 32 parity slices) against
                 Byzantine or dropped relay shards.
               </p>
             </div>
@@ -1003,7 +1003,7 @@ export function AlpenglowClient() {
               <p className="mt-0.5 font-mono text-[12px] text-white/50">
                 {hasLiveRotorSamples
                   ? `+${rotorTolerance.extraTailMs.toFixed(1)} ms tail shift`
-                  : "Requires live Rotor samples"}
+                  : "Awaiting live Rotor telemetry"}
               </p>
             </div>
             <div className="bg-panel px-3.5 py-2.5">
@@ -1033,8 +1033,8 @@ export function AlpenglowClient() {
           </dl>
         </div>
 
-        {/* Paired Slot Bar Comparison (Strictly Live Samples) */}
-        {alpenglow.recentSlots.length > 0 ? (
+        {/* Paired Slot Bar Comparison (Hidden when no live slot data exists) */}
+        {alpenglow.recentSlots.length > 0 && (
           <div className="divide-y divide-white/8">
             {alpenglow.recentSlots.map((row) => {
               const adjRotor = round1(row.rotorMs + rotorTolerance.extraTailMs);
@@ -1105,20 +1105,11 @@ export function AlpenglowClient() {
               );
             })}
           </div>
-        ) : (
-          <div className="px-4 py-8 text-center">
-            <p className="font-mono text-[13px] font-semibold text-bone">
-              No live Shadow-Rotor slot samples returned by /v1/alpenglow
-            </p>
-            <p className="mx-auto mt-1.5 max-w-[62ch] text-[13px] leading-relaxed text-white/55">
-              Measured Turbine vs. 1-hop PS-P Rotor comparisons appear here strictly from live
-              blood-node telemetry when Shadow-Rotor samples are available.
-            </p>
-          </div>
         )}
       </ExplorerSection>
 
-      {/* Live BankHash & Sealevel Replay Strip */}
+      {/* Live BankHash & Sealevel Replay Strip (Hidden when /v1/bankhash has no live data) */}
+      {bankHash.source !== "unavailable" && (
       <ExplorerSection
         title="Live BankHash & Deterministic Sealevel Replay Strip"
         right={
@@ -1195,6 +1186,7 @@ export function AlpenglowClient() {
           </div>
         </dl>
       </ExplorerSection>
+      )}
     </div>
   );
 }

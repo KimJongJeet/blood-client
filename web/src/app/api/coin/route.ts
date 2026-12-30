@@ -5,16 +5,16 @@ import type { Coin } from "@/lib/coin";
 import { readMarket } from "@/lib/node";
 import { readCoins } from "@/lib/ours-read";
 
-// Says whether the coin is launched and what it is worth. Our own Blood Node answers first at 0-hop AMS,
-// followed by Heart and external metadata only when Blood Node is silent or has not seen the coin yet.
+// Says whether the coin is launched and what it is worth. Strictly served from our own Blood Node
+// (and optional configured Heart instance) with zero external third-party APIs.
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
-/** The page can be tried out with another coin. */
+/** The page can be configured with another coin mint. */
 const MINT = process.env.COIN ?? COIN;
-const HEART_URL = process.env.HEART_URL ?? "http://127.0.0.1:4780";
-/** Milliseconds between two looks. Jupiter answers 30 requests a minute to those who bring no key. */
+const HEART_URL = (process.env.HEART_URL ?? "").trim().replace(/\/+$/, "");
+/** Milliseconds between two polls to our own node. */
 const PACE = 2500;
 /** Ignore heart bank snapshots older than this so stale prices fall through to Blood Node. */
 const HEART_MAX_STALE_MS = 120_000;
@@ -29,15 +29,15 @@ async function read<T>(url: string, patience: number): Promise<T> {
   return (await answer.json()) as T;
 }
 
-/** A picture's address comes from strangers: a plain https address, or none. */
+/** Accepts either our local coin-image proxy path or a clean https URL. */
 function picture(address: string | null | undefined): string | null {
-  const url = address ? URL.parse(address) : null;
+  if (!address) return null;
+  if (address.startsWith("/api/coin-image/")) return address;
+  const url = URL.parse(address);
   return url?.protocol === "https:" && !url.username && !url.password ? url.href : null;
 }
 
 const amount = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);
-
-type Token = { id: string; name: string; symbol: string; icon?: string; usdPrice?: number; mcap?: number; graduatedPool?: string };
 
 /** Each answers the coin at MINT, or nothing. Queries 0-hop AMS Blood Node first. */
 const SOURCES: (() => Promise<Coin | undefined>)[] = [
@@ -49,7 +49,10 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
     if (!market) return;
     const bonded = Boolean(market.bonded || market.pool);
     const cachedImage = last?.mint === MINT ? last.image : null;
-    const image = cachedImage ?? (await aboutOf(MINT).then((about) => about?.image ?? null, () => null));
+    const image =
+      cachedImage ??
+      (await aboutOf(MINT).then((about) => about?.image ?? null, () => null)) ??
+      `/api/coin-image/${MINT}`;
     return {
       mint: MINT,
       name: market.name,
@@ -62,6 +65,7 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
     };
   },
   async () => {
+    if (!HEART_URL) return;
     const { coin, at } = await read<Bank>(`${HEART_URL}/bank`, 1500);
     if (
       coin?.mint !== MINT ||
@@ -72,13 +76,16 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
       return;
     }
     const { mint, name, symbol, stage } = coin;
-    return { mint, name, symbol, stage, image: picture(coin.image), price: amount(coin.price), cap: amount(coin.cap), progress: Math.min(amount(coin.progress), 1) };
-  },
-  async () => {
-    const token = (await read<Token[]>(`https://api.jup.ag/tokens/v2/search?query=${MINT}`, 2500)).find(({ id }) => id === MINT);
-    if (!token) return;
-    const full = Boolean(token.graduatedPool);
-    return { mint: MINT, name: token.name, symbol: token.symbol, image: picture(token.icon), price: amount(token.usdPrice), cap: amount(token.mcap), stage: full ? "pool" : "curve", progress: full ? 1 : null };
+    return {
+      mint,
+      name,
+      symbol,
+      stage,
+      image: picture(coin.image) ?? `/api/coin-image/${mint}`,
+      price: amount(coin.price),
+      cap: amount(coin.cap),
+      progress: Math.min(amount(coin.progress), 1),
+    };
   },
 ];
 
@@ -97,8 +104,6 @@ export async function GET(): Promise<Response> {
     look = ask();
   }
   await look;
-  // The CDN hands one answer to everybody. While there is no coin it may be stale for one second only: a crowd still costs
-  // one request, and somebody who is here alone gets a fresh answer every time.
   const keep = last ? "s-maxage=5, stale-while-revalidate=50" : "s-maxage=2, stale-while-revalidate=1";
   return Response.json({ coin: last }, { headers: { "cache-control": `public, max-age=0, ${keep}` } });
 }

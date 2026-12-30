@@ -55,7 +55,7 @@ export function Scene() {
             <Pixels art={DROPS} className="h-[18px] w-7" /> Solana client written in Blood
           </p>
           <h1 ref={title} className="mt-3 whitespace-nowrap font-display text-[clamp(1.85rem,8.7vw,3.9rem)] leading-[1.1] tracking-[-0.041em] lg:text-[clamp(2.7rem,calc((100vw-560px)/9),3.9rem)]">Every block. Verified.</h1>
-          <p className="mt-3 max-w-[34rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">Blood-first bare-metal state: direct P2P block verification, 0.01 ms NVMe reads, Prophet QUIC writes, and 0%-fee swaps. External fallback only for unexecuted replay.</p>
+          <p className="mt-3 max-w-[34rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">Bare-metal Blood node state: direct P2P block verification, 0.01 ms NVMe reads, Prophet QUIC writes, and 0%-fee swaps.</p>
           <div className="pair mt-5 sm:w-fit">
             <ButtonLink href="/rpc" look="bone" after={ArrowRight}>Open Blood RPC</ButtonLink>
             <ButtonLink href="/screener" look="quiet" after={ArrowRight}>Live Screener</ButtonLink>

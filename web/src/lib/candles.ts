@@ -1,20 +1,17 @@
-import { ask } from "./ask.ts";
-import { page as jupiter } from "./jupiter.ts";
-import { readTrades } from "./market-read.ts";
 import { type OurTrades, readOurTrades } from "./ours-read.ts";
 
-// A coin's candles: Blood SVM first for every tracked coin, with external fallbacks only for pre-Blood history or untracked coins.
+// A coin's candles: served strictly by our own Blood SVM engine (`/api/candles/[mint]` -> `/api/market/candles`).
 
-/** How long a candle can last and what the two call it. GeckoTerminal sells its seconds: it gives minutes in their place. */
+/** How long a candle can last in seconds. */
 const CUTS = {
-  "1s": { seconds: 1, jupiter: "1_SECOND", gecko: "minute?aggregate=1" },
-  "15s": { seconds: 15, jupiter: "15_SECOND", gecko: "minute?aggregate=1" },
-  "1m": { seconds: 60, jupiter: "1_MINUTE", gecko: "minute?aggregate=1" },
-  "5m": { seconds: 300, jupiter: "5_MINUTE", gecko: "minute?aggregate=5" },
-  "15m": { seconds: 900, jupiter: "15_MINUTE", gecko: "minute?aggregate=15" },
-  "1h": { seconds: 3600, jupiter: "1_HOUR", gecko: "hour?aggregate=1" },
-  "4h": { seconds: 14400, jupiter: "4_HOUR", gecko: "hour?aggregate=4" },
-  "1d": { seconds: 86400, jupiter: "1_DAY", gecko: "day?aggregate=1" },
+  "1s": { seconds: 1 },
+  "15s": { seconds: 15 },
+  "1m": { seconds: 60 },
+  "5m": { seconds: 300 },
+  "15m": { seconds: 900 },
+  "1h": { seconds: 3600 },
+  "4h": { seconds: 14400 },
+  "1d": { seconds: 86400 },
 };
 
 export type Step = keyof typeof CUTS;
@@ -25,12 +22,9 @@ export const lasts = (step: Step) => CUTS[step].seconds;
 export type Cut = { mint: string; step: Step; what: "cap" | "price"; unit: "usd" | "sol" };
 /** `time` is the second it begins in. A stretch without a trade has no candle. */
 export type Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
-/** What GeckoTerminal needs to know besides: the pool, how many coins there are, what a SOL costs. */
+/** Supplemental coin context kept for chart callers. */
 export type Spare = { pool: string | null; supply: number | null; sol: number | null };
 
-const SOL = "So11111111111111111111111111111111111111112";
-const GECKO = "https://api.geckoterminal.com/api/v2/networks/solana";
-const DAY = 86_400_000;
 const OURS_TIMEOUT_MS = 6_000;
 
 /** Older iPhones cannot join two signals. They do without the time limit. */
@@ -73,7 +67,7 @@ export function clean(raw: unknown): Candle[] {
 }
 
 /**
- * Pure merge of `older` historical backfill candles with `newer` Blood SVM live candles.
+ * Pure merge of `older` historical Blood candles with `newer` Blood SVM live candles.
  * Sorts strictly ascending by `time`, deduplicates by `time` with `newer` winning on overlap,
  * and enforces valid OHLC invariants without mutating either input array.
  */
@@ -126,39 +120,6 @@ export async function fromOurs(cut: Cut, count: number, before: number | null, s
   if (!oursModule) return null;
   const res = await oursModule.ourCandles(cut, clamped, beforeSec, signal);
   return res ? { whole: res.whole, candles: clean(res.candles) } : null;
-}
-
-/** The last `count` candles, or the last ones before the second `before`. */
-export async function fromJupiter({ mint, step, what, unit }: Cut, count: number, before: number | null, signal: AbortSignal): Promise<Candle[]> {
-  // A day ahead stands for "now": the clock of this computer may be behind.
-  const to = before === null ? Date.now() + DAY : before * 1000 - 1;
-  const { candles } = await ask<{ candles?: unknown }>(`https://datapi.jup.ag/v2/charts/${mint}?interval=${CUTS[step].jupiter}&to=${to}&candles=${count}&type=${what === "cap" ? "mcap" : "price"}&quote=${unit === "usd" ? "usd" : "native"}`, within(signal));
-  return clean(candles);
-}
-
-/** The same from GeckoTerminal. It knows prices only: the market cap is the price times the coins there are now. */
-export async function fromGecko({ mint, step, what, unit }: Cut, count: number, before: number | null, spare: Spare, signal: AbortSignal): Promise<Candle[]> {
-  type Page = { data: { attributes: { ohlcv_list: unknown } }; meta?: { base?: { address: string }; quote?: { address: string } } };
-  type Pools = { data: { attributes: { address: string } }[] };
-  const pool = spare.pool ?? (await ask<Pools>(`${GECKO}/tokens/${mint}/pools?page=1`, within(signal))).data[0]?.attributes.address;
-  if (!pool) return [];
-  const page = (currency: string) => ask<Page>(`${GECKO}/pools/${pool}/ohlcv/${CUTS[step].gecko}&limit=${Math.min(count, 1000)}&currency=${currency}&token=${mint}${before === null ? "" : `&before_timestamp=${before}`}`, within(signal));
-  let found = await page(unit === "usd" ? "usd" : "token");
-  let times = 1;
-  // Its other coin need not be SOL.
-  if (unit === "sol" && found.meta?.base?.address !== SOL && found.meta?.quote?.address !== SOL) {
-    if (!spare.sol) throw new Error("no price of SOL");
-    found = await page("usd");
-    times = 1 / spare.sol;
-  }
-  const paid = times;
-  if (what === "cap") {
-    if (!spare.supply) throw new Error("no supply");
-    times *= spare.supply;
-  }
-  return clean(found.data.attributes.ohlcv_list)
-    .filter(({ time }) => before === null || time < before)
-    .map((c) => ({ time: c.time, open: c.open * times, high: c.high * times, low: c.low * times, close: c.close * times, volume: c.volume * paid }));
 }
 
 /** Where the last candle stands that began at `time` or before, or -1. */
@@ -223,7 +184,7 @@ async function readOwnTrader(mint: string, maker: string): Promise<OurTrades | n
   }
 }
 
-/** What the creator bought and sold of it, together with what was known before. The list of all trades only holds the last ones. */
+/** What the creator bought and sold of it, strictly from our own Blood SVM node. */
 export async function ownTrades(mint: string, maker: string, known: Own[]): Promise<Own[]> {
   const all = new Map(known.map((one) => [one.id, one]));
   const ours = await readOwnTrader(mint, maker);
@@ -231,18 +192,6 @@ export async function ownTrades(mint: string, maker: string, known: Own[]): Prom
     for (const { id, at, buy, usd, trader } of ours.trades) {
       if (trader === maker) all.set(id, { id, at, buy, usd });
     }
-  }
-  if (ours?.whole) {
-    return all.size === known.length ? known : [...all.values()];
-  }
-  // External `traderAddress` queries reject cursor pagination on some windows; fetch the latest page safely.
-  try {
-    const came = readTrades(await jupiter(`txs/${mint}?traderAddress=${maker}`));
-    for (const { id, at, buy, usd, trader } of came.trades) {
-      if (trader === maker && !all.has(id)) all.set(id, { id, at, buy, usd });
-    }
-  } catch {
-    // Keep already collected creator trades when external history rejects or times out.
   }
   return all.size === known.length ? known : [...all.values()];
 }

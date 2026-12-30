@@ -413,10 +413,17 @@ test("parseStateBlockDetail parses Blood State NVMe blocks, enriches with /live 
     txCount: 42,
     signatures: [
       SIG_A,
-      SIG_B,
+      { signature: SIG_B, err: null, execVerified: true },
       SIG_A, // duplicate ignored
       "not-a-valid-sig",
-      { signature: SIG_C, err: "CustomError", signer: WALLET_A, fee: 5_000, blockTime: 1_750_000_001 },
+      {
+        signature: SIG_C,
+        err: "CustomError",
+        execVerified: true,
+        signer: WALLET_A,
+        fee: 5_000,
+        blockTime: 1_750_000_001,
+      },
     ],
   };
 
@@ -440,10 +447,15 @@ test("parseStateBlockDetail parses Blood State NVMe blocks, enriches with /live 
   assert.equal(parsed.block.signatures, 3);
   assert.equal(parsed.txs.length, 3);
   assert.equal(parsed.txs[0].sig, SIG_A);
-  assert.equal(parsed.txs[0].ok, true);
+  // Bare signature string without execution verification must be unknown (ok: null)
+  assert.equal(parsed.txs[0].ok, null);
+  assert.equal(parsed.txs[0].status, "unknown");
   assert.equal(parsed.txs[1].sig, SIG_B);
+  assert.equal(parsed.txs[1].ok, true);
+  assert.equal(parsed.txs[1].status, "ok");
   assert.equal(parsed.txs[2].sig, SIG_C);
   assert.equal(parsed.txs[2].ok, false);
+  assert.equal(parsed.txs[2].status, "failed");
   assert.equal(parsed.txs[2].signer, WALLET_A);
   assert.equal(parsed.txs[2].fee, 5_000);
   assert.equal(parsed.txs[2].at, 1_750_000_001_000);
@@ -482,6 +494,7 @@ test("parseStateTxDetail parses Blood State NVMe transactions with raw wire deco
     blockTime: 1_750_000_100,
     fee: 5_000,
     err: null,
+    execVerified: true,
     rawBase64: legacyWire,
     signers: [BINANCE_HOT],
     programs: [SYSTEM_PROGRAM],
@@ -492,6 +505,7 @@ test("parseStateTxDetail parses Blood State NVMe transactions with raw wire deco
   assert.equal(fundingTx.slot, 345_678_910);
   assert.equal(fundingTx.at, 1_750_000_100_000);
   assert.equal(fundingTx.ok, true);
+  assert.equal(fundingTx.status, "ok");
   assert.equal(fundingTx.err, null);
   assert.equal(fundingTx.fee, 5_000);
   assert.equal(fundingTx.kind, "funding");
@@ -507,7 +521,7 @@ test("parseStateTxDetail parses Blood State NVMe transactions with raw wire deco
   assert.equal(fundingTx.instructions[0].type, "transfer");
   assert.deepEqual(fundingTx.instructions[0].accounts, [BINANCE_HOT, WALLET_A]);
 
-  // 2. Versioned v0 wire transaction initializing a new SPL mint with ALT account counting
+  // 2. Versioned v0 wire transaction initializing a new SPL mint with ALT account counting (unverified -> ok: null)
   const v0Wire = buildV0InitMintTxBase64(WALLET_A, MINT_A);
   const createTx = parseStateTxDetail(SIG_B, {
     found: true,
@@ -515,11 +529,14 @@ test("parseStateTxDetail parses Blood State NVMe transactions with raw wire deco
     blockTime: 1_750_000_120,
     fee: 10_000,
     err: null,
+    execVerified: false,
     rawBase64: v0Wire,
     signers: [],
     programs: [],
   });
   assert.ok(createTx);
+  assert.equal(createTx.ok, null);
+  assert.equal(createTx.status, "unknown");
   assert.equal(createTx.kind, "create");
   assert.equal(createTx.mint, MINT_A);
   assert.equal(createTx.signer, WALLET_A);
@@ -529,19 +546,21 @@ test("parseStateTxDetail parses Blood State NVMe transactions with raw wire deco
   assert.equal(createTx.ixCount, 1);
   assert.equal(createTx.instructions[0].type, "initializeMint2");
 
-  // 3. Failed transaction with corrupted rawBase64 gracefully falls back to JSON metadata
+  // 3. Verified failed transaction with corrupted rawBase64 gracefully falls back to JSON metadata
   const failedTx = parseStateTxDetail(SIG_C, {
     found: true,
     slot: 345_678_915,
     blockTime: 1_750_000_150,
     fee: 25_000,
     err: { InstructionError: [0, { Custom: 6000 }] },
+    execVerified: true,
     rawBase64: "!!!not-valid-base64!!!",
     signers: [WALLET_B],
     programs: [COMPUTE_BUDGET_PROGRAM, PUMP_PROGRAM],
   });
   assert.ok(failedTx);
   assert.equal(failedTx.ok, false);
+  assert.equal(failedTx.status, "failed");
   assert.ok(failedTx.err && failedTx.err.includes("InstructionError"));
   assert.equal(failedTx.signer, WALLET_B);
   assert.equal(failedTx.program, PUMP_PROGRAM);
@@ -616,7 +635,7 @@ test("Zero Legacy Direct-RPC Regression Guard: migrated routes never call legacy
   );
 });
 
-test("Forensics server guard: prefers Blood SVM nodeData and /market/explorer/address fundingChain before Helius fallback", () => {
+test("Forensics server guard: strictly uses Blood SVM nodeData and /market/explorer/address fundingChain with zero Helius fallback", () => {
   const forensicsSource = readFileSync(resolve(WEB_ROOT, "src/lib/forensics-server.ts"), "utf8");
   const code = stripCommentsPreserveStrings(forensicsSource);
 
@@ -626,15 +645,21 @@ test("Forensics server guard: prefers Blood SVM nodeData and /market/explorer/ad
   );
   assert.ok(
     code.includes("/market/explorer/address/${wallet}"),
-    "forensics-server.ts must check Blood SVM /market/explorer/address/<wallet> fundingChain before Helius",
+    "forensics-server.ts must check Blood SVM /market/explorer/address/<wallet> fundingChain",
   );
   assert.ok(
     code.includes("parseSvmAddress"),
     "forensics-server.ts must parse Blood SVM explorer fundingChain via parseSvmAddress",
   );
-  assert.ok(
-    code.includes("canCallHelius(params.skipRpc)"),
-    "forensics-server.ts must gate Helius fallback behind skipRpc and RPC availability checks",
+  assert.equal(
+    code.includes("helius-rpc.com"),
+    false,
+    "forensics-server.ts must NOT contain any Helius RPC fallback",
+  );
+  assert.equal(
+    code.includes("HELIUS_API_KEY"),
+    false,
+    "forensics-server.ts must NOT read HELIUS_API_KEY",
   );
 
   // Verify no direct legacy rpc(...) calls exist in forensics-server.ts either

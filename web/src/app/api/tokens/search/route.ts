@@ -6,7 +6,7 @@ import { type Ours, readCoins } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse } from "@/lib/rpc";
 import { SOL_MINT, type Token, USDC_MINT } from "@/lib/token";
-import { facts, fromJupiter } from "@/lib/token-facts";
+import { facts } from "@/lib/token-facts";
 
 export const dynamic = "force-dynamic";
 
@@ -15,8 +15,6 @@ const MAX_RESULTS = 20;
 const ABOUT_HYDRATE_LIMIT = 6;
 const ABOUT_TIMEOUT_MS = 1_500;
 const CORE_FACTS_TIMEOUT_MS = 2_500;
-const JUPITER_TIMEOUT_MS = 2_500;
-const JUPITER_SEARCH = "https://lite-api.jup.ag/tokens/v2/search?query=";
 
 const BLOOD_MINT = process.env.COIN && ADDRESS.test(process.env.COIN) ? process.env.COIN : COIN;
 
@@ -25,7 +23,7 @@ const CURATED_CORE: readonly Token[] = [
     mint: SOL_MINT,
     symbol: "SOL",
     name: "Solana",
-    image: "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/So11111111111111111111111111111111111111112/logo.png",
+    image: `/api/coin-image/${SOL_MINT}`,
     decimals: 9,
     newer: false,
     price: null,
@@ -34,7 +32,7 @@ const CURATED_CORE: readonly Token[] = [
     mint: USDC_MINT,
     symbol: "USDC",
     name: "USD Coin",
-    image: "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v/logo.png",
+    image: `/api/coin-image/${USDC_MINT}`,
     decimals: 6,
     newer: false,
     price: 1,
@@ -43,7 +41,7 @@ const CURATED_CORE: readonly Token[] = [
     mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
     symbol: "USDT",
     name: "Tether USD",
-    image: "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB/logo.svg",
+    image: "/api/coin-image/Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
     decimals: 6,
     newer: false,
     price: 1,
@@ -135,7 +133,7 @@ const CORE_BY_MINT = new Map<string, { token: Token; order: number }>(
   CURATED_CORE.map((token, order) => [token.mint, { token, order }]),
 );
 
-type SearchSource = "blood-svm" | "jupiter-fallback";
+type SearchSource = "blood-svm";
 
 interface SearchCandidate {
   token: Token;
@@ -145,16 +143,6 @@ interface SearchCandidate {
   coreOrder: number;
   cap: number;
   liquidity: number;
-}
-
-interface JupiterListed {
-  id: string;
-  name: string;
-  symbol: string;
-  icon?: string | null;
-  decimals: number;
-  tokenProgram: string;
-  usdPrice?: number | null;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -209,33 +197,9 @@ function isPrefixSymbolMatch(symbol: string, needle: string, needleBare: string)
   return sym.startsWith(needle) || symBare.startsWith(needleBare);
 }
 
-function parseJupiterListed(item: unknown): JupiterListed | null {
-  if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
-  const rec = item as Record<string, unknown>;
-  if (typeof rec.id !== "string" || !ADDRESS.test(rec.id)) return null;
-  if (
-    typeof rec.decimals !== "number" ||
-    !Number.isInteger(rec.decimals) ||
-    rec.decimals < 0 ||
-    rec.decimals > 18
-  ) {
-    return null;
-  }
-  return {
-    id: rec.id,
-    name: typeof rec.name === "string" ? rec.name : "",
-    symbol: typeof rec.symbol === "string" ? rec.symbol : "",
-    icon: typeof rec.icon === "string" ? rec.icon : null,
-    decimals: rec.decimals,
-    tokenProgram: typeof rec.tokenProgram === "string" ? rec.tokenProgram : "",
-    usdPrice: typeof rec.usdPrice === "number" ? rec.usdPrice : null,
-  };
-}
-
 function respond(
   tokens: Token[],
   source: SearchSource,
-  jupiterCalls: 0 | 1,
   cacheSeconds: number,
   startedAt: number,
 ): Response {
@@ -248,7 +212,7 @@ function respond(
         "cache-control": `public, max-age=0, s-maxage=${cacheSeconds}, stale-while-revalidate=${cacheSeconds * 5}`,
         "X-Blood-Source": source,
         "X-Blood-Rpc-Calls": "0",
-        "X-Blood-Jupiter-Calls": String(jupiterCalls),
+        "X-Blood-Jupiter-Calls": "0",
         "X-Blood-Latency-Ms": String(latencyMs),
       },
     },
@@ -256,12 +220,12 @@ function respond(
 }
 
 /**
- * Zero-Jupiter-first token search backed by Blood SVM `/market/find/<q>` and Level 3 Blood State NVMe.
+ * Token search backed strictly by our own Blood SVM `/market/find/<q>` and Level 3 Blood State NVMe.
  *
- * Tier 1: Exact Base58 mint address resolved via `facts([q])` (Blood SVM `/market/of/`, DAS, NVMe).
+ * Tier 1: Exact Base58 mint address resolved via `facts([q])` (Blood SVM `/market/of/`, Blood State NVMe).
  * Tier 2: Curated core Solana tokens + Blood SVM `/market/find/<q>` across all live node-tracked coins,
  *         with 0-RPC icon hydration for the top 6 results.
- * Tier 3: Last-resort Jupiter fallback strictly when Tier 2 finds 0 matches.
+ * Returns an empty list cleanly when our node has no match — zero external third-party APIs.
  */
 export async function GET(request: Request): Promise<Response> {
   const startedAt = performance.now();
@@ -272,10 +236,10 @@ export async function GET(request: Request): Promise<Response> {
   const { searchParams } = new URL(request.url);
   const q = plain(searchParams.get("q") ?? "", MAX_QUERY_LEN);
   if (!q) {
-    return respond([], "blood-svm", 0, 30, startedAt);
+    return respond([], "blood-svm", 30, startedAt);
   }
 
-  // Tier 1: Exact Base58 mint address via Blood-first `facts([q])`.
+  // Tier 1: Exact Base58 mint address via Blood-only `facts([q])`.
   if (ADDRESS.test(q)) {
     let resolved: Token | null = null;
     try {
@@ -286,10 +250,10 @@ export async function GET(request: Request): Promise<Response> {
     if (!resolved) {
       resolved = CORE_BY_MINT.get(q)?.token ?? null;
     }
-    return respond(resolved ? [normalizeToken(resolved)] : [], "blood-svm", 0, 10, startedAt);
+    return respond(resolved ? [normalizeToken(resolved)] : [], "blood-svm", 10, startedAt);
   }
 
-  // Tier 2: Curated core tokens + Blood SVM `/market/find/<safe>` (0 Jupiter, 0 RPC).
+  // Tier 2: Curated core tokens + Blood SVM `/market/find/<safe>` (zero external calls).
   const needle = q.toLowerCase();
   const needleBare = needle.startsWith("$") && needle.length > 1 ? needle.slice(1) : needle;
   const cleaned = q.replace(/[,/?#\\]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
@@ -437,35 +401,10 @@ export async function GET(request: Request): Promise<Response> {
     return respond(
       top.map((entry) => entry.token),
       "blood-svm",
-      0,
       5,
       startedAt,
     );
   }
 
-  // Tier 3: Last-resort legacy Jupiter fallback strictly when Tier 2 returned 0 matches.
-  try {
-    const answer = await fetch(`${JUPITER_SEARCH}${encodeURIComponent(q)}`, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(JUPITER_TIMEOUT_MS),
-    });
-    if (answer.ok) {
-      const payload: unknown = await answer.json();
-      const rows = Array.isArray(payload) ? payload : [];
-      const seen = new Set<string>();
-      const fallbackTokens: Token[] = [];
-      for (const row of rows) {
-        if (fallbackTokens.length >= MAX_RESULTS) break;
-        const parsed = parseJupiterListed(row);
-        if (!parsed || seen.has(parsed.id)) continue;
-        seen.add(parsed.id);
-        fallbackTokens.push(normalizeToken(fromJupiter(parsed)));
-      }
-      return respond(fallbackTokens, "jupiter-fallback", 1, 10, startedAt);
-    }
-  } catch {
-    // Fallback unavailable or timed out; return empty list cleanly.
-  }
-
-  return respond([], "jupiter-fallback", 1, 3, startedAt);
+  return respond([], "blood-svm", 3, startedAt);
 }

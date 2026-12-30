@@ -1,10 +1,10 @@
 //! Zero-temp-disk streaming Solana full snapshot downloader & RocksDB bulk loader.
 //!
 //! Pipeline:
-//! 1. Discover fastest EU snapshot peer (from `SNAPSHOT_URL`, Blood Node `/nodes` +
-//!    `SNAPSHOT_PEERS`, or fallback Solana `getClusterNodes` with RTT probing), run
-//!    concurrent `HEAD` probes (3s timeout, 1 redirect follow) across the top 40 lowest-RTT
-//!    peers, and run a 1-second download throughput benchmark across top candidates.
+//! 1. Discover fastest EU snapshot peer strictly from P2P sources (`SNAPSHOT_URL`,
+//!    local Blood Node `/nodes` gossip roster, and `SNAPSHOT_PEERS` — zero external RPCs),
+//!    run concurrent `HEAD` probes (3s timeout, 1 redirect follow) across the top 40
+//!    lowest-RTT peers, and run a 1-second download throughput benchmark across top candidates.
 //! 2. Stream HTTP body directly through a bounded async->sync `ChannelReader` into
 //!    multi-frame Zstd (`zstd::stream::read::Decoder`) or multi-stream Bzip2
 //!    (`bzip2::bufread::MultiBzDecoder`) -> `tar::Archive` -> streaming `appendvec`
@@ -19,8 +19,8 @@ use crate::appendvec::{
 };
 use crate::db::StateDb;
 use crate::manifest::{
-    extract_manifest_bytes_from_tar, parse_manifest_epoch_stakes, ManifestEpochStakes,
-    MAX_MANIFEST_BYTES,
+    encode_bank_inflation_json, extract_manifest_bytes_from_tar, parse_manifest_bank_header,
+    parse_manifest_epoch_stakes, ManifestBankHeader, ManifestEpochStakes, MAX_MANIFEST_BYTES,
 };
 use crate::types::{SnapshotProgress, StoredAccount};
 use anyhow::{anyhow, bail, Context, Result};
@@ -29,14 +29,12 @@ use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read};
-use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tar::Archive;
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 
@@ -94,13 +92,6 @@ const MANIFEST_STREAM_CHANNEL_CAPACITY: usize = 32;
 
 /// Buffered reader capacity feeding the decompressor during manifest-only streaming (256 KiB).
 const MANIFEST_DECOMPRESS_BUF_CAPACITY: usize = 256 * 1024;
-
-/// Fallback public Solana cluster discovery endpoints used ONLY when local `/nodes`
-/// omits IP addresses (privacy policy) and `SNAPSHOT_PEERS` / `SNAPSHOT_URL` are unset.
-const FALLBACK_CLUSTER_RPC_URLS: [&str; 2] = [
-    "https://api.mainnet-beta.solana.com",
-    "https://solana-rpc.publicnode.com",
-];
 
 /// Configuration for the streaming full snapshot bootstrapper.
 #[derive(Debug, Clone)]
@@ -189,6 +180,7 @@ pub struct ManifestFetchResult {
     pub snapshot_slot: u64,
     pub bytes_downloaded: u64,
     pub epochs: Vec<ManifestEpochStakes>,
+    pub bank_header: Option<ManifestBankHeader>,
 }
 
 #[derive(Debug, Clone)]
@@ -469,6 +461,7 @@ async fn discover_snapshot_candidates(
     }
 
     // 2. Fetch Blood Node's own live Solana Gossip roster (`GET {node_url}/nodes`).
+    // Strictly zero outside services: never query external public Solana RPCs.
     match fetch_blood_node_peers(stream_client, &cfg.node_url).await {
         Ok(peers) => {
             debug!(count = peers.len(), node_url = %cfg.node_url, "parsed RPC peers from Blood Node /nodes");
@@ -476,22 +469,6 @@ async fn discover_snapshot_candidates(
         }
         Err(err) => {
             debug!(error = %err, node_url = %cfg.node_url, "could not read Blood Node /nodes");
-        }
-    }
-
-    // 3. Fallback: Blood Node `/nodes` intentionally strips IP addresses for privacy.
-    // If no RPC endpoints were found in `/nodes` and no `SNAPSHOT_PEERS` were provided,
-    // fetch the live cluster RPC roster via `getClusterNodes` and TCP-probe RTT to find EU peers.
-    if raw_peers.is_empty() {
-        info!("no RPC addresses in /nodes or SNAPSHOT_PEERS; discovering mainnet peers via getClusterNodes");
-        match discover_cluster_rpc_peers(stream_client).await {
-            Ok(peers) => {
-                info!(count = peers.len(), "discovered mainnet RPC peers via getClusterNodes");
-                raw_peers.extend(peers);
-            }
-            Err(err) => {
-                warn!(error = %err, "fallback getClusterNodes discovery failed");
-            }
         }
     }
 
@@ -709,20 +686,27 @@ fn parse_nodes_json(body: &Value) -> Vec<RawPeer> {
                 });
             }
             Value::Array(items) => {
-                // Blood Node compact format: [id, name, client, version, rtt_ms, tvu, ...optional rpc]
-                if items.len() >= 7 {
-                    if let Some(addr) = items[6].as_str() {
-                        if let Some(base_url) = normalize_peer_base_url(addr) {
-                            let rtt_ms = items[4]
-                                .as_f64()
-                                .filter(|v| v.is_finite() && *v > 0.0)
-                                .unwrap_or(500.0);
-                            peers.push(RawPeer {
-                                base_url,
-                                rtt_ms,
-                                is_explicit: false,
-                            });
-                        }
+                // Blood Node compact format:
+                // - Legacy 7-item: [id, name, client, version, rtt_ms, tvu, rpc]
+                // - Full 9+ item:  [id, name, client, version, rtt_ms, tvu, gossip, tpu, rpc, ...]
+                let rpc_str = if items.len() >= 9 {
+                    items[8].as_str().filter(|s| !s.is_empty())
+                } else if items.len() == 7 {
+                    items[6].as_str().filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                if let Some(addr) = rpc_str {
+                    if let Some(base_url) = normalize_peer_base_url(addr) {
+                        let rtt_ms = items[4]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(500.0);
+                        peers.push(RawPeer {
+                            base_url,
+                            rtt_ms,
+                            is_explicit: false,
+                        });
                     }
                 }
             }
@@ -730,105 +714,6 @@ fn parse_nodes_json(body: &Value) -> Vec<RawPeer> {
         }
     }
     peers
-}
-
-async fn discover_cluster_rpc_peers(client: &Client) -> Result<Vec<RawPeer>> {
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getClusterNodes"
-    });
-
-    let mut rpc_addrs: Vec<(String, SocketAddr)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for endpoint in FALLBACK_CLUSTER_RPC_URLS {
-        let resp = match client
-            .post(endpoint)
-            .json(&payload)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => continue,
-        };
-
-        let Ok(val) = resp.json::<Value>().await else {
-            continue;
-        };
-        let Some(nodes) = val.get("result").and_then(Value::as_array) else {
-            continue;
-        };
-
-        for node in nodes {
-            let Some(rpc_str) = node.get("rpc").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(sock) = rpc_str.trim().parse::<SocketAddr>() else {
-                continue;
-            };
-            if !is_public_ip(sock.ip()) {
-                continue;
-            }
-            let base = format!("http://{sock}");
-            if seen.insert(base.clone()) {
-                rpc_addrs.push((base, sock));
-            }
-        }
-
-        if !rpc_addrs.is_empty() {
-            break;
-        }
-    }
-
-    if rpc_addrs.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Spread-sample up to 240 public RPC peers and TCP-ping them concurrently with a 150ms
-    // timeout so Amsterdam/Frankfurt EU validators (<40ms RTT) immediately rise to the top.
-    let stride = (rpc_addrs.len() / 240).max(1);
-    let sample: Vec<(String, SocketAddr)> = rpc_addrs
-        .into_iter()
-        .step_by(stride)
-        .take(240)
-        .collect();
-
-    let probed: Vec<Option<RawPeer>> = stream::iter(sample)
-        .map(|(base_url, sock)| async move {
-            let start = Instant::now();
-            match tokio::time::timeout(Duration::from_millis(150), TcpStream::connect(sock)).await {
-                Ok(Ok(_stream)) => {
-                    let rtt_ms = start.elapsed().as_secs_f64() * 1_000.0;
-                    Some(RawPeer {
-                        base_url,
-                        rtt_ms,
-                        is_explicit: false,
-                    })
-                }
-                _ => None,
-            }
-        })
-        .buffer_unordered(96)
-        .collect()
-        .await;
-
-    Ok(probed.into_iter().flatten().collect())
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-        }
-        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
-    }
 }
 
 fn dedupe_and_sort_peers(peers: Vec<RawPeer>) -> Vec<RawPeer> {
@@ -1464,6 +1349,52 @@ fn ingest_tar_stream<R: Read>(
                         .with_context(|| format!("failed reading snapshot manifest {path_str}"))?;
 
                     let manifest_len = manifest_buf.len();
+                    match parse_manifest_bank_header(&manifest_buf, Some(mslot)) {
+                        Ok(hdr) => {
+                            if let Err(err) = db.put_bank_supply(hdr.capitalization) {
+                                warn!(
+                                    manifest_slot = mslot,
+                                    capitalization = hdr.capitalization,
+                                    error = %err,
+                                    "failed persisting Bank capitalization to RocksDB"
+                                );
+                            }
+                            match encode_bank_inflation_json(&hdr.inflation) {
+                                Ok(json_bytes) => {
+                                    if let Err(err) = db.put_bank_inflation(&json_bytes) {
+                                        warn!(
+                                            manifest_slot = mslot,
+                                            error = %err,
+                                            "failed persisting Bank inflation config to RocksDB"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        manifest_slot = mslot,
+                                        error = %err,
+                                        "failed encoding Bank inflation config JSON"
+                                    );
+                                }
+                            }
+                            info!(
+                                manifest_slot = mslot,
+                                capitalization = hdr.capitalization,
+                                slots_per_year = hdr.slots_per_year,
+                                foundation = hdr.inflation.foundation,
+                                "persisted real Bank capitalization and inflation from snapshot manifest"
+                            );
+                        }
+                        Err(err) => {
+                            debug!(
+                                manifest_slot = mslot,
+                                manifest_bytes = manifest_len,
+                                error = %err,
+                                "non-fatal: snapshot manifest did not carry a parseable BankFields header"
+                            );
+                        }
+                    }
+
                     let parsed = parse_manifest_epoch_stakes(&manifest_buf, None);
                     drop(manifest_buf);
 
@@ -2046,7 +1977,7 @@ async fn stream_and_extract_manifest(
     // Blocking consumer: decompress -> extract ONLY `snapshots/<slot>/<slot>` -> drop reader
     // immediately so the HTTP stream aborts -> parse `VersionedEpochStakes`.
     let consumer = tokio::task::spawn_blocking(
-        move || -> Result<(u64, Vec<ManifestEpochStakes>)> {
+        move || -> Result<(u64, Vec<ManifestEpochStakes>, Option<ManifestBankHeader>)> {
             let (manifest_slot, raw_bytes) = {
                 let channel_reader = ChannelReader::new(rx);
                 let mut buf_reader =
@@ -2075,10 +2006,15 @@ async fn stream_and_extract_manifest(
             // `decoder`, `buf_reader`, `channel_reader`, and `rx` are dropped here before
             // parsing starts, closing the HTTP stream immediately with zero wasted bandwidth.
 
+            let bank_header = parse_manifest_bank_header(
+                &raw_bytes,
+                (manifest_slot > 0).then_some(manifest_slot),
+            )
+            .ok();
             let epochs = parse_manifest_epoch_stakes(&raw_bytes, expected_epoch)
                 .context("failed parsing VersionedEpochStakes from snapshot manifest")?;
             drop(raw_bytes);
-            Ok((manifest_slot, epochs))
+            Ok((manifest_slot, epochs, bank_header))
         },
     );
 
@@ -2087,7 +2023,7 @@ async fn stream_and_extract_manifest(
         .context("manifest consumer task panicked")?;
     producer_guard.abort_and_wait().await;
 
-    let (manifest_slot, epochs) = consumer_res?;
+    let (manifest_slot, epochs, bank_header) = consumer_res?;
     let snapshot_slot = if manifest_slot > 0 {
         manifest_slot
     } else {
@@ -2120,6 +2056,7 @@ async fn stream_and_extract_manifest(
         snapshot_slot,
         bytes_downloaded: downloaded,
         epochs,
+        bank_header,
     })
 }
 
@@ -3064,5 +3001,185 @@ mod tests {
         assert_eq!(node_stakes, vec![(node_pk, 77_000_000)]);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn full_snapshot_ingest_persists_bank_supply_and_inflation_from_manifest() {
+        let snap_slot: u64 = 467_000_000;
+        let cap: u64 = 640_100_000_000_000_000;
+        let spy: f64 = 78_892_314.9839999973773956;
+        let vote_pk = [0xD2u8; 32];
+        let node_pk = [0xE2u8; 32];
+        let acct_pk = [0xF2u8; 32];
+
+        // Prefix manifest with a valid Agave DeserializableVersionedBank header + EpochStakes tail.
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(&300u64.to_le_bytes()); // last_hash_index
+        manifest.push(1u8); // last_hash Some
+        manifest.extend_from_slice(&[0xAAu8; 32]);
+        manifest.extend_from_slice(&0u64.to_le_bytes()); // ages len
+        manifest.extend_from_slice(&300u64.to_le_bytes()); // max_age
+        manifest.extend_from_slice(&0u64.to_le_bytes()); // ancestors len
+        manifest.extend_from_slice(&[0x11u8; 32]); // hash
+        manifest.extend_from_slice(&[0x22u8; 32]); // parent_hash
+        manifest.extend_from_slice(&(snap_slot - 1).to_le_bytes()); // parent_slot
+        manifest.extend_from_slice(&0u64.to_le_bytes()); // hard_forks len
+        manifest.extend_from_slice(&1_000u64.to_le_bytes()); // tx_count
+        manifest.extend_from_slice(&(snap_slot * 64).to_le_bytes()); // tick_height
+        manifest.extend_from_slice(&10u64.to_le_bytes()); // signature_count
+        manifest.extend_from_slice(&cap.to_le_bytes()); // capitalization
+        manifest.extend_from_slice(&((snap_slot + 1) * 64).to_le_bytes()); // max_tick_height
+        manifest.push(1u8);
+        manifest.extend_from_slice(&12_500u64.to_le_bytes()); // hashes_per_tick
+        manifest.extend_from_slice(&64u64.to_le_bytes()); // ticks_per_slot
+        manifest.extend_from_slice(&400_000_000u128.to_le_bytes()); // ns_per_slot
+        manifest.extend_from_slice(&1_584_368_940i64.to_le_bytes()); // genesis_creation_time
+        manifest.extend_from_slice(&spy.to_le_bytes()); // slots_per_year
+        manifest.extend_from_slice(&100_000_000u64.to_le_bytes()); // accounts_data_len
+        manifest.extend_from_slice(&snap_slot.to_le_bytes()); // slot
+        manifest.extend_from_slice(&1_081u64.to_le_bytes()); // epoch
+        manifest.extend_from_slice(&445_000_000u64.to_le_bytes()); // block_height
+        manifest.extend_from_slice(&[0x33u8; 32]); // collector_id
+        manifest.extend_from_slice(&5_000u64.to_le_bytes()); // collector_fees
+        manifest.extend_from_slice(&5_000u64.to_le_bytes()); // fee_calculator
+        manifest.extend_from_slice(&5_000u64.to_le_bytes()); // fee_rate_governor
+        manifest.extend_from_slice(&10_000u64.to_le_bytes());
+        manifest.extend_from_slice(&20_000u64.to_le_bytes());
+        manifest.extend_from_slice(&5_000u64.to_le_bytes());
+        manifest.extend_from_slice(&100_000u64.to_le_bytes());
+        manifest.push(50u8); // burn_percent
+        manifest.extend_from_slice(&0u64.to_le_bytes()); // collected_rent
+        // RentCollector
+        manifest.extend_from_slice(&1_081u64.to_le_bytes());
+        for _ in 0..2 {
+            manifest.extend_from_slice(&432_000u64.to_le_bytes());
+        }
+        manifest.push(0u8);
+        manifest.extend_from_slice(&0u64.to_le_bytes());
+        manifest.extend_from_slice(&0u64.to_le_bytes());
+        manifest.extend_from_slice(&spy.to_le_bytes());
+        manifest.extend_from_slice(&3_480u64.to_le_bytes());
+        manifest.extend_from_slice(&2.0f64.to_le_bytes());
+        manifest.push(50u8);
+        // EpochSchedule
+        for _ in 0..2 {
+            manifest.extend_from_slice(&432_000u64.to_le_bytes());
+        }
+        manifest.push(0u8);
+        manifest.extend_from_slice(&0u64.to_le_bytes());
+        manifest.extend_from_slice(&0u64.to_le_bytes());
+        // Inflation (mainnet: foundation = 0.0, foundation_term = 0.0)
+        for v in [0.08f64, 0.015, 0.15, 0.0, 0.0, 0.0] {
+            manifest.extend_from_slice(&v.to_le_bytes());
+        }
+        // Append valid EpochStakes map too
+        manifest.extend_from_slice(&build_synthetic_bank_manifest_bytes(&[(
+            1_081,
+            &[(vote_pk, node_pk, 99_000_000)],
+        )]));
+
+        let av = encode_appendvec_record(
+            1,
+            &acct_pk,
+            8_888_888,
+            0,
+            &SYSTEM_PROGRAM_ID,
+            false,
+            &[0u8; 32],
+            b"ok",
+        );
+        let tar_bytes = build_tar_with_manifest(
+            snap_slot,
+            &manifest,
+            &[(&format!("accounts/{snap_slot}.0"), av)],
+        );
+        let zst_payload = Arc::new(compress_zstd_multiframe(&tar_bytes));
+
+        async fn serve_bank_snap(State(payload): State<Arc<Vec<u8>>>) -> Response {
+            (
+                AxumStatus::OK,
+                [(header::CONTENT_LENGTH, payload.len().to_string())],
+                (*payload).clone(),
+            )
+                .into_response()
+        }
+
+        let app = Router::new()
+            .route(
+                "/full-snapshot-467000000-BankHash.tar.zst",
+                get(serve_bank_snap).head(serve_bank_snap),
+            )
+            .with_state(zst_payload);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let progress = Arc::new(RwLock::new(SnapshotProgress::default()));
+        let active = Arc::new(AtomicBool::new(false));
+        let cfg = SnapshotConfig {
+            node_url: String::new(),
+            explicit_url: Some(format!(
+                "http://127.0.0.1:{}/full-snapshot-467000000-BankHash.tar.zst",
+                addr.port()
+            )),
+            extra_peers: Vec::new(),
+            min_speed_mbps: 0.01,
+        };
+
+        run_snapshot_bootstrap_inner(
+            Arc::clone(&db),
+            cfg,
+            Arc::clone(&progress),
+            Arc::clone(&active),
+            false,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(db.get_bank_supply().unwrap(), Some(cap));
+        let infl_bytes = db
+            .get_bank_inflation()
+            .unwrap()
+            .expect("bank inflation must be persisted from snapshot manifest");
+        let infl = crate::manifest::decode_bank_inflation_json(&infl_bytes).unwrap();
+        assert_eq!(infl.initial, 0.08);
+        assert_eq!(infl.terminal, 0.015);
+        assert_eq!(infl.taper, 0.15);
+        assert_eq!(infl.foundation, 0.0);
+        assert_eq!(infl.foundation_term, 0.0);
+        assert!((infl.slots_per_year - spy).abs() < 1e-6);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_discovery_uses_zero_external_rpc_endpoints() {
+        let probe_client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let stream_client = Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let cfg = SnapshotConfig {
+            node_url: String::new(),
+            explicit_url: None,
+            extra_peers: Vec::new(),
+            min_speed_mbps: 15.0,
+        };
+        let cands = discover_snapshot_candidates(&probe_client, &stream_client, &cfg)
+            .await
+            .unwrap();
+        assert!(
+            cands.is_empty(),
+            "unconfigured snapshot discovery must NEVER fall back to external public Solana RPCs"
+        );
     }
 }

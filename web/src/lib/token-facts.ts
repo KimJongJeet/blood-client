@@ -9,13 +9,12 @@ import { bytesOf } from "./rpc";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 import { hydrateMintsViaSvmDas, parseJsonSafe, type SvmDasToken } from "./wallet-hybrid";
 
-// Names, pictures and prices of tokens, resolved strictly Blood-First:
-// 1. Built-in curated metadata for core Solana tokens (SOL via Blood node Pyth price; USDC/USDT $1 stablecoins) — 0 Jupiter, 0 RPC.
+// Names, pictures and prices of tokens, resolved strictly from our own Blood node & state:
+// 1. Built-in curated metadata for core Solana tokens (SOL via Blood node Pyth price; USDC/USDT $1 stablecoins).
 // 2. Blood SVM `/market/of/<mints>` for node-tracked coins (live prices, symbols, names).
-// 3. Blood SVM Token DAS (`/market/rpc/asset/<mint>`), Blood State NVMe (`bloodGetMultipleAccounts`), and `aboutOf(mint)` metadata — 0 Jupiter, 0 RPC.
-// 4. External Jupiter (`lite-api.jup.ag`) ONLY as a last-resort fallback for remaining mints still missing symbol, name, or live USD price.
+// 3. Blood SVM Token DAS (`/market/rpc/asset/<mint>`), Blood State NVMe (`bloodGetMultipleAccounts`), and on-chain `aboutOf(mint)`.
+// Strictly zero external APIs or third-party fallbacks.
 
-const SEARCH = "https://lite-api.jup.ag/tokens/v2/search?query=";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const PROGRAMS = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", TOKEN_2022];
 const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
@@ -39,8 +38,7 @@ const CORE_TOKENS: ReadonlyMap<string, CoreTokenSpec> = new Map([
       symbol: "SOL",
       name: "Solana",
       decimals: 9,
-      image:
-        "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/So11111111111111111111111111111111111111112/logo.png",
+      image: `/api/coin-image/${SOL_MINT}`,
       fixedPrice: null,
     },
   ],
@@ -50,8 +48,7 @@ const CORE_TOKENS: ReadonlyMap<string, CoreTokenSpec> = new Map([
       symbol: "USDC",
       name: "USD Coin",
       decimals: 6,
-      image:
-        "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v/logo.png",
+      image: `/api/coin-image/${USDC_MINT}`,
       fixedPrice: 1,
     },
   ],
@@ -61,28 +58,14 @@ const CORE_TOKENS: ReadonlyMap<string, CoreTokenSpec> = new Map([
       symbol: "USDT",
       name: "Tether USD",
       decimals: 6,
-      image:
-        "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB/logo.svg",
+      image: `/api/coin-image/${USDT_MINT}`,
       fixedPrice: 1,
     },
   ],
 ]);
 
-interface Listed {
-  id: string;
-  name: string;
-  symbol: string;
-  icon?: string | null;
-  decimals: number;
-  tokenProgram: string;
-  usdPrice?: number | null;
-}
-
 /** `null` stands for an address that is no token. */
 const known = new Map<string, { token: Token | null; at: number }>();
-
-/** Only pictures that come over https from a named host: they are shown as they are. */
-const picture = (url: unknown) => (typeof url === "string" && /^https:\/\/[^\s"'<>]+$/.test(url) && url.length < 600 ? url : null);
 
 const text = (value: unknown, most: number) => (typeof value === "string" ? plain(value, most) : "");
 
@@ -90,17 +73,6 @@ const fallbackLabel = (mint: string) => `${mint.slice(0, 4)}…${mint.slice(-4)}
 
 const isRealLabel = (value: string | null | undefined, mint: string): value is string =>
   typeof value === "string" && value.length > 0 && value !== "?" && value !== fallbackLabel(mint);
-
-export const fromJupiter = (one: Listed): Token => ({
-  mint: one.id,
-  symbol: text(one.symbol, 14) || "?",
-  // Nobody calls it "Wrapped SOL" here: it is wrapped and unwrapped on the way.
-  name: one.id === SOL_MINT ? "Solana" : text(one.name, 40) || "?",
-  image: picture(one.icon),
-  decimals: one.decimals,
-  newer: one.tokenProgram === TOKEN_2022,
-  price: typeof one.usdPrice === "number" && one.usdPrice > 0 ? one.usdPrice : null,
-});
 
 /** The name inside a Token-2022 mint: extension 19 behind the 166 bytes that every such mint starts with. */
 function written(bytes: Buffer): { name: string; symbol: string } | null {
@@ -137,7 +109,7 @@ async function fromChain(mints: string[]): Promise<Token[]> {
     const mint = mints[i];
     const named = bytes.length > 166 ? written(bytes) : null;
     const symbol = named?.symbol || fallbackLabel(mint);
-    return [{ mint, symbol, name: named?.name || symbol, image: null, decimals: bytes[44], newer: account.owner === TOKEN_2022, price: null }];
+    return [{ mint, symbol, name: named?.name || symbol, image: `/api/coin-image/${mint}`, decimals: bytes[44], newer: account.owner === TOKEN_2022, price: null }];
   });
 }
 
@@ -166,8 +138,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       if (nonCore.includes(one.market.mint)) oursByMint.set(one.market.mint, one.market);
     }
 
-    // Step 1: Resolve built-in curated core Solana tokens (SOL, USDC, USDT) with 0 Jupiter and 0 RPC.
-    // SOL receives its live USD price from our Blood node via Pyth (`/market/of/` or `/market/new`).
+    // Step 1: Resolve built-in curated core Solana tokens (SOL, USDC, USDT) directly from our node.
     if (old.includes(SOL_MINT) && ourSol === null) {
       ourSol = (await readOurCoins("/market/new"))?.sol ?? null;
     }
@@ -186,9 +157,8 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       });
     }
 
-    // Step 3: For remaining non-core mints NOT in `/market/of/` (and newly seen Blood-node coins), check
-    // Blood SVM Token DAS (`/market/rpc/asset/<mint>`), Blood State NVMe (`bloodGetMultipleAccounts`),
-    // and our own `aboutOf(mint)` metadata BEFORE touching Jupiter.
+    // Step 3: For remaining non-core mints, resolve strictly via Blood SVM Token DAS,
+    // Blood State NVMe (`bloodGetMultipleAccounts`), and on-chain `aboutOf(mint)` metadata.
     const remaining = old.filter((mint) => !CORE_TOKENS.has(mint) && !oursByMint.has(mint));
     const oursNeedChain = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token);
     const needDas = [...oursNeedChain, ...remaining];
@@ -213,17 +183,16 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       }
     }
 
-    // Hydrate logos and refined names/symbols from Blood node `/market/about/<mint>` + on-chain Token-2022/Metaplex metadata.
+    // Hydrate names/symbols from Blood node `/market/about/<mint>` + on-chain Token-2022/Metaplex metadata.
     const oursNeedAbout = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token?.image);
     const remainingNeedAbout = remaining.filter((mint) => {
       const prior = known.get(mint)?.token;
       const das = dasByMint.get(mint);
       const onChain = chainByMint.get(mint);
       if (!das && !onChain && !prior) return false;
-      const hasImage = Boolean(prior?.image);
       const hasRealName = isRealLabel(das?.token.name, mint) || isRealLabel(onChain?.name, mint) || isRealLabel(prior?.name, mint);
       const hasRealSymbol = isRealLabel(das?.token.symbol, mint) || isRealLabel(onChain?.symbol, mint) || isRealLabel(prior?.symbol, mint);
-      return !hasImage || !hasRealName || !hasRealSymbol;
+      return !hasRealName || !hasRealSymbol;
     });
     const needAbout = [...oursNeedAbout, ...remainingNeedAbout].slice(0, 20);
     const aboutByMint = new Map<string, { name: string; symbol: string; image: string | null }>();
@@ -236,7 +205,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       );
     }
 
-    // Commit all Blood SVM `/market/of/` tracked coins (0 Jupiter).
+    // Commit all Blood SVM `/market/of/` tracked coins.
     for (const [mint, market] of oursByMint) {
       const prior = known.get(mint)?.token ?? null;
       const das = dasByMint.get(mint);
@@ -251,17 +220,15 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         mint,
         symbol: ourSymbol || dasSymbol || text(about?.symbol, 14) || prior?.symbol || onChain?.symbol || fallbackName,
         name: ourName || dasName || text(about?.name, 40) || prior?.name || onChain?.name || ourSymbol || dasSymbol || fallbackName,
-        image: prior?.image ?? about?.image ?? null,
+        image: prior?.image ?? `/api/coin-image/${mint}`,
         decimals: prior?.decimals ?? das?.token.decimals ?? onChain?.decimals ?? market.decimals,
         newer: prior?.newer ?? das?.token.newer ?? onChain?.newer ?? false,
         price: market.price ?? das?.token.price ?? prior?.price ?? null,
       });
     }
 
-    // Resolve remaining non-core mints from Blood DAS + Blood State NVMe + aboutOf first;
-    // collect only mints that still lack a real symbol, name, or fresh live USD price for Step 4 Jupiter fallback.
-    const bloodResolved = new Map<string, Token>();
-    const needJupiter: string[] = [];
+    // Commit remaining non-core mints resolved from Blood DAS + Blood State NVMe + on-chain metadata.
+    let unresolvedAfterChainError = false;
     for (const mint of remaining) {
       const prior = known.get(mint)?.token ?? null;
       const das = dasByMint.get(mint);
@@ -282,65 +249,22 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         const symbol = dasSymbol || aboutSymbol || chainSymbol || priorSymbol || fallbackName;
         const name = dasName || aboutName || chainName || priorName || symbol;
         const freshPrice = das?.token.price ?? null;
-        const token: Token = {
+        learn({
           mint,
           symbol,
           name,
-          image: about?.image ?? prior?.image ?? null,
+          image: prior?.image ?? `/api/coin-image/${mint}`,
           decimals: das?.token.decimals ?? onChain?.decimals ?? prior!.decimals,
           newer: das?.token.newer ?? onChain?.newer ?? prior?.newer ?? false,
           price: freshPrice ?? prior?.price ?? null,
-        };
-        bloodResolved.set(mint, token);
-
-        if (isRealLabel(symbol, mint) && isRealLabel(name, mint) && freshPrice !== null) {
-          learn(token);
-        } else {
-          needJupiter.push(mint);
-        }
+        });
       } else if (chainError !== null) {
-        needJupiter.push(mint);
+        unresolvedAfterChainError = true;
       } else {
         known.set(mint, { token: null, at: now });
       }
     }
 
-    // Step 4: Last-resort Jupiter fallback ONLY for remaining mints still missing symbol/name/price after Blood layers.
-    const jupiterLearned = new Set<string>();
-    if (needJupiter.length) {
-      const wanted = new Set(needJupiter);
-      try {
-        const answer = await fetch(SEARCH + needJupiter.join(","), { cache: "no-store", signal: AbortSignal.timeout(4_000) });
-        if (answer.ok) {
-          for (const one of (await answer.json()) as Listed[]) {
-            if (!wanted.has(one.id)) continue;
-            const jup = fromJupiter(one);
-            const blood = bloodResolved.get(one.id);
-            learn({
-              mint: jup.mint,
-              symbol: isRealLabel(jup.symbol, jup.mint) ? jup.symbol : (blood?.symbol ?? jup.symbol),
-              name: isRealLabel(jup.name, jup.mint) ? jup.name : (blood?.name ?? jup.name),
-              image: jup.image ?? blood?.image ?? null,
-              decimals: blood?.decimals ?? jup.decimals,
-              newer: blood?.newer ?? jup.newer,
-              price: jup.price ?? blood?.price ?? null,
-            });
-            jupiterLearned.add(one.id);
-          }
-        }
-      } catch {
-        // Preserve Blood-resolved on-chain/DAS metadata below when external fallback is unreachable.
-      }
-    }
-
-    let unresolvedAfterChainError = false;
-    for (const mint of needJupiter) {
-      if (jupiterLearned.has(mint)) continue;
-      const blood = bloodResolved.get(mint);
-      if (blood) learn(blood);
-      else if (chainError !== null) unresolvedAfterChainError = true;
-      else known.set(mint, { token: null, at: now });
-    }
     if (unresolvedAfterChainError && chainError !== null) throw chainError;
 
     if (known.size > MOST) for (const mint of [...known.keys()].slice(0, known.size - MOST)) known.delete(mint);

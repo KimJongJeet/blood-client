@@ -1,16 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { type Answer, coins } from "./jupiter";
 import { due, LANES, type Lane, MOST, rank, wait, type Want } from "./market-plan";
-import { isAddress, merge, picture, readAll, record, SOL, writtenAt } from "./market-read";
+import { isAddress, merge, picture, record, SOL } from "./market-read";
 import { ourCoins } from "./ours";
 import { both, type OurCoins, type Ours } from "./ours-read";
 import { polled } from "./polled";
 
-// Live prices, volumes, holders and stats come from our own Blood node first (`/api/market/*`),
-// and icons/links for node-tracked coins come from `/api/about/*`. External fallbacks only fill in
-// older coins that predate the node's start or non-pump tokens, with one store for the whole page.
+// Live prices, volumes, holders and stats come strictly from our own Blood node (`/api/market/*`),
+// and icons/links for node-tracked coins come from `/api/about/*` and `/api/coin-image/*`.
+// Zero external third-party market APIs are queried.
 
 export const FRAMES = ["5m", "1h", "6h", "24h"] as const;
 export type Frame = (typeof FRAMES)[number];
@@ -94,13 +93,11 @@ const ABOUT_QUEUE_MAX = 24;
 let known = NOTHING;
 let ourSol: number | null = null;
 const oursByMint = new Map<string, Ours>();
-const theirsByMint = new Map<string, Market>();
 const aboutByMint = new Map<string, AboutMeta>();
 const aboutAsked = new Set<string>();
 const aboutQueue: string[] = [];
 let aboutFlying = 0;
 let aboutQuietUntil = 0;
-const written = new Map<string, number>();
 const asked = new Map<string, number>();
 const wants = new Set<Want>();
 const watchers = new Set<() => void>();
@@ -118,7 +115,7 @@ function prune(next: Map<string, Market>) {
   for (const mint of next.keys()) {
     if (next.size <= REMEMBERED * 0.8) break;
     if (!wanted.has(mint)) {
-      for (const map of [next, oursByMint, theirsByMint, aboutByMint, written, asked]) map.delete(mint);
+      for (const map of [next, oursByMint, aboutByMint, asked]) map.delete(mint);
       aboutAsked.delete(mint);
     }
   }
@@ -152,7 +149,7 @@ function commit(touched: Iterable<string>) {
   const next = new Map(known);
   let changed = false;
   for (const mint of touched) {
-    const base = both(oursByMint.get(mint), theirsByMint.get(mint));
+    const base = both(oursByMint.get(mint), undefined);
     if (!base) continue;
     const combined = applyAbout(base, aboutByMint.get(mint));
     const had = next.get(mint);
@@ -248,24 +245,6 @@ function learnOurs(page: OurCoins | null) {
   else if (solChanged) notify();
 }
 
-/** Takes an external fallback answer in. One that was written before what is here changes nothing. */
-function learn({ coins: answer, full }: Answer) {
-  const touched: string[] = [];
-  for (const raw of answer) {
-    const [market] = readAll([raw], full);
-    if (!market) continue;
-    const at = writtenAt(raw) ?? Date.now();
-    if (at < (written.get(market.mint) ?? 0)) continue;
-    written.set(market.mint, at);
-    const had = theirsByMint.get(market.mint);
-    const now = merge(had, market);
-    if (now === had) continue;
-    theirsByMint.set(market.mint, now);
-    touched.push(market.mint);
-  }
-  if (touched.length) commit(touched);
-}
-
 async function fetchOurs(lane: Lane, mints: string[]): Promise<string[]> {
   const seen = new Set<string>();
   if (lane === "fast") {
@@ -290,20 +269,6 @@ async function call(lane: Lane, mints: string[]) {
     const { fast, slow } = rank(wants);
     const wanted = new Set([...fast, ...slow]);
     hydrateAbout([...mints, ...learnedNew.filter((mint) => wanted.has(mint))]);
-
-    // Only ask the external fallback for coins our node does not know completely yet.
-    const needFallback = mints.filter((mint) => {
-      if (mint === SOL) return ourSol === null;
-      const ours = oursByMint.get(mint);
-      return !ours?.whole;
-    });
-    if (needFallback.length) {
-      try {
-        learn(await coins("search", needFallback.join(",")));
-      } catch {
-        for (const mint of needFallback) if (!known.has(mint)) asked.delete(mint);
-      }
-    }
   } catch {
     for (const mint of mints) if (!known.has(mint)) asked.delete(mint);
   }
@@ -394,22 +359,11 @@ export function useMarket(mints: string[]): ReadonlyMap<string, Market> {
 const trends = polled<Market[] | null>(30_000, null, async (frame) => {
   const span = frame as Frame;
   const ours = await ourCoins(`top/${span}`);
-  if (ours) learnOurs(ours);
-  if (ours !== null && ours.coins.length >= 10) {
-    hydrateAbout(ours.coins.map((one) => one.market.mint), true);
+  if (ours) {
+    learnOurs(ours);
+    if (ours.coins.length) hydrateAbout(ours.coins.map((one) => one.market.mint), true);
     const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
-    return (had) => (list.length ? list : had);
-  }
-  const fallback = await coins("toptrending", span).catch(() => null);
-  if (fallback) {
-    learn(fallback);
-    const list = readAll(fallback.coins, fallback.full).map((market) => known.get(market.mint) ?? market);
-    return (had) => (list.length ? list : had);
-  }
-  if (ours?.coins.length) {
-    hydrateAbout(ours.coins.map((one) => one.market.mint), true);
-    const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
-    return (had) => (list.length ? list : had);
+    return (had) => (list.length ? list : had ?? []);
   }
   throw new Error("Trending coins unavailable");
 });
@@ -455,37 +409,28 @@ async function search(wanted: string): Promise<Market[]> {
   const safe = !addressQuery && cleaned.startsWith("$") && cleaned.length > 1 ? cleaned.slice(1).trim() : cleaned;
   const canQueryNode = safe.length > 0 && safe !== "." && safe !== "..";
 
-  // Query Blood SVM `/api/market/find/<q>` FIRST so Screener searches cost zero Jupiter calls.
-  const ours = canQueryNode ? await ourCoins(`find/${encodeURIComponent(safe)}`).catch(() => null) : null;
-  if (ours && ours.coins.length > 0) {
-    const matchedOurs = addressQuery
-      ? ours.coins.filter((one) => one.market.mint === wanted)
-      : ours.coins;
-    if (matchedOurs.length > 0) {
-      learnOurs(ours);
-      hydrateAbout(matchedOurs.map((one) => one.market.mint), true);
-      const byMint = new Map<string, Market>();
-      for (const one of matchedOurs) {
-        const mint = one.market.mint;
-        byMint.set(mint, known.get(mint) ?? one.market);
-      }
-      const found = [...byMint.values()];
-      heard.set(wanted, { at: Date.now(), found });
-      for (const word of [...heard.keys()].slice(0, Math.max(heard.size - 50, 0))) heard.delete(word);
-      return found;
-    }
+  // Query strictly our own Blood SVM `/api/market/find/<q>` (and `/api/market/of/<mint>` for exact addresses).
+  const ours = addressQuery
+    ? (await ourCoins(`of/${wanted}`).catch(() => null)) ??
+      (canQueryNode ? await ourCoins(`find/${encodeURIComponent(safe)}`).catch(() => null) : null)
+    : canQueryNode
+      ? await ourCoins(`find/${encodeURIComponent(safe)}`).catch(() => null)
+      : null;
+
+  if (!ours) return [];
+
+  learnOurs(ours);
+  const matchedOurs = addressQuery
+    ? ours.coins.filter((one) => one.market.mint === wanted)
+    : ours.coins;
+  if (matchedOurs.length > 0) {
+    hydrateAbout(matchedOurs.map((one) => one.market.mint), true);
   }
 
-  // Fallback to Jupiter strictly when Blood SVM returned 0 matching coins or was unavailable.
-  const jupQuery = wanted.replace(/,/g, " ");
-  const theirs = await coins("search", jupQuery).catch(() => null);
-  if (!ours && !theirs) throw new Error("Search unavailable");
-  if (ours) learnOurs(ours);
-  if (theirs) learn(theirs);
-
   const byMint = new Map<string, Market>();
-  for (const one of theirs ? readAll(theirs.coins, theirs.full) : []) {
-    if (!addressQuery || one.mint === wanted) byMint.set(one.mint, known.get(one.mint) ?? one);
+  for (const one of matchedOurs) {
+    const mint = one.market.mint;
+    byMint.set(mint, known.get(mint) ?? one.market);
   }
   const found = [...byMint.values()];
   heard.set(wanted, { at: Date.now(), found });

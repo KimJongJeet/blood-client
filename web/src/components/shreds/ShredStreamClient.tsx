@@ -1078,7 +1078,8 @@ export function ShredStreamClient() {
         ))}
       </dl>
 
-      {/* 3. Live Entry Stream Table (Strictly Live /v1/shreds Batches) */}
+      {/* 3. Live Entry Stream Table (Hidden when no live /v1/shreds batches have arrived) */}
+      {entries.length > 0 && (
       <ExplorerSection title="Live Entry Stream" right={streamHeaderRight} className="min-w-0">
         <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] sm:items-center sm:gap-3">
           <span>Slot</span>
@@ -1089,107 +1090,100 @@ export function ShredStreamClient() {
           <span className="text-right">Lead / FEC Latency</span>
         </div>
 
-        {entries.length > 0 ? (
-          <ul className="divide-y divide-white/[0.07]">
-            {entries.slice(0, MAX_TABLE_ROWS).map((row, idx) => {
-              const fecStatusText = row.rsFecRecovered
-                ? row.recoveredShreds !== null
-                  ? `Recovered (+${row.recoveredShreds})`
-                  : "RS-FEC Recovered"
-                : "Clean 32/32";
-              const fecStatusTone = row.rsFecRecovered ? "text-[#fbbf24]" : "text-up";
-              const leadPct = leadBarPct(row.arrivalLeadMs, maxRowLeadMs);
-              const timingLabel =
-                row.arrivalLeadMs !== null
-                  ? `${row.arrivalLeadMs >= 0 ? "+" : ""}${row.arrivalLeadMs.toFixed(1)} ms`
-                  : row.fecLatencyUs !== null
-                    ? `${row.fecLatencyUs} us`
-                    : "—";
+        <ul className="divide-y divide-white/[0.07]">
+          {entries.slice(0, MAX_TABLE_ROWS).map((row, idx) => {
+            const fecStatusText = row.rsFecRecovered
+              ? row.recoveredShreds !== null
+                ? `Recovered (+${row.recoveredShreds})`
+                : "RS-FEC Recovered"
+              : "Clean 32/32";
+            const fecStatusTone = row.rsFecRecovered ? "text-[#fbbf24]" : "text-up";
+            const leadPct = leadBarPct(row.arrivalLeadMs, maxRowLeadMs);
+            const timingLabel =
+              row.arrivalLeadMs !== null
+                ? `${row.arrivalLeadMs >= 0 ? "+" : ""}${row.arrivalLeadMs.toFixed(1)} ms`
+                : row.fecLatencyUs !== null
+                  ? `${row.fecLatencyUs} us`
+                  : "—";
 
-              return (
-                <li
-                  key={row.id}
-                  className={`px-4 py-2.5 font-mono text-[12px] tabular-nums transition-colors hover:bg-blood/[0.05] sm:grid sm:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] sm:items-center sm:gap-3 sm:py-2 ${
-                    idx === 0 ? "border-l-2 border-l-blood bg-blood/[0.045] pl-[14px]" : ""
-                  }`}
-                >
-                  {/* Slot + Mobile Timing */}
-                  <div className="flex items-baseline justify-between gap-2 sm:block">
-                    <Link
-                      href={`/explorer/block/${row.slot}`}
-                      className="font-semibold text-bone transition-colors hover:text-accent"
-                    >
-                      #{count(row.slot)}
-                    </Link>
-                    <span className="font-semibold text-up sm:hidden">{timingLabel}</span>
-                  </div>
+            return (
+              <li
+                key={row.id}
+                className={`px-4 py-2.5 font-mono text-[12px] tabular-nums transition-colors hover:bg-blood/[0.05] sm:grid sm:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] sm:items-center sm:gap-3 sm:py-2 ${
+                  idx === 0 ? "border-l-2 border-l-blood bg-blood/[0.045] pl-[14px]" : ""
+                }`}
+              >
+                {/* Slot + Mobile Timing */}
+                <div className="flex items-baseline justify-between gap-2 sm:block">
+                  <Link
+                    href={`/explorer/block/${row.slot}`}
+                    className="font-semibold text-bone transition-colors hover:text-accent"
+                  >
+                    #{count(row.slot)}
+                  </Link>
+                  <span className="font-semibold text-up sm:hidden">{timingLabel}</span>
+                </div>
 
-                  {/* FEC Set */}
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[12px] sm:mt-0 sm:block">
-                    <span className="text-white/75">
-                      <span className="text-white/45 sm:hidden">FEC </span>#{row.fecSet}
-                    </span>
-                    <span className={`font-semibold sm:hidden ${fecStatusTone}`}>
-                      {fecStatusText}
-                    </span>
-                  </div>
-
-                  {/* Desktop RS-FEC */}
-                  <span className={`hidden font-semibold sm:block ${fecStatusTone}`}>
+                {/* FEC Set */}
+                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] sm:mt-0 sm:block">
+                  <span className="text-white/75">
+                    <span className="text-white/45 sm:hidden">FEC </span>#{row.fecSet}
+                  </span>
+                  <span className={`font-semibold sm:hidden ${fecStatusTone}`}>
                     {fecStatusText}
                   </span>
+                </div>
 
-                  {/* Entries Bytes */}
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-white/75 sm:mt-0 sm:block sm:text-right">
-                    <span className="text-white/50 sm:hidden">
-                      {formatEntryBytes(row.entriesBytes)}
-                    </span>
-                    <span className="hidden sm:inline">{formatEntryBytes(row.entriesBytes)}</span>
-                    <span className="text-white/70 sm:hidden">
-                      {row.txCount > 0 ? `${count(row.txCount)} txs` : "—"}
-                    </span>
-                  </div>
+                {/* Desktop RS-FEC */}
+                <span className={`hidden font-semibold sm:block ${fecStatusTone}`}>
+                  {fecStatusText}
+                </span>
 
-                  {/* Desktop Tx Count */}
-                  <span className="hidden text-right text-bone sm:block">
-                    {row.txCount > 0 ? count(row.txCount) : "—"}
+                {/* Entries Bytes */}
+                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-white/75 sm:mt-0 sm:block sm:text-right">
+                  <span className="text-white/50 sm:hidden">
+                    {formatEntryBytes(row.entriesBytes)}
                   </span>
+                  <span className="hidden sm:inline">{formatEntryBytes(row.entriesBytes)}</span>
+                  <span className="text-white/70 sm:hidden">
+                    {row.txCount > 0 ? `${count(row.txCount)} txs` : "—"}
+                  </span>
+                </div>
 
-                  {/* Desktop Arrival Lead / Live FEC Latency */}
-                  <div className="hidden items-center justify-end gap-2.5 sm:flex">
-                    {leadPct > 0 && (
-                      <div className="h-[4px] w-full max-w-[140px] overflow-hidden rounded-[2px] bg-white/[0.06]">
-                        <div
-                          style={{ width: `${leadPct}%` }}
-                          className={`h-full rounded-[2px] transition-[width] duration-200 ${
-                            row.rsFecRecovered ? "bg-[#fbbf24]/80" : "bg-up/80"
-                          }`}
-                        />
-                      </div>
-                    )}
-                    <span className="w-[84px] shrink-0 text-right font-semibold text-up">
-                      {timingLabel}
-                    </span>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <div className="px-4 py-10 text-center font-mono text-[12.5px] text-white/55">
-            Waiting for live GF(2^8) 32+32 FEC entry batches from {SHREDSTREAM_TELEMETRY_URL}…
-          </div>
-        )}
+                {/* Desktop Tx Count */}
+                <span className="hidden text-right text-bone sm:block">
+                  {row.txCount > 0 ? count(row.txCount) : "—"}
+                </span>
+
+                {/* Desktop Arrival Lead / Live FEC Latency */}
+                <div className="hidden items-center justify-end gap-2.5 sm:flex">
+                  {leadPct > 0 && (
+                    <div className="h-[4px] w-full max-w-[140px] overflow-hidden rounded-[2px] bg-white/[0.06]">
+                      <div
+                        style={{ width: `${leadPct}%` }}
+                        className={`h-full rounded-[2px] transition-[width] duration-200 ${
+                          row.rsFecRecovered ? "bg-[#fbbf24]/80" : "bg-up/80"
+                        }`}
+                      />
+                    </div>
+                  )}
+                  <span className="w-[84px] shrink-0 text-right font-semibold text-up">
+                    {timingLabel}
+                  </span>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
 
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] text-white/55">
           <span>Telemetry source: GET {SHREDSTREAM_TELEMETRY_URL}</span>
-          <span>
-            {telemetry?.totalBytes && telemetry.totalBytes > 0
-              ? `Observed bytes: ${formatEntryBytes(telemetry.totalBytes)}`
-              : "Strictly live /v1/shreds entries (zero synthetic rows)"}
-          </span>
+          {telemetry?.totalBytes && telemetry.totalBytes > 0 && (
+            <span>Observed bytes: {formatEntryBytes(telemetry.totalBytes)}</span>
+          )}
         </div>
       </ExplorerSection>
+      )}
 
       {/* 4. 1-Click Jito Migration Panel + Interactive x-blood-program-filter Builder */}
       <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] [&>*]:min-w-0">
@@ -1351,24 +1345,17 @@ export function ShredStreamClient() {
             })}
           </ul>
 
-          {/* Live Bandwidth Savings Readout (Computed Strictly From Live API Byte Counters) */}
+          {/* Live Bandwidth Savings Readout (Hidden when byte counters are unavailable) */}
+          {liveBandwidth.available && liveBandwidth.savedPct !== null && (
           <div className="border-t border-white/10 bg-white/[0.015] px-4 py-3">
             <div className="flex items-baseline justify-between gap-2 font-mono tabular-nums">
               <span className="text-[12px] text-white/65">Live Filter Savings</span>
-              <span
-                className={`text-[15px] font-bold ${
-                  liveBandwidth.available && liveBandwidth.savedPct !== null
-                    ? "text-up"
-                    : "text-white/60"
-                }`}
-              >
-                {liveBandwidth.available && liveBandwidth.savedPct !== null
-                  ? `${liveBandwidth.savedPct.toFixed(1)}%`
-                  : "—"}
+              <span className="text-[15px] font-bold text-up">
+                {liveBandwidth.savedPct.toFixed(1)}%
               </span>
             </div>
 
-            {liveBandwidth.available && liveBandwidth.keptPct !== null && (
+            {liveBandwidth.keptPct !== null && (
               <div className="mt-2 h-[6px] w-full overflow-hidden rounded-[2px] bg-white/[0.08]">
                 <div
                   style={{ width: `${liveBandwidth.keptPct}%` }}
@@ -1378,30 +1365,21 @@ export function ShredStreamClient() {
             )}
 
             <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[12px] tabular-nums text-white/55">
-              {liveBandwidth.available ? (
-                <>
-                  <span>
-                    Matched:{" "}
-                    <strong className="text-bone">
-                      {formatEntryBytes(liveBandwidth.filteredBytes)}
-                    </strong>
-                  </span>
-                  <span>
-                    Total:{" "}
-                    <strong className="text-bone">
-                      {formatEntryBytes(liveBandwidth.totalBytes)}
-                    </strong>
-                  </span>
-                </>
-              ) : (
-                <span>
-                  {telemetry?.totalBytes && telemetry.totalBytes > 0
-                    ? `Live total stream: ${formatEntryBytes(telemetry.totalBytes)} · Per-filter ratio unavailable`
-                    : "Requires live filtered and total byte counters from /v1/shreds."}
-                </span>
-              )}
+              <span>
+                Matched:{" "}
+                <strong className="text-bone">
+                  {formatEntryBytes(liveBandwidth.filteredBytes)}
+                </strong>
+              </span>
+              <span>
+                Total:{" "}
+                <strong className="text-bone">
+                  {formatEntryBytes(liveBandwidth.totalBytes)}
+                </strong>
+              </span>
             </div>
           </div>
+          )}
 
           {/* Copy-Paste gRPC Metadata Header */}
           <div className="border-t border-white/10 bg-[#080809] px-4 py-3">

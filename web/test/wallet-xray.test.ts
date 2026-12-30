@@ -991,18 +991,19 @@ test("parseStateAddressTokens parses SPL & Token-2022 entries, enriches SVM posi
   assert.equal(parseStateAddressTokens({ slot: 100 }), null);
 });
 
-test("parseStateAddressSignatures parses NVMe signature entries, preserves slot/blockTime/ok/err, deduplicates, and rejects malformed items", () => {
+test("parseStateAddressSignatures parses NVMe signature entries, preserves 3-state status/execVerified/ok/err, deduplicates, and rejects malformed items", () => {
   const parsed = parseStateAddressSignatures({
     slot: 345_720_000,
     complete: true,
     indexedSince: 340_000_000,
     signatures: [
-      // Valid confirmed signature with Unix seconds blockTime
+      // Verified confirmed signature with Unix seconds blockTime
       {
         signature: SIG_A,
         slot: 345_719_999,
         blockTime: 1_750_000_100,
         err: null,
+        execVerified: true,
         memo: null,
         confirmationStatus: "confirmed",
       },
@@ -1012,20 +1013,22 @@ test("parseStateAddressSignatures parses NVMe signature entries, preserves slot/
         slot: 345_719_999,
         blockTime: 1_750_000_100,
         err: null,
+        execVerified: true,
       },
-      // Failed signature with structured object err & millisecond blockTime (normalized to Unix seconds)
+      // Verified failed signature with structured object err & millisecond blockTime (normalized to Unix seconds)
       {
         sig: SIG_B,
         slot: 345_719_950,
         block_time: 1_750_000_050_000,
         err: { InstructionError: [2, "InsufficientFunds"] },
+        execVerified: true,
       },
-      // Failed signature with string err and missing/zero blockTime -> blockTime: null
+      // Unverified signature (missing execVerified) must remain unknown (ok: null)
       {
         signature: SIG_C,
         slot: 345_719_900,
         blockTime: 0,
-        err: "AccountNotFound",
+        err: null,
       },
       // Malformed entries that must be rejected safely
       null,
@@ -1047,6 +1050,8 @@ test("parseStateAddressSignatures parses NVMe signature entries, preserves slot/
         slot: 345_719_999,
         blockTime: 1_750_000_100,
         ok: true,
+        status: "ok",
+        execVerified: true,
         err: null,
       },
       {
@@ -1054,14 +1059,18 @@ test("parseStateAddressSignatures parses NVMe signature entries, preserves slot/
         slot: 345_719_950,
         blockTime: 1_750_000_050,
         ok: false,
+        status: "failed",
+        execVerified: true,
         err: '{"InstructionError":[2,"InsufficientFunds"]}',
       },
       {
         signature: SIG_C,
         slot: 345_719_900,
         blockTime: null,
-        ok: false,
-        err: "AccountNotFound",
+        ok: null,
+        status: "unknown",
+        execVerified: false,
+        err: null,
       },
     ],
   });

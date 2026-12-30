@@ -237,7 +237,7 @@ export async function ForensicsEngine() {
           Any wallet address clicked anywhere in the screener, holder list, bubble map, or explorer opens <C>WalletXRayDrawer</C> (<C>web/src/components/WalletXRayDrawer.tsx</C>) via the global <C>blood:open-wallet-xray</C> event without leaving the active chart or table. Inside the slide-over panel, users can inspect balances, realized and unrealized PnL, full token holdings, recent swaps, and click directly through parent and grandparent funders with a 12-step navigation history stack.
         </P>
         <P>
-          Behind the drawer, <C>GET /api/explorer/address/[address]</C> fans out four local reads in parallel: <C>blood-svm</C>&apos;s <C>/market/explorer/address/&lt;ADDR&gt;</C> (3-hop funding chain, reverse funded children, realized and open PnL, buy/sell counts, early-entry and hidden-split tallies, active positions, and unmasked terminal history) alongside Level 3 <C>blood-state</C> NVMe endpoints (<C>/state/account/&lt;ADDR&gt;</C>, <C>/state/tokens/&lt;ADDR&gt;?limit=200</C> over <C>771M+</C> indexed SPL and Token-2022 accounts, and <C>/state/signatures/&lt;ADDR&gt;?limit=50</C> over <C>58M+</C> verified signatures). The route resolves account state from <C>blood-svm</C> when fresh, falls through to Level 3 NVMe when <C>known &amp;&amp; sure &amp;&amp; !stale</C>, and only falls back to upstream <C>getAccountInfo</C> if both local tiers miss, stamping <C>X-Blood-Source</C> and <C>X-Blood-Rpc-Calls: 0</C> on local hits.
+          Behind the drawer, <C>GET /api/explorer/address/[address]</C> fans out four local reads in parallel: <C>blood-svm</C>&apos;s <C>/market/explorer/address/&lt;ADDR&gt;</C> (3-hop funding chain, reverse funded children, realized and open PnL, buy/sell counts, early-entry and hidden-split tallies, active positions, and unmasked terminal history) alongside Level 3 <C>blood-state</C> NVMe endpoints (<C>/state/account/&lt;ADDR&gt;</C>, <C>/state/tokens/&lt;ADDR&gt;?limit=200</C> over <C>771M+</C> indexed SPL and Token-2022 accounts, and <C>/state/signatures/&lt;ADDR&gt;?limit=50</C> over <C>58M+</C> verified signatures). The route resolves account state from <C>blood-svm</C> when fresh, falls through to Level 3 NVMe when <C>known &amp;&amp; sure &amp;&amp; !stale</C>, and stamps <C>X-Blood-Source</C> and <C>X-Blood-Rpc-Calls: 0</C> across every read.
         </P>
         <P>
           For continuous real-time monitoring, <C>WalletTrackerDock</C> (<C>web/src/components/WalletTrackerDock.tsx</C>) and <C>useWalletTracker</C> (<C>web/src/lib/use-wallet-tracker.ts</C>) maintain a single shared WebSocket connection to Blood&apos;s native Geyser WebSocket (<C>/ws</C>) with exponential reconnect backoff (<C>1 s</C> to <C>15 s</C>). Up to <C>25</C> labeled wallets persist in browser storage (<C>blood.trackedWallets.v1</C>) and subscribe through standard Solana <C>logsSubscribe</C> filters (<C>mentions: [address]</C>, <C>commitment: &quot;confirmed&quot;</C>). Incoming <C>logsNotification</C> frames are deduplicated and classified client-side by <C>classifyLogsNotification</C> (<C>web/src/lib/wallet-tracker.ts</C>) into <C>pump</C>, <C>swap</C> (across Blood AMM, Raydium, Meteora, Orca, Phoenix, OpenBook, Jupiter, OKX, DFlow, Moonshot, and Boop), <C>transfer</C>, or generic <C>tx</C> alerts, delivering live 5-second toast banners and one-click X-Ray inspection at zero third-party RPC cost.
@@ -250,18 +250,18 @@ export async function ForensicsEngine() {
             ["940k+", "live indexed SOL funders"],
             ["20", "fingerprinted terminals & bots"],
             ["400", "warm OHLCV ring-cache series"],
-            ["Blood-first", "SVM hot path + fallback"],
+            ["Blood-only", "100% local SVM & NVMe"],
           ]}
         />
         <P>
-          The screener charting and discovery pipeline serves hot paths from Blood SVM first, reserving external Jupiter or RPC fallbacks strictly for cold or unindexed misses. <C>GET /api/candles/[mint]</C> (<C>web/src/app/api/candles/[mint]/route.ts</C>) reads live OHLCV bars across eight timeframes (<C>1s</C>, <C>15s</C>, <C>1m</C>, <C>5m</C>, <C>15m</C>, <C>1h</C>, <C>4h</C>, <C>1d</C>; up to <C>1,000</C> bars per call in market-cap or price, USD or SOL) directly from <C>blood-svm</C>&apos;s <C>/market/candles/</C> endpoint. To insulate active charts from brief process restarts, the route maintains a bounded <C>400</C>-entry warm LRU ring cache (<C>30 s</C> TTL, up to <C>1,000</C> merged bars per <C>(mint, step, what, unit)</C> series) and stamps every response with <C>X-Blood-Source: blood-svm</C>, <C>X-Blood-Rpc-Calls: 0</C>, and <C>X-Blood-Jupiter-Calls: 0</C>.
+          The screener charting and discovery pipeline serves every path strictly from local Blood SVM and Blood State NVMe with zero third-party market APIs. <C>GET /api/candles/[mint]</C> (<C>web/src/app/api/candles/[mint]/route.ts</C>) reads live OHLCV bars across eight timeframes (<C>1s</C>, <C>15s</C>, <C>1m</C>, <C>5m</C>, <C>15m</C>, <C>1h</C>, <C>4h</C>, <C>1d</C>; up to <C>1,000</C> bars per call in market-cap or price, USD or SOL) directly from <C>blood-svm</C>&apos;s <C>/market/candles/</C> endpoint. To insulate active charts from brief process restarts, the route maintains a bounded <C>400</C>-entry warm LRU ring cache (<C>30 s</C> TTL, up to <C>1,000</C> merged bars per <C>(mint, step, what, unit)</C> series) and stamps every response with <C>X-Blood-Source: blood-svm</C>, <C>X-Blood-Rpc-Calls: 0</C>, and <C>X-Blood-Jupiter-Calls: 0</C>.
         </P>
         <Code code={CANDLES_HEADER_CODE} file="web/src/app/api/candles/[mint]/route.ts" lang="typescript" />
         <P>
-          Token discovery in <C>GET /api/tokens/search</C> (<C>web/src/app/api/tokens/search/route.ts</C>) executes a three-tier waterfall that keeps routine lookups entirely on local Blood infrastructure while preserving long-tail reach:
+          Token discovery in <C>GET /api/tokens/search</C> (<C>web/src/app/api/tokens/search/route.ts</C>) executes a two-tier Blood-native pipeline backed strictly by local Blood infrastructure:
         </P>
         <Table
-          label="Three-tier Blood-first token search pipeline"
+          label="Two-tier Blood-native token search pipeline"
           head={["Search Tier", "Trigger Condition", "Resolution Path", "Verified Headers"]}
           named={[1, 2, 3]}
           widths="minmax(0,0.8fr) minmax(0,1fr) minmax(0,1.4fr) minmax(0,0.95fr)"
@@ -275,14 +275,8 @@ export async function ForensicsEngine() {
             [
               "Tier 2: Curated + SVM index",
               "Symbol or name query (e.g. SOL, PUMP, $BLOOD, live launches).",
-              <>Matches 12 curated core assets in parallel with <C>blood-svm</C> <C>/market/find/&lt;q&gt;</C> (up to 60,000 bare-metal tracked coins), ranks by exact symbol, core order, cap, and liquidity, and hydrates icons for the top 6 via <C>aboutOf(..., &#123; skipChainRpc: true &#125;)</C>.</>,
+              <>Matches 12 curated core assets in parallel with <C>blood-svm</C> <C>/market/find/&lt;q&gt;</C> (up to 60,000 bare-metal tracked coins), ranks by exact symbol, core order, cap, and liquidity, and hydrates icons via <C>aboutOf(..., &#123; skipChainRpc: true &#125;)</C> and <C>/api/coin-image/[mint]</C>.</>,
               <>{mono("X-Blood-Source: blood-svm")}<br />{mono("X-Blood-Jupiter-Calls: 0")}</>,
-            ],
-            [
-              "Tier 3: Last-resort fallback",
-              "Strictly when Tier 2 returns 0 matches.",
-              <>Bounded 2.5 s request to Jupiter v2 token search, explicitly disclosed in headers and never reached for any live Blood-indexed mint.</>,
-              <>{mono("X-Blood-Source: jupiter-fallback")}<br />{mono("X-Blood-Jupiter-Calls: 1")}</>,
             ],
           ]}
         />

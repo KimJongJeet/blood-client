@@ -94,23 +94,20 @@ export function Figure({ n, text, className = "" }: { n: number | null; text: Re
 /** A figure that changes without a sign: with all of them alight nobody sees the price move. Nothing at all steps back. */
 export const Still = ({ n, text, className = "" }: { n: number | null; text: string; className?: string }) => <span className={n === null ? "text-white/30" : n === 0 ? "text-white/40" : className}>{text}</span>;
 
-/** Seconds until pump.fun is asked again for a picture that it did not have: what it says holds for ten of them. */
+/** Seconds before retrying our local coin-image proxy when on-chain metadata is not yet indexed. */
 const AGAIN = [10, 10, 20, 40];
-const pictureOf = (mint: string) => `https://images.pump.fun/coin-image/${mint}?variant=86x86`;
+const pictureOf = (mint: string) => `/api/coin-image/${mint}`;
 /** Where the pictures were found, so that a row that comes back has its own at once. */
 const found = new Map<string, string>();
 
-/** Whether pump.fun has the picture of a coin. As long as it does not, it leads on to one that is the same for all of them, and
- *  that way is not followed. A picture that it has comes out of the browser's cache after this. */
+/** Checks whether our local Metaplex-backed `/api/coin-image/<mint>` proxy has a cached image for this coin. */
 async function has(mint: string): Promise<boolean> {
   try {
-    const answer = await fetch(pictureOf(mint), { redirect: "manual", referrerPolicy: "no-referrer", priority: "low" });
-    if (answer.type === "opaqueredirect") return false;
-    await answer.arrayBuffer();
+    const answer = await fetch(pictureOf(mint), { method: "HEAD", priority: "low" });
+    return answer.ok;
   } catch {
-    // Where it cannot be asked, the picture has to show it.
+    return false;
   }
-  return true;
 }
 
 let eye: IntersectionObserver | undefined;
@@ -132,7 +129,7 @@ function onSight(element: Element, act: () => void) {
 /** The coin's picture, and a drop as long as there is none. */
 export function Face({ mint, icon, ours, className = "size-9" }: { mint: string; icon: string | null; ours: boolean; className?: string }) {
   const spot = useRef<HTMLSpanElement>(null);
-  // pump.fun has the picture of a new coin before anybody else, but not always at once. Null until it has said so.
+  // Our local proxy resolves Metaplex metadata from blood-state and caches image bytes once.
   const [early, setEarly] = useState<boolean | null>(null);
   const [got, setGot] = useState(() => found.get(mint) ?? null);
   const [failedIcon, setFailedIcon] = useState<string | null>(null);

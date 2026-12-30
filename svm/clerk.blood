@@ -1,14 +1,17 @@
-/// The clerk reads accounts from an RPC server, on a thread of its own, so that no block has to wait for it.
+/// The clerk reads accounts ONLY from local `blood-state` (`http://127.0.0.1:8090` / `STATE_URL`), on a thread of its own,
+/// so that no block has to wait for it. ZERO external RPC services are ever contacted.
 ///
-/// A store that has just begun knows neither the settings that a bot keeps for each of its users nor any coin that is older than itself. A
-/// validator gets all of that at once, with a snapshot of a hundred gigabytes. We ask for the few accounts that a transaction has named
-/// (`doubt.blood`). HTTP and TLS are Blood's own.
+/// If `STATE_URL` is not configured, points to a non-local address, or local `blood-state` does not hold an authoritative
+/// record for a requested account, the clerk returns unavailable (`slot: 0` / `.None`) without making any external request.
 namespace svm
 
-/// Accounts to read, and the slot that the server has to have come to; 0 for whichever it is in.
+/// Default local `blood-state` loopback endpoint.
+pub const DEFAULT_LOCAL_STATE_URL: str = "http://127.0.0.1:8090"
+
+/// Accounts to read, and the slot that the local state server has to have come to; 0 for whichever it is in.
 pub struct Ask { keys: Vec<Key>, least: u64 }
 
-/// The accounts as they stood when `slot` was over; `None` for one that does not exist. Slot 0: the server did not answer.
+/// The accounts as they stood when `slot` was over; `None` for one that does not exist. Slot 0: unavailable/unknown.
 pub struct Answer { slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>> }
 
 /// Our end of the line to the clerk.
@@ -42,14 +45,87 @@ priv const CLERK_LINE: u64 = 8
 @derive(Copy, std.Json) priv struct RpcEpochInfo { absoluteSlot: u64, blockHeight: u64, transactionCount: Option<u64> = .None }
 @derive(Copy, std.Json) priv struct RpcEpochReply { result: Option<RpcEpochInfo> = .None }
 
-/// Hires a clerk who asks the server at `url`, with bounded channel capacity `depth`. That address has a secret in it: it is never printed.
-pub fn hire_with(url: str, depth: u64) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+@derive(std.Json) priv struct StateAccountData {
+    lamports: u64
+    owner: str
+    executable: bool
+    space: u64 = 0
+    dataBase64: str = ""
+}
+
+@derive(std.Json) priv struct StateAccountItem {
+    slot: u64
+    known: bool
+    sure: bool
+    stale: bool
+    account: Option<StateAccountData> = .None
+}
+
+@derive(std.Json) priv struct StateAccountsBatchReply {
+    slot: u64
+    accounts: Vec<StateAccountItem>
+}
+
+/// Validates that `url` targets strictly a local loopback HTTP endpoint (`127.0.0.1`, `localhost`, or `[::1]`).
+/// Rejects HTTPS, external hostnames, public IPs, empty strings, and `@` userinfo authority spoofing.
+pub fn clerk_is_local_url(url: str) -> bool {
+    let raw_bytes = std.bytes.of_str(url)
+    let bytes: [u8] = raw_bytes
+    if bytes.len() < 8 || !bytes.starts_with(b"http://") { return false }
+    let end = bytes.len()
+    for i in 7..bytes.len() {
+        let b = bytes[i]
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+        if b == '@' || b <= 0x20 { return false }
+    }
+    if end <= 7 { return false }
+    let auth = bytes[7..end]
+    let host_end: u64 = auth.len()
+    if auth.starts_with(b"[::1]") {
+        if auth.len() == 5 { return true }
+        if auth[5] != ':' || auth.len() == 6 { return false }
+        for i in 6..auth.len() {
+            if auth[i] < '0' || auth[i] > '9' { return false }
+        }
+        return true
+    }
+    for i in 0..auth.len() {
+        if auth[i] == ':' { host_end = i; break }
+    }
+    let host = auth[0..host_end]
+    let is_loopback = host.eq(b"127.0.0.1") || host.eq(b"localhost")
+    if !is_loopback { return false }
+    if host_end < auth.len() {
+        if host_end + 1 >= auth.len() { return false }
+        for i in host_end + 1..auth.len() {
+            if auth[i] < '0' || auth[i] > '9' { return false }
+        }
+    }
+    true
+}
+
+/// Resolves the clerk's local `blood-state` URL strictly from `STATE_URL` (preferred) or a local loopback `configured_url`.
+/// Returns `.None` (unavailable) if neither is configured or if either points to any external host.
+pub fn clerk_resolve_url(configured_url: str, state_url_env: Option<str>) -> Option<str> {
+    if state_url_env is .Some(env_url) && env_url.len() > 0 {
+        return if clerk_is_local_url(env_url) { .Some(env_url.clone()) } else { .None }
+    }
+    if configured_url.len() > 0 {
+        return if clerk_is_local_url(configured_url) { .Some(configured_url.clone()) } else { .None }
+    }
+    .None
+}
+
+/// Hires a clerk who reads accounts ONLY from local `blood-state` (`STATE_URL` or local loopback `url`),
+/// with bounded channel capacity `depth`. Non-local URLs are refused cleanly with zero outbound calls.
+pub fn hire_with(url: str, depth: u64) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Env } fails { std.sys.IoError } {
+    let resolved = clerk_resolve_url(url, std.sys.Env.var_non_empty("STATE_URL")) ?? ""
     let cap = std.num.max(depth, 2)
     let asks = std.sync.Channel.new<Ask>(cap)
     let answers = std.sync.Channel.new<Answer>(cap)
     let epochs = std.sync.Channel.new<Option<(u64, u64, u64)>>(2)
     let (to_clerk, to_us, to_epochs) = (asks.sink(), answers.sink(), epochs.sink())
-    match std.sys.Thread.spawn(ClerkDesk { url: url.clone(), asks: move asks, answers: move to_us, epochs: move to_epochs }, std.sys.Thread.Options {}, { move desk => clerk_works(move desk) }) {
+    match std.sys.Thread.spawn(ClerkDesk { url: move resolved, asks: move asks, answers: move to_us, epochs: move to_epochs }, std.sys.Thread.Options {}, { move desk => clerk_works(move desk) }) {
         .Ok(thread) => Clerk { asks: move to_clerk, answers: move answers, epochs: move epochs, thread: move thread },
         .Err(refused) => {
             let std.sys.Thread.SpawnError { arg, error } = move refused
@@ -89,7 +165,7 @@ pub fn Clerk.take_epoch(c: Clerk) -> Option<Option<(u64, u64, u64)>> {
     }
 }
 
-/// 1-shot `getEpochInfo` fetch returning `(slot, block_height, tx_count)` via the clerk's primary + public failover.
+/// 1-shot `getEpochInfo` fetch returning `(slot, block_height, tx_count)` strictly from local `blood-state`.
 pub fn Clerk.epoch_info(c: Clerk) -> Option<(u64, u64, u64)> {
     if c.asks.send(Ask { keys: [], least: 0 }) is .Err(_) { return .None }
     match (try c.epochs.recv()) {
@@ -98,87 +174,27 @@ pub fn Clerk.epoch_info(c: Clerk) -> Option<(u64, u64, u64)> {
     }
 }
 
-/// Public Solana mainnet fallbacks used automatically when the configured primary `RPC_URL` is unreachable or returns 401/403/429.
-priv const FALLBACK_RPC_1: str = "https://solana-rpc.publicnode.com"
-priv const FALLBACK_RPC_2: str = "https://api.mainnet-beta.solana.com"
-/// How many consecutive primary failures trigger a cooldown before retrying the primary URL.
-priv const PRIMARY_FAIL_LIMIT: u64 = 3
-/// Cooldown duration (in asks) after consecutive failures or HTTP 401/403 auth rejection on primary RPC.
-priv const PRIMARY_COOLDOWN_ASKS: u64 = 300
-
-/// Answers one question after the other, until nobody can ask any more.
+/// Answers one question after the other from local `blood-state` only; never contacts any external RPC.
 priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let ClerkDesk { url, asks, answers, epochs } = move desk
-    let local = url.starts_with("http://127.0.0.1:")
-    let primary_fails: u64 = 0
-    let cooldown: u64 = 0
+    let local_ok = clerk_is_local_url(url)
     provide { http.ClientFetch(clerk_reach(url)) } {
         while true {
             match (try asks.recv()) {
                 .Ok(ask) => {
                     if ask.keys.len() == 0 {
-                        let info: Option<(u64, u64, u64)> = .None
-                        if local {
-                            let (res, _) = fetch_epoch_info(url)
-                            info = res
+                        let info: Option<(u64, u64, u64)> = if local_ok {
+                            fetch_epoch_info(url)
                         } else {
-                            let try_primary = url.len() > 0 && cooldown == 0
-                            if cooldown > 0 { cooldown -= 1 }
-                            if try_primary {
-                                let (res, auth_denied) = fetch_epoch_info(url)
-                                if res is .Some(_) {
-                                    primary_fails = 0
-                                    info = res
-                                } else if auth_denied {
-                                    primary_fails = PRIMARY_FAIL_LIMIT
-                                    cooldown = PRIMARY_COOLDOWN_ASKS
-                                } else {
-                                    primary_fails += 1
-                                    if primary_fails >= PRIMARY_FAIL_LIMIT { cooldown = PRIMARY_COOLDOWN_ASKS }
-                                }
-                            }
-                            if info is .None {
-                                let (res1, _) = fetch_epoch_info(FALLBACK_RPC_1)
-                                if res1 is .Some(_) {
-                                    info = res1
-                                } else {
-                                    let (res2, _) = fetch_epoch_info(FALLBACK_RPC_2)
-                                    info = res2
-                                }
-                            }
+                            .None
                         }
                         let _ = epochs.send(move info)
                         continue
                     }
-                    let out = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
-                    if local {
-                        let (res, _) = fetch_accounts(url, ask, true)
-                        out = move res
+                    let out = if local_ok {
+                        fetch_local_state_accounts(url, ask)
                     } else {
-                        let try_primary = url.len() > 0 && cooldown == 0
-                        if cooldown > 0 { cooldown -= 1 }
-                        if try_primary {
-                            let (res, auth_denied) = fetch_accounts(url, ask, true)
-                            if res.slot > 0 {
-                                primary_fails = 0
-                                out = move res
-                            } else if auth_denied {
-                                primary_fails = PRIMARY_FAIL_LIMIT
-                                cooldown = PRIMARY_COOLDOWN_ASKS
-                            } else {
-                                primary_fails += 1
-                                if primary_fails >= PRIMARY_FAIL_LIMIT { cooldown = PRIMARY_COOLDOWN_ASKS }
-                            }
-                        }
-                        if out.slot == 0 {
-                            let (res1, _) = fetch_accounts(FALLBACK_RPC_1, ask, false)
-                            if res1.slot > 0 {
-                                out = move res1
-                            } else {
-                                let (res2, _) = fetch_accounts(FALLBACK_RPC_2, ask, false)
-                                out = move res2
-                            }
-                        }
+                        Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
                     }
                     let _ = answers.send(move out)
                 },
@@ -191,15 +207,55 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
     std.sync.Sink.release(move epochs)
 }
 
-/// Only a rehearsal's server, on this very machine, may be asked without TLS.
+/// Only local loopback `blood-state` endpoints may be queried; external HTTP/HTTPS servers are never allowed.
 pub fn clerk_reach(url: str) -> http.ClientFetchConfig {
-    let near = url.starts_with("http://127.0.0.1:")
+    let near = clerk_is_local_url(url)
     http.ClientFetchConfig { allow_http: near, allow_private_ips: near }
 }
 
-/// Asks the server at `url` for some accounts. Returns `(answer, auth_denied)` where `auth_denied` is true on HTTP 401/403.
-priv fn fetch_accounts(url: str, ask: Ask, use_min_slot: bool) -> (Answer, bool) needs { http.Client } {
+/// Derives the local `blood-state` raw RocksDB batch endpoint (`<base>/state/accounts`).
+priv fn state_accounts_endpoint(url: str) -> str {
+    if url.ends_with("/state/accounts") { return url.clone() }
+    if url.ends_with("/") { return "${url}state/accounts" }
+    "${url}/state/accounts"
+}
+
+/// Reads accounts strictly from local `blood-state`: prefers `POST <url>/state/accounts` (direct RocksDB read),
+/// falling back on 404 only to `POST <url>` local JSON-RPC `getMultipleAccounts` on the same loopback endpoint.
+priv fn fetch_local_state_accounts(url: str, ask: Ask) -> Answer needs { http.Client } {
     let nothing = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
+    if !clerk_is_local_url(url) || ask.keys.len() == 0 { return nothing }
+
+    let state_ep = state_accounts_endpoint(url)
+    let keys_body = std.bytes.Bytes.with_capacity(ask.keys.len() * 46)
+    for i in 0..ask.keys.len() {
+        if i > 0 { keys_body.push_byte('\n') }
+        keys_body.push_str(ask.keys[i].text())
+    }
+    let state_req = http.ClientRequest.post(state_ep)
+        .with_json_body(std.bytes.Bytes.into_str(move keys_body) ?? "")
+        .with_timeout(http.ClientTimeout { total_ms: REPLY_MS })
+        .with_max_response_bytes(REPLY_MOST)
+    match (try http.Client.execute(state_req)) {
+        .Ok(reply) => {
+            if reply.status == 200 {
+                return read_state_accounts_reply(reply.body, ask) ?? move nothing
+            }
+            if reply.status != 404 {
+                return move nothing
+            }
+        },
+        .Err(_) => return move nothing,
+    }
+
+    // Local mock / loopback JSON-RPC server without `/state/accounts` route: query same loopback `url` only.
+    fetch_local_rpc_accounts(url, ask)
+}
+
+/// Local loopback JSON-RPC `getMultipleAccounts` fallback (strictly refuses non-local URLs).
+priv fn fetch_local_rpc_accounts(url: str, ask: Ask) -> Answer needs { http.Client } {
+    let nothing = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
+    if !clerk_is_local_url(url) { return nothing }
     let body = std.bytes.Bytes.with_capacity(64 + ask.keys.len() * 48)
     body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[")
     for i in 0..ask.keys.len() {
@@ -209,7 +265,7 @@ priv fn fetch_accounts(url: str, ask: Ask, use_min_slot: bool) -> (Answer, bool)
         body.push_byte('"')
     }
     body.push_str("],{\"encoding\":\"base64\",\"commitment\":\"processed\"")
-    if use_min_slot && ask.least > 0 {
+    if ask.least > 0 {
         body.push_str(",\"minContextSlot\":")
         body.push_u64(ask.least)
     }
@@ -218,28 +274,47 @@ priv fn fetch_accounts(url: str, ask: Ask, use_min_slot: bool) -> (Answer, bool)
         .with_timeout(http.ClientTimeout { total_ms: REPLY_MS }).with_max_response_bytes(REPLY_MOST)
     match (try http.Client.execute(request)) {
         .Ok(reply) => if reply.status == 200 {
-            (read_reply(reply.body, ask) ?? move nothing, false)
+            read_reply(reply.body, ask) ?? move nothing
         } else {
-            (move nothing, reply.status == 401 || reply.status == 403)
+            move nothing
         },
-        .Err(_) => (move nothing, false),
+        .Err(_) => move nothing,
     }
 }
 
-/// Fetches confirmed `(absoluteSlot, blockHeight, transactionCount)` from `url` via `getEpochInfo`.
-priv fn fetch_epoch_info(url: str) -> (Option<(u64, u64, u64)>, bool) needs { http.Client } {
+/// Fetches confirmed `(absoluteSlot, blockHeight, transactionCount)` strictly from local loopback `url`.
+priv fn fetch_epoch_info(url: str) -> Option<(u64, u64, u64)> needs { http.Client } {
+    if !clerk_is_local_url(url) { return .None }
     let request = http.ClientRequest.post(url)
         .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getEpochInfo\",\"params\":[{\"commitment\":\"confirmed\"}]}")
         .with_timeout(http.ClientTimeout { total_ms: EPOCH_REPLY_MS })
         .with_max_response_bytes(EPOCH_REPLY_MOST)
     match (try http.Client.execute(request)) {
-        .Ok(reply) => if reply.status == 200 {
-            (read_epoch_reply(reply.body), false)
-        } else {
-            (.None, reply.status == 401 || reply.status == 403)
-        },
-        .Err(_) => (.None, false),
+        .Ok(reply) => if reply.status == 200 { read_epoch_reply(reply.body) } else { .None },
+        .Err(_) => .None,
     }
+}
+
+/// Decodes a `blood-state` `POST /state/accounts` JSON response into an `Answer`.
+/// Returns `.None` (unavailable) if any requested account is unknown, stale, or unsure in local RocksDB.
+pub fn read_state_accounts_reply(text: [u8], ask: Ask) -> Option<Answer> {
+    let reply: Option<StateAccountsBatchReply> = try { .Some(std.json.decode_bytes<StateAccountsBatchReply>(text)?) } catch { std.json.Bad { .. } => .None }
+    let said = (move reply)?
+    if said.slot == 0 || said.accounts.len() != ask.keys.len() { return .None }
+    if ask.least > 0 && said.slot < ask.least { return .None }
+    let out = Answer { slot: said.slot, keys: ask.keys.clone(), accounts: Vec.with_capacity<Option<Account>>(ask.keys.len()) }
+    for item in said.accounts {
+        if !item.known || !item.sure || item.stale { return .None }
+        let .Some(a) = item.account else { out.accounts.push(.None); continue }
+        let data: Vec<u8> = if a.dataBase64.len() == 0 {
+            []
+        } else {
+            let dec: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(a.dataBase64), .Standard)?) } catch { std.Malformed { .. } => .None }
+            (move dec)?
+        }
+        out.accounts.push(.Some(Account { owner: key(a.owner), lamports: a.lamports, data: move data, executable: a.executable }))
+    }
+    .Some(move out)
 }
 
 /// Decodes a `getEpochInfo` JSON-RPC reply into `(slot, block_height, tx_count)`.
@@ -250,7 +325,7 @@ pub fn read_epoch_reply(text: [u8]) -> Option<(u64, u64, u64)> {
     .Some((info.absoluteSlot, info.blockHeight, info.transactionCount ?? 0))
 }
 
-/// What the server wrote, if it is an answer to the question.
+/// What the local server wrote, if it is an answer to the question.
 pub fn read_reply(text: [u8], ask: Ask) -> Option<Answer> {
     let reply: Option<RpcReply> = try { .Some(std.json.decode_bytes<RpcReply>(text)?) } catch { std.json.Bad { .. } => .None }
     let said = (move reply)?.result?

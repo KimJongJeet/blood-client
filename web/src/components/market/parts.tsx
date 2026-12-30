@@ -76,7 +76,10 @@ export function useCopy(text: string): [copied: boolean, copy: () => void] {
 export function Face({ sources, className }: { sources: (string | null | undefined)[]; className: string }) {
   const [broken, setBroken] = useState<string[]>([]);
   const [there, setThere] = useState<string | null>(null);
-  const url = sources.find((one): one is string => !!one && one.startsWith("https://") && !broken.includes(one));
+  const url = sources.find(
+    (one): one is string =>
+      !!one && (one.startsWith("/api/coin-image/") || one.startsWith("https://")) && !broken.includes(one),
+  );
   return (
     <span aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden bg-well ${className}`}>
       {(!url || there !== url) && <Pixels art={DROP} className="h-[62%]" />}

@@ -1,8 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { page } from "./jupiter";
-import { isAddress, readHolders } from "./market-read";
+import { isAddress } from "./market-read";
 import { ourHolders } from "./ours";
 import { polled } from "./polled";
 
@@ -28,9 +27,7 @@ export type Holder = {
 const reader = polled<Holder[] | null>(15_000, null, async (mint) => {
   if (!isAddress(mint)) return () => [];
   const ours = await ourHolders(mint);
-  if (ours) return () => ours;
-  const holders = readHolders(await page(`holders/${mint}?includePnl=true`));
-  return () => holders;
+  return () => ours ?? [];
 });
 
 /** The largest ones first, a hundred at most. */

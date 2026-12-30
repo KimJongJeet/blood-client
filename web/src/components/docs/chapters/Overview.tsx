@@ -24,8 +24,8 @@ export function Overview() {
         </P>
         <P>
           Around that verified P2P core, Blood Client runs a four-layer production stack that turns raw Solana shreds into local sBPF execution, NVMe full-chain
-          account state, 0%-fee direct-QUIC and Jito MEV-Shield execution, and a Blood-first Solana JSON-RPC 2.0 + Token DAS API backed by local NVMe state with
-          upstream fallback on cold paths.
+          account state, 0%-fee direct-QUIC and Jito MEV-Shield execution, and a bare-metal Solana JSON-RPC 2.0 + Token DAS API backed strictly by local NVMe state
+          and verified P2P blocks.
         </P>
         <Table
           label="The four production layers of Blood Client"

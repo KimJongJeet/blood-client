@@ -5,13 +5,12 @@ import { ask } from "./ask";
 import { createStore } from "./store";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 
-const ICONS = "https://static.datapi.jup.ag/token-icons/";
 /** The two tokens a page starts with, before any list has come. */
 export const SOL_TOKEN: Token = {
   mint: SOL_MINT,
   symbol: "SOL",
   name: "Solana",
-  image: `${ICONS}79a96c7b893fd899512411dd07a8adf6f9e26dd135989f51d46ddb50f0b8bb6c.webp`,
+  image: `/api/coin-image/${SOL_MINT}`,
   decimals: 9,
   newer: false,
   price: null,
@@ -20,7 +19,7 @@ export const USDC_TOKEN: Token = {
   mint: USDC_MINT,
   symbol: "USDC",
   name: "USD Coin",
-  image: `${ICONS}6c4e5669d2a438653105399865445682e4a6cb51e19e1e61dc97578cd27bb9b2.webp`,
+  image: `/api/coin-image/${USDC_MINT}`,
   decimals: 6,
   newer: false,
   price: null,

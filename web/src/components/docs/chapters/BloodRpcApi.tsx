@@ -165,8 +165,8 @@ curl -sS https://rpc.bloodclient.app/v1/blockhash
 curl -sS "https://rpc.bloodclient.app/rpc?m=getSlot"
 
 # Inspect the returned proof headers:
-#   X-Blood-Source: mixed          (blood-node + blood-svm + blood-state; rpc-fallback only when local state misses)
-#   X-Blood-Rpc-Calls: 0           (0 external RPC on verified local NVMe/P2P hits; >= 1 on fallback)
+#   X-Blood-Source: mixed          (blood-node + blood-svm + blood-state)
+#   X-Blood-Rpc-Calls: 0           (0 external third-party RPC calls)
 #   X-Blood-Latency-Ms: 0.02       (0.01-0.04 ms AMS hot compute; 0.37 ms 500-token whale; 0.005 ms on blood-edge/)
 #   X-Blood-Edge-Colo: FRA         (present when served via regional blood-edge/ POP or optional edge/ Worker)`;
 
@@ -184,15 +184,14 @@ export async function BloodRpcApi() {
         />
 
         <P>
-          Blood RPC exposes a Blood-first Solana JSON-RPC 2.0 (70+ methods), Yellowstone Dragon&apos;s Mouth gRPC,
-          Metaplex/Helius DAS, Priority Fee &amp; Jito Tip Floor Oracle, QUIC write-path, and Jito / BAM Block Engine
+          Blood RPC exposes a bare-metal Solana JSON-RPC 2.0 (70+ methods), Yellowstone Dragon&apos;s Mouth gRPC,
+          Metaplex Token DAS, Priority Fee &amp; Jito Tip Floor Oracle, QUIC write-path, and Jito / BAM Block Engine
           surface served live from Amsterdam bare-metal NVMe at <C>https://rpc.bloodclient.app</C>,{" "}
           <C>wss://rpc.bloodclient.app/ws</C>, and <C>https://grpc.bloodclient.app:443</C>. The P2P verifying{" "}
           <C>node/</C> ingests and verifies Solana blocks over gossip and shred repair with <C>0 external RPC</C>, and
           every local NVMe/RAM hit (<C>X-Blood-Source: blood-state</C>, <C>blood-node</C>, or <C>blood-svm</C>) emits{" "}
-          <C>X-Blood-Rpc-Calls: 0</C>; unexecuted transaction status verification, cold/stale account balances outside
-          executed venues, and upstream-only historical queries transparently fail over rather than returning stale
-          balances as authoritative or synthetic <C>err: null</C>. Direct DNS <C>A</C> + <C>HTTPS</C> (
+          <C>X-Blood-Rpc-Calls: 0</C>; unexecuted transactions report explicit unverified status rather than returning
+          stale balances as authoritative or synthetic <C>err: null</C>. Direct DNS <C>A</C> + <C>HTTPS</C> (
           <C>alpn=h3,h2</C>) records advertise HTTP/3 QUIC and HTTP/2 into Caddy TLS over Linux <C>BBR</C> +{" "}
           <C>fq</C> pacing + <C>initcwnd 32</C>, dispatching natively inside <C>blood-state</C> (
           <C>state/src/rpc.rs</C>, <C>state/src/ws.rs</C>, and <C>state/src/grpc.rs</C>).{" "}
@@ -337,7 +336,7 @@ export async function BloodRpcApi() {
               <span className="text-[15px]"><C>X-Blood-Source</C></span>,
               <>
                 <C>blood-node</C>, <C>blood-svm</C>, <C>blood-state</C>, <C>blood-quic</C>, <C>blood-jito</C>,{" "}
-                <C>blood-hybrid-cache</C>, <C>rpc-fallback</C>, <C>mixed</C>
+                <C>blood-hybrid-cache</C>, <C>mixed</C>
               </>,
               "Exact serving tier that satisfied the request. Batches or multi-account lookups satisfied across more than one local tier report mixed.",
             ],
@@ -371,12 +370,11 @@ export async function BloodRpcApi() {
             [
               <span className="text-[15px]"><C>X-Blood-Jupiter-Calls</C></span>,
               <>
-                <C>0</C> or <C>1</C>
+                <C>0</C>
               </>,
               <>
-                Emitted on market REST endpoints (<C>/api/candles/[mint]</C>, <C>/api/tokens/search</C>) to prove zero
-                third-party aggregator dependency on Blood SVM hits (<C>1</C> strictly on last-resort token search
-                fallback).
+                Emitted on market REST endpoints (<C>/api/candles/[mint]</C>, <C>/api/tokens/search</C>) confirming zero
+                third-party aggregator calls across every Blood SVM read.
               </>,
             ],
           ]}
@@ -602,8 +600,8 @@ export async function BloodRpcApi() {
             ],
             [
               <MethodName>getInflationReward</MethodName>,
-              "Blood State + fallback",
-              "Blood-first",
+              "Blood State",
+              "0 RPC",
               <>Params: <C>[addresses[], &#123; epoch?, commitment?, minContextSlot? &#125;?]</C>. Epoch staking rewards per vote/stake address.</>,
             ],
             [
@@ -655,21 +653,21 @@ export async function BloodRpcApi() {
           rows={[
             [
               <MethodName>getBalance</MethodName>,
-              "SVM → NVMe → fallback",
-              "Blood-first",
-              <>Params: <C>[address, config?]</C>. Serves verified local state when fresh; stale/unexecuted accounts fall back cleanly (never serves stale balances as authoritative).</>,
+              "Blood SVM → NVMe",
+              "0 RPC",
+              <>Params: <C>[address, config?]</C>. Serves verified local state when fresh; never serves stale balances as authoritative.</>,
             ],
             [
               <MethodName>getAccountInfo</MethodName>,
-              "SVM → NVMe → fallback",
-              "Blood-first",
-              <>Params: <C>[address, &#123; encoding?, dataSlice?, commitment? &#125;?]</C>. Local NVMe fast path for <C>base64</C> with exact <C>dataSlice</C>; stale/unexecuted misses fall back.</>,
+              "Blood SVM → NVMe",
+              "0 RPC",
+              <>Params: <C>[address, &#123; encoding?, dataSlice?, commitment? &#125;?]</C>. Local NVMe fast path for <C>base64</C> with exact <C>dataSlice</C>.</>,
             ],
             [
               <MethodName>getMultipleAccounts</MethodName>,
-              "SVM → NVMe → fallback",
-              "Blood-first",
-              <>Params: <C>[addresses[0..100], &#123; encoding?, dataSlice?, noCache? &#125;?]</C>. Batch local lookups; only stale or missing keys hit 1 upstream fill.</>,
+              "Blood SVM → NVMe",
+              "0 RPC",
+              <>Params: <C>[addresses[0..100], &#123; encoding?, dataSlice?, noCache? &#125;?]</C>. Batch local NVMe + RAM lookups.</>,
             ],
             [
               <MethodName>getProgramAccounts</MethodName>,
@@ -692,13 +690,13 @@ export async function BloodRpcApi() {
             [
               <MethodName>getTokenAccountBalance</MethodName>,
               "HotAccountCache → NVMe",
-              "Blood-first",
-              <>Params: <C>[tokenAccount, config?]</C>. Decodes SPL / Token-2022 balance + <C>MintDecimalsCache</C> from local state, falling back if stale/unexecuted.</>,
+              "0 RPC",
+              <>Params: <C>[tokenAccount, config?]</C>. Decodes SPL / Token-2022 balance + <C>MintDecimalsCache</C> from local state.</>,
             ],
             [
               <MethodName>getTokenSupply</MethodName>,
               "HotAccountCache → NVMe",
-              "Blood-first",
+              "0 RPC",
               <>Params: <C>[mint, config?]</C>. Reads 82-byte SPL / Token-2022 mint supply and decimals from local RAM/NVMe.</>,
             ],
             [
@@ -710,8 +708,8 @@ export async function BloodRpcApi() {
             [
               <MethodName>getSignaturesForAddress</MethodName>,
               "Blood State NVMe",
-              "Blood-first",
-              <>Params: <C>[address, &#123; limit?: 1..1000, before?, until?, bloodOnly? &#125;?]</C>. Served locally when NVMe history is complete or satisfies <C>limit</C>; otherwise falls back.</>,
+              "0 RPC",
+              <>Params: <C>[address, &#123; limit?: 1..1000, before?, until? &#125;?]</C>. Served directly from local RocksDB NVMe history.</>,
             ],
           ]}
         />
@@ -746,7 +744,7 @@ export async function BloodRpcApi() {
               <MethodName>getBlockTime</MethodName>,
               "Blood State NVMe",
               "0 RPC",
-              <>Params: <C>[slot]</C>. Unix timestamp directly from <C>CF_BLOCKS</C> (with localhost Blood SVM explorer fallback).</>,
+              <>Params: <C>[slot]</C>. Unix timestamp directly from <C>CF_BLOCKS</C> and Blood SVM local block metadata.</>,
             ],
             [
               <MethodName>getBlocks</MethodName>,
@@ -787,20 +785,20 @@ export async function BloodRpcApi() {
             [
               <MethodName>getTransaction</MethodName>,
               "Blood SVM → NVMe",
-              "Blood-first",
-              <>Params: <C>[signature, &#123; encoding?, fullMeta?, bloodOnly? &#125;?]</C>. Serves local SVM/NVMe records when executed; falls back for unexecuted/full-meta traces rather than fabricating <C>err: null</C>.</>,
+              "0 RPC",
+              <>Params: <C>[signature, &#123; encoding?, fullMeta? &#125;?]</C>. Serves verified local SVM/NVMe records and reports unverified transactions honestly rather than fabricating <C>err: null</C>.</>,
             ],
             [
               <MethodName>getSignatureStatuses</MethodName>,
-              "SVM → Node → fallback",
-              "Blood-first",
-              <>Params: <C>[signatures[1..256], config?]</C>. Never fabricates <C>err: null</C> for unexecuted txs; falls back to verify execution outcome whenever local replay did not execute the tx.</>,
+              "Blood SVM → NVMe",
+              "0 RPC",
+              <>Params: <C>[signatures[1..256], config?]</C>. Never fabricates <C>err: null</C> for unexecuted txs; returns honest unverified status whenever local replay did not execute the tx.</>,
             ],
             [
               <MethodName>simulateTransaction</MethodName>,
               "Blood SVM sBPF",
-              "Blood-first",
-              <>Params: <C>[encodedTx, config?]</C>. Local sBPF execution with 1-shot NVMe hydration (up to 100 keys) and fallback when <C>sigVerify</C> or unexecuted accounts require it.</>,
+              "0 RPC",
+              <>Params: <C>[encodedTx, config?]</C>. Local sBPF execution with 1-shot NVMe hydration (up to 100 keys) directly inside Blood SVM.</>,
             ],
             [
               <MethodName>sendTransaction</MethodName>,
@@ -829,7 +827,7 @@ export async function BloodRpcApi() {
               <MethodName>getPriorityFeeEstimate</MethodName>,
               "Blood SVM",
               "0 RPC",
-              <>Params: <C>[&#123; accountKeys?, account?, priorityLevel?, options? &#125;]</C>. Helius-compatible 6-level micro-lamport/CU oracle.</>,
+              <>Params: <C>[&#123; accountKeys?, account?, priorityLevel?, options? &#125;]</C>. Standard 6-level micro-lamport/CU priority fee oracle.</>,
             ],
           ]}
         />
@@ -844,14 +842,14 @@ export async function BloodRpcApi() {
           rows={[
             [
               <MethodName>getAsset</MethodName>,
-              "Blood SVM + fallback",
-              "Blood-first",
-              <>Params: <C>&#123; id &#125;</C> or <C>[mint]</C>. Metaplex/Helius <C>FungibleToken</C> schema plus <C>blood_forensics</C> (cap, holders, curve, pool, authorities, extensions).</>,
+              "Blood SVM + NVMe",
+              "0 RPC",
+              <>Params: <C>&#123; id &#125;</C> or <C>[mint]</C>. Standard Metaplex <C>FungibleToken</C> schema plus <C>blood_forensics</C> (cap, holders, curve, pool, authorities, extensions).</>,
             ],
             [
               <MethodName>getAssetsByOwner</MethodName>,
-              "Blood SVM + fallback",
-              "Blood-first",
+              "Blood SVM + NVMe",
+              "0 RPC",
               <>Params: <C>&#123; ownerAddress, page?, limit? &#125;</C> or <C>[wallet]</C>. Paginated (<C>1..1000</C>) fungible balances with ATA and live USDC <C>price_info</C>.</>,
             ],
           ]}
@@ -992,16 +990,12 @@ export async function BloodRpcApi() {
             <li>
               <C>getTransaction</C> &amp; <C>getSignatureStatuses</C>: Executed transactions in Blood SVM&apos;s
               20,000-tx ring resolve locally (<C>X-Blood-Rpc-Calls: 0</C>). Unexecuted transactions never receive a
-              fabricated <C>err: null</C> — they fall back to upstream RPC to verify real execution status unless{" "}
-              <C>bloodOnly: true</C> is explicitly set. Requests asking for <C>encoding: &quot;jsonParsed&quot;</C>,{" "}
-              <C>&quot;base64+zstd&quot;</C>, or <C>fullMeta: true</C> also pass through for full parsed inner
-              instruction metadata.
+              fabricated <C>err: null</C> — they return honest unverified status (<C>execVerified: false</C>).
             </li>
             <li>
               <C>getBalance</C>, <C>getAccountInfo</C> &amp; <C>getMultipleAccounts</C>: Local NVMe state is served
-              when fresh and authoritative; stale or unexecuted accounts fall back cleanly rather than returning stale
-              balances as authoritative. Passing <C>noCache: true</C> skips the 10-second, 2,000-entry Hybrid LRU cache
-              (flag stripped before forwarding).
+              when fresh and authoritative; stale balances never masquerade as authoritative. Passing{" "}
+              <C>noCache: true</C> skips the 10-second, 2,000-entry local Hybrid LRU cache.
             </li>
             <li>
               <C>getProgramAccounts</C>: Backed by RocksDB <C>CF_PROGRAM_ACCOUNTS</C> with inline <C>dataSize</C> and
@@ -1019,17 +1013,14 @@ export async function BloodRpcApi() {
               first-ACK dual-rail racing across QUIC and Jito at <C>0 RPC</C>. On Wave B <C>blood-edge/</C> POPs, the
               regional Write-Relay races the nearest regional Jito Block Engine against Amsterdam Blood Prophet QUIC
               and triggers a <C>2.5 s</C> post-write read-your-writes consistency bypass (matching <C>edge/</C>) so
-              subsequent reads observe fresh origin state immediately. Explicit Blood routing flags (all stripped
-              before any fallback): <C>bloodOnly: true</C> disables upstream failover; <C>jito: true</C> forces QUIC +
+              subsequent reads observe fresh origin state immediately. Explicit Blood routing flags:{" "}
+              <C>bloodOnly: true</C> enforces local-only routing; <C>jito: true</C> forces QUIC +
               Jito dual-rail racing; <C>bundleOnly: true</C> routes strictly to Jito Block Engine and never leaks wire
-              bytes to QUIC or public RPC.
+              bytes to QUIC.
             </li>
             <li>
               <C>simulateTransaction</C>: Runs locally in Blood SVM&apos;s sBPF VM (with automatic 1-shot NVMe
-              cold-account hydration up to 100 keys) at <C>0 RPC</C> whenever <C>sigVerify !== true</C>,{" "}
-              <C>replaceRecentBlockhash !== false</C>, and no <C>accounts</C> post-state dump is requested. Setting{" "}
-              <C>sigVerify: true</C>, <C>replaceRecentBlockhash: false</C>, or an <C>accounts</C> filter delegates
-              directly to upstream RPC for strict Ed25519 signature checks or custom post-execution account captures.
+              cold-account hydration up to 100 keys) at <C>0 RPC</C> directly from local state.
             </li>
           </ul>
         </Callout>
@@ -1059,7 +1050,7 @@ export async function BloodRpcApi() {
 
         <Table
           label="20-slot priority fee oracle percentile mapping"
-          head={["Helius level", "Blood tier", "Percentile basis", "Usage & SOL formula"]}
+          head={["Priority level", "Blood tier", "Percentile basis", "Usage & SOL formula"]}
           named={[1, 2, 3]}
           widths="135px 125px 155px minmax(0,1fr)"
           rows={[
@@ -1278,11 +1269,11 @@ export async function BloodRpcApi() {
 
         <Code code={QUICKSTART_CURL} file="batch-verify.sh" lang="shellscript" />
 
-        <Callout look="note" title="Interactive workbench, live speed test, and related architecture">
-          Test all 70+ native Rust RPC methods interactively, inspect live WebSocket, Yellowstone gRPC (
+        <Callout look="note" title="Interactive workbench, live speed benchmark, and related architecture">
+          Verify all 70+ native Rust RPC methods interactively, inspect live WebSocket, Yellowstone gRPC (
           <C>https://grpc.bloodclient.app:443</C>), and SSE frames, and run the
           browser-measured{" "}
-          <strong>Live RPC Speed Test</strong> (benchmarking 6 live mainnet queries: <C>getSlot</C>,{" "}
+          <strong>Live RPC Speed Benchmark</strong> (benchmarking 6 live mainnet queries: <C>getSlot</C>,{" "}
           <C>getLatestBlockhash</C>, <C>getBalance</C>, <C>getTokenAccountsByOwner</C>, <C>getPriorityFeeEstimate</C>,
           and <C>getAccountInfo</C> head-to-head against PublicNode, Solana Mainnet RPC, or any custom HTTPS endpoint)
           on the <A href="/rpc">Blood RPC Workbench</A>. For internals of the 1.25B-account NVMe state store and local

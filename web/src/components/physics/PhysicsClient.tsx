@@ -1120,27 +1120,7 @@ export function PhysicsClient(): React.JSX.Element {
         </div>
       </section>
 
-      {!snapshot ? (
-        <ExplorerSection
-          title="Live SlotPhysics Telemetry"
-          right={<span className="font-mono text-[12px] text-white/55">GET /v1/physics</span>}
-        >
-          <div className="px-5 py-12 text-center">
-            <p className="font-mono text-[15px] font-semibold text-bone">
-              Waiting for live SlotPhysics stream
-            </p>
-            <p className="mx-auto mt-2 max-w-[62ch] text-[13px] leading-relaxed text-white/55">
-              This observatory displays strictly live{" "}
-              <code className="font-mono text-bone">/v1/physics</code> FEC bitmaps, GF(2^8)
-              RS-FEC recoveries, and Verify-Tile measurements from the Blood bare-metal node.
-              Zero synthetic slots or placeholder timings are rendered when the stream is empty.
-            </p>
-            {error && (
-              <p className="mt-3 font-mono text-[12px] text-[#fbbf24]">{error}</p>
-            )}
-          </div>
-        </ExplorerSection>
-      ) : (
+      {snapshot && (
         <>
           {/* Top KPI Strip */}
           <ExplorerMetricStrip items={kpiItems} />
@@ -1288,8 +1268,8 @@ export function PhysicsClient(): React.JSX.Element {
                 </div>
               )}
 
-              {/* Matrix Canvas */}
-              {viewedSlot && viewedSlot.sets.length > 0 ? (
+              {/* Matrix Canvas (hidden when slot has no per-FEC-set bitmaps) */}
+              {viewedSlot && viewedSlot.sets.length > 0 && (
                 <div className="overflow-x-auto bg-[#08080a] p-3">
                   <canvas
                     ref={canvasRef}
@@ -1299,11 +1279,6 @@ export function PhysicsClient(): React.JSX.Element {
                     role="img"
                     aria-label="Live 32 by N mainnet FEC shred matrix showing Turbine, Repair, and GF(2^8) RS-FEC reconstructed shreds"
                   />
-                </div>
-              ) : (
-                <div className="bg-[#08080a] px-4 py-10 text-center font-mono text-[12px] text-white/55">
-                  No per-FEC-set shred bitmaps reported for slot{" "}
-                  {viewedSlot ? count(viewedSlot.slot) : "—"} yet.
                 </div>
               )}
 
@@ -1374,7 +1349,8 @@ export function PhysicsClient(): React.JSX.Element {
               </div>
             </ExplorerSection>
 
-            {/* Parallel Verify Tile Core Lanes (Strictly Live Tile Data) */}
+            {/* Parallel Verify Tile Core Lanes (Hidden when no live tile telemetry exists) */}
+            {snapshot.tiles.length > 0 && (
             <ExplorerSection
               title="Verify Tile Core Lanes"
               right={
@@ -1385,90 +1361,84 @@ export function PhysicsClient(): React.JSX.Element {
                 </span>
               }
             >
-              {snapshot.tiles.length > 0 ? (
-                <div className="divide-y divide-white/[0.08]">
-                  {snapshot.tiles.map((tile) => {
-                    const hist = tileHistory[tile.tileId] ?? (tile.verifyUs !== null ? [tile.verifyUs] : []);
-                    const maxHist = hist.length > 0 ? Math.max(1, ...hist) : 1;
-                    return (
-                      <div key={tile.tileId} className="px-4 py-3.5">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="flex items-baseline gap-2.5">
-                            <span className="font-display text-[16px] font-bold text-bone">
-                              {tile.name}
-                            </span>
-                            <span className="font-mono text-[12px] uppercase text-white/45">
-                              Ed25519 Core {tile.tileId}
-                            </span>
-                          </div>
-                          <div className="flex items-baseline gap-3 font-mono text-[12px] tabular-nums">
-                            <span className={tile.active ? "text-up" : "text-white/40"}>
-                              {tile.active ? "ACTIVE" : "IDLE"}
-                            </span>
-                            <span className="font-semibold text-bone">
-                              {formatUs(tile.verifyUs)}
-                            </span>
+              <div className="divide-y divide-white/[0.08]">
+                {snapshot.tiles.map((tile) => {
+                  const hist = tileHistory[tile.tileId] ?? (tile.verifyUs !== null ? [tile.verifyUs] : []);
+                  const maxHist = hist.length > 0 ? Math.max(1, ...hist) : 1;
+                  return (
+                    <div key={tile.tileId} className="px-4 py-3.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-baseline gap-2.5">
+                          <span className="font-display text-[16px] font-bold text-bone">
+                            {tile.name}
+                          </span>
+                          <span className="font-mono text-[12px] uppercase text-white/45">
+                            Ed25519 Core {tile.tileId}
+                          </span>
+                        </div>
+                        <div className="flex items-baseline gap-3 font-mono text-[12px] tabular-nums">
+                          <span className={tile.active ? "text-up" : "text-white/40"}>
+                            {tile.active ? "ACTIVE" : "IDLE"}
+                          </span>
+                          <span className="font-semibold text-bone">
+                            {formatUs(tile.verifyUs)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <dl className="mt-3 grid grid-cols-3 gap-px overflow-hidden rounded-[8px] border border-white/10 bg-white/10 font-mono text-[12px] tabular-nums">
+                        <div className="bg-[#09090b] px-2.5 py-2">
+                          <dt className="text-[12px] text-white/45">Mid-Slot Hit</dt>
+                          <dd className="mt-0.5 text-[14px] font-bold text-up">
+                            {tile.midSlotHitPct !== null
+                              ? `${tile.midSlotHitPct.toFixed(1)}%`
+                              : "—"}
+                          </dd>
+                        </div>
+                        <div className="bg-[#09090b] px-2.5 py-2">
+                          <dt className="text-[12px] text-white/45">Verified</dt>
+                          <dd className="mt-0.5 text-[14px] font-bold text-bone">
+                            {tile.verifiedSigs !== null
+                              ? count(tile.verifiedSigs)
+                              : `${count(tile.verifiedSets)} sets`}
+                          </dd>
+                        </div>
+                        <div className="bg-[#09090b] px-2.5 py-2">
+                          <dt className="text-[12px] text-white/45">Core Load</dt>
+                          <dd className="mt-0.5 text-[14px] font-bold text-accent">
+                            {tile.utilizationPct !== null ? `${tile.utilizationPct}%` : "—"}
+                          </dd>
+                        </div>
+                      </dl>
+
+                      {hist.length > 0 && (
+                        <div className="mt-3 flex items-center justify-between gap-3">
+                          <span className="font-mono text-[12px] text-white/45">
+                            Live verify latency history ({hist.length} slots)
+                          </span>
+                          <div
+                            aria-label={`${tile.name} recent verification microseconds`}
+                            className="flex h-6 w-28 shrink-0 items-end gap-[2px] border-b border-white/10 pb-0.5"
+                          >
+                            {hist.map((val, idx) => {
+                              const hPct = Math.max(14, Math.round((val / maxHist) * 100));
+                              return (
+                                <span
+                                  key={idx}
+                                  className={`flex-1 ${
+                                    idx === hist.length - 1 ? "bg-accent" : "bg-white/30"
+                                  }`}
+                                  style={{ height: `${hPct}%` }}
+                                />
+                              );
+                            })}
                           </div>
                         </div>
-
-                        <dl className="mt-3 grid grid-cols-3 gap-px overflow-hidden rounded-[8px] border border-white/10 bg-white/10 font-mono text-[12px] tabular-nums">
-                          <div className="bg-[#09090b] px-2.5 py-2">
-                            <dt className="text-[12px] text-white/45">Mid-Slot Hit</dt>
-                            <dd className="mt-0.5 text-[14px] font-bold text-up">
-                              {tile.midSlotHitPct !== null
-                                ? `${tile.midSlotHitPct.toFixed(1)}%`
-                                : "—"}
-                            </dd>
-                          </div>
-                          <div className="bg-[#09090b] px-2.5 py-2">
-                            <dt className="text-[12px] text-white/45">Verified</dt>
-                            <dd className="mt-0.5 text-[14px] font-bold text-bone">
-                              {tile.verifiedSigs !== null
-                                ? count(tile.verifiedSigs)
-                                : `${count(tile.verifiedSets)} sets`}
-                            </dd>
-                          </div>
-                          <div className="bg-[#09090b] px-2.5 py-2">
-                            <dt className="text-[12px] text-white/45">Core Load</dt>
-                            <dd className="mt-0.5 text-[14px] font-bold text-accent">
-                              {tile.utilizationPct !== null ? `${tile.utilizationPct}%` : "—"}
-                            </dd>
-                          </div>
-                        </dl>
-
-                        {hist.length > 0 && (
-                          <div className="mt-3 flex items-center justify-between gap-3">
-                            <span className="font-mono text-[12px] text-white/45">
-                              Live verify latency history ({hist.length} samples)
-                            </span>
-                            <div
-                              aria-label={`${tile.name} recent verification microseconds`}
-                              className="flex h-6 w-28 shrink-0 items-end gap-[2px] border-b border-white/10 pb-0.5"
-                            >
-                              {hist.map((val, idx) => {
-                                const hPct = Math.max(14, Math.round((val / maxHist) * 100));
-                                return (
-                                  <span
-                                    key={idx}
-                                    className={`flex-1 ${
-                                      idx === hist.length - 1 ? "bg-accent" : "bg-white/30"
-                                    }`}
-                                    style={{ height: `${hPct}%` }}
-                                  />
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="px-4 py-8 text-center font-mono text-[12px] text-white/55">
-                  No per-tile verify telemetry reported in the current /v1/physics payload.
-                </div>
-              )}
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
 
               {/* Ring & Bank Hash Footer */}
               <div className="border-t border-white/10 bg-white/[0.015] px-4 py-3 font-mono text-[12px] text-white/55">
@@ -1491,6 +1461,7 @@ export function PhysicsClient(): React.JSX.Element {
                 )}
               </div>
             </ExplorerSection>
+            )}
           </div>
         </>
       )}

@@ -1080,7 +1080,7 @@ export function RpcBenchmark() {
 
   return (
     <div id="speed-test" className="min-w-0 scroll-mt-24">
-      <ExplorerSection title="Live RPC Speed Test" right={headerRight} className="min-w-0">
+      <ExplorerSection title="Live RPC Speed Benchmark" right={headerRight} className="min-w-0">
       {/* Top Control Bar */}
       <div className="border-b border-white/10 bg-white/[0.015] px-4 py-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">

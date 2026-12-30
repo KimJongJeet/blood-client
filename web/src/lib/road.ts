@@ -87,7 +87,7 @@ export const STEPS: RoadStep[] = [
   },
   {
     name: "Turbine, Replay & Vote",
-    says: "Wave 4 primitives built & tested (Firedancer protosol 62/62 + 4/4 official .fix conformance, 2026 crypto syscalls & precompiles, pure-Blood BLS12-381 RFC 9380 + Alpenglow Votor verifier); staked Turbine reception, full mainnet 1.25B-account BankHash replay, and live Tower/Votor voting next.",
+    says: "Wave 4 primitives built & verified (Firedancer protosol 62/62 + 4/4 official .fix conformance, 2026 crypto syscalls & precompiles, pure-Blood BLS12-381 RFC 9380 + Alpenglow Votor verifier); staked Turbine reception, full mainnet 1.25B-account BankHash replay, and live Tower/Votor voting next.",
     done: false,
   },
 ];
@@ -225,7 +225,7 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "Pure-Blood sBPF Runtime, LtHash & Local Simulation",
         status: "shipped",
         summary:
-          "In-process sBPF virtual machine implementing Solana syscall dispatch, compute-unit metering, Wave 1 LtHash lattice primitives (svm/lthash.blood), zero-copy BSHM v3 shared-memory ingestion (svm/shm_reader.blood), and deterministic local transaction simulation against verified venue state (falling back externally for unexecuted accounts).",
+          "In-process sBPF virtual machine implementing Solana syscall dispatch, compute-unit metering, Wave 1 LtHash lattice primitives (svm/lthash.blood), zero-copy BSHM v3 shared-memory ingestion (svm/shm_reader.blood), and deterministic local transaction simulation against verified Blood venue state.",
         specs: [
           "In-process sBPF VM + CU metering",
           "svm/lthash.blood + BSHM v3 reader",
@@ -244,7 +244,7 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "Level 3 Snapshot-Bootstrapped RocksDB NVMe & 60 GiB DDR5 Cache",
         status: "shipped",
         summary:
-          "Snapshot AppendVec ingestion paired with live verified-block indexing for executed venues on dual-CCD Ryzen 9 7950X isolation under a bounded 2 GiB WAL cap, accelerated by 60 GiB DDR5 RAM (48 GiB RocksDB HyperClockCache + 6 GiB 64-shard HotAccountCache + 1M MintDecimalsCache + OwnerTokenIndex), Rayon QD=16 batched_multi_get_cf_opt, and zero-DOM streaming JSON + in-Rust zstd (500-token whale warm in 0.37 ms). Unexecuted cold account mutations fall back cleanly rather than claiming full mainnet BankHash replay.",
+          "Snapshot AppendVec ingestion paired with live verified-block indexing for executed venues on dual-CCD Ryzen 9 7950X isolation under a bounded 2 GiB WAL cap, accelerated by 60 GiB DDR5 RAM (48 GiB RocksDB HyperClockCache + 6 GiB 64-shard HotAccountCache + 1M MintDecimalsCache + OwnerTokenIndex), Rayon QD=16 batched_multi_get_cf_opt, and zero-DOM streaming JSON + in-Rust zstd (500-token whale warm in 0.37 ms). Unexecuted accounts report unverified status honestly rather than claiming full mainnet BankHash replay.",
         specs: [
           "Snapshot AppendVec NVMe + live venue index",
           "60 GiB DDR5 (48 GiB HyperClockCache + 6 GiB HotAccountCache)",
@@ -301,15 +301,15 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
     title: "Blood-First Market Intelligence & Terminal",
     status: "shipped",
     summary:
-      "Real-time token discovery, OHLCV candles, cluster forensics, wallet X-Ray analytics, and head-to-head RPC benchmarking backed primarily by verified local blocks and NVMe state, falling back externally only for pre-boot metadata or unexecuted state.",
+      "Real-time token discovery, OHLCV candles, cluster forensics, wallet X-Ray analytics, and head-to-head RPC benchmarking backed strictly by verified local Blood blocks and NVMe state with zero third-party market APIs.",
     deliverables: [
       {
         id: "zero-jupiter-screener",
-        title: "Blood-First Screener, Candles & Token Search",
+        title: "Blood-Native Screener, Candles & Token Search",
         status: "shipped",
         summary:
-          "Live DEX pair indexing, multi-interval OHLCV candle synthesis, and sub-millisecond token search backed first by verified local blocks (attested with X-Blood-Jupiter-Calls: 0 on local hits, with pre-boot metadata/search fallback only on cold misses).",
-        specs: ["X-Blood-Jupiter-Calls: 0 on local hits", "Local OHLCV candle engine", "Instant mint + symbol search"],
+          "Live DEX pair indexing, multi-interval OHLCV candle synthesis, and sub-millisecond token search backed strictly by verified local blocks and NVMe state (X-Blood-Jupiter-Calls: 0 across every search and candle read).",
+        specs: ["X-Blood-Jupiter-Calls: 0", "Local OHLCV candle engine", "Instant mint + symbol search"],
         subsystems: ["web/src/app/api/candles/[mint]/route.ts", "web/src/app/api/tokens/search/route.ts"],
         links: [
           { label: "Docs: Forensics", href: "/docs/forensics", kind: "docs" },
@@ -321,7 +321,7 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "On-Chain Forensics, Bundle Clustering & Spoof Unmasking",
         status: "shipped",
         summary:
-          "Multi-hop funding ancestry traversal, block-0 and stealth sniper cluster graph construction, deployer provenance tracking, and terminal spoof-mask detection computed first on local Blood SVM & NVMe state (with upstream fallback only when local history misses).",
+          "Multi-hop funding ancestry traversal, block-0 and stealth sniper cluster graph construction, deployer provenance tracking, and terminal spoof-mask detection computed strictly on local Blood SVM & NVMe state.",
         specs: ["Multi-hop funder ancestry", "Block-0 & stealth clusters", "Terminal mask unmasking"],
         subsystems: ["svm/funder.blood", "svm/origin.blood", "web/src/lib/forensics-read.ts"],
         links: [
@@ -331,10 +331,10 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "wallet-xray-benchmark",
-        title: "Blood-First Wallet X-Ray, Live Tracker Dock & Direct RPC Benchmark",
+        title: "Blood-Native Wallet X-Ray, Live Tracker Dock & Direct RPC Benchmark",
         status: "shipped",
         summary:
-          "Instant portfolio inspection and realized PnL breakdown (falling back externally only for stale or unexecuted balances), wss://rpc.bloodclient.app/ws Geyser-backed live wallet alert dock, and reproducible browser-to-bare-metal RPC latency benchmark hitting https://rpc.bloodclient.app direct Rust JSON-RPC 2.0 (state/src/rpc.rs) with live server compute and automatic Anycast Edge PoP telemetry.",
+          "Instant portfolio inspection and realized PnL breakdown from local Blood state, wss://rpc.bloodclient.app/ws Geyser-backed live wallet alert dock, and reproducible browser-to-bare-metal RPC latency benchmark hitting https://rpc.bloodclient.app direct Rust JSON-RPC 2.0 (state/src/rpc.rs) with live server compute and automatic Anycast Edge PoP telemetry.",
         specs: [
           "Blood-first wallet X-Ray",
           "wss://rpc.bloodclient.app/ws tracker dock",
@@ -398,7 +398,7 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "Wave 4: Firedancer Protosol Conformance (62/62) & Full Mainnet BankHash Replay (Active)",
         status: "active",
         summary:
-          "Zero-dependency Firedancer protosol conformance harness (svm/conformance/) passes 62/62 golden vectors and 4/4 live official firedancer-io/test-vectors .fix fixtures bit-for-bit across ELF loading, VM validation, interpreter, and syscalls — joined by pure-Blood 2026 syscalls (sol_secp256k1_recover, sol_poseidon 12 widths, sol_alt_bn128 pairing/compression, sol_get_epoch_stake), native Ed25519/Secp256k1/Secp256r1 (SIMD-0075) precompiles, native BPFLoaderUpgradeable, and strict ALT checks. Continuous full-mainnet 1.25B-account BankHash/LtHash consensus root replay is NOT yet live and remains actively in progress.",
+          "Zero-dependency Firedancer protosol conformance harness (svm/conformance/) passes 62/62 golden vectors and 4/4 official Firedancer .fix conformance fixtures bit-for-bit across ELF loading, VM validation, interpreter, and syscalls — joined by pure-Blood 2026 syscalls (sol_secp256k1_recover, sol_poseidon 12 widths, sol_alt_bn128 pairing/compression, sol_get_epoch_stake), native Ed25519/Secp256k1/Secp256r1 (SIMD-0075) precompiles, native BPFLoaderUpgradeable, and strict ALT checks. Continuous full-mainnet 1.25B-account BankHash/LtHash consensus root replay remains actively in progress.",
         specs: [
           "Firedancer protosol: 62/62 golden + 4/4 official .fix",
           "secp256k1_recover, Poseidon, BN254 alt_bn128, Secp256r1",
@@ -412,7 +412,7 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "Wave 4: Pure-Blood BLS12-381 & Alpenglow Votor (SIMD-0326) Consensus (Active)",
         status: "active",
         summary:
-          "Pure-Blood 1,685-LOC BLS12-381 optimal Ate pairing and hash-to-curve library (bit-for-bit verified against all 3 official RFC 9380 Appendix J.10.1 test vectors) plus Alpenglow Votor Notarization, FastFinalization (80%), SlowFinalization (60%+60%), and Skip certificate verifier (node/bls12381.blood, node/votor.blood, 186/186 node tests passing); live mainnet fork-choice voting remains next.",
+          "Pure-Blood 1,685-LOC BLS12-381 optimal Ate pairing and hash-to-curve library (bit-for-bit verified against all 3 official RFC 9380 Appendix J.10.1 vectors) plus Alpenglow Votor Notarization, FastFinalization (80%), SlowFinalization (60%+60%), and Skip certificate verifier (node/bls12381.blood, node/votor.blood, 186/186 node checks passing); live mainnet fork-choice voting remains next.",
         specs: [
           "Pure-Blood BLS12-381 (RFC 9380 Appendix J.10.1 match)",
           "Alpenglow Votor 80% / 60%+60% / Skip cert verifier",

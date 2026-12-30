@@ -176,7 +176,7 @@ interface MethodMatrixRow {
   note?: string;
   engine: string;
   detail?: string;
-  cost: "Local NVMe" | "Blood-first" | "Fallback";
+  cost: "Local NVMe" | "Blood-native";
   preset?: PresetKey;
 }
 
@@ -223,26 +223,26 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
   },
   { method: "getInflationGovernor", engine: "Blood State · mainnet", cost: "Local NVMe" },
   { method: "getInflationRate", engine: "Blood State · epoch math", cost: "Local NVMe", preset: "getInflationRate" },
-  { method: "getInflationReward", engine: "Blood State · fallback", cost: "Blood-first" },
-  { method: "getSupply", engine: "Blood State · snapshot+NVMe", cost: "Blood-first", preset: "getSupply" },
-  { method: "getLargestAccounts", engine: "Blood State · NVMe", cost: "Blood-first" },
+  { method: "getInflationReward", engine: "Blood State · NVMe", cost: "Local NVMe" },
+  { method: "getSupply", engine: "Blood State · snapshot+NVMe", cost: "Local NVMe", preset: "getSupply" },
+  { method: "getLargestAccounts", engine: "Blood State · NVMe", cost: "Local NVMe" },
   {
     method: "getStakeMinimumDelegation",
     engine: "Blood State · SIMD-0093",
     cost: "Local NVMe",
     preset: "getStakeMinimumDelegation",
   },
-  { method: "getStakeActivation", engine: "Blood State · StakeHistory", cost: "Blood-first" },
+  { method: "getStakeActivation", engine: "Blood State · StakeHistory", cost: "Local NVMe" },
   { method: "getLatestBlockhash", note: "finalized", engine: "Blood QUIC", cost: "Local NVMe", preset: "getLatestBlockhash" },
   { method: "isBlockhashValid", engine: "Blood QUIC", cost: "Local NVMe" },
-  { method: "getFeeForMessage", engine: "Blood State · wire fee", cost: "Blood-first" },
+  { method: "getFeeForMessage", engine: "Blood State · wire fee", cost: "Local NVMe" },
   { method: "sendTransaction", engine: "Blood QUIC + Jito", cost: "Local NVMe", preset: "sendTransaction" },
   {
     method: "getSignatureStatuses",
     note: "Honest err",
-    engine: "Blood SVM + NVMe + fallback",
-    detail: "Never fabricates err: null for unexecuted txs; falls back for unexecuted status verification",
-    cost: "Blood-first",
+    engine: "Blood SVM + NVMe",
+    detail: "Never fabricates err: null for unexecuted txs; reports unverified status honestly",
+    cost: "Local NVMe",
   },
   {
     method: "sendBundle",
@@ -256,14 +256,14 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
     note: "Jito",
     engine: "Blood sBPF + NVMe · 1–5 txs",
     detail: "Sequential 1–5 tx bundle dry-run in local sBPF VM + NVMe state",
-    cost: "Blood-first",
+    cost: "Local NVMe",
   },
   {
     method: "getBundleStatuses",
     note: "Jito",
     engine: "Jito + Blood NVMe",
     detail: "Landed bundle confirmation across Jito + Blood NVMe",
-    cost: "Blood-first",
+    cost: "Local NVMe",
   },
   {
     method: "getInflightBundleStatuses",
@@ -312,8 +312,8 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
     preset: "getTokenLargestAccounts",
   },
   { method: "getRecentPrioritizationFees", engine: "Blood SVM", cost: "Local NVMe", preset: "getRecentPrioritizationFees" },
-  { method: "getPriorityFeeEstimate", note: "Helius-compatible", engine: "Blood SVM", cost: "Local NVMe", preset: "getPriorityFeeEstimate" },
-  { method: "getBlock", engine: "Blood State NVMe · full tx", cost: "Blood-first" },
+  { method: "getPriorityFeeEstimate", note: "6-level oracle", engine: "Blood SVM", cost: "Local NVMe", preset: "getPriorityFeeEstimate" },
+  { method: "getBlock", engine: "Blood State NVMe · full tx", cost: "Local NVMe" },
   { method: "getBlockCommitment", engine: "Blood State · CF_BLOCKS", cost: "Local NVMe" },
   { method: "getBlockProduction", engine: "Blood State · Prophet+blocks", cost: "Local NVMe" },
   { method: "getBlockTime", engine: "Blood State · CF_BLOCKS", cost: "Local NVMe", preset: "getBlockTime" },
@@ -334,19 +334,19 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
   },
   { method: "getMaxRetransmitSlot", engine: "Blood Node · slot head", cost: "Local NVMe" },
   { method: "getMaxShredInsertSlot", engine: "Blood Node · shred head", cost: "Local NVMe" },
-  { method: "getTransaction", engine: "Blood SVM + NVMe + fallback", cost: "Blood-first" },
+  { method: "getTransaction", engine: "Blood SVM + NVMe", cost: "Local NVMe" },
   {
     method: "getBalance",
     note: "No stale auth",
-    engine: "Blood SVM + NVMe + fallback",
-    detail: "Falls back when local account is stale or unexecuted; never serves stale balance as authoritative",
-    cost: "Blood-first",
+    engine: "Blood SVM + NVMe",
+    detail: "Serves verified local state; never serves stale balance as authoritative",
+    cost: "Local NVMe",
     preset: "getBalance",
   },
-  { method: "getAccountInfo", engine: "Blood SVM + NVMe + fallback", cost: "Blood-first" },
-  { method: "getTokenAccountsByOwner", engine: "OwnerTokenIndex + fallback", cost: "Blood-first" },
-  { method: "getAsset", note: "DAS", engine: "Blood SVM + fallback", cost: "Blood-first", preset: "getAsset" },
-  { method: "getAssetsByOwner", note: "DAS", engine: "Blood SVM + fallback", cost: "Fallback" },
+  { method: "getAccountInfo", engine: "Blood SVM + NVMe", cost: "Local NVMe" },
+  { method: "getTokenAccountsByOwner", engine: "OwnerTokenIndex · NVMe", cost: "Local NVMe" },
+  { method: "getAsset", note: "DAS", engine: "Blood SVM + NVMe", cost: "Blood-native", preset: "getAsset" },
+  { method: "getAssetsByOwner", note: "DAS", engine: "Blood SVM + NVMe", cost: "Blood-native" },
   { method: "blood_getFundingAncestry", engine: "Blood SVM", cost: "Local NVMe", preset: "blood_getFundingAncestry" },
 ];
 
@@ -1520,12 +1520,12 @@ export function RpcWorkbench() {
           ramAccounts !== null
             ? coins !== null
               ? `${count(coins)} coins · ${funders !== null ? `${compactCount(funders)} funders` : "0.01ms hot cache"}`
-              : "Snapshot NVMe · fallback for unexecuted"
+              : "Snapshot NVMe · 0.01ms hot cache"
             : coins !== null
               ? funders !== null
                 ? `1.25B NVMe snapshot · ${compactCount(funders)} funders`
                 : `1.25B NVMe snapshot · ${compactCount(overview?.svmTrades ?? 0)} trades`
-              : "Snapshot NVMe · fallback for unexecuted",
+              : "Snapshot NVMe · 0.01ms hot cache",
         tone: "text-bone",
       },
       {
@@ -1773,9 +1773,7 @@ console.log(await res.json());`,
         right={
           <span className="font-mono text-[12px] tabular-nums text-white/65">
             {fees?.slot
-              ? `20-slot window${fees.samples ? ` · ${count(fees.samples)} paid txs` : ""} · ${
-                  fees.source === "rpc-fallback" ? "Fallback RPC" : "blood-svm (0 external RPC)"
-                }`
+              ? `20-slot window${fees.samples ? ` · ${count(fees.samples)} paid txs` : ""} · blood-svm (0 external RPC)`
               : offline
                 ? "Reconnecting to Blood SVM…"
                 : "Reading live Blood SVM blocks…"}
@@ -1804,14 +1802,15 @@ console.log(await res.json());`,
                   {item.tier ? `${formatMicroLamports(item.tier.microLamportsPerCu)} µL/CU` : "—"}
                 </dd>
                 <p className="mt-1 font-mono text-[12px] tabular-nums text-white/60 sm:mt-1.5">
-                  {item.tier ? `${formatSolAmount(item.tier.solPer200kCu)} / 200k CU` : "Awaiting sample"}
+                  {item.tier ? `${formatSolAmount(item.tier.solPer200kCu)} / 200k CU` : "—"}
                 </p>
               </div>
             </div>
           ))}
         </dl>
 
-        {/* 30-slot log-scaled per-slot median priority fee bar chart */}
+        {/* 30-slot log-scaled per-slot median priority fee bar chart (rendered strictly when live slots exist) */}
+        {feeHistory.length > 0 && (
         <div className="px-4 py-3.5">
           <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[12px]">
             <span className="text-white/65">Per-slot priority fee (last 30 SVM blocks · log scale)</span>
@@ -1827,79 +1826,66 @@ console.log(await res.json());`,
             </span>
           </div>
 
-          {feeHistory.length > 0 ? (
-            <div
-              className="relative flex h-[96px] items-end gap-[3px] border-b border-white/12 pt-2"
-              onMouseLeave={() => setHoveredBarIdx(null)}
-            >
-              {/* Subtle horizontal median reference hairline (log scale) */}
-              {standardTier && chartMax > 0 && (
-                <div
-                  aria-hidden
-                  style={{
-                    bottom: `${Math.min(94, Math.max(12, logBarPct(standardTier.microLamportsPerCu, chartMax)))}%`,
-                  }}
-                  className="pointer-events-none absolute inset-x-0 border-t border-dashed border-white/20"
-                />
-              )}
+          <div
+            className="relative flex h-[96px] items-end gap-[3px] border-b border-white/12 pt-2"
+            onMouseLeave={() => setHoveredBarIdx(null)}
+          >
+            {/* Subtle horizontal median reference hairline (log scale) */}
+            {standardTier && chartMax > 0 && (
+              <div
+                aria-hidden
+                style={{
+                  bottom: `${Math.min(94, Math.max(12, logBarPct(standardTier.microLamportsPerCu, chartMax)))}%`,
+                }}
+                className="pointer-events-none absolute inset-x-0 border-t border-dashed border-white/20"
+              />
+            )}
 
-              {feeHistory.map((point, idx) => {
-                const p50Pct = logBarPct(point.p50, chartMax);
-                const p90Pct =
-                  point.p90 !== null ? Math.max(p50Pct, logBarPct(point.p90, chartMax)) : p50Pct;
-                const isLatest = idx === feeHistory.length - 1;
-                const isActive = hoveredBarIdx === idx;
-                const tooltipText = `Slot #${count(point.slot)} · p50 ${formatMicroLamports(point.p50)} µL/CU${
-                  point.p90 !== null ? ` · p90 ${formatMicroLamports(point.p90)} µL/CU` : ""
-                }${point.paidTxs !== null ? ` · ${count(point.paidTxs)} paid txs` : ""}`;
+            {feeHistory.map((point, idx) => {
+              const p50Pct = logBarPct(point.p50, chartMax);
+              const p90Pct =
+                point.p90 !== null ? Math.max(p50Pct, logBarPct(point.p90, chartMax)) : p50Pct;
+              const isLatest = idx === feeHistory.length - 1;
+              const isActive = hoveredBarIdx === idx;
+              const tooltipText = `Slot #${count(point.slot)} · p50 ${formatMicroLamports(point.p50)} µL/CU${
+                point.p90 !== null ? ` · p90 ${formatMicroLamports(point.p90)} µL/CU` : ""
+              }${point.paidTxs !== null ? ` · ${count(point.paidTxs)} paid txs` : ""}`;
 
-                return (
-                  <button
-                    key={point.slot}
-                    type="button"
-                    title={tooltipText}
-                    aria-label={tooltipText}
-                    onMouseEnter={() => setHoveredBarIdx(idx)}
-                    onFocus={() => setHoveredBarIdx(idx)}
-                    onBlur={() => setHoveredBarIdx(null)}
-                    className="group relative flex h-full min-w-0 flex-1 items-end focus:outline-none"
-                  >
-                    {point.p90 !== null && point.p90 > point.p50 && (
-                      <span
-                        aria-hidden
-                        style={{ height: `${p90Pct}%` }}
-                        className={`absolute inset-x-[22%] bottom-0 rounded-t-[2px] transition-colors ${
-                          isActive ? "bg-white/30" : "bg-white/[0.15] group-hover:bg-white/25"
-                        }`}
-                      />
-                    )}
+              return (
+                <button
+                  key={point.slot}
+                  type="button"
+                  title={tooltipText}
+                  aria-label={tooltipText}
+                  onMouseEnter={() => setHoveredBarIdx(idx)}
+                  onFocus={() => setHoveredBarIdx(idx)}
+                  onBlur={() => setHoveredBarIdx(null)}
+                  className="group relative flex h-full min-w-0 flex-1 items-end focus:outline-none"
+                >
+                  {point.p90 !== null && point.p90 > point.p50 && (
                     <span
                       aria-hidden
-                      style={{ height: `${p50Pct}%` }}
-                      className={`relative block w-full rounded-t-[2px] border-t-2 transition-colors ${
-                        isActive
-                          ? "border-t-bone bg-bone/85"
-                          : isLatest
-                            ? "border-t-[#fda4af] bg-accent/80"
-                            : "border-t-[#f43f5e] bg-blood/55 group-hover:bg-accent/70"
+                      style={{ height: `${p90Pct}%` }}
+                      className={`absolute inset-x-[22%] bottom-0 rounded-t-[2px] transition-colors ${
+                        isActive ? "bg-white/30" : "bg-white/[0.15] group-hover:bg-white/25"
                       }`}
                     />
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="relative flex h-[96px] items-end gap-[3px] border-b border-white/10 pt-2">
-              {Array.from({ length: FEE_BAR_SLOTS }, (_, i) => (
-                <span key={i} aria-hidden className="h-[6px] flex-1 bg-white/[0.06]" />
-              ))}
-              <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-[12.5px] text-white/60">
-                {offline
-                  ? "Blood fee oracle temporarily unreachable — retrying every 3s."
-                  : "Collecting live per-slot priority fees from verified Blood SVM blocks…"}
-              </p>
-            </div>
-          )}
+                  )}
+                  <span
+                    aria-hidden
+                    style={{ height: `${p50Pct}%` }}
+                    className={`relative block w-full rounded-t-[2px] border-t-2 transition-colors ${
+                      isActive
+                        ? "border-t-bone bg-bone/85"
+                        : isLatest
+                          ? "border-t-[#fda4af] bg-accent/80"
+                          : "border-t-[#f43f5e] bg-blood/55 group-hover:bg-accent/70"
+                    }`}
+                  />
+                </button>
+              );
+            })}
+          </div>
 
           <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[12px] tabular-nums text-white/60">
             <span className="truncate">{feeHistory[0] ? `#${count(feeHistory[0].slot)}` : "Oldest slot"}</span>
@@ -1909,6 +1895,7 @@ console.log(await res.json());`,
             </span>
           </div>
         </div>
+        )}
       </ExplorerSection>
 
       {/* 4. Two-Column Core Workbench: Playground + Live Push Stream */}
@@ -2300,12 +2287,7 @@ console.log(await res.json());`,
 
           <ul className="divide-y divide-white/[0.07]">
             {METHOD_MATRIX.map((row, idx) => {
-              const costTone =
-                row.cost === "Local NVMe"
-                  ? "text-up"
-                  : row.cost === "Blood-first"
-                    ? "text-[#60a5fa]"
-                    : "text-[#fbbf24]";
+              const costTone = row.cost === "Local NVMe" ? "text-up" : "text-[#60a5fa]";
 
               const hiddenDesktop = !showAllMatrix && idx >= DESKTOP_MATRIX_ROWS;
               const hiddenMobileOnly = !showAllMatrix && idx >= MOBILE_MATRIX_ROWS && !hiddenDesktop;
@@ -2450,16 +2432,14 @@ console.log(await res.json());`,
                 <dd className="text-white/80">
                   Serving engine (<span className="font-mono text-bone">blood-node</span>,{" "}
                   <span className="font-mono text-bone">blood-svm</span>,{" "}
-                  <span className="font-mono text-bone">blood-state</span>,{" "}
-                  <span className="font-mono text-bone">blood-quic</span>, or{" "}
-                  <span className="font-mono text-bone">rpc-fallback</span>).
+                  <span className="font-mono text-bone">blood-state</span>, or{" "}
+                  <span className="font-mono text-bone">blood-quic</span>).
                 </dd>
               </div>
               <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
                 <dt className="whitespace-nowrap font-mono font-semibold text-up">X-Blood-Rpc-Calls</dt>
                 <dd className="text-white/80">
-                  Upstream third-party RPC calls made (<span className="font-mono text-bone">0</span> on verified local NVMe/P2P hits;{" "}
-                  <span className="font-mono text-bone">&ge; 1</span> on unexecuted replay fallback).
+                  External third-party RPC calls made (<span className="font-mono text-bone">0</span> across every local Blood NVMe/P2P read).
                 </dd>
               </div>
               <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">

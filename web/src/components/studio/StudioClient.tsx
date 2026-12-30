@@ -704,8 +704,8 @@ export function StudioClient() {
       : backendMode === "sandbox_unavailable"
         ? "Live compiler sandbox unavailable — refusing unsandboxed execution"
         : backendMode === "live_unsandboxed_dev" && compilerConnected
-          ? "Live compiler connected (local dev unsandboxed)"
-          : "Preset preview mode — live compiler offline";
+          ? "Live compiler connected (local unsandboxed)"
+          : "Live compiler offline";
 
   return (
     <div className="space-y-5 pb-14">
@@ -737,7 +737,9 @@ export function StudioClient() {
         </div>
       )}
 
-      <ExplorerMetricStrip items={kpiItems} />
+      {compilerConnected && (
+        <>
+          <ExplorerMetricStrip items={kpiItems} />
 
       {/* Preset selector bar */}
       <section className="overflow-hidden rounded-[14px] border border-white/10 bg-panel">
@@ -1261,6 +1263,8 @@ export function StudioClient() {
           </div>
         </ExplorerSection>
       </div>
+        </>
+      )}
     </div>
   );
 }

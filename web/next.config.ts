@@ -10,7 +10,7 @@ const CONTENT_SECURITY_POLICY = [
   "media-src 'self' https:",
   "font-src 'self' data:",
   "worker-src 'self' blob:",
-  "connect-src 'self' https://rpc.bloodclient.app wss://rpc.bloodclient.app https://studio.bloodclient.app https://*.bloodclient.app https://*.helius-rpc.com https://api.mainnet-beta.solana.com https://lite-api.jup.ag https://quote-api.jup.ag https://api.jup.ag https://api.geckoterminal.com https://images.pump.fun wss:",
+  "connect-src 'self' https://rpc.bloodclient.app wss://rpc.bloodclient.app https://studio.bloodclient.app https://*.bloodclient.app https://solana-rpc.publicnode.com wss://solana-rpc.publicnode.com https://api.mainnet-beta.solana.com wss://api.mainnet-beta.solana.com",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "object-src 'none'",

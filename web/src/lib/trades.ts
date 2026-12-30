@@ -1,9 +1,8 @@
 "use client";
 
 import { useCallback } from "react";
-import { page } from "./jupiter";
 import { extend, join, meet, type Pages } from "./market-plan";
-import { isAddress, readTrades } from "./market-read";
+import { isAddress } from "./market-read";
 import { ourTrader, ourTrades } from "./ours";
 import { polled } from "./polled";
 
@@ -86,24 +85,10 @@ const sameTradeList = (had: Trade[] | null, next: Trade[]): boolean =>
   );
 
 async function read(mint: string, next?: string | null): Promise<Pages> {
-  let ours: Awaited<ReturnType<typeof ourTrades>> = null;
-  if (!next || OUR_CURSOR.test(next)) {
-    ours = await ourTrades(mint, next);
-    if (ours && (ours.whole || ours.trades.length >= 60 || (next && OUR_CURSOR.test(next)))) {
-      return { trades: ours.trades, next: ours.next };
-    }
-    if (next && OUR_CURSOR.test(next)) return { trades: [], next: null };
-  }
-  let fallback: { trades: Trade[]; next: string | null };
-  try {
-    fallback = readTrades(await page(`txs/${mint}${next ? `?${next}` : ""}`));
-  } catch (err) {
-    if (ours?.trades.length) return { trades: ours.trades, next: ours.next };
-    throw err;
-  }
-  if (!ours?.trades.length) return fallback;
-  const trades = applyOrigins(fallback.trades, indexOrigins(ours.trades));
-  return trades === fallback.trades ? fallback : { ...fallback, trades };
+  if (next && !OUR_CURSOR.test(next)) return { trades: [], next: null };
+  const ours = await ourTrades(mint, next);
+  if (!ours) return { trades: [], next: null };
+  return { trades: ours.trades, next: ours.next };
 }
 
 const reader = polled<State>(2_500, NOTHING, async (mint, had) => {
@@ -112,36 +97,22 @@ const reader = polled<State>(2_500, NOTHING, async (mint, had) => {
   return (now) => {
     const joined = join(now, came);
     if (!joined.trades?.length) return joined === now ? now : { ...joined, busy: now.busy };
-    // Preserve terminal attribution across both directions:
-    // - Newly arrived Blood attribution (`came`) hydrates earlier unattributed rows (`now`) that share an `id`/`tx`.
-    // - Prior Blood attribution (`now`) survives transient Jupiter fallback polls (`came`) even when ID spaces diverge.
+    // Preserve terminal attribution across both directions between freshly polled and cached rows.
     const trades = applyOrigins(joined.trades, indexOrigins(came.trades, now.trades));
     if (joined === now && trades === now.trades) return now;
     return { ...joined, trades, busy: now.busy };
   };
 });
 
-/** Pages that are asked for when somebody looks at one wallet only. */
-const OWN_PAGES = 3;
 const own = polled<Trade[] | null>(10_000, null, async (key) => {
   const [mint, trader] = key.split(" ");
   if (!isAddress(mint) || !isAddress(trader)) return () => null;
   const ours = await ourTrader(mint, trader);
-  if (ours && (ours.whole || ours.trades.length > 0)) {
-    return (had) => {
-      const trades = applyOrigins(ours.trades, indexOrigins(ours.trades, had, reader.get(mint).trades));
-      return sameTradeList(had, trades) ? had : trades;
-    };
-  }
-  try {
-    const came = readTrades(await page(`txs/${mint}?traderAddress=${trader}`));
-    return (had) => {
-      const trades = applyOrigins(came.trades, indexOrigins(had, reader.get(mint).trades));
-      return sameTradeList(had, trades) ? had : trades;
-    };
-  } catch {
-    return (had) => had ?? [];
-  }
+  if (!ours) return (had) => had ?? [];
+  return (had) => {
+    const trades = applyOrigins(ours.trades, indexOrigins(ours.trades, had, reader.get(mint).trades));
+    return sameTradeList(had, trades) ? had : trades;
+  };
 });
 /** What one wallet did with the coin, newest first. Null until it is here, and without a wallet. */
 export const useTradesOf = (mint: string, trader: string | null): Trade[] | null => own.use(trader ? `${mint} ${trader}` : "");

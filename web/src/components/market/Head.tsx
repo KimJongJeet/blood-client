@@ -198,7 +198,7 @@ export function Head({
               sources={[
                 market?.icon,
                 token?.image,
-                isPump ? `https://images.pump.fun/coin-image/${mint}?variant=86x86` : null,
+                `/api/coin-image/${mint}`,
               ]}
               className={`size-10 rounded-[9px] ${avatarRingClass(venueMeta)}`}
             />
