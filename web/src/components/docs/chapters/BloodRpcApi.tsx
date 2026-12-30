@@ -23,7 +23,7 @@ const OTHERS: readonly (readonly [name: string, params: string, says: string])[]
   ["getAsset", "{ id }", "Name, supply, authorities and price of a token."],
   ["getAssetsByOwner", "{ ownerAddress, page, limit }", "The tokens of a wallet, 1,000 on a page."],
   ["sendBundle", "transactions", "Hands one to five to Jito."],
-  ["simulateBundle", "{ encodedTransactions }", "Runs them here, one after the other."],
+  ["simulateBundle", "{ encodedTransactions }, { skipSigVerify }", "Runs them here, one after the other."],
   ["sendJitoTransaction", "transaction", "Hands one to Jito."],
   ["getBundleStatuses", "bundleIds", "Whether they have landed."],
   ["getInflightBundleStatuses", "bundleIds", "The same for the last minutes."],

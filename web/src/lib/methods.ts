@@ -63,7 +63,7 @@ export const GROUPS: readonly [name: string, methods: Method[]][] = [
   ["Jito", [
     bare("getTipFloor"),
     bare("getTipAccounts"),
-    one("simulateBundle", "Transaction", (value) => [{ encodedTransactions: value.split(/[\s,]+/) }]),
+    one("simulateBundle", "Transaction", (value) => [{ encodedTransactions: value.split(/[\s,]+/) }, { skipSigVerify: true }]),
     one("sendBundle", "Signed transaction", (value) => [value.split(/[\s,]+/), { encoding: "base64" }]),
     one("sendJitoTransaction", "Signed transaction", (value) => [value, { encoding: "base64" }]),
     one("getBundleStatuses", "Bundle", (value) => [[value]]),

@@ -12,7 +12,7 @@ const SIMULATE_BUNDLE_REQUEST = `{
   "method": "simulateBundle",
   "params": [
     { "encodedTransactions": ["<open an account and swap>", "<sell what came out>"] },
-    { "encoding": "base64" }
+    { "encoding": "base64", "skipSigVerify": true }
   ]
 }`;
 

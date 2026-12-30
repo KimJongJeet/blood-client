@@ -78,6 +78,7 @@ test("every name on the page is a method that our server knows, once", () => {
   assert.deepEqual(of("getBlocks").params("100"), [100, 109]);
   assert.deepEqual(of("getAsset").params("mint"), { id: "mint" });
   assert.deepEqual(of("getMultipleAccounts").params("a, b"), [["a", "b"], { encoding: "base64" }]);
+  assert.deepEqual(of("simulateBundle").params("a, b"), [{ encodedTransactions: ["a", "b"] }, { skipSigVerify: true }]);
   assert.throws(() => of("blood_verifyGroth16").params("{"));
 });
 

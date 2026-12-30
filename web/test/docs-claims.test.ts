@@ -42,6 +42,12 @@ test("the docs and the roadmap name no outside service, no old address and no bo
   }
 });
 
+test("the bundle in the docs is tried without its signatures", () => {
+  const question = /SIMULATE_BUNDLE_REQUEST = `([^`]+)`/.exec(read(`${CHAPTERS}/JitoMevShield.tsx`))?.[1];
+  assert.equal(JSON.parse(question ?? "{}").params?.[1].skipSigVerify, true);
+  assert.match(read(`${CHAPTERS}/BloodRpcApi.tsx`), /\["simulateBundle", "[^"]*skipSigVerify/);
+});
+
 test("every quote in the docs stands in its file, word for word", () => {
   for (const [name, { file, text }] of Object.entries(QUOTES)) {
     const source = read(file.includes("/") ? `../${file}` : `../node/${file}`);
