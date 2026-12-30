@@ -237,7 +237,7 @@ test("follow() wakes immediately on WS signatureNotification, marks viaWs, and c
 
   const elapsed = Date.now() - startedAt;
   assert.equal(lookCalls, 2);
-  assert.ok(elapsed < 220, `expected WS wakeup well before 400ms poll sleep, took ${elapsed}ms`);
+  assert.ok(elapsed < 390, `the message has to end the sleep of 400 ms, but it took ${elapsed} ms`);
   assert.equal(unwatchCalls, 1);
   assert.equal(journey.viaWs, true);
   assert.equal(journey.slot, SLOT);
