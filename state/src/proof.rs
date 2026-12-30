@@ -1,0 +1,1864 @@
+//! BLOOD-PROOF cryptographic engine:
+//! - Pure-Rust zero-dependency SHA-256, SHA-512, and RFC 8032 Ed25519 sign/verify.
+//! - Exact Solana 20-byte-truncated SHA-256 `blockIdBranch` Merkle proofs (`fecRoot ∈ blockId`).
+//! - Rolling `CF_PROOFS` storage DTOs (`StoredBlockProof`, `FecSetProof`).
+//! - Brutally honest 3-tier proof-carrying RPC generation:
+//!   - Tier 1 (`L1_CRYPTOGRAPHIC_PROOF`): Block / Blockhash / Tx proofs anchored to leader-signed
+//!     FEC roots and 20-byte-truncated SHA-256 `blockIdBranch`.
+//!   - Tier 2 (`FRAUD_PROVABLE_ATTESTATION`): Account / Balance proofs with explicit SIMD-0215
+//!     `AccountsLtHash` boundary disclosure, Tier-1 L1 block anchor, `lastWriteSig`, and
+//!     non-repudiable Ed25519 signed Blood attestation receipt.
+
+use crate::db::StateDb;
+use crate::manifest::EpochBlsSet;
+use crate::types::{encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Explicit Tier-1 proof label for independently verifiable L1 block/blockhash/tx proofs.
+pub const PROOF_TIER_L1: &str = "L1_CRYPTOGRAPHIC_PROOF";
+/// Explicit Tier-2 proof label for fraud-provable account/balance attestations.
+pub const PROOF_TIER_ATTESTATION: &str = "FRAUD_PROVABLE_ATTESTATION";
+/// Explicit Tier-3 proof label for Light Protocol ZK-compression proofs.
+pub const PROOF_TIER_ZK: &str = "ZK_COMPRESSION_PROOF";
+
+/// Brutally honest SIMD-0215 boundary disclosure attached to every Tier-2 account/balance proof.
+pub const L1_BOUNDARY_NOTE: &str = "SIMD-0215 AccountsLtHash is an additive homomorphic lattice hash without sublinear account inclusion proofs; verified via Tier-1 L1 block anchor + last-write tx + non-repudiable Blood Ed25519 receipt";
+
+/// Solana shred Merkle tree internal node domain separator (`node/shred.blood::tree_node`).
+const SOLANA_MERKLE_SHREDS_NODE_PREFIX: &[u8] = b"\x01SOLANA_MERKLE_SHREDS_NODE";
+
+/// Solana shred Merkle branch truncation width (first 20 bytes of SHA-256).
+const MERKLE_STEP_BYTES: usize = 20;
+
+/// Domain prefix for Blood Ed25519 Tier-2 attestation receipts.
+const RECEIPT_DOMAIN_PREFIX: &[u8] = b"BLOOD_PROOF_RECEIPT_V1";
+
+/// Custom serde adapter for `[u8; 64]` so `bincode` and `serde_json` handle 64-byte Ed25519 seals.
+pub mod serde_bytes64 {
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut tup = serializer.serialize_tuple(64)?;
+        for b in bytes {
+            tup.serialize_element(b)?;
+        }
+        tup.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Bytes64Visitor;
+
+        impl<'de> Visitor<'de> for Bytes64Visitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 64-byte array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = [0u8; 64];
+                for (idx, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| Error::invalid_length(idx, &self))?;
+                }
+                Ok(out)
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: Error,
+            {
+                if v.len() != 64 {
+                    return Err(Error::invalid_length(v.len(), &self));
+                }
+                let mut out = [0u8; 64];
+                out.copy_from_slice(v);
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_tuple(64, Bytes64Visitor)
+    }
+}
+
+/// One FEC set Merkle root and its leader Ed25519 signature (`fec_seal`) from `BTAP_TYPE_BLOCK_PROOF`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FecSetProof {
+    pub fec_root: [u8; 32],
+    #[serde(with = "serde_bytes64")]
+    pub fec_seal: [u8; 64],
+}
+
+/// Rolling `CF_PROOFS` block proof record decoded from `BTAP_TYPE_BLOCK_PROOF = 6`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBlockProof {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub made_ms: u64,
+    pub sig_count: u64,
+    pub leader: [u8; 32],
+    pub block_id: [u8; 32],
+    pub bank_hash: [u8; 32],
+    pub last_blockhash: [u8; 32],
+    pub fec_sets: Vec<FecSetProof>,
+}
+
+// ============================================================================
+// Pure-Rust Zero-Dependency SHA-256 (FIPS 180-4)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// Streaming FIPS 180-4 SHA-256 hasher with zero external dependencies.
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: SHA256_IV,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        let mut offset = 0usize;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            offset += take;
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while offset + 64 <= data.len() {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[offset..offset + 64]);
+            self.compress(&block);
+            offset += 64;
+        }
+        if offset < data.len() {
+            let rem = data.len() - offset;
+            self.buf[..rem].copy_from_slice(&data[offset..]);
+            self.buf_len = rem;
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+/// Computes SHA-256 over a single byte slice.
+#[inline]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Computes SHA-256 over multiple concatenated byte slices.
+#[inline]
+pub fn sha256_multi(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize()
+}
+
+// ============================================================================
+// Pure-Rust Zero-Dependency SHA-512 (FIPS 180-4)
+// ============================================================================
+
+const SHA512_K: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+];
+
+const SHA512_IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+];
+
+struct Sha512 {
+    state: [u64; 8],
+    buf: [u8; 128],
+    buf_len: usize,
+    total_len: u128,
+}
+
+impl Sha512 {
+    fn new() -> Self {
+        Self {
+            state: SHA512_IV,
+            buf: [0u8; 128],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u128);
+        let mut offset = 0usize;
+        if self.buf_len > 0 {
+            let take = (128 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            offset += take;
+            if self.buf_len == 128 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while offset + 128 <= data.len() {
+            let mut block = [0u8; 128];
+            block.copy_from_slice(&data[offset..offset + 128]);
+            self.compress(&block);
+            offset += 128;
+        }
+        if offset < data.len() {
+            let rem = data.len() - offset;
+            self.buf[..rem].copy_from_slice(&data[offset..]);
+            self.buf_len = rem;
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 64] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 112 {
+            self.buf[self.buf_len..128].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..112].fill(0);
+        self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = [0u8; 64];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 128]) {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes([
+                block[i * 8],
+                block[i * 8 + 1],
+                block[i * 8 + 2],
+                block[i * 8 + 3],
+                block[i * 8 + 4],
+                block[i * 8 + 5],
+                block[i * 8 + 6],
+                block[i * 8 + 7],
+            ]);
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA512_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+fn sha512_multi(parts: &[&[u8]]) -> [u8; 64] {
+    let mut h = Sha512::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize()
+}
+
+// ============================================================================
+// Pure-Rust RFC 8032 Ed25519 (GF(2^255 - 19), Twisted Edwards Extended Coords)
+// ============================================================================
+
+const MASK51: u64 = (1u64 << 51) - 1;
+
+/// Field element mod `p = 2^255 - 19` in 5 radix-2^51 limbs.
+#[derive(Clone, Copy, Debug)]
+struct Fe([u64; 5]);
+
+const FE_ZERO: Fe = Fe([0, 0, 0, 0, 0]);
+const FE_ONE: Fe = Fe([1, 0, 0, 0, 0]);
+
+// Curve constant d = -121665/121666 mod p
+const ED_D: Fe = Fe([
+    0x00034dca135978a3,
+    0x0001a8283b156ebd,
+    0x0005e7a26001c029,
+    0x000739c663a03cbb,
+    0x00052036cee2b6ff,
+]);
+
+// 2 * d mod p
+const ED_D2: Fe = Fe([
+    0x00069b9426b2f159,
+    0x00035050762add7a,
+    0x0003cf44c0038052,
+    0x0006738cc7407977,
+    0x0002406d9dc56dff,
+]);
+
+// sqrt(-1) = 2^((p-1)/4) mod p
+const ED_SQRT_M1: Fe = Fe([
+    0x00061b274a0ea0b0,
+    0x0000d5a5fc8f189d,
+    0x0007ef5e9cbd0c60,
+    0x00078595a6804c9e,
+    0x0002b8324804fc1d,
+]);
+
+// RFC 8032 base point B (x, y)
+const ED_BX: Fe = Fe([
+    0x00062d608f25d51a,
+    0x000412a4b4f6592a,
+    0x00075b7171a4b31d,
+    0x0001ff60527118fe,
+    0x000216936d3cd6e5,
+]);
+
+const ED_BY: Fe = Fe([
+    0x0006666666666658,
+    0x0004cccccccccccc,
+    0x0001999999999999,
+    0x0003333333333333,
+    0x0006666666666666,
+]);
+
+impl Fe {
+    #[inline]
+    fn reduce(mut self) -> Self {
+        let mut c = self.0[0] >> 51;
+        self.0[0] &= MASK51;
+        self.0[1] += c;
+        c = self.0[1] >> 51;
+        self.0[1] &= MASK51;
+        self.0[2] += c;
+        c = self.0[2] >> 51;
+        self.0[2] &= MASK51;
+        self.0[3] += c;
+        c = self.0[3] >> 51;
+        self.0[3] &= MASK51;
+        self.0[4] += c;
+        c = self.0[4] >> 51;
+        self.0[4] &= MASK51;
+        self.0[0] += c * 19;
+        c = self.0[0] >> 51;
+        self.0[0] &= MASK51;
+        self.0[1] += c;
+        self
+    }
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Fe([
+            self.0[0] + rhs.0[0],
+            self.0[1] + rhs.0[1],
+            self.0[2] + rhs.0[2],
+            self.0[3] + rhs.0[3],
+            self.0[4] + rhs.0[4],
+        ])
+        .reduce()
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        // Add 2*p so subtraction never underflows for limbs < 2^52.
+        const P2_0: u64 = 0x000f_ffff_ffff_ffda;
+        const P2_N: u64 = 0x000f_ffff_ffff_fffe;
+        Fe([
+            self.0[0] + P2_0 - rhs.0[0],
+            self.0[1] + P2_N - rhs.0[1],
+            self.0[2] + P2_N - rhs.0[2],
+            self.0[3] + P2_N - rhs.0[3],
+            self.0[4] + P2_N - rhs.0[4],
+        ])
+        .reduce()
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        FE_ZERO.sub(self)
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        let a = self.0;
+        let b = rhs.0;
+        let b1_19 = (b[1] as u128) * 19;
+        let b2_19 = (b[2] as u128) * 19;
+        let b3_19 = (b[3] as u128) * 19;
+        let b4_19 = (b[4] as u128) * 19;
+
+        let mut t0 = (a[0] as u128) * (b[0] as u128)
+            + (a[1] as u128) * b4_19
+            + (a[2] as u128) * b3_19
+            + (a[3] as u128) * b2_19
+            + (a[4] as u128) * b1_19;
+        let mut t1 = (a[0] as u128) * (b[1] as u128)
+            + (a[1] as u128) * (b[0] as u128)
+            + (a[2] as u128) * b4_19
+            + (a[3] as u128) * b3_19
+            + (a[4] as u128) * b2_19;
+        let mut t2 = (a[0] as u128) * (b[2] as u128)
+            + (a[1] as u128) * (b[1] as u128)
+            + (a[2] as u128) * (b[0] as u128)
+            + (a[3] as u128) * b4_19
+            + (a[4] as u128) * b3_19;
+        let mut t3 = (a[0] as u128) * (b[3] as u128)
+            + (a[1] as u128) * (b[2] as u128)
+            + (a[2] as u128) * (b[1] as u128)
+            + (a[3] as u128) * (b[0] as u128)
+            + (a[4] as u128) * b4_19;
+        let mut t4 = (a[0] as u128) * (b[4] as u128)
+            + (a[1] as u128) * (b[3] as u128)
+            + (a[2] as u128) * (b[2] as u128)
+            + (a[3] as u128) * (b[1] as u128)
+            + (a[4] as u128) * (b[0] as u128);
+
+        let mut r0 = (t0 as u64) & MASK51;
+        t1 += t0 >> 51;
+        let mut r1 = (t1 as u64) & MASK51;
+        t2 += t1 >> 51;
+        let mut r2 = (t2 as u64) & MASK51;
+        t3 += t2 >> 51;
+        let r3 = (t3 as u64) & MASK51;
+        t4 += t3 >> 51;
+        let r4 = (t4 as u64) & MASK51;
+        let c = t4 >> 51;
+
+        t0 = (r0 as u128) + c * 19;
+        r0 = (t0 as u64) & MASK51;
+        r1 += (t0 >> 51) as u64;
+        r2 += r1 >> 51;
+        r1 &= MASK51;
+
+        Fe([r0, r1, r2, r3, r4])
+    }
+
+    #[inline]
+    fn sqr(self) -> Self {
+        self.mul(self)
+    }
+
+    fn sqrn(mut self, n: usize) -> Self {
+        for _ in 0..n {
+            self = self.sqr();
+        }
+        self
+    }
+
+    /// Computes `(self^(2^252 - 3), self^(2^255 - 21))` simultaneously.
+    fn pow_22523_and_inv(self) -> (Self, Self) {
+        let t0 = self.sqr();
+        let t1 = t0.sqrn(2);
+        let t1 = self.mul(t1);
+        let t0 = t0.mul(t1);
+        let t2 = t0.sqr();
+        let t1 = t1.mul(t2);
+        let t2 = t1.sqrn(5);
+        let t1 = t2.mul(t1);
+        let t2 = t1.sqrn(10);
+        let t2 = t2.mul(t1);
+        let t3 = t2.sqrn(20);
+        let t2 = t3.mul(t2);
+        let t2 = t2.sqrn(10);
+        let t1 = t2.mul(t1);
+        let t2 = t1.sqrn(50);
+        let t2 = t2.mul(t1);
+        let t3 = t2.sqrn(100);
+        let t2 = t3.mul(t2);
+        let t2 = t2.sqrn(50);
+        let t1 = t2.mul(t1);
+        let t1_252_3 = t1.sqrn(2).mul(self);
+        let inv = t1.sqrn(5).mul(t0);
+        (t1_252_3, inv)
+    }
+
+    fn invert(self) -> Self {
+        self.pow_22523_and_inv().1
+    }
+
+    fn pow22523(self) -> Self {
+        self.pow_22523_and_inv().0
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        let mut h = self.reduce().0;
+        let mut q = (h[0] + 19) >> 51;
+        q = (h[1] + q) >> 51;
+        q = (h[2] + q) >> 51;
+        q = (h[3] + q) >> 51;
+        q = (h[4] + q) >> 51;
+
+        h[0] += 19 * q;
+        let mut c = h[0] >> 51;
+        h[0] &= MASK51;
+        h[1] += c;
+        c = h[1] >> 51;
+        h[1] &= MASK51;
+        h[2] += c;
+        c = h[2] >> 51;
+        h[2] &= MASK51;
+        h[3] += c;
+        c = h[3] >> 51;
+        h[3] &= MASK51;
+        h[4] += c;
+        h[4] &= MASK51;
+
+        let mut out = [0u8; 32];
+        let w0 = h[0] | (h[1] << 51);
+        let w1 = (h[1] >> 13) | (h[2] << 38);
+        let w2 = (h[2] >> 26) | (h[3] << 25);
+        let w3 = (h[3] >> 39) | (h[4] << 12);
+        out[0..8].copy_from_slice(&w0.to_le_bytes());
+        out[8..16].copy_from_slice(&w1.to_le_bytes());
+        out[16..24].copy_from_slice(&w2.to_le_bytes());
+        out[24..32].copy_from_slice(&w3.to_le_bytes());
+        out
+    }
+
+    /// Strict canonical little-endian decode (`< 2^255 - 19`, top bit cleared by caller).
+    fn from_bytes_canonical(bytes: &[u8; 32]) -> Option<Self> {
+        let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        // Strict check: value < 2^255 - 19
+        const P_W0: u64 = 0xffff_ffff_ffff_ffed;
+        const P_W1: u64 = 0xffff_ffff_ffff_ffff;
+        const P_W2: u64 = 0xffff_ffff_ffff_ffff;
+        const P_W3: u64 = 0x7fff_ffff_ffff_ffff;
+        let ge_p = (w3, w2, w1, w0) >= (P_W3, P_W2, P_W1, P_W0);
+        if ge_p {
+            return None;
+        }
+        let h0 = w0 & MASK51;
+        let h1 = ((w0 >> 51) | (w1 << 13)) & MASK51;
+        let h2 = ((w1 >> 38) | (w2 << 26)) & MASK51;
+        let h3 = ((w2 >> 25) | (w3 << 39)) & MASK51;
+        let h4 = (w3 >> 12) & MASK51;
+        Some(Fe([h0, h1, h2, h3, h4]))
+    }
+
+    fn eq_ct(self, other: Self) -> bool {
+        self.to_bytes() == other.to_bytes()
+    }
+}
+
+/// Extended Twisted Edwards point `(X : Y : Z : T)`.
+#[derive(Clone, Copy)]
+struct EdPoint {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+impl EdPoint {
+    fn identity() -> Self {
+        Self {
+            x: FE_ZERO,
+            y: FE_ONE,
+            z: FE_ONE,
+            t: FE_ZERO,
+        }
+    }
+
+    fn basepoint() -> Self {
+        Self {
+            x: ED_BX,
+            y: ED_BY,
+            z: FE_ONE,
+            t: ED_BX.mul(ED_BY),
+        }
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            x: self.x.neg(),
+            y: self.y,
+            z: self.z,
+            t: self.t.neg(),
+        }
+    }
+
+    /// Complete unified addition for Twisted Edwards `a = -1` (Hisil-Wong-Carter-Dawson 2008).
+    fn add(self, q: Self) -> Self {
+        let a = self.y.sub(self.x).mul(q.y.sub(q.x));
+        let b = self.y.add(self.x).mul(q.y.add(q.x));
+        let c = self.t.mul(ED_D2).mul(q.t);
+        let z1z2 = self.z.mul(q.z);
+        let d = z1z2.add(z1z2);
+        let e = b.sub(a);
+        let f = d.sub(c);
+        let g = d.add(c);
+        let h = b.add(a);
+        Self {
+            x: e.mul(f),
+            y: g.mul(h),
+            z: f.mul(g),
+            t: e.mul(h),
+        }
+    }
+
+    fn scalar_mul(self, scalar: &[u8; 32]) -> Self {
+        let mut acc = Self::identity();
+        let mut cur = self;
+        for byte in scalar {
+            for bit in 0..8 {
+                if ((byte >> bit) & 1) == 1 {
+                    acc = acc.add(cur);
+                }
+                cur = cur.add(cur);
+            }
+        }
+        acc
+    }
+
+    fn encode(self) -> [u8; 32] {
+        let recip = self.z.invert();
+        let x = self.x.mul(recip);
+        let y = self.y.mul(recip);
+        let mut out = y.to_bytes();
+        let x_bytes = x.to_bytes();
+        out[31] |= (x_bytes[0] & 1) << 7;
+        out
+    }
+
+    fn decode(bytes: &[u8; 32]) -> Option<Self> {
+        let sign_bit = (bytes[31] >> 7) & 1;
+        let mut y_bytes = *bytes;
+        y_bytes[31] &= 0x7f;
+        let y = Fe::from_bytes_canonical(&y_bytes)?;
+        let y2 = y.sqr();
+        let u = y2.sub(FE_ONE);
+        let v = y2.mul(ED_D).add(FE_ONE);
+
+        // Candidate root x = u * v^3 * (u * v^7)^((p-5)/8)
+        let v3 = v.sqr().mul(v);
+        let v7 = v3.sqr().mul(v);
+        let uv7 = u.mul(v7);
+        let mut x = u.mul(v3).mul(uv7.pow22523());
+
+        let vx2 = v.mul(x.sqr());
+        if !vx2.eq_ct(u) {
+            if vx2.eq_ct(u.neg()) {
+                x = x.mul(ED_SQRT_M1);
+            } else {
+                return None;
+            }
+        }
+        let x_bytes = x.to_bytes();
+        if x_bytes == [0u8; 32] && sign_bit == 1 {
+            return None;
+        }
+        if (x_bytes[0] & 1) != sign_bit {
+            x = x.neg();
+        }
+        Some(Self {
+            x,
+            y,
+            z: FE_ONE,
+            t: x.mul(y),
+        })
+    }
+}
+
+/// Ed25519 group order `L = 2^252 + 27742317777372353535851937790883648493` in little-endian u64 limbs.
+const ED_L: [u64; 4] = [
+    0x5812_631a_5cf5_d3ed,
+    0x14de_f9de_a2f7_9cd6,
+    0x0000_0000_0000_0000,
+    0x1000_0000_0000_0000,
+];
+
+fn u256_ge_l(a: &[u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != ED_L[i] {
+            return a[i] > ED_L[i];
+        }
+    }
+    true
+}
+
+fn u256_sub_l(a: &mut [u64; 4]) {
+    let mut borrow: u128 = 0;
+    for i in 0..4 {
+        let lhs = a[i] as u128;
+        let rhs = (ED_L[i] as u128) + borrow;
+        if lhs >= rhs {
+            a[i] = (lhs - rhs) as u64;
+            borrow = 0;
+        } else {
+            a[i] = ((1u128 << 64) + lhs - rhs) as u64;
+            borrow = 1;
+        }
+    }
+}
+
+/// Exact 512-bit little-endian integer modulo Ed25519 group order `L`.
+fn sc_reduce_64(bytes: &[u8; 64]) -> [u8; 32] {
+    let mut rem = [0u64; 4];
+    for byte_idx in (0..64).rev() {
+        let b = bytes[byte_idx];
+        for bit in (0..8).rev() {
+            // rem = (rem << 1) | bit
+            let carry3 = rem[3] >> 63;
+            rem[3] = (rem[3] << 1) | (rem[2] >> 63);
+            rem[2] = (rem[2] << 1) | (rem[1] >> 63);
+            rem[1] = (rem[1] << 1) | (rem[0] >> 63);
+            rem[0] = (rem[0] << 1) | (((b >> bit) & 1) as u64);
+            if carry3 != 0 || u256_ge_l(&rem) {
+                u256_sub_l(&mut rem);
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&rem[i].to_le_bytes());
+    }
+    out
+}
+
+/// Exact `(a * b + c) mod L` for 32-byte little-endian scalars.
+fn sc_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+    let mut al = [0u64; 4];
+    let mut bl = [0u64; 4];
+    let mut cl = [0u64; 4];
+    for i in 0..4 {
+        al[i] = u64::from_le_bytes(a[i * 8..i * 8 + 8].try_into().unwrap());
+        bl[i] = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        cl[i] = u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry: u128 = 0;
+        for j in 0..4 {
+            let acc = (prod[i + j] as u128) + (al[i] as u128) * (bl[j] as u128) + carry;
+            prod[i + j] = acc as u64;
+            carry = acc >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    // Add c into low 4 limbs of prod.
+    let mut carry: u128 = 0;
+    for i in 0..4 {
+        let acc = (prod[i] as u128) + (cl[i] as u128) + carry;
+        prod[i] = acc as u64;
+        carry = acc >> 64;
+    }
+    for i in 4..8 {
+        if carry == 0 {
+            break;
+        }
+        let acc = (prod[i] as u128) + carry;
+        prod[i] = acc as u64;
+        carry = acc >> 64;
+    }
+    let mut wide = [0u8; 64];
+    for i in 0..8 {
+        wide[i * 8..i * 8 + 8].copy_from_slice(&prod[i].to_le_bytes());
+    }
+    sc_reduce_64(&wide)
+}
+
+fn sc_is_canonical(s: &[u8; 32]) -> bool {
+    let mut limbs = [0u64; 4];
+    for i in 0..4 {
+        limbs[i] = u64::from_le_bytes(s[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    !u256_ge_l(&limbs)
+}
+
+/// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte secret seed.
+pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    let h = sha512_multi(&[seed]);
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&h[0..32]);
+    a[0] &= 248;
+    a[31] &= 63;
+    a[31] |= 64;
+    EdPoint::basepoint().scalar_mul(&a).encode()
+}
+
+/// Signs `msg` deterministically per RFC 8032 Ed25519 using `seed`.
+pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    let h = sha512_multi(&[seed]);
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&h[0..32]);
+    a[0] &= 248;
+    a[31] &= 63;
+    a[31] |= 64;
+
+    let pubkey = EdPoint::basepoint().scalar_mul(&a).encode();
+    let r_hash = sha512_multi(&[&h[32..64], msg]);
+    let r = sc_reduce_64(&r_hash);
+    let r_enc = EdPoint::basepoint().scalar_mul(&r).encode();
+
+    let k_hash = sha512_multi(&[&r_enc, &pubkey, msg]);
+    let k = sc_reduce_64(&k_hash);
+    let s = sc_muladd(&k, &a, &r);
+
+    let mut sig = [0u8; 64];
+    sig[0..32].copy_from_slice(&r_enc);
+    sig[32..64].copy_from_slice(&s);
+    sig
+}
+
+/// Strictly verifies an RFC 8032 Ed25519 signature over `msg` (rejecting non-canonical `S >= L`
+/// and non-canonical `R`/`A` encodings).
+pub fn ed25519_verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    let mut r_bytes = [0u8; 32];
+    let mut s_bytes = [0u8; 32];
+    r_bytes.copy_from_slice(&sig[0..32]);
+    s_bytes.copy_from_slice(&sig[32..64]);
+
+    if !sc_is_canonical(&s_bytes) {
+        return false;
+    }
+    let Some(a_pt) = EdPoint::decode(pubkey) else {
+        return false;
+    };
+    let Some(r_pt) = EdPoint::decode(&r_bytes) else {
+        return false;
+    };
+
+    let k_hash = sha512_multi(&[&r_bytes, pubkey, msg]);
+    let k = sc_reduce_64(&k_hash);
+
+    // Check [S]B == R + [k]A  <=>  [S]B - R - [k]A == identity
+    let lhs = EdPoint::basepoint().scalar_mul(&s_bytes);
+    let rhs = r_pt.add(a_pt.scalar_mul(&k));
+    let diff = lhs.add(rhs.neg());
+    diff.x.eq_ct(FE_ZERO) && diff.y.eq_ct(diff.z)
+}
+
+// ============================================================================
+// Solana 20-Byte-Truncated SHA-256 `blockIdBranch` Merkle Tree (`fecRoot ∈ blockId`)
+// ============================================================================
+
+/// Exact Solana shred Merkle internal node (`node/shred.blood::tree_node`):
+/// `SHA256("\x01SOLANA_MERKLE_SHREDS_NODE" || left[0..20] || right[0..20])`.
+#[inline]
+pub fn shred_merkle_node(left: &[u8], right: &[u8]) -> [u8; 32] {
+    sha256_multi(&[
+        SOLANA_MERKLE_SHREDS_NODE_PREFIX,
+        &left[..MERKLE_STEP_BYTES],
+        &right[..MERKLE_STEP_BYTES],
+    ])
+}
+
+/// Computes the parent-tie trailing leaf matching `node/shred.blood::block_id`:
+/// `SHA256(parent_slot_le(8) || parent_block_id(32) || fec_count_u32_le(4))`.
+pub fn parent_tie_leaf(parent_slot: u64, parent_id: &[u8; 32], fec_count: u32) -> [u8; 32] {
+    let mut buf = [0u8; 44];
+    buf[0..8].copy_from_slice(&parent_slot.to_le_bytes());
+    buf[8..40].copy_from_slice(parent_id);
+    buf[40..44].copy_from_slice(&fec_count.to_le_bytes());
+    sha256(&buf)
+}
+
+/// Computes the 20-byte-truncated SHA-256 Merkle root over `leaves` (odd trailing node paired with itself).
+#[allow(dead_code)]
+pub fn compute_shred_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    while level.len() > 1 {
+        let mut above = Vec::with_capacity((level.len() + 1) / 2);
+        let mut i = 0usize;
+        while i < level.len() {
+            let left = &level[i];
+            let right = if i + 1 < level.len() {
+                &level[i + 1]
+            } else {
+                left
+            };
+            above.push(shred_merkle_node(left, right));
+            i += 2;
+        }
+        level = above;
+    }
+    level[0]
+}
+
+/// Computes `block_id` matching `node/shred.blood::block_id(fec_roots, parent_slot, parent_id)`.
+#[allow(dead_code)]
+pub fn compute_block_id_with_parent(
+    fec_roots: &[[u8; 32]],
+    parent_slot: u64,
+    parent_id: &[u8; 32],
+) -> [u8; 32] {
+    let mut leaves = Vec::with_capacity(fec_roots.len() + 1);
+    leaves.extend_from_slice(fec_roots);
+    leaves.push(parent_tie_leaf(parent_slot, parent_id, fec_roots.len() as u32));
+    compute_shred_merkle_root(&leaves)
+}
+
+/// One step in a 20-byte-truncated SHA-256 `blockIdBranch` proving `fecRoot ∈ blockId`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockIdBranchStep {
+    pub sibling: [u8; MERKLE_STEP_BYTES],
+    /// `true` if `sibling` is hashed on the RIGHT (`node(cur, sibling)`), `false` if on the LEFT.
+    pub is_right: bool,
+}
+
+/// Builds the exact 20-byte-truncated SHA-256 Merkle inclusion branch for `leaf_index` in `leaves`.
+pub fn build_shred_merkle_branch(
+    leaves: &[[u8; 32]],
+    leaf_index: usize,
+) -> Option<(Vec<BlockIdBranchStep>, [u8; 32])> {
+    if leaves.is_empty() || leaf_index >= leaves.len() {
+        return None;
+    }
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    let mut idx = leaf_index;
+    let mut branch = Vec::new();
+
+    while level.len() > 1 {
+        let is_left = (idx & 1) == 0;
+        let sib_idx = if is_left {
+            if idx + 1 < level.len() {
+                idx + 1
+            } else {
+                idx
+            }
+        } else {
+            idx - 1
+        };
+        let mut sibling = [0u8; MERKLE_STEP_BYTES];
+        sibling.copy_from_slice(&level[sib_idx][..MERKLE_STEP_BYTES]);
+        branch.push(BlockIdBranchStep {
+            sibling,
+            is_right: is_left,
+        });
+
+        let mut above = Vec::with_capacity((level.len() + 1) / 2);
+        let mut i = 0usize;
+        while i < level.len() {
+            let left = &level[i];
+            let right = if i + 1 < level.len() {
+                &level[i + 1]
+            } else {
+                left
+            };
+            above.push(shred_merkle_node(left, right));
+            i += 2;
+        }
+        level = above;
+        idx >>= 1;
+    }
+
+    Some((branch, level[0]))
+}
+
+/// Verifies a 20-byte-truncated SHA-256 `blockIdBranch`, returning the reconstructed 32-byte root.
+pub fn verify_block_id_branch(leaf: &[u8; 32], branch: &[BlockIdBranchStep]) -> [u8; 32] {
+    let mut cur = *leaf;
+    for step in branch {
+        cur = if step.is_right {
+            shred_merkle_node(&cur, &step.sibling)
+        } else {
+            shred_merkle_node(&step.sibling, &cur)
+        };
+    }
+    cur
+}
+
+// ============================================================================
+// Deterministic Process Ed25519 Attestation Signer (`ProofSigner`)
+// ============================================================================
+
+/// Non-repudiable Ed25519 signer for Tier-2 (`FRAUD_PROVABLE_ATTESTATION`) Blood receipts.
+/// Its 32-byte public key is published in `blood_getEpochValidators` and `/v1/proof/epoch`.
+#[derive(Clone)]
+pub struct ProofSigner {
+    seed: [u8; 32],
+    pubkey: [u8; 32],
+    pubkey_b58: String,
+}
+
+impl ProofSigner {
+    /// Constructs a `ProofSigner` from an explicit 32-byte Ed25519 seed.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let pubkey = ed25519_public_key(&seed);
+        let pubkey_b58 = encode_pubkey(&pubkey);
+        Self {
+            seed,
+            pubkey,
+            pubkey_b58,
+        }
+    }
+
+    /// Loads or derives the deterministic Ed25519 attestation keypair:
+    /// 1. `BLOOD_PROOF_SIGNING_SEED` env var (64-char hex or Base58 32-byte seed), if set.
+    /// 2. Persisted `CF_META["proof_signer_seed"]` in `db`, or deterministic SHA-256 over the
+    ///    canonical DB path (persisted once so the key remains identical across restarts).
+    pub fn from_db(db: &StateDb) -> Self {
+        if let Ok(raw) = std::env::var("BLOOD_PROOF_SIGNING_SEED") {
+            let trimmed = raw.trim();
+            if let Some(seed) = decode_seed_str(trimmed) {
+                return Self::from_seed(seed);
+            }
+        }
+        if let Ok(seed) = db.get_or_create_proof_signer_seed() {
+            return Self::from_seed(seed);
+        }
+        let fallback = sha256(b"BLOOD_PROOF_PROCESS_SIGNER_FALLBACK_V1");
+        Self::from_seed(fallback)
+    }
+
+    #[inline]
+    pub fn pubkey(&self) -> &[u8; 32] {
+        &self.pubkey
+    }
+
+    #[inline]
+    pub fn pubkey_base58(&self) -> &str {
+        &self.pubkey_b58
+    }
+
+    /// Signs a canonical message digest and returns `(payload_hash, signature)`.
+    pub fn sign_receipt(&self, canonical_payload: &[u8]) -> ([u8; 32], [u8; 64]) {
+        let payload_hash = sha256_multi(&[RECEIPT_DOMAIN_PREFIX, canonical_payload]);
+        let sig = ed25519_sign(&self.seed, &payload_hash);
+        (payload_hash, sig)
+    }
+}
+
+fn decode_seed_str(s: &str) -> Option<[u8; 32]> {
+    if s.len() == 64 {
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = hex_nibble(s.as_bytes()[i * 2])?;
+            let lo = hex_nibble(s.as_bytes()[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        return Some(out);
+    }
+    let decoded = bs58::decode(s).into_vec().ok()?;
+    if decoded.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&decoded);
+        return Some(out);
+    }
+    None
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex_str.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex_str.len() / 2);
+    let bytes = hex_str.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ============================================================================
+// Tier-1 (`L1_CRYPTOGRAPHIC_PROOF`) & Tier-2 (`FRAUD_PROVABLE_ATTESTATION`) Builders
+// ============================================================================
+
+/// Builds a Tier-1 `L1_CRYPTOGRAPHIC_PROOF` JSON object for a stored `CF_PROOFS` block record.
+pub fn build_tier1_block_proof_json(
+    db: &StateDb,
+    record: &StoredBlockProof,
+    kind: &str,
+    requested_fec_index: usize,
+    epoch_bls: Option<&EpochBlsSet>,
+    tx_meta: Option<&StoredTx>,
+) -> Value {
+    let fec_count = record.fec_sets.len();
+    let fec_index = if fec_count == 0 {
+        0
+    } else {
+        requested_fec_index.min(fec_count - 1)
+    };
+
+    let (fec_root, fec_seal, fec_seal_verified, branch_steps, branch_verified, tree_mode) =
+        if let Some(fec) = record.fec_sets.get(fec_index) {
+            let roots: Vec<[u8; 32]> = record.fec_sets.iter().map(|f| f.fec_root).collect();
+            let seal_ok = record.leader != [0u8; 32]
+                && ed25519_verify(&record.leader, &fec.fec_root, &fec.fec_seal);
+
+            // Resolve exact blockId tree mode (parent-tied shred tree vs roots-only shred tree vs single/last FEC).
+            let parent_id_opt = if record.parent_slot > 0 {
+                db.get_block_proof(record.parent_slot)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.block_id)
+            } else {
+                None
+            };
+
+            let mut chosen_branch: Vec<BlockIdBranchStep> = Vec::new();
+            let mut chosen_verified = false;
+            let mut chosen_mode = "shred_merkle_20";
+
+            if let Some(parent_id) = parent_id_opt {
+                let mut parent_leaves = Vec::with_capacity(roots.len() + 1);
+                parent_leaves.extend_from_slice(&roots);
+                parent_leaves.push(parent_tie_leaf(
+                    record.parent_slot,
+                    &parent_id,
+                    roots.len() as u32,
+                ));
+                if let Some((br, root)) = build_shred_merkle_branch(&parent_leaves, fec_index) {
+                    if root == record.block_id {
+                        chosen_verified = verify_block_id_branch(&fec.fec_root, &br) == record.block_id;
+                        chosen_branch = br;
+                        chosen_mode = "shred_merkle_20_parent_tied";
+                    }
+                }
+            }
+
+            if !chosen_verified {
+                if let Some((br, root)) = build_shred_merkle_branch(&roots, fec_index) {
+                    let ok = root == record.block_id
+                        && verify_block_id_branch(&fec.fec_root, &br) == record.block_id;
+                    chosen_branch = br;
+                    chosen_verified = ok;
+                    chosen_mode = if ok {
+                        "shred_merkle_20"
+                    } else if record.block_id == fec.fec_root {
+                        chosen_branch.clear();
+                        chosen_verified = true;
+                        "direct_fec_root"
+                    } else {
+                        "shred_merkle_20_unmatched_parent_leaf"
+                    };
+                }
+            }
+
+            (
+                encode_pubkey(&fec.fec_root),
+                encode_signature(&fec.fec_seal),
+                seal_ok,
+                chosen_branch,
+                chosen_verified,
+                chosen_mode,
+            )
+        } else {
+            (
+                encode_pubkey(&[0u8; 32]),
+                encode_signature(&[0u8; 64]),
+                false,
+                Vec::new(),
+                false,
+                "no_fec_sets",
+            )
+        };
+
+    let branch_json: Vec<Value> = branch_steps
+        .iter()
+        .map(|s| {
+            json!({
+                "sibling": bs58::encode(&s.sibling).into_string(),
+                "siblingHex": encode_hex(&s.sibling),
+                "isRight": s.is_right,
+            })
+        })
+        .collect();
+
+    let mut obj = json!({
+        "tier": PROOF_TIER_L1,
+        "kind": kind,
+        "slot": record.slot,
+        "parentSlot": record.parent_slot,
+        "madeMs": record.made_ms,
+        "leader": encode_pubkey(&record.leader),
+        "blockId": encode_pubkey(&record.block_id),
+        "bankHash": encode_pubkey(&record.bank_hash),
+        "lastBlockhash": encode_pubkey(&record.last_blockhash),
+        "sigCount": record.sig_count,
+        "fecCount": fec_count,
+        "fecIndex": fec_index,
+        "fecRoot": fec_root,
+        "fecSeal": fec_seal,
+        "fecSealVerified": fec_seal_verified,
+        "blockIdBranch": branch_json,
+        "blockIdBranchVerified": branch_verified,
+        "blockIdTreeMode": tree_mode,
+        "epoch": epoch_bls.map(|e| e.epoch),
+        "epochValidatorSetRoot": epoch_bls.map(|e| encode_pubkey(&e.epoch_validator_set_root)),
+    });
+
+    if let Some(tx) = tx_meta {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "txSignature".to_string(),
+                json!(encode_signature(&tx.signature)),
+            );
+            map.insert("txIndex".to_string(), json!(tx.tx_index));
+            map.insert("txHash".to_string(), json!(encode_pubkey(&sha256(&tx.raw))));
+            map.insert("blockTime".to_string(), json!(tx.block_time));
+            map.insert("fee".to_string(), json!(tx.fee));
+        }
+    }
+
+    obj
+}
+
+/// Builds an honest Tier-2 fallback receipt when a block exists in `CF_BLOCKS` but is outside the
+/// rolling 20,000-slot `CF_PROOFS` window.
+pub fn build_unanchored_block_fallback_json(
+    block: &StoredBlock,
+    signer: &ProofSigner,
+    tx_meta: Option<&StoredTx>,
+) -> Value {
+    let ts_ms = now_unix_ms();
+    let mut payload = Vec::with_capacity(96);
+    payload.extend_from_slice(b"block_fallback:");
+    payload.extend_from_slice(&block.slot.to_le_bytes());
+    payload.extend_from_slice(&block.parent_slot.to_le_bytes());
+    payload.extend_from_slice(block.blockhash.as_bytes());
+    payload.extend_from_slice(&ts_ms.to_le_bytes());
+    let (payload_hash, sig) = signer.sign_receipt(&payload);
+
+    let mut obj = json!({
+        "tier": PROOF_TIER_ATTESTATION,
+        "kind": if tx_meta.is_some() { "tx" } else { "block" },
+        "slot": block.slot,
+        "parentSlot": block.parent_slot,
+        "lastBlockhash": block.blockhash,
+        "txCount": block.tx_count,
+        "l1BlockProof": Value::Null,
+        "l1BoundaryNote": "Slot is outside rolling 20,000-slot CF_PROOFS window (or BTAP_TYPE_BLOCK_PROOF not yet observed); returning non-repudiable Blood Ed25519 receipt without fabricating L1 FEC proofs",
+        "receipt": {
+            "version": 1,
+            "attestationPubkey": signer.pubkey_base58(),
+            "payloadHash": encode_pubkey(&payload_hash),
+            "signature": encode_signature(&sig),
+            "timestampMs": ts_ms,
+            "verified": ed25519_verify(signer.pubkey(), &payload_hash, &sig),
+        }
+    });
+
+    if let Some(tx) = tx_meta {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "txSignature".to_string(),
+                json!(encode_signature(&tx.signature)),
+            );
+            map.insert("txIndex".to_string(), json!(tx.tx_index));
+            map.insert("txHash".to_string(), json!(encode_pubkey(&sha256(&tx.raw))));
+        }
+    }
+
+    obj
+}
+
+/// Computes deterministic SHA-256 commitment over an account's stored fields.
+pub fn compute_account_commitment(pubkey: &[u8; 32], slot: u64, acct: Option<&StoredAccount>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"BLOOD_ACCOUNT_STATE_V1");
+    h.update(pubkey);
+    h.update(&slot.to_le_bytes());
+    match acct {
+        Some(a) if a.lamports > 0 => {
+            h.update(&[1u8]);
+            h.update(&a.slot.to_le_bytes());
+            h.update(&a.lamports.to_le_bytes());
+            h.update(&a.owner);
+            h.update(&[u8::from(a.executable)]);
+            h.update(&a.rent_epoch.to_le_bytes());
+            h.update(&(a.data.len() as u64).to_le_bytes());
+            h.update(&a.data);
+        }
+        _ => {
+            h.update(&[0u8]);
+        }
+    }
+    h.finalize()
+}
+
+/// Builds a brutally honest Tier-2 (`FRAUD_PROVABLE_ATTESTATION`) proof for an account or balance,
+/// NEVER fabricating an L1 `AccountsLtHash` inclusion proof.
+pub fn build_tier2_account_proof_json(
+    db: &StateDb,
+    signer: &ProofSigner,
+    pubkey: &[u8; 32],
+    acct: Option<&StoredAccount>,
+    head_slot: u64,
+    epoch_bls: Option<&EpochBlsSet>,
+) -> Value {
+    let eff_slot = acct.map(|a| head_slot.max(a.slot)).unwrap_or(head_slot);
+    let account_hash = compute_account_commitment(pubkey, eff_slot, acct);
+
+    // Most recent indexed signature touching this pubkey.
+    let last_write = db
+        .get_signatures_for_address(pubkey, 1, None, None)
+        .ok()
+        .and_then(|mut v| v.pop());
+    let last_write_sig = last_write.as_ref().map(|e| encode_signature(&e.signature));
+    let last_write_slot = last_write.as_ref().map(|e| e.slot);
+
+    // Attach Tier-1 L1 block anchor (prefer account's last-write slot, then account slot, then latest CF_PROOFS slot).
+    let anchor_record = last_write_slot
+        .and_then(|s| db.get_block_proof(s).ok().flatten())
+        .or_else(|| acct.and_then(|a| db.get_block_proof(a.slot).ok().flatten()))
+        .or_else(|| db.get_block_proof(eff_slot).ok().flatten())
+        .or_else(|| db.get_latest_block_proof().ok().flatten());
+
+    let l1_block_anchor = anchor_record
+        .as_ref()
+        .map(|rec| build_tier1_block_proof_json(db, rec, "block", 0, epoch_bls, None));
+
+    let anchor_block_id = anchor_record
+        .as_ref()
+        .map(|r| r.block_id)
+        .unwrap_or([0u8; 32]);
+    let anchor_bank_hash = anchor_record
+        .as_ref()
+        .map(|r| r.bank_hash)
+        .unwrap_or([0u8; 32]);
+    let anchor_slot = anchor_record.as_ref().map(|r| r.slot).unwrap_or(0);
+
+    let ts_ms = now_unix_ms();
+    let mut receipt_payload = Vec::with_capacity(224);
+    receipt_payload.extend_from_slice(pubkey);
+    receipt_payload.extend_from_slice(&eff_slot.to_le_bytes());
+    receipt_payload.extend_from_slice(&account_hash);
+    receipt_payload.extend_from_slice(&anchor_slot.to_le_bytes());
+    receipt_payload.extend_from_slice(&anchor_block_id);
+    receipt_payload.extend_from_slice(&anchor_bank_hash);
+    if let Some(ref lw) = last_write {
+        receipt_payload.push(1);
+        receipt_payload.extend_from_slice(&lw.signature);
+    } else {
+        receipt_payload.push(0);
+    }
+    receipt_payload.extend_from_slice(&ts_ms.to_le_bytes());
+
+    let (payload_hash, sig) = signer.sign_receipt(&receipt_payload);
+    let sig_verified = ed25519_verify(signer.pubkey(), &payload_hash, &sig);
+
+    let (exists, lamports, owner, executable, space, account_slot, sure, stale) = match acct {
+        Some(a) if a.lamports > 0 => (
+            true,
+            a.lamports,
+            Some(encode_pubkey(&a.owner)),
+            a.executable,
+            a.data.len(),
+            Some(a.slot),
+            a.sure,
+            a.stale,
+        ),
+        Some(a) => (false, 0, None, false, 0, Some(a.slot), a.sure, a.stale),
+        None => (false, 0, None, false, 0, None, db.is_snapshot_ready(), false),
+    };
+
+    json!({
+        "tier": PROOF_TIER_ATTESTATION,
+        "kind": "account",
+        "pubkey": encode_pubkey(pubkey),
+        "slot": eff_slot,
+        "exists": exists,
+        "lamports": lamports,
+        "owner": owner,
+        "executable": executable,
+        "space": space,
+        "accountSlot": account_slot,
+        "sure": sure,
+        "stale": stale,
+        "accountHash": encode_pubkey(&account_hash),
+        "l1BoundaryNote": L1_BOUNDARY_NOTE,
+        "lastWriteSig": last_write_sig,
+        "lastWriteSlot": last_write_slot,
+        "l1BlockAnchor": l1_block_anchor,
+        "receipt": {
+            "version": 1,
+            "algorithm": "Ed25519",
+            "attestationPubkey": signer.pubkey_base58(),
+            "payloadHash": encode_pubkey(&payload_hash),
+            "signature": encode_signature(&sig),
+            "timestampMs": ts_ms,
+            "verified": sig_verified,
+        },
+        "epoch": epoch_bls.map(|e| e.epoch),
+        "epochValidatorSetRoot": epoch_bls.map(|e| encode_pubkey(&e.epoch_validator_set_root)),
+    })
+}
+
+/// Builds the `/v1/proof/epoch` & `blood_getEpochValidators` JSON payload.
+pub fn build_epoch_validators_json(
+    db: &StateDb,
+    signer: &ProofSigner,
+    epoch_bls: Option<&EpochBlsSet>,
+    limit: Option<usize>,
+) -> Value {
+    let max_validators = limit.unwrap_or(500).clamp(1, 5_000);
+    match epoch_bls {
+        Some(set) => {
+            let bls_stake_bps = if set.total_stake > 0 {
+                (((set.bls_stake as u128) * 10_000) / (set.total_stake as u128)) as u64
+            } else {
+                0
+            };
+            let validators: Vec<Value> = set
+                .validators
+                .iter()
+                .take(max_validators)
+                .enumerate()
+                .map(|(rank, v)| {
+                    json!({
+                        "rank": rank,
+                        "votePubkey": encode_pubkey(&v.vote_pubkey),
+                        "nodePubkey": encode_pubkey(&v.node_pubkey),
+                        "stake": v.stake,
+                        "blsPubkeyHex": encode_hex(&v.bls_pubkey),
+                        "blsPubkeyBase58": bs58::encode(&v.bls_pubkey).into_string(),
+                    })
+                })
+                .collect();
+
+            json!({
+                "ok": true,
+                "epoch": set.epoch,
+                "epochValidatorSetRoot": encode_pubkey(&set.epoch_validator_set_root),
+                "epochValidatorSetRootHex": encode_hex(&set.epoch_validator_set_root),
+                "totalStakeLamports": set.total_stake,
+                "blsStakeLamports": set.bls_stake,
+                "blsStakeCoverageBps": bls_stake_bps,
+                "totalValidators": set.total_validators,
+                "blsValidatorCount": set.validators.len(),
+                "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
+                "attestationPubkey": signer.pubkey_base58(),
+                "attestationAlgorithm": "Ed25519",
+                "proofsStoredCount": db.proofs_count(),
+                "latestProofSlot": db.latest_proof_slot(),
+                "maxStoredProofSlots": crate::db::MAX_STORED_PROOF_SLOTS,
+                "validators": validators,
+            })
+        }
+        None => json!({
+            "ok": true,
+            "epoch": 0,
+            "epochValidatorSetRoot": Value::Null,
+            "epochValidatorSetRootHex": Value::Null,
+            "totalStakeLamports": 0,
+            "blsStakeLamports": 0,
+            "blsStakeCoverageBps": 0,
+            "totalValidators": 0,
+            "blsValidatorCount": 0,
+            "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
+            "attestationPubkey": signer.pubkey_base58(),
+            "attestationAlgorithm": "Ed25519",
+            "proofsStoredCount": db.proofs_count(),
+            "latestProofSlot": db.latest_proof_slot(),
+            "maxStoredProofSlots": crate::db::MAX_STORED_PROOF_SLOTS,
+            "validators": [],
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SYSTEM_PROGRAM_ID;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        assert_eq!(
+            encode_hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            encode_hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            encode_hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn ed25519_matches_official_rfc8032_section_7_1_test_vectors() {
+        // RFC 8032 Section 7.1 TEST 1 (empty message)
+        let seed1: [u8; 32] = decode_hex(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let pk1 = ed25519_public_key(&seed1);
+        assert_eq!(
+            encode_hex(&pk1),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        let sig1 = ed25519_sign(&seed1, b"");
+        assert_eq!(
+            encode_hex(&sig1),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        assert!(ed25519_verify(&pk1, b"", &sig1));
+        assert!(!ed25519_verify(&pk1, b"x", &sig1));
+
+        // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+        let seed2: [u8; 32] = decode_hex(
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let pk2 = ed25519_public_key(&seed2);
+        assert_eq!(
+            encode_hex(&pk2),
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        );
+        let sig2 = ed25519_sign(&seed2, &[0x72]);
+        assert_eq!(
+            encode_hex(&sig2),
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        );
+        assert!(ed25519_verify(&pk2, &[0x72], &sig2));
+
+        // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf82)
+        let seed3: [u8; 32] = decode_hex(
+            "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let pk3 = ed25519_public_key(&seed3);
+        assert_eq!(
+            encode_hex(&pk3),
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+        );
+        let sig3 = ed25519_sign(&seed3, &[0xaf, 0x82]);
+        assert_eq!(
+            encode_hex(&sig3),
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+        );
+        assert!(ed25519_verify(&pk3, &[0xaf, 0x82], &sig3));
+
+        // Tampering any bit in signature must fail verification.
+        let mut bad_sig = sig3;
+        bad_sig[63] ^= 0x01;
+        assert!(!ed25519_verify(&pk3, &[0xaf, 0x82], &bad_sig));
+    }
+
+    #[test]
+    fn block_id_branch_20_byte_truncated_merkle_proof_verifies_every_fec_leaf() {
+        let parent_slot = 380_000_000u64;
+        let parent_id = sha256(b"parent-block-id");
+        let fec_roots: Vec<[u8; 32]> = (0u8..5)
+            .map(|i| sha256(&[b'F', b'E', b'C', i]))
+            .collect();
+
+        // 1. Roots-only tree
+        let root_only = compute_shred_merkle_root(&fec_roots);
+        for (i, leaf) in fec_roots.iter().enumerate() {
+            let (branch, computed) = build_shred_merkle_branch(&fec_roots, i).unwrap();
+            assert_eq!(computed, root_only);
+            assert_eq!(verify_block_id_branch(leaf, &branch), root_only);
+            // Mutated leaf must never match block_id.
+            let mut tampered = *leaf;
+            tampered[0] ^= 0x80;
+            assert_ne!(verify_block_id_branch(&tampered, &branch), root_only);
+        }
+
+        // 2. Parent-tied tree matching `node/shred.blood::block_id`
+        let block_id = compute_block_id_with_parent(&fec_roots, parent_slot, &parent_id);
+        let mut leaves = fec_roots.clone();
+        leaves.push(parent_tie_leaf(parent_slot, &parent_id, fec_roots.len() as u32));
+        for (i, leaf) in fec_roots.iter().enumerate() {
+            let (branch, computed) = build_shred_merkle_branch(&leaves, i).unwrap();
+            assert_eq!(computed, block_id);
+            assert_eq!(verify_block_id_branch(leaf, &branch), block_id);
+        }
+    }
+
+    #[test]
+    fn tier1_and_tier2_proofs_are_honest_and_cryptographically_verified() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let signer = ProofSigner::from_db(&db);
+
+        let leader_seed = [0x42u8; 32];
+        let leader_pk = ed25519_public_key(&leader_seed);
+
+        let parent_id = sha256(b"slot-999-id");
+        let parent_proof = StoredBlockProof {
+            slot: 999,
+            parent_slot: 998,
+            made_ms: 1_750_000_999_000,
+            sig_count: 10,
+            leader: leader_pk,
+            block_id: parent_id,
+            bank_hash: sha256(b"bank-999"),
+            last_blockhash: sha256(b"bh-999"),
+            fec_sets: vec![FecSetProof {
+                fec_root: parent_id,
+                fec_seal: ed25519_sign(&leader_seed, &parent_id),
+            }],
+        };
+        db.put_block_proof(&parent_proof).unwrap();
+
+        let fec_roots = vec![sha256(b"fec-0"), sha256(b"fec-1"), sha256(b"fec-2")];
+        let block_id = compute_block_id_with_parent(&fec_roots, 999, &parent_id);
+        let fec_sets: Vec<FecSetProof> = fec_roots
+            .iter()
+            .map(|r| FecSetProof {
+                fec_root: *r,
+                fec_seal: ed25519_sign(&leader_seed, r),
+            })
+            .collect();
+
+        let proof_1000 = StoredBlockProof {
+            slot: 1000,
+            parent_slot: 999,
+            made_ms: 1_750_001_000_000,
+            sig_count: 77,
+            leader: leader_pk,
+            block_id,
+            bank_hash: sha256(b"bank-1000"),
+            last_blockhash: sha256(b"bh-1000"),
+            fec_sets,
+        };
+        db.put_block_proof(&proof_1000).unwrap();
+
+        // Tier-1 L1 proof verification
+        let tier1 = build_tier1_block_proof_json(&db, &proof_1000, "block", 1, None, None);
+        assert_eq!(tier1["tier"], PROOF_TIER_L1);
+        assert_eq!(tier1["slot"], 1000u64);
+        assert_eq!(tier1["fecIndex"], 1u64);
+        assert_eq!(tier1["fecSealVerified"], true);
+        assert_eq!(tier1["blockIdBranchVerified"], true);
+        assert_eq!(tier1["blockIdTreeMode"], "shred_merkle_20_parent_tied");
+        assert!(!tier1["blockIdBranch"].as_array().unwrap().is_empty());
+
+        // Tier-2 account proof verification
+        let alice = [0x11u8; 32];
+        let acct = StoredAccount {
+            slot: 1000,
+            lamports: 42_000_000_000,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        db.put_account(&alice, &acct).unwrap();
+
+        let tier2 = build_tier2_account_proof_json(&db, &signer, &alice, Some(&acct), 1000, None);
+        assert_eq!(tier2["tier"], PROOF_TIER_ATTESTATION);
+        assert_eq!(tier2["l1BoundaryNote"], L1_BOUNDARY_NOTE);
+        assert_eq!(tier2["receipt"]["verified"], true);
+        assert_eq!(tier2["receipt"]["attestationPubkey"], signer.pubkey_base58());
+        assert_eq!(tier2["l1BlockAnchor"]["tier"], PROOF_TIER_L1);
+        assert_eq!(tier2["l1BlockAnchor"]["slot"], 1000u64);
+        assert_eq!(tier2["l1BlockAnchor"]["fecSealVerified"], true);
+    }
+}

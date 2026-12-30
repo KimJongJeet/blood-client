@@ -1,0 +1,694 @@
+/// Pure-Blood Sovereign Light Protocol Poseidon Sparse Merkle Tree & ZK-Compression Auditor.
+///
+/// Reuses `svm/crypto_ext.blood`'s 60x-faster precomputed `poseidon_hash` (`t = 3` for binary Merkle
+/// internal nodes, `t = 4` for leaf nullifiers, and `t = 6 / 7` for compressed account leaf hashing).
+///
+/// Components:
+/// - `PoseidonMerkleTree`: Sparse Poseidon binary Merkle tree supporting Light Protocol V1 (depth 26),
+///   Light Protocol V2 (depth 32), and any configurable depth `4..=32` with precomputed zero-subtree
+///   hashes `zero_hashes[0..=depth]` and a 64-entry root history ring.
+/// - `verify_poseidon_proof`: Standalone stateless Merkle inclusion proof verifier.
+/// - `hash_compressed_account`: Exact BN254 Fr modular field reduction + Poseidon leaf hashing.
+/// - `ZkStateLedger`: Multi-tree sovereign ZK-compression state tracker maintaining active compressed
+///   accounts, spent nullifier & nullified-leaf sets, per-tree 64-root history rings, and cryptographic
+///   self-audit (`audit_onchain_root`).
+namespace svm
+
+/// Light Protocol V1 concurrent state Merkle tree depth (`2^26 = 67,108,864` leaves).
+pub const LIGHT_V1_TREE_DEPTH: u64 = 26
+/// Light Protocol V2 batched state Merkle tree depth (`2^32 = 4,294,967,296` leaves).
+pub const LIGHT_V2_TREE_DEPTH: u64 = 32
+/// Minimum configurable Poseidon Merkle tree depth.
+pub const ZK_TREE_MIN_DEPTH: u64 = 4
+/// Maximum configurable Poseidon Merkle tree depth.
+pub const ZK_TREE_MAX_DEPTH: u64 = 32
+/// Number of recent historical roots retained per tree ring buffer.
+pub const ZK_ROOT_HISTORY_LEN: u64 = 64
+
+/// BN254 scalar field prime `r` (LE limbs), shared with Poseidon `Bn254X5`.
+priv const ZK_BN254_FR: [u64; 4] = [
+    0x43e1f593f0000001,
+    0x2833e84879b97091,
+    0xb85045b68181585d,
+    0x30644e72e131a029,
+]
+
+/// Error variants for Poseidon Merkle tree and `ZkStateLedger` operations.
+@derive(Copy, Eq, Show)
+pub enum ZkStateError {
+    /// Requested tree depth is outside the supported `4..=32` range.
+    InvalidDepth
+    /// A 32-byte field input was `>= r_BN254` where a canonical BN254 Fr element was required.
+    NonCanonicalFieldElement
+    /// Tree has reached its full leaf capacity (`2^depth`).
+    TreeFull
+    /// Requested leaf index does not exist (`>= next_index`).
+    LeafOutOfBounds
+    /// Underlying Poseidon permutation rejected malformed inputs.
+    PoseidonFailed
+    /// A tree with the same `tree_id` is already registered in the ledger.
+    TreeAlreadyExists
+    /// Referenced `tree_id` is not registered in the ledger.
+    TreeNotFound
+    /// Referenced compressed account leaf hash is not active in the ledger.
+    AccountNotFound
+    /// Compressed account belongs to a different state tree than the one specified.
+    AccountTreeMismatch
+    /// Attempted to insert a leaf hash that is already active or already nullified.
+    DuplicateLeafHash
+    /// Attempted to nullify a compressed account or nullifier that was already spent (double-spend).
+    DoubleSpendNullifier
+}
+
+/// Detailed result of auditing a sovereignly computed Merkle root against an on-chain root.
+@derive(Copy, Eq, Show)
+pub enum ZkAuditStatus {
+    /// On-chain root equals the latest sovereignly computed root bit-for-bit.
+    ExactMatch
+    /// On-chain root matches a recent root inside the tree's 64-root history ring (not the latest tip).
+    HistoricalMatch
+    /// On-chain root does not match the latest root or any root in the 64-root history ring.
+    Diverged
+    /// `tree_id` is not registered in this ledger.
+    UnknownTree
+}
+
+// ============================================================================
+// Private BN254 Fr Field & Encoding Helpers
+// ============================================================================
+
+@inline(always)
+priv fn zk_u256_ge(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] >= b[0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn zk_u256_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d0, w0) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (d1, w1) = std.u64.borrowing_sub(a[1], b[1], w0)
+    let (d2, w2) = std.u64.borrowing_sub(a[2], b[2], w1)
+    let (d3, _) = std.u64.borrowing_sub(a[3], b[3], w2)
+    [d0, d1, d2, d3]
+}
+
+@inline(always)
+priv fn zk_u256_from_be(b: [u8], at: u64) -> [u64; 4] {
+    [
+        std.bytes.load_u64_be(b, at + 24),
+        std.bytes.load_u64_be(b, at + 16),
+        std.bytes.load_u64_be(b, at + 8),
+        std.bytes.load_u64_be(b, at),
+    ]
+}
+
+@inline(always)
+priv fn zk_u256_store_be(mut out: [u8], at: u64, x: [u64; 4]) {
+    std.bytes.store_u64_le_slice(mut out, at, x[3].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 8, x[2].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 16, x[1].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 24, x[0].swap_bytes())
+}
+
+@inline(always)
+priv fn zk_arr_to_vec(a: [u8; 32]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(32)
+    v.push_bytes(a)
+    v
+}
+
+/// Bijective sparse node key `(level, index)` for depths `<= 32` (`index < 2^32`, `level <= 32`).
+@inline(always)
+priv fn zk_node_key(level: u64, index: u64) -> u64 {
+    (level << 32) | index
+}
+
+/// Returns `true` iff 32-byte big-endian `bytes_be` is strictly less than `r_BN254`.
+pub fn zk_is_canonical_fr(bytes_be: [u8; 32]) -> bool {
+    let v = zk_u256_from_be(bytes_be, 0)
+    !zk_u256_ge(v, ZK_BN254_FR)
+}
+
+/// Reduces an arbitrary 32-byte big-endian unsigned integer strictly modulo `r_BN254`.
+/// Since `2^256 / r_BN254 < 5.3`, at most 5 subtractions are required for exact canonical reduction.
+pub fn zk_reduce_fr_be(bytes_be: [u8; 32]) -> [u8; 32] {
+    let v = zk_u256_from_be(bytes_be, 0)
+    while zk_u256_ge(v, ZK_BN254_FR) {
+        v = zk_u256_sub(v, ZK_BN254_FR)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    zk_u256_store_be(mut out, 0, v)
+    out
+}
+
+/// Encodes a `u64` integer as a 32-byte big-endian BN254 Fr scalar (always `< 2^64 < r_BN254`).
+pub fn zk_u64_to_fr_be(val: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 24, val.swap_bytes())
+    out
+}
+
+/// Computes the 2-input (`t = 3`) big-endian BN254 Poseidon hash of two canonical Fr leaves/nodes.
+/// Hits the zero-allocation compile-time precomputed hot path in `svm/crypto_ext.blood`.
+pub fn poseidon_hash_pair(left: [u8; 32], right: [u8; 32]) -> Option<[u8; 32]> {
+    poseidon_hash([zk_arr_to_vec(left), zk_arr_to_vec(right)], false)
+}
+
+/// Computes the Light Protocol compressed account leaf hash using exact BN254 Fr modular field reduction
+/// followed by BN254 Poseidon hashing:
+/// - When `address_opt` is `.None`: 5-input Poseidon (`t = 6`) over
+///   `[owner mod r, leaf_index, tree_pubkey mod r, lamports, data_hash mod r]`.
+/// - When `address_opt` is `.Some(addr)`: 6-input Poseidon (`t = 7`) over
+///   `[owner mod r, leaf_index, tree_pubkey mod r, addr mod r, lamports, data_hash mod r]`.
+/// Domain separation between `.None` and `.Some([0; 32])` is guaranteed by the distinct Poseidon widths.
+pub fn hash_compressed_account(
+    owner: [u8; 32],
+    leaf_index: u64,
+    tree_pubkey: [u8; 32],
+    address_opt: Option<[u8; 32]>,
+    lamports: u64,
+    data_hash: [u8; 32],
+) -> [u8; 32] {
+    let owner_fr = zk_reduce_fr_be(owner)
+    let idx_fr = zk_u64_to_fr_be(leaf_index)
+    let tree_fr = zk_reduce_fr_be(tree_pubkey)
+    let lamports_fr = zk_u64_to_fr_be(lamports)
+    let data_fr = zk_reduce_fr_be(data_hash)
+
+    let inputs = Vec.with_capacity<Vec<u8>>(6)
+    inputs.push(zk_arr_to_vec(owner_fr))
+    inputs.push(zk_arr_to_vec(idx_fr))
+    inputs.push(zk_arr_to_vec(tree_fr))
+    if address_opt is .Some(addr) {
+        inputs.push(zk_arr_to_vec(zk_reduce_fr_be(addr)))
+    }
+    inputs.push(zk_arr_to_vec(lamports_fr))
+    inputs.push(zk_arr_to_vec(data_fr))
+    poseidon_hash(inputs, false) ?? [0u8; 32]
+}
+
+/// Computes the domain-separated Poseidon leaf nullifier (`t = 4` hot path):
+/// `Poseidon(leaf_hash, leaf_index, tree_pubkey mod r)`.
+/// Returns `.None` if `leaf_hash` is not a canonical BN254 Fr scalar.
+pub fn compute_leaf_nullifier(
+    leaf_hash: [u8; 32],
+    leaf_index: u64,
+    tree_pubkey: [u8; 32],
+) -> Option<[u8; 32]> {
+    if !zk_is_canonical_fr(leaf_hash) { return .None }
+    let idx_fr = zk_u64_to_fr_be(leaf_index)
+    let tree_fr = zk_reduce_fr_be(tree_pubkey)
+    poseidon_hash([zk_arr_to_vec(leaf_hash), zk_arr_to_vec(idx_fr), zk_arr_to_vec(tree_fr)], false)
+}
+
+// ============================================================================
+// 64-Entry Root History Ring Buffer
+// ============================================================================
+
+/// Fixed-capacity ring buffer storing the last 64 Merkle roots of a state tree.
+pub struct RootHistoryRing {
+    roots: [[u8; 32]; 64]
+    head: u64
+    len: u64
+    seq: u64
+}
+
+/// Creates a new root history ring seeded with `initial_root`.
+pub fn RootHistoryRing.new(initial_root: [u8; 32]) -> RootHistoryRing {
+    let roots: [[u8; 32]; 64] = [[0u8; 32]; 64]
+    roots[0] = initial_root
+    RootHistoryRing { roots, head: 1, len: 1, seq: 1 }
+}
+
+/// Appends `root` to the ring buffer, evicting the oldest root once 64 entries are recorded.
+pub fn RootHistoryRing.push(mut r: RootHistoryRing, root: [u8; 32]) {
+    r.roots[r.head] = root
+    r.head = (r.head + 1) % ZK_ROOT_HISTORY_LEN
+    if r.len < ZK_ROOT_HISTORY_LEN { r.len += 1 }
+    r.seq += 1
+}
+
+/// Returns the most recently recorded root in the ring.
+pub fn RootHistoryRing.latest(r: RootHistoryRing) -> [u8; 32] {
+    let last = (r.head + ZK_ROOT_HISTORY_LEN - 1) % ZK_ROOT_HISTORY_LEN
+    r.roots[last]
+}
+
+/// Returns `true` iff `root` is present within the last `min(seq, 64)` recorded roots.
+pub fn RootHistoryRing.contains(r: RootHistoryRing, root: [u8; 32]) -> bool {
+    for i in 0..r.len {
+        let idx = (r.head + ZK_ROOT_HISTORY_LEN - 1 - i) % ZK_ROOT_HISTORY_LEN
+        if std.bytes.eq(r.roots[idx], root) { return true }
+    }
+    false
+}
+
+/// Returns the current number of roots stored in the ring (`1..=64`).
+pub fn RootHistoryRing.len(r: RootHistoryRing) -> u64 { r.len }
+
+/// Returns the total monotonic number of roots ever pushed into the ring.
+pub fn RootHistoryRing.seq(r: RootHistoryRing) -> u64 { r.seq }
+
+// ============================================================================
+// Poseidon Sparse Merkle Tree & Stateless Inclusion Proof Verifier
+// ============================================================================
+
+/// Merkle inclusion proof for a leaf in a Poseidon binary Merkle tree.
+pub struct PoseidonProof {
+    root: [u8; 32]
+    leaf: [u8; 32]
+    leaf_index: u64
+    siblings: Vec<[u8; 32]>
+}
+
+/// Deep copy of a `PoseidonProof`.
+pub fn PoseidonProof.duplicate(p: PoseidonProof) -> PoseidonProof {
+    let sibs = Vec.with_capacity<[u8; 32]>(p.siblings.len())
+    for i in 0..p.siblings.len() { sibs.push(p.siblings[i]) }
+    PoseidonProof { root: p.root, leaf: p.leaf, leaf_index: p.leaf_index, siblings: move sibs }
+}
+
+/// Standalone stateless verifier for a `PoseidonProof`.
+/// Validates depth (`4..=32`), leaf index range (`< 2^depth`), BN254 Fr canonicality of `leaf`,
+/// `root`, and every sibling, and recomputes the root bottom-up via `poseidon_hash_pair`.
+pub fn verify_poseidon_proof(proof: PoseidonProof) -> bool {
+    let depth = proof.siblings.len()
+    if depth < ZK_TREE_MIN_DEPTH || depth > ZK_TREE_MAX_DEPTH { return false }
+    let max_leaves = 1u64 << depth
+    if proof.leaf_index >= max_leaves { return false }
+    if !zk_is_canonical_fr(proof.leaf) || !zk_is_canonical_fr(proof.root) { return false }
+
+    let cur = proof.leaf
+    let idx = proof.leaf_index
+    for level in 0..depth {
+        let sib = proof.siblings[level]
+        if !zk_is_canonical_fr(sib) { return false }
+        let next = if (idx & 1) == 0 {
+            poseidon_hash_pair(cur, sib)
+        } else {
+            poseidon_hash_pair(sib, cur)
+        }
+        let .Some(hashed) = next else { return false }
+        cur = hashed
+        idx = idx >> 1
+    }
+    std.bytes.eq(cur, proof.root)
+}
+
+/// Sparse Poseidon binary Merkle tree supporting depths `4..=32` (Light Protocol V1 depth 26, V2 depth 32).
+/// Stores only populated nodes in a sparse map keyed by `(level << 32) | index` and fills missing subtrees
+/// from precomputed `zero_hashes[0..=depth]`.
+pub struct PoseidonMerkleTree {
+    depth: u64
+    next_index: u64
+    root: [u8; 32]
+    zero_hashes: Vec<[u8; 32]>
+    nodes: std.Map<u64, [u8; 32]>
+    root_history: RootHistoryRing
+}
+
+/// Internal constructor for a validated depth `4..=32`.
+priv fn zk_tree_build(depth: u64) -> PoseidonMerkleTree {
+    let zeros = Vec.with_capacity<[u8; 32]>(depth + 1)
+    let cur: [u8; 32] = [0u8; 32]
+    zeros.push(cur)
+    for _ in 0..depth {
+        cur = poseidon_hash_pair(cur, cur) ?? [0u8; 32]
+        zeros.push(cur)
+    }
+    let root = zeros[depth]
+    PoseidonMerkleTree {
+        depth,
+        next_index: 0,
+        root,
+        zero_hashes: move zeros,
+        nodes: std.Map.new<u64, [u8; 32]>(),
+        root_history: RootHistoryRing.new(root),
+    }
+}
+
+/// Creates a new empty `PoseidonMerkleTree` of depth `depth` (`4..=32`), precomputing `zero_hashes[0..=depth]`.
+pub fn PoseidonMerkleTree.new(depth: u64) -> Result<PoseidonMerkleTree, ZkStateError> {
+    if depth < ZK_TREE_MIN_DEPTH || depth > ZK_TREE_MAX_DEPTH {
+        return .Err(.InvalidDepth)
+    }
+    .Ok(zk_tree_build(depth))
+}
+
+/// Creates a new empty Light Protocol V1 state Merkle tree (depth 26).
+pub fn PoseidonMerkleTree.new_v1() -> PoseidonMerkleTree {
+    zk_tree_build(LIGHT_V1_TREE_DEPTH)
+}
+
+/// Creates a new empty Light Protocol V2 state Merkle tree (depth 32).
+pub fn PoseidonMerkleTree.new_v2() -> PoseidonMerkleTree {
+    zk_tree_build(LIGHT_V2_TREE_DEPTH)
+}
+
+/// Returns the current Merkle root of the tree.
+pub fn PoseidonMerkleTree.root(t: PoseidonMerkleTree) -> [u8; 32] { t.root }
+
+/// Returns the configured depth (`4..=32`) of the tree.
+pub fn PoseidonMerkleTree.depth(t: PoseidonMerkleTree) -> u64 { t.depth }
+
+/// Returns the number of leaves appended so far (also the next leaf index).
+pub fn PoseidonMerkleTree.leaf_count(t: PoseidonMerkleTree) -> u64 { t.next_index }
+
+/// Returns the precomputed zero-subtree hash at `level` (`0..=depth`), or `.None` if out of range.
+pub fn PoseidonMerkleTree.zero_hash(t: PoseidonMerkleTree, level: u64) -> Option<[u8; 32]> {
+    if level > t.depth { return .None }
+    .Some(t.zero_hashes[level])
+}
+
+/// Returns the current leaf value at `leaf_index` (`< next_index`), or `.None` if out of range.
+pub fn PoseidonMerkleTree.leaf_at(t: PoseidonMerkleTree, leaf_index: u64) -> Option<[u8; 32]> {
+    if leaf_index >= t.next_index { return .None }
+    .Some(t.nodes.lookup(zk_node_key(0, leaf_index)) ?? t.zero_hashes[0])
+}
+
+/// Returns `true` iff `root` is within this tree's 64-entry root history ring.
+pub fn PoseidonMerkleTree.is_known_root(t: PoseidonMerkleTree, root: [u8; 32]) -> bool {
+    t.root_history.contains(root)
+}
+
+/// Internal path recomputation after writing `leaf_hash` at `leaf_index`.
+priv fn zk_tree_write_path(
+    mut t: PoseidonMerkleTree,
+    leaf_index: u64,
+    leaf_hash: [u8; 32],
+) -> Result<[u8; 32], ZkStateError> {
+    let cur = leaf_hash
+    let idx = leaf_index
+    let _ = t.nodes.insert(zk_node_key(0, idx), cur)
+    for level in 0..t.depth {
+        let sib_idx = idx ^ 1
+        let sib = t.nodes.lookup(zk_node_key(level, sib_idx)) ?? t.zero_hashes[level]
+        let next = if (idx & 1) == 0 {
+            poseidon_hash_pair(cur, sib)
+        } else {
+            poseidon_hash_pair(sib, cur)
+        }
+        let .Some(parent) = next else { return .Err(.PoseidonFailed) }
+        idx = idx >> 1
+        cur = parent
+        let _ = t.nodes.insert(zk_node_key(level + 1, idx), cur)
+    }
+    t.root = cur
+    t.root_history.push(cur)
+    .Ok(cur)
+}
+
+/// Appends a canonical BN254 Fr `leaf_hash` at `next_index`, returning `(leaf_index, new_root)`.
+pub fn PoseidonMerkleTree.append_leaf(
+    mut t: PoseidonMerkleTree,
+    leaf_hash: [u8; 32],
+) -> Result<(u64, [u8; 32]), ZkStateError> {
+    if !zk_is_canonical_fr(leaf_hash) { return .Err(.NonCanonicalFieldElement) }
+    let max_leaves = 1u64 << t.depth
+    if t.next_index >= max_leaves { return .Err(.TreeFull) }
+    let leaf_index = t.next_index
+    let new_root = zk_tree_write_path(mut t, leaf_index, leaf_hash)?
+    t.next_index = leaf_index + 1
+    .Ok((leaf_index, new_root))
+}
+
+/// Updates an already-appended leaf (`leaf_index < next_index`) to `new_leaf_hash` (e.g. `[0u8; 32]` on
+/// nullification), recomputes the path to the root, pushes the new root into the history ring, and returns it.
+pub fn PoseidonMerkleTree.update_leaf(
+    mut t: PoseidonMerkleTree,
+    leaf_index: u64,
+    new_leaf_hash: [u8; 32],
+) -> Result<[u8; 32], ZkStateError> {
+    if leaf_index >= t.next_index { return .Err(.LeafOutOfBounds) }
+    if !zk_is_canonical_fr(new_leaf_hash) { return .Err(.NonCanonicalFieldElement) }
+    zk_tree_write_path(mut t, leaf_index, new_leaf_hash)
+}
+
+/// Builds a Merkle inclusion proof for any appended leaf `leaf_index < next_index` against the current root.
+pub fn PoseidonMerkleTree.get_proof(t: PoseidonMerkleTree, leaf_index: u64) -> Option<PoseidonProof> {
+    if leaf_index >= t.next_index { return .None }
+    let leaf = t.nodes.lookup(zk_node_key(0, leaf_index)) ?? t.zero_hashes[0]
+    let siblings = Vec.with_capacity<[u8; 32]>(t.depth)
+    let idx = leaf_index
+    for level in 0..t.depth {
+        let sib_idx = idx ^ 1
+        let sib = t.nodes.lookup(zk_node_key(level, sib_idx)) ?? t.zero_hashes[level]
+        siblings.push(sib)
+        idx = idx >> 1
+    }
+    .Some(PoseidonProof {
+        root: t.root,
+        leaf,
+        leaf_index,
+        siblings: move siblings,
+    })
+}
+
+// ============================================================================
+// Sovereign ZK-Compression State Ledger & Self-Auditor
+// ============================================================================
+
+/// A Light Protocol compressed account tracked by `ZkStateLedger`.
+pub struct CompressedAccount {
+    owner: [u8; 32]
+    tree_id: [u8; 32]
+    leaf_index: u64
+    address: Option<[u8; 32]>
+    lamports: u64
+    data_hash: [u8; 32]
+    leaf_hash: [u8; 32]
+    slot_created: u64
+    nullified: bool
+}
+
+/// Deep copy of a `CompressedAccount`.
+pub fn CompressedAccount.duplicate(a: CompressedAccount) -> CompressedAccount {
+    CompressedAccount {
+        owner: a.owner,
+        tree_id: a.tree_id,
+        leaf_index: a.leaf_index,
+        address: a.address,
+        lamports: a.lamports,
+        data_hash: a.data_hash,
+        leaf_hash: a.leaf_hash,
+        slot_created: a.slot_created,
+        nullified: a.nullified,
+    }
+}
+
+priv struct ZkTreeEntry {
+    tree_id: [u8; 32]
+    tree: PoseidonMerkleTree
+}
+
+/// Multi-tree sovereign ZK-compression state ledger tracking:
+/// - Registered Poseidon state Merkle trees (each with its own 64-root history ring).
+/// - Active compressed accounts indexed by leaf hash.
+/// - Nullified leaf set and spent Poseidon nullifier set (strict double-spend rejection).
+/// - Cryptographic self-audit comparing local roots against on-chain roots.
+pub struct ZkStateLedger {
+    trees: Vec<ZkTreeEntry>
+    tree_index: std.Map<Key, u64>
+    accounts: Vec<CompressedAccount>
+    active_leaves: std.Map<Key, u64>
+    nullified_leaves: std.Map<Key, u64>
+    spent_nullifiers: std.Map<Key, u64>
+}
+
+/// Creates an empty `ZkStateLedger`.
+pub fn ZkStateLedger.new() -> ZkStateLedger {
+    ZkStateLedger {
+        trees: [],
+        tree_index: std.Map.new<Key, u64>(),
+        accounts: [],
+        active_leaves: std.Map.new<Key, u64>(),
+        nullified_leaves: std.Map.new<Key, u64>(),
+        spent_nullifiers: std.Map.new<Key, u64>(),
+    }
+}
+
+/// Registers a new Poseidon state Merkle tree with configurable depth (`4..=32`) and returns its initial zero root.
+pub fn ZkStateLedger.register_tree(
+    mut l: ZkStateLedger,
+    tree_id: [u8; 32],
+    depth: u64,
+) -> Result<[u8; 32], ZkStateError> {
+    let k = Key { bytes: tree_id }
+    if l.tree_index.contains(k) { return .Err(.TreeAlreadyExists) }
+    let tree = PoseidonMerkleTree.new(depth)?
+    let initial_root = tree.root()
+    let idx = l.trees.len()
+    l.trees.push(ZkTreeEntry { tree_id, tree: move tree })
+    let _ = l.tree_index.insert(k, idx)
+    .Ok(initial_root)
+}
+
+/// Registers a new Light Protocol V1 state Merkle tree (depth 26) and returns its initial zero root.
+pub fn ZkStateLedger.register_tree_v1(mut l: ZkStateLedger, tree_id: [u8; 32]) -> Result<[u8; 32], ZkStateError> {
+    l.register_tree(tree_id, LIGHT_V1_TREE_DEPTH)
+}
+
+/// Registers a new Light Protocol V2 state Merkle tree (depth 32) and returns its initial zero root.
+pub fn ZkStateLedger.register_tree_v2(mut l: ZkStateLedger, tree_id: [u8; 32]) -> Result<[u8; 32], ZkStateError> {
+    l.register_tree(tree_id, LIGHT_V2_TREE_DEPTH)
+}
+
+/// Hashes and appends a new compressed account into `tree_id`, tracking it as active in the ledger.
+/// Returns `(leaf_index, leaf_hash, new_root)`.
+pub fn ZkStateLedger.insert_compressed_account(
+    mut l: ZkStateLedger,
+    tree_id: [u8; 32],
+    owner: [u8; 32],
+    address_opt: Option<[u8; 32]>,
+    lamports: u64,
+    data_hash: [u8; 32],
+    slot: u64,
+) -> Result<(u64, [u8; 32], [u8; 32]), ZkStateError> {
+    let tk = Key { bytes: tree_id }
+    let .Some(t_idx) = l.tree_index.lookup(tk) else { return .Err(.TreeNotFound) }
+    let next_idx = l.trees[t_idx].tree.leaf_count()
+    let max_leaves = 1u64 << l.trees[t_idx].tree.depth()
+    if next_idx >= max_leaves { return .Err(.TreeFull) }
+
+    let leaf_hash = hash_compressed_account(owner, next_idx, tree_id, address_opt, lamports, data_hash)
+    let lk = Key { bytes: leaf_hash }
+    if l.active_leaves.contains(lk) || l.nullified_leaves.contains(lk) {
+        return .Err(.DuplicateLeafHash)
+    }
+
+    let (leaf_index, new_root) = l.trees[t_idx].tree.append_leaf(leaf_hash)?
+    let acc_idx = l.accounts.len()
+    l.accounts.push(CompressedAccount {
+        owner,
+        tree_id,
+        leaf_index,
+        address: address_opt,
+        lamports,
+        data_hash,
+        leaf_hash,
+        slot_created: slot,
+        nullified: false,
+    })
+    let _ = l.active_leaves.insert(lk, acc_idx)
+    .Ok((leaf_index, leaf_hash, new_root))
+}
+
+/// Nullifies an active compressed account in `tree_id`:
+/// - Rejects any double-spend attempt on an already-nullified leaf or spent nullifier with `.Err(.DoubleSpendNullifier)`.
+/// - Marks the account nullified, moves it from active set to nullified + spent-nullifier sets.
+/// - Zeroes the leaf in the state Merkle tree (`[0u8; 32]`) and records the new root in the 64-root history ring.
+/// Returns `(nullifier, new_root)`.
+pub fn ZkStateLedger.nullify_account(
+    mut l: ZkStateLedger,
+    tree_id: [u8; 32],
+    leaf_hash: [u8; 32],
+    slot: u64,
+) -> Result<([u8; 32], [u8; 32]), ZkStateError> {
+    let tk = Key { bytes: tree_id }
+    let .Some(t_idx) = l.tree_index.lookup(tk) else { return .Err(.TreeNotFound) }
+    let lk = Key { bytes: leaf_hash }
+    if l.nullified_leaves.contains(lk) {
+        return .Err(.DoubleSpendNullifier)
+    }
+    let .Some(acc_idx) = l.active_leaves.lookup(lk) else {
+        return .Err(.AccountNotFound)
+    }
+    if !std.bytes.eq(l.accounts[acc_idx].tree_id, tree_id) {
+        return .Err(.AccountTreeMismatch)
+    }
+    if l.accounts[acc_idx].nullified {
+        return .Err(.DoubleSpendNullifier)
+    }
+
+    let leaf_index = l.accounts[acc_idx].leaf_index
+    let .Some(nullifier) = compute_leaf_nullifier(leaf_hash, leaf_index, tree_id) else {
+        return .Err(.PoseidonFailed)
+    }
+    let nk = Key { bytes: nullifier }
+    if l.spent_nullifiers.contains(nk) {
+        return .Err(.DoubleSpendNullifier)
+    }
+
+    let new_root = l.trees[t_idx].tree.update_leaf(leaf_index, [0u8; 32])?
+    l.accounts[acc_idx].nullified = true
+    let _ = l.active_leaves.remove(lk)
+    let _ = l.nullified_leaves.insert(lk, slot)
+    let _ = l.spent_nullifiers.insert(nk, slot)
+    .Ok((nullifier, new_root))
+}
+
+/// Cryptographic self-audit: returns `true` iff `tree_id` is registered and its sovereignly computed
+/// latest Merkle root equals `onchain_root` bit-for-bit.
+pub fn ZkStateLedger.audit_onchain_root(
+    l: ZkStateLedger,
+    tree_id: [u8; 32],
+    onchain_root: [u8; 32],
+) -> bool {
+    let tk = Key { bytes: tree_id }
+    let .Some(t_idx) = l.tree_index.lookup(tk) else { return false }
+    std.bytes.eq(l.trees[t_idx].tree.root(), onchain_root)
+}
+
+/// Detailed cryptographic self-audit distinguishing exact tip match, recent 64-root history match,
+/// state divergence, and unregistered tree IDs.
+pub fn ZkStateLedger.audit_onchain_root_status(
+    l: ZkStateLedger,
+    tree_id: [u8; 32],
+    onchain_root: [u8; 32],
+) -> ZkAuditStatus {
+    let tk = Key { bytes: tree_id }
+    let .Some(t_idx) = l.tree_index.lookup(tk) else { return .UnknownTree }
+    if std.bytes.eq(l.trees[t_idx].tree.root(), onchain_root) {
+        return .ExactMatch
+    }
+    if l.trees[t_idx].tree.is_known_root(onchain_root) {
+        return .HistoricalMatch
+    }
+    .Diverged
+}
+
+/// Returns the current Merkle root for `tree_id`, or `.None` if unregistered.
+pub fn ZkStateLedger.get_root(l: ZkStateLedger, tree_id: [u8; 32]) -> Option<[u8; 32]> {
+    let tk = Key { bytes: tree_id }
+    let t_idx = l.tree_index.lookup(tk)?
+    .Some(l.trees[t_idx].tree.root())
+}
+
+/// Returns `true` iff `root` is inside the 64-root history ring of `tree_id`.
+pub fn ZkStateLedger.is_known_root(l: ZkStateLedger, tree_id: [u8; 32], root: [u8; 32]) -> bool {
+    let tk = Key { bytes: tree_id }
+    let .Some(t_idx) = l.tree_index.lookup(tk) else { return false }
+    l.trees[t_idx].tree.is_known_root(root)
+}
+
+/// Returns a Merkle inclusion proof for `leaf_index` in `tree_id`, or `.None` if tree or leaf does not exist.
+pub fn ZkStateLedger.get_proof(l: ZkStateLedger, tree_id: [u8; 32], leaf_index: u64) -> Option<PoseidonProof> {
+    let tk = Key { bytes: tree_id }
+    let t_idx = l.tree_index.lookup(tk)?
+    l.trees[t_idx].tree.get_proof(leaf_index)
+}
+
+/// Looks up an active (non-nullified) compressed account by its `leaf_hash`.
+pub fn ZkStateLedger.get_active_account(l: ZkStateLedger, leaf_hash: [u8; 32]) -> Option<CompressedAccount> {
+    let lk = Key { bytes: leaf_hash }
+    let acc_idx = l.active_leaves.lookup(lk)?
+    .Some(l.accounts[acc_idx].duplicate())
+}
+
+/// Returns `true` iff `leaf_hash` has been nullified.
+pub fn ZkStateLedger.is_leaf_nullified(l: ZkStateLedger, leaf_hash: [u8; 32]) -> bool {
+    l.nullified_leaves.contains(Key { bytes: leaf_hash })
+}
+
+/// Returns `true` iff `nullifier` has already been spent.
+pub fn ZkStateLedger.is_nullifier_spent(l: ZkStateLedger, nullifier: [u8; 32]) -> bool {
+    l.spent_nullifiers.contains(Key { bytes: nullifier })
+}
+
+/// Returns the number of currently active (unspent) compressed accounts tracked in the ledger.
+pub fn ZkStateLedger.active_count(l: ZkStateLedger) -> u64 { l.active_leaves.len() }
+
+/// Returns the total number of nullified compressed accounts tracked in the ledger.
+pub fn ZkStateLedger.nullified_count(l: ZkStateLedger) -> u64 { l.nullified_leaves.len() }

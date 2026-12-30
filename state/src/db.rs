@@ -37,9 +37,13 @@ const CF_META: &str = "meta";
 const CF_EPOCH_STAKES: &str = "epoch_stakes";
 const CF_PROGRAM_ACCOUNTS: &str = "program_accounts";
 const CF_MINT_HOLDERS: &str = "mint_holders";
+const CF_PROOFS: &str = "proofs";
+
+/// Bounded rolling retention window for `CF_PROOFS` (last 20,000 slots, auto-pruned).
+pub const MAX_STORED_PROOF_SLOTS: u64 = 20_000;
 
 #[allow(dead_code)]
-const ALL_CFS: [&str; 11] = [
+const ALL_CFS: [&str; 12] = [
     CF_ACCOUNTS,
     CF_OWNER_TOKENS,
     CF_OWNER_BY_TOKEN,
@@ -51,6 +55,7 @@ const ALL_CFS: [&str; 11] = [
     CF_EPOCH_STAKES,
     CF_PROGRAM_ACCOUNTS,
     CF_MINT_HOLDERS,
+    CF_PROOFS,
 ];
 
 const MIRROR_PREFIX_STAKE: u8 = 0x01;
@@ -61,6 +66,7 @@ const MIRROR_PREFIX_END: u8 = 0x04;
 const EPOCH_STAKES_KEY_PREFIX: &[u8; 4] = b"estk";
 const EPOCH_VOTE_STAKES_KEY_PREFIX: &[u8; 4] = b"evsk";
 const EPOCH_SCHEDULE_KEY_PREFIX: &[u8; 4] = b"esch";
+const EPOCH_BLS_KEY_PREFIX: &[u8; 4] = b"ebls";
 const EPOCH_STORAGE_VERSION: u8 = 1;
 
 const META_SNAPSHOT_READY: &[u8] = b"snapshot_ready";
@@ -73,6 +79,7 @@ const META_TXS_COUNT: &[u8] = b"txs_count";
 const META_SIGS_COUNT: &[u8] = b"sigs_count";
 const META_STAKE_VOTE_MIRRORED: &[u8] = b"stake_vote_mirrored";
 const META_INDEXES_READY: &[u8] = b"indexes_ready";
+const META_PROOF_SIGNER_SEED: &[u8] = b"proof_signer_seed";
 
 const HOT_ACCOUNT_SHARDS: usize = 256;
 const HOT_ACCOUNT_SHARD_MASK: usize = HOT_ACCOUNT_SHARDS - 1;
@@ -1026,6 +1033,7 @@ pub struct StateDb {
     path: PathBuf,
     account_write_lock: Mutex<()>,
     block_write_lock: Mutex<()>,
+    proof_write_lock: Mutex<()>,
     hot_accounts: HotAccountCache,
     mint_decimals: MintDecimalsCache,
     owner_tokens_cache: OwnerTokenIndexCache,
@@ -1035,6 +1043,8 @@ pub struct StateDb {
     indexes_ready: AtomicBool,
     snapshot_slot: AtomicU64,
     indexed_slot: AtomicU64,
+    latest_proof_slot: AtomicU64,
+    proofs_count: AtomicU64,
     accounts_count: AtomicU64,
     owner_tokens_count: AtomicU64,
     blocks_count: AtomicU64,
@@ -1207,10 +1217,33 @@ impl StateDb {
                 CF_MINT_HOLDERS,
                 make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4),
             ),
+            ColumnFamilyDescriptor::new(
+                CF_PROOFS,
+                make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4),
+            ),
         ];
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)
             .with_context(|| format!("failed to open rocksdb at {}", path.display()))?;
+
+        let (latest_proof_slot, proofs_count) = {
+            let cf_proofs = db
+                .cf_handle(CF_PROOFS)
+                .ok_or_else(|| anyhow!("missing proofs column family"))?;
+            let mut latest = 0u64;
+            let mut count = 0u64;
+            for item in db.iterator_cf(&cf_proofs, IteratorMode::Start) {
+                let (k, _) = item?;
+                if k.len() == 8 {
+                    let s = u64::from_be_bytes(k.as_ref().try_into().unwrap());
+                    if s > latest {
+                        latest = s;
+                    }
+                    count += 1;
+                }
+            }
+            (latest, count)
+        };
 
         let (
             snapshot_ready,
@@ -1271,6 +1304,7 @@ impl StateDb {
             path: path.to_path_buf(),
             account_write_lock: Mutex::new(()),
             block_write_lock: Mutex::new(()),
+            proof_write_lock: Mutex::new(()),
             hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
             mint_decimals: MintDecimalsCache::new(),
             owner_tokens_cache: OwnerTokenIndexCache::new_with_budget_mb(owner_token_cache_mb),
@@ -1280,6 +1314,8 @@ impl StateDb {
             indexes_ready: AtomicBool::new(indexes_ready),
             snapshot_slot: AtomicU64::new(snapshot_slot),
             indexed_slot: AtomicU64::new(indexed_slot),
+            latest_proof_slot: AtomicU64::new(latest_proof_slot),
+            proofs_count: AtomicU64::new(proofs_count),
             accounts_count: AtomicU64::new(accounts_count),
             owner_tokens_count: AtomicU64::new(owner_tokens_count),
             blocks_count: AtomicU64::new(blocks_count),
@@ -3178,6 +3214,224 @@ impl StateDb {
         self.stake_vote_mirrored.load(Ordering::Acquire)
     }
 
+    /// Persists the SIMD-0357 stake-ranked `EpochBlsSet` for `epoch` into `CF_EPOCH_STAKES`.
+    pub fn put_epoch_bls_validators(
+        &self,
+        epoch: u64,
+        set: &crate::manifest::EpochBlsSet,
+    ) -> Result<()> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_BLS_KEY_PREFIX, epoch);
+        let mut buf = Vec::with_capacity(
+            1 + 8 + 8 + 4 + 32 + 4 + set.validators.len() * crate::manifest::BBLS_RECORD_LEN,
+        );
+        buf.push(EPOCH_STORAGE_VERSION);
+        buf.extend_from_slice(&set.total_stake.to_le_bytes());
+        buf.extend_from_slice(&set.bls_stake.to_le_bytes());
+        buf.extend_from_slice(&(set.total_validators as u32).to_le_bytes());
+        buf.extend_from_slice(&set.epoch_validator_set_root);
+        buf.extend_from_slice(&(set.validators.len() as u32).to_le_bytes());
+        for v in &set.validators {
+            buf.extend_from_slice(&v.vote_pubkey);
+            buf.extend_from_slice(&v.node_pubkey);
+            buf.extend_from_slice(&v.stake.to_le_bytes());
+            buf.extend_from_slice(&v.bls_pubkey);
+        }
+        self.db.put_cf(&cf, key, buf)?;
+        Ok(())
+    }
+
+    /// Reads the cached `EpochBlsSet` for `epoch` from `CF_EPOCH_STAKES`, if present.
+    pub fn get_epoch_bls_validators(
+        &self,
+        epoch: u64,
+    ) -> Result<Option<crate::manifest::EpochBlsSet>> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_BLS_KEY_PREFIX, epoch);
+        let Some(raw) = self.db.get_cf(&cf, key)? else {
+            return Ok(None);
+        };
+        const HEADER: usize = 1 + 8 + 8 + 4 + 32 + 4;
+        if raw.len() < HEADER || raw[0] != EPOCH_STORAGE_VERSION {
+            bail!("invalid epoch BLS record header for epoch {epoch}");
+        }
+        let total_stake = u64::from_le_bytes(raw[1..9].try_into().unwrap());
+        let bls_stake = u64::from_le_bytes(raw[9..17].try_into().unwrap());
+        let total_validators = u32::from_le_bytes(raw[17..21].try_into().unwrap()) as usize;
+        let mut root = [0u8; 32];
+        root.copy_from_slice(&raw[21..53]);
+        let count = u32::from_le_bytes(raw[53..57].try_into().unwrap()) as usize;
+        let expected_len = HEADER
+            .checked_add(
+                count
+                    .checked_mul(crate::manifest::BBLS_RECORD_LEN)
+                    .ok_or_else(|| anyhow!("epoch BLS count overflow"))?,
+            )
+            .ok_or_else(|| anyhow!("epoch BLS length overflow"))?;
+        if raw.len() != expected_len {
+            bail!(
+                "corrupted epoch BLS record for epoch {epoch}: expected {expected_len}, got {}",
+                raw.len()
+            );
+        }
+        let mut validators = Vec::with_capacity(count);
+        let mut pos = HEADER;
+        for _ in 0..count {
+            let mut vote_pubkey = [0u8; 32];
+            let mut node_pubkey = [0u8; 32];
+            let mut bls_pubkey = [0u8; 48];
+            vote_pubkey.copy_from_slice(&raw[pos..pos + 32]);
+            node_pubkey.copy_from_slice(&raw[pos + 32..pos + 64]);
+            let stake = u64::from_le_bytes(raw[pos + 64..pos + 72].try_into().unwrap());
+            bls_pubkey.copy_from_slice(&raw[pos + 72..pos + 120]);
+            pos += crate::manifest::BBLS_RECORD_LEN;
+            validators.push(crate::manifest::EpochBlsValidator {
+                vote_pubkey,
+                node_pubkey,
+                stake,
+                bls_pubkey,
+            });
+        }
+        Ok(Some(crate::manifest::EpochBlsSet {
+            epoch,
+            total_stake,
+            bls_stake,
+            total_validators,
+            validators,
+            epoch_validator_set_root: root,
+        }))
+    }
+
+    /// Loads or deterministically derives and persists the 32-byte Ed25519 attestation signing seed
+    /// in `CF_META["proof_signer_seed"]` so Blood Tier-2 receipts use a stable identity across restarts.
+    pub fn get_or_create_proof_signer_seed(&self) -> Result<[u8; 32]> {
+        let cf_meta = self.cf(CF_META)?;
+        if let Some(raw) = self.db.get_cf(&cf_meta, META_PROOF_SIGNER_SEED)? {
+            if raw.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&raw);
+                return Ok(seed);
+            }
+        }
+        let path_str = self.path.to_string_lossy();
+        let seed = crate::proof::sha256_multi(&[
+            b"BLOOD_PROOF_ATTESTATION_KEY_V1",
+            path_str.as_bytes(),
+        ]);
+        let _guard = self
+            .proof_write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db proof write lock poisoned"))?;
+        if let Some(raw) = self.db.get_cf(&cf_meta, META_PROOF_SIGNER_SEED)? {
+            if raw.len() == 32 {
+                let mut existing = [0u8; 32];
+                existing.copy_from_slice(&raw);
+                return Ok(existing);
+            }
+        }
+        self.db.put_cf(&cf_meta, META_PROOF_SIGNER_SEED, seed)?;
+        Ok(seed)
+    }
+
+    /// Persists a `BTAP_TYPE_BLOCK_PROOF` record into rolling `CF_PROOFS` and auto-prunes entries
+    /// older than the bounded `MAX_STORED_PROOF_SLOTS` (20,000-slot) window. Returns number of pruned slots.
+    pub fn put_block_proof(&self, proof: &crate::proof::StoredBlockProof) -> Result<u64> {
+        self.put_block_proof_with_cap(proof, MAX_STORED_PROOF_SLOTS)
+    }
+
+    /// Internal rolling `CF_PROOFS` writer with configurable retention window for fast unit testing.
+    pub(crate) fn put_block_proof_with_cap(
+        &self,
+        proof: &crate::proof::StoredBlockProof,
+        max_slots: u64,
+    ) -> Result<u64> {
+        let cap = max_slots.max(1);
+        let encoded = bincode::serialize(proof).context("failed to encode StoredBlockProof")?;
+        let cf_proofs = self.cf(CF_PROOFS)?;
+        let slot_key = proof.slot.to_be_bytes();
+
+        let _guard = self
+            .proof_write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db proof write lock poisoned"))?;
+
+        let existed = self.db.get_cf(&cf_proofs, slot_key)?.is_some();
+        let prev_latest = self.latest_proof_slot.load(Ordering::Relaxed);
+        let new_latest = prev_latest.max(proof.slot);
+        let mut count = if existed {
+            self.proofs_count.load(Ordering::Relaxed)
+        } else {
+            self.proofs_count.load(Ordering::Relaxed).saturating_add(1)
+        };
+
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&cf_proofs, slot_key, &encoded);
+
+        let cutoff = new_latest.saturating_sub(cap);
+        let mut pruned: u64 = 0;
+
+        if cutoff > 0 || count > cap {
+            for item in self.db.iterator_cf(&cf_proofs, IteratorMode::Start) {
+                let (k, _) = item?;
+                if k.len() != 8 {
+                    continue;
+                }
+                let s = u64::from_be_bytes(k.as_ref().try_into().unwrap());
+                if s == proof.slot {
+                    continue;
+                }
+                if s <= cutoff || count > cap {
+                    batch.delete_cf(&cf_proofs, &k);
+                    pruned += 1;
+                    count = count.saturating_sub(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.db.write(batch)?;
+        self.latest_proof_slot.store(new_latest, Ordering::Release);
+        self.proofs_count.store(count, Ordering::Release);
+        Ok(pruned)
+    }
+
+    /// Reads a stored `BTAP_TYPE_BLOCK_PROOF` record for `slot` from `CF_PROOFS`.
+    pub fn get_block_proof(&self, slot: u64) -> Result<Option<crate::proof::StoredBlockProof>> {
+        let cf = self.cf(CF_PROOFS)?;
+        match self.db.get_cf(&cf, slot.to_be_bytes())? {
+            Some(raw) => {
+                let rec: crate::proof::StoredBlockProof = bincode::deserialize(&raw)
+                    .context("failed to decode StoredBlockProof")?;
+                Ok(Some(rec))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the newest `StoredBlockProof` record in `CF_PROOFS` in O(1) via reverse seek.
+    pub fn get_latest_block_proof(&self) -> Result<Option<crate::proof::StoredBlockProof>> {
+        let cf = self.cf(CF_PROOFS)?;
+        let mut iter = self.db.iterator_cf(&cf, IteratorMode::End);
+        match iter.next() {
+            Some(Ok((_, raw))) => {
+                let rec: crate::proof::StoredBlockProof = bincode::deserialize(&raw)
+                    .context("failed to decode latest StoredBlockProof")?;
+                Ok(Some(rec))
+            }
+            Some(Err(err)) => Err(err.into()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn latest_proof_slot(&self) -> u64 {
+        self.latest_proof_slot.load(Ordering::Acquire)
+    }
+
+    pub fn proofs_count(&self) -> u64 {
+        self.proofs_count.load(Ordering::Acquire)
+    }
+
     pub fn is_snapshot_ready(&self) -> bool {
         self.snapshot_ready.load(Ordering::Acquire)
     }
@@ -5072,5 +5326,58 @@ mod tests {
         assert!(p_cnt >= 7);
         assert_eq!(h_cnt, 3);
         assert!(db.is_indexes_ready());
+    }
+
+    #[test]
+    fn cf_proofs_rolling_window_prunes_and_persists_across_reopen() {
+        use crate::proof::{FecSetProof, StoredBlockProof};
+
+        assert_eq!(MAX_STORED_PROOF_SLOTS, 20_000);
+        let dir = tempdir().unwrap();
+
+        {
+            let db = StateDb::open(dir.path(), 32).unwrap();
+            for s in 1u64..=15u64 {
+                let rec = StoredBlockProof {
+                    slot: s,
+                    parent_slot: s.saturating_sub(1),
+                    made_ms: 1_750_000_000_000 + s * 400,
+                    sig_count: s * 10,
+                    leader: [0x11; 32],
+                    block_id: [s as u8; 32],
+                    bank_hash: [(s as u8).wrapping_add(1); 32],
+                    last_blockhash: [(s as u8).wrapping_add(2); 32],
+                    fec_sets: vec![FecSetProof {
+                        fec_root: [s as u8; 32],
+                        fec_seal: [0xAA; 64],
+                    }],
+                };
+                db.put_block_proof_with_cap(&rec, 5).unwrap();
+            }
+
+            assert_eq!(db.latest_proof_slot(), 15);
+            assert_eq!(db.proofs_count(), 5);
+            // Slots 1..=10 must be auto-pruned; slots 11..=15 retained!
+            for old in 1u64..=10u64 {
+                assert!(db.get_block_proof(old).unwrap().is_none(), "slot {old} must be pruned");
+            }
+            for kept in 11u64..=15u64 {
+                let rec = db.get_block_proof(kept).unwrap().expect("recent slot retained");
+                assert_eq!(rec.slot, kept);
+            }
+            let latest = db.get_latest_block_proof().unwrap().unwrap();
+            assert_eq!(latest.slot, 15);
+
+            // Seed persists deterministically across calls.
+            let seed1 = db.get_or_create_proof_signer_seed().unwrap();
+            let seed2 = db.get_or_create_proof_signer_seed().unwrap();
+            assert_eq!(seed1, seed2);
+        }
+
+        // Reopen from disk and verify counts + latest slot hydrate cleanly.
+        let db2 = StateDb::open(dir.path(), 32).unwrap();
+        assert_eq!(db2.latest_proof_slot(), 15);
+        assert_eq!(db2.proofs_count(), 5);
+        assert_eq!(db2.get_latest_block_proof().unwrap().unwrap().slot, 15);
     }
 }

@@ -1437,6 +1437,23 @@ pub fn bls_pairing_product_is_one(p1: BlsG1, q1: BlsG2, p2: BlsG1, q2: BlsG2) ->
     bls_fp12_is_one(bls_final_exponentiation(bls_fp12_mul(m1, m2)))
 }
 
+/// Checks `e(p1, q1) * e(p2, q2) * e(p3, q3) == 1` using 3 Miller loops and 1 single final exponentiation.
+/// Used for merged 2-vote-type Alpenglow Votor certificates (`NotarizeFallback` and `Skip`) where
+/// `e(agg_pk_primary, H(msg_primary)) * e(agg_pk_fallback, H(msg_fallback)) * e(-G1, agg_sig) == 1`.
+pub fn bls_pairing_product3_is_one(
+    p1: BlsG1,
+    q1: BlsG2,
+    p2: BlsG1,
+    q2: BlsG2,
+    p3: BlsG1,
+    q3: BlsG2,
+) -> bool {
+    let m1 = bls_miller_loop(p1, q1)
+    let m2 = bls_miller_loop(p2, q2)
+    let m3 = bls_miller_loop(p3, q3)
+    bls_fp12_is_one(bls_final_exponentiation(bls_fp12_mul(bls_fp12_mul(m1, m2), m3)))
+}
+
 // ============================================================================
 // 10. RFC 9380 Hash-to-Curve `hash_to_g2` (XMD:SHA-256 + SSWU + 3-Isogeny)
 // ============================================================================

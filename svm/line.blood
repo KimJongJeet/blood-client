@@ -229,6 +229,8 @@ pub struct Live {
     spec_batches: u64 = 0
     spec_rollbacks: u64 = 0
     pending_spec_rollbacks: Vec<(u64, Vec<u8>)> = []
+    /// Nanosecond timestamp of the previous confirmed block (for Alpenglow SIMD-0326 clock clamping).
+    last_made_ns: u64 = 0
 }
 
 pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed } {
@@ -329,6 +331,8 @@ priv fn pack_said(number: u64, move page: Option<Vec<u8>>) -> std.bytes.Bytes {
 priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
     let page: Option<Vec<u8>> = if path.eq(b"/market/state") {
         .Some(l.state())
+    } else if path.eq(b"/market/bankhash") {
+        .Some(l.bankhash_json())
     } else if path.eq(b"/market/rpc/epoch") {
         .Some(page_rpc_epoch(l.market.slot, l.block_height, l.tx_total, l.epoch_anchored))
     } else {
@@ -413,6 +417,68 @@ priv fn Live.state(l: Live) -> Vec<u8> {
     std.bytes.of_str(text)
 }
 
+/// Formats live SIMD-0215 `AccountsLtHash` + SIMD-0223 `bank_hash` verification telemetry for `GET /market/bankhash`.
+pub fn Live.bankhash_json(l: Live) -> Vec<u8> {
+    let t: view BankHashTracker = l.bank.tracker
+    let zero: [u8; 32] = [0u8; 32]
+    let slot = if t.slot > 0 { t.slot } else { l.market.slot }
+    let computed_json = if std.bytes.eq(t.last_computed_bank_hash, zero) {
+        "null"
+    } else {
+        "\"${(Key { bytes: t.last_computed_bank_hash }).text()}\""
+    }
+    let footer_json = if std.bytes.eq(t.last_footer_bank_hash, zero) {
+        "null"
+    } else {
+        "\"${(Key { bytes: t.last_footer_bank_hash }).text()}\""
+    }
+    let checksum_bytes = if std.bytes.eq(t.last_lthash_checksum, zero) {
+        l.bank.store.lthash.checksum()
+    } else {
+        t.last_lthash_checksum
+    }
+    let checksum_b58 = (Key { bytes: checksum_bytes }).text()
+    let mode_str = if t.mode.len() > 0 { t.mode } else { "incremental" }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"parentSlot\":")
+    out.push_u64(t.parent_slot)
+    out.push_str(",\"computedBankHash\":")
+    out.push_str(computed_json)
+    out.push_str(",\"footerBankHash\":")
+    out.push_str(footer_json)
+    out.push_str(",\"lthashChecksum\":\"")
+    out.push_str(checksum_b58)
+    out.push_str("\",\"match\":")
+    out.push_str(if t.last_match { "true" } else { "false" })
+    out.push_str(",\"matchedStreak\":")
+    out.push_u64(t.matched_streak)
+    out.push_str(",\"verifiedSlots\":")
+    out.push_u64(t.verified_slots)
+    out.push_str(",\"mismatches\":")
+    out.push_u64(t.mismatches)
+    out.push_str(",\"sigCount\":")
+    out.push_u64(t.sig_count)
+    out.push_str(",\"parallelWaves\":")
+    out.push_u64(t.parallel_waves)
+    out.push_str(",\"replayUs\":")
+    out.push_u64(t.replay_us)
+    out.push_str(",\"mode\":\"")
+    out.push_str(mode_str)
+    out.push_str("\"}")
+    out.into_vec()
+}
+
+/// Verifies an externally supplied `BlockFooterV1.bank_hash` for `slot` against `l.bank.tracker`.
+pub fn Live.record_footer_bank_hash(mut l: Live, slot: u64, footer_bank_hash: [u8; 32]) -> bool {
+    if slot > 0 && l.bank.tracker.slot == 0 {
+        l.bank.tracker.slot = slot
+    }
+    l.bank.verify_footer_bank_hash(footer_bank_hash)
+}
+
 /// Applies a confirmed `getEpochInfo` anchor `(info_slot, info_height, info_txs)` and rolls forward across
 /// any contiguous blocks already ingested in `l.market.explorer.blocks` above `info_slot`.
 pub fn Live.apply_epoch_anchor(mut l: Live, info_slot: u64, info_height: u64, info_txs: u64) {
@@ -460,16 +526,25 @@ pub fn Live.replay_covers(l: Live, since_slot: u64) -> bool {
 }
 
 priv fn set_clock_sysvar(mut store: Store, slot: u64, time: u64) {
-    let data: Vec<u8> = Vec.with_capacity_u8(40)
-    let start = time
-    if store.sysvar(CLOCK) is .Some(was) { if was.len() >= 16 { start = std.bytes.load_u64_le(was, 8) } }
-    let epoch = slot / 432_000
-    data.push_u64_le(slot)
-    data.push_u64_le(start)
-    data.push_u64_le(epoch)
-    data.push_u64_le(epoch + 1)
-    data.push_u64_le(time)
-    store.set_sysvar(CLOCK, data)
+    let schedule = store.epoch_schedule()
+    let proposed_ts = time.to_i64()
+    let next = match store.clock_sysvar() {
+        .Some(parent) => if parent.unix_timestamp != 0 || parent.slot != 0 {
+            let delta = if slot > parent.slot { (slot - parent.slot).to_i64() } else { 1i64 }
+            derive_clock_simd0326(parent, slot, proposed_ts, delta, schedule)
+        } else {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            let epoch_start = if parent.epoch_start_timestamp != 0 { parent.epoch_start_timestamp } else { proposed_ts }
+            ClockSysvar { slot, epoch_start_timestamp: epoch_start, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+        .None => {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            ClockSysvar { slot, epoch_start_timestamp: proposed_ts, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+    }
+    store.set_sysvar(CLOCK, encode_clock(next))
 }
 
 /// Checks if a raw transaction in the replay ring writes any non-reserved key in `targets`, resolving ALTs if needed.
@@ -653,7 +728,9 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
         l.replay_bytes = 0
     }
     let parent_hash = l.before
-    l.bank.enter(slot, made_ms / 1000, parent_hash)
+    let proposed_ns = made_ms.saturating_mul(1_000_000)
+    l.bank.enter_block_slot(slot, parent, l.last_made_ns, proposed_ns, parent_hash)
+    l.last_made_ns = proposed_ns
     let tx_count = r.u32_le()?
     if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
         l.block_height += 1
@@ -667,6 +744,15 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
         let size = r.u16_le()?.to_u64()
         l.step(r.take(size)?, mut acc, mut ring_slot)
     }
+    let footer_bh: Option<[u8; 32]> = if r.remaining() >= 32 {
+        let slice = r.take(32)?
+        let arr: [u8; 32] = [0u8; 32]
+        for bi in 0..32 { arr[bi] = slice[bi] }
+        if !std.bytes.eq(arr, [0u8; 32]) { .Some(arr) } else { .None }
+    } else {
+        .None
+    }
+    let _ = l.bank.freeze_slot_bank_hash(last, .None, footer_bh)
     l.before = last
     l.push_replay_slot(move ring_slot)
     l.open_letters(slot)
@@ -674,6 +760,10 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     l.count.blocks += 1
     l.count.last_ns = std.perf.now_ns() - start
     l.count.all_ns += l.count.last_ns
+    l.bank.tracker.slot = slot
+    l.bank.tracker.parent_slot = parent
+    l.bank.tracker.replay_us = l.count.last_ns / 1000
+    if l.bank.tracker.parallel_waves == 0 { l.bank.tracker.parallel_waves = 1 }
     l.market.fees.finish_block(slot, l.market.now)
     l.market.explorer.record_block(ExpBlock {
         slot,
@@ -772,6 +862,8 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
     let run_it = want_coin || (want_venue && !blind && l.bank.spent < l.scale.venue_patience_ns)
     if !run_it {
         if try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
+            l.bank.tracker.sig_count += t.signers
+            l.bank.sync_tracker_lthash()
             if exp_read_seal(raw, t.signers) is .Some(fp_seal) {
                 let sig_addrs: Vec<Key> = []
                 for i in 0..keys.len() {

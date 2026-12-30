@@ -4,6 +4,10 @@ use crate::jito::{
     BundleStatusesResult, InflightBundleStatusesResult, JitoRelay, JitoRpcError,
     JITO_TIP_ACCOUNTS,
 };
+use crate::proof::{
+    build_epoch_validators_json, build_tier1_block_proof_json, build_tier2_account_proof_json,
+    build_unanchored_block_fallback_json, encode_hex, PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
+};
 use crate::rpc::{
     extract_client_ip, handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine, RpcGetQuery,
 };
@@ -15,6 +19,7 @@ use crate::types::{
     SnapshotProgress, StateStats, StoredAccount, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
+use crate::zk::ZkWatcher;
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -149,6 +154,7 @@ impl TracePhysicsRuntime {
 pub struct AppState {
     pub db: Arc<StateDb>,
     pub hub: Arc<SubscriptionHub>,
+    pub zk: Arc<ZkWatcher>,
     pub jito: Arc<JitoRelay>,
     pub schedule: Arc<ScheduleManager>,
     pub rpc: Arc<RpcEngine>,
@@ -244,9 +250,10 @@ pub fn spawn_snapshot_if_idle(state: &Arc<AppState>) -> bool {
 /// `GET /rpc?m=...`), idempotent HTTP/3 0-RTT CDN-cacheable `GET /v1/*` routes, and WebSocket
 /// upgrade defense-in-depth on `GET /`.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    // Attach the shared SubscriptionHub so RpcEngine reads 0-hop FeeOracle snapshots
-    // and publishes `bloodStateSubscribe` deltas on live slot/blockhash/fee advances.
+    // Attach the shared SubscriptionHub & ZkWatcher so RpcEngine reads 0-hop FeeOracle
+    // snapshots, Light Protocol ZK state, and publishes `bloodStateSubscribe` deltas.
     state.rpc.attach_hub(Arc::clone(&state.hub));
+    state.rpc.attach_zk(Arc::clone(&state.zk));
 
     let seed_route = post(handle_seed).layer(DefaultBodyLimit::max(SEED_BODY_LIMIT));
     let root_route = get(handle_root_get)
@@ -314,6 +321,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .options(handle_rpc_options)
                 .layer(DefaultBodyLimit::max(TRACE_REPLAY_BODY_LIMIT)),
         )
+        .route(
+            "/v1/alpenglow",
+            get(handle_v1_alpenglow).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/bankhash",
+            get(handle_v1_bankhash).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/proof/epoch",
+            get(handle_v1_proof_epoch).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/proof/block/:slot",
+            get(handle_v1_proof_block).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/proof/tx/:sig",
+            get(handle_v1_proof_tx).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/proof/account/:pubkey",
+            get(handle_v1_proof_account).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/zk/status",
+            get(handle_v1_zk_status).options(handle_rpc_options),
+        )
         .route("/state/v1/slot", get(handle_v1_slot).options(handle_rpc_options))
         .route(
             "/state/v1/blockhash",
@@ -366,6 +401,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handle_v1_trace_replay)
                 .options(handle_rpc_options)
                 .layer(DefaultBodyLimit::max(TRACE_REPLAY_BODY_LIMIT)),
+        )
+        .route(
+            "/state/v1/alpenglow",
+            get(handle_v1_alpenglow).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/bankhash",
+            get(handle_v1_bankhash).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/proof/epoch",
+            get(handle_v1_proof_epoch).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/proof/block/:slot",
+            get(handle_v1_proof_block).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/proof/tx/:sig",
+            get(handle_v1_proof_tx).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/proof/account/:pubkey",
+            get(handle_v1_proof_account).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/zk/status",
+            get(handle_v1_zk_status).options(handle_rpc_options),
         )
         .route("/state/health", get(handle_health))
         .route("/state/schedule", get(handle_get_schedule))
@@ -1197,7 +1260,11 @@ fn cors_json_response(
         )
         .header(
             axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "Content-Type, Authorization, X-Send-Key",
+            "Content-Type, Authorization, X-Send-Key, X-Blood-Proof",
+        )
+        .header(
+            axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "X-Blood-Cache, X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms, X-Blood-Proof-Tier",
         );
     if let Some(cs) = cache_state {
         builder = builder.header("x-blood-cache", cs);
@@ -1205,6 +1272,496 @@ fn cors_json_response(
     builder
         .body(body.into())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProofEpochQuery {
+    epoch: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProofFecQuery {
+    #[serde(alias = "fec_index")]
+    fec_index: Option<usize>,
+}
+
+fn cors_proof_json_response(
+    status: StatusCode,
+    cache_control: &'static str,
+    tier: Option<&'static str>,
+    body: Value,
+) -> Response {
+    let mut resp = cors_json_response(status, cache_control, None, body.to_string());
+    if let Some(t) = tier {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-blood-proof-tier"),
+            axum::http::header::HeaderValue::from_static(t),
+        );
+    }
+    resp
+}
+
+/// `GET /v1/alpenglow` (& `/state/v1/alpenglow`) — proxies `NODE_URL/alpenglow` and merges
+/// active SIMD-0357 epoch BLS validator metadata + `BBLS` v1 push telemetry.
+async fn handle_v1_alpenglow(State(state): State<Arc<AppState>>) -> Response {
+    let node_url = state.rpc.node_url().to_string();
+    let (node_reachable, node_status, node_alpenglow) = if node_url.is_empty() {
+        (false, None, Value::Null)
+    } else {
+        match fetch_node_physics_raw(&state.trace.node_client, &node_url, &state.send_key, "/alpenglow").await {
+            Ok((status, bytes)) if status.is_success() => {
+                let parsed = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+                (true, Some(status.as_u16()), parsed)
+            }
+            Ok((status, _)) => (false, Some(status.as_u16()), Value::Null),
+            Err(_) => (false, None, Value::Null),
+        }
+    };
+
+    let head = head_slot(&state.db);
+    let current_epoch = state.schedule.epoch_schedule().get_epoch(head);
+    let active_bls = state.schedule.active_bls_set();
+    let db_clone = Arc::clone(&state.db);
+    let bls_set = match active_bls {
+        Some(set) => Some(set),
+        None => tokio::task::spawn_blocking(move || {
+            db_clone.get_epoch_bls_validators(current_epoch).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten(),
+    };
+    let push_stats = state.schedule.bls_push_stats();
+
+    let (
+        epoch,
+        root_b58,
+        root_hex,
+        total_validators,
+        bls_validator_count,
+        total_stake,
+        bls_stake,
+        bls_coverage_bps,
+    ) = match bls_set {
+        Some(ref set) => {
+            let bps = if set.total_stake > 0 {
+                (((set.bls_stake as u128) * 10_000) / (set.total_stake as u128)) as u64
+            } else {
+                0
+            };
+            (
+                set.epoch,
+                Some(encode_pubkey(&set.epoch_validator_set_root)),
+                Some(encode_hex(&set.epoch_validator_set_root)),
+                set.total_validators,
+                set.validators.len(),
+                set.total_stake,
+                set.bls_stake,
+                bps,
+            )
+        }
+        None => (current_epoch, None, None, 0, 0, 0, 0, 0),
+    };
+
+    let payload = serde_json::json!({
+        "ok": true,
+        "slot": head,
+        "epoch": epoch,
+        "epochValidatorSetRoot": root_b58,
+        "epochValidatorSetRootHex": root_hex,
+        "totalValidators": total_validators,
+        "blsValidatorCount": bls_validator_count,
+        "totalStakeLamports": total_stake,
+        "blsStakeLamports": bls_stake,
+        "blsStakeCoverageBps": bls_coverage_bps,
+        "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
+        "attestationPubkey": state.rpc.proof_signer().pubkey_base58(),
+        "bblsPush": {
+            "lastPushedEpoch": push_stats.last_pushed_epoch,
+            "lastPushMs": push_stats.last_push_ms,
+            "pushOkCount": push_stats.push_ok_count,
+            "pushErrCount": push_stats.push_err_count,
+            "lastError": push_stats.last_error,
+        },
+        "nodeReachable": node_reachable,
+        "nodeStatus": node_status,
+        "nodeAlpenglow": node_alpenglow,
+    });
+
+    cors_json_response(
+        StatusCode::OK,
+        "public, max-age=1, stale-while-revalidate=3",
+        None,
+        payload.to_string(),
+    )
+}
+
+/// `GET /v1/bankhash` (& `/state/v1/bankhash`) — proxies SVM `/market/bankhash` and merges
+/// the latest verified `BlockFooterV1.bank_hash` from rolling `CF_PROOFS`.
+async fn handle_v1_bankhash(State(state): State<Arc<AppState>>) -> Response {
+    let node_url = state.rpc.node_url().to_string();
+    let (svm_reachable, svm_status, svm_bankhash) = if node_url.is_empty() {
+        (false, None, Value::Null)
+    } else {
+        match fetch_node_physics_raw(
+            &state.trace.node_client,
+            &node_url,
+            &state.send_key,
+            "/market/bankhash",
+        )
+        .await
+        {
+            Ok((status, bytes)) if status.is_success() => {
+                let parsed = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+                (true, Some(status.as_u16()), parsed)
+            }
+            Ok((status, _)) => (false, Some(status.as_u16()), Value::Null),
+            Err(_) => (false, None, Value::Null),
+        }
+    };
+
+    let db_clone = Arc::clone(&state.db);
+    let latest_proof = tokio::task::spawn_blocking(move || {
+        db_clone.get_latest_block_proof().ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let svm_slot = svm_bankhash
+        .get("slot")
+        .and_then(Value::as_u64);
+    let svm_hash_str = svm_bankhash
+        .get("bankHash")
+        .or_else(|| svm_bankhash.get("bank_hash"))
+        .and_then(Value::as_str);
+
+    // If SVM reported a specific slot and we have that exact slot's BlockFooter in CF_PROOFS,
+    // prefer the slot-matched footer for bankHashMatch comparison; otherwise use latest footer.
+    let footer_proof = match (svm_slot, &latest_proof) {
+        (Some(s), Some(latest)) if latest.slot != s => {
+            let db_slot = Arc::clone(&state.db);
+            tokio::task::spawn_blocking(move || db_slot.get_block_proof(s).ok().flatten())
+                .await
+                .ok()
+                .flatten()
+                .or(latest_proof)
+        }
+        _ => latest_proof,
+    };
+
+    let (block_footer_json, bank_hash_match, slot_delta) = match footer_proof {
+        Some(ref rec) => {
+            let footer_bh = encode_pubkey(&rec.bank_hash);
+            let delta = svm_slot.map(|s| (rec.slot as i64) - (s as i64));
+            let matched = match (svm_hash_str, svm_slot) {
+                (Some(sh), Some(ss)) if ss == rec.slot => Some(sh == footer_bh),
+                (Some(sh), None) => Some(sh == footer_bh),
+                _ => None,
+            };
+            (
+                serde_json::json!({
+                    "present": true,
+                    "slot": rec.slot,
+                    "parentSlot": rec.parent_slot,
+                    "blockId": encode_pubkey(&rec.block_id),
+                    "bankHash": footer_bh,
+                    "lastBlockhash": encode_pubkey(&rec.last_blockhash),
+                    "leader": encode_pubkey(&rec.leader),
+                    "fecCount": rec.fec_sets.len(),
+                    "madeMs": rec.made_ms,
+                }),
+                matched,
+                delta,
+            )
+        }
+        None => (
+            serde_json::json!({
+                "present": false,
+                "slot": 0,
+                "parentSlot": 0,
+                "blockId": Value::Null,
+                "bankHash": Value::Null,
+                "lastBlockhash": Value::Null,
+                "leader": Value::Null,
+                "fecCount": 0,
+                "madeMs": 0,
+            }),
+            None,
+            None,
+        ),
+    };
+
+    let payload = serde_json::json!({
+        "ok": true,
+        "slot": head_slot(&state.db),
+        "svmReachable": svm_reachable,
+        "svmStatus": svm_status,
+        "svmBankhash": svm_bankhash,
+        "blockFooter": block_footer_json,
+        "bankHashMatch": bank_hash_match,
+        "slotDelta": slot_delta,
+        "proofsStoredCount": state.db.proofs_count(),
+    });
+
+    cors_json_response(
+        StatusCode::OK,
+        "public, max-age=1, stale-while-revalidate=3",
+        None,
+        payload.to_string(),
+    )
+}
+
+/// `GET /v1/proof/epoch` (& `/state/v1/proof/epoch`) — SIMD-0357 epoch BLS validator set & attestation key.
+async fn handle_v1_proof_epoch(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ProofEpochQuery>,
+) -> Response {
+    let db = Arc::clone(&state.db);
+    let signer = Arc::clone(state.rpc.proof_signer());
+    let active_bls = state.schedule.active_bls_set();
+    let cur_epoch = state.schedule.epoch_schedule().get_epoch(head_slot(&db));
+    let requested_epoch = q.epoch;
+    let limit = q.limit;
+
+    match tokio::task::spawn_blocking(move || {
+        let bls = match requested_epoch {
+            Some(ep) => {
+                if active_bls.as_ref().is_some_and(|s| s.epoch == ep) {
+                    active_bls
+                } else {
+                    db.get_epoch_bls_validators(ep).ok().flatten()
+                }
+            }
+            None => active_bls.or_else(|| db.get_epoch_bls_validators(cur_epoch).ok().flatten()),
+        };
+        build_epoch_validators_json(&db, &signer, bls.as_ref(), limit)
+    })
+    .await
+    {
+        Ok(val) => cors_json_response(
+            StatusCode::OK,
+            "public, max-age=5, stale-while-revalidate=30",
+            None,
+            val.to_string(),
+        ),
+        Err(e) => cors_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("proof epoch task error: {e}") })
+                .to_string(),
+        ),
+    }
+}
+
+/// `GET /v1/proof/block/:slot` (& `/state/v1/proof/block/:slot`) — Tier-1 `L1_CRYPTOGRAPHIC_PROOF`
+/// from `CF_PROOFS` (or honest Tier-2 receipt fallback when slot is outside the rolling proof window).
+async fn handle_v1_proof_block(
+    State(state): State<Arc<AppState>>,
+    Path(slot_str): Path<String>,
+    Query(q): Query<ProofFecQuery>,
+) -> Response {
+    let Ok(slot) = slot_str.trim().parse::<u64>() else {
+        return cors_json_response(
+            StatusCode::BAD_REQUEST,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": "invalid slot number" }).to_string(),
+        );
+    };
+    let fec_index = q.fec_index.unwrap_or(0);
+    let db = Arc::clone(&state.db);
+    let signer = Arc::clone(state.rpc.proof_signer());
+    let active_bls = state.schedule.active_bls_set();
+
+    match tokio::task::spawn_blocking(move || {
+        if let Some(rec) = db.get_block_proof(slot).ok().flatten() {
+            return Some((
+                build_tier1_block_proof_json(
+                    &db,
+                    &rec,
+                    "block",
+                    fec_index,
+                    active_bls.as_ref(),
+                    None,
+                ),
+                PROOF_TIER_L1,
+                true,
+            ));
+        }
+        if let Some(blk) = db.get_block(slot).ok().flatten() {
+            return Some((
+                build_unanchored_block_fallback_json(&blk, &signer, None),
+                PROOF_TIER_ATTESTATION,
+                false,
+            ));
+        }
+        None
+    })
+    .await
+    {
+        Ok(Some((val, tier, is_l1))) => cors_proof_json_response(
+            StatusCode::OK,
+            if is_l1 {
+                "public, max-age=60, s-maxage=86400, immutable"
+            } else {
+                "public, max-age=5, stale-while-revalidate=30"
+            },
+            Some(tier),
+            val,
+        ),
+        Ok(None) => cors_json_response(
+            StatusCode::NOT_FOUND,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("block proof not found for slot {slot}") })
+                .to_string(),
+        ),
+        Err(e) => cors_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("block proof task error: {e}") })
+                .to_string(),
+        ),
+    }
+}
+
+/// `GET /v1/proof/tx/:sig` (& `/state/v1/proof/tx/:sig`) — Tier-1 `L1_CRYPTOGRAPHIC_PROOF`
+/// anchored to `tx.slot` (or honest Tier-2 receipt fallback when slot is outside `CF_PROOFS`).
+async fn handle_v1_proof_tx(
+    State(state): State<Arc<AppState>>,
+    Path(sig_str): Path<String>,
+    Query(q): Query<ProofFecQuery>,
+) -> Response {
+    let Some(sig) = decode_signature(sig_str.trim()) else {
+        return cors_json_response(
+            StatusCode::BAD_REQUEST,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": "invalid transaction signature" }).to_string(),
+        );
+    };
+    let fec_index = q.fec_index.unwrap_or(0);
+    let db = Arc::clone(&state.db);
+    let signer = Arc::clone(state.rpc.proof_signer());
+    let active_bls = state.schedule.active_bls_set();
+
+    match tokio::task::spawn_blocking(move || {
+        let tx = db.get_tx(&sig).ok().flatten()?;
+        if let Some(rec) = db.get_block_proof(tx.slot).ok().flatten() {
+            return Some((
+                build_tier1_block_proof_json(
+                    &db,
+                    &rec,
+                    "tx",
+                    fec_index,
+                    active_bls.as_ref(),
+                    Some(&tx),
+                ),
+                PROOF_TIER_L1,
+                true,
+            ));
+        }
+        if let Some(blk) = db.get_block(tx.slot).ok().flatten() {
+            return Some((
+                build_unanchored_block_fallback_json(&blk, &signer, Some(&tx)),
+                PROOF_TIER_ATTESTATION,
+                false,
+            ));
+        }
+        None
+    })
+    .await
+    {
+        Ok(Some((val, tier, is_l1))) => cors_proof_json_response(
+            StatusCode::OK,
+            if is_l1 {
+                "public, max-age=60, s-maxage=86400, immutable"
+            } else {
+                "public, max-age=5, stale-while-revalidate=30"
+            },
+            Some(tier),
+            val,
+        ),
+        Ok(None) => cors_json_response(
+            StatusCode::NOT_FOUND,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": "transaction proof not found" }).to_string(),
+        ),
+        Err(e) => cors_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("tx proof task error: {e}") })
+                .to_string(),
+        ),
+    }
+}
+
+/// `GET /v1/proof/account/:pubkey` (& `/state/v1/proof/account/:pubkey`) — Brutally honest Tier-2
+/// `FRAUD_PROVABLE_ATTESTATION` (explicit SIMD-0215 boundary note + Tier-1 L1 block anchor +
+/// `lastWriteSig` + Ed25519 signed Blood receipt).
+async fn handle_v1_proof_account(
+    State(state): State<Arc<AppState>>,
+    Path(pubkey_str): Path<String>,
+) -> Response {
+    let Some(pk) = decode_pubkey(pubkey_str.trim()) else {
+        return cors_json_response(
+            StatusCode::BAD_REQUEST,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": "invalid Solana pubkey" }).to_string(),
+        );
+    };
+    let db = Arc::clone(&state.db);
+    let signer = Arc::clone(state.rpc.proof_signer());
+    let active_bls = state.schedule.active_bls_set();
+
+    match tokio::task::spawn_blocking(move || {
+        let head = head_slot(&db);
+        let acct = db.get_account(&pk).ok().flatten();
+        build_tier2_account_proof_json(&db, &signer, &pk, acct.as_ref(), head, active_bls.as_ref())
+    })
+    .await
+    {
+        Ok(val) => {
+            cors_proof_json_response(StatusCode::OK, "no-store", Some(PROOF_TIER_ATTESTATION), val)
+        }
+        Err(e) => cors_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("account proof task error: {e}") })
+                .to_string(),
+        ),
+    }
+}
+
+/// `GET /v1/zk/status` (& `/state/v1/zk/status`) — Sovereign Light Protocol ZK-Compression status,
+/// live compressed tx metrics, and tree roots read directly from local `StateDb` `CF_ACCOUNTS`.
+async fn handle_v1_zk_status(State(state): State<Arc<AppState>>) -> Response {
+    let db = Arc::clone(&state.db);
+    let zk = Arc::clone(&state.zk);
+    match tokio::task::spawn_blocking(move || zk.status_json(&db)).await {
+        Ok(val) => cors_json_response(
+            StatusCode::OK,
+            "public, max-age=1, stale-while-revalidate=3",
+            None,
+            val.to_string(),
+        ),
+        Err(e) => cors_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("zk status task error: {e}") })
+                .to_string(),
+        ),
+    }
 }
 
 async fn handle_v1_shreds(State(state): State<Arc<AppState>>) -> Response {
@@ -3065,6 +3622,7 @@ mod tests {
         let state = Arc::new(AppState {
             db,
             hub: Arc::new(SubscriptionHub::new()),
+            zk: Arc::new(ZkWatcher::new()),
             jito,
             schedule,
             rpc,
@@ -3964,6 +4522,7 @@ mod tests {
         let state = Arc::new(AppState {
             db,
             hub: Arc::new(SubscriptionHub::new()),
+            zk: Arc::new(ZkWatcher::new()),
             jito,
             schedule,
             rpc,
@@ -4300,6 +4859,7 @@ mod tests {
         let state = Arc::new(AppState {
             db: Arc::clone(&db),
             hub: Arc::clone(&hub),
+            zk: Arc::new(ZkWatcher::new()),
             jito,
             schedule,
             rpc,
@@ -4621,6 +5181,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let state = Arc::new(AppState {
             db: Arc::clone(&db),
             hub: Arc::clone(&hub),
+            zk: Arc::new(ZkWatcher::new()),
             jito: Arc::clone(&jito),
             schedule: Arc::clone(&schedule),
             rpc: Arc::clone(&rpc),
@@ -4885,6 +5446,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             let slow_state = Arc::new(AppState {
                 db: Arc::clone(&db),
                 hub: Arc::clone(&hub),
+                zk: Arc::new(ZkWatcher::new()),
                 jito: Arc::clone(&jito),
                 schedule: Arc::clone(&schedule),
                 rpc: Arc::clone(&rpc),
@@ -4936,6 +5498,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let missing_state = Arc::new(AppState {
             db: Arc::clone(&db),
             hub: Arc::clone(&hub),
+            zk: Arc::new(ZkWatcher::new()),
             jito: Arc::clone(&jito),
             schedule: Arc::clone(&schedule),
             rpc: Arc::clone(&rpc),
@@ -4967,6 +5530,305 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(j_miss["slotPhysics"]["leader"], "Leader111");
 
         miss_srv.abort();
+        srv.abort();
+        mock_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn v1_alpenglow_bankhash_proof_and_zk_endpoints_and_state_mirrors_work() {
+        use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
+        use crate::proof::{
+            compute_block_id_with_parent, ed25519_public_key, ed25519_sign, sha256, FecSetProof,
+            StoredBlockProof, L1_BOUNDARY_NOTE,
+        };
+        use crate::zk::{ACCOUNT_COMPRESSION_PROGRAM_ID, CANONICAL_V2_STATE_TREE_1};
+
+        let expected_bank_hash = sha256(b"http-bank-hash-900001");
+        let expected_bank_hash_b58 = encode_pubkey(&expected_bank_hash);
+        let bh_for_mock = expected_bank_hash_b58.clone();
+
+        let mock_node_router = Router::new()
+            .route(
+                "/alpenglow",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "votorReady": true,
+                        "finalizedSlot": 900_001u64,
+                        "fastFinalityMs": 148
+                    }))
+                }),
+            )
+            .route(
+                "/market/bankhash",
+                get(move || {
+                    let bh = bh_for_mock.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "slot": 900_001u64,
+                            "bankHash": bh,
+                            "accountsLtHashReady": true
+                        }))
+                    }
+                }),
+            );
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_node_router).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let zk = Arc::new(ZkWatcher::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+
+        let bls_set = collect_epoch_bls_validators(
+            901,
+            &[
+                VoteAccountStake {
+                    vote_pubkey: [0xA1u8; 32],
+                    node_pubkey: [0xB1u8; 32],
+                    stake: 80_000_000_000,
+                    bls_pubkey: Some([0x11u8; 48]),
+                },
+                VoteAccountStake {
+                    vote_pubkey: [0xA2u8; 32],
+                    node_pubkey: [0xB2u8; 32],
+                    stake: 20_000_000_000,
+                    bls_pubkey: None,
+                },
+            ],
+        );
+        schedule.set_active_bls_set(bls_set);
+
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            format!("http://{mock_addr}"),
+            String::new(),
+        ));
+        let state = Arc::new(AppState {
+            db: Arc::clone(&db),
+            hub,
+            zk: Arc::clone(&zk),
+            jito,
+            schedule,
+            rpc: Arc::clone(&rpc),
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
+        });
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Seed CF_PROOFS, CF_BLOCKS/CF_TXS, CF_ACCOUNTS (alice + V2 state tree).
+        let leader_seed = [0x55u8; 32];
+        let leader_pk = ed25519_public_key(&leader_seed);
+        let parent_id = sha256(b"http-parent-900000");
+        db.put_block_proof(&StoredBlockProof {
+            slot: 900_000,
+            parent_slot: 899_999,
+            made_ms: 1_760_900_000_000,
+            sig_count: 10,
+            leader: leader_pk,
+            block_id: parent_id,
+            bank_hash: sha256(b"bh-900000"),
+            last_blockhash: sha256(b"lbh-900000"),
+            fec_sets: vec![FecSetProof {
+                fec_root: parent_id,
+                fec_seal: ed25519_sign(&leader_seed, &parent_id),
+            }],
+        })
+        .unwrap();
+
+        let fec_roots = vec![sha256(b"http-fec-0"), sha256(b"http-fec-1")];
+        let block_id = compute_block_id_with_parent(&fec_roots, 900_000, &parent_id);
+        db.put_block_proof(&StoredBlockProof {
+            slot: 900_001,
+            parent_slot: 900_000,
+            made_ms: 1_760_900_001_000,
+            sig_count: 42,
+            leader: leader_pk,
+            block_id,
+            bank_hash: expected_bank_hash,
+            last_blockhash: sha256(b"lbh-900001"),
+            fec_sets: fec_roots
+                .iter()
+                .map(|r| FecSetProof {
+                    fec_root: *r,
+                    fec_seal: ed25519_sign(&leader_seed, r),
+                })
+                .collect(),
+        })
+        .unwrap();
+
+        let alice = [0x19u8; 32];
+        let sig_bytes = [0x6Au8; 64];
+        let sig_b58 = encode_signature(&sig_bytes);
+        let mut tree_data = vec![0u8; 64];
+        let tree_root = sha256(b"v2-tree-root-900001");
+        tree_data[8..16].copy_from_slice(&55u64.to_le_bytes());
+        tree_data[16..24].copy_from_slice(&12u64.to_le_bytes());
+        tree_data[24..56].copy_from_slice(&tree_root);
+        db.put_accounts_batch(&[
+            (
+                alice,
+                StoredAccount {
+                    slot: 900_001,
+                    lamports: 9_876_543,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                CANONICAL_V2_STATE_TREE_1,
+                StoredAccount {
+                    slot: 900_001,
+                    lamports: 1_000_000,
+                    owner: ACCOUNT_COMPRESSION_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: tree_data,
+                },
+            ),
+        ])
+        .unwrap();
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 900_001,
+                blockhash: encode_pubkey(&sha256(b"lbh-900001")),
+                parent_slot: 900_000,
+                block_time: 1_760_900_001,
+                tx_count: 1,
+                signatures: vec![sig_b58.clone()],
+            },
+            &[StoredTx {
+                signature: sig_bytes,
+                slot: 900_001,
+                tx_index: 0,
+                block_time: 1_760_900_001,
+                fee: 5_000,
+                err: None,
+                signers: vec![alice],
+                writable: vec![alice],
+                programs: vec![SYSTEM_PROGRAM_ID],
+                raw: vec![1, 2, 3],
+            }],
+        )
+        .unwrap();
+
+        // 1. /v1/alpenglow & /state/v1/alpenglow
+        for p in ["/v1/alpenglow", "/state/v1/alpenglow"] {
+            let r = client.get(format!("{base}{p}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers().get("access-control-allow-origin").unwrap(), "*");
+            let j: Value = r.json().await.unwrap();
+            assert_eq!(j["ok"], true);
+            assert_eq!(j["epoch"], 901u64);
+            assert_eq!(j["blsValidatorCount"], 1u64);
+            assert_eq!(j["blsStakeCoverageBps"], 8000u64);
+            assert_eq!(j["nodeReachable"], true);
+            assert_eq!(j["nodeAlpenglow"]["votorReady"], true);
+        }
+
+        // 2. /v1/bankhash & /state/v1/bankhash
+        for p in ["/v1/bankhash", "/state/v1/bankhash"] {
+            let r = client.get(format!("{base}{p}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers().get("access-control-allow-origin").unwrap(), "*");
+            let j: Value = r.json().await.unwrap();
+            assert_eq!(j["svmReachable"], true);
+            assert_eq!(j["blockFooter"]["present"], true);
+            assert_eq!(j["blockFooter"]["bankHash"], expected_bank_hash_b58);
+            assert_eq!(j["bankHashMatch"], true);
+        }
+
+        // 3. /v1/proof/epoch
+        let r_ep = client
+            .get(format!("{base}/state/v1/proof/epoch"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ep.status(), StatusCode::OK);
+        let j_ep: Value = r_ep.json().await.unwrap();
+        assert_eq!(j_ep["epoch"], 901u64);
+        assert_eq!(j_ep["attestationPubkey"], rpc.proof_signer().pubkey_base58());
+
+        // 4. /v1/proof/block/:slot
+        let r_blk = client
+            .get(format!("{base}/v1/proof/block/900001?fecIndex=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_blk.status(), StatusCode::OK);
+        assert_eq!(r_blk.headers().get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
+        let j_blk: Value = r_blk.json().await.unwrap();
+        assert_eq!(j_blk["tier"], PROOF_TIER_L1);
+        assert_eq!(j_blk["fecIndex"], 1u64);
+        assert_eq!(j_blk["fecSealVerified"], true);
+        assert_eq!(j_blk["blockIdBranchVerified"], true);
+
+        // 5. /v1/proof/tx/:sig
+        let r_tx = client
+            .get(format!("{base}/state/v1/proof/tx/{sig_b58}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tx.status(), StatusCode::OK);
+        let j_tx: Value = r_tx.json().await.unwrap();
+        assert_eq!(j_tx["tier"], PROOF_TIER_L1);
+        assert_eq!(j_tx["txSignature"], sig_b58);
+
+        // 6. /v1/proof/account/:pubkey
+        let r_acc = client
+            .get(format!("{base}/v1/proof/account/{}", encode_pubkey(&alice)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_acc.status(), StatusCode::OK);
+        assert_eq!(
+            r_acc.headers().get("x-blood-proof-tier").unwrap(),
+            PROOF_TIER_ATTESTATION
+        );
+        let j_acc: Value = r_acc.json().await.unwrap();
+        assert_eq!(j_acc["tier"], PROOF_TIER_ATTESTATION);
+        assert_eq!(j_acc["l1BoundaryNote"], L1_BOUNDARY_NOTE);
+        assert_eq!(j_acc["lastWriteSig"], sig_b58);
+        assert_eq!(j_acc["receipt"]["verified"], true);
+
+        // 7. /v1/zk/status & /state/v1/zk/status
+        for p in ["/v1/zk/status", "/state/v1/zk/status"] {
+            let r_zk = client.get(format!("{base}{p}")).send().await.unwrap();
+            assert_eq!(r_zk.status(), StatusCode::OK);
+            let j_zk: Value = r_zk.json().await.unwrap();
+            assert_eq!(j_zk["ok"], true);
+            let v2 = j_zk["trees"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["tree"] == "smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho")
+                .unwrap();
+            assert_eq!(v2["presentInStateDb"], true);
+            assert_eq!(v2["root"], encode_pubkey(&tree_root));
+        }
+
         srv.abort();
         mock_srv.abort();
     }

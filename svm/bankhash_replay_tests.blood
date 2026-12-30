@@ -1,0 +1,1041 @@
+/// Exhaustive integration tests for:
+///   1. All 5 mainnet consensus primitives wired into `Store` & `Bank` (`SysvarSlotHashes`, `SysvarSlotHistory`,
+///      SIMD-0096 + SIMD-0123 leader fee settlement with dust-account burn boundary, Alpenglow SIMD-0326
+///      `SysvarClock` + dynamic `SysvarEpochSchedule`, and exact IEEE-754 `f64` `SysvarRent`).
+///   2. Incremental SIMD-0215 `AccountsLtHash` (`mix_out` / `mix_in`) and SIMD-0223 `bank_hash` multi-slot chain
+///      with `BlockFooterV1.bank_hash` match/mismatch detection and external snapshot anchoring.
+///   3. Deterministic Parallel Sealevel Conflict-DAG Scheduler (`svm/sealevel.blood`) proving 100% bit-for-bit
+///      identical post-state, `Outcome`s, `AccountsLtHash`, and `bank_hash` across sequential, deterministic wave
+///      parallel, and real multi-threaded (`std.sys.Thread`) execution on mixed conflicting + disjoint + sBPF CPI blocks.
+///   4. Live `/market/bankhash` JSON endpoint on `svm/line.blood`.
+namespace svm
+
+priv const BH_SOL: u64 = 1_000_000_000
+
+priv fn bh_key(tag: u8, n: u8) -> Key {
+    Key { bytes: std.crypto.sha256([0xb4, tag, n, 0x5a]) }
+}
+
+priv fn bh_hash(tag: u8, slot: u64) -> Key {
+    let buf: [u8; 10] = [0u8; 10]
+    buf[0] = 0xc3
+    buf[1] = tag
+    std.bytes.store_u64_le_slice(mut buf, 2, slot)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+/// Builds a compute-budget priority fee instruction (`SetComputeUnitPrice = 3`, `SetComputeUnitLimit = 2`).
+priv fn bh_cu_limit(units: u32) -> Step {
+    let data: Vec<u8> = [2u8]
+    data.push_u32_le(units)
+    Step { program: COMPUTE_BUDGET, accounts: [], data: move data }
+}
+
+priv fn bh_cu_price(micro_lamports: u64) -> Step {
+    let data: Vec<u8> = [3u8]
+    data.push_u64_le(micro_lamports)
+    Step { program: COMPUTE_BUDGET, accounts: [], data: move data }
+}
+
+/// Creates a full mainnet-configured consensus `Bank` with `RENT` (mainnet 2.0), `SCHEDULE` (mainnet warmup),
+/// `CLOCK`, `BLOCKHASHES`, `SLOT_HASHES`, and 131,097-byte `SLOT_HISTORY` initialized at `init_slot`.
+priv fn consensus_bank(init_slot: u64, init_ts: i64, wallets: [Key], balance: u64) -> Bank {
+    let store = Store.new(std.crypto.SipKey.from_bytes([0x42; 16]))
+    let es = EpochSchedule.mainnet()
+    let rent_bytes = encode_rent(RentSysvar.mainnet())
+    let sched_bytes = encode_epoch_schedule(es)
+    let clock = ClockSysvar {
+        slot: init_slot,
+        epoch_start_timestamp: init_ts,
+        epoch: es.get_epoch(init_slot),
+        leader_schedule_epoch: es.get_leader_schedule_epoch(init_slot),
+        unix_timestamp: init_ts,
+    }
+    let clock_bytes = encode_clock(clock)
+    let sh_bytes = slot_history_empty()
+    let _ = slot_history_add(mut sh_bytes, init_slot)
+
+    let hashes_bytes: Vec<u8> = Vec.zeroed_u8(48)
+    hashes_bytes.put_u64_le(0, 1)
+    let slot_hashes_bytes: Vec<u8> = Vec.zeroed_u8(8)
+
+    store.put(RENT, Account { owner: SYSVAR, lamports: BH_SOL, data: move rent_bytes, executable: false })
+    store.put(SCHEDULE, Account { owner: SYSVAR, lamports: BH_SOL, data: move sched_bytes, executable: false })
+    store.put(CLOCK, Account { owner: SYSVAR, lamports: BH_SOL, data: move clock_bytes, executable: false })
+    store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: BH_SOL, data: move hashes_bytes, executable: false })
+    store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: BH_SOL, data: move slot_hashes_bytes, executable: false })
+    store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: move sh_bytes, executable: false })
+    for k in [RENT, SCHEDULE, CLOCK, BLOCKHASHES, SLOT_HASHES, SLOT_HISTORY] {
+        store.pin(k)
+    }
+    for w in wallets {
+        store.put(w, Account { owner: SYSTEM, lamports: balance, data: [], executable: false })
+    }
+    store.slot = init_slot
+    store.read_sysvars()
+
+    let bank = Bank.new(move store, [])
+    bank.generous = false
+    bank.logging = true
+    bank.patience = 0
+    bank
+}
+
+/// Asserts that `b.store.lthash` and `b.tracker.running_lthash` match a full scratch recomputation bit-for-bit.
+priv fn assert_lthash_exact(mut b: Bank) {
+    let inc = LtHash { limbs: b.store.lthash.limbs }
+    let trk = LtHash { limbs: b.tracker.running_lthash.limbs }
+    let fresh = b.store.recompute_lthash()
+    assert inc == fresh
+    assert trk == fresh
+    assert std.bytes.eq(inc.checksum(), fresh.checksum())
+    assert std.bytes.eq(b.tracker.last_lthash_checksum, fresh.checksum())
+}
+
+/// Encodes a pipe type-1 confirmed block frame with an optional 32-byte `BlockFooterV1.bank_hash` trailer.
+priv fn make_pipe_block_frame(
+    slot: u64,
+    parent: u64,
+    made_ms: u64,
+    last_blockhash: Key,
+    txs: [Vec<u8>],
+    footer_bank_hash: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let out: Vec<u8> = [1u8]
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out.push_u64_le(made_ms)
+    out.push_u64_le(7)
+    out.push_bytes(last_blockhash.bytes)
+    out.push_u32_le(txs.len().to_u32())
+    for tx in txs {
+        out.push_u16_le(tx.len().to_u16())
+        out.push_bytes(tx)
+    }
+    if footer_bank_hash is .Some(fbh) {
+        out.push_bytes(fbh)
+    }
+    out
+}
+
+/// Encodes a pipe type-2 GET query frame for `path`.
+priv fn make_pipe_get_frame(number: u64, path: str) -> Vec<u8> {
+    let out: Vec<u8> = [2u8]
+    out.push_u64_le(number)
+    out.push_str(path)
+    out
+}
+
+/// Builds a v0 Address Lookup Table transfer (`payer` sends `lamports` to `alt_table[idx]`).
+priv fn bh_v0_alt_transfer(payer: Key, alt_table: Key, idx: u8, lamports: u64, recent_hash: Key) -> Vec<u8> {
+    let raw: Vec<u8> = [1u8]
+    raw.resize_u8(65, 0)
+    raw.push_bytes([0x80, 1, 0, 1, 2])
+    raw.push_bytes(payer.bytes)
+    raw.push_bytes(SYSTEM.bytes)
+    raw.push_bytes(recent_hash.bytes)
+    raw.push_bytes([1, 1, 2, 0, 2, 12, 2, 0, 0, 0])
+    raw.push_u64_le(lamports)
+    raw.push(1)
+    raw.push_bytes(alt_table.bytes)
+    raw.push_bytes([1, idx, 0])
+    raw
+}
+
+/// Decodes a `Said` pipe response (`len[4] + number[8] + found[1] + json`) and returns the JSON bytes.
+priv fn unpack_said_bytes(frame: std.bytes.Bytes) -> Option<Vec<u8>> {
+    if frame.len() < 13 || frame.byte(12) != 1 { return .None }
+    .Some(frame.view_of()[13..].to_vec())
+}
+
+/// Compares every account in `keys` across two banks for 100% bit-for-bit equality.
+priv fn assert_banks_state_identical(a: Bank, b: Bank, keys: [Key]) {
+    assert a.store.lthash == b.store.lthash
+    assert std.bytes.eq(a.store.lthash.checksum(), b.store.lthash.checksum())
+    assert a.tracker.running_lthash == b.tracker.running_lthash
+    assert a.tracker.sig_count == b.tracker.sig_count
+    assert a.tracker.slot_base_fees == b.tracker.slot_base_fees
+    assert a.tracker.slot_priority_fees == b.tracker.slot_priority_fees
+    for k in keys {
+        assert a.store.knows(k) == b.store.knows(k)
+        assert a.store.balance(k) == b.store.balance(k)
+        assert a.store.owner(k) == b.store.owner(k)
+        match (a.store.account(k), b.store.account(k)) {
+            (.Some(aa), .Some(ba)) => {
+                assert aa.owner == ba.owner
+                assert aa.lamports == ba.lamports
+                assert aa.executable == ba.executable
+                assert std.bytes.eq(aa.data, ba.data)
+            },
+            (.None, .None) => {},
+            _ => assert false,
+        }
+    }
+}
+
+/// Compares two `Outcome` vectors for 100% identical execution semantics.
+priv fn assert_outcomes_identical(seq: [Outcome], par: [Outcome]) {
+    assert seq.len() == par.len()
+    for i in 0..seq.len() {
+        assert seq[i].refusal == par[i].refusal
+        assert seq[i].units == par[i].units
+        assert seq[i].doubt == par[i].doubt
+        assert seq[i].events.len() == par[i].events.len()
+        assert seq[i].holdings.len() == par[i].holdings.len()
+        for h in 0..seq[i].holdings.len() {
+            assert seq[i].holdings[h].account == par[i].holdings[h].account
+            assert seq[i].holdings[h].mint == par[i].holdings[h].mint
+            assert seq[i].holdings[h].owner == par[i].holdings[h].owner
+            assert seq[i].holdings[h].before == par[i].holdings[h].before
+            assert seq[i].holdings[h].after == par[i].holdings[h].after
+        }
+        assert std.bytes.eq(seq[i].log, par[i].log)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exact IEEE-754 f64 SysvarRent in Store.rent()
+// ---------------------------------------------------------------------------
+
+test "Store.rent uses exact IEEE-754 f64 minimum_balance across mainnet and fractional thresholds" {
+    let s = Store.new(std.crypto.SipKey.from_bytes([1; 16]))
+    // Absent RENT sysvar -> mainnet default (3480 * 2.0 = 6960/byte).
+    assert s.rent(0) == 890_880
+    assert s.rent(165) == 2_039_280
+
+    // Mainnet RENT sysvar explicitly seeded.
+    s.put(RENT, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    s.read_sysvars()
+    assert s.rent(0) == 890_880
+    assert s.rent(82) == 1_461_600
+    assert s.rent(165) == 2_039_280
+    assert s.rent(SLOT_HISTORY_BYTES) == 913_326_000
+
+    // Fractional threshold 1.5 (0x3ff8_0000_0000_0000): old Store.rent wrongly treated non-2.0 as 1.0!
+    // (128 + 1) * 3 = 387; 387 * 1.5 = 580.5 -> truncates to 580!
+    let r15 = RentSysvar {
+        lamports_per_byte_year: 3,
+        exemption_threshold_bits: 0x3ff8_0000_0000_0000,
+        burn_percent: 50,
+    }
+    s.set_sysvar(RENT, encode_rent(r15))
+    assert s.rent(1) == 580
+    assert rent_minimum_balance_f64(encode_rent(r15), 1) == .Some(580)
+
+    // Fractional threshold 1.25 (0x3ff4_0000_0000_0000): (128 + 10) * 100 * 1.25 = 17_250.
+    let r125 = RentSysvar {
+        lamports_per_byte_year: 100,
+        exemption_threshold_bits: 0x3ff4_0000_0000_0000,
+        burn_percent: 25,
+    }
+    s.set_sysvar(RENT, encode_rent(r125))
+    assert s.rent(10) == 17_250
+
+    // Half-year threshold 0.5 (0x3fe0_0000_0000_0000): 128 * 3480 * 0.5 = 222_720.
+    let r05 = RentSysvar {
+        lamports_per_byte_year: 3480,
+        exemption_threshold_bits: 0x3fe0_0000_0000_0000,
+        burn_percent: 50,
+    }
+    s.set_sysvar(RENT, encode_rent(r05))
+    assert s.rent(0) == 222_720
+
+    // Verify Store.rent enforces the fractional threshold inside a live Bank transaction!
+    let w1 = bh_key(1, 1)
+    let w2 = bh_key(1, 2)
+    s.put(w1, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })
+    s.put(w2, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })
+    let b = Bank.new(move s, [])
+    b.generous = false
+    // Leave w1 with 222_719 (< 222_720 rent min for 0 bytes) -> Refusal.Rent!
+    let o_fail = b.run(draft(w1, [sending(w1, w2, 1_000_000 - 5000 - 222_719)], bh_hash(1, 1)))
+    assert o_fail.refusal == .Some(Refusal.Rent { index: 0 })
+    // Leave w1 with exact 222_720 -> succeeds!
+    let o_ok = b.run(draft(w1, [sending(w1, w2, 1_000_000 - 10_000 - 222_720)], bh_hash(1, 2)))
+    assert o_ok.refusal is .None
+    assert b.store.balance(w1) == 222_720
+}
+
+// ---------------------------------------------------------------------------
+// 2. Alpenglow SIMD-0326 SysvarClock + Dynamic SysvarEpochSchedule + SlotHistory + SlotHashes
+// ---------------------------------------------------------------------------
+
+test "Bank.enter_consensus enforces parent_bank_hash, updates 131097B SlotHistory, and clamps Alpenglow Clock across epoch boundary" {
+    let es = EpochSchedule.mainnet()
+    let slot_e799_end = es.get_first_slot_in_epoch(800) - 1
+    let slot_e800_start = es.get_first_slot_in_epoch(800)
+    let parent_ts: i64 = 1_740_000_000
+    let parent_ns: u64 = 1_740_000_000_500_000_000 // .5s
+
+    let w1 = bh_key(2, 1)
+    let b = consensus_bank(slot_e799_end - 2, parent_ts, [w1], 10 * BH_SOL)
+    assert_lthash_exact(mut b)
+
+    let pbh0 = bh_hash(10, slot_e799_end - 2).bytes
+    let poh0 = bh_hash(20, slot_e799_end - 2)
+
+    // 1. Passing all-zero parent_bank_hash MUST be rejected without mutating Bank state!
+    assert b.enter_consensus(
+        slot_e799_end,
+        slot_e799_end - 2,
+        [0u8; 32],
+        poh0,
+        parent_ns,
+        parent_ns + 800_000_000,
+        DEFAULT_NS_PER_SLOT,
+    ) == .Err(.ZeroBankHash)
+    assert b.store.slot == slot_e799_end - 2
+
+    // 2. Mistakenly passing PoH blockhash as parent_bank_hash MUST be rejected!
+    assert b.enter_consensus(
+        slot_e799_end,
+        slot_e799_end - 2,
+        poh0.bytes,
+        poh0,
+        parent_ns,
+        parent_ns + 800_000_000,
+        DEFAULT_NS_PER_SLOT,
+    ) == .Err(.PohHashNotBankHash)
+    assert b.store.slot == slot_e799_end - 2
+
+    // 3. Valid skip transition: (slot_e799_end - 2) -> slot_e799_end (skipping slot_e799_end - 1)!
+    assert b.enter_consensus(
+        slot_e799_end,
+        slot_e799_end - 2,
+        pbh0,
+        poh0,
+        parent_ns,
+        parent_ns + 800_000_000, // 1740000001.3s -> floor 1740000001
+        DEFAULT_NS_PER_SLOT,
+    ) is .Ok(_)
+
+    // SysvarSlotHashes recorded parent_bank_hash (NOT PoH blockhash!).
+    let .Some(sh_raw) = b.store.sysvar(SLOT_HASHES) else { assert false; return }
+    assert slot_hashes_get(sh_raw, slot_e799_end - 2) == .Some(Key { bytes: pbh0 })
+    assert slot_hashes_get(sh_raw, slot_e799_end - 2) != .Some(poh0)
+
+    // SysvarSlotHistory (131,097 bytes) marked parent and current slot Found, skipped slot NotFound!
+    let .Some(hist_acc) = b.store.account(SLOT_HISTORY) else { assert false; return }
+    assert hist_acc.data.len() == SLOT_HISTORY_BYTES
+    assert slot_history_check(hist_acc.data, slot_e799_end - 2) == .Found
+    assert slot_history_check(hist_acc.data, slot_e799_end - 1) == .NotFound
+    assert slot_history_check(hist_acc.data, slot_e799_end) == .Found
+    assert slot_history_next_slot(hist_acc.data) == .Some(slot_e799_end + 1)
+
+    // SysvarClock in epoch 799 (NOT naive slot / 432_000 == 787!).
+    let .Some(clk1) = b.store.clock_sysvar() else { assert false; return }
+    assert clk1.slot == slot_e799_end
+    assert clk1.epoch == 799 && clk1.leader_schedule_epoch == 800
+    assert clk1.epoch_start_timestamp == parent_ts
+    assert clk1.unix_timestamp == parent_ts + 1
+    assert_lthash_exact(mut b)
+
+    // 4. Advance across epoch boundary 799 -> 800 with excessive leader timestamp (+10s) -> clamped to +800ms!
+    let ns1: u64 = parent_ns + 800_000_000 // 1740000001.3s
+    let pbh1 = bh_hash(11, slot_e799_end).bytes
+    let poh1 = bh_hash(21, slot_e799_end)
+    assert b.enter_consensus(
+        slot_e800_start,
+        slot_e799_end,
+        pbh1,
+        poh1,
+        ns1,
+        ns1 + 10_000_000_000, // leader proposes +10s -> clamped to ns1 + 2 * 400ms = 1740000002.1s -> floor +2!
+        DEFAULT_NS_PER_SLOT,
+    ) is .Ok(_)
+
+    let .Some(clk2) = b.store.clock_sysvar() else { assert false; return }
+    assert clk2.slot == slot_e800_start
+    assert clk2.epoch == 800 && clk2.leader_schedule_epoch == 801
+    assert clk2.unix_timestamp == parent_ts + 2
+    assert clk2.epoch_start_timestamp == parent_ts + 2 // updated cleanly on epoch transition!
+    assert_lthash_exact(mut b)
+}
+
+// ---------------------------------------------------------------------------
+// 3. SIMD-0096 + SIMD-0123 Leader Fee Settlement & Dust-Account Burn Boundary
+// ---------------------------------------------------------------------------
+
+test "Bank.freeze_slot_bank_hash settles SIMD-0096 and SIMD-0123 fees with exact dust-account burn boundary" {
+    let payer = bh_key(3, 1)
+    let recip = bh_key(3, 2)
+    let dust_leader = bh_key(3, 10)
+    let funded_leader = bh_key(3, 11)
+    let val_zero = bh_key(3, 12)
+    let del_zero = bh_key(3, 13)
+
+    let b = consensus_bank(500, 1_750_000_000, [payer, recip, funded_leader], 20 * BH_SOL)
+    let min0 = b.store.rent(0)
+    assert min0 == 890_880
+
+    // Case A: 0-lamport dust leader receives deposit = 2500 + 888_379 = 890_879 == min0 - 1 -> BURNED AS DUST!
+    // Compute budget: 1000 CU * 888_379_000 micro-lamports/CU / 1_000_000 = 888_379 lamports tip!
+    let tx_under = draft(
+        payer,
+        [bh_cu_limit(1000), bh_cu_price(888_379_000), sending(payer, recip, BH_SOL)],
+        bh_hash(3, 500),
+    )
+    let pbh0 = bh_hash(30, 499).bytes
+    assert b.enter_with_bank_hash(501, 500, 1_750_000_001, bh_hash(31, 500), pbh0, 1) is .Ok(_)
+    let o_under = b.run(tx_under)
+    assert o_under.refusal is .None
+    assert b.tracker.sig_count == 1
+    assert b.tracker.slot_base_fees == 5000
+    assert b.tracker.slot_priority_fees == 888_379
+
+    let lt_before_freeze = LtHash { limbs: b.store.lthash.limbs }
+    let fr_dust = b.freeze_slot_bank_hash(bh_hash(32, 501), .Simd0096 { leader: dust_leader }, .None)
+    assert fr_dust.fee_credited == 0
+    assert fr_dust.fee_burned_dust == 890_879
+    assert fr_dust.fee_burned == 2500 + 890_879
+    assert !b.store.knows(dust_leader) && b.store.balance(dust_leader) == 0
+    // Dust burn MUST NOT mutate AccountsLtHash!
+    assert b.store.lthash == lt_before_freeze
+    assert_lthash_exact(mut b)
+
+    // Case B: 0-lamport leader receives deposit = 2500 + 888_380 = 890_880 == exact min0 -> CREDITED!
+    assert b.enter_with_bank_hash(502, 501, 1_750_000_002, bh_hash(32, 501), fr_dust.computed_bank_hash, 1) is .Ok(_)
+    let tx_exact = draft(
+        payer,
+        [bh_cu_limit(1000), bh_cu_price(888_380_000), sending(payer, recip, BH_SOL)],
+        bh_hash(32, 501),
+    )
+    assert b.run(tx_exact).refusal is .None
+    let fr_exact = b.freeze_slot_bank_hash(bh_hash(32, 502), .Simd0096 { leader: dust_leader }, .None)
+    assert fr_exact.fee_credited == min0
+    assert fr_exact.fee_burned_dust == 0
+    assert fr_exact.fee_burned == 2500
+    assert b.store.balance(dust_leader) == min0
+    assert_lthash_exact(mut b)
+
+    // Case C: Already-funded leader receives small deposit (2500 < min0) -> credited normally!
+    assert b.enter_with_bank_hash(503, 502, 1_750_000_003, bh_hash(32, 502), fr_exact.computed_bank_hash, 1) is .Ok(_)
+    assert b.run(draft(payer, [sending(payer, recip, BH_SOL)], bh_hash(32, 502))).refusal is .None
+    let fr_funded = b.freeze_slot_bank_hash(bh_hash(32, 503), .Simd0096 { leader: funded_leader }, .None)
+    assert fr_funded.fee_credited == 2500 && fr_funded.fee_burned == 2500 && fr_funded.fee_burned_dust == 0
+    assert b.store.balance(funded_leader) == 20 * BH_SOL + 2500
+    assert_lthash_exact(mut b)
+
+    // Case D: SIMD-0123 split (10% validator, 90% delegator pool) on two 0-lamport accounts:
+    // total deposit = 2500 + 997_500 = 1_000_000 -> validator gets 100_000 (< min0, burned!), delegator gets 900_000 (>= min0, credited!).
+    assert b.enter_with_bank_hash(504, 503, 1_750_000_004, bh_hash(32, 503), fr_funded.computed_bank_hash, 1) is .Ok(_)
+    let tx_split = draft(
+        payer,
+        [bh_cu_limit(1000), bh_cu_price(997_500_000), sending(payer, recip, BH_SOL)],
+        bh_hash(32, 503),
+    )
+    assert b.run(tx_split).refusal is .None
+    let fr_123 = b.freeze_slot_bank_hash(
+        bh_hash(32, 504),
+        .Simd0123 { validator: val_zero, delegator_pool: del_zero, commission_bps: 1000 },
+        .None,
+    )
+    assert fr_123.fee_credited == 900_000
+    assert fr_123.fee_burned_dust == 100_000
+    assert fr_123.fee_burned == 102_500
+    assert !b.store.knows(val_zero) && b.store.balance(val_zero) == 0
+    assert b.store.balance(del_zero) == 900_000
+    assert_lthash_exact(mut b)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Full Multi-Slot BankHash Chain + Footer Match/Mismatch Detection
+// ---------------------------------------------------------------------------
+
+test "Multi-slot BankHash chain matches independent SIMD-0223 derivation and tracks footer streaks and mismatches" {
+    let w1 = bh_key(4, 1)
+    let w2 = bh_key(4, 2)
+    let w3 = bh_key(4, 3)
+    let leader = bh_key(4, 9)
+
+    let b = consensus_bank(1000, 1_760_000_000, [w1, w2, w3, leader], 50 * BH_SOL)
+    let cur_bh = bh_hash(40, 1000).bytes
+    let cur_poh = bh_hash(41, 1000)
+    let cur_slot: u64 = 1000
+    let cur_ns: u64 = 1_760_000_000_000_000_000
+
+    let slot_steps: [(u64, u64, bool); 4] = [
+        (1001, 400_000_000, true),   // consecutive, matching footer
+        (1002, 400_000_000, true),   // consecutive, matching footer
+        (1005, 1_200_000_000, false), // skipped 1003..1004, MISMATCHED footer!
+        (1006, 400_000_000, true),   // recovery, matching footer
+    ]
+
+    for step in slot_steps {
+        let next_slot = step.0
+        let next_ns = cur_ns + step.1
+        let want_match = step.2
+
+        assert b.enter_consensus(next_slot, cur_slot, cur_bh, cur_poh, cur_ns, next_ns, DEFAULT_NS_PER_SLOT) is .Ok(_)
+
+        // Run 2 succeeding txs + 1 failing-after-fee tx (which still burns fee & increments sig_count!).
+        let tx1 = draft(w1, [sending(w1, w2, BH_SOL)], cur_poh)
+        let tx2 = draft(w2, [bh_cu_limit(2000), bh_cu_price(50_000_000), sending(w2, w3, BH_SOL / 2)], cur_poh)
+        let tx3_fail = draft(w3, [sending(w3, w1, 500 * BH_SOL)], cur_poh) // fails: insufficient funds, fee still paid!
+        assert b.run(tx1).refusal is .None
+        assert b.run(tx2).refusal is .None
+        assert b.run(tx3_fail).refusal is .Some(.Instruction { index: 0, .. })
+        assert b.tracker.sig_count == 3
+
+        let next_poh = bh_hash(41, next_slot)
+
+        // Compute independent expected bank_hash after simulating leader credit.
+        let expected_credit = (15_000u64 - 15_000u64 / 2) + 100_000u64
+        let old_leader = b.store.account(leader)
+        let expected_lt = LtHash { limbs: b.store.lthash.limbs }
+        if old_leader is .Some(la) {
+            expected_lt.mix_out(LtHash.hash_account(leader, la.owner, la.lamports, la.executable, la.data))
+            expected_lt.mix_in(LtHash.hash_account(leader, la.owner, la.lamports + expected_credit, la.executable, la.data))
+        }
+        let expected_bh = bank_hash_simd0223(cur_bh, 3, next_poh.bytes, expected_lt)
+
+        let footer_in: [u8; 32] = if want_match {
+            expected_bh
+        } else {
+            let bad = expected_bh
+            bad[0] = bad[0] ^ 0xff
+            bad
+        }
+
+        let fr = b.freeze_slot_bank_hash(next_poh, .Simd0096 { leader }, .Some(footer_in))
+        assert std.bytes.eq(fr.computed_bank_hash, expected_bh)
+        assert fr.footer_present
+        assert fr.matched == want_match
+        assert fr.sig_count == 3
+        assert fr.fee_credited == expected_credit
+        assert_lthash_exact(mut b)
+
+        cur_bh = fr.computed_bank_hash
+        cur_poh = next_poh
+        cur_slot = next_slot
+        cur_ns = next_ns
+    }
+
+    // Verify exact streak & mismatch counters across [match, match, mismatch, match]:
+    assert b.tracker.verified_slots == 4
+    assert b.tracker.mismatches == 1
+    assert b.tracker.matched_streak == 1
+    assert b.tracker.last_match
+
+    // Verify SysvarSlotHistory accurately tracked skipped slots 1003 & 1004!
+    let .Some(hist) = b.store.account(SLOT_HISTORY) else { assert false; return }
+    assert slot_history_check(hist.data, 1000) == .Found
+    assert slot_history_check(hist.data, 1001) == .Found
+    assert slot_history_check(hist.data, 1002) == .Found
+    assert slot_history_check(hist.data, 1003) == .NotFound
+    assert slot_history_check(hist.data, 1004) == .NotFound
+    assert slot_history_check(hist.data, 1005) == .Found
+    assert slot_history_check(hist.data, 1006) == .Found
+
+    // Verify external snapshot LtHash anchor preserves Abelian group linearity!
+    let external_salt = LtHash.hash_account(bh_key(99, 1), SYSTEM, 777_777, false, b"external-accounts-db")
+    let anchored = LtHash { limbs: b.store.lthash.limbs }
+    anchored.mix_in(external_salt)
+    b.anchor_bank_hash(1006, cur_bh, anchored)
+    let before_sum = LtHash { limbs: b.store.lthash.limbs }
+    assert b.run(draft(w1, [sending(w1, w2, 123_456)], cur_poh)).refusal is .None
+    // Subtracting external_salt MUST recover the exact recomputed local Store LtHash!
+    let local_from_anchor = LtHash { limbs: b.store.lthash.limbs }
+    local_from_anchor.mix_out(external_salt)
+    assert local_from_anchor != before_sum
+    assert local_from_anchor == b.store.recompute_lthash()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deterministic Parallel Sealevel Conflict-DAG Scheduler & Bit-for-Bit Parity
+// ---------------------------------------------------------------------------
+
+test "SealevelSchedule.partition maximizes parallelism on disjoint txs and strictly orders WAW, RAW, and WAR" {
+    let w: Vec<Key> = []
+    for i in 0u8..16 { w.push(bh_key(5, i)) }
+    let b = consensus_bank(2000, 1_770_000_000, w, 10 * BH_SOL)
+    let bh = bh_hash(50, 2000)
+
+    // 1. 8 completely disjoint transfers sharing read-only SYSTEM -> 1 parallel wave of width 8, 0 conflicts!
+    let disjoint: Vec<Vec<u8>> = []
+    for i in 0u64..8 {
+        disjoint.push(draft(w[i * 2], [sending(w[i * 2], w[i * 2 + 1], BH_SOL)], bh))
+    }
+    let sched_disjoint = SealevelSchedule.partition(b.store, disjoint)
+    assert sched_disjoint.wave_count() == 1
+    assert sched_disjoint.max_wave_width == 8
+    assert sched_disjoint.conflict_edges == 0
+
+    // 2. Strict serial RAW/WAW chain w0->w1, w1->w2, w2->w3, w3->w4 -> 4 waves of width 1!
+    let chain: Vec<Vec<u8>> = [
+        draft(w[0], [sending(w[0], w[1], BH_SOL)], bh),
+        draft(w[1], [sending(w[1], w[2], BH_SOL)], bh),
+        draft(w[2], [sending(w[2], w[3], BH_SOL)], bh),
+        draft(w[3], [sending(w[3], w[4], BH_SOL)], bh),
+    ]
+    let sched_chain = SealevelSchedule.partition(b.store, chain)
+    assert sched_chain.wave_count() == 4
+    assert sched_chain.max_wave_width == 1
+    for i in 0u64..4 { assert sched_chain.tx_wave[i] == i }
+
+    // 3. Explicit WAR + RAW + RAR mix on shared key `guard = w[15]`:
+    //   tx0: reads w[15], writes w[0]->w[1]   -> wave 0
+    //   tx1: reads w[15], writes w[2]->w[3]   -> wave 0 (RAR on w[15], parallel with tx0!)
+    //   tx2: writes w[15]->w[4]               -> wave 1 (WAR after tx0 & tx1 read w[15]!)
+    //   tx3: reads w[15], writes w[6]->w[7]   -> wave 2 (RAW after tx2 wrote w[15]!)
+    //   tx4: disjoint writes w[8]->w[9]       -> wave 0 (parallel with tx0 & tx1!)
+    let s0 = sending(w[0], w[1], BH_SOL)
+    s0.accounts.push((w[15], false, false))
+    let s1 = sending(w[2], w[3], BH_SOL)
+    s1.accounts.push((w[15], false, false))
+    let s3 = sending(w[6], w[7], BH_SOL)
+    s3.accounts.push((w[15], false, false))
+    let war_mix: Vec<Vec<u8>> = [
+        draft(w[0], [s0], bh),
+        draft(w[2], [s1], bh),
+        draft(w[15], [sending(w[15], w[4], BH_SOL)], bh),
+        draft(w[6], [s3], bh),
+        draft(w[8], [sending(w[8], w[9], BH_SOL)], bh),
+    ]
+    let sched_war = SealevelSchedule.partition(b.store, war_mix)
+    assert sched_war.wave_count() == 3
+    assert sched_war.tx_wave[0] == 0
+    assert sched_war.tx_wave[1] == 0
+    assert sched_war.tx_wave[4] == 0
+    assert sched_war.tx_wave[2] == 1
+    assert sched_war.tx_wave[3] == 2
+    assert sched_war.max_wave_width == 3
+}
+
+test "execute_sealevel_parallel and execute_sealevel_parallel_threaded produce 100% bit-for-bit identical state, LtHash, and bank_hash vs sequential" {
+    let w: Vec<Key> = []
+    for i in 0u8..20 { w.push(bh_key(6, i)) }
+    let leader = bh_key(6, 99)
+    let fresh_a = bh_key(6, 100)
+    let fresh_b = bh_key(6, 101)
+
+    let all_check_keys: Vec<Key> = w.clone()
+    all_check_keys.push(leader)
+    all_check_keys.push(fresh_a)
+    all_check_keys.push(fresh_b)
+    all_check_keys.push(SLOT_HISTORY)
+    all_check_keys.push(SLOT_HASHES)
+    all_check_keys.push(CLOCK)
+
+    let init_slot: u64 = 3000
+    let slot: u64 = 3001
+    let init_ts: i64 = 1_780_000_000
+    let pbh = bh_hash(60, init_slot).bytes
+    let poh0 = bh_hash(61, init_slot)
+    let poh1 = bh_hash(61, slot)
+
+    // Create 3 identical banks: sequential, deterministic wave parallel, and real OS multi-threaded!
+    let b_seq = consensus_bank(init_slot, init_ts, w, 15 * BH_SOL)
+    let b_par = consensus_bank(init_slot, init_ts, w, 15 * BH_SOL)
+    let b_mt = consensus_bank(init_slot, init_ts, w, 15 * BH_SOL)
+
+    // Seed an identical Address Lookup Table into all 3 banks for v0 ALT transactions.
+    let alt_key = bh_key(6, 77)
+    let alt_data: Vec<u8> = Vec.zeroed_u8(56)
+    alt_data.put_u32_le(0, 1u32)
+    alt_data.put_u64_le(4, std.u64.MAX)
+    alt_data.put_u64_le(12, 2900)
+    alt_data[20] = 0
+    alt_data[21] = 0
+    alt_data.push_bytes(w[18].bytes)
+    alt_data.push_bytes(w[19].bytes)
+
+    b_seq.store.put(alt_key, Account { owner: LOOKUP_TABLE, lamports: BH_SOL, data: alt_data.clone(), executable: false })
+    b_seq.store.put(leader, Account { owner: SYSTEM, lamports: 5 * BH_SOL, data: [], executable: false })
+    assert b_seq.enter_with_bank_hash(slot, init_slot, (init_ts + 1).to_u64(), poh0, pbh, 1) is .Ok(_)
+
+    b_par.store.put(alt_key, Account { owner: LOOKUP_TABLE, lamports: BH_SOL, data: alt_data.clone(), executable: false })
+    b_par.store.put(leader, Account { owner: SYSTEM, lamports: 5 * BH_SOL, data: [], executable: false })
+    assert b_par.enter_with_bank_hash(slot, init_slot, (init_ts + 1).to_u64(), poh0, pbh, 1) is .Ok(_)
+
+    b_mt.store.put(alt_key, Account { owner: LOOKUP_TABLE, lamports: BH_SOL, data: alt_data.clone(), executable: false })
+    b_mt.store.put(leader, Account { owner: SYSTEM, lamports: 5 * BH_SOL, data: [], executable: false })
+    assert b_mt.enter_with_bank_hash(slot, init_slot, (init_ts + 1).to_u64(), poh0, pbh, 1) is .Ok(_)
+
+    // Build a realistic 14-tx mixed block containing:
+    //   - Disjoint transfers (parallel wave 0)
+    //   - Priority-fee compute budget txs
+    //   - WAW/RAW chains on w[0], w[1], w[2]
+    //   - Account creation (`fresh_a`, `fresh_b`) followed by spend from newly created `fresh_a`!
+    //   - Account draining to 0 lamports (closed -> LtHash identity!) on w[14]
+    //   - Failing-after-fee tx (insufficient funds on w[12], still pays fee & increments sig_count)
+    //   - Read-only guard WAR -> RAW hazard on w[10]
+    let guard_tx = sending(w[6], w[7], BH_SOL)
+    guard_tx.accounts.push((w[10], false, false))
+    let post_war_tx = sending(w[8], w[9], BH_SOL)
+    post_war_tx.accounts.push((w[10], false, false))
+
+    let block_txs: Vec<Vec<u8>> = [
+        // 0: w[0] -> w[1] (2 SOL, +tip)
+        draft(w[0], [bh_cu_limit(2000), bh_cu_price(10_000_000), sending(w[0], w[1], 2 * BH_SOL)], poh0),
+        // 1: disjoint w[2] -> fresh_a (3 SOL, creates new account!)
+        draft(w[2], [sending(w[2], fresh_a, 3 * BH_SOL)], poh0),
+        // 2: disjoint w[4] -> fresh_b (4 SOL, creates new account!)
+        draft(w[4], [sending(w[4], fresh_b, 4 * BH_SOL)], poh0),
+        // 3: disjoint w[6] -> w[7] reading guard w[10]
+        draft(w[6], [guard_tx], poh0),
+        // 4: disjoint w[12] fails-after-fee (tries to send 100 SOL)
+        draft(w[12], [bh_cu_limit(1000), bh_cu_price(25_000_000), sending(w[12], w[13], 100 * BH_SOL)], poh0),
+        // 5: disjoint w[14] drains entire remaining balance to w[15] (0 lamports -> closed!)
+        draft(w[14], [sending(w[14], w[15], 15 * BH_SOL - 5000)], poh0),
+        // 6: disjoint w[16] -> w[17] (1.5 SOL)
+        draft(w[16], [sending(w[16], w[17], 1_500_000_000)], poh0),
+        // 7: RAW dependency on tx 0: w[1] -> w[3] (1 SOL)
+        draft(w[1], [sending(w[1], w[3], BH_SOL)], poh0),
+        // 8: RAW dependency on tx 1 (newly created fresh_a!): fresh_a -> w[5] (1 SOL)
+        draft(fresh_a, [sending(fresh_a, w[5], BH_SOL)], poh0),
+        // 9: WAR dependency on tx 3: writes guard w[10] -> w[11] (2 SOL)
+        draft(w[10], [sending(w[10], w[11], 2 * BH_SOL)], poh0),
+        // 10: WAW dependency on tx 0: w[0] -> w[18] (0.5 SOL)
+        draft(w[0], [sending(w[0], w[18], 500_000_000)], poh0),
+        // 11: RAW dependency on tx 9: reads guard w[10], writes w[8] -> w[9]
+        draft(w[8], [post_war_tx], poh0),
+        // 12: RAW dependency on tx 7: w[3] -> w[19] (0.25 SOL)
+        draft(w[3], [sending(w[3], w[19], 250_000_000)], poh0),
+        // 13: WAW on w[19]: w[18] -> w[19] (0.1 SOL)
+        draft(w[18], [sending(w[18], w[19], 100_000_000)], poh0),
+        // 14: v0 ALT transfer: w[11] -> alt[1] (w[19]) (0.2 SOL) -> conflicts with tx 9 (w[11]) and tx 13 (w[19])!
+        bh_v0_alt_transfer(w[11], alt_key, 1u8, 200_000_000, poh0),
+    ]
+
+    // 1. Sequential reference execution (pre-freeze).
+    let seq_outcomes: Vec<Outcome> = Vec.with_capacity(block_txs.len())
+    for raw in block_txs {
+        seq_outcomes.push(b_seq.run(raw))
+    }
+    assert_lthash_exact(mut b_seq)
+
+    // 2. Deterministic Conflict-DAG parallel wave execution (4 worker partitions).
+    let par_res = execute_sealevel_parallel(mut b_par, block_txs, 4)
+    assert par_res.schedule.wave_count() >= 3
+    assert par_res.schedule.max_wave_width >= 6
+    assert par_res.worker_partitions > 0
+    assert !par_res.used_threads
+    assert_outcomes_identical(seq_outcomes, par_res.outcomes)
+    assert_banks_state_identical(b_seq, b_par, all_check_keys)
+    assert_lthash_exact(mut b_par)
+
+    // 3. Real OS multi-threaded (`std.sys.Thread`) Conflict-DAG execution!
+    provide { std.sys.Threads.Live } {
+        let mt_res = execute_sealevel_parallel_threaded(mut b_mt, block_txs, 4)
+        assert mt_res.used_threads
+        assert mt_res.schedule.wave_count() == par_res.schedule.wave_count()
+        assert_outcomes_identical(seq_outcomes, mt_res.outcomes)
+        assert_banks_state_identical(b_seq, b_mt, all_check_keys)
+        assert_lthash_exact(mut b_mt)
+    }
+
+    // 4. Freeze all 3 banks and verify 100% bit-for-bit identical post-freeze state, LtHash, and bank_hash!
+    let fr_seq = b_seq.freeze_slot_bank_hash(poh1, .Simd0096 { leader }, .None)
+    let fr_par = b_par.freeze_slot_bank_hash(poh1, .Simd0096 { leader }, .Some(fr_seq.computed_bank_hash))
+    let fr_mt = b_mt.freeze_slot_bank_hash(poh1, .Simd0096 { leader }, .Some(fr_seq.computed_bank_hash))
+    assert fr_par.matched && fr_mt.matched
+    assert std.bytes.eq(fr_par.computed_bank_hash, fr_seq.computed_bank_hash)
+    assert std.bytes.eq(fr_mt.computed_bank_hash, fr_seq.computed_bank_hash)
+    assert std.bytes.eq(fr_par.lthash_checksum, fr_seq.lthash_checksum)
+    assert std.bytes.eq(fr_mt.lthash_checksum, fr_seq.lthash_checksum)
+    assert_banks_state_identical(b_seq, b_par, all_check_keys)
+    assert_banks_state_identical(b_seq, b_mt, all_check_keys)
+    assert_lthash_exact(mut b_seq)
+    assert_lthash_exact(mut b_par)
+    assert_lthash_exact(mut b_mt)
+
+    // Verify closed account w[14] reached 0 lamports identically across all 3 banks.
+    assert b_seq.store.balance(w[14]) == 0 && b_par.store.balance(w[14]) == 0 && b_mt.store.balance(w[14]) == 0
+    assert b_seq.store.balance(fresh_a) == 2 * BH_SOL - 5000
+    assert b_par.store.balance(fresh_a) == 2 * BH_SOL - 5000
+    assert b_mt.store.balance(fresh_a) == 2 * BH_SOL - 5000
+}
+
+test "execute_sealevel_parallel_threaded matches sequential execution bit-for-bit on real sBPF CPI wrap and close block" {
+    let w1 = bh_key(7, 1)
+    let w2 = bh_key(7, 2)
+    let w3 = bh_key(7, 3)
+    let w4 = bh_key(7, 4)
+    let leader = bh_key(7, 9)
+
+    let b_seq = consensus_bank(4000, 1_790_000_000, [w1, w2, w3, w4, leader], 20 * BH_SOL)
+    let b_mt = consensus_bank(4000, 1_790_000_000, [w1, w2, w3, w4, leader], 20 * BH_SOL)
+
+    // Load real sBPF programs (ATokenGPv + SPL Token) from `fixtures/real.bin` into both banks.
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        let mint = Vec.zeroed_u8(82)
+        mint[44] = 9
+        mint[45] = 1
+        b_seq.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: BH_SOL, data: programs[2].clone(), executable: true })
+        b_seq.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: BH_SOL, data: programs[3].clone(), executable: true })
+        b_seq.store.put(WRAPPED, Account { owner: TOKEN, lamports: BH_SOL, data: mint.clone(), executable: false })
+
+        b_mt.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: BH_SOL, data: programs[2].clone(), executable: true })
+        b_mt.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: BH_SOL, data: programs[3].clone(), executable: true })
+        b_mt.store.put(WRAPPED, Account { owner: TOKEN, lamports: BH_SOL, data: mint.clone(), executable: false })
+    }
+
+    let pbh = bh_hash(70, 4000).bytes
+    let poh0 = bh_hash(71, 4000)
+    let poh1 = bh_hash(71, 4001)
+    assert b_seq.enter_with_bank_hash(4001, 4000, 1_790_000_001, poh0, pbh, 1) is .Ok(_)
+    assert b_mt.enter_with_bank_hash(4001, 4000, 1_790_000_001, poh0, pbh, 1) is .Ok(_)
+
+    // Wave 0 (parallel sBPF CPIs!): 3 disjoint wallets each create & wrap a WSOL ATA!
+    // Wave 1 (dependent sBPF CPI!): w1 closes its newly created WSOL ATA (0 lamports -> identity in LtHash)!
+    let (p1, wrap1) = wrapping(w1, 2 * BH_SOL)
+    let (p2, wrap2) = wrapping(w2, 3 * BH_SOL)
+    let (p3, wrap3) = wrapping(w3, 4 * BH_SOL)
+    let close1 = Step { program: TOKEN, accounts: [(p1, false, true), (w1, false, true), (w1, true, false)], data: [9] }
+    let txs: Vec<Vec<u8>> = [
+        draft(w1, wrap1, poh0),
+        draft(w2, wrap2, poh0),
+        draft(w3, wrap3, poh0),
+        draft(w4, [sending(w4, w3, BH_SOL)], poh0), // conflicts with tx 2 (writes w3) -> wave 1!
+        draft(w1, [close1], poh0),                  // conflicts with tx 0 (writes p1, w1) -> wave 1!
+    ]
+
+    let seq_outs: Vec<Outcome> = []
+    for raw in txs { seq_outs.push(b_seq.run(raw)) }
+    for o in seq_outs { assert o.refusal is .None }
+    assert_lthash_exact(mut b_seq)
+
+    provide { std.sys.Threads.Live } {
+        let mt_res = execute_sealevel_parallel_threaded(mut b_mt, txs, 4)
+        assert mt_res.used_threads
+        assert mt_res.schedule.wave_count() == 2
+        assert mt_res.schedule.tx_wave[0] == 0 && mt_res.schedule.tx_wave[1] == 0 && mt_res.schedule.tx_wave[2] == 0
+        assert mt_res.schedule.tx_wave[3] == 1 && mt_res.schedule.tx_wave[4] == 1
+        assert_outcomes_identical(seq_outs, mt_res.outcomes)
+        assert_banks_state_identical(b_seq, b_mt, [w1, w2, w3, w4, p1, p2, p3, leader])
+        assert_lthash_exact(mut b_mt)
+    }
+
+    let fr_seq = b_seq.freeze_slot_bank_hash(poh1, .Simd0096 { leader }, .None)
+    let fr_mt = b_mt.freeze_slot_bank_hash(poh1, .Simd0096 { leader }, .Some(fr_seq.computed_bank_hash))
+    assert fr_mt.matched
+    assert std.bytes.eq(fr_mt.computed_bank_hash, fr_seq.computed_bank_hash)
+    assert std.bytes.eq(fr_mt.lthash_checksum, fr_seq.lthash_checksum)
+    assert_banks_state_identical(b_seq, b_mt, [w1, w2, w3, w4, p1, p2, p3, leader])
+    assert_lthash_exact(mut b_seq)
+    assert_lthash_exact(mut b_mt)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live `/market/bankhash` JSON Endpoint on `svm/line.blood`
+// ---------------------------------------------------------------------------
+
+test "Live serves /market/bankhash with all 14 JSON fields across idle, matched footer, mismatched footer, and parallel Sealevel replay" {
+    let l = calm_live()
+    l.market.slot = 5000
+    let w1 = bh_key(8, 1)
+    let w2 = bh_key(8, 2)
+    l.bank.store.put(RENT, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    l.bank.store.put(SCHEDULE, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_epoch_schedule(EpochSchedule.mainnet()), executable: false })
+    l.bank.store.put(CLOCK, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_clock(ClockSysvar { slot: 5000, epoch_start_timestamp: 1_800_000_000, epoch: 6, leader_schedule_epoch: 7, unix_timestamp: 1_800_000_000 }), executable: false })
+    l.bank.store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: slot_history_init(), executable: false })
+    l.bank.store.put(w1, Account { owner: SYSTEM, lamports: 10 * BH_SOL, data: [], executable: false })
+    l.bank.store.put(w2, Account { owner: SYSTEM, lamports: 10 * BH_SOL, data: [], executable: false })
+    l.bank.store.read_sysvars()
+    l.bank.sync_tracker_lthash()
+
+    // 1. Initial idle response before any block freeze.
+    let .Some(idle_frame) = l.take(make_pipe_get_frame(1, "/market/bankhash")) else { assert false; return }
+    let .Some(idle_bytes) = unpack_said_bytes(idle_frame) else { assert false; return }
+    let idle_val = std.json.Cursor.new(idle_bytes)
+    assert idle_val.field("ok")?.as_bool()? == true
+    assert idle_val.field("slot")?.as_u64()? == 5000
+    assert idle_val.field("parentSlot")?.as_u64()? == 0
+    idle_val.field("computedBankHash")?.as_null()?
+    idle_val.field("footerBankHash")?.as_null()?
+    assert idle_val.field("lthashChecksum")?.as_str()?.len() >= 32
+    assert idle_val.field("match")?.as_bool()? == false
+    assert idle_val.field("matchedStreak")?.as_u64()? == 0
+    assert idle_val.field("verifiedSlots")?.as_u64()? == 0
+    assert idle_val.field("mismatches")?.as_u64()? == 0
+    assert idle_val.field("sigCount")?.as_u64()? == 0
+    assert idle_val.field("parallelWaves")?.as_u64()? == 0
+    assert idle_val.field("mode")?.as_str()? == "incremental"
+
+    // 2. Feed a confirmed pipe block (slot 5001, parent 5000) containing a native transfer!
+    let poh_5001 = bh_hash(81, 5001)
+    let tx_5001 = draft(w1, [sending(w1, w2, BH_SOL)], bh_hash(81, 5000))
+    let blk1 = make_pipe_block_frame(5001, 5000, 1_800_000_400_000, poh_5001, [tx_5001], .None)
+    assert l.take(blk1) is .None
+
+    // Verify matching footer via `record_footer_bank_hash`!
+    let computed_5001 = l.bank.tracker.last_computed_bank_hash
+    assert !std.bytes.eq(computed_5001, [0u8; 32])
+    assert l.record_footer_bank_hash(5001, computed_5001)
+
+    let .Some(f1) = l.take(make_pipe_get_frame(2, "/market/bankhash")) else { assert false; return }
+    let .Some(b1) = unpack_said_bytes(f1) else { assert false; return }
+    let v1 = std.json.Cursor.new(b1)
+    assert v1.field("ok")?.as_bool()? == true
+    assert v1.field("slot")?.as_u64()? == 5001
+    assert v1.field("parentSlot")?.as_u64()? == 5000
+    assert v1.field("computedBankHash")?.as_str()? == (Key { bytes: computed_5001 }).text()
+    assert v1.field("footerBankHash")?.as_str()? == (Key { bytes: computed_5001 }).text()
+    assert v1.field("lthashChecksum")?.as_str()? == (Key { bytes: l.bank.store.lthash.checksum() }).text()
+    assert v1.field("match")?.as_bool()? == true
+    assert v1.field("matchedStreak")?.as_u64()? == 1
+    assert v1.field("verifiedSlots")?.as_u64()? == 1
+    assert v1.field("mismatches")?.as_u64()? == 0
+    assert v1.field("sigCount")?.as_u64()? == 1
+    assert v1.field("parallelWaves")?.as_u64()? == 1
+    let _ = v1.field("replayUs")?.as_u64()?
+    assert v1.field("mode")?.as_str()? == "incremental"
+
+    // 3. Feed slot 5002 with a mismatched 32-byte footer trailer directly on the pipe frame!
+    let bad_footer: [u8; 32] = [0x99u8; 32]
+    let blk2 = make_pipe_block_frame(5002, 5001, 1_800_000_800_000, bh_hash(81, 5002), [], .Some(bad_footer))
+    assert l.take(blk2) is .None
+
+    let .Some(f2) = l.take(make_pipe_get_frame(3, "/market/bankhash")) else { assert false; return }
+    let .Some(b2) = unpack_said_bytes(f2) else { assert false; return }
+    let v2 = std.json.Cursor.new(b2)
+    assert v2.field("ok")?.as_bool()? == true
+    assert v2.field("slot")?.as_u64()? == 5002
+    assert v2.field("parentSlot")?.as_u64()? == 5001
+    assert v2.field("footerBankHash")?.as_str()? == (Key { bytes: bad_footer }).text()
+    assert v2.field("match")?.as_bool()? == false
+    assert v2.field("matchedStreak")?.as_u64()? == 0
+    assert v2.field("verifiedSlots")?.as_u64()? == 2
+    assert v2.field("mismatches")?.as_u64()? == 1
+
+    // 4. Run parallel Sealevel replay on l.bank and confirm `/market/bankhash` reflects parallelWaves and mode!
+    let w3 = bh_key(8, 3)
+    let w4 = bh_key(8, 4)
+    l.bank.store.put(w3, Account { owner: SYSTEM, lamports: 5 * BH_SOL, data: [], executable: false })
+    l.bank.store.put(w4, Account { owner: SYSTEM, lamports: 5 * BH_SOL, data: [], executable: false })
+    let par_txs: Vec<Vec<u8>> = [
+        draft(w1, [sending(w1, w2, 100_000)], bh_hash(81, 5002)),
+        draft(w3, [sending(w3, w4, 100_000)], bh_hash(81, 5002)),
+    ]
+    let par_out = execute_sealevel_parallel(mut l.bank, par_txs, 2)
+    assert par_out.schedule.wave_count() == 1 && par_out.schedule.max_wave_width == 2
+    let .Some(f3) = l.take(make_pipe_get_frame(4, "/market/bankhash")) else { assert false; return }
+    let .Some(b3) = unpack_said_bytes(f3) else { assert false; return }
+    let v3 = std.json.Cursor.new(b3)
+    assert v3.field("ok")?.as_bool()? == true
+    assert v3.field("parallelWaves")?.as_u64()? == 1
+    assert v3.field("mode")?.as_str()? == "parallel-sealevel"
+    assert v3.field("sigCount")?.as_u64()? == 2
+
+    // Verify SysvarSlotHistory was updated through slot 5002 inside Live.block!
+    let .Some(sh_acc) = l.bank.store.account(SLOT_HISTORY) else { assert false; return }
+    assert slot_history_check(sh_acc.data, 5001) == .Found
+    assert slot_history_check(sh_acc.data, 5002) == .Found
+}
+
+priv fn bh_push_seed_acct(mut seed: Vec<u8>, pk: Key, lamports: u64, data: [u8]) {
+    seed.push_bytes(pk.bytes)
+    seed.push_bytes(SYSTEM.bytes)
+    seed.push_u64_le(lamports)
+    seed.push(0)
+    seed.push_u32_le(data.len().to_u32())
+    seed.push_bytes(data)
+}
+
+test "Store.sow incremental LtHash matches lthash_seed plus native programs bit-for-bit" {
+    let k1 = bh_key(9, 1)
+    let k2 = bh_key(9, 2)
+    let seed: Vec<u8> = []
+    seed.push_str("BLOODSVM")
+    seed.push_u32_le(1)
+    seed.push_u32_le(3)
+    bh_push_seed_acct(mut seed, k1, 500_000, b"v1")
+    bh_push_seed_acct(mut seed, k2, 9_000_000, b"acct2")
+    bh_push_seed_acct(mut seed, k1, 2_500_000, b"v2-longer")
+
+    let .Some((seed_lt, cnt)) = lthash_seed(seed) else { assert false; return }
+    assert cnt == 3
+
+    let s = Store.new(std.crypto.SipKey.from_bytes([9; 16]))
+    let natives_lt = LtHash { limbs: s.lthash.limbs }
+    s.sow(seed)?
+
+    let expected = LtHash { limbs: natives_lt.limbs }
+    expected.mix_in(seed_lt)
+    let inc = LtHash { limbs: s.lthash.limbs }
+    assert inc == expected
+    assert std.bytes.eq(s.lthash_checksum(), expected.checksum())
+    assert inc == s.recompute_lthash()
+}
+
+test "Bank.enter switches from legacy SlotHashes fallback to parent_bank_hash once anchored and honors custom EpochSchedule" {
+    let store = Store.new(std.crypto.SipKey.from_bytes([12; 16]))
+    let custom_es = EpochSchedule {
+        slots_per_epoch: 1000,
+        leader_schedule_slot_offset: 500,
+        warmup: false,
+        first_normal_epoch: 0,
+        first_normal_slot: 0,
+    }
+    store.put(RENT, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    store.put(SCHEDULE, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_epoch_schedule(custom_es), executable: false })
+    store.put(CLOCK, Account { owner: SYSVAR, lamports: BH_SOL, data: Vec.zeroed_u8(40), executable: false })
+    store.read_sysvars()
+
+    let b = Bank.new(move store, [])
+    // Unanchored legacy call: rolls PoH hash into SlotHashes and uses custom EpochSchedule (slot 499 -> epoch 0, lse 0).
+    let poh1 = bh_hash(91, 498)
+    b.enter(499, 1_700_000_000, poh1)
+    let .Some(sh_legacy) = b.store.sysvar(SLOT_HASHES) else { assert false; return }
+    assert slot_hashes_get(sh_legacy, 498) == .Some(poh1)
+    let .Some(c1) = b.store.clock_sysvar() else { assert false; return }
+    assert c1.epoch == 0 && c1.leader_schedule_epoch == 0 && c1.unix_timestamp == 1_700_000_000
+
+    // Freeze slot 499 -> activates parent_bank_hash on b.tracker!
+    let poh_499 = bh_hash(91, 499)
+    let fr = b.freeze_slot_bank_hash(poh_499, .None, .None)
+    assert !std.bytes.eq(fr.computed_bank_hash, poh_499.bytes)
+
+    // Subsequent Bank.enter(500, ...) now rolls fr.computed_bank_hash (NOT poh_499!) into SlotHashes,
+    // computes custom leader_schedule_epoch = (500 + 500) / 1000 = 1, and clamps excessive clock jump (+99s -> +2s)!
+    b.enter(500, 1_700_000_099, poh_499)
+    let .Some(sh_active) = b.store.sysvar(SLOT_HASHES) else { assert false; return }
+    assert slot_hashes_get(sh_active, 499) == .Some(Key { bytes: fr.computed_bank_hash })
+    assert slot_hashes_get(sh_active, 499) != .Some(poh_499)
+    let .Some(c2) = b.store.clock_sysvar() else { assert false; return }
+    assert c2.epoch == 0 && c2.leader_schedule_epoch == 1
+    assert c2.unix_timestamp == 1_700_000_002
+}
+
+test "SealevelSchedule enforces barrier on unresolved ALT and matches bit-for-bit across 1, 2, and 8 workers" {
+    let w: Vec<Key> = []
+    for i in 0u8..12 { w.push(bh_key(10, i)) }
+    let b1 = consensus_bank(6000, 1_800_000_000, w, 10 * BH_SOL)
+    let b2 = consensus_bank(6000, 1_800_000_000, w, 10 * BH_SOL)
+    let b8 = consensus_bank(6000, 1_800_000_000, w, 10 * BH_SOL)
+    let poh = bh_hash(95, 6000)
+
+    // Unknown ALT table forces an unresolved_alt wave barrier separating tx 1 from surrounding disjoint waves.
+    let unknown_alt = bh_key(10, 200)
+    let txs: Vec<Vec<u8>> = [
+        draft(w[0], [sending(w[0], w[1], BH_SOL)], poh),
+        bh_v0_alt_transfer(w[2], unknown_alt, 0u8, BH_SOL, poh),
+        draft(w[4], [sending(w[4], w[5], BH_SOL)], poh),
+        draft(w[6], [sending(w[6], w[7], BH_SOL)], poh),
+        draft(w[8], [sending(w[8], w[9], BH_SOL)], poh),
+        draft(w[10], [sending(w[10], w[11], BH_SOL)], poh),
+    ]
+
+    let sched = SealevelSchedule.partition(b1.store, txs)
+    assert sched.tx_wave[0] == 0
+    assert sched.tx_wave[1] == 1 // barrier isolated!
+    assert sched.tx_wave[2] == 2 && sched.tx_wave[3] == 2 && sched.tx_wave[4] == 2 && sched.tx_wave[5] == 2
+    assert sched.wave_count() == 3 && sched.max_wave_width == 4
+
+    let r1 = execute_sealevel_parallel(mut b1, txs, 1)
+    let r2 = execute_sealevel_parallel(mut b2, txs, 2)
+    let r8 = execute_sealevel_parallel(mut b8, txs, 8)
+    assert_outcomes_identical(r1.outcomes, r2.outcomes)
+    assert_outcomes_identical(r1.outcomes, r8.outcomes)
+    assert_banks_state_identical(b1, b2, w)
+    assert_banks_state_identical(b1, b8, w)
+    assert r1.lthash_delta == r2.lthash_delta && r2.lthash_delta == r8.lthash_delta
+    assert_lthash_exact(mut b1)
+    assert_lthash_exact(mut b2)
+    assert_lthash_exact(mut b8)
+}

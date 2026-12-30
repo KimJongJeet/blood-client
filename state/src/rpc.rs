@@ -8,6 +8,11 @@
 use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
 use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
+use crate::proof::{
+    build_epoch_validators_json, build_tier1_block_proof_json, build_tier2_account_proof_json,
+    build_unanchored_block_fallback_json, decode_hex, ProofSigner, L1_BOUNDARY_NOTE,
+    PROOF_TIER_ATTESTATION, PROOF_TIER_L1, PROOF_TIER_ZK,
+};
 use crate::schedule::{
     aggregate_vote_stakes, compute_epoch_leader_schedule_with_first_slot,
     compute_vote_keyed_leader_schedule, parse_stake_history, ScheduleManager,
@@ -21,6 +26,10 @@ use crate::types::{
     decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
     parse_token_account_meta, StoredAccount, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
+};
+use crate::zk::{
+    bn254_pairing_check_be, decode_crypto_bytes, format_compressed_account_json,
+    verify_groth16_bn254_raw, Groth16VerifyOutcome, ZkWatcher,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
@@ -177,6 +186,11 @@ const SUPPORTED_METHODS: &[&str] = &[
     "blood_getExplorerOverview",
     "blood_getFundingAncestry",
     "blood_getTerminalSpoofs",
+    "blood_getProof",
+    "blood_getEpochValidators",
+    "getCompressedAccount",
+    "getCompressedAccountProof",
+    "blood_verifyGroth16",
 ];
 
 /// Read-only allowlist accepted on HTTP/3 0-RTT idempotent `GET /rpc?m=<method>`.
@@ -226,6 +240,11 @@ const READ_ONLY_GET_RPC_METHODS: &[&str] = &[
     "blood_getExplorerOverview",
     "blood_getFundingAncestry",
     "blood_getTerminalSpoofs",
+    "blood_getProof",
+    "blood_getEpochValidators",
+    "getCompressedAccount",
+    "getCompressedAccountProof",
+    "blood_verifyGroth16",
 ];
 
 /// Mutating write methods that MUST be rejected with HTTP 405 on `GET /rpc?m=...`.
@@ -725,6 +744,8 @@ pub struct RpcEngine {
     jito: Arc<JitoRelay>,
     schedule: Arc<ScheduleManager>,
     hub: Arc<ArcSwapOption<SubscriptionHub>>,
+    zk: Arc<ArcSwapOption<ZkWatcher>>,
+    proof_signer: Arc<ProofSigner>,
     node_url: String,
     send_key: String,
     client: Client,
@@ -1019,6 +1040,8 @@ impl RpcEngine {
         let epoch_cache = SwrCacheSlot::new();
         let overview_cache = SwrCacheSlot::new();
         let hub = Arc::new(ArcSwapOption::empty());
+        let zk = Arc::new(ArcSwapOption::from_pointee(ZkWatcher::new()));
+        let proof_signer = Arc::new(ProofSigner::from_db(&db));
         let templates = Arc::new(ArcSwap::from_pointee(HotTemplates::new()));
 
         // Decoupled independent background warm refreshers so slow `/market/rpc/fees`
@@ -1346,6 +1369,8 @@ impl RpcEngine {
             jito,
             schedule,
             hub,
+            zk,
+            proof_signer,
             node_url: normalized_node_url,
             send_key: normalized_send_key,
             client,
@@ -1375,6 +1400,24 @@ impl RpcEngine {
     /// `FeeOracle` and publish `bloodStateSubscribe` deltas without breaking the 5-arg `new` signature.
     pub fn attach_hub(&self, hub: Arc<SubscriptionHub>) {
         self.hub.store(Some(hub));
+    }
+
+    /// Attaches the shared Sovereign Light Protocol [`ZkWatcher`] without breaking `RpcEngine::new`.
+    pub fn attach_zk(&self, zk: Arc<ZkWatcher>) {
+        self.zk.store(Some(zk));
+    }
+
+    /// Returns the deterministic process Ed25519 Tier-2 attestation signer.
+    #[inline]
+    pub fn proof_signer(&self) -> &Arc<ProofSigner> {
+        &self.proof_signer
+    }
+
+    /// Returns the attached `ZkWatcher` (or a default empty watcher if detached).
+    pub fn zk_watcher(&self) -> Arc<ZkWatcher> {
+        self.zk
+            .load_full()
+            .unwrap_or_else(|| Arc::new(ZkWatcher::new()))
     }
 
     /// Builder variant of [`Self::attach_hub`].
@@ -1511,58 +1554,66 @@ impl RpcEngine {
             },
         };
 
+        let want_proof = headers_want_blood_proof(headers) || params_want_blood_proof(&params);
         let outcome = self
             .dispatch_single(RpcRequest {
                 id,
                 method: method_str.to_string(),
-                params,
+                params: params.clone(),
             })
             .await;
+        let (outcome, proof_tier) = self
+            .attach_blood_proof_if_requested(method_str, &params, outcome, want_proof)
+            .await;
 
-        let (cache_control, cdn_cache) = match method_str {
-            "getHealth"
-            | "getVersion"
-            | "getGenesisHash"
-            | "getMinimumBalanceForRentExemption"
-            | "getTipAccounts" => ("public, max-age=60", None),
-            "getLatestBlockhash" => (
-                "public, max-age=1, stale-while-revalidate=2",
-                Some("public, max-age=1, stale-while-revalidate=2"),
-            ),
-            "getPriorityFeeEstimate"
-            | "getRecentPrioritizationFees"
-            | "blood_getPriorityFees"
-            | "blood_getLive"
-            | "blood_getExplorerOverview" => (
-                "public, max-age=1, stale-while-revalidate=3",
-                Some("public, max-age=1, stale-while-revalidate=3"),
-            ),
-            "blood_getSchedule" => (
-                "public, max-age=5, stale-while-revalidate=30",
-                Some("public, max-age=5, stale-while-revalidate=30"),
-            ),
-            "getTransaction" | "getBlock" | "getBlockTime" => {
-                let non_null_result = match &outcome.payload {
-                    RpcResponsePayload::Json(v) => {
-                        v.get("error").is_none()
-                            && v.get("result").is_some_and(|r| !r.is_null())
+        let (cache_control, cdn_cache) = if want_proof {
+            ("no-store", None)
+        } else {
+            match method_str {
+                "getHealth"
+                | "getVersion"
+                | "getGenesisHash"
+                | "getMinimumBalanceForRentExemption"
+                | "getTipAccounts" => ("public, max-age=60", None),
+                "getLatestBlockhash" => (
+                    "public, max-age=1, stale-while-revalidate=2",
+                    Some("public, max-age=1, stale-while-revalidate=2"),
+                ),
+                "getPriorityFeeEstimate"
+                | "getRecentPrioritizationFees"
+                | "blood_getPriorityFees"
+                | "blood_getLive"
+                | "blood_getExplorerOverview" => (
+                    "public, max-age=1, stale-while-revalidate=3",
+                    Some("public, max-age=1, stale-while-revalidate=3"),
+                ),
+                "blood_getSchedule" | "blood_getEpochValidators" => (
+                    "public, max-age=5, stale-while-revalidate=30",
+                    Some("public, max-age=5, stale-while-revalidate=30"),
+                ),
+                "getTransaction" | "getBlock" | "getBlockTime" => {
+                    let non_null_result = match &outcome.payload {
+                        RpcResponsePayload::Json(v) => {
+                            v.get("error").is_none()
+                                && v.get("result").is_some_and(|r| !r.is_null())
+                        }
+                        RpcResponsePayload::Raw(_) => false,
+                    };
+                    if non_null_result {
+                        (
+                            "public, max-age=60, s-maxage=86400, immutable",
+                            Some("public, max-age=86400, immutable"),
+                        )
+                    } else {
+                        ("no-store", None)
                     }
-                    RpcResponsePayload::Raw(_) => false,
-                };
-                if non_null_result {
-                    (
-                        "public, max-age=60, s-maxage=86400, immutable",
-                        Some("public, max-age=86400, immutable"),
-                    )
-                } else {
-                    ("no-store", None)
                 }
+                _ => ("no-store", None),
             }
-            _ => ("no-store", None),
         };
 
         let raw_bytes = outcome.payload.into_bytes();
-        build_raw_json_response(
+        let mut resp = build_raw_json_response(
             StatusCode::OK,
             raw_bytes,
             outcome.source,
@@ -1571,7 +1622,9 @@ impl RpcEngine {
             cdn_cache,
             accept_zstd,
             true,
-        )
+        );
+        attach_proof_tier_header(&mut resp, proof_tier);
+        resp
     }
 
     // -----------------------------------------------------------------------
@@ -2040,8 +2093,16 @@ impl RpcEngine {
             return make_rpc_error(id, ERR_RATE_LIMITED, msg, None).to_string();
         }
 
+        let want_proof = params_want_blood_proof(&params);
         let outcome = self
-            .dispatch_single(RpcRequest { id, method, params })
+            .dispatch_single(RpcRequest {
+                id,
+                method: method.clone(),
+                params: params.clone(),
+            })
+            .await;
+        let (outcome, _) = self
+            .attach_blood_proof_if_requested(&method, &params, outcome, want_proof)
             .await;
         outcome.payload.into_string()
     }
@@ -2087,27 +2148,31 @@ impl RpcEngine {
         }
 
         // Borrowed `RawValue` zero-DOM fast-path for single non-batch JSON-RPC objects (`{...}`).
+        // Bypassed whenever opt-in `X-Blood-Proof: 1` header or `bloodProof` param is present.
+        let header_wants_proof = headers_want_blood_proof(headers);
         let trimmed = trim_ascii_start(&body);
-        if trimmed.first() == Some(&b'{') {
+        if !header_wants_proof && trimmed.first() == Some(&b'{') {
             if let Ok(borrowed) = serde_json::from_slice::<BorrowedRpcRequest<'_>>(trimmed) {
                 if borrowed.jsonrpc == Some("2.0") {
                     if let Some(method) = borrowed.method {
                         let id_raw = borrowed.id.map(RawValue::get).unwrap_or("null");
                         if is_valid_jsonrpc_id_raw(id_raw) {
                             let params_raw = borrowed.params.map(RawValue::get);
-                            if let Some((spliced, source)) =
-                                self.try_fast_path_template(method, params_raw, id_raw)
-                            {
-                                return build_raw_json_response(
-                                    StatusCode::OK,
-                                    spliced,
-                                    source,
-                                    started,
-                                    "no-store",
-                                    None,
-                                    accept_zstd,
-                                    false,
-                                );
+                            if !params_raw_wants_blood_proof(params_raw) {
+                                if let Some((spliced, source)) =
+                                    self.try_fast_path_template(method, params_raw, id_raw)
+                                {
+                                    return build_raw_json_response(
+                                        StatusCode::OK,
+                                        spliced,
+                                        source,
+                                        started,
+                                        "no-store",
+                                        None,
+                                        accept_zstd,
+                                        false,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2166,13 +2231,18 @@ impl RpcEngine {
         }
 
         if envelope.batch {
-            let outcomes = join_all(envelope.items.into_iter().map(|item| self.dispatch_item(item)))
-                .await;
-            let sources: Vec<&'static str> = outcomes.iter().map(|o| o.source).collect();
+            let outcomes = join_all(
+                envelope
+                    .items
+                    .into_iter()
+                    .map(|item| self.dispatch_item_with_proof(item, header_wants_proof)),
+            )
+            .await;
+            let sources: Vec<&'static str> = outcomes.iter().map(|(o, _)| o.source).collect();
             let merged_source = merge_sources(&sources);
             let mut buf = Vec::with_capacity(outcomes.len() * 128 + 16);
             buf.push(b'[');
-            for (idx, outcome) in outcomes.into_iter().enumerate() {
+            for (idx, (outcome, _)) in outcomes.into_iter().enumerate() {
                 if idx > 0 {
                     buf.push(b',');
                 }
@@ -2198,8 +2268,10 @@ impl RpcEngine {
                     None,
                 ))
             });
-            let outcome = self.dispatch_item(item).await;
-            build_raw_json_response(
+            let (outcome, proof_tier) = self
+                .dispatch_item_with_proof(item, header_wants_proof)
+                .await;
+            let mut resp = build_raw_json_response(
                 StatusCode::OK,
                 outcome.payload.into_bytes(),
                 outcome.source,
@@ -2208,7 +2280,9 @@ impl RpcEngine {
                 None,
                 accept_zstd,
                 false,
-            )
+            );
+            attach_proof_tier_header(&mut resp, proof_tier);
+            resp
         }
     }
 
@@ -2704,14 +2778,256 @@ impl RpcEngine {
     // Core JSON-RPC 2.0 Method Dispatch
     // -----------------------------------------------------------------------
 
-    async fn dispatch_item(&self, item: ParsedItem) -> DispatchOutcome {
+    async fn dispatch_item_with_proof(
+        &self,
+        item: ParsedItem,
+        header_wants_proof: bool,
+    ) -> (DispatchOutcome, Option<&'static str>) {
         match item {
-            ParsedItem::Invalid(err_resp) => DispatchOutcome {
-                payload: RpcResponsePayload::Json(err_resp),
-                source: "blood-state",
-            },
-            ParsedItem::Valid(req) => self.dispatch_single(req).await,
+            ParsedItem::Invalid(err_resp) => (
+                DispatchOutcome {
+                    payload: RpcResponsePayload::Json(err_resp),
+                    source: "blood-state",
+                },
+                None,
+            ),
+            ParsedItem::Valid(req) => {
+                let want_proof = header_wants_proof || params_want_blood_proof(&req.params);
+                let method = req.method.clone();
+                let params = req.params.clone();
+                let outcome = self.dispatch_single(req).await;
+                self.attach_blood_proof_if_requested(&method, &params, outcome, want_proof)
+                    .await
+            }
         }
+    }
+
+    async fn attach_blood_proof_if_requested(
+        &self,
+        method: &str,
+        params: &Value,
+        outcome: DispatchOutcome,
+        want_proof: bool,
+    ) -> (DispatchOutcome, Option<&'static str>) {
+        if !want_proof {
+            return (outcome, None);
+        }
+        // Dedicated proof/ZK methods already return proof payloads directly.
+        if matches!(
+            method,
+            "blood_getProof"
+                | "blood_getEpochValidators"
+                | "getCompressedAccountProof"
+                | "blood_verifyGroth16"
+        ) {
+            return (outcome, None);
+        }
+
+        let mut val = outcome.payload.into_value();
+        if val.get("error").is_some() || val.get("result").is_none() {
+            return (
+                DispatchOutcome {
+                    payload: RpcResponsePayload::Json(val),
+                    source: outcome.source,
+                },
+                None,
+            );
+        }
+
+        let result_slot_hint = val
+            .get("result")
+            .and_then(|r| {
+                r.as_u64()
+                    .or_else(|| r.get("context").and_then(|c| c.get("slot")).and_then(Value::as_u64))
+                    .or_else(|| r.get("slot").and_then(Value::as_u64))
+            });
+        let result_compressed_hash = val
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.get("hash"))
+            .and_then(Value::as_str)
+            .and_then(decode_pubkey);
+
+        let db = Arc::clone(&self.db);
+        let signer = Arc::clone(&self.proof_signer);
+        let zk = self.zk_watcher();
+        let active_bls = self.schedule.active_bls_set();
+        let method_owned = method.to_string();
+        let params_owned = params.clone();
+
+        let proof_pair: Option<(Value, &'static str)> = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            match method_owned.as_str() {
+                "getBalance" | "getAccountInfo" => {
+                    let pk_str = param_arr_get(&params_owned, 0).and_then(Value::as_str)?;
+                    let pk = decode_pubkey(pk_str)?;
+                    let acct = db.get_account(&pk).ok().flatten();
+                    let proof = build_tier2_account_proof_json(
+                        &db,
+                        &signer,
+                        &pk,
+                        acct.as_ref(),
+                        head,
+                        active_bls.as_ref(),
+                    );
+                    Some((proof, PROOF_TIER_ATTESTATION))
+                }
+                "getMultipleAccounts" => {
+                    let arr = param_arr_get(&params_owned, 0).and_then(Value::as_array)?;
+                    let mut proofs = Vec::new();
+                    for item in arr.iter().take(16) {
+                        if let Some(pk) = item.as_str().and_then(decode_pubkey) {
+                            let acct = db.get_account(&pk).ok().flatten();
+                            proofs.push(build_tier2_account_proof_json(
+                                &db,
+                                &signer,
+                                &pk,
+                                acct.as_ref(),
+                                head,
+                                active_bls.as_ref(),
+                            ));
+                        }
+                    }
+                    Some((
+                        json!({
+                            "tier": PROOF_TIER_ATTESTATION,
+                            "kind": "multipleAccounts",
+                            "l1BoundaryNote": L1_BOUNDARY_NOTE,
+                            "attestationPubkey": signer.pubkey_base58(),
+                            "accounts": proofs,
+                        }),
+                        PROOF_TIER_ATTESTATION,
+                    ))
+                }
+                "getTransaction" => {
+                    let sig_str = param_arr_get(&params_owned, 0).and_then(Value::as_str)?;
+                    let sig = decode_signature(sig_str)?;
+                    let tx = db.get_tx(&sig).ok().flatten()?;
+                    if let Some(rec) = db.get_block_proof(tx.slot).ok().flatten() {
+                        Some((
+                            build_tier1_block_proof_json(
+                                &db,
+                                &rec,
+                                "tx",
+                                0,
+                                active_bls.as_ref(),
+                                Some(&tx),
+                            ),
+                            PROOF_TIER_L1,
+                        ))
+                    } else if let Some(blk) = db.get_block(tx.slot).ok().flatten() {
+                        Some((
+                            build_unanchored_block_fallback_json(&blk, &signer, Some(&tx)),
+                            PROOF_TIER_ATTESTATION,
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                "getBlock" | "getBlockTime" => {
+                    let slot = param_arr_get(&params_owned, 0).and_then(Value::as_u64)?;
+                    if let Some(rec) = db.get_block_proof(slot).ok().flatten() {
+                        Some((
+                            build_tier1_block_proof_json(
+                                &db,
+                                &rec,
+                                "block",
+                                0,
+                                active_bls.as_ref(),
+                                None,
+                            ),
+                            PROOF_TIER_L1,
+                        ))
+                    } else if let Some(blk) = db.get_block(slot).ok().flatten() {
+                        Some((
+                            build_unanchored_block_fallback_json(&blk, &signer, None),
+                            PROOF_TIER_ATTESTATION,
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                "getCompressedAccount" => {
+                    let hash = result_compressed_hash?;
+                    let view = zk.get_compressed_account_proof(&hash)?;
+                    let val = serde_json::to_value(view).ok()?;
+                    Some((val, PROOF_TIER_ZK))
+                }
+                "getLatestBlockhash" | "getSlot" | "getBlockHeight" => {
+                    let kind = if method_owned == "getLatestBlockhash" {
+                        "blockhash"
+                    } else {
+                        "block"
+                    };
+                    let rec_opt = result_slot_hint
+                        .and_then(|s| db.get_block_proof(s).ok().flatten())
+                        .or_else(|| db.get_latest_block_proof().ok().flatten());
+                    if let Some(rec) = rec_opt {
+                        Some((
+                            build_tier1_block_proof_json(
+                                &db,
+                                &rec,
+                                kind,
+                                0,
+                                active_bls.as_ref(),
+                                None,
+                            ),
+                            PROOF_TIER_L1,
+                        ))
+                    } else if let Some(blk) = result_slot_hint
+                        .and_then(|s| db.get_block(s).ok().flatten())
+                        .or_else(|| db.get_block(head).ok().flatten())
+                    {
+                        Some((
+                            build_unanchored_block_fallback_json(&blk, &signer, None),
+                            PROOF_TIER_ATTESTATION,
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => db.get_latest_block_proof().ok().flatten().map(|rec| {
+                    (
+                        build_tier1_block_proof_json(
+                            &db,
+                            &rec,
+                            "tip",
+                            0,
+                            active_bls.as_ref(),
+                            None,
+                        ),
+                        PROOF_TIER_L1,
+                    )
+                }),
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some((proof_val, tier)) = proof_pair else {
+            return (
+                DispatchOutcome {
+                    payload: RpcResponsePayload::Json(val),
+                    source: outcome.source,
+                },
+                None,
+            );
+        };
+
+        if let Some(res_obj) = val.get_mut("result").and_then(Value::as_object_mut) {
+            res_obj.insert("bloodProof".to_string(), proof_val);
+        } else if let Some(top_obj) = val.as_object_mut() {
+            top_obj.insert("bloodProof".to_string(), proof_val);
+        }
+
+        (
+            DispatchOutcome {
+                payload: RpcResponsePayload::Json(val),
+                source: outcome.source,
+            },
+            Some(tier),
+        )
     }
 
     async fn dispatch_single(&self, req: RpcRequest) -> DispatchOutcome {
@@ -2841,6 +3157,15 @@ impl RpcEngine {
             "blood_getTerminalSpoofs" => {
                 self.rpc_blood_get_terminal_spoofs(id, &params).await
             }
+            "blood_getProof" => self.rpc_blood_get_proof(id, &params).await,
+            "blood_getEpochValidators" => {
+                self.rpc_blood_get_epoch_validators(id, &params).await
+            }
+            "getCompressedAccount" => self.rpc_get_compressed_account(id, &params).await,
+            "getCompressedAccountProof" => {
+                self.rpc_get_compressed_account_proof(id, &params).await
+            }
+            "blood_verifyGroth16" => self.rpc_blood_verify_groth16(id, &params).await,
             _ => DispatchOutcome {
                 payload: RpcResponsePayload::Json(make_rpc_error(
                     id,
@@ -7806,6 +8131,654 @@ impl RpcEngine {
             "blood-svm",
         )
     }
+
+    // -----------------------------------------------------------------------
+    // BLOOD-PROOF & Sovereign Light Protocol ZK-Compression RPCs (Methods 49-53)
+    // -----------------------------------------------------------------------
+
+    async fn rpc_blood_get_proof(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let first = params
+            .as_object()
+            .map(|_| params)
+            .or_else(|| param_arr_get(params, 0));
+
+        let mut proof_type: Option<String> = None;
+        let mut slot_opt: Option<u64> = None;
+        let mut sig_opt: Option<String> = None;
+        let mut pubkey_opt: Option<String> = None;
+        let mut hash_opt: Option<String> = None;
+        let mut address_opt: Option<String> = None;
+        let mut fec_index: usize = 0;
+        let mut epoch_opt: Option<u64> = None;
+        let mut limit_opt: Option<usize> = None;
+
+        if let Some(arg) = first {
+            if let Some(s) = arg.as_u64() {
+                proof_type = Some("block".to_string());
+                slot_opt = Some(s);
+            } else if let Some(s) = arg.as_str() {
+                if decode_signature(s).is_some() {
+                    proof_type = Some("tx".to_string());
+                    sig_opt = Some(s.to_string());
+                } else if decode_pubkey(s).is_some() {
+                    proof_type = Some("account".to_string());
+                    pubkey_opt = Some(s.to_string());
+                } else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Expected slot u64, base58 signature/pubkey, or proof query object",
+                        "blood-state",
+                    );
+                }
+            } else if let Some(obj) = arg.as_object() {
+                proof_type = obj
+                    .get("type")
+                    .or_else(|| obj.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                slot_opt = obj.get("slot").and_then(Value::as_u64);
+                sig_opt = obj
+                    .get("signature")
+                    .or_else(|| obj.get("sig"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                pubkey_opt = obj
+                    .get("pubkey")
+                    .or_else(|| obj.get("account"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                hash_opt = obj
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                address_opt = obj
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                fec_index = obj
+                    .get("fecIndex")
+                    .or_else(|| obj.get("fec_index"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                epoch_opt = obj.get("epoch").and_then(Value::as_u64);
+                limit_opt = obj
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+            } else if !arg.is_null() {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid blood_getProof parameters",
+                    "blood-state",
+                );
+            }
+        }
+
+        let resolved_type = proof_type.unwrap_or_else(|| {
+            if sig_opt.is_some() {
+                "tx".to_string()
+            } else if pubkey_opt.is_some() {
+                "account".to_string()
+            } else if hash_opt.is_some() || address_opt.is_some() {
+                "compressedaccount".to_string()
+            } else if epoch_opt.is_some() {
+                "epoch".to_string()
+            } else {
+                "block".to_string()
+            }
+        });
+
+        let db = Arc::clone(&self.db);
+        let signer = Arc::clone(&self.proof_signer);
+        let zk = self.zk_watcher();
+        let active_bls = self.schedule.active_bls_set();
+
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, (i64, &'static str)> {
+            match resolved_type.as_str() {
+                "block" | "blockhash" => {
+                    let target_rec = match slot_opt {
+                        Some(s) => db.get_block_proof(s).ok().flatten(),
+                        None => db.get_latest_block_proof().ok().flatten(),
+                    };
+                    if let Some(rec) = target_rec {
+                        return Ok(build_tier1_block_proof_json(
+                            &db,
+                            &rec,
+                            if resolved_type == "blockhash" {
+                                "blockhash"
+                            } else {
+                                "block"
+                            },
+                            fec_index,
+                            active_bls.as_ref(),
+                            None,
+                        ));
+                    }
+                    let fallback_slot = slot_opt.unwrap_or_else(|| db.indexed_slot());
+                    if let Some(blk) = db.get_block(fallback_slot).ok().flatten() {
+                        return Ok(build_unanchored_block_fallback_json(&blk, &signer, None));
+                    }
+                    Ok(Value::Null)
+                }
+                "tx" | "transaction" => {
+                    let Some(sig_str) = sig_opt.as_deref() else {
+                        return Err((ERR_INVALID_PARAMS, "Missing transaction signature"));
+                    };
+                    let Some(sig) = decode_signature(sig_str) else {
+                        return Err((ERR_INVALID_PARAMS, "Invalid transaction signature"));
+                    };
+                    let Some(tx) = db.get_tx(&sig).ok().flatten() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Some(rec) = db.get_block_proof(tx.slot).ok().flatten() {
+                        return Ok(build_tier1_block_proof_json(
+                            &db,
+                            &rec,
+                            "tx",
+                            fec_index,
+                            active_bls.as_ref(),
+                            Some(&tx),
+                        ));
+                    }
+                    if let Some(blk) = db.get_block(tx.slot).ok().flatten() {
+                        return Ok(build_unanchored_block_fallback_json(
+                            &blk,
+                            &signer,
+                            Some(&tx),
+                        ));
+                    }
+                    Ok(Value::Null)
+                }
+                "account" | "balance" => {
+                    let Some(pk_str) = pubkey_opt.as_deref().or(address_opt.as_deref()) else {
+                        return Err((ERR_INVALID_PARAMS, "Missing account pubkey"));
+                    };
+                    let Some(pk) = decode_pubkey(pk_str) else {
+                        return Err((ERR_INVALID_PARAMS, "Invalid account pubkey"));
+                    };
+                    let head = db.indexed_slot().max(db.snapshot_slot());
+                    let acct = db.get_account(&pk).ok().flatten();
+                    Ok(build_tier2_account_proof_json(
+                        &db,
+                        &signer,
+                        &pk,
+                        acct.as_ref(),
+                        head,
+                        active_bls.as_ref(),
+                    ))
+                }
+                "compressed" | "compressedaccount" | "zk" => {
+                    let hash = if let Some(h_str) = hash_opt.as_deref() {
+                        decode_pubkey_or_hex32(h_str)
+                            .ok_or((ERR_INVALID_PARAMS, "Invalid compressed account hash"))?
+                    } else if let Some(a_str) = address_opt.as_deref() {
+                        let addr = decode_pubkey_or_hex32(a_str)
+                            .ok_or((ERR_INVALID_PARAMS, "Invalid compressed account address"))?;
+                        match zk.get_compressed_account(None, Some(&addr)) {
+                            Some(rec) => rec.hash,
+                            None => return Ok(Value::Null),
+                        }
+                    } else {
+                        return Err((
+                            ERR_INVALID_PARAMS,
+                            "Expected hash or address for compressedAccount proof",
+                        ));
+                    };
+                    match zk.get_compressed_account_proof(&hash) {
+                        Some(view) => Ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+                        None => Ok(Value::Null),
+                    }
+                }
+                "epoch" | "validators" => {
+                    let bls = match epoch_opt {
+                        Some(ep) => {
+                            if active_bls.as_ref().is_some_and(|s| s.epoch == ep) {
+                                active_bls
+                            } else {
+                                db.get_epoch_bls_validators(ep).ok().flatten()
+                            }
+                        }
+                        None => active_bls,
+                    };
+                    Ok(build_epoch_validators_json(
+                        &db,
+                        &signer,
+                        bls.as_ref(),
+                        limit_opt,
+                    ))
+                }
+                _ => Err((
+                    ERR_INVALID_PARAMS,
+                    "Unsupported proof type: use block, tx, account, compressedAccount, or epoch",
+                )),
+            }
+        })
+        .await;
+
+        match res {
+            Ok(Ok(val)) => ok_outcome(id, val, "blood-state"),
+            Ok(Err((code, msg))) => err_outcome(id, code, msg, "blood-state"),
+            Err(e) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("proof worker failed: {e}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_blood_get_epoch_validators(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let mut epoch_opt: Option<u64> = None;
+        let mut limit_opt: Option<usize> = None;
+
+        let cfg = params
+            .as_object()
+            .or_else(|| param_arr_get(params, 0).and_then(Value::as_object));
+        if let Some(obj) = cfg {
+            epoch_opt = obj.get("epoch").and_then(Value::as_u64);
+            limit_opt = obj
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+        } else if let Some(ep) = param_arr_get(params, 0).and_then(Value::as_u64) {
+            epoch_opt = Some(ep);
+        } else if let Some(first) = param_arr_get(params, 0) {
+            if !first.is_null() {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional param must be an epoch u64 or { epoch?, limit? } object",
+                    "blood-state",
+                );
+            }
+        }
+
+        let db = Arc::clone(&self.db);
+        let signer = Arc::clone(&self.proof_signer);
+        let active_bls = self.schedule.active_bls_set();
+        let current_epoch = self
+            .schedule
+            .epoch_schedule()
+            .get_epoch(self.head_slot_local());
+
+        match tokio::task::spawn_blocking(move || {
+            let bls = match epoch_opt {
+                Some(ep) => {
+                    if active_bls.as_ref().is_some_and(|s| s.epoch == ep) {
+                        active_bls
+                    } else {
+                        db.get_epoch_bls_validators(ep).ok().flatten()
+                    }
+                }
+                None => active_bls
+                    .or_else(|| db.get_epoch_bls_validators(current_epoch).ok().flatten()),
+            };
+            build_epoch_validators_json(&db, &signer, bls.as_ref(), limit_opt)
+        })
+        .await
+        {
+            Ok(val) => ok_outcome(id, val, "blood-state"),
+            Err(e) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("epoch validator worker failed: {e}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_get_compressed_account(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let (hash_opt, addr_opt) = match parse_compressed_account_selector(params) {
+            Ok(sel) => sel,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+        let zk = self.zk_watcher();
+        let slot = self.head_slot_local();
+        let value = zk
+            .get_compressed_account(hash_opt.as_ref(), addr_opt.as_ref())
+            .map(|rec| format_compressed_account_json(&rec))
+            .unwrap_or(Value::Null);
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": value,
+            }),
+            "blood-state",
+        )
+    }
+
+    async fn rpc_get_compressed_account_proof(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let (hash_opt, addr_opt) = match parse_compressed_account_selector(params) {
+            Ok(sel) => sel,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+        let zk = self.zk_watcher();
+        let slot = self.head_slot_local();
+        let resolved_hash = match hash_opt {
+            Some(h) => Some(h),
+            None => addr_opt
+                .as_ref()
+                .and_then(|a| zk.get_compressed_account(None, Some(a)))
+                .map(|r| r.hash),
+        };
+        let value = resolved_hash
+            .and_then(|h| zk.get_compressed_account_proof(&h))
+            .and_then(|v| serde_json::to_value(v).ok())
+            .unwrap_or(Value::Null);
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": value,
+            }),
+            "blood-state",
+        )
+    }
+
+    async fn rpc_blood_verify_groth16(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(obj) = params
+            .as_object()
+            .or_else(|| param_arr_get(params, 0).and_then(Value::as_object))
+        else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected { proof: {a,b,c}, vk: {alpha,beta,gamma,delta,ic}, publicInputs: [...] } or { pairingInputHex }",
+                "blood-state",
+            );
+        };
+
+        let zk = self.zk_watcher();
+
+        // Mode 1: Raw EIP-197 BN254 multi-pairing check (`pairingInputHex`).
+        if let Some(hex_val) = obj
+            .get("pairingInputHex")
+            .or_else(|| obj.get("pairing_input_hex"))
+            .and_then(Value::as_str)
+        {
+            let Some(raw) = decode_hex(hex_val) else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid hex in pairingInputHex",
+                    "blood-state",
+                );
+            };
+            if raw.len() > 192 * 32 {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "pairingInputHex exceeds maximum 32 pairing pairs",
+                    "blood-state",
+                );
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let pairs_count = raw.len() / 192;
+                match bn254_pairing_check_be(&raw) {
+                    Ok(valid) => Groth16VerifyOutcome {
+                        valid,
+                        curve: "BN254",
+                        protocol: "EIP-197-Pairing",
+                        pairing_checks: pairs_count,
+                        public_inputs_count: 0,
+                        verify_us: started.elapsed().as_micros() as u64,
+                        error: None,
+                    },
+                    Err(e) => Groth16VerifyOutcome {
+                        valid: false,
+                        curve: "BN254",
+                        protocol: "EIP-197-Pairing",
+                        pairing_checks: pairs_count,
+                        public_inputs_count: 0,
+                        verify_us: started.elapsed().as_micros() as u64,
+                        error: Some(e.to_string()),
+                    },
+                }
+            })
+            .await;
+
+            return match res {
+                Ok(outcome) => {
+                    zk.record_groth16_check(outcome.valid);
+                    ok_outcome(
+                        id,
+                        serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                        "blood-state",
+                    )
+                }
+                Err(e) => err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("BN254 pairing worker failed: {e}"),
+                    "blood-state",
+                ),
+            };
+        }
+
+        // Mode 2: Full structured Groth16 verification.
+        let Some(proof_obj) = obj.get("proof").and_then(Value::as_object) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Missing proof object { a, b, c }",
+                "blood-state",
+            );
+        };
+        let Some(vk_obj) = obj
+            .get("vk")
+            .or_else(|| obj.get("verifyingKey"))
+            .and_then(Value::as_object)
+        else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Missing vk object { alpha, beta, gamma, delta, ic }",
+                "blood-state",
+            );
+        };
+        let Some(a) = proof_obj.get("a").and_then(decode_crypto_bytes::<64>) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid 64-byte proof.a", "blood-state");
+        };
+        let Some(b) = proof_obj.get("b").and_then(decode_crypto_bytes::<128>) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid 128-byte proof.b", "blood-state");
+        };
+        let Some(c) = proof_obj.get("c").and_then(decode_crypto_bytes::<64>) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid 64-byte proof.c", "blood-state");
+        };
+        let Some(alpha) = vk_obj.get("alpha").and_then(decode_crypto_bytes::<64>) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid 64-byte vk.alpha", "blood-state");
+        };
+        let Some(beta) = vk_obj.get("beta").and_then(decode_crypto_bytes::<128>) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid 128-byte vk.beta", "blood-state");
+        };
+        let Some(gamma) = vk_obj.get("gamma").and_then(decode_crypto_bytes::<128>) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid 128-byte vk.gamma", "blood-state");
+        };
+        let Some(delta) = vk_obj.get("delta").and_then(decode_crypto_bytes::<128>) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid 128-byte vk.delta", "blood-state");
+        };
+        let Some(ic_arr) = vk_obj.get("ic").and_then(Value::as_array) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Missing vk.ic array", "blood-state");
+        };
+        if ic_arr.is_empty() || ic_arr.len() > 65 {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "vk.ic length must be between 1 and 65",
+                "blood-state",
+            );
+        }
+        let mut ic = Vec::with_capacity(ic_arr.len());
+        for item in ic_arr {
+            let Some(pt) = decode_crypto_bytes::<64>(item) else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid 64-byte G1 point in vk.ic",
+                    "blood-state",
+                );
+            };
+            ic.push(pt);
+        }
+
+        let inputs_arr = obj
+            .get("publicInputs")
+            .or_else(|| obj.get("public_inputs"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if inputs_arr.len() > 64 {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "publicInputs exceeds maximum 64 elements",
+                "blood-state",
+            );
+        }
+        let mut public_inputs = Vec::with_capacity(inputs_arr.len());
+        for item in &inputs_arr {
+            let Some(scalar) = decode_crypto_bytes::<32>(item) else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid 32-byte BE scalar in publicInputs",
+                    "blood-state",
+                );
+            };
+            public_inputs.push(scalar);
+        }
+
+        let res = tokio::task::spawn_blocking(move || {
+            verify_groth16_bn254_raw(
+                &a,
+                &b,
+                &c,
+                &alpha,
+                &beta,
+                &gamma,
+                &delta,
+                &ic,
+                &public_inputs,
+            )
+        })
+        .await;
+
+        match res {
+            Ok(outcome) => {
+                zk.record_groth16_check(outcome.valid);
+                ok_outcome(
+                    id,
+                    serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                    "blood-state",
+                )
+            }
+            Err(e) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("Groth16 verification worker failed: {e}"),
+                "blood-state",
+            ),
+        }
+    }
+}
+
+fn headers_want_blood_proof(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-blood-proof")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+}
+
+#[inline]
+fn params_raw_wants_blood_proof(params_raw: Option<&str>) -> bool {
+    params_raw.is_some_and(|s| s.contains("bloodProof"))
+}
+
+fn params_want_blood_proof(params: &Value) -> bool {
+    match params {
+        Value::Object(map) => map.get("bloodProof").and_then(Value::as_bool) == Some(true),
+        Value::Array(items) => items.iter().any(|item| {
+            item.as_object()
+                .and_then(|m| m.get("bloodProof"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        }),
+        _ => false,
+    }
+}
+
+fn attach_proof_tier_header(resp: &mut Response, tier: Option<&'static str>) {
+    if let Some(t) = tier {
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-blood-proof-tier"),
+            HeaderValue::from_static(t),
+        );
+    }
+}
+
+fn decode_pubkey_or_hex32(s: &str) -> Option<[u8; 32]> {
+    if let Some(pk) = decode_pubkey(s) {
+        return Some(pk);
+    }
+    let hex_bytes = decode_hex(s)?;
+    if hex_bytes.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&hex_bytes);
+        return Some(out);
+    }
+    None
+}
+
+fn parse_compressed_account_selector(
+    params: &Value,
+) -> Result<(Option<[u8; 32]>, Option<[u8; 32]>), &'static str> {
+    let first = params
+        .as_object()
+        .map(|_| params)
+        .or_else(|| param_arr_get(params, 0));
+    let Some(arg) = first else {
+        return Err("Expected { hash?, address? } or [<hash>]");
+    };
+    if let Some(s) = arg.as_str() {
+        let h = decode_pubkey_or_hex32(s).ok_or("Invalid compressed account hash")?;
+        return Ok((Some(h), None));
+    }
+    let Some(obj) = arg.as_object() else {
+        return Err("Expected { hash?, address? } or [<hash>]");
+    };
+    let hash_opt = match obj.get("hash").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v.as_str().ok_or("hash must be a base58 or hex string")?;
+            Some(decode_pubkey_or_hex32(s).ok_or("Invalid 32-byte compressed account hash")?)
+        }
+        None => None,
+    };
+    let addr_opt = match obj.get("address").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v.as_str().ok_or("address must be a base58 or hex string")?;
+            Some(decode_pubkey_or_hex32(s).ok_or("Invalid 32-byte compressed account address")?)
+        }
+        None => None,
+    };
+    if hash_opt.is_none() && addr_opt.is_none() {
+        return Err("Expected at least one of hash or address");
+    }
+    Ok((hash_opt, addr_opt))
 }
 
 async fn fetch_node_json_with(
@@ -7866,9 +8839,9 @@ async fn post_node_ok_with(
 }
 
 const CORS_ALLOW_HEADERS: &str =
-    "Content-Type, Authorization, solana-client, x-blood-bypass-cache, x-blood-after-write";
+    "Content-Type, Authorization, solana-client, x-blood-bypass-cache, x-blood-after-write, x-blood-proof";
 const CORS_EXPOSE_HEADERS: &str =
-    "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms, X-Blood-Edge-Cache, X-Blood-Edge-Colo, X-Blood-Origin-Ms, X-Blood-Edge-Ms, X-Blood-Write-Ts";
+    "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms, X-Blood-Edge-Cache, X-Blood-Edge-Colo, X-Blood-Origin-Ms, X-Blood-Edge-Ms, X-Blood-Write-Ts, X-Blood-Proof-Tier";
 
 /// CORS preflight handler for cross-origin Solana JSON-RPC 2.0 callers.
 pub async fn handle_rpc_options() -> Response {
@@ -13886,5 +14859,270 @@ mod tests {
             read_response_json(engine.handle_post(&headers, Bytes::from(over_2mib)).await).await;
         assert_eq!(st_413, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(body_413["error"]["code"], ERR_INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn rpc_53_methods_proof_carrying_opt_in_and_zk_rpcs() {
+        use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
+        use crate::proof::{
+            compute_block_id_with_parent, ed25519_public_key, ed25519_sign, encode_hex, sha256,
+            FecSetProof, StoredBlockProof,
+        };
+        use crate::zk::CANONICAL_V2_STATE_TREE_1;
+
+        assert_eq!(SUPPORTED_METHODS.len(), 53);
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let zk = Arc::new(ZkWatcher::new());
+
+        // Populate Epoch BLS validator set in ScheduleManager.
+        let bls_set = collect_epoch_bls_validators(
+            900,
+            &[VoteAccountStake {
+                vote_pubkey: [0xA1u8; 32],
+                node_pubkey: [0xB1u8; 32],
+                stake: 50_000_000_000,
+                bls_pubkey: Some([0x99u8; 48]),
+            }],
+        );
+        schedule.set_active_bls_set(bls_set.clone());
+
+        let engine = RpcEngine::new(
+            Arc::clone(&db),
+            jito,
+            Arc::clone(&schedule),
+            String::new(),
+            String::new(),
+        );
+        engine.attach_zk(Arc::clone(&zk));
+
+        // Seed parent & child Tier-1 L1 block proofs in CF_PROOFS.
+        let leader_seed = [0x31u8; 32];
+        let leader_pk = ed25519_public_key(&leader_seed);
+        let parent_id = sha256(b"rpc-parent-999");
+        db.put_block_proof(&StoredBlockProof {
+            slot: 999,
+            parent_slot: 998,
+            made_ms: 1_760_000_999_000,
+            sig_count: 5,
+            leader: leader_pk,
+            block_id: parent_id,
+            bank_hash: sha256(b"bank-999"),
+            last_blockhash: sha256(b"bh-999"),
+            fec_sets: vec![FecSetProof {
+                fec_root: parent_id,
+                fec_seal: ed25519_sign(&leader_seed, &parent_id),
+            }],
+        })
+        .unwrap();
+
+        let fec_roots = vec![sha256(b"rpc-fec-0"), sha256(b"rpc-fec-1")];
+        let block_id = compute_block_id_with_parent(&fec_roots, 999, &parent_id);
+        db.put_block_proof(&StoredBlockProof {
+            slot: 1000,
+            parent_slot: 999,
+            made_ms: 1_760_001_000_000,
+            sig_count: 12,
+            leader: leader_pk,
+            block_id,
+            bank_hash: sha256(b"bank-1000"),
+            last_blockhash: sha256(b"bh-1000"),
+            fec_sets: fec_roots
+                .iter()
+                .map(|r| FecSetProof {
+                    fec_root: *r,
+                    fec_seal: ed25519_sign(&leader_seed, r),
+                })
+                .collect(),
+        })
+        .unwrap();
+
+        let alice = [0x11u8; 32];
+        let (raw_tx, sig_b58) = build_minimal_signed_tx(0x7A);
+        let sig_bytes = decode_signature(&sig_b58).unwrap();
+        db.put_account(
+            &alice,
+            &StoredAccount {
+                slot: 1000,
+                lamports: 7_500_000_000,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: Vec::new(),
+            },
+        )
+        .unwrap();
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 1000,
+                blockhash: encode_pubkey(&sha256(b"bh-1000")),
+                parent_slot: 999,
+                block_time: 1_760_001_000,
+                tx_count: 1,
+                signatures: vec![sig_b58.clone()],
+            },
+            &[StoredTx {
+                signature: sig_bytes,
+                slot: 1000,
+                tx_index: 0,
+                block_time: 1_760_001_000,
+                fee: 5_000,
+                err: None,
+                signers: vec![alice],
+                writable: vec![alice],
+                programs: vec![SYSTEM_PROGRAM_ID],
+                raw: raw_tx,
+            }],
+        )
+        .unwrap();
+
+        // 1. Opt-in `X-Blood-Proof: 1` on getBalance -> honest Tier-2 FRAUD_PROVABLE_ATTESTATION!
+        let mut proof_headers = HeaderMap::new();
+        proof_headers.insert(
+            HeaderName::from_static("x-blood-proof"),
+            HeaderValue::from_static("1"),
+        );
+        let req_bal = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getBalance",
+                "params": [encode_pubkey(&alice)]
+            }))
+            .unwrap(),
+        );
+        let (st, hdrs, body) =
+            read_response_json(engine.handle_post(&proof_headers, req_bal).await).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get("x-blood-proof-tier").unwrap(), PROOF_TIER_ATTESTATION);
+        assert_eq!(body["result"]["value"], 7_500_000_000u64);
+        assert_eq!(body["result"]["bloodProof"]["tier"], PROOF_TIER_ATTESTATION);
+        assert_eq!(
+            body["result"]["bloodProof"]["l1BoundaryNote"],
+            L1_BOUNDARY_NOTE
+        );
+        assert_eq!(body["result"]["bloodProof"]["lastWriteSig"], sig_b58);
+        assert_eq!(body["result"]["bloodProof"]["receipt"]["verified"], true);
+        assert_eq!(
+            body["result"]["bloodProof"]["l1BlockAnchor"]["tier"],
+            PROOF_TIER_L1
+        );
+        assert_eq!(
+            body["result"]["bloodProof"]["l1BlockAnchor"]["fecSealVerified"],
+            true
+        );
+
+        // 2. Opt-in `{"bloodProof": true}` param on getBlock -> Tier-1 L1_CRYPTOGRAPHIC_PROOF!
+        let req_blk = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "getBlock",
+                "params": [1000u64, { "transactionDetails": "signatures", "bloodProof": true }]
+            }))
+            .unwrap(),
+        );
+        let (_, hdrs_blk, body_blk) =
+            read_response_json(engine.handle_post(&HeaderMap::new(), req_blk).await).await;
+        assert_eq!(hdrs_blk.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
+        assert_eq!(body_blk["result"]["bloodProof"]["tier"], PROOF_TIER_L1);
+        assert_eq!(
+            body_blk["result"]["bloodProof"]["blockIdBranchVerified"],
+            true
+        );
+
+        // 3. `blood_getEpochValidators` returns SIMD-0357 validator set + attestation pubkey!
+        let req_ep = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "blood_getEpochValidators",
+                "params": []
+            }))
+            .unwrap(),
+        );
+        let (_, _, body_ep) =
+            read_response_json(engine.handle_post(&HeaderMap::new(), req_ep).await).await;
+        assert_eq!(body_ep["result"]["epoch"], 900u64);
+        assert_eq!(body_ep["result"]["blsValidatorCount"], 1u64);
+        assert_eq!(
+            body_ep["result"]["attestationPubkey"],
+            engine.proof_signer().pubkey_base58()
+        );
+
+        // 4. `blood_getProof` for tx & account
+        let req_p = Bytes::from(
+            serde_json::to_vec(&json!([
+                { "jsonrpc": "2.0", "id": 10, "method": "blood_getProof", "params": [{ "type": "tx", "signature": sig_b58 }] },
+                { "jsonrpc": "2.0", "id": 11, "method": "blood_getProof", "params": [{ "type": "account", "pubkey": encode_pubkey(&alice) }] }
+            ]))
+            .unwrap(),
+        );
+        let (_, _, body_p) =
+            read_response_json(engine.handle_post(&HeaderMap::new(), req_p).await).await;
+        assert_eq!(body_p[0]["result"]["tier"], PROOF_TIER_L1);
+        assert_eq!(body_p[0]["result"]["txSignature"], sig_b58);
+        assert_eq!(body_p[1]["result"]["tier"], PROOF_TIER_ATTESTATION);
+        assert_eq!(body_p[1]["result"]["l1BoundaryNote"], L1_BOUNDARY_NOTE);
+
+        // 5. `getCompressedAccount`, `getCompressedAccountProof`, and `blood_verifyGroth16`
+        let c_hash = sha256(b"rpc-zk-leaf-1");
+        let c_addr = sha256(b"rpc-zk-addr-1");
+        zk.upsert_compressed_account(
+            c_hash,
+            Some(c_addr),
+            alice,
+            1_234_567,
+            CANONICAL_V2_STATE_TREE_1,
+            1000,
+            sig_bytes,
+            vec![1, 2, 3, 4],
+        );
+
+        // Build a valid BN254 EIP-197 empty-pair & generator-negation pairing check (e(G1,G2)*e(-G1,G2)==1).
+        let mut g1_pos = [0u8; 64];
+        g1_pos[31] = 1;
+        g1_pos[63] = 2;
+        let mut g1_neg = [0u8; 64];
+        g1_neg[31] = 1;
+        // q - 2 in big-endian: 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45
+        let q_minus_2 = decode_hex(
+            "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45",
+        )
+        .unwrap();
+        g1_neg[32..64].copy_from_slice(&q_minus_2);
+        let g2_gen = decode_hex(concat!(
+            "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2",
+            "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed",
+            "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b",
+            "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa",
+        ))
+        .unwrap();
+        let mut pairing_ok = Vec::with_capacity(384);
+        pairing_ok.extend_from_slice(&g1_pos);
+        pairing_ok.extend_from_slice(&g2_gen);
+        pairing_ok.extend_from_slice(&g1_neg);
+        pairing_ok.extend_from_slice(&g2_gen);
+
+        let req_zk = Bytes::from(
+            serde_json::to_vec(&json!([
+                { "jsonrpc": "2.0", "id": 20, "method": "getCompressedAccount", "params": [{ "address": encode_pubkey(&c_addr) }] },
+                { "jsonrpc": "2.0", "id": 21, "method": "getCompressedAccountProof", "params": [{ "hash": encode_pubkey(&c_hash) }] },
+                { "jsonrpc": "2.0", "id": 22, "method": "blood_verifyGroth16", "params": [{ "pairingInputHex": encode_hex(&pairing_ok) }] }
+            ]))
+            .unwrap(),
+        );
+        let (_, _, body_zk) =
+            read_response_json(engine.handle_post(&HeaderMap::new(), req_zk).await).await;
+        assert_eq!(body_zk[0]["result"]["value"]["lamports"], 1_234_567u64);
+        assert_eq!(body_zk[1]["result"]["value"]["tier"], PROOF_TIER_ZK);
+        assert_eq!(body_zk[1]["result"]["value"]["verified"], true);
+        assert_eq!(body_zk[2]["result"]["valid"], true);
+        assert_eq!(body_zk[2]["result"]["curve"], "BN254");
     }
 }

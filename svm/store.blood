@@ -55,6 +55,10 @@ pub struct Store {
     heavy: u64
     /// Maximum account data bytes served inline by RPC account endpoints before emitting `truncated: true`.
     rpc_data_max: u64 = RPC_ACCOUNT_DATA_MAX
+    /// Running SIMD-0215 `AccountsLtHash` across accounts held in this store (updated incrementally when `track_lthash` is true).
+    lthash: LtHash = LtHash { limbs: [0u16; 1024] }
+    /// Whether `Store` mutations incrementally update `lthash` via `mix_out(old)` / `mix_in(new)`.
+    track_lthash: bool = true
 }
 
 /// The programs that need no machine, with the names that Solana gives them.
@@ -69,6 +73,7 @@ pub fn Store.new(secret: std.crypto.SipKey) -> Store {
     let s = Store {
         places: std.SecureMap.with_key(secret), kept: [], free: [], programs: [], spare: [], sysvars: [],
         slot: 0, full: STORE_FULL, margin: STORE_MARGIN, weight: 0, heavy: STORE_HEAVY, rpc_data_max: RPC_ACCOUNT_DATA_MAX,
+        lthash: LtHash.identity(), track_lthash: true,
     }
     for i in 0..NATIVES.len() {
         let data: Vec<u8> = []
@@ -180,17 +185,75 @@ pub fn Store.weigh(mut s: Store, was: u64, now: u64) { s.weight = s.weight + now
 /// Whether nothing more gets in before the next block.
 pub fn Store.stuffed(s: Store) -> bool { s.places.len() >= s.full + s.margin || s.weight >= s.heavy + s.heavy / 4 }
 
+/// Computes the SIMD-0215 `AccountsLtHash` contribution for one account at `key`.
+pub fn account_lthash(key: Key, account: view Account) -> LtHash {
+    LtHash.hash_account(key, account.owner, account.lamports, account.executable, account.data)
+}
+
+/// Applies an incremental `mix_out(old)` / `mix_in(next)` delta to `s.lthash` when tracking is enabled.
+pub fn Store.mix_lthash_delta(mut s: Store, old: LtHash, next: LtHash) {
+    if !s.track_lthash { return }
+    s.lthash.mix_out(old)
+    s.lthash.mix_in(next)
+}
+
+/// Returns the 32-byte BLAKE3 checksum of `s.lthash`.
+pub fn Store.lthash_checksum(s: Store) -> [u8; 32] {
+    s.lthash.checksum()
+}
+
+/// Recomputes `s.lthash` from scratch over every live account in `s` and enables incremental tracking.
+pub fn Store.recompute_lthash(mut s: Store) -> LtHash {
+    let total = LtHash.identity()
+    for i in 0..s.kept.len() {
+        let k = s.kept[i].key
+        if s.place(k) != i { continue }
+        let acc: view Account = s.kept[i].account
+        if acc.lamports > 0 {
+            total.mix_in(LtHash.hash_account(k, acc.owner, acc.lamports, acc.executable, acc.data))
+        }
+    }
+    s.lthash = LtHash { limbs: total.limbs }
+    s.track_lthash = true
+    total
+}
+
+/// Anchors `s.lthash` to an external full-state snapshot `AccountsLtHash` and enables incremental delta tracking.
+pub fn Store.set_lthash_anchor(mut s: Store, anchor: LtHash) {
+    s.lthash = LtHash { limbs: anchor.limbs }
+    s.track_lthash = true
+}
+
+/// Replaces the data bytes of the account at `place`, updating `weight` and incremental `s.lthash`.
+pub fn Store.set_account_data(mut s: Store, place: u64, move data: Vec<u8>) {
+    let key = s.kept[place].key
+    let old_h = if s.track_lthash { account_lthash(key, s.kept[place].account) } else { LtHash.identity() }
+    s.weigh(s.kept[place].account.data.len(), data.len())
+    s.kept[place].account.data = move data
+    if s.track_lthash {
+        let new_h = account_lthash(key, s.kept[place].account)
+        s.mix_lthash_delta(old_h, new_h)
+    }
+}
+
 /// Takes in an account, in place of the one that stood there.
 pub fn Store.put(mut s: Store, key: Key, move account: Account) {
     let place = s.place(key)
     if place != NO_PLACE {
+        let old_h = if s.track_lthash { account_lthash(key, s.kept[place].account) } else { LtHash.identity() }
+        let new_h = if s.track_lthash { account_lthash(key, account) } else { LtHash.identity() }
         s.weigh(s.kept[place].account.data.len(), account.data.len())
         s.kept[place].account = move account
+        s.mix_lthash_delta(old_h, new_h)
         s.fresh(key)
         s.unread(place)
         return
     }
     if s.stuffed() { return }
+    if s.track_lthash {
+        let new_h = account_lthash(key, account)
+        s.lthash.mix_in(new_h)
+    }
     s.weigh(0, account.data.len())
     let kept = Kept { key, account: move account, code: .Unread, used: s.slot, changed: s.slot, stale: false, guessed: false }
     match s.free.try_pop() {
@@ -203,8 +266,11 @@ pub fn Store.put(mut s: Store, key: Key, move account: Account) {
 pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
     let place = s.place(key)
     if place != NO_PLACE {
+        let old_h = if s.track_lthash { account_lthash(key, s.kept[place].account) } else { LtHash.identity() }
+        let new_h = if s.track_lthash { account_lthash(key, account) } else { LtHash.identity() }
         s.weigh(s.kept[place].account.data.len(), account.data.len())
         s.kept[place].account = move account
+        s.mix_lthash_delta(old_h, new_h)
         s.kept[place].stale = false
         s.kept[place].guessed = false
         s.kept[place].changed = slot
@@ -213,6 +279,10 @@ pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
         return
     }
     if s.stuffed() { return }
+    if s.track_lthash {
+        let new_h = account_lthash(key, account)
+        s.lthash.mix_in(new_h)
+    }
     s.weigh(0, account.data.len())
     let kept = Kept {
         key, account: move account, code: .Unread, used: std.num.max(s.slot, slot), changed: slot, stale: false, guessed: false,
@@ -232,6 +302,10 @@ pub fn Store.put_empty_at(mut s: Store, key: Key, slot: u64) {
 pub fn Store.remove(mut s: Store, key: Key) {
     let place = s.place(key)
     if place == NO_PLACE { return }
+    if s.track_lthash {
+        let old_h = account_lthash(key, s.kept[place].account)
+        s.lthash.mix_out(old_h)
+    }
     let _ = s.places.remove(key)
     s.weigh(s.kept[place].account.data.len(), 0)
     s.kept[place].account = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
@@ -314,21 +388,65 @@ pub fn Store.sysvar(s: Store, key: Key) -> Option<[u8]> {
 /// Changes what it says.
 pub fn Store.set_sysvar(mut s: Store, key: Key, data: [u8]) {
     let place = s.place(key)
-    if place != NO_PLACE { s.kept[place].account.data = data.to_vec() }
+    if place != NO_PLACE { s.set_account_data(place, data.to_vec()) }
     for i in 0..s.sysvars.len() { if s.sysvars[i].0 == key { s.sysvars[i].1 = data.to_vec() } }
 }
 
-/// What an account of `length` bytes has to hold to be kept for good.
-pub fn Store.rent(s: Store, length: u64) -> u64 {
+/// Exact IEEE-754 `f64` `SysvarRent` minimum-balance decoder (`f64.from_bits` truncated to `u64`).
+/// Delegates to `rent_minimum_balance_from_bytes` / `RentSysvar.minimum_balance` from `svm/slot_history.blood`,
+/// while also supporting 16-byte legacy test buffers omitting `burn_percent`.
+pub fn rent_minimum_balance_f64(rent_bytes: [u8], data_len: u64) -> Option<u64> {
+    if rent_bytes.len() >= RENT_BYTES {
+        return rent_minimum_balance_from_bytes(rent_bytes, data_len)
+    }
+    if rent_bytes.len() >= 16 {
+        let r = RentSysvar {
+            lamports_per_byte_year: std.bytes.load_u64_le(rent_bytes, 0),
+            exemption_threshold_bits: std.bytes.load_u64_le(rent_bytes, 8),
+            burn_percent: DEFAULT_BURN_PERCENT,
+        }
+        return .Some(r.minimum_balance(data_len))
+    }
+    .None
+}
+
+/// Returns the decoded `SysvarRent` stored in `s`, falling back to canonical Solana mainnet defaults.
+pub fn Store.rent_sysvar(s: Store) -> RentSysvar {
     if s.sysvar(RENT) is .Some(data) {
+        if decode_rent(data) is .Some(r) { return r }
         if data.len() >= 16 {
-            let rate = std.bytes.load_u64_le(data, 0)
-            // The second number counts years. It is 1 since the rate itself says everything.
-            let twice = std.bytes.load_u64_le(data, 8) == 0x4000_0000_0000_0000
-            if rate < 1_000_000_000 && length <= LARGEST_ACCOUNT { return (128 + length) * (if twice { rate * 2 } else { rate }) }
+            return RentSysvar {
+                lamports_per_byte_year: std.bytes.load_u64_le(data, 0),
+                exemption_threshold_bits: std.bytes.load_u64_le(data, 8),
+                burn_percent: DEFAULT_BURN_PERCENT,
+            }
         }
     }
-    (128 + length) * 6960
+    RentSysvar.mainnet()
+}
+
+/// Returns the decoded `SysvarEpochSchedule` stored in `s`, falling back to Solana mainnet `EpochSchedule.mainnet()`.
+pub fn Store.epoch_schedule(s: Store) -> EpochSchedule {
+    if s.sysvar(SCHEDULE) is .Some(data) {
+        if decode_epoch_schedule(data) is .Some(es) { return es }
+    }
+    EpochSchedule.mainnet()
+}
+
+/// Returns the decoded `SysvarClock` stored in `s`, if present and well-formed.
+pub fn Store.clock_sysvar(s: Store) -> Option<ClockSysvar> {
+    let raw = s.sysvar(CLOCK)?
+    decode_clock(raw)
+}
+
+/// What an account of `length` bytes has to hold to be kept for good (exact IEEE-754 `f64` Agave parity).
+pub fn Store.rent(s: Store, length: u64) -> u64 {
+    if s.sysvar(RENT) is .Some(data) {
+        if rent_minimum_balance_f64(data, length) is .Some(min_bal) {
+            return min_bal
+        }
+    }
+    RentSysvar.mainnet().minimum_balance(length)
 }
 
 /// A seed that is cut short or not one.
@@ -373,6 +491,10 @@ pub fn read_account(mut r: std.bytes.Reader) -> Option<(Key, Account)> {
 
 /// Leaves nothing in an account, but remembers that it is empty.
 pub fn Store.empty(mut s: Store, place: u64) {
+    if s.track_lthash && s.kept[place].account.lamports > 0 {
+        let old_h = account_lthash(s.kept[place].key, s.kept[place].account)
+        s.lthash.mix_out(old_h)
+    }
     s.weigh(s.kept[place].account.data.len(), 0)
     s.kept[place].account = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
     s.unread(place)

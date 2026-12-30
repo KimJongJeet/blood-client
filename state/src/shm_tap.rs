@@ -1,9 +1,9 @@
 //! Zero-copy `/dev/shm` `BSHM` v3 SPMC seqlock reader matching `node/shm_ring.blood`.
 //!
 //! Maps `/dev/shm/bloodclient/btap-v3.ring` read-only via `memmap2` and decodes `BTAP` v1/v2/v3
-//! frames (`Block`, `EARLY_SLOT`, `EARLY_BATCH`, `EARLY_ENTRIES`, `SLOT_ABORT`) directly out of
-//! shared RAM with sub-50us latency and zero kernel socket copies. Falls back cleanly to TCP
-//! `/tap` if unset or absent.
+//! frames (`Block`, `EARLY_SLOT`, `EARLY_BATCH`, `EARLY_ENTRIES`, `SLOT_ABORT`, `BLOCK_PROOF`)
+//! directly out of shared RAM with sub-50us latency and zero kernel socket copies. Falls back
+//! cleanly to TCP `/tap` if unset or absent.
 
 use crate::tap::{try_decode_btap_v2_frame, BtapFrame};
 use anyhow::{anyhow, bail, Context, Result};
@@ -233,8 +233,8 @@ fn load_atomic_u64(slice: &[u8], off: usize) -> u64 {
 mod tests {
     use super::*;
     use crate::tap::{
-        BTAP_MAGIC, BTAP_TYPE_EARLY_BATCH, BTAP_TYPE_EARLY_ENTRIES, BTAP_TYPE_EARLY_SLOT,
-        BTAP_TYPE_SLOT_ABORT, BTAP_VERSION,
+        BTAP_MAGIC, BTAP_TYPE_BLOCK_PROOF, BTAP_TYPE_EARLY_BATCH, BTAP_TYPE_EARLY_ENTRIES,
+        BTAP_TYPE_EARLY_SLOT, BTAP_TYPE_SLOT_ABORT, BTAP_VERSION,
     };
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -480,6 +480,52 @@ mod tests {
                 reason: 2,
             }
         );
+        assert_eq!(r.overruns(), 0);
+    }
+
+    #[test]
+    fn shm_tap_reader_decodes_bshm_v3_block_proof_frame() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let mut w = TestShmWriter::new(1024, 0xbeef_cafe);
+
+        let mut payload = Vec::new();
+        payload.push(BTAP_TYPE_BLOCK_PROOF);
+        payload.extend_from_slice(&888_001u64.to_le_bytes());
+        payload.extend_from_slice(&888_000u64.to_le_bytes());
+        payload.extend_from_slice(&1_770_000_000_000u64.to_le_bytes());
+        payload.extend_from_slice(&99u64.to_le_bytes());
+        payload.extend_from_slice(&[0x11u8; 32]); // leader
+        payload.extend_from_slice(&[0x22u8; 32]); // block_id
+        payload.extend_from_slice(&[0x33u8; 32]); // bank_hash
+        payload.extend_from_slice(&[0x44u8; 32]); // last_blockhash
+        payload.extend_from_slice(&1u32.to_le_bytes()); // fec_count
+        payload.extend_from_slice(&[0x55u8; 32]); // fec_root
+        payload.extend_from_slice(&[0x66u8; 64]); // fec_seal
+
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(BTAP_MAGIC);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+
+        w.publish(BTAP_TYPE_BLOCK_PROOF as u32, 888_001, &frame);
+        w.write_to(&mut tmp);
+
+        let mut r = ShmTapReader::open(tmp.path(), true).unwrap();
+        let popped = r.try_pop().unwrap().unwrap();
+        assert_eq!(popped.frame_type, BTAP_TYPE_BLOCK_PROOF as u32);
+        match popped.frame {
+            BtapFrame::BlockProof(proof) => {
+                assert_eq!(proof.slot, 888_001);
+                assert_eq!(proof.parent_slot, 888_000);
+                assert_eq!(proof.sig_count, 99);
+                assert_eq!(proof.block_id, [0x22u8; 32]);
+                assert_eq!(proof.bank_hash, [0x33u8; 32]);
+                assert_eq!(proof.fec_sets.len(), 1);
+                assert_eq!(proof.fec_sets[0].fec_root, [0x55u8; 32]);
+                assert_eq!(proof.fec_sets[0].fec_seal, [0x66u8; 64]);
+            }
+            other => panic!("expected BlockProof, got {other:?}"),
+        }
         assert_eq!(r.overruns(), 0);
     }
 }

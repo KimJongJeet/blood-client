@@ -21,6 +21,8 @@ pub const TAP_TYPE_EARLY_BATCH: u8 = 3
 pub const TAP_TYPE_EARLY_ENTRIES: u8 = 4
 /// Slot abort notification frame type (`type = 5`, emitted when a filling/skipped/refused/orphaned slot is dropped).
 pub const TAP_TYPE_SLOT_ABORT: u8 = 5
+/// Compact `BLOOD-PROOF` block proof artifact frame type (`type = 6`, published right after every confirmed block).
+pub const TAP_TYPE_BLOCK_PROOF: u8 = 6
 
 /// `TAP_TYPE_EARLY_ENTRIES` flags bitmask.
 pub const TAP_EARLY_FLAG_FEC_RECOVERED: u8 = 0x01
@@ -45,6 +47,11 @@ pub const TAP_EARLY_BATCH_FIXED_PAYLOAD_LEN: u64 = 25
 pub const TAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN: u64 = 46
 /// Exact payload byte length of a `SLOT_ABORT` frame (`type[1] + slot[8] + parent[8] + reason[1] = 18`).
 pub const TAP_SLOT_ABORT_PAYLOAD_LEN: u64 = 18
+/// Fixed payload byte length of a `BLOCK_PROOF` frame before `fec_entries`:
+/// `type[1] + slot[8] + parent[8] + made_ms[8] + sig_count[8] + leader[32] + block_id[32] + bank_hash[32] + last_blockhash[32] + fec_count[4] = 165`.
+pub const TAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN: u64 = 165
+/// Byte length of each FEC proof entry (`fec_root[32] + fec_seal[64] = 96`).
+pub const TAP_BLOCK_PROOF_FEC_ENTRY_LEN: u64 = 96
 
 /// Maximum concurrent `/tap` readers supported simultaneously.
 pub const TAP_CLIENTS_MAX: u64 = 4
@@ -84,6 +91,8 @@ pub struct TapClient {
     early: bool
     /// Whether this subscriber opted into ShredStream `EARLY_ENTRIES` (4) + `SLOT_ABORT` (5) frames (`GET /tap?entries=1`).
     entries: bool
+    /// Whether this subscriber opted into `BLOOD-PROOF` `BLOCK_PROOF` (6) frames (`GET /tap?proofs=1`).
+    proofs: bool
 }
 
 /// Creates a new tap reader with explicit `early` (BTAP v2 opt-in) mode and the HTTP 200 handshake pre-queued.
@@ -98,6 +107,7 @@ pub fn TapClient.new(early: bool) -> TapClient {
         told: 0
         early
         entries: false
+        proofs: false
     }
 }
 
@@ -124,11 +134,15 @@ pub struct Tap {
     early_clients: u64
     /// Active opt-in ShredStream (`?entries=1`) reader count, kept synchronized by `Desk`.
     entries_clients: u64
+    /// Active opt-in `BLOOD-PROOF` (`?proofs=1`) reader count, kept synchronized by `Desk`.
+    proof_clients: u64
     /// Whether a zero-copy `/dev/shm` `BSHM` v3 ring writer is active alongside TCP `/tap`.
     shm_active: bool
     /// The last passed block and its slot; released once a subsequent block builds on it.
     held: Option<(u64, std.bytes.Bytes)>
-    /// Confirmed `BTAP` v1 frames awaiting fan-out by `Desk.tell_tap` and `ShmRing`.
+    /// The `BLOOD-PROOF` (`type = 6`) artifact paired with `held`, published immediately after its confirmed block.
+    held_proof: Option<(u64, std.bytes.Bytes)>
+    /// Confirmed `BTAP` v1 frames (plus paired `BLOCK_PROOF` type=6 frames when proof consumers are active) awaiting fan-out.
     ready: Vec<std.bytes.Bytes>
     /// Early / ShredStream frames (`types 2, 3, 4, 5`) awaiting `ShmRing` publish and filtered TCP fan-out.
     early_ready: Vec<std.bytes.Bytes>
@@ -136,11 +150,12 @@ pub struct Tap {
     told: u64
     dropped: u64
     evicted: u64
-    /// Opt-in early slot, early batch, ShredStream entries, and slot abort frames emitted.
+    /// Opt-in early slot, early batch, ShredStream entries, slot abort, and `BLOOD-PROOF` frames emitted.
     early_slots: u64
     early_batches: u64
     early_entries: u64
     slot_aborts: u64
+    block_proofs: u64
     /// Pending slots whose `held` frame was promoted to `ready` (stamped with `now.ns` in `Ledger.drain_tap_physics`).
     confirmed_slots: Vec<u64>
     /// Pending confirmed slots flushed to `BSHM` v3 (stamped with `now.ns` in `Ledger.drain_tap_physics`).
@@ -152,8 +167,10 @@ pub fn Tap.new() -> Tap {
         clients: 0
         early_clients: 0
         entries_clients: 0
+        proof_clients: 0
         shm_active: false
         held: .None
+        held_proof: .None
         ready: []
         early_ready: []
         told: 0
@@ -163,6 +180,7 @@ pub fn Tap.new() -> Tap {
         early_batches: 0
         early_entries: 0
         slot_aborts: 0
+        block_proofs: 0
         confirmed_slots: []
         bshm_pub_slots: []
     }
@@ -177,12 +195,16 @@ pub fn Tap.has_early_consumer(t: Tap) -> bool { t.early_clients > 0 || t.shm_act
 /// Whether any ShredStream entries/abort consumer (`BSHM` v3 ring or `GET /tap?entries=1`) is active.
 pub fn Tap.has_entries_consumer(t: Tap) -> bool { t.shm_active || t.entries_clients > 0 }
 
+/// Whether any `BLOOD-PROOF` (`type = 6`) consumer (`BSHM` v3 ring or `GET /tap?proofs=1`) is active.
+pub fn Tap.has_proof_consumer(t: Tap) -> bool { t.shm_active || t.proof_clients > 0 }
+
 /// Synchronizes total and opt-in `?early=1` reader counts from `Desk`, dropping unneeded buffers immediately.
 pub fn Tap.sync_clients(mut t: Tap, total: u64, early: u64) {
     t.clients = total
     t.early_clients = early
     if !t.has_consumer() {
         t.held = .None
+        t.held_proof = .None
         t.ready.clear()
     }
     if !t.has_early_consumer() && !t.has_entries_consumer() {
@@ -195,6 +217,14 @@ pub fn Tap.sync_entries_clients(mut t: Tap, entries: u64) {
     t.entries_clients = entries
     if !t.has_early_consumer() && !t.has_entries_consumer() {
         t.early_ready.clear()
+    }
+}
+
+/// Synchronizes opt-in `?proofs=1` reader count from `Desk`.
+pub fn Tap.sync_proof_clients(mut t: Tap, proofs: u64) {
+    t.proof_clients = proofs
+    if !t.has_proof_consumer() {
+        t.held_proof = .None
     }
 }
 
@@ -276,19 +306,37 @@ pub fn Tap.emit_slot_abort(mut t: Tap, slot: u64, parent_slot: u64, reason: u8) 
 }
 
 /// Takes in a block that just passed verification. When no tap readers are connected, exits
-/// immediately with zero allocation. Otherwise emits the previously held block once `parent_slot >= was`.
+/// immediately with zero allocation. Otherwise emits the previously held block (followed immediately
+/// by its paired `TAP_TYPE_BLOCK_PROOF = 6` frame when a proof consumer is active) once `parent_slot >= was`.
 pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time: i64) {
     if !t.has_consumer() { return }
+    let prev_proof = t.held_proof.take()
     match t.held.take() {
         .Some((was, block)) => if parent_slot >= was {
             t.told += 1
             t.record_confirmed(was)
             if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
             t.ready.push(move block)
+            if t.has_proof_consumer() {
+                if prev_proof is .Some((p_slot, p_frame)) && p_slot == was {
+                    if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
+                    t.ready.push(move p_frame)
+                    t.block_proofs += 1
+                }
+            }
         } else { t.dropped += 1 },
         .None => {},
     }
     t.held = .Some((slot, tap_block_frame(x, slot, parent_slot, block_time)))
+}
+
+/// Takes in a verified block alongside its captured `BLOOD-PROOF` `BlockProofArtifact`.
+/// Encodes and holds the `TAP_TYPE_BLOCK_PROOF = 6` frame only when a proof consumer (`BSHM` v3 or `?proofs=1`) is active.
+pub fn Tap.read_with_proof(mut t: Tap, x: Reading, proof: BlockProofArtifact, slot: u64, parent_slot: u64, block_time: i64) {
+    t.read(x, slot, parent_slot, block_time)
+    if t.has_proof_consumer() {
+        t.held_proof = .Some((slot, tap_block_proof_frame(proof)))
+    }
 }
 
 /// Immediately promotes `t.held` into `t.ready` once any subsequent slot in `lane` already carries
@@ -319,6 +367,14 @@ pub fn Tap.confirm_from_lane(mut t: Tap, lane: Vec<Work>, past: Vec<Past>) {
         t.record_confirmed(was)
         if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
         t.ready.push(move block)
+        let prev_proof = t.held_proof.take()
+        if t.has_proof_consumer() {
+            if prev_proof is .Some((p_slot, p_frame)) && p_slot == was {
+                if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
+                t.ready.push(move p_frame)
+                t.block_proofs += 1
+            }
+        }
     } else {
         t.held = .Some((was, move block))
     }
@@ -485,6 +541,82 @@ pub fn tap_slot_abort_frame(slot: u64, parent_slot: u64, reason: u8) -> std.byte
     out
 }
 
+/// Encodes one `BLOOD-PROOF` `BLOCK_PROOF` (`type = 6`) binary wire frame (`173 + fec_count * 96` bytes):
+///   +0..4     magic ("BTAP", 4B)
+///   +4..8     frame_len (u32 LE = 165 + fec_count * 96)
+///   +8..9     type (6u8)
+///   +9..17    slot (u64 LE)
+///   +17..25   parent (u64 LE)
+///   +25..33   made_ms (u64 LE)
+///   +33..41   sig_count (u64 LE)
+///   +41..73   leader (32B)
+///   +73..105  block_id (32B)
+///   +105..137 bank_hash (32B)
+///   +137..169 last_blockhash (32B)
+///   +169..173 fec_count (u32 LE)
+///   +173..    fec_count * (fec_root[32] | fec_seal[64])
+pub fn tap_block_proof_frame(p: BlockProofArtifact) -> std.bytes.Bytes {
+    let fec_count = p.fec_entries.len()
+    let payload_len = TAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN + fec_count * TAP_BLOCK_PROOF_FEC_ENTRY_LEN
+    let out = std.bytes.Bytes.with_capacity(TAP_HEADER_LEN + payload_len)
+    out.push_bytes(TAP_MAGIC)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_byte(TAP_TYPE_BLOCK_PROOF)
+    out.push_u64_le(p.slot)
+    out.push_u64_le(p.parent)
+    out.push_u64_le(p.made_ms)
+    out.push_u64_le(p.sig_count)
+    out.push_bytes(p.leader)
+    out.push_bytes(p.block_id)
+    out.push_bytes(p.bank_hash)
+    out.push_bytes(p.last_blockhash)
+    out.push_u32_le(fec_count.to_u32())
+    for i in 0..fec_count {
+        out.push_bytes(p.fec_entries[i].root)
+        out.push_bytes(p.fec_entries[i].seal)
+    }
+    out
+}
+
+/// Decodes and strictly validates a `TAP_TYPE_BLOCK_PROOF` (`type = 6`) binary wire frame.
+pub fn decode_block_proof_frame(frame: [u8]) -> Option<BlockProofArtifact> {
+    if frame.len() < TAP_HEADER_LEN + TAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN { return .None }
+    if !frame[0..4].eq(TAP_MAGIC) { return .None }
+    let frame_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    if frame_len != frame.len() - TAP_HEADER_LEN { return .None }
+    if frame[8] != TAP_TYPE_BLOCK_PROOF { return .None }
+    let slot = std.bytes.load_u64_le(frame, 9)
+    let parent = std.bytes.load_u64_le(frame, 17)
+    let made_ms = std.bytes.load_u64_le(frame, 25)
+    let sig_count = std.bytes.load_u64_le(frame, 33)
+    let leader = key_of(frame[41..73])
+    let block_id = key_of(frame[73..105])
+    let bank_hash = key_of(frame[105..137])
+    let last_blockhash = key_of(frame[137..169])
+    let fec_count = std.bytes.load_u32_le(frame, 169).to_u64()
+    if frame.len() != TAP_HEADER_LEN + TAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN + fec_count * TAP_BLOCK_PROOF_FEC_ENTRY_LEN {
+        return .None
+    }
+    let fec_entries: Vec<FecProofEntry> = Vec.with_capacity(fec_count)
+    for i in 0..fec_count {
+        let off = 173 + i * TAP_BLOCK_PROOF_FEC_ENTRY_LEN
+        let root = key_of(frame[off..off + 32])
+        let seal = seal_of(frame[off + 32..off + 96])
+        fec_entries.push(FecProofEntry { root, seal })
+    }
+    .Some(BlockProofArtifact {
+        slot
+        parent
+        made_ms
+        sig_count
+        leader
+        block_id
+        bank_hash
+        last_blockhash
+        fec_entries: move fec_entries
+    })
+}
+
 /// Returns the HTTP/1.1 200 octet-stream handshake response for `GET /tap`.
 pub fn tap_handshake_response() -> std.bytes.Bytes {
     std.bytes.Bytes.from_vec(std.bytes.of_str(TAP_HANDSHAKE))
@@ -522,6 +654,11 @@ pub fn is_tap_early_request(request: [u8]) -> bool {
 /// Whether `request` opts into ShredStream `EARLY_ENTRIES` (4) + `SLOT_ABORT` (5) via `entries=1`.
 pub fn is_tap_entries_request(request: [u8]) -> bool {
     tap_has_query_param(request, b"entries=1")
+}
+
+/// Whether `request` opts into `BLOOD-PROOF` `BLOCK_PROOF` (6) frames via `proofs=1`.
+pub fn is_tap_proofs_request(request: [u8]) -> bool {
+    tap_has_query_param(request, b"proofs=1")
 }
 
 /// Whether a bound listener socket address is loopback (`127.0.0.0/8` or `::1`).

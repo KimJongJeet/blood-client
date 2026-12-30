@@ -1,0 +1,37 @@
+{
+  "name": "@bloodclient/verify",
+  "version": "0.1.0",
+  "description": "Zero-dependency browser and Node.js WebCrypto verifier for Blood Client Solana L1 block_id Merkle proofs, leader Ed25519 FEC seals, and non-repudiable Tier-2 attestation receipts.",
+  "type": "module",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "exports": {
+    ".": {
+      "types": "./index.ts",
+      "import": "./index.ts",
+      "default": "./index.ts"
+    }
+  },
+  "files": [
+    "index.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test verify.test.ts"
+  },
+  "keywords": [
+    "solana",
+    "blood-client",
+    "merkle",
+    "ed25519",
+    "webcrypto",
+    "rpc-verification",
+    "block-id",
+    "zero-dependency"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {}
+}

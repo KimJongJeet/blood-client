@@ -89,6 +89,244 @@ pub const ACCOUNTS_LTHASH_ELEMENTS: usize = 1_024;
 /// Serialized byte length of a raw SIMD-0215 `AccountsLtHash`.
 pub const ACCOUNTS_LTHASH_BYTES: usize = ACCOUNTS_LTHASH_ELEMENTS * 2;
 
+/// Locked `BBLS` v1 binary Alpenglow Votor epoch validator set magic bytes.
+pub const BBLS_MAGIC: &[u8; 4] = b"BBLS";
+
+/// Locked `BBLS` v1 protocol version.
+pub const BBLS_VERSION: u8 = 1;
+
+/// `BBLS` v1 header byte length (`"BBLS"[4] | ver[1] | epoch[8] | count[4]`).
+pub const BBLS_HEADER_LEN: usize = 17;
+
+/// `BBLS` v1 per-validator record byte length (`vote32 | node32 | stake8 | bls48`).
+pub const BBLS_RECORD_LEN: usize = 120;
+
+/// One active validator carrying a valid 48-byte `VoteStateV4` compressed BLS12-381 public key,
+/// ordered in SIMD-0357 stake-rank order (`stake DESC, vote_pubkey DESC`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochBlsValidator {
+    pub vote_pubkey: [u8; 32],
+    pub node_pubkey: [u8; 32],
+    pub stake: u64,
+    pub bls_pubkey: [u8; 48],
+}
+
+/// Complete Alpenglow Votor BLS validator set and deterministic SHA-256 Merkle root for one epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochBlsSet {
+    pub epoch: u64,
+    pub total_stake: u64,
+    pub bls_stake: u64,
+    pub total_validators: usize,
+    pub validators: Vec<EpochBlsValidator>,
+    pub epoch_validator_set_root: [u8; 32],
+}
+
+/// Computes the deterministic 32-byte SHA-256 Merkle root (`epoch_validator_set_root`) over
+/// SIMD-0357 stake-ranked `validators` for `epoch`.
+pub fn compute_epoch_validator_set_root(
+    epoch: u64,
+    validators: &[EpochBlsValidator],
+) -> [u8; 32] {
+    if validators.is_empty() {
+        return crate::proof::sha256_multi(&[b"BLOOD_VOTOR_EMPTY_V1", &epoch.to_le_bytes()]);
+    }
+    let epoch_le = epoch.to_le_bytes();
+    let mut level: Vec<[u8; 32]> = validators
+        .iter()
+        .enumerate()
+        .map(|(rank, v)| {
+            crate::proof::sha256_multi(&[
+                b"\x00BLOOD_VOTOR_VAL_V1",
+                &epoch_le,
+                &(rank as u32).to_le_bytes(),
+                &v.vote_pubkey,
+                &v.node_pubkey,
+                &v.stake.to_le_bytes(),
+                &v.bls_pubkey,
+            ])
+        })
+        .collect();
+
+    while level.len() > 1 {
+        let mut above = Vec::with_capacity((level.len() + 1) / 2);
+        let mut i = 0usize;
+        while i < level.len() {
+            let left = &level[i];
+            let right = if i + 1 < level.len() {
+                &level[i + 1]
+            } else {
+                left
+            };
+            above.push(crate::proof::sha256_multi(&[
+                b"\x01BLOOD_VOTOR_NODE_V1",
+                left,
+                right,
+            ]));
+            i += 2;
+        }
+        level = above;
+    }
+    level[0]
+}
+
+/// Collects all active validators with valid 48-byte `VoteStateV4` BLS pubkeys from manifest
+/// `VoteAccountStake` records, sorts them in SIMD-0357 stake-rank order (`stake DESC, vote_pubkey DESC`),
+/// and computes the deterministic 32-byte `epoch_validator_set_root`.
+pub fn collect_epoch_bls_validators(epoch: u64, entries: &[VoteAccountStake]) -> EpochBlsSet {
+    let mut total_stake = 0u64;
+    let mut total_validators = 0usize;
+    let mut validators: Vec<EpochBlsValidator> = Vec::new();
+
+    for entry in entries {
+        if entry.stake == 0 || entry.vote_pubkey == [0u8; 32] || entry.node_pubkey == [0u8; 32] {
+            continue;
+        }
+        total_validators += 1;
+        total_stake = total_stake.saturating_add(entry.stake);
+        if let Some(bls_pubkey) = entry.bls_pubkey {
+            if bls_pubkey != [0u8; 48] {
+                validators.push(EpochBlsValidator {
+                    vote_pubkey: entry.vote_pubkey,
+                    node_pubkey: entry.node_pubkey,
+                    stake: entry.stake,
+                    bls_pubkey,
+                });
+            }
+        }
+    }
+
+    // SIMD-0357 stake-rank order: stake DESC, vote_pubkey DESC.
+    validators.sort_unstable_by(|a, b| {
+        b.stake
+            .cmp(&a.stake)
+            .then_with(|| b.vote_pubkey.cmp(&a.vote_pubkey))
+    });
+    validators.dedup_by(|a, b| a.vote_pubkey == b.vote_pubkey);
+
+    let bls_stake = validators
+        .iter()
+        .map(|v| v.stake)
+        .fold(0u64, u64::saturating_add);
+    let epoch_validator_set_root = compute_epoch_validator_set_root(epoch, &validators);
+
+    EpochBlsSet {
+        epoch,
+        total_stake,
+        bls_stake,
+        total_validators,
+        validators,
+        epoch_validator_set_root,
+    }
+}
+
+/// Collects active `VoteStateV4` BLS validators directly from mirrored Vote accounts in `StateDb`
+/// (`extract_vote_state_v4_bls_pubkey`) joined with computed SIMD-0180 vote stakes.
+pub fn collect_epoch_bls_from_vote_accounts(
+    epoch: u64,
+    vote_stakes: &[([u8; 32], [u8; 32], u64)],
+    votes: &[([u8; 32], crate::types::StoredAccount)],
+) -> EpochBlsSet {
+    let mut bls_by_vote: HashMap<[u8; 32], [u8; 48]> = HashMap::with_capacity(votes.len());
+    for (vote_pk, acct) in votes {
+        if acct.lamports == 0 {
+            continue;
+        }
+        if let Some(bls) = extract_vote_state_v4_bls_pubkey(&acct.data) {
+            bls_by_vote.insert(*vote_pk, bls);
+        }
+    }
+
+    let entries: Vec<VoteAccountStake> = vote_stakes
+        .iter()
+        .map(|&(vote_pubkey, node_pubkey, stake)| VoteAccountStake {
+            vote_pubkey,
+            node_pubkey,
+            stake,
+            bls_pubkey: bls_by_vote.get(&vote_pubkey).copied(),
+        })
+        .collect();
+    collect_epoch_bls_validators(epoch, &entries)
+}
+
+/// Encodes a binary `BBLS` v1 epoch BLS validator frame for `POST {node_url}/internal/votor-epoch`:
+/// `"BBLS"[4] | ver[u8=1] | epoch[u64 LE] | count[u32 LE] | count * (vote32 | node32 | stake8 | bls48)`.
+pub fn encode_bbls_frame(epoch: u64, validators: &[EpochBlsValidator]) -> Result<Vec<u8>> {
+    if validators.len() > MAX_VOTE_ACCOUNTS {
+        bail!(
+            "BBLS v1 validator count {} exceeds max {MAX_VOTE_ACCOUNTS}",
+            validators.len()
+        );
+    }
+    let mut out = Vec::with_capacity(BBLS_HEADER_LEN + validators.len() * BBLS_RECORD_LEN);
+    out.extend_from_slice(BBLS_MAGIC);
+    out.push(BBLS_VERSION);
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&(validators.len() as u32).to_le_bytes());
+
+    for v in validators {
+        if v.vote_pubkey == [0u8; 32] || v.node_pubkey == [0u8; 32] {
+            bail!("BBLS v1 validator pubkeys must be non-zero");
+        }
+        if v.stake == 0 {
+            bail!("BBLS v1 validator stake must be positive");
+        }
+        if v.bls_pubkey == [0u8; 48] {
+            bail!("BBLS v1 validator BLS pubkey must be non-zero");
+        }
+        out.extend_from_slice(&v.vote_pubkey);
+        out.extend_from_slice(&v.node_pubkey);
+        out.extend_from_slice(&v.stake.to_le_bytes());
+        out.extend_from_slice(&v.bls_pubkey);
+    }
+    Ok(out)
+}
+
+/// Decodes a binary `BBLS` v1 frame back into `(epoch, Vec<EpochBlsValidator>)`.
+#[allow(dead_code)]
+pub fn decode_bbls_frame(buf: &[u8]) -> Result<(u64, Vec<EpochBlsValidator>)> {
+    if buf.len() < BBLS_HEADER_LEN {
+        bail!("BBLS v1 frame truncated: {} < {BBLS_HEADER_LEN}", buf.len());
+    }
+    if &buf[0..4] != BBLS_MAGIC {
+        bail!("invalid BBLS magic");
+    }
+    if buf[4] != BBLS_VERSION {
+        bail!("unsupported BBLS version: {}", buf[4]);
+    }
+    let epoch = u64::from_le_bytes(buf[5..13].try_into().unwrap());
+    let count = u32::from_le_bytes(buf[13..17].try_into().unwrap()) as usize;
+    let expected = BBLS_HEADER_LEN
+        .checked_add(
+            count
+                .checked_mul(BBLS_RECORD_LEN)
+                .ok_or_else(|| anyhow::anyhow!("BBLS record length overflow"))?,
+        )
+        .ok_or_else(|| anyhow::anyhow!("BBLS frame length overflow"))?;
+    if buf.len() != expected {
+        bail!("BBLS v1 length mismatch: got {}, expected {expected}", buf.len());
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = BBLS_HEADER_LEN;
+    for _ in 0..count {
+        let mut vote_pubkey = [0u8; 32];
+        let mut node_pubkey = [0u8; 32];
+        let mut bls_pubkey = [0u8; 48];
+        vote_pubkey.copy_from_slice(&buf[pos..pos + 32]);
+        node_pubkey.copy_from_slice(&buf[pos + 32..pos + 64]);
+        let stake = u64::from_le_bytes(buf[pos + 64..pos + 72].try_into().unwrap());
+        bls_pubkey.copy_from_slice(&buf[pos + 72..pos + 120]);
+        pos += BBLS_RECORD_LEN;
+        out.push(EpochBlsValidator {
+            vote_pubkey,
+            node_pubkey,
+            stake,
+            bls_pubkey,
+        });
+    }
+    Ok((epoch, out))
+}
+
 /// Parsed validator vote-account stake entry from `VersionedEpochStakes`, carrying optional
 /// Alpenglow SIMD-0185 / SIMD-0387 compressed BLS12-381 public key extracted from `VoteStateV4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1590,5 +1828,71 @@ mod tests {
         let parsed = parse_accounts_lthash_tail(&tagged).expect("must parse [0, 1] + 2048B tail");
         assert_eq!(parsed[0], 0);
         assert_eq!(parsed[1023], 1023);
+    }
+
+    #[test]
+    fn collect_epoch_bls_sorts_simd0357_computes_merkle_root_and_encodes_bbls_v1() {
+        let bls_a: [u8; 48] = std::array::from_fn(|i| 0x11u8.wrapping_add(i as u8));
+        let bls_b: [u8; 48] = std::array::from_fn(|i| 0x22u8.wrapping_add(i as u8));
+        let bls_c: [u8; 48] = std::array::from_fn(|i| 0x33u8.wrapping_add(i as u8));
+
+        let entries = vec![
+            // Equal stake tie: vote pk(0xB0, 2) must rank BEFORE pk(0xB0, 1) (vote_pubkey DESC).
+            VoteAccountStake {
+                vote_pubkey: pk(0xB0, 1),
+                node_pubkey: pk(0x20, 1),
+                stake: 50_000_000_000,
+                bls_pubkey: Some(bls_b),
+            },
+            VoteAccountStake {
+                vote_pubkey: pk(0xB0, 2),
+                node_pubkey: pk(0x20, 2),
+                stake: 50_000_000_000,
+                bls_pubkey: Some(bls_a),
+            },
+            // Highest stake ranks 0.
+            VoteAccountStake {
+                vote_pubkey: pk(0xA0, 1),
+                node_pubkey: pk(0x10, 1),
+                stake: 90_000_000_000,
+                bls_pubkey: Some(bls_c),
+            },
+            // Legacy V3 validator without BLS pubkey counts toward total_stake but not BLS set.
+            VoteAccountStake {
+                vote_pubkey: pk(0xC0, 1),
+                node_pubkey: pk(0x30, 1),
+                stake: 10_000_000_000,
+                bls_pubkey: None,
+            },
+        ];
+
+        let set = collect_epoch_bls_validators(950, &entries);
+        assert_eq!(set.epoch, 950);
+        assert_eq!(set.total_validators, 4);
+        assert_eq!(set.total_stake, 200_000_000_000);
+        assert_eq!(set.bls_stake, 190_000_000_000);
+        assert_eq!(set.validators.len(), 3);
+        assert_eq!(set.validators[0].vote_pubkey, pk(0xA0, 1));
+        assert_eq!(set.validators[1].vote_pubkey, pk(0xB0, 2));
+        assert_eq!(set.validators[2].vote_pubkey, pk(0xB0, 1));
+        assert_ne!(set.epoch_validator_set_root, [0u8; 32]);
+
+        // Order independence: shuffled input produces bit-identical root & wire frame.
+        let mut rev_entries = entries.clone();
+        rev_entries.reverse();
+        let set2 = collect_epoch_bls_validators(950, &rev_entries);
+        assert_eq!(set, set2);
+
+        // Exact BBLS v1 wire encoding + round-trip decode.
+        let frame = encode_bbls_frame(950, &set.validators).unwrap();
+        assert_eq!(frame.len(), BBLS_HEADER_LEN + 3 * BBLS_RECORD_LEN);
+        assert_eq!(&frame[0..4], b"BBLS");
+        assert_eq!(frame[4], 1);
+        assert_eq!(u64::from_le_bytes(frame[5..13].try_into().unwrap()), 950);
+        assert_eq!(u32::from_le_bytes(frame[13..17].try_into().unwrap()), 3);
+
+        let (dec_epoch, dec_vals) = decode_bbls_frame(&frame).unwrap();
+        assert_eq!(dec_epoch, 950);
+        assert_eq!(dec_vals, set.validators);
     }
 }

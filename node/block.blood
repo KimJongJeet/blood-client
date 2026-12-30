@@ -44,6 +44,7 @@ pub struct Block {
     parent: u64
     maker: [u8; 32]
     roots: Vec<[u8; 32]>
+    seals: Vec<[u8; 64]>
     links: Vec<[u8; 32]>
     have: Vec<u32>
     closes: Vec<bool>
@@ -64,6 +65,7 @@ pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block {
         parent: 0
         maker
         roots: []
+        seals: []
         links: []
         have: []
         closes: []
@@ -76,6 +78,59 @@ pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block {
         ended: false
         missing: 0
     }
+}
+
+/// One leader-signed FEC set Merkle commitment (`fec_root[32] || fec_seal[64]`, 96 bytes).
+pub struct FecProofEntry {
+    root: [u8; 32]
+    seal: [u8; 64]
+}
+
+/// Compact cryptographic `BLOOD-PROOF` artifact captured before `Block.let_go()` for every
+/// verified block, preserving every leader-signed FEC Merkle root and Ed25519 signature.
+pub struct BlockProofArtifact {
+    slot: u64
+    parent: u64
+    made_ms: u64
+    sig_count: u64
+    leader: [u8; 32]
+    block_id: [u8; 32]
+    bank_hash: [u8; 32]
+    last_blockhash: [u8; 32]
+    fec_entries: Vec<FecProofEntry>
+}
+
+/// Captures a compact `BLOOD-PROOF` `BlockProofArtifact` from a verified `Block` and `Reading`
+/// prior to `Block.let_go()`.
+pub fn Block.proof_artifact(b: Block, x: Reading, id: [u8; 32]) -> BlockProofArtifact {
+    let n = std.num.min(b.roots.len(), b.seals.len())
+    let fec_entries: Vec<FecProofEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        fec_entries.push(FecProofEntry { root: b.roots[i], seal: b.seals[i] })
+    }
+    BlockProofArtifact {
+        slot: b.slot
+        parent: b.parent
+        made_ms: x.made_ms
+        sig_count: x.signed.len()
+        leader: b.maker
+        block_id: id
+        bank_hash: x.bank_hash
+        last_blockhash: x.last
+        fec_entries: move fec_entries
+    }
+}
+
+/// Independently verifies that every FEC Merkle root in `p` carries a valid Ed25519 signature
+/// from `p.leader`.
+pub fn BlockProofArtifact.verify_seals(p: BlockProofArtifact) -> bool {
+    if p.fec_entries.is_empty() { return false }
+    for i in 0..p.fec_entries.len() {
+        if !is_signed_by(p.leader, p.fec_entries[i].root, p.fec_entries[i].seal) {
+            return false
+        }
+    }
+    true
 }
 
 /// How many shreds we know the block has, in or not.
@@ -179,6 +234,7 @@ priv fn block_clock_now_ns() -> u64 {
 priv fn Block.ensure_set(mut b: Block, set: u64) {
     while b.have.len() <= set {
         b.roots.push([0; 32])
+        b.seals.push([0; 64])
         b.links.push([0; 32])
         b.have.push(0)
         b.closes.push(false)
@@ -207,6 +263,7 @@ pub fn Block.take_cached(mut b: Block, s: Shred, bytes: [u8], cache: FecCache) -
     b.ensure_set(set)
     b.roots[set] = s.root
     b.links[set] = s.chained
+    if opens { b.seals[set] = seal_of(bytes) }
     let place = s.index % SET_SIZE
     b.have[set] |= 1u32 << place.to_u32()
     b.missing -= 1
@@ -269,6 +326,7 @@ pub fn Block.take_coding_cached(mut b: Block, cs: CodingShred, bytes: [u8], cach
     b.ensure_set(set)
     b.roots[set] = cs.root
     b.links[set] = cs.chained
+    if opens { b.seals[set] = seal_of(bytes) }
 
     let fs = match b.fec[set].take() {
         .Some(existing) => existing,

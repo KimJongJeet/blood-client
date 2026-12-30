@@ -1,5 +1,7 @@
-/// Unit tests for pure-Blood BLS12-381 cryptography (`bls12381.blood`) and
-/// Solana Alpenglow Votor (SIMD-0326) certificate verification (`votor.blood`).
+/// Unit & integration tests for pure-Blood BLS12-381 cryptography (`bls12381.blood`),
+/// full 5-type Solana Alpenglow Votor (SIMD-0326) certificate verification + Base2/Base3 bitmaps +
+/// `BBLS` v1 epoch tables + equivocation detection (`votor.blood`), `POST /internal/votor-epoch`,
+/// and `BLOOD-PROOF` `BlockProofArtifact` (`TAP_TYPE_BLOCK_PROOF = 6` + `BSHM` v3).
 namespace bloodclient
 
 priv fn test_hex_nibble(c: u8) -> u8 {
@@ -52,6 +54,48 @@ priv fn test_aggregate_sign(
     bls_g2_compress(agg_sig)
 }
 
+/// Aggregates primary votes (`votor_signing_message`) and fallback votes (`votor_fallback_signing_message`)
+/// into a single 96-byte G2 BLS signature for merged Alpenglow certificates (`NotarizeFallback` / `Skip`).
+priv fn vtest_merged_sign(
+    sks: [BlsScalar],
+    primary: [u64],
+    fallback: [u64],
+    epoch: u64,
+    kind: VotorCertKind,
+    slot: u64,
+    block_hash: [u8; 32],
+) -> [u8; 96] {
+    let msg1 = votor_signing_message(epoch, kind, slot, block_hash)
+    let hm1 = bls_hash_to_g2(msg1)
+    let agg_sig = bls_g2_infinity()
+    for i in 0..primary.len() {
+        agg_sig = bls_g2_add(agg_sig, bls_g2_mul_scalar(hm1, sks[primary[i]]))
+    }
+    if votor_fallback_signing_message(epoch, kind, slot, block_hash) is .Some(msg2) {
+        let hm2 = bls_hash_to_g2(msg2)
+        for i in 0..fallback.len() {
+            agg_sig = bls_g2_add(agg_sig, bls_g2_mul_scalar(hm2, sks[fallback[i]]))
+        }
+    }
+    bls_g2_compress(agg_sig)
+}
+
+priv fn vtest_post_votor_epoch_req(body: [u8], key: str, with_cl: bool) -> std.bytes.Bytes {
+    let req = std.bytes.Bytes.with_capacity(256 + body.len())
+    req.push_str("POST /internal/votor-epoch HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n")
+    if !key.is_empty() {
+        req.push_str("X-Send-Key: ")
+        req.push_str(key)
+        req.push_str("\r\n")
+    }
+    if with_cl {
+        req.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    req.push_bytes(body)
+    req
+}
+
 // ============================================================================
 // 1. BLS12-381 Field Identities (Fp, Fp2, Fp6, Fp12)
 // ============================================================================
@@ -63,26 +107,21 @@ test "bls12381 Fp field arithmetic, inversion, sqrt, and canonical encoding" {
     let b = bls_fp_from_u64(0xfedcba9876543211u64)
     let c = bls_fp_from_u64(42u64)
 
-    // Additive and multiplicative identities & distributivity
     assert bls_fp_add(a, z) == a
     assert bls_fp_mul(a, one) == a
     assert bls_fp_sub(a, a) == z
     assert bls_fp_add(a, bls_fp_neg(a)) == z
     assert bls_fp_mul(a, bls_fp_add(b, c)) == bls_fp_add(bls_fp_mul(a, b), bls_fp_mul(a, c))
 
-    // Multiplicative inverse: a * a^(-1) == 1
     let .Some(a_inv) = bls_fp_inv(a) else { assert false; return }
     assert bls_fp_mul(a, a_inv) == one
     assert bls_fp_inv(z) is .None
 
-    // Square root roundtrip
     let a_sq = bls_fp_sq(a)
     let .Some(root) = bls_fp_sqrt(a_sq) else { assert false; return }
     assert root == a || root == bls_fp_neg(a)
-    // -1 is a non-square in Fp since p == 3 (mod 4)
     assert bls_fp_sqrt(bls_fp_neg(one)) is .None
 
-    // Canonical 48B big-endian encoding roundtrip & modulus rejection
     let enc = bls_fp_to_be_bytes(a)
     let .Some(dec) = bls_fp_from_be_bytes(enc) else { assert false; return }
     assert dec == a
@@ -93,11 +132,9 @@ test "bls12381 Fp field arithmetic, inversion, sqrt, and canonical encoding" {
 test "bls12381 Fp2 and Fp12 tower identities, Frobenius, and cyclotomic squaring" {
     let a = bls_fp2_new(bls_fp_from_u64(7), bls_fp_from_u64(13))
     let b = bls_fp2_new(bls_fp_from_u64(19), bls_fp_from_u64(29))
-    // u^2 == -1
     let u = bls_fp2_new(bls_fp_zero(), bls_fp_one())
     assert bls_fp2_eq(bls_fp2_sq(u), bls_fp2_new(bls_fp_neg(bls_fp_one()), bls_fp_zero()))
 
-    // Fp2 inverse and sqrt
     let .Some(a_inv) = bls_fp2_inv(a) else { assert false; return }
     assert bls_fp2_eq(bls_fp2_mul(a, a_inv), bls_fp2_one())
     let a_sq = bls_fp2_sq(a)
@@ -105,7 +142,6 @@ test "bls12381 Fp2 and Fp12 tower identities, Frobenius, and cyclotomic squaring
     assert bls_fp2_eq(a_rt, a) || bls_fp2_eq(a_rt, bls_fp2_neg(a))
     assert bls_fp2_eq(bls_fp2_mul(a, b), bls_fp2_mul(b, a))
 
-    // Fp12 inverse, conjugate, Frobenius^12 == identity, and cyclotomic squaring
     let f = BlsFp12 {
         c0: BlsFp6 {
             c0: bls_fp2_new(bls_fp_from_u64(1), bls_fp_from_u64(2))
@@ -121,7 +157,6 @@ test "bls12381 Fp2 and Fp12 tower identities, Frobenius, and cyclotomic squaring
     let .Some(f_inv) = bls_fp12_inv(f) else { assert false; return }
     assert bls_fp12_is_one(bls_fp12_mul(f, f_inv))
 
-    // Frobenius applied 12 times returns to f; applied 6 times equals conjugate on easy part
     let cur = BlsFp12 {
         c0: BlsFp6 {
             c0: bls_fp2_new(f.c0.c0.c0, f.c0.c0.c1)
@@ -137,7 +172,6 @@ test "bls12381 Fp2 and Fp12 tower identities, Frobenius, and cyclotomic squaring
     for _ in 0u64..12 { cur = bls_fp12_frobenius_p(cur) }
     assert bls_fp12_eq(cur, f)
 
-    // Project f into cyclotomic subgroup G_phi6 and verify Granger-Scott cyclotomic squaring == full sq
     let t0 = bls_fp12_mul(bls_fp12_conjugate(f), f_inv)
     let cyc = bls_fp12_mul(bls_fp12_frobenius_p(bls_fp12_frobenius_p(t0)), t0)
     assert bls_fp12_is_one(bls_fp12_mul(cyc, bls_fp12_conjugate(cyc)))
@@ -157,26 +191,22 @@ test "bls12381 G1 and G2 generator compression roundtrip and strict subgroup rej
     assert bls_g1_eq(g1_dec, g1)
     assert bls_g1_in_subgroup(g1_dec)
 
-    // Infinity roundtrip & malformed infinity flag rejection
     let g1_inf_bytes = bls_g1_compress(bls_g1_infinity())
     assert g1_inf_bytes[0] == 0xc0u8
     let .Some(g1_inf_dec) = bls_g1_decompress(g1_inf_bytes) else { assert false; return }
     assert bls_g1_is_infinity(g1_inf_dec)
     let bad_inf = g1_inf_bytes
-    bad_inf[0] = 0xe0u8 // I=1 with S=1 is illegal
+    bad_inf[0] = 0xe0u8
     assert bls_g1_decompress(bad_inf) is .None
     let bad_inf2 = g1_inf_bytes
-    bad_inf2[47] = 1u8 // I=1 with non-zero payload is illegal
+    bad_inf2[47] = 1u8
     assert bls_g1_decompress(bad_inf2) is .None
 
-    // Reject a curve point on E1(Fp) NOT in prime-order subgroup G1: x = 1, y^2 = 5? Try x = 0 -> y = 2!
-    // (0, 2) is on y^2 = x^3 + 4 and has order 3 (cofactor 3-torsion, NOT in G1!)
     let torsion3 = BlsG1 { x: bls_fp_zero(), y: bls_fp_from_u64(2), z: bls_fp_one() }
     assert !bls_g1_in_subgroup(torsion3)
     let torsion3_bytes = bls_g1_compress(torsion3)
     assert bls_g1_decompress(torsion3_bytes) is .None
 
-    // G2 generator compression roundtrip
     let g2 = bls_g2_generator()
     let g2_bytes = bls_g2_compress(g2)
     let exp_g2 = test_hex_to_96(b"93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8")
@@ -185,11 +215,9 @@ test "bls12381 G1 and G2 generator compression roundtrip and strict subgroup rej
     assert bls_g2_eq(g2_dec, g2)
     assert bls_g2_in_subgroup(g2_dec)
 
-    // Group arithmetic sanity: 5*G1 == 2*G1 + 3*G1 and 5*G2 == 2*G2 + 3*G2
     assert bls_g1_eq(bls_g1_mul_u64(g1, 5), bls_g1_add(bls_g1_mul_u64(g1, 2), bls_g1_mul_u64(g1, 3)))
     assert bls_g2_eq(bls_g2_mul_u64(g2, 5), bls_g2_add(bls_g2_mul_u64(g2, 2), bls_g2_mul_u64(g2, 3)))
 
-    // Reject a curve point on E2(Fp2) OUTSIDE prime-order subgroup G2 (cofactor point)
     let found_cofactor_g2 = false
     for k in 1u64..16 {
         let x2 = bls_fp2_new(bls_fp_from_u64(k), bls_fp_one())
@@ -225,10 +253,10 @@ test "bls12381 RFC 9380 Appendix J.10.1 hash_to_g2 exact vectors (empty, abc, he
 }
 
 // ============================================================================
-// 3. Optimal Ate Pairing Bilinearity & BLS PoP / Aggregate Verification
+// 3. Optimal Ate Pairing Bilinearity, 3-Pairing Product & BLS PoP / Aggregate
 // ============================================================================
 
-test "bls12381 pairing bilinearity e(a*G1, b*G2) == e(b*G1, a*G2) == e(G1, G2)^(a*b)" {
+test "bls12381 pairing bilinearity and single-final-exp bls_pairing_product3_is_one" {
     let g1 = bls_g1_generator()
     let g2 = bls_g2_generator()
     let a: u64 = 1234567u64
@@ -250,9 +278,26 @@ test "bls12381 pairing bilinearity e(a*G1, b*G2) == e(b*G1, a*G2) == e(G1, G2)^(
     assert bls_fp12_eq(e_ab, e_ba)
     assert bls_fp12_eq(e_ab, e_pow)
 
-    // Single-final-exp multi-pairing check: e(a*G1, b*G2) * e(-G1, (a*b)*G2) == 1
     let ab_g2 = bls_g2_mul_scalar(g2, ab)
     assert bls_pairing_product_is_one(a_g1, b_g2, bls_g1_neg(g1), ab_g2)
+
+    // 3 Miller loops + 1 single final exponentiation:
+    // e(a*G1, b*G2) * e(c*G1, d*G2) * e(-G1, (a*b + c*d)*G2) == 1
+    let c: u64 = 555_555u64
+    let d: u64 = 777_777u64
+    let cd = bls_scalar_mul(bls_scalar_from_u64(c), bls_scalar_from_u64(d))
+    let sum_s = bls_scalar_add(ab, cd)
+    let c_g1 = bls_g1_mul_u64(g1, c)
+    let d_g2 = bls_g2_mul_u64(g2, d)
+    let sum_g2 = bls_g2_mul_scalar(g2, sum_s)
+    assert bls_pairing_product3_is_one(a_g1, b_g2, c_g1, d_g2, bls_g1_neg(g1), sum_g2)
+
+    // Perturbing the combined signature by +G2 MUST fail!
+    let wrong_g2 = bls_g2_add(sum_g2, g2)
+    assert !bls_pairing_product3_is_one(a_g1, b_g2, c_g1, d_g2, bls_g1_neg(g1), wrong_g2)
+
+    // Degenerate infinity factor reduces cleanly to 2-pairing product.
+    assert bls_pairing_product3_is_one(bls_g1_infinity(), b_g2, c_g1, d_g2, bls_g1_neg(g1), bls_g2_mul_scalar(g2, cd))
 }
 
 test "bls12381 PoP, multi-validator aggregate G1-pk/G2-sig, and min-sig G2-pk/G1-sig helpers" {
@@ -267,12 +312,10 @@ test "bls12381 PoP, multi-validator aggregate G1-pk/G2-sig, and min-sig G2-pk/G1
     let pk2_b = bls_g1_compress(pk2)
     let pk3_b = bls_g1_compress(pk3)
 
-    // Proof-of-Possession valid & tampered rejection
     let pop1 = bls_g2_compress(bls_sign_pop_g2(sk1, pk1_b))
     assert bls_verify_pop(pk1_b, pop1)
     assert !bls_verify_pop(pk2_b, pop1)
 
-    // Multi-validator aggregate BLS signature over common message
     let msg = b"solana-alpenglow-votor-block-420"
     let s1 = bls_sign_g2(sk1, msg)
     let s2 = bls_sign_g2(sk2, msg)
@@ -282,13 +325,10 @@ test "bls12381 PoP, multi-validator aggregate G1-pk/G2-sig, and min-sig G2-pk/G1
 
     let pks: Vec<[u8; 48]> = [pk1_b, pk2_b, pk3_b]
     assert bls_verify_aggregate_bytes(pks, msg, agg_sig_b)
-    // Wrong message rejected
     assert !bls_verify_aggregate_bytes(pks, b"solana-alpenglow-votor-block-421", agg_sig_b)
-    // Missing one signer pubkey rejected
     let partial_pks: Vec<[u8; 48]> = [pk1_b, pk2_b]
     assert !bls_verify_aggregate_bytes(partial_pks, msg, agg_sig_b)
 
-    // Min-sig helper (96B G2 pubkey, 48B G1 signature)
     let pk_g2_b = bls_g2_compress(bls_sk_to_pk_g2(sk1))
     let hm_g1 = bls_g1_mul_u64(bls_g1_generator(), 777)
     let sig_g1_b = bls_g1_compress(bls_sign_g1_point(sk1, hm_g1))
@@ -298,13 +338,37 @@ test "bls12381 PoP, multi-validator aggregate G1-pk/G2-sig, and min-sig G2-pk/G1
 }
 
 // ============================================================================
-// 4. Alpenglow Votor (SIMD-0326) Thresholds, Slow/Fast Finality & Tampering
+// 4. Full 5 SIMD-0326 Votor Certs, Base2/Base3 Bitmaps & Equivocation Detector
 // ============================================================================
 
-test "votor FastFinalization enforces exact 80% pass vs 79% reject and advances finalized_slot" {
-    // 5 validators with stakes [40, 20, 19, 1, 20] -> total stake = 100
-    // Indices [0, 1, 2] = 79% (must FAIL FastFinalization, PASS Notarization!)
-    // Indices [0, 1, 2, 3] = 80% (must PASS FastFinalization!)
+test "votor Base2 and Base3 compact rank-indexed signer bitmaps roundtrip and reject invalid encodings" {
+    // Base2 across 12 validators (2 bytes)
+    let b2 = votor_encode_base2([0u64, 3, 7, 8, 11], 12)
+    assert b2.len() == 2
+    let .Some(dec2) = votor_decode_base2(b2, 12) else { assert false; return }
+    assert dec2 == [0u64, 3, 7, 8, 11]
+    // Out-of-range bit 12 rejected
+    assert votor_decode_base2([0x01u8, 0x10u8], 12) is .None
+    // Empty bitset rejected
+    assert votor_decode_base2([0x00u8, 0x00u8], 12) is .None
+
+    // Base3 across 12 validators (ceil(12/5) = 3 bytes; 5 trits per byte, 3^5 = 243)
+    let .Some(b3) = votor_encode_base3([0u64, 4, 5, 10], [1u64, 6, 11], 12) else { assert false; return }
+    assert b3.len() == 3
+    let .Some((p3, f3)) = votor_decode_base3(b3, 12) else { assert false; return }
+    assert p3 == [0u64, 4, 5, 10]
+    assert f3 == [1u64, 6, 11]
+
+    // Overlap between primary and fallback MUST be rejected by encoder
+    assert votor_encode_base3([0u64, 2], [2u64, 3], 12) is .None
+    // Byte >= 243 is non-canonical in Base3 and MUST be rejected
+    assert votor_decode_base3([243u8, 0u8, 0u8], 12) is .None
+    assert votor_decode_base3([255u8], 5) is .None
+    // Non-zero trit at rank 12 (>= validator_count 12 -> byte 2 trit 2 = 9) MUST be rejected
+    assert votor_decode_base3([1u8, 0u8, 9u8], 12) is .None
+}
+
+test "votor FinalizeFast enforces exact 80% pass vs 79% reject BEFORE running pairing" {
     let sks: [BlsScalar; 5] = [
         test_validator_sk(10),
         test_validator_sk(11),
@@ -312,7 +376,13 @@ test "votor FastFinalization enforces exact 80% pass vs 79% reject and advances 
         test_validator_sk(13),
         test_validator_sk(14),
     ]
-    let stakes: [u64; 5] = [40_000_000_000_000u64, 20_000_000_000_000u64, 19_000_000_000_000u64, 1_000_000_000_000u64, 20_000_000_000_000u64]
+    let stakes: [u64; 5] = [
+        40_000_000_000_000u64,
+        20_000_000_000_000u64,
+        19_000_000_000_000u64,
+        1_000_000_000_000u64,
+        20_000_000_000_000u64,
+    ]
 
     let epoch_id: u64 = 750
     let ep = VotorEpoch.new(epoch_id)
@@ -322,37 +392,40 @@ test "votor FastFinalization enforces exact 80% pass vs 79% reject and advances 
         assert ep.add_validator_with_pop(pk_b, pop_b, stakes[i])
     }
     assert ep.validator_count() == 5
+    assert ep.subgroup_verified_count() == 5
     assert ep.total_stake() == 100_000_000_000_000u64
 
     let tracker = VotorTracker.new(epoch_id)
     let slot: u64 = 310_000_128
     let bhash = std.crypto.sha256(b"alpenglow-slot-310000128")
 
-    // 79% FastFinalization MUST be rejected with InsufficientStake
+    // 79% FinalizeFast with deliberately INVALID garbage signature bytes [0xff; 96]:
+    // MUST return InsufficientStake (NOT InvalidSignature!), proving stake threshold runs BEFORE pairing!
     let idx79: [u64; 3] = [0, 1, 2]
-    let sig79 = test_aggregate_sign(sks, idx79, epoch_id, .FastFinalization, slot, bhash)
-    let cert79 = VotorCertificate {
+    let cert79_dos = VotorCertificate {
         epoch: epoch_id
-        kind: .FastFinalization
+        kind: .FinalizeFast
         slot
         block_hash: bhash
-        signers: votor_build_bitset(idx79, 5)
-        signature: sig79
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx79, 5)
+        signature: [0xffu8; 96]
     }
-    assert tracker.apply_certificate(ep, cert79) == .InsufficientStake
+    assert tracker.apply_certificate(ep, cert79_dos) == .InsufficientStake
     assert tracker.finalized_slot == 0
     assert tracker.notarized_slot == 0
     assert tracker.certs_rejected == 1
 
-    // Exact 80% FastFinalization MUST pass and immediately finalize slot
+    // Exact 80% FinalizeFast MUST pass and immediately finalize slot in 1 round
     let idx80: [u64; 4] = [0, 1, 2, 3]
-    let sig80 = test_aggregate_sign(sks, idx80, epoch_id, .FastFinalization, slot, bhash)
+    let sig80 = test_aggregate_sign(sks, idx80, epoch_id, .FinalizeFast, slot, bhash)
     let cert80 = VotorCertificate {
         epoch: epoch_id
-        kind: .FastFinalization
+        kind: .FinalizeFast
         slot
         block_hash: bhash
-        signers: votor_build_bitset(idx80, 5)
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx80, 5)
         signature: sig80
     }
     assert tracker.apply_certificate(ep, cert80) == .Accepted
@@ -363,136 +436,184 @@ test "votor FastFinalization enforces exact 80% pass vs 79% reject and advances 
     assert tracker.is_finalized(slot)
 }
 
-test "votor SlowFinalization requires >= 60% Notarization + >= 60% FinalVote, Skip, and rejects tampered signatures" {
-    // 4 validators with stakes [30, 30, 20, 20] -> total = 100
-    // [0, 1] = 60% (pass), [0, 2] = 50% (reject)
-    let sks: [BlsScalar; 4] = [
+test "votor full 5 SIMD-0326 certs: Notarize, Finalize, merged NotarizeFallback & Skip via Base3 + 3-pairing, and equivocation detector" {
+    // 5 validators with stakes [25, 20, 20, 20, 15] -> total = 100
+    let sks: [BlsScalar; 5] = [
         test_validator_sk(20),
         test_validator_sk(21),
         test_validator_sk(22),
         test_validator_sk(23),
+        test_validator_sk(24),
     ]
-    let stakes: [u64; 4] = [30, 30, 20, 20]
+    let stakes: [u64; 5] = [25, 20, 20, 20, 15]
     let epoch_id: u64 = 751
     let ep = VotorEpoch.new(epoch_id)
-    for i in 0u64..4 {
+    for i in 0u64..5 {
         assert ep.add_validator(bls_g1_compress(bls_sk_to_pk_g1(sks[i])), stakes[i])
     }
 
     let tracker = VotorTracker.new(epoch_id)
-    let slot: u64 = 500_001
-    let bhash = std.crypto.sha256(b"alpenglow-slot-500001")
-    let idx60_a: [u64; 2] = [0, 1] // 60%
-    let idx60_b: [u64; 3] = [1, 2, 3] // 70%
-    let idx50: [u64; 2] = [0, 2] // 50%
+    let slot1: u64 = 500_001
+    let hash_a = std.crypto.sha256(b"alpenglow-slot-500001-a")
+    let hash_b = std.crypto.sha256(b"alpenglow-slot-500001-b")
+    let zero_hash: [u8; 32] = [0u8; 32]
 
-    // 1. SlowFinalization BEFORE Notarization MUST fail with MissingNotarization
-    let final_sig = test_aggregate_sign(sks, idx60_b, epoch_id, .SlowFinalization, slot, bhash)
-    let final_cert = VotorCertificate {
+    // 1. Finalize BEFORE Notarize MUST fail with MissingNotarization
+    let fin_idx: [u64; 3] = [0, 1, 2] // 65%
+    let fin_sig = test_aggregate_sign(sks, fin_idx, epoch_id, .Finalize, slot1, zero_hash)
+    let fin_cert = VotorCertificate {
         epoch: epoch_id
-        kind: .SlowFinalization
-        slot
-        block_hash: bhash
-        signers: votor_build_bitset(idx60_b, 4)
-        signature: final_sig
+        kind: .Finalize
+        slot: slot1
+        block_hash: zero_hash
+        bitset_kind: .Base2
+        signers: votor_encode_base2(fin_idx, 5)
+        signature: fin_sig
     }
-    assert tracker.apply_certificate(ep, final_cert) == .MissingNotarization
-    assert tracker.finalized_slot == 0
+    assert tracker.apply_certificate(ep, fin_cert) == .MissingNotarization
 
-    // 2. 50% Notarization MUST fail with InsufficientStake
-    let notar50 = VotorCertificate {
+    // 2. Merged NotarizeFallback (>= 60% combining 45% NotarizeVote [0,1] + 20% NotarizeFallbackVote [2] = 65%)
+    //    encoded in Base3 and verified via bls_pairing_product3_is_one!
+    let slot_fb: u64 = 500_000
+    let hash_fb = std.crypto.sha256(b"alpenglow-slot-500000-fb")
+    let .Some(fb_bits) = votor_encode_base3([0u64, 1], [2u64], 5) else { assert false; return }
+    let fb_sig = vtest_merged_sign(sks, [0u64, 1], [2u64], epoch_id, .NotarizeFallback, slot_fb, hash_fb)
+    let fb_cert = VotorCertificate {
         epoch: epoch_id
-        kind: .Notarization
-        slot
-        block_hash: bhash
-        signers: votor_build_bitset(idx50, 4)
-        signature: test_aggregate_sign(sks, idx50, epoch_id, .Notarization, slot, bhash)
+        kind: .NotarizeFallback
+        slot: slot_fb
+        block_hash: hash_fb
+        bitset_kind: .Base3
+        signers: fb_bits.clone()
+        signature: fb_sig
     }
-    assert tracker.apply_certificate(ep, notar50) == .InsufficientStake
+    let fb_detail = votor_verify_certificate(ep, fb_cert)
+    assert fb_detail.status == .Accepted
+    assert fb_detail.primary_stake == 45 && fb_detail.fallback_stake == 20 && fb_detail.signed_stake == 65
+    assert fb_detail.primary_count == 2 && fb_detail.fallback_count == 1
+    assert tracker.apply_certificate(ep, fb_cert) == .Accepted
+    assert tracker.notarize_fallbacks == 1
+    assert tracker.is_notarized(slot_fb, hash_fb)
 
-    // 3. Tampered aggregate BLS signature MUST fail with InvalidSignature
-    let notar60_sig = test_aggregate_sign(sks, idx60_a, epoch_id, .Notarization, slot, bhash)
-    let tampered_sig = notar60_sig
-    tampered_sig[95] = tampered_sig[95] ^ 0x01u8
-    let tampered_cert = VotorCertificate {
+    // Tampering one bit of merged NotarizeFallback signature MUST fail InvalidSignature!
+    let bad_fb_sig = fb_sig
+    bad_fb_sig[10] = bad_fb_sig[10] ^ 0x01u8
+    let bad_fb_cert = VotorCertificate {
         epoch: epoch_id
-        kind: .Notarization
-        slot
-        block_hash: bhash
-        signers: votor_build_bitset(idx60_a, 4)
-        signature: tampered_sig
+        kind: .NotarizeFallback
+        slot: slot_fb
+        block_hash: hash_fb
+        bitset_kind: .Base3
+        signers: fb_bits
+        signature: bad_fb_sig
     }
-    assert tracker.apply_certificate(ep, tampered_cert) == .InvalidSignature
-    assert tracker.notarized_slot == 0
+    assert tracker.apply_certificate(ep, bad_fb_cert) == .InvalidSignature
 
-    // 4. Out-of-range signer bit MUST fail with InvalidBitset
-    let bad_bits: Vec<u8> = [0x13u8] // bit 4 is out of range for 4 validators
-    let bad_bitset_cert = VotorCertificate {
+    // Finalize(slot_fb) MUST NOT finalize a slot that only has NotarizeFallback (SIMD-0326 safety!)
+    let fin_fb_cert = VotorCertificate {
         epoch: epoch_id
-        kind: .Notarization
-        slot
-        block_hash: bhash
-        signers: move bad_bits
-        signature: notar60_sig
+        kind: .Finalize
+        slot: slot_fb
+        block_hash: zero_hash
+        bitset_kind: .Base2
+        signers: votor_encode_base2(fin_idx, 5)
+        signature: test_aggregate_sign(sks, fin_idx, epoch_id, .Finalize, slot_fb, zero_hash)
     }
-    assert tracker.apply_certificate(ep, bad_bitset_cert) == .InvalidBitset
+    assert tracker.apply_certificate(ep, fin_fb_cert) == .MissingNotarization
 
-    // 5. Valid >= 60% Notarization advances notarized_slot ONLY (not finalized_slot yet!)
-    let notar60 = VotorCertificate {
+    // 3. Valid Notarize (>= 60%) on slot1 + Conflicting Notarize on hash_b triggers ConflictingNotarization fault!
+    let not_idx: [u64; 3] = [0, 1, 3] // 65%
+    let not_a = VotorCertificate {
         epoch: epoch_id
-        kind: .Notarization
-        slot
-        block_hash: bhash
-        signers: votor_build_bitset(idx60_a, 4)
-        signature: notar60_sig
+        kind: .Notarize
+        slot: slot1
+        block_hash: hash_a
+        bitset_kind: .Base2
+        signers: votor_encode_base2(not_idx, 5)
+        signature: test_aggregate_sign(sks, not_idx, epoch_id, .Notarize, slot1, hash_a)
     }
-    assert tracker.apply_certificate(ep, notar60) == .Accepted
-    assert tracker.notarized_slot == slot
-    assert tracker.finalized_slot == 0
+    assert tracker.apply_certificate(ep, not_a) == .Accepted
+    assert tracker.notarized_slot == slot1 && tracker.finalized_slot == 0
 
-    // 6. Now valid >= 60% SlowFinalization advances finalized_slot!
-    let final_cert_ok = VotorCertificate {
+    let not_b_conflict = VotorCertificate {
         epoch: epoch_id
-        kind: .SlowFinalization
-        slot
-        block_hash: bhash
-        signers: votor_build_bitset(idx60_b, 4)
-        signature: final_sig
+        kind: .Notarize
+        slot: slot1
+        block_hash: hash_b
+        bitset_kind: .Base2
+        signers: votor_encode_base2([1u64, 2, 3], 5) // 60%
+        signature: test_aggregate_sign(sks, [1u64, 2, 3], epoch_id, .Notarize, slot1, hash_b)
     }
-    assert tracker.apply_certificate(ep, final_cert_ok) == .Accepted
-    assert tracker.finalized_slot == slot
-    assert tracker.finalized_hash == bhash
+    assert tracker.apply_certificate(ep, not_b_conflict) == .EquivocationConflict
+    assert tracker.equivocation_count == 1
+    assert tracker.equivocations[0].kind == .ConflictingNotarization
+    assert tracker.equivocations[0].slot == slot1
+
+    // 4. Slow Finalization: FinalizeVote(slot1) with zeroed block_hash finalizes notarized hash_a!
+    assert tracker.apply_certificate(ep, fin_cert) == .Accepted
+    assert tracker.finalized_slot == slot1
+    assert tracker.finalized_hash == hash_a
     assert tracker.slow_finalizations == 1
 
-    // 7. Conflicting Skip certificate for an already-finalized slot MUST fail with EquivocationConflict
-    let zero_hash: [u8; 32] = [0u8; 32]
-    let conflict_skip = VotorCertificate {
+    // 5. Conflicting NotarizeFallback for already-finalized slot1 on hash_b triggers ConflictingFinalization!
+    let .Some(fb_conf_bits) = votor_encode_base3([0u64, 2], [4u64], 5) else { assert false; return }
+    let fb_conf = VotorCertificate {
         epoch: epoch_id
-        kind: .Skip
-        slot
-        block_hash: zero_hash
-        signers: votor_build_bitset(idx60_a, 4)
-        signature: test_aggregate_sign(sks, idx60_a, epoch_id, .Skip, slot, zero_hash)
+        kind: .NotarizeFallback
+        slot: slot1
+        block_hash: hash_b
+        bitset_kind: .Base3
+        signers: fb_conf_bits
+        signature: vtest_merged_sign(sks, [0u64, 2], [4u64], epoch_id, .NotarizeFallback, slot1, hash_b)
     }
-    assert tracker.apply_certificate(ep, conflict_skip) == .EquivocationConflict
+    assert tracker.apply_certificate(ep, fb_conf) == .EquivocationConflict
+    assert tracker.equivocation_count == 2
+    assert tracker.equivocations[1].kind == .ConflictingFinalization
 
-    // 8. Valid Skip certificate for next slot succeeds and records skipped slot
-    let skip_slot = slot + 1
-    let good_skip = VotorCertificate {
+    // 6. Merged Skip (SkipVote [0,1] = 45% + SkipFallbackVote [3] = 20% -> 65%) on finalized slot1 triggers SkipVsFinalization!
+    let .Some(skip_bits) = votor_encode_base3([0u64, 1], [3u64], 5) else { assert false; return }
+    let skip_conflict = VotorCertificate {
         epoch: epoch_id
         kind: .Skip
-        slot: skip_slot
+        slot: slot1
         block_hash: zero_hash
-        signers: votor_build_bitset(idx60_a, 4)
-        signature: test_aggregate_sign(sks, idx60_a, epoch_id, .Skip, skip_slot, zero_hash)
+        bitset_kind: .Base3
+        signers: skip_bits.clone()
+        signature: vtest_merged_sign(sks, [0u64, 1], [3u64], epoch_id, .Skip, slot1, zero_hash)
     }
-    assert tracker.apply_certificate(ep, good_skip) == .Accepted
-    assert tracker.is_skipped(skip_slot)
-    assert tracker.skips == 1
+    assert tracker.apply_certificate(ep, skip_conflict) == .EquivocationConflict
+    assert tracker.equivocation_count == 3
+    assert tracker.equivocations[2].kind == .SkipVsFinalization
+
+    // 7. Merged Skip on fresh slot2 succeeds via bls_pairing_product3_is_one, and later FinalizeFast on slot2 triggers SkipVsFinalization!
+    let slot2 = slot1 + 1
+    let skip_ok = VotorCertificate {
+        epoch: epoch_id
+        kind: .Skip
+        slot: slot2
+        block_hash: zero_hash
+        bitset_kind: .Base3
+        signers: skip_bits
+        signature: vtest_merged_sign(sks, [0u64, 1], [3u64], epoch_id, .Skip, slot2, zero_hash)
+    }
+    assert tracker.apply_certificate(ep, skip_ok) == .Accepted
+    assert tracker.is_skipped(slot2) && tracker.skips == 1
+
+    let ff_conflict = VotorCertificate {
+        epoch: epoch_id
+        kind: .FinalizeFast
+        slot: slot2
+        block_hash: hash_a
+        bitset_kind: .Base2
+        signers: votor_encode_base2([0u64, 1, 2, 3], 5) // 85%
+        signature: test_aggregate_sign(sks, [0u64, 1, 2, 3], epoch_id, .FinalizeFast, slot2, hash_a)
+    }
+    assert tracker.apply_certificate(ep, ff_conflict) == .EquivocationConflict
+    assert tracker.equivocation_count == 4
+    assert tracker.equivocations[3].kind == .SkipVsFinalization
 }
 
 test "votor overflow-safe 128-bit stake threshold arithmetic" {
-    // Full Solana lamport scale (~400M SOL = 4e17 lamports; 4e17 * 100 = 4e19 > u64::MAX!)
     let total: u64 = 400_000_000_000_000_000u64
     let exact80: u64 = 320_000_000_000_000_000u64
     let just_under80: u64 = 319_999_999_999_999_999u64
@@ -516,62 +637,61 @@ test "votor rejects infinity pubkeys, forged PoPs, epoch mismatch, and verifies 
     let pop1 = bls_g2_compress(bls_sign_pop_g2(sk1, pk1))
 
     let ep = VotorEpoch.new(800)
-    // Reject infinity pubkey and mismatched PoP
     assert !ep.add_validator(bls_g1_compress(bls_g1_infinity()), 50)
     assert !ep.add_validator_with_pop(pk0, pop1, 50)
     assert ep.validator_count() == 0
 
-    // Register both validators with valid PoPs (60% / 40%)
     assert ep.add_validator_with_pop(pk0, pop0, 60)
     assert ep.add_validator_with_pop(pk1, pop1, 40)
     assert ep.validator_count() == 2
 
     let tracker = VotorTracker.new(800)
     let sks: [BlsScalar; 2] = [sk0, sk1]
-    let idx0: [u64; 1] = [0] // 60% stake
+    let idx0: [u64; 1] = [0]
     let slot: u64 = 900_000
     let hash_a = std.crypto.sha256(b"block-900000-a")
     let hash_b = std.crypto.sha256(b"block-900000-b")
 
-    // Wrong epoch rejected
     let wrong_epoch_cert = VotorCertificate {
         epoch: 799
-        kind: .Notarization
+        kind: .Notarize
         slot
         block_hash: hash_a
-        signers: votor_build_bitset(idx0, 2)
-        signature: test_aggregate_sign(sks, idx0, 799, .Notarization, slot, hash_a)
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 799, .Notarize, slot, hash_a)
     }
     assert tracker.apply_certificate(ep, wrong_epoch_cert) == .EpochMismatch
 
-    // Mismatched hash SlowFinalization pair rejected without finalizing
     let notar_a = VotorCertificate {
         epoch: 800
-        kind: .Notarization
+        kind: .Notarize
         slot
         block_hash: hash_a
-        signers: votor_build_bitset(idx0, 2)
-        signature: test_aggregate_sign(sks, idx0, 800, .Notarization, slot, hash_a)
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 800, .Notarize, slot, hash_a)
     }
     let final_b = VotorCertificate {
         epoch: 800
-        kind: .SlowFinalization
+        kind: .Finalize
         slot
         block_hash: hash_b
-        signers: votor_build_bitset(idx0, 2)
-        signature: test_aggregate_sign(sks, idx0, 800, .SlowFinalization, slot, hash_b)
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 800, .Finalize, slot, hash_b)
     }
     assert tracker.apply_slow_finalization_pair(ep, notar_a, final_b) == .MissingNotarization
     assert tracker.finalized_slot == 0
 
-    // Valid SlowFinalization pair (60% notar + 60% final on same hash_a) succeeds!
     let final_a = VotorCertificate {
         epoch: 800
-        kind: .SlowFinalization
+        kind: .Finalize
         slot
         block_hash: hash_a
-        signers: votor_build_bitset(idx0, 2)
-        signature: test_aggregate_sign(sks, idx0, 800, .SlowFinalization, slot, hash_a)
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 800, .Finalize, slot, hash_a)
     }
     assert tracker.apply_slow_finalization_pair(ep, notar_a, final_a) == .Accepted
     assert tracker.notarized_slot == slot
@@ -579,4 +699,295 @@ test "votor rejects infinity pubkeys, forged PoPs, epoch mismatch, and verifies 
     assert tracker.finalized_hash == hash_a
     assert tracker.is_notarized(slot, hash_a)
     assert tracker.is_finalized(slot)
+}
+
+// ============================================================================
+// 5. BBLS v1 Binary Epoch Table + POST /internal/votor-epoch Live Wire
+// ============================================================================
+
+test "BBLS v1 binary decoder validates exact 120B/entry layout, Bowe subgroup checks, and POST /internal/votor-epoch" {
+    let ep_src = VotorEpoch.new(912)
+    for i in 0u64..4 {
+        let sk = test_validator_sk(100 + i)
+        let pk_b = bls_g1_compress(bls_sk_to_pk_g1(sk))
+        let vote_pk = std.crypto.sha256(std.bytes.of_str("vote-$i"))
+        let node_pk = std.crypto.sha256(std.bytes.of_str("node-$i"))
+        assert ep_src.add_validator_full(vote_pk, node_pk, pk_b, (i + 1) * 100_000_000_000u64)
+    }
+
+    let raw = votor_encode_bbls(ep_src)
+    assert raw.len() == BBLS_HEADER_LEN + 4 * BBLS_RECORD_LEN
+    assert raw.len() == 17 + 480
+    let rv = raw.view_of()
+    assert rv[0..4].eq(b"BBLS") && rv[4] == 1u8
+    assert std.bytes.load_u64_le(rv, 5) == 912
+    assert std.bytes.load_u32_le(rv, 13) == 4u32
+
+    // Exact roundtrip decode
+    let .Some(ep_dec) = votor_decode_bbls(rv) else { assert false; return }
+    assert ep_dec.epoch == 912
+    assert ep_dec.validator_count() == 4
+    assert ep_dec.subgroup_verified_count() == 4
+    assert ep_dec.total_stake() == 1_000_000_000_000u64
+    for i in 0u64..4 {
+        assert ep_dec.validators[i].vote_pubkey == ep_src.validators[i].vote_pubkey
+        assert ep_dec.validators[i].node_pubkey == ep_src.validators[i].node_pubkey
+        assert ep_dec.validators[i].stake == ep_src.validators[i].stake
+        assert ep_dec.validators[i].pubkey == ep_src.validators[i].pubkey
+    }
+
+    // Reject bad magic, bad version, truncated length, and non-subgroup 3-torsion G1 point!
+    let bad_magic = rv.to_vec()
+    bad_magic[0] = 'X'
+    assert votor_decode_bbls(bad_magic) is .None
+
+    let bad_ver = rv.to_vec()
+    bad_ver[4] = 2u8
+    assert votor_decode_bbls(bad_ver) is .None
+
+    assert votor_decode_bbls(rv[0..rv.len() - 1]) is .None
+
+    let torsion3 = BlsG1 { x: bls_fp_zero(), y: bls_fp_from_u64(2), z: bls_fp_one() }
+    let bad_sub = rv.to_vec()
+    let t_bytes = bls_g1_compress(torsion3)
+    for j in 0u64..48 { bad_sub[17 + 72 + j] = t_bytes[j] }
+    assert votor_decode_bbls(bad_sub) is .None
+
+    // POST /internal/votor-epoch auth + live Ledger update
+    let l = Ledger.new(7, 50093, courier())
+    let pages = Pages { live: [], nodes: [], coins: [] }
+
+    // 401 when X-Send-Key missing or wrong
+    let r401a = answer(vtest_post_votor_epoch_req(rv, "", true), pages, mut l, after(10))
+    assert r401a.view_of().starts_with(b"HTTP/1.1 401 ")
+    let r401b = answer(vtest_post_votor_epoch_req(rv, "wrong-key", true), pages, mut l, after(10))
+    assert r401b.view_of().starts_with(b"HTTP/1.1 401 ")
+
+    // 411 when Content-Length missing
+    let r411 = answer(vtest_post_votor_epoch_req(rv, WORD, false), pages, mut l, after(10))
+    assert r411.view_of().starts_with(b"HTTP/1.1 411 ")
+
+    // 400 when BBLS contains invalid subgroup point (must leave live Ledger epoch untouched)
+    let r400 = answer(vtest_post_votor_epoch_req(bad_sub, WORD, true), pages, mut l, after(10))
+    assert r400.view_of().starts_with(b"HTTP/1.1 400 ")
+    assert l.votor_epoch.validator_count() == 0
+
+    // 200 OK with valid X-Send-Key and valid BBLS v1 payload
+    let r200 = answer(vtest_post_votor_epoch_req(rv, WORD, true), pages, mut l, after(20))
+    let raw200 = r200.view_of()
+    assert raw200.starts_with(b"HTTP/1.1 200 OK\r\n")
+    let sep = std.bytes.find(raw200, 0, raw200.len(), b"\r\n\r\n")
+    let ack = std.json.Cursor.new(raw200[sep + 4..raw200.len()])
+    assert ack.field("ok")?.as_bool()? == true
+    assert ack.field("epoch")?.as_u64()? == 912
+    assert ack.field("blsValidatorsLoaded")?.as_u64()? == 4
+    assert ack.field("totalStake")?.as_u64()? == 1_000_000_000_000u64
+    assert ack.field("subgroupVerified")?.as_u64()? == 4
+    assert ack.field("updates")?.as_u64()? == 1
+    assert l.votor_epoch.epoch == 912 && l.votor.epoch == 912 && l.rotor.validators.len() == 4
+}
+
+// ============================================================================
+// 6. BLOOD-PROOF BlockProofArtifact (TAP_TYPE_BLOCK_PROOF = 6 + BSHM v3)
+// ============================================================================
+
+test "BLOOD-PROOF BlockProofArtifact captures all leader-signed FEC roots/seals on real mainnet block and roundtrips through BSHM v3" {
+    provide { std.sys.Host } {
+        let b = real_block(1)?
+        let .Some(start) = real_start()? else { assert false; return }
+        let .Some(bid) = b.id() else { assert false; return }
+        let x = b.read(.Some(start))?
+
+        // Capture compact BlockProofArtifact BEFORE Block.let_go()
+        let proof = b.proof_artifact(x, bid)
+        b.let_go()
+
+        assert proof.slot == 486108995
+        assert proof.parent == 486108994
+        assert proof.made_ms == 1798269097548
+        assert proof.sig_count == 254
+        assert proof.leader == from_hex(MAKER)?
+        assert proof.block_id == bid
+        assert proof.bank_hash == x.bank_hash
+        assert proof.last_blockhash == x.last
+        assert proof.fec_entries.len() == 13
+        assert proof.verify_seals()
+
+        // Encode exact TAP_TYPE_BLOCK_PROOF = 6 frame and assert every byte offset!
+        let frame = tap_block_proof_frame(proof)
+        let fv = frame.view_of()
+        assert fv.len() == 173 + 13 * 96
+        assert fv[0..4].eq(b"BTAP")
+        assert std.bytes.load_u32_le(fv, 4).to_u64() == 165 + 13 * 96
+        assert fv[8] == TAP_TYPE_BLOCK_PROOF && fv[8] == 6u8
+        assert std.bytes.load_u64_le(fv, 9) == 486108995
+        assert std.bytes.load_u64_le(fv, 17) == 486108994
+        assert std.bytes.load_u64_le(fv, 25) == 1798269097548
+        assert std.bytes.load_u64_le(fv, 33) == 254
+        assert fv[41..73].eq(proof.leader)
+        assert fv[73..105].eq(bid)
+        assert fv[105..137].eq(x.bank_hash)
+        assert fv[137..169].eq(x.last)
+        assert std.bytes.load_u32_le(fv, 169) == 13u32
+
+        let .Some(dec) = decode_block_proof_frame(fv) else { assert false; return }
+        assert dec.slot == proof.slot && dec.parent == proof.parent
+        assert dec.made_ms == proof.made_ms && dec.sig_count == proof.sig_count
+        assert dec.leader == proof.leader && dec.block_id == proof.block_id
+        assert dec.bank_hash == proof.bank_hash && dec.last_blockhash == proof.last_blockhash
+        assert dec.fec_entries.len() == 13
+        assert dec.verify_seals()
+
+        // Publish via ShmRing.publish_block_proof into BSHM v3 and verify via independent ro mmap!
+        let path = "/tmp/blood-test-bshm-v3-block-proof.ring"
+        let ring = match (try ShmRing.open_sized(path, 65_536, 0xfeed_face_cafe_0006u64)) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        defer { let _ = ring.close() }
+        assert ring.publish_block_proof(777_000, proof)
+        assert ring.published == 1
+
+        let fd = match (try std.sys.Fs.open(path, .Read)) {
+            .Ok(f) => move f,
+            .Err(_) => { assert false; return },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let ro = match (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+            .Ok(m) => move m,
+            .Err(_) => { assert false; return },
+        }
+        defer { let _ = try ro.close() }
+
+        assert ro.load_u64_le(16) == 1
+        let m0 = SHM_MCACHE_OFFSET
+        assert ro.load_u64_le(m0) == 2
+        assert ro.load_u32_le(m0 + 8) == TAP_TYPE_BLOCK_PROOF.to_u32()
+        let len0 = ro.load_u32_le(m0 + 12).to_u64()
+        let off0 = ro.load_u64_le(m0 + 16)
+        assert len0 == fv.len()
+        assert ro.load_u64_le(m0 + 24) == 486108995
+        let out0: Vec<u8> = Vec.with_capacity(len0)
+        for _ in 0..len0 { out0.push(0) }
+        assert ro.copy_out(SHM_DCACHE_OFFSET + off0, mut out0) == len0
+        let .Some(shm_dec) = decode_block_proof_frame(out0) else { assert false; return }
+        assert shm_dec.slot == 486108995 && shm_dec.fec_entries.len() == 13 && shm_dec.verify_seals()
+    }
+}
+
+test "Ledger.pass emits TAP_TYPE_BLOCK_PROOF (6) immediately after every confirmed TAP_TYPE_BLOCK (1) when BSHM is active" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    l.tap.shm_active = true
+    let w = crowd(chain(1020, []))
+    let t = play_landing(mut l, mut c, mut w, 0)
+    play(mut l, mut c, mut w, t, 4500)
+
+    assert l.passed >= 2
+    assert l.block_proofs_captured == l.passed
+    assert l.tap.told >= 1
+    assert l.tap.block_proofs == l.tap.told
+    // Ready queue holds alternating [TAP_TYPE_BLOCK(slot), TAP_TYPE_BLOCK_PROOF(slot)] pairs!
+    assert l.tap.ready.len() == l.tap.told * 2
+    let pair: u64 = 0
+    while pair < l.tap.told {
+        let f_blk = l.tap.ready[pair * 2].view_of()
+        let f_prf = l.tap.ready[pair * 2 + 1].view_of()
+        assert tap_frame_type(f_blk) == TAP_TYPE_BLOCK
+        assert tap_frame_type(f_prf) == TAP_TYPE_BLOCK_PROOF
+        assert tap_frame_slot(f_blk) == tap_frame_slot(f_prf)
+        let .Some(p) = decode_block_proof_frame(f_prf) else { assert false; return }
+        assert p.slot == tap_frame_slot(f_blk) && p.verify_seals()
+        pair += 1
+    }
+}
+
+test "Desk routes TAP_TYPE_BLOCK_PROOF (6) to GET /tap?proofs=1 without leaking type 6 to legacy GET /tap" {
+    provide { std.sys.Host } {
+        assert is_tap_proofs_request(b"GET /tap?proofs=1 HTTP/1.1\r\n\r\n")
+        assert is_tap_proofs_request(b"GET /tap?early=1&proofs=1 HTTP/1.1\r\n\r\n")
+        assert !is_tap_proofs_request(b"GET /tap HTTP/1.1\r\n\r\n")
+        assert !is_tap_proofs_request(b"GET /tap?entries=1 HTTP/1.1\r\n\r\n")
+
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(7, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Connect legacy v1 reader (`GET /tap`) AND proof reader (`GET /tap?proofs=1`) simultaneously.
+        let p_v1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move p_v1)
+        desk.welcome(listener, mut poll, after(100))
+        let fd_v1 = pending_caller_fd(desk)
+        std.sys.Net.send(p_v1, std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(p_v1, true)?
+        desk.serve(mut poll, fd_v1.to_u64() + FIRST_CALLER, pages, mut l, after(105))
+        let _ = recv_available(p_v1)
+
+        let p_prf = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move p_prf)
+        desk.welcome(listener, mut poll, after(110))
+        let fd_prf = pending_caller_fd(desk)
+        std.sys.Net.send(p_prf, std.bytes.of_str("GET /tap?proofs=1 HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(p_prf, true)?
+        desk.serve(mut poll, fd_prf.to_u64() + FIRST_CALLER, pages, mut l, after(115))
+        let _ = recv_available(p_prf)
+
+        assert l.tap.clients == 2 && l.tap.proof_clients == 1
+
+        // Build two blocks, confirm the first via read_with_proof, and flush via Desk.tell_tap!
+        let me = identity(1)
+        let start = genesis(1000)
+        let b1 = make(me, 1002, start, 1_766_734_001_000, 1)
+        let b2 = make(me, 1003, b1, 1_766_734_002_000, 1)
+        let blk1 = Block.new(1002, me.key)
+        for sh in b1.shreds {
+            let .Some(s) = read_shred(sh) else { assert false; return }
+            assert blk1.take(s, sh) == .New
+        }
+        let r1 = blk1.read(.Some(start.last))?
+        let prf1 = blk1.proof_artifact(r1, b1.id)
+        let blk2 = Block.new(1003, me.key)
+        for sh in b2.shreds {
+            let .Some(s) = read_shred(sh) else { assert false; return }
+            assert blk2.take(s, sh) == .New
+        }
+        let r2 = blk2.read(.Some(b1.last))?
+        let prf2 = blk2.proof_artifact(r2, b2.id)
+
+        l.tap.read_with_proof(r1, prf1, 1002, 1000, tap_block_time(r1.made_ms, 0))
+        l.tap.read_with_proof(r2, prf2, 1003, 1002, tap_block_time(r2.made_ms, 0))
+        desk.tell_tap(mut l.tap, mut poll)
+
+        // Legacy GET /tap gets ONLY [TAP_TYPE_BLOCK(1)]; GET /tap?proofs=1 gets [TAP_TYPE_BLOCK(1), TAP_TYPE_BLOCK_PROOF(6)]!
+        let raw_v1 = recv_tap_available(p_v1, 65_536)
+        let types_v1: Vec<u8> = []
+        let pos1: u64 = 0
+        while pos1 < raw_v1.len() {
+            let flen = std.bytes.load_u32_le(raw_v1, pos1 + 4).to_u64()
+            types_v1.push(raw_v1[pos1 + 8])
+            pos1 += 8 + flen
+        }
+        assert types_v1 == [TAP_TYPE_BLOCK]
+
+        let raw_prf = recv_tap_available(p_prf, 65_536)
+        let types_prf: Vec<u8> = []
+        let pos2: u64 = 0
+        while pos2 < raw_prf.len() {
+            let flen = std.bytes.load_u32_le(raw_prf, pos2 + 4).to_u64()
+            let ftype = raw_prf[pos2 + 8]
+            types_prf.push(ftype)
+            if ftype == TAP_TYPE_BLOCK_PROOF {
+                let .Some(dp) = decode_block_proof_frame(raw_prf[pos2..pos2 + 8 + flen]) else { assert false; return }
+                assert dp.slot == 1002 && dp.block_id == b1.id && dp.verify_seals()
+            }
+            pos2 += 8 + flen
+        }
+        assert types_prf == [TAP_TYPE_BLOCK, TAP_TYPE_BLOCK_PROOF]
+    }
 }

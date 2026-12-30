@@ -1,0 +1,689 @@
+/// Pure-Blood Alpenglow v1.1 Rotor PS-P (Partition Sampling with Proportionality) erasure-coded
+/// relay selection, Reed-Solomon slice encoding/reconstruction (`gamma = 32`, `GAMMA = 64` via
+/// `node/fec.blood`), live Shadow-Rotor telemetry over mainnet validator stakes + `roster.blood`
+/// measured `rtt_us`, and `GET /alpenglow` JSON rendering.
+namespace bloodclient
+
+/// Erasure coding data shard count (`gamma = 32`, minimum shreds required to reconstruct a slice).
+pub const ROTOR_GAMMA: u64 = 32
+/// Erasure coding parity shard count (`32` Reed-Solomon parity shreds).
+pub const ROTOR_PARITY: u64 = 32
+/// Total erasure-coded shreds per Rotor slice (`GAMMA = 64 = 32 data + 32 parity`).
+pub const ROTOR_TOTAL_SHREDS: u64 = 64
+/// Conservative adversarial drop counts out of 64 shreds (10% -> 7 dropped, 20% -> 13 dropped).
+pub const ROTOR_DROP_10_COUNT: u64 = 7
+pub const ROTOR_DROP_20_COUNT: u64 = 13
+/// Bounded circular ring capacity for Live Shadow-Rotor telemetry (`<= 32` slots).
+pub const ROTOR_RING_SIZE: u64 = 32
+
+/// Default one-way fallback RTT (40 ms round-trip) when a validator has not yet answered a ping.
+priv const ROTOR_FALLBACK_RTT_US: u64 = 40_000
+/// Leader RS encode + relay packetization overhead modeled in microseconds (0.5 ms).
+priv const ROTOR_ENCODE_OVERHEAD_US: u64 = 500
+/// Domain separation prefix for ChaCha20 PS-P relay sampling seeds.
+priv const ROTOR_PSP_DOMAIN: [u8; 22] = b"ALPENGLOW_ROTOR_PSP_V1"
+
+// ============================================================================
+// 1. RFC 8439 Pure-Blood ChaCha20 Block & Unbiased PRNG
+// ============================================================================
+
+@inline(always) @overflow(wrap)
+priv fn chacha20_rotl32(v: u32, n: u32) -> u32 {
+    (v << n) | (v >> (32u32 - n))
+}
+
+@inline(always) @overflow(wrap)
+priv fn chacha20_qr(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a] + s[b]; s[d] = chacha20_rotl32(s[d] ^ s[a], 16u32)
+    s[c] = s[c] + s[d]; s[b] = chacha20_rotl32(s[b] ^ s[c], 12u32)
+    s[a] = s[a] + s[b]; s[d] = chacha20_rotl32(s[d] ^ s[a], 8u32)
+    s[c] = s[c] + s[d]; s[b] = chacha20_rotl32(s[b] ^ s[c], 7u32)
+}
+
+/// Computes one RFC 8439 Section 2.3 ChaCha20 64-byte keystream block.
+@overflow(wrap)
+pub fn chacha20_block(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
+    let init: [u32; 16] = [
+        0x6170_7865u32, 0x3320_646eu32, 0x7962_2d32u32, 0x6b20_6574u32,
+        std.bytes.load_u32_le(key, 0),
+        std.bytes.load_u32_le(key, 4),
+        std.bytes.load_u32_le(key, 8),
+        std.bytes.load_u32_le(key, 12),
+        std.bytes.load_u32_le(key, 16),
+        std.bytes.load_u32_le(key, 20),
+        std.bytes.load_u32_le(key, 24),
+        std.bytes.load_u32_le(key, 28),
+        counter,
+        std.bytes.load_u32_le(nonce, 0),
+        std.bytes.load_u32_le(nonce, 4),
+        std.bytes.load_u32_le(nonce, 8),
+    ]
+    let w = init
+    for _ in 0u64..10 {
+        // Column rounds
+        chacha20_qr(mut w, 0, 4, 8, 12)
+        chacha20_qr(mut w, 1, 5, 9, 13)
+        chacha20_qr(mut w, 2, 6, 10, 14)
+        chacha20_qr(mut w, 3, 7, 11, 15)
+        // Diagonal rounds
+        chacha20_qr(mut w, 0, 5, 10, 15)
+        chacha20_qr(mut w, 1, 6, 11, 12)
+        chacha20_qr(mut w, 2, 7, 8, 13)
+        chacha20_qr(mut w, 3, 4, 9, 14)
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..16 {
+        let word = w[i] + init[i]
+        let off = i * 4
+        out[off] = (word & 0xffu32).to_u8()
+        out[off + 1] = ((word >> 8) & 0xffu32).to_u8()
+        out[off + 2] = ((word >> 16) & 0xffu32).to_u8()
+        out[off + 3] = ((word >> 24) & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// Deterministic ChaCha20 keystream PRNG used by Rotor PS-P relay sampling.
+pub struct ChaCha20Rng {
+    key: [u8; 32]
+    nonce: [u8; 12]
+    counter: u32
+    buf: [u8; 64]
+    pos: u64
+}
+
+pub fn ChaCha20Rng.from_seed(key: [u8; 32]) -> ChaCha20Rng {
+    let nonce: [u8; 12] = [0u8; 12]
+    let buf = chacha20_block(key, 0u32, nonce)
+    ChaCha20Rng { key, nonce, counter: 1u32, buf, pos: 0 }
+}
+
+/// Derives the deterministic 32-byte ChaCha20 seed for `(epoch, slot, slice_idx)`.
+pub fn rotor_psp_seed(epoch: u64, slot: u64, slice_idx: u32) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(ROTOR_PSP_DOMAIN)
+    let buf = std.bytes.Bytes.with_capacity(20)
+    buf.push_u64_le(epoch)
+    buf.push_u64_le(slot)
+    buf.push_u32_le(slice_idx)
+    h.update(buf.view_of())
+    h.finish()
+}
+
+@overflow(wrap)
+pub fn ChaCha20Rng.next_u64(mut rng: ChaCha20Rng) -> u64 {
+    if rng.pos + 8 > 64 {
+        rng.buf = chacha20_block(rng.key, rng.counter, rng.nonce)
+        rng.counter = rng.counter + 1u32
+        rng.pos = 0
+    }
+    let v = std.bytes.load_u64_le(rng.buf, rng.pos)
+    rng.pos += 8
+    v
+}
+
+/// Exact unbiased uniform draw in `[0, bound)` via modulo rejection sampling.
+@overflow(wrap)
+pub fn ChaCha20Rng.next_bounded_u64(mut rng: ChaCha20Rng, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    // `threshold = 2^64 mod bound` computed without overflow via `(0 - bound) % bound`.
+    let threshold = (0u64 - bound) % bound
+    while true {
+        let r = rng.next_u64()
+        if r >= threshold { return r % bound }
+    }
+    0
+}
+
+// ============================================================================
+// 2. Exact 128-bit Arithmetic Helpers for Lamport-Scale Stake Weights
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct RotorU128 {
+    hi: u64
+    lo: u64
+}
+
+priv fn rotor_u128_zero() -> RotorU128 { RotorU128 { hi: 0, lo: 0 } }
+
+@overflow(wrap)
+priv fn rotor_u128_add_u64(a: RotorU128, b: u64) -> RotorU128 {
+    let (lo, carry) = std.u64.carrying_add(a.lo, b, false)
+    RotorU128 { hi: a.hi + if carry { 1u64 } else { 0u64 }, lo }
+}
+
+@overflow(wrap)
+priv fn rotor_u128_sub_u64(a: RotorU128, b: u64) -> RotorU128 {
+    let (lo, borrow) = std.u64.borrowing_sub(a.lo, b, false)
+    RotorU128 { hi: a.hi - if borrow { 1u64 } else { 0u64 }, lo }
+}
+
+priv fn rotor_u128_lt(a: RotorU128, b: RotorU128) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+priv fn rotor_u128_gt(a: RotorU128, b: RotorU128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
+}
+
+/// Exact `(quotient, remainder)` of `(a * m) / d` for any `0 <= a <= d` and `d > 0`,
+/// using 128-bit multiplication and exact binary search (zero 64-bit overflow at Solana lamport scale).
+pub fn rotor_mul_div_rem(a: u64, m: u64, d: u64) -> (u64, u64) {
+    if d == 0 || m == 0 || a == 0 { return (0, 0) }
+    let prod = a.mul_wide(m)
+    if prod.hi == 0 {
+        return (prod.lo / d, prod.lo % d)
+    }
+    let lo: u64 = 0
+    let hi: u64 = m
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let qd = mid.mul_wide(d)
+        if qd.hi < prod.hi || (qd.hi == prod.hi && qd.lo <= prod.lo) {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    let qd = lo.mul_wide(d)
+    let (rem_lo, _) = std.u64.borrowing_sub(prod.lo, qd.lo, false)
+    (lo, rem_lo)
+}
+
+/// Exact unbiased uniform draw in `[0, bound)` for 128-bit `bound > 0`.
+priv fn rotor_next_bounded_u128(mut rng: ChaCha20Rng, bound: RotorU128) -> RotorU128 {
+    if bound.hi == 0 {
+        return RotorU128 { hi: 0, lo: rng.next_bounded_u64(bound.lo) }
+    }
+    // Tightest power-of-2 bitmask covering `bound.hi` ensures >50% acceptance per draw.
+    let mask: u64 = 1
+    while mask < bound.hi && mask < std.u64.MAX {
+        mask = (mask << 1) | 1u64
+    }
+    while true {
+        let cand = RotorU128 { hi: rng.next_u64() & mask, lo: rng.next_u64() }
+        if rotor_u128_lt(cand, bound) { return cand }
+    }
+    rotor_u128_zero()
+}
+
+// ============================================================================
+// 3. Exact Alpenglow v1.1 PS-P Relay Selection + FEC Erasure Slice Coding
+// ============================================================================
+
+/// Validator stake + live RTT record used by Rotor PS-P relay assignment (48 bytes <= 64B).
+@derive(Copy, Eq)
+pub struct RotorValidator {
+    node_pubkey: [u8; 32]
+    stake: u64
+    rtt_us: u64
+}
+
+/// Result of deterministic PS-P relay selection for one 64-shred Rotor slice.
+pub struct RotorAssignment {
+    /// Validator indices (`0..validators.len()`) assigned to shreds `0..64` (shuffled deterministically).
+    relays: [u64; 64]
+    guaranteed_slots: u64
+    residual_slots: u64
+    unique_relays: u64
+}
+
+/// One erasure-coded Rotor shred (`0..31` data, `32..63` Reed-Solomon parity) paired with its PS-P relay.
+pub struct RotorRelayShred {
+    shred_idx: u64
+    is_parity: bool
+    relay_idx: u64
+    relay_node: [u8; 32]
+    payload: Vec<u8>
+}
+
+/// Exact Alpenglow v1.1 **PS-P (Partition Sampling with Proportionality)** deterministic relay selection
+/// over `(epoch, slot, slice_idx)` for `GAMMA = 64` erasure-coded shreds:
+/// 1. High-stake guaranteed partition slots: every validator `i` deterministically receives
+///    `q_i = floor(64 * stake_i / total_stake)` guaranteed relay slots.
+/// 2. Proportional without-replacement residual sampling: remaining `K_rem = 64 - sum(q_i)` slots
+///    are drawn WITHOUT replacement proportionally to exact residual weights `r_i = (64 * stake_i) mod total_stake`
+///    using ChaCha20 seeded from `(epoch, slot, slice_idx)`. Every validator receives either
+///    `floor(64 * s_i / S)` or `ceil(64 * s_i / S)` shreds — never more.
+/// 3. Deterministic ChaCha20 Fisher-Yates shuffle maps the 64 assigned relays across shreds `0..64`
+///    so data (`0..31`) and parity (`32..63`) shreds share equal stake/latency diversity.
+pub fn rotor_select_relays_psp(
+    validators: Vec<RotorValidator>,
+    total_stake: u64,
+    epoch: u64,
+    slot: u64,
+    slice_idx: u32,
+) -> Option<RotorAssignment> {
+    let n = validators.len()
+    if n == 0 || total_stake == 0 { return .None }
+
+    let rng = ChaCha20Rng.from_seed(rotor_psp_seed(epoch, slot, slice_idx))
+    let relays: [u64; 64] = [0u64; 64]
+    let assigned: u64 = 0
+
+    // Bin 1: High-stake guaranteed partition slots `floor(64 * stake_i / total_stake)`.
+    let residuals: Vec<u64> = Vec.with_capacity(n)
+    let picked: Vec<bool> = Vec.with_capacity(n)
+    let rem_total = rotor_u128_zero()
+    let has_assigned: Vec<bool> = Vec.with_capacity(n)
+    let unique_relays: u64 = 0
+
+    for i in 0..n {
+        let s_i = validators[i].stake
+        let (q_i, r_i) = rotor_mul_div_rem(s_i, ROTOR_TOTAL_SHREDS, total_stake)
+        let take = std.num.min(q_i, ROTOR_TOTAL_SHREDS - assigned)
+        if take > 0 {
+            unique_relays += 1
+            has_assigned.push(true)
+        } else {
+            has_assigned.push(false)
+        }
+        for _ in 0..take {
+            relays[assigned] = i
+            assigned += 1
+        }
+        residuals.push(r_i)
+        picked.push(false)
+        rem_total = rotor_u128_add_u64(rem_total, r_i)
+    }
+    let guaranteed_slots = assigned
+    let residual_slots = ROTOR_TOTAL_SHREDS - guaranteed_slots
+
+    // Bin 2: Exact proportional without-replacement sampling over residual stakes.
+    for _ in 0..residual_slots {
+        if rem_total.hi == 0 && rem_total.lo == 0 { return .None }
+        let target = rotor_next_bounded_u128(mut rng, rem_total)
+        let acc = rotor_u128_zero()
+        let chosen: u64 = n
+        let last_avail: u64 = n
+        for i in 0..n {
+            if picked[i] || residuals[i] == 0 { continue }
+            last_avail = i
+            acc = rotor_u128_add_u64(acc, residuals[i])
+            if rotor_u128_gt(acc, target) {
+                chosen = i
+                break
+            }
+        }
+        if chosen >= n { chosen = last_avail }
+        if chosen >= n { return .None }
+        picked[chosen] = true
+        rem_total = rotor_u128_sub_u64(rem_total, residuals[chosen])
+        relays[assigned] = chosen
+        assigned += 1
+        if !has_assigned[chosen] {
+            has_assigned[chosen] = true
+            unique_relays += 1
+        }
+    }
+
+    if assigned != ROTOR_TOTAL_SHREDS { return .None }
+
+    // Deterministic Fisher-Yates permutation across shreds 0..64.
+    let k: u64 = ROTOR_TOTAL_SHREDS
+    while k > 1 {
+        k -= 1
+        let j = rng.next_bounded_u64(k + 1)
+        let tmp = relays[k]
+        relays[k] = relays[j]
+        relays[j] = tmp
+    }
+
+    .Some(RotorAssignment {
+        relays
+        guaranteed_slots
+        residual_slots
+        unique_relays
+    })
+}
+
+/// Encodes `ROTOR_GAMMA` (32) data shards into `ROTOR_TOTAL_SHREDS` (64) Reed-Solomon erasure-coded
+/// shreds via `node/fec.blood` (`fec_encode_with_cache`) and binds each shred to its exact PS-P relay.
+pub fn rotor_encode_slice(
+    cache: FecCache,
+    validators: Vec<RotorValidator>,
+    total_stake: u64,
+    epoch: u64,
+    slot: u64,
+    slice_idx: u32,
+    data_shards: Vec<Vec<u8>>,
+) -> Option<Vec<RotorRelayShred>> {
+    if data_shards.len() != ROTOR_GAMMA { return .None }
+    let assign = rotor_select_relays_psp(validators, total_stake, epoch, slot, slice_idx)?
+    let parity = fec_encode_with_cache(cache, data_shards, ROTOR_PARITY)?
+    let out: Vec<RotorRelayShred> = Vec.with_capacity(ROTOR_TOTAL_SHREDS)
+    for i in 0..ROTOR_GAMMA {
+        let r_idx = assign.relays[i]
+        out.push(RotorRelayShred {
+            shred_idx: i
+            is_parity: false
+            relay_idx: r_idx
+            relay_node: validators[r_idx].node_pubkey
+            payload: data_shards[i].clone()
+        })
+    }
+    for p in 0..ROTOR_PARITY {
+        let s_idx = ROTOR_GAMMA + p
+        let r_idx = assign.relays[s_idx]
+        out.push(RotorRelayShred {
+            shred_idx: s_idx
+            is_parity: true
+            relay_idx: r_idx
+            relay_node: validators[r_idx].node_pubkey
+            payload: parity[p].clone()
+        })
+    }
+    .Some(move out)
+}
+
+/// Recovers all 32 data shards from any `>= 32` surviving `RotorRelayShred`s out of 64 using
+/// pure-Blood GF(2^8) Reed-Solomon decoding (`fec_reconstruct_with_cache`).
+pub fn rotor_reconstruct_slice(
+    cache: FecCache,
+    received: Vec<RotorRelayShred>,
+) -> Option<Vec<Vec<u8>>> {
+    if received.len() < ROTOR_GAMMA { return .None }
+    let shards: Vec<Vec<u8>> = Vec.with_capacity(ROTOR_TOTAL_SHREDS)
+    let present: Vec<bool> = Vec.with_capacity(ROTOR_TOTAL_SHREDS)
+    for _ in 0..ROTOR_TOTAL_SHREDS {
+        shards.push([])
+        present.push(false)
+    }
+    let unique_present: u64 = 0
+    for i in 0..received.len() {
+        let idx = received[i].shred_idx
+        if idx >= ROTOR_TOTAL_SHREDS || received[i].payload.is_empty() { continue }
+        if !present[idx] {
+            shards[idx] = received[i].payload.clone()
+            present[idx] = true
+            unique_present += 1
+        }
+    }
+    if unique_present < ROTOR_GAMMA { return .None }
+    if !fec_reconstruct_with_cache(cache, ROTOR_GAMMA, ROTOR_PARITY, mut shards, mut present, false) {
+        return .None
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(ROTOR_GAMMA)
+    for i in 0..ROTOR_GAMMA {
+        out.push(shards[i].clone())
+    }
+    .Some(move out)
+}
+
+// ============================================================================
+// 4. Live Shadow-Rotor 32-Slot Telemetry Ring & `/alpenglow` JSON Renderer
+// ============================================================================
+
+/// Live Shadow-Rotor empirical Turbine vs Rotor latency comparison for one verified mainnet slot.
+pub struct RotorSlotSample {
+    slot: u64
+    epoch: u64
+    leader: [u8; 32]
+    turbine_ms: u64
+    rotor_ms: u64
+    rotor_10_drop_ms: u64
+    rotor_20_drop_ms: u64
+    savings_ms: i64
+    unique_relays: u64
+    guaranteed_slots: u64
+    residual_slots: u64
+    matched_rtts: u64
+}
+
+/// Shadow-Rotor evaluator and bounded 32-slot circular telemetry ring owned by `Ledger`.
+pub struct ShadowRotor {
+    epoch: u64
+    validators: Vec<RotorValidator>
+    total_stake: u64
+    fallback_rtt_us: u64
+    samples: Vec<RotorSlotSample>
+    total_evaluated: u64
+}
+
+pub fn ShadowRotor.new() -> ShadowRotor {
+    ShadowRotor {
+        epoch: 0
+        validators: []
+        total_stake: 0
+        fallback_rtt_us: ROTOR_FALLBACK_RTT_US
+        samples: []
+        total_evaluated: 0
+    }
+}
+
+/// Refreshes the Shadow-Rotor active stake table directly from a verified `VotorEpoch`,
+/// preserving canonical `VotorEpoch` validator rank order.
+pub fn ShadowRotor.load_votor_epoch(mut r: ShadowRotor, ep: VotorEpoch) {
+    let vals: Vec<RotorValidator> = Vec.with_capacity(ep.validators.len())
+    for i in 0..ep.validators.len() {
+        vals.push(RotorValidator {
+            node_pubkey: ep.validators[i].node_pubkey
+            stake: ep.validators[i].stake
+            rtt_us: 0
+        })
+    }
+    r.epoch = ep.epoch
+    r.validators = move vals
+    r.total_stake = ep.total_stake
+}
+
+/// Synchronizes live measured validator `rtt_us` from `roster.blood` into the Shadow-Rotor table
+/// and computes the live cluster median RTT as fallback for unpinged validators.
+pub fn ShadowRotor.sync_roster_rtts(mut r: ShadowRotor, roster: Roster) {
+    if r.validators.is_empty() { return }
+    let rtts: Vec<u64> = Vec.with_capacity(roster.nodes.len())
+    for node in roster.nodes {
+        if node.rtt_us > 0 { rtts.push(node.rtt_us) }
+    }
+    if !rtts.is_empty() {
+        rtts.sort_u64()
+        r.fallback_rtt_us = rtts[rtts.len() / 2]
+    }
+    for i in 0..r.validators.len() {
+        if roster.find(r.validators[i].node_pubkey) is .Some(idx) {
+            r.validators[i].rtt_us = roster.nodes[idx].rtt_us
+        }
+    }
+}
+
+priv fn rotor_abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Estimates 1-hop Rotor shred latency (`leader -> relay -> us`) in microseconds from live measured
+/// one-way distances `d_leader_us = rtt(us, leader) / 2` and `d_relay_us = rtt(us, relay) / 2`,
+/// obeying triangle inequality bounds `|d_L - d_r| <= d(L, r) <= d_L + d_r`.
+priv fn rotor_relay_latency_us(is_self_leader: bool, d_leader_us: u64, d_relay_us: u64) -> u64 {
+    if is_self_leader {
+        return d_leader_us + ROTOR_ENCODE_OVERHEAD_US
+    }
+    let hop1_us = std.num.max(rotor_abs_diff(d_leader_us, d_relay_us), (d_leader_us + d_relay_us) / 2)
+    hop1_us + d_relay_us + ROTOR_ENCODE_OVERHEAD_US
+}
+
+/// Evaluates Shadow-Rotor PS-P relay assignment on one verified mainnet slot and appends the
+/// Turbine vs Rotor (0%, 10%, 20% adversarial drop) comparison into the bounded 32-slot ring.
+pub fn ShadowRotor.on_verified_slot(
+    mut r: ShadowRotor,
+    slot: u64,
+    leader: [u8; 32],
+    turbine_ms: u64,
+    leader_rtt_us: u64,
+) -> bool {
+    if r.validators.is_empty() || r.total_stake == 0 || slot == 0 { return false }
+    let .Some(assign) = rotor_select_relays_psp(r.validators, r.total_stake, r.epoch, slot, 0u32) else {
+        return false
+    }
+
+    let eff_leader_rtt = if leader_rtt_us > 0 { leader_rtt_us } else { r.fallback_rtt_us }
+    let d_leader_us = eff_leader_rtt / 2
+
+    let lats: Vec<u64> = Vec.with_capacity(ROTOR_TOTAL_SHREDS)
+    let matched_rtts: u64 = 0
+    for s in 0..ROTOR_TOTAL_SHREDS {
+        let idx = assign.relays[s]
+        let v = r.validators[idx]
+        let r_rtt = if v.rtt_us > 0 {
+            matched_rtts += 1
+            v.rtt_us
+        } else {
+            r.fallback_rtt_us
+        }
+        let d_relay_us = r_rtt / 2
+        let is_leader = v.node_pubkey == leader
+        lats.push(rotor_relay_latency_us(is_leader, d_leader_us, d_relay_us))
+    }
+    lats.sort_u64()
+
+    // 32nd fastest relay out of 64 (0-indexed 31) reconstructs the slice; adversarial drop removes
+    // the fastest 10% (7 relays) or 20% (13 relays).
+    let rotor_ms = (lats[ROTOR_GAMMA - 1] + 500) / 1000
+    let rotor_10_drop_ms = (lats[ROTOR_GAMMA - 1 + ROTOR_DROP_10_COUNT] + 500) / 1000
+    let rotor_20_drop_ms = (lats[ROTOR_GAMMA - 1 + ROTOR_DROP_20_COUNT] + 500) / 1000
+    let savings_ms = turbine_ms.to_i64() - rotor_ms.to_i64()
+
+    if r.samples.len() >= ROTOR_RING_SIZE {
+        let _ = r.samples.try_remove(0)
+    }
+    r.samples.push(RotorSlotSample {
+        slot
+        epoch: r.epoch
+        leader
+        turbine_ms
+        rotor_ms
+        rotor_10_drop_ms
+        rotor_20_drop_ms
+        savings_ms
+        unique_relays: assign.unique_relays
+        guaranteed_slots: assign.guaranteed_slots
+        residual_slots: assign.residual_slots
+        matched_rtts
+    })
+    r.total_evaluated += 1
+    true
+}
+
+/// Computes the exact lower-median of a non-empty `Vec<u64>`, or `0` when empty.
+priv fn rotor_median_u64(mut vals: Vec<u64>) -> u64 {
+    if vals.is_empty() { return 0 }
+    vals.sort_u64()
+    vals[vals.len() / 2]
+}
+
+/// Computes the exact lower-median of a non-empty `Vec<i64>`, or `0` when empty.
+priv fn rotor_median_i64(mut vals: Vec<i64>) -> i64 {
+    if vals.is_empty() { return 0 }
+    let i: u64 = 1
+    while i < vals.len() {
+        let cur = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > cur {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = cur
+        i += 1
+    }
+    vals[vals.len() / 2]
+}
+
+priv fn rotor_push_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0 {
+        out.push_byte('-')
+        if v == std.i64.MIN {
+            out.push_str("9223372036854775808")
+        } else {
+            out.push_u64((-v).to_u64())
+        }
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+/// JSON acknowledgment for `POST /internal/votor-epoch`.
+pub fn render_votor_epoch_ack(ep: VotorEpoch, updates: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"ok\":true")
+    push_number(mut out, "epoch", ep.epoch)
+    push_number(mut out, "blsValidatorsLoaded", ep.validators.len())
+    push_number(mut out, "totalStake", ep.total_stake)
+    push_number(mut out, "subgroupVerified", ep.subgroup_verified)
+    push_number(mut out, "updates", updates)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+/// Renders the `GET /alpenglow` JSON endpoint combining live Votor BLS consensus state and
+/// Shadow-Rotor empirical Turbine vs Rotor latency telemetry:
+/// `{ epoch, blsValidatorsLoaded, totalStake, subgroupVerified, certsVerified, fastFinalized,
+///    slowFinalized, equivocations, rotor: { gamma, totalShreds, medianTurbineMs, medianRotorMs,
+///    medianRotor10DropMs, medianRotor20DropMs, medianSavingsMs, slots[<=32] } }`.
+pub fn render_alpenglow_json(ep: VotorEpoch, tracker: VotorTracker, rotor: ShadowRotor) -> Vec<u8> {
+    let n = rotor.samples.len()
+    let turb_v: Vec<u64> = Vec.with_capacity(n)
+    let rot_v: Vec<u64> = Vec.with_capacity(n)
+    let rot10_v: Vec<u64> = Vec.with_capacity(n)
+    let rot20_v: Vec<u64> = Vec.with_capacity(n)
+    let save_v: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        turb_v.push(rotor.samples[i].turbine_ms)
+        rot_v.push(rotor.samples[i].rotor_ms)
+        rot10_v.push(rotor.samples[i].rotor_10_drop_ms)
+        rot20_v.push(rotor.samples[i].rotor_20_drop_ms)
+        save_v.push(rotor.samples[i].savings_ms)
+    }
+    let med_turb = rotor_median_u64(mut turb_v)
+    let med_rot = rotor_median_u64(mut rot_v)
+    let med_rot10 = rotor_median_u64(mut rot10_v)
+    let med_rot20 = rotor_median_u64(mut rot20_v)
+    let med_save = rotor_median_i64(mut save_v)
+
+    let out = std.bytes.Bytes.with_capacity(512 + n * 220)
+    out.push_str("{\"epoch\":")
+    out.push_u64(ep.epoch)
+    push_number(mut out, "blsValidatorsLoaded", ep.validators.len())
+    push_number(mut out, "totalStake", ep.total_stake)
+    push_number(mut out, "subgroupVerified", ep.subgroup_verified)
+    push_number(mut out, "certsVerified", tracker.certs_accepted)
+    push_number(mut out, "fastFinalized", tracker.fast_finalizations)
+    push_number(mut out, "slowFinalized", tracker.slow_finalizations)
+    push_number(mut out, "equivocations", tracker.equivocation_count)
+    push_name(mut out, "rotor")
+    out.push_str("{\"gamma\":")
+    out.push_u64(ROTOR_GAMMA)
+    push_number(mut out, "totalShreds", ROTOR_TOTAL_SHREDS)
+    push_number(mut out, "medianTurbineMs", med_turb)
+    push_number(mut out, "medianRotorMs", med_rot)
+    push_number(mut out, "medianRotor10DropMs", med_rot10)
+    push_number(mut out, "medianRotor20DropMs", med_rot20)
+    push_name(mut out, "medianSavingsMs")
+    rotor_push_i64(mut out, med_save)
+    push_name(mut out, "slots")
+    out.push_byte('[')
+    // Emit newest-first (up to 32 slots).
+    let idx = n
+    let emitted: u64 = 0
+    while idx > 0 {
+        idx -= 1
+        let s = rotor.samples[idx]
+        if emitted > 0 { out.push_byte(',') }
+        out.push_str("{\"slot\":")
+        out.push_u64(s.slot)
+        push_text(mut out, "leader", base58(s.leader))
+        push_number(mut out, "turbineMs", s.turbine_ms)
+        push_number(mut out, "rotorMs", s.rotor_ms)
+        push_number(mut out, "rotor10DropMs", s.rotor_10_drop_ms)
+        push_number(mut out, "rotor20DropMs", s.rotor_20_drop_ms)
+        push_name(mut out, "savingsMs")
+        rotor_push_i64(mut out, s.savings_ms)
+        push_number(mut out, "uniqueRelays", s.unique_relays)
+        push_number(mut out, "guaranteedSlots", s.guaranteed_slots)
+        push_number(mut out, "residualSlots", s.residual_slots)
+        push_number(mut out, "matchedRtts", s.matched_rtts)
+        out.push_byte('}')
+        emitted += 1
+    }
+    out.push_str("]}}")
+    out.into_vec()
+}

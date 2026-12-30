@@ -80,6 +80,102 @@ struct SimPrepared {
     stale: Vec<Key>
 }
 
+/// Incremental SIMD-0215 `AccountsLtHash` and SIMD-0223 `bank_hash` consensus verification tracker.
+pub struct BankHashTracker {
+    running_lthash: LtHash
+    parent_bank_hash: [u8; 32]
+    last_computed_bank_hash: [u8; 32]
+    last_footer_bank_hash: [u8; 32]
+    last_lthash_checksum: [u8; 32]
+    sig_count: u64
+    verified_slots: u64
+    matched_streak: u64
+    mismatches: u64
+    slot: u64 = 0
+    parent_slot: u64 = 0
+    slot_base_fees: u64 = 0
+    slot_priority_fees: u64 = 0
+    parallel_waves: u64 = 0
+    replay_us: u64 = 0
+    last_match: bool = false
+    anchored: bool = false
+    mode: str = "incremental"
+}
+
+pub fn BankHashTracker.new(initial_lthash: LtHash) -> BankHashTracker {
+    let sum = initial_lthash.checksum()
+    BankHashTracker {
+        running_lthash: LtHash { limbs: initial_lthash.limbs },
+        parent_bank_hash: [0u8; 32],
+        last_computed_bank_hash: [0u8; 32],
+        last_footer_bank_hash: [0u8; 32],
+        last_lthash_checksum: sum,
+        sig_count: 0,
+        verified_slots: 0,
+        matched_streak: 0,
+        mismatches: 0,
+        slot: 0,
+        parent_slot: 0,
+        slot_base_fees: 0,
+        slot_priority_fees: 0,
+        parallel_waves: 0,
+        replay_us: 0,
+        last_match: false,
+        anchored: false,
+        mode: "incremental",
+    }
+}
+
+/// Mixes out an old account's lattice hash from `t.running_lthash`.
+pub fn BankHashTracker.mix_out(mut t: BankHashTracker, old: LtHash) {
+    t.running_lthash.mix_out(old)
+}
+
+/// Mixes in a new account's lattice hash into `t.running_lthash`.
+pub fn BankHashTracker.mix_in(mut t: BankHashTracker, next: LtHash) {
+    t.running_lthash.mix_in(next)
+}
+
+/// Applies `mix_out(old)` and `mix_in(next)` and refreshes `last_lthash_checksum`.
+pub fn BankHashTracker.apply_delta(mut t: BankHashTracker, old: LtHash, next: LtHash) {
+    t.running_lthash.mix_out(old)
+    t.running_lthash.mix_in(next)
+    t.last_lthash_checksum = t.running_lthash.checksum()
+}
+
+/// Computes the SIMD-0223 `bank_hash` for the tracker's current `(parent_bank_hash, sig_count, running_lthash)` and `last_blockhash`.
+pub fn BankHashTracker.compute_bank_hash(t: BankHashTracker, last_blockhash: [u8; 32]) -> [u8; 32] {
+    bank_hash_simd0223(t.parent_bank_hash, t.sig_count, last_blockhash, t.running_lthash)
+}
+
+/// Fee settlement mode used during `Bank.freeze_slot_bank_hash`.
+@derive(Copy, Eq)
+pub enum FeeCollector {
+    /// Do not credit a fee collector account during freeze (e.g. partial shadow replay).
+    None
+    /// SIMD-0096 single leader fee collector (50% base burn, 50% base + 100% priority credit with dust burn).
+    Simd0096 { leader: Key }
+    /// SIMD-0123 revenue split between validator collector and delegator pool (`commission_bps` in `0..=10_000`).
+    Simd0123 { validator: Key, delegator_pool: Key, commission_bps: u16 }
+}
+
+/// Outcome of freezing a slot's `bank_hash` via `Bank.freeze_slot_bank_hash`.
+@derive(Eq, Show)
+pub struct SlotFreezeResult {
+    slot: u64
+    parent_slot: u64
+    parent_bank_hash: [u8; 32]
+    computed_bank_hash: [u8; 32]
+    footer_bank_hash: [u8; 32]
+    lthash_checksum: [u8; 32]
+    sig_count: u64
+    fee_burned: u64
+    fee_credited: u64
+    fee_burned_dust: u64
+    footer_present: bool
+    matched: bool
+}
+
 /// The accounts, and the block that is being run.
 pub struct Bank {
     store: Store
@@ -100,6 +196,8 @@ pub struct Bank {
     spent: u64
     /// Active reversible mid-slot speculative overlay, if any.
     spec: Option<SpecSlot> = .None
+    /// Incremental SIMD-0215 `AccountsLtHash` + SIMD-0223 `bank_hash` consensus state tracker.
+    tracker: BankHashTracker
 }
 
 /// So much time a block has, unless told otherwise: a slot is about 218 ms.
@@ -122,10 +220,29 @@ priv enum AltCheck {
 }
 
 pub fn Bank.new(move store: Store, move watched: Vec<Key>) -> Bank {
+    let initial_lt = LtHash { limbs: store.lthash.limbs }
     Bank {
         store: move store, watched: move watched, logging: false, log_most: LOG_MOST, nonce: durable(SYSTEM),
         generous: true, patience: PATIENCE, sim_patience: SIM_PATIENCE, spent: 0,
+        tracker: BankHashTracker.new(initial_lt),
     }
+}
+
+/// Synchronizes `b.tracker.running_lthash` and `b.tracker.last_lthash_checksum` from `b.store.lthash`.
+pub fn Bank.sync_tracker_lthash(mut b: Bank) {
+    b.tracker.running_lthash = LtHash { limbs: b.store.lthash.limbs }
+    b.tracker.last_lthash_checksum = b.store.lthash.checksum()
+}
+
+/// Anchors `b` to a known parent slot's `(parent_bank_hash, base_lthash)` snapshot for live incremental verification.
+pub fn Bank.anchor_bank_hash(mut b: Bank, parent_slot: u64, parent_bank_hash: [u8; 32], base_lthash: LtHash) {
+    b.store.set_lthash_anchor(base_lthash)
+    b.tracker.running_lthash = LtHash { limbs: base_lthash.limbs }
+    b.tracker.last_lthash_checksum = base_lthash.checksum()
+    b.tracker.parent_bank_hash = parent_bank_hash
+    b.tracker.parent_slot = parent_slot
+    b.tracker.slot = parent_slot
+    b.tracker.anchored = true
 }
 
 /// Applies runtime execution patience budgets and store capacity limits from `scale`.
@@ -142,7 +259,7 @@ priv fn Bank.write_sysvar(mut b: Bank, key: Key, move data: Vec<u8>) {
         b.store.put(key, Account { owner: SYSVAR, lamports: 1, data: data.clone(), executable: false })
         b.store.pin(key)
     } else {
-        b.store.kept[place].account.data = data.clone()
+        b.store.set_account_data(place, data.clone())
     }
     let found = for i in 0..b.store.sysvars.len() {
         if b.store.sysvars[i].0 == key {
@@ -153,35 +270,108 @@ priv fn Bank.write_sysvar(mut b: Bank, key: Key, move data: Vec<u8>) {
         false
     }
     if !found { b.store.sysvars.push((key, move data)) }
+    b.sync_tracker_lthash()
 }
 
-/// Prepends `(parent_slot, hash)` to rolling `SysvarSlotHashes` (`u64 len` + up to 512 descending `(u64 slot, [u8; 32] hash)` entries).
-priv fn Bank.roll_slot_hashes(mut b: Bank, parent_slot: u64, hash: Key) {
-    let old_entries: Vec<(u64, Key)> = []
-    if b.store.sysvar(SLOT_HASHES) is .Some(raw) {
-        if raw.len() >= 8 {
-            let count = less(std.bytes.load_u64_le(raw, 0), (raw.len() - 8) / 40)
-            for i in 0..count {
-                let at = 8 + i * 40
-                old_entries.push((std.bytes.load_u64_le(raw, at), key_at(raw, at + 8)))
+/// Checked `SysvarSlotHashes` roll enforcing `parent_bank_hash != 0`, `parent_bank_hash != parent_poh_hash`,
+/// and monotonic parent slot progression via `slot_hashes_roll_parent_bank_hash`.
+priv fn Bank.roll_slot_hashes_checked(mut b: Bank, parent_slot: u64, parent_bank_hash: Key, parent_poh_hash: Key) -> Result<(), SlotHashesErr> {
+    let existing: [u8] = b.store.sysvar(SLOT_HASHES) ?? b""
+    let next = slot_hashes_roll_parent_bank_hash(existing, parent_slot, parent_bank_hash, parent_poh_hash)?
+    b.write_sysvar(SLOT_HASHES, move next)
+    .Ok(())
+}
+
+/// Prepends `(parent_slot, parent_bank_hash)` to rolling `SysvarSlotHashes` (`u64 len` + up to 512 descending entries).
+/// Uses checked `slot_hashes_roll_parent_bank_hash` whenever an active non-zero `parent_bank_hash` is tracked,
+/// and preserves legacy fixture compatibility via `slot_hashes_add` when unanchored (`parent_bank_hash == 0`).
+priv fn Bank.roll_slot_hashes(mut b: Bank, parent_slot: u64, poh_hash: Key) {
+    let existing: [u8] = b.store.sysvar(SLOT_HASHES) ?? b""
+    let zero: [u8; 32] = [0u8; 32]
+    if !std.bytes.eq(b.tracker.parent_bank_hash, zero) {
+        let pbh = Key { bytes: b.tracker.parent_bank_hash }
+        if pbh != poh_hash {
+            if slot_hashes_roll_parent_bank_hash(existing, parent_slot, pbh, poh_hash) is .Ok(next) {
+                b.write_sysvar(SLOT_HASHES, move next)
             }
+            return
         }
     }
-    if old_entries.len() > 0 && parent_slot < old_entries[0].0 { return }
-    let next: Vec<(u64, Key)> = Vec.with_capacity(less(old_entries.len() + 1, SLOT_HASHES_MAX))
-    next.push((parent_slot, hash))
-    let start: u64 = if old_entries.len() > 0 && old_entries[0].0 == parent_slot { 1 } else { 0 }
-    for i in start..old_entries.len() {
-        if next.len() >= SLOT_HASHES_MAX { break }
-        next.push(old_entries[i])
+    let count = slot_hashes_len(existing)
+    if count > 0 && parent_slot < std.bytes.load_u64_le(existing, 8) { return }
+    let next = slot_hashes_add(existing, parent_slot, poh_hash)
+    b.write_sysvar(SLOT_HASHES, move next)
+}
+
+/// Updates the 131,097-byte `SysvarSlotHistory` `bv::BitVec` account in `b.store` via `slot_history_update_from_parent`
+/// when present in `Store`, incrementally maintaining `b.store.lthash` and `b.tracker.running_lthash`.
+pub fn Bank.update_slot_history(mut b: Bank, parent_slot: u64, slot: u64) -> bool {
+    let place = b.store.place(SLOT_HISTORY)
+    if place == NO_PLACE { return false }
+    let old_h = if b.store.track_lthash { account_lthash(SLOT_HISTORY, b.store.kept[place].account) } else { LtHash.identity() }
+    let data = std.mem.take(mut b.store.kept[place].account.data)
+    let ok = if slot == 0 && slot_history_next_slot(data) == .Some(0) {
+        slot_history_add(mut data, 0)
+    } else {
+        slot_history_update_from_parent(mut data, parent_slot, slot)
     }
-    let out = Vec.with_capacity_u8(8 + next.len() * 40)
-    out.push_u64_le(next.len())
-    for one in next {
-        out.push_u64_le(one.0)
-        out.push_bytes(one.1.bytes)
+    b.store.kept[place].account.data = move data
+    if ok {
+        b.store.kept[place].changed = slot
+        b.store.kept[place].stale = false
+        b.store.kept[place].guessed = false
+        if b.store.track_lthash {
+            let new_h = account_lthash(SLOT_HISTORY, b.store.kept[place].account)
+            b.store.mix_lthash_delta(old_h, new_h)
+        }
+        b.sync_tracker_lthash()
     }
-    b.write_sysvar(SLOT_HASHES, move out)
+    ok
+}
+
+/// Updates `SysvarClock` under Alpenglow SIMD-0326 timestamp clamping and dynamic `SysvarEpochSchedule`.
+priv fn Bank.update_clock_simd0326(mut b: Bank, slot: u64, proposed_ts: i64, slot_delta_secs: i64) {
+    let schedule = b.store.epoch_schedule()
+    let next = match b.store.clock_sysvar() {
+        .Some(parent) => if parent.unix_timestamp != 0 || parent.slot != 0 {
+            derive_clock_simd0326(parent, slot, proposed_ts, slot_delta_secs, schedule)
+        } else {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            let epoch_start = if parent.epoch_start_timestamp != 0 { parent.epoch_start_timestamp } else { proposed_ts }
+            ClockSysvar { slot, epoch_start_timestamp: epoch_start, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+        .None => {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            ClockSysvar { slot, epoch_start_timestamp: proposed_ts, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+    }
+    b.store.set_sysvar(CLOCK, encode_clock(next))
+    b.sync_tracker_lthash()
+}
+
+/// Updates `SysvarClock` directly from Alpenglow nanosecond footer timestamps via `derive_clock_from_footer_ns`.
+priv fn Bank.update_clock_from_footer_ns(mut b: Bank, slot: u64, parent_time_ns: u64, proposed_time_ns: u64, ns_per_slot: u64) {
+    let schedule = b.store.epoch_schedule()
+    let proposed_ts = (proposed_time_ns / 1_000_000_000).to_i64()
+    let next = match b.store.clock_sysvar() {
+        .Some(parent) => if (parent.unix_timestamp != 0 || parent.slot != 0) && parent_time_ns > 0 {
+            derive_clock_from_footer_ns(parent, parent_time_ns, proposed_time_ns, slot, ns_per_slot, schedule)
+        } else {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            let epoch_start = if parent.epoch_start_timestamp != 0 { parent.epoch_start_timestamp } else { proposed_ts }
+            ClockSysvar { slot, epoch_start_timestamp: epoch_start, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+        .None => {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            ClockSysvar { slot, epoch_start_timestamp: proposed_ts, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+    }
+    b.store.set_sysvar(CLOCK, encode_clock(next))
+    b.sync_tracker_lthash()
 }
 
 /// Prepends `(hash, SIGNATURE_FEE)` to rolling `SysvarRecentBlockhashes` (`u64 len` + up to 150 `([u8; 32] hash, u64 fee)` entries).
@@ -215,12 +405,7 @@ priv fn Bank.roll_recent_blockhashes(mut b: Bank, hash: Key) {
 /// Returns whether `target_slot` is currently present in `SysvarSlotHashes` (the 512-slot ALT deactivation cooldown window).
 pub fn Bank.slot_hashes_contains(b: Bank, target_slot: u64) -> bool {
     let .Some(raw) = b.store.sysvar(SLOT_HASHES) else { return false }
-    if raw.len() < 8 { return false }
-    let count = less(std.bytes.load_u64_le(raw, 0), (raw.len() - 8) / 40)
-    for i in 0..count {
-        if std.bytes.load_u64_le(raw, 8 + i * 40) == target_slot { return true }
-    }
-    false
+    slot_hashes_contains_slot(raw, target_slot)
 }
 
 /// Validates an Address Lookup Table account's owner, header, `deactivation_slot` cooldown, and `last_extended_slot` visibility.
@@ -255,27 +440,296 @@ priv fn Bank.check_alt_table(b: Bank, table: view Account) -> AltCheck {
 }
 
 /// Goes on to another block. `hash` is the hash of the block before it: from that nonce accounts get their new value.
+/// Updates `SysvarClock` (Alpenglow SIMD-0326 + `SysvarEpochSchedule`), `SysvarSlotHashes` (using active
+/// `parent_bank_hash` when tracked, or `hash` fallback for legacy unanchored fixtures), `SysvarRecentBlockhashes`,
+/// and `SysvarSlotHistory` (when present in `Store`).
 pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
     let prev_slot = b.store.slot
     b.nonce = durable(hash)
     if slot != prev_slot { b.spent = 0 }
     b.store.slot = slot
     b.store.sweep()
-    let data: Vec<u8> = Vec.with_capacity_u8(40)
-    let start = time
-    if b.store.sysvar(CLOCK) is .Some(was) { if was.len() >= 16 { start = std.bytes.load_u64_le(was, 8) } }
-    let epoch = slot / 432_000
-    data.push_u64_le(slot)
-    data.push_u64_le(start)
-    data.push_u64_le(epoch)
-    data.push_u64_le(epoch + 1)
-    data.push_u64_le(time)
-    b.store.set_sysvar(CLOCK, data)
+    let delta_slots = if slot > prev_slot { slot - prev_slot } else { 1u64 }
+    b.update_clock_simd0326(slot, time.to_i64(), delta_slots.to_i64())
     if slot != prev_slot {
         let parent_slot = if prev_slot > 0 && prev_slot < slot { prev_slot } else if slot > 0 { slot - 1 } else { 0u64 }
+        b.tracker.slot = slot
+        b.tracker.parent_slot = parent_slot
+        b.tracker.sig_count = 0
+        b.tracker.slot_base_fees = 0
+        b.tracker.slot_priority_fees = 0
         b.roll_slot_hashes(parent_slot, hash)
         b.roll_recent_blockhashes(hash)
+        let _ = b.update_slot_history(parent_slot, slot)
+        b.sync_tracker_lthash()
     }
+}
+
+/// Advances the bank into `slot` using nanosecond block timestamps (`parent_time_ns`, `proposed_time_ns`),
+/// Alpenglow SIMD-0326 clamping (`DEFAULT_NS_PER_SLOT`), `SysvarSlotHistory`, and active `parent_bank_hash` rolling.
+pub fn Bank.enter_block_slot(
+    mut b: Bank,
+    slot: u64,
+    parent_slot: u64,
+    parent_time_ns: u64,
+    proposed_time_ns: u64,
+    parent_poh_hash: Key,
+) {
+    let prev_slot = b.store.slot
+    b.nonce = durable(parent_poh_hash)
+    if slot != prev_slot { b.spent = 0 }
+    b.store.slot = slot
+    b.store.sweep()
+    b.update_clock_from_footer_ns(slot, parent_time_ns, proposed_time_ns, DEFAULT_NS_PER_SLOT)
+    if slot != prev_slot {
+        b.tracker.slot = slot
+        b.tracker.parent_slot = parent_slot
+        b.tracker.sig_count = 0
+        b.tracker.slot_base_fees = 0
+        b.tracker.slot_priority_fees = 0
+        b.roll_slot_hashes(parent_slot, parent_poh_hash)
+        b.roll_recent_blockhashes(parent_poh_hash)
+        let _ = b.update_slot_history(parent_slot, slot)
+        b.sync_tracker_lthash()
+    }
+}
+
+/// Strict mainnet consensus slot transition enforcing `slot_hashes_roll_parent_bank_hash` (rejecting zero or
+/// PoH-blockhash bank hashes), Alpenglow SIMD-0326 nanosecond footer clock clamping, dynamic `SysvarEpochSchedule`,
+/// and 131,097-byte `SysvarSlotHistory` bitvector update.
+pub fn Bank.enter_consensus(
+    mut b: Bank,
+    slot: u64,
+    parent_slot: u64,
+    parent_bank_hash: [u8; 32],
+    parent_poh_hash: Key,
+    parent_time_ns: u64,
+    proposed_time_ns: u64,
+    ns_per_slot: u64,
+) -> Result<(), SlotHashesErr> {
+    let pbh = Key { bytes: parent_bank_hash }
+    // Validate SlotHashes roll up-front before mutating Bank/Store state.
+    let existing_sh: [u8] = b.store.sysvar(SLOT_HASHES) ?? b""
+    let next_sh = slot_hashes_roll_parent_bank_hash(existing_sh, parent_slot, pbh, parent_poh_hash)?
+
+    b.nonce = durable(parent_poh_hash)
+    b.spent = 0
+    b.store.slot = slot
+    b.store.sweep()
+
+    b.tracker.parent_bank_hash = parent_bank_hash
+    b.tracker.slot = slot
+    b.tracker.parent_slot = parent_slot
+    b.tracker.sig_count = 0
+    b.tracker.slot_base_fees = 0
+    b.tracker.slot_priority_fees = 0
+    b.tracker.anchored = true
+
+    b.update_clock_from_footer_ns(slot, parent_time_ns, proposed_time_ns, ns_per_slot)
+    b.write_sysvar(SLOT_HASHES, move next_sh)
+    b.roll_recent_blockhashes(parent_poh_hash)
+    let _ = b.update_slot_history(parent_slot, slot)
+    b.sync_tracker_lthash()
+    .Ok(())
+}
+
+/// Strict mainnet consensus slot transition with second-resolution Alpenglow SIMD-0326 clock clamping.
+pub fn Bank.enter_with_bank_hash(
+    mut b: Bank,
+    slot: u64,
+    parent_slot: u64,
+    time: u64,
+    parent_poh_hash: Key,
+    parent_bank_hash: [u8; 32],
+    slot_delta_secs: i64,
+) -> Result<(), SlotHashesErr> {
+    let pbh = Key { bytes: parent_bank_hash }
+    let existing_sh: [u8] = b.store.sysvar(SLOT_HASHES) ?? b""
+    let next_sh = slot_hashes_roll_parent_bank_hash(existing_sh, parent_slot, pbh, parent_poh_hash)?
+
+    b.nonce = durable(parent_poh_hash)
+    b.spent = 0
+    b.store.slot = slot
+    b.store.sweep()
+
+    b.tracker.parent_bank_hash = parent_bank_hash
+    b.tracker.slot = slot
+    b.tracker.parent_slot = parent_slot
+    b.tracker.sig_count = 0
+    b.tracker.slot_base_fees = 0
+    b.tracker.slot_priority_fees = 0
+    b.tracker.anchored = true
+
+    b.update_clock_simd0326(slot, time.to_i64(), slot_delta_secs)
+    b.write_sysvar(SLOT_HASHES, move next_sh)
+    b.roll_recent_blockhashes(parent_poh_hash)
+    let _ = b.update_slot_history(parent_slot, slot)
+    b.sync_tracker_lthash()
+    .Ok(())
+}
+
+priv fn Bank.credit_fee_account(mut b: Bank, key: Key, new_lamports: u64) {
+    let place = b.store.place(key)
+    if place != NO_PLACE {
+        let existing: view Account = b.store.kept[place].account
+        let updated = Account {
+            owner: existing.owner,
+            lamports: new_lamports,
+            data: existing.data.clone(),
+            executable: existing.executable,
+        }
+        b.store.put_at(key, move updated, b.store.slot)
+    } else {
+        b.store.put_at(
+            key,
+            Account { owner: SYSTEM, lamports: new_lamports, data: [], executable: false },
+            b.store.slot,
+        )
+    }
+}
+
+/// Freezes the current slot:
+///   1. Ensures `SysvarSlotHistory` includes `b.store.slot` if present in `Store`.
+///   2. Settles accumulated slot `(base_fee, priority_fee)` under SIMD-0096 or SIMD-0123 rules
+///      (enforcing the exact 0-lamport dust-account burn boundary against `Store.rent_sysvar().minimum_balance(0)`).
+///   3. Finalizes SIMD-0223 `bank_hash = bank_hash_simd0223(parent_bank_hash, sig_count, last_blockhash, running_lthash)`.
+///   4. Compares against optional `BlockFooterV1.bank_hash`, updating `verified_slots`, `matched_streak`, `mismatches`,
+///      and advancing `parent_bank_hash` for the next slot.
+pub fn Bank.freeze_slot_bank_hash(
+    mut b: Bank,
+    last_blockhash: Key,
+    collector: FeeCollector,
+    footer_bank_hash: Option<[u8; 32]>,
+) -> SlotFreezeResult {
+    let slot = b.store.slot
+    let parent_slot = b.tracker.parent_slot
+    let sh_place = b.store.place(SLOT_HISTORY)
+    if sh_place != NO_PLACE {
+        if slot_history_next_slot(b.store.kept[sh_place].account.data) is .Some(ns) {
+            if ns <= slot {
+                let p_slot = if parent_slot < slot { parent_slot } else if slot > 0 { slot - 1 } else { 0u64 }
+                let _ = b.update_slot_history(p_slot, slot)
+            }
+        }
+    }
+
+    let rent = b.store.rent_sysvar()
+    let base_fees = b.tracker.slot_base_fees
+    let priority_fees = b.tracker.slot_priority_fees
+    let fee_burned: u64 = 0
+    let fee_credited: u64 = 0
+    let fee_burned_dust: u64 = 0
+
+    match collector {
+        .None => {
+            fee_burned = base_fees / 2
+        },
+        .Simd0096 { leader } => {
+            let cur_lamports = b.store.balance(leader)
+            let res = settle_slot_fees_simd0096(base_fees, priority_fees, cur_lamports, rent)
+            fee_burned = res.total_burned
+            fee_credited = res.credited
+            fee_burned_dust = res.burned_dust
+            if res.collector_modified {
+                b.credit_fee_account(leader, res.new_collector_lamports)
+            }
+        },
+        .Simd0123 { validator, delegator_pool, commission_bps } => {
+            if validator == delegator_pool {
+                let cur_lamports = b.store.balance(validator)
+                let res = settle_slot_fees_simd0096(base_fees, priority_fees, cur_lamports, rent)
+                fee_burned = res.total_burned
+                fee_credited = res.credited
+                fee_burned_dust = res.burned_dust
+                if res.collector_modified {
+                    b.credit_fee_account(validator, res.new_collector_lamports)
+                }
+            } else {
+                let val_lamports = b.store.balance(validator)
+                let del_lamports = b.store.balance(delegator_pool)
+                let min0 = rent.minimum_balance(0)
+                let res = settle_fees_simd0123(base_fees, priority_fees, commission_bps, val_lamports, del_lamports, min0)
+                fee_burned = res.total_burned
+                fee_credited = res.validator_credited.saturating_add(res.delegator_credited)
+                fee_burned_dust = res.burned_dust
+                if res.validator_modified {
+                    b.credit_fee_account(validator, res.new_validator_lamports)
+                }
+                if res.delegator_modified {
+                    b.credit_fee_account(delegator_pool, res.new_delegator_lamports)
+                }
+            }
+        },
+    }
+
+    b.tracker.slot_base_fees = 0
+    b.tracker.slot_priority_fees = 0
+    b.sync_tracker_lthash()
+    let parent_bh = b.tracker.parent_bank_hash
+    let sig_count = b.tracker.sig_count
+    let checksum = b.tracker.last_lthash_checksum
+    let computed = bank_hash_simd0223(parent_bh, sig_count, last_blockhash.bytes, b.tracker.running_lthash)
+
+    b.tracker.slot = slot
+    b.tracker.last_computed_bank_hash = computed
+    b.tracker.parent_bank_hash = computed
+    b.tracker.anchored = true
+
+    let zero: [u8; 32] = [0u8; 32]
+    let footer_present = false
+    let footer_bytes: [u8; 32] = zero
+    let matched = false
+    if footer_bank_hash is .Some(fbh) && !std.bytes.eq(fbh, zero) {
+        footer_present = true
+        footer_bytes = fbh
+        b.tracker.last_footer_bank_hash = fbh
+        b.tracker.verified_slots += 1
+        matched = std.bytes.eq(computed, fbh)
+        b.tracker.last_match = matched
+        if matched {
+            b.tracker.matched_streak += 1
+        } else {
+            b.tracker.matched_streak = 0
+            b.tracker.mismatches += 1
+        }
+    } else {
+        b.tracker.last_footer_bank_hash = zero
+        b.tracker.last_match = false
+    }
+
+    SlotFreezeResult {
+        slot,
+        parent_slot,
+        parent_bank_hash: parent_bh,
+        computed_bank_hash: computed,
+        footer_bank_hash: footer_bytes,
+        lthash_checksum: checksum,
+        sig_count,
+        fee_burned,
+        fee_credited,
+        fee_burned_dust,
+        footer_present,
+        matched,
+    }
+}
+
+/// Verifies an externally supplied `BlockFooterV1.bank_hash` against `b.tracker.last_computed_bank_hash`,
+/// updating `verified_slots`, `matched_streak`, `mismatches`, and `last_match`.
+pub fn Bank.verify_footer_bank_hash(mut b: Bank, footer_bank_hash: [u8; 32]) -> bool {
+    let zero: [u8; 32] = [0u8; 32]
+    if std.bytes.eq(footer_bank_hash, zero) { return false }
+    b.tracker.last_footer_bank_hash = footer_bank_hash
+    b.tracker.verified_slots += 1
+    let matched = !std.bytes.eq(b.tracker.last_computed_bank_hash, zero)
+        && std.bytes.eq(b.tracker.last_computed_bank_hash, footer_bank_hash)
+    b.tracker.last_match = matched
+    if matched {
+        b.tracker.matched_streak += 1
+    } else {
+        b.tracker.matched_streak = 0
+        b.tracker.mismatches += 1
+    }
+    matched
 }
 
 /// An outcome without a run.
@@ -628,6 +1082,8 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
     let was_weight = b.store.weight
     let was_margin = b.store.margin
     let was_heavy = b.store.heavy
+    let was_track_lthash = b.store.track_lthash
+    let was_lthash = LtHash { limbs: b.store.lthash.limbs }
     let was_clock: Option<Vec<u8>> = match b.store.sysvar(CLOCK) {
         .Some(data) => .Some(data.to_vec()),
         .None => .None,
@@ -637,6 +1093,7 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
     b.logging = true
     b.patience = b.sim_patience
     b.spent = 0
+    b.store.track_lthash = false
     if b.store.full <= std.u64.MAX - 1024 && b.store.margin <= std.u64.MAX - b.store.full - 1024 {
         b.store.margin += 1024
     }
@@ -718,6 +1175,8 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
     b.store.margin = was_margin
     b.store.heavy = was_heavy
     if was_clock is .Some(clock_bytes) { b.store.set_sysvar(CLOCK, clock_bytes) }
+    b.store.lthash = LtHash { limbs: was_lthash.limbs }
+    b.store.track_lthash = was_track_lthash
     b.generous = was_generous
     b.logging = was_logging
     b.spent = was_spent
@@ -742,13 +1201,28 @@ priv fn Bank.run_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
     o
 }
 
+/// Splits a transaction's signature count and fees into `(tx_sigs, base_fee, priority_fee)`.
+pub fn tx_fee_parts(t: Transaction, raw: [u8], terms: Terms) -> (u64, u64, u64) {
+    let tx_sigs = t.signers
+    let fee_sigs = t.signers
+    for order in t.orders {
+        let program = t.keys[order.program]
+        if order.length > 0 && (program == ED25519 || program == SECP256K1 || program == SECP256R1) {
+            fee_sigs += raw[order.data].to_u64()
+        }
+    }
+    let base_fee = fee_sigs.saturating_mul(SIGNATURE_FEE)
+    (tx_sigs, base_fee, terms.tip)
+}
+
 priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [Key], readable: [Key], start: u64) -> Outcome {
     t.lend(writable, readable)
     if t.check(raw) is .Some(refusal) { return unrun(refusal, false) }
     t.demote()
     let terms = match t.settle_terms(raw) { .Ok(terms) => terms, .Err(refusal) => { return unrun(refusal, false) } }
     if verify_transaction_precompiles(t, raw) is .Some(refusal) { return unrun(refusal, false) }
-    let fee = t.fee(raw, terms)
+    let (tx_sigs, base_fee, priority_fee) = tx_fee_parts(t, raw, terms)
+    let fee = if priority_fee > std.u64.MAX - base_fee { std.u64.MAX } else { base_fee + priority_fee }
     let g = Guesses { rich: false, looked: false, purses: [], units: terms.units, sums: [], prices: if b.generous { b.store.named_prices(t, raw) } else { [] } }
     let tries: u64 = 0
     while true {
@@ -789,6 +1263,10 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         let guessed = g.purses.len() > 0 || g.sums.len() > 0 || g.prices.len() > 0 || g.units != terms.units
         let doubt = if done { guessed } else { r.doubt }
         r.settle(mut b.store, true, doubt)
+        b.tracker.sig_count += tx_sigs
+        b.tracker.slot_base_fees = b.tracker.slot_base_fees.saturating_add(base_fee)
+        b.tracker.slot_priority_fees = b.tracker.slot_priority_fees.saturating_add(priority_fee)
+        b.sync_tracker_lthash()
         return Outcome {
             refusal, units, events: if done { move r.events } else { [] }, holdings: move holdings,
             doubt, origin, log: move r.log,
@@ -1018,7 +1496,7 @@ fn Run.restore(mut r: Run, mut store: Store) {
 }
 
 /// Invalidates any cached SBF program whose account or `ProgramData` home is `key`.
-priv fn invalidate_loaded_code(mut store: Store, key: Key) {
+fn invalidate_loaded_code(mut store: Store, key: Key) {
     let place = store.place(key)
     if place != NO_PLACE {
         if store.kept[place].code is .Ready { at } { store.spare.push(at) }
@@ -1057,6 +1535,13 @@ priv fn Run.commit_sim(
         }
         let code_changed = held.version > 0 && (held.owner.loads() || held.was_owner.loads())
         if held.place != NO_PLACE {
+            if store.track_lthash {
+                let original = match held.was {
+                    .Some(w) => w.clone(),
+                    .None => held.data.clone(),
+                }
+                store.kept[held.place].account.data = move original
+            }
             if held.lamports == 0 {
                 store.put_empty_at(held.key, store.slot)
             } else {
@@ -1086,6 +1571,29 @@ priv fn Run.settle(mut r: Run, mut store: Store, keep: bool, doubt: bool) {
         if held.key == INSTRUCTIONS { continue }
         let code_changed = keep && held.writable && held.version > 0 && (held.owner.loads() || held.was_owner.loads())
         if held.place != NO_PLACE {
+            if keep && held.writable && store.track_lthash {
+                let old_owner = store.kept[held.place].account.owner
+                let old_lamports = store.kept[held.place].account.lamports
+                let old_exec = store.kept[held.place].account.executable
+                let data_changed = held.was is .Some
+                let state_changed = old_owner != held.owner || old_lamports != held.lamports || old_exec != held.executable || data_changed
+                if state_changed {
+                    let old_h = if old_lamports == 0 {
+                        LtHash.identity()
+                    } else {
+                        match held.was {
+                            .Some(w) => LtHash.hash_account(held.key, old_owner, old_lamports, old_exec, w),
+                            .None => LtHash.hash_account(held.key, old_owner, old_lamports, old_exec, held.data),
+                        }
+                    }
+                    let new_h = if held.lamports == 0 {
+                        LtHash.identity()
+                    } else {
+                        LtHash.hash_account(held.key, held.owner, held.lamports, held.executable, held.data)
+                    }
+                    store.mix_lthash_delta(old_h, new_h)
+                }
+            }
             // Its data was taken out, and counted when it came in.
             store.weigh(if keep { held.was_length } else { 0 }, if keep { held.data.len() } else { 0 })
             let bloated = keep && held.data.len() > held.was_length && store.stuffed()
@@ -1259,6 +1767,8 @@ pub struct SpecSlot {
     saved_nonce: Key
     saved_spent: u64
     saved_clock: Option<Vec<u8>>
+    saved_lthash: LtHash
+    saved_track_lthash: bool
 }
 
 /// Decodes a raw `BTAP` wire frame (`magic[4] | frame_len[4] | type[1] | payload[...]`) for early types
@@ -1578,16 +2088,25 @@ priv fn spec_is_vote_only(t: Transaction) -> bool {
 }
 
 priv fn spec_set_clock(mut store: Store, slot: u64, time: u64) {
-    let data: Vec<u8> = Vec.with_capacity_u8(40)
-    let start = time
-    if store.sysvar(CLOCK) is .Some(was) { if was.len() >= 16 { start = std.bytes.load_u64_le(was, 8) } }
-    let epoch = slot / 432_000
-    data.push_u64_le(slot)
-    data.push_u64_le(start)
-    data.push_u64_le(epoch)
-    data.push_u64_le(epoch + 1)
-    data.push_u64_le(time)
-    store.set_sysvar(CLOCK, data)
+    let schedule = store.epoch_schedule()
+    let proposed_ts = time.to_i64()
+    let next = match store.clock_sysvar() {
+        .Some(parent) => if parent.unix_timestamp != 0 || parent.slot != 0 {
+            let delta = if slot > parent.slot { (slot - parent.slot).to_i64() } else { 1i64 }
+            derive_clock_simd0326(parent, slot, proposed_ts, delta, schedule)
+        } else {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            let epoch_start = if parent.epoch_start_timestamp != 0 { parent.epoch_start_timestamp } else { proposed_ts }
+            ClockSysvar { slot, epoch_start_timestamp: epoch_start, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+        .None => {
+            let epoch = schedule.get_epoch(slot)
+            let lse = schedule.get_leader_schedule_epoch(slot)
+            ClockSysvar { slot, epoch_start_timestamp: proposed_ts, epoch, leader_schedule_epoch: lse, unix_timestamp: proposed_ts }
+        },
+    }
+    store.set_sysvar(CLOCK, encode_clock(next))
 }
 
 /// Whether `b` currently holds an active reversible speculative overlay.
@@ -1616,6 +2135,8 @@ pub fn Bank.spec_begin(mut b: Bank, slot: u64, parent: u64, time: u64, parent_ha
     let saved_heavy = b.store.heavy
     let saved_nonce = b.nonce
     let saved_spent = b.spent
+    let saved_lthash = LtHash { limbs: b.store.lthash.limbs }
+    let saved_track_lthash = b.store.track_lthash
     let saved_clock: Option<Vec<u8>> = match b.store.sysvar(CLOCK) {
         .Some(data) => .Some(data.to_vec()),
         .None => .None,
@@ -1628,6 +2149,7 @@ pub fn Bank.spec_begin(mut b: Bank, slot: u64, parent: u64, time: u64, parent_ha
     if b.store.heavy <= std.u64.MAX / 2 - extra_heavy {
         b.store.heavy += extra_heavy
     }
+    b.store.track_lthash = false
     b.store.slot = slot
     b.nonce = durable(parent_hash)
     b.spent = 0
@@ -1653,6 +2175,8 @@ pub fn Bank.spec_begin(mut b: Bank, slot: u64, parent: u64, time: u64, parent_ha
         saved_nonce,
         saved_spent,
         saved_clock: move saved_clock,
+        saved_lthash,
+        saved_track_lthash,
     })
     prior_rb
 }
@@ -1673,6 +2197,8 @@ pub fn Bank.spec_rollback(mut b: Bank, reason: u8) -> Option<Vec<u8>> {
     b.nonce = spec.saved_nonce
     b.spent = spec.saved_spent
     if spec.saved_clock is .Some(clock_bytes) { b.store.set_sysvar(CLOCK, clock_bytes) }
+    b.store.lthash = LtHash { limbs: spec.saved_lthash.limbs }
+    b.store.track_lthash = spec.saved_track_lthash
     .Some(encode_bspec_v1(BspecFrame {
         kind: BSPEC_KIND_ROLLBACK,
         slot,

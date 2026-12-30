@@ -1,0 +1,764 @@
+/// Deterministic Parallel Sealevel Conflict-DAG Scheduler and Wave Executor.
+///
+/// Groups non-conflicting Solana transactions into maximal conflict-free parallel execution waves
+/// while preserving exact sequential ordering for every Write-After-Write (WAW), Read-After-Write (RAW),
+/// and Write-After-Read (WAR) dependency on any shared account key (including resolved Address Lookup
+/// Table keys, ALT table accounts themselves, and upgradeable `ProgramData` home accounts).
+///
+/// Each wave executes across isolated worker partitions (either deterministically inline or in parallel
+/// OS threads via `std.sys.Thread`), computing exact per-partition account write deltas and commutative
+/// SIMD-0215 `AccountsLtHash` deltas (`delta = sum(H(new) - H(old))`). Wave commits apply writes in exact
+/// entry order and fold `LtHash` deltas commutatively, guaranteeing 100% bit-for-bit identical post-state,
+/// `AccountsLtHash`, and SIMD-0223 `bank_hash` versus sequential execution.
+namespace svm
+
+/// Account read/write lock sets extracted for one transaction in a block.
+pub struct TxLocks {
+    tx_index: u64
+    writes: Vec<Key>
+    reads: Vec<Key>
+    /// True when the transaction references an Address Lookup Table absent from `Store` (or out-of-range
+    /// index), requiring a wave serialization barrier so earlier ALT extensions land before resolution.
+    unresolved_alt: bool
+}
+
+/// One conflict-free parallel execution wave containing transaction indices in ascending entry order.
+pub struct SealevelWave {
+    wave_index: u64
+    tx_indices: Vec<u64>
+}
+
+/// Layered conflict-DAG schedule produced by `SealevelSchedule.partition`.
+pub struct SealevelSchedule {
+    tx_count: u64
+    waves: Vec<SealevelWave>
+    /// Assigned wave index for each transaction `0..tx_count`.
+    tx_wave: Vec<u64>
+    /// Total number of WAW + RAW + WAR dependency edges observed during partitioning.
+    conflict_edges: u64
+    /// Maximum concurrency (number of transactions) in any single wave.
+    max_wave_width: u64
+}
+
+/// Output of `execute_sealevel_parallel` or `execute_sealevel_parallel_threaded`.
+pub struct SealevelExecResult {
+    outcomes: Vec<Outcome>
+    schedule: SealevelSchedule
+    /// Net commutative SIMD-0215 `AccountsLtHash` delta applied across all waves.
+    lthash_delta: LtHash
+    /// Total worker partitions executed across multi-transaction parallel waves.
+    worker_partitions: u64
+    /// Whether real OS threads (`std.sys.Thread`) executed multi-transaction waves.
+    used_threads: bool
+    /// Total wall-clock replay time in microseconds.
+    elapsed_us: u64
+}
+
+priv struct SnapshotAccount {
+    key: Key
+    account: Account
+    changed: u64
+    stale: bool
+    guessed: bool
+}
+
+priv struct SealevelAccountDelta {
+    key: Key
+    present: bool
+    account: Account
+    changed: u64
+    stale: bool
+    guessed: bool
+    code_changed: bool
+}
+
+priv struct SealevelWorkerTask {
+    slot: u64
+    nonce: Key
+    generous: bool
+    logging: bool
+    log_most: u64
+    patience: u64
+    watched: Vec<Key>
+    sysvars: Vec<(Key, Vec<u8>)>
+    accounts: Vec<SnapshotAccount>
+    txs: Vec<(u64, Vec<u8>, Vec<Key>)>
+    seed: [u8; 16]
+}
+
+priv struct SealevelWorkerResult {
+    outcomes: Vec<(u64, Outcome)>
+    deltas: Vec<SealevelAccountDelta>
+    lthash_delta: LtHash
+    sig_count: u64
+    slot_base_fees: u64
+    slot_priority_fees: u64
+}
+
+priv linear struct SealevelThreadJob {
+    task: SealevelWorkerTask
+    out: std.sync.Sink<SealevelWorkerResult>
+}
+
+priv linear struct SealevelThreadHandle {
+    thread: std.sys.Thread<()>
+    ch: std.sync.Channel<SealevelWorkerResult>
+}
+
+priv fn sl_holds(keys: [Key], target: Key) -> bool {
+    for k in keys { if k == target { return true } }
+    false
+}
+
+priv fn sl_push_unique(mut list: Vec<Key>, key: Key) {
+    if key == INSTRUCTIONS { return }
+    if !sl_holds(list, key) { list.push(key) }
+}
+
+priv fn sl_sip_key(slot: u64, salt: u64) -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut bytes, 0, slot ^ 0x5ea1_e7e1_0000_0001u64)
+    std.bytes.store_u64_le_slice(mut bytes, 8, salt ^ 0x9e37_79b9_7f4a_7c15u64)
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+/// Returns the upgradeable `ProgramData` home pubkey for a `THIRD_LOADER` executable program account, if any.
+priv fn sl_program_data_home(store: Store, key: Key) -> Option<Key> {
+    let place = store.place(key)
+    if place == NO_PLACE { return .None }
+    let acc: view Account = store.kept[place].account
+    if acc.executable && acc.owner == THIRD_LOADER && acc.data.len() >= 36 && std.bytes.load_u32_le(acc.data, 0) == 2 {
+        return .Some(key_at(acc.data, 4))
+    }
+    .None
+}
+
+/// Extracts the exact post-demotion writable and read-only account lock sets for transaction `raw`,
+/// resolving Address Lookup Tables from `store` and adding read locks for ALT accounts and `ProgramData` homes.
+pub fn extract_tx_locks(store: Store, tx_index: u64, raw: [u8]) -> TxLocks {
+    let .Some(t) = read_transaction(raw) else {
+        return TxLocks { tx_index, writes: [], reads: [], unresolved_alt: false }
+    }
+    let alt_tables: Vec<Key> = []
+    let alt_writable: Vec<Key> = []
+    let alt_readable: Vec<Key> = []
+    let unresolved_alt = false
+
+    for one in t.lendings {
+        sl_push_unique(mut alt_tables, one.table)
+        let stands = store.place(one.table)
+        if stands == NO_PLACE {
+            unresolved_alt = true
+            continue
+        }
+        let table: view Account = store.kept[stands].account
+        if table.owner != LOOKUP_TABLE || table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 {
+            continue
+        }
+        let total_len = (table.data.len() - 56) / 32
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            if place >= raw.len() {
+                unresolved_alt = true
+                break
+            }
+            let idx = raw[place].to_u64()
+            if idx >= total_len {
+                unresolved_alt = true
+                break
+            }
+            let k = key_at(table.data, 56 + idx * 32)
+            if i < one.writables { alt_writable.push(k) } else { alt_readable.push(k) }
+        }
+    }
+
+    t.lend(alt_writable, alt_readable)
+    t.demote()
+
+    let writes: Vec<Key> = []
+    let raw_reads: Vec<Key> = []
+    for k in alt_tables { sl_push_unique(mut raw_reads, k) }
+
+    for i in 0..t.keys.len() {
+        let k = t.keys[i]
+        if k == INSTRUCTIONS { continue }
+        if t.writable[i] {
+            sl_push_unique(mut writes, k)
+        } else {
+            sl_push_unique(mut raw_reads, k)
+        }
+        if sl_program_data_home(store, k) is .Some(home) {
+            sl_push_unique(mut raw_reads, home)
+        }
+    }
+
+    // Write locks strictly dominate read locks if a key appears in both (e.g. ALT written by same tx).
+    let reads: Vec<Key> = Vec.with_capacity(raw_reads.len())
+    for rk in raw_reads {
+        if !sl_holds(writes, rk) { reads.push(rk) }
+    }
+
+    TxLocks { tx_index, writes: move writes, reads: move reads, unresolved_alt }
+}
+
+/// Partitions `raws` into minimal-depth conflict-free parallel execution waves via a linear-time
+/// layered Conflict-DAG respecting every WAW, RAW, and WAR dependency on shared account keys.
+pub fn SealevelSchedule.partition(store: Store, raws: [Vec<u8>]) -> SealevelSchedule {
+    let n = raws.len()
+    if n == 0 {
+        return SealevelSchedule { tx_count: 0, waves: [], tx_wave: [], conflict_edges: 0, max_wave_width: 0 }
+    }
+
+    let write_wave: std.SecureMap<Key, u64> = std.SecureMap.with_key(sl_sip_key(store.slot, 1))
+    let read_wave: std.SecureMap<Key, u64> = std.SecureMap.with_key(sl_sip_key(store.slot, 2))
+    let waves: Vec<SealevelWave> = []
+    let tx_wave: Vec<u64> = Vec.with_capacity(n)
+    let conflict_edges: u64 = 0
+    let max_wave_width: u64 = 0
+    let max_wave_seen: u64 = 0
+    let barrier_wave: Option<u64> = .None
+
+    for i in 0..n {
+        let locks = extract_tx_locks(store, i, raws[i])
+        let min_wave: u64 = 0
+
+        if barrier_wave is .Some(bw) {
+            if bw + 1 > min_wave { min_wave = bw + 1 }
+            conflict_edges += 1
+        }
+        if locks.unresolved_alt && i > 0 {
+            if max_wave_seen + 1 > min_wave { min_wave = max_wave_seen + 1 }
+            conflict_edges += 1
+        }
+
+        for wk in locks.writes {
+            if write_wave.get_cloned(wk) is .Some(w) {
+                if w + 1 > min_wave { min_wave = w + 1 }
+                conflict_edges += 1
+            }
+            if read_wave.get_cloned(wk) is .Some(r) {
+                if r + 1 > min_wave { min_wave = r + 1 }
+                conflict_edges += 1
+            }
+        }
+        for rk in locks.reads {
+            if write_wave.get_cloned(rk) is .Some(w) {
+                if w + 1 > min_wave { min_wave = w + 1 }
+                conflict_edges += 1
+            }
+        }
+
+        while waves.len() <= min_wave {
+            waves.push(SealevelWave { wave_index: waves.len(), tx_indices: [] })
+        }
+        waves[min_wave].tx_indices.push(i)
+        tx_wave.push(min_wave)
+
+        if waves[min_wave].tx_indices.len() > max_wave_width {
+            max_wave_width = waves[min_wave].tx_indices.len()
+        }
+        if min_wave > max_wave_seen { max_wave_seen = min_wave }
+
+        for wk in locks.writes {
+            write_wave.insert(wk, min_wave)
+        }
+        for rk in locks.reads {
+            match read_wave.get_cloned(rk) {
+                .Some(prev_r) => if min_wave > prev_r { read_wave.insert(rk, min_wave) },
+                .None => { read_wave.insert(rk, min_wave) },
+            }
+        }
+        if locks.unresolved_alt {
+            barrier_wave = .Some(min_wave)
+        }
+    }
+
+    SealevelSchedule {
+        tx_count: n,
+        waves: move waves,
+        tx_wave: move tx_wave,
+        conflict_edges,
+        max_wave_width,
+    }
+}
+
+/// Number of parallel execution waves in `s`.
+pub fn SealevelSchedule.wave_count(s: SealevelSchedule) -> u64 {
+    s.waves.len()
+}
+
+/// Builds an isolated worker task containing all accounts, sysvars, and `ProgramData` homes referenced by `tx_indices`.
+priv fn build_worker_task(
+    b: Bank,
+    raws: [Vec<u8>],
+    tx_indices: [u64],
+    part_id: u64,
+) -> SealevelWorkerTask {
+    let copied: std.SecureMap<Key, bool> = std.SecureMap.with_key(sl_sip_key(b.store.slot, 100 + part_id))
+    let accounts: Vec<SnapshotAccount> = []
+    let txs: Vec<(u64, Vec<u8>, Vec<Key>)> = Vec.with_capacity(tx_indices.len())
+
+    // Always include seeded epoch stake table if present for `sol_get_epoch_stake`.
+    let stake_place = b.store.place(EPOCH_STAKES_TABLE)
+    if stake_place != NO_PLACE {
+        let e: view Kept = b.store.kept[stake_place]
+        accounts.push(SnapshotAccount {
+            key: EPOCH_STAKES_TABLE,
+            account: e.account.clone(),
+            changed: e.changed,
+            stale: e.stale,
+            guessed: e.guessed,
+        })
+        copied.insert(EPOCH_STAKES_TABLE, true)
+    }
+
+    for tx_idx in tx_indices {
+        let raw: [u8] = raws[tx_idx]
+        let locks = extract_tx_locks(b.store, tx_idx, raw)
+        let wkeys = locks.writes.clone()
+
+        for k in locks.writes {
+            if copied.contains(k) { continue }
+            copied.insert(k, true)
+            let p = b.store.place(k)
+            if p != NO_PLACE {
+                let e: view Kept = b.store.kept[p]
+                accounts.push(SnapshotAccount {
+                    key: k,
+                    account: e.account.clone(),
+                    changed: e.changed,
+                    stale: e.stale,
+                    guessed: e.guessed,
+                })
+            }
+        }
+        for k in locks.reads {
+            if copied.contains(k) { continue }
+            copied.insert(k, true)
+            let p = b.store.place(k)
+            if p != NO_PLACE {
+                let e: view Kept = b.store.kept[p]
+                accounts.push(SnapshotAccount {
+                    key: k,
+                    account: e.account.clone(),
+                    changed: e.changed,
+                    stale: e.stale,
+                    guessed: e.guessed,
+                })
+            }
+        }
+        txs.push((tx_idx, raw.to_vec(), move wkeys))
+    }
+
+    let sysvars: Vec<(Key, Vec<u8>)> = Vec.with_capacity(b.store.sysvars.len())
+    for i in 0..b.store.sysvars.len() {
+        sysvars.push((b.store.sysvars[i].0, b.store.sysvars[i].1.clone()))
+    }
+
+    let seed: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut seed, 0, b.store.slot ^ part_id.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+    std.bytes.store_u64_le_slice(mut seed, 8, (tx_indices.len() + 1) ^ 0xd6e8_feb8_6659_fd93u64)
+
+    SealevelWorkerTask {
+        slot: b.store.slot,
+        nonce: b.nonce,
+        generous: b.generous,
+        logging: b.logging,
+        log_most: b.log_most,
+        patience: b.patience,
+        watched: b.watched.clone(),
+        sysvars: move sysvars,
+        accounts: move accounts,
+        txs: move txs,
+        seed,
+    }
+}
+
+/// Executes one isolated worker partition, computing exact account write deltas and commutative `LtHash` delta.
+priv fn run_sealevel_worker(move task: SealevelWorkerTask) -> SealevelWorkerResult {
+    let store = Store.new(std.crypto.SipKey.from_bytes(task.seed))
+    store.track_lthash = false
+    store.slot = task.slot
+    store.full = std.u64.MAX / 4
+    store.heavy = std.u64.MAX / 4
+
+    let pre_known: std.SecureMap<Key, bool> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(task.seed))
+    for sa in move task.accounts {
+        let k = sa.key
+        let st = sa.stale
+        let gs = sa.guessed
+        pre_known.insert(k, true)
+        store.put_at(k, move sa.account, sa.changed)
+        let p = store.place(k)
+        if p != NO_PLACE {
+            store.kept[p].stale = st
+            store.kept[p].guessed = gs
+        }
+    }
+    store.sysvars = move task.sysvars
+
+    // Reset lthash to identity right before execution so `bank.store.lthash` accumulates the EXACT
+    // commutative delta `sum(H(new) - H(old))` solely over accounts mutated by this partition!
+    store.lthash = LtHash.identity()
+    store.track_lthash = true
+
+    let bank = Bank.new(move store, move task.watched)
+    bank.nonce = task.nonce
+    bank.generous = task.generous
+    bank.logging = task.logging
+    bank.log_most = task.log_most
+    bank.patience = task.patience
+
+    let outcomes: Vec<(u64, Outcome)> = Vec.with_capacity(task.txs.len())
+    let deltas: Vec<SealevelAccountDelta> = []
+
+    for item in move task.txs {
+        let tx_idx = item.0
+        let raw = move item.1
+        let wkeys = move item.2
+        let o = bank.run(raw)
+        outcomes.push((tx_idx, move o))
+
+        for wk in wkeys {
+            let was_present = pre_known.contains(wk)
+            let p = bank.store.place(wk)
+            if p != NO_PLACE {
+                let entry: view Kept = bank.store.kept[p]
+                let acc = entry.account.clone()
+                if was_present || acc.lamports > 0 {
+                    let code_changed = entry.changed == bank.store.slot && acc.owner.loads()
+                    deltas.push(SealevelAccountDelta {
+                        key: wk,
+                        present: true,
+                        account: move acc,
+                        changed: entry.changed,
+                        stale: entry.stale,
+                        guessed: entry.guessed,
+                        code_changed,
+                    })
+                }
+            } else if was_present {
+                deltas.push(SealevelAccountDelta {
+                    key: wk,
+                    present: false,
+                    account: Account { owner: SYSTEM, lamports: 0, data: [], executable: false },
+                    changed: bank.store.slot,
+                    stale: false,
+                    guessed: false,
+                    code_changed: true,
+                })
+            }
+        }
+    }
+
+    SealevelWorkerResult {
+        outcomes: move outcomes,
+        deltas: move deltas,
+        lthash_delta: LtHash { limbs: bank.store.lthash.limbs },
+        sig_count: bank.tracker.sig_count,
+        slot_base_fees: bank.tracker.slot_base_fees,
+        slot_priority_fees: bank.tracker.slot_priority_fees,
+    }
+}
+
+/// Applies one committed account write delta into `store` (called while `store.track_lthash == false`,
+/// followed by commutative `store.lthash.mix_in(wave_lthash_delta)`).
+priv fn apply_sealevel_delta(mut store: Store, move d: SealevelAccountDelta) {
+    if !d.present {
+        store.remove(d.key)
+        return
+    }
+    let key = d.key
+    let lamports = d.account.lamports
+    let place = store.place(key)
+    if place != NO_PLACE {
+        if lamports == 0 {
+            store.empty(place)
+            store.kept[place].changed = d.changed
+            if store.kept[place].used != FOREVER { store.kept[place].used = store.slot }
+            store.kept[place].stale = d.stale
+            store.kept[place].guessed = d.guessed
+        } else {
+            let was_used = store.kept[place].used
+            store.put_at(key, move d.account, d.changed)
+            let p = store.place(key)
+            if p != NO_PLACE {
+                store.kept[p].used = if was_used == FOREVER { FOREVER } else { store.slot }
+                store.kept[p].stale = d.stale
+                store.kept[p].guessed = d.guessed
+            }
+        }
+        if d.code_changed { invalidate_loaded_code(mut store, key) }
+    } else if lamports > 0 {
+        store.put_at(key, move d.account, d.changed)
+        let p = store.place(key)
+        if p != NO_PLACE {
+            store.kept[p].stale = d.stale
+            store.kept[p].guessed = d.guessed
+        }
+        if d.code_changed { invalidate_loaded_code(mut store, key) }
+    }
+}
+
+/// Splits `wave_indices` into up to `max_workers` contiguous partitions in exact entry order.
+priv fn split_wave_partitions(wave_indices: [u64], max_workers: u64) -> Vec<Vec<u64>> {
+    let m = wave_indices.len()
+    let workers = if max_workers == 0 { 1u64 } else if max_workers > m { m } else { max_workers }
+    let parts: Vec<Vec<u64>> = Vec.with_capacity(workers)
+    let base = m / workers
+    let rem = m % workers
+    let cursor: u64 = 0
+    for p in 0..workers {
+        let take = base + (if p < rem { 1u64 } else { 0u64 })
+        let slice: Vec<u64> = Vec.with_capacity(take)
+        for _ in 0..take {
+            slice.push(wave_indices[cursor])
+            cursor += 1
+        }
+        parts.push(move slice)
+    }
+    parts
+}
+
+/// Commits all partition results for one wave in exact entry order and mixes commutative `LtHash` deltas.
+priv fn commit_wave_results(
+    mut b: Bank,
+    move wave_results: Vec<SealevelWorkerResult>,
+    mut out_slots: Vec<Option<Outcome>>,
+    mut total_lthash_delta: LtHash,
+) {
+    let wave_lthash_delta = LtHash.identity()
+    let was_track = b.store.track_lthash
+    b.store.track_lthash = false
+
+    for part_res in move wave_results {
+        for pair in move part_res.outcomes {
+            out_slots[pair.0] = .Some(move pair.1)
+        }
+        for d in move part_res.deltas {
+            apply_sealevel_delta(mut b.store, move d)
+        }
+        wave_lthash_delta.mix_in(part_res.lthash_delta)
+        b.tracker.sig_count += part_res.sig_count
+        b.tracker.slot_base_fees = b.tracker.slot_base_fees.saturating_add(part_res.slot_base_fees)
+        b.tracker.slot_priority_fees = b.tracker.slot_priority_fees.saturating_add(part_res.slot_priority_fees)
+    }
+
+    b.store.track_lthash = was_track
+    if b.store.track_lthash {
+        b.store.lthash.mix_in(wave_lthash_delta)
+    }
+    total_lthash_delta.mix_in(wave_lthash_delta)
+    b.sync_tracker_lthash()
+}
+
+/// Executes a block's transactions via deterministic Conflict-DAG wave partitioning (zero capability requirements).
+/// Multi-transaction waves execute across isolated partition sandboxes, compute commutative `LtHash` deltas,
+/// and commit in exact entry order; single-transaction waves execute directly on `b`.
+pub fn execute_sealevel_parallel(mut b: Bank, raws: [Vec<u8>], max_workers: u64) -> SealevelExecResult {
+    let t0 = std.perf.now_ns()
+    let schedule = SealevelSchedule.partition(b.store, raws)
+    let n = raws.len()
+    let out_slots: Vec<Option<Outcome>> = Vec.with_capacity(n)
+    for _ in 0..n { out_slots.push(.None) }
+
+    let total_lthash_delta = LtHash.identity()
+    let worker_partitions: u64 = 0
+    let workers_cap = if max_workers == 0 { 4u64 } else { max_workers }
+
+    for w_i in 0..schedule.waves.len() {
+        let wave_txs: [u64] = schedule.waves[w_i].tx_indices
+        if wave_txs.len() == 0 { continue }
+        if wave_txs.len() == 1 {
+            let idx = wave_txs[0]
+            let before_lt = LtHash { limbs: b.store.lthash.limbs }
+            let o = b.run(raws[idx])
+            let step_delta = LtHash { limbs: b.store.lthash.limbs }
+            step_delta.mix_out(before_lt)
+            total_lthash_delta.mix_in(step_delta)
+            out_slots[idx] = .Some(move o)
+            continue
+        }
+
+        let partitions = split_wave_partitions(wave_txs, workers_cap)
+        let wave_results: Vec<SealevelWorkerResult> = Vec.with_capacity(partitions.len())
+        for p_i in 0..partitions.len() {
+            let task = build_worker_task(b, raws, partitions[p_i], w_i * 64 + p_i)
+            wave_results.push(run_sealevel_worker(move task))
+            worker_partitions += 1
+        }
+        commit_wave_results(mut b, move wave_results, mut out_slots, mut total_lthash_delta)
+    }
+
+    let outcomes: Vec<Outcome> = Vec.with_capacity(n)
+    for slot in move out_slots {
+        match move slot {
+            .Some(o) => outcomes.push(move o),
+            .None => outcomes.push(Outcome {
+                refusal: .Some(.Unknown),
+                units: 0,
+                events: [],
+                holdings: [],
+                doubt: true,
+                origin: ORIGIN_EMPTY,
+                log: [],
+            }),
+        }
+    }
+
+    let elapsed_ns = std.perf.now_ns().saturating_sub(t0)
+    let elapsed_us = elapsed_ns / 1000
+    b.tracker.parallel_waves = schedule.waves.len()
+    b.tracker.replay_us = elapsed_us
+    b.tracker.mode = "parallel-sealevel"
+    b.sync_tracker_lthash()
+
+    SealevelExecResult {
+        outcomes: move outcomes,
+        schedule: move schedule,
+        lthash_delta: total_lthash_delta,
+        worker_partitions,
+        used_threads: false,
+        elapsed_us,
+    }
+}
+
+priv fn sealevel_thread_worker(move job: SealevelThreadJob) {
+    let SealevelThreadJob { task, out } = move job
+    let res = run_sealevel_worker(move task)
+    let _ = out.send(move res)
+    std.sync.Sink.release(move out)
+}
+
+/// Executes a block's transactions across real OS worker threads (`std.sys.Thread`) for multi-transaction
+/// conflict-free waves, falling back gracefully to inline execution if a wave has 1 tx or thread spawn fails.
+pub fn execute_sealevel_parallel_threaded(
+    mut b: Bank,
+    raws: [Vec<u8>],
+    max_workers: u64,
+) -> SealevelExecResult needs { std.sys.Threads } {
+    let t0 = std.perf.now_ns()
+    let schedule = SealevelSchedule.partition(b.store, raws)
+    let n = raws.len()
+    let out_slots: Vec<Option<Outcome>> = Vec.with_capacity(n)
+    for _ in 0..n { out_slots.push(.None) }
+
+    let total_lthash_delta = LtHash.identity()
+    let worker_partitions: u64 = 0
+    let used_threads = false
+    let workers_cap = if max_workers == 0 { 4u64 } else { max_workers }
+
+    for w_i in 0..schedule.waves.len() {
+        let wave_txs: [u64] = schedule.waves[w_i].tx_indices
+        if wave_txs.len() == 0 { continue }
+        if wave_txs.len() == 1 || workers_cap <= 1 {
+            let idx = wave_txs[0]
+            if wave_txs.len() == 1 {
+                let before_lt = LtHash { limbs: b.store.lthash.limbs }
+                let o = b.run(raws[idx])
+                let step_delta = LtHash { limbs: b.store.lthash.limbs }
+                step_delta.mix_out(before_lt)
+                total_lthash_delta.mix_in(step_delta)
+                out_slots[idx] = .Some(move o)
+                continue
+            }
+        }
+
+        let partitions = split_wave_partitions(wave_txs, workers_cap)
+        let part_count = partitions.len()
+        if part_count <= 1 {
+            let task = build_worker_task(b, raws, partitions[0], w_i * 64)
+            let res = run_sealevel_worker(move task)
+            worker_partitions += 1
+            commit_wave_results(mut b, [move res], mut out_slots, mut total_lthash_delta)
+            continue
+        }
+
+        let handles: Vec<(u64, SealevelThreadHandle)> = Vec.with_capacity(part_count)
+        let result_slots: Vec<Option<SealevelWorkerResult>> = Vec.with_capacity(part_count)
+        for _ in 0..part_count {
+            result_slots.push(.None)
+        }
+
+        // Spawn `part_count - 1` OS threads and execute partition 0 inline on the coordinator thread.
+        for p_i in 1..part_count {
+            let task = build_worker_task(b, raws, partitions[p_i], w_i * 64 + p_i)
+            let ch = std.sync.Channel.new<SealevelWorkerResult>(1)
+            let sink = ch.sink()
+            match std.sys.Thread.spawn(
+                SealevelThreadJob { task: move task, out: move sink },
+                std.sys.Thread.Options {},
+                { move job => sealevel_thread_worker(move job) },
+            ) {
+                .Ok(thread) => {
+                    handles.push((p_i, SealevelThreadHandle { thread: move thread, ch: move ch }))
+                    used_threads = true
+                },
+                .Err(refused) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+                    let SealevelThreadJob { task: inline_task, out: bad_sink } = move arg
+                    std.sync.Sink.release(move bad_sink)
+                    std.sync.Channel.release(move ch)
+                    result_slots[p_i] = .Some(run_sealevel_worker(move inline_task))
+                },
+            }
+            worker_partitions += 1
+        }
+
+        let main_task = build_worker_task(b, raws, partitions[0], w_i * 64)
+        result_slots[0] = .Some(run_sealevel_worker(move main_task))
+        worker_partitions += 1
+
+        // Consume and join every linear worker handle, placing each result in its exact partition slot.
+        for item in move handles {
+            let (p_i, h) = move item
+            let SealevelThreadHandle { thread, ch } = move h
+            std.sys.Thread.join(move thread)
+            if (try ch.recv()) is .Ok(res) {
+                result_slots[p_i] = .Some(move res)
+            }
+            std.sync.Channel.release(move ch)
+        }
+
+        let wave_results: Vec<SealevelWorkerResult> = Vec.with_capacity(part_count)
+        for slot in move result_slots {
+            if move slot is .Some(res) {
+                wave_results.push(move res)
+            }
+        }
+
+        commit_wave_results(mut b, move wave_results, mut out_slots, mut total_lthash_delta)
+    }
+
+    let outcomes: Vec<Outcome> = Vec.with_capacity(n)
+    for slot in move out_slots {
+        match move slot {
+            .Some(o) => outcomes.push(move o),
+            .None => outcomes.push(Outcome {
+                refusal: .Some(.Unknown),
+                units: 0,
+                events: [],
+                holdings: [],
+                doubt: true,
+                origin: ORIGIN_EMPTY,
+                log: [],
+            }),
+        }
+    }
+
+    let elapsed_ns = std.perf.now_ns().saturating_sub(t0)
+    let elapsed_us = elapsed_ns / 1000
+    b.tracker.parallel_waves = schedule.waves.len()
+    b.tracker.replay_us = elapsed_us
+    b.tracker.mode = if used_threads { "parallel-sealevel-mt" } else { "parallel-sealevel" }
+    b.sync_tracker_lthash()
+
+    SealevelExecResult {
+        outcomes: move outcomes,
+        schedule: move schedule,
+        lthash_delta: total_lthash_delta,
+        worker_partitions,
+        used_threads,
+        elapsed_us,
+    }
+}

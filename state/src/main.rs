@@ -9,6 +9,7 @@ mod grpc;
 mod http;
 mod jito;
 mod manifest;
+mod proof;
 mod rpc;
 mod schedule;
 mod shm_tap;
@@ -18,6 +19,7 @@ mod spec_shm;
 mod tap;
 mod types;
 mod ws;
+mod zk;
 
 use crate::db::StateDb;
 use crate::http::{build_router, spawn_snapshot_if_idle, AppState, TracePhysicsRuntime};
@@ -297,6 +299,7 @@ async fn async_main() -> Result<()> {
     }
 
     let hub = Arc::new(events::SubscriptionHub::new());
+    let zk = Arc::new(zk::ZkWatcher::new());
     let jito = Arc::new(
         jito::JitoRelay::new(jito::JitoConfig::from_env())
             .context("failed to initialize JitoRelay")?,
@@ -310,6 +313,7 @@ async fn async_main() -> Result<()> {
         send_key.clone(),
     ));
     rpc.attach_hub(Arc::clone(&hub));
+    rpc.attach_zk(Arc::clone(&zk));
     let snapshot_progress = Arc::new(RwLock::new(initial_progress));
     let snapshot_active = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -319,6 +323,7 @@ async fn async_main() -> Result<()> {
     let app_state = Arc::new(AppState {
         db: Arc::clone(&db),
         hub: Arc::clone(&hub),
+        zk: Arc::clone(&zk),
         jito: Arc::clone(&jito),
         schedule: Arc::clone(&schedule),
         rpc: Arc::clone(&rpc),
@@ -329,13 +334,14 @@ async fn async_main() -> Result<()> {
         trace: trace_runtime,
     });
 
-    // Live BTAP v1/v2/v3 block + ShredStream indexer & WebSocket event fanout.
+    // Live BTAP v1/v2/v3 block + ShredStream + BLOCK_PROOF indexer & WebSocket/ZK event fanout.
     let tap_handle = tokio::spawn(run_tap_loop(
         Arc::clone(&db),
         node_url.clone(),
         send_key.clone(),
         Arc::clone(&snapshot_active),
         Arc::clone(&hub),
+        Arc::clone(&zk),
     ));
 
     // Optional read-only BSPEC v1 speculative state reader (STRICT INVARIANT: zero StateDb access!).
@@ -501,6 +507,7 @@ async fn async_main() -> Result<()> {
     drop(rpc);
     drop(schedule);
     drop(jito);
+    drop(zk);
     drop(hub);
     drop(db);
 

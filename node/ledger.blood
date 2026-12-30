@@ -137,6 +137,13 @@ pub struct Ledger {
     shm_published: u64
     fec_cache: FecCache
     physics: PhysicsRing
+    votor_epoch: VotorEpoch
+    votor: VotorTracker
+    votor_epoch_updates: u64
+    votor_epoch_last_ms: u64
+    rotor: ShadowRotor
+    last_block_proof: Option<BlockProofArtifact>
+    block_proofs_captured: u64
 }
 
 /// How long the network takes for a slot.
@@ -272,7 +279,76 @@ pub fn Ledger.new(seed: u64, version: u16, move courier: Courier) -> Ledger {
         shm_published: 0
         fec_cache: FecCache.new()
         physics: PhysicsRing.new()
+        votor_epoch: VotorEpoch.new(0)
+        votor: VotorTracker.new(0)
+        votor_epoch_updates: 0
+        votor_epoch_last_ms: 0
+        rotor: ShadowRotor.new()
+        last_block_proof: .None
+        block_proofs_captured: 0
     }
+}
+
+/// Decodes and atomically installs a `BBLS` v1 epoch BLS validator table on `Ledger`,
+/// advancing `VotorTracker` and refreshing the Live Shadow-Rotor stake table.
+pub fn Ledger.apply_votor_epoch(mut l: Ledger, body: [u8], now: Now) -> bool {
+    let .Some(ep) = votor_decode_bbls(body) else { return false }
+    let ep_num = ep.epoch
+    l.rotor.load_votor_epoch(ep)
+    l.votor_epoch = move ep
+    if l.votor.epoch == 0 {
+        l.votor.epoch = ep_num
+    } else {
+        l.votor.advance_epoch(ep_num)
+    }
+    l.votor_epoch_updates += 1
+    l.votor_epoch_last_ms = now.ms
+    true
+}
+
+/// Verifies and applies one SIMD-0326 Alpenglow Votor certificate against `Ledger`'s live `VotorEpoch`.
+pub fn Ledger.apply_votor_cert(mut l: Ledger, cert: VotorCertificate) -> VotorStatus {
+    l.votor.apply_certificate(l.votor_epoch, cert)
+}
+
+/// Refreshes live measured validator `rtt_us` from `roster.blood` into `Ledger`'s Shadow-Rotor evaluator.
+pub fn Ledger.sync_rotor_rtts(mut l: Ledger, roster: Roster) {
+    l.rotor.sync_roster_rtts(roster)
+}
+
+priv fn Ledger.rotor_leader_rtt_us(l: Ledger, leader: [u8; 32]) -> u64 {
+    for i in 0..l.rotor.validators.len() {
+        if l.rotor.validators[i].node_pubkey == leader {
+            return l.rotor.validators[i].rtt_us
+        }
+    }
+    0
+}
+
+priv fn Ledger.empirical_turbine_ms(l: Ledger, slot: u64, late_ms: u64, leader_rtt_us: u64) -> u64 {
+    if late_ms > 0 && late_ms <= 5_000 { return late_ms }
+    let eff_rtt = if leader_rtt_us > 0 { leader_rtt_us } else { l.rotor.fallback_rtt_us }
+    let one_way_us = eff_rtt / 2
+    if l.physics.find_slot(slot) is .Some(idx) {
+        let sp = l.physics.entries[idx]
+        let first_us: u64 = std.u64.MAX
+        let max_close_us: u64 = 0
+        for k in 0..sp.sets_len {
+            if sp.sets[k].is_seen() {
+                let fu = sp.sets[k].first_shred_us.to_u64()
+                if fu < first_us { first_us = fu }
+            }
+            if sp.sets[k].is_closed() {
+                let cu = sp.sets[k].close_us.to_u64()
+                if cu > max_close_us { max_close_us = cu }
+            }
+        }
+        let end_us = if sp.has_ends_block { std.num.max(sp.ends_block_us, max_close_us) } else { max_close_us }
+        if first_us < std.u64.MAX && end_us >= first_us {
+            return (one_way_us + (end_us - first_us) + 500) / 1000
+        }
+    }
+    (one_way_us + 500) / 1000
 }
 
 /// Applies buffered confirmation and `BSHM` v3 publish notifications from `Tap` into `l.physics`.
@@ -403,6 +479,7 @@ pub fn Ledger.resolve_scheduled_badges(mut l: Ledger, roster: Roster) {
 /// Looks after the helpers and the lane. The loop calls this twenty times a second.
 pub fn Ledger.tick(mut l: Ledger, me: Identity, roster: Roster, now: Now) {
     l.drain_tap_physics(now.ns)
+    l.sync_rotor_rtts(roster)
     l.helpers.recruit(me, roster, now, mut l.outbox)
     if !l.lane.is_empty() && now.ns - l.found_ns > SILENCE_NS {
         if !l.scouting {
@@ -1245,7 +1322,15 @@ priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
     l.coins.read(work.reading, work.block.slot, work.late_ms, now)
     l.courier.read(work.reading, work.block.slot, now)
     l.pipe.read(work.reading, work.block.slot, work.block.parent, work.late_ms)
-    l.tap.read(work.reading, work.block.slot, work.block.parent, tap_block_time(work.reading.made_ms, now.ms))
+    let proof = work.block.proof_artifact(work.reading, work.id)
+    l.tap.read_with_proof(work.reading, proof, work.block.slot, work.block.parent, tap_block_time(work.reading.made_ms, now.ms))
+    l.last_block_proof = .Some(move proof)
+    l.block_proofs_captured += 1
+    if !l.rotor.validators.is_empty() {
+        let leader_rtt_us = l.rotor_leader_rtt_us(work.block.maker)
+        let turbine_ms = l.empirical_turbine_ms(work.block.slot, work.late_ms, leader_rtt_us)
+        let _ = l.rotor.on_verified_slot(work.block.slot, work.block.maker, turbine_ms, leader_rtt_us)
+    }
     let .Some(leader) = work.leader else { return }
     if l.past.len() >= PAST_MAX { let _ = l.past.try_remove(0) }
     l.past.push(Past {

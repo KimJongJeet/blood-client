@@ -1,0 +1,530 @@
+/// Pure-Blood BN254 Groth16 zero-knowledge proof verifier for Solana / Light Protocol.
+///
+/// Reuses `svm/crypto_ext.blood`'s Agave-verified `alt_bn128` primitives (`alt_bn128_g1_decompress`,
+/// `alt_bn128_g2_decompress`, `alt_bn128_g1_compress`, `alt_bn128_g2_compress`, `alt_bn128_g1_mul`,
+/// `alt_bn128_g1_add`, `alt_bn128_g2_add`, `alt_bn128_pairing`) in big-endian EIP-197 / Agave layout.
+///
+/// Supports both:
+/// - Light Protocol's 128-byte compressed proof (`a[32] | b[64] | c[32]`) with strict canonical `< q`
+///   field validation and G2 prime-order subgroup checks.
+/// - Standard 256-byte uncompressed proof (`A[64] | B[128] | C[64]`).
+///
+/// Enforces strict BN254 Fr scalar canonicalization (`input < r_BN254`) on every public input to prevent
+/// field-aliasing and proof-malleability attacks, then checks the 4-pair optimal Ate equation in a
+/// single `alt_bn128_pairing` call:
+///   `e(-pi_A, pi_B) * e(alpha, beta) * e(vk_x, gamma) * e(pi_C, delta) == 1`.
+namespace svm
+
+/// Byte length of a Light Protocol compressed BN254 Groth16 proof (`a[32] | b[64] | c[32]`).
+pub const GROTH16_PROOF_COMPRESSED_LEN: u64 = 128
+/// Byte length of a standard uncompressed BN254 Groth16 proof (`A[64] | B[128] | C[64]`).
+pub const GROTH16_PROOF_UNCOMPRESSED_LEN: u64 = 256
+
+/// BN254 base field prime `q = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47` (LE limbs).
+pub const BN254_FQ_MODULUS: [u64; 4] = [
+    0x3c208c16d87cfd47,
+    0x97816a916871ca8d,
+    0xb85045b68181585d,
+    0x30644e72e131a029,
+]
+
+/// BN254 scalar field prime `r = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001` (LE limbs).
+pub const BN254_FR_MODULUS: [u64; 4] = [
+    0x43e1f593f0000001,
+    0x2833e84879b97091,
+    0xb85045b68181585d,
+    0x30644e72e131a029,
+]
+
+/// Error variants returned by checked BN254 Groth16 parsing and verification routines.
+@derive(Copy, Eq, Show)
+pub enum Groth16Error {
+    /// Proof byte slice did not match expected 128-byte (compressed) or 256-byte (uncompressed) length.
+    InvalidProofLength
+    /// Compressed G1 point had invalid flags, non-canonical infinity payload, x >= q, or non-residue RHS.
+    InvalidCompressedG1
+    /// Compressed G2 point had invalid flags, non-canonical infinity payload, coordinate >= q, or non-residue RHS.
+    InvalidCompressedG2
+    /// Uncompressed G1 point had coordinate >= q or did not satisfy `y^2 == x^3 + 3`.
+    InvalidG1Point
+    /// Uncompressed G2 point had coordinate >= q or did not satisfy the sextic twist curve equation.
+    InvalidG2Point
+    /// G2 point failed prime-order `r` subgroup membership (`[6x^2]Q == psi(Q)`).
+    InvalidG2Subgroup
+    /// Verification key had empty `ic_g1` or invalid G1/G2 curve or subgroup points.
+    InvalidVk
+    /// `vk.ic_g1.len()` did not equal `public_inputs.len() + 1`.
+    PublicInputCountMismatch
+    /// A public input scalar was `>= r_BN254` (rejected to prevent field-aliasing / proof malleability).
+    PublicInputOutOfField
+    /// `alt_bn128_pairing` rejected malformed point encodings or subgroup checks.
+    PairingFailed
+}
+
+/// BN254 Groth16 verifying key in big-endian uncompressed EIP-197 / Agave point encodings.
+pub struct Groth16Vk {
+    alpha_g1: [u8; 64]
+    beta_g2: [u8; 128]
+    gamma_g2: [u8; 128]
+    delta_g2: [u8; 128]
+    ic_g1: Vec<[u8; 64]>
+}
+
+/// Deep copy of a `Groth16Vk`.
+pub fn Groth16Vk.duplicate(vk: Groth16Vk) -> Groth16Vk {
+    let ic = Vec.with_capacity<[u8; 64]>(vk.ic_g1.len())
+    for i in 0..vk.ic_g1.len() {
+        ic.push(vk.ic_g1[i])
+    }
+    Groth16Vk {
+        alpha_g1: vk.alpha_g1,
+        beta_g2: vk.beta_g2,
+        gamma_g2: vk.gamma_g2,
+        delta_g2: vk.delta_g2,
+        ic_g1: move ic,
+    }
+}
+
+/// BN254 Groth16 proof `(pi_A, pi_B, pi_C)` in big-endian uncompressed EIP-197 / Agave layout.
+pub struct Groth16Proof {
+    a: [u8; 64]
+    b: [u8; 128]
+    c: [u8; 64]
+}
+
+/// Deep copy of a `Groth16Proof`.
+pub fn Groth16Proof.duplicate(p: Groth16Proof) -> Groth16Proof {
+    Groth16Proof { a: p.a, b: p.b, c: p.c }
+}
+
+// ============================================================================
+// Private 256-bit Helpers
+// ============================================================================
+
+@inline(always)
+priv fn g16_u256_is_zero(a: [u64; 4]) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+@inline(always)
+priv fn g16_u256_is_one(a: [u64; 4]) -> bool {
+    a[0] == 1 && (a[1] | a[2] | a[3]) == 0
+}
+
+@inline(always)
+priv fn g16_u256_ge(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] >= b[0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn g16_u256_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d0, w0) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (d1, w1) = std.u64.borrowing_sub(a[1], b[1], w0)
+    let (d2, w2) = std.u64.borrowing_sub(a[2], b[2], w1)
+    let (d3, _) = std.u64.borrowing_sub(a[3], b[3], w2)
+    [d0, d1, d2, d3]
+}
+
+@inline(always)
+priv fn g16_u256_from_be(b: [u8], at: u64) -> [u64; 4] {
+    [
+        std.bytes.load_u64_be(b, at + 24),
+        std.bytes.load_u64_be(b, at + 16),
+        std.bytes.load_u64_be(b, at + 8),
+        std.bytes.load_u64_be(b, at),
+    ]
+}
+
+@inline(always)
+priv fn g16_u256_store_be(mut out: [u8], at: u64, x: [u64; 4]) {
+    std.bytes.store_u64_le_slice(mut out, at, x[3].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 8, x[2].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 16, x[1].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 24, x[0].swap_bytes())
+}
+
+priv fn g16_all_zero(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+priv fn g16_copy_into(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    for i in 0..len {
+        dst[dst_off + i] = src[src_off + i]
+    }
+}
+
+/// Validates that `pt` is a valid canonical BN254 G1 point (either infinity or `x, y < q` on `y^2 = x^3 + 3`).
+priv fn g16_validate_g1(pt: [u8; 64]) -> bool {
+    if g16_all_zero(pt) { return true }
+    alt_bn128_g1_add(pt, false) is .Some(_)
+}
+
+/// Validates that all four Fp coordinates of an uncompressed BE G2 point are strictly `< q` (or all-zero infinity).
+priv fn g16_g2_coords_in_field(pt: [u8; 128]) -> bool {
+    if g16_all_zero(pt) { return true }
+    let x1 = g16_u256_from_be(pt, 0)
+    let x0 = g16_u256_from_be(pt, 32)
+    let y1 = g16_u256_from_be(pt, 64)
+    let y0 = g16_u256_from_be(pt, 96)
+    !g16_u256_ge(x1, BN254_FQ_MODULUS) &&
+    !g16_u256_ge(x0, BN254_FQ_MODULUS) &&
+    !g16_u256_ge(y1, BN254_FQ_MODULUS) &&
+    !g16_u256_ge(y0, BN254_FQ_MODULUS)
+}
+
+/// Validates that `pt` lies on the BN254 sextic twist curve `E'(Fp2)` with canonical `< q` coordinates
+/// (without yet checking prime-order subgroup membership).
+priv fn g16_validate_g2_on_curve(pt: [u8; 128]) -> bool {
+    if g16_all_zero(pt) { return true }
+    if !g16_g2_coords_in_field(pt) { return false }
+    let .Some(comp) = alt_bn128_g2_compress(pt, false) else { return false }
+    let .Some(decomp) = alt_bn128_g2_decompress(comp, false) else { return false }
+    std.bytes.eq(decomp, pt)
+}
+
+/// Validates that `pt` is a valid canonical BN254 G2 point on the twist curve AND in the prime-order `r` subgroup.
+priv fn g16_validate_g2_subgroup(pt: [u8; 128]) -> bool {
+    if g16_all_zero(pt) { return true }
+    let buf: [u8; 256] = [0u8; 256]
+    g16_copy_into(mut buf, 0, pt, 0, 128)
+    alt_bn128_g2_add(buf, false) is .Some(_)
+}
+
+/// Strictly decompresses a 32-byte BE compressed G1 point with canonical `< q` and canonical infinity checks.
+priv fn g16_decompress_g1_strict(src: [u8], at: u64) -> Result<[u8; 64], Groth16Error> {
+    if src.len() < at + 32 { return .Err(.InvalidCompressedG1) }
+    let comp: [u8; 32] = [0u8; 32]
+    g16_copy_into(mut comp, 0, src, at, 32)
+    if g16_all_zero(comp) { return .Ok([0u8; 64]) }
+
+    let flags = comp[0] & 0xc0
+    if flags == 0xc0 { return .Err(.InvalidCompressedG1) }
+    if flags == 0x40 {
+        // Strict canonical infinity: no non-zero payload bits allowed under the infinity flag.
+        if (comp[0] & 0x3f) != 0 { return .Err(.InvalidCompressedG1) }
+        for i in 1..32 {
+            if comp[i] != 0 { return .Err(.InvalidCompressedG1) }
+        }
+        return .Ok([0u8; 64])
+    }
+
+    let masked: [u8; 32] = comp
+    masked[0] = masked[0] & 0x3f
+    let x = g16_u256_from_be(masked, 0)
+    if g16_u256_ge(x, BN254_FQ_MODULUS) { return .Err(.InvalidCompressedG1) }
+
+    let .Some(pt) = alt_bn128_g1_decompress(comp, false) else {
+        return .Err(.InvalidCompressedG1)
+    }
+    // Canonical round-trip check (rejects non-canonical sign flag if y == 0 or mismatched encoding).
+    let .Some(recomp) = alt_bn128_g1_compress(pt, false) else {
+        return .Err(.InvalidCompressedG1)
+    }
+    if !std.bytes.eq(recomp, comp) { return .Err(.InvalidCompressedG1) }
+    .Ok(pt)
+}
+
+/// Strictly decompresses a 64-byte BE compressed G2 point with canonical `< q`, canonical infinity,
+/// canonical round-trip, and optional prime-order `r` subgroup membership validation.
+priv fn g16_decompress_g2_strict(src: [u8], at: u64, check_subgroup: bool) -> Result<[u8; 128], Groth16Error> {
+    if src.len() < at + 64 { return .Err(.InvalidCompressedG2) }
+    let comp: [u8; 64] = [0u8; 64]
+    g16_copy_into(mut comp, 0, src, at, 64)
+    if g16_all_zero(comp) { return .Ok([0u8; 128]) }
+
+    let flags = comp[0] & 0xc0
+    if flags == 0xc0 { return .Err(.InvalidCompressedG2) }
+    if flags == 0x40 {
+        if (comp[0] & 0x3f) != 0 { return .Err(.InvalidCompressedG2) }
+        for i in 1..64 {
+            if comp[i] != 0 { return .Err(.InvalidCompressedG2) }
+        }
+        return .Ok([0u8; 128])
+    }
+
+    let masked: [u8; 64] = comp
+    masked[0] = masked[0] & 0x3f
+    let x1 = g16_u256_from_be(masked, 0)
+    let x0 = g16_u256_from_be(masked, 32)
+    if g16_u256_ge(x1, BN254_FQ_MODULUS) || g16_u256_ge(x0, BN254_FQ_MODULUS) {
+        return .Err(.InvalidCompressedG2)
+    }
+
+    let .Some(pt) = alt_bn128_g2_decompress(comp, false) else {
+        return .Err(.InvalidCompressedG2)
+    }
+    let .Some(recomp) = alt_bn128_g2_compress(pt, false) else {
+        return .Err(.InvalidCompressedG2)
+    }
+    if !std.bytes.eq(recomp, comp) { return .Err(.InvalidCompressedG2) }
+
+    if check_subgroup && !g16_validate_g2_subgroup(pt) {
+        return .Err(.InvalidG2Subgroup)
+    }
+    .Ok(pt)
+}
+
+// ============================================================================
+// Public Scalar, Point, Proof, VK, and Verifier APIs
+// ============================================================================
+
+/// Returns `true` iff `scalar_be` is exactly 32 bytes and strictly less than `r_BN254`.
+pub fn groth16_scalar_is_canonical(scalar_be: [u8]) -> bool {
+    if scalar_be.len() != 32 { return false }
+    let v = g16_u256_from_be(scalar_be, 0)
+    !g16_u256_ge(v, BN254_FR_MODULUS)
+}
+
+/// Negates an uncompressed 64-byte big-endian BN254 G1 point: `(x, (q - y) mod q)`.
+/// Returns `[0u8; 64]` for the point at infinity, and `.None` if `x >= q` or `y >= q`.
+pub fn groth16_negate_g1(point_be: [u8; 64]) -> Option<[u8; 64]> {
+    if g16_all_zero(point_be) { return .Some([0u8; 64]) }
+    let x = g16_u256_from_be(point_be, 0)
+    let y = g16_u256_from_be(point_be, 32)
+    if g16_u256_ge(x, BN254_FQ_MODULUS) || g16_u256_ge(y, BN254_FQ_MODULUS) {
+        return .None
+    }
+    let neg_y = if g16_u256_is_zero(y) { [0u64; 4] } else { g16_u256_sub(BN254_FQ_MODULUS, y) }
+    let out: [u8; 64] = [0u8; 64]
+    g16_u256_store_be(mut out, 0, x)
+    g16_u256_store_be(mut out, 32, neg_y)
+    .Some(out)
+}
+
+/// Deserializes and strictly validates a Light Protocol 128-byte compressed Groth16 proof (`a[32] | b[64] | c[32]`).
+/// Enforces canonical `< q` coordinates, valid flags, curve membership for `A, B, C`, and G2 prime-order subgroup for `B`.
+pub fn Groth16Proof.from_compressed(bytes: [u8]) -> Result<Groth16Proof, Groth16Error> {
+    if bytes.len() != GROTH16_PROOF_COMPRESSED_LEN { return .Err(.InvalidProofLength) }
+    let a = g16_decompress_g1_strict(bytes, 0)?
+    let b = g16_decompress_g2_strict(bytes, 32, true)?
+    let c = g16_decompress_g1_strict(bytes, 96)?
+    .Ok(Groth16Proof { a, b, c })
+}
+
+/// Deserializes and strictly validates a standard 256-byte uncompressed Groth16 proof (`A[64] | B[128] | C[64]`).
+/// Enforces canonical `< q` coordinates, curve membership for `A, B, C`, and G2 prime-order subgroup for `B`.
+pub fn Groth16Proof.from_uncompressed(bytes: [u8]) -> Result<Groth16Proof, Groth16Error> {
+    if bytes.len() != GROTH16_PROOF_UNCOMPRESSED_LEN { return .Err(.InvalidProofLength) }
+    let a: [u8; 64] = [0u8; 64]
+    let b: [u8; 128] = [0u8; 128]
+    let c: [u8; 64] = [0u8; 64]
+    g16_copy_into(mut a, 0, bytes, 0, 64)
+    g16_copy_into(mut b, 0, bytes, 64, 128)
+    g16_copy_into(mut c, 0, bytes, 192, 64)
+
+    if !g16_validate_g1(a) { return .Err(.InvalidG1Point) }
+    if !g16_validate_g2_on_curve(b) { return .Err(.InvalidG2Point) }
+    if !g16_validate_g2_subgroup(b) { return .Err(.InvalidG2Subgroup) }
+    if !g16_validate_g1(c) { return .Err(.InvalidG1Point) }
+    .Ok(Groth16Proof { a, b, c })
+}
+
+/// Serializes a `Groth16Proof` to standard 256-byte uncompressed big-endian format (`A[64] | B[128] | C[64]`).
+pub fn Groth16Proof.to_uncompressed(p: Groth16Proof) -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    g16_copy_into(mut out, 0, p.a, 0, 64)
+    g16_copy_into(mut out, 64, p.b, 0, 128)
+    g16_copy_into(mut out, 192, p.c, 0, 64)
+    out
+}
+
+/// Serializes a `Groth16Proof` to Light Protocol 128-byte compressed big-endian format (`a[32] | b[64] | c[32]`).
+pub fn Groth16Proof.to_compressed(p: Groth16Proof) -> Option<[u8; 128]> {
+    let a_c = alt_bn128_g1_compress(p.a, false)?
+    let b_c = alt_bn128_g2_compress(p.b, false)?
+    let c_c = alt_bn128_g1_compress(p.c, false)?
+    let out: [u8; 128] = [0u8; 128]
+    g16_copy_into(mut out, 0, a_c, 0, 32)
+    g16_copy_into(mut out, 32, b_c, 0, 64)
+    g16_copy_into(mut out, 96, c_c, 0, 32)
+    .Some(out)
+}
+
+/// Validates every G1 and G2 point (including prime-order G2 subgroup checks) in a `Groth16Vk`.
+pub fn Groth16Vk.validate(vk: Groth16Vk) -> Result<(), Groth16Error> {
+    if vk.ic_g1.len() == 0 { return .Err(.InvalidVk) }
+    if !g16_validate_g1(vk.alpha_g1) { return .Err(.InvalidVk) }
+    if !g16_validate_g2_subgroup(vk.beta_g2) { return .Err(.InvalidVk) }
+    if !g16_validate_g2_subgroup(vk.gamma_g2) { return .Err(.InvalidVk) }
+    if !g16_validate_g2_subgroup(vk.delta_g2) { return .Err(.InvalidVk) }
+    for i in 0..vk.ic_g1.len() {
+        if !g16_validate_g1(vk.ic_g1[i]) { return .Err(.InvalidVk) }
+    }
+    .Ok(())
+}
+
+/// Verifies a BN254 Groth16 proof against `vk` and big-endian 32-byte `public_inputs`, returning
+/// `.Ok(true)` if valid, `.Ok(false)` if pairing equation fails, or `.Err(...)` on malformed inputs/points.
+///
+/// Steps performed:
+/// 1. Validates `vk.ic_g1.len() == public_inputs.len() + 1` (and `>= 1`).
+/// 2. Enforces strict canonical scalar range `x_i < r_BN254` on every public input.
+/// 3. Computes `vk_x = IC_0 + sum(x_i * IC_{i+1})` via `alt_bn128_g1_mul` and `alt_bn128_g1_add`.
+/// 4. Negates `pi_A` cleanly (`(x, (q - y) mod q)`, handling infinity).
+/// 5. Executes ONE 4-pair `alt_bn128_pairing` check:
+///    `e(-pi_A, pi_B) * e(alpha, beta) * e(vk_x, gamma) * e(pi_C, delta) == 1`.
+pub fn verify_groth16_checked(
+    vk: Groth16Vk,
+    proof: Groth16Proof,
+    public_inputs: [[u8; 32]],
+) -> Result<bool, Groth16Error> {
+    if vk.ic_g1.len() == 0 { return .Err(.InvalidVk) }
+    if vk.ic_g1.len() != public_inputs.len() + 1 { return .Err(.PublicInputCountMismatch) }
+
+    // 1. Strict BN254 Fr scalar canonicalization (< r_BN254) for every public input.
+    for i in 0..public_inputs.len() {
+        let s = g16_u256_from_be(public_inputs[i], 0)
+        if g16_u256_ge(s, BN254_FR_MODULUS) {
+            return .Err(.PublicInputOutOfField)
+        }
+    }
+
+    // 2. Compute vk_x = IC[0] + sum_{i=0..l-1} (x_i * IC[i + 1]).
+    let vk_x: [u8; 64] = vk.ic_g1[0]
+    let mul_buf: [u8; 96] = [0u8; 96]
+    let add_buf: [u8; 128] = [0u8; 128]
+    for i in 0..public_inputs.len() {
+        let s = g16_u256_from_be(public_inputs[i], 0)
+        if g16_u256_is_zero(s) {
+            if !g16_validate_g1(vk.ic_g1[i + 1]) { return .Err(.InvalidVk) }
+            continue
+        }
+        if g16_u256_is_one(s) {
+            g16_copy_into(mut add_buf, 0, vk_x, 0, 64)
+            g16_copy_into(mut add_buf, 64, vk.ic_g1[i + 1], 0, 64)
+            let .Some(sum) = alt_bn128_g1_add(add_buf, false) else {
+                return .Err(.InvalidVk)
+            }
+            vk_x = sum
+            continue
+        }
+        g16_copy_into(mut mul_buf, 0, vk.ic_g1[i + 1], 0, 64)
+        g16_copy_into(mut mul_buf, 64, public_inputs[i], 0, 32)
+        let .Some(term) = alt_bn128_g1_mul(mul_buf, false) else {
+            return .Err(.InvalidVk)
+        }
+        g16_copy_into(mut add_buf, 0, vk_x, 0, 64)
+        g16_copy_into(mut add_buf, 64, term, 0, 64)
+        let .Some(sum) = alt_bn128_g1_add(add_buf, false) else {
+            return .Err(.InvalidVk)
+        }
+        vk_x = sum
+    }
+
+    // 3. Negate pi_A cleanly on BN254 G1.
+    let .Some(neg_a) = groth16_negate_g1(proof.a) else {
+        return .Err(.InvalidG1Point)
+    }
+
+    // 4. Pack 4 pairing pairs (768 bytes BE) and verify in ONE alt_bn128_pairing call.
+    //    alt_bn128_pairing strictly validates all 4 G1 points and all 4 G2 points (including G2 subgroup checks).
+    let pairing_buf: [u8; 768] = [0u8; 768]
+    // Pair 0: (-pi_A, pi_B)
+    g16_copy_into(mut pairing_buf, 0, neg_a, 0, 64)
+    g16_copy_into(mut pairing_buf, 64, proof.b, 0, 128)
+    // Pair 1: (alpha, beta)
+    g16_copy_into(mut pairing_buf, 192, vk.alpha_g1, 0, 64)
+    g16_copy_into(mut pairing_buf, 256, vk.beta_g2, 0, 128)
+    // Pair 2: (vk_x, gamma)
+    g16_copy_into(mut pairing_buf, 384, vk_x, 0, 64)
+    g16_copy_into(mut pairing_buf, 448, vk.gamma_g2, 0, 128)
+    // Pair 3: (pi_C, delta)
+    g16_copy_into(mut pairing_buf, 576, proof.c, 0, 64)
+    g16_copy_into(mut pairing_buf, 640, vk.delta_g2, 0, 128)
+
+    let .Some(out) = alt_bn128_pairing(pairing_buf, false) else {
+        return .Err(.PairingFailed)
+    }
+    let ok = out[31] == 1
+    for i in 0..31 {
+        if out[i] != 0 { return .Ok(false) }
+    }
+    .Ok(ok)
+}
+
+/// Boolean convenience wrapper around `verify_groth16_checked` (returns `false` on any error).
+pub fn verify_groth16(vk: Groth16Vk, proof: Groth16Proof, public_inputs: [[u8; 32]]) -> bool {
+    match verify_groth16_checked(vk, proof, public_inputs) {
+        .Ok(valid) => valid,
+        .Err(_) => false,
+    }
+}
+
+/// Strictly decompresses and verifies a Light Protocol 128-byte compressed Groth16 proof in one pass.
+/// Avoids duplicating the G2 subgroup check on the valid hot path because `alt_bn128_pairing`
+/// unconditionally verifies prime-order G2 subgroup membership for all four G2 points.
+pub fn verify_groth16_compressed_checked(
+    vk: Groth16Vk,
+    proof_bytes: [u8],
+    public_inputs: [[u8; 32]],
+) -> Result<bool, Groth16Error> {
+    if proof_bytes.len() != GROTH16_PROOF_COMPRESSED_LEN { return .Err(.InvalidProofLength) }
+    let a = g16_decompress_g1_strict(proof_bytes, 0)?
+    let b = g16_decompress_g2_strict(proof_bytes, 32, false)?
+    let c = g16_decompress_g1_strict(proof_bytes, 96)?
+    let proof = Groth16Proof { a, b, c }
+    match verify_groth16_checked(vk, proof, public_inputs) {
+        .Ok(valid) => .Ok(valid),
+        .Err(err) => {
+            if err == .PairingFailed && !g16_validate_g2_subgroup(b) {
+                return .Err(.InvalidG2Subgroup)
+            }
+            .Err(err)
+        }
+    }
+}
+
+/// Boolean convenience wrapper around `verify_groth16_compressed_checked`.
+pub fn verify_groth16_compressed(
+    vk: Groth16Vk,
+    proof_bytes: [u8],
+    public_inputs: [[u8; 32]],
+) -> bool {
+    match verify_groth16_compressed_checked(vk, proof_bytes, public_inputs) {
+        .Ok(valid) => valid,
+        .Err(_) => false,
+    }
+}
+
+/// Verifies a standard 256-byte uncompressed Groth16 proof (`A[64] | B[128] | C[64]`) in one pass.
+pub fn verify_groth16_uncompressed_checked(
+    vk: Groth16Vk,
+    proof_bytes: [u8],
+    public_inputs: [[u8; 32]],
+) -> Result<bool, Groth16Error> {
+    if proof_bytes.len() != GROTH16_PROOF_UNCOMPRESSED_LEN { return .Err(.InvalidProofLength) }
+    let a: [u8; 64] = [0u8; 64]
+    let b: [u8; 128] = [0u8; 128]
+    let c: [u8; 64] = [0u8; 64]
+    g16_copy_into(mut a, 0, proof_bytes, 0, 64)
+    g16_copy_into(mut b, 0, proof_bytes, 64, 128)
+    g16_copy_into(mut c, 0, proof_bytes, 192, 64)
+    let proof = Groth16Proof { a, b, c }
+    match verify_groth16_checked(vk, proof, public_inputs) {
+        .Ok(valid) => .Ok(valid),
+        .Err(err) => {
+            if err == .PairingFailed {
+                if !g16_validate_g1(a) || !g16_validate_g1(c) { return .Err(.InvalidG1Point) }
+                if !g16_validate_g2_on_curve(b) { return .Err(.InvalidG2Point) }
+                if !g16_validate_g2_subgroup(b) { return .Err(.InvalidG2Subgroup) }
+            }
+            .Err(err)
+        }
+    }
+}
+
+/// Boolean convenience wrapper around `verify_groth16_uncompressed_checked`.
+pub fn verify_groth16_uncompressed(
+    vk: Groth16Vk,
+    proof_bytes: [u8],
+    public_inputs: [[u8; 32]],
+) -> bool {
+    match verify_groth16_uncompressed_checked(vk, proof_bytes, public_inputs) {
+        .Ok(valid) => valid,
+        .Err(_) => false,
+    }
+}

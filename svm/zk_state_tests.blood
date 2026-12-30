@@ -1,0 +1,379 @@
+/// Exhaustive unit tests for the pure-Blood Sovereign Light Protocol Poseidon Sparse Merkle Tree
+/// and `ZkStateLedger` ZK-Compression Auditor.
+namespace svm
+
+priv fn zkt_hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    out.push_hex_decoded(text)?
+    out
+}
+
+priv fn zkt_arr_from_byte(tag: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = tag.wrapping_add(i.to_u8()) }
+    out
+}
+
+priv fn zkt_canonical_leaf(val: u64) -> [u8; 32] {
+    // Hash a small scalar through Poseidon(val, val + 1) to get a realistic full 254-bit canonical Fr leaf.
+    poseidon_hash_pair(zk_u64_to_fr_be(val), zk_u64_to_fr_be(val + 1)) ?? [0u8; 32]
+}
+
+// ============================================================================
+// 1. Zero-Root Determinism Across Depths 4..=32 (Including Light V1 & V2)
+// ============================================================================
+
+test "poseidon merkle tree zero-root determinism across Light V1 (depth 26), V2 (depth 32), and configurable depths" {
+    // Out-of-range depths rejected
+    assert PoseidonMerkleTree.new(0) is .Err(.InvalidDepth)
+    assert PoseidonMerkleTree.new(3) is .Err(.InvalidDepth)
+    assert PoseidonMerkleTree.new(33) is .Err(.InvalidDepth)
+
+    let v1_a = PoseidonMerkleTree.new_v1()
+    let v1_b = PoseidonMerkleTree.new_v1()
+    let v2_a = PoseidonMerkleTree.new_v2()
+    let v2_b = PoseidonMerkleTree.new_v2()
+    let .Ok(d4) = PoseidonMerkleTree.new(4) else { assert false; return }
+
+    assert v1_a.depth() == 26 && v2_a.depth() == 32 && d4.depth() == 4
+    assert v1_a.leaf_count() == 0 && v2_a.leaf_count() == 0
+    assert std.bytes.eq(v1_a.root(), v1_b.root())
+    assert std.bytes.eq(v2_a.root(), v2_b.root())
+    assert !std.bytes.eq(v1_a.root(), v2_a.root())
+
+    // Zero-subtree tower invariant: zero_hashes[0] == 0, zero_hashes[k+1] == Poseidon(z[k], z[k]),
+    // and every shallower tree's empty root equals v2's zero_hash at that depth!
+    let .Some(z0) = v2_a.zero_hash(0) else { assert false; return }
+    assert std.bytes.eq(z0, [0u8; 32])
+    let expected = z0
+    for level in 1..33 {
+        let .Some(next) = poseidon_hash_pair(expected, expected) else { assert false; return }
+        expected = next
+        let .Some(got) = v2_a.zero_hash(level) else { assert false; return }
+        assert std.bytes.eq(got, expected)
+    }
+    let .Some(z26) = v2_a.zero_hash(26) else { assert false; return }
+    let .Some(z4) = v2_a.zero_hash(4) else { assert false; return }
+    assert std.bytes.eq(v1_a.root(), z26)
+    assert std.bytes.eq(d4.root(), z4)
+    assert v2_a.zero_hash(33) is .None
+
+    // Empty tree has initial root in its history ring and rejects out-of-bounds proofs
+    assert v1_a.is_known_root(v1_a.root())
+    assert v2_a.is_known_root(v2_a.root())
+    assert v1_a.get_proof(0) is .None
+    assert v2_a.leaf_at(0) is .None
+}
+
+// ============================================================================
+// 2. Multi-Leaf Append, Full-Tree Capacity, Manual Root Parity & Proofs (d=4, 26, 32)
+// ============================================================================
+
+test "poseidon merkle tree multi-leaf append, exact manual root parity, capacity bound, and inclusion proofs" {
+    // Exhaustive depth-4 tree (fills all 16 leaves, verifies manual Poseidon binary tree reduction)
+    let .Ok(tree4) = PoseidonMerkleTree.new(4) else { assert false; return }
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(16)
+    for i in 0u64..16 {
+        let lf = zkt_canonical_leaf(100 + i)
+        leaves.push(lf)
+        let .Ok((idx, root)) = tree4.append_leaf(lf) else { assert false; return }
+        assert idx == i
+        assert std.bytes.eq(root, tree4.root())
+        assert tree4.is_known_root(root)
+    }
+    // 17th leaf MUST be rejected with TreeFull
+    assert tree4.append_leaf(zkt_canonical_leaf(999)) == .Err(.TreeFull)
+
+    // Compute exact depth-4 root manually bottom-up and assert bit-for-bit match
+    let lvl1 = Vec.with_capacity<[u8; 32]>(8)
+    for i in 0..8 {
+        let .Some(h) = poseidon_hash_pair(leaves[2 * i], leaves[2 * i + 1]) else { assert false; return }
+        lvl1.push(h)
+    }
+    let lvl2 = Vec.with_capacity<[u8; 32]>(4)
+    for i in 0..4 {
+        let .Some(h) = poseidon_hash_pair(lvl1[2 * i], lvl1[2 * i + 1]) else { assert false; return }
+        lvl2.push(h)
+    }
+    let lvl3 = Vec.with_capacity<[u8; 32]>(2)
+    for i in 0..2 {
+        let .Some(h) = poseidon_hash_pair(lvl2[2 * i], lvl2[2 * i + 1]) else { assert false; return }
+        lvl3.push(h)
+    }
+    let .Some(manual_root) = poseidon_hash_pair(lvl3[0], lvl3[1]) else { assert false; return }
+    assert std.bytes.eq(tree4.root(), manual_root)
+
+    // Every one of the 16 leaves generates a valid stateless PoseidonProof against manual_root
+    for i in 0u64..16 {
+        let .Some(proof) = tree4.get_proof(i) else { assert false; return }
+        assert proof.leaf_index == i
+        assert proof.siblings.len() == 4
+        assert std.bytes.eq(proof.leaf, leaves[i])
+        assert std.bytes.eq(proof.root, manual_root)
+        assert verify_poseidon_proof(proof)
+    }
+
+    // Light Protocol V1 (depth 26) and V2 (depth 32) multi-leaf append & proof verification
+    let v1 = PoseidonMerkleTree.new_v1()
+    let v2 = PoseidonMerkleTree.new_v2()
+    for i in 0u64..10 {
+        let lf = zkt_canonical_leaf(1000 + i)
+        let .Ok((i1, _)) = v1.append_leaf(lf) else { assert false; return }
+        let .Ok((i2, _)) = v2.append_leaf(lf) else { assert false; return }
+        assert i1 == i && i2 == i
+    }
+    assert v1.leaf_count() == 10 && v2.leaf_count() == 10
+    for i in 0u64..10 {
+        let .Some(p1) = v1.get_proof(i) else { assert false; return }
+        let .Some(p2) = v2.get_proof(i) else { assert false; return }
+        assert p1.siblings.len() == 26 && p2.siblings.len() == 32
+        assert verify_poseidon_proof(p1)
+        assert verify_poseidon_proof(p2)
+    }
+
+    // Non-canonical leaf (>= r_BN254) rejected cleanly
+    let bn_r = zkt_hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")?
+    let bn_r_arr: [u8; 32] = [0u8; 32]
+    for i in 0..32 { bn_r_arr[i] = bn_r[i] }
+    assert v1.append_leaf(bn_r_arr) == .Err(.NonCanonicalFieldElement)
+}
+
+// ============================================================================
+// 3. 1-Bit Tamper Rejection on Leaf, Root, Every Sibling Level & Leaf Index
+// ============================================================================
+
+test "verify_poseidon_proof rejects 1-bit tamper in leaf, root, every sibling, index, and non-canonical scalars" {
+    let v1 = PoseidonMerkleTree.new_v1()
+    for i in 0u64..7 {
+        let .Ok(_) = v1.append_leaf(zkt_canonical_leaf(500 + i)) else { assert false; return }
+    }
+    let .Some(proof) = v1.get_proof(4) else { assert false; return }
+    assert verify_poseidon_proof(proof)
+
+    // 1-bit tamper of leaf
+    let bad_leaf = proof.duplicate()
+    bad_leaf.leaf[31] = bad_leaf.leaf[31] ^ 0x01
+    assert !verify_poseidon_proof(bad_leaf)
+
+    // 1-bit tamper of root
+    let bad_root = proof.duplicate()
+    bad_root.root[31] = bad_root.root[31] ^ 0x01
+    assert !verify_poseidon_proof(bad_root)
+
+    // 1-bit tamper of EVERY sibling across all 26 levels!
+    for level in 0..26 {
+        let bad_sib = proof.duplicate()
+        bad_sib.siblings[level][31] = bad_sib.siblings[level][31] ^ 0x01
+        assert !verify_poseidon_proof(bad_sib)
+    }
+
+    // Wrong leaf_index (bit flip + out-of-range >= 2^26)
+    let bad_idx1 = proof.duplicate()
+    bad_idx1.leaf_index = proof.leaf_index ^ 1
+    assert !verify_poseidon_proof(bad_idx1)
+    let bad_idx2 = proof.duplicate()
+    bad_idx2.leaf_index = 1u64 << 26
+    assert !verify_poseidon_proof(bad_idx2)
+
+    // Non-canonical BN254 Fr scalar (>= r_BN254) in leaf or sibling
+    let bn_r = zkt_hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")?
+    let bn_r_arr: [u8; 32] = [0u8; 32]
+    for i in 0..32 { bn_r_arr[i] = bn_r[i] }
+    let bad_fr = proof.duplicate()
+    bad_fr.leaf = bn_r_arr
+    assert !verify_poseidon_proof(bad_fr)
+
+    // Too-shallow proof (< 4 siblings) rejected
+    let shallow = PoseidonProof {
+        root: proof.root,
+        leaf: proof.leaf,
+        leaf_index: 0,
+        siblings: [proof.siblings[0], proof.siblings[1], proof.siblings[2]],
+    }
+    assert !verify_poseidon_proof(shallow)
+}
+
+// ============================================================================
+// 4. Exact BN254 Fr Field Reduction & Compressed Account Leaf Hashing
+// ============================================================================
+
+test "hash_compressed_account enforces exact BN254 Fr reduction and domain separation" {
+    let bn_r = zkt_hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")?
+    let bn_r_arr: [u8; 32] = [0u8; 32]
+    for i in 0..32 { bn_r_arr[i] = bn_r[i] }
+
+    // Exact modular reduction tests:
+    // r mod r == 0
+    assert std.bytes.eq(zk_reduce_fr_be(bn_r_arr), [0u8; 32])
+    // (r + 7) mod r == 7
+    let r_plus_7 = bn_r_arr
+    r_plus_7[31] = r_plus_7[31] + 7
+    assert std.bytes.eq(zk_reduce_fr_be(r_plus_7), zk_u64_to_fr_be(7))
+    // 0xff..ff (max 256-bit) reduces strictly < r (requires 5 subtractions)
+    let max_256: [u8; 32] = [0xffu8; 32]
+    let max_red = zk_reduce_fr_be(max_256)
+    assert zk_is_canonical_fr(max_red)
+    assert !std.bytes.eq(max_red, [0u8; 32])
+    // Already canonical scalar is unchanged (idempotent)
+    assert std.bytes.eq(zk_reduce_fr_be(max_red), max_red)
+
+    // Compressed account hashing with full 256-bit pubkeys (>= r_BN254) always returns canonical Fr
+    let owner = [0xffu8; 32]
+    let tree_pk = [0xeeu8; 32]
+    let addr = [0xddu8; 32]
+    let data_h = [0xccu8; 32]
+
+    let h_none = hash_compressed_account(owner, 0, tree_pk, .None, 1_000_000, data_h)
+    let h_zero_addr = hash_compressed_account(owner, 0, tree_pk, .Some([0u8; 32]), 1_000_000, data_h)
+    let h_some = hash_compressed_account(owner, 0, tree_pk, .Some(addr), 1_000_000, data_h)
+    assert zk_is_canonical_fr(h_none) && zk_is_canonical_fr(h_zero_addr) && zk_is_canonical_fr(h_some)
+
+    // Domain separation: .None vs .Some([0; 32]) MUST differ!
+    assert !std.bytes.eq(h_none, h_zero_addr)
+    assert !std.bytes.eq(h_none, h_some)
+    assert !std.bytes.eq(h_zero_addr, h_some)
+
+    // Sensitivity to every single field
+    let h_diff_owner = hash_compressed_account(zkt_arr_from_byte(1), 0, tree_pk, .Some(addr), 1_000_000, data_h)
+    let h_diff_idx = hash_compressed_account(owner, 1, tree_pk, .Some(addr), 1_000_000, data_h)
+    let h_diff_tree = hash_compressed_account(owner, 0, zkt_arr_from_byte(2), .Some(addr), 1_000_000, data_h)
+    let h_diff_lamp = hash_compressed_account(owner, 0, tree_pk, .Some(addr), 1_000_001, data_h)
+    let h_diff_data = hash_compressed_account(owner, 0, tree_pk, .Some(addr), 1_000_000, zkt_arr_from_byte(3))
+    assert !std.bytes.eq(h_some, h_diff_owner)
+    assert !std.bytes.eq(h_some, h_diff_idx)
+    assert !std.bytes.eq(h_some, h_diff_tree)
+    assert !std.bytes.eq(h_some, h_diff_lamp)
+    assert !std.bytes.eq(h_some, h_diff_data)
+
+    // Determinism
+    assert std.bytes.eq(h_some, hash_compressed_account(owner, 0, tree_pk, .Some(addr), 1_000_000, data_h))
+}
+
+// ============================================================================
+// 5. ZkStateLedger: Active Accounts, Double-Spend Nullifier Rejection & 64-Root Ring
+// ============================================================================
+
+test "ZkStateLedger tracks compressed accounts, rejects double-spend nullifiers, and rotates 64-root ring" {
+    let ledger = ZkStateLedger.new()
+    let tree_v1_id = zkt_arr_from_byte(0x10)
+    let tree_v2_id = zkt_arr_from_byte(0x20)
+    let owner_a = zkt_arr_from_byte(0xa1)
+    let owner_b = zkt_arr_from_byte(0xb2)
+    let addr_a = zkt_arr_from_byte(0xc3)
+    let data_a = zkt_arr_from_byte(0xd4)
+
+    let .Ok(init_v1_root) = ledger.register_tree_v1(tree_v1_id) else { assert false; return }
+    let .Ok(init_v2_root) = ledger.register_tree_v2(tree_v2_id) else { assert false; return }
+    assert ledger.register_tree_v1(tree_v1_id) == .Err(.TreeAlreadyExists)
+
+    // Insert compressed account 0 into V1 tree
+    let .Ok((idx0, leaf0, root_after_0)) = ledger.insert_compressed_account(
+        tree_v1_id, owner_a, .Some(addr_a), 5_000_000, data_a, 100,
+    ) else { assert false; return }
+    assert idx0 == 0
+    assert !std.bytes.eq(root_after_0, init_v1_root)
+    assert ledger.active_count() == 1 && ledger.nullified_count() == 0
+    let .Some(active0) = ledger.get_active_account(leaf0) else { assert false; return }
+    assert active0.lamports == 5_000_000 && !active0.nullified && active0.slot_created == 100
+
+    // Proof for leaf 0 verifies statelessly against root_after_0
+    let .Some(proof0) = ledger.get_proof(tree_v1_id, 0) else { assert false; return }
+    assert std.bytes.eq(proof0.root, root_after_0) && verify_poseidon_proof(proof0)
+
+    // Wrong tree ID cannot nullify account from tree_v1_id
+    assert ledger.nullify_account(tree_v2_id, leaf0, 101) == .Err(.AccountTreeMismatch)
+
+    // Nullify account 0: since it was the ONLY leaf in V1 tree, zeroing it restores exact initial empty root!
+    let .Ok((nullifier0, root_after_null0)) = ledger.nullify_account(tree_v1_id, leaf0, 102) else { assert false; return }
+    assert std.bytes.eq(root_after_null0, init_v1_root)
+    assert ledger.active_count() == 0 && ledger.nullified_count() == 1
+    assert ledger.get_active_account(leaf0) is .None
+    assert ledger.is_leaf_nullified(leaf0)
+    assert ledger.is_nullifier_spent(nullifier0)
+
+    // Double-spend attempt on the same compressed account MUST fail with DoubleSpendNullifier!
+    assert ledger.nullify_account(tree_v1_id, leaf0, 103) == .Err(.DoubleSpendNullifier)
+
+    // Test 64-entry root history ring wrap-around on a fast depth-8 tree (70 inserts -> 71 total roots)
+    let tree_ring_id = zkt_arr_from_byte(0x30)
+    let .Ok(r0) = ledger.register_tree(tree_ring_id, 8) else { assert false; return }
+    let all_roots = Vec.with_capacity<[u8; 32]>(71)
+    all_roots.push(r0)
+    for i in 0u64..70 {
+        let .Ok((idx, _, new_root)) = ledger.insert_compressed_account(
+            tree_ring_id, owner_b, .None, 1000 + i, zk_u64_to_fr_be(i), 200 + i,
+        ) else { assert false; return }
+        assert idx == i
+        all_roots.push(new_root)
+    }
+    // Oldest 7 roots (indices 0..7) MUST have been evicted from the 64-root ring
+    for i in 0..7 {
+        assert !ledger.is_known_root(tree_ring_id, all_roots[i])
+    }
+    // Newest 64 roots (indices 7..71) MUST all be present in the ring
+    for i in 7..71 {
+        assert ledger.is_known_root(tree_ring_id, all_roots[i])
+    }
+    // V2 tree remains untouched
+    assert ledger.audit_onchain_root(tree_v2_id, init_v2_root)
+}
+
+// ============================================================================
+// 6. Cryptographic Self-Audit: Match, Historical Match, 1-Bit Divergence & Unknown Tree
+// ============================================================================
+
+test "ZkStateLedger self-audit detects exact match, historical match, 1-bit divergence, and unknown tree" {
+    let ledger = ZkStateLedger.new()
+    let tree_id = zkt_arr_from_byte(0x77)
+    let unknown_tree_id = zkt_arr_from_byte(0x88)
+
+    let .Ok(empty_root) = ledger.register_tree_v2(tree_id) else { assert false; return }
+    assert ledger.audit_onchain_root(tree_id, empty_root)
+    assert ledger.audit_onchain_root_status(tree_id, empty_root) == .ExactMatch
+    assert !ledger.audit_onchain_root(unknown_tree_id, empty_root)
+    assert ledger.audit_onchain_root_status(unknown_tree_id, empty_root) == .UnknownTree
+
+    // Append 3 compressed accounts
+    let .Ok((_, leaf0, root1)) = ledger.insert_compressed_account(
+        tree_id, zkt_arr_from_byte(1), .None, 10_000, [0u8; 32], 500,
+    ) else { assert false; return }
+    let .Ok((_, leaf1, root2)) = ledger.insert_compressed_account(
+        tree_id, zkt_arr_from_byte(2), .Some(zkt_arr_from_byte(3)), 20_000, zkt_arr_from_byte(4), 501,
+    ) else { assert false; return }
+    let .Ok((_, _, root3)) = ledger.insert_compressed_account(
+        tree_id, zkt_arr_from_byte(5), .None, 30_000, zkt_arr_from_byte(6), 502,
+    ) else { assert false; return }
+
+    // Latest root -> exact match
+    assert ledger.audit_onchain_root(tree_id, root3)
+    assert ledger.audit_onchain_root_status(tree_id, root3) == .ExactMatch
+
+    // Historical roots inside the 64-root ring -> strict tip audit false, detailed status HistoricalMatch
+    assert !ledger.audit_onchain_root(tree_id, root2)
+    assert ledger.audit_onchain_root_status(tree_id, root2) == .HistoricalMatch
+    assert ledger.audit_onchain_root_status(tree_id, root1) == .HistoricalMatch
+    assert ledger.audit_onchain_root_status(tree_id, empty_root) == .HistoricalMatch
+
+    // 1-bit tamper of on-chain root -> immediate divergence detection!
+    let forged_root = root3
+    forged_root[0] = forged_root[0] ^ 0x01
+    assert !ledger.audit_onchain_root(tree_id, forged_root)
+    assert ledger.audit_onchain_root_status(tree_id, forged_root) == .Diverged
+
+    let forged_lsb = root3
+    forged_lsb[31] = forged_lsb[31] ^ 0x01
+    assert !ledger.audit_onchain_root(tree_id, forged_lsb)
+    assert ledger.audit_onchain_root_status(tree_id, forged_lsb) == .Diverged
+
+    // Nullify leaf1 and verify sovereign root updates, proof for surviving leaf0 still verifies against new root
+    let .Ok((_, root4)) = ledger.nullify_account(tree_id, leaf1, 503) else { assert false; return }
+    assert !std.bytes.eq(root4, root3)
+    assert ledger.audit_onchain_root(tree_id, root4)
+    assert !ledger.audit_onchain_root(tree_id, root3)
+    assert ledger.audit_onchain_root_status(tree_id, root3) == .HistoricalMatch
+
+    let .Some(proof_surviving) = ledger.get_proof(tree_id, 0) else { assert false; return }
+    assert std.bytes.eq(proof_surviving.leaf, leaf0)
+    assert std.bytes.eq(proof_surviving.root, root4)
+    assert verify_poseidon_proof(proof_surviving)
+}

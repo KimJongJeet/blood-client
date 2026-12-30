@@ -3,6 +3,7 @@ use crate::events::{
     EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub,
 };
 use crate::jito::is_jito_tip_account;
+use crate::proof::{FecSetProof, StoredBlockProof};
 use crate::solana::{
     parse_transaction, parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx,
 };
@@ -11,6 +12,7 @@ use crate::types::{
     COMPUTE_BUDGET_PROGRAM_ID, MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
     SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, VOTE_PROGRAM_ID,
 };
+use crate::zk::ZkWatcher;
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use bytes::{Buf, BytesMut};
@@ -30,6 +32,7 @@ pub const BTAP_TYPE_EARLY_SLOT: u8 = 2;
 pub const BTAP_TYPE_EARLY_BATCH: u8 = 3;
 pub const BTAP_TYPE_EARLY_ENTRIES: u8 = 4;
 pub const BTAP_TYPE_SLOT_ABORT: u8 = 5;
+pub const BTAP_TYPE_BLOCK_PROOF: u8 = 6;
 #[allow(dead_code)]
 pub const EARLY_ENTRIES_FLAG_FEC_RECOVERED: u8 = 1 << 0;
 #[allow(dead_code)]
@@ -44,6 +47,10 @@ const BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN: usize = 1 + 8 + 8 + 4 + 4; // 25 bytes
 const BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN: usize = 1 + 8 + 8 + 4 + 4 + 1 + 8 + 8 + 4; // 46 bytes
 // type[1] + slot[8] + parent_slot[8] + reason[1]
 const BTAP_SLOT_ABORT_PAYLOAD_LEN: usize = 1 + 8 + 8 + 1; // 18 bytes
+// type[1] + slot[8] + parent[8] + made_ms[8] + sig_count[8] + leader[32] + block_id[32] + bank_hash[32] + last_blockhash[32] + fec_count[4]
+const BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN: usize = 1 + 8 + 8 + 8 + 8 + 32 + 32 + 32 + 32 + 4; // 165 bytes
+const BTAP_BLOCK_PROOF_FEC_RECORD_LEN: usize = 32 + 64; // 96 bytes (fec_root[32] | fec_seal[64])
+const BTAP_MAX_BLOCK_PROOF_FEC_SETS: usize = 4_096;
 const BTAP_MAX_FRAME_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_HYDRATION_QUEUE: usize = 4_096;
 const SVM_ACCOUNTS_BATCH_MAX: usize = 100;
@@ -106,6 +113,7 @@ pub enum BtapFrame {
         parent_slot: u64,
         reason: u8,
     },
+    BlockProof(StoredBlockProof),
 }
 
 /// Summary produced by `process_block` for metrics and downstream stale hydration.
@@ -255,6 +263,67 @@ fn decode_btap_v2_payload(payload: &[u8]) -> Result<BtapFrame> {
                 parent_slot,
                 reason,
             })
+        }
+        BTAP_TYPE_BLOCK_PROOF => {
+            if payload.len() < BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN {
+                bail!(
+                    "BTAP BLOCK_PROOF payload shorter than {} bytes ({} bytes)",
+                    BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN,
+                    payload.len()
+                );
+            }
+            let slot = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            let parent_slot = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+            let made_ms = u64::from_le_bytes(payload[17..25].try_into().unwrap());
+            let sig_count = u64::from_le_bytes(payload[25..33].try_into().unwrap());
+            let mut leader = [0u8; 32];
+            leader.copy_from_slice(&payload[33..65]);
+            let mut block_id = [0u8; 32];
+            block_id.copy_from_slice(&payload[65..97]);
+            let mut bank_hash = [0u8; 32];
+            bank_hash.copy_from_slice(&payload[97..129]);
+            let mut last_blockhash = [0u8; 32];
+            last_blockhash.copy_from_slice(&payload[129..161]);
+            let fec_count = u32::from_le_bytes(payload[161..165].try_into().unwrap()) as usize;
+            if fec_count > BTAP_MAX_BLOCK_PROOF_FEC_SETS {
+                bail!(
+                    "BTAP BLOCK_PROOF fec_count {fec_count} exceeds cap {BTAP_MAX_BLOCK_PROOF_FEC_SETS} (slot {slot})"
+                );
+            }
+            let needed = BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN
+                .checked_add(
+                    fec_count
+                        .checked_mul(BTAP_BLOCK_PROOF_FEC_RECORD_LEN)
+                        .ok_or_else(|| anyhow!("BTAP BLOCK_PROOF fec_count overflow"))?,
+                )
+                .ok_or_else(|| anyhow!("BTAP BLOCK_PROOF payload length overflow"))?;
+            if payload.len() < needed {
+                bail!(
+                    "BTAP BLOCK_PROOF truncated: need {needed} bytes for {fec_count} FEC sets, got {} bytes (slot {slot})",
+                    payload.len()
+                );
+            }
+            let mut fec_sets = Vec::with_capacity(fec_count);
+            let mut pos = BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN;
+            for _ in 0..fec_count {
+                let mut fec_root = [0u8; 32];
+                fec_root.copy_from_slice(&payload[pos..pos + 32]);
+                let mut fec_seal = [0u8; 64];
+                fec_seal.copy_from_slice(&payload[pos + 32..pos + 96]);
+                fec_sets.push(FecSetProof { fec_root, fec_seal });
+                pos += BTAP_BLOCK_PROOF_FEC_RECORD_LEN;
+            }
+            Ok(BtapFrame::BlockProof(StoredBlockProof {
+                slot,
+                parent_slot,
+                made_ms,
+                sig_count,
+                leader,
+                block_id,
+                bank_hash,
+                last_blockhash,
+                fec_sets,
+            }))
         }
         other => bail!("unsupported BTAP frame type: {other}"),
     }
@@ -623,6 +692,7 @@ fn prepare_and_persist_block(
     block: BtapBlock,
     snapshot_active: bool,
     hub: Option<&SubscriptionHub>,
+    zk: Option<&ZkWatcher>,
 ) -> Result<PreparedBlockPublish> {
     let slot = block.slot;
     let block_time = block.block_time;
@@ -695,6 +765,11 @@ fn prepare_and_persist_block(
             });
         }
         non_vote_parsed.push(parsed);
+    }
+
+    // 1a. Feed Sovereign Light Protocol ZK-Compression Watcher from every verified block.
+    if let Some(zk_ref) = zk {
+        zk_ref.observe_block(slot, block_time, &non_vote_parsed);
     }
 
     // 1b. Feed zero-hop in-process FeeOracle AND TipFloorOracle from every indexed block,
@@ -1011,7 +1086,24 @@ pub fn process_block(
     snapshot_active: bool,
     hub: Option<Arc<SubscriptionHub>>,
 ) -> Result<BlockProcessReport> {
-    let prepared = prepare_and_persist_block(db, block, snapshot_active, hub.as_deref())?;
+    process_block_with_zk(db, block, snapshot_active, hub, None)
+}
+
+#[allow(dead_code)]
+pub fn process_block_with_zk(
+    db: &Arc<StateDb>,
+    block: BtapBlock,
+    snapshot_active: bool,
+    hub: Option<Arc<SubscriptionHub>>,
+    zk: Option<Arc<ZkWatcher>>,
+) -> Result<BlockProcessReport> {
+    let prepared = prepare_and_persist_block(
+        db,
+        block,
+        snapshot_active,
+        hub.as_deref(),
+        zk.as_deref(),
+    )?;
 
     if let (Some(hub_arc), Some(mut pending)) = (hub, prepared.publish) {
         for key in &pending.watched_need_svm {
@@ -1346,6 +1438,7 @@ struct BlockCommitterDeps {
     db: Arc<StateDb>,
     snapshot_active: Arc<AtomicBool>,
     hub: Arc<SubscriptionHub>,
+    zk: Arc<ZkWatcher>,
     hydration_queue: Arc<Mutex<StaleHydrationQueue>>,
     hydration_notify: Arc<Notify>,
     watched_svm_sem: Arc<Semaphore>,
@@ -1370,6 +1463,7 @@ fn spawn_ordered_block_committer(
             db,
             snapshot_active,
             hub,
+            zk,
             hydration_queue,
             hydration_notify,
             watched_svm_sem,
@@ -1382,8 +1476,15 @@ fn spawn_ordered_block_committer(
             let snap_busy = snapshot_active.load(Ordering::Acquire);
             let db_clone = Arc::clone(&db);
             let hub_clone = Arc::clone(&hub);
+            let zk_clone = Arc::clone(&zk);
             match tokio::task::spawn_blocking(move || {
-                prepare_and_persist_block(&db_clone, block, snap_busy, Some(hub_clone.as_ref()))
+                prepare_and_persist_block(
+                    &db_clone,
+                    block,
+                    snap_busy,
+                    Some(hub_clone.as_ref()),
+                    Some(zk_clone.as_ref()),
+                )
             })
             .await
             {
@@ -1490,6 +1591,7 @@ pub async fn run_tap_loop(
     send_key: String,
     snapshot_active: Arc<AtomicBool>,
     hub: Arc<SubscriptionHub>,
+    zk: Arc<ZkWatcher>,
 ) {
     let base = node_url.trim_end_matches('/');
     let tap_early = std::env::var("STATE_TAP_EARLY")
@@ -1534,6 +1636,7 @@ pub async fn run_tap_loop(
         db: Arc::clone(&db),
         snapshot_active: Arc::clone(&snapshot_active),
         hub: Arc::clone(&hub),
+        zk: Arc::clone(&zk),
         hydration_queue: Arc::clone(&hydration_queue),
         hydration_notify: Arc::clone(&hydration_notify),
         watched_svm_sem: Arc::clone(&watched_svm_sem),
@@ -1668,6 +1771,18 @@ pub async fn run_tap_loop(
                                         reason,
                                     } => {
                                         hub.publish_slot_abort(slot, parent_slot, reason);
+                                    }
+                                    BtapFrame::BlockProof(proof) => {
+                                        let db_proof = Arc::clone(&db);
+                                        tokio::task::spawn_blocking(move || {
+                                            if let Err(err) = db_proof.put_block_proof(&proof) {
+                                                warn!(
+                                                    slot = proof.slot,
+                                                    error = %err,
+                                                    "failed to persist BSHM BLOCK_PROOF into CF_PROOFS"
+                                                );
+                                            }
+                                        });
                                     }
                                     BtapFrame::Block(block) => {
                                         if block_tx.send(block).await.is_err() {
@@ -1813,6 +1928,19 @@ pub async fn run_tap_loop(
                                     })) => {
                                         backoff_ms = 500;
                                         hub.publish_slot_abort(slot, parent_slot, reason);
+                                    }
+                                    Ok(Some(BtapFrame::BlockProof(proof))) => {
+                                        backoff_ms = 500;
+                                        let db_proof = Arc::clone(&db);
+                                        tokio::task::spawn_blocking(move || {
+                                            if let Err(err) = db_proof.put_block_proof(&proof) {
+                                                warn!(
+                                                    slot = proof.slot,
+                                                    error = %err,
+                                                    "failed to persist HTTP BTAP BLOCK_PROOF into CF_PROOFS"
+                                                );
+                                            }
+                                        });
                                     }
                                     Ok(Some(BtapFrame::Block(block))) => {
                                         backoff_ms = 500;
@@ -2623,6 +2751,7 @@ mod tests {
             db: Arc::clone(&db),
             snapshot_active: Arc::clone(&snapshot_active),
             hub: Arc::clone(&hub),
+            zk: Arc::new(ZkWatcher::new()),
             hydration_queue: Arc::new(Mutex::new(StaleHydrationQueue::default())),
             hydration_notify: Arc::new(Notify::new()),
             watched_svm_sem: Arc::new(Semaphore::new(2)),
@@ -2768,5 +2897,107 @@ mod tests {
         bad.extend_from_slice(&(trunc.len() as u32).to_le_bytes());
         bad.extend_from_slice(&trunc);
         assert!(try_decode_btap_v2_frame(&mut bad).is_err());
+    }
+
+    #[test]
+    fn btap_v3_decodes_block_proof_type_6_and_persists_into_cf_proofs() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+
+        let leader = [0x21u8; 32];
+        let block_id = [0x32u8; 32];
+        let bank_hash = [0x43u8; 32];
+        let last_blockhash = [0x54u8; 32];
+        let fec0_root = [0x65u8; 32];
+        let fec0_seal = [0x76u8; 64];
+        let fec1_root = [0x87u8; 32];
+        let fec1_seal = [0x98u8; 64];
+
+        let mut payload = Vec::new();
+        payload.push(BTAP_TYPE_BLOCK_PROOF);
+        payload.extend_from_slice(&500_001u64.to_le_bytes());
+        payload.extend_from_slice(&500_000u64.to_le_bytes());
+        payload.extend_from_slice(&1_760_000_500_123u64.to_le_bytes());
+        payload.extend_from_slice(&412u64.to_le_bytes());
+        payload.extend_from_slice(&leader);
+        payload.extend_from_slice(&block_id);
+        payload.extend_from_slice(&bank_hash);
+        payload.extend_from_slice(&last_blockhash);
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&fec0_root);
+        payload.extend_from_slice(&fec0_seal);
+        payload.extend_from_slice(&fec1_root);
+        payload.extend_from_slice(&fec1_seal);
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(BTAP_MAGIC);
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&payload);
+
+        let decoded = try_decode_btap_v2_frame(&mut buf).unwrap().unwrap();
+        match decoded {
+            BtapFrame::BlockProof(proof) => {
+                assert_eq!(proof.slot, 500_001);
+                assert_eq!(proof.parent_slot, 500_000);
+                assert_eq!(proof.made_ms, 1_760_000_500_123);
+                assert_eq!(proof.sig_count, 412);
+                assert_eq!(proof.leader, leader);
+                assert_eq!(proof.block_id, block_id);
+                assert_eq!(proof.bank_hash, bank_hash);
+                assert_eq!(proof.last_blockhash, last_blockhash);
+                assert_eq!(proof.fec_sets.len(), 2);
+                assert_eq!(proof.fec_sets[0].fec_root, fec0_root);
+                assert_eq!(proof.fec_sets[0].fec_seal, fec0_seal);
+                assert_eq!(proof.fec_sets[1].fec_root, fec1_root);
+                assert_eq!(proof.fec_sets[1].fec_seal, fec1_seal);
+
+                db.put_block_proof(&proof).unwrap();
+                let loaded = db.get_block_proof(500_001).unwrap().unwrap();
+                assert_eq!(loaded, proof);
+            }
+            other => panic!("expected BlockProof, got {other:?}"),
+        }
+        assert!(buf.is_empty());
+
+        // Truncated FEC records must fail cleanly.
+        let mut trunc = payload;
+        trunc.pop();
+        let mut bad = BytesMut::new();
+        bad.extend_from_slice(BTAP_MAGIC);
+        bad.extend_from_slice(&(trunc.len() as u32).to_le_bytes());
+        bad.extend_from_slice(&trunc);
+        assert!(try_decode_btap_v2_frame(&mut bad).is_err());
+    }
+
+    #[test]
+    fn process_block_with_zk_observes_light_protocol_transactions() {
+        use crate::zk::{CANONICAL_V2_STATE_TREE_1, LIGHT_SYSTEM_PROGRAM_ID};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let zk = Arc::new(ZkWatcher::new());
+
+        let payer = [0x11u8; 32];
+        let light_tx = build_simple_legacy_tx(
+            0xE1,
+            payer,
+            CANONICAL_V2_STATE_TREE_1,
+            LIGHT_SYSTEM_PROGRAM_ID,
+            b"compress",
+        );
+        let block = BtapBlock {
+            slot: 600_001,
+            parent_slot: 600_000,
+            block_time: 1_760_000_601,
+            blockhash: [0xAB; 32],
+            tx_count: 1,
+            raw_txs: vec![light_tx],
+        };
+
+        process_block_with_zk(&db, block, false, None, Some(Arc::clone(&zk))).unwrap();
+        let status = zk.status_json(&db);
+        assert_eq!(status["metrics"]["totalCompressedTxs"], 1u64);
+        assert_eq!(status["metrics"]["lightSystemTxs"], 1u64);
+        assert_eq!(status["metrics"]["lastCompressedSlot"], 600_001u64);
     }
 }

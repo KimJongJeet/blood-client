@@ -48,6 +48,7 @@ interface OriginFetchResult {
   originLatencyMs: string | null;
   originSource: string | null;
   originRpcCalls: string | null;
+  originProofTier: string | null;
   originMs: number;
   cacheable: boolean;
 }
@@ -85,6 +86,17 @@ const V1_HOT_PATHS: ReadonlySet<string> = new Set([
   "/v1/shreds",
   "/v1/spec/status",
   "/v1/physics",
+  "/v1/alpenglow",
+  "/v1/bankhash",
+  "/v1/zk/status",
+]);
+
+const PROOF_ZK_READ_ONLY_RPC_METHODS: ReadonlySet<string> = new Set([
+  "blood_getProof",
+  "blood_getEpochValidators",
+  "getCompressedAccount",
+  "getCompressedAccountProof",
+  "blood_verifyGroth16",
 ]);
 
 interface MatchedV1Route {
@@ -196,6 +208,61 @@ function matchV1Route(pathname: string): MatchedV1Route | null {
     return null;
   }
 
+  if (normalized === "/v1/proof/epoch") {
+    return {
+      canonicalPath: normalized,
+      tier: "slot-hot",
+      swrMs: 5_000,
+      staleMs: 30_000,
+      l2MaxAgeSec: 0,
+    };
+  }
+
+  const proofBlockMatch = /^\/v1\/proof\/block\/([^/]+)$/.exec(normalized);
+  if (proofBlockMatch) {
+    const seg = proofBlockMatch[1];
+    if (seg.length > 0 && seg !== "." && seg !== "..") {
+      return {
+        canonicalPath: normalized,
+        tier: "immutable",
+        swrMs: V1_IMMUTABLE_SWR_MS,
+        staleMs: V1_IMMUTABLE_STALE_MS,
+        l2MaxAgeSec: V1_IMMUTABLE_L2_MAX_AGE_SEC,
+      };
+    }
+    return null;
+  }
+
+  const proofTxMatch = /^\/v1\/proof\/tx\/([^/]+)$/.exec(normalized);
+  if (proofTxMatch) {
+    const seg = proofTxMatch[1];
+    if (seg.length > 0 && seg !== "." && seg !== "..") {
+      return {
+        canonicalPath: normalized,
+        tier: "immutable",
+        swrMs: V1_IMMUTABLE_SWR_MS,
+        staleMs: V1_IMMUTABLE_STALE_MS,
+        l2MaxAgeSec: V1_IMMUTABLE_L2_MAX_AGE_SEC,
+      };
+    }
+    return null;
+  }
+
+  const proofAccountMatch = /^\/v1\/proof\/account\/([^/]+)$/.exec(normalized);
+  if (proofAccountMatch) {
+    const seg = proofAccountMatch[1];
+    if (seg.length > 0 && seg !== "." && seg !== "..") {
+      return {
+        canonicalPath: normalized,
+        tier: "slot-hot",
+        swrMs: V1_HOT_SWR_MS,
+        staleMs: V1_HOT_STALE_MS,
+        l2MaxAgeSec: 0,
+      };
+    }
+    return null;
+  }
+
   const traceMatch = /^\/v1\/trace\/([^/]+)$/.exec(normalized);
   if (traceMatch) {
     const seg = traceMatch[1];
@@ -291,12 +358,33 @@ function monotonicNowMs(): number {
   return Date.now();
 }
 
-function buildUpstreamHeaders(env?: EdgeEnv, isJsonPost = false): Headers {
+function hasBloodProofRequest(headers: Headers, rawBody?: string): boolean {
+  const hdr = headers.get("x-blood-proof");
+  if (hdr !== null) {
+    const norm = hdr.trim().toLowerCase();
+    if (norm === "1" || norm === "true") {
+      return true;
+    }
+  }
+  if (rawBody !== undefined && rawBody.includes('"bloodProof"')) {
+    return true;
+  }
+  return false;
+}
+
+function buildUpstreamHeaders(
+  env?: EdgeEnv,
+  isJsonPost = false,
+  forwardBloodProof = false,
+): Headers {
   const headers = new Headers();
   if (isJsonPost) {
     headers.set("Content-Type", "application/json");
   }
   headers.set("Accept-Encoding", "zstd, gzip");
+  if (forwardBloodProof) {
+    headers.set("x-blood-proof", "1");
+  }
 
   const secret = env?.ORIGIN_SHARED_SECRET?.trim();
   if (secret && secret.length > 0) {
@@ -469,6 +557,7 @@ export function createEdgeHandler(deps?: EdgeDeps): {
     const originLatencyMs = readOptionalHeader(originRes.headers, "x-blood-latency-ms");
     const originSource = readOptionalHeader(originRes.headers, "x-blood-source");
     const originRpcCalls = readOptionalHeader(originRes.headers, "x-blood-rpc-calls");
+    const originProofTier = readOptionalHeader(originRes.headers, "x-blood-proof-tier");
     const contentType =
       readOptionalHeader(originRes.headers, "content-type") ?? "application/json";
 
@@ -509,6 +598,7 @@ export function createEdgeHandler(deps?: EdgeDeps): {
       originLatencyMs,
       originSource,
       originRpcCalls,
+      originProofTier,
       originMs,
       cacheable,
     };
@@ -535,6 +625,7 @@ export function createEdgeHandler(deps?: EdgeDeps): {
     const originLatencyMs = readOptionalHeader(originRes.headers, "x-blood-latency-ms");
     const originSource = readOptionalHeader(originRes.headers, "x-blood-source");
     const originRpcCalls = readOptionalHeader(originRes.headers, "x-blood-rpc-calls");
+    const originProofTier = readOptionalHeader(originRes.headers, "x-blood-proof-tier");
     const contentType =
       readOptionalHeader(originRes.headers, "content-type") ?? "application/json";
 
@@ -575,6 +666,7 @@ export function createEdgeHandler(deps?: EdgeDeps): {
       originLatencyMs,
       originSource,
       originRpcCalls,
+      originProofTier,
       originMs,
       cacheable,
     };
@@ -598,6 +690,7 @@ export function createEdgeHandler(deps?: EdgeDeps): {
     const originLatencyMs = readOptionalHeader(originRes.headers, "x-blood-latency-ms");
     const originSource = readOptionalHeader(originRes.headers, "x-blood-source");
     const originRpcCalls = readOptionalHeader(originRes.headers, "x-blood-rpc-calls");
+    const originProofTier = readOptionalHeader(originRes.headers, "x-blood-proof-tier");
     const contentType =
       readOptionalHeader(originRes.headers, "content-type") ?? "application/json";
 
@@ -623,6 +716,7 @@ export function createEdgeHandler(deps?: EdgeDeps): {
       originLatencyMs,
       originSource,
       originRpcCalls,
+      originProofTier,
       originMs,
       cacheable,
     };
@@ -665,6 +759,10 @@ export function createEdgeHandler(deps?: EdgeDeps): {
           contentType:
             readOptionalHeader(originRes.headers, "content-type") ?? "application/json",
         });
+        const proofTier = readOptionalHeader(originRes.headers, "x-blood-proof-tier");
+        if (proofTier) {
+          headers.set("x-blood-proof-tier", proofTier);
+        }
         return new Response(bodyText, { status: originRes.status, headers });
       } catch {
         const originMs = measureElapsedMs(originClockStart, originPerfStart);
@@ -806,6 +904,9 @@ export function createEdgeHandler(deps?: EdgeDeps): {
         originRpcCalls: result.originRpcCalls,
         contentType: result.contentType,
       });
+      if (result.originProofTier) {
+        headers.set("x-blood-proof-tier", result.originProofTier);
+      }
       return new Response(result.body, { status: result.status, headers });
     } catch {
       if (expiredEntry) {
@@ -873,7 +974,7 @@ export function createEdgeHandler(deps?: EdgeDeps): {
       );
     }
 
-    if (!isReadOnlyRpcMethod(rpcMethod)) {
+    if (!isReadOnlyRpcMethod(rpcMethod) && !PROOF_ZK_READ_ONLY_RPC_METHODS.has(rpcMethod)) {
       const headers = buildEdgeHeaders({
         cacheStatus: "BYPASS",
         colo,
@@ -1185,16 +1286,17 @@ export function createEdgeHandler(deps?: EdgeDeps): {
   ): Promise<Response> {
     const requestNowMs = now();
     const classified = classifyRpcRequest(rawBody, requestHeaders, requestNowMs);
+    const wantsBloodProof = hasBloodProofRequest(requestHeaders, rawBody);
 
-    // Non-cacheable path (writes, simulations, bypass headers/cookies, malformed payloads).
-    if (classified.tier === "bypass" || classified.cacheKey === null) {
+    // Non-cacheable path (writes, simulations, proof-carrying RPCs, bypass headers/cookies, malformed payloads).
+    if (classified.tier === "bypass" || classified.cacheKey === null || wantsBloodProof) {
       const originClockStart = now();
       const originPerfStart = monotonicNowMs();
 
       try {
         const originRes = await fetcher(originUrl, {
           method: "POST",
-          headers: buildUpstreamHeaders(env, true),
+          headers: buildUpstreamHeaders(env, true, wantsBloodProof),
           body: rawBody,
         });
         const bodyText = await originRes.text();
@@ -1211,6 +1313,10 @@ export function createEdgeHandler(deps?: EdgeDeps): {
           contentType:
             readOptionalHeader(originRes.headers, "content-type") ?? "application/json",
         });
+        const proofTier = readOptionalHeader(originRes.headers, "x-blood-proof-tier");
+        if (proofTier) {
+          headers.set("x-blood-proof-tier", proofTier);
+        }
 
         if (
           classified.isWrite &&

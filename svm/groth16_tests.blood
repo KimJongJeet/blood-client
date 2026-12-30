@@ -1,0 +1,754 @@
+/// Exhaustive algebraic unit tests and release latency benchmark for the pure-Blood BN254 Groth16 verifier.
+namespace svm
+
+// ============================================================================
+// Test-Only BN254 Fr Field Arithmetic & Generator Constants for Genuine Proving
+// ============================================================================
+
+priv const G16T_R: [u64; 4] = [0x43e1f593f0000001, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const G16T_R_INV: u64 = 0xc2e1f593efffffff
+priv const G16T_R_R1: [u64; 4] = [0xac96341c4ffffffb, 0x36fc76959f60cd29, 0x666ea36f7879462e, 0x0e0a77c19a07df2f]
+priv const G16T_R_R2: [u64; 4] = [0x1bb8e645ae216da7, 0x53fe3ab1e35c59e3, 0x8c49833d53bb8085, 0x0216d0b17f4e44a5]
+priv const G16T_R_M2: [u64; 4] = [0x43e1f593efffffff, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const G16T_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+priv const G16T_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+
+priv const G16T_G1_HEX: str = "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+priv const G16T_G1_NEG_HEX: str = "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+priv const G16T_G2_HEX: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+priv const G16T_G2_BAD_SUBGROUP_HEX: str = "000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000022b76c179599bb92a963dac85546a005a777f7c13f6a7b75d5918b6b5808f5fde101f7278419308b95099eca02dcee0c5381f4d26d1d62313f057167f064101ce"
+
+priv fn g16t_hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    out.push_hex_decoded(text)?
+    out
+}
+
+priv fn g16t_u256_ge(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] >= b[0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn g16t_adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (s, c) = std.u64.carrying_add(a, b, carry != 0)
+    (s, if c { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn g16t_sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (d, w) = std.u64.borrowing_sub(a, b, borrow != 0)
+    (d, if w { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn g16t_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p = a.mul_wide(b)
+    let (lo1, c1) = std.u64.carrying_add(p.lo, acc, false)
+    let (lo2, c2) = std.u64.carrying_add(lo1, carry, false)
+    let hi = p.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+    (lo2, hi)
+}
+
+@overflow(wrap)
+priv fn g16t_add_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (s0, c) = g16t_adc(a[0], b[0], 0)
+    let (s1, c) = g16t_adc(a[1], b[1], c)
+    let (s2, c) = g16t_adc(a[2], b[2], c)
+    let (s3, c) = g16t_adc(a[3], b[3], c)
+    ([s0, s1, s2, s3], c)
+}
+
+@overflow(wrap)
+priv fn g16t_sub_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, w) = g16t_sbb(a[0], b[0], 0)
+    let (d1, w) = g16t_sbb(a[1], b[1], w)
+    let (d2, w) = g16t_sbb(a[2], b[2], w)
+    let (d3, w) = g16t_sbb(a[3], b[3], w)
+    ([d0, d1, d2, d3], w)
+}
+
+@overflow(wrap)
+priv fn g16t_fr_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s, c) = g16t_add_raw(a, b)
+    if c != 0 || g16t_u256_ge(s, G16T_R) { g16t_sub_raw(s, G16T_R).0 } else { s }
+}
+
+@overflow(wrap)
+priv fn g16t_fr_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d, w) = g16t_sub_raw(a, b)
+    if w != 0 { g16t_add_raw(d, G16T_R).0 } else { d }
+}
+
+@overflow(wrap)
+priv fn g16t_fr_mont_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let t3: u64 = 0
+    let t4: u64 = 0
+    for i in 0..4 {
+        let ai = a[i]
+        let (n0, c) = g16t_mac(t0, ai, b[0], 0)
+        let (n1, c) = g16t_mac(t1, ai, b[1], c)
+        let (n2, c) = g16t_mac(t2, ai, b[2], c)
+        let (n3, c) = g16t_mac(t3, ai, b[3], c)
+        let (n4, t5) = g16t_adc(t4, c, 0)
+
+        let u = n0 * G16T_R_INV
+        let (_, k) = g16t_mac(n0, u, G16T_R[0], 0)
+        let (r0, k) = g16t_mac(n1, u, G16T_R[1], k)
+        let (r1, k) = g16t_mac(n2, u, G16T_R[2], k)
+        let (r2, k) = g16t_mac(n3, u, G16T_R[3], k)
+        let (r3, c2) = g16t_adc(n4, k, 0)
+        t0 = r0; t1 = r1; t2 = r2; t3 = r3; t4 = t5 + c2
+    }
+    let res = [t0, t1, t2, t3]
+    if t4 != 0 || g16t_u256_ge(res, G16T_R) { g16t_sub_raw(res, G16T_R).0 } else { res }
+}
+
+priv fn g16t_fr_to_mont(a: [u64; 4]) -> [u64; 4] { g16t_fr_mont_mul(a, G16T_R_R2) }
+priv fn g16t_fr_from_mont(a: [u64; 4]) -> [u64; 4] { g16t_fr_mont_mul(a, G16T_ONE) }
+
+priv fn g16t_fr_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    g16t_fr_from_mont(g16t_fr_mont_mul(g16t_fr_to_mont(a), g16t_fr_to_mont(b)))
+}
+
+priv fn g16t_fr_inv(a: [u64; 4]) -> [u64; 4] {
+    let base = g16t_fr_to_mont(a)
+    let res = G16T_R_R1
+    let started = false
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = G16T_R_M2[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            let set = ((w >> bit) & 1) == 1
+            if started {
+                res = g16t_fr_mont_mul(res, res)
+                if set { res = g16t_fr_mont_mul(res, base) }
+            } else if set {
+                res = base
+                started = true
+            }
+        }
+    }
+    g16t_fr_from_mont(res)
+}
+
+priv fn g16t_fr_u64(v: u64) -> [u64; 4] { [v, 0u64, 0u64, 0u64] }
+
+priv fn g16t_fr_to_be(x: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0, x[3].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, 8, x[2].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, 16, x[1].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, 24, x[0].swap_bytes())
+    out
+}
+
+priv fn g16t_g1_mul_gen(s: [u64; 4]) -> [u8; 64] fails { std.Malformed } {
+    let g1 = g16t_hex(G16T_G1_HEX)?
+    let buf: [u8; 96] = [0u8; 96]
+    for i in 0..64 { buf[i] = g1[i] }
+    let s_be = g16t_fr_to_be(s)
+    for i in 0..32 { buf[64 + i] = s_be[i] }
+    alt_bn128_g1_mul(buf, false) ?? [0u8; 64]
+}
+
+priv fn g16t_g2_mul_gen(s: [u64; 4]) -> [u8; 128] fails { std.Malformed } {
+    let g2 = g16t_hex(G16T_G2_HEX)?
+    let buf: [u8; 160] = [0u8; 160]
+    for i in 0..128 { buf[i] = g2[i] }
+    let s_be = g16t_fr_to_be(s)
+    for i in 0..32 { buf[128 + i] = s_be[i] }
+    alt_bn128_g2_mul(buf, false) ?? [0u8; 128]
+}
+
+/// Constructs a genuine mathematically valid BN254 Groth16 `(vk, proof, public_inputs_be)`
+/// directly from trapdoor scalars `(alpha, beta, gamma, delta, r, s, a, b)`, `ic_scalars`
+/// (length `pub_scalars.len() + 1`), and `pub_scalars`:
+///   `pi_A = [alpha + a + r * delta] G1`
+///   `pi_B = [beta + b + s * delta] G2`
+///   `vk_x = [IC_0 + sum(x_i * IC_{i+1})] G1`
+///   `pi_C = [(A_exp * B_exp - alpha * beta - K * gamma) * delta^{-1}] G1`
+priv fn g16t_synth_groth16(
+    alpha: [u64; 4],
+    beta: [u64; 4],
+    gamma: [u64; 4],
+    delta: [u64; 4],
+    r_blind: [u64; 4],
+    s_blind: [u64; 4],
+    a_wit: [u64; 4],
+    b_wit: [u64; 4],
+    ic_scalars: [[u64; 4]],
+    pub_scalars: [[u64; 4]],
+) -> (Groth16Vk, Groth16Proof, Vec<[u8; 32]>) fails { std.Malformed } {
+    let alpha_g1 = g16t_g1_mul_gen(alpha)?
+    let beta_g2 = g16t_g2_mul_gen(beta)?
+    let gamma_g2 = g16t_g2_mul_gen(gamma)?
+    let delta_g2 = g16t_g2_mul_gen(delta)?
+
+    let ic_g1 = Vec.with_capacity<[u8; 64]>(ic_scalars.len())
+    for i in 0..ic_scalars.len() {
+        ic_g1.push(g16t_g1_mul_gen(ic_scalars[i])?)
+    }
+
+    let k_exp = ic_scalars[0]
+    let inputs_be = Vec.with_capacity<[u8; 32]>(pub_scalars.len())
+    for i in 0..pub_scalars.len() {
+        k_exp = g16t_fr_add(k_exp, g16t_fr_mul(pub_scalars[i], ic_scalars[i + 1]))
+        inputs_be.push(g16t_fr_to_be(pub_scalars[i]))
+    }
+
+    let a_exp = g16t_fr_add(g16t_fr_add(alpha, a_wit), g16t_fr_mul(r_blind, delta))
+    let b_exp = g16t_fr_add(g16t_fr_add(beta, b_wit), g16t_fr_mul(s_blind, delta))
+    let lhs = g16t_fr_mul(a_exp, b_exp)
+    let rhs_known = g16t_fr_add(g16t_fr_mul(alpha, beta), g16t_fr_mul(k_exp, gamma))
+    let c_exp = g16t_fr_mul(g16t_fr_sub(lhs, rhs_known), g16t_fr_inv(delta))
+
+    let proof = Groth16Proof {
+        a: g16t_g1_mul_gen(a_exp)?,
+        b: g16t_g2_mul_gen(b_exp)?,
+        c: g16t_g1_mul_gen(c_exp)?,
+    }
+    let vk = Groth16Vk {
+        alpha_g1,
+        beta_g2,
+        gamma_g2,
+        delta_g2,
+        ic_g1: move ic_g1,
+    }
+    (move vk, move proof, move inputs_be)
+}
+
+// ============================================================================
+// 1. Genuine Trapdoor Proofs for 0, 1, 2, and 4 Public Inputs (256B & 128B)
+// ============================================================================
+
+test "groth16 verifies genuine BN254 proofs for 0, 1, 2, and 4 public inputs (uncompressed 256B and Light 128B compressed)" {
+    // Full 254-bit BN254 Fr trapdoor scalars (non-trivial across all 4 limbs)
+    let alpha: [u64; 4] = [0x1122334455667789, 0x99aabbccddeeff01, 0x13579bdf2468ace0, 0x1029384756102938]
+    let beta:  [u64; 4] = [0xfedcba9876543211, 0x123456789abcdef0, 0x0fedcba987654321, 0x2019283746556473]
+    let gamma: [u64; 4] = [0x7777777777777777, 0x8888888888888888, 0x9999999999999999, 0x0aaaaaaaaaaaaaaa]
+    let delta: [u64; 4] = [0x3141592653589793, 0x2384626433832795, 0x0288419716939937, 0x1510582097494459]
+    let r_b:   [u64; 4] = [0xdeadbeefcafebabe, 0x0102030405060708, 0x1112131415161718, 0x05060708090a0b0c]
+    let s_b:   [u64; 4] = [0x2718281828459045, 0x2353602874713526, 0x6249775724709369, 0x0995957496696762]
+    let a_w:   [u64; 4] = [0x4242424242424242, 0x1010101010101010, 0x2020202020202020, 0x0102030405060708]
+    let b_w:   [u64; 4] = [0x9988776655443322, 0x33445566778899aa, 0xbbccddeeff001122, 0x1213141516171819]
+
+    let ic_all: [[u64; 4]; 5] = [
+        [0x0000000000000007, 0x1111111111111111, 0x2222222222222222, 0x0333333333333333],
+        [0x0000000000000013, 0x4444444444444444, 0x5555555555555555, 0x0666666666666666],
+        [0x0000000000000029, 0x7777777777777777, 0x8888888888888888, 0x0999999999999999],
+        [0x0000000000000053, 0xaaaaaaaaaaaaaaaa, 0xbbbbbbbbbbbbbbbb, 0x0ccccccccccccccc],
+        [0x0000000000000097, 0xdddddddddddddddd, 0xeeeeeeeeeeeeeeee, 0x1111111111111111],
+    ]
+
+    // Case 1: 0 public inputs
+    let (vk0, p0, in0) = g16t_synth_groth16(alpha, beta, gamma, delta, r_b, s_b, a_w, b_w, [ic_all[0]], [])?
+    assert vk0.validate() == .Ok(())
+    assert verify_groth16(vk0, p0, in0)
+    let u0 = p0.to_uncompressed()
+    assert verify_groth16_uncompressed(vk0, u0, in0)
+    let .Some(c0) = p0.to_compressed() else { assert false; return }
+    assert verify_groth16_compressed(vk0, c0, in0)
+    let .Ok(p0_round) = Groth16Proof.from_compressed(c0) else { assert false; return }
+    assert std.bytes.eq(p0_round.a, p0.a) && std.bytes.eq(p0_round.b, p0.b) && std.bytes.eq(p0_round.c, p0.c)
+
+    // Case 2: 1 public input (large 254-bit canonical Fr scalar)
+    let x_big: [u64; 4] = [0x43e1f593f0000000, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029] // r - 1!
+    let (vk1, p1, in1) = g16t_synth_groth16(alpha, beta, gamma, delta, r_b, s_b, a_w, b_w, [ic_all[0], ic_all[1]], [x_big])?
+    assert verify_groth16(vk1, p1, in1)
+    assert verify_groth16_uncompressed(vk1, p1.to_uncompressed(), in1)
+    let .Some(c1) = p1.to_compressed() else { assert false; return }
+    assert verify_groth16_compressed(vk1, c1, in1)
+
+    // Case 3: 2 public inputs (includes 0 and 1 edge-case scalars!)
+    let (vk2, p2, in2) = g16t_synth_groth16(
+        alpha, beta, gamma, delta, r_b, s_b, a_w, b_w,
+        [ic_all[0], ic_all[1], ic_all[2]],
+        [G16T_ZERO, G16T_ONE],
+    )?
+    assert verify_groth16(vk2, p2, in2)
+    assert verify_groth16_uncompressed(vk2, p2.to_uncompressed(), in2)
+    let .Some(c2) = p2.to_compressed() else { assert false; return }
+    assert verify_groth16_compressed(vk2, c2, in2)
+
+    // Case 4: 4 public inputs (Light Protocol batched state-root + nullifier + tx-hash + address-root pattern)
+    let pub4: [[u64; 4]; 4] = [
+        g16t_fr_u64(42),
+        g16t_fr_u64(1_000_000_007),
+        [0x0123456789abcdef, 0xfedcba9876543210, 0x1122334455667788, 0x2000000000000001],
+        x_big,
+    ]
+    let (vk4, p4, in4) = g16t_synth_groth16(alpha, beta, gamma, delta, r_b, s_b, a_w, b_w, ic_all, pub4)?
+    assert vk4.validate() == .Ok(())
+    assert verify_groth16(vk4, p4, in4)
+    let u4 = p4.to_uncompressed()
+    assert verify_groth16_uncompressed(vk4, u4, in4)
+    let .Some(c4) = p4.to_compressed() else { assert false; return }
+    assert verify_groth16_compressed(vk4, c4, in4)
+    let .Ok(p4_from_u) = Groth16Proof.from_uncompressed(u4) else { assert false; return }
+    let .Ok(p4_from_c) = Groth16Proof.from_compressed(c4) else { assert false; return }
+    assert verify_groth16(vk4, p4_from_u, in4) && verify_groth16(vk4, p4_from_c, in4)
+}
+
+// ============================================================================
+// 2. End-to-End R1CS -> QAP Groth16 Circuit Proof (w1 * w2 = x1, w1 + w2 = x2)
+// ============================================================================
+
+test "groth16 verifies genuine R1CS-to-QAP circuit proof and rejects wrong public outputs" {
+    // Toxic waste setup scalars
+    let tau = g16t_fr_u64(999_983)
+    let alpha = g16t_fr_u64(104_729)
+    let beta = g16t_fr_u64(224_737)
+    let gamma = g16t_fr_u64(350_377)
+    let delta = g16t_fr_u64(479_909)
+    let r_b = g16t_fr_u64(611_953)
+    let s_b = g16t_fr_u64(746_773)
+
+    // Lagrange basis on {1, 2} at tau: L1(tau) = 2 - tau, L2(tau) = tau - 1, t(tau) = (tau - 1)(tau - 2)
+    let one = G16T_ONE
+    let two = g16t_fr_u64(2)
+    let l1 = g16t_fr_sub(two, tau)
+    let l2 = g16t_fr_sub(tau, one)
+    let t_tau = g16t_fr_mul(l2, g16t_fr_sub(tau, two))
+
+    // Wire polynomials evaluated at tau for:
+    //   constraint 1: w1 * w2 = x1
+    //   constraint 2: (w1 + w2) * 1 = x2
+    // Wire 0 (const 1): u0 = 0, v0 = L2, w0 = 0
+    // Wire 1 (pub  x1): u1 = 0, v1 = 0,  w1 = L1
+    // Wire 2 (pub  x2): u2 = 0, v2 = 0,  w2 = L2
+    // Wire 3 (priv w1): u3 = 1, v3 = 0,  w3 = 0
+    // Wire 4 (priv w2): u4 = L2, v4 = L1, w4 = 0
+    let inv_gamma = g16t_fr_inv(gamma)
+    let inv_delta = g16t_fr_inv(delta)
+    let ic0_s = g16t_fr_mul(g16t_fr_mul(alpha, l2), inv_gamma)
+    let ic1_s = g16t_fr_mul(l1, inv_gamma)
+    let ic2_s = g16t_fr_mul(l2, inv_gamma)
+    let priv3_s = g16t_fr_mul(beta, inv_delta)
+    let priv4_s = g16t_fr_mul(g16t_fr_add(g16t_fr_mul(beta, l2), g16t_fr_mul(alpha, l1)), inv_delta)
+
+    let vk = Groth16Vk {
+        alpha_g1: g16t_g1_mul_gen(alpha)?,
+        beta_g2: g16t_g2_mul_gen(beta)?,
+        gamma_g2: g16t_g2_mul_gen(gamma)?,
+        delta_g2: g16t_g2_mul_gen(delta)?,
+        ic_g1: [g16t_g1_mul_gen(ic0_s)?, g16t_g1_mul_gen(ic1_s)?, g16t_g1_mul_gen(ic2_s)?],
+    }
+
+    // Private witness w1 = 7919, w2 = 12347 => public outputs x1 = 97775893, x2 = 20266
+    let w1 = g16t_fr_u64(7919)
+    let w2 = g16t_fr_u64(12347)
+    let x1 = g16t_fr_mul(w1, w2)
+    let x2 = g16t_fr_add(w1, w2)
+
+    // Prover evaluates A(tau), B(tau), quotient h = w2 * (1 - w2)
+    let a_tau = g16t_fr_add(w1, g16t_fr_mul(w2, l2))
+    let b_tau = g16t_fr_add(l2, g16t_fr_mul(w2, l1))
+    let h_poly = g16t_fr_mul(w2, g16t_fr_sub(one, w2))
+
+    let a_exp = g16t_fr_add(g16t_fr_add(alpha, a_tau), g16t_fr_mul(r_b, delta))
+    let b_exp = g16t_fr_add(g16t_fr_add(beta, b_tau), g16t_fr_mul(s_b, delta))
+    let wit_term = g16t_fr_add(g16t_fr_mul(w1, priv3_s), g16t_fr_mul(w2, priv4_s))
+    let h_term = g16t_fr_mul(g16t_fr_mul(h_poly, t_tau), inv_delta)
+    let blind_term = g16t_fr_sub(
+        g16t_fr_add(g16t_fr_mul(s_b, a_exp), g16t_fr_mul(r_b, b_exp)),
+        g16t_fr_mul(g16t_fr_mul(r_b, s_b), delta),
+    )
+    let c_exp = g16t_fr_add(g16t_fr_add(wit_term, h_term), blind_term)
+
+    let proof = Groth16Proof {
+        a: g16t_g1_mul_gen(a_exp)?,
+        b: g16t_g2_mul_gen(b_exp)?,
+        c: g16t_g1_mul_gen(c_exp)?,
+    }
+    let pub_ok: [[u8; 32]; 2] = [g16t_fr_to_be(x1), g16t_fr_to_be(x2)]
+    assert verify_groth16(vk, proof, pub_ok)
+    let .Some(comp) = proof.to_compressed() else { assert false; return }
+    assert verify_groth16_compressed(vk, comp, pub_ok)
+
+    // Wrong public product (x1 + 1) or wrong public sum (x2 + 1) MUST fail
+    let pub_bad_x1: [[u8; 32]; 2] = [g16t_fr_to_be(g16t_fr_add(x1, one)), g16t_fr_to_be(x2)]
+    let pub_bad_x2: [[u8; 32]; 2] = [g16t_fr_to_be(x1), g16t_fr_to_be(g16t_fr_add(x2, one))]
+    assert !verify_groth16(vk, proof, pub_bad_x1)
+    assert !verify_groth16_compressed(vk, comp, pub_bad_x2)
+}
+
+// ============================================================================
+// 3. 1-Bit Tamper Rejection Across A, B, C, and Every Public Input
+// ============================================================================
+
+test "groth16 rejects every 1-bit tamper of A, B, C, and public inputs (uncompressed and compressed)" {
+    let alpha = g16t_fr_u64(11111)
+    let beta = g16t_fr_u64(22222)
+    let gamma = g16t_fr_u64(33333)
+    let delta = g16t_fr_u64(44444)
+    let r_b = g16t_fr_u64(55555)
+    let s_b = g16t_fr_u64(66666)
+    let a_w = g16t_fr_u64(77777)
+    let b_w = g16t_fr_u64(88888)
+    let ics: [[u64; 4]; 5] = [g16t_fr_u64(101), g16t_fr_u64(202), g16t_fr_u64(303), g16t_fr_u64(404), g16t_fr_u64(505)]
+    let pubs: [[u64; 4]; 4] = [g16t_fr_u64(17), g16t_fr_u64(29), g16t_fr_u64(43), g16t_fr_u64(71)]
+
+    let (vk, proof, inputs) = g16t_synth_groth16(alpha, beta, gamma, delta, r_b, s_b, a_w, b_w, ics, pubs)?
+    let uncomp = proof.to_uncompressed()
+    let .Some(comp) = proof.to_compressed() else { assert false; return }
+    assert verify_groth16_uncompressed(vk, uncomp, inputs)
+    assert verify_groth16_compressed(vk, comp, inputs)
+
+    // 1-bit flip in uncompressed A (byte 31 LSB), B (byte 95 LSB), C (byte 223 LSB)
+    let u_bad_a = uncomp; u_bad_a[31] = u_bad_a[31] ^ 0x01
+    assert !verify_groth16_uncompressed(vk, u_bad_a, inputs)
+    let u_bad_b = uncomp; u_bad_b[95] = u_bad_b[95] ^ 0x01
+    assert !verify_groth16_uncompressed(vk, u_bad_b, inputs)
+    let u_bad_c = uncomp; u_bad_c[223] = u_bad_c[223] ^ 0x01
+    assert !verify_groth16_uncompressed(vk, u_bad_c, inputs)
+
+    // 1-bit sign flip (0x80 bit!) in compressed A, B, C — produces VALID opposite-sign curve points that MUST fail pairing!
+    let c_flip_a = comp; c_flip_a[0] = c_flip_a[0] ^ 0x80
+    assert !verify_groth16_compressed(vk, c_flip_a, inputs)
+    let c_flip_b = comp; c_flip_b[32] = c_flip_b[32] ^ 0x80
+    assert !verify_groth16_compressed(vk, c_flip_b, inputs)
+    let c_flip_c = comp; c_flip_c[96] = c_flip_c[96] ^ 0x80
+    assert !verify_groth16_compressed(vk, c_flip_c, inputs)
+
+    // 1-bit flip in compressed payload bytes of A, B, C
+    let c_bad_a = comp; c_bad_a[31] = c_bad_a[31] ^ 0x01
+    assert !verify_groth16_compressed(vk, c_bad_a, inputs)
+    let c_bad_b = comp; c_bad_b[63] = c_bad_b[63] ^ 0x01
+    assert !verify_groth16_compressed(vk, c_bad_b, inputs)
+    let c_bad_c = comp; c_bad_c[127] = c_bad_c[127] ^ 0x01
+    assert !verify_groth16_compressed(vk, c_bad_c, inputs)
+
+    // 1-bit flip in EVERY public input (both LSB and higher bit)
+    for i in 0..4 {
+        let bad_inputs = Vec.with_capacity<[u8; 32]>(4)
+        for j in 0..4 { bad_inputs.push(inputs[j]) }
+        bad_inputs[i][31] = bad_inputs[i][31] ^ 0x01
+        assert verify_groth16_checked(vk, proof, bad_inputs) == .Ok(false)
+        assert !verify_groth16_compressed(vk, comp, bad_inputs)
+    }
+
+    // Valid on-curve wrong points (A + G1, B + G2, C + G1) MUST fail with .Ok(false) (pairing != 1)
+    let g1 = g16t_g1_mul_gen(G16T_ONE)?
+    let g2 = g16t_g2_mul_gen(G16T_ONE)?
+    let add_a: [u8; 128] = [0u8; 128]
+    for i in 0..64 { add_a[i] = proof.a[i]; add_a[64 + i] = g1[i] }
+    let .Some(a_plus_g1) = alt_bn128_g1_add(add_a, false) else { assert false; return }
+    assert verify_groth16_checked(vk, Groth16Proof { a: a_plus_g1, b: proof.b, c: proof.c }, inputs) == .Ok(false)
+
+    let add_b: [u8; 256] = [0u8; 256]
+    for i in 0..128 { add_b[i] = proof.b[i]; add_b[128 + i] = g2[i] }
+    let .Some(b_plus_g2) = alt_bn128_g2_add(add_b, false) else { assert false; return }
+    assert verify_groth16_checked(vk, Groth16Proof { a: proof.a, b: b_plus_g2, c: proof.c }, inputs) == .Ok(false)
+
+    let add_c: [u8; 128] = [0u8; 128]
+    for i in 0..64 { add_c[i] = proof.c[i]; add_c[64 + i] = g1[i] }
+    let .Some(c_plus_g1) = alt_bn128_g1_add(add_c, false) else { assert false; return }
+    assert verify_groth16_checked(vk, Groth16Proof { a: proof.a, b: proof.b, c: c_plus_g1 }, inputs) == .Ok(false)
+}
+
+// ============================================================================
+// 4. Strict Public-Input Scalar Range Validation (Anti-Field-Aliasing)
+// ============================================================================
+
+test "groth16 rejects public inputs >= r_BN254 (r aliasing 0, r+1 aliasing 1, max u256) and count mismatch" {
+    let alpha = g16t_fr_u64(31415)
+    let beta = g16t_fr_u64(92653)
+    let gamma = g16t_fr_u64(58979)
+    let delta = g16t_fr_u64(32384)
+    let r_b = g16t_fr_u64(62643)
+    let s_b = g16t_fr_u64(38327)
+    let a_w = g16t_fr_u64(95028)
+    let b_w = g16t_fr_u64(84197)
+
+    let (vk, proof, inputs) = g16t_synth_groth16(
+        alpha, beta, gamma, delta, r_b, s_b, a_w, b_w,
+        [g16t_fr_u64(11), g16t_fr_u64(22), g16t_fr_u64(33)],
+        [G16T_ZERO, G16T_ONE],
+    )?
+    let .Some(comp) = proof.to_compressed() else { assert false; return }
+    assert verify_groth16(vk, proof, inputs)
+
+    // r_BN254 aliases 0 modulo r -> MUST be rejected strictly!
+    let r_be = g16t_fr_to_be(G16T_R)
+    assert !groth16_scalar_is_canonical(r_be)
+    let alias_zero: [[u8; 32]; 2] = [r_be, inputs[1]]
+    assert verify_groth16_checked(vk, proof, alias_zero) == .Err(.PublicInputOutOfField)
+    assert !verify_groth16(vk, proof, alias_zero)
+    assert !verify_groth16_compressed(vk, comp, alias_zero)
+
+    // r_BN254 + 1 aliases 1 modulo r -> MUST be rejected strictly!
+    let r_plus_1_be = r_be
+    r_plus_1_be[31] = r_plus_1_be[31] + 1
+    assert !groth16_scalar_is_canonical(r_plus_1_be)
+    let alias_one: [[u8; 32]; 2] = [inputs[0], r_plus_1_be]
+    assert verify_groth16_checked(vk, proof, alias_one) == .Err(.PublicInputOutOfField)
+    assert !verify_groth16(vk, proof, alias_one)
+
+    // 0xff..ff -> MUST be rejected strictly!
+    let max_u256: [u8; 32] = [0xffu8; 32]
+    assert verify_groth16_checked(vk, proof, [max_u256, inputs[1]]) == .Err(.PublicInputOutOfField)
+
+    // r_BN254 - 1 is canonical
+    let r_minus_1_be = r_be
+    r_minus_1_be[31] = r_minus_1_be[31] - 1
+    assert groth16_scalar_is_canonical(r_minus_1_be)
+
+    // Public input count mismatch (1 or 3 instead of 2) and empty ic_g1
+    assert verify_groth16_checked(vk, proof, [inputs[0]]) == .Err(.PublicInputCountMismatch)
+    assert verify_groth16_checked(vk, proof, [inputs[0], inputs[1], inputs[0]]) == .Err(.PublicInputCountMismatch)
+    let empty_vk = Groth16Vk {
+        alpha_g1: vk.alpha_g1,
+        beta_g2: vk.beta_g2,
+        gamma_g2: vk.gamma_g2,
+        delta_g2: vk.delta_g2,
+        ic_g1: [],
+    }
+    assert verify_groth16_checked(empty_vk, proof, []) == .Err(.InvalidVk)
+}
+
+// ============================================================================
+// 5. Malformed Encodings, Non-Curve Points, Canonical < q, and G2 Subgroup Checks
+// ============================================================================
+
+test "groth16 rejects non-curve points, >= q coordinates, bad compression flags, and off-subgroup G2 points" {
+    let alpha = g16t_fr_u64(5)
+    let beta = g16t_fr_u64(7)
+    let gamma = g16t_fr_u64(11)
+    let delta = g16t_fr_u64(13)
+    let (vk, proof, inputs) = g16t_synth_groth16(
+        alpha, beta, gamma, delta, g16t_fr_u64(17), g16t_fr_u64(19), g16t_fr_u64(23), g16t_fr_u64(29),
+        [g16t_fr_u64(31)],
+        [],
+    )?
+    let uncomp = proof.to_uncompressed()
+    let .Some(comp) = proof.to_compressed() else { assert false; return }
+
+    // Wrong byte lengths
+    assert Groth16Proof.from_compressed(Vec.filled<u8>(127, 0)) is .Err(.InvalidProofLength)
+    assert Groth16Proof.from_compressed(Vec.filled<u8>(129, 0)) is .Err(.InvalidProofLength)
+    assert Groth16Proof.from_uncompressed(Vec.filled<u8>(255, 0)) is .Err(.InvalidProofLength)
+    assert Groth16Proof.from_uncompressed(Vec.filled<u8>(257, 0)) is .Err(.InvalidProofLength)
+
+    // Invalid 0xC0 compression flag in A, B, and C
+    let bad_c0_a = comp; bad_c0_a[0] = bad_c0_a[0] | 0xc0
+    assert Groth16Proof.from_compressed(bad_c0_a) is .Err(.InvalidCompressedG1)
+    assert !verify_groth16_compressed(vk, bad_c0_a, inputs)
+    let bad_c0_b = comp; bad_c0_b[32] = bad_c0_b[32] | 0xc0
+    assert Groth16Proof.from_compressed(bad_c0_b) is .Err(.InvalidCompressedG2)
+    let bad_c0_c = comp; bad_c0_c[96] = bad_c0_c[96] | 0xc0
+    assert Groth16Proof.from_compressed(bad_c0_c) is .Err(.InvalidCompressedG1)
+
+    // Non-canonical infinity (0x40 flag with non-zero trailing payload byte)
+    let noncanon_inf_a = comp
+    for i in 0..32 { noncanon_inf_a[i] = 0 }
+    noncanon_inf_a[0] = 0x40
+    noncanon_inf_a[31] = 0x01
+    assert Groth16Proof.from_compressed(noncanon_inf_a) is .Err(.InvalidCompressedG1)
+    let noncanon_inf_b = comp
+    for i in 32..96 { noncanon_inf_b[i] = 0 }
+    noncanon_inf_b[32] = 0x40
+    noncanon_inf_b[95] = 0x01
+    assert Groth16Proof.from_compressed(noncanon_inf_b) is .Err(.InvalidCompressedG2)
+
+    // Compressed x == BN254_FQ (>= q) in A and B
+    let fq_be = g16t_fr_to_be(BN254_FQ_MODULUS)
+    let bad_q_a = comp
+    for i in 0..32 { bad_q_a[i] = fq_be[i] }
+    assert Groth16Proof.from_compressed(bad_q_a) is .Err(.InvalidCompressedG1)
+    let bad_q_b = comp
+    for i in 0..32 { bad_q_b[32 + i] = fq_be[i] }
+    assert Groth16Proof.from_compressed(bad_q_b) is .Err(.InvalidCompressedG2)
+
+    // Compressed non-curve G1 point (x = 5 => x^3 + 3 = 128, check non-residue x = 0 => rhs = 3? Try x = 5: 128; test x = 0..20 to guarantee non-residue)
+    let found_non_curve = false
+    for cand in 0u8..32 {
+        let try_a: [u8; 32] = [0u8; 32]
+        try_a[31] = cand
+        if alt_bn128_g1_decompress(try_a, false) is .None {
+            let bad_nc = comp
+            for i in 0..32 { bad_nc[i] = try_a[i] }
+            assert Groth16Proof.from_compressed(bad_nc) is .Err(.InvalidCompressedG1)
+            assert !verify_groth16_compressed(vk, bad_nc, inputs)
+            found_non_curve = true
+            break
+        }
+    }
+    assert found_non_curve
+
+    // On-curve G2 point that is NOT in the prime-order r subgroup (both uncompressed AND compressed!)
+    let g2_bad = g16t_hex(G16T_G2_BAD_SUBGROUP_HEX)?
+    let bad_sub_u = uncomp
+    for i in 0..128 { bad_sub_u[64 + i] = g2_bad[i] }
+    assert Groth16Proof.from_uncompressed(bad_sub_u) is .Err(.InvalidG2Subgroup)
+    assert verify_groth16_uncompressed_checked(vk, bad_sub_u, inputs) == .Err(.InvalidG2Subgroup)
+    assert !verify_groth16_uncompressed(vk, bad_sub_u, inputs)
+
+    let .Some(g2_bad_c) = alt_bn128_g2_compress(g2_bad, false) else { assert false; return }
+    let bad_sub_c = comp
+    for i in 0..64 { bad_sub_c[32 + i] = g2_bad_c[i] }
+    assert Groth16Proof.from_compressed(bad_sub_c) is .Err(.InvalidG2Subgroup)
+    assert verify_groth16_compressed_checked(vk, bad_sub_c, inputs) == .Err(.InvalidG2Subgroup)
+    assert !verify_groth16_compressed(vk, bad_sub_c, inputs)
+
+    // Uncompressed off-curve G1 (1, 3) and off-curve G2
+    let off_g1 = uncomp
+    for i in 0..64 { off_g1[i] = 0 }
+    off_g1[31] = 1
+    off_g1[63] = 3
+    assert Groth16Proof.from_uncompressed(off_g1) is .Err(.InvalidG1Point)
+    assert verify_groth16_uncompressed_checked(vk, off_g1, inputs) == .Err(.InvalidG1Point)
+
+    let off_g2 = uncomp
+    off_g2[191] = off_g2[191] ^ 0x01 // corrupt y0 of B while keeping < q -> off-curve!
+    assert Groth16Proof.from_uncompressed(off_g2) is .Err(.InvalidG2Point)
+    assert verify_groth16_uncompressed_checked(vk, off_g2, inputs) == .Err(.InvalidG2Point)
+}
+
+// ============================================================================
+// 6. G1 Negation & Point-at-Infinity Proof Edge Case
+// ============================================================================
+
+test "groth16 G1 negation and infinity point edge cases" {
+    let g1 = g16t_hex(G16T_G1_HEX)?
+    let g1_neg = g16t_hex(G16T_G1_NEG_HEX)?
+    let g1_arr: [u8; 64] = [0u8; 64]
+    for i in 0..64 { g1_arr[i] = g1[i] }
+
+    let .Some(neg1) = groth16_negate_g1(g1_arr) else { assert false; return }
+    assert std.bytes.eq(neg1, g1_neg)
+    let .Some(neg2) = groth16_negate_g1(neg1) else { assert false; return }
+    assert std.bytes.eq(neg2, g1_arr)
+
+    // Infinity negates to infinity
+    let inf: [u8; 64] = [0u8; 64]
+    let .Some(neg_inf) = groth16_negate_g1(inf) else { assert false; return }
+    assert std.bytes.eq(neg_inf, inf)
+
+    // Coordinate >= q rejected by groth16_negate_g1
+    let bad_q: [u8; 64] = [0u8; 64]
+    let fq_be = g16t_fr_to_be(BN254_FQ_MODULUS)
+    for i in 0..32 { bad_q[32 + i] = fq_be[i] }
+    assert groth16_negate_g1(bad_q) is .None
+
+    // Valid Groth16 proof where pi_A == O (alpha + a + r * delta == 0 mod r)
+    let alpha = g16t_fr_u64(100)
+    let beta = g16t_fr_u64(200)
+    let gamma = g16t_fr_u64(300)
+    let delta = g16t_fr_u64(400)
+    let r_b = g16t_fr_u64(1)
+    let a_w = g16t_fr_sub(G16T_ZERO, g16t_fr_add(alpha, g16t_fr_mul(r_b, delta)))
+    let (vk, proof, inputs) = g16t_synth_groth16(
+        alpha, beta, gamma, delta, r_b, g16t_fr_u64(5), a_w, g16t_fr_u64(7),
+        [g16t_fr_u64(9), g16t_fr_u64(11)],
+        [g16t_fr_u64(13)],
+    )?
+    assert std.bytes.eq(proof.a, inf)
+    assert verify_groth16(vk, proof, inputs)
+    let .Some(comp_inf) = proof.to_compressed() else { assert false; return }
+    assert verify_groth16_compressed(vk, comp_inf, inputs)
+}
+
+// ============================================================================
+// 7. End-to-End Light Protocol Interop: Poseidon Tree + Nullifier + 128B Groth16
+// ============================================================================
+
+test "groth16 end-to-end Light Protocol 128B proof over real Poseidon tree roots, leaf hash, and nullifier" {
+    let ledger = ZkStateLedger.new()
+    let tree_id: [u8; 32] = [0x42u8; 32]
+    let owner: [u8; 32] = [0x99u8; 32]
+    let addr: [u8; 32] = [0x77u8; 32]
+    let data_h: [u8; 32] = [0x55u8; 32]
+
+    let .Ok(old_root) = ledger.register_tree_v1(tree_id) else { assert false; return }
+    let .Ok((leaf_idx, leaf_hash, mid_root)) = ledger.insert_compressed_account(
+        tree_id, owner, .Some(addr), 2_500_000, data_h, 1000,
+    ) else { assert false; return }
+    let .Some(mproof) = ledger.get_proof(tree_id, leaf_idx) else { assert false; return }
+    assert verify_poseidon_proof(mproof)
+    assert ledger.audit_onchain_root(tree_id, mid_root)
+
+    let .Ok((nullifier, new_root)) = ledger.nullify_account(tree_id, leaf_hash, 1001) else { assert false; return }
+    assert ledger.audit_onchain_root(tree_id, new_root)
+
+    // Convert the 4 real Poseidon Fr outputs [mid_root, new_root, leaf_hash, nullifier] into Fr limbs
+    let pub_fr: [[u64; 4]; 4] = [
+        [
+            std.bytes.load_u64_be(mid_root, 24), std.bytes.load_u64_be(mid_root, 16),
+            std.bytes.load_u64_be(mid_root, 8), std.bytes.load_u64_be(mid_root, 0),
+        ],
+        [
+            std.bytes.load_u64_be(new_root, 24), std.bytes.load_u64_be(new_root, 16),
+            std.bytes.load_u64_be(new_root, 8), std.bytes.load_u64_be(new_root, 0),
+        ],
+        [
+            std.bytes.load_u64_be(leaf_hash, 24), std.bytes.load_u64_be(leaf_hash, 16),
+            std.bytes.load_u64_be(leaf_hash, 8), std.bytes.load_u64_be(leaf_hash, 0),
+        ],
+        [
+            std.bytes.load_u64_be(nullifier, 24), std.bytes.load_u64_be(nullifier, 16),
+            std.bytes.load_u64_be(nullifier, 8), std.bytes.load_u64_be(nullifier, 0),
+        ],
+    ]
+    let (vk, proof, inputs) = g16t_synth_groth16(
+        g16t_fr_u64(8191), g16t_fr_u64(131071), g16t_fr_u64(524287), g16t_fr_u64(6700417),
+        g16t_fr_u64(9001), g16t_fr_u64(9007), g16t_fr_u64(9011), g16t_fr_u64(9013),
+        [g16t_fr_u64(31), g16t_fr_u64(37), g16t_fr_u64(41), g16t_fr_u64(43), g16t_fr_u64(47)],
+        pub_fr,
+    )?
+    let .Some(comp_128) = proof.to_compressed() else { assert false; return }
+    assert std.bytes.eq(inputs[0], mid_root) && std.bytes.eq(inputs[1], new_root)
+    assert std.bytes.eq(inputs[2], leaf_hash) && std.bytes.eq(inputs[3], nullifier)
+    assert verify_groth16_compressed(vk, comp_128, inputs)
+
+    // Swapping old_root in place of mid_root MUST fail verification
+    assert !verify_groth16_compressed(vk, comp_128, [old_root, new_root, leaf_hash, nullifier])
+}
+
+// ============================================================================
+// 8. Verification Latency Measurement (2-Input Compressed & Uncompressed)
+// ============================================================================
+
+test "groth16 verification latency benchmark (2 public inputs, 256B and Light 128B)" {
+    let alpha = g16t_fr_u64(1234567)
+    let beta = g16t_fr_u64(2345678)
+    let gamma = g16t_fr_u64(3456789)
+    let delta = g16t_fr_u64(4567891)
+    let (vk, proof, inputs) = g16t_synth_groth16(
+        alpha, beta, gamma, delta,
+        g16t_fr_u64(5678912), g16t_fr_u64(6789123), g16t_fr_u64(7891234), g16t_fr_u64(8912345),
+        [g16t_fr_u64(1001), g16t_fr_u64(2002), g16t_fr_u64(3003)],
+        [g16t_fr_u64(987654321), g16t_fr_u64(123456789)],
+    )?
+    let uncomp = proof.to_uncompressed()
+    let .Some(comp) = proof.to_compressed() else { assert false; return }
+
+    // Warmup
+    assert verify_groth16_uncompressed(vk, uncomp, inputs)
+    assert verify_groth16_compressed(vk, comp, inputs)
+
+    let iters: u64 = 25
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        assert verify_groth16_uncompressed(vk, uncomp, inputs)
+    }
+    let t1 = std.perf.now_ns()
+    for _ in 0..iters {
+        assert verify_groth16_compressed(vk, comp, inputs)
+    }
+    let t2 = std.perf.now_ns()
+
+    let uncomp_us = (t1 - t0) / (iters * 1000)
+    let comp_us = (t2 - t1) / (iters * 1000)
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln("groth16 bench (${iters} iters, 2 pub inputs): uncompressed_256B=${uncomp_us}us compressed_128B=${comp_us}us")
+    }
+}

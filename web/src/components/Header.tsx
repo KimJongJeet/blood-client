@@ -33,6 +33,7 @@ const MORE: [string, Entry[]][] = [
       ["/physics", "Physics"],
       ["/shreds", "Shreds"],
       ["/race", "Slot race"],
+      ["/alpenglow", "Alpenglow"],
       ["/pulse", "Pulse"],
       ["/verify", "Verify"],
       ["/nodes", "Nodes"],
@@ -45,6 +46,8 @@ const MORE: [string, Entry[]][] = [
   [
     "Build",
     [
+      ["/verify-rpc", "Verify RPC"],
+      ["/zk", "ZK Observatory"],
       ["/trace", "sBPF Trace"],
       ["/studio", "Blood Studio"],
       ["/roadmap", "Roadmap"],

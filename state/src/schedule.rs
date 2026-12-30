@@ -9,6 +9,10 @@
 use crate::db::{
     StateDb, STAKE_PROGRAM_ID, SYSVAR_EPOCH_SCHEDULE_ID, SYSVAR_STAKE_HISTORY_ID, VOTE_PROGRAM_ID,
 };
+use crate::manifest::{
+    collect_epoch_bls_from_vote_accounts, collect_epoch_bls_validators, encode_bbls_frame,
+    EpochBlsSet, VoteAccountStake,
+};
 use crate::snapshot::SnapshotConfig;
 use crate::types::{decode_pubkey, encode_pubkey, StoredAccount};
 use anyhow::{anyhow, bail, Context, Result};
@@ -1065,10 +1069,29 @@ pub struct AuditDelta {
     pub strict_flipped_down: bool,
 }
 
+/// Telemetry for Alpenglow Votor `BBLS` v1 epoch validator set pushes (`POST /internal/votor-epoch`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlsPushStats {
+    pub last_push_ms: u64,
+    pub push_ok_count: u64,
+    pub push_err_count: u64,
+    pub last_pushed_epoch: Option<u64>,
+    pub last_error: Option<String>,
+}
+
 struct ScheduleRuntime {
     epoch_schedule: SolanaEpochSchedule,
     active_schedule: Option<EpochSchedule>,
     next_schedule: Option<EpochSchedule>,
+    active_bls_set: Option<EpochBlsSet>,
+    next_bls_set: Option<EpochBlsSet>,
+    bls_last_push_ms: u64,
+    bls_push_ok_count: u64,
+    bls_push_err_count: u64,
+    bls_last_pushed_epoch: Option<u64>,
+    bls_last_pushed_root: Option<[u8; 32]>,
+    bls_last_error: Option<String>,
     next_source: String,
     source: String,
     strict: bool,
@@ -1097,6 +1120,14 @@ impl Default for ScheduleRuntime {
             epoch_schedule: SolanaEpochSchedule::default(),
             active_schedule: None,
             next_schedule: None,
+            active_bls_set: None,
+            next_bls_set: None,
+            bls_last_push_ms: 0,
+            bls_push_ok_count: 0,
+            bls_push_err_count: 0,
+            bls_last_pushed_epoch: None,
+            bls_last_pushed_root: None,
+            bls_last_error: None,
             next_source: "chacha20-nvme".to_string(),
             source: "warming".to_string(),
             strict: false,
@@ -1264,6 +1295,73 @@ impl ScheduleManager {
         rt.pending_push = true;
     }
 
+    /// Installs the active Alpenglow Votor BLS validator set for the current epoch.
+    pub fn set_active_bls_set(&self, set: EpochBlsSet) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.active_bls_set = Some(set);
+    }
+
+    /// Installs the pre-computed next-epoch Alpenglow Votor BLS validator set.
+    pub fn set_next_bls_set(&self, set: EpochBlsSet) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.next_bls_set = Some(set);
+    }
+
+    /// Returns a snapshot of the active epoch BLS validator set (`VoteStateV4`), if available.
+    pub fn active_bls_set(&self) -> Option<EpochBlsSet> {
+        self.inner
+            .read()
+            .expect("schedule rwlock poisoned")
+            .active_bls_set
+            .clone()
+    }
+
+    /// Returns telemetry counters for `BBLS` v1 pushes to `NODE_URL/internal/votor-epoch`.
+    pub fn bls_push_stats(&self) -> BlsPushStats {
+        let rt = self.inner.read().expect("schedule rwlock poisoned");
+        BlsPushStats {
+            last_push_ms: rt.bls_last_push_ms,
+            push_ok_count: rt.bls_push_ok_count,
+            push_err_count: rt.bls_push_err_count,
+            last_pushed_epoch: rt.bls_last_pushed_epoch,
+            last_error: rt.bls_last_error.clone(),
+        }
+    }
+
+    /// Returns `(epoch, root, validators)` when a non-empty `EpochBlsSet` should be pushed to
+    /// `NODE_URL/internal/votor-epoch` (either epoch/root changed or periodic push is due).
+    fn prepare_bbls_push_payload(
+        &self,
+        periodic_due: bool,
+    ) -> Option<(u64, [u8; 32], Vec<crate::manifest::EpochBlsValidator>)> {
+        let rt = self.inner.read().expect("schedule rwlock poisoned");
+        let set = rt.active_bls_set.as_ref()?;
+        if set.validators.is_empty() {
+            return None;
+        }
+        let changed = rt.bls_last_pushed_epoch != Some(set.epoch)
+            || rt.bls_last_pushed_root != Some(set.epoch_validator_set_root);
+        if !changed && !periodic_due {
+            return None;
+        }
+        Some((set.epoch, set.epoch_validator_set_root, set.validators.clone()))
+    }
+
+    fn record_bls_push_ok(&self, epoch: u64, root: [u8; 32]) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.bls_push_ok_count += 1;
+        rt.bls_last_push_ms = now_unix_ms();
+        rt.bls_last_pushed_epoch = Some(epoch);
+        rt.bls_last_pushed_root = Some(root);
+        rt.bls_last_error = None;
+    }
+
+    fn record_bls_push_err(&self, err: String) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.bls_push_err_count += 1;
+        rt.bls_last_error = Some(err);
+    }
+
     /// Promotes `next_schedule` to `active_schedule` when `current_epoch` matches `next_schedule.epoch`.
     fn try_promote_next_epoch(&self, current_epoch: u64) -> bool {
         let mut rt = self.inner.write().expect("schedule rwlock poisoned");
@@ -1276,6 +1374,11 @@ impl ScheduleManager {
             return false;
         }
         let next = rt.next_schedule.take().unwrap();
+        if let Some(next_bls) = rt.next_bls_set.take() {
+            if next_bls.epoch == current_epoch {
+                rt.active_bls_set = Some(next_bls);
+            }
+        }
         let promoted_source = if rt.next_source.is_empty() {
             "chacha20-nvme".to_string()
         } else {
@@ -1606,6 +1709,7 @@ struct LoadedEpochSchedule {
     source: String,
     already_persisted: bool,
     epoch_schedule_sysvar: Option<SolanaEpochSchedule>,
+    bls_set: Option<EpochBlsSet>,
 }
 
 fn load_epoch_schedule_sysvar_from_db(db: &StateDb) -> Option<SolanaEpochSchedule> {
@@ -1646,11 +1750,13 @@ fn load_or_compute_epoch_schedule(
             } else {
                 cached_source
             };
+            let bls_set = db.get_epoch_bls_validators(epoch).ok().flatten();
             return Ok(Some(LoadedEpochSchedule {
                 schedule: sched,
                 source,
                 already_persisted: true,
                 epoch_schedule_sysvar: sysvar_sched,
+                bls_set,
             }));
         }
     }
@@ -1666,11 +1772,13 @@ fn load_or_compute_epoch_schedule(
                     first_slot,
                 )?;
                 let _ = db.put_epoch_schedule(epoch, "chacha20-nvme", &sched.turns);
+                let bls_set = db.get_epoch_bls_validators(epoch).ok().flatten();
                 return Ok(Some(LoadedEpochSchedule {
                     schedule: sched,
                     source: "chacha20-nvme".to_string(),
                     already_persisted: true,
                     epoch_schedule_sysvar: sysvar_sched,
+                    bls_set,
                 }));
             }
         }
@@ -1685,11 +1793,13 @@ fn load_or_compute_epoch_schedule(
                 first_slot,
             )?;
             let _ = db.put_epoch_schedule(epoch, "chacha20-nvme", &sched.turns);
+            let bls_set = db.get_epoch_bls_validators(epoch).ok().flatten();
             return Ok(Some(LoadedEpochSchedule {
                 schedule: sched,
                 source: "chacha20-nvme".to_string(),
                 already_persisted: true,
                 epoch_schedule_sysvar: sysvar_sched,
+                bls_set,
             }));
         }
     }
@@ -1725,12 +1835,20 @@ fn load_or_compute_epoch_schedule(
 
     // Solana freezes epoch E's leader schedule from epoch (E - 1)'s effective stakes.
     let stake_epoch = epoch.saturating_sub(1);
+    let vote_stakes_for_bls = aggregate_vote_stakes(stake_epoch, &stakes, &votes, &history);
+    let bls_set = if !vote_stakes_for_bls.is_empty() {
+        let derived = collect_epoch_bls_from_vote_accounts(epoch, &vote_stakes_for_bls, &votes);
+        let _ = db.put_epoch_bls_validators(epoch, &derived);
+        Some(derived)
+    } else {
+        db.get_epoch_bls_validators(epoch).ok().flatten()
+    };
+
     let sched = if epoch >= SIMD_0180_ACTIVATION_EPOCH {
-        let vote_stakes = aggregate_vote_stakes(stake_epoch, &stakes, &votes, &history);
-        if vote_stakes.is_empty() {
+        if vote_stakes_for_bls.is_empty() {
             return Ok(None);
         }
-        compute_vote_keyed_leader_schedule(epoch, vote_stakes, eff_slots, eff_first_slot)?
+        compute_vote_keyed_leader_schedule(epoch, vote_stakes_for_bls, eff_slots, eff_first_slot)?
     } else {
         let node_stakes = aggregate_node_stakes(stake_epoch, &stakes, &votes, &history);
         if node_stakes.is_empty() {
@@ -1750,6 +1868,7 @@ fn load_or_compute_epoch_schedule(
         source: "chacha20-nvme".to_string(),
         already_persisted: false,
         epoch_schedule_sysvar: Some(eff_es),
+        bls_set,
     }))
 }
 
@@ -1794,6 +1913,8 @@ fn snapshot_and_precompute_next_epoch(
 
     db.put_epoch_vote_stakes(next_epoch, &vote_stakes)?;
     db.put_epoch_stakes(next_epoch, &node_stakes)?;
+    let next_bls = collect_epoch_bls_from_vote_accounts(next_epoch, &vote_stakes, &votes);
+    let _ = db.put_epoch_bls_validators(next_epoch, &next_bls);
 
     let next_first_slot = es.get_first_slot_in_epoch(next_epoch);
     let next_slots = es.get_slots_in_epoch(next_epoch);
@@ -1901,6 +2022,7 @@ type ManifestEpochEntry = (
     u64,
     Vec<([u8; 32], [u8; 32], u64)>,
     Vec<([u8; 32], u64)>,
+    Vec<VoteAccountStake>,
 );
 
 struct ManifestPersistOutcome {
@@ -1909,6 +2031,8 @@ struct ManifestPersistOutcome {
     sysvar_sched: Option<SolanaEpochSchedule>,
     active_sched: Option<EpochSchedule>,
     next_sched: Option<EpochSchedule>,
+    active_bls: Option<EpochBlsSet>,
+    next_bls: Option<EpochBlsSet>,
 }
 
 fn persist_manifest_epoch_entries(
@@ -1925,15 +2049,17 @@ fn persist_manifest_epoch_entries(
     } else if snapshot_slot > 0 {
         es.get_epoch(snapshot_slot)
     } else {
-        entries.iter().map(|(ep, _, _, _)| *ep).max().unwrap_or(0)
+        entries.iter().map(|(ep, _, _, _, _)| *ep).max().unwrap_or(0)
     };
     let next_epoch = target_epoch.saturating_add(1);
 
     let mut persisted = 0usize;
     let mut active_sched: Option<EpochSchedule> = None;
     let mut next_sched: Option<EpochSchedule> = None;
+    let mut active_bls: Option<EpochBlsSet> = None;
+    let mut next_bls: Option<EpochBlsSet> = None;
 
-    for (epoch, total_stake, vote_stakes, node_stakes) in entries {
+    for (epoch, total_stake, vote_stakes, node_stakes, vote_account_stakes) in entries {
         if vote_stakes.is_empty() && node_stakes.is_empty() {
             debug!(
                 epoch,
@@ -1949,6 +2075,14 @@ fn persist_manifest_epoch_entries(
         if !node_stakes.is_empty() {
             db.put_epoch_stakes(epoch, &node_stakes)?;
         }
+
+        let bls_set = if !vote_account_stakes.is_empty() {
+            let set = collect_epoch_bls_validators(epoch, &vote_account_stakes);
+            db.put_epoch_bls_validators(epoch, &set)?;
+            Some(set)
+        } else {
+            None
+        };
 
         let first_slot = es.get_first_slot_in_epoch(epoch);
         let slots_in_epoch = es.get_slots_in_epoch(epoch);
@@ -1987,8 +2121,10 @@ fn persist_manifest_epoch_entries(
 
         if epoch == target_epoch {
             active_sched = Some(sched);
+            active_bls = bls_set;
         } else if epoch == next_epoch {
             next_sched = Some(sched);
+            next_bls = bls_set;
         }
     }
 
@@ -2002,6 +2138,8 @@ fn persist_manifest_epoch_entries(
         sysvar_sched,
         active_sched,
         next_sched,
+        active_bls,
+        next_bls,
     })
 }
 
@@ -2034,7 +2172,15 @@ pub async fn sync_epoch_stakes_from_manifest(
     let entries: Vec<ManifestEpochEntry> = fetched
         .epochs
         .into_iter()
-        .map(|ep| (ep.epoch, ep.total_stake, ep.vote_stakes, ep.node_stakes))
+        .map(|ep| {
+            (
+                ep.epoch,
+                ep.total_stake,
+                ep.vote_stakes,
+                ep.node_stakes,
+                ep.vote_account_stakes,
+            )
+        })
         .collect();
 
     let db_clone = Arc::clone(db);
@@ -2056,6 +2202,12 @@ pub async fn sync_epoch_stakes_from_manifest(
     }
     if let Some(next) = outcome.next_sched {
         manager.set_next_schedule_with_source(next, SOURCE_MANIFEST);
+    }
+    if let Some(active_bls) = outcome.active_bls {
+        manager.set_active_bls_set(active_bls);
+    }
+    if let Some(next_bls) = outcome.next_bls {
+        manager.set_next_bls_set(next_bls);
     }
 
     info!(
@@ -2102,6 +2254,35 @@ async fn push_bsch_frame(
     Ok(())
 }
 
+/// Pushes a binary `BBLS` v1 Alpenglow Votor epoch validator set frame to
+/// `POST {node_url}/internal/votor-epoch` with `X-Send-Key`.
+pub async fn push_bbls_frame(
+    client: &Client,
+    push_url: &str,
+    send_key: &str,
+    epoch: u64,
+    validators: &[crate::manifest::EpochBlsValidator],
+) -> Result<()> {
+    let payload = encode_bbls_frame(epoch, validators)?;
+    let mut req = client
+        .post(push_url)
+        .header("content-type", "application/octet-stream")
+        .body(payload);
+    if !send_key.is_empty() {
+        req = req.header("x-send-key", send_key);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to POST BBLS frame to {push_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("POST {push_url} returned HTTP {status}: {body}");
+    }
+    Ok(())
+}
+
 /// Zero-RPC Prophet loop:
 /// 1. Polls local Blood Node `GET {node_url}/live` every 2s for current slot + verified passed blocks.
 /// 2. Ensures `CF_EPOCH_STAKES` Stake/Vote/Sysvar mirror is populated (running one-time non-blocking
@@ -2125,6 +2306,7 @@ pub async fn run_prophet_loop(
     let base = node_url.trim().trim_end_matches('/').to_string();
     let live_url = format!("{base}/live");
     let push_url = format!("{base}/internal/schedule");
+    let votor_push_url = format!("{base}/internal/votor-epoch");
 
     let client = match Client::builder()
         .connect_timeout(HTTP_TIMEOUT)
@@ -2266,6 +2448,9 @@ pub async fn run_prophet_loop(
                                 loaded.source,
                                 loaded.already_persisted,
                             );
+                            if let Some(bls_set) = loaded.bls_set {
+                                manager.set_active_bls_set(bls_set);
+                            }
                             force_push = true;
                         }
                         Ok(Ok(None)) => {}
@@ -2507,6 +2692,40 @@ pub async fn run_prophet_loop(
                         last_push_at = Some(Instant::now());
                         warn!(epoch, strict, error = %msg, "failed to push BSCH v1 frame to Blood Node");
                     }
+                }
+            }
+        }
+
+        // 7b. Alpenglow Votor `BBLS` v1 epoch BLS validator push alongside `BSCH` to
+        // `POST {node_url}/internal/votor-epoch` (with `X-Send-Key`).
+        if let Some((bls_epoch, bls_root, bls_validators)) =
+            manager.prepare_bbls_push_payload(push_due)
+        {
+            match push_bbls_frame(
+                &client,
+                &votor_push_url,
+                &send_key,
+                bls_epoch,
+                &bls_validators,
+            )
+            .await
+            {
+                Ok(()) => {
+                    manager.record_bls_push_ok(bls_epoch, bls_root);
+                    debug!(
+                        epoch = bls_epoch,
+                        validators = bls_validators.len(),
+                        "pushed BBLS v1 epoch BLS validator set to Blood Node /internal/votor-epoch"
+                    );
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    manager.record_bls_push_err(msg.clone());
+                    debug!(
+                        epoch = bls_epoch,
+                        error = %msg,
+                        "BBLS v1 push to /internal/votor-epoch deferred"
+                    );
                 }
             }
         }
@@ -3338,12 +3557,40 @@ mod tests {
                 15_000_000_000,
                 vec![(vote_a, node_a, 10_000_000_000), (vote_b, node_b, 5_000_000_000)],
                 vec![(node_a, 10_000_000_000), (node_b, 5_000_000_000)],
+                vec![
+                    VoteAccountStake {
+                        vote_pubkey: vote_a,
+                        node_pubkey: node_a,
+                        stake: 10_000_000_000,
+                        bls_pubkey: Some([0xA1; 48]),
+                    },
+                    VoteAccountStake {
+                        vote_pubkey: vote_b,
+                        node_pubkey: node_b,
+                        stake: 5_000_000_000,
+                        bls_pubkey: Some([0xB2; 48]),
+                    },
+                ],
             ),
             (
                 next_epoch,
                 18_000_000_000,
                 vec![(vote_a, node_a, 12_000_000_000), (vote_b, node_b, 6_000_000_000)],
                 vec![(node_a, 12_000_000_000), (node_b, 6_000_000_000)],
+                vec![
+                    VoteAccountStake {
+                        vote_pubkey: vote_a,
+                        node_pubkey: node_a,
+                        stake: 12_000_000_000,
+                        bls_pubkey: Some([0xA1; 48]),
+                    },
+                    VoteAccountStake {
+                        vote_pubkey: vote_b,
+                        node_pubkey: node_b,
+                        stake: 6_000_000_000,
+                        bls_pubkey: Some([0xB2; 48]),
+                    },
+                ],
             ),
         ];
 
@@ -3353,9 +3600,18 @@ mod tests {
         assert_eq!(outcome.target_epoch, epoch);
         let active = outcome.active_sched.expect("active epoch installed");
         let next = outcome.next_sched.expect("next epoch installed");
+        let active_bls = outcome.active_bls.expect("active BLS validator set extracted");
+        assert_eq!(active_bls.validators.len(), 2);
+        assert_eq!(active_bls.validators[0].vote_pubkey, vote_a);
+        assert_eq!(active_bls.validators[1].vote_pubkey, vote_b);
+        assert_eq!(db.get_epoch_bls_validators(epoch).unwrap(), Some(active_bls.clone()));
 
         mgr.install_manifest_active_schedule(active.clone());
         mgr.set_next_schedule_with_source(next, SOURCE_MANIFEST);
+        mgr.set_active_bls_set(active_bls);
+        if let Some(next_bls) = outcome.next_bls {
+            mgr.set_next_bls_set(next_bls);
+        }
 
         let st = mgr.status();
         assert!(st.ready);
@@ -3397,5 +3653,165 @@ mod tests {
         assert_eq!(promoted.epoch, next_epoch);
         assert_eq!(promoted.source, "chacha20-manifest");
         assert!(!promoted.strict);
+        assert_eq!(mgr.active_bls_set().unwrap().epoch, next_epoch);
+    }
+
+    #[tokio::test]
+    async fn prophet_loop_pushes_bbls_v1_to_internal_votor_epoch_alongside_bsch() {
+        #[derive(Clone)]
+        struct VotorMockNode {
+            live_payload: Arc<Value>,
+            expected_key: String,
+            bsch_frames: Arc<Mutex<Vec<Vec<u8>>>>,
+            bbls_frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        async fn mock_live(AxumState(state): AxumState<VotorMockNode>) -> axum::Json<Value> {
+            axum::Json((*state.live_payload).clone())
+        }
+
+        async fn mock_schedule(
+            AxumState(state): AxumState<VotorMockNode>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> StatusCode {
+            if headers.get("x-send-key").and_then(|v| v.to_str().ok())
+                != Some(state.expected_key.as_str())
+            {
+                return StatusCode::FORBIDDEN;
+            }
+            state.bsch_frames.lock().unwrap().push(body.to_vec());
+            StatusCode::OK
+        }
+
+        async fn mock_votor_epoch(
+            AxumState(state): AxumState<VotorMockNode>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> StatusCode {
+            if headers.get("x-send-key").and_then(|v| v.to_str().ok())
+                != Some(state.expected_key.as_str())
+            {
+                return StatusCode::FORBIDDEN;
+            }
+            state.bbls_frames.lock().unwrap().push(body.to_vec());
+            StatusCode::OK
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+
+        let vote_a = [0x41u8; 32];
+        let vote_b = [0x42u8; 32];
+        let node_a = [0x51u8; 32];
+        let node_b = [0x52u8; 32];
+        let stake_a = [0x61u8; 32];
+        let stake_b = [0x62u8; 32];
+        let bls_a = [0xAAu8; 48];
+        let bls_b = [0xBBu8; 48];
+
+        let epoch = 910u64;
+        let first_slot = epoch * DEFAULT_SLOTS_PER_EPOCH;
+        let cur_slot = first_slot + 300;
+
+        // Build VoteStateV4 accounts (tag == 3) carrying 48-byte BLS pubkeys at [144..193].
+        let mut vote_a_data = vec![0u8; 256];
+        vote_a_data[0..4].copy_from_slice(&3u32.to_le_bytes());
+        vote_a_data[4..36].copy_from_slice(&node_a);
+        vote_a_data[144] = 1;
+        vote_a_data[145..193].copy_from_slice(&bls_a);
+
+        let mut vote_b_data = vec![0u8; 256];
+        vote_b_data[0..4].copy_from_slice(&3u32.to_le_bytes());
+        vote_b_data[4..36].copy_from_slice(&node_b);
+        vote_b_data[144] = 1;
+        vote_b_data[145..193].copy_from_slice(&bls_b);
+
+        db.put_accounts_batch(&[
+            (vote_a, stored(cur_slot, 1_000_000, VOTE_PROGRAM_ID, vote_a_data)),
+            (vote_b, stored(cur_slot, 1_000_000, VOTE_PROGRAM_ID, vote_b_data)),
+            (
+                stake_a,
+                stored(
+                    cur_slot,
+                    4_000_000_000,
+                    STAKE_PROGRAM_ID,
+                    make_stake_account_data(2, vote_a, 4_000_000_000, 10, u64::MAX, 0.25),
+                ),
+            ),
+            (
+                stake_b,
+                stored(
+                    cur_slot,
+                    9_000_000_000,
+                    STAKE_PROGRAM_ID,
+                    make_stake_account_data(2, vote_b, 9_000_000_000, 10, u64::MAX, 0.25),
+                ),
+            ),
+            (
+                SYSVAR_EPOCH_SCHEDULE_ID,
+                stored(
+                    cur_slot,
+                    1_000_000,
+                    SYSTEM_PROGRAM_ID,
+                    encode_epoch_schedule(&SolanaEpochSchedule::default()),
+                ),
+            ),
+        ])
+        .unwrap();
+
+        let bsch_frames = Arc::new(Mutex::new(Vec::new()));
+        let bbls_frames = Arc::new(Mutex::new(Vec::new()));
+        let mock = VotorMockNode {
+            live_payload: Arc::new(serde_json::json!({ "slot": cur_slot, "blocks": [] })),
+            expected_key: "votor-key".to_string(),
+            bsch_frames: Arc::clone(&bsch_frames),
+            bbls_frames: Arc::clone(&bbls_frames),
+        };
+        let router = Router::new()
+            .route("/live", get(mock_live))
+            .route("/internal/schedule", post(mock_schedule))
+            .route("/internal/votor-epoch", post(mock_votor_epoch))
+            .with_state(mock);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let manager = Arc::new(ScheduleManager::new());
+        let snapshot_active = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let loop_handle = tokio::spawn(run_prophet_loop(
+            Arc::clone(&db),
+            Arc::clone(&manager),
+            format!("http://{addr}"),
+            "votor-key".to_string(),
+            Arc::clone(&snapshot_active),
+            SnapshotConfig::default(),
+            Arc::clone(&shutdown),
+        ));
+
+        for _ in 0..40 {
+            if manager.bls_push_stats().push_ok_count >= 1 && manager.status().push_ok_count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        shutdown.store(true, Ordering::Release);
+        let _ = loop_handle.await;
+        srv.abort();
+
+        assert!(manager.bls_push_stats().push_ok_count >= 1);
+        let bbls = bbls_frames.lock().unwrap();
+        assert!(!bbls.is_empty(), "must push BBLS v1 to /internal/votor-epoch");
+        let (pushed_epoch, pushed_vals) = crate::manifest::decode_bbls_frame(&bbls[0]).unwrap();
+        assert_eq!(pushed_epoch, epoch);
+        assert_eq!(pushed_vals.len(), 2);
+        // SIMD-0357 order: stake DESC -> vote_b (9B) before vote_a (4B).
+        assert_eq!(pushed_vals[0].vote_pubkey, vote_b);
+        assert_eq!(pushed_vals[0].bls_pubkey, bls_b);
+        assert_eq!(pushed_vals[1].vote_pubkey, vote_a);
+        assert_eq!(pushed_vals[1].bls_pubkey, bls_a);
     }
 }

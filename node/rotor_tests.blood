@@ -1,0 +1,413 @@
+/// Comprehensive unit & integration tests for Pure-Blood Alpenglow v1.1 Rotor PS-P
+/// erasure-relay (`node/rotor.blood`), RFC 8439 ChaCha20, Reed-Solomon 32-of-64 slice recovery
+/// under 0%/10%/20%/50% adversarial drops, Live Shadow-Rotor telemetry, and `GET /alpenglow` JSON.
+namespace bloodclient
+
+priv fn rotor_test_val_key(id: u64) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str("rotor-test-node-$id"))
+}
+
+priv fn rotor_test_hex_byte(hi: u8, lo: u8) -> u8 {
+    let h = if hi >= '0' && hi <= '9' { hi - '0' } else if hi >= 'a' && hi <= 'f' { 10u8 + (hi - 'a') } else { 10u8 + (hi - 'A') }
+    let l = if lo >= '0' && lo <= '9' { lo - '0' } else if lo >= 'a' && lo <= 'f' { 10u8 + (lo - 'a') } else { 10u8 + (lo - 'A') }
+    (h << 4) | l
+}
+
+priv fn rotor_test_hex64(hex: [u8]) -> [u8; 64] requires hex.len == 128 {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64 {
+        out[i] = rotor_test_hex_byte(hex[2 * i], hex[2 * i + 1])
+    }
+    out
+}
+
+// ============================================================================
+// 1. Official RFC 8439 Section 2.3.2 ChaCha20 Test Vector
+// ============================================================================
+
+test "rotor ChaCha20 block matches official RFC 8439 Section 2.3.2 test vector bit-for-bit" {
+    let key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ]
+    let nonce: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x09,
+        0x00, 0x00, 0x00, 0x4a,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    let block = chacha20_block(key, 1u32, nonce)
+    let expected = rotor_test_hex64(
+        b"10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+    )
+    assert block == expected
+}
+
+// ============================================================================
+// 2. Exact 128-bit Partition Math & Alpenglow v1.1 PS-P Relay Sampling
+// ============================================================================
+
+test "rotor_mul_div_rem is exact at full Solana lamport scale (4e17 lamports)" {
+    let total: u64 = 400_000_000_000_000_000u64
+    let (q1, r1) = rotor_mul_div_rem(100_000_000_000_000_000u64, 64, total)
+    assert q1 == 16 && r1 == 0
+
+    let (q2, r2) = rotor_mul_div_rem(50_000_000_000_000_001u64, 64, total)
+    assert q2 == 8 && r2 == 64
+
+    let (q3, r3) = rotor_mul_div_rem(total, 64, total)
+    assert q3 == 64 && r3 == 0
+
+    let (q4, r4) = rotor_mul_div_rem(1_000_000_000_000_000u64, 64, total)
+    assert q4 == 0 && r4 == 64_000_000_000_000_000u64
+}
+
+test "rotor PS-P guarantees floor(64*s/S) high-stake partitions, ceil bound without replacement, and determinism" {
+    // Full Solana lamport scale (~400M SOL):
+    // val 0: 25.0%  -> exact 16 guaranteed, 0 residual  -> ALWAYS exactly 16 shreds
+    // val 1: 10.0%  -> 6 guaranteed, 0.40 residual      -> ALWAYS 6 or 7 shreds
+    // val 2:  5.0%  -> 3 guaranteed, 0.20 residual      -> ALWAYS 3 or 4 shreds
+    // val 3..=62 (60 validators): 1.0% each -> 0 guaranteed, 0.64 residual -> ALWAYS 0 or 1 shred each!
+    let vals: Vec<RotorValidator> = []
+    let total: u64 = 400_000_000_000_000_000u64
+    vals.push(RotorValidator { node_pubkey: rotor_test_val_key(0), stake: 100_000_000_000_000_000u64, rtt_us: 10_000 })
+    vals.push(RotorValidator { node_pubkey: rotor_test_val_key(1), stake:  40_000_000_000_000_000u64, rtt_us: 20_000 })
+    vals.push(RotorValidator { node_pubkey: rotor_test_val_key(2), stake:  20_000_000_000_000_000u64, rtt_us: 30_000 })
+    for i in 3u64..63 {
+        vals.push(RotorValidator { node_pubkey: rotor_test_val_key(i), stake: 4_000_000_000_000_000u64, rtt_us: 40_000 + i * 1000 })
+    }
+
+    // 1. Determinism check: identical (epoch, slot, slice_idx) produces bit-exact relay list.
+    let .Some(a1) = rotor_select_relays_psp(vals, total, 900, 486_200_000, 0u32) else { assert false; return }
+    let .Some(a2) = rotor_select_relays_psp(vals, total, 900, 486_200_000, 0u32) else { assert false; return }
+    assert a1.relays == a2.relays
+    assert a1.guaranteed_slots == 25 && a1.residual_slots == 39
+
+    // Different slice_idx / slot / epoch produces distinct assignment.
+    let .Some(a_other) = rotor_select_relays_psp(vals, total, 900, 486_200_000, 1u32) else { assert false; return }
+    assert a1.relays != a_other.relays
+
+    // 2. Across 100 slices, verify EVERY slice obeys strict [floor, ceil] without-replacement bounds
+    //    and empirical totals match proportional stake expectations.
+    let sum0: u64 = 0
+    let sum1: u64 = 0
+    let sum2: u64 = 0
+    let sum_small: u64 = 0
+    for s in 0u64..100 {
+        let .Some(asgn) = rotor_select_relays_psp(vals, total, 900, 486_200_000 + s, 0u32) else { assert false; return }
+        assert asgn.guaranteed_slots == 25 && asgn.residual_slots == 39
+        let counts: Vec<u64> = Vec.with_capacity(vals.len())
+        for _ in 0..vals.len() { counts.push(0) }
+        for k in 0..ROTOR_TOTAL_SHREDS {
+            let idx = asgn.relays[k]
+            assert idx < vals.len()
+            counts[idx] += 1
+        }
+        assert counts[0] == 16
+        assert counts[1] == 6 || counts[1] == 7
+        assert counts[2] == 3 || counts[2] == 4
+        for i in 3u64..63 {
+            assert counts[i] == 0 || counts[i] == 1
+            sum_small += counts[i]
+        }
+        sum0 += counts[0]
+        sum1 += counts[1]
+        sum2 += counts[2]
+    }
+    assert sum0 == 1600
+    assert sum1 >= 615 && sum1 <= 665 // expected 640
+    assert sum2 >= 305 && sum2 <= 345 // expected 320
+    assert sum_small >= 3750 && sum_small <= 3900 // expected 3840
+}
+
+// ============================================================================
+// 3. 32-of-64 Erasure-Coded Rotor Slice Encoding & Adversarial Drop Recovery
+// ============================================================================
+
+test "rotor encodes 32 data + 32 parity shreds via fec.blood and recovers under 10%, 20%, and 50% drops" {
+    let cache = FecCache.new()
+    let vals: Vec<RotorValidator> = []
+    let total: u64 = 0
+    for i in 0u64..16 {
+        let st = (i + 1) * 10_000_000_000u64
+        total += st
+        vals.push(RotorValidator { node_pubkey: rotor_test_val_key(200 + i), stake: st, rtt_us: 15_000 + i * 2000 })
+    }
+
+    let data_shards: Vec<Vec<u8>> = Vec.with_capacity(ROTOR_GAMMA)
+    for d in 0..ROTOR_GAMMA {
+        let shard: Vec<u8> = Vec.with_capacity(256)
+        for b in 0u64..256 {
+            shard.push(((d * 37 + b * 13 + 7) & 0xff).to_u8())
+        }
+        data_shards.push(move shard)
+    }
+
+    let .Some(shreds) = rotor_encode_slice(cache, vals, total, 905, 490_000_001, 0u32, data_shards) else {
+        assert false
+        return
+    }
+    assert shreds.len() == ROTOR_TOTAL_SHREDS
+
+    // 1. 10% adversarial drop (drop first 7 shreds, keep next 32 shreds -> indices 7..39)
+    let recv10: Vec<RotorRelayShred> = []
+    for k in 7u64..39 {
+        recv10.push(RotorRelayShred {
+            shred_idx: shreds[k].shred_idx
+            is_parity: shreds[k].is_parity
+            relay_idx: shreds[k].relay_idx
+            relay_node: shreds[k].relay_node
+            payload: shreds[k].payload.clone()
+        })
+    }
+    let .Some(rec10) = rotor_reconstruct_slice(cache, recv10) else { assert false; return }
+    assert rec10.len() == ROTOR_GAMMA
+    for d in 0..ROTOR_GAMMA { assert rec10[d].eq(data_shards[d]) }
+
+    // 2. 20% adversarial drop (drop first 13 shreds, keep next 32 -> indices 13..45)
+    let recv20: Vec<RotorRelayShred> = []
+    for k in 13u64..45 {
+        recv20.push(RotorRelayShred {
+            shred_idx: shreds[k].shred_idx
+            is_parity: shreds[k].is_parity
+            relay_idx: shreds[k].relay_idx
+            relay_node: shreds[k].relay_node
+            payload: shreds[k].payload.clone()
+        })
+    }
+    let .Some(rec20) = rotor_reconstruct_slice(cache, recv20) else { assert false; return }
+    for d in 0..ROTOR_GAMMA { assert rec20[d].eq(data_shards[d]) }
+
+    // 3. 50% worst-case drop (ALL 32 data shreds dropped -> reconstruct 100% from 32 parity shreds!)
+    let recv_parity: Vec<RotorRelayShred> = []
+    for k in 32u64..64 {
+        recv_parity.push(RotorRelayShred {
+            shred_idx: shreds[k].shred_idx
+            is_parity: shreds[k].is_parity
+            relay_idx: shreds[k].relay_idx
+            relay_node: shreds[k].relay_node
+            payload: shreds[k].payload.clone()
+        })
+    }
+    let .Some(rec_p) = rotor_reconstruct_slice(cache, recv_parity) else { assert false; return }
+    for d in 0..ROTOR_GAMMA { assert rec_p[d].eq(data_shards[d]) }
+
+    // 4. Only 31 shreds (< gamma = 32) MUST return .None
+    let recv31: Vec<RotorRelayShred> = []
+    for k in 0u64..31 {
+        recv31.push(RotorRelayShred {
+            shred_idx: shreds[k].shred_idx
+            is_parity: shreds[k].is_parity
+            relay_idx: shreds[k].relay_idx
+            relay_node: shreds[k].relay_node
+            payload: shreds[k].payload.clone()
+        })
+    }
+    assert rotor_reconstruct_slice(cache, recv31) is .None
+}
+
+// ============================================================================
+// 4. Live Shadow-Rotor Telemetry on Ledger + Roster RTTs + GET /alpenglow JSON
+// ============================================================================
+
+test "Live Shadow-Rotor telemetry computes 32-slot ring, adversarial drops, and exact GET /alpenglow JSON schema" {
+    // Build a 20-validator BBLS v1 epoch with realistic multi-region RTTs in Roster:
+    // 6 EU validators (8..18 ms RTT), 8 US-East validators (75..95 ms RTT), 6 APAC/US-West (160..220 ms RTT).
+    let ep = VotorEpoch.new(920)
+    let roster = Roster.new(std.crypto.SipKey.from_bytes([0x42u8; 16]))
+    let node_keys: Vec<[u8; 32]> = []
+    let sks: Vec<BlsScalar> = []
+
+    for i in 0u64..20 {
+        let h = std.crypto.Sha256.new()
+        h.update(b"alpenglow-live-sk:")
+        let b: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut b, 0, i)
+        h.update(b)
+        let sk = bls_scalar_from_be_bytes_mod_r(h.finish())
+        let pk_b = bls_g1_compress(bls_sk_to_pk_g1(sk))
+        let vote_pk = std.crypto.sha256(std.bytes.of_str("alpenglow-vote-$i"))
+        let node_pk = rotor_test_val_key(500 + i)
+        let stake = if i < 6 { 80_000_000_000_000u64 } else if i < 14 { 40_000_000_000_000u64 } else { 20_000_000_000_000u64 }
+        assert ep.add_validator_full(vote_pk, node_pk, pk_b, stake)
+        node_keys.push(node_pk)
+        sks.push(sk)
+
+        let rtt_us: u64 = if i < 6 { 8_000 + i * 2_000 } else if i < 14 { 75_000 + (i - 6) * 2_500 } else { 160_000 + (i - 14) * 12_000 }
+        roster.index.insert(NodeKey { bytes: node_pk }, roster.nodes.len())
+        roster.nodes.push(Node {
+            id: i + 1
+            name: base58(node_pk)
+            contact: Contact {
+                key: node_pk
+                wallclock: 1_000_000
+                outset: 0
+                shred_version: 50093
+                version: Version { major: 2, minor: 2, patch: 0, stage: .Stable, commit: 0, feature_set: 0, client: 5 }
+                gossip: .None
+                repair: .None
+                door: .None
+                door_forward: .None
+                tvu: .None
+                sockets: 0
+            }
+            hash: [0; 32]
+            snapshot: 0
+            snapshot_wallclock: 0
+            snapshot_hash: [0; 32]
+            waiting: .None
+            pinged_ns: 0
+            rtt_us
+            beat_ms: 1_000_000
+            warm_ns: 0
+            led: 0
+        })
+    }
+
+    let l = Ledger.new(7, 50093, courier())
+    let bbls = votor_encode_bbls(ep)
+    assert l.apply_votor_epoch(bbls.view_of(), after(100))
+    l.sync_rotor_rtts(roster)
+
+    // Apply 1 FastFinalization (>= 80%: validators 0..14 -> 480 + 320 = 800 / 920 = 86.9%)
+    let bhash1 = std.crypto.sha256(b"slot-495000001")
+    let idx_ff: Vec<u64> = []
+    for i in 0u64..14 { idx_ff.push(i) }
+    let cert_ff = VotorCertificate {
+        epoch: 920
+        kind: .FinalizeFast
+        slot: 495_000_001
+        block_hash: bhash1
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx_ff, 20)
+        signature: test_aggregate_sign(sks, idx_ff, 920, .FinalizeFast, 495_000_001, bhash1)
+    }
+    assert l.apply_votor_cert(cert_ff) == .Accepted
+
+    // Apply 1 Slow Finalization (Notarize + Finalize) on next slot
+    let bhash2 = std.crypto.sha256(b"slot-495000002")
+    let idx_not: Vec<u64> = []
+    for i in 0u64..10 { idx_not.push(i) } // 480 + 160 = 640 / 920 = 69.5%
+    let cert_not = VotorCertificate {
+        epoch: 920
+        kind: .Notarize
+        slot: 495_000_002
+        block_hash: bhash2
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx_not, 20)
+        signature: test_aggregate_sign(sks, idx_not, 920, .Notarize, 495_000_002, bhash2)
+    }
+    let cert_fin = VotorCertificate {
+        epoch: 920
+        kind: .Finalize
+        slot: 495_000_002
+        block_hash: [0u8; 32]
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx_not, 20)
+        signature: test_aggregate_sign(sks, idx_not, 920, .Finalize, 495_000_002, [0u8; 32])
+    }
+    assert l.apply_votor_cert(cert_not) == .Accepted
+    assert l.apply_votor_cert(cert_fin) == .Accepted
+
+    // Trigger 1 SkipVsFinalization equivocation on finalized slot 495_000_001
+    let cert_eq = VotorCertificate {
+        epoch: 920
+        kind: .Skip
+        slot: 495_000_001
+        block_hash: [0u8; 32]
+        bitset_kind: .Base2
+        signers: votor_encode_base2(idx_not, 20)
+        signature: test_aggregate_sign(sks, idx_not, 920, .Skip, 495_000_001, [0u8; 32])
+    }
+    assert l.apply_votor_cert(cert_eq) == .EquivocationConflict
+
+    // Feed 36 verified slots into Shadow-Rotor to verify 32-slot ring wrap and live RTT metrics.
+    for s in 0u64..36 {
+        let slot = 495_000_001 + s
+        let leader = node_keys[s % 20]
+        let leader_rtt = roster.nodes[s % 20].rtt_us
+        assert l.rotor.on_verified_slot(slot, leader, 210 + (s % 40), leader_rtt)
+    }
+    assert l.rotor.samples.len() == ROTOR_RING_SIZE && l.rotor.total_evaluated == 36
+    for i in 0..l.rotor.samples.len() {
+        let smp = l.rotor.samples[i]
+        assert smp.matched_rtts == 64
+        assert smp.rotor_ms <= smp.rotor_10_drop_ms
+        assert smp.rotor_10_drop_ms <= smp.rotor_20_drop_ms
+        assert smp.savings_ms > 0
+    }
+
+    // Verify GET /alpenglow HTTP JSON endpoint against the exact required schema!
+    let pages = Pages { live: [], nodes: [], coins: [] }
+    let resp = answer(b"GET /alpenglow HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n", pages, mut l, after(500))
+    let raw = resp.view_of()
+    assert raw.starts_with(b"HTTP/1.1 200 OK\r\n")
+    let sep = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    let j = std.json.Cursor.new(raw[sep + 4..raw.len()])
+
+    assert j.field("epoch")?.as_u64()? == 920
+    assert j.field("blsValidatorsLoaded")?.as_u64()? == 20
+    assert j.field("totalStake")?.as_u64()? == 920_000_000_000_000u64
+    assert j.field("subgroupVerified")?.as_u64()? == 20
+    assert j.field("certsVerified")?.as_u64()? == 3
+    assert j.field("fastFinalized")?.as_u64()? == 1
+    assert j.field("slowFinalized")?.as_u64()? == 1
+    assert j.field("equivocations")?.as_u64()? == 1
+
+    let rj = j.field("rotor")?
+    assert rj.field("gamma")?.as_u64()? == 32
+    assert rj.field("totalShreds")?.as_u64()? == 64
+    let med_turb = rj.field("medianTurbineMs")?.as_u64()?
+    let med_rot = rj.field("medianRotorMs")?.as_u64()?
+    let med_rot20 = rj.field("medianRotor20DropMs")?.as_u64()?
+    let med_save = rj.field("medianSavingsMs")?.as_i64()?
+    assert med_turb >= 210 && med_rot > 0 && med_rot <= med_rot20
+    assert med_save > 0
+
+    let slots = rj.field("slots")?
+    // Newest-first: index 0 is slot 495_000_036, index 31 is slot 495_000_005.
+    assert slots.index(0)?.field("slot")?.as_u64()? == 495_000_036
+    assert slots.index(31)?.field("slot")?.as_u64()? == 495_000_005
+    assert slots.index(0)?.field("matchedRtts")?.as_u64()? == 64
+}
+
+test "Desk serves POST /internal/votor-epoch followed by GET /alpenglow over real TCP HTTP/1.1 socket" {
+    provide { std.sys.Host } {
+        let ep = VotorEpoch.new(930)
+        for i in 0u64..3 {
+            let sk = test_validator_sk(300 + i)
+            let pk_b = bls_g1_compress(bls_sk_to_pk_g1(sk))
+            let vote_pk = std.crypto.sha256(std.bytes.of_str("tcp-vote-$i"))
+            let node_pk = rotor_test_val_key(900 + i)
+            assert ep.add_validator_full(vote_pk, node_pk, pk_b, (i + 1) * 50_000_000_000u64)
+        }
+        let bbls = votor_encode_bbls(ep)
+
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(7, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+
+        let req_post = vtest_post_votor_epoch_req(bbls.view_of(), WORD, true)
+        let r_post = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, req_post.view_of())?
+        assert r_post.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+        assert l.votor_epoch.epoch == 930 && l.votor_epoch.validator_count() == 3
+
+        let r_get = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, b"GET /alpenglow HTTP/1.1\r\nHost: 127.0.0.1:4790\r\nConnection: close\r\n\r\n")?
+        let raw = r_get.view_of()
+        assert raw.starts_with(b"HTTP/1.1 200 OK\r\n")
+        let sep = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+        let j = std.json.Cursor.new(raw[sep + 4..raw.len()])
+        assert j.field("epoch")?.as_u64()? == 930
+        assert j.field("blsValidatorsLoaded")?.as_u64()? == 3
+        assert j.field("totalStake")?.as_u64()? == 300_000_000_000u64
+        assert j.field("subgroupVerified")?.as_u64()? == 3
+        assert j.field("rotor")?.field("gamma")?.as_u64()? == 32
+        assert j.field("rotor")?.field("totalShreds")?.as_u64()? == 64
+    }
+}
