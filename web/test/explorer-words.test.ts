@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExplorerInstructionSummary, ExplorerTxDetailData } from "../src/lib/explorer-read.ts";
-import { coinName, did, ends, purpose, receiver, since, sol, steps } from "../src/lib/explorer-words.ts";
+import { coinName, did, ends, everyone, purpose, receiver, since, sol, told as say } from "../src/lib/explorer-words.ts";
 
 const [SYSTEM, TOKEN, ATA, BUDGET, SWAP] = ["11111111111111111111111111111111", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", "ComputeBudget111111111111111111111111111111", "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"];
 const [WSOL, COIN, BOT] = ["So11111111111111111111111111111111111111112", "4cfya5iBCvuBhijhBMTY5aTfvNBqKnLPR7Uc2ZGkpump", "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB"];
@@ -38,6 +38,11 @@ test("a trade goes between the wallet and the coin, the way the money goes", () 
   assert.deepEqual(ends(tx({ kind: "sell", ...trade })).map((end) => end?.kind), ["coin", "wallet"]);
 });
 
+test("whoever used a program did not only send something", () => {
+  const [from, to] = ends(tx({ kind: "transfer", mint: COIN, programs: [SYSTEM, BOT], instructions: [told(SYSTEM, "transfer", ME, YOU)] }));
+  assert.deepEqual([from?.kind, to?.kind, to?.href], ["wallet", "program", `/explorer/address/${BOT}`]);
+});
+
 test("SOL that is sent goes to whom the transaction names", () => {
   const sent = tx({ kind: "funding", instructions: [told(ATA, "createIdempotent", ME, WSOL, YOURS, SYSTEM, TOKEN, YOU), told(SYSTEM, "transfer", ME, YOU), told(TOKEN, "transfer", BOT, ME, YOURS)] });
   assert.equal(receiver(sent), YOU);
@@ -63,12 +68,15 @@ test("what a transaction was for is the first program that not every transaction
   assert.equal(purpose({ program: SYSTEM, programs: [SYSTEM] }), null);
 });
 
-test("the steps are in plain words, without what only sets the fee, and twice the same stands once", () => {
-  const all = steps(tx({ kind: "buy", instructions: [told(BUDGET, "setComputeUnitLimit"), told(ATA, "createIdempotent"), told(ATA, "createIdempotent"), told(SYSTEM, "transfer", ME, YOURS), told(TOKEN, "syncNative", YOURS), told(SWAP, null), told(BOT, null), told(TOKEN, "closeAccount", YOURS)] }));
-  assert.deepEqual(all.map(({ said }) => said), ["Opened a coin account, twice", "Sent SOL", "Wrapped SOL", "Traded on PumpSwap", "Used a program", "Closed an account"]);
-  assert.deepEqual(all.map(({ to }) => to), [null, YOURS, null, null, BOT, null]);
+test("every instruction is told in plain words, by the program it is for", () => {
+  const all = [told(BUDGET, "setComputeUnitLimit"), told(ATA, "createIdempotent"), told(SYSTEM, "transfer"), told(TOKEN, "transferChecked"), told(TOKEN, "syncNative"), told(TOKEN, "somethingNew"), told(SWAP, null), told(BOT, null)];
+  assert.deepEqual(all.map((one) => say(one, "buy")), ["Set the fee", "Opened a coin account", "Sent SOL", "Sent coins", "Wrapped SOL", "Moved coins", "Traded on PumpSwap", "Used a program"]);
+  assert.equal(say(told(SWAP, null), "transfer"), "Used PumpSwap");
 });
 
-test("two payments to two wallets are two steps", () => {
-  assert.equal(steps(tx({ instructions: [told(SYSTEM, "transfer", ME, YOU), told(SYSTEM, "transfer", ME, BOT), told(SYSTEM, "transfer", ME, BOT)] })).length, 2);
+test("everybody in a transaction is named once, who signed it first and the programs last", () => {
+  const all = everyone(tx({ signers: [ME], programs: [SWAP], instructions: [told(SYSTEM, "transfer", ME, YOU), told(BOT, null, YOURS, YOU, TOKEN)] }));
+  assert.deepEqual(all.map(({ address }) => address), [ME, YOU, YOURS, TOKEN, SYSTEM, BOT, SWAP]);
+  assert.deepEqual(all.map(({ program }) => program), [null, null, null, "SPL Token", "System Program", "Program", "PumpSwap"]);
+  assert.deepEqual(all.filter(({ signs }) => signs).map(({ address }) => address), [ME]);
 });

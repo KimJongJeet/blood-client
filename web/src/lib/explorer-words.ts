@@ -43,7 +43,7 @@ const TOKEN: Record<string, string> = {
   initializeMint: "Made a new coin", initializeMint2: "Made a new coin", initializeAccount: "Opened an account", initializeAccount2: "Opened an account", initializeAccount3: "Opened an account",
 };
 
-/** The program that a transaction was made for, if it was for one. */
+/** The program that a transaction was made for, if it was for one. Whoever used one did more than send something. */
 export const purpose = (tx: Pick<ExplorerTxDetailData, "programs" | "program">): string | null =>
   [...(tx.programs ?? []), tx.program].find((program) => program && !TOOLS.has(programLabel(program) ?? "")) ?? null;
 
@@ -81,38 +81,27 @@ export function ends(tx: ExplorerTxDetailData): [from: End | null, to: End | nul
   if (tx.kind === "sell") return [coin, wallet];
   if (tx.kind === "buy" || tx.kind === "create") return [wallet, coin];
   const used = purpose(tx);
-  const to = tx.kind === "other" || used ? used : receiver(tx);
+  if (used) return [wallet, { ...at(used), kind: "program" }];
+  const to = receiver(tx);
   return [wallet, to ? at(to) : coin];
 }
 
-export interface Step {
-  said: string;
-  /** Who got something in it, or the program that nobody knows by a name. */
-  to: string | null;
-  program: string;
-  name: string | null;
+/** What one instruction did. What it is really called stands beside it on the page. */
+export function told({ program, programName, type }: ExplorerInstructionSummary, kind: Kind): string {
+  const name = programLabel(program) ?? programName;
+  if (name === "System Program") return SYSTEM[type ?? ""] ?? "Used Solana itself";
+  if (name === "SPL Token" || name === "Token-2022") return TOKEN[type ?? ""] ?? "Moved coins";
+  if (name === "Associated Token") return "Opened a coin account";
+  if (name === "Compute Budget") return "Set the fee";
+  if (name?.startsWith("Memo")) return "Wrote a note";
+  return name && (kind === "buy" || kind === "sell") ? `Traded on ${name}` : `Used ${name ?? "a program"}`;
 }
 
-/** What a transaction did, one step after the other. What only sets its fee is left out, and what it did twice stands once. */
-export function steps(tx: Pick<ExplorerTxDetailData, "instructions" | "kind">): Step[] {
-  const out: (Step & { times: number })[] = [];
-  for (const one of tx.instructions) {
-    const name = programLabel(one.program) ?? one.programName;
-    if (name === "Compute Budget" || name === "Lighthouse") continue;
-    const type = one.type ?? "";
-    const said =
-      name === "System Program" ? (SYSTEM[type] ?? "Used Solana itself")
-      : name === "SPL Token" || name === "Token-2022" ? (TOKEN[type] ?? "Moved coins")
-      : name === "Associated Token" ? "Opened a coin account"
-      : name?.startsWith("Memo") ? "Wrote a note"
-      : !name ? "Used a program"
-      : tx.kind === "buy" || tx.kind === "sell" ? `Traded on ${name}`
-      : `Used ${name}`;
-    const to = name ? goal(one) : one.program;
-    const last = out.at(-1);
-    if (last?.said === said && last.to === to) last.times++;
-    else out.push({ said, to, program: one.program, name, times: 1 });
-  }
-  return out.map(({ times, ...step }) => (times > 1 ? { ...step, said: `${step.said}, ${times === 2 ? "twice" : `${times} times`}` } : step));
+/** Everybody who is in a transaction, once: who signed it first, the programs last. */
+export function everyone(tx: Pick<ExplorerTxDetailData, "signer" | "signers" | "programs" | "instructions">): { address: string; signs: boolean; program: string | null }[] {
+  const signers = new Set([...(tx.signer ? [tx.signer] : []), ...(tx.signers ?? [])]);
+  const programs = new Set([...tx.instructions.map(({ program }) => program), ...(tx.programs ?? [])]);
+  const others = tx.instructions.flatMap(({ accounts }) => accounts).filter((address) => !signers.has(address) && !programs.has(address));
+  return [...new Set([...signers, ...others, ...programs])].map((address) => ({ address, signs: signers.has(address), program: programLabel(address) ?? (programs.has(address) ? "Program" : null) }));
 }
 // --- PURE_TESTABLE_END ---

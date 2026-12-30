@@ -2,26 +2,27 @@
 
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Figures } from "@/components/Figures";
-import { Fold } from "@/components/Fold";
 import { Panorama } from "@/components/Panorama";
 import type { ExplorerBlockDetailData } from "@/lib/explorer-read";
 import { since } from "@/lib/explorer-words";
 import { useFeed } from "@/lib/feed";
 import type { Past } from "@/lib/feed-types";
+import { clientName } from "@/lib/clients";
 import { count, short } from "@/lib/format";
 import { Wagon, type Load } from "@/lib/wagon";
 import { ExplorerSearch } from "./ExplorerSearch";
-import { Details, List, Name, TxRow, useRead } from "./Rows";
+import { Facts, Hash, List, TIME, TxRow, useRead } from "./Rows";
 
 const ROWS = 8;
 const LABEL = "figures absolute inset-x-0 bottom-[14px] text-center text-[17px] sm:bottom-[26px] sm:text-[20px]";
-const TIME: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false };
 
 /** How many transactions the block beside this one has: from the feed if it just passed, else our own route says it. */
 function useLoad(slot: number, past: Past[], due: boolean): Load {
-  const seen = past.find((row) => row[0] === slot);
+  // What the feed said of it stays, also after it has left the feed.
+  const kept = useRef<Past>(undefined);
+  const seen = (kept.current ??= past.find((row) => row[0] === slot));
   const [load, setLoad] = useState<Load>(undefined);
   const known = seen !== undefined;
   useEffect(() => {
@@ -48,6 +49,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
   const done = data !== null || gone !== null;
   const [later, earlier] = [useLoad(slot + 1, past, done), useLoad(slot - 1, past, done)];
   const { block, txs } = data ?? { block: null, txs: [] };
+  const seen = past.find((row) => row[0] === slot);
   const here = skipped ? null : (block?.txCount ?? undefined);
 
   useEffect(() => wagon.load([later, here, earlier]), [wagon, later, here, earlier]);
@@ -60,7 +62,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
     wagon.stale = true;
   }, [wagon]);
 
-  const lead = skipped ? "Its leader made no block here." : gone ? gone : block ? `A block${block.leader ? ` by ${block.leaderName || short(block.leader, 4)}` : ""}, made ${since(block.at)}.` : "One block of Solana.";
+  const lead = skipped ? "Its leader made no block here." : gone ? gone : block ? `Made${block.leader ? ` by ${block.leaderName || short(block.leader, 4)},` : ""} ${since(block.at)}.` : "One block of Solana.";
   const figures: [string, string][] = block
     ? ([[block.txCount, "transactions"], [block.swaps, "trades"], [block.births, "new coins"], [block.lateMs, "ms to reach us"]] as [number | null, string][]).filter((one): one is [number, string] => one[0] !== null).map(([n, label]) => [count(n), label])
     : ["transactions", "trades", "new coins", "ms to reach us"].map((label) => ["…", label]);
@@ -83,27 +85,27 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
       {!gone && (
         <>
           <Figures items={figures} />
+          <Facts
+            items={[
+              ["Slot", count(slot)],
+              ["Blockhash", block?.hash && <Hash value={block.hash} />],
+              ["Block id", seen && <Hash value={seen[1]} />],
+              ["Leader", block?.leader && <Hash value={block.leader} href={`/explorer/address/${block.leader}`} note={block.leaderName} />],
+              ["Its client", seen && clientName(seen[2][2])],
+              ["Block before it", block?.parent && <Link href={`/explorer/block/${block.parent}`} prefetch={false} className="transition-colors hover:text-accent">{count(block.parent)}</Link>],
+              ["Time", block?.at && new Date(block.at).toLocaleString("en-US", TIME)],
+              ["Shreds", (seen?.[3] ?? block?.shreds) && count(seen?.[3] ?? block!.shreds!)],
+              ["Signatures", (seen?.[5] ?? block?.signatures) && count(seen?.[5] ?? block!.signatures!)],
+              ["Checked by", block?.lateMs != null && `Our own node, ${count(block.lateMs)} ms after it was made`],
+              ["Run by", block?.ran ? `Our own SVM: ${count(block.ran)} transactions${block.passed !== null ? `, ${count(block.passed)} passed` : ""}${block.execUs ? `, in ${(block.execUs / 1000).toFixed(1)} ms` : ""}` : null],
+            ]}
+          />
           <div className="mt-5">
             <List title="In this block" rows={Math.min(data ? txs.length : ROWS, ROWS)} empty={data && !txs.length && "No trades and no payments."} more={{ left: Math.max(txs.length - many, 0), open: () => setMany(txs.length) }}>
               {txs.slice(0, many).map((tx, i) => <TxRow key={tx.sig} tx={tx} at={i} />)}
             </List>
           </div>
         </>
-      )}
-      {block && (
-        <Fold name="Details">
-          <Details
-            items={[
-              ["Made by", block.leader && <Name value={block.leader} href={`/explorer/address/${block.leader}`} />],
-              ["Time", block.at && new Date(block.at).toLocaleString("en-US", TIME)],
-              ["Hash", block.hash && <Name value={block.hash} />],
-              ["Block before it", block.parent && <Link href={`/explorer/block/${block.parent}`} prefetch={false} className="hover:text-accent">{count(block.parent)}</Link>],
-              ["Shreds", block.shreds && count(block.shreds)],
-              ["Signatures", block.signatures && count(block.signatures)],
-              ["Time to run its trades", block.execUs && `${(block.execUs / 1000).toFixed(1)} ms`],
-            ]}
-          />
-        </Fold>
       )}
     </main>
   );

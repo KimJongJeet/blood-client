@@ -11,10 +11,13 @@ import { DROP } from "@/lib/art";
 import { toClipboard } from "@/lib/clipboard";
 import type { ExplorerTxSummary } from "@/lib/explorer-read";
 import { coinName, did, sol } from "@/lib/explorer-words";
-import { short } from "@/lib/format";
+import { count, short } from "@/lib/format";
 import { age, dollars } from "@/lib/money";
 
 // What the pages of the explorer have in common: one list, one kind of row, and one table of what only few want to know.
+
+/** How a time is written where it has to be exact. */
+export const TIME: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false };
 
 type Done = Pick<ExplorerTxSummary, "kind" | "status">;
 export const tint = ({ kind, status }: Done) => (status === "failed" || kind === "sell" ? "text-down" : kind === "buy" ? "text-up" : kind === "create" ? "text-[#ffd0a8]" : "text-white/75");
@@ -69,15 +72,18 @@ export function TxRow({ tx, at, now, who = true }: { tx: ExplorerTxSummary; at: 
     <Row at={at}>
       <Link href={`/explorer/tx/${tx.sig}`} prefetch={false} className={LINE}>
         {tx.mint ? <Face mint={tx.mint} className="size-10 rounded-[9px]" /> : <Pixels art={DROP} className="h-9 w-10 shrink-0" />}
-        <span className="min-w-0 flex-1 truncate">
-          <span className={tint(tx)}>{did(tx)}</span> <span className="font-semibold">{name}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate"><span className={tint(tx)}>{did(tx)}</span> <span className="font-semibold">{name}</span></span>
+          <span className="block font-mono text-[15px] leading-tight text-white/55 sm:hidden">{short(tx.sig, 6)}</span>
         </span>
+        <span className="w-[178px] font-mono text-[15px] text-white/60 max-sm:hidden">{short(tx.sig, 8)}</span>
         {who && (
           <span className="flex w-[160px] items-center gap-2.5 truncate text-white/60 max-sm:hidden">
             {tx.signer ? short(tx.signer, 4) : ""}
             <TerminalOriginMark origin={tx.origin} masked={tx.masked} maskKind={tx.maskKind} size={20} disableTooltip />
           </span>
         )}
+        <span className="w-[124px] text-right tabular-nums text-white/60 max-lg:hidden">{tx.units ? `${count(tx.units)} CU` : ""}</span>
         <span className="figures min-w-[86px] text-right text-[19px]">{tx.usd ? dollars(tx.usd) : tx.sol ? `${sol(tx.sol)} SOL` : ""}</span>
         {now !== undefined && <span className="w-11 text-right tabular-nums text-white/60 max-sm:hidden">{tx.at && now - tx.at >= 2_000 ? age((now - tx.at) / 1000) : "now"}</span>}
       </Link>
@@ -85,8 +91,8 @@ export function TxRow({ tx, at, now, who = true }: { tx: ExplorerTxSummary; at: 
   );
 }
 
-/** A long name that can be copied, and opened if it is a place. */
-export function Name({ value, href, ends = 8 }: { value: string; href?: string; ends?: number }) {
+/** A hash, a signature or an address, whole, with a button that copies it. */
+export function Hash({ value, href, note }: { value: string; href?: string; note?: ReactNode }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -97,23 +103,26 @@ export function Name({ value, href, ends = 8 }: { value: string; href?: string; 
     timer.current = setTimeout(() => setCopied(false), 1500);
   };
   return (
-    <span className="inline-flex min-w-0 items-center gap-1">
-      {href ? <Link href={href} prefetch={false} title={value} className="truncate transition-colors hover:text-accent">{short(value, ends)}</Link> : <span title={value} className="truncate">{short(value, ends)}</span>}
-      <button type="button" onClick={copy} aria-label={copied ? "Copied" : "Copy"} className={`-mr-[11px] grid size-10 shrink-0 place-items-center rounded-[9px] transition-colors ${copied ? "text-up" : "text-white/55 hover:text-white"}`}>
+    <span className="flex min-w-0 items-center gap-1.5">
+      <span className="min-w-0 break-all font-mono text-[15px] leading-[1.45] sm:text-[16px]">
+        {href ? <Link href={href} prefetch={false} className="transition-colors hover:text-accent">{value}</Link> : value}
+      </span>
+      <button type="button" onClick={copy} aria-label={copied ? "Copied" : "Copy"} className={`grid size-9 shrink-0 place-items-center rounded-[9px] transition-colors ${copied ? "text-up" : "text-white/55 hover:text-white"}`}>
         {copied ? <Check size={18} weight="bold" /> : <Copy size={18} weight="bold" />}
       </button>
+      {note && <span className="shrink-0 text-white/65">{note}</span>}
     </span>
   );
 }
 
-/** What only a few want to know, a line for each. One without a value is left out. */
-export function Details({ items }: { items: [label: string, value: ReactNode][] }) {
+/** What proves that it is real, a line for each. One without a value is left out. */
+export function Facts({ items, className = "mt-5" }: { items: [label: string, value: ReactNode][]; className?: string }) {
   return (
-    <dl className="grid gap-x-14 text-[17px] md:grid-cols-2">
+    <dl className={`card divide-y divide-white/10 px-5 py-2 text-[17px] sm:px-8 sm:py-3.5 ${className}`}>
       {items.filter(([, value]) => value).map(([label, value]) => (
-        <div key={label} className="flex min-h-14 items-center justify-between gap-6 border-b border-white/10 py-1.5">
-          <dt className="shrink-0 text-white/65">{label}</dt>
-          <dd className="min-w-0 text-right tabular-nums">{value}</dd>
+        <div key={label} className="grid min-h-[58px] content-center items-center gap-x-8 gap-y-0.5 py-2.5 sm:grid-cols-[170px_minmax(0,1fr)]">
+          <dt className="text-white/65">{label}</dt>
+          <dd className="min-w-0 tabular-nums">{value}</dd>
         </div>
       ))}
     </dl>
