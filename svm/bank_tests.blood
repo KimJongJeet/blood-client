@@ -302,6 +302,44 @@ test "a wallet opens a token account, fills it, and closes it again, with the re
     assert b.store.balance(purse) == 0 && b.store.balance(who(1)) == 10 * SOL - 10_000
 }
 
+/// The token program's transfer that names the coin as well. It has six digits.
+priv fn handing_of(mint: Key, from: Key, to: Key, owner: Key, amount: u64) -> Step {
+    let data: Vec<u8> = [12]
+    data.push_u64_le(amount)
+    data.push(6)
+    Step { program: TOKEN, accounts: [(from, false, true), (mint, false, false), (to, false, true), (owner, true, false)], data: move data }
+}
+
+test "who sells out of a token account that nobody knew of has less afterwards, and not a billion more" {
+    let l = calm_live()
+    l.bank = small_bank()
+    provide { std.sys.Host } {
+        let r = std.bytes.Reader.new(std.sys.Fs.read("fixtures/real.bin")?)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        l.bank.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    // Of one coin nobody knows where it is traded, of the other one we know the curve.
+    for n in 50u8..52 {
+        let (mint, buyer) = (who(n), who(n + 10))
+        put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+        put_spl_vault(mut l.bank.store, buyer, mint, who(2), 0)
+        if n == 51 { put_curve(mut l.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, false) }
+        l.market.births(l.bank.store, [birth(mint, who(2))])
+        l.market.hold([Holding { account: who(9), mint, owner: who(1), before: 0, after: 9_000 }])
+        let purse = purse_of(who(1), mint, TOKEN)
+        // Twice in one transaction.
+        let o = l.bank.run(draft(who(1), [handing_of(mint, purse, buyer, who(1), 5_000), handing_of(mint, purse, buyer, who(1), 3_000)], who(99)))
+        assert went(o) && o.doubt && o.holdings.len() == 2
+        for h in o.holdings {
+            assert h.mint == mint
+            if h.owner == who(1) { assert h.before == h.after + 8_000 } else { assert h.owner == who(2) && h.before == 0 && h.after == 8_000 }
+        }
+        l.market.hold(o.holdings)
+        assert l.market.amount_of(mint, who(1)) == 1_000 && l.market.amount_of(mint, who(2)) == 8_000
+    }
+}
+
 test "what is not there counts for nothing among what a transaction loads" {
     let b = small_bank()
     // Somebody has looked: there is no such account. Whoever sends SOL to it sets the limit to what the payer and the two programs count for.

@@ -1681,9 +1681,14 @@ fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses)
         r.held[i].lamports = g.purses[k].1.lamports
         r.held[i].data = g.purses[k].1.data.clone()
         r.held[i].guess = true
+        r.held[i].was_owner = r.held[i].owner
+        r.held[i].was_lamports = r.held[i].lamports
+        r.held[i].was_length = r.held[i].data.len()
     }
     for one in g.prices { r.set_price(one.0, one.1) }
     for one in g.sums { r.set_tokens(store, one.0, one.1) }
+    // Whatever is taken for granted was there before. Otherwise it would look as if the transaction had given it to somebody.
+    for one in g.purses { r.held[one.0].was = .None }
     size
 }
 

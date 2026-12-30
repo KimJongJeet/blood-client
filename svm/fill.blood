@@ -1085,7 +1085,7 @@ priv fn Live.meet(mut l: Live, events: [Event]) {
 }
 
 /// How much of a coin the market thinks that somebody has.
-priv fn Market.amount_of(mut m: Market, mint: Key, who: Key) -> u64 {
+fn Market.amount_of(mut m: Market, mint: Key, who: Key) -> u64 {
     let .Some(place) = m.place_of(mint) else { return 0 }
     let .Some(at) = m.coins[place].who.get_cloned(who) else { return 0 }
     m.coins[place].wallets[at.to_u64()].amount
