@@ -1,13 +1,12 @@
 import type { Metadata } from "next";
-import { Page } from "@/components/Page";
 import { Nodes } from "@/components/Nodes";
 
 export const metadata: Metadata = { title: "Nodes, Blood Client" };
 
 export default function At() {
   return (
-    <Page picture="nodes" title="Nodes" lead="Every machine our node has found.">
+    <main className="wrap pt-6 sm:pt-7">
       <Nodes full />
-    </Page>
+    </main>
   );
 }

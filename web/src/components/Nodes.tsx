@@ -11,6 +11,7 @@ import type { NodeRow } from "@/lib/feed-types";
 import { count, short } from "@/lib/format";
 import { Belt } from "./Belt";
 import { Button } from "./Button";
+import { Forest } from "./nodes/Forest";
 import { Pixels } from "./Pixels";
 
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-5 px-5 sm:px-7 lg:grid-cols-[1.6fr_1.7fr_0.8fr_1.1fr_0.8fr]";
@@ -20,12 +21,12 @@ const FAR = 400;
 const ORDERS = [["fresh", "Just answered"], ["near", "Closest"], ["far", "Farthest"]] as const;
 type Order = (typeof ORDERS)[number][0];
 
-/** The table of nodes: five on the front page, `full` on its own. */
+/** The table of nodes: five on the front page, `full` on its own under a picture of all of them. */
 export function Nodes({ full = false }: { full?: boolean }) {
   const { live, nodes } = useFeed();
   const [order, setOrder] = useState<Order>("fresh");
   const [query, setQuery] = useState("");
-  const [room, setRoom] = useState(full ? 20 : 5);
+  const [room, setRoom] = useState(full ? 10 : 5);
   const field = useRef<HTMLInputElement>(null);
   const fresh = useRef<{ at: number; ids: number[] }>({ at: 0, ids: [] });
 
@@ -54,7 +55,8 @@ export function Nodes({ full = false }: { full?: boolean }) {
 
   return (
     <section className={full ? "" : "mt-14"}>
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-4">
+      {full && <Forest query={query} onQuery={setQuery} found={wanted.length >= 2 ? found : null} field={field} />}
+      <div className={`flex flex-wrap items-center gap-x-6 gap-y-4 ${full ? "mt-7" : ""}`}>
         {!full && <h2 className="font-display text-[34px] leading-[1.13]">Nodes</h2>}
         <div className="flex gap-0.5 rounded-[11px] bg-white/[0.08] p-1">
           {ORDERS.map(([id, name]) => (
@@ -68,7 +70,7 @@ export function Nodes({ full = false }: { full?: boolean }) {
             All nodes <ArrowRight size={18} weight="bold" className="transition-transform group-hover:translate-x-1" />
           </Link>
         )}
-        <form
+        {!full && <form
           onSubmit={(event) => {
             event.preventDefault();
             field.current?.focus();
@@ -78,7 +80,7 @@ export function Nodes({ full = false }: { full?: boolean }) {
           <MagnifyingGlass size={22} className="shrink-0 text-white/60" />
           <input ref={field} id="find" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Identity, client or release" aria-label="Find a node by identity, client or release" spellCheck={false} autoComplete="off" className="h-full min-w-0 flex-1 bg-transparent text-[17px] outline-none placeholder:text-white/50" />
           <Button onClick={() => field.current?.focus()} look="quiet" className="h-11">Find</Button>
-        </form>
+        </form>}
       </div>
 
       <div className="card mt-5 overflow-hidden rounded-[16px]">
@@ -89,7 +91,7 @@ export function Nodes({ full = false }: { full?: boolean }) {
           <span className="max-lg:hidden">Client</span>
           <span className="max-lg:hidden">Release</span>
         </div>
-        <Belt top={found ? undefined : rows[0]?.[0]} className={wanted ? "" : found ? "min-h-[395px]" : full ? "h-[1580px]" : "h-[395px]"}>
+        <Belt top={found ? undefined : rows[0]?.[0]} className={wanted ? "" : found ? "min-h-[395px]" : full ? "h-[790px]" : "h-[395px]"}>
           {rows.map((row) => <Row key={row[0]} row={row} />)}
           {wanted && nodes.length > 0 && !rows.length && <li className="px-7 py-10 text-center text-[17px] text-white/65">No node starts with “{query.trim()}”. Try the first letters of its identity.</li>}
         </Belt>
