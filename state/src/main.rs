@@ -356,6 +356,13 @@ async fn async_main() -> Result<()> {
         Arc::clone(&shutdown_flag),
     ));
 
+    // Reads the block height from a peer's snapshot while the recorded blocks cannot tell it.
+    let height_handle = tokio::spawn(snapshot::bank::keep_height_known(
+        Arc::clone(&db),
+        prophet_snapshot_config.clone(),
+        Arc::clone(&shutdown_flag),
+    ));
+
     // Zero-RPC Prophet ChaCha20 epoch leader schedule engine + live self-auditor + BSCH v1 pusher.
     let prophet_handle = tokio::spawn(run_prophet_loop(
         Arc::clone(&db),
@@ -517,10 +524,12 @@ async fn async_main() -> Result<()> {
     shutdown_flag.store(true, Ordering::Release);
     tap_handle.abort();
     spec_handle.abort();
+    height_handle.abort();
     prophet_handle.abort();
     bls_scanner_handle.abort();
     let _ = tap_handle.await;
     let _ = spec_handle.await;
+    let _ = height_handle.await;
     let _ = prophet_handle.await;
     let _ = bls_scanner_handle.await;
     drop(app_state);

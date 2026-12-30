@@ -15,10 +15,11 @@ use super::{StateDb, CF_BLOCKS, CF_META};
 use crate::types::{decode_pubkey, StoredBlock};
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::RwLock;
-use rocksdb::{BoundColumnFamily, Direction, IteratorMode, WriteBatch, DB};
+use rocksdb::{BoundColumnFamily, Direction, IteratorMode, ReadOptions, WriteBatch, DB};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{error, info, warn};
 
 const ROW_PREFIX: &[u8; 4] = b"chn:";
@@ -36,6 +37,11 @@ const MANIFESTS_MAX: usize = 64;
 
 /// Rows of older blocks are written in batches of this size when an existing database gets its rows.
 const BACKFILL_BATCH: usize = 4_096;
+
+/// So many threads read those blocks, each a part of the slots and this much at a time. A stored block is large
+/// because of its signatures, and the start waits for this.
+const BACKFILL_READERS: u64 = 8;
+const BACKFILL_READAHEAD: usize = 2 << 20;
 
 /// Slot and block height of a mainnet bank, read from its snapshot manifest on 2026-12-30. Slots without a
 /// block only widen the distance between slot and height, so no later block is higher than its slot less
@@ -295,31 +301,41 @@ impl Rows {
     /// Gives every block above the newest row its own row: all of them in a database that was written before
     /// there were rows, and those that an older version recorded after a rollback.
     fn backfill(&mut self, db: &DB, meta: &Arc<BoundColumnFamily<'_>>) -> Result<()> {
-        let blocks = db
-            .cf_handle(CF_BLOCKS)
-            .ok_or_else(|| anyhow!("missing blocks column family"))?;
+        let started = Instant::now();
         let from = self
             .near
             .last_key_value()
             .map_or(0, |(slot, _)| slot.saturating_add(1));
-        let mut fresh: Vec<(u64, Row)> = Vec::new();
+        let Some((first, last)) = recorded_range(db, from)? else {
+            return Ok(());
+        };
+        let step = (last - first) / BACKFILL_READERS + 1;
+        let parts: Vec<Result<Vec<(u64, Row)>>> = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..BACKFILL_READERS)
+                .map(|n| first.saturating_add(n * step))
+                .map(|from| scope.spawn(move || read_rows(db, from, from.saturating_add(step))))
+                .collect();
+            readers
+                .into_iter()
+                .map(|reader| {
+                    reader
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("a reader of stored blocks panicked")))
+                })
+                .collect()
+        });
         let mut written = 0usize;
-        for item in db.iterator_cf(
-            &blocks,
-            IteratorMode::From(&from.to_be_bytes(), Direction::Forward),
-        ) {
-            let (_, raw) = item?;
-            let head: BlockHead =
-                bincode::deserialize(&raw).context("failed to decode a stored block")?;
-            fresh.push((head.slot, Row::of(&head)));
-            if fresh.len() >= BACKFILL_BATCH {
-                written += self.write_rows(db, meta, &mut fresh)?;
+        for part in parts {
+            for fresh in part?.chunks(BACKFILL_BATCH) {
+                self.write_rows(db, meta, fresh)?;
+                written += fresh.len();
             }
         }
-        written += self.write_rows(db, meta, &mut fresh)?;
-        if written > 0 {
-            info!(blocks = written, "gave recorded blocks their chain rows");
-        }
+        info!(
+            blocks = written,
+            ms = started.elapsed().as_millis() as u64,
+            "gave recorded blocks their chain rows"
+        );
         Ok(())
     }
 
@@ -327,18 +343,17 @@ impl Rows {
         &mut self,
         db: &DB,
         meta: &Arc<BoundColumnFamily<'_>>,
-        fresh: &mut Vec<(u64, Row)>,
-    ) -> Result<usize> {
-        let count = fresh.len();
+        fresh: &[(u64, Row)],
+    ) -> Result<()> {
         let mut batch = WriteBatch::default();
-        for (slot, row) in fresh.drain(..) {
+        for (slot, row) in fresh {
             let mut edit = Edit::new(db, meta, self);
-            edit.add(slot, row)?;
+            edit.add(*slot, *row)?;
             let changed = edit.changed;
             self.keep(meta, &mut batch, changed);
         }
         db.write(batch)?;
-        Ok(count)
+        Ok(())
     }
 
     /// Puts changed rows into `batch` and into memory.
@@ -373,6 +388,41 @@ impl Rows {
             }
         }
     }
+}
+
+/// The first and the last recorded slot from `from` on.
+fn recorded_range(db: &DB, from: u64) -> Result<Option<(u64, u64)>> {
+    let blocks = db
+        .cf_handle(CF_BLOCKS)
+        .ok_or_else(|| anyhow!("missing blocks column family"))?;
+    let slot = |mode: IteratorMode| -> Result<Option<u64>> {
+        let Some(item) = db.iterator_cf(&blocks, mode).next() else {
+            return Ok(None);
+        };
+        Ok(item?.0.as_ref().try_into().ok().map(u64::from_be_bytes))
+    };
+    let first = slot(IteratorMode::From(&from.to_be_bytes(), Direction::Forward))?;
+    Ok(first.zip(slot(IteratorMode::End)?))
+}
+
+/// Makes the rows of the blocks recorded from slot `from` up to `to`, without `to`.
+fn read_rows(db: &DB, from: u64, to: u64) -> Result<Vec<(u64, Row)>> {
+    let blocks = db
+        .cf_handle(CF_BLOCKS)
+        .ok_or_else(|| anyhow!("missing blocks column family"))?;
+    let mut options = ReadOptions::default();
+    options.set_readahead_size(BACKFILL_READAHEAD);
+    options.fill_cache(false);
+    options.set_iterate_upper_bound(to.to_be_bytes().to_vec());
+    let mode = IteratorMode::From(&from.to_be_bytes(), Direction::Forward);
+    db.iterator_cf_opt(&blocks, options, mode)
+        .map(|item| {
+            let (_, raw) = item?;
+            let head: BlockHead =
+                bincode::deserialize(&raw).context("failed to decode a stored block")?;
+            Ok((head.slot, Row::of(&head)))
+        })
+        .collect()
 }
 
 /// The rows as they are, with the changes of one operation on top.
@@ -780,6 +830,38 @@ impl StateDb {
         .filter(|(known, _)| *known <= slot)
         .max()
         .map(|(known, height)| height + (slot - known))
+    }
+
+    /// While the height of the newest block is unknown: the lowest slot whose manifest makes it known, because
+    /// the recorded blocks go on from there without a hole. `None` as soon as it is known.
+    pub fn height_wanted_from(&self) -> Option<u64> {
+        let tip = self.indexed_slot();
+        if tip == 0 || self.block_height_at(tip).is_some() {
+            return None;
+        }
+        let rows = self.chain.0.read();
+        let mut at = tip;
+        while let Some(row) = rows.near.get(&at) {
+            if row.parent >= at {
+                break;
+            }
+            at = row.parent;
+        }
+        Some(at)
+    }
+
+    /// Whether a bank at `slot` can have this height, judged by the last known block before it: the chain went on
+    /// by at least one block, and by no more than one for each slot.
+    pub fn can_have_height(&self, slot: u64, height: u64) -> bool {
+        let rows = self.chain.0.read();
+        let manifest = rows.manifests.range(..slot).next_back();
+        let known = [
+            rows.top,
+            manifest.map(|(slot, count)| (*slot, count.height)),
+            Some(MAINNET_BANK),
+        ];
+        let before = known.into_iter().flatten().filter(|(known, _)| *known < slot).max();
+        before.map_or(true, |(known, at)| height > at && height - at <= slot - known)
     }
 
     /// Whether the chain has a block at `slot`, passed it, or was not seen there.

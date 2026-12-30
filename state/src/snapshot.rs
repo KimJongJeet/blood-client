@@ -14,6 +14,8 @@
 //!    `StateDb::reconcile_dirty_since(snapshot_slot)`, flush SSTs and flip
 //!    `StateDb::set_snapshot_ready(snapshot_slot)`, then clear `snapshot_active`.
 
+pub mod bank;
+
 use crate::appendvec::{
     extract_snapshot_slot_from_filename, parse_appendvec_path_slot, parse_appendvec_reader,
 };
