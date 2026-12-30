@@ -7,8 +7,11 @@ use crate::db::results::Results;
 use crate::db::{ChainBlock, Picture, StateDb};
 use crate::exact::{Key, KeyState};
 use crate::rpc::units::decimals_of;
-use crate::solana::{parse_transaction_with_lookup, ParsedTx, Rent, SYSVAR_RENT_ID};
-use crate::types::{decode_base58_32, StoredAccount, StoredTx, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WRAPPED_SOL_MINT};
+use crate::solana::{parse_transaction_with_lookup, CompiledInstruction, ParsedTx, Rent, SYSVAR_RENT_ID};
+use crate::types::{
+    decode_base58_32, StoredAccount, StoredTx, COMPUTE_BUDGET_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    WRAPPED_SOL_MINT,
+};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -20,14 +23,20 @@ const INSTRUCTIONS_SYSVAR: Key = decode_base58_32("Sysvar1nstructions11111111111
 /// The engine does not know the decimals of the mint.
 const NO_DECIMALS: u8 = 255;
 const TOKEN_PROGRAMS: [Key; 2] = [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
+/// Jito's. Half of all transactions put a tip into one of its eight accounts, and with every new leader it takes out all but
+/// their rent, for the leader before and for whoever builds the blocks. The new one pays the fee, and his account is
+/// always wrong here: nobody tells the engine what he earns with his blocks.
+const TIP_PAYMENT: Key = decode_base58_32("T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt");
+/// So many bytes each of the eight has.
+const TIPS_SIZE: usize = 8;
 /// So many accounts are read at a time.
 const READ_AT_ONCE: usize = 8_192;
 
 /// What came of a window.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Report {
-    /// The last slot in front of which a block is missing, or of whose block not everything is known that it has written.
-    /// Nothing counts that came before.
+    /// The slot in front of which a block is missing, or of whose block not everything is known that it has written.
+    /// Then nothing counts.
     pub hole: Option<u64>,
     pub blocks: usize,
     /// So many of them the engine has told.
@@ -62,10 +71,6 @@ struct Window<'a> {
     last: &'a Picture<'a>,
     rent: Rent,
     judge: Judge,
-    /// There was a hole, so what the accounts had in front of the window does not say what they had behind it.
-    has_hole: bool,
-    /// The blocks since then.
-    blocks: Vec<Block>,
     results: Results<'a>,
     /// Makes the fingerprints of the token accounts.
     state: KeyState,
@@ -85,36 +90,40 @@ pub(super) fn judge(
     frames: &BTreeMap<u64, Vec<u8>>,
 ) -> Result<Report> {
     let chain = db.chain_blocks(first.slot + 1, last.slot, usize::MAX)?;
+    let report = Report { blocks: chain.len(), ..Report::default() };
+    let mut parent = first.slot;
+    for block in &chain {
+        if block.parent_slot != parent {
+            return Ok(Report { hole: Some(block.slot), ..report });
+        }
+        parent = block.slot;
+    }
+    if parent != last.slot {
+        return Ok(Report { hole: Some(last.slot), ..report });
+    }
+
     let rent = last.exact_account(&SYSVAR_RENT_ID)?.and_then(|row| Rent::read(&row.data)).context("the rent is not known")?;
     let mut window = Window {
         db,
         first,
         last,
-        rent,
         judge: Judge::new(&rent),
-        has_hole: false,
-        blocks: Vec::with_capacity(chain.len()),
+        rent,
         results: db.results(),
         state: KeyState::default(),
         tables: RefCell::default(),
         decimals: HashMap::from([(WRAPPED_SOL_MINT, Some(9))]),
         next: 0,
-        report: Report { blocks: chain.len(), ..Report::default() },
+        report,
     };
-    let mut parent = first.slot;
-    for chain in &chain {
-        if chain.parent_slot != parent {
-            window.begin_anew(chain.slot);
-        }
-        parent = chain.slot;
-        if !window.go_through(chain, frames.get(&chain.slot))? {
-            window.begin_anew(chain.slot);
-        }
+    let mut blocks = Vec::with_capacity(chain.len());
+    for block in &chain {
+        let Some(told) = window.go_through(block, frames.get(&block.slot))? else {
+            return Ok(Report { hole: Some(block.slot), ..window.report });
+        };
+        blocks.push(told);
     }
-    if parent != last.slot {
-        window.begin_anew(last.slot);
-    }
-    let Window { judge, state, mut blocks, mut report, .. } = window;
+    let Window { judge, state, mut report, .. } = window;
     let verdict = judge.verdict(|keys| stands(last, &state, keys))?;
     report.accounts = verdict.accounts;
     report.torn = verdict.torn;
@@ -174,29 +183,19 @@ fn is_made(purses: &[Purse], mint: &Key) -> bool {
 }
 
 impl<'a> Window<'a> {
-    /// Not everything is known that was written in front of `slot`, or in it. What has come from there, and whether
-    /// something has taken it back, does not have to show at the end.
-    fn begin_anew(&mut self, slot: u64) {
-        self.report.hole = Some(slot);
-        self.has_hole = true;
-        self.judge = Judge::new(&self.rent);
-        self.blocks.clear();
-        self.next = 0;
-    }
-
-    /// Hands the next block to the judge. False if we do not know everything that it could have written.
-    fn go_through(&mut self, chain: &ChainBlock, frame: Option<&Vec<u8>>) -> Result<bool> {
+    /// Hands the next block to the judge. `None` if we do not know everything that it could have written.
+    fn go_through(&mut self, chain: &ChainBlock, frame: Option<&Vec<u8>>) -> Result<Option<Block>> {
         if self.db.exact.touch.is_unreadable(chain.slot) {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(txs) = self.db.txs_in(chain.slot)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let parse = |tx: &StoredTx| {
             parse_transaction_with_lookup(&tx.raw, |key| self.table(key)).filter(|parsed| parsed.alt_resolved)
         };
         let Some(parsed) = txs.iter().map(parse).collect::<Option<Vec<ParsedTx>>>() else {
-            return Ok(false);
+            return Ok(None);
         };
         let raw = frame.map(|frame| zstd::decode_all(frame.as_slice())).transpose().context("failed to unpack a block")?;
         let frame = raw.as_deref().map(Frame::read).transpose()?;
@@ -210,8 +209,7 @@ impl<'a> Window<'a> {
 
         let named = parsed.iter().flat_map(|tx| &tx.all_keys).filter(|key| **key != INSTRUCTIONS_SYSVAR);
         let new = self.judge.unknown(named);
-        let had = if self.has_hole { vec![None; new.len()] } else { stands(self.first, &self.state, &new)? };
-        for (key, stand) in new.iter().zip(had) {
+        for (key, stand) in new.iter().zip(stands(self.first, &self.state, &new)?) {
             self.judge.meet(*key, stand);
         }
 
@@ -223,15 +221,12 @@ impl<'a> Window<'a> {
         };
         let mut effects = Vec::with_capacity(told.len());
         for (tx, parsed) in txs.iter().zip(&parsed) {
-            let effect = match told.remove(&tx.signature) {
-                Some(effect) => self.take(tx, parsed, effect, order)?,
-                None => None,
-            };
-            match effect {
-                Some(effect) => {
-                    self.report.told += 1;
-                    block.numbers.push(self.next);
-                    effects.push(effect);
+            match told.remove(&tx.signature).and_then(|effect| whole(effect, parsed, order)) {
+                Some(mut effect) => {
+                    if self.hear(tx, parsed, &mut effect)? {
+                        block.numbers.push(self.next);
+                        effects.push(effect);
+                    }
                 }
                 None => self.judge.miss(parsed.writable.iter()),
             }
@@ -239,8 +234,7 @@ impl<'a> Window<'a> {
         }
         let body = bincode::serialize(&effects).context("failed to encode what a block did")?;
         block.body = zstd::encode_all(body.as_slice(), PACKING).context("failed to pack what a block did")?;
-        self.blocks.push(block);
-        Ok(true)
+        Ok(Some(block))
     }
 
     /// A lookup table with everything that was ever in it. It only grows, until it is closed.
@@ -253,44 +247,28 @@ impl<'a> Window<'a> {
         table.clone()
     }
 
-    /// Brings an effect into the order of Solana and hands it to the judge. `None` if it does not belong to the
-    /// transaction, or if the engine does not know everything.
-    fn take<'e>(
-        &mut self,
-        tx: &StoredTx,
-        parsed: &ParsedTx,
-        mut effect: Effect<'e>,
-        order: Order,
-    ) -> Result<Option<Effect<'e>>> {
+    /// Hands to the judge what a transaction did. False if nobody can be told of it, because nobody knows the decimals of
+    /// one of its mints.
+    fn hear(&mut self, tx: &StoredTx, parsed: &ParsedTx, effect: &mut Effect<'_>) -> Result<bool> {
         let keys = &parsed.all_keys;
-        if effect.before.len() != keys.len() {
-            return Ok(None);
-        }
-        if order == Order::Tables {
-            put_in_order(&mut effect, parsed);
-        }
-        for (key, sum) in keys.iter().zip(&mut effect.before) {
-            if *key == INSTRUCTIONS_SYSVAR && *sum == NO_SUM {
-                *sum = 0;
-            }
-        }
-        let known = |account: &u8| usize::from(*account) < keys.len();
-        let is_whole = effect.before.iter().chain(effect.after.iter().map(|(_, sum)| sum)).all(|sum| *sum != NO_SUM)
-            && effect.after.iter().map(|(account, _)| account).all(known)
-            && effect.purses.iter().map(|purse| &purse.account).all(known)
-            && effect.calls.iter().flatten().all(|call| known(&call.program) && call.accounts.iter().all(known));
-        if !is_whole {
-            return Ok(None);
-        }
         effect.place = tx.tx_index;
 
         let mut changes: Vec<Change> = Vec::with_capacity(keys.len());
-        changes.extend(effect.before.iter().map(|sum| {
+        changes.extend(effect.before.iter().zip(&parsed.effective_writable).map(|(sum, writable)| {
             let stand = Stand { lamports: *sum, ..Stand::default() };
-            Change { before: stand, after: stand, made: false }
+            Change { before: stand, after: stand, writable: *writable, ..Change::default() }
         }));
         for (account, sum) in &effect.after {
             changes[usize::from(*account)].after.lamports = *sum;
+        }
+        if takes_out_tips(parsed) {
+            let left = self.rent.minimum(TIPS_SIZE);
+            changes.iter_mut().for_each(|change| change.is_drained = change.writable && change.after.lamports == left);
+            // He only pays if he is not the one who gets the tips as well.
+            let is_named_once = |named: &CompiledInstruction| named.accounts.iter().filter(|key| **key == 0).count() < 2;
+            let payer = &mut changes[0];
+            payer.only_pays = payer.before.lamports.checked_sub(payer.after.lamports) == Some(parsed.fee)
+                && parsed.instructions.iter().all(is_named_once);
         }
         for purse in &effect.purses {
             let change = &mut changes[usize::from(purse.account)];
@@ -318,12 +296,13 @@ impl<'a> Window<'a> {
         for purse in &mut effect.purses {
             has_decimals &= self.name_decimals(purse);
         }
+        self.report.told += 1;
         self.report.other_sum += usize::from(!takes_its_fee);
         self.report.other_result += usize::from(!ends_as_told);
         self.report.no_decimals += usize::from(!has_decimals);
         let named = keys.iter().zip(changes).filter(|(key, _)| **key != INSTRUCTIONS_SYSVAR);
-        self.judge.hear(named, takes_its_fee && ends_as_told && has_decimals);
-        Ok(Some(effect))
+        self.judge.hear(named, takes_its_fee && ends_as_told);
+        Ok(has_decimals)
     }
 
     /// Fills in the decimals if the engine did not know them, because the mint is gone by now. It can be so short-lived
@@ -342,10 +321,41 @@ impl<'a> Window<'a> {
     }
 }
 
+/// Whether a transaction calls Jito's program for the tips and nothing else.
+fn takes_out_tips(parsed: &ParsedTx) -> bool {
+    let program = |call: &CompiledInstruction| parsed.all_keys.get(usize::from(call.program_id_index));
+    let is_one = |program: Option<&Key>| [Some(&TIP_PAYMENT), Some(&COMPUTE_BUDGET_PROGRAM_ID)].contains(&program);
+    parsed.instructions.iter().map(program).any(|program| program == Some(&TIP_PAYMENT))
+        && parsed.instructions.iter().map(program).all(is_one)
+}
+
 /// Whether two errors in the JSON of Solana are the same.
 pub(crate) fn is_same(one: Option<&str>, other: Option<&str>) -> bool {
     let read = |err: Option<&str>| err.map(serde_json::from_str::<Value>).transpose().ok();
     one == other || read(one).is_some_and(|one| Some(one) == read(other))
+}
+
+/// An effect in the order of Solana. `None` if it does not belong to the transaction, or if the engine does not know
+/// everything.
+fn whole<'e>(mut effect: Effect<'e>, parsed: &ParsedTx, order: Order) -> Option<Effect<'e>> {
+    let keys = &parsed.all_keys;
+    if effect.before.len() != keys.len() {
+        return None;
+    }
+    if order == Order::Tables {
+        put_in_order(&mut effect, parsed);
+    }
+    for (key, sum) in keys.iter().zip(&mut effect.before) {
+        if *key == INSTRUCTIONS_SYSVAR && *sum == NO_SUM {
+            *sum = 0;
+        }
+    }
+    let known = |account: &u8| usize::from(*account) < keys.len();
+    let is_whole = effect.before.iter().chain(effect.after.iter().map(|(_, sum)| sum)).all(|sum| *sum != NO_SUM)
+        && effect.after.iter().map(|(account, _)| account).all(known)
+        && effect.purses.iter().map(|purse| &purse.account).all(known)
+        && effect.calls.iter().flatten().all(|call| known(&call.program) && call.accounts.iter().all(known));
+    is_whole.then_some(effect)
 }
 
 /// Brings the balances from the order of the tables into that of Solana.

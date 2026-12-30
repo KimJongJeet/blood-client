@@ -5933,7 +5933,7 @@ mod tests {
                 signers: vec![signer],
                 writable: vec![signer],
                 programs: vec![SYSTEM_PROGRAM_ID],
-                raw: vec![],
+                raw: effects::raw(sig_bytes, &[signer, SYSTEM_PROGRAM_ID], 1, &[]),
             }],
         )
         .unwrap();
@@ -5951,7 +5951,7 @@ mod tests {
         db.note_bank_anchor(700_000_099, 650_000_099, 5_000_000).unwrap();
         state.rpc.set_votor_finalized_slot(700_000_100);
         // And what the transaction did is known.
-        effects::put_effects(&db, 700_000_100, &[effects::effect(&[5_000], &[(0, 0)])], &[true]);
+        effects::put_effects(&db, 700_000_100, &[effects::effect(&[5_000, 1], &[(0, 0)])], &[true]);
 
         // 1. GET /v1/slot -> Cache-Control: no-store + CORS + Vary: Accept-Encoding
         let r_slot = client.get(format!("{base}/v1/slot")).send().await.unwrap();

@@ -150,6 +150,10 @@ fn a_block_is_read_as_the_engine_has_written_it() {
 const A: Key = [0xA1; 32];
 const B: Key = [0xB2; 32];
 const C: Key = [0xC3; 32];
+/// Can only be read, by every transaction.
+const D: Key = [0xD4; 32];
+const E: Key = [0xE5; 32];
+const LEFT: u64 = 136 * 2_575;
 
 fn sol(lamports: u64) -> Stand {
     Stand { lamports, ..Stand::default() }
@@ -159,6 +163,7 @@ fn coins(amount: u64) -> Stand {
     Stand { lamports: 2, purse: 1, amount }
 }
 
+#[derive(Clone, Copy)]
 enum Said<'a> {
     /// The accounts with what they have before and afterwards.
     Told(&'a [(Key, Stand, Stand)]),
@@ -166,6 +171,8 @@ enum Said<'a> {
     Unfit(&'a [(Key, Stand, Stand)]),
     /// The same, and all coins that came or went were made or burned.
     Made(&'a [(Key, Stand, Stand)]),
+    /// The same, but the first account has only paid the fee, and all but `LEFT` is always taken out of an account.
+    Tips(&'a [(Key, Stand, Stand)]),
     /// Nothing is said of a transaction that writes these.
     Missed(&'a [Key]),
 }
@@ -179,16 +186,19 @@ fn judged(begin: &[(Key, Stand)], txs: &[Said<'_>], end: &[(Key, Stand)]) -> (Ve
     let others: Vec<Key> = judge.unknown(end.iter().map(|(key, _)| key));
     others.iter().for_each(|key| judge.meet(*key, None));
     for tx in txs {
-        let (stands, fits, made) = match tx {
-            Told(stands) => (stands, true, false),
-            Unfit(stands) => (stands, false, false),
-            Made(stands) => (stands, true, true),
+        let stands = match tx {
+            Told(stands) | Unfit(stands) | Made(stands) | Tips(stands) => stands,
             Missed(keys) => {
                 judge.miss(keys.iter());
                 continue;
             }
         };
-        let changes = stands.iter().map(|(key, before, after)| (key, Change { before: *before, after: *after, made }));
+        let fits = !matches!(tx, Unfit(_));
+        let changes = stands.iter().enumerate().map(|(n, (key, before, after))| {
+            let (made, is_tips) = (matches!(tx, Made(_)), matches!(tx, Tips(_)));
+            let (only_pays, is_drained) = (is_tips && n == 0, is_tips && after.lamports == LEFT);
+            (key, Change { before: *before, after: *after, writable: *key != D, only_pays, is_drained, made })
+        });
         judge.hear(changes, fits);
     }
     let end: HashMap<Key, Stand> = end.iter().copied().collect();
@@ -229,14 +239,77 @@ fn an_account_that_is_torn_somewhere_counts_nowhere() {
 }
 
 #[test]
-fn what_does_not_fit_puts_out_only_itself() {
+fn nothing_counts_in_front_of_what_does_not_fit() {
     let txs = [
         Told(&[(A, sol(10), sol(9)), (B, sol(1), sol(2))]),
-        Unfit(&[(A, sol(9), sol(8))]),
+        Told(&[(B, sol(2), sol(1)), (D, sol(5), sol(5))]),
+        Unfit(&[(A, sol(9), sol(8)), (D, sol(5), sol(5))]),
         Told(&[(A, sol(8), sol(7))]),
     ];
-    let (begin, end) = ([(A, sol(10)), (B, sol(1))], [(A, sol(7)), (B, sol(2))]);
-    assert_eq!(judged(&begin, &txs, &end), (vec![true, false, true], 0, 0));
+    let (begin, end) = ([(A, sol(10)), (B, sol(1)), (D, sol(5))], [(A, sol(7)), (B, sol(1)), (D, sol(5))]);
+    assert_eq!(judged(&begin, &txs, &end), (vec![false, true, false, true], 0, 0));
+}
+
+#[test]
+fn whoever_empties_an_account_in_doubt_does_not_count() {
+    // The first transaction moves 10 from B to A, and the engine goes on as if there had been none. Then its mistakes in
+    // both accounts are gone when one of them is closed into the other.
+    let goes_on = |first: Said<'_>| {
+        let txs = [
+            first,
+            Told(&[(B, sol(205), sol(200))]),
+            Told(&[(A, sol(100), sol(0)), (B, sol(200), sol(300))]),
+            Told(&[(B, sol(300), sol(290)), (C, sol(1), sol(11))]),
+        ];
+        judged(&[(A, sol(100)), (B, sol(205)), (C, sol(1))], &txs, &[(A, sol(0)), (B, sol(290)), (C, sol(11))]).0
+    };
+    assert_eq!(goes_on(Missed(&[A, B])), [false, false, false, true]);
+    assert_eq!(goes_on(Unfit(&[(A, sol(100), sol(100)), (B, sol(205), sol(205))])), [false, false, false, true]);
+    assert_eq!(goes_on(Told(&[(A, sol(100), sol(100)), (B, sol(205), sol(205))])), [true; 4]);
+    // Nobody knows what they had in front of the window, or only of B, and then its mistakes have nothing to do with A.
+    let txs = [Told(&[(B, sol(205), sol(200))]), Told(&[(A, sol(100), sol(0)), (B, sol(200), sol(300))])];
+    let end = [(A, sol(0)), (B, sol(300))];
+    assert_eq!([judged(&[], &txs, &end).0, judged(&[(B, sol(205))], &txs, &end).0], [[false; 2], [true, false]]);
+
+    // The engine says that A was not there before. It was, if the first one has made it.
+    let txs = [Missed(&[A, B]), Told(&[(B, sol(9), sol(8))]), Told(&[(A, sol(0), sol(0)), (B, sol(8), sol(7))])];
+    assert_eq!(judged(&[(A, sol(0)), (B, sol(9))], &txs, &[(A, sol(0)), (B, sol(7))]).0, [false; 3]);
+    // Whoever takes only a part of it moves no mistake.
+    let txs = [Missed(&[A, B]), Told(&[(A, sol(9), sol(5)), (B, sol(5), sol(9))])];
+    assert_eq!(judged(&[(A, sol(9)), (B, sol(5))], &txs, &[(A, sol(5)), (B, sol(9))]).0, [false, true]);
+}
+
+#[test]
+fn tips_are_proven_by_whoever_gets_them() {
+    // C pays for it, and has the fees of a block that nobody tells. B gets the tips, and E could have got some.
+    let begin = [(A, sol(LEFT + 9)), (B, sol(1)), (C, sol(5)), (E, sol(3))];
+    let tip = [(A, sol(LEFT + 9), sol(LEFT + 10))];
+    let sweep = [(C, sol(5), sol(4)), (A, sol(LEFT + 10), sol(LEFT)), (B, sol(1), sol(11)), (E, sol(3), sol(3))];
+    let next = [(A, sol(LEFT), sol(LEFT + 2))];
+    let counts = |sweep: Said<'_>, b: u64, e: u64| {
+        let end = [(A, sol(LEFT + 2)), (B, sol(b)), (C, sol(40)), (E, sol(e))];
+        judged(&begin, &[Told(&tip), sweep, Told(&next)], &end).0
+    };
+    assert_eq!(counts(Tips(&sweep), 11, 3), [true, false, true]);
+    // Another program could have given some to C, and that he ends otherwise would be the only thing that shows it.
+    assert_eq!(counts(Told(&sweep), 11, 3), [false, false, true]);
+    // The same if somebody else ends otherwise, whether he has got something or not.
+    assert_eq!([counts(Tips(&sweep), 12, 3), counts(Tips(&sweep), 11, 4)], [[false, false, true]; 2]);
+
+    // A tip of which nothing is said. What was there before the last sweep is proven, and what comes after the next one.
+    let missed = |between: &[Said<'_>], after: u64| {
+        let mut txs = [&[Told(&tip), Tips(&sweep)], between].concat();
+        let sweep = [(C, sol(4), sol(3)), (A, sol(after), sol(LEFT)), (B, sol(11), sol(11 + after - LEFT)), (E, sol(3), sol(3))];
+        txs.push(Tips(&sweep));
+        txs.push(Told(&next));
+        let end = [(A, sol(LEFT + 2)), (B, sol(11 + after - LEFT)), (C, sol(40)), (E, sol(3))];
+        judged(&begin, &txs, &end).0
+    };
+    assert_eq!(missed(&[Told(&next)], LEFT + 2), [true, false, true, false, true]);
+    assert_eq!(missed(&[Told(&next), Missed(&[A, C])], LEFT + 2), [true, false, false, false, false, true]);
+    assert_eq!(missed(&[Missed(&[A, C]), Told(&next)], LEFT + 2), [true, false, false, false, false, true]);
+    // Even if the engine says that there were none.
+    assert_eq!(missed(&[Missed(&[A, C])], LEFT), [true, false, false, false, true]);
 }
 
 #[test]
@@ -296,8 +369,8 @@ fn an_account_with_just_its_rent_left_is_like_an_emptied_one() {
 
     // Most token accounts always have just that. Whoever does not touch it has not taken anything out.
     let rent = 293 * 6_960;
-    let txs = [Told(&[(A, sol(rent), sol(rent))]), Unfit(&[(A, sol(rent), sol(rent)), (B, sol(1), sol(2))])];
-    assert_eq!(judged(&[(A, sol(rent)), (B, sol(1))], &txs, &[(A, sol(rent)), (B, sol(2))]).0, [true, false]);
+    let txs = [Told(&[(A, sol(rent), sol(rent))]), Told(&[(A, sol(rent), sol(rent)), (B, sol(1), sol(2))])];
+    assert_eq!(judged(&[(A, sol(rent)), (B, sol(1))], &txs, &[(A, sol(rent)), (B, sol(3))]).0, [true, false]);
 }
 
 #[test]
@@ -419,7 +492,7 @@ fn store() -> (TempDir, StateDb) {
 }
 
 /// A transaction with one signature that calls the last one of its own keys. So many of them from the end are only read.
-fn raw(signature: [u8; 64], keys: &[Key], read_only: u8, tables: &[(Key, &[u8], &[u8])]) -> Vec<u8> {
+pub(crate) fn raw(signature: [u8; 64], keys: &[Key], read_only: u8, tables: &[(Key, &[u8], &[u8])]) -> Vec<u8> {
     let mut out = [&[1], &signature[..]].concat();
     if !tables.is_empty() {
         out.push(0x80);
@@ -640,14 +713,14 @@ fn a_transaction_counts_only_with_the_result_that_the_peers_tell() {
     // The engine says that it has failed.
     let (report, counting) = with(|blocks, _| blocks.get_mut(&101).unwrap()[0].said.as_mut().unwrap().err = Some(FAILED));
     assert_eq!((report.other_result, counting), (1, [vec![], vec![0, 1], vec![0]]));
-    // Or with another error, or that it has not failed at all.
+    // Or with another error, or that it has not failed at all. Then nothing counts either that came before it.
     for said in [Some("\"AccountNotFound\""), None] {
         let (report, counting) = with(|blocks, _| blocks.get_mut(&102).unwrap()[1].said.as_mut().unwrap().err = said);
-        assert_eq!((report.other_result, counting), (1, [vec![0], vec![0], vec![0]]));
+        assert_eq!((report.other_result, counting), (1, [vec![], vec![], vec![0]]));
     }
     // Nobody has told it yet.
     let (report, counting) = with(|blocks, _| blocks.get_mut(&102).unwrap()[0].ending = None);
-    assert_eq!((report.other_result, counting), (1, [vec![0], vec![1], vec![0]]));
+    assert_eq!((report.other_result, counting), (1, [vec![], vec![1], vec![0]]));
 }
 
 #[test]
@@ -663,6 +736,41 @@ fn a_transaction_counts_only_if_its_accounts_end_like_the_chain() {
     // A token account that the engine does not tell of.
     let (report, counting) = with(|blocks, _| blocks.get_mut(&103).unwrap()[0].said.as_mut().unwrap().purses.clear());
     assert_eq!((report.torn, counting), (1, [vec![0], vec![1], vec![]]));
+}
+
+#[test]
+fn a_tip_counts_even_if_the_leader_who_takes_it_out_ends_otherwise() {
+    const WINNER: Key = [10; 32];
+    let left = 136 * 2_575;
+    let counting = |program: Key, named: &[u8], got: u64| {
+        let tip = Tx {
+            raw: raw(signature(101, 0), &[PAYER, FRIEND, SYSTEM_PROGRAM_ID], 1, &[]),
+            ending: Some(None),
+            said: Some(effect(&[1_000_000, 50, 1], &[(0, 995_040 - left), (1, left + 10)])),
+        };
+        let mut sweeps = raw(signature(102, 0), &[LOOKER, FRIEND, WINNER, program], 1, &[]);
+        sweeps.truncate(sweeps.len() - 2);
+        sweeps.extend([&[named.len() as u8], named, &[0]].concat());
+        let sweeps = Tx {
+            raw: sweeps,
+            ending: Some(None),
+            said: Some(effect(&[90_000, left + 10, 0, 0], &[(0, 85_000), (1, left), (2, 10)])),
+        };
+        let blocks = BTreeMap::from([(101, vec![tip]), (102, vec![sweeps]), (103, Vec::new()), (104, Vec::new())]);
+        // The looker has got the fees of his blocks as well.
+        let ends = [(PAYER, 995_040 - left), (FRIEND, left), (WINNER, got), (LOOKER, 92_000)];
+        let changes = ends.map(|(key, sum)| (key, row(SYSTEM_PROGRAM_ID, sum, Vec::new())));
+        let (report, counting, ..) = went(&blocks, &frames(&blocks), &changes);
+        assert_eq!((report.told, report.ended_otherwise), (2, 1 + usize::from(got != 10)));
+        counting
+    };
+    let nothing = <[Vec<u32>; 3]>::default();
+    assert_eq!(counting(TIP_PAYMENT, &[1, 2, 0], 10), [vec![0], vec![], vec![]]);
+    // He is one of those who get the tips, or somebody else has got more than the engine says.
+    assert_eq!(counting(TIP_PAYMENT, &[1, 0, 0], 10), nothing);
+    assert_eq!(counting(TIP_PAYMENT, &[1, 2, 0], 11), nothing);
+    // Nobody knows to whom another program gives something.
+    assert_eq!(counting([11; 32], &[1, 2, 0], 10), nothing);
 }
 
 #[test]
@@ -705,30 +813,27 @@ fn a_block_that_the_engine_does_not_tell_is_no_reason_to_believe_what_was_before
 }
 
 #[test]
-fn nothing_counts_in_front_of_something_that_nobody_knows() {
-    let count = |change: &dyn Fn(&mut BTreeMap<u64, Vec<Tx>>)| {
+fn nothing_counts_between_two_exact_slots_if_something_there_is_unknown() {
+    let hole = |change: &dyn Fn(&mut BTreeMap<u64, Vec<Tx>>)| {
         let mut there = blocks();
         change(&mut there);
         let (report, counting, ..) = went(&there, &frames(&blocks()), &changes());
-        assert_eq!(report.counted, counting.concat().len());
-        (report.hole, counting.map(|places| places.len()))
+        assert_eq!((report.counted, counting.concat().len()), if report.hole.is_some() { (0, 0) } else { (4, 4) });
+        report.hole
     };
-    assert_eq!(count(&|_| ()), (None, [1, 2, 1]));
+    assert_eq!(hole(&|_| ()), None);
     // No block is there for one of the slots, and the next one names it.
-    let missing = |slot: u64| count(&|blocks| drop(blocks.remove(&slot)));
-    assert_eq!(missing(101), (Some(102), [0, 2, 1]));
-    assert_eq!(missing(102), (Some(103), [0, 0, 1]));
-    assert_eq!([103, 104].map(missing), [(Some(104), [0; 3]); 2]);
+    let missing = |slot: u64| hole(&|blocks| drop(blocks.remove(&slot)));
+    assert_eq!([101, 102, 103, 104].map(missing), [102, 103, 104, 104].map(Some));
     // A transaction of a block has no row, or one that nobody can read.
     for raw in [Vec::new(), vec![7]] {
-        let without = |slot: u64| count(&|blocks| blocks.get_mut(&slot).unwrap()[0].raw = raw.clone());
-        assert_eq!(without(101), (Some(101), [0, 2, 1]));
-        assert_eq!(without(102), (Some(102), [0, 0, 1]));
+        let without = |slot: u64| hole(&|blocks| blocks.get_mut(&slot).unwrap()[0].raw = raw.clone());
+        assert_eq!([101, 102, 103].map(without), [101, 102, 103].map(Some));
     }
 }
 
 #[test]
-fn nothing_counts_in_front_of_a_block_with_a_transaction_that_could_not_be_read() {
+fn nothing_counts_with_a_block_of_which_a_transaction_could_not_be_read() {
     let blocks = blocks();
     let (_dir, db) = store();
     let first = db.settled_picture(0).unwrap();
@@ -738,7 +843,7 @@ fn nothing_counts_in_front_of_a_block_with_a_transaction_that_could_not_be_read(
     }
     db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
     let report = judge(&db, &first, &db.settled_picture(X1).unwrap(), &frames(&blocks)).unwrap();
-    assert_eq!((report.hole, report.counted), (Some(101), 3));
+    assert_eq!((report.hole, report.counted), (Some(101), 0));
 }
 
 #[test]
