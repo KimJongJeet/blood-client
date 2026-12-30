@@ -741,36 +741,63 @@ fn a_transaction_counts_only_if_its_accounts_end_like_the_chain() {
 #[test]
 fn a_tip_counts_even_if_the_leader_who_takes_it_out_ends_otherwise() {
     const WINNER: Key = [10; 32];
+    const NEXT: Key = [13; 32];
     let left = 136 * 2_575;
-    let counting = |program: Key, named: &[u8], got: u64| {
-        let tip = Tx {
-            raw: raw(signature(101, 0), &[PAYER, FRIEND, SYSTEM_PROGRAM_ID], 1, &[]),
+    // At the end the chain has `got` for the winner, `later` more in the account for the tips, and `next` for somebody
+    // who gets nothing here.
+    let ending = |err, [program, beside]: [Key; 2], into, named: &[u8], tip: u64, [got, later, next]: [u64; 3]| {
+        let tips = Tx {
+            raw: raw(signature(101, 0), &[PAYER, into, SYSTEM_PROGRAM_ID], 1, &[]),
             ending: Some(None),
-            said: Some(effect(&[1_000_000, 50, 1], &[(0, 995_040 - left), (1, left + 10)])),
+            said: Some(effect(&[1_000_000, 0, 1], &[(0, 995_000 - left - tip), (1, left + tip)])),
         };
-        let mut sweeps = raw(signature(102, 0), &[LOOKER, FRIEND, WINNER, program], 1, &[]);
-        sweeps.truncate(sweeps.len() - 2);
-        sweeps.extend([&[named.len() as u8], named, &[0]].concat());
-        let sweeps = Tx {
-            raw: sweeps,
-            ending: Some(None),
-            said: Some(effect(&[90_000, left + 10, 0, 0], &[(0, 85_000), (1, left), (2, 10)])),
-        };
-        let blocks = BTreeMap::from([(101, vec![tip]), (102, vec![sweeps]), (103, Vec::new()), (104, Vec::new())]);
+        // One program is called behind the other.
+        let mut sweeps = raw(signature(102, 0), &[LOOKER, into, WINNER, NEXT, beside, program], 2, &[]);
+        let calls = sweeps.len() - 4;
+        sweeps.splice(calls.., [&[2, 5, named.len() as u8], named, &[0, 4, 0, 0]].concat());
+        let after: &[_] = if err == None { &[(0, 85_000), (1, left), (2, tip)] } else { &[(0, 85_000)] };
+        let mut said = effect(&[90_000, left + tip, 0, 0, 0, 0], after);
+        said.err = err;
+        let sweeps = Tx { raw: sweeps, ending: Some(err), said: Some(said) };
+        let blocks = BTreeMap::from([(101, vec![tips]), (102, vec![sweeps]), (103, Vec::new()), (104, Vec::new())]);
         // The looker has got the fees of his blocks as well.
-        let ends = [(PAYER, 995_040 - left), (FRIEND, left), (WINNER, got), (LOOKER, 92_000)];
+        let ends = [(PAYER, 995_000 - left - tip), (into, left + later), (WINNER, got), (NEXT, next), (LOOKER, 92_000)];
         let changes = ends.map(|(key, sum)| (key, row(SYSTEM_PROGRAM_ID, sum, Vec::new())));
         let (report, counting, ..) = went(&blocks, &frames(&blocks), &changes);
-        assert_eq!((report.told, report.ended_otherwise), (2, 1 + usize::from(got != 10)));
+        let otherwise = [got != tip, later > 0, next > 0].into_iter().filter(|other| *other).count();
+        assert_eq!((report.told, report.ended_otherwise), (2, 1 + otherwise));
         counting
     };
+    let counting = |programs, into, named: &[u8], tip, chain| ending(None, programs, into, named, tip, chain);
     let nothing = <[Vec<u32>; 3]>::default();
-    assert_eq!(counting(TIP_PAYMENT, &[1, 2, 0], 10), [vec![0], vec![], vec![]]);
-    // He is one of those who get the tips, or somebody else has got more than the engine says.
-    assert_eq!(counting(TIP_PAYMENT, &[1, 0, 0], 10), nothing);
-    assert_eq!(counting(TIP_PAYMENT, &[1, 2, 0], 11), nothing);
+    let the_tip = [vec![0], vec![], vec![]];
+    let alone = [TIP_PAYMENT, COMPUTE_BUDGET_PROGRAM_ID];
+    for into in TIP_ACCOUNTS {
+        assert_eq!(counting(alone, into, &[1, 2, 0], 10, [10, 0, 0]), the_tip);
+        // Nobody has told of the next tip, but there was none in it any more.
+        assert_eq!(counting(alone, into, &[1, 2, 0], 10, [10, 7, 0]), the_tip);
+    }
+    assert_eq!(counting(alone, [12; 32], &[1, 2, 0], 10, [10, 7, 0]), nothing);
+    let tips = TIP_ACCOUNTS[0];
+    // Whoever fails takes nothing out, even if there is nothing in it.
+    assert_eq!(counting(alone, tips, &[1, 2, 0], 0, [0, 7, 0]), the_tip);
+    assert_eq!(ending(Some(FAILED), alone, tips, &[1, 2, 0], 0, [0, 7, 0]), nothing);
+    for beside in [MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID] {
+        assert_eq!(counting([TIP_PAYMENT, beside], tips, &[1, 2, 0], 10, [10, 7, 0]), the_tip);
+    }
     // Nobody knows to whom another program gives something.
-    assert_eq!(counting([11; 32], &[1, 2, 0], 10), nothing);
+    for programs in [[TIP_PAYMENT, [11; 32]], [COMPUTE_BUDGET_PROGRAM_ID, [11; 32]]] {
+        assert_eq!(counting(programs, tips, &[1, 2, 0], 100, [100, 0, 0]), nothing);
+    }
+    // He who pays, or somebody else who ends otherwise, can be one of those who get the tips. Of so few he would not have
+    // got anything.
+    for (named, next) in [(&[1, 0, 2, 0][..], 0), (&[1, 3, 2, 0], 5)] {
+        assert_eq!(counting(alone, tips, named, 99, [99, 0, next]), nothing);
+        assert_eq!(counting(alone, tips, named, 100, [100, 0, next]), the_tip);
+        // Whoever gets them has got more than the engine says.
+        assert_eq!(counting(alone, tips, named, 100, [101, 0, next]), nothing);
+    }
+    assert_eq!(counting(alone, tips, &[1, 2, 0], 10, [11, 0, 0]), nothing);
 }
 
 #[test]

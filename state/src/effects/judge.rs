@@ -42,7 +42,7 @@ pub(super) struct Change {
     pub after: Stand,
     /// The transaction can write to it.
     pub writable: bool,
-    /// It has paid the fee and cannot have got anything.
+    /// It has at most paid the fee, and cannot have got anything.
     pub only_pays: bool,
     /// The transaction leaves just this in it, however much there was.
     pub is_drained: bool,

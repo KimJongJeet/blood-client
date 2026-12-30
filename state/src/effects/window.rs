@@ -9,8 +9,8 @@ use crate::exact::{Key, KeyState};
 use crate::rpc::units::decimals_of;
 use crate::solana::{parse_transaction_with_lookup, CompiledInstruction, ParsedTx, Rent, SYSVAR_RENT_ID};
 use crate::types::{
-    decode_base58_32, StoredAccount, StoredTx, COMPUTE_BUDGET_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
-    WRAPPED_SOL_MINT,
+    decode_base58_32, StoredAccount, StoredTx, COMPUTE_BUDGET_PROGRAM_ID, MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID,
+    SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WRAPPED_SOL_MINT,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -27,8 +27,22 @@ const TOKEN_PROGRAMS: [Key; 2] = [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
 /// their rent, for the leader before and for whoever builds the blocks. The new one pays the fee, and his account is
 /// always wrong here: nobody tells the engine what he earns with his blocks.
 const TIP_PAYMENT: Key = decode_base58_32("T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt");
+const TIP_ACCOUNTS: [Key; 8] = [
+    decode_base58_32("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"),
+    decode_base58_32("HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"),
+    decode_base58_32("Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY"),
+    decode_base58_32("ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49"),
+    decode_base58_32("DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh"),
+    decode_base58_32("ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt"),
+    decode_base58_32("DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL"),
+    decode_base58_32("3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"),
+];
 /// So many bytes each of the eight has.
 const TIPS_SIZE: usize = 8;
+/// The builder gets so many hundredths of the tips, and the leader before gets the rest.
+const TIPS_ARE_SHARED_BY: u64 = 100;
+/// Many leaders put a memo behind it.
+const MOVE_NOTHING: [Key; 3] = [COMPUTE_BUDGET_PROGRAM_ID, MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID];
 /// So many accounts are read at a time.
 const READ_AT_ONCE: usize = 8_192;
 
@@ -262,14 +276,21 @@ impl<'a> Window<'a> {
         for (account, sum) in &effect.after {
             changes[usize::from(*account)].after.lamports = *sum;
         }
-        if takes_out_tips(parsed) {
+        if effect.err.is_none() && takes_out_tips(parsed) {
             let left = self.rent.minimum(TIPS_SIZE);
-            changes.iter_mut().for_each(|change| change.is_drained = change.writable && change.after.lamports == left);
-            // He only pays if he is not the one who gets the tips as well.
+            let mut tips = 0;
+            for (change, _) in changes.iter_mut().zip(keys).filter(|(_, key)| TIP_ACCOUNTS.contains(key)) {
+                change.is_drained = change.writable && change.after.lamports == left;
+                tips += if change.is_drained { change.before.lamports.saturating_sub(left) } else { 0 };
+            }
+            // Whoever gets nothing of so many that everybody's share is at least a lamport never gets any, like the one who
+            // is only named as the next. He who pays gets none either if he is not named as somebody else as well.
             let is_named_once = |named: &CompiledInstruction| named.accounts.iter().filter(|key| **key == 0).count() < 2;
-            let payer = &mut changes[0];
-            payer.only_pays = payer.before.lamports.checked_sub(payer.after.lamports) == Some(parsed.fee)
-                && parsed.instructions.iter().all(is_named_once);
+            for (n, change) in changes.iter_mut().enumerate() {
+                let pays = if n == 0 { parsed.fee } else { 0 };
+                change.only_pays = change.before.lamports.checked_sub(change.after.lamports) == Some(pays)
+                    && (tips >= TIPS_ARE_SHARED_BY || n == 0 && parsed.instructions.iter().all(is_named_once));
+            }
         }
         for purse in &effect.purses {
             let change = &mut changes[usize::from(purse.account)];
@@ -321,10 +342,12 @@ impl<'a> Window<'a> {
     }
 }
 
-/// Whether a transaction calls Jito's program for the tips and nothing else.
+/// Whether a transaction calls Jito's program for the tips, and beside it only programs that move nothing.
 fn takes_out_tips(parsed: &ParsedTx) -> bool {
     let program = |call: &CompiledInstruction| parsed.all_keys.get(usize::from(call.program_id_index));
-    let is_one = |program: Option<&Key>| [Some(&TIP_PAYMENT), Some(&COMPUTE_BUDGET_PROGRAM_ID)].contains(&program);
+    let is_one = |program: Option<&Key>| {
+        program.is_some_and(|program| *program == TIP_PAYMENT || MOVE_NOTHING.contains(program))
+    };
     parsed.instructions.iter().map(program).any(|program| program == Some(&TIP_PAYMENT))
         && parsed.instructions.iter().map(program).all(is_one)
 }
