@@ -485,6 +485,7 @@ fn Live.hold_against(mut l: Live, clerks: Vec<Clerk>, stop: std.sys.SignalWatche
     for one in others { list.push(one) }
     let (right, wrong, unknown, later) = (l.doubts.right, l.doubts.wrong, 0u64, 0u64)
     let (asked, out, exact) = (0u64, 0u64, 0u64)
+    let flaws = Flaws {}
     while (asked < list.len() || out > 0) && std.perf.now_ns() < start + REPLAY_CHECK_NS && !l.asked_to_stop(stop) {
         let idle = true
         for i in 0..clerks.len() {
@@ -499,6 +500,13 @@ fn Live.hold_against(mut l: Live, clerks: Vec<Clerk>, stop: std.sys.SignalWatche
                     if answer.grade(j) != GRADE_EXACT { unknown += 1; continue }
                     if l.bank.store.touched(one) > from { later += 1; continue }
                     let doubtful = !l.bank.store.sure(one)
+                    let place = l.bank.store.place(one)
+                    if place != NO_PLACE {
+                        match answer.accounts[j] {
+                            .Some(is) => flaws.hold(l.bank.store.kept[place], is),
+                            .None => flaws.hold(l.bank.store.kept[place], nobody()),
+                        }
+                    }
                     l.compare(one, std.mem.take(mut answer.accounts[j]), from)
                     if doubtful { l.bank.store.fresh(one); l.confirm_keys([one]) }
                 }
@@ -513,12 +521,35 @@ fn Live.hold_against(mut l: Live, clerks: Vec<Clerk>, stop: std.sys.SignalWatche
         }
         if idle { l.stopping = l.stopping || (try std.sys.Signals.wait(stop, .Some(1_000_000))) is .Ok(.Some(_)) }
     }
-    let named: u64 = 0
-    for note in move std.mem.take(mut l.fill.notes) {
-        named += 1
-        if named <= REPLAY_NAMES { std.sys.Stdio.eprintln(note) }
-    }
+    l.fill.notes = []
+    for line in flaws.told() { std.sys.Stdio.eprintln(line) }
     std.sys.Stdio.eprintln("replay: held $asked of ${list.len()} accounts that somebody may have written to against slot $exact in ${(std.perf.now_ns() - start) / 1_000_000} ms, $doubtful_ones that were in doubt and ${ours.len()} of coins in the market first: ${l.doubts.right - right} are the chain's, ${l.doubts.wrong - wrong} were not and are now, $later were written to again since, of $unknown nobody knows")
+}
+
+/// The accounts that were not as the chain has them. Those that nobody has named since long before the end are the nearest to the cause.
+priv struct Flaws { oldest: Vec<(u64, str)> = [], owners: Vec<(Key, u64)> = [], most: u64 = REPLAY_NAMES }
+
+/// Holds an account against how it `is`.
+fn Flaws.hold(mut f: Flaws, ours: view Kept, is: view Account) {
+    if same_account(ours.account, is) { return }
+    let at = for i in 0..f.owners.len() { if f.owners[i].0 == is.owner { break i } } else { NO_PLACE }
+    if at == NO_PLACE { f.owners.push((is.owner, 1)) } else { f.owners[at].1 += 1 }
+    if f.oldest.len() < f.most { f.oldest.push((ours.touched, difference(ours.key, ours, is))); return }
+    let last: u64 = 0
+    for i in 1..f.oldest.len() { if f.oldest[i].0 > f.oldest[last].0 { last = i } }
+    if ours.touched < f.oldest[last].0 { f.oldest[last] = (ours.touched, difference(ours.key, ours, is)) }
+}
+
+/// What the log says of them: the programs with the most of them, then the oldest ones.
+fn Flaws.told(f: Flaws) -> Vec<str> {
+    let out: Vec<str> = []
+    let owners = f.owners.clone()
+    owners.sort_by(|a, b| std.Ord.cmp(b.1, a.1))
+    for i in 0..less(owners.len(), f.most) { out.push("replay: wrong were ${owners[i].1} of ${owners[i].0.text()}") }
+    let oldest = f.oldest.clone()
+    oldest.sort_by(|a, b| std.Ord.cmp(a.0, b.0))
+    for one in oldest { out.push("the chain: ${one.1}") }
+    out
 }
 
 /// Whether the next blocks may bring the store to where it forgets what nobody has used for a while.

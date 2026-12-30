@@ -398,6 +398,23 @@ test "the accounts at the end are held against those of the chain" {
     }
 }
 
+test "the log names the programs with the most wrong accounts, and the accounts that were wrong first" {
+    let flaws = Flaws { most: 2 }
+    let store = Store.new(std.crypto.SipKey.from_bytes([5; 16]))
+    for i in 0..5 {
+        store.slot = 100 - i
+        store.put(who(i.to_u8()), Account { owner: if i == 3 { TOKEN } else { SYSTEM }, lamports: 7, data: [], executable: false })
+    }
+    for i in 0..5 {
+        let place = store.place(who(i.to_u8()))
+        flaws.hold(store.kept[place], Account { owner: store.kept[place].account.owner, lamports: if i == 4 { 7 } else { 8 }, data: [], executable: false })
+    }
+    let told = flaws.told()
+    assert told.len() == 4 && told[0] == "replay: wrong were 3 of ${SYSTEM.text()}" && told[1] == "replay: wrong were 1 of ${TOKEN.text()}"
+    assert told[2].contains("${who(3).text()} of ${TOKEN.text()} was wrong: 7 and not 8 lamports") && told[2].contains("last named in 97")
+    assert told[3].contains(who(2).text()) && told[3].contains("last named in 98")
+}
+
 /// What the pool has seen of trades within a day, in dollars.
 priv fn Live.volume_of(l: Live, pool: Key) -> f64 {
     let .Some(place) = l.market.venues.find_pool(pool) else { return 0.0 }
