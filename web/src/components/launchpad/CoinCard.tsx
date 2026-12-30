@@ -8,7 +8,7 @@ import type { PadCoin } from "@/lib/launchpad-read";
 import { dollars, percent } from "@/lib/money";
 import { usePixels } from "@/lib/use-pixels";
 import { Vat } from "@/lib/vat";
-import { Face } from "../Picture";
+import { Picture } from "../Picture";
 import { Pixels } from "../Pixels";
 
 /** Corners in two steps, three CSS pixels each. */
@@ -17,9 +17,12 @@ const CUT = { clipPath: `polygon(0 6px, 3px 6px, 3px 3px, 6px 3px, 6px 0, ${FAR}
 
 /** What a vessel is made of, so that an empty one is exactly as large: the picture and two lines. */
 const VESSEL = "relative isolate flex flex-col p-2.5 sm:p-3";
-const LINE = "flex items-baseline justify-between gap-2.5 whitespace-nowrap px-0.5";
-const FIRST = `${LINE} mt-2.5 h-[25px] text-[18px] leading-[25px] sm:text-[21px]`;
+const LINE = "flex items-baseline justify-between gap-1.5 whitespace-nowrap px-0.5 sm:gap-2.5";
+const FIRST = `${LINE} mt-2.5 h-[25px] text-[16px] leading-[25px] sm:text-[21px]`;
 const SECOND = `${LINE} mt-0.5 h-[22px] text-[15px] leading-[22px] sm:text-[16px]`;
+
+/** Stands where no coin is yet, or no picture of it: the drop of every coin without one, in the darkest inks. */
+const DROPLET = <Pixels art={DROP.replace(/[789a]/g, (ink) => ({ 7: "2", 8: "3", 9: "4", a: "5" })[ink]!)} className="absolute inset-0 m-auto h-[38%]" />;
 
 function Blood({ share, near }: { share: number; near: boolean }) {
   const [vat] = useState(() => new Vat());
@@ -46,7 +49,7 @@ export const CoinCard = memo(function CoinCard({ coin: { mint, name, symbol, cap
         <span className={`runs block transition-transform duration-500 ease-out group-hover:-translate-y-[3px] group-focus-visible:-translate-y-[3px] ${bonded ? "-translate-y-[9px]" : "-translate-y-full"}`} />
       </span>
       <span style={CUT} className="block bg-[#12050a] p-[3px]">
-        <span style={CUT} className="block"><Face mint={mint} className="aspect-square w-full" /></span>
+        <span style={CUT} className="block"><Picture mint={mint} className="aspect-square w-full bg-[#080405]">{DROPLET}</Picture></span>
       </span>
       <span className={FIRST}>
         <span className="min-w-0 truncate font-display">${plain(symbol.replace(/^\$/, ""), 16)}</span>
@@ -60,15 +63,12 @@ export const CoinCard = memo(function CoinCard({ coin: { mint, name, symbol, cap
   );
 });
 
-/** The drop in an empty vessel: the shape of the one that stands for a coin, in the darkest inks. */
-const DARK = DROP.replace(/[789a]/g, (ink) => ({ 7: "2", 8: "3", 9: "4", a: "5" })[ink]!);
-
 /** A vessel that waits for its coin. */
 export const Empty = ({ className = "" }: { className?: string }) => (
   <li aria-hidden className={`pixel-box ${VESSEL} [--edge:#340a14] [--fill:#080405] ${className}`}>
     <span className="block aspect-square w-full" />
     <span className={FIRST} />
     <span className={SECOND} />
-    <Pixels art={DARK} className="absolute inset-0 m-auto h-[38%]" />
+    {DROPLET}
   </li>
 );
