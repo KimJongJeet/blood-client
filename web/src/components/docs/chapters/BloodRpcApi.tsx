@@ -178,9 +178,8 @@ export async function BloodRpcApi() {
             ["`getBlockHeight`, `getEpochInfo`, `isBlockhashValid`", "Speak for the last block with known results, so that nobody signs twice."],
             ["`getProgramAccounts`", "Takes `dataSize`, `memcmp` and `tokenAccountState`."],
             ["`getTokenLargestAccounts`", "With `blood.emptyAccountsLeftOut`, empty accounts of the coin are missing."],
-            ["`sendTransaction`", "Goes over QUIC to the next leaders. `jito: true` adds Jito, `bundleOnly: true` takes Jito alone."],
+            ["`sendTransaction`", "Tried here first, and not sent if it must fail. `skipPreflight: true` leaves that out. Goes over QUIC to the next leaders. `jito: true` adds Jito, `bundleOnly: true` takes Jito alone."],
             ["`simulateTransaction`", "Runs in our own engine."],
-            ["`getSupply`", "Only `total`."],
             ["`getBlockCommitment`", "Only the stake of the epoch."],
             ["`getInflationReward`, `getLargestAccounts`", "Not answered."],
           ])}
