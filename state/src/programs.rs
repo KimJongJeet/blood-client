@@ -1,5 +1,6 @@
-//! Lists of the accounts of a program, out of the indexes by program and by mint.
+//! Lists of the accounts of a program, out of the indexes by program, by mint and by address (`fields.rs`).
 
+use super::fields::{self, Fields};
 use super::lists::{Index, ListOf};
 use super::*;
 use crate::exact::View;
@@ -14,6 +15,8 @@ const PART: usize = 64;
 const LOOK_AT_ONCE: usize = if cfg!(test) { 8 } else { 32_768 };
 /// So much data the accounts of one page have at most.
 pub const MOST_BYTES: usize = if cfg!(test) { 1_000_000 } else { 64 * 1024 * 1024 };
+/// Of two lists that have at least so many entries any one will do.
+const LONG_LIST: usize = if cfg!(test) { 3 } else { 1_000 };
 /// Where a token account has its amount.
 const AMOUNT: std::ops::Range<usize> = 64..72;
 
@@ -92,6 +95,8 @@ pub struct Picture<'a> {
     pub slot: u64,
     /// Whether it lists the token accounts of a mint that have nothing in them too.
     pub knows_empty: bool,
+    /// The places for which it lists every account.
+    fields: Fields,
 }
 
 impl Most {
@@ -210,12 +215,14 @@ impl StateDb {
 
     /// The same whether its rows belong to one slot or not.
     pub fn picture_as_it_is(&self) -> Picture<'_> {
-        // The view first: a later one may not say any more which rows are old.
-        let view = self.exact.view.load_full();
+        // The view first: a later one may not say any more which rows are old. And a place that is whole now has its
+        // rows in the snapshot.
+        let (view, fields) = (self.exact.view.load_full(), self.whole_fields());
         Picture {
             db: self,
             slot: view.slot,
             view,
+            fields,
             knows_empty: self.empty_holders.load(Ordering::Acquire),
             rows: self.db.snapshot(),
         }
@@ -261,6 +268,23 @@ impl Picture<'_> {
             .map(|row| Ok(row?)))
     }
 
+    /// The shortest list by an address at a fixed place that has every account asked for.
+    fn field_list(&self, wanted: &Wanted) -> Result<Option<Key>> {
+        let mut lists = fields::lists_of(wanted, self.fields);
+        if lists.len() < 2 {
+            return Ok(lists.pop());
+        }
+        let mut shortest: Option<(usize, Key)> = None;
+        for list in lists {
+            let most = shortest.map_or(LONG_LIST, |(entries, _)| entries);
+            let entries = self.entries(Index::Fields, &list, &list, Direction::Forward)?.take(most).count();
+            if shortest.is_none_or(|(least, _)| entries < least) {
+                shortest = Some((entries, list));
+            }
+        }
+        Ok(shortest.map(|(_, list)| list))
+    }
+
     /// The accounts that fit, from behind `after` on. The list of a program is sorted by addresses, the list of a
     /// mint begins with the highest amounts.
     pub fn page(&self, wanted: &Wanted, after: Option<Place>, most: &Most) -> Result<Page> {
@@ -270,7 +294,10 @@ impl Picture<'_> {
         };
         let (index, prefix) = match mint {
             Some(mint) => (Index::Mints, mint),
-            None => (Index::Programs, wanted.program),
+            None => match self.field_list(wanted)? {
+                Some(list) => (Index::Fields, list),
+                None => (Index::Programs, wanted.program),
+            },
         };
         let start = match (after, mint) {
             (None, _) => prefix.to_vec(),
@@ -307,6 +334,7 @@ impl Picture<'_> {
                 }
                 looks += 1;
                 last = Some(place);
+                // An entry of a list by address says nothing about the account, and that is as good as it fits.
                 let may_fit = match mint {
                     Some(_) => value.get(32).is_none_or(|of| *of == tag),
                     None => wanted.may_fit(&value),
