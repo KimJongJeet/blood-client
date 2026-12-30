@@ -15,7 +15,7 @@ npm --prefix web run dev
 
 It opens on http://localhost:4710 and reloads when you save. Without a node its figures show "…". `npm --prefix web test` runs the tests, `npm --prefix web run build` makes the production build.
 
-A build of `web/` needs `node/` beside it: `/source` cuts two functions out of `node/packet.blood` at build time, and stops the build if one of them is gone.
+A build of `web/` needs `node/` beside it: `/source` cuts two functions out of `node/packet.blood` at build time, and stops the build if one of them is gone. For its shelves it counts the lines of every file in `node/`, `svm/` and `amm/`.
 
 ## Settings
 
@@ -46,11 +46,12 @@ Without `STATE_URL` and `NODE_URL` the site asks our public RPC for balances and
 | `/nodes`, `/clients`, `/reach`, `/pulse`, `/record` | Every node, what it runs, how far away it is, the packets of every second, and the last signed record cut open byte by byte | Node |
 | `/screener`, `/screener/[mint]` | The live list of coins, and a page for each with its chart, trades, holders and a box to trade it | Engine, node, RPC |
 | `/swap`, `/pools`, `/pools/[address]` | Swaps, and the pools of our own program: open one, add and take out liquidity | RPC, engine |
+| `/launchpad` | The coins that were started here, each a vessel that fills with blood, and the form to start one. Its door is still shut | Engine |
 | `/alpenglow`, `/zk` | Solana's next way to agree on blocks, and its compressed accounts | Node, state server |
 | `/studio` | Blood in the browser: write a program, compile and run it | Compiler |
 | `/bank` | Figures about the project's coin | The service at `HEART_URL`. Without it the page stays empty |
 | `/docs`, `/docs/[slug]` | How the node, the engine, the RPC and the swap program work | `lib/docs/`, `components/docs/` |
-| `/source` | Two functions of the node | `node/packet.blood` |
+| `/source` | All of our Blood as a library: a book for every file, as thick as it has lines, that opens on GitHub. On the desk below lie two functions of the node | `node/`, `svm/`, `amm/` |
 | `/roadmap` | What is done and what comes next | `lib/road.ts` |
 
 `lib/pages.ts` is the list behind the menus and the footer.
@@ -91,6 +92,7 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/send` | Hands a signed transaction to our node. It takes swaps at the programs above, and transfers into and out of the Instant Wallet | Never |
 | `/api/tx/[signature]` | How far a transaction is: not seen yet, in a block with its result still open, gone through, or failed. The last two are only said once our engine has run it or the state has the validators' own result | Never |
 | `/api/coin`, `/api/bank` | The project's own coin | 5 s |
+| `/api/launchpad` | The coins of the launchpad and their prices | 3 s |
 | `/api/replay` | What the engine is doing | 1 s |
 | `/api/studio/[action]` | The way to the compiler | Never |
 

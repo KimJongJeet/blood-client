@@ -61,8 +61,8 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 | | |
 | --- | --- |
 | **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>The trades of the coin programs, run by our own engine<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs of blocks and transactions that your browser checks by itself<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
-| **Built and tested, not live** | Version 2 of the swap program, the Prop-AMM<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
-| **Not yet** | Running every transaction of the chain, and with it a bank hash of our own that matches the chain's<br>Voting |
+| **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program, the Prop-AMM<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
+| **Not yet** | Running every transaction of the chain, and with it a bank hash of our own that matches the chain's<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
 
 A block brings transactions, but not how they ended, and not every one of them runs here. The validators' snapshots tell it about a minute later, and it counts once two of them say the same. Until then `getTransaction` answers with `meta: null`, and `getSignatureStatuses` with `null`, as for a transaction that is in no block. With `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known. After that, `meta` has the error and the fee. Balances and logs are not recorded, so they stay empty. What is not known is never shown as a success.
 
@@ -73,7 +73,7 @@ Transactions with a Jito tip also go to Jito's block engine, which is where vali
 | Folder | Written in | |
 | --- | --- | --- |
 | [`node/`](node) | Blood | The node: gossip, Turbine, repair, every check of a block, and the way of a transaction to the leader. Nothing but Blood's standard library |
-| [`svm/`](svm) | Blood | The virtual machine for Solana programs, and on top of it the engine behind prices, candles and quotes |
+| [`svm/`](svm) | Blood | The virtual machine for Solana programs, on top of it the engine behind prices, candles and quotes, and the JIT |
 | [`state/`](state) | Rust | Accounts, blocks and transactions in RocksDB, and the RPC, WebSocket and gRPC servers |
 | [`web/`](web) | TypeScript, Next.js | The site and the screener |
 | [`amm/`](amm) | Blood | The swap program on mainnet |
@@ -105,6 +105,16 @@ The RPC can prove a part of what it says, and [`@bloodclient/verify`](packages/v
 - **Accounts:** a receipt with our signature. Solana has no short proof for a single account, so this one does not prove that the value is right. It proves that we said it, for that slot. The key is `5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm`.
 
 The package refuses every signer that you have not named. Name the leader of the slot from a schedule that is not ours, and you need not trust us. [`/verify-rpc`](https://bloodclient.app/verify-rpc) shows it at work.
+
+## The JIT
+
+[`svm/jit.blood`](svm/jit.blood) compiles a Solana program to machine code for x86-64, and is itself written in Blood. Solana's own sBPF test suite, [anza-xyz/sbpf](https://github.com/anza-xyz/sbpf), passes with our JIT in the place of theirs: 435 of 435 tests. The 150 of them that run programs on the JIT ran 64,395 programs in machine code made by our compiler. One command does all of it, from a fresh clone of their crate:
+
+```sh
+bash svm/sbpf-suite/run.sh
+```
+
+[svm/sbpf-suite](svm/sbpf-suite/README.md) has the table that it prints, and says what the suite covers and what it does not. The node itself does not run on the JIT yet.
 
 ## The swap program
 
@@ -153,6 +163,7 @@ starts a node of your own and the site on http://localhost:4710. The node finds 
 bash node/blood.sh test                                # the node
 bash svm/blood.sh test                                 # the virtual machine and the engine
 node svm/conformance/runner.mjs                        # the virtual machine against Firedancer's test vectors
+bash svm/sbpf-suite/run.sh                             # the JIT in Solana's own sBPF test suite
 npm run amm test                                       # the swap program, formulas and LiteSVM
 bash propamm/propamm.sh test                           # the Prop-AMM
 node blood-solana/verify-exploits.mjs                  # the eight exploits that must not build
