@@ -252,7 +252,7 @@ test "v4 snapshot preserves trade origin and masking proof, v3 upgrades cleanly,
     let origin = TradeOrigin { real: ORIGIN_BLOOM, masked: ORIGIN_PHOTON, kind: MASK_DUST_FEE }
     l.market.hear_origin(l.bank.store, [deal_told(mint, fan, true, 1_000_000_000, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [9; 64], origin)
 
-    let snap = l.market.snapshot()
+    let snap = snapshot_v5(l.market)
     assert std.bytes.load_u32_le(snap, 8) == 5
     let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([7; 16])) else { assert false; return }
     let p = restored.find(mint) ?? NO_PLACE

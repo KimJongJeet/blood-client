@@ -21,6 +21,16 @@ priv const COIN_HOURS: u64 = 2_200
 priv const COIN_EARLY: u64 = 4
 /// What can be bought on a curve, unless the coin says otherwise.
 priv const COIN_FOR_SALE: u64 = 793_100_000_000_000
+/// So many seconds after the last block in which its price was true a coin may still be shown with it. A block that is missing is made good in less.
+pub const PRICE_FRESH: u64 = 60
+/// So long it may wait for the chain's word on a transaction that we could not run.
+pub const PRICE_OPEN: u64 = 600
+/// So long after it was said the price of SOL counts as the one of now.
+pub const SOL_FRESH: u64 = 3_600
+/// How many stretches of time without us a coin remembers.
+pub const HOLES_MOST: u64 = 16
+/// How many accounts of pools wait to be read again until the end of a block.
+priv const UNREAD_MOST: u64 = 256
 
 /// A stretch of time in which somebody traded. Prices and sums are in whole coins of what the coin trades against, and `rate` is what one of
 /// those cost in dollars, 0 if nobody knows.
@@ -48,6 +58,11 @@ pub struct CoinTrade { seal: [u8; 64], at: u32, buy: bool, money: f32, coins: f3
 /// A direct wallet-to-wallet SPL token transfer (non-market split / hidden bundler transfer).
 @derive(Copy)
 pub struct CoinTransfer { from: u32, to: u32, amount: u64, slot: u64 }
+
+/// A stretch of time in which the coin was traded without us: when its price was last true, when it was again, and how the coin stood then. Prices and
+/// sums are those of `CoinBar`.
+@derive(Copy)
+pub struct CoinHole { from: u32, to: u32, price: f32, pool: f32 }
 
 /// A wallet that has or had the coin. `amount` is in the smallest units, sums are dollars.
 @derive(Copy)
@@ -112,6 +127,16 @@ pub struct Coin {
     sides: Vec<Key>
     moved: u64
     checked: u64
+    /// Whether every block has run here since the chain told how its curve or pool stands: then the price is the one of now. If not, it was last true in
+    /// block `known_slot`, at `known_at`.
+    followed: bool = false
+    known_slot: u64 = 0
+    known_at: u64 = 0
+    /// Since when a transaction waits for the chain's word that may have changed the price and that we could not run. 0 if none does.
+    open_at: u64 = 0
+    open_slot: u64 = 0
+    /// The oldest first.
+    holes: Vec<CoinHole> = []
 }
 
 pub struct Market {
@@ -134,6 +159,16 @@ pub struct Market {
     trades: u64
     /// Coins that others trade against and that we do not know.
     quotes: Vec<Key>
+    /// Accounts of pools that have to be read again.
+    unread: Vec<Key> = []
+    /// The block before the one that is being read, and whether none has come since the market was read from a file: then all of it is from back then.
+    was_slot: u64 = 0
+    was_at: u64 = 0
+    stopped: bool = false
+    /// How many times blocks were missing, and the last stretch without any.
+    gaps: u64 = 0
+    gap_from: u64 = 0
+    gap_to: u64 = 0
     /// External AMM pools (Raydium AMM v4, Raydium CPMM, Meteora DAMM v2).
     venues: Venues
     /// Live circular index of earliest SOL funders observed across every Solana block.
@@ -214,9 +249,9 @@ pub fn Market.hear_origin(mut m: Market, store: Store, events: [Event], seal: [u
         if data.len() < 16 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
         let tag = std.bytes.load_u64_le(data, 8)
         if events[i].program == PUMP {
-            if tag == COIN_TRADED { let _ = m.on_curve(data, seal, origin) } else if tag == COIN_MOVED { m.move_coin(store, data) }
+            if tag == COIN_TRADED { let _ = m.on_curve(store, data, seal, origin) } else if tag == COIN_MOVED { m.move_coin(store, data) }
         } else if events[i].program == POOLS {
-            if tag == COIN_BOUGHT { let _ = m.in_pool(data, true, seal, origin) } else if tag == COIN_SOLD { let _ = m.in_pool(data, false, seal, origin) }
+            if tag == COIN_BOUGHT { let _ = m.in_pool(store, data, true, seal, origin) } else if tag == COIN_SOLD { let _ = m.in_pool(store, data, false, seal, origin) }
         }
     }
 }
@@ -272,6 +307,7 @@ priv fn Market.create(mut m: Market, store: Store, data: [u8]) -> Option<()> {
         pool: .None, bonded: 0, mayhem: mayhem == 1, price: money_inside.to_f64() / quote_small / (coins_inside.to_f64() / small),
         inside: money_inside.to_f64() / quote_small, seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
         holders: 0, trades: [], transfers: [], traded: 0, heard: m.now, whole: true, imagined: 0, parts: [], sides: [], moved: m.slot, checked: 0,
+        followed: true,
     }
     c.find_parts(store, program)
     let had = m.makers.get_cloned(maker) ?? (0, 0)
@@ -318,13 +354,15 @@ pub fn Market.bond(mut m: Market, store: Store, place: u64, pool: Key) {
     let program = store.owner(m.coins[place].mint) ?? TOKEN_2022
     m.coins[place].find_parts(store, program)
     m.spots.insert(pool, place)
+    // If it moved without us, its pool has yet to be read.
+    for one in m.coins[place].parts.clone() { if !store.sure(one) { m.lose(place, m.slot, m.now); break } }
     let maker = m.coins[place].maker
     let had = m.makers.get_cloned(maker) ?? (1, 0)
     m.makers.insert(maker, (had.0, had.1 + 1))
 }
 
 /// A trade on a curve.
-priv fn Market.on_curve(mut m: Market, data: [u8], seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
+priv fn Market.on_curve(mut m: Market, store: Store, data: [u8], seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
     if data.len() < 270 { return .None }
     let place = m.index.get_cloned(key_at(data, 16))?
     let money = std.bytes.load_u64_le(data, 48)
@@ -339,12 +377,12 @@ priv fn Market.on_curve(mut m: Market, data: [u8], seal: [u8; 64], origin: Trade
         }
     }
     m.coins[place].unsold = std.bytes.load_u64_le(data, 129)
-    m.trade(place, data[64] == 1, key_at(data, 65), money, std.bytes.load_u64_le(data, 56), inside, 0, std.bytes.load_u64_le(data, 113), seal, origin)
+    m.trade(store, place, data[64] == 1, key_at(data, 65), money, std.bytes.load_u64_le(data, 56), inside, 0, std.bytes.load_u64_le(data, 113), seal, origin)
     .Some(())
 }
 
 /// A trade in a pool. The program tells what was in it before, and how much money it only reckons with.
-priv fn Market.in_pool(mut m: Market, data: [u8], buy: bool, seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
+priv fn Market.in_pool(mut m: Market, store: Store, data: [u8], buy: bool, seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
     if data.len() < 368 { return .None }
     let place = m.spots.get_cloned(key_at(data, 128))?
     let coins = std.bytes.load_u64_le(data, 24)
@@ -353,7 +391,7 @@ priv fn Market.in_pool(mut m: Market, data: [u8], buy: bool, seal: [u8; 64], ori
     let (coins_inside, inside) = (std.bytes.load_u64_le(data, 56), std.bytes.load_u64_le(data, 64))
     if buy { coins_inside -= less(coins, coins_inside); inside += money + kept } else { coins_inside += coins; inside -= less(money - less(kept, money), inside) }
     let at = if buy && data.len() >= 413 { 445 + std.bytes.load_u32_le(data, 409).to_u64() } else { 400 }
-    m.trade(place, buy, key_at(data, 160), money, coins, inside, reckoned(data, at), coins_inside, seal, origin)
+    m.trade(store, place, buy, key_at(data, 160), money, coins, inside, reckoned(data, at), coins_inside, seal, origin)
     .Some(())
 }
 
@@ -365,8 +403,10 @@ pub fn reckoned(data: [u8], at: u64) -> i64 {
 }
 
 /// Writes a trade down. `inside` and `coins_inside` are what the curve or the pool has afterwards.
-priv fn Market.trade(mut m: Market, place: u64, buy: bool, who: Key, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64], origin: TradeOrigin) {
+priv fn Market.trade(mut m: Market, store: Store, place: u64, buy: bool, who: Key, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64], origin: TradeOrigin) {
     m.coins[place].moved = m.slot
+    // It ran on a pool as that stood long ago: neither the price nor the sum is the chain's.
+    if (!m.coins[place].followed || m.coins[place].open_at > 0) && !m.confirm(store, place) && m.is_old(place) { return }
     m.note(place, CoinDeal { at: m.now, slot: m.slot, buy, who: .Some(who), money, coins, inside, imagined, coins_inside, seal, origin })
 }
 
@@ -378,11 +418,121 @@ pub fn Market.note(mut m: Market, place: u64, deal: CoinDeal) {
     m.coins[place].trade(deal, rate, m.coin_seconds_max, m.coin_minutes_max, m.coin_hours_max, m.coin_wallets_max, m.coin_trades_max)
 }
 
+/// When the price of a coin was last true, and in which slot. That is now, as long as we follow it.
+pub fn Market.true_at(m: Market, place: u64) -> (u64, u64) {
+    let c: view Coin = m.coins[place]
+    if !c.followed { return (c.known_at, c.known_slot) }
+    if m.is_old(place) { (c.open_at, c.open_slot) } else { (m.now, m.slot) }
+}
+
+/// Whether the price of a coin is one of the past: blocks are missing, or a transaction, and the chain has not told since how its curve or pool stands.
+pub fn Market.is_old(m: Market, place: u64) -> bool {
+    let c: view Coin = m.coins[place]
+    if c.followed { return c.open_at > 0 && c.open_at + PRICE_OPEN <= m.now }
+    m.stopped || c.known_at + PRICE_FRESH <= m.now
+}
+
+/// For the state page: when somebody said last what a SOL costs, how many coins we follow, how many have no price of now, how often blocks were
+/// missing, and from when until when the last time.
+pub fn Market.truth_text(m: Market) -> str {
+    let (followed, old) = (0u64, 0u64)
+    for i in 0..m.coins.len() {
+        if m.coins[i].followed { followed += 1 }
+        if m.is_old(i) { old += 1 }
+    }
+    ",\"solAt\":${m.sol_at},\"followed\":$followed,\"old\":$old,\"gaps\":${m.gaps},\"gapFrom\":${m.gap_from},\"gapTo\":${m.gap_to}"
+}
+
+/// What a whole coin costs in dollars now, 0 if we do not know that.
+pub fn Market.dollars(m: Market, place: u64) -> f64 {
+    if m.is_old(place) { return 0.0 }
+    let out = m.coins[place].price * m.rate(m.coins[place].quote)
+    if out.is_finite() && out > 0.0 { out } else { 0.0 }
+}
+
+/// From here on somebody may trade the coin without us. Its price was last true at `at`, in the block of `slot`.
+pub fn Market.lose(mut m: Market, place: u64, slot: u64, at: u64) {
+    if !m.coins[place].followed { return }
+    let open = m.coins[place].open_at > 0
+    m.coins[place].known_at = if open { m.coins[place].open_at } else { at }
+    m.coins[place].known_slot = if open { m.coins[place].open_slot } else { slot }
+    m.coins[place].followed = false
+    m.coins[place].open_at = 0
+    m.coins[place].open_slot = 0
+}
+
+/// Blocks are missing before the one that is being read.
+pub fn Market.lose_all(mut m: Market) {
+    m.gaps += 1
+    m.gap_from = m.was_at
+    m.gap_to = m.now
+    for i in 0..m.coins.len() { m.lose(i, m.was_slot, m.was_at) }
+    for i in 0..m.venues.pools.len() {
+        if m.venues.pools[i].followed { m.venues.pools[i].followed = false; m.venues.pools[i].known_at = m.was_at }
+    }
+}
+
+/// How a coin's curve or pool stands in `store`, if that has all of it.
+pub fn Market.stand(m: Market, store: Store, place: u64) -> Option<Stand> {
+    let c: view Coin = m.coins[place]
+    let pooled = c.pool is .Some(_)
+    if c.parts.len() < 2 || pooled && c.parts.len() < 3 { return .None }
+    let first = store.account(c.parts[0])?
+    if !pooled { return read_stand(false, first, .None, .None) }
+    read_stand(true, first, store.account(c.parts[1]), store.account(c.parts[2]))
+}
+
+/// Follows a coin again if `store` has all accounts of its curve or pool as they are now. Whether it does. What happened in the meantime nobody has
+/// seen: that is no trade and no candle, and the next price is the chain's.
+pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
+    if place >= m.coins.len() { return false }
+    for one in m.coins[place].parts { if !store.sure(one) { return false } }
+    let .Some(is) = m.stand(store, place) else { return false }
+    if m.coins[place].pool is .None {
+        if is.done {
+            // It has moved to a pool, and we have not heard of it.
+            m.bond(store, place, pool_of(m.coins[place].mint, m.coins[place].quote))
+            if !m.coins[place].followed { return false }
+            return m.confirm(store, place)
+        }
+        m.coins[place].unsold = less(is.left, m.coins[place].for_sale)
+    }
+    m.coins[place].open_at = 0
+    m.coins[place].open_slot = 0
+    if m.coins[place].followed { m.coins[place].restate(is) } else { m.coins[place].come_back(is, m.now) }
+    true
+}
+
+/// The coin stands like this, and from now on we follow it.
+priv fn Coin.come_back(mut c: Coin, is: Stand, now: u64) {
+    let (price, inside) = (c.price, c.inside)
+    c.restate(is)
+    c.followed = true
+    // Nobody has traded it, or a moment ago: then `Live.book` writes down what is missing.
+    if coin_same(price, c.price) && coin_same(inside, c.inside) || c.known_at + PRICE_FRESH > now { return }
+    c.gone_until(now)
+}
+
+/// Remembers that the coin was traded without us from when its price was last true until now.
+priv fn Coin.gone_until(mut c: Coin, now: u64) {
+    // Who has some of it, and how much, we do not know any more.
+    c.whole = false
+    if c.holes.len() >= HOLES_MOST { Vec.drop_front(mut c.holes, 1) }
+    c.holes.push(CoinHole { from: c.known_at.to_u32(), to: now.to_u32(), price: c.price.to_f32(), pool: c.inside.to_f32() })
+}
+
+/// Whether two figures are the same but for what is lost in reckoning.
+priv fn coin_same(a: f64, b: f64) -> bool { (a - b).abs() <= std.f64.max(a.abs(), b.abs()) * 0.000_001 }
+
+/// Forgets what a SOL cost when that was said too long ago.
+pub fn Market.forget_sol(mut m: Market) { if m.sol > 0.0 && m.sol_at + SOL_FRESH <= m.now { m.sol = 0.0 } }
+
 /// What a coin that others trade against costs in dollars, 0 if we do not know it.
 pub fn Market.rate(m: Market, quote: Key) -> f64 {
     if quote == WRAPPED { return m.sol }
     if quote == USDC { return 1.0 }
     let .Some(place) = m.index.get_cloned(quote) else { return 0.0 }
+    if m.is_old(place) { return 0.0 }
     let other = m.coins[place].quote
     m.coins[place].price * (if other == WRAPPED { m.sol } else if other == USDC { 1.0 } else { 0.0 })
 }
@@ -687,13 +837,15 @@ pub fn Market.record_venue_trade(
                 pool: .None, bonded: 0, mayhem: false, price, inside: quote_reserve,
                 seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
                 holders: 0, trades: [], transfers: [], traded: 0, heard: m.now, whole: false, imagined: 0,
-                parts: [], sides: [], moved: 0, checked: 0,
+                parts: [], sides: [], moved: 0, checked: 0, followed: true,
             }
             m.add(move c)
             m.find(mint) ?? NO_PLACE
         },
     }
     if place == NO_PLACE || place >= m.coins.len() { return }
+    // The price of a coin that has a curve comes from there first.
+    if m.coins[place].curve != SYSTEM && !m.coins[place].followed && !m.confirm(store, place) && m.is_old(place) { return }
     let c_quote = m.coins[place].quote
     let c_rate = m.rate(c_quote)
     let c_liq_usd = if c_rate > 0.0 && m.coins[place].inside > 0.0 { m.coins[place].inside * c_rate * 2.0 } else { 0.0 }
@@ -722,6 +874,14 @@ pub fn Market.record_venue_trade(
             vidx = vp.next
             steps += 1
         }
+    }
+    if !m.coins[place].followed {
+        // It comes back with this trade, not with a candle from the old price to the new one.
+        let had = m.coins[place].price
+        m.coins[place].price = price_in_c
+        if best_inside.is_finite() && best_inside > 0.0 { m.coins[place].inside = best_inside }
+        m.coins[place].followed = true
+        if !coin_same(had, price_in_c) && m.coins[place].known_at + PRICE_FRESH <= m.now { m.coins[place].gone_until(m.now) }
     }
     m.trades += 1
     m.coins[place].venue_trade(

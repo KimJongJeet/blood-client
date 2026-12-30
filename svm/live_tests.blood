@@ -375,6 +375,16 @@ priv fn patch_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
     for i in 0u64..8 { buf[at + i] = ((v >> (i * 8)) & 0xff).to_u8() }
 }
 
+/// The market in a file of version 5: that ends where version 6 tells when each price was last true.
+priv fn snapshot_v5(m: Market) -> Vec<u8> {
+    let truth: u64 = SAVE_TRUTH_BYTES + m.coins.len() * SAVE_TRUTH_COIN_BYTES + m.venues.pools.len() * SAVE_TRUTH_VENUE_BYTES
+    for i in 0..m.coins.len() { truth += m.coins[i].holes.len() * SAVE_HOLE_BYTES }
+    let now = m.snapshot()
+    let out = now.view_of()[0..now.len() - truth].to_vec()
+    patch_u32_le(mut out, 8, SAVE_VERSION_V5)
+    out
+}
+
 priv fn empty_block_frame(slot: u64, parent: u64, made_ms: u64, hash: Key) -> Vec<u8> {
     let frame: Vec<u8> = [1]
     frame.push_u64_le(slot)
@@ -506,7 +516,7 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     assert Market.restore(bad_magic, key_seed) is .None
 
     // Wrong version.
-    for v in [0u32, 6, 99] {
+    for v in [0u32, SAVE_VERSION + 1, 99] {
         let bad_ver = snap.clone()
         patch_u32_le(mut bad_ver, 8, v)
         assert Market.restore(bad_ver, key_seed) is .None
@@ -585,8 +595,9 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     bad_pool_tag[pool_tag_off] = 2
     assert Market.restore(bad_pool_tag, key_seed) is .None
 
-    // Out-of-bounds CoinTrade.who sits 7 bytes (3 origin/mask bytes + 4 who bytes) before v4 transfers_len (u32 = 0) and trailing venues_len (u32 = 0).
-    let trade_who_off = snap.len() - 15
+    // Out-of-bounds CoinTrade.who sits 7 bytes (3 origin/mask bytes + 4 who bytes) before transfers_len (u32 = 0), venues_len (u32 = 0), the empty
+    // funders (12) and what tells when the prices were last true.
+    let trade_who_off = snap.len() - SAVE_TRUTH_BYTES - SAVE_TRUTH_COIN_BYTES - 12 - 4 - 4 - 7
     assert std.bytes.load_u32_le(snap, trade_who_off) == 0
     let bad_who = snap.clone()
     patch_u32_le(mut bad_who, trade_who_off, 1)
@@ -628,8 +639,9 @@ test "loading a market snapshot preserves since and audits active coins on gap" 
     let _ = l2.take(empty_block_frame(1500, 1499, 1_800_000_300_000, who(9)))
     assert l2.market.since == 1_799_999_000
     assert l2.market.slot == 1500 && l2.market.now == 1_800_000_300
-    assert l2.market.coins[p_active].moved == 1500 && l2.market.coins[p_active].checked == 1000
-    assert l2.market.coins[p_stale].moved == 1000 && l2.market.coins[p_stale].checked == 1000
+    // Whatever was known of them is as old as the file: both have to be read again.
+    assert l2.market.coins[p_active].moved == 1500 && l2.market.coins[p_active].checked == 0
+    assert l2.market.coins[p_stale].moved == 1500 && l2.market.coins[p_stale].checked == 0
     let .Some(ask) = l2.ask() else { assert false; return }
     assert holds(ask.keys, curve_of(active_mint))
 }
@@ -1016,7 +1028,7 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     l.market.sol = 120.0
     let (mint1, maker, mint2, pool1, va1, vb1, trader) = (who(101), who(102), who(103), who(104), who(105), who(106), who(107))
     l.market.births(l.bank.store, [birth(mint1, maker)])
-    let snap_only_coins_v3 = l.market.snapshot()
+    let snap_only_coins_v3 = snapshot_v5(l.market)
     assert std.bytes.load_u32_le(snap_only_coins_v3, 8) == 5
 
     // Synthesize a genuine legacy v1 snapshot by setting version=1 and stripping transfers_len (4B), venues_len (4B), and empty v5 funders (12B).
@@ -1042,7 +1054,7 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     put_meteora_damm_pool(mut l.bank.store, pool2, 2, mint1, USDC, va2, vb2, 0, 0, 0, 0, 50_000_000_000, 10_000_000_000, 1, 1_799_850_000)
     l.market.sync_venue_pool(l.bank.store, pool2)
 
-    let v2_snap = l.market.snapshot()
+    let v2_snap = snapshot_v5(l.market)
     let .Some(restored) = Market.restore(v2_snap, std.crypto.SipKey.from_bytes([19; 16])) else { assert false; return }
     assert restored.coins.len() == l.market.coins.len() && restored.venues.pools.len() == 2
     assert restored.venues.find_pool(pool1) is .Some(_) && restored.venues.find_pool(pool2) is .Some(_)
@@ -1464,7 +1476,7 @@ test "forensics tracks block-0 bundlers, delayed waves, direct splits, ignores s
     assert c.transfers[1].from == i_maker.to_u32() && c.transfers[1].to == i_h2.to_u32() && c.transfers[1].amount == 10_000_000_000_000 && c.transfers[1].slot == 486_976_012
 
     // Verify exact /market/forensics/<MINT> JSON output (sorted by amount desc: bundler0 12.5M, hidden2 10M, wave3 8M, hidden1 7.5M, maker 2.5M, dumped_early 0).
-    let expected = "{\"at\":1798456000,\"since\":1798453281,\"sol\":58.5,\"whole\":1,\"birthSlot\":486976000,\"maker\":\"${maker.text()}\",\"supply\":1000000000.0,\"wallets\":[[\"${bundler0.text()}\",12500000.0,486976000,1,0,0.0,1],[\"${hidden2.text()}\",10000000.0,486976012,0,0,10000000.0,0],[\"${wave3.text()}\",8000000.0,486976003,1,0,0.0,1],[\"${hidden1.text()}\",7500000.0,486976012,0,0,7500000.0,0],[\"${maker.text()}\",2500000.0,486976000,1,0,0.0,1],[\"${dumped_early.text()}\",0.0,486976006,1,1,0.0,0]],\"transfers\":[[\"${maker.text()}\",\"${hidden1.text()}\",7500000.0,486976012],[\"${maker.text()}\",\"${hidden2.text()}\",10000000.0,486976012]],\"funders\":[]}"
+    let expected = "{\"at\":1798456000,\"since\":1798453281,\"sol\":58.5,\"whole\":1,\"known\":1798456000,\"knownSlot\":486976025,\"holes\":[],\"birthSlot\":486976000,\"maker\":\"${maker.text()}\",\"supply\":1000000000.0,\"wallets\":[[\"${bundler0.text()}\",12500000.0,486976000,1,0,0.0,1],[\"${hidden2.text()}\",10000000.0,486976012,0,0,10000000.0,0],[\"${wave3.text()}\",8000000.0,486976003,1,0,0.0,1],[\"${hidden1.text()}\",7500000.0,486976012,0,0,7500000.0,0],[\"${maker.text()}\",2500000.0,486976000,1,0,0.0,1],[\"${dumped_early.text()}\",0.0,486976006,1,1,0.0,0]],\"transfers\":[[\"${maker.text()}\",\"${hidden1.text()}\",7500000.0,486976012],[\"${maker.text()}\",\"${hidden2.text()}\",10000000.0,486976012]],\"funders\":[]}"
     let actual = paged(l, "/market/forensics/${mint.text()}")
     assert actual == expected
     assert !actual.contains(curve.text()) && !actual.contains(late20.text())
@@ -1543,7 +1555,7 @@ test "forensics snapshot v2 backward compatibility with wallets and venues, plus
         Holding { account: who(191), mint, owner: maker, before: 10_000_000_000_000, after: 6_000_000_000_000 },
         Holding { account: who(193), mint, owner: hidden, before: 0, after: 4_000_000_000_000 },
     ])
-    let v3_bytes = l.market.snapshot()
+    let v3_bytes = snapshot_v5(l.market)
     assert std.bytes.load_u32_le(v3_bytes, 8) == 5
     let .Some(from_v3) = Market.restore(v3_bytes, std.crypto.SipKey.from_bytes([23; 16])) else { assert false; return }
     let p_v3 = from_v3.find(mint) ?? NO_PLACE

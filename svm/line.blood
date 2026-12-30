@@ -310,7 +310,14 @@ pub fn Live.load_market(mut l: Live, bytes: [u8]) -> bool {
     l.market = move market
     l.epoch_anchored = false
     l.bank.invalidate_bank_hash()
-    l.gap()
+    // It is as old as the file. The chain has to tell for every coin how it stands before its price is the one of now.
+    l.market.stopped = true
+    l.market.was_slot = l.market.slot
+    l.market.was_at = l.market.now
+    for i in 0..l.market.coins.len() {
+        l.market.coins[i].checked = 0
+        if l.market.coins[i].parts.len() > 0 { l.market.coins[i].moved = std.num.max(l.market.slot, 1) }
+    }
     true
 }
 
@@ -507,7 +514,11 @@ priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
     let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${l.block_height},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()},\"bankHashVerified\":${l.is_bank_hash_verified()},\"fullReplay\":${l.full_replay}}"
-    std.bytes.of_str(text)
+    let out = std.bytes.of_str(text)
+    let _ = out.try_pop()
+    out.push_str(l.market.truth_text())
+    out.push_byte('}')
+    out
 }
 
 /// Formats live SIMD-0215 `AccountsLtHash` + SIMD-0223 `bank_hash` verification telemetry for `GET /market/bankhash`.
@@ -1069,6 +1080,11 @@ priv fn Live.finish_block(
     l.push_replay_slot(move ring_slot)
     l.open_letters(slot)
     for quote in move std.mem.take(mut l.market.quotes) { l.wish_for(quote) }
+    for one in move std.mem.take(mut l.market.unread) { l.lack(one) }
+    l.market.stopped = false
+    l.market.was_slot = slot
+    l.market.was_at = l.market.now
+    l.market.forget_sol()
     l.count.blocks += 1
     l.count.last_ns = std.perf.now_ns() - start
     l.count.all_ns += l.count.last_ns

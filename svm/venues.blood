@@ -55,6 +55,9 @@ pub struct VenuePool {
     hours: Vec<VenueHour>
     /// Intrusive singly-linked list pointer to the next pool sharing `base` (`NO_PLACE` terminates).
     next: u64
+    /// Whether every block has run here since we knew its accounts. If not, its price was last true at `known_at`.
+    followed: bool = false
+    known_at: u64 = 0
 }
 
 /// Bounded index of external AMM pools, keyed by pool address and linked by base mint.
@@ -266,8 +269,19 @@ pub fn VenuePool.stats_24h(p: VenuePool, now: u64) -> VenueStats24h {
     VenueStats24h { volume_usd: vol, trades, change }
 }
 
-/// Live both-sides USD liquidity for a venue pool, recomputed using the current quote USD rate.
+/// Whether the price of a venue pool is one of the past, as `Market.is_old` says for coins.
+pub fn Market.is_old_venue(m: Market, p: VenuePool) -> bool { !p.followed && (m.stopped || p.known_at + PRICE_FRESH <= m.now) }
+
+/// Notes that the pool at `place` was just read from `store`: we follow it if all of its accounts are known as they are now.
+priv fn Market.met_venue(mut m: Market, store: Store, place: u64) {
+    let p: view VenuePool = m.venues.pools[place]
+    let sure = store.sure(p.address) && store.sure(p.vault_base) && store.sure(p.vault_quote)
+    if sure { m.venues.pools[place].followed = true } else if p.known_at == 0 && !p.followed { m.venues.pools[place].known_at = m.now }
+}
+
+/// Live both-sides USD liquidity for a venue pool, recomputed using the current quote USD rate. 0 if we do not know how it stands now.
 pub fn Market.venue_liq_usd(m: Market, p: VenuePool) -> f64 {
+    if m.is_old_venue(p) { return 0.0 }
     let rate = m.rate(p.quote)
     if rate > 0.0 && (p.base_reserve > 0.0 || p.quote_reserve > 0.0) {
         let val = p.base_reserve * p.price * rate + p.quote_reserve * rate
@@ -535,10 +549,11 @@ pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
     let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now) else { return }
     let rate = m.rate(sample.quote)
     let liq_usd = if rate > 0.0 { sample.base_reserve * sample.price * rate + sample.quote_reserve * rate } else { 0.0 }
-    let _ = m.venues.upsert(
+    let place = m.venues.upsert(
         sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
         sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve,
     )
+    m.met_venue(store, place)
 }
 
 /// Inspects any Raydium v4, Raydium CPMM, or Meteora DAMM v2 pools touched by a passing transaction,
@@ -551,6 +566,16 @@ fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holdi
 pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64], origin: TradeOrigin) {
     for k in keys {
         let .Some(sample) = read_venue_pool(store, k, m.slot, m.now) else { continue }
+        if m.venues.find_pool(sample.address) is .Some(known) {
+            // It ran on a pool as that stood before a gap: neither the price nor the sum is the chain's. Its accounts are read again.
+            let lost = [sample.address, sample.vault_base, sample.vault_quote]
+            let stale = false
+            for one in lost { if store.is_stale(one) { stale = true } }
+            if stale && !m.venues.pools[known].followed {
+                for one in lost { if store.is_stale(one) && m.unread.len() < UNREAD_MOST && !holds(m.unread, one) { m.unread.push(one) } }
+                if m.is_old_venue(m.venues.pools[known]) { continue }
+            }
+        }
         let rate = m.rate(sample.quote)
         let liq_usd = if rate > 0.0 { sample.base_reserve * sample.price * rate + sample.quote_reserve * rate } else { 0.0 }
         let was_price = match m.venues.find_pool(sample.address) {
@@ -561,6 +586,7 @@ pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdi
             sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
             sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve,
         )
+        m.met_venue(store, vplace)
         let .Some((buy, base_delta, quote_delta)) = find_vault_swap(holdings, sample.vault_base, sample.vault_quote) else { continue }
         let quote_whole = quote_delta.to_f64() / sample.quote_small
         let base_whole = base_delta.to_f64() / sample.base_small

@@ -30,7 +30,9 @@
 ///   POST /market/rpc/simulate[?inner=1]   zero-RPC transaction simulation against live Store (pipe frame 3 in line.blood)
 ///   POST /market/rpc/seed                 read-through account seeding + 16-slot replay catch-up (pipe frame 3 in line.blood)
 ///
-/// `whole` is 1 on the pages of a coin that we have seen from its first trade on.
+/// `whole` is 1 on the pages of a coin that we have seen from its first trade on. `known` and `knownSlot` are when its price was last true and in
+/// which slot: that is the last block, as long as the coin is followed. A price older than a minute is not handed out as the one of now: it is null,
+/// and the coin is in none of the lists. `holes` are the stretches of time in which it was traded without us.
 namespace svm
 
 priv const PAGE_NEW: u64 = 120
@@ -181,6 +183,9 @@ priv fn page_figure(mut out: std.bytes.Bytes, x: f64) {
     if short.is_finite() { out.push_str("$short") } else { out.push_str("null") }
 }
 
+/// A price or what is reckoned from one: 0 stands for one that nobody knows, and that is null to whoever reads the page.
+priv fn page_dollars(mut out: std.bytes.Bytes, x: f64) { page_figure(mut out, if x > 0.0 { x } else { std.f64.NAN }) }
+
 /// A comma and a figure.
 priv fn page_next(mut out: std.bytes.Bytes, x: f64) {
     out.push_byte(',')
@@ -204,8 +209,9 @@ priv fn Coin.count(c: Coin, store: Store) -> u64 {
     c.supply
 }
 
-/// What happened in the last `long` seconds, but for the traders.
-priv fn Coin.stats(c: Coin, now: u64, long: u64) -> PageStats {
+/// What happened in the last `long` seconds, but for the traders. Trades that nobody has seen are not in it. What has changed since is no number if
+/// nobody knows how the coin stood when the time began.
+fn Coin.stats(c: Coin, now: u64, long: u64) -> PageStats {
     let list: [CoinBar] = if long <= 300 { c.seconds } else { c.minutes }
     let from = (now - less(now, long)).to_u32()
     let out = PageStats { change: 0.0, buys: 0, sells: 0, bought: 0.0, sold: 0.0, traders: 0, holders: 0.0, pool: 0.0 }
@@ -218,8 +224,21 @@ priv fn Coin.stats(c: Coin, now: u64, long: u64) -> PageStats {
         out.bought += list[i].bought.to_f64() * rate
         out.sold += list[i].sold.to_f64() * rate
     }
-    if i == list.len() { return out }
-    let (was, holders, pool) = if i > 0 { (list[i - 1].close, list[i - 1].holders, list[i - 1].pool) } else { (list[0].open, 0u32, 0.0f32) }
+    let missed = false
+    let back: Option<CoinHole> = .None
+    for hole in c.holes {
+        if hole.to > from { missed = true } else { back = .Some(hole) }
+        if hole.from < from && hole.to > from {
+            out.change = std.f64.NAN
+            out.holders = std.f64.NAN
+            out.pool = std.f64.NAN
+            return out
+        }
+    }
+    if i == list.len() && !missed { return out }
+    let (was, holders, pool) = if i > 0 { (list[i - 1].close, list[i - 1].holders, list[i - 1].pool) } else if list.len() > 0 { (list[0].open, 0u32, 0.0f32) } else { (c.price.to_f32(), 0u32, 0.0f32) }
+    // It came back after its last trade before that: then it stood as the chain said.
+    if back is .Some(hole) { if i == 0 || list[i - 1].at < hole.to - hole.to % 60 { was = hole.price; pool = hole.pool } }
     out.change = page_change(was.to_f64(), c.price)
     out.holders = page_change(holders.to_f64(), c.holders.to_f64())
     out.pool = page_change(pool.to_f64(), c.inside)
@@ -256,12 +275,29 @@ priv fn Market.page_head(m: Market) -> std.bytes.Bytes {
     out
 }
 
-priv fn Coin.push_whole(c: Coin, mut out: std.bytes.Bytes) { out.push_str(if c.whole { ",\"whole\":1" } else { ",\"whole\":0" }) }
+/// What every page of one coin says about how much we know of it.
+priv fn Market.push_whole(m: Market, place: u64, mut out: std.bytes.Bytes) {
+    let c: view Coin = m.coins[place]
+    out.push_str(if c.whole { ",\"whole\":1" } else { ",\"whole\":0" })
+    let (at, slot) = m.true_at(place)
+    out.push_str(",\"known\":")
+    out.push_u64(at)
+    out.push_str(",\"knownSlot\":")
+    out.push_u64(slot)
+    out.push_str(",\"holes\":[")
+    for i in 0..c.holes.len() {
+        out.push_str(if i > 0 { ",[" } else { "[" })
+        out.push_u64(c.holes[i].from.to_u64())
+        page_count(mut out, c.holes[i].to.to_u64())
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
 
 priv fn Market.page_about(m: Market, place: u64) -> Vec<u8> {
     let c: view Coin = m.coins[place]
     let out = m.page_head()
-    c.push_whole(mut out)
+    m.push_whole(place, mut out)
     for one in [("name", c.name.clone()), ("symbol", c.symbol.clone()), ("uri", c.uri.clone()), ("curve", c.curve.text()), ("maker", c.maker.text())] {
         out.push_str(",\"")
         out.push_str(one.0)
@@ -286,11 +322,13 @@ priv fn Market.page_rows(m: Market, store: Store, places: [u64]) -> Vec<u8> {
 /// A coin: address, name, ticker, when it was made; what it costs in dollars and in the coin that it trades against; how many there are, dollars in
 /// the curve or pool; holders, and percent with the ten largest, the maker, the first ones, all null if we have not seen the coin from its first trade on; percent of the curve;
 /// when it bonded, its pool, what it trades against, its maker, how many he made and how many of them bonded, mayhem or not, when it
-/// was last traded. Then for each stretch of time what happened in it.
+/// was last traded. Then for each stretch of time what happened in it. At last when its price was last true and in which slot, and since when we have
+/// seen every trade, 0 if since it was made or since we began. Prices, and whatever is reckoned from them, are null if they are none of now.
 priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.Bytes) {
     let c: view Coin = m.coins[place]
     let rate = m.rate(c.quote)
-    let known = rate > 0.0 && c.price > 0.0
+    let old = m.is_old(place)
+    let known = !old && rate > 0.0 && c.price > 0.0
     let all = c.count(store)
     let shares = c.shares(m.now)
     out.push_byte('[')
@@ -301,7 +339,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_quoted(mut out, c.symbol)
     page_count(mut out, c.made)
     if known { page_next(mut out, c.price * rate) } else { out.push_str(",null") }
-    page_next(mut out, c.price)
+    page_next(mut out, if old { std.f64.NAN } else { c.price })
     page_next(mut out, all.to_f64() / c.small)
     if known { page_next(mut out, c.inside * rate) } else { out.push_str(",null") }
     if c.whole {
@@ -327,6 +365,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_count(mut out, c.heard)
     for f in 0..5 {
         let s = c.stats(m.now, PAGE_FRAMES[f].1)
+        if old { s.change = std.f64.NAN; s.holders = std.f64.NAN; s.pool = std.f64.NAN }
         out.push_str(",[")
         page_figure(mut out, s.change)
         page_count(mut out, s.buys)
@@ -338,6 +377,10 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
         page_next(mut out, s.pool)
         out.push_byte(']')
     }
+    let (at, slot) = m.true_at(place)
+    page_count(mut out, at)
+    page_count(mut out, slot)
+    page_count(mut out, if c.holes.len() > 0 { c.holes[c.holes.len() - 1].to.to_u64() } else { 0 })
     out.push_byte(']')
 }
 
@@ -362,7 +405,7 @@ priv fn page_best(scores: [(f64, u64)], most: u64) -> Vec<u64> {
 
 priv fn Market.page_new(m: Market, store: Store) -> Vec<u8> {
     let scores: Vec<(f64, u64)> = Vec.with_capacity(m.coins.len())
-    for i in 0..m.coins.len() { scores.push((m.coins[i].slot.to_f64(), i)) }
+    for i in 0..m.coins.len() { if !m.is_old(i) { scores.push((m.coins[i].slot.to_f64(), i)) } }
     m.page_rows(store, page_best(scores, PAGE_NEW))
 }
 
@@ -379,6 +422,7 @@ priv fn Market.page_top(m: Market, store: Store, frame: [u8]) -> Option<Vec<u8>>
     let moved: Vec<(f64, u64)> = []
     for i in 0..m.coins.len() {
         let c: view Coin = m.coins[i]
+        if m.is_old(i) { continue }
         if c.pool is .Some(_) { moved.push((c.bonded.to_f64(), i)) } else if c.curve != SYSTEM && c.heard + 3_600 > m.now && c.unsold < c.for_sale {
             soon.push(((c.for_sale - c.unsold).to_f64() / c.for_sale.to_f64(), i))
         }
@@ -387,7 +431,7 @@ priv fn Market.page_top(m: Market, store: Store, frame: [u8]) -> Option<Vec<u8>>
         let sum = s.bought + s.sold
         volume.push((sum, i))
         trades.push(((s.buys + s.sells).to_f64(), i))
-        if s.buys + s.sells >= 20 && sum > 500.0 { growth.push((s.change, i)) }
+        if s.buys + s.sells >= 20 && sum > 500.0 && s.change.is_finite() { growth.push((s.change, i)) }
         let traders: u64 = 0
         for w in 0..c.wallets.len() { if c.wallets[w].last.to_u64() + long > m.now { traders += 1 } }
         trend.push((traders.to_f64() * sum.sqrt(), i))
@@ -457,7 +501,7 @@ priv fn page_hex(b: u8) -> u64 {
 priv fn Market.page_trades(m: Market, place: u64, before: u64, who: Option<Key>) -> Vec<u8> {
     let c: view Coin = m.coins[place]
     let out = m.page_head()
-    c.push_whole(mut out)
+    m.push_whole(place, mut out)
     out.push_str(",\"trades\":[")
     let first = c.traded - c.trades.len()
     let i = if before <= first { 0 } else { less(before - first, c.trades.len()) }
@@ -504,11 +548,11 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
         scores.push((w.sold.to_f64() - w.bought.to_f64() + w.amount.to_f64() / c.small * price + 1_000_000_000_000.0, i))
     }
     let out = m.page_head()
-    c.push_whole(mut out)
+    m.push_whole(place, mut out)
     out.push_str(",\"supply\":")
     page_figure(mut out, c.count(store).to_f64() / c.small)
     out.push_str(",\"price\":")
-    page_figure(mut out, price)
+    page_figure(mut out, if m.is_old(place) { std.f64.NAN } else { price })
     out.push_str(",\"wallets\":[")
     let first = true
     for i in page_best(scores, PAGE_ROWS) {
@@ -562,7 +606,7 @@ priv fn Market.page_candles(m: Market, store: Store, place: u64, wide: u64, coun
         out.push(b)
     }
     let text = m.page_head()
-    c.push_whole(mut text)
+    m.push_whole(place, mut text)
     text.push_str(",\"supply\":")
     page_figure(mut text, c.count(store).to_f64() / c.small)
     text.push_str(",\"candles\":[")
@@ -627,11 +671,12 @@ priv fn Market.page_pools(m: Market, mint: Key) -> Option<Vec<u8>> {
         let c: view Coin = m.coins[place]
         if c.curve != SYSTEM {
             let rate = m.rate(c.quote)
-            let liq = if rate > 0.0 && c.inside > 0.0 { c.inside * rate * 2.0 } else { 0.0 }
+            let old = m.is_old(place)
+            let liq = if !old && rate > 0.0 && c.inside > 0.0 { c.inside * rate * 2.0 } else { 0.0 }
             let s = c.stats(m.now, 86_400)
             let vol = std.f64.max(s.bought + s.sold, 0.0)
             let trades = s.buys + s.sells
-            let change: Option<f64> = if trades > 0 && s.change.is_finite() { .Some(s.change) } else { .None }
+            let change: Option<f64> = if !old && trades > 0 && s.change.is_finite() { .Some(s.change) } else { .None }
             let (addr, dex, made) = match c.pool {
                 .Some(pool) => (pool.text(), "PumpSwap", if c.bonded > 0 { c.bonded } else { c.made }),
                 .None => (c.curve.text(), "pump.fun curve", c.made),
@@ -652,7 +697,7 @@ priv fn Market.page_pools(m: Market, mint: Key) -> Option<Vec<u8>> {
             liq,
             vol: s.volume_usd,
             trades: s.trades,
-            change: s.change,
+            change: if m.is_old_venue(p) { .None } else { s.change },
             made: p.made,
         })
         idx = p.next
@@ -778,7 +823,7 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
         }
     }
     let out = m.page_head()
-    c.push_whole(mut out)
+    m.push_whole(place, mut out)
     out.push_str(",\"birthSlot\":")
     out.push_u64(c.slot)
     out.push_str(",\"maker\":")

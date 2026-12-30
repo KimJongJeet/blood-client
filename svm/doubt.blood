@@ -45,8 +45,6 @@ priv const AUDIT_ROOM: u64 = 24
 priv const KNOWN_MOST: u64 = 100_000
 /// How often a coin is asked for before we let it be.
 priv const TURNS_MOST: u64 = 6
-/// When something was missed, every coin that was traded in so many seconds is looked at.
-priv const GAP_LONG: u64 = 900
 
 /// A transaction that we could not run: its signature, who paid for it, when it was, whether it made the coin, and the token account that tells how
 /// many coins somebody won or lost by it. Nobody's address if we do not know of one.
@@ -166,7 +164,7 @@ pub fn Account.is_coin(a: Account) -> bool {
 }
 
 /// What stands in the accounts of a coin's curve or pool, in the order of `Coin.parts`.
-priv fn read_stand(pooled: bool, first: Account, second: Option<Account>, third: Option<Account>) -> Option<Stand> {
+pub fn read_stand(pooled: bool, first: Account, second: Option<Account>, third: Option<Account>) -> Option<Stand> {
     if !pooled {
         if !first.is_curve() { return .None }
         let d: [u8] = first.data
@@ -182,13 +180,19 @@ priv fn read_stand(pooled: bool, first: Account, second: Option<Account>, third:
 }
 
 /// How the coin stands as far as we know.
-priv fn Live.stand(l: Live, place: u64) -> Option<Stand> {
-    let c: view Coin = l.market.coins[place]
-    let pooled = c.pool is .Some(_)
-    if c.parts.len() < 2 || pooled && c.parts.len() < 3 { return .None }
-    let first = l.bank.store.account(c.parts[0])?
-    if !pooled { return read_stand(false, first, .None, .None) }
-    read_stand(true, first, l.bank.store.account(c.parts[1]), l.bank.store.account(c.parts[2]))
+priv fn Live.stand(l: Live, place: u64) -> Option<Stand> { l.market.stand(l.bank.store, place) }
+
+/// Follows a coin again if all accounts of its curve or pool are known as they are now, and gives it the price that they tell. Costs next to nothing
+/// for a coin that we follow, so whoever takes in accounts calls it for every coin that they may belong to.
+pub fn Live.confirm(mut l: Live, place: u64) -> bool { l.market.confirm(l.bank.store, place) }
+
+/// The same for all coins that these accounts belong to: curves and pools, and the token accounts of those.
+pub fn Live.confirm_keys(mut l: Live, keys: [Key]) {
+    for one in keys {
+        let place = l.market.spots.get_cloned(one) ?? NO_PLACE
+        if place == NO_PLACE { if l.bank.store.holding(one) is .Some(h) { place = l.market.spots.get_cloned(h.1) ?? NO_PLACE } }
+        if place != NO_PLACE { let _ = l.confirm(place) }
+    }
 }
 
 /// Whether an address ends the way nearly all of pump.fun's coins do.
@@ -212,6 +216,7 @@ pub fn Live.doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [
     if !lost { return }
     let pumps = false
     let mints: Vec<Key> = []
+    let places: Vec<u64> = []
     for i in 0..keys.len() {
         let one = keys[i]
         if one == PUMP { pumps = true }
@@ -219,7 +224,18 @@ pub fn Live.doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [
         let place = l.market.spots.get_cloned(one) ?? (l.market.index.get_cloned(one) ?? NO_PLACE)
         if place != NO_PLACE {
             l.market.coins[place].moved = l.market.slot
+            if !places.contains(place) { places.push(place) }
             if mints.len() < 4 && !holds(mints, l.market.coins[place].mint) { mints.push(l.market.coins[place].mint) }
+        }
+    }
+    // Its price may be another one by now. The chain is asked, and until it has told, the coin is waiting.
+    for place in places {
+        if !l.market.coins[place].followed || l.market.coins[place].open_at > 0 { continue }
+        for one in l.market.coins[place].parts.clone() {
+            if l.bank.store.sure(one) { continue }
+            l.market.coins[place].open_at = l.market.now
+            l.market.coins[place].open_slot = l.market.slot
+            break
         }
     }
     if pumps {
@@ -787,13 +803,17 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
 pub fn Live.book(mut l: Live, missed: Missed) {
     let (place, was, is) = (missed.place, missed.was, missed.is)
     if place >= l.market.coins.len() { return }
+    // After a start, or when blocks were missing for too long, the difference is no trade of now: the coin comes back with the price that it has.
+    let back = l.market.is_old(place) || l.market.coins[place].back_at(l.market.now)
     if is.done && l.market.coins[place].pool is .None {
         // It has moved to a pool, and we have not heard of it.
         let pool = pool_of(l.market.coins[place].mint, l.market.coins[place].quote)
         l.market.bond(l.bank.store, place, pool)
     } else if !is.done { l.market.coins[place].unsold = is.left }
-    if was == is { l.doubts.right += 1; return }
+    if back { let _ = l.confirm(place); return }
+    if was == is { l.doubts.right += 1; let _ = l.confirm(place); return }
     l.doubts.wrong += 1
+    defer { let _ = l.confirm(place) }
     if is.coins == 0 || was.coins == 0 { return }
     let (gone, paid) = (was.coins.to_f64() - is.coins.to_f64(), is.real.to_f64() - was.real.to_f64())
     // Coins times money stays the same, but for Mayhem.
@@ -846,8 +866,11 @@ pub fn Live.book(mut l: Live, missed: Missed) {
     l.market.coins[place].restate(is)
 }
 
+/// Whether the coin came back in the block of `now` from a time in which it was traded without us.
+priv fn Coin.back_at(c: Coin, now: u64) -> bool { c.holes.len() > 0 && c.holes[c.holes.len() - 1].to.to_u64() == now }
+
 /// The coin stands like this, whoever brought that about.
-priv fn Coin.restate(mut c: Coin, is: Stand) {
+pub fn Coin.restate(mut c: Coin, is: Stand) {
     if is.coins == 0 { return }
     c.price = std.f64.max(is.money.to_f64() + is.imagined.to_f64(), 0.0) / c.quote_small / (is.coins.to_f64() / c.small)
     c.inside = is.money.to_f64() / c.quote_small
@@ -891,6 +914,9 @@ priv fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec
     let place = l.market.find(mint) ?? 0
     let .Some(is) = l.stand(place) else { return [] }
     l.market.coins[place].restate(is)
+    l.market.coins[place].known_at = l.market.now
+    l.market.coins[place].known_slot = l.market.slot
+    let _ = l.confirm(place)
     let holdings: Vec<Holding> = []
     for d in doubts {
         if d.purse == SYSTEM || holds(parts, d.purse) { continue }
@@ -960,7 +986,10 @@ priv fn unpadded(text: str) -> str {
     Vec.into_str(bytes.view_of()[0..to].to_vec()) ?? ""
 }
 
-/// Blocks are missing between the last one and this: whatever was traded lately has to be looked at.
+/// Blocks are missing between the last one and this: whatever they changed we do not know. No account counts as known before it is read again, and no
+/// price as the one of now before the chain has told it.
 pub fn Live.gap(mut l: Live) {
-    for i in 0..l.market.coins.len() { if l.market.coins[i].parts.len() > 0 && l.market.coins[i].heard + GAP_LONG > l.market.now { l.market.coins[i].moved = l.market.slot } }
+    l.bank.store.spoil_all()
+    l.market.lose_all()
+    for i in 0..l.market.coins.len() { if l.market.coins[i].parts.len() > 0 { l.market.coins[i].moved = l.market.slot } }
 }

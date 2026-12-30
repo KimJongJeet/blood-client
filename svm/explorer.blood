@@ -674,9 +674,7 @@ pub fn Market.exp_record_step_tx(
         }
     } else if kind == EXP_KIND_CREATE {
         if m.find(created_mint) is .Some(place) {
-            let c: view Coin = m.coins[place]
-            let p_f = c.price * m.rate(c.quote)
-            if p_f.is_finite() && p_f > 0.0 { price_usd = p_f.to_f32() }
+            price_usd = m.dollars(place).to_f32()
         }
     } else if o.holdings.len() > 0 {
         let picked_idx: u64 = NO_PLACE
@@ -695,8 +693,8 @@ pub fn Market.exp_record_step_tx(
                 let c: view Coin = m.coins[place]
                 let amt = delta.to_f64() / c.small
                 tokens = amt.to_f32()
-                let p_f = c.price * m.rate(c.quote)
-                if p_f.is_finite() && p_f > 0.0 {
+                let p_f = m.dollars(place)
+                if p_f > 0.0 {
                     price_usd = p_f.to_f32()
                     usd = (amt * p_f).to_f32()
                 }
@@ -1183,8 +1181,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
     match mint_place {
         .Some(place) => {
             let c: view Coin = m.coins[place]
-            let rate = m.rate(c.quote)
-            let price_usd = if rate > 0.0 && c.price > 0.0 { c.price * rate } else { 0.0 }
+            let price_usd = m.dollars(place)
             let supply_whole = exp_coin_supply(c, store).to_f64() / c.small
             let mcap_usd = price_usd * supply_whole
             out.push_str("{\"mint\":")
@@ -1200,11 +1197,11 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
             out.push_str(",\"slot\":")
             out.push_u64(c.slot)
             out.push_str(",\"priceUsd\":")
-            page_figure(mut out, price_usd)
+            page_dollars(mut out, price_usd)
             out.push_str(",\"supply\":")
             page_figure(mut out, supply_whole)
             out.push_str(",\"mcapUsd\":")
-            page_figure(mut out, mcap_usd)
+            page_dollars(mut out, mcap_usd)
             out.push_str(",\"holders\":")
             out.push_u64(c.holders)
             out.push_str(",\"whole\":")
@@ -1266,8 +1263,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
         if wi >= c.wallets.len() { continue }
         let w: view CoinWallet = c.wallets[wi]
 
-        let rate = m.rate(c.quote)
-        let price_usd = if rate > 0.0 && c.price > 0.0 { c.price * rate } else { 0.0 }
+        let price_usd = m.dollars(ci)
         let amount_whole = w.amount.to_f64() / c.small
         let worth_usd = amount_whole * price_usd
         let bought_usd = w.bought.to_f64()

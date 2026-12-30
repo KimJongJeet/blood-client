@@ -176,8 +176,8 @@ priv struct RpcAssetResp {
     uri: str
     decimals: u64
     supply: str
-    priceUsd: f64
-    marketCapUsd: f64
+    priceUsd: Option<f64> = .None
+    marketCapUsd: Option<f64> = .None
     holders: u64
     creator: Option<str> = .None
     tokenProgram: str
@@ -545,7 +545,7 @@ test "rpc asset endpoint delivers zero-RPC Token DAS for combined, store-only SP
     assert resp_a.found && resp_a.id == mint_both.text()
     assert resp_a.name == "Blood DAS" && resp_a.symbol == "BDAS" && resp_a.uri == "https://example.com/bdas.json"
     assert resp_a.decimals == 6 && resp_a.supply == "900000000000000"
-    assert near(resp_a.priceUsd, 0.30) && resp_a.holders == 42
+    assert near(resp_a.priceUsd ?? 0.0, 0.30) && resp_a.holders == 42
     assert resp_a.creator == .Some(maker.text())
     assert resp_a.tokenProgram == TOKEN_2022.text()
     assert resp_a.mintAuthority == .Some(mint_auth.text())
@@ -576,6 +576,8 @@ test "rpc asset endpoint delivers zero-RPC Token DAS for combined, store-only SP
     assert resp_b.tokenProgram == TOKEN.text()
     assert resp_b.mintAuthority == .Some(mint_auth.text()) && resp_b.freezeAuthority is .None
     assert resp_b.curve is .None && resp_b.pool is .None && resp_b.whole == 0 && resp_b.extensions.is_empty()
+    // Nobody knows what it costs.
+    assert resp_b.priceUsd is .None && resp_b.marketCapUsd is .None
 
     // Case B2: Token-2022 mint ONLY in Store (not in Market.coins) with embedded TokenMetadata TLV (kind 19) + TransferHook.
     let mint_t22_only = synth_key(15, 0xa4)
@@ -695,6 +697,7 @@ test "rpc stream endpoint filters delta blocks, swaps, spoofs, and fundings stri
 test "Live.step preserves local SOL balances on raw SystemProgram transfers and Live.take hydrates unknown/stale accounts" {
     let l = calm_live()
     l.market.sol = 150.0
+    l.market.slot = 950_000
 
     let alice = synth_key(1, 0xa6)
     let bob = synth_key(2, 0xa6)
@@ -770,9 +773,9 @@ test "Live.step preserves local SOL balances on raw SystemProgram transfers and 
     let _ = l.take(rpc_query_frame(4, "/market/rpc/account/${unknown_when_not_ready.text()}"))
     assert !l.doubts.known.contains(unknown_when_not_ready)
 
-    // 5. BLOODMK1 v5 snapshot format remains untouched and Live.load_market restores cleanly with a fresh FeeOracle.
+    // 5. The BLOODMK1 snapshot has nothing of it and Live.load_market restores cleanly with a fresh FeeOracle.
     let snap = l.market.snapshot()
-    assert std.bytes.load_u32_le(snap, 8) == 5
+    assert std.bytes.load_u32_le(snap, 8) == SAVE_VERSION
     let l2 = calm_live()
     assert l2.load_market(snap)
     assert l2.market.fees.slots.len() == 0 && l2.market.fees.accounts.len() == 0

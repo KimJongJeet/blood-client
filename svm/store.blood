@@ -132,6 +132,9 @@ pub fn Store.spoil(mut s: Store, key: Key) {
     if place != NO_PLACE { s.kept[place].stale = true }
 }
 
+/// Blocks are missing: whatever somebody may write to can be another one by now. What is pinned stays, the programs and settings.
+pub fn Store.spoil_all(mut s: Store) { for i in 0..s.kept.len() { if s.kept[i].used != FOREVER { s.kept[i].stale = true } } }
+
 /// The account is as it stands here.
 fn Store.fresh(mut s: Store, key: Key) {
     let place = s.place(key)

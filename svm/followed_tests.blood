@@ -1,0 +1,304 @@
+namespace svm
+
+// What the pages say of a coin whose curve or pool was not followed without a gap: its price is one of the past until the chain has told it.
+
+/// The cells of a coin's row on `/market/of`. The stretches of time are cells of their own, with their brackets.
+priv fn cells(l: Live, mint: Key) -> Vec<str> {
+    let out: Vec<str> = []
+    let one: Vec<u8> = []
+    let depth: u64 = 0
+    let quoted = false
+    for b in l.page(std.bytes.of_str("/market/of/${mint.text()}")) ?? [] {
+        if b == '"' { quoted = !quoted }
+        if !quoted && (b == '[' || b == '{') {
+            depth += 1
+            if depth <= 3 { one = []; continue }
+        } else if !quoted && (b == ']' || b == '}') {
+            if depth == 3 { break }
+            depth -= 1
+        } else if !quoted && b == ',' && depth == 3 {
+            out.push(Vec.into_str(move one) ?? "")
+            one = []
+            continue
+        }
+        one.push(b)
+    }
+    if one.len() > 0 { out.push(Vec.into_str(move one) ?? "") }
+    out
+}
+
+priv fn figure(text: str) -> f64 { std.json.decode_bytes<f64>(std.bytes.of_str(text)) ?? 0.0 }
+
+/// The accounts of a coin's curve as the chain has them, read just now.
+priv fn put_curve(mut store: Store, mint: Key, coins: u64, money: u64, done: bool) {
+    let data = Vec.zeroed_u8(151)
+    data.put_u64_le(0, CURVE_MARK)
+    data.put_u64_le(8, coins)
+    data.put_u64_le(16, money)
+    data.put_u64_le(24, coins - less(coins, 279_900_000_000_000))
+    data.put_u64_le(32, money - less(money, 30_000_000_000))
+    data[48] = if done { 1 } else { 0 }
+    store.put(curve_of(mint), Account { owner: PUMP, lamports: money, data: move data, executable: false })
+    put_spl_vault(mut store, purse_of(curve_of(mint), mint, TOKEN_2022), mint, curve_of(mint), coins)
+}
+
+/// The same of its pool.
+priv fn put_pool(mut store: Store, mint: Key, coins: u64, money: u64) {
+    let pool = pool_of(mint, WRAPPED)
+    let data = Vec.zeroed_u8(243)
+    data.put_u64_le(0, POOL_MARK)
+    store.put(pool, Account { owner: POOLS, lamports: 1, data: move data, executable: false })
+    put_spl_vault(mut store, purse_of(pool, mint, TOKEN_2022), mint, pool, coins)
+    put_spl_vault(mut store, purse_of(pool, WRAPPED, TOKEN), WRAPPED, pool, money)
+}
+
+/// A coin with one buyer, at 31 SOL in its curve, in slot 1000 at second 1,800,000,000. A SOL costs 100 dollars.
+priv fn one_coin() -> (Live, Key, u64) {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, fan) = (who(1), who(3))
+    l.market.births(l.bank.store, [birth(mint, who(2))])
+    put_curve(mut l.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, false)
+    l.market.hold([Holding { account: who(20), mint, owner: fan, before: 0, after: 34_612_903_225_807 }])
+    l.market.hear(l.bank.store, [deal_told(mint, fan, true, 1_000_000_000, 34_612_903_225_807, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [1; 64])
+    let place = l.market.find(mint) ?? NO_PLACE
+    (move l, mint, place)
+}
+
+priv const PRICE_THEN: f64 = 31.0 / 1_038_387_096.774_193
+priv const PRICE_NOW: f64 = 45.0 / 715_333_333.333_333
+
+/// The same coin in a program that has read it from a file, an hour later, in slot 10,000. Nothing of the chain has been read yet.
+priv fn an_hour_later() -> (Live, Key, u64) {
+    let (then, mint, _) = one_coin()
+    let l = calm_live()
+    assert l.load_market(then.market.snapshot())
+    let _ = l.take(empty_block_frame(10_000, 9_999, 1_800_003_600_000, who(9)))
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let place = l.market.find(mint) ?? NO_PLACE
+    (move l, mint, place)
+}
+
+test "a price from before a stop is not handed out as the one of now" {
+    let (then, mint, _) = one_coin()
+    let row = cells(then, mint)
+    assert row.len() == 29 && near(figure(row[4]), PRICE_THEN * 100.0) && near(figure(row[5]), PRICE_THEN)
+    assert row[26] == "1800000000" && row[27] == "1000" && row[28] == "0"
+    for path in ["/market/new", "/market/top/1h", "/market/top/24h"] { assert paged(then, path).contains(mint.text()) }
+
+    // Read from the file, before the first block: nobody knows how late it is.
+    let early = calm_live()
+    assert early.load_market(then.market.snapshot())
+    assert cells(early, mint)[4] == "null" && !paged(early, "/market/new").contains(mint.text())
+
+    let (l, _, place) = an_hour_later()
+    let row = cells(l, mint)
+    // No price, nothing in dollars, no change, and since when.
+    assert row.len() == 29 && row[4] == "null" && row[5] == "null" && row[7] == "null"
+    for f in 21..26 { assert row[f].starts_with("[null,") && row[f].ends_with(",null,null]") }
+    assert row[26] == "1800000000" && row[27] == "1000"
+    assert l.market.dollars(place) == 0.0 && l.market.is_old(place)
+    for path in ["/market/new", "/market/top/5m", "/market/top/1h", "/market/top/24h"] { assert !paged(l, path).contains(mint.text()) }
+    // Whoever asks for it still finds it, and what was traded back then.
+    assert paged(l, "/market/find/drop").contains(mint.text()) && paged(l, "/market/trades/${mint.text()}").contains(who(3).text())
+    assert paged(l, "/market/state").ends_with(",\"solAt\":1800003600,\"followed\":0,\"old\":1,\"gaps\":1,\"gapFrom\":1800000000,\"gapTo\":1800003600}")
+    // No candle since.
+    let candles = paged(l, "/market/candles/${mint.text()}/60/100")
+    assert candles.contains("\"known\":1800000000,\"knownSlot\":1000,\"holes\":[]") && l.market.coins[place].minutes.len() == 1
+}
+
+test "after a stop the first price is the one that the chain tells" {
+    let (l, mint, place) = an_hour_later()
+    // One of its two accounts is not enough.
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    l.bank.store.spoil(curve_of(mint))
+    assert !l.confirm(place) && cells(l, mint)[4] == "null"
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place)
+    let row = cells(l, mint)
+    assert near(figure(row[4]), PRICE_NOW * 100.0) && near(figure(row[7]), 4_500.0)
+    assert row[26] == "1800003600" && row[27] == "10000" && row[28] == "1800003600"
+    // How the holders stand is not known any more, and what was traded in between is nobody's trade.
+    assert row[8] == "null" && !l.market.coins[place].whole && l.market.coins[place].traded == 1 && l.market.trades == 1
+    assert l.market.coins[place].minutes.len() == 1 && l.market.coins[place].holes.len() == 1
+    assert paged(l, "/market/candles/${mint.text()}/60/100").contains("\"holes\":[[1800000000,1800003600]]")
+    assert paged(l, "/market/new").contains(mint.text())
+    // The next candle begins at that price, not at the old one.
+    l.market.now += 60
+    l.market.slot += 150
+    l.market.hear(l.bank.store, [deal_told(mint, who(4), true, 1_000_000_000, 15_000_000_000_000, 46_000_000_000, 700_000_000_000_000, 0, SYSTEM, (0, 0))], [2; 64])
+    let bars: view Vec<CoinBar> = l.market.coins[place].minutes
+    assert bars.len() == 2 && near(bars[1].open.to_f64(), PRICE_NOW) && bars[1].at == 1_800_003_660
+}
+
+test "a coin that nobody has traded in the meantime comes back as it was" {
+    let (l, mint, place) = an_hour_later()
+    put_curve(mut l.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, false)
+    assert l.confirm(place)
+    let row = cells(l, mint)
+    assert near(figure(row[4]), PRICE_THEN * 100.0) && row[8] == "1" && row[28] == "0"
+    assert l.market.coins[place].holes.is_empty() && l.market.coins[place].whole
+}
+
+test "the answer of the chain brings a coin back without a trade" {
+    let (l, mint, place) = an_hour_later()
+    // What the letter brings: the curve as it stands, and in the store it is already.
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    let is = standing(715_333_333_333_333, 45_000_000_000, 15_000_000_000)
+    // We know no other stand than this one, and a transaction that we could not run is waiting.
+    l.book(Missed { place, doubts: [missing_one(who(5), 9_999)], moved: [1.0e12], was: is, is })
+    assert !l.market.is_old(place) && near(l.market.coins[place].price, PRICE_NOW) && l.market.coins[place].traded == 1
+    // Two questions about it in the same block: the second one finds it back, and that is no trade either.
+    l.book(Missed { place, doubts: [missing_one(who(5), 9_999)], moved: [1.0e12], was: standing(1_038_387_096_774_193, 31_000_000_000, 1_000_000_000), is })
+    assert l.market.coins[place].traded == 1 && l.doubts.mended == 0
+}
+
+test "blocks that are missing make every account and every price an old one" {
+    let (l, mint, place) = one_coin()
+    l.market.was_slot = 1000
+    l.market.was_at = l.market.now
+    l.bank.store.put(who(50), Account { owner: SYSTEM, lamports: 1, data: [], executable: true })
+    l.bank.store.pin(who(50))
+    // Three slots later, but its parent is not the block that we had last.
+    let _ = l.take(empty_block_frame(1_003, 1_002, 1_800_000_002_000, who(9)))
+    assert !l.bank.store.sure(curve_of(mint)) && l.bank.store.sure(who(50))
+    assert !l.market.coins[place].followed && l.market.coins[place].known_at == 1_800_000_000 && l.market.coins[place].known_slot == 1000
+    assert l.market.gaps == 1 && l.market.gap_from == 1_800_000_000 && l.market.gap_to == 1_800_000_002
+    // A few seconds are no reason to take it away.
+    assert !l.market.is_old(place) && cells(l, mint)[4] != "null" && cells(l, mint)[26] == "1800000000"
+    let _ = l.take(empty_block_frame(1_004, 1_003, 1_800_000_061_000, who(10)))
+    assert l.market.is_old(place) && cells(l, mint)[4] == "null"
+    // One more gap does not make it younger.
+    let _ = l.take(empty_block_frame(1_010, 1_008, 1_800_000_070_000, who(11)))
+    assert l.market.coins[place].known_at == 1_800_000_000 && l.market.gaps == 2
+}
+
+test "a trade that ran on an old pool is not written down" {
+    let (l, mint, place) = an_hour_later()
+    let deal = deal_told(mint, who(4), true, 1_000_000_000, 33_000_000_000_000, 32_000_000_000, 1_005_937_500_000_000, 0, SYSTEM, (0, 0))
+    l.market.hear(l.bank.store, [deal.clone()], [2; 64])
+    assert l.market.coins[place].traded == 1 && l.market.trades == 1 && cells(l, mint)[4] == "null"
+    // On one that is known it is, and brings the coin back.
+    put_curve(mut l.bank.store, mint, 1_005_937_500_000_000, 32_000_000_000, false)
+    l.market.hear(l.bank.store, [deal], [2; 64])
+    assert l.market.coins[place].traded == 2 && l.market.coins[place].followed && near(l.market.coins[place].price, 32.0 / 1_005_937_500.0)
+}
+
+test "a coin that has moved to its pool while we were away waits for the pool" {
+    let (l, mint, place) = an_hour_later()
+    put_curve(mut l.bank.store, mint, 279_900_000_000_000, 115_000_000_000, true)
+    // The curve is empty, and of its pool we know nothing: that has to be read first.
+    assert !l.confirm(place) && l.market.coins[place].pool == .Some(pool_of(mint, WRAPPED)) && cells(l, mint)[4] == "null"
+    put_pool(mut l.bank.store, mint, 206_900_000_000_000, 84_990_000_000)
+    assert l.confirm(place) && near(l.market.coins[place].price, 84.99 / 206_900_000.0) && l.market.coins[place].holes.len() == 1
+}
+
+test "a transaction that nobody can run holds a price back only if the chain does not answer" {
+    let (l, mint, place) = one_coin()
+    let keys: Vec<Key> = [who(5), curve_of(mint), PUMP]
+    let raw = build_system_tx([who(5)], [curve_of(mint)], [(0, 1, sys_transfer_data(1))])
+    let .Some(t) = read_transaction(raw) else { assert false; return }
+    l.doubt(t, raw, keys, [true, true, false], [9; 64], false)
+    assert !l.bank.store.sure(curve_of(mint)) && l.market.coins[place].open_at == 1_800_000_000 && !l.market.is_old(place)
+    l.market.now += PRICE_OPEN - 1
+    assert cells(l, mint)[4] != "null"
+    l.market.now += 1
+    assert cells(l, mint)[4] == "null" && cells(l, mint)[26] == "1800000000"
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place) && near(figure(cells(l, mint)[4]), PRICE_NOW * 100.0) && l.market.coins[place].open_at == 0
+}
+
+test "no change is reckoned from a time in which nobody was looking" {
+    let (l, mint, place) = an_hour_later()
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place)
+    // Five minutes ago nobody looked. An hour ago it was followed, and a day ago it was not there yet: from then on it has risen.
+    let row = cells(l, mint)
+    assert row[21].starts_with("[null,")
+    let risen = (PRICE_NOW / PRICE_THEN - 1.0) * 100.0
+    assert near(l.market.coins[place].stats(l.market.now, 3_600).change, risen)
+    // Ten minutes later nothing has changed in the last five.
+    l.market.now += 600
+    assert l.market.coins[place].stats(l.market.now, 300).change == 0.0
+    // It rises by a tenth: that is reckoned from the price it came back with, not from the last candle before the stop.
+    l.market.hear(l.bank.store, [deal_told(mint, who(4), true, 1_000_000_000, 15_000_000_000_000, 49_500_000_000, 715_333_333_333_333, 0, SYSTEM, (0, 0))], [2; 64])
+    assert near(l.market.coins[place].stats(l.market.now, 300).change, 10.0)
+}
+
+test "a file tells when each price was last true" {
+    let (l, mint, place) = an_hour_later()
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place)
+    // Another one that nobody has told about since the stop.
+    let other = who(40)
+    l.market.births(l.bank.store, [birth(other, who(41))])
+    let second = l.market.find(other) ?? NO_PLACE
+    l.market.lose(second, 9_000, 1_800_003_000)
+    let secret = std.crypto.SipKey.from_bytes([7; 16])
+    let .Some(back) = Market.restore(l.market.snapshot(), secret) else { assert false; return }
+    let c: view Coin = back.coins[place]
+    assert !c.followed && c.known_at == l.market.now && c.known_slot == 10_000 && c.holes.len() == 1 && c.holes[0].from == 1_800_000_000 && c.holes[0].to == 1_800_003_600
+    assert near(c.holes[0].price.to_f64(), PRICE_NOW) && back.gaps == 1 && back.gap_from == 1_800_000_000 && back.gap_to == 1_800_003_600
+    assert back.coins[second].known_at == 1_800_003_000 && back.coins[second].known_slot == 9_000
+    // An older file says nothing of it: all of it is as old as the file.
+    let .Some(old) = Market.restore(snapshot_v5(l.market), secret) else { assert false; return }
+    assert old.coins[second].known_at == l.market.now && old.coins[second].known_slot == 10_000 && old.coins[place].holes.is_empty()
+}
+
+test "what a SOL cost long ago is no price" {
+    let (l, mint, _) = one_coin()
+    l.market.now += SOL_FRESH - 1
+    l.market.forget_sol()
+    assert l.market.sol == 100.0
+    l.market.now += 1
+    let _ = l.take(empty_block_frame(1_001, 1_000, l.market.now * 1000, who(9)))
+    assert l.market.sol == 0.0 && cells(l, mint)[4] == "null" && cells(l, mint)[5] != "null"
+}
+
+test "a coin that is paid with an old coin has no price in dollars" {
+    let (l, mint, place) = an_hour_later()
+    let child = who(60)
+    l.market.births(l.bank.store, [birth(child, who(61))])
+    let second = l.market.find(child) ?? NO_PLACE
+    l.market.coins[second].quote = mint
+    assert l.market.rate(mint) == 0.0 && l.market.dollars(second) == 0.0
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place) && near(l.market.rate(mint), PRICE_NOW * 100.0) && l.market.dollars(second) > 0.0
+}
+
+test "a pool of another venue is as old as its accounts" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, pool, vault, purse, trader) = (who(70), who(71), who(72), who(73), who(74))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, vault, mint, pool, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 25_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, vault, purse, 0, 0, 1_799_800_000)
+    let keys: Vec<Key> = [trader, RAYDIUM_V4, pool, vault, purse]
+    let swap: Vec<Holding> = [
+        Holding { account: vault, mint, owner: pool, before: 110_000_000_000, after: 100_000_000_000 },
+        Holding { account: purse, mint: WRAPPED, owner: pool, before: 22_000_000_000, after: 25_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, keys, swap, [31; 64])
+    let place = l.market.venues.find_pool(pool) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.venues.pools[place].followed && near(l.market.venue_liq_usd(l.market.venues.pools[place]), 5_000.0)
+    let trades = l.market.trades
+
+    let _ = l.take(empty_block_frame(9_000, 8_999, 1_800_003_600_000, who(9)))
+    l.market.sol = 100.0
+    assert l.market.is_old_venue(l.market.venues.pools[place]) && l.market.venue_liq_usd(l.market.venues.pools[place]) == 0.0
+    // A swap that ran on what we remember of it is not written down, and its accounts are asked for.
+    l.market.hear_venues(l.bank.store, keys, swap, [32; 64])
+    assert l.market.trades == trades && holds(l.market.unread, pool) && holds(l.market.unread, vault) && holds(l.market.unread, purse)
+    let _ = l.take(empty_block_frame(9_001, 9_000, 1_800_003_600_400, who(10)))
+    assert l.market.unread.is_empty() && l.doubts.known.contains(vault)
+    // Read again, it is one of now.
+    put_spl_vault(mut l.bank.store, vault, mint, pool, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 50_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, vault, purse, 0, 0, 1_799_800_000)
+    l.market.sync_venue_pool(l.bank.store, pool)
+    assert l.market.venues.pools[place].followed && l.market.venue_liq_usd(l.market.venues.pools[place]) > 0.0
+}

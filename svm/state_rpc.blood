@@ -473,6 +473,9 @@ pub fn Live.try_apply_sol_transfer(mut l: Live, t: Transaction, raw: [u8], keys:
     try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot)
 }
 
+/// A price, or what is reckoned from one: null if nobody knows it now.
+priv fn rpc_push_dollars(mut out: std.bytes.Bytes, x: f64) { if x > 0.0 { rpc_push_num(mut out, x) } else { out.push_str("null") } }
+
 /// Emits a finite JSON number (clamping non-finite values to `0` so output is always valid JSON).
 priv fn rpc_push_num(mut out: std.bytes.Bytes, x: f64) {
     let short = x.to_f32()
@@ -973,8 +976,7 @@ priv fn Market.page_rpc_tokens(m: Market, store: Store, owner: Key) -> Vec<u8> {
             }
         }
         let ui_amount = amount_raw.to_f64() / rpc_pow10(decimals)
-        let rate = m.rate(c.quote)
-        let price_usd = if rate > 0.0 && c.price > 0.0 { c.price * rate } else { 0.0 }
+        let price_usd = m.dollars(ci)
         let value_usd = ui_amount * price_usd
         let row = RpcTokenRow {
             coin_idx: ci,
@@ -1031,9 +1033,9 @@ priv fn Market.page_rpc_tokens(m: Market, store: Store, owner: Key) -> Vec<u8> {
         out.push_str(",\"uiAmount\":")
         rpc_push_num(mut out, r.ui_amount)
         out.push_str(",\"priceUsd\":")
-        rpc_push_num(mut out, r.price_usd)
+        rpc_push_dollars(mut out, r.price_usd)
         out.push_str(",\"valueUsd\":")
-        rpc_push_num(mut out, r.value_usd)
+        rpc_push_dollars(mut out, r.value_usd)
         out.push_str(",\"tokenProgram\":")
         page_quoted(mut out, r.program.text())
         out.push_byte('}')
@@ -1077,8 +1079,7 @@ priv fn Market.page_rpc_asset(m: Market, store: Store, mint: Key) -> Vec<u8> {
         uri = c.uri.clone()
         decimals = rpc_small_to_decimals(c.small)
         supply = c.supply
-        let rate = m.rate(c.quote)
-        if rate > 0.0 && c.price > 0.0 { price_usd = c.price * rate }
+        price_usd = m.dollars(place)
         holders = c.holders
         if c.maker != SYSTEM { creator = .Some(c.maker) }
         if c.curve != SYSTEM { curve = .Some(c.curve) }
@@ -1141,9 +1142,9 @@ priv fn Market.page_rpc_asset(m: Market, store: Store, mint: Key) -> Vec<u8> {
     out.push_str(",\"supply\":\"")
     out.push_u64(supply)
     out.push_str("\",\"priceUsd\":")
-    rpc_push_num(mut out, price_usd)
+    rpc_push_dollars(mut out, price_usd)
     out.push_str(",\"marketCapUsd\":")
-    rpc_push_num(mut out, market_cap_usd)
+    rpc_push_dollars(mut out, market_cap_usd)
     out.push_str(",\"holders\":")
     out.push_u64(holders)
     out.push_str(",\"creator\":")

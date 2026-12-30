@@ -395,7 +395,7 @@ test "explorer address page serves 3-hop fundingChain, fundedChildren, mintInfo+
     assert cyc_json.contains("\"fundingChain\":[[\"${cyc_a.text()}\",\"${cyc_b.text()}\",1.0,1800695000,521995000],[\"${cyc_b.text()}\",\"${cyc_a.text()}\",1.0,1800696000,521996000]]")
 }
 
-test "explorer rings wrap and evict cleanly at EXP_BLOCKS_FULL and EXP_TXS_FULL, and snapshot v5 stays untouched" {
+test "explorer rings wrap and evict cleanly at EXP_BLOCKS_FULL and EXP_TXS_FULL, and the snapshot stays untouched" {
     let l = calm_live()
     l.market.sol = 120.0
     let signer = synth_key(1, 0xe4)
@@ -462,9 +462,9 @@ test "explorer rings wrap and evict cleanly at EXP_BLOCKS_FULL and EXP_TXS_FULL,
     assert ov.contains("\"blocks\":[[${newest_slot},${second_slot},")
     assert ov.contains("\"txs\":[[\"${page_seal(real_latest)}\",")
 
-    // Verify BLOODMK1 v5 binary snapshot format is completely unchanged and restores with a fresh Explorer.
+    // Verify the BLOODMK1 binary snapshot has nothing of it and restores with a fresh Explorer.
     let snap = l.market.snapshot()
-    assert std.bytes.load_u32_le(snap, 8) == 5
+    assert std.bytes.load_u32_le(snap, 8) == SAVE_VERSION
     let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([55; 16])) else { assert false; return }
     assert restored.explorer.blocks.len() == 0 && restored.explorer.txs.len() == 0
 }

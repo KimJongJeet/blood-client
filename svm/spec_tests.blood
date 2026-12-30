@@ -374,6 +374,7 @@ test "Live SpecSlot emits non-zero SpecDelta on mainnet SIMD-0385 from_set=1, ha
         l.bank.store.put(who(2), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
         l.bank.store.read_sysvars()
         l.bank.enter(2000, 1_800_000_000, who(200))
+        l.market.slot = 2000
 
         // Mainnet SIMD-0385 slot 2001 (parent 2000): FEC set 0 is BlockHeader (no EARLY_ENTRIES for set 0).
         // First EARLY_ENTRIES starts at from_set=1, then set 3 arrives out-of-order before set 2.
