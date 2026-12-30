@@ -27,8 +27,11 @@ A test in the same folder. Tests of the node stand beside the code in `*_tests.b
 | You changed | Run |
 |---|---|
 | `node/` | `npm test`, `npm run check`, `npm run lint` |
+| `svm/` | `bash svm/blood.sh test`, `node svm/conformance/official.mjs`, `bash svm/sbpf-suite/run.sh` |
 | `amm/` | `npm run amm test`, `npm run amm check`, `npm run amm lint` |
 | `web/` | `npm --prefix web test`, `npm --prefix web run build` |
+
+The [README](README.md#tests) has the tests of the other folders. Of Firedancer's vectors for the loader 186 do not agree yet, so `official.mjs` still ends with an error. With your change there should be no more of them.
 
 The formulas of the AMM exist twice, in `amm/curve.blood` and in `web/src/lib/curve.ts`. Change both. If you touch something that the docs on the site quote, `node web/src/lib/docs/check.mjs` tells you.
 
