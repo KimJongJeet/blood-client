@@ -348,6 +348,33 @@ async function resolveEffectivePriorityFee(explicit?: number): Promise<number> {
   return resolveLivePriorityFeeMicroLamports();
 }
 
+/** What a wallet said that did not sign, as a sentence. */
+export function unsigned(error: unknown): Said {
+  const text = error instanceof Error ? error.message : "";
+  if (text === "Connect an external wallet like Phantom first." || text === "Create or import an Instant Trade Wallet first.") return new Said(text);
+  return new Said(/reject|cancel|denied|declin|refus/i.test(text) || !text ? "You said no in your wallet." : `Your wallet said: ${text.slice(0, 140)}`);
+}
+
+/** Hands a signed transaction in and follows it until it is done. Returns how it got there. */
+export function deliver(bytes: Uint8Array, signature: string, tell: (journey: Journey) => void, { mevShield = false, dryRun = false }: SwapOptions = {}): Promise<Journey> {
+  const transaction = Buffer.from(bytes).toString("base64");
+  return follow({
+    give: (again) =>
+      ask<Given>("/api/send", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ transaction, again, ...(mevShield ? { jito: true } : {}), ...(dryRun ? { dryRun: true } : {}) }),
+      }).catch((error: unknown) => {
+        // Without an answer, somebody may have it all the same. So it is looked for like one that was taken.
+        if (again || !(error instanceof Unsaid) || error.turnedAway) throw error;
+        return { signature, by: mevShield ? "jito" : "node", doubt: error.message };
+      }),
+    look: lookAt,
+    tell,
+    watch: watchSignatureViaWs,
+  });
+}
+
 /** Has the selected wallet sign one transaction, sends it and waits until it is done. Returns how it got there. */
 async function through(
   order: Order,
@@ -358,8 +385,6 @@ async function through(
   signer: Signer = "active",
   options?: SwapOptions,
 ): Promise<Journey> {
-  const mevShield = options?.mevShield === true;
-  const dryRun = options?.dryRun === true;
   const tipLamports = resolveJitoTipLamports(options);
   const [web3, walletMod, microLamports] = await Promise.all([
     import("@solana/web3.js"),
@@ -386,36 +411,11 @@ async function through(
   );
   tell({ at: "signing", step, steps });
   const signed = await sign(made).catch((error: unknown) => {
-    const text = error instanceof Error ? error.message : "";
-    if (text === "Connect an external wallet like Phantom first." || text === "Create or import an Instant Trade Wallet first.") {
-      throw new Said(text);
-    }
-    throw new Said(/reject|cancel|denied|declin|refus/i.test(text) || !text ? "You said no in your wallet." : `Your wallet said: ${text.slice(0, 140)}`);
+    throw unsigned(error);
   });
   // The wallet signs first, because it may add checks of its own; the fresh keys sign what it hands back.
   if (finalOrder.keys?.length) signed.partialSign(...finalOrder.keys);
-  const transaction = Buffer.from(signed.serialize()).toString("base64");
-  const signature = base58(signed.signatures[0].signature!);
-  return follow({
-    give: (again) =>
-      ask<Given>("/api/send", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          transaction,
-          again,
-          ...(mevShield ? { jito: true } : {}),
-          ...(dryRun ? { dryRun: true } : {}),
-        }),
-      }).catch((error: unknown) => {
-        // Without an answer, somebody may have it all the same. So it is looked for like one that was taken.
-        if (again || !(error instanceof Unsaid) || error.turnedAway) throw error;
-        return { signature, by: mevShield ? "jito" : "node", doubt: error.message };
-      }),
-    look: lookAt,
-    tell: (journey) => tell({ at: "sending", step, steps, journey }),
-    watch: watchSignatureViaWs,
-  });
+  return deliver(signed.serialize(), base58(signed.signatures[0].signature!), (journey) => tell({ at: "sending", step, steps, journey }), options);
 }
 
 /**

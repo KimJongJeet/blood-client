@@ -5,8 +5,8 @@ import { at, CURVE_EVENTS, curveOf, FEES, type Hop, pay, POOL_EVENTS, poolOf, PU
 // What pump.fun is asked for when a coin is made: the coin itself, paired with SOL or another token, and the account that
 // splits its creator fee. Written by hand like the trades, and held against pump.fun's own library in the tests.
 
-const MAYHEM = new PublicKey("MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e");
-const FEE_EVENTS = at(FEES, "__event_authority");
+export const MAYHEM = new PublicKey("MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e");
+export const FEE_EVENTS = at(FEES, "__event_authority");
 /** Pump.fun's list of tokens that a coin can be paired with, besides SOL, USDC and its own coins. */
 export const QUOTES = at(PUMP, "quote-control");
 

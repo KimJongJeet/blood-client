@@ -12,6 +12,7 @@ import { giveToNode } from "@/lib/courier";
 import { JITO_ERR_INVALID_PARAMS, jitoSendTransaction } from "@/lib/jito";
 import type { Given } from "@/lib/journey";
 import { postMarket, postState, readNode } from "@/lib/node";
+import { isLarge, V0_BYTES, V1_BYTES } from "@/lib/pad/message";
 import { isTooMuch } from "@/lib/pace";
 import { refuse, rpc, RpcError } from "@/lib/rpc";
 import { isAllowedSendPrograms } from "@/lib/send-policy";
@@ -19,8 +20,6 @@ import { why } from "@/lib/why";
 
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
-/** The most bytes a transaction may have. */
-const MOST = 1_232;
 /** What one visitor may send in a minute through our node, and in all. Our node tries nothing out, so junk would take places. */
 const NODE_MOST = 10;
 const ALL_MOST = 60;
@@ -220,12 +219,12 @@ export async function POST(request: Request) {
     jito?: unknown;
     dryRun?: unknown;
   } | null;
-  const text = typeof body?.transaction === "string" && body.transaction.length <= MOST * 1.4 ? body.transaction : "";
+  const text = typeof body?.transaction === "string" && body.transaction.length <= V1_BYTES * 1.4 ? body.transaction : "";
   const again = body?.again === true;
   const useJito = body?.jito === true;
   const useDryRun = body?.dryRun === true;
   const bytes = Buffer.from(text, "base64");
-  if (!bytes.length || bytes.length > MOST) return refuse("This transaction is too large.", 400);
+  if (!bytes.length || bytes.length > (isLarge(bytes) ? V1_BYTES : V0_BYTES)) return refuse("This transaction is too large.", 400);
   let programs: string[];
   let signature: string;
   try {

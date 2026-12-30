@@ -1,4 +1,4 @@
-import { type AddressLookupTableAccount, PublicKey, type TransactionInstruction, TransactionMessage } from "@solana/web3.js";
+import { type AddressLookupTableAccount, PublicKey, type TransactionInstruction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 
 // Two ways to write a transaction down. The newest, version 1, takes 4,096 bytes and names every account in full; the
 // library can only read it. Version 0 takes 1,232 bytes and points at a table of addresses on the chain.
@@ -15,6 +15,8 @@ export const V1_BYTES = 4096;
 export const V0_BYTES = 1232;
 /** A version 1 transaction names no more accounts and holds no more steps than this. */
 const V1_MOST = 64;
+/** The first byte of one. */
+const V1 = 0x81;
 
 const TIP = 0b11;
 const UNITS = 0b100;
@@ -43,13 +45,13 @@ function order(payer: PublicKey, instructions: readonly TransactionInstruction[]
 /** A version 1 message: what everybody signs. The signatures go behind it, 64 bytes each, in the order of its first accounts. */
 export function messageV1(payer: PublicKey, blockhash: string, instructions: readonly TransactionInstruction[], { units, tip }: Budget): Uint8Array {
   const accounts = order(payer, instructions);
-  if (accounts.length > V1_MOST || instructions.length > V1_MOST) throw new Error("Too many accounts");
+  if (accounts.length > V1_MOST || instructions.length > V1_MOST) throw new RangeError("Too many accounts");
   const index = new Map(accounts.map(({ key }, i) => [key.toBase58(), i]));
   const signers = accounts.filter(({ signs }) => signs);
   const place = (key: PublicKey) => index.get(key.toBase58())!;
 
   const parts: (Uint8Array | number[])[] = [
-    [0x81, signers.length, signers.filter(({ writes }) => !writes).length, accounts.filter(({ signs, writes }) => !signs && !writes).length],
+    [V1, signers.length, signers.filter(({ writes }) => !writes).length, accounts.filter(({ signs, writes }) => !signs && !writes).length],
     [TIP | UNITS | LOADS, 0, 0, 0],
     new PublicKey(blockhash).toBytes(),
     [instructions.length, accounts.length],
@@ -69,6 +71,22 @@ export function messageV1(payer: PublicKey, blockhash: string, instructions: rea
 export function transactionV1(message: Uint8Array, signatures: readonly (Uint8Array | null)[] = []): Uint8Array {
   return join([message, ...Array.from({ length: message[1] }, (_, i) => signatures[i] ?? new Uint8Array(64))]);
 }
+
+/** Whether these are the bytes of a transaction of version 1. */
+export const isLarge = (bytes: Uint8Array): boolean => bytes[0] === V1;
+
+/** A transaction out of its bytes, of either version, so that it can be signed like any other. */
+export function open(bytes: Uint8Array): VersionedTransaction {
+  const made = VersionedTransaction.deserialize(bytes);
+  if (!isLarge(bytes)) return made;
+  // What everybody signs stands in front of the signatures.
+  const message = bytes.slice(0, bytes.length - 64 * made.signatures.length);
+  made.message.serialize = () => message;
+  return made;
+}
+
+/** And back into its bytes. */
+export const close = (made: VersionedTransaction): Uint8Array => ((made.version as number | "legacy") === 1 ? transactionV1(made.message.serialize(), made.signatures) : made.serialize());
 
 function join(parts: readonly (Uint8Array | readonly number[])[]): Uint8Array {
   const all = new Uint8Array(parts.reduce((sum, { length }) => sum + length, 0));

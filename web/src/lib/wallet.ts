@@ -49,6 +49,7 @@ type StandardWallet = {
       on(event: "change", listener: (changed: { accounts?: readonly StandardAccount[] }) => void): () => void;
     };
     "solana:signTransaction"?: {
+      supportedTransactionVersions?: readonly (number | "legacy")[];
       signTransaction(
         ...inputs: { account: StandardAccount; transaction: Uint8Array; chain: string }[]
       ): Promise<{ signedTransaction: Uint8Array }[]>;
@@ -59,6 +60,7 @@ type StandardWallet = {
 const onSolana = (chain: string) => chain.startsWith("solana:");
 /** The name the Wallet Standard gives Solana's main network. */
 const MAINNET = "solana:mainnet";
+const chainOf = ({ chains }: StandardAccount) => (chains.includes(MAINNET) ? MAINNET : (chains.find(onSolana) ?? MAINNET));
 /** How long a wallet is given to bring back the session of an earlier visit. */
 const SESSION_MS = 2_500;
 
@@ -125,21 +127,28 @@ function adapt(standard: StandardWallet): InjectedWallet {
       await standard.features["standard:disconnect"]?.disconnect();
     },
     async signTransaction<T>(transaction: T): Promise<T> {
+      return (await shaped.signAllTransactions!([transaction]))[0];
+    },
+    async signAllTransactions<T>(transactions: T[]): Promise<T[]> {
       const signing = standard.features["solana:signTransaction"];
       const signer = account;
       if (!signing || !signer) throw new Error("The wallet cannot sign transactions");
       const web3 = await import("@solana/web3.js");
-      // Such a wallet takes a transaction as bytes and hands bytes back.
-      const versioned = transaction instanceof web3.VersionedTransaction;
-      if (!versioned && !(transaction instanceof web3.Transaction)) throw new Error("Not a transaction");
-      const bytes = versioned
-        ? (transaction as VersionedTransaction).serialize()
-        : (transaction as Transaction).serialize({ requireAllSignatures: false, verifySignatures: false });
-      const chain = signer.chains.includes(MAINNET) ? MAINNET : (signer.chains.find(onSolana) ?? MAINNET);
-      const [signed] = await signing.signTransaction({ account: signer, transaction: bytes, chain });
-      if (!signed) throw new Error("The wallet signed nothing");
-      const answer = new Uint8Array(signed.signedTransaction);
-      return (versioned ? web3.VersionedTransaction.deserialize(answer) : web3.Transaction.from(answer)) as T;
+      // Such a wallet takes transactions as bytes and hands bytes back.
+      const versioned = (transaction: T) => transaction instanceof web3.VersionedTransaction;
+      const inputs = transactions.map((transaction) => {
+        if (!versioned(transaction) && !(transaction instanceof web3.Transaction)) throw new Error("Not a transaction");
+        const bytes = versioned(transaction)
+          ? (transaction as VersionedTransaction).serialize()
+          : (transaction as Transaction).serialize({ requireAllSignatures: false, verifySignatures: false });
+        return { account: signer, transaction: bytes, chain: chainOf(signer) };
+      });
+      const signed = await signing.signTransaction(...inputs);
+      if (signed.length < transactions.length) throw new Error("The wallet signed nothing");
+      return transactions.map((transaction, i) => {
+        const answer = new Uint8Array(signed[i].signedTransaction);
+        return (versioned(transaction) ? web3.VersionedTransaction.deserialize(answer) : web3.Transaction.from(answer)) as T;
+      });
     },
     on(event, handler) {
       if (event === "accountChanged") handlers.push(handler);
@@ -819,3 +828,28 @@ export async function signTransactions<T>(transactions: T[]): Promise<T[]> {
   return signed;
 }
 
+
+/** The announced wallet with the connected account in it, if it signs transactions of version 1. The older way into a wallet
+ *  has no word for whether it does. */
+function largeSigner() {
+  const { instant, address } = wallet.get();
+  if (instant || !address) return null;
+  for (const { accounts, features } of announced) {
+    const signing = features["solana:signTransaction"];
+    const account = accounts.find((one) => one.address === address);
+    if (account && signing?.supportedTransactionVersions?.includes(1)) return { signing, account };
+  }
+  return null;
+}
+
+/** Whether the active wallet signs transactions of version 1, which may be three times as long. Our own always does. */
+export const signsLarge = (): boolean => wallet.get().instant || largeSigner() !== null;
+
+/** Has the active wallet sign transactions that are written down already, all with one question. */
+export async function signWritten(transactions: Uint8Array[]): Promise<Uint8Array[]> {
+  const { close, isLarge, open } = await import("./pad/message.ts");
+  const large = transactions.some(isLarge) ? largeSigner() : null;
+  if (!large) return (await signTransactions(transactions.map(open))).map(close);
+  const signed = await large.signing.signTransaction(...transactions.map((transaction) => ({ account: large.account, transaction, chain: chainOf(large.account) })));
+  return signed.map(({ signedTransaction }) => new Uint8Array(signedTransaction));
+}
