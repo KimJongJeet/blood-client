@@ -4,7 +4,7 @@
 //! (`CF_EPOCH_STAKES` mirror of Stake, Vote, and Sysvar accounts) using exact Agave
 //! `ChaChaRng` + `WeightedIndex<u64>` determinism, self-audits predictions against
 //! cryptographically verified blocks observed on local Blood Node `/live`, and pushes
-//! rolling 128-turn `BSCH` v1 binary schedule frames to `POST {node_url}/internal/schedule`.
+//! rolling 256-turn `BSCH` v1 binary schedule frames to `POST {node_url}/internal/schedule`.
 
 use crate::db::{
     StateDb, STAKE_PROGRAM_ID, SYSVAR_EPOCH_SCHEDULE_ID, SYSVAR_STAKE_HISTORY_ID, VOTE_PROGRAM_ID,
@@ -64,8 +64,17 @@ pub const BSCH_RECORD_LEN: usize = 48;
 /// Maximum leader turns permitted in one `BSCH` v1 binary frame (matching `node/schedule.blood`).
 pub const BSCH_MAX_RECORDS: usize = 256;
 
-/// Rolling lookahead window pushed to Blood Node (`cur_turn .. cur_turn + 128`).
-pub const BSCH_PUSH_LOOKAHEAD_TURNS: usize = 128;
+/// Turns in one push to Blood Node: as many as a frame holds, so that the node does without us for more than three minutes.
+pub const BSCH_PUSH_LOOKAHEAD_TURNS: usize = BSCH_MAX_RECORDS;
+
+/// So many of them lie behind the newest block. A node that starts looks at an older one first.
+const PUSH_LOOKBACK_TURNS: u64 = 32;
+
+/// A push that is due every 12 seconds comes at once if the network is this many turns away from the last one.
+const PUSH_JUMP_TURNS: u64 = 64;
+
+/// How far the network goes while the node sees no blocks, a little slower than it does.
+const SLOT_MS: u64 = 230;
 
 const MINIMUM_SLOTS_PER_EPOCH: u64 = 32;
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -73,7 +82,7 @@ const PUSH_INTERVAL: Duration = Duration::from_secs(12);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const MANIFEST_RETRY_COOLDOWN: Duration = Duration::from_secs(180);
 const SOURCE_MANIFEST: &str = "chacha20-manifest";
-const FRESH_EPOCH_BOUNDARY_SLOTS: u64 = 200;
+const SOURCE_ESTIMATE: &str = "chacha20-nvme";
 const NEXT_EPOCH_PRELOAD_WINDOW_SLOTS: u64 = 10_000;
 const STRICT_MIN_MATCHED_TURNS: u64 = 4;
 const MIN_PUSH_ACCURACY_BPS: u64 = 9_000;
@@ -904,11 +913,13 @@ pub fn encode_bsch_frame(
 // Local Blood Node `/live` Parser (Zero External RPC)
 // ---------------------------------------------------------------------------
 
-/// Verified block observations parsed from local Blood Node `GET /live`.
+/// Verified block observations parsed from local Blood Node `GET /live`. `lacks_schedule` says that the node has started and
+/// nobody has told it yet who leads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveObservation {
     pub slot: u64,
     pub blocks: Vec<(u64, [u8; 32])>,
+    pub lacks_schedule: bool,
 }
 
 fn extract_leader_pubkey_from_badge(val: &Value) -> Option<[u8; 32]> {
@@ -1015,12 +1026,20 @@ pub fn parse_live_observation(body: &[u8]) -> Result<LiveObservation> {
         }
     }
 
-    Ok(LiveObservation { slot, blocks })
+    let lacks_schedule = root.pointer("/prophet/turns").and_then(Value::as_u64) == Some(0);
+    Ok(LiveObservation { slot, blocks, lacks_schedule })
 }
 
 // ---------------------------------------------------------------------------
 // ScheduleManager & HTTP Status DTOs (`GET /state/schedule`)
 // ---------------------------------------------------------------------------
+
+/// Whether a schedule follows from the stakes that the network froze for its epoch. Then it is the network's own one, strict from
+/// its first turn on, and a block that somebody else signed is no reason to doubt it. All others are estimates, and have
+/// to prove themselves on live blocks first.
+fn is_frozen(source: &str) -> bool {
+    source == SOURCE_MANIFEST
+}
 
 /// One upcoming 4-slot leader turn exposed via `GET /state/schedule`.
 #[derive(Debug, Clone, Serialize)]
@@ -1104,7 +1123,6 @@ struct ScheduleRuntime {
     observed_samples: Vec<(u64, [u8; 32])>,
     fallback_probed_for_epoch: bool,
     persisted_active_epoch: Option<u64>,
-    frozen_next_epoch: Option<u64>,
     pending_push: bool,
     last_push_ms: u64,
     push_ok_count: u64,
@@ -1140,7 +1158,6 @@ impl Default for ScheduleRuntime {
             observed_samples: Vec::new(),
             fallback_probed_for_epoch: false,
             persisted_active_epoch: None,
-            frozen_next_epoch: None,
             pending_push: false,
             last_push_ms: 0,
             push_ok_count: 0,
@@ -1222,8 +1239,8 @@ impl ScheduleManager {
         }
     }
 
-    /// Installs a new active epoch schedule and resets live self-audit counters so strict mode
-    /// always re-proves itself against live blocks (`matched_turns >= 4 && mismatched_turns == 0`).
+    /// Installs a new active epoch schedule and resets the live self-audit counters. It is strict at once if it `is_frozen`,
+    /// and otherwise after it has proved itself against live blocks (`matched_turns >= 4 && mismatched_turns == 0`).
     pub fn set_active_schedule(
         &self,
         schedule: EpochSchedule,
@@ -1234,7 +1251,7 @@ impl ScheduleManager {
         let epoch = schedule.epoch;
         rt.active_schedule = Some(schedule);
         rt.source = source.into();
-        rt.strict = false;
+        rt.strict = is_frozen(&rt.source);
         rt.verified_turns = 0;
         rt.matched_turns = 0;
         rt.mismatched_turns = 0;
@@ -1251,38 +1268,43 @@ impl ScheduleManager {
         self.set_next_schedule_with_source(schedule, "chacha20-nvme");
     }
 
-    /// Installs a pre-computed next-epoch schedule (`epoch + 1`) with an explicit source tag.
+    /// Installs a pre-computed next-epoch schedule (`epoch + 1`) with an explicit source tag. Frozen stakes never change: if they
+    /// do, somebody gave us wrong ones, and what comes of them counts as an estimate.
     pub fn set_next_schedule_with_source(
         &self,
         schedule: EpochSchedule,
         source: impl Into<String>,
     ) {
         let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        let disputed = is_frozen(&rt.next_source)
+            && rt
+                .next_schedule
+                .as_ref()
+                .is_some_and(|known| known.epoch == schedule.epoch && known.turns != schedule.turns);
+        if disputed {
+            warn!(epoch = schedule.epoch, "the stakes of the next epoch are not the ones that we had before");
+        }
         rt.next_schedule = Some(schedule);
-        rt.next_source = source.into();
+        rt.next_source = if disputed { SOURCE_ESTIMATE.to_string() } else { source.into() };
     }
 
-    /// Installs a manifest-sourced active schedule, preserving an already-strict identical
-    /// `"chacha20-manifest"` schedule (e.g. during late-epoch `epoch + 1` preload) so strict mode
-    /// does not drop unnecessarily.
+    /// Installs a manifest-sourced active schedule. The one that came from a manifest before stays if both say the same, or if live
+    /// blocks have proved it: another manifest does not outweigh them.
     fn install_manifest_active_schedule(&self, schedule: EpochSchedule) {
         let mut rt = self.inner.write().expect("schedule rwlock poisoned");
-        let unchanged_strict_manifest = rt.strict
-            && rt.mismatched_turns == 0
-            && rt.source == SOURCE_MANIFEST
-            && rt
-                .active_schedule
-                .as_ref()
-                .map(|cur| cur.epoch == schedule.epoch && cur.turns == schedule.turns)
-                .unwrap_or(false);
-        if unchanged_strict_manifest {
+        let proved = rt.matched_turns >= STRICT_MIN_MATCHED_TURNS && rt.mismatched_turns == 0;
+        let stays = is_frozen(&rt.source)
+            && rt.active_schedule.as_ref().is_some_and(|cur| {
+                cur.epoch == schedule.epoch && (proved || cur.turns == schedule.turns)
+            });
+        if stays {
             rt.last_error = None;
             return;
         }
         let epoch = schedule.epoch;
         rt.active_schedule = Some(schedule);
         rt.source = SOURCE_MANIFEST.to_string();
-        rt.strict = false;
+        rt.strict = true;
         rt.verified_turns = 0;
         rt.matched_turns = 0;
         rt.mismatched_turns = 0;
@@ -1386,7 +1408,7 @@ impl ScheduleManager {
         };
         rt.active_schedule = Some(next);
         rt.source = promoted_source;
-        rt.strict = false;
+        rt.strict = is_frozen(&rt.source);
         rt.verified_turns = 0;
         rt.matched_turns = 0;
         rt.mismatched_turns = 0;
@@ -1399,7 +1421,8 @@ impl ScheduleManager {
     }
 
     /// Audits newly observed `(slot, leader_pubkey)` blocks from local Blood Node `/live` against
-    /// the active schedule, enforcing the safety invariant `strict = matched >= 4 && mismatched == 0`.
+    /// the active schedule. An estimate is strict while `matched >= 4 && mismatched == 0`. A frozen one stays strict, and what does
+    /// not fit is only counted.
     pub fn audit_observed_blocks(&self, blocks: &[(u64, [u8; 32])]) -> AuditDelta {
         let mut rt = self.inner.write().expect("schedule rwlock poisoned");
         if rt.active_schedule.is_none() {
@@ -1453,7 +1476,8 @@ impl ScheduleManager {
             }
         }
 
-        let new_strict = rt.matched_turns >= STRICT_MIN_MATCHED_TURNS && rt.mismatched_turns == 0;
+        let new_strict = is_frozen(&rt.source)
+            || (rt.matched_turns >= STRICT_MIN_MATCHED_TURNS && rt.mismatched_turns == 0);
         rt.strict = new_strict;
 
         AuditDelta {
@@ -1477,20 +1501,26 @@ impl ScheduleManager {
             10_000
         };
         let allowed = force_downgrade
+            || is_frozen(&rt.source)
             || accuracy_bps >= MIN_PUSH_ACCURACY_BPS
             || rt.verified_turns < STRICT_MIN_MATCHED_TURNS;
         if !allowed {
             return None;
         }
 
-        let start_turn = cur_turn.max(1);
+        let start_turn = cur_turn.saturating_sub(PUSH_LOOKBACK_TURNS).max(1);
+        let mut strict = rt.strict;
         let mut records = Vec::with_capacity(BSCH_PUSH_LOOKAHEAD_TURNS);
         for offset in 0..BSCH_PUSH_LOOKAHEAD_TURNS as u64 {
             let turn = start_turn.saturating_add(offset);
             let found = active.leader_for_turn(turn).or_else(|| {
-                rt.next_schedule
+                let found = rt
+                    .next_schedule
                     .as_ref()
-                    .and_then(|next| next.leader_for_turn(turn))
+                    .and_then(|next| next.leader_for_turn(turn));
+                // A frame is strict as a whole.
+                strict &= found.is_none() || is_frozen(&rt.next_source);
+                found
             });
             if let Some((leader_key, stake)) = found {
                 if leader_key != [0u8; 32] {
@@ -1501,7 +1531,7 @@ impl ScheduleManager {
         if records.is_empty() {
             return None;
         }
-        Some((active.epoch, rt.strict, records))
+        Some((active.epoch, strict, records))
     }
 
     fn set_current_slot(&self, slot: u64) {
@@ -1524,12 +1554,13 @@ impl ScheduleManager {
             .epoch_schedule
     }
 
-    fn manifest_trigger_snapshot(&self) -> (Option<u64>, Option<u64>, String, u64) {
+    fn manifest_trigger_snapshot(&self) -> (Option<u64>, Option<u64>, String, u64, u64) {
         let rt = self.inner.read().expect("schedule rwlock poisoned");
         (
             rt.active_schedule.as_ref().map(|s| s.epoch),
             rt.next_schedule.as_ref().map(|s| s.epoch),
             rt.source.clone(),
+            rt.verified_turns,
             rt.mismatched_turns,
         )
     }
@@ -1659,19 +1690,6 @@ impl ScheduleManager {
         rt.persisted_active_epoch = None;
         true
     }
-
-    fn has_frozen_next_epoch(&self, next_epoch: u64) -> bool {
-        self.inner
-            .read()
-            .expect("schedule rwlock poisoned")
-            .frozen_next_epoch
-            == Some(next_epoch)
-    }
-
-    fn mark_frozen_next_epoch(&self, next_epoch: u64) {
-        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
-        rt.frozen_next_epoch = Some(next_epoch);
-    }
 }
 
 fn collect_upcoming_views(
@@ -1733,6 +1751,24 @@ fn load_epoch_schedule_sysvar_from_db(db: &StateDb) -> Option<SolanaEpochSchedul
         .and_then(|acct| parse_epoch_schedule_sysvar(&acct.data))
 }
 
+/// Computes the schedule of `epoch` from the stakes that a snapshot manifest gave us for it, if there are any.
+fn compute_from_frozen_stakes(
+    db: &StateDb,
+    epoch: u64,
+    slots_in_epoch: u64,
+    first_slot: u64,
+) -> Result<Option<EpochSchedule>> {
+    if epoch >= SIMD_0180_ACTIVATION_EPOCH {
+        if let Some(stakes) = db.get_epoch_vote_stakes(epoch)?.filter(|s| !s.is_empty()) {
+            return compute_vote_keyed_leader_schedule(epoch, stakes, slots_in_epoch, first_slot).map(Some);
+        }
+    }
+    let Some(stakes) = db.get_epoch_stakes(epoch)?.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    compute_epoch_leader_schedule_with_first_slot(epoch, stakes, slots_in_epoch, first_slot).map(Some)
+}
+
 fn load_or_compute_epoch_schedule(
     db: &StateDb,
     epoch: u64,
@@ -1744,21 +1780,25 @@ fn load_or_compute_epoch_schedule(
     let first_slot = es.get_first_slot_in_epoch(epoch);
     let slots_in_epoch = es.get_slots_in_epoch(epoch);
 
-    // 1. Instant hit: previously verified/frozen schedule cached in `CF_EPOCH_STAKES`.
+    // 1. The stakes that the network froze for this epoch (< 40 ms). Only snapshot manifests write them to `CF_EPOCH_STAKES`, so
+    // they count more than any schedule that we kept.
+    if let Some(sched) = compute_from_frozen_stakes(db, epoch, slots_in_epoch, first_slot)? {
+        if db.get_epoch_schedule(epoch)?.is_none_or(|(_, turns)| turns != sched.turns) {
+            let _ = db.put_epoch_schedule(epoch, SOURCE_MANIFEST, &sched.turns);
+        }
+        return Ok(Some(LoadedEpochSchedule {
+            schedule: sched,
+            source: SOURCE_MANIFEST.to_string(),
+            already_persisted: true,
+            epoch_schedule_sysvar: sysvar_sched,
+            bls_set: db.get_epoch_bls_validators(epoch).ok().flatten(),
+        }));
+    }
+
+    // 2. A schedule that was kept after live blocks had proved it.
     if let Some((cached_source, turns)) = db.get_epoch_schedule(epoch)? {
         if !turns.is_empty() {
-            let mut sched =
-                EpochSchedule::from_cached_turns(epoch, first_slot, slots_in_epoch, turns);
-            // Hydrate exact validator count & total stake when frozen stakes are also cached.
-            if let Ok(Some(stakes)) = db.get_epoch_stakes(epoch) {
-                if !stakes.is_empty() {
-                    sched.active_validators = stakes.len();
-                    sched.total_stake = stakes
-                        .iter()
-                        .map(|(_, s)| *s)
-                        .fold(0u64, u64::saturating_add);
-                }
-            }
+            let sched = EpochSchedule::from_cached_turns(epoch, first_slot, slots_in_epoch, turns);
             let source = if cached_source.is_empty() {
                 "chacha20-cached".to_string()
             } else {
@@ -1768,49 +1808,6 @@ fn load_or_compute_epoch_schedule(
             return Ok(Some(LoadedEpochSchedule {
                 schedule: sched,
                 source,
-                already_persisted: true,
-                epoch_schedule_sysvar: sysvar_sched,
-                bls_set,
-            }));
-        }
-    }
-
-    // 2. Fast path (< 40 ms): compute directly from frozen boundary epoch stakes in `CF_EPOCH_STAKES`.
-    if epoch >= SIMD_0180_ACTIVATION_EPOCH {
-        if let Some(vote_stakes) = db.get_epoch_vote_stakes(epoch)? {
-            if !vote_stakes.is_empty() {
-                let sched = compute_vote_keyed_leader_schedule(
-                    epoch,
-                    vote_stakes,
-                    slots_in_epoch,
-                    first_slot,
-                )?;
-                let _ = db.put_epoch_schedule(epoch, "chacha20-nvme", &sched.turns);
-                let bls_set = db.get_epoch_bls_validators(epoch).ok().flatten();
-                return Ok(Some(LoadedEpochSchedule {
-                    schedule: sched,
-                    source: "chacha20-nvme".to_string(),
-                    already_persisted: true,
-                    epoch_schedule_sysvar: sysvar_sched,
-                    bls_set,
-                }));
-            }
-        }
-    }
-
-    if let Some(node_stakes) = db.get_epoch_stakes(epoch)? {
-        if !node_stakes.is_empty() {
-            let sched = compute_epoch_leader_schedule_with_first_slot(
-                epoch,
-                node_stakes,
-                slots_in_epoch,
-                first_slot,
-            )?;
-            let _ = db.put_epoch_schedule(epoch, "chacha20-nvme", &sched.turns);
-            let bls_set = db.get_epoch_bls_validators(epoch).ok().flatten();
-            return Ok(Some(LoadedEpochSchedule {
-                schedule: sched,
-                source: "chacha20-nvme".to_string(),
                 already_persisted: true,
                 epoch_schedule_sysvar: sysvar_sched,
                 bls_set,
@@ -1884,66 +1881,6 @@ fn load_or_compute_epoch_schedule(
         epoch_schedule_sysvar: Some(eff_es),
         bls_set,
     }))
-}
-
-/// Freezes `current_epoch`'s effective stakes into `db` under key `current_epoch + 1` at an epoch
-/// boundary (`slot_in_epoch < 200`) and pre-computes `next_schedule` for 100.000% bit-exact rollover.
-fn snapshot_and_precompute_next_epoch(
-    db: &StateDb,
-    current_epoch: u64,
-    fallback_epoch_sched: SolanaEpochSchedule,
-) -> Result<Option<(EpochSchedule, String)>> {
-    let next_epoch = current_epoch.saturating_add(1);
-    if let Some(loaded) = load_or_compute_epoch_schedule(db, next_epoch, fallback_epoch_sched, false)?
-    {
-        return Ok(Some((loaded.schedule, loaded.source)));
-    }
-
-    let (stakes, votes, sysvars) = db.scan_mirrored_stake_vote()?;
-    if stakes.is_empty() || votes.is_empty() {
-        return Ok(None);
-    }
-
-    let es = sysvars
-        .get(&SYSVAR_EPOCH_SCHEDULE_ID)
-        .and_then(|a| parse_epoch_schedule_sysvar(&a.data))
-        .unwrap_or(fallback_epoch_sched);
-    let history = sysvars
-        .get(&SYSVAR_STAKE_HISTORY_ID)
-        .map(|a| parse_stake_history(&a.data))
-        .or_else(|| {
-            db.get_account(&SYSVAR_STAKE_HISTORY_ID)
-                .ok()
-                .flatten()
-                .map(|a| parse_stake_history(&a.data))
-        })
-        .unwrap_or_default();
-
-    let vote_stakes = aggregate_vote_stakes(current_epoch, &stakes, &votes, &history);
-    let node_stakes = aggregate_node_stakes(current_epoch, &stakes, &votes, &history);
-    if vote_stakes.is_empty() || node_stakes.is_empty() {
-        return Ok(None);
-    }
-
-    db.put_epoch_vote_stakes(next_epoch, &vote_stakes)?;
-    db.put_epoch_stakes(next_epoch, &node_stakes)?;
-    let next_bls = collect_epoch_bls_from_vote_accounts(next_epoch, &vote_stakes, &votes);
-    let _ = db.put_epoch_bls_validators(next_epoch, &next_bls);
-
-    let next_first_slot = es.get_first_slot_in_epoch(next_epoch);
-    let next_slots = es.get_slots_in_epoch(next_epoch);
-    let next_sched = if next_epoch >= SIMD_0180_ACTIVATION_EPOCH {
-        compute_vote_keyed_leader_schedule(next_epoch, vote_stakes, next_slots, next_first_slot)?
-    } else {
-        compute_epoch_leader_schedule_with_first_slot(
-            next_epoch,
-            node_stakes,
-            next_slots,
-            next_first_slot,
-        )?
-    };
-    db.put_epoch_schedule(next_epoch, "chacha20-nvme", &next_sched.turns)?;
-    Ok(Some((next_sched, "chacha20-nvme".to_string())))
 }
 
 /// Tests alternate pure-NVMe derivations (vote-keyed vs identity-keyed, `epoch` vs `epoch - 1`)
@@ -2529,13 +2466,14 @@ pub async fn run_bls_scanner_loop(
 /// 1. Polls local Blood Node `GET {node_url}/live` every 2s for current slot + verified passed blocks.
 /// 2. Ensures `CF_EPOCH_STAKES` Stake/Vote/Sysvar mirror is populated (running one-time non-blocking
 ///    background backfill on pre-existing NVMe DBs).
-/// 3. Loads or computes the ChaCha20 epoch leader schedule purely from RocksDB NVMe, snapshots
-///    frozen epoch boundaries at `slot_in_epoch < 200`, and pre-computes `epoch + 1`.
-/// 4. Continuously self-audits predictions against verified blocks on `/live` (`strict = matched >= 4 && mismatched == 0`).
+/// 3. Loads or computes the ChaCha20 epoch leader schedule purely from RocksDB NVMe, and that of `epoch + 1` as soon as
+///    a snapshot has brought its stakes.
+/// 4. Continuously self-audits predictions against verified blocks on `/live` (an estimate is strict while
+///    `matched >= 4 && mismatched == 0`, a schedule from frozen stakes always).
 /// 5. Automatically bootstraps or self-heals frozen `VersionedEpochStakes` directly from P2P Solana
 ///    snapshot manifests (cold start, live audit drift, or late-epoch `epoch + 1` preload).
-/// 6. Pushes rolling 128-turn `BSCH` v1 binary frames to `POST {node_url}/internal/schedule` every 12s
-///    (and immediately on manifest sync, epoch rollover, or `strict` transitions).
+/// 6. Pushes rolling 256-turn `BSCH` v1 binary frames to `POST {node_url}/internal/schedule` every 12s
+///    (and immediately on manifest sync, epoch rollover, `strict` transitions, or when the node has started).
 pub async fn run_prophet_loop(
     db: Arc<StateDb>,
     manager: Arc<ScheduleManager>,
@@ -2569,6 +2507,9 @@ pub async fn run_prophet_loop(
     }
 
     let mut last_push_at: Option<Instant> = None;
+    let mut last_push_turn = 0;
+    let mut head: Option<(u64, Instant)> = None;
+    let mut looked_twice: Option<u64> = None;
     let mut last_compute_attempt_at: Option<Instant> = None;
     let mut last_manifest_attempt: Option<(u64, Instant)> = None;
 
@@ -2633,10 +2574,18 @@ pub async fn run_prophet_loop(
             }
         };
 
-        let slot = if obs.slot > 0 {
-            obs.slot
-        } else {
-            db.indexed_slot().max(db.snapshot_slot())
+        // The newest block that the node has checked tells where the network is, and after it the clock. What the gossip says has to
+        // do only before there was any block at all, because it costs nothing to say anything there.
+        if let Some(top) = obs.blocks.iter().map(|&(blk_slot, _)| blk_slot).max() {
+            if head.is_none_or(|(known, _)| known != top) {
+                head = Some((top, Instant::now()));
+            }
+        }
+        let kept = db.indexed_slot().max(db.snapshot_slot());
+        let slot = match head {
+            Some((top, seen)) => top + seen.elapsed().as_millis() as u64 / SLOT_MS,
+            None if kept > 0 => kept,
+            None => obs.slot,
         };
 
         if slot == 0 {
@@ -2649,7 +2598,10 @@ pub async fn run_prophet_loop(
         let current_epoch = cur_es.get_epoch(slot);
         let slot_in_epoch = cur_es.get_slot_index_in_epoch(slot);
         let slots_in_epoch = cur_es.get_slots_in_epoch(current_epoch);
-        let mut force_push = manager.take_pending_push();
+        let cur_turn = (slot / NUM_CONSECUTIVE_LEADER_SLOTS).max(1);
+        let mut force_push = manager.take_pending_push()
+            || obs.lacks_schedule
+            || cur_turn.abs_diff(last_push_turn) > PUSH_JUMP_TURNS;
         let mut force_downgrade_push = false;
 
         // 3. Load or compute active schedule for `current_epoch`.
@@ -2708,41 +2660,40 @@ pub async fn run_prophet_loop(
             }
         }
 
-        // 4. Frozen boundary snapshotting (`slot_in_epoch < 200`) and late-epoch preload for `epoch + 1`.
+        // 4. The schedule of `epoch + 1`, as soon as its stakes are here, and once more when the epoch comes to its end. By then
+        // hundreds of snapshots have brought them, and they have to be the same.
         let next_epoch = cur_es
             .get_leader_schedule_epoch(slot)
             .max(current_epoch.saturating_add(1));
-        let at_fresh_boundary = slot_in_epoch < FRESH_EPOCH_BOUNDARY_SLOTS
-            && !manager.has_frozen_next_epoch(next_epoch);
-        let near_epoch_end = slots_in_epoch.saturating_sub(slot_in_epoch)
-            < NEXT_EPOCH_PRELOAD_WINDOW_SLOTS
-            && manager.next_epoch() != Some(next_epoch);
+        let near_epoch_end =
+            slots_in_epoch.saturating_sub(slot_in_epoch) < NEXT_EPOCH_PRELOAD_WINDOW_SLOTS;
+        let look_again = near_epoch_end && looked_twice != Some(next_epoch);
 
-        if (at_fresh_boundary || near_epoch_end) && !snapshot_active.load(Ordering::Acquire) {
+        if (look_again || manager.next_epoch() != Some(next_epoch))
+            && !snapshot_active.load(Ordering::Acquire)
+        {
             let db_clone = Arc::clone(&db);
             let es_copy = manager.epoch_schedule();
             let res = tokio::task::spawn_blocking(move || {
-                if at_fresh_boundary {
-                    snapshot_and_precompute_next_epoch(&db_clone, current_epoch, es_copy)
-                } else {
-                    load_or_compute_epoch_schedule(&db_clone, next_epoch, es_copy, false)
-                        .map(|opt| opt.map(|l| (l.schedule, l.source)))
-                }
+                load_or_compute_epoch_schedule(&db_clone, next_epoch, es_copy, false)
             })
             .await;
 
             match res {
-                Ok(Ok(Some((next_sched, next_src)))) => {
+                Ok(Ok(Some(next))) => {
                     info!(
-                        next_epoch = next_sched.epoch,
-                        source = %next_src,
-                        validators = next_sched.active_validators,
-                        at_fresh_boundary,
-                        "pre-computed next epoch ChaCha20 leader schedule"
+                        next_epoch = next.schedule.epoch,
+                        source = %next.source,
+                        validators = next.schedule.active_validators,
+                        look_again,
+                        "loaded next epoch ChaCha20 leader schedule"
                     );
-                    manager.set_next_schedule_with_source(next_sched, next_src);
-                    if at_fresh_boundary {
-                        manager.mark_frozen_next_epoch(next_epoch);
+                    manager.set_next_schedule_with_source(next.schedule, next.source);
+                    if let Some(next_bls) = next.bls_set {
+                        manager.set_next_bls_set(next_bls);
+                    }
+                    if look_again {
+                        looked_twice = Some(next_epoch);
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -2815,7 +2766,7 @@ pub async fn run_prophet_loop(
         // 6b. Automatic P2P snapshot manifest EpochStakes sync (zero external RPC).
         // Triggers automatically when `!snapshot_active` and cooldown elapsed if:
         //   (a) cold start (`active_epoch != Some(current_epoch)` and no cached vote stakes),
-        //   (b) live self-audit saw `mismatched_turns >= 2` on a non-manifest schedule, or
+        //   (b) live self-audit saw `mismatched_turns >= 2` on an estimate, or that one turn in ten does not fit a frozen one, or
         //   (c) within `NEXT_EPOCH_PRELOAD_WINDOW_SLOTS` of epoch end and `next_epoch` is missing.
         let manifest_cooldown_elapsed = match last_manifest_attempt {
             Some((attempted_epoch, at)) if attempted_epoch == current_epoch => {
@@ -2827,7 +2778,7 @@ pub async fn run_prophet_loop(
             && !shutdown.load(Ordering::Acquire)
             && manifest_cooldown_elapsed
         {
-            let (active_ep, next_ep_loaded, active_src, mismatched_turns) =
+            let (active_ep, next_ep_loaded, active_src, verified_turns, mismatched_turns) =
                 manager.manifest_trigger_snapshot();
 
             let need_cold_manifest = if active_ep != Some(current_epoch) {
@@ -2848,11 +2799,9 @@ pub async fn run_prophet_loop(
 
             let need_heal_manifest = active_ep == Some(current_epoch)
                 && mismatched_turns >= 2
-                && active_src != SOURCE_MANIFEST;
+                && (!is_frozen(&active_src) || mismatched_turns * 10 > verified_turns);
 
-            let need_next_epoch_manifest = slots_in_epoch.saturating_sub(slot_in_epoch)
-                < NEXT_EPOCH_PRELOAD_WINDOW_SLOTS
-                && next_ep_loaded != Some(next_epoch);
+            let need_next_epoch_manifest = near_epoch_end && next_ep_loaded != Some(next_epoch);
 
             let need_bank_header = if !need_cold_manifest && !need_heal_manifest && !need_next_epoch_manifest {
                 let db_clone = Arc::clone(&db);
@@ -2919,16 +2868,16 @@ pub async fn run_prophet_loop(
             }
         }
 
-        // 7. Rolling 128-turn `BSCH` v1 push to `POST {node_url}/internal/schedule`.
+        // 7. Rolling 256-turn `BSCH` v1 push to `POST {node_url}/internal/schedule`.
         let push_due = force_push
             || last_push_at
                 .map(|t| t.elapsed() >= PUSH_INTERVAL)
                 .unwrap_or(true);
         if push_due {
-            let cur_turn = (slot / NUM_CONSECUTIVE_LEADER_SLOTS).max(1);
             if let Some((epoch, strict, records)) =
                 manager.prepare_push_payload(cur_turn, force_downgrade_push)
             {
+                last_push_turn = cur_turn;
                 match push_bsch_frame(&client, &push_url, &send_key, epoch, strict, &records).await
                 {
                     Ok(()) => {
@@ -3782,12 +3731,13 @@ mod tests {
         assert_eq!(frame[4], 1);
         assert_eq!(frame[5], 1); // strict = true!
         assert_eq!(u64::from_le_bytes(frame[6..14].try_into().unwrap()), epoch);
+        // The newest block is in turn 14 of the epoch, so that 18 of the turns before it belong to the last one.
         let count = u16::from_le_bytes(frame[14..16].try_into().unwrap()) as usize;
-        assert_eq!(count, BSCH_PUSH_LOOKAHEAD_TURNS);
+        assert_eq!(count, BSCH_PUSH_LOOKAHEAD_TURNS - 18);
         assert_eq!(frame.len(), BSCH_HEADER_LEN + count * BSCH_RECORD_LEN);
         assert_eq!(
             u64::from_le_bytes(frame[16..24].try_into().unwrap()),
-            cur_slot / 4
+            first_slot / 4
         );
     }
 
@@ -3874,7 +3824,7 @@ mod tests {
         assert_eq!(st.epoch, epoch);
         assert!(st.next_epoch_ready);
         assert_eq!(st.source, "chacha20-manifest");
-        assert!(!st.strict);
+        assert!(st.strict);
 
         // Persisted in RocksDB and reloads with exact "chacha20-manifest" source.
         assert!(db.get_epoch_vote_stakes(epoch).unwrap().is_some());
@@ -3886,15 +3836,14 @@ mod tests {
         assert_eq!(reloaded.source, "chacha20-manifest");
         assert_eq!(reloaded.schedule.turns, active.turns);
 
-        // Audit 4 matching turns -> flips strict = true at 10,000 bps.
+        // Audit 4 matching turns -> strict stays true at 10,000 bps.
         let mut samples = Vec::new();
         for t in 0..4u64 {
             let s = active.first_slot + t * 4;
             let (pk, _) = active.leader_for_slot(s).unwrap();
             samples.push((s, pk));
         }
-        let delta = mgr.audit_observed_blocks(&samples);
-        assert!(delta.strict_flipped_up);
+        assert_eq!(mgr.audit_observed_blocks(&samples).newly_audited, 4);
         assert!(mgr.status().strict);
         assert_eq!(mgr.status().accuracy_bps, Some(10_000));
 
@@ -3908,8 +3857,207 @@ mod tests {
         let promoted = mgr.status();
         assert_eq!(promoted.epoch, next_epoch);
         assert_eq!(promoted.source, "chacha20-manifest");
-        assert!(!promoted.strict);
+        assert!(promoted.strict);
         assert_eq!(mgr.active_bls_set().unwrap().epoch, next_epoch);
+    }
+
+    /// The stakes of a small network, some of them equal: vote account, node and stake.
+    fn stakes_of(epoch: u64) -> Vec<([u8; 32], [u8; 32], u64)> {
+        (1..=7u8).map(|i| ([i; 32], [0x80 + i; 32], (1 + u64::from(i) / 2) * 1_000_000_000 + epoch)).collect()
+    }
+
+    /// The schedule of `epoch` that follows from `stakes`.
+    fn schedule_from(epoch: u64, stakes: Vec<([u8; 32], [u8; 32], u64)>) -> EpochSchedule {
+        let first_slot = epoch * DEFAULT_SLOTS_PER_EPOCH;
+        compute_vote_keyed_leader_schedule(epoch, stakes, DEFAULT_SLOTS_PER_EPOCH, first_slot).unwrap()
+    }
+
+    /// Keeps the stakes of `epoch` as every snapshot does, and says what schedule follows from them.
+    fn freeze(db: &StateDb, epoch: u64) -> EpochSchedule {
+        db.put_epoch_vote_stakes(epoch, &stakes_of(epoch)).unwrap();
+        schedule_from(epoch, stakes_of(epoch))
+    }
+
+    /// A manager after its start, on a database that knows the stakes of `epoch`.
+    fn started(db: &StateDb, epoch: u64) -> ScheduleManager {
+        let mgr = ScheduleManager::new();
+        let loaded = load_or_compute_epoch_schedule(db, epoch, SolanaEpochSchedule::default(), false)
+            .unwrap()
+            .expect("the stakes are there");
+        mgr.set_active_schedule(loaded.schedule, loaded.source, loaded.already_persisted);
+        mgr
+    }
+
+    #[test]
+    fn a_schedule_from_frozen_stakes_is_strict_before_the_first_block_and_no_block_changes_that() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let right = freeze(&db, 1_129);
+        let mgr = started(&db, 1_129);
+        let turn = right.first_slot / 4 + 1_000;
+        let (_, strict, _) = mgr.prepare_push_payload(turn, false).expect("the first frame");
+        assert!(strict);
+
+        // Twenty turns in a row that strangers signed, and not one that was right.
+        let forged: Vec<_> = (0..20).map(|i| ((turn + i) * 4, [0xEE; 32])).collect();
+        let delta = mgr.audit_observed_blocks(&forged);
+        assert_eq!((delta.newly_audited, delta.strict_flipped_down), (20, false));
+        assert_eq!(mgr.status().mismatched_turns, 20);
+        let (epoch, strict, records) = mgr.prepare_push_payload(turn, false).expect("the node goes on getting it");
+        assert_eq!((epoch, strict, records.len()), (1_129, true, BSCH_MAX_RECORDS));
+        for (turn, key, stake) in records {
+            assert_eq!(right.leader_for_turn(turn), Some((key, stake)));
+        }
+    }
+
+    #[test]
+    fn the_next_epoch_begins_as_strict_as_the_last_one_ends() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let (now, next) = (freeze(&db, 1_129), freeze(&db, 1_130));
+        let mgr = started(&db, 1_129);
+        let change = next.first_slot / 4;
+
+        // Estimated turns may stand in a frame, but not in a strict one.
+        mgr.set_next_schedule_with_source(next.clone(), "chacha20-nvme");
+        assert!(mgr.prepare_push_payload(change - 300, false).unwrap().1);
+        assert!(!mgr.prepare_push_payload(change - 10, false).unwrap().1);
+
+        mgr.set_next_schedule_with_source(next.clone(), SOURCE_MANIFEST);
+        let (_, strict, records) = mgr.prepare_push_payload(change - 10, false).unwrap();
+        assert!(strict);
+        assert_eq!(records.len(), BSCH_MAX_RECORDS);
+        for (turn, key, stake) in records {
+            let of = if turn < change { &now } else { &next };
+            assert_eq!(of.leader_for_turn(turn), Some((key, stake)), "turn {turn}");
+        }
+
+        assert!(mgr.try_promote_next_epoch(1_130));
+        let (epoch, strict, records) = mgr.prepare_push_payload(change, false).unwrap();
+        assert_eq!((epoch, strict, records[0].0), (1_130, true, change));
+    }
+
+    #[test]
+    fn stakes_that_change_before_their_epoch_begins_have_to_prove_themselves() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let next = freeze(&db, 1_130);
+        freeze(&db, 1_129);
+        let mgr = started(&db, 1_129);
+        mgr.set_next_schedule_with_source(next.clone(), SOURCE_MANIFEST);
+        mgr.set_next_schedule_with_source(schedule_from(1_130, stakes_of(7)), SOURCE_MANIFEST);
+        assert!(mgr.try_promote_next_epoch(1_130));
+        assert!(!mgr.status().strict);
+
+        // One more manifest settles it, and one that says something else does not count after four right turns.
+        mgr.install_manifest_active_schedule(next.clone());
+        assert!(mgr.status().strict);
+        let seen: Vec<_> = (0..4).map(|i| next.first_slot + i * 4).map(|slot| (slot, next.leader_for_slot(slot).unwrap().0)).collect();
+        mgr.audit_observed_blocks(&seen);
+        mgr.install_manifest_active_schedule(schedule_from(1_130, stakes_of(7)));
+        assert_eq!(mgr.leader_for_slot(next.first_slot), next.leader_for_slot(next.first_slot));
+        assert_eq!(mgr.status().matched_turns, 4);
+    }
+
+    #[test]
+    fn an_old_schedule_in_the_cache_gives_way_to_the_stakes_of_a_snapshot() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let right = freeze(&db, 1_130);
+        let old = schedule_from(1_130, stakes_of(7));
+        assert_ne!(old.turns, right.turns);
+        db.put_epoch_schedule(1_130, "chacha20-nvme", &old.turns).unwrap();
+
+        let loaded = load_or_compute_epoch_schedule(&db, 1_130, SolanaEpochSchedule::default(), false).unwrap().unwrap();
+        assert_eq!(loaded.schedule.turns, right.turns);
+        assert_eq!(loaded.source, SOURCE_MANIFEST);
+        assert_eq!(db.get_epoch_schedule(1_130).unwrap(), Some((SOURCE_MANIFEST.to_string(), right.turns)));
+    }
+
+    /// A node that answers `/live` with `answers`, one after the other and the last one for ever, and keeps the frames it gets.
+    async fn node_that_says(answers: Vec<Value>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>, tokio::task::JoinHandle<()>) {
+        type Said = (Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Vec<u8>>>>);
+        async fn live(AxumState((answers, _)): AxumState<Said>) -> axum::Json<Value> {
+            let mut answers = answers.lock().unwrap();
+            axum::Json(if answers.len() > 1 { answers.remove(0) } else { answers[0].clone() })
+        }
+        async fn schedule(AxumState((_, frames)): AxumState<Said>, body: Bytes) -> StatusCode {
+            frames.lock().unwrap().push(body.to_vec());
+            StatusCode::OK
+        }
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/live", get(live))
+            .route("/internal/schedule", post(schedule))
+            .with_state((Arc::new(Mutex::new(answers)), Arc::clone(&frames)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), frames, node)
+    }
+
+    #[tokio::test]
+    async fn the_node_gets_a_strict_schedule_after_every_start_and_through_the_change_of_the_epoch() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let (now, next) = (freeze(&db, 1_129), freeze(&db, 1_130));
+        db.put_bank_supply(1, 1).unwrap();
+        db.put_bank_inflation(b"{}").unwrap();
+        // Both have just started, ten turns before the change. In the gossip somebody claims a slot of an epoch far away.
+        let change = next.first_slot;
+        db.set_snapshot_ready(change - 40).unwrap();
+        let started = serde_json::json!({ "slot": change + 9 * DEFAULT_SLOTS_PER_EPOCH, "blocks": [], "prophet": { "turns": 0 } });
+        let block = |slot: u64, leader: [u8; 32]| {
+            serde_json::json!([slot, encode_pubkey(&[0xEE; 32]), [0, encode_pubkey(&leader), 5], 64, 50, 60, 1_750_000_000_000u64, 40, slot - 1])
+        };
+        let (last, first) = (now.leader_for_slot(change - 1).unwrap().0, next.leader_for_slot(change).unwrap().0);
+        let changed = serde_json::json!({
+            "slot": change - 60,
+            "blocks": [block(change - 1, last), block(change, first), block(change + 4, [0xDD; 32])],
+            "prophet": { "turns": 256 }
+        });
+        let (url, frames, node) = node_that_says(vec![started.clone(), started, changed]).await;
+
+        let manager = Arc::new(ScheduleManager::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(run_prophet_loop(
+            Arc::clone(&db),
+            Arc::clone(&manager),
+            url,
+            String::new(),
+            Arc::new(AtomicBool::new(false)),
+            SnapshotConfig::default(),
+            Arc::clone(&shutdown),
+        ));
+        for _ in 0..80 {
+            if frames.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        shutdown.store(true, Ordering::Release);
+        let _ = handle.await;
+        node.abort();
+
+        // One for each start, and one as soon as the first block of the new epoch is there.
+        let frames = frames.lock().unwrap();
+        let heads: Vec<_> = frames.iter().map(|f| (u64::from_le_bytes(f[6..14].try_into().unwrap()), f[5])).collect();
+        assert_eq!(heads, [(1_129, 1), (1_129, 1), (1_130, 1)]);
+        for frame in frames.iter() {
+            let turns: Vec<_> = frame[BSCH_HEADER_LEN..]
+                .chunks(BSCH_RECORD_LEN)
+                .map(|r| (u64::from_le_bytes(r[..8].try_into().unwrap()), &r[8..40]))
+                .collect();
+            assert!(turns.first().unwrap().0 * 4 <= change && turns.last().unwrap().0 * 4 > change + 800);
+            for (turn, key) in turns {
+                let of = if turn * 4 < change { &now } else { &next };
+                assert_eq!(of.leader_for_turn(turn).unwrap().0, key, "turn {turn}");
+            }
+        }
+        let status = manager.status();
+        assert_eq!((status.epoch, status.strict, status.mismatched_turns), (1_130, true, 1));
     }
 
     #[tokio::test]
