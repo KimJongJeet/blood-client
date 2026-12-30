@@ -2,6 +2,7 @@ import { type BloodAccountInfo, bloodGetAccountInfo } from "@/lib/blood-chain";
 import {
   type ExplorerAddressData,
   parseStateAddressSignatures,
+  asHeld,
   parseStateAddressTokens,
   parseSvmAddress,
   programLabel,
@@ -105,6 +106,7 @@ export async function GET(
   const about = svm ?? untold(address);
   const payload: ExplorerAddressData = {
     ...about,
+    ...(svm ? asHeld(svm, tokens) : {}),
     kind: account?.executable ? "program" : about.kind,
     account,
     solBalance: held ? (account?.lamports ?? 0) / LAMPORTS_PER_SOL : null,

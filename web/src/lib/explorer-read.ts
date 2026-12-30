@@ -2804,6 +2804,37 @@ export function parseStateAddressTokens(
 }
 
 /**
+ * What a wallet holds, as the chain has it. The engine adds it up from the trades that it has seen, and where it had not
+ * known an account before a trade it took a guess: a wallet with nothing seemed to hold a billion coins, and to have won
+ * them. Without the whole list, or with coins left out that are worth something, nobody can say what a wallet has won.
+ */
+export function asHeld(
+  { positions, stats }: Pick<ExplorerAddressData, "positions" | "stats">,
+  tokens: ParsedStateAddressTokens | null,
+): Pick<ExplorerAddressData, "positions" | "stats"> {
+  if (!tokens) return { positions: positions.map((one) => ({ ...one, pnlUsd: null })), stats: { ...stats, pnlUsd: null } };
+  const held = new Map<string, { amount: number; priceUsd: number | null }>();
+  for (const { mint, uiAmount, priceUsd } of tokens.tokens) held.set(mint, { amount: (held.get(mint)?.amount ?? 0) + uiAmount, priceUsd });
+  const real = positions.map((one) => {
+    const has = held.get(one.mint) ?? { amount: tokens.complete ? 0 : one.amount, priceUsd: one.amount > 0 && one.worthUsd ? one.worthUsd / one.amount : null };
+    const worthUsd = has.amount === 0 ? 0 : has.priceUsd === null ? null : has.amount * has.priceUsd;
+    return { ...one, amount: has.amount, worthUsd, pnlUsd: tokens.complete ? gainOf(worthUsd, one.soldUsd, one.boughtUsd) : null };
+  });
+  // The engine lists the positions that are worth the most, by its own books.
+  const whole = positions.length >= stats.coinsTraded || positions.at(-1)?.worthUsd === 0;
+  const sum = (of: (one: ExplorerAddressPosition) => number) => real.reduce((all, one) => all + of(one), 0);
+  return {
+    positions: real,
+    stats: {
+      ...stats,
+      holdingsCount: real.filter(({ amount }) => amount > 0).length,
+      holdingsUsd: sum(({ worthUsd }) => worthUsd ?? 0),
+      pnlUsd: whole && stats.pnlUsd !== null && real.every(({ pnlUsd }) => pnlUsd !== null) ? stats.soldUsd + sum(({ worthUsd }) => worthUsd ?? 0) - stats.boughtUsd : null,
+    },
+  };
+}
+
+/**
  * Parses Blood State NVMe `GET /state/signatures/<address>?limit=50` JSON into deduplicated
  * `ExplorerNvmeSignature` rows preserving newest-first slot order.
  */

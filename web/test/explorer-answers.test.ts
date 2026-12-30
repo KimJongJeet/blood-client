@@ -164,13 +164,35 @@ test("the page of an address leaves out what nobody could read, and does not say
 test("a coin without a price has no worth and no gain, and then nobody knows the gain of its owner", async () => {
   const position = (amount: number, worth: number, pnl: number) => [HASH, "COIN", "Coin", amount, worth, 50, 20, pnl, 1, 1, 0, SLOT, 0];
   const page = async (...positions: unknown[]) => {
-    const { body } = await site({ [`/market/explorer/address/${PAYER}`]: () => ({ address: PAYER, sol: 60, positions, trades: [] }) }).get("explorer/address/[address]", { address: PAYER });
+    const [, , , held] = positions[0] as number[];
+    const { body } = await site({
+      [`/market/explorer/address/${PAYER}`]: () => ({ address: PAYER, sol: 60, positions, trades: [] }),
+      [`/state/tokens/${PAYER}`]: () => ({ slot: SLOT, complete: true, total: 1, tokens: held ? [{ pubkey: SYSTEM, mint: HASH, amount: String(held), decimals: 0, program: "spl-token" }] : [] }),
+    }).get("explorer/address/[address]", { address: PAYER });
     const { positions: [first], stats } = body as unknown as ExplorerAddressData;
     return [first.worthUsd, first.pnlUsd, stats.pnlUsd];
   };
   assert.deepEqual(await page(position(1_000, 0, -30)), [null, null, null]);
   assert.deepEqual(await page(position(0, 0, -30)), [0, -30, -30]);
   assert.deepEqual(await page(position(1_000, 40, 10)), [40, 10, 10]);
+});
+
+test("a wallet holds what the chain says, not what the engine had to guess, and without the whole list nobody knows its gain", async () => {
+  const guessed = [HASH, "COIN", "Coin", 1_000_000_000, 280_000, 178, 1_058, 1, 5, 0, SLOT, 0];
+  const page = async (tokens: unknown) => {
+    const { body } = await site({
+      [`/market/explorer/address/${PAYER}`]: () => ({ address: PAYER, sol: 60, positions: [guessed], trades: [] }),
+      ...(tokens ? { [`/state/tokens/${PAYER}`]: () => tokens } : {}),
+    }).get("explorer/address/[address]", { address: PAYER });
+    const { positions: [first], stats } = body as unknown as ExplorerAddressData;
+    return [first.amount, first.worthUsd, first.pnlUsd, stats.holdingsCount, stats.holdingsUsd, stats.pnlUsd];
+  };
+  const row = (pubkey: string, amount: number) => ({ pubkey, mint: HASH, amount: String(amount), decimals: 0, program: "spl-token" });
+  assert.deepEqual(await page({ slot: SLOT, complete: true, total: 0, tokens: [] }), [0, 0, 880, 0, 0, 880]);
+  // Two accounts of the same coin count together, at the price that the guess had: 280,000 for a billion.
+  assert.deepEqual(await page({ slot: SLOT, complete: true, total: 2, tokens: [row(SYSTEM, 600_000), row(HASH, 400_000)] }), [1_000_000, 280, 1_160, 1, 280, 1_160]);
+  assert.deepEqual((await page({ slot: SLOT, complete: false, total: 900, tokens: [row(SYSTEM, 1_000_000)] })).slice(1), [280, null, 1, 280, null]);
+  assert.deepEqual((await page(null)).filter((_, i) => i === 2 || i === 5), [null, null]);
 });
 
 test("the explorer's front page takes the leaders and the head from the state server's own addresses", async () => {
