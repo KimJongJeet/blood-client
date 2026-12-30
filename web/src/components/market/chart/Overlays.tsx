@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { type Cut, type Own, ownTrades } from "@/lib/candles";
 import { AT_ONCE } from "@/lib/forensics/report";
+import { highNow, nameOf } from "@/lib/high";
 import type { Market } from "@/lib/market";
 import type { SafetyReport } from "@/lib/more";
 import { createStore } from "@/lib/store";
@@ -150,7 +151,7 @@ type OverlaysProps = {
   prefs: OverlayPrefs;
 };
 
-/** Drives chart trade markers (Dev, Mine, Snipers, Bundlers, Whales) and horizontal price lines (Avg Buy/Sell, ATH). */
+/** Drives chart trade markers (Dev, Mine, Snipers, Bundlers, Whales) and horizontal price lines (Avg Buy/Sell, its highest price). */
 export function Overlays({
   drawing,
   mint,
@@ -169,17 +170,14 @@ export function Overlays({
   const myHistory = useTradesOf(mint, prefs.marks.mine ? address : null);
   const [knownDev, setKnownDev] = useState<Own[]>([]);
 
-  // Subscribe only to `cut` and `maxHigh` so crosshair hover moves do not re-render Overlays.
+  // Subscribe only to `cut` so crosshair hover moves do not re-render Overlays.
   const cut = useSyncExternalStore(
     drawing.view.subscribe,
     () => drawing.view.get().cut,
     () => null,
   );
-  const maxHigh = useSyncExternalStore(
-    drawing.view.subscribe,
-    () => drawing.view.get().maxHigh,
-    () => null,
-  );
+  const high = highNow(safety?.high, market?.cap);
+  const [highest, highName] = [high && supply ? high.cap / supply : null, nameOf(high)];
 
   const creatorWallets = useMemo(() => {
     const set = new Set<string>();
@@ -393,18 +391,11 @@ export function Overlays({
       }
     }
 
-    if (prefs.lines.ath && !market?.elsewhere && maxHigh !== null && Number.isFinite(maxHigh) && maxHigh > 0) {
-      next.push({
-        id: "ath",
-        price: maxHigh,
-        title: "ATH",
-        color: "rgba(247, 244, 243, 0.3)",
-        style: "dotted",
-      });
-    }
+    const top = prefs.lines.ath ? toChartUnit(highest, cut, supply, sol) : null;
+    if (top !== null) next.push({ id: "ath", price: top, title: highName, color: "rgba(247, 244, 243, 0.3)", style: "dotted" });
 
     return next;
-  }, [cut, market?.elsewhere, maxHigh, myAvgBuy, topHoldersAvgBuy, topHoldersAvgSell, supply, sol, prefs.lines]);
+  }, [cut, highest, highName, myAvgBuy, topHoldersAvgBuy, topHoldersAvgSell, supply, sol, prefs.lines]);
 
   useEffect(() => {
     drawing.setPriceLines(lines);

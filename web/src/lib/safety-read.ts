@@ -1,5 +1,6 @@
 import { base58 } from "./base58.ts";
 import type { ForensicsReport } from "./forensics-read.ts";
+import type { High } from "./high.ts";
 import { LOCKS } from "./locks.ts";
 
 // Pure on-chain safety decoder, LP lock classifier and holder concentration analyzer.
@@ -9,6 +10,7 @@ export type SafetyRisk = { name: string; says: string; bad: boolean };
 
 export type SafetyReport = {
   score: number | null; // 0..100 (0 = cleanest, 100 = highest risk), null while nobody can say it
+  high: High | null;
   locked: number | null; // 0..100
   lockKind: "curve" | "burned" | "locked" | "unlocked" | null;
   mintable: boolean | null;

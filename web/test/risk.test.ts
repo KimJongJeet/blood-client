@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { LIMITS } from "../src/lib/forensics/report.ts";
 import type { ForensicsReport, FunderKind } from "../src/lib/forensics-read.ts";
+import { highNow, nameOf } from "../src/lib/high.ts";
 import { backerOf, type Facts, marketOf, type Standing, scoreSafety } from "../src/lib/risk.ts";
 import type { UnreadPool } from "../src/lib/unread/merge.ts";
 
 /** A coin with money in its pool that people trade. */
-const HEALTHY: Standing = { money: 40_000, only: true, seen: true, cap: 500_000, top: 600_000, hour: 25_000, quiet: 3, bonded: true, failed: 0 };
+const HEALTHY: Standing = { money: 40_000, only: true, seen: true, cap: 500_000, top: 600_000, back: null, hour: 25_000, quiet: 3, bonded: true, failed: 0 };
 const CLEAN: Facts = {
   mintable: false, freezable: false, mutable: false, transferFeePct: null, permanentDelegate: false, transferHook: false,
   locked: 100, lockKind: "burned", top10Pct: 18.5, top1Pct: 4.2, devPct: 0, snipersPct: 2.1,
@@ -241,6 +242,23 @@ const ROW = ["588pvFZCjehjp1L8cySQepwx25NfkvVwrLMr2GfKpump", "Happ-Inu Year", "I
   [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], [-2.4041104, 0, 3, 0, 21.755882, 4, -21.428572, -48.86663], [2.6119957, 710, 612, 17550.648, 17376.236, 375, 0, 0], [2.6119957, 710, 612, 17550.648, 17376.236, 375, 0, 0], NOW, 487_925_105, 1_798_658_441, 0, 0];
 const page = (changes: Record<number, unknown> = {}) => ({ at: NOW, since: 1_798_453_281, sol: 58.908913, rows: [ROW.map((one, i) => (i in changes ? changes[i] : one))] });
 const CANDLES = { at: NOW, sol: 58.9, supply: 1_000_000_000, candles: [[1_798_653_600, 2.7958993e-8, 1.6405119e-7, 2.7958993e-8, 3.154314e-8, 592.407, 58.731274], [1_798_657_200, 3.154314e-8, 3.154314e-8, 2.868928e-8, 2.868928e-8, 0.37, 58.8]] };
+
+test("the most that a coin has been worth is its all-time high only if the engine has seen its first trade", () => {
+  const most = (market: Standing | null) => of({ market }).high;
+  const born = most(marketOf(page(), null, CANDLES));
+  assert.deepEqual([Math.round(born?.cap ?? 0), born?.back, nameOf(born)], [9_635, null, "ATH"]);
+  // The books begin in the middle of its life, and maybe in the middle of their first hour.
+  const older = most(marketOf(page({ 3: 0 }), null, CANDLES));
+  assert.deepEqual([Math.round(older?.cap ?? 0), older?.back, nameOf(older)], [9_635, NOW - 1_798_657_200, "1h high"]);
+  assert.equal(nameOf(most(marketOf(page({ 3: 1_798_650_000 }), null, CANDLES))), "1h high");
+  // Two days are no all-time high either, and less than an hour says nothing.
+  assert.equal(nameOf({ cap: 124_000_000, back: 2.4 * 86_400 }), "2d high");
+  assert.equal(most(marketOf(page({ 3: 0 }), null, { ...CANDLES, candles: CANDLES.candles.slice(1) })), null);
+  assert.equal(most(marketOf(page(), null, null)), null);
+  assert.equal(nameOf(null), "ATH");
+  // It is worth more now than when somebody has looked last.
+  assert.deepEqual([highNow(born, 12_000)?.cap, Math.round(highNow(born, 1_690)?.cap ?? 0), highNow(null, 12_000)], [12_000, 9_635, null]);
+});
 
 test("where the market of a coin stands comes out of the engine's own row and candles", () => {
   const market = marketOf(page({ 28: 0 }), null, CANDLES);

@@ -134,7 +134,6 @@ export function CoinPage({ mint }: { mint: string }) {
   const [who, setWho] = useState<string | null>(null);
   /** The wallet that the map has sent somebody to the holders for, or the other way round. */
   const [seek, setSeek] = useState<Seek>(null);
-  const [ath, setAth] = useState<number | null>(null);
   const [quickOrder, setQuickOrder] = useState<QuickOrder | null>(null);
   const [showTape, setShowTape] = useState(true);
   const [workbenchExpand, setWorkbenchExpand] = useState<false | "manual" | "clusters">(false);
@@ -243,7 +242,6 @@ export function CoinPage({ mint }: { mint: string }) {
 
   // Reset per-coin transient terminal state when switching mints.
   useEffect(() => {
-    setAth(null);
     setQuickOrder(null);
     setWho(null);
     setKind(EVERY);
@@ -547,7 +545,6 @@ export function CoinPage({ mint }: { mint: string }) {
             token={token ?? null}
             place={place}
             pools={pools}
-            ath={ath}
             safety={safety}
             onOpenClusters={openClusters}
           />
@@ -572,7 +569,6 @@ export function CoinPage({ mint }: { mint: string }) {
                   myAvgBuy={position.avgBuyPrice}
                   topHoldersAvgBuy={benchmarks.avgBuyPrice}
                   topHoldersAvgSell={benchmarks.avgSellPrice}
-                  onAth={setAth}
                   instead={<NoChart symbol={symbol} pools={pools} onPools={() => openTab("pools")} />}
                 />
               </Net>

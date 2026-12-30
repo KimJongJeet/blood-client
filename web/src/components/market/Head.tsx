@@ -29,8 +29,9 @@ import { LIMITS } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
 import { isGone, part, rest, verdict, wallets } from "@/lib/forensics/words";
 import { plain, short } from "@/lib/format";
+import { highNow, nameOf } from "@/lib/high";
 import type { Market } from "@/lib/market";
-import { age, amount, dollars, percent } from "@/lib/money";
+import { age, amount, dollars } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import type { Pools } from "@/lib/more-read";
 import type { Token } from "@/lib/token";
@@ -84,7 +85,6 @@ export function Head({
   token,
   place,
   pools,
-  ath,
   safety,
   onOpenClusters,
 }: {
@@ -93,7 +93,6 @@ export function Head({
   token: Token | null;
   place: Place | null;
   pools?: Pools | null;
-  ath?: number | null;
   safety?: SafetyReport | null;
   onOpenClusters?: () => void;
 }) {
@@ -144,21 +143,11 @@ export function Head({
   const feesValue = hasFees ? amount(market.fees) : null;
   const change24h = market?.stats["24h"].change;
 
-  const athCap = ath != null && Number.isFinite(ath) && ath > 0 ? ath : 0;
-  const liveCap =
-    market?.cap != null && Number.isFinite(market.cap) && market.cap > 0 ? market.cap : 0;
-  const bestAth = market?.elsewhere === undefined ? Math.max(athCap, liveCap) || null : null;
-  const athRatio = bestAth && liveCap > 0 ? Math.min(Math.max(liveCap / bestAth, 0), 1) : null;
-  const athDrawdownPct = athRatio != null ? (athRatio - 1) * 100 : null;
-  const nearAth = athRatio != null && athRatio >= 0.98;
-  const athDropLabel =
-    athRatio == null
-      ? null
-      : nearAth
-        ? "ATH"
-        : (1 - athRatio) * 100 >= 99.5
-          ? "-99.9%"
-          : `-${Math.round((1 - athRatio) * 100)}%`;
+  const high = highNow(safety?.high, market?.cap);
+  const highName = nameOf(high);
+  const ofHigh = high && market?.cap ? market.cap / high.cap : null;
+  const nearHigh = ofHigh !== null && ofHigh >= 0.98;
+  const drop = ofHigh === null ? null : nearHigh ? "at top" : ofHigh <= 0.005 ? "-99.9%" : `-${Math.round((1 - ofHigh) * 100)}%`;
 
   const together = togetherOf(usePicture(mint).picture, safety?.score ?? null);
 
@@ -368,39 +357,27 @@ export function Head({
           )}
 
           <div
-            title={
-              bestAth && athDrawdownPct !== null
-                ? `ATH ${dollars(bestAth)} (${nearAth ? "within 2% of ATH" : `${percent(athDrawdownPct)} from ATH`})`
-                : undefined
-            }
+            title={high?.back ? `The most that it has been worth in the last ${age(high.back)}` : high ? "The most that it has ever been worth" : undefined}
             className={`relative order-last flex flex-col justify-center bg-[#101012] px-2.5 pt-1.5 pb-3 @[540px]:order-none @[540px]:col-span-1 @[540px]:py-1.5 xl:px-3 ${feesValue ? "col-span-2" : ""}`}
           >
             <dt className="flex h-[14px] items-center gap-1 whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
-              <CrownSimple size={11} weight="fill" aria-hidden className="shrink-0 text-[#d4a843]" />
-              <span>ATH</span>
+              {!high?.back && <CrownSimple size={11} weight="fill" aria-hidden className="shrink-0 text-[#d4a843]" />}
+              <span>{highName}</span>
             </dt>
             <dd className="mt-1 flex h-[20px] items-center justify-between gap-1.5 whitespace-nowrap">
               <span className="text-[13.5px] font-semibold leading-none text-bone">
-                <Quiet>{dollars(bestAth)}</Quiet>
+                <Quiet>{dollars(high?.cap)}</Quiet>
               </span>
-              {athDropLabel && (
-                <span
-                  className={`text-[12px] font-semibold leading-none ${
-                    nearAth ? "text-up" : "text-white/55"
-                  }`}
-                >
-                  {athDropLabel}
-                </span>
-              )}
+              {drop && <span className={`text-[12px] font-semibold leading-none ${nearHigh ? "text-up" : "text-white/55"}`}>{drop}</span>}
             </dd>
-            {athRatio !== null && (
+            {ofHigh !== null && (
               <div
                 aria-hidden
                 className="pointer-events-none absolute inset-x-2.5 bottom-[5px] h-[2px] overflow-hidden bg-white/10 @[540px]:bottom-[3px] xl:inset-x-3"
               >
                 <div
                   className="h-full bg-blood transition-[width] duration-300"
-                  style={{ width: `${Math.max(athRatio * 100, 2)}%` }}
+                  style={{ width: `${Math.max(ofHigh * 100, 2)}%` }}
                 />
               </div>
             )}

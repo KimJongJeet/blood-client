@@ -29,12 +29,9 @@ export type ChartProps = {
   myAvgBuy?: number | null;          // USD price per token
   topHoldersAvgBuy?: number | null;  // USD price per token
   topHoldersAvgSell?: number | null; // USD price per token
-  onAth?: (athUsdCap: number | null) => void;
   /** Stands there for a coin that has no chart. */
   instead?: ReactNode;
 };
-
-const NOOP_SUBSCRIBE = () => () => {};
 
 const TOOL_HINTS: Record<Exclude<DrawTool, "cursor">, string> = {
   trend: "Click two points to draw a trend line · Esc to cancel",
@@ -77,7 +74,6 @@ function Board({
   myAvgBuy,
   topHoldersAvgBuy,
   topHoldersAvgSell,
-  onAth,
   instead,
 }: ChartProps) {
   const box = useRef<HTMLDivElement>(null);
@@ -193,7 +189,6 @@ function Board({
           {drawing && <DrawingHint drawing={drawing} />}
           {drawing && <AlertToast drawing={drawing} />}
           {drawing && <Newest drawing={drawing} />}
-          <AthReporter drawing={drawing} supply={market?.supply ?? null} sol={sol} onAth={onAth} />
           {drawing && (
             <Overlays
               drawing={drawing}
@@ -360,56 +355,6 @@ function AlertToast({ drawing }: { drawing: Drawing }) {
       </button>
     </div>
   );
-}
-
-/** Converts the loaded candles' peak high into USD market cap. */
-function toAthUsdCap(maxHigh: number | null, cut: Cut | null, supply: number | null, sol: number | null): number | null {
-  if (maxHigh === null || !cut || !Number.isFinite(maxHigh) || maxHigh <= 0) return null;
-  let value = maxHigh;
-  if (cut.unit === "sol") {
-    if (sol === null || !Number.isFinite(sol) || sol <= 0) return null;
-    value *= sol;
-  }
-  if (cut.what === "price") {
-    if (supply === null || !Number.isFinite(supply) || supply <= 0) return null;
-    value *= supply;
-  }
-  return Number.isFinite(value) && value > 0 ? value : null;
-}
-
-/** Reports USD market-cap ATH changes to the parent without re-rendering the chart on crosshair moves. */
-function AthReporter({
-  drawing,
-  supply,
-  sol,
-  onAth,
-}: {
-  drawing: Drawing | null;
-  supply: number | null;
-  sol: number | null;
-  onAth?: (athUsdCap: number | null) => void;
-}) {
-  const onAthRef = useRef(onAth);
-  onAthRef.current = onAth;
-
-  const maxHigh = useSyncExternalStore(
-    drawing ? drawing.view.subscribe : NOOP_SUBSCRIBE,
-    () => (drawing ? drawing.view.get().maxHigh : null),
-    () => null,
-  );
-  const cut = useSyncExternalStore(
-    drawing ? drawing.view.subscribe : NOOP_SUBSCRIBE,
-    () => (drawing ? drawing.view.get().cut : null),
-    () => null,
-  );
-
-  const athUsdCap = toAthUsdCap(maxHigh, cut, supply, sol);
-
-  useEffect(() => {
-    onAthRef.current?.(athUsdCap);
-  }, [athUsdCap]);
-
-  return null;
 }
 
 /** The way back for somebody who has scrolled into the past. */

@@ -78,7 +78,6 @@ export type TriggeredAlert = {
 export type ChartView = {
   look: Look | null;
   away: boolean;
-  maxHigh: number | null;
   cut: Cut | null;
   tool: DrawTool;
   magnet: boolean;
@@ -252,7 +251,6 @@ export class Drawing {
   readonly view = createStore<ChartView>({
     look: null,
     away: false,
-    maxHigh: null,
     cut: null,
     tool: "cursor",
     magnet: false,
@@ -1210,15 +1208,6 @@ export class Drawing {
     this.renderedLines = this.desiredLines;
   }
 
-  private peak(): number | null {
-    if (!this.candles.length) return null;
-    let max = 0;
-    for (const candle of this.candles) {
-      if (Number.isFinite(candle.high) && candle.high > max) max = candle.high;
-    }
-    return max > 0 ? max : null;
-  }
-
   private body = ({ time, open, high, low, close }: Candle): CandlestickData => ({
     time: (time + this.shift) as UTCTimestamp,
     open,
@@ -1395,13 +1384,12 @@ export class Drawing {
     const at = this.pointed ?? this.candles.length - 1;
     const candle = this.candles[at];
     const flow = this.traded.get(at) ?? emptyFlow();
-    const maxHigh = this.peak();
     const look: Look | null =
       candle && this.cut
         ? { cut: this.cut, candle, bought: flow.dev.bought, sold: flow.dev.sold, flow }
         : null;
     const indicators = candle ? computeIndicatorSnapshot(this.candles, at, this.indicatorPrefs) : {};
-    this.view.set({ look, maxHigh, cut: this.cut, indicators });
+    this.view.set({ look, cut: this.cut, indicators });
   }
 
   private updateCountdown() {

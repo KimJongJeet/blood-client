@@ -20,6 +20,8 @@ export type Standing = {
   /** What all of it is worth now, and the most that it has been worth. */
   cap: number | null;
   top: number | null;
+  /** For how many seconds back the top is known, null if from its first trade on. */
+  back: number | null;
   /** What was traded in the last hour, in dollars, and how many seconds ago the last trade was. */
   hour: number | null;
   quiet: number | null;
@@ -29,7 +31,7 @@ export type Standing = {
   failed: number | null;
 };
 
-export type Facts = Omit<SafetyReport, "score" | "risks" | "forensics"> & {
+export type Facts = Omit<SafetyReport, "score" | "high" | "risks" | "forensics"> & {
   defaultFrozen?: boolean;
   closeAuthority?: boolean;
   forensics?: ForensicsReport | null;
@@ -78,14 +80,17 @@ export function marketOf(page: unknown, pools: unknown, candles: unknown, unread
   const others = unread?.filter(({ address }) => !its?.pools.some((one) => one.address === address)) ?? [];
   const elsewhere = unread && others.reduce((sum, { money }) => sum + money, 0);
   const seen = market.price !== null && !listed && elsewhere !== null && elsewhere <= (here ?? 0);
-  const highs = readOurCandles(candles, { what: "cap", unit: "usd" })?.candles.map(({ high }) => high) ?? [];
+  const hours = readOurCandles(candles, { what: "cap", unit: "usd" })?.candles ?? [];
+  const back = hours.length && !(made && hours[0].time <= made) ? now - hours[0].time - HOUR : null;
   return {
     money: elsewhere === null || (here === null && !elsewhere) ? null : (here ?? 0) + elsewhere,
     only: !listed,
     seen,
     // The engine does not say what all of it is worth if next to nothing lies in its own pools, and then its highs say nothing either.
     cap: market.cap ?? worthOf(others, market.supply),
-    top: market.cap !== null && highs.length ? Math.max(...highs) : null,
+    // The top of less than an hour says nothing about a coin that is older.
+    top: market.cap !== null && hours.length && (back === null || back >= HOUR) ? Math.max(...hours.map(({ high }) => high)) : null,
+    back,
     hour: seen && now - from >= HOUR ? bought + sold : null,
     quiet: seen ? Math.max(now - Math.max(last, from), 0) : null,
     bonded: market.curve === null || market.pool !== null,
@@ -130,6 +135,7 @@ export function scoreSafety({ defaultFrozen, closeAuthority, forensics = null, m
     ...facts,
     // What nobody knows must not look safe.
     score: !backer && score <= LOOKS_SAFE && (market?.money ?? null) === null ? null : score,
+    high: market?.top ? { cap: market.top, back: market.back } : null,
     risks: found.slice(0, 8).map(({ name, says, bad }) => ({ name, says, bad })),
     forensics,
   };

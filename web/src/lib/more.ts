@@ -236,8 +236,11 @@ export function readSafetyReport(raw: unknown): SafetyReport | null {
       return name ? [{ name, says: text(one.says, 240), bad: one.bad === true }] : [];
     })
     .slice(0, 12);
+  const high = record(data.high);
+  const cap = number(high.cap, 0);
   return {
     score,
+    high: cap ? { cap, back: number(high.back, 0) } : null,
     locked: share(data.locked),
     lockKind,
     mintable: boolOrNull(data.mintable),
