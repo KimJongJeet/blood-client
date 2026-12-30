@@ -45,7 +45,7 @@ export function Repair() {
           rows={[
             ["Chosen", `Drawn at random from the ${HELPERS_NEAR} nearest nodes, ${HELPERS_NEW} every tick, until there are ${HELPERS}.`],
             ["Warmed up", `A newcomer first pings us and wants a pong. We knock ${KNOCKS} times at most. ${HELPERS_WARM} must be through with that before we begin.`],
-            ["Asked", "At most once a tick, about seven times a second. Of two drawn at random, the one that answers more often gets the question."],
+            ["Asked", "Once a tick at most, but again at once when its answer is in. That makes about 13 questions a second each. Of two drawn at random, the one that answers more often gets the question."],
             ["Heard", "Only a helper is listened to, and only with the number we gave it."],
             ["Let go", `When it answers less than half as often as the others, is too far away, or has served for ${seconds(SHIFT_NS) / 60} minutes. If our own line loses the answers, only ${seconds(SILENT_NS)} seconds of silence count against it. For ${seconds(AWAY_NS) / 60} minutes it is not asked again.`],
           ]}

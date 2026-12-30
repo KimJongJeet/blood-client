@@ -501,14 +501,6 @@ export function parseCompressedLookupResponse(
   };
 }
 
-export function buildZkCurlSnippet(method: ZkLookupMethod, query: string): string {
-  const safeVal = query.trim() || "11111111111111111111111111111111";
-  const key = method === "getCompressedAccountProof" ? "hash" : "address";
-  return `curl -s ${ZK_RPC_ENDPOINT} \\
-  -H "Content-Type: application/json" \\
-  -d '{"jsonrpc":"2.0","id":1,"method":"${method}","params":[{"${key}":"${safeVal}"}]}'`;
-}
-
 // --- PURE_TESTABLE_END ---
 
 const POLL_MS = 3_000;

@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ART, GRID } from "../src/lib/docs/art.ts";
 import { beside, CHAPTERS, chapterOf, groups, hrefOf, search } from "../src/lib/docs/chapters.ts";
+import { METHODS } from "../src/lib/methods.ts";
 import { HERE, STEPS } from "../src/lib/road.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -284,14 +285,17 @@ test("chapters/index.ts maps all 19 slugs in DRAWN and all 5 new chapter files m
 
 test("the steps of the roadmap: what is done stands first, one short sentence each, and every link leads somewhere", () => {
   assert.ok(HERE >= 1 && HERE < STEPS.length, "something is done, and something is to come");
-  STEPS.forEach(({ name, says, done, href }, i) => {
+  STEPS.forEach(({ name, says, done, href, shows }, i) => {
     assert.equal(done === true, i < HERE, `"${name}": the coach stands before the first lantern that does not burn`);
     assert.ok(name.trim() && says.trim(), "every step has a name and a sentence");
     assert.ok(says.split(/\s+/).length <= 12, `"${name}" is told in twelve words at most`);
     assert.ok(!done || href, `"${name}" is done, so one can go and see it`);
     if (href?.startsWith("/docs/")) assert.ok(chapterOf(href.slice(6)), `${href} is a chapter`);
     else if (href) assert.ok(existsSync(resolve(WEB_ROOT, "src/app", `.${href}`, "page.tsx")), `${href} is a page`);
+    if (shows) assert.ok(existsSync(resolve(WEB_ROOT, "src/app", `.${shows[0]}`, "route.ts")), `${shows[0]} is a route of ours`);
   });
+  assert.match(STEPS.find(({ name }) => name === "Own RPC")!.says, new RegExp(`^${METHODS.length} methods `), "as many methods as /rpc names");
+  assert.equal(STEPS.at(-1)!.name, "Launchpad", "it comes last");
 });
 
 test("every step has its lantern on the road, in the wide picture and in the narrow one", async () => {

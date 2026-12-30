@@ -13,8 +13,8 @@ const Part = partsOf("limits");
 const PING = 132;
 const PULL = 1174;
 const QUESTION = 160;
-/** Questions for shreds in a second, as measured. Every block takes them. */
-const ASKED = 3200;
+/** Questions for shreds in a second, as our own node asked them on 30 December 2026. Every block takes them. */
+const ASKED = 5400;
 
 export function Limits() {
   return (
@@ -92,7 +92,7 @@ export function Limits() {
           ]}
         />
         <P>
-          Nobody is pinged more than once a minute. The questions for shreds go to {HELPERS} helpers, about eight a second to each. No more than {count(WINDOW)} of them
+          Nobody is pinged more than once a minute. The questions for shreds go to {HELPERS} helpers, about 13 a second to each. No more than {count(WINDOW)} of them
           are on the road at once, so the first bar has an end too.
         </P>
       </Part>

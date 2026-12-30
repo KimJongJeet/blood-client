@@ -142,7 +142,7 @@ export function Gate() {
             </ul>
           </section>
         )}
-        <Links address={asked ? addressOf(asked) : ""} steps={steps} honest={honest?.steps ?? []} seen={seen} why={answer?.why ?? ""} />
+        {!none && <Links address={asked ? addressOf(asked) : ""} steps={steps} honest={honest?.steps ?? []} seen={seen} why={answer?.why ?? ""} />}
       </div>
 
       <Code text={codeOf(asked)} />

@@ -33,7 +33,7 @@ export function RoadStrip() {
           All steps <ArrowRight size={18} weight="bold" className="transition-transform group-hover:translate-x-1" />
         </Link>
       </div>
-      <div className="relative mt-5 h-[288px] overflow-hidden rounded-[18px] bg-black">
+      <div className="relative mt-5 h-[288px] xl:h-[304px] overflow-hidden rounded-[18px] bg-black">
         <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />
         <ol>
           {STEPS.map(({ name, done }, i) => {
@@ -41,8 +41,8 @@ export function RoadStrip() {
             return (
               <li
                 key={name}
-                style={{ "--x": percent(all.x), "--y": percent(all.y), "--tx": percent(near?.x ?? 0), "--ty": percent(near?.y ?? 0), "--row": i % 2 } as CSSProperties}
-                className={`absolute left-[var(--tx)] top-[calc(var(--ty)+22px)] -translate-x-1/2 whitespace-nowrap text-[16px] font-semibold leading-[22px] xl:left-[var(--x)] xl:top-[calc(var(--y)+26px+var(--row)*26px)] ${near ? "" : "max-xl:hidden"} ${done ? "text-white" : i === HERE ? "text-accent" : "text-white/70"}`}
+                style={{ "--x": percent(all.x), "--y": percent(all.y), "--tx": percent(near?.x ?? 0), "--ty": percent(near?.y ?? 0), "--row": i % 3 } as CSSProperties}
+                className={`absolute left-[var(--tx)] top-[calc(var(--ty)+22px)] -translate-x-1/2 whitespace-nowrap text-[16px] font-semibold leading-[22px] xl:left-[var(--x)] xl:top-[calc(var(--y)+24px+var(--row)*25px)] ${near ? "" : "max-xl:hidden"} ${done ? "text-white" : i === HERE ? "text-accent" : "text-white/70"}`}
               >
                 {name}
               </li>

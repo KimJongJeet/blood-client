@@ -75,7 +75,7 @@ import { verifyBloodProof } from "@bloodclient/verify";
 
 const signature = "the signature that you want to look up";
 // With the version in the address, no cache on the way answers with a proof of an older form.
-const proof = await fetch(`https://rpc.bloodclient.app/v1/proof/tx/${signature}?v=3`).then((r) => r.json());
+const proof = await fetch(`https://node.bloodclient.app/state/v1/proof/tx/${signature}?v=3`).then((r) => r.json());
 
 // Whose turn was this slot? Ask somebody who is not us, for example your own node.
 const leader = await fetch("http://localhost:8899", {
@@ -102,10 +102,10 @@ console.log(verdict.transaction.bytes);
 import { verifyBloodProof } from "@bloodclient/verify";
 
 // This takes our word for who the validators are.
-const epoch = await fetch("https://rpc.bloodclient.app/v1/proof/epoch").then((r) => r.json());
+const epoch = await fetch("https://node.bloodclient.app/state/v1/proof/epoch").then((r) => r.json());
 const trustedLeaders = (epoch.validators ?? []).map((v: { nodePubkey: string }) => v.nodePubkey);
 
-const proof = await fetch("https://rpc.bloodclient.app/v1/proof/block/latest").then((r) => r.json());
+const proof = await fetch("https://node.bloodclient.app/state/v1/proof/block/latest").then((r) => r.json());
 const verdict = await verifyBloodProof(proof, { trustedLeaders });
 
 if (!verdict.valid || verdict.trustLevel !== "trusted_pinned") {
@@ -121,11 +121,11 @@ import {
   verifyBloodProof,
 } from "@bloodclient/verify";
 
-const epoch = await fetch("https://rpc.bloodclient.app/v1/proof/epoch").then((r) => r.json());
+const epoch = await fetch("https://node.bloodclient.app/state/v1/proof/epoch").then((r) => r.json());
 const trustedLeaders = (epoch.validators ?? []).map((v: { nodePubkey: string }) => v.nodePubkey);
 
 const account = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-const accountProof = await fetch(`https://rpc.bloodclient.app/v1/proof/account/${account}`).then((r) => r.json());
+const accountProof = await fetch(`https://node.bloodclient.app/state/v1/proof/account/${account}`).then((r) => r.json());
 
 const verdict = await verifyBloodProof(accountProof, {
   trustedLeaders,

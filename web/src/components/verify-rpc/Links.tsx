@@ -32,15 +32,16 @@ export function Links({ address, steps, honest, seen, why }: Props) {
         </Row>
         {steps.map(({ id, name, values, differs }, i) => {
           const [state, next] = [states[i], states[i + 1]];
+          const two = state === "broken" ? differs : undefined;
           const before = honest.find((step) => step.id === id)?.values ?? [];
           const lies = ({ name, text }: Value) => state === "broken" && before.some((value) => value.name === name && value.text !== text);
           return (
             <Row key={id} picture={RINGS[state]} side={next && state !== "broken" ? SIDES[next === "dark" ? "dark" : "lit"] : undefined} name={name} dim={state === "dark"} tint={state === "broken" ? "text-accent" : ""}>
               {state === "broken" && <p className="py-1.5 text-[17px] leading-6 text-accent">{why}</p>}
               <dl>
-                {values.filter(({ text }) => text !== differs?.should && text !== differs?.is).map((value) => <Line key={`${value.name}${value.text}`} {...value} tint={lies(value) ? "text-accent" : ""} />)}
-                {state === "broken" && differs && <Line name="Should be" text={differs.should} />}
-                {state === "broken" && differs && <Line name="Is" text={differs.is} tint="text-accent" />}
+                {values.filter(({ text }) => text !== two?.should && text !== two?.is).map((value) => <Line key={`${value.name}${value.text}`} {...value} tint={lies(value) ? "text-accent" : ""} />)}
+                {two && <Line name="Should be" text={two.should} />}
+                {two && <Line name="Is" text={two.is} tint="text-accent" />}
               </dl>
               {id === "seal" && <p className="py-1.5 text-[16px] leading-6 text-white/60">Whose turn it was, our own node says.</p>}
             </Row>

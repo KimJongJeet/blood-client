@@ -8,22 +8,27 @@ export type Step = {
   done?: boolean;
   /** Where one can see it. */
   href?: string;
+  /** A number of ours that shows it: the route that gives it, its name there, and what it counts. */
+  shows?: readonly [route: "/api/explorer/overview" | "/api/bank" | "/api/replay", field: string, counts: string];
 };
 
 export const STEPS: readonly Step[] = [
-  { name: "Every block", says: "Our node reads each block of Solana and checks it.", done: true, href: "/verify" },
+  { name: "Every block", says: "Our node reads each block of Solana and checks it.", done: true, href: "/verify", shows: ["/api/explorer/overview", "passedBlocks", "blocks since its last start"] },
   { name: "Swap", says: "Trade coins here, straight from your own wallet.", done: true, href: "/" },
   { name: "Fast lane", says: "Your swap goes straight to whoever makes the next block.", done: true, href: "/docs/quic" },
-  { name: "Screener", says: "New coins, prices and charts, read out of the blocks.", done: true, href: "/screener" },
-  { name: "Explorer", says: "Look up any wallet, coin or transaction.", done: true, href: "/explorer" },
-  { name: "Shield", says: "Takes your swap past the bots that trade around it.", done: true, href: "/docs/jito-mev" },
-  { name: "Every account", says: "All balances of Solana lie on our own drives.", done: true, href: "/docs/svm-state" },
-  { name: "Own RPC", says: "Wallets and bots can ask our server instead of a company.", done: true, href: "/rpc" },
-  { name: "Every transaction", says: "Being built: we run each one ourselves and trust nobody's result.", href: "/replay" },
+  { name: "Screener", says: "New coins, prices and charts, read out of the blocks.", done: true, href: "/screener", shows: ["/api/explorer/overview", "svmTrades", "trades read"] },
+  { name: "Blood bank", says: "Every fee of $BLOOD buys $BLOOD back, all by itself.", done: true, href: "/bank", shows: ["/api/bank", "bought", "$BLOOD bought back"] },
+  { name: "Explorer", says: "Look up any wallet or coin, and every new transaction.", done: true, href: "/explorer" },
+  { name: "Shield", says: "Through Jito, past the bots that trade around your swap.", done: true, href: "/docs/jito-mev" },
+  { name: "Every account", says: "All balances of Solana lie on our own server.", done: true, href: "/docs/svm-state", shows: ["/api/explorer/overview", "accounts", "accounts"] },
+  { name: "Own RPC", says: "71 methods for wallets and bots, answered by our own server.", done: true, href: "/rpc" },
+  { name: "Proofs", says: "Ask our node for a proof, and your browser checks it.", done: true, href: "/verify-rpc" },
+  { name: "Every transaction", says: "Being built: we run each one, votes too, and need nobody's result.", href: "/replay", shows: ["/api/replay", "ran", "run so far"] },
   { name: "Voting", says: "Later our node votes on every block, as Solana's validators do." },
   { name: "Closer to you", says: "More servers, one of them near you, so everything loads faster." },
   { name: "Limit orders", says: "Will buy or sell by itself once your price is there." },
   { name: "Copy trading", says: "Will follow a wallet and trade whenever it trades." },
+  { name: "Launchpad", says: "Last of all: start a coin of your own here." },
 ];
 
 /** Where we are: the first lantern that does not burn yet. */

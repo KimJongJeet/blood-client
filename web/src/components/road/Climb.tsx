@@ -6,6 +6,7 @@ import Link from "next/link";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { Road } from "@/lib/climb";
 import { useFeed } from "@/lib/feed";
+import { count } from "@/lib/format";
 import { HERE, STEPS } from "@/lib/road";
 import { WAYS } from "@/lib/way";
 import { Panorama } from "../Panorama";
@@ -13,6 +14,31 @@ import { Panorama } from "../Panorama";
 /** From the foot of a lantern to the end of its name, for the three sizes in the wide picture. */
 const NAMED = [42, 48, 54];
 const percent = (part: number) => `${(part * 100).toFixed(2)}%`;
+const ROUTES = [...new Set(STEPS.flatMap(({ shows }) => shows?.[0] ?? []))];
+
+/** The numbers that show the steps, by the names of these, asked for every ten seconds while somebody looks. */
+function useNumbers(): Record<string, number> {
+  const [numbers, setNumbers] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const read = () => {
+      if (document.hidden) return;
+      for (const route of ROUTES) {
+        fetch(route)
+          .then((answer) => (answer.ok ? answer.json() : {}))
+          .then((found: Record<string, unknown>) => {
+            const ours = STEPS.flatMap(({ name, shows }) => (shows?.[0] === route && Number(found[shows[1]]) >= 1 ? [[name, Math.floor(Number(found[shows[1]]))]] : []));
+            setNumbers((now) => ({ ...now, ...Object.fromEntries(ours) }));
+          })
+          // The next round asks again.
+          .catch(() => {});
+      }
+    };
+    read();
+    const timer = setInterval(read, 10_000);
+    return () => clearInterval(timer);
+  }, []);
+  return numbers;
+}
 
 /** The whole page: a road with a lantern for every step. Whoever points at one reads what it is about, on a phone right
  *  under it, and one that burns leads to the thing itself. */
@@ -21,6 +47,7 @@ export function Climb() {
   const [open, setOpen] = useState(HERE);
   const [tapped, setTapped] = useState<number | null>(null);
   const { live } = useFeed();
+  const numbers = useNumbers();
   const passed = useRef<number | null>(null);
 
   useEffect(() => void (road.calm = matchMedia("(prefers-reduced-motion: reduce), (width < 64rem)").matches), [road]);
@@ -38,7 +65,7 @@ export function Climb() {
 
   return (
     // The road needs a high room under the words on a phone.
-    <div className="[container-type:inline-size] max-lg:[&>header>div>div:last-child]:h-[920px] sm:max-lg:[&>header>div>div:last-child]:h-[1040px]">
+    <div className="[container-type:inline-size] max-lg:[&>header>div>div:last-child]:h-[1060px] sm:max-lg:[&>header>div>div:last-child]:h-[1180px]">
       <Panorama
         title="Roadmap"
         lead="Every lantern that burns is done."
@@ -73,7 +100,7 @@ export function Climb() {
                   style={{ top: `calc(${percent(WAYS.tall.lanterns[tapped].y)} + 48px)` }}
                   className="absolute inset-x-0 z-10 rounded-[14px] border border-white/20 bg-black p-5"
                 >
-                  <Said step={tapped} />
+                  <Said step={tapped} number={numbers[STEPS[tapped].name]} />
                   {STEPS[tapped].href && (
                     <Link href={STEPS[tapped].href} className="mt-3 inline-flex h-11 items-center gap-2 text-[17px] font-semibold text-accent">
                       Open it <ArrowRight size={18} weight="bold" />
@@ -85,10 +112,10 @@ export function Climb() {
           </ol>
         }
       >
-        <div aria-live="polite" className="lg:min-h-[150px]">
+        <div aria-live="polite" className="lg:min-h-[200px]">
           <AnimatePresence mode="wait" initial={false}>
             <motion.div key={open} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ duration: 0.12 }}>
-              <Said step={open} />
+              <Said step={open} number={numbers[STEPS[open].name]} />
             </motion.div>
           </AnimatePresence>
         </div>
@@ -97,11 +124,17 @@ export function Climb() {
   );
 }
 
-function Said({ step }: { step: number }) {
+function Said({ step, number }: { step: number; number?: number }) {
+  const { name, says, shows } = STEPS[step];
   return (
     <>
-      <h2 className="font-display text-[28px] leading-[1.12] sm:text-[32px]">{STEPS[step].name}</h2>
-      <p className="mt-2 max-w-[27ch] text-pretty text-[18px] leading-[1.5] text-white/80">{STEPS[step].says}</p>
+      <h2 className="font-display text-[28px] leading-[1.12] sm:text-[32px]">{name}</h2>
+      <p className="mt-2 max-w-[27ch] text-pretty text-[18px] leading-[1.5] text-white/80">{says}</p>
+      {shows && (
+        <p className={`mt-4 flex flex-wrap items-baseline gap-x-2.5 text-[17px] text-white/65 ${number ? "" : "opacity-0"}`}>
+          <span className="figures text-[30px] text-white">{count(number ?? 0)}</span> {shows[2]}
+        </p>
+      )}
     </>
   );
 }
