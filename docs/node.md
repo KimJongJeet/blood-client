@@ -553,12 +553,13 @@ The 225 tests run with `npm test`:
 | 26 December 2026 | The roster next to `getClusterNodes` | 3,678 nodes were in both lists, every one with the same version |
 | 27 December 2026 | A small server in Frankfurt with eight shared CPUs, the first ten minutes | 2,461 blocks in a row, none missed, none refused |
 | | 209 blocks next to the cluster's own record | All had the same parent, leader and number of transactions. Half were checked within 0.28 s of the leader's timestamp, nine in ten within 0.36 s, the slowest took 0.49 s |
-| | Load on that server | 3,200 questions a second, 4.2 MB/s in, 0.67 MB/s out, 31% of one core, 11 MB of memory |
+| | Load on that server | 3,200 questions a second, 4.2 MB/s in, 0.67 MB/s out, 31% of one core |
 | 27 December 2026 | A PC behind a line of 5 MB/s, 216 blocks next to the cluster's own record | All had the same parent, leader and number of transactions and signatures. Half were checked within 0.72 s of the leader's timestamp |
-| | Load on that PC | 2,700 questions and 1,900 signatures a second, 17% of one core, 11 MB of memory |
+| | Load on that PC | 2,700 questions and 1,900 signatures a second, 17% of one core |
 | 28 December 2026 | Coins next to the cluster's own record | In 155 blocks 22 of 23 coins, each in the right slot. The launch of the other one had failed. 3,255 of 3,255 transactions that named the busiest coin in 25 seconds |
 | | Time for the coins | 0.25 ms for the captured block with its 247 transactions while 2,000 coins have a place, up to 0.6 ms if all of it names one coin. 0.4 ms for the page of one coin |
 | 30 December 2026 | Our server in Amsterdam, 68 minutes with Turbine and repair together | 18,664 blocks in a row, none missed, none refused. The list of leaders was right for every one of them |
 | | What came in | 3,100 shreds a second over Turbine, and 1,700 a second worked out from coding shreds. 5,400 questions a second besides |
+| | Memory, after two and a half hours | 1.6 GiB. 1 GiB of it are the blocks of the last minutes, which it keeps for a state server that was away (`TAP_KEEP_MB`) |
 
 A line that carries less than the blocks need fills the lane, and the node leaves blocks out.

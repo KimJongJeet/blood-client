@@ -108,12 +108,12 @@ export function Limits() {
         />
         <P>
           All of it runs on one machine in Amsterdam, an AMD Ryzen 9 7950X with 124 GiB of memory and two NVMe drives. This is what it took on 30 December
-          2026, with everybody&apos;s questions on top. The node held 1.2 GiB, most of it the blocks of the last minutes for those who come late. The engine held
+          2026, with everybody&apos;s questions on top. The node held 1.6 GiB, 1 GiB of it the blocks of the last minutes for those who come late. The engine held
           7 GiB, the accounts 34 GiB, and most of that is there to answer faster.
         </P>
         <P>
-          The node alone needs far less. In its first days, on a small machine in Frankfurt, it read 2,207 blocks in a row without missing one, half a second
-          behind the leader at most, with 31% of a core and 11 MB. 209 of them were compared with Solana&apos;s own record, and all were the same.
+          In its first days, on a small machine in Frankfurt, the node read 2,207 blocks in a row without missing one, half a second behind the leader at most,
+          with 31% of a core. 209 of them were compared with Solana&apos;s own record, and all were the same.
         </P>
         <Buffer rows={[["Linux as it comes", "208 KB", 18], ["With a wider room", "8 MB", 0]]} />
         <P>

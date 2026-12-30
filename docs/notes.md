@@ -118,7 +118,6 @@ On 27 December we compared blocks with what the cluster has on record. The times
 | Questions a second | 3,200, of which 99% were answered | 2,700 |
 | Traffic in | 4.2 MB/s | 3.3 MB/s |
 | Load | 31% of a core | 17% of a core |
-| Memory | 11 MB | 11 MB |
 
 On the PC we compared the number of signatures as well, and it was the same in all 216. On the server nine in ten blocks were done within 0.36 s, and the slowest took 0.49 s. Traffic out was 0.67 MB/s there, nearly all of it questions.
 
