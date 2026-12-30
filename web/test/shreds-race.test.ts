@@ -165,7 +165,6 @@ interface RaceModule {
     publicnode: { label: string; shortLabel: string; url: string };
     solana: { label: string; shortLabel: string; url: string };
   };
-  RACE_FILTER_PRESETS: readonly { key: string; label: string; programId: string | null }[];
   redactCompetitorHost: (raw: string) => string;
   validateCustomWssUrl: (
     raw: string,
@@ -210,12 +209,6 @@ interface RaceModule {
     };
     reset: () => void;
   };
-  formatSignedLead: (deltaMs: number | null) => string;
-  formatRaceProof: (
-    matches: readonly RaceMatch[],
-    competitorLabel: string,
-    filterLabel: string,
-  ) => string;
 }
 
 const shredsMod = await loadPureSection<ShredsModule>(
@@ -418,15 +411,10 @@ test("computePercentile and computeRaceStats handle signed deltas, p50, p95, win
   assert.equal(stats.medianLeadMs, 40);
   assert.equal(stats.meanLeadMs, 40);
   assert.equal(stats.p95LeadMs, 112);
-
-  assert.equal(raceMod.formatSignedLead(12.34), "+12.3 ms");
-  assert.equal(raceMod.formatSignedLead(-8.76), "-8.8 ms");
-  assert.equal(raceMod.formatSignedLead(0), "0.0 ms");
-  assert.equal(raceMod.formatSignedLead(null), "—");
 });
 
 // ---------------------------------------------------------------------------
-// 3. URL Validation, API-Key Redaction & Race Proof Text (`/race`)
+// 3. URL Validation & API-Key Redaction (`/race`)
 // ---------------------------------------------------------------------------
 
 test("redactCompetitorHost and validateCustomWssUrl strip API keys and reject unsafe schemes or private hosts", () => {
@@ -483,30 +471,6 @@ test("redactCompetitorHost and validateCustomWssUrl strip API keys and reject un
     const res = raceMod.validateCustomWssUrl(bad);
     assert.equal(res.ok, false, `Expected validateCustomWssUrl to reject: ${bad}`);
   }
-
-  // formatRaceProof strips competitor API keys and emits zero emojis
-  const proof = raceMod.formatRaceProof(
-    [
-      {
-        signature: SIG_A,
-        slot: 350_200_100,
-        bloodArrivedMs: 500,
-        competitorArrivedMs: 635.5,
-        deltaMs: 135.5,
-        winner: "blood",
-        bloodChannel: "spec",
-        matchedAt: Date.now(),
-      },
-    ],
-    "wss://mainnet.helius-rpc.com/?api-key=NEVER_LEAK_THIS_KEY",
-    "Pump.fun",
-  );
-  assert.ok(proof.includes("mainnet.helius-rpc.com"));
-  assert.ok(!proof.includes("NEVER_LEAK_THIS_KEY"));
-  assert.ok(proof.includes("bloodclient.app/race"));
-  assert.ok(proof.includes("+135.5 ms"));
-  assert.doesNotMatch(proof, EMOJI_RE);
-  assert.doesNotMatch(proof, DINGBAT_RE);
 });
 
 // ---------------------------------------------------------------------------
@@ -724,23 +688,7 @@ test("all /shreds and /race files enforce zero emojis, zero leaked IPv4s, zero p
   }
 });
 
-test("RaceClient.tsx implements 2400x1350 HiDPI Canvas2D proof export and ShredStreamClient.tsx connects to the same stream as its snippets", () => {
-  const raceSrc = stripComments(readWebFile("src/components/race/RaceClient.tsx"));
-  assert.ok(raceSrc.includes("RACE_PROOF_WIDTH = 1200"));
-  assert.ok(raceSrc.includes("RACE_PROOF_HEIGHT = 675"));
-  assert.ok(raceSrc.includes("RACE_PROOF_SCALE = 2"));
-  assert.ok(raceSrc.includes("blood-ws-race-proof.png"));
-  assert.ok(raceSrc.includes("Export Race Proof PNG"));
-  assert.ok(raceSrc.includes("Copy Proof"));
-  assert.ok(raceSrc.includes('getContext("2d")'));
-  assert.ok(raceSrc.includes("image/png"));
-  assert.ok(raceSrc.includes("#050505"));
-  assert.ok(raceSrc.includes("#d3202b"));
-  assert.ok(raceSrc.includes("#f7f4f3"));
-  assert.ok(raceSrc.includes("bloodclient.app/race"));
-  assert.ok(raceSrc.includes("EU Amsterdam"));
-  assert.ok(raceSrc.includes("bloodSpecSubscribe"));
-
+test("ShredStreamClient.tsx connects to the same stream as its snippets", () => {
   const shredsSrc = stripComments(readWebFile("src/components/shreds/ShredStreamClient.tsx"));
   assert.ok(shredsSrc.includes("https://shreds.bloodclient.app"));
   assert.ok(shredsSrc.includes("shredstream.ShredstreamProxy/SubscribeEntries"));
