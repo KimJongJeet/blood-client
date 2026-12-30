@@ -7,6 +7,7 @@ import {
   type BloodProofVerificationResult,
   computeAccountCommitmentV2,
   computeBlockId,
+  computeCompressedAccountHash,
   decodeBase58,
   decodeBase64,
   decodeHex,
@@ -17,11 +18,14 @@ import {
   type EntrySetInput,
   extractBlockIdBranch,
   extractMerkleBranch,
+  keccak256,
   MERKLE_STEP_BYTES,
   merkleTreeNode,
   parseSolanaDataShred,
   parseSolanaTransaction,
+  poseidonHash,
   PROOF_TIERS,
+  readStateTreeRoots,
   sha256,
   shredLeafHash,
   SOLANA_DATA_SHRED_HEADER_LEN,
@@ -383,6 +387,11 @@ async function proveTransaction(
     return proveWithShreds(block, transaction, firstShred - 1, firstShred + Math.floor(lastByte / block.room));
   }
   throw new Error("The transaction is not in this block.");
+}
+
+/** A real compressed account, one that waits in a queue, and a small tree, as state/src/rpc/compressed.rs tells them. */
+async function compressedAccounts(): Promise<any> {
+  return JSON.parse(await readFile(new URL("./fixtures/compressed-accounts.json", import.meta.url), "utf8"));
 }
 
 /** The step of a verdict that failed, and why. */
@@ -1529,6 +1538,196 @@ test("SECURITY: fail-closed authority pinning, epoch root pinning, and 09a6eca o
   );
   assert.equal(emptyRes.valid, false);
   assert.equal(emptyRes.trustLevel, "untrusted_rejected");
+});
+
+test("POSEIDON AND KECCAK: what WebCrypto does not have gives what other implementations give", () => {
+  const number = (value: number): Uint8Array => decodeHex(value.toString(16).padStart(64, "0"));
+  // circomlib, and Solana's own example.
+  const poseidon: [Uint8Array[], string][] = [
+    [[number(1)], "29176100eaa962bdc1fe6c654d6a3c130e96a4d1168b33848b897dc502820133"],
+    [[number(1), number(2)], "115cc0f5e7d690413df64c6b9662e9cf2a3617f2743245519e19607a4417189a"],
+    [[1, 2, 3, 4].map(number), "299c867db6c1fdd79dcefa40e4510b9837e60ebb1ce0663dbaa525df65250465"],
+    [
+      [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)],
+      "0d54e1938f8a8c1c7deb5e0355f26319207b84fe9ca2ce1b26e735c829821990",
+    ],
+  ];
+  for (const [inputs, hash] of poseidon) assert.equal(encodeHex(poseidonHash(...inputs)), hash);
+  const order = decodeHex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001");
+  assert.throws(() => poseidonHash(order), /not a number of the BN254 field/);
+  assert.throws(() => poseidonHash(new Uint8Array(31)), /not a number of the BN254 field/);
+  assert.throws(() => poseidonHash(), /one to seven inputs/);
+  assert.throws(() => poseidonHash(...Array.from({ length: 8 }, () => number(1))), /one to seven inputs/);
+
+  // OpenSSL, around the length of a block.
+  const keccak: [number, string][] = [
+    [0, "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"],
+    [3, "f84a97f1f0a956e738abd85c2e0a5026f8874e3ec09c8f012159dfeeaab2b156"],
+    [135, "cbdfd9dee5faad3818d6b06f95a219fd290b0e1706f6a82e5a595b9ce9faca62"],
+    [136, "7ce759f1ab7f9ce437719970c26b0a66ff11fe3e38e17df89cf5d29c7d7f807e"],
+    [137, "ac73d4fae68b8453f764007c1a20ce95994187861f0c3227a3a8e99a73a3b1db"],
+    [272, "8e2476e65823b24d96ebe239f2c1534cdf763e689e2410c3b1cb0c74e6177bfc"],
+  ];
+  for (const [length, hash] of keccak) {
+    assert.equal(encodeHex(keccak256(Uint8Array.from({ length }, (_, i) => i % 251))), hash, `${length} bytes`);
+  }
+});
+
+test("COMPRESSED ACCOUNT: a real one is followed from its data to the root of its tree, and the root has to be pinned", async () => {
+  const { proof } = await compressedAccounts();
+  const { onchainRoot } = proof.poseidonProof;
+  const verdict = await verifyBloodProof(proof, { trustedOnchainRoots: [new Uint8Array(32), onchainRoot] });
+  assert.equal(verdict.valid, true, failure(verdict));
+  assert.equal(verdict.trustLevel, "trusted_pinned");
+  assert.equal(verdict.tier, PROOF_TIERS.L1_POSEIDON_MERKLE_PROOF);
+  assert.deepEqual(
+    verdict.checks.map((check) => check.name),
+    ["compressed_account_data", "compressed_account_leaf", "poseidon_state_root", "trusted_poseidon_root"],
+  );
+
+  // Without a root, or with another one, nobody says whose root it is.
+  const otherRoot = flipBase58Bit(onchainRoot, 31);
+  for (const options of [undefined, { trustedOnchainRoots: [] }, { trustedOnchainRoots: [otherRoot] }]) {
+    const refused = await verifyBloodProof(proof, options);
+    assert.equal(refused.valid, false);
+    assert.equal(refused.trustLevel, "untrusted_rejected");
+    assert.match(failure(refused), /^trusted_poseidon_root: UNTRUSTED_SIGNER/);
+  }
+  const selfSigned = await verifyBloodProof(proof, { allowUntrustedSelfSigned: true });
+  assert.equal(selfSigned.trustLevel, "untrusted_self_signed");
+
+  // The account can be shown without its data, but then it is said.
+  const { data: _, ...withoutBytes } = proof.compressedAccount.data;
+  const short = { ...proof, compressedAccount: { ...proof.compressedAccount, data: withoutBytes } };
+  const shortVerdict = await verifyBloodProof(short, { trustedOnchainRoots: [onchainRoot] });
+  assert.equal(shortVerdict.valid, true, failure(shortVerdict));
+  assert.match(shortVerdict.checks[0].detail, /only their hash is proven/);
+});
+
+test("AUTOMATED FIELD-MUTATION LOOP: every top-level & nested field of a compressed account is bound", async () => {
+  const { proof } = await compressedAccounts();
+  const options = { trustedOnchainRoots: [proof.poseidonProof.onchainRoot], allowUntrustedSelfSigned: true };
+  const free = { ...proof, unverified: { slot: 0, note: "anything" } };
+  assert.equal((await verifyBloodProof(free, options)).valid, true);
+
+  const key = (text: string): string => flipBase58Bit(text, 9);
+  // By the name of each part, what is changed in it.
+  const mutations: Record<string, Record<string, (value: any) => unknown>> = {
+    "": {
+      proofVersion: () => 2,
+      tier: () => PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF,
+      kind: () => "account",
+      compressedAccount: () => null,
+      poseidonProof: () => undefined,
+    },
+    compressedAccount: {
+      hash: key,
+      tree: key,
+      leafIndex: (value) => value + 1,
+      owner: key,
+      lamports: (value) => String(BigInt(value) + 1n),
+      address: () => encodeBase58(new Uint8Array(32).fill(3)),
+      data: () => null,
+    },
+    "compressedAccount.data": {
+      discriminatorHex: (value) => flipHexBit(value, 3),
+      dataHash: key,
+      data: (value) => encodeBase64(flipBit(decodeBase64(value), 64)),
+    },
+    poseidonProof: {
+      siblings32B: (value) => value.with(20, key(value[20])),
+      onchainRoot: key,
+    },
+  };
+  for (const [part, fields] of Object.entries(mutations)) {
+    const partOf = (bundle: any) => (part ? part.split(".").reduce((at, name) => at[name], bundle) : bundle);
+    const names = Object.keys(partOf(proof)).filter((name) => name !== "unverified");
+    assert.deepEqual(names.toSorted(), Object.keys(fields).toSorted(), `fields of "${part}"`);
+    for (const [name, change] of [...Object.entries(fields), ["added", () => 1] as const]) {
+      const clone = structuredClone(proof);
+      partOf(clone)[name] = change(partOf(clone)[name]);
+      const verdict = await verifyBloodProof(clone, options);
+      assert.equal(verdict.valid, false, `changing ${part}.${name} has to be noticed`);
+      if (name === "added") assert.match(failure(verdict), /UNKNOWN_UNSIGNED_FIELD/);
+    }
+  }
+
+  const refused = async (change: (clone: any) => void, why: RegExp): Promise<void> => {
+    const clone = structuredClone(proof);
+    change(clone);
+    assert.match(failure(await verifyBloodProof(clone, options)), why);
+  };
+  // Every byte of the data counts, also those that say that a token is frozen or has a delegate.
+  const data = decodeBase64(proof.compressedAccount.data.data);
+  for (let at = 0; at < data.byteLength; at += 1) {
+    const changed = encodeBase64(flipBit(data, at));
+    await refused(({ compressedAccount }) => (compressedAccount.data.data = changed), /^compressed_account_data: NOT_PROVEN/);
+  }
+  // A way that is too short or too long, and a leaf beside the tree that would lead to the same root.
+  await refused(({ poseidonProof }) => poseidonProof.siblings32B.pop(), /A tree of 25 levels has no leaf 60124244/);
+  await refused(({ poseidonProof }) => poseidonProof.siblings32B.push(encodeBase58(new Uint8Array(32))), /does not lead/);
+  await refused(({ poseidonProof }) => (poseidonProof.siblings32B = []), /siblings32B has to be the list/);
+  await refused(({ compressedAccount }) => (compressedAccount.leafIndex += 2 ** 26), /does not give its hash/);
+  await refused(({ compressedAccount }) => (compressedAccount.leafIndex += 2 ** 32), /u32 value out of range/);
+  // The slot at which our node looked is nothing that the proof shows.
+  await refused((clone) => (clone.slot = clone.unverified.slot), /UNKNOWN_UNSIGNED_FIELD: Top-level field\(s\) \[slot\]/);
+});
+
+test("FORGERY: a compressed account that somebody makes up leads to a root that no tree has had", async () => {
+  const { proof } = await compressedAccounts();
+  const options = { trustedOnchainRoots: [proof.poseidonProof.onchainRoot] };
+  const forged = structuredClone(proof);
+  const { compressedAccount: account, poseidonProof: way } = forged;
+  // A hundred times the amount, with the hash of the data, the leaf and the root that belong to it.
+  const data = decodeBase64(account.data.data);
+  writeU64LE(data, 64, Buffer.from(data).readBigUInt64LE(64) * 100n);
+  account.data.data = encodeBase64(data);
+  assert.match(failure(await verifyBloodProof(forged, options)), /^compressed_account_data: NOT_PROVEN/);
+  const inField = (bytes: Uint8Array): Uint8Array => {
+    const hash = keccak256(Uint8Array.of(...bytes, 255));
+    hash[0] = 0;
+    return hash;
+  };
+  const amount = new Uint8Array(32);
+  amount.set(data.subarray(64, 72), 24);
+  account.data.dataHash = encodeBase58(
+    poseidonHash(inField(data.subarray(0, 32)), inField(data.subarray(32, 64)), amount),
+  );
+  assert.match(failure(await verifyBloodProof(forged, options)), /^compressed_account_leaf: /);
+  account.hash = encodeBase58(computeCompressedAccountHash(account));
+  assert.match(failure(await verifyBloodProof(forged, options)), /^poseidon_state_root: /);
+  let node = decodeBase58(account.hash);
+  way.siblings32B.forEach((sibling: string, level: number) => {
+    const isRight = Math.floor(account.leafIndex / 2 ** level) % 2 === 1;
+    node = isRight ? poseidonHash(decodeBase58(sibling), node) : poseidonHash(node, decodeBase58(sibling));
+  });
+  way.onchainRoot = encodeBase58(node);
+  const verdict = await verifyBloodProof(forged, options);
+  assert.equal(verdict.trustLevel, "untrusted_rejected");
+  assert.match(failure(verdict), /^trusted_poseidon_root: UNTRUSTED_SIGNER/);
+  assert.equal(verdict.checks.filter((check) => check.ok).length, 3);
+});
+
+test("COMPRESSED ACCOUNT: the roots of a tree are read out of its account, and only out of one of Light's own", async () => {
+  const { tree, root, waiting } = await compressedAccounts();
+  const roots = readStateTreeRoots(tree).map(encodeBase58);
+  assert.equal(roots[0], root);
+  assert.ok(roots.length > 1 && !roots.slice(1).includes(root), roots.join(", "));
+
+  const data = decodeBase64(tree.data);
+  const refused = (account: { owner: string; data: Uint8Array }, why: RegExp): void => {
+    assert.throws(() => readStateTreeRoots(account), why);
+  };
+  refused({ owner: flipBase58Bit(tree.owner), data }, /not a state tree of Light/);
+  // Another kind of account, and a tree that somebody else has made in the same program.
+  refused({ owner: tree.owner, data: flipBit(data, 0) }, /not a state tree of Light/);
+  refused({ owner: tree.owner, data: flipBit(data, 8) }, /not a state tree of Light/);
+  refused({ owner: tree.owner, data: data.subarray(0, 300) }, /cut off/);
+  refused({ owner: tree.owner, data: data.subarray(0, 500) }, /cut off/);
+
+  // One in a tree that is filled in batches: its numbers are written the other way round.
+  assert.equal(encodeBase58(computeCompressedAccountHash(waiting, true)), waiting.hash);
+  assert.notEqual(encodeBase58(computeCompressedAccountHash(waiting)), waiting.hash);
 });
 
 test("CROSS-LANGUAGE PARITY: BLOOD_ACCOUNT_STATE_V2 and BLOOD_PROOF_RECEIPT_V2 match state/src/proof.rs bit-for-bit", async () => {

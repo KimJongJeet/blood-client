@@ -2,7 +2,8 @@
  * @bloodclient/verify — Zero-dependency Browser & Node 22+/24+ Cryptographic Verifier SDK.
  *
  * Uses strictly standard WebCrypto (`crypto.subtle` SHA-256 + Ed25519) and a pure
- * Base58/Hex/Base64 codec. Zero npm dependencies.
+ * Base58/Hex/Base64 codec, and for the compressed accounts of Light its own Poseidon and
+ * Keccak-256, which WebCrypto does not have. Zero npm dependencies.
  *
  * Cryptographic honesty & fail-closed security model:
  * - Tier 1 (`L1_CRYPTOGRAPHIC_PROOF`): Block & transaction proofs anchored to leader-signed
@@ -13,8 +14,10 @@
  *   Proven is that a transaction is IN THE BLOCK that this leader has sealed for this slot. Not
  *   proven is that it succeeded (failed transactions are in blocks too), nor that the cluster
  *   has kept the block.
- * - Tier 1 (`L1_POSEIDON_MERKLE_PROOF`): Light Protocol compressed accounts with canonical
- *   V2 BN254 Poseidon Merkle path + 128B BN254 Groth16 proof + pinned on-chain roots.
+ * - Tier 1 (`L1_POSEIDON_MERKLE_PROOF`): Compressed accounts of Light. The leaf is computed from
+ *   what the account holds, and from the leaf the root of its state tree (Poseidon over BN254).
+ *   Whose root that is, only the account of the tree says: read it from another node
+ *   (`readStateTreeRoots`) and pin its roots (`trustedOnchainRoots`).
  * - Tier 2 (`FRAUD_PROVABLE_ATTESTATION`): Raw L1 Solana account reads. Reconstructs BOTH
  *   `BLOOD_ACCOUNT_STATE_V2` (`accountHash`) and `BLOOD_PROOF_RECEIPT_V2` (`payloadHash`)
  *   from the proof's own user-visible fields and verifies the pinned Blood Ed25519 signature
@@ -59,6 +62,12 @@ export const SOLANA_DATA_SHRED_SIZE = 1203;
 export const SOLANA_SHRED_SEAL_LEN = 64;
 export const SOLANA_DATA_SHRED_HEADER_LEN = 88;
 export const SOLANA_FEC_SET_DATA_SHREDS = 32;
+
+/** The program that keeps the trees of Light, and the owner of their accounts. */
+export const LIGHT_COMPRESSION_PROGRAM_ID = "compr6CUsB5m2jS4Y3831ztGSTnDpnKJTKS95d64XVq";
+/** The authority that all trees of Light name. Who has a tree of his own there can put into it whatever he likes. */
+const LIGHT_TREE_AUTHORITY = "24rt4RgeyjUCWGS2eF7L7gyNMuz6JWdqYpAvb1KRoHxs";
+const LIGHT_STATE_TREE_DISCRIMINATOR = "ac2bacba1d49db54";
 
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const EMPTY_SHA256_HEX = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -1377,6 +1386,7 @@ export type BloodProofTrustLevel =
 /** The form that block and transaction proofs have, and the one that account receipts have. */
 export const BLOCK_PROOF_VERSION = 3;
 export const ACCOUNT_PROOF_VERSION = 2;
+export const COMPRESSED_PROOF_VERSION = 1;
 /** The form that block and transaction proofs had before. It is refused as `not_proven`. */
 const OLD_BLOCK_PROOF_VERSION = 2;
 /** The detail of a check that ends in `not_proven` begins like this. */
@@ -1407,7 +1417,8 @@ export interface VerifyBloodProofOptions {
    */
   trustedEpochValidatorSetRoot?: BytesInput;
   /**
-   * Optional pinned Light Protocol on-chain Poseidon state roots for `compressed_account` proofs.
+   * Pinned roots of the state tree of a `compressed_account` proof. `readStateTreeRoots` reads them out of the
+   * account of the tree. Ask another node for that account than the one that made the proof.
    */
   trustedOnchainRoots?: readonly BytesInput[];
   /**
@@ -1447,11 +1458,32 @@ export interface BloodProofReceiptV2Input {
   timestampMs: U64Input;
 }
 
+/** A compressed account of Light. All of it goes into its leaf. */
+export interface CompressedAccountInput {
+  hash: BytesInput;
+  /** Its state tree. Compare it with the trees that you know. */
+  tree: BytesInput;
+  leafIndex: number;
+  owner: BytesInput;
+  lamports: U64Input;
+  address?: BytesInput | null;
+  data?: CompressedDataInput | null;
+}
+
+export interface CompressedDataInput {
+  discriminatorHex: string;
+  /** The program that owns the account has made it of the data. */
+  dataHash: BytesInput;
+  /** The data themselves (raw, or Base64). Without them only their hash is proven. */
+  data?: Uint8Array | string;
+}
+
 export interface BloodProofBundle {
   proofVersion?: number;
   tier?: BloodProofTier | string;
   kind: "block" | "blockhash" | "transaction" | "tx" | "account" | "compressed_account";
-  slot: U64Input;
+  /** Of all but a compressed account. Nothing in its proof says at which slot its tree had the root. */
+  slot?: U64Input;
 
   // Tier-1 Block / Tx fields
   blockId?: BytesInput;
@@ -1505,15 +1537,12 @@ export interface BloodProofBundle {
   l1BlockAnchor?: Omit<BloodProofBundle, "l1BlockAnchor"> | null;
   receipt?: BloodProofReceiptV2Input;
 
-  // Tier-1 Light Protocol Poseidon proof
+  // Tier-1 compressed account of Light
+  compressedAccount?: CompressedAccountInput;
+  /** The nodes beside the way from the leaf up to the root, the lowest first. */
   poseidonProof?: {
-    stateTree: string;
-    computedRoot: BytesInput;
-    onchainRoot: BytesInput;
-    leafHash: BytesInput;
-    leafIndex: number;
     siblings32B: readonly BytesInput[];
-    groth16Proof128B?: BytesInput;
+    onchainRoot: BytesInput;
   };
 
   /** Explicitly isolated unsigned decorative / diagnostic metadata (ignored by verifier). */
@@ -1618,12 +1647,24 @@ const ALLOWED_COMPRESSED_KEYS = new Set([
   "proofVersion",
   "tier",
   "kind",
-  "slot",
+  "compressedAccount",
   "poseidonProof",
-  "epochValidatorSetRoot",
-  "epochInclusionProof",
   "unverified",
 ]);
+
+const ALLOWED_COMPRESSED_ACCOUNT_KEYS = new Set([
+  "hash",
+  "tree",
+  "leafIndex",
+  "owner",
+  "lamports",
+  "address",
+  "data",
+]);
+
+const ALLOWED_COMPRESSED_DATA_KEYS = new Set(["discriminatorHex", "dataHash", "data"]);
+
+const ALLOWED_POSEIDON_KEYS = new Set(["siblings32B", "onchainRoot"]);
 
 const ALLOWED_SHRED_LEAF_KEYS = new Set([
   "slot",
@@ -1865,11 +1906,328 @@ async function verifyTransactionInBlock(
   }
 }
 
+// ============================================================================
+// Compressed Accounts of Light
+// ============================================================================
+
+/** The order of BN254. Poseidon counts with the numbers below it. */
+const FIELD_ORDER = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001n;
+const FULL_ROUNDS = 8;
+/** By the number of inputs, from one on. */
+const PARTIAL_ROUNDS = [56, 57, 56, 60, 60, 63, 64];
+
+interface PoseidonConstants {
+  rounds: bigint[];
+  matrix: bigint[][];
+}
+
+const POSEIDON_CONSTANTS = new Map<number, PoseidonConstants>();
+
+function invertInField(value: bigint): bigint {
+  let [rest, next] = [FIELD_ORDER, value];
+  let [factor, nextFactor] = [0n, 1n];
+  while (next > 0n) {
+    const times = rest / next;
+    [rest, next] = [next, rest - times * next];
+    [factor, nextFactor] = [nextFactor, factor - times * nextFactor];
+  }
+  return factor < 0n ? factor + FIELD_ORDER : factor;
+}
+
+/**
+ * Draws the constants for one width out of the stream of bits that Poseidon prescribes, so that nobody can have chosen
+ * them, and no table has to be believed.
+ */
+function drawPoseidonConstants(width: number): PoseidonConstants {
+  const partial = PARTIAL_ROUNDS[width - 2];
+  const bits: number[] = [];
+  for (const [value, count] of [[1, 2], [0, 4], [254, 12], [width, 12], [FULL_ROUNDS, 10], [partial, 10]]) {
+    for (let i = count - 1; i >= 0; i -= 1) bits.push((value >>> i) & 1);
+  }
+  while (bits.length < 80) bits.push(1);
+  let oldest = 0;
+  const at = (n: number): number => bits[(oldest + n) % 80];
+  const nextBit = (): number => {
+    const bit = at(0) ^ at(13) ^ at(23) ^ at(38) ^ at(51) ^ at(62);
+    bits[oldest] = bit;
+    oldest = (oldest + 1) % 80;
+    return bit;
+  };
+  for (let i = 0; i < 160; i += 1) nextBit();
+  // 254 bits, of which each came behind a one.
+  const nextNumber = (): bigint => {
+    let text = "0b";
+    while (text.length < 256) {
+      const counts = nextBit();
+      const bit = nextBit();
+      if (counts === 1) text += bit;
+    }
+    return BigInt(text);
+  };
+  const rounds: bigint[] = [];
+  while (rounds.length < (FULL_ROUNDS + partial) * width) {
+    const number = nextNumber();
+    if (number < FIELD_ORDER) rounds.push(number);
+  }
+  const side = (): bigint[] => Array.from({ length: width }, () => nextNumber() % FIELD_ORDER);
+  const rows = side();
+  const columns = side();
+  return {
+    rounds,
+    matrix: rows.map((row) => columns.map((column) => invertInField((row + column) % FIELD_ORDER))),
+  };
+}
+
+function fifthPower(x: bigint): bigint {
+  const square = (x * x) % FIELD_ORDER;
+  return (((square * square) % FIELD_ORDER) * x) % FIELD_ORDER;
+}
+
+/** Poseidon over BN254 as Solana and Light have it, for one to seven inputs of 32 bytes. */
+export function poseidonHash(...inputs: readonly Uint8Array[]): Uint8Array {
+  const width = inputs.length + 1;
+  const partial = PARTIAL_ROUNDS[width - 2];
+  if (partial === undefined) throw new Error(`Poseidon takes one to seven inputs, not ${inputs.length}.`);
+  let constants = POSEIDON_CONSTANTS.get(width);
+  if (!constants) {
+    constants = drawPoseidonConstants(width);
+    POSEIDON_CONSTANTS.set(width, constants);
+  }
+  const { rounds, matrix } = constants;
+  let state = [0n];
+  for (const input of inputs) {
+    const number = input.byteLength === 32 ? BigInt(`0x${encodeHex(input)}`) : FIELD_ORDER;
+    if (number >= FIELD_ORDER) throw new Error("An input of Poseidon is not a number of the BN254 field.");
+    state.push(number);
+  }
+  for (let round = 0; round < FULL_ROUNDS + partial; round += 1) {
+    const isFull = round < FULL_ROUNDS / 2 || round >= FULL_ROUNDS / 2 + partial;
+    const mixed = state.map((x, i) => {
+      const sum = (x + rounds[round * width + i]) % FIELD_ORDER;
+      return isFull || i === 0 ? fifthPower(sum) : sum;
+    });
+    state = matrix.map((row) => row.reduce((sum, factor, i) => sum + factor * mixed[i], 0n) % FIELD_ORDER);
+  }
+  return decodeHex(state[0].toString(16).padStart(64, "0"));
+}
+
+const KECCAK_ROUNDS = [
+  0x1n, 0x8082n, 0x800000000000808an, 0x8000000080008000n, 0x808bn, 0x80000001n, 0x8000000080008081n,
+  0x8000000000008009n, 0x8an, 0x88n, 0x80008009n, 0x8000000an, 0x8000808bn, 0x800000000000008bn, 0x8000000000008089n,
+  0x8000000000008003n, 0x8000000000008002n, 0x8000000000000080n, 0x800an, 0x800000008000000an, 0x8000000080008081n,
+  0x8000000000008080n, 0x80000001n, 0x8000000080008008n,
+];
+const KECCAK_LANES = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
+const KECCAK_TURNS = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
+const KECCAK_BLOCK = 136;
+
+function mixKeccak(lanes: bigint[]): void {
+  const turn = (lane: bigint, by: number): bigint => ((lane << BigInt(by)) | (lane >> BigInt(64 - by))) & MAX_U64;
+  for (const constant of KECCAK_ROUNDS) {
+    const columns = [0, 1, 2, 3, 4].map((x) => lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20]);
+    for (let i = 0; i < 25; i += 1) lanes[i] ^= columns[(i + 4) % 5] ^ turn(columns[(i + 1) % 5], 1);
+    let moved = lanes[1];
+    for (let i = 0; i < 24; i += 1) {
+      const lane = KECCAK_LANES[i];
+      [lanes[lane], moved] = [turn(moved, KECCAK_TURNS[i]), lanes[lane]];
+    }
+    for (let y = 0; y < 25; y += 5) {
+      const row = lanes.slice(y, y + 5);
+      for (let x = 0; x < 5; x += 1) lanes[y + x] = row[x] ^ (~row[(x + 1) % 5] & MAX_U64 & row[(x + 2) % 5]);
+    }
+    lanes[0] ^= constant;
+  }
+}
+
+/** Keccak-256. WebCrypto does not have it. */
+export function keccak256(data: Uint8Array): Uint8Array {
+  const padded = new Uint8Array((Math.floor(data.byteLength / KECCAK_BLOCK) + 1) * KECCAK_BLOCK);
+  padded.set(data);
+  padded[data.byteLength] ^= 0x01;
+  padded[padded.byteLength - 1] ^= 0x80;
+  const lanes = new Array<bigint>(25).fill(0n);
+  for (let block = 0; block < padded.byteLength; block += KECCAK_BLOCK) {
+    for (let i = 0; i < KECCAK_BLOCK / 8; i += 1) lanes[i] ^= readU64LE(padded, block + 8 * i);
+    mixKeccak(lanes);
+  }
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 4; i += 1) writeU64LE(out, 8 * i, lanes[i]);
+  return out;
+}
+
+/** A key as a number of the field. */
+function keyInField(key: Uint8Array): Uint8Array {
+  const hash = keccak256(concatBytes(key, Uint8Array.of(255)));
+  hash[0] = 0;
+  return hash;
+}
+
+/**
+ * The hash of a compressed account, as it stands in its leaf. In a tree that is filled in batches (one that has a
+ * queue) the numbers are written the other way round.
+ */
+export function computeCompressedAccountHash(
+  account: Omit<CompressedAccountInput, "hash">,
+  isFilledInBatches = false,
+): Uint8Array {
+  const leafIndex = new Uint8Array(32);
+  writeU32LE(leafIndex, 28, account.leafIndex);
+  if (isFilledInBatches) leafIndex.subarray(28).reverse();
+  const inputs = [
+    keyInField(decodeBytes(account.owner, 32)),
+    leafIndex,
+    keyInField(decodeBytes(account.tree, 32)),
+  ];
+  const lamports = parseU64(account.lamports, "lamports");
+  if (lamports > 0n) {
+    const number = new Uint8Array(32);
+    number[23] = 1;
+    writeU64LE(number, 24, lamports);
+    if (isFilledInBatches) number.subarray(24).reverse();
+    inputs.push(number);
+  }
+  if (account.address) inputs.push(decodeBytes(account.address, 32));
+  if (account.data) {
+    const discriminator = new Uint8Array(32);
+    discriminator[23] = 2;
+    discriminator.set(decodeBytes(account.data.discriminatorHex, 8), 24);
+    inputs.push(discriminator, decodeBytes(account.data.dataHash, 32));
+  }
+  return poseidonHash(...inputs);
+}
+
+/** Mint, owner, amount, and three flags: a delegate, frozen, and more behind them. */
+const COMPRESSED_TOKEN_LEN = 75;
+
+/** Whether the data give this hash: by SHA-256 without its first byte, or as the token program of Light hashes them. */
+async function isHashOfData(data: Uint8Array, hash: Uint8Array): Promise<boolean> {
+  const digest = Uint8Array.from(await sha256(data));
+  digest[0] = 0;
+  if (constantTimeEqual(digest, hash)) return true;
+  // With one of the flags set it hashes more than this.
+  if (data.byteLength !== COMPRESSED_TOKEN_LEN || !isAllZero(data.subarray(72))) return false;
+  const amount = new Uint8Array(32);
+  amount.set(data.subarray(64, 72), 24);
+  const token = poseidonHash(keyInField(data.subarray(0, 32)), keyInField(data.subarray(32, 64)), amount);
+  return constantTimeEqual(token, hash);
+}
+
+/**
+ * The roots that a state tree of Light has and had, the newest first, out of the account of the tree as `getAccountInfo`
+ * tells it (raw data, or Base64). Throws if it is not one of Light's own trees.
+ */
+export function readStateTreeRoots(account: { owner: BytesInput; data: Uint8Array | string }): Uint8Array[] {
+  const data = decodePayload(account.data, "data");
+  if (
+    encodeBase58(decodeBytes(account.owner, 32)) !== LIGHT_COMPRESSION_PROGRAM_ID ||
+    encodeHex(data.subarray(0, 8)) !== LIGHT_STATE_TREE_DISCRIMINATOR ||
+    encodeBase58(data.subarray(8, 40)) !== LIGHT_TREE_AUTHORITY
+  ) {
+    throw new Error("This account is not a state tree of Light.");
+  }
+  const number = (at: number): number => {
+    if (at + 8 > data.byteLength) throw new Error("The account of the tree is cut off.");
+    return Number(readU64LE(data, at));
+  };
+  const height = number(224);
+  const changes = number(304);
+  const [size, count, , newest] = [336, 344, 352, 360].map(number);
+  // Behind the head stand one node for each level and the last changes: a node for each level and the leaf index.
+  const first = 384 + 32 * height + changes * (Math.ceil((33 * height) / 8) * 8 + 8);
+  if (!(first + 32 * size <= data.byteLength) || count > size || newest >= size) {
+    throw new Error("The account of the tree is cut off.");
+  }
+  return Array.from({ length: count }, (_, back) => {
+    const at = first + 32 * ((newest + size - back) % size);
+    return data.slice(at, at + 32);
+  });
+}
+
+/**
+ * Follows a compressed account from its data to their hash, from all that it holds to its leaf, and from there to the
+ * root of its tree. Returns the root.
+ *
+ * Pushes one check for every step and stops at the first one that fails.
+ */
+async function verifyCompressedAccount(
+  proof: BloodProofBundle,
+  checks: VerificationCheck[],
+): Promise<Uint8Array | null> {
+  let name = "compressed_account_data";
+  let started = nowMs();
+  const pass = (detail: string, values: Pick<VerificationCheck, "computed" | "expected"> = {}): void => {
+    checks.push({ name, ok: true, elapsedMs: roundMs(nowMs() - started), detail, ...values });
+    started = nowMs();
+  };
+  try {
+    const { compressedAccount: account, poseidonProof: way } = proof;
+    if (typeof account !== "object" || account === null) throw new Error("Missing compressedAccount.");
+    if (typeof way !== "object" || way === null) throw new Error("Missing poseidonProof.");
+    const unknown = [
+      ...findUnknownKeys({ ...account }, ALLOWED_COMPRESSED_ACCOUNT_KEYS),
+      ...findUnknownKeys({ ...account.data }, ALLOWED_COMPRESSED_DATA_KEYS),
+      ...findUnknownKeys({ ...way }, ALLOWED_POSEIDON_KEYS),
+    ];
+    if (unknown.length > 0) {
+      throw new Error(`UNKNOWN_UNSIGNED_FIELD: compressedAccount or poseidonProof has unknown key(s): ${unknown.join(", ")}`);
+    }
+    if (account.data?.data !== undefined) {
+      const data = decodePayload(account.data.data, "compressedAccount.data.data");
+      if (!(await isHashOfData(data, decodeBytes(account.data.dataHash, 32)))) {
+        throw new Error(
+          `${NOT_PROVEN} the ${data.byteLength} bytes of data do not give their hash, neither by SHA-256 nor as a compressed token. Its program may hash them in a way of its own: without data.data the rest can be proven.`,
+        );
+      }
+      pass(`The ${data.byteLength} bytes of data give their hash`);
+    } else if (account.data) {
+      pass("The data are not shown, so only their hash is proven");
+    }
+
+    name = "compressed_account_leaf";
+    const leaf = computeCompressedAccountHash(account);
+    const hash = decodeBytes(account.hash, 32);
+    if (!constantTimeEqual(leaf, hash)) throw new Error("What the account holds does not give its hash.");
+    pass("Owner, lamports, address, data, tree and leaf index give the hash of the account", {
+      computed: encodeBase58(leaf),
+      expected: encodeBase58(hash),
+    });
+
+    name = "poseidon_state_root";
+    const { siblings32B, onchainRoot } = way;
+    if (!Array.isArray(siblings32B) || siblings32B.length === 0 || siblings32B.length > 32) {
+      throw new Error("siblings32B has to be the list of the nodes beside the way.");
+    }
+    let node = leaf;
+    let place = account.leafIndex;
+    for (const sibling of siblings32B) {
+      const beside = decodeBytes(sibling, 32);
+      node = place % 2 === 0 ? poseidonHash(node, beside) : poseidonHash(beside, node);
+      place = Math.floor(place / 2);
+    }
+    if (place !== 0) throw new Error(`A tree of ${siblings32B.length} levels has no leaf ${account.leafIndex}.`);
+    const root = decodeBytes(onchainRoot, 32);
+    if (!constantTimeEqual(node, root)) throw new Error("The way from the leaf does not lead to onchainRoot.");
+    pass(`${siblings32B.length} nodes lead from leaf ${account.leafIndex} to the root`, {
+      computed: encodeBase58(node),
+      expected: encodeBase58(root),
+    });
+    return node;
+  } catch (err) {
+    checks.push({
+      name,
+      ok: false,
+      elapsedMs: roundMs(nowMs() - started),
+      detail: err instanceof Error ? err.message : "Invalid proof of a compressed account",
+    });
+    return null;
+  }
+}
+
 /**
  * Verifies a full Blood proof bundle (Tier-1 L1 block/tx proof with mandatory authenticated
- * Solana shreds, Tier-1 Light Protocol Poseidon proof, or Tier-2 Account Proof V2 with full
- * `BLOOD_ACCOUNT_STATE_V2` & `BLOOD_PROOF_RECEIPT_V2` reconstruction) using strictly WebCrypto
- * SHA-256 + Ed25519.
+ * Solana shreds, Tier-1 compressed account of Light with its way to a pinned root, or Tier-2
+ * Account Proof V2 with full `BLOOD_ACCOUNT_STATE_V2` & `BLOOD_PROOF_RECEIPT_V2` reconstruction)
+ * using strictly WebCrypto SHA-256 + Ed25519, and for compressed accounts Poseidon and Keccak-256.
  *
  * Fail-closed by default:
  * - Every top-level field outside `unverified` MUST be cryptographically bound; any unknown or
@@ -1981,7 +2339,7 @@ export async function verifyBloodProof(
     };
   }
 
-  // Validate `tier` when present, and require the `proofVersion` of the kind on block/tx/account
+  // Validate `tier` when present, and require the `proofVersion` of the kind
   if (proof.tier !== undefined && proof.tier !== tier) {
     checks.push({
       name: "strict_field_binding",
@@ -1992,8 +2350,12 @@ export async function verifyBloodProof(
       expected: String(proof.tier),
     });
   }
-  const proofVersion = isAccountKind ? ACCOUNT_PROOF_VERSION : BLOCK_PROOF_VERSION;
-  if ((isTier1BlockOrTx || isAccountKind) && proof.proofVersion !== proofVersion) {
+  const proofVersion = isAccountKind
+    ? ACCOUNT_PROOF_VERSION
+    : isCompressedKind
+      ? COMPRESSED_PROOF_VERSION
+      : BLOCK_PROOF_VERSION;
+  if (proof.proofVersion !== proofVersion) {
     checks.push({
       name: "strict_field_binding",
       ok: false,
@@ -2004,10 +2366,10 @@ export async function verifyBloodProof(
     });
   }
 
-  // Parse top-level `slot`
+  // Parse top-level `slot`, which a compressed account does not have
   let proofSlot: bigint | null = null;
   try {
-    proofSlot = parseU64(proof.slot, "slot");
+    if (!isCompressedKind) proofSlot = parseU64(proof.slot, "slot");
   } catch (err) {
     checks.push({
       name: "proof_structure",
@@ -2828,99 +3190,36 @@ export async function verifyBloodProof(
   }
 
   // ==========================================================================
-  // PATH D: Tier-1 Light Protocol Poseidon Compressed Account Proofs
+  // PATH D: Tier-1 Compressed Accounts of Light
   // ==========================================================================
   if (isCompressedKind) {
-    if (proof.poseidonProof !== undefined) {
-      const tPos = nowMs();
-      try {
-        const computed = decodeBytes(proof.poseidonProof.computedRoot, 32);
-        const onchain = decodeBytes(proof.poseidonProof.onchainRoot, 32);
-        const leaf = decodeBytes(proof.poseidonProof.leafHash, 32);
-        const siblingsOk =
-          proof.poseidonProof.siblings32B.length > 0 &&
-          proof.poseidonProof.siblings32B.every((s) => decodeBytes(s, 32).byteLength === 32);
-        const groth16Ok =
-          proof.poseidonProof.groth16Proof128B === undefined ||
-          decodeBytes(proof.poseidonProof.groth16Proof128B, 128).byteLength === 128;
-        const rootMatch = constantTimeEqual(computed, onchain);
-        const ok = rootMatch && leaf.byteLength === 32 && siblingsOk && groth16Ok;
-        checks.push({
-          name: "poseidon_state_root_audit",
-          ok,
-          elapsedMs: roundMs(nowMs() - tPos),
-          detail: ok
-            ? `V2 Poseidon tree ${proof.poseidonProof.stateTree.slice(0, 8)}... computed_root == onchain_root (${proof.poseidonProof.siblings32B.length} siblings)`
-            : !rootMatch
-              ? "Canonical V2 Poseidon computed_root diverged from onchain_root"
-              : "Malformed Poseidon Merkle siblings or 128B BN254 Groth16 proof",
-        });
-
-        const pinnedRoots = parsePinnedKeyList(options?.trustedOnchainRoots, 32);
-        if (pinnedRoots.error) {
-          authorityRejected = true;
-          checks.push({
-            name: "trusted_poseidon_root",
-            ok: false,
-            elapsedMs: 0,
-            detail: `UNTRUSTED_SIGNER: Invalid trustedOnchainRoots option (${pinnedRoots.error})`,
-          });
-        } else if (pinnedRoots.provided) {
-          const matched = pinnedRoots.keys.some((r) => constantTimeEqual(r, onchain));
-          if (matched) {
-            pinnedAuthorityMatches += 1;
-            checks.push({
-              name: "trusted_poseidon_root",
-              ok: true,
-              elapsedMs: 0,
-              detail: `Poseidon onchainRoot matched pinned trustedOnchainRoots (${pinnedRoots.keys.length} pinned)`,
-            });
-          } else {
-            authorityRejected = true;
-            checks.push({
-              name: "trusted_poseidon_root",
-              ok: false,
-              elapsedMs: 0,
-              detail: "UNTRUSTED_SIGNER: Poseidon onchainRoot is not in pinned trustedOnchainRoots",
-            });
-          }
-        } else if (pinnedAuthorityMatches === 0) {
-          if (allowUntrustedSelfSigned) {
-            selfSignedOptIns += 1;
-            checks.push({
-              name: "trusted_poseidon_root",
-              ok: true,
-              elapsedMs: 0,
-              detail:
-                "UNTRUSTED_SELF_SIGNED: Poseidon onchainRoot accepted only via allowUntrustedSelfSigned=true (NOT pinned)",
-            });
-          } else {
-            authorityRejected = true;
-            checks.push({
-              name: "trusted_poseidon_root",
-              ok: false,
-              elapsedMs: 0,
-              detail:
-                "UNTRUSTED_SIGNER: No trustedOnchainRoots pin provided for Poseidon proof",
-            });
-          }
-        }
-      } catch (err) {
+    const root = await verifyCompressedAccount(proof, checks);
+    if (root !== null) {
+      const pinnedRoots = parsePinnedKeyList(options?.trustedOnchainRoots, 32);
+      const isPinned = pinnedRoots.keys.some((pinned) => constantTimeEqual(pinned, root));
+      let detail: string;
+      if (isPinned) {
+        pinnedAuthorityMatches += 1;
+        detail = `The root is one of the ${pinnedRoots.keys.length} pinned in trustedOnchainRoots`;
+      } else if (pinnedRoots.provided) {
         authorityRejected = true;
-        checks.push({
-          name: "poseidon_state_root_audit",
-          ok: false,
-          elapsedMs: roundMs(nowMs() - tPos),
-          detail: err instanceof Error ? err.message : "Invalid Poseidon proof payload",
-        });
+        detail = pinnedRoots.error
+          ? `UNTRUSTED_SIGNER: Invalid trustedOnchainRoots option (${pinnedRoots.error})`
+          : "UNTRUSTED_SIGNER: The root is not one of those pinned in trustedOnchainRoots";
+      } else if (allowUntrustedSelfSigned) {
+        selfSignedOptIns += 1;
+        detail = "UNTRUSTED_SELF_SIGNED: The root is accepted only via allowUntrustedSelfSigned=true (NOT pinned)";
+      } else {
+        authorityRejected = true;
+        detail =
+          "UNTRUSTED_SIGNER: No trustedOnchainRoots. Read them out of the account of the tree, from another node (readStateTreeRoots)";
       }
-    } else {
-      authorityRejected = true;
       checks.push({
-        name: "poseidon_state_root_audit",
-        ok: false,
+        name: "trusted_poseidon_root",
+        ok: isPinned || (!pinnedRoots.provided && allowUntrustedSelfSigned),
         elapsedMs: 0,
-        detail: "Missing Light Protocol Poseidon proof payload",
+        detail,
+        computed: encodeBase58(root),
       });
     }
   }

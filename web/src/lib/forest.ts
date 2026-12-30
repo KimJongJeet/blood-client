@@ -7,7 +7,7 @@ import { hills, moon, tree } from "./scenery";
 
 type Leaf = { x: number; y: number; ink: number; phase: number; lit: number };
 
-/** Where the trees stand, as parts of the free room. The largest comes first. */
+/** Where the largest trees stand, as parts of the free room, the largest first. All others stand on the hill behind them. */
 export const STANDS = [0.25, 0.6, 0.79, 0.94];
 
 export class Forest implements Show {
@@ -20,7 +20,7 @@ export class Forest implements Show {
 
   /** How many leaves every tree has, the largest first. */
   plant(leaves: number[]) {
-    const sizes = leaves.slice(0, STANDS.length).map((n) => Math.min(Math.max((Math.log2(Math.max(n, 2)) - 15) / 11, 0.24), 1));
+    const sizes = leaves.map((n) => Math.min(Math.max((Math.log2(Math.max(n, 2)) - 15) / 11, 0.24), 1));
     if (sizes.length === this.sizes.length && sizes.every((size, i) => Math.abs(size - this.sizes[i]) < 0.01)) return;
     this.sizes = sizes;
     this.stale = true;
@@ -36,21 +36,31 @@ export class Forest implements Show {
     const wide = room.right - room.left;
     const ground = Math.min(still.height - (phone ? 26 : 23), room.bottom);
     moon(still, Math.round(room.left + wide * 0.66), Math.round(room.top + (ground - room.top) * 0.36), Math.round(Math.min(wide * 0.15, 25)));
-    hills(still, ground + 1, 9, 21, 2, 5);
-    const top = hills(still, ground + 5, 5, 4, 1, 4);
+    const hill = hills(still, ground + 1, 9, 21, 2, 5);
     const tall = Math.min(ground - room.top + (phone ? 2 : 10), wide * 0.72);
     this.leaves = [];
-    this.sizes.forEach((size, i) => {
+    const others = this.sizes.slice(STANDS.length);
+    others.forEach((size, i) => {
+      const x = Math.floor(((i + 0.2 + 0.6 * noise(i + 5)) / others.length) * still.width);
+      this.grow(tree(still, x, hill[x] + 2, (phone ? 6 : 8) + (phone ? 20 : 28) * size, 3, 300 + i * 13), 2, 4);
+    });
+    const top = hills(still, ground + 5, 5, 4, 1, 4);
+    this.sizes.slice(0, STANDS.length).forEach((size, i) => {
       const x = Math.round(room.left + wide * STANDS[i]);
       const forks = size > 0.8 ? 7 : size > 0.5 ? 6 : 5;
-      for (const [tx, ty] of tree(still, x, top[Math.min(Math.max(x, 0), still.width - 1)] + 2, tall * (0.3 + 0.7 * size), forks, 70 + i * 13)) {
-        for (let k = 0; k < 5; k++) {
-          const n = this.leaves.length * 7;
-          const [dx, dy] = [Math.round((noise(n + 1) - 0.5) * 7), Math.round((noise(n + 2) - 0.5) * 6)];
-          this.leaves.push({ x: tx + dx, y: ty + dy, ink: 6 + Math.floor(noise(n + 3) ** 1.5 * 5), phase: noise(n + 4) * 6.3, lit: 0 });
-        }
-      }
+      this.grow(tree(still, x, top[Math.min(Math.max(x, 0), still.width - 1)] + 2, tall * (0.3 + 0.7 * size), forks, 70 + i * 13), 5, 7);
     });
+  }
+
+  /** So many leaves around every tip, not farther than `far` from each other. */
+  private grow(tips: [x: number, y: number][], many: number, far: number) {
+    for (const [tx, ty] of tips) {
+      for (let k = 0; k < many; k++) {
+        const n = this.leaves.length * 7;
+        const [dx, dy] = [Math.round((noise(n + 1) - 0.5) * far), Math.round((noise(n + 2) - 0.5) * (far - 1))];
+        this.leaves.push({ x: tx + dx, y: ty + dy, ink: 6 + Math.floor(noise(n + 3) ** 1.5 * 5), phase: noise(n + 4) * 6.3, lit: 0 });
+      }
+    }
   }
 
   paint(field: Field, seconds: number, step: number) {

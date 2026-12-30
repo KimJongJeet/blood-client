@@ -88,7 +88,6 @@ interface AlpenglowPureModule {
 }
 
 interface ZkPureModule {
-  ZK_STATUS_API_URL: string;
   readTrees: (status: unknown) => Array<{ address: string; kind: string; leaves: number; filled: number | null; height: number; root: string; slot: number }>;
 }
 
@@ -147,7 +146,6 @@ test("AlpenglowClient reads what /v1/alpenglow measured, and invents no slots wi
 // ---------------------------------------------------------------------------
 
 test("readTrees takes only trees that the node has read out of Light's accounts, the largest first", () => {
-  assert.equal(zkMod.ZK_STATUS_API_URL, "https://rpc.bloodclient.app/v1/zk/status");
   const small = { tree: "amt2kaJA14v3urZbZvnc5v2np8jqvc4Z8zDep5wbtzx", kind: "address_v2", root: "2gUUxzpvkSHWRNJzxXRwLugkPpRi54kGMALC3RXQC6pa", rootSource: "onchain_light_v2_batched_address", leafCount: 4_739_501, seq: 18_958, height: 40, slot: 487_867_869 };
   const large = { tree: "smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT", kind: "state_v1", root: "TwWaiDvektaoLDYdoZxTTV4fwV9BXPUgDay4XFdETdx", rootSource: "onchain_light_v1_state", leafCount: 60_124_246, seq: 60_405_191, height: 26, slot: 487_868_769 };
 
@@ -247,5 +245,5 @@ test("all Wave 6 owned files exist, enforce zero emojis, zero decorative pills, 
   assert.ok(alpSrc.includes("new Beacons(ROTOR_TOTAL_SHREDS, ROTOR_REQUIRED_SHREDS)"));
 
   const zkSrc = readWebFile("src/components/zk/ZkClient.tsx");
-  assert.ok(zkSrc.includes("https://rpc.bloodclient.app/v1/zk/status"));
+  assert.ok(zkSrc.includes("askStatus()") && readFileSync(resolve(REPO_ROOT, "web/src/lib/compressed.ts"), "utf8").includes("https://rpc.bloodclient.app/v1/zk/status"));
 });

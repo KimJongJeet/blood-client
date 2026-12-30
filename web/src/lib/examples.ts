@@ -2,6 +2,7 @@
 // bundle that has just paid, and a proof that holds.
 
 import type { Answer } from "./ask-rpc.ts";
+import { askStatus, readAccounts } from "./compressed.ts";
 import { GROTH16 } from "./groth.ts";
 import { BLOOD, type Want } from "./methods.ts";
 
@@ -9,7 +10,6 @@ const FIXED: Partial<Record<Want, string>> = {
   Coin: BLOOD,
   Program: "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm",
   Bytes: "165",
-  "Account hash": "11111111111111111111111111111111",
   Proof: JSON.stringify(GROTH16),
 };
 /** Blocks behind the newest one, so that nobody asks for one that is still on its way. */
@@ -52,6 +52,8 @@ export function findExamples(ask: (method: string, params: unknown) => Promise<A
       case "Wallet":
         // Who paid for it.
         return (await asked<{ transaction: { message: { accountKeys: string[] } } }>("getTransaction", await find("Signature"), { maxSupportedTransactionVersion: 1 })).transaction.message.accountKeys[0];
+      case "Account hash":
+        return readAccounts(await askStatus())?.newest[0].hash ?? "1".repeat(32);
       case "Validator":
         return asked<string>("getSlotLeader");
       case "Message":
