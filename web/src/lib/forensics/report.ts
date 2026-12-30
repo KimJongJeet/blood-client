@@ -29,14 +29,16 @@ export function newOnes({ bubbles, launch }: Picture): { wallets: string[]; held
 const AT_ONCE = 4;
 
 /** What the ten largest have, the largest alone, the creator, and those who were there at once, in percent of the supply. Pools, locks and
- *  pump.fun's agent are none of them. Null is not known. */
-export function standingOf({ bubbles, watched }: Picture): { top10: number; top1: number; maker: number | null; snipers: number | null } {
+ *  pump.fun's agent are none of them. Null is not known. `listed`: more of it lies on exchanges than in pools. */
+export function standingOf({ bubbles, places, watched }: Picture): { top10: number; top1: number; maker: number | null; snipers: number | null; listed: boolean } {
   const all = (some: readonly Bubble[]) => some.reduce((sum, { held }) => sum + (held ?? 0), 0);
+  const [onExchanges, inPools] = (["exchange", "pool"] as const).map((kind) => places.reduce((sum, one) => sum + (one.kind === kind ? one.share : 0), 0));
   return {
     top10: all(bubbles.slice(0, 10)),
     top1: bubbles[0]?.held ?? 0,
     maker: bubbles.find(({ maker }) => maker)?.held ?? null,
     snipers: watched ? all(bubbles.filter(({ late, buys, maker }) => !maker && buys && late !== null && late <= AT_ONCE)) : null,
+    listed: onExchanges > inPools,
   };
 }
 

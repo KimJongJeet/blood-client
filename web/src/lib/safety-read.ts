@@ -2,13 +2,13 @@ import { base58 } from "./base58.ts";
 import type { ForensicsReport } from "./forensics-read.ts";
 import { LOCKS } from "./locks.ts";
 
-// Pure on-chain safety decoder, LP lock classifier, holder concentration analyzer, and risk scorer.
+// Pure on-chain safety decoder, LP lock classifier and holder concentration analyzer.
 // Runs in Node tests and server routes alike without server-only or @solana/web3.js dependencies.
 
 export type SafetyRisk = { name: string; says: string; bad: boolean };
 
 export type SafetyReport = {
-  score: number; // 0..100 (0 = cleanest, 100 = highest risk)
+  score: number | null; // 0..100 (0 = cleanest, 100 = highest risk), null while nobody can say it
   locked: number | null; // 0..100
   lockKind: "curve" | "burned" | "locked" | "unlocked" | null;
   mintable: boolean | null;
@@ -105,27 +105,6 @@ export type ConcentrationResult = {
   devPct: number | null;
 };
 
-export type SafetyScoreInput = {
-  mintable: boolean | null;
-  freezable: boolean | null;
-  mutable: boolean | null;
-  transferFeePct: number | null;
-  permanentDelegate: boolean;
-  transferHook: boolean;
-  defaultFrozen?: boolean;
-  closeAuthority?: boolean;
-  locked: number | null;
-  lockKind: SafetyReport["lockKind"];
-  top10Pct: number | null;
-  top1Pct: number | null;
-  devPct: number | null;
-  snipersPct: number | null;
-  lpMint: string | null;
-  forensics?: ForensicsReport | null;
-};
-
-export type ScoreSafetyInput = SafetyScoreInput;
-
 export const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 export const METAPLEX_PROGRAM = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
@@ -153,14 +132,13 @@ export const LOCK_PROGRAMS: ReadonlySet<string> = new Set([
   "strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m", // Streamflow
   "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE", // Raydium Lock (Burn & Earn)
   "LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn", // Meteora Lock
-  "UNCX77nSAAzfWSj57t88P488F3uG9x5b9r8qH8yP8uX", // UNCX Network
   "vesFcnNXtfS9JMtspbe9SkMJiRiSPwsywuWMjYwxQ2K", // Smithii Vesting / Lock
 ]);
 
 /** Known PDA signer authorities owned by lock programs (no account data of their own). */
 export const LOCK_AUTHORITIES: ReadonlySet<string> = new Set([
   "3f7GcQFG397GAaEnv51zR6tsTVihYRydnydDD1cXekxH", // Raydium Lock CPMM authority PDA
-  "H6VQ36njKai3jCQn1Jxth1QmXUcBq38gw6UxHfFh3WSZ", // Raydium Lock CLMM authority PDA
+  "kN1kEznaF5Xbd8LYuqtEFcxzWSBk5Fv6ygX6SqEGJVy", // Raydium Lock CLMM authority PDA
 ]);
 
 /** Known DEX / AMM / launchpad programs whose pool PDAs should be excluded from wallet concentration. */
@@ -216,7 +194,7 @@ function readPubkey(bytes: Uint8Array, offset: number): string | null {
   return base58(bytes.subarray(offset, offset + 32));
 }
 
-function roundPct(value: number): number {
+export function roundPct(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const clamped = Math.min(100, Math.max(0, value));
   return Math.round(clamped * 100) / 100;
@@ -226,13 +204,6 @@ function ratioPct(part: bigint, whole: bigint): number {
   if (whole <= 0n || part <= 0n) return 0;
   if (part >= whole) return 100;
   return roundPct(Number((part * 10_000n) / whole) / 100);
-}
-
-function formatPct(value: number): string {
-  const clean = roundPct(value);
-  if (clean < 1 && clean > 0) return String(clean);
-  const oneDecimal = Math.round(clean * 10) / 10;
-  return Number.isInteger(oneDecimal) ? String(oneDecimal) : oneDecimal.toFixed(1);
 }
 
 /** Returns true if nobody can ever move what an address holds (system program, incinerator, or an address without a key). */
@@ -479,6 +450,21 @@ export function parsePoolLpState(owner: string, bytes: Uint8Array): PoolLpState 
   return null;
 }
 
+/** Where a pool of these programs names its two coins and the accounts that they lie in, and how long it is. */
+const APART: Readonly<Record<string, { size: number; mints: readonly number[]; vaults: readonly number[] }>> = {
+  [RAYDIUM_CLMM_PROGRAM]: { size: 1544, mints: [73, 105], vaults: [137, 169] },
+  [METEORA_DLMM_PROGRAM]: { size: 904, mints: [88, 120], vaults: [152, 184] },
+  [ORCA_WHIRLPOOL_PROGRAM]: { size: 653, mints: [101, 181], vaults: [133, 213] },
+};
+
+/** The two coins of a pool with its money in steps along the price, and the account that each lies in. Null if it is none. */
+export function vaultsOf(program: string, bytes: Uint8Array): { mint: string; vault: string }[] | null {
+  const where = APART[program];
+  if (!where || bytes.length !== where.size) return null;
+  const [mints, vaults] = [where.mints, where.vaults].map((places) => places.map((at) => readPubkey(bytes, at)));
+  return mints.flatMap((mint, i) => (mint && vaults[i] ? [{ mint, vault: vaults[i]! }] : []));
+}
+
 /** Extracts the LP token mint address and DEX name from a supported pool account. */
 export function extractPoolLpMint(owner: string, bytes: Uint8Array): PoolLpInfo | null {
   const state = parsePoolLpState(owner, bytes);
@@ -577,179 +563,5 @@ export function computeHolderConcentration(input: ConcentrationInput): Concentra
     top10Pct: ratioPct(top10, input.supply),
     top1Pct: ratioPct(top1, input.supply),
     devPct,
-  };
-}
-
-type WeightedRisk = SafetyRisk & { weight: number };
-
-/** Produces the deterministic 0..100 safety score and prioritized human-readable risk report. */
-export function scoreSafety(input: SafetyScoreInput): SafetyReport {
-  const locked = input.locked === null ? null : roundPct(input.locked);
-  const transferFeePct = input.transferFeePct === null ? null : roundPct(input.transferFeePct);
-  const top10Pct = input.top10Pct === null ? null : roundPct(input.top10Pct);
-  const top1Pct = input.top1Pct === null ? null : roundPct(input.top1Pct);
-  const devPct = input.devPct === null ? null : roundPct(input.devPct);
-  const snipersPct = input.snipersPct === null ? null : roundPct(input.snipersPct);
-
-  const items: WeightedRisk[] = [];
-  let total = 0;
-
-  const add = (weight: number, bad: boolean, name: string, says: string) => {
-    total += weight;
-    items.push({ name, says, bad, weight });
-  };
-
-  if (input.mintable === true) {
-    add(35, true, "Mint authority active", "The owner can mint unlimited new tokens.");
-  }
-
-  if (input.freezable === true) {
-    add(30, true, "Freeze authority active", "The owner can freeze holder wallets and block selling.");
-  }
-
-  if (input.permanentDelegate) {
-    add(35, true, "Permanent delegate active", "A delegate can transfer or burn tokens from any wallet.");
-  }
-
-  if (input.defaultFrozen) {
-    add(30, true, "Accounts start frozen", "Token-2022 default account state is frozen.");
-  }
-
-  if (input.transferHook) {
-    add(15, false, "Transfer hook program", "External code runs on every token transfer.");
-  }
-
-  if (transferFeePct !== null && transferFeePct > 5) {
-    add(25, true, "High transfer fee", `Every transfer takes ${formatPct(transferFeePct)}% of the amount.`);
-  } else if (transferFeePct !== null && transferFeePct > 0) {
-    add(10, false, "Transfer fee active", `Every transfer takes ${formatPct(transferFeePct)}% of the amount.`);
-  }
-
-  if (input.lockKind === "unlocked" && locked !== null && locked < 80) {
-    const severe = locked < 20;
-    add(
-      25,
-      severe,
-      severe ? "Liquidity is unlocked" : "Partially unlocked liquidity",
-      severe
-        ? "Most pool liquidity is not burned or locked and can be pulled."
-        : `Only ${formatPct(locked)}% of pool liquidity is locked or burned.`,
-    );
-  }
-
-  if (top10Pct !== null && top10Pct > 50) {
-    add(25, true, "High top 10 concentration", `Top 10 non-market wallets hold ${formatPct(top10Pct)}% of supply.`);
-  } else if (top10Pct !== null && top10Pct > 30) {
-    add(12, false, "Elevated top 10 share", `Top 10 non-market wallets hold ${formatPct(top10Pct)}% of supply.`);
-  }
-
-  if (top1Pct !== null && top1Pct > 20) {
-    add(20, true, "Large single holder", `The largest non-market wallet holds ${formatPct(top1Pct)}% of supply.`);
-  } else if (top1Pct !== null && top1Pct > 10) {
-    add(10, false, "Notable top holder", `The largest non-market wallet holds ${formatPct(top1Pct)}% of supply.`);
-  }
-
-  if (devPct !== null && devPct > 10) {
-    add(15, true, "High creator share", `The token creator still holds ${formatPct(devPct)}% of supply.`);
-  } else if (devPct !== null && devPct > 5) {
-    add(8, false, "Creator holds supply", `The token creator holds ${formatPct(devPct)}% of supply.`);
-  }
-
-  if (snipersPct !== null && snipersPct > 15) {
-    add(15, true, "Heavy sniper holdings", `Early snipers hold ${formatPct(snipersPct)}% of supply.`);
-  } else if (snipersPct !== null && snipersPct > 5) {
-    add(8, false, "Sniper holdings", `Early snipers hold ${formatPct(snipersPct)}% of supply.`);
-  }
-
-  const forensics = input.forensics ?? null;
-  if (forensics) {
-    // What was bundled at the launch counts by what is left of it, for that is what can still be sold.
-    const { launch } = forensics;
-    const left = roundPct((launch?.held ?? 0) + (launch?.passed ?? 0));
-    if (launch) {
-      const took = roundPct(launch.took);
-      const [held, passed] = [roundPct(launch.held), roundPct(launch.passed)];
-      const now =
-        left <= 0
-          ? "They have sold all of it."
-          : `They hold ${formatPct(held)}% now${passed > 0 ? `, and ${formatPct(passed)}% lies with wallets they sent coins to` : ""}.`;
-      const says = `${launch.wallets} wallets bundled ${formatPct(took)}% of supply at the launch. ${now}`;
-      if (left >= 20) add(30, true, "Launch bundle still holds", says);
-      else if (left >= 8) add(18, true, "Launch bundle still holds", says);
-      else if (left >= 2) add(10, false, "Launch bundle still holds", says);
-      else if (took >= 5) add(5, false, "Launch was bundled", says);
-    }
-
-    // Everybody else who belongs together.
-    const linkedPct = roundPct(Math.max(forensics.clusteredPct - left, 0));
-    const linkedCount = Math.max(forensics.clusters.length - (launch?.groups ?? 0), 0);
-    const linkedSays = `${linkedCount} ${linkedCount === 1 ? "group" : "groups"} of wallets that belong together ${linkedCount === 1 ? "holds" : "hold"} ${formatPct(linkedPct)}% of supply.`;
-    if (linkedCount > 0 && linkedPct >= 25) add(25, true, "Linked wallets hold a lot", linkedSays);
-    else if (linkedCount > 0 && linkedPct >= 12) add(12, false, "Linked wallets", linkedSays);
-    else if (linkedCount > 0 && linkedPct >= 4) add(6, false, "Linked wallets", linkedSays);
-
-    const freshPct = roundPct(forensics.freshWallets.pct);
-    const freshCount = forensics.freshWallets.count;
-    const freshSays = `${freshCount} ${freshCount === 1 ? "wallet" : "wallets"} that got ${freshCount === 1 ? "its" : "their"} first SOL less than a day before buying ${freshCount === 1 ? "holds" : "hold"} ${formatPct(freshPct)}%.`;
-    if (freshPct >= 20) add(15, true, "New wallets hold a lot", freshSays);
-    else if (freshPct >= 10) add(8, false, "New wallets", freshSays);
-
-    if (forensics.creatorFunder) {
-      const cf = forensics.creatorFunder;
-      if (cf.kind === "mixer" || cf.grandparentKind === "mixer") {
-        const direct = cf.kind === "mixer";
-        const label = direct ? cf.label : cf.grandparentLabel;
-        const source = label ? `${label} mixer` : "a shielded mixer";
-        add(
-          25,
-          true,
-          "Creator funded via mixer",
-          direct
-            ? `The creator wallet received initial SOL from ${source}.`
-            : `The creator's funding wallet traces back to ${source}.`,
-        );
-      } else if (cf.kind === "bridge" || cf.grandparentKind === "bridge") {
-        const direct = cf.kind === "bridge";
-        const label = direct ? cf.label : cf.grandparentLabel;
-        const source = label ? label : "a cross-chain bridge";
-        add(
-          12,
-          false,
-          "Creator funded via bridge",
-          direct
-            ? `The creator wallet received initial SOL from ${source}.`
-            : `The creator's funding wallet traces back to ${source}.`,
-        );
-      }
-    }
-  }
-
-  if (input.mutable === true) {
-    add(5, false, "Metadata is mutable", "The update authority can still change the token name, logo or links.");
-  }
-
-  if (input.closeAuthority) {
-    add(5, false, "Mint close authority", "The close authority can close this mint once supply reaches zero.");
-  }
-
-  items.sort((a, b) => Number(b.bad) - Number(a.bad) || b.weight - a.weight);
-
-  return {
-    score: Math.min(100, Math.max(0, Math.round(total))),
-    locked,
-    lockKind: input.lockKind,
-    mintable: input.mintable,
-    freezable: input.freezable,
-    mutable: input.mutable,
-    transferFeePct,
-    permanentDelegate: input.permanentDelegate,
-    transferHook: input.transferHook,
-    top10Pct,
-    top1Pct,
-    devPct,
-    snipersPct,
-    lpMint: input.lpMint,
-    risks: items.slice(0, 8).map(({ name, says, bad }) => ({ name, says, bad })),
-    forensics,
   };
 }

@@ -140,13 +140,20 @@ test("pump.fun's agent is an address of its program, and none of the holders, sn
   assert.deepEqual(picture.places, [{ address: MAYHEM_AGENT, kind: "program", name: MAYHEM_NAME, share: 60 }]);
   assert.deepEqual(members(picture), [[W(1), W(2)]]);
   // Whoever came with the fifth slot is no sniper, and neither is the creator.
-  assert.deepEqual(standingOf(picture), { top10: 7.5, top1: 4, maker: 0.5, snipers: 4 });
+  assert.deepEqual(standingOf(picture), { top10: 7.5, top1: 4, maker: 0.5, snipers: 4, listed: false });
   // It holds the coin, and still nobody does.
   const agent = holdingOf({ address: MAYHEM_AGENT, coins: 600_000, kind: "wallet", name: null });
   const curve = (coins: number) => holdingOf({ address: W(9), coins, kind: "pool", name: "pump.fun" });
   assert.equal(isEmpty(see({}, [agent, curve(400_000)])), true);
   assert.equal(isEmpty(see({}, [agent, curve(300_000)])), false);
   assert.equal(isEmpty(picture), false);
+});
+
+test("a coin of which more lies on exchanges than in pools is traded there", () => {
+  const [pool, exchange] = [(coins: number) => holdingOf({ address: POOL, coins, kind: "pool", name: "PumpSwap" }), (coins: number) => holdingOf({ address: EXCHANGE, coins, kind: "wallet", name: null })];
+  assert.equal(standingOf(see({}, [pool(20_000), exchange(100_000), has(1, 5_000)])).listed, true);
+  assert.equal(standingOf(see({}, [pool(100_000), exchange(20_000), has(1, 5_000)])).listed, false);
+  assert.equal(standingOf(see({}, [has(1, 5_000)])).listed, false);
 });
 
 test("what nobody knows of a wallet is a dash and never 0 %", () => {

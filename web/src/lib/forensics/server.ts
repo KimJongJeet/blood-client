@@ -44,7 +44,9 @@ async function olderBooks(mint: string) {
 
 async function draw(mint: string): Promise<Picture | null | undefined> {
   const [page, held] = await Promise.all([readMarket(`/market/bundles/${mint}`, 5), readHeldBy(mint).catch(() => null)]);
-  const books = readBooks(parse(page)) ?? (await olderBooks(mint));
+  const known = readBooks(parse(page)) ?? (await olderBooks(mint));
+  // Who holds a coin can be told even if the engine never saw a trade of it.
+  const books = known === null && held?.supply ? booksOfToday(mint, { at: Math.floor(Date.now() / 1000), supply: held.supply, wallets: [] }, [], null, false) : known;
   if (!books) return books;
   if (!held) return judge(books, books.traders.flatMap(({ wallet, held }) => (held ? [holdingOf({ address: wallet, coins: held, kind: "wallet", name: null })] : [])).sort((a, b) => b.coins - a.coins));
   const holdings = held.owners.map(holdingOf);

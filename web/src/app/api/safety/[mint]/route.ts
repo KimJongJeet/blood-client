@@ -9,6 +9,8 @@ import { readMarket } from "@/lib/node";
 import { type Ours, readCoins, readOurHolders, readOurPools, stillOnCurve } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
 import { curveOf, poolOf } from "@/lib/pump-trade";
+import { backerOf, type Facts, marketOf, scoreSafety } from "@/lib/risk";
+import { moneyElsewhere } from "@/lib/risk-server";
 import { type Account, ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
 import {
   type ChainHolder,
@@ -27,8 +29,6 @@ import {
   parseTokenAccount,
   type PoolLpState,
   type SafetyReport,
-  type SafetyScoreInput,
-  scoreSafety,
 } from "@/lib/safety-read";
 
 export const dynamic = "force-dynamic";
@@ -178,24 +178,29 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const pumpSwapPoolAddr = pumpSwapPoolPda.toBase58();
 
   // Wave 1: query ONLY our Blood node first — zero RPC calls when Blood SVM already holds the full coin state.
-  const [ofRaw, poolsRaw, holdersRaw, forensicsRaw, picture] = await Promise.all([
+  const [ofRaw, poolsRaw, holdersRaw, forensicsRaw, candlesRaw, picture] = await Promise.all([
     readMarket(`/market/of/${mint}`, 5),
     readMarket(`/market/pools/${mint}`, 5),
     readMarket(`/market/holders/${mint}`, 5),
     readMarket(`/market/forensics/${mint}`, 5),
+    readMarket(`/market/candles/${mint}/3600/1000`, 60),
     readPicture(mint).catch(() => null),
   ]);
   // The same analysis as the map, so that the risk never says anything else.
   const forensics = picture ? asReport(picture) : null;
   const standing = picture ? standingOf(picture) : null;
-  const scored = ({ top10Pct, top1Pct, devPct, snipersPct, ...facts }: Omit<SafetyScoreInput, "forensics">) =>
+  const elsewhere = picture ? await moneyElsewhere(picture) : 0;
+  const market = marketOf(parseJsonSafe(ofRaw), parseJsonSafe(poolsRaw), parseJsonSafe(candlesRaw), elsewhere, standing?.listed);
+  const scored = ({ top10Pct, top1Pct, devPct, snipersPct, ...facts }: Omit<Facts, "forensics" | "market">) =>
     scoreSafety({
       ...facts,
       top10Pct: standing?.top10 ?? top10Pct,
       top1Pct: standing?.top1 ?? top1Pct,
       devPct: standing?.maker ?? devPct,
       snipersPct: standing ? standing.snipers : snipersPct,
+      backer: backerOf(mint),
       forensics,
+      market,
     });
 
   const ourPage = readCoins(parseJsonSafe(ofRaw));

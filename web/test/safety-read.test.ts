@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { PublicKey } from "@solana/web3.js";
 import { base58 } from "../src/lib/base58.ts";
-import type { ForensicsReport } from "../src/lib/forensics-read.ts";
 import {
   classifyLpLock,
   computeHolderConcentration,
   extractPoolLpMint,
   INCINERATOR_ADDRESS,
+  isLockAccount,
+  METEORA_DLMM_PROGRAM,
+  ORCA_WHIRLPOOL_PROGRAM,
   parseMetaplexMutable,
   parseMintSafety,
   parsePoolLpState,
@@ -17,10 +20,10 @@ import {
   RAYDIUM_AMM_PROGRAM,
   RAYDIUM_CLMM_PROGRAM,
   RAYDIUM_CPMM_PROGRAM,
-  scoreSafety,
   SYSTEM_PROGRAM,
   TOKEN_2022_PROGRAM,
   TOKEN_PROGRAM,
+  vaultsOf,
 } from "../src/lib/safety-read.ts";
 
 function filledKey(seed: number): Uint8Array {
@@ -518,159 +521,30 @@ test("computeHolderConcentration excludes pool vaults, curves, burns, lockers, a
   });
 });
 
-test("scoreSafety computes deterministic scores, prioritizes bad risks, caps at 8, and never mentions external vendors", () => {
-  // Clean graduated token ($BLOOD-like)
-  const clean = scoreSafety({
-    mintable: false,
-    freezable: false,
-    mutable: false,
-    transferFeePct: null,
-    permanentDelegate: false,
-    transferHook: false,
-    locked: 100,
-    lockKind: "burned",
-    top10Pct: 18.5,
-    top1Pct: 4.2,
-    devPct: 0,
-    snipersPct: 2.1,
-    lpMint: "EmEqUDRz18KPJuAVUB4oAYocB3b71SYzPt7wNc6w5Mvw",
-  });
-  assert.equal(clean.score, 0);
-  assert.deepEqual(clean.risks, []);
-  assert.equal(clean.lockKind, "burned");
+const [TRUMP, USDC] = ["6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"];
+/** The first bytes of the largest pool of TRUMP on Meteora DLMM, Orca and Raydium CLMM, as our node gave them on December 31, 2026. */
+const TRUMPS: [program: string, size: number, head: string][] = [
+  [METEORA_DLMM_PROGRAM, 904, "IQsxYrVlsQ0QJx4AWAKIE0CcAAAwVwUAVlX//6qqAADoAwAAAAAAACBOAAAAAAAA3f7//wAAAADoczVrAAAAAAAAAAAAAAAA/goAAN/+//8KAAABECcAAFZbeLrsW9b/BmMzGOog5/Y5jS8ygOj3+MOATiiOeKeNxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWG1Gp0hHVYdRherODgpBNN1UezvGkpeaGygbfpf/BhzF/aAv1YgWYSsdHYzByzXnLXu3W8tOsXTDPFHxVg2V9Lc4QDoAAAAAAAzGckBAAAAAAAAAAAAAAAAAAAAAAA="],
+  [ORCA_WHIRLPOOL_PROGRAM, 653, "P5XRDOGAYwkT5EH4ORPKaLBjT7Al/eqohzfoQRDRJV41ezN33e4czf8QAAYEQAYUBRi8OhhMAAAAAAAAAAAAAACAT+V0LwiI3QAAAAAAAAAAs/T//50oEwAAAAAAP9IIAAAAAABWW3i67FvW/wZjMxjqIOf2OY0vMoDo9/jDgE4ojninjUXLPKtZmNoa0hUALu5qDagOKqV9TabZJzScUNDwgPuoJfbRKBtpHxcAAAAAAAAAAMb6evO+2606PWXzaqvJdDGxu+TC0vbg5HymAgNFL11hINMhcp3aBYjx9EruMkk8f8bsOq1izAWRSJiCp3VJq7M="],
+  [RAYDIUM_CLMM_PROGRAM, 1544, "9+3j9dfD3kb/vwMkKhXOGC0+xLadlmOwEYhmCdTRCky/7YydGycrB2nwsFQPpVGboxO9AutV20DPVDKfLKg2qvJOtdwjCT8DE1ZbeLrsW9b/BmMzGOog5/Y5jS8ygOj3+MOATiiOeKeNxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWESp5RyOf67i/6F/QQboDJJ3Yb/kALDeTDBt53OhsiR13boVOk9GYTS/2nhkGPi+W+rjXUDBSXB4jUCIRZaKxrdd42Pdk2uE/5Kk+VXz22o9Y81cYyUWTt1a8zLA5x37I8GBgoAvlVbuzwAAAA="],
+];
 
-  // Mid-tier warnings only (no bad:true flags)
-  const warnings = scoreSafety({
-    mintable: false,
-    freezable: false,
-    mutable: true, // +5
-    transferFeePct: 2.5, // +10
-    permanentDelegate: false,
-    transferHook: true, // +15
-    closeAuthority: true, // +5
-    locked: 50,
-    lockKind: "unlocked", // +25 (warn because >= 20)
-    top10Pct: 35, // +12
-    top1Pct: 12, // +10
-    devPct: 6, // +8
-    snipersPct: 8, // +8
-    lpMint: null,
+test("the pools with their money in steps along the price say where their two coins lie", () => {
+  const read = TRUMPS.map(([program, size, head]) => {
+    const bytes = new Uint8Array(size);
+    bytes.set(Buffer.from(head, "base64"));
+    assert.equal(vaultsOf(program, bytes.subarray(1)), null);
+    assert.equal(vaultsOf(RAYDIUM_CPMM_PROGRAM, bytes), null);
+    return vaultsOf(program, bytes);
   });
-  assert.equal(warnings.score, 98);
-  assert.equal(warnings.risks.length, 8); // 9 triggered warnings capped to top 8
-  assert.ok(warnings.risks.every((r) => r.bad === false));
-  assert.equal(warnings.risks[0].name, "Partially unlocked liquidity");
-
-  // Extreme rug token: all danger flags active -> clamped to 100, bad risks sorted first, max 8
-  const extreme = scoreSafety({
-    mintable: true, // +35 bad
-    freezable: true, // +30 bad
-    mutable: true, // +5 warn
-    transferFeePct: 12, // +25 bad
-    permanentDelegate: true, // +35 bad
-    transferHook: true, // +15 warn
-    defaultFrozen: true, // +30 bad
-    closeAuthority: true, // +5 warn
-    locked: 0,
-    lockKind: "unlocked", // +25 bad
-    top10Pct: 65, // +25 bad
-    top1Pct: 30, // +20 bad
-    devPct: 15, // +15 bad
-    snipersPct: 20, // +15 bad
-    lpMint: null,
-  });
-  assert.equal(extreme.score, 100);
-  assert.equal(extreme.risks.length, 8);
-  assert.ok(extreme.risks.every((r) => r.bad === true));
-  assert.equal(extreme.risks[0].name, "Mint authority active");
-  assert.equal(extreme.risks[1].name, "Permanent delegate active");
-
-  // Verify zero vendor mentions across all generated risk strings.
-  for (const report of [clean, warnings, extreme]) {
-    for (const risk of report.risks) {
-      const text = `${risk.name} ${risk.says}`.toLowerCase();
-      assert.equal(text.includes("jupiter"), false);
-      assert.equal(text.includes("rugcheck"), false);
-    }
-  }
+  assert.deepEqual(read, [
+    [{ mint: TRUMP, vault: "DBxLBME3MbN1oEQhah8adNxYFwuLwhkr7BM3SEJ4uoTC" }, { mint: USDC, vault: "HbFACE7GxA7XP9PrwYBiR7ZvBbQh7fmUFcRJWrPDt51M" }],
+    [{ mint: TRUMP, vault: "5hSskQ2oidp518ok5ycpYZvmpsX23Qoa6bw8HFKcP1ro" }, { mint: USDC, vault: "3D8mjpfA89AQvBfj56hhDsVMoLHYLahCEWyxdX9C9zdQ" }],
+    [{ mint: TRUMP, vault: "2FpYjFwLvkxQjvHCLhy6pDeESNvNzjchFz8SFt5pRUmc" }, { mint: USDC, vault: "91AarR58PaEwfuZuYcWn4jvcFiqWL7Q2e4tZ3zzaiTkY" }],
+  ]);
 });
 
-const NOBODY = { count: 0, pct: 0, wallets: [] };
-
-/** What each group holds, the launch bundle, and who is new. */
-function buildForensics({ groups = [], launch = null, fresh = [0, 0] }: { groups?: number[]; launch?: ForensicsReport["launch"]; fresh?: [count: number, pct: number] }): ForensicsReport {
-  return {
-    birthSlot: 310_000_000,
-    analyzedHolders: 25,
-    nodes: [],
-    edges: [],
-    clusters: groups.map((totalPct, i) => ({ id: i + 1, kind: "funder" as const, label: `Group ${i + 1}`, root: null, wallets: [], totalPct, count: 2 })),
-    clusteredPct: groups.reduce((sum, held) => sum + held, 0),
-    launch,
-    block0Bundlers: NOBODY,
-    delayedBundlers: NOBODY,
-    hiddenSplits: NOBODY,
-    bridgeFunded: NOBODY,
-    freshWallets: { count: fresh[0], pct: fresh[1], wallets: [] },
-  };
-}
-
-const CLEAN_BASE = {
-  mintable: false,
-  freezable: false,
-  mutable: false,
-  transferFeePct: null,
-  permanentDelegate: false,
-  transferHook: false,
-  locked: 100,
-  lockKind: "burned" as const,
-  top10Pct: 16,
-  top1Pct: 4,
-  devPct: 0,
-  snipersPct: 0,
-  lpMint: "EmEqUDRz18KPJuAVUB4oAYocB3b71SYzPt7wNc6w5Mvw",
-};
-
-test("scoreSafety scores a launch bundle, linked wallets and new wallets, and says who and how much", () => {
-  // Below every threshold nothing is said, and the analysis is handed on as it is.
-  const quietForensics = buildForensics({ groups: [1.5, 2], launch: { groups: 1, wallets: 2, took: 3, held: 1.5, passed: 0 }, fresh: [2, 6] });
-  const quiet = scoreSafety({ ...CLEAN_BASE, forensics: quietForensics });
-  assert.equal(quiet.score, 0);
-  assert.deepEqual(quiet.risks, []);
-  assert.equal(quiet.forensics, quietForensics);
-
-  const warned = scoreSafety({ ...CLEAN_BASE, forensics: buildForensics({ groups: [4, 13], launch: { groups: 1, wallets: 3, took: 11.5, held: 4, passed: 0 }, fresh: [4, 12] }) });
-  assert.equal(warned.score, 10 + 12 + 8);
-  assert.equal(warned.risks.length, 3);
-  assert.ok(warned.risks.every((r) => r.bad === false));
-  assert.ok(warned.risks.some((r) => r.name === "Launch bundle still holds" && r.says === "3 wallets bundled 11.5% of supply at the launch. They hold 4% now."));
-  assert.ok(warned.risks.some((r) => r.name === "Linked wallets" && r.says === "1 group of wallets that belong together holds 13% of supply."));
-  assert.ok(warned.risks.some((r) => r.name === "New wallets" && r.says === "4 wallets that got their first SOL less than a day before buying hold 12%."));
-
-  // Everything at its worst: bad risks first, never more than a hundred, and the harmless ones make room.
-  const severeForensics = buildForensics({ groups: [24.5, 33.2], launch: { groups: 1, wallets: 6, took: 31, held: 24.5, passed: 0 }, fresh: [8, 22] });
-  const severe = scoreSafety({
-    ...CLEAN_BASE,
-    mintable: true, // +35 bad
-    freezable: true, // +30 bad
-    permanentDelegate: true, // +35 bad
-    transferFeePct: 8, // +25 bad
-    locked: 0,
-    lockKind: "unlocked", // +25 bad
-    mutable: true, // +5 warn (should be pushed out by >8 bad risks)
-    forensics: severeForensics,
-  });
-  assert.equal(severe.score, 100);
-  assert.equal(severe.risks.length, 8);
-  assert.ok(severe.risks.every((r) => r.bad === true));
-  assert.equal(severe.risks[0].name, "Mint authority active");
-  assert.ok(severe.risks.some((r) => r.name === "Launch bundle still holds" && r.says === "6 wallets bundled 31% of supply at the launch. They hold 24.5% now."));
-  assert.ok(severe.risks.some((r) => r.name === "Linked wallets hold a lot" && r.says === "1 group of wallets that belong together holds 33.2% of supply."));
-  assert.ok(severe.risks.some((r) => r.name === "New wallets hold a lot" && r.says === "8 wallets that got their first SOL less than a day before buying hold 22%."));
-  assert.equal(severe.forensics, severeForensics);
-
-  // One wallet alone, and no analysis at all.
-  const single = scoreSafety({ ...CLEAN_BASE, forensics: buildForensics({ fresh: [1, 20] }) });
-  assert.deepEqual(single.risks.map(({ says }) => says), ["1 wallet that got its first SOL less than a day before buying holds 20%."]);
-  assert.equal(scoreSafety(CLEAN_BASE).forensics, null);
+test("the authorities of the lock programs are those that sign for them", () => {
+  const lock = new PublicKey("LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE");
+  for (const seed of ["lock_cp_authority_seed", "program_authority_seed"]) assert.equal(isLockAccount(PublicKey.findProgramAddressSync([Buffer.from(seed)], lock)[0].toBase58()), true);
 });

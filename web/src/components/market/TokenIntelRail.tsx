@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
+import { ArrowUpRight, CheckCircle } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import type { Group, Picture } from "@/lib/forensics/judge";
@@ -11,7 +11,7 @@ import { EMPTY, how, isEmpty, isGone, line, part, rest, wallets } from "@/lib/fo
 import { hasLeft } from "@/lib/left-curve";
 import type { Market } from "@/lib/market";
 import { percent } from "@/lib/money";
-import type { SafetyReport, SafetyRisk } from "@/lib/more";
+import type { SafetyReport } from "@/lib/more";
 import { CoinInfo } from "./CoinInfo";
 import { CurveTube } from "./CurveTube";
 import { Tag } from "./forensics/Says";
@@ -20,8 +20,6 @@ import { Waiting } from "./forensics/Waiting";
 import { Net } from "./Net";
 import type { Place } from "./pool";
 
-/** What the figures and the map above say already. */
-const SAID_ABOVE = /top 10|^creator (holds|share)|^high creator|sniper|^new wallets|^linked wallets|^launch (bundle|was)/i;
 /** At this share of the liquidity it counts as locked. */
 const LOCKED = 80;
 
@@ -65,25 +63,19 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
   const curve = !hasLeft(market, place) && ((market?.launchpad != null && market.curve !== null) || safety?.lockKind === "curve");
   const clean = cleanOf(market, safety, curve);
 
-  // First what is bad, then the groups, then the rest, as far as there is room.
-  const risks = (safety?.risks ?? []).filter(({ name }) => !SAID_ABOVE.test(name));
-  const rows = [
-    ...risks.filter(({ bad }) => bad).map((risk) => <RiskRow key={risk.name} risk={risk} />),
-    ...(picture?.groups ?? []).map((group) => <GroupRow key={group.id} group={group} onOpen={() => onMap(group.wallets[0])} />),
-    ...risks.filter(({ bad }) => !bad).map((risk) => <RiskRow key={risk.name} risk={risk} />),
-  ].slice(0, 8);
+  const groups = (picture?.groups ?? []).slice(0, 8);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <Figures market={market} safety={safety} picture={picture} />
       {/* Lower than 110 px the map is a smudge. There the groups have its room, as many whole rows as it holds. */}
-      <div className="flex overflow-hidden max-xl:h-[190px] xl:min-h-0 xl:flex-1 xl:basis-0 [@container_(height<340px)]:hidden">
+      <div className="flex overflow-hidden max-xl:h-[190px] xl:min-h-0 xl:flex-1 xl:basis-0 [@container_(height<358px)]:hidden">
         <Net of={mint} instead={null}>{picture?.bubbles.length ? <SmallMap picture={picture} onOpen={onMap} /> : picture && isEmpty(picture) ? <p className="m-auto text-[13px] text-white/60">{EMPTY}</p> : !asked && <Waiting />}</Net>
       </div>
-      <div className="flex shrink-0 flex-col border-t border-white/10 px-3 py-1 [@container_(height<340px)]:min-h-0 [@container_(height<340px)]:flex-1">
-        <ul className="text-[12.5px] max-xl:[&>li:nth-child(n+4)]:hidden [@container_(height<340px)]:flex [@container_(height<340px)]:min-h-0 [@container_(height<340px)]:flex-1 [@container_(height<340px)]:flex-col [@container_(height<340px)]:flex-wrap [@container_(height<340px)]:content-start [@container_(height<340px)]:overflow-hidden [@container_(height>=340px)]:[&>li:nth-child(n+4)]:hidden [@container_(340px<=height<388px)]:[&>li:nth-child(n+3)]:hidden [@container_(340px<=height<364px)]:[&>li:nth-child(n+2)]:hidden [&>li]:w-full [&>li]:shrink-0">
-          {rows}
-          {!rows.length && picture?.watched && !picture.verdict && (
+      <div className="flex shrink-0 flex-col border-t border-white/10 px-3 py-1 [@container_(height<358px)]:min-h-0 [@container_(height<358px)]:flex-1">
+        <ul className="text-[12.5px] max-xl:[&>li:nth-child(n+4)]:hidden [@container_(height<358px)]:flex [@container_(height<358px)]:min-h-0 [@container_(height<358px)]:flex-1 [@container_(height<358px)]:flex-col [@container_(height<358px)]:flex-wrap [@container_(height<358px)]:content-start [@container_(height<358px)]:overflow-hidden [@container_(height>=358px)]:[&>li:nth-child(n+4)]:hidden [@container_(358px<=height<406px)]:[&>li:nth-child(n+3)]:hidden [@container_(358px<=height<382px)]:[&>li:nth-child(n+2)]:hidden [&>li]:w-full [&>li]:shrink-0">
+          {groups.map((group) => <GroupRow key={group.id} group={group} onOpen={() => onMap(group.wallets[0])} />)}
+          {!groups.length && picture?.watched && !picture.verdict && (
             <li className="flex min-h-[22px] items-center gap-2 text-white/85">
               <CheckCircle size={14} weight="fill" aria-hidden className="shrink-0 text-up" />
               Nobody bundled the launch
@@ -91,7 +83,7 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
           )}
         </ul>
         {(clean.length > 0 || tax !== null) && (
-          <p className="shrink-0 truncate pt-1 text-[12px] leading-tight text-white/65 [@container_(height<262px)]:hidden [@container_(340px<=height<406px)]:hidden">
+          <p className="shrink-0 truncate pt-1 text-[12px] leading-tight text-white/65 [@container_(height<282px)]:hidden [@container_(358px<=height<424px)]:hidden">
             {clean.join(" · ")}
             {tax !== null && (
               <>
@@ -114,17 +106,20 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
             {score === null ? <span className="font-normal text-white/45">-</span> : <>{Math.round(score)} <span className="font-normal text-white/65">/ 100</span></>}
           </span>
         </div>
+        {safety && score !== null && <Weighs risks={safety.risks} />}
         <CurveTube mint={mint} market={market} place={place} />
       </div>
     </div>
   );
 }
 
-const RiskRow = ({ risk: { name, says, bad } }: { risk: SafetyRisk }) => (
-  <li title={says || undefined} className="flex min-h-[22px] items-center gap-2">
-    <WarningCircle size={14} weight="fill" aria-label={bad ? "High risk" : "Warning"} className={`shrink-0 ${bad ? "text-down" : "text-accent"}`} />
-    <span className="min-w-0 flex-1 truncate leading-tight text-white/90">{name}</span>
-  </li>
+/** What the number is made of, the heaviest first. The pointer on one of them says how much it is. */
+const Weighs = ({ risks }: { risks: SafetyReport["risks"] }) => (
+  <p className="truncate text-[12px] leading-[14px] text-white/85">
+    {risks.length ? risks.slice(0, 3).map(({ name, says }, i) => (
+      <span key={name} title={says}>{i > 0 && <span className="mx-1 text-white/40">·</span>}{name}</span>
+    )) : <span className="text-white/65">Nothing found against it</span>}
+  </p>
 );
 
 /** One group with the number that it has on the map. */

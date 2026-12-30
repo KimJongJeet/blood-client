@@ -15,28 +15,11 @@ import { isAddress, list, number, record, share, text, whole } from "./market-re
 import type { Maker, Pools } from "./more-read";
 import { ourPools } from "./ours";
 import { polled } from "./polled";
+import type { SafetyReport, SafetyRisk } from "./safety-read";
 
 // Everything about a coin that its market does not tell, served strictly from our own Blood node.
 
-export type SafetyRisk = { name: string; says: string; bad: boolean };
-export type SafetyReport = {
-  score: number;
-  locked: number | null;
-  lockKind: "curve" | "burned" | "locked" | "unlocked" | null;
-  mintable: boolean | null;
-  freezable: boolean | null;
-  mutable: boolean | null;
-  transferFeePct: number | null;
-  permanentDelegate: boolean;
-  transferHook: boolean;
-  top10Pct: number | null;
-  top1Pct: number | null;
-  devPct: number | null;
-  snipersPct: number | null;
-  lpMint: string | null;
-  risks: SafetyRisk[];
-  forensics: ForensicsReport | null;
-};
+export type { SafetyReport, SafetyRisk } from "./safety-read";
 
 const LOCK_KINDS = new Set<NonNullable<SafetyReport["lockKind"]>>(["curve", "burned", "locked", "unlocked"]);
 const HOLDER_ROLES = new Set<HolderRole>([
@@ -241,7 +224,7 @@ export function readSafetyReport(raw: unknown): SafetyReport | null {
   if (typeof raw !== "object" || raw === null) return null;
   const data = record(raw);
   const score = number(data.score, 0, 100);
-  if (score === null) return null;
+  if (score === null && data.score !== null) return null;
   const lockKind =
     typeof data.lockKind === "string" && LOCK_KINDS.has(data.lockKind as NonNullable<SafetyReport["lockKind"]>)
       ? (data.lockKind as NonNullable<SafetyReport["lockKind"]>)
