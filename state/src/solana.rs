@@ -20,7 +20,7 @@ const ALT_HEADER_LEN: usize = 56;
 const NATIVE_LOADER: [u8; 32] = decode_base58_32("NativeLoader1111111111111111111111111111111");
 const BPF_LOADER_1: [u8; 32] = decode_base58_32("BPFLoader1111111111111111111111111111111111");
 const BPF_LOADER_2: [u8; 32] = decode_base58_32("BPFLoader2111111111111111111111111111111111");
-const BPF_LOADER_UPGRADEABLE: [u8; 32] =
+pub const BPF_LOADER_UPGRADEABLE: [u8; 32] =
     decode_base58_32("BPFLoaderUpgradeab1e11111111111111111111111");
 const LOADER_V4: [u8; 32] = decode_base58_32("LoaderV411111111111111111111111111111111111");
 const SECP256K1_PROGRAM: [u8; 32] =
@@ -1280,6 +1280,334 @@ where
         updates,
         needs_stale_mark: false,
     }
+}
+
+/// Extracts the `programdata_address` pubkey from a `BPFLoaderUpgradeable` `Program` account
+/// (`UpgradeableLoaderState::Program`, discriminant `2u32 LE` at bytes `0..4`, 32-byte address at `4..36`).
+pub fn parse_upgradeable_programdata_address(acct: &StoredAccount) -> Option<[u8; 32]> {
+    if acct.owner != BPF_LOADER_UPGRADEABLE || acct.data.len() < 36 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(acct.data[0..4].try_into().ok()?);
+    if tag != 2 {
+        return None;
+    }
+    let mut pd = [0u8; 32];
+    pd.copy_from_slice(&acct.data[4..36]);
+    Some(pd)
+}
+
+/// Zero-copy view of one decoded Solana `Entry` inside a bincode-serialized `Vec<Entry>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct RawEntryView<'a> {
+    pub num_hashes: u64,
+    pub hash: [u8; 32],
+    pub txs: Vec<&'a [u8]>,
+}
+
+struct ScannedWireTx<'a> {
+    raw: &'a [u8],
+    static_keys: &'a [u8],
+    v0_lookups: Vec<([u8; 32], &'a [u8], &'a [u8])>,
+}
+
+/// Scans one raw Solana wire transaction (Legacy, v0, or SIMD-0385 v1 `0x81`) from `cur`,
+/// returning its exact verbatim slice plus zero-copy static keys and v0 ALT lookup slices.
+fn scan_wire_tx<'a>(cur: &mut Cursor<'a>, collect_lookups: bool) -> Option<ScannedWireTx<'a>> {
+    let start = cur.pos;
+    let first = *cur.buf.get(cur.pos)?;
+    if first == TX_V1_PREFIX {
+        let _prefix = cur.read_u8()?;
+        let num_req_sigs = cur.read_u8()? as usize;
+        let num_ro_signed = cur.read_u8()? as usize;
+        let num_ro_unsigned = cur.read_u8()? as usize;
+        let config_mask = cur.read_u32_le()?;
+        if config_mask > 0x1f || (config_mask & 1) != ((config_mask >> 1) & 1) {
+            return None;
+        }
+        let _bh = cur.read_bytes(32)?;
+        let ix_count = cur.read_u8()? as usize;
+        let static_count = cur.read_u8()? as usize;
+        if num_req_sigs == 0
+            || static_count > MAX_ACCOUNT_LOCKS
+            || num_ro_signed >= num_req_sigs
+            || num_req_sigs.checked_add(num_ro_unsigned)? > static_count
+        {
+            return None;
+        }
+        let static_keys = cur.read_bytes(static_count.checked_mul(32)?)?;
+        if (config_mask & 1) != 0 {
+            let _ = cur.read_bytes(8)?;
+        }
+        if ((config_mask >> 2) & 1) != 0 {
+            let _ = cur.read_bytes(4)?;
+        }
+        if ((config_mask >> 3) & 1) != 0 {
+            let _ = cur.read_bytes(4)?;
+        }
+        if ((config_mask >> 4) & 1) != 0 {
+            let _ = cur.read_bytes(4)?;
+        }
+        let ix_headers = cur.read_bytes(ix_count.checked_mul(4)?)?;
+        for i in 0..ix_count {
+            let off = i * 4;
+            let acct_len = ix_headers[off + 1] as usize;
+            let data_len = u16::from_le_bytes([ix_headers[off + 2], ix_headers[off + 3]]) as usize;
+            let _ = cur.read_bytes(acct_len.checked_add(data_len)?)?;
+        }
+        let _sigs = cur.read_bytes(num_req_sigs.checked_mul(64)?)?;
+        let end = cur.pos;
+        if end - start > MAX_V1_TX_BYTES {
+            return None;
+        }
+        return Some(ScannedWireTx {
+            raw: &cur.buf[start..end],
+            static_keys,
+            v0_lookups: Vec::new(),
+        });
+    }
+
+    let sig_count = cur.read_compact_u16()?;
+    if sig_count == 0 || sig_count > 127 {
+        return None;
+    }
+    let _sigs = cur.read_bytes(sig_count.checked_mul(64)?)?;
+
+    let first_msg_byte = cur.read_u8()?;
+    let (versioned, num_req_sigs) = if (first_msg_byte & 0x80) != 0 {
+        if (first_msg_byte & 0x7f) != 0 {
+            return None;
+        }
+        (true, cur.read_u8()? as usize)
+    } else {
+        (false, first_msg_byte as usize)
+    };
+    let num_ro_signed = cur.read_u8()? as usize;
+    let num_ro_unsigned = cur.read_u8()? as usize;
+    if num_req_sigs == 0 || num_req_sigs != sig_count || num_ro_signed >= num_req_sigs {
+        return None;
+    }
+    let static_count = cur.read_compact_u16()?;
+    if num_req_sigs.checked_add(num_ro_unsigned)? > static_count {
+        return None;
+    }
+    let static_keys = cur.read_bytes(static_count.checked_mul(32)?)?;
+    let _bh = cur.read_bytes(32)?;
+
+    let ix_count = cur.read_compact_u16()?;
+    for _ in 0..ix_count {
+        let _prog_idx = cur.read_u8()?;
+        let acct_len = cur.read_compact_u16()?;
+        let _accts = cur.read_bytes(acct_len)?;
+        let data_len = cur.read_compact_u16()?;
+        let _data = cur.read_bytes(data_len)?;
+    }
+
+    let mut v0_lookups = Vec::new();
+    if versioned {
+        let lookup_count = cur.read_compact_u16()?;
+        if collect_lookups && lookup_count > 0 {
+            v0_lookups.reserve(lookup_count);
+        }
+        for _ in 0..lookup_count {
+            let table_key = cur.read_key32()?;
+            let w_len = cur.read_compact_u16()?;
+            let w_idxs = cur.read_bytes(w_len)?;
+            let r_len = cur.read_compact_u16()?;
+            let r_idxs = cur.read_bytes(r_len)?;
+            if collect_lookups {
+                v0_lookups.push((table_key, w_idxs, r_idxs));
+            }
+        }
+    }
+
+    let end = cur.pos;
+    if end - start > MAX_LEGACY_TX_BYTES {
+        return None;
+    }
+    Some(ScannedWireTx {
+        raw: &cur.buf[start..end],
+        static_keys,
+        v0_lookups,
+    })
+}
+
+/// Parses a bincode-serialized `Vec<solana_entry::entry::Entry>` into zero-copy entry views.
+#[allow(dead_code)]
+pub fn parse_bincode_entries(bytes: &[u8]) -> Option<Vec<RawEntryView<'_>>> {
+    let mut cur = Cursor::new(bytes);
+    let entry_count = cur.read_u64_le()? as usize;
+    if entry_count > 65_536 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(entry_count.min(1_024));
+    for _ in 0..entry_count {
+        let num_hashes = cur.read_u64_le()?;
+        let hash = cur.read_key32()?;
+        let tx_count = cur.read_u64_le()? as usize;
+        if tx_count > 65_536 {
+            return None;
+        }
+        let mut txs = Vec::with_capacity(tx_count.min(1_024));
+        for _ in 0..tx_count {
+            let scanned = scan_wire_tx(&mut cur, false)?;
+            txs.push(scanned.raw);
+        }
+        out.push(RawEntryView {
+            num_hashes,
+            hash,
+            txs,
+        });
+    }
+    Some(out)
+}
+
+/// Allocation-free count of `(entry_count, tx_count)` in a bincode-serialized `Vec<Entry>`.
+/// Returns `(0, 0)` on malformed or empty input.
+pub fn count_bincode_entries_and_txs(bytes: &[u8]) -> (u32, u32) {
+    let mut cur = Cursor::new(bytes);
+    let Some(entry_count) = cur.read_u64_le() else {
+        return (0, 0);
+    };
+    if entry_count > 65_536 {
+        return (0, 0);
+    }
+    let mut total_txs: u64 = 0;
+    for _ in 0..entry_count {
+        if cur.read_u64_le().is_none() || cur.read_bytes(32).is_none() {
+            return (entry_count.min(u32::MAX as u64) as u32, total_txs.min(u32::MAX as u64) as u32);
+        }
+        let Some(tx_count) = cur.read_u64_le() else {
+            return (entry_count.min(u32::MAX as u64) as u32, total_txs.min(u32::MAX as u64) as u32);
+        };
+        if tx_count > 65_536 {
+            return (entry_count.min(u32::MAX as u64) as u32, total_txs.min(u32::MAX as u64) as u32);
+        }
+        total_txs = total_txs.saturating_add(tx_count);
+        for _ in 0..tx_count {
+            if scan_wire_tx(&mut cur, false).is_none() {
+                return (
+                    entry_count.min(u32::MAX as u64) as u32,
+                    total_txs.min(u32::MAX as u64) as u32,
+                );
+            }
+        }
+    }
+    (
+        entry_count.min(u32::MAX as u64) as u32,
+        total_txs.min(u32::MAX as u64) as u32,
+    )
+}
+
+#[inline]
+fn scanned_tx_matches_program_filter(
+    scanned: &ScannedWireTx<'_>,
+    filter: &HashSet<[u8; 32]>,
+    db: Option<&StateDb>,
+) -> bool {
+    for chunk in scanned.static_keys.chunks_exact(32) {
+        let key: &[u8; 32] = chunk.try_into().unwrap();
+        if filter.contains(key) {
+            return true;
+        }
+    }
+    if scanned.v0_lookups.is_empty() {
+        return false;
+    }
+    let Some(db_ref) = db else {
+        return false;
+    };
+    for (table_key, w_idxs, r_idxs) in &scanned.v0_lookups {
+        if filter.contains(table_key) {
+            return true;
+        }
+        let acct = db_ref
+            .get_account_hot_arc(table_key)
+            .flatten()
+            .or_else(|| db_ref.get_account(table_key).ok().flatten().map(std::sync::Arc::new));
+        let Some(acct) = acct else {
+            continue;
+        };
+        if acct.owner != ALT_PROGRAM_ID
+            || acct.data.len() < ALT_HEADER_LEN
+            || (acct.data.len() - ALT_HEADER_LEN) % 32 != 0
+        {
+            continue;
+        }
+        let num_entries = (acct.data.len() - ALT_HEADER_LEN) / 32;
+        for &idx in w_idxs.iter().chain(r_idxs.iter()) {
+            if (idx as usize) < num_entries {
+                let off = ALT_HEADER_LEN + (idx as usize) * 32;
+                let key: &[u8; 32] = acct.data[off..off + 32].try_into().unwrap();
+                if filter.contains(key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Filters a bincode-serialized `Vec<Entry>` server-side, keeping only entries that contain at
+/// least one transaction mentioning any pubkey/program in `filter` (checking static keys zero-copy
+/// first, then optional local `StateDb` ALT resolution for v0 CPI programs).
+///
+/// Returns `Some(filtered_bincode_bytes)` when at least one transaction matched, or `None` when
+/// the batch contains zero matching transactions (allowing ShredStream to skip sending empty frames).
+pub fn filter_bincode_entries_by_programs(
+    bytes: &[u8],
+    filter: &HashSet<[u8; 32]>,
+    db: Option<&StateDb>,
+) -> Option<Vec<u8>> {
+    if filter.is_empty() {
+        return Some(bytes.to_vec());
+    }
+    let mut cur = Cursor::new(bytes);
+    let entry_count = cur.read_u64_le()? as usize;
+    if entry_count == 0 || entry_count > 65_536 {
+        return None;
+    }
+
+    let mut kept_entries: Vec<(u64, [u8; 32], Vec<&[u8]>)> = Vec::new();
+    let mut out_bytes_est: usize = 8;
+
+    for _ in 0..entry_count {
+        let num_hashes = cur.read_u64_le()?;
+        let hash = cur.read_key32()?;
+        let tx_count = cur.read_u64_le()? as usize;
+        if tx_count > 65_536 {
+            return None;
+        }
+        let mut kept_txs: Vec<&[u8]> = Vec::new();
+        for _ in 0..tx_count {
+            let scanned = scan_wire_tx(&mut cur, db.is_some())?;
+            if scanned_tx_matches_program_filter(&scanned, filter, db) {
+                out_bytes_est = out_bytes_est.saturating_add(scanned.raw.len());
+                kept_txs.push(scanned.raw);
+            }
+        }
+        if !kept_txs.is_empty() {
+            out_bytes_est = out_bytes_est.saturating_add(48);
+            kept_entries.push((num_hashes, hash, kept_txs));
+        }
+    }
+
+    if kept_entries.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(out_bytes_est);
+    out.extend_from_slice(&(kept_entries.len() as u64).to_le_bytes());
+    for (num_hashes, hash, txs) in kept_entries {
+        out.extend_from_slice(&num_hashes.to_le_bytes());
+        out.extend_from_slice(&hash);
+        out.extend_from_slice(&(txs.len() as u64).to_le_bytes());
+        for raw in txs {
+            out.extend_from_slice(raw);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

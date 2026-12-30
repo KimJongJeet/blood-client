@@ -1,0 +1,172 @@
+/// Native Blood unit & property/fuzz tests for Prop-AMM pricing math and linear/refined invariants.
+namespace propamm
+
+priv struct Prng { x: u64 }
+
+@overflow(wrap)
+pub fn Prng.next(mut r: Prng) -> u64 {
+    r.x = r.x ^ (r.x << 13)
+    r.x = r.x ^ (r.x >> 7)
+    r.x = r.x ^ (r.x << 17)
+    r.x
+}
+
+pub fn Prng.range(mut r: Prng, lo: u64, hi: u64) -> u64 {
+    lo + (r.next() % (hi - lo + 1))
+}
+
+test "refined SpreadBps and SkewBps accept bounds and reject out-of-range values" {
+    assert propamm.linear.parse_spread_bps(0) is .Some(_)
+    assert propamm.linear.parse_spread_bps(500) is .Some(_)
+    assert propamm.linear.parse_spread_bps(501) is .None
+    assert propamm.linear.parse_spread_bps(std.u64.MAX) is .None
+
+    assert propamm.linear.parse_skew_bps(0) is .Some(_)
+    assert propamm.linear.parse_skew_bps(2_000) is .Some(_)
+    assert propamm.linear.parse_skew_bps(2_001) is .None
+    assert propamm.linear.parse_skew_bps(std.u64.MAX) is .None
+}
+
+test "linear witness state machine discharges solvency only when vaults cover books" {
+    let .Some(s) = propamm.linear.verify_signer(true) else { assert false; return }
+    let .Some(o) = propamm.linear.verify_owner(true) else { propamm.linear.drop_signer(move s); assert false; return }
+    let .Some(f) = propamm.linear.verify_oracle_fresh(100, 105) else {
+        propamm.linear.drop_signer(move s)
+        propamm.linear.drop_owner(move o)
+        assert false
+        return
+    }
+    let .Some(d) = propamm.linear.verify_vaults_disjoint(true) else {
+        propamm.linear.drop_signer(move s)
+        propamm.linear.drop_owner(move o)
+        propamm.linear.drop_oracle_fresh(move f)
+        assert false
+        return
+    }
+    let ob = propamm.linear.open_solvency(move s, move o, move f, move d)
+    let .Some(bal) = propamm.linear.verify_solvency(move ob, 1_050, 1_000, 2_000, 2_000) else {
+        assert false
+        return
+    }
+    propamm.linear.commit_swap(move bal)
+
+    // Stale oracle and insolvent vault must be rejected (linear Options must be matched exhaustively).
+    match propamm.linear.verify_oracle_fresh(106, 105) {
+        .None => {}
+        .Some(w) => { propamm.linear.drop_oracle_fresh(move w); assert false }
+    }
+    match propamm.linear.verify_signer(false) {
+        .None => {}
+        .Some(w) => { propamm.linear.drop_signer(move w); assert false }
+    }
+    match propamm.linear.verify_owner(false) {
+        .None => {}
+        .Some(w) => { propamm.linear.drop_owner(move w); assert false }
+    }
+    match propamm.linear.verify_vaults_disjoint(false) {
+        .None => {}
+        .Some(w) => { propamm.linear.drop_vaults_disjoint(move w); assert false }
+    }
+
+    let .Some(s2) = propamm.linear.verify_signer(true) else { assert false; return }
+    let .Some(o2) = propamm.linear.verify_owner(true) else { propamm.linear.drop_signer(move s2); assert false; return }
+    let .Some(f2) = propamm.linear.verify_oracle_fresh(105, 105) else {
+        propamm.linear.drop_signer(move s2)
+        propamm.linear.drop_owner(move o2)
+        assert false
+        return
+    }
+    let .Some(d2) = propamm.linear.verify_vaults_disjoint(true) else {
+        propamm.linear.drop_signer(move s2)
+        propamm.linear.drop_owner(move o2)
+        propamm.linear.drop_oracle_fresh(move f2)
+        assert false
+        return
+    }
+    let ob2 = propamm.linear.open_solvency(move s2, move o2, move f2, move d2)
+    match propamm.linear.verify_solvency(move ob2, 999, 1_000, 2_000, 2_000) {
+        .None => {}
+        .Some(bal2) => { propamm.linear.commit_swap(move bal2); assert false }
+    }
+}
+
+test "wide multiply and Q32.32 fixed-point arithmetic match exact math" {
+    assert mul_wide(0, std.u64.MAX) == Wide { high: 0, low: 0 }
+    assert mul_wide(std.u64.MAX, std.u64.MAX) == Wide { high: std.u64.MAX - 1, low: 1 }
+    assert mul_wide(ONE_Q32, ONE_Q32) == Wide { high: 1, low: 0 }
+
+    // 1.0 * 150.0 = 150.0
+    assert mul_q32_floor(1_000_000, 150 * ONE_Q32) == .Some(150_000_000)
+    // Ceiling rounds up when fractional bits are non-zero.
+    assert mul_q32_ceil(1, ONE_Q32 + 1) == .Some(2)
+    assert mul_q32_ceil(1, ONE_Q32) == .Some(1)
+    // Overflow returns None cleanly.
+    assert mul_q32_floor(std.u64.MAX, ONE_Q32 * 2) is .None
+
+    // Exact floor reciprocal floor(2^64 / p):
+    assert inv_q32_floor(0) is .None
+    assert inv_q32_floor(1) is .None
+    assert inv_q32_floor(ONE_Q32) == .Some(ONE_Q32)
+    assert inv_q32_floor(2 * ONE_Q32) == .Some(ONE_Q32 / 2)
+    assert inv_q32_floor(3) == .Some(6_148_914_691_236_517_205)
+    assert inv_q32_floor(std.u64.MAX) == .Some(1)
+}
+
+test "skewed quote pricing is monotonic and respects max_base_out and spreads" {
+    let .Some(bid) = propamm.linear.parse_spread_bps(10) else { assert false; return }
+    let .Some(ask) = propamm.linear.parse_spread_bps(10) else { assert false; return }
+    let .Some(zero_skew) = propamm.linear.parse_skew_bps(0) else { assert false; return }
+    let .Some(hi_skew) = propamm.linear.parse_skew_bps(500) else { assert false; return }
+
+    // 1 Base = 150 Quote (Q32.32)
+    let mid = 150 * ONE_Q32
+    let va: u64 = 100_000_000_000
+    let vb: u64 = 15_000_000_000_000
+
+    let q_flat = try { quote_sell_base(10_000_000_000, mid, bid, zero_skew, va, vb)? } catch { _ => 0 }
+    let q_skew = try { quote_sell_base(10_000_000_000, mid, bid, hi_skew, va, vb)? } catch { _ => 0 }
+    // Selling 10% of base vault with 500 bps skew incurs ~50 bps extra spread => strictly less quote out.
+    assert q_flat > 0 && q_skew > 0 && q_skew < q_flat
+
+    // Buying base respects max_base_out cap.
+    let capped = try {
+        let _ = quote_buy_base(1_000_000_000, mid, ask, zero_skew, 1_000, va, vb)?
+        false
+    } catch { f => f == .ExceedsMaxOut }
+    assert capped
+}
+
+test "fuzz: 20,000 random quotes never allow round-trip arbitrage or exceed books" (seed: u64) {
+    let r = Prng { x: seed + 0x9e37_79b9 }
+    let checked: u64 = 0
+    for _ in 0..20_000u64 {
+        // Price spanning 0.01 to 1,000 quote per base in Q32.32.
+        let mid_price_q32 = r.range(42_949_673, 4_294_967_296_000)
+        let bid_raw = r.next() % 501
+        let ask_raw = r.next() % 501
+        let skew_raw = r.next() % 2_001
+        let .Some(bid) = propamm.linear.parse_spread_bps(bid_raw) else { continue }
+        let .Some(ask) = propamm.linear.parse_spread_bps(ask_raw) else { continue }
+        let .Some(skew) = propamm.linear.parse_skew_bps(skew_raw) else { continue }
+
+        let va = r.range(10_000_000, 10_000_000_000)
+        let vb = r.range(10_000_000_000, 10_000_000_000_000)
+        let max_base_out = va
+        let base_in = r.range(100, va / 4 + 100)
+
+        let quote_out = try {
+            quote_sell_base(base_in, mid_price_q32, bid, skew, va, vb)?
+        } catch { _ => continue }
+
+        assert quote_out > 0 && quote_out <= vb
+        checked += 1
+
+        // Immediate round-trip back B -> A must NEVER return more base than base_in.
+        let base_back = try {
+            quote_buy_base(quote_out, mid_price_q32, ask, skew, max_base_out, va + base_in, vb - quote_out)?
+        } catch { _ => continue }
+
+        assert base_back <= base_in
+    }
+    assert checked > 10_000
+}

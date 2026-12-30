@@ -1,16 +1,16 @@
-//! Native Yellowstone Dragon's Mouth (`geyser.Geyser`) gRPC server for `blood-state`.
+//! Native Yellowstone Dragon's Mouth (`geyser.Geyser`) AND Post-Jito-Sunset Drop-In
+//! ShredStream (`shredstream.ShredstreamProxy`) gRPC server for `blood-state`.
 //!
-//! Wire-compatible with official `yellowstone-grpc-proto` (`geyser.proto`) field tags using
-//! `tonic` + `prost` with zero `protoc` build dependency. Serves bidirectional streaming
-//! `/geyser.Geyser/Subscribe` (`PROCESSED` from BTAP v2 / BSHM v3 early slots & batches,
-//! `CONFIRMED` / `FINALIZED` from RocksDB block commits) plus unary `Ping`, `GetSlot`,
-//! `GetLatestBlockhash`, `GetBlockHeight`, `IsBlockhashValid`, and `GetVersion` over a
-//! Unix domain socket (`/run/bloodclient/grpc.sock` behind Caddy h2c TLS at `grpc.bloodclient.app`)
-//! and/or optional TCP socket (`STATE_GRPC_ADDR`).
+//! Wire-compatible with official `yellowstone-grpc-proto` (`geyser.proto`) AND
+//! `jito-labs/mev-protos` (`shredstream.proto`) field tags using `tonic` + `prost` with zero
+//! `protoc` build dependency. Both services share the same HTTP/2 server over the local Unix
+//! domain socket (`/run/bloodclient/grpc.sock` behind Caddy h2c TLS at `grpc.bloodclient.app`
+//! and `shreds.bloodclient.app`) and/or optional TCP socket (`STATE_GRPC_ADDR`).
 
 use crate::db::StateDb;
-use crate::events::{GrpcStreamEvent, SubscriptionHub};
+use crate::events::{GrpcStreamEvent, SubscriptionHub, DEFAULT_SHREDSTREAM_MAX_SUBS};
 use crate::rpc::RpcEngine;
+use crate::solana::filter_bincode_entries_by_programs;
 use crate::types::{decode_pubkey, decode_signature, encode_pubkey};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -21,17 +21,20 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::body::BoxBody;
 use tonic::codec::ProstCodec;
-use tonic::server::{Grpc, NamedService, StreamingService, UnaryService};
+use tonic::server::{Grpc, NamedService, ServerStreamingService, StreamingService, UnaryService};
 use tonic::{Request, Response, Status};
 use tower::Service;
 use tracing::{debug, info};
 
 const GRPC_SERVICE_NAME: &str = "geyser.Geyser";
+const SHREDSTREAM_SERVICE_NAME: &str = "shredstream.ShredstreamProxy";
 const GRPC_CLIENT_BUFFER: usize = 512;
+const SHREDSTREAM_CLIENT_BUFFER: usize = 256;
+const MAX_SHREDSTREAM_PROGRAM_FILTERS: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Wire-compatible Yellowstone `geyser.proto` Prost messages (exact tag numbers)
@@ -321,6 +324,23 @@ pub struct GetVersionResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Wire-compatible Jito `shredstream.proto` Prost messages (exact tag numbers)
+// ---------------------------------------------------------------------------
+
+/// `shredstream.SubscribeEntriesRequest` (empty message in `jito-labs/mev-protos`).
+#[derive(Clone, PartialEq, Message)]
+pub struct SubscribeEntriesRequest {}
+
+/// `shredstream.Entry` (`uint64 slot = 1; bytes entries = 2;` — bincode `Vec<solana_entry::entry::Entry>`).
+#[derive(Clone, PartialEq, Message)]
+pub struct ShredstreamEntry {
+    #[prost(uint64, tag = "1")]
+    pub slot: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub entries: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
 // Compiled subscriber filter matching engine
 // ---------------------------------------------------------------------------
 
@@ -536,6 +556,65 @@ impl ActiveSubscription {
                         }));
                     }
                 }
+            }
+            GrpcStreamEvent::SpecDelta {
+                slot,
+                txs,
+                accounts,
+                ..
+            } => {
+                // STRICT SAFETY INVARIANT: speculative deltas only push to PROCESSED (0) subscribers.
+                if self.commitment != 0 {
+                    return;
+                }
+                if !self.accounts.is_empty() && !accounts.is_empty() {
+                    self.emit_accounts(accounts, tx);
+                }
+                if !self.txs.is_empty() && !txs.is_empty() {
+                    for (idx, t) in txs.iter().enumerate() {
+                        let mut matched = Vec::new();
+                        for (name, f) in &self.txs {
+                            if f.matches(&t.signature, t.is_vote, t.err.is_some(), &t.mentions) {
+                                matched.push(name.clone());
+                            }
+                        }
+                        if !matched.is_empty() {
+                            let _ = tx.try_send(Ok(SubscribeUpdate {
+                                filters: matched,
+                                update_oneof: Some(
+                                    subscribe_update::UpdateOneof::TransactionStatus(
+                                        SubscribeUpdateTransactionStatus {
+                                            slot: *slot,
+                                            signature: t.signature.to_vec(),
+                                            is_vote: t.is_vote,
+                                            index: idx as u64,
+                                        },
+                                    ),
+                                ),
+                            }));
+                        }
+                    }
+                }
+            }
+            GrpcStreamEvent::SpecRollback {
+                slot,
+                parent_slot,
+                ..
+            } => {
+                if self.commitment != 0 || self.slots.is_empty() {
+                    return;
+                }
+                let filters: Vec<String> = self.slots.iter().map(|(n, _)| n.clone()).collect();
+                let _ = tx.try_send(Ok(SubscribeUpdate {
+                    filters,
+                    update_oneof: Some(subscribe_update::UpdateOneof::Slot(
+                        SubscribeUpdateSlot {
+                            slot: *slot,
+                            parent: Some(*parent_slot),
+                            status: 5, // SLOT_DEAD in yellowstone geyser.proto
+                        },
+                    )),
+                }));
             }
             GrpcStreamEvent::ConfirmedBlock {
                 block,
@@ -946,12 +1025,214 @@ impl Service<http::Request<BoxBody>> for BloodGeyserService {
     }
 }
 
-/// Serves the Yellowstone Dragon's Mouth gRPC service over a Unix domain socket (`0666`)
-/// behind Caddy h2c TLS termination (`grpc.bloodclient.app:443`).
+/// Drop-in Jito ShredStream (`shredstream.ShredstreamProxy`) gRPC service mounted alongside
+/// `geyser.Geyser` on the same HTTP/2 listener (`/run/bloodclient/grpc.sock`).
+#[derive(Clone)]
+pub struct BloodShredstreamService {
+    db: Arc<StateDb>,
+    hub: Arc<SubscriptionHub>,
+    auth_token: String,
+    sub_sem: Arc<Semaphore>,
+}
+
+impl BloodShredstreamService {
+    pub fn new(
+        db: Arc<StateDb>,
+        hub: Arc<SubscriptionHub>,
+        auth_token: String,
+        max_subs: usize,
+    ) -> Self {
+        let cap = max_subs.max(1);
+        hub.set_shredstream_max_subs(cap);
+        Self {
+            db,
+            hub,
+            auth_token,
+            sub_sem: Arc::new(Semaphore::new(cap)),
+        }
+    }
+
+    pub fn max_subs_from_env() -> usize {
+        std::env::var("STATE_SHREDSTREAM_MAX_SUBS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_SHREDSTREAM_MAX_SUBS)
+    }
+
+    fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        if self.auth_token.is_empty() {
+            return Ok(());
+        }
+        let provided = req
+            .metadata()
+            .get("x-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if subtle::ConstantTimeEq::ct_eq(provided.as_bytes(), self.auth_token.as_bytes()).into() {
+            Ok(())
+        } else {
+            Err(Status::unauthenticated("invalid or missing x-token"))
+        }
+    }
+
+    fn parse_program_filter<T>(req: &Request<T>) -> Result<Option<HashSet<[u8; 32]>>, Status> {
+        let Some(raw_val) = req.metadata().get("x-blood-program-filter") else {
+            return Ok(None);
+        };
+        let text = raw_val.to_str().map_err(|_| {
+            Status::invalid_argument("x-blood-program-filter header must be valid ASCII")
+        })?;
+        let mut set = HashSet::new();
+        for tok in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if set.len() >= MAX_SHREDSTREAM_PROGRAM_FILTERS {
+                return Err(Status::invalid_argument(format!(
+                    "x-blood-program-filter exceeds max {MAX_SHREDSTREAM_PROGRAM_FILTERS} programs"
+                )));
+            }
+            let pk = decode_pubkey(tok).ok_or_else(|| {
+                Status::invalid_argument(format!(
+                    "invalid base58 pubkey in x-blood-program-filter: {tok}"
+                ))
+            })?;
+            set.insert(pk);
+        }
+        if set.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(set))
+        }
+    }
+}
+
+struct ShredSubscriberGuard {
+    hub: Arc<SubscriptionHub>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for ShredSubscriberGuard {
+    fn drop(&mut self) {
+        self.hub.dec_shred_subs();
+    }
+}
+
+impl NamedService for BloodShredstreamService {
+    const NAME: &'static str = SHREDSTREAM_SERVICE_NAME;
+}
+
+struct SubscribeEntriesSvc(BloodShredstreamService);
+impl ServerStreamingService<SubscribeEntriesRequest> for SubscribeEntriesSvc {
+    type Response = ShredstreamEntry;
+    type ResponseStream = ReceiverStream<Result<ShredstreamEntry, Status>>;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Response<Self::ResponseStream>, Status>> + Send>>;
+
+    fn call(&mut self, request: Request<SubscribeEntriesRequest>) -> Self::Future {
+        let svc = self.0.clone();
+        Box::pin(async move {
+            svc.check_auth(&request)?;
+            let program_filter = BloodShredstreamService::parse_program_filter(&request)?;
+            let permit = Arc::clone(&svc.sub_sem)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted(
+                        "max concurrent ShredStream subscribers reached; try again later",
+                    )
+                })?;
+
+            svc.hub.inc_shred_subs();
+            let guard = ShredSubscriberGuard {
+                hub: Arc::clone(&svc.hub),
+                _permit: permit,
+            };
+
+            let (out_tx, out_rx) =
+                mpsc::channel::<Result<ShredstreamEntry, Status>>(SHREDSTREAM_CLIENT_BUFFER);
+            let mut shred_rx = svc.hub.subscribe_shreds();
+            let db = Arc::clone(&svc.db);
+            let hub = Arc::clone(&svc.hub);
+
+            tokio::spawn(async move {
+                let _guard = guard;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = out_tx.closed() => break,
+                        ev = shred_rx.recv() => {
+                            match ev {
+                                Ok(batch) => {
+                                    let payload_bytes = match program_filter {
+                                        None => batch.entries_bytes.clone(),
+                                        Some(ref filter) => {
+                                            match filter_bincode_entries_by_programs(
+                                                &batch.entries_bytes,
+                                                filter,
+                                                Some(db.as_ref()),
+                                            ) {
+                                                Some(filtered) => filtered,
+                                                None => continue,
+                                            }
+                                        }
+                                    };
+                                    let msg = ShredstreamEntry {
+                                        slot: batch.slot,
+                                        entries: payload_bytes,
+                                    };
+                                    // Strict non-blocking drop-on-lag so slow egress never saturates NIC.
+                                    match out_tx.try_send(Ok(msg)) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            hub.inc_shred_dropped(1);
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    hub.inc_shred_dropped(n);
+                                    debug!(lagged = n, "shredstream subscriber lagged; dropped batches");
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(Response::new(ReceiverStream::new(out_rx)))
+        })
+    }
+}
+
+impl Service<http::Request<BoxBody>> for BloodShredstreamService {
+    type Response = http::Response<BoxBody>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<BoxBody>) -> Self::Future {
+        let svc = self.clone();
+        match req.uri().path() {
+            "/shredstream.ShredstreamProxy/SubscribeEntries" => Box::pin(async move {
+                let mut grpc = Grpc::new(ProstCodec::default());
+                Ok(grpc.server_streaming(SubscribeEntriesSvc(svc), req).await)
+            }),
+            _ => Box::pin(async move {
+                Ok(Status::unimplemented("unknown shredstream.ShredstreamProxy method").into_http())
+            }),
+        }
+    }
+}
+
+/// Serves both Yellowstone Dragon's Mouth (`geyser.Geyser`) and drop-in ShredStream
+/// (`shredstream.ShredstreamProxy`) over a single Unix domain socket (`0666`) behind Caddy h2c TLS.
 #[cfg(unix)]
 pub async fn serve_grpc_unix(
     socket_path: &std::path::Path,
-    service: BloodGeyserService,
+    geyser_service: BloodGeyserService,
+    shredstream_service: BloodShredstreamService,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -971,36 +1252,46 @@ pub async fn serve_grpc_unix(
         .with_context(|| format!("failed to bind gRPC unix socket {}", socket_path.display()))?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666))?;
 
-    info!(socket = %socket_path.display(), "Yellowstone Dragon's Mouth gRPC listening on Unix socket");
+    info!(
+        socket = %socket_path.display(),
+        "Yellowstone gRPC + ShredStream Proxy listening on Unix socket"
+    );
 
     let incoming = UnixListenerStream::new(uds);
     tonic::transport::Server::builder()
-        .add_service(service)
+        .add_service(geyser_service)
+        .add_service(shredstream_service)
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
         })
         .await
-        .context("Yellowstone gRPC Unix server exited with error")?;
+        .context("gRPC Unix server exited with error")?;
 
     let _ = std::fs::remove_file(socket_path);
     Ok(())
 }
 
-/// Serves the Yellowstone Dragon's Mouth gRPC service over TCP (`STATE_GRPC_ADDR`, e.g. `127.0.0.1:10000`).
+/// Serves both Yellowstone Dragon's Mouth (`geyser.Geyser`) and drop-in ShredStream
+/// (`shredstream.ShredstreamProxy`) over TCP (`STATE_GRPC_ADDR`, e.g. `127.0.0.1:10000`).
 pub async fn serve_grpc_tcp(
     addr: std::net::SocketAddr,
-    service: BloodGeyserService,
+    geyser_service: BloodGeyserService,
+    shredstream_service: BloodShredstreamService,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    info!(addr = %addr, "Yellowstone Dragon's Mouth gRPC listening on TCP");
+    info!(
+        addr = %addr,
+        "Yellowstone gRPC + ShredStream Proxy listening on TCP"
+    );
     tonic::transport::Server::builder()
         .tcp_nodelay(true)
-        .add_service(service)
+        .add_service(geyser_service)
+        .add_service(shredstream_service)
         .serve_with_shutdown(addr, async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
         })
         .await
-        .context("Yellowstone gRPC TCP server exited with error")
+        .context("gRPC TCP server exited with error")
 }
 
 #[cfg(test)]
@@ -1207,6 +1498,349 @@ mod tests {
         drop(sub_tx);
         drop(stream);
         drop(client);
+        drop(channel);
+        let _ = tx_stop.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;
+    }
+
+    fn build_test_legacy_tx(sig_byte: u8, payer: [u8; 32], dest: [u8; 32], prog: [u8; 32]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.push(1); // 1 signature
+        raw.extend_from_slice(&[sig_byte; 64]);
+        raw.push(1); // num_required_signatures
+        raw.push(0); // num_readonly_signed
+        raw.push(1); // num_readonly_unsigned
+        raw.push(3); // 3 static keys
+        raw.extend_from_slice(&payer);
+        raw.extend_from_slice(&dest);
+        raw.extend_from_slice(&prog);
+        raw.extend_from_slice(&[0xEEu8; 32]); // blockhash
+        raw.push(1); // 1 instruction
+        raw.push(2); // program_id_index
+        raw.push(2); // 2 accounts
+        raw.push(0);
+        raw.push(1);
+        raw.push(4); // 4B data
+        raw.extend_from_slice(&[1, 2, 3, 4]);
+        raw
+    }
+
+    fn encode_bincode_entries(entries: &[(u64, [u8; 32], Vec<Vec<u8>>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (num_hashes, hash, txs) in entries {
+            out.extend_from_slice(&num_hashes.to_le_bytes());
+            out.extend_from_slice(hash);
+            out.extend_from_slice(&(txs.len() as u64).to_le_bytes());
+            for tx in txs {
+                out.extend_from_slice(tx);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bincode_vec_entry_parsing_and_program_filter_saves_bandwidth() {
+        use crate::solana::{count_bincode_entries_and_txs, parse_bincode_entries};
+
+        let payer = [0x01; 32];
+        let dest = [0x02; 32];
+        let target_prog = [0xAA; 32];
+        let noise_prog = [0xBB; 32];
+
+        let target_tx = build_test_legacy_tx(0x11, payer, dest, target_prog);
+        let mut noise_txs = Vec::new();
+        for i in 0..9u8 {
+            noise_txs.push(build_test_legacy_tx(0x20 + i, payer, dest, noise_prog));
+        }
+
+        // Entry 0: pure tick (0 txs); Entry 1: 9 noise txs + 1 target tx; Entry 2: 2 noise txs.
+        let mut entry1_txs = noise_txs.clone();
+        entry1_txs.push(target_tx.clone());
+        let raw_entries = encode_bincode_entries(&[
+            (64, [0x01; 32], Vec::new()),
+            (12, [0x02; 32], entry1_txs),
+            (8, [0x03; 32], vec![noise_txs[0].clone(), noise_txs[1].clone()]),
+        ]);
+
+        assert_eq!(count_bincode_entries_and_txs(&raw_entries), (3, 12));
+        let parsed = parse_bincode_entries(&raw_entries).expect("valid bincode Vec<Entry>");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].txs.len(), 0);
+        assert_eq!(parsed[1].txs.len(), 10);
+        assert_eq!(parsed[2].txs.len(), 2);
+
+        let mut filter = HashSet::new();
+        filter.insert(target_prog);
+        let filtered = filter_bincode_entries_by_programs(&raw_entries, &filter, None)
+            .expect("matching entry present");
+        let reparsed = parse_bincode_entries(&filtered).expect("valid filtered bincode Vec<Entry>");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].num_hashes, 12);
+        assert_eq!(reparsed[0].hash, [0x02; 32]);
+        assert_eq!(reparsed[0].txs, vec![target_tx.as_slice()]);
+        // Bandwidth reduction > 85% (1 kept tx out of 12 + tick & empty entries dropped).
+        assert!(
+            filtered.len() * 100 < raw_entries.len() * 20,
+            "expected >80% bandwidth reduction: filtered={} raw={}",
+            filtered.len(),
+            raw_entries.len()
+        );
+
+        // Non-matching program returns None (entire frame skipped).
+        let mut miss = HashSet::new();
+        miss.insert([0xFF; 32]);
+        assert!(filter_bincode_entries_by_programs(&raw_entries, &miss, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn shredstream_grpc_http2_roundtrip_filter_and_max_subs_cap() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            jito,
+            schedule,
+            String::new(),
+            String::new(),
+        ));
+        let geyser_svc =
+            BloodGeyserService::new(Arc::clone(&db), Arc::clone(&hub), rpc, String::new());
+        // Cap max concurrent ShredStream subscribers at 2 so we verify 3rd is rejected cleanly.
+        let shred_svc =
+            BloodShredstreamService::new(Arc::clone(&db), Arc::clone(&hub), String::new(), 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_stop, mut rx_stop) = tokio::sync::watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(geyser_svc)
+                .add_service(shred_svc)
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = rx_stop.wait_for(|&v| v).await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+
+        let payer = [0x01; 32];
+        let dest = [0x02; 32];
+        let target_prog = [0xDD; 32];
+        let other_prog = [0xEE; 32];
+
+        // Subscriber 1: unfiltered drop-in Jito ShredStream client.
+        let mut c1 = tonic::client::Grpc::new(channel.clone());
+        c1.ready().await.unwrap();
+        let mut stream1 = c1
+            .server_streaming::<SubscribeEntriesRequest, ShredstreamEntry, _>(
+                Request::new(SubscribeEntriesRequest {}),
+                http::uri::PathAndQuery::from_static(
+                    "/shredstream.ShredstreamProxy/SubscribeEntries",
+                ),
+                ProstCodec::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+        // Subscriber 2: server-side `x-blood-program-filter` client watching `target_prog`.
+        let mut c2 = tonic::client::Grpc::new(channel.clone());
+        c2.ready().await.unwrap();
+        let mut req2 = Request::new(SubscribeEntriesRequest {});
+        req2.metadata_mut().insert(
+            "x-blood-program-filter",
+            tonic::metadata::MetadataValue::try_from(encode_pubkey(&target_prog)).unwrap(),
+        );
+        let mut stream2 = c2
+            .server_streaming::<SubscribeEntriesRequest, ShredstreamEntry, _>(
+                req2,
+                http::uri::PathAndQuery::from_static(
+                    "/shredstream.ShredstreamProxy/SubscribeEntries",
+                ),
+                ProstCodec::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+        // Subscriber 3: exceeds max_subs=2 -> immediate RESOURCE_EXHAUSTED!
+        let mut c3 = tonic::client::Grpc::new(channel.clone());
+        c3.ready().await.unwrap();
+        let err3 = c3
+            .server_streaming::<SubscribeEntriesRequest, ShredstreamEntry, _>(
+                Request::new(SubscribeEntriesRequest {}),
+                http::uri::PathAndQuery::from_static(
+                    "/shredstream.ShredstreamProxy/SubscribeEntries",
+                ),
+                ProstCodec::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err3.code(), tonic::Code::ResourceExhausted);
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let tx_other = build_test_legacy_tx(0x01, payer, dest, other_prog);
+        let tx_target = build_test_legacy_tx(0x02, payer, dest, target_prog);
+
+        // Batch 1 (slot 9001): ONLY other_prog -> stream1 gets it, stream2 skips it completely!
+        let batch1 = encode_bincode_entries(&[(5, [0x11; 32], vec![tx_other.clone()])]);
+        hub.publish_shred_entries(9001, 9000, 0, 0, 0b010, 1_000, 2_000, batch1.clone());
+
+        // Batch 2 (slot 9002): other_prog + target_prog -> stream1 gets both, stream2 gets ONLY target_prog!
+        let batch2 = encode_bincode_entries(&[(9, [0x22; 32], vec![tx_other, tx_target.clone()])]);
+        hub.publish_shred_entries(9002, 9001, 1, 1, 0b111, 3_000, 4_000, batch2.clone());
+
+        let m1_a = tokio::time::timeout(std::time::Duration::from_secs(2), stream1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1_a.slot, 9001);
+        assert_eq!(m1_a.entries, batch1);
+
+        let m1_b = tokio::time::timeout(std::time::Duration::from_secs(2), stream1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1_b.slot, 9002);
+        assert_eq!(m1_b.entries, batch2);
+
+        // stream2 MUST skip slot 9001 and receive only the filtered slot 9002 entry with tx_target!
+        let m2 = tokio::time::timeout(std::time::Duration::from_secs(2), stream2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2.slot, 9002);
+        let parsed2 = crate::solana::parse_bincode_entries(&m2.entries).unwrap();
+        assert_eq!(parsed2.len(), 1);
+        assert_eq!(parsed2[0].txs, vec![tx_target.as_slice()]);
+
+        // Also verify Yellowstone gRPC PROCESSED receives SpecDelta account updates on the same server,
+        // while a CONFIRMED subscriber strictly ignores speculative deltas!
+        let mut c_geyser = tonic::client::Grpc::new(channel.clone());
+        let (sub_tx, sub_rx) = mpsc::channel::<SubscribeRequest>(4);
+        let spec_owner = [0x77u8; 32];
+        let mut accts = HashMap::new();
+        accts.insert(
+            "spec".to_string(),
+            SubscribeRequestFilterAccounts {
+                account: Vec::new(),
+                owner: vec![encode_pubkey(&spec_owner)],
+                filters: Vec::new(),
+            },
+        );
+        sub_tx
+            .send(SubscribeRequest {
+                accounts: accts.clone(),
+                slots: HashMap::new(),
+                transactions: HashMap::new(),
+                transactions_status: HashMap::new(),
+                blocks: HashMap::new(),
+                blocks_meta: HashMap::new(),
+                commitment: Some(0), // PROCESSED
+                ping: None,
+            })
+            .await
+            .unwrap();
+        c_geyser.ready().await.unwrap();
+        let mut g_stream = c_geyser
+            .streaming::<_, SubscribeRequest, SubscribeUpdate, _>(
+                Request::new(ReceiverStream::new(sub_rx)),
+                http::uri::PathAndQuery::from_static("/geyser.Geyser/Subscribe"),
+                ProstCodec::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+        let mut c_geyser_conf = tonic::client::Grpc::new(channel.clone());
+        let (conf_tx, conf_rx) = mpsc::channel::<SubscribeRequest>(4);
+        conf_tx
+            .send(SubscribeRequest {
+                accounts: accts,
+                slots: HashMap::new(),
+                transactions: HashMap::new(),
+                transactions_status: HashMap::new(),
+                blocks: HashMap::new(),
+                blocks_meta: HashMap::new(),
+                commitment: Some(1), // CONFIRMED — must NOT receive SpecDelta!
+                ping: None,
+            })
+            .await
+            .unwrap();
+        c_geyser_conf.ready().await.unwrap();
+        let mut g_conf_stream = c_geyser_conf
+            .streaming::<_, SubscribeRequest, SubscribeUpdate, _>(
+                Request::new(ReceiverStream::new(conf_rx)),
+                http::uri::PathAndQuery::from_static("/geyser.Geyser/Subscribe"),
+                ProstCodec::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        hub.publish_spec_delta(&crate::spec_shm::SpecDeltaFrame {
+            slot: 9003,
+            parent_slot: 9002,
+            set_idx: 0,
+            flags: 0b010,
+            fec_done_ns: 1_000,
+            svm_done_ns: 2_000,
+            txs: Vec::new(),
+            accounts: vec![crate::spec_shm::SpecAccountDelta {
+                pubkey: [0x88; 32],
+                owner: spec_owner,
+                lamports: 123_456_789,
+                executable: false,
+                data: vec![9, 8, 7],
+            }],
+        });
+        let gu = tokio::time::timeout(std::time::Duration::from_secs(2), g_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match gu.update_oneof {
+            Some(subscribe_update::UpdateOneof::Account(a)) => {
+                assert_eq!(a.slot, 9003);
+                assert_eq!(a.account.unwrap().lamports, 123_456_789);
+            }
+            other => panic!("expected speculative PROCESSED Account update, got {other:?}"),
+        }
+        // CONFIRMED gRPC stream must receive NOTHING for SpecDelta.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), g_conf_stream.next())
+                .await
+                .is_err(),
+            "CONFIRMED Yellowstone subscriber must never receive speculative SpecDelta"
+        );
+
+        drop(conf_tx);
+        drop(g_conf_stream);
+        drop(c_geyser_conf);
+        drop(sub_tx);
+        drop(g_stream);
+        drop(stream1);
+        drop(stream2);
+        drop(c1);
+        drop(c2);
+        drop(c3);
+        drop(c_geyser);
         drop(channel);
         let _ = tx_stop.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;

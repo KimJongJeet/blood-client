@@ -1,0 +1,333 @@
+/// Blood Prop-AMM: sub-200 CU oracle-priced dark/proprietary AMM for Solana sBPF v3.
+///
+/// Instructions:
+///   0 = init_pool    (5 accounts, 33 bytes data) — initializes 96-byte packed Prop-AMM state
+///   1 = update_quote (2 accounts, 33 bytes data) — zero-heap direct-register fast path (<200 CU)
+///   2 = swap         (8 accounts, 18 bytes data) — Q32.32 skewed pricing + 2x SPL Token CPI (<1,500 own CU)
+namespace propamm
+
+/// Solana sBPF entrypoint (`r1` = serialized input buffer). Returns `0` on success or `Fault.code()`.
+///
+/// Fast-paths `num_accounts == 2` (`update_quote`) directly off `r1` with zero heap allocation,
+/// zero callee-saved register pressure, and zero-cost erased linear witnesses + refined bounds.
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Solana } {
+            if load_u64(input) == 2 {
+                return update_quote_fast(input)
+            }
+            dispatch_slow(input)
+        }
+    }
+}
+
+/// Hot-path Instruction 1 (`update_quote`): fixed 2-account zero-heap direct-register parser off `r1`.
+///
+/// Accounts:
+///   0: pool      (writable, owned by this program, 96 bytes, initialized "PROP")
+///   1: authority (signer, matches `pool.authority[32]`)
+/// Data (33 bytes):
+///   0      tag = 1 (u8)
+///   1..9   mid_price_q32 (u64 >= 2)
+///   9..11  bid_spread_bps (u16, SpreadBps <= 500)
+///   11..13 ask_spread_bps (u16, SpreadBps <= 500)
+///   13..15 skew_bps (u16, SkewBps <= 2_000)
+///   15..17 quote_flags (u16 <= 1; 0 = active, 1 = paused)
+///   17..25 valid_until_slot (u64)
+///   25..33 max_base_out (u64)
+@inline(always)
+@overflow(wrap)
+priv fn update_quote_fast(from: u64) -> u64 needs { std.Unsafe } {
+    let pool = Account { at: from + 8 }
+    if !pool.is_non_dup() { return Fault.DuplicateAccount.code() }
+    if !pool.is_writable() { return Fault.NotWritable.code() }
+    if pool.len() != POOL_LEN { return Fault.BadPool.code() }
+    if pool.u32(OFF_MAGIC) != POOL_MAGIC { return Fault.BadPool.code() }
+
+    // Account 0 has exact constant size 96 -> Account 1 sits at constant offset from + 10_440.
+    let authority = Account { at: from + 8 + POOL_ACCT_STRIDE }
+    if !authority.is_non_dup_signer() { return Fault.MissingSignature.code() }
+    let .Some(signer_w) = propamm.linear.verify_signer(true) else { return Fault.MissingSignature.code() }
+
+    // Check authority pubkey matches pool.authority[32].
+    if !authority.key().eq(pool.key_at(OFF_AUTHORITY)) {
+        propamm.linear.drop_signer(move signer_w)
+        return Fault.Unauthorized.code()
+    }
+
+    // Locate instruction data & program_id directly off Account 1 without heap allocation.
+    let auth_padded = (authority.len() + 7) & 0xffff_ffff_ffff_fff8
+    let ix_len_ptr = authority.at + ACCT_HEAD + auth_padded + ACCT_TAIL
+    if load_u64(ix_len_ptr) != IX_QUOTE_LEN {
+        propamm.linear.drop_signer(move signer_w)
+        return Fault.BadInstruction.code()
+    }
+    let ix_at = ix_len_ptr + 8
+    if load_u8(ix_at) != IX_UPDATE_QUOTE {
+        propamm.linear.drop_signer(move signer_w)
+        return Fault.BadInstruction.code()
+    }
+
+    // Program ID sits immediately after the 33-byte instruction payload.
+    let program = Key { at: ix_at + IX_QUOTE_LEN }
+    let .Some(owner_w) = propamm.linear.verify_owner(pool.owner().eq(program)) else {
+        propamm.linear.drop_signer(move signer_w)
+        return Fault.BadOwner.code()
+    }
+
+    // Enforce nominal refined SpreadBps (<= 500) and SkewBps (<= 2_000) via path-sensitive guards.
+    let mid_price_q32 = load_u64(ix_at + 1)
+    if mid_price_q32 < 2 {
+        propamm.linear.commit_quote_update(move owner_w, move signer_w)
+        return Fault.BadPrice.code()
+    }
+    let bid_raw = load_u16(ix_at + 9)
+    let ask_raw = load_u16(ix_at + 11)
+    let skew_raw = load_u16(ix_at + 13)
+    let flags_raw = load_u16(ix_at + 15)
+
+    if bid_raw > 500 || ask_raw > 500 {
+        propamm.linear.commit_quote_update(move owner_w, move signer_w)
+        return Fault.BadSpread.code()
+    }
+    if skew_raw > 2_000 {
+        propamm.linear.commit_quote_update(move owner_w, move signer_w)
+        return Fault.BadSkew.code()
+    }
+    if flags_raw > 1 {
+        propamm.linear.commit_quote_update(move owner_w, move signer_w)
+        return Fault.BadFlags.code()
+    }
+
+    let bid_spread: propamm.linear.SpreadBps = bid_raw
+    let ask_spread: propamm.linear.SpreadBps = ask_raw
+    let skew_bps: propamm.linear.SkewBps = skew_raw
+    propamm.linear.seal_quote_bounds(bid_spread, ask_spread, skew_bps)
+
+    let packed = load_u64(ix_at + 9)
+    let valid_until_slot = load_u64(ix_at + 17)
+    let max_base_out = load_u64(ix_at + 25)
+
+    // Minimal 4x stxdw state update into the 96-byte pool account.
+    pool.set_u64(OFF_MID_PRICE, mid_price_q32)
+    pool.set_u64(OFF_SPREADS_PACKED, packed)
+    pool.set_u64(OFF_VALID_UNTIL, valid_until_slot)
+    pool.set_u64(OFF_MAX_BASE_OUT, max_base_out)
+
+    propamm.linear.commit_quote_update(move owner_w, move signer_w)
+    0
+}
+
+/// Non-hot-path dispatcher for `swap` (8 accounts) and `init_pool` (5 accounts).
+@inline(never)
+@overflow(wrap)
+priv fn dispatch_slow(from: u64) -> u64 needs { std.Unsafe, Solana } {
+    let h = from - INPUT_TO_HEAP_DELTA
+    let count = load_u64(from)
+    if count == 8 {
+        swap_ix(h, from)
+    } else if count == 5 {
+        init_pool_ix(h, from)
+    } else {
+        Fault.BadAccountCount.code()
+    }
+}
+
+/// Instruction 0 (`init_pool`): initializes 96-byte Prop-AMM state and binds both SPL Token vaults.
+@inline(never)
+@overflow(wrap)
+priv fn init_pool_ix(h: u64, from: u64) -> u64 needs { std.Unsafe, Solana } {
+    let ix_len_ptr = read_accounts(h, from, 5)
+    if ix_len_ptr == 0 { return Fault.DuplicateAccount.code() }
+    if load_u64(ix_len_ptr) != IX_QUOTE_LEN { return Fault.BadInstruction.code() }
+    let ix_at = ix_len_ptr + 8
+    if load_u8(ix_at) != IX_INIT_POOL { return Fault.BadInstruction.code() }
+    let program = Key { at: ix_at + IX_QUOTE_LEN }
+
+    let pool = acct_at(h, 0)
+    if !pool.is_signer() { return Fault.MissingSignature.code() }
+    if !pool.is_writable() { return Fault.NotWritable.code() }
+    if pool.len() != POOL_LEN || pool.u32(OFF_MAGIC) != 0 { return Fault.BadPool.code() }
+
+    // Validate quote parameters and refined SpreadBps / SkewBps bounds.
+    let mid_price_q32 = load_u64(ix_at + 1)
+    if mid_price_q32 < 2 { return Fault.BadPrice.code() }
+    let bid_raw = load_u16(ix_at + 9)
+    let ask_raw = load_u16(ix_at + 11)
+    let skew_raw = load_u16(ix_at + 13)
+    let flags_raw = load_u16(ix_at + 15)
+    if bid_raw > 500 || ask_raw > 500 { return Fault.BadSpread.code() }
+    if skew_raw > 2_000 { return Fault.BadSkew.code() }
+    if flags_raw > 1 { return Fault.BadFlags.code() }
+    let bid_spread: propamm.linear.SpreadBps = bid_raw
+    let ask_spread: propamm.linear.SpreadBps = ask_raw
+    let skew_bps: propamm.linear.SkewBps = skew_raw
+    propamm.linear.seal_quote_bounds(bid_spread, ask_spread, skew_bps)
+
+    // Derive canonical PDA authority `[pool.key]` and validate both SPL Token vaults.
+    write_pda_seeds(h, pool, 0)
+    if Solana.find_address(h + OFF_CPI_SEEDS, 1, program.at, h + OFF_CPI_FOUND, h + OFF_CPI_BUMP) != 0 {
+        return Fault.CpiFailed.code()
+    }
+    let derived_pda = Key { at: h + OFF_CPI_FOUND }
+    let bump = load_u8(h + OFF_CPI_BUMP)
+    let vault_a = acct_at(h, 3)
+    let vault_b = acct_at(h, 4)
+
+    if !acct_at(h, 2).key().eq_cold(derived_pda) { return Fault.BadVault.code() }
+    if !validate_spl_vault(vault_a, derived_pda) || !validate_spl_vault(vault_b, derived_pda) {
+        return Fault.BadVault.code()
+    }
+    if vault_a.key_at(TOKEN_MINT_OFF).eq_cold(vault_b.key_at(TOKEN_MINT_OFF)) {
+        return Fault.BadVault.code()
+    }
+
+    // Construct sealed compile-time linear witnesses and commit initialization atomically.
+    let .Some(owner_w) = propamm.linear.verify_owner(pool.owner().eq_cold(program)) else {
+        return Fault.BadOwner.code()
+    }
+    let authority = acct_at(h, 1)
+    let .Some(signer_w) = propamm.linear.verify_signer(authority.is_signer()) else {
+        propamm.linear.drop_owner(move owner_w)
+        return Fault.MissingSignature.code()
+    }
+    let .Some(disjoint_w) = propamm.linear.verify_vaults_disjoint(!vault_a.key().eq_cold(vault_b.key())) else {
+        propamm.linear.drop_owner(move owner_w)
+        propamm.linear.drop_signer(move signer_w)
+        return Fault.BadVault.code()
+    }
+
+    let header: u64 = POOL_MAGIC | (POOL_VERSION.to_u64() << 32) | (bump.to_u64() << 40)
+    let pair_hash = hash_vault_pair(vault_a.key(), vault_b.key())
+
+    pool.set_u64(OFF_MAGIC, header)
+    authority.key().copy_to(pool.data_at() + OFF_AUTHORITY)
+    // Copy 32-byte quote payload (mid_price_q32, packed spreads/skew/flags, valid_until_slot, max_base_out).
+    Key { at: ix_at + 1 }.copy_to(pool.data_at() + OFF_MID_PRICE)
+    pool.set_u64(OFF_VAULT_A_BOOKS, vault_a.u64(TOKEN_AMOUNT_OFF))
+    pool.set_u64(OFF_VAULT_B_BOOKS, vault_b.u64(TOKEN_AMOUNT_OFF))
+    pool.set_u64(OFF_VAULT_PAIR_HASH, pair_hash)
+
+    propamm.linear.commit_init(move owner_w, move signer_w, move disjoint_w)
+    0
+}
+
+/// Instruction 2 (`swap`): Q32.32 skewed quote swap with linear witness & solvency enforcement.
+@inline(never)
+@overflow(wrap)
+priv fn swap_ix(h: u64, from: u64) -> u64 needs { std.Unsafe, Solana } {
+    let ix_len_ptr = read_accounts(h, from, 8)
+    if ix_len_ptr == 0 { return Fault.DuplicateAccount.code() }
+    if load_u64(ix_len_ptr) != IX_SWAP_LEN { return Fault.BadInstruction.code() }
+    let ix_at = ix_len_ptr + 8
+    if load_u8(ix_at) != IX_SWAP { return Fault.BadInstruction.code() }
+    let side = load_u8(ix_at + 1)
+    if side > 1 { return Fault.BadInstruction.code() }
+
+    let pool = acct_at(h, 0)
+    if !pool.is_writable() { return Fault.NotWritable.code() }
+    if pool.len() != POOL_LEN || pool.u32(OFF_MAGIC) != POOL_MAGIC { return Fault.BadPool.code() }
+    if pool.u16(OFF_QUOTE_FLAGS) != 0 { return Fault.PoolPaused.code() }
+
+    // Read live Clock slot via sol_get_clock_sysvar early while register pressure is low.
+    let clock_buf = h + OFF_CLOCK_BUF
+    if Solana.get_clock(clock_buf) != 0 { return Fault.CpiFailed.code() }
+    let slot = load_u64(clock_buf)
+
+    if !acct_at(h, 7).key().is_token_program() { return Fault.BadVault.code() }
+    for i in 3..7u64 {
+        if !acct_at(h, i).is_writable() { return Fault.NotWritable.code() }
+    }
+    let vault_a = acct_at(h, 5)
+    let vault_b = acct_at(h, 6)
+    if hash_vault_pair(vault_a.key(), vault_b.key()) != pool.u64(OFF_VAULT_PAIR_HASH) {
+        return Fault.BadVault.code()
+    }
+
+    // Prove refined SpreadBps and SkewBps invariants via path-sensitive guards.
+    let spread_raw = if side == 0 { pool.u16(OFF_BID_SPREAD) } else { pool.u16(OFF_ASK_SPREAD) }
+    let skew_raw = pool.u16(OFF_SKEW_BPS)
+    if spread_raw > 500 { return Fault.BadSpread.code() }
+    if skew_raw > 2_000 { return Fault.BadSkew.code() }
+    let spread: propamm.linear.SpreadBps = spread_raw
+    let skew_bps: propamm.linear.SkewBps = skew_raw
+
+    let amount_in = load_u64(ix_at + 2)
+    let books_a = pool.u64(OFF_VAULT_A_BOOKS)
+    let books_b = pool.u64(OFF_VAULT_B_BOOKS)
+    let ctx = QuoteCtx {
+        mid_price_q32: pool.u64(OFF_MID_PRICE),
+        max_base_out: pool.u64(OFF_MAX_BASE_OUT),
+        vault_a_books: books_a,
+        vault_b_books: books_b,
+    }
+    let (amount_out, q_err) = quote_swap_raw(ctx, side, amount_in, spread, skew_bps)
+    if q_err != 0 { return q_err }
+    if amount_out < load_u64(ix_at + 10) { return Fault.SlippageExceeded.code() }
+
+    let (new_books_a, new_books_b) = if side == 0 {
+        if amount_in > std.u64.MAX - books_a { return Fault.MathOverflow.code() }
+        (books_a + amount_in, books_b - amount_out)
+    } else {
+        if amount_in > std.u64.MAX - books_b { return Fault.MathOverflow.code() }
+        (books_a - amount_out, books_b + amount_in)
+    }
+
+    // Construct all four compile-time linear witnesses and open the linear SolvencyObligation.
+    let program = Key { at: ix_at + IX_SWAP_LEN }
+    let .Some(signer_w) = propamm.linear.verify_signer(acct_at(h, 2).is_signer()) else {
+        return Fault.MissingSignature.code()
+    }
+    let .Some(owner_w) = propamm.linear.verify_owner(pool.owner().eq_cold(program)) else {
+        propamm.linear.drop_signer(move signer_w)
+        return Fault.BadOwner.code()
+    }
+    let .Some(fresh_w) = propamm.linear.verify_oracle_fresh(slot, pool.u64(OFF_VALID_UNTIL)) else {
+        propamm.linear.drop_signer(move signer_w)
+        propamm.linear.drop_owner(move owner_w)
+        return Fault.StaleOracle.code()
+    }
+    let .Some(disjoint_w) = propamm.linear.verify_vaults_disjoint(!vault_a.key().eq_cold(vault_b.key())) else {
+        propamm.linear.drop_signer(move signer_w)
+        propamm.linear.drop_owner(move owner_w)
+        propamm.linear.drop_oracle_fresh(move fresh_w)
+        return Fault.BadVault.code()
+    }
+
+    let obligation = propamm.linear.open_solvency(move signer_w, move owner_w, move fresh_w, move disjoint_w)
+
+    // Update pool books and execute 2x SPL Token Transfer CPIs (5-register ABI, zero stack args).
+    pool.set_u64(OFF_VAULT_A_BOOKS, new_books_a)
+    pool.set_u64(OFF_VAULT_B_BOOKS, new_books_b)
+
+    let (vault_in_i, vault_out_i) = if side == 0 { (5u64, 6u64) } else { (6u64, 5u64) }
+    if spl_transfer(h, 3, vault_in_i, 2, amount_in) != 0 {
+        propamm.linear.abort_solvency(move obligation)
+        return Fault.CpiFailed.code()
+    }
+    if spl_transfer(h, vault_out_i, 4, 1, amount_out) != 0 {
+        propamm.linear.abort_solvency(move obligation)
+        return Fault.CpiFailed.code()
+    }
+
+    // Discharge linear SolvencyObligation -> VaultBalanced by verifying post-CPI vault balances.
+    let .Some(balanced) = propamm.linear.verify_solvency(
+        move obligation,
+        vault_a.u64(TOKEN_AMOUNT_OFF),
+        new_books_a,
+        vault_b.u64(TOKEN_AMOUNT_OFF),
+        new_books_b,
+    ) else {
+        return Fault.Insolvent.code()
+    }
+    propamm.linear.commit_swap(move balanced)
+    0
+}
+
+/// Reachability root so Blood compiles `entrypoint` and its transitive graph.
+pub fn main() {
+    if std.perf.now_ns() == 0 {
+        let _ = entrypoint(0)
+    }
+}

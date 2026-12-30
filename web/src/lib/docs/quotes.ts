@@ -11,6 +11,7 @@ export const QUOTES = {
     text: raw`/// Does the most urgent thing for about a millisecond and says whether more is waiting. The loop looks
 /// after the network between two of these.
 pub fn Ledger.work(mut l: Ledger, me: Identity, mut roster: Roster, now: Now) -> bool {
+    l.drain_tap_physics(now.ns)
     if now.ns - l.planned_ns >= PLAN_NS { l.plan(roster, now) }
     l.ask_some(me, now) || l.hunt_some(mut roster) || l.read_one() || l.check_some(now)
 }`,

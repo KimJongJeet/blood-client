@@ -1,0 +1,381 @@
+/// Packed 96-byte Prop-AMM state layout, direct-register Solana input accessors, and C-ABI syscalls.
+///
+/// State layout (exact 96 bytes, all u64 fields 8-byte aligned):
+///   0..4   magic: u32           ("PROP" = 0x504f_5250)
+///   4      version: u8          (1)
+///   5      bump: u8             (PDA authority bump for [pool.key])
+///   6..8   reserved: u16        (0)
+///   8..40  authority: [u8; 32]  (market-maker quote authority pubkey)
+///   40..48 mid_price_q32: u64   (Q32.32 quote-per-base mid price)
+///   48..50 bid_spread_bps: u16  (refined SpreadBps <= 500)
+///   50..52 ask_spread_bps: u16  (refined SpreadBps <= 500)
+///   52..54 skew_bps: u16        (refined SkewBps <= 2_000)
+///   54..56 quote_flags: u16     (0 = active, 1 = paused)
+///   56..64 valid_until_slot: u64
+///   64..72 max_base_out: u64
+///   72..80 vault_a_books: u64
+///   80..88 vault_b_books: u64
+///   88..96 vault_pair_hash: u64 (order-sensitive 64-bit commitment to vault_a and vault_b keys)
+namespace propamm
+
+/// Program rejection reasons mapped to deterministic Solana custom error codes.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    BadInstruction
+    BadAccountCount
+    DuplicateAccount
+    MissingSignature
+    NotWritable
+    BadOwner
+    BadPool
+    Unauthorized
+    BadPrice
+    BadSpread
+    BadSkew
+    BadFlags
+    PoolPaused
+    StaleOracle
+    BadVault
+    ExceedsMaxOut
+    InsufficientLiquidity
+    SlippageExceeded
+    MathOverflow
+    Insolvent
+    CpiFailed
+}
+
+@inline(always)
+pub fn Fault.code(f: Fault) -> u64 {
+    match f {
+        .BadInstruction => 1
+        .BadAccountCount => 2
+        .DuplicateAccount => 3
+        .MissingSignature => 4
+        .NotWritable => 5
+        .BadOwner => 6
+        .BadPool => 7
+        .Unauthorized => 8
+        .BadPrice => 9
+        .BadSpread => 10
+        .BadSkew => 11
+        .BadFlags => 12
+        .PoolPaused => 13
+        .StaleOracle => 14
+        .BadVault => 15
+        .ExceedsMaxOut => 16
+        .InsufficientLiquidity => 17
+        .SlippageExceeded => 18
+        .MathOverflow => 19
+        .Insolvent => 20
+        .CpiFailed => 21
+    }
+}
+
+/// "PROP" little-endian u32 header magic.
+pub const POOL_MAGIC: u64 = 0x504f_5250
+pub const POOL_VERSION: u8 = 1
+pub const POOL_LEN: u64 = 96
+
+// Packed 96-byte pool state offsets.
+pub const OFF_MAGIC: u64 = 0
+pub const OFF_VERSION: u64 = 4
+pub const OFF_BUMP: u8 = 5
+pub const OFF_AUTHORITY: u64 = 8
+pub const OFF_MID_PRICE: u64 = 40
+pub const OFF_SPREADS_PACKED: u64 = 48
+pub const OFF_BID_SPREAD: u64 = 48
+pub const OFF_ASK_SPREAD: u64 = 50
+pub const OFF_SKEW_BPS: u64 = 52
+pub const OFF_QUOTE_FLAGS: u64 = 54
+pub const OFF_VALID_UNTIL: u64 = 56
+pub const OFF_MAX_BASE_OUT: u64 = 64
+pub const OFF_VAULT_A_BOOKS: u64 = 72
+pub const OFF_VAULT_B_BOOKS: u64 = 80
+pub const OFF_VAULT_PAIR_HASH: u64 = 88
+
+// Instruction discriminators & exact byte lengths.
+pub const IX_INIT_POOL: u8 = 0
+pub const IX_UPDATE_QUOTE: u8 = 1
+pub const IX_SWAP: u8 = 2
+pub const IX_QUOTE_LEN: u64 = 33
+pub const IX_SWAP_LEN: u64 = 18
+
+// Solana sBPF input buffer constants.
+pub const DUP_NONE: u8 = 0xff
+pub const ACCT_HEAD: u64 = 88
+/// 10_240 bytes MAX_PERMITTED_DATA_INCREASE + 8 bytes rent_epoch.
+pub const ACCT_TAIL: u64 = 10_248
+/// Fixed stride of a 96-byte pool account: 88 + 96 + 10_248 = 10_432.
+pub const POOL_ACCT_STRIDE: u64 = 10_432
+/// Exact delta between Solana sBPF MM_INPUT_START (0x4_0000_0000) and MM_HEAP_START (0x3_0000_0000).
+pub const INPUT_TO_HEAP_DELTA: u64 = 0x1_0000_0000
+
+/// TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA as 4 little-endian u64 words.
+pub const TOKEN_PROGRAM: [u64; 4] = [
+    0x93a1_65d7_e1f6_dd06,
+    0xac79_ebce_46e1_cbd9,
+    0x9137_5b5f_ed85_b41c,
+    0xa900_ff7e_85f5_8c3a,
+]
+
+// SPL Token account layout offsets (165 bytes).
+pub const TOKEN_ACCT_LEN: u64 = 165
+pub const TOKEN_MINT_OFF: u64 = 0
+pub const TOKEN_OWNER_OFF: u64 = 32
+pub const TOKEN_AMOUNT_OFF: u64 = 64
+pub const TOKEN_DELEGATE_OPT_OFF: u64 = 72
+pub const TOKEN_STATE_OFF: u64 = 108
+pub const TOKEN_CLOSER_OPT_OFF: u64 = 129
+
+// Fixed sBPF heap scratch offsets relative to `h = from - INPUT_TO_HEAP_DELTA` (0x3_0000_0000).
+// Keeping `h` register-derived prevents LLVM from materializing repeated 16-byte `lddw` constants.
+// NEVER touched on the zero-heap `update_quote` fast path.
+pub const OFF_CPI_IX: u64 = 0
+pub const OFF_CPI_META: u64 = 64
+pub const OFF_CPI_INFO: u64 = 128
+pub const OFF_CPI_SEEDS: u64 = 320
+pub const OFF_CPI_SIGNER: u64 = 368
+pub const OFF_CPI_BUMP: u64 = 384
+pub const OFF_CPI_FOUND: u64 = 400
+/// 1 byte before 8-byte boundary so the u64 transfer amount at OFF_CPI_DATA + 1 is 8-byte aligned.
+pub const OFF_CPI_DATA: u64 = 447
+pub const OFF_CLOCK_BUF: u64 = 512
+pub const OFF_ACCT_LIST: u64 = 576
+
+/// External Solana C-ABI syscalls patched to Murmur3 hashes in `build.mjs`.
+pub extern service Solana {
+    fn invoke(instruction: u64, accounts: u64, accounts_len: u64, signers: u64, signers_len: u64) -> u64 = "sol_invoke_signed_c"
+    fn find_address(seeds: u64, seeds_len: u64, program: u64, address: u64, bump: u64) -> u64 = "sol_try_find_program_address"
+    fn get_clock(out_ptr: u64) -> u64 = "sol_get_clock_sysvar"
+}
+
+@inline(always)
+pub fn load_u8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+@inline(always)
+pub fn load_u16(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read().to_u64() }
+@inline(always)
+pub fn load_u32(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read().to_u64() }
+@inline(always)
+pub fn load_u64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+@inline(always)
+pub fn store_u8(at: u64, value: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(value) }
+@inline(always)
+pub fn store_u64(at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+
+/// Pointer to a 32-byte Solana public key in the input buffer.
+@derive(Copy)
+pub struct Key { pub at: u64 }
+
+/// Unrolled 32-byte equality check inlined on the `update_quote` fast path.
+@inline(always)
+@overflow(wrap)
+pub fn Key.eq(a: Key, b: Key) -> bool needs { std.Unsafe } {
+    let diff = (load_u64(a.at) ^ load_u64(b.at))
+        | (load_u64(a.at + 8) ^ load_u64(b.at + 8))
+        | (load_u64(a.at + 16) ^ load_u64(b.at + 16))
+        | (load_u64(a.at + 24) ^ load_u64(b.at + 24))
+    diff == 0
+}
+
+/// Compact looped 32-byte key compare for non-fast-path callers (saves ~112 bytes `.text`).
+@inline(never)
+@overflow(wrap)
+pub fn Key.eq_cold(a: Key, b: Key) -> bool needs { std.Unsafe } {
+    for i in 0..4u64 {
+        let off = i * 8
+        if load_u64(a.at + off) != load_u64(b.at + off) { return false }
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn Key.is_token_program(a: Key) -> bool needs { std.Unsafe } {
+    for i in 0..4u64 {
+        if load_u64(a.at + i * 8) != TOKEN_PROGRAM[i] { return false }
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn Key.copy_to(a: Key, dst: u64) needs { std.Unsafe } {
+    for i in 0..4u64 {
+        let off = i * 8
+        store_u64(dst + off, load_u64(a.at + off))
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn hash_mix_key(seed: u64, k: Key) -> u64 needs { std.Unsafe } {
+    let c: u64 = 0x9e37_79b9_7f4a_7c15
+    let h = seed
+    for i in 0..4u64 {
+        h = (h ^ load_u64(k.at + i * 8)) * c
+    }
+    h
+}
+
+/// Compact order-sensitive 64-bit commitment to `(vault_a, vault_b)` pubkeys.
+@inline(never)
+@overflow(wrap)
+pub fn hash_vault_pair(va: Key, vb: Key) -> u64 needs { std.Unsafe } {
+    let ha = hash_mix_key(0x9e37_79b9_7f4a_7c15, va)
+    let hb = hash_mix_key((ha << 17) | (ha >> 47), vb)
+    hb ^ (hb >> 31)
+}
+
+/// Direct pointer to a serialized Solana account inside the `r1` input buffer.
+@derive(Copy)
+pub struct Account { pub at: u64 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Account.is_non_dup(a: Account) -> bool needs { std.Unsafe } { load_u8(a.at) == DUP_NONE }
+@inline(always)
+@overflow(wrap)
+pub fn Account.is_signer(a: Account) -> bool needs { std.Unsafe } { load_u8(a.at + 1) != 0 }
+@inline(always)
+@overflow(wrap)
+pub fn Account.is_writable(a: Account) -> bool needs { std.Unsafe } { load_u8(a.at + 2) != 0 }
+/// Non-duplicate AND signer checked with a single 16-bit load (`dup=0xff, is_signer=1` => `0x01ff`).
+@inline(always)
+@overflow(wrap)
+pub fn Account.is_non_dup_signer(a: Account) -> bool needs { std.Unsafe } { load_u16(a.at) == 0x01ff }
+/// Three flags packed in bytes 1..4: is_signer, is_writable, executable.
+@inline(always)
+@overflow(wrap)
+pub fn Account.flags(a: Account) -> u64 needs { std.Unsafe } { load_u32(a.at) >> 8 }
+@inline(always)
+@overflow(wrap)
+pub fn Account.key(a: Account) -> Key { Key { at: a.at + 8 } }
+@inline(always)
+@overflow(wrap)
+pub fn Account.owner(a: Account) -> Key { Key { at: a.at + 40 } }
+@inline(always)
+@overflow(wrap)
+pub fn Account.lamports_at(a: Account) -> u64 { a.at + 72 }
+@inline(always)
+@overflow(wrap)
+pub fn Account.len(a: Account) -> u64 needs { std.Unsafe } { load_u64(a.at + 80) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.data_at(a: Account) -> u64 { a.at + ACCT_HEAD }
+
+@inline(always)
+@overflow(wrap)
+pub fn Account.u8(a: Account, off: u64) -> u8 needs { std.Unsafe } { load_u8(a.at + ACCT_HEAD + off) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.u16(a: Account, off: u64) -> u64 needs { std.Unsafe } { load_u16(a.at + ACCT_HEAD + off) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.u32(a: Account, off: u64) -> u64 needs { std.Unsafe } { load_u32(a.at + ACCT_HEAD + off) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.u64(a: Account, off: u64) -> u64 needs { std.Unsafe } { load_u64(a.at + ACCT_HEAD + off) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.key_at(a: Account, off: u64) -> Key { Key { at: a.at + ACCT_HEAD + off } }
+@inline(always)
+@overflow(wrap)
+pub fn Account.set_u64(a: Account, off: u64, value: u64) needs { std.Unsafe } { store_u64(a.at + ACCT_HEAD + off, value) }
+
+/// Walks `count` non-duplicate accounts off `from + 8` into `h + OFF_ACCT_LIST`.
+/// Returns `ix_len_ptr` on success, or `0` if a duplicate account marker is encountered.
+@inline(never)
+@overflow(wrap)
+pub fn read_accounts(h: u64, from: u64, count: u64) -> u64 needs { std.Unsafe } {
+    let list = h + OFF_ACCT_LIST
+    let at = from + 8
+    for i in 0..count {
+        if load_u8(at) != DUP_NONE { return 0 }
+        store_u64(list + i * 8, at)
+        at = at + ACCT_HEAD + ((load_u64(at + 80) + 7) & 0xffff_ffff_ffff_fff8) + ACCT_TAIL
+    }
+    at
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn acct_at(h: u64, i: u64) -> Account needs { std.Unsafe } {
+    Account { at: load_u64(h + OFF_ACCT_LIST + i * 8) }
+}
+
+/// Validates an SPL Token vault account owned by `pda_authority` with no delegate or closer.
+@inline(never)
+pub fn validate_spl_vault(vault: Account, pda_authority: Key) -> bool needs { std.Unsafe } {
+    vault.owner().is_token_program()
+        && vault.len() == TOKEN_ACCT_LEN
+        && vault.u8(TOKEN_STATE_OFF) == 1
+        && vault.key_at(TOKEN_OWNER_OFF).eq_cold(pda_authority)
+        && vault.u32(TOKEN_DELEGATE_OPT_OFF) == 0
+        && vault.u32(TOKEN_CLOSER_OPT_OFF) == 0
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn write_pda_seeds(h: u64, pool: Account, bump: u8) needs { std.Unsafe } {
+    let seeds = h + OFF_CPI_SEEDS
+    let bump_at = h + OFF_CPI_BUMP
+    store_u8(bump_at, bump)
+    store_u64(seeds, pool.key().at)
+    store_u64(seeds + 8, 32)
+    store_u64(seeds + 16, bump_at)
+    store_u64(seeds + 24, 1)
+    let signer = h + OFF_CPI_SIGNER
+    store_u64(signer, seeds)
+    store_u64(signer + 8, 2)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn put_cpi_account(h: u64, i: u64, acct_idx: u64, meta_flags: u64) needs { std.Unsafe } {
+    let a = acct_at(h, acct_idx)
+    let meta = h + OFF_CPI_META + i * 16
+    store_u64(meta, a.key().at)
+    store_u64(meta + 8, meta_flags)
+    let info = h + OFF_CPI_INFO + i * 56
+    store_u64(info, a.key().at)
+    store_u64(info + 8, a.lamports_at())
+    store_u64(info + 16, a.len())
+    store_u64(info + 24, a.data_at())
+    store_u64(info + 32, a.owner().at)
+    store_u64(info + 40, 0)
+    store_u64(info + 48, a.flags() & 0xff_ffff)
+}
+
+/// Unified 5-register SPL Token `Transfer` (tag 3, 3 accounts, 9 bytes data) CPI helper.
+/// Reads account pointers from `h + OFF_ACCT_LIST` to fit strictly inside sBPF `r1..r5` with zero
+/// stack-argument spills. Signs with pool PDA `[pool.key, bump]` iff `auth_i == 1`.
+@inline(never)
+@overflow(wrap)
+pub fn spl_transfer(
+    h: u64,
+    from_i: u64,
+    to_i: u64,
+    auth_i: u64,
+    amount: u64,
+) -> u64 needs { std.Unsafe, Solana } {
+    put_cpi_account(h, 0, from_i, 1)
+    put_cpi_account(h, 1, to_i, 1)
+    put_cpi_account(h, 2, auth_i, 256)
+    let data = h + OFF_CPI_DATA
+    store_u8(data, 3)
+    store_u64(data + 1, amount)
+    let ix = h + OFF_CPI_IX
+    store_u64(ix, acct_at(h, 7).key().at)
+    store_u64(ix + 8, h + OFF_CPI_META)
+    store_u64(ix + 16, 3)
+    store_u64(ix + 24, data)
+    store_u64(ix + 32, 9)
+    let signers_len: u64 = if auth_i == 1 {
+        let pool = acct_at(h, 0)
+        write_pda_seeds(h, pool, pool.u8(OFF_BUMP.to_u64()))
+        1
+    } else {
+        0
+    }
+    Solana.invoke(ix, h + OFF_CPI_INFO, 3, h + OFF_CPI_SIGNER, signers_len)
+}

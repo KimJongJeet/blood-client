@@ -1,8 +1,9 @@
 //! Zero-copy `/dev/shm` `BSHM` v3 SPMC seqlock reader matching `node/shm_ring.blood`.
 //!
-//! Maps `/dev/shm/bloodclient/btap-v3.ring` read-only via `memmap2` and decodes `BTAP` v1/v2
-//! frames (`Block`, `EARLY_SLOT`, `EARLY_BATCH`) directly out of shared RAM with sub-50us
-//! latency and zero kernel socket copies. Falls back cleanly to TCP `/tap` if unset or absent.
+//! Maps `/dev/shm/bloodclient/btap-v3.ring` read-only via `memmap2` and decodes `BTAP` v1/v2/v3
+//! frames (`Block`, `EARLY_SLOT`, `EARLY_BATCH`, `EARLY_ENTRIES`, `SLOT_ABORT`) directly out of
+//! shared RAM with sub-50us latency and zero kernel socket copies. Falls back cleanly to TCP
+//! `/tap` if unset or absent.
 
 use crate::tap::{try_decode_btap_v2_frame, BtapFrame};
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,6 +28,8 @@ pub const SHM_DCACHE_OFFSET: usize =
 #[derive(Debug)]
 pub struct ShmPoppedFrame {
     pub seq: u64,
+    #[allow(dead_code)]
+    pub frame_type: u32,
     #[allow(dead_code)]
     pub slot: u64,
     #[allow(dead_code)]
@@ -170,7 +173,7 @@ impl ShmTapReader {
             return Ok(None);
         }
 
-        let _frame_type = read_u32_le(&self.mmap, moff + 8);
+        let frame_type = read_u32_le(&self.mmap, moff + 8);
         let frame_len = read_u32_le(&self.mmap, moff + 12) as usize;
         let dcache_off = read_u64_le(&self.mmap, moff + 16) as usize;
         let slot = read_u64_le(&self.mmap, moff + 24);
@@ -200,6 +203,7 @@ impl ShmTapReader {
             .ok_or_else(|| anyhow!("incomplete BTAP frame in BSHM ring at seq {seq}"))?;
         Ok(Some(ShmPoppedFrame {
             seq,
+            frame_type,
             slot,
             written_ns,
             frame,
@@ -228,7 +232,10 @@ fn load_atomic_u64(slice: &[u8], off: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tap::{BTAP_MAGIC, BTAP_TYPE_EARLY_BATCH, BTAP_TYPE_EARLY_SLOT, BTAP_VERSION};
+    use crate::tap::{
+        BTAP_MAGIC, BTAP_TYPE_EARLY_BATCH, BTAP_TYPE_EARLY_ENTRIES, BTAP_TYPE_EARLY_SLOT,
+        BTAP_TYPE_SLOT_ABORT, BTAP_VERSION,
+    };
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -411,5 +418,68 @@ mod tests {
         assert!(r2.try_pop().unwrap().is_none());
         assert_eq!(r2.writer_epoch(), 2);
         assert_eq!(r2.next_seq(), 5);
+    }
+
+    #[test]
+    fn shm_tap_reader_decodes_bshm_v3_early_entries_and_slot_abort() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let mut w = TestShmWriter::new(1024, 0xfeed_face);
+
+        let entries = vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let mut ee_frame = Vec::new();
+        let payload_len = (46 + entries.len()) as u32;
+        ee_frame.extend_from_slice(BTAP_MAGIC);
+        ee_frame.extend_from_slice(&payload_len.to_le_bytes());
+        ee_frame.push(BTAP_TYPE_EARLY_ENTRIES);
+        ee_frame.extend_from_slice(&700u64.to_le_bytes());
+        ee_frame.extend_from_slice(&699u64.to_le_bytes());
+        ee_frame.extend_from_slice(&0u32.to_le_bytes());
+        ee_frame.extend_from_slice(&1u32.to_le_bytes());
+        ee_frame.push(0b101);
+        ee_frame.extend_from_slice(&100_000u64.to_le_bytes());
+        ee_frame.extend_from_slice(&250_000u64.to_le_bytes());
+        ee_frame.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        ee_frame.extend_from_slice(&entries);
+
+        let mut abort_frame = Vec::new();
+        abort_frame.extend_from_slice(BTAP_MAGIC);
+        abort_frame.extend_from_slice(&18u32.to_le_bytes());
+        abort_frame.push(BTAP_TYPE_SLOT_ABORT);
+        abort_frame.extend_from_slice(&701u64.to_le_bytes());
+        abort_frame.extend_from_slice(&700u64.to_le_bytes());
+        abort_frame.push(2u8);
+
+        w.publish(BTAP_TYPE_EARLY_ENTRIES as u32, 700, &ee_frame);
+        w.publish(BTAP_TYPE_SLOT_ABORT as u32, 701, &abort_frame);
+        w.write_to(&mut tmp);
+
+        let mut r = ShmTapReader::open(tmp.path(), true).unwrap();
+        let p0 = r.try_pop().unwrap().unwrap();
+        assert_eq!(p0.frame_type, BTAP_TYPE_EARLY_ENTRIES as u32);
+        assert_eq!(
+            p0.frame,
+            BtapFrame::EarlyEntries {
+                slot: 700,
+                parent_slot: 699,
+                from_set: 0,
+                to_set: 1,
+                flags: 0b101,
+                first_shred_ns: 100_000,
+                fec_done_ns: 250_000,
+                entries_bytes: entries,
+            }
+        );
+
+        let p1 = r.try_pop().unwrap().unwrap();
+        assert_eq!(p1.frame_type, BTAP_TYPE_SLOT_ABORT as u32);
+        assert_eq!(
+            p1.frame,
+            BtapFrame::SlotAbort {
+                slot: 701,
+                parent_slot: 700,
+                reason: 2,
+            }
+        );
+        assert_eq!(r.overruns(), 0);
     }
 }

@@ -1,0 +1,525 @@
+/// Live SlotPhysics 64-slot telemetry ring and `/physics` JSON renderer.
+///
+/// Tracks per-FEC-set compact stats (`first_shred_us`, `close_us`, `turbine_count`, `repair_count`,
+/// `fec_recovered_count`, `rs_decode_us`, `verify_tile_id`, `verify_us`, `tx_count`) and per-slot
+/// pipeline waterfall timestamps (`slot`, `parent`, `leader`, `born_ns`, `ends_block_us`,
+/// `verify_mid_slot_hits`, `verify_end_us`, `confirm_us`, `bshm_pub_us`) inside a fixed 64-slot
+/// circular ring. Each ring slot lazily preallocates its fixed `PHYSICS_MAX_SETS` buffer once and
+/// resets in-place thereafter so steady-state shred ingestion performs zero heap allocations.
+namespace bloodclient
+
+/// Fixed capacity of the circular `PhysicsRing` (power of 2 for bitmask wrap).
+pub const PHYSICS_RING_SIZE: u64 = 64
+priv const PHYSICS_RING_MASK: u64 = 63
+/// Maximum FEC sets tracked per slot (`256 × 32 = 8,192` shreds, covering >99.9% of mainnet slots).
+pub const PHYSICS_MAX_SETS: u64 = 256
+/// Number of latest slots returned by `GET /physics`.
+pub const PHYSICS_SUMMARY_SLOTS: u64 = 16
+
+/// Lifecycle phase recorded in `SlotPhysics` (superset of `Phase` including drop reasons).
+@derive(Copy, Eq, Show)
+pub enum PhysicsPhase {
+    Filling
+    Checking
+    Passed
+    Loose
+    Refused
+    Skipped
+    Orphaned
+}
+
+priv fn PhysicsPhase.text(p: PhysicsPhase) -> str {
+    match p {
+        .Filling => "filling",
+        .Checking => "checking",
+        .Passed => "passed",
+        .Loose => "loose",
+        .Refused => "refused",
+        .Skipped => "skipped",
+        .Orphaned => "orphaned",
+    }
+}
+
+priv fn PhysicsPhase.is_active(p: PhysicsPhase) -> bool {
+    p == .Filling || p == .Checking
+}
+
+/// Compact per-FEC-set telemetry stored inline in `SlotPhysics.sets` (56B single cache line, zero heap churn).
+priv const SET_FLAG_SEEN: u8 = 0x01
+priv const SET_FLAG_CLOSED: u8 = 0x02
+priv const SET_FLAG_VERIFIED: u8 = 0x04
+
+@derive(Copy)
+pub struct FecSetPhysics {
+    first_shred_ns: u64
+    first_shred_us: u32
+    close_us: u32
+    rs_decode_us: u32
+    verify_us: u32
+    turbine_mask: u32
+    repair_mask: u32
+    fec_mask: u32
+    set_idx: u16
+    turbine_count: u16
+    repair_count: u16
+    coding_count: u16
+    fec_recovered_count: u16
+    tx_count: u16
+    verify_tile_id: u8
+    flags: u8
+}
+
+priv fn FecSetPhysics.zero(set_idx: u16) -> FecSetPhysics {
+    FecSetPhysics {
+        first_shred_ns: 0
+        first_shred_us: 0
+        close_us: 0
+        rs_decode_us: 0
+        verify_us: 0
+        turbine_mask: 0
+        repair_mask: 0
+        fec_mask: 0
+        set_idx
+        turbine_count: 0
+        repair_count: 0
+        coding_count: 0
+        fec_recovered_count: 0
+        tx_count: 0
+        verify_tile_id: 0
+        flags: 0
+    }
+}
+
+pub fn FecSetPhysics.is_seen(fs: FecSetPhysics) -> bool { (fs.flags & SET_FLAG_SEEN) != 0 }
+pub fn FecSetPhysics.is_closed(fs: FecSetPhysics) -> bool { (fs.flags & SET_FLAG_CLOSED) != 0 }
+pub fn FecSetPhysics.is_verified(fs: FecSetPhysics) -> bool { (fs.flags & SET_FLAG_VERIFIED) != 0 }
+
+/// Per-slot pipeline waterfall summary and bounded per-FEC-set telemetry array.
+pub struct SlotPhysics {
+    slot: u64
+    parent: u64
+    leader_key: [u8; 32]
+    phase: PhysicsPhase
+    born_ns: u64
+    has_ends_block: bool
+    ends_block_us: u64
+    verify_mid_slot_hits: u64
+    has_verify_end: bool
+    verify_end_us: u64
+    has_confirm: bool
+    confirm_us: u64
+    has_bshm_pub: bool
+    bshm_pub_us: u64
+    /// High-water mark of FEC sets touched in this slot (`0..=PHYSICS_MAX_SETS`).
+    sets_len: u64
+    /// Preallocated once on first use of this ring entry and reused in-place forever.
+    sets: Vec<FecSetPhysics>
+}
+
+priv fn SlotPhysics.empty() -> SlotPhysics {
+    SlotPhysics {
+        slot: 0
+        parent: 0
+        leader_key: [0; 32]
+        phase: .Filling
+        born_ns: 0
+        has_ends_block: false
+        ends_block_us: 0
+        verify_mid_slot_hits: 0
+        has_verify_end: false
+        verify_end_us: 0
+        has_confirm: false
+        confirm_us: 0
+        has_bshm_pub: false
+        bshm_pub_us: 0
+        sets_len: 0
+        sets: []
+    }
+}
+
+/// Ensures `s.sets` covers `set_idx` (growing lazily up to `PHYSICS_MAX_SETS` and reusing
+/// its backing buffer in-place across ring wraps so steady-state slots perform zero heap churn).
+priv fn SlotPhysics.ensure_set(mut s: SlotPhysics, set_idx: u64) {
+    while s.sets.len() <= set_idx {
+        s.sets.push(FecSetPhysics.zero(s.sets.len().to_u16()))
+    }
+    if set_idx + 1 > s.sets_len { s.sets_len = set_idx + 1 }
+}
+
+/// Resets `s` in-place for a new Solana slot without freeing or shrinking `s.sets`.
+priv fn SlotPhysics.reset(mut s: SlotPhysics, slot: u64, born_ns: u64, leader_key: [u8; 32]) {
+    for i in 0..s.sets_len {
+        s.sets[i] = FecSetPhysics.zero(i.to_u16())
+    }
+    s.slot = slot
+    s.parent = 0
+    s.leader_key = leader_key
+    s.phase = .Filling
+    s.born_ns = born_ns
+    s.has_ends_block = false
+    s.ends_block_us = 0
+    s.verify_mid_slot_hits = 0
+    s.has_verify_end = false
+    s.verify_end_us = 0
+    s.has_confirm = false
+    s.confirm_us = 0
+    s.has_bshm_pub = false
+    s.bshm_pub_us = 0
+    s.sets_len = 0
+}
+
+@inline(always)
+priv fn elapsed_us(born_ns: u64, now_ns: u64) -> u64 {
+    if now_ns > born_ns { (now_ns - born_ns) / 1000 } else { 0 }
+}
+
+/// Fixed-capacity 64-slot circular telemetry ring owned by `Ledger`.
+pub struct PhysicsRing {
+    entries: Vec<SlotPhysics>
+    index_slots: [u64; 64]
+    next_pos: u64
+    total_opened: u64
+}
+
+pub fn PhysicsRing.new() -> PhysicsRing {
+    let entries: Vec<SlotPhysics> = Vec.with_capacity(PHYSICS_RING_SIZE)
+    for _ in 0..PHYSICS_RING_SIZE { entries.push(SlotPhysics.empty()) }
+    PhysicsRing {
+        entries: move entries
+        index_slots: [0u64; 64]
+        next_pos: 0
+        total_opened: 0
+    }
+}
+
+/// Finds the ring index (`0..63`) holding `slot`, scanning newest-first in L1 cache.
+pub fn PhysicsRing.find_slot(p: PhysicsRing, slot: u64) -> Option<u64> {
+    if slot == 0 || p.total_opened == 0 { return .None }
+    let count = std.num.min(p.total_opened, PHYSICS_RING_SIZE)
+    let cursor = p.next_pos
+    for step in 0..count {
+        let idx = (cursor + PHYSICS_RING_SIZE - 1 - step) & PHYSICS_RING_MASK
+        if p.index_slots[idx] == slot { return .Some(idx) }
+    }
+    .None
+}
+
+/// Opens or updates a slot entry in the 64-slot ring with zero heap churn after warmup.
+pub fn PhysicsRing.open_slot(mut p: PhysicsRing, slot: u64, born_ns: u64, leader_key: [u8; 32]) {
+    if slot == 0 { return }
+    let zero: [u8; 32] = [0; 32]
+    if p.find_slot(slot) is .Some(idx) {
+        if leader_key != zero { p.entries[idx].leader_key = leader_key }
+        return
+    }
+    let idx = p.next_pos & PHYSICS_RING_MASK
+    p.next_pos += 1
+    p.total_opened += 1
+    p.entries[idx].reset(slot, born_ns, leader_key)
+    p.index_slots[idx] = slot
+}
+
+pub fn PhysicsRing.set_leader(mut p: PhysicsRing, slot: u64, leader_key: [u8; 32]) {
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].leader_key = leader_key
+}
+
+pub fn PhysicsRing.set_parent(mut p: PhysicsRing, slot: u64, parent: u64) {
+    if parent == 0 { return }
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].parent = parent
+}
+
+pub fn PhysicsRing.set_phase(mut p: PhysicsRing, slot: u64, phase: PhysicsPhase) {
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].phase = phase
+}
+
+@inline(always)
+priv fn clamp_u32(v: u64) -> u32 {
+    if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+}
+
+@inline(always)
+priv fn sat_add_u32(a: u32, b: u64) -> u32 {
+    clamp_u32(a.to_u64() + b)
+}
+
+@inline(always)
+priv fn sat_add_u16(a: u16, b: u64) -> u16 {
+    let sum = a.to_u64() + b
+    if sum > 65535 { 65535u16 } else { sum.to_u16() }
+}
+
+/// Records arrival of one new leader-authenticated shred (`place < 32` for data shred, `place >= 32` for coding).
+pub fn PhysicsRing.on_shred(mut p: PhysicsRing, slot: u64, set_idx: u64, place: u64, is_turbine: bool, now_ns: u64) {
+    if set_idx >= PHYSICS_MAX_SETS { return }
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].ensure_set(set_idx)
+    if !p.entries[idx].sets[set_idx].is_seen() {
+        p.entries[idx].sets[set_idx].flags |= SET_FLAG_SEEN
+        p.entries[idx].sets[set_idx].first_shred_ns = now_ns
+        p.entries[idx].sets[set_idx].first_shred_us = clamp_u32(elapsed_us(p.entries[idx].born_ns, now_ns))
+    }
+    if is_turbine {
+        p.entries[idx].sets[set_idx].turbine_count = sat_add_u16(p.entries[idx].sets[set_idx].turbine_count, 1)
+        if place < SET_SIZE { p.entries[idx].sets[set_idx].turbine_mask |= 1u32 << place.to_u32() }
+    } else {
+        p.entries[idx].sets[set_idx].repair_count = sat_add_u16(p.entries[idx].sets[set_idx].repair_count, 1)
+        if place < SET_SIZE { p.entries[idx].sets[set_idx].repair_mask |= 1u32 << place.to_u32() }
+    }
+    if place >= SET_SIZE {
+        p.entries[idx].sets[set_idx].coding_count = sat_add_u16(p.entries[idx].sets[set_idx].coding_count, 1)
+    }
+}
+
+/// Records GF(2^8) Reed-Solomon erasure recovery count, recovered shred bitmask, and decode duration.
+pub fn PhysicsRing.on_fec_recover(mut p: PhysicsRing, slot: u64, set_idx: u64, recovered: u64, rec_mask: u32, rs_decode_us: u64) {
+    if set_idx >= PHYSICS_MAX_SETS { return }
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].ensure_set(set_idx)
+    p.entries[idx].sets[set_idx].fec_recovered_count = sat_add_u16(p.entries[idx].sets[set_idx].fec_recovered_count, recovered)
+    p.entries[idx].sets[set_idx].fec_mask |= rec_mask
+    p.entries[idx].sets[set_idx].rs_decode_us = sat_add_u32(p.entries[idx].sets[set_idx].rs_decode_us, rs_decode_us)
+}
+
+/// Records the exact closing timestamp when `set_idx` reaches 32/32 complete data shreds.
+pub fn PhysicsRing.on_set_close(mut p: PhysicsRing, slot: u64, set_idx: u64, now_ns: u64) {
+    if set_idx >= PHYSICS_MAX_SETS { return }
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].ensure_set(set_idx)
+    if !p.entries[idx].sets[set_idx].is_seen() {
+        p.entries[idx].sets[set_idx].flags |= SET_FLAG_SEEN
+        p.entries[idx].sets[set_idx].first_shred_ns = now_ns
+        p.entries[idx].sets[set_idx].first_shred_us = clamp_u32(elapsed_us(p.entries[idx].born_ns, now_ns))
+    }
+    if !p.entries[idx].sets[set_idx].is_closed() {
+        p.entries[idx].sets[set_idx].flags |= SET_FLAG_CLOSED
+        p.entries[idx].sets[set_idx].close_us = clamp_u32(elapsed_us(p.entries[idx].born_ns, now_ns))
+    }
+}
+
+/// Records the transaction count decoded from a completed closing FEC part ending at `end_set`.
+pub fn PhysicsRing.on_part_txs(mut p: PhysicsRing, slot: u64, end_set: u64, tx_count: u64) {
+    if end_set >= PHYSICS_MAX_SETS { return }
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].ensure_set(end_set)
+    p.entries[idx].sets[end_set].tx_count = if tx_count > 65535 { 65535u16 } else { tx_count.to_u16() }
+}
+
+/// Records Verify Tile worker attribution (`tile_id` and `verify_us`) for a mid-slot verified set.
+pub fn PhysicsRing.on_verify_set(mut p: PhysicsRing, slot: u64, set_idx: u64, tile_id: u32, verify_us: u64) {
+    if set_idx >= PHYSICS_MAX_SETS { return }
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].ensure_set(set_idx)
+    p.entries[idx].sets[set_idx].flags |= SET_FLAG_VERIFIED
+    p.entries[idx].sets[set_idx].verify_tile_id = if tile_id > 255 { 255u8 } else { tile_id.to_u8() }
+    p.entries[idx].sets[set_idx].verify_us = sat_add_u32(p.entries[idx].sets[set_idx].verify_us, verify_us)
+}
+
+/// Records arrival of the `ends_block` shred for `slot`.
+pub fn PhysicsRing.on_ends_block(mut p: PhysicsRing, slot: u64, now_ns: u64) {
+    let .Some(idx) = p.find_slot(slot) else { return }
+    if !p.entries[idx].has_ends_block {
+        p.entries[idx].has_ends_block = true
+        p.entries[idx].ends_block_us = elapsed_us(p.entries[idx].born_ns, now_ns)
+    }
+}
+
+/// Records the count of Ed25519 signatures pre-verified mid-slot and reused at block check time.
+pub fn PhysicsRing.on_verify_mid_slot_hits(mut p: PhysicsRing, slot: u64, hits: u64) {
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].verify_mid_slot_hits = hits
+}
+
+/// Records completion of full block Ed25519 verification (`passed` or `refused`).
+pub fn PhysicsRing.on_verify_end(mut p: PhysicsRing, slot: u64, passed: bool, now_ns: u64) {
+    let .Some(idx) = p.find_slot(slot) else { return }
+    if !p.entries[idx].has_verify_end {
+        p.entries[idx].has_verify_end = true
+        p.entries[idx].verify_end_us = elapsed_us(p.entries[idx].born_ns, now_ns)
+    }
+    p.entries[idx].phase = if passed { .Passed } else { .Refused }
+}
+
+/// Records canonical child confirmation for `slot`.
+pub fn PhysicsRing.on_confirm(mut p: PhysicsRing, slot: u64, now_ns: u64) {
+    let .Some(idx) = p.find_slot(slot) else { return }
+    if !p.entries[idx].has_confirm {
+        p.entries[idx].has_confirm = true
+        p.entries[idx].confirm_us = elapsed_us(p.entries[idx].born_ns, now_ns)
+    }
+}
+
+/// Records `BSHM` v3 shared-memory ring publish completion for `slot`.
+pub fn PhysicsRing.on_bshm_pub(mut p: PhysicsRing, slot: u64, now_ns: u64) {
+    let .Some(idx) = p.find_slot(slot) else { return }
+    p.entries[idx].has_bshm_pub = true
+    p.entries[idx].bshm_pub_us = elapsed_us(p.entries[idx].born_ns, now_ns)
+}
+
+/// Returns the earliest non-zero `first_shred_ns` across FEC sets `from_set..=to_set` (or `fallback_ns`).
+pub fn PhysicsRing.part_first_shred_ns(p: PhysicsRing, slot: u64, from_set: u64, to_set: u64, fallback_ns: u64) -> u64 {
+    let .Some(idx) = p.find_slot(slot) else { return fallback_ns }
+    let s = p.entries[idx]
+    if s.sets.is_empty() { return fallback_ns }
+    let limit = std.num.min(to_set + 1, s.sets_len)
+    let best: u64 = 0
+    if from_set < limit {
+        for k in from_set..limit {
+            let ns = s.sets[k].first_shred_ns
+            if ns > 0 && (best == 0 || ns < best) { best = ns }
+        }
+    }
+    if best > 0 { best } else { fallback_ns }
+}
+
+// --- JSON rendering for `GET /physics` and `GET /physics/<slot>` ---
+
+priv fn phys_key(mut out: std.bytes.Bytes, name: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn phys_u64(mut out: std.bytes.Bytes, name: str, val: u64) {
+    phys_key(mut out, name)
+    out.push_u64(val)
+}
+
+priv fn phys_opt_u64(mut out: std.bytes.Bytes, name: str, present: bool, val: u64) {
+    phys_key(mut out, name)
+    if present { out.push_u64(val) } else { out.push_str("null") }
+}
+
+priv fn phys_str(mut out: std.bytes.Bytes, name: str, val: str) {
+    phys_key(mut out, name)
+    out.push_byte('"')
+    out.push_str(val)
+    out.push_byte('"')
+}
+
+priv fn push_slot_physics_json(mut out: std.bytes.Bytes, s: SlotPhysics) {
+    let zero: [u8; 32] = [0; 32]
+    let leader_b58 = if s.leader_key != zero { base58(s.leader_key) } else { "" }
+
+    let sets_seen: u64 = 0
+    let sets_closed: u64 = 0
+    let turbine_shreds: u64 = 0
+    let repair_shreds: u64 = 0
+    let fec_recovered: u64 = 0
+    let tx_count: u64 = 0
+    for i in 0..s.sets_len {
+        let fs = s.sets[i]
+        if fs.flags != 0 || fs.fec_recovered_count > 0 || fs.tx_count > 0 {
+            sets_seen += 1
+            if fs.is_closed() { sets_closed += 1 }
+            turbine_shreds += fs.turbine_count.to_u64()
+            repair_shreds += fs.repair_count.to_u64()
+            fec_recovered += fs.fec_recovered_count.to_u64()
+            tx_count += fs.tx_count.to_u64()
+        }
+    }
+
+    out.push_str("{\"slot\":")
+    out.push_u64(s.slot)
+    phys_u64(mut out, "parent", s.parent)
+    phys_str(mut out, "leader", leader_b58)
+    phys_str(mut out, "phase", s.phase.text())
+    phys_u64(mut out, "born_ns", s.born_ns)
+    phys_opt_u64(mut out, "ends_block_us", s.has_ends_block, s.ends_block_us)
+    phys_u64(mut out, "verify_mid_slot_hits", s.verify_mid_slot_hits)
+    phys_opt_u64(mut out, "verify_end_us", s.has_verify_end, s.verify_end_us)
+    phys_opt_u64(mut out, "confirm_us", s.has_confirm, s.confirm_us)
+    phys_opt_u64(mut out, "bshm_pub_us", s.has_bshm_pub, s.bshm_pub_us)
+    phys_u64(mut out, "sets_seen", sets_seen)
+    phys_u64(mut out, "sets_closed", sets_closed)
+    phys_u64(mut out, "turbine_shreds", turbine_shreds)
+    phys_u64(mut out, "repair_shreds", repair_shreds)
+    phys_u64(mut out, "fec_recovered", fec_recovered)
+    phys_u64(mut out, "tx_count", tx_count)
+    phys_key(mut out, "sets")
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..s.sets_len {
+        let fs = s.sets[i]
+        if fs.flags == 0 && fs.fec_recovered_count == 0 && fs.tx_count == 0 {
+            continue
+        }
+        if emitted > 0 { out.push_byte(',') }
+        out.push_str("{\"set_idx\":")
+        out.push_u64(fs.set_idx.to_u64())
+        phys_opt_u64(mut out, "first_shred_us", fs.is_seen(), fs.first_shred_us.to_u64())
+        phys_opt_u64(mut out, "close_us", fs.is_closed(), fs.close_us.to_u64())
+        phys_u64(mut out, "turbine_count", fs.turbine_count.to_u64())
+        phys_u64(mut out, "repair_count", fs.repair_count.to_u64())
+        phys_u64(mut out, "coding_count", fs.coding_count.to_u64())
+        phys_u64(mut out, "fec_recovered_count", fs.fec_recovered_count.to_u64())
+        phys_u64(mut out, "data_mask", (fs.turbine_mask | fs.repair_mask | fs.fec_mask).to_u64())
+        phys_u64(mut out, "repair_mask", fs.repair_mask.to_u64())
+        phys_u64(mut out, "fec_mask", fs.fec_mask.to_u64())
+        phys_u64(mut out, "rs_decode_us", fs.rs_decode_us.to_u64())
+        phys_opt_u64(mut out, "verify_tile_id", fs.is_verified(), fs.verify_tile_id.to_u64())
+        phys_u64(mut out, "verify_us", fs.verify_us.to_u64())
+        phys_u64(mut out, "tx_count", fs.tx_count.to_u64())
+        phys_key(mut out, "sealed")
+        out.push_str(if fs.is_closed() { "true" } else { "false" })
+        out.push_byte('}')
+        emitted += 1
+    }
+    out.push_str("]}")
+}
+
+/// Renders `GET /physics` JSON containing the latest 16 slots (newest-first) and all active slots.
+pub fn render_physics_summary(p: PhysicsRing, active_slot: u64, now: Now) -> Vec<u8> {
+    let tracked = std.num.min(p.total_opened, PHYSICS_RING_SIZE)
+    let out = std.bytes.Bytes.with_capacity(4096 + tracked * 512)
+    out.push_str("{\"at\":")
+    out.push_u64(now.ms)
+    phys_u64(mut out, "active_slot", active_slot)
+    phys_u64(mut out, "ring_capacity", PHYSICS_RING_SIZE)
+    phys_u64(mut out, "tracked_slots", tracked)
+
+    // Active (Filling / Checking) slots ordered oldest-to-newest.
+    phys_key(mut out, "active")
+    out.push_byte('[')
+    let active_emitted: u64 = 0
+    if tracked > 0 {
+        let oldest = p.next_pos - tracked
+        for off in 0..tracked {
+            let idx = (oldest + off) & PHYSICS_RING_MASK
+            let s = p.entries[idx]
+            if s.slot == 0 || !s.phase.is_active() { continue }
+            if active_emitted > 0 { out.push_byte(',') }
+            push_slot_physics_json(mut out, s)
+            active_emitted += 1
+        }
+    }
+    out.push_byte(']')
+
+    // Latest 16 slots ordered newest-first.
+    phys_key(mut out, "slots")
+    out.push_byte('[')
+    let take = std.num.min(tracked, PHYSICS_SUMMARY_SLOTS)
+    let slot_emitted: u64 = 0
+    for step in 0..take {
+        let idx = (p.next_pos + PHYSICS_RING_SIZE - 1 - step) & PHYSICS_RING_MASK
+        let s = p.entries[idx]
+        if s.slot == 0 { continue }
+        if slot_emitted > 0 { out.push_byte(',') }
+        push_slot_physics_json(mut out, s)
+        slot_emitted += 1
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// Renders `GET /physics/<slot>` JSON for a single slot in the 64-slot ring, or `.None` if absent.
+pub fn render_physics_slot(p: PhysicsRing, slot: u64, now: Now) -> Option<Vec<u8>> {
+    let idx = p.find_slot(slot)?
+    let s = p.entries[idx]
+    let out = std.bytes.Bytes.with_capacity(512 + s.sets_len * 180)
+    push_slot_physics_json(mut out, s)
+    let _ = now
+    .Some(out.into_vec())
+}

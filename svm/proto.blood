@@ -1,0 +1,1870 @@
+/// Pure-Blood Protobuf v3 wire codec, streaming XXH64 (seed 0), and Firedancer `protosol`
+/// conformance execution dispatchers (`elf_loader_v1`, `vm_validate_v1`, `vm_interp_v1`,
+/// `syscall_execute_v1`).
+///
+/// Field numbers and wire types match `https://github.com/firedancer-io/protosol/tree/main/proto`
+/// (`metadata.proto`, `context.proto`, `elf.proto`, `vm.proto`, `instr.proto`) and
+/// `svm/conformance/proto.mjs` bit-for-bit.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants & error-kind discriminants
+// ---------------------------------------------------------------------------
+
+pub const PROTO_WIRE_VARINT: u64 = 0
+pub const PROTO_WIRE_FIXED64: u64 = 1
+pub const PROTO_WIRE_BYTES: u64 = 2
+pub const PROTO_WIRE_FIXED32: u64 = 5
+
+pub const PROTO_ERR_UNSPECIFIED: u32 = 0
+pub const PROTO_ERR_EBPF: u32 = 1
+pub const PROTO_ERR_SYSCALL: u32 = 2
+pub const PROTO_ERR_INSTRUCTION: u32 = 3
+
+/// Official Solana `blake3_syscall_enabled` feature ID (`HTW2pSyErTj4BV6KBM9NZ9VBUJVxt7sacNWcf76wtzb3`,
+/// first 8 bytes little-endian per `protosol/proto/context.proto`).
+pub const PROTO_BLAKE3_FEATURE_ID: u64 = 0xe994a4b8eeea84f4
+
+// ---------------------------------------------------------------------------
+// Pure-Blood streaming & one-shot XXH64 (seed 0) matching Firedancer `fd_hash`
+// ---------------------------------------------------------------------------
+
+priv const XXH_P1: u64 = 0x9e3779b185ebca87
+priv const XXH_P2: u64 = 0xc2b2ae3d27d4eb4f
+priv const XXH_P3: u64 = 0x165667b19e3779f9
+priv const XXH_P4: u64 = 0x85ebca77c2b2ae63
+priv const XXH_P5: u64 = 0x27d4eb2f165667c5
+
+@inline(always) @overflow(wrap)
+priv fn xxh_round(acc: u64, input: u64) -> u64 {
+    ((acc + input * XXH_P2).rotate_left(31)) * XXH_P1
+}
+
+@inline(always) @overflow(wrap)
+priv fn xxh_merge(acc: u64, val: u64) -> u64 {
+    let v = xxh_round(0, val)
+    ((acc ^ v) * XXH_P1) + XXH_P4
+}
+
+@inline(always) @overflow(wrap)
+priv fn xxh_avalanche(h: u64) -> u64 {
+    let x = h ^ (h >> 33)
+    x = x * XXH_P2
+    x = x ^ (x >> 29)
+    x = x * XXH_P3
+    x ^ (x >> 32)
+}
+
+/// Zero-allocation streaming XXH64 hasher.
+pub struct Xxh64 {
+    total_len: u64
+    v1: u64
+    v2: u64
+    v3: u64
+    v4: u64
+    buf: [u8; 32]
+    buf_len: u64
+    seed: u64
+}
+
+@overflow(wrap)
+pub fn Xxh64.new(seed: u64) -> Xxh64 {
+    Xxh64 {
+        total_len: 0,
+        v1: seed + XXH_P1 + XXH_P2,
+        v2: seed + XXH_P2,
+        v3: seed,
+        v4: seed - XXH_P1,
+        buf: [0u8; 32],
+        buf_len: 0,
+        seed,
+    }
+}
+
+@overflow(wrap)
+pub fn Xxh64.update(mut h: Xxh64, input: [u8]) {
+    let len = input.len()
+    if len == 0 { return }
+    h.total_len = h.total_len + len
+    let p: u64 = 0
+
+    if h.buf_len > 0 {
+        let need = 32 - h.buf_len
+        if len < need {
+            let k: u64 = 0
+            while k < len {
+                h.buf[h.buf_len + k] = input[k]
+                k += 1
+            }
+            h.buf_len += len
+            return
+        }
+        let k: u64 = 0
+        while k < need {
+            h.buf[h.buf_len + k] = input[k]
+            k += 1
+        }
+        h.v1 = xxh_round(h.v1, std.bytes.load_u64_le(h.buf, 0))
+        h.v2 = xxh_round(h.v2, std.bytes.load_u64_le(h.buf, 8))
+        h.v3 = xxh_round(h.v3, std.bytes.load_u64_le(h.buf, 16))
+        h.v4 = xxh_round(h.v4, std.bytes.load_u64_le(h.buf, 24))
+        h.buf_len = 0
+        p = need
+    }
+
+    while p + 32 <= len {
+        h.v1 = xxh_round(h.v1, std.bytes.load_u64_le(input, p))
+        h.v2 = xxh_round(h.v2, std.bytes.load_u64_le(input, p + 8))
+        h.v3 = xxh_round(h.v3, std.bytes.load_u64_le(input, p + 16))
+        h.v4 = xxh_round(h.v4, std.bytes.load_u64_le(input, p + 24))
+        p += 32
+    }
+
+    if p < len {
+        let rem = len - p
+        let k: u64 = 0
+        while k < rem {
+            h.buf[k] = input[p + k]
+            k += 1
+        }
+        h.buf_len = rem
+    }
+}
+
+/// Feeds `zero_count` zero bytes without allocating a scratch buffer.
+@overflow(wrap)
+pub fn Xxh64.update_zeros(mut h: Xxh64, zero_count: u64) {
+    if zero_count == 0 { return }
+    let rem = zero_count
+    h.total_len = h.total_len + rem
+
+    if h.buf_len > 0 {
+        let need = 32 - h.buf_len
+        if rem < need {
+            let k: u64 = 0
+            while k < rem {
+                h.buf[h.buf_len + k] = 0
+                k += 1
+            }
+            h.buf_len += rem
+            return
+        }
+        let k: u64 = 0
+        while k < need {
+            h.buf[h.buf_len + k] = 0
+            k += 1
+        }
+        h.v1 = xxh_round(h.v1, std.bytes.load_u64_le(h.buf, 0))
+        h.v2 = xxh_round(h.v2, std.bytes.load_u64_le(h.buf, 8))
+        h.v3 = xxh_round(h.v3, std.bytes.load_u64_le(h.buf, 16))
+        h.v4 = xxh_round(h.v4, std.bytes.load_u64_le(h.buf, 24))
+        h.buf_len = 0
+        rem -= need
+    }
+
+    while rem >= 32 {
+        h.v1 = xxh_round(h.v1, 0)
+        h.v2 = xxh_round(h.v2, 0)
+        h.v3 = xxh_round(h.v3, 0)
+        h.v4 = xxh_round(h.v4, 0)
+        rem -= 32
+    }
+
+    if rem > 0 {
+        let k: u64 = 0
+        while k < rem {
+            h.buf[k] = 0
+            k += 1
+        }
+        h.buf_len = rem
+    }
+}
+
+@overflow(wrap)
+pub fn Xxh64.finish(h: Xxh64) -> u64 {
+    let acc: u64 = if h.total_len >= 32 {
+        let merged = h.v1.rotate_left(1) + h.v2.rotate_left(7) + h.v3.rotate_left(12) + h.v4.rotate_left(18)
+        let m1 = xxh_merge(merged, h.v1)
+        let m2 = xxh_merge(m1, h.v2)
+        let m3 = xxh_merge(m2, h.v3)
+        xxh_merge(m3, h.v4)
+    } else {
+        h.seed + XXH_P5
+    }
+    acc = acc + h.total_len
+
+    let p: u64 = 0
+    let len = h.buf_len
+    while p + 8 <= len {
+        let k1 = xxh_round(0, std.bytes.load_u64_le(h.buf, p))
+        acc = (acc ^ k1).rotate_left(27) * XXH_P1 + XXH_P4
+        p += 8
+    }
+    while p + 4 <= len {
+        let k1 = std.bytes.load_u32_le(h.buf, p).to_u64() * XXH_P1
+        acc = (acc ^ k1).rotate_left(23) * XXH_P2 + XXH_P3
+        p += 4
+    }
+    while p < len {
+        let k1 = h.buf[p].to_u64() * XXH_P5
+        acc = (acc ^ k1).rotate_left(11) * XXH_P1
+        p += 1
+    }
+    xxh_avalanche(acc)
+}
+
+/// Standard one-shot XXH64 hash.
+pub fn xxh64(input: [u8], seed: u64) -> u64 {
+    let h = Xxh64.new(seed)
+    h.update(input)
+    h.finish()
+}
+
+/// Protosol convention: `XXH64(input, seed=0)`, or `0` when `input` is empty.
+pub fn xxh64_or_zero(input: [u8]) -> u64 {
+    if input.len() == 0 { return 0 }
+    xxh64(input, 0)
+}
+
+/// Protosol canonical stack hash: hashes `input` virtually zero-padded up to `padded_len` bytes
+/// with zero heap allocation (returns `0` when `input` is empty).
+pub fn xxh64_padded_zeros(input: [u8], padded_len: u64) -> u64 {
+    if input.len() == 0 { return 0 }
+    let h = Xxh64.new(0)
+    h.update(input)
+    if input.len() < padded_len {
+        h.update_zeros(padded_len - input.len())
+    }
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc Protobuf v3 wire cursor (`ProtoCursor`) & compact `ProtoWriter`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation Protobuf v3 wire cursor over a borrowed `[u8]` slice (`[pos..end)`).
+@derive(Copy, Eq, Show)
+pub struct ProtoCursor {
+    pos: u64
+    end: u64
+}
+
+/// Decoded Protobuf field header `(field_number, wire_type)`.
+@derive(Copy, Eq, Show)
+pub struct ProtoTag {
+    field: u64
+    wire_type: u64
+}
+
+pub fn ProtoCursor.new(buf: [u8]) -> ProtoCursor {
+    ProtoCursor { pos: 0, end: buf.len() }
+}
+
+pub fn ProtoCursor.slice(from: u64, length: u64) -> ProtoCursor {
+    ProtoCursor { pos: from, end: from + length }
+}
+
+pub fn ProtoCursor.done(c: ProtoCursor) -> bool { c.pos >= c.end }
+
+/// Decodes a base-128 unsigned varint (up to 10 bytes / 64 bits).
+pub fn ProtoCursor.varint(mut c: ProtoCursor, buf: [u8]) -> Option<u64> {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    while c.pos < c.end {
+        let byte = buf[c.pos]
+        c.pos += 1
+        count += 1
+        if count == 10 && (byte & 0xfe) != 0 { return .None }
+        if shift < 64 {
+            result = result | ((byte & 0x7f).to_u64() << shift)
+        }
+        if (byte & 0x80) == 0 { return .Some(result) }
+        shift += 7
+        if count >= 10 { return .None }
+    }
+    .None
+}
+
+/// Decodes the next `(field_number, wire_type)` tag; rejects field number 0.
+pub fn ProtoCursor.next_tag(mut c: ProtoCursor, buf: [u8]) -> Option<ProtoTag> {
+    let raw = c.varint(buf)?
+    let field = raw >> 3
+    let wire_type = raw & 7
+    if field == 0 { return .None }
+    .Some(ProtoTag { field, wire_type })
+}
+
+/// Decodes a 64-bit little-endian `fixed64` value.
+pub fn ProtoCursor.fixed64(mut c: ProtoCursor, buf: [u8]) -> Option<u64> {
+    if c.end - c.pos < 8 { return .None }
+    let v = std.bytes.load_u64_le(buf, c.pos)
+    c.pos += 8
+    .Some(v)
+}
+
+/// Decodes a 32-bit little-endian `fixed32` value.
+pub fn ProtoCursor.fixed32(mut c: ProtoCursor, buf: [u8]) -> Option<u32> {
+    if c.end - c.pos < 4 { return .None }
+    let v = std.bytes.load_u32_le(buf, c.pos)
+    c.pos += 4
+    .Some(v)
+}
+
+/// Decodes a length-delimited field, returning a zero-alloc sub-cursor `(start, end)` into `buf`.
+pub fn ProtoCursor.sub_cursor(mut c: ProtoCursor, buf: [u8]) -> Option<ProtoCursor> {
+    let length = c.varint(buf)?
+    if length > c.end - c.pos { return .None }
+    let start = c.pos
+    c.pos += length
+    .Some(ProtoCursor { pos: start, end: start + length })
+}
+
+/// Decodes a length-delimited field as an owned `Vec<u8>`.
+pub fn ProtoCursor.bytes_vec(mut c: ProtoCursor, buf: [u8]) -> Option<Vec<u8>> {
+    let sub = c.sub_cursor(buf)?
+    .Some(buf[sub.pos..sub.end].to_vec())
+}
+
+/// Skips an unknown or ignored Protobuf field according to `wire_type`.
+pub fn ProtoCursor.skip_field(mut c: ProtoCursor, buf: [u8], wire_type: u64) -> Option<()> {
+    if wire_type == PROTO_WIRE_VARINT {
+        let _ = c.varint(buf)?
+        return .Some(())
+    }
+    if wire_type == PROTO_WIRE_FIXED64 {
+        let _ = c.fixed64(buf)?
+        return .Some(())
+    }
+    if wire_type == PROTO_WIRE_BYTES {
+        let _ = c.sub_cursor(buf)?
+        return .Some(())
+    }
+    if wire_type == PROTO_WIRE_FIXED32 {
+        let _ = c.fixed32(buf)?
+        return .Some(())
+    }
+    .None
+}
+
+/// Compact single-buffer Protobuf v3 wire encoder.
+pub struct ProtoWriter {
+    buf: Vec<u8>
+}
+
+pub fn ProtoWriter.new() -> ProtoWriter {
+    ProtoWriter { buf: Vec.with_capacity_u8(128) }
+}
+
+pub fn ProtoWriter.with_capacity(cap: u64) -> ProtoWriter {
+    ProtoWriter { buf: Vec.with_capacity_u8(cap) }
+}
+
+pub fn ProtoWriter.finish(move w: ProtoWriter) -> Vec<u8> {
+    move w.buf
+}
+
+pub fn ProtoWriter.push_varint_raw(mut w: ProtoWriter, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        w.buf.push(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    w.buf.push(x.to_u8())
+}
+
+pub fn ProtoWriter.push_tag(mut w: ProtoWriter, field: u64, wire_type: u64) {
+    w.push_varint_raw((field << 3) | (wire_type & 7))
+}
+
+pub fn ProtoWriter.uint32(mut w: ProtoWriter, field: u64, value: u32) {
+    if value == 0 { return }
+    w.push_tag(field, PROTO_WIRE_VARINT)
+    w.push_varint_raw(value.to_u64())
+}
+
+/// Encodes Proto3 `int32` (negative values use canonical 10-byte two's-complement 64-bit varint).
+pub fn ProtoWriter.int32(mut w: ProtoWriter, field: u64, value: i32) {
+    if value == 0 { return }
+    w.push_tag(field, PROTO_WIRE_VARINT)
+    w.push_varint_raw(value.to_i64().cast_unsigned())
+}
+
+pub fn ProtoWriter.uint64(mut w: ProtoWriter, field: u64, value: u64) {
+    if value == 0 { return }
+    w.push_tag(field, PROTO_WIRE_VARINT)
+    w.push_varint_raw(value)
+}
+
+pub fn ProtoWriter.int64(mut w: ProtoWriter, field: u64, value: i64) {
+    if value == 0 { return }
+    w.push_tag(field, PROTO_WIRE_VARINT)
+    w.push_varint_raw(value.cast_unsigned())
+}
+
+pub fn ProtoWriter.bool(mut w: ProtoWriter, field: u64, value: bool) {
+    if !value { return }
+    w.push_tag(field, PROTO_WIRE_VARINT)
+    w.buf.push(1)
+}
+
+pub fn ProtoWriter.fixed64(mut w: ProtoWriter, field: u64, value: u64) {
+    if value == 0 { return }
+    w.push_tag(field, PROTO_WIRE_FIXED64)
+    w.buf.push_u64_le(value)
+}
+
+pub fn ProtoWriter.packed_fixed64(mut w: ProtoWriter, field: u64, values: [u64]) {
+    if values.len() == 0 { return }
+    w.push_tag(field, PROTO_WIRE_BYTES)
+    w.push_varint_raw(values.len() * 8)
+    for v in values {
+        w.buf.push_u64_le(v)
+    }
+}
+
+pub fn ProtoWriter.bytes(mut w: ProtoWriter, field: u64, value: [u8], emit_empty: bool) {
+    if value.len() == 0 && !emit_empty { return }
+    w.push_tag(field, PROTO_WIRE_BYTES)
+    w.push_varint_raw(value.len())
+    w.buf.push_bytes(value)
+}
+
+pub fn ProtoWriter.string(mut w: ProtoWriter, field: u64, value: str, emit_empty: bool) {
+    let raw: [u8] = value
+    w.bytes(field, raw, emit_empty)
+}
+
+pub fn ProtoWriter.message(mut w: ProtoWriter, field: u64, encoded: [u8], emit_empty: bool) {
+    w.bytes(field, encoded, emit_empty)
+}
+
+// ---------------------------------------------------------------------------
+// Firedancer `protosol` schemas (`metadata.proto`, `context.proto`, `elf.proto`,
+// `vm.proto`, `instr.proto`)
+// ---------------------------------------------------------------------------
+
+pub struct ProtoFixtureMetadata {
+    fn_entrypoint: str
+}
+
+pub struct ProtoFeatureSet {
+    features: Vec<u64>
+}
+
+pub struct ProtoAcctState {
+    address: Vec<u8>
+    lamports: u64
+    executable: bool
+    owner: Vec<u8>
+    data: Vec<u8>
+    data_hash: Option<u64>
+}
+
+pub struct ProtoElfLoaderCtx {
+    elf_data: Vec<u8>
+    features: ProtoFeatureSet
+    deploy_checks: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtoElfLoaderEffects {
+    err_code: u32
+    rodata_hash: u64
+    text_cnt: u64
+    text_off: u64
+    entry_pc: u64
+    calldests_hash: u64
+}
+
+pub struct ProtoElfLoaderFixture {
+    metadata: ProtoFixtureMetadata
+    input: ProtoElfLoaderCtx
+    output: ProtoElfLoaderEffects
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtoInputDataRegion {
+    offset: u64
+    is_writable: bool
+    content_hash: u64
+}
+
+pub struct ProtoReturnData {
+    program_id: Vec<u8>
+    data: Vec<u8>
+}
+
+pub struct ProtoVmContext {
+    heap_max: u64
+    rodata: Vec<u8>
+    r: [u64; 12]
+    reg_present: u32
+    entry_pc: u64
+    call_whitelist: Vec<u8>
+    return_data: ProtoReturnData
+    sbpf_version: u32
+}
+
+/// Input of `sol_compat_vm_validate_v1` (`FullVmContext` in `vm.proto`).
+pub struct ProtoVmValidateCtx {
+    vm_ctx: ProtoVmContext
+    features: ProtoFeatureSet
+}
+
+/// Output of `sol_compat_vm_validate_v1` (`ValidateVmEffects` in `vm.proto`).
+@derive(Copy, Eq, Show)
+pub struct ProtoVmValidateEffects {
+    result: i32
+    success: bool
+}
+
+pub struct ProtoVmValidateFixture {
+    metadata: ProtoFixtureMetadata
+    input: ProtoVmValidateCtx
+    output: ProtoVmValidateEffects
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtoInstrAcct {
+    index: u32
+    is_writable: bool
+    is_signer: bool
+}
+
+pub struct ProtoInstrContext {
+    program_id: Vec<u8>
+    accounts: Vec<ProtoAcctState>
+    instr_accounts: Vec<ProtoInstrAcct>
+    data: Vec<u8>
+    cu_avail: u64
+    features: ProtoFeatureSet
+}
+
+pub struct ProtoInstrEffects {
+    result: i32
+    custom_err: u32
+    modified_accounts: Vec<ProtoAcctState>
+    cu_avail: u64
+    return_data_hash: u64
+    depleted_units: u64
+}
+
+pub struct ProtoSyscallInvocation {
+    function_name: Vec<u8>
+    heap_prefix: Vec<u8>
+    stack_prefix: Vec<u8>
+}
+
+/// Input of `sol_compat_vm_interp_v1` and `sol_compat_syscall_execute_v1` (`SyscallContext` in `vm.proto`).
+pub struct ProtoSyscallContext {
+    vm_ctx: ProtoVmContext
+    instr_ctx: ProtoInstrContext
+    syscall_invocation: ProtoSyscallInvocation
+}
+
+/// Output of `sol_compat_vm_interp_v1` and `sol_compat_syscall_execute_v1` (`SyscallEffects` in `vm.proto`).
+pub struct ProtoSyscallEffects {
+    error: i64
+    error_kind: u32
+    r0: u64
+    cu_avail: u64
+    frame_count: u64
+    pc: u64
+    input_data_regions: Vec<ProtoInputDataRegion>
+    heap_hash: u64
+    stack_hash: u64
+    rodata_hash: u64
+    depleted_units: u64
+    /// Registers `r1..r10` stored at indices `0..10` (proto fields `107..116`).
+    regs_1_to_10: [u64; 10]
+}
+
+pub struct ProtoSyscallFixture {
+    metadata: ProtoFixtureMetadata
+    input: ProtoSyscallContext
+    output: ProtoSyscallEffects
+}
+
+// ---------------------------------------------------------------------------
+// Empty constructors
+// ---------------------------------------------------------------------------
+
+pub fn ProtoFeatureSet.empty() -> ProtoFeatureSet { ProtoFeatureSet { features: [] } }
+
+pub fn ProtoFeatureSet.contains(fs: ProtoFeatureSet, id: u64) -> bool {
+    for f in fs.features { if f == id { return true } }
+    false
+}
+
+pub fn ProtoVmContext.empty() -> ProtoVmContext {
+    ProtoVmContext {
+        heap_max: 0,
+        rodata: [],
+        r: [0u64; 12],
+        reg_present: 0,
+        entry_pc: 0,
+        call_whitelist: [],
+        return_data: ProtoReturnData { program_id: [], data: [] },
+        sbpf_version: 0,
+    }
+}
+
+pub fn ProtoInstrContext.empty() -> ProtoInstrContext {
+    ProtoInstrContext {
+        program_id: [],
+        accounts: [],
+        instr_accounts: [],
+        data: [],
+        cu_avail: 0,
+        features: ProtoFeatureSet.empty(),
+    }
+}
+
+pub fn ProtoSyscallInvocation.empty() -> ProtoSyscallInvocation {
+    ProtoSyscallInvocation { function_name: [], heap_prefix: [], stack_prefix: [] }
+}
+
+pub fn ProtoSyscallEffects.empty() -> ProtoSyscallEffects {
+    ProtoSyscallEffects {
+        error: 0,
+        error_kind: PROTO_ERR_UNSPECIFIED,
+        r0: 0,
+        cu_avail: 0,
+        frame_count: 0,
+        pc: 0,
+        input_data_regions: [],
+        heap_hash: 0,
+        stack_hash: 0,
+        rodata_hash: 0,
+        depleted_units: 0,
+        regs_1_to_10: [0u64; 10],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codec: FixtureMetadata & FeatureSet & AcctState
+// ---------------------------------------------------------------------------
+
+pub fn encode_fixture_metadata(m: ProtoFixtureMetadata) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(m.fn_entrypoint.len() + 4)
+    w.string(1, m.fn_entrypoint, false)
+    w.finish()
+}
+
+pub fn decode_fixture_metadata_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoFixtureMetadata> {
+    let c = c_in
+    let name: str = ""
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            name = std.text.from_utf8_lossy(buf[sub.pos..sub.end])
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoFixtureMetadata { fn_entrypoint: move name })
+}
+
+pub fn decode_fixture_metadata(buf: [u8]) -> Option<ProtoFixtureMetadata> {
+    decode_fixture_metadata_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_feature_set(fs: ProtoFeatureSet) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(fs.features.len() * 8 + 4)
+    w.packed_fixed64(1, fs.features)
+    w.finish()
+}
+
+pub fn decode_feature_set_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoFeatureSet> {
+    let c = c_in
+    let features: Vec<u64> = []
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            let span = sub.end - sub.pos
+            if span % 8 != 0 { return .None }
+            let p = sub.pos
+            while p < sub.end {
+                features.push(std.bytes.load_u64_le(buf, p))
+                p += 8
+            }
+        } else if tag.field == 1 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            features.push(c.fixed64(buf)?)
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoFeatureSet { features: move features })
+}
+
+pub fn decode_feature_set(buf: [u8]) -> Option<ProtoFeatureSet> {
+    decode_feature_set_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_acct_state(a: ProtoAcctState) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(a.address.len() + a.owner.len() + a.data.len() + 32)
+    w.bytes(1, a.address, false)
+    w.uint64(2, a.lamports)
+    w.bool(4, a.executable)
+    w.bytes(6, a.owner, false)
+    match a.data_hash {
+        .Some(h) => w.fixed64(8, h),
+        .None => w.bytes(9, a.data, false),
+    }
+    w.finish()
+}
+
+pub fn decode_acct_state_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoAcctState> {
+    let c = c_in
+    let address: Vec<u8> = []
+    let lamports: u64 = 0
+    let executable = false
+    let owner: Vec<u8> = []
+    let data: Vec<u8> = []
+    let data_hash: Option<u64> = .None
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            address = c.bytes_vec(buf)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_VARINT {
+            lamports = c.varint(buf)?
+        } else if tag.field == 4 && tag.wire_type == PROTO_WIRE_VARINT {
+            executable = c.varint(buf)? != 0
+        } else if tag.field == 6 && tag.wire_type == PROTO_WIRE_BYTES {
+            owner = c.bytes_vec(buf)?
+        } else if tag.field == 8 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            data_hash = .Some(c.fixed64(buf)?)
+        } else if tag.field == 9 && tag.wire_type == PROTO_WIRE_BYTES {
+            data = c.bytes_vec(buf)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoAcctState { address: move address, lamports, executable, owner: move owner, data: move data, data_hash })
+}
+
+pub fn decode_acct_state(buf: [u8]) -> Option<ProtoAcctState> {
+    decode_acct_state_cursor(buf, ProtoCursor.new(buf))
+}
+
+// ---------------------------------------------------------------------------
+// Codec: ELFLoaderCtx / ELFLoaderEffects / ELFLoaderFixture (`elf.proto`)
+// ---------------------------------------------------------------------------
+
+pub fn encode_elf_loader_ctx(ctx: ProtoElfLoaderCtx) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(ctx.elf_data.len() + 32)
+    w.bytes(1, ctx.elf_data, false)
+    if ctx.features.features.len() > 0 {
+        let fs = encode_feature_set(ctx.features)
+        w.message(2, fs, false)
+    }
+    w.bool(3, ctx.deploy_checks)
+    w.finish()
+}
+
+pub fn decode_elf_loader_ctx_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoElfLoaderCtx> {
+    let c = c_in
+    let elf_data: Vec<u8> = []
+    let features = ProtoFeatureSet.empty()
+    let deploy_checks = false
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            elf_data = c.bytes_vec(buf)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            features = decode_feature_set_cursor(buf, sub)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_VARINT {
+            deploy_checks = c.varint(buf)? != 0
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoElfLoaderCtx { elf_data: move elf_data, features: move features, deploy_checks })
+}
+
+pub fn decode_elf_loader_ctx(buf: [u8]) -> Option<ProtoElfLoaderCtx> {
+    decode_elf_loader_ctx_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_elf_loader_effects(eff: ProtoElfLoaderEffects) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(64)
+    w.uint32(1, eff.err_code)
+    w.fixed64(2, eff.rodata_hash)
+    w.uint64(3, eff.text_cnt)
+    w.uint64(4, eff.text_off)
+    w.uint64(5, eff.entry_pc)
+    w.fixed64(6, eff.calldests_hash)
+    w.finish()
+}
+
+pub fn decode_elf_loader_effects_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoElfLoaderEffects> {
+    let c = c_in
+    let out = ProtoElfLoaderEffects { err_code: 0, rodata_hash: 0, text_cnt: 0, text_off: 0, entry_pc: 0, calldests_hash: 0 }
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.err_code = c.varint(buf)?.to_u32()
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            out.rodata_hash = c.fixed64(buf)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.text_cnt = c.varint(buf)?
+        } else if tag.field == 4 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.text_off = c.varint(buf)?
+        } else if tag.field == 5 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.entry_pc = c.varint(buf)?
+        } else if tag.field == 6 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            out.calldests_hash = c.fixed64(buf)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(out)
+}
+
+pub fn decode_elf_loader_effects(buf: [u8]) -> Option<ProtoElfLoaderEffects> {
+    decode_elf_loader_effects_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_elf_loader_fixture(fix: ProtoElfLoaderFixture) -> Vec<u8> {
+    let m = encode_fixture_metadata(fix.metadata)
+    let inp = encode_elf_loader_ctx(fix.input)
+    let out = encode_elf_loader_effects(fix.output)
+    let w = ProtoWriter.with_capacity(m.len() + inp.len() + out.len() + 16)
+    w.message(1, m, true)
+    w.message(2, inp, true)
+    w.message(3, out, true)
+    w.finish()
+}
+
+pub fn decode_elf_loader_fixture(buf: [u8]) -> Option<ProtoElfLoaderFixture> {
+    let c = ProtoCursor.new(buf)
+    let metadata = ProtoFixtureMetadata { fn_entrypoint: "sol_compat_elf_loader_v1" }
+    let input = ProtoElfLoaderCtx { elf_data: [], features: ProtoFeatureSet.empty(), deploy_checks: false }
+    let output = ProtoElfLoaderEffects { err_code: 0, rodata_hash: 0, text_cnt: 0, text_off: 0, entry_pc: 0, calldests_hash: 0 }
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            metadata = decode_fixture_metadata_cursor(buf, sub)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            input = decode_elf_loader_ctx_cursor(buf, sub)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            output = decode_elf_loader_effects_cursor(buf, sub)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoElfLoaderFixture { metadata: move metadata, input: move input, output })
+}
+
+// ---------------------------------------------------------------------------
+// Codec: InstrAcct / InstrContext / InstrEffects (`instr.proto`)
+// ---------------------------------------------------------------------------
+
+pub fn encode_instr_acct(ia: ProtoInstrAcct) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(16)
+    w.uint32(1, ia.index)
+    w.bool(2, ia.is_writable)
+    w.bool(3, ia.is_signer)
+    w.finish()
+}
+
+pub fn decode_instr_acct_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoInstrAcct> {
+    let c = c_in
+    let out = ProtoInstrAcct { index: 0, is_writable: false, is_signer: false }
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.index = c.varint(buf)?.to_u32()
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.is_writable = c.varint(buf)? != 0
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.is_signer = c.varint(buf)? != 0
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(out)
+}
+
+pub fn encode_instr_context(ctx: ProtoInstrContext) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(ctx.data.len() + 64)
+    w.bytes(1, ctx.program_id, false)
+    for i in 0..ctx.accounts.len() {
+        let enc = encode_acct_state(ctx.accounts[i])
+        w.message(3, enc, true)
+    }
+    for i in 0..ctx.instr_accounts.len() {
+        let enc = encode_instr_acct(ctx.instr_accounts[i])
+        w.message(4, enc, true)
+    }
+    w.bytes(5, ctx.data, false)
+    w.uint64(6, ctx.cu_avail)
+    if ctx.features.features.len() > 0 {
+        let fs = encode_feature_set(ctx.features)
+        w.message(10, fs, false)
+    }
+    w.finish()
+}
+
+pub fn decode_instr_context_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoInstrContext> {
+    let c = c_in
+    let out = ProtoInstrContext.empty()
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            out.program_id = c.bytes_vec(buf)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            out.accounts.push(decode_acct_state_cursor(buf, sub)?)
+        } else if tag.field == 4 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            out.instr_accounts.push(decode_instr_acct_cursor(buf, sub)?)
+        } else if tag.field == 5 && tag.wire_type == PROTO_WIRE_BYTES {
+            out.data = c.bytes_vec(buf)?
+        } else if tag.field == 6 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.cu_avail = c.varint(buf)?
+        } else if tag.field == 10 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            out.features = decode_feature_set_cursor(buf, sub)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(move out)
+}
+
+pub fn decode_instr_context(buf: [u8]) -> Option<ProtoInstrContext> {
+    decode_instr_context_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_instr_effects(eff: ProtoInstrEffects) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(64)
+    w.int32(1, eff.result)
+    w.uint32(2, eff.custom_err)
+    for i in 0..eff.modified_accounts.len() {
+        let enc = encode_acct_state(eff.modified_accounts[i])
+        w.message(3, enc, true)
+    }
+    w.uint64(4, eff.cu_avail)
+    w.fixed64(6, eff.return_data_hash)
+    w.uint64(7, eff.depleted_units)
+    w.finish()
+}
+
+pub fn decode_instr_effects_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoInstrEffects> {
+    let c = c_in
+    let out = ProtoInstrEffects {
+        result: 0, custom_err: 0, modified_accounts: [], cu_avail: 0, return_data_hash: 0, depleted_units: 0,
+    }
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.result = c.varint(buf)?.to_i32()
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.custom_err = c.varint(buf)?.to_u32()
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            out.modified_accounts.push(decode_acct_state_cursor(buf, sub)?)
+        } else if tag.field == 4 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.cu_avail = c.varint(buf)?
+        } else if tag.field == 6 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            out.return_data_hash = c.fixed64(buf)?
+        } else if tag.field == 7 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.depleted_units = c.varint(buf)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Codec: VmContext / VmValidateCtx / VmValidateEffects / SyscallContext / SyscallEffects
+// ---------------------------------------------------------------------------
+
+pub fn encode_input_data_region(reg: ProtoInputDataRegion) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(24)
+    w.uint64(1, reg.offset)
+    w.bool(3, reg.is_writable)
+    w.fixed64(4, reg.content_hash)
+    w.finish()
+}
+
+pub fn decode_input_data_region_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoInputDataRegion> {
+    let c = c_in
+    let out = ProtoInputDataRegion { offset: 0, is_writable: false, content_hash: 0 }
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.offset = c.varint(buf)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.is_writable = c.varint(buf)? != 0
+        } else if tag.field == 4 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            out.content_hash = c.fixed64(buf)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(out)
+}
+
+pub fn encode_return_data(rd: ProtoReturnData) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(rd.program_id.len() + rd.data.len() + 8)
+    w.bytes(1, rd.program_id, false)
+    w.bytes(2, rd.data, false)
+    w.finish()
+}
+
+pub fn decode_return_data_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoReturnData> {
+    let c = c_in
+    let program_id: Vec<u8> = []
+    let data: Vec<u8> = []
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            program_id = c.bytes_vec(buf)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            data = c.bytes_vec(buf)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoReturnData { program_id: move program_id, data: move data })
+}
+
+pub fn encode_vm_context(vm: ProtoVmContext) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(vm.rodata.len() + vm.call_whitelist.len() + 128)
+    w.uint64(1, vm.heap_max)
+    w.bytes(2, vm.rodata, false)
+    for i in 0u64..12 {
+        w.uint64(6 + i, vm.r[i])
+    }
+    w.uint64(20, vm.entry_pc)
+    w.bytes(21, vm.call_whitelist, false)
+    if vm.return_data.program_id.len() > 0 || vm.return_data.data.len() > 0 {
+        let rd = encode_return_data(vm.return_data)
+        w.message(23, rd, false)
+    }
+    w.uint32(24, vm.sbpf_version)
+    w.finish()
+}
+
+pub fn decode_vm_context_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoVmContext> {
+    let c = c_in
+    let out = ProtoVmContext.empty()
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.heap_max = c.varint(buf)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            out.rodata = c.bytes_vec(buf)?
+        } else if tag.field >= 6 && tag.field <= 17 && tag.wire_type == PROTO_WIRE_VARINT {
+            let idx = tag.field - 6
+            out.r[idx] = c.varint(buf)?
+            out.reg_present = out.reg_present | (1u32 << idx.to_u32())
+        } else if tag.field == 20 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.entry_pc = c.varint(buf)?
+        } else if tag.field == 21 && tag.wire_type == PROTO_WIRE_BYTES {
+            out.call_whitelist = c.bytes_vec(buf)?
+        } else if tag.field == 23 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            out.return_data = decode_return_data_cursor(buf, sub)?
+        } else if tag.field == 24 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.sbpf_version = c.varint(buf)?.to_u32()
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(move out)
+}
+
+pub fn decode_vm_context(buf: [u8]) -> Option<ProtoVmContext> {
+    decode_vm_context_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_vm_validate_ctx(ctx: ProtoVmValidateCtx) -> Vec<u8> {
+    let vm = encode_vm_context(ctx.vm_ctx)
+    let w = ProtoWriter.with_capacity(vm.len() + 32)
+    w.message(1, vm, true)
+    if ctx.features.features.len() > 0 {
+        let fs = encode_feature_set(ctx.features)
+        w.message(3, fs, false)
+    }
+    w.finish()
+}
+
+pub fn decode_vm_validate_ctx_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoVmValidateCtx> {
+    let c = c_in
+    let vm_ctx = ProtoVmContext.empty()
+    let features = ProtoFeatureSet.empty()
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            vm_ctx = decode_vm_context_cursor(buf, sub)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            features = decode_feature_set_cursor(buf, sub)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoVmValidateCtx { vm_ctx: move vm_ctx, features: move features })
+}
+
+pub fn decode_vm_validate_ctx(buf: [u8]) -> Option<ProtoVmValidateCtx> {
+    decode_vm_validate_ctx_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_vm_validate_effects(eff: ProtoVmValidateEffects) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(16)
+    w.int32(1, eff.result)
+    w.bool(2, eff.success)
+    w.finish()
+}
+
+pub fn decode_vm_validate_effects_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoVmValidateEffects> {
+    let c = c_in
+    let result: i32 = 0
+    let success = false
+    let saw_success = false
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_VARINT {
+            result = c.varint(buf)?.to_i32()
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_VARINT {
+            success = c.varint(buf)? != 0
+            saw_success = true
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    // Per `vm.proto`: an empty message (`result == 0`) denotes validation success.
+    if !saw_success && result == 0 {
+        success = true
+    }
+    .Some(ProtoVmValidateEffects { result, success })
+}
+
+pub fn decode_vm_validate_effects(buf: [u8]) -> Option<ProtoVmValidateEffects> {
+    decode_vm_validate_effects_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_vm_validate_fixture(fix: ProtoVmValidateFixture) -> Vec<u8> {
+    let m = encode_fixture_metadata(fix.metadata)
+    let inp = encode_vm_validate_ctx(fix.input)
+    let out = encode_vm_validate_effects(fix.output)
+    let w = ProtoWriter.with_capacity(m.len() + inp.len() + out.len() + 16)
+    w.message(1, m, true)
+    w.message(2, inp, true)
+    w.message(3, out, true)
+    w.finish()
+}
+
+pub fn decode_vm_validate_fixture(buf: [u8]) -> Option<ProtoVmValidateFixture> {
+    let c = ProtoCursor.new(buf)
+    let metadata = ProtoFixtureMetadata { fn_entrypoint: "sol_compat_vm_validate_v1" }
+    let input = ProtoVmValidateCtx { vm_ctx: ProtoVmContext.empty(), features: ProtoFeatureSet.empty() }
+    let output = ProtoVmValidateEffects { result: 0, success: true }
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            metadata = decode_fixture_metadata_cursor(buf, sub)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            input = decode_vm_validate_ctx_cursor(buf, sub)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            output = decode_vm_validate_effects_cursor(buf, sub)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoVmValidateFixture { metadata: move metadata, input: move input, output })
+}
+
+pub fn encode_syscall_invocation(inv: ProtoSyscallInvocation) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(inv.function_name.len() + inv.heap_prefix.len() + inv.stack_prefix.len() + 16)
+    w.bytes(1, inv.function_name, false)
+    w.bytes(2, inv.heap_prefix, false)
+    w.bytes(3, inv.stack_prefix, false)
+    w.finish()
+}
+
+pub fn decode_syscall_invocation_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoSyscallInvocation> {
+    let c = c_in
+    let out = ProtoSyscallInvocation.empty()
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            out.function_name = c.bytes_vec(buf)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            out.heap_prefix = c.bytes_vec(buf)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            out.stack_prefix = c.bytes_vec(buf)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(move out)
+}
+
+pub fn encode_syscall_context(ctx: ProtoSyscallContext) -> Vec<u8> {
+    let vm = encode_vm_context(ctx.vm_ctx)
+    let ix = encode_instr_context(ctx.instr_ctx)
+    let inv = encode_syscall_invocation(ctx.syscall_invocation)
+    let w = ProtoWriter.with_capacity(vm.len() + ix.len() + inv.len() + 16)
+    w.message(1, vm, true)
+    w.message(2, ix, true)
+    w.message(3, inv, true)
+    w.finish()
+}
+
+pub fn decode_syscall_context_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoSyscallContext> {
+    let c = c_in
+    let vm_ctx = ProtoVmContext.empty()
+    let instr_ctx = ProtoInstrContext.empty()
+    let syscall_invocation = ProtoSyscallInvocation.empty()
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            vm_ctx = decode_vm_context_cursor(buf, sub)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            instr_ctx = decode_instr_context_cursor(buf, sub)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            syscall_invocation = decode_syscall_invocation_cursor(buf, sub)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoSyscallContext {
+        vm_ctx: move vm_ctx,
+        instr_ctx: move instr_ctx,
+        syscall_invocation: move syscall_invocation,
+    })
+}
+
+pub fn decode_syscall_context(buf: [u8]) -> Option<ProtoSyscallContext> {
+    decode_syscall_context_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_syscall_effects(eff: ProtoSyscallEffects) -> Vec<u8> {
+    let w = ProtoWriter.with_capacity(192)
+    w.int64(1, eff.error)
+    w.uint64(2, eff.r0)
+    w.uint64(3, eff.cu_avail)
+    w.uint64(7, eff.frame_count)
+    w.uint64(10, eff.pc)
+    for i in 0..eff.input_data_regions.len() {
+        let enc = encode_input_data_region(eff.input_data_regions[i])
+        w.message(11, enc, true)
+    }
+    w.uint32(12, eff.error_kind)
+    w.fixed64(13, eff.heap_hash)
+    w.fixed64(14, eff.stack_hash)
+    w.fixed64(15, eff.rodata_hash)
+    w.uint64(16, eff.depleted_units)
+    for i in 0u64..10 {
+        w.uint64(107 + i, eff.regs_1_to_10[i])
+    }
+    w.finish()
+}
+
+pub fn decode_syscall_effects_cursor(buf: [u8], c_in: ProtoCursor) -> Option<ProtoSyscallEffects> {
+    let c = c_in
+    let out = ProtoSyscallEffects.empty()
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.error = c.varint(buf)?.cast_signed()
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.r0 = c.varint(buf)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.cu_avail = c.varint(buf)?
+        } else if tag.field == 7 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.frame_count = c.varint(buf)?
+        } else if tag.field == 10 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.pc = c.varint(buf)?
+        } else if tag.field == 11 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            out.input_data_regions.push(decode_input_data_region_cursor(buf, sub)?)
+        } else if tag.field == 12 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.error_kind = c.varint(buf)?.to_u32()
+        } else if tag.field == 13 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            out.heap_hash = c.fixed64(buf)?
+        } else if tag.field == 14 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            out.stack_hash = c.fixed64(buf)?
+        } else if tag.field == 15 && tag.wire_type == PROTO_WIRE_FIXED64 {
+            out.rodata_hash = c.fixed64(buf)?
+        } else if tag.field == 16 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.depleted_units = c.varint(buf)?
+        } else if tag.field >= 107 && tag.field <= 116 && tag.wire_type == PROTO_WIRE_VARINT {
+            out.regs_1_to_10[tag.field - 107] = c.varint(buf)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(move out)
+}
+
+pub fn decode_syscall_effects(buf: [u8]) -> Option<ProtoSyscallEffects> {
+    decode_syscall_effects_cursor(buf, ProtoCursor.new(buf))
+}
+
+pub fn encode_syscall_fixture(fix: ProtoSyscallFixture) -> Vec<u8> {
+    let m = encode_fixture_metadata(fix.metadata)
+    let inp = encode_syscall_context(fix.input)
+    let out = encode_syscall_effects(fix.output)
+    let w = ProtoWriter.with_capacity(m.len() + inp.len() + out.len() + 16)
+    w.message(1, m, true)
+    w.message(2, inp, true)
+    w.message(3, out, true)
+    w.finish()
+}
+
+pub fn decode_syscall_fixture(buf: [u8]) -> Option<ProtoSyscallFixture> {
+    let c = ProtoCursor.new(buf)
+    let metadata = ProtoFixtureMetadata { fn_entrypoint: "sol_compat_syscall_v1" }
+    let input = ProtoSyscallContext {
+        vm_ctx: ProtoVmContext.empty(),
+        instr_ctx: ProtoInstrContext.empty(),
+        syscall_invocation: ProtoSyscallInvocation.empty(),
+    }
+    let output = ProtoSyscallEffects.empty()
+    while !c.done() {
+        let tag = c.next_tag(buf)?
+        if tag.field == 1 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            metadata = decode_fixture_metadata_cursor(buf, sub)?
+        } else if tag.field == 2 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            input = decode_syscall_context_cursor(buf, sub)?
+        } else if tag.field == 3 && tag.wire_type == PROTO_WIRE_BYTES {
+            let sub = c.sub_cursor(buf)?
+            output = decode_syscall_effects_cursor(buf, sub)?
+        } else {
+            c.skip_field(buf, tag.wire_type)?
+        }
+    }
+    .Some(ProtoSyscallFixture { metadata: move metadata, input: move input, output: move output })
+}
+
+// ---------------------------------------------------------------------------
+// Real Blood SVM Firedancer `protosol` Execution Dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn proto_fault_code(f: Fault) -> i64 {
+    match f {
+        .OutOfUnits => 1,
+        .OverBudget => 2,
+        .Memory { .. } => 3,
+        .TooDeep => 4,
+        .DivideByZero => 5,
+        .DivideOverflow => 6,
+        .Overrun => 7,
+        .CallOutside => 8,
+        .Unsupported => 9,
+        .BadLength => 10,
+        .Unaligned => 11,
+        .Overlap => 12,
+        .BadSeeds => 13,
+        .TooManySlices => 14,
+        .BadAttribute => 15,
+    }
+}
+
+priv fn proto_wrong_code(w: Wrong) -> i64 {
+    if w.number == CUSTOM { 1000 + w.code.to_i64() } else { 100 + w.number.to_i64() }
+}
+
+priv fn proto_bad_program_code(e: BadProgram) -> u32 {
+    match e {
+        .Unreadable => 1,
+        .Version => 2,
+        .Text { .. } => 3,
+    }
+}
+
+priv fn proto_key_from_bytes(bytes: [u8]) -> Key {
+    let out: [u8; 32] = [0u8; 32]
+    let n = if bytes.len() < 32 { bytes.len() } else { 32 }
+    let i: u64 = 0
+    while i < n {
+        out[i] = bytes[i]
+        i += 1
+    }
+    Key { bytes: out }
+}
+
+priv fn proto_parse_whitelist(bits: [u8]) -> Vec<u64> {
+    let known: Vec<u64> = []
+    let bi: u64 = 0
+    while bi < bits.len() {
+        let byte = bits[bi]
+        if byte != 0 {
+            let k: u64 = 0
+            while k < 8 {
+                if ((byte >> k.to_u8()) & 1) == 1 {
+                    let pc = bi * 8 + k
+                    let h = elf_function(pc)
+                    known.push((h.to_u64() << 32) | pc)
+                }
+                k += 1
+            }
+        }
+        bi += 1
+    }
+    std.slice.sort_u64(mut known)
+    known
+}
+
+priv fn proto_strict_text_off(elf: [u8]) -> u64 {
+    if elf.len() < 120 { return 0 }
+    let first_flags = std.bytes.load_u32_le(elf, 64 + 4)
+    let head: u64 = if first_flags == 4 { 120 } else { 64 }
+    if head + 16 > elf.len() { return 0 }
+    std.bytes.load_u64_le(elf, head + 8)
+}
+
+priv fn proto_make_program(version: u64, text_bytes: [u8], entry_pc: u64, move rodata_bytes: Vec<u8>, known: [u64]) -> Result<Program, BadProgram> {
+    try {
+        if version > 3 { fail BadProgram.Version }
+        let lowered = elf_lower(text_bytes, version, known)?
+        .Ok(Program {
+            version,
+            text: move lowered,
+            entry: entry_pc,
+            text_at: TEXT_AT,
+            frame: if version == 0 || version == 3 { FRAME } else { 0 },
+            data: move rodata_bytes,
+            data_at: if version == 3 { 0 } else { TEXT_AT },
+        })
+    } catch { e => .Err(e) }
+}
+
+priv fn proto_run_blake3_syscall(mut m: Machine, program: Program) -> Result<u64, Fault> {
+    try {
+        let list = m.r[1]
+        let count = m.r[2]
+        let to = m.r[3]
+        if count > 20000 { fail Fault.TooManySlices }
+        if m.charge(85) is .None { fail Fault.OverBudget }
+        if m.read(program, to, 32) is .None { fail Fault.Memory { at: to, length: 32, write: true } }
+        if count > 0 {
+            if count > 0x7fffffffffffffff / 16 { fail Fault.BadLength }
+            if m.strict && list % 8 != 0 { fail Fault.Unaligned }
+        }
+        let pieces_len = count * 16
+        let pieces = m.read(program, list, pieces_len) ?? fail Fault.Memory { at: list, length: pieces_len, write: false }
+        let pieces_copy = pieces.to_vec()
+        let hasher = Blake3.new()
+        let i: u64 = 0
+        while i < count {
+            let at = std.bytes.load_u64_le(pieces_copy, 16 * i)
+            let length = std.bytes.load_u64_le(pieces_copy, 16 * i + 8)
+            let piece = (m.read(program, at, length) ?? fail Fault.Memory { at, length, write: false }).to_vec()
+            let cost = std.num.max(10, length / 2)
+            if m.charge(cost) is .None { fail Fault.OverBudget }
+            hasher.update(piece)
+            i += 1
+        }
+        let digest = hasher.finalize()
+        if m.write(to, digest) is .None { fail Fault.Memory { at: to, length: 32, write: true } }
+        .Ok(0)
+    } catch { e => .Err(e) }
+}
+
+/// Executes a decoded `ProtoElfLoaderCtx` against Blood SVM's real `read_program`.
+pub fn exec_elf_loader(ctx: ProtoElfLoaderCtx) -> ProtoElfLoaderEffects {
+    let loaded: Result<Program, BadProgram> = try { .Ok(read_program(ctx.elf_data)?) } catch { e => .Err(e) }
+    match move loaded {
+        .Ok(p) => {
+            let text_off = if p.version < 3 { p.text_at - TEXT_AT } else { proto_strict_text_off(ctx.elf_data) }
+            let text_cnt = if p.text.len() > 0 { p.text.len() - 1 } else { 0 }
+            ProtoElfLoaderEffects {
+                err_code: 0,
+                rodata_hash: xxh64_or_zero(p.data),
+                text_cnt,
+                text_off,
+                entry_pc: p.entry,
+                calldests_hash: 0,
+            }
+        }
+        .Err(e) => ProtoElfLoaderEffects {
+            err_code: proto_bad_program_code(e),
+            rodata_hash: 0,
+            text_cnt: 0,
+            text_off: 0,
+            entry_pc: 0,
+            calldests_hash: 0,
+        },
+    }
+}
+
+/// Executes a decoded `ProtoVmValidateCtx` against Blood SVM's real sBPF v0–v3 bytecode verifier.
+pub fn exec_vm_validate(ctx: ProtoVmValidateCtx) -> ProtoVmValidateEffects {
+    let version = ctx.vm_ctx.sbpf_version.to_u64()
+    if version > 3 {
+        return ProtoVmValidateEffects { result: 2, success: false }
+    }
+    let known = proto_parse_whitelist(ctx.vm_ctx.call_whitelist)
+    let rodata: [u8] = ctx.vm_ctx.rodata
+    let res: Result<(), BadProgram> = try {
+        if rodata.len() >= 4 && std.bytes.load_u32_le(rodata, 0) == 0x464c457f {
+            let _ = read_program(rodata)?
+        } else {
+            let _ = elf_lower(rodata, version, known.view_of())?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => ProtoVmValidateEffects { result: 0, success: true },
+        .Err(e) => ProtoVmValidateEffects { result: proto_bad_program_code(e).to_i32(), success: false },
+    }
+}
+
+priv fn exec_vm_common(ctx: ProtoSyscallContext, is_syscall_mode: bool) -> ProtoSyscallEffects {
+    let sbpf_version = ctx.vm_ctx.sbpf_version.to_u64()
+    let entry_pc = ctx.vm_ctx.entry_pc
+    let req_heap = ctx.vm_ctx.heap_max
+    let cu_avail = ctx.instr_ctx.cu_avail
+    let program_id = proto_key_from_bytes(ctx.instr_ctx.program_id)
+
+    let store = Store.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let def_rent: Vec<u8> = []
+    def_rent.push_u64_le(2575)
+    def_rent.push_u64_le(0x3ff0_0000_0000_0000)
+    def_rent.push(50)
+    store.put(RENT, Account { owner: SYSVAR, lamports: 1_000_000_000, data: move def_rent, executable: false })
+    store.put(CLOCK, Account { owner: SYSVAR, lamports: 1_000_000_000, data: Vec.zeroed_u8(40), executable: false })
+
+    let acc_count = ctx.instr_ctx.accounts.len()
+    let acc_keys: Vec<Key> = Vec.with_capacity<Key>(acc_count)
+    let acc_owners: Vec<Key> = Vec.with_capacity<Key>(acc_count)
+    let acc_lamps: Vec<u64> = Vec.with_capacity<u64>(acc_count)
+    let acc_execs: Vec<bool> = Vec.with_capacity<bool>(acc_count)
+    for i in 0..acc_count {
+        let a: view ProtoAcctState = ctx.instr_ctx.accounts[i]
+        let addr = proto_key_from_bytes(a.address)
+        let owner = proto_key_from_bytes(a.owner)
+        store.put(addr, Account { owner, lamports: a.lamports, data: a.data.clone(), executable: a.executable })
+        acc_keys.push(addr)
+        acc_owners.push(owner)
+        acc_lamps.push(a.lamports)
+        acc_execs.push(a.executable)
+    }
+    store.read_sysvars()
+
+    let ia_count = ctx.instr_ctx.instr_accounts.len()
+    let held: Vec<Held> = Vec.with_capacity<Held>(acc_count + 1)
+    for i in 0..acc_count {
+        let k = acc_keys[i]
+        let owner = acc_owners[i]
+        let lamports = acc_lamps[i]
+        let executable = acc_execs[i]
+        let place = store.place(k)
+        let code: Code = if owner.loads() && executable && place != NO_PLACE { store.code(place) } else { .Unread }
+        let is_w = false
+        for j in 0..ia_count {
+            if ctx.instr_ctx.instr_accounts[j].index.to_u64() == i && ctx.instr_ctx.instr_accounts[j].is_writable {
+                is_w = true
+            }
+        }
+        let d = ctx.instr_ctx.accounts[i].data.clone()
+        let dlen = d.len()
+        held.push(Held {
+            key: k, place, writable: is_w, owner, lamports, data: move d, executable, code,
+            guess: false, was_owner: owner, was_lamports: lamports, was_length: dlen, was: .None, version: 0,
+        })
+    }
+
+    let caller_idx: u64 = NO_PLACE
+    for i in 0..held.len() { if held[i].key == program_id { caller_idx = i; break } }
+    if caller_idx == NO_PLACE {
+        caller_idx = held.len()
+        held.push(Held {
+            key: program_id, place: NO_PLACE, writable: false, owner: SECOND_LOADER, lamports: 1,
+            data: [], executable: true, code: .Unread, guess: false, was_owner: SECOND_LOADER,
+            was_lamports: 1, was_length: 0, was: .None, version: 0,
+        })
+    }
+
+    let roles: Vec<Role> = Vec.with_capacity<Role>(ia_count)
+    for i in 0..ia_count {
+        let ia = ctx.instr_ctx.instr_accounts[i]
+        let idx = ia.index.to_u64()
+        if idx >= held.len() { continue }
+        let first = i
+        for k in 0..roles.len() { if roles[k].index == idx { first = k; break } }
+        roles.push(Role { index: idx, signer: ia.is_signer, writable: ia.is_writable, first })
+    }
+    let roles_trace: Vec<Role> = []
+    for role in roles { roles_trace.push(role) }
+
+    let heap_size: u64 = if req_heap > 0 { req_heap } else { 32768 }
+    let ret_prog = proto_key_from_bytes(ctx.vm_ctx.return_data.program_id)
+    let r = Run {
+        held: move held,
+        left: cu_avail,
+        heap: heap_size,
+        stack: [caller_idx],
+        trace: [Traced { program: caller_idx, height: 0, caller: 0, roles: move roles_trace, data: ctx.instr_ctx.data.clone() }],
+        surplus: (0, 0),
+        growth: 0,
+        answer: ctx.vm_ctx.return_data.data.clone(),
+        answerer: ret_prog,
+        watched: [],
+        events: [],
+        nonce: SYSTEM,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: false,
+        log: [],
+        log_most: LOG_MOST,
+        logged: 0,
+        full: false,
+    }
+
+    let frame = Frame { program: caller_idx, id: program_id, roles: move roles, spots: [], old: false, place: 0 }
+    let packed: Result<(Vec<u8>, Vec<Stretch>, u64), Wrong> = try { .Ok(r.pack(mut frame, ctx.instr_ctx.data)?) } catch { w => .Err(w) }
+    let (input_bytes, stretches, data_at) = match move packed {
+        .Ok(tuple) => move tuple,
+        .Err(w) => {
+            let eff = ProtoSyscallEffects.empty()
+            eff.error = proto_wrong_code(w)
+            eff.error_kind = PROTO_ERR_INSTRUCTION
+            eff.cu_avail = cu_avail
+            return eff
+        }
+    }
+
+    let fn_name = std.text.from_utf8_lossy(ctx.syscall_invocation.function_name)
+    let known = proto_parse_whitelist(ctx.vm_ctx.call_whitelist)
+    let prog_res: Result<Program, BadProgram> = if is_syscall_mode {
+        let sc_hash = syscall(fn_name).to_u64()
+        let stub: Vec<u8> = []
+        stub.push_u64_le(0x85u64 | (sc_hash << 32))
+        stub.push_u64_le(0x95u64)
+        let p_ver = if sbpf_version <= 3 { sbpf_version } else { 3 }
+        proto_make_program(p_ver, stub, 0, move ctx.vm_ctx.rodata.clone(), [])
+    } else if ctx.vm_ctx.rodata.len() >= 4 && std.bytes.load_u32_le(ctx.vm_ctx.rodata, 0) == 0x464c457f {
+        try { .Ok(read_program(ctx.vm_ctx.rodata)?) } catch { e => .Err(e) }
+    } else {
+        let empty_ro: Vec<u8> = []
+        proto_make_program(sbpf_version, ctx.vm_ctx.rodata, entry_pc, move empty_ro, known.view_of())
+    }
+
+    let program = match move prog_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            let eff = ProtoSyscallEffects.empty()
+            eff.error = 9
+            eff.error_kind = PROTO_ERR_EBPF
+            eff.cu_avail = cu_avail
+            return eff
+        }
+    }
+
+    let start_units = if is_syscall_mode { cu_avail.saturating_add(1) } else { cu_avail }
+    let m = Machine.new(program, move input_bytes, stretches, data_at, heap_size, start_units)
+    if ctx.syscall_invocation.heap_prefix.len() > 0 {
+        let n = std.num.min(ctx.syscall_invocation.heap_prefix.len(), m.heap.len())
+        m.heap.copy_from_slice(0, ctx.syscall_invocation.heap_prefix, 0, n)
+    }
+    if ctx.syscall_invocation.stack_prefix.len() > 0 {
+        let n = std.num.min(ctx.syscall_invocation.stack_prefix.len(), STACK)
+        if n > m.stack.len() { m.stack.resize_u8(n, 0) }
+        m.stack.copy_from_slice(0, ctx.syscall_invocation.stack_prefix, 0, n)
+    }
+    // Apply protosol VmContext registers r0..r9 verbatim; preserve default stack top in r10 unless explicitly set.
+    for k in 0u64..10 {
+        m.r[k] = ctx.vm_ctx.r[k]
+    }
+    if ctx.vm_ctx.r[10] != 0 || ((ctx.vm_ctx.reg_present >> 10) & 1) == 1 {
+        m.r[10] = ctx.vm_ctx.r[10]
+    }
+
+    let err_kind: u32 = PROTO_ERR_UNSPECIFIED
+    let err_code: i64 = 0
+    let final_cu: u64 = 0
+
+    if is_syscall_mode && fn_name == "sol_blake3" && ctx.instr_ctx.features.contains(PROTO_BLAKE3_FEATURE_ID) {
+        m.set_left(cu_avail)
+        match proto_run_blake3_syscall(mut m, program) {
+            .Ok(res) => { m.r[0] = res; final_cu = m.left() }
+            .Err(f) => {
+                err_kind = PROTO_ERR_SYSCALL
+                err_code = proto_fault_code(f)
+                final_cu = m.left()
+            }
+        }
+    } else if is_syscall_mode {
+        match m.run(program) {
+            .Done { result } => {
+                m.r[0] = result
+                final_cu = m.left().saturating_add(1)
+            }
+            .Call { name } => {
+                let served: Result<u64, Halt> = try {
+                    .Ok(r.serve(store, mut m, program, mut frame, name)?)
+                } catch {
+                    Wrong { number, code } => .Err(Halt.Wrong { why: Wrong { number, code } }),
+                    Broke { why } => .Err(Halt.Broke { why, drain: false }),
+                    Words { text } => .Err(Halt.Words { text: move text }),
+                }
+                match move served {
+                    .Ok(val) => {
+                        m.answer(val)
+                        final_cu = m.left()
+                    }
+                    .Err(.Wrong { why }) => {
+                        err_kind = PROTO_ERR_INSTRUCTION
+                        err_code = proto_wrong_code(why)
+                        final_cu = m.left()
+                    }
+                    .Err(.Broke { why, .. }) => {
+                        err_kind = PROTO_ERR_SYSCALL
+                        err_code = proto_fault_code(why)
+                        final_cu = m.left()
+                    }
+                    .Err(.Words { .. }) => {
+                        err_kind = PROTO_ERR_SYSCALL
+                        err_code = 16
+                        final_cu = m.left()
+                    }
+                }
+            }
+            .Fault { why, inside } => {
+                if !inside && why == .OutOfUnits && m.place == 1 {
+                    final_cu = 0
+                } else {
+                    err_kind = if inside { PROTO_ERR_SYSCALL } else { PROTO_ERR_EBPF }
+                    err_code = proto_fault_code(why)
+                    final_cu = m.left()
+                }
+            }
+        }
+    } else {
+        while true {
+            match m.run(program) {
+                .Done { result } => {
+                    m.r[0] = result
+                    final_cu = m.left()
+                    break
+                }
+                .Call { name } => {
+                    let served: Result<u64, Halt> = try {
+                        .Ok(r.serve(store, mut m, program, mut frame, name)?)
+                    } catch {
+                        Wrong { number, code } => .Err(Halt.Wrong { why: Wrong { number, code } }),
+                        Broke { why } => .Err(Halt.Broke { why, drain: false }),
+                        Words { text } => .Err(Halt.Words { text: move text }),
+                    }
+                    match move served {
+                        .Ok(val) => { m.answer(val) }
+                        .Err(.Wrong { why }) => {
+                            err_kind = PROTO_ERR_INSTRUCTION
+                            err_code = proto_wrong_code(why)
+                            final_cu = m.left()
+                            break
+                        }
+                        .Err(.Broke { why, .. }) => {
+                            err_kind = PROTO_ERR_SYSCALL
+                            err_code = proto_fault_code(why)
+                            final_cu = m.left()
+                            break
+                        }
+                        .Err(.Words { .. }) => {
+                            err_kind = PROTO_ERR_SYSCALL
+                            err_code = 16
+                            final_cu = m.left()
+                            break
+                        }
+                    }
+                }
+                .Fault { why, inside } => {
+                    err_kind = if inside { PROTO_ERR_SYSCALL } else { PROTO_ERR_EBPF }
+                    err_code = proto_fault_code(why)
+                    final_cu = m.left()
+                    break
+                }
+            }
+        }
+    }
+
+    let regs: [u64; 10] = [0u64; 10]
+    for k in 0u64..10 { regs[k] = m.r[k + 1] }
+
+    ProtoSyscallEffects {
+        error: err_code,
+        error_kind: err_kind,
+        r0: m.r[0],
+        cu_avail: final_cu,
+        frame_count: m.callers.len(),
+        pc: m.place,
+        input_data_regions: [],
+        heap_hash: xxh64_or_zero(m.heap),
+        stack_hash: xxh64_padded_zeros(m.stack, STACK),
+        rodata_hash: xxh64_or_zero(program.data),
+        depleted_units: 0,
+        regs_1_to_10: regs,
+    }
+}
+
+/// Executes a decoded `ProtoSyscallContext` in sBPF VM interpreter mode (`sol_compat_vm_interp_v1`).
+pub fn exec_vm_interp(ctx: ProtoSyscallContext) -> ProtoSyscallEffects {
+    exec_vm_common(ctx, false)
+}
+
+/// Executes a decoded `ProtoSyscallContext` in single-syscall mode (`sol_compat_syscall_execute_v1`).
+pub fn exec_syscall_execute(ctx: ProtoSyscallContext) -> ProtoSyscallEffects {
+    exec_vm_common(ctx, true)
+}
+
+// ---------------------------------------------------------------------------
+// Wire-to-wire `sol_compat_*_v1` entrypoints (called by `svm/compat/compat_ffi.blood`)
+// ---------------------------------------------------------------------------
+
+/// Decodes protobuf `ELFLoaderCtx`, executes `read_program`, and encodes `ELFLoaderEffects`.
+/// Returns `.None` only on malformed protobuf wire input.
+pub fn compat_elf_loader_v1(input: [u8]) -> Option<Vec<u8>> {
+    let ctx = decode_elf_loader_ctx(input)?
+    let eff = exec_elf_loader(ctx)
+    .Some(encode_elf_loader_effects(eff))
+}
+
+/// Decodes protobuf `FullVmContext`, executes sBPF bytecode validation, and encodes `ValidateVmEffects`.
+/// Returns `.None` only on malformed protobuf wire input.
+pub fn compat_vm_validate_v1(input: [u8]) -> Option<Vec<u8>> {
+    let ctx = decode_vm_validate_ctx(input)?
+    let eff = exec_vm_validate(ctx)
+    .Some(encode_vm_validate_effects(eff))
+}
+
+/// Decodes protobuf `SyscallContext`, executes the sBPF VM interpreter, and encodes `SyscallEffects`.
+/// Returns `.None` only on malformed protobuf wire input.
+pub fn compat_vm_interp_v1(input: [u8]) -> Option<Vec<u8>> {
+    let ctx = decode_syscall_context(input)?
+    let eff = exec_vm_interp(ctx)
+    .Some(encode_syscall_effects(eff))
+}
+
+/// Decodes protobuf `SyscallContext`, executes a single Solana syscall/CPI, and encodes `SyscallEffects`.
+/// Returns `.None` only on malformed protobuf wire input.
+pub fn compat_syscall_execute_v1(input: [u8]) -> Option<Vec<u8>> {
+    let ctx = decode_syscall_context(input)?
+    let eff = exec_syscall_execute(ctx)
+    .Some(encode_syscall_effects(eff))
+}

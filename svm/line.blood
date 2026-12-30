@@ -61,6 +61,149 @@ priv struct LineCount {
     late_ms: u64
 }
 
+/// Default shared-memory `BSHM` v3 ring paths for shred-level speculative execution.
+pub const DEFAULT_BTAP_SHM_PATH: str = "/dev/shm/bloodclient/btap-v3.ring"
+pub const DEFAULT_SPEC_SHM_PATH: str = "/dev/shm/bloodclient/spec-v1.ring"
+/// Default data-ring capacity (16 MiB) for `/dev/shm/bloodclient/spec-v1.ring`.
+pub const SPEC_SHM_DCACHE_SIZE: u64 = 16 * 1024 * 1024
+/// Maximum speculative SHM frames drained per event-loop turn so confirmed blocks are never starved.
+priv const SPEC_POLL_MAX_PER_TICK: u64 = 8
+/// Poll timeout while actively tailing `btap-v3.ring` (1 ms) vs retry cadence when absent (100 ms / 2 s open retry).
+priv const SPEC_POLL_ACTIVE_NS: u64 = 1_000_000
+priv const SPEC_POLL_IDLE_NS: u64 = 100_000_000
+priv const SPEC_SHM_RETRY_NS: u64 = 2_000_000_000
+
+/// Linear writer for `/dev/shm/bloodclient/spec-v1.ring` using the exact `BSHM` v3 seqlock ring layout
+/// compatible with `ShmReader` (`svm/shm_reader.blood`).
+pub linear struct SpecShmWriter {
+    map: std.SharedReadWriteMap
+    dcache_size: u64
+    write_seq: u64
+    dcache_head: u64
+    writer_epoch: u64
+    published: u64
+    skipped_oversize: u64
+}
+
+/// Returns an inactive no-op `SpecShmWriter` when the optional SHM path is absent or unwritable.
+pub fn SpecShmWriter.inactive() -> SpecShmWriter {
+    SpecShmWriter {
+        map: std.SharedReadWriteMap.empty(),
+        dcache_size: 0,
+        write_seq: 0,
+        dcache_head: 0,
+        writer_epoch: 0,
+        published: 0,
+        skipped_oversize: 0,
+    }
+}
+
+pub fn SpecShmWriter.is_live(w: SpecShmWriter) -> bool { w.map.is_live() }
+
+/// Opens or creates a `BSHM` v3 seqlock ring at `path` with explicit `dcache_size` (used in prod and tests).
+pub fn SpecShmWriter.open_sized(path: str, dcache_size: u64, epoch: u64) -> SpecShmWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total = BSHM_DCACHE_OFFSET + dcache_size
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, total)?
+    let map = std.sys.mmap_shm_rw_fd(fd)?
+    let h = map.handle()
+    if h.try_pin() is .Some(pin) {
+        let _ = pin.zero(0, BSHM_DCACHE_OFFSET)
+        let _ = pin.store_u32_le(0, BSHM_MAGIC)
+        let _ = pin.store_u32_le(4, BSHM_VERSION)
+        let _ = pin.store_u32_le(8, BSHM_MCACHE_ENTRIES.to_u32())
+        let _ = pin.store_u32_le(12, dcache_size.to_u32())
+        let _ = pin.store_u64_le(16, 0)
+        let _ = pin.store_u64_le(24, 0)
+        let _ = pin.store_u64_le(32, epoch)
+        pin.fence_release()
+        pin.release()
+    }
+    SpecShmWriter {
+        map: move map,
+        dcache_size,
+        write_seq: 0,
+        dcache_head: 0,
+        writer_epoch: epoch,
+        published: 0,
+        skipped_oversize: 0,
+    }
+}
+
+/// Opens the production 16 MiB `spec-v1.ring` at `path`.
+pub fn SpecShmWriter.open(path: str, epoch: u64) -> SpecShmWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    SpecShmWriter.open_sized(path, SPEC_SHM_DCACHE_SIZE, epoch)?
+}
+
+priv fn spec_write_bytes_aligned(pin: std.SharedRwPin, dst_off: u64, bytes: [u8]) -> bool {
+    let len = bytes.len()
+    let full = len & 0xffff_ffff_ffff_fff8u64
+    let i: u64 = 0
+    while i < full {
+        let word = std.bytes.load_u64_le(bytes, i)
+        if !pin.store_u64_le(dst_off + i, word) { return false }
+        i += 8
+    }
+    let rem = len - full
+    if rem > 0 {
+        let tail: u64 = 0
+        for b in 0..rem {
+            tail |= bytes[full + b].to_u64() << (b * 8)
+        }
+        if !pin.store_u64_le(dst_off + full, tail) { return false }
+    }
+    true
+}
+
+/// Publishes one binary `BSPEC` v1 frame into the lock-free `BSHM` v3 seqlock ring.
+pub fn SpecShmWriter.publish(mut w: SpecShmWriter, kind: u8, slot: u64, now_ns: u64, frame: [u8]) -> bool {
+    if !w.map.is_live() || frame.is_empty() { return false }
+    let aligned = (frame.len() + 7) & 0xffff_ffff_ffff_fff8u64
+    if aligned > w.dcache_size {
+        w.skipped_oversize += 1
+        return false
+    }
+    let off = w.dcache_head
+    if off + aligned > w.dcache_size { off = 0 }
+
+    let h = w.map.handle()
+    let .Some(pin) = h.try_pin() else { return false }
+    defer pin.release()
+
+    let seq = w.write_seq
+    let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+
+    let _ = pin.store_u64_le(moff, seq * 2 + 1)
+    pin.fence_release()
+
+    if !spec_write_bytes_aligned(pin, BSHM_DCACHE_OFFSET + off, frame) { return false }
+
+    let _ = pin.store_u32_le(moff + 8, kind.to_u32())
+    let _ = pin.store_u32_le(moff + 12, frame.len().to_u32())
+    let _ = pin.store_u64_le(moff + 16, off)
+    let _ = pin.store_u64_le(moff + 24, slot)
+    let _ = pin.store_u64_le(moff + 32, now_ns)
+    pin.fence_release()
+
+    let _ = pin.store_u64_le(moff, seq * 2 + 2)
+    let next_head = off + aligned
+    let _ = pin.store_u64_le(24, next_head)
+    pin.fence_release()
+    let _ = pin.store_u64_le(16, seq + 1)
+    pin.fence_release()
+
+    w.write_seq = seq + 1
+    w.dcache_head = next_head
+    w.published += 1
+    true
+}
+
+pub fn SpecShmWriter.close(move w: SpecShmWriter) -> bool {
+    let SpecShmWriter { map, .. } = move w
+    try { map.close()?; true } catch { std.os.Errno { .. } => false }
+}
+
 pub struct Live {
     bank: Bank
     market: Market
@@ -81,6 +224,11 @@ pub struct Live {
     replay_bytes: u64 = 0
     /// Runtime scaling profile (container defaults; expanded when `SVM_BARE_METAL=1`).
     scale: Scale = Scale.standard()
+    /// Shred-level speculative execution counters and queued rollback frames awaiting SHM publication.
+    spec_slots: u64 = 0
+    spec_batches: u64 = 0
+    spec_rollbacks: u64 = 0
+    pending_spec_rollbacks: Vec<(u64, Vec<u8>)> = []
 }
 
 pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed } {
@@ -242,6 +390,10 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
         let want_inner = path_has_inner(path)
         .Some(page_rpc_simulate_bundle(mut l.bank, l.market.slot, body, want_inner))
     } else if path.eq(b"/market/rpc/seed") {
+        if l.bank.spec_rollback(SPEC_ABORT_SUPERSEDED) is .Some(rb) {
+            l.spec_rollbacks += 1
+            l.pending_spec_rollbacks.push((l.market.slot, move rb))
+        }
         let (seed_slot, keys, json) = apply_rpc_seed(mut l.bank.store, body)
         if keys.len() > 0 && seed_slot > 0 && seed_slot < l.market.slot {
             l.replay_recent(seed_slot, keys)
@@ -480,6 +632,10 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let start = std.perf.now_ns()
     let slot = r.u64_le()?
     let parent = r.u64_le()?
+    if l.bank.spec_reconcile_confirmed(slot, parent) is .Some(rb) {
+        l.spec_rollbacks += 1
+        l.pending_spec_rollbacks.push((slot, move rb))
+    }
     let made_ms = r.u64_le()?
     l.count.late_ms = r.u64_le()?
     let last = key_at(r.take(32)?, 0)
@@ -692,6 +848,80 @@ priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
     }
 }
 
+/// Processes one decoded `BTAP` early frame (`EARLY_SLOT=2`, `EARLY_ENTRIES=4`, `SLOT_ABORT=5`)
+/// against `l.bank`'s reversible `SpecSlot` overlay, returning zero or more `(bspec_kind, slot, frame)`
+/// items ready to publish onto `/dev/shm/bloodclient/spec-v1.ring`.
+pub fn Live.handle_btap_early(mut l: Live, raw_frame: [u8]) -> Vec<(u8, u64, Vec<u8>)> {
+    let out: Vec<(u8, u64, Vec<u8>)> = []
+    let .Some(ev) = decode_btap_early_frame(raw_frame) else { return out }
+    match move ev {
+        .EarlySlot { slot, parent } => {
+            if l.bank.spec_begin(slot, parent, l.market.now, l.before) is .Some(rb) {
+                l.spec_rollbacks += 1
+                out.push((BSPEC_KIND_ROLLBACK, slot, move rb))
+            }
+            l.spec_slots += 1
+        },
+        .EarlyEntries { slot, parent, from_set, to_set, flags, first_shred_ns: _, fec_done_ns, entries } => {
+            let (prior_rb, delta) = l.bank.spec_apply_entries(
+                slot, parent, from_set, to_set, flags, fec_done_ns, entries, l.market.now, l.before, SPEC_BATCH_BUDGET_NS,
+            )
+            if move prior_rb is .Some(rb) {
+                l.spec_rollbacks += 1
+                out.push((BSPEC_KIND_ROLLBACK, slot, move rb))
+            }
+            if move delta is .Some(d) {
+                l.spec_batches += 1
+                out.push((BSPEC_KIND_DELTA, slot, move d))
+            }
+        },
+        .SlotAbort { slot, parent, reason } => {
+            let matches_active = match l.bank.spec_slot() {
+                .Some((aslot, aparent)) => aslot == slot && (parent == 0 || aparent == parent),
+                .None => false,
+            }
+            if matches_active {
+                if l.bank.spec_rollback(reason) is .Some(rb) {
+                    l.spec_rollbacks += 1
+                    out.push((BSPEC_KIND_ROLLBACK, slot, move rb))
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Flushes any queued rollback frames (e.g. from confirmed block mismatch) to `spec_shm`.
+priv fn Live.flush_spec_rollbacks(mut l: Live, mut spec_shm: SpecShmWriter) {
+    if l.pending_spec_rollbacks.is_empty() { return }
+    let items = std.mem.take(mut l.pending_spec_rollbacks)
+    let now_ns = std.perf.now_ns()
+    for item in move items {
+        let _ = spec_shm.publish(BSPEC_KIND_ROLLBACK, item.0, now_ns, item.1)
+    }
+}
+
+/// Drains up to `SPEC_POLL_MAX_PER_TICK` frames from `btap_shm`, executes speculative overlays within
+/// strict per-batch time budgets, and publishes `BSPEC` v1 frames to `spec_shm`.
+pub fn Live.poll_btap_shm(mut l: Live, mut btap_shm: ShmReader, mut spec_shm: SpecShmWriter) -> u64 {
+    let handled: u64 = 0
+    while handled < SPEC_POLL_MAX_PER_TICK {
+        let .Some(frame) = btap_shm.try_next() else { break }
+        handled += 1
+        let ft = frame.frame_type
+        if ft != TAP_TYPE_EARLY_SLOT.to_u32() && ft != TAP_TYPE_EARLY_ENTRIES.to_u32() && ft != TAP_TYPE_SLOT_ABORT.to_u32() {
+            continue
+        }
+        let published = l.handle_btap_early(frame.bytes)
+        let now_ns = std.perf.now_ns()
+        for item in move published {
+            let _ = spec_shm.publish(item.0, item.1, now_ns, item.2)
+        }
+    }
+    l.flush_spec_rollbacks(mut spec_shm)
+    handled
+}
+
 /// Follows the node for good. If the line breaks, it knocks again a second later: what it knows, it keeps.
 pub fn follow(
     world: [u8],
@@ -701,7 +931,7 @@ pub fn follow(
     state_path: str,
     store_path: str,
     move scale: Scale,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Threads } fails { BadSeed, std.Malformed, std.os.Errno } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads } fails { BadSeed, std.Malformed, std.os.Errno } {
     let secret: [u8; 16] = [0; 16]
     let dice = std.sys.Random.bytes(16)?
     for i in 0..16 { secret[i] = dice[i] }
@@ -770,7 +1000,7 @@ priv fn Live.maybe_save(l: Live, saver: Option<Saver>, mut last_save: u64, store
             let _ = s.save(l.market.snapshot())
         }
     }
-    if store_saver is .Some(ss) {
+    if store_saver is .Some(ss) && !l.bank.has_spec() {
         if now_ns >= last_store_save && now_ns - last_store_save >= l.scale.store_save_every_ns {
             last_store_save = now_ns
             let warm = l.bank.store.snapshot_warm(l.scale.store_save_max_bytes)
@@ -779,7 +1009,9 @@ priv fn Live.maybe_save(l: Live, saver: Option<Saver>, mut last_save: u64, store
     }
 }
 
-/// One conversation with the node, until it hangs up.
+/// One conversation with the node, until it hangs up. Polls optional `/dev/shm/bloodclient/btap-v3.ring`
+/// for mid-slot `EARLY_SLOT`, `EARLY_ENTRIES`, and `SLOT_ABORT` frames and publishes `BSPEC` v1 deltas
+/// to optional `/dev/shm/bloodclient/spec-v1.ring`, falling back gracefully if SHM is absent.
 priv fn Live.talk(
     mut l: Live,
     at: std.sys.SocketAddr,
@@ -789,13 +1021,69 @@ priv fn Live.talk(
     mut last_save: u64,
     store_saver: Option<Saver>,
     mut last_store_save: u64,
-) needs { std.sys.Net } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
     let line = std.sys.Net.connect(at, .None)?
     defer std.sys.Net.close_quiet(move line)
     std.sys.Net.send(line, std.bytes.of_str("GET /pipe HTTP/1.1\r\nx-send-key: $word\r\n\r\n"))?
+
+    let btap_path = std.sys.Env.var_non_empty("SVM_BTAP_SHM_PATH") ?? DEFAULT_BTAP_SHM_PATH
+    let spec_path = std.sys.Env.var_non_empty("SVM_SPEC_SHM_PATH") ?? DEFAULT_SPEC_SHM_PATH
+    let btap_shm: Option<ShmReader> = ShmReader.open(btap_path)
+    defer { if move btap_shm is .Some(r) { r.close() } }
+
+    let spec_epoch = match (try std.sys.Random.bytes(8)) {
+        .Ok(rb) => std.bytes.load_u64_le(rb, 0),
+        .Err(_) => std.perf.now_ns(),
+    }
+    let spec_shm = if btap_shm is .Some {
+        match (try SpecShmWriter.open(spec_path, spec_epoch)) {
+            .Ok(w) => move w,
+            .Err(_) => SpecShmWriter.inactive(),
+        }
+    } else {
+        SpecShmWriter.inactive()
+    }
+    defer { let _ = spec_shm.close() }
+
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, line.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let last_shm_try = std.perf.now_ns()
+
     let heard = std.bytes.Bytes.with_capacity(LINE_TAKE * 4)
     let greeted = false
     while true {
+        if greeted {
+            if btap_shm is .None {
+                let now_ns = std.perf.now_ns()
+                if now_ns >= last_shm_try && now_ns - last_shm_try >= SPEC_SHM_RETRY_NS {
+                    last_shm_try = now_ns
+                    let old_btap = std.mem.replace(mut btap_shm, ShmReader.open(btap_path))
+                    if move old_btap is .Some(r) { r.close() }
+                    if btap_shm is .Some && !spec_shm.is_live() {
+                        if (try SpecShmWriter.open(spec_path, spec_epoch)) is .Ok(w) {
+                            let old = std.mem.replace(mut spec_shm, move w)
+                            let _ = old.close()
+                        }
+                    }
+                }
+            }
+            let cur_btap = std.mem.replace(mut btap_shm, .None)
+            if move cur_btap is .Some(reader) {
+                let _ = l.poll_btap_shm(mut reader, mut spec_shm)
+                let discard = std.mem.replace(mut btap_shm, .Some(move reader))
+                if move discard is .Some(r) { r.close() }
+            } else {
+                l.flush_spec_rollbacks(mut spec_shm)
+            }
+        }
+
+        events.clear()
+        let wait_ns = if greeted && btap_shm is .Some { SPEC_POLL_ACTIVE_NS } else { SPEC_POLL_IDLE_NS }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        if events.is_empty() { continue }
+
         if std.sys.Net.recv_upto(line, mut heard, LINE_TAKE)? == 0 { return }
         let from: u64 = 0
         if !greeted {
@@ -814,6 +1102,7 @@ priv fn Live.talk(
             let back = l.take(heard.view_range(from + 4, from + 4 + size))
             from += 4 + size
             if back is .Some(text) { std.sys.Net.send(line, text)? }
+            l.flush_spec_rollbacks(mut spec_shm)
             l.see_clerk(clerk)
         }
         heard.consume(from)

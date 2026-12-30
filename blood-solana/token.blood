@@ -1,0 +1,111 @@
+/// Witness-gated SPL Token & Token-2022 helpers with ZERO `std.Unsafe`.
+///
+/// Every privileged transfer requires linear `SignerWitness` and `OwnerChecked` proofs issued
+/// by `sol.kernel`, turning missing-signer (Wormhole) and fake-mint-owner (Cashio) bugs into
+/// compile-time errors.
+namespace sol.token
+
+/// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`
+pub const SPL_TOKEN_PROGRAM: sol.kernel.Pubkey = sol.kernel.Pubkey {
+    w0: 0x93a1_65d7_e1f6_dd06,
+    w1: 0xac79_ebce_46e1_cbd9,
+    w2: 0x9137_5b5f_ed85_b41c,
+    w3: 0xa900_ff7e_85f5_8c3a,
+}
+
+/// `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`
+pub const TOKEN_2022_PROGRAM: sol.kernel.Pubkey = sol.kernel.Pubkey {
+    w0: 0xde8f_75ee_e1f6_dd06,
+    w1: 0xdacd_6ce4_bc5d_4218,
+    w2: 0x270d_b983_4dfc_1ab6,
+    w3: 0xfc8b_a1d8_28f9_bdfe,
+}
+
+pub const MINT_LEN: u64 = 82
+pub const MINT_DECIMALS_OFFSET: u64 = 44
+pub const MINT_INITIALIZED_OFFSET: u64 = 45
+
+pub const ACCOUNT_LEN: u64 = 165
+pub const ACCOUNT_MINT_OFFSET: u64 = 0
+pub const ACCOUNT_OWNER_OFFSET: u64 = 32
+pub const ACCOUNT_AMOUNT_OFFSET: u64 = 64
+pub const ACCOUNT_STATE_OFFSET: u64 = 108
+
+/// Verifies `mint` is owned by SPL Token or Token-2022 and initialized, returning an
+/// `OwnerChecked` linear witness required by all token CPIs.
+pub fn verify_spl_mint(
+    mint: sol.kernel.AccountRef,
+) -> sol.kernel.OwnerChecked needs { sol.kernel.SolRead } fails { sol.kernel.SolError } {
+    if sol.kernel.SolRead.data_len(mint) < MINT_LEN { fail .InvalidMint }
+    if sol.kernel.SolRead.read_u8(mint, MINT_INITIALIZED_OFFSET)? != 1 { fail .InvalidMint }
+    sol.kernel.verify_owner_either(mint, SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM)?
+}
+
+/// Verifies `vault` is an initialized SPL Token / Token-2022 account for `expected_mint`
+/// controlled by `expected_authority`, returning its `OwnerChecked` witness.
+pub fn verify_spl_vault(
+    vault: sol.kernel.AccountRef,
+    expected_mint: sol.kernel.Pubkey,
+    expected_authority: sol.kernel.Pubkey,
+) -> sol.kernel.OwnerChecked needs { sol.kernel.SolRead } fails { sol.kernel.SolError } {
+    let len = sol.kernel.SolRead.data_len(vault)
+    if len < ACCOUNT_LEN { fail .InvalidVault }
+    if sol.kernel.SolRead.read_u8(vault, ACCOUNT_STATE_OFFSET)? != 1 { fail .InvalidVault }
+    if sol.kernel.SolRead.read_pubkey(vault, ACCOUNT_MINT_OFFSET)? != expected_mint { fail .InvalidVault }
+    if sol.kernel.SolRead.read_pubkey(vault, ACCOUNT_OWNER_OFFSET)? != expected_authority { fail .InvalidVault }
+    sol.kernel.verify_owner_either(vault, SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM)?
+}
+
+/// Verifies both authority signature and SPL mint ownership/initialization atomically so
+/// no linear witness is live across an intermediate `?` check.
+pub fn verify_transfer_witnesses(
+    authority: sol.kernel.AccountRef,
+    mint: sol.kernel.AccountRef,
+) -> (sol.kernel.SignerWitness, sol.kernel.OwnerChecked) needs { sol.kernel.SolRead } fails { sol.kernel.SolError } {
+    if sol.kernel.SolRead.data_len(mint) < MINT_LEN { fail .InvalidMint }
+    if sol.kernel.SolRead.read_u8(mint, MINT_INITIALIZED_OFFSET)? != 1 { fail .InvalidMint }
+    sol.kernel.verify_signer_and_owner_either(authority, mint, SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM)?
+}
+
+/// Reads the live token balance (`amount: u64` at byte 64) of an SPL token account.
+pub fn balance_of(
+    account: sol.kernel.AccountRef,
+) -> u64 needs { sol.kernel.SolRead } fails { sol.kernel.SolError } {
+    sol.kernel.SolRead.read_u64(account, ACCOUNT_AMOUNT_OFFSET)?
+}
+
+/// Reads the decimal precision (`decimals: u8` at byte 44) of a verified SPL mint.
+pub fn decimals_of(
+    mint: sol.kernel.AccountRef,
+) -> u8 needs { sol.kernel.SolRead } fails { sol.kernel.SolError } {
+    sol.kernel.SolRead.read_u8(mint, MINT_DECIMALS_OFFSET)?
+}
+
+/// Executes an SPL `TransferChecked` CPI authorized by a user `SignerWitness` and a verified
+/// mint `OwnerChecked` witness. Both linear witnesses are consumed exactly once.
+pub fn transfer_checked(
+    from: sol.kernel.AccountRef,
+    mint: sol.kernel.AccountRef,
+    to: sol.kernel.AccountRef,
+    move authority_sig: sol.kernel.SignerWitness,
+    move mint_owner: sol.kernel.OwnerChecked,
+    amount: u64,
+) needs { sol.kernel.SolRead, sol.kernel.SolCpi } fails { sol.kernel.SolError } {
+    let decimals = decimals_of(mint) ?? 0u8
+    sol.kernel.SolCpi.transfer_signed(from, mint, to, move authority_sig, move mint_owner, amount, decimals)?
+}
+
+/// Executes an SPL `TransferChecked` CPI signed by a program-derived authority (PDA).
+pub fn transfer_checked_pda(
+    from: sol.kernel.AccountRef,
+    mint: sol.kernel.AccountRef,
+    to: sol.kernel.AccountRef,
+    authority: sol.kernel.AccountRef,
+    move mint_owner: sol.kernel.OwnerChecked,
+    seed_account: sol.kernel.AccountRef,
+    bump: u8,
+    amount: u64,
+) needs { sol.kernel.SolRead, sol.kernel.SolCpi } fails { sol.kernel.SolError } {
+    let decimals = decimals_of(mint) ?? 0u8
+    sol.kernel.SolCpi.transfer_pda(from, mint, to, authority, move mint_owner, seed_account, bump, amount, decimals)?
+}

@@ -35,6 +35,8 @@ pub struct VerifyJob {
     raw_txs: Vec<Vec<u8>>
     /// For `BlockChunk`: explicit `(key, seal, msg)` items extracted from `Reading`.
     items: Vec<VerifyItem>
+    /// Closing FEC set index (`to_set`) for `MidSlot` telemetry attribution.
+    set_idx: u32 = 0
 }
 
 /// 256-bit cryptographic digest `SHA256(key || seal || msg)` for `Set<SigDigest>` lookup.
@@ -56,6 +58,12 @@ pub struct VerifyResult {
     checked: u64
     /// True if any signature in a `BlockChunk` failed verification.
     failed: bool
+    /// Closing FEC set index (`to_set`) echoed from `VerifyJob`.
+    set_idx: u32
+    /// 0-based Verify Tile worker ID (`0..workers-1`, or `0` when executed inline).
+    tile_id: u32
+    /// Wall-clock verification duration on the worker tile in microseconds.
+    verify_us: u64
 }
 
 /// Computes the canonical 32-byte commitment `SHA256(key || seal || msg)` used to match
@@ -74,8 +82,7 @@ pub fn sig_digest(key: [u8; 32], seal: [u8], msg: [u8]) -> SigDigest {
     }
 }
 
-/// Executes one `VerifyJob` purely (used both inside worker threads and for synchronous tests).
-pub fn run_verify_job(job: VerifyJob) -> VerifyResult {
+priv fn run_verify_job_inner(job: VerifyJob, tile_id: u32) -> VerifyResult {
     match job.kind {
         .MidSlot => {
             let valid: Vec<SigDigest> = []
@@ -100,6 +107,9 @@ pub fn run_verify_job(job: VerifyJob) -> VerifyResult {
                 valid_digests: move valid
                 checked
                 failed: false
+                set_idx: job.set_idx
+                tile_id
+                verify_us: 0
             }
         },
         .BlockChunk => {
@@ -112,6 +122,9 @@ pub fn run_verify_job(job: VerifyJob) -> VerifyResult {
                         valid_digests: []
                         checked
                         failed: true
+                        set_idx: job.set_idx
+                        tile_id
+                        verify_us: 0
                     }
                 }
                 checked += 1
@@ -122,18 +135,36 @@ pub fn run_verify_job(job: VerifyJob) -> VerifyResult {
                 valid_digests: []
                 checked
                 failed: false
+                set_idx: job.set_idx
+                tile_id
+                verify_us: 0
             }
         },
     }
 }
 
+/// Executes one `VerifyJob` attributed to worker `tile_id` and records `verify_us`.
+pub fn run_verify_job_on_tile(job: VerifyJob, tile_id: u32) -> VerifyResult {
+    let t0 = std.perf.now_ns()
+    let res = run_verify_job_inner(job, tile_id)
+    let t1 = std.perf.now_ns()
+    res.verify_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 }
+    res
+}
+
+/// Executes one `VerifyJob` inline (attributed to tile 0, used for fallback and synchronous tests).
+pub fn run_verify_job(job: VerifyJob) -> VerifyResult {
+    run_verify_job_on_tile(job, 0)
+}
+
 priv linear struct WorkerArg {
+    tile_id: u32
     rx: std.sync.Receiver<VerifyJob>
     tx: std.sync.Sink<VerifyResult>
 }
 
 priv fn verify_worker_loop(move arg: WorkerArg) {
-    let WorkerArg { rx, tx } = move arg
+    let WorkerArg { tile_id, rx, tx } = move arg
     defer rx.release()
     defer tx.release()
     while true {
@@ -141,7 +172,7 @@ priv fn verify_worker_loop(move arg: WorkerArg) {
             std.sync.ChannelClosed {} => .None,
         }
         let .Some(job) = next else { break }
-        let res = run_verify_job(job)
+        let res = run_verify_job_on_tile(job, tile_id)
         let _ = tx.send(move res)
     }
 }
@@ -164,13 +195,13 @@ pub fn VerifyPool.start(count: u64) -> VerifyPool needs { std.sys.Threads } {
         let res_sink = results.sink()
         let spawned = jobs.with_receiver { rx =>
             let out: Vec<std.sys.Thread<()>> = Vec.with_capacity(n)
-            for _ in 0..n {
-                let arg = WorkerArg { rx: rx.share(), tx: res_sink.share() }
-                let opts = std.sys.Thread.Options { name: .Some("verify-tile"), stack_bytes: .None }
+            for wid in 0..n {
+                let arg = WorkerArg { tile_id: wid.to_u32(), rx: rx.share(), tx: res_sink.share() }
+                let opts = std.sys.Thread.Options { name: .Some("verify-tile-$wid"), stack_bytes: .None }
                 match std.sys.Thread.spawn(move arg, opts, verify_worker_loop) {
                     .Ok(t) => out.push(move t),
                     .Err(std.sys.Thread.SpawnError { arg: returned, .. }) => {
-                        let WorkerArg { rx: r2, tx: t2 } = move returned
+                        let WorkerArg { tile_id: _, rx: r2, tx: t2 } = move returned
                         r2.release()
                         t2.release()
                     },

@@ -1,0 +1,429 @@
+/// Tests for zero-overhead opt-in `Machine.run_traced` and `svm trace` time-travel sBPF debugger:
+///   - Full sBPF v0–v3 disassembly + murmur3 syscall hash -> name resolution
+///   - Deterministic CU flamegraph spans (`CALL`, `CALLX`, `EXIT`, `PURE`, `HOST`)
+///   - Nested CPI call tree on real mainnet SBF programs (`fixtures/real.bin`)
+///   - 512-step fault-window capture & explicit `[from..to]` step range capture + `mem_op`
+///   - Byte-level pre/post `Held` account diffs + `return_data`
+///   - End-to-end `trace_json_cli` JSON stdin -> JSON stdout pipeline
+namespace svm
+
+/// Builds a minimal valid sBPF v3 ELF executable from raw 64-bit instruction words
+/// matching `read_strict` in `svm/elf.blood` (64B ELF header + 56B PT_LOAD text segment).
+priv fn trace_build_v3_elf(words: [u64]) -> Vec<u8> {
+    let text_len = words.len() * 8
+    let elf: Vec<u8> = Vec.zeroed_u8(120 + text_len)
+    // ELF64 LE header
+    elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F'
+    elf[4] = 2 // ELFCLASS64
+    elf[5] = 1 // ELFDATA2LSB
+    elf[6] = 1 // EV_CURRENT
+    elf.put_u16_le(18, 247) // EM_BPF
+    elf.put_u32_le(20, 1) // e_version
+    elf.put_u64_le(24, TEXT_AT) // e_entry
+    elf.put_u64_le(32, 64) // e_phoff
+    elf.put_u32_le(48, 3) // e_flags = sBPF v3
+    elf.put_u16_le(52, 64) // e_ehsize
+    elf.put_u16_le(54, 56) // e_phentsize
+    elf.put_u16_le(56, 1) // e_phnum = 1 (text only)
+    // Program header: PT_LOAD (1), PF_X (1), offset=120, vaddr=paddr=TEXT_AT, filesz=memsz=text_len
+    elf.put_u32_le(64, 1)
+    elf.put_u32_le(68, 1)
+    elf.put_u64_le(72, 120)
+    elf.put_u64_le(80, TEXT_AT)
+    elf.put_u64_le(88, TEXT_AT)
+    elf.put_u64_le(96, text_len)
+    elf.put_u64_le(104, text_len)
+    for i in 0..words.len() {
+        elf.put_u64_le(120 + i * 8, words[i])
+    }
+    elf
+}
+
+// ============================================================================
+// 1. Full sBPF v0–v3 Disassembler & Murmur3 Syscall Hash Resolution
+// ============================================================================
+
+test "sBPF v0-v3 disassembler decodes all instruction classes and resolves murmur3 syscall hashes" {
+    // Verify murmur3 syscall hash -> exact name table across pure and host syscalls.
+    let names: [str; 16] = [
+        "sol_invoke_signed_c",
+        "sol_invoke_signed_rust",
+        "sol_sha256",
+        "sol_keccak256",
+        "sol_sha512",
+        "sol_poseidon",
+        "sol_alt_bn128_group_op",
+        "sol_alt_bn128_compression",
+        "sol_secp256k1_recover",
+        "sol_memcpy_",
+        "sol_memmove_",
+        "sol_memset_",
+        "sol_memcmp_",
+        "sol_log_",
+        "abort",
+        "sol_panic_",
+    ]
+    for name in names {
+        let h = syscall(name)
+        let .Some(got) = syscall_name(h) else { assert false; return }
+        assert got == name
+        assert host_syscall_name(h) == name
+    }
+
+    // Disassemble v3 lowered program covering LDDW, memory, ALU64/32, v3 32-bit jump, byte-swap, pure & host syscalls, CALL/CALLX/EXIT.
+    let p3 = assemble(3, [
+        word(0x18, 1, 0, 0, 0x11223344),
+        0x55667788_00000000u64,
+        word(0x79, 2, 10, -8, 0),
+        word(0x7b, 10, 2, -16, 0),
+        word(0x07, 1, 0, 0, 42),
+        word(0x16, 1, 0, 1, 100),
+        word(0xdc, 1, 0, 0, 64),
+        word(0x85, 0, 0, 0, syscall("sol_sha256").to_i64()),
+        word(0x85, 0, 0, 0, syscall("sol_poseidon").to_i64()),
+        word(0x85, 0, 0, 0, syscall("sol_invoke_signed_c").to_i64()),
+        word(0x85, 0, 1, 0, 2),
+        word(0x8d, 3, 0, 0, 0),
+        LEAVE,
+        word(0xb7, 0, 0, 0, 0),
+        LEAVE,
+    ])?
+    let lines = disasm_program(p3)
+    assert lines.len() == 14
+    assert lines[0].0 == 0 && lines[0].1 == "lddw r1, 0x5566778811223344"
+    assert lines[1].0 == 2 && lines[1].1 == "ldxdw r2, [r10-8]"
+    assert lines[2].0 == 3 && lines[2].1 == "stxdw [r10-16], r2"
+    assert lines[3].0 == 4 && lines[3].1 == "add64 r1, 42"
+    assert lines[4].0 == 5 && lines[4].1 == "jeq32 r1, 100, +1 (pc=7)"
+    assert lines[5].0 == 6 && lines[5].1 == "be64 r1"
+    assert lines[6].0 == 7 && lines[6].1 == "syscall sol_sha256"
+    assert lines[7].0 == 8 && lines[7].1 == "syscall sol_poseidon"
+    assert lines[8].0 == 9 && lines[8].1 == "syscall sol_invoke_signed_c"
+    assert lines[9].0 == 10 && lines[9].1 == "call pc=13"
+    assert lines[10].0 == 11 && lines[10].1 == "callx r3"
+    assert lines[11].0 == 12 && lines[11].1 == "exit"
+
+    // Verify sBPF v2 remapped opcodes via `disasm_raw_word` (memory, rsub, uhmul, sdiv, movs32, hor64, callx).
+    assert disasm_raw_word(word(0x9c, 2, 10, -8, 0), 0, 2, 0) == "ldxdw r2, [r10-8]"
+    assert disasm_raw_word(word(0x9f, 10, 2, -8, 0), 0, 2, 0) == "stxdw [r10-8], r2"
+    assert disasm_raw_word(word(0x17, 1, 0, 0, 10), 0, 2, 0) == "rsub64 r1, 10"
+    assert disasm_raw_word(word(0x36, 1, 0, 0, 4), 0, 2, 0) == "uhmul64 r1, 4"
+    assert disasm_raw_word(word(0xde, 1, 2, 0, 0), 0, 2, 0) == "sdiv64 r1, r2"
+    assert disasm_raw_word(word(0xbc, 1, 2, 0, 0), 0, 2, 0) == "movs32 r1, r2"
+    assert disasm_raw_word(word(0xf7, 1, 0, 0, 1), 0, 2, 0) == "hor64 r1, 0x1"
+    assert disasm_raw_word(word(0x8d, 0, 4, 0, 0), 0, 2, 0) == "callx r4"
+    assert disasm_raw_word(word(0x8d, 0, 0, 0, 5), 0, 0, 0) == "callx r5"
+    assert disasm_raw_word(word(0x85, 0, 0, 0, syscall("sol_alt_bn128_group_op").to_i64()), 0, 1, 0) == "syscall sol_alt_bn128_group_op"
+}
+
+// ============================================================================
+// 2. Machine.run_traced parity + Deterministic CU Flamegraph Totals
+// ============================================================================
+
+test "Machine.run_traced matches Machine.run exactly and attributes CU flamegraph across CALL, CALLX, EXIT, and PURE" {
+    // Program layout (sBPF v3):
+    //   pc=0: mov64 r1, HEAP_AT (via lddw at pc=0..1)
+    //   pc=2: mov64 r2, 0xab
+    //   pc=3: mov64 r3, 32
+    //   pc=4: call pc=8 (CALL -> helper)
+    //   pc=5: lddw r4, TEXT_AT + 11*8 (pc=5..6, target for CALLX)
+    //   pc=7: callx r4 -> leaf at pc=11
+    //   ... wait: put exit at pc=8, helper at pc=9, leaf at pc=12!
+    let target_leaf = TEXT_AT + 12 * 8
+    let code = [
+        // pc=0..1: r1 = HEAP_AT
+        word(0x18, 1, 0, 0, (HEAP_AT & 0xffffffff).to_i64()),
+        HEAP_AT & 0xffffffff00000000u64,
+        // pc=2: r2 = 0xab
+        word(0xb7, 2, 0, 0, 0xab),
+        // pc=3: r3 = 32
+        word(0xb7, 3, 0, 0, 32),
+        // pc=4: CALL pc=9 (relative +4 from pc=5 -> pc=9)
+        word(0x85, 0, 1, 0, 4),
+        // pc=5..6: r4 = TEXT_AT + 12*8 (leaf)
+        word(0x18, 4, 0, 0, (target_leaf & 0xffffffff).to_i64()),
+        target_leaf & 0xffffffff00000000u64,
+        // pc=7: CALLX r4
+        word(0x8d, 4, 0, 0, 0),
+        // pc=8: EXIT
+        LEAVE,
+        // pc=9: helper: syscall sol_memset_(r1=HEAP_AT, r2=0xab, r3=32)
+        word(0x85, 0, 0, 0, syscall("sol_memset_").to_i64()),
+        // pc=10: add64 r0, 7
+        word(0x07, 0, 0, 0, 7),
+        // pc=11: EXIT helper
+        LEAVE,
+        // pc=12: leaf: add64 r0, 35
+        word(0x07, 0, 0, 0, 35),
+        // pc=13: EXIT leaf
+        LEAVE,
+    ]
+    let p = assemble(3, code)?
+
+    // Run untouched hot path `Machine.run`.
+    let m_hot = machine(p, 500)
+    let stop_hot = m_hot.run(p)
+
+    // Run traced path `Machine.run_traced`.
+    let m_tr = machine(p, 500)
+    let tr = TraceRecorder.new(TraceConfig.default())
+    tr.cur_program = who(44)
+    tr.cur_cpi_depth = 1
+    let _ = tr.push_span(who(44), "entrypoint", "entrypoint", p.entry, m_tr.left())
+    let stop_tr = m_tr.run_traced(p, mut tr)
+    tr.unwind_spans_to(0, m_tr.left())
+
+    // 100% identical execution result, registers, and remaining CU.
+    assert stop_hot == Stop.Done { result: 42 } && stop_tr == stop_hot
+    assert m_tr.left() == m_hot.left()
+    for i in 0..11 { assert m_tr.r[i] == m_hot.r[i] }
+
+    // Deterministic CU flamegraph invariants:
+    //   span 0: entrypoint
+    //   span 1: fn@pc=9 (CALL)
+    //   span 2: sol_memset_ (PURE, 10 CU)
+    //   span 3: fn@pc=12 (CALLX)
+    assert tr.spans.len() == 4
+    assert tr.spans[0].kind == "entrypoint" && tr.spans[0].cu_total == 500 - m_tr.left()
+    assert tr.spans[1].kind == "fn" && tr.spans[1].label == "fn@pc=9" && tr.spans[1].parent_id == .Some(0)
+    assert tr.spans[2].kind == "syscall" && tr.spans[2].label == "sol_memset_" && tr.spans[2].parent_id == .Some(1) && tr.spans[2].cu_total == 10
+    assert tr.spans[3].kind == "fn" && tr.spans[3].label == "fn@pc=12" && tr.spans[3].parent_id == .Some(0) && tr.spans[3].cu_total == 2
+
+    // Exact CU conservation: sum of all cu_self == root cu_total.
+    let self_sum: u64 = 0
+    for sp in tr.spans { self_sum += sp.cu_self }
+    assert self_sum == tr.spans[0].cu_total
+}
+
+// ============================================================================
+// 3. Real Mainnet CPI Call Tree + Flamegraph + Byte Diffs (`fixtures/real.bin`)
+// ============================================================================
+
+test "Bank.trace_transaction captures nested CPI call tree, flamegraph, and account diffs on real SBF programs" {
+    let b = small_bank()
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        b.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[2].clone(), executable: true })
+        b.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    b.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+
+    let (purse, steps) = wrapping(who(1), 2 * SOL)
+    let raw = draft(who(1), steps, who(99))
+    let res = b.trace_transaction(raw, TraceConfig.default())
+
+    assert res.ok && res.refusal is .None && res.fault is .None
+    assert res.units_consumed > 0 && res.total_steps > 0 && res.logs.len() > 0
+    // Pure non-mutating guarantee: Store is untouched.
+    assert b.store.balance(who(1)) == 10 * SOL && !b.store.knows(purse)
+
+    // CPI call tree: 3 top-level instructions (PURSES, SYSTEM, TOKEN), and PURSES made nested depth-2 CPIs!
+    assert res.cpi_roots.len() == 3
+    let root0: view CpiNode = res.cpi_nodes[res.cpi_roots[0]]
+    assert root0.program == PURSES && root0.depth == 1 && root0.err is .None
+    assert root0.cu_before > root0.cu_after && root0.children.len() >= 2
+    let found_token_cpi = false
+    for cid in root0.children {
+        let child: view CpiNode = res.cpi_nodes[cid]
+        assert child.parent_id == .Some(root0.id) && child.depth == 2 && child.err is .None && child.cu_before >= child.cu_after
+        if child.program == TOKEN { found_token_cpi = true }
+    }
+    assert found_token_cpi
+
+    // Flamegraph spans: verify root spans sum exact self CUs across the entire flamegraph tree.
+    let root_cu_sum: u64 = 0
+    let all_self_sum: u64 = 0
+    let has_invoke_span = false
+    for sp in res.flamegraph {
+        if sp.parent_id is .None { root_cu_sum += sp.cu_total }
+        all_self_sum += sp.cu_self
+        if sp.kind == "syscall" && (sp.label == "sol_invoke_signed_c" || sp.label == "sol_invoke_signed_rust") {
+            has_invoke_span = true
+        }
+    }
+    assert has_invoke_span && root_cu_sum == all_self_sum && root_cu_sum == res.units_consumed
+
+    // Account diffs: verify payer lamport debit and newly created 165-byte SPL token purse diff.
+    let saw_payer = false
+    let saw_purse = false
+    let rent = b.store.rent(165)
+    for d in res.account_diffs {
+        if d.key == who(1) {
+            saw_payer = true
+            assert d.lamports_before == 10 * SOL && d.lamports_after == 8 * SOL - rent - 5_000
+        }
+        if d.key == purse {
+            saw_purse = true
+            assert d.owner_before == SYSTEM && d.owner_after == TOKEN
+            assert d.lamports_before == 0 && d.lamports_after == 2 * SOL + rent
+            assert d.data_len_before == 0 && d.data_len_after == 165
+            assert d.changed_slices.len() > 0 && d.changed_slices[0].offset == 0 && d.changed_slices[0].before.is_empty()
+        }
+    }
+    assert saw_payer && saw_purse
+}
+
+// ============================================================================
+// 4. Fault-Window Capture (512-Step Ring) & Requested `[from..to]` Range + `mem_op`
+// ============================================================================
+
+test "Bank.trace_transaction captures exact 512-step fault window after >600 steps and requested [from..to] ranges" {
+    // Program loops 650 iterations (1,300+ instructions), then faults reading unmapped address 0xdead0000.
+    //   pc=0: mov64 r6, 0
+    //   pc=1: add64 r6, 1
+    //   pc=2: jlt r6, 650, -2 (jump back to pc=1)
+    //   pc=3: mov64 r7, 0x0dead000 (positive 32-bit imm -> 0x0dead000)
+    //   pc=4: ldxdw r0, [r7+0]   <-- Fault.Memory { at: 0x0dead000, length: 8, write: false }
+    //   pc=5: exit
+    let elf = trace_build_v3_elf([
+        word(0xb7, 6, 0, 0, 0),
+        word(0x07, 6, 0, 0, 1),
+        word(0xa5, 6, 0, -2, 650),
+        word(0xb7, 7, 0, 0, 0x0dead000),
+        word(0x79, 0, 7, 0, 0),
+        LEAVE,
+    ])
+    let prog = who(70)
+    let b = small_bank()
+    b.store.put(prog, Account { owner: SECOND_LOADER, lamports: SOL, data: move elf, executable: true })
+    let raw = draft(who(1), [Step { program: prog, accounts: [], data: [] }], who(99))
+
+    // Default config captures the last 512 steps right up to and including the faulting load!
+    let res = b.trace_transaction(raw, TraceConfig.default())
+    assert !res.ok && res.refusal is .Some(.Instruction { index: 0, .. })
+    assert res.total_steps == 1 + 650 * 2 + 2 // 1303 total steps
+    assert res.steps.len() == TRACE_WINDOW_MAX
+    assert res.steps[0].step == res.total_steps - TRACE_WINDOW_MAX
+    let last: view TraceStep = res.steps[res.steps.len() - 1]
+    assert last.step == res.total_steps - 1 && last.pc == 4 && last.disasm == "ldxdw r0, [r7]"
+    assert last.regs[6] == 650 && last.regs[7] == 0x0dead000
+    assert last.mem_op == .Some(MemOp { write: false, addr: 0x0dead000, size: 8, value: 0 })
+    let .Some(fault) = res.fault else { assert false; return }
+    assert fault.program == prog && fault.pc == 4 && fault.step == last.step && !fault.inside_syscall
+    assert fault.why == Fault.Memory { at: 0x0dead000, length: 8, write: false }
+
+    // Requested `[from..to]` window captures exact requested slice [10..25].
+    let ranged = b.trace_transaction(raw, TraceConfig.window(10, 25))
+    assert ranged.steps.len() == 15
+    assert ranged.steps[0].step == 10 && ranged.steps[14].step == 24
+}
+
+// ============================================================================
+// 5. Byte-Level Account Data Diffs, `sol_set_return_data`, and `trace_json_cli`
+// ============================================================================
+
+test "compute_byte_diffs and custom SBF data writes produce exact changed hex slices and valid trace JSON" {
+    // Direct unit check on compute_byte_diffs: multi-hunk edit, growth, truncation.
+    let before: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let after: [u8; 12] = [0, 1, 0xaa, 0xbb, 4, 5, 6, 0xcc, 8, 9, 0xdd, 0xee]
+    let (hunks, trunc) = compute_byte_diffs(before, after)
+    assert !trunc && hunks.len() == 3
+    assert hunks[0].offset == 2 && std.bytes.eq(hunks[0].before, [2, 3]) && std.bytes.eq(hunks[0].after, [0xaa, 0xbb])
+    assert hunks[1].offset == 7 && std.bytes.eq(hunks[1].before, [7]) && std.bytes.eq(hunks[1].after, [0xcc])
+    assert hunks[2].offset == 10 && hunks[2].before.is_empty() && std.bytes.eq(hunks[2].after, [0xdd, 0xee])
+
+    // Custom sBPF v3 program that mutates account 0's data at offsets +4 (u32) and +20 (u16),
+    // sets 4-byte return data via `sol_set_return_data`, and returns 0.
+    // Input layout for non-deprecated loader with 1 account:
+    //   r1 = INPUT_AT = 0x4_0000_0000
+    //   +0..8: num_accounts (1)
+    //   +8..16: dup(0xff), signer, writable, exec, pad[4]
+    //   +16..48: key (32B)
+    //   +48..80: owner (32B)
+    //   +80..88: lamports (8B)
+    //   +88..96: data_len (8B)
+    //   +96..: account 0 data!
+    let elf = trace_build_v3_elf([
+        // Write 0x44332211 at account0.data[4..8] (r1 + 96 + 4 = r1 + 100)
+        word(0x62, 1, 0, 100, 0x44332211),
+        // Write 0xbeef at account0.data[20..22] (r1 + 96 + 20 = r1 + 116)
+        word(0x6a, 1, 0, 116, 0xbeef),
+        // Set return data pointing to the 4 bytes just written at r1 + 100
+        word(0x07, 1, 0, 0, 100),
+        word(0xb7, 2, 0, 0, 4),
+        word(0x85, 0, 0, 0, syscall("sol_set_return_data").to_i64()),
+        word(0xb7, 0, 0, 0, 0),
+        LEAVE,
+    ])
+    let prog = who(71)
+    let acct = who(72)
+    let init_data = Vec.zeroed_u8(32)
+    init_data[4] = 0x01
+    init_data[20] = 0x02
+
+    let b = small_bank()
+    b.store.put(prog, Account { owner: SECOND_LOADER, lamports: SOL, data: elf.clone(), executable: true })
+    b.store.put(acct, Account { owner: prog, lamports: SOL, data: init_data.clone(), executable: false })
+    let raw = draft(who(1), [Step { program: prog, accounts: [(acct, false, true)], data: [] }], who(99))
+
+    let res = b.trace_transaction(raw, TraceConfig.default())
+    assert res.ok && res.fault is .None && res.total_steps == 7
+    let .Some(rd) = res.return_data else { assert false; return }
+    assert rd.0 == prog && std.bytes.eq(rd.1, [0x11, 0x22, 0x33, 0x44])
+    // Verify `mem_op` captured both stores on steps 0 and 1!
+    assert res.steps[0].mem_op == .Some(MemOp { write: true, addr: INPUT_AT + 100, size: 4, value: 0x44332211 })
+    assert res.steps[1].mem_op == .Some(MemOp { write: true, addr: INPUT_AT + 116, size: 2, value: 0xbeef })
+
+    // Verify exact byte-level diffs on `acct`.
+    let found_acct = false
+    for d in res.account_diffs {
+        if d.key != acct { continue }
+        found_acct = true
+        assert d.changed_slices.len() == 2
+        assert d.changed_slices[0].offset == 4 && std.bytes.eq(d.changed_slices[0].before, [0x01, 0x00, 0x00, 0x00]) && std.bytes.eq(d.changed_slices[0].after, [0x11, 0x22, 0x33, 0x44])
+        assert d.changed_slices[1].offset == 20 && std.bytes.eq(d.changed_slices[1].before, [0x02, 0x00]) && std.bytes.eq(d.changed_slices[1].after, [0xef, 0xbe])
+    }
+    assert found_acct
+
+    // End-to-end `svm trace` JSON stdin -> JSON stdout pipeline!
+    let req = std.bytes.Bytes.with_capacity(2_048)
+    req.push_str("{\"tx\":\"")
+    req.push_str(std.enc.base64_str(raw, .Standard))
+    req.push_str("\",\"slot\":100,\"accounts\":[{\"pubkey\":\"")
+    req.push_str(who(1).text())
+    req.push_str("\",\"owner\":\"")
+    req.push_str(SYSTEM.text())
+    req.push_str("\",\"lamports\":10000000000},{\"pubkey\":\"")
+    req.push_str(prog.text())
+    req.push_str("\",\"owner\":\"")
+    req.push_str(SECOND_LOADER.text())
+    req.push_str("\",\"lamports\":1000000000,\"executable\":true,\"data\":\"")
+    req.push_str(std.enc.base64_str(elf, .Standard))
+    req.push_str("\"},{\"pubkey\":\"")
+    req.push_str(acct.text())
+    req.push_str("\",\"owner\":\"")
+    req.push_str(prog.text())
+    req.push_str("\",\"lamports\":1000000000,\"data\":\"")
+    req.push_str(std.enc.base64_str(init_data, .Standard))
+    req.push_str("\"}],\"window\":{\"from\":0,\"to\":4}}")
+
+    let json_out = trace_json_cli(req.into_vec())
+    let doc = match (try std.json.Doc.parse_bytes(json_out)) {
+        .Ok(d) => move d,
+        .Err(_) => { assert false; return },
+    }
+    let root = doc.root()
+    let .Some(ok_n) = root.get("ok") else { assert false; return }
+    let .Some(ts_n) = root.get("total_steps") else { assert false; return }
+    let .Some(st_n) = root.get("steps") else { assert false; return }
+    let .Some(cpi_n) = root.get("cpi_tree") else { assert false; return }
+    let .Some(fg_n) = root.get("flamegraph") else { assert false; return }
+    let .Some(ad_n) = root.get("account_diffs") else { assert false; return }
+    let .Some(rd_json) = root.get("return_data") else { assert false; return }
+    let .Some(rd_prog) = rd_json.get("program") else { assert false; return }
+    let .Some(rd_data) = rd_json.get("data_base64") else { assert false; return }
+    assert ok_n.as_bool() == .Some(true)
+    assert ts_n.as_u64() == .Some(7)
+    assert st_n.len() == 4
+    assert cpi_n.len() == 1
+    assert fg_n.len() >= 2
+    assert ad_n.len() == 2
+    assert rd_prog.as_str() == .Some(prog.text())
+    assert rd_data.as_str() == .Some(std.enc.base64_str([0x11, 0x22, 0x33, 0x44], .Standard))
+}

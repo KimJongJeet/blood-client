@@ -2,6 +2,7 @@ Package {
     name: "svm"
     version: "0.1.0"
     entry: "svm.main"
+    ffi: Ffi { symbols: ["mmap", "mprotect", "munmap", "@indirect"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

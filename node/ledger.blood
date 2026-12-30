@@ -43,6 +43,9 @@ pub struct Work {
     next_leader: Option<Badge>
     early_slot_sent: bool
     early_next_set: u64
+    contiguous_sets: u64
+    part_done: Vec<bool>
+    part_floor: u64
     verify_next_set: u64
     preverified: Set<SigDigest>
     verify_dispatched: bool
@@ -132,6 +135,8 @@ pub struct Ledger {
     verify_parallel_sigs: u64
     verify_mid_slot_hits: u64
     shm_published: u64
+    fec_cache: FecCache
+    physics: PhysicsRing
 }
 
 /// How long the network takes for a slot.
@@ -212,6 +217,9 @@ priv fn Work.new(slot: u64, now: Now) -> Work {
         next_leader: .None
         early_slot_sent: false
         early_next_set: 0
+        contiguous_sets: 0
+        part_done: []
+        part_floor: 0
         verify_next_set: 0
         preverified: Set.new()
         verify_dispatched: false
@@ -262,6 +270,20 @@ pub fn Ledger.new(seed: u64, version: u16, move courier: Courier) -> Ledger {
         verify_parallel_sigs: 0
         verify_mid_slot_hits: 0
         shm_published: 0
+        fec_cache: FecCache.new()
+        physics: PhysicsRing.new()
+    }
+}
+
+/// Applies buffered confirmation and `BSHM` v3 publish notifications from `Tap` into `l.physics`.
+pub fn Ledger.drain_tap_physics(mut l: Ledger, now_ns: u64) {
+    let confirmed = std.mem.take(mut l.tap.confirmed_slots)
+    for slot in confirmed {
+        l.physics.on_confirm(slot, now_ns)
+    }
+    let published = std.mem.take(mut l.tap.bshm_pub_slots)
+    for slot in published {
+        l.physics.on_bshm_pub(slot, now_ns)
     }
 }
 
@@ -356,6 +378,7 @@ pub fn Ledger.sync_schedule(mut l: Ledger) {
         l.lane[i].claims.clear()
         l.lane[i].probed_ns = 0
         l.schedule.hits += 1
+        l.physics.set_leader(l.lane[i].block.slot, st.key)
         if l.hunt.turn == turn { l.hunt.turn = 0 }
     }
     l.sync_active_leader()
@@ -379,9 +402,17 @@ pub fn Ledger.resolve_scheduled_badges(mut l: Ledger, roster: Roster) {
 
 /// Looks after the helpers and the lane. The loop calls this twenty times a second.
 pub fn Ledger.tick(mut l: Ledger, me: Identity, roster: Roster, now: Now) {
+    l.drain_tap_physics(now.ns)
     l.helpers.recruit(me, roster, now, mut l.outbox)
     if !l.lane.is_empty() && now.ns - l.found_ns > SILENCE_NS {
-        if !l.scouting { l.lost_from = l.lane[0].block.slot }
+        if !l.scouting {
+            l.lost_from = l.lane[0].block.slot
+            for w in l.lane {
+                let reason = if w.phase == .Refused { TAP_ABORT_REFUSED } else { TAP_ABORT_SKIPPED }
+                l.tap.emit_slot_abort(w.block.slot, w.block.parent, reason)
+                l.physics.set_phase(w.block.slot, if w.phase == .Refused { .Refused } else { .Skipped })
+            }
+        }
         l.lane.clear()
         l.run_len = 0
     }
@@ -406,6 +437,7 @@ pub fn Ledger.tick(mut l: Ledger, me: Identity, roster: Roster, now: Now) {
 /// Does the most urgent thing for about a millisecond and says whether more is waiting. The loop looks
 /// after the network between two of these.
 pub fn Ledger.work(mut l: Ledger, me: Identity, mut roster: Roster, now: Now) -> bool {
+    l.drain_tap_physics(now.ns)
     if now.ns - l.planned_ns >= PLAN_NS { l.plan(roster, now) }
     l.ask_some(me, now) || l.hunt_some(mut roster) || l.read_one() || l.check_some(now)
 }
@@ -417,14 +449,14 @@ pub fn Ledger.on_packet(mut l: Ledger, me: Identity, from: std.sys.SocketAddr, p
     if packet.len() >= CODING_SHRED_SIZE {
         let cbytes = packet[0..CODING_SHRED_SIZE]
         if read_coding_shred(cbytes) is .Some(cs) {
-            if l.on_coding_shred(cs, cbytes, now) { l.helpers.credit(from) }
+            if l.ingest_coding_shred(cs, cbytes, false, now) { l.helpers.credit(from) }
             return
         }
     }
     if packet.len() < SHRED_SIZE { return }
     let bytes = packet[0..SHRED_SIZE]
     let .Some(s) = read_shred(bytes) else { return }
-    if l.on_shred(from, s, bytes, now) { l.helpers.credit(from) }
+    if l.ingest_shred(from, s, bytes, false, now) { l.helpers.credit(from) }
 }
 
 /// Takes in a raw Turbine TVU datagram (data or coding shred). Every shred is authenticated
@@ -432,7 +464,7 @@ pub fn Ledger.on_packet(mut l: Ledger, me: Identity, from: std.sys.SocketAddr, p
 pub fn Ledger.on_tvu_packet(mut l: Ledger, from: std.sys.SocketAddr, packet: [u8], now: Now) -> bool {
     if packet.len() == CODING_SHRED_SIZE {
         if read_coding_shred(packet) is .Some(cs) {
-            if l.on_coding_shred(cs, packet, now) {
+            if l.ingest_coding_shred(cs, packet, true, now) {
                 l.tvu_shreds += 1
                 return true
             }
@@ -441,7 +473,7 @@ pub fn Ledger.on_tvu_packet(mut l: Ledger, from: std.sys.SocketAddr, packet: [u8
     }
     if packet.len() == SHRED_SIZE {
         if read_shred(packet) is .Some(s) {
-            if l.on_shred(from, s, packet, now) {
+            if l.ingest_shred(from, s, packet, true, now) {
                 l.tvu_shreds += 1
                 return true
             }
@@ -450,15 +482,23 @@ pub fn Ledger.on_tvu_packet(mut l: Ledger, from: std.sys.SocketAddr, packet: [u8
     false
 }
 
-/// Ingests a Merkle-authenticated coding shred (`0x66` / `0x76`) and triggers pure-Blood GF(2^8)
-/// Reed-Solomon recovery the moment `data + coding >= 32` for that FEC set.
+/// Ingests a Merkle-authenticated coding shred (`0x66` / `0x76`) from Repair and triggers
+/// pure-Blood GF(2^8) Reed-Solomon recovery once `data + coding >= 32` for that FEC set.
 pub fn Ledger.on_coding_shred(mut l: Ledger, cs: CodingShred, bytes: [u8], now: Now) -> bool {
+    l.ingest_coding_shred(cs, bytes, false, now)
+}
+
+priv fn Ledger.ingest_coding_shred(mut l: Ledger, cs: CodingShred, bytes: [u8], is_turbine: bool, now: Now) -> bool {
     let .Some(i) = l.place(cs.slot) else { return false }
     if cs.version != l.version || l.lane[i].phase != .Filling { return false }
     if l.lane[i].leader is .None { return false }
+    let set = cs.fec_set_index / SET_SIZE
     let prev_size = l.lane[i].block.size()
     let prev_ended = l.lane[i].block.ended
-    let (taken, recovered) = l.lane[i].block.take_coding(cs, bytes)
+    let was_complete = set < l.lane[i].block.have.len() && l.lane[i].block.set_complete(set)
+    l.lane[i].block.last_rs_decode_us = 0
+    l.lane[i].block.last_recovered_mask = 0
+    let (taken, recovered) = l.lane[i].block.take_coding_cached(cs, bytes, l.fec_cache)
     match taken {
         .Wrong => return false,
         .Known => return true,
@@ -466,27 +506,43 @@ pub fn Ledger.on_coding_shred(mut l: Ledger, cs: CodingShred, bytes: [u8], now: 
     }
     l.found_ns = now.ns
     l.lane[i].moved_ns = now.ns
+    l.physics.on_shred(cs.slot, set, SET_SIZE, is_turbine, now.ns)
+    if l.lane[i].block.parent > 0 { l.physics.set_parent(cs.slot, l.lane[i].block.parent) }
     if recovered > 0 {
         l.fec_recovered += recovered
+        l.physics.on_fec_recover(cs.slot, set, recovered, l.lane[i].block.last_recovered_mask, l.lane[i].block.last_rs_decode_us)
+        if !was_complete && l.lane[i].block.set_complete(set) {
+            l.physics.on_set_close(cs.slot, set, now.ns)
+        }
+        let ended_now = !prev_ended && l.lane[i].block.ended
+        if ended_now { l.physics.on_ends_block(cs.slot, now.ns) }
         let set_start = cs.fec_set_index
         for k in 0..SET_SIZE {
             let idx = set_start + k
             if idx < l.lane[i].due.len() && l.lane[i].block.has(idx) { l.lane[i].due[idx] = 0 }
         }
-        l.after_shred_progress(i, prev_size, !prev_ended && l.lane[i].block.ended, now)
+        l.after_shred_progress(i, prev_size, ended_now, now)
     }
     true
 }
 
-/// Puts a shred where it belongs. False if it is not worth anything to us.
+/// Puts a data shred where it belongs (defaults to Repair attribution for direct callers/tests).
 fn Ledger.on_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, bytes: [u8], now: Now) -> bool {
+    l.ingest_shred(from, s, bytes, false, now)
+}
+
+priv fn Ledger.ingest_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, bytes: [u8], is_turbine: bool, now: Now) -> bool {
     let .Some(i) = l.place(s.slot) else { return false }
     if s.version != l.version || l.lane[i].phase != .Filling { return false }
     if l.lane[i].leader is .None { return l.lane[i].on_claim(from, s, bytes) }
+    let set = s.index / SET_SIZE
     let prev_size = l.lane[i].block.size()
     let prev_ended = l.lane[i].block.ended
     let prev_rec = l.lane[i].block.fec_recovered
-    let taken = l.lane[i].block.take(s, bytes)
+    let was_complete = set < l.lane[i].block.have.len() && l.lane[i].block.set_complete(set)
+    l.lane[i].block.last_rs_decode_us = 0
+    l.lane[i].block.last_recovered_mask = 0
+    let taken = l.lane[i].block.take_cached(s, bytes, l.fec_cache)
     let recovered = l.lane[i].block.fec_recovered - prev_rec
     match taken {
         .Wrong => {
@@ -501,6 +557,7 @@ fn Ledger.on_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, bytes: [u8
                 l.lane[i].leader = .None
                 l.lane[i].block.maker = [0; 32]
                 l.lane[i].probed_ns = 0
+                l.physics.set_leader(s.slot, [0; 32])
                 return l.lane[i].on_claim(from, s, bytes)
             }
             return false
@@ -510,29 +567,60 @@ fn Ledger.on_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, bytes: [u8
     }
     l.found_ns = now.ns
     l.lane[i].moved_ns = now.ns
+    l.physics.on_shred(s.slot, set, s.index % SET_SIZE, is_turbine, now.ns)
+    l.physics.set_parent(s.slot, l.lane[i].block.parent)
     if recovered > 0 {
         l.fec_recovered += recovered
-        let set_start = (s.index / SET_SIZE) * SET_SIZE
+        l.physics.on_fec_recover(s.slot, set, recovered, l.lane[i].block.last_recovered_mask, l.lane[i].block.last_rs_decode_us)
+        let set_start = set * SET_SIZE
         for k in 0..SET_SIZE {
             let idx = set_start + k
             if idx < l.lane[i].due.len() && l.lane[i].block.has(idx) { l.lane[i].due[idx] = 0 }
         }
     }
+    if !was_complete && l.lane[i].block.set_complete(set) {
+        l.physics.on_set_close(s.slot, set, now.ns)
+    }
     let ended_now = s.ends_block || (!prev_ended && l.lane[i].block.ended)
+    if ended_now { l.physics.on_ends_block(s.slot, now.ns) }
     l.after_shred_progress(i, prev_size, ended_now, now)
     true
 }
 
 priv fn Ledger.after_shred_progress(mut l: Ledger, i: u64, prev_size: u64, ended_now: bool, now: Now) {
-    if !l.scouting && l.tap.has_early_consumer() {
+    // Advance contiguous complete Merkle-chained set prefix count.
+    let total_sets = l.lane[i].block.have.len()
+    let contig = l.lane[i].contiguous_sets
+    while contig < total_sets {
+        if !l.lane[i].block.set_complete(contig) { break }
+        if contig > 0 && l.lane[i].block.links[contig] != l.lane[i].block.roots[contig - 1] { break }
+        contig += 1
+    }
+    l.lane[i].contiguous_sets = contig
+
+    if !l.scouting {
         if !l.lane[i].early_slot_sent && !l.lane[i].block.have.is_empty() && l.lane[i].block.has(0) {
             l.lane[i].early_slot_sent = true
-            l.tap.emit_early_slot(l.lane[i].block.slot, l.lane[i].block.parent)
+            let slot = l.lane[i].block.slot
+            let parent = l.lane[i].block.parent
+            if l.tap.has_early_consumer() {
+                l.tap.emit_early_slot(slot, parent)
+            }
+            if l.lane[i].block.parent_id() is .Some(pid) {
+                let p = l.past.len()
+                while p > 0 {
+                    p -= 1
+                    if l.past[p].slot == parent {
+                        if l.past[p].id == pid { l.physics.on_confirm(parent, now.ns) }
+                        break
+                    }
+                }
+            }
         }
-        l.flush_early_batches(i)
-    }
-    if !l.scouting && l.verify_async {
-        l.enqueue_mid_slot_verify(i)
+        l.process_completed_parts(i, now)
+        if l.tap.has_early_consumer() {
+            l.flush_early_batches(i)
+        }
     }
     let grew = l.lane[i].block.size() > prev_size
     if grew || ended_now { l.planned_ns = 0 }
@@ -542,8 +630,97 @@ priv fn Ledger.after_shred_progress(mut l: Ledger, i: u64, prev_size: u64, ended
     }
 }
 
-/// Emits BTAP v2 `EARLY_BATCH` (`type = 3`) frames for every newly completed contiguous,
-/// Merkle-chained closing FEC-set part in `l.lane[i]` without waiting for `ends_block` or child confirmation.
+/// Processes every newly completed closing FEC part `part_start..=end_set` (including out-of-order
+/// sets for ShredStream!) in a single parse pass:
+///   1. Records per-set `tx_count` in `SlotPhysics`.
+///   2. Emits `TAP_TYPE_EARLY_ENTRIES = 4` (exact trimmed bincode `Vec<Entry>`) immediately to `BSHM` v3 / `?entries=1`.
+///   3. Emits `TAP_TYPE_EARLY_BATCH = 3` in-place when this part extends the contiguous prefix.
+///   4. Dispatches `MidSlot` Ed25519 verification with `set_idx = end_set` to `VerifyPool`.
+priv fn Ledger.process_completed_parts(mut l: Ledger, i: u64, now: Now) {
+    let count = l.lane[i].block.have.len()
+    while l.lane[i].part_done.len() < count { l.lane[i].part_done.push(false) }
+
+    let end_set = l.lane[i].part_floor
+    while end_set < count {
+        if !l.lane[i].part_done[end_set] && l.lane[i].block.closes[end_set] && l.lane[i].block.set_complete(end_set) {
+            // Walk backward to locate the part boundary (`from_set == 0` or `closes[from_set - 1]`).
+            let part_start = end_set
+            let ready = true
+            while part_start > 0 && !l.lane[i].block.closes[part_start - 1] {
+                if !l.lane[i].block.set_complete(part_start - 1) || l.lane[i].block.links[part_start] != l.lane[i].block.roots[part_start - 1] {
+                    ready = false
+                    break
+                }
+                part_start -= 1
+            }
+            if ready && part_start > 0 && l.lane[i].block.links[part_start] != l.lane[i].block.roots[part_start - 1] {
+                ready = false
+            }
+            if ready {
+                l.lane[i].part_done[end_set] = true
+                let slot = l.lane[i].block.slot
+                let parent = l.lane[i].block.parent
+                let part = l.lane[i].block.extract_part_entries(part_start, end_set)
+                let tx_len = part.txs.len()
+                if tx_len > 0 {
+                    l.physics.on_part_txs(slot, end_set, tx_len)
+                }
+
+                // Publish ShredStream `TAP_TYPE_EARLY_ENTRIES = 4` immediately (even out-of-order).
+                if l.tap.has_entries_consumer() && !part.entries_bytes.is_empty() {
+                    let flags: u8 = 0
+                    if l.lane[i].block.part_had_fec_recovery(part_start, end_set) {
+                        flags |= TAP_EARLY_FLAG_FEC_RECOVERED
+                    }
+                    if end_set < l.lane[i].contiguous_sets {
+                        flags |= TAP_EARLY_FLAG_CONTIGUOUS
+                    }
+                    if l.lane[i].block.ended && end_set + 1 == count {
+                        flags |= TAP_EARLY_FLAG_ENDS_BLOCK
+                    }
+                    let first_shred_ns = l.physics.part_first_shred_ns(slot, part_start, end_set, now.ns)
+                    l.tap.emit_early_entries(
+                        slot,
+                        parent,
+                        part_start.to_u32(),
+                        end_set.to_u32(),
+                        flags,
+                        first_shred_ns,
+                        now.ns,
+                        part.entries_bytes,
+                    )
+                }
+
+                // Fast-path contiguous `EARLY_BATCH` (`type = 3`) using the already-parsed `part.txs`.
+                if l.tap.has_early_consumer() && part_start == l.lane[i].early_next_set && end_set < l.lane[i].contiguous_sets {
+                    if !part.txs.is_empty() {
+                        l.tap.emit_early_batch(slot, parent, end_set.to_u32(), part.txs)
+                    }
+                    l.lane[i].early_next_set = end_set + 1
+                }
+
+                // Dispatch pipelined mid-slot Ed25519 verification immediately (order-independent `SigDigest` set).
+                if l.verify_async && !part.txs.is_empty() {
+                    l.verify_outbox.push(VerifyJob {
+                        slot
+                        kind: .MidSlot
+                        raw_txs: move part.txs
+                        items: []
+                        set_idx: end_set.to_u32()
+                    })
+                }
+            }
+        }
+        end_set += 1
+    }
+
+    while l.lane[i].part_floor < count && (l.lane[i].part_done[l.lane[i].part_floor] || (!l.lane[i].block.closes[l.lane[i].part_floor] && l.lane[i].block.set_complete(l.lane[i].part_floor))) {
+        l.lane[i].part_floor += 1
+    }
+}
+
+/// Emits BTAP v2 `EARLY_BATCH` (`type = 3`) frames for any previously out-of-order closing parts
+/// that just became part of the contiguous Merkle-chained prefix.
 priv fn Ledger.flush_early_batches(mut l: Ledger, i: u64) {
     if l.scouting || !l.tap.has_early_consumer() { return }
     let start = l.lane[i].early_next_set
@@ -570,45 +747,13 @@ priv fn Ledger.flush_early_batches(mut l: Ledger, i: u64) {
     }
 }
 
-/// Pipelined mid-slot Ed25519 verification: dispatches each completed Merkle-chained closing part's
-/// raw transactions to the background `VerifyPool` while shreds for the rest of the slot still arrive.
-priv fn Ledger.enqueue_mid_slot_verify(mut l: Ledger, i: u64) {
-    if l.scouting || !l.verify_async { return }
-    let start = l.lane[i].verify_next_set
-    let count = l.lane[i].block.have.len()
-    while start < count {
-        let end_set = start
-        let ready = false
-        while end_set < count {
-            if !l.lane[i].block.set_complete(end_set) { break }
-            if end_set > 0 && l.lane[i].block.links[end_set] != l.lane[i].block.roots[end_set - 1] { break }
-            if l.lane[i].block.closes[end_set] {
-                ready = true
-                break
-            }
-            end_set += 1
-        }
-        if !ready { break }
-        let txs = l.lane[i].block.extract_part_txs(start, end_set)
-        if !txs.is_empty() {
-            l.verify_outbox.push(VerifyJob {
-                slot: l.lane[i].block.slot
-                kind: .MidSlot
-                raw_txs: move txs
-                items: []
-            })
-        }
-        start = end_set + 1
-        l.lane[i].verify_next_set = start
-    }
-}
-
 /// Applies one completed `VerifyResult` from the background `VerifyPool` back onto the matching lane slot.
 pub fn Ledger.on_verify_result(mut l: Ledger, res: VerifyResult, now: Now) {
     let .Some(i) = l.place(res.slot) else { return }
     l.verify_parallel_sigs += res.checked
     match res.kind {
         .MidSlot => {
+            l.physics.on_verify_set(res.slot, res.set_idx.to_u64(), res.tile_id, res.verify_us)
             for d in res.valid_digests { l.lane[i].preverified.insert(d) }
         },
         .BlockChunk => {
@@ -619,11 +764,13 @@ pub fn Ledger.on_verify_result(mut l: Ledger, res: VerifyResult, now: Now) {
                 if l.lane[i].verify_failed {
                     l.lane[i].phase = .Refused
                     l.lane[i].flaw = .Some(.BadSignature)
+                    l.physics.on_verify_end(res.slot, false, now.ns)
                     l.settle(now)
                 } else if l.lane[i].verify_in_flight == 0 && l.lane[i].verify_done >= l.lane[i].signatures {
                     l.lane[i].checked = l.lane[i].signatures
                     l.lane[i].phase = .Passed
                     l.lane[i].late_ms = if now.ms > l.lane[i].reading.made_ms { now.ms - l.lane[i].reading.made_ms } else { 0 }
+                    l.physics.on_verify_end(res.slot, true, now.ns)
                     l.settle(now)
                 }
             }
@@ -650,6 +797,7 @@ priv fn Ledger.dispatch_block_verify(mut l: Ledger, i: u64) {
     l.lane[i].verify_in_flight = 0
     l.lane[i].verify_failed = false
     l.verify_mid_slot_hits += pre_hits
+    l.physics.on_verify_mid_slot_hits(l.lane[i].block.slot, pre_hits)
     if remaining.is_empty() { return }
 
     let chunks = std.num.max(1, std.num.min(l.verify_workers, remaining.len()))
@@ -666,7 +814,7 @@ priv fn Ledger.dispatch_block_verify(mut l: Ledger, i: u64) {
                 msg: remaining[j].msg.clone()
             })
         }
-        l.verify_outbox.push(VerifyJob { slot, kind: .BlockChunk, raw_txs: [], items: move batch })
+        l.verify_outbox.push(VerifyJob { slot, kind: .BlockChunk, raw_txs: [], items: move batch, set_idx: 0 })
         l.lane[i].verify_in_flight += 1
         at = end
     }
@@ -720,6 +868,7 @@ fn Ledger.open(mut l: Ledger, slot: u64, now: Now) {
             }
         }
     }
+    l.physics.open_slot(slot, now.ns, work.block.maker)
     l.lane.push(move work)
 }
 
@@ -867,6 +1016,7 @@ priv fn Ledger.hunt_some(mut l: Ledger, mut roster: Roster) -> bool {
             l.lane[i].block.maker = key
             l.lane[i].leader = badge.clone()
             l.lane[i].probed_ns = 0
+            l.physics.set_leader(l.lane[i].block.slot, key)
         }
         if l.turns.len() >= TURNS_MAX { let _ = l.turns.try_remove(0) }
         l.turns.push(Turn { number: turn, key, badge })
@@ -912,6 +1062,7 @@ priv fn Ledger.read_one(mut l: Ledger) -> bool {
         }
         l.lane[i].id = l.lane[i].block.id() ?? [0; 32]
         l.lane[i].phase = if start is .Some(_) { .Checking } else { .Loose }
+        l.physics.set_phase(l.lane[i].block.slot, if l.lane[i].phase == .Checking { .Checking } else { .Loose })
         match (try l.lane[i].block.read(start)) {
             .Ok(reading) => {
                 l.lane[i].signatures = reading.signed.len()
@@ -924,6 +1075,7 @@ priv fn Ledger.read_one(mut l: Ledger) -> bool {
                 // A block we cannot read may be of a kind that is newer than we are.
                 l.lane[i].phase = if flaw == .Unreadable || start is .None { .Loose } else { .Refused }
                 l.lane[i].flaw = .Some(flaw)
+                l.physics.set_phase(l.lane[i].block.slot, if l.lane[i].phase == .Refused { .Refused } else { .Loose })
             },
         }
         return true
@@ -936,10 +1088,12 @@ priv fn Ledger.read_one(mut l: Ledger) -> bool {
 priv fn Ledger.check_some(mut l: Ledger, now: Now) -> bool {
     for i in 0..l.lane.len() {
         if l.lane[i].phase != .Checking { continue }
+        let slot = l.lane[i].block.slot
         if l.lane[i].verify_dispatched {
             if l.lane[i].verify_failed {
                 l.lane[i].phase = .Refused
                 l.lane[i].flaw = .Some(.BadSignature)
+                l.physics.on_verify_end(slot, false, now.ns)
                 l.settle(now)
                 return true
             }
@@ -947,6 +1101,7 @@ priv fn Ledger.check_some(mut l: Ledger, now: Now) -> bool {
                 l.lane[i].checked = l.lane[i].signatures
                 l.lane[i].phase = .Passed
                 l.lane[i].late_ms = if now.ms > l.lane[i].reading.made_ms { now.ms - l.lane[i].reading.made_ms } else { 0 }
+                l.physics.on_verify_end(slot, true, now.ns)
                 l.settle(now)
                 return true
             }
@@ -956,12 +1111,14 @@ priv fn Ledger.check_some(mut l: Ledger, now: Now) -> bool {
             if l.lane[i].checked == l.lane[i].signatures {
                 l.lane[i].phase = .Passed
                 l.lane[i].late_ms = if now.ms > l.lane[i].reading.made_ms { now.ms - l.lane[i].reading.made_ms } else { 0 }
+                l.physics.on_verify_end(slot, true, now.ns)
                 l.settle(now)
                 return true
             }
             if !l.lane[i].reading.is_signed(l.lane[i].checked) {
                 l.lane[i].phase = .Refused
                 l.lane[i].flaw = .Some(.BadSignature)
+                l.physics.on_verify_end(slot, false, now.ns)
                 l.settle(now)
                 return true
             }
@@ -982,7 +1139,9 @@ priv fn Ledger.settle(mut l: Ledger, now: Now) {
             .Filling => {
                 if !l.scouting && l.lane[0].skipped && (l.lane[0].block.size() == 0 || still > SKIP_WAIT_NS) {
                     l.skipped += 1
-                    let _ = l.lane.try_remove(0)
+                    let gone = l.lane.try_remove(0) ?? return
+                    l.tap.emit_slot_abort(gone.block.slot, gone.block.parent, TAP_ABORT_SKIPPED)
+                    l.physics.set_phase(gone.block.slot, .Skipped)
                     continue
                 }
                 if still < PATIENCE_NS && !l.is_lost(slot) { return }
@@ -1007,6 +1166,13 @@ priv fn Ledger.land(mut l: Ledger, now: Now) {
     let slot = mark + 1 + since_ms * 1000 / SLOT_US
     let from = if l.scouting || l.lane.is_empty() { l.lost_from } else { l.lane[0].block.slot }
     if from > 0 && slot > from { l.missed += slot - from }
+    if !l.scouting {
+        for w in l.lane {
+            let reason = if w.phase == .Refused { TAP_ABORT_REFUSED } else { TAP_ABORT_SKIPPED }
+            l.tap.emit_slot_abort(w.block.slot, w.block.parent, reason)
+            l.physics.set_phase(w.block.slot, if w.phase == .Refused { .Refused } else { .Skipped })
+        }
+    }
     l.lost_from = 0
     l.lane.clear()
     l.scouting = false
@@ -1019,10 +1185,23 @@ priv fn Ledger.land(mut l: Ledger, now: Now) {
 priv fn Ledger.close(mut l: Ledger, move work: Work, now: Now) {
     match work.phase {
         .Passed => l.pass(work, now),
-        .Refused => { l.refused += 1; l.run_len = 0 },
+        .Refused => {
+            l.refused += 1
+            l.run_len = 0
+            l.tap.emit_slot_abort(work.block.slot, work.block.parent, TAP_ABORT_REFUSED)
+            l.physics.set_phase(work.block.slot, .Refused)
+        },
+        .Loose => {
+            if l.rooted { l.missed += 1 }
+            l.run_len = 0
+            l.tap.emit_slot_abort(work.block.slot, work.block.parent, TAP_ABORT_ORPHANED)
+            l.physics.set_phase(work.block.slot, .Loose)
+        },
         _ => {
             if l.rooted { l.missed += 1 }
             l.run_len = 0
+            l.tap.emit_slot_abort(work.block.slot, work.block.parent, TAP_ABORT_SKIPPED)
+            l.physics.set_phase(work.block.slot, .Skipped)
         },
     }
     l.rooted = true
@@ -1042,14 +1221,27 @@ priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
         if l.past.try_pop() is .Some(gone) {
             l.coins.forget(gone.slot)
             l.courier.forget(gone.slot)
+            l.tap.emit_slot_abort(gone.slot, gone.parent, TAP_ABORT_ORPHANED)
+            l.physics.set_phase(gone.slot, .Orphaned)
         }
         l.passed -= 1
         l.skipped += 1
         if l.run_len > 0 { l.run_len -= 1 }
     }
+    if !l.past.is_empty() {
+        let prev = l.past[l.past.len() - 1].slot
+        if work.block.parent >= prev { l.physics.on_confirm(prev, now.ns) }
+    }
     if l.run_len == 0 { l.run_from = work.block.slot }
     l.run_len += 1
     l.passed += 1
+    l.physics.set_phase(work.block.slot, .Passed)
+    for w in l.lane {
+        if w.block.slot > work.block.slot && w.phase != .Refused && w.leader is .Some(_) && w.block.parent == work.block.slot && w.block.parent_id() == .Some(work.id) {
+            l.physics.on_confirm(work.block.slot, now.ns)
+            break
+        }
+    }
     l.coins.read(work.reading, work.block.slot, work.late_ms, now)
     l.courier.read(work.reading, work.block.slot, now)
     l.pipe.read(work.reading, work.block.slot, work.block.parent, work.late_ms)

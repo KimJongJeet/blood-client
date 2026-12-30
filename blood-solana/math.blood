@@ -1,0 +1,145 @@
+/// Pure, overflow-trapping DeFi arithmetic with nominal refinement types and fast 128-bit
+/// Knuth Algorithm D `div64` division.
+///
+/// Every function here declares ZERO `needs { ... }`: attempting to invoke `SolCpi`, `SolWrite`,
+/// or `std.Unsafe` inside pure pricing math is refused at compile time with `service_wiring`.
+/// Default Blood `@overflow(trap)` protects every `+`, `-`, and `*` outside low-level limb math.
+namespace sol.math
+
+/// Protocol fee in basis points, statically bounded to at most 10% (1,000 / 10,000).
+pub type FeeBps = u64 where self <= 1_000
+
+/// Bid/ask spread in basis points, statically bounded to at most 5% (500 / 10,000).
+pub type SpreadBps = u64 where self <= 500
+
+/// Strictly positive 64-bit unsigned integer (cannot be zero).
+pub type NonZeroU64 = u64 where self > 0
+
+pub const BPS_DENOM: u64 = 10_000
+priv const HALF: u64 = 0xffff_ffff
+priv const BASE: u64 = 0x1_0000_0000
+
+/// Exact 128-bit unsigned integer `high * 2^64 + low`.
+@derive(Copy, Eq, Show)
+pub struct Wide {
+    high: u64
+    low: u64
+}
+
+/// Exact 64x64 -> 128-bit multiplication without u128 support.
+@overflow(wrap)
+pub fn multiply(a: u64, b: u64) -> Wide {
+    let (a1, a0) = (a >> 32, a & HALF)
+    let (b1, b0) = (b >> 32, b & HALF)
+    let low = a0 * b0
+    let middle = a1 * b0 + (low >> 32)
+    let cross = a0 * b1 + (middle & HALF)
+    Wide { high: a1 * b1 + (middle >> 32) + (cross >> 32), low: (cross << 32) | (low & HALF) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn divide_digit(u_hi: u64, u_lo: u64, vn1: u64, vn0: u64) -> u64 {
+    let q = u_hi / vn1
+    let rhat = u_hi - q * vn1
+    while q >= BASE || q * vn0 > (rhat << 32) + u_lo {
+        q = q - 1
+        rhat = rhat + vn1
+        if rhat >= BASE { break }
+    }
+    q
+}
+
+/// Fast 2-step 32-bit Knuth Algorithm D division using native sBPF v3 `div64`.
+@overflow(wrap)
+pub fn Wide.divide(n: Wide, by: u64) -> (u64, u64) requires n.high < by {
+    if n.high == 0 {
+        let q = n.low / by
+        return (q, n.low - q * by)
+    }
+    if by <= HALF {
+        let n_hi = (n.high << 32) | (n.low >> 32)
+        let q_hi = n_hi / by
+        let r_hi = n_hi - q_hi * by
+        let n_lo = (r_hi << 32) | (n.low & HALF)
+        let q_lo = n_lo / by
+        return ((q_hi << 32) | q_lo, n_lo - q_lo * by)
+    }
+    let shift: u64 = 0
+    let vn = by
+    if (vn & 0xffff_0000_0000_0000) == 0 { shift = shift + 16; vn = vn << 16 }
+    if (vn & 0xff00_0000_0000_0000) == 0 { shift = shift + 8; vn = vn << 8 }
+    if (vn & 0xf000_0000_0000_0000) == 0 { shift = shift + 4; vn = vn << 4 }
+    if (vn & 0xc000_0000_0000_0000) == 0 { shift = shift + 2; vn = vn << 2 }
+    if (vn & 0x8000_0000_0000_0000) == 0 { shift = shift + 1; vn = vn << 1 }
+    let vn1 = vn >> 32
+    let vn0 = vn & HALF
+    let un32 = if shift == 0 { n.high } else { (n.high << shift) | (n.low >> (64 - shift)) }
+    let un10 = n.low << shift
+    let un1 = un10 >> 32
+    let un0 = un10 & HALF
+    let q1 = divide_digit(un32, un1, vn1, vn0)
+    let un21 = (un32 << 32) + un1 - q1 * vn
+    let q0 = divide_digit(un21, un0, vn1, vn0)
+    let rem = (un21 << 32) + un0 - q0 * vn
+    ((q1 << 32) | q0, rem >> shift)
+}
+
+/// Computes `floor(a * b / denom)`. Returns `.None` if the quotient overflows `u64`.
+pub fn mul_div_floor(a: u64, b: u64, denom: NonZeroU64) -> Option<u64> {
+    let by: u64 = denom
+    let product = multiply(a, b)
+    if product.high >= by { return .None }
+    .Some(product.divide(by).0)
+}
+
+/// Computes `ceil(a * b / denom)`. Returns `.None` if the quotient overflows `u64`.
+pub fn mul_div_ceil(a: u64, b: u64, denom: NonZeroU64) -> Option<u64> {
+    let by: u64 = denom
+    let product = multiply(a, b)
+    if product.high >= by { return .None }
+    let (quotient, rest) = product.divide(by)
+    if rest == 0 { return .Some(quotient) }
+    if quotient == std.u64.MAX { .None } else { .Some(quotient + 1) }
+}
+
+/// Computes the protocol fee rounded up against the taker (`ceil(amount * fee / 10_000)`).
+/// Because `fee: FeeBps` guarantees `fee <= 1_000 < 10_000`, the fee never exceeds `amount`.
+pub fn apply_fee_bps(amount: u64, fee: FeeBps) -> u64 {
+    let f: u64 = fee
+    if amount == 0 || f == 0 { return 0 }
+    let denom: NonZeroU64 = BPS_DENOM
+    mul_div_ceil(amount, f, denom) ?? amount
+}
+
+/// Adjusts an oracle mid price by a statically bounded `SpreadBps` (`<= 5%`).
+/// Ask quotes round up (`mid * (10_000 + spread) / 10_000`), bid quotes round down.
+pub fn apply_spread_bps(mid_price: u64, spread: SpreadBps, is_ask: bool) -> Option<u64> {
+    let s: u64 = spread
+    let denom: NonZeroU64 = BPS_DENOM
+    if is_ask {
+        mul_div_ceil(mid_price, BPS_DENOM + s, denom)
+    } else {
+        mul_div_floor(mid_price, BPS_DENOM - s, denom)
+    }
+}
+
+/// Pure constant-product output quote (`x * y = k`), rounding strictly in favor of the pool.
+pub fn constant_product_out(
+    amount_in: u64,
+    reserve_in: NonZeroU64,
+    reserve_out: NonZeroU64,
+    fee: FeeBps,
+) -> Option<u64> {
+    if amount_in == 0 { return .None }
+    let kept = apply_fee_bps(amount_in, fee)
+    if kept >= amount_in { return .None }
+    let paid = amount_in - kept
+    let r_in: u64 = reserve_in
+    let r_out: u64 = reserve_out
+    if paid > std.u64.MAX - r_in { return .None }
+    let total_in: u64 = r_in + paid
+    let .Some(denom) = NonZeroU64.check(total_in) else { return .None }
+    let out = mul_div_floor(r_out, paid, denom)?
+    if out == 0 || out >= r_out { .None } else { .Some(out) }
+}

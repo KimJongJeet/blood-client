@@ -49,13 +49,34 @@ pub struct Block {
     closes: Vec<bool>
     data: Vec<Vec<u8>>
     fec: Vec<Option<FecSet>>
+    set_fec_recovered: Vec<bool>
     fec_recovered: u64
+    last_rs_decode_us: u64
+    last_recovered_mask: u32
     ended: bool
     missing: u64
 }
 
 /// A block that nothing is in yet, made by the node with the key `maker`.
-pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block { Block { slot, parent: 0, maker, roots: [], links: [], have: [], closes: [], data: [], fec: [], fec_recovered: 0, ended: false, missing: 0 } }
+pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block {
+    Block {
+        slot
+        parent: 0
+        maker
+        roots: []
+        links: []
+        have: []
+        closes: []
+        data: []
+        fec: []
+        set_fec_recovered: []
+        fec_recovered: 0
+        last_rs_decode_us: 0
+        last_recovered_mask: 0
+        ended: false
+        missing: 0
+    }
+}
 
 /// How many shreds we know the block has, in or not.
 pub fn Block.size(b: Block) -> u64 { b.have.len() * SET_SIZE }
@@ -78,15 +99,40 @@ pub fn Block.set_complete(b: Block, set: u64) -> bool {
     set < b.have.len() && b.have[set] == 0xffff_ffffu32
 }
 
-/// Extracts raw Solana wire transactions from a contiguous, Merkle-chained, complete part spanning
-/// `from_set..=to_set` where `b.closes[to_set]` is true. Returns an empty vector for Header/Footer
-/// markers, tick-only entries, or unreadable/unlinked bytes without mutating `b`.
-pub fn Block.extract_part_txs(b: Block, from_set: u64, to_set: u64) -> Vec<Vec<u8>> {
-    if from_set > to_set || to_set >= b.have.len() || !b.closes[to_set] { return [] }
+/// Whether any FEC set in `from_set..=to_set` recovered at least one data shred via Reed-Solomon.
+pub fn Block.part_had_fec_recovery(b: Block, from_set: u64, to_set: u64) -> bool {
+    if from_set > to_set || to_set >= b.set_fec_recovered.len() { return false }
+    for set in from_set..=to_set {
+        if b.set_fec_recovered[set] { return true }
+    }
+    false
+}
+
+/// Extracted bincode `Vec<solana_entry::entry::Entry>` bytes (with `count == 0` SIMD-0385
+/// Header/Footer markers skipped and trailing FEC zero padding trimmed to `r.pos()`) alongside
+/// the raw Solana wire transactions parsed from the part.
+pub struct PartEntries {
+    entries_bytes: Vec<u8>
+    txs: Vec<Vec<u8>>
+    entry_count: u64
+}
+
+/// Extracts BOTH the exact trimmed bincode `Vec<Entry>` bytes (`body[0..r.pos()]`, suitable for
+/// bit-for-bit Rust `bincode::deserialize::<Vec<solana_entry::entry::Entry>>`) AND the individual
+/// raw Solana wire transactions from a complete, Merkle-chained closing part spanning
+/// `from_set..=to_set` (supports out-of-order FEC parts whenever `from_set == 0` or
+/// `b.closes[from_set - 1]` is known and Merkle-chained into `from_set`).
+/// Skips `count == 0` SIMD-0385 Header/Footer markers without mutating `b`.
+pub fn Block.extract_part_entries(b: Block, from_set: u64, to_set: u64) -> PartEntries {
+    let empty = PartEntries { entries_bytes: [], txs: [], entry_count: 0 }
+    if from_set > to_set || to_set >= b.have.len() || !b.closes[to_set] { return empty }
+    if from_set > 0 {
+        if !b.closes[from_set - 1] || b.links[from_set] != b.roots[from_set - 1] { return empty }
+    }
     let total_bytes: u64 = 0
     for set in from_set..=to_set {
-        if !b.set_complete(set) { return [] }
-        if set > 0 && b.links[set] != b.roots[set - 1] { return [] }
+        if !b.set_complete(set) { return empty }
+        if set > from_set && b.links[set] != b.roots[set - 1] { return empty }
         for i in 0..SET_SIZE { total_bytes += b.data[set * SET_SIZE + i].len() }
     }
     let body: Vec<u8> = Vec.with_capacity(total_bytes)
@@ -94,27 +140,41 @@ pub fn Block.extract_part_txs(b: Block, from_set: u64, to_set: u64) -> Vec<Vec<u
         for i in 0..SET_SIZE { body.push_bytes(b.data[set * SET_SIZE + i]) }
     }
     let r = std.bytes.Reader.new(body)
-    let .Some(count) = r.u64_le() else { return [] }
-    if count == 0 { return [] }
-    let out: Vec<Vec<u8>> = []
+    let .Some(count) = r.u64_le() else { return empty }
+    if count == 0 { return empty }
+    let txs: Vec<Vec<u8>> = []
     let signed: Vec<Signed> = []
     for _ in 0..count {
-        let .Some(_) = r.u64_le() else { return [] }
-        let .Some(_) = read_key(mut r) else { return [] }
-        let .Some(load) = r.u64_le() else { return [] }
+        let .Some(_) = r.u64_le() else { return empty }
+        let .Some(_) = read_key(mut r) else { return empty }
+        let .Some(load) = r.u64_le() else { return empty }
         for _ in 0..load {
             let start = r.pos()
-            let .Some(_) = read_transaction(mut r, mut signed) else { return [] }
+            let .Some(_) = read_transaction(mut r, mut signed) else { return empty }
             let end = r.pos()
-            out.push(body[start..end].to_vec())
+            txs.push(body[start..end].to_vec())
         }
     }
-    out
+    let trimmed_len = r.pos()
+    PartEntries {
+        entries_bytes: body[0..trimmed_len].to_vec()
+        txs: move txs
+        entry_count: count
+    }
+}
+
+/// Backward-compatible helper returning only the extracted raw wire transactions for `from_set..=to_set`.
+pub fn Block.extract_part_txs(b: Block, from_set: u64, to_set: u64) -> Vec<Vec<u8>> {
+    b.extract_part_entries(from_set, to_set).txs
 }
 
 /// What became of a shred. A wrong one is not from this leader, or the leader contradicts itself.
 @derive(Copy, Eq, Show)
 pub enum Taken { New, Known, Wrong }
+
+priv fn block_clock_now_ns() -> u64 {
+    std.perf.now_ns()
+}
 
 priv fn Block.ensure_set(mut b: Block, set: u64) {
     while b.have.len() <= set {
@@ -123,16 +183,14 @@ priv fn Block.ensure_set(mut b: Block, set: u64) {
         b.have.push(0)
         b.closes.push(false)
         b.fec.push(.None)
+        b.set_fec_recovered.push(false)
         for _ in 0..SET_SIZE { b.data.push([]) }
         b.missing += SET_SIZE
     }
 }
 
-/// Lets a data shred in. The first shred of a set has to carry the leader's signature, the others
-/// the same Merkle root. If coding shreds are already cached for this set and `data + coding >= 32`,
-/// immediately runs GF(2^8) Reed-Solomon recovery for any remaining missing data shreds and adds the
-/// recovered count to `b.fec_recovered`.
-pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
+/// Lets a data shred in using an optional caller-held `FecCache` (borrowed, zero copy).
+pub fn Block.take_cached(mut b: Block, s: Shred, bytes: [u8], cache: FecCache) -> Taken {
     if s.slot != b.slot { return .Wrong }
     let set = s.index / SET_SIZE
     let opens = set >= b.have.len() || (b.have[set] == 0 && b.fec[set] is .None)
@@ -175,7 +233,7 @@ pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
             let can_recover = fs.has_coding_meta && fs.data_count + fs.coding_count >= SET_SIZE
             b.fec[set] = .Some(move fs)
             if can_recover {
-                b.fec_recovered += b.try_recover_set(set)
+                b.fec_recovered += b.try_recover_set(set, cache)
             }
         } else {
             b.fec[set] = .Some(move fs)
@@ -184,10 +242,18 @@ pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
     .New
 }
 
-/// Lets a Merkle-authenticated Reed-Solomon coding shred (`0x66` / `0x76`) in and triggers
-/// immediate GF(2^8) erasure recovery once `data + coding >= 32` for that FEC set.
-/// Returns `(Taken, recovered_data_shreds)`.
-pub fn Block.take_coding(mut b: Block, cs: CodingShred, bytes: [u8]) -> (Taken, u64) {
+/// Lets a data shred in. The first shred of a set has to carry the leader's signature, the others
+/// the same Merkle root. If coding shreds are already cached for this set and `data + coding >= 32`,
+/// immediately runs GF(2^8) Reed-Solomon recovery for any remaining missing data shreds and adds the
+/// recovered count to `b.fec_recovered`.
+pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
+    let cache = FecCache.new()
+    b.take_cached(s, bytes, cache)
+}
+
+/// Lets a Merkle-authenticated Reed-Solomon coding shred (`0x66` / `0x76`) in using a reusable
+/// `FecCache` and triggers immediate GF(2^8) erasure recovery once `data + coding >= 32`.
+pub fn Block.take_coding_cached(mut b: Block, cs: CodingShred, bytes: [u8], cache: FecCache) -> (Taken, u64) {
     if cs.slot != b.slot || cs.num_data != SET_SIZE || cs.num_coding == 0 || cs.num_coding > FEC_MAX_CODING {
         return (.Wrong, 0)
     }
@@ -235,22 +301,31 @@ pub fn Block.take_coding(mut b: Block, cs: CodingShred, bytes: [u8]) -> (Taken, 
     let can_recover = fs.data_count + fs.coding_count >= SET_SIZE
     b.fec[set] = .Some(move fs)
     if can_recover {
-        let recovered = b.try_recover_set(set)
+        let recovered = b.try_recover_set(set, cache)
         return (.New, recovered)
     }
     (.New, 0)
 }
 
+/// Lets a Merkle-authenticated Reed-Solomon coding shred (`0x66` / `0x76`) in and triggers
+/// immediate GF(2^8) erasure recovery once `data + coding >= 32` for that FEC set.
+/// Returns `(Taken, recovered_data_shreds)`.
+pub fn Block.take_coding(mut b: Block, cs: CodingShred, bytes: [u8]) -> (Taken, u64) {
+    b.take_coding_cached(cs, bytes, FecCache.new())
+}
+
 /// Runs pure-Blood GF(2^8) Reed-Solomon erasure recovery on FEC set `set`, verifies the full
 /// 64-leaf Merkle tree against the leader-signed `b.roots[set]`, and commits all recovered data
-/// shreds atomically. Returns the number of newly recovered data shreds (0 on mismatch/failure).
-priv fn Block.try_recover_set(mut b: Block, set: u64) -> u64 {
+/// shreds atomically. Returns the number of newly recovered data shreds (0 on mismatch/failure)
+/// and records `b.last_rs_decode_us`.
+priv fn Block.try_recover_set(mut b: Block, set: u64, cache: FecCache) -> u64 {
     if set >= b.fec.len() || b.set_complete(set) { return 0 }
     let .Some(fs) = b.fec[set].take() else { return 0 }
     if !fs.has_coding_meta || fs.data_count + fs.coding_count < SET_SIZE {
         b.fec[set] = .Some(move fs)
         return 0
     }
+    let t0 = block_clock_now_ns()
     let num_data = SET_SIZE
     let num_coding = fs.num_coding
     let total = num_data + num_coding
@@ -274,7 +349,9 @@ priv fn Block.try_recover_set(mut b: Block, set: u64) -> u64 {
             present.push(false)
         }
     }
-    if !fec_reconstruct(num_data, num_coding, mut shards, mut present, true) {
+    if !fec_reconstruct_with_cache(cache, num_data, num_coding, mut shards, mut present, true) {
+        let t1 = block_clock_now_ns()
+        b.last_rs_decode_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 }
         b.fec[set] = .Some(move fs)
         return 0
     }
@@ -308,6 +385,8 @@ priv fn Block.try_recover_set(mut b: Block, set: u64) -> u64 {
     }
     let root = merkle_root_of_leaves(leaves)
     if root != b.roots[set] {
+        let t1 = block_clock_now_ns()
+        b.last_rs_decode_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 }
         b.fec[set] = .Some(move fs)
         return 0
     }
@@ -330,14 +409,20 @@ priv fn Block.try_recover_set(mut b: Block, set: u64) -> u64 {
             chained,
             root,
         ) else {
+            let t1 = block_clock_now_ns()
+            b.last_rs_decode_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 }
             b.fec[set] = .Some(move fs)
             return 0
         }
         if parent_seen != 0 && s.parent != parent_seen {
+            let t1 = block_clock_now_ns()
+            b.last_rs_decode_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 }
             b.fec[set] = .Some(move fs)
             return 0
         }
         if s.ends_block && set + 1 < b.have.len() {
+            let t1 = block_clock_now_ns()
+            b.last_rs_decode_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 }
             b.fec[set] = .Some(move fs)
             return 0
         }
@@ -347,18 +432,27 @@ priv fn Block.try_recover_set(mut b: Block, set: u64) -> u64 {
 
     // Commit all recovered data shreds atomically and release the FEC scratchpad.
     let recovered: u64 = 0
+    let rec_mask: u32 = 0
     b.parent = parent_seen
     for i in 0..num_data {
         let .Some(s) = parsed[i] else { continue }
         let idx = set * SET_SIZE + i
         let data_len = s.end - DATA_AT
         b.data[idx] = shards[i][(DATA_AT - SEAL_LEN)..(DATA_AT - SEAL_LEN + data_len)].to_vec()
-        b.have[set] |= 1u32 << i.to_u32()
+        let bit = 1u32 << i.to_u32()
+        b.have[set] |= bit
+        rec_mask |= bit
         b.missing -= 1
         if s.ends_part { b.closes[set] = true }
         if s.ends_block { b.ended = true }
         recovered += 1
     }
+    if recovered > 0 && set < b.set_fec_recovered.len() {
+        b.set_fec_recovered[set] = true
+    }
+    b.last_recovered_mask = rec_mask
+    let t1 = block_clock_now_ns()
+    b.last_rs_decode_us = if t1 > t0 { (t1 - t0) / 1000 } else { 0 }
     // `b.fec[set]` remains `.None` (freed) now that the set is 32/32 complete.
     recovered
 }

@@ -1,0 +1,344 @@
+/// Tests for shred-level speculative execution (`SpecSlot`, `BSPEC` v1, SHM rings)
+/// and precomputed Poseidon hot-width (`t = 2, 3, 4, 5`) equivalence.
+namespace svm
+
+priv fn spec_t_hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    out.push_hex_decoded(text)?
+    out
+}
+
+priv fn spec_t_tx_with_sig(payer: Key, steps: [Step], hash: Key, sig_byte: u8) -> Vec<u8> {
+    let raw = draft(payer, steps, hash)
+    for i in 1..65 { raw[i] = sig_byte }
+    raw
+}
+
+priv fn spec_t_confirmed_block_frame(slot: u64, parent: u64, made_ms: u64, last: Key, txs: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out.push_u64_le(made_ms)
+    out.push_u64_le(10)
+    out.push_bytes(last.bytes)
+    out.push_u32_le(txs.len().to_u32())
+    for tx in txs {
+        out.push_u16_le(tx.len().to_u16())
+        out.push_bytes(tx)
+    }
+    out
+}
+
+// ============================================================================
+// 1. Precomputed Poseidon hot-width (`t = 2, 3, 4, 5`) equivalence & speedup
+// ============================================================================
+
+test "precomputed Poseidon hot widths (t=2,3,4,5) match dynamic Grain+MDS bit-for-bit" {
+    let seed_a = spec_t_hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")?
+    let seed_b = spec_t_hex("1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f20")?
+    let seed_c = spec_t_hex("201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201")?
+    let seed_d = spec_t_hex("000000000000000000000000000000000000000000000000000000001eadbe2f")?
+    let all: Vec<Vec<u8>> = [move seed_a, move seed_b, move seed_c, move seed_d]
+
+    for n in 1u64..=4 {
+        let batch: Vec<Vec<u8>> = []
+        for i in 0..n { batch.push(all[i].clone()) }
+
+        // Big-endian parity
+        let .Some(hot_be) = poseidon_hash(batch, false) else { assert false; return }
+        let .Some(dyn_be) = poseidon_hash_dynamic(batch, false) else { assert false; return }
+        assert std.bytes.eq(hot_be, dyn_be)
+
+        // Little-endian parity
+        let .Some(hot_le) = poseidon_hash(batch, true) else { assert false; return }
+        let .Some(dyn_le) = poseidon_hash_dynamic(batch, true) else { assert false; return }
+        assert std.bytes.eq(hot_le, dyn_le)
+    }
+
+    // Verify precomputed path is significantly faster than dynamic Grain LFSR + Cauchy inversion.
+    let pair: Vec<Vec<u8>> = [all[0].clone(), all[1].clone()]
+    let t0 = std.perf.now_ns()
+    for _ in 0..5 {
+        let _ = poseidon_hash_dynamic(pair, false)
+    }
+    let dyn_ns = std.perf.now_ns() - t0
+    let t1 = std.perf.now_ns()
+    for _ in 0..5 {
+        let _ = poseidon_hash(pair, false)
+    }
+    let hot_ns = std.perf.now_ns() - t1
+    assert hot_ns < dyn_ns
+}
+
+// ============================================================================
+// 2. BTAP early frames, Solana bincode entries, and BSPEC v1 round-trip
+// ============================================================================
+
+test "BTAP early frames and BSPEC v1 serialize and deserialize bit-for-bit" {
+    let slot_frame = encode_btap_early_slot(420_000, 419_999)
+    let .Some(.EarlySlot { slot, parent }) = decode_btap_early_frame(slot_frame) else { assert false; return }
+    assert slot == 420_000 && parent == 419_999
+
+    let tx1 = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), SOL)], who(99), 0xaa)
+    let tx2 = spec_t_tx_with_sig(who(2), [sending(who(2), who(1), SOL / 2)], who(99), 0xbb)
+    let entries = encode_solana_entries(16, who(77), [tx1.clone(), tx2.clone()])
+    // Append trailing zero padding as seen in real Solana FEC shreds.
+    let padded = entries.clone()
+    padded.resize_u8(padded.len() + 64, 0)
+    let (decoded_txs, last_hash) = decode_solana_entries(padded)
+    assert decoded_txs.len() == 2 && last_hash == .Some(who(77))
+    assert std.bytes.eq(decoded_txs[0], tx1) && std.bytes.eq(decoded_txs[1], tx2)
+
+    let ee_frame = encode_btap_early_entries(420_000, 419_999, 0, 2, 0x03, 1_111, 2_222, entries)
+    let .Some(.EarlyEntries { slot: s2, parent: p2, from_set, to_set, flags, first_shred_ns, fec_done_ns, entries: got_e }) = decode_btap_early_frame(ee_frame) else {
+        assert false; return
+    }
+    assert s2 == 420_000 && p2 == 419_999 && from_set == 0 && to_set == 2 && flags == 0x03
+    assert first_shred_ns == 1_111 && fec_done_ns == 2_222 && std.bytes.eq(got_e, entries)
+
+    let abort_frame = encode_btap_slot_abort(420_000, 419_999, 9)
+    let .Some(.SlotAbort { slot: sa, parent: pa, reason }) = decode_btap_early_frame(abort_frame) else {
+        assert false; return
+    }
+    assert sa == 420_000 && pa == 419_999 && reason == 9
+
+    // Reject truncated and bad-magic frames cleanly.
+    assert decode_btap_early_frame(b"NOPE00000") is .None
+    assert decode_btap_early_frame(ee_frame.view_of()[0..20]) is .None
+
+    // BSPEC v1 SpecDelta & SpecRollback round-trip.
+    let sig: [u8; 64] = [0x55; 64]
+    let delta_bytes = encode_bspec_v1(BspecFrame {
+        kind: BSPEC_KIND_DELTA,
+        slot: 420_000,
+        parent: 419_999,
+        set_idx: 2,
+        flags: 0x01,
+        fec_done_ns: 2_222,
+        svm_done_ns: 3_333,
+        txs: [SpecTxOut { sig, ok: true, cu: 150, logs: b"Program 11111111111111111111111111111111 success".to_vec() }],
+        accts: [SpecAcctOut { key: who(1), owner: SYSTEM, lamports: 9 * SOL, executable: false, data: [1, 2, 3, 4] }],
+    })
+    assert std.bytes.eq(delta_bytes.view_of()[0..4], b"BSPC") && delta_bytes[4] == 1 && delta_bytes[5] == 1
+    let .Some(d) = decode_bspec_v1(delta_bytes) else { assert false; return }
+    assert d.kind == BSPEC_KIND_DELTA && d.slot == 420_000 && d.parent == 419_999 && d.set_idx == 2 && d.flags == 0x01
+    assert d.fec_done_ns == 2_222 && d.svm_done_ns == 3_333
+    assert d.txs.len() == 1 && d.txs[0].ok && d.txs[0].cu == 150 && d.txs[0].sig[0] == 0x55
+    assert d.accts.len() == 1 && d.accts[0].key == who(1) && d.accts[0].lamports == 9 * SOL && std.bytes.eq(d.accts[0].data, [1, 2, 3, 4])
+
+    let rb_bytes = encode_bspec_v1(BspecFrame {
+        kind: BSPEC_KIND_ROLLBACK,
+        slot: 420_000,
+        parent: 419_999,
+        set_idx: 2,
+        flags: 7,
+        fec_done_ns: 0,
+        svm_done_ns: 4_444,
+        txs: [],
+        accts: [],
+    })
+    assert rb_bytes.len() == 51 && std.bytes.eq(rb_bytes.view_of()[0..4], b"BSPC") && rb_bytes[5] == BSPEC_KIND_ROLLBACK
+    let .Some(rb) = decode_bspec_v1(rb_bytes) else { assert false; return }
+    assert rb.kind == BSPEC_KIND_ROLLBACK && rb.flags == 7 && rb.txs.is_empty() && rb.accts.is_empty()
+}
+
+// ============================================================================
+// 3. SpecSlot speculative execution + contiguous sets + exact atomic rollback
+// ============================================================================
+
+test "SpecSlot executes contiguous EARLY_ENTRIES, emits BSPEC delta, and rolls back 100% atomically on SLOT_ABORT" {
+    let b = small_bank()
+    let w1 = who(1)
+    let w2 = who(2)
+    let w_new = who(95)
+
+    // Pin w1 with explicit changed slot and Bank settings to verify zero metadata corruption after rollback.
+    b.store.put_at(w1, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }, 77)
+    b.store.pin(w1)
+    b.generous = true
+    b.logging = false
+    b.spent = 12_345
+    let pre_slot = b.store.slot
+    let pre_weight = b.store.weight
+    let pre_margin = b.store.margin
+    let pre_heavy = b.store.heavy
+    let pre_nonce = b.nonce
+    let pre_clock = b.store.sysvar(CLOCK) ?? b""
+    let pre_clock_copy = pre_clock.to_vec()
+
+    // Begin speculative slot 101 building on parent 100.
+    assert b.spec_begin(101, 100, 1_700_000_001, who(201)) is .None
+    assert b.has_spec() && b.spec_slot() == .Some((101, 100))
+
+    // Batch 0 (sets 0..=0): w1 sends 3 SOL to brand-new account w_new.
+    let tx1 = spec_t_tx_with_sig(w1, [sending(w1, w_new, 3 * SOL)], who(99), 0x11)
+    let e0 = encode_solana_entries(8, who(210), [tx1])
+    let (rb0, d0_opt) = b.spec_apply_entries(101, 100, 0, 0, 0x01, 50_000, e0, 1_700_000_001, who(201), SPEC_BATCH_BUDGET_NS)
+    assert rb0 is .None
+    let .Some(d0_bytes) = move d0_opt else { assert false; return }
+    let .Some(d0) = decode_bspec_v1(d0_bytes) else { assert false; return }
+    assert d0.kind == BSPEC_KIND_DELTA && d0.slot == 101 && d0.parent == 100 && d0.set_idx == 0 && d0.fec_done_ns == 50_000
+    assert d0.txs.len() == 1 && d0.txs[0].ok && d0.txs[0].cu == 150 && d0.txs[0].sig[0] == 0x11
+    assert d0.accts.len() == 2
+    assert b.store.balance(w1) == 7 * SOL - 5_000 && b.store.balance(w_new) == 3 * SOL
+
+    // Out-of-order set (from_set = 3 when next_set = 1) must be skipped cleanly without mutating state.
+    let tx_gap = spec_t_tx_with_sig(w1, [sending(w1, w2, SOL)], who(99), 0x33)
+    let e_gap = encode_solana_entries(8, who(211), [tx_gap])
+    let (rb_gap, d_gap) = b.spec_apply_entries(101, 100, 3, 3, 0, 55_000, e_gap, 1_700_000_001, who(201), SPEC_BATCH_BUDGET_NS)
+    assert rb_gap is .None && d_gap is .None
+    assert b.store.balance(w2) == 10 * SOL
+
+    // Batch 1 (sets 1..=2): w_new spends 1 SOL to w2 (proves contiguous batch 1 observes batch 0's speculative writes!).
+    let tx2 = spec_t_tx_with_sig(w_new, [sending(w_new, w2, SOL)], who(99), 0x22)
+    let e1 = encode_solana_entries(8, who(212), [tx2])
+    let (rb1, d1_opt) = b.spec_apply_entries(101, 100, 1, 2, 0x02, 60_000, e1, 1_700_000_001, who(201), SPEC_BATCH_BUDGET_NS)
+    assert rb1 is .None
+    let .Some(d1_bytes) = move d1_opt else { assert false; return }
+    let .Some(d1) = decode_bspec_v1(d1_bytes) else { assert false; return }
+    assert d1.kind == BSPEC_KIND_DELTA && d1.set_idx == 2 && d1.txs.len() == 1 && d1.txs[0].ok
+    assert b.store.balance(w_new) == 2 * SOL - 5_000 && b.store.balance(w2) == 11 * SOL
+
+    // SLOT_ABORT -> atomic rollback restores Store & Bank 100% identically to pre-spec state!
+    let .Some(rb_bytes) = b.spec_rollback(5) else { assert false; return }
+    assert !b.has_spec()
+    let .Some(rb) = decode_bspec_v1(rb_bytes) else { assert false; return }
+    assert rb.kind == BSPEC_KIND_ROLLBACK && rb.slot == 101 && rb.parent == 100 && rb.set_idx == 2 && rb.flags == 5
+
+    assert !b.store.knows(w_new)
+    assert b.store.balance(w1) == 10 * SOL && b.store.balance(w2) == 10 * SOL
+    assert b.store.changed(w1) == 77 && b.store.sure(w1)
+    let w1_place = b.store.place(w1)
+    assert w1_place != NO_PLACE && b.store.kept[w1_place].used == FOREVER
+    assert b.store.slot == pre_slot && b.store.weight == pre_weight && b.store.margin == pre_margin && b.store.heavy == pre_heavy
+    assert b.nonce == pre_nonce && b.spent == 12_345 && b.generous && !b.logging
+    let post_clock = b.store.sysvar(CLOCK) ?? b""
+    assert std.bytes.eq(post_clock, pre_clock_copy)
+}
+
+// ============================================================================
+// 4. Confirmed block mismatch rollback & matching confirmed block zero-double-apply
+// ============================================================================
+
+test "Live rolls back speculative overlay on fork-mismatched confirmed block and never double-applies matching block" {
+    let l = calm_live()
+    let rent: Vec<u8> = []
+    rent.push_u64_le(2575)
+    rent.push_u64_le(0x3ff0_0000_0000_0000)
+    rent.push(50)
+    l.bank.store.put(RENT, Account { owner: SYSVAR, lamports: SOL, data: move rent, executable: false })
+    l.bank.store.put(CLOCK, Account { owner: SYSVAR, lamports: SOL, data: Vec.zeroed_u8(40), executable: false })
+    l.bank.store.put(who(1), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+    l.bank.store.put(who(2), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+    l.bank.store.read_sysvars()
+    l.bank.enter(1000, 1_800_000_000, who(200))
+
+    // Speculatively execute slot 1001 (parent 1000): who(1) -> who(2) 4 SOL.
+    let tx_spec = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 4 * SOL)], who(99), 0x41)
+    let e_spec = encode_solana_entries(4, who(201), [tx_spec.clone()])
+    let frames_out = l.handle_btap_early(encode_btap_early_entries(1001, 1000, 0, 0, 0, 100, 200, e_spec))
+    assert frames_out.len() == 1 && frames_out[0].0 == BSPEC_KIND_DELTA
+    assert l.bank.has_spec() && l.bank.store.balance(who(2)) == 14 * SOL
+
+    // Confirmed block arrives for MISMATCHED slot 1002 (parent 1000) with a different transfer (1 SOL)!
+    let tx_conf = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), SOL)], who(99), 0x42)
+    let blk_mismatch = spec_t_confirmed_block_frame(1002, 1000, 1_800_000_001_000, who(202), [tx_conf])
+    assert l.take(blk_mismatch) is .None
+    // Speculative overlay was rolled back AND rollback frame queued; only confirmed 1 SOL transfer applied!
+    assert !l.bank.has_spec() && l.spec_rollbacks == 1 && l.pending_spec_rollbacks.len() == 1
+    let .Some(rb) = decode_bspec_v1(l.pending_spec_rollbacks[0].1) else { assert false; return }
+    assert rb.kind == BSPEC_KIND_ROLLBACK && rb.slot == 1001 && rb.flags == SPEC_ABORT_FORK_MISMATCH
+    assert l.bank.store.balance(who(1)) == 9 * SOL - 5_000 && l.bank.store.balance(who(2)) == 11 * SOL
+    l.pending_spec_rollbacks.clear()
+
+    // Now test MATCHING confirmed block (slot 1003, parent 1002): must rollback overlay cleanly before executing
+    // confirmed block so the 2 SOL transfer is applied ONCE (not twice!) and no fork-mismatch rollback is queued.
+    let tx_match = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 2 * SOL)], who(99), 0x43)
+    let e_match = encode_solana_entries(4, who(203), [tx_match.clone()])
+    let frames_match = l.handle_btap_early(encode_btap_early_entries(1003, 1002, 0, 0, 0, 300, 400, e_match))
+    assert frames_match.len() == 1 && l.bank.store.balance(who(2)) == 13 * SOL
+    let blk_match = spec_t_confirmed_block_frame(1003, 1002, 1_800_000_002_000, who(203), [tx_match])
+    assert l.take(blk_match) is .None
+    assert !l.bank.has_spec() && l.pending_spec_rollbacks.is_empty()
+    assert l.bank.store.balance(who(1)) == 7 * SOL - 10_000 && l.bank.store.balance(who(2)) == 13 * SOL
+}
+
+// ============================================================================
+// 5. End-to-end BSHM v3 SHM reader -> Live.poll_btap_shm -> SpecShmWriter -> BSPEC v1
+// ============================================================================
+
+test "SpecShmWriter and ShmReader stream BTAP early frames into BSPEC v1 frames over BSHM v3 seqlock rings" {
+    provide { std.sys.Host } {
+        let now_ns = std.perf.now_ns()
+        let in_path = "/tmp/blood-svm-test-btap-${now_ns}.ring"
+        let out_path = "/tmp/blood-svm-test-spec-${now_ns}.ring"
+        defer {
+            let _ = try std.sys.Fs.remove(in_path)
+            let _ = try std.sys.Fs.remove(out_path)
+        }
+
+        let btap_writer = SpecShmWriter.open_sized(in_path, 65_536, 0xaaaa_bbbb_0001u64)?
+        defer { let _ = btap_writer.close() }
+        let spec_writer = SpecShmWriter.open_sized(out_path, 65_536, 0xaaaa_bbbb_0002u64)?
+        defer { let _ = spec_writer.close() }
+
+        let .Some(btap_reader) = ShmReader.open(in_path) else { assert false; return }
+        defer btap_reader.close()
+        let .Some(spec_reader) = ShmReader.open(out_path) else { assert false; return }
+        defer spec_reader.close()
+
+        let l = calm_live()
+        let rent: Vec<u8> = []
+        rent.push_u64_le(2575)
+        rent.push_u64_le(0x3ff0_0000_0000_0000)
+        rent.push(50)
+        l.bank.store.put(RENT, Account { owner: SYSVAR, lamports: SOL, data: move rent, executable: false })
+        l.bank.store.put(CLOCK, Account { owner: SYSVAR, lamports: SOL, data: Vec.zeroed_u8(40), executable: false })
+        l.bank.store.put(who(1), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+        l.bank.store.put(who(2), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+        l.bank.store.read_sysvars()
+        l.bank.enter(500, 1_800_000_000, who(200))
+
+        // Publish EARLY_SLOT + EARLY_ENTRIES + SLOT_ABORT into input BSHM ring.
+        let f_slot = encode_btap_early_slot(501, 500)
+        let tx = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 2 * SOL)], who(99), 0x77)
+        let f_entries = encode_btap_early_entries(501, 500, 0, 0, 0x05, 1000, 2000, encode_solana_entries(2, who(205), [tx]))
+        let f_abort = encode_btap_slot_abort(501, 500, 3)
+
+        assert btap_writer.publish(TAP_TYPE_EARLY_SLOT, 501, 1000, f_slot)
+        assert btap_writer.publish(TAP_TYPE_EARLY_ENTRIES, 501, 2000, f_entries)
+        assert btap_writer.publish(TAP_TYPE_SLOT_ABORT, 501, 3000, f_abort)
+
+        let drained = l.poll_btap_shm(mut btap_reader, mut spec_writer)
+        assert drained == 3 && !l.bank.has_spec() && l.bank.store.balance(who(1)) == 10 * SOL && l.bank.store.balance(who(2)) == 10 * SOL
+
+        // Read back the published BSPEC v1 SpecDelta and SpecRollback frames from spec-v1.ring.
+        let .Some(sf0) = spec_reader.try_next() else { assert false; return }
+        assert sf0.frame_type == BSPEC_KIND_DELTA.to_u32() && sf0.slot == 501
+        let .Some(bs0) = decode_bspec_v1(sf0.bytes) else { assert false; return }
+        assert bs0.kind == BSPEC_KIND_DELTA && bs0.flags == 0x05 && bs0.txs.len() == 1 && bs0.txs[0].ok && bs0.accts.len() == 2
+
+        let .Some(sf1) = spec_reader.try_next() else { assert false; return }
+        assert sf1.frame_type == BSPEC_KIND_ROLLBACK.to_u32() && sf1.slot == 501
+        let .Some(bs1) = decode_bspec_v1(sf1.bytes) else { assert false; return }
+        assert bs1.kind == BSPEC_KIND_ROLLBACK && bs1.flags == 3 && bs1.txs.is_empty() && bs1.accts.is_empty()
+        assert spec_reader.try_next() is .None
+    }
+}
+
+test "SpecSlot respects strict per-batch time budget and flags budget exhaustion" {
+    let b = small_bank()
+    let txs: Vec<Vec<u8>> = []
+    for i in 0u8..8 {
+        txs.push(spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 1000)], who(99), 0x80 + i))
+    }
+    let e = encode_solana_entries(4, who(215), txs)
+    // 1 ns budget guarantees budget cutoff after at most the first tx so confirmed blocks are never starved.
+    let (_, d_opt) = b.spec_apply_entries(101, 100, 0, 0, 0x01, 100, e, 1_700_000_001, who(201), 1)
+    let .Some(d_bytes) = move d_opt else { assert false; return }
+    let .Some(d) = decode_bspec_v1(d_bytes) else { assert false; return }
+    assert (d.flags & BSPEC_FLAG_BUDGET_HIT) != 0 && d.txs.len() < 8
+    let _ = b.spec_rollback(0)
+    assert b.store.balance(who(1)) == 10 * SOL && b.store.balance(who(2)) == 10 * SOL
+}

@@ -9,10 +9,11 @@ use crate::rpc::{
 };
 use crate::schedule::{ScheduleManager, ScheduleStatusResponse};
 use crate::snapshot::{run_snapshot_bootstrap, SnapshotConfig};
+use crate::solana::{parse_transaction, parse_upgradeable_programdata_address};
 use crate::types::{
-    decode_pubkey, decode_signature, encode_pubkey, encode_signature, SnapshotProgress,
-    StateStats, StoredAccount, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
-    TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
+    decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
+    SnapshotProgress, StateStats, StoredAccount, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
@@ -24,11 +25,15 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::sync::RwLock;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info, warn};
 
 const MAX_ACCOUNTS_BATCH: usize = 100;
@@ -46,6 +51,100 @@ const JITO_ERR_INVALID_PARAMS: i64 = -32602;
 const JITO_ERR_RATE_LIMITED: i64 = -32097;
 const JITO_ERR_SERVER: i64 = -32000;
 
+const DEFAULT_BLOOD_SVM_BIN: &str = "/opt/bloodclient/svm";
+const TRACE_MAX_CONCURRENCY: usize = 2;
+const TRACE_TIMEOUT: Duration = Duration::from_millis(250);
+const TRACE_REPLAY_BODY_LIMIT: usize = 262_144;
+const TRACE_MAX_TOTAL_ACCOUNT_BYTES: usize = 32 * 1024 * 1024;
+const TRACE_MAX_OVERRIDES: usize = 64;
+const PHYSICS_FRESH_TTL: Duration = Duration::from_millis(500);
+const PHYSICS_STALE_WINDOW: Duration = Duration::from_secs(5);
+const PHYSICS_SLOT_CACHE_TTL: Duration = Duration::from_secs(30);
+const PHYSICS_SLOT_CACHE_CAP: usize = 256;
+
+const TRACE_SYSVARS: [[u8; 32]; 6] = [
+    decode_base58_32("SysvarC1ock11111111111111111111111111111111"),
+    decode_base58_32("SysvarRent111111111111111111111111111111111"),
+    decode_base58_32("SysvarEpochSchedu1e111111111111111111111111"),
+    decode_base58_32("SysvarS1otHashes11111111111111111111111111"),
+    decode_base58_32("SysvarRecentB1ockHashes11111111111111111111"),
+    decode_base58_32("SysvarStakeHistory1111111111111111111111111"),
+];
+
+#[derive(Clone)]
+struct CachedPhysicsBody {
+    body: Bytes,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+struct PhysicsSlotCache {
+    entries: HashMap<u64, CachedPhysicsBody>,
+    fifo: VecDeque<u64>,
+}
+
+/// Shared runtime state for `/v1/physics` SWR caching and bounded local `svm trace` execution.
+pub struct TracePhysicsRuntime {
+    svm_bin: PathBuf,
+    trace_sem: Arc<Semaphore>,
+    trace_timeout: Duration,
+    node_client: reqwest::Client,
+    physics_latest: Arc<parking_lot::RwLock<Option<CachedPhysicsBody>>>,
+    physics_refreshing: Arc<AtomicBool>,
+    physics_by_slot: Arc<parking_lot::RwLock<PhysicsSlotCache>>,
+}
+
+impl TracePhysicsRuntime {
+    pub fn from_env() -> Self {
+        let bin = std::env::var("BLOOD_SVM_BIN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_BLOOD_SVM_BIN.to_string());
+        Self::with_config(PathBuf::from(bin), TRACE_MAX_CONCURRENCY, TRACE_TIMEOUT)
+    }
+
+    pub fn with_config(svm_bin: PathBuf, max_concurrency: usize, trace_timeout: Duration) -> Self {
+        let node_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(300))
+            .timeout(Duration::from_millis(1_500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            svm_bin,
+            trace_sem: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            trace_timeout,
+            node_client,
+            physics_latest: Arc::new(parking_lot::RwLock::new(None)),
+            physics_refreshing: Arc::new(AtomicBool::new(false)),
+            physics_by_slot: Arc::new(parking_lot::RwLock::new(PhysicsSlotCache::default())),
+        }
+    }
+
+    pub fn svm_bin(&self) -> &std::path::Path {
+        &self.svm_bin
+    }
+
+    fn insert_slot_physics(&self, slot: u64, body: Bytes) {
+        let mut cache = self.physics_by_slot.write();
+        if !cache.entries.contains_key(&slot) {
+            if cache.entries.len() >= PHYSICS_SLOT_CACHE_CAP {
+                if let Some(evicted) = cache.fifo.pop_front() {
+                    cache.entries.remove(&evicted);
+                }
+            }
+            cache.fifo.push_back(slot);
+        }
+        cache.entries.insert(
+            slot,
+            CachedPhysicsBody {
+                body,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+}
+
 /// Shared application state for the Level 3 Blood State HTTP server.
 pub struct AppState {
     pub db: Arc<StateDb>,
@@ -57,6 +156,7 @@ pub struct AppState {
     pub snapshot_progress: Arc<RwLock<SnapshotProgress>>,
     pub snapshot_active: Arc<AtomicBool>,
     pub snapshot_config: SnapshotConfig,
+    pub trace: Arc<TracePhysicsRuntime>,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,6 +291,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/block/:slot",
             get(handle_v1_block).options(handle_rpc_options),
         )
+        .route("/v1/shreds", get(handle_v1_shreds).options(handle_rpc_options))
+        .route(
+            "/v1/spec/status",
+            get(handle_v1_spec_status).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/physics",
+            get(handle_v1_physics).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/physics/:slot",
+            get(handle_v1_physics_slot).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/trace/:sig",
+            get(handle_v1_trace_sig).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/trace/replay",
+            post(handle_v1_trace_replay)
+                .options(handle_rpc_options)
+                .layer(DefaultBodyLimit::max(TRACE_REPLAY_BODY_LIMIT)),
+        )
         .route("/state/v1/slot", get(handle_v1_slot).options(handle_rpc_options))
         .route(
             "/state/v1/blockhash",
@@ -217,6 +340,32 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/state/v1/block/:slot",
             get(handle_v1_block).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/shreds",
+            get(handle_v1_shreds).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/spec/status",
+            get(handle_v1_spec_status).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/physics",
+            get(handle_v1_physics).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/physics/:slot",
+            get(handle_v1_physics_slot).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/trace/:sig",
+            get(handle_v1_trace_sig).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/trace/replay",
+            post(handle_v1_trace_replay)
+                .options(handle_rpc_options)
+                .layer(DefaultBodyLimit::max(TRACE_REPLAY_BODY_LIMIT)),
         )
         .route("/state/health", get(handle_health))
         .route("/state/schedule", get(handle_get_schedule))
@@ -1031,6 +1180,1137 @@ async fn handle_v1_block(
         .await
 }
 
+fn cors_json_response(
+    status: StatusCode,
+    cache_control: &'static str,
+    cache_state: Option<&'static str>,
+    body: impl Into<axum::body::Body>,
+) -> Response {
+    let mut builder = axum::http::Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::CACHE_CONTROL, cache_control)
+        .header(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+            "GET, POST, OPTIONS",
+        )
+        .header(
+            axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Content-Type, Authorization, X-Send-Key",
+        );
+    if let Some(cs) = cache_state {
+        builder = builder.header("x-blood-cache", cs);
+    }
+    builder
+        .body(body.into())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_v1_shreds(State(state): State<Arc<AppState>>) -> Response {
+    let snap = state.hub.shred_stats_snapshot();
+    match serde_json::to_vec(&snap) {
+        Ok(bytes) => cors_json_response(
+            StatusCode::OK,
+            "public, max-age=1, stale-while-revalidate=2",
+            None,
+            bytes,
+        ),
+        Err(e) => cors_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("failed to serialize shreds: {e}") })
+                .to_string(),
+        ),
+    }
+}
+
+async fn handle_v1_spec_status(State(state): State<Arc<AppState>>) -> Response {
+    let snap = state.hub.spec_status_snapshot();
+    match serde_json::to_vec(&snap) {
+        Ok(bytes) => cors_json_response(StatusCode::OK, "no-store", None, bytes),
+        Err(e) => cors_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": format!("failed to serialize spec status: {e}") })
+                .to_string(),
+        ),
+    }
+}
+
+async fn fetch_node_physics_raw(
+    client: &reqwest::Client,
+    node_url: &str,
+    send_key: &str,
+    path: &str,
+) -> Result<(StatusCode, Bytes), String> {
+    let base = node_url.trim_end_matches('/');
+    if base.is_empty() {
+        return Err("NODE_URL is not configured".to_string());
+    }
+    let url = format!("{base}{path}");
+    let mut req = client.get(&url);
+    if !send_key.is_empty() {
+        req = req.header("X-Send-Key", send_key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("failed to query blood-node {path}: {e}"))?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading blood-node {path} body: {e}"))?;
+    Ok((status, body))
+}
+
+async fn get_physics_overview_cached(state: &Arc<AppState>) -> Result<(Bytes, &'static str), (StatusCode, String)> {
+    let node_url = state.rpc.node_url();
+    if node_url.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NODE_URL is not configured for /v1/physics".to_string(),
+        ));
+    }
+
+    if let Some(entry) = state.trace.physics_latest.read().clone() {
+        let age = entry.fetched_at.elapsed();
+        if age <= PHYSICS_FRESH_TTL {
+            return Ok((entry.body, "HIT"));
+        }
+        if age <= PHYSICS_STALE_WINDOW {
+            if state
+                .trace
+                .physics_refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let client = state.trace.node_client.clone();
+                let url = node_url.to_string();
+                let key = state.send_key.clone();
+                let cache = Arc::clone(&state.trace.physics_latest);
+                let flag = Arc::clone(&state.trace.physics_refreshing);
+                tokio::spawn(async move {
+                    if let Ok((StatusCode::OK, body)) =
+                        fetch_node_physics_raw(&client, &url, &key, "/physics").await
+                    {
+                        *cache.write() = Some(CachedPhysicsBody {
+                            body,
+                            fetched_at: Instant::now(),
+                        });
+                    }
+                    flag.store(false, Ordering::Release);
+                });
+            }
+            return Ok((entry.body, "STALE"));
+        }
+    }
+
+    match fetch_node_physics_raw(&state.trace.node_client, node_url, &state.send_key, "/physics")
+        .await
+    {
+        Ok((StatusCode::OK, body)) => {
+            *state.trace.physics_latest.write() = Some(CachedPhysicsBody {
+                body: body.clone(),
+                fetched_at: Instant::now(),
+            });
+            Ok((body, "MISS"))
+        }
+        Ok((status, body)) => Err((
+            if status.is_client_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            format!(
+                "blood-node /physics returned {}: {}",
+                status.as_u16(),
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            ),
+        )),
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, msg)),
+    }
+}
+
+fn find_slot_in_physics_overview(overview_bytes: &[u8], target_slot: u64) -> Option<Value> {
+    let val: Value = serde_json::from_slice(overview_bytes).ok()?;
+    let candidates = val
+        .get("slots")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("recent").and_then(Value::as_array))
+        .or_else(|| val.as_array())?;
+    for item in candidates {
+        if item.get("slot").and_then(Value::as_u64) == Some(target_slot) {
+            return Some(item.clone());
+        }
+    }
+    None
+}
+
+async fn fetch_slot_physics_bytes(
+    state: &Arc<AppState>,
+    slot: u64,
+) -> Result<(Bytes, &'static str), (StatusCode, String)> {
+    if let Some(entry) = state.trace.physics_by_slot.read().entries.get(&slot).cloned() {
+        if entry.fetched_at.elapsed() <= PHYSICS_SLOT_CACHE_TTL {
+            return Ok((entry.body, "HIT"));
+        }
+    }
+
+    let node_url = state.rpc.node_url();
+    if node_url.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NODE_URL is not configured for /v1/physics/:slot".to_string(),
+        ));
+    }
+
+    let path = format!("/physics/{slot}");
+    match fetch_node_physics_raw(&state.trace.node_client, node_url, &state.send_key, &path).await {
+        Ok((StatusCode::OK, body)) => {
+            state.trace.insert_slot_physics(slot, body.clone());
+            Ok((body, "MISS"))
+        }
+        Ok((StatusCode::NOT_FOUND, _)) => {
+            // Fallback: check overview `/physics` SWR cache in case node exposes slot history there.
+            if let Ok((overview, _)) = get_physics_overview_cached(state).await {
+                if let Some(found) = find_slot_in_physics_overview(&overview, slot) {
+                    if let Ok(vec) = serde_json::to_vec(&found) {
+                        let bytes = Bytes::from(vec);
+                        state.trace.insert_slot_physics(slot, bytes.clone());
+                        return Ok((bytes, "MISS"));
+                    }
+                }
+            }
+            Err((
+                StatusCode::NOT_FOUND,
+                format!("slot physics not found for slot {slot}"),
+            ))
+        }
+        Ok((status, body)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "blood-node {path} returned {}: {}",
+                status.as_u16(),
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            ),
+        )),
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, msg)),
+    }
+}
+
+async fn fetch_slot_physics_optional_json(state: &Arc<AppState>, slot: u64) -> Option<Value> {
+    if slot == 0 || state.rpc.node_url().is_empty() {
+        return None;
+    }
+    let (bytes, _) = fetch_slot_physics_bytes(state, slot).await.ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+async fn handle_v1_physics(State(state): State<Arc<AppState>>) -> Response {
+    match get_physics_overview_cached(&state).await {
+        Ok((body, cache_state)) => cors_json_response(
+            StatusCode::OK,
+            "public, max-age=1, stale-while-revalidate=3",
+            Some(cache_state),
+            body,
+        ),
+        Err((status, msg)) => cors_json_response(
+            status,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": msg }).to_string(),
+        ),
+    }
+}
+
+async fn handle_v1_physics_slot(
+    State(state): State<Arc<AppState>>,
+    Path(slot_str): Path<String>,
+) -> Response {
+    let Ok(slot) = slot_str.parse::<u64>() else {
+        return cors_json_response(
+            StatusCode::BAD_REQUEST,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": "invalid slot number" }).to_string(),
+        );
+    };
+
+    match fetch_slot_physics_bytes(&state, slot).await {
+        Ok((body, cache_state)) => cors_json_response(
+            StatusCode::OK,
+            "public, max-age=10, stale-while-revalidate=60",
+            Some(cache_state),
+            body,
+        ),
+        Err((status, msg)) => cors_json_response(
+            status,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": msg }).to_string(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-RPC Local SVM Transaction Tracer (`GET /v1/trace/:sig`, `POST /v1/trace/replay`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceAccountOverride {
+    pubkey: String,
+    #[serde(default)]
+    lamports: u64,
+    owner: String,
+    #[serde(default)]
+    executable: bool,
+    #[serde(default)]
+    rent_epoch: u64,
+    #[serde(default)]
+    data_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceWindowRequest {
+    #[serde(default)]
+    from: Option<u64>,
+    #[serde(default)]
+    to: Option<u64>,
+    #[serde(default, alias = "max_steps")]
+    max_steps: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceSigQuery {
+    #[serde(default)]
+    from: Option<u64>,
+    #[serde(default)]
+    to: Option<u64>,
+    #[serde(default, alias = "max_steps")]
+    max_steps: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceReplayRequest {
+    #[serde(default, alias = "tx", alias = "tx_base64")]
+    transaction: Option<String>,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    slot: Option<u64>,
+    #[serde(default)]
+    state_mode: Option<String>,
+    #[serde(default)]
+    window: Option<TraceWindowRequest>,
+    #[serde(default)]
+    account_overrides: Vec<TraceAccountOverride>,
+}
+
+#[derive(Debug, Serialize)]
+struct SvmTraceWindowJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_steps: Option<u64>,
+}
+
+/// Exact account object schema read by `svm/trace.blood::trace_json_cli`.
+#[derive(Debug, Serialize)]
+struct TraceRequestAccount {
+    pubkey: String,
+    lamports: u64,
+    owner: String,
+    executable: bool,
+    data: String,
+}
+
+/// Exact stdin JSON schema read by `svm/trace.blood::trace_json_cli`.
+#[derive(Debug, Serialize)]
+struct SvmTraceStdinRequest {
+    tx: String,
+    slot: u64,
+    block_time: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<SvmTraceWindowJson>,
+    accounts: Vec<TraceRequestAccount>,
+}
+
+struct PreparedTraceInput {
+    slot: u64,
+    signature: String,
+    state_mode: &'static str,
+    accounts_loaded: usize,
+    program_data_loaded: usize,
+    alt_tables_loaded: usize,
+    stdin_json: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_trace_from_db(
+    db: &StateDb,
+    raw_tx: Vec<u8>,
+    slot: u64,
+    block_time: i64,
+    signature_hint: Option<String>,
+    is_historical_from_db: bool,
+    explicit_state_mode: Option<&str>,
+    window: Option<SvmTraceWindowJson>,
+    overrides: Vec<([u8; 32], StoredAccount)>,
+) -> Result<PreparedTraceInput, (StatusCode, String)> {
+    let parsed = parse_transaction(&raw_tx, db).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "failed to parse Solana wire transaction".to_string(),
+        )
+    })?;
+
+    let signature = signature_hint.unwrap_or_else(|| {
+        parsed
+            .signatures
+            .first()
+            .map(encode_signature)
+            .unwrap_or_default()
+    });
+
+    // 1. Collect all unique referenced pubkeys: static + ALT-resolved + ALT tables + core sysvars.
+    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(parsed.all_keys.len() + parsed.lookups.len() + TRACE_SYSVARS.len());
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(parsed.all_keys.len() + 16);
+    for &k in &parsed.all_keys {
+        if seen.insert(k) {
+            keys.push(k);
+        }
+    }
+    let alt_tables_loaded = parsed.lookups.len();
+    for lk in &parsed.lookups {
+        if seen.insert(lk.account_key) {
+            keys.push(lk.account_key);
+        }
+    }
+    let sysvar_set: HashSet<[u8; 32]> = TRACE_SYSVARS.iter().copied().collect();
+    for &sv in &TRACE_SYSVARS {
+        if seen.insert(sv) {
+            keys.push(sv);
+        }
+    }
+
+    // 2. Batch-load all referenced accounts straight from local RocksDB / HotAccountCache (0 RPC!).
+    let loaded_primary = db.multi_get_accounts_arc(&keys).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("StateDb multi_get error: {e}"),
+        )
+    })?;
+
+    let mut account_map: HashMap<[u8; 32], StoredAccount> = HashMap::with_capacity(keys.len() + 8);
+    let mut programdata_keys: Vec<[u8; 32]> = Vec::new();
+    let mut programdata_seen: HashSet<[u8; 32]> = HashSet::new();
+
+    for (key, maybe_acct) in keys.iter().zip(loaded_primary.into_iter()) {
+        if let Some(acct_arc) = maybe_acct {
+            if let Some(pd_key) = parse_upgradeable_programdata_address(&acct_arc) {
+                if !seen.contains(&pd_key) && programdata_seen.insert(pd_key) {
+                    programdata_keys.push(pd_key);
+                }
+            }
+            account_map.insert(*key, (*acct_arc).clone());
+        }
+    }
+
+    // 3. Batch-load BPFLoaderUpgradeable ProgramData ELF accounts straight from local RocksDB (0 RPC!).
+    let mut program_data_loaded = 0usize;
+    if !programdata_keys.is_empty() {
+        let loaded_pd = db.multi_get_accounts_arc(&programdata_keys).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("StateDb ProgramData load error: {e}"),
+            )
+        })?;
+        for (pd_key, maybe_pd) in programdata_keys.into_iter().zip(loaded_pd.into_iter()) {
+            if let Some(pd_arc) = maybe_pd {
+                program_data_loaded += 1;
+                account_map.insert(pd_key, (*pd_arc).clone());
+            }
+        }
+    }
+
+    // 4. Apply any caller-supplied account overrides (POST /v1/trace/replay).
+    let has_overrides = !overrides.is_empty();
+    for (k, acct) in overrides {
+        account_map.insert(k, acct);
+    }
+
+    // 5. Determine explicit `stateMode: "pre_state" | "tip_replay"`.
+    let state_mode: &'static str = match explicit_state_mode {
+        Some("pre_state") => "pre_state",
+        Some("tip_replay") => "tip_replay",
+        _ if !is_historical_from_db => "pre_state",
+        _ if has_overrides => "pre_state",
+        _ => {
+            // Historical tx replayed from StateDb: if any referenced non-sysvar account was
+            // updated at or after `slot`, RocksDB holds post-tx/tip state -> `tip_replay`.
+            let any_post_or_tip = parsed.all_keys.iter().any(|k| {
+                !sysvar_set.contains(k)
+                    && account_map
+                        .get(k)
+                        .is_some_and(|a| a.slot >= slot)
+            });
+            if any_post_or_tip {
+                "tip_replay"
+            } else {
+                "pre_state"
+            }
+        }
+    };
+
+    // 6. Build compact JSON trace payload bounded by TRACE_MAX_TOTAL_ACCOUNT_BYTES.
+    let mut total_data_bytes = 0usize;
+    let mut accounts_out: Vec<TraceRequestAccount> = Vec::with_capacity(account_map.len());
+    let mut ordered_keys: Vec<[u8; 32]> = account_map.keys().copied().collect();
+    ordered_keys.sort_unstable();
+    for k in ordered_keys {
+        let acct = &account_map[&k];
+        total_data_bytes = total_data_bytes.saturating_add(acct.data.len());
+        if total_data_bytes > TRACE_MAX_TOTAL_ACCOUNT_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "referenced accounts + ProgramData ELFs exceed 32 MiB trace cap".to_string(),
+            ));
+        }
+        accounts_out.push(TraceRequestAccount {
+            pubkey: encode_pubkey(&k),
+            lamports: acct.lamports,
+            owner: encode_pubkey(&acct.owner),
+            executable: acct.executable,
+            data: base64::engine::general_purpose::STANDARD.encode(&acct.data),
+        });
+    }
+
+    let parent_hash = db
+        .get_block(slot)
+        .ok()
+        .flatten()
+        .and_then(|blk| db.get_block(blk.parent_slot).ok().flatten())
+        .map(|parent_blk| parent_blk.blockhash)
+        .filter(|bh| !bh.is_empty());
+
+    let accounts_loaded = accounts_out.len();
+    let req_obj = SvmTraceStdinRequest {
+        tx: base64::engine::general_purpose::STANDARD.encode(&raw_tx),
+        slot,
+        block_time: block_time.max(0) as u64,
+        parent_hash,
+        window,
+        accounts: accounts_out,
+    };
+    let stdin_json = serde_json::to_vec(&req_obj).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to encode trace request JSON: {e}"),
+        )
+    })?;
+
+    Ok(PreparedTraceInput {
+        slot,
+        signature,
+        state_mode,
+        accounts_loaded,
+        program_data_loaded,
+        alt_tables_loaded,
+        stdin_json,
+    })
+}
+
+async fn execute_svm_trace(
+    state: &Arc<AppState>,
+    prepared: PreparedTraceInput,
+    cache_control: &'static str,
+) -> Response {
+    let slot_physics_fut = fetch_slot_physics_optional_json(state, prepared.slot);
+
+    let Ok(_permit) = Arc::clone(&state.trace.trace_sem).try_acquire_owned() else {
+        let slot_physics = slot_physics_fut.await;
+        return cors_json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "no-store",
+            None,
+            serde_json::json!({
+                "ok": false,
+                "error": "svm trace concurrency limit reached (max 2 in-flight)",
+                "signature": prepared.signature,
+                "slot": prepared.slot,
+                "stateMode": prepared.state_mode,
+                "slotPhysics": slot_physics,
+                "accountsLoaded": prepared.accounts_loaded,
+                "programDataLoaded": prepared.program_data_loaded,
+                "altTablesLoaded": prepared.alt_tables_loaded,
+            })
+            .to_string(),
+        );
+    };
+
+    let started = Instant::now();
+    let svm_bin = state.trace.svm_bin.clone();
+    let timeout_dur = state.trace.trace_timeout;
+
+    let spawn_res = tokio::process::Command::new(&svm_bin)
+        .arg("trace")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            let slot_physics = slot_physics_fut.await;
+            return cors_json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("svm trace binary unavailable: {e}"),
+                    "binary": svm_bin.display().to_string(),
+                    "signature": prepared.signature,
+                    "slot": prepared.slot,
+                    "stateMode": prepared.state_mode,
+                    "slotPhysics": slot_physics,
+                    "accountsLoaded": prepared.accounts_loaded,
+                    "programDataLoaded": prepared.program_data_loaded,
+                    "altTablesLoaded": prepared.alt_tables_loaded,
+                })
+                .to_string(),
+            );
+        }
+    };
+
+    let stdin_payload = prepared.stdin_json;
+    let exec_fut = async move {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(&stdin_payload).await {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(format!("failed writing trace request to svm stdin: {e}"));
+                }
+            }
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("failed waiting for svm trace process: {e}"))
+    };
+
+    let (trace_res, slot_physics) = tokio::join!(
+        tokio::time::timeout(timeout_dur, exec_fut),
+        slot_physics_fut
+    );
+    let exec_ms = started.elapsed().as_millis() as u64;
+
+    match trace_res {
+        Err(_) => cors_json_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "no-store",
+            None,
+            serde_json::json!({
+                "ok": false,
+                "error": format!("svm trace timed out after {}ms", timeout_dur.as_millis()),
+                "signature": prepared.signature,
+                "slot": prepared.slot,
+                "stateMode": prepared.state_mode,
+                "slotPhysics": slot_physics,
+                "accountsLoaded": prepared.accounts_loaded,
+                "programDataLoaded": prepared.program_data_loaded,
+                "altTablesLoaded": prepared.alt_tables_loaded,
+                "execMs": exec_ms,
+            })
+            .to_string(),
+        ),
+        Ok(Err(msg)) => cors_json_response(
+            StatusCode::BAD_GATEWAY,
+            "no-store",
+            None,
+            serde_json::json!({
+                "ok": false,
+                "error": msg,
+                "signature": prepared.signature,
+                "slot": prepared.slot,
+                "stateMode": prepared.state_mode,
+                "slotPhysics": slot_physics,
+                "accountsLoaded": prepared.accounts_loaded,
+                "programDataLoaded": prepared.program_data_loaded,
+                "altTablesLoaded": prepared.alt_tables_loaded,
+                "execMs": exec_ms,
+            })
+            .to_string(),
+        ),
+        Ok(Ok(output)) if !output.status.success() => {
+            let stderr_snip: String = String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(400)
+                .collect();
+            cors_json_response(
+                StatusCode::BAD_GATEWAY,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!(
+                        "svm trace exited with status {}{}",
+                        output.status,
+                        if stderr_snip.is_empty() { String::new() } else { format!(": {stderr_snip}") }
+                    ),
+                    "signature": prepared.signature,
+                    "slot": prepared.slot,
+                    "stateMode": prepared.state_mode,
+                    "slotPhysics": slot_physics,
+                    "accountsLoaded": prepared.accounts_loaded,
+                    "programDataLoaded": prepared.program_data_loaded,
+                    "altTablesLoaded": prepared.alt_tables_loaded,
+                    "execMs": exec_ms,
+                })
+                .to_string(),
+            )
+        }
+        Ok(Ok(output)) => match serde_json::from_slice::<Value>(&output.stdout) {
+            Ok(Value::Object(mut obj)) => {
+                // Preserve `svm trace` execution `ok` if explicitly present (default true);
+                // also expose camelCase `unitsConsumed` / `totalCu` aliases alongside `units_consumed`.
+                if !obj.contains_key("ok") {
+                    obj.insert("ok".to_string(), Value::Bool(true));
+                }
+                if let Some(cu) = obj.get("units_consumed").and_then(Value::as_u64) {
+                    obj.entry("unitsConsumed".to_string())
+                        .or_insert_with(|| Value::from(cu));
+                    obj.entry("totalCu".to_string())
+                        .or_insert_with(|| Value::from(cu));
+                }
+                obj.insert(
+                    "signature".to_string(),
+                    Value::String(prepared.signature),
+                );
+                obj.insert("slot".to_string(), Value::from(prepared.slot));
+                obj.insert(
+                    "stateMode".to_string(),
+                    Value::String(prepared.state_mode.to_string()),
+                );
+                obj.insert(
+                    "slotPhysics".to_string(),
+                    slot_physics.unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "accountsLoaded".to_string(),
+                    Value::from(prepared.accounts_loaded),
+                );
+                obj.insert(
+                    "programDataLoaded".to_string(),
+                    Value::from(prepared.program_data_loaded),
+                );
+                obj.insert(
+                    "altTablesLoaded".to_string(),
+                    Value::from(prepared.alt_tables_loaded),
+                );
+                obj.insert("execMs".to_string(), Value::from(exec_ms));
+                cors_json_response(
+                    StatusCode::OK,
+                    cache_control,
+                    None,
+                    Value::Object(obj).to_string(),
+                )
+            }
+            Ok(other) => cors_json_response(
+                StatusCode::OK,
+                cache_control,
+                None,
+                serde_json::json!({
+                    "ok": true,
+                    "signature": prepared.signature,
+                    "slot": prepared.slot,
+                    "stateMode": prepared.state_mode,
+                    "slotPhysics": slot_physics,
+                    "accountsLoaded": prepared.accounts_loaded,
+                    "programDataLoaded": prepared.program_data_loaded,
+                    "altTablesLoaded": prepared.alt_tables_loaded,
+                    "execMs": exec_ms,
+                    "trace": other,
+                })
+                .to_string(),
+            ),
+            Err(e) => cors_json_response(
+                StatusCode::BAD_GATEWAY,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("svm trace returned invalid JSON: {e}"),
+                    "signature": prepared.signature,
+                    "slot": prepared.slot,
+                    "stateMode": prepared.state_mode,
+                    "slotPhysics": slot_physics,
+                    "accountsLoaded": prepared.accounts_loaded,
+                    "programDataLoaded": prepared.program_data_loaded,
+                    "altTablesLoaded": prepared.alt_tables_loaded,
+                    "execMs": exec_ms,
+                })
+                .to_string(),
+            ),
+        },
+    }
+}
+
+async fn handle_v1_trace_sig(
+    State(state): State<Arc<AppState>>,
+    Path(sig_str): Path<String>,
+    Query(q): Query<TraceSigQuery>,
+) -> Response {
+    let Some(sig_bytes) = decode_signature(&sig_str) else {
+        return cors_json_response(
+            StatusCode::BAD_REQUEST,
+            "no-store",
+            None,
+            serde_json::json!({ "ok": false, "error": "invalid base58 transaction signature" })
+                .to_string(),
+        );
+    };
+
+    let window = if q.from.is_some() || q.to.is_some() || q.max_steps.is_some() {
+        Some(SvmTraceWindowJson {
+            from: q.from,
+            to: q.to,
+            max_steps: q.max_steps,
+        })
+    } else {
+        None
+    };
+
+    let db = Arc::clone(&state.db);
+    let sig_clone = sig_str.clone();
+    let prep_res = tokio::task::spawn_blocking(move || {
+        let tx = db
+            .get_tx(&sig_bytes)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("StateDb error: {e}")))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "transaction not found in local StateDb".to_string(),
+                )
+            })?;
+        prepare_trace_from_db(
+            db.as_ref(),
+            tx.raw,
+            tx.slot,
+            tx.block_time,
+            Some(sig_clone),
+            true,
+            None,
+            window,
+            Vec::new(),
+        )
+    })
+    .await;
+
+    let prepared = match prep_res {
+        Ok(Ok(p)) => p,
+        Ok(Err((status, msg))) => {
+            return cors_json_response(
+                status,
+                "no-store",
+                None,
+                serde_json::json!({ "ok": false, "error": msg }).to_string(),
+            );
+        }
+        Err(e) => {
+            return cors_json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "no-store",
+                None,
+                serde_json::json!({ "ok": false, "error": format!("trace prepare task failed: {e}") })
+                    .to_string(),
+            );
+        }
+    };
+
+    execute_svm_trace(&state, prepared, "public, max-age=5, stale-while-revalidate=30").await
+}
+
+async fn handle_v1_trace_replay(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let req: TraceReplayRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return cors_json_response(
+                StatusCode::BAD_REQUEST,
+                "no-store",
+                None,
+                serde_json::json!({ "ok": false, "error": format!("invalid replay JSON body: {e}") })
+                    .to_string(),
+            );
+        }
+    };
+
+    if req.account_overrides.len() > TRACE_MAX_OVERRIDES {
+        return cors_json_response(
+            StatusCode::BAD_REQUEST,
+            "no-store",
+            None,
+            serde_json::json!({
+                "ok": false,
+                "error": format!("accountOverrides exceeds max {TRACE_MAX_OVERRIDES}")
+            })
+            .to_string(),
+        );
+    }
+
+    if let Some(ref mode) = req.state_mode {
+        if mode != "pre_state" && mode != "tip_replay" {
+            return cors_json_response(
+                StatusCode::BAD_REQUEST,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "stateMode must be \"pre_state\" or \"tip_replay\""
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    let mut parsed_overrides: Vec<([u8; 32], StoredAccount)> =
+        Vec::with_capacity(req.account_overrides.len());
+    let override_slot = req.slot.unwrap_or_else(|| head_slot(state.db.as_ref()));
+    for (idx, ov) in req.account_overrides.into_iter().enumerate() {
+        let Some(pk) = decode_pubkey(&ov.pubkey) else {
+            return cors_json_response(
+                StatusCode::BAD_REQUEST,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid pubkey in accountOverrides[{idx}]")
+                })
+                .to_string(),
+            );
+        };
+        let Some(owner) = decode_pubkey(&ov.owner) else {
+            return cors_json_response(
+                StatusCode::BAD_REQUEST,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid owner in accountOverrides[{idx}]")
+                })
+                .to_string(),
+            );
+        };
+        let data = if ov.data_base64.is_empty() {
+            Vec::new()
+        } else {
+            match base64::engine::general_purpose::STANDARD.decode(&ov.data_base64) {
+                Ok(d) if d.len() <= MAX_SEED_ACCOUNT_DATA => d,
+                Ok(_) => {
+                    return cors_json_response(
+                        StatusCode::BAD_REQUEST,
+                        "no-store",
+                        None,
+                        serde_json::json!({
+                            "ok": false,
+                            "error": format!("dataBase64 exceeds max size in accountOverrides[{idx}]")
+                        })
+                        .to_string(),
+                    );
+                }
+                Err(e) => {
+                    return cors_json_response(
+                        StatusCode::BAD_REQUEST,
+                        "no-store",
+                        None,
+                        serde_json::json!({
+                            "ok": false,
+                            "error": format!("invalid dataBase64 in accountOverrides[{idx}]: {e}")
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        };
+        parsed_overrides.push((
+            pk,
+            StoredAccount {
+                slot: override_slot,
+                lamports: ov.lamports,
+                owner,
+                executable: ov.executable,
+                rent_epoch: ov.rent_epoch,
+                sure: true,
+                stale: false,
+                data,
+            },
+        ));
+    }
+
+    let decoded_raw_tx: Option<Vec<u8>> = match req.transaction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tx_str) => {
+            let enc = req
+                .encoding
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("base64");
+            let bytes = match enc {
+                "base64" => base64::engine::general_purpose::STANDARD
+                    .decode(tx_str)
+                    .map_err(|e| format!("invalid base64 transaction: {e}")),
+                "base58" => bs58::decode(tx_str)
+                    .into_vec()
+                    .map_err(|e| format!("invalid base58 transaction: {e}")),
+                other => Err(format!("unsupported transaction encoding: {other}")),
+            };
+            match bytes {
+                Ok(b) => Some(b),
+                Err(msg) => {
+                    return cors_json_response(
+                        StatusCode::BAD_REQUEST,
+                        "no-store",
+                        None,
+                        serde_json::json!({ "ok": false, "error": msg }).to_string(),
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+
+    let sig_lookup: Option<(String, [u8; 64])> = if decoded_raw_tx.is_none() {
+        let Some(sig_s) = req.signature.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return cors_json_response(
+                StatusCode::BAD_REQUEST,
+                "no-store",
+                None,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "replay request requires either \"transaction\" or \"signature\""
+                })
+                .to_string(),
+            );
+        };
+        let Some(sig_b) = decode_signature(sig_s) else {
+            return cors_json_response(
+                StatusCode::BAD_REQUEST,
+                "no-store",
+                None,
+                serde_json::json!({ "ok": false, "error": "invalid base58 signature" }).to_string(),
+            );
+        };
+        Some((sig_s.to_string(), sig_b))
+    } else {
+        None
+    };
+
+    let db = Arc::clone(&state.db);
+    let slot_override = req.slot;
+    let explicit_mode = req.state_mode;
+    let window = req.window.map(|w| SvmTraceWindowJson {
+        from: w.from,
+        to: w.to,
+        max_steps: w.max_steps,
+    });
+    let prep_res = tokio::task::spawn_blocking(move || {
+        if let Some(raw_tx) = decoded_raw_tx {
+            let eff_slot = slot_override.unwrap_or_else(|| head_slot(db.as_ref()));
+            let block_time = db
+                .get_block(eff_slot)
+                .ok()
+                .flatten()
+                .map(|b| b.block_time)
+                .unwrap_or(0);
+            prepare_trace_from_db(
+                db.as_ref(),
+                raw_tx,
+                eff_slot,
+                block_time,
+                None,
+                false,
+                explicit_mode.as_deref(),
+                window,
+                parsed_overrides,
+            )
+        } else {
+            let (sig_s, sig_b) = sig_lookup.unwrap();
+            let tx = db
+                .get_tx(&sig_b)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("StateDb error: {e}")))?
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "transaction not found in local StateDb".to_string(),
+                    )
+                })?;
+            let eff_slot = slot_override.unwrap_or(tx.slot);
+            prepare_trace_from_db(
+                db.as_ref(),
+                tx.raw,
+                eff_slot,
+                tx.block_time,
+                Some(sig_s),
+                true,
+                explicit_mode.as_deref(),
+                window,
+                parsed_overrides,
+            )
+        }
+    })
+    .await;
+
+    let prepared = match prep_res {
+        Ok(Ok(p)) => p,
+        Ok(Err((status, msg))) => {
+            return cors_json_response(
+                status,
+                "no-store",
+                None,
+                serde_json::json!({ "ok": false, "error": msg }).to_string(),
+            );
+        }
+        Err(e) => {
+            return cors_json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "no-store",
+                None,
+                serde_json::json!({ "ok": false, "error": format!("trace replay task failed: {e}") })
+                    .to_string(),
+            );
+        }
+    };
+
+    execute_svm_trace(&state, prepared, "no-store").await
+}
+
 async fn handle_health(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<HealthResponse>, (StatusCode, Json<ErrorBody>)> {
@@ -1792,6 +3072,7 @@ mod tests {
             snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
             snapshot_active: Arc::new(AtomicBool::new(false)),
             snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
         });
         let router = build_router(Arc::clone(&state));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2697,6 +3978,7 @@ mod tests {
                 extra_peers: Vec::new(),
                 min_speed_mbps: 1.0,
             },
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
         });
         let router = build_router(Arc::clone(&state));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3025,6 +4307,7 @@ mod tests {
             snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
             snapshot_active: Arc::new(AtomicBool::new(false)),
             snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
         });
         let router = build_router(Arc::clone(&state));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3200,6 +4483,490 @@ mod tests {
             .unwrap();
         assert_eq!(r_get_bundle.status(), StatusCode::METHOD_NOT_ALLOWED);
 
+        srv.abort();
+        mock_srv.abort();
+    }
+
+    fn build_test_v0_tx_with_alt_and_upgradeable(
+        sig: [u8; 64],
+        payer: [u8; 32],
+        prog: [u8; 32],
+        alt_table: [u8; 32],
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.push(1); // 1 signature
+        raw.extend_from_slice(&sig);
+        raw.push(0x80); // v0 message prefix
+        raw.push(1); // num_required_signatures
+        raw.push(0); // num_readonly_signed
+        raw.push(1); // num_readonly_unsigned (prog)
+        raw.push(2); // 2 static keys: payer, prog
+        raw.extend_from_slice(&payer);
+        raw.extend_from_slice(&prog);
+        raw.extend_from_slice(&[0xEEu8; 32]); // recent_blockhash
+        raw.push(1); // 1 instruction
+        raw.push(1); // program_id_index = prog
+        raw.push(2); // 2 accounts: payer (0) + ALT key (2)
+        raw.push(0);
+        raw.push(2);
+        raw.push(4); // 4B ix data
+        raw.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        raw.push(1); // 1 ALT lookup
+        raw.extend_from_slice(&alt_table);
+        raw.push(1); // 1 writable index
+        raw.push(0); // index 0 in ALT
+        raw.push(0); // 0 readonly indexes
+        raw
+    }
+
+    #[tokio::test]
+    async fn v1_shreds_spec_status_physics_and_trace_endpoints_work_end_to_end() {
+        use crate::solana::BPF_LOADER_UPGRADEABLE;
+        use crate::types::ALT_PROGRAM_ID;
+        use std::sync::atomic::AtomicUsize;
+
+        let physics_hits = Arc::new(AtomicUsize::new(0));
+        let physics_hits_c = Arc::clone(&physics_hits);
+
+        let mock_node_router = Router::new()
+            .route(
+                "/physics",
+                get(move || {
+                    let hits = Arc::clone(&physics_hits_c);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
+                        Json(serde_json::json!({
+                            "slot": 800_000_005u64,
+                            "hits": n,
+                            "slots": [
+                                { "slot": 800_000_005u64, "shredSpanMs": 142.5, "fecRecovered": 3 },
+                                { "slot": 800_000_004u64, "shredSpanMs": 128.0, "fecRecovered": 0 }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/physics/:slot",
+                get(|Path(slot): Path<u64>| async move {
+                    if slot == 800_000_005 {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "slot": slot,
+                                "shredSpanMs": 142.5,
+                                "fecRecovered": 3,
+                                "leader": "Leader111"
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }),
+            );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_node_router).await;
+        });
+
+        let dir = tempdir().unwrap();
+
+        // Create a tiny executable mock `svm` binary on Unix that inspects stdin JSON and emits a trace.
+        #[cfg(unix)]
+        let (mock_svm_path, slow_svm_path) = {
+            use std::os::unix::fs::PermissionsExt;
+            let mock_path = dir.path().join("mock-svm");
+            let script = r#"#!/bin/sh
+if [ "$1" != "trace" ]; then
+  echo "expected trace subcommand" >&2
+  exit 2
+fi
+cat > "$0.last_req.json"
+printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invoke [1]","Program mock success"]}\n'
+"#;
+            std::fs::write(&mock_path, script).unwrap();
+            std::fs::set_permissions(&mock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let slow_path = dir.path().join("slow-svm");
+            let slow_script = "#!/bin/sh\nsleep 1\nprintf '{\"ok\":true}\\n'\n";
+            std::fs::write(&slow_path, slow_script).unwrap();
+            std::fs::set_permissions(&slow_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (mock_path, slow_path)
+        };
+        #[cfg(not(unix))]
+        let (mock_svm_path, slow_svm_path) = (
+            dir.path().join("missing-svm"),
+            dir.path().join("missing-slow-svm"),
+        );
+
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            format!("http://{mock_addr}"),
+            String::new(),
+        ));
+        let trace_rt = Arc::new(TracePhysicsRuntime::with_config(
+            mock_svm_path.clone(),
+            2,
+            Duration::from_millis(250),
+        ));
+        let state = Arc::new(AppState {
+            db: Arc::clone(&db),
+            hub: Arc::clone(&hub),
+            jito: Arc::clone(&jito),
+            schedule: Arc::clone(&schedule),
+            rpc: Arc::clone(&rpc),
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::clone(&trace_rt),
+        });
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. GET /v1/shreds & GET /v1/spec/status
+        hub.publish_shred_entries(800_000_005, 800_000_004, 0, 1, 0b011, 100_000, 350_000, vec![0; 8]);
+        let r_shreds = client.get(format!("{base}/v1/shreds")).send().await.unwrap();
+        assert_eq!(r_shreds.status(), StatusCode::OK);
+        assert_eq!(
+            r_shreds.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+        let j_shreds: Value = r_shreds.json().await.unwrap();
+        assert_eq!(j_shreds["endpoint"], "shreds.bloodclient.app:443");
+        assert_eq!(j_shreds["totalBatches"], 1);
+        assert_eq!(j_shreds["recentBatches"][0]["slot"], 800_000_005u64);
+        assert_eq!(j_shreds["recentBatches"][0]["fecRecovered"], true);
+
+        let r_spec = client
+            .get(format!("{base}/v1/spec/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_spec.status(), StatusCode::OK);
+        assert_eq!(
+            r_spec.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+        let j_spec: Value = r_spec.json().await.unwrap();
+        assert_eq!(j_spec["rocksdbWrites"], 0);
+        assert_eq!(j_spec["connected"], false);
+
+        // 2. GET /v1/physics -> MISS then SWR HIT; GET /v1/physics/:slot -> direct + fallback
+        let r_phys1 = client.get(format!("{base}/v1/physics")).send().await.unwrap();
+        assert_eq!(r_phys1.status(), StatusCode::OK);
+        assert_eq!(r_phys1.headers().get("x-blood-cache").unwrap(), "MISS");
+        assert_eq!(
+            r_phys1.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+        let j_phys1: Value = r_phys1.json().await.unwrap();
+        assert_eq!(j_phys1["hits"], 1);
+
+        let r_phys2 = client.get(format!("{base}/v1/physics")).send().await.unwrap();
+        assert_eq!(r_phys2.status(), StatusCode::OK);
+        assert_eq!(r_phys2.headers().get("x-blood-cache").unwrap(), "HIT");
+        assert_eq!(physics_hits.load(Ordering::Relaxed), 1);
+
+        let r_slot5 = client
+            .get(format!("{base}/v1/physics/800000005"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_slot5.status(), StatusCode::OK);
+        let j_slot5: Value = r_slot5.json().await.unwrap();
+        assert_eq!(j_slot5["leader"], "Leader111");
+
+        // Slot 800000004 returns 404 on /physics/800000004, falls back to /physics overview!
+        let r_slot4 = client
+            .get(format!("{base}/v1/physics/800000004"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_slot4.status(), StatusCode::OK);
+        let j_slot4: Value = r_slot4.json().await.unwrap();
+        assert_eq!(j_slot4["slot"], 800_000_004u64);
+        assert_eq!(j_slot4["shredSpanMs"], 128.0);
+
+        // 3. Seed v0 tx + payer + ALT table + ALT-resolved account + BPFLoaderUpgradeable Program + ProgramData ELF!
+        let payer = [0x11; 32];
+        let prog = [0x22; 32];
+        let prog_data_addr = [0x23; 32];
+        let alt_table = [0x33; 32];
+        let alt_resolved_key = [0x44; 32];
+        let sig = [0x55; 64];
+        let sig_b58 = encode_signature(&sig);
+
+        let mut alt_data = vec![0u8; 56 + 32];
+        alt_data[56..88].copy_from_slice(&alt_resolved_key);
+
+        let mut prog_account_data = vec![0u8; 36];
+        prog_account_data[0..4].copy_from_slice(&2u32.to_le_bytes()); // UpgradeableLoaderState::Program
+        prog_account_data[4..36].copy_from_slice(&prog_data_addr);
+
+        let mut pd_elf_data = vec![0u8; 45 + 16];
+        pd_elf_data[0..4].copy_from_slice(&3u32.to_le_bytes()); // UpgradeableLoaderState::ProgramData
+        pd_elf_data[45..49].copy_from_slice(b"\x7fELF");
+
+        db.put_accounts_batch(&[
+            (
+                payer,
+                StoredAccount {
+                    slot: 800_000_005, // updated at tx slot -> tip_replay!
+                    lamports: 10_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                prog,
+                StoredAccount {
+                    slot: 700_000_000,
+                    lamports: 1_141_440,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: prog_account_data,
+                },
+            ),
+            (
+                prog_data_addr,
+                StoredAccount {
+                    slot: 700_000_000,
+                    lamports: 500_000_000,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: pd_elf_data.clone(),
+                },
+            ),
+            (
+                alt_table,
+                StoredAccount {
+                    slot: 750_000_000,
+                    lamports: 1_461_600,
+                    owner: ALT_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: alt_data,
+                },
+            ),
+            (
+                alt_resolved_key,
+                StoredAccount {
+                    slot: 799_000_000,
+                    lamports: 5_555_555,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![7, 7, 7],
+                },
+            ),
+        ])
+        .unwrap();
+
+        let raw_tx = build_test_v0_tx_with_alt_and_upgradeable(sig, payer, prog, alt_table);
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 800_000_005,
+                blockhash: encode_pubkey(&[0xEE; 32]),
+                parent_slot: 800_000_004,
+                block_time: 1_798_586_500,
+                tx_count: 1,
+                signatures: vec![sig_b58.clone()],
+            },
+            &[StoredTx {
+                signature: sig,
+                slot: 800_000_005,
+                tx_index: 0,
+                block_time: 1_798_586_500,
+                fee: 5_000,
+                err: None,
+                signers: vec![payer],
+                writable: vec![payer, alt_resolved_key],
+                programs: vec![prog],
+                raw: raw_tx.clone(),
+            }],
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            // GET /v1/trace/:sig -> loads ALT + ProgramData ELF from RocksDB, runs mock svm trace,
+            // enriches with slotPhysics and stateMode: "tip_replay".
+            let r_trace = client
+                .get(format!("{base}/v1/trace/{sig_b58}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_trace.status(), StatusCode::OK);
+            assert_eq!(
+                r_trace.headers().get("access-control-allow-origin").unwrap(),
+                "*"
+            );
+            let j_trace: Value = r_trace.json().await.unwrap();
+            assert_eq!(j_trace["ok"], true);
+            assert_eq!(j_trace["signature"], sig_b58);
+            assert_eq!(j_trace["slot"], 800_000_005u64);
+            assert_eq!(j_trace["stateMode"], "tip_replay");
+            assert_eq!(j_trace["units_consumed"], 31_415);
+            assert_eq!(j_trace["unitsConsumed"], 31_415);
+            assert_eq!(j_trace["totalCu"], 31_415);
+            assert_eq!(j_trace["programDataLoaded"], 1);
+            assert_eq!(j_trace["altTablesLoaded"], 1);
+            assert_eq!(j_trace["accountsLoaded"], 5);
+            assert_eq!(j_trace["slotPhysics"]["leader"], "Leader111");
+
+            // Inspect JSON passed to `svm trace` stdin to verify exact `svm/trace.blood` schema!
+            let sent_req: Value = serde_json::from_slice(
+                &std::fs::read(dir.path().join("mock-svm.last_req.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                sent_req["tx"],
+                base64::engine::general_purpose::STANDARD.encode(&raw_tx)
+            );
+            assert_eq!(sent_req["block_time"], 1_798_586_500u64);
+            let sent_accts = sent_req["accounts"].as_array().unwrap();
+            let pd_b58 = encode_pubkey(&prog_data_addr);
+            let alt_res_b58 = encode_pubkey(&alt_resolved_key);
+            let pd_entry = sent_accts.iter().find(|a| a["pubkey"] == pd_b58).unwrap();
+            assert_eq!(
+                pd_entry["data"],
+                base64::engine::general_purpose::STANDARD.encode(&pd_elf_data)
+            );
+            assert!(sent_accts.iter().any(|a| a["pubkey"] == alt_res_b58));
+
+            // POST /v1/trace/replay with raw base64 tx -> stateMode: "pre_state"!
+            let r_replay = client
+                .post(format!("{base}/v1/trace/replay"))
+                .json(&serde_json::json!({
+                    "transaction": base64::engine::general_purpose::STANDARD.encode(&raw_tx),
+                    "slot": 800_000_005u64
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_replay.status(), StatusCode::OK);
+            let j_replay: Value = r_replay.json().await.unwrap();
+            assert_eq!(j_replay["ok"], true);
+            assert_eq!(j_replay["stateMode"], "pre_state");
+            assert_eq!(j_replay["slotPhysics"]["slot"], 800_000_005u64);
+            assert_eq!(j_replay["programDataLoaded"], 1);
+
+            // Slow binary (> 250ms timeout) -> 504 Gateway Timeout graceful JSON!
+            let slow_state = Arc::new(AppState {
+                db: Arc::clone(&db),
+                hub: Arc::clone(&hub),
+                jito: Arc::clone(&jito),
+                schedule: Arc::clone(&schedule),
+                rpc: Arc::clone(&rpc),
+                send_key: String::new(),
+                snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+                snapshot_active: Arc::new(AtomicBool::new(false)),
+                snapshot_config: SnapshotConfig::default(),
+                trace: Arc::new(TracePhysicsRuntime::with_config(
+                    slow_svm_path,
+                    2,
+                    Duration::from_millis(120),
+                )),
+            });
+            let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let slow_addr = slow_listener.local_addr().unwrap();
+            let slow_srv = tokio::spawn(async move {
+                let _ = axum::serve(slow_listener, build_router(slow_state)).await;
+            });
+            let r_timeout = client
+                .get(format!("http://{slow_addr}/v1/trace/{sig_b58}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+            let j_timeout: Value = r_timeout.json().await.unwrap();
+            assert_eq!(j_timeout["ok"], false);
+            assert_eq!(j_timeout["stateMode"], "tip_replay");
+
+            // Bounded semaphore concurrency (=2): 3 simultaneous trace calls -> 2 time out, 1 gets 429!
+            let u = format!("http://{slow_addr}/v1/trace/{sig_b58}");
+            let (ra, rb, rc) = tokio::join!(
+                client.get(&u).send(),
+                client.get(&u).send(),
+                client.get(&u).send()
+            );
+            let statuses = [
+                ra.unwrap().status(),
+                rb.unwrap().status(),
+                rc.unwrap().status(),
+            ];
+            assert!(
+                statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+                "expected 429 when >2 concurrent traces run, got {statuses:?}"
+            );
+            slow_srv.abort();
+        }
+
+        // Missing binary -> graceful 503 Service Unavailable JSON with stateMode & slotPhysics!
+        let missing_state = Arc::new(AppState {
+            db: Arc::clone(&db),
+            hub: Arc::clone(&hub),
+            jito: Arc::clone(&jito),
+            schedule: Arc::clone(&schedule),
+            rpc: Arc::clone(&rpc),
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::with_config(
+                PathBuf::from("/nonexistent/bloodclient/svm"),
+                2,
+                Duration::from_millis(250),
+            )),
+        });
+        let miss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let miss_addr = miss_listener.local_addr().unwrap();
+        let miss_srv = tokio::spawn(async move {
+            let _ = axum::serve(miss_listener, build_router(missing_state)).await;
+        });
+        let r_miss = client
+            .get(format!("http://{miss_addr}/v1/trace/{sig_b58}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_miss.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let j_miss: Value = r_miss.json().await.unwrap();
+        assert_eq!(j_miss["ok"], false);
+        assert_eq!(j_miss["stateMode"], "tip_replay");
+        assert_eq!(j_miss["programDataLoaded"], 1);
+        assert_eq!(j_miss["slotPhysics"]["leader"], "Leader111");
+
+        miss_srv.abort();
         srv.abort();
         mock_srv.abort();
     }

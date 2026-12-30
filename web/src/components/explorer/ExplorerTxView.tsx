@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, CaretDown, CheckCircle, XCircle } from "@phosphor-icons/react";
+import { ArrowUpRight, CaretDown, CheckCircle, Cpu, XCircle } from "@phosphor-icons/react";
 import Link from "next/link";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -352,6 +352,13 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
             </h1>
             <CopyHashButton value={sig} />
             <ExternalSolanaLink kind="tx" value={sig} className="ml-0.5" />
+            <Link
+              href={`/trace/${sig}`}
+              className="ml-auto inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-blood/50 bg-blood/15 px-2.5 text-[12px] font-semibold text-bone transition-colors hover:border-blood hover:bg-blood hover:text-white"
+            >
+              <Cpu size={13} weight="bold" aria-hidden />
+              <span>Open in sBPF Debugger</span>
+            </Link>
           </div>
 
           {!data.ok && data.err && (

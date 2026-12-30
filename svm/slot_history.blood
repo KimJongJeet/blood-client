@@ -1,0 +1,759 @@
+/// Mainnet `BankHash` consensus state-transition primitives for Solana / Agave parity.
+///
+/// Standalone pure-Blood implementations of the five consensus sysvar and fee primitives
+/// required to match live mainnet `BlockFooterV1.bank_hash`:
+///   1. Exact 131,097-byte `SysvarSlotHistory` `bv::BitVec<u64>` bincode updater.
+///   2. Exact `SysvarSlotHashes` parent-bank-hash roll helper (rejecting PoH blockhash misuse).
+///   3. Exact SIMD-0096 + SIMD-0123 fee settlement & leader credit (including 0-lamport dust burn).
+///   4. Exact Alpenglow SIMD-0326 `SysvarClock` derivation + dynamic `SysvarEpochSchedule` lookup.
+///   5. Exact IEEE-754 `f64` `SysvarRent` minimum-balance decoder (`f64.from_bits` truncated to `u64`).
+namespace svm
+
+// ---------------------------------------------------------------------------
+// 1. Exact 131,097-byte `SysvarSlotHistory` (`bv::BitVec<u64>` bincode layout)
+// ---------------------------------------------------------------------------
+
+/// `SysvarS1otHistory11111111111111111111111111` sysvar account pubkey.
+pub const SLOT_HISTORY: Key = key("SysvarS1otHistory11111111111111111111111111")
+
+/// Number of bits tracked in `SysvarSlotHistory` (`1024 * 1024`).
+pub const SLOT_HISTORY_MAX_ENTRIES: u64 = 1_048_576
+/// Number of 64-bit words backing the bitvector (`1_048_576 / 64`).
+pub const SLOT_HISTORY_WORDS: u64 = 16_384
+/// Byte length of the packed bitvector payload (`16_384 * 8`).
+pub const SLOT_HISTORY_BITS_BYTES: u64 = 131_072
+/// Exact Agave bincode header / trailer byte offsets for `SlotHistory`:
+///   [0]            : u8   = 1 (`Option::Some` tag for `bv::BitVec` backing storage)
+///   [1..9]         : u64  = 16_384 (bincode `Vec<u64>` length prefix)
+///   [9..131_081]   : [u64; 16_384] little-endian bit words (`131_072` bytes)
+///   [131_081..131_089] : u64 = 1_048_576 (`bv::BitVec.len` bit count)
+///   [131_089..131_097] : u64 = `next_slot`
+pub const SLOT_HISTORY_BITS_OFFSET: u64 = 9
+pub const SLOT_HISTORY_LEN_OFFSET: u64 = 131_081
+pub const SLOT_HISTORY_NEXT_SLOT_OFFSET: u64 = 131_089
+/// Exact serialized byte length of `SysvarSlotHistory` on Solana mainnet.
+pub const SLOT_HISTORY_BYTES: u64 = 131_097
+
+/// Result of querying a slot against `SysvarSlotHistory`, matching Agave `slot_history::Check`.
+@derive(Copy, Eq, Show)
+pub enum SlotHistoryCheck {
+    Found
+    NotFound
+    TooOld
+    Future
+    Invalid
+}
+
+/// Allocates a canonical 131,097-byte empty `SysvarSlotHistory` buffer with valid Agave bincode headers,
+/// all bits cleared, and `next_slot = 0`.
+pub fn slot_history_empty() -> Vec<u8> {
+    let data = Vec.filled<u8>(SLOT_HISTORY_BYTES, 0)
+    data[0] = 1
+    data.put_u64_le(1, SLOT_HISTORY_WORDS)
+    data.put_u64_le(SLOT_HISTORY_LEN_OFFSET, SLOT_HISTORY_MAX_ENTRIES)
+    data.put_u64_le(SLOT_HISTORY_NEXT_SLOT_OFFSET, 0)
+    data
+}
+
+/// Allocates Agave's `SlotHistory::default()`: slot 0 marked present (`bit 0 = 1`) and `next_slot = 1`.
+pub fn slot_history_init() -> Vec<u8> {
+    let data = slot_history_empty()
+    let _ = slot_history_add(mut data, 0)
+    data
+}
+
+/// Validates that `data` has the exact 131,097-byte Agave `bv::BitVec<u64>` bincode header and bit length.
+pub fn slot_history_validate_header(data: [u8]) -> bool {
+    if data.len() != SLOT_HISTORY_BYTES { return false }
+    if data[0] != 1 { return false }
+    if std.bytes.load_u64_le(data, 1) != SLOT_HISTORY_WORDS { return false }
+    std.bytes.load_u64_le(data, SLOT_HISTORY_LEN_OFFSET) == SLOT_HISTORY_MAX_ENTRIES
+}
+
+/// Reads `next_slot` from a validated `SysvarSlotHistory` buffer.
+pub fn slot_history_next_slot(data: [u8]) -> Option<u64> {
+    if !slot_history_validate_header(data) { return .None }
+    .Some(std.bytes.load_u64_le(data, SLOT_HISTORY_NEXT_SLOT_OFFSET))
+}
+
+/// Reads bit `slot % 1_048_576` directly from the little-endian `u64` word array.
+pub fn slot_history_get_bit(data: [u8], slot: u64) -> Option<bool> {
+    if !slot_history_validate_header(data) { return .None }
+    let idx = slot % SLOT_HISTORY_MAX_ENTRIES
+    let byte_pos = SLOT_HISTORY_BITS_OFFSET + (idx >> 3)
+    let mask = (1u8 << (idx & 7).to_u8())
+    .Some((data[byte_pos] & mask) != 0)
+}
+
+priv fn sh_set_bit(mut data: Vec<u8>, idx: u64, value: bool) {
+    let byte_pos = SLOT_HISTORY_BITS_OFFSET + (idx >> 3)
+    let mask = (1u8 << (idx & 7).to_u8())
+    if value {
+        data[byte_pos] = data[byte_pos] | mask
+    } else {
+        data[byte_pos] = data[byte_pos] & (mask ^ 0xff)
+    }
+}
+
+/// Updates a 131,097-byte `SysvarSlotHistory` buffer in place with Agave's exact `SlotHistory::add(slot)`:
+/// - Clears every skipped slot in `next_slot..slot` (or zeroes the full bitvector if `slot - next_slot >= MAX_ENTRIES`).
+/// - Sets bit `slot % 1_048_576` to 1.
+/// - Writes `next_slot = slot + 1` at byte offset `131_089`.
+/// Returns `false` if `data` does not have a valid 131,097-byte Agave header.
+pub fn slot_history_add(mut data: Vec<u8>, slot: u64) -> bool {
+    if !slot_history_validate_header(data) { return false }
+    let prev_next = std.bytes.load_u64_le(data, SLOT_HISTORY_NEXT_SLOT_OFFSET)
+    if slot > prev_next {
+        let skipped = slot - prev_next
+        if skipped >= SLOT_HISTORY_MAX_ENTRIES {
+            std.slice.fill(mut data.slice_mut(SLOT_HISTORY_BITS_OFFSET, SLOT_HISTORY_LEN_OFFSET), 0)
+        } else {
+            let s = prev_next
+            while s < slot {
+                sh_set_bit(mut data, s % SLOT_HISTORY_MAX_ENTRIES, false)
+                s += 1
+            }
+        }
+    }
+    sh_set_bit(mut data, slot % SLOT_HISTORY_MAX_ENTRIES, true)
+    data.put_u64_le(SLOT_HISTORY_NEXT_SLOT_OFFSET, slot.saturating_add(1))
+    true
+}
+
+/// Updates `SysvarSlotHistory` when advancing from `parent_slot` to `slot`:
+/// clears all skipped slots in `parent_slot + 1 .. slot` (and any gap from `next_slot`),
+/// sets bit `slot % 1_048_576`, and writes `next_slot = slot + 1`.
+/// Returns `false` if the header is invalid or `slot <= parent_slot`.
+pub fn slot_history_update_from_parent(mut data: Vec<u8>, parent_slot: u64, slot: u64) -> bool {
+    if !slot_history_validate_header(data) || slot <= parent_slot { return false }
+    let start_clear = parent_slot + 1
+    let prev_next = std.bytes.load_u64_le(data, SLOT_HISTORY_NEXT_SLOT_OFFSET)
+    let clear_from = if prev_next < start_clear { prev_next } else { start_clear }
+    if slot > clear_from {
+        let gap = slot - clear_from
+        if gap >= SLOT_HISTORY_MAX_ENTRIES {
+            std.slice.fill(mut data.slice_mut(SLOT_HISTORY_BITS_OFFSET, SLOT_HISTORY_LEN_OFFSET), 0)
+        } else {
+            let s = clear_from
+            while s < slot {
+                sh_set_bit(mut data, s % SLOT_HISTORY_MAX_ENTRIES, false)
+                s += 1
+            }
+        }
+    }
+    sh_set_bit(mut data, slot % SLOT_HISTORY_MAX_ENTRIES, true)
+    data.put_u64_le(SLOT_HISTORY_NEXT_SLOT_OFFSET, slot.saturating_add(1))
+    true
+}
+
+/// Checks whether `slot` is `Found`, `NotFound`, `TooOld`, or `Future` in `SysvarSlotHistory`,
+/// matching Agave `SlotHistory::check`.
+pub fn slot_history_check(data: [u8], slot: u64) -> SlotHistoryCheck {
+    if !slot_history_validate_header(data) { return .Invalid }
+    let next_slot = std.bytes.load_u64_le(data, SLOT_HISTORY_NEXT_SLOT_OFFSET)
+    if next_slot == 0 || slot >= next_slot { return .Future }
+    let oldest = next_slot.saturating_sub(SLOT_HISTORY_MAX_ENTRIES)
+    if slot < oldest { return .TooOld }
+    let idx = slot % SLOT_HISTORY_MAX_ENTRIES
+    let byte_pos = SLOT_HISTORY_BITS_OFFSET + (idx >> 3)
+    let mask = (1u8 << (idx & 7).to_u8())
+    if (data[byte_pos] & mask) != 0 { .Found } else { .NotFound }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact `SysvarSlotHashes` Parent-Bank-Hash Roll Helper
+// ---------------------------------------------------------------------------
+
+/// Maximum `(Slot, Hash)` pairs retained in `SysvarSlotHashes`.
+pub const SLOT_HASHES_MAX_ENTRIES: u64 = 512
+/// Maximum serialized byte size of `SysvarSlotHashes` (`8 + 512 * 40`).
+pub const SLOT_HASHES_MAX_BYTES: u64 = 20_488
+
+/// Why a checked `SysvarSlotHashes` parent-bank-hash roll was refused.
+@derive(Copy, Eq, Show)
+pub enum SlotHashesErr {
+    /// `parent_bank_hash` is all zeros (uninitialized bank hash).
+    ZeroBankHash
+    /// Caller mistakenly passed the parent PoH blockhash instead of the parent bank hash.
+    PohHashNotBankHash
+    /// `parent_slot` is older than the newest recorded slot when strict monotonic roll is required.
+    NonMonotonicSlot
+}
+
+/// Returns the number of `(slot, bank_hash)` entries in a bincode `SysvarSlotHashes` buffer.
+pub fn slot_hashes_len(data: [u8]) -> u64 {
+    if data.len() < 8 { return 0 }
+    let declared = std.bytes.load_u64_le(data, 0)
+    let fit = (data.len() - 8) / 40
+    let capped = if declared < fit { declared } else { fit }
+    if capped < SLOT_HASHES_MAX_ENTRIES { capped } else { SLOT_HASHES_MAX_ENTRIES }
+}
+
+/// Looks up `target_slot` in a descending-sorted `SysvarSlotHashes` buffer using binary search,
+/// returning its recorded bank hash.
+pub fn slot_hashes_get(data: [u8], target_slot: u64) -> Option<Key> {
+    let count = slot_hashes_len(data)
+    if count == 0 { return .None }
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let slot = std.bytes.load_u64_le(data, 8 + mid * 40)
+        if slot == target_slot { return .Some(key_at(data, 8 + mid * 40 + 8)) }
+        // Entries are stored in strictly descending slot order.
+        if slot > target_slot { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Returns whether `target_slot` is present in `SysvarSlotHashes`.
+pub fn slot_hashes_contains_slot(data: [u8], target_slot: u64) -> bool {
+    slot_hashes_get(data, target_slot) is .Some(_)
+}
+
+/// Inserts `(slot, bank_hash)` into a bincode `SysvarSlotHashes` buffer in descending slot order,
+/// deduplicating on identical `slot` and truncating to `SLOT_HASHES_MAX_ENTRIES` (512).
+/// Matches Agave `SlotHashes::add`.
+pub fn slot_hashes_add(existing: [u8], slot: u64, bank_hash: Key) -> Vec<u8> {
+    let old_count = slot_hashes_len(existing)
+    let entries: Vec<(u64, Key)> = Vec.with_capacity(if old_count + 1 < SLOT_HASHES_MAX_ENTRIES { old_count + 1 } else { SLOT_HASHES_MAX_ENTRIES })
+    let inserted = false
+    let i: u64 = 0
+    while i < old_count {
+        let at = 8 + i * 40
+        let cur_slot = std.bytes.load_u64_le(existing, at)
+        let cur_hash = key_at(existing, at + 8)
+        if !inserted && slot >= cur_slot {
+            if entries.len() < SLOT_HASHES_MAX_ENTRIES {
+                entries.push((slot, bank_hash))
+            }
+            inserted = true
+            if slot == cur_slot {
+                i += 1
+                continue
+            }
+        }
+        if entries.len() < SLOT_HASHES_MAX_ENTRIES {
+            entries.push((cur_slot, cur_hash))
+        }
+        i += 1
+    }
+    if !inserted && entries.len() < SLOT_HASHES_MAX_ENTRIES {
+        entries.push((slot, bank_hash))
+    }
+    let out = Vec.with_capacity_u8(8 + entries.len() * 40)
+    out.push_u64_le(entries.len())
+    for e in entries {
+        out.push_u64_le(e.0)
+        out.push_bytes(e.1.bytes)
+    }
+    out
+}
+
+/// Checked consensus helper for rolling `SysvarSlotHashes` on slot transition `parent_slot -> slot`.
+/// Verifies that `parent_bank_hash` is non-zero, differs from `parent_poh_blockhash` (preventing
+/// the PoH-blockhash-vs-bank-hash bug), and advances monotonically relative to the newest entry.
+pub fn slot_hashes_roll_parent_bank_hash(
+    existing: [u8],
+    parent_slot: u64,
+    parent_bank_hash: Key,
+    parent_poh_blockhash: Key,
+) -> Result<Vec<u8>, SlotHashesErr> {
+    if parent_bank_hash == SYSTEM { return .Err(.ZeroBankHash) }
+    if parent_bank_hash == parent_poh_blockhash { return .Err(.PohHashNotBankHash) }
+    let count = slot_hashes_len(existing)
+    if count > 0 {
+        let newest_slot = std.bytes.load_u64_le(existing, 8)
+        if parent_slot < newest_slot { return .Err(.NonMonotonicSlot) }
+    }
+    .Ok(slot_hashes_add(existing, parent_slot, parent_bank_hash))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Exact SIMD-0096 + SIMD-0123 Fee Settlement & Leader Credit
+// ---------------------------------------------------------------------------
+
+/// Result of settling transaction / slot fees into a single fee collector account under SIMD-0096.
+/// Conservation invariant: `base_fee + priority_fee == total_burned + credited`.
+@derive(Copy, Eq, Show)
+pub struct FeeSettlement {
+    /// Base fee burned immediately (`base_fee / 2`, floor division).
+    burn: u64
+    /// Intended deposit before collector rent-exemption validation (`(base_fee - burn) + priority_fee`).
+    deposit: u64
+    /// Actual lamports credited to the collector account (`0` when burned as dust).
+    credited: u64
+    /// Deposit lamports burned instead of creating a non-rent-exempt 0-lamport dust account.
+    burned_dust: u64
+    /// Total lamports permanently burned (`burn + burned_dust`).
+    total_burned: u64
+    /// Collector account balance after settlement.
+    new_collector_lamports: u64
+    /// Whether the collector account state changed (and therefore must be updated in `AccountsLtHash`).
+    collector_modified: bool
+}
+
+/// Result of SIMD-0123 block-revenue distribution splitting post-burn fee deposit between
+/// validator commission collector and delegator revenue pool (with dust-burn safety on both).
+/// Conservation invariant: `base_fee + priority_fee == total_burned + validator_credited + delegator_credited`.
+@derive(Eq, Show)
+pub struct FeeSplitSimd0123 {
+    base_burn: u64
+    deposit: u64
+    validator_credited: u64
+    delegator_credited: u64
+    burned_dust: u64
+    total_burned: u64
+    new_validator_lamports: u64
+    new_delegator_lamports: u64
+    validator_modified: bool
+    delegator_modified: bool
+}
+
+/// Settles a transaction's (or slot's) `(base_fee, priority_fee)` into a collector account under
+/// Agave SIMD-0096 rules:
+///   - `burn = base_fee / 2` (50% of base signature fee burned; floor division for odd lamports)
+///   - `deposit = (base_fee - burn) + priority_fee` (50% base fee + 100% priority fee)
+///   - Exact dust edge case: if `collector_lamports == 0` and `deposit < rent_exempt_min_zero`
+///     (or `collector_lamports + deposit` would overflow `u64`), burn the entire `deposit` instead
+///     of creating a non-rent-exempt dust account!
+pub fn settle_fees_simd0096(
+    base_fee: u64,
+    priority_fee: u64,
+    collector_lamports: u64,
+    rent_exempt_min_zero: u64,
+) -> FeeSettlement {
+    let burn = base_fee / 2
+    let base_keep = base_fee - burn
+    let deposit = base_keep.saturating_add(priority_fee)
+    if deposit == 0 {
+        return FeeSettlement {
+            burn,
+            deposit: 0,
+            credited: 0,
+            burned_dust: 0,
+            total_burned: burn,
+            new_collector_lamports: collector_lamports,
+            collector_modified: false,
+        }
+    }
+    let creates_dust = collector_lamports == 0 && deposit < rent_exempt_min_zero
+    let overflows = collector_lamports > std.u64.MAX - deposit
+    if creates_dust || overflows {
+        return FeeSettlement {
+            burn,
+            deposit,
+            credited: 0,
+            burned_dust: deposit,
+            total_burned: burn.saturating_add(deposit),
+            new_collector_lamports: collector_lamports,
+            collector_modified: false,
+        }
+    }
+    FeeSettlement {
+        burn,
+        deposit,
+        credited: deposit,
+        burned_dust: 0,
+        total_burned: burn,
+        new_collector_lamports: collector_lamports + deposit,
+        collector_modified: true,
+    }
+}
+
+/// Convenience wrapper settling slot fees using a decoded `RentSysvar` (`minimum_balance(0)`).
+pub fn settle_slot_fees_simd0096(
+    base_fee: u64,
+    priority_fee: u64,
+    collector_lamports: u64,
+    rent: RentSysvar,
+) -> FeeSettlement {
+    settle_fees_simd0096(base_fee, priority_fee, collector_lamports, rent.minimum_balance(0))
+}
+
+/// Settles fees with SIMD-0096 burn + SIMD-0123 block-revenue commission split (`commission_bps` in `0..=10_000`).
+/// Applies exact 128-bit wide arithmetic (`deposit * commission_bps / 10_000`) and enforces the
+/// 0-lamport dust-account burn rule independently on both the validator collector and delegator pool.
+pub fn settle_fees_simd0123(
+    base_fee: u64,
+    priority_fee: u64,
+    commission_bps: u16,
+    validator_lamports: u64,
+    delegator_pool_lamports: u64,
+    rent_exempt_min_zero: u64,
+) -> FeeSplitSimd0123 {
+    let base_burn = base_fee / 2
+    let deposit = (base_fee - base_burn).saturating_add(priority_fee)
+    let bps = if commission_bps > 10_000 { 10_000u64 } else { commission_bps.to_u64() }
+    let (val_target, _rem): (u64, u64) = try {
+        std.u64.div_rem_wide(std.u64.mul_wide(deposit, bps), 10_000)?
+    } catch {
+        std.DivByZero { .. } => (0, 0),
+        std.Overflow { .. } => (deposit, 0),
+    }
+    let del_target = deposit - val_target
+
+    let burned_dust: u64 = 0
+    let val_credited: u64 = 0
+    let new_val = validator_lamports
+    let val_mod = false
+    if val_target > 0 {
+        if (validator_lamports == 0 && val_target < rent_exempt_min_zero) || validator_lamports > std.u64.MAX - val_target {
+            burned_dust = burned_dust.saturating_add(val_target)
+        } else {
+            val_credited = val_target
+            new_val = validator_lamports + val_target
+            val_mod = true
+        }
+    }
+
+    let del_credited: u64 = 0
+    let new_del = delegator_pool_lamports
+    let del_mod = false
+    if del_target > 0 {
+        if (delegator_pool_lamports == 0 && del_target < rent_exempt_min_zero) || delegator_pool_lamports > std.u64.MAX - del_target {
+            burned_dust = burned_dust.saturating_add(del_target)
+        } else {
+            del_credited = del_target
+            new_del = delegator_pool_lamports + del_target
+            del_mod = true
+        }
+    }
+
+    FeeSplitSimd0123 {
+        base_burn,
+        deposit,
+        validator_credited: val_credited,
+        delegator_credited: del_credited,
+        burned_dust,
+        total_burned: base_burn.saturating_add(burned_dust),
+        new_validator_lamports: new_val,
+        new_delegator_lamports: new_del,
+        validator_modified: val_mod,
+        delegator_modified: del_mod,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exact Alpenglow SIMD-0326 `SysvarClock` + Dynamic `SysvarEpochSchedule`
+// ---------------------------------------------------------------------------
+
+/// Minimum slots per warmup epoch on Solana (`MINIMUM_SLOTS_PER_EPOCH = 32`).
+pub const MINIMUM_SLOTS_PER_EPOCH: u64 = 32
+/// Packed bincode byte size of `SysvarEpochSchedule` (`8 + 8 + 1 + 8 + 8`).
+pub const EPOCH_SCHEDULE_BYTES: u64 = 33
+/// Packed bincode byte size of `SysvarClock` (`5 * 8`).
+pub const CLOCK_BYTES: u64 = 40
+/// Default target slot duration in nanoseconds (400 ms).
+pub const DEFAULT_NS_PER_SLOT: u64 = 400_000_000
+
+/// Decoded `SysvarEpochSchedule` matching `solana_epoch_schedule::EpochSchedule`.
+@derive(Copy, Eq, Show)
+pub struct EpochSchedule {
+    slots_per_epoch: u64
+    leader_schedule_slot_offset: u64
+    warmup: bool
+    first_normal_epoch: u64
+    first_normal_slot: u64
+}
+
+/// Decoded `SysvarClock` matching `solana_clock::Clock`.
+@derive(Copy, Eq, Show)
+pub struct ClockSysvar {
+    slot: u64
+    epoch_start_timestamp: i64
+    epoch: u64
+    leader_schedule_epoch: u64
+    unix_timestamp: i64
+}
+
+/// Canonical Solana mainnet `EpochSchedule` (`slots_per_epoch = 432_000`, warmup enabled,
+/// `first_normal_epoch = 14`, `first_normal_slot = 524_256`).
+pub fn EpochSchedule.mainnet() -> EpochSchedule {
+    EpochSchedule {
+        slots_per_epoch: 432_000,
+        leader_schedule_slot_offset: 432_000,
+        warmup: true,
+        first_normal_epoch: 14,
+        first_normal_slot: 524_256,
+    }
+}
+
+/// Constructs an `EpochSchedule` without warmup (`first_normal_epoch = 0`, `first_normal_slot = 0`).
+pub fn EpochSchedule.without_warmup(slots_per_epoch: u64) -> EpochSchedule {
+    EpochSchedule {
+        slots_per_epoch,
+        leader_schedule_slot_offset: slots_per_epoch,
+        warmup: false,
+        first_normal_epoch: 0,
+        first_normal_slot: 0,
+    }
+}
+
+/// Decodes a 33-byte bincode `SysvarEpochSchedule` account buffer.
+/// Rejects buffers shorter than 33 bytes, invalid bool byte (`> 1`), or `slots_per_epoch == 0`.
+pub fn decode_epoch_schedule(data: [u8]) -> Option<EpochSchedule> {
+    if data.len() < EPOCH_SCHEDULE_BYTES { return .None }
+    let slots_per_epoch = std.bytes.load_u64_le(data, 0)
+    let leader_schedule_slot_offset = std.bytes.load_u64_le(data, 8)
+    let warmup_byte = data[16]
+    if warmup_byte > 1 || slots_per_epoch == 0 { return .None }
+    let first_normal_epoch = std.bytes.load_u64_le(data, 17)
+    let first_normal_slot = std.bytes.load_u64_le(data, 25)
+    .Some(EpochSchedule {
+        slots_per_epoch,
+        leader_schedule_slot_offset,
+        warmup: warmup_byte == 1,
+        first_normal_epoch,
+        first_normal_slot,
+    })
+}
+
+/// Encodes `EpochSchedule` into the exact 33-byte bincode layout stored in `SysvarEpochSchedule`.
+pub fn encode_epoch_schedule(es: EpochSchedule) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(EPOCH_SCHEDULE_BYTES)
+    out.push_u64_le(es.slots_per_epoch)
+    out.push_u64_le(es.leader_schedule_slot_offset)
+    out.push(if es.warmup { 1u8 } else { 0u8 })
+    out.push_u64_le(es.first_normal_epoch)
+    out.push_u64_le(es.first_normal_slot)
+    out
+}
+
+priv fn sh_next_pow2_tz(x: u64) -> u64 {
+    if x <= 1 { return 0 }
+    if x > (1u64 << 63) { return 64 }
+    64 - (x - 1).leading_zeros()
+}
+
+/// Computes `(epoch, slot_index)` for `slot`, matching Agave `EpochSchedule::get_epoch_and_slot_index`
+/// across both exponential warmup epochs (`slot < first_normal_slot`) and normal fixed-length epochs.
+pub fn EpochSchedule.get_epoch_and_slot_index(es: EpochSchedule, slot: u64) -> (u64, u64) {
+    if slot < es.first_normal_slot {
+        let min_tz = MINIMUM_SLOTS_PER_EPOCH.trailing_zeros() // 5
+        let x = slot.saturating_add(MINIMUM_SLOTS_PER_EPOCH).saturating_add(1)
+        let pow2_tz = sh_next_pow2_tz(x)
+        let epoch = pow2_tz.saturating_sub(min_tz).saturating_sub(1)
+        let epoch_len = 1u64 << (epoch + min_tz)
+        let epoch_start = epoch_len.saturating_sub(MINIMUM_SLOTS_PER_EPOCH)
+        return (epoch, slot.saturating_sub(epoch_start))
+    }
+    let normal_slot = slot - es.first_normal_slot
+    let normal_epoch = if es.slots_per_epoch > 0 { normal_slot / es.slots_per_epoch } else { 0 }
+    let epoch = es.first_normal_epoch.saturating_add(normal_epoch)
+    let slot_index = if es.slots_per_epoch > 0 { normal_slot % es.slots_per_epoch } else { 0 }
+    (epoch, slot_index)
+}
+
+/// Returns the epoch containing `slot`.
+pub fn EpochSchedule.get_epoch(es: EpochSchedule, slot: u64) -> u64 {
+    es.get_epoch_and_slot_index(slot).0
+}
+
+/// Returns the leader schedule epoch for `slot`, matching Agave `EpochSchedule::get_leader_schedule_epoch`.
+pub fn EpochSchedule.get_leader_schedule_epoch(es: EpochSchedule, slot: u64) -> u64 {
+    if slot < es.first_normal_slot {
+        return es.get_epoch_and_slot_index(slot).0.saturating_add(1)
+    }
+    let new_slots = slot - es.first_normal_slot
+    let offset_slots = new_slots.saturating_add(es.leader_schedule_slot_offset)
+    let epochs_since = if es.slots_per_epoch > 0 { offset_slots / es.slots_per_epoch } else { 0 }
+    es.first_normal_epoch.saturating_add(epochs_since)
+}
+
+/// Returns the first slot of `epoch`, matching Agave `EpochSchedule::get_first_slot_in_epoch`.
+pub fn EpochSchedule.get_first_slot_in_epoch(es: EpochSchedule, epoch: u64) -> u64 {
+    if epoch <= es.first_normal_epoch {
+        if epoch >= 59 { return std.u64.MAX }
+        let span = (1u64 << epoch) - 1
+        return span.saturating_mul(MINIMUM_SLOTS_PER_EPOCH)
+    }
+    let normal_epochs = epoch - es.first_normal_epoch
+    es.first_normal_slot.saturating_add(normal_epochs.saturating_mul(es.slots_per_epoch))
+}
+
+/// Returns the number of slots in `epoch`, matching Agave `EpochSchedule::get_slots_in_epoch`.
+pub fn EpochSchedule.get_slots_in_epoch(es: EpochSchedule, epoch: u64) -> u64 {
+    if epoch < es.first_normal_epoch {
+        if epoch >= 59 { return std.u64.MAX }
+        return (1u64 << epoch).saturating_mul(MINIMUM_SLOTS_PER_EPOCH)
+    }
+    es.slots_per_epoch
+}
+
+/// Decodes a 40-byte bincode `SysvarClock` account buffer.
+pub fn decode_clock(data: [u8]) -> Option<ClockSysvar> {
+    if data.len() < CLOCK_BYTES { return .None }
+    .Some(ClockSysvar {
+        slot: std.bytes.load_u64_le(data, 0),
+        epoch_start_timestamp: std.bytes.load_u64_le(data, 8).cast_signed(),
+        epoch: std.bytes.load_u64_le(data, 16),
+        leader_schedule_epoch: std.bytes.load_u64_le(data, 24),
+        unix_timestamp: std.bytes.load_u64_le(data, 32).cast_signed(),
+    })
+}
+
+/// Encodes `ClockSysvar` into the exact 40-byte bincode layout stored in `SysvarClock`.
+pub fn encode_clock(c: ClockSysvar) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(CLOCK_BYTES)
+    out.push_u64_le(c.slot)
+    out.push_u64_le(c.epoch_start_timestamp.cast_unsigned())
+    out.push_u64_le(c.epoch)
+    out.push_u64_le(c.leader_schedule_epoch)
+    out.push_u64_le(c.unix_timestamp.cast_unsigned())
+    out
+}
+
+/// Alpenglow SIMD-0326 timestamp clamp: clamps `proposed_ts` into `[parent_ts, parent_ts + 2 * slot_delta_secs]`.
+/// Negative `slot_delta_secs` is treated as `0` so monotonicity (`result >= parent_ts`) always holds.
+pub fn clamp_clock_unix_timestamp(parent_ts: i64, proposed_ts: i64, slot_delta_secs: i64) -> i64 {
+    let delta = if slot_delta_secs < 0 { 0i64 } else { slot_delta_secs }
+    let max_ts = parent_ts.saturating_add(delta.saturating_mul(2))
+    if proposed_ts < parent_ts {
+        parent_ts
+    } else if proposed_ts > max_ts {
+        max_ts
+    } else {
+        proposed_ts
+    }
+}
+
+/// Derives the next slot's `SysvarClock` under Alpenglow SIMD-0326 rules using dynamic `EpochSchedule`:
+/// - `unix_timestamp = clamp(proposed_ts, parent.unix_timestamp, parent.unix_timestamp + 2 * slot_delta_secs)`
+/// - `epoch = schedule.get_epoch(slot)`
+/// - `leader_schedule_epoch = schedule.get_leader_schedule_epoch(slot)`
+/// - `epoch_start_timestamp` updates to `unix_timestamp` on epoch transition (`epoch > parent.epoch`),
+///   otherwise preserves `parent.epoch_start_timestamp`.
+pub fn derive_clock_simd0326(
+    parent: ClockSysvar,
+    slot: u64,
+    proposed_ts: i64,
+    slot_delta_secs: i64,
+    schedule: EpochSchedule,
+) -> ClockSysvar {
+    let unix_timestamp = clamp_clock_unix_timestamp(parent.unix_timestamp, proposed_ts, slot_delta_secs)
+    let epoch = schedule.get_epoch(slot)
+    let leader_schedule_epoch = schedule.get_leader_schedule_epoch(slot)
+    let epoch_start_timestamp = if epoch > parent.epoch { unix_timestamp } else { parent.epoch_start_timestamp }
+    ClockSysvar {
+        slot,
+        epoch_start_timestamp,
+        epoch,
+        leader_schedule_epoch,
+        unix_timestamp,
+    }
+}
+
+/// Derives the next slot's `SysvarClock` directly from nanosecond-resolution Alpenglow `BlockFooterV1`
+/// timestamps (`parent_time_ns`, `proposed_time_ns`) and `ns_per_slot` (e.g., `400_000_000` or `200_000_000`):
+/// clamps `proposed_time_ns` into `[parent_time_ns, parent_time_ns + 2 * slot_delta * ns_per_slot]`,
+/// floors to whole seconds, enforces `unix_timestamp >= parent.unix_timestamp`, and computes dynamic epoch fields.
+pub fn derive_clock_from_footer_ns(
+    parent: ClockSysvar,
+    parent_time_ns: u64,
+    proposed_time_ns: u64,
+    slot: u64,
+    ns_per_slot: u64,
+    schedule: EpochSchedule,
+) -> ClockSysvar {
+    let slot_delta = slot.saturating_sub(parent.slot)
+    let max_delta_ns = slot_delta.saturating_mul(ns_per_slot).saturating_mul(2)
+    let upper_ns = parent_time_ns.saturating_add(max_delta_ns)
+    let clamped_ns = if proposed_time_ns < parent_time_ns {
+        parent_time_ns
+    } else if proposed_time_ns > upper_ns {
+        upper_ns
+    } else {
+        proposed_time_ns
+    }
+    let ts_raw = (clamped_ns / 1_000_000_000).to_i64()
+    let unix_timestamp = if ts_raw < parent.unix_timestamp { parent.unix_timestamp } else { ts_raw }
+    let epoch = schedule.get_epoch(slot)
+    let leader_schedule_epoch = schedule.get_leader_schedule_epoch(slot)
+    let epoch_start_timestamp = if epoch > parent.epoch { unix_timestamp } else { parent.epoch_start_timestamp }
+    ClockSysvar {
+        slot,
+        epoch_start_timestamp,
+        epoch,
+        leader_schedule_epoch,
+        unix_timestamp,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exact IEEE-754 `f64` `SysvarRent` Minimum-Balance Decoder
+// ---------------------------------------------------------------------------
+
+/// Fixed Solana account metadata storage overhead in bytes (`ACCOUNT_STORAGE_OVERHEAD`).
+pub const ACCOUNT_STORAGE_OVERHEAD: u64 = 128
+/// Packed bincode byte size of `SysvarRent` (`8 + 8 + 1`).
+pub const RENT_BYTES: u64 = 17
+/// Default mainnet `lamports_per_byte_year`.
+pub const DEFAULT_LAMPORTS_PER_BYTE_YEAR: u64 = 3480
+/// Default mainnet `exemption_threshold` (`2.0f64` IEEE-754 bits).
+pub const DEFAULT_EXEMPTION_THRESHOLD_BITS: u64 = 0x4000_0000_0000_0000
+/// Default mainnet `burn_percent` (50%).
+pub const DEFAULT_BURN_PERCENT: u8 = 50
+
+/// Decoded `SysvarRent` storing exact IEEE-754 `f64` bits for deterministic consensus decoding.
+@derive(Copy, Eq, Show)
+pub struct RentSysvar {
+    lamports_per_byte_year: u64
+    exemption_threshold_bits: u64
+    burn_percent: u8
+}
+
+/// Default Solana mainnet `SysvarRent` (`3480` lamports/byte-year, `2.0` years, `50%` burn).
+pub fn RentSysvar.mainnet() -> RentSysvar {
+    RentSysvar {
+        lamports_per_byte_year: DEFAULT_LAMPORTS_PER_BYTE_YEAR,
+        exemption_threshold_bits: DEFAULT_EXEMPTION_THRESHOLD_BITS,
+        burn_percent: DEFAULT_BURN_PERCENT,
+    }
+}
+
+/// Decodes a `SysvarRent` bincode buffer (`>= 17` bytes, supporting both 17B on-chain bincode
+/// and 24B `#[repr(C)]` syscall payloads).
+pub fn decode_rent(data: [u8]) -> Option<RentSysvar> {
+    if data.len() < RENT_BYTES { return .None }
+    let lamports_per_byte_year = std.bytes.load_u64_le(data, 0)
+    let exemption_threshold_bits = std.bytes.load_u64_le(data, 8)
+    let burn_percent = data[16]
+    if burn_percent > 100 { return .None }
+    .Some(RentSysvar { lamports_per_byte_year, exemption_threshold_bits, burn_percent })
+}
+
+/// Encodes `RentSysvar` into the exact 17-byte bincode layout stored in `SysvarRent`.
+pub fn encode_rent(r: RentSysvar) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(RENT_BYTES)
+    out.push_u64_le(r.lamports_per_byte_year)
+    out.push_u64_le(r.exemption_threshold_bits)
+    out.push(r.burn_percent)
+    out
+}
+
+/// Returns the IEEE-754 `f64` value of `exemption_threshold`.
+pub fn RentSysvar.exemption_threshold(r: RentSysvar) -> f64 {
+    std.f64.from_bits(r.exemption_threshold_bits)
+}
+
+/// Computes Agave's exact `Rent::minimum_balance(data_len)`:
+///   `(((128 + data_len) * lamports_per_byte_year) as f64 * f64::from_bits(threshold_bits)) as u64`
+/// Truncates toward zero to `u64`, returns `0` for NaN/negative/zero thresholds, and saturates
+/// at `u64::MAX` on overflow or `+inf` (matching Rust `as u64` saturating float-to-int semantics).
+pub fn RentSysvar.minimum_balance(r: RentSysvar, data_len: u64) -> u64 {
+    let threshold = std.f64.from_bits(r.exemption_threshold_bits)
+    if std.f64.is_nan(threshold) || threshold <= 0.0 { return 0 }
+    let total_bytes = ACCOUNT_STORAGE_OVERHEAD.saturating_add(data_len)
+    let yearly = total_bytes.saturating_mul(r.lamports_per_byte_year)
+    let prod = yearly.to_f64() * threshold
+    if std.f64.is_nan(prod) || prod <= 0.0 { return 0 }
+    if !std.f64.is_finite(prod) { return std.u64.MAX }
+    std.f64.trunc(prod).to_u64()
+}
+
+/// Decodes raw `SysvarRent` bytes and computes `minimum_balance(data_len)`, returning `.None` if malformed.
+pub fn rent_minimum_balance_from_bytes(rent_bytes: [u8], data_len: u64) -> Option<u64> {
+    let r = decode_rent(rent_bytes)?
+    .Some(r.minimum_balance(data_len))
+}

@@ -1365,6 +1365,12 @@ impl RpcEngine {
         }
     }
 
+    /// Returns the normalized localhost Blood Node base URL (empty if unset).
+    #[inline]
+    pub fn node_url(&self) -> &str {
+        &self.node_url
+    }
+
     /// Attaches the live [`SubscriptionHub`] so `RpcEngine` can read the 0-hop in-process
     /// `FeeOracle` and publish `bloodStateSubscribe` deltas without breaking the 5-arg `new` signature.
     pub fn attach_hub(&self, hub: Arc<SubscriptionHub>) {

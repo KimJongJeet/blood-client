@@ -1,0 +1,177 @@
+/// Fixed-point Q32.32 skewed quote pricing for Blood Prop-AMM.
+///
+/// Pure arithmetic with zero account access, zero heap allocation, and ZERO division loops:
+/// - Wide `u64 * u64 -> (high, low)` + `>> 32` shift for all Q32.32 multiplications.
+/// - Exact 3-instruction floor reciprocal `floor(2^64 / p) = 1 + ((-p) / p)` for quote-to-base swaps.
+/// - Every rounding step strictly favors the pool, making round-trip arbitrage impossible.
+namespace propamm
+
+priv const HALF32: u64 = 0xffff_ffff
+/// `1.0` in Q32.32 fixed-point (`2^32`).
+pub const ONE_Q32: u64 = 0x1_0000_0000
+/// `ceil(2^32 / 10_000) = 429_497`: rounding spread UP ensures pricing always favors the pool.
+pub const BPS_Q32_UP: u64 = 429_497
+/// Threshold below which `amount_in * 2_000` cannot overflow `u64`.
+priv const SKEW_MUL_SAFE: u64 = 9_223_372_036_854_775
+
+/// Exact 128-bit unsigned product: `high * 2^64 + low`.
+@derive(Copy, Eq, Show)
+pub struct Wide { pub high: u64, pub low: u64 }
+
+/// Exact 64x64 -> 128-bit unsigned multiply using four 32-bit half-products.
+@inline(never)
+@overflow(wrap)
+pub fn mul_wide(a: u64, b: u64) -> Wide {
+    let a1 = a >> 32
+    let a0 = a & HALF32
+    let b1 = b >> 32
+    let b0 = b & HALF32
+    let low = a0 * b0
+    let middle = a1 * b0 + (low >> 32)
+    let cross = a0 * b1 + (middle & HALF32)
+    Wide {
+        high: a1 * b1 + (middle >> 32) + (cross >> 32),
+        low: (cross << 32) | (low & HALF32),
+    }
+}
+
+/// Computes `floor((a * b) / 2^32)` (or `ceil` when `round_up` is true). Returns `.None` on overflow.
+@inline(never)
+@overflow(wrap)
+pub fn mul_q32(a: u64, b: u64, round_up: bool) -> Option<u64> {
+    let p = mul_wide(a, b)
+    if p.high >= ONE_Q32 { return .None }
+    let q = (p.high << 32) | (p.low >> 32)
+    if !round_up || (p.low & HALF32) == 0 {
+        .Some(q)
+    } else if q == std.u64.MAX {
+        .None
+    } else {
+        .Some(q + 1)
+    }
+}
+
+@inline(always)
+pub fn mul_q32_floor(a: u64, b: u64) -> Option<u64> { mul_q32(a, b, false) }
+
+@inline(always)
+pub fn mul_q32_ceil(a: u64, b: u64) -> Option<u64> { mul_q32(a, b, true) }
+
+/// Exact floor reciprocal `floor(2^64 / p)` for any `p >= 2` using a single native `u64` divide:
+///   `floor(2^64 / p) = 1 + floor((2^64 - p) / p) = 1 + (0u64.wrapping_sub(p) / p)`.
+/// Zero division loops!
+@inline(always)
+@overflow(wrap)
+pub fn inv_q32_floor(p: u64) -> Option<u64> {
+    if p < 2 { return .None }
+    let neg_p = 0u64.wrapping_sub(p)
+    .Some(1 + (neg_p / p))
+}
+
+/// Monotonic size-proportional inventory skew in basis points, strictly bounded in `0..=skew`.
+@inline(always)
+@overflow(wrap)
+pub fn compute_skew_bps(amount_in: u64, depth: u64, skew: propamm.linear.SkewBps) -> u64 {
+    let max_skew: u64 = skew
+    if max_skew == 0 { return 0 }
+    if depth == 0 || amount_in >= depth { return max_skew }
+    let (num, den) = if amount_in > SKEW_MUL_SAFE {
+        (amount_in >> 12, depth >> 12)
+    } else {
+        (amount_in, depth)
+    }
+    (num * max_skew) / den
+}
+
+/// Pool pricing snapshot passed by reference to keep `quote_swap_raw` within sBPF `r1..r5`.
+@derive(Copy)
+pub struct QuoteCtx {
+    pub mid_price_q32: u64
+    pub max_base_out: u64
+    pub vault_a_books: u64
+    pub vault_b_books: u64
+}
+
+/// Unified 5-register Q32.32 skewed quote calculator (side 0 = A -> B, side 1 = B -> A).
+/// Returns `(out, 0)` on success or `(0, Fault.code())` on error.
+@inline(never)
+@overflow(wrap)
+pub fn quote_swap_raw(
+    ctx: QuoteCtx,
+    side: u8,
+    amount_in: u64,
+    spread: propamm.linear.SpreadBps,
+    skew: propamm.linear.SkewBps,
+) -> (u64, u64) {
+    if amount_in == 0 { return (0, Fault.BadInstruction.code()) }
+    if ctx.mid_price_q32 < 2 { return (0, Fault.BadPrice.code()) }
+    let depth = if side == 0 { ctx.vault_a_books } else { ctx.vault_b_books }
+    let total_bps: u64 = spread + compute_skew_bps(amount_in, depth, skew)
+    let delta_q32 = total_bps * BPS_Q32_UP
+
+    let eff_rate_q32 = if side == 0 {
+        let .Some(bid_q32) = mul_q32(ctx.mid_price_q32, ONE_Q32 - delta_q32, false) else {
+            return (0, Fault.MathOverflow.code())
+        }
+        bid_q32
+    } else {
+        let .Some(ask_q32) = mul_q32(ctx.mid_price_q32, ONE_Q32 + delta_q32, true) else {
+            return (0, Fault.MathOverflow.code())
+        }
+        let .Some(inv_q32) = inv_q32_floor(ask_q32) else {
+            return (0, Fault.MathOverflow.code())
+        }
+        inv_q32
+    }
+
+    let .Some(out) = mul_q32(amount_in, eff_rate_q32, false) else {
+        return (0, Fault.MathOverflow.code())
+    }
+    if out == 0 { return (0, Fault.SlippageExceeded.code()) }
+    if side == 1 && out > ctx.max_base_out { return (0, Fault.ExceedsMaxOut.code()) }
+    let out_books = if side == 0 { ctx.vault_b_books } else { ctx.vault_a_books }
+    if out > out_books { return (0, Fault.InsufficientLiquidity.code()) }
+    (out, 0)
+}
+
+/// Typed `fails { Fault }` wrapper for Base A -> Quote B (used by native unit/fuzz tests).
+pub fn quote_sell_base(
+    base_in: u64,
+    mid_price_q32: u64,
+    bid_spread: propamm.linear.SpreadBps,
+    skew: propamm.linear.SkewBps,
+    vault_a_books: u64,
+    vault_b_books: u64,
+) -> u64 fails { Fault } {
+    let ctx = QuoteCtx { mid_price_q32, max_base_out: 0, vault_a_books, vault_b_books }
+    let (out, err) = quote_swap_raw(ctx, 0, base_in, bid_spread, skew)
+    if err != 0 { fail code_to_fault(err) }
+    out
+}
+
+/// Typed `fails { Fault }` wrapper for Quote B -> Base A (used by native unit/fuzz tests).
+pub fn quote_buy_base(
+    quote_in: u64,
+    mid_price_q32: u64,
+    ask_spread: propamm.linear.SpreadBps,
+    skew: propamm.linear.SkewBps,
+    max_base_out: u64,
+    vault_a_books: u64,
+    vault_b_books: u64,
+) -> u64 fails { Fault } {
+    let ctx = QuoteCtx { mid_price_q32, max_base_out, vault_a_books, vault_b_books }
+    let (out, err) = quote_swap_raw(ctx, 1, quote_in, ask_spread, skew)
+    if err != 0 { fail code_to_fault(err) }
+    out
+}
+
+priv fn code_to_fault(code: u64) -> Fault {
+    match code {
+        1 => .BadInstruction
+        9 => .BadPrice
+        16 => .ExceedsMaxOut
+        17 => .InsufficientLiquidity
+        18 => .SlippageExceeded
+        _ => .MathOverflow
+    }
+}

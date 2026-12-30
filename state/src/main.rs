@@ -14,12 +14,13 @@ mod schedule;
 mod shm_tap;
 mod snapshot;
 mod solana;
+mod spec_shm;
 mod tap;
 mod types;
 mod ws;
 
 use crate::db::StateDb;
-use crate::http::{build_router, spawn_snapshot_if_idle, AppState};
+use crate::http::{build_router, spawn_snapshot_if_idle, AppState, TracePhysicsRuntime};
 use crate::rpc::RpcEngine;
 use crate::schedule::{run_prophet_loop, ScheduleManager};
 use crate::snapshot::SnapshotConfig;
@@ -262,6 +263,12 @@ async fn async_main() -> Result<()> {
         .unwrap_or_default();
     let snapshot_auto = env_bool("SNAPSHOT_AUTO");
     let snapshot_config = SnapshotConfig::from_env(node_url.clone());
+    let spec_ring_path = PathBuf::from(env_string(
+        "STATE_SPEC_RING_PATH",
+        spec_shm::DEFAULT_SPEC_RING_PATH,
+    ));
+    let shredstream_max_subs = grpc::BloodShredstreamService::max_subs_from_env();
+    let trace_runtime = Arc::new(TracePhysicsRuntime::from_env());
 
     info!(
         host = %state_host,
@@ -269,6 +276,10 @@ async fn async_main() -> Result<()> {
         dir = %state_dir.display(),
         cache_mb = state_cache_mb,
         node_url = %node_url,
+        io_uring = cfg!(feature = "io-uring"),
+        spec_ring = %spec_ring_path.display(),
+        shredstream_max_subs,
+        svm_bin = %trace_runtime.svm_bin().display(),
         snapshot_auto,
         send_key_configured = !send_key.is_empty(),
         "starting blood-state Level 3 NVMe engine"
@@ -315,15 +326,23 @@ async fn async_main() -> Result<()> {
         snapshot_progress: Arc::clone(&snapshot_progress),
         snapshot_active: Arc::clone(&snapshot_active),
         snapshot_config,
+        trace: trace_runtime,
     });
 
-    // Live BTAP v1 block stream indexer + Blood SVM stale-account hydrator + WebSocket event fanout.
+    // Live BTAP v1/v2/v3 block + ShredStream indexer & WebSocket event fanout.
     let tap_handle = tokio::spawn(run_tap_loop(
         Arc::clone(&db),
         node_url.clone(),
         send_key.clone(),
         Arc::clone(&snapshot_active),
         Arc::clone(&hub),
+    ));
+
+    // Optional read-only BSPEC v1 speculative state reader (STRICT INVARIANT: zero StateDb access!).
+    let spec_handle = tokio::spawn(spec_shm::run_spec_shm_loop(
+        Arc::clone(&hub),
+        spec_ring_path,
+        Arc::clone(&shutdown_flag),
     ));
 
     // Zero-RPC Prophet ChaCha20 epoch leader schedule engine + live self-auditor + BSCH v1 pusher.
@@ -365,13 +384,20 @@ async fn async_main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut tcp_shutdown_rx = shutdown_rx.clone();
 
-    // Optional Yellowstone Dragon's Mouth gRPC listener (Unix socket for Caddy h2c TLS and/or TCP).
+    // Optional Yellowstone Dragon's Mouth (`geyser.Geyser`) + Drop-In ShredStream
+    // (`shredstream.ShredstreamProxy`) HTTP/2 gRPC listener (Unix socket and/or TCP).
     let grpc_token = env_string("GRPC_X_TOKEN", "");
     let grpc_svc = grpc::BloodGeyserService::new(
         Arc::clone(&db),
         Arc::clone(&hub),
         Arc::clone(&rpc),
+        grpc_token.clone(),
+    );
+    let shred_svc = grpc::BloodShredstreamService::new(
+        Arc::clone(&db),
+        Arc::clone(&hub),
         grpc_token,
+        shredstream_max_subs,
     );
     #[cfg(unix)]
     let grpc_unix_handle = {
@@ -379,10 +405,11 @@ async fn async_main() -> Result<()> {
         if !grpc_sock_env.is_empty() {
             let sock_path = PathBuf::from(grpc_sock_env);
             let svc = grpc_svc.clone();
+            let shred = shred_svc.clone();
             let rx = shutdown_rx.clone();
             Some(tokio::spawn(async move {
-                if let Err(err) = grpc::serve_grpc_unix(&sock_path, svc, rx).await {
-                    warn!(error = %err, "Yellowstone gRPC Unix server stopped");
+                if let Err(err) = grpc::serve_grpc_unix(&sock_path, svc, shred, rx).await {
+                    warn!(error = %err, "Yellowstone/ShredStream gRPC Unix server stopped");
                 }
             }))
         } else {
@@ -395,10 +422,11 @@ async fn async_main() -> Result<()> {
             match grpc_addr_env.parse::<std::net::SocketAddr>() {
                 Ok(addr) => {
                     let svc = grpc_svc.clone();
+                    let shred = shred_svc.clone();
                     let rx = shutdown_rx.clone();
                     Some(tokio::spawn(async move {
-                        if let Err(err) = grpc::serve_grpc_tcp(addr, svc, rx).await {
-                            warn!(error = %err, "Yellowstone gRPC TCP server stopped");
+                        if let Err(err) = grpc::serve_grpc_tcp(addr, svc, shred, rx).await {
+                            warn!(error = %err, "Yellowstone/ShredStream gRPC TCP server stopped");
                         }
                     }))
                 }
@@ -464,8 +492,10 @@ async fn async_main() -> Result<()> {
     // Cancel background tasks and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.
     shutdown_flag.store(true, Ordering::Release);
     tap_handle.abort();
+    spec_handle.abort();
     prophet_handle.abort();
     let _ = tap_handle.await;
+    let _ = spec_handle.await;
     let _ = prophet_handle.await;
     drop(app_state);
     drop(rpc);

@@ -1,0 +1,212 @@
+/// Strict W^X executable memory allocator and `@indirect` native entry trampoline for the sBPF JIT.
+/// Allocates page-aligned `PROT_READ | PROT_WRITE`, copies emitted x86_64 code + read-only jump table,
+/// and transitions strictly to `PROT_READ | PROT_EXEC` (never RWX).
+namespace svm
+
+/// Page protection & mapping flags for anonymous JIT code pages.
+priv const JIT_PROT_READ: i32 = 1
+priv const JIT_PROT_WRITE: i32 = 2
+priv const JIT_PROT_EXEC: i32 = 4
+priv const JIT_MAP_PRIVATE: i32 = 0x02
+priv const JIT_MAP_FAILED: u64 = 0xffffffffffffffff
+priv const JIT_PAGE_SIZE: u64 = 4096
+
+/// Why native JIT code allocation or execution failed.
+@derive(Copy, Eq, Show)
+pub enum JitError {
+    MmapFailed
+    MprotectFailed
+    EmptyCode
+    UnsupportedArch
+}
+
+/// ABI-stable context block passed in `RDI` to compiled sBPF native code.
+/// Every field is `u64` (8-byte aligned) so offsets are exact multiples of 8 with zero padding.
+@repr(C)
+pub struct JitCtx {
+    /// sBPF registers `r0..r10` (indices 0..10; padded to 16 entries = 128 bytes).
+    regs: [u64; 16]         // offset 0
+    pc: u64                 // offset 128
+    units: u64              // offset 136
+    call_depth: u64         // offset 144
+    entry_addr: u64         // offset 152
+    pc_table_ptr: u64       // offset 160
+    text_len: u64           // offset 168
+    text_at: u64            // offset 176
+    frame_size: u64         // offset 184
+    stack_ptr: u64          // offset 192
+    stack_len: u64          // offset 200
+    heap_ptr: u64           // offset 208
+    heap_len: u64           // offset 216
+    input_ptr: u64          // offset 224
+    input_len: u64          // offset 232
+    rodata_ptr: u64         // offset 240
+    rodata_len: u64         // offset 248
+    rodata_area: u64        // offset 256
+    near_at: u64            // offset 264
+    near_len: u64           // offset 272
+    near_base: u64          // offset 280
+    near_writable: u64      // offset 288
+    exit_kind: u64          // offset 296
+    fault_code: u64         // offset 304
+    exit_aux: u64           // offset 312
+    exit_aux2: u64          // offset 320
+    /// 64-frame call stack (64 frames * 8 u64s = 512 u64s = 4096 bytes).
+    /// Frame k at offset `328 + k * 64`: `[r6, r7, r8, r9, frame, place, ret_native, 0]`.
+    call_stack: [u64; 512]  // offset 328
+}
+
+// Byte offsets into `JitCtx` (verified against struct fields above).
+pub const JIT_OFF_REGS: i32 = 0
+pub const JIT_OFF_PC: i32 = 128
+pub const JIT_OFF_UNITS: i32 = 136
+pub const JIT_OFF_CALL_DEPTH: i32 = 144
+pub const JIT_OFF_ENTRY_ADDR: i32 = 152
+pub const JIT_OFF_PC_TABLE_PTR: i32 = 160
+pub const JIT_OFF_TEXT_LEN: i32 = 168
+pub const JIT_OFF_TEXT_AT: i32 = 176
+pub const JIT_OFF_FRAME_SIZE: i32 = 184
+pub const JIT_OFF_STACK_PTR: i32 = 192
+pub const JIT_OFF_STACK_LEN: i32 = 200
+pub const JIT_OFF_HEAP_PTR: i32 = 208
+pub const JIT_OFF_HEAP_LEN: i32 = 216
+pub const JIT_OFF_INPUT_PTR: i32 = 224
+pub const JIT_OFF_INPUT_LEN: i32 = 232
+pub const JIT_OFF_RODATA_PTR: i32 = 240
+pub const JIT_OFF_RODATA_LEN: i32 = 248
+pub const JIT_OFF_RODATA_AREA: i32 = 256
+pub const JIT_OFF_NEAR_AT: i32 = 264
+pub const JIT_OFF_NEAR_LEN: i32 = 272
+pub const JIT_OFF_NEAR_BASE: i32 = 280
+pub const JIT_OFF_NEAR_WRITABLE: i32 = 288
+pub const JIT_OFF_EXIT_KIND: i32 = 296
+pub const JIT_OFF_FAULT_CODE: i32 = 304
+pub const JIT_OFF_EXIT_AUX: i32 = 312
+pub const JIT_OFF_EXIT_AUX2: i32 = 320
+pub const JIT_OFF_CALL_STACK: i32 = 328
+
+/// Zero-initialized `JitCtx`.
+pub fn JitCtx.zero() -> JitCtx {
+    JitCtx {
+        regs: [0u64; 16]
+        pc: 0
+        units: 0
+        call_depth: 0
+        entry_addr: 0
+        pc_table_ptr: 0
+        text_len: 0
+        text_at: 0
+        frame_size: 0
+        stack_ptr: 0
+        stack_len: 0
+        heap_ptr: 0
+        heap_len: 0
+        input_ptr: 0
+        input_len: 0
+        rodata_ptr: 0
+        rodata_len: 0
+        rodata_area: 0
+        near_at: 0
+        near_len: 0
+        near_base: 0
+        near_writable: 0
+        exit_kind: 0
+        fault_code: 0
+        exit_aux: 0
+        exit_aux2: 0
+        call_stack: [0u64; 512]
+    }
+}
+
+/// Direct libc bindings for strict W^X code memory and indirect native code entry.
+pub extern service JitOs {
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    fn mprotect(addr: u64, bytes: u64, prot: i32) -> i32 = "mprotect"
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap"
+    @indirect fn enter_jit(
+        fp: u64,
+        mut ctx: JitCtx,
+        @ptr mut stack: [u8],
+        @ptr mut heap: [u8],
+        @ptr mut input: [u8],
+        @ptr rodata: [u8],
+    ) -> u64
+}
+
+/// Owned W^X executable mapping holding compiled machine code and its read-only PC dispatch table.
+pub struct JitMem {
+    base: u64
+    map_len: u64
+    code_len: u64
+    table_off: u64
+    table_len: u64
+}
+
+/// Returns the anonymous mmap flag for the current Unix host.
+priv fn jit_map_anon() -> i32 {
+    if std.os.macos() { 0x1000 } else { 0x20 }
+}
+
+/// Allocates page-aligned `RW` memory, copies `code` and relocates `pc_offsets` into an 8-byte-aligned
+/// jump table at `base + table_off`, then flips the mapping strictly to `RX` (W^X).
+pub fn JitMem.alloc_wx(code: [u8], pc_offsets: [u64]) -> JitMem needs { JitOs, std.Unsafe } fails { JitError } {
+    if code.len() == 0 { fail JitError.EmptyCode }
+    let code_aligned = (code.len() + 7) & 0xfffffffffffffff8
+    let table_bytes = pc_offsets.len() * 8
+    let total = code_aligned + table_bytes
+    let map_len = (total + JIT_PAGE_SIZE - 1) / JIT_PAGE_SIZE * JIT_PAGE_SIZE
+
+    let addr = JitOs.mmap(0, map_len, JIT_PROT_READ | JIT_PROT_WRITE, JIT_MAP_PRIVATE | jit_map_anon(), -1, 0)
+    if addr == 0 || addr == JIT_MAP_FAILED { fail JitError.MmapFailed }
+
+    let p = std.ffi.MutPtr.from_raw<u8>(addr)
+    let i: u64 = 0
+    while i < code.len() {
+        p.write_at(i, code[i])
+        i += 1
+    }
+    let tp = std.ffi.MutPtr.from_raw<u64>(addr + code_aligned)
+    let k: u64 = 0
+    while k < pc_offsets.len() {
+        tp.write_at(k, addr + pc_offsets[k])
+        k += 1
+    }
+
+    let rc = JitOs.mprotect(addr, map_len, JIT_PROT_READ | JIT_PROT_EXEC)
+    if rc != 0 {
+        let _ = JitOs.munmap(addr, map_len)
+        fail JitError.MprotectFailed
+    }
+
+    JitMem {
+        base: addr
+        map_len
+        code_len: code.len()
+        table_off: code_aligned
+        table_len: pc_offsets.len()
+    }
+}
+
+/// Absolute address of the read-only native PC dispatch table.
+pub fn JitMem.table_addr(mem: JitMem) -> u64 { mem.base + mem.table_off }
+
+/// Releases the W^X mapping via `munmap`. Idempotent if already freed.
+pub fn JitMem.free(mut mem: JitMem) needs { JitOs } {
+    if mem.base != 0 && mem.map_len != 0 {
+        let _ = JitOs.munmap(mem.base, mem.map_len)
+        mem.base = 0
+        mem.map_len = 0
+    }
+}
+
+/// Invokes the compiled native prologue at `mem.base` with live borrowed VM memory slices.
+pub fn jit_enter_native(
+    mem: JitMem,
+    mut ctx: JitCtx,
+    mut stack: [u8],
+    mut heap: [u8],
+    mut input: [u8],
+    rodata: [u8],
+) -> u64 needs { JitOs } {
+    JitOs.enter_jit(mem.base, mut ctx, mut stack, mut heap, mut input, rodata)
+}

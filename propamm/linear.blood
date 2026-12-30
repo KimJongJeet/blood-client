@@ -1,0 +1,155 @@
+/// Compile-time linear capability witnesses and nominal refined types for Blood Prop-AMM.
+///
+/// Sealed in `propamm.linear`: Blood enforces that `linear struct` construction and destructuring
+/// are strictly restricted to this namespace, and every linear value must be consumed exactly once
+/// on every control-flow path. All witness structs are zero-sized and `@inline(always)`, so LLVM
+/// erases them to 0 extra sBPF v3 instructions (0 CU overhead).
+namespace propamm.linear
+
+/// Nominal refined basis-point spread: statically guaranteed `<= 500` bps (5.00% max).
+pub type SpreadBps = u64 where self <= 500;
+
+/// Nominal refined inventory skew cap: statically guaranteed `<= 2_000` bps (20.00% max).
+pub type SkewBps = u64 where self <= 2_000;
+
+/// Proof that the required authority or user account signed the transaction.
+pub linear struct SignerWitness {}
+
+/// Proof that the pool account is owned by this program and holds a valid initialized header.
+pub linear struct OwnerChecked {}
+
+/// Proof that the current Solana Clock slot is within the quote's `valid_until_slot` window.
+pub linear struct OracleFreshWitness {}
+
+/// Proof that base and quote vaults are distinct accounts bound to this pool.
+pub linear struct VaultPairDisjoint {}
+
+/// Linear solvency obligation opened before executing token transfers; must be discharged into
+/// `VaultBalanced` after verifying post-CPI vault balances cover pool books, or explicitly
+/// aborted on a failing rollback path.
+pub linear struct SolvencyObligation {}
+
+/// Proof that both vaults hold at least what the pool's internal books record after a swap.
+pub linear struct VaultBalanced {}
+
+@inline(always)
+pub fn verify_signer(is_signer: bool) -> Option<SignerWitness> {
+    if is_signer { .Some(SignerWitness {}) } else { .None }
+}
+
+@inline(always)
+pub fn verify_owner(owner_ok: bool) -> Option<OwnerChecked> {
+    if owner_ok { .Some(OwnerChecked {}) } else { .None }
+}
+
+@inline(always)
+pub fn verify_oracle_fresh(current_slot: u64, valid_until_slot: u64) -> Option<OracleFreshWitness> {
+    if current_slot <= valid_until_slot { .Some(OracleFreshWitness {}) } else { .None }
+}
+
+@inline(always)
+pub fn verify_vaults_disjoint(disjoint: bool) -> Option<VaultPairDisjoint> {
+    if disjoint { .Some(VaultPairDisjoint {}) } else { .None }
+}
+
+@inline(always)
+pub fn parse_spread_bps(raw: u64) -> Option<SpreadBps> {
+    SpreadBps.check(raw)
+}
+
+@inline(always)
+pub fn parse_skew_bps(raw: u64) -> Option<SkewBps> {
+    SkewBps.check(raw)
+}
+
+/// Zero-cost refinement witness sink: requires path-sensitive compile-time proof of
+/// `SpreadBps` (`<= 500`) and `SkewBps` (`<= 2_000`) and compiles to 0 sBPF instructions.
+@inline(always)
+pub fn seal_quote_bounds(_bid: SpreadBps, _ask: SpreadBps, _skew: SkewBps) {}
+
+/// Consumes a single `OwnerChecked` witness (e.g., when an early check fails after owner check).
+@inline(always)
+pub fn drop_owner(move w: OwnerChecked) {
+    let OwnerChecked {} = move w
+}
+
+/// Consumes a single `SignerWitness` on an error exit path.
+@inline(always)
+pub fn drop_signer(move w: SignerWitness) {
+    let SignerWitness {} = move w
+}
+
+/// Consumes a single `OracleFreshWitness` on an error exit path.
+@inline(always)
+pub fn drop_oracle_fresh(move w: OracleFreshWitness) {
+    let OracleFreshWitness {} = move w
+}
+
+/// Consumes a single `VaultPairDisjoint` on an error exit path.
+@inline(always)
+pub fn drop_vaults_disjoint(move w: VaultPairDisjoint) {
+    let VaultPairDisjoint {} = move w
+}
+
+/// Commits an `init_pool` state transition by consuming all required initialization witnesses.
+@inline(always)
+pub fn commit_init(
+    move owner: OwnerChecked,
+    move signer: SignerWitness,
+    move disjoint: VaultPairDisjoint,
+) {
+    let OwnerChecked {} = move owner
+    let SignerWitness {} = move signer
+    let VaultPairDisjoint {} = move disjoint
+}
+
+/// Commits an `update_quote` state transition by consuming both required authorization witnesses.
+@inline(always)
+pub fn commit_quote_update(move owner: OwnerChecked, move signer: SignerWitness) {
+    let OwnerChecked {} = move owner
+    let SignerWitness {} = move signer
+}
+
+/// Opens a linear `SolvencyObligation` once all four pre-swap security witnesses have been proved.
+@inline(always)
+pub fn open_solvency(
+    move signer: SignerWitness,
+    move owner: OwnerChecked,
+    move fresh: OracleFreshWitness,
+    move disjoint: VaultPairDisjoint,
+) -> SolvencyObligation {
+    let SignerWitness {} = move signer
+    let OwnerChecked {} = move owner
+    let OracleFreshWitness {} = move fresh
+    let VaultPairDisjoint {} = move disjoint
+    SolvencyObligation {}
+}
+
+/// Discharges `SolvencyObligation` into `VaultBalanced` iff post-CPI vault balances cover pool books.
+@inline(always)
+pub fn verify_solvency(
+    move ob: SolvencyObligation,
+    vault_a_actual: u64,
+    vault_a_books: u64,
+    vault_b_actual: u64,
+    vault_b_books: u64,
+) -> Option<VaultBalanced> {
+    let SolvencyObligation {} = move ob
+    if vault_a_actual >= vault_a_books && vault_b_actual >= vault_b_books {
+        .Some(VaultBalanced {})
+    } else {
+        .None
+    }
+}
+
+/// Discharges `SolvencyObligation` strictly on a failing swap path where Solana rolls back state.
+@inline(always)
+pub fn abort_solvency(move ob: SolvencyObligation) {
+    let SolvencyObligation {} = move ob
+}
+
+/// Finalizes a swap by consuming the proved `VaultBalanced` witness.
+@inline(always)
+pub fn commit_swap(move balanced: VaultBalanced) {
+    let VaultBalanced {} = move balanced
+}

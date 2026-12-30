@@ -1,0 +1,121 @@
+/// Native C-ABI shared library (`libblood_svm.so`) exporting Firedancer `solana-conformance`
+/// `sol_compat_*_v1` entrypoints directly backed by Blood SVM (`svm/proto.blood`).
+namespace blood_svm
+
+priv const KIND_ELF_LOADER: u8 = 1
+priv const KIND_VM_VALIDATE: u8 = 2
+priv const KIND_VM_INTERP: u8 = 3
+priv const KIND_SYSCALL: u8 = 4
+
+/// Copies protobuf input bytes across the C ABI, dispatches into Blood SVM's pure-Blood
+/// `protosol` engine, and writes serialized protobuf effects into `out_ptr[0..*out_sz]`.
+/// Returns `1` on success, `0` on null pointer, malformed protobuf input, or insufficient `out_sz`.
+priv fn dispatch_compat(
+    kind: u8,
+    out_ptr: Option<std.ffi.MutPtr<u8>>,
+    out_sz: Option<std.ffi.MutPtr<u64>>,
+    in_ptr: Option<std.ffi.Ptr<u8>>,
+    in_sz: u64,
+) -> i32 needs { std.Unsafe } {
+    let .Some(out_p) = out_ptr else { return 0 }
+    let .Some(sz_p) = out_sz else { return 0 }
+    let cap = sz_p.read()
+    let in_buf: Vec<u8> = Vec.with_capacity_u8(in_sz)
+    if in_sz > 0 {
+        let .Some(in_p) = in_ptr else { return 0 }
+        let i: u64 = 0
+        while i < in_sz {
+            in_buf.push(in_p.read_at(i))
+            i += 1
+        }
+    }
+    let encoded: Option<Vec<u8>> = if kind == KIND_ELF_LOADER {
+        svm.compat_elf_loader_v1(in_buf)
+    } else if kind == KIND_VM_VALIDATE {
+        svm.compat_vm_validate_v1(in_buf)
+    } else if kind == KIND_VM_INTERP {
+        svm.compat_vm_interp_v1(in_buf)
+    } else if kind == KIND_SYSCALL {
+        svm.compat_syscall_execute_v1(in_buf)
+    } else {
+        .None
+    }
+    let .Some(res) = move encoded else { return 0 }
+    let need = res.len()
+    if need > cap {
+        sz_p.write(need)
+        return 0
+    }
+    let j: u64 = 0
+    while j < need {
+        out_p.write_at(j, res[j])
+        j += 1
+    }
+    sz_p.write(need)
+    1
+}
+
+/// Initializes the Blood SVM conformance target (stateless; accepts Firedancer log level).
+@export("sol_compat_init")
+pub fn sol_compat_init(log_level: i32) {
+    let _ = log_level
+}
+
+/// Tears down the Blood SVM conformance target (stateless).
+@export("sol_compat_fini")
+pub fn sol_compat_fini() {}
+
+/// Firedancer `sol_compat_elf_loader_v1`: `ELFLoaderCtx` -> `ELFLoaderEffects`.
+@export("sol_compat_elf_loader_v1")
+pub fn sol_compat_elf_loader_v1(
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_sz: Option<std.ffi.MutPtr<u64>>,
+    input: Option<std.ffi.Ptr<u8>>,
+    in_sz: u64,
+) -> i32 {
+    provide { std.Unsafe } { dispatch_compat(KIND_ELF_LOADER, out, out_sz, input, in_sz) }
+}
+
+/// Firedancer `sol_compat_vm_validate_v1`: `FullVmContext` -> `ValidateVmEffects`.
+@export("sol_compat_vm_validate_v1")
+pub fn sol_compat_vm_validate_v1(
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_sz: Option<std.ffi.MutPtr<u64>>,
+    input: Option<std.ffi.Ptr<u8>>,
+    in_sz: u64,
+) -> i32 {
+    provide { std.Unsafe } { dispatch_compat(KIND_VM_VALIDATE, out, out_sz, input, in_sz) }
+}
+
+/// Firedancer `sol_compat_vm_interp_v1`: `SyscallContext` -> `SyscallEffects`.
+@export("sol_compat_vm_interp_v1")
+pub fn sol_compat_vm_interp_v1(
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_sz: Option<std.ffi.MutPtr<u64>>,
+    input: Option<std.ffi.Ptr<u8>>,
+    in_sz: u64,
+) -> i32 {
+    provide { std.Unsafe } { dispatch_compat(KIND_VM_INTERP, out, out_sz, input, in_sz) }
+}
+
+/// Firedancer `sol_compat_syscall_execute_v1`: `SyscallContext` -> `SyscallEffects`.
+@export("sol_compat_syscall_execute_v1")
+pub fn sol_compat_syscall_execute_v1(
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_sz: Option<std.ffi.MutPtr<u64>>,
+    input: Option<std.ffi.Ptr<u8>>,
+    in_sz: u64,
+) -> i32 {
+    provide { std.Unsafe } { dispatch_compat(KIND_SYSCALL, out, out_sz, input, in_sz) }
+}
+
+/// Official `firedancer-io/test-vectors` alias for syscall conformance fixtures.
+@export("sol_compat_vm_syscall_execute_v1")
+pub fn sol_compat_vm_syscall_execute_v1(
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_sz: Option<std.ffi.MutPtr<u64>>,
+    input: Option<std.ffi.Ptr<u8>>,
+    in_sz: u64,
+) -> i32 {
+    provide { std.Unsafe } { dispatch_compat(KIND_SYSCALL, out, out_sz, input, in_sz) }
+}

@@ -1,0 +1,27 @@
+/// Minimal sBPF v3 program entrypoint for the reference `blood-solana` DeFi Vault program.
+///
+/// Wires `sol.kernel.parse_input` and `sol.kernel.LiveSolana` into `sol.vault.dispatch`.
+/// Returns `0` on success or the numeric `SolError.code()` on refusal.
+namespace sol
+
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { sol.kernel.RawSyscalls } {
+            provide { sol.kernel.LiveSolana } {
+                try {
+                    sol.kernel.parse_input(input)?
+                    let _ = sol.vault.dispatch()?
+                    0
+                } catch { err => err.code() }
+            }
+        }
+    }
+}
+
+/// Reachability anchor for `blood build sol.main --emit ir` (Solana never calls `main`).
+pub fn main() {
+    if std.perf.now_ns() == 0 {
+        let _ = entrypoint(0)
+    }
+}

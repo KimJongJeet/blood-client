@@ -262,3 +262,146 @@ test "ContactInfo encodes and decodes SOCKET_GOSSIP and SOCKET_TVU in ascending 
     assert parsed.has(SOCKET_GOSSIP)
     assert parsed.has(SOCKET_TVU)
 }
+
+test "Precomputed GF(2^8) tables and RS(32,32) generator match runtime computation byte-for-byte" {
+    let cached = GfTables.new()
+    let runtime = gf_tables_compute_uncached()
+    for i in 0..512 { assert cached.exp[i] == runtime.exp[i] }
+    for i in 0..256 { assert cached.log[i] == runtime.log[i] }
+
+    let fc = FecCache.new()
+    let .Some(g32) = fec_build_generator_flat(runtime, 32, 32) else { assert false; return }
+    for r in 0..64 {
+        for c in 0..32 {
+            assert fc.gen32_coeff(r, c) == g32[r * 32 + c]
+        }
+    }
+    // Verify prefix property for smaller coding counts (32+8 and 32+16).
+    for m in [8u64, 16u64] {
+        let .Some(gm) = fec_build_generator_flat(runtime, 32, m) else { assert false; return }
+        for r in 0..(32 + m) {
+            for c in 0..32 {
+                assert fc.gen32_coeff(r, c) == gm[r * 32 + c]
+            }
+        }
+    }
+}
+
+test "FecCache RS 32+32 recovery is bit-for-bit identical to uncached and measurably faster" {
+    provide { std.sys.Clock.Live } {
+        let shard_len: u64 = 987
+        let orig: Vec<Vec<u8>> = Vec.with_capacity(32)
+        for d in 0..32 {
+            let buf: Vec<u8> = Vec.with_capacity(shard_len)
+            for b in 0..shard_len {
+                buf.push(((d * 53 + b * 29 + 11) & 0xff).to_u8())
+            }
+            orig.push(move buf)
+        }
+        let cache = FecCache.new()
+        let .Some(parity) = fec_encode_with_cache(cache, orig, 32) else { assert false; return }
+        assert parity.len() == 32
+
+        // Test bit-for-bit equivalence across 1, 4, and 16 erased data shards (with full parity rebuild).
+        let erased_sets: Vec<Vec<u64>> = [
+            [7u64],
+            [0u64, 9u64, 21u64, 31u64],
+            [0u64, 2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 14u64, 16u64, 18u64, 20u64, 22u64, 24u64, 26u64, 28u64, 30u64],
+        ]
+        for erased in erased_sets {
+            let s_cached: Vec<Vec<u8>> = Vec.with_capacity(64)
+            let p_cached: Vec<bool> = Vec.with_capacity(64)
+            let s_uncached: Vec<Vec<u8>> = Vec.with_capacity(64)
+            let p_uncached: Vec<bool> = Vec.with_capacity(64)
+            for i in 0..32 {
+                if erased.contains(i) {
+                    s_cached.push([])
+                    p_cached.push(false)
+                    s_uncached.push([])
+                    p_uncached.push(false)
+                } else {
+                    s_cached.push(orig[i].clone())
+                    p_cached.push(true)
+                    s_uncached.push(orig[i].clone())
+                    p_uncached.push(true)
+                }
+            }
+            for p in 0..32 {
+                if p < erased.len() {
+                    s_cached.push(parity[p].clone())
+                    p_cached.push(true)
+                    s_uncached.push(parity[p].clone())
+                    p_uncached.push(true)
+                } else {
+                    s_cached.push([])
+                    p_cached.push(false)
+                    s_uncached.push([])
+                    p_uncached.push(false)
+                }
+            }
+            assert fec_reconstruct_with_cache(cache, 32, 32, mut s_cached, mut p_cached, true)
+            assert fec_reconstruct_uncached(32, 32, mut s_uncached, mut p_uncached, true)
+            for i in 0..64 {
+                assert p_cached[i] && p_uncached[i]
+                assert s_cached[i].eq(s_uncached[i])
+            }
+            for i in 0..32 { assert s_cached[i].eq(orig[i]) }
+            for p in 0..32 { assert s_cached[32 + p].eq(parity[p]) }
+        }
+
+        // Benchmark 8 repeated 4-shard RS 32+32 recoveries: cached must beat uncached cleanly.
+        let rounds: u64 = 8
+        let t0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            let shards: Vec<Vec<u8>> = Vec.with_capacity(64)
+            let present: Vec<bool> = Vec.with_capacity(64)
+            for i in 0..32 {
+                if i == 2 || i == 11 || i == 19 || i == 29 {
+                    shards.push([])
+                    present.push(false)
+                } else {
+                    shards.push(orig[i].clone())
+                    present.push(true)
+                }
+            }
+            for p in 0..32 {
+                if p < 4 {
+                    shards.push(parity[p].clone())
+                    present.push(true)
+                } else {
+                    shards.push([])
+                    present.push(false)
+                }
+            }
+            assert fec_reconstruct_uncached(32, 32, mut shards, mut present, true)
+        }
+        let uncached_ns = std.sys.Clock.now() - t0
+
+        let t1 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            let shards: Vec<Vec<u8>> = Vec.with_capacity(64)
+            let present: Vec<bool> = Vec.with_capacity(64)
+            for i in 0..32 {
+                if i == 2 || i == 11 || i == 19 || i == 29 {
+                    shards.push([])
+                    present.push(false)
+                } else {
+                    shards.push(orig[i].clone())
+                    present.push(true)
+                }
+            }
+            for p in 0..32 {
+                if p < 4 {
+                    shards.push(parity[p].clone())
+                    present.push(true)
+                } else {
+                    shards.push([])
+                    present.push(false)
+                }
+            }
+            assert fec_reconstruct_with_cache(cache, 32, 32, mut shards, mut present, true)
+        }
+        let cached_ns = std.sys.Clock.now() - t1
+        assert cached_ns < uncached_ns
+    }
+}

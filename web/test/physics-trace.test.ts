@@ -1,0 +1,797 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "typescript";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const WEB_ROOT = resolve(__dirname, "..");
+
+const EMOJI_RE = /\p{Extended_Pictographic}/u;
+const PRIVATE_HOST_RE = /\bfly\.dev\b|\bflycast\b|\.[a-z0-9-]+\.internal\b/i;
+
+function readWebFile(relPath: string): string {
+  return readFileSync(resolve(WEB_ROOT, relPath), "utf8");
+}
+
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[\s;{(,])\/\/.*$/gm, "$1");
+}
+
+function findLeakedIpv4(source: string): string[] {
+  const matches = source.matchAll(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g);
+  const found: string[] = [];
+  for (const m of matches) {
+    const full = m[0];
+    const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (!octets.every((n) => n >= 0 && n <= 255)) continue;
+    const start = m.index ?? 0;
+    const end = start + full.length;
+    const prev = source[start - 1] ?? "";
+    const next = source[end] ?? "";
+    if (prev === "." || next === ".") continue;
+    found.push(full);
+  }
+  return found;
+}
+
+/**
+ * Loads the pure exported TypeScript helper section from a React client component
+ * by transpiling strictly the pure block to ESM in memory (zero duplication).
+ */
+async function loadPureSection<T>(
+  relPath: string,
+  startMarker: string,
+  endMarker: string,
+  preludeImports: string,
+): Promise<T> {
+  const src = readWebFile(relPath);
+  const start = src.indexOf(startMarker);
+  const end = src.indexOf(endMarker);
+  assert.ok(start !== -1 && end > start, `${relPath} must contain ${startMarker}..${endMarker}`);
+  const tsCode = `${preludeImports}\n${src.slice(start + startMarker.length, end)}`;
+  const transpiled = ts.transpileModule(tsCode, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(transpiled, "utf8").toString("base64")}`;
+  return (await import(dataUrl)) as T;
+}
+
+const clientsHref = pathToFileURL(resolve(WEB_ROOT, "src/lib/clients.ts")).href;
+const formatHref = pathToFileURL(resolve(WEB_ROOT, "src/lib/format.ts")).href;
+const explorerReadHref = pathToFileURL(resolve(WEB_ROOT, "src/lib/explorer-read.ts")).href;
+
+const traceHelpersPromise = loadPureSection<{
+  parseElf64Symtab: (buf: Uint8Array) => {
+    ok: boolean;
+    error?: string;
+    sbpfVersion?: number;
+    textAddr?: number;
+    textSize?: number;
+    sourceSection?: ".symtab" | ".dynsym";
+    symbols?: Array<{
+      rawName: string;
+      name: string;
+      address: number;
+      size: number;
+      type: "func" | "object" | "other";
+    }>;
+  };
+  demangleSymbolName: (rawName: string) => string;
+  resolveSymbolForPc: (
+    elf: unknown,
+    pc: number,
+  ) => { name: string; rawName: string; offsetBytes: number; display: string } | null;
+  aggregateFlamegraph: (
+    frames: Array<{
+      id: string;
+      parentId: string | null;
+      depth: number;
+      program: string;
+      programName: string;
+      label: string;
+      kind: "program" | "cpi" | "syscall";
+      cu: number;
+      startStep: number;
+      endStep: number;
+      ok: boolean;
+    }>,
+    steps: Array<{
+      step: number;
+      pc: number;
+      opcode: string;
+      disasm: string;
+      program: string;
+      programName: string;
+      sbpfVersion: number;
+      cu: number;
+      cuRemaining: number;
+      regs: string[];
+      mem: null;
+      fault: string | null;
+      frameId: string;
+      syscall: string | null;
+    }>,
+    reportedTotalCu?: number,
+  ) => {
+    totalCu: number;
+    maxDepth: number;
+    nodes: Array<{
+      id: string;
+      depth: number;
+      cu: number;
+      selfCu: number;
+      sharePct: number;
+      startPct: number;
+      widthPct: number;
+    }>;
+    rowsByDepth: Array<Array<{ id: string }>>;
+  };
+  normalizeTracePayload: (
+    raw: unknown,
+    fallbackSig: string,
+  ) => {
+    sig: string;
+    source: string;
+    ok: boolean;
+    sbpfVersion: number;
+    totalCu: number;
+    faultStepIndex: number | null;
+    arrival: { stateMode: string; fecRecovered: boolean; verifyTile: number | null };
+    steps: Array<{ pc: number; mem: { kind: string; size: number } | null }>;
+    accountDiffs: Array<{ pubkey: string; changedBytes: number }>;
+  } | null;
+  buildFallbackTraceFromExplorer: (
+    sig: string,
+    tx: unknown,
+    reason: string,
+  ) => {
+    source: string;
+    arrival: { stateMode: string };
+    frames: Array<{ id: string; parentId: string | null; depth: number; cu: number }>;
+    steps: Array<{ step: number; pc: number }>;
+    accountDiffs: Array<{ pubkey: string; changedBytes: number; chunks: Array<{ offset: number }> }>;
+  };
+}>(
+  "src/components/trace/TraceDebuggerClient.tsx",
+  "// === PURE TRACE HELPERS ===",
+  "// === END PURE TRACE HELPERS ===",
+  `import { programLabel } from "${explorerReadHref}";\nimport { short } from "${formatHref}";`,
+);
+
+const physicsHelpersPromise = loadPureSection<{
+  normalizePhysicsSnapshot: (
+    raw: unknown,
+    source: "physics" | "live-fallback",
+    endpointUsed: string,
+  ) => {
+    source: string;
+    slot: number;
+    fecRecovered: number;
+    verifyParallel: number;
+    verifyMidSlotPct: number;
+    shmPublished: number;
+    activeSlot: {
+      slot: number;
+      shredsReceived: number;
+      fecRecoveredInSlot: number;
+      repairInSlot: number;
+      sets: Array<{ shreds: string[] }>;
+    };
+    tiles: Array<{ tileId: number; midSlotHitPct: number; verifiedSigs: number; verifyUs: number }>;
+    pipeline: Array<{ id: string; label: string; latencyUs: number }>;
+    totalPipelineUs: number;
+  } | null;
+}>(
+  "src/components/physics/PhysicsClient.tsx",
+  "// === PURE PHYSICS HELPERS ===",
+  "// === END PURE PHYSICS HELPERS ===",
+  `import { clientName } from "${clientsHref}";\nimport { count } from "${formatHref}";`,
+);
+
+/**
+ * Builds a real minimal little-endian ELF64 binary with .text, .symtab (or .dynsym),
+ * .strtab, and .shstrtab sections so we exercise the exact binary parser logic.
+ */
+function buildSyntheticElf64(opts: {
+  sbpfVersion?: number;
+  useDynsymOnly?: boolean;
+  textAddr?: number;
+  symbols: Array<{ name: string; addr: number; size: number; type?: number }>;
+}): Uint8Array {
+  const textAddr = opts.textAddr ?? 0x120;
+  const textBytes = new Uint8Array(256); // 32 sBPF instructions
+
+  const shNames = [
+    "",
+    ".text",
+    opts.useDynsymOnly ? ".dynsym" : ".symtab",
+    opts.useDynsymOnly ? ".dynstr" : ".strtab",
+    ".shstrtab",
+  ];
+  const shstrParts: number[] = [];
+  const shNameOffsets: number[] = [];
+  for (const name of shNames) {
+    shNameOffsets.push(shstrParts.length);
+    for (const b of Buffer.from(name, "utf8")) shstrParts.push(b);
+    shstrParts.push(0);
+  }
+  const shstrBytes = Uint8Array.from(shstrParts);
+
+  const strParts: number[] = [0]; // index 0 = empty string
+  const symEntries: Array<{ nameOff: number; addr: number; size: number; type: number }> = [
+    { nameOff: 0, addr: 0, size: 0, type: 0 }, // STN_UNDEF
+  ];
+  for (const sym of opts.symbols) {
+    const off = strParts.length;
+    for (const b of Buffer.from(sym.name, "utf8")) strParts.push(b);
+    strParts.push(0);
+    symEntries.push({
+      nameOff: off,
+      addr: sym.addr,
+      size: sym.size,
+      type: sym.type ?? 2, // STT_FUNC
+    });
+  }
+  const strtabBytes = Uint8Array.from(strParts);
+
+  const symtabBytes = new Uint8Array(symEntries.length * 24);
+  const symView = new DataView(symtabBytes.buffer);
+  symEntries.forEach((s, i) => {
+    const base = i * 24;
+    symView.setUint32(base + 0, s.nameOff, true);
+    symtabBytes[base + 4] = (1 << 4) | (s.type & 0x0f); // STB_GLOBAL | STT_*
+    symtabBytes[base + 5] = 0;
+    symView.setUint16(base + 6, i === 0 ? 0 : 1, true); // section 1 (.text)
+    symView.setBigUint64(base + 8, BigInt(s.addr), true);
+    symView.setBigUint64(base + 16, BigInt(s.size), true);
+  });
+
+  const align8 = (n: number) => (n + 7) & ~7;
+  const textOff = 64;
+  const symOff = align8(textOff + textBytes.length);
+  const strOff = align8(symOff + symtabBytes.length);
+  const shstrOff = align8(strOff + strtabBytes.length);
+  const shoff = align8(shstrOff + shstrBytes.length);
+  const shnum = 5;
+  const totalLen = shoff + shnum * 64;
+
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+
+  // ELF64 header
+  out[0] = 0x7f;
+  out[1] = 0x45;
+  out[2] = 0x4c;
+  out[3] = 0x46;
+  out[4] = 2; // ELFCLASS64
+  out[5] = 1; // ELFDATA2LSB
+  out[6] = 1; // EV_CURRENT
+  view.setUint16(16, 3, true); // ET_DYN
+  view.setUint16(18, 247, true); // EM_BPF
+  view.setUint32(20, 1, true); // EV_CURRENT
+  view.setBigUint64(24, BigInt(textAddr), true); // e_entry
+  view.setBigUint64(40, BigInt(shoff), true); // e_shoff
+  view.setUint32(48, opts.sbpfVersion ?? 2, true); // e_flags (sBPF version)
+  view.setUint16(52, 64, true); // e_ehsize
+  view.setUint16(58, 64, true); // e_shentsize
+  view.setUint16(60, shnum, true); // e_shnum
+  view.setUint16(62, 4, true); // e_shstrndx = section 4
+
+  out.set(textBytes, textOff);
+  out.set(symtabBytes, symOff);
+  out.set(strtabBytes, strOff);
+  out.set(shstrBytes, shstrOff);
+
+  const writeShdr = (
+    idx: number,
+    nameOff: number,
+    type: number,
+    addr: number,
+    offset: number,
+    size: number,
+    link: number,
+    entsize: number,
+  ) => {
+    const b = shoff + idx * 64;
+    view.setUint32(b + 0, nameOff, true);
+    view.setUint32(b + 4, type, true);
+    view.setBigUint64(b + 16, BigInt(addr), true);
+    view.setBigUint64(b + 24, BigInt(offset), true);
+    view.setBigUint64(b + 32, BigInt(size), true);
+    view.setUint32(b + 40, link, true);
+    view.setBigUint64(b + 56, BigInt(entsize), true);
+  };
+
+  writeShdr(0, 0, 0, 0, 0, 0, 0, 0);
+  writeShdr(1, shNameOffsets[1], 1, textAddr, textOff, textBytes.length, 0, 0); // .text
+  writeShdr(
+    2,
+    shNameOffsets[2],
+    opts.useDynsymOnly ? 11 : 2,
+    0,
+    symOff,
+    symtabBytes.length,
+    3,
+    24,
+  );
+  writeShdr(3, shNameOffsets[3], 3, 0, strOff, strtabBytes.length, 0, 0); // .strtab/.dynstr
+  writeShdr(4, shNameOffsets[4], 3, 0, shstrOff, shstrBytes.length, 0, 0); // .shstrtab
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Client-side ELF64 .symtab / .strtab Parser & PC Symbol Overlay
+// ---------------------------------------------------------------------------
+
+test("parseElf64Symtab parses .symtab/.strtab, demangles Rust symbols, and resolves PCs accurately", async () => {
+  const { parseElf64Symtab, resolveSymbolForPc, demangleSymbolName } = await traceHelpersPromise;
+
+  assert.equal(
+    demangleSymbolName("_ZN9blood_amm4swap17h0123456789abcdefE"),
+    "blood_amm::swap",
+  );
+  assert.equal(demangleSymbolName("entrypoint"), "entrypoint");
+
+  const elfBytes = buildSyntheticElf64({
+    sbpfVersion: 3,
+    textAddr: 0x120,
+    symbols: [
+      { name: "entrypoint", addr: 0x120, size: 64 },
+      { name: "_ZN9blood_amm12execute_swap17hdeadbeef12345678E", addr: 0x160, size: 96 },
+      { name: "verify_curve_invariant", addr: 0x1c0, size: 64 },
+    ],
+  });
+
+  const parsed = parseElf64Symtab(elfBytes);
+  assert.equal(parsed.ok, true, "Valid ELF64 .so binary must parse cleanly");
+  assert.equal(parsed.sbpfVersion, 3);
+  assert.equal(parsed.textAddr, 0x120);
+  assert.equal(parsed.sourceSection, ".symtab");
+  assert.equal(parsed.symbols?.length, 3);
+
+  // PC as sBPF instruction index: pc=0 -> 0x120 (entrypoint)
+  const symEntry = resolveSymbolForPc(parsed, 0);
+  assert.equal(symEntry?.name, "entrypoint");
+  assert.equal(symEntry?.offsetBytes, 0);
+  assert.equal(symEntry?.display, "entrypoint");
+
+  // PC as sBPF instruction index: pc=10 -> 0x120 + 80 = 0x170 -> execute_swap+0x10
+  const symSwap = resolveSymbolForPc(parsed, 10);
+  assert.equal(symSwap?.name, "blood_amm::execute_swap");
+  assert.equal(symSwap?.offsetBytes, 0x10);
+  assert.equal(symSwap?.display, "blood_amm::execute_swap+0x10");
+
+  // PC as full sBPF virtual address (0x1_0000_0000 + 0x1c8) -> verify_curve_invariant+0x8
+  const symVaddr = resolveSymbolForPc(parsed, 0x1_0000_0000 + 0x1c8);
+  assert.equal(symVaddr?.name, "verify_curve_invariant");
+  assert.equal(symVaddr?.offsetBytes, 8);
+  assert.equal(symVaddr?.display, "verify_curve_invariant+0x8");
+});
+
+test("parseElf64Symtab falls back to .dynsym when .symtab is stripped and rejects malformed buffers", async () => {
+  const { parseElf64Symtab } = await traceHelpersPromise;
+
+  const dynElf = buildSyntheticElf64({
+    useDynsymOnly: true,
+    symbols: [{ name: "entrypoint", addr: 0x120, size: 32 }],
+  });
+  const dynParsed = parseElf64Symtab(dynElf);
+  assert.equal(dynParsed.ok, true);
+  assert.equal(dynParsed.sourceSection, ".dynsym");
+  assert.equal(dynParsed.symbols?.[0]?.name, "entrypoint");
+
+  const badMagic = parseElf64Symtab(new Uint8Array(128));
+  assert.equal(badMagic.ok, false);
+  assert.match(badMagic.error ?? "", /Invalid ELF magic/i);
+
+  const tiny = parseElf64Symtab(new Uint8Array([0x7f, 0x45, 0x4c, 0x46]));
+  assert.equal(tiny.ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic CU Flamegraph & CPI Call Tree Aggregation
+// ---------------------------------------------------------------------------
+
+test("aggregateFlamegraph computes hierarchical inclusive/self CU, % shares, and depth rows deterministically", async () => {
+  const { aggregateFlamegraph } = await traceHelpersPromise;
+
+  const summary = aggregateFlamegraph(
+    [
+      {
+        id: "root-amm",
+        parentId: null,
+        depth: 0,
+        program: "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm",
+        programName: "Blood AMM",
+        label: "Blood AMM::swap",
+        kind: "program",
+        cu: 50_000,
+        startStep: 0,
+        endStep: 40,
+        ok: true,
+      },
+      {
+        id: "cpi-token",
+        parentId: "root-amm",
+        depth: 1,
+        program: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        programName: "SPL Token",
+        label: "SPL Token::transferChecked",
+        kind: "cpi",
+        cu: 20_000,
+        startStep: 10,
+        endStep: 25,
+        ok: true,
+      },
+      {
+        id: "sys-invoke",
+        parentId: "cpi-token",
+        depth: 2,
+        program: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        programName: "SPL Token",
+        label: "sol_invoke_signed_c",
+        kind: "syscall",
+        cu: 5_000,
+        startStep: 12,
+        endStep: 18,
+        ok: true,
+      },
+      {
+        id: "cpi-sys",
+        parentId: "root-amm",
+        depth: 1,
+        program: "11111111111111111111111111111111",
+        programName: "System Program",
+        label: "System Program::transfer",
+        kind: "cpi",
+        cu: 10_000,
+        startStep: 26,
+        endStep: 35,
+        ok: true,
+      },
+    ],
+    [],
+    50_000,
+  );
+
+  assert.equal(summary.totalCu, 50_000);
+  assert.equal(summary.maxDepth, 2);
+  assert.equal(summary.rowsByDepth.length, 3);
+
+  const byId = new Map(summary.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get("root-amm")?.selfCu, 20_000); // 50k - (20k + 10k)
+  assert.equal(byId.get("root-amm")?.sharePct, 100);
+  assert.equal(byId.get("cpi-token")?.selfCu, 15_000); // 20k - 5k
+  assert.equal(byId.get("cpi-token")?.sharePct, 40);
+  assert.equal(byId.get("sys-invoke")?.selfCu, 5_000);
+  assert.equal(byId.get("sys-invoke")?.sharePct, 10);
+  assert.equal(byId.get("cpi-sys")?.startPct, 40);
+  assert.equal(byId.get("cpi-sys")?.sharePct, 20);
+});
+
+test("normalizeTracePayload honors Exact Pre-State vs Tip-State Replay and detects fault step", async () => {
+  const { normalizeTracePayload } = await traceHelpersPromise;
+  const sig = "5".repeat(88);
+
+  const exact = normalizeTracePayload(
+    {
+      sig,
+      slot: 342_100_001,
+      ok: false,
+      err: "Custom(6001)",
+      stateMode: "exact_pre_state",
+      sbpfVersion: 3,
+      fecSet: 4,
+      fecRecovered: true,
+      verifyTile: 2,
+      totalCu: 14_200,
+      steps: [
+        { step: 0, pc: 0, disasm: "mov64 r0, 0x0", cu: 1, regs: [0, 1, 2] },
+        {
+          step: 1,
+          pc: 4,
+          disasm: "stxdw [r10-0x8], r1",
+          cu: 1,
+          regs: [1, 2, 3],
+          mem: { kind: "write", addr: "0x20000ff8", size: 8 },
+          fault: "Custom(6001)",
+        },
+      ],
+      accountDiffs: [
+        {
+          pubkey: "11111111111111111111111111111111",
+          lamportsBefore: 1_000_000,
+          lamportsAfter: 995_000,
+          chunks: [{ offset: 0, beforeHex: "40420f0000000000", afterHex: "b82e0f0000000000" }],
+        },
+      ],
+    },
+    sig,
+  );
+
+  assert.ok(exact);
+  assert.equal(exact.arrival.stateMode, "Exact Pre-State");
+  assert.equal(exact.arrival.fecRecovered, true);
+  assert.equal(exact.arrival.verifyTile, 2);
+  assert.equal(exact.faultStepIndex, 1);
+  assert.equal(exact.steps[1]?.mem?.kind, "write");
+  assert.equal(exact.accountDiffs[0]?.changedBytes, 2);
+});
+
+test("buildFallbackTraceFromExplorer reconstructs nested CPI tree and SPL/SOL byte diffs from Explorer metadata", async () => {
+  const { buildFallbackTraceFromExplorer } = await traceHelpersPromise;
+  const sig = "4".repeat(88);
+
+  const fallback = buildFallbackTraceFromExplorer(
+    sig,
+    {
+      sig,
+      slot: 342_500_050,
+      at: Date.now(),
+      ok: true,
+      err: null,
+      source: "blood+rpc",
+      kind: "buy",
+      signer: "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE",
+      mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+      symbol: "BLOOD",
+      name: "Blood",
+      sol: 1.5,
+      usd: 240,
+      tokens: 1000,
+      priceUsd: 0.24,
+      origin: 0,
+      masked: 0,
+      maskKind: 0,
+      program: "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+      programName: "pump.fun",
+      fee: 5000,
+      units: 42_000,
+      accountCount: 8,
+      ixCount: 2,
+      funder: null,
+      funderLabel: null,
+      solChanges: [
+        {
+          account: "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE",
+          before: 10,
+          after: 8.5,
+          delta: -1.5,
+        },
+      ],
+      tokenChanges: [
+        {
+          account: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+          before: 0,
+          after: 1000,
+          delta: 1000,
+          symbol: "BLOOD",
+        },
+      ],
+      instructions: [],
+      logs: [
+        "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [1]",
+        "Program log: Instruction: Buy",
+        "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [2]",
+        "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA consumed 4645 of 192000 compute units",
+        "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA success",
+        "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P consumed 42000 of 200000 compute units",
+        "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P success",
+      ],
+    },
+    "svm trace worker returned HTTP 503",
+  );
+
+  assert.equal(fallback.source, "explorer-fallback");
+  assert.equal(fallback.arrival.stateMode, "Tip-State Replay");
+  assert.equal(fallback.frames.length, 2);
+  assert.equal(fallback.frames[0]?.depth, 0);
+  assert.equal(fallback.frames[1]?.depth, 1);
+  assert.equal(fallback.frames[1]?.parentId, fallback.frames[0]?.id);
+  assert.equal(fallback.frames[1]?.cu, 4645);
+  assert.equal(fallback.steps.length, 6);
+  assert.equal(fallback.accountDiffs.length, 2);
+  assert.equal(fallback.accountDiffs[1]?.chunks[0]?.offset, 0x40);
+});
+
+test("normalizePhysicsSnapshot preserves explicit /v1/physics FEC masks and per-tile telemetry", async () => {
+  const { normalizePhysicsSnapshot } = await physicsHelpersPromise;
+
+  const snap = normalizePhysicsSnapshot(
+    {
+      slot: 342_500_999,
+      fecRecovered: 18,
+      verifyParallel: 12_000,
+      verifyMidSlotPct: 93.4,
+      shmPublished: 410,
+      block: {
+        slot: 342_500_999,
+        fecSets: [
+          {
+            setIndex: 0,
+            dataMask: 0x0fffffff,
+            repairMask: 0x30000000,
+            fecMask: 0xc0000000,
+            codingCount: 16,
+          },
+        ],
+      },
+      verifyTiles: [
+        { tileId: 0, midSlotHitPct: 94.1, verifiedSigs: 3100, verifyUs: 118 },
+        { tileId: 1, midSlotHitPct: 92.8, verifiedSigs: 2950, verifyUs: 124 },
+        { tileId: 2, midSlotHitPct: 93.2, verifiedSigs: 3000, verifyUs: 121 },
+        { tileId: 3, midSlotHitPct: 93.5, verifiedSigs: 2950, verifyUs: 119 },
+      ],
+    },
+    "physics",
+    "https://rpc.bloodclient.app/v1/physics",
+  );
+
+  assert.ok(snap);
+  assert.equal(snap.source, "physics");
+  assert.equal(snap.activeSlot.fecRecoveredInSlot, 2);
+  assert.equal(snap.activeSlot.repairInSlot, 2);
+  assert.equal(snap.activeSlot.sets[0]?.shreds[31], "fec");
+  assert.equal(snap.activeSlot.sets[0]?.shreds[29], "repair");
+  assert.equal(snap.activeSlot.sets[0]?.shreds[0], "turbine");
+  assert.equal(snap.tiles.length, 4);
+  assert.equal(snap.tiles[0]?.verifyUs, 118);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Physics Observatory Normalization (/v1/physics & /v1/live fallback)
+// ---------------------------------------------------------------------------
+
+test("normalizePhysicsSnapshot builds 32xN FEC matrix, 4 Verify Tiles, and 6-stage microsecond pipeline from /v1/live fallback", async () => {
+  const { normalizePhysicsSnapshot } = await physicsHelpersPromise;
+
+  const snap = normalizePhysicsSnapshot(
+    {
+      slot: 342_500_012,
+      at: 1_767_000_000_000,
+      nodes: 1240,
+      passed: 1000,
+      missed: 12,
+      rtt: 4.2,
+      tvuShreds: 185_000,
+      codingShreds: 94_000,
+      fecRecovered: 4_120,
+      verifyWorkers: 4,
+      verifyParallel: 912_400,
+      verifyMidSlotHits: 874,
+      shmPublished: 1000,
+      asked: 600,
+      answered: 540,
+      helpers: 48,
+      block: {
+        slot: 342_500_012,
+        parent: 342_500_011,
+        phase: "passed",
+        have: [0xffffffff, 0xffffffff, 0x7fffffff],
+        transactions: 1120,
+        signatures: 2300,
+        checked: 2300,
+        late: 380,
+      },
+    },
+    "live-fallback",
+    "https://rpc.bloodclient.app/v1/live",
+  );
+
+  assert.ok(snap, "Snapshot must normalize cleanly from /v1/live");
+  assert.equal(snap.slot, 342_500_012);
+  assert.equal(snap.activeSlot.sets.length, 3);
+  assert.equal(snap.activeSlot.sets[0]?.shreds.length, 32);
+  assert.equal(snap.tiles.length, 4);
+  assert.equal(snap.pipeline.length, 6);
+  assert.deepEqual(
+    snap.pipeline.map((p) => p.id),
+    ["turbine", "fec", "verify", "bshm", "svm", "stream"],
+  );
+  assert.ok(snap.verifyMidSlotPct > 80 && snap.verifyMidSlotPct <= 100);
+  assert.ok(snap.totalPipelineUs > 0);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Nav MORE Wiring, ExplorerTxView Link, and Strict Hygiene Audit
+// ---------------------------------------------------------------------------
+
+test("Header.tsx keeps top-level MAIN minimal and adds /shreds, /race, /physics, /trace, /studio inside MORE only", () => {
+  const src = readWebFile("src/components/Header.tsx");
+  const code = stripComments(src);
+
+  const mainMatch = /const\s+MAIN(?:\s*:\s*Entry\[\])?\s*=\s*\[([\s\S]*?)\];/.exec(code);
+  assert.ok(mainMatch, "Header.tsx must define MAIN");
+
+  const moreMatch = /const\s+MORE(?:\s*:\s*\[string,\s*Entry\[\]\][\s\S]*?)?=\s*\[([\s\S]*?)\];/.exec(code);
+  assert.ok(moreMatch, "Header.tsx must define MORE");
+
+  const requiredMoreRoutes = ["/shreds", "/race", "/physics", "/trace", "/studio"] as const;
+  for (const route of requiredMoreRoutes) {
+    assert.equal(
+      mainMatch[1].includes(`"${route}"`) || mainMatch[1].includes(`'${route}'`),
+      false,
+      `Top-level MAIN nav must remain minimal and MUST NOT include ${route}`,
+    );
+    assert.ok(
+      moreMatch[1].includes(`"${route}"`) || moreMatch[1].includes(`'${route}'`),
+      `MORE dropdown in Header.tsx must include ${route}`,
+    );
+  }
+});
+
+test('ExplorerTxView.tsx wires clean "Open in sBPF Debugger" Link to /trace/${sig}', () => {
+  const src = readWebFile("src/components/explorer/ExplorerTxView.tsx");
+  const code = stripComments(src);
+
+  assert.ok(
+    code.includes("Open in sBPF Debugger"),
+    'ExplorerTxView.tsx must include "Open in sBPF Debugger" action label',
+  );
+  assert.match(
+    code,
+    /<Link\b[^>]*href=\{`\/trace\/\$\{sig\}`\}/,
+    'ExplorerTxView.tsx must render <Link href={`/trace/${sig}`}>',
+  );
+});
+
+test("all physics and trace files exist, wire required endpoints/exports, and contain zero emojis or leaked IPv4 addresses", () => {
+  const ownedFiles = [
+    "src/app/physics/page.tsx",
+    "src/components/physics/PhysicsClient.tsx",
+    "src/app/trace/page.tsx",
+    "src/app/trace/[sig]/page.tsx",
+    "src/components/trace/TraceDebuggerClient.tsx",
+    "src/components/explorer/ExplorerTxView.tsx",
+    "src/components/Header.tsx",
+  ] as const;
+
+  for (const rel of ownedFiles) {
+    const abs = resolve(WEB_ROOT, rel);
+    assert.equal(existsSync(abs), true, `Expected file to exist: ${rel}`);
+
+    const src = readFileSync(abs, "utf8");
+    const emojiMatch = EMOJI_RE.exec(src);
+    assert.equal(
+      emojiMatch,
+      null,
+      `${rel} must contain ZERO emojis (found "${emojiMatch?.[0] ?? ""}")`,
+    );
+
+    const hostMatch = PRIVATE_HOST_RE.exec(src);
+    assert.equal(
+      hostMatch,
+      null,
+      `${rel} must not leak private hostnames (found "${hostMatch?.[0] ?? ""}")`,
+    );
+
+    const ips = findLeakedIpv4(src);
+    assert.deepEqual(
+      ips,
+      [],
+      `${rel} must contain ZERO IPv4 leaks (found: ${ips.join(", ")})`,
+    );
+  }
+
+  const physicsSrc = readWebFile("src/components/physics/PhysicsClient.tsx");
+  assert.ok(physicsSrc.includes("/v1/physics"), "PhysicsClient must poll /v1/physics");
+  assert.ok(physicsSrc.includes("/v1/live"), "PhysicsClient must fall back to /v1/live");
+  assert.ok(physicsSrc.includes("GF(2^8)"), "PhysicsClient must label pure-Blood GF(2^8) RS-FEC");
+  assert.ok(physicsSrc.includes("/dev/shm BSHM v3"), "PhysicsClient must include /dev/shm BSHM v3 pipeline stage");
+
+  const traceSrc = readWebFile("src/components/trace/TraceDebuggerClient.tsx");
+  assert.ok(traceSrc.includes("/v1/trace"), "TraceDebuggerClient must fetch /v1/trace/<sig>");
+  assert.ok(traceSrc.includes("/api/explorer/overview"), "TraceDebuggerClient must fetch recent live mainnet txs from /api/explorer/overview");
+  assert.ok(traceSrc.includes("/api/explorer/tx/"), "TraceDebuggerClient must gracefully fall back to /api/explorer/tx/<sig>");
+  assert.ok(traceSrc.includes("Exact Pre-State") && traceSrc.includes("Tip-State Replay"), "TraceDebuggerClient must distinguish Exact Pre-State vs Tip-State Replay");
+  assert.ok(traceSrc.includes("Export Trace PNG") && traceSrc.includes("2400×1350"), "TraceDebuggerClient must provide 2400x1350 HiDPI Export Trace PNG");
+});

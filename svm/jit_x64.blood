@@ -1,0 +1,710 @@
+/// Pure-Blood x86_64 machine-code emitter for the sBPF W^X JIT compiler.
+/// Zero C, zero LLVM: emits raw SysV AMD64 bytes directly into `X64Buf`.
+namespace svm
+
+// 64-bit x86_64 general-purpose register encodings (0..15).
+pub const X64_RAX: u8 = 0
+pub const X64_RCX: u8 = 1
+pub const X64_RDX: u8 = 2
+pub const X64_RBX: u8 = 3
+pub const X64_RSP: u8 = 4
+pub const X64_RBP: u8 = 5
+pub const X64_RSI: u8 = 6
+pub const X64_RDI: u8 = 7
+pub const X64_R8: u8 = 8
+pub const X64_R9: u8 = 9
+pub const X64_R10: u8 = 10
+pub const X64_R11: u8 = 11
+pub const X64_R12: u8 = 12
+pub const X64_R13: u8 = 13
+pub const X64_R14: u8 = 14
+pub const X64_R15: u8 = 15
+
+// x86_64 condition codes (`0F 80+cc`).
+pub const X64_CC_O: u8 = 0x0
+pub const X64_CC_NO: u8 = 0x1
+pub const X64_CC_B: u8 = 0x2
+pub const X64_CC_AE: u8 = 0x3
+pub const X64_CC_E: u8 = 0x4
+pub const X64_CC_NE: u8 = 0x5
+pub const X64_CC_BE: u8 = 0x6
+pub const X64_CC_A: u8 = 0x7
+pub const X64_CC_S: u8 = 0x8
+pub const X64_CC_NS: u8 = 0x9
+pub const X64_CC_L: u8 = 0xc
+pub const X64_CC_GE: u8 = 0xd
+pub const X64_CC_LE: u8 = 0xe
+pub const X64_CC_G: u8 = 0xf
+
+/// Growable buffer of emitted x86_64 machine-code bytes.
+pub struct X64Buf {
+    code: Vec<u8>
+}
+
+pub fn X64Buf.new(cap: u64) -> X64Buf {
+    X64Buf { code: Vec.with_capacity<u8>(cap) }
+}
+
+pub fn X64Buf.len(b: X64Buf) -> u64 { b.code.len() }
+
+pub fn X64Buf.bytes(b: X64Buf) -> [u8] { b.code.view_of() }
+
+@inline(always)
+pub fn X64Buf.emit_u8(mut b: X64Buf, v: u8) { b.code.push(v) }
+
+@inline(always)
+pub fn X64Buf.emit_u16(mut b: X64Buf, v: u16) {
+    b.code.push((v & 0xff).to_u8())
+    b.code.push(((v >> 8) & 0xff).to_u8())
+}
+
+@inline(always)
+pub fn X64Buf.emit_u32(mut b: X64Buf, v: u32) {
+    b.code.push((v & 0xff).to_u8())
+    b.code.push(((v >> 8) & 0xff).to_u8())
+    b.code.push(((v >> 16) & 0xff).to_u8())
+    b.code.push(((v >> 24) & 0xff).to_u8())
+}
+
+@inline(always)
+pub fn X64Buf.emit_i32(mut b: X64Buf, v: i32) { b.emit_u32(v.to_u32()) }
+
+@inline(always)
+pub fn X64Buf.emit_u64(mut b: X64Buf, v: u64) {
+    b.emit_u32((v & 0xffffffff).to_u32())
+    b.emit_u32(((v >> 32) & 0xffffffff).to_u32())
+}
+
+/// Emits a REX prefix byte (`0x40 | W<<3 | R<<2 | X<<1 | B`) if any bit is set or `force` is true.
+@inline(always)
+priv fn X64Buf.emit_rex(mut b: X64Buf, w: bool, reg: u8, idx: u8, rm: u8, force: bool) {
+    let v: u8 = 0x40
+    if w { v = v | 0x08 }
+    if (reg & 8) != 0 { v = v | 0x04 }
+    if (idx & 8) != 0 { v = v | 0x02 }
+    if (rm & 8) != 0 { v = v | 0x01 }
+    if force || v != 0x40 { b.emit_u8(v) }
+}
+
+@inline(always)
+priv fn X64Buf.emit_modrm(mut b: X64Buf, mod_bits: u8, reg: u8, rm: u8) {
+    b.emit_u8(((mod_bits & 3) << 6) | ((reg & 7) << 3) | (rm & 7))
+}
+
+/// Encodes `[base + disp]` ModRM + optional SIB (for RSP/R12) + displacement.
+@overflow(wrap)
+priv fn X64Buf.emit_mem_disp(mut b: X64Buf, reg_field: u8, base: u8, disp: i32) {
+    let b3 = base & 7
+    let mod_bits: u8 = if disp == 0 && b3 != 5 {
+        0
+    } else if disp >= -128 && disp <= 127 {
+        1
+    } else {
+        2
+    }
+    b.emit_modrm(mod_bits, reg_field, base)
+    if b3 == 4 { b.emit_u8(0x24) }
+    if mod_bits == 1 {
+        b.emit_u8((disp.to_u32() & 0xff).to_u8())
+    } else if mod_bits == 2 {
+        b.emit_i32(disp)
+    }
+}
+
+/// Encodes `[base + idx * (1 << scale) + disp]`. `idx` must never be `X64_RSP` (4).
+@overflow(wrap)
+priv fn X64Buf.emit_mem_sib(mut b: X64Buf, reg_field: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+    let b3 = base & 7
+    let mod_bits: u8 = if disp == 0 && b3 != 5 {
+        0
+    } else if disp >= -128 && disp <= 127 {
+        1
+    } else {
+        2
+    }
+    b.emit_modrm(mod_bits, reg_field, 4)
+    b.emit_u8(((scale & 3) << 6) | ((idx & 7) << 3) | b3)
+    if mod_bits == 1 {
+        b.emit_u8((disp.to_u32() & 0xff).to_u8())
+    } else if mod_bits == 2 {
+        b.emit_i32(disp)
+    }
+}
+
+/// Patches a previously emitted 32-bit relative displacement at `patch_off` to reach `target_off`.
+@overflow(wrap)
+pub fn X64Buf.patch_rel32(mut b: X64Buf, patch_off: u64, target_off: u64) {
+    let rel = (target_off.to_i64() - (patch_off.to_i64() + 4)).to_i32().to_u32()
+    b.code.put_u32_le(patch_off, rel)
+}
+
+// ---- Stack & Control Flow ----
+
+pub fn X64Buf.push_r64(mut b: X64Buf, r: u8) {
+    if (r & 8) != 0 { b.emit_u8(0x41) }
+    b.emit_u8(0x50 + (r & 7))
+}
+
+pub fn X64Buf.pop_r64(mut b: X64Buf, r: u8) {
+    if (r & 8) != 0 { b.emit_u8(0x41) }
+    b.emit_u8(0x58 + (r & 7))
+}
+
+pub fn X64Buf.ret(mut b: X64Buf) { b.emit_u8(0xc3) }
+
+pub fn X64Buf.nop(mut b: X64Buf) { b.emit_u8(0x90) }
+
+/// Emits `jmp rel32` with placeholder 0 and returns the patch offset.
+pub fn X64Buf.jmp_rel32(mut b: X64Buf) -> u64 {
+    b.emit_u8(0xe9)
+    let pos = b.len()
+    b.emit_u32(0)
+    pos
+}
+
+/// Emits `jmp rel32` directly to an already-known `target_off`.
+@overflow(wrap)
+pub fn X64Buf.jmp_rel32_to(mut b: X64Buf, target_off: u64) {
+    b.emit_u8(0xe9)
+    let pos = b.len()
+    b.emit_u32(0)
+    b.patch_rel32(pos, target_off)
+}
+
+/// Emits `jcc rel32` with placeholder 0 and returns the patch offset.
+pub fn X64Buf.jcc_rel32(mut b: X64Buf, cc: u8) -> u64 {
+    b.emit_u8(0x0f)
+    b.emit_u8(0x80 + (cc & 0x0f))
+    let pos = b.len()
+    b.emit_u32(0)
+    pos
+}
+
+/// Emits `jcc rel32` directly to an already-known `target_off`.
+@overflow(wrap)
+pub fn X64Buf.jcc_rel32_to(mut b: X64Buf, cc: u8, target_off: u64) {
+    b.emit_u8(0x0f)
+    b.emit_u8(0x80 + (cc & 0x0f))
+    let pos = b.len()
+    b.emit_u32(0)
+    b.patch_rel32(pos, target_off)
+}
+
+/// Emits `call rel32` with placeholder 0 and returns the patch offset.
+pub fn X64Buf.call_rel32(mut b: X64Buf) -> u64 {
+    b.emit_u8(0xe8)
+    let pos = b.len()
+    b.emit_u32(0)
+    pos
+}
+
+/// Emits `jmp r64`.
+pub fn X64Buf.jmp_r64(mut b: X64Buf, r: u8) {
+    b.emit_rex(false, 0, 0, r, false)
+    b.emit_u8(0xff)
+    b.emit_modrm(3, 4, r)
+}
+
+/// Emits `call r64`.
+pub fn X64Buf.call_r64(mut b: X64Buf, r: u8) {
+    b.emit_rex(false, 0, 0, r, false)
+    b.emit_u8(0xff)
+    b.emit_modrm(3, 2, r)
+}
+
+/// Emits `lea dst, [rip + rel32]` with placeholder 0 and returns the patch offset.
+pub fn X64Buf.lea_rip_rel32(mut b: X64Buf, dst: u8) -> u64 {
+    b.emit_rex(true, dst, 0, 0, false)
+    b.emit_u8(0x8d)
+    b.emit_modrm(0, dst, 5)
+    let pos = b.len()
+    b.emit_u32(0)
+    pos
+}
+
+// ---- Moves, Extensions & Immediate Loads ----
+
+pub fn X64Buf.mov_r64_r64(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(true, src, 0, dst, false)
+    b.emit_u8(0x89)
+    b.emit_modrm(3, src, dst)
+}
+
+/// 32-bit register move (always zero-extends low 32 bits into 64-bit `dst`).
+pub fn X64Buf.mov_r32_r32(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(false, src, 0, dst, false)
+    b.emit_u8(0x89)
+    b.emit_modrm(3, src, dst)
+}
+
+/// Sign-extends 32-bit `src` into 64-bit `dst` (`movsxd dst, src`).
+pub fn X64Buf.movsxd_r64_r32(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(true, dst, 0, src, false)
+    b.emit_u8(0x63)
+    b.emit_modrm(3, dst, src)
+}
+
+/// Zero-extends 8-bit `src` into 64-bit `dst`.
+pub fn X64Buf.movzx_r64_r8(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(false, dst, 0, src, src >= 4)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xb6)
+    b.emit_modrm(3, dst, src)
+}
+
+/// Zero-extends 16-bit `src` into 64-bit `dst`.
+pub fn X64Buf.movzx_r64_r16(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(false, dst, 0, src, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xb7)
+    b.emit_modrm(3, dst, src)
+}
+
+/// Sign-extends 8-bit `src` into 64-bit `dst`.
+pub fn X64Buf.movsx_r64_r8(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(true, dst, 0, src, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xbe)
+    b.emit_modrm(3, dst, src)
+}
+
+/// Sign-extends 16-bit `src` into 64-bit `dst`.
+pub fn X64Buf.movsx_r64_r16(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(true, dst, 0, src, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xbf)
+    b.emit_modrm(3, dst, src)
+}
+
+/// Loads full 64-bit immediate into `dst` (`movabs dst, imm64`), preserving flags.
+pub fn X64Buf.mov_r64_imm64(mut b: X64Buf, dst: u8, imm: u64) {
+    b.emit_rex(true, 0, 0, dst, false)
+    b.emit_u8(0xb8 + (dst & 7))
+    b.emit_u64(imm)
+}
+
+/// Sign-extends 32-bit immediate into 64-bit `dst`, preserving flags.
+pub fn X64Buf.mov_r64_imm32s(mut b: X64Buf, dst: u8, imm: i32) {
+    b.emit_rex(true, 0, 0, dst, false)
+    b.emit_u8(0xc7)
+    b.emit_modrm(3, 0, dst)
+    b.emit_i32(imm)
+}
+
+/// Zero-extends 32-bit immediate into 64-bit `dst`, preserving flags.
+pub fn X64Buf.mov_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) {
+    b.emit_rex(false, 0, 0, dst, false)
+    b.emit_u8(0xb8 + (dst & 7))
+    b.emit_u32(imm)
+}
+
+/// Loads an arbitrary 64-bit constant into `dst` using the shortest flag-preserving encoding.
+pub fn X64Buf.mov_r64_imm(mut b: X64Buf, dst: u8, imm: u64) {
+    if imm <= 0xffffffff {
+        b.mov_r32_imm32(dst, imm.to_u32())
+    } else if imm >= 0xffffffff80000000 {
+        b.mov_r64_imm32s(dst, (imm & 0xffffffff).to_u32().to_i32())
+    } else {
+        b.mov_r64_imm64(dst, imm)
+    }
+}
+
+/// Computes `dst = base + disp` without touching flags (`lea dst, [base + disp]`).
+pub fn X64Buf.lea_r64_disp(mut b: X64Buf, dst: u8, base: u8, disp: i32) {
+    b.emit_rex(true, dst, 0, base, false)
+    b.emit_u8(0x8d)
+    b.emit_mem_disp(dst, base, disp)
+}
+
+// ---- ALU Register-Register ----
+
+priv fn X64Buf.alu_r64_r64(mut b: X64Buf, op: u8, dst: u8, src: u8) {
+    b.emit_rex(true, src, 0, dst, false)
+    b.emit_u8(op)
+    b.emit_modrm(3, src, dst)
+}
+
+priv fn X64Buf.alu_r32_r32(mut b: X64Buf, op: u8, dst: u8, src: u8) {
+    b.emit_rex(false, src, 0, dst, false)
+    b.emit_u8(op)
+    b.emit_modrm(3, src, dst)
+}
+
+pub fn X64Buf.add_r64_r64(mut b: X64Buf, dst: u8, src: u8) { b.alu_r64_r64(0x01, dst, src) }
+pub fn X64Buf.or_r64_r64(mut b: X64Buf, dst: u8, src: u8) { b.alu_r64_r64(0x09, dst, src) }
+pub fn X64Buf.and_r64_r64(mut b: X64Buf, dst: u8, src: u8) { b.alu_r64_r64(0x21, dst, src) }
+pub fn X64Buf.sub_r64_r64(mut b: X64Buf, dst: u8, src: u8) { b.alu_r64_r64(0x29, dst, src) }
+pub fn X64Buf.xor_r64_r64(mut b: X64Buf, dst: u8, src: u8) { b.alu_r64_r64(0x31, dst, src) }
+pub fn X64Buf.cmp_r64_r64(mut b: X64Buf, dst: u8, src: u8) { b.alu_r64_r64(0x39, dst, src) }
+pub fn X64Buf.test_r64_r64(mut b: X64Buf, dst: u8, src: u8) { b.alu_r64_r64(0x85, dst, src) }
+
+pub fn X64Buf.add_r32_r32(mut b: X64Buf, dst: u8, src: u8) { b.alu_r32_r32(0x01, dst, src) }
+pub fn X64Buf.or_r32_r32(mut b: X64Buf, dst: u8, src: u8) { b.alu_r32_r32(0x09, dst, src) }
+pub fn X64Buf.and_r32_r32(mut b: X64Buf, dst: u8, src: u8) { b.alu_r32_r32(0x21, dst, src) }
+pub fn X64Buf.sub_r32_r32(mut b: X64Buf, dst: u8, src: u8) { b.alu_r32_r32(0x29, dst, src) }
+pub fn X64Buf.xor_r32_r32(mut b: X64Buf, dst: u8, src: u8) { b.alu_r32_r32(0x31, dst, src) }
+pub fn X64Buf.cmp_r32_r32(mut b: X64Buf, dst: u8, src: u8) { b.alu_r32_r32(0x39, dst, src) }
+pub fn X64Buf.test_r32_r32(mut b: X64Buf, dst: u8, src: u8) { b.alu_r32_r32(0x85, dst, src) }
+
+pub fn X64Buf.imul_r64_r64(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(true, dst, 0, src, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xaf)
+    b.emit_modrm(3, dst, src)
+}
+
+pub fn X64Buf.imul_r32_r32(mut b: X64Buf, dst: u8, src: u8) {
+    b.emit_rex(false, dst, 0, src, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xaf)
+    b.emit_modrm(3, dst, src)
+}
+
+// ---- ALU Register-Immediate ----
+
+@overflow(wrap)
+priv fn X64Buf.alu_r64_imm32(mut b: X64Buf, ext: u8, dst: u8, imm: i32) {
+    b.emit_rex(true, 0, 0, dst, false)
+    if imm >= -128 && imm <= 127 {
+        b.emit_u8(0x83)
+        b.emit_modrm(3, ext, dst)
+        b.emit_u8((imm.to_u32() & 0xff).to_u8())
+    } else {
+        b.emit_u8(0x81)
+        b.emit_modrm(3, ext, dst)
+        b.emit_i32(imm)
+    }
+}
+
+@overflow(wrap)
+priv fn X64Buf.alu_r32_imm32(mut b: X64Buf, ext: u8, dst: u8, imm: u32) {
+    b.emit_rex(false, 0, 0, dst, false)
+    let s = imm.to_i32()
+    if s >= -128 && s <= 127 {
+        b.emit_u8(0x83)
+        b.emit_modrm(3, ext, dst)
+        b.emit_u8((imm & 0xff).to_u8())
+    } else {
+        b.emit_u8(0x81)
+        b.emit_modrm(3, ext, dst)
+        b.emit_u32(imm)
+    }
+}
+
+pub fn X64Buf.add_r64_imm32(mut b: X64Buf, dst: u8, imm: i32) { b.alu_r64_imm32(0, dst, imm) }
+pub fn X64Buf.or_r64_imm32(mut b: X64Buf, dst: u8, imm: i32) { b.alu_r64_imm32(1, dst, imm) }
+pub fn X64Buf.and_r64_imm32(mut b: X64Buf, dst: u8, imm: i32) { b.alu_r64_imm32(4, dst, imm) }
+pub fn X64Buf.sub_r64_imm32(mut b: X64Buf, dst: u8, imm: i32) { b.alu_r64_imm32(5, dst, imm) }
+pub fn X64Buf.xor_r64_imm32(mut b: X64Buf, dst: u8, imm: i32) { b.alu_r64_imm32(6, dst, imm) }
+pub fn X64Buf.cmp_r64_imm32(mut b: X64Buf, dst: u8, imm: i32) { b.alu_r64_imm32(7, dst, imm) }
+
+pub fn X64Buf.add_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) { b.alu_r32_imm32(0, dst, imm) }
+pub fn X64Buf.or_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) { b.alu_r32_imm32(1, dst, imm) }
+pub fn X64Buf.and_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) { b.alu_r32_imm32(4, dst, imm) }
+pub fn X64Buf.sub_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) { b.alu_r32_imm32(5, dst, imm) }
+pub fn X64Buf.xor_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) { b.alu_r32_imm32(6, dst, imm) }
+pub fn X64Buf.cmp_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) { b.alu_r32_imm32(7, dst, imm) }
+
+pub fn X64Buf.test_r64_imm32(mut b: X64Buf, dst: u8, imm: i32) {
+    b.emit_rex(true, 0, 0, dst, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 0, dst)
+    b.emit_i32(imm)
+}
+
+pub fn X64Buf.test_r32_imm32(mut b: X64Buf, dst: u8, imm: u32) {
+    b.emit_rex(false, 0, 0, dst, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 0, dst)
+    b.emit_u32(imm)
+}
+
+pub fn X64Buf.imul_r64_r64_imm32(mut b: X64Buf, dst: u8, src: u8, imm: i32) {
+    b.emit_rex(true, dst, 0, src, false)
+    b.emit_u8(0x69)
+    b.emit_modrm(3, dst, src)
+    b.emit_i32(imm)
+}
+
+pub fn X64Buf.imul_r32_r32_imm32(mut b: X64Buf, dst: u8, src: u8, imm: i32) {
+    b.emit_rex(false, dst, 0, src, false)
+    b.emit_u8(0x69)
+    b.emit_modrm(3, dst, src)
+    b.emit_i32(imm)
+}
+
+// ---- Unary, Wide Mul/Div, Shifts & Byte Swaps ----
+
+pub fn X64Buf.neg_r64(mut b: X64Buf, dst: u8) {
+    b.emit_rex(true, 0, 0, dst, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 3, dst)
+}
+
+pub fn X64Buf.neg_r32(mut b: X64Buf, dst: u8) {
+    b.emit_rex(false, 0, 0, dst, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 3, dst)
+}
+
+/// Unsigned 128-bit multiply: `RDX:RAX = RAX * src`.
+pub fn X64Buf.mul_r64(mut b: X64Buf, src: u8) {
+    b.emit_rex(true, 0, 0, src, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 4, src)
+}
+
+/// Signed 128-bit multiply: `RDX:RAX = signed(RAX) * signed(src)`.
+pub fn X64Buf.imul1_r64(mut b: X64Buf, src: u8) {
+    b.emit_rex(true, 0, 0, src, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 5, src)
+}
+
+/// Unsigned 64-bit divide: `RAX = RDX:RAX / src`, `RDX = RDX:RAX % src`.
+pub fn X64Buf.div_r64(mut b: X64Buf, src: u8) {
+    b.emit_rex(true, 0, 0, src, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 6, src)
+}
+
+/// Signed 64-bit divide: `RAX = RDX:RAX / src`, `RDX = RDX:RAX % src`.
+pub fn X64Buf.idiv_r64(mut b: X64Buf, src: u8) {
+    b.emit_rex(true, 0, 0, src, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 7, src)
+}
+
+/// Unsigned 32-bit divide: `EAX = EDX:EAX / src32`, `EDX = EDX:EAX % src32`.
+pub fn X64Buf.div_r32(mut b: X64Buf, src: u8) {
+    b.emit_rex(false, 0, 0, src, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 6, src)
+}
+
+/// Signed 32-bit divide: `EAX = EDX:EAX / src32`, `EDX = EDX:EAX % src32`.
+pub fn X64Buf.idiv_r32(mut b: X64Buf, src: u8) {
+    b.emit_rex(false, 0, 0, src, false)
+    b.emit_u8(0xf7)
+    b.emit_modrm(3, 7, src)
+}
+
+/// Sign-extends `EAX` into `EDX:EAX`.
+pub fn X64Buf.cdq(mut b: X64Buf) { b.emit_u8(0x99) }
+
+/// Sign-extends `RAX` into `RDX:RAX`.
+pub fn X64Buf.cqo(mut b: X64Buf) {
+    b.emit_u8(0x48)
+    b.emit_u8(0x99)
+}
+
+priv fn X64Buf.shift_r64_imm8(mut b: X64Buf, ext: u8, dst: u8, n: u8) {
+    b.emit_rex(true, 0, 0, dst, false)
+    b.emit_u8(0xc1)
+    b.emit_modrm(3, ext, dst)
+    b.emit_u8(n)
+}
+
+priv fn X64Buf.shift_r32_imm8(mut b: X64Buf, ext: u8, dst: u8, n: u8) {
+    b.emit_rex(false, 0, 0, dst, false)
+    b.emit_u8(0xc1)
+    b.emit_modrm(3, ext, dst)
+    b.emit_u8(n)
+}
+
+priv fn X64Buf.shift_r64_cl(mut b: X64Buf, ext: u8, dst: u8) {
+    b.emit_rex(true, 0, 0, dst, false)
+    b.emit_u8(0xd3)
+    b.emit_modrm(3, ext, dst)
+}
+
+priv fn X64Buf.shift_r32_cl(mut b: X64Buf, ext: u8, dst: u8) {
+    b.emit_rex(false, 0, 0, dst, false)
+    b.emit_u8(0xd3)
+    b.emit_modrm(3, ext, dst)
+}
+
+pub fn X64Buf.shl_r64_imm8(mut b: X64Buf, dst: u8, n: u8) { b.shift_r64_imm8(4, dst, n) }
+pub fn X64Buf.shr_r64_imm8(mut b: X64Buf, dst: u8, n: u8) { b.shift_r64_imm8(5, dst, n) }
+pub fn X64Buf.sar_r64_imm8(mut b: X64Buf, dst: u8, n: u8) { b.shift_r64_imm8(7, dst, n) }
+pub fn X64Buf.shl_r64_cl(mut b: X64Buf, dst: u8) { b.shift_r64_cl(4, dst) }
+pub fn X64Buf.shr_r64_cl(mut b: X64Buf, dst: u8) { b.shift_r64_cl(5, dst) }
+pub fn X64Buf.sar_r64_cl(mut b: X64Buf, dst: u8) { b.shift_r64_cl(7, dst) }
+
+pub fn X64Buf.shl_r32_imm8(mut b: X64Buf, dst: u8, n: u8) { b.shift_r32_imm8(4, dst, n) }
+pub fn X64Buf.shr_r32_imm8(mut b: X64Buf, dst: u8, n: u8) { b.shift_r32_imm8(5, dst, n) }
+pub fn X64Buf.sar_r32_imm8(mut b: X64Buf, dst: u8, n: u8) { b.shift_r32_imm8(7, dst, n) }
+pub fn X64Buf.shl_r32_cl(mut b: X64Buf, dst: u8) { b.shift_r32_cl(4, dst) }
+pub fn X64Buf.shr_r32_cl(mut b: X64Buf, dst: u8) { b.shift_r32_cl(5, dst) }
+pub fn X64Buf.sar_r32_cl(mut b: X64Buf, dst: u8) { b.shift_r32_cl(7, dst) }
+
+pub fn X64Buf.bswap_r64(mut b: X64Buf, dst: u8) {
+    b.emit_rex(true, 0, 0, dst, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xc8 + (dst & 7))
+}
+
+pub fn X64Buf.bswap_r32(mut b: X64Buf, dst: u8) {
+    b.emit_rex(false, 0, 0, dst, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xc8 + (dst & 7))
+}
+
+// ---- Memory Operations `[base + disp32]` ----
+
+pub fn X64Buf.load_u64(mut b: X64Buf, dst: u8, base: u8, disp: i32) {
+    b.emit_rex(true, dst, 0, base, false)
+    b.emit_u8(0x8b)
+    b.emit_mem_disp(dst, base, disp)
+}
+
+pub fn X64Buf.load_u32(mut b: X64Buf, dst: u8, base: u8, disp: i32) {
+    b.emit_rex(false, dst, 0, base, false)
+    b.emit_u8(0x8b)
+    b.emit_mem_disp(dst, base, disp)
+}
+
+pub fn X64Buf.load_u16(mut b: X64Buf, dst: u8, base: u8, disp: i32) {
+    b.emit_rex(false, dst, 0, base, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xb7)
+    b.emit_mem_disp(dst, base, disp)
+}
+
+pub fn X64Buf.load_u8(mut b: X64Buf, dst: u8, base: u8, disp: i32) {
+    b.emit_rex(false, dst, 0, base, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xb6)
+    b.emit_mem_disp(dst, base, disp)
+}
+
+pub fn X64Buf.store_u64(mut b: X64Buf, base: u8, disp: i32, src: u8) {
+    b.emit_rex(true, src, 0, base, false)
+    b.emit_u8(0x89)
+    b.emit_mem_disp(src, base, disp)
+}
+
+pub fn X64Buf.store_u32(mut b: X64Buf, base: u8, disp: i32, src: u8) {
+    b.emit_rex(false, src, 0, base, false)
+    b.emit_u8(0x89)
+    b.emit_mem_disp(src, base, disp)
+}
+
+pub fn X64Buf.store_u16(mut b: X64Buf, base: u8, disp: i32, src: u8) {
+    b.emit_u8(0x66)
+    b.emit_rex(false, src, 0, base, false)
+    b.emit_u8(0x89)
+    b.emit_mem_disp(src, base, disp)
+}
+
+pub fn X64Buf.store_u8(mut b: X64Buf, base: u8, disp: i32, src: u8) {
+    b.emit_rex(false, src, 0, base, src >= 4)
+    b.emit_u8(0x88)
+    b.emit_mem_disp(src, base, disp)
+}
+
+/// Stores sign-extended 32-bit immediate as 64-bit value at `[base + disp]`.
+pub fn X64Buf.store_u64_imm32(mut b: X64Buf, base: u8, disp: i32, imm: i32) {
+    b.emit_rex(true, 0, 0, base, false)
+    b.emit_u8(0xc7)
+    b.emit_mem_disp(0, base, disp)
+    b.emit_i32(imm)
+}
+
+@overflow(wrap)
+priv fn X64Buf.alu_mem64_imm32(mut b: X64Buf, ext: u8, base: u8, disp: i32, imm: i32) {
+    b.emit_rex(true, 0, 0, base, false)
+    if imm >= -128 && imm <= 127 {
+        b.emit_u8(0x83)
+        b.emit_mem_disp(ext, base, disp)
+        b.emit_u8((imm.to_u32() & 0xff).to_u8())
+    } else {
+        b.emit_u8(0x81)
+        b.emit_mem_disp(ext, base, disp)
+        b.emit_i32(imm)
+    }
+}
+
+pub fn X64Buf.add_mem64_imm32(mut b: X64Buf, base: u8, disp: i32, imm: i32) { b.alu_mem64_imm32(0, base, disp, imm) }
+pub fn X64Buf.sub_mem64_imm32(mut b: X64Buf, base: u8, disp: i32, imm: i32) { b.alu_mem64_imm32(5, base, disp, imm) }
+pub fn X64Buf.cmp_mem64_imm32(mut b: X64Buf, base: u8, disp: i32, imm: i32) { b.alu_mem64_imm32(7, base, disp, imm) }
+
+/// `cmp reg, qword ptr [base + disp]`.
+pub fn X64Buf.cmp_r64_mem64(mut b: X64Buf, reg: u8, base: u8, disp: i32) {
+    b.emit_rex(true, reg, 0, base, false)
+    b.emit_u8(0x3b)
+    b.emit_mem_disp(reg, base, disp)
+}
+
+/// `sub reg, qword ptr [base + disp]`.
+pub fn X64Buf.sub_r64_mem64(mut b: X64Buf, reg: u8, base: u8, disp: i32) {
+    b.emit_rex(true, reg, 0, base, false)
+    b.emit_u8(0x2b)
+    b.emit_mem_disp(reg, base, disp)
+}
+
+/// `add reg, qword ptr [base + disp]`.
+pub fn X64Buf.add_r64_mem64(mut b: X64Buf, reg: u8, base: u8, disp: i32) {
+    b.emit_rex(true, reg, 0, base, false)
+    b.emit_u8(0x03)
+    b.emit_mem_disp(reg, base, disp)
+}
+
+// ---- Indexed Memory Operations `[base + idx*1 + disp32]` & `[base + idx*8 + disp32]` ----
+
+pub fn X64Buf.load_u64_sib(mut b: X64Buf, dst: u8, base: u8, idx: u8, disp: i32) {
+    b.emit_rex(true, dst, idx, base, false)
+    b.emit_u8(0x8b)
+    b.emit_mem_sib(dst, base, idx, 0, disp)
+}
+
+pub fn X64Buf.load_u64_sib8(mut b: X64Buf, dst: u8, base: u8, idx: u8, disp: i32) {
+    b.emit_rex(true, dst, idx, base, false)
+    b.emit_u8(0x8b)
+    b.emit_mem_sib(dst, base, idx, 3, disp)
+}
+
+pub fn X64Buf.load_u32_sib(mut b: X64Buf, dst: u8, base: u8, idx: u8, disp: i32) {
+    b.emit_rex(false, dst, idx, base, false)
+    b.emit_u8(0x8b)
+    b.emit_mem_sib(dst, base, idx, 0, disp)
+}
+
+pub fn X64Buf.load_u16_sib(mut b: X64Buf, dst: u8, base: u8, idx: u8, disp: i32) {
+    b.emit_rex(false, dst, idx, base, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xb7)
+    b.emit_mem_sib(dst, base, idx, 0, disp)
+}
+
+pub fn X64Buf.load_u8_sib(mut b: X64Buf, dst: u8, base: u8, idx: u8, disp: i32) {
+    b.emit_rex(false, dst, idx, base, false)
+    b.emit_u8(0x0f)
+    b.emit_u8(0xb6)
+    b.emit_mem_sib(dst, base, idx, 0, disp)
+}
+
+pub fn X64Buf.store_u64_sib(mut b: X64Buf, base: u8, idx: u8, disp: i32, src: u8) {
+    b.emit_rex(true, src, idx, base, false)
+    b.emit_u8(0x89)
+    b.emit_mem_sib(src, base, idx, 0, disp)
+}
+
+pub fn X64Buf.store_u32_sib(mut b: X64Buf, base: u8, idx: u8, disp: i32, src: u8) {
+    b.emit_rex(false, src, idx, base, false)
+    b.emit_u8(0x89)
+    b.emit_mem_sib(src, base, idx, 0, disp)
+}
+
+pub fn X64Buf.store_u16_sib(mut b: X64Buf, base: u8, idx: u8, disp: i32, src: u8) {
+    b.emit_u8(0x66)
+    b.emit_rex(false, src, idx, base, false)
+    b.emit_u8(0x89)
+    b.emit_mem_sib(src, base, idx, 0, disp)
+}
+
+pub fn X64Buf.store_u8_sib(mut b: X64Buf, base: u8, idx: u8, disp: i32, src: u8) {
+    b.emit_rex(false, src, idx, base, src >= 4)
+    b.emit_u8(0x88)
+    b.emit_mem_sib(src, base, idx, 0, disp)
+}

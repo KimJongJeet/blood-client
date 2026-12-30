@@ -20,23 +20,56 @@ pub fn multiply(a: u64, b: u64) -> Wide {
 
 pub fn Wide.at_least(a: Wide, b: Wide) -> bool { a.high > b.high || (a.high == b.high && a.low >= b.low) }
 
-/// Long division, one bit at a time. The quotient has to fit in 64 bits.
+priv const BASE: u64 = 0x1_0000_0000
+
+/// One normalized 3-by-2 32-bit-digit quotient step for Knuth Algorithm D.
+@inline(always)
+@overflow(wrap)
+priv fn divide_digit(u_hi: u64, u_lo: u64, vn1: u64, vn0: u64) -> u64 {
+    let q = u_hi / vn1
+    let rhat = u_hi - q * vn1
+    while q >= BASE || q * vn0 > (rhat << 32) + u_lo {
+        q = q - 1
+        rhat = rhat + vn1
+        if rhat >= BASE { break }
+    }
+    q
+}
+
+/// Fast 2-step 32-bit Knuth Algorithm D division using native sBPF v3 `div64`. The quotient has to fit in 64 bits.
 @overflow(wrap)
 pub fn Wide.divide(n: Wide, by: u64) -> (u64, u64) requires n.high < by {
-    let rest = n.high
-    let low = n.low
-    let quotient: u64 = 0
-    for _ in 0..64u64 {
-        let carry = rest >> 63
-        rest = (rest << 1) | (low >> 63)
-        low = low << 1
-        quotient = quotient << 1
-        if carry == 1 || rest >= by {
-            rest = rest - by
-            quotient = quotient | 1
-        }
+    if n.high == 0 {
+        let q = n.low / by
+        return (q, n.low - q * by)
     }
-    (quotient, rest)
+    if by <= HALF {
+        let n_hi = (n.high << 32) | (n.low >> 32)
+        let q_hi = n_hi / by
+        let r_hi = n_hi - q_hi * by
+        let n_lo = (r_hi << 32) | (n.low & HALF)
+        let q_lo = n_lo / by
+        return ((q_hi << 32) | q_lo, n_lo - q_lo * by)
+    }
+    // Normalize `by` so bit 63 is set (`by >= 2^32`, so `shift` is in `0..=31`).
+    let shift: u64 = 0
+    let vn = by
+    if (vn & 0xffff_0000_0000_0000) == 0 { shift = shift + 16; vn = vn << 16 }
+    if (vn & 0xff00_0000_0000_0000) == 0 { shift = shift + 8; vn = vn << 8 }
+    if (vn & 0xf000_0000_0000_0000) == 0 { shift = shift + 4; vn = vn << 4 }
+    if (vn & 0xc000_0000_0000_0000) == 0 { shift = shift + 2; vn = vn << 2 }
+    if (vn & 0x8000_0000_0000_0000) == 0 { shift = shift + 1; vn = vn << 1 }
+    let vn1 = vn >> 32
+    let vn0 = vn & HALF
+    let un32 = if shift == 0 { n.high } else { (n.high << shift) | (n.low >> (64 - shift)) }
+    let un10 = n.low << shift
+    let un1 = un10 >> 32
+    let un0 = un10 & HALF
+    let q1 = divide_digit(un32, un1, vn1, vn0)
+    let un21 = (un32 << 32) + un1 - q1 * vn
+    let q0 = divide_digit(un21, un0, vn1, vn0)
+    let rem = (un21 << 32) + un0 - q0 * vn
+    ((q1 << 32) | q0, rem >> shift)
 }
 
 /// The whole part of the square root.

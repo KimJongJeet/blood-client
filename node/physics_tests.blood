@@ -1,0 +1,691 @@
+/// Comprehensive tests for:
+///   1. `Block.extract_part_entries` exact trimmed bincode `Vec<solana_entry::entry::Entry>` extraction
+///   2. `TAP_TYPE_EARLY_ENTRIES = 4` (out-of-order ShredStream) & `TAP_TYPE_SLOT_ABORT = 5` frames + `BSHM` v3 roundtrip
+///   3. `VerifyPool` worker `tile_id` and `verify_us` telemetry attribution
+///   4. `SlotPhysics` bounded 64-slot zero-heap-churn ring + `GET /physics` & `GET /physics/<slot>` JSON endpoints
+namespace bloodclient
+
+priv struct DecodedEarlyEntries {
+    slot: u64
+    parent_slot: u64
+    from_set: u32
+    to_set: u32
+    flags: u8
+    first_shred_ns: u64
+    fec_done_ns: u64
+    entries_bytes: Vec<u8>
+}
+
+priv fn decode_early_entries_frame(frame: [u8]) -> DecodedEarlyEntries {
+    assert frame.len() >= TAP_HEADER_LEN + TAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN
+    assert frame[0..4].eq(b"BTAP")
+    let frame_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    assert frame_len == frame.len() - TAP_HEADER_LEN
+    assert frame[8] == TAP_TYPE_EARLY_ENTRIES
+    let slot = std.bytes.load_u64_le(frame, 9)
+    let parent_slot = std.bytes.load_u64_le(frame, 17)
+    let from_set = std.bytes.load_u32_le(frame, 25)
+    let to_set = std.bytes.load_u32_le(frame, 29)
+    let flags = frame[33]
+    let first_shred_ns = std.bytes.load_u64_le(frame, 34)
+    let fec_done_ns = std.bytes.load_u64_le(frame, 42)
+    let entries_len = std.bytes.load_u32_le(frame, 50).to_u64()
+    assert frame.len() == TAP_HEADER_LEN + TAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN + entries_len
+    let entries_bytes = frame[54..54 + entries_len].to_vec()
+    DecodedEarlyEntries {
+        slot
+        parent_slot
+        from_set
+        to_set
+        flags
+        first_shred_ns
+        fec_done_ns
+        entries_bytes: move entries_bytes
+    }
+}
+
+priv fn decode_slot_abort_frame(frame: [u8]) -> (u64, u64, u8) {
+    assert frame.len() == TAP_HEADER_LEN + TAP_SLOT_ABORT_PAYLOAD_LEN
+    assert frame.len() == 26
+    assert frame[0..4].eq(b"BTAP")
+    assert std.bytes.load_u32_le(frame, 4).to_u64() == TAP_SLOT_ABORT_PAYLOAD_LEN
+    assert frame[8] == TAP_TYPE_SLOT_ABORT
+    (
+        std.bytes.load_u64_le(frame, 9),
+        std.bytes.load_u64_le(frame, 17),
+        frame[25],
+    )
+}
+
+/// Strictly validates that `bytes` is an exact, zero-trailing-padding bincode `Vec<solana_entry::entry::Entry>`
+/// and returns `(entry_count, raw_txs)`.
+priv fn validate_bincode_vec_entries(bytes: [u8]) -> (u64, Vec<Vec<u8>>) {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(count) = r.u64_le() else { assert false; return (0, []) }
+    assert count > 0
+    let txs: Vec<Vec<u8>> = []
+    let signed: Vec<Signed> = []
+    for _ in 0..count {
+        let .Some(num_hashes) = r.u64_le() else { assert false; return (0, []) }
+        assert num_hashes >= 1
+        let .Some(_) = read_key(mut r) else { assert false; return (0, []) }
+        let .Some(load) = r.u64_le() else { assert false; return (0, []) }
+        for _ in 0..load {
+            let start = r.pos()
+            let .Some(_) = read_transaction(mut r, mut signed) else { assert false; return (0, []) }
+            let end = r.pos()
+            txs.push(bytes[start..end].to_vec())
+        }
+    }
+    // Critical invariant: ZERO trailing FEC zero padding bytes left over.
+    assert r.remaining() == 0
+    (count, move txs)
+}
+
+test "extract_part_entries yields exact trimmed bincode Vec<Entry> on real mainnet block and strips zero padding" {
+    provide { std.sys.Host } {
+        let b = real_block(1)?
+        // Set 0..=0 is SIMD-0385 Header (count == 0) -> skipped.
+        let p_hdr = b.extract_part_entries(0, 0)
+        assert p_hdr.entries_bytes.is_empty() && p_hdr.txs.is_empty() && p_hdr.entry_count == 0
+
+        // Set 11..=11 is SIMD-0385 Footer (count == 0) -> skipped.
+        let p_ftr = b.extract_part_entries(11, 11)
+        assert p_ftr.entries_bytes.is_empty() && p_ftr.txs.is_empty() && p_ftr.entry_count == 0
+
+        // Set 12..=12 is the final tick Entry (exact 56 bytes: count[8] + num_hashes[8] + hash[32] + load[8]=0).
+        let p_tick = b.extract_part_entries(12, 12)
+        assert p_tick.entry_count == 1 && p_tick.txs.is_empty() && p_tick.entries_bytes.len() == 56
+        let (tick_cnt, tick_txs) = validate_bincode_vec_entries(p_tick.entries_bytes)
+        assert tick_cnt == 1 && tick_txs.is_empty()
+
+        // Walk all closing parts of the real 13-set mainnet block (including multi-set 3..=4 and 6..=7).
+        let all_txs: Vec<Vec<u8>> = []
+        let total_entries: u64 = 0
+        let from_set: u64 = 0
+        for end_set in 0..b.have.len() {
+            if !b.closes[end_set] { continue }
+            let pe = b.extract_part_entries(from_set, end_set)
+            if !pe.entries_bytes.is_empty() {
+                let (cnt, parsed_txs) = validate_bincode_vec_entries(pe.entries_bytes)
+                assert cnt == pe.entry_count
+                assert parsed_txs.len() == pe.txs.len()
+                for k in 0..parsed_txs.len() {
+                    assert parsed_txs[k] == pe.txs[k]
+                    all_txs.push(parsed_txs[k].clone())
+                }
+                total_entries += cnt
+            }
+            from_set = end_set + 1
+        }
+
+        // Compare extracted transactions bit-for-bit against full Block.read() + tap_block_frame().
+        let full_x = b.read(.None)?
+        let full_frame = tap_block_frame(full_x, 486108995, 486108994, 0)
+        let full_dec = decode_tap_frame(full_frame.view_of())
+        assert all_txs.len() == 247 && all_txs.len() == full_dec.txs.len()
+        for k in 0..all_txs.len() {
+            assert all_txs[k] == full_dec.txs[k]
+        }
+        assert total_entries == 242 // 241 tx entries + 1 final tick entry
+
+        // Append 128 trailing zero padding bytes to the last shred of part 1..=1 and verify exact trimming.
+        let clean = b.extract_part_entries(1, 1)
+        for _ in 0..128 { b.data[63].push(0u8) }
+        let padded = b.extract_part_entries(1, 1)
+        assert padded.entries_bytes.len() == clean.entries_bytes.len()
+        assert padded.entries_bytes.eq(clean.entries_bytes)
+        let (pcnt, _) = validate_bincode_vec_entries(padded.entries_bytes)
+        assert pcnt == clean.entry_count
+
+        // Out-of-order part extraction: ONLY shred 63 (last shred of set 1, closes[1]=true) + complete set 2.
+        let shreds = capture("block")?
+        let ooo = Block.new(486108995, from_hex(MAKER)?)
+        assert offer(mut ooo, shreds[63]) == .New
+        assert !ooo.set_complete(1) && ooo.closes[1]
+        for k in 64..96 { assert offer(mut ooo, shreds[k]) == .New }
+        assert ooo.set_complete(2) && ooo.closes[2]
+        let ooo_part = ooo.extract_part_entries(2, 2)
+        let full_p2 = real_block(1)?.extract_part_entries(2, 2)
+        assert ooo_part.entries_bytes.eq(full_p2.entries_bytes)
+        assert ooo_part.txs.len() == full_p2.txs.len() && ooo_part.txs.len() > 0
+    }
+}
+
+test "TAP_TYPE_EARLY_ENTRIES (4) emits out-of-order with exact flags, FEC recovery, and BSHM v3 roundtrip" {
+    provide { std.sys.Host } {
+        let shreds = capture("block")?
+        let maker = from_hex(MAKER)?
+        let l = Ledger.new(7, 50093, no_courier())
+        l.tap.shm_active = true
+        l.open(486108995, after(100))
+        l.lane[0].leader = .Some(Badge { id: 1, name: base58(maker), client: 5 })
+        l.lane[0].block.maker = maker
+        l.physics.set_leader(486108995, maker)
+
+        // 1. Feed set 0 (header), shred 63 of set 1 (boundary only, set 1 incomplete), and complete set 2!
+        for k in 0..32 {
+            let .Some(s) = read_shred(shreds[k]) else { assert false; return }
+            assert l.on_tvu_packet(address(10), shreds[k], after(100 + k))
+        }
+        assert l.on_tvu_packet(address(10), shreds[63], after(150))
+        for k in 64..96 {
+            assert l.on_tvu_packet(address(10), shreds[k], after(200 + (k - 64)))
+        }
+
+        // Set 2 MUST emit TAP_TYPE_EARLY_ENTRIES (type=4) immediately out-of-order with contiguous_prefix=0,
+        // while contiguous TAP_TYPE_EARLY_BATCH (type=3) has NOT emitted yet!
+        assert l.tap.early_entries == 1 && l.tap.early_batches == 0
+        let found_p2 = false
+        for f in l.tap.early_ready {
+            if tap_frame_type(f.view_of()) == TAP_TYPE_EARLY_ENTRIES {
+                let d = decode_early_entries_frame(f.view_of())
+                assert d.slot == 486108995 && d.parent_slot == 486108994
+                assert d.from_set == 2 && d.to_set == 2
+                assert (d.flags & TAP_EARLY_FLAG_FEC_RECOVERED) == 0
+                assert (d.flags & TAP_EARLY_FLAG_CONTIGUOUS) == 0
+                assert (d.flags & TAP_EARLY_FLAG_ENDS_BLOCK) == 0
+                assert d.first_shred_ns == after(200).ns
+                assert d.fec_done_ns == after(231).ns
+                let (cnt, txs) = validate_bincode_vec_entries(d.entries_bytes)
+                assert cnt == 24 && !txs.is_empty()
+                found_p2 = true
+            }
+        }
+        assert found_p2
+
+        // 2. Now complete set 1 -> set 1 emits type=4 with contiguous_prefix=1, AND contiguous type=3 flushes sets 1 & 2!
+        for k in 32..63 {
+            let .Some(s) = read_shred(shreds[k]) else { assert false; return }
+            assert l.on_shred(address(11), s, shreds[k], after(300 + (k - 32)))
+        }
+        assert l.tap.early_entries == 2 && l.tap.early_batches == 2
+        let found_p1 = false
+        for f in l.tap.early_ready {
+            if tap_frame_type(f.view_of()) == TAP_TYPE_EARLY_ENTRIES {
+                let d = decode_early_entries_frame(f.view_of())
+                if d.from_set == 1 && d.to_set == 1 {
+                    assert (d.flags & TAP_EARLY_FLAG_CONTIGUOUS) == TAP_EARLY_FLAG_CONTIGUOUS
+                    assert (d.flags & TAP_EARLY_FLAG_ENDS_BLOCK) == 0
+                    assert d.first_shred_ns == after(150).ns
+                    assert d.fec_done_ns == after(330).ns
+                    let (cnt, _) = validate_bincode_vec_entries(d.entries_bytes)
+                    assert cnt == 28
+                    found_p1 = true
+                }
+            }
+        }
+        assert found_p1
+
+        // 3. Complete the rest of the block through set 12 (ends_block) -> tick part emits with ends_block flag set!
+        for k in 96..shreds.len() {
+            assert l.on_tvu_packet(address(10), shreds[k], after(400 + k))
+        }
+        assert l.lane[0].block.ended
+        let found_end = false
+        for f in l.tap.early_ready {
+            if tap_frame_type(f.view_of()) == TAP_TYPE_EARLY_ENTRIES {
+                let d = decode_early_entries_frame(f.view_of())
+                if d.from_set == 12 && d.to_set == 12 {
+                    assert (d.flags & TAP_EARLY_FLAG_ENDS_BLOCK) == TAP_EARLY_FLAG_ENDS_BLOCK
+                    assert (d.flags & TAP_EARLY_FLAG_CONTIGUOUS) == TAP_EARLY_FLAG_CONTIGUOUS
+                    assert d.entries_bytes.len() == 56
+                    found_end = true
+                }
+            }
+        }
+        assert found_end
+
+        // 4. Publish TAP_TYPE_EARLY_ENTRIES (4) and TAP_TYPE_SLOT_ABORT (5) through ShmRing (BSHM v3) and read back via ro mmap!
+        let path = "/tmp/blood-test-bshm-v3-entries-abort.ring"
+        let ring = match (try ShmRing.open_sized(path, 131_072, 0x1122_3344_5566_7788u64)) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        defer { let _ = ring.close() }
+
+        let sample_entries = real_block(1)?.extract_part_entries(1, 1).entries_bytes
+        assert ring.publish_early_entries(
+            999_000,
+            486108995,
+            486108994,
+            1,
+            1,
+            TAP_EARLY_FLAG_FEC_RECOVERED | TAP_EARLY_FLAG_CONTIGUOUS,
+            100_000,
+            120_000,
+            sample_entries,
+        )
+        assert ring.publish_slot_abort(1_000_000, 486108996, 486108995, TAP_ABORT_SKIPPED)
+        assert ring.published == 2
+
+        let fd = match (try std.sys.Fs.open(path, .Read)) {
+            .Ok(f) => move f,
+            .Err(_) => { assert false; return },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let ro = match (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+            .Ok(m) => move m,
+            .Err(_) => { assert false; return },
+        }
+        defer { let _ = try ro.close() }
+
+        assert ro.load_u64_le(16) == 2
+        // Entry 0: TAP_TYPE_EARLY_ENTRIES (4)
+        let m0 = SHM_MCACHE_OFFSET
+        assert ro.load_u64_le(m0) == 2
+        assert ro.load_u32_le(m0 + 8) == TAP_TYPE_EARLY_ENTRIES.to_u32()
+        let len0 = ro.load_u32_le(m0 + 12).to_u64()
+        let off0 = ro.load_u64_le(m0 + 16)
+        assert ro.load_u64_le(m0 + 24) == 486108995
+        let buf0: Vec<u8> = Vec.with_capacity(len0)
+        for _ in 0..len0 { buf0.push(0) }
+        assert ro.copy_out(SHM_DCACHE_OFFSET + off0, mut buf0) == len0
+        let dec0 = decode_early_entries_frame(buf0)
+        assert dec0.slot == 486108995 && dec0.parent_slot == 486108994
+        assert dec0.from_set == 1 && dec0.to_set == 1
+        assert dec0.flags == (TAP_EARLY_FLAG_FEC_RECOVERED | TAP_EARLY_FLAG_CONTIGUOUS)
+        assert dec0.first_shred_ns == 100_000 && dec0.fec_done_ns == 120_000
+        assert dec0.entries_bytes.eq(sample_entries)
+
+        // Entry 1: TAP_TYPE_SLOT_ABORT (5)
+        let m1 = SHM_MCACHE_OFFSET + SHM_MCACHE_ENTRY_BYTES
+        assert ro.load_u64_le(m1) == 4
+        assert ro.load_u32_le(m1 + 8) == TAP_TYPE_SLOT_ABORT.to_u32()
+        let len1 = ro.load_u32_le(m1 + 12).to_u64()
+        let off1 = ro.load_u64_le(m1 + 16)
+        assert len1 == 26 && ro.load_u64_le(m1 + 24) == 486108996
+        let buf1: Vec<u8> = Vec.with_capacity(len1)
+        for _ in 0..len1 { buf1.push(0) }
+        assert ro.copy_out(SHM_DCACHE_OFFSET + off1, mut buf1) == len1
+        assert decode_slot_abort_frame(buf1) == (486108996, 486108995, TAP_ABORT_SKIPPED)
+    }
+}
+
+test "TAP_TYPE_EARLY_ENTRIES sets fec_recovered flag when RS coding shred completes a closing part" {
+    let leader = Identity.from_seed([0x33u8; 32])
+    let slot: u64 = 600_000_000
+    let version: u16 = 50093
+    let chained: [u8; 32] = [0x88u8; 32]
+    let shard_len = erasure_shard_len(false)
+
+    // Build a valid bincode Vec<Entry> (1 entry, 1 valid signed payment tx) into FEC set 0.
+    let paid = payment(leader, leader, 999)
+    let entry_body = std.bytes.Bytes.new()
+    entry_body.push_u64_le(1) // Vec<Entry>.len = 1
+    entry_body.push_u64_le(1) // num_hashes = 1
+    entry_body.push_bytes([0x55u8; 32]) // hash
+    entry_body.push_u64_le(1) // transactions.len = 1
+    entry_body.push_bytes(paid)
+    let raw_part = entry_body.into_vec()
+
+    let data_shards: Vec<Vec<u8>> = Vec.with_capacity(32)
+    for k in 0..32 {
+        let from = std.num.min(k * PAYLOAD, raw_part.len())
+        let to = std.num.min(from + PAYLOAD, raw_part.len())
+        let shard = std.bytes.Bytes.with_capacity(shard_len)
+        shard.push_byte(0x96u8)
+        shard.push_u64_le(slot)
+        shard.push_u32_le(k.to_u32())
+        shard.push_u16_le(version)
+        shard.push_u32_le(0u32)
+        shard.push_u16_le(1u16)
+        shard.push_byte(if k == 31 { 0xc0u8 } else { 0u8 })
+        shard.push_u16_le((DATA_HEADER_LEN + to - from).to_u16())
+        shard.push_bytes(raw_part[from..to])
+        while shard.len() < shard_len { shard.push_byte(0) }
+        data_shards.push(shard.into_vec())
+    }
+    let .Some(coding_shards) = fec_encode(data_shards, 32) else { assert false; return }
+
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity(64)
+    let tmp = std.bytes.Bytes.with_capacity(shard_len + 64)
+    for k in 0..32 {
+        tmp.clear()
+        tmp.push_bytes(data_shards[k])
+        tmp.push_bytes(chained)
+        leaves.push(shred_leaf_hash(tmp))
+    }
+    for pos in 0..32 {
+        tmp.clear()
+        tmp.push_byte(0x66u8)
+        tmp.push_u64_le(slot)
+        tmp.push_u32_le(pos.to_u32())
+        tmp.push_u16_le(version)
+        tmp.push_u32_le(0u32)
+        tmp.push_u16_le(32u16)
+        tmp.push_u16_le(32u16)
+        tmp.push_u16_le(pos.to_u16())
+        tmp.push_bytes(coding_shards[pos])
+        tmp.push_bytes(chained)
+        leaves.push(shred_leaf_hash(tmp))
+    }
+    let root = merkle_root_of_leaves(leaves)
+    let sig = leader.sign(root)
+
+    let l = Ledger.new(7, version, no_courier())
+    l.tap.shm_active = true
+    l.open(slot, after(100))
+    l.lane[0].leader = .Some(Badge { id: 1, name: base58(leader.key), client: 5 })
+    l.lane[0].block.maker = leader.key
+    l.physics.set_leader(slot, leader.key)
+
+    // Drop data shreds 3 and 31 (including ends_part + ends_block!), feed 30 data shreds via TVU.
+    for k in 0..32 {
+        if k == 3 || k == 31 { continue }
+        let (_, proof) = build_merkle_proof_64(leaves, k)
+        let pkt = std.bytes.Bytes.with_capacity(SHRED_SIZE)
+        pkt.push_bytes(sig)
+        pkt.push_bytes(data_shards[k])
+        pkt.push_bytes(chained)
+        for step in proof { pkt.push_bytes(step) }
+        assert l.on_tvu_packet(address(10), pkt, after(110 + k))
+    }
+    assert l.tap.early_entries == 0
+
+    // Feed 2 coding shreds via Repair to trigger GF(2^8) RS recovery of shreds 3 and 31.
+    for pos in [0u64, 5u64] {
+        let (_, proof) = build_merkle_proof_64(leaves, 32 + pos)
+        let pkt = std.bytes.Bytes.with_capacity(CODING_SHRED_SIZE)
+        pkt.push_bytes(sig)
+        pkt.push_byte(0x66u8)
+        pkt.push_u64_le(slot)
+        pkt.push_u32_le(pos.to_u32())
+        pkt.push_u16_le(version)
+        pkt.push_u32_le(0u32)
+        pkt.push_u16_le(32u16)
+        pkt.push_u16_le(32u16)
+        pkt.push_u16_le(pos.to_u16())
+        pkt.push_bytes(coding_shards[pos])
+        pkt.push_bytes(chained)
+        for step in proof { pkt.push_bytes(step) }
+        let .Some(cs) = read_coding_shred(pkt) else { assert false; return }
+        assert l.on_coding_shred(cs, pkt, after(200 + pos))
+    }
+
+    assert l.fec_recovered == 2
+    assert l.tap.early_entries == 1
+    let saw_fec_entries = false
+    for f in l.tap.early_ready {
+        if tap_frame_type(f.view_of()) == TAP_TYPE_EARLY_ENTRIES {
+            let d = decode_early_entries_frame(f.view_of())
+            assert d.slot == slot && d.parent_slot == slot - 1
+            assert d.from_set == 0 && d.to_set == 0
+            assert d.flags == (TAP_EARLY_FLAG_FEC_RECOVERED | TAP_EARLY_FLAG_CONTIGUOUS | TAP_EARLY_FLAG_ENDS_BLOCK)
+            assert d.entries_bytes.eq(raw_part)
+            saw_fec_entries = true
+        }
+    }
+    assert saw_fec_entries
+
+    // Verify SlotPhysics recorded Turbine (30), Repair coding (2), FEC recovered (2), tx_count (1), and ends_block_us.
+    let .Some(pidx) = l.physics.find_slot(slot) else { assert false; return }
+    let sp = l.physics.entries[pidx]
+    assert sp.has_ends_block && sp.ends_block_us == 105_000
+    assert sp.sets[0].turbine_count == 30 && sp.sets[0].repair_count == 2
+    assert sp.sets[0].fec_recovered_count == 2 && sp.sets[0].tx_count == 1
+    assert sp.sets[0].is_closed() && sp.sets[0].fec_mask == ((1u32 << 3) | (1u32 << 31))
+}
+
+test "TAP_TYPE_SLOT_ABORT (5) emits exact 26-byte frames for skipped (1), refused (2), and orphaned (3) slots" {
+    // 1. Direct frame wire layout verification.
+    for reason in [TAP_ABORT_SKIPPED, TAP_ABORT_REFUSED, TAP_ABORT_ORPHANED] {
+        let f = tap_slot_abort_frame(500_001, 500_000, reason)
+        assert decode_slot_abort_frame(f.view_of()) == (500_001, 500_000, reason)
+    }
+
+    // 2. Skipped (1) and Refused (2) emitted by Ledger.settle / Ledger.close.
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    l.tap.shm_active = true
+    let blocks = chain(1010, [])
+    // 1010 has a bad signature -> Refused (reason=2); 1011 is empty -> Skipped (reason=1).
+    blocks.push(make_with(leader_of(1010), identity(90), 1010, blocks[blocks.len() - 1], hour(1010), 1))
+    blocks.push(make(leader_of(1012), 1012, blocks[blocks.len() - 2], hour(1012), 1))
+    grow(mut blocks, 1018, [])
+    let w = crowd(move blocks)
+    let t = play_landing(mut l, mut c, mut w, 0)
+    play(mut l, mut c, mut w, t, 4500)
+
+    let saw_skipped = false
+    let saw_refused = false
+    for f in l.tap.early_ready {
+        if tap_frame_type(f.view_of()) == TAP_TYPE_SLOT_ABORT {
+            let (s, _, r) = decode_slot_abort_frame(f.view_of())
+            if s == 1011 && r == TAP_ABORT_SKIPPED { saw_skipped = true }
+            if s == 1010 && r == TAP_ABORT_REFUSED { saw_refused = true }
+        }
+    }
+    assert saw_skipped && saw_refused
+
+    // 3. Orphaned (3) emitted by Ledger.pass when a newer block builds on an earlier parent.
+    let c2 = client_in_a_crowd()
+    let l2 = Ledger.new(7, 50093, no_courier())
+    l2.tap.shm_active = true
+    let blocks2 = chain(1012, [])
+    // 1013 builds on 1010 (orphaning already-passed 1011!).
+    blocks2.push(make(leader_of(1013), 1013, blocks2[blocks2.len() - 2], hour(1013), 1))
+    grow(mut blocks2, 1020, [])
+    let w2 = crowd(move blocks2)
+    let t2 = play_landing(mut l2, mut c2, mut w2, 0)
+    play(mut l2, mut c2, mut w2, t2, 4300)
+
+    let saw_orphaned = false
+    for f in l2.tap.early_ready {
+        if tap_frame_type(f.view_of()) == TAP_TYPE_SLOT_ABORT {
+            let (s, p, r) = decode_slot_abort_frame(f.view_of())
+            if s == 1011 && p == 1010 && r == TAP_ABORT_ORPHANED { saw_orphaned = true }
+        }
+    }
+    assert saw_orphaned
+}
+
+test "VerifyPool stamps tile_id, set_idx, and verify_us and attributes them into SlotPhysics" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let me = identity(1)
+        let before = genesis(1000)
+        let m = make(me, 1002, before, DAWN, 2)
+
+        let l = Ledger.new(7, 50093, no_courier())
+        l.enable_verify_pool(4)
+        l.ends.push(End { slot: before.slot, id: .Some(before.id), last: before.last })
+        l.open(1002, moment(10))
+        l.lane[0].leader = .Some(Badge { id: 1, name: base58(me.key), client: 5 })
+        l.lane[0].block.maker = me.key
+        l.physics.set_leader(1002, me.key)
+
+        // Feed shreds of slot 1002 -> enqueues MidSlot VerifyJobs with exact set_idx (1 and 2).
+        for shred in m.shreds {
+            assert l.on_tvu_packet(address(10), shred, moment(20))
+        }
+        assert l.verify_outbox.len() == 2
+        assert l.verify_outbox[0].set_idx == 1 && l.verify_outbox[1].set_idx == 2
+
+        let pool = VerifyPool.start(4)
+        defer pool.close()
+        assert pool.worker_count() == 4
+
+        let jobs = std.mem.take(mut l.verify_outbox)
+        for job in move jobs {
+            assert pool.try_submit(move job) is .None
+        }
+
+        let got: Vec<VerifyResult> = []
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while got.len() < 2 && std.sys.Clock.now() < deadline {
+            let _ = pool.drain_results(mut got)
+        }
+        assert got.len() == 2
+        for res in move got {
+            assert res.slot == 1002 && res.kind == .MidSlot && !res.failed
+            assert res.tile_id < 4 && res.checked == 1
+            assert res.set_idx == 1 || res.set_idx == 2
+            l.on_verify_result(res, moment(25))
+        }
+
+        // Complete block read + check: all 2 signatures hit mid-slot preverified cache!
+        let c = client_in_a_crowd()
+        while l.work(c.me, mut c.roster, moment(30)) {}
+        assert l.passed == 1 && l.verify_mid_slot_hits == 2
+
+        let .Some(pidx) = l.physics.find_slot(1002) else { assert false; return }
+        let sp = l.physics.entries[pidx]
+        assert sp.verify_mid_slot_hits == 2
+        assert sp.has_verify_end && sp.verify_end_us == 20_000
+        assert sp.sets[1].is_verified() && sp.sets[1].verify_tile_id < 4
+        assert sp.sets[2].is_verified() && sp.sets[2].verify_tile_id < 4
+    }
+}
+
+test "SlotPhysics 64-slot ring wraps cleanly with zero hot-path heap allocations and serves GET /physics endpoints" {
+    let p = PhysicsRing.new()
+    let leader_a = identity(1).key
+
+    // Warm all 64 ring entries with 4 FEC sets each, then wrap 16 more times (slots 1..=80).
+    for slot in 1u64..=80 {
+        let born = slot * 1_000_000
+        p.open_slot(slot, born, leader_a)
+        p.set_parent(slot, slot - 1)
+        for set_idx in 0u64..4 {
+            p.on_shred(slot, set_idx, 0, true, born + 50_000)
+            p.on_set_close(slot, set_idx, born + 100_000)
+        }
+        p.on_ends_block(slot, born + 200_000)
+        p.on_verify_end(slot, true, born + 250_000)
+    }
+
+    // Ring is strictly bounded to 64 slots: slots 1..=16 evicted, slots 17..=80 retained.
+    assert p.find_slot(1) is .None && p.find_slot(16) is .None
+    assert p.find_slot(17) is .Some(_) && p.find_slot(80) is .Some(_)
+
+    // Zero heap churn verification on a warmed ring slot across a complete hot-path lifecycle.
+    let allocs_before = std.perf.heap_allocs()
+    let test_slot: u64 = 81
+    let born_ns: u64 = 81_000_000
+    p.open_slot(test_slot, born_ns, leader_a)
+    p.set_parent(test_slot, 80)
+    for k in 0u64..32 {
+        p.on_shred(test_slot, 0, k, k < 28, born_ns + k * 1_000)
+    }
+    p.on_fec_recover(test_slot, 0, 2, 0x0000_0005u32, 42)
+    p.on_set_close(test_slot, 0, born_ns + 40_000)
+    p.on_part_txs(test_slot, 0, 12)
+    p.on_verify_set(test_slot, 0, 2, 88)
+    p.on_ends_block(test_slot, born_ns + 50_000)
+    p.on_verify_mid_slot_hits(test_slot, 12)
+    p.on_verify_end(test_slot, true, born_ns + 60_000)
+    p.on_confirm(test_slot, born_ns + 70_000)
+    p.on_bshm_pub(test_slot, born_ns + 75_000)
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+
+    // HTTP endpoint verification via answer(): GET /physics and GET /physics/<slot>.
+    let l = Ledger.new(7, 50093, no_courier())
+    l.physics = move p
+    let pages = Pages { live: [], nodes: [], coins: [] }
+
+    // GET /physics returns latest 16 slots newest-first (81 down to 66) + ring metadata.
+    let resp = answer(b"GET /physics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", pages, mut l, moment(500))
+    let raw = resp.view_of()
+    assert raw.starts_with(b"HTTP/1.1 200 OK\r\n")
+    let sep = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    let j = std.json.Cursor.new(raw[sep + 4..raw.len()])
+    assert j.field("ring_capacity")?.as_u64()? == 64
+    assert j.field("tracked_slots")?.as_u64()? == 64
+    let slots = j.field("slots")?
+    assert slots.index(0)?.field("slot")?.as_u64()? == 81
+    assert slots.index(15)?.field("slot")?.as_u64()? == 66
+
+    // GET /physics/81 returns exact slot summary and per-FEC-set breakdown.
+    let resp81 = answer(b"GET /physics/81 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", pages, mut l, moment(500))
+    let raw81 = resp81.view_of()
+    assert raw81.starts_with(b"HTTP/1.1 200 OK\r\n")
+    let sep81 = std.bytes.find(raw81, 0, raw81.len(), b"\r\n\r\n")
+    let j81 = std.json.Cursor.new(raw81[sep81 + 4..raw81.len()])
+    assert j81.field("slot")?.as_u64()? == 81
+    assert j81.field("parent")?.as_u64()? == 80
+    assert j81.field("leader")?.as_str()? == base58(leader_a)
+    assert j81.field("phase")?.as_str()? == "passed"
+    assert j81.field("born_ns")?.as_u64()? == 81_000_000
+    assert j81.field("ends_block_us")?.as_u64()? == 50
+    assert j81.field("verify_mid_slot_hits")?.as_u64()? == 12
+    assert j81.field("verify_end_us")?.as_u64()? == 60
+    assert j81.field("confirm_us")?.as_u64()? == 70
+    assert j81.field("bshm_pub_us")?.as_u64()? == 75
+    let s0 = j81.field("sets")?.index(0)?
+    assert s0.field("set_idx")?.as_u64()? == 0
+    assert s0.field("first_shred_us")?.as_u64()? == 0
+    assert s0.field("close_us")?.as_u64()? == 40
+    assert s0.field("turbine_count")?.as_u64()? == 28
+    assert s0.field("repair_count")?.as_u64()? == 4
+    assert s0.field("fec_recovered_count")?.as_u64()? == 2
+    assert s0.field("rs_decode_us")?.as_u64()? == 42
+    assert s0.field("verify_tile_id")?.as_u64()? == 2
+    assert s0.field("verify_us")?.as_u64()? == 88
+    assert s0.field("tx_count")?.as_u64()? == 12
+
+    // Evicted slot (1) and invalid slot path return 404 Not Found.
+    assert answer(b"GET /physics/1 HTTP/1.1\r\n\r\n", pages, mut l, moment(500)).view_of().starts_with(b"HTTP/1.1 404 ")
+    assert answer(b"GET /physics/abc HTTP/1.1\r\n\r\n", pages, mut l, moment(500)).view_of().starts_with(b"HTTP/1.1 404 ")
+}
+
+test "Desk routes GET /tap?entries=1 cleanly without leaking types 4 or 5 to legacy GET /tap or GET /tap?early=1" {
+    provide { std.sys.Host } {
+        assert is_tap_entries_request(b"GET /tap?entries=1 HTTP/1.1\r\n\r\n")
+        assert is_tap_entries_request(b"GET /tap?early=1&entries=1 HTTP/1.1\r\n\r\n")
+        assert !is_tap_entries_request(b"GET /tap?early=1 HTTP/1.1\r\n\r\n")
+        assert !is_tap_entries_request(b"GET /tap HTTP/1.1\r\n\r\n")
+
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(7, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Connect legacy v2 (`?early=1`) AND ShredStream (`?entries=1`) simultaneously.
+        let p_early = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move p_early)
+        desk.welcome(listener, mut poll, after(100))
+        let fd_early = pending_caller_fd(desk)
+        std.sys.Net.send(p_early, std.bytes.of_str("GET /tap?early=1 HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(p_early, true)?
+        desk.serve(mut poll, fd_early.to_u64() + FIRST_CALLER, pages, mut l, after(105))
+        let _ = recv_available(p_early)
+
+        let p_entries = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move p_entries)
+        desk.welcome(listener, mut poll, after(110))
+        let fd_entries = pending_caller_fd(desk)
+        std.sys.Net.send(p_entries, std.bytes.of_str("GET /tap?entries=1 HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(p_entries, true)?
+        desk.serve(mut poll, fd_entries.to_u64() + FIRST_CALLER, pages, mut l, after(115))
+        let _ = recv_available(p_entries)
+
+        assert l.tap.clients == 2 && l.tap.early_clients == 1 && l.tap.entries_clients == 1
+
+        // Emit EARLY_SLOT (2), EARLY_ENTRIES (4), and SLOT_ABORT (5) and flush.
+        l.tap.emit_early_slot(2000, 1999)
+        let dummy_entries: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+        l.tap.emit_early_entries(2000, 1999, 1, 1, TAP_EARLY_FLAG_CONTIGUOUS, 1000, 2000, dummy_entries)
+        l.tap.emit_slot_abort(2001, 2000, TAP_ABORT_SKIPPED)
+        desk.tell_tap(mut l.tap, mut poll)
+
+        // ?early=1 receives ONLY type 2; ?entries=1 receives ONLY types 4 and 5!
+        let got_early = recv_tap_available(p_early, 65_536)
+        assert decode_early_slot_frame(got_early.view_of()) == (2000, 1999)
+
+        let got_entries = recv_tap_available(p_entries, 65_536)
+        let pos: u64 = 0
+        let types: Vec<u8> = []
+        while pos < got_entries.len() {
+            let flen = std.bytes.load_u32_le(got_entries, pos + 4).to_u64()
+            types.push(got_entries[pos + 8])
+            pos += 8 + flen
+        }
+        assert types == [TAP_TYPE_EARLY_ENTRIES, TAP_TYPE_SLOT_ABORT]
+    }
+}

@@ -54,9 +54,9 @@ pub fn Desk.new() -> Desk {
     }
 }
 
-/// How a connection goes on: it stays, it is over, it becomes the pipe, it upgrades to WebSocket, or it becomes a raw block tap (v1 or opt-in v2 early).
+/// How a connection goes on: it stays, it is over, it becomes the pipe, it upgrades to WebSocket, or it becomes a raw block tap (v1, v2 early, ShredStream entries, or both).
 @derive(Copy, Eq)
-priv enum Way { Stay, Over, Pipe, Ws, Tap, TapEarly }
+priv enum Way { Stay, Over, Pipe, Ws, Tap, TapEarly, TapEntries, TapEarlyEntries }
 
 pub const LISTENER: u64 = 1
 pub const GOSSIP: u64 = 2
@@ -104,6 +104,19 @@ priv fn answer_conn(request: [u8], pages: Pages, mut l: Ledger, now: Now, keep_a
     if path.eq(b"/nodes") { return (page_with_conn("200 OK", pages.nodes, keep_alive), keep_alive) }
     if path.eq(b"/coins") { return (page_with_conn("200 OK", pages.coins, keep_alive), keep_alive) }
     if path.eq(b"/schedule") { return (page_with_conn("200 OK", render_schedule(l.schedule, l.current_turn()), keep_alive), keep_alive) }
+    if path.eq(b"/physics") {
+        l.drain_tap_physics(now.ns)
+        return (page_with_conn("200 OK", render_physics_summary(l.physics, l.active_slot(), now), keep_alive), keep_alive)
+    }
+    if path.starts_with(b"/physics/") && path.len() > 9 {
+        l.drain_tap_physics(now.ns)
+        if parse_strict_u64(path[9..path.len()]) is .Some(slot) {
+            if render_physics_slot(l.physics, slot, now) is .Some(body) {
+                return (page_with_conn("200 OK", body, keep_alive), keep_alive)
+            }
+        }
+        return (page_with_conn("404 Not Found", b"{\"error\":\"slot not found\"}", keep_alive), keep_alive)
+    }
     if path.starts_with(b"/coin/") {
         if render_coin(l.coins, path[6..path.len()], now) is .Some(body) { return (page_with_conn("200 OK", body, keep_alive), keep_alive) }
     }
@@ -417,11 +430,19 @@ pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Page
             return
         }
         if way == .Tap {
-            d.start_tap(fd, false, mut poll, mut l.tap)
+            d.start_tap(fd, false, false, mut poll, mut l.tap)
             return
         }
         if way == .TapEarly {
-            d.start_tap(fd, true, mut poll, mut l.tap)
+            d.start_tap(fd, true, false, mut poll, mut l.tap)
+            return
+        }
+        if way == .TapEntries {
+            d.start_tap(fd, false, true, mut poll, mut l.tap)
+            return
+        }
+        if way == .TapEarlyEntries {
+            d.start_tap(fd, true, true, mut poll, mut l.tap)
             return
         }
         if way == .Stay && !caller.outbox.is_empty() { way = send_out(fd, mut caller, mut poll, now) }
@@ -486,7 +507,11 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
                 caller.inbox.consume(size)
                 return .Stay
             }
-            return if is_tap_early_request(request) { .TapEarly } else { .Tap }
+            let want_early = is_tap_early_request(request)
+            let want_entries = is_tap_entries_request(request)
+            if want_early && want_entries { return .TapEarlyEntries }
+            if want_entries { return .TapEntries }
+            return if want_early { .TapEarly } else { .Tap }
         }
         if parse_ws_upgrade(request) is .Some(_) {
             if ws_full {
@@ -703,19 +728,25 @@ priv fn Desk.hang_up(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs {
     n.stop()
 }
 
-/// Synchronizes total and opt-in `?early=1` tap reader counts into `tap`.
+/// Synchronizes total, opt-in `?early=1`, and opt-in `?entries=1` tap reader counts into `tap`.
 priv fn Desk.sync_tap_counts(d: Desk, mut tap: Tap) {
     let early: u64 = 0
+    let entries: u64 = 0
     for fd in d.tap_clients.keys() {
-        if d.tap_clients.get_view(fd) is .Some(c) && c.early { early += 1 }
+        if d.tap_clients.get_view(fd) is .Some(c) {
+            if c.early { early += 1 }
+            if c.entries { entries += 1 }
+        }
     }
     tap.sync_clients(d.tap_clients.len(), early)
+    tap.sync_entries_clients(entries)
 }
 
 /// Promotes an authorized `GET /tap` connection into a non-blocking read-only raw block tap reader.
-/// Only `GET /tap?early=1` connections opt into BTAP v2 `EARLY_SLOT` / `EARLY_BATCH` frames.
-priv fn Desk.start_tap(mut d: Desk, fd: i32, early: bool, mut poll: std.sys.Poller, mut tap: Tap) needs { std.sys.Net, std.sys.Poll } {
+/// Supports opt-in `?early=1` (`EARLY_SLOT` / `EARLY_BATCH`) and `?entries=1` (`EARLY_ENTRIES` / `SLOT_ABORT`).
+priv fn Desk.start_tap(mut d: Desk, fd: i32, early: bool, entries: bool, mut poll: std.sys.Poller, mut tap: Tap) needs { std.sys.Net, std.sys.Poll } {
     let client = TapClient.new(early)
+    client.entries = entries
     if !flush_tap(fd, mut client, mut poll) {
         tap.evicted += 1
         close_tap_fd(fd, mut poll)
@@ -758,15 +789,27 @@ priv fn Desk.serve_tap(mut d: Desk, fd: i32, mut poll: std.sys.Poller, mut tap: 
     d.sync_tap_counts(mut tap)
 }
 
-/// Fans out confirmed `BTAP` v1 frames to all `/tap` readers and opt-in `BTAP` v2 early frames
-/// (`EARLY_SLOT` / `EARLY_BATCH`) strictly to `GET /tap?early=1` readers, flushing non-blockingly.
-/// Any reader whose bounded 64 MB outbox overflows or whose socket errors is cleanly disconnected
-/// without affecting `bloodclient` or `svm`'s primary `/pipe`.
+priv fn tap_client_wants_early_frame(client: TapClient, frame: [u8]) -> bool {
+    let ftype = tap_frame_type(frame)
+    if ftype == TAP_TYPE_EARLY_ENTRIES || ftype == TAP_TYPE_SLOT_ABORT {
+        return client.entries
+    }
+    client.early
+}
+
+/// Fans out confirmed `BTAP` v1 frames to all `/tap` readers, opt-in `EARLY_SLOT`/`EARLY_BATCH`
+/// frames (`types 2, 3`) strictly to `?early=1` readers, and opt-in `EARLY_ENTRIES`/`SLOT_ABORT`
+/// frames (`types 4, 5`) strictly to `?entries=1` readers. Also records `BSHM` v3 confirmed block
+/// publish timestamps when `tap.shm_active` is enabled.
 pub fn Desk.tell_tap(mut d: Desk, mut tap: Tap, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     let frames = std.mem.take(mut tap.ready)
     let early_frames = std.mem.take(mut tap.early_ready)
+    if tap.shm_active {
+        for frame in frames { tap.note_bshm_flushed(frame.view_of()) }
+    }
     if d.tap_clients.is_empty() {
         tap.sync_clients(0, 0)
+        tap.sync_entries_clients(0)
         return
     }
     let fds = d.tap_clients.keys()
@@ -774,8 +817,9 @@ pub fn Desk.tell_tap(mut d: Desk, mut tap: Tap, mut poll: std.sys.Poller) needs 
         let fd = fds[0]
         if d.tap_clients.remove(fd) is .Some(client) {
             let ok = true
-            if client.early {
+            if client.early || client.entries {
                 ok = for frame in move early_frames {
+                    if !tap_client_wants_early_frame(client, frame.view_of()) { continue }
                     if !client.push(move frame) { break false }
                 } else { true }
             }
@@ -796,8 +840,9 @@ pub fn Desk.tell_tap(mut d: Desk, mut tap: Tap, mut poll: std.sys.Poller) needs 
         for fd in fds {
             let .Some(client) = d.tap_clients.remove(fd) else { continue }
             let ok = true
-            if client.early {
+            if client.early || client.entries {
                 ok = for frame in early_frames {
+                    if !tap_client_wants_early_frame(client, frame.view_of()) { continue }
                     if !client.push(std.bytes.Bytes.from_vec(frame.view_of().to_vec())) { break false }
                 } else { true }
             }

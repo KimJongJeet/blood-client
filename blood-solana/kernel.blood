@@ -1,0 +1,450 @@
+/// Trusted sBPF v3 micro-kernel for `blood-solana`.
+///
+/// This is the ONLY file in `blood-solana` that touches `std.Unsafe`, raw pointers, or
+/// Solana C-ABI syscalls. Every capability service (`SolRead`, `SolWrite`, `SolCpi`, `SolSysvar`)
+/// compiles with zero runtime dispatch overhead under Blood 0.0.23 -> LLVM -> sBPF v3 `-Oz`,
+/// while letting user DeFi programs remain 100% free of `std.Unsafe`.
+namespace sol.kernel
+
+// ============================================================================
+// Zero-Cost Compile-Time Capabilities
+// ============================================================================
+
+/// Read-only view of Solana instruction accounts, account data, and instruction payload.
+pub service SolRead {
+    fn account_count() -> u64
+    fn instruction_len() -> u64
+    fn instruction_u8(offset: u64) -> u8 fails { SolError }
+    fn instruction_u64(offset: u64) -> u64 fails { SolError }
+    fn program_id() -> Pubkey
+    fn account(index: u64) -> AccountRef fails { SolError }
+    fn is_signer(a: AccountRef) -> bool
+    fn is_writable(a: AccountRef) -> bool
+    fn pubkey(a: AccountRef) -> Pubkey
+    fn owner(a: AccountRef) -> Pubkey
+    fn lamports(a: AccountRef) -> u64
+    fn data_len(a: AccountRef) -> u64
+    fn read_u8(a: AccountRef, offset: u64) -> u8 fails { SolError }
+    fn read_u16(a: AccountRef, offset: u64) -> u64 fails { SolError }
+    fn read_u32(a: AccountRef, offset: u64) -> u64 fails { SolError }
+    fn read_u64(a: AccountRef, offset: u64) -> u64 fails { SolError }
+    fn read_pubkey(a: AccountRef, offset: u64) -> Pubkey fails { SolError }
+}
+
+/// Write capability for Solana writable account data.
+pub service SolWrite {
+    fn write_u8(a: AccountRef, offset: u64, value: u8) fails { SolError }
+    fn write_u64(a: AccountRef, offset: u64, value: u64) fails { SolError }
+    fn write_pubkey(a: AccountRef, offset: u64, key: Pubkey) fails { SolError }
+    fn write_u64_signed(a: AccountRef, offset: u64, value: u64, move sig: SignerWitness) fails { SolError }
+}
+
+/// Cross-Program Invocation capability gated by linear witnesses.
+pub service SolCpi {
+    fn transfer_signed(
+        from: AccountRef,
+        mint: AccountRef,
+        to: AccountRef,
+        move auth: SignerWitness,
+        move mint_owner: OwnerChecked,
+        amount: u64,
+        decimals: u8,
+    ) fails { SolError }
+    fn transfer_pda(
+        from: AccountRef,
+        mint: AccountRef,
+        to: AccountRef,
+        authority: AccountRef,
+        move mint_owner: OwnerChecked,
+        seed_account: AccountRef,
+        bump: u8,
+        amount: u64,
+        decimals: u8,
+    ) fails { SolError }
+    fn find_program_address(seed_account: AccountRef) -> (Pubkey, u8) fails { SolError }
+}
+
+/// Sysvar capability (`Clock` slot and unix timestamp).
+pub service SolSysvar {
+    fn clock_slot() -> u64 fails { SolError }
+    fn clock_unix_timestamp() -> i64 fails { SolError }
+}
+
+/// Raw Solana runtime C-ABI syscalls (patched to Murmur3 hashes by `blood-solana/build.mjs`).
+pub extern service RawSyscalls {
+    fn invoke_signed_c(ix: u64, infos: u64, infos_len: u64, signers: u64, signers_len: u64) -> u64 = "sol_invoke_signed_c"
+    fn find_pda(seeds: u64, seeds_len: u64, program: u64, out_key: u64, out_bump: u64) -> u64 = "sol_try_find_program_address"
+    fn get_clock(out_clock: u64) -> u64 = "sol_get_clock_sysvar"
+}
+
+// ============================================================================
+// Fixed sBPF Heap Layout (32 KB Zero-Initialized Region at 0x3_0000_0000)
+// ============================================================================
+
+priv const HEAP: u64 = 0x3_0000_0000
+priv const LIST: u64 = HEAP
+priv const LIST_MAX: u64 = 32
+
+// Input metadata table immediately after 32 * 8 = 256 bytes of account pointers.
+priv const META_COUNT: u64 = HEAP + 256
+priv const META_IX_PTR: u64 = HEAP + 264
+priv const META_IX_LEN: u64 = HEAP + 272
+priv const META_PROG_PTR: u64 = HEAP + 280
+
+// CPI marshaling scratch buffers (SolInstruction / SolAccountMeta / SolAccountInfo / seeds).
+priv const CPI_CALL: u64 = HEAP + 320
+priv const CPI_METAS: u64 = HEAP + 384
+priv const CPI_INFOS: u64 = HEAP + 448
+priv const CPI_SEEDS: u64 = HEAP + 704
+priv const CPI_SIGNER: u64 = HEAP + 736
+priv const CPI_BUMP: u64 = HEAP + 752
+priv const CPI_FOUND: u64 = HEAP + 760
+/// 1 byte before an 8-byte boundary so `TransferChecked` amount at `+1` is 8-byte aligned.
+priv const CPI_DATA: u64 = HEAP + 799
+/// 40-byte `Clock` sysvar destination (`slot`, `epoch_start_ts`, `epoch`, `leader_epoch`, `unix_ts`).
+priv const SYSVAR_CLOCK: u64 = HEAP + 832
+
+// Solana serialized account buffer layout constants.
+priv const NEW_ACCOUNT_MARK: u8 = 0xff
+priv const ACCOUNT_HEAD: u64 = 88
+priv const ACCOUNT_TAIL: u64 = 10_248
+
+@inline(always)
+priv fn raw_load_u8(at: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(at).read()
+}
+
+@inline(always)
+priv fn raw_load_u16(at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(at).read().to_u64()
+}
+
+@inline(always)
+priv fn raw_load_u32(at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(at).read().to_u64()
+}
+
+@inline(always)
+priv fn raw_load_u64(at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(at).read()
+}
+
+@inline(always)
+priv fn raw_load_i64(at: u64) -> i64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i64>(at).read()
+}
+
+@inline(always)
+priv fn raw_store_u8(at: u64, value: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(at).write(value)
+}
+
+@inline(always)
+priv fn raw_store_u64(at: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(at).write(value)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn raw_load_pubkey(at: u64) -> Pubkey needs { std.Unsafe } {
+    Pubkey {
+        w0: raw_load_u64(at),
+        w1: raw_load_u64(at + 8),
+        w2: raw_load_u64(at + 16),
+        w3: raw_load_u64(at + 24),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn raw_store_pubkey(at: u64, k: Pubkey) needs { std.Unsafe } {
+    raw_store_u64(at, k.w0)
+    raw_store_u64(at + 8, k.w1)
+    raw_store_u64(at + 16, k.w2)
+    raw_store_u64(at + 24, k.w3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn acc_ptr(a: AccountRef) -> u64 needs { std.Unsafe } {
+    raw_load_u64(LIST + a.idx * 8)
+}
+
+/// Deserializes the Solana VM input region into the fixed heap account pointer table.
+@overflow(wrap)
+pub fn parse_input(from: u64) needs { std.Unsafe } fails { SolError } {
+    let count = raw_load_u64(from)
+    if count > LIST_MAX { fail .BadInstruction }
+    let at = from + 8
+    for i in 0..count {
+        let mark = raw_load_u8(at)
+        if mark == NEW_ACCOUNT_MARK {
+            raw_store_u64(LIST + i * 8, at)
+            let data_len = raw_load_u64(at + 80)
+            at = at + ACCOUNT_HEAD + ((data_len + 7) & 0xffff_ffff_ffff_fff8) + ACCOUNT_TAIL
+        } else {
+            raw_store_u64(LIST + i * 8, raw_load_u64(LIST + mark.to_u64() * 8))
+            at = at + 8
+        }
+    }
+    let ix_len = raw_load_u64(at)
+    let ix_ptr = at + 8
+    raw_store_u64(META_COUNT, count)
+    raw_store_u64(META_IX_PTR, ix_ptr)
+    raw_store_u64(META_IX_LEN, ix_len)
+    raw_store_u64(META_PROG_PTR, ix_ptr + ix_len)
+}
+
+@overflow(wrap)
+priv fn cpi_put_account(i: u64, a: AccountRef, writable: u64, signer: u64) needs { std.Unsafe } {
+    let ptr = acc_ptr(a)
+    let key_ptr = ptr + 8
+    let meta = CPI_METAS + i * 16
+    raw_store_u64(meta, key_ptr)
+    raw_store_u64(meta + 8, writable | (signer << 8))
+    let info = CPI_INFOS + i * 56
+    raw_store_u64(info, key_ptr)
+    raw_store_u64(info + 8, ptr + 72)
+    raw_store_u64(info + 16, raw_load_u64(ptr + 80))
+    raw_store_u64(info + 24, ptr + ACCOUNT_HEAD)
+    raw_store_u64(info + 32, ptr + 40)
+    raw_store_u64(info + 40, 0)
+    raw_store_u64(info + 48, (raw_load_u32(ptr) >> 8) & 0xff_ffff)
+}
+
+@overflow(wrap)
+priv fn cpi_put_pda_seeds(seed_account: AccountRef, bump: u8) needs { std.Unsafe } {
+    let seed_key_ptr = acc_ptr(seed_account) + 8
+    raw_store_u8(CPI_BUMP, bump)
+    raw_store_u64(CPI_SEEDS, seed_key_ptr)
+    raw_store_u64(CPI_SEEDS + 8, 32)
+    raw_store_u64(CPI_SEEDS + 16, CPI_BUMP)
+    raw_store_u64(CPI_SEEDS + 24, 1)
+    raw_store_u64(CPI_SIGNER, CPI_SEEDS)
+    raw_store_u64(CPI_SIGNER + 8, 2)
+}
+
+// ============================================================================
+// Live sBPF v3 Layers (Zero-Cost Monomorphized Implementations)
+// ============================================================================
+
+pub layer SolRead.Live: SolRead needs { std.Unsafe } {
+    fn account_count() -> u64 { raw_load_u64(META_COUNT) }
+    fn instruction_len() -> u64 { raw_load_u64(META_IX_LEN) }
+
+    @overflow(wrap)
+    fn instruction_u8(offset: u64) -> u8 fails { SolError } {
+        let len = raw_load_u64(META_IX_LEN)
+        if offset >= len { fail .BadInstruction }
+        raw_load_u8(raw_load_u64(META_IX_PTR) + offset)
+    }
+
+    @overflow(wrap)
+    fn instruction_u64(offset: u64) -> u64 fails { SolError } {
+        let len = raw_load_u64(META_IX_LEN)
+        if offset > len || len - offset < 8 { fail .BadInstruction }
+        raw_load_u64(raw_load_u64(META_IX_PTR) + offset)
+    }
+
+    fn program_id() -> Pubkey { raw_load_pubkey(raw_load_u64(META_PROG_PTR)) }
+
+    fn account(index: u64) -> AccountRef fails { SolError } {
+        if index >= raw_load_u64(META_COUNT) { fail .MissingAccount }
+        AccountRef { idx: index }
+    }
+
+    @overflow(wrap)
+    fn is_signer(a: AccountRef) -> bool { raw_load_u8(acc_ptr(a) + 1) != 0 }
+
+    @overflow(wrap)
+    fn is_writable(a: AccountRef) -> bool { raw_load_u8(acc_ptr(a) + 2) != 0 }
+
+    @overflow(wrap)
+    fn pubkey(a: AccountRef) -> Pubkey { raw_load_pubkey(acc_ptr(a) + 8) }
+
+    @overflow(wrap)
+    fn owner(a: AccountRef) -> Pubkey { raw_load_pubkey(acc_ptr(a) + 40) }
+
+    @overflow(wrap)
+    fn lamports(a: AccountRef) -> u64 { raw_load_u64(acc_ptr(a) + 72) }
+
+    @overflow(wrap)
+    fn data_len(a: AccountRef) -> u64 { raw_load_u64(acc_ptr(a) + 80) }
+
+    @overflow(wrap)
+    fn read_u8(a: AccountRef, offset: u64) -> u8 fails { SolError } {
+        let ptr = acc_ptr(a)
+        let len = raw_load_u64(ptr + 80)
+        if offset >= len { fail .BoundsError }
+        raw_load_u8(ptr + ACCOUNT_HEAD + offset)
+    }
+
+    @overflow(wrap)
+    fn read_u16(a: AccountRef, offset: u64) -> u64 fails { SolError } {
+        let ptr = acc_ptr(a)
+        let len = raw_load_u64(ptr + 80)
+        if offset > len || len - offset < 2 { fail .BoundsError }
+        raw_load_u16(ptr + ACCOUNT_HEAD + offset)
+    }
+
+    @overflow(wrap)
+    fn read_u32(a: AccountRef, offset: u64) -> u64 fails { SolError } {
+        let ptr = acc_ptr(a)
+        let len = raw_load_u64(ptr + 80)
+        if offset > len || len - offset < 4 { fail .BoundsError }
+        raw_load_u32(ptr + ACCOUNT_HEAD + offset)
+    }
+
+    @overflow(wrap)
+    fn read_u64(a: AccountRef, offset: u64) -> u64 fails { SolError } {
+        let ptr = acc_ptr(a)
+        let len = raw_load_u64(ptr + 80)
+        if offset > len || len - offset < 8 { fail .BoundsError }
+        raw_load_u64(ptr + ACCOUNT_HEAD + offset)
+    }
+
+    @overflow(wrap)
+    fn read_pubkey(a: AccountRef, offset: u64) -> Pubkey fails { SolError } {
+        let ptr = acc_ptr(a)
+        let len = raw_load_u64(ptr + 80)
+        if offset > len || len - offset < 32 { fail .BoundsError }
+        raw_load_pubkey(ptr + ACCOUNT_HEAD + offset)
+    }
+}
+
+pub layer SolWrite.Live: SolWrite needs { std.Unsafe } {
+    @overflow(wrap)
+    fn write_u8(a: AccountRef, offset: u64, value: u8) fails { SolError } {
+        let ptr = acc_ptr(a)
+        if raw_load_u8(ptr + 2) == 0 { fail .InvalidOwner }
+        let len = raw_load_u64(ptr + 80)
+        if offset >= len { fail .BoundsError }
+        raw_store_u8(ptr + ACCOUNT_HEAD + offset, value)
+    }
+
+    @overflow(wrap)
+    fn write_u64(a: AccountRef, offset: u64, value: u64) fails { SolError } {
+        let ptr = acc_ptr(a)
+        if raw_load_u8(ptr + 2) == 0 { fail .InvalidOwner }
+        let len = raw_load_u64(ptr + 80)
+        if offset > len || len - offset < 8 { fail .BoundsError }
+        raw_store_u64(ptr + ACCOUNT_HEAD + offset, value)
+    }
+
+    @overflow(wrap)
+    fn write_pubkey(a: AccountRef, offset: u64, key: Pubkey) fails { SolError } {
+        let ptr = acc_ptr(a)
+        if raw_load_u8(ptr + 2) == 0 { fail .InvalidOwner }
+        let len = raw_load_u64(ptr + 80)
+        if offset > len || len - offset < 32 { fail .BoundsError }
+        raw_store_pubkey(ptr + ACCOUNT_HEAD + offset, key)
+    }
+
+    @overflow(wrap)
+    fn write_u64_signed(a: AccountRef, offset: u64, value: u64, move sig: SignerWitness) fails { SolError } {
+        let SignerWitness { account_idx } = move sig
+        let _ = account_idx
+        let ptr = acc_ptr(a)
+        if raw_load_u8(ptr + 2) == 0 { fail .InvalidOwner }
+        let len = raw_load_u64(ptr + 80)
+        if offset > len || len - offset < 8 { fail .BoundsError }
+        raw_store_u64(ptr + ACCOUNT_HEAD + offset, value)
+    }
+}
+
+pub layer SolCpi.Live: SolCpi needs { std.Unsafe, RawSyscalls } {
+    @overflow(wrap)
+    fn transfer_signed(
+        from: AccountRef,
+        mint: AccountRef,
+        to: AccountRef,
+        move auth: SignerWitness,
+        move mint_owner: OwnerChecked,
+        amount: u64,
+        decimals: u8,
+    ) fails { SolError } {
+        let SignerWitness { account_idx: auth_idx } = move auth
+        let OwnerChecked { account_idx: checked_mint_idx, expected_owner } = move mint_owner
+        let _ = expected_owner
+        if checked_mint_idx != mint.idx { fail .InvalidMint }
+        if amount == 0 { return }
+        let authority = AccountRef { idx: auth_idx }
+        cpi_put_account(0, from, 1, 0)
+        cpi_put_account(1, mint, 0, 0)
+        cpi_put_account(2, to, 1, 0)
+        cpi_put_account(3, authority, 0, 1)
+        // SPL Token TransferChecked (discriminator 12): [u8 tag, u64 amount, u8 decimals]
+        raw_store_u8(CPI_DATA, 12)
+        raw_store_u64(CPI_DATA + 1, amount)
+        raw_store_u8(CPI_DATA + 9, decimals)
+        raw_store_u64(CPI_CALL, acc_ptr(mint) + 40)
+        raw_store_u64(CPI_CALL + 8, CPI_METAS)
+        raw_store_u64(CPI_CALL + 16, 4)
+        raw_store_u64(CPI_CALL + 24, CPI_DATA)
+        raw_store_u64(CPI_CALL + 32, 10)
+        if RawSyscalls.invoke_signed_c(CPI_CALL, CPI_INFOS, 4, CPI_SIGNER, 0) != 0 {
+            fail .CpiFailed
+        }
+    }
+
+    @overflow(wrap)
+    fn transfer_pda(
+        from: AccountRef,
+        mint: AccountRef,
+        to: AccountRef,
+        authority: AccountRef,
+        move mint_owner: OwnerChecked,
+        seed_account: AccountRef,
+        bump: u8,
+        amount: u64,
+        decimals: u8,
+    ) fails { SolError } {
+        let OwnerChecked { account_idx: checked_mint_idx, expected_owner } = move mint_owner
+        let _ = expected_owner
+        if checked_mint_idx != mint.idx { fail .InvalidMint }
+        if amount == 0 { return }
+        cpi_put_account(0, from, 1, 0)
+        cpi_put_account(1, mint, 0, 0)
+        cpi_put_account(2, to, 1, 0)
+        cpi_put_account(3, authority, 0, 1)
+        cpi_put_pda_seeds(seed_account, bump)
+        raw_store_u8(CPI_DATA, 12)
+        raw_store_u64(CPI_DATA + 1, amount)
+        raw_store_u8(CPI_DATA + 9, decimals)
+        raw_store_u64(CPI_CALL, acc_ptr(mint) + 40)
+        raw_store_u64(CPI_CALL + 8, CPI_METAS)
+        raw_store_u64(CPI_CALL + 16, 4)
+        raw_store_u64(CPI_CALL + 24, CPI_DATA)
+        raw_store_u64(CPI_CALL + 32, 10)
+        if RawSyscalls.invoke_signed_c(CPI_CALL, CPI_INFOS, 4, CPI_SIGNER, 1) != 0 {
+            fail .CpiFailed
+        }
+    }
+
+    @overflow(wrap)
+    fn find_program_address(seed_account: AccountRef) -> (Pubkey, u8) fails { SolError } {
+        cpi_put_pda_seeds(seed_account, 0)
+        let prog_ptr = raw_load_u64(META_PROG_PTR)
+        if RawSyscalls.find_pda(CPI_SEEDS, 1, prog_ptr, CPI_FOUND, CPI_BUMP) != 0 {
+            fail .CpiFailed
+        }
+        (raw_load_pubkey(CPI_FOUND), raw_load_u8(CPI_BUMP))
+    }
+}
+
+pub layer SolSysvar.Live: SolSysvar needs { std.Unsafe, RawSyscalls } {
+    @overflow(wrap)
+    fn clock_slot() -> u64 fails { SolError } {
+        if RawSyscalls.get_clock(SYSVAR_CLOCK) != 0 { fail .SysvarFailed }
+        raw_load_u64(SYSVAR_CLOCK)
+    }
+
+    @overflow(wrap)
+    fn clock_unix_timestamp() -> i64 fails { SolError } {
+        if RawSyscalls.get_clock(SYSVAR_CLOCK) != 0 { fail .SysvarFailed }
+        raw_load_i64(SYSVAR_CLOCK + 32)
+    }
+}
+
+/// Complete live Solana capability bundle for `@export("entrypoint")` wiring.
+pub bundle LiveSolana = { SolRead.Live, SolWrite.Live, SolCpi.Live, SolSysvar.Live }

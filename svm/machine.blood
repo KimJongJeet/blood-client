@@ -828,6 +828,515 @@ pub fn Machine.run(mut m: Machine, program: Program) -> Stop {
     .Fault { why, inside: false }
 }
 
+@inline(always)
+priv fn snap_regs11(r: [u64; 16]) -> [u64; 11] {
+    [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10]]
+}
+
+/// Opt-in traced sBPF execution loop (`svm trace`). Keeps hot `Machine.run` 100% untouched (0 ns overhead).
+/// Records step-through register/memory traces into `tr`'s bounded window and deterministic CU flamegraph
+/// spans across `CALL`, `CALLX`, `EXIT`, `PURE`, and `HOST`.
+@overflow(wrap)
+pub fn Machine.run_traced(mut m: Machine, program: Program, mut tr: TraceRecorder) -> Stop {
+    let text: [u64] = program.text.view_of()
+    let r: [u64; 16] = m.r
+    let pc = m.place
+    let left = m.units
+    let why: Fault = .OutOfUnits
+    let faulted = false
+    while left != 0 {
+        left -= 1
+        let exec_pc = pc
+        let w = text[pc]
+        let next_w = if pc + 1 < text.len() { text[pc + 1] } else { 0u64 }
+        pc += 1
+        let d = (w >> 8) & 15
+        let s = (w >> 12) & 15
+        let call_depth = m.callers.len()
+        let mem_op: Option<MemOp> = .None
+
+        match w.to_u8() {
+            // Memory
+            LD8 => {
+                let addr = r[s] + vm_offset(w)
+                match m.load(program, addr, 8) {
+                    .Some(x) => { r[d] = x; mem_op = .Some(MemOp { write: false, addr, size: 8, value: x }) },
+                    .None => {
+                        mem_op = .Some(MemOp { write: false, addr, size: 8, value: 0 })
+                        tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                        why = .Memory { at: addr, length: 8, write: false }
+                        faulted = true
+                        break
+                    },
+                }
+            },
+            LD4 => {
+                let addr = r[s] + vm_offset(w)
+                match m.load(program, addr, 4) {
+                    .Some(x) => { r[d] = x; mem_op = .Some(MemOp { write: false, addr, size: 4, value: x }) },
+                    .None => {
+                        mem_op = .Some(MemOp { write: false, addr, size: 4, value: 0 })
+                        tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                        why = .Memory { at: addr, length: 4, write: false }
+                        faulted = true
+                        break
+                    },
+                }
+            },
+            LD2 => {
+                let addr = r[s] + vm_offset(w)
+                match m.load(program, addr, 2) {
+                    .Some(x) => { r[d] = x; mem_op = .Some(MemOp { write: false, addr, size: 2, value: x }) },
+                    .None => {
+                        mem_op = .Some(MemOp { write: false, addr, size: 2, value: 0 })
+                        tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                        why = .Memory { at: addr, length: 2, write: false }
+                        faulted = true
+                        break
+                    },
+                }
+            },
+            LD1 => {
+                let addr = r[s] + vm_offset(w)
+                match m.load(program, addr, 1) {
+                    .Some(x) => { r[d] = x; mem_op = .Some(MemOp { write: false, addr, size: 1, value: x }) },
+                    .None => {
+                        mem_op = .Some(MemOp { write: false, addr, size: 1, value: 0 })
+                        tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                        why = .Memory { at: addr, length: 1, write: false }
+                        faulted = true
+                        break
+                    },
+                }
+            },
+            ST8 => {
+                let addr = r[d] + vm_offset(w)
+                let val = r[s]
+                mem_op = .Some(MemOp { write: true, addr, size: 8, value: val })
+                if !m.store(addr, 8, val) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 8, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            ST4 => {
+                let addr = r[d] + vm_offset(w)
+                let val = r[s] & 0xffffffff
+                mem_op = .Some(MemOp { write: true, addr, size: 4, value: val })
+                if !m.store(addr, 4, r[s]) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 4, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            ST2 => {
+                let addr = r[d] + vm_offset(w)
+                let val = r[s] & 0xffff
+                mem_op = .Some(MemOp { write: true, addr, size: 2, value: val })
+                if !m.store(addr, 2, r[s]) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 2, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            ST1 => {
+                let addr = r[d] + vm_offset(w)
+                let val = r[s] & 0xff
+                mem_op = .Some(MemOp { write: true, addr, size: 1, value: val })
+                if !m.store(addr, 1, r[s]) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 1, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            ST8K => {
+                let addr = r[d] + vm_offset(w)
+                let val = vm_number(w)
+                mem_op = .Some(MemOp { write: true, addr, size: 8, value: val })
+                if !m.store(addr, 8, val) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 8, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            ST4K => {
+                let addr = r[d] + vm_offset(w)
+                let val = vm_number(w)
+                mem_op = .Some(MemOp { write: true, addr, size: 4, value: val & 0xffffffff })
+                if !m.store(addr, 4, val) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 4, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            ST2K => {
+                let addr = r[d] + vm_offset(w)
+                let val = vm_number(w)
+                mem_op = .Some(MemOp { write: true, addr, size: 2, value: val & 0xffff })
+                if !m.store(addr, 2, val) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 2, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            ST1K => {
+                let addr = r[d] + vm_offset(w)
+                let val = vm_number(w)
+                mem_op = .Some(MemOp { write: true, addr, size: 1, value: val & 0xff })
+                if !m.store(addr, 1, val) {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+                    why = .Memory { at: addr, length: 1, write: true }
+                    faulted = true
+                    break
+                }
+            },
+            LDDW => {
+                r[d] = (w >> 32) | (text[pc] & 0xffffffff00000000)
+                pc += 1
+            }
+
+            // 64 bits
+            ADD64K => r[d] = r[d] + vm_number(w),
+            ADD64 => r[d] = r[d] + r[s],
+            SUB64K => r[d] = r[d] - vm_number(w),
+            SUB64 => r[d] = r[d] - r[s],
+            RSUB64K => r[d] = vm_number(w) - r[d],
+            MUL64K => r[d] = r[d] * vm_number(w),
+            MUL64 => r[d] = r[d] * r[s],
+            DIV64K => r[d] = r[d] / vm_number(w),
+            DIV64 => {
+                if r[s] == 0 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideByZero
+                    faulted = true
+                    break
+                }
+                r[d] = r[d] / r[s]
+            }
+            MOD64K => r[d] = r[d] % vm_number(w),
+            MOD64 => {
+                if r[s] == 0 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideByZero
+                    faulted = true
+                    break
+                }
+                r[d] = r[d] % r[s]
+            }
+            OR64K => r[d] = r[d] | vm_number(w),
+            OR64 => r[d] = r[d] | r[s],
+            AND64K => r[d] = r[d] & vm_number(w),
+            AND64 => r[d] = r[d] & r[s],
+            XOR64K => r[d] = r[d] ^ vm_number(w),
+            XOR64 => r[d] = r[d] ^ r[s],
+            MOV64K => r[d] = vm_number(w),
+            MOV64 => r[d] = r[s],
+            LSH64K => r[d] = r[d] << ((w >> 32) & 63),
+            LSH64 => r[d] = r[d] << (r[s] & 63),
+            RSH64K => r[d] = r[d] >> ((w >> 32) & 63),
+            RSH64 => r[d] = r[d] >> (r[s] & 63),
+            ARSH64K => r[d] = (r[d].to_i64() >> ((w >> 32) & 63).to_i64()).to_u64(),
+            ARSH64 => r[d] = (r[d].to_i64() >> (r[s] & 63).to_i64()).to_u64(),
+            NEG64 => r[d] = 0 - r[d],
+            HOR64K => r[d] = r[d] | (w & 0xffffffff00000000),
+
+            // 32 bits
+            ADD32K => r[d] = vm_wide(r[d] + (w >> 32)),
+            ADD32 => r[d] = vm_wide(r[d] + r[s]),
+            SUB32K => r[d] = vm_wide(r[d] - (w >> 32)),
+            SUB32 => r[d] = vm_wide(r[d] - r[s]),
+            MUL32K => r[d] = vm_wide(r[d] * (w >> 32)),
+            MUL32 => r[d] = vm_wide(r[d] * r[s]),
+            ADDU32K => r[d] = vm_low(r[d] + (w >> 32)),
+            ADDU32 => r[d] = vm_low(r[d] + r[s]),
+            SUBU32 => r[d] = vm_low(r[d] - r[s]),
+            RSUBU32K => r[d] = vm_low((w >> 32) - r[d]),
+            MULU32K => r[d] = vm_low(r[d] * (w >> 32)),
+            MULU32 => r[d] = vm_low(r[d] * r[s]),
+            DIV32K => r[d] = vm_low(r[d]) / (w >> 32),
+            DIV32 => {
+                if vm_low(r[s]) == 0 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideByZero
+                    faulted = true
+                    break
+                }
+                r[d] = vm_low(r[d]) / vm_low(r[s])
+            }
+            MOD32K => r[d] = vm_low(r[d]) % (w >> 32),
+            MOD32 => {
+                if vm_low(r[s]) == 0 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideByZero
+                    faulted = true
+                    break
+                }
+                r[d] = vm_low(r[d]) % vm_low(r[s])
+            }
+            OR32K => r[d] = vm_low(r[d]) | (w >> 32),
+            OR32 => r[d] = vm_low(r[d] | r[s]),
+            AND32K => r[d] = r[d] & (w >> 32),
+            AND32 => r[d] = vm_low(r[d] & r[s]),
+            XOR32K => r[d] = vm_low(r[d]) ^ (w >> 32),
+            XOR32 => r[d] = vm_low(r[d] ^ r[s]),
+            MOV32K => r[d] = w >> 32,
+            MOV32 => r[d] = vm_low(r[s]),
+            MOVS32 => r[d] = vm_wide(r[s]),
+            LSH32K => r[d] = vm_low(r[d] << ((w >> 32) & 31)),
+            LSH32 => r[d] = vm_low(r[d] << (r[s] & 31)),
+            RSH32K => r[d] = vm_low(r[d]) >> ((w >> 32) & 31),
+            RSH32 => r[d] = vm_low(r[d]) >> (r[s] & 31),
+            ARSH32K => r[d] = vm_low((vm_wide(r[d]).to_i64() >> ((w >> 32) & 31).to_i64()).to_u64()),
+            ARSH32 => r[d] = vm_low((vm_wide(r[d]).to_i64() >> (r[s] & 31).to_i64()).to_u64()),
+            NEG32 => r[d] = vm_low(0 - r[d]),
+            LE16 => r[d] = r[d] & 0xffff,
+            LE32 => r[d] = vm_low(r[d]),
+            LE64 => {},
+            BE16 => r[d] = r[d].to_u16().swap_bytes().to_u64(),
+            BE32 => r[d] = r[d].to_u32().swap_bytes().to_u64(),
+            BE64 => r[d] = r[d].swap_bytes(),
+
+            // Jumps
+            JA => pc += vm_offset(w),
+            JEQK => if r[d] == vm_number(w) { pc += vm_offset(w) },
+            JEQ => if r[d] == r[s] { pc += vm_offset(w) },
+            JNEK => if r[d] != vm_number(w) { pc += vm_offset(w) },
+            JNE => if r[d] != r[s] { pc += vm_offset(w) },
+            JGTK => if r[d] > vm_number(w) { pc += vm_offset(w) },
+            JGT => if r[d] > r[s] { pc += vm_offset(w) },
+            JGEK => if r[d] >= vm_number(w) { pc += vm_offset(w) },
+            JGE => if r[d] >= r[s] { pc += vm_offset(w) },
+            JLTK => if r[d] < vm_number(w) { pc += vm_offset(w) },
+            JLT => if r[d] < r[s] { pc += vm_offset(w) },
+            JLEK => if r[d] <= vm_number(w) { pc += vm_offset(w) },
+            JLE => if r[d] <= r[s] { pc += vm_offset(w) },
+            JSETK => if r[d] & vm_number(w) != 0 { pc += vm_offset(w) },
+            JSET => if r[d] & r[s] != 0 { pc += vm_offset(w) },
+            JSGTK => if r[d].to_i64() > vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSGT => if r[d].to_i64() > r[s].to_i64() { pc += vm_offset(w) },
+            JSGEK => if r[d].to_i64() >= vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSGE => if r[d].to_i64() >= r[s].to_i64() { pc += vm_offset(w) },
+            JSLTK => if r[d].to_i64() < vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSLT => if r[d].to_i64() < r[s].to_i64() { pc += vm_offset(w) },
+            JSLEK => if r[d].to_i64() <= vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSLE => if r[d].to_i64() <= r[s].to_i64() { pc += vm_offset(w) },
+            JEQ32K => if vm_low(r[d]) == w >> 32 { pc += vm_offset(w) },
+            JEQ32 => if vm_low(r[d]) == vm_low(r[s]) { pc += vm_offset(w) },
+            JNE32K => if vm_low(r[d]) != w >> 32 { pc += vm_offset(w) },
+            JNE32 => if vm_low(r[d]) != vm_low(r[s]) { pc += vm_offset(w) },
+            JGT32K => if vm_low(r[d]) > w >> 32 { pc += vm_offset(w) },
+            JGT32 => if vm_low(r[d]) > vm_low(r[s]) { pc += vm_offset(w) },
+            JGE32K => if vm_low(r[d]) >= w >> 32 { pc += vm_offset(w) },
+            JGE32 => if vm_low(r[d]) >= vm_low(r[s]) { pc += vm_offset(w) },
+            JLT32K => if vm_low(r[d]) < w >> 32 { pc += vm_offset(w) },
+            JLT32 => if vm_low(r[d]) < vm_low(r[s]) { pc += vm_offset(w) },
+            JLE32K => if vm_low(r[d]) <= w >> 32 { pc += vm_offset(w) },
+            JLE32 => if vm_low(r[d]) <= vm_low(r[s]) { pc += vm_offset(w) },
+            JSET32K => if r[d] & (w >> 32) != 0 { pc += vm_offset(w) },
+            JSET32 => if vm_low(r[d] & r[s]) != 0 { pc += vm_offset(w) },
+            JSGT32K => if vm_signed32(r[d]) > vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSGT32 => if vm_signed32(r[d]) > vm_signed32(r[s]) { pc += vm_offset(w) },
+            JSGE32K => if vm_signed32(r[d]) >= vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSGE32 => if vm_signed32(r[d]) >= vm_signed32(r[s]) { pc += vm_offset(w) },
+            JSLT32K => if vm_signed32(r[d]) < vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSLT32 => if vm_signed32(r[d]) < vm_signed32(r[s]) { pc += vm_offset(w) },
+            JSLE32K => if vm_signed32(r[d]) <= vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSLE32 => if vm_signed32(r[d]) <= vm_signed32(r[s]) { pc += vm_offset(w) },
+
+            // Calls & Syscalls
+            CALL => {
+                let target = w >> 32
+                m.callers.push(Caller { r6: r[6], r7: r[7], r8: r[8], r9: r[9], frame: r[10], place: pc })
+                if m.callers.len() == FRAMES {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .TooDeep
+                    faulted = true
+                    break
+                }
+                r[10] = r[10] + program.frame
+                pc = target
+                tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                let _ = tr.push_span(tr.cur_program, "fn", "fn@pc=$target", target, left)
+                continue
+            }
+            CALLX => {
+                let to = r[s]
+                m.callers.push(Caller { r6: r[6], r7: r[7], r8: r[8], r9: r[9], frame: r[10], place: pc })
+                if m.callers.len() == FRAMES {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .TooDeep
+                    faulted = true
+                    break
+                }
+                r[10] = r[10] + program.frame
+                pc = (to - program.text_at) / 8
+                if pc >= text.len() - 1 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .CallOutside
+                    faulted = true
+                    break
+                }
+                tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                let _ = tr.push_span(tr.cur_program, "fn", "fn@pc=$pc", pc, left)
+                continue
+            }
+            EXIT => {
+                tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                let depth = m.callers.len()
+                if depth == 0 {
+                    m.r = r
+                    m.place = pc
+                    m.units = left
+                    return .Done { result: r[0] }
+                }
+                let c = m.callers[depth - 1]
+                m.callers.truncate(depth - 1)
+                r[6] = c.r6
+                r[7] = c.r7
+                r[8] = c.r8
+                r[9] = c.r9
+                r[10] = c.frame
+                pc = c.place
+                tr.pop_span(left)
+                continue
+            }
+            PURE => {
+                m.r = r
+                m.place = pc
+                m.units = left
+                let which = w >> 32
+                let foreign = pure_foreign(which, r[1])
+                if foreign != 0 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    m.settle(foreign)
+                    return .Call { name: foreign }
+                }
+                let before_pure = left
+                let res: Result<u64, Fault> = try { .Ok(m.pure(program, which)?) } catch { e => .Err(e) }
+                let after_pure = m.units
+                tr.record_leaf_span(tr.cur_program, "syscall", pure_syscall_name(which), exec_pc, before_pure.saturating_sub(after_pure))
+                match res {
+                    .Ok(val) => {
+                        r[0] = val
+                        left = after_pure
+                        tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                        continue
+                    },
+                    .Err(e) => {
+                        tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), after_pure, .None)
+                        tr.fault = .Some(TraceFault {
+                            program: tr.cur_program,
+                            step: tr.total_steps.saturating_sub(1),
+                            pc: exec_pc,
+                            why: e,
+                            message: m.why(program, e),
+                            inside_syscall: true,
+                        })
+                        return .Fault { why: e, inside: true }
+                    },
+                }
+            }
+            HOST => {
+                let hash = (w >> 32).to_u32()
+                tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                m.r = r
+                m.place = pc
+                m.units = left
+                m.settle(hash)
+                return .Call { name: hash }
+            }
+
+            // Version 2 multiply and divide
+            UHMULK => r[d] = vm_high(r[d], w >> 32),
+            UHMUL => r[d] = vm_high(r[d], r[s]),
+            SHMULK => r[d] = vm_high_signed(r[d], vm_number(w)),
+            SHMUL => r[d] = vm_high_signed(r[d], r[s]),
+            UDIV64K => r[d] = r[d] / (w >> 32),
+            UREM64K => r[d] = r[d] % (w >> 32),
+            SDIV32K | SREM32K | SDIV32 | SREM32 => {
+                let by = if w.to_u8() == SDIV32K || w.to_u8() == SREM32K { vm_wide(w >> 32) } else { vm_wide(r[s]) }
+                let of = vm_wide(r[d])
+                if by == 0 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideByZero
+                    faulted = true
+                    break
+                }
+                if by == std.u64.MAX && vm_low(of) == 0x80000000 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideOverflow
+                    faulted = true
+                    break
+                }
+                r[d] = if w.to_u8() == SDIV32K || w.to_u8() == SDIV32 {
+                    vm_low((of.to_i64() / by.to_i64()).to_u64())
+                } else {
+                    vm_low((of.to_i64() % by.to_i64()).to_u64())
+                }
+            }
+            SDIV64K | SREM64K | SDIV64 | SREM64 => {
+                let by = if w.to_u8() == SDIV64K || w.to_u8() == SREM64K { vm_number(w) } else { r[s] }
+                if by == 0 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideByZero
+                    faulted = true
+                    break
+                }
+                if by == std.u64.MAX && r[d] == 0x8000000000000000 {
+                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                    why = .DivideOverflow
+                    faulted = true
+                    break
+                }
+                r[d] = if w.to_u8() == SDIV64K || w.to_u8() == SDIV64 {
+                    (r[d].to_i64() / by.to_i64()).to_u64()
+                } else {
+                    (r[d].to_i64() % by.to_i64()).to_u64()
+                }
+            }
+
+            BEHIND => {
+                tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                why = .Overrun
+                faulted = true
+                break
+            }
+            _ => {
+                tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
+                why = .Unsupported
+                faulted = true
+                break
+            }
+        }
+        tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, mem_op)
+    }
+
+    if !faulted && pc < text.len() {
+        let next_w = if pc + 1 < text.len() { text[pc + 1] } else { 0u64 }
+        tr.record_step(m.callers.len(), pc, text[pc], next_w, snap_regs11(r), left, .None)
+    }
+    m.r = r
+    m.place = pc
+    m.units = left
+    let fault_pc = if faulted && pc > 0 { pc - 1 } else { pc }
+    tr.fault = .Some(TraceFault {
+        program: tr.cur_program,
+        step: tr.total_steps.saturating_sub(1),
+        pc: fault_pc,
+        why,
+        message: m.why(program, why),
+        inside_syscall: false,
+    })
+    .Fault { why, inside: false }
+}
+
 /// The upper half of a product of 128 bits.
 priv fn vm_high(a: u64, b: u64) -> u64 { a.mul_wide(b).hi }
 

@@ -1,0 +1,411 @@
+/// Exhaustive unit tests for pure-Blood Protobuf v3 codec, XXH64, and Firedancer `protosol`
+/// conformance execution dispatchers (`svm/proto.blood`).
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Test ELF & sBPF helpers
+// ---------------------------------------------------------------------------
+
+priv fn pt_ins(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
+    let reg = (dst & 0x0f).to_u64() | ((src & 0x0f).to_u64() << 4)
+    let off_u = off.to_u16().to_u64()
+    let imm_u = imm.to_u32().to_u64()
+    op.to_u64() | (reg << 8) | (off_u << 16) | (imm_u << 32)
+}
+
+priv fn pt_words(list: [u64]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(list.len() * 8)
+    for w in list { out.push_u64_le(w) }
+    out
+}
+
+priv fn pt_build_strict_elf(text: [u8], rodata: [u8], entry: u64) -> Vec<u8> {
+    let has_ro = rodata.len() > 0
+    let ro_pad = if has_ro { (8 - (rodata.len() % 8)) % 8 } else { 0 }
+    let ro_len = rodata.len() + ro_pad
+    let phnum: u64 = if has_ro { 2 } else { 1 }
+    let hdr_len = 64 + 56 * phnum
+    let out = Vec.filled<u8>(hdr_len, 0)
+
+    out[0] = 0x7f; out[1] = 'E'; out[2] = 'L'; out[3] = 'F'
+    out[4] = 2; out[5] = 1; out[6] = 1
+    out.put_u16_le(16, 3) // ET_DYN
+    out.put_u16_le(18, 247) // EM_BPF
+    out.put_u32_le(20, 1)
+    out.put_u64_le(24, TEXT_AT + 8 * entry)
+    out.put_u64_le(32, 64)
+    out.put_u32_le(48, 3) // sBPF v3
+    out.put_u16_le(52, 64)
+    out.put_u16_le(54, 56)
+    out.put_u16_le(56, phnum.to_u16())
+    out.put_u16_le(58, 64)
+
+    let p: u64 = 64
+    let at = hdr_len
+    if has_ro {
+        out.put_u32_le(p, 1)
+        out.put_u32_le(p + 4, 4)
+        out.put_u64_le(p + 8, at)
+        out.put_u64_le(p + 16, 0)
+        out.put_u64_le(p + 24, 0)
+        out.put_u64_le(p + 32, ro_len)
+        out.put_u64_le(p + 40, ro_len)
+        p += 56
+        at += ro_len
+    }
+    out.put_u32_le(p, 1)
+    out.put_u32_le(p + 4, 1)
+    out.put_u64_le(p + 8, at)
+    out.put_u64_le(p + 16, TEXT_AT)
+    out.put_u64_le(p + 24, TEXT_AT)
+    out.put_u64_le(p + 32, text.len())
+    out.put_u64_le(p + 40, text.len())
+
+    if has_ro {
+        out.push_bytes(rodata)
+        for _ in 0..ro_pad { out.push(0) }
+    }
+    out.push_bytes(text)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// XXH64 reference & zero-padding equivalence tests
+// ---------------------------------------------------------------------------
+
+test "XXH64 matches official reference vectors and streaming zero-pad equals dense buffer" {
+    assert xxh64(b"", 0) == 0xef46db3751d8e999
+    assert xxh64_or_zero(b"") == 0
+    assert xxh64(b"abc", 0) == 0x44bc2cf5ad770999
+
+    // Multi-stripe (>32B) streaming chunk split matches one-shot exactly
+    let payload = Vec.with_capacity_u8(137)
+    for i in 0u64..137 { payload.push(((i * 13 + 7) & 0xff).to_u8()) }
+    let one_shot = xxh64(payload, 0)
+    let st = Xxh64.new(0)
+    st.update(payload.view_of()[0..11])
+    st.update(payload.view_of()[11..50])
+    st.update(payload.view_of()[50..137])
+    assert st.finish() == one_shot
+
+    // Streaming zero-padding matches allocating full dense zero-extended buffer!
+    let small: Vec<u8> = Vec.filled<u8>(48, 0)
+    small[0] = 0xde; small[1] = 0xad; small[47] = 0xbe
+    let dense = Vec.filled<u8>(4096, 0)
+    dense.copy_from_slice(0, small, 0, small.len())
+    assert xxh64_padded_zeros(small, 4096) == xxh64(dense, 0)
+    assert xxh64_padded_zeros(b"", 4096) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf v3 wire primitive & schema round-trip tests
+// ---------------------------------------------------------------------------
+
+test "Protobuf wire cursor handles varint edges, negative int32/int64, and rejects malformed wire" {
+    let w = ProtoWriter.new()
+    w.uint64(1, 1)
+    w.uint64(2, 127)
+    w.uint64(3, 128)
+    w.uint64(4, std.u64.MAX)
+    w.int32(5, -1)
+    w.int64(6, -1234567890123)
+    w.fixed64(7, 0x0102030405060708)
+    let wire = w.finish()
+
+    let c = ProtoCursor.new(wire)
+    let t1 = c.next_tag(wire) ?? ProtoTag { field: 0, wire_type: 0 }
+    assert t1.field == 1 && t1.wire_type == PROTO_WIRE_VARINT && c.varint(wire) == .Some(1)
+    let t2 = c.next_tag(wire) ?? ProtoTag { field: 0, wire_type: 0 }
+    assert t2.field == 2 && c.varint(wire) == .Some(127)
+    let t3 = c.next_tag(wire) ?? ProtoTag { field: 0, wire_type: 0 }
+    assert t3.field == 3 && c.varint(wire) == .Some(128)
+    let t4 = c.next_tag(wire) ?? ProtoTag { field: 0, wire_type: 0 }
+    assert t4.field == 4 && c.varint(wire) == .Some(std.u64.MAX)
+    let t5 = c.next_tag(wire) ?? ProtoTag { field: 0, wire_type: 0 }
+    assert t5.field == 5 && c.varint(wire) == .Some(std.u64.MAX)
+    let t6 = c.next_tag(wire) ?? ProtoTag { field: 0, wire_type: 0 }
+    assert t6.field == 6 && (c.varint(wire) ?? 0).cast_signed() == -1234567890123
+    let t7 = c.next_tag(wire) ?? ProtoTag { field: 0, wire_type: 0 }
+    assert t7.field == 7 && t7.wire_type == PROTO_WIRE_FIXED64 && c.fixed64(wire) == .Some(0x0102030405060708)
+    assert c.done()
+
+    // Malformed cases: field 0, truncated varint, >10-byte varint, truncated fixed64, unsupported wire type 3
+    assert decode_elf_loader_ctx([0x00u8]) is .None
+    assert decode_elf_loader_ctx([0x08u8, 0x80u8]) is .None
+    assert decode_elf_loader_ctx([0x08u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]) is .None
+    assert decode_elf_loader_effects([0x11u8, 0x01, 0x02, 0x03]) is .None
+    assert decode_elf_loader_ctx([0x0bu8]) is .None // wire type 3 (deprecated group)
+}
+
+test "FeatureSet round-trips both packed and unpacked fixed64 encodings" {
+    let fs = ProtoFeatureSet { features: [PROTO_BLAKE3_FEATURE_ID, 0x0123456789abcdef] }
+    let packed = encode_feature_set(fs)
+    let .Some(dec1) = decode_feature_set(packed) else { assert false; return }
+    assert dec1.features.len() == 2
+    assert dec1.features[0] == PROTO_BLAKE3_FEATURE_ID
+    assert dec1.features[1] == 0x0123456789abcdef
+    assert dec1.contains(PROTO_BLAKE3_FEATURE_ID)
+
+    // Unpacked wire-type 1 fixed64 entries
+    let w = ProtoWriter.new()
+    w.fixed64(1, PROTO_BLAKE3_FEATURE_ID)
+    w.fixed64(1, 0x0123456789abcdef)
+    let .Some(dec2) = decode_feature_set(w.finish()) else { assert false; return }
+    assert dec2.features.len() == 2
+    assert dec2.features[0] == PROTO_BLAKE3_FEATURE_ID
+    assert dec2.features[1] == 0x0123456789abcdef
+
+    // Malformed packed length not divisible by 8 rejected
+    assert decode_feature_set([0x0au8, 0x03, 0x01, 0x02, 0x03]) is .None
+}
+
+test "protosol fixtures round-trip across ElfLoader, VmValidate, and Syscall schemas" {
+    // 1. ELFLoaderFixture
+    let elf_fix = ProtoElfLoaderFixture {
+        metadata: ProtoFixtureMetadata { fn_entrypoint: "sol_compat_elf_loader_v1" },
+        input: ProtoElfLoaderCtx {
+            elf_data: b"\x7fELFtest".to_vec(),
+            features: ProtoFeatureSet { features: [PROTO_BLAKE3_FEATURE_ID] },
+            deploy_checks: true,
+        },
+        output: ProtoElfLoaderEffects {
+            err_code: 0,
+            rodata_hash: 0xdec07efebe907f2c,
+            text_cnt: 42,
+            text_off: 176,
+            entry_pc: 3,
+            calldests_hash: 0x1111222233334444,
+        },
+    }
+    let elf_wire = encode_elf_loader_fixture(elf_fix)
+    let .Some(elf_dec) = decode_elf_loader_fixture(elf_wire) else { assert false; return }
+    assert elf_dec.metadata.fn_entrypoint == "sol_compat_elf_loader_v1"
+    assert elf_dec.input.deploy_checks
+    assert std.bytes.eq(elf_dec.input.elf_data, b"\x7fELFtest")
+    assert elf_dec.input.features.contains(PROTO_BLAKE3_FEATURE_ID)
+    assert elf_dec.output.text_cnt == 42 && elf_dec.output.text_off == 176 && elf_dec.output.entry_pc == 3
+    assert elf_dec.output.rodata_hash == 0xdec07efebe907f2c && elf_dec.output.calldests_hash == 0x1111222233334444
+
+    // 2. ValidateVmEffects: empty wire means success per vm.proto!
+    let .Some(empty_val) = decode_vm_validate_effects(b"") else { assert false; return }
+    assert empty_val.result == 0 && empty_val.success
+    let fail_wire = encode_vm_validate_effects(ProtoVmValidateEffects { result: 3, success: false })
+    let .Some(fail_dec) = decode_vm_validate_effects(fail_wire) else { assert false; return }
+    assert fail_dec.result == 3 && !fail_dec.success
+
+    // 3. SyscallEffects with negative error, error_kind, hashes, and r1..r10 (fields 107..116)
+    let eff = ProtoSyscallEffects.empty()
+    eff.error = -5
+    eff.error_kind = PROTO_ERR_EBPF
+    eff.r0 = 0x42
+    eff.cu_avail = 499
+    eff.frame_count = 2
+    eff.pc = 17
+    eff.heap_hash = 0xaabbccddeeff0011
+    eff.stack_hash = 0x1122334455667788
+    eff.rodata_hash = 0x9988776655443322
+    eff.regs_1_to_10[0] = 0xfffffffffffffffd
+    eff.regs_1_to_10[9] = STACK_AT + 4096
+    let sc_wire = encode_syscall_effects(eff)
+    let .Some(sc_dec) = decode_syscall_effects(sc_wire) else { assert false; return }
+    assert sc_dec.error == -5
+    assert sc_dec.error_kind == PROTO_ERR_EBPF
+    assert sc_dec.r0 == 0x42 && sc_dec.cu_avail == 499 && sc_dec.frame_count == 2 && sc_dec.pc == 17
+    assert sc_dec.heap_hash == 0xaabbccddeeff0011 && sc_dec.stack_hash == 0x1122334455667788
+    assert sc_dec.rodata_hash == 0x9988776655443322
+    assert sc_dec.regs_1_to_10[0] == 0xfffffffffffffffd
+    assert sc_dec.regs_1_to_10[9] == STACK_AT + 4096
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end wire-to-wire `compat_*_v1` execution tests
+// ---------------------------------------------------------------------------
+
+test "compat_elf_loader_v1 executes valid v3 strict ELF and rejects bad magic" {
+    let ro = b"blood-svm-rodata"
+    let text = pt_words([pt_ins(0xb7, 1, 0, 0, 7), pt_ins(0xb7, 0, 0, 0, 0), pt_ins(0x95, 0, 0, 0, 0)])
+    let elf = pt_build_strict_elf(text, ro, 1)
+
+    let req = encode_elf_loader_ctx(ProtoElfLoaderCtx {
+        elf_data: elf.clone(),
+        features: ProtoFeatureSet.empty(),
+        deploy_checks: true,
+    })
+    let .Some(resp) = compat_elf_loader_v1(req) else { assert false; return }
+    let .Some(eff) = decode_elf_loader_effects(resp) else { assert false; return }
+    assert eff.err_code == 0
+    assert eff.text_cnt == 3
+    assert eff.entry_pc == 1
+    assert eff.text_off == 64 + 56 * 2 + 16
+    assert eff.rodata_hash == xxh64(ro, 0)
+
+    // Corrupt magic -> err_code == 1
+    let bad = elf.clone()
+    bad[0] = 0
+    let bad_req = encode_elf_loader_ctx(ProtoElfLoaderCtx {
+        elf_data: move bad,
+        features: ProtoFeatureSet.empty(),
+        deploy_checks: true,
+    })
+    let .Some(bad_resp) = compat_elf_loader_v1(bad_req) else { assert false; return }
+    let .Some(bad_eff) = decode_elf_loader_effects(bad_resp) else { assert false; return }
+    assert bad_eff.err_code == 1
+}
+
+test "compat_vm_validate_v1 accepts valid v3 bytecode and rejects invalid register r11" {
+    let ok_vm = ProtoVmContext.empty()
+    ok_vm.sbpf_version = 3
+    ok_vm.rodata = pt_words([pt_ins(0x16, 1, 0, 1, 5), pt_ins(0xb7, 0, 0, 0, 1), pt_ins(0x95, 0, 0, 0, 0)])
+    let ok_req = encode_vm_validate_ctx(ProtoVmValidateCtx { vm_ctx: move ok_vm, features: ProtoFeatureSet.empty() })
+    let .Some(ok_resp) = compat_vm_validate_v1(ok_req) else { assert false; return }
+    let .Some(ok_eff) = decode_vm_validate_effects(ok_resp) else { assert false; return }
+    assert ok_eff.result == 0 && ok_eff.success
+
+    let bad_vm = ProtoVmContext.empty()
+    bad_vm.sbpf_version = 3
+    bad_vm.rodata = pt_words([pt_ins(0xb7, 11, 0, 0, 1), pt_ins(0x95, 0, 0, 0, 0)])
+    let bad_req = encode_vm_validate_ctx(ProtoVmValidateCtx { vm_ctx: move bad_vm, features: ProtoFeatureSet.empty() })
+    let .Some(bad_resp) = compat_vm_validate_v1(bad_req) else { assert false; return }
+    let .Some(bad_eff) = decode_vm_validate_effects(bad_resp) else { assert false; return }
+    assert bad_eff.result == 3 && !bad_eff.success
+}
+
+test "compat_vm_interp_v1 executes ALU64 and traps DIV64 by zero with exact CU metering" {
+    let vm = ProtoVmContext.empty()
+    vm.sbpf_version = 3
+    vm.heap_max = 32768
+    vm.r[1] = 5
+    vm.r[2] = 100
+    vm.r[3] = 7
+    vm.rodata = pt_words([
+        pt_ins(0x07, 1, 0, 0, -7), // r1 = -2
+        pt_ins(0x3f, 2, 3, 0, 0),  // r2 = 100 / 7 = 14
+        pt_ins(0xbf, 0, 2, 0, 0),  // r0 = 14
+        pt_ins(0x95, 0, 0, 0, 0),  // EXIT
+    ])
+    let ix = ProtoInstrContext.empty()
+    ix.cu_avail = 100
+    let req = encode_syscall_context(ProtoSyscallContext {
+        vm_ctx: move vm,
+        instr_ctx: move ix,
+        syscall_invocation: ProtoSyscallInvocation.empty(),
+    })
+    let .Some(resp) = compat_vm_interp_v1(req) else { assert false; return }
+    let .Some(eff) = decode_syscall_effects(resp) else { assert false; return }
+    assert eff.error == 0 && eff.error_kind == PROTO_ERR_UNSPECIFIED
+    assert eff.r0 == 14
+    assert eff.regs_1_to_10[0] == 0xfffffffffffffffe
+    assert eff.cu_avail == 96
+    assert eff.heap_hash != 0 && eff.stack_hash != 0
+
+    // Divide by zero (r2 omitted = 0!) -> DivideByZero (5), EBPF error kind (1)
+    let div_vm = ProtoVmContext.empty()
+    div_vm.sbpf_version = 3
+    div_vm.heap_max = 32768
+    div_vm.r[1] = 42
+    div_vm.r[2] = 0
+    div_vm.rodata = pt_words([pt_ins(0x3f, 1, 2, 0, 0), pt_ins(0x95, 0, 0, 0, 0)])
+    let div_ix = ProtoInstrContext.empty()
+    div_ix.cu_avail = 10
+    let div_req = encode_syscall_context(ProtoSyscallContext {
+        vm_ctx: move div_vm,
+        instr_ctx: move div_ix,
+        syscall_invocation: ProtoSyscallInvocation.empty(),
+    })
+    let .Some(div_resp) = compat_vm_interp_v1(div_req) else { assert false; return }
+    let .Some(div_eff) = decode_syscall_effects(div_resp) else { assert false; return }
+    assert div_eff.error == 5 && div_eff.error_kind == PROTO_ERR_EBPF && div_eff.cu_avail == 9
+}
+
+test "compat_syscall_execute_v1 executes sol_sha256 and feature-gated sol_blake3" {
+    // Heap slice table at HEAP_AT: ["a", "bc"] -> out at HEAP_AT + 512
+    let heap = Vec.filled<u8>(64, 0)
+    heap.put_u64_le(0, HEAP_AT + 32)
+    heap.put_u64_le(8, 1)
+    heap.put_u64_le(16, HEAP_AT + 33)
+    heap.put_u64_le(24, 2)
+    heap[32] = 'a'; heap[33] = 'b'; heap[34] = 'c'
+
+    // 1. sol_sha256("abc") -> 105 CU (85 base + 10 + 10)
+    let vm1 = ProtoVmContext.empty()
+    vm1.sbpf_version = 3
+    vm1.heap_max = 32768
+    vm1.r[1] = HEAP_AT
+    vm1.r[2] = 2
+    vm1.r[3] = HEAP_AT + 512
+    let ix1 = ProtoInstrContext.empty()
+    ix1.cu_avail = 10_000
+    let inv1 = ProtoSyscallInvocation {
+        function_name: b"sol_sha256".to_vec(),
+        heap_prefix: heap.clone(),
+        stack_prefix: [],
+    }
+    let req1 = encode_syscall_context(ProtoSyscallContext {
+        vm_ctx: move vm1,
+        instr_ctx: move ix1,
+        syscall_invocation: move inv1,
+    })
+    let .Some(resp1) = compat_syscall_execute_v1(req1) else { assert false; return }
+    let .Some(eff1) = decode_syscall_effects(resp1) else { assert false; return }
+    assert eff1.error == 0 && eff1.error_kind == PROTO_ERR_UNSPECIFIED
+    assert eff1.r0 == 0 && eff1.cu_avail == 10_000 - 105
+
+    // Verify exact heap_hash against expected SHA-256("abc") written at heap[512..544]
+    let expected_heap = Vec.filled<u8>(32768, 0)
+    expected_heap.copy_from_slice(0, heap, 0, heap.len())
+    let digest = std.crypto.sha256(b"abc")
+    expected_heap.copy_from_slice(512, digest, 0, 32)
+    assert eff1.heap_hash == xxh64(expected_heap, 0)
+
+    // 2. sol_blake3 WITH feature gate enabled -> matches blake3_hash("abc")
+    let vm2 = ProtoVmContext.empty()
+    vm2.sbpf_version = 3
+    vm2.heap_max = 32768
+    vm2.r[1] = HEAP_AT
+    vm2.r[2] = 2
+    vm2.r[3] = HEAP_AT + 512
+    let ix2 = ProtoInstrContext.empty()
+    ix2.cu_avail = 10_000
+    ix2.features = ProtoFeatureSet { features: [PROTO_BLAKE3_FEATURE_ID] }
+    let inv2 = ProtoSyscallInvocation {
+        function_name: b"sol_blake3".to_vec(),
+        heap_prefix: heap.clone(),
+        stack_prefix: [],
+    }
+    let req2 = encode_syscall_context(ProtoSyscallContext {
+        vm_ctx: move vm2,
+        instr_ctx: move ix2,
+        syscall_invocation: move inv2,
+    })
+    let .Some(resp2) = compat_syscall_execute_v1(req2) else { assert false; return }
+    let .Some(eff2) = decode_syscall_effects(resp2) else { assert false; return }
+    assert eff2.error == 0 && eff2.r0 == 0 && eff2.cu_avail == 10_000 - 105
+    let b3_heap = Vec.filled<u8>(32768, 0)
+    b3_heap.copy_from_slice(0, heap, 0, heap.len())
+    let b3_digest = blake3_hash(b"abc")
+    b3_heap.copy_from_slice(512, b3_digest, 0, 32)
+    assert eff2.heap_hash == xxh64(b3_heap, 0)
+
+    // 3. sol_blake3 WITHOUT feature gate -> Unsupported fault (error=9, kind=EBPF)
+    let vm3 = ProtoVmContext.empty()
+    vm3.sbpf_version = 3
+    vm3.heap_max = 32768
+    vm3.r[1] = HEAP_AT
+    vm3.r[2] = 2
+    vm3.r[3] = HEAP_AT + 512
+    let ix3 = ProtoInstrContext.empty()
+    ix3.cu_avail = 10_000
+    let inv3 = ProtoSyscallInvocation {
+        function_name: b"sol_blake3".to_vec(),
+        heap_prefix: move heap,
+        stack_prefix: [],
+    }
+    let req3 = encode_syscall_context(ProtoSyscallContext {
+        vm_ctx: move vm3,
+        instr_ctx: move ix3,
+        syscall_invocation: move inv3,
+    })
+    let .Some(resp3) = compat_syscall_execute_v1(req3) else { assert false; return }
+    let .Some(eff3) = decode_syscall_effects(resp3) else { assert false; return }
+    assert eff3.error == 9 && eff3.error_kind == PROTO_ERR_EBPF && eff3.cu_avail == 10_000
+}

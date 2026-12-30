@@ -1,8 +1,9 @@
-# Blood Client Wave 3 Yellowstone Dragon's Mouth gRPC TLS reverse proxy (Caddy v2).
+# Blood Client Wave 3 Yellowstone Dragon's Mouth & Drop-In ShredStream gRPC TLS reverse proxy (Caddy v2).
 #
-# Terminates public HTTPS / HTTP/2 TLS on grpc.bloodclient.app:443 and forwards
-# unbuffered cleartext HTTP/2 (h2c) gRPC streams directly to blood-state over
-# the local Unix domain socket /run/bloodclient/grpc.sock.
+# Terminates public HTTPS / HTTP/2 TLS on grpc.bloodclient.app:443 (geyser.Geyser)
+# and shreds.bloodclient.app:443 (shredstream.ShredstreamProxy), forwarding unbuffered
+# cleartext HTTP/2 (h2c) gRPC streams directly to blood-state over the local Unix
+# domain socket /run/bloodclient/grpc.sock.
 #
 # Deploy standalone (`caddy run --config deploy/caddy/Caddyfile.grpc`) or import
 # from the primary /etc/caddy/Caddyfile (`import /etc/caddy/Caddyfile.grpc`).
@@ -10,6 +11,24 @@
 # via `grpc-encoding` and outer HTTP response compression corrupts gRPC framing.
 
 grpc.bloodclient.app {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	reverse_proxy unix//run/bloodclient/grpc.sock {
+		transport http {
+			versions h2c 2
+			dial_timeout 3s
+			read_timeout 0
+			write_timeout 0
+			keepalive 120s
+			keepalive_idle_conns 128
+		}
+		flush_interval -1
+	}
+}
+
+shreds.bloodclient.app {
 	tls {
 		protocols tls1.2 tls1.3
 	}

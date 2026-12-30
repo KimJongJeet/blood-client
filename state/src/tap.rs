@@ -28,10 +28,22 @@ pub const BTAP_MAGIC: &[u8; 4] = b"BTAP";
 pub const BTAP_VERSION: u8 = 1;
 pub const BTAP_TYPE_EARLY_SLOT: u8 = 2;
 pub const BTAP_TYPE_EARLY_BATCH: u8 = 3;
+pub const BTAP_TYPE_EARLY_ENTRIES: u8 = 4;
+pub const BTAP_TYPE_SLOT_ABORT: u8 = 5;
+#[allow(dead_code)]
+pub const EARLY_ENTRIES_FLAG_FEC_RECOVERED: u8 = 1 << 0;
+#[allow(dead_code)]
+pub const EARLY_ENTRIES_FLAG_CONTIGUOUS: u8 = 1 << 1;
+#[allow(dead_code)]
+pub const EARLY_ENTRIES_FLAG_ENDS_BLOCK: u8 = 1 << 2;
 const BTAP_HEADER_LEN: usize = 8; // 4-byte magic + 4-byte frame_len
 const BTAP_MIN_PAYLOAD_LEN: usize = 1 + 8 + 8 + 8 + 32 + 4; // 61 bytes (v1 block)
 const BTAP_EARLY_SLOT_PAYLOAD_LEN: usize = 1 + 8 + 8; // 17 bytes
 const BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN: usize = 1 + 8 + 8 + 4 + 4; // 25 bytes
+// type[1] + slot[8] + parent_slot[8] + from_set[4] + to_set[4] + flags[1] + first_shred_ns[8] + fec_done_ns[8] + entries_len[4]
+const BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN: usize = 1 + 8 + 8 + 4 + 4 + 1 + 8 + 8 + 4; // 46 bytes
+// type[1] + slot[8] + parent_slot[8] + reason[1]
+const BTAP_SLOT_ABORT_PAYLOAD_LEN: usize = 1 + 8 + 8 + 1; // 18 bytes
 const BTAP_MAX_FRAME_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_HYDRATION_QUEUE: usize = 4_096;
 const SVM_ACCOUNTS_BATCH_MAX: usize = 100;
@@ -65,7 +77,7 @@ pub struct BtapBlock {
     pub raw_txs: Vec<Vec<u8>>,
 }
 
-/// Decoded `BTAP` v1/v2 frame (confirmed block or opt-in shred-level early slot / batch).
+/// Decoded `BTAP` v1/v2/v3 frame (confirmed block, shred-level early slot/batch/entries, or slot abort).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BtapFrame {
     Block(BtapBlock),
@@ -78,6 +90,21 @@ pub enum BtapFrame {
         parent_slot: u64,
         set_idx: u32,
         raw_txs: Vec<Vec<u8>>,
+    },
+    EarlyEntries {
+        slot: u64,
+        parent_slot: u64,
+        from_set: u32,
+        to_set: u32,
+        flags: u8,
+        first_shred_ns: u64,
+        fec_done_ns: u64,
+        entries_bytes: Vec<u8>,
+    },
+    SlotAbort {
+        slot: u64,
+        parent_slot: u64,
+        reason: u8,
     },
 }
 
@@ -173,6 +200,60 @@ fn decode_btap_v2_payload(payload: &[u8]) -> Result<BtapFrame> {
                 parent_slot,
                 set_idx,
                 raw_txs,
+            })
+        }
+        BTAP_TYPE_EARLY_ENTRIES => {
+            if payload.len() < BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN {
+                bail!(
+                    "BTAP EARLY_ENTRIES payload shorter than {} bytes ({} bytes)",
+                    BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN,
+                    payload.len()
+                );
+            }
+            let slot = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            let parent_slot = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+            let from_set = u32::from_le_bytes(payload[17..21].try_into().unwrap());
+            let to_set = u32::from_le_bytes(payload[21..25].try_into().unwrap());
+            let flags = payload[25];
+            let first_shred_ns = u64::from_le_bytes(payload[26..34].try_into().unwrap());
+            let fec_done_ns = u64::from_le_bytes(payload[34..42].try_into().unwrap());
+            let entries_len = u32::from_le_bytes(payload[42..46].try_into().unwrap()) as usize;
+            let end = BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN
+                .checked_add(entries_len)
+                .ok_or_else(|| anyhow!("BTAP EARLY_ENTRIES entries_len overflow"))?;
+            if end > payload.len() {
+                bail!(
+                    "BTAP EARLY_ENTRIES truncated reading entries_bytes ({entries_len} bytes, payload {} bytes, slot {slot})",
+                    payload.len()
+                );
+            }
+            let entries_bytes = payload[BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN..end].to_vec();
+            Ok(BtapFrame::EarlyEntries {
+                slot,
+                parent_slot,
+                from_set,
+                to_set,
+                flags,
+                first_shred_ns,
+                fec_done_ns,
+                entries_bytes,
+            })
+        }
+        BTAP_TYPE_SLOT_ABORT => {
+            if payload.len() < BTAP_SLOT_ABORT_PAYLOAD_LEN {
+                bail!(
+                    "BTAP SLOT_ABORT payload shorter than {} bytes ({} bytes)",
+                    BTAP_SLOT_ABORT_PAYLOAD_LEN,
+                    payload.len()
+                );
+            }
+            let slot = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            let parent_slot = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+            let reason = payload[17];
+            Ok(BtapFrame::SlotAbort {
+                slot,
+                parent_slot,
+                reason,
             })
         }
         other => bail!("unsupported BTAP frame type: {other}"),
@@ -1416,9 +1497,9 @@ pub async fn run_tap_loop(
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     let tap_url = if tap_early {
-        format!("{base}/tap?early=1")
+        format!("{base}/tap?early=1&entries=1")
     } else {
-        format!("{base}/tap")
+        format!("{base}/tap?entries=1")
     };
     let accounts_url = format!("{base}/market/rpc/accounts");
 
@@ -1560,6 +1641,34 @@ pub async fn run_tap_loop(
                                             }
                                         }
                                     }
+                                    BtapFrame::EarlyEntries {
+                                        slot,
+                                        parent_slot,
+                                        from_set,
+                                        to_set,
+                                        flags,
+                                        first_shred_ns,
+                                        fec_done_ns,
+                                        entries_bytes,
+                                    } => {
+                                        hub.publish_shred_entries(
+                                            slot,
+                                            parent_slot,
+                                            from_set,
+                                            to_set,
+                                            flags,
+                                            first_shred_ns,
+                                            fec_done_ns,
+                                            entries_bytes,
+                                        );
+                                    }
+                                    BtapFrame::SlotAbort {
+                                        slot,
+                                        parent_slot,
+                                        reason,
+                                    } => {
+                                        hub.publish_slot_abort(slot, parent_slot, reason);
+                                    }
                                     BtapFrame::Block(block) => {
                                         if block_tx.send(block).await.is_err() {
                                             warn!("ordered BTAP block committer stopped unexpectedly");
@@ -1674,6 +1783,36 @@ pub async fn run_tap_loop(
                                                 });
                                             }
                                         }
+                                    }
+                                    Ok(Some(BtapFrame::EarlyEntries {
+                                        slot,
+                                        parent_slot,
+                                        from_set,
+                                        to_set,
+                                        flags,
+                                        first_shred_ns,
+                                        fec_done_ns,
+                                        entries_bytes,
+                                    })) => {
+                                        backoff_ms = 500;
+                                        hub.publish_shred_entries(
+                                            slot,
+                                            parent_slot,
+                                            from_set,
+                                            to_set,
+                                            flags,
+                                            first_shred_ns,
+                                            fec_done_ns,
+                                            entries_bytes,
+                                        );
+                                    }
+                                    Ok(Some(BtapFrame::SlotAbort {
+                                        slot,
+                                        parent_slot,
+                                        reason,
+                                    })) => {
+                                        backoff_ms = 500;
+                                        hub.publish_slot_abort(slot, parent_slot, reason);
                                     }
                                     Ok(Some(BtapFrame::Block(block))) => {
                                         backoff_ms = 500;
@@ -2560,5 +2699,74 @@ mod tests {
         assert_eq!(bob_acct.slot, 1_003);
         assert_eq!(bob_acct.lamports, 6_245_000);
         assert!(!bob_acct.stale);
+    }
+
+    #[test]
+    fn btap_v3_decodes_early_entries_and_slot_abort_frames() {
+        let entries_payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03];
+        let mut ee_payload = Vec::new();
+        ee_payload.push(BTAP_TYPE_EARLY_ENTRIES);
+        ee_payload.extend_from_slice(&487_800_123u64.to_le_bytes());
+        ee_payload.extend_from_slice(&487_800_122u64.to_le_bytes());
+        ee_payload.extend_from_slice(&2u32.to_le_bytes());
+        ee_payload.extend_from_slice(&4u32.to_le_bytes());
+        ee_payload.push(
+            EARLY_ENTRIES_FLAG_FEC_RECOVERED
+                | EARLY_ENTRIES_FLAG_CONTIGUOUS
+                | EARLY_ENTRIES_FLAG_ENDS_BLOCK,
+        );
+        ee_payload.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+        ee_payload.extend_from_slice(&1_001_500_000u64.to_le_bytes());
+        ee_payload.extend_from_slice(&(entries_payload.len() as u32).to_le_bytes());
+        ee_payload.extend_from_slice(&entries_payload);
+
+        let mut abort_payload = Vec::new();
+        abort_payload.push(BTAP_TYPE_SLOT_ABORT);
+        abort_payload.extend_from_slice(&487_800_124u64.to_le_bytes());
+        abort_payload.extend_from_slice(&487_800_123u64.to_le_bytes());
+        abort_payload.push(3u8);
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(BTAP_MAGIC);
+        buf.extend_from_slice(&(ee_payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&ee_payload);
+        buf.extend_from_slice(BTAP_MAGIC);
+        buf.extend_from_slice(&(abort_payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&abort_payload);
+
+        let f1 = try_decode_btap_v2_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            f1,
+            BtapFrame::EarlyEntries {
+                slot: 487_800_123,
+                parent_slot: 487_800_122,
+                from_set: 2,
+                to_set: 4,
+                flags: 0b111,
+                first_shred_ns: 1_000_000_000,
+                fec_done_ns: 1_001_500_000,
+                entries_bytes: entries_payload,
+            }
+        );
+
+        let f2 = try_decode_btap_v2_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            f2,
+            BtapFrame::SlotAbort {
+                slot: 487_800_124,
+                parent_slot: 487_800_123,
+                reason: 3,
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Truncated entries_bytes must return an error.
+        let mut bad = BytesMut::new();
+        bad.extend_from_slice(BTAP_MAGIC);
+        let mut trunc = ee_payload.clone();
+        trunc.pop();
+        bad.extend_from_slice(&(trunc.len() as u32).to_le_bytes());
+        bad.extend_from_slice(&trunc);
+        assert!(try_decode_btap_v2_frame(&mut bad).is_err());
     }
 }

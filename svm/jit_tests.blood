@@ -1,0 +1,986 @@
+/// Exhaustive differential correctness suite and wall-clock speedup benchmark for the pure-Blood
+/// sBPF v0–v3 -> native x86_64 W^X JIT compiler (`jit_x64.blood`, `jit_exec.blood`, `jit.blood`).
+///
+/// Every differential check proves 100% bit-for-bit parity between `Jit.run` and `Machine.run`
+/// across `Stop`, `r0..r10`, `units`, `place`, `callers`, `stack`, `heap`, `growth`, and `input`.
+namespace svm
+
+/// Assembles a minimal sBPF program from raw 64-bit instruction words (matching `machine_tests.blood`).
+priv fn jit_assemble(version: u64, words: [u64]) -> Program fails { BadProgram } {
+    let text: Vec<u8> = []
+    for w in words { text.push_u64_le(w) }
+    Program {
+        version
+        text: elf_lower(text, version, [])?
+        entry: 0
+        text_at: TEXT_AT
+        frame: if version == 0 || version == 3 { FRAME } else { 0 }
+        data: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        data_at: if version == 3 { 0 } else { TEXT_AT }
+    }
+}
+
+/// Builds a fresh test `Machine` with 4 input stretches (matching `machine_tests.blood`).
+priv fn jit_machine(p: Program, units: u64) -> Machine {
+    let input: Vec<u8> = []
+    for i in 0u8..30 { input.push(i) }
+    let stretches = [
+        Stretch { length: 8, room: 8, writable: true }
+        Stretch { length: 10, room: 10250, writable: true }
+        Stretch { length: 8, room: 8, writable: true }
+        Stretch { length: 4, room: 10244, writable: false }
+    ]
+    Machine.new(p, move input, stretches, INPUT_AT + 16, 32768, units)
+}
+
+/// Asserts 100% bit-for-bit state parity between interpreter `mi` and JIT `mj`.
+priv fn jit_assert_same_state(mi: Machine, mj: Machine, si: Stop, sj: Stop) {
+    assert si == sj
+    assert mi.units == mj.units
+    assert mi.place == mj.place
+    assert mi.growth == mj.growth
+    assert mi.taken == mj.taken
+    for i in 0u64..11 {
+        assert mi.r[i] == mj.r[i]
+    }
+    assert mi.callers.len() == mj.callers.len()
+    for i in 0u64..mi.callers.len() {
+        let ci = mi.callers[i]
+        let cj = mj.callers[i]
+        assert ci.r6 == cj.r6 && ci.r7 == cj.r7 && ci.r8 == cj.r8 && ci.r9 == cj.r9
+        assert ci.frame == cj.frame && ci.place == cj.place
+    }
+    assert mi.stack.len() == mj.stack.len()
+    assert std.bytes.eq(mi.stack.view_of(), mj.stack.view_of())
+    assert mi.heap.len() == mj.heap.len()
+    assert std.bytes.eq(mi.heap.view_of(), mj.heap.view_of())
+    assert mi.pieces.len() == mj.pieces.len()
+    for i in 0u64..mi.pieces.len() {
+        assert std.bytes.eq(mi.stretch(i), mj.stretch(i))
+    }
+}
+
+/// Runs `p` on both `Machine.run` and `Jit.run` with identical initial register setup and verifies parity.
+priv fn jit_diff_run(
+    p: Program,
+    units: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> (Stop, Machine) needs { JitOs, std.Unsafe } fails { JitError } {
+    let mi = jit_machine(p, units)
+    let mj = jit_machine(p, units)
+    mi.r[1] = r1
+    mi.r[2] = r2
+    mi.r[3] = r3
+    mj.r[1] = r1
+    mj.r[2] = r2
+    mj.r[3] = r3
+    let jit = Jit.compile(p)?
+    let si = mi.run(p)
+    let sj = jit.run(mut mj, p)
+    jit.free()
+    jit_assert_same_state(mi, mj, si, sj)
+    (sj, move mj)
+}
+
+test "jit: differential ALU64, ALU32, v2 high-mul/signed-div, shifts and endian swaps across v0-v3" {
+    provide { std.Unsafe } {
+        provide { JitOs } {
+        let rows: [(u64, u64, u64, i64); 24] = [
+            // 64-bit ops (imm, reg, a, b)
+            (0x07, 0x0f, 5, -7)
+            (0x17, 0x1f, 5, 7)
+            (0x27, 0x2f, 0x1_0000_0001, -1)
+            (0x37, 0x3f, 100, 7)
+            (0x37, 0x3f, 0xffffffffffffffff, -1)
+            (0x97, 0x9f, 100, 7)
+            (0x47, 0x4f, 0x0f, -16)
+            (0x57, 0x5f, 0xffffffffffffffff, -16)
+            (0xa7, 0xaf, 0xff, -1)
+            (0xb7, 0xbf, 1, -2)
+            (0x67, 0x6f, 3, 62)
+            (0x77, 0x7f, 0x8000000000000000, 63)
+            (0xc7, 0xcf, 0x8000000000000000, 63)
+            // 32-bit ops
+            (0x04, 0x0c, 0x7fffffff, 1)
+            (0x14, 0x1c, 0, 1)
+            (0x24, 0x2c, 0x10000, 0x8000)
+            (0x34, 0x3c, 0xf_0000_0064, 7)
+            (0x94, 0x9c, 0xf_0000_0064, 7)
+            (0x44, 0x4c, 0xf_0000_000f, 0xf0)
+            (0x54, 0x5c, 0xf_0000_00ff, -16)
+            (0xa4, 0xac, 0xf_0000_00ff, -1)
+            (0xb4, 0xbc, 1, -2)
+            (0x64, 0x6c, 0xf_0000_0003, 31)
+            (0xc4, 0xcc, 0xf_8000_0000, 31)
+        ]
+        for (imm_op, reg_op, a, b) in rows {
+            for version in [0u64, 1, 3] {
+                let p1 = jit_assemble(version, [word(imm_op, 1, 0, 0, b), word(0xbf, 0, 1, 0, 0), LEAVE])?
+                let (s1, _) = jit_diff_run(p1, 10, a, 0, 0)?
+                assert s1 is .Done
+                let p2 = jit_assemble(version, [word(reg_op, 1, 2, 0, 0), word(0xbf, 0, 1, 0, 0), LEAVE])?
+                let (s2, _) = jit_diff_run(p2, 10, a, b.to_u64(), 0)?
+                assert s2 is .Done
+            }
+        }
+
+        // Shift by 0 and count > width (32+3, 64+3) with dirty upper 32 bits, plus NEG32/NEG64.
+        for (op, a, b) in [
+            (0x64u64, 0xf_1234_5678u64, 0i64)
+            (0x74, 0xf_8000_0000, 0)
+            (0xc4, 0xf_8000_0000, 0)
+            (0x6c, 0xf_1234_5678, 0)
+            (0x7c, 0xf_8000_0000, 0)
+            (0xcc, 0xf_8000_0000, 0)
+            (0x6c, 1, 35)
+            (0x6f, 1, 67)
+            (0x7c, 0xf_8000_0000, 31)
+            (0x84, 0x1_0000_0001, 0)
+            (0x87, 1, 0)
+        ] {
+            let is_reg = (op & 8) != 0
+            let w = if is_reg { word(op, 1, 2, 0, 0) } else { word(op, 1, 0, 0, b) }
+            let p = jit_assemble(0, [w, word(0xbf, 0, 1, 0, 0), LEAVE])?
+            let (s, _) = jit_diff_run(p, 10, a, b.to_u64(), 0)?
+            assert s is .Done
+        }
+
+        // LDDW (full 64-bit immediate) + self-aliasing ALU/DIV/MOD/MUL/SHIFT ops (`rd == rs`).
+        let p_lddw = jit_assemble(3, [
+            word(0x18, 1, 0, 0, 0x12345678)
+            0x9abcdef0_00000000
+            word(0x3f, 1, 1, 0, 0)           // DIV64 r1, r1 -> 1
+            word(0x6f, 1, 1, 0, 0)           // LSH64 r1, r1 -> 2
+            word(0x2f, 1, 1, 0, 0)           // MUL64 r1, r1 -> 4
+            word(0x9f, 1, 1, 0, 0)           // MOD64 r1, r1 -> 0
+            word(0x07, 1, 0, 0, 7)
+            word(0xaf, 1, 1, 0, 0)           // XOR64 r1, r1 -> 0
+            word(0x07, 1, 0, 0, 9)
+            word(0x1f, 1, 1, 0, 0)           // SUB64 r1, r1 -> 0
+            word(0x07, 1, 0, 0, 1)
+            word(0xbf, 0, 1, 0, 0)
+            LEAVE
+        ])?
+        let (s_lddw, _) = jit_diff_run(p_lddw, 30, 0, 0, 0)?
+        assert s_lddw == Stop.Done { result: 1 }
+
+        // v2 self-aliasing SDIV64/SREM64/UHMUL/SHMUL (`rd == rs`).
+        let p_v2_alias = jit_assemble(2, [
+            word(0x3e, 1, 1, 0, 0)           // UHMUL r1, r1
+            word(0xbe, 2, 2, 0, 0)           // SHMUL r2, r2
+            word(0xde, 3, 3, 0, 0)           // SDIV64 r3, r3 -> 1
+            word(0x0f, 1, 2, 0, 0)
+            word(0x0f, 1, 3, 0, 0)
+            word(0xbf, 0, 1, 0, 0)
+            LEAVE
+        ])?
+        let _ = jit_diff_run(p_v2_alias, 30, 0x80000000_00000005, 0xffffffff_fffffff9, 0xffffffff_fffffffe)?
+
+        // Endian swaps (LE16/32/64 and BE16/32/64).
+        let x: u64 = 0x1122334455667788
+        for (op, bits) in [(0xd4u64, 16i64), (0xd4, 32), (0xd4, 64), (0xdc, 16), (0xdc, 32), (0xdc, 64)] {
+            for version in [0u64, 1, 3] {
+                let p = jit_assemble(version, [word(op, 1, 0, 0, bits), word(0xbf, 0, 1, 0, 0), LEAVE])?
+                let _ = jit_diff_run(p, 10, x, 0, 0)?
+            }
+            if op == 0xdc {
+                let p = jit_assemble(2, [word(op, 1, 0, 0, bits), word(0xbf, 0, 1, 0, 0), LEAVE])?
+                let _ = jit_diff_run(p, 10, x, 0, 0)?
+            }
+        }
+
+        // sBPF v2 specific ops (UHMUL/SHMUL/SDIV/SREM/UDIV64K/UREM64K/RSUB/ADDU32/MOVS32/HOR64K).
+        let v2_rows: [(u64, u64, u64, i64); 17] = [
+            (0x04, 0x0c, 0x7fffffff, 1)
+            (0x14, 0x1c, 3, 10)
+            (0x17, 0x1f, 3, 10)
+            (0xb4, 0xbc, 1, -2)
+            (0x86, 0x8e, 0x10000, 0x8000)
+            (0x96, 0x9e, 0x1_0000_0001, -1)
+            (0x36, 0x3e, 0x8000000000000000, 4)
+            (0xb6, 0xbe, 0x8000000000000000, -4)
+            (0x46, 0x4e, 0xf_0000_0064, 7)
+            (0x56, 0x5e, 100, 7)
+            (0x66, 0x6e, 0xf_0000_0064, 7)
+            (0x76, 0x7e, 100, 7)
+            (0xc6, 0xce, 0xfffffffffffffff9, 2)
+            (0xd6, 0xde, 0xfffffffffffffff9, 2)
+            (0xe6, 0xee, 0xfffffffffffffff9, 2)
+            (0xf6, 0xfe, 0xfffffffffffffff9, 2)
+            (0x07, 0x0f, 5, -7)
+        ]
+        for (imm_op, reg_op, a, b) in v2_rows {
+            let p1 = jit_assemble(2, [word(imm_op, 1, 0, 0, b), word(0xbf, 0, 1, 0, 0), LEAVE])?
+            let _ = jit_diff_run(p1, 10, a, 0, 0)?
+            let p2 = jit_assemble(2, [word(reg_op, 1, 2, 0, 0), word(0xbf, 0, 1, 0, 0), LEAVE])?
+            let _ = jit_diff_run(p2, 10, a, b.to_u64(), 0)?
+        }
+        let p_hor = jit_assemble(2, [word(0xf7, 1, 0, 0, 0x1234), word(0xbf, 0, 1, 0, 0), LEAVE])?
+        let (s_hor, _) = jit_diff_run(p_hor, 10, 5, 0, 0)?
+        assert s_hor == Stop.Done { result: 0x00001234_00000005 }
+        }
+    }
+}
+
+test "jit: differential DivideByZero, DivideOverflow and mid-block CU refund parity" {
+    provide { std.Unsafe } {
+        provide { JitOs } {
+        let low64: u64 = 0x8000000000000000
+        let cases: [(u64, u64, u64, u64, Fault); 10] = [
+            (0, 0x3f, 5, 0, .DivideByZero)
+            (0, 0x9f, 5, 0, .DivideByZero)
+            (0, 0x3c, 5, 0xf_0000_0000, .DivideByZero)
+            (0, 0x9c, 5, 0xf_0000_0000, .DivideByZero)
+            (2, 0xde, 5, 0, .DivideByZero)
+            (2, 0xee, 5, 0xf_0000_0000, .DivideByZero)
+            (2, 0xde, low64, 0xffffffffffffffff, .DivideOverflow)
+            (2, 0xfe, low64, 0xffffffffffffffff, .DivideOverflow)
+            (2, 0xce, 0xdeadbeef_80000000, 0x12345678_ffffffff, .DivideOverflow)
+            (2, 0xee, 0x80000000, 0xffffffff, .DivideOverflow)
+        ]
+        for (version, op, a, b, want_fault) in cases {
+            // Put 2 ALU ops BEFORE and 3 ALU ops AFTER the faulting div inside ONE basic block
+            // to stress exact mid-block CU refund (`refund = 4`).
+            let p = jit_assemble(version, [
+                word(0x07, 4, 0, 0, 10)
+                word(0x07, 5, 0, 0, 20)
+                word(op, 1, 2, 0, 0)
+                word(0x07, 4, 0, 0, 30)
+                word(0x07, 5, 0, 0, 40)
+                word(0xbf, 0, 4, 0, 0)
+                LEAVE
+            ])?
+            let (s, m) = jit_diff_run(p, 50, a, b, 0)?
+            assert s == Stop.Fault { why: want_fault, inside: false }
+            assert m.left() == 47 && m.r[4] == 10 && m.r[5] == 20
+        }
+
+        // Immediate signed division by -1 overflow (`SDIV64K`, `SREM64K`, `SDIV32K`, `SREM32K`).
+        for (op, a) in [
+            (0xd6u64, low64)
+            (0xf6, low64)
+            (0xc6, 0x80000000u64)
+            (0xe6, 0x80000000u64)
+        ] {
+            let p = jit_assemble(2, [word(0x07, 4, 0, 0, 1), word(op, 1, 0, 0, -1), word(0x07, 4, 0, 0, 2), LEAVE])?
+            let (s, m) = jit_diff_run(p, 20, a, 0, 0)?
+            assert s == Stop.Fault { why: .DivideOverflow, inside: false } && m.left() == 18
+        }
+        }
+    }
+}
+
+test "jit: differential branches (all 45 64-bit and 32-bit jump opcodes)" {
+    provide { std.Unsafe } {
+        provide { JitOs } {
+        let pairs: [(i64, i64); 4] = [(5, 5), (5, -1), (-1, 5), (4, 3)]
+        let ops: [(u64, u64); 11] = [
+            (0x15, 0x1d)
+            (0x55, 0x5d)
+            (0x25, 0x2d)
+            (0x35, 0x3d)
+            (0xa5, 0xad)
+            (0xb5, 0xbd)
+            (0x45, 0x4d)
+            (0x65, 0x6d)
+            (0x75, 0x7d)
+            (0xc5, 0xcd)
+            (0xd5, 0xdd)
+        ]
+        for (imm_op, reg_op) in ops {
+            for (a, b) in pairs {
+                for version in [0u64, 2, 3] {
+                    let p1 = jit_assemble(version, [word(imm_op, 1, 0, 1, b), word(0xb7, 0, 0, 0, 1), LEAVE])?
+                    let _ = jit_diff_run(p1, 10, a.to_u64(), 0, 0)?
+                    let p2 = jit_assemble(version, [word(reg_op, 1, 2, 1, 0), word(0xb7, 0, 0, 0, 1), LEAVE])?
+                    let _ = jit_diff_run(p2, 10, a.to_u64(), b.to_u64(), 0)?
+                }
+                // v3 32-bit jumps with dirty upper 32 bits.
+                let hi: u64 = 0x9_0000_0000
+                let al = (a.to_u64() & 0xffffffff) | hi
+                let bl = (b.to_u64() & 0xffffffff) | 0x5_0000_0000
+                let p3 = jit_assemble(3, [word(imm_op + 1, 1, 0, 1, b), word(0xb7, 0, 0, 0, 1), LEAVE])?
+                let _ = jit_diff_run(p3, 10, al, 0, 0)?
+                let p4 = jit_assemble(3, [word(reg_op + 1, 1, 2, 1, 0), word(0xb7, 0, 0, 0, 1), LEAVE])?
+                let _ = jit_diff_run(p4, 10, al, bl, 0)?
+            }
+        }
+        // Unconditional JA loop summing 1..=200.
+        let p_loop = jit_assemble(3, [
+            word(0xb7, 0, 0, 0, 0)      // r0 = 0
+            word(0xb7, 1, 0, 0, 200)    // r1 = 200
+            word(0x0f, 0, 1, 0, 0)      // pc 2: r0 += r1
+            word(0x17, 1, 0, 0, 1)      // pc 3: r1 -= 1
+            word(0x15, 1, 0, 1, 0)      // pc 4: if r1 == 0 goto pc 6
+            word(0x05, 0, 0, -4, 0)     // pc 5: ja pc 2
+            LEAVE                        // pc 6
+        ])?
+        let (s_loop, _) = jit_diff_run(p_loop, 5000, 0, 0, 0)?
+        assert s_loop == Stop.Done { result: 20100 }
+        }
+    }
+}
+
+test "jit: differential nested CALL, CALLX (v0-v3), 64-frame TooDeep, CallOutside and mid-block CALLX" {
+    provide { std.Unsafe } {
+        provide { JitOs } {
+        // Nested CALL saving r6..r9 and moving stack frame (v3).
+        let p_call = jit_assemble(3, [
+            word(0xb7, 6, 0, 0, 5)
+            word(0xb7, 7, 0, 0, 11)
+            word(0xb7, 8, 0, 0, 22)
+            word(0xb7, 9, 0, 0, 33)
+            word(0x7b, 10, 6, -8, 0)
+            word(0x85, 0, 1, 0, 6)
+            word(0x79, 0, 10, -8, 0)
+            word(0x0f, 0, 6, 0, 0)
+            word(0x0f, 0, 7, 0, 0)
+            word(0x0f, 0, 8, 0, 0)
+            word(0x0f, 0, 9, 0, 0)
+            LEAVE
+            // Callee at pc 12: clobbers r6..r9 and writes its own stack frame.
+            word(0xb7, 6, 0, 0, 77)
+            word(0xb7, 7, 0, 0, 88)
+            word(0xb7, 8, 0, 0, 99)
+            word(0xb7, 9, 0, 0, 111)
+            word(0x7b, 10, 6, -8, 0)
+            word(0xbf, 5, 10, 0, 0)
+            LEAVE
+        ])?
+        let (s_call, m_call) = jit_diff_run(p_call, 200, 0, 0, 0)?
+        assert s_call == Stop.Done { result: 76 } && m_call.r[5] == STACK_AT + 2 * FRAME
+
+        // 64-frame TooDeep vs 63-frame success.
+        let p_deep = jit_assemble(3, [word(0x07, 1, 0, 0, 1), word(0x85, 0, 1, 0, -2), LEAVE])?
+        let (s_deep, m_deep) = jit_diff_run(p_deep, 1000, 0, 0, 0)?
+        assert s_deep == Stop.Fault { why: .TooDeep, inside: false } && m_deep.r[1] == 64 && m_deep.left() == 1000 - 128
+
+        let p_ok63 = jit_assemble(3, [word(0x07, 1, 0, 0, 1), word(0x15, 1, 0, 1, 64), word(0x85, 0, 1, 0, -3), LEAVE])?
+        let (s_ok63, m_ok63) = jit_diff_run(p_ok63, 1000, 0, 0, 0)?
+        assert s_ok63 == Stop.Done { result: 0 } && m_ok63.callers.len() == 0
+
+        // Dynamic CALLX across all 4 versions + unaligned targets + CallOutside.
+        for (version, w) in [(0u64, word(0x8d, 0, 0, 0, 3)), (1, word(0x8d, 0, 0, 0, 3)), (2, word(0x8d, 0, 3, 0, 0)), (3, word(0x8d, 3, 0, 0, 0))] {
+            let p = jit_assemble(version, [w, LEAVE, word(0xb7, 0, 0, 0, 9), LEAVE])?
+            for to in [TEXT_AT + 16, TEXT_AT + 17, TEXT_AT + 20, TEXT_AT + 23, TEXT_AT + 31, TEXT_AT + 32, TEXT_AT - 1, 0, 0xffffffffffffffff] {
+                let _ = jit_diff_run(p, 100, 0, 0, to)?
+            }
+        }
+
+        // CALLX targeting an LDDW continuation word (with ample CUs AND with exactly 1 CU).
+        for (version, w) in [(0u64, word(0x8d, 0, 0, 0, 3)), (3, word(0x8d, 3, 0, 0, 0))] {
+            let p = jit_assemble(version, [w, LEAVE, word(0x18, 1, 0, 0, 0x11111111), 0x22222222_00000000, LEAVE])?
+            for target in [TEXT_AT + 24, TEXT_AT + 27] {
+                let (s100, m100) = jit_diff_run(p, 100, 0, 0, target)?
+                assert s100 == Stop.Fault { why: .Unsupported, inside: false } && m100.left() == 98
+                let (s1, m1) = jit_diff_run(p, 1, 0, 0, target)?
+                assert s1 == Stop.Fault { why: .OutOfUnits, inside: false } && m1.left() == 0
+            }
+        }
+
+        // CALLX at max depth (63) checks TooDeep BEFORE CallOutside (even when r[3] == 0).
+        let p_deep_x = jit_assemble(3, [
+            word(0x07, 1, 0, 0, 1)
+            word(0x15, 1, 0, 2, 64)
+            word(0x85, 0, 1, 0, -3)
+            LEAVE
+            word(0xb7, 3, 0, 0, 0)
+            word(0x8d, 3, 0, 0, 0)
+            LEAVE
+        ])?
+        let (s_dx, _) = jit_diff_run(p_deep_x, 1000, 0, 0, 0)?
+        assert s_dx == Stop.Fault { why: .TooDeep, inside: false }
+
+        // CALLX jumping into the MIDDLE of a multi-instruction basic block (tests mid-block entry trampoline + CU accounting).
+        let p_mid = jit_assemble(3, [
+            word(0x8d, 3, 0, 0, 0)      // pc 0: callx r3 (targets pc 4 = middle of block 2..6!)
+            LEAVE                        // pc 1
+            word(0x07, 0, 0, 0, 100)    // pc 2 (block leader)
+            word(0x07, 0, 0, 0, 200)    // pc 3
+            word(0x07, 0, 0, 0, 3)      // pc 4 <-- mid-block CALLX target!
+            word(0x07, 0, 0, 0, 4)      // pc 5
+            LEAVE                        // pc 6
+        ])?
+        for units in 0u64..8 {
+            let _ = jit_diff_run(p_mid, units, 0, 0, TEXT_AT + 4 * 8)?
+        }
+        let (s_mid, m_mid) = jit_diff_run(p_mid, 100, 0, 0, TEXT_AT + 4 * 8)?
+        assert s_mid == Stop.Done { result: 7 } && m_mid.left() == 95
+
+        // v1 & v2 manual stack frame (`program.frame == 0`, program adjusts `r10` with `ADD64K r10, -64/+64`).
+        let p_v1_frame = jit_assemble(1, [
+            word(0x07, 10, 0, 0, -64)        // r10 -= 64
+            word(0x7a, 10, 0, 0, 0x1234)     // [r10] = 0x1234
+            word(0x8d, 0, 0, 0, 3)           // callx r3
+            word(0x79, 0, 10, 0, 0)          // r0 = [r10]
+            word(0x07, 10, 0, 0, 64)         // r10 += 64
+            LEAVE
+            // Callee at pc 6:
+            word(0x07, 10, 0, 0, -64)
+            word(0x7a, 10, 0, 0, 0x9999)
+            word(0x07, 10, 0, 0, 64)
+            LEAVE
+        ])?
+        let (s_v1f, m_v1f) = jit_diff_run(p_v1_frame, 100, 0, 0, TEXT_AT + 6 * 8)?
+        assert s_v1f == Stop.Done { result: 0x1234 } && m_v1f.r[10] == STACK_AT + STACK
+        }
+    }
+}
+
+test "jit: differential memory loads/stores across Stack, Heap, Rodata, Input MRU/growth, OOB and empty buffers" {
+    provide { std.Unsafe } {
+        provide { JitOs } {
+        // Every size of store & load (reg + imm) across Stack, including high regs (r1/RSI, r6/R12, r7/R13, r9/R15, r10/RBP).
+        let p_stack = jit_assemble(3, [
+            word(0x7a, 10, 0, -16, -2)
+            word(0x72, 10, 0, -16, 0x11)
+            word(0x6a, 10, 0, -14, 0x2233)
+            word(0x62, 10, 0, -12, 0x44556677)
+            word(0x79, 6, 10, -16, 0)        // LD8 into r6 (R12)
+            word(0x73, 10, 6, -24, 0)        // ST1 from r6 (R12B)
+            word(0xbf, 1, 6, 0, 0)
+            word(0x73, 10, 1, -23, 0)        // ST1 from r1 (SIL -> tests 0x40 REX!)
+            word(0x6b, 10, 6, -22, 0)        // ST2 from r6
+            word(0x63, 10, 6, -20, 0)        // ST4 from r6
+            word(0x7b, 10, 6, -32, 0)        // ST8 from r6
+            word(0x71, 7, 10, -23, 0)        // LD1 into r7 (R13)
+            word(0x69, 8, 10, -22, 0)        // LD2 into r8 (R14)
+            word(0x61, 9, 10, -20, 0)        // LD4 into r9 (R15)
+            word(0x79, 0, 10, -32, 0)        // LD8 into r0 (RBX)
+            word(0x0f, 0, 7, 0, 0)
+            word(0x0f, 0, 8, 0, 0)
+            word(0x0f, 0, 9, 0, 0)
+            LEAVE
+        ])?
+        let (s_st, _) = jit_diff_run(p_stack, 100, 0, 0, 0)?
+        assert s_st is .Done
+
+        // Stack demand-deepening beyond STACK_FIRST (16384 -> 200000) via slow-mem exit + fast re-entry!
+        let p_deepen = jit_assemble(3, [
+            word(0x18, 2, 0, 0, 200000)
+            0x00000002_00000000              // r2 = STACK_AT + 200000
+            word(0x7a, 2, 0, 0, 0x1234567)   // triggers slow_store -> m.deepen!
+            word(0x79, 0, 2, 0, 0)           // now hits fast path on expanded stack!
+            word(0x79, 3, 2, 8, 0)           // zero-initialized tail
+            word(0x0f, 0, 3, 0, 0)
+            LEAVE
+        ])?
+        let (s_dep, m_dep) = jit_diff_run(p_deepen, 100, 0, 0, 0)?
+        assert s_dep == Stop.Done { result: 0x1234567 } && m_dep.stack.len() == STACK
+
+        // Heap, Rodata (v3 at 0, v0 at TEXT_AT), Input MRU switch + writable account growth + read-only fault.
+        let p_regions = jit_assemble(3, [
+            // Heap write + read
+            word(0x18, 2, 0, 0, 0x00000100)
+            0x00000003_00000000              // r2 = HEAP_AT + 256
+            word(0x7a, 2, 0, 0, 0x55aa)
+            word(0x79, 4, 2, 0, 0)
+            // Rodata read (v3: at address 0)
+            word(0xb7, 3, 0, 0, 0)
+            word(0x79, 5, 3, 0, 0)           // reads [1,2,3,4,5,6,7,8] LE
+            // Input stretch 0 (INPUT_AT) -> miss then fast hit
+            word(0x79, 6, 1, 0, 0)
+            word(0x71, 7, 1, 7, 0)
+            // Switch to stretch 1 (MINE = INPUT_AT + 8), grow by writing at MINE + 8 (8 bytes -> grows to 10250!)
+            word(0x7b, 1, 5, 16, 0)          // INPUT_AT + 16 = MINE + 8 (slow-mem growth!)
+            word(0x79, 8, 1, 16, 0)          // fast-path hit on grown MINE!
+            // Combine all into r0
+            word(0xbf, 0, 4, 0, 0)
+            word(0x0f, 0, 5, 0, 0)
+            word(0x0f, 0, 6, 0, 0)
+            word(0x0f, 0, 7, 0, 0)
+            word(0x0f, 0, 8, 0, 0)
+            LEAVE
+        ])?
+        let (s_reg, m_reg) = jit_diff_run(p_regions, 200, INPUT_AT, 0, 0)?
+        assert s_reg is .Done && m_reg.stretch(1).len() == 10250
+
+        // Memory OOB & read-only violation boundaries across every size (1, 2, 4, 8) and mid-block refund.
+        for n_op in [(0x71u64, 0x73u64), (0x69, 0x6b), (0x61, 0x63), (0x79, 0x7b)] {
+            let (ld_op, st_op) = n_op
+            for bad_addr in [
+                STACK_AT + STACK
+                STACK_AT - 1
+                HEAP_AT + 32768
+                0x5_0000_0000u64
+                0xffffffffffffffffu64
+                16u64 // past 16-byte rodata
+            ] {
+                let p_ld = jit_assemble(3, [word(0x07, 4, 0, 0, 1), word(ld_op, 0, 1, 0, 0), word(0x07, 4, 0, 0, 2), LEAVE])?
+                let (s_ld, m_ld) = jit_diff_run(p_ld, 50, bad_addr, 0, 0)?
+                assert s_ld is .Fault && m_ld.left() == 48 && m_ld.r[4] == 1
+                let p_st = jit_assemble(3, [word(0x07, 4, 0, 0, 1), word(st_op, 1, 2, 0, 0), word(0x07, 4, 0, 0, 2), LEAVE])?
+                let (s_st, m_st) = jit_diff_run(p_st, 50, bad_addr, 0x99, 0)?
+                assert s_st is .Fault && m_st.left() == 48 && m_st.r[4] == 1
+            }
+            // Write to rodata (addr 0) and read-only input stretch (THEIRS) must fault.
+            let p_ro = jit_assemble(3, [word(st_op, 1, 2, 0, 0), LEAVE])?
+            let (s_ro1, _) = jit_diff_run(p_ro, 20, 0, 0x42, 0)?
+            assert s_ro1 is .Fault
+            let (s_ro2, _) = jit_diff_run(p_ro, 20, THEIRS, 0x42, 0)?
+            assert s_ro2 is .Fault
+        }
+
+        // Empty heap (0), empty input ([]), empty rodata ([]) must work safely through `@ptr` FFI.
+        let p_empty = Program {
+            version: 3
+            text: elf_lower([0xb7, 0, 0, 0, 42, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0], 3, [])?
+            entry: 0
+            text_at: TEXT_AT
+            frame: FRAME
+            data: []
+            data_at: 0
+        }
+        let mi_e = Machine.new(p_empty, [], [], INPUT_AT, 0, 10)
+        let mj_e = Machine.new(p_empty, [], [], INPUT_AT, 0, 10)
+        let jit_e = Jit.compile(p_empty)?
+        let si_e = mi_e.run(p_empty)
+        let sj_e = jit_e.run(mut mj_e, p_empty)
+        jit_e.free()
+        jit_e.free() // Verify idempotent free after munmap.
+        jit_assert_same_state(mi_e, mj_e, si_e, sj_e)
+        assert sj_e == Stop.Done { result: 42 }
+
+        // Pointer-chasing `LD8 r1, [r1 + 0]` (`rd == rs`) across Stack, Input slow-miss, and OOB fault!
+        let p_chase = jit_assemble(3, [
+            word(0x79, 1, 1, 0, 0)
+            word(0xbf, 0, 1, 0, 0)
+            LEAVE
+        ])?
+        let _ = jit_diff_run(p_chase, 20, INPUT_AT, 0, 0)?          // slow-path input load into same reg!
+        let _ = jit_diff_run(p_chase, 20, STACK_AT + 64, 0, 0)?     // fast-path stack load into same reg!
+        let (s_ch_f, m_ch_f) = jit_diff_run(p_chase, 20, 0x9_0000_0000, 0, 0)? // OOB fault leaves r1 intact!
+        assert s_ch_f is .Fault && m_ch_f.r[1] == 0x9_0000_0000
+        }
+    }
+}
+
+test "jit: exact mid-basic-block CU exhaustion sweep and text overrun parity" {
+    provide { std.Unsafe } {
+        provide { JitOs } {
+        // Multi-block program with a 7-instruction first block, loop, LDDW, stack load/store, and EXIT.
+        let p = jit_assemble(3, [
+            word(0xb7, 0, 0, 0, 1)       // pc 0
+            word(0x18, 2, 0, 0, 0x55)    // pc 1..2 (LDDW = 1 CU!)
+            0x00000000_00000000
+            word(0x0f, 0, 2, 0, 0)       // pc 3
+            word(0x7b, 10, 0, -8, 0)     // pc 4
+            word(0x79, 3, 10, -8, 0)     // pc 5
+            word(0xb7, 4, 0, 0, 3)       // pc 6
+            // Loop at pc 7 (3-instruction block):
+            word(0x0f, 0, 3, 0, 0)       // pc 7
+            word(0x17, 4, 0, 0, 1)       // pc 8
+            word(0x55, 4, 0, -3, 0)      // pc 9: jne r4, 0, -> pc 7
+            LEAVE                         // pc 10
+        ])?
+        // Sweep EVERY single CU budget from 0 through 22!
+        for units in 0u64..23 {
+            let _ = jit_diff_run(p, units, 0, 0, 0)?
+        }
+
+        // Fallthrough off end of `.text` into `BEHIND` with units = 0, 1, 2, 9.
+        let p_over = jit_assemble(3, [word(0xb7, 0, 0, 0, 7)])?
+        for units in [0u64, 1, 2, 9] {
+            let _ = jit_diff_run(p_over, units, 0, 0, 0)?
+        }
+        }
+    }
+}
+
+test "jit: differential PURE syscalls (sol_memset_, sol_memcpy_, sol_sha256, faults) and HOST pause/resume" {
+    provide { std.Unsafe } {
+        provide { JitOs } {
+        let s_memset = syscall("sol_memset_")
+        let s_memcpy = syscall("sol_memcpy_")
+        let s_sha256 = syscall("sol_sha256")
+        let s_height = syscall("sol_get_stack_height")
+
+        // Program:
+        // 1. memset(HEAP_AT, 0xAB, 32)
+        // 2. memcpy(HEAP_AT + 64, HEAP_AT, 32)
+        // 3. Build 1-slice descriptor at HEAP_AT + 128: (ptr=HEAP_AT+64, len=32)
+        // 4. sol_sha256(HEAP_AT + 128, 1, HEAP_AT + 256)
+        // 5. Load first 8 bytes of SHA-256 digest into r0 and EXIT!
+        let p_pure = jit_assemble(3, [
+            // r6 = HEAP_AT
+            word(0x18, 6, 0, 0, 0)
+            0x00000003_00000000
+            // sol_memset_(HEAP_AT, 0xAB, 32)
+            word(0xbf, 1, 6, 0, 0)
+            word(0xb7, 2, 0, 0, 0xab)
+            word(0xb7, 3, 0, 0, 32)
+            word(0x85, 0, 0, 0, s_memset.to_i64())
+            // sol_memcpy_(HEAP_AT + 64, HEAP_AT, 32)
+            word(0xbf, 1, 6, 0, 0)
+            word(0x07, 1, 0, 0, 64)
+            word(0xbf, 2, 6, 0, 0)
+            word(0xb7, 3, 0, 0, 32)
+            word(0x85, 0, 0, 0, s_memcpy.to_i64())
+            // Slice descriptor at HEAP_AT + 128: [HEAP_AT + 64, 32]
+            word(0xbf, 4, 6, 0, 0)
+            word(0x07, 4, 0, 0, 64)
+            word(0x7b, 6, 4, 128, 0)
+            word(0x7a, 6, 0, 136, 32)
+            // sol_sha256(HEAP_AT + 128, 1, HEAP_AT + 256)
+            word(0xbf, 1, 6, 0, 0)
+            word(0x07, 1, 0, 0, 128)
+            word(0xb7, 2, 0, 0, 1)
+            word(0xbf, 3, 6, 0, 0)
+            word(0x07, 3, 0, 0, 256)
+            word(0x85, 0, 0, 0, s_sha256.to_i64())
+            // Load first 8 bytes of digest into r0
+            word(0x79, 0, 6, 256, 0)
+            LEAVE
+        ])?
+        let (s_p, m_p) = jit_diff_run(p_pure, 5000, 0, 0, 0)?
+        assert s_p is .Done
+        // Verify exact SHA-256 digest against std.crypto.sha256!
+        let want_digest = std.crypto.sha256(Vec.filled<u8>(32, 0xab))
+        assert std.bytes.eq(m_p.heap.view_of()[256..288], want_digest)
+
+        // PURE syscall fault parity (`OverBudget` inside `sol_sha256`, `inside: true`!).
+        let (s_ob, _) = jit_diff_run(p_pure, 80, 0, 0, 0)?
+        assert s_ob == Stop.Fault { why: .OverBudget, inside: true }
+
+        // HOST syscall stop -> answer -> resume in JIT!
+        let p_host = jit_assemble(3, [
+            word(0xb7, 1, 0, 0, 6)
+            word(0x85, 0, 0, 0, s_height.to_i64())
+            word(0x0f, 0, 1, 0, 0)
+            LEAVE
+        ])?
+        let mi = jit_machine(p_host, 200)
+        let mj = jit_machine(p_host, 200)
+        let jit = Jit.compile(p_host)?
+        let si1 = mi.run(p_host)
+        let sj1 = jit.run(mut mj, p_host)
+        jit_assert_same_state(mi, mj, si1, sj1)
+        assert sj1 == Stop.Call { name: s_height }
+        assert mi.charge(100) is .Some && mj.charge(100) is .Some
+        mi.answer(4)
+        mj.answer(4)
+        let si2 = mi.run(p_host)
+        let sj2 = jit.run(mut mj, p_host)
+        jit.free()
+        jit_assert_same_state(mi, mj, si2, sj2)
+        assert sj2 == Stop.Done { result: 10 } && mj.left() == 96
+        }
+    }
+}
+
+test "jit: real wall-clock benchmark on 1.2M CU compute-heavy sBPF program (Machine.run vs Jit.run)" {
+    provide { std.Unsafe } {
+        provide { JitOs, std.sys.Clock.Live, std.os.Libc, std.sys.SystemStdio } {
+        // Compute-heavy sBPF v3 program: 100,000 loop iterations * 12 instructions/iter = 1,200,006 CUs.
+        // Mixes 64-bit ALU, multiply, XOR, shifts, and stack loads/stores (realistic Solana compute).
+        let iters: i64 = 100_000
+        let p = jit_assemble(3, [
+            word(0xb7, 0, 0, 0, 0x1234567)  // pc 0: r0 = seed
+            word(0xb7, 1, 0, 0, iters)      // pc 1: r1 = loop counter
+            word(0xb7, 2, 0, 0, 0x9e3779b)  // pc 2: r2 = multiplier
+            word(0x7b, 10, 0, -8, 0)        // pc 3: [r10 - 8] = r0
+            // Loop header (pc 4..15 = 12 instructions per iteration):
+            word(0x79, 3, 10, -8, 0)        // pc 4:  r3 = [r10 - 8]
+            word(0x0f, 0, 1, 0, 0)          // pc 5:  r0 += r1
+            word(0xaf, 0, 3, 0, 0)          // pc 6:  r0 ^= r3
+            word(0x2f, 0, 2, 0, 0)          // pc 7:  r0 *= r2
+            word(0xbf, 4, 0, 0, 0)          // pc 8:  r4 = r0
+            word(0x77, 4, 0, 0, 17)         // pc 9:  r4 >>= 17
+            word(0xaf, 0, 4, 0, 0)          // pc 10: r0 ^= r4
+            word(0x67, 4, 0, 0, 13)         // pc 11: r4 <<= 13
+            word(0x0f, 0, 4, 0, 0)          // pc 12: r0 += r4
+            word(0x7b, 10, 0, -8, 0)        // pc 13: [r10 - 8] = r0
+            word(0x17, 1, 0, 0, 1)          // pc 14: r1 -= 1
+            word(0x55, 1, 0, -12, 0)        // pc 15: jne r1, 0, -> pc 4
+            LEAVE                            // pc 16
+        ])?
+
+        let budget: u64 = 1_400_000
+        let t_comp0 = std.sys.Clock.now()
+        let jit = Jit.compile(p)?
+        let compile_ns = std.sys.Clock.now() - t_comp0
+
+        // Parity & warmup run first.
+        let mi_w = jit_machine(p, budget)
+        let mj_w = jit_machine(p, budget)
+        let si_w = mi_w.run(p)
+        let sj_w = jit.run(mut mj_w, p)
+        jit_assert_same_state(mi_w, mj_w, si_w, sj_w)
+        let executed_cu = budget - mj_w.left()
+        assert executed_cu == 1_200_005
+
+        // Timed interpreter run (3 rounds for stable measurement).
+        let rounds: u64 = 3
+        let interp_ns: u64 = 0
+        for _ in 0u64..rounds {
+            let m = jit_machine(p, budget)
+            let t0 = std.sys.Clock.now()
+            let s = m.run(p)
+            let dt = std.sys.Clock.now() - t0
+            assert s == si_w
+            interp_ns += dt
+        }
+
+        // Timed JIT run (3 rounds for stable measurement).
+        let jit_ns: u64 = 0
+        for _ in 0u64..rounds {
+            let m = jit_machine(p, budget)
+            let t0 = std.sys.Clock.now()
+            let s = jit.run(mut m, p)
+            let dt = std.sys.Clock.now() - t0
+            assert s == sj_w
+            jit_ns += dt
+        }
+        let code_bytes = jit.code_size()
+        jit.free()
+
+        let total_ins = executed_cu * rounds
+        let interp_ns_x100 = (interp_ns * 100) / total_ins
+        let jit_ns_x100 = (jit_ns * 100) / total_ins
+        let speedup_x100 = if jit_ns > 0 { (interp_ns * 100) / jit_ns } else { 0 }
+
+        let msg = "[JIT BENCH mixed ALU+Stack] ins=${total_ins} (${executed_cu} CU x ${rounds}) | code=${code_bytes}B compile=${compile_ns / 1000}us | interp=${interp_ns / 1000}us (${jit_fmt_x100(interp_ns_x100)} ns/ins) | jit=${jit_ns / 1000}us (${jit_fmt_x100(jit_ns_x100)} ns/ins) | speedup=${jit_fmt_x100(speedup_x100)}x\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg))
+        assert jit_ns < interp_ns
+
+        // Pure ALU register-compute benchmark: 140,000 iters * 10 ins = 1,400,004 CUs (0 spills across r0..r6).
+        let p_alu = jit_assemble(3, [
+            word(0xb7, 0, 0, 0, 0x1234567)  // pc 0
+            word(0xb7, 1, 0, 0, 140_000)    // pc 1
+            word(0xb7, 2, 0, 0, 0x9e3779b)  // pc 2
+            // Loop header (pc 3..12 = 10 instructions per iteration):
+            word(0x0f, 0, 1, 0, 0)          // pc 3:  r0 += r1
+            word(0x2f, 0, 2, 0, 0)          // pc 4:  r0 *= r2
+            word(0xbf, 3, 0, 0, 0)          // pc 5:  r3 = r0
+            word(0x77, 3, 0, 0, 19)         // pc 6:  r3 >>= 19
+            word(0xaf, 0, 3, 0, 0)          // pc 7:  r0 ^= r3
+            word(0x67, 3, 0, 0, 11)         // pc 8:  r3 <<= 11
+            word(0x0f, 0, 3, 0, 0)          // pc 9:  r0 += r3
+            word(0xaf, 2, 0, 0, 0)          // pc 10: r2 ^= r0
+            word(0x17, 1, 0, 0, 1)          // pc 11: r1 -= 1
+            word(0x55, 1, 0, -10, 0)        // pc 12: jne r1, 0, -> pc 3
+            LEAVE                            // pc 13
+        ])?
+        let alu_budget: u64 = 1_500_000
+        let jit_alu = Jit.compile(p_alu)?
+        let mi_aw = jit_machine(p_alu, alu_budget)
+        let mj_aw = jit_machine(p_alu, alu_budget)
+        let si_aw = mi_aw.run(p_alu)
+        let sj_aw = jit_alu.run(mut mj_aw, p_alu)
+        jit_assert_same_state(mi_aw, mj_aw, si_aw, sj_aw)
+        let alu_cu = alu_budget - mj_aw.left()
+        assert alu_cu == 1_400_004
+
+        let alu_interp_ns: u64 = 0
+        for _ in 0u64..rounds {
+            let m = jit_machine(p_alu, alu_budget)
+            let t0 = std.sys.Clock.now()
+            let s = m.run(p_alu)
+            alu_interp_ns += std.sys.Clock.now() - t0
+            assert s == si_aw
+        }
+        let alu_jit_ns: u64 = 0
+        for _ in 0u64..rounds {
+            let m = jit_machine(p_alu, alu_budget)
+            let t0 = std.sys.Clock.now()
+            let s = jit_alu.run(mut m, p_alu)
+            alu_jit_ns += std.sys.Clock.now() - t0
+            assert s == sj_aw
+        }
+        let alu_code = jit_alu.code_size()
+        jit_alu.free()
+
+        let alu_total_ins = alu_cu * rounds
+        let ai_x100 = (alu_interp_ns * 100) / alu_total_ins
+        let aj_x100 = (alu_jit_ns * 100) / alu_total_ins
+        let asp_x100 = if alu_jit_ns > 0 { (alu_interp_ns * 100) / alu_jit_ns } else { 0 }
+        let msg2 = "[JIT BENCH pure ALU-1.4M]   ins=${alu_total_ins} (${alu_cu} CU x ${rounds}) | code=${alu_code}B | interp=${alu_interp_ns / 1000}us (${jit_fmt_x100(ai_x100)} ns/ins) | jit=${alu_jit_ns / 1000}us (${jit_fmt_x100(aj_x100)} ns/ins) | speedup=${jit_fmt_x100(asp_x100)}x\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg2))
+        assert alu_jit_ns < alu_interp_ns
+        }
+    }
+}
+
+/// Formats fixed-point hundredths (`106 -> "1.06"`) cleanly with leading zero on fractional part.
+priv fn jit_fmt_x100(v: u64) -> str {
+    let whole = v / 100
+    let frac = v % 100
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Minimal tape reader for running `fixtures/random.bin` and `fixtures/real.bin` differentially
+/// on `Machine.run` vs `Jit.run` (100% bit-for-bit state parity on real Solana mainnet ELFs!).
+priv struct JitTape { bytes: Vec<u8>, at: u64 }
+
+priv fn JitTape.num(mut t: JitTape, size: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..size { x = x | (t.bytes[t.at + i].to_u64() << (8 * i)) }
+    t.at += size
+    x
+}
+
+priv fn JitTape.blob(mut t: JitTape) -> Vec<u8> {
+    let length = t.num(4)
+    t.at += length
+    t.bytes.view_range(t.at - length, t.at).to_vec()
+}
+
+/// Minimal host-syscall server for differential `Machine.run` vs `Jit.run` tape replay.
+priv fn jit_serve_host(mut m: Machine, p: Program, clock: [u8], name: u32) -> Option<Result<u64, Fault>> {
+    let a = m.register(1)
+    let b = m.register(2)
+    if name == syscall("sol_log_64_") || name == syscall("sol_log_compute_units_") || name == syscall("sol_get_stack_height") {
+        if m.charge(100) is .None { return .Some(.Err(.OverBudget)) }
+        return .Some(.Ok(if name == syscall("sol_get_stack_height") { 1 } else { 0 }))
+    }
+    if name == syscall("sol_log_") {
+        if m.charge(std.num.max(100, b)) is .None { return .Some(.Err(.OverBudget)) }
+        if m.read(p, a, b) is .None { return .Some(.Err(.Memory { at: a, length: b, write: false })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_log_pubkey") {
+        if m.charge(100) is .None { return .Some(.Err(.OverBudget)) }
+        if m.read(p, a, 32) is .None { return .Some(.Err(.Memory { at: a, length: 32, write: false })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_log_data") {
+        if m.charge(100 + 100 * b) is .None { return .Some(.Err(.OverBudget)) }
+        let all: u64 = 0
+        for i in 0..b {
+            let .Some(piece) = m.read(p, a + 16 * i + 8, 8) else { return .Some(.Err(.Memory { at: a, length: 16 * b, write: false })) }
+            all += std.bytes.load_u64_le(piece, 0)
+        }
+        if m.charge(all) is .None { return .Some(.Err(.OverBudget)) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_get_clock_sysvar") {
+        if m.charge(140) is .None { return .Some(.Err(.OverBudget)) }
+        if m.write(a, clock) is .None { return .Some(.Err(.Memory { at: a, length: 40, write: true })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_get_rent_sysvar") {
+        if m.charge(124) is .None { return .Some(.Err(.OverBudget)) }
+        let rent: [u8; 24] = [0; 24]
+        std.bytes.store_u64_le_slice(mut rent, 0, 2575)
+        std.bytes.store_u64_le_slice(mut rent, 8, 0x3ff0000000000000)
+        rent[16] = 50
+        if m.write(a, rent) is .None { return .Some(.Err(.Memory { at: a, length: 24, write: true })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_get_sysvar") {
+        let from = m.register(3)
+        let length = m.register(4)
+        if m.charge(100 + std.num.max(10, length / 250)) is .None { return .Some(.Err(.OverBudget)) }
+        let .Some(id) = m.read(p, a, 32) else { return .Some(.Err(.Memory { at: a, length: 32, write: false })) }
+        let which = std.enc.hex_str(id)
+        let rent: [u8; 17] = [0x0f, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 50]
+        let all: Vec<u8> = []
+        if which == "06a7d51718c774c928566398691d5eb68b5eb8a39b4b6d5c73555b2100000000" {
+            all = clock.to_vec()
+        } else if which == "06a7d517192c5c51218cc94c3d4af17f58daee089ba1fd44e3dbd98a00000000" {
+            all = rent.to_vec()
+        } else {
+            return .Some(.Ok(2))
+        }
+        if from + length > all.len() { return .Some(.Ok(1)) }
+        if m.write(b, all.view_of()[from..from + length]) is .None { return .Some(.Err(.Memory { at: b, length, write: true })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_set_return_data") {
+        if m.charge(100 + b / 250) is .None { return .Some(.Err(.OverBudget)) }
+        if m.read(p, a, b) is .None { return .Some(.Err(.Memory { at: a, length: b, write: false })) }
+        return .Some(.Ok(0))
+    }
+    .None
+}
+
+/// Runs one tape case differentially on `Machine.run` and `Jit.run` through all host syscalls.
+priv fn jit_diff_tape_case(
+    mut t: JitTape,
+    p: Program,
+    jit: Jit,
+    sysvars: bool,
+) needs { JitOs } {
+    let _ = t.blob() // name
+    let units = t.num(8)
+    let clock: Vec<u8> = if sysvars { t.blob() } else { Vec.filled<u8>(40, 0) }
+    let data_at = t.num(8)
+    let stretches: Vec<Stretch> = []
+    for _ in 0..t.num(4) {
+        stretches.push(Stretch { length: t.num(8), room: t.num(8), writable: t.num(1) == 1 })
+        let _ = t.num(1) // owner
+    }
+    let input = t.blob()
+    let _ = t.num(1) // good
+    for _ in 0..t.num(4) { let _ = t.blob() } // expected log
+    for _ in 0..t.num(4) { let _ = t.num(1); let _ = t.blob() } // after accounts
+
+    let mi = Machine.new(p, input.clone(), stretches.view_of(), data_at, 32768, units)
+    let mj = Machine.new(p, move input, stretches.view_of(), data_at, 32768, units)
+    while true {
+        let si = mi.run(p)
+        let sj = jit.run(mut mj, p)
+        jit_assert_same_state(mi, mj, si, sj)
+        match sj {
+            .Call { name } => {
+                let ri = jit_serve_host(mut mi, p, clock.view_of(), name)
+                let rj = jit_serve_host(mut mj, p, clock.view_of(), name)
+                assert ri == rj
+                match rj {
+                    .Some(.Ok(x)) => { mi.answer(x); mj.answer(x) }
+                    _ => break,
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+test "jit: 100% bit-for-bit parity on all 132 fuzzed LiteSVM ELFs (fixtures/random.bin)" {
+    provide { std.Unsafe } {
+        provide { JitOs, std.sys.Host } {
+            let t = JitTape { bytes: std.sys.Fs.read("fixtures/random.bin")?, at: 0 }
+            let count = t.num(4)
+            let ran: u64 = 0
+            for _ in 0..count {
+                let elf = t.blob()
+                if t.num(1) == 0 {
+                    let _ = t.blob()
+                    continue
+                }
+                let p = read_program(elf)?
+                let jit = Jit.compile(p)?
+                jit_diff_tape_case(mut t, p, jit, false)
+                jit.free()
+                ran += 1
+            }
+            assert count == 132 && ran > 0 && t.at == t.bytes.len()
+        }
+    }
+}
+
+test "jit: 100% bit-for-bit parity on real Solana mainnet ELFs (SPL Token, ATA, Memo, Noop in fixtures/real.bin)" {
+    provide { std.Unsafe } {
+        provide { JitOs, std.sys.Host } {
+            let t = JitTape { bytes: std.sys.Fs.read("fixtures/real.bin")?, at: 0 }
+            let n_progs = t.num(4)
+            let programs: Vec<Program> = []
+            let jits: Vec<Jit> = []
+            for _ in 0..n_progs {
+                let p = read_program(t.blob())?
+                let j = Jit.compile(p)?
+                programs.push(move p)
+                jits.push(move j)
+            }
+            let count = t.num(4)
+            for _ in 0..count {
+                let which = t.num(4)
+                jit_diff_tape_case(mut t, programs[which], jits[which], true)
+            }
+            for j in mut jits { j.free() }
+            assert n_progs == 4 && count == 28 && t.at == t.bytes.len()
+        }
+    }
+}

@@ -1,0 +1,1413 @@
+/// Zero-overhead opt-in time-travel sBPF debugger (`Machine.run_traced` + `svm trace` CLI):
+///   - Full sBPF v0–v3 instruction disassembler + murmur3 syscall hash -> exact name lookup
+///   - Deterministic CU flamegraph spans (`entrypoint`, `fn`, `syscall`, `native`)
+///   - Nested CPI call tree (`program`, `depth`, `cu_before`, `cu_after`, `err`, `logs`, `return_data`, `children`)
+///   - Bounded step-through trace window (up to 512 steps around any Fault or requested `[from..to]` range)
+///   - Byte-level pre/post `Held` account diffs (lamports, owner, executable, changed hex slices)
+///   - `svm trace` JSON-stdin -> JSON-stdout CLI driver
+namespace svm
+
+/// Hard cap on step-through instruction trace records captured per transaction.
+pub const TRACE_WINDOW_MAX: u64 = 512
+/// Safety bounds on byte-level account diff hunks so huge zero-initialized accounts stay compact in JSON.
+priv const TRACE_DIFF_HUNKS_MAX: u64 = 64
+priv const TRACE_DIFF_HUNK_BYTES_MAX: u64 = 4_096
+
+// ============================================================================
+// 1. Complete sBPF v0–v3 Disassembler & Murmur3 Syscall Hash Lookup
+// ============================================================================
+
+/// Maps a pure-syscall table index (`1..=13` from `svm/pure.blood`) to its exact Solana syscall name.
+pub fn pure_syscall_name(which: u64) -> str {
+    match which {
+        1 => "sol_memcpy_",
+        2 => "sol_memmove_",
+        3 => "sol_memset_",
+        4 => "sol_memcmp_",
+        5 => "sol_sha256",
+        6 => "sol_keccak256",
+        7 => "sol_create_program_address",
+        8 => "sol_try_find_program_address",
+        9 => "sol_curve_validate_point",
+        10 => "sol_curve_group_op",
+        11 => "sol_curve_multiscalar_mul",
+        12 => "sol_alloc_free_",
+        13 => "sol_sha512",
+        _ => "unknown_pure_syscall",
+    }
+}
+
+/// Maps a Solana murmur3 syscall hash back to its exact syscall name, or `None` if unknown.
+pub fn syscall_name(hash: u32) -> Option<str> {
+    match hash {
+        // Pure syscalls (`svm/pure.blood`)
+        0x717cc4a3 => .Some("sol_memcpy_"),
+        0x434371f8 => .Some("sol_memmove_"),
+        0x3770fb22 => .Some("sol_memset_"),
+        0x5fdcde31 => .Some("sol_memcmp_"),
+        0x11f49d86 => .Some("sol_sha256"),
+        0xd7793abb => .Some("sol_keccak256"),
+        0x9377323c => .Some("sol_create_program_address"),
+        0x48504a38 => .Some("sol_try_find_program_address"),
+        0xaa2607ca => .Some("sol_curve_validate_point"),
+        0xdd1c41a6 => .Some("sol_curve_group_op"),
+        0x60a40880 => .Some("sol_curve_multiscalar_mul"),
+        0x83f00e8f => .Some("sol_alloc_free_"),
+        0x9229cdcc => .Some("sol_sha512"),
+        // Host syscalls (`svm/syscalls.blood` & `svm/elf.blood`)
+        0xb6fc1a11 => .Some("abort"),
+        0x686093bb => .Some("sol_panic_"),
+        0x207559bd => .Some("sol_log_"),
+        0x5c2a3178 => .Some("sol_log_64_"),
+        0x7ef088ca => .Some("sol_log_pubkey"),
+        0x52ba5096 => .Some("sol_log_compute_units_"),
+        0x7317b434 => .Some("sol_log_data"),
+        0xa22b9c85 => .Some("sol_invoke_signed_c"),
+        0xd7449092 => .Some("sol_invoke_signed_rust"),
+        0xa226d3eb => .Some("sol_set_return_data"),
+        0x5d2245e4 => .Some("sol_get_return_data"),
+        0xd56b5fe9 => .Some("sol_get_clock_sysvar"),
+        0x23a29a61 => .Some("sol_get_epoch_schedule_sysvar"),
+        0xbf7188f6 => .Some("sol_get_rent_sysvar"),
+        0x188a0031 => .Some("sol_get_last_restart_slot"),
+        0xfdba2b3b => .Some("sol_get_epoch_rewards_sysvar"),
+        0x13c1b505 => .Some("sol_get_sysvar"),
+        0x5be92f4a => .Some("sol_get_epoch_stake"),
+        0xadb8efc8 => .Some("sol_get_processed_sibling_instruction"),
+        0x85532d94 => .Some("sol_get_stack_height"),
+        0x17e40350 => .Some("sol_secp256k1_recover"),
+        0x080c98b0 => .Some("sol_curve_decompress"),
+        0xf111a47e => .Some("sol_curve_pairing_map"),
+        0xae0c318b => .Some("sol_alt_bn128_group_op"),
+        0x334fd5ed => .Some("sol_alt_bn128_compression"),
+        0xc4947c21 => .Some("sol_poseidon"),
+        _ => {
+            if hash == syscall("sol_blake3") { return .Some("sol_blake3") }
+            if hash == syscall("sol_big_mod_exp") { return .Some("sol_big_mod_exp") }
+            if hash == syscall("sol_remaining_compute_units") { return .Some("sol_remaining_compute_units") }
+            if hash == syscall("sol_get_fees_sysvar") { return .Some("sol_get_fees_sysvar") }
+            .None
+        },
+    }
+}
+
+/// Returns the exact Solana syscall name for `hash`, or `"syscall_0x<hex>"` if unknown.
+pub fn host_syscall_name(hash: u32) -> str {
+    match syscall_name(hash) {
+        .Some(name) => name,
+        .None => "syscall_0x${std.text.fmt_hex_u64(hash.to_u64(), 8)}",
+    }
+}
+
+priv fn fmt_signed_off(off: i64) -> str {
+    if off >= 0 { "+$off" } else { "$off" }
+}
+
+priv fn fmt_mem_operand(reg: u64, off: i64) -> str {
+    if off == 0 {
+        "[r$reg]"
+    } else if off > 0 {
+        "[r$reg+$off]"
+    } else {
+        "[r$reg$off]"
+    }
+}
+
+priv fn fmt_jmp_target(pc: u64, off: i64) -> str {
+    let target = (pc.to_i64() + 1 + off)
+    "${fmt_signed_off(off)} (pc=$target)"
+}
+
+/// Disassembles one lowered `Program.text` instruction word at `pc` (`next_w` used for 128-bit `LDDW`).
+/// Covers 100% of sBPF v0–v3 lowered opcodes in `svm/machine.blood` and `svm/elf.blood`.
+@overflow(wrap)
+pub fn disasm_lowered_word(w: u64, next_w: u64, pc: u64) -> str {
+    let op = w.to_u8()
+    let d = (w >> 8) & 15
+    let s = (w >> 12) & 15
+    let off = ((w << 32).to_i64() >> 48)
+    let imm_i = (w.to_i64() >> 32)
+    let imm_u = (w >> 32)
+
+    match op {
+        // Memory loads & stores
+        LDDW => {
+            let imm64 = (w >> 32) | (next_w & 0xffffffff00000000)
+            "lddw r$d, 0x${std.text.fmt_hex_u64(imm64, 1)}"
+        },
+        LD1 => "ldxb r$d, ${fmt_mem_operand(s, off)}",
+        LD2 => "ldxh r$d, ${fmt_mem_operand(s, off)}",
+        LD4 => "ldxw r$d, ${fmt_mem_operand(s, off)}",
+        LD8 => "ldxdw r$d, ${fmt_mem_operand(s, off)}",
+        ST1K => "stb ${fmt_mem_operand(d, off)}, $imm_i",
+        ST2K => "sth ${fmt_mem_operand(d, off)}, $imm_i",
+        ST4K => "stw ${fmt_mem_operand(d, off)}, $imm_i",
+        ST8K => "stdw ${fmt_mem_operand(d, off)}, $imm_i",
+        ST1 => "stxb ${fmt_mem_operand(d, off)}, r$s",
+        ST2 => "stxh ${fmt_mem_operand(d, off)}, r$s",
+        ST4 => "stxw ${fmt_mem_operand(d, off)}, r$s",
+        ST8 => "stxdw ${fmt_mem_operand(d, off)}, r$s",
+
+        // 64-bit ALU
+        ADD64K => "add64 r$d, $imm_i",
+        ADD64 => "add64 r$d, r$s",
+        SUB64K => "sub64 r$d, $imm_i",
+        SUB64 => "sub64 r$d, r$s",
+        RSUB64K => "rsub64 r$d, $imm_i",
+        MUL64K => "mul64 r$d, $imm_i",
+        MUL64 => "mul64 r$d, r$s",
+        DIV64K => "div64 r$d, $imm_i",
+        DIV64 => "div64 r$d, r$s",
+        UDIV64K => "udiv64 r$d, $imm_u",
+        MOD64K => "mod64 r$d, $imm_i",
+        MOD64 => "mod64 r$d, r$s",
+        UREM64K => "urem64 r$d, $imm_u",
+        OR64K => "or64 r$d, $imm_i",
+        OR64 => "or64 r$d, r$s",
+        AND64K => "and64 r$d, $imm_i",
+        AND64 => "and64 r$d, r$s",
+        XOR64K => "xor64 r$d, $imm_i",
+        XOR64 => "xor64 r$d, r$s",
+        MOV64K => "mov64 r$d, $imm_i",
+        MOV64 => "mov64 r$d, r$s",
+        LSH64K => "lsh64 r$d, ${imm_u & 63}",
+        LSH64 => "lsh64 r$d, r$s",
+        RSH64K => "rsh64 r$d, ${imm_u & 63}",
+        RSH64 => "rsh64 r$d, r$s",
+        ARSH64K => "arsh64 r$d, ${imm_u & 63}",
+        ARSH64 => "arsh64 r$d, r$s",
+        NEG64 => "neg64 r$d",
+        HOR64K => "hor64 r$d, 0x${std.text.fmt_hex_u64(imm_u, 1)}",
+        UHMULK => "uhmul64 r$d, $imm_u",
+        UHMUL => "uhmul64 r$d, r$s",
+        SHMULK => "shmul64 r$d, $imm_i",
+        SHMUL => "shmul64 r$d, r$s",
+        SDIV64K => "sdiv64 r$d, $imm_i",
+        SDIV64 => "sdiv64 r$d, r$s",
+        SREM64K => "srem64 r$d, $imm_i",
+        SREM64 => "srem64 r$d, r$s",
+
+        // 32-bit ALU
+        ADD32K => "add32 r$d, $imm_i",
+        ADD32 => "add32 r$d, r$s",
+        ADDU32K => "addu32 r$d, $imm_u",
+        ADDU32 => "addu32 r$d, r$s",
+        SUB32K => "sub32 r$d, $imm_i",
+        SUB32 => "sub32 r$d, r$s",
+        SUBU32 => "subu32 r$d, r$s",
+        RSUBU32K => "rsubu32 r$d, $imm_u",
+        MUL32K => "mul32 r$d, $imm_i",
+        MUL32 => "mul32 r$d, r$s",
+        MULU32K => "mulu32 r$d, $imm_u",
+        MULU32 => "mulu32 r$d, r$s",
+        DIV32K => "div32 r$d, $imm_u",
+        DIV32 => "div32 r$d, r$s",
+        MOD32K => "mod32 r$d, $imm_u",
+        MOD32 => "mod32 r$d, r$s",
+        SDIV32K => "sdiv32 r$d, $imm_i",
+        SDIV32 => "sdiv32 r$d, r$s",
+        SREM32K => "srem32 r$d, $imm_i",
+        SREM32 => "srem32 r$d, r$s",
+        OR32K => "or32 r$d, $imm_u",
+        OR32 => "or32 r$d, r$s",
+        AND32K => "and32 r$d, $imm_u",
+        AND32 => "and32 r$d, r$s",
+        XOR32K => "xor32 r$d, $imm_u",
+        XOR32 => "xor32 r$d, r$s",
+        MOV32K => "mov32 r$d, $imm_u",
+        MOV32 => "mov32 r$d, r$s",
+        MOVS32 => "movs32 r$d, r$s",
+        LSH32K => "lsh32 r$d, ${imm_u & 31}",
+        LSH32 => "lsh32 r$d, r$s",
+        RSH32K => "rsh32 r$d, ${imm_u & 31}",
+        RSH32 => "rsh32 r$d, r$s",
+        ARSH32K => "arsh32 r$d, ${imm_u & 31}",
+        ARSH32 => "arsh32 r$d, r$s",
+        NEG32 => "neg32 r$d",
+
+        // Byte-swap
+        LE16 => "le16 r$d",
+        LE32 => "le32 r$d",
+        LE64 => "le64 r$d",
+        BE16 => "be16 r$d",
+        BE32 => "be32 r$d",
+        BE64 => "be64 r$d",
+
+        // 64-bit Jumps
+        JA => "ja ${fmt_jmp_target(pc, off)}",
+        JEQK => "jeq r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JEQ => "jeq r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JNEK => "jne r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JNE => "jne r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JGTK => "jgt r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JGT => "jgt r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JGEK => "jge r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JGE => "jge r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JLTK => "jlt r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JLT => "jlt r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JLEK => "jle r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JLE => "jle r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSETK => "jset r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSET => "jset r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSGTK => "jsgt r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSGT => "jsgt r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSGEK => "jsge r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSGE => "jsge r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSLTK => "jslt r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSLT => "jslt r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSLEK => "jsle r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSLE => "jsle r$d, r$s, ${fmt_jmp_target(pc, off)}",
+
+        // 32-bit Jumps (sBPF v3)
+        JEQ32K => "jeq32 r$d, $imm_u, ${fmt_jmp_target(pc, off)}",
+        JEQ32 => "jeq32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JNE32K => "jne32 r$d, $imm_u, ${fmt_jmp_target(pc, off)}",
+        JNE32 => "jne32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JGT32K => "jgt32 r$d, $imm_u, ${fmt_jmp_target(pc, off)}",
+        JGT32 => "jgt32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JGE32K => "jge32 r$d, $imm_u, ${fmt_jmp_target(pc, off)}",
+        JGE32 => "jge32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JLT32K => "jlt32 r$d, $imm_u, ${fmt_jmp_target(pc, off)}",
+        JLT32 => "jlt32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JLE32K => "jle32 r$d, $imm_u, ${fmt_jmp_target(pc, off)}",
+        JLE32 => "jle32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSET32K => "jset32 r$d, $imm_u, ${fmt_jmp_target(pc, off)}",
+        JSET32 => "jset32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSGT32K => "jsgt32 r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSGT32 => "jsgt32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSGE32K => "jsge32 r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSGE32 => "jsge32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSLT32K => "jslt32 r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSLT32 => "jslt32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+        JSLE32K => "jsle32 r$d, $imm_i, ${fmt_jmp_target(pc, off)}",
+        JSLE32 => "jsle32 r$d, r$s, ${fmt_jmp_target(pc, off)}",
+
+        // Calls, syscalls, exit, and sentinels
+        CALL => "call pc=$imm_u",
+        CALLX => "callx r$s",
+        EXIT => "exit",
+        PURE => "syscall ${pure_syscall_name(imm_u)}",
+        HOST => "syscall ${host_syscall_name(imm_u.to_u32())}",
+        BEHIND => "<end-of-text>",
+        _ => "invalid 0x${std.text.fmt_hex_u64(op.to_u64(), 2)}",
+    }
+}
+
+/// Disassembles a raw (unlowered) sBPF v0–v3 instruction word using `elf_operation` rules from `svm/elf.blood`.
+@overflow(wrap)
+pub fn disasm_raw_word(raw_w: u64, next_w: u64, version: u64, pc: u64) -> str {
+    let raw_op = raw_w.to_u8()
+    let d = (raw_w >> 8) & 15
+    let s = (raw_w >> 12) & 15
+    let imm_u = raw_w >> 32
+    let op = elf_operation(raw_op, version, imm_u)
+    if op == NOTHING {
+        return "invalid 0x${std.text.fmt_hex_u64(raw_op.to_u64(), 2)}"
+    }
+    if op == CALL {
+        let h = imm_u.to_u32()
+        if version < 3 || s == 0 {
+            if syscall_name(h) is .Some(name) { return "syscall $name" }
+            if version < 3 { return "call 0x${std.text.fmt_hex_u64(h.to_u64(), 8)}" }
+            return "syscall syscall_0x${std.text.fmt_hex_u64(h.to_u64(), 8)}"
+        }
+        let target = pc.to_i64() + 1 + h.to_i32().to_i64()
+        return "call pc=$target"
+    }
+    if op == CALLX {
+        let reg = if version < 2 { imm_u } else if version == 2 { s } else { d }
+        return "callx r$reg"
+    }
+    let lowered = (raw_w & 0xffffffffffffff00) | op.to_u64()
+    disasm_lowered_word(lowered, next_w, pc)
+}
+
+/// Disassembles every instruction in a lowered `Program` into `(pc, disasm)` pairs.
+pub fn disasm_program(program: Program) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let n = if program.text.len() > 0 { program.text.len() - 1 } else { 0 }
+    let pc: u64 = 0
+    while pc < n {
+        let w = program.text[pc]
+        let next_w = if pc + 1 < program.text.len() { program.text[pc + 1] } else { 0 }
+        out.push((pc, disasm_lowered_word(w, next_w, pc)))
+        pc += if w.to_u8() == LDDW { 2 } else { 1 }
+    }
+    out
+}
+
+// ============================================================================
+// 2. Trace Data Structures & Zero-Alloc Step Ring Recorder
+// ============================================================================
+
+/// Configuration for `Bank.trace_transaction` and `svm trace`.
+@derive(Copy)
+pub struct TraceConfig {
+    /// Optional inclusive start step for `[from..to]` capture; `None` captures up to `max_steps` ending at Fault/exit.
+    window_from: Option<u64>
+    /// Optional exclusive end step for `[from..to]` capture (clamped to `from + max_steps`).
+    window_to: Option<u64>
+    /// Maximum step records retained (hard-capped at `TRACE_WINDOW_MAX = 512`).
+    max_steps: u64
+}
+
+pub fn TraceConfig.default() -> TraceConfig {
+    TraceConfig { window_from: .None, window_to: .None, max_steps: TRACE_WINDOW_MAX }
+}
+
+pub fn TraceConfig.window(from: u64, to: u64) -> TraceConfig {
+    TraceConfig { window_from: .Some(from), window_to: .Some(to), max_steps: TRACE_WINDOW_MAX }
+}
+
+/// Single memory load or store observed on an sBPF instruction.
+@derive(Copy, Eq)
+pub struct MemOp {
+    write: bool
+    addr: u64
+    size: u64
+    value: u64
+}
+
+/// Compact unformatted step record kept in the bounded 512-entry ring during `Machine.run_traced`
+/// (zero string allocations while executing hot loops).
+priv struct RawTraceStep {
+    step: u64
+    program: Key
+    cpi_depth: u64
+    call_depth: u64
+    pc: u64
+    word: u64
+    next_word: u64
+    regs: [u64; 11]
+    cu_left: u64
+    mem_op: Option<MemOp>
+}
+
+/// One decoded step-through instruction trace entry emitted in `TraceResult`.
+pub struct TraceStep {
+    step: u64
+    program: Key
+    cpi_depth: u64
+    call_depth: u64
+    pc: u64
+    disasm: str
+    regs: [u64; 11]
+    cu_left: u64
+    mem_op: Option<MemOp>
+}
+
+/// Deterministic CU flamegraph span (`entrypoint`, `fn`, `syscall`, or `native`).
+pub struct CuSpan {
+    id: u64
+    parent_id: Option<u64>
+    program: Key
+    kind: str
+    label: str
+    pc: u64
+    depth: u64
+    cu_total: u64
+    cu_self: u64
+    insns: u64
+}
+
+/// Open flamegraph span frame on the recorder stack.
+priv struct OpenCuSpan {
+    id: u64
+    left_at_enter: u64
+    child_cu: u64
+}
+
+/// One node in the transaction CPI call tree (top-level instruction or nested inner CPI).
+pub struct CpiNode {
+    id: u64
+    parent_id: Option<u64>
+    ix_index: u64
+    program: Key
+    depth: u64
+    cu_before: u64
+    cu_after: u64
+    err: Option<str>
+    logs: Vec<str>
+    return_data: Option<(Key, Vec<u8>)>
+    children: Vec<u64>
+}
+
+/// One contiguous changed byte slice within an account's data buffer.
+pub struct ByteSliceDiff {
+    offset: u64
+    before: Vec<u8>
+    after: Vec<u8>
+}
+
+/// Byte-level pre/post diff for one modified `Held` account.
+pub struct AccountDiff {
+    key: Key
+    writable: bool
+    lamports_before: u64
+    lamports_after: u64
+    owner_before: Key
+    owner_after: Key
+    executable_before: bool
+    executable_after: bool
+    data_len_before: u64
+    data_len_after: u64
+    changed_slices: Vec<ByteSliceDiff>
+    slices_truncated: bool
+}
+
+/// Fault metadata captured when an sBPF VM faults during traced execution.
+pub struct TraceFault {
+    program: Key
+    step: u64
+    pc: u64
+    why: Fault
+    message: str
+    inside_syscall: bool
+}
+
+/// Complete structured output of `Bank.trace_transaction`.
+pub struct TraceResult {
+    ok: bool
+    refusal: Option<Refusal>
+    units_consumed: u64
+    loaded_size: u64
+    total_steps: u64
+    fault: Option<TraceFault>
+    logs: Vec<str>
+    return_data: Option<(Key, Vec<u8>)>
+    cpi_nodes: Vec<CpiNode>
+    cpi_roots: Vec<u64>
+    flamegraph: Vec<CuSpan>
+    steps: Vec<TraceStep>
+    account_diffs: Vec<AccountDiff>
+}
+
+/// Mutable runtime collector attached exclusively to `Run.tracer` during opt-in traced runs.
+pub struct TraceRecorder {
+    window_from: Option<u64>
+    window_to_eff: u64
+    cap: u64
+    total_steps: u64
+    ring: Vec<RawTraceStep>
+    ring_head: u64
+    range_steps: Vec<RawTraceStep>
+    spans: Vec<CuSpan>
+    span_stack: Vec<OpenCuSpan>
+    cpi_nodes: Vec<CpiNode>
+    cpi_roots: Vec<u64>
+    cpi_stack: Vec<u64>
+    cur_ix_index: u64
+    cur_program: Key
+    cur_cpi_depth: u64
+    fault: Option<TraceFault>
+}
+
+pub fn TraceRecorder.new(cfg: TraceConfig) -> TraceRecorder {
+    let cap = less(if cfg.max_steps == 0 { TRACE_WINDOW_MAX } else { cfg.max_steps }, TRACE_WINDOW_MAX)
+    let window_to_eff: u64 = match cfg.window_from {
+        .Some(from) => {
+            let max_end = from.saturating_add(cap)
+            match cfg.window_to {
+                .Some(to) => less(to, max_end),
+                .None => max_end,
+            }
+        },
+        .None => 0,
+    }
+    TraceRecorder {
+        window_from: cfg.window_from,
+        window_to_eff,
+        cap,
+        total_steps: 0,
+        ring: Vec.with_capacity(if cfg.window_from is .None { cap } else { 0 }),
+        ring_head: 0,
+        range_steps: [],
+        spans: [],
+        span_stack: [],
+        cpi_nodes: [],
+        cpi_roots: [],
+        cpi_stack: [],
+        cur_ix_index: 0,
+        cur_program: SYSTEM,
+        cur_cpi_depth: 0,
+        fault: .None,
+    }
+}
+
+/// Records one raw instruction step into either the explicit `[from..to]` range or the 512-step fault ring.
+pub fn TraceRecorder.record_step(
+    mut tr: TraceRecorder,
+    call_depth: u64,
+    pc: u64,
+    word: u64,
+    next_word: u64,
+    regs: [u64; 11],
+    cu_left: u64,
+    mem_op: Option<MemOp>,
+) {
+    let step = tr.total_steps
+    tr.total_steps += 1
+    if tr.span_stack.len() > 0 {
+        let top_id = tr.span_stack[tr.span_stack.len() - 1].id
+        tr.spans[top_id].insns += 1
+    }
+    if tr.cap == 0 { return }
+    let entry = RawTraceStep {
+        step,
+        program: tr.cur_program,
+        cpi_depth: tr.cur_cpi_depth,
+        call_depth,
+        pc,
+        word,
+        next_word,
+        regs,
+        cu_left,
+        mem_op,
+    }
+    match tr.window_from {
+        .Some(from) => {
+            if step >= from && step < tr.window_to_eff {
+                tr.range_steps.push(move entry)
+            }
+        },
+        .None => {
+            if tr.ring.len() < tr.cap {
+                tr.ring.push(move entry)
+            } else {
+                tr.ring[tr.ring_head] = move entry
+                tr.ring_head = (tr.ring_head + 1) % tr.cap
+            }
+        },
+    }
+}
+
+/// Opens a new CU flamegraph span as a child of the current top span on `tr.span_stack`.
+pub fn TraceRecorder.push_span(
+    mut tr: TraceRecorder,
+    program: Key,
+    kind: str,
+    label: str,
+    pc: u64,
+    left_at_enter: u64,
+) -> u64 {
+    let id = tr.spans.len()
+    let depth = tr.span_stack.len()
+    let parent_id: Option<u64> = if depth > 0 { .Some(tr.span_stack[depth - 1].id) } else { .None }
+    tr.spans.push(CuSpan {
+        id,
+        parent_id,
+        program,
+        kind: kind.clone(),
+        label: label.clone(),
+        pc,
+        depth,
+        cu_total: 0,
+        cu_self: 0,
+        insns: 0,
+    })
+    tr.span_stack.push(OpenCuSpan { id, left_at_enter, child_cu: 0 })
+    id
+}
+
+/// Records an atomic leaf syscall span (used for inline `PURE` syscalls inside `Machine.run_traced`).
+pub fn TraceRecorder.record_leaf_span(
+    mut tr: TraceRecorder,
+    program: Key,
+    kind: str,
+    label: str,
+    pc: u64,
+    cu_cost: u64,
+) {
+    let id = tr.spans.len()
+    let depth = tr.span_stack.len()
+    let parent_id: Option<u64> = if depth > 0 { .Some(tr.span_stack[depth - 1].id) } else { .None }
+    tr.spans.push(CuSpan {
+        id,
+        parent_id,
+        program,
+        kind: kind.clone(),
+        label: label.clone(),
+        pc,
+        depth,
+        cu_total: cu_cost,
+        cu_self: cu_cost,
+        insns: 0,
+    })
+    if depth > 0 {
+        tr.span_stack[depth - 1].child_cu += cu_cost
+    }
+}
+
+/// Closes the top flamegraph span (updating `cu_total`, `cu_self`, and rolling up into its parent's `child_cu`).
+pub fn TraceRecorder.pop_span(mut tr: TraceRecorder, left_now: u64) {
+    let len = tr.span_stack.len()
+    if len == 0 { return }
+    let frame = tr.span_stack[len - 1]
+    tr.span_stack.truncate(len - 1)
+    let total = frame.left_at_enter.saturating_sub(left_now)
+    let self_cu = total.saturating_sub(frame.child_cu)
+    tr.spans[frame.id].cu_total = total
+    tr.spans[frame.id].cu_self = self_cu
+    if tr.span_stack.len() > 0 {
+        let p = tr.span_stack.len() - 1
+        tr.span_stack[p].child_cu += total
+    }
+}
+
+/// Unwinds any open spans down to stack depth `target_depth` (used on VM fault or exit).
+pub fn TraceRecorder.unwind_spans_to(mut tr: TraceRecorder, target_depth: u64, left_now: u64) {
+    while tr.span_stack.len() > target_depth {
+        tr.pop_span(left_now)
+    }
+}
+
+/// Opens a new `CpiNode` on entry to an instruction or nested CPI.
+pub fn TraceRecorder.push_cpi(mut tr: TraceRecorder, program: Key, depth: u64, cu_before: u64) -> u64 {
+    let id = tr.cpi_nodes.len()
+    let parent_id: Option<u64> = if tr.cpi_stack.len() > 0 {
+        .Some(tr.cpi_stack[tr.cpi_stack.len() - 1])
+    } else {
+        .None
+    }
+    tr.cpi_nodes.push(CpiNode {
+        id,
+        parent_id,
+        ix_index: tr.cur_ix_index,
+        program,
+        depth,
+        cu_before,
+        cu_after: cu_before,
+        err: .None,
+        logs: [],
+        return_data: .None,
+        children: [],
+    })
+    match parent_id {
+        .Some(pid) => tr.cpi_nodes[pid].children.push(id),
+        .None => tr.cpi_roots.push(id),
+    }
+    tr.cpi_stack.push(id)
+    tr.cur_program = program
+    tr.cur_cpi_depth = depth
+    id
+}
+
+/// Closes the active `CpiNode` on exit from an instruction or nested CPI.
+pub fn TraceRecorder.pop_cpi(
+    mut tr: TraceRecorder,
+    id: u64,
+    cu_after: u64,
+    move err: Option<str>,
+    move return_data: Option<(Key, Vec<u8>)>,
+) {
+    if id < tr.cpi_nodes.len() {
+        tr.cpi_nodes[id].cu_after = cu_after
+        tr.cpi_nodes[id].err = move err
+        tr.cpi_nodes[id].return_data = move return_data
+    }
+    if tr.cpi_stack.len() > 0 {
+        let _ = tr.cpi_stack.try_pop()
+    }
+    if tr.cpi_stack.len() > 0 {
+        let pid = tr.cpi_stack[tr.cpi_stack.len() - 1]
+        tr.cur_program = tr.cpi_nodes[pid].program
+        tr.cur_cpi_depth = tr.cpi_nodes[pid].depth
+    } else {
+        tr.cur_program = SYSTEM
+        tr.cur_cpi_depth = 0
+    }
+}
+
+/// Appends one log line to the currently executing `CpiNode` (if any).
+pub fn TraceRecorder.push_log_line(mut tr: TraceRecorder, line: [u8]) {
+    if tr.cpi_stack.len() == 0 { return }
+    let id = tr.cpi_stack[tr.cpi_stack.len() - 1]
+    tr.cpi_nodes[id].logs.push(std.text.from_utf8_lossy(line))
+}
+
+/// Materializes all retained raw step records into chronological `TraceStep` values with decoded disassembly.
+pub fn TraceRecorder.materialize_steps(tr: TraceRecorder) -> Vec<TraceStep> {
+    let out: Vec<TraceStep> = []
+    match tr.window_from {
+        .Some(_) => {
+            for s in tr.range_steps {
+                out.push(TraceStep {
+                    step: s.step,
+                    program: s.program,
+                    cpi_depth: s.cpi_depth,
+                    call_depth: s.call_depth,
+                    pc: s.pc,
+                    disasm: disasm_lowered_word(s.word, s.next_word, s.pc),
+                    regs: s.regs,
+                    cu_left: s.cu_left,
+                    mem_op: s.mem_op,
+                })
+            }
+        },
+        .None => {
+            let n = tr.ring.len()
+            for i in 0..n {
+                let idx = (tr.ring_head + i) % n
+                let s: view RawTraceStep = tr.ring[idx]
+                out.push(TraceStep {
+                    step: s.step,
+                    program: s.program,
+                    cpi_depth: s.cpi_depth,
+                    call_depth: s.call_depth,
+                    pc: s.pc,
+                    disasm: disasm_lowered_word(s.word, s.next_word, s.pc),
+                    regs: s.regs,
+                    cu_left: s.cu_left,
+                    mem_op: s.mem_op,
+                })
+            }
+        },
+    }
+    out
+}
+
+// ============================================================================
+// 3. Byte-Level Pre/Post `Held` Account Diffs
+// ============================================================================
+
+priv struct PreHeldSnap {
+    key: Key
+    writable: bool
+    owner: Key
+    lamports: u64
+    executable: bool
+    data: Vec<u8>
+}
+
+/// Computes contiguous changed byte slices between `before` and `after` (with bounded output size).
+pub fn compute_byte_diffs(before: [u8], after: [u8]) -> (Vec<ByteSliceDiff>, bool) {
+    let hunks: Vec<ByteSliceDiff> = []
+    let truncated = false
+    let max_len = more(before.len(), after.len())
+    let i: u64 = 0
+    while i < max_len {
+        let same = i < before.len() && i < after.len() && before[i] == after[i]
+        if same {
+            i += 1
+            continue
+        }
+        if hunks.len() >= TRACE_DIFF_HUNKS_MAX {
+            truncated = true
+            break
+        }
+        let start = i
+        while i < max_len {
+            let s = i < before.len() && i < after.len() && before[i] == after[i]
+            if s { break }
+            i += 1
+            if i - start >= TRACE_DIFF_HUNK_BYTES_MAX {
+                truncated = true
+                break
+            }
+        }
+        let b_end = less(i, before.len())
+        let a_end = less(i, after.len())
+        let b_slice: Vec<u8> = if start < b_end { before[start..b_end].to_vec() } else { [] }
+        let a_slice: Vec<u8> = if start < a_end { after[start..a_end].to_vec() } else { [] }
+        hunks.push(ByteSliceDiff { offset: start, before: move b_slice, after: move a_slice })
+    }
+    (move hunks, truncated)
+}
+
+priv fn build_account_diffs(pre: [PreHeldSnap], held: [Held]) -> Vec<AccountDiff> {
+    let diffs: Vec<AccountDiff> = []
+    let n = less(pre.len(), held.len())
+    for i in 0..n {
+        let p: view PreHeldSnap = pre[i]
+        let h: view Held = held[i]
+        if p.key == INSTRUCTIONS { continue }
+        let (slices, trunc) = compute_byte_diffs(p.data, h.data)
+        let changed = p.lamports != h.lamports
+            || p.owner != h.owner
+            || p.executable != h.executable
+            || p.data.len() != h.data.len()
+            || !slices.is_empty()
+        if !changed { continue }
+        diffs.push(AccountDiff {
+            key: p.key,
+            writable: p.writable,
+            lamports_before: p.lamports,
+            lamports_after: h.lamports,
+            owner_before: p.owner,
+            owner_after: h.owner,
+            executable_before: p.executable,
+            executable_after: h.executable,
+            data_len_before: p.data.len(),
+            data_len_after: h.data.len(),
+            changed_slices: move slices,
+            slices_truncated: trunc,
+        })
+    }
+    diffs
+}
+
+// ============================================================================
+// 4. `Bank.trace_transaction` — Pure Opt-In Time-Travel Execution
+// ============================================================================
+
+priv fn empty_trace_result(refusal: Option<Refusal>) -> TraceResult {
+    TraceResult {
+        ok: refusal is .None,
+        refusal,
+        units_consumed: 0,
+        loaded_size: 0,
+        total_steps: 0,
+        fault: .None,
+        logs: [],
+        return_data: .None,
+        cpi_nodes: [],
+        cpi_roots: [],
+        flamegraph: [],
+        steps: [],
+        account_diffs: [],
+    }
+}
+
+/// Runs a transaction under the full opt-in time-travel debugger without mutating `b.store` or `b`.
+pub fn Bank.trace_transaction(mut b: Bank, raw: [u8], cfg: TraceConfig) -> TraceResult {
+    let was_generous = b.generous
+    let was_logging = b.logging
+    let was_spent = b.spent
+    let was_patience = b.patience
+    b.generous = false
+    b.logging = true
+    b.spent = 0
+    b.patience = 0
+
+    let res = b.trace_transaction_inner(raw, cfg)
+
+    b.generous = was_generous
+    b.logging = was_logging
+    b.spent = was_spent
+    b.patience = was_patience
+    res
+}
+
+priv fn Bank.trace_transaction_inner(mut b: Bank, raw: [u8], cfg: TraceConfig) -> TraceResult {
+    let prep = match b.sim_prepare(raw) {
+        .Ok(p) => move p,
+        .Err(sim) => return empty_trace_result(sim.refusal),
+    }
+    let t = move prep.t
+    let terms = prep.terms
+    let fee = prep.fee
+
+    let g = Guesses { rich: false, looked: false, purses: [], units: terms.units, sums: [], prices: [] }
+    let r = Run {
+        held: Vec.with_capacity<Held>(t.keys.len()),
+        left: terms.units,
+        heap: terms.heap,
+        stack: [],
+        trace: [],
+        surplus: (0, 0),
+        growth: 0,
+        answer: [],
+        answerer: SYSTEM,
+        watched: b.watched.clone(),
+        events: [],
+        nonce: b.nonce,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: true,
+        log: [],
+        log_most: b.log_most,
+        logged: 0,
+        full: false,
+        tracer: .Some(TraceRecorder.new(cfg)),
+    }
+    let size = r.load(mut b.store, t, raw, g)
+
+    // Snapshot pre-execution `Held` state BEFORE fee deduction so all diffs are captured accurately.
+    let pre: Vec<PreHeldSnap> = Vec.with_capacity(r.held.len())
+    for i in 0..r.held.len() {
+        let h: view Held = r.held[i]
+        pre.push(PreHeldSnap {
+            key: h.key,
+            writable: h.writable,
+            owner: h.owner,
+            lamports: h.lamports,
+            executable: h.executable,
+            data: h.data.clone(),
+        })
+    }
+
+    let refusal = r.charge_payer(b.store, fee)
+    if refusal is .None && size > terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
+    if refusal is .None { refusal = r.check_programs(t) }
+    let ran = refusal is .None
+    if ran {
+        let book: u64 = r.find(INSTRUCTIONS)
+        for i in 0..t.orders.len() {
+            if r.tracer.take() is .Some(tr) {
+                tr.cur_ix_index = i
+                r.tracer = .Some(move tr)
+            }
+            let order = t.orders[i]
+            let roles = Vec.with_capacity<Role>(order.count)
+            for k in 0..order.count {
+                let index = raw[order.accounts + k].to_u64()
+                let first = k
+                for before in 0..k { if roles[before].index == index { first = before; break } }
+                roles.push(Role { index, signer: index < t.signers, writable: t.writable[index], first })
+            }
+            if book != NO_PLACE {
+                let at = r.held[book].data.len() - 2
+                r.held[book].data.put_u16_le(at, i.to_u16())
+            }
+            let id = t.keys[order.program]
+            if id == ED25519 || id == SECP256K1 || id == SECP256R1 {
+                r.trace.push(Traced { program: order.program, height: 0, caller: NO_PLACE, roles: move roles, data: raw[order.data..order.data + order.length].to_vec() })
+                continue
+            }
+            let ended = r.step(b.store, order.program, move roles, raw[order.data..order.data + order.length].to_vec(), NO_PLACE)
+            if ended is .Some(why) {
+                refusal = .Some(Refusal.Instruction { index: i, why })
+                break
+            }
+        }
+    }
+    if refusal is .None { refusal = r.check_rent(b.store) }
+
+    let account_diffs = build_account_diffs(pre, r.held)
+    let units_consumed = if ran { terms.units.saturating_sub(r.left) } else { 0 }
+    let logs = split_sim_logs(r.log)
+    let return_data: Option<(Key, Vec<u8>)> = if r.answer.len() > 0 {
+        .Some((r.answerer, std.mem.take(mut r.answer)))
+    } else {
+        .None
+    }
+    let tr = r.tracer.take() ?? TraceRecorder.new(cfg)
+    let steps = tr.materialize_steps()
+    let total_steps = tr.total_steps
+    let fault = move tr.fault
+    let cpi_nodes = move tr.cpi_nodes
+    let cpi_roots = move tr.cpi_roots
+    let flamegraph = move tr.spans
+
+    // Always restore borrowed account buffers cleanly so `Bank.trace_transaction` is 100% non-mutating.
+    r.restore(mut b.store)
+
+    TraceResult {
+        ok: refusal is .None,
+        refusal,
+        units_consumed,
+        loaded_size: size,
+        total_steps,
+        fault: move fault,
+        logs: move logs,
+        return_data: move return_data,
+        cpi_nodes: move cpi_nodes,
+        cpi_roots: move cpi_roots,
+        flamegraph: move flamegraph,
+        steps: move steps,
+        account_diffs: move account_diffs,
+    }
+}
+
+// ============================================================================
+// 5. JSON Serialization & `svm trace` CLI Driver
+// ============================================================================
+
+priv fn push_hex_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let hex: [u8] = b"0123456789abcdef"
+    for b in bytes {
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 0x0f).to_u64()])
+    }
+}
+
+priv fn push_cpi_tree_node(mut out: std.bytes.Bytes, nodes: [CpiNode], id: u64) {
+    let n: view CpiNode = nodes[id]
+    out.push_str("{\"id\":")
+    out.push_u64(n.id)
+    out.push_str(",\"parent_id\":")
+    match n.parent_id {
+        .Some(pid) => out.push_u64(pid),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"ix_index\":")
+    out.push_u64(n.ix_index)
+    out.push_str(",\"program\":")
+    std.json.push_str(mut out, n.program.text())
+    out.push_str(",\"depth\":")
+    out.push_u64(n.depth)
+    out.push_str(",\"cu_before\":")
+    out.push_u64(n.cu_before)
+    out.push_str(",\"cu_after\":")
+    out.push_u64(n.cu_after)
+    out.push_str(",\"cu_consumed\":")
+    out.push_u64(n.cu_before.saturating_sub(n.cu_after))
+    out.push_str(",\"err\":")
+    match n.err {
+        .Some(msg) => std.json.push_str(mut out, msg),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"logs\":[")
+    for i in 0..n.logs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, n.logs[i])
+    }
+    out.push_str("],\"return_data\":")
+    match n.return_data {
+        .Some(rd) => {
+            out.push_str("{\"program\":")
+            std.json.push_str(mut out, rd.0.text())
+            out.push_str(",\"data_base64\":")
+            std.json.push_str(mut out, std.enc.base64_str(rd.1, .Standard))
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"children\":[")
+    for i in 0..n.children.len() {
+        if i > 0 { out.push_byte(',') }
+        push_cpi_tree_node(mut out, nodes, n.children[i])
+    }
+    out.push_str("]}")
+}
+
+/// Formats a `TraceResult` as structured JSON for `svm trace` stdout.
+pub fn format_trace_json(res: TraceResult) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4_096)
+    out.push_str("{\"ok\":")
+    exp_push_bool(mut out, res.ok)
+    out.push_str(",\"err\":")
+    match res.refusal {
+        .Some(r) => rpc_push_refusal(mut out, r),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"units_consumed\":")
+    out.push_u64(res.units_consumed)
+    out.push_str(",\"loaded_accounts_data_size\":")
+    out.push_u64(res.loaded_size)
+    out.push_str(",\"total_steps\":")
+    out.push_u64(res.total_steps)
+    out.push_str(",\"fault\":")
+    match res.fault {
+        .Some(f) => {
+            out.push_str("{\"program\":")
+            std.json.push_str(mut out, f.program.text())
+            out.push_str(",\"step\":")
+            out.push_u64(f.step)
+            out.push_str(",\"pc\":")
+            out.push_u64(f.pc)
+            out.push_str(",\"inside_syscall\":")
+            exp_push_bool(mut out, f.inside_syscall)
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, f.message)
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"logs\":[")
+    for i in 0..res.logs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, res.logs[i])
+    }
+    out.push_str("],\"return_data\":")
+    match res.return_data {
+        .Some(rd) => {
+            out.push_str("{\"program\":")
+            std.json.push_str(mut out, rd.0.text())
+            out.push_str(",\"data_base64\":")
+            std.json.push_str(mut out, std.enc.base64_str(rd.1, .Standard))
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"cpi_tree\":[")
+    for i in 0..res.cpi_roots.len() {
+        if i > 0 { out.push_byte(',') }
+        push_cpi_tree_node(mut out, res.cpi_nodes, res.cpi_roots[i])
+    }
+    out.push_str("],\"flamegraph\":[")
+    for i in 0..res.flamegraph.len() {
+        if i > 0 { out.push_byte(',') }
+        let sp: view CuSpan = res.flamegraph[i]
+        out.push_str("{\"id\":")
+        out.push_u64(sp.id)
+        out.push_str(",\"parent_id\":")
+        match sp.parent_id {
+            .Some(pid) => out.push_u64(pid),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"program\":")
+        std.json.push_str(mut out, sp.program.text())
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, sp.kind)
+        out.push_str(",\"label\":")
+        std.json.push_str(mut out, sp.label)
+        out.push_str(",\"pc\":")
+        out.push_u64(sp.pc)
+        out.push_str(",\"depth\":")
+        out.push_u64(sp.depth)
+        out.push_str(",\"cu_total\":")
+        out.push_u64(sp.cu_total)
+        out.push_str(",\"cu_self\":")
+        out.push_u64(sp.cu_self)
+        out.push_str(",\"insns\":")
+        out.push_u64(sp.insns)
+        out.push_byte('}')
+    }
+    out.push_str("],\"steps\":[")
+    for i in 0..res.steps.len() {
+        if i > 0 { out.push_byte(',') }
+        let st: view TraceStep = res.steps[i]
+        out.push_str("{\"step\":")
+        out.push_u64(st.step)
+        out.push_str(",\"program\":")
+        std.json.push_str(mut out, st.program.text())
+        out.push_str(",\"cpi_depth\":")
+        out.push_u64(st.cpi_depth)
+        out.push_str(",\"call_depth\":")
+        out.push_u64(st.call_depth)
+        out.push_str(",\"pc\":")
+        out.push_u64(st.pc)
+        out.push_str(",\"disasm\":")
+        std.json.push_str(mut out, st.disasm)
+        out.push_str(",\"regs\":[")
+        for r_i in 0..11 {
+            if r_i > 0 { out.push_byte(',') }
+            out.push_u64(st.regs[r_i])
+        }
+        out.push_str("],\"cu_left\":")
+        out.push_u64(st.cu_left)
+        out.push_str(",\"mem_op\":")
+        match st.mem_op {
+            .Some(mo) => {
+                out.push_str("{\"op\":")
+                std.json.push_str(mut out, if mo.write { "write" } else { "read" })
+                out.push_str(",\"addr\":")
+                out.push_u64(mo.addr)
+                out.push_str(",\"size\":")
+                out.push_u64(mo.size)
+                out.push_str(",\"value\":")
+                out.push_u64(mo.value)
+                out.push_byte('}')
+            },
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"account_diffs\":[")
+    for i in 0..res.account_diffs.len() {
+        if i > 0 { out.push_byte(',') }
+        let d: view AccountDiff = res.account_diffs[i]
+        out.push_str("{\"key\":")
+        std.json.push_str(mut out, d.key.text())
+        out.push_str(",\"writable\":")
+        exp_push_bool(mut out, d.writable)
+        out.push_str(",\"lamports_before\":")
+        out.push_u64(d.lamports_before)
+        out.push_str(",\"lamports_after\":")
+        out.push_u64(d.lamports_after)
+        out.push_str(",\"lamports_delta\":")
+        if d.lamports_after >= d.lamports_before {
+            out.push_u64(d.lamports_after - d.lamports_before)
+        } else {
+            out.push_byte('-')
+            out.push_u64(d.lamports_before - d.lamports_after)
+        }
+        out.push_str(",\"owner_before\":")
+        std.json.push_str(mut out, d.owner_before.text())
+        out.push_str(",\"owner_after\":")
+        std.json.push_str(mut out, d.owner_after.text())
+        out.push_str(",\"executable_before\":")
+        exp_push_bool(mut out, d.executable_before)
+        out.push_str(",\"executable_after\":")
+        exp_push_bool(mut out, d.executable_after)
+        out.push_str(",\"data_len_before\":")
+        out.push_u64(d.data_len_before)
+        out.push_str(",\"data_len_after\":")
+        out.push_u64(d.data_len_after)
+        out.push_str(",\"slices_truncated\":")
+        exp_push_bool(mut out, d.slices_truncated)
+        out.push_str(",\"changed_slices\":[")
+        for j in 0..d.changed_slices.len() {
+            if j > 0 { out.push_byte(',') }
+            let sl: view ByteSliceDiff = d.changed_slices[j]
+            out.push_str("{\"offset\":")
+            out.push_u64(sl.offset)
+            out.push_str(",\"before_hex\":\"")
+            push_hex_bytes(mut out, sl.before)
+            out.push_str("\",\"after_hex\":\"")
+            push_hex_bytes(mut out, sl.after)
+            out.push_str("\"}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+priv fn trace_cli_error(msg: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+priv fn trace_decode_b64(text: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = text
+    match (try std.enc.base64_decode_vec(bytes, .Standard)) {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn trace_decode_hex(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    match (try { out.push_hex_decoded(text)?; true }) {
+        .Ok(_) => .Some(move out),
+        .Err(_) => .None,
+    }
+}
+
+/// Parses `svm trace` stdin JSON:
+///   `{ "tx": "<base64>", "slot"?: u64, "block_time"?: u64, "parent_hash"?: "<base58>",
+///      "accounts": [{ "pubkey": "<b58>", "owner": "<b58>", "lamports": u64, "executable"?: bool, "data"?: "<b64>" }],
+///      "window"?: { "from": u64, "to"?: u64 } }`
+/// Executes `Bank.trace_transaction` and returns structured JSON bytes for stdout.
+pub fn trace_json_cli(input: [u8]) -> Vec<u8> {
+    let doc = match (try std.json.Doc.parse_bytes(input)) {
+        .Ok(d) => move d,
+        .Err(_) => return trace_cli_error("invalid JSON input"),
+    }
+    let root = doc.root()
+    if !root.is_object() { return trace_cli_error("JSON root must be an object") }
+
+    let tx_node: Option<std.json.DocNode> = match root.get("tx") {
+        .Some(n) => .Some(n),
+        .None => match root.get("tx_base64") {
+            .Some(n) => .Some(n),
+            .None => root.get("transaction"),
+        },
+    }
+    let .Some(tn) = tx_node else { return trace_cli_error("missing `tx` base64 field") }
+    let .Some(tx_b64) = tn.as_str() else { return trace_cli_error("`tx` must be a base64 string") }
+    let .Some(tx_raw) = trace_decode_b64(tx_b64) else { return trace_cli_error("invalid base64 in `tx`") }
+
+    let slot: u64 = match root.get("slot") {
+        .Some(n) => n.as_u64() ?? 100,
+        .None => 100,
+    }
+    let block_time: u64 = match root.get("block_time") {
+        .Some(n) => n.as_u64() ?? 1_700_000_000,
+        .None => 1_700_000_000,
+    }
+    let parent_hash: Key = match root.get("parent_hash") {
+        .Some(n) => match n.as_str() {
+            .Some(s) => page_key(std.bytes.of_str(s)) ?? SYSTEM,
+            .None => SYSTEM,
+        },
+        .None => SYSTEM,
+    }
+
+    let cfg = TraceConfig.default()
+    if root.get("window") is .Some(win) {
+        if win.is_object() {
+            if win.get("from") is .Some(fn_) {
+                if fn_.as_u64() is .Some(v) { cfg.window_from = .Some(v) }
+            }
+            if win.get("to") is .Some(tn_) {
+                if tn_.as_u64() is .Some(v) { cfg.window_to = .Some(v) }
+            }
+            if win.get("max_steps") is .Some(mn_) {
+                if mn_.as_u64() is .Some(v) { cfg.max_steps = less(v, TRACE_WINDOW_MAX) }
+            }
+        }
+    } else {
+        if root.get("from_step") is .Some(fn_) {
+            if fn_.as_u64() is .Some(v) { cfg.window_from = .Some(v) }
+        }
+        if root.get("to_step") is .Some(tn_) {
+            if tn_.as_u64() is .Some(v) { cfg.window_to = .Some(v) }
+        }
+        if root.get("max_steps") is .Some(mn_) {
+            if mn_.as_u64() is .Some(v) { cfg.max_steps = less(v, TRACE_WINDOW_MAX) }
+        }
+    }
+
+    // Seed default sysvars before applying caller-supplied accounts so standard txs work immediately.
+    let store = Store.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let rent: Vec<u8> = []
+    rent.push_u64_le(3480)
+    rent.push_u64_le(0x4000_0000_0000_0000)
+    rent.push(50)
+    let hashes: Vec<u8> = Vec.zeroed_u8(48)
+    hashes.put_u64_le(0, 1)
+    store.put(RENT, Account { owner: SYSVAR, lamports: 1_000_000_000, data: move rent, executable: false })
+    store.put(CLOCK, Account { owner: SYSVAR, lamports: 1_000_000_000, data: Vec.zeroed_u8(40), executable: false })
+    store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: 1_000_000_000, data: move hashes, executable: false })
+    store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: 1_000_000_000, data: Vec.zeroed_u8(8), executable: false })
+
+    if root.get("accounts") is .Some(accts_node) {
+        if !accts_node.is_array() { return trace_cli_error("`accounts` must be an array") }
+        let elems = accts_node.elems()
+        while elems.next(accts_node) is .Some(item) {
+            if !item.is_object() { return trace_cli_error("each account entry must be an object") }
+            let pk_node: Option<std.json.DocNode> = match item.get("pubkey") {
+                .Some(n) => .Some(n),
+                .None => match item.get("key") {
+                    .Some(n) => .Some(n),
+                    .None => item.get("address"),
+                },
+            }
+            let .Some(pkn) = pk_node else { return trace_cli_error("account missing `pubkey`") }
+            let .Some(pk_str) = pkn.as_str() else { return trace_cli_error("account `pubkey` must be a string") }
+            let .Some(pk) = page_key(std.bytes.of_str(pk_str)) else { return trace_cli_error("invalid base58 account `pubkey`") }
+
+            let owner: Key = match item.get("owner") {
+                .Some(on) => match on.as_str() {
+                    .Some(os) => match page_key(std.bytes.of_str(os)) {
+                        .Some(ok) => ok,
+                        .None => return trace_cli_error("invalid base58 account `owner`"),
+                    },
+                    .None => SYSTEM,
+                },
+                .None => SYSTEM,
+            }
+            let lamports: u64 = match item.get("lamports") {
+                .Some(ln) => ln.as_u64() ?? 0,
+                .None => 0,
+            }
+            let executable: bool = match item.get("executable") {
+                .Some(en) => en.as_bool() ?? false,
+                .None => false,
+            }
+            let data: Vec<u8> = match item.get("data") {
+                .Some(dn) => match dn.as_str() {
+                    .Some(ds) => match trace_decode_b64(ds) {
+                        .Some(v) => move v,
+                        .None => return trace_cli_error("invalid base64 in account `data`"),
+                    },
+                    .None => [],
+                },
+                .None => match item.get("data_hex") {
+                    .Some(hn) => match hn.as_str() {
+                        .Some(hs) => match trace_decode_hex(hs) {
+                            .Some(v) => move v,
+                            .None => return trace_cli_error("invalid hex in account `data_hex`"),
+                        },
+                        .None => [],
+                    },
+                    .None => [],
+                },
+            }
+            store.put(pk, Account { owner, lamports, data: move data, executable })
+        }
+    }
+
+    store.read_sysvars()
+    let bank = Bank.new(move store, [])
+    bank.enter(slot, block_time, parent_hash)
+    let res = bank.trace_transaction(tx_raw, cfg)
+    format_trace_json(res)
+}

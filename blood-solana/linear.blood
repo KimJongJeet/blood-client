@@ -1,0 +1,409 @@
+/// Sealed linear witnesses and core Solana program types.
+///
+/// Every witness in this file is a `linear struct` sealed to `namespace sol.kernel`:
+/// - Code outside `sol.kernel` cannot construct or destructure any witness (`privacy_violation`).
+/// - Every witness must be consumed exactly once across every control-flow path, including `?`
+///   early returns (`linear_not_consumed`).
+/// - Moving a witness twice is refused at compile time (`use_after_move`).
+/// - Copying or cloning a witness is refused at compile time (`linear_copy` / `not_copyable`).
+///
+/// Zero `std.Unsafe` lives in this file: all checks run over the zero-cost `SolRead`, `SolWrite`,
+/// `SolCpi`, and `SolSysvar` capabilities, so the exact same linear proofs execute natively in
+/// `MockSolana` and compile to zero-overhead sBPF v3 machine code.
+namespace sol.kernel
+
+/// A 32-byte Solana public key stored as four little-endian 64-bit words.
+@derive(Copy, Eq, Show)
+pub struct Pubkey {
+    w0: u64
+    w1: u64
+    w2: u64
+    w3: u64
+}
+
+pub fn Pubkey.from_words(w0: u64, w1: u64, w2: u64, w3: u64) -> Pubkey {
+    Pubkey { w0, w1, w2, w3 }
+}
+
+pub fn Pubkey.zero() -> Pubkey {
+    Pubkey { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+/// An opaque index into the current instruction's account table.
+@derive(Copy, Eq, Show)
+pub struct AccountRef {
+    priv idx: u64
+}
+
+pub fn AccountRef.index(a: AccountRef) -> u64 { a.idx }
+
+/// A verified oracle price observation.
+@derive(Copy, Eq, Show)
+pub struct OraclePrice {
+    price: u64
+    slot: u64
+}
+
+/// Program error codes returned to the Solana runtime (nonzero u64).
+@derive(Copy, Eq, Show)
+pub enum SolError {
+    BadInstruction
+    MissingAccount
+    MissingSignature
+    InvalidOwner
+    DuplicateVault
+    InvalidMint
+    InvalidVault
+    FlashLoanUnpaid
+    InvalidRepayIx
+    InsolventVault
+    StaleOracle
+    InvalidOraclePrice
+    Overflow
+    InsufficientFunds
+    SlippageExceeded
+    BadFee
+    CpiFailed
+    SysvarFailed
+    BoundsError
+}
+
+pub fn SolError.code(e: SolError) -> u64 {
+    match e {
+        .BadInstruction => 1
+        .MissingAccount => 2
+        .MissingSignature => 3
+        .InvalidOwner => 4
+        .DuplicateVault => 5
+        .InvalidMint => 6
+        .InvalidVault => 7
+        .FlashLoanUnpaid => 8
+        .InvalidRepayIx => 9
+        .InsolventVault => 10
+        .StaleOracle => 11
+        .InvalidOraclePrice => 12
+        .Overflow => 13
+        .InsufficientFunds => 14
+        .SlippageExceeded => 15
+        .BadFee => 16
+        .CpiFailed => 17
+        .SysvarFailed => 18
+        .BoundsError => 19
+    }
+}
+
+/// SPL Token account balance byte offset (`Account.amount: u64`).
+priv const SPL_AMOUNT_OFFSET: u64 = 64
+
+/// Oracle account layout offsets (`price: u64` at 0, `publish_slot: u64` at 8).
+priv const ORACLE_PRICE_OFFSET: u64 = 0
+priv const ORACLE_SLOT_OFFSET: u64 = 8
+
+// ============================================================================
+// The 8 Sealed Linear Witnesses
+// ============================================================================
+
+/// 1. Proves that `account_idx` actually signed the Solana transaction (`is_signer != 0`).
+pub linear struct SignerWitness {
+    priv account_idx: u64
+}
+
+pub fn SignerWitness.account(w: SignerWitness) -> AccountRef {
+    AccountRef { idx: w.account_idx }
+}
+
+/// 2. Proves that `account_idx` is owned by `expected_owner`.
+pub linear struct OwnerChecked {
+    priv account_idx: u64
+    priv expected_owner: Pubkey
+}
+
+pub fn OwnerChecked.account(w: OwnerChecked) -> AccountRef {
+    AccountRef { idx: w.account_idx }
+}
+
+pub fn OwnerChecked.owner(w: OwnerChecked) -> Pubkey {
+    w.expected_owner
+}
+
+/// 3. Proves that two vault accounts have distinct 32-byte pubkeys (`key(a) != key(b)`).
+pub linear struct VaultPairDisjoint {
+    priv vault_a_idx: u64
+    priv vault_b_idx: u64
+}
+
+pub fn VaultPairDisjoint.vault_a(w: VaultPairDisjoint) -> AccountRef {
+    AccountRef { idx: w.vault_a_idx }
+}
+
+pub fn VaultPairDisjoint.vault_b(w: VaultPairDisjoint) -> AccountRef {
+    AccountRef { idx: w.vault_b_idx }
+}
+
+/// 4. Hot-potato flash-loan debt receipt. Has NO unconditional destructor: it can only be
+///    discharged by `flash_repay` after proving full principal + fee repayment.
+pub linear struct FlashReceipt {
+    priv vault_idx: u64
+    priv pre_balance: u64
+    priv principal: u64
+    priv fee: u64
+}
+
+pub fn FlashReceipt.vault(r: FlashReceipt) -> AccountRef {
+    AccountRef { idx: r.vault_idx }
+}
+
+pub fn FlashReceipt.principal(r: FlashReceipt) -> u64 { r.principal }
+pub fn FlashReceipt.fee(r: FlashReceipt) -> u64 { r.fee }
+pub fn FlashReceipt.required_repay(r: FlashReceipt) -> u64 { r.principal + r.fee }
+
+/// 5. Proves a repayment transfer into `vault_idx` succeeded for `repaid_amount`.
+pub linear struct RepayIxVerified {
+    priv vault_idx: u64
+    priv repaid_amount: u64
+}
+
+pub fn RepayIxVerified.vault(r: RepayIxVerified) -> AccountRef {
+    AccountRef { idx: r.vault_idx }
+}
+
+pub fn RepayIxVerified.repaid(r: RepayIxVerified) -> u64 { r.repaid_amount }
+
+/// 6. Hot-potato solvency obligation opened before mutating a vault. Cannot be dropped or
+///    leaked across `?` early returns — must be discharged via `verify_solvency`.
+pub linear struct SolvencyObligation {
+    priv vault_idx: u64
+    priv min_balance: u64
+}
+
+pub fn SolvencyObligation.vault(o: SolvencyObligation) -> AccountRef {
+    AccountRef { idx: o.vault_idx }
+}
+
+pub fn SolvencyObligation.min_balance(o: SolvencyObligation) -> u64 { o.min_balance }
+
+/// 7. Terminal proof that a vault passed post-operation balance verification.
+pub linear struct VaultBalanced {
+    priv vault_idx: u64
+    priv verified_balance: u64
+}
+
+pub fn VaultBalanced.vault(b: VaultBalanced) -> AccountRef {
+    AccountRef { idx: b.vault_idx }
+}
+
+pub fn VaultBalanced.verified_balance(b: VaultBalanced) -> u64 { b.verified_balance }
+
+/// 8. Proves an oracle account has the expected owner, a positive price, and a publish slot
+///    within `max_age_slots` of the Solana `Clock` sysvar.
+pub linear struct OracleFreshWitness {
+    priv oracle_idx: u64
+    priv price: u64
+    priv publish_slot: u64
+}
+
+pub fn OracleFreshWitness.price(w: OracleFreshWitness) -> u64 { w.price }
+pub fn OracleFreshWitness.publish_slot(w: OracleFreshWitness) -> u64 { w.publish_slot }
+
+// ============================================================================
+// Trusted Witness Constructors & Dischargers (Capability-Polymorphic, No Unsafe)
+// ============================================================================
+
+/// Verifies `account` signed the transaction and mints a single-use `SignerWitness`.
+pub fn verify_signer(account: AccountRef) -> SignerWitness needs { SolRead } fails { SolError } {
+    if !SolRead.is_signer(account) { fail .MissingSignature }
+    SignerWitness { account_idx: account.idx }
+}
+
+/// Verifies `account.owner == expected` and mints a single-use `OwnerChecked` witness.
+pub fn verify_owner(account: AccountRef, expected: Pubkey) -> OwnerChecked needs { SolRead } fails { SolError } {
+    if SolRead.owner(account) != expected { fail .InvalidOwner }
+    OwnerChecked { account_idx: account.idx, expected_owner: expected }
+}
+
+/// Verifies `account.owner` matches either of two trusted program IDs (e.g. SPL Token or Token-2022).
+pub fn verify_owner_either(account: AccountRef, first: Pubkey, second: Pubkey) -> OwnerChecked needs { SolRead } fails { SolError } {
+    let actual = SolRead.owner(account)
+    if actual != first && actual != second { fail .InvalidOwner }
+    OwnerChecked { account_idx: account.idx, expected_owner: actual }
+}
+
+/// Verifies two vaults refer to distinct Solana accounts (`pubkey(a) != pubkey(b)`).
+pub fn verify_vault_pair_disjoint(a: AccountRef, b: AccountRef) -> VaultPairDisjoint needs { SolRead } fails { SolError } {
+    if SolRead.pubkey(a) == SolRead.pubkey(b) { fail .DuplicateVault }
+    VaultPairDisjoint { vault_a_idx: a.idx, vault_b_idx: b.idx }
+}
+
+/// Consumes a `VaultPairDisjoint` witness to open two paired `SolvencyObligation` tokens.
+pub fn begin_pair_solvency(
+    move pair: VaultPairDisjoint,
+    min_a: u64,
+    min_b: u64,
+) -> (SolvencyObligation, SolvencyObligation) {
+    let VaultPairDisjoint { vault_a_idx, vault_b_idx } = move pair
+    (
+        SolvencyObligation { vault_idx: vault_a_idx, min_balance: min_a },
+        SolvencyObligation { vault_idx: vault_b_idx, min_balance: min_b },
+    )
+}
+
+/// Opens a `SolvencyObligation` requiring `vault` to hold at least `min_balance` upon discharge.
+pub fn begin_solvency(vault: AccountRef, min_balance: u64) -> SolvencyObligation {
+    SolvencyObligation { vault_idx: vault.idx, min_balance }
+}
+
+/// Discharges a `SolvencyObligation` by verifying live vault token balance `>= min_balance`.
+pub fn verify_solvency(move ob: SolvencyObligation) -> VaultBalanced needs { SolRead } fails { SolError } {
+    let SolvencyObligation { vault_idx, min_balance } = move ob
+    let vault = AccountRef { idx: vault_idx }
+    let actual = SolRead.read_u64(vault, SPL_AMOUNT_OFFSET)?
+    if actual < min_balance { fail .InsolventVault }
+    VaultBalanced { vault_idx, verified_balance: actual }
+}
+
+/// Finalizes a `VaultBalanced` proof and returns the verified balance.
+pub fn seal_balanced(move bal: VaultBalanced) -> u64 {
+    let VaultBalanced { vault_idx, verified_balance } = move bal
+    let _ = vault_idx
+    verified_balance
+}
+
+/// Finalizes a pair of `VaultBalanced` proofs and returns both verified balances.
+pub fn seal_pair_balanced(move a: VaultBalanced, move b: VaultBalanced) -> (u64, u64) {
+    (seal_balanced(move a), seal_balanced(move b))
+}
+
+/// Issues a flash loan from `vault` with fee `fee` (caller computes fee via `sol.math.apply_fee_bps`),
+/// returning `(principal, FlashReceipt)`. The caller MUST pass `FlashReceipt` into `flash_repay`.
+pub fn flash_borrow(
+    vault: AccountRef,
+    principal: u64,
+    fee: u64,
+) -> (u64, FlashReceipt) needs { SolRead } fails { SolError } {
+    if principal == 0 { fail .BadInstruction }
+    let pre_balance = SolRead.read_u64(vault, SPL_AMOUNT_OFFSET)?
+    if pre_balance < principal { fail .InsufficientFunds }
+    // Ensure pre_balance + fee and principal + fee cannot overflow u64.
+    if fee > std.u64.MAX - pre_balance || fee > std.u64.MAX - principal { fail .Overflow }
+    (principal, FlashReceipt { vault_idx: vault.idx, pre_balance, principal, fee })
+}
+
+/// Executes a signed SPL repayment transfer into `vault` and verifies the balance increased
+/// by at least `repay_amount`, minting a `RepayIxVerified` witness.
+pub fn verify_repay_ix(
+    borrower_token: AccountRef,
+    mint: AccountRef,
+    vault: AccountRef,
+    move borrower_sig: SignerWitness,
+    move mint_owner: OwnerChecked,
+    repay_amount: u64,
+    decimals: u8,
+) -> RepayIxVerified needs { SolRead, SolCpi } fails { SolError } {
+    if repay_amount == 0 {
+        let SignerWitness { account_idx: _ } = move borrower_sig
+        let OwnerChecked { account_idx: _, expected_owner: _ } = move mint_owner
+        fail .InvalidRepayIx
+    }
+    let before = match (try { SolRead.read_u64(vault, SPL_AMOUNT_OFFSET)? }) {
+        .Ok(v) => v
+        .Err(err) => {
+            let SignerWitness { account_idx: _ } = move borrower_sig
+            let OwnerChecked { account_idx: _, expected_owner: _ } = move mint_owner
+            fail err
+        }
+    }
+    SolCpi.transfer_signed(borrower_token, mint, vault, move borrower_sig, move mint_owner, repay_amount, decimals)?
+    let after = SolRead.read_u64(vault, SPL_AMOUNT_OFFSET)?
+    if after < before || after - before < repay_amount { fail .InvalidRepayIx }
+    RepayIxVerified { vault_idx: vault.idx, repaid_amount: after - before }
+}
+
+/// Discharges BOTH `FlashReceipt` and `RepayIxVerified`, verifying the repayment targeted the
+/// exact borrowed vault and restored `balance >= pre_balance + fee`.
+pub fn flash_repay(
+    move receipt: FlashReceipt,
+    move repay_ix: RepayIxVerified,
+) -> VaultBalanced needs { SolRead } fails { SolError } {
+    let FlashReceipt { vault_idx, pre_balance, principal, fee } = move receipt
+    let RepayIxVerified { vault_idx: repay_vault_idx, repaid_amount } = move repay_ix
+    if repay_vault_idx != vault_idx { fail .InvalidRepayIx }
+    if repaid_amount < principal + fee { fail .FlashLoanUnpaid }
+    let vault = AccountRef { idx: vault_idx }
+    let post_balance = SolRead.read_u64(vault, SPL_AMOUNT_OFFSET)?
+    let required_post = pre_balance + fee
+    if post_balance < required_post { fail .FlashLoanUnpaid }
+    VaultBalanced { vault_idx, verified_balance: post_balance }
+}
+
+/// Verifies an oracle account is owned by `expected_owner`, carries a nonzero price, and was
+/// published within `max_age_slots` of the current Solana `Clock` slot.
+pub fn verify_oracle_fresh(
+    oracle: AccountRef,
+    expected_owner: Pubkey,
+    max_age_slots: u64,
+) -> OracleFreshWitness needs { SolRead, SolSysvar } fails { SolError } {
+    if SolRead.owner(oracle) != expected_owner { fail .InvalidOwner }
+    let price = SolRead.read_u64(oracle, ORACLE_PRICE_OFFSET)?
+    let publish_slot = SolRead.read_u64(oracle, ORACLE_SLOT_OFFSET)?
+    if price == 0 { fail .InvalidOraclePrice }
+    let now_slot = SolSysvar.clock_slot()?
+    if now_slot < publish_slot || now_slot - publish_slot > max_age_slots { fail .StaleOracle }
+    OracleFreshWitness { oracle_idx: oracle.idx, price, publish_slot }
+}
+
+/// Consumes an `OracleFreshWitness` and yields its validated `OraclePrice`.
+pub fn consume_oracle_price(move w: OracleFreshWitness) -> OraclePrice {
+    let OracleFreshWitness { oracle_idx, price, publish_slot } = move w
+    let _ = oracle_idx
+    OraclePrice { price, slot: publish_slot }
+}
+
+/// Verifies both signer authority and account owner (against two allowed programs such as
+/// SPL Token and Token-2022) atomically before minting both linear witnesses together.
+pub fn verify_signer_and_owner_either(
+    signer: AccountRef,
+    owned: AccountRef,
+    first_owner: Pubkey,
+    second_owner: Pubkey,
+) -> (SignerWitness, OwnerChecked) needs { SolRead } fails { SolError } {
+    if !SolRead.is_signer(signer) { fail .MissingSignature }
+    let actual = SolRead.owner(owned)
+    if actual != first_owner && actual != second_owner { fail .InvalidOwner }
+    (
+        SignerWitness { account_idx: signer.idx },
+        OwnerChecked { account_idx: owned.idx, expected_owner: actual },
+    )
+}
+
+/// Discharges a pair of `SolvencyObligation`s atomically, checking both vaults hold at least
+/// their required post-operation minimum balances.
+pub fn verify_pair_solvency(
+    move ob_a: SolvencyObligation,
+    move ob_b: SolvencyObligation,
+) -> (VaultBalanced, VaultBalanced) needs { SolRead } fails { SolError } {
+    let SolvencyObligation { vault_idx: idx_a, min_balance: min_a } = move ob_a
+    let SolvencyObligation { vault_idx: idx_b, min_balance: min_b } = move ob_b
+    let actual_a = SolRead.read_u64(AccountRef { idx: idx_a }, SPL_AMOUNT_OFFSET)?
+    let actual_b = SolRead.read_u64(AccountRef { idx: idx_b }, SPL_AMOUNT_OFFSET)?
+    if actual_a < min_a || actual_b < min_b { fail .InsolventVault }
+    (
+        VaultBalanced { vault_idx: idx_a, verified_balance: actual_a },
+        VaultBalanced { vault_idx: idx_b, verified_balance: actual_b },
+    )
+}
+
+/// Unconditionally aborts the Solana transaction on an error path (rolling back every state
+/// change and CPI) while discharging an unfulfilled `FlashReceipt`. Because this always fails,
+/// no program can ever commit success without passing `flash_repay`.
+pub fn rollback_flash(move receipt: FlashReceipt, cause: SolError) -> u64 fails { SolError } {
+    let FlashReceipt { vault_idx, pre_balance, principal, fee } = move receipt
+    let _ = (vault_idx, pre_balance, principal, fee)
+    fail cause
+}
+
+/// Consumes an `OwnerChecked` witness after reading a u64 field from that verified account.
+pub fn read_owner_checked_u64(move checked: OwnerChecked, offset: u64) -> u64 needs { SolRead } fails { SolError } {
+    let OwnerChecked { account_idx, expected_owner } = move checked
+    let _ = expected_owner
+    SolRead.read_u64(AccountRef { idx: account_idx }, offset)?
+}

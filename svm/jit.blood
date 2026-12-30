@@ -1,0 +1,1319 @@
+/// Pure-Blood sBPF v0–v3 -> native x86_64 W^X basic-block JIT compiler and execution driver.
+///
+/// Exact 16/16 x86_64 GPR register allocation (zero spills for all 11 sBPF registers):
+///   RDI              = `JitCtx*` (pinned across execution)
+///   RSP              = host stack (16-byte aligned)
+///   RAX, RCX, RDX    = scratch / mul / div / idiv / cl-shift registers
+///   r0..r10          = RBX, RSI, R8, R9, R10, R11, R12, R13, R14, R15, RBP
+///
+/// Maintains 100% bit-for-bit parity with `Machine.run` across all sBPF v0–v3 opcodes,
+/// exact basic-block CU metering with per-instruction rollback/replay on OOB or cold traps,
+/// inline fast-path bounds-checked memory access (Stack, Heap, MRU Input, Rodata),
+/// native 64-frame `CALL`/`CALLX`/`EXIT` (TooDeep before CallOutside), and clean
+/// `PURE`/`HOST` syscall exit and re-entry.
+namespace svm
+
+// Exit kinds written to `JitCtx.exit_kind` and returned in `RAX`.
+priv const JIT_EXIT_DONE: i32 = 1
+priv const JIT_EXIT_PURE: i32 = 2
+priv const JIT_EXIT_HOST: i32 = 3
+priv const JIT_EXIT_OOB: i32 = 4
+priv const JIT_EXIT_SLOW_MEM: i32 = 5
+priv const JIT_EXIT_FAULT: i32 = 6
+
+// Fault codes written to `JitCtx.fault_code` when `exit_kind == JIT_EXIT_FAULT`.
+priv const JIT_FAULT_OUT_OF_UNITS: i32 = 1
+priv const JIT_FAULT_TOO_DEEP: i32 = 2
+priv const JIT_FAULT_DIV_ZERO: i32 = 3
+priv const JIT_FAULT_DIV_OVERFLOW: i32 = 4
+priv const JIT_FAULT_OVERRUN: i32 = 5
+priv const JIT_FAULT_CALL_OUTSIDE: i32 = 6
+priv const JIT_FAULT_UNSUPPORTED: i32 = 7
+
+/// Compiled native x86_64 artifact for a lowered sBPF `Program`.
+pub struct Jit {
+    mem: JitMem
+    pc_off: Vec<u64>
+    text_len: u64
+    text_at: u64
+    frame: u64
+    rodata_area: u64
+}
+
+/// Maps sBPF register index `0..10` to its pinned x86_64 host GPR.
+@inline(always)
+priv fn jit_reg(r: u64) -> u8 {
+    match r & 15 {
+        0 => X64_RBX,
+        1 => X64_RSI,
+        2 => X64_R8,
+        3 => X64_R9,
+        4 => X64_R10,
+        5 => X64_R11,
+        6 => X64_R12,
+        7 => X64_R13,
+        8 => X64_R14,
+        9 => X64_R15,
+        _ => X64_RBP,
+    }
+}
+
+/// Whether `op` is a branch instruction (conditional or unconditional).
+priv fn jit_is_jump(op: u8) -> bool {
+    let kind = op & 7
+    (kind == 5 || kind == 6) && op != CALL && op != CALLX && op != EXIT
+}
+
+/// Whether `op` terminates a basic block.
+priv fn jit_is_terminator(op: u8) -> bool {
+    jit_is_jump(op) || op == CALL || op == CALLX || op == EXIT || op == PURE || op == HOST || op == NOTHING || op == BEHIND
+}
+
+// Deferred rel32 fixups emitted into the cold tail of the code buffer.
+
+@derive(Copy)
+priv struct JitPcPatch {
+    patch_off: u64
+    target_pc: u64
+}
+
+@derive(Copy)
+priv struct JitOobStub {
+    patch_off: u64
+    entry_pc: u64
+    deducted: u64
+}
+
+@derive(Copy)
+priv struct JitDoneStub {
+    patch_off: u64
+    next_pc: u64
+}
+
+@derive(Copy)
+priv struct JitFaultStub {
+    patch_off: u64
+    next_pc: u64
+    refund: u64
+    fault_code: i32
+    pc_in_rax: bool
+}
+
+@derive(Copy)
+priv struct JitSlowMemStub {
+    cur_pc: u64
+    refund: u64
+    base_reg: u8
+    off16: i32
+    is_store: bool
+    is_imm: bool
+    src_reg: u8
+    imm32_s: i32
+}
+
+@derive(Copy)
+priv struct JitSlowMemPatch {
+    patch_off: u64
+    stub_idx: u64
+}
+
+@derive(Copy)
+priv struct JitNonStackStub {
+    patch_off: u64
+    resume_off: u64
+    stub_idx: u64
+    width: i32
+    is_store: bool
+    is_imm: bool
+    val_reg: u8
+    imm32_s: i32
+}
+
+/// Compiles a validated, lowered `Program` into native x86_64 W^X machine code.
+@overflow(wrap)
+pub fn Jit.compile(program: Program) -> Jit needs { JitOs, std.Unsafe } fails { JitError } {
+    if !std.os.linux() && !std.os.macos() { fail JitError.UnsupportedArch }
+    let text: [u64] = program.text.view_of()
+    let total_words = text.len()
+    if total_words < 2 { fail JitError.EmptyCode }
+    let n_words = total_words - 1
+
+    // Pass 1a: Mark LDDW continuation words so jump/call leader discovery never splits an LDDW pair.
+    let is_lddw_cont: Vec<bool> = Vec.filled<bool>(total_words, false)
+    let i: u64 = 0
+    while i < n_words {
+        if text[i].to_u8() == LDDW {
+            if i + 1 < n_words { is_lddw_cont[i + 1] = true }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    // Pass 1b: Identify all basic block leaders.
+    let is_leader: Vec<bool> = Vec.filled<bool>(total_words, false)
+    is_leader[0] = true
+    if program.entry < total_words && !is_lddw_cont[program.entry] {
+        is_leader[program.entry] = true
+    }
+    is_leader[n_words] = true
+
+    i = 0
+    while i < n_words {
+        let w = text[i]
+        let op = w.to_u8()
+        if op == LDDW {
+            i += 2
+            continue
+        }
+        if jit_is_jump(op) {
+            let target = i + 1 + vm_offset(w)
+            if target < total_words && !is_lddw_cont[target] { is_leader[target] = true }
+            if i + 1 < total_words && !is_lddw_cont[i + 1] { is_leader[i + 1] = true }
+        } else if op == CALL {
+            let target = w >> 32
+            if target < total_words && !is_lddw_cont[target] { is_leader[target] = true }
+            if i + 1 < total_words && !is_lddw_cont[i + 1] { is_leader[i + 1] = true }
+        } else if op == CALLX || op == EXIT || op == PURE || op == HOST || op == NOTHING || op == BEHIND {
+            if i + 1 < total_words && !is_lddw_cont[i + 1] { is_leader[i + 1] = true }
+        }
+        i += 1
+    }
+
+    // Pass 1c: Compute exact remaining instruction count `bb_len_at[k]` for every non-continuation word.
+    // For a leader `k`, `bb_len_at[k]` is the full block CU cost (LDDW counts as 1).
+    // For any instruction `k` in a block, `bb_len_at[k] - 1` is the exact CU refund if `k` exits mid-block.
+    let bb_len_at: Vec<u64> = Vec.filled<u64>(total_words, 1)
+    i = 0
+    while i < n_words {
+        if is_lddw_cont[i] {
+            i += 1
+            continue
+        }
+        let count: u64 = 0
+        let j = i
+        while j < n_words {
+            if j > i && is_leader[j] { break }
+            let op = text[j].to_u8()
+            count += 1
+            if op == LDDW {
+                j += 2
+                continue
+            }
+            j += 1
+            if jit_is_terminator(op) { break }
+        }
+        let rem = count
+        let k = i
+        while k < j {
+            bb_len_at[k] = rem
+            rem -= 1
+            if text[k].to_u8() == LDDW { k += 2 } else { k += 1 }
+        }
+        i = j
+    }
+
+    // Pass 2: Emit prologue, common epilogue, hot basic blocks, BEHIND block, and cold stubs.
+    let b = X64Buf.new(total_words * 32 + 512)
+    let pc_off: Vec<u64> = Vec.filled<u64>(total_words, 0)
+    let body_off: Vec<u64> = Vec.filled<u64>(total_words, 0)
+
+    let pc_patches: Vec<JitPcPatch> = Vec.with_capacity<JitPcPatch>(total_words)
+    let oob_stubs: Vec<JitOobStub> = Vec.with_capacity<JitOobStub>(total_words)
+    let done_stubs: Vec<JitDoneStub> = Vec.with_capacity<JitDoneStub>(16)
+    let fault_stubs: Vec<JitFaultStub> = Vec.with_capacity<JitFaultStub>(64)
+    let slow_mems: Vec<JitSlowMemStub> = Vec.with_capacity<JitSlowMemStub>(64)
+    let slow_mem_patches: Vec<JitSlowMemPatch> = Vec.with_capacity<JitSlowMemPatch>(256)
+    let non_stack_mems: Vec<JitNonStackStub> = Vec.with_capacity<JitNonStackStub>(64)
+
+    // ---- Native Entry Prologue (offset 0) ----
+    // SysV AMD64 args: RDI=ctx, RSI=stack_ptr, RDX=heap_ptr, RCX=input_ptr, R8=rodata_ptr
+    b.push_r64(X64_RBX)
+    b.push_r64(X64_RBP)
+    b.push_r64(X64_R12)
+    b.push_r64(X64_R13)
+    b.push_r64(X64_R14)
+    b.push_r64(X64_R15)
+    b.sub_r64_imm32(X64_RSP, 8) // Keep 16-byte stack alignment.
+
+    b.store_u64(X64_RDI, JIT_OFF_STACK_PTR, X64_RSI)
+    b.store_u64(X64_RDI, JIT_OFF_HEAP_PTR, X64_RDX)
+    b.store_u64(X64_RDI, JIT_OFF_INPUT_PTR, X64_RCX)
+    b.store_u64(X64_RDI, JIT_OFF_RODATA_PTR, X64_R8)
+
+    // Load sBPF r0..r10 into pinned host GPRs.
+    let reg_i: u64 = 0
+    while reg_i < 11 {
+        b.load_u64(jit_reg(reg_i), X64_RDI, JIT_OFF_REGS + (reg_i * 8).to_i32())
+        reg_i += 1
+    }
+    b.load_u64(X64_RAX, X64_RDI, JIT_OFF_ENTRY_ADDR)
+    b.jmp_r64(X64_RAX)
+
+    // ---- Common Native Epilogue ----
+    let epilogue_off = b.len()
+    reg_i = 0
+    while reg_i < 11 {
+        b.store_u64(X64_RDI, JIT_OFF_REGS + (reg_i * 8).to_i32(), jit_reg(reg_i))
+        reg_i += 1
+    }
+    b.load_u64(X64_RAX, X64_RDI, JIT_OFF_EXIT_KIND)
+    b.add_r64_imm32(X64_RSP, 8)
+    b.pop_r64(X64_R15)
+    b.pop_r64(X64_R14)
+    b.pop_r64(X64_R13)
+    b.pop_r64(X64_R12)
+    b.pop_r64(X64_RBP)
+    b.pop_r64(X64_RBX)
+    b.ret()
+
+    // ---- Hot Basic Blocks (`0 .. n_words`) ----
+    let cur_pc: u64 = 0
+    while cur_pc < n_words {
+        if is_lddw_cont[cur_pc] {
+            cur_pc += 1
+            continue
+        }
+        if is_leader[cur_pc] {
+            pc_off[cur_pc] = b.len()
+            let bb_cost = bb_len_at[cur_pc]
+            b.sub_mem64_imm32(X64_RDI, JIT_OFF_UNITS, bb_cost.to_i32())
+            let jb = b.jcc_rel32(X64_CC_B)
+            oob_stubs.push(JitOobStub { patch_off: jb, entry_pc: cur_pc, deducted: bb_cost })
+        }
+
+        body_off[cur_pc] = b.len()
+        let w = text[cur_pc]
+        let op = w.to_u8()
+        let d = (w >> 8) & 15
+        let s = (w >> 12) & 15
+        let rd = jit_reg(d)
+        let rs = jit_reg(s)
+        let imm32_u = (w >> 32).to_u32()
+        let imm32_s = imm32_u.to_i32()
+        let off16_s = ((w >> 16) & 0xffff).to_u16().to_i16().to_i32()
+        let refund = bb_len_at[cur_pc] - 1
+
+        match op {
+            // ---- Memory Loads & Stores (Inline Straight-Line Stack Fast Path + Out-of-Line Heap/Input/Rodata + Cold Slow Path) ----
+            LD1 => jit_emit_mem(mut b, cur_pc, refund, rs, off16_s, 1, false, false, rd, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            LD2 => jit_emit_mem(mut b, cur_pc, refund, rs, off16_s, 2, false, false, rd, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            LD4 => jit_emit_mem(mut b, cur_pc, refund, rs, off16_s, 4, false, false, rd, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            LD8 => jit_emit_mem(mut b, cur_pc, refund, rs, off16_s, 8, false, false, rd, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST1 => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 1, true, false, rs, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST2 => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 2, true, false, rs, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST4 => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 4, true, false, rs, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST8 => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 8, true, false, rs, 0, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST1K => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 1, true, true, 0, imm32_s, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST2K => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 2, true, true, 0, imm32_s, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST4K => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 4, true, true, 0, imm32_s, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            ST8K => jit_emit_mem(mut b, cur_pc, refund, rd, off16_s, 8, true, true, 0, imm32_s, mut slow_mems, mut slow_mem_patches, mut non_stack_mems),
+            LDDW => {
+                let val = (w >> 32) | (text[cur_pc + 1] & 0xffffffff00000000)
+                b.mov_r64_imm(rd, val)
+                cur_pc += 2
+                continue
+            }
+
+            // ---- 64-bit ALU ----
+            ADD64K => b.add_r64_imm32(rd, imm32_s),
+            ADD64 => b.add_r64_r64(rd, rs),
+            SUB64K => b.sub_r64_imm32(rd, imm32_s),
+            SUB64 => b.sub_r64_r64(rd, rs),
+            RSUB64K => {
+                b.mov_r64_imm32s(X64_RAX, imm32_s)
+                b.sub_r64_r64(X64_RAX, rd)
+                b.mov_r64_r64(rd, X64_RAX)
+            }
+            MUL64K => b.imul_r64_r64_imm32(rd, rd, imm32_s),
+            MUL64 => b.imul_r64_r64(rd, rs),
+            DIV64K => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.mov_r64_imm32s(X64_RCX, imm32_s)
+                b.div_r64(X64_RCX)
+                b.mov_r64_r64(rd, X64_RAX)
+            }
+            UDIV64K => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.mov_r32_imm32(X64_RCX, imm32_u)
+                b.div_r64(X64_RCX)
+                b.mov_r64_r64(rd, X64_RAX)
+            }
+            DIV64 => {
+                b.test_r64_r64(rs, rs)
+                let je = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_ZERO, pc_in_rax: false })
+                b.mov_r64_r64(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.div_r64(rs)
+                b.mov_r64_r64(rd, X64_RAX)
+            }
+            MOD64K => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.mov_r64_imm32s(X64_RCX, imm32_s)
+                b.div_r64(X64_RCX)
+                b.mov_r64_r64(rd, X64_RDX)
+            }
+            UREM64K => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.mov_r32_imm32(X64_RCX, imm32_u)
+                b.div_r64(X64_RCX)
+                b.mov_r64_r64(rd, X64_RDX)
+            }
+            MOD64 => {
+                b.test_r64_r64(rs, rs)
+                let je = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_ZERO, pc_in_rax: false })
+                b.mov_r64_r64(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.div_r64(rs)
+                b.mov_r64_r64(rd, X64_RDX)
+            }
+            OR64K => b.or_r64_imm32(rd, imm32_s),
+            OR64 => b.or_r64_r64(rd, rs),
+            AND64K => b.and_r64_imm32(rd, imm32_s),
+            AND64 => b.and_r64_r64(rd, rs),
+            XOR64K => b.xor_r64_imm32(rd, imm32_s),
+            XOR64 => b.xor_r64_r64(rd, rs),
+            MOV64K => b.mov_r64_imm32s(rd, imm32_s),
+            MOV64 => if rd != rs { b.mov_r64_r64(rd, rs) },
+            LSH64K => b.shl_r64_imm8(rd, (imm32_u & 63).to_u8()),
+            LSH64 => { b.mov_r32_r32(X64_RCX, rs); b.shl_r64_cl(rd) }
+            RSH64K => b.shr_r64_imm8(rd, (imm32_u & 63).to_u8()),
+            RSH64 => { b.mov_r32_r32(X64_RCX, rs); b.shr_r64_cl(rd) }
+            ARSH64K => b.sar_r64_imm8(rd, (imm32_u & 63).to_u8()),
+            ARSH64 => { b.mov_r32_r32(X64_RCX, rs); b.sar_r64_cl(rd) }
+            NEG64 => b.neg_r64(rd),
+            HOR64K => {
+                b.mov_r64_imm64(X64_RAX, w & 0xffffffff00000000)
+                b.or_r64_r64(rd, X64_RAX)
+            }
+
+            // ---- 32-bit ALU ----
+            ADD32K => { b.add_r32_imm32(rd, imm32_u); b.movsxd_r64_r32(rd, rd) }
+            ADD32 => { b.add_r32_r32(rd, rs); b.movsxd_r64_r32(rd, rd) }
+            SUB32K => { b.sub_r32_imm32(rd, imm32_u); b.movsxd_r64_r32(rd, rd) }
+            SUB32 => { b.sub_r32_r32(rd, rs); b.movsxd_r64_r32(rd, rd) }
+            MUL32K => { b.imul_r32_r32_imm32(rd, rd, imm32_s); b.movsxd_r64_r32(rd, rd) }
+            MUL32 => { b.imul_r32_r32(rd, rs); b.movsxd_r64_r32(rd, rd) }
+            ADDU32K => b.add_r32_imm32(rd, imm32_u),
+            ADDU32 => b.add_r32_r32(rd, rs),
+            SUBU32 => b.sub_r32_r32(rd, rs),
+            RSUBU32K => {
+                b.mov_r32_imm32(X64_RAX, imm32_u)
+                b.sub_r32_r32(X64_RAX, rd)
+                b.mov_r32_r32(rd, X64_RAX)
+            }
+            MULU32K => b.imul_r32_r32_imm32(rd, rd, imm32_s),
+            MULU32 => b.imul_r32_r32(rd, rs),
+            DIV32K => {
+                b.mov_r32_r32(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.mov_r32_imm32(X64_RCX, imm32_u)
+                b.div_r32(X64_RCX)
+                b.mov_r32_r32(rd, X64_RAX)
+            }
+            DIV32 => {
+                b.test_r32_r32(rs, rs)
+                let je = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_ZERO, pc_in_rax: false })
+                b.mov_r32_r32(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.div_r32(rs)
+                b.mov_r32_r32(rd, X64_RAX)
+            }
+            MOD32K => {
+                b.mov_r32_r32(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.mov_r32_imm32(X64_RCX, imm32_u)
+                b.div_r32(X64_RCX)
+                b.mov_r32_r32(rd, X64_RDX)
+            }
+            MOD32 => {
+                b.test_r32_r32(rs, rs)
+                let je = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_ZERO, pc_in_rax: false })
+                b.mov_r32_r32(X64_RAX, rd)
+                b.xor_r32_r32(X64_RDX, X64_RDX)
+                b.div_r32(rs)
+                b.mov_r32_r32(rd, X64_RDX)
+            }
+            OR32K => b.or_r32_imm32(rd, imm32_u),
+            OR32 => b.or_r32_r32(rd, rs),
+            AND32K => b.and_r32_imm32(rd, imm32_u),
+            AND32 => b.and_r32_r32(rd, rs),
+            XOR32K => b.xor_r32_imm32(rd, imm32_u),
+            XOR32 => b.xor_r32_r32(rd, rs),
+            MOV32K => b.mov_r32_imm32(rd, imm32_u),
+            MOV32 => b.mov_r32_r32(rd, rs),
+            MOVS32 => b.movsxd_r64_r32(rd, rs),
+            LSH32K => {
+                let sh = (imm32_u & 31).to_u8()
+                if sh == 0 { b.mov_r32_r32(rd, rd) } else { b.shl_r32_imm8(rd, sh) }
+            }
+            LSH32 => { b.mov_r32_r32(X64_RCX, rs); b.shl_r32_cl(rd); b.mov_r32_r32(rd, rd) }
+            RSH32K => {
+                let sh = (imm32_u & 31).to_u8()
+                if sh == 0 { b.mov_r32_r32(rd, rd) } else { b.shr_r32_imm8(rd, sh) }
+            }
+            RSH32 => { b.mov_r32_r32(X64_RCX, rs); b.shr_r32_cl(rd); b.mov_r32_r32(rd, rd) }
+            ARSH32K => {
+                let sh = (imm32_u & 31).to_u8()
+                if sh == 0 { b.mov_r32_r32(rd, rd) } else { b.sar_r32_imm8(rd, sh) }
+            }
+            ARSH32 => { b.mov_r32_r32(X64_RCX, rs); b.sar_r32_cl(rd); b.mov_r32_r32(rd, rd) }
+            NEG32 => b.neg_r32(rd),
+            LE16 => b.movzx_r64_r16(rd, rd),
+            LE32 => b.mov_r32_r32(rd, rd),
+            LE64 => {},
+            BE16 => { b.bswap_r32(rd); b.shr_r32_imm8(rd, 16) }
+            BE32 => b.bswap_r32(rd),
+            BE64 => b.bswap_r64(rd),
+
+            // ---- sBPF v2 Wide Mul & Signed Div/Rem ----
+            UHMULK => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.mov_r32_imm32(X64_RCX, imm32_u)
+                b.mul_r64(X64_RCX)
+                b.mov_r64_r64(rd, X64_RDX)
+            }
+            UHMUL => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.mul_r64(rs)
+                b.mov_r64_r64(rd, X64_RDX)
+            }
+            SHMULK => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.mov_r64_imm32s(X64_RCX, imm32_s)
+                b.imul1_r64(X64_RCX)
+                b.mov_r64_r64(rd, X64_RDX)
+            }
+            SHMUL => {
+                b.mov_r64_r64(X64_RAX, rd)
+                b.imul1_r64(rs)
+                b.mov_r64_r64(rd, X64_RDX)
+            }
+            SDIV32K | SREM32K => {
+                if imm32_s == -1 {
+                    b.cmp_r32_imm32(rd, 0x80000000)
+                    let je = b.jcc_rel32(X64_CC_E)
+                    fault_stubs.push(JitFaultStub { patch_off: je, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_OVERFLOW, pc_in_rax: false })
+                }
+                b.mov_r32_r32(X64_RAX, rd)
+                b.cdq()
+                b.mov_r32_imm32(X64_RCX, imm32_u)
+                b.idiv_r32(X64_RCX)
+                b.mov_r32_r32(rd, if op == SDIV32K { X64_RAX } else { X64_RDX })
+            }
+            SDIV32 | SREM32 => {
+                b.test_r32_r32(rs, rs)
+                let je_zero = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je_zero, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_ZERO, pc_in_rax: false })
+                b.cmp_r32_imm32(rs, 0xffffffff)
+                let jne_ok = b.jcc_rel32(X64_CC_NE)
+                b.cmp_r32_imm32(rd, 0x80000000)
+                let je_ovf = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je_ovf, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_OVERFLOW, pc_in_rax: false })
+                let ok_off = b.len()
+                b.patch_rel32(jne_ok, ok_off)
+                b.mov_r32_r32(X64_RAX, rd)
+                b.cdq()
+                b.idiv_r32(rs)
+                b.mov_r32_r32(rd, if op == SDIV32 { X64_RAX } else { X64_RDX })
+            }
+            SDIV64K | SREM64K => {
+                if imm32_s == -1 {
+                    b.mov_r64_imm64(X64_RAX, 0x8000000000000000)
+                    b.cmp_r64_r64(rd, X64_RAX)
+                    let je = b.jcc_rel32(X64_CC_E)
+                    fault_stubs.push(JitFaultStub { patch_off: je, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_OVERFLOW, pc_in_rax: false })
+                }
+                b.mov_r64_r64(X64_RAX, rd)
+                b.cqo()
+                b.mov_r64_imm32s(X64_RCX, imm32_s)
+                b.idiv_r64(X64_RCX)
+                b.mov_r64_r64(rd, if op == SDIV64K { X64_RAX } else { X64_RDX })
+            }
+            SDIV64 | SREM64 => {
+                b.test_r64_r64(rs, rs)
+                let je_zero = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je_zero, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_ZERO, pc_in_rax: false })
+                b.cmp_r64_imm32(rs, -1)
+                let jne_ok = b.jcc_rel32(X64_CC_NE)
+                b.mov_r64_imm64(X64_RAX, 0x8000000000000000)
+                b.cmp_r64_r64(rd, X64_RAX)
+                let je_ovf = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je_ovf, next_pc: cur_pc + 1, refund, fault_code: JIT_FAULT_DIV_OVERFLOW, pc_in_rax: false })
+                let ok_off = b.len()
+                b.patch_rel32(jne_ok, ok_off)
+                b.mov_r64_r64(X64_RAX, rd)
+                b.cqo()
+                b.idiv_r64(rs)
+                b.mov_r64_r64(rd, if op == SDIV64 { X64_RAX } else { X64_RDX })
+            }
+
+            // ---- Unconditional & Conditional Jumps (64-bit and 32-bit) ----
+            JA => {
+                let target = cur_pc + 1 + vm_offset(w)
+                let p = b.jmp_rel32()
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JEQK | JNEK | JGTK | JGEK | JLTK | JLEK | JSGTK | JSGEK | JSLTK | JSLEK => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.cmp_r64_imm32(rd, imm32_s)
+                let p = b.jcc_rel32(jit_jump_cc(op))
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JEQ | JNE | JGT | JGE | JLT | JLE | JSGT | JSGE | JSLT | JSLE => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.cmp_r64_r64(rd, rs)
+                let p = b.jcc_rel32(jit_jump_cc(op))
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JSETK => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.test_r64_imm32(rd, imm32_s)
+                let p = b.jcc_rel32(X64_CC_NE)
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JSET => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.test_r64_r64(rd, rs)
+                let p = b.jcc_rel32(X64_CC_NE)
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JEQ32K | JNE32K | JGT32K | JGE32K | JLT32K | JLE32K | JSGT32K | JSGE32K | JSLT32K | JSLE32K => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.cmp_r32_imm32(rd, imm32_u)
+                let p = b.jcc_rel32(jit_jump_cc(op))
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JEQ32 | JNE32 | JGT32 | JGE32 | JLT32 | JLE32 | JSGT32 | JSGE32 | JSLT32 | JSLE32 => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.cmp_r32_r32(rd, rs)
+                let p = b.jcc_rel32(jit_jump_cc(op))
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JSET32K => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.test_r32_imm32(rd, imm32_u)
+                let p = b.jcc_rel32(X64_CC_NE)
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            JSET32 => {
+                let target = cur_pc + 1 + vm_offset(w)
+                b.test_r32_r32(rd, rs)
+                let p = b.jcc_rel32(X64_CC_NE)
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+
+            // ---- Native 64-Frame CALL, CALLX, EXIT ----
+            CALL => {
+                let target = w >> 32
+                let ret_pc = cur_pc + 1
+                jit_emit_push_frame(mut b, ret_pc, mut pc_patches)
+                let je_deep = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je_deep, next_pc: ret_pc, refund: 0, fault_code: JIT_FAULT_TOO_DEEP, pc_in_rax: false })
+                if program.frame != 0 {
+                    b.add_r64_imm32(X64_RBP, program.frame.to_i32())
+                }
+                let p = b.jmp_rel32()
+                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+            }
+            CALLX => {
+                // Exact LiteSVM 1.6.5 ordering: push frame & check TooDeep BEFORE validating target address.
+                let ret_pc = cur_pc + 1
+                jit_emit_push_frame(mut b, ret_pc, mut pc_patches)
+                let je_deep = b.jcc_rel32(X64_CC_E)
+                fault_stubs.push(JitFaultStub { patch_off: je_deep, next_pc: ret_pc, refund: 0, fault_code: JIT_FAULT_TOO_DEEP, pc_in_rax: false })
+                if program.frame != 0 {
+                    b.add_r64_imm32(X64_RBP, program.frame.to_i32())
+                }
+                // `rs` is guaranteed r0..r9 by `elf_lower`, never r10 (RBP).
+                b.mov_r64_r64(X64_RAX, rs)
+                b.sub_r64_mem64(X64_RAX, X64_RDI, JIT_OFF_TEXT_AT)
+                b.shr_r64_imm8(X64_RAX, 3)
+                b.cmp_r64_mem64(X64_RAX, X64_RDI, JIT_OFF_TEXT_LEN)
+                let jae_out = b.jcc_rel32(X64_CC_AE)
+                fault_stubs.push(JitFaultStub { patch_off: jae_out, next_pc: 0, refund: 0, fault_code: JIT_FAULT_CALL_OUTSIDE, pc_in_rax: true })
+                b.load_u64(X64_RCX, X64_RDI, JIT_OFF_PC_TABLE_PTR)
+                b.load_u64_sib8(X64_RDX, X64_RCX, X64_RAX, 0)
+                b.jmp_r64(X64_RDX)
+            }
+            EXIT => {
+                b.load_u64(X64_RAX, X64_RDI, JIT_OFF_CALL_DEPTH)
+                b.test_r64_r64(X64_RAX, X64_RAX)
+                let je_done = b.jcc_rel32(X64_CC_E)
+                done_stubs.push(JitDoneStub { patch_off: je_done, next_pc: cur_pc + 1 })
+                b.sub_r64_imm32(X64_RAX, 1)
+                b.store_u64(X64_RDI, JIT_OFF_CALL_DEPTH, X64_RAX)
+                b.shl_r64_imm8(X64_RAX, 6)
+                b.lea_r64_disp(X64_RCX, X64_RDI, JIT_OFF_CALL_STACK)
+                b.add_r64_r64(X64_RAX, X64_RCX)
+                b.load_u64(X64_R12, X64_RAX, 0)
+                b.load_u64(X64_R13, X64_RAX, 8)
+                b.load_u64(X64_R14, X64_RAX, 16)
+                b.load_u64(X64_R15, X64_RAX, 24)
+                b.load_u64(X64_RBP, X64_RAX, 32)
+                b.load_u64(X64_RDX, X64_RAX, 48)
+                b.jmp_r64(X64_RDX)
+            }
+
+            // ---- PURE / HOST Syscall Exits & Unsupported Traps ----
+            PURE => {
+                b.mov_r64_imm(X64_RAX, w >> 32)
+                b.store_u64(X64_RDI, JIT_OFF_EXIT_AUX, X64_RAX)
+                b.mov_r64_imm(X64_RAX, cur_pc + 1)
+                b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+                b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_PURE)
+                b.jmp_rel32_to(epilogue_off)
+            }
+            HOST => {
+                b.mov_r64_imm(X64_RAX, w >> 32)
+                b.store_u64(X64_RDI, JIT_OFF_EXIT_AUX, X64_RAX)
+                b.mov_r64_imm(X64_RAX, cur_pc + 1)
+                b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+                b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_HOST)
+                b.jmp_rel32_to(epilogue_off)
+            }
+            BEHIND => {
+                b.mov_r64_imm(X64_RAX, cur_pc + 1)
+                b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+                b.store_u64_imm32(X64_RDI, JIT_OFF_FAULT_CODE, JIT_FAULT_OVERRUN)
+                b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_FAULT)
+                b.jmp_rel32_to(epilogue_off)
+            }
+            _ => {
+                // NOTHING or any unrecognized opcode -> Fault.Unsupported
+                b.mov_r64_imm(X64_RAX, cur_pc + 1)
+                b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+                b.store_u64_imm32(X64_RDI, JIT_OFF_FAULT_CODE, JIT_FAULT_UNSUPPORTED)
+                b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_FAULT)
+                b.jmp_rel32_to(epilogue_off)
+            }
+        }
+        cur_pc += 1
+    }
+
+    // ---- BEHIND Sentinel Block (`pc = n_words`) ----
+    // Placed immediately after the last instruction so fallthrough off end of `.text` lands here.
+    pc_off[n_words] = b.len()
+    body_off[n_words] = pc_off[n_words]
+    b.sub_mem64_imm32(X64_RDI, JIT_OFF_UNITS, 1)
+    let jb_behind = b.jcc_rel32(X64_CC_B)
+    oob_stubs.push(JitOobStub { patch_off: jb_behind, entry_pc: n_words, deducted: 1 })
+    b.mov_r64_imm(X64_RAX, n_words + 1)
+    b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+    b.store_u64_imm32(X64_RDI, JIT_OFF_FAULT_CODE, JIT_FAULT_OVERRUN)
+    b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_FAULT)
+    b.jmp_rel32_to(epilogue_off)
+
+    // ---- Cold Mid-Block Entry Trampolines & LDDW-Continuation Stubs ----
+    // Guarantees dynamic `CALLX` or slow-mem re-entry to ANY pc charges exact remaining CUs.
+    i = 0
+    while i < n_words {
+        if is_lddw_cont[i] {
+            pc_off[i] = b.len()
+            b.sub_mem64_imm32(X64_RDI, JIT_OFF_UNITS, 1)
+            let jb_c = b.jcc_rel32(X64_CC_B)
+            oob_stubs.push(JitOobStub { patch_off: jb_c, entry_pc: i, deducted: 1 })
+            b.mov_r64_imm(X64_RAX, i + 1)
+            b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+            b.store_u64_imm32(X64_RDI, JIT_OFF_FAULT_CODE, JIT_FAULT_UNSUPPORTED)
+            b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_FAULT)
+            b.jmp_rel32_to(epilogue_off)
+        } else if !is_leader[i] {
+            pc_off[i] = b.len()
+            let rem = bb_len_at[i]
+            b.sub_mem64_imm32(X64_RDI, JIT_OFF_UNITS, rem.to_i32())
+            let jb_m = b.jcc_rel32(X64_CC_B)
+            oob_stubs.push(JitOobStub { patch_off: jb_m, entry_pc: i, deducted: rem })
+            b.jmp_rel32_to(body_off[i])
+        }
+        i += 1
+    }
+
+    // ---- Cold Done Stubs ----
+    for ds in done_stubs {
+        let here = b.len()
+        b.patch_rel32(ds.patch_off, here)
+        b.mov_r64_imm(X64_RAX, ds.next_pc)
+        b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+        b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_DONE)
+        b.jmp_rel32_to(epilogue_off)
+    }
+
+    // ---- Cold Fault Stubs ----
+    for fs in fault_stubs {
+        let here = b.len()
+        b.patch_rel32(fs.patch_off, here)
+        if fs.refund != 0 {
+            b.add_mem64_imm32(X64_RDI, JIT_OFF_UNITS, fs.refund.to_i32())
+        }
+        if fs.pc_in_rax {
+            b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+        } else {
+            b.mov_r64_imm(X64_RAX, fs.next_pc)
+            b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+        }
+        b.store_u64_imm32(X64_RDI, JIT_OFF_FAULT_CODE, fs.fault_code)
+        b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_FAULT)
+        b.jmp_rel32_to(epilogue_off)
+    }
+
+    // ---- Out-of-Line Native Heap / MRU Input / Rodata Memory Fast Paths ----
+    for ns in non_stack_mems {
+        b.patch_rel32(ns.patch_off, b.len())
+        // Heap (`area == 3`):
+        b.cmp_r64_imm32(X64_RDX, 3)
+        let jne_input = b.jcc_rel32(X64_CC_NE)
+        b.lea_r64_disp(X64_RCX, X64_RAX, ns.width)
+        b.cmp_r64_mem64(X64_RCX, X64_RDI, JIT_OFF_HEAP_LEN)
+        slow_mem_patches.push(JitSlowMemPatch { patch_off: b.jcc_rel32(X64_CC_A), stub_idx: ns.stub_idx })
+        b.load_u64(X64_RCX, X64_RDI, JIT_OFF_HEAP_PTR)
+        let jmp_do_heap = b.jmp_rel32()
+
+        // MRU Input (`area == 4`):
+        b.patch_rel32(jne_input, b.len())
+        b.cmp_r64_imm32(X64_RDX, 4)
+        let jne_rodata = b.jcc_rel32(X64_CC_NE)
+        if ns.is_store {
+            b.cmp_mem64_imm32(X64_RDI, JIT_OFF_NEAR_WRITABLE, 0)
+            slow_mem_patches.push(JitSlowMemPatch { patch_off: b.jcc_rel32(X64_CC_E), stub_idx: ns.stub_idx })
+        }
+        b.sub_r64_mem64(X64_RAX, X64_RDI, JIT_OFF_NEAR_AT)
+        slow_mem_patches.push(JitSlowMemPatch { patch_off: b.jcc_rel32(X64_CC_B), stub_idx: ns.stub_idx })
+        b.lea_r64_disp(X64_RCX, X64_RAX, ns.width)
+        b.cmp_r64_mem64(X64_RCX, X64_RDI, JIT_OFF_NEAR_LEN)
+        slow_mem_patches.push(JitSlowMemPatch { patch_off: b.jcc_rel32(X64_CC_A), stub_idx: ns.stub_idx })
+        b.add_r64_mem64(X64_RAX, X64_RDI, JIT_OFF_NEAR_BASE)
+        b.load_u64(X64_RCX, X64_RDI, JIT_OFF_INPUT_PTR)
+
+        if ns.is_store {
+            slow_mem_patches.push(JitSlowMemPatch { patch_off: jne_rodata, stub_idx: ns.stub_idx })
+        } else {
+            let jmp_do_input = b.jmp_rel32()
+            // Rodata (`area == rodata_area`, loads only):
+            b.patch_rel32(jne_rodata, b.len())
+            b.cmp_r64_mem64(X64_RDX, X64_RDI, JIT_OFF_RODATA_AREA)
+            slow_mem_patches.push(JitSlowMemPatch { patch_off: b.jcc_rel32(X64_CC_NE), stub_idx: ns.stub_idx })
+            b.lea_r64_disp(X64_RCX, X64_RAX, ns.width)
+            b.cmp_r64_mem64(X64_RCX, X64_RDI, JIT_OFF_RODATA_LEN)
+            slow_mem_patches.push(JitSlowMemPatch { patch_off: b.jcc_rel32(X64_CC_A), stub_idx: ns.stub_idx })
+            b.load_u64(X64_RCX, X64_RDI, JIT_OFF_RODATA_PTR)
+            b.patch_rel32(jmp_do_input, b.len())
+        }
+
+        b.patch_rel32(jmp_do_heap, b.len())
+        jit_emit_mem_access(mut b, ns.width, ns.is_store, ns.is_imm, ns.val_reg, ns.imm32_s)
+        b.jmp_rel32_to(ns.resume_off)
+    }
+
+    // ---- Cold Slow-Path Memory Stubs ----
+    let slow_mem_offs: Vec<u64> = Vec.with_capacity<u64>(slow_mems.len())
+    for sm in slow_mems {
+        let here = b.len()
+        slow_mem_offs.push(here)
+        if sm.off16 == 0 {
+            b.mov_r64_r64(X64_RAX, sm.base_reg)
+        } else {
+            b.lea_r64_disp(X64_RAX, sm.base_reg, sm.off16)
+        }
+        b.store_u64(X64_RDI, JIT_OFF_EXIT_AUX, X64_RAX)
+        if sm.is_store {
+            if sm.is_imm {
+                b.mov_r64_imm32s(X64_RDX, sm.imm32_s)
+                b.store_u64(X64_RDI, JIT_OFF_EXIT_AUX2, X64_RDX)
+            } else {
+                b.store_u64(X64_RDI, JIT_OFF_EXIT_AUX2, sm.src_reg)
+            }
+        }
+        if sm.refund != 0 {
+            b.add_mem64_imm32(X64_RDI, JIT_OFF_UNITS, sm.refund.to_i32())
+        }
+        b.mov_r64_imm(X64_RAX, sm.cur_pc)
+        b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+        b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_SLOW_MEM)
+        b.jmp_rel32_to(epilogue_off)
+    }
+    for sp in slow_mem_patches {
+        b.patch_rel32(sp.patch_off, slow_mem_offs[sp.stub_idx])
+    }
+
+    // ---- Cold OOB Rollback Stubs ----
+    for os in oob_stubs {
+        let here = b.len()
+        b.patch_rel32(os.patch_off, here)
+        b.add_mem64_imm32(X64_RDI, JIT_OFF_UNITS, os.deducted.to_i32())
+        b.mov_r64_imm(X64_RAX, os.entry_pc)
+        b.store_u64(X64_RDI, JIT_OFF_PC, X64_RAX)
+        b.store_u64_imm32(X64_RDI, JIT_OFF_EXIT_KIND, JIT_EXIT_OOB)
+        b.jmp_rel32_to(epilogue_off)
+    }
+
+    // ---- Patch all PC-targeted jumps, CALL targets, and RIP-relative return addresses ----
+    for pp in pc_patches {
+        b.patch_rel32(pp.patch_off, pc_off[pp.target_pc])
+    }
+
+    let mem = JitMem.alloc_wx(b.bytes(), pc_off.view_of())?
+    Jit {
+        mem
+        pc_off: move pc_off
+        text_len: n_words
+        text_at: program.text_at
+        frame: program.frame
+        rodata_area: program.data_at >> 32
+    }
+}
+
+/// Releases the compiled native code pages.
+pub fn Jit.free(mut j: Jit) needs { JitOs } { j.mem.free() }
+
+/// Returns the emitted native x86_64 code size in bytes.
+pub fn Jit.code_size(j: Jit) -> u64 { j.mem.code_len }
+
+/// Emits caller-frame push for `CALL` / `CALLX`, leaving `cmp call_depth, 64` flags set.
+priv fn jit_emit_push_frame(mut b: X64Buf, ret_pc: u64, mut pc_patches: Vec<JitPcPatch>) {
+    b.load_u64(X64_RAX, X64_RDI, JIT_OFF_CALL_DEPTH)
+    b.mov_r64_r64(X64_RDX, X64_RAX)
+    b.shl_r64_imm8(X64_RDX, 6)
+    b.lea_r64_disp(X64_RCX, X64_RDI, JIT_OFF_CALL_STACK)
+    b.add_r64_r64(X64_RDX, X64_RCX)
+    b.store_u64(X64_RDX, 0, X64_R12)
+    b.store_u64(X64_RDX, 8, X64_R13)
+    b.store_u64(X64_RDX, 16, X64_R14)
+    b.store_u64(X64_RDX, 24, X64_R15)
+    b.store_u64(X64_RDX, 32, X64_RBP)
+    b.mov_r64_imm(X64_RCX, ret_pc)
+    b.store_u64(X64_RDX, 40, X64_RCX)
+    let lea_p = b.lea_rip_rel32(X64_RCX)
+    pc_patches.push(JitPcPatch { patch_off: lea_p, target_pc: ret_pc })
+    b.store_u64(X64_RDX, 48, X64_RCX)
+    b.add_r64_imm32(X64_RAX, 1)
+    b.store_u64(X64_RDI, JIT_OFF_CALL_DEPTH, X64_RAX)
+    b.cmp_r64_imm32(X64_RAX, FRAMES.to_i32())
+}
+
+/// Maps a conditional jump opcode to its x86_64 condition code.
+priv fn jit_jump_cc(op: u8) -> u8 {
+    match op {
+        JEQK | JEQ | JEQ32K | JEQ32 => X64_CC_E,
+        JNEK | JNE | JNE32K | JNE32 => X64_CC_NE,
+        JGTK | JGT | JGT32K | JGT32 => X64_CC_A,
+        JGEK | JGE | JGE32K | JGE32 => X64_CC_AE,
+        JLTK | JLT | JLT32K | JLT32 => X64_CC_B,
+        JLEK | JLE | JLE32K | JLE32 => X64_CC_BE,
+        JSGTK | JSGT | JSGT32K | JSGT32 => X64_CC_G,
+        JSGEK | JSGE | JSGE32K | JSGE32 => X64_CC_GE,
+        JSLTK | JSLT | JSLT32K | JSLT32 => X64_CC_L,
+        _ => X64_CC_LE,
+    }
+}
+
+/// Emits the actual indexed load or store at `[RCX + RAX]`.
+priv fn jit_emit_mem_access(mut b: X64Buf, width: i32, is_store: bool, is_imm: bool, val_reg: u8, imm32_s: i32) {
+    if is_store {
+        if is_imm {
+            if width == 8 {
+                b.mov_r64_imm32s(X64_RDX, imm32_s)
+                b.store_u64_sib(X64_RCX, X64_RAX, 0, X64_RDX)
+            } else if width == 4 {
+                b.mov_r32_imm32(X64_RDX, imm32_s.to_u32())
+                b.store_u32_sib(X64_RCX, X64_RAX, 0, X64_RDX)
+            } else if width == 2 {
+                b.mov_r32_imm32(X64_RDX, imm32_s.to_u32())
+                b.store_u16_sib(X64_RCX, X64_RAX, 0, X64_RDX)
+            } else {
+                b.mov_r32_imm32(X64_RDX, imm32_s.to_u32())
+                b.store_u8_sib(X64_RCX, X64_RAX, 0, X64_RDX)
+            }
+        } else {
+            if width == 8 {
+                b.store_u64_sib(X64_RCX, X64_RAX, 0, val_reg)
+            } else if width == 4 {
+                b.store_u32_sib(X64_RCX, X64_RAX, 0, val_reg)
+            } else if width == 2 {
+                b.store_u16_sib(X64_RCX, X64_RAX, 0, val_reg)
+            } else {
+                b.store_u8_sib(X64_RCX, X64_RAX, 0, val_reg)
+            }
+        }
+    } else {
+        if width == 8 {
+            b.load_u64_sib(val_reg, X64_RCX, X64_RAX, 0)
+        } else if width == 4 {
+            b.load_u32_sib(val_reg, X64_RCX, X64_RAX, 0)
+        } else if width == 2 {
+            b.load_u16_sib(val_reg, X64_RCX, X64_RAX, 0)
+        } else {
+            b.load_u8_sib(val_reg, X64_RCX, X64_RAX, 0)
+        }
+    }
+}
+
+/// Emits straight-line inline Stack fast path (zero taken branches on Stack hit) with out-of-line
+/// native fast paths for Heap, MRU Input, and (for loads) Rodata, plus cold slow-path fallback.
+priv fn jit_emit_mem(
+    mut b: X64Buf,
+    cur_pc: u64,
+    refund: u64,
+    base_reg: u8,
+    off16: i32,
+    width: i32,
+    is_store: bool,
+    is_imm: bool,
+    val_reg: u8,
+    imm32_s: i32,
+    mut slow_mems: Vec<JitSlowMemStub>,
+    mut slow_patches: Vec<JitSlowMemPatch>,
+    mut non_stack_mems: Vec<JitNonStackStub>,
+) {
+    let stub_idx = slow_mems.len()
+    slow_mems.push(JitSlowMemStub {
+        cur_pc
+        refund
+        base_reg
+        off16
+        is_store
+        is_imm
+        src_reg: val_reg
+        imm32_s
+    })
+
+    // RAX = base + off16 (full 64-bit wrapping virtual address).
+    if off16 == 0 {
+        b.mov_r64_r64(X64_RAX, base_reg)
+    } else {
+        b.lea_r64_disp(X64_RAX, base_reg, off16)
+    }
+    b.mov_r64_r64(X64_RDX, X64_RAX)
+    b.shr_r64_imm8(X64_RDX, 32)     // RDX = area
+    b.mov_r32_r32(X64_RAX, X64_RAX) // RAX = low (0..0xffffffff)
+
+    // 1. Straight-line Stack fast path (`area == 2`, zero taken branches on hit).
+    b.cmp_r64_imm32(X64_RDX, 2)
+    let jne_non_stack = b.jcc_rel32(X64_CC_NE)
+    b.lea_r64_disp(X64_RCX, X64_RAX, width)
+    b.cmp_r64_mem64(X64_RCX, X64_RDI, JIT_OFF_STACK_LEN)
+    slow_patches.push(JitSlowMemPatch { patch_off: b.jcc_rel32(X64_CC_A), stub_idx })
+    b.load_u64(X64_RCX, X64_RDI, JIT_OFF_STACK_PTR)
+    jit_emit_mem_access(mut b, width, is_store, is_imm, val_reg, imm32_s)
+    let resume_off = b.len()
+
+    non_stack_mems.push(JitNonStackStub {
+        patch_off: jne_non_stack
+        resume_off
+        stub_idx
+        width
+        is_store
+        is_imm
+        val_reg
+        imm32_s
+    })
+}
+
+// ---- Runtime Execution Driver (`Jit.run`) ----
+
+/// Runs `m` using the compiled native x86_64 code in `jit`, preserving 100% bit-for-bit parity with
+/// `Machine.run`. Re-enters native code automatically after `PURE` syscalls and slow-path memory misses.
+@overflow(wrap)
+pub fn Jit.run(jit: Jit, mut m: Machine, program: Program) -> Stop needs { JitOs } {
+    if m.units == 0 {
+        return .Fault { why: .OutOfUnits, inside: false }
+    }
+    if m.place >= jit.pc_off.len() {
+        return m.run(program)
+    }
+
+    let ctx = JitCtx.zero()
+    let i: u64 = 0
+    while i < 11 {
+        ctx.regs[i] = m.r[i]
+        i += 1
+    }
+    ctx.pc = m.place
+    ctx.units = m.units
+    ctx.pc_table_ptr = jit.mem.table_addr()
+    ctx.text_len = jit.text_len
+    ctx.text_at = jit.text_at
+    ctx.frame_size = jit.frame
+    ctx.rodata_area = jit.rodata_area
+
+    // Seed native call stack from `m.callers`.
+    let depth = m.callers.len()
+    ctx.call_depth = depth
+    let k: u64 = 0
+    while k < depth {
+        let c = m.callers[k]
+        let off = k * 8
+        ctx.call_stack[off + 0] = c.r6
+        ctx.call_stack[off + 1] = c.r7
+        ctx.call_stack[off + 2] = c.r8
+        ctx.call_stack[off + 3] = c.r9
+        ctx.call_stack[off + 4] = c.frame
+        ctx.call_stack[off + 5] = c.place
+        ctx.call_stack[off + 6] = jit.mem.base + jit.pc_off[c.place]
+        ctx.call_stack[off + 7] = 0
+        k += 1
+    }
+
+    loop {
+        if ctx.units == 0 {
+            jit_sync_all(mut m, ctx)
+            return .Fault { why: .OutOfUnits, inside: false }
+        }
+        ctx.entry_addr = jit.mem.base + jit.pc_off[ctx.pc]
+        ctx.stack_len = m.stack.len()
+        ctx.heap_len = m.heap.len()
+        ctx.input_len = m.input.len()
+        ctx.rodata_len = program.data.len()
+        ctx.near_at = m.near.at
+        ctx.near_len = m.near.length
+        ctx.near_base = m.near.base
+        ctx.near_writable = if m.near.writable { 1 } else { 0 }
+        ctx.exit_kind = 0
+        ctx.fault_code = 0
+
+        let kind = jit_enter_native(
+            jit.mem,
+            mut ctx,
+            mut m.stack,
+            mut m.heap,
+            mut m.input,
+            program.data.view_of(),
+        ).to_i32()
+
+        if kind == JIT_EXIT_DONE {
+            jit_sync_all(mut m, ctx)
+            return .Done { result: m.r[0] }
+        }
+
+        if kind == JIT_EXIT_PURE {
+            jit_sync_regs(mut m, ctx)
+            let which = ctx.exit_aux
+            let foreign = pure_foreign(which, m.r[1])
+            if foreign != 0 {
+                jit_sync_callers(mut m, ctx)
+                jit_settle(mut m, foreign)
+                return .Call { name: foreign }
+            }
+            let res = try { m.pure(program, which)? } catch {
+                e => {
+                    jit_sync_callers(mut m, ctx)
+                    return .Fault { why: e, inside: true }
+                }
+            }
+            m.r[0] = res
+            ctx.regs[0] = res
+            ctx.units = m.units
+            continue
+        }
+
+        if kind == JIT_EXIT_HOST {
+            jit_sync_all(mut m, ctx)
+            let name = ctx.exit_aux.to_u32()
+            jit_settle(mut m, name)
+            return .Call { name }
+        }
+
+        if kind == JIT_EXIT_SLOW_MEM {
+            jit_sync_regs(mut m, ctx)
+            let cur_pc = ctx.pc
+            let w = program.text[cur_pc]
+            let op = w.to_u8()
+            let addr = ctx.exit_aux
+            let n = jit_mem_width(op)
+            if jit_mem_is_store(op) {
+                let val = ctx.exit_aux2
+                if !jit_slow_store(mut m, addr, n, val) {
+                    jit_sync_callers(mut m, ctx)
+                    m.place = cur_pc + 1
+                    return .Fault { why: .Memory { at: addr, length: n, write: true }, inside: false }
+                }
+            } else {
+                match jit_slow_load(mut m, program, addr, n) {
+                    .Some(x) => {
+                        let d = (w >> 8) & 15
+                        m.r[d] = x
+                        ctx.regs[d] = x
+                    }
+                    .None => {
+                        jit_sync_callers(mut m, ctx)
+                        m.place = cur_pc + 1
+                        return .Fault { why: .Memory { at: addr, length: n, write: false }, inside: false }
+                    }
+                }
+            }
+            ctx.pc = cur_pc + 1
+            m.place = cur_pc + 1
+            continue
+        }
+
+        if kind == JIT_EXIT_OOB {
+            // Fewer than `bb_len` CUs remain: hand off the exact remaining partial block to `Machine.run`
+            // for 100% bit-for-bit per-instruction OOB/fault parity.
+            jit_sync_all(mut m, ctx)
+            return m.run(program)
+        }
+
+        // `JIT_EXIT_FAULT`
+        jit_sync_all(mut m, ctx)
+        let why: Fault = match ctx.fault_code.to_i32() {
+            JIT_FAULT_TOO_DEEP => .TooDeep,
+            JIT_FAULT_DIV_ZERO => .DivideByZero,
+            JIT_FAULT_DIV_OVERFLOW => .DivideOverflow,
+            JIT_FAULT_OVERRUN => .Overrun,
+            JIT_FAULT_CALL_OUTSIDE => .CallOutside,
+            JIT_FAULT_UNSUPPORTED => .Unsupported,
+            _ => .OutOfUnits,
+        }
+        return .Fault { why, inside: false }
+    }
+}
+
+priv fn jit_sync_regs(mut m: Machine, ctx: JitCtx) {
+    let i: u64 = 0
+    while i < 11 {
+        m.r[i] = ctx.regs[i]
+        i += 1
+    }
+    m.place = ctx.pc
+    m.units = ctx.units
+}
+
+priv fn jit_sync_callers(mut m: Machine, ctx: JitCtx) {
+    m.callers.truncate(0)
+    let depth = ctx.call_depth
+    let k: u64 = 0
+    while k < depth {
+        let off = k * 8
+        m.callers.push(Caller {
+            r6: ctx.call_stack[off + 0]
+            r7: ctx.call_stack[off + 1]
+            r8: ctx.call_stack[off + 2]
+            r9: ctx.call_stack[off + 3]
+            frame: ctx.call_stack[off + 4]
+            place: ctx.call_stack[off + 5]
+        })
+        k += 1
+    }
+}
+
+priv fn jit_sync_all(mut m: Machine, ctx: JitCtx) {
+    jit_sync_regs(mut m, ctx)
+    jit_sync_callers(mut m, ctx)
+}
+
+/// Exact replica of `Machine.settle` (which is file-private in `machine.blood`).
+priv fn jit_settle(mut m: Machine, name: u32) {
+    if m.stack.len() == STACK { return }
+    let plain = match name {
+        0x207559bd | 0x5c2a3178 | 0x7ef088ca | 0x52ba5096 | 0x85532d94 => true,
+        0xd56b5fe9 | 0xbf7188f6 | 0x13c1b505 | 0xa226d3eb | 0x5d2245e4 => true,
+        _ => false,
+    }
+    let length: u64 = 32
+    for i in 1u64..6 { if m.r[i] <= STACK { length = std.num.max(length, m.r[i]) } }
+    for i in 1u64..6 {
+        let far = m.r[i] >> 32 == 2 && (m.r[i] & 0xffffffff) + length > m.stack.len()
+        plain = plain && !far
+    }
+    if !plain { m.stack.resize_u8(STACK, 0) }
+}
+
+priv fn jit_mem_width(op: u8) -> u64 {
+    match op {
+        LD8 | ST8 | ST8K => 8,
+        LD4 | ST4 | ST4K => 4,
+        LD2 | ST2 | ST2K => 2,
+        _ => 1,
+    }
+}
+
+priv fn jit_mem_is_store(op: u8) -> bool {
+    match op {
+        ST1 | ST2 | ST4 | ST8 | ST1K | ST2K | ST4K | ST8K => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn jit_bytes_in(b: [u8], at: u64, n: u64) -> u64 {
+    match n {
+        8 => std.bytes.load_u64_le(b, at),
+        4 => std.bytes.load_u32_le(b, at).to_u64(),
+        2 => std.bytes.load_u16_le(b, at).to_u64(),
+        _ => b[at].to_u64(),
+    }
+}
+
+@inline(always)
+priv fn jit_bytes_put(mut b: Vec<u8>, at: u64, n: u64, x: u64) {
+    match n {
+        8 => b.put_u64_le(at, x),
+        4 => b.put_u32_le(at, x.to_u32()),
+        2 => b.put_u16_le(at, x.to_u16()),
+        _ => b[at] = x.to_u8(),
+    }
+}
+
+/// Slow-path load handler (deepens stack on demand, updates MRU `m.near` piece, or signals memory fault).
+@overflow(wrap)
+priv fn jit_slow_load(mut m: Machine, program: Program, at: u64, n: u64) -> Option<u64> {
+    let low = at & 0xffffffff
+    let area = at >> 32
+    if area == 2 {
+        if m.deepen(low, n) { return .Some(jit_bytes_in(m.stack.view_of(), low, n)) }
+        return .None
+    }
+    if area == 3 {
+        let heap: [u8] = m.heap.view_of()
+        if low + n <= heap.len() { return .Some(jit_bytes_in(heap, low, n)) }
+        return .None
+    }
+    if area == 4 {
+        let .Some(i) = m.piece_at(low) else { return .None }
+        let p = m.pieces[i]
+        let into = low - p.at
+        if into >= p.length || n > p.length - into { return .None }
+        m.near = p
+        return .Some(jit_bytes_in(m.input.view_of(), p.base + into, n))
+    }
+    if area == program.data_at >> 32 {
+        let data: [u8] = program.data.view_of()
+        if low + n <= data.len() { return .Some(jit_bytes_in(data, low, n)) }
+    }
+    .None
+}
+
+/// Slow-path store handler (deepens stack on demand, resolves/grows writable input piece, or signals memory fault).
+@overflow(wrap)
+priv fn jit_slow_store(mut m: Machine, at: u64, n: u64, x: u64) -> bool {
+    let low = at & 0xffffffff
+    let area = at >> 32
+    if area == 2 {
+        if m.deepen(low, n) {
+            jit_bytes_put(mut m.stack, low, n, x)
+            return true
+        }
+        return false
+    }
+    if area == 3 {
+        if low + n <= m.heap.len() {
+            jit_bytes_put(mut m.heap, low, n, x)
+            return true
+        }
+        return false
+    }
+    if area == 4 {
+        if m.reach(at, n) is .None { return false }
+        jit_bytes_put(mut m.input, m.near.base + (low - m.near.at), n, x)
+        return true
+    }
+    false
+}

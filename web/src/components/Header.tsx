@@ -30,6 +30,9 @@ const MORE: [string, Entry[]][] = [
   [
     "Look closer",
     [
+      ["/physics", "Physics"],
+      ["/shreds", "Shreds"],
+      ["/race", "Slot race"],
       ["/pulse", "Pulse"],
       ["/verify", "Verify"],
       ["/nodes", "Nodes"],
@@ -39,7 +42,18 @@ const MORE: [string, Entry[]][] = [
       ["/record", "Signed record"],
     ],
   ],
-  ["Build", [["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
+  [
+    "Build",
+    [
+      ["/trace", "sBPF Trace"],
+      ["/studio", "Blood Studio"],
+      ["/roadmap", "Roadmap"],
+      ["/source", "Source"],
+      ["/api/live", "Live feed"],
+      [OURS, "GitHub"],
+      [BLOOD, "Blood language"],
+    ],
+  ],
 ];
 /** The square buttons beside the wallet. */
 const TOOL = "grid h-9 shrink-0 place-items-center rounded-[10px] border border-white/15 text-white/85 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white";
@@ -196,8 +210,13 @@ export function Header() {
                   )}
                 </button>
               </li>
-              {[...TRADE, ...NODE, ...CODE]
-                .filter(([href]) => href !== "/rpc")
+              {[
+                ...TRADE,
+                ...NODE,
+                ...CODE,
+                ...MORE.flatMap(([, entries]) => entries),
+              ]
+                .filter(([href], idx, arr) => href !== "/rpc" && arr.findIndex(([h]) => h === href) === idx)
                 .map((entry) => (
                   <li key={entry[0]}>
                     <Line entry={entry} here={here} />

@@ -5,6 +5,8 @@
 //! `accountSubscribe`, `logsSubscribe`, `programSubscribe`) with strict
 //! non-blocking backpressure (`try_send` only; slow clients never stall fast ones).
 
+use crate::solana::count_bincode_entries_and_txs;
+use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame};
 use crate::types::{
     decode_signature, encode_pubkey, encode_signature, parse_token_account_meta,
     COMPUTE_BUDGET_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, VOTE_PROGRAM_ID,
@@ -34,6 +36,14 @@ pub const CLIENT_CHANNEL_CAPACITY: usize = 512;
 const BLOOD_STATE_CHANNEL_CAPACITY: usize = 256;
 /// Bounded broadcast channel capacity for Yellowstone Dragon's Mouth gRPC live subscribers.
 const GRPC_EVENT_CHANNEL_CAPACITY: usize = 1_024;
+/// Bounded broadcast channel capacity for drop-in ShredStream gRPC `SubscribeEntries` subscribers.
+const SHRED_ENTRY_CHANNEL_CAPACITY: usize = 2_048;
+/// Bounded broadcast channel capacity for `bloodSpecSubscribe` speculative execution events.
+const SPEC_EVENT_CHANNEL_CAPACITY: usize = 1_024;
+/// Rolling recent entry-batch window exposed via `GET /v1/shreds`.
+const SHRED_RECENT_BATCHES_CAP: usize = 32;
+/// Default max concurrent ShredStream subscribers (overridden by `STATE_SHREDSTREAM_MAX_SUBS`).
+pub const DEFAULT_SHREDSTREAM_MAX_SUBS: usize = 64;
 /// Rolling slot window maintained by [`TipFloorOracle`] for zero-hop Jito/BAM tip percentiles.
 const TIP_ORACLE_WINDOW_SLOTS: usize = 30;
 
@@ -227,6 +237,200 @@ fn tip_percentile(sorted: &[u64], pct: usize) -> u64 {
     sorted[idx]
 }
 
+/// One raw ShredStream entry batch decoded from `BSHM` v3 `TAP_TYPE_EARLY_ENTRIES` (`type = 4`).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ShredEntryEvent {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub from_set: u32,
+    pub to_set: u32,
+    pub flags: u8,
+    pub first_shred_ns: u64,
+    pub fec_done_ns: u64,
+    pub entries_bytes: Vec<u8>,
+}
+
+/// Compact JSON summary of one recent ShredStream entry batch exposed on `GET /v1/shreds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShredBatchSummary {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub from_set: u32,
+    pub to_set: u32,
+    pub fec_set: u32,
+    pub flags: u8,
+    pub fec_recovered: bool,
+    pub rs_fec_recovered: bool,
+    pub contiguous: bool,
+    pub ends_block: bool,
+    pub first_shred_ns: u64,
+    pub fec_done_ns: u64,
+    pub fec_latency_us: u64,
+    pub bytes: usize,
+    pub entries_bytes: usize,
+    pub entry_count: u32,
+    pub tx_count: u32,
+}
+
+/// Live ShredStream telemetry + latest 32 entry batches exposed on `GET /v1/shreds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShredStreamStatsSnapshot {
+    pub endpoint: &'static str,
+    pub service: &'static str,
+    pub slot: u64,
+    pub latest_slot: u64,
+    pub active_subscribers: u64,
+    pub subscribers: u64,
+    pub max_subscribers: u64,
+    pub total_batches: u64,
+    pub fec_sets_total: u64,
+    pub total_entries: u64,
+    pub total_transactions: u64,
+    pub total_bytes: u64,
+    pub fec_recovered_batches: u64,
+    pub rs_fec_recovered_total: u64,
+    pub aborted_slots: u64,
+    pub dropped_frames: u64,
+    pub recent_batches: Vec<ShredBatchSummary>,
+    pub entries: Vec<ShredBatchSummary>,
+}
+
+#[derive(Debug, Default)]
+struct ShredStatsInner {
+    total_batches: u64,
+    total_entries: u64,
+    total_transactions: u64,
+    total_bytes: u64,
+    fec_recovered_batches: u64,
+    aborted_slots: u64,
+    latest_slot: u64,
+    recent: VecDeque<ShredBatchSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecTxSummary {
+    pub signature: String,
+    pub ok: bool,
+    pub compute_units: u64,
+    pub err: Value,
+    pub logs_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecAccountSummary {
+    pub pubkey: String,
+    pub owner: String,
+    pub lamports: u64,
+    pub space: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecRollbackRecord {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub set_idx: u32,
+    pub reason: u8,
+    pub source: &'static str,
+}
+
+/// Real-time speculative execution event broadcast on `spec_tx` for `bloodSpecSubscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SpecEvent {
+    #[serde(rename_all = "camelCase")]
+    Delta {
+        slot: u64,
+        parent_slot: u64,
+        set_idx: u32,
+        flags: u8,
+        fec_done_ns: u64,
+        svm_done_ns: u64,
+        svm_exec_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+        tx_count: usize,
+        account_count: usize,
+        txs: Vec<SpecTxSummary>,
+        accounts: Vec<SpecAccountSummary>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Rollback {
+        slot: u64,
+        parent_slot: u64,
+        set_idx: u32,
+        flags: u8,
+        fec_done_ns: u64,
+        svm_done_ns: u64,
+        reason: u8,
+        source: &'static str,
+    },
+}
+
+/// Speculative `BSPEC` v1 reader status snapshot exposed on `GET /v1/spec/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecStatusSnapshot {
+    pub enabled: bool,
+    pub connected: bool,
+    pub ring_path: String,
+    pub rocksdb_writes: u64,
+    pub latest_slot: u64,
+    pub latest_parent_slot: u64,
+    pub latest_set_idx: u32,
+    pub deltas_received: u64,
+    pub rollbacks_received: u64,
+    pub slot_aborts_received: u64,
+    pub txs_pushed: u64,
+    pub accounts_pushed: u64,
+    pub overruns: u64,
+    pub last_svm_exec_us: u64,
+    pub active_spec_subscribers: u64,
+    pub last_rollback: Option<SpecRollbackRecord>,
+}
+
+#[derive(Debug)]
+struct SpecStatsInner {
+    ring_path: String,
+    connected: bool,
+    latest_slot: u64,
+    latest_parent_slot: u64,
+    latest_set_idx: u32,
+    deltas_received: u64,
+    rollbacks_received: u64,
+    slot_aborts_received: u64,
+    txs_pushed: u64,
+    accounts_pushed: u64,
+    overruns: u64,
+    last_svm_exec_us: u64,
+    last_rollback: Option<SpecRollbackRecord>,
+}
+
+impl Default for SpecStatsInner {
+    fn default() -> Self {
+        Self {
+            ring_path: crate::spec_shm::DEFAULT_SPEC_RING_PATH.to_string(),
+            connected: false,
+            latest_slot: 0,
+            latest_parent_slot: 0,
+            latest_set_idx: 0,
+            deltas_received: 0,
+            rollbacks_received: 0,
+            slot_aborts_received: 0,
+            txs_pushed: 0,
+            accounts_pushed: 0,
+            overruns: 0,
+            last_svm_exec_us: 0,
+            last_rollback: None,
+        }
+    }
+}
+
 /// Real-time events broadcast from `SubscriptionHub` to active Yellowstone Dragon's Mouth gRPC
 /// streams (allocated and emitted ONLY when at least one gRPC subscriber is connected).
 #[derive(Debug, Clone)]
@@ -238,6 +442,21 @@ pub enum GrpcStreamEvent {
     EarlyBatch {
         slot: u64,
         txs: Vec<EarlyTxEvent>,
+    },
+    SpecDelta {
+        slot: u64,
+        #[allow(dead_code)]
+        parent_slot: u64,
+        #[allow(dead_code)]
+        set_idx: u32,
+        txs: Vec<LiveTxEvent>,
+        accounts: Vec<LiveAccountChange>,
+    },
+    SpecRollback {
+        slot: u64,
+        parent_slot: u64,
+        #[allow(dead_code)]
+        reason: u8,
     },
     ConfirmedBlock {
         block: LiveBlockEvent,
@@ -618,7 +837,6 @@ struct AccountSub {
     sub_id: u64,
     client_id: u64,
     encoding: AccountEncoding,
-    #[allow(dead_code)]
     commitment: Commitment,
 }
 
@@ -642,7 +860,6 @@ struct ProgramSub {
     sub_id: u64,
     client_id: u64,
     filter: ProgramSubFilter,
-    #[allow(dead_code)]
     commitment: Commitment,
 }
 
@@ -664,8 +881,8 @@ struct HubInner {
     early_sigs_set: HashSet<[u8; 64]>,
 }
 
-/// Thread-safe (`Send + Sync`) real-time WebSocket + Yellowstone gRPC subscription hub +
-/// in-process `FeeOracle` + `TipFloorOracle` + `bloodStateSubscribe` broadcast hub.
+/// Thread-safe (`Send + Sync`) real-time WebSocket + Yellowstone gRPC + ShredStream + speculative
+/// `BSPEC` v1 subscription hub + in-process `FeeOracle` + `TipFloorOracle` + `bloodStateSubscribe`.
 pub struct SubscriptionHub {
     pub fee_oracle: Arc<FeeOracle>,
     pub tip_oracle: Arc<TipFloorOracle>,
@@ -677,6 +894,13 @@ pub struct SubscriptionHub {
     blood_state_tx: broadcast::Sender<Arc<String>>,
     latest_blood_state: ArcSwapOption<String>,
     grpc_tx: broadcast::Sender<Arc<GrpcStreamEvent>>,
+    shred_tx: broadcast::Sender<Arc<ShredEntryEvent>>,
+    spec_tx: broadcast::Sender<Arc<SpecEvent>>,
+    shred_active_subs: AtomicU64,
+    shred_max_subs: AtomicU64,
+    shred_dropped_frames: AtomicU64,
+    shred_stats: parking_lot::RwLock<ShredStatsInner>,
+    spec_stats: parking_lot::RwLock<SpecStatsInner>,
 }
 
 impl Default for SubscriptionHub {
@@ -765,10 +989,13 @@ impl SubscriptionHub {
     pub const MAX_SUBS_PER_CLIENT: usize = 128;
 
     /// Creates a new empty `SubscriptionHub` with an attached in-process [`FeeOracle`],
-    /// [`TipFloorOracle`], `bloodStateSubscribe`, and Yellowstone gRPC broadcast channels.
+    /// [`TipFloorOracle`], `bloodStateSubscribe`, Yellowstone gRPC, ShredStream, and speculative
+    /// `bloodSpecSubscribe` broadcast channels.
     pub fn new() -> Self {
         let (blood_state_tx, _) = broadcast::channel(BLOOD_STATE_CHANNEL_CAPACITY);
         let (grpc_tx, _) = broadcast::channel(GRPC_EVENT_CHANNEL_CAPACITY);
+        let (shred_tx, _) = broadcast::channel(SHRED_ENTRY_CHANNEL_CAPACITY);
+        let (spec_tx, _) = broadcast::channel(SPEC_EVENT_CHANNEL_CAPACITY);
         Self {
             fee_oracle: Arc::new(FeeOracle::new()),
             tip_oracle: Arc::new(TipFloorOracle::new()),
@@ -780,6 +1007,13 @@ impl SubscriptionHub {
             blood_state_tx,
             latest_blood_state: ArcSwapOption::empty(),
             grpc_tx,
+            shred_tx,
+            spec_tx,
+            shred_active_subs: AtomicU64::new(0),
+            shred_max_subs: AtomicU64::new(DEFAULT_SHREDSTREAM_MAX_SUBS as u64),
+            shred_dropped_frames: AtomicU64::new(0),
+            shred_stats: parking_lot::RwLock::new(ShredStatsInner::default()),
+            spec_stats: parking_lot::RwLock::new(SpecStatsInner::default()),
         }
     }
 
@@ -799,6 +1033,557 @@ impl SubscriptionHub {
     #[inline]
     pub fn subscribe_grpc(&self) -> broadcast::Receiver<Arc<GrpcStreamEvent>> {
         self.grpc_tx.subscribe()
+    }
+
+    /// Subscribes a drop-in ShredStream gRPC client to raw bincode `Vec<Entry>` batches.
+    #[inline]
+    pub fn subscribe_shreds(&self) -> broadcast::Receiver<Arc<ShredEntryEvent>> {
+        self.shred_tx.subscribe()
+    }
+
+    /// Subscribes a `bloodSpecSubscribe` WebSocket client to speculative delta/rollback events.
+    #[inline]
+    pub fn subscribe_spec(&self) -> broadcast::Receiver<Arc<SpecEvent>> {
+        self.spec_tx.subscribe()
+    }
+
+    /// Configures the reported maximum concurrent ShredStream subscriber limit.
+    #[inline]
+    pub fn set_shredstream_max_subs(&self, max_subs: usize) {
+        self.shred_max_subs
+            .store(max_subs.max(1) as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_shred_subs(&self) {
+        self.shred_active_subs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_shred_subs(&self) {
+        self.shred_active_subs.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_shred_dropped(&self, n: u64) {
+        if n > 0 {
+            self.shred_dropped_frames.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Publishes one decoded `BSHM` v3 `TAP_TYPE_EARLY_ENTRIES` (`type = 4`) frame.
+    ///
+    /// Updates lightweight rolling stats (latest 32 batches) for `GET /v1/shreds` and broadcasts
+    /// to active ShredStream gRPC subscribers with **zero `Arc` allocation when 0 receivers** are
+    /// connected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_shred_entries(
+        &self,
+        slot: u64,
+        parent_slot: u64,
+        from_set: u32,
+        to_set: u32,
+        flags: u8,
+        first_shred_ns: u64,
+        fec_done_ns: u64,
+        entries_bytes: Vec<u8>,
+    ) {
+        let bytes_len = entries_bytes.len();
+        let (entry_count, tx_count) = count_bincode_entries_and_txs(&entries_bytes);
+        let fec_recovered = (flags & 0x01) != 0;
+        let contiguous = (flags & 0x02) != 0;
+        let ends_block = (flags & 0x04) != 0;
+        let fec_latency_us = fec_done_ns.saturating_sub(first_shred_ns) / 1_000;
+
+        {
+            let mut st = self.shred_stats.write();
+            st.total_batches = st.total_batches.saturating_add(1);
+            st.total_entries = st.total_entries.saturating_add(entry_count as u64);
+            st.total_transactions = st.total_transactions.saturating_add(tx_count as u64);
+            st.total_bytes = st.total_bytes.saturating_add(bytes_len as u64);
+            if fec_recovered {
+                st.fec_recovered_batches = st.fec_recovered_batches.saturating_add(1);
+            }
+            if slot > st.latest_slot {
+                st.latest_slot = slot;
+            }
+            if st.recent.len() >= SHRED_RECENT_BATCHES_CAP {
+                st.recent.pop_front();
+            }
+            st.recent.push_back(ShredBatchSummary {
+                slot,
+                parent_slot,
+                from_set,
+                to_set,
+                fec_set: to_set,
+                flags,
+                fec_recovered,
+                rs_fec_recovered: fec_recovered,
+                contiguous,
+                ends_block,
+                first_shred_ns,
+                fec_done_ns,
+                fec_latency_us,
+                bytes: bytes_len,
+                entries_bytes: bytes_len,
+                entry_count,
+                tx_count,
+            });
+        }
+
+        // Strict 0-alloc fast path when zero ShredStream subscribers are active.
+        if self.shred_tx.receiver_count() > 0 {
+            let ev = Arc::new(ShredEntryEvent {
+                slot,
+                parent_slot,
+                from_set,
+                to_set,
+                flags,
+                first_shred_ns,
+                fec_done_ns,
+                entries_bytes,
+            });
+            let _ = self.shred_tx.send(ev);
+        }
+    }
+
+    /// Records a `BSHM` v3 `TAP_TYPE_SLOT_ABORT` (`type = 5`) frame and fans out rollback alerts
+    /// to `bloodSpecSubscribe` and Yellowstone `PROCESSED` subscribers without touching RocksDB.
+    pub fn publish_slot_abort(&self, slot: u64, parent_slot: u64, reason: u8) {
+        {
+            let mut st = self.shred_stats.write();
+            st.aborted_slots = st.aborted_slots.saturating_add(1);
+        }
+        {
+            let mut sp = self.spec_stats.write();
+            sp.slot_aborts_received = sp.slot_aborts_received.saturating_add(1);
+            sp.last_rollback = Some(SpecRollbackRecord {
+                slot,
+                parent_slot,
+                set_idx: 0,
+                reason,
+                source: "slot_abort",
+            });
+        }
+        if self.grpc_tx.receiver_count() > 0 {
+            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::SpecRollback {
+                slot,
+                parent_slot,
+                reason,
+            }));
+        }
+        if self.spec_tx.receiver_count() > 0 {
+            let _ = self.spec_tx.send(Arc::new(SpecEvent::Rollback {
+                slot,
+                parent_slot,
+                set_idx: 0,
+                flags: 0,
+                fec_done_ns: 0,
+                svm_done_ns: 0,
+                reason,
+                source: "slot_abort",
+            }));
+        }
+    }
+
+    /// Returns a JSON-ready snapshot of ShredStream stats + latest 32 entry batches (newest first).
+    pub fn shred_stats_snapshot(&self) -> ShredStreamStatsSnapshot {
+        let st = self.shred_stats.read();
+        let active_subs = self.shred_active_subs.load(Ordering::Relaxed);
+        let recent_vec: Vec<ShredBatchSummary> = st.recent.iter().rev().cloned().collect();
+        ShredStreamStatsSnapshot {
+            endpoint: "shreds.bloodclient.app:443",
+            service: "shredstream.ShredstreamProxy/SubscribeEntries",
+            slot: st.latest_slot,
+            latest_slot: st.latest_slot,
+            active_subscribers: active_subs,
+            subscribers: active_subs,
+            max_subscribers: self.shred_max_subs.load(Ordering::Relaxed),
+            total_batches: st.total_batches,
+            fec_sets_total: st.total_batches,
+            total_entries: st.total_entries,
+            total_transactions: st.total_transactions,
+            total_bytes: st.total_bytes,
+            fec_recovered_batches: st.fec_recovered_batches,
+            rs_fec_recovered_total: st.fec_recovered_batches,
+            aborted_slots: st.aborted_slots,
+            dropped_frames: self.shred_dropped_frames.load(Ordering::Relaxed),
+            recent_batches: recent_vec.clone(),
+            entries: recent_vec,
+        }
+    }
+
+    /// Updates `BSPEC` v1 shared-memory ring connection metadata for `GET /v1/spec/status`.
+    pub fn update_spec_ring_status(&self, ring_path: String, connected: bool, overruns: u64) {
+        let mut sp = self.spec_stats.write();
+        sp.ring_path = ring_path;
+        sp.connected = connected;
+        sp.overruns = overruns;
+    }
+
+    /// Returns a JSON-ready snapshot of the speculative `BSPEC` v1 consumer (`rocksdbWrites` is always 0).
+    pub fn spec_status_snapshot(&self) -> SpecStatusSnapshot {
+        let sp = self.spec_stats.read();
+        SpecStatusSnapshot {
+            enabled: true,
+            connected: sp.connected,
+            ring_path: sp.ring_path.clone(),
+            rocksdb_writes: 0,
+            latest_slot: sp.latest_slot,
+            latest_parent_slot: sp.latest_parent_slot,
+            latest_set_idx: sp.latest_set_idx,
+            deltas_received: sp.deltas_received,
+            rollbacks_received: sp.rollbacks_received,
+            slot_aborts_received: sp.slot_aborts_received,
+            txs_pushed: sp.txs_pushed,
+            accounts_pushed: sp.accounts_pushed,
+            overruns: sp.overruns,
+            last_svm_exec_us: sp.last_svm_exec_us,
+            active_spec_subscribers: self.spec_tx.receiver_count() as u64,
+            last_rollback: sp.last_rollback.clone(),
+        }
+    }
+
+    /// Fans out a speculative `BSPEC` v1 `SpecDelta` frame EXCLUSIVELY to `Commitment::Processed`
+    /// WebSocket subscribers (`accountSubscribe`, `programSubscribe`, `logsSubscribe`,
+    /// `signatureSubscribe`), `bloodSpecSubscribe`, and Yellowstone gRPC (`PROCESSED`) streams.
+    ///
+    /// NEVER writes to RocksDB and NEVER emits to `Commitment::Confirmed` or `Finalized` clients.
+    pub fn publish_spec_delta(&self, delta: &SpecDeltaFrame) {
+        let svm_exec_us = delta.svm_done_ns.saturating_sub(delta.fec_done_ns) / 1_000;
+        {
+            let mut sp = self.spec_stats.write();
+            sp.deltas_received = sp.deltas_received.saturating_add(1);
+            sp.txs_pushed = sp.txs_pushed.saturating_add(delta.txs.len() as u64);
+            sp.accounts_pushed = sp.accounts_pushed.saturating_add(delta.accounts.len() as u64);
+            sp.latest_slot = delta.slot;
+            sp.latest_parent_slot = delta.parent_slot;
+            sp.latest_set_idx = delta.set_idx;
+            sp.last_svm_exec_us = svm_exec_us;
+        }
+
+        // 1. Zero-alloc `bloodSpecSubscribe` fanout only when at least one receiver exists.
+        if self.spec_tx.receiver_count() > 0 {
+            let txs_summary: Vec<SpecTxSummary> = delta
+                .txs
+                .iter()
+                .map(|t| SpecTxSummary {
+                    signature: encode_signature(&t.signature),
+                    ok: t.ok,
+                    compute_units: t.compute_units,
+                    err: if t.ok {
+                        Value::Null
+                    } else {
+                        Value::String("SpecExecutionFailed".to_string())
+                    },
+                    logs_count: t.logs.len(),
+                })
+                .collect();
+            let first_sig = txs_summary.first().map(|t| t.signature.clone());
+            let accts_summary: Vec<SpecAccountSummary> = delta
+                .accounts
+                .iter()
+                .map(|a| SpecAccountSummary {
+                    pubkey: encode_pubkey(&a.pubkey),
+                    owner: encode_pubkey(&a.owner),
+                    lamports: a.lamports,
+                    space: a.data.len(),
+                })
+                .collect();
+            let _ = self.spec_tx.send(Arc::new(SpecEvent::Delta {
+                slot: delta.slot,
+                parent_slot: delta.parent_slot,
+                set_idx: delta.set_idx,
+                flags: delta.flags,
+                fec_done_ns: delta.fec_done_ns,
+                svm_done_ns: delta.svm_done_ns,
+                svm_exec_us,
+                signature: first_sig,
+                tx_count: delta.txs.len(),
+                account_count: delta.accounts.len(),
+                txs: txs_summary,
+                accounts: accts_summary,
+            }));
+        }
+
+        let need_grpc = self.grpc_tx.receiver_count() > 0;
+        let need_ws = self.processed_subs.load(Ordering::Relaxed) > 0;
+        if !need_grpc && !need_ws {
+            return;
+        }
+
+        let live_accounts: Vec<LiveAccountChange> = delta
+            .accounts
+            .iter()
+            .map(|a| LiveAccountChange {
+                pubkey: a.pubkey,
+                slot: delta.slot,
+                lamports: a.lamports,
+                owner: a.owner,
+                executable: a.executable,
+                rent_epoch: 0,
+                data: a.data.clone(),
+            })
+            .collect();
+
+        // Include mutated account pubkeys & owners in tx mentions when batch has 1 tx or as fallback
+        // so `logsSubscribe({ mentions: [pubkey] }, { commitment: "processed" })` matches cleanly.
+        let mut batch_acct_mentions: Vec<[u8; 32]> = Vec::new();
+        if !delta.txs.is_empty() && !delta.accounts.is_empty() {
+            let mut seen_m = HashSet::new();
+            for a in &delta.accounts {
+                if seen_m.insert(a.pubkey) {
+                    batch_acct_mentions.push(a.pubkey);
+                }
+                if seen_m.insert(a.owner) {
+                    batch_acct_mentions.push(a.owner);
+                }
+            }
+        }
+
+        let live_txs: Vec<LiveTxEvent> = delta
+            .txs
+            .iter()
+            .map(|t| {
+                let mut mentions = t.mentions.clone();
+                if delta.txs.len() == 1 {
+                    for &k in &batch_acct_mentions {
+                        if !mentions.contains(&k) {
+                            mentions.push(k);
+                        }
+                    }
+                }
+                LiveTxEvent {
+                    signature: t.signature,
+                    slot: delta.slot,
+                    err: if t.ok {
+                        None
+                    } else {
+                        Some("SpecExecutionFailed".to_string())
+                    },
+                    mentions,
+                    logs: t.logs.clone(),
+                    is_vote: false,
+                }
+            })
+            .collect();
+
+        // 2. Yellowstone gRPC PROCESSED stream push (filtered strictly to `commitment == 0` in grpc.rs).
+        if need_grpc {
+            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::SpecDelta {
+                slot: delta.slot,
+                parent_slot: delta.parent_slot,
+                set_idx: delta.set_idx,
+                txs: live_txs.clone(),
+                accounts: live_accounts.clone(),
+            }));
+        }
+
+        // 3. WebSocket `Commitment::Processed` ONLY push for accountSubscribe, programSubscribe,
+        //    logsSubscribe, and one-shot signatureSubscribe.
+        if !need_ws {
+            return;
+        }
+
+        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut matched_sig_indices: Vec<usize> = Vec::new();
+
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if inner.clients.is_empty() || inner.total_subscriptions == 0 {
+                return;
+            }
+
+            if !live_accounts.is_empty()
+                && (!inner.account_subs.is_empty() || !inner.program_subs.is_empty())
+            {
+                collect_account_and_program_deliveries(&inner, &live_accounts, &mut deliveries, true);
+            }
+
+            if !live_txs.is_empty() {
+                if !inner.signature_subs.is_empty() {
+                    for (idx, tx) in live_txs.iter().enumerate() {
+                        if inner
+                            .signature_subs
+                            .get(&tx.signature)
+                            .is_some_and(|subs| subs.iter().any(|s| s.commitment == Commitment::Processed))
+                        {
+                            matched_sig_indices.push(idx);
+                        }
+                    }
+                }
+
+                if !inner.logs_all_subs.is_empty() || !inner.logs_mention_subs.is_empty() {
+                    let mut matched: Vec<(u64, u64)> = Vec::new();
+                    let mut seen_subs: HashSet<u64> = HashSet::new();
+                    for tx in &live_txs {
+                        matched.clear();
+                        seen_subs.clear();
+
+                        for sub in &inner.logs_all_subs {
+                            if sub.commitment == Commitment::Processed
+                                && (!tx.is_vote || sub.include_votes)
+                                && seen_subs.insert(sub.sub_id)
+                            {
+                                matched.push((sub.sub_id, sub.client_id));
+                            }
+                        }
+
+                        if !inner.logs_mention_subs.is_empty() {
+                            for mention in &tx.mentions {
+                                if let Some(subs) = inner.logs_mention_subs.get(mention) {
+                                    for sub in subs {
+                                        if sub.commitment == Commitment::Processed
+                                            && seen_subs.insert(sub.sub_id)
+                                        {
+                                            matched.push((sub.sub_id, sub.client_id));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if matched.is_empty() {
+                            continue;
+                        }
+
+                        let result_str = json!({
+                            "context": { "slot": delta.slot },
+                            "value": {
+                                "signature": encode_signature(&tx.signature),
+                                "err": err_to_json(tx.err.as_deref()),
+                                "logs": &tx.logs,
+                            }
+                        })
+                        .to_string();
+
+                        for &(sub_id, client_id) in &matched {
+                            if let Some(client) = inner.clients.get(&client_id) {
+                                deliveries.push((
+                                    client.sender.clone(),
+                                    build_notification("logsNotification", &result_str, sub_id),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !live_txs.is_empty() {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            for tx in &live_txs {
+                if inner.early_sigs_set.insert(tx.signature) {
+                    inner.early_sigs_ring.push_back(tx.signature);
+                    while inner.early_sigs_ring.len() > EARLY_SIGS_DEDUP_CAP {
+                        if let Some(evicted) = inner.early_sigs_ring.pop_front() {
+                            inner.early_sigs_set.remove(&evicted);
+                        }
+                    }
+                }
+            }
+
+            if !matched_sig_indices.is_empty() {
+                let mut removed_processed = 0u64;
+                for tx_idx in matched_sig_indices {
+                    let tx = &live_txs[tx_idx];
+                    let Some(bucket) = inner.signature_subs.get_mut(&tx.signature) else {
+                        continue;
+                    };
+                    let mut fired: Vec<SignatureSub> = Vec::new();
+                    bucket.retain(|s| {
+                        if s.commitment == Commitment::Processed {
+                            fired.push(*s);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if bucket.is_empty() {
+                        inner.signature_subs.remove(&tx.signature);
+                    }
+                    if fired.is_empty() {
+                        continue;
+                    }
+                    let result_str = json!({
+                        "context": { "slot": delta.slot },
+                        "value": {
+                            "err": err_to_json(tx.err.as_deref()),
+                        }
+                    })
+                    .to_string();
+
+                    for sub in fired {
+                        let removed_sender =
+                            inner.clients.get_mut(&sub.client_id).and_then(|client| {
+                                client.subs.remove(&sub.sub_id).map(|_| client.sender.clone())
+                            });
+                        if let Some(sender) = removed_sender {
+                            inner.total_subscriptions =
+                                inner.total_subscriptions.saturating_sub(1);
+                            removed_processed += 1;
+                            deliveries.push((
+                                sender,
+                                build_notification(
+                                    "signatureNotification",
+                                    &result_str,
+                                    sub.sub_id,
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if removed_processed > 0 {
+                    self.processed_subs
+                        .fetch_sub(removed_processed, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let mut sent = 0u64;
+        for (sender, msg) in deliveries {
+            if sender.try_send(msg).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+    }
+
+    /// Fans out a `BSPEC` v1 `SpecRollback` frame to `bloodSpecSubscribe` and Yellowstone
+    /// `PROCESSED` subscribers without touching RocksDB.
+    pub fn publish_spec_rollback(&self, rb: &SpecRollbackFrame) {
+        {
+            let mut sp = self.spec_stats.write();
+            sp.rollbacks_received = sp.rollbacks_received.saturating_add(1);
+            sp.last_rollback = Some(SpecRollbackRecord {
+                slot: rb.slot,
+                parent_slot: rb.parent_slot,
+                set_idx: rb.set_idx,
+                reason: rb.reason,
+                source: "bspec_rollback",
+            });
+        }
+        if self.grpc_tx.receiver_count() > 0 {
+            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::SpecRollback {
+                slot: rb.slot,
+                parent_slot: rb.parent_slot,
+                reason: rb.reason,
+            }));
+        }
+        if self.spec_tx.receiver_count() > 0 {
+            let _ = self.spec_tx.send(Arc::new(SpecEvent::Rollback {
+                slot: rb.slot,
+                parent_slot: rb.parent_slot,
+                set_idx: rb.set_idx,
+                flags: rb.flags,
+                fec_done_ns: rb.fec_done_ns,
+                svm_done_ns: rb.svm_done_ns,
+                reason: rb.reason,
+                source: "bspec_rollback",
+            }));
+        }
     }
 
     /// Returns `true` when at least one WebSocket or Yellowstone gRPC subscriber is active.
@@ -1443,7 +2228,7 @@ impl SubscriptionHub {
             {
                 return;
             }
-            collect_account_and_program_deliveries(&inner, accounts, &mut deliveries);
+            collect_account_and_program_deliveries(&inner, accounts, &mut deliveries, false);
         }
         let mut sent = 0u64;
         for (sender, msg) in deliveries {
@@ -1575,7 +2360,7 @@ impl SubscriptionHub {
 
             // 4 & 6. accountNotification + programNotification (O(1) map lookups + shared encoding cache)
             if !inner.account_subs.is_empty() || !inner.program_subs.is_empty() {
-                collect_account_and_program_deliveries(&inner, accounts, &mut deliveries);
+                collect_account_and_program_deliveries(&inner, accounts, &mut deliveries, false);
             }
 
             // 5. logsNotification (O(1) mentions lookup with per-tx sub_id deduplication + all/allWithVotes)
@@ -1782,6 +2567,7 @@ fn collect_account_and_program_deliveries(
     inner: &HubInner,
     accounts: &[LiveAccountChange],
     deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
+    only_processed: bool,
 ) {
     for acct in accounts {
         let acct_subs = inner.account_subs.get(&acct.pubkey);
@@ -1795,6 +2581,9 @@ fn collect_account_and_program_deliveries(
         if let Some(subs) = acct_subs {
             let mut cached_acct_result: [Option<String>; 3] = [None, None, None];
             for sub in subs {
+                if only_processed && sub.commitment != Commitment::Processed {
+                    continue;
+                }
                 let Some(client) = inner.clients.get(&sub.client_id) else {
                     continue;
                 };
@@ -1819,6 +2608,9 @@ fn collect_account_and_program_deliveries(
             let mut pubkey_b58: Option<String> = None;
             let mut cached_prog_result: [Option<String>; 3] = [None, None, None];
             for sub in subs {
+                if only_processed && sub.commitment != Commitment::Processed {
+                    continue;
+                }
                 if !matches_program_filter(&acct.data, &sub.filter) {
                     continue;
                 }
@@ -2890,5 +3682,200 @@ mod tests {
         let frame2 = Arc::new(r#"{"slot":124,"feeP50":6000}"#.to_string());
         hub.publish_blood_state(Arc::clone(&frame2));
         assert_eq!(hub.latest_blood_state().as_deref(), Some(frame2.as_ref()));
+    }
+
+    #[test]
+    fn spec_delta_fans_out_strictly_to_processed_and_blood_spec_never_confirmed() {
+        use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta};
+
+        let hub = SubscriptionHub::new();
+        let (c_proc, mut rx_proc) = hub.register_client().unwrap();
+        let (c_conf, mut rx_conf) = hub.register_client().unwrap();
+
+        let watched_acct = [0xAAu8; 32];
+        let watched_prog = [0xBBu8; 32];
+        let sig = [0xCCu8; 64];
+
+        let p_acct = hub
+            .subscribe_account_with_commitment(
+                c_proc,
+                watched_acct,
+                AccountEncoding::Base64,
+                Commitment::Processed,
+            )
+            .unwrap();
+        let p_prog = hub
+            .subscribe_program_with_commitment(
+                c_proc,
+                watched_prog,
+                ProgramSubFilter {
+                    encoding: AccountEncoding::Base64,
+                    data_size: Some(4),
+                    memcmp: Vec::new(),
+                },
+                Commitment::Processed,
+            )
+            .unwrap();
+        let p_logs = hub
+            .subscribe_logs_with_commitment(
+                c_proc,
+                LogsFilter::Mentions(watched_acct),
+                Commitment::Processed,
+            )
+            .unwrap();
+        let p_sig = hub
+            .subscribe_signature_with_commitment(c_proc, sig, Commitment::Processed)
+            .unwrap();
+
+        // Identical subscriptions at Confirmed commitment MUST NOT receive speculative pushes!
+        let _c_acct = hub
+            .subscribe_account_with_commitment(
+                c_conf,
+                watched_acct,
+                AccountEncoding::Base64,
+                Commitment::Confirmed,
+            )
+            .unwrap();
+        let _c_prog = hub
+            .subscribe_program_with_commitment(
+                c_conf,
+                watched_prog,
+                ProgramSubFilter {
+                    encoding: AccountEncoding::Base64,
+                    data_size: Some(4),
+                    memcmp: Vec::new(),
+                },
+                Commitment::Confirmed,
+            )
+            .unwrap();
+        let _c_logs = hub
+            .subscribe_logs_with_commitment(
+                c_conf,
+                LogsFilter::Mentions(watched_acct),
+                Commitment::Confirmed,
+            )
+            .unwrap();
+        let _c_sig = hub
+            .subscribe_signature_with_commitment(c_conf, sig, Commitment::Confirmed)
+            .unwrap();
+
+        let mut spec_rx = hub.subscribe_spec();
+        let mut grpc_rx = hub.subscribe_grpc();
+
+        let delta = SpecDeltaFrame {
+            slot: 555_001,
+            parent_slot: 555_000,
+            set_idx: 2,
+            flags: 0b011,
+            fec_done_ns: 10_000_000,
+            svm_done_ns: 10_350_000,
+            txs: vec![SpecTxDelta {
+                signature: sig,
+                ok: true,
+                compute_units: 25_000,
+                mentions: vec![watched_acct, watched_prog],
+                logs: vec!["Program log: spec swap".to_string()],
+            }],
+            accounts: vec![SpecAccountDelta {
+                pubkey: watched_acct,
+                owner: watched_prog,
+                lamports: 777_777,
+                executable: false,
+                data: vec![1, 2, 3, 4],
+            }],
+        };
+
+        hub.publish_spec_delta(&delta);
+
+        // Confirmed subscriber received ZERO frames.
+        assert!(rx_conf.try_recv().is_err());
+
+        // Processed subscriber received all 4 notifications (account, program, logs, signature).
+        let mut proc_subs_seen = HashSet::new();
+        while let Ok(raw) = rx_proc.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            proc_subs_seen.insert(v["params"]["subscription"].as_u64().unwrap());
+        }
+        assert!(proc_subs_seen.contains(&p_acct));
+        assert!(proc_subs_seen.contains(&p_prog));
+        assert!(proc_subs_seen.contains(&p_logs));
+        assert!(proc_subs_seen.contains(&p_sig));
+
+        // bloodSpecSubscribe and Yellowstone gRPC streams received the SpecDelta.
+        match &*spec_rx.try_recv().unwrap() {
+            SpecEvent::Delta {
+                slot,
+                svm_exec_us,
+                tx_count,
+                account_count,
+                ..
+            } => {
+                assert_eq!(*slot, 555_001);
+                assert_eq!(*svm_exec_us, 350);
+                assert_eq!(*tx_count, 1);
+                assert_eq!(*account_count, 1);
+            }
+            other => panic!("expected SpecEvent::Delta, got {other:?}"),
+        }
+        assert!(matches!(
+            &*grpc_rx.try_recv().unwrap(),
+            GrpcStreamEvent::SpecDelta { slot: 555_001, .. }
+        ));
+
+        // Rollback broadcast + status snapshot invariants (rocksdb_writes == 0).
+        hub.publish_spec_rollback(&SpecRollbackFrame {
+            slot: 555_001,
+            parent_slot: 555_000,
+            set_idx: 2,
+            flags: 0,
+            fec_done_ns: 10_000_000,
+            svm_done_ns: 10_500_000,
+            reason: 1,
+        });
+        assert!(matches!(
+            &*spec_rx.try_recv().unwrap(),
+            SpecEvent::Rollback { slot: 555_001, reason: 1, .. }
+        ));
+        let st = hub.spec_status_snapshot();
+        assert_eq!(st.rocksdb_writes, 0);
+        assert_eq!(st.deltas_received, 1);
+        assert_eq!(st.rollbacks_received, 1);
+        assert_eq!(st.accounts_pushed, 1);
+        assert_eq!(st.txs_pushed, 1);
+    }
+
+    #[test]
+    fn shred_entries_stats_cap_at_32_and_zero_receiver_broadcast_works() {
+        let hub = SubscriptionHub::new();
+        // Publish 40 empty-entry batches with 0 ShredStream subscribers (zero Arc alloc path).
+        let empty_entries = 0u64.to_le_bytes().to_vec();
+        for i in 0..40u64 {
+            hub.publish_shred_entries(
+                1_000 + i,
+                999 + i,
+                0,
+                0,
+                if i % 2 == 0 { 0b011 } else { 0b010 },
+                1_000_000,
+                1_250_000,
+                empty_entries.clone(),
+            );
+        }
+        let snap = hub.shred_stats_snapshot();
+        assert_eq!(snap.total_batches, 40);
+        assert_eq!(snap.fec_recovered_batches, 20);
+        assert_eq!(snap.latest_slot, 1_039);
+        assert_eq!(snap.recent_batches.len(), 32);
+        assert_eq!(snap.recent_batches[0].slot, 1_039); // newest first
+        assert_eq!(snap.recent_batches[31].slot, 1_008);
+
+        // With an active receiver, broadcast delivers the exact ShredEntryEvent.
+        let mut rx = hub.subscribe_shreds();
+        hub.publish_shred_entries(1_040, 1_039, 1, 2, 0b111, 2_000_000, 2_100_000, vec![0; 8]);
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.slot, 1_040);
+        assert_eq!(ev.from_set, 1);
+        assert_eq!(ev.to_set, 2);
+        assert_eq!(ev.flags, 0b111);
     }
 }

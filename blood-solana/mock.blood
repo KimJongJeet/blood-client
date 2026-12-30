@@ -1,0 +1,588 @@
+/// In-memory `MockSolana` layer implementing all four zero-cost capabilities (`SolRead`,
+/// `SolWrite`, `SolCpi`, `SolSysvar`) in safe Blood — enabling ~25ms native & `std.Tape`
+/// shrinking property tests without BPF compilation or a validator.
+///
+/// Stripped to 0 bytes from sBPF v3 `.so` artifacts by `opt -passes=internalize,globaldce`.
+namespace sol.kernel
+
+/// An in-memory Solana account for deterministic native & `std.Tape` testing.
+pub struct MockAccount {
+    pubkey: Pubkey
+    owner: Pubkey
+    lamports: u64
+    is_signer: bool
+    is_writable: bool
+    data: Vec<u8>
+}
+
+/// Mutable in-memory Solana transaction ledger backing `layer MockSolana`.
+pub struct MockLedger {
+    program_id: Pubkey
+    clock_slot: u64
+    clock_timestamp: i64
+    instruction_data: Vec<u8>
+    accounts: Vec<MockAccount>
+    cpi_transfers: u64
+    total_transferred: u64
+}
+
+pub fn MockLedger.new(program_id: Pubkey, clock_slot: u64) -> MockLedger {
+    MockLedger {
+        program_id,
+        clock_slot,
+        clock_timestamp: 1_700_000_000,
+        instruction_data: [],
+        accounts: [],
+        cpi_transfers: 0,
+        total_transferred: 0,
+    }
+}
+
+priv fn read_le_u16(data: Vec<u8>, off: u64) -> u64 fails { SolError } {
+    if off > data.len() || data.len() - off < 2 { fail .BoundsError }
+    data[off].to_u64() | (data[off + 1].to_u64() << 8)
+}
+
+priv fn read_le_u32(data: Vec<u8>, off: u64) -> u64 fails { SolError } {
+    if off > data.len() || data.len() - off < 4 { fail .BoundsError }
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+}
+
+priv fn read_le_u64(data: Vec<u8>, off: u64) -> u64 fails { SolError } {
+    if off > data.len() || data.len() - off < 8 { fail .BoundsError }
+    let lo = read_le_u32(data, off)?
+    let hi = read_le_u32(data, off + 4)?
+    lo | (hi << 32)
+}
+
+priv fn write_le_u64(mut data: Vec<u8>, off: u64, value: u64) fails { SolError } {
+    if off > data.len() || data.len() - off < 8 { fail .BoundsError }
+    for i in 0..8u64 {
+        data[off + i] = ((value >> (i * 8)) & 0xff).to_u8()
+    }
+}
+
+priv fn read_le_pubkey(data: Vec<u8>, off: u64) -> Pubkey fails { SolError } {
+    if off > data.len() || data.len() - off < 32 { fail .BoundsError }
+    Pubkey {
+        w0: read_le_u64(data, off)?,
+        w1: read_le_u64(data, off + 8)?,
+        w2: read_le_u64(data, off + 16)?,
+        w3: read_le_u64(data, off + 24)?,
+    }
+}
+
+priv fn write_le_pubkey(mut data: Vec<u8>, off: u64, key: Pubkey) fails { SolError } {
+    if off > data.len() || data.len() - off < 32 { fail .BoundsError }
+    write_le_u64(mut data, off, key.w0)?
+    write_le_u64(mut data, off + 8, key.w1)?
+    write_le_u64(mut data, off + 16, key.w2)?
+    write_le_u64(mut data, off + 24, key.w3)?
+}
+
+priv fn zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0u8) }
+    out
+}
+
+pub fn mock_spl_mint(key: Pubkey, decimals: u8) -> MockAccount {
+    let data = zero_bytes(82)
+    data[44] = decimals
+    data[45] = 1u8
+    MockAccount {
+        pubkey: key,
+        owner: sol.token.SPL_TOKEN_PROGRAM,
+        lamports: 1_461_600,
+        is_signer: false,
+        is_writable: false,
+        data,
+    }
+}
+
+pub fn mock_spl_token_account(key: Pubkey, mint: Pubkey, authority: Pubkey, amount: u64) -> MockAccount {
+    let data = zero_bytes(165)
+    let _ = try {
+        write_le_pubkey(mut data, 0, mint)?
+        write_le_pubkey(mut data, 32, authority)?
+        write_le_u64(mut data, 64, amount)?
+    } catch { _ => () }
+    data[108] = 1u8
+    MockAccount {
+        pubkey: key,
+        owner: sol.token.SPL_TOKEN_PROGRAM,
+        lamports: 2_039_280,
+        is_signer: false,
+        is_writable: true,
+        data,
+    }
+}
+
+pub fn mock_vault_state(key: Pubkey, program_id: Pubkey, authority: Pubkey, fees: u64) -> MockAccount {
+    let data = zero_bytes(40)
+    let _ = try {
+        write_le_pubkey(mut data, 0, authority)?
+        write_le_u64(mut data, 32, fees)?
+    } catch { _ => () }
+    MockAccount {
+        pubkey: key,
+        owner: program_id,
+        lamports: 1_000_000,
+        is_signer: false,
+        is_writable: true,
+        data,
+    }
+}
+
+pub fn mock_signer(key: Pubkey, signs: bool) -> MockAccount {
+    MockAccount {
+        pubkey: key,
+        owner: Pubkey.zero(),
+        lamports: 10_000_000,
+        is_signer: signs,
+        is_writable: false,
+        data: [],
+    }
+}
+
+pub fn mock_oracle(key: Pubkey, program_id: Pubkey, price: u64, publish_slot: u64) -> MockAccount {
+    let data = zero_bytes(16)
+    let _ = try {
+        write_le_u64(mut data, 0, price)?
+        write_le_u64(mut data, 8, publish_slot)?
+    } catch { _ => () }
+    MockAccount {
+        pubkey: key,
+        owner: program_id,
+        lamports: 1_000_000,
+        is_signer: false,
+        is_writable: false,
+        data,
+    }
+}
+
+pub fn encode_ix_u64(tag: u8, a: u64) -> Vec<u8> {
+    let data = zero_bytes(9)
+    data[0] = tag
+    let _ = try { write_le_u64(mut data, 1, a)? } catch { _ => () }
+    data
+}
+
+pub fn encode_ix_two_u64(tag: u8, a: u64, b: u64) -> Vec<u8> {
+    let data = zero_bytes(17)
+    data[0] = tag
+    let _ = try {
+        write_le_u64(mut data, 1, a)?
+        write_le_u64(mut data, 9, b)?
+    } catch { _ => () }
+    data
+}
+
+/// Unified multi-service test layer simulating the Solana runtime and SPL Token CPIs in RAM.
+pub layer MockSolana(
+    move state: std.sync.Shared<std.sync.Mutex<MockLedger>>,
+): SolRead, SolWrite, SolCpi, SolSysvar {
+    fn account_count() -> u64 {
+        state.with_mutex { mut l => l.accounts.len() }
+    }
+
+    fn instruction_len() -> u64 {
+        state.with_mutex { mut l => l.instruction_data.len() }
+    }
+
+    fn instruction_u8(offset: u64) -> u8 fails { SolError } {
+        let res: Result<u8, SolError> = state.with_mutex { mut l =>
+            if offset >= l.instruction_data.len() { .Err(.BadInstruction) } else { .Ok(l.instruction_data[offset]) }
+        }
+        res?
+    }
+
+    fn instruction_u64(offset: u64) -> u64 fails { SolError } {
+        let res: Result<u64, SolError> = state.with_mutex { mut l =>
+            try { read_le_u64(l.instruction_data, offset)? }
+        }
+        res?
+    }
+
+    fn program_id() -> Pubkey {
+        state.with_mutex { mut l => l.program_id }
+    }
+
+    fn account(index: u64) -> AccountRef fails { SolError } {
+        let res: Result<AccountRef, SolError> = state.with_mutex { mut l =>
+            if index >= l.accounts.len() { .Err(.MissingAccount) } else { .Ok(AccountRef { idx: index }) }
+        }
+        res?
+    }
+
+    fn is_signer(a: AccountRef) -> bool {
+        state.with_mutex { mut l => l.accounts[a.idx].is_signer }
+    }
+
+    fn is_writable(a: AccountRef) -> bool {
+        state.with_mutex { mut l => l.accounts[a.idx].is_writable }
+    }
+
+    fn pubkey(a: AccountRef) -> Pubkey {
+        state.with_mutex { mut l => l.accounts[a.idx].pubkey }
+    }
+
+    fn owner(a: AccountRef) -> Pubkey {
+        state.with_mutex { mut l => l.accounts[a.idx].owner }
+    }
+
+    fn lamports(a: AccountRef) -> u64 {
+        state.with_mutex { mut l => l.accounts[a.idx].lamports }
+    }
+
+    fn data_len(a: AccountRef) -> u64 {
+        state.with_mutex { mut l => l.accounts[a.idx].data.len() }
+    }
+
+    fn read_u8(a: AccountRef, offset: u64) -> u8 fails { SolError } {
+        let res: Result<u8, SolError> = state.with_mutex { mut l =>
+            if offset >= l.accounts[a.idx].data.len() { .Err(.BoundsError) } else { .Ok(l.accounts[a.idx].data[offset]) }
+        }
+        res?
+    }
+
+    fn read_u16(a: AccountRef, offset: u64) -> u64 fails { SolError } {
+        let res: Result<u64, SolError> = state.with_mutex { mut l => try { read_le_u16(l.accounts[a.idx].data, offset)? } }
+        res?
+    }
+
+    fn read_u32(a: AccountRef, offset: u64) -> u64 fails { SolError } {
+        let res: Result<u64, SolError> = state.with_mutex { mut l => try { read_le_u32(l.accounts[a.idx].data, offset)? } }
+        res?
+    }
+
+    fn read_u64(a: AccountRef, offset: u64) -> u64 fails { SolError } {
+        let res: Result<u64, SolError> = state.with_mutex { mut l => try { read_le_u64(l.accounts[a.idx].data, offset)? } }
+        res?
+    }
+
+    fn read_pubkey(a: AccountRef, offset: u64) -> Pubkey fails { SolError } {
+        let res: Result<Pubkey, SolError> = state.with_mutex { mut l => try { read_le_pubkey(l.accounts[a.idx].data, offset)? } }
+        res?
+    }
+
+    fn write_u8(a: AccountRef, offset: u64, value: u8) fails { SolError } {
+        let res: Result<u64, SolError> = state.with_mutex { mut l =>
+            if !l.accounts[a.idx].is_writable { return .Err(.InvalidOwner) }
+            if offset >= l.accounts[a.idx].data.len() { return .Err(.BoundsError) }
+            l.accounts[a.idx].data[offset] = value
+            .Ok(0u64)
+        }
+        let _ = res?
+    }
+
+    fn write_u64(a: AccountRef, offset: u64, value: u64) fails { SolError } {
+        let res: Result<u64, SolError> = state.with_mutex { mut l =>
+            try {
+                if !l.accounts[a.idx].is_writable { fail .InvalidOwner }
+                write_le_u64(mut l.accounts[a.idx].data, offset, value)?
+                0u64
+            }
+        }
+        let _ = res?
+    }
+
+    fn write_pubkey(a: AccountRef, offset: u64, key: Pubkey) fails { SolError } {
+        let res: Result<u64, SolError> = state.with_mutex { mut l =>
+            try {
+                if !l.accounts[a.idx].is_writable { fail .InvalidOwner }
+                write_le_pubkey(mut l.accounts[a.idx].data, offset, key)?
+                0u64
+            }
+        }
+        let _ = res?
+    }
+
+    fn write_u64_signed(a: AccountRef, offset: u64, value: u64, move sig: SignerWitness) fails { SolError } {
+        let SignerWitness { account_idx } = move sig
+        let _ = account_idx
+        let res: Result<u64, SolError> = state.with_mutex { mut l =>
+            try {
+                if !l.accounts[a.idx].is_writable { fail .InvalidOwner }
+                write_le_u64(mut l.accounts[a.idx].data, offset, value)?
+                0u64
+            }
+        }
+        let _ = res?
+    }
+
+    fn transfer_signed(
+        from: AccountRef,
+        mint: AccountRef,
+        to: AccountRef,
+        move auth: SignerWitness,
+        move mint_owner: OwnerChecked,
+        amount: u64,
+        decimals: u8,
+    ) fails { SolError } {
+        let SignerWitness { account_idx: auth_idx } = move auth
+        let OwnerChecked { account_idx: checked_mint_idx, expected_owner } = move mint_owner
+        let _ = expected_owner
+        if checked_mint_idx != mint.idx { fail .InvalidMint }
+        if amount == 0 { return }
+        let res: Result<u64, SolError> = state.with_mutex { mut l =>
+            try {
+                if l.accounts[mint.idx].data.len() < 82 || l.accounts[mint.idx].data[44] != decimals {
+                    fail .InvalidMint
+                }
+                if !l.accounts[auth_idx].is_signer { fail .MissingSignature }
+                let expected_auth = read_le_pubkey(l.accounts[from.idx].data, 32)?
+                if l.accounts[auth_idx].pubkey != expected_auth { fail .MissingSignature }
+                let from_bal = read_le_u64(l.accounts[from.idx].data, 64)?
+                let to_bal = read_le_u64(l.accounts[to.idx].data, 64)?
+                if from_bal < amount { fail .InsufficientFunds }
+                if amount > std.u64.MAX - to_bal { fail .Overflow }
+                write_le_u64(mut l.accounts[from.idx].data, 64, from_bal - amount)?
+                write_le_u64(mut l.accounts[to.idx].data, 64, to_bal + amount)?
+                l.cpi_transfers += 1
+                l.total_transferred += amount
+                0u64
+            }
+        }
+        let _ = res?
+    }
+
+    fn transfer_pda(
+        from: AccountRef,
+        mint: AccountRef,
+        to: AccountRef,
+        authority: AccountRef,
+        move mint_owner: OwnerChecked,
+        seed_account: AccountRef,
+        bump: u8,
+        amount: u64,
+        decimals: u8,
+    ) fails { SolError } {
+        let OwnerChecked { account_idx: checked_mint_idx, expected_owner } = move mint_owner
+        let _ = (expected_owner, seed_account, bump)
+        if checked_mint_idx != mint.idx { fail .InvalidMint }
+        if amount == 0 { return }
+        let res: Result<u64, SolError> = state.with_mutex { mut l =>
+            try {
+                if l.accounts[mint.idx].data.len() < 82 || l.accounts[mint.idx].data[44] != decimals {
+                    fail .InvalidMint
+                }
+                let expected_auth = read_le_pubkey(l.accounts[from.idx].data, 32)?
+                if l.accounts[authority.idx].pubkey != expected_auth { fail .MissingSignature }
+                let from_bal = read_le_u64(l.accounts[from.idx].data, 64)?
+                let to_bal = read_le_u64(l.accounts[to.idx].data, 64)?
+                if from_bal < amount { fail .InsufficientFunds }
+                if amount > std.u64.MAX - to_bal { fail .Overflow }
+                write_le_u64(mut l.accounts[from.idx].data, 64, from_bal - amount)?
+                write_le_u64(mut l.accounts[to.idx].data, 64, to_bal + amount)?
+                l.cpi_transfers += 1
+                l.total_transferred += amount
+                0u64
+            }
+        }
+        let _ = res?
+    }
+
+    fn find_program_address(seed_account: AccountRef) -> (Pubkey, u8) fails { SolError } {
+        state.with_mutex { mut l =>
+            let seed = l.accounts[seed_account.idx].pubkey
+            (Pubkey { w0: seed.w0 ^ l.program_id.w0, w1: seed.w1, w2: seed.w2, w3: seed.w3 }, 255u8)
+        }
+    }
+
+    fn clock_slot() -> u64 fails { SolError } {
+        state.with_mutex { mut l => l.clock_slot }
+    }
+
+    fn clock_unix_timestamp() -> i64 fails { SolError } {
+        state.with_mutex { mut l => l.clock_timestamp }
+    }
+}
+
+// ============================================================================
+// Fast Native & `std.Tape` Shrinking Property Tests (Zero BPF Compilation)
+// ============================================================================
+
+priv fn key_n(n: u64) -> Pubkey {
+    Pubkey { w0: n, w1: n + 1, w2: n + 2, w3: n + 3 }
+}
+
+test "tape: signed vault withdraw conserves tokens and accrues bounded fees" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let vault_bal = t.uint_span(10_000, 1_000_000_000)
+    let amount = t.uint_span(1_000, vault_bal)
+    let prog = key_n(100)
+    let mint_k = key_n(200)
+    let auth_k = key_n(300)
+    let ledger = MockLedger.new(prog, 1_000)
+    ledger.instruction_data = encode_ix_u64(0u8, amount)
+    ledger.accounts.push(mock_vault_state(key_n(1), prog, auth_k, 0))
+    ledger.accounts.push(mock_spl_token_account(key_n(2), mint_k, auth_k, vault_bal))
+    ledger.accounts.push(mock_spl_token_account(key_n(3), mint_k, key_n(400), 0))
+    ledger.accounts.push(mock_spl_mint(mint_k, 6u8))
+    ledger.accounts.push(mock_signer(auth_k, true))
+
+    let state = std.sync.Shared.new_mutex<MockLedger>(move ledger)
+    defer std.sync.Shared.release_mutex(move state)
+
+    let post_vault = provide { MockSolana(state.share()) } {
+        sol.vault.dispatch()?
+    }
+    let fee = sol.math.apply_fee_bps(amount, sol.vault.VAULT_FEE_BPS)
+    let payout = amount - fee
+    assert post_vault == vault_bal - payout
+    let (user_got, fees_recorded, cpis) = state.with_mutex { mut l =>
+        (
+            read_le_u64(l.accounts[2].data, 64) ?? 0,
+            read_le_u64(l.accounts[0].data, 32) ?? 0,
+            l.cpi_transfers,
+        )
+    }
+    assert user_got == payout
+    assert fees_recorded == fee
+    assert post_vault + user_got == vault_bal
+    assert cpis == 1
+}
+
+test "tape: atomic flash loan always restores vault balance plus fee" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let vault_bal = t.uint_span(100_000, 500_000_000)
+    let principal = t.uint_span(10_000, vault_bal)
+    let fee = sol.math.apply_fee_bps(principal, sol.vault.FLASH_FEE_BPS)
+    let borrower_extra = t.uint_span(fee, fee + 50_000)
+    let prog = key_n(100)
+    let mint_k = key_n(200)
+    let vault_auth = key_n(300)
+    let borrower = key_n(301)
+
+    let ledger = MockLedger.new(prog, 2_000)
+    ledger.instruction_data = encode_ix_u64(1u8, principal)
+    ledger.accounts.push(mock_spl_token_account(key_n(10), mint_k, vault_auth, vault_bal))
+    ledger.accounts.push(mock_spl_token_account(key_n(11), mint_k, borrower, borrower_extra))
+    ledger.accounts.push(mock_spl_mint(mint_k, 6u8))
+    ledger.accounts.push(mock_signer(vault_auth, true))
+    ledger.accounts.push(mock_signer(borrower, true))
+
+    let state = std.sync.Shared.new_mutex<MockLedger>(move ledger)
+    defer std.sync.Shared.release_mutex(move state)
+
+    let post_vault = provide { MockSolana(state.share()) } {
+        sol.vault.dispatch()?
+    }
+    assert post_vault == vault_bal + fee
+}
+
+test "tape: oracle-quoted swap honors freshness and spread bounds" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let slot_now = t.uint_span(100, 100_000)
+    let age = t.uint_span(0, sol.vault.ORACLE_MAX_AGE_SLOTS)
+    let price = t.uint_span(500_000, 5_000_000)
+    let amount_in = t.uint_span(10_000, 10_000_000)
+
+    let prog = key_n(100)
+    let mint_in = key_n(201)
+    let mint_out = key_n(202)
+    let user_k = key_n(301)
+    let vault_auth = key_n(302)
+
+    let ledger = MockLedger.new(prog, slot_now)
+    ledger.instruction_data = encode_ix_two_u64(2u8, amount_in, 1)
+    ledger.accounts.push(mock_spl_token_account(key_n(1), mint_in, vault_auth, 1_000_000_000))
+    ledger.accounts.push(mock_spl_token_account(key_n(2), mint_out, vault_auth, 1_000_000_000))
+    ledger.accounts.push(mock_spl_token_account(key_n(3), mint_in, user_k, amount_in + 1_000))
+    ledger.accounts.push(mock_spl_token_account(key_n(4), mint_out, user_k, 0))
+    ledger.accounts.push(mock_spl_mint(mint_in, 6u8))
+    ledger.accounts.push(mock_spl_mint(mint_out, 6u8))
+    ledger.accounts.push(mock_signer(user_k, true))
+    ledger.accounts.push(mock_signer(vault_auth, true))
+    ledger.accounts.push(mock_oracle(key_n(9), prog, price, slot_now - age))
+
+    let state = std.sync.Shared.new_mutex<MockLedger>(move ledger)
+    defer std.sync.Shared.release_mutex(move state)
+
+    let out = provide { MockSolana(state.share()) } {
+        sol.vault.dispatch()?
+    }
+    assert out > 0
+    // Verify stale oracle is rejected at runtime as well.
+    state.with_mutex { mut l => l.clock_slot = slot_now + sol.vault.ORACLE_MAX_AGE_SLOTS + 1 }
+    let stale_err = provide { MockSolana(state.share()) } {
+        try {
+            let _ = sol.vault.dispatch()?
+            false
+        } catch { err => err == .StaleOracle }
+    }
+    assert stale_err
+}
+
+test "runtime rejects missing signature, fake mint owner, and duplicate vaults" {
+    let prog = key_n(100)
+    let mint_k = key_n(200)
+    let auth_k = key_n(300)
+
+    // Missing signer on withdraw
+    let l1 = MockLedger.new(prog, 100)
+    l1.instruction_data = encode_ix_u64(0u8, 10_000)
+    l1.accounts.push(mock_vault_state(key_n(1), prog, auth_k, 0))
+    l1.accounts.push(mock_spl_token_account(key_n(2), mint_k, auth_k, 100_000))
+    l1.accounts.push(mock_spl_token_account(key_n(3), mint_k, key_n(400), 0))
+    l1.accounts.push(mock_spl_mint(mint_k, 6u8))
+    l1.accounts.push(mock_signer(auth_k, false))
+    let s1 = std.sync.Shared.new_mutex<MockLedger>(move l1)
+    defer std.sync.Shared.release_mutex(move s1)
+    let r1 = provide { MockSolana(s1.share()) } {
+        try { let _ = sol.vault.dispatch()?; false } catch { e => e == .MissingSignature }
+    }
+    assert r1
+
+    // Fake mint owner (Cashio-style spoofed mint owned by attacker)
+    let l2 = MockLedger.new(prog, 100)
+    l2.instruction_data = encode_ix_u64(0u8, 10_000)
+    l2.accounts.push(mock_vault_state(key_n(1), prog, auth_k, 0))
+    l2.accounts.push(mock_spl_token_account(key_n(2), mint_k, auth_k, 100_000))
+    l2.accounts.push(mock_spl_token_account(key_n(3), mint_k, key_n(400), 0))
+    let fake_mint = mock_spl_mint(mint_k, 6u8)
+    fake_mint.owner = key_n(666)
+    l2.accounts.push(move fake_mint)
+    l2.accounts.push(mock_signer(auth_k, true))
+    let s2 = std.sync.Shared.new_mutex<MockLedger>(move l2)
+    defer std.sync.Shared.release_mutex(move s2)
+    let r2 = provide { MockSolana(s2.share()) } {
+        try { let _ = sol.vault.dispatch()?; false } catch { e => e == .InvalidOwner }
+    }
+    assert r2
+
+    // Duplicate vault in flash loan
+    let l3 = MockLedger.new(prog, 100)
+    l3.instruction_data = encode_ix_u64(1u8, 10_000)
+    l3.accounts.push(mock_spl_token_account(key_n(10), mint_k, auth_k, 100_000))
+    l3.accounts.push(mock_spl_token_account(key_n(10), mint_k, auth_k, 100_000))
+    l3.accounts.push(mock_spl_mint(mint_k, 6u8))
+    l3.accounts.push(mock_signer(auth_k, true))
+    l3.accounts.push(mock_signer(auth_k, true))
+    let s3 = std.sync.Shared.new_mutex<MockLedger>(move l3)
+    defer std.sync.Shared.release_mutex(move s3)
+    let r3 = provide { MockSolana(s3.share()) } {
+        try { let _ = sol.vault.dispatch()?; false } catch { e => e == .DuplicateVault }
+    }
+    assert r3
+}
+
+test "tape: Knuth 128-bit math and constant-product quotes preserve k invariant" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let r_in = t.uint_span(10_000, 1_000_000_000)
+    let r_out = t.uint_span(10_000, 1_000_000_000)
+    let amt = t.uint_span(100, 100_000_000)
+    let .Some(nz_in) = sol.math.NonZeroU64.check(r_in) else { assert false; return }
+    let .Some(nz_out) = sol.math.NonZeroU64.check(r_out) else { assert false; return }
+    let out = sol.math.constant_product_out(amt, nz_in, nz_out, 30)
+    if out is .Some(dy) {
+        let fee = sol.math.apply_fee_bps(amt, 30)
+        let before = sol.math.multiply(r_in, r_out)
+        let after = sol.math.multiply(r_in + (amt - fee), r_out - dy)
+        assert after.high > before.high || (after.high == before.high && after.low >= before.low)
+    }
+}

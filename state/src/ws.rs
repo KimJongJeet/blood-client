@@ -1,6 +1,7 @@
 use crate::db::StateDb;
 use crate::events::{
-    AccountEncoding, Commitment, LogsFilter, MemcmpFilter, ProgramSubFilter, SubscriptionHub,
+    AccountEncoding, Commitment, LogsFilter, MemcmpFilter, ProgramSubFilter, SpecEvent,
+    SubscriptionHub,
 };
 use crate::rpc::RpcEngine;
 use crate::types::{decode_pubkey, decode_signature};
@@ -40,6 +41,8 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const IMMEDIATE_SIG_SUB_ID_START: u64 = 1_000_000_000_000;
 /// Synthetic subscription ID range for `bloodStateSubscribe` stream subscriptions.
 const BLOOD_STATE_SUB_ID_START: u64 = 2_000_000_000_000;
+/// Synthetic subscription ID range for `bloodSpecSubscribe` speculative execution subscriptions.
+const BLOOD_SPEC_SUB_ID_START: u64 = 3_000_000_000_000;
 
 const RPC_ERR_PARSE: i64 = -32700;
 const RPC_ERR_INVALID_REQUEST: i64 = -32600;
@@ -50,6 +53,7 @@ const RPC_ERR_SUB_LIMIT: i64 = -32005;
 
 static NEXT_IMMEDIATE_SIG_SUB_ID: AtomicU64 = AtomicU64::new(IMMEDIATE_SIG_SUB_ID_START);
 static NEXT_BLOOD_STATE_SUB_ID: AtomicU64 = AtomicU64::new(BLOOD_STATE_SUB_ID_START);
+static NEXT_BLOOD_SPEC_SUB_ID: AtomicU64 = AtomicU64::new(BLOOD_SPEC_SUB_ID_START);
 
 /// RAII drop guard guaranteeing `SubscriptionHub::unregister_client` runs on disconnect,
 /// task cancellation, error, or panic so zero subscriptions ever leak.
@@ -117,10 +121,30 @@ async fn recv_blood_state(
     }
 }
 
+async fn recv_blood_spec(
+    rx_opt: &mut Option<broadcast::Receiver<Arc<SpecEvent>>>,
+) -> Result<Arc<SpecEvent>, broadcast::error::RecvError> {
+    match rx_opt {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn build_blood_state_notification(sub_id: u64, state_json: &str) -> String {
     let mut out = String::with_capacity(state_json.len() + 96);
     out.push_str(r#"{"jsonrpc":"2.0","method":"bloodStateNotification","params":{"result":"#);
     out.push_str(state_json);
+    out.push_str(r#","subscription":"#);
+    let mut ibuf = itoa::Buffer::new();
+    out.push_str(ibuf.format(sub_id));
+    out.push_str("}}");
+    out
+}
+
+fn build_blood_spec_notification(sub_id: u64, spec_json: &str) -> String {
+    let mut out = String::with_capacity(spec_json.len() + 96);
+    out.push_str(r#"{"jsonrpc":"2.0","method":"bloodSpecNotification","params":{"result":"#);
+    out.push_str(spec_json);
     out.push_str(r#","subscription":"#);
     let mut ibuf = itoa::Buffer::new();
     out.push_str(ibuf.format(sub_id));
@@ -147,6 +171,8 @@ async fn run_ws_loop(
     let rpc_sem = Arc::new(Semaphore::new(MAX_WS_CONCURRENT_RPC));
     let mut blood_state_subs: HashSet<u64> = HashSet::new();
     let mut blood_state_rx: Option<broadcast::Receiver<Arc<String>>> = None;
+    let mut blood_spec_subs: HashSet<u64> = HashSet::new();
+    let mut blood_spec_rx: Option<broadcast::Receiver<Arc<SpecEvent>>> = None;
 
     loop {
         tokio::select! {
@@ -193,6 +219,26 @@ async fn run_ws_loop(
                     }
                 }
             }
+            spec_res = recv_blood_spec(&mut blood_spec_rx), if !blood_spec_subs.is_empty() => {
+                match spec_res {
+                    Ok(spec_ev) => {
+                        if let Ok(spec_json) = serde_json::to_string(spec_ev.as_ref()) {
+                            for &sub_id in &blood_spec_subs {
+                                let frame = build_blood_spec_notification(sub_id, &spec_json);
+                                if socket.send(Message::Text(frame)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Skip lagged speculative frames smoothly without dropping the live socket.
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        blood_spec_rx = None;
+                    }
+                }
+            }
             _ = heartbeat.tick() => {
                 if awaiting_pong {
                     debug!(client_id, "closing unresponsive websocket peer after missed pong");
@@ -223,6 +269,8 @@ async fn run_ws_loop(
                             &rpc_sem,
                             &mut blood_state_subs,
                             &mut blood_state_rx,
+                            &mut blood_spec_subs,
+                            &mut blood_spec_rx,
                         )
                         .await;
                         for frame in frames {
@@ -330,6 +378,8 @@ pub(crate) enum ParsedWsMethod {
     ProgramUnsubscribe(u64),
     BloodStateSubscribe,
     BloodStateUnsubscribe(u64),
+    BloodSpecSubscribe,
+    BloodSpecUnsubscribe(u64),
 }
 
 #[inline]
@@ -350,6 +400,8 @@ fn is_ws_subscription_method(method: &str) -> bool {
             | "programUnsubscribe"
             | "bloodStateSubscribe"
             | "bloodStateUnsubscribe"
+            | "bloodSpecSubscribe"
+            | "bloodSpecUnsubscribe"
     )
 }
 
@@ -427,6 +479,8 @@ async fn dispatch_ws_text(
     rpc_sem: &Arc<Semaphore>,
     blood_state_subs: &mut HashSet<u64>,
     blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
+    blood_spec_subs: &mut HashSet<u64>,
+    blood_spec_rx: &mut Option<broadcast::Receiver<Arc<SpecEvent>>>,
 ) -> Vec<String> {
     if txt.len() > MAX_WS_FRAME_BYTES {
         return vec![rpc_error(
@@ -455,6 +509,8 @@ async fn dispatch_ws_text(
                 &mut immediate_notifications,
                 blood_state_subs,
                 blood_state_rx,
+                blood_spec_subs,
+                blood_spec_rx,
             )
             .await
             {
@@ -512,6 +568,8 @@ async fn dispatch_ws_text(
                             &mut immediate_notifications,
                             blood_state_subs,
                             blood_state_rx,
+                            blood_spec_subs,
+                            blood_spec_rx,
                         )
                         .await
                         {
@@ -604,6 +662,7 @@ fn assemble_json_array_strings(items: impl IntoIterator<Item = String>) -> Strin
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn classify_and_run_object(
     mut obj: Map<String, Value>,
     client_id: u64,
@@ -612,6 +671,8 @@ async fn classify_and_run_object(
     immediate_notifications: &mut Vec<String>,
     blood_state_subs: &mut HashSet<u64>,
     blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
+    blood_spec_subs: &mut HashSet<u64>,
+    blood_spec_rx: &mut Option<broadcast::Receiver<Arc<SpecEvent>>>,
 ) -> ClassifiedItem {
     let id = match obj.remove("id") {
         None => Value::Null,
@@ -702,6 +763,8 @@ async fn classify_and_run_object(
         immediate_notifications,
         blood_state_subs,
         blood_state_rx,
+        blood_spec_subs,
+        blood_spec_rx,
     )
     .await
     {
@@ -711,6 +774,7 @@ async fn classify_and_run_object(
     ClassifiedItem::ImmediateReply(reply_val.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_ws_method(
     parsed: ParsedWsMethod,
     client_id: u64,
@@ -719,6 +783,8 @@ async fn execute_ws_method(
     immediate_notifications: &mut Vec<String>,
     blood_state_subs: &mut HashSet<u64>,
     blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
+    blood_spec_subs: &mut HashSet<u64>,
+    blood_spec_rx: &mut Option<broadcast::Receiver<Arc<SpecEvent>>>,
 ) -> Result<Value, RpcFailure> {
     match parsed {
         ParsedWsMethod::SlotSubscribe { commitment } => {
@@ -840,6 +906,24 @@ async fn execute_ws_method(
             }
             Ok(json!(removed))
         }
+        ParsedWsMethod::BloodSpecSubscribe => {
+            if blood_spec_subs.len() >= crate::events::MAX_SUBS_PER_CLIENT {
+                return Err(RpcFailure::sub_limit());
+            }
+            let sub_id = NEXT_BLOOD_SPEC_SUB_ID.fetch_add(1, Ordering::Relaxed);
+            if blood_spec_rx.is_none() {
+                *blood_spec_rx = Some(hub.subscribe_spec());
+            }
+            blood_spec_subs.insert(sub_id);
+            Ok(json!(sub_id))
+        }
+        ParsedWsMethod::BloodSpecUnsubscribe(sub_id) => {
+            let removed = blood_spec_subs.remove(&sub_id);
+            if blood_spec_subs.is_empty() {
+                *blood_spec_rx = None;
+            }
+            Ok(json!(removed))
+        }
     }
 }
 
@@ -875,6 +959,10 @@ pub(crate) fn parse_ws_method(method: &str, params: &[Value]) -> Result<ParsedWs
         )?)),
         "bloodStateSubscribe" => parse_blood_state_subscribe(params),
         "bloodStateUnsubscribe" => Ok(ParsedWsMethod::BloodStateUnsubscribe(
+            parse_unsubscribe_id(method, params)?,
+        )),
+        "bloodSpecSubscribe" => parse_blood_spec_subscribe(params),
+        "bloodSpecUnsubscribe" => Ok(ParsedWsMethod::BloodSpecUnsubscribe(
             parse_unsubscribe_id(method, params)?,
         )),
         other => Err(RpcFailure::method_not_found(other)),
@@ -919,6 +1007,23 @@ fn parse_blood_state_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFa
         Value::Null | Value::Object(_) => Ok(ParsedWsMethod::BloodStateSubscribe),
         _ => Err(RpcFailure::invalid_params(
             "bloodStateSubscribe optional parameter must be a config object",
+        )),
+    }
+}
+
+fn parse_blood_spec_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
+    if params.is_empty() {
+        return Ok(ParsedWsMethod::BloodSpecSubscribe);
+    }
+    if params.len() > 1 {
+        return Err(RpcFailure::invalid_params(
+            "bloodSpecSubscribe takes at most 1 optional config object",
+        ));
+    }
+    match &params[0] {
+        Value::Null | Value::Object(_) => Ok(ParsedWsMethod::BloodSpecSubscribe),
+        _ => Err(RpcFailure::invalid_params(
+            "bloodSpecSubscribe optional parameter must be a config object",
         )),
     }
 }
@@ -2459,6 +2564,113 @@ mod tests {
             early_notifs["logsNotification"]["params"]["result"]["value"]["signature"],
             early_sig_b58
         );
+
+        client.send_close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_blood_spec_subscribe_receives_delta_and_rollback_and_unsubscribes() {
+        use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let rpc = make_test_rpc(&db, &hub);
+
+        let hub_for_route = Arc::clone(&hub);
+        let db_for_route = Arc::clone(&db);
+        let rpc_for_route = Arc::clone(&rpc);
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                handle_ws_upgrade(
+                    ws,
+                    Arc::clone(&hub_for_route),
+                    Arc::clone(&db_for_route),
+                    Arc::clone(&rpc_for_route),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut client = RawWsClient::connect(addr, "/ws").await;
+
+        client
+            .send_text(&json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "bloodSpecSubscribe",
+                "params": []
+            }).to_string())
+            .await;
+        let sub_resp = client.recv_json().await;
+        assert_eq!(sub_resp["id"], 91);
+        let sub_id = sub_resp["result"].as_u64().expect("bloodSpecSubscribe sub_id");
+        assert!(sub_id >= BLOOD_SPEC_SUB_ID_START);
+
+        hub.publish_spec_delta(&SpecDeltaFrame {
+            slot: 777_001,
+            parent_slot: 777_000,
+            set_idx: 4,
+            flags: 0b011,
+            fec_done_ns: 1_000_000,
+            svm_done_ns: 1_200_000,
+            txs: vec![SpecTxDelta {
+                signature: [0x22; 64],
+                ok: true,
+                compute_units: 18_000,
+                mentions: vec![[0x11; 32]],
+                logs: vec!["Program log: ok".to_string()],
+            }],
+            accounts: vec![SpecAccountDelta {
+                pubkey: [0x11; 32],
+                owner: SYSTEM_PROGRAM_ID,
+                lamports: 42_000,
+                executable: false,
+                data: Vec::new(),
+            }],
+        });
+
+        let notif = client.recv_json().await;
+        assert_eq!(notif["method"], "bloodSpecNotification");
+        assert_eq!(notif["params"]["subscription"], sub_id);
+        assert_eq!(notif["params"]["result"]["kind"], "delta");
+        assert_eq!(notif["params"]["result"]["slot"], 777_001);
+        assert_eq!(notif["params"]["result"]["svmExecUs"], 200);
+        assert_eq!(notif["params"]["result"]["txCount"], 1);
+        assert_eq!(notif["params"]["result"]["accountCount"], 1);
+
+        hub.publish_spec_rollback(&SpecRollbackFrame {
+            slot: 777_001,
+            parent_slot: 777_000,
+            set_idx: 4,
+            flags: 0,
+            fec_done_ns: 1_000_000,
+            svm_done_ns: 1_300_000,
+            reason: 2,
+        });
+        let rb_notif = client.recv_json().await;
+        assert_eq!(rb_notif["method"], "bloodSpecNotification");
+        assert_eq!(rb_notif["params"]["result"]["kind"], "rollback");
+        assert_eq!(rb_notif["params"]["result"]["reason"], 2);
+
+        client
+            .send_text(&json!({
+                "jsonrpc": "2.0",
+                "id": 92,
+                "method": "bloodSpecUnsubscribe",
+                "params": [sub_id]
+            }).to_string())
+            .await;
+        let unsub = client.recv_json().await;
+        assert_eq!(unsub["id"], 92);
+        assert_eq!(unsub["result"], true);
 
         client.send_close().await;
         server.abort();

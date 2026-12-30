@@ -1,6 +1,7 @@
 /// Zero-copy `/dev/shm` lock-free Single-Producer Multi-Consumer (SPMC) ring (`BSHM` v3) for
-/// streaming `BTAP` v1/v2 frames (`Block`, `EARLY_SLOT`, `EARLY_BATCH`) from Blood `node` to
-/// Rust `blood-state` and Blood `svm` with sub-50us IPC latency and zero TCP loopback copies.
+/// streaming `BTAP` frames (`Block = 1`, `EARLY_SLOT = 2`, `EARLY_BATCH = 3`,
+/// `EARLY_ENTRIES = 4`, `SLOT_ABORT = 5`) from Blood `node` to Rust `blood-state`, ShredStream,
+/// and Blood `svm` with sub-50us IPC latency and zero TCP loopback copies.
 ///
 /// Exact shared binary layout (little-endian, 64-byte cache-line aligned):
 ///   Header (bytes 0..64):
@@ -16,7 +17,7 @@
 ///   Metadata ring `mcache` (bytes 64..16_448, 256 entries × 64 bytes):
 ///     Entry `idx = seq & 255` at offset `64 + idx * 64`:
 ///     +0..8   seqlock        = odd (`seq*2 + 1`) while writing, even (`seq*2 + 2`) when published
-///     +8..12  frame_type     = 1 (Block), 2 (EARLY_SLOT), 3 (EARLY_BATCH)
+///     +8..12  frame_type     = 1 (Block), 2 (EARLY_SLOT), 3 (EARLY_BATCH), 4 (EARLY_ENTRIES), 5 (SLOT_ABORT)
 ///     +12..16 frame_len      = exact byte length of the BTAP wire frame in `dcache`
 ///     +16..24 dcache_off     = contiguous 8-byte aligned offset inside `dcache`
 ///     +24..32 slot           = Solana slot number
@@ -173,11 +174,47 @@ pub fn ShmRing.publish(mut r: ShmRing, frame_type: u8, slot: u64, now_ns: u64, f
 }
 
 /// Inspects a raw `BTAP` frame header (`magic[4] | frame_len[4] | type[1] | slot[8]`) and publishes it.
+/// Supports all `BTAP` frame types `1` (`Block`), `2` (`EARLY_SLOT`), `3` (`EARLY_BATCH`),
+/// `4` (`EARLY_ENTRIES`), and `5` (`SLOT_ABORT`).
 pub fn ShmRing.publish_btap(mut r: ShmRing, now_ns: u64, frame: [u8]) -> bool {
     if !r.map.is_live() || frame.len() < TAP_HEADER_LEN + 9 { return false }
     let frame_type = frame[TAP_HEADER_LEN]
     let slot = std.bytes.load_u64_le(frame, TAP_HEADER_LEN + 1)
     r.publish(frame_type, slot, now_ns, frame)
+}
+
+/// Encodes and publishes one `TAP_TYPE_EARLY_ENTRIES` (`type = 4`) ShredStream frame directly into `BSHM` v3.
+pub fn ShmRing.publish_early_entries(
+    mut r: ShmRing,
+    now_ns: u64,
+    slot: u64,
+    parent_slot: u64,
+    from_set: u32,
+    to_set: u32,
+    flags: u8,
+    first_shred_ns: u64,
+    fec_done_ns: u64,
+    entries_bytes: [u8],
+) -> bool {
+    if !r.map.is_live() || entries_bytes.is_empty() { return false }
+    let frame = tap_early_entries_frame(
+        slot,
+        parent_slot,
+        from_set,
+        to_set,
+        flags,
+        first_shred_ns,
+        fec_done_ns,
+        entries_bytes,
+    )
+    r.publish(TAP_TYPE_EARLY_ENTRIES, slot, now_ns, frame.view_of())
+}
+
+/// Encodes and publishes one `TAP_TYPE_SLOT_ABORT` (`type = 5`) frame directly into `BSHM` v3.
+pub fn ShmRing.publish_slot_abort(mut r: ShmRing, now_ns: u64, slot: u64, parent_slot: u64, reason: u8) -> bool {
+    if !r.map.is_live() || slot == 0 { return false }
+    let frame = tap_slot_abort_frame(slot, parent_slot, reason)
+    r.publish(TAP_TYPE_SLOT_ABORT, slot, now_ns, frame.view_of())
 }
 
 /// Closes and unmaps the shared-memory ring cleanly. Returns `true` if unmapped without error.

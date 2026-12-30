@@ -1,0 +1,23 @@
+Package {
+    name: "blood_svm"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "sol_compat_init",
+            "sol_compat_fini",
+            "sol_compat_elf_loader_v1",
+            "sol_compat_vm_validate_v1",
+            "sol_compat_vm_interp_v1",
+            "sol_compat_syscall_execute_v1",
+            "sol_compat_vm_syscall_execute_v1",
+        ]
+    }
+    deps: [
+        Dep {
+            name: "svm"
+            source: .Path { path: "../svm" }
+            allow_ffi: true
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+}

@@ -71,7 +71,7 @@ priv struct BundleOrig {
 }
 
 /// Decoded, validated transaction ready to load and execute inside `Bank.simulate` or `Bank.simulate_bundle`.
-priv struct SimPrepared {
+struct SimPrepared {
     t: Transaction
     terms: Terms
     fee: u64
@@ -98,6 +98,8 @@ pub struct Bank {
     patience: u64
     sim_patience: u64 = SIM_PATIENCE
     spent: u64
+    /// Active reversible mid-slot speculative overlay, if any.
+    spec: Option<SpecSlot> = .None
 }
 
 /// So much time a block has, unless told otherwise: a slot is about 218 ms.
@@ -347,7 +349,7 @@ priv fn is_invoked_program(t: Transaction, index: u64) -> bool {
     false
 }
 
-priv fn split_sim_logs(raw: [u8]) -> Vec<str> {
+fn split_sim_logs(raw: [u8]) -> Vec<str> {
     let out: Vec<str> = []
     if raw.len() == 0 { return out }
     let start: u64 = 0
@@ -381,7 +383,7 @@ priv fn collect_sim_inner(r: Run) -> Vec<SimInner> {
     out
 }
 
-priv fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> {
+fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> {
     let .Some(t) = read_transaction(raw) else { return .Err(sim_empty(true, .Some(MALFORMED), [], [])) }
     let missing: Vec<Key> = []
     let stale: Vec<Key> = []
@@ -799,7 +801,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
 priv const TRIES_MOST: u64 = 6
 
 /// What is taken for granted about accounts that the store does not know.
-priv struct Guesses {
+struct Guesses {
     /// Signers have something to spend.
     rich: bool
     /// Token accounts of the signers that they must have had all along: which of the transaction's accounts, and what they look like.
@@ -846,7 +848,7 @@ priv fn note(mut list: Vec<(u64, u64)>, index: u64, value: u64) -> bool {
 }
 
 /// Takes the accounts of a transaction out of the store. Gives how many bytes they count for.
-priv fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses) -> u64 {
+fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses) -> u64 {
     let size = t.lendings.len() * TABLE_SIZE
     let homes: Vec<Key> = []
     for i in 0..t.keys.len() {
@@ -908,7 +910,7 @@ priv fn holds(keys: [Key], key: Key) -> bool {
 }
 
 /// Takes the fee from the first account.
-priv fn Run.charge_payer(mut r: Run, store: Store, fee: u64) -> Option<Refusal> {
+fn Run.charge_payer(mut r: Run, store: Store, fee: u64) -> Option<Refusal> {
     let payer: view Held = r.held[0]
     let have = payer.lamports
     if have == 0 { return .Some(NO_PAYER) }
@@ -924,7 +926,7 @@ priv fn Run.charge_payer(mut r: Run, store: Store, fee: u64) -> Option<Refusal> 
 }
 
 /// Whether everything that the transaction calls is a program.
-priv fn Run.check_programs(r: Run, t: Transaction) -> Option<Refusal> {
+fn Run.check_programs(r: Run, t: Transaction) -> Option<Refusal> {
     for order in t.orders {
         let program: view Held = r.held[order.program]
         if program.key == NATIVE_LOADER { continue }
@@ -967,7 +969,7 @@ priv fn Run.run_all_inner(mut r: Run, store: Store, t: Transaction, raw: [u8], m
 }
 
 /// Nobody may leave an account behind with less than its rent, unless it had less before and nothing was taken from it.
-priv fn Run.check_rent(r: Run, store: Store) -> Option<Refusal> {
+fn Run.check_rent(r: Run, store: Store) -> Option<Refusal> {
     for i in 0..r.held.len() {
         let h: view Held = r.held[i]
         if !h.writable || h.lamports == 0 || h.key == INCINERATOR { continue }
@@ -1004,7 +1006,7 @@ priv fn Run.undo(mut r: Run, store: Store, t: Transaction, raw: [u8]) {
 }
 
 /// Restores every borrowed account buffer back into `store` with zero mutations (no balance, owner, data, nonce, or `used` changes).
-priv fn Run.restore(mut r: Run, mut store: Store) {
+fn Run.restore(mut r: Run, mut store: Store) {
     for held in move std.mem.take(mut r.held) {
         if held.key == INSTRUCTIONS || held.place == NO_PLACE { continue }
         let original = match move held.was {
@@ -1161,4 +1163,669 @@ priv fn Transaction.write_down(t: Transaction, raw: [u8]) -> Vec<u8> {
     }
     out.push_u16_le(0)
     out
+}
+
+// ============================================================================
+// Shred-Level Speculative Execution (`SpecSlot` Overlay + `BSPEC` v1 Wire)
+// ============================================================================
+
+/// `BTAP` wire frame magic (`"BTAP"`) and frame type tags shared with `node/tap.blood`.
+pub const BTAP_MAGIC: [u8; 4] = [0x42, 0x54, 0x41, 0x50]
+pub const BTAP_HEADER_LEN: u64 = 8
+pub const TAP_TYPE_BLOCK: u8 = 1
+pub const TAP_TYPE_EARLY_SLOT: u8 = 2
+pub const TAP_TYPE_EARLY_BATCH: u8 = 3
+pub const TAP_TYPE_EARLY_ENTRIES: u8 = 4
+pub const TAP_TYPE_SLOT_ABORT: u8 = 5
+
+/// `BSPEC` v1 binary output frame constants (`"BSPC"`, version 1).
+pub const BSPEC_MAGIC: [u8; 4] = [0x42, 0x53, 0x50, 0x43]
+pub const BSPEC_VERSION: u8 = 1
+pub const BSPEC_KIND_DELTA: u8 = 1
+pub const BSPEC_KIND_ROLLBACK: u8 = 2
+/// Set in `BSPEC` delta `flags` when per-batch time budget cut off remaining transactions.
+pub const BSPEC_FLAG_BUDGET_HIT: u8 = 0x80
+/// Rollback reason emitted when a confirmed block arrives with mismatched `(slot, parent)`.
+pub const SPEC_ABORT_FORK_MISMATCH: u8 = 0xfe
+/// Rollback reason emitted when a new speculative slot supersedes an older unfinished one.
+pub const SPEC_ABORT_SUPERSEDED: u8 = 0xfd
+
+/// Default strict per-batch execution budget (4 ms) so speculative execution never starves confirmed blocks.
+pub const SPEC_BATCH_BUDGET_NS: u64 = 4_000_000
+/// Upper safety cap on Solana bincode entries / transactions parsed from a single early batch.
+priv const SPEC_ENTRIES_MAX: u64 = 65_536
+
+/// Decoded early BTAP frame read from `/dev/shm/bloodclient/btap-v3.ring`.
+pub enum BtapEarlyFrame {
+    EarlySlot { slot: u64, parent: u64 }
+    EarlyEntries {
+        slot: u64
+        parent: u64
+        from_set: u32
+        to_set: u32
+        flags: u8
+        first_shred_ns: u64
+        fec_done_ns: u64
+        entries: Vec<u8>
+    }
+    SlotAbort { slot: u64, parent: u64, reason: u8 }
+}
+
+/// One speculatively executed transaction record serialized inside a `BSPEC` v1 `SpecDelta` frame.
+pub struct SpecTxOut {
+    sig: [u8; 64]
+    ok: bool
+    cu: u64
+    logs: Vec<u8>
+}
+
+/// One speculatively mutated account record serialized inside a `BSPEC` v1 `SpecDelta` frame.
+pub struct SpecAcctOut {
+    key: Key
+    owner: Key
+    lamports: u64
+    executable: bool
+    data: Vec<u8>
+}
+
+/// Compact binary `BSPEC` v1 frame (`kind = 1` SpecDelta or `kind = 2` SpecRollback).
+pub struct BspecFrame {
+    kind: u8
+    slot: u64
+    parent: u64
+    set_idx: u32
+    flags: u8
+    fec_done_ns: u64
+    svm_done_ns: u64
+    txs: Vec<SpecTxOut>
+    accts: Vec<SpecAcctOut>
+}
+
+/// Reversible mid-slot speculative overlay reusing `BundleOrig`, `snapshot_bundle_key`, `commit_sim`,
+/// and `restore_bundle_orig`. Guarantees exact atomic rollback on `SLOT_ABORT` or block arrival.
+pub struct SpecSlot {
+    slot: u64
+    parent: u64
+    next_set: u32
+    batches_applied: u64
+    txs_executed: u64
+    txs_passed: u64
+    orig: Vec<BundleOrig>
+    seen: std.SecureMap<Key, u64>
+    saved_slot: u64
+    saved_weight: u64
+    saved_margin: u64
+    saved_heavy: u64
+    saved_nonce: Key
+    saved_spent: u64
+    saved_clock: Option<Vec<u8>>
+}
+
+/// Decodes a raw `BTAP` wire frame (`magic[4] | frame_len[4] | type[1] | payload[...]`) for early types
+/// `TAP_TYPE_EARLY_SLOT=2`, `TAP_TYPE_EARLY_ENTRIES=4`, and `TAP_TYPE_SLOT_ABORT=5`.
+pub fn decode_btap_early_frame(frame: [u8]) -> Option<BtapEarlyFrame> {
+    if frame.len() < BTAP_HEADER_LEN + 1 { return .None }
+    if !std.bytes.eq(frame[0..4], BTAP_MAGIC) { return .None }
+    let payload_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    if payload_len == 0 || BTAP_HEADER_LEN + payload_len > frame.len() { return .None }
+    let p = frame[BTAP_HEADER_LEN..BTAP_HEADER_LEN + payload_len]
+    let kind = p[0]
+    if kind == TAP_TYPE_EARLY_SLOT {
+        if p.len() < 17 { return .None }
+        let slot = std.bytes.load_u64_le(p, 1)
+        let parent = std.bytes.load_u64_le(p, 9)
+        return .Some(.EarlySlot { slot, parent })
+    }
+    if kind == TAP_TYPE_EARLY_ENTRIES {
+        if p.len() < 46 { return .None }
+        let slot = std.bytes.load_u64_le(p, 1)
+        let parent = std.bytes.load_u64_le(p, 9)
+        let from_set = std.bytes.load_u32_le(p, 17)
+        let to_set = std.bytes.load_u32_le(p, 21)
+        let flags = p[25]
+        let first_shred_ns = std.bytes.load_u64_le(p, 26)
+        let fec_done_ns = std.bytes.load_u64_le(p, 34)
+        let entries_len = std.bytes.load_u32_le(p, 42).to_u64()
+        if 46 + entries_len > p.len() { return .None }
+        return .Some(.EarlyEntries {
+            slot,
+            parent,
+            from_set,
+            to_set,
+            flags,
+            first_shred_ns,
+            fec_done_ns,
+            entries: p[46..46 + entries_len].to_vec(),
+        })
+    }
+    if kind == TAP_TYPE_SLOT_ABORT {
+        if p.len() < 18 { return .None }
+        let slot = std.bytes.load_u64_le(p, 1)
+        let parent = std.bytes.load_u64_le(p, 9)
+        let reason = p[17]
+        return .Some(.SlotAbort { slot, parent, reason })
+    }
+    .None
+}
+
+/// Encodes a `TAP_TYPE_EARLY_SLOT=2` wire frame.
+pub fn encode_btap_early_slot(slot: u64, parent: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(25)
+    out.push_bytes(BTAP_MAGIC)
+    out.push_u32_le(17)
+    out.push(TAP_TYPE_EARLY_SLOT)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out
+}
+
+/// Encodes a `TAP_TYPE_EARLY_ENTRIES=4` wire frame.
+pub fn encode_btap_early_entries(
+    slot: u64,
+    parent: u64,
+    from_set: u32,
+    to_set: u32,
+    flags: u8,
+    first_shred_ns: u64,
+    fec_done_ns: u64,
+    entries: [u8],
+) -> Vec<u8> {
+    let payload_len = 46 + entries.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(BTAP_HEADER_LEN + payload_len)
+    out.push_bytes(BTAP_MAGIC)
+    out.push_u32_le(payload_len.to_u32())
+    out.push(TAP_TYPE_EARLY_ENTRIES)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out.push_u32_le(from_set)
+    out.push_u32_le(to_set)
+    out.push(flags)
+    out.push_u64_le(first_shred_ns)
+    out.push_u64_le(fec_done_ns)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_bytes(entries)
+    out
+}
+
+/// Encodes a `TAP_TYPE_SLOT_ABORT=5` wire frame.
+pub fn encode_btap_slot_abort(slot: u64, parent: u64, reason: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(26)
+    out.push_bytes(BTAP_MAGIC)
+    out.push_u32_le(18)
+    out.push(TAP_TYPE_SLOT_ABORT)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out.push(reason)
+    out
+}
+
+/// Advances `r` across one raw Solana wire transaction (legacy, v0 `0x80`, or SIMD-0385 v1 `0x81`).
+priv fn skip_wire_tx(mut r: std.bytes.Reader) -> Option<()> {
+    let start = r.pos()
+    let first = r.u8()?
+    if first == 0x81 {
+        let signers = r.u8()?.to_u64()
+        if signers == 0 { return .None }
+        let read_signed = r.u8()?.to_u64()
+        let read_other = r.u8()?.to_u64()
+        let settings = r.u32_le()?
+        if settings > 0x1f || (settings & 1) != ((settings >> 1) & 1) { return .None }
+        r.skip(32)?
+        let instructions = r.u8()?.to_u64()
+        let keys = r.u8()?.to_u64()
+        if keys > LOCKS_MOST || read_signed >= signers || signers + read_other > keys { return .None }
+        r.skip(keys * 32)?
+        for bit in 0u32..5 {
+            if ((settings >> bit) & 1) == 1 { r.skip(4)? }
+        }
+        let heads = r.take(instructions * 4)?.to_vec()
+        for i in 0..instructions {
+            let accts = heads[i * 4 + 1].to_u64()
+            let dlen = std.bytes.load_u16_le(heads, i * 4 + 2).to_u64()
+            r.skip(accts + dlen)?
+        }
+        r.skip(signers * 64)?
+        if r.pos() - start > YOUNGEST_MOST { return .None }
+        return .Some(())
+    }
+    if first == 0 || first > 0x7f { return .None }
+    let sig_count = first.to_u64()
+    r.skip(sig_count * 64)?
+    let lead = r.u8()?
+    if lead > 0x80 { return .None }
+    let versioned = lead == 0x80
+    let signers = (if versioned { r.u8()? } else { lead }).to_u64()
+    let read_signed = r.u8()?.to_u64()
+    let read_other = r.u8()?.to_u64()
+    let keys = read_length(mut r)?
+    if signers != sig_count || read_signed >= signers || signers + read_other > keys { return .None }
+    r.skip(keys * 32 + 32)?
+    let ix_count = read_length(mut r)?
+    for _ in 0..ix_count {
+        r.skip(1)?
+        let accts = read_length(mut r)?
+        r.skip(accts)?
+        let dlen = read_length(mut r)?
+        r.skip(dlen)?
+    }
+    if versioned {
+        let alt_count = read_length(mut r)?
+        for _ in 0..alt_count {
+            r.skip(32)?
+            let w = read_length(mut r)?
+            r.skip(w)?
+            let ro = read_length(mut r)?
+            r.skip(ro)?
+        }
+    }
+    if r.pos() - start > PACKET { return .None }
+    .Some(())
+}
+
+/// Decodes bincode `Vec<Entry>` bytes from `TAP_TYPE_EARLY_ENTRIES` into raw Solana transactions
+/// and the final entry PoH hash. Returns `([], .None)` on tick-only, marker, or unreadable slices.
+pub fn decode_solana_entries(entries_bytes: [u8]) -> (Vec<Vec<u8>>, Option<Key>) {
+    let r = std.bytes.Reader.new(entries_bytes)
+    let .Some(entry_count) = r.u64_le() else { return ([], .None) }
+    if entry_count == 0 || entry_count > SPEC_ENTRIES_MAX { return ([], .None) }
+    let txs: Vec<Vec<u8>> = []
+    let last_hash: Option<Key> = .None
+    for _ in 0..entry_count {
+        let .Some(_) = r.u64_le() else { return ([], .None) }
+        let .Some(hash_slice) = r.take(32) else { return ([], .None) }
+        last_hash = .Some(key_at(hash_slice, 0))
+        let .Some(tx_count) = r.u64_le() else { return ([], .None) }
+        if tx_count > SPEC_ENTRIES_MAX { return ([], .None) }
+        for _ in 0..tx_count {
+            let start = r.pos()
+            let .Some(_) = skip_wire_tx(mut r) else { return ([], .None) }
+            let end = r.pos()
+            txs.push(entries_bytes[start..end].to_vec())
+        }
+    }
+    (move txs, last_hash)
+}
+
+/// Encodes a single Solana bincode `Vec<Entry>` containing `txs` under `entry_hash` (utility for tests).
+pub fn encode_solana_entries(num_hashes: u64, entry_hash: Key, txs: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(64 + txs.len() * 256)
+    out.push_u64_le(1)
+    out.push_u64_le(num_hashes)
+    out.push_bytes(entry_hash.bytes)
+    out.push_u64_le(txs.len())
+    for tx in txs { out.push_bytes(tx) }
+    out
+}
+
+/// Encodes a compact binary `BSPEC` v1 frame:
+///   magic("BSPC", 4B) | version(1u8) | kind(1=SpecDelta|2=SpecRollback) |
+///   slot(u64 LE) | parent(u64 LE) | set_idx(u32 LE) | flags(u8) |
+///   fec_done_ns(u64 LE) | svm_done_ns(u64 LE) |
+///   tx_count(u32 LE) | txs[sig(64B), ok(1B), cu(u64 LE), logs_len(u32 LE), logs] |
+///   acct_count(u32 LE) | accts[key(32B), owner(32B), lamports(u64 LE), exec(1B), data_len(u32 LE), data]
+pub fn encode_bspec_v1(f: BspecFrame) -> Vec<u8> {
+    let est: u64 = 51
+    for tx in f.txs { est += 77 + tx.logs.len() }
+    for acct in f.accts { est += 77 + acct.data.len() }
+    let out: Vec<u8> = Vec.with_capacity_u8(est)
+    out.push_bytes(BSPEC_MAGIC)
+    out.push(BSPEC_VERSION)
+    out.push(f.kind)
+    out.push_u64_le(f.slot)
+    out.push_u64_le(f.parent)
+    out.push_u32_le(f.set_idx)
+    out.push(f.flags)
+    out.push_u64_le(f.fec_done_ns)
+    out.push_u64_le(f.svm_done_ns)
+    out.push_u32_le(f.txs.len().to_u32())
+    for tx in f.txs {
+        out.push_bytes(tx.sig)
+        out.push(if tx.ok { 1 } else { 0 })
+        out.push_u64_le(tx.cu)
+        out.push_u32_le(tx.logs.len().to_u32())
+        out.push_bytes(tx.logs)
+    }
+    out.push_u32_le(f.accts.len().to_u32())
+    for acct in f.accts {
+        out.push_bytes(acct.key.bytes)
+        out.push_bytes(acct.owner.bytes)
+        out.push_u64_le(acct.lamports)
+        out.push(if acct.executable { 1 } else { 0 })
+        out.push_u32_le(acct.data.len().to_u32())
+        out.push_bytes(acct.data)
+    }
+    out
+}
+
+/// Decodes and validates a binary `BSPEC` v1 frame.
+pub fn decode_bspec_v1(bytes: [u8]) -> Option<BspecFrame> {
+    if bytes.len() < 51 { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    if !std.bytes.eq(r.take(4)?, BSPEC_MAGIC) { return .None }
+    if r.u8()? != BSPEC_VERSION { return .None }
+    let kind = r.u8()?
+    if kind != BSPEC_KIND_DELTA && kind != BSPEC_KIND_ROLLBACK { return .None }
+    let slot = r.u64_le()?
+    let parent = r.u64_le()?
+    let set_idx = r.u32_le()?
+    let flags = r.u8()?
+    let fec_done_ns = r.u64_le()?
+    let svm_done_ns = r.u64_le()?
+    let tx_count = r.u32_le()?.to_u64()
+    if tx_count > SPEC_ENTRIES_MAX { return .None }
+    let txs: Vec<SpecTxOut> = Vec.with_capacity(tx_count)
+    for _ in 0..tx_count {
+        let sig_slice = r.take(64)?
+        let sig: [u8; 64] = [0; 64]
+        for i in 0..64 { sig[i] = sig_slice[i] }
+        let ok_b = r.u8()?
+        if ok_b > 1 { return .None }
+        let cu = r.u64_le()?
+        let logs_len = r.u32_le()?.to_u64()
+        let logs = r.take(logs_len)?.to_vec()
+        txs.push(SpecTxOut { sig, ok: ok_b == 1, cu, logs: move logs })
+    }
+    let acct_count = r.u32_le()?.to_u64()
+    if acct_count > SPEC_ENTRIES_MAX { return .None }
+    let accts: Vec<SpecAcctOut> = Vec.with_capacity(acct_count)
+    for _ in 0..acct_count {
+        let key = key_at(r.take(32)?, 0)
+        let owner = key_at(r.take(32)?, 0)
+        let lamports = r.u64_le()?
+        let exec_b = r.u8()?
+        if exec_b > 1 { return .None }
+        let data_len = r.u32_le()?.to_u64()
+        let data = r.take(data_len)?.to_vec()
+        accts.push(SpecAcctOut { key, owner, lamports, executable: exec_b == 1, data: move data })
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(BspecFrame {
+        kind, slot, parent, set_idx, flags, fec_done_ns, svm_done_ns,
+        txs: move txs, accts: move accts,
+    })
+}
+
+priv fn join_sim_logs_bytes(logs: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..logs.len() {
+        if i > 0 { out.push('\n') }
+        out.push_str(logs[i])
+    }
+    out
+}
+
+priv fn spec_primary_sig(raw: [u8], signers: u64) -> [u8; 64] {
+    let sig: [u8; 64] = [0; 64]
+    if raw.len() == 0 || signers == 0 { return sig }
+    let from: u64 = if raw[0] == 0x81 {
+        if raw.len() < signers * 64 { return sig }
+        raw.len() - signers * 64
+    } else {
+        1
+    }
+    if from + 64 > raw.len() { return sig }
+    for i in 0..64 { sig[i] = raw[from + i] }
+    sig
+}
+
+priv fn spec_is_vote_only(t: Transaction) -> bool {
+    if t.orders.len() == 0 { return true }
+    for order in t.orders {
+        if order.program >= t.keys.len() { return false }
+        if t.keys[order.program] != VOTE { return false }
+    }
+    true
+}
+
+priv fn spec_set_clock(mut store: Store, slot: u64, time: u64) {
+    let data: Vec<u8> = Vec.with_capacity_u8(40)
+    let start = time
+    if store.sysvar(CLOCK) is .Some(was) { if was.len() >= 16 { start = std.bytes.load_u64_le(was, 8) } }
+    let epoch = slot / 432_000
+    data.push_u64_le(slot)
+    data.push_u64_le(start)
+    data.push_u64_le(epoch)
+    data.push_u64_le(epoch + 1)
+    data.push_u64_le(time)
+    store.set_sysvar(CLOCK, data)
+}
+
+/// Whether `b` currently holds an active reversible speculative overlay.
+pub fn Bank.has_spec(b: Bank) -> bool { b.spec is .Some }
+
+/// Active speculative `(slot, parent)` if any.
+pub fn Bank.spec_slot(b: Bank) -> Option<(u64, u64)> {
+    match b.spec {
+        .Some(s) => .Some((s.slot, s.parent)),
+        .None => .None,
+    }
+}
+
+/// Opens a reversible `SpecSlot` overlay for `(slot, parent)` without mutating canonical confirmed history.
+/// If a different speculative slot was active, atomically rolls it back first and returns its `BSPEC` rollback frame.
+pub fn Bank.spec_begin(mut b: Bank, slot: u64, parent: u64, time: u64, parent_hash: Key) -> Option<Vec<u8>> {
+    let prior_rb: Option<Vec<u8>> = .None
+    if b.spec is .Some(cur) {
+        if cur.slot == slot && cur.parent == parent { return .None }
+        prior_rb = b.spec_rollback(SPEC_ABORT_SUPERSEDED)
+    }
+
+    let saved_slot = b.store.slot
+    let saved_weight = b.store.weight
+    let saved_margin = b.store.margin
+    let saved_heavy = b.store.heavy
+    let saved_nonce = b.nonce
+    let saved_spent = b.spent
+    let saved_clock: Option<Vec<u8>> = match b.store.sysvar(CLOCK) {
+        .Some(data) => .Some(data.to_vec()),
+        .None => .None,
+    }
+
+    if b.store.full <= std.u64.MAX - 1024 && b.store.margin <= std.u64.MAX - b.store.full - 1024 {
+        b.store.margin += 1024
+    }
+    let extra_heavy: u64 = 64 * 1024 * 1024
+    if b.store.heavy <= std.u64.MAX / 2 - extra_heavy {
+        b.store.heavy += extra_heavy
+    }
+    b.store.slot = slot
+    b.nonce = durable(parent_hash)
+    b.spent = 0
+    spec_set_clock(mut b.store, slot, time)
+
+    let now_ns = std.perf.now_ns()
+    let seed: [u8; 16] = [0; 16]
+    for k in 0..16 { seed[k] = parent_hash.bytes[k] ^ ((now_ns >> ((k % 8) * 8)) & 0xff).to_u8() }
+
+    b.spec = .Some(SpecSlot {
+        slot,
+        parent,
+        next_set: 0,
+        batches_applied: 0,
+        txs_executed: 0,
+        txs_passed: 0,
+        orig: [],
+        seen: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        saved_slot,
+        saved_weight,
+        saved_margin,
+        saved_heavy,
+        saved_nonce,
+        saved_spent,
+        saved_clock: move saved_clock,
+    })
+    prior_rb
+}
+
+/// Atomically rolls back the active `SpecSlot` overlay via `restore_bundle_orig`, restoring exact
+/// pre-spec account data, balances, owners, metadata, `Store` limits, `CLOCK`, and `Bank` fields.
+/// Returns the encoded `BSPEC` v1 `SpecRollback` frame if an overlay was active.
+pub fn Bank.spec_rollback(mut b: Bank, reason: u8) -> Option<Vec<u8>> {
+    let .Some(spec) = b.spec.take() else { return .None }
+    let slot = spec.slot
+    let parent = spec.parent
+    let last_set = if spec.next_set > 0 { spec.next_set - 1 } else { 0u32 }
+    restore_bundle_orig(mut b.store, move spec.orig)
+    b.store.slot = spec.saved_slot
+    b.store.weight = spec.saved_weight
+    b.store.margin = spec.saved_margin
+    b.store.heavy = spec.saved_heavy
+    b.nonce = spec.saved_nonce
+    b.spent = spec.saved_spent
+    if spec.saved_clock is .Some(clock_bytes) { b.store.set_sysvar(CLOCK, clock_bytes) }
+    .Some(encode_bspec_v1(BspecFrame {
+        kind: BSPEC_KIND_ROLLBACK,
+        slot,
+        parent,
+        set_idx: last_set,
+        flags: reason,
+        fec_done_ns: 0,
+        svm_done_ns: std.perf.now_ns(),
+        txs: [],
+        accts: [],
+    }))
+}
+
+/// Reconciles an active `SpecSlot` overlay before executing a confirmed block `(confirmed_slot, confirmed_parent)`.
+/// Always restores the in-memory `Store` cleanly so the confirmed block never double-applies speculative writes;
+/// returns a `BSPEC` v1 `SpecRollback` frame whenever `(confirmed_slot, confirmed_parent)` mismatches the overlay.
+pub fn Bank.spec_reconcile_confirmed(mut b: Bank, confirmed_slot: u64, confirmed_parent: u64) -> Option<Vec<u8>> {
+    let matched = match b.spec {
+        .Some(s) => s.slot == confirmed_slot && s.parent == confirmed_parent,
+        .None => return .None,
+    }
+    let rb = b.spec_rollback(if matched { 0 } else { SPEC_ABORT_FORK_MISMATCH })
+    if matched { .None } else { rb }
+}
+
+/// Executes one contiguous `TAP_TYPE_EARLY_ENTRIES` FEC-set range `[from_set..=to_set]` on the reversible
+/// `SpecSlot` overlay within a strict per-batch time budget (`budget_ns`).
+/// Returns `(optional_prior_rollback, optional_delta_bspec_frame)`.
+pub fn Bank.spec_apply_entries(
+    mut b: Bank,
+    slot: u64,
+    parent: u64,
+    from_set: u32,
+    to_set: u32,
+    flags: u8,
+    fec_done_ns: u64,
+    entries_bytes: [u8],
+    time: u64,
+    parent_hash: Key,
+    budget_ns: u64,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    if to_set < from_set { return (.None, .None) }
+
+    let prior_rb: Option<Vec<u8>> = .None
+    let need_begin = match b.spec {
+        .Some(s) => s.slot != slot || s.parent != parent,
+        .None => true,
+    }
+    if need_begin {
+        if from_set != 0 { return (.None, .None) }
+        prior_rb = b.spec_begin(slot, parent, time, parent_hash)
+    }
+
+    let .Some(spec) = b.spec.take() else { return (move prior_rb, .None) }
+    if from_set != spec.next_set {
+        b.spec = .Some(move spec)
+        return (move prior_rb, .None)
+    }
+
+    let (raw_txs, _) = decode_solana_entries(entries_bytes)
+    let was_generous = b.generous
+    let was_logging = b.logging
+    let was_patience = b.patience
+    let was_spent = b.spent
+    b.generous = false
+    b.logging = true
+    b.spent = 0
+
+    let batch_start = std.perf.now_ns()
+    let budget_hit = false
+    let tx_outs: Vec<SpecTxOut> = []
+    let batch_dirty: Vec<Key> = []
+
+    for i in 0..raw_txs.len() {
+        let now_ns = std.perf.now_ns()
+        let elapsed = if now_ns >= batch_start { now_ns - batch_start } else { 0u64 }
+        if budget_ns > 0 && elapsed >= budget_ns {
+            budget_hit = true
+            break
+        }
+        b.patience = if budget_ns > 0 { budget_ns - elapsed } else { b.sim_patience }
+
+        let raw: [u8] = raw_txs[i]
+        let .Some(parsed) = read_transaction(raw) else { continue }
+        if spec_is_vote_only(parsed) { continue }
+        let sig = spec_primary_sig(raw, parsed.signers)
+
+        match b.sim_prepare(raw) {
+            .Err(sim) => {
+                spec.txs_executed += 1
+                tx_outs.push(SpecTxOut { sig, ok: false, cu: 0, logs: join_sim_logs_bytes(sim.logs) })
+            },
+            .Ok(prep) => {
+                let wkeys: Vec<Key> = []
+                for k_i in 0..prep.t.keys.len() {
+                    if prep.t.writable[k_i] {
+                        let wk = prep.t.keys[k_i]
+                        snapshot_bundle_key(b.store, mut spec.orig, mut spec.seen, wk)
+                        wkeys.push(wk)
+                    }
+                }
+                let (sim, r) = b.sim_execute(raw, move prep, false)
+                let ok = sim.refusal is .None && sim.sure
+                if ok {
+                    r.commit_sim(mut b.store, mut spec.orig, spec.seen)
+                    for wk in wkeys { push_unique_key(mut batch_dirty, wk) }
+                    spec.txs_passed += 1
+                } else {
+                    r.restore(mut b.store)
+                }
+                spec.txs_executed += 1
+                tx_outs.push(SpecTxOut { sig, ok, cu: sim.units, logs: join_sim_logs_bytes(sim.logs) })
+            },
+        }
+    }
+
+    b.generous = was_generous
+    b.logging = was_logging
+    b.patience = was_patience
+    b.spent = was_spent
+
+    spec.next_set = to_set + 1
+    spec.batches_applied += 1
+    b.spec = .Some(move spec)
+
+    let accts: Vec<SpecAcctOut> = Vec.with_capacity(batch_dirty.len())
+    for k in batch_dirty {
+        let place = b.store.place(k)
+        if place != NO_PLACE {
+            let acc: view Account = b.store.kept[place].account
+            accts.push(SpecAcctOut {
+                key: k,
+                owner: acc.owner,
+                lamports: acc.lamports,
+                executable: acc.executable,
+                data: acc.data.clone(),
+            })
+        } else {
+            accts.push(SpecAcctOut { key: k, owner: SYSTEM, lamports: 0, executable: false, data: [] })
+        }
+    }
+
+    let out_flags = flags | (if budget_hit { BSPEC_FLAG_BUDGET_HIT } else { 0u8 })
+    let delta = encode_bspec_v1(BspecFrame {
+        kind: BSPEC_KIND_DELTA,
+        slot,
+        parent,
+        set_idx: to_set,
+        flags: out_flags,
+        fec_done_ns,
+        svm_done_ns: std.perf.now_ns(),
+        txs: move tx_outs,
+        accts: move accts,
+    })
+    (move prior_rb, .Some(move delta))
 }
