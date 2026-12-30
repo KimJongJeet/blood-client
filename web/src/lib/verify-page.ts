@@ -17,18 +17,28 @@ import {
   encodeHex,
   parseSolanaDataShred,
   parseSolanaTransaction,
+  type VerificationCheck,
   verifyBloodProof,
 } from "./verify-package.ts";
 
 export type Subject = "tx" | "account" | "block";
 export type Outcome = "proven" | "refused" | "not proven" | "no answer";
 
-/** One link of the chain, with what it hands on. `ok` is null if nobody has got as far as this one. */
+/** A value as it stands in the proof, whole. `href` is where our explorer shows more of it. */
+export interface Value {
+  name: string;
+  text: string;
+  href?: string;
+}
+
+/** One link of the chain, with what it holds. `ok` is null if nobody has got as far as this one. */
 export interface Step {
   id: string;
   name: string;
   ok: boolean | null;
-  value: string;
+  values: Value[];
+  /** Where two values had to be the same and are not. */
+  differs?: { should: string; is: string };
 }
 
 export interface Answer {
@@ -120,6 +130,9 @@ const STEPS: Record<Subject, readonly [id: string, name: string][]> = {
   block: [["seal", "Leader's seal"], ["end", "Blockhash"], ["block", "Block"]],
 };
 
+/** The steps before anybody has looked at them. */
+export const stepsOf = (subject: Subject): Step[] => STEPS[subject].map(([id, name]) => ({ id, name, ok: null, values: [] }));
+
 /** The step that each check of the package belongs to, and what it means if it fails. */
 const CHECKS: Record<string, readonly [step: string, why: string]> = {
   leader_fec_seal: ["seal", "This is not the seal of the leader."],
@@ -196,21 +209,42 @@ function claimOf(subject: Subject, proof: BloodProofBundle): Record<string, stri
   return { Transaction: brief(proof.txSignature), ...(shown && { "Paid by": brief(encodeBase58(shown.signers[0])) }), Slot };
 }
 
-/** What each step hands on. */
-function valuesOf(proof: BloodProofBundle, { checks, transaction }: BloodProofVerificationResult): Record<string, string> {
+const NUMBER = /^\d{1,20}$/;
+/** A number with all of its digits, or nothing if it is none. */
+const whole = (value: unknown) => (NUMBER.test(String(value)) ? BigInt(String(value)).toLocaleString("en-US") : "");
+
+/** What each step holds, whole. What is no text is left out. */
+function valuesOf(proof: BloodProofBundle, { checks, transaction }: BloodProofVerificationResult): Record<string, Value[]> {
   const block = proof.l1BlockAnchor ?? proof;
-  const shreds = proof.entryShreds;
+  const { receipt, entryShreds } = proof;
+  const one = (name: string, text: unknown, place = ""): Value[] => (typeof text === "string" && text ? [{ name, text, ...(place && { href: `/explorer/${place}` }) }] : []);
+  const address = (name: string, key: unknown) => one(name, key, `address/${key}`);
+  const numbers = checks.find(({ name }) => name === "entry_shreds")?.computed?.split("..");
   return {
-    seal: brief(block.leader),
-    end: brief(block.lastBlockhash),
-    block: count(Number(block.slot)),
-    shreds: Array.isArray(shreds) ? `${count(shreds.length)} ${shreds.length === 1 ? "shred" : "shreds"}` : "",
-    place: transaction ? `entry ${transaction.entry}, place ${transaction.place}` : "",
-    signers: brief(checks.find(({ name }) => name === "transaction_signatures")?.computed),
-    balance: sol(proof.lamports),
-    receipt: brief(proof.receipt?.payloadHash),
-    key: brief(proof.receipt?.attestationPubkey),
+    seal: [...address("Leader", block.leader), ...one("Signature", block.fecSeal)],
+    end: one("", block.lastBlockhash),
+    block: [...one("Slot", whole(block.slot), `block/${block.slot}`), ...one("Block id", block.blockId)],
+    shreds: numbers && Array.isArray(entryShreds) ? one("", `${count(entryShreds.length)} shreds, ${numbers.join(" to ")}`) : [],
+    place: [
+      ...one("Transaction", proof.txSignature, `tx/${proof.txSignature}`),
+      ...(transaction ? one("Place", `entry ${transaction.entry}, transaction ${transaction.place}, ${count(transaction.bytes.length)} bytes`) : []),
+    ],
+    signers: (shownIn(proof)?.signers ?? []).flatMap((key) => address("", encodeBase58(key))),
+    balance: [...one("Lamports", whole(proof.lamports)), ...address("Owner", proof.owner), ...one("Hash", proof.accountHash)],
+    receipt: one("", receipt?.payloadHash),
+    key: [...address("Key", receipt?.attestationPubkey), ...one("Signature", receipt?.signature)],
   };
+}
+
+/** In these checks the leader has sealed what comes out, in all others the proof says what it should be. */
+const OUT_OF_THE_SHREDS = ["blockhash_commitment", "shred_header_slot"];
+const VALUE = /^(\d{1,20}|[1-9A-HJ-NP-Za-km-z]{32,44})$/;
+
+/** The two values that had to be the same, if a check has found two. */
+function differs({ name, computed = "", expected = "" }: VerificationCheck): Step["differs"] {
+  if (computed === expected || !VALUE.test(computed) || !VALUE.test(expected)) return undefined;
+  const [should, is] = (OUT_OF_THE_SHREDS.includes(name.replace(ANCHOR, "")) ? [computed, expected] : [expected, computed]).map((value) => whole(value) || value);
+  return { should, is };
 }
 
 /** The older browsers cannot check the signatures that Solana uses. That is no fault of the proof. */
@@ -229,18 +263,18 @@ export async function check(asked: Asked, ourKey = BLOOD_MAINNET_ATTESTATION_PUB
   if (!proof) return { outcome: "no answer", subject, title: "No answer", why: problem, claim: {}, steps: [], ms: 0 };
   const claim = claimOf(subject, proof);
   if (await isTooOld()) {
-    const steps = STEPS[subject].map(([id, name]) => ({ id, name, ok: null, value: "" }));
-    return { outcome: "not proven", subject, title: "Not proven", why: "This browser is too old to check these signatures.", claim, steps, ms: 0 };
+    return { outcome: "not proven", subject, title: "Not proven", why: "This browser is too old to check these signatures.", claim, steps: stepsOf(subject), ms: 0 };
   }
 
   const result = await verifyBloodProof(proof, { trustedLeaders: leader ? [leader] : undefined, trustedAttestationPubkeys: [ourKey] });
-  const checks = result.checks.map(({ name, ok }) => ({
-    ok,
-    open: !leader && NEEDS_LEADER.includes(name),
-    step: stepOf(subject, name),
-    why: CHECKS[name.replace(ANCHOR, "")]?.[1] ?? "This proof does not add up.",
+  const checks = result.checks.map((found) => ({
+    ok: found.ok,
+    open: !leader && NEEDS_LEADER.includes(found.name),
+    step: stepOf(subject, found.name),
+    why: CHECKS[found.name.replace(ANCHOR, "")]?.[1] ?? "This proof does not add up.",
+    differs: differs(found),
   }));
-  if (!isAnswer(asked, proof)) checks.push({ ok: false, open: false, step: ABOUT[subject], why: "This is the proof of something else." });
+  if (!isAnswer(asked, proof)) checks.push({ ok: false, open: false, step: ABOUT[subject], why: "This is the proof of something else.", differs: undefined });
   const old = result.trustLevel === "not_proven";
   const wrong = old ? [] : checks.filter(({ ok, open }) => !ok && !open);
 
@@ -248,7 +282,9 @@ export async function check(asked: Asked, ourKey = BLOOD_MAINNET_ATTESTATION_PUB
   const steps = STEPS[subject].map(([id, name]): Step => {
     const own = checks.filter(({ step }) => step === id);
     const holds = own.length > 0 && own.every(({ ok }) => ok);
-    return { id, name, ok: holds || (own.some((one) => wrong.includes(one)) ? false : null), value: values[id] };
+    const broken = own.filter((one) => wrong.includes(one));
+    const two = broken.find((one) => one.differs)?.differs;
+    return { id, name, ok: holds || (broken.length > 0 ? false : null), values: values[id], ...(two && { differs: two }) };
   });
   const said = { subject, claim, steps, ms: result.totalMs };
 
@@ -346,22 +382,35 @@ export function forge(asked: Asked, kind: string): Asked {
   return { ...asked, proof };
 }
 
-export const CODE = `import { verifyBloodProof } from "@bloodclient/verify";
+/** Where our node gives the proof out, for who wants to see it himself, or nothing if there is no such question. */
+export const addressOf = ({ subject, query }: Asked): string => (subjectOf(query) === subject ? atNode(`${PROOFS}/${subject}/${query}${VERSION}`) : "");
 
-const rpc = "https://rpc.bloodclient.app";
-const get = (path) => fetch(rpc + path).then((r) => r.json());
-const ask = (method, params) =>
-  fetch(rpc, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })
-    .then((r) => r.json())
-    .then((answer) => answer.result);
+/** What has to be about the thing that was asked for, and what is shown if all of it holds. */
+const SHOWN: Record<Subject, readonly [about: (query: string) => string, words: string]> = {
+  tx: [(query) => `proof.txSignature === "${query}"`, "In the block."],
+  account: [(query) => `proof.pubkey === "${query}"`, "Signed by their node."],
+  block: [(query) => `Number(proof.slot) === ${Number(query)}`, "Sealed by its leader."],
+};
 
-// A transaction of the newest block
-const { slot } = await get("/v1/proof/block/latest");
-const { signatures } = await ask("getBlock", [slot, { transactionDetails: "signatures", maxSupportedTransactionVersion: 1 }]);
-const proof = await get(\`/v1/proof/tx/\${signatures[0]}?v=3\`);
+/** The same check for a terminal. It takes the checker out of our public repository, npm does not have it. */
+export function codeOf(asked: Asked | null): string {
+  const address = asked ? addressOf(asked) : "";
+  const [about, words] = SHOWN[address ? asked!.subject : "block"];
+  return `// curl -O https://raw.githubusercontent.com/blood-client/blood-client/main/packages/verify/index.ts
+// Save this beside it as check.mjs, then: node check.mjs
+import { BLOOD_MAINNET_ATTESTATION_PUBKEY, verifyBloodProof } from "./index.ts";
 
-// Whose turn was it? Better ask somebody who is not us.
-const trustedLeaders = await ask("getSlotLeaders", [slot, 1]);
+const proof = await (await fetch("${address || atNode(`${PROOFS}/block/latest`)}")).json();
 
-const { valid, transaction } = await verifyBloodProof(proof, { trustedLeaders });
-console.log(valid && transaction.signature === signatures[0] ? "It is in the block." : "Not shown.");`;
+// Whose turn was the slot? Ask another Solana node here, then it is not our word.
+const rpc = "${atNode("https://rpc.bloodclient.app")}";
+const { slot } = proof.l1BlockAnchor ?? proof;
+const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlotLeaders", params: [slot, 1] });
+const answer = await fetch(rpc, { method: "POST", headers: { "content-type": "application/json" }, body });
+const { result: trustedLeaders } = await answer.json();
+
+const ourKeys = [BLOOD_MAINNET_ATTESTATION_PUBKEY];
+const { valid, checks } = await verifyBloodProof(proof, { trustedLeaders, trustedAttestationPubkeys: ourKeys });
+for (const { ok, name, computed = "" } of checks) console.log(ok ? "holds " : "broken", name, computed);
+console.log(valid${address ? ` && ${about(asked!.query)}` : ""} ? "${words}" : "Not shown.");`;
+}

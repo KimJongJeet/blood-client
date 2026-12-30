@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { type TestContext, test } from "node:test";
 import { type BloodProofBundle, computeAccountCommitmentV2, encodeBase58, encodeBloodProofReceiptV2, sha256, verifyBloodProof } from "../src/lib/verify-package.ts";
-import { type Answer, type Asked, ask, check, CODE, forge, KINDS, type Subject } from "../src/lib/verify-page.ts";
+import { type Answer, type Asked, addressOf, ask, check, codeOf, forge, KINDS, type Subject } from "../src/lib/verify-page.ts";
 
 // What /verify-rpc says about the proofs of our node: what is proven, what is refused and what is neither.
 
@@ -77,8 +77,6 @@ test("a good proof holds step by step, and says in plain words what it is about"
   assert.deepEqual(states(tx), { seal: true, end: true, block: true, shreds: true, place: true, signers: true });
   assert.deepEqual(Object.keys(tx.claim), ["Transaction", "Paid by", "Slot"]);
   assert.equal(tx.claim.Slot, "487,000,001");
-  assert.equal(tx.steps[3].value, `${NEW.transaction.entryShreds.length} shreds`);
-  assert.match(tx.steps[4].value, /^entry \d+, place \d+$/);
 
   assert.equal(account.title, "Signed by our node");
   assert.deepEqual(states(account), { balance: true, receipt: true, key: true, block: true, seal: true });
@@ -92,6 +90,37 @@ test("a good proof holds step by step, and says in plain words what it is about"
   assert.deepEqual(nobody.claim, { Balance: "0 SOL", Owner: "Nobody", Slot: "487,000,001" });
   const split = await look(asked("tx", NEW.splitTransaction.txSignature, NEW.splitTransaction));
   assert.equal(split.outcome, "proven", split.why);
+});
+
+test("each step holds its values whole, as they stand in the proof", async () => {
+  const held = async (subject: Subject) => Object.fromEntries((await look(GOOD[subject])).steps.map(({ id, values }) => [id, values.map(({ name, text }) => (name ? [name, text] : text))]));
+  const { transaction, account, block } = NEW;
+  const ofBlock = { seal: [["Leader", block.leader], ["Signature", block.fecSeal]], block: [["Slot", "487,000,001"], ["Block id", block.blockId]] };
+  assert.deepEqual(await held("block"), { ...ofBlock, end: [block.lastBlockhash] });
+  const { place, signers, ...tx } = await held("tx");
+  assert.deepEqual(tx, { ...ofBlock, end: [block.lastBlockhash], shreds: [`${transaction.entryShreds.length} shreds, #31 to #37`] });
+  assert.deepEqual(place[0], ["Transaction", transaction.txSignature]);
+  assert.match(place[1][1], /^entry \d+, transaction \d+, 176 bytes$/);
+  assert.equal(signers.length, 1);
+  assert.deepEqual(await held("account"), {
+    ...ofBlock,
+    // Every digit of it, although it is more than a number in JavaScript can hold.
+    balance: [["Lamports", "12,345,678,901,234,567"], ["Owner", account.owner], ["Hash", account.accountHash]],
+    receipt: [account.receipt.payloadHash],
+    key: [["Key", KEY], ["Signature", account.receipt.signature]],
+  });
+});
+
+test("where a lie changes a value, the step says what it should be and what it is", async () => {
+  const two = async (subject: Subject, id: string) => (await look(forge(GOOD[subject], id))).steps.find(({ ok }) => ok === false)!.differs;
+  const { proof } = forge(GOOD.block, "blockhash");
+  assert.deepEqual(await two("block", "blockhash"), { should: NEW.block.lastBlockhash, is: proof!.lastBlockhash });
+  assert.deepEqual(await two("block", "slot"), { should: "487,000,001", is: "487,000,002" });
+  assert.equal((await two("block", "path"))!.should, NEW.block.blockId);
+  assert.equal((await two("account", "balance"))!.should, NEW.account.accountHash);
+  // A signature is right or wrong, there is no other one to show.
+  assert.equal(await two("block", "seal"), undefined);
+  for (const subject of SUBJECTS) assert.ok((await look(GOOD[subject])).steps.every(({ differs }) => !differs));
 });
 
 test("every lie is refused, at the step that it breaks", async () => {
@@ -227,25 +256,33 @@ test("no sentence has more than twelve words, and none promises more than the pr
   assert.doesNotMatch(source, /succeeded|trustless|confirmed|finali[sz]ed/i);
 });
 
-test("the example runs as it stands", async () => {
-  const { slot, leader, txSignature } = NEW.transaction;
-  const said: string[] = [];
-  const run = async (proof: unknown) => {
-    const rpc = "https://rpc.bloodclient.app";
-    const answers: Record<string, unknown> = { getBlock: { signatures: [txSignature] }, getSlotLeaders: [leader] };
+test("the code runs as it stands, and comes to the same as the page", async () => {
+  const run = async (question: Asked, proof: unknown) => {
+    const said: string[] = [];
     const answer = async (address: string, init?: { body: string }) => {
-      if (address === rpc) return Response.json({ result: answers[JSON.parse(init!.body).method] });
-      if (address === `${rpc}/v1/proof/block/latest`) return Response.json({ slot });
-      assert.equal(address, `${rpc}/v1/proof/tx/${txSignature}?v=3`);
-      return Response.json(proof);
+      if (address === addressOf(question)) return Response.json(proof);
+      assert.equal(address, `${NODE}/rpc`);
+      assert.equal(JSON.parse(init!.body).method, "getSlotLeaders");
+      return Response.json({ result: [NEW.block.leader] });
     };
-    const [first, ...rest] = CODE.split("\n");
-    assert.equal(first, 'import { verifyBloodProof } from "@bloodclient/verify";');
+    const [download, , first, ...rest] = codeOf(question).split("\n");
+    assert.match(download, /^\/\/ curl -O https:\/\/raw\.githubusercontent\.com\/blood-client\/blood-client\/main\/packages\/verify\/index\.ts$/);
+    assert.equal(first, 'import { BLOOD_MAINNET_ATTESTATION_PUBKEY, verifyBloodProof } from "./index.ts";');
     const body = `return (async () => {${rest.join("\n")}\n})()`;
-    await new Function("verifyBloodProof", "fetch", "console", body)(verifyBloodProof, answer, { log: (line: string) => said.push(line) });
+    await new Function("BLOOD_MAINNET_ATTESTATION_PUBKEY", "verifyBloodProof", "fetch", "console", body)(KEY, verifyBloodProof, answer, { log: (...line: string[]) => said.push(line.join(" ")) });
+    return said;
   };
-  await run(NEW.transaction);
-  await run(NEW.splitTransaction);
-  await run(OLD.tx);
-  assert.deepEqual(said, ["It is in the block.", "Not shown.", "Not shown."]);
+  const words = { tx: "In the block.", account: "Signed by their node.", block: "Sealed by its leader." };
+  for (const subject of SUBJECTS) {
+    const good = GOOD[subject];
+    const lines = await run(good, good.proof);
+    assert.equal(lines.pop(), words[subject]);
+    assert.ok(lines.length > 5 && lines.every((line) => line.startsWith("holds ")), lines.join("\n"));
+    for (const { id } of KINDS[subject]) assert.equal((await run(good, forge(good, id).proof)).pop(), "Not shown.", `${subject}: ${id}`);
+  }
+  // A good proof of something else, and one of the old form
+  assert.equal((await run(GOOD.tx, NEW.splitTransaction)).pop(), "Not shown.");
+  assert.equal((await run(asked("tx", OLD.tx.txSignature, OLD.tx), OLD.tx)).pop(), "Not shown.");
+  // Before anything has been asked it takes the newest block.
+  assert.match(codeOf(null), /\/v1\/proof\/block\/latest"/);
 });
