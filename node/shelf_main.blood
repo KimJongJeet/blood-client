@@ -31,8 +31,11 @@ priv const MIN_FREE: u64 = 100_000_000_000
 const PATIENCE_NS: u64 = 60 * SECOND_NS
 priv const PACE: u64 = 32_768
 
-/// How long we listen to the rest of a body that is not wanted.
+/// How long we go on listening after an answer that could not wait for the end of its body.
 priv const REST_NS: u64 = 10 * SECOND_NS
+
+/// The length of a body that does not say how long it is.
+priv const ENDLESS: u64 = 1 << 60
 
 /// How much is read from a socket or a file at once, and how much of it for one caller before the next one gets a turn.
 priv const PIECE: u64 = 262_144
@@ -66,9 +69,11 @@ priv enum Stage {
     Body { door: Door, from: u64, to: u64 }
     /// The body is with the thread that writes.
     Away
-    Answer
-    /// The answer is out. What still comes is thrown away, because whoever is hung up on while sending may never see it.
+    /// A body that is not wanted is coming, and it is thrown away. The answer goes out after it, because a browser that is
+    /// answered while it still sends may take that for a broken connection. Only if the body is too long, or does not say
+    /// how long it is, the answer has gone out already.
     Rest
+    Answer
 }
 
 /// One open connection. It asks for one thing and is closed after the answer.
@@ -201,9 +206,9 @@ fn Desk.turn(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, line: L
             .Away => continue,
             .Head | .Body { .. } => PATIENCE_NS + c.inbox.len() / PACE * SECOND_NS,
             .Answer => PATIENCE_NS,
-            .Rest => REST_NS,
+            .Rest => if c.sent == 0 { PATIENCE_NS } else { REST_NS },
         }
-        if now_ns - c.since_ns >= patience { d.give_up(fd, mut poll, now_ns) }
+        if now_ns >= c.since_ns + patience { d.give_up(fd, mut poll, now_ns) }
     }
 }
 
@@ -235,10 +240,13 @@ priv fn Desk.serve(mut d: Desk, fd: i32, mut poll: std.sys.Poller, line: Line, n
 /// Tells somebody who took too long, if there is still something to tell, and hangs up.
 priv fn Desk.give_up(mut d: Desk, fd: i32, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let .Some(c) = d.callers.remove(fd) else { return }
-    let asks = c.stage is .Head | .Body { .. }
-    if asks {
-        let missing = if c.stage is .Body { to, .. } { to - c.inbox.len() } else { 0 }
-        c.reply(refuse(No { status: "408 Request Timeout", why: "This took too long. Please try again." }, c.more), missing, now_ns)
+    if c.stage != .Answer && c.sent == 0 {
+        if c.stage != .Rest {
+            let missing = if c.stage is .Body { to, .. } { to - c.inbox.len() } else { 0 }
+            c.reply(refuse(No { status: "408 Request Timeout", why: "This took too long. Please try again." }, c.more), missing, now_ns)
+        }
+        c.stage = .Answer
+        c.since_ns = now_ns
         if c.push(fd, d.rules.root, mut poll, now_ns) {
             d.callers.insert(fd, move c)
             return
@@ -272,13 +280,20 @@ priv fn Desk.go_on(mut d: Desk, fd: i32, mut c: Caller, mut poll: std.sys.Poller
         let _ = line.jobs.send(Job { fd, number: c.number, door, inbox: move inbox, from, to, more: c.more.clone() })
         return true
     }
-    if c.stage == .Answer { return c.push(fd, d.rules.root, mut poll, now_ns) }
     if c.stage == .Rest {
         c.inbox.clear()
-        let is_there = c.take_in(fd, TURN)
-        c.rest -= std.num.min(c.rest, c.inbox.len())
-        return is_there && c.rest > 0
+        let is_there = c.take_in(fd, std.num.min(c.rest, PIECE))
+        c.rest -= c.inbox.len()
+        if !is_there || c.rest == 0 && c.sent > 0 { return false }
+        if c.rest > 0 {
+            // The same patience as with a body that is wanted.
+            if c.sent == 0 { c.since_ns += c.inbox.len() * SECOND_NS / PACE }
+            return true
+        }
+        c.stage = .Answer
+        c.since_ns = now_ns
     }
+    if c.stage == .Answer { return c.push(fd, d.rules.root, mut poll, now_ns) }
     true
 }
 
@@ -287,9 +302,8 @@ priv fn Desk.decide(mut d: Desk, mut c: Caller, end: u64, now_ns: u64) needs { s
     let from = end + 4
     let head = c.inbox.view_range(0, end)
     let more = readers(head, d.rules)
-    // What an answer that comes before the body leaves on the line. A body that does not say how long it is can be of any length.
     let (a, b) = bloodclient.header(head, b"content-length") ?? (0, 0)
-    let size = if bloodclient.header(head, b"transfer-encoding") is .Some(_) { BODY_MAX } else { digits(head[a..b]) ?? 0 }
+    let size = if bloodclient.header(head, b"transfer-encoding") is .Some(_) { ENDLESS } else { digits(head[a..b]) ?? 0 }
     let rest = size - std.num.min(size, c.inbox.len() - from)
     let got: std.Result<Plan, No> = try {
         let what = plan(head, more, d.rules)?
@@ -312,7 +326,7 @@ priv fn Desk.decide(mut d: Desk, mut c: Caller, end: u64, now_ns: u64) needs { s
             c.stage = .Body { door, from, to: from + size }
         },
     }
-    if is_head && c.stage == .Answer { c.outbox.truncate(std.bytes.find(c.outbox, 0, c.outbox.len(), b"\r\n\r\n") + 4) }
+    if is_head { c.outbox.truncate(std.bytes.find(c.outbox, 0, c.outbox.len(), b"\r\n\r\n") + 4) }
 }
 
 /// Whether there is room for one more file, from this address, in memory and on the disk.
@@ -337,11 +351,12 @@ priv fn Desk.may_hand_in(mut d: Desk, head: [u8], now_ns: u64) needs { Disk } fa
     }
 }
 
-/// Lays an answer out. `rest`: how much of a body is still on its way to us.
+/// Lays an answer out. `rest`: how much of a body is still on its way to us. If it is no longer than what we take anyway,
+/// the answer waits for its end.
 priv fn Caller.reply(mut c: Caller, move answer: std.bytes.Bytes, rest: u64, now_ns: u64) {
     c.outbox = move answer
     c.rest = rest
-    c.stage = .Answer
+    c.stage = if rest > 0 && rest <= BODY_MAX { .Rest } else { .Answer }
     c.since_ns = now_ns
 }
 

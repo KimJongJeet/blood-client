@@ -130,6 +130,19 @@ test "a part of a picture" {
     assert part_of(b"GET /i/a HTTP/1.1\r\nhost: a", 10) == .Whole
 }
 
+test "fifteen megabytes are taken, and not one byte more" {
+    provide { std.sys.MemFs } {
+        for (size, status) in [(BODY_MAX, ""), (BODY_MAX + 1, "413 Content Too Large")] {
+            let got = try plan(std.bytes.of_str("POST /shelf/picture HTTP/1.1\r\nContent-Length: $size"), "", rules())
+            match got {
+                .Ok(.Take { size: taken, .. }) => assert status.is_empty() && taken == size,
+                .Ok(_) => assert false,
+                .Err(no) => assert no.status == status,
+            }
+        }
+    }
+}
+
 test "the disk says how much room it has" {
     provide { Disk } {
         assert free_on("/") > 0
@@ -220,10 +233,41 @@ priv fn Shop.asked(mut s: Shop, request: std.bytes.Bytes) -> std.bytes.Bytes nee
     s.says(visitor)?
 }
 
+/// Sends 100 KB every two seconds.
+priv fn Shop.hears_slowly(mut s: Shop, visitor: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let piece = std.bytes.Bytes.new()
+        piece.push_bytes(bytes.view_range(at, std.num.min(at + 100_000, bytes.len())))
+        s.hears(visitor, piece)?
+        at += 100_000
+        for _ in 0..20 { s.turn()? }
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        s.turn()?
+    }
+}
+
+/// What has come back until now, without waiting for the shelf to hang up.
+priv fn Shop.so_far(mut s: Shop, visitor: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..30 {
+        s.turn()?
+        let _ = try std.sys.Net.recv_upto(visitor, mut out, 4096)
+    }
+    out
+}
+
 priv fn post(path: str, length: u64, body: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("POST $path HTTP/1.1\r\nHost: node.bloodclient.app\r\nOrigin: https://bloodclient.app\r\nX-Blood-Real-Peer: 203.0.113.7\r\nContent-Length: $length\r\n\r\n")
     out.push_bytes(body)
+    out
+}
+
+/// The last byte of a body.
+priv fn post_end(body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(body[body.len() - 1..body.len()])
     out
 }
 
@@ -319,7 +363,7 @@ test "who dawdles for a minute is cut, and who only has a slow line is not" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
         let s = Shop.open(rules())?
         defer s.close()
-        // One sends a word and nothing more. The other one sends 100 KB every two seconds.
+        // One sends a word and nothing more. The other one is not fast, but gets on.
         let dawdler = s.visitor()?
         defer std.sys.Net.close_quiet(move dawdler)
         s.hears(dawdler, post("/shelf/picture", 5000, b"GIF89a"))?
@@ -327,41 +371,78 @@ test "who dawdles for a minute is cut, and who only has a slow line is not" {
         let request = post("/shelf/picture", picture.len(), picture)
         let slow = s.visitor()?
         defer std.sys.Net.close_quiet(move slow)
-        let at: u64 = 0
-        while at < request.len() {
-            let piece = std.bytes.Bytes.new()
-            piece.push_bytes(request.view_range(at, std.num.min(at + 100_000, request.len())))
-            s.hears(slow, piece)?
-            at += 100_000
-            for _ in 0..20 { s.turn()? }
-            std.sys.Clock.Test.advance(std.time.millis(2000))
-            s.turn()?
-        }
+        s.hears_slowly(slow, request)?
         assert starts(s.says(dawdler)?, "408")
         assert starts(s.says(slow)?, "200")
         assert std.sys.Fs.list("/shelf/i")?.len() == 1
     }
 }
 
-test "a closed shelf takes nothing, says so at once, and still gives what it has" {
+test "who does not take what it asked for is hung up on after a minute" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
+        let s = Shop.open(rules())?
+        defer s.close()
+        std.sys.Fs.write("/shelf/i/$GIF_NAME", png(14_000_000))?
+        let idle = s.visitor()?
+        defer std.sys.Net.close_quiet(move idle)
+        s.hears(idle, get("/i/$GIF_NAME", ""))?
+        for _ in 0..100 { s.turn()? }
+        std.sys.Clock.Test.advance(std.time.millis(59_000))
+        for _ in 0..5 { s.turn()? }
+        assert s.desk.callers.len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        for _ in 0..5 { s.turn()? }
+        assert s.desk.callers.is_empty()
+    }
+}
+
+test "a refusal waits for the end of the body, if anybody knows when that is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
+        let s = Shop.open(Rules { is_open: false, ..rules() })?
+        defer s.close()
+        // A browser that is answered while it still sends may take that for a broken connection.
+        let picture = png(4_000_000)
+        let slow = s.visitor()?
+        defer std.sys.Net.close_quiet(move slow)
+        s.hears_slowly(slow, post("/shelf/picture", 4_000_000, picture[0..3_999_999]))?
+        assert s.so_far(slow)?.is_empty()
+        s.hears(slow, post_end(picture))?
+        let answer = s.says(slow)?
+        assert starts(answer, "403") && std.bytes.eq(body_of(answer), b"{\"error\":\"The shelf takes no files at the moment.\"}")
+
+        let dawdler = s.visitor()?
+        defer std.sys.Net.close_quiet(move dawdler)
+        s.hears(dawdler, post("/shelf/picture", 5000, b"GIF89a"))?
+        assert s.so_far(dawdler)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(61_000))
+        assert starts(s.so_far(dawdler)?, "403") && s.desk.callers.len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        assert s.says(dawdler)?.is_empty() && s.desk.callers.is_empty()
+
+        // The end of these is far away or not known. They are answered at once, and what they still send is heard for ten seconds.
+        for length in ["Content-Length: 999999999", "Transfer-Encoding: chunked"] {
+            let endless = s.visitor()?
+            defer std.sys.Net.close_quiet(move endless)
+            let request = std.bytes.Bytes.new()
+            request.push_str("POST /shelf/picture HTTP/1.1\r\n$length\r\n\r\nGIF89a")
+            s.hears(endless, request)?
+            assert starts(s.so_far(endless)?, "403") && s.desk.callers.len() == 1
+            s.hears(endless, request)?
+            assert s.desk.callers.len() == 1
+            std.sys.Clock.Test.advance(std.time.millis(10_000))
+            assert s.says(endless)?.is_empty() && s.desk.callers.is_empty()
+        }
+    }
+}
+
+test "a closed shelf takes nothing, and still gives what it has" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Disk } {
         let closed = Rules { is_open: false, ..rules() }
         let s = Shop.open(closed)?
         defer s.close()
         assert said(.Picture, GIF).starts_with("200")
-        // Only the beginning of a big picture is on its way, and the answer is there already. Then the rest comes, and nobody is cut off.
-        let picture = png(2_000_000)
-        let visitor = s.visitor()?
-        defer std.sys.Net.close_quiet(move visitor)
-        s.hears(visitor, post("/shelf/picture", 2_000_000, picture[0..1000]))?
-        let answer = std.bytes.Bytes.new()
-        for _ in 0..200 { if answer.is_empty() { let _ = try std.sys.Net.recv_upto(visitor, mut answer, 4096); s.turn()? } }
-        assert starts(answer, "403") && std.bytes.eq(body_of(answer), b"{\"error\":\"The shelf takes no files at the moment.\"}")
-        assert head_of(answer).contains("access-control-allow-origin: https://bloodclient.app\r\n")
-        let rest = std.bytes.Bytes.new()
-        rest.push_bytes(picture[1000..2_000_000])
-        s.hears(visitor, rest)?
-        assert s.says(visitor)?.is_empty() && s.desk.callers.is_empty()
+        let answer = s.asked(post("/shelf/picture", 2_000_000, png(2_000_000)))?
+        assert starts(answer, "403") && head_of(answer).contains("access-control-allow-origin: https://bloodclient.app\r\n")
         assert starts(s.asked(post("/shelf/coin", 2, b"{}"))?, "403")
         assert starts(s.asked(get("/i/$GIF_NAME", ""))?, "200")
         assert std.bytes.eq(body_of(s.asked(get("/shelf/health", ""))?), b"{\"ok\":true,\"open\":false}")
@@ -370,10 +451,21 @@ test "a closed shelf takes nothing, says so at once, and still gives what it has
 }
 
 test "what is asked in the wrong way gets a plain answer" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
         let s = Shop.open(rules())?
         defer s.close()
-        assert starts(s.asked(post("/shelf/picture", BODY_MAX + 1, b"GIF89a"))?, "413")
+        for (request, status) in [
+            ("POST /shelf/picture HTTP/1.1\r\nContent-Length: ${BODY_MAX * 2}\r\n\r\nGIF89a", "413"),
+            ("POST /shelf/picture HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nGIF89a\r\n0\r\n\r\n", "411"),
+        ] {
+            let visitor = s.visitor()?
+            defer std.sys.Net.close_quiet(move visitor)
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(request)
+            s.hears(visitor, bytes)?
+            assert starts(s.so_far(visitor)?, status)
+        }
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
         assert starts(s.asked(post("/i/$GIF_NAME", 6, b"GIF89a"))?, "405")
         assert starts(s.asked(get("/shelf/picture", ""))?, "405")
         for (request, status) in [
