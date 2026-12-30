@@ -69,9 +69,10 @@ test("those who made the most, the best one first", () => {
   const raw = fixture("traders");
   const traders = readTraders(raw);
   assert.equal(traders.length, 4);
-  assert.ok(traders.every(({ gained }, i) => !i || traders[i - 1].gained >= gained));
+  const gained = traders.map((one) => one.gained ?? 0);
+  assert.ok(gained.every((one, i) => !i || gained[i - 1] >= one));
   const [best] = traders;
-  assert.ok(best.gained > 0 && best.sold > 0 && best.sells > 0);
+  assert.ok(gained[0] > 0 && best.sold > 0 && best.sells > 0);
   assert.deepEqual(readTraders({ holderPnl: { nobody: { totalPnl: 5 }, [best.address]: { totalPnl: "x" } } }), []);
   assert.deepEqual(readTraders(null), []);
 });

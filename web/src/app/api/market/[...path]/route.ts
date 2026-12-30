@@ -1,4 +1,4 @@
-import { readMarket } from "@/lib/node";
+import { readRows } from "@/lib/now-price";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse } from "@/lib/rpc";
 
@@ -52,7 +52,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/marke
   const { path: segments } = await params;
   const spec = target(segments);
   if (!spec) return refuse("Unknown market page.", 400);
-  const body = await readMarket(spec.path, spec.seconds);
+  const body = await readRows(spec.path, spec.seconds);
   if (body === undefined) return refuse("The price engine is not ready right now.", 503);
   if (body === null) {
     return new Response("null", {

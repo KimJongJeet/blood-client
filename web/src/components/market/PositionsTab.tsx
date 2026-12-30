@@ -33,7 +33,8 @@ function solDigits(n: number | null, signed = false): string {
   return `${prefix}${amount(abs)}`;
 }
 
-function signedDollars(n: number): string {
+function signedDollars(n: number | null): string {
+  if (n === null) return "-";
   if (!Number.isFinite(n) || Math.abs(n) < 0.005) return "$0";
   return n > 0 ? `+${dollars(n)}` : dollars(n);
 }
@@ -85,12 +86,14 @@ export function PositionsTab({
   const hasHolding = position.holdingTokens > 0;
   const hasTrades = Boolean(myTrades && myTrades.length > 0);
   const hasCostBasis = position.boughtUsd > 0;
-  const flatPnl = hasCostBasis && Math.abs(position.totalPnlUsd) < 0.005;
-  const pnlTone = !hasCostBasis
+  /** Null if nothing was bought, and while nobody knows what the rest is worth. */
+  const pnl = hasCostBasis ? position.totalPnlUsd : null;
+  const flatPnl = pnl !== null && Math.abs(pnl) < 0.005;
+  const pnlTone = pnl === null
     ? "text-white/40"
     : flatPnl
       ? "text-white/65"
-      : position.totalPnlUsd > 0
+      : pnl > 0
         ? "text-up"
         : "text-down";
 
@@ -101,7 +104,7 @@ export function PositionsTab({
         ? "text-up"
         : "text-down";
   const unrealizedTone =
-    Math.abs(position.unrealizedUsd) < 0.005
+    position.unrealizedUsd === null || Math.abs(position.unrealizedUsd) < 0.005
       ? "text-white/60"
       : position.unrealizedUsd > 0
         ? "text-up"
@@ -116,21 +119,21 @@ export function PositionsTab({
   const remainingTop =
     position.holdingSol !== null ? (
       <SolFigure value={solDigits(position.holdingSol)} muted={position.holdingTokens <= 0} />
-    ) : position.holdingUsd > 0 ? (
+    ) : position.holdingUsd !== 0 ? (
       dollars(position.holdingUsd)
     ) : (
       <SolFigure value="0" muted />
     );
 
-  const pnlTop = !hasCostBasis ? (
+  const pnlTop = pnl === null ? (
     "-"
   ) : position.totalPnlSol !== null ? (
     <SolFigure value={solDigits(position.totalPnlSol, true)} />
   ) : (
-    signedDollars(position.totalPnlUsd)
+    signedDollars(pnl)
   );
 
-  const pnlSub = !hasCostBasis ? "-" : flatPnl ? "0%" : percent(position.pnlPct);
+  const pnlSub = flatPnl ? "0%" : percent(position.pnlPct);
 
   return (
     <div className="relative flex min-h-0 flex-1 basis-0 flex-col overflow-y-auto [scrollbar-width:thin]">
@@ -251,10 +254,10 @@ export function PositionsTab({
               top={pnlTop}
               bottom={pnlSub}
               tone={pnlTone}
-              bottomTone={hasCostBasis ? pnlTone : "text-white/35"}
+              bottomTone={pnl !== null ? pnlTone : "text-white/35"}
               title={
                 hasCostBasis
-                  ? `Total ${signedDollars(position.totalPnlUsd)} · Realized ${signedDollars(position.realizedUsd)} · Unrealized ${signedDollars(position.unrealizedUsd)}`
+                  ? `Total ${signedDollars(pnl)} · Realized ${signedDollars(position.realizedUsd)} · Unrealized ${signedDollars(position.unrealizedUsd)}`
                   : "No buy trades recorded for cost basis"
               }
             />

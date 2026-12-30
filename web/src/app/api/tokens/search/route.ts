@@ -1,7 +1,7 @@
 import { aboutOf } from "@/lib/about-server";
 import { plain } from "@/lib/format";
 import { KNOWN_TOKENS } from "@/lib/known-tokens";
-import { readMarket } from "@/lib/node";
+import { readRows } from "@/lib/now-price";
 import { type Ours, readCoins } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
 import { inTime } from "@/lib/patience";
@@ -155,7 +155,7 @@ export async function GET(request: Request): Promise<Response> {
       ? inTime(facts(matchedCore.map((token) => token.mint)), CORE_FACTS_TIMEOUT_MS, null)
       : null,
     canQueryNode
-      ? readMarket(`/market/find/${encodeURIComponent(safe)}`, 5).catch(() => undefined)
+      ? readRows(`/market/find/${encodeURIComponent(safe)}`, 5).catch(() => undefined)
       : Promise.resolve(undefined),
   ]);
 

@@ -4,6 +4,7 @@ import { bloodGetMultipleAccounts } from "./blood-chain";
 import { plain } from "./format";
 import type { Market } from "./market";
 import { readMarket } from "./node";
+import { coinInDollars, OURS, readRows, solNow } from "./now-price";
 import { readCoins } from "./ours-read";
 import { pictureOf } from "./picture";
 import { bytesOf, RpcError } from "./rpc";
@@ -21,6 +22,8 @@ const PROGRAMS = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", TOKEN_2022];
 const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 /** A price is asked for again after this long. */
 const FRESH_MS = 20_000;
+/** While nobody answers, the last price stands for a moment. After that there is none. */
+const LAST_PRICE_MS = 120_000;
 const MOST = 5_000;
 
 interface CoreTokenSpec {
@@ -65,8 +68,8 @@ const CORE_TOKENS: ReadonlyMap<string, CoreTokenSpec> = new Map([
   ],
 ]);
 
-/** `null` stands for an address that is no token. */
-const known = new Map<string, { token: Token | null; at: number }>();
+/** `null` stands for an address that is no token. `priced` is when somebody last said what it costs. */
+const known = new Map<string, { token: Token | null; at: number; priced: number }>();
 
 const text = (value: unknown, most: number) => (typeof value === "string" ? plain(value, most) : "");
 
@@ -118,7 +121,7 @@ async function fromChain(mints: string[]): Promise<{ tokens: Token[]; unread: st
 
 async function readOurCoins(path: string) {
   try {
-    const body = await readMarket(path, 5);
+    const body = await readRows(path, 5);
     return body ? readCoins(JSON.parse(body)) : null;
   } catch {
     return null;
@@ -134,7 +137,12 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
   let unread: string[] = [];
   const old = [...new Set(mints)].filter((mint) => now - (known.get(mint)?.at ?? 0) > FRESH_MS).slice(0, 100);
   if (old.length) {
-    const learn = (token: Token) => known.set(token.mint, { token, at: now });
+    /** Takes a token in. A price of undefined means that nobody has answered, and null that nobody knows it. */
+    const learn = ({ price, ...token }: Omit<Token, "price"> & { price: number | null | undefined }) => {
+      const before = known.get(token.mint);
+      const lasting = price === undefined && before?.token && now - before.priced < LAST_PRICE_MS;
+      known.set(token.mint, { token: { ...token, price: lasting ? before.token!.price : (price ?? null) }, at: now, priced: lasting ? before.priced : now });
+    };
 
     // Step 2 (batched with SOL price lookup): check Blood SVM `/market/of/<mints>` for tracked non-core coins.
     const nonCore = old.filter((mint) => !CORE_TOKENS.has(mint)).sort();
@@ -147,7 +155,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
 
     // Step 1: Resolve built-in curated core Solana tokens (SOL, USDC, USDT) directly from our node.
     if (old.includes(SOL_MINT) && ourSol === null) {
-      ourSol = (await readOurCoins("/market/new"))?.sol ?? null;
+      ourSol = (await readOurCoins("/market/new"))?.sol ?? (await solNow());
     }
     for (const mint of old) {
       const core = CORE_TOKENS.get(mint);
@@ -160,7 +168,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         image: core.image,
         decimals: core.decimals,
         newer: false,
-        price: core.fixedPrice ?? ourSol ?? prior?.price ?? null,
+        price: core.fixedPrice ?? ourSol ?? undefined,
       });
     }
 
@@ -227,7 +235,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         image: pictureOf(mint),
         decimals: prior?.decimals ?? das?.token.decimals ?? onChain?.decimals ?? market.decimals,
         newer: prior?.newer ?? das?.token.newer ?? onChain?.newer ?? false,
-        price: market.price ?? das?.token.price ?? prior?.price ?? null,
+        price: market.price,
       });
     }
 
@@ -251,7 +259,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
 
         const symbol = dasSymbol || aboutSymbol || chainSymbol || priorSymbol || fallbackName;
         const name = dasName || aboutName || chainName || priorName || symbol;
-        const freshPrice = das?.token.price ?? null;
+        const freshPrice = das?.token.price ?? (mint === OURS ? (await coinInDollars(ourSol))?.price : null);
         learn({
           mint,
           symbol,
@@ -259,10 +267,10 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
           image: pictureOf(mint),
           decimals: das?.token.decimals ?? onChain?.decimals ?? prior!.decimals,
           newer: das?.token.newer ?? onChain?.newer ?? prior?.newer ?? false,
-          price: freshPrice ?? prior?.price ?? null,
+          price: freshPrice ?? (ourPage ? null : undefined),
         });
       } else if (!unread.includes(mint)) {
-        known.set(mint, { token: null, at: now });
+        known.set(mint, { token: null, at: now, priced: now });
       }
     }
 

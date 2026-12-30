@@ -326,6 +326,19 @@ test("computeWalletHoverStats aggregates live trades when newer trades exceed tr
   assert.equal(stats.solBalance, 4.2);
 });
 
+test("computeWalletHoverStats does not reckon with a price that nobody knows", () => {
+  const trades: WalletTradeLike[] = [
+    { at: 1_730_000_050_000, buy: true, usd: 200, sol: 1, amount: 100_000, price: 0.002 },
+    { at: 1_730_000_090_000, buy: false, usd: 150, sol: 0.5, amount: 50_000, price: 0.003 },
+  ];
+  const stats = (amount: number, solUsd: number | null) => computeWalletHoverStats({ trades, holderRow: { amount, share: null, gained: null, sol: null }, priceUsd: null, solUsd, supply: 10_000_000 });
+  for (const solUsd of [200, null]) {
+    const holds = stats(50_000, solUsd);
+    assert.deepEqual([holds.holdingUsd, holds.pnlUsd, holds.pnlSol, holds.pnlPct], [null, null, null, null]);
+    assert.deepEqual([stats(0, solUsd).pnlUsd, stats(0, solUsd).pnlPct], [-50, -25]);
+  }
+});
+
 test("computeWalletHoverStats handles hidden-split zero-buy nodes and normalizes node fundedAt seconds to ms", () => {
   const stats = computeWalletHoverStats({
     trades: [],

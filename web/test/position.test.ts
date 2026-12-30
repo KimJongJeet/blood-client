@@ -180,6 +180,15 @@ test("full exit realized gain and realized loss", () => {
   assert.equal(loss.hasPosition, true);
 });
 
+test("without a price nobody knows what the rest is worth, and what was sold is known all the same", () => {
+  const trades = [makeTrade({ id: "1", buy: true, usd: 100, amount: 1_000 }), makeTrade({ id: "2", buy: false, usd: 90, amount: 500 })];
+  const holds = computeWalletPosition({ trades, holdingTokens: 500, priceUsd: null, solUsd: 100, supply: 1_000_000 });
+  assert.deepEqual([holds.holdingUsd, holds.holdingSol, holds.unrealizedUsd, holds.totalPnlUsd, holds.totalPnlSol, holds.pnlPct], [null, null, null, null, null, null]);
+  assert.deepEqual([holds.realizedUsd, holds.boughtUsd, holds.soldUsd], [40, 100, 90]);
+  const sold = computeWalletPosition({ trades, holdingTokens: 0, priceUsd: null, solUsd: 100, supply: 1_000_000 });
+  assert.deepEqual([sold.holdingUsd, sold.unrealizedUsd, sold.totalPnlUsd, sold.pnlPct], [0, 0, -10, -10]);
+});
+
 test("empty trades, null inputs, and non-finite holdings stay clean and safe", () => {
   const empty = computeWalletPosition({
     trades: null,

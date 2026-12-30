@@ -38,6 +38,8 @@ export type Page = (body: string, headers?: Headers) => unknown;
 /** One that takes a question and never says anything, like a connection that has died. */
 export const mute: Page = () => new Promise(() => undefined);
 
+type Params = Record<string, string | string[]>;
+
 let copies = 0;
 /**
  * A site that has just been started. `pages` are those of the node: by their path without what comes after a question mark, or
@@ -68,8 +70,8 @@ export function site(pages: Record<string, Page>) {
   }) as typeof fetch;
   const load = <T,>(path: string) => import(`${pathToFileURL(resolve(SRC, path)).href}?copy=${copy}`) as Promise<T>;
   /** The answer that a visitor gets who opens this address. */
-  const open = async (route: string, params: Record<string, string>, search = "") => {
-    const { GET } = await load<{ GET: (request: Request, context: { params: Promise<Record<string, string>> }) => Promise<Response> }>(`app/api/${route}/route.ts`);
+  const open = async (route: string, params: Params, search = "") => {
+    const { GET } = await load<{ GET: (request: Request, context: { params: Promise<Params> }) => Promise<Response> }>(`app/api/${route}/route.ts`);
     return GET(new Request(`https://bloodclient.app/api/${route}${search}`), { params: Promise.resolve(params) });
   };
 
@@ -78,7 +80,7 @@ export function site(pages: Record<string, Page>) {
     load,
     open,
     /** What is in it, if that is JSON, and how long it took. */
-    async get(route: string, params: Record<string, string>, search = ""): Promise<{ status: number; body: Record<string, unknown>; headers: Headers; ms: number }> {
+    async get(route: string, params: Params, search = ""): Promise<{ status: number; body: Record<string, unknown>; headers: Headers; ms: number }> {
       const start = performance.now();
       const answer = await open(route, params, search);
       return { status: answer.status, body: (await answer.json()) as Record<string, unknown>, headers: answer.headers, ms: performance.now() - start };

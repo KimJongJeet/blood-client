@@ -465,7 +465,7 @@ export function TradeBox({
   const quoting = units > 0n && !answer;
 
   const priceOf = (t: Token): number | null => {
-    if (t.mint === token.mint) return market?.price ?? token.price ?? common.find(({ mint }) => mint === t.mint)?.price ?? null;
+    if (t.mint === token.mint) return market ? market.price : (token.price ?? common.find(({ mint }) => mint === t.mint)?.price ?? null);
     if (t.mint === SOL_MINT) return sol ?? common.find(({ mint }) => mint === SOL_MINT)?.price ?? t.price;
     if (t.mint === USDC_MINT) return common.find(({ mint }) => mint === USDC_MINT)?.price ?? 1;
     return common.find(({ mint }) => mint === t.mint)?.price ?? t.price;

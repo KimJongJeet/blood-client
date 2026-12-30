@@ -18,6 +18,8 @@ function solDigits(n: number | null, signed = false): string {
   return `${prefix}${amount(abs)}`;
 }
 
+const signed = (n: number | null) => `${n !== null && n > 0 ? "+" : ""}${dollars(n)}`;
+
 /** Compact 4-column live position and PnL strip (~44px connected, 28px disconnected) embedded beneath TradeBox. */
 export function PositionStrip({
   position,
@@ -36,13 +38,14 @@ export function PositionStrip({
 
   if (!connected) return null;
 
-  const hasCostBasis = position.boughtUsd > 0;
-  const flatPnl = hasCostBasis && Math.abs(position.totalPnlUsd) < 0.005;
-  const pnlTone = !hasCostBasis
+  /** Null if nothing was bought, and while nobody knows what the rest is worth. */
+  const pnl = position.boughtUsd > 0 ? position.totalPnlUsd : null;
+  const flatPnl = pnl !== null && Math.abs(pnl) < 0.005;
+  const pnlTone = pnl === null
     ? "text-white/40"
     : flatPnl
       ? "text-white/55"
-      : position.totalPnlUsd > 0
+      : pnl > 0
         ? "text-up"
         : "text-down";
 
@@ -52,7 +55,7 @@ export function PositionStrip({
   const holdingPrimary =
     position.holdingSol !== null
       ? { value: solDigits(position.holdingSol), unit: "SOL" }
-      : position.holdingUsd > 0
+      : position.holdingUsd
         ? { value: dollars(position.holdingUsd), unit: "" }
         : position.holdingTokens === 0
           ? { value: "0", unit: "SOL" }
@@ -60,7 +63,7 @@ export function PositionStrip({
 
   const holdingSub = position.holdingTokens > 0 ? amount(position.holdingTokens) : "0";
 
-  const pnlPrimary = !hasCostBasis
+  const pnlPrimary = pnl === null
     ? { value: "-", unit: "" }
     : flatPnl
       ? position.totalPnlSol !== null
@@ -69,22 +72,18 @@ export function PositionStrip({
       : position.totalPnlSol !== null
         ? { value: solDigits(position.totalPnlSol, true), unit: "SOL" }
         : {
-            value: `${position.totalPnlUsd > 0 ? "+" : ""}${dollars(position.totalPnlUsd)}`,
+            value: signed(pnl),
             unit: "",
           };
 
-  const pnlSub = hasCostBasis
-    ? flatPnl
-      ? "0%"
-      : percent(position.pnlPct)
-    : "-";
+  const pnlSub = flatPnl ? "0%" : percent(position.pnlPct);
 
   const holdingTitle = ticker
     ? `${holdingSub} ${ticker} (${dollars(position.holdingUsd)})`
     : dollars(position.holdingUsd);
 
-  const pnlTitle = hasCostBasis
-    ? `Total PnL ${position.totalPnlUsd > 0 ? "+" : ""}${dollars(position.totalPnlUsd)} (Realized ${position.realizedUsd > 0 ? "+" : ""}${dollars(position.realizedUsd)}, Unrealized ${position.unrealizedUsd > 0 ? "+" : ""}${dollars(position.unrealizedUsd)})`
+  const pnlTitle = position.boughtUsd > 0
+    ? `Total PnL ${signed(pnl)} (Realized ${signed(position.realizedUsd)}, Unrealized ${signed(position.unrealizedUsd)})`
     : "No buy trades recorded for cost basis";
 
   const cellHover = onOpenPosition ? "transition-colors group-hover:bg-[#131316]" : "";
@@ -124,7 +123,7 @@ export function PositionStrip({
         unit={pnlPrimary.unit}
         sub={pnlSub}
         tone={pnlTone}
-        subTone={hasCostBasis ? pnlTone : "text-white/35"}
+        subTone={pnl !== null ? pnlTone : "text-white/35"}
         title={pnlTitle}
         trailing={onOpenPosition ? <CaretRight size={10} weight="bold" aria-hidden className="shrink-0 text-white/30 transition-colors group-hover:text-white/75" /> : undefined}
         className={cellHover}

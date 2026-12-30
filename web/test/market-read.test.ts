@@ -46,21 +46,21 @@ test("nothing is made up for a coin without a trade", () => {
   assert.deepEqual(untraded.stats["24h"], { change: null, buys: 0, sells: 0, bought: 0, sold: 0, traders: 0, holders: null, liquidity: null });
 });
 
-test("the documented address knows less, and what an earlier answer knew stays", () => {
+test("the documented address knows less, and what an earlier answer knew of what lasts stays", () => {
   const [less] = readAll(fixture("coins-documented"));
   assert.deepEqual([less.fees, less.minute, less.snipers], [null, undefined, null]);
   const both = merge(blood, less);
   assert.equal(both.fees, blood.fees);
-  assert.equal(both.snipers, blood.snipers);
+  assert.equal(both.snipers, null);
   assert.equal(both.minute, undefined);
   const onCurve = merge({ ...blood, bonded: null, curve: 41.5 }, { ...less, bonded: null, curve: null });
   assert.equal(onCurve.curve, 41.5);
 });
 
-test("the same figures are the same object, and a missing one is not a dash", () => {
+test("the same figures are the same object, and one that nobody knows any more is not that of a moment ago", () => {
   assert.equal(merge(fresh, readAll(coins, true)[2]), fresh);
   const later = merge(fresh, { ...fresh, price: null, holders: null, links: { site: null, x: null, telegram: null } });
-  assert.deepEqual([later.price, later.holders, later.links.x], [fresh.price, fresh.holders, fresh.links.x]);
+  assert.deepEqual([later.price, later.holders, later.links.x], [null, null, fresh.links.x]);
   assert.equal(merge(fresh, { ...fresh, price: 1 }).price, 1);
   // A creator who sold everything does not keep his old share.
   assert.equal(merge({ ...fresh, dev: 5 }, fresh).dev, 0);

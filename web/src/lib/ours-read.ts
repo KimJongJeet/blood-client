@@ -162,21 +162,22 @@ export function readOurTrades(answer: unknown): OurTrades | null {
   return { whole: isWhole(page), trades, next: page.trades.length >= PAGE && last ? String(last) : null };
 }
 
-type Wallet = { address: string; kind: Holder["kind"]; holds: number; bought: number; sold: number; boughtCoins: number; soldCoins: number; buys: number; sells: number; gained: number; gain: number | null; marks: string[] };
+type Wallet = { address: string; kind: Holder["kind"]; holds: number; bought: number; sold: number; boughtCoins: number; soldCoins: number; buys: number; sells: number; gained: number | null; gain: number | null; marks: string[] };
 const KINDS = ["wallet", "curve", "pool"] as const;
 const NAMES = { curve: "pump.fun curve", pool: "PumpSwap" };
 
 function wallets(answer: unknown): Wallet[] | null {
   const page = record(answer);
   if (!Array.isArray(page.wallets) || !isWhole(page)) return null;
-  const price = number(page.price) ?? 0;
+  const price = number(page.price);
   return page.wallets.flatMap((row): Wallet[] => {
     const [address, kind, coins, ...rest] = list(row);
     if (!isAddress(address)) return [];
     const [bought, sold] = rest.slice(0, 2).map((v) => number(v, 0, MONEY) ?? 0);
     const [boughtCoins, soldCoins] = rest.slice(2, 4).map((v) => number(v, 0, MANY) ?? 0);
     const holds = number(coins, 0, MANY) ?? 0;
-    const gained = sold + holds * price - bought;
+    // What it still has is worth something, and without a price nobody knows how much.
+    const gained = holds > 0 && price === null ? null : sold + holds * (price ?? 0) - bought;
     return [{
       address,
       kind: KINDS[whole(kind) ?? 0] ?? "wallet",
@@ -188,7 +189,7 @@ function wallets(answer: unknown): Wallet[] | null {
       buys: whole(rest[4]) ?? 0,
       sells: whole(rest[5]) ?? 0,
       gained,
-      gain: bought > 0 ? (gained / bought) * 100 : null,
+      gain: bought > 0 && gained !== null ? (gained / bought) * 100 : null,
       marks: rest[6] === 2 ? ["sniper"] : [],
     }];
   });
@@ -208,7 +209,7 @@ export const readOurTraders = (answer: unknown): Trader[] | null =>
   wallets(answer)
     ?.filter(({ kind, buys, sells }) => kind === "wallet" && buys + sells > 0)
     .map(({ kind: _, ...one }) => ({ ...one, name: null, who: null }))
-    .sort((a, b) => b.gained - a.gained) ?? null;
+    .sort((a, b) => (b.gained ?? -Infinity) - (a.gained ?? -Infinity) || b.sold - a.sold) ?? null;
 
 /** Candles of the market cap or the price, in dollars or SOL. The node keeps them in what the coin trades against, together with what that cost. */
 export function readOurCandles(answer: unknown, { what, unit }: Pick<Cut, "what" | "unit">): { whole: boolean; candles: Candle[] } | null {

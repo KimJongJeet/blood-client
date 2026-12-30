@@ -400,11 +400,11 @@ export function CoinPage({ mint }: { mint: string }) {
   const traders = useTraders(mint);
   const makerHistory = useMaker(market?.maker ?? null);
 
-  const liveTradePrice =
-    market?.price ?? token?.price ?? rawTradesPage.trades?.[0]?.price ?? null;
+  // The market knows it best, even when it says that nobody does. The last trade is no price of now.
+  const priceNow = market ? market.price : (token?.price ?? null);
   const { pushConnected, pushEvents, pushedTrades, pushedOrigins } = useMintPushStream(
     mint,
-    liveTradePrice,
+    priceNow,
     sol,
   );
 
@@ -556,11 +556,11 @@ export function CoinPage({ mint }: { mint: string }) {
       computeWalletPosition({
         trades: connected ? myTrades : null,
         holdingTokens,
-        priceUsd: market?.price ?? token?.price ?? null,
+        priceUsd: priceNow,
         solUsd: sol,
         supply: market?.supply ?? null,
       }),
-    [connected, myTrades, holdingTokens, market?.price, token?.price, sol, market?.supply],
+    [connected, myTrades, holdingTokens, priceNow, sol, market?.supply],
   );
 
   const hasPosition = connected && position.hasPosition;

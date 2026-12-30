@@ -1,9 +1,10 @@
-import { COIN } from "@/lib/addresses";
 import type { Bank } from "@/lib/bank-types";
+import { bloodGetTokenSupply } from "@/lib/blood-chain";
 import type { Coin } from "@/lib/coin";
-import { readMarket } from "@/lib/node";
+import { coinInDollars, OURS as MINT, readRows } from "@/lib/now-price";
 import { readCoins } from "@/lib/ours-read";
 import { pictureOf } from "@/lib/picture";
+import { facts } from "@/lib/token-facts";
 
 // Says whether the coin is launched and what it is worth. Strictly served from our own Blood Node
 // (and optional configured Heart instance) with zero external third-party APIs.
@@ -11,8 +12,6 @@ import { pictureOf } from "@/lib/picture";
 export const dynamic = "force-dynamic";
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
-/** The page can be configured with another coin mint. */
-const MINT = process.env.COIN ?? COIN;
 const HEART_URL = (process.env.HEART_URL ?? "").trim().replace(/\/+$/, "");
 /** Milliseconds between two polls to our own node. */
 const PACE = 2500;
@@ -35,7 +34,7 @@ const amount = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n
 const SOURCES: (() => Promise<Coin | undefined>)[] = [
   async () => {
     if (!MINT) return;
-    const body = await readMarket(`/market/of/${MINT}`, 3);
+    const body = await readRows(`/market/of/${MINT}`, 3);
     if (!body) return;
     const market = readCoins(JSON.parse(body))?.coins.find(({ market }) => market.mint === MINT)?.market;
     if (!market) return;
@@ -49,6 +48,22 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
       cap: amount(market.cap),
       stage: bonded ? "pool" : "curve",
       progress: bonded ? 1 : market.curve !== null ? Math.min(market.curve / 100, 1) : null,
+    };
+  },
+  // The price engine is away. The chain still knows the coin.
+  async () => {
+    if (!MINT) return;
+    const [now, { value: supply }, token] = await Promise.all([coinInDollars(null), bloodGetTokenSupply(MINT), facts([MINT]).then((all) => all.get(MINT))]);
+    if (!now || !token) return;
+    return {
+      mint: MINT,
+      name: token.name,
+      symbol: token.symbol,
+      image: pictureOf(MINT),
+      price: now.price,
+      cap: now.price * (Number(supply.amount) / 10 ** supply.decimals),
+      stage: now.bonded ? "pool" : "curve",
+      progress: now.bonded ? 1 : null,
     };
   },
   async () => {

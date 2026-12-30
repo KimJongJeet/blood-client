@@ -12,11 +12,12 @@ export interface WalletPosition {
   soldTokens: number;
   avgSellPrice: number | null; // USD per token
   holdingTokens: number;
-  holdingUsd: number;
+  /** Null, like every figure that is reckoned with it, while nobody knows the price of what is held. */
+  holdingUsd: number | null;
   holdingSol: number | null;
   realizedUsd: number;
-  unrealizedUsd: number;
-  totalPnlUsd: number;
+  unrealizedUsd: number | null;
+  totalPnlUsd: number | null;
   totalPnlSol: number | null;
   pnlPct: number | null;
   tradeCount: number;
@@ -87,20 +88,22 @@ export function computeWalletPosition(input: {
   const avgBuyCap = avgBuyPrice !== null && supply !== null ? avgBuyPrice * supply : null;
   const avgSellPrice = soldTokens > 0 ? soldUsd / soldTokens : null;
 
-  const holdingUsd = priceUsd !== null ? safeHolding * priceUsd : 0;
-  const holdingSol = solUsd !== null ? holdingUsd / solUsd : null;
+  const holdingUsd = priceUsd !== null ? safeHolding * priceUsd : safeHolding > 0 ? null : 0;
+  const holdingSol = solUsd !== null && holdingUsd !== null ? holdingUsd / solUsd : null;
 
   const realizedUsd =
     soldTokens > 0 && avgBuyPrice !== null ? soldUsd - soldTokens * avgBuyPrice : 0;
 
   const unrealizedUsd =
-    safeHolding > 0 && avgBuyPrice !== null && priceUsd !== null
-      ? safeHolding * (priceUsd - avgBuyPrice)
+    safeHolding > 0 && avgBuyPrice !== null
+      ? priceUsd !== null
+        ? safeHolding * (priceUsd - avgBuyPrice)
+        : null
       : 0;
 
-  const totalPnlUsd = boughtUsd > 0 ? soldUsd + holdingUsd - boughtUsd : 0;
-  const pnlPct = boughtUsd > 0 ? (totalPnlUsd / boughtUsd) * 100 : null;
-  const totalPnlSol = solUsd !== null ? totalPnlUsd / solUsd : null;
+  const totalPnlUsd = boughtUsd > 0 ? (holdingUsd === null ? null : soldUsd + holdingUsd - boughtUsd) : 0;
+  const pnlPct = boughtUsd > 0 && totalPnlUsd !== null ? (totalPnlUsd / boughtUsd) * 100 : null;
+  const totalPnlSol = solUsd !== null && totalPnlUsd !== null ? totalPnlUsd / solUsd : null;
 
   const tradeCount = trades.length;
   const hasPosition = safeHolding > 0 || tradeCount > 0;

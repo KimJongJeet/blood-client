@@ -234,7 +234,7 @@ export function computeWalletHoverStats(input: {
     sold: number;
     soldCoins: number;
     sells: number;
-    gained: number;
+    gained: number | null;
     gain: number | null;
     holds: number;
   } | null;
@@ -360,9 +360,11 @@ export function computeWalletHoverStats(input: {
           ? Math.min(100, Math.max(0, (holdingTokens / validSupply) * 100))
           : null;
 
+  // What is held is worth nothing if there is nothing, and nobody knows how much without a price.
   const holdingUsd = validPriceUsd !== null ? holdingTokens * validPriceUsd : null;
   const holdingSol =
     validSolUsd !== null && holdingUsd !== null ? holdingUsd / validSolUsd : null;
+  const [restUsd, restSol] = [holdingUsd, holdingSol].map((rest) => rest ?? (holdingTokens > 0 ? null : 0));
 
   const traderGained = finiteNumber(traderRow?.gained);
   const holderGained = finiteNumber(holderRow?.gained);
@@ -378,14 +380,18 @@ export function computeWalletHoverStats(input: {
       ? traderGained
       : trades.length === 0 && traderRow == null && holderGained !== null
         ? holderGained
-        : soldUsd + (holdingUsd ?? 0) - boughtUsd;
+        : restUsd === null
+          ? null
+          : soldUsd + restUsd - boughtUsd;
 
   const pnlSol =
     pnlUsd === null
       ? null
       : validSolUsd !== null
         ? pnlUsd / validSolUsd
-        : soldSol + (holdingSol ?? 0) - boughtSol;
+        : restSol === null
+          ? null
+          : soldSol + restSol - boughtSol;
 
   const traderGain = finiteNumber(traderRow?.gain);
   const pnlPct =

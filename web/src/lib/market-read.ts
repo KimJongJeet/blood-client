@@ -162,11 +162,14 @@ const same = (a: unknown, b: unknown): boolean => {
   return [...keys].every((key) => same(one[key], other[key]));
 };
 
-/** The newer figures, and what only an earlier answer knew. The very same object if nothing changed, so that nothing is drawn anew. */
+/** What changes with every trade. If nobody knows it any more, the figure of a moment ago is not the one of now. */
+const MOVING = new Set(["price", "cap", "fdv", "liquidity", "holders", "top", "dev", "snipers", "minute"]);
+
+/** The newer figures, and what only an earlier answer knew of the rest. The very same object if nothing changed, so that nothing is drawn anew. */
 export function merge(had: Market | undefined, next: Market): Market {
   if (!had) return next;
   const all: Raw = { ...next, links: { ...next.links } };
-  for (const [key, value] of Object.entries(had)) if (key !== "minute") all[key] ??= value;
+  for (const [key, value] of Object.entries(had)) if (!MOVING.has(key)) all[key] ??= value;
   for (const [key, value] of Object.entries(had.links)) (all.links as Raw)[key] ??= value;
   return same(had, all) ? had : (all as Market);
 }
@@ -255,6 +258,6 @@ export function readTraders(answer: unknown): Trader[] {
         marks: marks(one),
       }];
     })
-    .sort((a, b) => b.gained - a.gained)
+    .sort((a, b) => (b.gained ?? 0) - (a.gained ?? 0))
     .slice(0, 100);
 }

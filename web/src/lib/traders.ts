@@ -4,10 +4,11 @@ import { isAddress } from "./market-read";
 import { ourTraders } from "./ours";
 import { polled } from "./polled";
 
-/** What a wallet did with the coin. `bought`, `sold` and `gained` are dollars, `gain` is percent, `holds` is coins. */
+/** What a wallet did with the coin. `bought`, `sold` and `gained` are dollars, `gain` is percent, `holds` is coins. Both
+ *  gains are null while nobody knows what it holds is worth. */
 export type Trader = {
   address: string;
-  gained: number;
+  gained: number | null;
   gain: number | null;
   bought: number;
   sold: number;

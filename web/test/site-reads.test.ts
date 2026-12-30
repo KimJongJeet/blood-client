@@ -237,6 +237,71 @@ test("pools of others that could not be looked for are looked for again right aw
 });
 
 // ---------------------------------------------------------------------------
+// Prices that the engine does not know
+// ---------------------------------------------------------------------------
+
+/** The pool that says what a SOL costs. The root of its price is a quarter, and SOL has a thousand times the units of a dollar. */
+const solPool = (): Has => {
+  const data = Buffer.alloc(1_544);
+  [WSOL, new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")].forEach((key, i) => key.toBuffer().copy(data, 73 + i * 32));
+  data.writeBigUInt64LE(1n << 62n, 253);
+  return { "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv": { owner: "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK", data } };
+};
+const STRANGER = "8Nushf96rj4Sk9B1YkGP67mgfJpXrqp8gEyogQeepump";
+const quiet = [null, 0, 0, 0, 0, 0, null, null];
+/** A row of the engine. Those of an older one end after 26 cells. */
+const row = (mint: string, [price, own, inside]: (number | null)[] = [null, null, null], cells = 29) =>
+  [mint, "Coin", "COIN", 0, price, own, 1_000_000_000, inside, null, null, null, null, 100, 1_798_500_000, null, null, null, 0, 0, 0, 1_798_600_000, quiet, quiet, quiet, quiet, quiet, 1_798_500_000, 487_000_000, 1_798_500_000].slice(0, cells);
+const rows = (...all: unknown[][]): Page => () => ({ at: 1_798_600_000, since: 1_798_400_000, sol: null, rows: all });
+const both = `${STRANGER},${BLOOD}`;
+const asOf = (pages: Record<string, Page>) => {
+  const home = site({ "/state/accounts": state({ ...chain, ...solPool() }), "/market/rpc/accounts": engine(), ...pages });
+  return { ...home, of: async () => (await home.get("market/[...path]", { path: ["of", both] })).body.rows as (number | null)[][] };
+};
+
+test("our coin has its price from its pool while the engine has none, and every other coin has none", async () => {
+  const [ours, other] = await asOf({ [`/market/of/${both}`]: rows(row(BLOOD), row(STRANGER)) }).of();
+  assert.ok(ours[5]! > 0 && ours[7]! > 0);
+  assert.equal(ours[4], ours[5]! * 62.5);
+  assert.equal(ours[27], X);
+  assert.ok(Math.abs(ours[26]! - Date.now() / 1000) < 60);
+  assert.deepEqual([other[4], other[5], other[7], other[26], other[27]], [null, null, null, 1_798_500_000, 487_000_000]);
+  // An engine that cannot tell until when its price was true.
+  const [old] = await asOf({ [`/market/of/${both}`]: rows(row(BLOOD, [9, 9, 9], 26), row(STRANGER, [9, 9, 9], 26)) }).of();
+  assert.deepEqual([old[4], old[5], old.length], [ours[4], ours[5], 26]);
+});
+
+test("a price of the engine stands as it is, and without the pool there is none", async () => {
+  const running = asOf({ [`/market/of/${both}`]: rows(row(BLOOD, [0.3, 0.005, 20_000])) });
+  assert.deepEqual((await running.of())[0].slice(4, 8), [0.3, 0.005, 1_000_000_000, 20_000]);
+  assert.equal(running.asked.get("/state/accounts"), undefined);
+  for (const page of [down, state(chain)]) {
+    const [ours] = await asOf({ [`/market/of/${both}`]: rows(row(BLOOD)), "/state/accounts": page }).of();
+    assert.deepEqual([ours[4], ours[5], ours[7]], [null, null, null]);
+  }
+});
+
+test("the coin of the site has its price even if the engine is away", async () => {
+  const { get } = site({ "/state/accounts": state({ ...chain, ...solPool() }) });
+  const { body } = await get("coin", {});
+  const coin = body.coin as { mint: string; price: number; cap: number; stage: string };
+  assert.deepEqual([coin.mint, coin.stage], [BLOOD, "pool"]);
+  assert.ok(coin.price > 0 && coin.cap > coin.price * 1_000_000);
+});
+
+test("a token has the price that the engine knows, ours that of its pool, and a coin that nobody follows has none", async () => {
+  const priced = async (mint: string, page: unknown[]) => {
+    const { get } = asOf({ "/market/new": rows(), [`/market/of/${mint}`]: rows(page) });
+    const { status, body } = await get("tokens/[mint]", { mint });
+    return [status, (body.token as { price: number | null }).price] as const;
+  };
+  assert.deepEqual(await priced(STRANGER, row(STRANGER, [0.25, 0.004, 9_000])), [200, 0.25]);
+  assert.deepEqual(await priced(STRANGER, row(STRANGER)), [200, null]);
+  const [status, price] = await priced(BLOOD, row(BLOOD));
+  assert.ok(status === 200 && price! > 0);
+});
+
+// ---------------------------------------------------------------------------
 // The list of tokens and the search in it
 // ---------------------------------------------------------------------------
 

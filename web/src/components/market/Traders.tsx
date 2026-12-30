@@ -95,7 +95,7 @@ export function Traders({
                 feedMarks: rowFeedMarks,
               });
               const tone =
-                one.gained > 0 ? "text-up" : one.gained < 0 ? "text-down" : "text-white/60";
+                !one.gained ? "text-white/60" : one.gained > 0 ? "text-up" : "text-down";
               // Coins that came by a transfer were not bought.
               const left = one.holds > 0 ? one.holds : null;
               const avgBuyPrice = one.boughtCoins > 0 ? one.bought / one.boughtCoins : null;
@@ -154,7 +154,7 @@ export function Traders({
                     }
                   />
                   <Two
-                    top={`${one.gained > 0 ? "+" : ""}${dollars(one.gained)}`}
+                    top={`${one.gained !== null && one.gained > 0 ? "+" : ""}${dollars(one.gained)}`}
                     under={percent(one.gain)}
                     tone={tone}
                   />
