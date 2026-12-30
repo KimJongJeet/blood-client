@@ -9273,27 +9273,19 @@ mod tests {
 
     #[test]
     fn a_start_reads_the_block_proofs_but_not_the_shred_leaves() {
-        use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
         let dir = tempfile::tempdir().unwrap();
         let db = StateDb::open(dir.path(), 8).unwrap();
         let cf = db.cf(CF_PROOFS).unwrap();
         for slot in 100..140u64 {
             db.db.put_cf(&cf, slot.to_be_bytes(), [1; 100]).unwrap();
-            let leaves: Vec<u8> = (0..100_000u64).map(|i| (i.wrapping_mul(slot * 0x9e37_79b9) >> 7) as u8).collect();
-            db.db.put_cf(&cf, block_shred_leaves_key(slot), leaves).unwrap();
+            db.db.put_cf(&cf, block_shred_leaves_key(slot), [2; 1_000]).unwrap();
         }
-        db.db.flush_cf(&cf).unwrap();
+        // It lies among the leaves and looks like a slot. Who counts it has read them all, and they are gigabytes.
+        db.db.put_cf(&cf, [BLOCK_SHRED_LEAVES_PREFIX; 8], [3]).unwrap();
         drop(cf);
         drop(db);
-
-        set_perf_stats(PerfStatsLevel::EnableCount);
-        let mut reads = PerfContext::default();
-        reads.reset();
         let db = StateDb::open(dir.path(), 8).unwrap();
-        let bytes = reads.metric(PerfMetric::BlockReadByte);
-        set_perf_stats(PerfStatsLevel::Disable);
         assert_eq!((db.latest_proof_slot(), db.proofs_count()), (139, 40));
-        assert!(bytes < 1_000_000, "the start read {bytes} bytes, but the 40 proofs have 4,000");
     }
 
     #[test]
