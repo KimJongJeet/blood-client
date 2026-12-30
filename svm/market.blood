@@ -983,12 +983,12 @@ pub fn Coin.ask_unit(mut c: Coin) { if c.quote != WRAPPED && c.quote != USDC && 
 /// meet here for the first time nobody knows a price: the pool may tell one if there is enough money in it.
 pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool, who: Key, coins: f64, paid: f64, seal: [u8; 64], origin: TradeOrigin) {
     let (pool, mint, quote) = (m.venues.pools[at].address, m.venues.pools[at].base, m.venues.pools[at].quote)
-    let (told, depth) = (m.venues.pools[at].price, m.venues.pools[at].quote_reserve)
+    let (told, money, deep) = (m.venues.pools[at].price, m.venues.pools[at].quote_reserve, m.venues.pools[at].deep)
     if !told.is_finite() || told <= 0.0 || !coins.is_finite() || coins <= 0.0 || !paid.is_finite() || paid <= 0.0 { return }
     let place = match m.place_of(mint) {
         .Some(known) => known,
         .None => {
-            if depth * m.weight(quote) < LEAD_USD { return }
+            if deep * m.weight(quote) < LEAD_USD { return }
             let supply: u64 = 0
             let words: (str, str, str) = ("", "", "")
             if store.account(mint) is .Some(acc) {
@@ -998,12 +998,12 @@ pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool
             let c = Coin {
                 mint, name: words.0, symbol: words.1, uri: words.2, maker: SYSTEM, made: 0, slot: 0,
                 quote, small: m.venues.pools[at].base_small, quote_small: m.venues.pools[at].quote_small, supply, curve: SYSTEM, for_sale: 0, unsold: 0,
-                pool: .None, bonded: 0, mayhem: false, price: told, inside: depth,
+                pool: .None, bonded: 0, mayhem: false, price: told, inside: money,
                 seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
                 holders: 0, trades: [], transfers: [], traded: 0, heard: m.now, whole: false, imagined: 0,
                 parts: [], sides: [], moved: 0, checked: 0, followed: true, lead: pool,
             }
-            m.venues.pools[at].held = depth
+            m.venues.pools[at].held = deep
             m.add(move c)
             m.find(mint) ?? NO_PLACE
         },
@@ -1015,7 +1015,7 @@ pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool
     let leads = m.coins[place].lead == pool
     if !leads && m.is_old(place) { return }
     let (rate, by) = (m.rate(m.coins[place].quote), m.exchange(quote, m.coins[place].quote))
-    let (price, inside) = if leads { (told * by, depth * by) } else { (m.coins[place].price, m.coins[place].inside) }
+    let (price, inside) = if leads { (told * by, money * by) } else { (m.coins[place].price, m.coins[place].inside) }
     let sum = if leads { paid * by } else { std.f64.min(paid * by, coins * price) }
     if !price.is_finite() || price <= 0.0 || !sum.is_finite() || sum <= 0.0 { return }
     if leads && !m.coins[place].followed {

@@ -59,6 +59,9 @@ pub struct VenuePool {
     /// Latest reserves in whole coins of base and quote.
     base_reserve: f64
     quote_reserve: f64
+    /// How much money, in whole coins, it is as hard to move as. That is all the money in it if it holds coins for every price; where the money lies in
+    /// stretches of prices it is no more than what lies at the price of now, and nothing if there is none.
+    deep: f64 = 0.0
     /// Rolling hourly buckets, oldest first, capped at `VENUE_HOURS`.
     hours: Vec<VenueHour>
     /// Intrusive singly-linked list pointer to the next pool sharing `base` (`NO_PLACE` terminates).
@@ -101,6 +104,7 @@ priv struct VenueSample {
     quote_small: f64
     base_reserve: f64
     quote_reserve: f64
+    deep: f64
     price: f64
     made: u64
 }
@@ -183,6 +187,7 @@ pub fn Venues.upsert(
     liq_usd: f64,
     base_reserve: f64,
     quote_reserve: f64,
+    deep: f64,
 ) -> u64 {
     if v.by_pool.get_cloned(address) is .Some(place) {
         let old_base = v.pools[place].base
@@ -205,12 +210,13 @@ pub fn Venues.upsert(
         if liq_usd > 0.0 { v.pools[place].liq_usd = liq_usd }
         v.pools[place].base_reserve = base_reserve
         v.pools[place].quote_reserve = quote_reserve
+        v.pools[place].deep = deep
         v.pools[place].settle(now)
         return place
     }
     let fresh = VenuePool {
         address, kind, base, quote, vault_base, vault_quote, base_small, quote_small,
-        made, heard: now, price, liq_usd, base_reserve, quote_reserve, hours: [], next: NO_PLACE, more: quote_reserve, since: now,
+        made, heard: now, price, liq_usd, base_reserve, quote_reserve, deep, hours: [], next: NO_PLACE, more: deep, since: now,
     }
     let place = v.pools.len()
     if place < v.cap {
@@ -242,12 +248,12 @@ pub fn Venues.upsert(
     place
 }
 
-/// How much money the pool has had for the last minute at least, in whole coins.
+/// How deep the pool has been for the last minute at least, in whole coins of what it is paid with.
 pub fn VenuePool.depth(p: VenuePool, now: u64) -> f64 { if p.more > p.held && p.since + LEAD_AFTER <= now { p.more } else { p.held } }
 
-/// Takes down how much money is in the pool now. Less counts at once, more only when it has stayed for a minute.
+/// Takes down how deep the pool is now. Less counts at once, more only when it has stayed for a minute.
 priv fn VenuePool.settle(mut p: VenuePool, now: u64) {
-    let is = p.quote_reserve
+    let is = p.deep
     let had = p.depth(now)
     if had > p.held { p.held = had; p.more = 0.0 }
     if is <= p.held { p.held = is; p.more = 0.0; return }
@@ -441,7 +447,7 @@ priv fn read_raydium_v4(store: Store, pool_key: Key, d: [u8], now: u64) -> Optio
     if !price.is_finite() || price <= 0.0 { return .None }
     .Some(VenueSample {
         address: pool_key, kind: VENUE_RAYDIUM_V4, base, quote, vault_base, vault_quote,
-        base_small, quote_small, base_reserve, quote_reserve, price, made: venue_open_time(open_ts),
+        base_small, quote_small, base_reserve, quote_reserve, deep: quote_reserve, price, made: venue_open_time(open_ts),
     })
 }
 
@@ -475,7 +481,7 @@ priv fn read_raydium_cpmm(store: Store, pool_key: Key, d: [u8], now: u64) -> Opt
     if !price.is_finite() || price <= 0.0 { return .None }
     .Some(VenueSample {
         address: pool_key, kind: VENUE_RAYDIUM_CPMM, base, quote, vault_base, vault_quote,
-        base_small, quote_small, base_reserve, quote_reserve, price, made: venue_open_time(open_ts),
+        base_small, quote_small, base_reserve, quote_reserve, deep: quote_reserve, price, made: venue_open_time(open_ts),
     })
 }
 
@@ -510,7 +516,7 @@ priv fn read_meteora_damm(store: Store, pool_key: Key, d: [u8], slot: u64, now: 
         if !price.is_finite() || price <= 0.0 { return .None }
         return .Some(VenueSample {
             address: pool_key, kind: VENUE_METEORA_DAMM, base, quote, vault_base, vault_quote,
-            base_small, quote_small, base_reserve, quote_reserve, price, made,
+            base_small, quote_small, base_reserve, quote_reserve, deep: quote_reserve, price, made,
         })
     }
     let liq_lo = std.bytes.load_u64_le(d, 360)
@@ -538,7 +544,7 @@ priv fn read_meteora_damm(store: Store, pool_key: Key, d: [u8], slot: u64, now: 
     let quote_reserve = raw_quote.to_f64() / quote_small
     .Some(VenueSample {
         address: pool_key, kind: VENUE_METEORA_DAMM, base, quote, vault_base, vault_quote,
-        base_small, quote_small, base_reserve, quote_reserve, price, made,
+        base_small, quote_small, base_reserve, quote_reserve, deep: quote_reserve, price, made,
     })
 }
 
@@ -612,7 +618,7 @@ pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
     let liq_usd = venue_usd(sample.base_reserve, sample.quote_reserve, sample.price, m.rate(sample.quote))
     let place = m.venues.upsert(
         sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
-        sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve,
+        sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve, sample.deep,
     )
     m.met_venue(store, place)
     m.follow(store, place)
@@ -645,6 +651,7 @@ priv fn Market.empty_venue(mut m: Market, store: Store, pool: Key) {
     if coin_unit(store, p.base) is .None || coin_unit(store, p.quote) is .None { return }
     m.venues.pools[at].base_reserve = 0.0
     m.venues.pools[at].quote_reserve = 0.0
+    m.venues.pools[at].deep = 0.0
     m.venues.pools[at].liq_usd = 0.0
     m.venues.pools[at].settle(m.now)
     m.follow(store, at)
@@ -679,7 +686,7 @@ pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdi
         }
         let vplace = m.venues.upsert(
             sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
-            sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve,
+            sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve, sample.deep,
         )
         m.met_venue(store, vplace)
         let .Some((buy, base_delta, quote_delta)) = find_vault_swap(holdings, sample.vault_base, sample.vault_quote) else { m.follow(store, vplace); continue }

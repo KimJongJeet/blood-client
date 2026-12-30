@@ -40,7 +40,9 @@ priv const SAVE_GROUP_TX_BYTES: u64 = 96
 priv const SAVE_GROUP_BUY_BYTES: u64 = 17
 priv const SAVE_PAID_BYTES: u64 = 124
 priv const SAVE_SEND_BYTES: u64 = 120
-priv const SAVE_VENUE_MIN_BYTES: u64 = 229
+/// Since v8 a pool tells how deep it is as well.
+priv const SAVE_VENUE_MIN_BYTES: u64 = 237
+priv const SAVE_VENUE_MIN_BYTES_V7: u64 = 229
 priv const SAVE_VENUE_HOUR_BYTES: u64 = 28
 /// Kinds of pools up to this number are read, also those that only a later engine understands. In this one they stay as they are and make no price.
 priv const SAVE_VENUE_KINDS: u8 = 31
@@ -248,7 +250,7 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
         coins.push(move c)
     }
 
-    let venues = if version >= SAVE_VERSION_V2 { load_venues(mut r, secret, scale.venues_max)? } else { Venues.new(secret) }
+    let venues = if version >= SAVE_VERSION_V2 { load_venues(mut r, secret, version, scale.venues_max)? } else { Venues.new(secret) }
     let funders = if version >= SAVE_VERSION_V5 { load_funders(mut r, secret, scale.funders_max)? } else { Funders.new(secret) }
 
     let quotes: Vec<Key> = []
@@ -779,6 +781,7 @@ priv fn save_venue(mut out: std.bytes.Bytes, p: VenuePool) {
     out.push_u64_le(p.liq_usd.to_bits())
     out.push_u64_le(p.base_reserve.to_bits())
     out.push_u64_le(p.quote_reserve.to_bits())
+    out.push_u64_le(p.deep.to_bits())
     let total = p.hours.len()
     let start = if total > VENUE_HOURS { total - VENUE_HOURS } else { 0 }
     out.push_u32_le((total - start).to_u32())
@@ -792,9 +795,9 @@ priv fn save_venue(mut out: std.bytes.Bytes, p: VenuePool) {
     }
 }
 
-priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, venues_max: u64) -> Option<Venues> {
+priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u32, venues_max: u64) -> Option<Venues> {
     let count = r.u32_le()?.to_u64()
-    if count > venues_max || r.remaining() < count * SAVE_VENUE_MIN_BYTES { return .None }
+    if count > venues_max || r.remaining() < count * (if version >= SAVE_VERSION { SAVE_VENUE_MIN_BYTES } else { SAVE_VENUE_MIN_BYTES_V7 }) { return .None }
     let pools = Vec.with_capacity<VenuePool>(count)
     let by_pool = std.SecureMap.with_key_and_capacity<Key, u64>(secret, count)
     let by_mint = std.SecureMap.with_key_and_capacity<Key, u64>(secret, count)
@@ -818,7 +821,9 @@ priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, venues_m
         let base_reserve = std.f64.from_bits(r.u64_le()?)
         let quote_reserve = std.f64.from_bits(r.u64_le()?)
         if !price.is_finite() || price < 0.0 || !liq_usd.is_finite() || liq_usd < 0.0 { return .None }
-        if !base_reserve.is_finite() || base_reserve < 0.0 || !quote_reserve.is_finite() || quote_reserve < 0.0 { return .None }
+        // Every pool that an older engine knew holds coins for every price.
+        let deep = if version >= SAVE_VERSION { std.f64.from_bits(r.u64_le()?) } else { quote_reserve }
+        if !base_reserve.is_finite() || base_reserve < 0.0 || !quote_reserve.is_finite() || quote_reserve < 0.0 || !deep.is_finite() || deep < 0.0 { return .None }
         let hours_len = r.u32_le()?.to_u64()
         if hours_len > VENUE_HOURS || r.remaining() < hours_len * SAVE_VENUE_HOUR_BYTES { return .None }
         let hours = Vec.with_capacity<VenueHour>(hours_len)
@@ -839,7 +844,7 @@ priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, venues_m
         by_vault.insert(vault_quote, place)
         pools.push(VenuePool {
             address, kind, base, quote, vault_base, vault_quote, base_small, quote_small,
-            made, heard, price, liq_usd, base_reserve, quote_reserve, hours: move hours, next: prev, held: quote_reserve,
+            made, heard, price, liq_usd, base_reserve, quote_reserve, deep, hours: move hours, next: prev, held: deep,
         })
     }
     .Some(Venues { pools: move pools, by_pool: move by_pool, by_mint: move by_mint, by_vault: move by_vault, cap: venues_max })

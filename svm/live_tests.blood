@@ -375,7 +375,18 @@ priv fn patch_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
     for i in 0u64..8 { buf[at + i] = ((v >> (i * 8)) & 0xff).to_u8() }
 }
 
-/// The market in a file of version 7: a wallet says nothing of what it has paid, a transfer nothing of its signature, and a coin ends behind its transfers.
+/// A pool as it lies in a file of version 7 or an older one: without its depth.
+priv fn venue_v7(p: VenuePool) -> Vec<u8> {
+    let now = std.bytes.Bytes.with_capacity(1_024)
+    save_venue(mut now, p)
+    let deep = SAVE_VENUE_MIN_BYTES - 12
+    let out = now.view_of()[0..deep].to_vec()
+    out.push_bytes(now.view_of()[deep + 8..now.len()])
+    out
+}
+
+/// The market in a file of version 7: a wallet says nothing of what it has paid, a transfer nothing of its signature, a coin ends behind its transfers,
+/// and a pool does not tell how deep it is.
 priv fn snapshot_v7(m: Market) -> Vec<u8> {
     let now = m.snapshot()
     let at = 68 + SAVE_FOLDER_BYTES + m.cold.files.len() * SAVE_COLD_BYTES + 4 + m.makers.len() * SAVE_MAKER_BYTES + 4
@@ -393,6 +404,12 @@ priv fn snapshot_v7(m: Market) -> Vec<u8> {
         out.push_bytes(now.view_of()[trades..transfers])
         for k in 0..c.transfers.len() { out.push_bytes(now.view_of()[transfers + k * SAVE_TRANSFER_BYTES..transfers + k * SAVE_TRANSFER_BYTES + SAVE_TRANSFER_BYTES_V3]) }
         at = end
+    }
+    out.push_bytes(now.view_of()[at..at + 4])
+    at += 4
+    for i in 0..m.venues.pools.len() {
+        out.push_bytes(venue_v7(m.venues.pools[i]))
+        at += SAVE_VENUE_MIN_BYTES + m.venues.pools[i].hours.len() * SAVE_VENUE_HOUR_BYTES
     }
     out.push_bytes(now.view_of()[at..now.len()])
     patch_u32_le(mut out, 8, SAVE_VERSION_V7)
@@ -1110,7 +1127,7 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     assert Market.restore(v2_snap.view_of()[0..v2_snap.len() - 1], std.crypto.SipKey.from_bytes([19; 16])) is .None
     let bad_kind = v2_snap.clone()
     // Find venues_len right before the 2 pools (ahead of empty 12B v5 funders tail) and corrupt kind byte of pool 0 (32 bytes past address).
-    let tail_start = v2_snap.len() - 12 - (SAVE_VENUE_MIN_BYTES * 2 + SAVE_VENUE_HOUR_BYTES)
+    let tail_start = v2_snap.len() - 12 - (SAVE_VENUE_MIN_BYTES_V7 * 2 + SAVE_VENUE_HOUR_BYTES)
     bad_kind[tail_start + 32] = 99
     assert Market.restore(bad_kind, std.crypto.SipKey.from_bytes([19; 16])) is .None
 }
@@ -1404,7 +1421,7 @@ priv fn snapshot_as_v2(m: Market) -> Vec<u8> {
     }
 
     out.push_u32_le(m.venues.pools.len().to_u32())
-    for i in 0..m.venues.pools.len() { save_venue(mut out, m.venues.pools[i]) }
+    for i in 0..m.venues.pools.len() { out.push_bytes(venue_v7(m.venues.pools[i])) }
     out.into_vec()
 }
 
@@ -1607,7 +1624,7 @@ test "forensics snapshot v2 backward compatibility with wallets and venues, plus
 
     // Decode guards on v3 transfers: out-of-bounds `from`, out-of-bounds `to`, count > COIN_TRANSFERS.
     // The 1 venue pool (0 hours) + empty v5 funders tail (12B) sit at the end; right before them sits the 1 transfer (24B) + transfers_len (4B).
-    let transfers_len_off = v3_bytes.len() - 12 - (4 + SAVE_VENUE_MIN_BYTES) - (4 + SAVE_TRANSFER_BYTES_V3)
+    let transfers_len_off = v3_bytes.len() - 12 - (4 + SAVE_VENUE_MIN_BYTES_V7) - (4 + SAVE_TRANSFER_BYTES_V3)
     assert std.bytes.load_u32_le(v3_bytes, transfers_len_off) == 1
     let bad_from = v3_bytes.clone()
     patch_u32_le(mut bad_from, transfers_len_off + 4, 99)

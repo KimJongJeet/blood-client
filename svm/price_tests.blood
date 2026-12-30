@@ -277,6 +277,48 @@ test "an engine reads the market file of a later one, and a pool of a kind that 
     assert again.market.rate(mint) == 0.0 && near(again.market.rate(other), 0.2)
 }
 
+test "it is the depth of a pool that lets it lead, not the money in it, and a file says how deep it was" {
+    let (l, mint, place) = grown_coin()
+    let start = l.market.now
+    let root = root_of(PRICE_GROWN * 1.5)
+    for (at, n, lamports) in [(start, 60u8, 500 * SOL), (start, 70, 90 * SOL), (start + 60, 60, 500 * SOL), (start + 60, 70, 90 * SOL)] {
+        l.market.now = at
+        l.side_swap(n, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, lamports))
+    }
+    assert l.market.coins[place].lead == who(60)
+    let (wide, close) = (l.market.venues.find_pool(who(60)) ?? NO_PLACE, l.market.venues.find_pool(who(70)) ?? NO_PLACE)
+    assert near(l.market.venues.pools[wide].deep, 500.0) && near(l.market.venues.pools[close].deep, 90.0)
+    // Most of what is in the first one lies far away from the price of now.
+    let p = l.market.venues.pools[wide].clone()
+    let now = l.market.now
+    assert l.market.venues.upsert(who(60), p.kind, p.base, p.quote, p.vault_base, p.vault_quote, p.base_small, p.quote_small, p.made, now, p.price, p.liq_usd, p.base_reserve, p.quote_reserve, 20.0) == wide
+    l.market.follow(l.bank.store, wide)
+    assert l.market.coins[place].lead == who(70) && near(l.market.venues.pools[wide].quote_reserve, 500.0)
+
+    let snap = l.market.snapshot()
+    let .Some(again) = Market.restore(snap, std.crypto.SipKey.from_bytes([9; 16])) else { assert false; return }
+    assert again.venues.pools.len() == 2 && near(again.venues.pools[wide].deep, 20.0) && near(again.venues.pools[wide].depth(again.now), 20.0)
+    assert near(again.venues.pools[wide].quote_reserve, 500.0) && near(again.venues.pools[close].depth(again.now), 90.0)
+    assert std.bytes.eq(again.snapshot(), snap)
+    // An older engine only knew pools that are as deep as they are full.
+    let .Some(old) = Market.restore(snapshot_v7(l.market), std.crypto.SipKey.from_bytes([9; 16])) else { assert false; return }
+    assert old.venues.pools.len() == 2 && near(old.venues.pools[wide].deep, 500.0) && near(old.venues.pools[wide].depth(old.now), 500.0)
+    assert old.venues.pools[close].hours.len() == l.market.venues.pools[close].hours.len() && near(old.venues.pools[close].deep, 90.0)
+    // Nor does a file say anything that is no number.
+    for bits in [std.f64.NAN.to_bits(), (-1.0f64).to_bits()] {
+        let bad = snap.view_of().to_vec()
+        let count = l.market.venues.pools.len()
+        let hours: u64 = 0
+        for i in 0..count { hours += l.market.venues.pools[i].hours.len() * SAVE_VENUE_HOUR_BYTES }
+        let end = bad.len() - SAVE_TRUTH_BYTES - l.market.coins.len() * SAVE_TRUTH_COIN_BYTES - count * SAVE_TRUTH_VENUE_BYTES - 12 - l.market.funders.ring.len() * SAVE_FUNDER_BYTES
+        for i in 0..l.market.coins.len() { end -= l.market.coins[i].holes.len() * SAVE_HOLE_BYTES }
+        let first = end - count * SAVE_VENUE_MIN_BYTES - hours
+        assert std.f64.from_bits(std.bytes.load_u64_le(bad, first + SAVE_VENUE_MIN_BYTES - 12)) == 20.0
+        patch_u64_le(mut bad, first + SAVE_VENUE_MIN_BYTES - 12, bits)
+        assert Market.restore(bad, std.crypto.SipKey.from_bytes([9; 16])) is .None
+    }
+}
+
 test "a pool that nobody can trade in any more makes no price" {
     let l = calm_live()
     l.market.sol = 100.0

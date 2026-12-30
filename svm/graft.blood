@@ -356,6 +356,7 @@ priv fn Market.graft_pool(mut m: Market, move p: VenuePool, from: u64, mut out: 
         if m.venues.pools.len() >= m.venues.cap { return }
         let place = m.venues.upsert(
             p.address, p.kind, p.base, p.quote, p.vault_base, p.vault_quote, p.base_small, p.quote_small, p.made, p.heard, p.price, p.liq_usd, p.base_reserve, p.quote_reserve,
+            p.deep,
         )
         m.venues.pools[place].hours = std.mem.replace(mut p.hours, [])
         m.venues.pools[place].known_at = p.known_at
