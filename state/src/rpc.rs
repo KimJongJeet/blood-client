@@ -39,8 +39,8 @@ use crate::schedule::{
     NUM_CONSECUTIVE_LEADER_SLOTS, SIMD_0180_ACTIVATION_EPOCH,
 };
 use crate::solana::{
-    parse_v1_transaction, rent_exempt_minimum, MAX_LEGACY_TX_BYTES,
-    MAX_V1_TX_BYTES, TX_V1_PREFIX,
+    parse_v1_transaction, Rent, MAX_LEGACY_TX_BYTES, MAX_V1_TX_BYTES, SYSVAR_RENT_ID,
+    TX_V1_PREFIX,
 };
 use crate::types::{
     decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
@@ -3345,7 +3345,22 @@ impl RpcEngine {
                 "blood-state",
             );
         };
-        ok_outcome(id, json!(rent_exempt_minimum(data_len)), "blood-state")
+        match self.rent() {
+            Ok(rent) => ok_outcome(id, json!(rent.minimum(data_len).max(1)), "blood-state"),
+            Err(why) => why.outcome(id),
+        }
+    }
+
+    /// The rent as the chain has it now. Only the start of an epoch changes it, so it is also right while the other
+    /// accounts are behind.
+    fn rent(&self) -> Result<Rent, NotExact> {
+        let read = self
+            .db
+            .read_exact(&[SYSVAR_RENT_ID])
+            .map_err(|err| NotExact::Failed(format!("state db error: {err}")))?;
+        let row = read.accounts.first().and_then(|account| account.row.as_ref());
+        row.and_then(|row| Rent::read(&row.data))
+            .ok_or_else(|| NotExact::unknown(&self.db, vec![SYSVAR_RENT_ID]))
     }
 
     fn rpc_get_genesis_hash(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -9645,6 +9660,7 @@ fn format_das_assets_by_owner_json(
 mod tests {
     use super::exact::tests::{block, complete_snapshot, snapshot};
     use super::*;
+    use crate::solana::rent_sysvar;
     use crate::jito::JitoConfig;
     use crate::types::{StoredBlock, StoredTx};
     use axum::extract::Path;
@@ -11779,7 +11795,7 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_rent_exemption_and_genesis_hash_zero_rpc() {
-        let (engine, _db, _dir) = build_engine(String::new(), "");
+        let (engine, db, _dir) = build_engine(String::new(), "");
         let headers = HeaderMap::new();
 
         // Single fast-path getGenesisHash (RawValue template splice)
@@ -11807,11 +11823,30 @@ mod tests {
         .unwrap();
         let (_, _, body) =
             read_response_json(engine.handle_post(&headers, Bytes::from(req)).await).await;
-        assert_eq!(body[0]["result"], rent_exempt_minimum(0));
-        assert_eq!(body[1]["result"], rent_exempt_minimum(165));
-        assert_eq!(body[2]["result"], rent_exempt_minimum(82));
+        // Nobody has told us the rent of the chain yet.
+        for answer in &body.as_array().unwrap()[..3] {
+            assert_eq!(answer["error"]["code"], ERR_ACCOUNT_STALE);
+        }
         assert_eq!(body[3]["error"]["code"], ERR_INVALID_PARAMS);
         assert_eq!(body[4]["error"]["code"], ERR_INVALID_PARAMS);
+
+        // The chain lowers it with a feature at the start of an epoch.
+        for (slot, price, expected) in [
+            (100, 2_575, [329_600, 754_475, 540_750]),
+            (200, 1_322, [169_216, 387_346, 277_620]),
+        ] {
+            crate::rpc::exact::tests::snapshot(&db, slot, &[(SYSVAR_RENT_ID, rent_sysvar(price))]);
+            for (len, expected) in [0, 165, 82].into_iter().zip(expected) {
+                let answer = engine.call("getMinimumBalanceForRentExemption", json!([len])).await;
+                assert_eq!(answer.unwrap(), expected);
+            }
+        }
+        // It holds until the next epoch, also while the other accounts are behind.
+        let late = 201 + exact::MAX_EXACT_LAG_SLOTS;
+        crate::rpc::exact::tests::block(&db, 201, 200, &[]);
+        crate::rpc::exact::tests::block(&db, late + 1, late, &[]);
+        assert!(engine.call("getBalance", json!([encode_pubkey(&[7; 32])])).await.is_err());
+        assert_eq!(engine.call("getMinimumBalanceForRentExemption", json!([0])).await.unwrap(), 169_216);
     }
 
     #[tokio::test]

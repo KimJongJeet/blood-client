@@ -83,10 +83,33 @@ fn is_native_program(key: &[u8; 32]) -> bool {
         || *key == ED25519_PROGRAM
 }
 
-/// Mainnet rent-exempt minimum balance (`lamports_per_byte_year = 3480`, `exemption_threshold = 2.0`).
-#[inline]
-pub fn rent_exempt_minimum(data_len: usize) -> u64 {
-    (128u64 + data_len as u64).saturating_mul(6_960)
+pub const SYSVAR_RENT_ID: [u8; 32] = decode_base58_32("SysvarRent111111111111111111111111111111111");
+
+/// What an account must hold so that it may stay, as the Rent sysvar says it. The chain lowers it in steps, so it is
+/// read there every time and never written down here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rent {
+    lamports_per_byte: u64,
+    /// How many times that has to be paid. It has been 1 since the price stands for the whole time.
+    times: f64,
+}
+
+impl Rent {
+    /// Every account counts for this many bytes more than its data has.
+    const ACCOUNT_BYTES: u64 = 128;
+
+    pub fn read(sysvar: &[u8]) -> Option<Self> {
+        let rent = Self {
+            lamports_per_byte: u64::from_le_bytes(sysvar.get(..8)?.try_into().ok()?),
+            times: f64::from_le_bytes(sysvar.get(8..16)?.try_into().ok()?),
+        };
+        (rent.lamports_per_byte > 0 && rent.times.is_finite() && rent.times > 0.0).then_some(rent)
+    }
+
+    pub fn minimum(&self, data_len: usize) -> u64 {
+        let once = (data_len as u64).saturating_add(Self::ACCOUNT_BYTES).saturating_mul(self.lamports_per_byte);
+        if self.times == 1.0 { once } else { (once as f64 * self.times) as u64 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -980,8 +1003,11 @@ where
     if staged[0].lamports < parsed.fee {
         return bail_stale();
     }
+    let Some(rent) = lookup(&SYSVAR_RENT_ID).and_then(|row| Rent::read(&row.data)) else {
+        return bail_stale();
+    };
     let payer_left = staged[0].lamports - parsed.fee;
-    let rent0 = rent_exempt_minimum(0);
+    let rent0 = rent.minimum(0);
     if payer_left > 0 && payer_left < rent0 && staged[0].lamports >= rent0 {
         return bail_stale();
     }
@@ -1172,7 +1198,7 @@ where
                 let rent_reserve = if is_native {
                     u64::from_le_bytes(staged[as_].data[113..121].try_into().unwrap())
                 } else {
-                    rent_exempt_minimum(staged[as_].data.len())
+                    rent.minimum(staged[as_].data.len())
                 };
                 if staged[as_].lamports < rent_reserve {
                     return bail_stale();
@@ -1251,7 +1277,7 @@ where
         if s.lamports == 0 || parsed.all_keys[s.key_idx] == INCINERATOR_ID {
             continue;
         }
-        if s.lamports >= rent_exempt_minimum(s.data.len()) {
+        if s.lamports >= rent.minimum(s.data.len()) {
             continue;
         }
         let had = s.was_lamports > 0;
@@ -1620,10 +1646,39 @@ pub fn filter_bincode_entries_by_programs(
     Some(out)
 }
 
+/// The Rent sysvar as it was on mainnet on 2026-12-30, with another price.
+#[cfg(test)]
+pub(crate) fn rent_sysvar(lamports_per_byte: u64) -> StoredAccount {
+    StoredAccount {
+        slot: 1,
+        lamports: 1_009_200,
+        owner: decode_base58_32("Sysvar1111111111111111111111111111111111111"),
+        executable: false,
+        rent_epoch: u64::MAX,
+        sure: true,
+        stale: false,
+        data: [&lamports_per_byte.to_le_bytes()[..], &1f64.to_le_bytes(), &[50]].concat(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn the_rent_is_what_the_sysvar_says() {
+        // The bytes of mainnet, and what its accounts hold: an empty one, a token account, the mint of a coin.
+        let mainnet = Rent::read(&rent_sysvar(2_575).data).unwrap();
+        assert_eq!([0, 165, 415].map(|len| mainnet.minimum(len)), [329_600, 754_475, 1_398_225]);
+        // As it was before, for two years at a time.
+        let before = [&3_480u64.to_le_bytes()[..], &2f64.to_le_bytes(), &[50]].concat();
+        assert_eq!(Rent::read(&before).unwrap().minimum(165), 2_039_280);
+        assert_eq!(mainnet.minimum(usize::MAX), u64::MAX);
+        for broken in [&before[..15], &[0; 17], &[]] {
+            assert_eq!(Rent::read(broken), None);
+        }
+    }
 
     fn encode_compact_u16(out: &mut Vec<u8>, mut val: usize) {
         loop {
@@ -1721,6 +1776,7 @@ mod tests {
     fn legacy_sol_transfer_with_compute_budget_and_memo_fast_path() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();
+        db.put_account(&SYSVAR_RENT_ID, &rent_sysvar(2_575)).unwrap();
 
         let alice = [0x10u8; 32];
         let bob = [0x20u8; 32];
@@ -1801,6 +1857,7 @@ mod tests {
     fn v0_alt_resolution_and_spl_token_transfer_fast_path() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();
+        db.put_account(&SYSVAR_RENT_ID, &rent_sysvar(2_575)).unwrap();
 
         let owner = [0x11u8; 32];
         let mint = [0x22u8; 32];
@@ -1901,6 +1958,7 @@ mod tests {
     fn exotic_or_stale_account_bails_out_safely() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();
+        db.put_account(&SYSVAR_RENT_ID, &rent_sysvar(2_575)).unwrap();
 
         let alice = [0x01u8; 32];
         let bob = [0x02u8; 32];
@@ -1978,6 +2036,7 @@ mod tests {
     fn spl_transfer_checked_sync_native_close_account_and_t22_guard() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();
+        db.put_account(&SYSVAR_RENT_ID, &rent_sysvar(2_575)).unwrap();
 
         let owner = [0x11u8; 32];
         let mint = [0x22u8; 32];
@@ -2171,6 +2230,7 @@ mod tests {
     fn simd_0385_v1_tx_parses_priority_fee_large_payload_and_fast_path() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();
+        db.put_account(&SYSVAR_RENT_ID, &rent_sysvar(2_575)).unwrap();
 
         let alice = [0x31u8; 32];
         let bob = [0x32u8; 32];
@@ -2268,6 +2328,7 @@ mod tests {
     fn simd_0385_v1_rejects_oversized_trailing_or_malformed_payloads() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();
+        db.put_account(&SYSVAR_RENT_ID, &rent_sysvar(2_575)).unwrap();
         let alice = [0x41u8; 32];
         let sig = [0x88u8; 64];
 
@@ -2402,6 +2463,7 @@ mod tests {
     fn malformed_transactions_never_panic() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();
+        db.put_account(&SYSVAR_RENT_ID, &rent_sysvar(2_575)).unwrap();
 
         let bad_inputs: &[&[u8]] = &[
             &[],

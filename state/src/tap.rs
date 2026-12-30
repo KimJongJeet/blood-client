@@ -2096,6 +2096,7 @@ mod tests {
             (alice, mk_sol(10_000_000, 500)),
             (bob, mk_sol(5_000_000, 500)),
             (charlie, mk_sol(3_000_000, 500)),
+            (crate::solana::SYSVAR_RENT_ID, crate::solana::rent_sysvar(2_575)),
         ])
         .unwrap();
         db.set_snapshot_ready(500).unwrap();
@@ -2773,7 +2774,8 @@ mod tests {
             stale: false,
             data: Vec::new(),
         };
-        db.bulk_put_snapshot_batch(&[(alice, mk_sol(10_000_000)), (bob, mk_sol(5_000_000))])
+        let rent = (crate::solana::SYSVAR_RENT_ID, crate::solana::rent_sysvar(2_575));
+        db.bulk_put_snapshot_batch(&[(alice, mk_sol(10_000_000)), (bob, mk_sol(5_000_000)), rent])
             .unwrap();
         db.set_snapshot_ready(1_000).unwrap();
 

@@ -1338,8 +1338,9 @@ pub fn trace_json_cli(input: [u8]) -> Vec<u8> {
     // Seed default sysvars before applying caller-supplied accounts so standard txs work immediately.
     let store = Store.new(std.crypto.SipKey.from_bytes([7; 16]))
     let rent: Vec<u8> = []
-    rent.push_u64_le(3480)
-    rent.push_u64_le(0x4000_0000_0000_0000)
+    // As on mainnet on 2026-12-30. The state hands over the sysvar that it has, so this is only for a run without one.
+    rent.push_u64_le(2575)
+    rent.push_u64_le(0x3ff0_0000_0000_0000)
     rent.push(50)
     let hashes: Vec<u8> = Vec.zeroed_u8(48)
     hashes.put_u64_le(0, 1)
