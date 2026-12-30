@@ -1,6 +1,6 @@
 use crate::exact::{
     runtime_written, ExactAccount, ExactBatch, ExactState, Fate, HealStatus, Key, KeyMap, LastLayer,
-    Layer, Step, Touches, View, TOUCH_KEY_LEN,
+    Layer, Step, Touches, Unfinished, View, TOUCH_KEY_LEN,
 };
 use crate::types::{
     decode_addr_sig_entry_with_legacy_flag, decode_base58_32, decode_stored_tx,
@@ -5209,10 +5209,13 @@ impl StateDb {
     }
 
     /// Whether the lists (by owner, by mint, by program) are complete at the exact slot. An account in doubt
-    /// could be missing in any of them.
+    /// could be missing in any of them, and so could one that an unfinished layer has written.
     pub fn lists_exact(&self) -> bool {
         let view = self.exact.view.load();
-        self.is_snapshot_ready() && view.covers_all() && view.lost.is_empty()
+        self.is_snapshot_ready()
+            && view.covers_all()
+            && view.lost.is_empty()
+            && self.exact.unfinished.lock().layers.is_empty()
     }
 
     /// Slot of the full snapshot that is completely in, 0 if none is.
@@ -5310,9 +5313,13 @@ impl StateDb {
         if view.slot == 0 {
             return Some(row);
         }
-        let stale = view.lost.contains_key(key)
-            || self.exact.touched(view, self.indexed_slot(), key, Some(&row));
-        let sure = !stale && view.exact(key, Some(&row));
+        // The contiguous slot first, as in `read_exact`.
+        let contiguous = self.exact.touch.contiguous().max(view.slot);
+        let tip = self.indexed_slot();
+        let stale =
+            view.lost.contains_key(key) || self.exact.touched(view, tip, key, Some(&row));
+        // Nobody knows what a missing block has written.
+        let sure = !stale && contiguous >= tip && view.exact(key, Some(&row));
         if (row.stale, row.sure) == (stale, sure) {
             return Some(row);
         }
@@ -5481,7 +5488,8 @@ impl StateDb {
             slot,
             of: KeyMap::default(),
         };
-        self.forget_layer_keys(None)?;
+        *self.exact.unfinished.lock() = Unfinished::default();
+        self.forget_layer_keys(&[])?;
         self.keep_layer_keys(slot, slot, &[])?;
         self.save_view(&view)?;
         self.load_runtime_written()?;
@@ -5568,6 +5576,11 @@ impl StateDb {
         self.exact.runtime.store(Arc::new(runtime));
         // The lists are behind from now on until all rows are written.
         self.exact.index_epoch.fetch_or(1, Ordering::SeqCst);
+        let unfinished: Vec<u64> = {
+            let mut unfinished = self.exact.unfinished.lock();
+            unfinished.settle(layer.slot);
+            unfinished.layers.iter().map(|step| step.base).collect()
+        };
         self.show_view(view);
         report.visible = started.elapsed();
 
@@ -5603,7 +5616,7 @@ impl StateDb {
         // Before the rows: whoever finds one of them after a crash must know that a layer has listed it.
         self.keep_layer_keys(layer.base, layer.slot, &new_keys)?;
         report.news = self.write_out_layer(changed)?;
-        self.forget_layer_keys(Some(layer.base))?;
+        self.forget_layer_keys(&[&unfinished[..], &[layer.base]].concat())?;
         *self.exact.last.lock() = LastLayer {
             base: layer.base,
             slot: layer.slot,
@@ -5622,11 +5635,13 @@ impl StateDb {
         runtime: &HashSet<Key>,
         told: bool,
     ) -> Result<(Vec<Key>, HashMap<Key, u64>)> {
+        let left = self.judge_left_behind(old, layer, runtime, told)?;
         let mut closed: Vec<Key> = Vec::new();
         let mut lost: HashMap<Key, u64> = HashMap::new();
+        let is_open = |key: &Key| !layer.contains(key) && !left.contains_key(key);
         // The accounts to look at, with the slot at which the stored value was right for the last time.
         let mut doubts: Vec<(Key, u64)> = Vec::new();
-        for (key, since) in old.lost.iter().filter(|(key, _)| !layer.contains(key)) {
+        for (key, since) in old.lost.iter().filter(|(key, _)| is_open(key)) {
             if layer.base <= *since {
                 doubts.push((*key, *since));
             } else {
@@ -5636,7 +5651,7 @@ impl StateDb {
         if told && layer.base != old.slot {
             let written = self.touched_between(old.slot, layer.slot, runtime)?;
             for (key, slot) in written {
-                if layer.contains(&key) || old.lost.contains_key(&key) {
+                if !is_open(&key) || old.lost.contains_key(&key) {
                     continue;
                 }
                 if layer.base < old.slot {
@@ -5647,7 +5662,7 @@ impl StateDb {
             }
         }
         if layer.base < old.slot && (!told || layer.base <= last.base) {
-            let unlisted = last.of.keys().filter(|key| !layer.contains(key));
+            let unlisted = last.of.keys().filter(|key| is_open(key));
             doubts.extend(unlisted.map(|key| (*key, old.slot)));
         }
         doubts.sort_unstable();
@@ -5672,7 +5687,58 @@ impl StateDb {
                 *since = 0;
             }
         }
+        for (key, (fate, since)) in left {
+            match fate {
+                Fate::Unchanged => {}
+                Fate::Closed => closed.push(key),
+                Fate::Unclear => _ = lost.insert(key, since),
+            }
+        }
         Ok((closed, lost))
+    }
+
+    /// The accounts whose rows an unfinished layer has left behind and which `layer` does not list, each with
+    /// the slot at which that row is right.
+    fn judge_left_behind(
+        &self,
+        old: &View,
+        layer: &Layer,
+        runtime: &HashSet<Key>,
+        told: bool,
+    ) -> Result<HashMap<Key, (Fate, u64)>> {
+        let unfinished = self.exact.unfinished.lock();
+        let mut later: HashMap<u64, HashMap<Key, u64>> = HashMap::new();
+        for step in unfinished.layers.iter().filter(|step| told && step.slot <= layer.slot) {
+            later.insert(step.slot, self.touched_between(step.slot, layer.slot, runtime)?);
+        }
+        let mut keys = unfinished.keys.clone();
+        keys.retain(|key| !layer.contains(key));
+        keys.sort_unstable();
+        keys.dedup();
+        let mut left = HashMap::new();
+        for part in keys.chunks(LAYER_WRITE_BATCH) {
+            let rows = layer_pool().install(|| self.stored_rows(CF_ACCOUNTS, part))?;
+            for (key, row) in part.iter().zip(rows) {
+                let Some(slot) = row.and_then(|row| Some(u64::from_le_bytes(*row.first_chunk()?)))
+                else {
+                    continue;
+                };
+                if slot <= old.slot {
+                    continue; // still the value at the exact slot
+                }
+                let found = if slot > layer.slot {
+                    (Fate::Unclear, 0)
+                } else if layer.base <= unfinished.base_of(slot) {
+                    (Fate::Closed, slot)
+                } else if later.get(&slot).is_some_and(|touched| !touched.contains_key(key)) {
+                    (Fate::Unchanged, slot)
+                } else {
+                    (Fate::Unclear, slot)
+                };
+                left.insert(*key, found);
+            }
+        }
+        Ok(left)
     }
 
     /// Writes the rows of the layer that is in front of the stored ones, and then takes it away. `changed`
@@ -5761,15 +5827,19 @@ impl StateDb {
         Ok(())
     }
 
-    /// Deletes the lists of layers with another base than `keep`.
-    fn forget_layer_keys(&self, keep: Option<u64>) -> Result<()> {
+    /// Deletes the lists of layers with other bases than these.
+    fn forget_layer_keys(&self, keep: &[u64]) -> Result<()> {
+        let mut keep = keep.to_vec();
+        keep.sort_unstable();
+        keep.dedup();
         let cf = self.cf(CF_DIRTY_SLOTS)?;
         let mut batch = WriteBatch::default();
-        let from = keep.map_or(0, |base| base + 1);
-        batch.delete_range_cf(&cf, layer_keys_row(from, 0, 0), layer_keys_row(u64::MAX, 0, 0));
-        if let Some(base) = keep {
-            batch.delete_range_cf(&cf, layer_keys_row(0, 0, 0), layer_keys_row(base, 0, 0));
+        let mut from = 0;
+        for base in keep {
+            batch.delete_range_cf(&cf, layer_keys_row(from, 0, 0), layer_keys_row(base, 0, 0));
+            from = base + 1;
         }
+        batch.delete_range_cf(&cf, layer_keys_row(from, 0, 0), layer_keys_row(u64::MAX, 0, 0));
         self.db.write(batch)?;
         Ok(())
     }
@@ -5838,25 +5908,47 @@ impl StateDb {
         self.load_runtime_written()?;
 
         let cf = self.cf(CF_DIRTY_SLOTS)?;
-        let mut last = LastLayer {
-            slot: self.exact_slot(),
-            base: u64::MAX,
-            of: KeyMap::default(),
-        };
+        let mut lists: Vec<(Step, Vec<Key>)> = Vec::new();
         let rows = self
             .db
             .iterator_cf(&cf, IteratorMode::From(&[LAYER_KEYS], Direction::Forward));
         for item in rows {
             let (row, keys) = item?;
             if row.len() == 21 {
-                // If a layer with another base was not finished, both lists count, from the lower base on.
-                last.base = last.base.min(u64::from_be_bytes(row[1..9].try_into().unwrap()));
-                last.of.extend(keys.chunks_exact(32).map(|key| (Key::try_from(key).unwrap(), 0)));
+                let step = Step {
+                    base: u64::from_be_bytes(row[1..9].try_into().unwrap()),
+                    slot: u64::from_be_bytes(row[9..17].try_into().unwrap()),
+                };
+                let keys = keys.chunks_exact(32).map(|key| Key::try_from(key).unwrap());
+                lists.push((step, keys.collect()));
             }
         }
-        if last.base != u64::MAX {
+        let view = self.exact.view.load();
+        let mut unfinished = Unfinished::default();
+        for (step, _) in lists.iter().filter(|(step, _)| step.slot > view.slot) {
+            if !unfinished.layers.contains(step) {
+                unfinished.layers.push(*step);
+            }
+        }
+        let mut last: Option<LastLayer> = None;
+        for (step, keys) in lists {
+            // Accounts that the layers with this base had listed before were written again too.
+            if unfinished.layers.iter().any(|layer| layer.base == step.base) {
+                unfinished.keys.extend(&keys);
+            }
+            if step.slot <= view.slot && view.steps.last().is_some_and(|newest| newest.base == step.base) {
+                let last = last.get_or_insert_with(|| LastLayer {
+                    base: step.base,
+                    slot: view.slot,
+                    of: KeyMap::default(),
+                });
+                last.of.extend(keys.into_iter().map(|key| (key, 0)));
+            }
+        }
+        if let Some(last) = last {
             *self.exact.last.lock() = last;
         }
+        *self.exact.unfinished.lock() = unfinished;
         Ok(())
     }
 
@@ -5893,6 +5985,12 @@ impl StateDb {
     /// What is on disk if the process ends after some rows of a layer: the rows, but not the new exact slot.
     #[cfg(test)]
     pub fn write_half_a_layer_for_tests(&self, layer: Layer) {
+        let new: Vec<Key> = {
+            let last = self.exact.last.lock();
+            let listed = |key: &&Key| layer.base == last.base && last.of.contains_key(*key);
+            layer.keys().filter(|key| !listed(key)).copied().collect()
+        };
+        self.keep_layer_keys(layer.base, layer.slot, &new).unwrap();
         let source = RowSource::Layer {
             slot: layer.slot,
             first: self.exact.view.load().first,
@@ -5915,8 +6013,10 @@ impl StateDb {
     /// How the heal loop is doing, with the numbers of this moment.
     pub fn heal_status(&self) -> HealStatus {
         let view = self.exact.view.load();
+        let status = self.exact.status.read().clone();
         HealStatus {
             exact_slot: view.slot,
+            age_seconds: status.last_at.map(|at| at.elapsed().as_secs_f64()),
             contiguous_slot: self.contiguous_slot(),
             lag_slots: self.indexed_slot().saturating_sub(view.slot),
             base_slot: self.layer_base(),
@@ -5925,7 +6025,7 @@ impl StateDb {
             lost: view.lost.len() as u64,
             touched: self.exact.touch.len() as u64,
             missing_block: self.exact.touch.missing(),
-            ..self.exact.status.read().clone()
+            ..status
         }
     }
 

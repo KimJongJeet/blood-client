@@ -501,6 +501,80 @@ fn a_layer_that_was_not_written_completely_does_not_count_after_a_restart() {
     assert_eq!((lamports(&read(&db, A)), read(&db, A).exact), (Some(11), true));
 }
 
+/// The process ends while it writes `layer`, and starts again.
+fn end_in(dir: &TempDir, db: StateDb, layer: Layer) -> StateDb {
+    db.write_half_a_layer_for_tests(layer);
+    drop(db);
+    StateDb::open(dir.path(), 16).unwrap()
+}
+
+/// The value of an account and the slot at which it is right, if it is.
+fn right(db: &StateDb, key: Key) -> Option<(Option<u64>, u64)> {
+    let a = read(db, key);
+    a.exact.then(|| (lamports(&a), a.slot))
+}
+
+#[test]
+fn the_next_layer_settles_what_an_unfinished_one_has_left_behind() {
+    // As after a link: the exact slot is the base of the layer that is not finished.
+    let start = || {
+        let (dir, db) = with_full(&[(A, 1), (B, 5)]);
+        db.set_snapshot_ready(100).unwrap();
+        db.apply_layer(layer(100, 200, &[(A, sol(2))]), false).unwrap();
+        let db = end_in(&dir, db, layer(200, 300, &[(B, sol(7)), (C, sol(8)), (D, sol(9))]));
+        // Their values at 200 are gone.
+        assert_eq!((db.exact_slot(), right(&db, A)), (200, Some((Some(2), 200))));
+        assert_eq!([B, C, D].map(|key| right(&db, key)), [None; 3]);
+        assert!(!db.lists_exact());
+        (dir, db)
+    };
+
+    // C was opened after 200 and closed again, and not every validator says a word about that.
+    let (_dir, db) = start();
+    db.apply_layer(layer(200, 400, &[(B, sol(7)), (D, sol(10))]), false).unwrap();
+    let now = [B, C, D].map(|key| right(&db, key).unwrap());
+    assert_eq!(now, [(Some(7), 400), (None, 400), (Some(10), 400)]);
+    assert!(db.lists_exact());
+
+    // A layer with a higher base does not know about C, but the blocks do.
+    let (_dir, db) = start();
+    record(&db, 300, 200, &[B, C, D]);
+    record(&db, 340, 300, &[C]);
+    record(&db, 400, 340, &[]);
+    db.apply_layer(layer(350, 400, &[(A, sol(3))]), false).unwrap();
+    let now = [B, C, D].map(|key| right(&db, key).unwrap());
+    assert_eq!(now, [(Some(7), 400), (Some(8), 300), (Some(9), 400)]);
+    assert!(!db.lists_exact());
+
+    // Another validator may be behind the unfinished layer. Then nothing is known until one is not.
+    let (dir, mut db) = start();
+    db.apply_layer(layer(150, 250, &[(A, sol(3))]), false).unwrap();
+    for _ in 0..2 {
+        assert_eq!([B, C, D].map(|key| right(&db, key)), [None; 3]);
+        assert!(!db.lists_exact());
+        drop(db);
+        db = StateDb::open(dir.path(), 16).unwrap();
+    }
+    db.apply_layer(layer(150, 350, &[(A, sol(3)), (B, sol(7))]), false).unwrap();
+    let now = [B, C, D].map(|key| right(&db, key).unwrap());
+    assert_eq!(now, [(Some(7), 350), (None, 350), (None, 350)]);
+    assert!(db.lists_exact());
+}
+
+#[test]
+fn an_unfinished_layer_does_not_change_the_old_value_of_an_account_in_doubt() {
+    let (dir, db) = with_full(&[(A, 1), (B, 5)]);
+    record(&db, 101, 100, &[B]);
+    record(&db, 102, 101, &[]);
+    db.apply_layer(layer(101, 102, &[(A, sol(2))]), false).unwrap();
+    assert_eq!(right(&db, B), Some((Some(5), 100)));
+    let db = end_in(&dir, db, layer(101, 200, &[(B, sol(9))]));
+    assert_eq!(right(&db, B), None);
+    // Nor later, when the exact slot is above the one of its row.
+    db.apply_layer(layer(102, 300, &[(A, sol(3))]), false).unwrap();
+    assert_eq!(right(&db, B), Some((Some(9), 200)));
+}
+
 #[test]
 fn an_older_layer_or_an_empty_one_is_refused() {
     let (_dir, db) = open();

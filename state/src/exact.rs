@@ -38,6 +38,11 @@
 //! An account in doubt goes into `lost` with the slot at which its value was right for the last time. It
 //! stays there until a layer lists it, or until rule 3 can settle it with the base of a later layer.
 //!
+//! If the process ends while the rows of a layer (B1, S1] are written, some rows are newer than X. For those the
+//! value at X is gone, but the one at S1 is known, and that it was written after B1. What the next layer (B, S]
+//! does not list of them is closed if B <= B1, unchanged if no recorded block has touched it since S1, and in
+//! doubt since S1 otherwise.
+//!
 //! A row that comes only from the full snapshot F is exact if a layer with base F has been applied and all
 //! later ones have followed without starting over. With a lower base it would not do: an account that was
 //! opened between that base and F and closed since is still in the full snapshot, and the layer is silent.
@@ -54,6 +59,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub type Key = [u8; 32];
 
@@ -842,6 +848,10 @@ pub struct HealStatus {
     pub rounds: u64,
     pub last_peer: Option<String>,
     pub last_error: Option<String>,
+    #[serde(skip)]
+    pub last_at: Option<Instant>,
+    /// Since readers see the newest layer, `null` if none has come in since the process started.
+    pub age_seconds: Option<f64>,
     /// From the first question to a peer until readers see the new exact slot.
     pub last_seconds: f64,
     /// Until all its rows were written.
@@ -859,6 +869,31 @@ pub struct HealStatus {
 }
 
 /// The part of `StateDb` that knows what is exact.
+/// What layers that were not finished when the process ended have left in the stored rows.
+#[derive(Debug, Default)]
+pub struct Unfinished {
+    /// A stored row with the slot of one of them came from it.
+    pub layers: Vec<Step>,
+    /// All accounts that they could have written.
+    pub keys: Vec<Key>,
+}
+
+impl Unfinished {
+    /// The base of the layer that a row with this slot came from.
+    pub fn base_of(&self, slot: u64) -> u64 {
+        let layers = self.layers.iter().filter(|layer| layer.slot == slot);
+        layers.map(|layer| layer.base).min().unwrap_or(0)
+    }
+
+    /// Up to `slot` a layer has settled everything.
+    pub fn settle(&mut self, slot: u64) {
+        self.layers.retain(|layer| layer.slot > slot);
+        if self.layers.is_empty() {
+            *self = Self::default();
+        }
+    }
+}
+
 pub struct ExactState {
     pub view: ArcSwap<View>,
     pub epoch: AtomicU64,
@@ -867,6 +902,7 @@ pub struct ExactState {
     /// Accounts that the runtime writes without a transaction, see `runtime_written`.
     pub runtime: ArcSwap<HashSet<Key>>,
     pub last: Mutex<LastLayer>,
+    pub unfinished: Mutex<Unfinished>,
     pub seed: KeyState,
     pub status: RwLock<HealStatus>,
 }
@@ -891,6 +927,7 @@ impl ExactState {
             touch,
             runtime: ArcSwap::from_pointee(HashSet::new()),
             last: Mutex::default(),
+            unfinished: Mutex::default(),
             seed: KeyState::default(),
             status: RwLock::default(),
         }

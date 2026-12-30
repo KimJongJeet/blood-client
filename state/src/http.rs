@@ -1,6 +1,6 @@
 use crate::db::StateDb;
 use crate::events::{SubscriptionHub, WsStats};
-use crate::exact::{ExactAccount, ExactBatch};
+use crate::exact::{ExactAccount, ExactBatch, HealStatus};
 use crate::jito::{
     BundleStatusesResult, InflightBundleStatusesResult, JitoRelay, JitoRpcError,
     JITO_TIP_ACCOUNTS,
@@ -947,10 +947,12 @@ struct HealthResponse {
     disk_bytes: u64,
     snapshot: SnapshotProgressResponse,
     ws: WsStats,
+    /// At which slot all accounts are right, and how the loop that takes in newer snapshots is doing.
+    heal: HealStatus,
 }
 
 impl HealthResponse {
-    fn from_stats(s: StateStats, ws: WsStats) -> Self {
+    fn from_stats(s: StateStats, ws: WsStats, heal: HealStatus) -> Self {
         Self {
             ready: s.ready,
             snapshot_ready: s.snapshot_ready,
@@ -964,6 +966,7 @@ impl HealthResponse {
             disk_bytes: s.disk_bytes,
             snapshot: SnapshotProgressResponse::from(s.snapshot),
             ws,
+            heal,
         }
     }
 }
@@ -3615,10 +3618,10 @@ async fn handle_health(
     let progress = state.snapshot_progress.read().await.clone();
     let ws_stats = state.hub.stats();
     let db = Arc::clone(&state.db);
-    let stats = tokio::task::spawn_blocking(move || db.stats(progress))
+    let (stats, heal) = tokio::task::spawn_blocking(move || (db.stats(progress), db.heal_status()))
         .await
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?;
-    Ok(Json(HealthResponse::from_stats(stats, ws_stats)))
+    Ok(Json(HealthResponse::from_stats(stats, ws_stats, heal)))
 }
 
 async fn handle_get_schedule(State(state): State<Arc<AppState>>) -> Json<ScheduleStatusResponse> {
@@ -3882,7 +3885,7 @@ fn read_owner_tokens(
                 owner: owner_b58.clone(),
                 amount: amount.to_string(),
                 program: encode_pubkey(&row.owner),
-                // One in doubt was right for the last time before the exact slot.
+                // The value of an account in doubt is right at an older slot.
                 slot: if account.exact { account.slot.min(exact_slot) } else { row.slot },
                 lamports: row.lamports,
                 data_base64: base64::engine::general_purpose::STANDARD.encode(&row.data),
@@ -6525,6 +6528,10 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         block(&state.db, 104, 103, &[]);
         let all = ask().await;
         assert_eq!((&all["slot"], &all["exactSlot"]), (&104.into(), &100.into()));
+        let health = client.get(format!("{base}/state/health")).send().await.unwrap();
+        let heal = &health.json::<Value>().await.unwrap()["heal"];
+        let numbers = ["exactSlot", "contiguousSlot", "lagSlots", "missingBlock"].map(|n| heal[n].as_u64());
+        assert_eq!(numbers, [100, 102, 4, 103].map(Some));
         let accounts = &all["accounts"];
         assert_eq!(short(&accounts[0]), (100, [true, true, false, true], Some(1)));
         assert_eq!(short(&accounts[1]), (102, [true, true, false, false], Some(2)));

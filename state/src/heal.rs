@@ -39,8 +39,8 @@ use tracing::{info, warn};
 
 /// On average no more than that is downloaded.
 const BYTES_PER_SECOND: f64 = 8e6;
-/// If the peers are so many slots ahead, their layer is taken at once.
-const FAR_BEHIND: u64 = 1_000;
+/// If the peers are so many slots ahead, their layer is taken at once. It is less than two minutes.
+const FAR_BEHIND: u64 = 500;
 /// Between two downloads, even if something is wrong.
 const SHORTEST_PAUSE: Duration = Duration::from_secs(20);
 /// Links that stay on the disk, about 330 MB each. One comes every 90 minutes.
@@ -59,7 +59,8 @@ pub struct HealConfig {
     /// `SNAPSHOT_LAYER_DIR`: links are kept here, and layers that lie here already are taken as well. Without
     /// it `layers` next to `STATE_DIR`.
     pub dir: PathBuf,
-    /// `SNAPSHOT_LAYER_PAUSE`: seconds from the beginning of one round to the next.
+    /// `SNAPSHOT_LAYER_PAUSE`: seconds from the beginning of one round to the next. A slot takes 0.22 seconds,
+    /// and the peers have a new layer every 100 slots.
     pub pause: Duration,
     /// `SNAPSHOT_PEERS`
     pub peers: Vec<String>,
@@ -78,7 +79,7 @@ impl HealConfig {
         Some(Self {
             dir: text("SNAPSHOT_LAYER_DIR")
                 .map_or_else(|| db.folder().with_file_name("layers"), PathBuf::from),
-            pause: Duration::from_secs_f64(pause.filter(|p| (1.0..=3600.0).contains(p)).unwrap_or(60.0)),
+            pause: Duration::from_secs_f64(pause.filter(|p| (1.0..=3600.0).contains(p)).unwrap_or(40.0)),
             peers: snapshot.extra_peers.clone(),
             node_url: snapshot.node_url.clone(),
         })
@@ -491,6 +492,7 @@ impl Healer {
             status.rounds += 1;
             status.last_peer = Some(offer.label().to_string());
             status.last_error = None;
+            status.last_at = Instant::now().checked_sub(report.written);
             status.last_seconds = seconds;
             status.last_write_seconds = report.written.as_secs_f64();
             status.last_bytes = bytes;
@@ -929,6 +931,7 @@ mod tests {
         assert_eq!(peer.asked(), [name(1_000, 2_000).to_string(), name(2_000, 2_100).to_string()]);
 
         let status = bench.db.heal_status();
+        assert!(status.age_seconds.is_some_and(|age| age < 60.0));
         assert_eq!((status.exact_slot, status.base_slot, status.rounds), (2_100, 2_000, 3));
         assert_eq!((status.last_peer, status.last_error), (Some(peer.addr.clone()), None));
         assert!(status.last_bytes > 0 && status.last_seconds > 0.0);
