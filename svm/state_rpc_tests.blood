@@ -1453,6 +1453,15 @@ test "page_rpc_simulate_bundle parses binary wire payloads, emits exact JSON con
         assert parsed.failedIndex is .None && parsed.results.len() == 2
     }
     assert l.bank.store.balance(alice) == 5_000_000_000 && !l.bank.store.knows(bob) && !l.bank.store.knows(charlie)
+    // Whoever asks for accounts is told how they stand in front of it and behind each of its transactions.
+    let asking = "/market/rpc/simulate-bundle?after=${alice.text()},${bob.text()}"
+    let .Some(told) = l.take(rpc_post_frame(43, asking, wire_ok)) else { assert false; return }
+    let told_str = Vec.into_str(told.view_of()[13..].to_vec()) ?? ""
+    let unsaid = "{\"known\":false,\"account\":null}]"
+    assert told_str.contains("\"before\":[{\"known\":true,\"account\":{\"lamports\":5000000000,") && told_str.contains(unsaid)
+    let left = "\"after\":[{\"known\":true,\"moved\":true,\"account\":{\"lamports\":2999995000,"
+    assert told_str.contains(left) && told_str.contains("{\"known\":true,\"moved\":true,\"account\":{\"lamports\":2000000000,")
+    assert told_str.contains("{\"known\":true,\"moved\":true,\"account\":{\"lamports\":999995000,") && !ok_str.contains("\"before\"") && !ok_str.contains("\"after\"")
 
     // 6. Verify ?inner=1 and ?inner=true toggle real sBPF CPI innerInstructions end-to-end via Live.take!
     provide { std.sys.Host } {

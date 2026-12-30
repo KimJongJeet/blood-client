@@ -723,6 +723,111 @@ test "Bank.simulate_bundle runs chained 2-tx, 3-tx, and 5-tx sequential bundles 
     assert b.store.len() == len_before && b.store.weight == weight_before
 }
 
+/// What a simulation says of an account: whether it knows it, whether it has changed it, and its lamports. `RICHES` if there is no such account.
+priv fn shown(one: SimAfter) -> (bool, bool, u64) {
+    let lamports = match one.account { .Some(account) => account.lamports, .None => RICHES }
+    (one.known, one.moved, lamports)
+}
+
+/// Nobody can say how it stands, and the simulation has not changed it.
+priv const UNSAID: (bool, bool, u64) = (false, false, RICHES)
+
+test "a simulation shows no account that is in doubt, unless it has changed it" {
+    let b = small_bank()
+    b.store.put(who(3), Account { owner: SYSTEM, lamports: 3 * SOL, data: [], executable: false })
+    b.store.put(who(4), Account { owner: SYSTEM, lamports: 4 * SOL, data: [], executable: false })
+    // It writes the second wallet, and only reads the third one and one that nobody knows.
+    let step = sending(who(2), who(5), SOL)
+    step.accounts.push((who(3), false, false))
+    step.accounts.push((who(77), false, false))
+    let raw = draft(who(1), [move step], who(99))
+    let asked = [who(1), who(2), who(3), who(4), who(5), who(77)]
+    let sure = b.simulate_for(raw, false, asked)
+    assert sure.refusal is .None && sure.after.len() == 6
+    // The first one has only paid the fee for two signatures, and that is a change as well.
+    assert shown(sure.after[0]) == (true, true, 10 * SOL - 10_000) && shown(sure.after[1]) == (true, true, 9 * SOL)
+    assert shown(sure.after[2]) == (true, false, 3 * SOL) && shown(sure.after[3]) == (true, false, 4 * SOL)
+    assert shown(sure.after[4]) == (true, true, SOL) && shown(sure.after[5]) == UNSAID
+
+    for n in 2u8..5 { b.store.spoil(who(n)) }
+    let unsure = b.simulate_for(raw, false, asked)
+    assert unsure.refusal is .None && !unsure.sure && holds(unsure.stale, who(2))
+    assert shown(unsure.after[1]) == (true, true, 9 * SOL)
+    assert shown(unsure.after[2]) == UNSAID && shown(unsure.after[3]) == UNSAID
+}
+
+test "a bundle shows how accounts stand in front of it and behind each of its transactions" {
+    let b = small_bank()
+    let (a, second, third) = (who(1), who(95), who(96))
+    b.store.put_at(a, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }, 77)
+    b.store.put(who(3), Account { owner: SYSTEM, lamports: 3 * SOL, data: [], executable: false })
+    b.store.spoil(who(3))
+    let (len_before, weight_before) = (b.store.len(), b.store.weight)
+    let asked = [a, second, third, who(2), who(3), who(77)]
+    let first = draft(a, [sending(a, second, 3 * SOL)], who(99))
+    let all = draft(second, [sending(second, third, 3 * SOL - 5_000)], who(99))
+    let out = b.simulate_bundle_for([first.clone(), all], false, asked)
+    assert out.sure && out.failed_index is .None && out.results.len() == 2 && out.before.len() == 6
+    let paid = 7 * SOL - 5_000
+    assert shown(out.before[0]) == (true, false, 10 * SOL) && shown(out.before[1]) == UNSAID && shown(out.before[2]) == UNSAID
+    let (one, two) = (out.results[0].after.clone(), out.results[1].after.clone())
+    assert shown(one[0]) == (true, true, paid) && shown(one[1]) == (true, true, 3 * SOL) && shown(one[2]) == UNSAID
+    // The second one has not touched the first wallet, but the bundle has. And nothing is left of the wallet in the middle.
+    assert shown(two[0]) == (true, true, paid) && shown(two[1]) == (true, true, RICHES) && shown(two[2]) == (true, true, 3 * SOL - 5_000)
+    for stands in [out.before.clone(), move one, move two] {
+        assert shown(stands[3]) == (true, false, 10 * SOL) && shown(stands[4]) == UNSAID && shown(stands[5]) == UNSAID
+    }
+
+    // Nothing comes after a transaction that fails.
+    let failing = draft(second, [sending(second, third, 5 * SOL)], who(99))
+    b.store.put(third, Account { owner: SYSTEM, lamports: SOL, data: [], executable: false })
+    let stopped = b.simulate_bundle_for([first.clone(), failing], false, asked)
+    assert stopped.failed_index == .Some(1) && stopped.results.len() == 2
+    assert shown(stopped.results[0].after[1]) == (true, true, 3 * SOL) && stopped.results[1].after.is_empty()
+    b.store.remove(third)
+
+    // Whoever does not ask is told nothing.
+    let silent = b.simulate_bundle([first], false)
+    assert silent.before.is_empty() && silent.results[0].after.is_empty()
+
+    // The last one is rolled back as well.
+    assert b.store.balance(a) == 10 * SOL && b.store.changed(a) == 77 && b.store.is_stale(who(3))
+    assert !b.store.knows(second) && !b.store.knows(third) && b.store.len() == len_before && b.store.weight == weight_before
+}
+
+test "a simulation shows no more bytes than the largest account has" {
+    let b = small_bank()
+    let (large, other) = (who(20), who(21))
+    for one in [large, other] { b.store.put(one, Account { owner: TOKEN, lamports: 90 * SOL, data: Vec.zeroed_u8(6 * 1024 * 1024), executable: false }) }
+    let raw = draft(who(1), [sending(who(1), large, SOL)], who(99))
+    let alone = b.simulate_for(raw, false, [large, other, who(1)]).after
+    assert shown(alone[0]) == (true, true, 91 * SOL) && shown(alone[1]) == UNSAID && shown(alone[2]) == (true, true, 9 * SOL - 5_000)
+    // In a bundle it is all of its transactions together. Of one that the bundle has changed our own copy says nothing.
+    let out = b.simulate_bundle_for([raw], false, [large, other, who(1)])
+    assert shown(out.before[0]) == (true, false, 90 * SOL) && shown(out.before[1]) == UNSAID
+    assert shown(out.results[0].after[0]) == (false, true, RICHES) && shown(out.results[0].after[2]) == (true, true, 9 * SOL - 5_000)
+}
+
+test "a bundle goes on over an account that may have changed since, and says so" {
+    let b = small_bank()
+    b.store.spoil(who(2))
+    let first = draft(who(1), [sending(who(1), who(2), SOL)], who(99))
+    let next = draft(who(1), [sending(who(1), who(95), SOL)], who(99))
+    let out = b.simulate_bundle([first.clone(), next.clone(), next.clone()], false)
+    assert !out.sure && out.failed_index is .None && out.results.len() == 3 && out.missing.is_empty()
+    assert out.stale.len() == 1 && out.stale[0] == who(2) && b.store.is_stale(who(2)) && b.store.balance(who(2)) == 10 * SOL
+    for one in out.results { assert one.refusal is .None && !one.doubt }
+    // But not over one that nobody has.
+    let lacking = draft(who(98), [sending(who(98), who(95), SOL)], who(99))
+    let short = b.simulate_bundle([first, lacking, next.clone()], false)
+    assert !short.sure && short.results.len() == 2 && holds(short.missing, who(98)) && holds(short.stale, who(2))
+    // Neither if it could do without: what is in the account that it writes to is not known.
+    let naming = sending(who(1), who(95), SOL)
+    naming.accounts.push((who(76), false, true))
+    let halted = b.simulate_bundle([draft(who(1), [move naming], who(99)), next], false)
+    assert halted.results.len() == 1 && halted.failed_index is .None && halted.missing.len() == 1 && halted.missing[0] == who(76)
+}
+
 test "Bank.simulate_bundle stops atomically on mid-bundle failure, rolls back Tx 1, and preserves nonces" {
     let b = small_bank()
     let wallet_a = who(1)

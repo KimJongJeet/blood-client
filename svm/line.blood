@@ -544,7 +544,7 @@ fn Live.trial(mut l: Live, number: u64, path: [u8], body: [u8], until: u64) -> O
     let (page, unknown) = if path.eq(b"/market/rpc/simulate") || path.starts_with(b"/market/rpc/simulate?") {
         l.bank.page_trial(l.market.slot, body, want_inner, path_after(path))
     } else if path.eq(b"/market/rpc/simulate-bundle") || path.starts_with(b"/market/rpc/simulate-bundle?") {
-        l.bank.page_bundle_trial(l.market.slot, body, want_inner)
+        l.bank.page_bundle_trial(l.market.slot, body, want_inner, path_after(path))
     } else { return .Some(pack_said(number, .None)) }
     let lacks: Vec<Key> = []
     if l.fill.on() && l.trials.len() < TRIALS_MOST && std.perf.now_ns() < until {

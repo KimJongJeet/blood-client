@@ -45,8 +45,12 @@ pub struct SimInner {
     height: u64 = 2
 }
 
-/// How an account stands after a simulated transaction. `known`: whether we can say. `None` if there is no such account.
-pub struct SimAfter { known: bool, account: Option<Account> }
+/// How an account stands in a simulation. `known`: whether we can say. `None` if there is no such account. `moved`: the simulation has changed it, so that
+/// it does not stand as on the chain.
+pub struct SimAfter { known: bool, account: Option<Account>, moved: bool = false }
+
+/// So many bytes of accounts one simulation shows, as many as the largest account has. They are copied while the engine stands still.
+const SHOWN_MOST: u64 = 10 * 1024 * 1024
 
 /// Result of a pure, non-mutating local simulation via `Bank.simulate`.
 pub struct SimOutcome {
@@ -76,6 +80,8 @@ pub struct BundleSimOutcome {
     missing: Vec<Key>
     stale: Vec<Key>
     unknown: Vec<Key> = []
+    /// The accounts that the caller asked for as they stand in front of the first one. `after` of each result: how that one leaves them.
+    before: Vec<SimAfter> = []
 }
 
 /// Pre-bundle snapshot of one `Store` key recorded once before the first transaction mutates it.
@@ -1100,21 +1106,45 @@ priv fn collect_sim_inner(r: Run) -> Vec<SimInner> {
     out
 }
 
+/// Shows an account if there is still `room` for it.
+priv fn show(mut room: u64, moved: bool, owner: Key, lamports: u64, data: [u8], executable: bool) -> SimAfter {
+    if data.len() > room { return SimAfter { known: false, account: .None, moved } }
+    room -= data.len()
+    SimAfter { known: true, account: .Some(Account { owner, lamports, data: data.to_vec(), executable }), moved }
+}
+
+/// How an account stands in the store. Nobody can say it of one that the store does not have or doubts.
+priv fn stand_in(store: Store, one: Key, moved: bool, mut room: u64) -> SimAfter {
+    let place = store.place(one)
+    if place == NO_PLACE || store.is_stale(one) { return SimAfter { known: false, account: .None, moved } }
+    let has: view Account = store.kept[place].account
+    if has.lamports == 0 { return SimAfter { known: true, account: .None, moved } }
+    show(mut room, moved, has.owner, has.lamports, has.data, has.executable)
+}
+
 /// How the accounts in `after` stand once a transaction has gone through.
 priv fn Run.stand_after(r: Run, store: Store, after: [Key]) -> Vec<SimAfter> {
     let out: Vec<SimAfter> = Vec.with_capacity(after.len())
+    let room = SHOWN_MOST
     for one in after {
         let at = NO_PLACE
         for i in 0..r.held.len() { if r.held[i].key == one && one != INSTRUCTIONS { at = i; break } }
-        if at != NO_PLACE {
-            let h: view Held = r.held[at]
-            out.push(SimAfter { known: true, account: .Some(Account { owner: h.owner, lamports: h.lamports, data: h.data.clone(), executable: h.executable }) })
-            continue
-        }
-        out.push(match store.account(one) {
-            .Some(a) => SimAfter { known: true, account: if a.lamports > 0 { .Some(a.clone()) } else { .None } },
-            .None => SimAfter { known: false, account: .None },
-        })
+        if at == NO_PLACE { out.push(stand_in(store, one, false, mut room)); continue }
+        let h: view Held = r.held[at]
+        // The first one has paid the fee.
+        let moved = at == 0 || h.version > 0 || h.lamports != h.was_lamports || h.owner != h.was_owner
+        if !moved && (h.place == NO_PLACE || store.is_stale(one)) { out.push(SimAfter { known: false, account: .None }); continue }
+        out.push(show(mut room, moved, h.owner, h.lamports, h.data, h.executable))
+    }
+    out
+}
+
+/// How the accounts in `keys` stand between two transactions of a bundle. `orig` has those that it has written so far.
+priv fn stand_between(store: Store, keys: [Key], orig: [BundleOrig], seen: std.SecureMap<Key, u64>, mut room: u64) -> Vec<SimAfter> {
+    let out: Vec<SimAfter> = Vec.with_capacity(keys.len())
+    for one in keys {
+        let moved = match seen.get_cloned(one) { .Some(at) => orig[at].dirty, .None => false }
+        out.push(stand_in(store, one, moved, mut room))
     }
     out
 }
@@ -1353,9 +1383,14 @@ priv fn restore_bundle_orig(mut store: Store, move orig: Vec<BundleOrig>) {
 /// Simulates a sequential bundle of Solana transactions (`raws[0..n]`) with atomic rollback semantics.
 /// Each succeeding transaction's post-state writes are temporarily committed into `b.store` with
 /// `stale: false, guessed: false` so subsequent transactions observe exact intermediate balances,
-/// newly created accounts, and updated token/pool state. Stops immediately on any failure or `!sure`
-/// step, and ALWAYS restores `b.store`, `b.spent`, `b.nonce`, `CLOCK`, and all bank settings cleanly.
-pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> BundleSimOutcome {
+/// newly created accounts, and updated token/pool state. Stops immediately on any failure and on a step
+/// that lacks an account or cannot be run here, and ALWAYS restores `b.store`, `b.spent`, `b.nonce`,
+/// `CLOCK`, and all bank settings cleanly. An account that may have changed since does not stop it, as in
+/// `Bank.simulate`: the outcome is not `sure` then and names it in `stale`.
+pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> BundleSimOutcome { b.simulate_bundle_for(raws, want_inner, []) }
+
+/// The same, and tells how the accounts in `after` stand in front of the first transaction and behind each of them.
+pub fn Bank.simulate_bundle_for(mut b: Bank, raws: [Vec<u8>], want_inner: bool, after: [Key]) -> BundleSimOutcome {
     if raws.len() == 0 {
         return BundleSimOutcome { sure: true, total_units: 0, failed_index: .None, results: [], missing: [], stale: [] }
     }
@@ -1403,6 +1438,8 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
     let failed_index: Option<u64> = .None
     let sure = true
     let budget = b.sim_patience
+    let room = SHOWN_MOST
+    let before = stand_between(b.store, after, orig, seen, mut room)
 
     for i in 0..raws.len() {
         if i > 0 && budget > 0 {
@@ -1429,7 +1466,7 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
                 break
             },
         }
-        let will_commit = i + 1 < raws.len()
+        let will_commit = i + 1 < raws.len() || after.len() > 0
         if will_commit {
             for k_i in 0..prep.t.keys.len() {
                 if prep.t.writable[k_i] {
@@ -1439,24 +1476,22 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
         }
         let (sim, r) = b.sim_execute(raw, move prep, want_inner, [])
         for one in sim.unknown { push_unique_key(mut unknown, one) }
-        let ok = sim.refusal is .None && sim.sure
+        let ok = sim.refusal is .None && sim.missing.is_empty() && !sim.doubt
         if ok && will_commit {
             r.commit_sim(mut b.store, mut orig, seen)
+            sim.after = stand_between(b.store, after, orig, seen, mut room)
         } else {
             r.restore(mut b.store)
         }
         total_units += sim.units
-        if !ok {
-            if sim.refusal is .Some(_) { failed_index = .Some(i) }
-            if !sim.sure {
-                sure = false
-                for k in sim.missing { push_unique_key(mut missing, k) }
-                for k in sim.stale { push_unique_key(mut stale, k) }
-            }
-            results.push(move sim)
-            break
+        if !sim.sure {
+            sure = false
+            for k in sim.missing { push_unique_key(mut missing, k) }
+            for k in sim.stale { push_unique_key(mut stale, k) }
         }
+        if sim.refusal is .Some(_) { failed_index = .Some(i) }
         results.push(move sim)
+        if !ok { break }
     }
 
     restore_bundle_orig(mut b.store, move orig)
@@ -1481,6 +1516,7 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
         missing: move missing,
         stale: move stale,
         unknown: move unknown,
+        before: move before,
     }
 }
 

@@ -1537,6 +1537,7 @@ priv fn rpc_push_sim_after(mut out: std.bytes.Bytes, after: [SimAfter]) {
         if i > 0 { out.push_byte(',') }
         out.push_str("{\"known\":")
         exp_push_bool(mut out, after[i].known)
+        if after[i].moved { out.push_str(",\"moved\":true") }
         out.push_str(",\"account\":")
         match after[i].account {
             .Some(a) => {
@@ -1605,11 +1606,21 @@ priv fn rpc_format_bundle_outcome(slot: u64, bundle: BundleSimOutcome) -> Vec<u8
         .Some(idx) => out.push_u64(idx),
         .None => out.push_str("null"),
     }
+    // Only for whoever has asked for accounts.
+    let shows = bundle.before.len() > 0
+    if shows {
+        out.push_str(",\"before\":")
+        rpc_push_sim_after(mut out, bundle.before)
+    }
     out.push_str(",\"results\":[")
     for i in 0..bundle.results.len() {
         if i > 0 { out.push_byte(',') }
         out.push_byte('{')
         rpc_push_sim_item_fields(mut out, bundle.results[i])
+        if shows {
+            out.push_str(",\"after\":")
+            rpc_push_sim_after(mut out, bundle.results[i].after)
+        }
         out.push_byte('}')
     }
     out.push_str("],\"missing\":[")
@@ -1753,15 +1764,15 @@ fn Bank.page_trial(mut b: Bank, slot: u64, body: [u8], want_inner: bool, after: 
 }
 
 /// `POST /market/rpc/simulate-bundle`: pure, sequential, non-mutating simulation of 1 to 5 serialized Solana transactions.
-pub fn page_rpc_simulate_bundle(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> { b.page_bundle_trial(slot, body, want_inner).0 }
+pub fn page_rpc_simulate_bundle(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> { b.page_bundle_trial(slot, body, want_inner, []).0 }
 
-/// The same, and what the transactions name and the store does not have.
-fn Bank.page_bundle_trial(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> (Vec<u8>, Vec<Key>) {
+/// The same with the accounts in `after` in front of the transactions and behind them. Gives what they name and the store does not have as well.
+fn Bank.page_bundle_trial(mut b: Bank, slot: u64, body: [u8], want_inner: bool, after: [Key]) -> (Vec<u8>, Vec<Key>) {
     let txs = match rpc_parse_simulate_bundle_body(body) {
         .Ok(list) => move list,
         .Err(msg) => return (rpc_format_bundle_error(slot, msg), []),
     }
-    let bundle = b.simulate_bundle(txs, want_inner)
+    let bundle = b.simulate_bundle_for(txs, want_inner, after)
     (rpc_format_bundle_outcome(slot, bundle), std.mem.take(mut bundle.unknown))
 }
 

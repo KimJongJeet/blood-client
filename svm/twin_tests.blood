@@ -593,8 +593,8 @@ test "a simulation waits for accounts that nobody has named before, and is answe
     assert std.bytes.load_u64_le(said[0], 4) == 7 && said[0].view_range(12, 13).eq(b"\x01")
     let text = std.text.from_utf8_lossy(said[0].view_range(13, said[0].len()))
     assert text.contains("\"sure\":true,\"doubt\":false,\"err\":null") && text.contains("\"missing\":[],\"stale\":[]")
-    assert text.contains("\"after\":[{\"known\":true,\"account\":{\"lamports\":${21 * SOL - 5_000},")
-    assert text.contains("{\"known\":true,\"account\":{\"lamports\":${9 * SOL},") && text.contains(",{\"known\":false,\"account\":null}]")
+    assert text.contains("\"after\":[{\"known\":true,\"moved\":true,\"account\":{\"lamports\":${21 * SOL - 5_000},")
+    assert text.contains("{\"known\":true,\"moved\":true,\"account\":{\"lamports\":${9 * SOL},") && text.contains(",{\"known\":false,\"account\":null}]")
     // It was only tried.
     assert l.bank.store.balance(who(3)) == 30 * SOL && l.bank.store.balance(who(4)) == 0
 
