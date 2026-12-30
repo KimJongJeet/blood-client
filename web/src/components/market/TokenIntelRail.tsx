@@ -57,7 +57,7 @@ export function TokenIntelRail({ mint, market, place, safety, symbol, onMap }: P
 }
 
 function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
-  const { picture, asked } = usePicture(mint);
+  const { picture, asked } = usePicture(mint, 60_000);
   const score = safety?.score ?? null;
   const tax = safety?.transferFeePct || null;
   const curve = !hasLeft(market, place) && ((market?.launchpad != null && market.curve !== null) || safety?.lockKind === "curve");

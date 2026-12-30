@@ -2,37 +2,33 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ask, Said, sleep } from "./ask";
-import { createStore } from "./store";
+import { polled } from "./polled";
 import type { PoolView } from "./token";
+import { wire } from "./wire";
 
 // Every pool, for the swap card and the pools page. One reader for the whole page.
 
 const PACE_MS = 8_000;
-const store = createStore<{ pools: PoolView[] | null }>({ pools: null });
-let asked = 0;
+let last: { at: number; pools: PoolView[] | null } = { at: 0, pools: null };
 
-/** Null if they could not be read yet. */
-export async function readPools(again = false): Promise<PoolView[] | null> {
-  if (again || Date.now() - asked > PACE_MS / 2) {
-    asked = Date.now();
-    try {
-      store.set({ pools: (await ask<{ pools: PoolView[] }>("/api/pools")).pools });
-    } catch {
-      asked = 0;
-    }
-  }
-  return store.get().pools;
+async function read(patience?: number): Promise<PoolView[]> {
+  const answer = await wire("/api/pools", patience);
+  if (!answer.ok) throw new Error(`/api/pools says ${answer.status}`);
+  const { pools } = (await answer.json()) as { pools: PoolView[] };
+  last = { at: Date.now(), pools };
+  return pools;
 }
+
+const reader = polled<PoolView[] | null>(PACE_MS, null, async (_, had) => {
+  const pools = await read(had ? PACE_MS / 2 : undefined);
+  return () => pools;
+});
 
 /** Null until the first answer. */
-export function usePools(): PoolView[] | null {
-  useEffect(() => {
-    void readPools();
-    const timer = setInterval(() => void (document.hidden || readPools()), PACE_MS);
-    return () => clearInterval(timer);
-  }, []);
-  return store.use().pools;
-}
+export const usePools = (): PoolView[] | null => reader.use("all");
+
+/** For somebody who buys at this moment. Null if they could not be read yet. */
+export const readPools = async (): Promise<PoolView[] | null> => (Date.now() - last.at < PACE_MS / 2 ? last.pools : read().catch(() => last.pools));
 
 /** The pools that were opened in this window. It takes up to a minute until everybody knows of a new one. */
 const opened = new Set<string>();

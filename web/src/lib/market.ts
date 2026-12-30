@@ -177,14 +177,14 @@ async function fetchOurs(lane: Lane, mints: string[]) {
   const seen = new Set<string>();
   // The page of the newest coins saves a list several questions, and says next to nothing to whoever looks at a few of them.
   if (lane === "fast" && mints.length > OF_CHUNK) {
-    const fresh = await ourCoins("new");
+    const fresh = await ourCoins("new", true);
     if (fresh) {
       learnOurs(fresh);
       for (const one of fresh.coins) seen.add(one.market.mint);
     }
   }
   const rest = mints.filter((mint) => !seen.has(mint) && mint !== SOL).sort();
-  if (rest.length) learnOurs(await ourCoins(`of/${rest.join(",")}`));
+  if (rest.length) learnOurs(await ourCoins(`of/${rest.join(",")}`, lane !== "new"));
 }
 
 async function call(lane: Lane, mints: string[]) {

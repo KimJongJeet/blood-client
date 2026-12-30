@@ -73,12 +73,15 @@ async function loadMore(key: string) {
   lists.set(key, (now) => ({ ...now, busy: false, pages: page && now.pages.length === had.pages.length ? [...now.pages, page] : now.pages }));
 }
 
+/** A list that nobody can see right now is asked for this often. */
+const UNSEEN_MS = 60_000;
+
 /** Who holds a coin, in the order and of the kind that somebody has chosen. `more` reads on, and is null at the end. `lost`: it
  *  could not be read. */
-export function useHolderList(mint: string, { who, sort, up, only, find }: View): { pages: Page[] | null; more: (() => void) | null; busy: boolean; lost: boolean } {
+export function useHolderList(mint: string, { who, sort, up, only, find }: View, seen = true): { pages: Page[] | null; more: (() => void) | null; busy: boolean; lost: boolean } {
   const query = new URLSearchParams({ ...(who === "holders" ? {} : { who }), ...(sort === FIRST_VIEW[who].sort ? {} : { sort }), ...(up ? { up: "1" } : {}), ...(only ? { only } : {}), ...(find ? { find } : {}) }).toString();
   const key = `/api/holders/${mint}${query && `?${query}`}`;
-  const loaded = lists.use(key);
+  const loaded = lists.use(key, seen ? undefined : UNSEEN_MS);
   const read = useSyncExternalStore(onRead, () => reads, () => 0);
   const more = useCallback(() => void loadMore(key), [key]);
   const pages = useMemo(() => {

@@ -1,16 +1,15 @@
 "use client";
 
 import { ArrowUpRight } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import { useRef } from "react";
 import { Way } from "@/components/Way";
 import { PICTURES } from "@/lib/art";
+import { useFees } from "@/lib/fees";
 import type { Launches } from "@/lib/launch";
 import { useSol } from "@/lib/market";
 import { Night } from "@/lib/night";
 import { usePixels } from "@/lib/use-pixels";
 import { Search } from "./Search";
-
-const FEE_POLL_MS = 8_000;
 
 function readOracleStandard(raw: unknown): number | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -41,33 +40,7 @@ function formatFee(microLamports: number | null): string {
 /** The top of the page: its name, what goes on right now, and the way to any other coin. */
 export function Strip({ launches }: { launches: Launches | null }) {
   const sol = useSol();
-  const [feeStd, setFeeStd] = useState<number | null>(null);
-
-  useEffect(() => {
-    let gone = false;
-    let timer: ReturnType<typeof setTimeout>;
-
-    const ask = async () => {
-      if (!gone && !document.hidden) {
-        try {
-          const answer = await fetch("/api/fees", { signal: AbortSignal.timeout(5_000) });
-          if (answer.ok) {
-            const fee = readOracleStandard(await answer.json());
-            if (fee !== null && !gone) setFeeStd(fee);
-          }
-        } catch {
-          // The next round asks again.
-        }
-      }
-      if (!gone) timer = setTimeout(ask, FEE_POLL_MS);
-    };
-
-    void ask();
-    return () => {
-      gone = true;
-      clearTimeout(timer);
-    };
-  }, []);
+  const feeStd = readOracleStandard(useFees());
 
   const night = useRef<Night>(null);
   night.current ??= new Night();

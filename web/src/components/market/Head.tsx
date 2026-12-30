@@ -149,7 +149,7 @@ export function Head({
   const nearHigh = ofHigh !== null && ofHigh >= 0.98;
   const drop = ofHigh === null ? null : nearHigh ? "at top" : ofHigh <= 0.005 ? "-99.9%" : `-${Math.round((1 - ofHigh) * 100)}%`;
 
-  const together = togetherOf(usePicture(mint).picture, safety?.score ?? null);
+  const together = togetherOf(usePicture(mint, 60_000).picture, safety?.score ?? null);
 
   return (
     <section

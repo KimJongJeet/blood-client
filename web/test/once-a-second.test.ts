@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { joinLaunches, type Launch, type LaunchPage, type Launches } from "../src/lib/launch.ts";
-import { join, type Pages } from "../src/lib/market-plan.ts";
+import { join, meet, type Pages } from "../src/lib/market-plan.ts";
 import { type Page, site } from "./site.ts";
 
-// What a page asks for every second. Everybody gets the same small answer out of the CDN, so no server stays open for anybody.
+// What a page asks for every second or two. Everybody gets the same small answer out of the CDN, so no server stays open for anybody.
 
 const real = [globalThis.fetch, Date.now, performance.now.bind(performance)] as const;
 after(() => {
@@ -28,14 +28,14 @@ function browser(pages: Record<string, Page>) {
     wanted.push(String(input));
     const { pathname, search } = new URL(String(input), "https://bloodclient.app");
     const [, , route, ...path] = pathname.split("/");
-    return route === "coins" ? home.open(route, {}, search) : home.open("market/[...path]", { path }, search);
+    return route === "market" ? home.open("market/[...path]", { path }, search) : home.open(route, {}, search);
   }) as typeof fetch;
   return { ...home, wanted };
 }
 
 const trade = (n: number, at: number) => [n, String(n).replaceAll("0", "A").padStart(88, "1"), at, 1, 60, 0.001, 1_000, 0.06, ME, 0, 0, 0];
 
-test("every second the page of a coin asks for the last few trades, and none is ever missing", async () => {
+test("the page of a coin asks for the trades after its last one, and none is ever missing", async () => {
   const page = `/market/trades/${COIN}`;
   let [at, trades] = [NOW, Array.from({ length: 100 }, (_, i) => trade(1_000 - i, NOW - 60 - i))];
   const { load, get, wanted } = browser({ [page]: () => ({ at, since: 1, sol: 60, whole: 0, trades: trades.slice(0, 100) }) });
@@ -57,19 +57,32 @@ test("every second the page of a coin asks for the last few trades, and none is 
   // Nothing at all since then.
   pass(33);
   at += 30;
-  assert.deepEqual(await look(), [1_002, 1_001, 1_000]);
+  assert.deepEqual(await look(), [1_002]);
   assert.equal(had.trades!.length, 102);
 
-  // The window was hidden for a while. The trades of the last ten seconds do not reach back to those that are here.
+  // The window was hidden for a while.
   pass(93);
   at += 60;
   trades = [...Array.from({ length: 50 }, (_, i) => trade(1_052 - i, at - i)), ...trades];
-  assert.deepEqual(await look(), down(1_052, 953));
+  assert.deepEqual(await look(), down(1_052, 1_002));
   assert.deepEqual(had.trades!.map(({ id }) => Number(id)), down(1_052, 901));
-  assert.deepEqual(wanted, [`/api${page}`, `/api${page}/last`, `/api${page}/last`, `/api${page}/last`, `/api${page}`]);
+  const after = (id: number) => `/api/now?q=market/trades/${COIN}/after/${id}`;
+  assert.deepEqual(wanted, [`/api${page}`, after(1_000), after(1_002), after(1_002)]);
 
-  const { status, headers } = await get("market/[...path]", { path: ["trades", COIN, "last"] });
-  assert.deepEqual([status, headers.get("cache-control")], [200, "public, max-age=0, s-maxage=1, stale-while-revalidate=5, stale-if-error=600"]);
+  // It was hidden for so long that the newest page does not reach back to those that are here. Then the page before it is asked for.
+  pass(1_000);
+  at += 900;
+  trades = [...Array.from({ length: 130 }, (_, i) => trade(1_182 - i, at - i)), ...trades];
+  const came = await newest(COIN, had);
+  assert.deepEqual([came.trades!.length, came.next, meet(had, came)], [100, "1083", false]);
+
+  const answer = (...path: string[]) => get("market/[...path]", { path: ["trades", COIN, ...path] });
+  const { status, headers } = await answer("after", "1182");
+  assert.deepEqual([status, headers.get("cache-control")], [200, "public, max-age=0, s-maxage=1, stale-if-error=600"]);
+  // Another server was a moment ahead of this one.
+  assert.deepEqual((await answer("after", "1190")).body.trades, trades.slice(0, 1));
+  // So asks a window that was opened before there was an "after".
+  assert.equal(((await answer("last")).body.trades as unknown[]).length, 100);
 });
 
 const mint = (n: number) => `coin${n}`;

@@ -15,6 +15,7 @@ import { usePicture } from "@/lib/forensics/use";
 import { plain } from "@/lib/format";
 import { useCounted } from "@/lib/holders";
 import { amountOf, useHoldings } from "@/lib/holdings";
+import { inSight } from "@/lib/in-sight";
 import type { LaunchPage } from "@/lib/launch";
 import { type Market, useMarket, useSol } from "@/lib/market";
 import { dollars, price } from "@/lib/money";
@@ -207,7 +208,7 @@ export function CoinPage({ mint }: { mint: string }) {
     const node = tradeRef.current;
     if (!node || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
-      (entries) => setTradeInView(entries.some((entry) => entry.isIntersecting)),
+      (entries) => setTradeInView(inSight(entries)),
       { threshold: 0.15 },
     );
     observer.observe(node);
@@ -808,7 +809,7 @@ function Tables({
   onQuickSell: (pct: number) => void;
   sectionRef: RefObject<HTMLElement | null>;
 }) {
-  const { picture } = usePicture(mint);
+  const { picture } = usePicture(mint, 60_000);
 
   const maskedTradeCount = useMemo(() => {
     const trades = tradesPage.trades;

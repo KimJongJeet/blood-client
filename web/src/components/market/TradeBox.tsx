@@ -2,9 +2,10 @@
 
 import { ArrowUpRight, CaretDown, CaretRight, Check, Lightning, PencilSimple, Shield, ShieldCheck, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Unsaid } from "@/lib/ask";
 import { doSwap, type Stage } from "@/lib/carry";
+import { useFees } from "@/lib/fees";
 import { amountOf, readHoldings, useHoldings } from "@/lib/holdings";
 import type { Market } from "@/lib/market";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
@@ -42,9 +43,6 @@ const HEAVY = 0.1;
 const PACE_MS = 9_000;
 /** And this soon after nobody could say one for a new order. */
 const SOON_MS = 2_500;
-/** Priority fee oracle refresh cadence while the tab is visible. */
-const FEE_POLL_MS = 6_000;
-const FEE_TIMEOUT_MS = 4_000;
 /** LocalStorage key for persisted Blood 0-RPC priority fee tier. */
 const PRIORITY_FEE_KEY = "blood.priorityFee.v1";
 /** LocalStorage key for customizable buy presets. */
@@ -234,7 +232,8 @@ export function TradeBox({
   const [slippage, setSlippage] = useState(SLIPPAGES[1]);
   const [openPanel, setOpenPanel] = useState<"slippage" | "fee" | "mev" | "route" | null>(null);
   const [feeTier, setFeeTier] = useState<PriorityFeeTier>("auto");
-  const [feeOracle, setFeeOracle] = useState<FeeOracle>(EMPTY_FEE_ORACLE);
+  const fees = useFees();
+  const feeOracle = useMemo(() => parseFeeOraclePayload(fees) ?? EMPTY_FEE_ORACLE, [fees]);
   const [buyPresets, setBuyPresets] = useState<number[]>(DEFAULT_BUY_PRESETS);
   const [editingPresets, setEditingPresets] = useState(false);
   const [draftPresets, setDraftPresets] = useState<string[]>(() => DEFAULT_BUY_PRESETS.map(formatPreset));
@@ -291,53 +290,6 @@ export function TradeBox({
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, []);
-
-  // Poll Blood SVM's 0-RPC priority fee oracle (/api/fees) on mount and every 6s while visible.
-  useEffect(() => {
-    let active = true;
-    let controller: AbortController | null = null;
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-
-    const loadFees = async () => {
-      if (!active || document.hidden) return;
-      controller?.abort();
-      if (timeoutId !== null) clearTimeout(timeoutId);
-      const nextController = new AbortController();
-      controller = nextController;
-      timeoutId = setTimeout(() => nextController.abort(), FEE_TIMEOUT_MS);
-      try {
-        const response = await fetch("/api/fees", {
-          cache: "no-store",
-          signal: nextController.signal,
-        });
-        if (!response.ok || !active) return;
-        const parsed = parseFeeOraclePayload(await response.json().catch(() => null));
-        if (parsed && active) setFeeOracle(parsed);
-      } catch {
-        // Silent fallback to built-in tier floors when offline or restarting.
-      } finally {
-        if (timeoutId !== null) {
-          clearTimeout(timeoutId);
-          timeoutId = null;
-        }
-      }
-    };
-
-    void loadFees();
-    const intervalId = setInterval(() => void loadFees(), FEE_POLL_MS);
-    const onVisible = () => {
-      if (!document.hidden) void loadFees();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-
-    return () => {
-      active = false;
-      clearInterval(intervalId);
-      if (timeoutId !== null) clearTimeout(timeoutId);
-      controller?.abort();
-      document.removeEventListener("visibilitychange", onVisible);
-    };
   }, []);
 
   useEffect(() => launchedOn(token.mint, market?.launchpad), [token.mint, market?.launchpad]);

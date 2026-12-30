@@ -20,5 +20,6 @@ const pictures = polled<State>(10_000, { picture: null, asked: false, failed: fa
   }
 });
 
-/** Who belongs together in a coin, once for everybody on the page who looks at it. */
-export const usePicture = (mint: string) => pictures.use(mint);
+/** Who belongs together in a coin, once for everybody on the page who looks at it. Whoever shows only a part of it says how often that
+ *  has to be new. */
+export const usePicture = (mint: string, every?: number) => pictures.use(mint, every);

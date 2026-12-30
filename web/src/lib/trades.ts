@@ -86,23 +86,26 @@ const sameTradeList = (had: Trade[] | null, next: Trade[]): boolean =>
       trade.maskKind === next[i].maskKind,
   );
 
-async function read(mint: string, next?: string | null): Promise<Pages> {
+async function read(mint: string, next?: string | null, again = false): Promise<Pages> {
   if (next && !OUR_CURSOR.test(next)) return { trades: [], next: null };
-  const ours = await ourTrades(mint, next);
+  const ours = await ourTrades(mint, next, again);
   if (!ours) return { trades: [], next: null };
   return { trades: ours.trades, next: ours.next };
 }
 
-/** The newest page. Whoever has one gets by with the last few trades, as long as none is missing between the two. */
+/** The newest page. Whoever has one gets those that came after its last trade, down to that one. */
 export async function newest(mint: string, had: Pages): Promise<Pages> {
-  if (!had.trades?.length) return read(mint);
-  const trades = (await ourTrades(mint, "last"))?.trades ?? [];
-  const last = { trades, next: trades.at(-1)?.id ?? null };
-  return trades.length && meet(had, last) ? last : read(mint);
+  if (!had.trades?.length) return read(mint, null, had.trades !== null);
+  const trades = (await ourTrades(mint, `after/${had.trades[0].id}`, true))?.trades ?? [];
+  return { trades, next: trades.at(-1)?.id ?? null };
 }
 
-/** Asked for every second. Everybody who looks at the coin gets the same answer, out of the CDN. */
-const reader = polled<State>(1_000, NOTHING, async (mint, had) => {
+/** So often a coin is asked for that somebody has traded in the last minute, and so often any other. Everybody who looks at it asks for what
+ *  came after the same trade, so that the CDN has one answer for all of them. */
+const [BUSY_MS, QUIET_MS] = [1_500, 3_000];
+const paceOf = ({ trades }: State) => (!trades || Date.now() - (trades[0]?.at ?? 0) < 60_000 ? BUSY_MS : QUIET_MS);
+
+const reader = polled<State>(paceOf, NOTHING, async (mint, had) => {
   let came = isAddress(mint) ? await newest(mint, had) : { trades: [], next: null };
   for (let pages = 1; pages < PAGES && !meet(had, came) && came.next; pages++) came = extend(came, await read(mint, came.next));
   return (now) => {
@@ -115,14 +118,14 @@ const reader = polled<State>(1_000, NOTHING, async (mint, had) => {
   };
 }, LONGEST);
 
-const own = polled<Trade[] | null>(10_000, null, async (key) => {
+const own = polled<Trade[] | null>(10_000, null, async (key, had) => {
   const [mint, trader] = key.split(" ");
   if (!isAddress(mint) || !isAddress(trader)) return () => null;
-  const ours = await ourTrader(mint, trader);
-  if (!ours) return (had) => had ?? [];
-  return (had) => {
-    const trades = applyOrigins(ours.trades, indexOrigins(ours.trades, had, reader.get(mint).trades));
-    return sameTradeList(had, trades) ? had : trades;
+  const ours = await ourTrader(mint, trader, had !== null);
+  if (!ours) return (now) => now ?? [];
+  return (now) => {
+    const trades = applyOrigins(ours.trades, indexOrigins(ours.trades, now, reader.get(mint).trades));
+    return sameTradeList(now, trades) ? now : trades;
   };
 });
 /** What one wallet did with the coin, newest first. Null until it is here, and without a wallet. */

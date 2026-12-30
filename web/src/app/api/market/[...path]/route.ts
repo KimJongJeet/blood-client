@@ -12,11 +12,9 @@ const WIDES = new Set(["1", "15", "60", "300", "900", "3600", "14400", "86400"])
 const DIGITS = /^\d{1,12}$/;
 const MOST_MINTS = 100;
 const MOST_REQUESTS = 240;
-/** The last trades of a coin are those of so many seconds, and at least so many: a page that has the older ones ties them up with these. */
-const [LAST_SECONDS, LAST_FEW] = [10, 3];
 
 /** Validates and normalizes a `/market/...` path, returning the upstream node path and CDN cache lifetime in seconds. */
-function target(segments: string[]): { path: string; seconds: number; last?: true } | null {
+function target(segments: string[]): { path: string; seconds: number; after?: number } | null {
   const [what, a, b, c, d] = segments;
   if (!what) return null;
   if (what === "new" && segments.length === 1) return { path: "/market/new", seconds: 2 };
@@ -40,7 +38,9 @@ function target(segments: string[]): { path: string; seconds: number; last?: tru
   if (what === "trades" && (segments.length === 2 || (segments.length === 3 && DIGITS.test(b)))) {
     return { path: b ? `/market/trades/${a}/${b}` : `/market/trades/${a}`, seconds: 2 };
   }
-  if (what === "trades" && segments.length === 3 && b === "last") return { path: `/market/trades/${a}`, seconds: 1, last: true };
+  if (what === "trades" && segments.length === 4 && b === "after" && DIGITS.test(c)) return { path: `/market/trades/${a}`, seconds: 1, after: Number(c) };
+  // A window that was opened before this was published asks like that every second.
+  if (what === "trades" && segments.length === 3 && b === "last") return { path: `/market/trades/${a}`, seconds: 2 };
   if (what === "trader" && segments.length === 3 && ADDRESS.test(b)) {
     return { path: `/market/trader/${a}/${b}`, seconds: 5 };
   }
@@ -52,11 +52,12 @@ function target(segments: string[]): { path: string; seconds: number; last?: tru
   return null;
 }
 
-/** Of a page of trades only the last ones. */
-function lastOf(text: string): string {
-  const page = JSON.parse(text) as { at: number; trades: [number, string, at: number][] };
-  const older = page.trades.findIndex(([, , at]) => at < page.at - LAST_SECONDS);
-  return JSON.stringify({ ...page, trades: page.trades.slice(0, older < 0 ? undefined : Math.max(older, LAST_FEW)) });
+/** Of a page of trades those after this one, and that one as well: whoever has it sees that none is missing in between. If it is not there,
+ *  the whole page may help. */
+function since(text: string, id: number): string {
+  const page = JSON.parse(text) as { trades: [id: number][] };
+  const place = page.trades.findIndex(([one]) => one <= id);
+  return place < 0 ? text : JSON.stringify({ ...page, trades: page.trades.slice(0, place + 1) });
 }
 
 /** Passes validated market queries to our own node's Blood price engine. Never exposes internal state. */
@@ -75,10 +76,12 @@ export async function GET(request: Request, { params }: RouteContext<"/api/marke
       headers: { "content-type": "application/json", "cache-control": "public, max-age=0, s-maxage=3" },
     });
   }
-  return new Response(spec.last ? lastOf(body) : withLinks(body), {
+  const { seconds, after } = spec;
+  return new Response(after === undefined ? withLinks(body) : since(body, after), {
     headers: {
       "content-type": "application/json",
-      "cache-control": `public, max-age=0, s-maxage=${spec.seconds}, stale-while-revalidate=${spec.seconds * 5}, stale-if-error=${RESTART_SECONDS}`,
+      // Who asks what came after something has no use for an old answer.
+      "cache-control": `public, max-age=0, s-maxage=${seconds}${after === undefined ? `, stale-while-revalidate=${seconds * 5}` : ""}, stale-if-error=${RESTART_SECONDS}`,
     },
   });
 }

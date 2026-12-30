@@ -1,4 +1,5 @@
 import { type Latest, type OurTrades, readOurTrades } from "./ours-read.ts";
+import { wire } from "./wire.ts";
 
 // A coin's candles: served strictly by our own Blood SVM engine (`/api/candles/[mint]` -> `/api/market/candles`).
 
@@ -41,8 +42,6 @@ export function untilNow(candles: Candle[], { step, what, unit }: Cut, now: Now 
 
 const OURS_TIMEOUT_MS = 6_000;
 
-/** Older iPhones cannot join two signals. They do without the time limit. */
-const within = (signal: AbortSignal, ms: number) => ({ signal: AbortSignal.any?.([signal, AbortSignal.timeout(ms)]) ?? signal });
 const good = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
 
 /** Lazy import for `"use client"` Blood helpers so pure candle utilities stay safe in server routes and Node tests. */
@@ -98,23 +97,20 @@ export function mergeCandleSeries(older: readonly Candle[], newer: readonly Cand
   return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
 
-/** Candles computed directly by our Blood SVM engine, via `/api/candles/[mint]`. Null if it knows of none. Throws if nobody answers. */
-export async function fromOurs(cut: Cut, count: number, before: number | null, signal: AbortSignal): Promise<{ whole: boolean; candles: Candle[]; latest: Latest | null } | null> {
-  if (signal.aborted) return null;
+/** So many candles a chart begins with. */
+export const FIRST = 500;
+/** Where our server has so many candles, the last ones or those before a second. */
+export function candlesAt({ mint, step, what, unit }: Cut, count: number, before: number | null = null): string {
   const clamped = Math.min(Math.max(Math.round(count), 1), 1000);
-  const params = new URLSearchParams({
-    step: cut.step,
-    count: String(clamped),
-    what: cut.what,
-    unit: cut.unit,
-  });
-  if (before !== null) {
-    const beforeSec = Math.floor(before);
-    if (!Number.isFinite(beforeSec) || beforeSec <= 0) return null;
-    params.set("before", String(beforeSec));
-  }
+  return `/api/candles/${encodeURIComponent(mint)}?${new URLSearchParams({ step, count: String(clamped), what, unit, ...(before === null ? {} : { before: String(before) }) })}`;
+}
 
-  const response = await fetch(`/api/candles/${encodeURIComponent(cut.mint)}?${params.toString()}`, within(signal, OURS_TIMEOUT_MS));
+/** Candles computed directly by our Blood SVM engine, via `/api/candles/[mint]`. Null if it knows of none. Throws if nobody answers. Whoever
+ *  asks again says how long that can wait for others. */
+export async function fromOurs(cut: Cut, count: number, before: number | null, signal: AbortSignal, patience?: number): Promise<{ whole: boolean; candles: Candle[]; latest: Latest | null } | null> {
+  const from = before === null ? null : Math.floor(before);
+  if (signal.aborted || (from !== null && !(from > 0))) return null;
+  const response = await wire(candlesAt(cut, count, from), patience);
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`/api/candles says ${response.status}`);
   const { whole, candles, latest } = (await response.json()) as { whole?: unknown; candles?: unknown; latest?: Partial<Latest> | null };

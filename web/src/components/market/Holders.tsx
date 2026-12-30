@@ -7,6 +7,7 @@ import { useHolderList } from "@/lib/holders";
 import { FIRST_VIEW, fromMap, priceOf, type Row, type View, type Whom } from "@/lib/holders-read";
 import { inSight } from "@/lib/in-sight";
 import type { Market } from "@/lib/market";
+import { useInSight } from "@/lib/use-in-sight";
 import { type Column, columnsFor, type Facts, GAP, PLACE, templateOf } from "./holders/columns";
 import { Head } from "./holders/Head";
 import { Opened } from "./holders/Opened";
@@ -30,16 +31,16 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
   const [view, setView] = useState<View>(FIRST_VIEW[who]);
   const [open, setOpen] = useState<string | null>(null);
   const asked = useDeferredValue(view);
-  const { pages: fresh, more, busy, lost } = useHolderList(mint, asked);
+  const [box, width] = useWidth();
+  const { pages: fresh, more, busy, lost } = useHolderList(mint, asked, useInSight(box));
   // What was there stays until the other list has come.
   const [last, setLast] = useState({ mint, pages: fresh });
   if (fresh && fresh !== last.pages) setLast({ mint, pages: fresh });
   const pages = fresh ?? (last.mint === mint ? last.pages : null);
-  const [box, width] = useWidth();
   const now = useNow();
 
   const page = pages?.[0] ?? null;
-  const { picture } = usePicture(mint);
+  const { picture } = usePicture(mint, 30_000);
   const early = useMemo(() => {
     const rows = page || !picture || view !== FIRST_VIEW.holders ? [] : fromMap(picture);
     return rows.length ? rows : null;

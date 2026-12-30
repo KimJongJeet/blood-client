@@ -1,11 +1,12 @@
-import { type Candle, type Cut, fromOurs, lasts, mergeCandleSeries, type Now, untilNow } from "@/lib/candles";
+import { type Candle, type Cut, FIRST, fromOurs, lasts, mergeCandleSeries, type Now, untilNow } from "@/lib/candles";
 import { hear } from "@/lib/market";
 import type { Drawing, Track } from "./draw";
 
 /** Milliseconds between two questions for the newest candles from Blood SVM. */
 const EVERY = 2_500;
-/** Candles to begin with, in a page of older ones, and the most that are caught up on after a pause. */
-const FIRST = 500;
+/** So long they can wait for others that go along. */
+const PATIENCE = 1_500;
+/** Candles in a page of older ones, and the most that are caught up on after a pause. */
 const PAGE = 500;
 const MOST = 1_000;
 
@@ -86,7 +87,7 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, n
     const asked = Date.now();
     const count = Math.ceil((asked - known.asked) / 1000 / lasts(cut.step)) + 6;
     if (!known.candles.length || count > MOST || !isBloodLive(known)) return begin();
-    const own = await fromOurs(cut, count, null, signal);
+    const own = await fromOurs(cut, count, null, signal, PATIENCE);
     if (signal.aborted) return;
     if (!own) return begin();
     if (own.latest) hear(cut.mint, own.latest);

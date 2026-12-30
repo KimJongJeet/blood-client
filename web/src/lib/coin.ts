@@ -1,7 +1,8 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
 import type { BankCoin } from "./bank-types";
+import { polled } from "./polled";
+import { wire } from "./wire";
 
 // One reader for the whole page: every three seconds until the coin is launched, every ten after.
 
@@ -13,12 +14,6 @@ export type Coin = Omit<BankCoin, "quote" | "progress"> & { progress: number | n
 /** Our coin before anybody has answered. Its address and its name stay as they are, what it is worth is asked for. */
 export const KNOWN: Coin = { mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", name: "Blood Client", symbol: "BLOOD", image: null, price: 0, cap: 0, stage: "pool", progress: 1, change: null };
 
-let coin: Coin | null = null;
-const watchers = new Set<() => void>();
-let timer: ReturnType<typeof setTimeout> | undefined;
-/** Counts the readers started, so that one that was called off cannot go on beside a new one. */
-let turn = 0;
-
 /** A coin that was launched stays, and so does what an earlier answer knew better. */
 const merge = (before: Coin | null, next: Coin): Coin => ({
   ...next,
@@ -29,34 +24,14 @@ const merge = (before: Coin | null, next: Coin): Coin => ({
   change: next.change ?? null,
 });
 
-async function round(mine: number) {
-  if (!document.hidden) {
-    try {
-      const answer = await fetch("/api/coin", { signal: AbortSignal.timeout(10_000) });
-      const next = answer.ok ? ((await answer.json()) as { coin: Coin | null }).coin : null;
-      if (next) {
-        coin = merge(coin, next);
-        for (const watcher of watchers) watcher();
-      }
-    } catch {
-      // The next round asks again.
-    }
-  }
-  if (mine === turn) timer = setTimeout(round, coin ? 10_000 : 3_000, mine);
-}
-
-function watch(watcher: () => void) {
-  watchers.add(watcher);
-  if (watchers.size === 1) void round(++turn);
-  return () => {
-    watchers.delete(watcher);
-    if (watchers.size > 0) return;
-    turn++;
-    clearTimeout(timer);
-  };
-}
+const reader = polled<Coin | null>((coin) => (coin ? 10_000 : 3_000), null, async (_, had) => {
+  const answer = await wire("/api/coin", had ? 4_000 : undefined);
+  if (!answer.ok) throw new Error(`/api/coin says ${answer.status}`);
+  const { coin } = (await answer.json()) as { coin: Coin | null };
+  return (now) => (coin ? merge(now, coin) : now);
+}, 10_000);
 
 /** The coin, or null until it is launched. */
-export const useCoin = () => useSyncExternalStore(watch, () => coin, () => null);
+export const useCoin = () => reader.use("ours");
 
 export const buyAt = (mint: string) => `https://pump.fun/coin/${mint}`;
