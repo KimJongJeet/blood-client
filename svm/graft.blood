@@ -91,7 +91,7 @@ priv fn Market.graft_coin(mut m: Market, move d: Coin, from: u64, end: u64, mut 
         out.woken += 1
     }
     let .Some(place) = m.place_of(d.mint) else { return }
-    if m.coins[place].quote != d.quote || m.coins[place].small != d.small || m.coins[place].quote_small != d.quote_small || !m.coins[place].known_to(d, from) {
+    if until == 0 || m.coins[place].quote != d.quote || m.coins[place].small != d.small || m.coins[place].quote_small != d.quote_small || !m.coins[place].known_to(d, from) {
         let usd = graft_usd(d.minutes, from)
         if usd > 0.0 { out.left += 1; out.left_usd += usd }
         return
@@ -287,7 +287,11 @@ priv fn Market.join_holes(mut m: Market, place: u64, d: Coin, until: u64, clear:
         if hole.from.to_u64() <= until { knew = true }
         if hole.to.to_u64() <= until { continue }
         let one = hole
-        if one.from.to_u64() < until { one.from = until.to_u32() }
+        if one.from.to_u64() < until {
+            one.from = until.to_u32()
+            // It ended with what the donor has seen last, so nobody has traded in between.
+            if coin_same(d.price, one.price.to_f64()) && coin_same(d.inside, one.pool.to_f64()) { continue }
+        }
         if one.to - one.from >= PRICE_FRESH.to_u32() { long = true }
         holes.push(one)
     }

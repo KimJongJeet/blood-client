@@ -273,3 +273,137 @@ test "where the lists of trades and seconds no longer go back so far, they stay 
     for k in 0..a.len() { assert a[k].same_but_holders(b[k]) || a[k].at.to_u64() == TALE_ZERO + TALE_END - TALE_END % 60 }
     for w in c.wallets { if c.trades[0].at > 0 && w.buys > 0 { assert w.first.to_u64() >= TALE_ZERO } }
 }
+
+/// So the coins 1 to 3 of the folder tests stand, and the engine follows them. Somebody has bought some of the first one if `bought`.
+priv fn graft_stands(mut l: Live, bought: bool) {
+    for n in 1u64..4 {
+        let more = if bought && n == 1 { 1u64 } else { 0 }
+        put_curve(mut l.bank.store, synth_key(n, 0xc0), 1_038_000_000_000_000 - (n + more) * 1_000_000_000_000, 31_000_000_000 + (n + more) * 1_000_000_000, false)
+        put_spl_mint(mut l.bank.store, synth_key(n, 0xc0), 1_000_000_000_000_000, 6)
+        let .Some(place) = l.market.find(synth_key(n, 0xc0)) else { continue }
+        assert l.market.confirm(l.bank.store, place)
+    }
+}
+
+/// What the command says about these files. Nothing if it has made one of them.
+priv fn graft_says(live: str, donor: str, to: str, base: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    try { graft_files(live, donor, to, base, Scale.bare_metal())?; "" } catch {
+        NoGraft { why } => why,
+        std.sys.IoError { path, .. } => path,
+        std.os.Errno { .. } => "no chance",
+    }
+}
+
+test "the command makes a file of its own out of the others, with the coins on the disk, and leaves all of them as they were" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("graft")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let first = calm_live()
+        for n in 1u64..4 { let _ = cold_coin_of(mut first, n, who(2)) }
+        first.market.now += 120
+        first.market.slot += 480
+        let begin = first.market.snapshot()
+        let (live, donor) = (tale_engine(begin), tale_engine(begin))
+        let (at, out) = ("$spot/market.bin", "$spot/new.bin")
+        // One of them is back after five minutes. Much later nobody has traded any of the coins for long, and there is a fourth one.
+        {
+            let files = cold_begin(spot, mut live)?
+            defer { files.close() }
+            live.market.now += 300
+            live.market.slot += 1_200
+            graft_stands(mut live, true)
+            assert live.market.coins[live.market.find(synth_key(1, 0xc0)) ?? 9].holes.len() == 1
+            cold_wait(mut live)
+            assert live.market.coins.len() == 0 && live.market.cold.len() == 3
+            files.flush(mut live.market)?
+            let _ = cold_coin_of(mut live, 4, who(3))
+            write_out(at, live.market.snapshot())?
+        }
+        // Only the other one has seen that somebody bought the first one, and that a fifth one was made.
+        graft_stands(mut donor, false)
+        donor.market.now += 60
+        donor.market.slot += 240
+        graft_stands(mut donor, true)
+        cold_buy(mut donor, 1, who(5), 1_036_000_000_000_000, 33_000_000_000)
+        let _ = cold_coin_of(mut donor, 5, who(2))
+        donor.market.now += 100
+        donor.market.slot += 400
+        write_out("$spot/donor.bin", donor.market.snapshot())?
+        write_out("$spot/base.bin", begin)?
+        let names = ["market.bin", "donor.bin", "base.bin", "market.cold/1700000000.coins", "market.cold/1700000000.funders", "market.cold/1700000000.lines"]
+        let was: Vec<Vec<u8>> = []
+        for name in names { was.push(std.sys.Fs.read("$spot/$name")?) }
+        // It does nothing if something is wrong, and says what.
+        let other = begin.clone()
+        other[12] = other[12] ^ 1
+        write_out("$spot/other.bin", other)?
+        write_out("$spot/none.bin", std.bytes.of_str("this is no market at all, but it is long enough"))?
+        assert graft_says(at, "$spot/donor.bin", out, "$spot/other.bin").contains("is another market")
+        assert graft_says(at, "$spot/donor.bin", out, "$spot/none.bin").contains("is no market")
+        assert graft_says(at, "$spot/none.bin", out, "$spot/base.bin").contains("holds no market")
+        assert graft_says(at, "$spot/nobody.bin", out, "$spot/base.bin").contains("nobody.bin")
+        assert graft_says(at, "$spot/donor.bin", "$spot/market.cold/new.bin", "$spot/base.bin").contains("does not lie beside")
+        assert graft_says(at, "$spot/donor.bin", at, "$spot/base.bin").contains("is there already")
+        assert file_mark(out)? is .None && file_mark("$out.tmp")? is .None
+        assert graft_says(at, "$spot/donor.bin", out, "$spot/base.bin") == ""
+        assert graft_says(at, "$spot/donor.bin", out, "$spot/base.bin").contains("is there already")
+        for i in 0..names.len() { assert std.sys.Fs.read("$spot/${names[i]}")? == was[i] }
+        // An engine that begins with it knows all five, and what has happened to the first one while nobody was there.
+        let now = calm_live()
+        assert now.load_files(out) is .Some
+        let .Some(folder) = now.open_cold(out) else { assert false; return }
+        defer { folder.close() }
+        assert now.market.count() == 5 && now.market.cold.len() == 2 && now.market.slot == live.market.slot && now.market.now == live.market.now
+        for n in 1u64..6 {
+            let .Some(i) = now.market.place_of(synth_key(n, 0xc0)) else { assert false; return }
+            let c: view Coin = now.market.coins[i]
+            assert c.trades.len() == (if n == 1 { 2 } else { 1 }) && c.holes.len() == 0 && c.whole && c.maker == who(if n == 4 { 3 } else { 2 })
+        }
+        assert now.market.cold.lost == 0
+    }
+}
+
+test "where the other one has lost a coin before its end, its word goes only so far" {
+    let story = tale()
+    let all = calm_live()
+    tale_hear(mut all, story, 0, TALE_FROM)
+    tale_clock(mut all, TALE_FROM - 1)
+    let base = all.market.snapshot()
+    let (live, donor) = (tale_engine(base), tale_engine(base))
+    tale_back(mut donor, story, TALE_FROM)
+    tale_hear(mut donor, story, TALE_FROM, 4_000)
+    tale_clock(mut donor, 3_999)
+    donor.market.was_at = donor.market.now
+    donor.market.was_slot = donor.market.slot
+    donor.market.lose_all()
+    tale_clock(mut donor, TALE_END - 1)
+    tale_back(mut live, story, TALE_BACK)
+    tale_hear(mut live, story, TALE_BACK, TALE_LAST)
+    tale_clock(mut live, TALE_LAST)
+    tale_hear(mut all, story, TALE_FROM, TALE_LAST)
+    let _ = live.market.graft(tale_again(donor.market), TALE_ZERO + TALE_FROM - 1)?
+    let (.Some(i), .Some(k)) = (live.market.find(tale_coin(0)), all.market.find(tale_coin(0))) else { assert false; return }
+    let holes = live.market.coins[i].holes.clone()
+    assert holes.len() == 1 && holes[0].from.to_u64() == TALE_ZERO + 3_999 && holes[0].to.to_u64() == TALE_ZERO + TALE_BACK
+    assert !live.market.coins[i].whole
+    for (from, to) in [(0u64, 4_000u64), (TALE_BACK, TALE_LAST)] {
+        assert bars_differ(tale_bars(live.market.coins[i].seconds, from, to), tale_bars(all.market.coins[k].seconds, from, to)) == ""
+    }
+    assert tale_bars(live.market.coins[i].seconds, 4_000, TALE_BACK).len() == 0
+}
+
+test "a coin that is priced in something else by now stays as it is, and one of which not all transfers are known says nothing of its holders" {
+    let t = tale_told(tale(), TALE_BACK)
+    let live = tale_again(t.live.market)
+    let (i, k) = (live.find(tale_coin(0)) ?? 0, live.find(tale_coin(2)) ?? 0)
+    live.coins[i].quote = who(77)
+    let n: u32 = 0
+    while live.coins[k].transfers.len() < live.coin_transfers_max { live.coins[k].transfers.push(CoinTransfer { from: n % 3, to: n % 3 + 1, amount: 0, slot: 1 }); n += 1 }
+    let was = tale_again(live)
+    let done = live.graft(tale_again(t.donor.market), TALE_ZERO + TALE_FROM - 1)?
+    assert done.left == 1 && done.joined == 2 && done.fresh == 1
+    assert tale_differs(live, was, tale_coin(0)) == ""
+    let c: view Coin = live.coins[live.find(tale_coin(2)) ?? 0]
+    let d: view Coin = t.all.market.coins[t.all.market.find(tale_coin(2)) ?? 0]
+    assert !c.whole && c.traded == d.traded && bars_differ(c.minutes, d.minutes) == ""
+}
