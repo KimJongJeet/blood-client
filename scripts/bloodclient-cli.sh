@@ -32,7 +32,7 @@ Commands:
   replay [--test]                Run Blood SVM sBPF replay binary (or --test to run svm/blood.sh test)
   state                          Boot blood-state Level 3 NVMe engine
   edge                           Boot blood-edge Push-Edge & Regional Write-Relay
-  bench [URL] [--runs N]         Run reproducible RPC & /v1 latency benchmark (default: https://rpc.bloodclient.app)
+  bench [URL] [--runs N]         Run reproducible RPC & /v1 latency benchmark (default: https://node.bloodclient.app/state/rpc)
   amm-verify [--rpc URL]         Build Blood AMM sBPF v3 ELF and sha256-verify against mainnet program
   status [--local]               Print live /state/health, /live, /schedule, and optional /edge/health summary
   healthcheck                    Probe local state/edge/node health endpoints (used by Docker HEALTHCHECK)
@@ -43,7 +43,7 @@ Key Environment Variables:
   BLOOD_SVM_BIN                  Path to compiled Blood SVM binary (default: auto-detected)
   BLOOD_STATE_BIN                Path to blood-state binary (default: auto-detected)
   BLOOD_EDGE_BIN                 Path to blood-edge binary (default: auto-detected)
-  STATE_URL                      State/RPC base URL for status (default: https://rpc.bloodclient.app)
+  STATE_URL                      State/RPC base URL for status (default: https://node.bloodclient.app)
   NODE_URL                       Node feed base URL for status (default: https://node.bloodclient.app)
   EDGE_URL                       Optional blood-edge base URL for status
   RPC_URL                        Mainnet RPC URL for bench or amm-verify
@@ -346,7 +346,7 @@ cmd_bench() {
   need_cmd awk
   need_cmd sort
 
-  local target="${RPC_URL:-https://rpc.bloodclient.app}"
+  local target="${RPC_URL:-https://node.bloodclient.app/state/rpc}"
   local runs=10
 
   while [[ $# -gt 0 ]]; do
@@ -384,7 +384,8 @@ cmd_bench() {
   bench_probe "POST getHealth" "POST" "${base}" '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' "${runs}"
   bench_probe "POST getSlot" "POST" "${base}" '{"jsonrpc":"2.0","id":2,"method":"getSlot"}' "${runs}"
   bench_probe "POST getLatestBlockhash" "POST" "${base}" '{"jsonrpc":"2.0","id":3,"method":"getLatestBlockhash","params":[{"commitment":"processed"}]}' "${runs}"
-  bench_probe "GET /v1/slot" "GET" "${base}/v1/slot" "" "${runs}"
+  # The short answers stand beside the JSON-RPC address, not below it.
+  bench_probe "GET /v1/slot" "GET" "${base%/rpc}/v1/slot" "" "${runs}"
 }
 
 cmd_amm_verify() {
@@ -419,7 +420,7 @@ fetch_json() {
 cmd_status() {
   need_cmd curl
 
-  local state_url="${STATE_URL:-https://rpc.bloodclient.app}"
+  local state_url="${STATE_URL:-https://node.bloodclient.app}"
   local node_url="${NODE_URL:-https://node.bloodclient.app}"
   local edge_url="${EDGE_URL:-}"
 
