@@ -159,7 +159,7 @@ pub fn Market.hear_funders(mut m: Market, store: Store, t: Transaction, raw: [u8
         if fi >= t.signers || fi >= key_cap || ti >= key_cap || !writes[fi] || !writes[ti] { continue }
         let (from, to) = (keys[fi], keys[ti])
         if from == to || from == SYSTEM || is_ignored_funder_dest(store, to) { continue }
-        m.funders.record(to, from, lamports, now_u32, m.slot)
+        m.fund(to, from, lamports, now_u32, m.slot)
     }
 }
 

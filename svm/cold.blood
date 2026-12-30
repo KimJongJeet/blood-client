@@ -1,0 +1,951 @@
+/// Coins that nobody has traded for a day lie on the disk, whole, with their candles, trades and holders. In memory there stays a line about each of
+/// them: its address and its name, who made it, who has met it, and where it lies. Whoever trades one, moves some of it or asks for it has it read
+/// back, and from then on it is a coin like any other. So nobody has to say how many coins there may be: a million of them take 16 GB on the disk and
+/// a third of one in memory. The same goes for who gave a wallet its first SOL, but for the last ones that did.
+///
+/// They lie in the folder `market.cold` beside the market file. Every engine begins files of its own there, whose name is the time when it began:
+/// `N.coins`, `N.lines` with a line about each of those, and `N.funders`. They are only ever added to, and the market file says how much of each belongs
+/// to it. So every copy of a market file stays whole, however old it is, as long as it has the folder beside it: what was put away after it was written
+/// is not there for it, and in it that coin is still among the others.
+///
+/// The market itself touches no file. What it puts away waits in memory until `ColdFiles.flush` has written it, and it reads through maps of the files.
+namespace svm
+
+/// For how many seconds nobody has traded a coin that is put away. No list on the site goes back further than a day.
+pub const COLD_AFTER: u64 = 93_600
+/// For how many seconds one stays that somebody has asked for.
+pub const COLD_ASKED: u64 = 3_600
+/// How often the quiet coins are looked for, in seconds, and how many are put away behind one block.
+priv const COLD_EVERY: u64 = 60
+priv const COLD_ONCE: u64 = 200
+/// So much may wait in memory before it is written, and with twice as much nothing more is put away.
+pub const COLD_WAITS: u64 = 8 * 1024 * 1024
+/// How many coins come back at once for somebody who asks what a wallet has met.
+priv const COLD_MET_MOST: u64 = 300
+/// How many coins that have come back wait at the most for somebody to ask what they cost now.
+priv const COLD_WOKEN_MOST: u64 = 10_000
+/// How many of the last wallets that got their first SOL stay in memory.
+pub const COLD_FUNDERS_NEAR: u64 = 100_000
+/// A line has at least so many bytes behind its length.
+priv const COLD_LINE_LEAST: u64 = 95
+/// A wallet's first SOL: `SAVE_FUNDER_BYTES`, and which one before it came from the same wallet.
+pub const COLD_FUNDER_BYTES: u64 = 88
+
+/// What the marks of a line say: what the coin trades against, whether it is in a pool, and whether it has no curve.
+priv const COLD_IN_SOL: u8 = 1
+priv const COLD_IN_USDC: u8 = 2
+priv const COLD_BONDED: u8 = 4
+priv const COLD_NO_CURVE: u8 = 8
+
+/// What is known of a coin that lies on the disk.
+@derive(Copy)
+pub struct ColdLine {
+    mint: Key
+    /// Where it lies: from this byte on in the file with this number, how long it is, and a sum over all of it.
+    at: u64
+    sum: u64
+    file: u32
+    size: u32
+    /// Pieces of the addresses of its curve and its pool. 0 if it has none.
+    curve: u32
+    pool: u32
+    /// When it was made and when it was last traded, in seconds, and what all of it was worth, in whole coins of what it trades against.
+    made: u32
+    heard: u32
+    worth: f32
+    marks: u8
+    /// When its price was last true, and in which slot. How many times blocks had been missing by then, if it was followed: as long as that is so still,
+    /// nobody has traded it, or it would have come back.
+    known_at: u64
+    known_slot: u64
+    gaps: u64 = NO_PLACE
+    /// Where its name begins in `Cold.names`, and its wallets in `Cold.purses`.
+    name: u64 = 0
+    purse: u64 = 0
+}
+
+/// The files of one engine: their number, how much of each belongs to this market, how many funders lie in the files before them, and the maps to read
+/// them through.
+pub struct ColdFile {
+    number: u32
+    coins: u64 = 0
+    lines: u64 = 0
+    funders: u64 = 0
+    first: u64 = 0
+    coin_map: Option<std.SharedRwHandle> = .None
+    funder_map: Option<std.SharedRwHandle> = .None
+}
+
+pub struct Cold {
+    lines: Vec<ColdLine>
+    index: std.SecureMap<Key, u32>
+    /// How many of the lines are in the files.
+    written: u64 = 0
+    /// Pieces of the addresses of their makers, in the order of `lines`: whoever looks for one goes through all of them.
+    makers: Vec<u64>
+    /// All tickers and names in small letters, each behind a mark, in the order of `lines`. Then pieces of the addresses of all wallets.
+    names: Vec<u8>
+    purses: Vec<u32>
+    /// The oldest first. If `own` is true, the last one is ours, and what is put away goes there. If not, nothing is put away.
+    files: Vec<ColdFile>
+    own: bool
+    /// Whether the last attempt to write has failed.
+    stuck: bool = false
+    /// What has not been written yet, of all three files.
+    coins_wait: Vec<u8>
+    lines_wait: Vec<u8>
+    funders_wait: Vec<u8>
+    /// How many funders there are, where each wallet stands among them, and the last one of each that gave.
+    funders: u64
+    got: Tags
+    gave: Tags
+    /// Coins that nobody has traded for long, as they were found last, and when that was.
+    due: Vec<Key>
+    looked: u64
+    /// Coins that have come back and whose price of now nobody knows.
+    woken: Vec<Key>
+    /// How many have been put away and have come back since the engine began, and how many could not be read any more.
+    away: u64
+    back: u64
+    lost: u64
+}
+
+pub fn Cold.new(secret: std.crypto.SipKey) -> Cold {
+    Cold {
+        lines: [], index: std.SecureMap.with_key(secret), makers: [], names: [], purses: [], files: [], own: false, coins_wait: [], lines_wait: [], funders_wait: [],
+        funders: 0, got: Tags.new(secret), gave: Tags.new(secret), due: [], looked: 0, woken: [], away: 0, back: 0, lost: 0,
+    }
+}
+
+/// How many coins lie on the disk.
+pub fn Cold.len(c: Cold) -> u64 { c.index.len() }
+
+pub fn Cold.has(c: Cold, mint: Key) -> bool { c.index.len() > 0 && c.index.contains(mint) }
+
+/// Whether it is a coin of pump.fun that lies on the disk.
+pub fn Cold.has_curve(c: Cold, mint: Key) -> bool {
+    if c.index.len() == 0 { return false }
+    let .Some(at) = c.index.get_cloned(mint) else { return false }
+    c.lines[at.to_u64()].marks & COLD_NO_CURVE == 0
+}
+
+/// How much waits to be written.
+pub fn Cold.waits(c: Cold) -> u64 { c.coins_wait.len() + c.lines_wait.len() + c.funders_wait.len() }
+
+/// Whether every coin that has been put away is in the files.
+pub fn Cold.whole(c: Cold) -> bool { c.written == c.lines.len() }
+
+/// Whether there is a place for coins but in memory.
+pub fn Cold.takes(c: Cold) -> bool { c.own && !c.stuck }
+
+/// Whether anything lies on the disk.
+pub fn Cold.any(c: Cold) -> bool {
+    for i in 0..c.files.len() { if c.files[i].bytes() > 0 { return true } }
+    false
+}
+
+/// A few bytes out of the middle of an address: at its ends people wish for letters.
+priv fn cold_piece(one: Key) -> u32 { std.bytes.load_u32_le(one.bytes, 12) }
+
+priv fn cold_long_piece(one: Key) -> u64 { std.bytes.load_u64_le(one.bytes, 12) }
+
+/// Adds a ticker or a name to the list of all names. The letters below 4 are the marks between them.
+priv fn cold_name(mut names: Vec<u8>, mark: u8, text: [u8]) {
+    names.push(mark)
+    for b in text { names.push(if b < 4 { ' ' } else { page_low(b) }) }
+}
+
+/// Takes a line in. An older one about the same coin does not count any more.
+priv fn Cold.add(mut c: Cold, line: ColdLine, maker: u64, symbol: [u8], name: [u8], purses: [u32]) {
+    let one = line
+    one.name = c.names.len()
+    one.purse = c.purses.len()
+    cold_name(mut c.names, 1, symbol)
+    cold_name(mut c.names, 2, name)
+    c.names.push(3)
+    for purse in purses { c.purses.push(purse) }
+    c.index.insert(one.mint, c.lines.len().to_u32())
+    c.lines.push(one)
+    c.makers.push(maker)
+}
+
+/// Whether the line at `at` still counts: its coin has not come back since, and there is no newer one about it.
+priv fn Cold.counts(c: Cold, at: u64) -> bool { (c.index.get_cloned(c.lines[at].mint) ?? std.u32.MAX) == at.to_u32() }
+
+priv fn push_line(mut out: Vec<u8>, l: ColdLine, maker: u64, symbol: [u8], name: [u8], purses: [u32]) {
+    out.push_u32_le((COLD_LINE_LEAST + symbol.len() + name.len() + purses.len() * 4).to_u32())
+    out.push_bytes(l.mint.bytes)
+    out.push_u64_le(l.at)
+    out.push_u64_le(l.sum)
+    out.push_u32_le(l.file)
+    out.push_u32_le(l.size)
+    out.push_u64_le(maker)
+    out.push_u32_le(l.curve)
+    out.push_u32_le(l.pool)
+    out.push_u32_le(l.made)
+    out.push_u32_le(l.heard)
+    out.push_u32_le(l.worth.to_bits())
+    out.push(l.marks)
+    out.push_u32_le(l.known_at.to_u32())
+    out.push_u32_le(l.known_slot.to_u32())
+    out.push(symbol.len().to_u8())
+    out.push_bytes(symbol)
+    out.push(name.len().to_u8())
+    out.push_bytes(name)
+    for one in purses { out.push_u32_le(one) }
+}
+
+/// Takes in the lines of a file, the oldest first. `false` if something in it is none; what comes before that is taken in.
+pub fn Cold.learn(mut c: Cold, bytes: [u8]) -> bool {
+    let r = std.bytes.Reader.new(bytes)
+    while r.remaining() > 0 {
+        let .Some(size) = r.u32_le() else { return false }
+        let .Some(raw) = r.take(size.to_u64()) else { return false }
+        if c.learn_line(raw) is .None { return false }
+    }
+    true
+}
+
+priv fn Cold.learn_line(mut c: Cold, raw: [u8]) -> Option<()> {
+    let r = std.bytes.Reader.new(raw)
+    let mint = key_at(r.take(32)?, 0)
+    let (at, sum, file, size) = (r.u64_le()?, r.u64_le()?, r.u32_le()?, r.u32_le()?)
+    let (maker, curve, pool) = (r.u64_le()?, r.u32_le()?, r.u32_le()?)
+    let (made, heard, worth, marks) = (r.u32_le()?, r.u32_le()?, std.f32.from_bits(r.u32_le()?), r.u8()?)
+    let (known_at, known_slot) = (r.u32_le()?.to_u64(), r.u32_le()?.to_u64())
+    let short = r.u8()?.to_u64()
+    let symbol = r.pos()
+    let _ = r.take(short)?
+    let long = r.u8()?.to_u64()
+    let name = r.pos()
+    let _ = r.take(long)?
+    if r.remaining() % 4 != 0 || !worth.is_finite() { return .None }
+    let purses: Vec<u32> = Vec.with_capacity(r.remaining() / 4)
+    while r.remaining() > 0 { purses.push(r.u32_le()?) }
+    c.add(ColdLine { mint, at, sum, file, size, curve, pool, made, heard, worth, marks, known_at, known_slot }, maker, raw[symbol..symbol + short], raw[name..name + long], purses)
+    .Some(())
+}
+
+/// Copies a piece out of one of the files, or out of what waits behind it. `None` if it is not there.
+priv fn cold_copy(map: Option<std.SharedRwHandle>, long: u64, wait: [u8], at: u64, size: u64) -> Option<Vec<u8>> {
+    if at >= long {
+        let from = at - long
+        return if from + size <= wait.len() { .Some(wait[from..from + size].to_vec()) } else { .None }
+    }
+    let pin = map?.try_pin()?
+    let raw: Vec<u8> = Vec.filled(size, 0u8)
+    let got = pin.copy_out(at, mut raw)
+    pin.release()
+    if got == size { .Some(move raw) } else { .None }
+}
+
+/// The bytes of a coin that was put away. `None` if they are not there, or are not what they were.
+priv fn Cold.read(c: Cold, line: ColdLine) -> Option<Vec<u8>> {
+    let none: Vec<u8> = []
+    for i in 0..c.files.len() {
+        if c.files[i].number != line.file { continue }
+        let ours = c.own && i + 1 == c.files.len()
+        let raw = cold_copy(c.files[i].coin_map, c.files[i].coins, if ours { c.coins_wait } else { none }, line.at, line.size.to_u64())?
+        return if std.hash.xxh64(raw, 0) == line.sum { .Some(move raw) } else { .None }
+    }
+    .None
+}
+
+/// Whether we have a coin, on the disk or not.
+pub fn Market.knows(m: Market, mint: Key) -> bool { m.index.contains(mint) || m.cold.has(mint) }
+
+/// How many coins there are.
+pub fn Market.count(m: Market) -> u64 { m.coins.len() + m.cold.len() }
+
+/// The place of a coin. If it lies on the disk, it comes back first.
+pub fn Market.place_of(mut m: Market, mint: Key) -> Option<u64> {
+    if m.index.get_cloned(mint) is .Some(place) { return .Some(place) }
+    if m.cold.index.len() == 0 { return .None }
+    let at = m.cold.index.get_cloned(mint)?
+    m.fetch(at.to_u64(), true)
+}
+
+/// The place of the coin whose curve or pool an account is, or what lies in there, as `store` has it.
+pub fn Market.place_by(mut m: Market, store: Store, one: Key) -> Option<u64> {
+    if m.spots.get_cloned(one) is .Some(place) { return .Some(place) }
+    let at = store.place(one)
+    if at == NO_PLACE { return .None }
+    let a: view Account = store.kept[at].account
+    let (mint, spot) = if a.owner == POOLS {
+        if a.data.len() < 107 { return .None }
+        (key_at(a.data, 43), one)
+    } else {
+        let h = read_holding(a.owner, a.data)?
+        if m.spots.get_cloned(h.1) is .Some(place) { return .Some(place) }
+        (h.0, h.1)
+    }
+    if m.cold.index.len() == 0 { return .None }
+    let line = m.cold.lines[m.cold.index.get_cloned(mint)?.to_u64()]
+    if cold_piece(spot) != line.curve && cold_piece(spot) != line.pool { return .None }
+    let _ = m.place_of(mint)?
+    m.spots.get_cloned(spot)
+}
+
+/// Brings the coin back that the line at `at` is about. `both`: and the one that it trades against, for without that nobody knows what it costs.
+priv fn Market.fetch(mut m: Market, at: u64, both: bool) -> Option<u64> {
+    let line = m.cold.lines[at]
+    let _ = m.cold.index.remove(line.mint)
+    let read: Option<Coin> = if m.cold.read(line) is .Some(raw) { cold_coin(raw, m.secret, m.keeps()) } else { .None }
+    let .Some(c) = move read else { m.cold.lost += 1; return .None }
+    if c.mint != line.mint { m.cold.lost += 1; return .None }
+    m.cold.back += 1
+    c.line = at
+    c.asked = m.now
+    if c.parts.len() > 0 { c.moved = std.num.max(m.slot, 1) }
+    c.followed = line.gaps == m.gaps
+    c.known_at = line.known_at
+    c.known_slot = line.known_slot
+    if !c.followed && c.parts.len() > 0 && m.cold.woken.len() < COLD_WOKEN_MOST { m.cold.woken.push(c.mint) }
+    let place = m.coins.len()
+    let quote = c.quote
+    m.index.insert(c.mint, place)
+    if c.curve != SYSTEM { m.spots.insert(c.curve, place) }
+    if c.pool is .Some(pool) { m.spots.insert(pool, place) }
+    m.coins.push(move c)
+    if both { m.warm_quote(quote) }
+    .Some(place)
+}
+
+/// What a coin trades against is not put away as long as that one is here.
+pub fn Market.warm_quote(mut m: Market, quote: Key) {
+    if quote == WRAPPED || quote == USDC { return }
+    if m.index.get_cloned(quote) is .Some(place) { m.coins[place].asked = m.now; return }
+    if m.cold.has(quote) { if m.cold.index.get_cloned(quote) is .Some(at) { let _ = m.fetch(at.to_u64(), false) } }
+}
+
+/// How much of a coin is kept.
+priv fn Market.keeps(m: Market) -> Scale {
+    let s = Scale.standard()
+    s.coin_seconds_max = m.coin_seconds_max
+    s.coin_minutes_max = m.coin_minutes_max
+    s.coin_hours_max = m.coin_hours_max
+    s.coin_wallets_max = m.coin_wallets_max
+    s.coin_trades_max = m.coin_trades_max
+    s.coin_transfers_max = m.coin_transfers_max
+    s
+}
+
+/// Puts coins away that nobody has traded for long, and those that have been quiet for the longest if there are too many. Between two blocks only: the
+/// places of others change with it.
+pub fn Market.chill(mut m: Market) {
+    if !m.cold.takes() || m.cold.waits() >= COLD_WAITS * 2 { return }
+    if m.cold.due.len() == 0 {
+        if m.now < m.cold.looked + COLD_EVERY { return }
+        m.cold.looked = m.now
+        m.find_quiet()
+    }
+    for _ in 0..COLD_ONCE {
+        let .Some(mint) = m.cold.due.try_pop() else { return }
+        let .Some(place) = m.index.get_cloned(mint) else { continue }
+        if m.coins[place].rests(m.now) || m.coins.len() > m.coins_max && m.coins[place].open_at == 0 { m.put_away(place) }
+    }
+}
+
+/// Whether nobody has traded the coin for long or asked for it, and nothing about it is open.
+priv fn Coin.rests(c: Coin, now: u64) -> bool { c.open_at == 0 && std.num.max(c.heard, c.made) + COLD_AFTER <= now && c.asked + COLD_ASKED <= now }
+
+/// Writes down which coins are to be put away, the quietest last. If there are too many, all may be but the young ones.
+priv fn Market.find_quiet(mut m: Market) {
+    // Without the coin that others trade against, nobody knows what those cost.
+    let bases: std.SecureMap<Key, bool> = std.SecureMap.with_key(m.secret)
+    for i in 0..m.coins.len() { if m.coins[i].quote != WRAPPED && m.coins[i].quote != USDC { bases.insert(m.coins[i].quote, true) } }
+    let full = m.coins.len() > m.coins_max
+    let quiet: Vec<(u64, u64)> = []
+    for i in 0..m.coins.len() {
+        let c: view Coin = m.coins[i]
+        if (c.rests(m.now) || full && c.heard + COIN_YOUNG < m.now) && !bases.contains(c.mint) { quiet.push((c.heard, i)) }
+    }
+    quiet.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
+    for one in quiet { m.cold.due.push(m.coins[one.1].mint) }
+}
+
+/// Takes a coin out of the list. The last one takes its place.
+priv fn Market.take_out(mut m: Market, place: u64) -> Option<Coin> {
+    let out: Option<Coin> = try { .Some(m.coins.swap_remove(place)?) } catch { std.NotFound { .. } => .None }
+    let .Some(gone) = move out else { return .None }
+    let _ = m.index.remove(gone.mint)
+    if gone.curve != SYSTEM { let _ = m.spots.remove(gone.curve) }
+    if gone.pool is .Some(pool) { let _ = m.spots.remove(pool) }
+    if place < m.coins.len() {
+        m.index.insert(m.coins[place].mint, place)
+        if m.coins[place].curve != SYSTEM { m.spots.insert(m.coins[place].curve, place) }
+        if m.coins[place].pool is .Some(pool) { m.spots.insert(pool, place) }
+    }
+    .Some(move gone)
+}
+
+/// Puts one coin away.
+priv fn Market.put_away(mut m: Market, place: u64) {
+    let (known_at, known_slot) = m.true_at(place)
+    let .Some(c) = m.take_out(place) else { return }
+    // They are about the blocks of now, and would make every copy another one.
+    c.moved = 0
+    c.checked = 0
+    let raw = cold_bytes(c, m.keeps())
+    let sum = std.hash.xxh64(raw, 0)
+    let gaps = if c.followed { m.gaps } else { NO_PLACE }
+    m.cold.away += 1
+    if c.line < m.cold.lines.len() {
+        if m.cold.lines[c.line].mint == c.mint && m.cold.lines[c.line].sum == sum && m.cold.lines[c.line].size.to_u64() == raw.len() {
+            // Somebody has looked at it, and nothing else has happened to it since it was read.
+            m.cold.lines[c.line].known_at = known_at
+            m.cold.lines[c.line].known_slot = known_slot
+            m.cold.lines[c.line].gaps = gaps
+            m.cold.index.insert(c.mint, c.line.to_u32())
+            return
+        }
+    }
+    let marks: u8 = if c.quote == WRAPPED { COLD_IN_SOL } else if c.quote == USDC { COLD_IN_USDC } else { 0 }
+    let pool: u32 = 0
+    if c.pool is .Some(one) { marks = marks | COLD_BONDED; pool = cold_piece(one) }
+    if c.curve == SYSTEM { marks = marks | COLD_NO_CURVE }
+    let worth = (c.price * (c.supply.to_f64() / c.small)).to_f32()
+    let last = m.cold.files.len() - 1
+    let line = ColdLine {
+        mint: c.mint, at: m.cold.files[last].coins + m.cold.coins_wait.len(), sum, file: m.cold.files[last].number, size: raw.len().to_u32(),
+        curve: if c.curve == SYSTEM { 0 } else { cold_piece(c.curve) }, pool, made: c.made.to_u32(), heard: c.heard.to_u32(),
+        worth: if worth.is_finite() { worth } else { 0.0 }, marks, known_at, known_slot, gaps,
+    }
+    m.cold.coins_wait.push_bytes(raw)
+    let purses: Vec<u32> = Vec.with_capacity(c.wallets.len())
+    for i in 0..c.wallets.len() { if !c.is_market(c.wallets[i].key) { purses.push(cold_piece(c.wallets[i].key)) } }
+    let (symbol, name) = (std.bytes.of_str(c.symbol), std.bytes.of_str(c.name))
+    let (short, long) = (less(symbol.len(), 255), less(name.len(), 255))
+    push_line(mut m.cold.lines_wait, line, cold_long_piece(c.maker), symbol.view_of()[0..short], name.view_of()[0..long], purses)
+    m.cold.add(line, cold_long_piece(c.maker), symbol.view_of()[0..short], name.view_of()[0..long], purses)
+}
+
+/// A coin as it lies in the file: written like a market file of this version, and then the stretches of time without us.
+priv fn cold_bytes(c: Coin, s: Scale) -> Vec<u8> {
+    let bars = c.seconds.len() + c.minutes.len() + c.hours.len()
+    let out = std.bytes.Bytes.with_capacity(1_024 + bars * SAVE_BAR_BYTES + c.wallets.len() * SAVE_WALLET_BYTES + c.trades.len() * SAVE_TRADE_BYTES + c.transfers.len() * SAVE_TRANSFER_BYTES)
+    out.push_u32_le(SAVE_VERSION)
+    save_coin(mut out, c, s.coin_seconds_max, s.coin_minutes_max, s.coin_hours_max, s.coin_wallets_max, s.coin_trades_max, s.coin_transfers_max)
+    save_holes(mut out, c.holes)
+    out.into_vec()
+}
+
+priv fn cold_coin(raw: [u8], secret: std.crypto.SipKey, s: Scale) -> Option<Coin> {
+    let r = std.bytes.Reader.new(raw)
+    let version = r.u32_le()?
+    if version != SAVE_VERSION { return .None }
+    let c = load_coin(mut r, secret, version, s)?
+    c.holes = load_holes(mut r)?
+    if r.remaining() != 0 { return .None }
+    .Some(move c)
+}
+
+/// Brings back what a page is going to be about, so that it finds those coins among the others.
+pub fn Market.warm(mut m: Market, store: Store, path: [u8]) {
+    if m.cold.index.len() == 0 { return }
+    let parts = page_parts(path)
+    if parts.len() < 3 || !parts[0].view_of().eq(b"market") { return }
+    let what: [u8] = parts[1]
+    if what.eq(b"of") { for mint in page_mints(path) { let _ = m.place_of(mint) }; return }
+    if what.eq(b"find") {
+        if page_key(parts[2]) is .Some(mint) { let _ = m.place_of(mint) } else { m.warm_named(page_sought(parts[2])) }
+        return
+    }
+    if what.eq(b"maker") { if page_key(parts[2]) is .Some(maker) { m.warm_made(maker) }; return }
+    if !what.eq(b"explorer") && !what.eq(b"rpc") { if page_key(parts[2]) is .Some(mint) { let _ = m.place_of(mint) }; return }
+    if parts.len() < 4 { return }
+    let .Some(one) = page_key(parts[3]) else { return }
+    if m.place_of(one) is .Some(_) || m.place_by(store, one) is .Some(_) { return }
+    let sub: [u8] = parts[2]
+    if sub.eq(b"address") || sub.eq(b"tokens") || sub.eq(b"balance") && rpc_path_wants_tokens(path) { m.warm_met(one) }
+}
+
+/// What all of the coin was worth, in dollars of now, as far as anybody knows.
+priv fn Market.cold_worth(m: Market, at: u64) -> f64 {
+    let line = m.cold.lines[at]
+    line.worth.to_f64() * (if line.marks & COLD_IN_SOL != 0 { m.sol } else if line.marks & COLD_IN_USDC != 0 { 1.0 } else { 0.0 })
+}
+
+/// The coins whose ticker or name fits best, as `page_find` reckons it.
+priv fn Market.warm_named(mut m: Market, sought: [u8]) {
+    if sought.len() == 0 { return }
+    for b in sought { if b < 4 { return } }
+    let scores: Vec<(f64, u64)> = []
+    if sought.len() == 1 {
+        // One letter is in nearly every name. Those that are nothing else are looked for.
+        m.score_named([1, sought[0], 2], 1, mut scores)
+        m.score_named([2, sought[0], 3], 1, mut scores)
+    } else { m.score_named(sought, 0, mut scores) }
+    m.warm_lines(page_best(scores, PAGE_FOUND))
+}
+
+/// Adds the coins with this piece among their names, and how well it fits. `skip`: with how many marks the piece begins.
+priv fn Market.score_named(m: Market, piece: [u8], skip: u64, mut scores: Vec<(f64, u64)>) {
+    let names: [u8] = m.cold.names
+    let (from, last, best) = (0u64, NO_PLACE, 0u64)
+    while from < names.len() {
+        let found = std.bytes.find(names, from, names.len(), piece)
+        if found >= names.len() { break }
+        from = found + 1
+        let at = found + skip
+        // A name begins behind the mark before it, and the first one of a line is the ticker.
+        let mark = at - 1
+        while names[mark] > 3 { mark -= 1 }
+        let end = found + piece.len()
+        let fits: u64 = (if mark + 1 < at { 1 } else if skip > 0 || end < names.len() && names[end] < 4 { 3 } else { 2 }) * (if names[mark] == 1 { 2 } else { 1 })
+        let line = m.cold.line_of_name(at)
+        if line == last { if fits <= best { continue }; let _ = scores.try_pop() } else if !m.cold.counts(line) { continue }
+        last = line
+        best = fits
+        scores.push((fits.to_f64() * 1_000_000_000_000.0 + std.f64.min(m.cold_worth(line), 900_000_000_000.0) + 1.0, line))
+    }
+}
+
+/// The line that the letter at `at` among the names belongs to.
+priv fn Cold.line_of_name(c: Cold, at: u64) -> u64 { c.lines.view_of().partition_point(|one: ColdLine| -> bool { one.name <= at }) - 1 }
+
+/// The line that the wallet at `at` among them belongs to. A coin that nobody has met begins where the next one does.
+priv fn Cold.line_of_purse(c: Cold, at: u64) -> u64 { c.lines.view_of().partition_point(|one: ColdLine| -> bool { one.purse <= at }) - 1 }
+
+/// The coins of a maker that are worth the most.
+priv fn Market.warm_made(mut m: Market, maker: Key) {
+    let piece = cold_long_piece(maker)
+    let scores: Vec<(f64, u64)> = []
+    for i in 0..m.cold.makers.len() { if m.cold.makers[i] == piece && m.cold.counts(i) { scores.push((m.cold_worth(i) + 1.0, i)) } }
+    m.warm_lines(page_best(scores, PAGE_MAKER * 2))
+}
+
+/// How many coins of a maker lie on the disk, how many of those have moved to a pool, and how many he made since `since`.
+pub fn Market.made_cold(m: Market, maker: Key, since: u64) -> (u64, u64, u64) {
+    let piece = cold_long_piece(maker)
+    let (all, bonded, young) = (0u64, 0u64, 0u64)
+    for i in 0..m.cold.makers.len() {
+        if m.cold.makers[i] != piece || !m.cold.counts(i) { continue }
+        let line = m.cold.lines[i]
+        if line.marks & COLD_NO_CURVE != 0 { continue }
+        all += 1
+        if line.marks & COLD_BONDED != 0 { bonded += 1 }
+        if line.made > 0 && line.made.to_u64() >= since { young += 1 }
+    }
+    (all, bonded, young)
+}
+
+/// The coins that a wallet has met, those that were traded last first.
+priv fn Market.warm_met(mut m: Market, who: Key) {
+    let piece = cold_piece(who)
+    let scores: Vec<(f64, u64)> = []
+    let from: u64 = 0
+    let all = m.cold.purses.len()
+    while from < all {
+        // In steps, so that it goes as fast as memory can be read.
+        let to = less(from + 256, all)
+        let found: u64 = 0
+        for one in m.cold.purses.view_of()[from..to] { found += if one == piece { 1 } else { 0 } }
+        if found > 0 {
+            for i in from..to {
+                if m.cold.purses[i] != piece { continue }
+                let line = m.cold.line_of_purse(i)
+                if m.cold.counts(line) { scores.push((m.cold.lines[line].heard.to_f64() + 1.0, line)) }
+            }
+        }
+        from = to
+    }
+    m.warm_lines(page_best(scores, COLD_MET_MOST))
+}
+
+priv fn Market.warm_lines(mut m: Market, list: [u64]) { for at in list { if m.cold.counts(at) { let _ = m.fetch(at, true) } } }
+
+/// For the state page: how many coins are in memory and how many on the disk, how many bytes lie there, how many wait to be written, and how many coins
+/// have gone and come back.
+pub fn Market.cold_text(m: Market) -> str {
+    let bytes: u64 = 0
+    for i in 0..m.cold.files.len() { bytes += m.cold.files[i].coins + m.cold.files[i].lines + m.cold.files[i].funders }
+    ",\"warm\":${m.coins.len()},\"cold\":${m.cold.len()},\"coldBytes\":$bytes,\"coldWaits\":${m.cold.waits()},\"coldAway\":${m.cold.away},\"coldBack\":${m.cold.back},\"coldLost\":${m.cold.lost}"
+}
+
+/// Everything about the files has been read. Lines that do not count any more are forgotten, and so are those about coins that are in memory.
+pub fn Market.cold_learned(mut m: Market) {
+    m.cold.written = m.cold.lines.len()
+    if m.cold.lines.len() == 0 { return }
+    for i in 0..m.coins.len() { let _ = m.cold.index.remove(m.coins[i].mint) }
+    if m.cold.index.len() == m.cold.lines.len() { return }
+    let had = std.mem.replace(mut m.cold.lines, [])
+    let makers = std.mem.replace(mut m.cold.makers, [])
+    let names = std.mem.replace(mut m.cold.names, [])
+    let purses = std.mem.replace(mut m.cold.purses, [])
+    let index = std.mem.replace(mut m.cold.index, std.SecureMap.with_key(m.secret))
+    for i in 0..had.len() {
+        let line = had[i]
+        if (index.get_cloned(line.mint) ?? std.u32.MAX) != i.to_u32() { continue }
+        let (name_to, purse_to) = if i + 1 < had.len() { (had[i + 1].name, had[i + 1].purse) } else { (names.len(), purses.len()) }
+        let (name, purse) = (line.name, line.purse)
+        line.name = m.cold.names.len()
+        line.purse = m.cold.purses.len()
+        m.cold.names.push_bytes(names.view_of()[name..name_to])
+        for one in purses.view_of()[purse..purse_to] { m.cold.purses.push(one) }
+        m.cold.index.insert(line.mint, m.cold.lines.len().to_u32())
+        m.cold.lines.push(line)
+        m.cold.makers.push(makers[i])
+    }
+    m.cold.written = m.cold.lines.len()
+}
+
+/// Brings everything back that could not be written. The disk may be full, and no market file may say that a coin lies where there is none.
+pub fn Market.take_back(mut m: Market) {
+    let from = m.cold.written
+    if from == m.cold.lines.len() { return }
+    let woken = std.mem.take(mut m.cold.woken)
+    for i in from..m.cold.lines.len() {
+        if !m.cold.counts(i) { continue }
+        // Nobody has asked for it: as soon as the disk takes something again, it goes there.
+        if m.fetch(i, false) is .Some(place) { m.coins[place].asked = 0 }
+    }
+    m.cold.woken = move woken
+    for i in 0..m.coins.len() { if m.coins[i].line >= from { m.coins[i].line = NO_PLACE } }
+    m.cold.names.truncate(m.cold.lines[from].name)
+    m.cold.purses.truncate(m.cold.lines[from].purse)
+    m.cold.makers.truncate(from)
+    m.cold.lines.truncate(from)
+    m.cold.coins_wait = []
+    m.cold.lines_wait = []
+}
+
+// Who gave a wallet its first SOL.
+
+/// Numbers by address, for many millions of them: of the address there is only a sum that nobody outside can reckon, so whoever has to be sure of it
+/// looks at what the number stands for. In 256 parts, so that only one of them has to grow at a time.
+pub struct Tags { parts: Vec<TagPart>, secret: std.crypto.SipKey }
+
+priv struct TagPart { sums: Vec<u64>, numbers: Vec<u32>, used: u64 }
+
+fn Tags.new(secret: std.crypto.SipKey) -> Tags { Tags { parts: [], secret } }
+
+/// Never 0, which stands for an empty place.
+priv fn Tags.sum(t: Tags, one: Key) -> u64 { t.secret.hash13(one.bytes) | 1 }
+
+fn Tags.get(t: Tags, one: Key) -> Option<u32> {
+    if t.parts.len() == 0 { return .None }
+    let sum = t.sum(one)
+    let part: view TagPart = t.parts[sum >> 56]
+    if part.used == 0 { return .None }
+    let last = part.sums.len() - 1
+    let i = (sum >> 1) & last
+    while part.sums[i] != 0 {
+        if part.sums[i] == sum { return .Some(part.numbers[i]) }
+        i = (i + 1) & last
+    }
+    .None
+}
+
+fn Tags.set(mut t: Tags, one: Key, number: u32) {
+    if t.parts.len() == 0 { for _ in 0..256 { t.parts.push(TagPart { sums: [], numbers: [], used: 0 }) } }
+    let sum = t.sum(one)
+    t.parts[sum >> 56].put(sum, number)
+}
+
+priv fn TagPart.put(mut p: TagPart, sum: u64, number: u32) {
+    if (p.used + 1) * 4 > p.sums.len() * 3 {
+        let sums = std.mem.replace(mut p.sums, Vec.filled(std.num.max(p.sums.len() * 2, 16), 0u64))
+        let numbers = std.mem.replace(mut p.numbers, Vec.filled(p.sums.len(), 0u32))
+        p.used = 0
+        for i in 0..sums.len() { if sums[i] != 0 { p.put(sums[i], numbers[i]) } }
+    }
+    let last = p.sums.len() - 1
+    let i = (sum >> 1) & last
+    while p.sums[i] != 0 && p.sums[i] != sum { i = (i + 1) & last }
+    if p.sums[i] == 0 { p.used += 1 }
+    p.sums[i] = sum
+    p.numbers[i] = number
+}
+
+/// Writes down who gave a wallet its first SOL, once it is none of the last ones any more.
+priv fn Cold.keep_funder(mut c: Cold, e: FunderEntry) {
+    let before: u32 = if c.gave.get(e.funder) is .Some(number) { number + 1 } else { 0 }
+    c.funders_wait.push_bytes(e.wallet.bytes)
+    c.funders_wait.push_bytes(e.funder.bytes)
+    c.funders_wait.push_u64_le(e.lamports)
+    c.funders_wait.push_u32_le(e.at)
+    c.funders_wait.push_u64_le(e.slot)
+    c.funders_wait.push_u32_le(before)
+    c.got.set(e.wallet, c.funders.to_u32())
+    c.gave.set(e.funder, c.funders.to_u32())
+    c.funders += 1
+}
+
+/// Takes in the funders of a file.
+pub fn Cold.learn_funders(mut c: Cold, bytes: [u8]) {
+    let at: u64 = 0
+    while at + COLD_FUNDER_BYTES <= bytes.len() {
+        c.got.set(key_at(bytes, at), c.funders.to_u32())
+        c.gave.set(key_at(bytes, at + 32), c.funders.to_u32())
+        c.funders += 1
+        at += COLD_FUNDER_BYTES
+    }
+}
+
+/// The funder with this number, and the one before it that gave from the same wallet, counted from 1.
+fn Cold.funder(c: Cold, number: u64) -> Option<(FunderEntry, u64)> {
+    let none: Vec<u8> = []
+    let i = c.files.len()
+    while i > 0 {
+        i -= 1
+        if number < c.files[i].first { continue }
+        let ours = c.own && i + 1 == c.files.len()
+        let raw = cold_copy(c.files[i].funder_map, c.files[i].funders, if ours { c.funders_wait } else { none }, (number - c.files[i].first) * COLD_FUNDER_BYTES, COLD_FUNDER_BYTES)?
+        let e = FunderEntry { wallet: key_at(raw, 0), funder: key_at(raw, 32), lamports: std.bytes.load_u64_le(raw, 64), at: std.bytes.load_u32_le(raw, 72), slot: std.bytes.load_u64_le(raw, 76) }
+        return .Some((e, std.bytes.load_u32_le(raw, 84).to_u64()))
+    }
+    .None
+}
+
+/// Writes down who gave a wallet its first SOL. The first one counts, however long ago that was.
+pub fn Market.fund(mut m: Market, wallet: Key, funder: Key, lamports: u64, at: u32, slot: u64) {
+    if m.cold.own {
+        if m.funders.index.contains(wallet) || m.cold.got.get(wallet) is .Some(_) { return }
+        if m.funders.ring.len() >= m.funders.cap { m.cold.keep_funder(m.funders.ring[m.funders.cursor % m.funders.cap]) }
+    }
+    m.funders.record(wallet, funder, lamports, at, slot)
+}
+
+/// Who gave a wallet its first SOL.
+pub fn Market.funder_of(m: Market, wallet: Key) -> Option<FunderEntry> {
+    if m.funders.get(wallet) is .Some(e) { return .Some(e) }
+    let (e, _) = m.cold.funder(m.cold.got.get(wallet)?.to_u64())?
+    if e.wallet == wallet { .Some(e) } else { .None }
+}
+
+/// How many wallets there are of which we know that.
+pub fn Market.funded(m: Market) -> u64 { m.funders.len() + m.cold.funders }
+
+/// The wallets that got their first SOL from this one, the last ones first.
+pub fn Market.funded_by(m: Market, funder: Key, most: u64) -> Vec<FunderEntry> {
+    let out: Vec<FunderEntry> = []
+    let near = m.funders.ring.len()
+    if near > 0 {
+        let i = exp_ring_newest(near, m.funders.cursor, m.funders.cap)
+        for _ in 0..less(near, EXP_FUNDER_SCAN_CAP) {
+            if out.len() >= most { return out }
+            if m.funders.ring[i].funder == funder { out.push(m.funders.ring[i]) }
+            i = if i == 0 { near - 1 } else { i - 1 }
+        }
+    }
+    let next: u64 = if m.cold.gave.get(funder) is .Some(number) { number.to_u64() + 1 } else { 0 }
+    while next > 0 && out.len() < most {
+        let .Some((e, before)) = m.cold.funder(next - 1) else { break }
+        if e.funder != funder || before >= next { break }
+        out.push(e)
+        next = before
+    }
+    out
+}
+
+/// Only the last ones stay in memory.
+priv fn Market.part_funders(mut m: Market) {
+    m.funders.cap = COLD_FUNDERS_NEAR
+    let many = m.funders.ring.len()
+    if many <= COLD_FUNDERS_NEAR { return }
+    let had = std.mem.replace(mut m.funders, Funders.new(m.secret))
+    m.funders.cap = COLD_FUNDERS_NEAR
+    // They lie in a ring, and where that began is gone once there has been room for more.
+    let order: Vec<(u64, u64)> = Vec.with_capacity(many)
+    for i in 0..many { order.push((had.ring[i].slot, i)) }
+    order.sort_by(|a, b| std.Ord.cmp(a, b))
+    for i in 0..many {
+        let e = had.ring[order[i].1]
+        if i + COLD_FUNDERS_NEAR < many { m.cold.keep_funder(e) } else { m.funders.record(e.wallet, e.funder, e.lamports, e.at, e.slot) }
+    }
+}
+
+// The files.
+
+/// The folder for the market file at `path`.
+pub fn cold_folder(path: str) -> str { std.path.join(std.path.parent_in(.Posix, path) ?? "", "market.cold") }
+
+/// What the market file says about the folder: which files, and how much of each belongs to it.
+priv fn save_cold(mut out: std.bytes.Bytes, c: Cold) {
+    let (many, all) = (0u64, 0u64)
+    for i in 0..c.files.len() { if c.files[i].bytes() > 0 { many += 1; all += c.files[i].bytes() } }
+    out.push_u64_le(all)
+    out.push_u32_le(many.to_u32())
+    for i in 0..c.files.len() {
+        if c.files[i].bytes() == 0 { continue }
+        out.push_u32_le(c.files[i].number)
+        out.push_u64_le(c.files[i].coins)
+        out.push_u64_le(c.files[i].lines)
+        out.push_u64_le(c.files[i].funders)
+    }
+}
+
+pub fn ColdFile.bytes(f: ColdFile) -> u64 { f.coins + f.lines + f.funders }
+
+/// The files that a market file names.
+priv fn load_cold(mut r: std.bytes.Reader) -> Option<Vec<ColdFile>> {
+    let _ = r.u64_le()?
+    let many = r.u32_le()?.to_u64()
+    if r.remaining() < many * SAVE_COLD_BYTES { return .None }
+    let files: Vec<ColdFile> = []
+    let first: u64 = 0
+    for i in 0..many {
+        let one = ColdFile { number: r.u32_le()?, coins: r.u64_le()?, lines: r.u64_le()?, funders: r.u64_le()?, first }
+        if i > 0 { if one.number <= files[i - 1].number { return .None } }
+        if one.coins > SAVE_U64_MAX / 4 || one.lines > SAVE_U64_MAX / 4 || one.funders > SAVE_U64_MAX / 4 || one.funders % COLD_FUNDER_BYTES != 0 { return .None }
+        first += one.funders / COLD_FUNDER_BYTES
+        files.push(move one)
+    }
+    .Some(move files)
+}
+
+/// The files behind `Market.cold`, for whoever drives an engine: those that this engine writes, and the maps of all.
+pub linear struct ColdFiles {
+    folder: str
+    coins: std.os.Fd
+    lines: std.os.Fd
+    funders: std.os.Fd
+    maps: Vec<ColdMap>
+}
+
+/// A map of the file with this number, of its funders or of its coins.
+priv linear struct ColdMap { number: u32, funders: bool, map: std.SharedReadWriteMap }
+
+/// Reads what the market that was loaded from the file at `path` has in the folder beside it, and begins the files of this engine, `now` in seconds. From
+/// then on the market puts coins away. What is missing is said in `notes`; the market goes on without it, and goes on naming those files.
+pub fn ColdFiles.open(path: str, now: u64, mut m: Market, mut notes: Vec<str>) -> ColdFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = cold_folder(path)
+    std.sys.Fs.make_dir_all(folder)?
+    let number = now.to_u32()
+    if m.cold.files.len() > 0 { number = std.num.max(number, m.cold.files[m.cold.files.len() - 1].number + 1) }
+    // Another engine may have begun in the same second.
+    while std.sys.Fs.exists("$folder/$number.coins")? { number += 1 }
+    let coins = std.sys.Fs.open("$folder/$number.coins", .ReadWriteCreateNew)?
+    let lines = match (try std.sys.Fs.open("$folder/$number.lines", .ReadWriteCreateNew)) {
+        .Ok(fd) => move fd,
+        .Err(why) => { std.sys.Fs.close_quiet(move coins); fail why },
+    }
+    let funders = match (try std.sys.Fs.open("$folder/$number.funders", .ReadWriteCreateNew)) {
+        .Ok(fd) => move fd,
+        .Err(why) => { std.sys.Fs.close_quiet(move coins); std.sys.Fs.close_quiet(move lines); fail why },
+    }
+    let files = ColdFiles { folder, coins: move coins, lines: move lines, funders: move funders, maps: [] }
+    for i in 0..m.cold.files.len() {
+        match (try files.learn(i, mut m)) {
+            .Ok(_) => {},
+            .Err(why) => notes.push("what lies in ${files.folder}/${m.cold.files[i].number} is missing: $why"),
+        }
+        // Whatever came of it, the numbers of the funders behind it do not change.
+        m.cold.funders = m.cold.files[i].first + m.cold.files[i].funders / COLD_FUNDER_BYTES
+    }
+    m.cold_learned()
+    m.cold.files.push(ColdFile { number, first: m.cold.funders })
+    m.cold.own = true
+    m.part_funders()
+    match (try files.flush(mut m)) {
+        .Ok(_) => {},
+        .Err(why) => notes.push("nothing can be put away in ${files.folder}: $why"),
+    }
+    files
+}
+
+/// Reads one of the older files.
+priv fn ColdFiles.learn(mut f: ColdFiles, i: u64, mut m: Market) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "${f.folder}/${m.cold.files[i].number}"
+    let (number, coins, lines, funders) = (m.cold.files[i].number, m.cold.files[i].coins, m.cold.files[i].lines, m.cold.files[i].funders)
+    if funders > 0 {
+        let fd = std.sys.Fs.open("$name.funders", .ReadWrite)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        m.cold.learn_funders(std.sys.Fs.read_exact_at(fd, 0, funders)?)
+        let map = std.sys.mmap_shm_rw_fd(fd)?
+        m.cold.files[i].funder_map = .Some(map.handle())
+        f.maps.push(ColdMap { number, funders: true, map: move map })
+    }
+    if coins > 0 {
+        let fd = std.sys.Fs.open("$name.coins", .ReadWrite)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        if std.sys.Fs.size(fd)? < coins { fail std.sys.io(.UnexpectedEof, "$name.coins") }
+        let map = std.sys.mmap_shm_rw_fd(fd)?
+        m.cold.files[i].coin_map = .Some(map.handle())
+        f.maps.push(ColdMap { number, funders: false, map: move map })
+    }
+    if lines > 0 {
+        let fd = std.sys.Fs.open("$name.lines", .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        if !m.cold.learn(std.sys.Fs.read_exact_at(fd, 0, lines)?) { fail std.sys.io(.Invalid, "$name.lines") }
+    }
+}
+
+/// Writes what waits, and lets the market read it from the files from then on. What could not be written goes on waiting.
+pub fn ColdFiles.flush(mut f: ColdFiles, mut m: Market) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !m.cold.own { return }
+    m.cold.stuck = true
+    let at = m.cold.files.len() - 1
+    let number = m.cold.files[at].number
+    if m.cold.coins_wait.len() > 0 {
+        let _ = std.sys.Fs.write_at(f.coins, m.cold.files[at].coins, m.cold.coins_wait)?
+        let map = std.sys.mmap_shm_rw_fd(f.coins)?
+        m.cold.files[at].coin_map = .Some(f.look(number, false, move map))
+        m.cold.files[at].coins += m.cold.coins_wait.len()
+        m.cold.coins_wait = []
+    }
+    if m.cold.funders_wait.len() > 0 {
+        let _ = std.sys.Fs.write_at(f.funders, m.cold.files[at].funders, m.cold.funders_wait)?
+        let map = std.sys.mmap_shm_rw_fd(f.funders)?
+        m.cold.files[at].funder_map = .Some(f.look(number, true, move map))
+        m.cold.files[at].funders += m.cold.funders_wait.len()
+        m.cold.funders_wait = []
+    }
+    // A line comes behind the coin that it is about, so none in the file is about one that is not there.
+    if m.cold.lines_wait.len() > 0 {
+        let _ = std.sys.Fs.write_at(f.lines, m.cold.files[at].lines, m.cold.lines_wait)?
+        m.cold.files[at].lines += m.cold.lines_wait.len()
+        m.cold.lines_wait = []
+    }
+    m.cold.written = m.cold.lines.len()
+    m.cold.stuck = false
+}
+
+/// Puts a new map of a file in the place of the one before it.
+priv fn ColdFiles.look(mut f: ColdFiles, number: u32, funders: bool, move map: std.SharedReadWriteMap) -> std.SharedRwHandle {
+    let out = map.handle()
+    for one in move std.mem.replace(mut f.maps, []) { if one.number == number && one.funders == funders { one.close() } else { f.maps.push(move one) } }
+    f.maps.push(ColdMap { number, funders, map: move map })
+    out
+}
+
+priv fn ColdMap.close(move one: ColdMap) {
+    let ColdMap { number: _, funders: _, map } = move one
+    let _ = try map.close()
+}
+
+/// The market cannot read its coins any more after that.
+pub fn ColdFiles.close(move f: ColdFiles) needs { std.sys.Fs } {
+    let ColdFiles { folder: _, coins, lines, funders, maps } = move f
+    for one in move maps { one.close() }
+    std.sys.Fs.close_quiet(move coins)
+    std.sys.Fs.close_quiet(move lines)
+    std.sys.Fs.close_quiet(move funders)
+}
+
+/// Waits until the disk has what the market in `bytes` says of the folder beside `path`. Only the last engine can have added to its files since the last
+/// time.
+pub fn sync_cold(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let number = cold_last(bytes)
+    if number == 0 { return }
+    let folder = cold_folder(path)
+    for end in ["coins", "lines", "funders"] {
+        let fd = match (try std.sys.Fs.open("$folder/$number.$end", .ReadWrite)) {
+            .Ok(fd) => move fd,
+            .Err(why) => { if why.kind is .NotFound { continue }; fail why },
+        }
+        let done = try std.sys.Fs.sync(fd, .Ordered)
+        std.sys.Fs.close_quiet(move fd)
+        if done is .Err(why) { fail why }
+    }
+    sync_names("$folder/any")?
+}
+
+/// The number of the last files that a market file names, 0 if there are none.
+priv fn cold_last(bytes: [u8]) -> u64 {
+    if save_head(bytes) is .None || std.bytes.load_u32_le(bytes, 8) < SAVE_VERSION { return 0 }
+    let many = std.bytes.load_u32_le(bytes, 76).to_u64()
+    if many == 0 || bytes.len() < 80 + many * SAVE_COLD_BYTES { return 0 }
+    std.bytes.load_u32_le(bytes, 80 + (many - 1) * SAVE_COLD_BYTES).to_u64()
+}

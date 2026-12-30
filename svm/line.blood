@@ -400,7 +400,9 @@ pub fn Live.take(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> {
         2 => {
             let number = r.u64_le()?
             let path = r.take(r.remaining())?
+            l.market.warm(l.bank.store, path)
             for mint in page_mints(path) { l.wish_for(mint) }
+            for mint in std.mem.take(mut l.market.cold.woken) { l.look_at(mint) }
             if l.doubts.ready {
                 if rpc_hydrate_key(path) is .Some(addr) {
                     if !l.bank.store.sure(addr) { l.rpc_lack(addr) }
@@ -535,10 +537,11 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
 priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
-    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${if l.epoch_anchored { "${l.block_height}" } else { "null" }},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()},\"bankHashVerified\":${l.is_bank_hash_verified()},\"fullReplay\":${l.full_replay}}"
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.count()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funded()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${if l.epoch_anchored { "${l.block_height}" } else { "null" }},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()},\"bankHashVerified\":${l.is_bank_hash_verified()},\"fullReplay\":${l.full_replay}}"
     let out = std.bytes.of_str(text)
     let _ = out.try_pop()
     out.push_str(",\"savedAt\":${l.saved_at},\"saveUs\":${l.save_us}")
+    out.push_str(l.market.cold_text())
     out.push_str(l.market.truth_text())
     out.push_str(l.fill.text())
     out.push_byte('}')
@@ -1158,6 +1161,8 @@ priv fn Live.finish_block(
     })
     if l.epoch_told is .Some((at, height, txs)) && slot >= at { l.apply_epoch_anchor(at, height, txs) }
     l.activate_pending_spec_for_parent(slot)
+    for mint in std.mem.take(mut l.market.cold.woken) { l.look_at(mint) }
+    l.market.chill()
 }
 
 /// A block: its slot, the one it is built on, when it was made, how much later the node was done with it, its last hash, and its transactions.
@@ -1333,12 +1338,11 @@ fn Live.cares_coin(l: Live, one: Key) -> bool {
     if place == NO_PLACE { return false }
     let a: view Account = l.bank.store.kept[place].account
     if a.owner == BLOOD_AMM { return true }
-    if a.data.len() >= 165 && (a.owner == TOKEN || a.owner == TOKEN_2022) {
-        if l.market.index.get_cloned(key_at(a.data, 0)) is .Some(p) {
-            return l.market.coins[p].curve != SYSTEM
-        }
-    }
-    false
+    if a.owner != TOKEN && a.owner != TOKEN_2022 { return false }
+    if a.is_coin() { return l.market.cold.has_curve(one) }
+    if a.data.len() < 165 { return false }
+    if l.market.index.get_cloned(key_at(a.data, 0)) is .Some(p) { return l.market.coins[p].curve != SYSTEM }
+    l.market.cold.has_curve(key_at(a.data, 0))
 }
 
 /// Whether an account belongs to Raydium v4, Raydium CPMM, Meteora DAMM v2, or a known external venue pool.
@@ -1837,6 +1841,36 @@ fn Live.load_files(mut l: Live, path: str) -> Option<FileMark> needs { std.sys.F
     .None
 }
 
+/// From now on, coins that nobody trades any more go to the folder beside the market file at `path`, and what lies there is ours (`cold.blood`).
+fn Live.open_cold(mut l: Live, path: str) -> Option<ColdFiles> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let notes: Vec<str> = []
+    let opened = try ColdFiles.open(path, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), mut l.market, mut notes)
+    for note in notes { std.sys.Stdio.eprintln("cold: $note") }
+    match move opened {
+        .Ok(files) => {
+            std.sys.Stdio.eprintln("cold: ${l.market.cold.len()} coins and ${l.market.cold.funders} funders in ${cold_folder(path)}, ${l.market.coins.len()} coins in memory")
+            .Some(move files)
+        },
+        .Err(why) => { std.sys.Stdio.eprintln("cold: every coin stays in memory: $why"); .None },
+    }
+}
+
+/// Writes what the market has put away into its files. If that fails, those coins are among the others again.
+fn Live.put_down(mut l: Live, mut cold: Option<ColdFiles>) needs { std.sys.Fs, std.sys.Stdio } {
+    if l.market.cold.waits() == 0 && !l.market.cold.stuck { return }
+    let ours = std.mem.replace(mut cold, .None)
+    if move ours is .Some(files) {
+        let stuck = l.market.cold.stuck
+        let done = try files.flush(mut l.market)
+        let nobody = std.mem.replace(mut cold, .Some(move files))
+        if move nobody is .Some(other) { other.close() }
+        if done is .Err(why) {
+            l.market.take_back()
+            if !stuck { std.sys.Stdio.eprintln("cold: nothing can be put away: $why") }
+        }
+    }
+}
+
 /// Follows the node until it is asked to stop, and saves the market then. If the line breaks, it knocks again a second later: what it knows, it keeps.
 pub fn follow(
     world: [u8],
@@ -1881,6 +1915,8 @@ pub fn follow(
         }
     }
     let ours: Option<FileMark> = if state_path != "" { l.load_files(state_path) } else { .None }
+    let cold: Option<ColdFiles> = if state_path != "" { l.open_cold(state_path) } else { .None }
+    defer { if move cold is .Some(files) { files.close() } }
     if fills { l.fill_begin(crew.len()) }
     let saver: Option<Saver> = if state_path != "" {
         match (try Saver.of_market(state_path, ours)) {
@@ -1899,13 +1935,14 @@ pub fn follow(
     let last_save = std.perf.now_ns()
     let last_store_save = last_save
     while !l.asked_to_stop(stop) {
-        match (try l.talk(at, word, clerk, crew, twin, saver, mut last_save, store_saver, mut last_store_save, stop)) {
+        match (try l.talk(at, word, clerk, crew, twin, mut cold, saver, mut last_save, store_saver, mut last_store_save, stop)) {
             .Ok(_) => {},
             .Err(why) => { std.sys.Stdio.eprintln("the line broke: $why") },
         }
         if !l.stopping { l.stopping = (try std.sys.Signals.wait(stop, .Some(1_000_000_000))) is .Ok(.Some(_)) }
     }
     // What has been learned since the last snapshot goes into one more. On the way out of here the writer is waited for.
+    l.put_down(mut cold)
     if saver is .Some(s) { l.save_market(s, true) }
     std.sys.Stdio.eprintln("asked to stop at slot ${l.market.slot}")
 }
@@ -1914,11 +1951,13 @@ pub fn follow(
 priv fn Live.learned(l: Live) -> u64 { l.market.trades + l.market.made + l.doubts.right + l.doubts.mended + l.doubts.adopted + l.fill.mended }
 
 /// Hands a snapshot of the market to its writer, unless the last one says the same or the writer is not done with it. `last`: he is waited for.
-priv fn Live.save_market(mut l: Live, s: Saver, last: bool) {
+fn Live.save_market(mut l: Live, s: Saver, last: bool) {
     if l.market.stopped || l.market.coins.len() == 0 && l.market.venues.pools.len() == 0 { return }
     // Blocks run once more whose trades the market has counted already. Whoever read it now would count them twice.
     if l.market.slot < l.fill.heard { return }
     if l.saved_at > 0 && l.learned() == l.saved_with { return }
+    // A coin that has yet to be written would be in none of the files.
+    if !l.market.cold.whole() { return }
     let from = std.perf.now_ns()
     let bytes = l.market.snapshot()
     l.save_us = (std.perf.now_ns() - from) / 1000
@@ -1953,6 +1992,7 @@ priv fn Live.talk(
     clerk: Clerk,
     crew: Vec<Clerk>,
     twin: Option<Twin>,
+    mut cold: Option<ColdFiles>,
     saver: Option<Saver>,
     mut last_save: u64,
     store_saver: Option<Saver>,
@@ -2057,6 +2097,8 @@ priv fn Live.talk(
         }
         heard.consume(from)
         for text in move std.mem.take(mut l.pending_divergence_logs) { std.sys.Stdio.eprintln(text) }
+        let due = !l.fill.behind() && std.perf.now_ns() - last_save >= l.scale.save_every_ns
+        if due || !l.market.cold.stuck && l.market.cold.waits() >= COLD_WAITS / 4 { l.put_down(mut cold) }
         if !l.fill.behind() { l.maybe_save(saver, mut last_save, store_saver, mut last_store_save) }
     }
 }

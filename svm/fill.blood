@@ -933,7 +933,7 @@ pub fn Live.side_back(mut l: Live, move answer: Answer) {
 
 /// Somebody looks at a coin that we have. If we do not know its price, it is the next that we ask for.
 fn Live.look_at(mut l: Live, mint: Key) {
-    let .Some(place) = l.market.find(mint) else { return }
+    let .Some(place) = l.market.place_of(mint) else { return }
     if l.market.coins[place].followed || l.market.coins[place].parts.len() == 0 { return }
     let last = l.fill.coins.len()
     if last > 0 && l.fill.coins[last - 1] == mint { return }
@@ -947,7 +947,7 @@ priv fn Live.meet(mut l: Live, events: [Event]) {
         if data.len() < 160 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
         let tag = std.bytes.load_u64_le(data, 8)
         if events[i].program == PUMP && tag == COIN_TRADED { l.wish_for(key_at(data, 16)) }
-        if events[i].program == POOLS && (tag == COIN_BOUGHT || tag == COIN_SOLD) && !l.market.spots.contains(key_at(data, 128)) {
+        if events[i].program == POOLS && (tag == COIN_BOUGHT || tag == COIN_SOLD) && l.market.place_by(l.bank.store, key_at(data, 128)) is .None {
             // The pool says which coin it is about, behind its mark, a byte, its number and whoever made it.
             if l.bank.store.account(key_at(data, 128)) is .Some(pool) { if pool.data.len() >= 107 { l.wish_for(key_at(pool.data, 43)) } }
         }
@@ -955,8 +955,8 @@ priv fn Live.meet(mut l: Live, events: [Event]) {
 }
 
 /// How much of a coin the market thinks that somebody has.
-priv fn Market.amount_of(m: Market, mint: Key, who: Key) -> u64 {
-    let .Some(place) = m.index.get_cloned(mint) else { return 0 }
+priv fn Market.amount_of(mut m: Market, mint: Key, who: Key) -> u64 {
+    let .Some(place) = m.place_of(mint) else { return 0 }
     let .Some(at) = m.coins[place].who.get_cloned(who) else { return 0 }
     m.coins[place].wallets[at.to_u64()].amount
 }
@@ -965,9 +965,8 @@ priv fn Market.amount_of(m: Market, mint: Key, who: Key) -> u64 {
 priv fn Live.hold_off(mut l: Live, keys: [Key], writes: [bool]) {
     for i in 0..keys.len() {
         if !writes[i] || l.bank.store.firm(keys[i]) { continue }
-        let place = l.market.spots.get_cloned(keys[i]) ?? NO_PLACE
-        if place == NO_PLACE { if l.bank.store.holding(keys[i]) is .Some(h) { place = l.market.spots.get_cloned(h.1) ?? NO_PLACE } }
-        if place == NO_PLACE || !l.market.coins[place].followed || l.market.coins[place].open_at > 0 || !holds(l.market.coins[place].parts, keys[i]) { continue }
+        let .Some(place) = l.market.place_by(l.bank.store, keys[i]) else { continue }
+        if !l.market.coins[place].followed || l.market.coins[place].open_at > 0 || !holds(l.market.coins[place].parts, keys[i]) { continue }
         l.market.coins[place].open_at = l.market.now
         l.market.coins[place].open_slot = l.market.slot
     }

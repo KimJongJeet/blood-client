@@ -496,7 +496,7 @@ pub fn Market.exp_record_step_funding(
     let signer = if keys.len() > 0 { keys[0] } else { first_funder }
     let sol_amt = total_lamports.to_f64() / 1_000_000_000.0
     let usd = if m.sol > 0.0 && sol_amt.is_finite() { (sol_amt * m.sol).to_f32() } else { 0.0f32 }
-    let funder = match m.funders.get(signer) {
+    let funder = match m.funder_of(signer) {
         .Some(fe) => fe.funder,
         .None => first_funder,
     }
@@ -714,7 +714,7 @@ pub fn Market.exp_record_step_tx(
     if kind == EXP_KIND_OTHER && o.events.len() == 0 { return }
 
     let signer = if keys.len() > 0 { keys[0] } else { SYSTEM }
-    let funder = match m.funders.get(signer) { .Some(fe) => fe.funder, .None => SYSTEM }
+    let funder = match m.funder_of(signer) { .Some(fe) => fe.funder, .None => SYSTEM }
     let program = exp_primary_program(t, keys, fallback_prog)
 
     m.explorer.record_tx(ExpTx {
@@ -1038,7 +1038,7 @@ priv fn Market.page_explorer_tx(m: Market, seal: [u8; 64]) -> Option<Vec<u8>> {
     out.push_str(",\"ixCount\":")
     out.push_u64(tx.ix_count.to_u64())
     out.push_str(",\"funder\":")
-    let funder_key = match m.funders.get(tx.signer) {
+    let funder_key = match m.funder_of(tx.signer) {
         .Some(fe) => fe.funder,
         .None => if tx.funder != SYSTEM && tx.funder != tx.signer { tx.funder } else { SYSTEM },
     }
@@ -1136,7 +1136,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
     let cur = addr
     let hop: u64 = 0
     while hop < EXP_ADDR_HOPS {
-        let .Some(fe) = m.funders.get(cur) else { break }
+        let .Some(fe) = m.funder_of(cur) else { break }
         if hop > 0 { out.push_byte(',') }
         out.push_byte('[')
         page_quoted(mut out, fe.wallet.text())
@@ -1154,26 +1154,16 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
 
     // Reverse funding lookup: newest wallets funded by `addr`, scan-bounded for bare-metal scale.
     out.push_str("],\"fundedChildren\":[")
-    let f_len = m.funders.ring.len()
-    if f_len > 0 {
-        let idx = exp_ring_newest(f_len, m.funders.cursor, m.funders.cap)
-        let matched: u64 = 0
-        let scan_limit = less(f_len, EXP_FUNDER_SCAN_CAP)
-        for _ in 0..scan_limit {
-            let e = m.funders.ring[idx]
-            if e.funder == addr {
-                if matched > 0 { out.push_byte(',') }
-                out.push_byte('[')
-                page_quoted(mut out, e.wallet.text())
-                page_next(mut out, e.lamports.to_f64() / 1_000_000_000.0)
-                page_count(mut out, e.at.to_u64())
-                page_count(mut out, e.slot)
-                out.push_byte(']')
-                matched += 1
-                if matched >= m.explorer.addr_children_max { break }
-            }
-            idx = if idx == 0 { f_len - 1 } else { idx - 1 }
-        }
+    let children = m.funded_by(addr, m.explorer.addr_children_max)
+    for i in 0..children.len() {
+        let e = children[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        page_quoted(mut out, e.wallet.text())
+        page_next(mut out, e.lamports.to_f64() / 1_000_000_000.0)
+        page_count(mut out, e.at.to_u64())
+        page_count(mut out, e.slot)
+        out.push_byte(']')
     }
 
     // Mint summary + zero-RPC on-chain safety if `addr` is a tracked coin mint.

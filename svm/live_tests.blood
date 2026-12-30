@@ -375,12 +375,13 @@ priv fn patch_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
     for i in 0u64..8 { buf[at + i] = ((v >> (i * 8)) & 0xff).to_u8() }
 }
 
-/// The market in a file of version 5: that ends where version 6 tells when each price was last true.
+/// The market in a file of version 5: that says nothing about a folder beside it, and ends where version 6 tells when each price was last true.
 priv fn snapshot_v5(m: Market) -> Vec<u8> {
     let truth: u64 = SAVE_TRUTH_BYTES + m.coins.len() * SAVE_TRUTH_COIN_BYTES + m.venues.pools.len() * SAVE_TRUTH_VENUE_BYTES
     for i in 0..m.coins.len() { truth += m.coins[i].holes.len() * SAVE_HOLE_BYTES }
     let now = m.snapshot()
-    let out = now.view_of()[0..now.len() - truth].to_vec()
+    let out = now.view_of()[0..68].to_vec()
+    out.push_bytes(now.view_of()[68 + SAVE_FOLDER_BYTES..now.len() - truth])
     patch_u32_le(mut out, 8, SAVE_VERSION_V5)
     out
 }
@@ -539,15 +540,15 @@ test "corrupted or truncated market snapshots are cleanly refused" {
 
     // Bogus huge lengths: makers count and coins count.
     let huge_makers = snap.clone()
-    patch_u32_le(mut huge_makers, 68, 0xffff_ffff)
+    patch_u32_le(mut huge_makers, 80, 0xffff_ffff)
     assert Market.restore(huge_makers, key_seed) is .None
 
     let over_makers = snap.clone()
-    patch_u32_le(mut over_makers, 68, (COINS_FULL * 2 + 1).to_u32())
+    patch_u32_le(mut over_makers, 80, (COINS_FULL * 2 + 1).to_u32())
     assert Market.restore(over_makers, key_seed) is .None
 
-    // With 1 maker (40 bytes), coins_len sits at 72 + 40 = 112.
-    let coins_len_off: u64 = 72 + 40
+    // With 1 maker (40 bytes), coins_len sits at 84 + 40 = 124.
+    let coins_len_off: u64 = 84 + 40
     assert std.bytes.load_u32_le(snap, coins_len_off) == 1
     let huge_coins = snap.clone()
     patch_u32_le(mut huge_coins, coins_len_off, 0xffff_ffff)
@@ -564,8 +565,8 @@ test "corrupted or truncated market snapshots are cleanly refused" {
         assert Market.restore(bad_sol, key_seed) is .None
     }
 
-    // Coin 0 starts at 116: mint(32), name_len(4) + "Drop"(4), symbol_len(4) + "DROP"(4), uri_len(4) + 29 bytes.
-    let name_len_off: u64 = 116 + 32
+    // Coin 0 starts at 128: mint(32), name_len(4) + "Drop"(4), symbol_len(4) + "DROP"(4), uri_len(4) + 29 bytes.
+    let name_len_off: u64 = 128 + 32
     assert std.bytes.load_u32_le(snap, name_len_off) == 4
     let bad_name_len = snap.clone()
     patch_u32_le(mut bad_name_len, name_len_off, 65)
@@ -575,8 +576,8 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     bad_utf8[name_len_off + 4] = 0xff
     assert Market.restore(bad_utf8, key_seed) is .None
 
-    // small sits at: 116 + 32 + 8 + 8 + 33 + 32(maker) + 8(made) + 8(slot) + 32(quote) = 277.
-    let small_off: u64 = 116 + 32 + 8 + 8 + 33 + 32 + 8 + 8 + 32
+    // small sits at: 128 + 32 + 8 + 8 + 33 + 32(maker) + 8(made) + 8(slot) + 32(quote) = 289.
+    let small_off: u64 = 128 + 32 + 8 + 8 + 33 + 32 + 8 + 8 + 32
     assert std.bytes.load_u64_le(snap, small_off) == (1_000_000.0f64).to_bits()
     assert std.bytes.load_u64_le(snap, small_off + 8) == (1_000_000_000.0f64).to_bits()
     for bits in [(0.0f64).to_bits(), (-1.0f64).to_bits(), std.f64.NAN.to_bits(), std.f64.INFINITY.to_bits()] {

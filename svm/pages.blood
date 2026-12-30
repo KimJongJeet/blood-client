@@ -494,12 +494,8 @@ priv fn page_fits(text: [u8], sought: [u8]) -> u64 {
     0
 }
 
-priv fn Market.page_find(m: Market, store: Store, text: [u8]) -> Vec<u8> {
-    if page_key(text) is .Some(mint) {
-        let places: Vec<u64> = []
-        if m.find(mint) is .Some(place) { places.push(place) }
-        return m.page_rows(store, places)
-    }
+/// What somebody looks for, in small letters, out of a path.
+priv fn page_sought(text: [u8]) -> Vec<u8> {
     let sought: Vec<u8> = []
     let i: u64 = 0
     while i < text.len() && sought.len() < 40 {
@@ -512,6 +508,16 @@ priv fn Market.page_find(m: Market, store: Store, text: [u8]) -> Vec<u8> {
             i += 1
         }
     }
+    sought
+}
+
+priv fn Market.page_find(m: Market, store: Store, text: [u8]) -> Vec<u8> {
+    if page_key(text) is .Some(mint) {
+        let places: Vec<u64> = []
+        if m.find(mint) is .Some(place) { places.push(place) }
+        return m.page_rows(store, places)
+    }
+    let sought = page_sought(text)
     let scores: Vec<(f64, u64)> = []
     for at in 0..m.coins.len() {
         let c: view Coin = m.coins[at]
@@ -816,9 +822,7 @@ priv fn Market.page_pools(m: Market, mint: Key) -> Option<Vec<u8>> {
 /// Summary and top coins (by USD market cap, tie-breaking by launch time descending) created by `maker`.
 priv fn Market.page_maker(m: Market, store: Store, maker: Key) -> Option<Vec<u8>> {
     let (made_count, bonded_count) = m.makers.get_cloned(maker) ?? (0u32, 0u32)
-    let seen_made: u64 = 0
-    let seen_bonded: u64 = 0
-    let week: u64 = 0
+    let (seen_made, seen_bonded, week) = m.made_cold(maker, m.now - less(MAKER_WEEK, m.now))
     let picked: Vec<(u64, f64, u64)> = Vec.with_capacity(PAGE_MAKER)
     for i in 0..m.coins.len() {
         let c: view Coin = m.coins[i]
@@ -941,7 +945,7 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
     if c.maker != SYSTEM && !holds(targets, c.maker) { targets.push(c.maker) }
     for target in targets {
         if holds(f_seen, target) { continue }
-        let .Some(f1) = m.funders.get(target) else { continue }
+        let .Some(f1) = m.funder_of(target) else { continue }
         f_seen.push(target)
         if !f_first { out.push_byte(',') }
         f_first = false
@@ -954,7 +958,7 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
         page_count(mut out, f1.slot)
         out.push_byte(']')
         if !holds(f_seen, f1.funder) {
-            if m.funders.get(f1.funder) is .Some(f2) {
+            if m.funder_of(f1.funder) is .Some(f2) {
                 f_seen.push(f1.funder)
                 out.push_str(",[")
                 page_quoted(mut out, f2.wallet.text())

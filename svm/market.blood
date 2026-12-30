@@ -137,6 +137,9 @@ pub struct Coin {
     open_slot: u64 = 0
     /// The oldest first.
     holes: Vec<CoinHole> = []
+    /// When somebody has last asked for it while it was not here, and which line of `Cold.lines` it has come back from.
+    asked: u64 = 0
+    line: u64 = NO_PLACE
 }
 
 pub struct Market {
@@ -177,6 +180,8 @@ pub struct Market {
     explorer: Explorer
     /// Pure runtime RAM live priority fee oracle.
     fees: FeeOracle = FeeOracle.empty()
+    /// The coins that lie on the disk, and most of the funders (`cold.blood`).
+    cold: Cold
     /// Runtime capacity limits (standard container defaults; expanded when `SVM_BARE_METAL=1`).
     coins_max: u64 = COINS_FULL
     coin_wallets_max: u64 = COIN_WALLETS
@@ -193,7 +198,7 @@ pub fn Market.new(secret: std.crypto.SipKey) -> Market {
     Market {
         coins: [], index: std.SecureMap.with_key(secret), spots: std.SecureMap.with_key(secret), makers: std.SecureMap.with_key(secret), secret,
         slot: 0, now: 0, sol: 0.0, sol_at: 0, since: 0, made: 0, trades: 0, quotes: [], venues: Venues.new(secret), funders: Funders.new(secret),
-        explorer: Explorer.new(secret), fees: FeeOracle.new(secret),
+        explorer: Explorer.new(secret), fees: FeeOracle.new(secret), cold: Cold.new(secret),
         coins_max: COINS_FULL, coin_wallets_max: COIN_WALLETS, coin_trades_max: COIN_TRADES, coin_transfers_max: COIN_TRANSFERS,
         coin_seconds_max: COIN_SECONDS, coin_minutes_max: COIN_MINUTES, coin_hours_max: COIN_HOURS,
         rpc_tokens_max: RPC_TOKENS_MAX, rpc_stream_scan_cap: RPC_STREAM_SCAN_CAP,
@@ -329,7 +334,7 @@ priv fn Market.create(mut m: Market, store: Store, data: [u8]) -> Option<()> {
     let _ = r.u8() ?? 0
     let quote = if r.remaining() >= 40 { coin_quote(key_at(r.take(32)?, 0)) } else { WRAPPED }
     if quote != WRAPPED { money_inside = r.u64_le()? }
-    if m.index.contains(mint) || for_sale == 0 || coins_inside == 0 { return .None }
+    if m.knows(mint) || for_sale == 0 || coins_inside == 0 { return .None }
     let unit = coin_unit(store, quote)
     let (small, quote_small) = (coin_small(store, mint), unit ?? 1_000_000.0)
     let c = Coin {
@@ -347,12 +352,14 @@ priv fn Market.create(mut m: Market, store: Store, data: [u8]) -> Option<()> {
     .Some(())
 }
 
-/// Finds a place for a coin. When there is no room, the one that has been quiet for the longest leaves.
+/// Finds a place for a coin. When there is no room, and none on the disk either, the one that has been quiet for the longest leaves.
 pub fn Market.add(mut m: Market, move c: Coin) {
     let (mint, curve, pool) = (c.mint, c.curve, c.pool)
+    c.asked = m.now
+    m.warm_quote(c.quote)
     if c.quote != WRAPPED && c.quote != USDC && !m.index.contains(c.quote) && m.quotes.len() < 100 { m.quotes.push(c.quote) }
     let place = m.coins.len()
-    if place < m.coins_max { m.coins.push(move c) } else {
+    if place < m.coins_max || m.cold.takes() { m.coins.push(move c) } else {
         place = 0
         let quiet = std.u64.MAX
         for i in 0..m.coins.len() {
@@ -373,7 +380,7 @@ pub fn Market.add(mut m: Market, move c: Coin) {
 /// A coin left its curve.
 priv fn Market.move_coin(mut m: Market, store: Store, data: [u8]) {
     if data.len() < 176 { return }
-    if m.index.get_cloned(key_at(data, 48)) is .Some(place) { m.bond(store, place, key_at(data, 144)) }
+    if m.place_of(key_at(data, 48)) is .Some(place) { m.bond(store, place, key_at(data, 144)) }
 }
 
 /// From now on the coin trades in a pool.
@@ -396,7 +403,7 @@ pub fn Market.bond(mut m: Market, store: Store, place: u64, pool: Key) {
 /// A trade on a curve.
 priv fn Market.on_curve(mut m: Market, store: Store, data: [u8], seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
     if data.len() < 270 { return .None }
-    let place = m.index.get_cloned(key_at(data, 16))?
+    let place = m.place_of(key_at(data, 16))?
     let money = std.bytes.load_u64_le(data, 48)
     let inside = std.bytes.load_u64_le(data, 105)
     // Behind the name of the order: who shares the creator's fee, 34 bytes each, and then the coin that it trades against.
@@ -416,7 +423,7 @@ priv fn Market.on_curve(mut m: Market, store: Store, data: [u8], seal: [u8; 64],
 /// A trade in a pool. The program tells what was in it before, and how much money it only reckons with.
 priv fn Market.in_pool(mut m: Market, store: Store, data: [u8], buy: bool, seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
     if data.len() < 368 { return .None }
-    let place = m.spots.get_cloned(key_at(data, 128))?
+    let place = m.place_by(store, key_at(data, 128))?
     let coins = std.bytes.load_u64_le(data, 24)
     let money = std.bytes.load_u64_le(data, 72)
     let kept = std.bytes.load_u64_le(data, 88)
@@ -714,8 +721,8 @@ pub fn Market.hold(mut m: Market, holdings: [Holding]) {
     let track = holdings.len() >= 2
     let touched: Vec<HoldMint> = []
     for h in holdings {
-        let .Some(place) = m.index.get_cloned(h.mint) else { continue }
         if h.after == h.before { continue }
+        let .Some(place) = m.place_of(h.mint) else { continue }
         let is_mkt = m.coins[place].is_market(h.owner) || m.venues.by_pool.contains(h.owner)
         let ti: u64 = NO_PLACE
         if track {
@@ -861,7 +868,7 @@ pub fn Market.record_venue_trade(
     origin: TradeOrigin,
 ) {
     if !price.is_finite() || price <= 0.0 || !base_whole.is_finite() || base_whole <= 0.0 || !quote_whole.is_finite() || quote_whole <= 0.0 { return }
-    let place = match m.find(mint) {
+    let place = match m.place_of(mint) {
         .Some(p) => p,
         .None => {
             let supply: u64 = 0

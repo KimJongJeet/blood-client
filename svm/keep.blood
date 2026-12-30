@@ -11,11 +11,11 @@ namespace svm
 /// What tells a file from another one of the same name.
 @derive(std.Eq, Copy) pub struct FileMark { inode: u64, size: u64, written: i64 }
 
-/// What a market file says about itself at its beginning.
-pub struct SaveHead { since: u64, slot: u64, made: u64, trades: u64 }
+/// What a market file says about itself at its beginning. `cold`: how many bytes in the folder beside it belong to it (`cold.blood`).
+pub struct SaveHead { since: u64, slot: u64, made: u64, trades: u64, cold: u64 }
 
-/// Magic, version and the seven numbers behind them (`Market.snapshot`).
-priv const SAVE_HEAD_BYTES: u64 = 68
+/// Magic, version and the eight numbers behind them (`Market.snapshot`).
+priv const SAVE_HEAD_BYTES: u64 = 76
 /// How often it is said that the market is not in its place.
 priv const HELD_APART_NS: u64 = 600_000_000_000
 
@@ -24,7 +24,7 @@ pub fn save_head(bytes: [u8]) -> Option<SaveHead> {
     if bytes.len() < SAVE_HEAD_BYTES || !std.bytes.eq(bytes[0..8], SAVE_MAGIC) { return .None }
     .Some(SaveHead {
         since: std.bytes.load_u64_le(bytes, 12), slot: std.bytes.load_u64_le(bytes, 28), made: std.bytes.load_u64_le(bytes, 52),
-        trades: std.bytes.load_u64_le(bytes, 60),
+        trades: std.bytes.load_u64_le(bytes, 60), cold: if std.bytes.load_u32_le(bytes, 8) >= SAVE_VERSION { std.bytes.load_u64_le(bytes, 68) } else { 0 },
     })
 }
 
@@ -106,7 +106,7 @@ priv fn poorer(path: str, bytes: [u8], size: u64) -> Option<str> needs { std.sys
     let (.Some(old), .Some(new)) = (read_head(path), save_head(bytes)) else { return .Some("one of the two is no market") }
     if new.since != old.since { return .Some("it holds another market, one that begins at ${old.since} and not at ${new.since}") }
     if new.trades < old.trades || new.made < old.made { return .Some("it knows ${old.trades} trades, the new one ${new.trades}") }
-    if bytes.len() < size / 4 { return .Some("it is $size bytes long, the new one ${bytes.len()}") }
+    if bytes.len() + new.cold < (size + old.cold) / 4 { return .Some("it is $size bytes long, the new one ${bytes.len()}") }
     .None
 }
 
@@ -200,7 +200,7 @@ priv fn saver_works(move desk: SaverDesk) needs { std.sys.Fs, std.sys.Stdio } {
         match (try jobs.recv()) {
             .Ok(bytes) => {
                 let held: Option<str> = .None
-                match (try { if market { held = put_market(path, bytes, mut ours)? } else { put_file(path, bytes)? } }) {
+                match (try { if market { sync_cold(path, bytes)?; held = put_market(path, bytes, mut ours)? } else { put_file(path, bytes)? } }) {
                     .Ok(_) => {},
                     .Err(why) => { std.sys.Stdio.eprintln("snapshot save failed ($path): $why") },
                 }

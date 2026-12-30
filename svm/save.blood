@@ -10,7 +10,8 @@ priv const SAVE_VERSION_V2: u32 = 2
 priv const SAVE_VERSION_V3: u32 = 3
 priv const SAVE_VERSION_V4: u32 = 4
 priv const SAVE_VERSION_V5: u32 = 5
-priv const SAVE_VERSION: u32 = 6
+priv const SAVE_VERSION_V6: u32 = 6
+priv const SAVE_VERSION: u32 = 7
 priv const SAVE_NAME_MAX: u64 = 64
 priv const SAVE_SYMBOL_MAX: u64 = 24
 priv const SAVE_URI_MAX: u64 = 300
@@ -35,21 +36,27 @@ priv const SAVE_TRUTH_BYTES: u64 = 24
 priv const SAVE_TRUTH_COIN_BYTES: u64 = 17
 priv const SAVE_HOLE_BYTES: u64 = 16
 priv const SAVE_TRUTH_VENUE_BYTES: u64 = 8
+/// Since v7 the head is followed by how much of which files in the folder beside it belongs to the market (`cold.blood`): 12 bytes, and 28 for each.
+priv const SAVE_FOLDER_BYTES: u64 = 12
+priv const SAVE_COLD_BYTES: u64 = 28
 
 /// Maximum snapshot file size read from disk at startup.
 pub const SAVE_READ_MAX: u64 = 256_000_000
 
 /// Serializes the full market state into a versioned binary snapshot (`BLOODMK1`), honoring `m`'s active `Scale` caps.
 pub fn Market.snapshot(m: Market) -> Vec<u8> {
-    let makers_max = m.coins_max * 2
+    // Where coins lie on the disk as well, there is no limit to how many there are.
+    let far = m.cold.any()
     let makers_total = m.makers.len()
+    let makers_max = if far { makers_total } else { m.coins_max * 2 }
     let makers_start = if makers_total > makers_max { makers_total - makers_max } else { 0 }
     let makers_count = makers_total - makers_start
-    let coins_count = less(m.coins.len(), m.coins_max)
+    let coins_count = if far { m.coins.len() } else { less(m.coins.len(), m.coins_max) }
     let venues_count = less(m.venues.pools.len(), m.venues.cap)
     let funders_count = less(m.funders.ring.len(), m.funders.cap)
 
     let cap: u64 = 8 + 4 + 56 + 4 + makers_count * SAVE_MAKER_BYTES + 4 + 4 + 12 + funders_count * SAVE_FUNDER_BYTES + SAVE_TRUTH_BYTES
+    cap += SAVE_FOLDER_BYTES + m.cold.files.len() * SAVE_COLD_BYTES
     for i in 0..coins_count {
         let c: view Coin = m.coins[i]
         cap += SAVE_COIN_MIN_BYTES
@@ -81,6 +88,7 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
     out.push_u64_le(m.sol_at)
     out.push_u64_le(m.made)
     out.push_u64_le(m.trades)
+    save_cold(mut out, m.cold)
 
     let mk = m.makers.keys_view()
     let mv = m.makers.values_view()
@@ -117,18 +125,37 @@ priv fn save_truth(mut out: std.bytes.Bytes, m: Market, coins_count: u64, venues
         let (at, slot) = if c.followed && c.open_at > 0 { (c.open_at, c.open_slot) } else { m.true_at(i) }
         out.push_u64_le(at)
         out.push_u64_le(slot)
-        out.push_byte(c.holes.len().to_u8())
-        for hole in c.holes {
-            out.push_u32_le(hole.from)
-            out.push_u32_le(hole.to)
-            out.push_u32_le(hole.price.to_bits())
-            out.push_u32_le(hole.pool.to_bits())
-        }
+        save_holes(mut out, c.holes)
     }
     for i in 0..venues_count {
         let p: view VenuePool = m.venues.pools[i]
         out.push_u64_le(if p.followed { m.now } else { p.known_at })
     }
+}
+
+priv fn save_holes(mut out: std.bytes.Bytes, holes: [CoinHole]) {
+    out.push_byte(holes.len().to_u8())
+    for hole in holes {
+        out.push_u32_le(hole.from)
+        out.push_u32_le(hole.to)
+        out.push_u32_le(hole.price.to_bits())
+        out.push_u32_le(hole.pool.to_bits())
+    }
+}
+
+priv fn load_holes(mut r: std.bytes.Reader) -> Option<Vec<CoinHole>> {
+    let out: Vec<CoinHole> = []
+    let count = r.u8()?.to_u64()
+    if count > HOLES_MOST { return .None }
+    for _ in 0..count {
+        let from = r.u32_le()?
+        let to = r.u32_le()?
+        let price = std.f32.from_bits(r.u32_le()?)
+        let pool = std.f32.from_bits(r.u32_le()?)
+        if to < from || !price.is_finite() || price < 0.0 || !pool.is_finite() || pool < 0.0 { return .None }
+        out.push(CoinHole { from, to, price, pool })
+    }
+    .Some(move out)
 }
 
 /// Reads what `save_truth` wrote. `.None` if something in it cannot be.
@@ -144,16 +171,7 @@ priv fn load_truth(mut r: std.bytes.Reader, mut m: Market) -> Option<()> {
         if at > SAVE_U64_MAX || slot > SAVE_U64_MAX { return .None }
         m.coins[i].known_at = at
         m.coins[i].known_slot = slot
-        let count = r.u8()?.to_u64()
-        if count > HOLES_MOST { return .None }
-        for _ in 0..count {
-            let from = r.u32_le()?
-            let to = r.u32_le()?
-            let price = std.f32.from_bits(r.u32_le()?)
-            let pool = std.f32.from_bits(r.u32_le()?)
-            if to < from || !price.is_finite() || price < 0.0 || !pool.is_finite() || pool < 0.0 { return .None }
-            m.coins[i].holes.push(CoinHole { from, to, price, pool })
-        }
+        m.coins[i].holes = load_holes(mut r)?
     }
     for i in 0..m.venues.pools.len() {
         let at = r.u64_le()?
@@ -163,18 +181,19 @@ priv fn load_truth(mut r: std.bytes.Reader, mut m: Market) -> Option<()> {
     .Some(())
 }
 
-/// Restores a market from a binary snapshot (v1-v6) under standard container caps.
+/// Restores a market from a binary snapshot (v1-v7) under standard container caps.
 fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> {
     Market.restore_with(bytes, secret, Scale.standard())
 }
 
-/// Restores a market from a binary snapshot (v1 to v6) honoring `scale` caps, rebuilding all hash indexes cleanly.
+/// Restores a market from a binary snapshot (v1 to v7) honoring `scale` caps, rebuilding all hash indexes cleanly. What lies in the folder beside the
+/// file is not read yet: that is what `ColdFiles.open` does.
 /// Returns `.None` on any truncated, malformed, or out-of-bounds input. Nothing in it is followed: every price is as old as the file, or older.
 pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale) -> Option<Market> {
     let r = std.bytes.Reader.new(bytes)
     if !std.bytes.eq(r.take(8)?, SAVE_MAGIC) { return .None }
     let version = r.u32_le()?
-    if version != SAVE_VERSION_V1 && version != SAVE_VERSION_V2 && version != SAVE_VERSION_V3 && version != SAVE_VERSION_V4 && version != SAVE_VERSION_V5 && version != SAVE_VERSION { return .None }
+    if version != SAVE_VERSION_V1 && version != SAVE_VERSION_V2 && version != SAVE_VERSION_V3 && version != SAVE_VERSION_V4 && version != SAVE_VERSION_V5 && version != SAVE_VERSION_V6 && version != SAVE_VERSION { return .None }
 
     let since = r.u64_le()?
     let now = r.u64_le()?
@@ -186,9 +205,11 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
     if !sol.is_finite() || sol < 0.0 { return .None }
     if since > SAVE_U64_MAX || now > SAVE_U64_MAX || slot > SAVE_U64_MAX || sol_at > SAVE_U64_MAX { return .None }
 
+    let files: Vec<ColdFile> = if version >= SAVE_VERSION { load_cold(mut r)? } else { [] }
+    let far = files.len() > 0
     let makers_max = scale.coins_max * 2
     let makers_len = r.u32_le()?.to_u64()
-    if makers_len > makers_max || r.remaining() < makers_len * SAVE_MAKER_BYTES { return .None }
+    if !far && makers_len > makers_max || r.remaining() < makers_len * SAVE_MAKER_BYTES { return .None }
     let makers = std.SecureMap.with_key_and_capacity<Key, (u32, u32)>(secret, makers_len)
     for _ in 0..makers_len {
         let k = key_at(r.take(32)?, 0)
@@ -199,7 +220,7 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
 
     let coins_len = r.u32_le()?.to_u64()
     let coin_min_bytes = if version >= SAVE_VERSION_V3 { SAVE_COIN_MIN_BYTES } else { SAVE_COIN_MIN_BYTES_V2 }
-    if coins_len > scale.coins_max || r.remaining() < coins_len * coin_min_bytes { return .None }
+    if !far && coins_len > scale.coins_max || r.remaining() < coins_len * coin_min_bytes { return .None }
     let coins = Vec.with_capacity<Coin>(coins_len)
     let index = std.SecureMap.with_key_and_capacity<Key, u64>(secret, coins_len)
     let spots = std.SecureMap.with_key_and_capacity<Key, u64>(secret, coins_len * 2)
@@ -224,9 +245,10 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
     let m = Market {
         coins: move coins, index: move index, spots: move spots, makers: move makers, secret,
         slot, now, sol, sol_at, since, made, trades, quotes: move quotes, venues: move venues, funders: move funders,
-        explorer: Explorer.new(secret),
+        explorer: Explorer.new(secret), cold: Cold.new(secret),
     }
-    if version >= SAVE_VERSION { load_truth(mut r, mut m)? } else {
+    m.cold.files = move files
+    if version >= SAVE_VERSION_V6 { load_truth(mut r, mut m)? } else {
         for i in 0..m.coins.len() { m.coins[i].known_at = now; m.coins[i].known_slot = slot }
         for i in 0..m.venues.pools.len() { m.venues.pools[i].known_at = now }
     }

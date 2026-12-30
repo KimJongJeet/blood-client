@@ -189,9 +189,7 @@ pub fn Live.confirm(mut l: Live, place: u64) -> bool { l.market.confirm(l.bank.s
 /// The same for all coins that these accounts belong to: curves and pools, and the token accounts of those.
 pub fn Live.confirm_keys(mut l: Live, keys: [Key]) {
     for one in keys {
-        let place = l.market.spots.get_cloned(one) ?? NO_PLACE
-        if place == NO_PLACE { if l.bank.store.holding(one) is .Some(h) { place = l.market.spots.get_cloned(h.1) ?? NO_PLACE } }
-        if place != NO_PLACE { let _ = l.confirm(place) }
+        if l.market.place_by(l.bank.store, one) is .Some(place) { let _ = l.confirm(place) }
     }
 }
 
@@ -221,7 +219,7 @@ pub fn Live.doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [
         let one = keys[i]
         if one == PUMP { pumps = true }
         if writes[i] && !one.reserved() { l.bank.store.spoil(one) }
-        let place = l.market.spots.get_cloned(one) ?? (l.market.index.get_cloned(one) ?? NO_PLACE)
+        let place = l.market.spots.get_cloned(one) ?? (l.market.place_of(one) ?? NO_PLACE)
         if place != NO_PLACE {
             l.market.coins[place].moved = l.market.slot
             if !places.contains(place) { places.push(place) }
@@ -463,7 +461,7 @@ priv fn Live.put_back(mut l: Live, keys: [Key]) {
 /// Somebody wants to see a coin. If we do not know it, it is looked for.
 pub fn Live.wish_for(mut l: Live, mint: Key) {
     if l.fill.on() { l.look_at(mint) }
-    if mint == WRAPPED || mint == USDC || l.market.index.contains(mint) || l.doubts.wishes.len() >= l.doubts.wishes_most { return }
+    if mint == WRAPPED || mint == USDC || l.market.place_of(mint) is .Some(_) || l.doubts.wishes.len() >= l.doubts.wishes_most { return }
     if l.doubts.none.get_cloned(mint) is .Some(when) { if when + WISH_AGAIN > l.market.slot { return } }
     for one in l.doubts.wishes { if one.mint == mint { return } }
     l.doubts.wishes.push(Wish { mint, keys: [], asked: 0, turns: 0 })
@@ -562,7 +560,7 @@ priv fn Live.urgent(l: Live) -> bool {
 
 /// Whether we follow the coin at `at` among the unsure ones, or have seen it being made.
 priv fn Live.familiar(l: Live, at: u64) -> bool {
-    if l.market.index.contains(l.doubts.unsure[at].mint) { return true }
+    if l.market.knows(l.doubts.unsure[at].mint) { return true }
     for d in l.doubts.unsure[at].doubts { if d.made { return true } }
     false
 }
@@ -902,7 +900,7 @@ pub fn Coin.restate(mut c: Coin, is: Stand) {
 /// Takes in a coin that is older than we are, or whose creation we could not run, from what the store has. Gives the accounts that are missing
 /// for that, and none if there is no such coin.
 fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec<Key> {
-    if l.market.index.contains(mint) { return [] }
+    if l.market.place_of(mint) is .Some(_) { return [] }
     let curve = curve_of(mint)
     let .Some(a) = l.bank.store.account(curve) else { return [curve, mint] }
     let .Some(m) = l.bank.store.account(mint) else { return [curve, mint] }

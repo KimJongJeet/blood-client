@@ -1,0 +1,609 @@
+namespace svm
+
+// Coins that lie on the disk: how they go there, who brings them back, and what a market file is without them.
+
+priv const COLD_DAY: u64 = COLD_AFTER + COLD_EVERY
+
+/// A folder of its own for a test. The market file would be `market.bin` in there.
+priv fn cold_spot(word: str) -> str { "/tmp/blood-svm-cold-$word-${std.perf.now_ns()}" }
+
+priv fn cold_begin(spot: str, mut l: Live) -> ColdFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let notes: Vec<str> = []
+    let files = ColdFiles.open("$spot/market.bin", 1_700_000_000, mut l.market, mut notes)?
+    assert notes.len() == 0
+    files
+}
+
+/// What somebody gets who asks for a page. That may bring coins back.
+priv fn asked(mut l: Live, path: str) -> str {
+    let frame: Vec<u8> = [2]
+    frame.push_u64_le(7)
+    frame.push_str(path)
+    let .Some(back) = l.take(frame) else { return "nothing" }
+    if back.byte(12) == 0 { return "none" }
+    Vec.into_str(back.view_of()[13..].to_vec()) ?? ""
+}
+
+/// Makes the coin with this number, "Drop 7" with the ticker "DROP7". One wallet buys some of it.
+priv fn cold_coin_of(mut l: Live, n: u64, maker: Key) -> Key {
+    let mint = synth_key(n, 0xc0)
+    l.market.births(l.bank.store, [birth_named(mint, maker, "Drop $n", "DROP$n", "https://example.com/$n.json", false)])
+    let (coins, money) = (1_038_000_000_000_000 - n * 1_000_000_000_000, 31_000_000_000 + n * 1_000_000_000)
+    put_curve(mut l.bank.store, mint, coins, money, false)
+    cold_buy(mut l, n, synth_key(n, 0xc1), coins, money)
+    mint
+}
+
+/// `who` buys some of the coin with this number, which leaves so much in its curve.
+priv fn cold_buy(mut l: Live, n: u64, who: Key, coins: u64, money: u64) {
+    let mint = synth_key(n, 0xc0)
+    l.market.hold([Holding { account: Key { bytes: std.crypto.sha256(who.bytes) }, mint, owner: who, before: 0, after: 1_000_000_000_000 }])
+    l.market.hear(l.bank.store, [deal_told(mint, who, true, 1_000_000_000, 1_000_000_000_000, money, coins, 0, SYSTEM, (0, 0))], [n.to_u8(); 64])
+}
+
+/// So much time goes by that nobody has traded any coin for long.
+priv fn cold_wait(mut l: Live) {
+    l.market.now += COLD_DAY
+    l.market.slot += 450_000
+    l.market.chill()
+}
+
+/// The pages that are about one coin.
+priv fn cold_pages(n: u64) -> Vec<str> {
+    let (mint, fan) = (synth_key(n, 0xc0).text(), synth_key(n, 0xc1).text())
+    [
+        "/market/of/$mint", "/market/find/drop$n", "/market/find/Drop%20$n", "/market/find/$mint", "/market/trades/$mint", "/market/holders/$mint",
+        "/market/traders/$mint", "/market/trader/$mint/$fan", "/market/candles/$mint/1/10", "/market/candles/$mint/60/10", "/market/candles/$mint/3600/10",
+        "/market/about/$mint", "/market/forensics/$mint", "/market/explorer/address/$mint", "/market/explorer/address/$fan",
+    ]
+}
+
+test "a coin that nobody trades any more lies on the disk, and every page about it stays what it was" {
+    provide { std.sys.Host } {
+        // One page at a time, once from memory, before it has been written, and once from the file.
+        for flushed in [false, true] {
+            for i in 0..cold_pages(1).len() {
+                let spot = cold_spot("pages")
+                defer { let _ = try std.sys.Fs.remove_tree(spot) }
+                let (l, stays) = (calm_live(), calm_live())
+                let files = cold_begin(spot, mut l)?
+                defer { files.close() }
+                for n in 1u64..5 { let _ = cold_coin_of(mut l, n, who(2)); let _ = cold_coin_of(mut stays, n, who(2)) }
+                cold_wait(mut l)
+                cold_wait(mut stays)
+                assert l.market.coins.len() == 0 && l.market.cold.len() == 4 && l.market.count() == 4 && !l.market.cold.whole()
+                assert stays.market.coins.len() == 4 && stays.market.count() == 4
+                if flushed { files.flush(mut l.market)?; assert l.market.cold.whole() && l.market.cold.waits() == 0 }
+                let path = cold_pages(1)[i]
+                let (is, was) = (asked(mut l, path), asked(mut stays, path))
+                assert was != "none" && is == was
+                // Only what the page is about has come back.
+                assert l.market.coins.len() == 1 && l.market.count() == 4 && l.market.cold.back == 1 && l.market.cold.lost == 0
+            }
+        }
+    }
+}
+
+test "whoever looks for a name or for the maker of coins finds those on the disk too" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("names")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let (l, stays) = (calm_live(), calm_live())
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        for n in 1u64..13 { let _ = cold_coin_of(mut l, n, who(2)); let _ = cold_coin_of(mut stays, n, who(2)) }
+        cold_wait(mut l)
+        cold_wait(mut stays)
+        files.flush(mut l.market)?
+        // Four of twelve are called like that: 1, 10, 11 and 12.
+        assert asked(mut l, "/market/find/DROP1") == asked(mut stays, "/market/find/DROP1") && l.market.coins.len() == 4
+        assert asked(mut l, "/market/find/nothing%20like%20it") == asked(mut stays, "/market/find/nothing%20like%20it") && l.market.coins.len() == 4
+        // One letter is in nearly every name. On the disk only those are looked for that are nothing else.
+        let short = who(41)
+        l.market.births(l.bank.store, [birth_named(short, who(3), "A letter", "Q", "https://example.com/q.json", false)])
+        l.market.now += COLD_DAY
+        l.market.slot += 450_000
+        for n in 1u64..3 { cold_buy(mut l, n, who(9), 1_000_000_000_000_000, 32_000_000_000) }
+        l.market.chill()
+        assert l.market.coins.len() == 2
+        assert asked(mut l, "/market/find/q").contains(short.text()) && l.market.coins.len() == 3
+        assert asked(mut l, "/market/find/d").contains("DROP1") && l.market.coins.len() == 3
+    }
+}
+
+test "how many coins a maker has made is known, wherever they lie" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("maker")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let (l, stays) = (calm_live(), calm_live())
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        for n in 1u64..13 { let _ = cold_coin_of(mut l, n, who(2)); let _ = cold_coin_of(mut stays, n, who(2)) }
+        cold_wait(mut l)
+        cold_wait(mut stays)
+        files.flush(mut l.market)?
+        for n in 1u64..5 { assert l.market.place_of(synth_key(n, 0xc0)) is .Some }
+        // How many he has made is known without reading them all.
+        assert l.market.made_cold(who(2), 0) == (8, 0, 8) && l.market.made_cold(who(2), 1_800_000_001) == (8, 0, 0) && l.market.made_cold(who(3), 0) == (0, 0, 0)
+        assert asked(mut l, "/market/maker/${who(2).text()}") == asked(mut stays, "/market/maker/${who(2).text()}")
+        assert l.market.count() == 12 && l.market.cold.lost == 0
+    }
+}
+
+test "a trade, a transfer and an account of its curve each bring a coin back" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("woken")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        let mints: Vec<Key> = []
+        for n in 0u64..5 { mints.push(cold_coin_of(mut l, n, who(2))) }
+        cold_wait(mut l)
+        files.flush(mut l.market)?
+        // Somebody buys the first one.
+        put_curve(mut l.bank.store, mints[0], 1_000_000_000_000_000, 32_000_000_000, false)
+        cold_buy(mut l, 0, who(9), 1_000_000_000_000_000, 32_000_000_000)
+        let place = l.market.find(mints[0]) ?? NO_PLACE
+        assert place != NO_PLACE && l.market.coins.len() == 1
+        assert l.market.coins[place].traded == 2 && l.market.coins[place].trades.len() == 2 && l.market.coins[place].holders == 2 && l.market.coins[place].followed
+        assert near(l.market.coins[place].price, 32.0 / 1_000_000_000.0)
+        // Somebody passes some of the second one on. Whose balance stays the same has done nothing.
+        let fan = synth_key(1, 0xc1)
+        l.market.hold([Holding { account: who(20), mint: mints[1], owner: fan, before: 5, after: 5 }])
+        assert l.market.coins.len() == 1
+        l.market.hold([Holding { account: who(20), mint: mints[1], owner: fan, before: 1_000_000_000_000, after: 0 }, Holding { account: who(21), mint: mints[1], owner: who(8), before: 0, after: 1_000_000_000_000 }])
+        let place = l.market.find(mints[1]) ?? NO_PLACE
+        assert place != NO_PLACE && l.market.coins[place].holders == 1 && l.market.coins[place].transfers.len() == 1
+        // The chain has told what lies in the curve of the third one.
+        let vault = purse_of(curve_of(mints[2]), mints[2], TOKEN_2022)
+        assert l.market.place_by(l.bank.store, vault) is .Some(at) && l.market.coins[at].mint == mints[2]
+        // What somebody has in his wallet is no curve, and an account that nobody knows is nothing.
+        put_spl_vault(mut l.bank.store, who(30), mints[3], who(31), 7)
+        assert l.market.place_by(l.bank.store, who(30)) is .None && l.market.place_by(l.bank.store, who(32)) is .None && l.market.coins.len() == 3
+        // The fourth one gets a pool, and that one is an account of it as well.
+        let place = l.market.place_of(mints[3]) ?? NO_PLACE
+        let pool = pool_of(mints[3], WRAPPED)
+        put_pool(mut l.bank.store, mints[3], 200_000_000_000_000, 85_000_000_000)
+        let is = l.bank.store.account(pool) ?? Account { owner: POOLS, lamports: 0, data: [], executable: false }
+        let data = is.data.clone()
+        Vec.copy_from_slice(mut data, 43, mints[3].bytes, 0, 32)
+        l.bank.store.put(pool, Account { owner: POOLS, lamports: 1, data: move data, executable: false })
+        l.market.bond(l.bank.store, place, pool)
+        cold_wait(mut l)
+        assert l.market.coins.len() == 0 && l.market.cold.len() == 5
+        assert l.market.place_by(l.bank.store, pool) is .Some(at) && l.market.coins[at].mint == mints[3] && l.market.coins[at].pool == .Some(pool)
+        assert l.market.made_cold(who(2), 0).1 == 0 && l.market.spots.contains(pool) && l.market.spots.contains(curve_of(mints[3]))
+    }
+}
+
+test "a coin that somebody has only looked at is not written again" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("looked")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        let mint = cold_coin_of(mut l, 1, who(2))
+        cold_wait(mut l)
+        files.flush(mut l.market)?
+        let size = l.market.cold.files[0].bytes()
+        assert size > 0 && l.market.cold.lines.len() == 1
+        for _ in 0..3 {
+            assert asked(mut l, "/market/of/${mint.text()}").contains("DROP1")
+            // It stays for a while, and then it goes.
+            l.market.now += COLD_ASKED - 1
+            l.market.chill()
+            assert l.market.coins.len() == 1
+            l.market.now += COLD_EVERY
+            l.market.chill()
+            assert l.market.coins.len() == 0 && l.market.cold.len() == 1 && l.market.cold.waits() == 0 && l.market.cold.lines.len() == 1
+        }
+        files.flush(mut l.market)?
+        assert l.market.cold.files[0].bytes() == size
+        // Once somebody has bought some there is more to say about it, and the old copy does not count any more.
+        cold_buy(mut l, 1, who(9), 1_000_000_000_000_000, 32_000_000_000)
+        cold_wait(mut l)
+        files.flush(mut l.market)?
+        assert l.market.cold.files[0].bytes() > size * 2 && l.market.cold.lines.len() == 2 && l.market.cold.len() == 1 && l.market.count() == 1
+        assert l.market.made_cold(who(2), 0) == (1, 0, 1)
+        assert asked(mut l, "/market/find/drop1").contains("DROP1") && l.market.coins.len() == 1 && l.market.coins[0].traded == 2
+    }
+}
+
+test "a market file and the folder beside it are one market, however old the file is" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("restart")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let path = "$spot/market.bin"
+        let l = calm_live()
+        let mints: Vec<Key> = []
+        let saved: Vec<Vec<u8>> = []
+        {
+            let files = cold_begin(spot, mut l)?
+            defer { files.close() }
+            for n in 0u64..4 { mints.push(cold_coin_of(mut l, n, who(2))) }
+            // Once with all of them in memory, once with none of them, and once after another trade.
+            saved.push(l.market.snapshot())
+            cold_wait(mut l)
+            files.flush(mut l.market)?
+            saved.push(l.market.snapshot())
+            cold_buy(mut l, 0, who(9), 1_000_000_000_000_000, 32_000_000_000)
+            cold_buy(mut l, 1, who(9), 1_000_000_000_000_000, 32_000_000_000)
+            cold_wait(mut l)
+            files.flush(mut l.market)?
+            cold_buy(mut l, 1, who(10), 990_000_000_000_000, 33_000_000_000)
+            saved.push(l.market.snapshot())
+        }
+        let (one, two, three) = (saved[0].clone(), saved[1].clone(), saved[2].clone())
+        assert std.bytes.load_u32_le(one, 76) == 0 && std.bytes.load_u32_le(two, 76) == 1 && two.len() < one.len()
+        for (bytes, first, second, warm) in [(one.clone(), 1u64, 1u64, 4u64), (two.clone(), 1, 1, 0), (three.clone(), 2, 3, 1)] {
+            std.sys.Fs.write(path, bytes)?
+            let next = calm_live()
+            assert next.load_files(path) is .Some
+            let .Some(again) = next.open_cold(path) else { assert false; return }
+            defer { again.close() }
+            assert next.market.coins.len() == warm && next.market.count() == 4 && next.market.makers.get_cloned(who(2)) == .Some((4, 0))
+            assert asked(mut next, "/market/of/${mints[0].text()}").contains("DROP0") && asked(mut next, "/market/find/drop1").contains("DROP1")
+            for (i, traded) in [(0u64, first), (1, second), (2, 1), (3, 1)] {
+                let place = next.market.place_of(mints[i]) ?? NO_PLACE
+                assert place != NO_PLACE && next.market.coins[place].traded == traded && next.market.coins[place].trades.len() == traded
+                assert next.market.coins[place].wallets.len() == traded && next.market.coins[place].holders == traded && !next.market.coins[place].followed
+            }
+            assert next.market.count() == 4 && next.market.cold.lost == 0
+            // Every engine has files of its own, and what it puts away does not get into those of another one.
+            let last = next.market.cold.files.len() - 1
+            assert next.market.cold.files[last].number > 1_700_000_000 && next.market.cold.files[last].bytes() == 0
+            cold_wait(mut next)
+            again.flush(mut next.market)?
+            assert next.market.coins.len() == 0 && next.market.cold.len() == 4
+            // Whoever comes after that one has both.
+            std.sys.Fs.write(path, next.market.snapshot())?
+            let third = calm_live()
+            assert third.load_files(path) is .Some
+            let .Some(more) = third.open_cold(path) else { assert false; return }
+            defer { more.close() }
+            assert third.market.coins.len() == 0 && third.market.count() == 4
+            let place = third.market.place_of(mints[1]) ?? NO_PLACE
+            assert place != NO_PLACE && third.market.coins[place].traded == second
+        }
+    }
+}
+
+test "a coin that cannot be read any more is missing, and no other one" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("damage")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        for n in 0u64..3 { let _ = cold_coin_of(mut l, n, who(2)) }
+        cold_wait(mut l)
+        files.flush(mut l.market)?
+        let line = l.market.cold.lines[1]
+        let _ = std.sys.Fs.write_at(files.coins, line.at + 200, [0xee, 0xee, 0xee])?
+        assert l.market.place_of(line.mint) is .None && l.market.cold.lost == 1 && l.market.coins.len() == 0 && l.market.count() == 2
+        // From then on it is a coin that nobody knows.
+        assert !l.market.knows(line.mint) && l.market.place_of(line.mint) is .None && l.market.cold.lost == 1
+        assert l.market.place_of(l.market.cold.lines[0].mint) is .Some && l.market.place_of(l.market.cold.lines[2].mint) is .Some
+    }
+}
+
+test "without its folder a market goes on, and has its coins again once that is back" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("gone")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let path = "$spot/market.bin"
+        {
+            let l = calm_live()
+            let files = cold_begin(spot, mut l)?
+            defer { files.close() }
+            for n in 0u64..3 { let _ = cold_coin_of(mut l, n, who(2)) }
+            cold_wait(mut l)
+            let _ = cold_coin_of(mut l, 3, who(2))
+            files.flush(mut l.market)?
+            std.sys.Fs.write(path, l.market.snapshot())?
+        }
+        std.sys.Fs.rename("$spot/market.cold", "$spot/elsewhere")?
+        {
+            let next = calm_live()
+            assert next.load_files(path) is .Some
+            let notes: Vec<str> = []
+            let again = ColdFiles.open(path, 1_700_100_000, mut next.market, mut notes)?
+            defer { again.close() }
+            assert notes.len() == 1 && notes[0].contains("1700000000") && next.market.count() == 1 && next.market.find(synth_key(3, 0xc0)) is .Some
+            cold_wait(mut next)
+            again.flush(mut next.market)?
+            assert next.market.coins.len() == 0 && next.market.cold.len() == 1
+            std.sys.Fs.write(path, next.market.snapshot())?
+        }
+        for end in ["coins", "lines", "funders"] { std.sys.Fs.rename("$spot/elsewhere/1700000000.$end", "$spot/market.cold/1700000000.$end")? }
+        let last = calm_live()
+        assert last.load_files(path) is .Some
+        let .Some(more) = last.open_cold(path) else { assert false; return }
+        defer { more.close() }
+        assert last.market.count() == 4 && last.market.coins.len() == 0
+        for n in 0u64..4 { assert last.market.place_of(synth_key(n, 0xc0)) is .Some }
+    }
+}
+
+test "what a coin on the disk costs is said to be of now only if no block has been missing since" {
+    provide { std.sys.Host } {
+        for missing in [false, true] {
+            let spot = cold_spot("gaps")
+            defer { let _ = try std.sys.Fs.remove_tree(spot) }
+            let l = calm_live()
+            let files = cold_begin(spot, mut l)?
+            defer { files.close() }
+            let mint = cold_coin_of(mut l, 1, who(2))
+            cold_wait(mut l)
+            let gone = l.market.now
+            files.flush(mut l.market)?
+            l.market.now += 600
+            l.market.slot += 3_000
+            if missing { l.market.lose_all() }
+            l.market.sol_at = l.market.now
+            let row = cells(l, mint)
+            assert row.len() < 5
+            let told = asked(mut l, "/market/of/${mint.text()}")
+            let place = l.market.find(mint) ?? NO_PLACE
+            assert place != NO_PLACE && told.contains("DROP1")
+            assert l.market.coins[place].followed == !missing && l.market.is_old(place) == missing
+            assert l.market.true_at(place).0 == (if missing { gone } else { l.market.now })
+            // Somebody has asked for it, so what it costs now is the next thing that the engine asks for.
+            assert l.fill.coins.len() == (if missing { 1 } else { 0 }) && l.market.cold.woken.len() == 0
+        }
+    }
+}
+
+test "a coin that others trade against stays as long as they do, and comes back with them" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("base")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        let base = cold_coin_of(mut l, 1, who(2))
+        l.market.now += COLD_DAY
+        l.market.slot += 450_000
+        let mint = who(40)
+        l.market.births(l.bank.store, [birth_paid_with(mint, who(2), base)])
+        assert l.market.find(mint) is .Some && l.market.coins[l.market.find(mint) ?? 0].quote == base
+        l.market.chill()
+        assert l.market.coins.len() == 2
+        // Then nobody trades either of them.
+        cold_wait(mut l)
+        assert l.market.find(mint) is .None && l.market.find(base) is .Some
+        l.market.now += COLD_EVERY
+        l.market.chill()
+        assert l.market.coins.len() == 0 && l.market.cold.len() == 2
+        files.flush(mut l.market)?
+        assert l.market.place_of(mint) is .Some && l.market.find(base) is .Some && l.market.coins.len() == 2
+        // The other way round only that one is needed.
+        cold_wait(mut l)
+        l.market.now += COLD_EVERY
+        l.market.chill()
+        assert l.market.coins.len() == 0 && l.market.place_of(base) is .Some && l.market.coins.len() == 1
+        // A new one that trades against it needs it as well.
+        cold_wait(mut l)
+        assert l.market.coins.len() == 0
+        l.market.births(l.bank.store, [birth_paid_with(who(41), who(2), base)])
+        assert l.market.coins.len() == 2 && l.market.find(base) is .Some
+    }
+}
+
+test "with a folder no coin has to go for another one" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("limit")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let (l, without) = (calm_live(), calm_live())
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        l.market.coins_max = 3
+        without.market.coins_max = 3
+        for n in 0u64..8 {
+            let _ = cold_coin_of(mut l, n, who(2))
+            let _ = cold_coin_of(mut without, n, who(2))
+        }
+        assert without.market.count() == 3 && l.market.count() == 8 && l.market.coins.len() == 8
+        // Those that have just been traded stay in memory even so.
+        l.market.now += COIN_YOUNG
+        l.market.chill()
+        assert l.market.coins.len() == 8
+        l.market.now += COLD_EVERY
+        l.market.chill()
+        assert l.market.coins.len() == 3 && l.market.cold.len() == 5 && l.market.count() == 8
+        files.flush(mut l.market)?
+        // The file has more makers and coins than there would be room for.
+        for n in 0u64..8 { assert l.market.place_of(synth_key(n, 0xc0)) is .Some }
+        let .Some(back) = Market.restore_with(l.market.snapshot(), std.crypto.SipKey.from_bytes([5; 16]), Scale.standard()) else { assert false; return }
+        assert back.coins.len() == 8
+        // Without one nothing is ever put away.
+        cold_wait(mut without)
+        assert without.market.coins.len() == 3 && without.market.cold.len() == 0
+    }
+}
+
+/// Gives these files another one for their lines. Answers the one that they had.
+priv fn cold_swap(mut cold: Option<ColdFiles>, move other: std.os.Fd) -> std.os.Fd needs { std.sys.Fs } {
+    let ours = std.mem.replace(mut cold, .None)
+    let .Some(files) = move ours else { return move other }
+    let had = std.mem.replace(mut files.lines, move other)
+    let nobody = std.mem.replace(mut cold, .Some(move files))
+    if move nobody is .Some(one) { one.close() }
+    move had
+}
+
+test "what cannot be written is in memory again, and no market is saved before" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let spot = cold_spot("stuck")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let (path, lines) = ("$spot/market.bin", "$spot/market.cold/1700000000.lines")
+        let l = calm_live()
+        let cold: Option<ColdFiles> = .Some(cold_begin(spot, mut l)?)
+        defer { if move cold is .Some(files) { files.close() } }
+        for n in 0u64..3 { let _ = cold_coin_of(mut l, n, who(2)) }
+        cold_wait(mut l)
+        l.put_down(mut cold)
+        assert l.market.cold.whole() && l.market.cold.waits() == 0
+        cold_buy(mut l, 0, who(9), 1_000_000_000_000_000, 32_000_000_000)
+        let fresh = cold_coin_of(mut l, 3, who(2))
+        cold_wait(mut l)
+        assert l.market.coins.len() == 0 && l.market.cold.len() == 4 && !l.market.cold.whole()
+        {
+            let saver = Saver.of_market(path, .None)?
+            defer { saver.dismiss() }
+            // As long as two coins are in none of the files, nothing is saved.
+            l.save_market(saver, true)
+            assert l.saved_at == 0
+            // This file can only be read.
+            std.sys.Fs.close_quiet(cold_swap(mut cold, std.sys.Fs.open(lines, .Read)?))
+            l.put_down(mut cold)
+            assert l.market.cold.stuck && l.market.cold.whole() && l.market.cold.waits() == 0 && l.market.count() == 4 && l.market.coins.len() == 2
+            let place = l.market.find(synth_key(0, 0xc0)) ?? NO_PLACE
+            assert place != NO_PLACE && l.market.coins[place].traded == 2 && l.market.find(fresh) is .Some && l.market.cold.woken.len() == 0
+            // Now it can be saved, with those two in it, and nothing goes to the disk for now.
+            l.save_market(saver, true)
+            assert l.saved_at > 0
+        }
+        l.market.now += COLD_EVERY
+        l.market.chill()
+        assert l.market.coins.len() == 2
+        {
+            let next = calm_live()
+            assert next.load_files(path) is .Some
+            let .Some(again) = next.open_cold(path) else { assert false; return }
+            defer { again.close() }
+            assert next.market.coins.len() == 2 && next.market.count() == 4
+        }
+        // The disk takes something again.
+        std.sys.Fs.close_quiet(cold_swap(mut cold, std.sys.Fs.open(lines, .ReadWrite)?))
+        l.put_down(mut cold)
+        assert !l.market.cold.stuck
+        l.market.chill()
+        l.put_down(mut cold)
+        assert l.market.coins.len() == 0 && l.market.cold.len() == 4 && l.market.cold.whole() && l.market.cold.waits() == 0
+        assert l.market.place_of(fresh) is .Some && l.market.place_of(synth_key(0, 0xc0)) is .Some && l.market.cold.lost == 0
+    }
+}
+
+test "a small market file with a large folder is no poorer than the one before" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("poorer")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let path = "$spot/market.bin"
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        for n in 0u64..30 { let _ = cold_coin_of(mut l, n, who(2)) }
+        let ours: Option<FileMark> = .None
+        let one = l.market.snapshot()
+        assert put_market(path, one, mut ours)? is .None
+        cold_wait(mut l)
+        files.flush(mut l.market)?
+        let two = l.market.snapshot()
+        assert two.len() < one.len() / 4 && put_market(path, two, mut ours)? is .None
+        sync_cold(path, two)?
+        // One that has lost its folder on the way is.
+        l.market.cold.files = []
+        assert put_market(path, l.market.snapshot(), mut ours)? is .Some
+    }
+}
+
+test "blocks put coins away and bring them back" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("blocks")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        for n in 0u64..3 { let _ = cold_coin_of(mut l, n, who(2)) }
+        let _ = l.take(empty_block_frame(1_001, 1_000, 1_800_000_000_200, who(50)))
+        assert l.market.coins.len() == 3
+        let _ = l.take(empty_block_frame(1_002, 1_001, (1_800_000_000 + COLD_DAY) * 1_000, who(51)))
+        assert l.market.coins.len() == 0 && l.market.cold.len() == 3 && l.market.gaps == 0
+        assert asked(mut l, "/market/state").contains(",\"coins\":3,") && asked(mut l, "/market/state").contains(",\"warm\":0,\"cold\":3,")
+    }
+}
+
+test "numbers by address" {
+    let t = Tags.new(std.crypto.SipKey.from_bytes([9; 16]))
+    assert t.get(who(1)) is .None
+    for n in 0u64..20_000 { t.set(synth_key(n, 0xd0), n.to_u32()) }
+    for n in 0u64..20_000 { assert t.get(synth_key(n, 0xd0)) == .Some(n.to_u32()) }
+    for n in 0u64..100 { assert t.get(synth_key(n, 0xd1)) is .None }
+    for n in 0u64..100 { t.set(synth_key(n, 0xd0), 7) }
+    for n in 0u64..200 { assert t.get(synth_key(n, 0xd0)) == .Some(if n < 100 { 7 } else { n.to_u32() }) }
+}
+
+test "who gave a wallet its first SOL is known for all of them, though only the last ones stay in memory" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("funders")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let path = "$spot/market.bin"
+        {
+            let l = calm_live()
+            let files = cold_begin(spot, mut l)?
+            defer { files.close() }
+            l.market.funders.cap = 3
+            for n in 0u64..10 {
+                l.market.fund(synth_key(n, 0xf0), who((60 + n % 2).to_u8()), 1_000 + n, 1_800_000_000 + n.to_u32(), 1_000 + n)
+                // The first one counts, wherever that is written.
+                l.market.fund(synth_key(0, 0xf0), who(70), 5, 5, 5)
+                if n == 6 { files.flush(mut l.market)? }
+            }
+            assert l.market.funders.len() == 3 && l.market.cold.funders == 7 && l.market.funded() == 10
+            for _ in 0..2 {
+                for n in 0u64..10 {
+                    let .Some(e) = l.market.funder_of(synth_key(n, 0xf0)) else { assert false; return }
+                    assert e.funder == who((60 + n % 2).to_u8()) && e.lamports == 1_000 + n && e.at == 1_800_000_000 + n.to_u32() && e.slot == 1_000 + n
+                }
+                assert l.market.funder_of(synth_key(10, 0xf0)) is .None && l.market.funder_of(who(60)) is .None
+                // Whom one wallet gave something, the last one first.
+                let children = l.market.funded_by(who(60), 10)
+                assert children.len() == 5
+                for i in 0..5 { assert children[i].wallet == synth_key(8 - 2 * i, 0xf0) }
+                assert l.market.funded_by(who(61), 2).len() == 2 && l.market.funded_by(who(62), 2).len() == 0
+                assert asked(mut l, "/market/explorer/address/${synth_key(1, 0xf0).text()}").contains("\"fundingChain\":[[\"${synth_key(1, 0xf0).text()}\",\"${who(61).text()}\"")
+                files.flush(mut l.market)?
+            }
+            std.sys.Fs.write(path, l.market.snapshot())?
+        }
+        // The next engine goes on where this one has stopped.
+        let next = calm_live()
+        let .Some(there) = Market.restore(on_disk(path), std.crypto.SipKey.from_bytes([6; 16])) else { assert false; return }
+        next.market = move there
+        let .Some(again) = next.open_cold(path) else { assert false; return }
+        defer { again.close() }
+        next.market.funders.cap = 3
+        assert next.market.funded() == 10
+        next.market.fund(synth_key(2, 0xf0), who(70), 5, 5, 5)
+        next.market.fund(synth_key(10, 0xf0), who(60), 1_010, 1_800_000_010, 1_010)
+        assert next.market.funded() == 11
+        for n in 0u64..11 { assert next.market.funder_of(synth_key(n, 0xf0)) is .Some(e) && e.lamports == 1_000 + n }
+        let children = next.market.funded_by(who(60), 10)
+        assert children.len() == 6 && children[0].wallet == synth_key(10, 0xf0) && children[5].wallet == synth_key(0, 0xf0)
+    }
+}
+
+test "the funders of an older file are parted by time, wherever their ring began" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("ring")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        // It was full and has gone round once more, and then there was room for more.
+        let many = COLD_FUNDERS_NEAR + 50
+        l.market.funders.cap = many
+        for n in 0..many + 500 { l.market.fund(synth_key(n, 0xe0), who(60), n + 1, 1_800_000_000, 1_000 + n) }
+        l.market.funders.cap = many * 10
+        for n in many + 500..many + 520 { l.market.fund(synth_key(n, 0xe0), who(60), n + 1, 1_800_000_000, 1_000 + n) }
+        assert l.market.funders.len() == many + 20
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        assert l.market.funders.len() == COLD_FUNDERS_NEAR && l.market.cold.funders == 70 && l.market.funded() == many + 20
+        for n in 0..70 { assert l.market.cold.funder(n) is .Some(one) && one.0.lamports == 501 + n && l.market.funders.get(synth_key(500 + n, 0xe0)) is .None }
+        assert l.market.funder_of(synth_key(570, 0xe0)) is .Some && l.market.funders.get(synth_key(570, 0xe0)) is .Some && l.market.funder_of(synth_key(499, 0xe0)) is .None
+        l.market.fund(synth_key(many + 520, 0xe0), who(60), 7, 1_800_000_000, 1_000)
+        assert l.market.cold.funder(70) is .Some(one) && one.0.lamports == 571
+    }
+}
