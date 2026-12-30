@@ -1720,7 +1720,7 @@ pub(crate) fn persist_manifest(db: &StateDb, slot: u64, manifest: &[u8]) -> Resu
             {
                 warn!(manifest_slot = slot, error = %err, "failed persisting the Bank block height");
             }
-            db.put_bank_supply(hdr.capitalization)
+            db.put_bank_supply(hdr.slot, hdr.capitalization)
                 .context("failed persisting Bank capitalization")?;
             match encode_bank_inflation_json(&hdr.inflation) {
                 Ok(json_bytes) => db
@@ -3215,7 +3215,7 @@ mod tests {
         bench.load_one().await.unwrap();
         let db = &bench.db;
 
-        assert_eq!(db.get_bank_supply().unwrap(), Some(cap));
+        assert_eq!(db.get_bank_supply().unwrap(), Some((snap_slot, cap)));
         assert_eq!(db.block_height_at(snap_slot), Some(445_000_000));
         assert_eq!(db.transaction_count_at(snap_slot), Some(1_000));
         let infl_bytes = db
@@ -3857,7 +3857,8 @@ mod tests {
             peers: bench.cfg.extra_peers.clone(),
             node_url: String::new(),
         };
-        let healing = tokio::spawn(crate::heal::run(Arc::clone(&bench.db), config));
+        let hub = Arc::new(crate::events::SubscriptionHub::new());
+        let healing = tokio::spawn(crate::heal::run(Arc::clone(&bench.db), hub, config));
         let running = bench.start();
         bench.is_ready().await;
 

@@ -10,6 +10,7 @@ mod chain;
 mod instructions;
 mod refusal;
 mod signatures;
+mod supply;
 mod transactions;
 
 use self::blocks::{is_lasting, SampleCache};
@@ -204,9 +205,7 @@ const SUPPORTED_METHODS: &[&str] = &[
     "getTransactionCount",
     "getInflationGovernor",
     "getInflationRate",
-    "getInflationReward",
     "getSupply",
-    "getLargestAccounts",
     "getStakeMinimumDelegation",
     "getStakeActivation",
     "getClusterNodes",
@@ -282,9 +281,7 @@ const READ_ONLY_GET_RPC_METHODS: &[&str] = &[
     "getTransactionCount",
     "getInflationGovernor",
     "getInflationRate",
-    "getInflationReward",
     "getSupply",
-    "getLargestAccounts",
     "getStakeMinimumDelegation",
     "getStakeActivation",
     "getClusterNodes",
@@ -2699,9 +2696,9 @@ impl RpcEngine {
             "getTransactionCount" => self.rpc_get_transaction_count(id, &params).await,
             "getInflationGovernor" => self.rpc_get_inflation_governor(id, &params).await,
             "getInflationRate" => self.rpc_get_inflation_rate(id, &params).await,
-            "getInflationReward" => self.rpc_get_inflation_reward(id, &params).await,
+            "getInflationReward" => self.rpc_get_inflation_reward(id),
             "getSupply" => self.rpc_get_supply(id, &params).await,
-            "getLargestAccounts" => self.rpc_get_largest_accounts(id, &params).await,
+            "getLargestAccounts" => self.rpc_get_largest_accounts(id),
             "getStakeMinimumDelegation" => {
                 self.rpc_get_stake_minimum_delegation(id, &params).await
             }
@@ -4222,205 +4219,6 @@ impl RpcEngine {
                 "validator": validator,
                 "foundation": foundation,
                 "epoch": epoch,
-            }),
-            "blood-state",
-        )
-    }
-
-    async fn rpc_get_inflation_reward(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(raw_addrs) = param_arr_get(params, 0).and_then(Value::as_array) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "params[0] must be an array of Solana addresses",
-                "blood-state",
-            );
-        };
-        if raw_addrs.len() > MAX_ACCOUNTS_BATCH {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "params[0] must contain at most 100 addresses",
-                "blood-state",
-            );
-        }
-        for item in raw_addrs {
-            if item.as_str().and_then(decode_pubkey).is_none() {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Invalid Solana address in list",
-                    "blood-state",
-                );
-            }
-        }
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 1)) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-
-        // Never fabricate synthetic inflation reward lamports when reward history is absent.
-        let nulls = vec![Value::Null; raw_addrs.len()];
-        ok_outcome(id, Value::Array(nulls), "blood-state")
-    }
-
-    async fn rpc_get_supply(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 0)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-        let _exclude_list = param_arr_get(params, 0)
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("excludeNonCirculatingAccountsList"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let tip = self.current_slot().await.max(self.head_slot_local());
-        let ctx_slot = if commitment == CommitmentLevel::Finalized {
-            self.resolve_finalized_slot(tip).await
-        } else {
-            tip
-        };
-
-        let db = Arc::clone(&self.db);
-        let supply_res = tokio::task::spawn_blocking(move || db.get_bank_supply()).await;
-        let total_lamports = match supply_res {
-            Ok(Ok(Some(lamports))) if lamports > 0 => lamports,
-            Ok(Ok(_)) => {
-                return err_outcome(
-                    id,
-                    ERR_ACCOUNT_STALE,
-                    "bank supply not yet indexed from snapshot",
-                    "blood-state",
-                );
-            }
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
-        };
-
-        let non_circulating_accounts: Vec<String> = Vec::new();
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": ctx_slot,
-                },
-                "value": {
-                    "total": total_lamports,
-                    "circulating": total_lamports,
-                    "nonCirculating": 0u64,
-                    "nonCirculatingAccounts": non_circulating_accounts,
-                },
-            }),
-            "blood-state",
-        )
-    }
-
-    async fn rpc_get_largest_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 0)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-        if let Some(filter) = param_arr_get(params, 0)
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("filter"))
-            .filter(|v| !v.is_null())
-        {
-            match filter.as_str() {
-                Some("circulating") | Some("nonCirculating") => {}
-                _ => {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "filter must be 'circulating' or 'nonCirculating'",
-                        "blood-state",
-                    );
-                }
-            }
-        }
-
-        let tip = self.current_slot().await.max(self.head_slot_local());
-        let ctx_slot = if commitment == CommitmentLevel::Finalized {
-            self.resolve_finalized_slot(tip).await
-        } else {
-            tip
-        };
-        let epoch = self.schedule.epoch_schedule().get_epoch(tip);
-        let db = Arc::clone(&self.db);
-        let top_accounts = tokio::task::spawn_blocking(move || -> Vec<([u8; 32], u64)> {
-            let mut by_pk: HashMap<[u8; 32], u64> = HashMap::new();
-            for prog in [STAKE_PROGRAM_ID, VOTE_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID] {
-                if let Ok((rows, _)) =
-                    db.get_program_accounts_indexed(&prog, None, &[], None, 2_000)
-                {
-                    for (pk, acct) in rows {
-                        if acct.lamports > 0 {
-                            by_pk
-                                .entry(pk)
-                                .and_modify(|v| *v = (*v).max(acct.lamports))
-                                .or_insert(acct.lamports);
-                        }
-                    }
-                }
-            }
-            if by_pk.is_empty() {
-                if let Ok(Some(stakes)) = db.get_epoch_vote_stakes(epoch) {
-                    for (vote_pk, _, stake) in stakes {
-                        if stake > 0 {
-                            by_pk.insert(vote_pk, stake);
-                        }
-                    }
-                }
-            }
-            let mut list: Vec<([u8; 32], u64)> = by_pk.into_iter().collect();
-            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            list.truncate(20);
-            list
-        })
-        .await
-        .unwrap_or_default();
-
-        let value: Vec<Value> = top_accounts
-            .into_iter()
-            .map(|(pk, lamports)| {
-                json!({
-                    "address": encode_pubkey(&pk),
-                    "lamports": lamports,
-                })
-            })
-            .collect();
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": ctx_slot,
-                },
-                "value": value,
             }),
             "blood-state",
         )
@@ -12640,7 +12438,7 @@ mod tests {
         use crate::proof::{encode_hex, sha256};
         use crate::zk::CANONICAL_V2_STATE_TREE_1;
 
-        assert_eq!(SUPPORTED_METHODS.len(), 74);
+        assert_eq!(SUPPORTED_METHODS.len(), 72);
 
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
@@ -13402,7 +13200,7 @@ mod tests {
         }
         complete_snapshot(&db, first_slot + 4);
         db.note_bank_anchor(first_slot, 300_000_000, 9_000_000).unwrap();
-        db.put_bank_supply(640_100_000_000_000_000).unwrap();
+        db.put_bank_supply(first_slot + 4, 640_100_000_000_000_000).unwrap();
         let infl_bytes = crate::manifest::encode_bank_inflation_json(
             &crate::manifest::BankInflationConfig {
                 initial: 0.08,
@@ -13467,9 +13265,7 @@ mod tests {
             { "jsonrpc": "2.0", "id": 3, "method": "getEpochSchedule" },
             { "jsonrpc": "2.0", "id": 4, "method": "getInflationGovernor" },
             { "jsonrpc": "2.0", "id": 5, "method": "getInflationRate" },
-            { "jsonrpc": "2.0", "id": 6, "method": "getInflationReward", "params": [[stake_b58]] },
             { "jsonrpc": "2.0", "id": 7, "method": "getSupply" },
-            { "jsonrpc": "2.0", "id": 8, "method": "getLargestAccounts" },
             { "jsonrpc": "2.0", "id": 9, "method": "getStakeMinimumDelegation" },
             { "jsonrpc": "2.0", "id": 10, "method": "getStakeActivation", "params": [stake_b58] },
             { "jsonrpc": "2.0", "id": 11, "method": "getClusterNodes" },
@@ -13487,7 +13283,7 @@ mod tests {
         let (_, _, res) =
             read_response_json(engine.handle_post(&headers, Bytes::from(batch)).await).await;
 
-        for idx in 0..20 {
+        for idx in 0..18 {
             assert!(
                 res[idx].get("error").is_none(),
                 "method #{idx} returned error: {}",
@@ -13500,28 +13296,26 @@ mod tests {
         assert_eq!(res[2]["result"]["slotsPerEpoch"], 432_000u64);
         assert_eq!(res[3]["result"]["initial"], 0.08);
         assert_eq!(res[4]["result"]["epoch"], epoch);
-        assert_eq!(res[5]["result"], json!([Value::Null]));
-        assert!(res[6]["result"]["value"]["total"].as_u64().unwrap() > 0);
-        assert!(!res[7]["result"]["value"].as_array().unwrap().is_empty());
-        assert_eq!(res[8]["result"]["value"], STAKE_MINIMUM_DELEGATION_LAMPORTS);
-        assert_eq!(res[9]["result"]["state"], "active");
-        assert_eq!(res[9]["result"]["active"], 50_000_000_000u64);
-        let nodes = res[10]["result"].as_array().unwrap();
+        assert!(res[5]["result"]["value"]["total"].as_u64().unwrap() > 0);
+        assert_eq!(res[6]["result"]["value"], STAKE_MINIMUM_DELEGATION_LAMPORTS);
+        assert_eq!(res[7]["result"]["state"], "active");
+        assert_eq!(res[7]["result"]["active"], 50_000_000_000u64);
+        let nodes = res[8]["result"].as_array().unwrap();
         assert!(nodes.iter().any(|n| n["pubkey"] == peer_pk));
         assert!(nodes.iter().any(|n| n["pubkey"] == node_me));
         // The five blocks do not fill a whole minute.
-        assert_eq!(res[11]["result"], json!([]));
-        assert_eq!(res[12]["result"], first_slot + 4);
-        assert_eq!(res[13]["result"], first_slot + 4);
-        assert_eq!(res[14]["result"]["totalStake"], 100_000_000_000u64);
-        assert_eq!(res[15]["result"]["value"]["byIdentity"][&node_me], json!([5, 5]));
+        assert_eq!(res[9]["result"], json!([]));
+        assert_eq!(res[10]["result"], first_slot + 4);
+        assert_eq!(res[11]["result"], first_slot + 4);
+        assert_eq!(res[12]["result"]["totalStake"], 100_000_000_000u64);
+        assert_eq!(res[13]["result"]["value"]["byIdentity"][&node_me], json!([5, 5]));
         assert_eq!(
-            res[16]["result"],
+            res[14]["result"],
             json!([first_slot, first_slot + 1, first_slot + 2])
         );
-        assert_eq!(res[17]["result"]["identity"], node_me);
-        assert_eq!(res[18]["result"], first_slot);
-        assert_eq!(res[19]["result"]["full"], first_slot + 4);
+        assert_eq!(res[15]["result"]["identity"], node_me);
+        assert_eq!(res[16]["result"], first_slot);
+        assert_eq!(res[17]["result"]["full"], first_slot + 4);
 
         srv.abort();
     }
@@ -14136,7 +13930,7 @@ mod tests {
         // 2. Persist real mainnet bank capitalization (640.1M SOL) & inflation (foundation = 0.0)
         //    plus mainnet full_inflation feature activation account (slot 64_800_004 / epoch 150).
         let real_supply: u64 = 640_100_000_000_000_000;
-        db.put_bank_supply(real_supply).unwrap();
+        db.put_bank_supply(467_000_000, real_supply).unwrap();
         let infl_cfg = crate::manifest::BankInflationConfig {
             initial: 0.08,
             terminal: 0.015,

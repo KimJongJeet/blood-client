@@ -2207,7 +2207,7 @@ pub async fn sync_epoch_stakes_from_manifest(
             {
                 warn!(snapshot_slot, error = %err, "failed persisting block height from P2P manifest");
             }
-            if let Err(err) = db_clone.put_bank_supply(hdr.capitalization) {
+            if let Err(err) = db_clone.put_bank_supply(hdr.slot, hdr.capitalization) {
                 warn!(
                     snapshot_slot,
                     capitalization = hdr.capitalization,

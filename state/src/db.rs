@@ -5064,22 +5064,24 @@ impl StateDb {
         Ok(None)
     }
 
-    /// Persists the exact snapshot/bank total lamport supply in `CF_META`.
-    pub fn put_bank_supply(&self, lamports: u64) -> Result<()> {
-        let cf = self.cf(CF_META)?;
-        self.db.put_cf(&cf, META_BANK_SUPPLY, lamports.to_le_bytes())?;
+    /// Keeps how many lamports the bank of `slot` counted, unless it is known for a later slot already.
+    pub fn put_bank_supply(&self, slot: u64, lamports: u64) -> Result<()> {
+        if self.get_bank_supply()?.is_some_and(|(known, _)| known > slot) {
+            return Ok(());
+        }
+        let row = [slot.to_le_bytes(), lamports.to_le_bytes()].concat();
+        self.db.put_cf(&self.cf(CF_META)?, META_BANK_SUPPLY, row)?;
         Ok(())
     }
 
-    /// Reads the persisted snapshot/bank total lamport supply from `CF_META`.
-    pub fn get_bank_supply(&self) -> Result<Option<u64>> {
-        let cf = self.cf(CF_META)?;
-        match self.db.get_cf(&cf, META_BANK_SUPPLY)? {
-            Some(raw) if raw.len() == 8 => {
-                Ok(Some(u64::from_le_bytes(raw.as_slice().try_into().unwrap())))
-            }
-            _ => Ok(None),
-        }
+    /// The slot of a bank and the lamports that it counted. Rows of older versions had no slot, so they do not
+    /// count.
+    pub fn get_bank_supply(&self) -> Result<Option<(u64, u64)>> {
+        let row = self.db.get_cf(&self.cf(CF_META)?, META_BANK_SUPPLY)?;
+        Ok(row.and_then(|row| <[u8; 16]>::try_from(row).ok()).map(|row| {
+            let number = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| row[at + i]));
+            (number(0), number(8))
+        }))
     }
 
     /// Persists the serialized snapshot/bank inflation schedule JSON bytes in `CF_META`.
@@ -9304,10 +9306,11 @@ mod tests {
             assert_eq!(db.get_bank_supply().unwrap(), None);
             assert_eq!(db.get_bank_inflation().unwrap(), None);
 
-            db.put_bank_supply(589_123_456_789_000_000).unwrap();
+            db.put_bank_supply(467_000_000, 589_123_456_789_000_000).unwrap();
             let infl_json = br#"{"initial":0.08,"terminal":0.015,"taper":0.15,"foundation":0.0,"foundationTerm":0.0}"#;
             db.put_bank_inflation(infl_json).unwrap();
-            assert_eq!(db.get_bank_supply().unwrap(), Some(589_123_456_789_000_000));
+            let supply = Some((467_000_000, 589_123_456_789_000_000));
+            assert_eq!(db.get_bank_supply().unwrap(), supply);
             assert_eq!(
                 db.get_bank_inflation().unwrap().as_deref(),
                 Some(infl_json.as_slice())
@@ -9354,7 +9357,7 @@ mod tests {
 
         // Reopen from disk and verify bank_supply, bank_inflation, proofs, and shred leaves persist cleanly.
         let db2 = StateDb::open(dir.path(), 32).unwrap();
-        assert_eq!(db2.get_bank_supply().unwrap(), Some(589_123_456_789_000_000));
+        assert_eq!(db2.get_bank_supply().unwrap(), Some((467_000_000, 589_123_456_789_000_000)));
         assert!(db2.get_bank_inflation().unwrap().is_some());
         assert_eq!(db2.proofs_count(), 4);
         assert_eq!(db2.get_latest_block_proof().unwrap().unwrap().slot, 12);

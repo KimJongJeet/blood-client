@@ -125,7 +125,7 @@ pub(super) fn parse_min_context_slot(
 }
 
 /// Whether X is recent enough to answer from at all.
-fn is_recent(exact_slot: u64, tip: u64) -> bool {
+pub(super) fn is_recent(exact_slot: u64, tip: u64) -> bool {
     exact_slot > 0 && tip.saturating_sub(exact_slot) <= MAX_EXACT_LAG_SLOTS
 }
 
