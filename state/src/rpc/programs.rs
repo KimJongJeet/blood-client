@@ -39,6 +39,11 @@ pub(crate) async fn asked_by<F: std::future::Future>(caller: Option<IpAddr>, ans
     }
 }
 
+/// Who has sent the question that is answered here, if that is known.
+pub(super) fn caller() -> Option<IpAddr> {
+    CALLER.try_with(|caller| *caller).ok()
+}
+
 /// The looks through whole programs that are running now.
 pub(super) struct Looks {
     quick: Turns,
@@ -85,7 +90,7 @@ impl Turns {
 
     async fn turn(&self) -> Option<Turn> {
         let own = {
-            let caller = CALLER.try_with(|caller| *caller).ok();
+            let caller = caller();
             let mut callers = self.callers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             callers.retain(|_, looks| Arc::strong_count(looks) > 1);
             Arc::clone(callers.entry(caller).or_insert_with(|| Arc::new(Semaphore::new(self.each))))

@@ -36,7 +36,12 @@ fn coin(mint: Key, amounts: &[(Key, u64)]) -> Vec<(Key, StoredAccount)> {
     rows
 }
 
-async fn ask(engine: &RpcEngine, mint: Key, query: Value) -> Result<Value, (u16, String)> {
+fn build() -> (Arc<RpcEngine>, Arc<StateDb>, tempfile::TempDir) {
+    let (engine, db, dir) = build_engine(String::new(), "");
+    (Arc::new(engine), db, dir)
+}
+
+async fn ask(engine: &Arc<RpcEngine>, mint: Key, query: Value) -> Result<Value, (u16, String)> {
     let query = serde_json::from_value(query).unwrap();
     let answer = engine.holders(mint, &query).await;
     answer.map(|holders| json!(holders)).map_err(|(status, why)| (status.as_u16(), why))
@@ -49,7 +54,7 @@ fn amounts(answer: &Value) -> Vec<u64> {
 
 #[tokio::test]
 async fn every_part_of_the_list_can_be_asked_for() {
-    let (engine, db, _dir) = build_engine(String::new(), "");
+    let (engine, db, _dir) = build();
     let held = [(owner(1), 50), (DBC_SIGNER, 900), (owner(2), 40), (owner(3), 30), (owner(4), 20)];
     let mut rows = coin(MINT, &held);
     // Somebody has a key for the address, but its account belongs to a program.
@@ -116,7 +121,7 @@ async fn every_part_of_the_list_can_be_asked_for() {
 
 #[tokio::test]
 async fn a_count_is_kept_until_the_next_layer_comes() {
-    let (engine, db, _dir) = build_engine(String::new(), "");
+    let (engine, db, _dir) = build();
     assert_eq!(ask(&engine, MINT, json!({})).await.unwrap_err(), (503, LOADING_MSG.to_string()));
     snapshot(&db, X, &coin(MINT, &[(owner(1), 50), (owner(2), 40)]));
     assert_eq!(ask(&engine, [0xE6; 32], json!({})).await.unwrap_err(), (404, NO_MINT_MSG.to_string()));
@@ -135,9 +140,57 @@ async fn a_count_is_kept_until_the_next_layer_comes() {
 }
 
 #[tokio::test]
+async fn a_count_goes_on_when_its_caller_has_gone() {
+    let (engine, db, _dir) = build();
+    // To look at twelve accounts, most of them empty, is no quick look, and the caller is at a long one already.
+    let held: Vec<_> = (1..=12).map(|n| ([n; 32], 5 / u64::from(n))).collect();
+    snapshot(&db, X, &coin(MINT, &held));
+    let somebody = std::net::IpAddr::from([198, 51, 100, 7]);
+    let turn = engine.take_turn_for_tests(somebody).await;
+    let asked = asked_by(Some(somebody), ask(&engine, MINT, json!({})));
+    assert!(tokio::time::timeout(Duration::from_millis(100), asked).await.is_err());
+    assert!(engine.holders.find(&MINT, X).is_none());
+    drop(turn);
+    let begun = Instant::now();
+    while engine.holders.find(&MINT, X).is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(20), "nobody counts any more");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_count_that_took_long_is_shown_until_the_next_one_is_there() {
+    let (engine, db, _dir) = build();
+    let other = [0xE6; 32];
+    snapshot(&db, X, &[coin(MINT, &[(owner(1), 50)]), coin(other, &[(owner(1), 7)])].concat());
+    let Ok(Some(count)) = engine.count_of(MINT).await else { panic!("no count") };
+    engine.holders.keep(MINT, &count, SLOW, None);
+    snapshot(&db, X + 9, &coin(MINT, &[(owner(1), 60)]));
+    // That of another coin does not take its place.
+    assert_eq!(ask(&engine, other, json!({})).await.unwrap()["slot"], json!(X + 9));
+    let shown = |page: &Value| (amounts(page), page["slot"].as_u64().unwrap());
+    assert_eq!(shown(&ask(&engine, MINT, json!({})).await.unwrap()), (vec![50], X));
+    let begun = Instant::now();
+    loop {
+        let page = ask(&engine, MINT, json!({})).await.unwrap();
+        if shown(&page) == (vec![60], X + 9) {
+            break;
+        }
+        assert_eq!(shown(&page), (vec![50], X));
+        assert!(begun.elapsed() < Duration::from_secs(20), "the next count does not come");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Nobody gets one that is too old for that.
+    engine.holders.keep(MINT, &count, SLOW, None);
+    engine.holders.counts.lock().get_mut(&MINT).unwrap().made -= SLOW_KEPT;
+    assert_eq!(shown(&ask(&engine, MINT, json!({})).await.unwrap()), (vec![60], X + 9));
+}
+
+#[tokio::test]
 async fn a_list_in_doubt_is_shown_and_says_so() {
     use crate::exact_tests::{layer, record};
-    let (engine, db, _dir) = build_engine(String::new(), "");
+    let (engine, db, _dir) = build();
     let held = [(owner(1), 50), (owner(2), 40)];
     snapshot(&db, X, &coin(MINT, &held));
     // A block has written a token account, and the next layer begins only after that block.
@@ -154,7 +207,7 @@ async fn a_list_in_doubt_is_shown_and_says_so() {
 
 #[tokio::test]
 async fn the_counts_that_nobody_has_asked_for_the_longest_time_go_first() {
-    let (engine, db, _dir) = build_engine(String::new(), "");
+    let (engine, db, _dir) = build();
     let mints = [[0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32]];
     let rows: Vec<_> = mints.iter().flat_map(|mint| coin(*mint, &[(owner(1), 5), (owner(2), 4)])).collect();
     snapshot(&db, X, &rows);

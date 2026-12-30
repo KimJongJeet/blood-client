@@ -2,15 +2,19 @@
 //! dead addresses.
 //!
 //! `db/holders.rs` counts. A count is right until the next layer comes, one or two minutes, so it is kept that long,
-//! and every page is a part of it.
+//! and every page is a part of it. Nobody waits twice for a coin that takes long.
 
-use super::programs::NoList;
+use super::programs::{asked_by, caller, NoList};
 use super::*;
 use crate::db::{Count, HolderKind as Kind, MintFacts, Most, OwnerAccount, TOP};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use tokio::sync::OwnedMutexGuard;
+use tokio::task::JoinHandle;
 
 type Key = [u8; 32];
+/// `None`: there is no such mint.
+type Counted = Result<Option<Arc<Count>>, NoList>;
 
 /// All counts that are kept have so many owners together. Each takes 48 bytes.
 const MOST_KEPT: usize = if cfg!(test) { 6 } else { 2_000_000 };
@@ -19,6 +23,10 @@ const LEAST_ROOM: usize = if cfg!(test) { 1 } else { 100 };
 /// What is counted while the list is in doubt is kept for so many times as long as that took, up to `DOUBT_KEPT`.
 const DOUBT_TIMES: u32 = 10;
 const DOUBT_KEPT: Duration = Duration::from_secs(30);
+/// A count that took so long is shown while the next one is made, up to `SLOW_KEPT` after it was made itself. Its slot
+/// says how old it is.
+const SLOW: Duration = Duration::from_millis(if cfg!(test) { 60_000 } else { 500 });
+const SLOW_KEPT: Duration = Duration::from_secs(300);
 
 const ROWS: usize = 1_000;
 const MOST_ROWS: usize = 10_000;
@@ -143,6 +151,8 @@ pub(super) struct Kept {
 
 struct KeptCount {
     count: Arc<Count>,
+    made: Instant,
+    took: Duration,
     /// Set if the list was in doubt. Then it may be right before the next layer comes.
     until: Option<Instant>,
     asked: Instant,
@@ -151,6 +161,11 @@ struct KeptCount {
 impl KeptCount {
     fn room(&self) -> usize {
         self.count.owners.len().max(LEAST_ROOM)
+    }
+
+    /// Whether somebody still gets it when it is not the newest any more.
+    fn stands_in(&self) -> bool {
+        self.took >= SLOW && self.made.elapsed() < SLOW_KEPT
     }
 }
 
@@ -161,19 +176,20 @@ impl Kept {
         Arc::clone(gates.entry(mint).or_default())
     }
 
-    fn find(&self, mint: &Key, exact_slot: u64) -> Option<Arc<Count>> {
+    /// The count that can be shown, and whether it is as good as a new one.
+    fn find(&self, mint: &Key, exact_slot: u64) -> Option<(Arc<Count>, bool)> {
         let (mut counts, now) = (self.counts.lock(), Instant::now());
         let kept = counts.get_mut(mint)?;
         kept.asked = now;
-        let is_good = kept.count.slot == exact_slot && kept.until.is_none_or(|until| now < until);
-        is_good.then(|| Arc::clone(&kept.count))
+        let is_good = kept.count.slot >= exact_slot && kept.until.is_none_or(|until| now < until);
+        (is_good || kept.stands_in()).then(|| (Arc::clone(&kept.count), is_good))
     }
 
-    fn keep(&self, mint: Key, count: &Arc<Count>, until: Option<Instant>) {
-        let mut counts = self.counts.lock();
-        // Nobody gets those of an older slot any more.
-        counts.retain(|_, kept| kept.count.slot >= count.slot);
-        counts.insert(mint, KeptCount { count: Arc::clone(count), until, asked: Instant::now() });
+    fn keep(&self, mint: Key, count: &Arc<Count>, took: Duration, until: Option<Instant>) {
+        let (mut counts, now) = (self.counts.lock(), Instant::now());
+        // Nobody gets the others any more.
+        counts.retain(|_, kept| kept.count.slot >= count.slot || kept.stands_in());
+        counts.insert(mint, KeptCount { count: Arc::clone(count), made: now, took, until, asked: now });
         let mut room: usize = counts.values().map(KeptCount::room).sum();
         if room > MOST_KEPT {
             let mut oldest: Vec<_> = counts.iter().map(|(mint, kept)| (kept.asked, *mint)).collect();
@@ -256,7 +272,11 @@ fn page(picture: &Picture, mint: &Key, count: &Count, part: &Part, limit: usize)
 
 impl RpcEngine {
     /// Who holds the coins of a mint, or why nobody can say it.
-    pub(crate) async fn holders(&self, mint: Key, query: &HoldersQuery) -> Result<Holders, (StatusCode, String)> {
+    pub(crate) async fn holders(
+        self: &Arc<Self>,
+        mint: Key,
+        query: &HoldersQuery,
+    ) -> Result<Holders, (StatusCode, String)> {
         let part = query.part().map_err(|why| (StatusCode::BAD_REQUEST, why.to_string()))?;
         let limit = query.limit.unwrap_or(ROWS).clamp(1, MOST_ROWS);
         if !self.db.is_snapshot_ready() {
@@ -274,17 +294,40 @@ impl RpcEngine {
         page.map_err(|err| failed(format!("db error: {err}")))
     }
 
-    /// The kept count of a mint, or a new one. `None` if there is no such mint.
-    async fn count_of(&self, mint: Key) -> Result<Option<Arc<Count>>, NoList> {
-        if let Some(count) = self.holders.find(&mint, self.db.exact_slot()) {
+    /// The kept count of a mint, or a new one.
+    async fn count_of(self: &Arc<Self>, mint: Key) -> Counted {
+        let found = self.holders.find(&mint, self.db.exact_slot());
+        if let Some((count, true)) = found {
             return Ok(Some(count));
         }
         let gate = self.holders.gate(mint);
-        let _gate = gate.lock().await;
-        // Meanwhile somebody else may have counted.
-        if let Some(count) = self.holders.find(&mint, self.db.exact_slot()) {
+        if let Some((count, _)) = found {
+            // Whoever has the gate makes the next one already.
+            if let Ok(gate) = gate.try_lock_owned() {
+                self.count_apart(mint, gate);
+            }
             return Ok(Some(count));
         }
+        let gate = gate.lock_owned().await;
+        // Meanwhile somebody else may have counted.
+        if let Some((count, _)) = self.holders.find(&mint, self.db.exact_slot()) {
+            return Ok(Some(count));
+        }
+        let failed = |err| Err(NotExact::Failed(format!("task error: {err}")).into());
+        self.count_apart(mint, gate).await.unwrap_or_else(failed)
+    }
+
+    /// Counts in a task of its own. That goes on if whoever asks does not wait for the end, and the next one finds what
+    /// has come out.
+    fn count_apart(self: &Arc<Self>, mint: Key, gate: OwnedMutexGuard<()>) -> JoinHandle<Counted> {
+        let engine = Arc::clone(self);
+        tokio::spawn(asked_by(caller(), async move {
+            let _gate = gate;
+            engine.count_now(mint).await
+        }))
+    }
+
+    async fn count_now(&self, mint: Key) -> Counted {
         let exact = self.look_through(ListOf::Tokens(mint), ReadAt::default(), move |picture, most| {
             count(picture, &mint, &most, true)
         });
@@ -302,7 +345,7 @@ impl RpcEngine {
         };
         let count = Arc::new(count);
         let until = (!is_exact).then(|| Instant::now() + (took * DOUBT_TIMES).min(DOUBT_KEPT));
-        self.holders.keep(mint, &count, until);
+        self.holders.keep(mint, &count, took, until);
         Ok(Some(count))
     }
 }
