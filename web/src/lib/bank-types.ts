@@ -41,7 +41,7 @@ export type Bank = {
   /** The last 100, newest first. */
   buys: [signature: string, at: number, spent: number, bought: number][];
   claims: [signature: string, at: number, received: number][];
-  /** When the heart last looked. */
+  /** From when these numbers are: the time of the block that the heart has read them at, a minute or two ago. 0 before its first look. */
   at: number;
   /** The bank's wallet. The site's server adds it once the coin is launched: before that nobody should see who launches. */
   wallet?: string;
