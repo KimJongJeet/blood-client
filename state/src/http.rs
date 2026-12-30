@@ -5,8 +5,8 @@ use crate::jito::{
     JITO_TIP_ACCOUNTS,
 };
 use crate::proof::{
-    build_tier1_block_proof_json, build_unanchored_block_fallback_json, encode_hex,
-    EpochValidators, PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
+    encode_hex, prove_block, prove_newest_block, EpochValidators, NoProof, PROOF_TIER_ATTESTATION,
+    PROOF_TIER_L1,
 };
 use crate::rpc::exact::{self, NotExact, ReadAt};
 use crate::rpc::{
@@ -1923,13 +1923,6 @@ struct ProofEpochQuery {
     limit: Option<usize>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProofFecQuery {
-    #[serde(alias = "fec_index")]
-    fec_index: Option<usize>,
-}
-
 fn cors_proof_json_response(
     status: StatusCode,
     cache_control: &'static str,
@@ -2149,133 +2142,68 @@ async fn handle_v1_proof_epoch(
     }
 }
 
+/// A proof never changes, so it can be kept. That there is none (yet) must not be.
+fn block_proof_response(proof: Result<Value, NoProof>, cache_control: &'static str) -> Response {
+    let why = match proof {
+        Ok(proof) => {
+            return cors_proof_json_response(
+                StatusCode::OK,
+                cache_control,
+                Some(PROOF_TIER_L1),
+                proof,
+            )
+        }
+        Err(why) => why,
+    };
+    let mut body = why.data();
+    body["ok"] = Value::Bool(false);
+    body["error"] = Value::String(why.message());
+    let mut resp = cors_json_response(StatusCode::NOT_FOUND, "no-store", None, body.to_string());
+    if let Some(ms) = why.retry_ms {
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(ms.div_ceil(1_000)),
+        );
+    }
+    resp
+}
+
 /// `GET /v1/proof/block/:slot` (& `/state/v1/proof/block/:slot`) — Tier-1 `L1_CRYPTOGRAPHIC_PROOF`
-/// from `CF_PROOFS` (supporting `:slot = "latest"` via `db.get_latest_block_proof()`, or honest
-/// Tier-2 receipt fallback when a numeric slot is outside the rolling proof window).
+/// from `CF_PROOFS`. `:slot = "latest"` is the newest block whose proof can be checked, a slot whose proof
+/// is not (or no longer) here is a 404.
 async fn handle_v1_proof_block(
     State(state): State<Arc<AppState>>,
     Path(slot_str): Path<String>,
-    Query(q): Query<ProofFecQuery>,
 ) -> Response {
-    let trimmed = slot_str.trim();
-    let is_latest = trimmed.eq_ignore_ascii_case("latest");
-    let parsed_slot = if is_latest {
-        None
-    } else {
-        match trimmed.parse::<u64>() {
-            Ok(s) => Some(s),
-            Err(_) => {
-                return cors_json_response(
-                    StatusCode::BAD_REQUEST,
-                    "no-store",
-                    None,
-                    serde_json::json!({ "ok": false, "error": "invalid slot number" }).to_string(),
-                );
-            }
+    let text = slot_str.trim();
+    let slot = match text.parse::<u64>() {
+        Ok(slot) => Some(slot),
+        Err(_) if text.eq_ignore_ascii_case("latest") => None,
+        Err(_) => {
+            return cors_json_response(
+                StatusCode::BAD_REQUEST,
+                "no-store",
+                None,
+                serde_json::json!({ "ok": false, "error": "invalid slot number" }).to_string(),
+            );
         }
     };
-
-    let fec_index = q.fec_index.unwrap_or(0);
     let db = Arc::clone(&state.db);
-    let signer = Arc::clone(state.rpc.proof_signer());
-    let active_bls = state.schedule.active_bls_set();
-    let cur_epoch = state.schedule.epoch_schedule().get_epoch(head_slot(&db));
+    let bls = state.schedule.active_bls_set();
 
-    match tokio::task::spawn_blocking(move || {
-        let bls_set = active_bls
-            .or_else(|| db.get_epoch_bls_validators(cur_epoch).ok().flatten());
-        let enrich = |mut val: Value| -> Value {
-            if let Some(obj) = val.as_object_mut() {
-                if obj.get("tier").and_then(Value::as_str) == Some(PROOF_TIER_ATTESTATION) {
-                    obj.entry("attestationPubkey".to_string())
-                        .or_insert_with(|| Value::String(signer.pubkey_base58().to_string()));
-                }
-                if let Some(ref bls) = bls_set {
-                    let needs_root = obj
-                        .get("epochValidatorSetRoot")
-                        .is_none_or(Value::is_null);
-                    if needs_root {
-                        obj.insert(
-                            "epochValidatorSetRoot".to_string(),
-                            Value::String(encode_pubkey(&bls.epoch_validator_set_root)),
-                        );
-                    }
-                    let needs_epoch = obj.get("epoch").is_none_or(Value::is_null);
-                    if needs_epoch {
-                        obj.insert("epoch".to_string(), Value::from(bls.epoch));
-                    }
-                }
-            }
-            val
-        };
-
-        if is_latest {
-            if let Some(rec) = db.get_latest_block_proof().ok().flatten() {
-                let val = enrich(build_tier1_block_proof_json(
-                    &db,
-                    &rec,
-                    "block",
-                    fec_index,
-                    bls_set.as_ref(),
-                    None,
-                ));
-                return Some((val, PROOF_TIER_L1, false));
-            }
-            let head = head_slot(&db);
-            if head > 0 {
-                if let Some(blk) = db.get_block(head).ok().flatten() {
-                    let val = enrich(build_unanchored_block_fallback_json(&blk, &signer, None));
-                    return Some((val, PROOF_TIER_ATTESTATION, false));
-                }
-            }
-            return None;
-        }
-
-        let slot = parsed_slot.unwrap();
-        if let Some(rec) = db.get_block_proof(slot).ok().flatten() {
-            let val = enrich(build_tier1_block_proof_json(
-                &db,
-                &rec,
-                "block",
-                fec_index,
-                bls_set.as_ref(),
-                None,
-            ));
-            return Some((val, PROOF_TIER_L1, true));
-        }
-        if let Some(blk) = db.get_block(slot).ok().flatten() {
-            let val = enrich(build_unanchored_block_fallback_json(&blk, &signer, None));
-            return Some((val, PROOF_TIER_ATTESTATION, false));
-        }
-        None
+    match tokio::task::spawn_blocking(move || match slot {
+        Some(slot) => prove_block(&db, slot, "block", bls.as_ref(), None),
+        None => prove_newest_block(&db, "block", bls.as_ref()),
     })
     .await
     {
-        Ok(Some((val, tier, is_immutable))) => cors_proof_json_response(
-            StatusCode::OK,
-            if is_immutable {
+        Ok(proof) => block_proof_response(
+            proof,
+            if slot.is_some() {
                 "public, max-age=60, s-maxage=86400, immutable"
-            } else if is_latest {
-                "public, max-age=1, stale-while-revalidate=3"
             } else {
-                "public, max-age=5, stale-while-revalidate=30"
+                "public, max-age=1, stale-while-revalidate=3"
             },
-            Some(tier),
-            val,
-        ),
-        Ok(None) => cors_json_response(
-            StatusCode::NOT_FOUND,
-            "no-store",
-            None,
-            serde_json::json!({
-                "ok": false,
-                "error": if is_latest {
-                    "latest block proof not found".to_string()
-                } else {
-                    format!("block proof not found for slot {}", parsed_slot.unwrap_or(0))
-                }
-            })
-            .to_string(),
         ),
         Err(e) => cors_json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2288,11 +2216,10 @@ async fn handle_v1_proof_block(
 }
 
 /// `GET /v1/proof/tx/:sig` (& `/state/v1/proof/tx/:sig`) — Tier-1 `L1_CRYPTOGRAPHIC_PROOF`
-/// anchored to `tx.slot` (or honest Tier-2 receipt fallback when slot is outside `CF_PROOFS`).
+/// anchored to `tx.slot`, or 404 like the block route.
 async fn handle_v1_proof_tx(
     State(state): State<Arc<AppState>>,
     Path(sig_str): Path<String>,
-    Query(q): Query<ProofFecQuery>,
 ) -> Response {
     let Some(sig) = decode_signature(sig_str.trim()) else {
         return cors_json_response(
@@ -2302,53 +2229,23 @@ async fn handle_v1_proof_tx(
             serde_json::json!({ "ok": false, "error": "invalid transaction signature" }).to_string(),
         );
     };
-    let fec_index = q.fec_index.unwrap_or(0);
     let db = Arc::clone(&state.db);
-    let signer = Arc::clone(state.rpc.proof_signer());
-    let active_bls = state.schedule.active_bls_set();
+    let bls = state.schedule.active_bls_set();
 
     match tokio::task::spawn_blocking(move || {
         let tx = db.get_tx(&sig).ok().flatten()?;
-        if let Some(rec) = db.get_block_proof(tx.slot).ok().flatten() {
-            return Some((
-                build_tier1_block_proof_json(
-                    &db,
-                    &rec,
-                    "tx",
-                    fec_index,
-                    active_bls.as_ref(),
-                    Some(&tx),
-                ),
-                PROOF_TIER_L1,
-                true,
-            ));
-        }
-        if let Some(blk) = db.get_block(tx.slot).ok().flatten() {
-            return Some((
-                build_unanchored_block_fallback_json(&blk, &signer, Some(&tx)),
-                PROOF_TIER_ATTESTATION,
-                false,
-            ));
-        }
-        None
+        Some(prove_block(&db, tx.slot, "tx", bls.as_ref(), Some(&tx)))
     })
     .await
     {
-        Ok(Some((val, tier, is_l1))) => cors_proof_json_response(
-            StatusCode::OK,
-            if is_l1 {
-                "public, max-age=60, s-maxage=86400, immutable"
-            } else {
-                "public, max-age=5, stale-while-revalidate=30"
-            },
-            Some(tier),
-            val,
-        ),
+        Ok(Some(proof)) => {
+            block_proof_response(proof, "public, max-age=60, s-maxage=86400, immutable")
+        }
         Ok(None) => cors_json_response(
             StatusCode::NOT_FOUND,
             "no-store",
             None,
-            serde_json::json!({ "ok": false, "error": "transaction proof not found" }).to_string(),
+            serde_json::json!({ "ok": false, "error": "transaction not found" }).to_string(),
         ),
         Err(e) => cors_json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6590,10 +6487,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
     #[tokio::test]
     async fn v1_alpenglow_bankhash_proof_and_zk_endpoints_and_state_mirrors_work() {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
-        use crate::proof::{
-            compute_block_id_with_parent, ed25519_public_key, ed25519_sign, sha256, FecSetProof,
-            StoredBlockProof, L1_BOUNDARY_NOTE,
-        };
+        use crate::proof::tests::{parent_block, put_real_block};
+        use crate::proof::{sha256, L1_BOUNDARY_NOTE};
         use crate::zk::{ACCOUNT_COMPRESSION_PROGRAM_ID, CANONICAL_V2_STATE_TREE_1};
 
         let expected_bank_hash = sha256(b"http-bank-hash-900001");
@@ -6698,47 +6593,14 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
 
         // Seed CF_PROOFS, CF_BLOCKS/CF_TXS, CF_ACCOUNTS (alice + V2 state tree).
         let leader_seed = [0x55u8; 32];
-        let leader_pk = ed25519_public_key(&leader_seed);
-        let parent_id = sha256(b"http-parent-900000");
-        db.put_block_proof(&StoredBlockProof {
-            slot: 900_000,
-            parent_slot: 899_999,
-            made_ms: 1_760_900_000_000,
-            sig_count: 10,
-            leader: leader_pk,
-            block_id: parent_id,
-            bank_hash: sha256(b"bh-900000"),
-            last_blockhash: sha256(b"lbh-900000"),
-            fec_sets: vec![FecSetProof {
-                fec_root: parent_id,
-                fec_seal: ed25519_sign(&leader_seed, &parent_id),
-            }],
-        })
-        .unwrap();
-
-        let fec_roots = vec![sha256(b"http-fec-0"), sha256(b"http-fec-1")];
-        let block_id = compute_block_id_with_parent(&fec_roots, 900_000, &parent_id);
-        db.put_block_proof(&StoredBlockProof {
-            slot: 900_001,
-            parent_slot: 900_000,
-            made_ms: 1_760_900_001_000,
-            sig_count: 42,
-            leader: leader_pk,
-            block_id,
-            bank_hash: expected_bank_hash,
-            last_blockhash: sha256(b"lbh-900001"),
-            fec_sets: fec_roots
-                .iter()
-                .map(|r| FecSetProof {
-                    fec_root: *r,
-                    fec_seal: ed25519_sign(&leader_seed, r),
-                })
-                .collect(),
-        })
-        .unwrap();
+        let sig_bytes = [0x6Au8; 64];
+        let parent = parent_block(&leader_seed, 900_000);
+        db.put_block_proof(&parent).unwrap();
+        let mut record = put_real_block(&db, &leader_seed, 900_001, &parent, &sig_bytes);
+        record.bank_hash = expected_bank_hash;
+        db.put_block_proof(&record).unwrap();
 
         let alice = [0x19u8; 32];
-        let sig_bytes = [0x6Au8; 64];
         let sig_b58 = encode_signature(&sig_bytes);
         let tree_root = sha256(b"v2-tree-root-900001");
         // Build an authentic Light Protocol V1 StateMerkleTreeAccount buffer (height=26, roots cap=2, last_index=0).
@@ -6895,7 +6757,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
 
         // 4. /v1/proof/block/:slot
         let r_blk = client
-            .get(format!("{base}/v1/proof/block/900001?fecIndex=1"))
+            .get(format!("{base}/v1/proof/block/900001"))
             .send()
             .await
             .unwrap();
@@ -6903,7 +6765,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(r_blk.headers().get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
         let j_blk: Value = r_blk.json().await.unwrap();
         assert_eq!(j_blk["tier"], PROOF_TIER_L1);
-        assert_eq!(j_blk["fecIndex"], 1u64);
+        assert_eq!(j_blk["fecIndex"], 2);
+        assert_eq!(j_blk["shredLeaf"]["slot"], 900_001);
         assert!(
             j_blk.get("attestationPubkey").is_none(),
             "Tier-1 L1 block proof must not inject unsigned attestationPubkey at top level"
@@ -6921,6 +6784,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let j_tx: Value = r_tx.json().await.unwrap();
         assert_eq!(j_tx["tier"], PROOF_TIER_L1);
         assert_eq!(j_tx["txSignature"], sig_b58);
+        assert_eq!(j_tx["txShredLeaves"].as_array().unwrap().len(), 1);
 
         // 6. /v1/proof/account/:pubkey
         let r_acc = client
@@ -7084,7 +6948,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
     #[tokio::test]
     async fn v1_proof_block_latest_and_prestate_trace_metadata() {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
-        use crate::proof::{compute_block_id_with_parent, ed25519_public_key, ed25519_sign, sha256, FecSetProof, StoredBlockProof};
+        use crate::proof::encode_block_shred_leaves_payload;
+        use crate::proof::tests::{parent_block, put_real_block, real_block};
 
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
@@ -7093,8 +6958,9 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
         let schedule = Arc::new(ScheduleManager::new());
 
+        // Slot 910,005 is in epoch 2.
         let bls_set = collect_epoch_bls_validators(
-            905,
+            2,
             &[VoteAccountStake {
                 vote_pubkey: [0xC1u8; 32],
                 node_pubkey: [0xD1u8; 32],
@@ -7113,46 +6979,14 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             String::new(),
         ));
 
-        // Seed two block proofs (slot 910_000 and 910_005) to verify /v1/proof/block/latest picks 910_005.
+        // The newest block is 910_006, but its shreds are still on their way.
         let leader_seed = [0x44u8; 32];
-        let leader_pk = ed25519_public_key(&leader_seed);
-        let parent_id = sha256(b"latest-parent-910000");
-        db.put_block_proof(&StoredBlockProof {
-            slot: 910_000,
-            parent_slot: 909_999,
-            made_ms: 1_760_910_000_000,
-            sig_count: 5,
-            leader: leader_pk,
-            block_id: parent_id,
-            bank_hash: sha256(b"bh-910000"),
-            last_blockhash: sha256(b"lbh-910000"),
-            fec_sets: vec![FecSetProof {
-                fec_root: parent_id,
-                fec_seal: ed25519_sign(&leader_seed, &parent_id),
-            }],
-        })
-        .unwrap();
-
-        let latest_fec = vec![sha256(b"latest-fec-910005")];
-        let latest_block_id = compute_block_id_with_parent(&latest_fec, 910_000, &parent_id);
-        db.put_block_proof(&StoredBlockProof {
-            slot: 910_005,
-            parent_slot: 910_000,
-            made_ms: 1_760_910_005_000,
-            sig_count: 19,
-            leader: leader_pk,
-            block_id: latest_block_id,
-            bank_hash: sha256(b"bh-910005"),
-            last_blockhash: sha256(b"lbh-910005"),
-            fec_sets: latest_fec
-                .iter()
-                .map(|r| FecSetProof {
-                    fec_root: *r,
-                    fec_seal: ed25519_sign(&leader_seed, r),
-                })
-                .collect(),
-        })
-        .unwrap();
+        let parent = parent_block(&leader_seed, 910_000);
+        db.put_block_proof(&parent).unwrap();
+        let latest = put_real_block(&db, &leader_seed, 910_005, &parent, &[0x5a; 64]);
+        let (newer, newer_shreds) =
+            real_block(&leader_seed, 910_006, &latest, &[0x5a; 64], &[0x5b; 64]);
+        db.put_block_proof(&newer).unwrap();
 
         let state = Arc::new(AppState {
             db: Arc::clone(&db),
@@ -7184,8 +7018,54 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["slot"], 910_005u64);
         assert_eq!(body["tier"], PROOF_TIER_L1);
+        assert_eq!(body["shredLeaf"]["slot"], 910_005);
+        // Nothing stands beside the proof that it does not prove.
         assert!(body.get("attestationPubkey").is_none());
-        assert_eq!(body["epochValidatorSetRoot"], expected_epoch_root);
+        assert!(body.get("epoch").is_none() && body.get("epochValidatorSetRoot").is_none());
+        assert_eq!(body["unverified"]["epoch"], 2);
+        assert_eq!(body["unverified"]["epochValidatorSetRoot"], expected_epoch_root);
+        let authority = rpc.epoch_validators(None, None).await.unwrap();
+        assert_eq!(authority["latestProofSlot"], 910_005);
+
+        // The proof of a block is there when its shreds are, and "not yet" is never kept by a cache.
+        let ask = |slot: u64| client.get(format!("http://{addr}/v1/proof/block/{slot}")).send();
+        let early = ask(910_006).await.unwrap();
+        assert_eq!(early.status(), StatusCode::NOT_FOUND);
+        assert_eq!(early.headers()["cache-control"], "no-store");
+        assert_eq!(early.headers()["retry-after"], "1");
+        assert!(early.headers().get("x-blood-proof-tier").is_none());
+        let why: Value = early.json().await.unwrap();
+        assert_eq!(
+            why,
+            serde_json::json!({
+                "ok": false,
+                "error": "The proof of slot 910006 is not stored yet",
+                "slot": 910_006,
+                "retryAfterMs": 1_000,
+            })
+        );
+        db.put_block_shred_leaves(910_006, &encode_block_shred_leaves_payload(&newer_shreds))
+            .unwrap();
+        let there = ask(910_006).await.unwrap();
+        assert_eq!(there.status(), StatusCode::OK);
+        assert!(there.headers()["cache-control"].to_str().unwrap().contains("immutable"));
+
+        // An old block has none. It must not get a receipt that looks like one.
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 900_000,
+                blockhash: encode_pubkey(&[9; 32]),
+                parent_slot: 899_999,
+                block_time: 1_760_900_000,
+                tx_count: 0,
+                signatures: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+        let gone = ask(900_000).await.unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert!(gone.headers().get("retry-after").is_none());
 
         // Verify pre-state restoration in `prepare_trace_from_db`:
         // Construct a simple legacy transaction touching `payer` and `SYSTEM_PROGRAM_ID`.

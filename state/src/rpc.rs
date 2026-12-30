@@ -13,9 +13,9 @@ use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
 use crate::manifest::decode_bank_inflation_json;
 use crate::proof::{
-    build_epoch_validators_json, build_tier1_block_proof_json, build_tier2_account_proof_json,
-    build_unanchored_block_fallback_json, decode_hex, EpochValidators, ProofSigner,
-    L1_BOUNDARY_NOTE, PROOF_TIER_ATTESTATION, PROOF_TIER_L1, PROOF_TIER_ZK,
+    build_epoch_validators_json, build_tier2_account_proof_json, decode_hex, prove_block,
+    prove_newest_block, EpochValidators, NoProof, ProofSigner, L1_BOUNDARY_NOTE,
+    PROOF_TIER_ATTESTATION, PROOF_TIER_L1, PROOF_TIER_ZK,
 };
 use crate::schedule::{
     aggregate_vote_stakes, compute_epoch_leader_schedule_with_first_slot,
@@ -167,6 +167,7 @@ pub(crate) const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_INTERNAL_ERROR: i64 = -32603;
 const ERR_SERVER_ERROR: i64 = -32000;
 const ERR_SEND_ERROR: i64 = -32002;
+const ERR_BLOCK_NOT_AVAILABLE: i64 = -32004;
 const ERR_RATE_LIMITED: i64 = -32005;
 const ERR_NO_SNAPSHOT: i64 = -32008;
 const ERR_ACCOUNT_STALE: i64 = -32016;
@@ -2486,68 +2487,28 @@ impl RpcEngine {
             .and_then(decode_pubkey);
 
         let db = Arc::clone(&self.db);
-        let signer = Arc::clone(&self.proof_signer);
         let zk = self.zk_watcher();
         let active_bls = self.schedule.active_bls_set();
         let method_owned = method.to_string();
         let params_owned = params.clone();
 
         let proof_pair: Option<(Value, &'static str)> = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            match method_owned.as_str() {
+            let bls = active_bls.as_ref();
+            let proof = match method_owned.as_str() {
                 "getTransaction" => {
                     let sig_str = param_arr_get(&params_owned, 0).and_then(Value::as_str)?;
                     let sig = decode_signature(sig_str)?;
                     let tx = db.get_tx(&sig).ok().flatten()?;
-                    if let Some(rec) = db.get_block_proof(tx.slot).ok().flatten() {
-                        Some((
-                            build_tier1_block_proof_json(
-                                &db,
-                                &rec,
-                                "tx",
-                                0,
-                                active_bls.as_ref(),
-                                Some(&tx),
-                            ),
-                            PROOF_TIER_L1,
-                        ))
-                    } else if let Some(blk) = db.get_block(tx.slot).ok().flatten() {
-                        Some((
-                            build_unanchored_block_fallback_json(&blk, &signer, Some(&tx)),
-                            PROOF_TIER_ATTESTATION,
-                        ))
-                    } else {
-                        None
-                    }
+                    prove_block(&db, tx.slot, "tx", bls, Some(&tx)).ok()?
                 }
                 "getBlock" | "getBlockTime" => {
                     let slot = param_arr_get(&params_owned, 0).and_then(Value::as_u64)?;
-                    if let Some(rec) = db.get_block_proof(slot).ok().flatten() {
-                        Some((
-                            build_tier1_block_proof_json(
-                                &db,
-                                &rec,
-                                "block",
-                                0,
-                                active_bls.as_ref(),
-                                None,
-                            ),
-                            PROOF_TIER_L1,
-                        ))
-                    } else if let Some(blk) = db.get_block(slot).ok().flatten() {
-                        Some((
-                            build_unanchored_block_fallback_json(&blk, &signer, None),
-                            PROOF_TIER_ATTESTATION,
-                        ))
-                    } else {
-                        None
-                    }
+                    prove_block(&db, slot, "block", bls, None).ok()?
                 }
                 "getCompressedAccount" => {
                     let hash = result_compressed_hash?;
                     let view = zk.get_compressed_account_proof(&hash)?;
-                    let val = serde_json::to_value(view).ok()?;
-                    Some((val, PROOF_TIER_ZK))
+                    return Some((serde_json::to_value(view).ok()?, PROOF_TIER_ZK));
                 }
                 "getLatestBlockhash" | "getSlot" | "getBlockHeight" => {
                     let kind = if method_owned == "getLatestBlockhash" {
@@ -2555,47 +2516,13 @@ impl RpcEngine {
                     } else {
                         "block"
                     };
-                    let rec_opt = result_slot_hint
-                        .and_then(|s| db.get_block_proof(s).ok().flatten())
-                        .or_else(|| db.get_latest_block_proof().ok().flatten());
-                    if let Some(rec) = rec_opt {
-                        Some((
-                            build_tier1_block_proof_json(
-                                &db,
-                                &rec,
-                                kind,
-                                0,
-                                active_bls.as_ref(),
-                                None,
-                            ),
-                            PROOF_TIER_L1,
-                        ))
-                    } else if let Some(blk) = result_slot_hint
-                        .and_then(|s| db.get_block(s).ok().flatten())
-                        .or_else(|| db.get_block(head).ok().flatten())
-                    {
-                        Some((
-                            build_unanchored_block_fallback_json(&blk, &signer, None),
-                            PROOF_TIER_ATTESTATION,
-                        ))
-                    } else {
-                        None
-                    }
+                    result_slot_hint
+                        .and_then(|slot| prove_block(&db, slot, kind, bls, None).ok())
+                        .or_else(|| prove_newest_block(&db, kind, bls).ok())?
                 }
-                _ => db.get_latest_block_proof().ok().flatten().map(|rec| {
-                    (
-                        build_tier1_block_proof_json(
-                            &db,
-                            &rec,
-                            "tip",
-                            0,
-                            active_bls.as_ref(),
-                            None,
-                        ),
-                        PROOF_TIER_L1,
-                    )
-                }),
-            }
+                _ => prove_newest_block(&db, "block", bls).ok()?,
+            };
+            Some((proof, PROOF_TIER_L1))
         })
         .await
         .ok()
@@ -8639,7 +8566,6 @@ impl RpcEngine {
         let mut pubkey_opt: Option<String> = None;
         let mut hash_opt: Option<String> = None;
         let mut address_opt: Option<String> = None;
-        let mut fec_index: usize = 0;
         let mut epoch_opt: Option<u64> = None;
         let mut limit_opt: Option<usize> = None;
 
@@ -8687,11 +8613,6 @@ impl RpcEngine {
                     .get("address")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                fec_index = obj
-                    .get("fecIndex")
-                    .or_else(|| obj.get("fec_index"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
                 epoch_opt = obj.get("epoch").and_then(Value::as_u64);
                 limit_opt = obj
                     .get("limit")
@@ -8739,80 +8660,44 @@ impl RpcEngine {
         }
 
         let db = Arc::clone(&self.db);
-        let signer = Arc::clone(&self.proof_signer);
         let zk = self.zk_watcher();
         let active_bls = self.schedule.active_bls_set();
 
-        let res = tokio::task::spawn_blocking(move || -> Result<Value, (i64, &'static str)> {
+        type Refusal = (i64, String, Option<Value>);
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, Refusal> {
+            let invalid = |msg: &str| (ERR_INVALID_PARAMS, msg.to_string(), None);
+            let none = |why: NoProof| (ERR_BLOCK_NOT_AVAILABLE, why.message(), Some(why.data()));
+            let bls = active_bls.as_ref();
             match resolved_type.as_str() {
-                "block" | "blockhash" => {
-                    let target_rec = match slot_opt {
-                        Some(s) => db.get_block_proof(s).ok().flatten(),
-                        None => db.get_latest_block_proof().ok().flatten(),
-                    };
-                    if let Some(rec) = target_rec {
-                        return Ok(build_tier1_block_proof_json(
-                            &db,
-                            &rec,
-                            if resolved_type == "blockhash" {
-                                "blockhash"
-                            } else {
-                                "block"
-                            },
-                            fec_index,
-                            active_bls.as_ref(),
-                            None,
-                        ));
-                    }
-                    let fallback_slot = slot_opt.unwrap_or_else(|| db.indexed_slot());
-                    if let Some(blk) = db.get_block(fallback_slot).ok().flatten() {
-                        return Ok(build_unanchored_block_fallback_json(&blk, &signer, None));
-                    }
-                    Ok(Value::Null)
-                }
+                kind @ ("block" | "blockhash") => match slot_opt {
+                    Some(slot) => prove_block(&db, slot, kind, bls, None).map_err(none),
+                    None => prove_newest_block(&db, kind, bls).map_err(none),
+                },
                 "tx" | "transaction" => {
                     let Some(sig_str) = sig_opt.as_deref() else {
-                        return Err((ERR_INVALID_PARAMS, "Missing transaction signature"));
+                        return Err(invalid("Missing transaction signature"));
                     };
                     let Some(sig) = decode_signature(sig_str) else {
-                        return Err((ERR_INVALID_PARAMS, "Invalid transaction signature"));
+                        return Err(invalid("Invalid transaction signature"));
                     };
                     let Some(tx) = db.get_tx(&sig).ok().flatten() else {
                         return Ok(Value::Null);
                     };
-                    if let Some(rec) = db.get_block_proof(tx.slot).ok().flatten() {
-                        return Ok(build_tier1_block_proof_json(
-                            &db,
-                            &rec,
-                            "tx",
-                            fec_index,
-                            active_bls.as_ref(),
-                            Some(&tx),
-                        ));
-                    }
-                    if let Some(blk) = db.get_block(tx.slot).ok().flatten() {
-                        return Ok(build_unanchored_block_fallback_json(
-                            &blk,
-                            &signer,
-                            Some(&tx),
-                        ));
-                    }
-                    Ok(Value::Null)
+                    prove_block(&db, tx.slot, "tx", bls, Some(&tx)).map_err(none)
                 }
                 "compressed" | "compressedaccount" | "zk" => {
                     let hash = if let Some(h_str) = hash_opt.as_deref() {
                         decode_pubkey_or_hex32(h_str)
-                            .ok_or((ERR_INVALID_PARAMS, "Invalid compressed account hash"))?
+                            .ok_or_else(|| invalid("Invalid compressed account hash"))?
                     } else if let Some(a_str) = address_opt.as_deref() {
                         let addr = decode_pubkey_or_hex32(a_str)
-                            .ok_or((ERR_INVALID_PARAMS, "Invalid compressed account address"))?;
+                            .ok_or_else(|| invalid("Invalid compressed account address"))?;
                         match zk.get_compressed_account(None, Some(&addr)) {
                             Some(rec) => rec.hash,
                             None => return Ok(Value::Null),
                         }
                     } else {
-                        return Err((
-                            ERR_INVALID_PARAMS,
+                        return Err(invalid(
                             "Expected hash or address for compressedAccount proof",
                         ));
                     };
@@ -8821,8 +8706,7 @@ impl RpcEngine {
                         None => Ok(Value::Null),
                     }
                 }
-                _ => Err((
-                    ERR_INVALID_PARAMS,
+                _ => Err(invalid(
                     "Unsupported proof type: use block, tx, account, compressedAccount, or epoch",
                 )),
             }
@@ -8831,7 +8715,10 @@ impl RpcEngine {
 
         match res {
             Ok(Ok(val)) => ok_outcome(id, val, "blood-state"),
-            Ok(Err((code, msg))) => err_outcome(id, code, msg, "blood-state"),
+            Ok(Err((code, msg, Some(data)))) => {
+                err_outcome_with_data(id, code, &msg, data, "blood-state")
+            }
+            Ok(Err((code, msg, None))) => err_outcome(id, code, &msg, "blood-state"),
             Err(e) => err_outcome(
                 id,
                 ERR_INTERNAL_ERROR,
@@ -14805,10 +14692,8 @@ mod tests {
     #[tokio::test]
     async fn rpc_53_methods_proof_carrying_opt_in_and_zk_rpcs() {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
-        use crate::proof::{
-            compute_block_id_with_parent, ed25519_public_key, ed25519_sign, encode_hex, sha256,
-            FecSetProof, StoredBlockProof,
-        };
+        use crate::proof::tests::{parent_block, put_real_block, real_block};
+        use crate::proof::{encode_hex, sha256};
         use crate::zk::CANONICAL_V2_STATE_TREE_1;
 
         assert_eq!(SUPPORTED_METHODS.len(), 74);
@@ -14844,48 +14729,13 @@ mod tests {
 
         // Seed parent & child Tier-1 L1 block proofs in CF_PROOFS.
         let leader_seed = [0x31u8; 32];
-        let leader_pk = ed25519_public_key(&leader_seed);
-        let parent_id = sha256(b"rpc-parent-999");
-        db.put_block_proof(&StoredBlockProof {
-            slot: 999,
-            parent_slot: 998,
-            made_ms: 1_760_000_999_000,
-            sig_count: 5,
-            leader: leader_pk,
-            block_id: parent_id,
-            bank_hash: sha256(b"bank-999"),
-            last_blockhash: sha256(b"bh-999"),
-            fec_sets: vec![FecSetProof {
-                fec_root: parent_id,
-                fec_seal: ed25519_sign(&leader_seed, &parent_id),
-            }],
-        })
-        .unwrap();
-
-        let fec_roots = vec![sha256(b"rpc-fec-0"), sha256(b"rpc-fec-1")];
-        let block_id = compute_block_id_with_parent(&fec_roots, 999, &parent_id);
-        db.put_block_proof(&StoredBlockProof {
-            slot: 1000,
-            parent_slot: 999,
-            made_ms: 1_760_001_000_000,
-            sig_count: 12,
-            leader: leader_pk,
-            block_id,
-            bank_hash: sha256(b"bank-1000"),
-            last_blockhash: sha256(b"bh-1000"),
-            fec_sets: fec_roots
-                .iter()
-                .map(|r| FecSetProof {
-                    fec_root: *r,
-                    fec_seal: ed25519_sign(&leader_seed, r),
-                })
-                .collect(),
-        })
-        .unwrap();
+        let parent = parent_block(&leader_seed, 999);
+        db.put_block_proof(&parent).unwrap();
+        let sig_bytes = decode_signature(&build_minimal_signed_tx(0x7A).1).unwrap();
+        put_real_block(&db, &leader_seed, 1000, &parent, &sig_bytes);
 
         let alice = [0x11u8; 32];
         let (raw_tx, sig_b58) = build_minimal_signed_tx(0x7A);
-        let sig_bytes = decode_signature(&sig_b58).unwrap();
         db.put_account(
             &alice,
             &StoredAccount {
@@ -15000,6 +14850,36 @@ mod tests {
             assert_eq!(answer["validators"][0]["nodePubkey"], encode_pubkey(&[0xB1; 32]));
             assert_eq!(answer["attestationPubkey"], engine.proof_signer().pubkey_base58());
         }
+
+        // The next block is recorded, but its shreds are not here yet: no half of a proof is given.
+        let newest = db.get_block_proof(1000).unwrap().unwrap();
+        db.put_block_proof(&real_block(&leader_seed, 1001, &newest, &[1; 64], &[2; 64]).0)
+            .unwrap();
+        for params in [json!([]), json!([{ "type": "blockhash" }]), json!([1000])] {
+            let proof = engine.call("blood_getProof", params).await.unwrap();
+            assert_eq!((&proof["slot"], &proof["shredLeaf"]["slot"]), (&json!(1000), &json!(1000)));
+        }
+        let ask = |method: &str, params: Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            engine.handle_post(&proof_headers, Bytes::from(body.to_string()))
+        };
+        let (_, _, early) =
+            read_response_json(ask("blood_getProof", json!([1001])).await).await;
+        assert_eq!(
+            early["error"],
+            json!({
+                "code": -32004,
+                "message": "The proof of slot 1001 is not stored yet",
+                "data": { "slot": 1001, "retryAfterMs": 1000 }
+            })
+        );
+        // What asks for a proof beside an answer gets one of a kind that can be checked, or none.
+        let (_, tier, health) = read_response_json(ask("getHealth", json!([])).await).await;
+        assert_eq!(tier.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
+        assert_eq!(
+            (&health["bloodProof"]["kind"], &health["bloodProof"]["slot"]),
+            (&json!("block"), &json!(1000))
+        );
 
         // 4. `blood_getProof` for tx & account
         let req_p = Bytes::from(
