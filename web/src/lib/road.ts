@@ -6,6 +6,8 @@ export type Step = {
   /** Twelve words at most, for somebody who trades and does not write programs. */
   says: string;
   done?: boolean;
+  /** Being built: its lantern has half a flame. */
+  building?: boolean;
   /** Where one can see it. */
   href?: string;
   /** A number of ours that shows it: the route that gives it, its name there, and what it counts. */
@@ -23,12 +25,12 @@ export const STEPS: readonly Step[] = [
   { name: "Every account", says: "All balances of Solana lie on our own server.", done: true, href: "/docs/svm-state", shows: ["/api/explorer/overview", "accounts", "accounts"] },
   { name: "Own RPC", says: "71 methods for wallets and bots, answered by our own server.", done: true, href: "/rpc" },
   { name: "Proofs", says: "Ask our node for a proof, and your browser checks it.", done: true, href: "/verify-rpc" },
-  { name: "Every transaction", says: "Being built: we run each one, votes too, and need nobody's result.", href: "/replay", shows: ["/api/replay", "ran", "run so far"] },
+  { name: "Every transaction", says: "Being built: we run each one, votes too, and need nobody's result.", building: true, href: "/replay", shows: ["/api/replay", "ran", "run so far"] },
   { name: "Voting", says: "Later our node votes on every block, as Solana's validators do." },
   { name: "Closer to you", says: "More servers, one of them near you, so everything loads faster." },
   { name: "Limit orders", says: "Will buy or sell by itself once your price is there." },
   { name: "Copy trading", says: "Will follow a wallet and trade whenever it trades." },
-  { name: "Launchpad", says: "Last of all: start a coin of your own here." },
+  { name: "Launchpad", says: "Here you will start a coin of your own, paired with $BLOOD.", building: true, href: "/launchpad" },
 ];
 
 /** Where we are: the first lantern that does not burn yet. */

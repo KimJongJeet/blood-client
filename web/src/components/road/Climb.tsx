@@ -73,10 +73,10 @@ export function Climb() {
         high="lg:min-h-[700px]"
         over={
           <ol className="absolute inset-0">
-            {STEPS.map(({ name, says, done, href }, i) => {
+            {STEPS.map(({ name, says, done, building, href }, i) => {
               const [far, near] = [WAYS.wide.lanterns[i], WAYS.tall.lanterns[i]];
               const place = { "--x": far.x, "--y": percent(far.y), "--tx": percent(near.x), "--ty": percent(near.y), "--named": `${NAMED[far.size]}px` } as CSSProperties;
-              const looks = `absolute -top-[72px] flex h-[110px] w-[132px] items-end justify-center whitespace-nowrap lg:-left-[66px] ${near.x < 0.4 ? "-left-[54px]" : near.x > 0.6 ? "-left-[78px]" : "-left-[66px]"} text-[16px] font-semibold leading-[22px] outline-none transition-colors duration-150 lg:h-[calc(72px+var(--named))] ${done ? "text-white hover:text-accent focus-visible:text-accent" : i === HERE ? "text-accent" : "text-white/70 hover:text-white focus-visible:text-white"}`;
+              const looks = `absolute -top-[72px] flex h-[110px] w-[132px] items-end justify-center whitespace-nowrap lg:-left-[66px] ${near.x < 0.4 ? "-left-[54px]" : near.x > 0.6 ? "-left-[78px]" : "-left-[66px]"} text-[16px] font-semibold leading-[22px] outline-none transition-colors duration-150 lg:h-[calc(72px+var(--named))] ${done ? "text-white hover:text-accent focus-visible:text-accent" : building ? "text-accent hover:text-white focus-visible:text-white" : "text-white/70 hover:text-white focus-visible:text-white"}`;
               const hear = { onPointerEnter: (event: React.PointerEvent) => event.pointerType === "mouse" && look(i), onPointerLeave: (event: React.PointerEvent) => event.pointerType === "mouse" && look(null), onFocus: () => look(i), onBlur: () => look(null) };
               const tap = (event: React.MouseEvent) => {
                 if (matchMedia("(width >= 64rem)").matches) return;

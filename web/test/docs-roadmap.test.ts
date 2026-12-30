@@ -285,11 +285,13 @@ test("chapters/index.ts maps all 19 slugs in DRAWN and all 5 new chapter files m
 
 test("the steps of the roadmap: what is done stands first, one short sentence each, and every link leads somewhere", () => {
   assert.ok(HERE >= 1 && HERE < STEPS.length, "something is done, and something is to come");
-  STEPS.forEach(({ name, says, done, href, shows }, i) => {
+  assert.deepEqual(STEPS.filter(({ building }) => building).map(({ name }) => name), [STEPS[HERE].name, "Launchpad"], "these two are being built");
+  STEPS.forEach(({ name, says, done, building, href, shows }, i) => {
     assert.equal(done === true, i < HERE, `"${name}": the coach stands before the first lantern that does not burn`);
     assert.ok(name.trim() && says.trim(), "every step has a name and a sentence");
     assert.ok(says.split(/\s+/).length <= 12, `"${name}" is told in twelve words at most`);
-    assert.ok(!done || href, `"${name}" is done, so one can go and see it`);
+    assert.ok(!(done || building) || href, `"${name}" is there, so one can go and see it`);
+    assert.ok(!(done && building), `"${name}" is done or being built`);
     if (href?.startsWith("/docs/")) assert.ok(chapterOf(href.slice(6)), `${href} is a chapter`);
     else if (href) assert.ok(existsSync(resolve(WEB_ROOT, "src/app", `.${href}`, "page.tsx")), `${href} is a page`);
     if (shows) assert.ok(existsSync(resolve(WEB_ROOT, "src/app", `.${shows[0]}`, "route.ts")), `${shows[0]} is a route of ours`);

@@ -1,5 +1,5 @@
 // The night of /roadmap: a road climbs from the harbour up to the castle, with a lantern for every step (`lib/road.ts`).
-// What is done burns, what is being built flickers, the rest is dark, and a coach stands where we are. The front page shows
+// What is done burns, what is being built has half a flame, the rest is dark, and a coach stands where we are. The front page shows
 // the same road as a strip.
 
 import { castle, lights } from "./castle";
@@ -7,7 +7,7 @@ import { bank } from "./clouds";
 import { coach, moored, turned } from "./coach";
 import type { Place, Show } from "./panorama";
 import { CLEAR, Field, mix, noise, wavy } from "./pixels";
-import { HERE } from "./road";
+import { HERE, STEPS } from "./road";
 import { moon } from "./scenery";
 import { type Lantern, type Spot, STRIPS, trace, type Way, WAYS } from "./way";
 
@@ -62,7 +62,7 @@ const LAMPS = [
 /** How far the light of a lantern reaches. */
 const REACH = [9, 12, 15];
 
-type Post = Lantern & { left: number; top: number; panes: Spot[]; along: number; light: { at: Uint32Array; full: Uint8Array; low: Uint8Array } };
+type Post = Lantern & { left: number; top: number; panes: Spot[]; along: number; light: { at: Uint32Array; full: Uint8Array; low: Uint8Array; half: Uint8Array } };
 type Looks = { rides: Field[]; stands: Field[] };
 
 export class Road implements Show {
@@ -278,13 +278,13 @@ export class Road implements Show {
         }),
       );
       const along = this.road.reduce((best, [rx, ry], i) => (Math.hypot(rx - x, ry - y) < Math.hypot(this.road[best][0] - x, this.road[best][1] - y) ? i : best), 0);
-      return { ...lantern, left, top, panes, along, light: { at: new Uint32Array(0), full: new Uint8Array(0), low: new Uint8Array(0) } };
+      return { ...lantern, left, top, panes, along, light: { at: new Uint32Array(0), full: new Uint8Array(0), low: new Uint8Array(0), half: new Uint8Array(0) } };
     });
     still.lay(bodies, 0, 0);
     for (const post of this.posts) {
       const reach = REACH[post.size];
       const [cx, cy] = post.panes[4];
-      const [at, full, low]: [number[], number[], number[]] = [[], [], []];
+      const [at, full, low, half]: number[][] = [[], [], [], []];
       for (let y = Math.max(cy - reach, 0); y <= Math.min(cy + reach * 1.9, height - 1); y++) {
         for (let x = Math.max(cx - Math.round(reach * 1.6), 0); x <= Math.min(cx + reach * 1.6, width - 1); x++) {
           const i = Math.floor(y) * width + x;
@@ -294,14 +294,15 @@ export class Road implements Show {
           // Air glows around the flame, and the stones of the road under it more.
           const stone = under >= 4 && under <= 7 && y > cy + reach * 0.5;
           const light = stone ? 4.2 * Math.exp(-(((x - cx) / (reach * 0.8)) ** 2)) : 5.4 * Math.exp(-((far / (reach * 0.42)) ** 1.15));
-          const [bright, dim] = [Math.min(mix(under + light, x, y), 11), Math.min(mix(under + light * 0.72, x, y), 11)];
+          const [bright, dim, faint] = [1, 0.72, 0.4].map((part) => Math.min(mix(under + light * part, x, y), 11));
           if (bright === under) continue;
           at.push(i);
           full.push(bright);
           low.push(dim);
+          half.push(faint);
         }
       }
-      post.light = { at: Uint32Array.from(at), full: Uint8Array.from(full), low: Uint8Array.from(low) };
+      post.light = { at: Uint32Array.from(at), full: Uint8Array.from(full), low: Uint8Array.from(low), half: Uint8Array.from(half) };
     }
     // The coach waits a few steps before the lantern that is being built.
     const here = this.posts.find(({ step }) => step === HERE);
@@ -325,16 +326,22 @@ export class Road implements Show {
 
     for (const post of this.posts) {
       const beat = noise(Math.floor(seconds * 9) * 13 + post.step * 7);
-      if (post.step < HERE ? at >= post.along - 6 : post.step === HERE && t === 1 && beat > 0.35) this.burn(field, post, post.step < HERE ? beat > 0.16 || post.step === this.touched : beat > 0.7, beat);
+      const { done, building } = STEPS[post.step];
+      if (done ? at >= post.along - 6 : building) this.burn(field, post, beat);
       else if (post.step === this.touched) for (const [x, y] of post.panes) field.dot(x, y, 7);
     }
     this.drive(field, at, t, seconds);
   }
 
-  private burn(field: Field, { light, panes }: Post, bright: boolean, beat: number) {
-    const inks = bright ? light.full : light.low;
+  /** Over half a flame the top of the glass stays dark. */
+  private burn(field: Field, { step, light, panes }: Post, beat: number) {
+    const { done } = STEPS[step];
+    const touched = step === this.touched;
+    const inks = light[done ? (touched || beat > 0.16 ? "full" : "low") : touched ? "low" : "half"];
     for (let i = 0; i < inks.length; i++) field.at[light.at[i]] = inks[i];
-    panes.forEach(([x, y], i) => field.dot(x, y, i % 3 === 1 ? 13 : i < 3 && beat < 0.4 ? 10 : 12));
+    panes.forEach(([x, y], i) => {
+      if (done || i > 2) field.dot(x, y, i % 3 === 1 ? 13 : beat < 0.4 && (i < 3 || !done) ? 10 : 12);
+    });
   }
 
   private drive(field: Field, at: number, t: number, seconds: number) {

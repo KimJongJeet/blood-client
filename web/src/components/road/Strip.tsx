@@ -5,7 +5,7 @@ import Link from "next/link";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { Road } from "@/lib/climb";
 import { Panorama as Night } from "@/lib/panorama";
-import { HERE, STEPS } from "@/lib/road";
+import { STEPS } from "@/lib/road";
 import { usePixels } from "@/lib/use-pixels";
 import { STRIPS } from "@/lib/way";
 
@@ -36,13 +36,13 @@ export function RoadStrip() {
       <div className="relative mt-5 h-[288px] xl:h-[304px] overflow-hidden rounded-[18px] bg-black">
         <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />
         <ol>
-          {STEPS.map(({ name, done }, i) => {
+          {STEPS.map(({ name, done, building }, i) => {
             const [all, near] = [STRIPS.wide.lanterns[i], STRIPS.tall.lanterns.find(({ step }) => step === i)];
             return (
               <li
                 key={name}
                 style={{ "--x": percent(all.x), "--y": percent(all.y), "--tx": percent(near?.x ?? 0), "--ty": percent(near?.y ?? 0), "--row": i % 3 } as CSSProperties}
-                className={`absolute left-[var(--tx)] top-[calc(var(--ty)+22px)] -translate-x-1/2 whitespace-nowrap text-[16px] font-semibold leading-[22px] xl:left-[var(--x)] xl:top-[calc(var(--y)+24px+var(--row)*25px)] ${near ? "" : "max-xl:hidden"} ${done ? "text-white" : i === HERE ? "text-accent" : "text-white/70"}`}
+                className={`absolute left-[var(--tx)] top-[calc(var(--ty)+22px)] -translate-x-1/2 whitespace-nowrap text-[16px] font-semibold leading-[22px] xl:left-[var(--x)] xl:top-[calc(var(--y)+24px+var(--row)*25px)] ${near ? "" : "max-xl:hidden"} ${done ? "text-white" : building ? "text-accent" : "text-white/70"}`}
               >
                 {name}
               </li>
