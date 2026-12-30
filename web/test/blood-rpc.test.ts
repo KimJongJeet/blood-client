@@ -36,6 +36,7 @@ import {
   mergeBloodSources,
   microLamportsToSolFor200kCu,
   normalizeRpcPriorityFees,
+  newestBlockOf,
   parseNodeBlockhash,
   parseNodeBlockhashValid,
   parseNodeLiveInfo,
@@ -711,7 +712,29 @@ const epochAt = (slot: number, blockHeight: number | null) => ({
   anchored: blockHeight !== null,
 });
 
-test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLatestBlockhash, and isBlockhashValid at 0 RPC", async () => {
+test("the slot is the one that our RPC says for the commitment, and without it the newest block that the node has seen, but never a final one", async () => {
+  // The first number of `/live` is the newest snapshot in gossip, and no block.
+  const live = { slot: 350_000_020, passed: 9_820, missed: 4, nodes: 1_120, block: { slot: 350_000_142, phase: "passed" } };
+  const slots: Record<string, number> = { processed: 350_000_141, confirmed: 350_000_139, finalized: 350_000_109 };
+  const ask = async (error: unknown, ...params: unknown[]) => {
+    const { deps } = createMockDeps({
+      readNodeLive: async () => live,
+      async rpcCall<T>(_method: string, config?: { commitment?: string }): Promise<T> {
+        if (error) throw error;
+        return slots[config?.commitment ?? "processed"] as T;
+      },
+    });
+    const { response } = await createBloodRpcDispatcher(deps).dispatchSingle({ jsonrpc: "2.0", id: 1, method: "getSlot", params });
+    return "result" in response ? response.result : response.error.code;
+  };
+  const down = new Error("fetch failed");
+  assert.deepEqual(await Promise.all([ask(null), ask(null, { commitment: "confirmed" }), ask(null, { commitment: "finalized" })]), [350_000_141, 350_000_139, 350_000_109]);
+  assert.deepEqual(await Promise.all([ask(down), ask(down, { commitment: "confirmed" }), ask(down, { commitment: "finalized" })]), [350_000_142, 350_000_142, RPC_ERR.SERVER_ERROR]);
+  assert.equal(await ask(Object.assign(new Error("Invalid param"), { code: RPC_ERR.INVALID_PARAMS }), { commitment: "someday" }), RPC_ERR.INVALID_PARAMS);
+  assert.deepEqual([newestBlockOf(live), newestBlockOf({ slot: 350_000_020 }), newestBlockOf(null)], [350_000_142, null, null]);
+});
+
+test("dispatcher serves getHealth, getVersion, getBlockHeight, getLatestBlockhash, and isBlockhashValid at 0 RPC", async () => {
   const { deps, marketMap, rpcLog } = createMockDeps();
   marketMap.set("/market/rpc/epoch", epochAt(350_000_120, 330_000_120));
   const dispatcher = createBloodRpcDispatcher(deps);
@@ -719,11 +742,10 @@ test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLates
   const envelope = parseRpcEnvelope([
     { jsonrpc: "2.0", id: 1, method: "getHealth" },
     { jsonrpc: "2.0", id: 2, method: "getVersion" },
-    { jsonrpc: "2.0", id: 3, method: "getSlot" },
-    { jsonrpc: "2.0", id: 4, method: "getBlockHeight" },
-    { jsonrpc: "2.0", id: 5, method: "getLatestBlockhash" },
-    { jsonrpc: "2.0", id: 6, method: "isBlockhashValid", params: [BLOCKHASH_A] },
-    { jsonrpc: "2.0", id: 7, method: "isBlockhashValid", params: [MINT_A] },
+    { jsonrpc: "2.0", id: 3, method: "getBlockHeight" },
+    { jsonrpc: "2.0", id: 4, method: "getLatestBlockhash" },
+    { jsonrpc: "2.0", id: 5, method: "isBlockhashValid", params: [BLOCKHASH_A] },
+    { jsonrpc: "2.0", id: 6, method: "isBlockhashValid", params: [MINT_A] },
   ]);
 
   const outcome = await dispatcher.dispatchEnvelope(envelope);
@@ -739,14 +761,13 @@ test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLates
     "feature-set": 0,
     "blood-svm": true,
   });
-  assert.equal(res[2].result, 350_000_120);
-  assert.equal(res[3].result, 330_000_120);
-  assert.deepEqual(res[4].result, {
+  assert.equal(res[2].result, 330_000_120);
+  assert.deepEqual(res[3].result, {
     context: { slot: 350_000_120 },
     value: { blockhash: BLOCKHASH_A, lastValidBlockHeight: 330_000_120 + 148 },
   });
-  assert.deepEqual(res[5].result, { context: { slot: 350_000_120 }, value: true });
-  assert.deepEqual(res[6].result, { context: { slot: 350_000_120 }, value: false });
+  assert.deepEqual(res[4].result, { context: { slot: 350_000_120 }, value: true });
+  assert.deepEqual(res[5].result, { context: { slot: 350_000_120 }, value: false });
 });
 
 test("a height that the engine does not know is asked of our RPC, and is never the number of a slot", async () => {

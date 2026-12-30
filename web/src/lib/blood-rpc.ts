@@ -161,6 +161,7 @@ export type ParsedRpcEnvelope =
   | { ok: false; response: JsonRpcErrorResponse };
 
 export interface NodeLiveInfo {
+  /** The newest snapshot that others offer in gossip. What is told with it is at least as new. For the newest block see `newestBlockOf`. */
   slot: number;
   /** Null if the node does not say it. It counts blocks, not slots, so the slot is never put in its place. */
   blockHeight: number | null;
@@ -750,6 +751,12 @@ export function parseNodeLiveInfo(raw: unknown): NodeLiveInfo | null {
     missed: asNonNegInt(raw.missed) ?? 0,
     nodes: asNonNegInt(raw.nodes) ?? 0,
   };
+}
+
+/** The newest block that our node has seen. The `slot` of `/live` is another number: the newest snapshot that others offer, up to some
+ *  hundred slots older. */
+export function newestBlockOf(live: unknown): number | null {
+  return isPlainObject(live) && isPlainObject(live.block) ? asPosInt(live.block.slot) : null;
 }
 
 export function parseNodeBlockhash(raw: unknown): NodeBlockhashInfo | null {
@@ -2847,17 +2854,17 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           rpcCalls: 0,
         };
 
-      // 3. getSlot (0 RPC via Blood Node /live; RPC fallback only if unreachable)
+      // 3. getSlot: our RPC knows it for each commitment. While it does not answer, the newest block that our node has seen counts,
+      // but never as a final one.
       case "getSlot": {
-        const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
-        if (live) {
-          return { response: makeRpcResult(id, live.slot), source: "blood-node", rpcCalls: 0 };
-        }
         try {
           const slot = await deps.rpcCall<number>("getSlot", ...arr);
           return { response: makeRpcResult(id, slot), source: "rpc-fallback", rpcCalls: 1 };
         } catch (err) {
           const info = extractRpcErrorDetails(err);
+          const wantsFinalized = isPlainObject(arr[0]) && arr[0].commitment === "finalized";
+          const newest = info.code === RPC_ERR.INVALID_PARAMS || wantsFinalized ? null : newestBlockOf(await deps.readNodeLive().catch(() => null));
+          if (newest !== null) return { response: makeRpcResult(id, newest), source: "blood-node", rpcCalls: 1 };
           return {
             response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
