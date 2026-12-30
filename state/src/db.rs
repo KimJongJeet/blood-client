@@ -4976,7 +4976,7 @@ impl StateDb {
         Ok(row.chunks_exact(16).map(|pair| (number(&pair[..8]), number(&pair[8..]))).collect())
     }
 
-    #[cfg(test)]
+    /// The newest bank whose lamports are known.
     pub fn get_bank_supply(&self) -> Result<Option<(u64, u64)>> {
         Ok(self.bank_supplies()?.first().copied())
     }
