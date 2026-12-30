@@ -35,10 +35,12 @@ use crate::tap::run_tap_loop;
 use crate::types::SnapshotProgress;
 use anyhow::{anyhow, Context, Result};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::future::{Future, IntoFuture};
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -109,6 +111,26 @@ fn env_bool(key: &str) -> bool {
         .ok()
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
+}
+
+/// So long connections may stay open after the stop signal. Web sockets and streams do not end by themselves, and
+/// systemd kills a process that has not ended after 90 seconds.
+const OPEN_CONNECTIONS_MAY_STAY: Duration = Duration::from_secs(5);
+
+/// Waits until a server has ended, but not longer than `patience` after the stop signal. `None` if it still had
+/// connections then.
+async fn ended_in_time<T>(
+    server: impl Future<Output = T>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    patience: Duration,
+) -> Option<T> {
+    tokio::select! {
+        ended = server => Some(ended),
+        _ = async {
+            let _ = stop.wait_for(|&stop| stop).await;
+            tokio::time::sleep(patience).await;
+        } => None,
+    }
 }
 
 async fn shutdown_signal() {
@@ -502,16 +524,18 @@ async fn async_main() -> Result<()> {
 
     info!(addr = %bind_addr, "blood-state HTTP server listening");
 
-    axum::serve(
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
         .tcp_nodelay(true)
         .with_graceful_shutdown(async move {
             let _ = tcp_shutdown_rx.wait_for(|&v| v).await;
-        })
-        .await
-        .context("blood-state HTTP server exited with error")?;
+        });
+    match ended_in_time(server.into_future(), shutdown_rx.clone(), OPEN_CONNECTIONS_MAY_STAY).await {
+        Some(ended) => ended.context("blood-state HTTP server exited with error")?,
+        None => info!("the connections that are still open are closed now"),
+    }
 
     #[cfg(unix)]
     {
@@ -521,12 +545,16 @@ async fn async_main() -> Result<()> {
         if let Some(sock_path) = unix_socket_path {
             let _ = std::fs::remove_file(&sock_path);
         }
-        if let Some(handle) = grpc_unix_handle {
-            let _ = handle.await;
+        if let Some(mut handle) = grpc_unix_handle {
+            if ended_in_time(&mut handle, shutdown_rx.clone(), Duration::from_secs(1)).await.is_none() {
+                handle.abort();
+            }
         }
     }
-    if let Some(handle) = grpc_tcp_handle {
-        let _ = handle.await;
+    if let Some(mut handle) = grpc_tcp_handle {
+        if ended_in_time(&mut handle, shutdown_rx.clone(), Duration::from_secs(1)).await.is_none() {
+            handle.abort();
+        }
     }
 
     // Cancel background tasks and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.
@@ -618,6 +646,39 @@ mod main_tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn an_open_connection_does_not_hold_up_the_end() {
+        use tokio::io::AsyncWriteExt;
+        for is_open in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (arrived, mut has_arrived) = tokio::sync::mpsc::unbounded_channel();
+            let never = move || {
+                arrived.send(()).unwrap();
+                std::future::pending::<&'static str>()
+            };
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let mut signal = stopped.clone();
+            let server = axum::serve(listener, axum::Router::new().route("/", axum::routing::get(never)))
+                .with_graceful_shutdown(async move {
+                    let _ = signal.wait_for(|&stop| stop).await;
+                });
+            let patience = Duration::from_millis(if is_open { 50 } else { 60_000 });
+            let server = tokio::spawn(ended_in_time(server.into_future(), stopped, patience));
+            let mut client = None;
+            if is_open {
+                let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
+                connection.write_all(b"GET / HTTP/1.1\r\nhost: state\r\n\r\n").await.unwrap();
+                has_arrived.recv().await.unwrap();
+                client = Some(connection);
+            }
+            stop.send(true).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(10), server).await;
+            assert_eq!(ended.expect("the server did not end").unwrap().is_none(), is_open);
+            drop(client);
+        }
+    }
+
     #[tokio::test]
     async fn tdd_8_unix_socket_listener_enforces_anti_spoof_rate_limit() {
         use crate::http::{build_router_with_rate_limiter, IpTokenBucketLimiter};

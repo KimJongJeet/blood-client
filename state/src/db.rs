@@ -1788,24 +1788,7 @@ impl StateDb {
             .with_context(|| format!("failed to open rocksdb at {}", path.display()))?;
         let account_set = fastload::AccountSet::open(&db, cf_options)?;
 
-        let (latest_proof_slot, proofs_count) = {
-            let cf_proofs = db
-                .cf_handle(CF_PROOFS)
-                .ok_or_else(|| anyhow!("missing proofs column family"))?;
-            let mut latest = 0u64;
-            let mut count = 0u64;
-            for item in db.iterator_cf(&cf_proofs, IteratorMode::Start) {
-                let (k, _) = item?;
-                if k.len() == 8 {
-                    let s = u64::from_be_bytes(k.as_ref().try_into().unwrap());
-                    if s > latest {
-                        latest = s;
-                    }
-                    count += 1;
-                }
-            }
-            (latest, count)
-        };
+        let (latest_proof_slot, proofs_count) = count_block_proofs(&db)?;
 
         let (
             snapshot_ready,
@@ -6572,6 +6555,25 @@ fn parse_proof_signer_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
 }
 
 #[inline]
+/// The newest slot with a block proof, and how many slots have one. The iterator ends before the shred leaves:
+/// they lie behind the proofs, are 300 times as large, and a start has no use for them.
+fn count_block_proofs(db: &DB) -> Result<(u64, u64)> {
+    let cf = db
+        .cf_handle(CF_PROOFS)
+        .ok_or_else(|| anyhow!("missing proofs column family"))?;
+    let mut ropts = ReadOptions::default();
+    ropts.set_iterate_upper_bound(vec![BLOCK_SHRED_LEAVES_PREFIX]);
+    let (mut latest, mut count) = (0, 0);
+    for item in db.iterator_cf_opt(&cf, ropts, IteratorMode::Start) {
+        let (k, _) = item?;
+        if let Ok(slot) = <[u8; 8]>::try_from(k.as_ref()) {
+            latest = u64::from_be_bytes(slot);
+            count += 1;
+        }
+    }
+    Ok((latest, count))
+}
+
 fn block_shred_leaves_key(slot: u64) -> [u8; 9] {
     let mut key = [0u8; 9];
     key[0] = BLOCK_SHRED_LEAVES_PREFIX;
@@ -9153,6 +9155,31 @@ mod tests {
             1,
             "write-through ALT update must incur 0 extra RocksDB misses"
         );
+    }
+
+    #[test]
+    fn a_start_reads_the_block_proofs_but_not_the_shred_leaves() {
+        use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        let cf = db.cf(CF_PROOFS).unwrap();
+        for slot in 100..140u64 {
+            db.db.put_cf(&cf, slot.to_be_bytes(), [1; 100]).unwrap();
+            let leaves: Vec<u8> = (0..100_000u64).map(|i| (i.wrapping_mul(slot * 0x9e37_79b9) >> 7) as u8).collect();
+            db.db.put_cf(&cf, block_shred_leaves_key(slot), leaves).unwrap();
+        }
+        db.db.flush_cf(&cf).unwrap();
+        drop(cf);
+        drop(db);
+
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut reads = PerfContext::default();
+        reads.reset();
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        let bytes = reads.metric(PerfMetric::BlockReadByte);
+        set_perf_stats(PerfStatsLevel::Disable);
+        assert_eq!((db.latest_proof_slot(), db.proofs_count()), (139, 40));
+        assert!(bytes < 1_000_000, "the start read {bytes} bytes, but the 40 proofs have 4,000");
     }
 
     #[test]
