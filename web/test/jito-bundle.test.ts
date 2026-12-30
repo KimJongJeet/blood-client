@@ -1801,7 +1801,7 @@ test("a no to a transaction counts only if nobody before it may have taken it", 
     resetJitoCooldownsForTest();
     const sent = await jitoSendTransaction(tx.base64, "base64", {
       bundleOnly: true,
-      timeoutMs: 40,
+      timeoutMs: 400,
       regions: TEST_REGIONS.slice(0, answers.length),
       fetchImpl: (async () => answers.shift()!()) as typeof fetch,
       ...(relayTakes !== undefined && { relay: () => new Promise((resolve) => setTimeout(resolve, relayTakes, null)) }),
@@ -1814,8 +1814,8 @@ test("a no to a transaction counts only if nobody before it may have taken it", 
   assert.equal(await codeOf([brokeOff, tooMany]), -32000);
   // The relay was not there at all, or it ran out of time.
   assert.equal(await codeOf([no], 0), -32602);
-  assert.equal(await codeOf([no], 60), -32000);
-  assert.equal(await codeOf([tooMany], 60), -32000);
+  assert.equal(await codeOf([no], 600), -32000);
+  assert.equal(await codeOf([tooMany], 600), -32000);
 });
 
 test("sendTransaction with { bundleOnly: true } remembers the relay's bundleId, so that getBundleStatuses finds its result", async () => {

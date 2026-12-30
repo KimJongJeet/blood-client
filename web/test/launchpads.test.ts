@@ -83,7 +83,7 @@ test("new coins of all launchpads stand in one list, by their age", async () => 
   assert.equal(body.busiest[0][3], mint(860));
   // Only our node says how long it took to hear of a coin.
   assert.equal(body.late, 300);
-  assert.equal(body.minute, [...range(1_000, 851)].filter((n) => (1_000 - n) * 400 < 60_000).length + 3);
+  assert.equal(body.minute, [...range(1_000, 851)].filter((n) => NOW - (1_000 - n) * 400 > body.at - 60_000).length + 3);
   const few = await page(home, "?newest");
   assert.equal(few.body.newest.length, 12);
   assert.ok(few.body.newest.some((coin) => coin[3] === mint(2_000)));
