@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { after, test } from "node:test";
-import { type ExplorerAddressData, type ExplorerOverviewData, type ExplorerTxDetailData, keepKnown, parseRpcBlock, parseSvmTx } from "../src/lib/explorer-read.ts";
+import { type ExplorerAddressData, type ExplorerBlockDetailData, type ExplorerOverviewData, type ExplorerTxDetailData, keepKnown, parseRpcBlock, parseSvmAddress, parseSvmTx } from "../src/lib/explorer-read.ts";
 import { mute, type Page, site } from "./site.ts";
 
 const realFetch = globalThis.fetch;
@@ -216,6 +216,20 @@ test("the explorer's front page takes the leaders and the head from the state se
 
 test("a figure that one answer does not have stays as it was", () => {
   const last = { at: 5, solPrice: 60, slot: SLOT, passedBlocks: 12, missedBlocks: 3, nodes: 900, svmReady: true, svmCoins: 60_000, svmTrades: 9, svmFunders: 8, svmMeanUs: 700, blocks: [{ slot: SLOT }], txs: [{ sig: SIG }], fundings: [] } as unknown as ExplorerOverviewData;
+test("whoever has never traded has won nothing, whatever was sent to them", async () => {
+  const page = async (buys: number) => {
+    const gift = [HASH, "COIN", "Coin", 1_000, 216, 0, 0, 216, buys, 0, 0, SLOT, 0];
+    const known = { address: PAYER, sol: 60, positions: [gift], trades: [], stats: { coinsTraded: 1, buys, sells: 0, pnlUsd: 216 } };
+    const { body } = await site({
+      [`/market/explorer/address/${PAYER}`]: () => known,
+      [`/state/tokens/${PAYER}`]: () => ({ slot: SLOT, complete: true, total: 1, tokens: [{ pubkey: SYSTEM, mint: HASH, amount: "1000", decimals: 0, program: "spl-token" }] }),
+    }).get("explorer/address/[address]", { address: PAYER });
+    return [parseSvmAddress(PAYER, known)?.stats.pnlUsd, (body as unknown as ExplorerAddressData).stats.pnlUsd];
+  };
+  assert.deepEqual(await page(0), [null, null]);
+  assert.deepEqual(await page(1), [216, 216]);
+});
+
   const next = { ...last, at: 6, slot: SLOT + 1, passedBlocks: 13, solPrice: null, svmCoins: null, txs: [], blocks: [{ slot: SLOT + 1 }] } as unknown as ExplorerOverviewData;
   assert.equal(keepKnown(next, null), next);
   assert.deepEqual(keepKnown(next, last), { ...next, solPrice: 60, svmCoins: 60_000, txs: last.txs });

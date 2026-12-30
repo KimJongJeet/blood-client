@@ -2398,12 +2398,15 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
   const stats: ExplorerAddressData["stats"] = {
     coinsTraded: nonNegInt(rawStats?.coinsTraded ?? rawStats?.coins_traded ?? positions.length),
     holdingsCount: nonNegInt(rawStats?.holdingsCount ?? rawStats?.holdings_count ?? derivedHoldingsCount),
-    buys: nonNegInt(rawStats?.buys ?? derivedBuys),
-    sells: nonNegInt(rawStats?.sells ?? derivedSells),
+    buys,
+    sells,
+  const buys = nonNegInt(rawStats?.buys ?? derivedBuys);
+  const sells = nonNegInt(rawStats?.sells ?? derivedSells);
     boughtUsd: finiteNonNeg(rawStats?.boughtUsd ?? rawStats?.bought_usd, MAX_USD) ?? derivedBoughtUsd,
     soldUsd: finiteNonNeg(rawStats?.soldUsd ?? rawStats?.sold_usd, MAX_USD) ?? derivedSoldUsd,
     holdingsUsd: finiteNonNeg(rawStats?.holdingsUsd ?? rawStats?.holdings_usd, MAX_USD) ?? derivedHoldingsUsd,
-    pnlUsd: pricedAll ? (finiteNumber(rawStats?.pnlUsd ?? rawStats?.pnl_usd, -MAX_USD, MAX_USD) ?? derivedPnlUsd) : null,
+    // Whoever has not traded has won nothing and lost nothing, whatever was sent to them.
+    pnlUsd: pricedAll && buys + sells > 0 ? (finiteNumber(rawStats?.pnlUsd ?? rawStats?.pnl_usd, -MAX_USD, MAX_USD) ?? derivedPnlUsd) : null,
     earlyCount: nonNegInt(rawStats?.earlyCount ?? rawStats?.early_count ?? derivedEarlyCount),
     hiddenSplitCount: nonNegInt(rawStats?.hiddenSplitCount ?? rawStats?.hidden_split_count ?? derivedHiddenSplitCount),
   };
@@ -2815,7 +2818,7 @@ export function asHeld(
       ...stats,
       holdingsCount: real.filter(({ amount }) => amount).length,
       holdingsUsd: real.reduce((sum, { worthUsd }) => sum + (worthUsd ?? 0), 0),
-      pnlUsd: whole && real.length ? real.reduce<number | null>((sum, { pnlUsd }) => (sum === null || pnlUsd === null ? null : sum + pnlUsd), 0) : null,
+      pnlUsd: whole && real.length && stats.buys + stats.sells > 0 ? real.reduce<number | null>((sum, { pnlUsd }) => (sum === null || pnlUsd === null ? null : sum + pnlUsd), 0) : null,
     },
   };
 }
