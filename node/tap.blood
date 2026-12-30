@@ -5,6 +5,9 @@
 /// `EARLY_BATCH` (`type = 3`) frames, plus ShredStream exact trimmed bincode `Vec<Entry>`
 /// `EARLY_ENTRIES` (`type = 4`, emitted immediately on any closing FEC part even out-of-order)
 /// and `SLOT_ABORT` (`type = 5`) frames for `BSHM` v3 and opt-in `GET /tap?entries=1` consumers.
+///
+/// The confirmed blocks of the last minutes stay here after they were sent. A reader that was away gets what it
+/// missed with `GET /tap?from=<slot>&to=<slot>`: the kept blocks of these slots, and then the connection closes.
 namespace bloodclient
 
 /// Four-byte wire magic prefix for each tap frame (`b"BTAP"`).
@@ -64,6 +67,11 @@ pub const TAP_BLOCK_SHREDS_MAX_FRAME_BYTES: u64 = 16_000_000
 pub const TAP_CLIENTS_MAX: u64 = 4
 /// Per-client bounded outbox limit (64 MB on bare metal). Clients exceeding this cap are dropped cleanly.
 pub const TAP_WAITING_MAX: u64 = 64_000_000
+/// Most frames that are kept for readers that missed them: blocks and their proofs, about ten minutes.
+/// `Tap.keep_max` bounds their bytes.
+pub const TAP_KEPT_MAX: u64 = 6_000
+/// What a reader of the past gets in one turn of the event loop. The live block comes first.
+pub const TAP_PAST_SLICE: u64 = 1_048_576
 /// Safety cap on un-drained confirmed frames held in `Tap.ready` between main-loop flushes (64 block triples).
 priv const TAP_READY_MAX: u64 = 192
 /// Safety cap on un-drained early/ShredStream frames held in `Tap.early_ready` between main-loop flushes.
@@ -100,6 +108,8 @@ pub struct TapClient {
     entries: bool
     /// Whether this subscriber opted into `BLOOD-PROOF` `BLOCK_PROOF` (6) frames (`GET /tap?proofs=1`).
     proofs: bool
+    /// For a reader of the past (`GET /tap?from=`): the next slot for it, and the last one. It gets no live frames.
+    past: Option<(u64, u64)>
 }
 
 /// Creates a new tap reader with explicit `early` (BTAP v2 opt-in) mode and the HTTP 200 handshake pre-queued.
@@ -115,6 +125,7 @@ pub fn TapClient.new(early: bool) -> TapClient {
         early
         entries: false
         proofs: false
+        past: .None
     }
 }
 
@@ -170,6 +181,11 @@ pub struct Tap {
     confirmed_slots: Vec<u64>
     /// Pending confirmed slots flushed to `BSHM` v3 (stamped with `now.ns` in `Ledger.drain_tap_physics`).
     bshm_pub_slots: Vec<u64>
+    /// Confirmed blocks and their proofs that were sent already, oldest first, and how many bytes they are.
+    kept: std.VecDeque<std.bytes.Bytes>
+    kept_bytes: u64
+    /// The most bytes of them. With 0 nothing is kept.
+    keep_max: u64
 }
 
 pub fn Tap.new() -> Tap {
@@ -195,11 +211,61 @@ pub fn Tap.new() -> Tap {
         block_shreds: 0
         confirmed_slots: []
         bshm_pub_slots: []
+        kept: std.VecDeque.new()
+        kept_bytes: 0
+        keep_max: 0
     }
 }
 
-/// Whether any confirmed BTAP consumer (TCP `/tap` or `/dev/shm` ring) is active.
-pub fn Tap.has_consumer(t: Tap) -> bool { t.clients > 0 || t.shm_active }
+/// Whether confirmed blocks have to be encoded: for a TCP `/tap` reader, for the `/dev/shm` ring, or to be kept.
+pub fn Tap.has_consumer(t: Tap) -> bool { t.clients > 0 || t.shm_active || t.keep_max > 0 }
+
+/// Keeps a confirmed block or its proof after it was sent. The oldest ones make room for it.
+pub fn Tap.keep(mut t: Tap, move frame: std.bytes.Bytes) {
+    let ftype = tap_frame_type(frame.view_of())
+    if t.keep_max == 0 || (ftype != TAP_TYPE_BLOCK && ftype != TAP_TYPE_BLOCK_PROOF) { return }
+    t.kept_bytes += frame.len()
+    t.kept.push_back(move frame)
+    while t.kept_bytes > t.keep_max || t.kept.len() > TAP_KEPT_MAX {
+        let .Some(old) = t.kept.pop_front() else { break }
+        t.kept_bytes -= old.len()
+    }
+}
+
+priv fn Tap.kept_slot(t: Tap, i: u64) -> u64 {
+    if t.kept.get(i) is .Some(frame) { tap_frame_slot(frame.view_of()) } else { 0 }
+}
+
+/// The first and the last slot of the kept blocks, or two zeros.
+pub fn Tap.kept_slots(t: Tap) -> (u64, u64) {
+    if t.kept.is_empty() { return (0, 0) }
+    (t.kept_slot(0), t.kept_slot(t.kept.len() - 1))
+}
+
+/// Queues the next kept frames for a reader of the past, until a slice of them waits or it has all of them.
+pub fn Tap.hand_out(t: Tap, mut client: TapClient) {
+    let .Some((next, to)) = client.past else { return }
+    // They are in the order of their slots.
+    let at: u64 = 0
+    let end = t.kept.len()
+    while at < end {
+        let mid = (at + end) / 2
+        if t.kept_slot(mid) < next { at = mid + 1 } else { end = mid }
+    }
+    while at < t.kept.len() && client.waiting < TAP_PAST_SLICE {
+        let slot = t.kept_slot(at)
+        if slot > to { break }
+        // The proof of a block has the same slot and goes with it.
+        while at < t.kept.len() && t.kept_slot(at) == slot {
+            if t.kept.get(at) is .Some(frame) {
+                let _ = client.push(std.bytes.Bytes.from_vec(frame.view_of().to_vec()))
+            }
+            at += 1
+        }
+        next = slot + 1
+    }
+    client.past = .Some((next, to))
+}
 
 /// Whether any BTAP v2 early consumer (`GET /tap?early=1` or `/dev/shm` ring) is active.
 pub fn Tap.has_early_consumer(t: Tap) -> bool { t.early_clients > 0 || t.shm_active }
@@ -793,6 +859,15 @@ pub fn tap_handshake_response() -> std.bytes.Bytes {
     std.bytes.Bytes.from_vec(std.bytes.of_str(TAP_HANDSHAKE))
 }
 
+/// The answer to a reader of the past, up to where its blocks begin. `X-Tap-Kept` names the first and the last slot
+/// that the node still has, so the reader knows what it cannot get here.
+pub fn tap_past_response(first: u64, last: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n")
+    out.push_str("Connection: close\r\nX-Tap-Kept: $first-$last\r\n\r\n")
+    out
+}
+
 /// Whether `request` targets `GET /tap` (ignoring any query string).
 pub fn is_tap_request(request: [u8]) -> bool {
     if !request.starts_with(b"GET ") { return false }
@@ -815,6 +890,21 @@ priv fn tap_has_query_param(request: [u8], want: [u8]) -> bool {
         at = if amp < space { amp + 1 } else { space }
     }
     false
+}
+
+/// The slot behind the query parameter `name` (`from=` or `to=`) of a `GET /tap`: none if it is not there, and
+/// `.Some(.None)` if it is no slot.
+pub fn tap_slot_param(request: [u8], name: [u8]) -> Option<Option<u64>> {
+    if !is_tap_request(request) { return .None }
+    let line_end = std.bytes.find(request, 0, request.len(), b"\r\n")
+    let space = std.bytes.find_byte(request, 4, line_end, ' ')
+    let at = std.bytes.find_byte(request, 4, space, '?') + 1
+    while at < space {
+        let amp = std.bytes.find_byte(request, at, space, '&')
+        if request[at..amp].starts_with(name) { return .Some(parse_strict_u64(request[at + name.len()..amp])) }
+        at = amp + 1
+    }
+    .None
 }
 
 /// Whether `request` is an opt-in BTAP v2 `GET /tap?...` stream containing query parameter `early=1`.

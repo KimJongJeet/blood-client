@@ -952,3 +952,139 @@ test "Desk routes TAP_TYPE_BLOCK_SHREDS (7) right after type 6 to GET /tap?proof
     }
 }
 
+/// A frame as the tap sends it, with a body of `size` bytes behind its slot.
+priv fn made_frame(ftype: u8, slot: u64, size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(TAP_MAGIC)
+    out.push_u32_le((9 + size).to_u32())
+    out.push_byte(ftype)
+    out.push_u64_le(slot)
+    out.push_bytes(Vec.filled(size, (slot & 0xff).to_u8()))
+    out
+}
+
+test "Tap keeps the blocks that it has sent, as many as fit" {
+    let t = Tap.new()
+    t.keep(made_frame(TAP_TYPE_BLOCK, 1000, 83))
+    assert t.kept.is_empty() && t.kept_slots() == (0, 0) && !t.has_consumer()
+
+    // Blocks of 100 bytes and proofs of 40: three of each fit. Shreds and early frames are not kept.
+    t.keep_max = 3 * 140
+    assert t.has_consumer()
+    for slot in 1001..1006 {
+        t.keep(made_frame(TAP_TYPE_BLOCK, slot, 83))
+        t.keep(made_frame(TAP_TYPE_BLOCK_PROOF, slot, 23))
+        t.keep(made_frame(TAP_TYPE_BLOCK_SHREDS, slot, 5_000))
+        t.keep(made_frame(TAP_TYPE_EARLY_BATCH, slot, 10))
+    }
+    assert t.kept.len() == 6 && t.kept_bytes == t.keep_max && t.kept_slots() == (1003, 1005)
+
+    // A block goes out with its proof, and only the slots that were asked for.
+    let ranges: Vec<(u64, u64, u64)> = [(1004, 1004, 2), (1, 1004, 4), (1004, 9999, 4), (1006, 9999, 0), (1005, 1003, 0)]
+    for (from, to, frames) in ranges {
+        let c = TapClient.new(false)
+        c.queue.clear()
+        c.waiting = 0
+        c.past = .Some((from, to))
+        t.hand_out(mut c)
+        assert c.queue.len() == frames
+        t.hand_out(mut c)
+        assert c.queue.len() == frames
+    }
+
+    t.keep_max = 1_000_000
+    for slot in 2000..2000 + TAP_KEPT_MAX + 5 { t.keep(made_frame(TAP_TYPE_BLOCK, slot, 0)) }
+    assert t.kept.len() == TAP_KEPT_MAX && t.kept_slots() == (2005, 2000 + TAP_KEPT_MAX + 4)
+}
+
+test "GET /tap?from= names its slots" {
+    assert tap_slot_param(b"GET /tap HTTP/1.1\r\n\r\n", b"from=") is .None
+    assert tap_slot_param(b"GET /tap?entries=1&early=1 HTTP/1.1\r\n\r\n", b"from=") is .None
+    assert tap_slot_param(b"GET /live?from=5 HTTP/1.1\r\n\r\n", b"from=") is .None
+    let both = b"GET /tap?entries=1&from=487800172&to=487800180 HTTP/1.1\r\nReferer: ?from=1&to=2\r\n\r\n"
+    assert tap_slot_param(both, b"from=") == .Some(.Some(487_800_172))
+    assert tap_slot_param(both, b"to=") == .Some(.Some(487_800_180))
+    for wrong in ["", "-1", "12x", "99999999999999999999999"] {
+        assert tap_slot_param(std.bytes.of_str("GET /tap?from=$wrong HTTP/1.1\r\n\r\n"), b"from=") == .Some(.None)
+    }
+}
+
+test "Desk hands a reader the blocks that it missed, slice by slice, and then closes" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Blocks pass while nobody reads.
+        l.tap.keep_max = 64_000_000
+        let me = identity(1)
+        let start = genesis(1000)
+        let b1 = make(me, 1002, start, 1_766_731_000_000, 2)
+        let b2 = make(me, 1003, b1, 1_766_731_001_000, 1)
+        let b3 = make(me, 1005, b2, 1_766_731_002_000, 1)
+        l.tap.read(read_made(b1, me, start), 1002, 1000, 1_766_731_000)
+        desk.tell_tap(mut l.tap, mut poll)
+        l.tap.read(read_made(b2, me, b1), 1003, 1002, 1_766_731_001)
+        desk.tell_tap(mut l.tap, mut poll)
+        l.tap.read(read_made(b3, me, b2), 1005, 1003, 1_766_731_002)
+        desk.tell_tap(mut l.tap, mut poll)
+        assert l.tap.kept_slots() == (1002, 1003) && l.tap.ready.is_empty()
+
+        let refused = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, b"GET /tap?from=1002 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert refused.view_of().starts_with(b"HTTP/1.1 403 ")
+        for wrong in ["from=x", "from=1002&to=", "to=1003&from="] {
+            let answer = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, std.bytes.of_str("GET /tap?$wrong HTTP/1.1\r\n${right}\r\n"))?
+            assert answer.view_of().starts_with(b"HTTP/1.1 400 ")
+        }
+
+        // The slots that were asked for, and the connection is over.
+        let head = tap_past_response(1002, 1003)
+        let queries: Vec<(str, Vec<u64>)> = [("from=1003", [1003]), ("from=1000&to=1002", [1002]), ("from=0", [1002, 1003]), ("from=1004", [])]
+        for (query, slots) in queries {
+            let answer = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, std.bytes.of_str("GET /tap?$query HTTP/1.1\r\n${right}\r\n"))?
+            assert answer.view_of().starts_with(head.view_of())
+            let at = head.len()
+            for slot in slots {
+                let end = at + TAP_HEADER_LEN + std.bytes.load_u32_le(answer, at + 4).to_u64()
+                let frame = decode_tap_frame(answer[at..end])
+                assert frame.slot == slot && frame.txs.len() == (if slot == 1002 { 2 } else { 1 })
+                at = end
+            }
+            assert at == answer.len()
+        }
+        assert desk.tap_clients.is_empty() && l.tap.clients == 0 && l.tap.evicted == 0
+
+        // More than a socket takes at once: the reader gets it over many turns, and no live block in between.
+        for slot in 2000..2008 { l.tap.keep(made_frame(TAP_TYPE_BLOCK, slot, 3_000_000)) }
+        let slow = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move slow)
+        desk.welcome(listener, mut poll, after(200))
+        let fd = pending_caller_fd(desk)
+        std.sys.Net.send(slow, std.bytes.of_str("GET /tap?from=2001&to=2006 HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(slow, true)?
+        desk.serve(mut poll, fd.to_u64() + FIRST_CALLER, pages, mut l, after(210))
+        assert desk.tap_clients.contains(fd) && l.tap.clients == 0
+        l.tap.ready.push(made_frame(TAP_TYPE_BLOCK, 2008, 100))
+        desk.tell_tap(mut l.tap, mut poll)
+        assert desk.tap_clients.contains(fd) && l.tap.kept_slots() == (1002, 2008)
+
+        let want = tap_past_response(1002, 2007)
+        for slot in 2001..2007 { want.push_bytes(made_frame(TAP_TYPE_BLOCK, slot, 3_000_000).view_of()) }
+        let got = std.bytes.Bytes.new()
+        let turns: u64 = 0
+        while desk.tap_clients.contains(fd) && turns < 10_000 {
+            got.push_bytes(recv_tap_available(slow, 4_000_000).view_of())
+            desk.serve(mut poll, fd.to_u64() + FIRST_CALLER, pages, mut l, after(220))
+            turns += 1
+        }
+        got.push_bytes(recv_tap_available(slow, 64_000_000).view_of())
+        assert turns >= 3 && got.len() == want.len() && got.view_of().eq(want.view_of())
+        assert desk.tap_clients.is_empty() && l.tap.evicted == 0
+    }
+}

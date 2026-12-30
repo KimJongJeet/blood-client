@@ -7,6 +7,7 @@
 ///   TVU_PORT     optional UDP port for native Solana Turbine shred ingress (`SOCKET_TVU = 10`).
 ///   VERIFY_WORKERS number of background Ed25519 Verify Tile threads (default 4, 0 for sync).
 ///   BTAP_SHM_PATH optional `/dev/shm` path for zero-copy `BSHM` v3 SPMC block/early ring.
+///   TAP_KEEP_MB   memory for the blocks of the last minutes that `GET /tap?from=` hands out again (default 1024, 0 off).
 ///   SEND_KEY               what somebody has to know to hand in a transaction. Unset, nobody can
 ///   TPU_IDENTITY_KEY_FILE  optional path to a 64-byte Ed25519 keypair (raw or Solana JSON array)
 ///                          used as the mTLS client identity on QUIC TPU lines for SWQoS readiness
@@ -364,6 +365,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     // Most leaders stand behind a builder's door, which shows a key of its own. Solana's own client asks for no more either.
     let sender = Courier.new(key_of(std.sys.Random.bytes(32)?), .Door, std.bytes.of_str(word))
     let l = Ledger.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), welcome.shred_version, move sender)
+    l.tap.keep_max = u64_setting("TAP_KEEP_MB", 1024)? * 1_048_576
 
     let verify_pool = VerifyPool.start(verify_workers)
     defer verify_pool.close()
