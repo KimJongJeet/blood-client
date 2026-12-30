@@ -23,6 +23,8 @@ pub const TAP_TYPE_EARLY_ENTRIES: u8 = 4
 pub const TAP_TYPE_SLOT_ABORT: u8 = 5
 /// Compact `BLOOD-PROOF` block proof artifact frame type (`type = 6`, published right after every confirmed block).
 pub const TAP_TYPE_BLOCK_PROOF: u8 = 6
+/// Authenticated raw tick + data shreds with 20-byte Merkle branches (`type = 7`, published right after `type = 6`).
+pub const TAP_TYPE_BLOCK_SHREDS: u8 = 7
 
 /// `TAP_TYPE_EARLY_ENTRIES` flags bitmask.
 pub const TAP_EARLY_FLAG_FEC_RECOVERED: u8 = 0x01
@@ -52,13 +54,18 @@ pub const TAP_SLOT_ABORT_PAYLOAD_LEN: u64 = 18
 pub const TAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN: u64 = 165
 /// Byte length of each FEC proof entry (`fec_root[32] + fec_seal[64] = 96`).
 pub const TAP_BLOCK_PROOF_FEC_ENTRY_LEN: u64 = 96
+/// Fixed payload prefix of a `BLOCK_SHREDS` frame before `tick_shred_bytes`:
+/// `type[1] + slot[8] + tick_fec_set_index[4] + tick_shred_index_in_set[4] + blockhash_offset[4] + tick_shred_len[2] = 23`.
+pub const TAP_BLOCK_SHREDS_FIXED_HEADER_LEN: u64 = 23
+/// Maximum single-frame byte size for `TAP_TYPE_BLOCK_SHREDS` (`16 MB`, safely <= 25% of 64 MiB `BSHM` v3 `dcache_size`).
+pub const TAP_BLOCK_SHREDS_MAX_FRAME_BYTES: u64 = 16_000_000
 
 /// Maximum concurrent `/tap` readers supported simultaneously.
 pub const TAP_CLIENTS_MAX: u64 = 4
 /// Per-client bounded outbox limit (64 MB on bare metal). Clients exceeding this cap are dropped cleanly.
 pub const TAP_WAITING_MAX: u64 = 64_000_000
-/// Safety cap on un-drained confirmed frames held in `Tap.ready` between main-loop flushes.
-priv const TAP_READY_MAX: u64 = 64
+/// Safety cap on un-drained confirmed frames held in `Tap.ready` between main-loop flushes (64 block triples).
+priv const TAP_READY_MAX: u64 = 192
 /// Safety cap on un-drained early/ShredStream frames held in `Tap.early_ready` between main-loop flushes.
 priv const TAP_EARLY_READY_MAX: u64 = 1024
 /// Safety cap on pending physics telemetry timestamp events buffered inside `Tap`.
@@ -142,7 +149,9 @@ pub struct Tap {
     held: Option<(u64, std.bytes.Bytes)>
     /// The `BLOOD-PROOF` (`type = 6`) artifact paired with `held`, published immediately after its confirmed block.
     held_proof: Option<(u64, std.bytes.Bytes)>
-    /// Confirmed `BTAP` v1 frames (plus paired `BLOCK_PROOF` type=6 frames when proof consumers are active) awaiting fan-out.
+    /// The `BLOCK_SHREDS` (`type = 7`) artifact paired with `held`, published immediately after `held_proof`.
+    held_shreds: Option<(u64, std.bytes.Bytes)>
+    /// Confirmed `BTAP` v1 frames (plus paired `BLOCK_PROOF` type=6 and `BLOCK_SHREDS` type=7 frames when proof consumers are active) awaiting fan-out.
     ready: Vec<std.bytes.Bytes>
     /// Early / ShredStream frames (`types 2, 3, 4, 5`) awaiting `ShmRing` publish and filtered TCP fan-out.
     early_ready: Vec<std.bytes.Bytes>
@@ -150,12 +159,13 @@ pub struct Tap {
     told: u64
     dropped: u64
     evicted: u64
-    /// Opt-in early slot, early batch, ShredStream entries, slot abort, and `BLOOD-PROOF` frames emitted.
+    /// Opt-in early slot, early batch, ShredStream entries, slot abort, `BLOCK_PROOF`, and `BLOCK_SHREDS` frames emitted.
     early_slots: u64
     early_batches: u64
     early_entries: u64
     slot_aborts: u64
     block_proofs: u64
+    block_shreds: u64
     /// Pending slots whose `held` frame was promoted to `ready` (stamped with `now.ns` in `Ledger.drain_tap_physics`).
     confirmed_slots: Vec<u64>
     /// Pending confirmed slots flushed to `BSHM` v3 (stamped with `now.ns` in `Ledger.drain_tap_physics`).
@@ -171,6 +181,7 @@ pub fn Tap.new() -> Tap {
         shm_active: false
         held: .None
         held_proof: .None
+        held_shreds: .None
         ready: []
         early_ready: []
         told: 0
@@ -181,6 +192,7 @@ pub fn Tap.new() -> Tap {
         early_entries: 0
         slot_aborts: 0
         block_proofs: 0
+        block_shreds: 0
         confirmed_slots: []
         bshm_pub_slots: []
     }
@@ -205,6 +217,7 @@ pub fn Tap.sync_clients(mut t: Tap, total: u64, early: u64) {
     if !t.has_consumer() {
         t.held = .None
         t.held_proof = .None
+        t.held_shreds = .None
         t.ready.clear()
     }
     if !t.has_early_consumer() && !t.has_entries_consumer() {
@@ -225,6 +238,7 @@ pub fn Tap.sync_proof_clients(mut t: Tap, proofs: u64) {
     t.proof_clients = proofs
     if !t.has_proof_consumer() {
         t.held_proof = .None
+        t.held_shreds = .None
     }
 }
 
@@ -311,6 +325,7 @@ pub fn Tap.emit_slot_abort(mut t: Tap, slot: u64, parent_slot: u64, reason: u8) 
 pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time: i64) {
     if !t.has_consumer() { return }
     let prev_proof = t.held_proof.take()
+    let prev_shreds = t.held_shreds.take()
     match t.held.take() {
         .Some((was, block)) => if parent_slot >= was {
             t.told += 1
@@ -322,6 +337,11 @@ pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time:
                     if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
                     t.ready.push(move p_frame)
                     t.block_proofs += 1
+                }
+                if prev_shreds is .Some((s_slot, s_frame)) && s_slot == was {
+                    if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
+                    t.ready.push(move s_frame)
+                    t.block_shreds += 1
                 }
             }
         } else { t.dropped += 1 },
@@ -336,6 +356,24 @@ pub fn Tap.read_with_proof(mut t: Tap, x: Reading, proof: BlockProofArtifact, sl
     t.read(x, slot, parent_slot, block_time)
     if t.has_proof_consumer() {
         t.held_proof = .Some((slot, tap_block_proof_frame(proof)))
+    }
+}
+
+/// Takes in a verified block alongside BOTH its `BlockProofArtifact` (`type = 6`) and its
+/// `BlockShredsArtifact` (`type = 7`), holding both for immediate emission right after the
+/// confirmed `TAP_TYPE_BLOCK` (`type = 1`) frame when a proof consumer is active.
+pub fn Tap.read_with_proof_and_shreds(
+    mut t: Tap,
+    x: Reading,
+    proof: BlockProofArtifact,
+    shreds: BlockShredsArtifact,
+    slot: u64,
+    parent_slot: u64,
+    block_time: i64,
+) {
+    t.read_with_proof(x, proof, slot, parent_slot, block_time)
+    if t.has_proof_consumer() {
+        t.held_shreds = .Some((slot, tap_block_shreds_frame(shreds)))
     }
 }
 
@@ -368,11 +406,17 @@ pub fn Tap.confirm_from_lane(mut t: Tap, lane: Vec<Work>, past: Vec<Past>) {
         if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
         t.ready.push(move block)
         let prev_proof = t.held_proof.take()
+        let prev_shreds = t.held_shreds.take()
         if t.has_proof_consumer() {
             if prev_proof is .Some((p_slot, p_frame)) && p_slot == was {
                 if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
                 t.ready.push(move p_frame)
                 t.block_proofs += 1
+            }
+            if prev_shreds is .Some((s_slot, s_frame)) && s_slot == was {
+                if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
+                t.ready.push(move s_frame)
+                t.block_shreds += 1
             }
         }
     } else {
@@ -614,6 +658,133 @@ pub fn decode_block_proof_frame(frame: [u8]) -> Option<BlockProofArtifact> {
         bank_hash
         last_blockhash
         fec_entries: move fec_entries
+    })
+}
+
+/// Encodes one `TAP_TYPE_BLOCK_SHREDS` (`type = 7`) binary wire frame capped at `max_frame_bytes`.
+/// ALWAYS includes the authenticated tick shred first and packs as many data shred records as fit
+/// within `max_frame_bytes` (and `u16::MAX` records) so `BSHM` v3 publishing never fails oversize:
+///   +0..4     magic ("BTAP", 4B)
+///   +4..8     frame_len (u32 LE, payload length excluding 8B header)
+///   +8..9     type (7u8)
+///   +9..17    slot (u64 LE)                                 [body 0..8]
+///   +17..21   tick_fec_set_index (u32 LE)                   [body 8..12]
+///   +21..25   tick_shred_index_in_set (u32 LE)              [body 12..16]
+///   +25..29   blockhash_offset (u32 LE)                     [body 16..20]
+///   +29..31   tick_shred_len (u16 LE)                       [body 20..22]
+///             tick_shred_bytes (`tick_shred_len` B)
+///             tick_branch_len (u8) + `tick_branch_len * 21` B (`is_right: u8`, `sibling20: [u8; 20]`)
+///             num_data_shreds (u16 LE), followed by `num_data_shreds` records:
+///               fec_set_index(4) | shred_index_in_set(4) | fec_root(32) | fec_seal(64)
+///               | branch_len(1) | branch_len * 21 | shred_len(2) | shred_bytes
+pub fn tap_block_shreds_frame_bounded(s: BlockShredsArtifact, max_frame_bytes: u64) -> std.bytes.Bytes {
+    let tick_b_len = std.num.min(s.tick_branch.len(), 255)
+    let tick_fixed = TAP_HEADER_LEN + TAP_BLOCK_SHREDS_FIXED_HEADER_LEN + s.tick_shred_bytes.len() + 1 + tick_b_len * 21 + 2
+    let est_cap = std.num.min(max_frame_bytes, tick_fixed + s.data_shreds.len() * 1260)
+    let out = std.bytes.Bytes.with_capacity(std.num.max(tick_fixed, est_cap))
+    out.push_bytes(TAP_MAGIC)
+    out.push_u32_le(0)
+    out.push_byte(TAP_TYPE_BLOCK_SHREDS)
+    out.push_u64_le(s.slot)
+    out.push_u32_le(s.tick_fec_set_index)
+    out.push_u32_le(s.tick_shred_index_in_set)
+    out.push_u32_le(s.blockhash_offset)
+    out.push_u16_le(s.tick_shred_bytes.len().to_u16())
+    out.push_bytes(s.tick_shred_bytes)
+    out.push_byte(tick_b_len.to_u8())
+    for i in 0..tick_b_len {
+        out.push_byte(s.tick_branch[i].is_right)
+        out.push_bytes(s.tick_branch[i].sibling)
+    }
+    let count_pos = out.len()
+    out.push_u16_le(0)
+    let packed: u64 = 0
+    for i in 0..s.data_shreds.len() {
+        if packed >= 65_535 { break }
+        let rec = s.data_shreds[i]
+        let blen = std.num.min(rec.branch.len(), 255)
+        let rec_bytes = 4 + 4 + 32 + 64 + 1 + blen * 21 + 2 + rec.shred_bytes.len()
+        if out.len() + rec_bytes > max_frame_bytes { break }
+        out.push_u32_le(rec.fec_set_index)
+        out.push_u32_le(rec.shred_index_in_set)
+        out.push_bytes(rec.fec_root)
+        out.push_bytes(rec.fec_seal)
+        out.push_byte(blen.to_u8())
+        for j in 0..blen {
+            out.push_byte(rec.branch[j].is_right)
+            out.push_bytes(rec.branch[j].sibling)
+        }
+        out.push_u16_le(rec.shred_bytes.len().to_u16())
+        out.push_bytes(rec.shred_bytes)
+        packed += 1
+    }
+    out.set(count_pos, (packed & 0xff).to_u8())
+    out.set(count_pos + 1, ((packed >> 8) & 0xff).to_u8())
+    let payload_len = (out.len() - TAP_HEADER_LEN).to_u32()
+    out.put_u32_le(4, payload_len)
+    out
+}
+
+/// Encodes one `TAP_TYPE_BLOCK_SHREDS` (`type = 7`) wire frame using the production 16 MB frame cap.
+pub fn tap_block_shreds_frame(s: BlockShredsArtifact) -> std.bytes.Bytes {
+    tap_block_shreds_frame_bounded(s, TAP_BLOCK_SHREDS_MAX_FRAME_BYTES)
+}
+
+/// Decodes and strictly validates a `TAP_TYPE_BLOCK_SHREDS` (`type = 7`) binary wire frame.
+pub fn decode_block_shreds_frame(frame: [u8]) -> Option<BlockShredsArtifact> {
+    if frame.len() < TAP_HEADER_LEN + TAP_BLOCK_SHREDS_FIXED_HEADER_LEN { return .None }
+    if !frame[0..4].eq(TAP_MAGIC) { return .None }
+    let frame_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    if frame_len != frame.len() - TAP_HEADER_LEN { return .None }
+    if frame[8] != TAP_TYPE_BLOCK_SHREDS { return .None }
+    let r = std.bytes.Reader.new(frame[TAP_HEADER_LEN + 1..frame.len()])
+    let slot = r.u64_le()?
+    let tick_fec_set_index = r.u32_le()?
+    let tick_shred_index_in_set = r.u32_le()?
+    let blockhash_offset = r.u32_le()?
+    let tick_shred_len = r.u16_le()?.to_u64()
+    let tick_shred_bytes = r.take(tick_shred_len)?.to_vec()
+    let tick_branch_len = r.u8()?.to_u64()
+    let tick_branch: Vec<ShredBranchStep> = Vec.with_capacity(tick_branch_len)
+    for _ in 0..tick_branch_len {
+        let is_right = r.u8()?
+        let sib = r.take(20)?
+        tick_branch.push(ShredBranchStep { is_right, sibling: step20_of(sib) })
+    }
+    let num_data_shreds = r.u16_le()?.to_u64()
+    let data_shreds: Vec<ShredProofRecord> = Vec.with_capacity(num_data_shreds)
+    for _ in 0..num_data_shreds {
+        let fec_set_index = r.u32_le()?
+        let shred_index_in_set = r.u32_le()?
+        let fec_root = key_of(r.take(32)?)
+        let fec_seal = seal_of(r.take(64)?)
+        let branch_len = r.u8()?.to_u64()
+        let branch: Vec<ShredBranchStep> = Vec.with_capacity(branch_len)
+        for _ in 0..branch_len {
+            let is_right = r.u8()?
+            let sib = r.take(20)?
+            branch.push(ShredBranchStep { is_right, sibling: step20_of(sib) })
+        }
+        let shred_len = r.u16_le()?.to_u64()
+        let shred_bytes = r.take(shred_len)?.to_vec()
+        data_shreds.push(ShredProofRecord {
+            fec_set_index
+            shred_index_in_set
+            fec_root
+            fec_seal
+            branch: move branch
+            shred_bytes: move shred_bytes
+        })
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(BlockShredsArtifact {
+        slot
+        tick_fec_set_index
+        tick_shred_index_in_set
+        blockhash_offset
+        tick_shred_bytes: move tick_shred_bytes
+        tick_branch: move tick_branch
+        data_shreds: move data_shreds
     })
 }
 

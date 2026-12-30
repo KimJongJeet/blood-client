@@ -234,6 +234,9 @@ test "Block recovers missing data shreds from authenticated Chained Merkle 0x66 
     for k in [0u64, 5u64, 19u64, 31u64] {
         assert b.has(k)
         assert b.data[k].eq(payloads[k])
+        assert !b.raw_leaves[k].is_empty() && !b.raw_branches[k].is_empty()
+        let br = decode_packed_branch(b.raw_branches[k])
+        assert br.len() == STEPS && verify_shred_branch(b.raw_leaves[k], br, root)
     }
 }
 

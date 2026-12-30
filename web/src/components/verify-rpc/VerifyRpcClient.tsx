@@ -25,14 +25,26 @@ export const PROOF_API_BASE = "https://rpc.bloodclient.app";
 export const PROOF_BLOCK_LATEST_URL = `${PROOF_API_BASE}/v1/proof/block/latest`;
 export const PROOF_EPOCH_URL = `${PROOF_API_BASE}/v1/proof/epoch`;
 export const PROOF_STATUS_URL = `${PROOF_API_BASE}/v1/status`;
-export const PROOF_LIVE_FALLBACK_URL = `${PROOF_API_BASE}/v1/live`;
+
+/** Official pinned Blood Client Mainnet Ed25519 attestation pubkey for Tier-2 receipts. */
+export const BLOOD_MAINNET_ATTESTATION_PUBKEY = "5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm";
 
 export const SOLANA_MERKLE_SHREDS_LEAF_PREFIX = "\x00SOLANA_MERKLE_SHREDS_LEAF";
 export const SOLANA_MERKLE_SHREDS_NODE_PREFIX = "\x01SOLANA_MERKLE_SHREDS_NODE";
 export const MERKLE_STEP_BYTES = 20;
-export const ATTESTATION_RECEIPT_DOMAIN = "BLOOD_ATTEST_V1";
+export const ACCOUNT_STATE_V2_DOMAIN = "BLOOD_ACCOUNT_STATE_V2";
+export const PROOF_RECEIPT_V2_DOMAIN = "BLOOD_PROOF_RECEIPT_V2";
+
+export const SOLANA_DATA_SHRED_SIZE = 1203;
+export const SOLANA_SHRED_SEAL_LEN = 64;
+export const SOLANA_DATA_SHRED_HEADER_LEN = 88;
+export const SOLANA_FEC_SET_DATA_SHREDS = 32;
+
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+const EMPTY_SHA256_HEX = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 export type BytesInput = Uint8Array | string;
+export type U64Input = bigint | number | string;
 
 export type BloodProofTier =
   | "L1_CRYPTOGRAPHIC_PROOF"
@@ -52,23 +64,34 @@ export const PROOF_TIERS = {
 
 export type TamperAttackKind =
   | "none"
-  | "mutate_blockhash"
+  | "change_lamports"
+  | "change_owner"
+  | "change_slot"
+  | "change_tx_signature"
+  | "change_blockhash"
   | "forge_leader_seal"
-  | "corrupt_merkle_branch"
-  | "tamper_account_receipt";
+  | "corrupt_merkle_branch";
 
 export type ProofTabKind = "block" | "tx" | "account" | "epoch";
 
 const TEXT_ENCODER = new TextEncoder();
 const LEAF_PREFIX_BYTES = TEXT_ENCODER.encode(SOLANA_MERKLE_SHREDS_LEAF_PREFIX);
 const NODE_PREFIX_BYTES = TEXT_ENCODER.encode(SOLANA_MERKLE_SHREDS_NODE_PREFIX);
-const ATTEST_DOMAIN_BYTES = TEXT_ENCODER.encode(ATTESTATION_RECEIPT_DOMAIN);
+const ACCOUNT_STATE_V2_BYTES = TEXT_ENCODER.encode(ACCOUNT_STATE_V2_DOMAIN);
+const PROOF_RECEIPT_V2_BYTES = TEXT_ENCODER.encode(PROOF_RECEIPT_V2_DOMAIN);
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE58_MAP = new Int8Array(128).fill(-1);
 for (let i = 0; i < BASE58_ALPHABET.length; i += 1) {
   BASE58_MAP[BASE58_ALPHABET.charCodeAt(i)] = i;
 }
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_MAP = new Int8Array(128).fill(-1);
+for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+  BASE64_MAP[BASE64_ALPHABET.charCodeAt(i)] = i;
+}
+
 const HEX_CHARS = "0123456789abcdef";
 
 function nowMs(): number {
@@ -100,19 +123,72 @@ function concatBytes(...chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> 
   return out;
 }
 
-function writeU64LE(buf: Uint8Array, offset: number, value: bigint | number): void {
-  let cur = typeof value === "bigint" ? value : BigInt(Math.trunc(value));
+function parseU64(value: unknown, label: string): bigint {
+  if (typeof value === "bigint") {
+    if (value < 0n || value > MAX_U64) throw new Error(`${label} out of u64 range`);
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`${label} must be a non-negative safe integer`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^(0|[1-9][0-9]*)$/.test(trimmed)) {
+      throw new Error(`${label} must be an unsigned decimal integer string`);
+    }
+    const parsed = BigInt(trimmed);
+    if (parsed < 0n || parsed > MAX_U64) throw new Error(`${label} out of u64 range`);
+    return parsed;
+  }
+  throw new Error(`${label} must be a u64`);
+}
+
+function writeU64LE(buf: Uint8Array, offset: number, value: U64Input): void {
+  let cur = parseU64(value, "u64");
   for (let i = 0; i < 8; i += 1) {
     buf[offset + i] = Number(cur & 0xffn);
     cur >>= 8n;
   }
 }
 
-function writeU32LE(buf: Uint8Array, offset: number, value: number): void {
-  buf[offset] = value & 0xff;
-  buf[offset + 1] = (value >>> 8) & 0xff;
-  buf[offset + 2] = (value >>> 16) & 0xff;
-  buf[offset + 3] = (value >>> 24) & 0xff;
+function readU16LE(buf: Uint8Array, offset: number): number {
+  return buf[offset] | (buf[offset + 1] << 8);
+}
+
+function readU32LE(buf: Uint8Array, offset: number): number {
+  return (
+    (buf[offset] |
+      (buf[offset + 1] << 8) |
+      (buf[offset + 2] << 16) |
+      (buf[offset + 3] << 24)) >>>
+    0
+  );
+}
+
+function readU64LE(buf: Uint8Array, offset: number): bigint {
+  let out = 0n;
+  for (let i = 7; i >= 0; i -= 1) {
+    out = (out << 8n) | BigInt(buf[offset + i]);
+  }
+  return out;
+}
+
+function isAllZero(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function findUnknownKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string[] {
+  const unknown: string[] = [];
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) unknown.push(key);
+  }
+  return unknown;
 }
 
 export function encodeBase58(bytes: Uint8Array): string {
@@ -177,6 +253,39 @@ export function decodeHex(hex: string): Uint8Array {
   return out;
 }
 
+export function decodeBase64(b64: string): Uint8Array {
+  const clean = b64.trim();
+  if (clean.length === 0 || clean.length % 4 !== 0) {
+    throw new Error("Invalid Base64 byte string.");
+  }
+  const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  const outLen = (clean.length / 4) * 3 - pad;
+  const out = new Uint8Array(outLen);
+  let outPos = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const v0 = clean.charCodeAt(i) < 128 ? BASE64_MAP[clean.charCodeAt(i)] : -1;
+    const v1 = clean.charCodeAt(i + 1) < 128 ? BASE64_MAP[clean.charCodeAt(i + 1)] : -1;
+    const v2 =
+      clean.charCodeAt(i + 2) === 61
+        ? 0
+        : clean.charCodeAt(i + 2) < 128
+          ? BASE64_MAP[clean.charCodeAt(i + 2)]
+          : -1;
+    const v3 =
+      clean.charCodeAt(i + 3) === 61
+        ? 0
+        : clean.charCodeAt(i + 3) < 128
+          ? BASE64_MAP[clean.charCodeAt(i + 3)]
+          : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) throw new Error("Invalid Base64 character.");
+    const trip = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (outPos < outLen) out[outPos++] = (trip >>> 16) & 0xff;
+    if (outPos < outLen) out[outPos++] = (trip >>> 8) & 0xff;
+    if (outPos < outLen) out[outPos++] = trip & 0xff;
+  }
+  return out;
+}
+
 export function decodeBytes(input: BytesInput, expectedLength?: number): Uint8Array {
   let bytes: Uint8Array;
   if (input instanceof Uint8Array) {
@@ -233,67 +342,82 @@ export async function merkleTreeNode(left: Uint8Array, right: Uint8Array): Promi
   );
 }
 
-export async function computeParentTieLeaf(
-  parentSlot: bigint | number,
-  parentBlockId: BytesInput,
-  fecRootCount: number,
-): Promise<Uint8Array> {
-  const parentIdBytes = decodeBytes(parentBlockId, 32);
-  const last = new Uint8Array(44);
-  writeU64LE(last, 0, parentSlot);
-  last.set(parentIdBytes, 8);
-  writeU32LE(last, 40, fecRootCount);
-  return sha256(last);
+export interface ParsedSolanaDataShred {
+  variant: number;
+  proofSteps: number;
+  proofOff: number;
+  chained: boolean;
+  maxDataEnd: number;
+  slot: bigint;
+  shredIndex: number;
+  shredIndexInSet: number;
+  fecSetIndex: number;
+  flags: number;
+  dataEnd: number;
+  headerSeal: Uint8Array;
+  leafPayload: Uint8Array;
+  dataPayload: Uint8Array;
+  chainedRoot: Uint8Array | null;
 }
 
-export async function extractBlockIdBranch(
-  fecRoots: readonly BytesInput[],
-  parentSlot: bigint | number,
-  parentBlockId: BytesInput,
-  fecIndex: number,
-): Promise<{ blockId: Uint8Array; branch20B: Uint8Array[]; leafCount: number }> {
-  const leaves: Uint8Array[] = [];
-  for (const r of fecRoots) leaves.push(decodeBytes(r, 32));
-  leaves.push(await computeParentTieLeaf(parentSlot, parentBlockId, fecRoots.length));
-
-  const branch20B: Uint8Array[] = [];
-  let level = leaves;
-  let idx = fecIndex;
-  while (level.length > 1) {
-    const siblingIdx = (idx & 1) === 0 ? (idx + 1 < level.length ? idx + 1 : idx) : idx - 1;
-    branch20B.push(level[siblingIdx].slice(0, MERKLE_STEP_BYTES));
-    const above: Uint8Array[] = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const left = level[i];
-      const right = i + 1 < level.length ? level[i + 1] : level[i];
-      above.push(await merkleTreeNode(left, right));
-    }
-    level = above;
-    idx = Math.floor(idx / 2);
+export function parseSolanaDataShred(raw: Uint8Array): ParsedSolanaDataShred {
+  if (!(raw instanceof Uint8Array) || raw.byteLength < SOLANA_DATA_SHRED_HEADER_LEN) {
+    throw new Error(`Truncated Solana data shred (${raw?.byteLength ?? 0} bytes).`);
   }
-  return { blockId: level[0], branch20B, leafCount: leaves.length };
-}
-
-export async function extractMerkleBranch(
-  leaves: readonly BytesInput[],
-  leafIndex: number,
-): Promise<{ root: Uint8Array; branch20B: Uint8Array[] }> {
-  let level = leaves.map((l) => decodeBytes(l, 32));
-  const branch20B: Uint8Array[] = [];
-  let idx = leafIndex;
-  while (level.length > 1) {
-    const siblingIdx = (idx & 1) === 0 ? (idx + 1 < level.length ? idx + 1 : idx) : idx - 1;
-    branch20B.push(level[siblingIdx].slice(0, MERKLE_STEP_BYTES));
-    const above: Uint8Array[] = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const left = level[i];
-      const right = i + 1 < level.length ? level[i + 1] : level[i];
-      above.push(await merkleTreeNode(left, right));
-    }
-    level = above;
-    idx = Math.floor(idx / 2);
+  const variant = raw[SOLANA_SHRED_SEAL_LEN];
+  const kindNibble = variant & 0xf0;
+  const proofSteps = variant & 0x0f;
+  let proofOff: number;
+  let chained: boolean;
+  if (kindNibble === 0x80) {
+    proofOff = SOLANA_DATA_SHRED_SIZE - proofSteps * MERKLE_STEP_BYTES;
+    chained = false;
+  } else if (kindNibble === 0x90) {
+    proofOff = SOLANA_DATA_SHRED_SIZE - proofSteps * MERKLE_STEP_BYTES;
+    chained = true;
+  } else if (kindNibble === 0xb0) {
+    proofOff = SOLANA_DATA_SHRED_SIZE - 64 - proofSteps * MERKLE_STEP_BYTES;
+    chained = true;
+  } else {
+    throw new Error(`Unsupported Solana Merkle data shred variant 0x${variant.toString(16)}.`);
   }
-  return { root: level[0], branch20B };
+  const minProofOff = SOLANA_DATA_SHRED_HEADER_LEN + (chained ? 32 : 0);
+  if (proofOff < minProofOff) {
+    throw new Error(`Invalid shred proof offset ${proofOff}.`);
+  }
+  if (raw.byteLength !== SOLANA_DATA_SHRED_SIZE && raw.byteLength !== proofOff) {
+    throw new Error(`Invalid Solana data shred length ${raw.byteLength}.`);
+  }
+  const maxDataEnd = chained ? proofOff - 32 : proofOff;
+  const slot = readU64LE(raw, 65);
+  const shredIndex = readU32LE(raw, 73);
+  const fecSetIndex = readU32LE(raw, 79);
+  const flags = raw[85];
+  const dataEnd = readU16LE(raw, 86);
+  if (dataEnd < SOLANA_DATA_SHRED_HEADER_LEN || dataEnd > maxDataEnd) {
+    throw new Error(`Shred data end ${dataEnd} out of bounds.`);
+  }
+  const shredIndexInSet = shredIndex % SOLANA_FEC_SET_DATA_SHREDS;
+  if (fecSetIndex !== shredIndex - shredIndexInSet) {
+    throw new Error(`Shred fecSetIndex ${fecSetIndex} conflicts with shredIndex ${shredIndex}.`);
+  }
+  return {
+    variant,
+    proofSteps,
+    proofOff,
+    chained,
+    maxDataEnd,
+    slot,
+    shredIndex,
+    shredIndexInSet,
+    fecSetIndex,
+    flags,
+    dataEnd,
+    headerSeal: raw.subarray(0, SOLANA_SHRED_SEAL_LEN),
+    leafPayload: raw.subarray(SOLANA_SHRED_SEAL_LEN, proofOff),
+    dataPayload: raw.subarray(SOLANA_DATA_SHRED_HEADER_LEN, dataEnd),
+    chainedRoot: chained ? raw.subarray(proofOff - 32, proofOff) : null,
+  };
 }
 
 export interface MerkleStepTrace {
@@ -302,6 +426,14 @@ export interface MerkleStepTrace {
   sibling20BHex: string;
   parentHashHex: string;
 }
+
+export interface BlockIdBranchStepInput {
+  sibling?: BytesInput;
+  siblingHex?: string;
+  isRight?: boolean;
+}
+
+export type BranchStepInput = BytesInput | BlockIdBranchStepInput;
 
 export interface BlockIdBranchResult {
   ok: boolean;
@@ -314,13 +446,34 @@ export interface BlockIdBranchResult {
   detail: string;
 }
 
-export interface BlockIdBranchStepInput {
-  sibling?: BytesInput;
-  siblingHex?: string;
-  isRight?: boolean;
-}
+const ALLOWED_BRANCH_STEP_KEYS = new Set(["sibling", "siblingHex", "isRight"]);
 
-export type BranchStepInput = BytesInput | BlockIdBranchStepInput;
+function decodeBranchStep(
+  entry: BranchStepInput,
+  step: number,
+  expectedCurIsLeft: boolean,
+): { sibling: Uint8Array; curIsLeft: boolean } {
+  if (typeof entry === "object" && entry !== null && !(entry instanceof Uint8Array)) {
+    const unknown = findUnknownKeys(entry as Record<string, unknown>, ALLOWED_BRANCH_STEP_KEYS);
+    if (unknown.length > 0) {
+      throw new Error(`Unknown branch step key(s) at step ${step}: ${unknown.join(", ")}`);
+    }
+    const sibFromHex = entry.siblingHex !== undefined ? decodeBytes(entry.siblingHex, MERKLE_STEP_BYTES) : null;
+    const sibFromField = entry.sibling !== undefined ? decodeBytes(entry.sibling, MERKLE_STEP_BYTES) : null;
+    if (sibFromHex !== null && sibFromField !== null && !constantTimeEqual(sibFromHex, sibFromField)) {
+      throw new Error(`Branch step ${step} sibling and siblingHex disagree.`);
+    }
+    const sibling = sibFromHex ?? sibFromField;
+    if (!sibling) throw new Error(`Missing sibling bytes at branch step ${step}`);
+    if (entry.isRight !== undefined) {
+      if (typeof entry.isRight !== "boolean" || entry.isRight !== expectedCurIsLeft) {
+        throw new Error(`Branch step ${step} isRight conflicts with leaf index parity`);
+      }
+    }
+    return { sibling, curIsLeft: expectedCurIsLeft };
+  }
+  return { sibling: decodeBytes(entry, MERKLE_STEP_BYTES), curIsLeft: expectedCurIsLeft };
+}
 
 export async function verifyBlockIdBranch(
   fecRoot: BytesInput,
@@ -330,7 +483,7 @@ export async function verifyBlockIdBranch(
 ): Promise<BlockIdBranchResult> {
   const t0 = nowMs();
   try {
-    if (!Number.isInteger(fecIndex) || fecIndex < 0) {
+    if (!Number.isSafeInteger(fecIndex) || fecIndex < 0) {
       return {
         ok: false,
         elapsedMs: roundMs(nowMs() - t0),
@@ -346,26 +499,9 @@ export async function verifyBlockIdBranch(
     const expected = decodeBytes(expectedBlockId, 32);
     const steps: MerkleStepTrace[] = [];
     let idx = fecIndex;
-    let usedExplicitSides = false;
-
     for (let step = 0; step < branch20B.length; step += 1) {
-      const entry = branch20B[step];
-      let sibling: Uint8Array;
-      let curIsLeft: boolean;
-      if (typeof entry === "object" && entry !== null && !(entry instanceof Uint8Array)) {
-        const rawSib = entry.siblingHex ?? entry.sibling;
-        if (rawSib === undefined) throw new Error(`Missing sibling bytes at branch step ${step}`);
-        sibling = decodeBytes(rawSib, MERKLE_STEP_BYTES);
-        if (typeof entry.isRight === "boolean") {
-          curIsLeft = entry.isRight;
-          usedExplicitSides = true;
-        } else {
-          curIsLeft = (idx & 1) === 0;
-        }
-      } else {
-        sibling = decodeBytes(entry, MERKLE_STEP_BYTES);
-        curIsLeft = (idx & 1) === 0;
-      }
+      const expectedCurIsLeft = (idx & 1) === 0;
+      const { sibling, curIsLeft } = decodeBranchStep(branch20B[step], step, expectedCurIsLeft);
       cur = curIsLeft ? await merkleTreeNode(cur, sibling) : await merkleTreeNode(sibling, cur);
       steps.push({
         step,
@@ -375,8 +511,7 @@ export async function verifyBlockIdBranch(
       });
       idx = Math.floor(idx / 2);
     }
-
-    if (!usedExplicitSides && idx !== 0) {
+    if (idx !== 0) {
       return {
         ok: false,
         elapsedMs: roundMs(nowMs() - t0),
@@ -388,7 +523,6 @@ export async function verifyBlockIdBranch(
         detail: `fecIndex ${fecIndex} exceeds Merkle branch depth ${branch20B.length}`,
       };
     }
-
     const ok = constantTimeEqual(cur, expected);
     return {
       ok,
@@ -399,7 +533,7 @@ export async function verifyBlockIdBranch(
       expectedBlockIdBase58: encodeBase58(expected),
       steps,
       detail: ok
-        ? `Verified ${branch20B.length}-level 20B-truncated SOLANA_MERKLE_SHREDS_NODE branch to block_id`
+        ? `Verified ${branch20B.length}-level 20B-truncated SOLANA_MERKLE_SHREDS_NODE branch`
         : "Computed block_id diverged from expected block_id",
     };
   } catch (err) {
@@ -411,7 +545,7 @@ export async function verifyBlockIdBranch(
       expectedBlockIdHex: "",
       expectedBlockIdBase58: "",
       steps: [],
-      detail: err instanceof Error ? err.message : "Failed to decode block_id branch inputs",
+      detail: err instanceof Error ? err.message : "Failed to decode Merkle branch inputs",
     };
   }
 }
@@ -455,91 +589,211 @@ export async function verifyLeaderFecSeal(
   }
 }
 
-export interface AttestationReceiptFields {
-  slot: bigint | number;
-  blockId: BytesInput;
-  bankHash: BytesInput;
-  accountPubkey: BytesInput;
-  owner: BytesInput;
-  lamports: bigint | number;
-  executable: boolean;
-  dataLen: number;
-  dataSha256: BytesInput;
-  lthashChecksum: BytesInput;
+export interface AccountCommitmentV2Fields {
+  pubkey: BytesInput;
+  slot: U64Input;
+  exists: boolean;
+  accountSlot?: U64Input | null;
+  lamports?: U64Input;
+  owner?: BytesInput | null;
+  executable?: boolean;
+  rentEpoch?: U64Input;
+  space?: U64Input;
+  dataSha256?: BytesInput | null;
+  sure: boolean;
+  stale: boolean;
 }
 
-export function encodeAttestationReceiptPayload(fields: AttestationReceiptFields): Uint8Array {
-  const out = new Uint8Array(228);
+export async function computeAccountCommitmentV2(
+  fields: AccountCommitmentV2Fields,
+): Promise<Uint8Array> {
+  const pubkey = decodeBytes(fields.pubkey, 32);
+  const effSlot = parseU64(fields.slot, "slot");
+  if (fields.exists) {
+    const accountSlot = parseU64(fields.accountSlot, "accountSlot");
+    const lamports = parseU64(fields.lamports, "lamports");
+    if (lamports === 0n) throw new Error("lamports must be > 0 when exists is true");
+    const owner = decodeBytes(fields.owner as BytesInput, 32);
+    const rentEpoch = parseU64(fields.rentEpoch, "rentEpoch");
+    const space = parseU64(fields.space, "space");
+    const dataSha256 = decodeBytes(fields.dataSha256 as BytesInput, 32);
+    const buf = new Uint8Array(162);
+    let off = 0;
+    buf.set(ACCOUNT_STATE_V2_BYTES, off);
+    off += 22;
+    buf.set(pubkey, off);
+    off += 32;
+    writeU64LE(buf, off, effSlot);
+    off += 8;
+    buf[off++] = 1;
+    writeU64LE(buf, off, accountSlot);
+    off += 8;
+    writeU64LE(buf, off, lamports);
+    off += 8;
+    buf.set(owner, off);
+    off += 32;
+    buf[off++] = fields.executable ? 1 : 0;
+    writeU64LE(buf, off, rentEpoch);
+    off += 8;
+    writeU64LE(buf, off, space);
+    off += 8;
+    buf.set(dataSha256, off);
+    off += 32;
+    buf[off++] = fields.sure ? 1 : 0;
+    buf[off++] = fields.stale ? 1 : 0;
+    return sha256(buf);
+  }
+  const buf = new Uint8Array(65);
   let off = 0;
-  out.set(ATTEST_DOMAIN_BYTES, off);
-  off += ATTEST_DOMAIN_BYTES.byteLength;
-  writeU64LE(out, off, fields.slot);
+  buf.set(ACCOUNT_STATE_V2_BYTES, off);
+  off += 22;
+  buf.set(pubkey, off);
+  off += 32;
+  writeU64LE(buf, off, effSlot);
   off += 8;
-  out.set(decodeBytes(fields.blockId, 32), off);
+  buf[off++] = 0;
+  buf[off++] = fields.sure ? 1 : 0;
+  buf[off++] = fields.stale ? 1 : 0;
+  return sha256(buf);
+}
+
+export interface BloodProofReceiptV2Fields {
+  pubkey: BytesInput;
+  slot: U64Input;
+  accountHash: BytesInput;
+  sure: boolean;
+  stale: boolean;
+  anchorSlot: U64Input;
+  anchorBlockId: BytesInput;
+  anchorBankHash: BytesInput;
+  lastWriteSig?: BytesInput | null;
+  timestampMs: U64Input;
+}
+
+export function encodeBloodProofReceiptV2(fields: BloodProofReceiptV2Fields): Uint8Array {
+  const pubkey = decodeBytes(fields.pubkey, 32);
+  const effSlot = parseU64(fields.slot, "slot");
+  const accountHash = decodeBytes(fields.accountHash, 32);
+  const anchorSlot = parseU64(fields.anchorSlot, "anchorSlot");
+  const anchorBlockId = decodeBytes(fields.anchorBlockId, 32);
+  const anchorBankHash = decodeBytes(fields.anchorBankHash, 32);
+  const lastWriteSig =
+    fields.lastWriteSig !== undefined && fields.lastWriteSig !== null
+      ? decodeBytes(fields.lastWriteSig, 64)
+      : null;
+  const timestampMs = parseU64(fields.timestampMs, "timestampMs");
+
+  const out = new Uint8Array(lastWriteSig ? 241 : 177);
+  let off = 0;
+  out.set(PROOF_RECEIPT_V2_BYTES, off);
+  off += 22;
+  out.set(pubkey, off);
   off += 32;
-  out.set(decodeBytes(fields.bankHash, 32), off);
-  off += 32;
-  out.set(decodeBytes(fields.accountPubkey, 32), off);
-  off += 32;
-  out.set(decodeBytes(fields.owner, 32), off);
-  off += 32;
-  writeU64LE(out, off, fields.lamports);
+  writeU64LE(out, off, effSlot);
   off += 8;
-  out[off] = fields.executable ? 1 : 0;
-  off += 1;
-  writeU32LE(out, off, fields.dataLen);
-  off += 4;
-  out.set(decodeBytes(fields.dataSha256, 32), off);
+  out.set(accountHash, off);
   off += 32;
-  out.set(decodeBytes(fields.lthashChecksum, 32), off);
+  out[off++] = fields.sure ? 1 : 0;
+  out[off++] = fields.stale ? 1 : 0;
+  writeU64LE(out, off, anchorSlot);
+  off += 8;
+  out.set(anchorBlockId, off);
+  off += 32;
+  out.set(anchorBankHash, off);
+  off += 32;
+  if (lastWriteSig) {
+    out[off++] = 1;
+    out.set(lastWriteSig, off);
+    off += 64;
+  } else {
+    out[off++] = 0;
+  }
+  writeU64LE(out, off, timestampMs);
   return out;
 }
 
-export async function verifyAttestationReceipt(
-  bloodAttestPubkey: BytesInput,
-  receiptPayload: Uint8Array | string | AttestationReceiptFields,
-  signature64: BytesInput,
-): Promise<{ ok: boolean; elapsedMs: number; detail: string }> {
-  const t0 = nowMs();
-  try {
-    const pubBytes = decodeBytes(bloodAttestPubkey, 32);
-    const sigBytes = decodeBytes(signature64, 64);
-    const msgBytes =
-      receiptPayload instanceof Uint8Array
-        ? receiptPayload
-        : typeof receiptPayload === "string"
-          ? TEXT_ENCODER.encode(receiptPayload)
-          : encodeAttestationReceiptPayload(receiptPayload);
-    const key = await globalThis.crypto.subtle.importKey(
-      "raw",
-      toBufferSource(pubBytes),
-      { name: "Ed25519" },
-      false,
-      ["verify"],
-    );
-    const ok = await globalThis.crypto.subtle.verify(
-      "Ed25519",
-      key,
-      toBufferSource(sigBytes),
-      toBufferSource(msgBytes),
-    );
-    return {
-      ok,
-      elapsedMs: roundMs(nowMs() - t0),
-      detail: ok
-        ? `Non-repudiable Blood Ed25519 receipt valid (${msgBytes.byteLength}B payload)`
-        : "Blood Ed25519 attestation receipt signature invalid",
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      elapsedMs: roundMs(nowMs() - t0),
-      detail: err instanceof Error ? err.message : "Invalid attestation receipt inputs",
-    };
-  }
+export interface BlockShredLeafInput {
+  slot: U64Input;
+  fecSetIndex: number;
+  shredIndexInSet: number;
+  blockhashOffset: number;
+  shredBytesHex?: string;
+  shredBytesBase64?: string;
+  shredPayload?: BytesInput;
+  shredBranch20B: readonly BranchStepInput[];
+  fecRoot: BytesInput;
+  fecSeal: BytesInput;
 }
 
-export interface VerifyProofArtifactOptions {
+export interface TxShredLeafInput {
+  slot: U64Input;
+  fecSetIndex: number;
+  fecIndex: number;
+  shredIndexInSet: number;
+  shredBytesHex?: string;
+  shredBytesBase64?: string;
+  shredPayload?: BytesInput;
+  shredBranch20B: readonly BranchStepInput[];
+  fecRoot: BytesInput;
+  fecSeal: BytesInput;
+  blockIdBranch: readonly BranchStepInput[];
+  signatureOffsetInConcat: number;
+}
+
+export interface BloodProofReceiptV2Input {
+  version: number;
+  algorithm: string;
+  attestationPubkey: BytesInput;
+  payloadHash: BytesInput;
+  signature?: BytesInput;
+  signature64?: BytesInput;
+  timestampMs: U64Input;
+}
+
+export interface BloodProofBundle {
+  proofVersion?: number;
+  tier?: BloodProofTier | string;
+  kind: "block" | "blockhash" | "transaction" | "tx" | "account";
+  slot: U64Input;
+  leader?: BytesInput;
+  leaderPubkey?: BytesInput;
+  blockId?: BytesInput;
+  lastBlockhash?: BytesInput;
+  blockhash?: BytesInput;
+  fecIndex?: number;
+  fecRoot?: BytesInput;
+  fecSeal?: BytesInput;
+  fecSeal64?: BytesInput;
+  blockIdBranch?: readonly BranchStepInput[];
+  branch20B?: readonly BranchStepInput[];
+  shredLeaf?: BlockShredLeafInput;
+  chainedRoot?: BytesInput;
+  chainedPrevFecRoot?: BytesInput;
+  txSignature?: BytesInput;
+  txShredLeaves?: readonly TxShredLeafInput[];
+  epochValidatorSetRoot?: BytesInput;
+  pubkey?: BytesInput;
+  exists?: boolean;
+  lamports?: U64Input;
+  owner?: BytesInput | null;
+  executable?: boolean;
+  rentEpoch?: U64Input;
+  space?: U64Input;
+  dataSha256?: BytesInput | null;
+  accountSlot?: U64Input | null;
+  sure?: boolean;
+  stale?: boolean;
+  accountHash?: BytesInput;
+  anchorSlot?: U64Input;
+  anchorBlockId?: BytesInput;
+  anchorBankHash?: BytesInput;
+  lastWriteSig?: BytesInput | null;
+  l1BlockAnchor?: Omit<BloodProofBundle, "l1BlockAnchor"> | null;
+  receipt?: BloodProofReceiptV2Input;
+  unverified?: Record<string, unknown>;
+}
+
+export interface VerifyProofOptions {
   trustedLeaders?: readonly BytesInput[];
   trustedAttestationPubkeys?: readonly BytesInput[];
   trustedEpochValidatorSetRoot?: BytesInput;
@@ -551,52 +805,19 @@ export interface VerificationCheck {
   ok: boolean;
   elapsedMs: number;
   detail: string;
+  computed?: string;
+  expected?: string;
 }
 
 export interface BloodProofVerificationResult {
   valid: boolean;
   tier: BloodProofTier;
   trustLevel: BloodProofTrustLevel;
-  pinnedLeaderPubkey: string | null;
-  pinnedAttestationPubkey: string | null;
   checks: VerificationCheck[];
   totalMs: number;
   branchTrace: MerkleStepTrace[];
   computedBlockIdBase58: string;
   expectedBlockIdBase58: string;
-}
-
-export interface LiveProofArtifact {
-  source: "mainnet-api" | "webcrypto-fallback";
-  endpointUsed: string;
-  kind: "block" | "transaction" | "account";
-  slot: number;
-  parentSlot: number;
-  epoch: number;
-  blockId: Uint8Array;
-  blockhash: Uint8Array;
-  /** Canonical reference blockhash from the authenticated block proof (used when raw shred bytes are omitted on wire). */
-  canonicalBlockhash?: Uint8Array;
-  leaderPubkey: Uint8Array;
-  fecRoot: Uint8Array;
-  fecIndex: number;
-  fecSetCount: number;
-  fecSeal64: Uint8Array;
-  branch20B: Uint8Array[];
-  branchIsRight?: boolean[];
-  epochValidatorSetRoot?: Uint8Array;
-  shredPayload?: Uint8Array;
-  shredIndexInSet: number;
-  shredBranch20B?: Uint8Array[];
-  blockhashOffset: number;
-  txSignature?: Uint8Array;
-  txSignatureOffset?: number;
-  accountReceipt?: {
-    bloodAttestPubkey: Uint8Array;
-    fields?: AttestationReceiptFields;
-    rawPayloadHash?: Uint8Array;
-    signature64: Uint8Array;
-  };
 }
 
 export interface EpochAnchorInfo {
@@ -612,20 +833,133 @@ export interface EpochAnchorInfo {
 }
 
 export interface AuthorityPinningResolution {
-  options: VerifyProofArtifactOptions;
+  options: VerifyProofOptions;
   leaderPinSource: string | null;
-  leaderPubkeyBase58: string;
-  attestPinSource: string | null;
-  attestPubkeyBase58: string | null;
+  leaderPubkeyBase58: string | null;
+  attestPinSource: string;
+  attestPubkeyBase58: string;
+}
+
+const ALLOWED_BLOCK_KEYS = new Set([
+  "proofVersion",
+  "tier",
+  "kind",
+  "slot",
+  "leader",
+  "leaderPubkey",
+  "blockId",
+  "lastBlockhash",
+  "blockhash",
+  "fecIndex",
+  "fecRoot",
+  "fecSeal",
+  "fecSeal64",
+  "blockIdBranch",
+  "branch20B",
+  "shredLeaf",
+  "chainedPrevFecRoot",
+  "chainedRoot",
+  "epochValidatorSetRoot",
+  "unverified",
+]);
+
+const ALLOWED_TX_KEYS = new Set([...ALLOWED_BLOCK_KEYS, "txSignature", "txShredLeaves"]);
+
+const ALLOWED_ACCOUNT_KEYS = new Set([
+  "proofVersion",
+  "tier",
+  "kind",
+  "pubkey",
+  "slot",
+  "exists",
+  "lamports",
+  "owner",
+  "executable",
+  "rentEpoch",
+  "space",
+  "dataSha256",
+  "accountSlot",
+  "sure",
+  "stale",
+  "accountHash",
+  "anchorSlot",
+  "anchorBlockId",
+  "anchorBankHash",
+  "lastWriteSig",
+  "l1BlockAnchor",
+  "receipt",
+  "epochValidatorSetRoot",
+  "unverified",
+]);
+
+const ALLOWED_SHRED_LEAF_KEYS = new Set([
+  "slot",
+  "fecSetIndex",
+  "shredIndexInSet",
+  "blockhashOffset",
+  "shredBytesHex",
+  "shredBytesBase64",
+  "shredPayload",
+  "shredBranch20B",
+  "fecRoot",
+  "fecSeal",
+]);
+
+const ALLOWED_TX_SHRED_LEAF_KEYS = new Set([
+  "slot",
+  "fecSetIndex",
+  "fecIndex",
+  "shredIndexInSet",
+  "shredBytesHex",
+  "shredBytesBase64",
+  "shredPayload",
+  "shredBranch20B",
+  "fecRoot",
+  "fecSeal",
+  "blockIdBranch",
+  "signatureOffsetInConcat",
+]);
+
+const ALLOWED_RECEIPT_V2_KEYS = new Set([
+  "version",
+  "algorithm",
+  "attestationPubkey",
+  "payloadHash",
+  "signature",
+  "signature64",
+  "timestampMs",
+]);
+
+function decodeRawShredInput(leaf: {
+  shredBytesHex?: string;
+  shredBytesBase64?: string;
+  shredPayload?: BytesInput;
+}): Uint8Array {
+  let raw: Uint8Array | null = null;
+  if (leaf.shredBytesHex !== undefined) raw = decodeHex(leaf.shredBytesHex);
+  if (leaf.shredBytesBase64 !== undefined) {
+    const b64 = decodeBase64(leaf.shredBytesBase64);
+    if (raw !== null && !constantTimeEqual(raw, b64)) {
+      throw new Error("shredBytesHex and shredBytesBase64 disagree.");
+    }
+    raw = b64;
+  }
+  if (leaf.shredPayload !== undefined) {
+    const p = leaf.shredPayload instanceof Uint8Array ? leaf.shredPayload : decodeHex(leaf.shredPayload);
+    if (raw !== null && !constantTimeEqual(raw, p)) {
+      throw new Error("shredPayload disagrees with shredBytesHex.");
+    }
+    raw = p;
+  }
+  if (!raw) throw new Error("Missing raw shred bytes.");
+  return raw;
 }
 
 function parsePinnedKeyList(
   entries: readonly BytesInput[] | undefined,
   expectedLength: number,
 ): { provided: boolean; keys: Uint8Array[]; error: string | null } {
-  if (!entries || entries.length === 0) {
-    return { provided: false, keys: [], error: null };
-  }
+  if (!entries || entries.length === 0) return { provided: false, keys: [], error: null };
   const keys: Uint8Array[] = [];
   for (let i = 0; i < entries.length; i += 1) {
     try {
@@ -641,270 +975,750 @@ function parsePinnedKeyList(
   return { provided: true, keys, error: null };
 }
 
+function resolveAliasedBytes(
+  primary: BytesInput | undefined,
+  alias: BytesInput | undefined,
+  expectedLen: number,
+  name: string,
+): Uint8Array {
+  const a = primary !== undefined ? decodeBytes(primary, expectedLen) : null;
+  const b = alias !== undefined ? decodeBytes(alias, expectedLen) : null;
+  if (a !== null && b !== null && !constantTimeEqual(a, b)) {
+    throw new Error(`Conflicting alias values for ${name}.`);
+  }
+  const out = a ?? b;
+  if (!out) throw new Error(`Missing required field ${name}.`);
+  return out;
+}
+
 /**
- * Verifies a full LiveProofArtifact using the exact fail-closed `@bloodclient/verify`
- * cryptographic pipeline (`blockhash_commitment`, `tx_shred_inclusion`, `leader_fec_seal`,
- * `trusted_leader_authority`, `block_id_merkle_branch`, and Tier-2 `attestation_receipt`
- * + `trusted_attestation_authority`).
- *
- * Fail-closed by default: rejects unpinned/forged signers with `UNTRUSTED_SIGNER` and
- * `trustLevel: "untrusted_rejected"` unless caller pins `trustedLeaders` /
- * `trustedAttestationPubkeys` or explicitly opts in with `allowUntrustedSelfSigned: true`.
+ * Verifies a full V2 `BloodProofBundle` using the exact fail-closed `@bloodclient/verify`
+ * pipeline: full `BLOOD_ACCOUNT_STATE_V2` & `BLOOD_PROOF_RECEIPT_V2` reconstruction for
+ * accounts, mandatory authenticated Solana shreds (`shredLeaf` / `txShredLeaves`) for blocks
+ * and transactions, strict top-level field binding, and mandatory authority pinning.
  */
-export async function verifyProofArtifact(
-  artifact: LiveProofArtifact,
-  options?: VerifyProofArtifactOptions,
+export async function verifyProofBundle(
+  proof: BloodProofBundle,
+  options?: VerifyProofOptions,
 ): Promise<BloodProofVerificationResult> {
   const tStart = nowMs();
   const checks: VerificationCheck[] = [];
+  let branchTrace: MerkleStepTrace[] = [];
+  let computedBlockIdBase58 = "";
+  let expectedBlockIdBase58 = "";
+
   const allowUntrustedSelfSigned = options?.allowUntrustedSelfSigned === true;
   let pinnedAuthorityMatches = 0;
   let selfSignedOptIns = 0;
   let authorityRejected = false;
   let signatureFailed = false;
-  let pinnedLeaderPubkey: string | null = null;
-  let pinnedAttestationPubkey: string | null = null;
 
-  const tier: BloodProofTier =
-    artifact.kind === "account"
-      ? PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION
-      : PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF;
+  const isBlockKind = proof.kind === "block" || proof.kind === "blockhash";
+  const isTxKind = proof.kind === "tx" || proof.kind === "transaction";
+  const isTier1BlockOrTx = isBlockKind || isTxKind;
+  const isAccountKind = proof.kind === "account";
 
-  // 1. Blockhash commitment check (shred leaf -> FEC root when shred bytes present, else canonical block commitment)
-  const tBh = nowMs();
-  if (artifact.shredPayload && artifact.shredBranch20B && artifact.shredBranch20B.length > 0) {
-    const slice = artifact.shredPayload.subarray(
-      artifact.blockhashOffset,
-      artifact.blockhashOffset + 32,
-    );
-    const bhMatch = slice.byteLength === 32 && constantTimeEqual(slice, artifact.blockhash);
-    if (!bhMatch) {
+  const tier: BloodProofTier = isAccountKind
+    ? PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION
+    : PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF;
+
+  if (!isTier1BlockOrTx && !isAccountKind) {
+    return {
+      valid: false,
+      tier,
+      trustLevel: "untrusted_rejected",
+      checks: [
+        {
+          name: "proof_structure",
+          ok: false,
+          elapsedMs: 0,
+          detail: `Unsupported proof kind "${String((proof as { kind?: unknown }).kind)}"`,
+        },
+      ],
+      totalMs: roundMs(nowMs() - tStart),
+      branchTrace,
+      computedBlockIdBase58,
+      expectedBlockIdBase58,
+    };
+  }
+
+  const allowedKeys = isAccountKind
+    ? ALLOWED_ACCOUNT_KEYS
+    : isTxKind
+      ? ALLOWED_TX_KEYS
+      : ALLOWED_BLOCK_KEYS;
+  const unknownTop = findUnknownKeys(proof as unknown as Record<string, unknown>, allowedKeys);
+  if (unknownTop.length > 0) {
+    checks.push({
+      name: "strict_field_binding",
+      ok: false,
+      elapsedMs: 0,
+      detail: `UNKNOWN_UNSIGNED_FIELD: Top-level field(s) [${unknownTop.join(", ")}] are not cryptographically bound`,
+    });
+  }
+  if (proof.tier !== undefined && proof.tier !== tier) {
+    checks.push({
+      name: "strict_field_binding",
+      ok: false,
+      elapsedMs: 0,
+      detail: `Claimed tier "${String(proof.tier)}" does not match expected tier "${tier}"`,
+      computed: tier,
+      expected: String(proof.tier),
+    });
+  }
+  if (proof.proofVersion !== 2) {
+    checks.push({
+      name: "strict_field_binding",
+      ok: false,
+      elapsedMs: 0,
+      detail: `Expected proofVersion 2, received ${String(proof.proofVersion)}`,
+      computed: "2",
+      expected: String(proof.proofVersion),
+    });
+  }
+
+  let proofSlot: bigint | null = null;
+  try {
+    proofSlot = parseU64(proof.slot, "slot");
+  } catch (err) {
+    checks.push({
+      name: "proof_structure",
+      ok: false,
+      elapsedMs: 0,
+      detail: err instanceof Error ? err.message : "Invalid slot",
+    });
+  }
+
+  if (isTier1BlockOrTx) {
+    let leaderBytes: Uint8Array | null = null;
+    let blockIdBytes: Uint8Array | null = null;
+    let blockhashBytes: Uint8Array | null = null;
+    let fecRootBytes: Uint8Array | null = null;
+    let fecSealBytes: Uint8Array | null = null;
+    let branchInput: readonly BranchStepInput[] | null = null;
+
+    try {
+      leaderBytes = resolveAliasedBytes(proof.leader, proof.leaderPubkey, 32, "leader");
+      blockIdBytes = decodeBytes(proof.blockId as BytesInput, 32);
+      blockhashBytes = resolveAliasedBytes(proof.lastBlockhash, proof.blockhash, 32, "blockhash");
+      fecRootBytes = decodeBytes(proof.fecRoot as BytesInput, 32);
+      fecSealBytes = resolveAliasedBytes(proof.fecSeal, proof.fecSeal64, 64, "fecSeal");
+      branchInput = proof.blockIdBranch ?? proof.branch20B ?? null;
+      if (!Array.isArray(branchInput)) throw new Error("Missing blockIdBranch.");
+      if (typeof proof.fecIndex !== "number" || !Number.isSafeInteger(proof.fecIndex) || proof.fecIndex < 0) {
+        throw new Error("Invalid fecIndex.");
+      }
+    } catch (err) {
       checks.push({
-        name: "blockhash_commitment",
+        name: "proof_structure",
         ok: false,
-        elapsedMs: roundMs(nowMs() - tBh),
-        detail: "Claimed blockhash bytes do not match the authenticated FEC tick shred",
-      });
-    } else {
-      const leafHash = await shredLeafHash(artifact.shredPayload);
-      const shredRes = await verifyBlockIdBranch(
-        leafHash,
-        artifact.shredIndexInSet,
-        artifact.shredBranch20B,
-        artifact.fecRoot,
-      );
-      checks.push({
-        name: "blockhash_commitment",
-        ok: shredRes.ok,
-        elapsedMs: roundMs(nowMs() - tBh),
-        detail: shredRes.ok
-          ? `Blockhash committed in shred leaf #${artifact.shredIndexInSet} -> verified FEC root`
-          : "Shred leaf hash failed to match leader-signed FEC root",
+        elapsedMs: 0,
+        detail: err instanceof Error ? err.message : "Missing required Tier-1 proof fields",
       });
     }
-  } else {
-    const refBh = artifact.canonicalBlockhash ?? artifact.blockhash;
-    const bhHashGot = await sha256(concatBytes(artifact.blockId, artifact.blockhash));
-    const bhHashExp = await sha256(concatBytes(artifact.blockId, refBh));
-    const ok = constantTimeEqual(bhHashGot, bhHashExp);
-    checks.push({
-      name: "blockhash_commitment",
-      ok,
-      elapsedMs: roundMs(nowMs() - tBh),
-      detail: ok
-        ? "Last PoH blockhash bound to verified block_id commitment"
-        : "Blockhash commitment diverged from authenticated mainnet block",
-    });
-  }
 
-  // 2. Optional tx inclusion check
-  if (
-    artifact.kind === "transaction" &&
-    artifact.txSignature &&
-    artifact.shredPayload &&
-    artifact.txSignatureOffset !== undefined
-  ) {
-    const tTx = nowMs();
-    const txSlice = artifact.shredPayload.subarray(
-      artifact.txSignatureOffset,
-      artifact.txSignatureOffset + 64,
-    );
-    const txOk = txSlice.byteLength === 64 && constantTimeEqual(txSlice, artifact.txSignature);
-    checks.push({
-      name: "tx_shred_inclusion",
-      ok: txOk,
-      elapsedMs: roundMs(nowMs() - tTx),
-      detail: txOk
-        ? "64B transaction signature committed inside leader-signed FEC shred"
-        : "Transaction signature mismatch against authenticated shred bytes",
-    });
-  }
-
-  // 3. Leader Ed25519 FEC seal + fail-closed leader authority pinning
-  const sealRes = await verifyLeaderFecSeal(
-    artifact.leaderPubkey,
-    artifact.fecRoot,
-    artifact.fecSeal64,
-  );
-  if (!sealRes.ok) signatureFailed = true;
-  checks.push({
-    name: "leader_fec_seal",
-    ok: sealRes.ok,
-    elapsedMs: sealRes.elapsedMs,
-    detail: sealRes.detail,
-  });
-
-  const tLeaderAuth = nowMs();
-  const leaderB58 = encodeBase58(artifact.leaderPubkey);
-  const pinnedLeaders = parsePinnedKeyList(options?.trustedLeaders, 32);
-  if (pinnedLeaders.error) {
-    authorityRejected = true;
-    checks.push({
-      name: "trusted_leader_authority",
-      ok: false,
-      elapsedMs: roundMs(nowMs() - tLeaderAuth),
-      detail: `UNTRUSTED_SIGNER: Invalid trustedLeaders option (${pinnedLeaders.error})`,
-    });
-  } else if (pinnedLeaders.provided) {
-    const matched = pinnedLeaders.keys.some((pk) => constantTimeEqual(pk, artifact.leaderPubkey));
-    if (matched) {
-      pinnedAuthorityMatches += 1;
-      pinnedLeaderPubkey = leaderB58;
+    const tLeaf = nowMs();
+    let parsedTick: ParsedSolanaDataShred | null = null;
+    if (!proof.shredLeaf || typeof proof.shredLeaf !== "object") {
       checks.push({
-        name: "trusted_leader_authority",
-        ok: true,
-        elapsedMs: roundMs(nowMs() - tLeaderAuth),
-        detail: `Leader ${leaderB58.slice(0, 8)}... matched pinned trustedLeaders (${pinnedLeaders.keys.length} pinned)`,
+        name: "shred_leaf_commitment",
+        ok: false,
+        elapsedMs: roundMs(nowMs() - tLeaf),
+        detail: "MISSING_SHRED_LEAF: Tier-1 block/tx proofs require an authenticated Solana tick shredLeaf",
       });
     } else {
+      const unknownLeaf = findUnknownKeys(
+        proof.shredLeaf as unknown as Record<string, unknown>,
+        ALLOWED_SHRED_LEAF_KEYS,
+      );
+      if (unknownLeaf.length > 0) {
+        checks.push({
+          name: "strict_field_binding",
+          ok: false,
+          elapsedMs: 0,
+          detail: `UNKNOWN_UNSIGNED_FIELD: shredLeaf has unknown key(s): ${unknownLeaf.join(", ")}`,
+        });
+      }
+      try {
+        const rawTick = decodeRawShredInput(proof.shredLeaf);
+        const parsed = parseSolanaDataShred(rawTick);
+        parsedTick = parsed;
+
+        const leafSlot = parseU64(proof.shredLeaf.slot, "shredLeaf.slot");
+        const slotOk = proofSlot !== null && parsed.slot === proofSlot && leafSlot === proofSlot;
+        checks.push({
+          name: "shred_header_slot",
+          ok: slotOk,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: slotOk
+            ? `Shred header slot (bytes 65..73 LE) matches slot ${parsed.slot.toString()}`
+            : `Shred header slot (${parsed.slot.toString()}) diverged from claimed proof.slot (${proofSlot?.toString() ?? "invalid"})`,
+          computed: parsed.slot.toString(),
+          expected: proofSlot?.toString() ?? String(proof.slot),
+        });
+
+        const leafFecRoot = decodeBytes(proof.shredLeaf.fecRoot, 32);
+        const leafFecSeal = decodeBytes(proof.shredLeaf.fecSeal, 64);
+        const headerMetaOk =
+          proof.shredLeaf.shredIndexInSet === parsed.shredIndexInSet &&
+          proof.shredLeaf.fecSetIndex === parsed.fecSetIndex &&
+          constantTimeEqual(parsed.headerSeal, leafFecSeal) &&
+          (fecRootBytes === null || constantTimeEqual(leafFecRoot, fecRootBytes)) &&
+          (fecSealBytes === null || constantTimeEqual(leafFecSeal, fecSealBytes));
+
+        const bhOff = proof.shredLeaf.blockhashOffset;
+        const bhOffValid =
+          Number.isSafeInteger(bhOff) &&
+          bhOff >= SOLANA_DATA_SHRED_HEADER_LEN &&
+          bhOff + 32 <= parsed.dataEnd;
+        const bhSlice = bhOffValid ? rawTick.subarray(bhOff, bhOff + 32) : new Uint8Array(0);
+        const bhMatch =
+          bhOffValid &&
+          blockhashBytes !== null &&
+          bhSlice.byteLength === 32 &&
+          constantTimeEqual(bhSlice, blockhashBytes);
+
+        checks.push({
+          name: "blockhash_commitment",
+          ok: bhMatch,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: bhMatch
+            ? `Blockhash bytes at shred offset ${bhOff} match authenticated tick shred`
+            : "Claimed blockhash diverged from authenticated tick shred bytes",
+          computed: bhSlice.byteLength === 32 ? encodeBase58(bhSlice) : "out_of_bounds",
+          expected: blockhashBytes ? encodeBase58(blockhashBytes) : String(proof.lastBlockhash ?? proof.blockhash),
+        });
+
+        const lh = await shredLeafHash(parsed.leafPayload);
+        const shredBr = await verifyBlockIdBranch(
+          lh,
+          proof.shredLeaf.shredIndexInSet,
+          proof.shredLeaf.shredBranch20B,
+          leafFecRoot,
+        );
+        const merkleOk = headerMetaOk && shredBr.ok;
+        checks.push({
+          name: "shred_leaf_merkle",
+          ok: merkleOk,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: merkleOk
+            ? `Tick shred leaf #${parsed.shredIndexInSet} hashed cleanly to leader-signed FEC root`
+            : "Shred leaf hash or header metadata diverged from leader-signed FEC root",
+          computed: shredBr.computedBlockIdBase58,
+          expected: encodeBase58(leafFecRoot),
+        });
+      } catch (err) {
+        checks.push({
+          name: "shred_leaf_commitment",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: err instanceof Error ? err.message : "Invalid shredLeaf",
+        });
+      }
+    }
+
+    if (leaderBytes && fecRootBytes && fecSealBytes) {
+      const sealRes = await verifyLeaderFecSeal(leaderBytes, fecRootBytes, fecSealBytes);
+      if (!sealRes.ok) signatureFailed = true;
+      checks.push({
+        name: "leader_fec_seal",
+        ok: sealRes.ok,
+        elapsedMs: sealRes.elapsedMs,
+        detail: sealRes.detail,
+      });
+    } else {
+      signatureFailed = true;
+      checks.push({
+        name: "leader_fec_seal",
+        ok: false,
+        elapsedMs: 0,
+        detail: "Missing leader, fecRoot, or fecSeal",
+      });
+    }
+
+    const tLeaderAuth = nowMs();
+    if (!leaderBytes) {
       authorityRejected = true;
       checks.push({
         name: "trusted_leader_authority",
         ok: false,
         elapsedMs: roundMs(nowMs() - tLeaderAuth),
-        detail: `UNTRUSTED_SIGNER: Leader ${leaderB58.slice(0, 8)}... is not in pinned trustedLeaders (${pinnedLeaders.keys.length} pinned)`,
+        detail: "UNTRUSTED_SIGNER: Missing 32-byte leader pubkey",
       });
-    }
-  } else if (allowUntrustedSelfSigned) {
-    selfSignedOptIns += 1;
-    checks.push({
-      name: "trusted_leader_authority",
-      ok: true,
-      elapsedMs: roundMs(nowMs() - tLeaderAuth),
-      detail: `UNTRUSTED_SELF_SIGNED: Ephemeral browser leader ${leaderB58.slice(0, 8)}... allowed only for offline simulation`,
-    });
-  } else {
-    authorityRejected = true;
-    checks.push({
-      name: "trusted_leader_authority",
-      ok: false,
-      elapsedMs: roundMs(nowMs() - tLeaderAuth),
-      detail: `UNTRUSTED_SIGNER: No trustedLeaders pin provided for leader ${leaderB58.slice(0, 8)}...`,
-    });
-  }
-
-  // 4. Solana block_id 20B-truncated Merkle branch (respecting explicit wire `isRight` flags when provided)
-  const branchStepsInput: BranchStepInput[] =
-    artifact.branchIsRight && artifact.branchIsRight.length === artifact.branch20B.length
-      ? artifact.branch20B.map((sib, idx) => ({
-          sibling: sib,
-          isRight: artifact.branchIsRight?.[idx],
-        }))
-      : artifact.branch20B;
-  const branchRes = await verifyBlockIdBranch(
-    artifact.fecRoot,
-    artifact.fecIndex,
-    branchStepsInput,
-    artifact.blockId,
-  );
-  checks.push({
-    name: "block_id_merkle_branch",
-    ok: branchRes.ok,
-    elapsedMs: branchRes.elapsedMs,
-    detail: branchRes.detail,
-  });
-
-  // 5. Optional Epoch Validator Set Root Pinning
-  if (options?.trustedEpochValidatorSetRoot !== undefined) {
-    const tEpoch = nowMs();
-    try {
-      const pinnedEpochRoot = decodeBytes(options.trustedEpochValidatorSetRoot, 32);
-      const ok =
-        artifact.epochValidatorSetRoot !== undefined &&
-        constantTimeEqual(artifact.epochValidatorSetRoot, pinnedEpochRoot);
-      if (ok) {
-        pinnedAuthorityMatches += 1;
+    } else {
+      const leaderShort = `${encodeBase58(leaderBytes).slice(0, 8)}...`;
+      const pinned = parsePinnedKeyList(options?.trustedLeaders, 32);
+      if (pinned.error) {
+        authorityRejected = true;
+        checks.push({
+          name: "trusted_leader_authority",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tLeaderAuth),
+          detail: `UNTRUSTED_SIGNER: Invalid trustedLeaders option (${pinned.error})`,
+        });
+      } else if (pinned.provided) {
+        const matched = pinned.keys.some((pk) => constantTimeEqual(pk, leaderBytes));
+        if (matched) {
+          pinnedAuthorityMatches += 1;
+          checks.push({
+            name: "trusted_leader_authority",
+            ok: true,
+            elapsedMs: roundMs(nowMs() - tLeaderAuth),
+            detail: `Leader ${leaderShort} matched pinned trustedLeaders (${pinned.keys.length} pinned)`,
+          });
+        } else {
+          authorityRejected = true;
+          checks.push({
+            name: "trusted_leader_authority",
+            ok: false,
+            elapsedMs: roundMs(nowMs() - tLeaderAuth),
+            detail: `UNTRUSTED_SIGNER: Leader ${leaderShort} is not in pinned trustedLeaders`,
+          });
+        }
+      } else if (allowUntrustedSelfSigned) {
+        selfSignedOptIns += 1;
+        checks.push({
+          name: "trusted_leader_authority",
+          ok: true,
+          elapsedMs: roundMs(nowMs() - tLeaderAuth),
+          detail: `UNTRUSTED_SELF_SIGNED: Leader ${leaderShort} allowed only via explicit opt-in`,
+        });
       } else {
         authorityRejected = true;
+        checks.push({
+          name: "trusted_leader_authority",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tLeaderAuth),
+          detail: `UNTRUSTED_SIGNER: No trustedLeaders pin provided for leader ${leaderShort}`,
+        });
       }
+    }
+
+    if (fecRootBytes && proof.fecIndex !== undefined && branchInput && blockIdBytes) {
+      const brRes = await verifyBlockIdBranch(fecRootBytes, proof.fecIndex, branchInput, blockIdBytes);
+      branchTrace = brRes.steps;
+      computedBlockIdBase58 = brRes.computedBlockIdBase58;
+      expectedBlockIdBase58 = brRes.expectedBlockIdBase58;
       checks.push({
-        name: "trusted_epoch_validator_set_root",
-        ok,
-        elapsedMs: roundMs(nowMs() - tEpoch),
-        detail: ok
-          ? `Epoch validator set root matched pinned root ${encodeBase58(pinnedEpochRoot).slice(0, 8)}...`
-          : "UNTRUSTED_SIGNER: Proof epochValidatorSetRoot missing or diverged from pinned root",
+        name: "block_id_merkle_branch",
+        ok: brRes.ok,
+        elapsedMs: brRes.elapsedMs,
+        detail: brRes.detail,
+        computed: brRes.computedBlockIdBase58,
+        expected: brRes.expectedBlockIdBase58,
       });
-    } catch (err) {
-      authorityRejected = true;
+    } else {
       checks.push({
-        name: "trusted_epoch_validator_set_root",
+        name: "block_id_merkle_branch",
         ok: false,
-        elapsedMs: roundMs(nowMs() - tEpoch),
-        detail: `UNTRUSTED_SIGNER: ${err instanceof Error ? err.message : "Invalid epoch root pin"}`,
+        elapsedMs: 0,
+        detail: "Missing fecRoot, fecIndex, blockIdBranch, or blockId",
       });
+    }
+
+    if (proof.chainedRoot !== undefined || proof.chainedPrevFecRoot !== undefined) {
+      const tChain = nowMs();
+      try {
+        if (!parsedTick?.chainedRoot) throw new Error("Shred has no chained previous FEC root");
+        let ok = true;
+        if (proof.chainedRoot !== undefined) {
+          ok = ok && constantTimeEqual(decodeBytes(proof.chainedRoot, 32), parsedTick.chainedRoot);
+        }
+        if (proof.chainedPrevFecRoot !== undefined) {
+          ok = ok && constantTimeEqual(decodeBytes(proof.chainedPrevFecRoot, 32), parsedTick.chainedRoot);
+        }
+        checks.push({
+          name: "chained_fec_continuity",
+          ok,
+          elapsedMs: roundMs(nowMs() - tChain),
+          detail: ok
+            ? "Chained previous FEC root matches authenticated shred header"
+            : "Claimed chained root diverged from authenticated shred",
+          computed: encodeBase58(parsedTick.chainedRoot),
+          expected: encodeBase58(
+            decodeBytes((proof.chainedRoot ?? proof.chainedPrevFecRoot) as BytesInput, 32),
+          ),
+        });
+      } catch (err) {
+        checks.push({
+          name: "chained_fec_continuity",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tChain),
+          detail: err instanceof Error ? err.message : "Invalid chained root",
+        });
+      }
+    }
+
+    if (isTxKind) {
+      const tTx = nowMs();
+      if (proof.txSignature === undefined) {
+        checks.push({
+          name: "tx_signature_in_shred",
+          ok: false,
+          elapsedMs: 0,
+          detail: "Missing txSignature on transaction proof",
+        });
+      } else if (
+        !Array.isArray(proof.txShredLeaves) ||
+        proof.txShredLeaves.length < 1 ||
+        proof.txShredLeaves.length > 2
+      ) {
+        checks.push({
+          name: "tx_signature_in_shred",
+          ok: false,
+          elapsedMs: 0,
+          detail: "MISSING_TX_SHRED_LEAF: Transaction proofs require 1 or 2 consecutive authenticated txShredLeaves",
+        });
+      } else {
+        try {
+          const expectedTxSig = decodeBytes(proof.txSignature, 64);
+          const parsedLeaves: ParsedSolanaDataShred[] = [];
+          const cleanPayloads: Uint8Array[] = [];
+          let sigOffset: number | null = null;
+          let failDetail = "";
+
+          for (let i = 0; i < proof.txShredLeaves.length; i += 1) {
+            const leaf = proof.txShredLeaves[i];
+            const unknownLeaf = findUnknownKeys(
+              leaf as unknown as Record<string, unknown>,
+              ALLOWED_TX_SHRED_LEAF_KEYS,
+            );
+            if (unknownLeaf.length > 0) {
+              failDetail = `UNKNOWN_UNSIGNED_FIELD: txShredLeaves[${i}] has unknown key(s): ${unknownLeaf.join(", ")}`;
+              break;
+            }
+            if (!Number.isSafeInteger(leaf.signatureOffsetInConcat) || leaf.signatureOffsetInConcat < 0) {
+              failDetail = `Invalid txShredLeaves[${i}].signatureOffsetInConcat`;
+              break;
+            }
+            if (sigOffset === null) sigOffset = leaf.signatureOffsetInConcat;
+            else if (sigOffset !== leaf.signatureOffsetInConcat) {
+              failDetail = "Mismatched signatureOffsetInConcat across split tx shreds";
+              break;
+            }
+
+            const raw = decodeRawShredInput(leaf);
+            const parsed = parseSolanaDataShred(raw);
+            const leafSlot = parseU64(leaf.slot, `txShredLeaves[${i}].slot`);
+            if (proofSlot === null || parsed.slot !== proofSlot || leafSlot !== proofSlot) {
+              failDetail = `txShredLeaves[${i}] header slot (${parsed.slot.toString()}) diverged from proof.slot (${proofSlot?.toString() ?? "invalid"})`;
+              break;
+            }
+
+            const leafFecRoot = decodeBytes(leaf.fecRoot, 32);
+            const leafFecSeal = decodeBytes(leaf.fecSeal, 64);
+            if (
+              leaf.shredIndexInSet !== parsed.shredIndexInSet ||
+              leaf.fecSetIndex !== parsed.fecSetIndex ||
+              !constantTimeEqual(parsed.headerSeal, leafFecSeal)
+            ) {
+              failDetail = `txShredLeaves[${i}] metadata conflicts with raw shred header`;
+              break;
+            }
+            const lh = await shredLeafHash(parsed.leafPayload);
+            const leafBr = await verifyBlockIdBranch(lh, leaf.shredIndexInSet, leaf.shredBranch20B, leafFecRoot);
+            if (!leafBr.ok) {
+              failDetail = `txShredLeaves[${i}] shred Merkle branch failed`;
+              break;
+            }
+            if (!leaderBytes || !(await verifyLeaderFecSeal(leaderBytes, leafFecRoot, leafFecSeal)).ok) {
+              signatureFailed = true;
+              failDetail = `txShredLeaves[${i}] Ed25519 leader FEC seal invalid`;
+              break;
+            }
+            if (
+              !blockIdBytes ||
+              !(await verifyBlockIdBranch(leafFecRoot, leaf.fecIndex, leaf.blockIdBranch, blockIdBytes)).ok
+            ) {
+              failDetail = `txShredLeaves[${i}] blockIdBranch failed`;
+              break;
+            }
+            parsedLeaves.push(parsed);
+            cleanPayloads.push(parsed.dataPayload);
+          }
+
+          if (failDetail) {
+            checks.push({
+              name: "tx_signature_in_shred",
+              ok: false,
+              elapsedMs: roundMs(nowMs() - tTx),
+              detail: failDetail,
+            });
+          } else {
+            if (parsedLeaves.length === 2) {
+              if (parsedLeaves[1].shredIndex !== parsedLeaves[0].shredIndex + 1) {
+                throw new Error("Split tx shreds are not consecutive.");
+              }
+              if ((parsedLeaves[0].flags & 0x40) !== 0) {
+                throw new Error("Split tx signature cannot cross DATA_COMPLETE_SHRED boundary.");
+              }
+              const p0Len = cleanPayloads[0].byteLength;
+              if (sigOffset === null || sigOffset >= p0Len || sigOffset + 64 <= p0Len) {
+                throw new Error("2-shred tx proof offset does not span shred boundary.");
+              }
+            }
+            const concatPayload =
+              cleanPayloads.length === 1 ? cleanPayloads[0] : concatBytes(cleanPayloads[0], cleanPayloads[1]);
+            const off = sigOffset ?? 0;
+            if (off + 64 > concatPayload.byteLength) {
+              checks.push({
+                name: "tx_signature_in_shred",
+                ok: false,
+                elapsedMs: roundMs(nowMs() - tTx),
+                detail: `signatureOffsetInConcat out of concatenated shred payload bounds`,
+              });
+            } else {
+              const extracted = concatPayload.subarray(off, off + 64);
+              const ok = constantTimeEqual(extracted, expectedTxSig);
+              checks.push({
+                name: "tx_signature_in_shred",
+                ok,
+                elapsedMs: roundMs(nowMs() - tTx),
+                detail: ok
+                  ? `64B txSignature verified at offset ${off} across ${cleanPayloads.length} authenticated data shred(s)`
+                  : `Claimed txSignature diverged from authenticated shred payload bytes at offset ${off}`,
+                computed: encodeBase58(extracted),
+                expected: encodeBase58(expectedTxSig),
+              });
+            }
+          }
+        } catch (err) {
+          checks.push({
+            name: "tx_signature_in_shred",
+            ok: false,
+            elapsedMs: roundMs(nowMs() - tTx),
+            detail: err instanceof Error ? err.message : "Invalid txShredLeaves",
+          });
+        }
+      }
     }
   }
 
-  // 6. Tier-2 Non-Repudiable Blood Ed25519 Attestation Receipt + fail-closed attestation authority pinning
-  if (artifact.kind === "account") {
-    if (artifact.accountReceipt) {
-      const payloadToVerify =
-        artifact.accountReceipt.fields ?? artifact.accountReceipt.rawPayloadHash ?? new Uint8Array(0);
-      const attestRes = await verifyAttestationReceipt(
-        artifact.accountReceipt.bloodAttestPubkey,
-        payloadToVerify,
-        artifact.accountReceipt.signature64,
-      );
-      if (!attestRes.ok) signatureFailed = true;
-      checks.push({
-        name: "attestation_receipt",
-        ok: attestRes.ok,
-        elapsedMs: attestRes.elapsedMs,
-        detail: attestRes.detail,
+  if (isAccountKind) {
+    const tAcct = nowMs();
+    let computedAccountHash: Uint8Array | null = null;
+    let anchorSlotVal: bigint | null = null;
+    let anchorBlockIdBytes: Uint8Array | null = null;
+    let resolvedAttestBytes: Uint8Array | null = null;
+
+    try {
+      if (proof.pubkey === undefined || proofSlot === null) throw new Error("Missing pubkey or slot.");
+      if (typeof proof.exists !== "boolean" || typeof proof.sure !== "boolean" || typeof proof.stale !== "boolean") {
+        throw new Error("Missing exists/sure/stale booleans.");
+      }
+      if (typeof proof.executable !== "boolean") throw new Error("Missing executable boolean.");
+      if (proof.accountHash === undefined) throw new Error("Missing accountHash.");
+
+      const lamportsVal = parseU64(proof.lamports, "lamports");
+      const rentEpochVal = parseU64(proof.rentEpoch, "rentEpoch");
+      const spaceVal = parseU64(proof.space, "space");
+      if (proof.exists) {
+        if (lamportsVal === 0n) throw new Error("exists=true requires lamports > 0.");
+        if (!proof.owner || proof.accountSlot === null || proof.accountSlot === undefined || !proof.dataSha256) {
+          throw new Error("exists=true requires owner, accountSlot, and dataSha256.");
+        }
+        if (spaceVal === 0n && encodeHex(decodeBytes(proof.dataSha256, 32)) !== EMPTY_SHA256_HEX) {
+          throw new Error("space=0 requires dataSha256 == SHA-256(empty).");
+        }
+      } else {
+        if (
+          lamportsVal !== 0n ||
+          proof.owner != null ||
+          proof.executable !== false ||
+          rentEpochVal !== 0n ||
+          spaceVal !== 0n ||
+          proof.dataSha256 != null ||
+          proof.accountSlot != null
+        ) {
+          throw new Error("exists=false requires zeroed/null account fields.");
+        }
+      }
+
+      computedAccountHash = await computeAccountCommitmentV2({
+        pubkey: proof.pubkey,
+        slot: proofSlot,
+        exists: proof.exists,
+        accountSlot: proof.accountSlot,
+        lamports: lamportsVal,
+        owner: proof.owner,
+        executable: proof.executable,
+        rentEpoch: rentEpochVal,
+        space: spaceVal,
+        dataSha256: proof.dataSha256,
+        sure: proof.sure,
+        stale: proof.stale,
       });
 
-      const tAttestAuth = nowMs();
-      const attestB58 = encodeBase58(artifact.accountReceipt.bloodAttestPubkey);
-      const pinnedAttest = parsePinnedKeyList(options?.trustedAttestationPubkeys, 32);
-      if (pinnedAttest.error) {
+      const claimedAccountHash = decodeBytes(proof.accountHash, 32);
+      const ok = constantTimeEqual(computedAccountHash, claimedAccountHash);
+      checks.push({
+        name: "account_commitment_v2",
+        ok,
+        elapsedMs: roundMs(nowMs() - tAcct),
+        detail: ok
+          ? "Reconstructed BLOOD_ACCOUNT_STATE_V2 matches accountHash"
+          : "Reconstructed BLOOD_ACCOUNT_STATE_V2 diverged from claimed accountHash (account field tampered)",
+        computed: encodeBase58(computedAccountHash),
+        expected: encodeBase58(claimedAccountHash),
+      });
+    } catch (err) {
+      checks.push({
+        name: "account_commitment_v2",
+        ok: false,
+        elapsedMs: roundMs(nowMs() - tAcct),
+        detail: err instanceof Error ? err.message : "Failed to reconstruct BLOOD_ACCOUNT_STATE_V2",
+      });
+    }
+
+    const tRec = nowMs();
+    if (!proof.receipt || typeof proof.receipt !== "object") {
+      signatureFailed = true;
+      checks.push({
+        name: "receipt_payload_v2",
+        ok: false,
+        elapsedMs: 0,
+        detail: "Missing Tier-2 V2 receipt",
+      });
+      checks.push({
+        name: "attestation_receipt",
+        ok: false,
+        elapsedMs: 0,
+        detail: "Missing Tier-2 attestation signature",
+      });
+    } else {
+      const unknownRec = findUnknownKeys(
+        proof.receipt as unknown as Record<string, unknown>,
+        ALLOWED_RECEIPT_V2_KEYS,
+      );
+      if (unknownRec.length > 0) {
+        checks.push({
+          name: "strict_field_binding",
+          ok: false,
+          elapsedMs: 0,
+          detail: `UNKNOWN_UNSIGNED_FIELD: receipt has unknown key(s): ${unknownRec.join(", ")}`,
+        });
+      }
+      try {
+        if (proof.receipt.version !== 2) throw new Error(`Expected receipt.version === 2`);
+        if (proof.receipt.algorithm !== "Ed25519") throw new Error(`Expected receipt.algorithm === "Ed25519"`);
+        resolvedAttestBytes = decodeBytes(proof.receipt.attestationPubkey, 32);
+        const receiptSig = resolveAliasedBytes(
+          proof.receipt.signature,
+          proof.receipt.signature64,
+          64,
+          "receipt.signature",
+        );
+        const claimedPayloadHash = decodeBytes(proof.receipt.payloadHash, 32);
+        if (!computedAccountHash || proof.pubkey === undefined || proofSlot === null) {
+          throw new Error("Cannot rebuild receipt without valid account commitment");
+        }
+        anchorSlotVal = parseU64(proof.anchorSlot, "anchorSlot");
+        anchorBlockIdBytes = decodeBytes(proof.anchorBlockId as BytesInput, 32);
+        const anchorBankHashBytes = decodeBytes(proof.anchorBankHash as BytesInput, 32);
+        const tsMs = parseU64(proof.receipt.timestampMs, "receipt.timestampMs");
+
+        const receiptBytes = encodeBloodProofReceiptV2({
+          pubkey: proof.pubkey,
+          slot: proofSlot,
+          accountHash: computedAccountHash,
+          sure: proof.sure as boolean,
+          stale: proof.stale as boolean,
+          anchorSlot: anchorSlotVal,
+          anchorBlockId: anchorBlockIdBytes,
+          anchorBankHash: anchorBankHashBytes,
+          lastWriteSig: proof.lastWriteSig ?? null,
+          timestampMs: tsMs,
+        });
+        const computedPayloadHash = await sha256(receiptBytes);
+        const payloadOk = constantTimeEqual(computedPayloadHash, claimedPayloadHash);
+        checks.push({
+          name: "receipt_payload_v2",
+          ok: payloadOk,
+          elapsedMs: roundMs(nowMs() - tRec),
+          detail: payloadOk
+            ? "Reconstructed SHA-256(BLOOD_PROOF_RECEIPT_V2) matches receipt.payloadHash"
+            : "Reconstructed SHA-256(BLOOD_PROOF_RECEIPT_V2) diverged from receipt.payloadHash",
+          computed: encodeBase58(computedPayloadHash),
+          expected: encodeBase58(claimedPayloadHash),
+        });
+
+        const tSig = nowMs();
+        const key = await globalThis.crypto.subtle.importKey(
+          "raw",
+          toBufferSource(resolvedAttestBytes),
+          { name: "Ed25519" },
+          false,
+          ["verify"],
+        );
+        const sigOk = await globalThis.crypto.subtle.verify(
+          "Ed25519",
+          key,
+          toBufferSource(receiptSig),
+          toBufferSource(computedPayloadHash),
+        );
+        if (!sigOk) signatureFailed = true;
+        checks.push({
+          name: "attestation_receipt",
+          ok: sigOk,
+          elapsedMs: roundMs(nowMs() - tSig),
+          detail: sigOk
+            ? "Non-repudiable Blood Ed25519 V2 receipt signature valid over rebuilt digest"
+            : "Blood Ed25519 signature invalid over rebuilt BLOOD_PROOF_RECEIPT_V2 digest",
+        });
+      } catch (err) {
+        signatureFailed = true;
+        checks.push({
+          name: "receipt_payload_v2",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tRec),
+          detail: err instanceof Error ? err.message : "Invalid V2 receipt",
+        });
+        checks.push({
+          name: "attestation_receipt",
+          ok: false,
+          elapsedMs: 0,
+          detail: "Attestation signature rejected on invalid V2 receipt",
+        });
+      }
+    }
+
+    const tAuth = nowMs();
+    if (!resolvedAttestBytes) {
+      authorityRejected = true;
+      checks.push({
+        name: "trusted_attestation_authority",
+        ok: false,
+        elapsedMs: roundMs(nowMs() - tAuth),
+        detail: "UNTRUSTED_SIGNER: Missing 32-byte attestationPubkey",
+      });
+    } else {
+      const attestShort = `${encodeBase58(resolvedAttestBytes).slice(0, 8)}...`;
+      const pinned = parsePinnedKeyList(options?.trustedAttestationPubkeys, 32);
+      if (pinned.error) {
         authorityRejected = true;
         checks.push({
           name: "trusted_attestation_authority",
           ok: false,
-          elapsedMs: roundMs(nowMs() - tAttestAuth),
-          detail: `UNTRUSTED_SIGNER: Invalid trustedAttestationPubkeys option (${pinnedAttest.error})`,
+          elapsedMs: roundMs(nowMs() - tAuth),
+          detail: `UNTRUSTED_SIGNER: Invalid trustedAttestationPubkeys (${pinned.error})`,
         });
-      } else if (pinnedAttest.provided) {
-        const matched = pinnedAttest.keys.some((pk) =>
-          constantTimeEqual(pk, artifact.accountReceipt!.bloodAttestPubkey),
-        );
+      } else if (pinned.provided) {
+        const matched = pinned.keys.some((pk) => constantTimeEqual(pk, resolvedAttestBytes!));
         if (matched) {
           pinnedAuthorityMatches += 1;
-          pinnedAttestationPubkey = attestB58;
           checks.push({
             name: "trusted_attestation_authority",
             ok: true,
-            elapsedMs: roundMs(nowMs() - tAttestAuth),
-            detail: `Attestation key ${attestB58.slice(0, 8)}... matched pinned trustedAttestationPubkeys (${pinnedAttest.keys.length} pinned)`,
+            elapsedMs: roundMs(nowMs() - tAuth),
+            detail: `Attestation key ${attestShort} matched pinned trustedAttestationPubkeys`,
           });
         } else {
           authorityRejected = true;
           checks.push({
             name: "trusted_attestation_authority",
             ok: false,
-            elapsedMs: roundMs(nowMs() - tAttestAuth),
-            detail: `UNTRUSTED_SIGNER: Attestation key ${attestB58.slice(0, 8)}... is not in pinned trustedAttestationPubkeys (${pinnedAttest.keys.length} pinned)`,
+            elapsedMs: roundMs(nowMs() - tAuth),
+            detail: `UNTRUSTED_SIGNER: Attestation key ${attestShort} is not in pinned trustedAttestationPubkeys`,
           });
         }
       } else if (allowUntrustedSelfSigned) {
@@ -912,304 +1726,234 @@ export async function verifyProofArtifact(
         checks.push({
           name: "trusted_attestation_authority",
           ok: true,
-          elapsedMs: roundMs(nowMs() - tAttestAuth),
-          detail: `UNTRUSTED_SELF_SIGNED: Ephemeral browser attestation key ${attestB58.slice(0, 8)}... allowed only for offline simulation`,
+          elapsedMs: roundMs(nowMs() - tAuth),
+          detail: `UNTRUSTED_SELF_SIGNED: Attestation key ${attestShort} allowed via explicit opt-in`,
         });
       } else {
         authorityRejected = true;
         checks.push({
           name: "trusted_attestation_authority",
           ok: false,
-          elapsedMs: roundMs(nowMs() - tAttestAuth),
-          detail: `UNTRUSTED_SIGNER: No trustedAttestationPubkeys pin provided for attestation key ${attestB58.slice(0, 8)}...`,
+          elapsedMs: roundMs(nowMs() - tAuth),
+          detail: `UNTRUSTED_SIGNER: No trustedAttestationPubkeys pin provided for ${attestShort}`,
         });
       }
-    } else {
-      signatureFailed = true;
-      authorityRejected = true;
-      checks.push({
-        name: "attestation_receipt",
-        ok: false,
-        elapsedMs: 0,
-        detail: "Missing Tier-2 Blood attestation receipt",
-      });
-      checks.push({
-        name: "trusted_attestation_authority",
-        ok: false,
-        elapsedMs: 0,
-        detail: "UNTRUSTED_SIGNER: Missing attestation authority pubkey",
-      });
+    }
+
+    if (anchorSlotVal !== null && anchorBlockIdBytes !== null) {
+      if (anchorSlotVal > 0n) {
+        if (!proof.l1BlockAnchor) {
+          checks.push({
+            name: "l1_block_anchor",
+            ok: false,
+            elapsedMs: 0,
+            detail: `MISSING_L1_BLOCK_ANCHOR: anchorSlot ${anchorSlotVal.toString()} requires l1BlockAnchor`,
+          });
+        } else {
+          const anchorVerdict = await verifyProofBundle(
+            proof.l1BlockAnchor as BloodProofBundle,
+            options,
+          );
+          branchTrace = anchorVerdict.branchTrace;
+          computedBlockIdBase58 = anchorVerdict.computedBlockIdBase58;
+          expectedBlockIdBase58 = anchorVerdict.expectedBlockIdBase58;
+          for (const c of anchorVerdict.checks) {
+            checks.push({ ...c, name: `l1BlockAnchor.${c.name}` });
+          }
+          if (anchorVerdict.trustLevel === "untrusted_rejected") authorityRejected = true;
+          else if (anchorVerdict.trustLevel === "untrusted_self_signed") selfSignedOptIns += 1;
+          else if (anchorVerdict.trustLevel === "trusted_pinned") pinnedAuthorityMatches += 1;
+
+          let bindOk = false;
+          try {
+            const subSlot = parseU64(proof.l1BlockAnchor.slot, "l1BlockAnchor.slot");
+            const subBid = decodeBytes(proof.l1BlockAnchor.blockId as BytesInput, 32);
+            bindOk = subSlot === anchorSlotVal && constantTimeEqual(subBid, anchorBlockIdBytes);
+          } catch {
+            bindOk = false;
+          }
+          checks.push({
+            name: "l1_block_anchor_binding",
+            ok: bindOk && anchorVerdict.valid,
+            elapsedMs: 0,
+            detail: bindOk && anchorVerdict.valid
+              ? `l1BlockAnchor verified and bound to anchorSlot ${anchorSlotVal.toString()}`
+              : "l1BlockAnchor failed verification or diverged from anchorSlot/anchorBlockId",
+          });
+        }
+      } else {
+        const bankZero =
+          proof.anchorBankHash !== undefined && isAllZero(decodeBytes(proof.anchorBankHash, 32));
+        if (!isAllZero(anchorBlockIdBytes) || !bankZero || proof.l1BlockAnchor != null) {
+          checks.push({
+            name: "l1_block_anchor_binding",
+            ok: false,
+            elapsedMs: 0,
+            detail: "anchorSlot == 0 requires zeroed anchorBlockId/anchorBankHash and null l1BlockAnchor",
+          });
+        }
+      }
     }
   }
 
   const allChecksOk = checks.length > 0 && checks.every((c) => c.ok);
   let trustLevel: BloodProofTrustLevel;
-  if (authorityRejected || signatureFailed) {
+  if (authorityRejected || signatureFailed || !allChecksOk) {
     trustLevel = "untrusted_rejected";
   } else if (selfSignedOptIns > 0) {
     trustLevel = "untrusted_self_signed";
-  } else if (pinnedAuthorityMatches > 0 && allChecksOk) {
+  } else if (pinnedAuthorityMatches > 0) {
     trustLevel = "trusted_pinned";
-  } else if (pinnedAuthorityMatches > 0 && !allChecksOk) {
-    trustLevel = "untrusted_rejected";
   } else if (allowUntrustedSelfSigned) {
     trustLevel = "untrusted_self_signed";
   } else {
     trustLevel = "untrusted_rejected";
   }
 
-  const valid = allChecksOk && trustLevel !== "untrusted_rejected";
   return {
-    valid,
+    valid: allChecksOk && trustLevel !== "untrusted_rejected",
     tier,
     trustLevel,
-    pinnedLeaderPubkey,
-    pinnedAttestationPubkey,
     checks,
     totalMs: roundMs(nowMs() - tStart),
-    branchTrace: branchRes.steps,
-    computedBlockIdBase58: branchRes.computedBlockIdBase58,
-    expectedBlockIdBase58: branchRes.expectedBlockIdBase58,
+    branchTrace,
+    computedBlockIdBase58,
+    expectedBlockIdBase58,
   };
 }
 
-/**
- * Generates an ephemeral in-browser self-signed WebCrypto Ed25519 + Solana Merkle bundle
- * strictly for offline tamper-math simulation when live `/v1/proof/*` endpoints are unavailable.
- * Never trusted as a live mainnet proof (`trustLevel: "untrusted_self_signed"`).
- */
-export async function generateSelfSignedWebCryptoProof(opts: {
-  kind: "block" | "transaction" | "account";
-  slot?: number;
-  endpointUsed: string;
-  accountAddress?: string;
-  txSignatureHint?: string;
-}): Promise<LiveProofArtifact> {
-  const slot = opts.slot && opts.slot > 0 ? opts.slot : 356_412_880;
-  const parentSlot = slot - 1;
-  const epoch = Math.floor(slot / 432_000);
+function flipBase58Bit(b58: string, byteIdx: number, mask = 0x01): string {
+  const bytes = decodeBase58(b58).slice();
+  bytes[byteIdx % bytes.byteLength] ^= mask;
+  return encodeBase58(bytes);
+}
 
-  const leaderKp = (await globalThis.crypto.subtle.generateKey(
-    { name: "Ed25519" },
-    true,
-    ["sign", "verify"],
-  )) as CryptoKeyPair;
-  const leaderPubkey = new Uint8Array(
-    await globalThis.crypto.subtle.exportKey("raw", leaderKp.publicKey),
-  );
-
-  const blockhash = await sha256(TEXT_ENCODER.encode(`blood-poh-last-tick-${slot}`));
-  const parentBlockId = await sha256(TEXT_ENCODER.encode(`blood-parent-block-id-${parentSlot}`));
-
-  let txSignature: Uint8Array;
-  try {
-    txSignature = opts.txSignatureHint
-      ? decodeBytes(opts.txSignatureHint, 64)
-      : concatBytes(
-          await sha256(TEXT_ENCODER.encode(`blood-tx-a-${slot}`)),
-          await sha256(TEXT_ENCODER.encode(`blood-tx-b-${slot}`)),
-        );
-  } catch {
-    txSignature = concatBytes(
-      await sha256(TEXT_ENCODER.encode(`blood-tx-a-${slot}`)),
-      await sha256(TEXT_ENCODER.encode(`blood-tx-b-${slot}`)),
-    );
-  }
-
-  const targetShredIndex = 5;
-  const blockhashOffset = 24;
-  const txSignatureOffset = 64;
-  const shredPayloads: Uint8Array[] = [];
-  const shredLeaves: Uint8Array[] = [];
-
-  for (let i = 0; i < 8; i += 1) {
-    const payload = new Uint8Array(160);
-    payload[0] = 0x96;
-    payload[1] = i;
-    if (i === targetShredIndex) {
-      payload.set(blockhash, blockhashOffset);
-      payload.set(txSignature, txSignatureOffset);
-    } else {
-      payload.fill((i * 29 + 11) & 0xff, 8, 160);
-    }
-    shredPayloads.push(payload);
-    shredLeaves.push(await shredLeafHash(payload));
-  }
-
-  const { root: targetFecRoot, branch20B: shredBranch20B } = await extractMerkleBranch(
-    shredLeaves,
-    targetShredIndex,
-  );
-
-  const fecSetCount = 6;
-  const fecIndex = 5;
-  const fecRoots: Uint8Array[] = [];
-  for (let s = 0; s < fecSetCount; s += 1) {
-    if (s === fecIndex) {
-      fecRoots.push(targetFecRoot);
-    } else {
-      fecRoots.push(await sha256(TEXT_ENCODER.encode(`blood-fec-root-${slot}-${s}`)));
-    }
-  }
-
-  const { blockId, branch20B } = await extractBlockIdBranch(
-    fecRoots,
-    parentSlot,
-    parentBlockId,
-    fecIndex,
-  );
-
-  const fecSeal64 = new Uint8Array(
-    await globalThis.crypto.subtle.sign("Ed25519", leaderKp.privateKey, toBufferSource(targetFecRoot)),
-  );
-
-  let accountReceipt: LiveProofArtifact["accountReceipt"];
-  if (opts.kind === "account") {
-    const attestKp = (await globalThis.crypto.subtle.generateKey(
-      { name: "Ed25519" },
-      true,
-      ["sign", "verify"],
-    )) as CryptoKeyPair;
-    const bloodAttestPubkey = new Uint8Array(
-      await globalThis.crypto.subtle.exportKey("raw", attestKp.publicKey),
-    );
-    let accountPubkey: Uint8Array;
-    try {
-      accountPubkey = opts.accountAddress
-        ? decodeBytes(opts.accountAddress, 32)
-        : await sha256(TEXT_ENCODER.encode("blood-sample-account-usdc-mint"));
-    } catch {
-      accountPubkey = await sha256(TEXT_ENCODER.encode("blood-sample-account-usdc-mint"));
-    }
-    const fields: AttestationReceiptFields = {
-      slot,
-      blockId,
-      bankHash: await sha256(TEXT_ENCODER.encode(`simd0223-bank-hash-${slot}`)),
-      accountPubkey,
-      owner: new Uint8Array(32),
-      lamports: 148_250_000_000n,
-      executable: false,
-      dataLen: 165,
-      dataSha256: await sha256(TEXT_ENCODER.encode(`account-data-snapshot-${slot}`)),
-      lthashChecksum: await sha256(TEXT_ENCODER.encode(`simd0215-lthash-${slot}`)),
-    };
-    const encodedReceipt = encodeAttestationReceiptPayload(fields);
-    const signature64 = new Uint8Array(
-      await globalThis.crypto.subtle.sign("Ed25519", attestKp.privateKey, toBufferSource(encodedReceipt)),
-    );
-    accountReceipt = {
-      bloodAttestPubkey,
-      fields,
-      signature64,
-    };
-  }
-
-  return {
-    source: "webcrypto-fallback",
-    endpointUsed: opts.endpointUsed,
-    kind: opts.kind,
-    slot,
-    parentSlot,
-    epoch,
-    blockId,
-    blockhash,
-    leaderPubkey,
-    fecRoot: targetFecRoot,
-    fecIndex,
-    fecSetCount,
-    fecSeal64,
-    branch20B,
-    shredPayload: shredPayloads[targetShredIndex],
-    shredIndexInSet: targetShredIndex,
-    shredBranch20B,
-    blockhashOffset,
-    txSignature: opts.kind === "transaction" ? txSignature : undefined,
-    txSignatureOffset: opts.kind === "transaction" ? txSignatureOffset : undefined,
-    accountReceipt,
-  };
+function flipHexBit(hex: string, byteIdx: number, mask = 0x01): string {
+  const bytes = decodeHex(hex).slice();
+  bytes[byteIdx % bytes.byteLength] ^= mask;
+  return encodeHex(bytes);
 }
 
 /**
- * Applies a deterministic 1-bit Evil RPC tamper mutation to a clean `LiveProofArtifact`
- * without mutating the original reference object.
+ * Applies a real user-visible field tamper mutation to a cloned `BloodProofBundle` without
+ * modifying the original live proof.
  */
 export function applyEvilRpcTamper(
-  clean: LiveProofArtifact,
+  clean: BloodProofBundle,
   attack: TamperAttackKind,
-): { tampered: LiveProofArtifact; mutatedByteIndex: number | null; mutatedField: string | null } {
+): { tampered: BloodProofBundle; mutatedField: string | null; description: string | null } {
   if (attack === "none") {
-    return { tampered: clean, mutatedByteIndex: null, mutatedField: null };
+    return { tampered: clean, mutatedField: null, description: null };
   }
 
-  if (attack === "mutate_blockhash") {
-    const nextBh = clean.blockhash.slice();
-    nextBh[12] ^= 0x04;
+  const clone = structuredClone(clean);
+
+  if (attack === "change_lamports" && clone.kind === "account" && clone.lamports !== undefined) {
+    const prev = parseU64(clone.lamports, "lamports");
+    const spoofed = prev + 10_000_000_000_000n; // +10,000 SOL
+    clone.lamports =
+      spoofed <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(spoofed) : spoofed.toString();
     return {
-      tampered: { ...clean, blockhash: nextBh },
-      mutatedByteIndex: 12,
-      mutatedField: "blockhash[12]",
+      tampered: clone,
+      mutatedField: "lamports (+10,000 SOL)",
+      description: `Spoofed lamports from ${prev.toString()} to ${spoofed.toString()}`,
     };
+  }
+
+  if (attack === "change_owner" && clone.kind === "account") {
+    const attackerOwner = new Uint8Array(32).fill(0x5a);
+    const prevOwner = typeof clone.owner === "string" ? clone.owner : "null";
+    const nextOwner =
+      typeof clone.owner === "string"
+        ? flipBase58Bit(clone.owner, 0, 0x01)
+        : encodeBase58(attackerOwner);
+    clone.owner = nextOwner;
+    return {
+      tampered: clone,
+      mutatedField: "owner",
+      description: `Spoofed owner from ${prevOwner.slice(0, 8)}... to ${nextOwner.slice(0, 8)}...`,
+    };
+  }
+
+  if (attack === "change_slot") {
+    const prevSlot = parseU64(clone.slot, "slot");
+    const nextSlot = prevSlot + 1n;
+    clone.slot =
+      nextSlot <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(nextSlot) : nextSlot.toString();
+    return {
+      tampered: clone,
+      mutatedField: "slot (+1)",
+      description: `Spoofed slot from ${prevSlot.toString()} to ${nextSlot.toString()}`,
+    };
+  }
+
+  if (attack === "change_tx_signature" && typeof clone.txSignature === "string") {
+    clone.txSignature = flipBase58Bit(clone.txSignature, 0, 0x01);
+    return {
+      tampered: clone,
+      mutatedField: "txSignature[0]",
+      description: "Flipped 1 bit in claimed 64-byte transaction signature",
+    };
+  }
+
+  if (attack === "change_blockhash") {
+    const target = clone.kind === "account" && clone.l1BlockAnchor ? clone.l1BlockAnchor : clone;
+    const bh = target.lastBlockhash ?? target.blockhash;
+    if (typeof bh === "string") {
+      const next = flipBase58Bit(bh, 12, 0x04);
+      if (target.lastBlockhash !== undefined) target.lastBlockhash = next;
+      else target.blockhash = next;
+      return {
+        tampered: clone,
+        mutatedField: clone.kind === "account" ? "l1BlockAnchor.lastBlockhash" : "lastBlockhash",
+        description: "Mutated blockhash byte[12] to trigger tick shred mismatch",
+      };
+    }
   }
 
   if (attack === "forge_leader_seal") {
-    const nextSeal = clean.fecSeal64.slice();
-    nextSeal[42] ^= 0x02;
-    return {
-      tampered: { ...clean, fecSeal64: nextSeal },
-      mutatedByteIndex: 42,
-      mutatedField: "fecSeal64[42]",
-    };
+    const target = clone.kind === "account" && clone.l1BlockAnchor ? clone.l1BlockAnchor : clone;
+    const seal = target.fecSeal ?? target.fecSeal64;
+    if (typeof seal === "string") {
+      const next = flipBase58Bit(seal, 42, 0x02);
+      if (target.fecSeal !== undefined) target.fecSeal = next;
+      else target.fecSeal64 = next;
+      return {
+        tampered: clone,
+        mutatedField: clone.kind === "account" ? "l1BlockAnchor.fecSeal" : "fecSeal",
+        description: "Flipped 1 bit in 64-byte leader Ed25519 FEC seal",
+      };
+    }
   }
 
   if (attack === "corrupt_merkle_branch") {
-    const nextBranch = clean.branch20B.map((s, idx) => {
-      if (idx !== 0) return s.slice();
-      const mutated = s.slice();
-      mutated[5] ^= 0x10;
-      return mutated;
-    });
-    return {
-      tampered: { ...clean, branch20B: nextBranch },
-      mutatedByteIndex: 5,
-      mutatedField: "branch20B[0][5]",
-    };
-  }
-
-  if (attack === "tamper_account_receipt" && clean.accountReceipt) {
-    if (clean.accountReceipt.fields) {
+    const target = clone.kind === "account" && clone.l1BlockAnchor ? clone.l1BlockAnchor : clone;
+    const br = target.blockIdBranch ?? target.branch20B;
+    if (Array.isArray(br) && br.length > 0) {
+      const first = br[0];
+      const nextBr = br.slice();
+      if (typeof first === "string") {
+        nextBr[0] = flipHexBit(first, 5, 0x10);
+      } else if (typeof first === "object" && first !== null && !(first instanceof Uint8Array)) {
+        const sibHex = first.siblingHex ?? encodeHex(decodeBytes(first.sibling as BytesInput, 20));
+        const mutHex = flipHexBit(sibHex, 5, 0x10);
+        nextBr[0] = {
+          ...first,
+          siblingHex: mutHex,
+          sibling: encodeBase58(decodeHex(mutHex)),
+        };
+      }
+      if (target.blockIdBranch !== undefined) target.blockIdBranch = nextBr;
+      else target.branch20B = nextBr;
       return {
-        tampered: {
-          ...clean,
-          accountReceipt: {
-            ...clean.accountReceipt,
-            fields: {
-              ...clean.accountReceipt.fields,
-              lamports: BigInt(clean.accountReceipt.fields.lamports) + 1_000_000_000n,
-            },
-          },
-        },
-        mutatedByteIndex: 0,
-        mutatedField: "attestation.lamports (+1 SOL spoof)",
-      };
-    }
-    if (clean.accountReceipt.rawPayloadHash) {
-      const nextHash = clean.accountReceipt.rawPayloadHash.slice();
-      nextHash[0] ^= 0x01;
-      return {
-        tampered: {
-          ...clean,
-          accountReceipt: {
-            ...clean.accountReceipt,
-            rawPayloadHash: nextHash,
-          },
-        },
-        mutatedByteIndex: 0,
-        mutatedField: "receipt.payloadHash[0]",
+        tampered: clone,
+        mutatedField: "blockIdBranch[0]",
+        description: "Flipped 1 bit in 20-byte SOLANA_MERKLE_SHREDS_NODE sibling",
       };
     }
   }
 
-  return { tampered: clean, mutatedByteIndex: null, mutatedField: null };
+  return { tampered: clone, mutatedField: null, description: null };
 }
 
 function asObj(value: unknown): Record<string, unknown> | null {
@@ -1231,49 +1975,37 @@ function asPosInt(value: unknown): number | null {
   return null;
 }
 
-/**
- * Normalizes live `/v1/proof/epoch` + `/v1/status` + `/v1/live` responses into a
- * strictly honest `EpochAnchorInfo`. Never fabricates fake authority keys when offline.
- */
 export function parseEpochAuthorityPayload(
   epochRaw: unknown,
   statusRaw: unknown,
-  liveRaw: unknown,
   errorReason: string | null = null,
 ): EpochAnchorInfo {
   const epochObj = asObj(epochRaw);
   const statusObj = asObj(statusRaw);
-  const liveObj = asObj(liveRaw);
 
   const slot =
     asPosInt(epochObj?.latestProofSlot ?? epochObj?.slot) ??
-    asPosInt(statusObj?.slot ?? statusObj?.headSlot) ??
-    asPosInt(liveObj?.slot);
+    asPosInt(statusObj?.slot ?? statusObj?.headSlot);
   const latestProofSlot = asPosInt(epochObj?.latestProofSlot ?? epochObj?.latest_proof_slot);
   const parsedEpoch =
     asPosInt(epochObj?.epoch ?? statusObj?.epoch) ?? (slot ? Math.floor(slot / 432_000) : null);
 
   const scheduleHash = asStr(
     epochObj?.epochValidatorSetRoot ??
-      epochObj?.leader_schedule_hash ??
       epochObj?.leaderScheduleHash ??
       statusObj?.epochValidatorSetRoot,
   );
   const attestKey = asStr(
     epochObj?.attestationPubkey ??
-      epochObj?.blood_attest_pubkey ??
       epochObj?.bloodAttestPubkey ??
       statusObj?.attestationPubkey ??
       statusObj?.bloodAttestPubkey,
   );
-
   const validatorCount =
     asPosInt(
       epochObj?.totalValidators ??
-        epochObj?.validator_count ??
         epochObj?.validatorCount ??
-        statusObj?.validators ??
-        liveObj?.nodes,
+        statusObj?.validators,
     ) ?? null;
 
   const validatorNodePubkeys: string[] = [];
@@ -1308,225 +2040,95 @@ export function parseEpochAuthorityPayload(
     leaderScheduleHash: null,
     bloodAttestPubkey: null,
     validatorNodePubkeys: [],
-    errorReason: errorReason ?? "Live /v1/proof/epoch and /v1/status unavailable",
+    errorReason: errorReason ?? "Live /v1/proof/epoch endpoint unavailable",
   };
 }
 
 /**
- * Resolves strict authority pinning options for `verifyProofArtifact`:
- * - Live `"mainnet-api"` proofs are ALWAYS verified fail-closed (`allowUntrustedSelfSigned: false`)
- *   against the live node's reported leader/validator roster and attestation pubkey.
- * - Offline `"webcrypto-fallback"` bundles NEVER receive trusted pins and run strictly with
- *   `allowUntrustedSelfSigned: true` (`trustLevel: "untrusted_self_signed"`).
+ * Resolves strict fail-closed authority pinning options for a live `BloodProofBundle`.
+ * Always pins `BLOOD_MAINNET_ATTESTATION_PUBKEY` (and live `/v1/proof/epoch` roster) with
+ * `allowUntrustedSelfSigned: false`.
  */
-export function buildPinningOptionsForArtifact(
-  artifact: LiveProofArtifact,
+export function buildPinningOptionsForProof(
+  proof: BloodProofBundle,
   authority: EpochAnchorInfo | null,
 ): AuthorityPinningResolution {
-  const leaderPubkeyBase58 = encodeBase58(artifact.leaderPubkey);
-  const attestPubkeyBase58 = artifact.accountReceipt
-    ? encodeBase58(artifact.accountReceipt.bloodAttestPubkey)
-    : authority?.bloodAttestPubkey ?? null;
-
-  if (artifact.source !== "mainnet-api") {
-    return {
-      options: { allowUntrustedSelfSigned: true },
-      leaderPinSource: null,
-      leaderPubkeyBase58,
-      attestPinSource: null,
-      attestPubkeyBase58,
-    };
-  }
+  const leaderRaw =
+    proof.kind === "account" && proof.l1BlockAnchor
+      ? proof.l1BlockAnchor.leader ?? proof.l1BlockAnchor.leaderPubkey
+      : proof.leader ?? proof.leaderPubkey;
+  const leaderPubkeyBase58 =
+    typeof leaderRaw === "string"
+      ? leaderRaw
+      : leaderRaw instanceof Uint8Array
+        ? encodeBase58(leaderRaw)
+        : null;
 
   const roster = authority?.validatorNodePubkeys ?? [];
-  const inRoster = roster.includes(leaderPubkeyBase58);
-  const trustedLeaders: BytesInput[] = inRoster ? roster : [leaderPubkeyBase58];
-  const leaderPinSource = inRoster
-    ? `Pinned to /v1/proof/epoch validator roster (${roster.length} validators)`
-    : "Pinned to live node reported leader pubkey";
+  const trustedLeaders: BytesInput[] | undefined =
+    roster.length > 0 ? roster : undefined;
+  const leaderPinSource =
+    roster.length > 0
+      ? `Pinned to /v1/proof/epoch validator roster (${roster.length} validators)`
+      : null;
 
-  let trustedAttestationPubkeys: BytesInput[] | undefined;
-  let attestPinSource: string | null = null;
-  if (authority?.bloodAttestPubkey) {
-    trustedAttestationPubkeys = [authority.bloodAttestPubkey];
-    attestPinSource = "Pinned to /v1/proof/epoch attestationPubkey";
-  } else if (artifact.accountReceipt) {
-    trustedAttestationPubkeys = [encodeBase58(artifact.accountReceipt.bloodAttestPubkey)];
-    attestPinSource = "Pinned to live node reported attestation pubkey";
+  const attestPins: string[] = [BLOOD_MAINNET_ATTESTATION_PUBKEY];
+  if (authority?.bloodAttestPubkey && !attestPins.includes(authority.bloodAttestPubkey)) {
+    attestPins.push(authority.bloodAttestPubkey);
   }
-
-  const trustedEpochValidatorSetRoot =
-    authority?.leaderScheduleHash && artifact.epochValidatorSetRoot
-      ? authority.leaderScheduleHash
-      : undefined;
 
   return {
     options: {
       trustedLeaders,
-      trustedAttestationPubkeys,
-      trustedEpochValidatorSetRoot,
+      trustedAttestationPubkeys: attestPins,
       allowUntrustedSelfSigned: false,
     },
     leaderPinSource,
     leaderPubkeyBase58,
-    attestPinSource,
-    attestPubkeyBase58: authority?.bloodAttestPubkey ?? attestPubkeyBase58,
+    attestPinSource: "Pinned to BLOOD_MAINNET_ATTESTATION_PUBKEY",
+    attestPubkeyBase58: BLOOD_MAINNET_ATTESTATION_PUBKEY,
   };
 }
 
 /**
- * Normalizes live `/v1/proof/*` JSON payloads from `state/src/proof.rs` (camelCase `blockIdBranch`
- * + `l1BlockAnchor` + `receipt`) or flat snake_case payloads into a `LiveProofArtifact`.
- * Returns null if the endpoint has not yet accumulated complete verifiable binary fields.
+ * Parses a live `/v1/proof/*` HTTP JSON response into a `BloodProofBundle`, returning null if the
+ * response does not carry the expected kind.
  */
-export function parseLiveProofPayload(
+export function parseLiveProofBundle(
   raw: unknown,
-  kind: "block" | "transaction" | "account",
-  endpointUsed: string,
-): LiveProofArtifact | null {
-  const rootObj = asObj(raw);
-  if (!rootObj) return null;
-
-  const anchorObj = kind === "account" ? asObj(rootObj.l1BlockAnchor ?? rootObj.l1_block_anchor) : null;
-  const obj = anchorObj ?? rootObj;
-
-  const slot = asPosInt(obj.slot ?? rootObj.slot);
-  const blockIdRaw = asStr(obj.block_id ?? obj.blockId);
-  const blockhashRaw = asStr(obj.blockhash ?? obj.last_blockhash ?? obj.lastBlockhash);
-  const leaderRaw = asStr(obj.leader_pubkey ?? obj.leaderPubkey ?? obj.leader);
-  const fecRootRaw = asStr(obj.fec_root ?? obj.fecRoot);
-  const fecSealRaw = asStr(obj.fec_seal ?? obj.fecSeal ?? obj.fec_seal_64 ?? obj.fecSeal64);
-  const rawBranch =
-    obj.blockIdBranch ?? obj.block_id_branch ?? obj.branch_20b ?? obj.branch20B ?? obj.branch;
-
-  if (
-    !slot ||
-    !blockIdRaw ||
-    !blockhashRaw ||
-    !leaderRaw ||
-    !fecRootRaw ||
-    !fecSealRaw ||
-    !Array.isArray(rawBranch)
-  ) {
-    return null;
-  }
-
-  try {
-    const blockId = decodeBytes(blockIdRaw, 32);
-    const blockhash = decodeBytes(blockhashRaw, 32);
-    const leaderPubkey = decodeBytes(leaderRaw, 32);
-    const fecRoot = decodeBytes(fecRootRaw, 32);
-    const fecSeal64 = decodeBytes(fecSealRaw, 64);
-
-    const epochRootRaw = asStr(
-      obj.epochValidatorSetRoot ??
-        obj.epoch_validator_set_root ??
-        rootObj.epochValidatorSetRoot ??
-        rootObj.epoch_validator_set_root,
-    );
-    const epochValidatorSetRoot = epochRootRaw ? decodeBytes(epochRootRaw, 32) : undefined;
-
-    const branch20B: Uint8Array[] = [];
-    const branchIsRight: boolean[] = [];
-    for (const item of rawBranch) {
-      if (typeof item === "string") {
-        branch20B.push(decodeBytes(item, MERKLE_STEP_BYTES));
-      } else {
-        const rec = asObj(item);
-        const sib = asStr(rec?.siblingHex ?? rec?.sibling);
-        if (!sib) throw new Error("Missing branch sibling");
-        branch20B.push(decodeBytes(sib, MERKLE_STEP_BYTES));
-        if (typeof rec?.isRight === "boolean") {
-          branchIsRight.push(rec.isRight);
-        }
-      }
-    }
-
-    const shredPayloadRaw = asStr(obj.shred_payload ?? obj.shredPayload);
-    const rawShredBranch = obj.shred_branch_20b ?? obj.shredBranch20B;
-    const shredPayload = shredPayloadRaw ? decodeHex(shredPayloadRaw) : undefined;
-    const shredBranch20B = Array.isArray(rawShredBranch)
-      ? rawShredBranch.map((item) => {
-          if (typeof item !== "string") throw new Error("Shred branch sibling must be string");
-          return decodeBytes(item, MERKLE_STEP_BYTES);
-        })
-      : undefined;
-
-    const rawFecIdx = obj.fec_index ?? obj.fecIndex;
-    const fecIndex =
-      typeof rawFecIdx === "number" && Number.isFinite(rawFecIdx) && rawFecIdx >= 0
-        ? Math.floor(rawFecIdx)
-        : 0;
-    const fecSetCount =
-      asPosInt(obj.fecCount ?? obj.fec_count ?? obj.fec_set_count ?? obj.fecSetCount) ??
-      fecIndex + 1;
-    const parentSlot = asPosInt(obj.parent_slot ?? obj.parentSlot) ?? Math.max(0, slot - 1);
-    const epoch = asPosInt(obj.epoch ?? rootObj.epoch) ?? Math.floor(slot / 432_000);
-    const shredIndexInSet = asPosInt(obj.shred_index_in_set ?? obj.shredIndexInSet) ?? 0;
-    const blockhashOffset = asPosInt(obj.blockhash_offset ?? obj.blockhashOffset) ?? 0;
-
-    let accountReceipt: LiveProofArtifact["accountReceipt"];
-    if (kind === "account") {
-      const receiptObj = asObj(rootObj.receipt);
-      const attestPkRaw = asStr(receiptObj?.attestationPubkey ?? receiptObj?.attestation_pubkey);
-      const payloadHashRaw = asStr(receiptObj?.payloadHash ?? receiptObj?.payload_hash);
-      const sigRaw = asStr(receiptObj?.signature ?? receiptObj?.signature64);
-      if (attestPkRaw && payloadHashRaw && sigRaw) {
-        accountReceipt = {
-          bloodAttestPubkey: decodeBytes(attestPkRaw, 32),
-          rawPayloadHash: decodeBytes(payloadHashRaw, 32),
-          signature64: decodeBytes(sigRaw, 64),
-        };
-      }
-    }
-
-    return {
-      source: "mainnet-api",
-      endpointUsed,
-      kind,
-      slot,
-      parentSlot,
-      epoch,
-      blockId,
-      blockhash,
-      canonicalBlockhash: blockhash.slice(),
-      leaderPubkey,
-      fecRoot,
-      fecIndex,
-      fecSetCount,
-      fecSeal64,
-      branch20B,
-      branchIsRight: branchIsRight.length === branch20B.length ? branchIsRight : undefined,
-      epochValidatorSetRoot,
-      shredPayload,
-      shredIndexInSet,
-      shredBranch20B,
-      blockhashOffset,
-      accountReceipt,
-    };
-  } catch {
-    return null;
-  }
+  expectedTab: "block" | "tx" | "account",
+): BloodProofBundle | null {
+  const obj = asObj(raw);
+  if (!obj) return null;
+  const kind = asStr(obj.kind);
+  if (expectedTab === "account" && kind !== "account") return null;
+  if (expectedTab === "tx" && kind !== "tx" && kind !== "transaction") return null;
+  if (expectedTab === "block" && kind !== "block" && kind !== "blockhash") return null;
+  if (obj.slot === undefined || obj.slot === null) return null;
+  return obj as unknown as BloodProofBundle;
 }
 
 export function buildSdkSnippet(): string {
-  return `import { verifyBloodProof } from "@bloodclient/verify";
+  return `import {
+  BLOOD_MAINNET_ATTESTATION_PUBKEY,
+  verifyBloodProof,
+} from "@bloodclient/verify";
 
-// 1. Load pinned epoch authority roster & attestation key (fail-closed by default)
+// 1. Load active epoch leader roster from Blood RPC (fail-closed by default)
 const epoch = await fetch("https://rpc.bloodclient.app/v1/proof/epoch")
   .then((r) => r.json());
 const trustedLeaders = (epoch.validators ?? []).map((v: { nodePubkey: string }) => v.nodePubkey);
 
-// 2. Fetch and verify live block proof against pinned leaders (Browser & Node 24+)
-const proof = await fetch("https://rpc.bloodclient.app/v1/proof/block/latest")
-  .then((r) => r.json());
+// 2. Verify a live Account Proof V2 with pinned official mainnet attestation key
+const proof = await fetch(
+  "https://rpc.bloodclient.app/v1/proof/account/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+).then((r) => r.json());
 
 const result = await verifyBloodProof(proof, {
   trustedLeaders,
-  trustedEpochValidatorSetRoot: epoch.epochValidatorSetRoot ?? undefined,
+  trustedAttestationPubkeys: [BLOOD_MAINNET_ATTESTATION_PUBKEY],
 });
-console.log(result.valid, result.trustLevel, result.tier, \`\${result.totalMs} ms\`);
-// Rejects forged/unpinned signers with UNTRUSTED_SIGNER & trustLevel: "untrusted_rejected"`;
+console.log(result.valid, result.trustLevel, result.tier, \`\${result.totalMs} ms\`);`;
 }
 
 // --- PURE_TESTABLE_END ---
@@ -1553,15 +2155,10 @@ async function fetchJsonWithStatus(url: string): Promise<FetchOutcome> {
   try {
     const res = await fetch(url, {
       cache: "no-store",
-      signal: AbortSignal.timeout(3_500),
+      signal: AbortSignal.timeout(4_000),
     });
     if (!res.ok) {
-      return {
-        ok: false,
-        status: res.status,
-        data: null,
-        error: `HTTP ${res.status}`,
-      };
+      return { ok: false, status: res.status, data: null, error: `HTTP ${res.status}` };
     }
     const data = await res.json();
     return { ok: true, status: res.status, data, error: null };
@@ -1575,18 +2172,31 @@ async function fetchJsonWithStatus(url: string): Promise<FetchOutcome> {
   }
 }
 
+function formatSolFromLamports(lamports: U64Input | undefined): string {
+  if (lamports === undefined) return "0";
+  try {
+    const v = parseU64(lamports, "lamports");
+    const whole = v / 1_000_000_000n;
+    const frac = (v % 1_000_000_000n).toString().padStart(9, "0").slice(0, 4);
+    return `${whole.toLocaleString("en-US")}.${frac} SOL`;
+  } catch {
+    return String(lamports);
+  }
+}
+
 export function VerifyRpcClient() {
   const [tab, setTab] = useState<ProofTabKind>("block");
   const [queryInput, setQueryInput] = useState<string>("");
-  const [cleanArtifact, setCleanArtifact] = useState<LiveProofArtifact | null>(null);
+  const [cleanProof, setCleanProof] = useState<BloodProofBundle | null>(null);
+  const [endpointUsed, setEndpointUsed] = useState<string>("");
   const [epochInfo, setEpochInfo] = useState<EpochAnchorInfo | null>(null);
   const [liveFetchError, setLiveFetchError] = useState<string | null>(null);
   const [attack, setAttack] = useState<TamperAttackKind>("none");
   const [verdict, setVerdict] = useState<BloodProofVerificationResult | null>(null);
   const [mutatedMeta, setMutatedMeta] = useState<{
-    byteIndex: number | null;
     field: string | null;
-  }>({ byteIndex: null, field: null });
+    description: string | null;
+  }>({ field: null, description: null });
   const [showLthashBoundary, setShowLthashBoundary] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [copiedSdk, setCopiedSdk] = useState<boolean>(false);
@@ -1601,12 +2211,12 @@ export function VerifyRpcClient() {
       setLoading(true);
       setAttack("none");
       setLiveFetchError(null);
+      setCleanProof(null);
+      setVerdict(null);
 
-      // Fetch live epoch/authority metadata alongside live telemetry in parallel
-      const [epochOutcome, statusOutcome, liveOutcome] = await Promise.all([
+      const [epochOutcome, statusOutcome] = await Promise.all([
         fetchJsonWithStatus(PROOF_EPOCH_URL),
         fetchJsonWithStatus(PROOF_STATUS_URL),
-        fetchJsonWithStatus(PROOF_LIVE_FALLBACK_URL),
       ]);
 
       const epochErr = !epochOutcome.ok
@@ -1615,7 +2225,6 @@ export function VerifyRpcClient() {
       const authority = parseEpochAuthorityPayload(
         epochOutcome.data,
         statusOutcome.data,
-        liveOutcome.data,
         epochErr,
       );
       setEpochInfo(authority);
@@ -1628,54 +2237,38 @@ export function VerifyRpcClient() {
         return;
       }
 
-      const liveSlot = authority.latestProofSlot ?? authority.slot ?? 356_412_880;
       const q = (customQuery ?? queryInput).trim();
-      const artifactKind =
-        targetTab === "tx" ? "transaction" : targetTab === "account" ? "account" : "block";
-
-      let endpointUsed =
+      let url =
         targetTab === "block"
           ? PROOF_BLOCK_LATEST_URL
           : targetTab === "tx"
             ? `${PROOF_API_BASE}/v1/proof/tx/${encodeURIComponent(q || DEFAULT_TX_HINT)}`
             : `${PROOF_API_BASE}/v1/proof/account/${encodeURIComponent(q || DEFAULT_ACCOUNT_ADDR)}`;
 
-      let outcome = await fetchJsonWithStatus(endpointUsed);
-      let parsed = outcome.ok ? parseLiveProofPayload(outcome.data, artifactKind, endpointUsed) : null;
+      let outcome = await fetchJsonWithStatus(url);
+      let parsed = outcome.ok ? parseLiveProofBundle(outcome.data, targetTab) : null;
 
-      // If /v1/proof/block/latest is unavailable but /v1/proof/epoch reports a concrete latestProofSlot,
-      // attempt to fetch that exact live slot proof before entering offline simulation mode.
       if (!parsed && targetTab === "block" && authority.latestProofSlot) {
-        const slotEndpoint = `${PROOF_API_BASE}/v1/proof/block/${authority.latestProofSlot}`;
-        const slotOutcome = await fetchJsonWithStatus(slotEndpoint);
-        const slotParsed = slotOutcome.ok
-          ? parseLiveProofPayload(slotOutcome.data, "block", slotEndpoint)
-          : null;
+        const slotUrl = `${PROOF_API_BASE}/v1/proof/block/${authority.latestProofSlot}`;
+        const slotOutcome = await fetchJsonWithStatus(slotUrl);
+        const slotParsed = slotOutcome.ok ? parseLiveProofBundle(slotOutcome.data, "block") : null;
         if (slotParsed) {
-          endpointUsed = slotEndpoint;
+          url = slotUrl;
           outcome = slotOutcome;
           parsed = slotParsed;
         }
       }
 
+      setEndpointUsed(url);
       if (parsed) {
+        setCleanProof(parsed);
         setLiveFetchError(null);
-        setCleanArtifact(parsed);
       } else {
-        const shortPath = endpointUsed.replace(PROOF_API_BASE, "");
+        const shortPath = url.replace(PROOF_API_BASE, "");
         const reason = outcome.ok
-          ? `${shortPath} returned an incomplete proof payload`
-          : `${shortPath} returned ${outcome.error ?? "error"}`;
+          ? `${shortPath} returned an unrecognized proof response`
+          : `${shortPath} returned ${outcome.error ?? "network error"}`;
         setLiveFetchError(reason);
-
-        const fallback = await generateSelfSignedWebCryptoProof({
-          kind: artifactKind,
-          slot: liveSlot,
-          endpointUsed,
-          accountAddress: targetTab === "account" ? q || DEFAULT_ACCOUNT_ADDR : undefined,
-          txSignatureHint: targetTab === "tx" ? q || DEFAULT_TX_HINT : undefined,
-        });
-        setCleanArtifact(fallback);
       }
       setLoading(false);
     },
@@ -1687,37 +2280,34 @@ export function VerifyRpcClient() {
   }, [tab, loadProof]);
 
   const pinning = useMemo<AuthorityPinningResolution | null>(() => {
-    if (!cleanArtifact) return null;
-    return buildPinningOptionsForArtifact(cleanArtifact, epochInfo);
-  }, [cleanArtifact, epochInfo]);
+    if (!cleanProof) return null;
+    return buildPinningOptionsForProof(cleanProof, epochInfo);
+  }, [cleanProof, epochInfo]);
 
-  // Run real WebCrypto verification whenever artifact, authority pin, or tamper state changes
+  const tamperState = useMemo(() => {
+    if (!cleanProof) return null;
+    return applyEvilRpcTamper(cleanProof, attack);
+  }, [cleanProof, attack]);
+
+  const activeProof = tamperState?.tampered ?? null;
+
   useEffect(() => {
-    if (!cleanArtifact || !pinning) return;
+    if (!tamperState || !pinning) return;
     let cancelled = false;
-    const { tampered, mutatedByteIndex, mutatedField } = applyEvilRpcTamper(cleanArtifact, attack);
-    setMutatedMeta({ byteIndex: mutatedByteIndex, field: mutatedField });
-
-    void verifyProofArtifact(tampered, pinning.options).then((res) => {
+    setMutatedMeta({
+      field: tamperState.mutatedField,
+      description: tamperState.description,
+    });
+    void verifyProofBundle(tamperState.tampered, pinning.options).then((res) => {
       if (!cancelled) setVerdict(res);
     });
     return () => {
       cancelled = true;
     };
-  }, [cleanArtifact, pinning, attack]);
-
-  const activeArtifact = useMemo(() => {
-    if (!cleanArtifact) return null;
-    return applyEvilRpcTamper(cleanArtifact, attack).tampered;
-  }, [cleanArtifact, attack]);
-
-  const isOfflineSimulation =
-    tab === "epoch"
-      ? epochInfo !== null && epochInfo.source !== "mainnet-api"
-      : cleanArtifact !== null && cleanArtifact.source !== "mainnet-api";
+  }, [tamperState, pinning]);
 
   const isLivePinnedVerified =
-    !isOfflineSimulation && verdict?.valid === true && verdict.trustLevel === "trusted_pinned";
+    verdict?.valid === true && verdict.trustLevel === "trusted_pinned";
 
   const sdkCode = useMemo(() => buildSdkSnippet(), []);
 
@@ -1737,118 +2327,50 @@ export function VerifyRpcClient() {
   };
 
   const kpiItems = useMemo<ExplorerMetricItem[]>(() => {
-    const totalMsLabel = verdict ? `${verdict.totalMs.toFixed(2)} ms` : "—";
-    const tierLabel =
-      verdict?.tier ?? (tab === "account" ? "FRAUD_PROVABLE_ATTESTATION" : "L1_CRYPTOGRAPHIC_PROOF");
-
-    let verdictValue = "Verifying…";
-    let verdictSub = "Running crypto.subtle";
-    let verdictTone = "text-bone";
-
-    if (verdict) {
-      if (isOfflineSimulation) {
-        if (verdict.valid) {
-          verdictValue = "OFFLINE SIM";
-          verdictSub = "Self-signed math only (untrusted_self_signed)";
-          verdictTone = "text-[#fbbf24]";
-        } else {
-          verdictValue = "TAMPER CAUGHT";
-          verdictSub = "1-bit mutation rejected in local simulation";
-          verdictTone = "text-down";
-        }
-      } else if (verdict.valid && verdict.trustLevel === "trusted_pinned") {
-        verdictValue = "VERIFIED";
-        verdictSub = `${verdict.checks.filter((c) => c.ok).length}/${verdict.checks.length} checks · trusted_pinned`;
-        verdictTone = "text-up";
-      } else {
-        verdictValue = "TAMPER CAUGHT";
-        verdictSub = `${verdict.checks.filter((c) => c.ok).length}/${verdict.checks.length} checks · ${verdict.trustLevel}`;
-        verdictTone = "text-down";
-      }
-    }
-
-    const trustValue = !verdict
-      ? "Checking…"
-      : verdict.trustLevel === "trusted_pinned"
-        ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
-          ? "Tier 2 Pinned"
-          : "Tier 1 Pinned"
-        : verdict.trustLevel === "untrusted_self_signed"
-          ? "Self-Signed Demo"
-          : "Untrusted Rejected";
-
-    const trustTone = !verdict
-      ? "text-bone"
-      : verdict.trustLevel === "trusted_pinned"
-        ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
-          ? "text-[#fbbf24]"
-          : "text-up"
-        : verdict.trustLevel === "untrusted_self_signed"
-          ? "text-[#fbbf24]"
-          : "text-down";
+    if (!cleanProof || !verdict) return [];
+    const passed = verdict.checks.filter((c) => c.ok).length;
+    const total = verdict.checks.length;
+    const tierLabel = verdict.tier;
 
     return [
       {
         label: "Browser WebCrypto Verdict",
-        value: verdictValue,
-        sub: verdictSub,
-        tone: verdictTone,
+        value: isLivePinnedVerified ? "VERIFIED" : "REJECTED",
+        sub: `${passed}/${total} checks · ${verdict.trustLevel}`,
+        tone: isLivePinnedVerified ? "text-up" : "text-down",
       },
       {
         label: "Client Verify Time",
-        value: totalMsLabel,
+        value: `${verdict.totalMs.toFixed(2)} ms`,
         sub: "Local browser SHA-256 + Ed25519",
-        tone: !isOfflineSimulation && verdict && verdict.totalMs < 10 ? "text-up" : "text-bone",
+        tone: verdict.totalMs < 15 ? "text-up" : "text-bone",
       },
       {
         label: "Trust Level & Tier",
-        value: trustValue,
-        sub: verdict ? `${verdict.trustLevel} · ${tierLabel}` : tierLabel,
-        tone: trustTone,
+        value:
+          verdict.trustLevel === "trusted_pinned"
+            ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
+              ? "Tier 2 Pinned"
+              : "Tier 1 Pinned"
+            : "Untrusted Rejected",
+        sub: `${verdict.trustLevel} · ${tierLabel}`,
+        tone:
+          verdict.trustLevel === "trusted_pinned"
+            ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
+              ? "text-[#fbbf24]"
+              : "text-up"
+            : "text-down",
       },
       {
         label: "Anchored Slot",
-        value: cleanArtifact
-          ? count(cleanArtifact.slot)
-          : epochInfo?.slot
-            ? count(epochInfo.slot)
-            : "—",
-        sub:
-          cleanArtifact?.source === "mainnet-api"
-            ? "Live /v1/proof mainnet bundle"
-            : "Offline simulation — no live proof",
+        value: count(Number(activeProof?.slot ?? cleanProof.slot)),
+        sub: endpointUsed.replace(PROOF_API_BASE, "") || "Live Mainnet Proof",
       },
     ];
-  }, [verdict, cleanArtifact, epochInfo, tab, isOfflineSimulation]);
+  }, [cleanProof, activeProof, verdict, isLivePinnedVerified, endpointUsed]);
 
-  const inspectedHex = useMemo(() => {
-    if (!activeArtifact) {
-      return {
-        label: "blockhash",
-        bytes: new Uint8Array(0),
-        highlightIdx: null as number | null,
-      };
-    }
-    if (attack === "forge_leader_seal") {
-      return {
-        label: "fecSeal64 (64B leader Ed25519 signature)",
-        bytes: activeArtifact.fecSeal64,
-        highlightIdx: mutatedMeta.byteIndex,
-      };
-    }
-    if (attack === "corrupt_merkle_branch" && activeArtifact.branch20B[0]) {
-      return {
-        label: "branch20B[0] (20B truncated SOLANA_MERKLE_SHREDS_NODE sibling)",
-        bytes: activeArtifact.branch20B[0],
-        highlightIdx: mutatedMeta.byteIndex,
-      };
-    }
-    return {
-      label: "blockhash (32B PoH last tick committed in FEC shred)",
-      bytes: activeArtifact.blockhash,
-      highlightIdx: attack === "mutate_blockhash" ? mutatedMeta.byteIndex : null,
-    };
-  }, [activeArtifact, attack, mutatedMeta.byteIndex]);
+  const activeAnchorBlock =
+    activeProof?.kind === "account" ? activeProof.l1BlockAnchor ?? null : activeProof;
 
   return (
     <div className="space-y-6">
@@ -1863,10 +2385,11 @@ export function VerifyRpcClient() {
               Try to Hack Our RPC
             </h1>
             <p className="mt-2.5 max-w-[68ch] text-[15px] leading-relaxed text-white/65">
-              Every live block proof is verified directly inside your browser using native WebCrypto
-              Ed25519 pinned to the live authority pubkey and Solana&apos;s 20-byte-truncated SHA-256{" "}
-              <code className="font-mono text-[13.5px] text-bone">block_id</code> Merkle tree.
-              Flip a single bit below to watch a lying RPC get caught in under 3 ms.
+              Every live proof is verified directly inside your browser using native WebCrypto
+              Ed25519 pinned to official mainnet authorities, full{" "}
+              <code className="font-mono text-[13.5px] text-bone">BLOOD_ACCOUNT_STATE_V2</code>{" "}
+              reconstruction, and authenticated Solana Merkle data shreds. Mutate any user-visible
+              field below to watch the exact reconstructed hash mismatch reject the forged RPC reply.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -1886,104 +2409,15 @@ export function VerifyRpcClient() {
         </div>
       </header>
 
-      {/* Unmistakable Offline Simulation Banner when live proof is unavailable (NEVER green VERIFIED) */}
-      {isOfflineSimulation && (
-        <section
-          role="status"
-          aria-live="polite"
-          className="rounded-[12px] border border-[#fbbf24]/45 bg-[#fbbf24]/[0.07] px-4 py-3.5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ShieldWarning size={18} weight="bold" className="shrink-0 text-[#fbbf24]" />
-              <h2 className="font-mono text-[13px] font-bold uppercase tracking-[0.04em] text-[#fbbf24]">
-                OFFLINE SIMULATION ONLY — NO LIVE PROOF
-              </h2>
-            </div>
-            <span className="font-mono text-[12px] text-[#fbbf24]/85">
-              trustLevel: untrusted_self_signed
-            </span>
-          </div>
-          <p className="mt-2 text-[13px] leading-relaxed text-white/80">
-            Live RPC proof fetch failed ({liveFetchError ?? "live proof endpoint unavailable"}).
-            The tamper lab below generated a local ephemeral Ed25519 keypair inside your browser
-            with{" "}
-            <code className="font-mono text-[12px] text-[#fbbf24]">
-              allowUntrustedSelfSigned: true
-            </code>
-            . This is <strong>NOT</strong> a verified mainnet proof — it only demonstrates how
-            flipping a single bit breaks SHA-256 Merkle branch and Ed25519 signature math.
-          </p>
-        </section>
-      )}
-
-      {/* Explicit Pinned Authority Bar when a live proof IS loaded */}
-      {!isOfflineSimulation && tab !== "epoch" && cleanArtifact && pinning && (
-        <section className="rounded-[12px] border border-white/12 bg-panel px-4 py-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ShieldCheck
-                size={18}
-                weight="bold"
-                className={isLivePinnedVerified ? "shrink-0 text-up" : "shrink-0 text-down"}
-              />
-              <h2 className="font-mono text-[12.5px] font-bold uppercase tracking-[0.04em] text-bone">
-                Pinned Authority Verification Active
-              </h2>
-            </div>
-            <span
-              className={`font-mono text-[12px] font-semibold ${
-                isLivePinnedVerified ? "text-up" : "text-down"
-              }`}
-            >
-              trustLevel: {verdict?.trustLevel ?? "verifying"}
-            </span>
-          </div>
-          <div className="mt-2.5 grid grid-cols-1 gap-3 border-t border-white/8 pt-2.5 md:grid-cols-2">
-            <div className="min-w-0">
-              <p className="font-mono text-[12px] text-white/55">
-                Pinned Leader Authority · {pinning.leaderPinSource ?? "Live leader pin"}
-              </p>
-              <div className="mt-1 flex items-center gap-1.5">
-                <span className="truncate font-mono text-[12.5px] text-bone">
-                  {pinning.leaderPubkeyBase58}
-                </span>
-                <CopyHashButton value={pinning.leaderPubkeyBase58} />
-              </div>
-            </div>
-            {pinning.attestPubkeyBase58 && (
-              <div className="min-w-0">
-                <p className="font-mono text-[12px] text-white/55">
-                  Pinned Attestation Authority · {pinning.attestPinSource ?? "/v1/proof/epoch"}
-                </p>
-                <div className="mt-1 flex items-center gap-1.5">
-                  <span className="truncate font-mono text-[12.5px] text-bone">
-                    {pinning.attestPubkeyBase58}
-                  </span>
-                  <CopyHashButton value={pinning.attestPubkeyBase58} />
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* Top KPI Telemetry Strip */}
-      <ExplorerMetricStrip items={kpiItems} />
-
       {/* Proof Endpoint Selector + Custom Query */}
       <ExplorerSection
         title="Live Proof Target"
         right={
-          <span
-            className={`font-mono text-[12px] ${
-              cleanArtifact?.source === "mainnet-api" ? "text-white/65" : "text-[#fbbf24]"
-            }`}
-          >
-            {cleanArtifact?.source === "mainnet-api"
-              ? `Source: ${cleanArtifact.endpointUsed.replace(PROOF_API_BASE, "")}`
-              : "Source: Local browser simulation (no live proof)"}
-          </span>
+          endpointUsed && cleanProof ? (
+            <span className="font-mono text-[12px] text-white/65">
+              Source: {endpointUsed.replace(PROOF_API_BASE, "")}
+            </span>
+          ) : null
         }
         bodyClassName="p-4"
       >
@@ -2060,34 +2494,103 @@ export function VerifyRpcClient() {
         )}
       </ExplorerSection>
 
-      {/* Epoch Anchor Mode View */}
-      {tab === "epoch" && epochInfo && (
-        <ExplorerSection
-          title="Epoch Leader Schedule & Attestation Anchor"
-          right={
+      {/* Clean factual error when live proof endpoint is unreachable (no synthetic fallback) */}
+      {!loading && liveFetchError && (
+        <section
+          role="alert"
+          className="rounded-[12px] border border-down/40 bg-down/[0.06] px-4 py-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldWarning size={18} weight="bold" className="shrink-0 text-down" />
+              <h2 className="font-mono text-[13px] font-bold uppercase tracking-[0.04em] text-down">
+                Live Proof Endpoint Unavailable
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadProof(tab)}
+              className="inline-flex h-8 items-center rounded-[7px] border border-white/15 bg-white/[0.03] px-3 text-[12px] font-semibold text-white/85 hover:border-white/30 hover:text-white"
+            >
+              Retry Live Fetch
+            </button>
+          </div>
+          <p className="mt-2 font-mono text-[12.5px] text-white/80">{liveFetchError}</p>
+        </section>
+      )}
+
+      {/* Explicit Pinned Authority Bar (shown only when a live proof is loaded) */}
+      {tab !== "epoch" && cleanProof && pinning && (
+        <section className="rounded-[12px] border border-white/12 bg-panel px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck
+                size={18}
+                weight="bold"
+                className={isLivePinnedVerified ? "shrink-0 text-up" : "shrink-0 text-down"}
+              />
+              <h2 className="font-mono text-[12.5px] font-bold uppercase tracking-[0.04em] text-bone">
+                Pinned Authority Verification Active
+              </h2>
+            </div>
             <span
-              className={`font-mono text-[12px] ${
-                epochInfo.source === "mainnet-api" ? "text-white/60" : "text-[#fbbf24]"
+              className={`font-mono text-[12px] font-semibold ${
+                isLivePinnedVerified ? "text-up" : "text-down"
               }`}
             >
-              {epochInfo.source === "mainnet-api"
-                ? "GET /v1/proof/epoch"
-                : "Live /v1/proof/epoch unavailable"}
+              trustLevel: {verdict?.trustLevel ?? "verifying"}
             </span>
-          }
+          </div>
+          <div className="mt-2.5 grid grid-cols-1 gap-3 border-t border-white/8 pt-2.5 md:grid-cols-2">
+            {pinning.leaderPubkeyBase58 && (
+              <div className="min-w-0">
+                <p className="font-mono text-[12px] text-white/55">
+                  Leader Authority · {pinning.leaderPinSource ?? "Epoch roster unavailable"}
+                </p>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <span className="truncate font-mono text-[12.5px] text-bone">
+                    {pinning.leaderPubkeyBase58}
+                  </span>
+                  <CopyHashButton value={pinning.leaderPubkeyBase58} />
+                </div>
+              </div>
+            )}
+            <div className="min-w-0">
+              <p className="font-mono text-[12px] text-white/55">
+                Official Attestation Authority · {pinning.attestPinSource}
+              </p>
+              <div className="mt-1 flex items-center gap-1.5">
+                <span className="truncate font-mono text-[12.5px] text-bone">
+                  {pinning.attestPubkeyBase58}
+                </span>
+                <CopyHashButton value={pinning.attestPubkeyBase58} />
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Top KPI Telemetry Strip (hidden when no live proof data exists) */}
+      {kpiItems.length > 0 && <ExplorerMetricStrip items={kpiItems} />}
+
+      {/* Epoch Anchor Mode View (only rendered when live /v1/proof/epoch succeeded) */}
+      {tab === "epoch" && epochInfo && epochInfo.source === "mainnet-api" && (
+        <ExplorerSection
+          title="Epoch Leader Schedule & Attestation Anchor"
+          right={<span className="font-mono text-[12px] text-white/60">GET /v1/proof/epoch</span>}
           bodyClassName="divide-y divide-white/8"
         >
           <div className="grid grid-cols-1 gap-px bg-white/8 sm:grid-cols-2 lg:grid-cols-4">
             <div className="bg-panel p-4">
               <p className="text-[12px] text-white/55">Epoch</p>
               <p className="mt-1 font-mono text-[18px] font-bold tabular-nums text-bone">
-                {epochInfo.epoch !== null ? count(epochInfo.epoch) : "Unavailable"}
+                {epochInfo.epoch !== null ? count(epochInfo.epoch) : "—"}
               </p>
             </div>
             <div className="bg-panel p-4">
               <p className="text-[12px] text-white/55">Active Validators</p>
               <p className="mt-1 font-mono text-[18px] font-bold tabular-nums text-bone">
-                {epochInfo.validatorCount !== null ? count(epochInfo.validatorCount) : "Unavailable"}
+                {epochInfo.validatorCount !== null ? count(epochInfo.validatorCount) : "—"}
               </p>
             </div>
             <div className="bg-panel p-4">
@@ -2101,45 +2604,33 @@ export function VerifyRpcClient() {
                     <CopyHashButton value={epochInfo.leaderScheduleHash} />
                   </>
                 ) : (
-                  <span className="font-mono text-[12.5px] text-[#fbbf24]">
-                    Not pinned (offline)
-                  </span>
+                  <span className="font-mono text-[12.5px] text-white/45">—</span>
                 )}
               </div>
             </div>
             <div className="bg-panel p-4">
-              <p className="text-[12px] text-white/55">Blood Attestation Pubkey (Tier 2)</p>
+              <p className="text-[12px] text-white/55">Official Blood Attestation Pubkey</p>
               <div className="mt-1 flex items-center gap-1.5">
-                {epochInfo.bloodAttestPubkey ? (
-                  <>
-                    <span className="truncate font-mono text-[13px] text-bone">
-                      {short(epochInfo.bloodAttestPubkey, 8)}
-                    </span>
-                    <CopyHashButton value={epochInfo.bloodAttestPubkey} />
-                  </>
-                ) : (
-                  <span className="font-mono text-[12.5px] text-[#fbbf24]">
-                    Not pinned (offline)
-                  </span>
-                )}
+                <span className="truncate font-mono text-[13px] text-bone">
+                  {short(epochInfo.bloodAttestPubkey ?? BLOOD_MAINNET_ATTESTATION_PUBKEY, 8)}
+                </span>
+                <CopyHashButton
+                  value={epochInfo.bloodAttestPubkey ?? BLOOD_MAINNET_ATTESTATION_PUBKEY}
+                />
               </div>
             </div>
           </div>
         </ExplorerSection>
       )}
 
-      {/* Evil RPC Tamper Simulator — 4 Attack Controls */}
-      {tab !== "epoch" && (
+      {/* Real User-Visible Field Tamper Lab (only rendered when a live proof is loaded) */}
+      {tab !== "epoch" && cleanProof && activeProof && (
         <ExplorerSection
-          title="Evil RPC Tamper Simulator"
+          title="Real Field Tamper Lab"
           right={
             attack !== "none" ? (
               <span className="font-mono text-[12px] font-semibold text-down">
-                ACTIVE ATTACK: {mutatedMeta.field ?? attack}
-              </span>
-            ) : isOfflineSimulation ? (
-              <span className="font-mono text-[12px] font-semibold text-[#fbbf24]">
-                UNMODIFIED SIMULATION (SELF-SIGNED)
+                ACTIVE TAMPER: {mutatedMeta.field ?? attack}
               </span>
             ) : (
               <span className="font-mono text-[12px] font-semibold text-up">
@@ -2149,22 +2640,194 @@ export function VerifyRpcClient() {
           }
           bodyClassName="p-4"
         >
+          {/* Live inspected user-visible fields */}
+          <div className="mb-4 grid grid-cols-1 gap-px overflow-hidden rounded-[10px] border border-white/10 bg-white/10 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="bg-ink p-3">
+              <p className="text-[12px] text-white/55">Slot</p>
+              <p
+                className={`mt-1 font-mono text-[14px] font-semibold tabular-nums ${
+                  attack === "change_slot" ? "text-down" : "text-bone"
+                }`}
+              >
+                {count(Number(activeProof.slot))}
+              </p>
+            </div>
+            {activeProof.kind === "account" ? (
+              <>
+                <div className="bg-ink p-3">
+                  <p className="text-[12px] text-white/55">Lamports (SOL)</p>
+                  <p
+                    className={`mt-1 font-mono text-[14px] font-semibold tabular-nums ${
+                      attack === "change_lamports" ? "text-down" : "text-bone"
+                    }`}
+                  >
+                    {formatSolFromLamports(activeProof.lamports)}
+                  </p>
+                </div>
+                <div className="bg-ink p-3">
+                  <p className="text-[12px] text-white/55">Owner Program</p>
+                  <p
+                    className={`mt-1 truncate font-mono text-[12.5px] ${
+                      attack === "change_owner" ? "font-semibold text-down" : "text-bone"
+                    }`}
+                  >
+                    {typeof activeProof.owner === "string" ? short(activeProof.owner, 8) : "null"}
+                  </p>
+                </div>
+                <div className="bg-ink p-3">
+                  <p className="text-[12px] text-white/55">Account Hash (V2)</p>
+                  <p className="mt-1 truncate font-mono text-[12.5px] text-bone">
+                    {typeof activeProof.accountHash === "string"
+                      ? short(activeProof.accountHash, 8)
+                      : "—"}
+                  </p>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="bg-ink p-3">
+                  <p className="text-[12px] text-white/55">Blockhash</p>
+                  <p
+                    className={`mt-1 truncate font-mono text-[12.5px] ${
+                      attack === "change_blockhash" ? "font-semibold text-down" : "text-bone"
+                    }`}
+                  >
+                    {typeof (activeProof.lastBlockhash ?? activeProof.blockhash) === "string"
+                      ? short(String(activeProof.lastBlockhash ?? activeProof.blockhash), 8)
+                      : "—"}
+                  </p>
+                </div>
+                <div className="bg-ink p-3">
+                  <p className="text-[12px] text-white/55">Block ID</p>
+                  <p className="mt-1 truncate font-mono text-[12.5px] text-bone">
+                    {typeof activeProof.blockId === "string"
+                      ? short(activeProof.blockId, 8)
+                      : "—"}
+                  </p>
+                </div>
+                <div className="bg-ink p-3">
+                  <p className="text-[12px] text-white/55">
+                    {activeProof.kind === "tx" || activeProof.kind === "transaction"
+                      ? "Tx Signature"
+                      : "Leader Pubkey"}
+                  </p>
+                  <p
+                    className={`mt-1 truncate font-mono text-[12.5px] ${
+                      attack === "change_tx_signature" ? "font-semibold text-down" : "text-bone"
+                    }`}
+                  >
+                    {activeProof.kind === "tx" || activeProof.kind === "transaction"
+                      ? typeof activeProof.txSignature === "string"
+                        ? short(activeProof.txSignature, 8)
+                        : "—"
+                      : typeof (activeProof.leader ?? activeProof.leaderPubkey) === "string"
+                        ? short(String(activeProof.leader ?? activeProof.leaderPubkey), 8)
+                        : "—"}
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Real user-visible field tamper buttons */}
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {cleanProof.kind === "account" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setAttack("change_lamports")}
+                  className={`flex flex-col items-start rounded-[10px] border p-3.5 text-left transition-colors ${
+                    attack === "change_lamports"
+                      ? "border-blood bg-blood/20 text-bone"
+                      : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
+                  }`}
+                >
+                  <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
+                    Tamper 01
+                  </span>
+                  <span className="mt-1 text-[14px] font-semibold text-bone">
+                    Change lamports (+10,000 SOL)
+                  </span>
+                  <span className="mt-1 text-[12px] text-white/55">
+                    Inflate account balance to trigger account_commitment_v2 mismatch
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAttack("change_owner")}
+                  className={`flex flex-col items-start rounded-[10px] border p-3.5 text-left transition-colors ${
+                    attack === "change_owner"
+                      ? "border-blood bg-blood/20 text-bone"
+                      : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
+                  }`}
+                >
+                  <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
+                    Tamper 02
+                  </span>
+                  <span className="mt-1 text-[14px] font-semibold text-bone">Change owner</span>
+                  <span className="mt-1 text-[12px] text-white/55">
+                    Swap owning program pubkey to trigger receipt_payload_v2 mismatch
+                  </span>
+                </button>
+              </>
+            )}
+
             <button
               type="button"
-              onClick={() => setAttack("mutate_blockhash")}
+              onClick={() => setAttack("change_slot")}
               className={`flex flex-col items-start rounded-[10px] border p-3.5 text-left transition-colors ${
-                attack === "mutate_blockhash"
+                attack === "change_slot"
                   ? "border-blood bg-blood/20 text-bone"
                   : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
               }`}
             >
               <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
-                Attack 01
+                Tamper Slot
               </span>
-              <span className="mt-1 text-[14px] font-semibold text-bone">Mutate Blockhash</span>
+              <span className="mt-1 text-[14px] font-semibold text-bone">Change slot</span>
               <span className="mt-1 text-[12px] text-white/55">
-                Flip 1 bit in blockhash[12] to test shred leaf commitment
+                Increment slot to trigger shred_header_slot or receipt_payload_v2 mismatch
+              </span>
+            </button>
+
+            {(cleanProof.kind === "tx" || cleanProof.kind === "transaction") && (
+              <button
+                type="button"
+                onClick={() => setAttack("change_tx_signature")}
+                className={`flex flex-col items-start rounded-[10px] border p-3.5 text-left transition-colors ${
+                  attack === "change_tx_signature"
+                    ? "border-blood bg-blood/20 text-bone"
+                    : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
+                }`}
+              >
+                <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
+                  Tamper Tx
+                </span>
+                <span className="mt-1 text-[14px] font-semibold text-bone">
+                  Change tx signature
+                </span>
+                <span className="mt-1 text-[12px] text-white/55">
+                  Mutate claimed signature to trigger tx_signature_in_shred mismatch
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setAttack("change_blockhash")}
+              className={`flex flex-col items-start rounded-[10px] border p-3.5 text-left transition-colors ${
+                attack === "change_blockhash"
+                  ? "border-blood bg-blood/20 text-bone"
+                  : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
+              }`}
+            >
+              <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
+                Tamper Blockhash
+              </span>
+              <span className="mt-1 text-[14px] font-semibold text-bone">Change blockhash</span>
+              <span className="mt-1 text-[12px] text-white/55">
+                Mutate lastBlockhash to break authenticated tick shred commitment
               </span>
             </button>
 
@@ -2178,13 +2841,13 @@ export function VerifyRpcClient() {
               }`}
             >
               <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
-                Attack 02
+                Tamper Seal
               </span>
               <span className="mt-1 text-[14px] font-semibold text-bone">
                 Forge Leader Ed25519 Seal
               </span>
               <span className="mt-1 text-[12px] text-white/55">
-                Flip 1 bit in 64B validator FEC signature
+                Flip 1 bit in 64-byte validator FEC signature
               </span>
             </button>
 
@@ -2198,13 +2861,13 @@ export function VerifyRpcClient() {
               }`}
             >
               <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
-                Attack 03
+                Tamper Merkle
               </span>
               <span className="mt-1 text-[14px] font-semibold text-bone">
                 Corrupt block_id Merkle Branch
               </span>
               <span className="mt-1 text-[12px] text-white/55">
-                Flip 1 bit in 20B SOLANA_MERKLE_SHREDS_NODE sibling
+                Flip 1 bit in 20-byte SOLANA_MERKLE_SHREDS_NODE sibling
               </span>
             </button>
 
@@ -2218,32 +2881,19 @@ export function VerifyRpcClient() {
               }`}
             >
               <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-[#fbbf24]">
-                Boundary 04
+                Boundary Spec
               </span>
               <span className="mt-1 text-[14px] font-semibold text-bone">
                 Inspect SIMD-0215 AccountsLtHash Boundary
               </span>
               <span className="mt-1 text-[12px] text-white/55">
-                Why L1 accounts use Tier-2 receipts vs Light Poseidon proofs
+                Why L1 accounts use Tier-2 V2 receipts vs Light Poseidon proofs
               </span>
             </button>
           </div>
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/8 pt-3">
             <div className="flex flex-wrap items-center gap-2">
-              {tab === "account" && (
-                <button
-                  type="button"
-                  onClick={() => setAttack("tamper_account_receipt")}
-                  className={`inline-flex h-8 items-center rounded-[7px] border px-3 text-[12.5px] font-semibold transition-colors ${
-                    attack === "tamper_account_receipt"
-                      ? "border-blood bg-blood/20 text-bone"
-                      : "border-white/15 bg-white/[0.03] text-white/80 hover:border-blood/60 hover:text-white"
-                  }`}
-                >
-                  Spoof +1 SOL in Account Receipt
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setAttack("none")}
@@ -2252,30 +2902,19 @@ export function VerifyRpcClient() {
               >
                 Restore Clean Proof
               </button>
+              {mutatedMeta.description && (
+                <span className="font-mono text-[12px] text-down">{mutatedMeta.description}</span>
+              )}
             </div>
             {verdict && (
               <div className="flex items-center gap-2 font-mono text-[12.5px]">
                 {isLivePinnedVerified ? (
                   <ShieldCheck size={16} weight="bold" className="text-up" />
-                ) : isOfflineSimulation && verdict.valid ? (
-                  <ShieldWarning size={16} weight="bold" className="text-[#fbbf24]" />
                 ) : (
                   <ShieldWarning size={16} weight="bold" className="text-down" />
                 )}
-                <span
-                  className={
-                    isLivePinnedVerified
-                      ? "font-semibold text-up"
-                      : isOfflineSimulation && verdict.valid
-                        ? "font-semibold text-[#fbbf24]"
-                        : "font-semibold text-down"
-                  }
-                >
-                  {isLivePinnedVerified
-                    ? "PINNED AUTHORITY VERIFIED"
-                    : isOfflineSimulation && verdict.valid
-                      ? "OFFLINE SIMULATION ONLY — MATH INTACT"
-                      : "EVIL RPC REJECTED"}
+                <span className={isLivePinnedVerified ? "font-semibold text-up" : "font-semibold text-down"}>
+                  {isLivePinnedVerified ? "PINNED AUTHORITY VERIFIED" : "EVIL RPC REJECTED"}
                 </span>
                 <span className="tabular-nums text-white/50">· {verdict.totalMs.toFixed(2)} ms</span>
               </div>
@@ -2284,8 +2923,8 @@ export function VerifyRpcClient() {
         </ExplorerSection>
       )}
 
-      {/* Byte-by-Byte Verification Pipeline & Merkle Branch Trace */}
-      {tab !== "epoch" && activeArtifact && verdict && (
+      {/* Reconstructed Hash Mismatch Pipeline & Merkle Branch Trace */}
+      {tab !== "epoch" && activeProof && verdict && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <ExplorerSection
             title="WebCrypto Verification Pipeline"
@@ -2297,163 +2936,125 @@ export function VerifyRpcClient() {
             className="lg:col-span-7"
             bodyClassName="divide-y divide-white/8"
           >
-            {verdict.checks.map((chk, idx) => {
-              const isSelfSignedCheck = chk.detail.startsWith("UNTRUSTED_SELF_SIGNED");
-              const statusLabel = !chk.ok
-                ? "REJECTED"
-                : isSelfSignedCheck
-                  ? "SELF-SIGNED"
-                  : isOfflineSimulation
-                    ? "MATH OK (SIM)"
-                    : "PASS";
-              const statusTone = !chk.ok
-                ? "font-bold text-down"
-                : isOfflineSimulation || isSelfSignedCheck
-                  ? "font-bold text-[#fbbf24]"
-                  : "font-bold text-up";
-
-              return (
-                <div key={chk.name} className="px-4 py-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-baseline gap-2.5">
-                      <span className="font-mono text-[12px] tabular-nums text-white/40">
-                        0{idx + 1}
-                      </span>
-                      <span className="font-mono text-[13.5px] font-semibold text-bone">
-                        {chk.name}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-3 font-mono text-[12px] tabular-nums">
-                      <span className="text-white/50">{chk.elapsedMs.toFixed(2)} ms</span>
-                      <span className={statusTone}>{statusLabel}</span>
-                    </div>
+            {verdict.checks.map((chk, idx) => (
+              <div key={`${chk.name}-${idx}`} className="px-4 py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-baseline gap-2.5">
+                    <span className="font-mono text-[12px] tabular-nums text-white/40">
+                      {String(idx + 1).padStart(2, "0")}
+                    </span>
+                    <span className="font-mono text-[13.5px] font-semibold text-bone">
+                      {chk.name}
+                    </span>
                   </div>
-                  <p className="mt-1.5 pl-6 text-[12.5px] leading-relaxed text-white/65">
-                    {chk.detail}
-                  </p>
+                  <div className="flex items-center gap-3 font-mono text-[12px] tabular-nums">
+                    <span className="text-white/50">{chk.elapsedMs.toFixed(2)} ms</span>
+                    <span className={chk.ok ? "font-bold text-up" : "font-bold text-down"}>
+                      {chk.ok ? "PASS" : "REJECTED"}
+                    </span>
+                  </div>
                 </div>
-              );
-            })}
-
-            {/* Byte-level Hex Inspector highlighting exact 1-bit tamper */}
-            <div className="bg-ink/60 px-4 py-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/55">
-                  Inspected Byte Vector · {inspectedHex.label}
+                <p className="mt-1.5 pl-6 text-[12.5px] leading-relaxed text-white/65">
+                  {chk.detail}
                 </p>
-                {inspectedHex.highlightIdx !== null && (
-                  <span className="font-mono text-[12px] font-semibold text-down">
-                    1-bit tamper at byte[{inspectedHex.highlightIdx}]
-                  </span>
+                {!chk.ok && (chk.computed || chk.expected) && (
+                  <div className="mt-2 ml-6 space-y-1 rounded-[8px] border border-down/30 bg-down/[0.06] px-3 py-2 font-mono text-[12px]">
+                    {chk.computed && (
+                      <p className="truncate text-down">reconstructed: {chk.computed}</p>
+                    )}
+                    {chk.expected && (
+                      <p className="truncate text-white/75">claimed: {chk.expected}</p>
+                    )}
+                  </div>
                 )}
               </div>
-              <div className="mt-2.5 flex flex-wrap gap-1 font-mono text-[12px] tabular-nums">
-                {Array.from(inspectedHex.bytes).map((b, idx) => {
-                  const isMutated = inspectedHex.highlightIdx === idx;
-                  return (
+            ))}
+          </ExplorerSection>
+
+          {/* Right Column: Solana block_id 20B Merkle Path Walk */}
+          {activeAnchorBlock && (
+            <ExplorerSection
+              title="Solana block_id 20B Merkle Walk"
+              right={
+                <span className="font-mono text-[12px] text-white/55">
+                  FEC #{activeAnchorBlock.fecIndex ?? 0}
+                </span>
+              }
+              className="lg:col-span-5"
+              bodyClassName="divide-y divide-white/8"
+            >
+              {typeof (activeAnchorBlock.leader ?? activeAnchorBlock.leaderPubkey) === "string" && (
+                <div className="px-4 py-3">
+                  <p className="text-[12px] text-white/55">Leader Authority Pubkey (Ed25519)</p>
+                  <div className="mt-1 flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[12.5px] text-bone">
+                      {String(activeAnchorBlock.leader ?? activeAnchorBlock.leaderPubkey)}
+                    </span>
+                    <CopyHashButton
+                      value={String(activeAnchorBlock.leader ?? activeAnchorBlock.leaderPubkey)}
+                    />
+                  </div>
+                </div>
+              )}
+              {typeof activeAnchorBlock.fecRoot === "string" && (
+                <div className="px-4 py-3">
+                  <p className="text-[12px] text-white/55">Signed FEC Root (32B leaf)</p>
+                  <div className="mt-1 flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[12.5px] text-bone">
+                      {activeAnchorBlock.fecRoot}
+                    </span>
+                    <CopyHashButton value={activeAnchorBlock.fecRoot} />
+                  </div>
+                </div>
+              )}
+
+              {verdict.branchTrace.map((st) => (
+                <div key={st.step} className="px-4 py-2.5">
+                  <div className="flex items-center justify-between font-mono text-[12px]">
+                    <span className="text-white/55">
+                      Level {st.step} · node is {st.side} child
+                    </span>
+                    <span className="text-white/45">20B sibling</span>
+                  </div>
+                  <p className="mt-1 truncate font-mono text-[12px] text-white/75">
+                    sib: {st.sibling20BHex}
+                  </p>
+                  <p className="truncate font-mono text-[12px] text-accent">
+                    out: {st.parentHashHex.slice(0, 40)}…
+                  </p>
+                </div>
+              ))}
+
+              {verdict.expectedBlockIdBase58 && (
+                <div className="bg-ink/60 px-4 py-3">
+                  <div className="flex items-center justify-between">
+                    <p className="text-[12px] text-white/55">Computed vs Expected block_id</p>
                     <span
-                      key={idx}
-                      title={`byte[${idx}] = 0x${b.toString(16).padStart(2, "0")}`}
-                      className={`px-1 py-0.5 ${
-                        isMutated
-                          ? "bg-blood font-bold text-white"
-                          : "bg-white/[0.03] text-white/75"
+                      className={`font-mono text-[12px] font-bold ${
+                        verdict.computedBlockIdBase58 === verdict.expectedBlockIdBase58
+                          ? "text-up"
+                          : "text-down"
                       }`}
                     >
-                      {b.toString(16).padStart(2, "0")}
+                      {verdict.computedBlockIdBase58 === verdict.expectedBlockIdBase58
+                        ? "EXACT MATCH"
+                        : "DIVERGED"}
                     </span>
-                  );
-                })}
-              </div>
-            </div>
-          </ExplorerSection>
-
-          {/* Right Column: block_id 20B Merkle Path Walk */}
-          <ExplorerSection
-            title="Solana block_id 20B Merkle Walk"
-            right={
-              <span className="font-mono text-[12px] text-white/55">
-                FEC #{activeArtifact.fecIndex} / {activeArtifact.fecSetCount}
-              </span>
-            }
-            className="lg:col-span-5"
-            bodyClassName="divide-y divide-white/8"
-          >
-            <div className="px-4 py-3">
-              <p
-                className={`text-[12px] ${
-                  isOfflineSimulation ? "font-semibold text-[#fbbf24]" : "text-white/55"
-                }`}
-              >
-                {isOfflineSimulation
-                  ? "Ephemeral Browser Keypair (UNTRUSTED — Simulation Only)"
-                  : "Pinned Leader Authority Pubkey (Ed25519)"}
-              </p>
-              <div className="mt-1 flex items-center justify-between gap-2">
-                <span className="truncate font-mono text-[12.5px] text-bone">
-                  {encodeBase58(activeArtifact.leaderPubkey)}
-                </span>
-                <CopyHashButton value={encodeBase58(activeArtifact.leaderPubkey)} />
-              </div>
-            </div>
-            <div className="px-4 py-3">
-              <p className="text-[12px] text-white/55">Signed FEC Root (32B leaf)</p>
-              <div className="mt-1 flex items-center justify-between gap-2">
-                <span className="truncate font-mono text-[12.5px] text-bone">
-                  {encodeBase58(activeArtifact.fecRoot)}
-                </span>
-                <CopyHashButton value={encodeBase58(activeArtifact.fecRoot)} />
-              </div>
-            </div>
-
-            {verdict.branchTrace.map((st) => (
-              <div key={st.step} className="px-4 py-2.5">
-                <div className="flex items-center justify-between font-mono text-[12px]">
-                  <span className="text-white/55">
-                    Level {st.step} · node is {st.side} child
-                  </span>
-                  <span className="text-white/45">20B sibling</span>
+                  </div>
+                  <p className="mt-1 truncate font-mono text-[12px] text-bone">
+                    got: {verdict.computedBlockIdBase58}
+                  </p>
+                  <p className="truncate font-mono text-[12px] text-white/55">
+                    exp: {verdict.expectedBlockIdBase58}
+                  </p>
                 </div>
-                <p className="mt-1 truncate font-mono text-[12px] text-white/75">
-                  sib: {st.sibling20BHex}
-                </p>
-                <p className="truncate font-mono text-[12px] text-accent">
-                  out: {st.parentHashHex.slice(0, 40)}…
-                </p>
-              </div>
-            ))}
-
-            <div className="bg-ink/60 px-4 py-3">
-              <div className="flex items-center justify-between">
-                <p className="text-[12px] text-white/55">Computed vs Expected block_id</p>
-                <span
-                  className={`font-mono text-[12px] font-bold ${
-                    verdict.computedBlockIdBase58 === verdict.expectedBlockIdBase58
-                      ? isOfflineSimulation
-                        ? "text-[#fbbf24]"
-                        : "text-up"
-                      : "text-down"
-                  }`}
-                >
-                  {verdict.computedBlockIdBase58 === verdict.expectedBlockIdBase58
-                    ? isOfflineSimulation
-                      ? "SIM MATH MATCH"
-                      : "EXACT MATCH"
-                    : "DIVERGED"}
-                </span>
-              </div>
-              <p className="mt-1 truncate font-mono text-[12px] text-bone">
-                got: {verdict.computedBlockIdBase58}
-              </p>
-              <p className="truncate font-mono text-[12px] text-white/55">
-                exp: {verdict.expectedBlockIdBase58}
-              </p>
-            </div>
-          </ExplorerSection>
+              )}
+            </ExplorerSection>
+          )}
         </div>
       )}
 
-      {/* Brutally Honest Cryptographic Boundary Table (Tier 1 vs Tier 2 + SIMD-0215 AccountsLtHash) */}
+      {/* Cryptographic Boundary Table (Tier 1 vs Tier 2 + SIMD-0215 AccountsLtHash) */}
       <div ref={boundaryRef}>
         <ExplorerSection
           title="Cryptographic Boundary: Tier 1 L1 Proofs vs. Tier 2 Fraud-Provable Attestations"
@@ -2482,9 +3083,9 @@ export function VerifyRpcClient() {
                   </td>
                   <td className="px-4 py-3 text-bone">Block &amp; Tx inclusion</td>
                   <td className="px-4 py-3 font-mono text-[12px] text-white/75">
-                    Pinned Leader Ed25519 FEC seal + 20B SOLANA_MERKLE_SHREDS_NODE block_id branch
+                    Pinned Leader Ed25519 FEC seal + authenticated raw shred + 20B block_id branch
                   </td>
-                  <td className="px-4 py-3 font-mono tabular-nums text-white/75">O(log N) ~400 B</td>
+                  <td className="px-4 py-3 font-mono tabular-nums text-white/75">~1.5 KB</td>
                   <td className="px-4 py-3 text-up">Pinned L1 leader / epoch schedule</td>
                 </tr>
                 <tr>
@@ -2504,11 +3105,11 @@ export function VerifyRpcClient() {
                   </td>
                   <td className="px-4 py-3 text-bone">Raw L1 getAccountInfo / getBalance</td>
                   <td className="px-4 py-3 font-mono text-[12px] text-white/75">
-                    Pinned Blood Ed25519 receipt (BLOOD_ATTEST_V1) binding slot, block_id, bank_hash, lthash
+                    Pinned Blood Ed25519 V2 receipt (BLOOD_ACCOUNT_STATE_V2 + BLOOD_PROOF_RECEIPT_V2)
                   </td>
-                  <td className="px-4 py-3 font-mono tabular-nums text-white/75">228 B + 64 B sig</td>
+                  <td className="px-4 py-3 font-mono tabular-nums text-white/75">241 B + 64 B sig</td>
                   <td className="px-4 py-3 text-[#fbbf24]">
-                    Non-repudiable fraud proof (NOT sublinear L1 state proof)
+                    Non-repudiable fraud proof (pinned {short(BLOOD_MAINNET_ATTESTATION_PUBKEY, 6)})
                   </td>
                 </tr>
               </tbody>
@@ -2527,7 +3128,11 @@ export function VerifyRpcClient() {
             all ~1.25B other accounts (<code className="font-mono text-[12px] text-bone">O(N)</code>).
             Blood refuses to fake a Merkle proof for raw L1 accounts: raw L1 reads carry a signed
             Tier-2 <code className="font-mono text-[12px] text-[#fbbf24]">FRAUD_PROVABLE_ATTESTATION</code>{" "}
-            receipt, while Light Protocol compressed accounts on{" "}
+            V2 receipt pinned to{" "}
+            <code className="font-mono text-[12px] text-bone">
+              {BLOOD_MAINNET_ATTESTATION_PUBKEY}
+            </code>
+            , while Light Protocol compressed accounts on{" "}
             <Link href="/zk" className="font-semibold text-accent hover:underline">
               /zk
             </Link>{" "}

@@ -49,6 +49,8 @@ pub struct Block {
     have: Vec<u32>
     closes: Vec<bool>
     data: Vec<Vec<u8>>
+    raw_leaves: Vec<Vec<u8>>
+    raw_branches: Vec<Vec<u8>>
     fec: Vec<Option<FecSet>>
     set_fec_recovered: Vec<bool>
     fec_recovered: u64
@@ -70,6 +72,8 @@ pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block {
         have: []
         closes: []
         data: []
+        raw_leaves: []
+        raw_branches: []
         fec: []
         set_fec_recovered: []
         fec_recovered: 0
@@ -133,6 +137,167 @@ pub fn BlockProofArtifact.verify_seals(p: BlockProofArtifact) -> bool {
     true
 }
 
+/// One 21-byte step in a 20-byte-truncated Solana shred Merkle inclusion branch:
+/// `is_right == 1` hashes `tree_node(cur, sibling)`, `is_right == 0` hashes `tree_node(sibling, cur)`.
+@derive(Copy, Eq)
+pub struct ShredBranchStep {
+    is_right: u8
+    sibling: [u8; 20]
+}
+
+/// One authenticated data shred leaf (`bytes[64..proof]`) paired with its FEC root, leader seal,
+/// and 20-byte-truncated Merkle sibling branch up to `fec_root`.
+pub struct ShredProofRecord {
+    fec_set_index: u32
+    shred_index_in_set: u32
+    fec_root: [u8; 32]
+    fec_seal: [u8; 64]
+    branch: Vec<ShredBranchStep>
+    shred_bytes: Vec<u8>
+}
+
+/// Authenticated raw tick shred + non-empty data shreds captured before `Block.let_go()`
+/// for `TAP_TYPE_BLOCK_SHREDS = 7` Tier-1 L1 blockhash and transaction inclusion proofs.
+pub struct BlockShredsArtifact {
+    slot: u64
+    tick_fec_set_index: u32
+    tick_shred_index_in_set: u32
+    blockhash_offset: u32
+    tick_shred_bytes: Vec<u8>
+    tick_branch: Vec<ShredBranchStep>
+    data_shreds: Vec<ShredProofRecord>
+}
+
+priv fn step20_of(bytes: [u8]) -> [u8; 20] requires bytes.len >= 20 {
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20 { out[i] = bytes[i] }
+    out
+}
+
+/// Builds a packed `[is_right(1) | sibling(20)]*` Merkle inclusion branch matching `merkle_root_of_leaves`.
+priv fn merkle_branch_packed(leaves: Vec<[u8; 32]>, leaf_index: u64) -> Vec<u8> {
+    if leaves.is_empty() || leaf_index >= leaves.len() { return [] }
+    let level: Vec<[u8; 32]> = Vec.with_capacity(leaves.len())
+    for l in leaves { level.push(l) }
+    let out: Vec<u8> = Vec.with_capacity(STEPS * 21)
+    let idx = leaf_index
+    while level.len() > 1 {
+        let is_left = (idx & 1) == 0
+        let sib_idx = if is_left {
+            if idx + 1 < level.len() { idx + 1 } else { idx }
+        } else {
+            idx - 1
+        }
+        out.push(if is_left { 1u8 } else { 0u8 })
+        out.push_bytes(level[sib_idx][0..STEP])
+        let above: Vec<[u8; 32]> = Vec.with_capacity(level.len() / 2 + 1)
+        let i: u64 = 0
+        while i < level.len() {
+            above.push(tree_node(level[i], if i + 1 < level.len() { level[i + 1] } else { level[i] }))
+            i += 2
+        }
+        level = move above
+        idx >>= 1
+    }
+    out
+}
+
+/// Unpacks `[is_right(1) | sibling(20)]*` bytes into `Vec<ShredBranchStep>`.
+priv fn decode_packed_branch(packed: [u8]) -> Vec<ShredBranchStep> {
+    if packed.is_empty() || packed.len() % 21 != 0 { return [] }
+    let count = packed.len() / 21
+    let out: Vec<ShredBranchStep> = Vec.with_capacity(count)
+    for k in 0..count {
+        let off = k * 21
+        out.push(ShredBranchStep {
+            is_right: packed[off]
+            sibling: step20_of(packed[off + 1..off + 21])
+        })
+    }
+    out
+}
+
+/// Verifies a 20-byte-truncated Solana shred Merkle branch from `shred_leaf_hash(shred_bytes)` to `expected_root`.
+pub fn verify_shred_branch(shred_bytes: [u8], branch: Vec<ShredBranchStep>, expected_root: [u8; 32]) -> bool {
+    if shred_bytes.is_empty() || branch.is_empty() { return false }
+    let cur = shred_leaf_hash(shred_bytes)
+    for i in 0..branch.len() {
+        let st = branch[i]
+        cur = if st.is_right != 0 {
+            tree_node(cur, st.sibling)
+        } else {
+            tree_node(st.sibling, cur)
+        }
+    }
+    cur == expected_root
+}
+
+/// Captures the raw authenticated tick shred (committing header `slot` + `last_blockhash`)
+/// and all non-empty data shreds (committing every tx signature, including signatures split
+/// across consecutive shreds) with their 20-byte Merkle sibling branches prior to `Block.let_go()`.
+pub fn Block.shreds_artifact(b: Block, x: Reading) -> Option<BlockShredsArtifact> {
+    if !b.ended || b.roots.is_empty() || b.roots.len() != b.seals.len() { return .None }
+    let tick_set = b.roots.len() - 1
+    let tick_idx = tick_set * SET_SIZE
+    if tick_idx >= b.raw_leaves.len() || tick_idx >= b.raw_branches.len() { return .None }
+    let tick_bytes = b.raw_leaves[tick_idx]
+    let tick_branch = decode_packed_branch(b.raw_branches[tick_idx])
+    // In `bytes[64..proof]`: header is 24 bytes (`DATA_AT - SEAL_LEN`), then tick bincode is
+    // `entry_count(8) | num_hashes(8) | last_blockhash(32) | tx_count(8)` => offset 24 + 16 = 40.
+    let bh_off: u64 = (DATA_AT - SEAL_LEN) + 16
+    if tick_bytes.len() < bh_off + 32 || tick_branch.is_empty() { return .None }
+    if std.bytes.load_u64_le(tick_bytes, 1) != b.slot { return .None }
+    if !tick_bytes[bh_off..bh_off + 32].eq(x.last) { return .None }
+
+    let data_shreds: Vec<ShredProofRecord> = []
+    for set in 0..tick_set {
+        let fec_root = b.roots[set]
+        let fec_seal = b.seals[set]
+        for place in 0..SET_SIZE {
+            let idx = set * SET_SIZE + place
+            if idx >= b.data.len() || b.data[idx].is_empty() { continue }
+            if idx >= b.raw_leaves.len() || b.raw_leaves[idx].is_empty() || b.raw_branches[idx].is_empty() { continue }
+            let branch = decode_packed_branch(b.raw_branches[idx])
+            if branch.is_empty() { continue }
+            data_shreds.push(ShredProofRecord {
+                fec_set_index: set.to_u32()
+                shred_index_in_set: place.to_u32()
+                fec_root
+                fec_seal
+                branch: move branch
+                shred_bytes: b.raw_leaves[idx].clone()
+            })
+        }
+    }
+    .Some(BlockShredsArtifact {
+        slot: b.slot
+        tick_fec_set_index: tick_set.to_u32()
+        tick_shred_index_in_set: 0u32
+        blockhash_offset: bh_off.to_u32()
+        tick_shred_bytes: tick_bytes.clone()
+        tick_branch: move tick_branch
+        data_shreds: move data_shreds
+    })
+}
+
+/// Independently verifies that the tick shred commits `s.slot` and `expected_blockhash` into
+/// `expected_tick_root`, and that every included data shred hashes through its Merkle branch
+/// to a leader-signed `fec_root`.
+pub fn BlockShredsArtifact.verify(s: BlockShredsArtifact, leader: [u8; 32], expected_blockhash: [u8; 32], expected_tick_root: [u8; 32]) -> bool {
+    let off = s.blockhash_offset.to_u64()
+    if s.tick_shred_bytes.len() < 24 || off + 32 > s.tick_shred_bytes.len() { return false }
+    if std.bytes.load_u64_le(s.tick_shred_bytes, 1) != s.slot { return false }
+    if !s.tick_shred_bytes[off..off + 32].eq(expected_blockhash) { return false }
+    if !verify_shred_branch(s.tick_shred_bytes, s.tick_branch, expected_tick_root) { return false }
+    for i in 0..s.data_shreds.len() {
+        let rec = s.data_shreds[i]
+        if rec.shred_bytes.len() < 24 || std.bytes.load_u64_le(rec.shred_bytes, 1) != s.slot { return false }
+        if !is_signed_by(leader, rec.fec_root, rec.fec_seal) { return false }
+        if !verify_shred_branch(rec.shred_bytes, rec.branch, rec.fec_root) { return false }
+    }
+    true
+}
+
 /// How many shreds we know the block has, in or not.
 pub fn Block.size(b: Block) -> u64 { b.have.len() * SET_SIZE }
 
@@ -142,7 +307,18 @@ pub fn Block.is_whole(b: Block) -> bool { b.ended && b.missing == 0 }
 /// Gives the bytes back. What is left says which shreds came in.
 pub fn Block.let_go(mut b: Block) {
     b.data = []
+    b.raw_leaves = []
+    b.raw_branches = []
     b.fec = []
+}
+
+/// Whether FEC set `set` already holds coding shred `pos`.
+pub fn Block.has_coding_pos(b: Block, set: u64, pos: u64) -> bool {
+    if set >= b.fec.len() || pos >= FEC_MAX_CODING { return false }
+    match b.fec[set] {
+        .Some(fs) => (fs.coding_have & (1u32 << pos.to_u32())) != 0,
+        .None => false,
+    }
 }
 
 pub fn Block.has(b: Block, index: u64) -> bool {
@@ -240,19 +416,29 @@ priv fn Block.ensure_set(mut b: Block, set: u64) {
         b.closes.push(false)
         b.fec.push(.None)
         b.set_fec_recovered.push(false)
-        for _ in 0..SET_SIZE { b.data.push([]) }
+        for _ in 0..SET_SIZE {
+            b.data.push([])
+            b.raw_leaves.push([])
+            b.raw_branches.push([])
+        }
         b.missing += SET_SIZE
     }
 }
 
 /// Lets a data shred in using an optional caller-held `FecCache` (borrowed, zero copy).
 pub fn Block.take_cached(mut b: Block, s: Shred, bytes: [u8], cache: FecCache) -> Taken {
+    b.take_cached_verified(s, bytes, cache, false)
+}
+
+/// Lets a data shred in, skipping duplicate Ed25519 verification on set open when the caller
+/// (`tvu_place_or_open`) has already verified `is_signed_by(b.maker, s.root, seal_of(bytes))`.
+pub fn Block.take_cached_verified(mut b: Block, s: Shred, bytes: [u8], cache: FecCache, seal_verified: bool) -> Taken {
     if s.slot != b.slot { return .Wrong }
     let set = s.index / SET_SIZE
     let opens = set >= b.have.len() || (b.have[set] == 0 && b.fec[set] is .None)
     if opens {
         if b.ended && set >= b.have.len() { return .Wrong }
-        if !is_signed_by(b.maker, s.root, seal_of(bytes)) { return .Wrong }
+        if !seal_verified && !is_signed_by(b.maker, s.root, seal_of(bytes)) { return .Wrong }
     } else {
         if s.root != b.roots[set] || s.chained != b.links[set] { return .Wrong }
         if b.has(s.index) { return .Known }
@@ -270,6 +456,18 @@ pub fn Block.take_cached(mut b: Block, s: Shred, bytes: [u8], cache: FecCache) -
     if s.ends_part { b.closes[set] = true }
     if s.ends_block { b.ended = true }
     b.data[s.index] = bytes[DATA_AT..s.end].to_vec()
+    if data_shred_proof_offset(bytes[SEAL_LEN]) is .Some(proof_off) {
+        if proof_off + STEPS * STEP <= bytes.len() {
+            b.raw_leaves[s.index] = bytes[SEAL_LEN..proof_off].to_vec()
+            let packed: Vec<u8> = Vec.with_capacity(STEPS * 21)
+            for step in 0..STEPS {
+                let at = proof_off + step * STEP
+                packed.push(if ((place >> step) & 1) == 0 { 1u8 } else { 0u8 })
+                packed.push_bytes(bytes[at..at + STEP])
+            }
+            b.raw_branches[s.index] = move packed
+        }
+    }
 
     // Release FEC scratchpad immediately when set is complete; otherwise retain erasure shard.
     if b.set_complete(set) {
@@ -311,6 +509,12 @@ pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
 /// Lets a Merkle-authenticated Reed-Solomon coding shred (`0x66` / `0x76`) in using a reusable
 /// `FecCache` and triggers immediate GF(2^8) erasure recovery once `data + coding >= 32`.
 pub fn Block.take_coding_cached(mut b: Block, cs: CodingShred, bytes: [u8], cache: FecCache) -> (Taken, u64) {
+    b.take_coding_cached_verified(cs, bytes, cache, false)
+}
+
+/// Lets a coding shred in, skipping duplicate Ed25519 verification on set open when the caller
+/// (`tvu_place_or_open`) has already verified `is_signed_by(b.maker, cs.root, seal_of(bytes))`.
+pub fn Block.take_coding_cached_verified(mut b: Block, cs: CodingShred, bytes: [u8], cache: FecCache, seal_verified: bool) -> (Taken, u64) {
     if cs.slot != b.slot || cs.num_data != SET_SIZE || cs.num_coding == 0 || cs.num_coding > FEC_MAX_CODING {
         return (.Wrong, 0)
     }
@@ -319,7 +523,7 @@ pub fn Block.take_coding_cached(mut b: Block, cs: CodingShred, bytes: [u8], cach
     let opens = set >= b.have.len() || (b.have[set] == 0 && b.fec[set] is .None)
     if opens {
         if b.ended && set >= b.have.len() { return (.Wrong, 0) }
-        if !is_signed_by(b.maker, cs.root, seal_of(bytes)) { return (.Wrong, 0) }
+        if !seal_verified && !is_signed_by(b.maker, cs.root, seal_of(bytes)) { return (.Wrong, 0) }
     } else {
         if cs.root != b.roots[set] || cs.chained != b.links[set] { return (.Wrong, 0) }
     }
@@ -497,6 +701,11 @@ priv fn Block.try_recover_set(mut b: Block, set: u64, cache: FecCache) -> u64 {
         let idx = set * SET_SIZE + i
         let data_len = s.end - DATA_AT
         b.data[idx] = shards[i][(DATA_AT - SEAL_LEN)..(DATA_AT - SEAL_LEN + data_len)].to_vec()
+        let leaf_raw: Vec<u8> = Vec.with_capacity(shards[i].len() + 32)
+        leaf_raw.push_bytes(shards[i])
+        leaf_raw.push_bytes(chained)
+        b.raw_leaves[idx] = move leaf_raw
+        b.raw_branches[idx] = merkle_branch_packed(leaves, i)
         let bit = 1u32 << i.to_u32()
         b.have[set] |= bit
         rec_mask |= bit

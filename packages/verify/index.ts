@@ -1,23 +1,26 @@
 /**
- * @bloodclient/verify — Zero-dependency Browser & Node 24+ Cryptographic Verifier SDK.
+ * @bloodclient/verify — Zero-dependency Browser & Node 22+/24+ Cryptographic Verifier SDK.
  *
  * Uses strictly standard WebCrypto (`crypto.subtle` SHA-256 + Ed25519) and a pure
- * Base58/Hex codec. Zero npm dependencies.
+ * Base58/Hex/Base64 codec. Zero npm dependencies.
  *
- * Cryptographic honesty model:
- * - Tier 1 (`L1_CRYPTOGRAPHIC_PROOF`): Block commitment (`block_id` 20-byte-truncated
- *   SHA-256 Merkle tree matching `node/shred.blood` + leader Ed25519 FEC seal +
- *   blockhash/transaction shred leaf commitment).
- * - Tier 1 (`L1_POSEIDON_MERKLE_PROOF`): Light Protocol compressed accounts with
- *   canonical V2 BN254 Poseidon Merkle path + BN254 Groth16 validity proof.
- * - Tier 2 (`FRAUD_PROVABLE_ATTESTATION`): Raw L1 Solana account reads. SIMD-0215
- *   `AccountsLtHash` is a flat 2,048-byte additive homomorphic lattice hash over all
- *   live accounts and does NOT provide a sublinear account inclusion proof; instead,
- *   Blood signs a non-repudiable Ed25519 receipt binding the account to `(slot, block_id,
- *   bank_hash, lthash_checksum)`.
+ * Cryptographic honesty & fail-closed security model:
+ * - Tier 1 (`L1_CRYPTOGRAPHIC_PROOF`): Block & transaction proofs anchored to leader-signed
+ *   FEC roots, 20-byte-truncated SHA-256 `block_id` Merkle trees (`node/shred.blood`), AND
+ *   mandatory authenticated raw Solana Merkle data shreds (`shredLeaf` / `txShredLeaves`).
+ *   Slot, blockhash, and transaction signatures are verified directly inside Merkle-hashed
+ *   shred bytes — never taken on faith from JSON.
+ * - Tier 1 (`L1_POSEIDON_MERKLE_PROOF`): Light Protocol compressed accounts with canonical
+ *   V2 BN254 Poseidon Merkle path + 128B BN254 Groth16 proof + pinned on-chain roots.
+ * - Tier 2 (`FRAUD_PROVABLE_ATTESTATION`): Raw L1 Solana account reads. Reconstructs BOTH
+ *   `BLOOD_ACCOUNT_STATE_V2` (`accountHash`) and `BLOOD_PROOF_RECEIPT_V2` (`payloadHash`)
+ *   from the proof's own user-visible fields and verifies the pinned Blood Ed25519 signature
+ *   over the rebuilt digest. Every top-level field outside `unverified` is cryptographically
+ *   bound; any unknown or tampered signed field fails closed (`valid: false`).
  */
 
 export type BytesInput = Uint8Array | string;
+export type U64Input = bigint | number | string;
 
 export type BloodProofTier =
   | "L1_CRYPTOGRAPHIC_PROOF"
@@ -30,6 +33,9 @@ export const PROOF_TIERS = {
   FRAUD_PROVABLE_ATTESTATION: "FRAUD_PROVABLE_ATTESTATION",
 } as const;
 
+/** Official pinned Blood Client Mainnet Ed25519 attestation public key for Tier-2 receipts. */
+export const BLOOD_MAINNET_ATTESTATION_PUBKEY = "5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm";
+
 /** Exact Solana shred leaf hash prefix matching `node/shred.blood`. */
 export const SOLANA_MERKLE_SHREDS_LEAF_PREFIX = "\x00SOLANA_MERKLE_SHREDS_LEAF";
 
@@ -39,18 +45,37 @@ export const SOLANA_MERKLE_SHREDS_NODE_PREFIX = "\x01SOLANA_MERKLE_SHREDS_NODE";
 /** Solana 20-byte truncated Merkle branch step size (`STEP = 20` in `node/shred.blood`). */
 export const MERKLE_STEP_BYTES = 20;
 
-/** Canonical domain separator for Tier-2 non-repudiable Blood account receipts. */
-export const ATTESTATION_RECEIPT_DOMAIN = "BLOOD_ATTEST_V1";
+/** Canonical domain prefix for V2 full-field account state commitments (`state/src/proof.rs`). */
+export const ACCOUNT_STATE_V2_DOMAIN = "BLOOD_ACCOUNT_STATE_V2";
+
+/** Canonical domain prefix for V2 non-repudiable Blood account receipts (`state/src/proof.rs`). */
+export const PROOF_RECEIPT_V2_DOMAIN = "BLOOD_PROOF_RECEIPT_V2";
+
+/** Solana Chained Merkle data shred wire size & header offsets (`node/shred.blood`). */
+export const SOLANA_DATA_SHRED_SIZE = 1203;
+export const SOLANA_SHRED_SEAL_LEN = 64;
+export const SOLANA_DATA_SHRED_HEADER_LEN = 88;
+export const SOLANA_FEC_SET_DATA_SHREDS = 32;
+
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+const EMPTY_SHA256_HEX = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 const TEXT_ENCODER = new TextEncoder();
 const LEAF_PREFIX_BYTES = TEXT_ENCODER.encode(SOLANA_MERKLE_SHREDS_LEAF_PREFIX);
 const NODE_PREFIX_BYTES = TEXT_ENCODER.encode(SOLANA_MERKLE_SHREDS_NODE_PREFIX);
-const ATTEST_DOMAIN_BYTES = TEXT_ENCODER.encode(ATTESTATION_RECEIPT_DOMAIN);
+const ACCOUNT_STATE_V2_BYTES = TEXT_ENCODER.encode(ACCOUNT_STATE_V2_DOMAIN);
+const PROOF_RECEIPT_V2_BYTES = TEXT_ENCODER.encode(PROOF_RECEIPT_V2_DOMAIN);
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE58_MAP = new Int8Array(128).fill(-1);
 for (let i = 0; i < BASE58_ALPHABET.length; i += 1) {
   BASE58_MAP[BASE58_ALPHABET.charCodeAt(i)] = i;
+}
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_MAP = new Int8Array(128).fill(-1);
+for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+  BASE64_MAP[BASE64_ALPHABET.charCodeAt(i)] = i;
 }
 
 const HEX_CHARS = "0123456789abcdef";
@@ -93,11 +118,35 @@ function concatBytes(...chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> 
   return out;
 }
 
-function writeU64LE(buf: Uint8Array, offset: number, value: bigint | number): void {
-  const v = typeof value === "bigint" ? value : BigInt(Math.trunc(value));
-  if (v < 0n || v > 0xffff_ffff_ffff_ffffn) {
-    throw new Error(`u64 value out of range: ${String(value)}`);
+function parseU64(value: unknown, label: string): bigint {
+  if (typeof value === "bigint") {
+    if (value < 0n || value > MAX_U64) {
+      throw new Error(`${label} out of u64 range: ${value.toString()}`);
+    }
+    return value;
   }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`${label} must be a non-negative safe integer (use decimal string or bigint above MAX_SAFE_INTEGER)`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^(0|[1-9][0-9]*)$/.test(trimmed)) {
+      throw new Error(`${label} must be a canonical unsigned decimal integer string`);
+    }
+    const parsed = BigInt(trimmed);
+    if (parsed < 0n || parsed > MAX_U64) {
+      throw new Error(`${label} out of u64 range: ${trimmed}`);
+    }
+    return parsed;
+  }
+  throw new Error(`${label} must be a u64 (bigint, safe integer, or decimal string)`);
+}
+
+function writeU64LE(buf: Uint8Array, offset: number, value: U64Input): void {
+  const v = parseU64(value, "u64");
   let cur = v;
   for (let i = 0; i < 8; i += 1) {
     buf[offset + i] = Number(cur & 0xffn);
@@ -115,8 +164,47 @@ function writeU32LE(buf: Uint8Array, offset: number, value: number): void {
   buf[offset + 3] = (value >>> 24) & 0xff;
 }
 
+function readU16LE(buf: Uint8Array, offset: number): number {
+  return buf[offset] | (buf[offset + 1] << 8);
+}
+
+function readU32LE(buf: Uint8Array, offset: number): number {
+  return (
+    (buf[offset] |
+      (buf[offset + 1] << 8) |
+      (buf[offset + 2] << 16) |
+      (buf[offset + 3] << 24)) >>>
+    0
+  );
+}
+
+function readU64LE(buf: Uint8Array, offset: number): bigint {
+  let out = 0n;
+  for (let i = 7; i >= 0; i -= 1) {
+    out = (out << 8n) | BigInt(buf[offset + i]);
+  }
+  return out;
+}
+
+function isAllZero(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function findUnknownKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string[] {
+  const unknown: string[] = [];
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      unknown.push(key);
+    }
+  }
+  return unknown;
+}
+
 // ============================================================================
-// Pure Zero-Dependency Codecs (Base58 & Hex)
+// Pure Zero-Dependency Codecs (Base58, Hex, Base64)
 // ============================================================================
 
 /** Encodes raw bytes into canonical Solana Base58. */
@@ -187,6 +275,54 @@ export function decodeHex(hex: string): Uint8Array {
   return out;
 }
 
+/** Encodes raw bytes into standard Base64 without external dependencies. */
+export function encodeBase64(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.byteLength;
+    const has2 = i + 2 < bytes.byteLength;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    const trip = (b0 << 16) | (b1 << 8) | b2;
+    out += BASE64_ALPHABET[(trip >>> 18) & 0x3f];
+    out += BASE64_ALPHABET[(trip >>> 12) & 0x3f];
+    out += has1 ? BASE64_ALPHABET[(trip >>> 6) & 0x3f] : "=";
+    out += has2 ? BASE64_ALPHABET[trip & 0x3f] : "=";
+  }
+  return out;
+}
+
+/** Decodes standard Base64 into raw bytes without external dependencies. */
+export function decodeBase64(b64: string): Uint8Array {
+  const clean = b64.trim();
+  if (clean.length === 0 || clean.length % 4 !== 0) {
+    throw new Error("Invalid Base64 byte string.");
+  }
+  const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  const outLen = (clean.length / 4) * 3 - pad;
+  const out = new Uint8Array(outLen);
+  let outPos = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? BASE64_MAP[c0] : -1;
+    const v1 = c1 < 128 ? BASE64_MAP[c1] : -1;
+    const v2 = c2 === 61 ? 0 : c2 < 128 ? BASE64_MAP[c2] : -1;
+    const v3 = c3 === 61 ? 0 : c3 < 128 ? BASE64_MAP[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+      throw new Error("Invalid Base64 character.");
+    }
+    const trip = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (outPos < outLen) out[outPos++] = (trip >>> 16) & 0xff;
+    if (outPos < outLen) out[outPos++] = (trip >>> 8) & 0xff;
+    if (outPos < outLen) out[outPos++] = trip & 0xff;
+  }
+  return out;
+}
+
 /**
  * Normalizes a `Uint8Array`, `0x`-prefixed or exact-width hex string, or Base58 string
  * into raw bytes, optionally validating an exact byte length.
@@ -240,6 +376,138 @@ export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
 export async function sha256(data: Uint8Array): Promise<Uint8Array> {
   const digest = await getSubtle().digest("SHA-256", toBufferSource(data));
   return new Uint8Array(digest);
+}
+
+// ============================================================================
+// Solana Merkle Data Shred Parser (`node/shred.blood` parity)
+// ============================================================================
+
+export interface ParsedSolanaDataShred {
+  variant: number;
+  proofSteps: number;
+  proofOff: number;
+  chained: boolean;
+  maxDataEnd: number;
+  slot: bigint;
+  shredIndex: number;
+  shredIndexInSet: number;
+  fecSetIndex: number;
+  flags: number;
+  dataEnd: number;
+  /** Bytes `[0..64]`: leader Ed25519 signature over the FEC set root. */
+  headerSeal: Uint8Array;
+  /** Bytes `[64..proofOff]`: exact slice hashed by `SOLANA_MERKLE_SHREDS_LEAF`. */
+  leafPayload: Uint8Array;
+  /** Bytes `[88..dataEnd]`: clean entry payload bytes with header & trailer stripped. */
+  dataPayload: Uint8Array;
+  /** Bytes `[proofOff-32..proofOff]` for chained variants (`0x9*`/`0xb*`), else null. */
+  chainedRoot: Uint8Array | null;
+}
+
+/**
+ * Parses and validates a raw Solana Merkle data shred (`1203` bytes full wire shred or
+ * `proofOff` bytes trimmed shred) matching `node/shred.blood::read_shred` byte-for-byte.
+ */
+export function parseSolanaDataShred(raw: Uint8Array): ParsedSolanaDataShred {
+  if (!(raw instanceof Uint8Array) || raw.byteLength < SOLANA_DATA_SHRED_HEADER_LEN) {
+    throw new Error(`Truncated Solana data shred (${raw?.byteLength ?? 0} bytes).`);
+  }
+  const variant = raw[SOLANA_SHRED_SEAL_LEN];
+  const kindNibble = variant & 0xf0;
+  const proofSteps = variant & 0x0f;
+  let proofOff: number;
+  let chained: boolean;
+  if (kindNibble === 0x80) {
+    proofOff = SOLANA_DATA_SHRED_SIZE - proofSteps * MERKLE_STEP_BYTES;
+    chained = false;
+  } else if (kindNibble === 0x90) {
+    proofOff = SOLANA_DATA_SHRED_SIZE - proofSteps * MERKLE_STEP_BYTES;
+    chained = true;
+  } else if (kindNibble === 0xb0) {
+    proofOff = SOLANA_DATA_SHRED_SIZE - 64 - proofSteps * MERKLE_STEP_BYTES;
+    chained = true;
+  } else {
+    throw new Error(`Unsupported Solana Merkle data shred variant 0x${variant.toString(16)}.`);
+  }
+
+  const minProofOff = SOLANA_DATA_SHRED_HEADER_LEN + (chained ? 32 : 0);
+  if (proofOff < minProofOff) {
+    throw new Error(`Invalid shred proof offset ${proofOff} for variant 0x${variant.toString(16)}.`);
+  }
+  if (raw.byteLength !== SOLANA_DATA_SHRED_SIZE && raw.byteLength !== proofOff) {
+    throw new Error(
+      `Invalid Solana data shred length ${raw.byteLength} (expected ${SOLANA_DATA_SHRED_SIZE} or ${proofOff}).`,
+    );
+  }
+
+  const maxDataEnd = chained ? proofOff - 32 : proofOff;
+  const slot = readU64LE(raw, 65);
+  const shredIndex = readU32LE(raw, 73);
+  const fecSetIndex = readU32LE(raw, 79);
+  const flags = raw[85];
+  const dataEnd = readU16LE(raw, 86);
+
+  if (dataEnd < SOLANA_DATA_SHRED_HEADER_LEN || dataEnd > maxDataEnd) {
+    throw new Error(
+      `Shred data end ${dataEnd} out of bounds [${SOLANA_DATA_SHRED_HEADER_LEN}..${maxDataEnd}].`,
+    );
+  }
+  const shredIndexInSet = shredIndex % SOLANA_FEC_SET_DATA_SHREDS;
+  if (fecSetIndex !== shredIndex - shredIndexInSet) {
+    throw new Error(
+      `Shred header fecSetIndex ${fecSetIndex} inconsistent with shredIndex ${shredIndex}.`,
+    );
+  }
+
+  return {
+    variant,
+    proofSteps,
+    proofOff,
+    chained,
+    maxDataEnd,
+    slot,
+    shredIndex,
+    shredIndexInSet,
+    fecSetIndex,
+    flags,
+    dataEnd,
+    headerSeal: raw.subarray(0, SOLANA_SHRED_SEAL_LEN),
+    leafPayload: raw.subarray(SOLANA_SHRED_SEAL_LEN, proofOff),
+    dataPayload: raw.subarray(SOLANA_DATA_SHRED_HEADER_LEN, dataEnd),
+    chainedRoot: chained ? raw.subarray(proofOff - 32, proofOff) : null,
+  };
+}
+
+function decodeRawShredInput(leaf: {
+  shredBytesHex?: string;
+  shredBytesBase64?: string;
+  shredPayload?: BytesInput;
+}): Uint8Array {
+  let raw: Uint8Array | null = null;
+  if (leaf.shredBytesHex !== undefined) {
+    raw = decodeHex(leaf.shredBytesHex);
+  }
+  if (leaf.shredBytesBase64 !== undefined) {
+    const b64Bytes = decodeBase64(leaf.shredBytesBase64);
+    if (raw !== null && !constantTimeEqual(raw, b64Bytes)) {
+      throw new Error("shredBytesHex and shredBytesBase64 disagree.");
+    }
+    raw = b64Bytes;
+  }
+  if (leaf.shredPayload !== undefined) {
+    const payloadBytes =
+      leaf.shredPayload instanceof Uint8Array
+        ? leaf.shredPayload
+        : decodeHex(leaf.shredPayload);
+    if (raw !== null && !constantTimeEqual(raw, payloadBytes)) {
+      throw new Error("shredPayload disagrees with shredBytesHex/shredBytesBase64.");
+    }
+    raw = payloadBytes;
+  }
+  if (raw === null) {
+    throw new Error("Missing raw shred bytes (shredBytesHex / shredBytesBase64 / shredPayload).");
+  }
+  return raw;
 }
 
 // ============================================================================
@@ -323,8 +591,7 @@ export interface ExtractedBlockIdBranch {
 
 /**
  * Builds the `block_id` tree and extracts the exact 20-byte-truncated sibling branch
- * authenticating leaf `fecIndex` (any FEC root index `0..fecRoots.length-1`, or
- * `fecRoots.length` for the parent-tie leaf).
+ * authenticating leaf `fecIndex`.
  */
 export async function extractBlockIdBranch(
   fecRoots: readonly BytesInput[],
@@ -420,11 +687,53 @@ export interface BlockIdBranchStepInput {
 
 export type BranchStepInput = BytesInput | BlockIdBranchStepInput;
 
+const ALLOWED_BRANCH_STEP_KEYS = new Set(["sibling", "siblingHex", "isRight"]);
+
+function decodeBranchStep(
+  entry: BranchStepInput,
+  step: number,
+  expectedCurIsLeft: boolean,
+): { sibling: Uint8Array; curIsLeft: boolean } {
+  if (typeof entry === "object" && entry !== null && !(entry instanceof Uint8Array)) {
+    const unknown = findUnknownKeys(entry as Record<string, unknown>, ALLOWED_BRANCH_STEP_KEYS);
+    if (unknown.length > 0) {
+      throw new Error(`Unknown branch step key(s) at step ${step}: ${unknown.join(", ")}`);
+    }
+    let sibFromHex: Uint8Array | null = null;
+    let sibFromField: Uint8Array | null = null;
+    if (entry.siblingHex !== undefined) {
+      sibFromHex = decodeBytes(entry.siblingHex, MERKLE_STEP_BYTES);
+    }
+    if (entry.sibling !== undefined) {
+      sibFromField = decodeBytes(entry.sibling, MERKLE_STEP_BYTES);
+    }
+    if (sibFromHex !== null && sibFromField !== null && !constantTimeEqual(sibFromHex, sibFromField)) {
+      throw new Error(`Branch step ${step} sibling and siblingHex disagree.`);
+    }
+    const sibling = sibFromHex ?? sibFromField;
+    if (!sibling) {
+      throw new Error(`Missing sibling bytes at branch step ${step}`);
+    }
+    if (entry.isRight !== undefined) {
+      if (typeof entry.isRight !== "boolean") {
+        throw new Error(`Branch step ${step} isRight must be a boolean`);
+      }
+      if (entry.isRight !== expectedCurIsLeft) {
+        throw new Error(
+          `Branch step ${step} isRight (${String(entry.isRight)}) conflicts with leaf index parity (${String(expectedCurIsLeft)})`,
+        );
+      }
+    }
+    return { sibling, curIsLeft: expectedCurIsLeft };
+  }
+  return { sibling: decodeBytes(entry, MERKLE_STEP_BYTES), curIsLeft: expectedCurIsLeft };
+}
+
 /**
  * Verifies a 20-byte-truncated SHA-256 `SOLANA_MERKLE_SHREDS_NODE` inclusion branch
  * from `fecRoot` at leaf position `fecIndex` up to `expectedBlockId`.
- * Accepts either raw 20-byte siblings (`BytesInput[]`) or structured `state/src/proof.rs`
- * `blockIdBranch` entries (`{ sibling, siblingHex, isRight }[]`).
+ * Strictly enforces `fecIndex` bit-parity against every `isRight` step and checks
+ * `sibling` == `siblingHex` when both encodings are supplied.
  */
 export async function verifyBlockIdBranch(
   fecRoot: BytesInput,
@@ -434,7 +743,7 @@ export async function verifyBlockIdBranch(
 ): Promise<BlockIdBranchResult> {
   const t0 = nowMs();
   try {
-    if (!Number.isInteger(fecIndex) || fecIndex < 0) {
+    if (!Number.isSafeInteger(fecIndex) || fecIndex < 0) {
       return {
         ok: false,
         elapsedMs: roundMs(nowMs() - t0),
@@ -451,32 +760,10 @@ export async function verifyBlockIdBranch(
     const expected = decodeBytes(expectedBlockId, 32);
     const steps: MerkleStepTrace[] = [];
     let idx = fecIndex;
-    let usedExplicitSides = false;
 
     for (let step = 0; step < branch20B.length; step += 1) {
-      const entry = branch20B[step];
-      let sibling: Uint8Array;
-      let curIsLeft: boolean;
-      if (
-        typeof entry === "object" &&
-        entry !== null &&
-        !(entry instanceof Uint8Array)
-      ) {
-        const rawSib = entry.siblingHex ?? entry.sibling;
-        if (rawSib === undefined) {
-          throw new Error(`Missing sibling bytes at branch step ${step}`);
-        }
-        sibling = decodeBytes(rawSib, MERKLE_STEP_BYTES);
-        if (typeof entry.isRight === "boolean") {
-          curIsLeft = entry.isRight;
-          usedExplicitSides = true;
-        } else {
-          curIsLeft = (idx & 1) === 0;
-        }
-      } else {
-        sibling = decodeBytes(entry, MERKLE_STEP_BYTES);
-        curIsLeft = (idx & 1) === 0;
-      }
+      const expectedCurIsLeft = (idx & 1) === 0;
+      const { sibling, curIsLeft } = decodeBranchStep(branch20B[step], step, expectedCurIsLeft);
       cur = curIsLeft ? await merkleTreeNode(cur, sibling) : await merkleTreeNode(sibling, cur);
       steps.push({
         step,
@@ -487,7 +774,7 @@ export async function verifyBlockIdBranch(
       idx = Math.floor(idx / 2);
     }
 
-    if (!usedExplicitSides && idx !== 0) {
+    if (idx !== 0) {
       return {
         ok: false,
         elapsedMs: roundMs(nowMs() - t0),
@@ -511,8 +798,8 @@ export async function verifyBlockIdBranch(
       expectedBlockIdBase58: encodeBase58(expected),
       steps,
       detail: ok
-        ? `Verified ${branch20B.length}-level 20B-truncated SOLANA_MERKLE_SHREDS_NODE branch to block_id`
-        : "Computed block_id diverged from expected block_id",
+        ? `Verified ${branch20B.length}-level 20B-truncated SOLANA_MERKLE_SHREDS_NODE branch to root`
+        : "Computed Merkle root diverged from expected root",
     };
   } catch (err) {
     return {
@@ -523,13 +810,13 @@ export async function verifyBlockIdBranch(
       expectedBlockIdHex: "",
       expectedBlockIdBase58: "",
       steps: [],
-      detail: err instanceof Error ? err.message : "Failed to decode block_id branch inputs",
+      detail: err instanceof Error ? err.message : "Failed to decode Merkle branch inputs",
     };
   }
 }
 
 // ============================================================================
-// Real WebCrypto Ed25519 Signature Verification
+// Real WebCrypto Ed25519 Signature Verification & V2 Account Receipt Codec
 // ============================================================================
 
 export interface SignatureVerifyResult {
@@ -582,78 +869,188 @@ export async function verifyLeaderFecSeal(
   }
 }
 
-/** Canonical structured fields bound into a Tier-2 non-repudiable Blood account receipt. */
-export interface AttestationReceiptFields {
-  slot: bigint | number;
-  blockId: BytesInput;
-  bankHash: BytesInput;
-  accountPubkey: BytesInput;
-  owner: BytesInput;
-  lamports: bigint | number;
-  executable: boolean;
-  dataLen: number;
-  dataSha256: BytesInput;
-  lthashChecksum: BytesInput;
+/** Full user-visible account fields bound into `BLOOD_ACCOUNT_STATE_V2` (`state/src/proof.rs`). */
+export interface AccountCommitmentV2Fields {
+  pubkey: BytesInput;
+  slot: U64Input;
+  exists: boolean;
+  accountSlot?: U64Input | null;
+  lamports?: U64Input;
+  owner?: BytesInput | null;
+  executable?: boolean;
+  rentEpoch?: U64Input;
+  space?: U64Input;
+  dataSha256?: BytesInput | null;
+  sure: boolean;
+  stale: boolean;
 }
 
 /**
- * Deterministically serializes Tier-2 account attestation fields into a canonical 224-byte
- * binary payload prefixed by `BLOOD_ATTEST_V1` (zero JSON formatting ambiguity).
+ * Reconstructs `BLOOD_ACCOUNT_STATE_V2` (`accountHash`) byte-for-byte identical to
+ * `state/src/proof.rs::compute_account_commitment_v2`:
+ * `SHA-256("BLOOD_ACCOUNT_STATE_V2" || pubkey(32) || eff_slot(u64 LE) || exists(u8)`
+ * `|| [if exists: acct.slot(u64 LE) || lamports(u64 LE) || owner(32) || executable(u8)`
+ * `    || rent_epoch(u64 LE) || data_len(u64 LE) || data_sha256(32)]`
+ * `|| sure(u8) || stale(u8))`
  */
-export function encodeAttestationReceiptPayload(fields: AttestationReceiptFields): Uint8Array {
-  const blockId = decodeBytes(fields.blockId, 32);
-  const bankHash = decodeBytes(fields.bankHash, 32);
-  const accountPubkey = decodeBytes(fields.accountPubkey, 32);
-  const owner = decodeBytes(fields.owner, 32);
-  const dataSha256 = decodeBytes(fields.dataSha256, 32);
-  const lthashChecksum = decodeBytes(fields.lthashChecksum, 32);
+export async function computeAccountCommitmentV2(
+  fields: AccountCommitmentV2Fields,
+): Promise<Uint8Array> {
+  const pubkey = decodeBytes(fields.pubkey, 32);
+  const effSlot = parseU64(fields.slot, "slot");
+  if (typeof fields.exists !== "boolean") throw new Error("exists must be boolean");
+  if (typeof fields.sure !== "boolean") throw new Error("sure must be boolean");
+  if (typeof fields.stale !== "boolean") throw new Error("stale must be boolean");
 
-  // 15B domain + 8B slot + 32B blockId + 32B bankHash + 32B account + 32B owner
-  // + 8B lamports + 1B executable + 4B dataLen + 32B dataSha256 + 32B lthashChecksum = 228 bytes
-  const out = new Uint8Array(228);
+  if (fields.exists) {
+    if (fields.accountSlot === undefined || fields.accountSlot === null) {
+      throw new Error("accountSlot is required when exists is true");
+    }
+    if (fields.lamports === undefined) {
+      throw new Error("lamports is required when exists is true");
+    }
+    if (fields.owner === undefined || fields.owner === null) {
+      throw new Error("owner is required when exists is true");
+    }
+    if (typeof fields.executable !== "boolean") {
+      throw new Error("executable must be boolean when exists is true");
+    }
+    if (fields.rentEpoch === undefined) {
+      throw new Error("rentEpoch is required when exists is true");
+    }
+    if (fields.space === undefined) {
+      throw new Error("space is required when exists is true");
+    }
+    if (fields.dataSha256 === undefined || fields.dataSha256 === null) {
+      throw new Error("dataSha256 is required when exists is true");
+    }
+
+    const accountSlot = parseU64(fields.accountSlot, "accountSlot");
+    const lamports = parseU64(fields.lamports, "lamports");
+    if (lamports === 0n) {
+      throw new Error("lamports must be > 0 when exists is true");
+    }
+    const owner = decodeBytes(fields.owner, 32);
+    const rentEpoch = parseU64(fields.rentEpoch, "rentEpoch");
+    const space = parseU64(fields.space, "space");
+    const dataSha256 = decodeBytes(fields.dataSha256, 32);
+
+    // 22 + 32 + 8 + 1 + (8 + 8 + 32 + 1 + 8 + 8 + 32) + 1 + 1 = 162 bytes
+    const buf = new Uint8Array(162);
+    let off = 0;
+    buf.set(ACCOUNT_STATE_V2_BYTES, off);
+    off += 22;
+    buf.set(pubkey, off);
+    off += 32;
+    writeU64LE(buf, off, effSlot);
+    off += 8;
+    buf[off++] = 1;
+    writeU64LE(buf, off, accountSlot);
+    off += 8;
+    writeU64LE(buf, off, lamports);
+    off += 8;
+    buf.set(owner, off);
+    off += 32;
+    buf[off++] = fields.executable ? 1 : 0;
+    writeU64LE(buf, off, rentEpoch);
+    off += 8;
+    writeU64LE(buf, off, space);
+    off += 8;
+    buf.set(dataSha256, off);
+    off += 32;
+    buf[off++] = fields.sure ? 1 : 0;
+    buf[off++] = fields.stale ? 1 : 0;
+    return sha256(buf);
+  }
+
+  // !exists: 22 + 32 + 8 + 1 + 1 + 1 = 65 bytes
+  const buf = new Uint8Array(65);
   let off = 0;
-  out.set(ATTEST_DOMAIN_BYTES, off);
-  off += ATTEST_DOMAIN_BYTES.byteLength; // 15
-  writeU64LE(out, off, fields.slot);
+  buf.set(ACCOUNT_STATE_V2_BYTES, off);
+  off += 22;
+  buf.set(pubkey, off);
+  off += 32;
+  writeU64LE(buf, off, effSlot);
   off += 8;
-  out.set(blockId, off);
+  buf[off++] = 0;
+  buf[off++] = fields.sure ? 1 : 0;
+  buf[off++] = fields.stale ? 1 : 0;
+  return sha256(buf);
+}
+
+/** Canonical structured fields bound into `BLOOD_PROOF_RECEIPT_V2` (`state/src/proof.rs`). */
+export interface BloodProofReceiptV2Fields {
+  pubkey: BytesInput;
+  slot: U64Input;
+  accountHash: BytesInput;
+  sure: boolean;
+  stale: boolean;
+  anchorSlot: U64Input;
+  anchorBlockId: BytesInput;
+  anchorBankHash: BytesInput;
+  lastWriteSig?: BytesInput | null;
+  timestampMs: U64Input;
+}
+
+/**
+ * Deterministically serializes `BLOOD_PROOF_RECEIPT_V2` byte-for-byte identical to
+ * `state/src/proof.rs::encode_account_receipt_v2`:
+ * `"BLOOD_PROOF_RECEIPT_V2" || pubkey(32) || eff_slot(u64 LE) || account_hash(32)`
+ * `|| sure(u8) || stale(u8) || anchor_slot(u64 LE) || anchor_block_id(32)`
+ * `|| anchor_bank_hash(32) || has_last_write(u8) || [last_write_sig(64) if 1] || ts_ms(u64 LE)`
+ */
+export function encodeBloodProofReceiptV2(fields: BloodProofReceiptV2Fields): Uint8Array {
+  const pubkey = decodeBytes(fields.pubkey, 32);
+  const effSlot = parseU64(fields.slot, "slot");
+  const accountHash = decodeBytes(fields.accountHash, 32);
+  if (typeof fields.sure !== "boolean") throw new Error("sure must be boolean");
+  if (typeof fields.stale !== "boolean") throw new Error("stale must be boolean");
+  const anchorSlot = parseU64(fields.anchorSlot, "anchorSlot");
+  const anchorBlockId = decodeBytes(fields.anchorBlockId, 32);
+  const anchorBankHash = decodeBytes(fields.anchorBankHash, 32);
+  const lastWriteSig =
+    fields.lastWriteSig !== undefined && fields.lastWriteSig !== null
+      ? decodeBytes(fields.lastWriteSig, 64)
+      : null;
+  const timestampMs = parseU64(fields.timestampMs, "timestampMs");
+
+  const out = new Uint8Array(lastWriteSig ? 241 : 177);
+  let off = 0;
+  out.set(PROOF_RECEIPT_V2_BYTES, off);
+  off += 22;
+  out.set(pubkey, off);
   off += 32;
-  out.set(bankHash, off);
-  off += 32;
-  out.set(accountPubkey, off);
-  off += 32;
-  out.set(owner, off);
-  off += 32;
-  writeU64LE(out, off, fields.lamports);
+  writeU64LE(out, off, effSlot);
   off += 8;
-  out[off] = fields.executable ? 1 : 0;
-  off += 1;
-  writeU32LE(out, off, fields.dataLen);
-  off += 4;
-  out.set(dataSha256, off);
+  out.set(accountHash, off);
   off += 32;
-  out.set(lthashChecksum, off);
+  out[off++] = fields.sure ? 1 : 0;
+  out[off++] = fields.stale ? 1 : 0;
+  writeU64LE(out, off, anchorSlot);
+  off += 8;
+  out.set(anchorBlockId, off);
+  off += 32;
+  out.set(anchorBankHash, off);
+  off += 32;
+  if (lastWriteSig) {
+    out[off++] = 1;
+    out.set(lastWriteSig, off);
+    off += 64;
+  } else {
+    out[off++] = 0;
+  }
+  writeU64LE(out, off, timestampMs);
   return out;
 }
 
-function isReceiptFields(value: unknown): value is AttestationReceiptFields {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !(value instanceof Uint8Array) &&
-    "accountPubkey" in value &&
-    "bankHash" in value &&
-    "lthashChecksum" in value
-  );
-}
-
 /**
- * Verifies a Tier-2 non-repudiable Blood attestation receipt via standard WebCrypto Ed25519.
- * Accepts either a raw `Uint8Array` / UTF-8 string payload or structured `AttestationReceiptFields`.
+ * Verifies a Tier-2 non-repudiable Blood Ed25519 receipt signature over either a precomputed
+ * 32-byte `SHA-256(BLOOD_PROOF_RECEIPT_V2)` digest (`Uint8Array`) or structured
+ * `BloodProofReceiptV2Fields` (which are encoded and SHA-256 hashed before verification).
  */
 export async function verifyAttestationReceipt(
   bloodAttestPubkey: BytesInput,
-  receiptPayload: Uint8Array | string | AttestationReceiptFields,
+  payloadDigestOrFields: Uint8Array | BloodProofReceiptV2Fields,
   signature64: BytesInput,
 ): Promise<SignatureVerifyResult> {
   const t0 = nowMs();
@@ -661,15 +1058,12 @@ export async function verifyAttestationReceipt(
     const pubBytes = decodeBytes(bloodAttestPubkey, 32);
     const sigBytes = decodeBytes(signature64, 64);
 
-    let msgBytes: Uint8Array;
-    if (receiptPayload instanceof Uint8Array) {
-      msgBytes = receiptPayload;
-    } else if (typeof receiptPayload === "string") {
-      msgBytes = TEXT_ENCODER.encode(receiptPayload);
-    } else if (isReceiptFields(receiptPayload)) {
-      msgBytes = encodeAttestationReceiptPayload(receiptPayload);
+    let digestBytes: Uint8Array;
+    if (payloadDigestOrFields instanceof Uint8Array) {
+      digestBytes = payloadDigestOrFields;
     } else {
-      throw new Error("Unsupported receiptPayload format.");
+      const encoded = encodeBloodProofReceiptV2(payloadDigestOrFields);
+      digestBytes = await sha256(encoded);
     }
 
     const key = await getSubtle().importKey(
@@ -683,14 +1077,14 @@ export async function verifyAttestationReceipt(
       "Ed25519",
       key,
       toBufferSource(sigBytes),
-      toBufferSource(msgBytes),
+      toBufferSource(digestBytes),
     );
 
     return {
       ok,
       elapsedMs: roundMs(nowMs() - t0),
       detail: ok
-        ? `Non-repudiable Blood Ed25519 receipt valid (${msgBytes.byteLength}B payload)`
+        ? `Non-repudiable Blood Ed25519 V2 receipt valid (${digestBytes.byteLength}B digest)`
         : "Blood Ed25519 attestation receipt signature invalid",
     };
   } catch (err) {
@@ -703,7 +1097,7 @@ export async function verifyAttestationReceipt(
 }
 
 // ============================================================================
-// Unified Proof Verification (`verifyBloodProof`)
+// Unified Fail-Closed Proof Verification (`verifyBloodProof`)
 // ============================================================================
 
 export type BloodProofTrustLevel =
@@ -723,17 +1117,16 @@ export interface EpochInclusionProof {
 export interface VerifyBloodProofOptions {
   /**
    * Pinned expected Solana leader pubkey(s) or active epoch validator roster
-   * authorized to sign Tier-1 `block` / `transaction` / `tx` FEC seals.
+   * authorized to sign Tier-1 `block` / `blockhash` / `transaction` / `tx` FEC seals.
    */
   trustedLeaders?: readonly BytesInput[];
   /**
    * Pinned Blood node Ed25519 attestation pubkey(s) authorized to sign Tier-2
-   * `FRAUD_PROVABLE_ATTESTATION` account receipts.
+   * `FRAUD_PROVABLE_ATTESTATION` account receipts (e.g. `[BLOOD_MAINNET_ATTESTATION_PUBKEY]`).
    */
   trustedAttestationPubkeys?: readonly BytesInput[];
   /**
    * Optional pinned epoch validator set Merkle root (`epochValidatorSetRoot`).
-   * Verified against `proof.epochValidatorSetRoot` and optional `proof.epochInclusionProof`.
    */
   trustedEpochValidatorSetRoot?: BytesInput;
   /**
@@ -741,74 +1134,101 @@ export interface VerifyBloodProofOptions {
    */
   trustedOnchainRoots?: readonly BytesInput[];
   /**
-   * Explicit opt-in for offline tamper-demo and test harnesses using self-signed ephemeral keys.
+   * Explicit opt-in for offline test harnesses using self-signed ephemeral keys.
    * Defaults to `false` (fail-closed: proofs signed by unpinned authorities are rejected).
    */
   allowUntrustedSelfSigned?: boolean;
 }
 
-export interface ShredLeafCommitment {
-  /** Raw shred payload slice (`bytes[64..proof]`) authenticated by `SOLANA_MERKLE_SHREDS_LEAF`. */
-  shredPayload: BytesInput;
-  /** Shred position inside the 64-leaf FEC set (`0..63`). */
+/** Authenticated tick shred leaf required on every Tier-1 block & transaction proof. */
+export interface BlockShredLeafInput {
+  slot: U64Input;
+  fecSetIndex: number;
   shredIndexInSet: number;
-  /** 20-byte-truncated Merkle branch from shred leaf up to `fecRoot`. */
-  shredBranch20B: readonly BytesInput[];
-  /** Byte offset within `shredPayload` where `blockhash` (32 bytes) must appear, if checked. */
-  blockhashOffset?: number;
-  /** Byte offset within `shredPayload` where a transaction signature (64 bytes) must appear, if checked. */
-  txSignatureOffset?: number;
+  blockhashOffset: number;
+  shredBytesHex?: string;
+  shredBytesBase64?: string;
+  shredPayload?: BytesInput;
+  shredBranch20B: readonly BranchStepInput[];
+  fecRoot: BytesInput;
+  fecSeal: BytesInput;
 }
 
-export interface BloodProofReceiptInput {
+/** Authenticated data shred leaf (1 or 2 consecutive shreds) required on every Tier-1 tx proof. */
+export interface TxShredLeafInput {
+  slot: U64Input;
+  fecSetIndex: number;
+  fecIndex: number;
+  shredIndexInSet: number;
+  shredBytesHex?: string;
+  shredBytesBase64?: string;
+  shredPayload?: BytesInput;
+  shredBranch20B: readonly BranchStepInput[];
+  fecRoot: BytesInput;
+  fecSeal: BytesInput;
+  blockIdBranch: readonly BranchStepInput[];
+  signatureOffsetInConcat: number;
+}
+
+export interface BloodProofReceiptV2Input {
+  version: number;
+  algorithm: string;
   attestationPubkey: BytesInput;
-  /** Raw payload bytes/string or structured fields signed by `attestationPubkey`. */
-  receiptPayload?: Uint8Array | string | AttestationReceiptFields;
-  /** 32-byte domain-separated receipt payload digest (`state/src/proof.rs::ProofSigner::sign_receipt`). */
-  payloadHash?: BytesInput;
-  /** 64-byte Ed25519 signature (SDK field name). */
-  signature64?: BytesInput;
-  /** 64-byte Ed25519 signature (live `/v1/proof/*` wire alias). */
+  payloadHash: BytesInput;
   signature?: BytesInput;
+  signature64?: BytesInput;
+  timestampMs: U64Input;
 }
 
 export interface BloodProofBundle {
-  kind: "block" | "transaction" | "tx" | "account" | "compressed_account";
-  slot: number;
+  proofVersion?: number;
+  tier?: BloodProofTier | string;
+  kind: "block" | "blockhash" | "transaction" | "tx" | "account" | "compressed_account";
+  slot: U64Input;
+
+  // Tier-1 Block / Tx fields
   blockId?: BytesInput;
   blockhash?: BytesInput;
-  /** Live `/v1/proof/*` wire alias for `blockhash`. */
   lastBlockhash?: BytesInput;
   leaderPubkey?: BytesInput;
-  /** Live `/v1/proof/*` wire alias for `leaderPubkey`. */
   leader?: BytesInput;
   fecRoot?: BytesInput;
   fecIndex?: number;
   fecSeal64?: BytesInput;
-  /** Live `/v1/proof/*` wire alias for `fecSeal64`. */
   fecSeal?: BytesInput;
   branch20B?: readonly BranchStepInput[];
-  /** Live `/v1/proof/*` wire alias for `branch20B`. */
   blockIdBranch?: readonly BranchStepInput[];
   chainedPrevFecRoot?: BytesInput;
   chainedRoot?: BytesInput;
-  shredLeaf?: ShredLeafCommitment;
+  shredLeaf?: BlockShredLeafInput;
   txSignature?: BytesInput;
-  /** Optional epoch validator set root reported alongside the proof. */
+  txShredLeaves?: readonly TxShredLeafInput[];
+
+  // Optional Epoch pinning
   epochValidatorSetRoot?: BytesInput;
-  /** Optional Merkle inclusion proof binding a validator leaf into `epochValidatorSetRoot`. */
   epochInclusionProof?: EpochInclusionProof;
-  /** Nested Tier-1 L1 block anchor attached to live `/v1/proof/account/:pubkey` responses. */
+
+  // Tier-2 Account V2 fields
+  pubkey?: BytesInput;
+  exists?: boolean;
+  lamports?: U64Input;
+  owner?: BytesInput | null;
+  executable?: boolean;
+  rentEpoch?: U64Input;
+  space?: U64Input;
+  dataSha256?: BytesInput | null;
+  accountSlot?: U64Input | null;
+  sure?: boolean;
+  stale?: boolean;
+  accountHash?: BytesInput;
+  anchorSlot?: U64Input;
+  anchorBlockId?: BytesInput;
+  anchorBankHash?: BytesInput;
+  lastWriteSig?: BytesInput | null;
   l1BlockAnchor?: Omit<BloodProofBundle, "l1BlockAnchor"> | null;
-  /** Tier-2 non-repudiable attestation receipt for raw L1 accounts (SIMD-0215 boundary). */
-  attestation?: {
-    bloodAttestPubkey: BytesInput;
-    receiptPayload: Uint8Array | string | AttestationReceiptFields;
-    signature64: BytesInput;
-  };
-  /** Tier-2 non-repudiable attestation receipt (live `/v1/proof/*` wire format). */
-  receipt?: BloodProofReceiptInput;
-  /** Light Protocol canonical V2 Poseidon compressed state metadata. */
+  receipt?: BloodProofReceiptV2Input;
+
+  // Tier-1 Light Protocol Poseidon proof
   poseidonProof?: {
     stateTree: string;
     computedRoot: BytesInput;
@@ -818,6 +1238,9 @@ export interface BloodProofBundle {
     siblings32B: readonly BytesInput[];
     groth16Proof128B?: BytesInput;
   };
+
+  /** Explicitly isolated unsigned decorative / diagnostic metadata (ignored by verifier). */
+  unverified?: Record<string, unknown>;
 }
 
 export interface VerificationCheck {
@@ -825,6 +1248,8 @@ export interface VerificationCheck {
   ok: boolean;
   elapsedMs: number;
   detail: string;
+  computed?: string;
+  expected?: string;
 }
 
 export interface BloodProofVerificationResult {
@@ -834,6 +1259,113 @@ export interface BloodProofVerificationResult {
   checks: VerificationCheck[];
   totalMs: number;
 }
+
+const ALLOWED_BLOCK_KEYS = new Set([
+  "proofVersion",
+  "tier",
+  "kind",
+  "slot",
+  "leader",
+  "leaderPubkey",
+  "blockId",
+  "lastBlockhash",
+  "blockhash",
+  "fecIndex",
+  "fecRoot",
+  "fecSeal",
+  "fecSeal64",
+  "blockIdBranch",
+  "branch20B",
+  "shredLeaf",
+  "chainedPrevFecRoot",
+  "chainedRoot",
+  "epochValidatorSetRoot",
+  "epochInclusionProof",
+  "unverified",
+]);
+
+const ALLOWED_TX_KEYS = new Set([
+  ...ALLOWED_BLOCK_KEYS,
+  "txSignature",
+  "txShredLeaves",
+]);
+
+const ALLOWED_ACCOUNT_KEYS = new Set([
+  "proofVersion",
+  "tier",
+  "kind",
+  "pubkey",
+  "slot",
+  "exists",
+  "lamports",
+  "owner",
+  "executable",
+  "rentEpoch",
+  "space",
+  "dataSha256",
+  "accountSlot",
+  "sure",
+  "stale",
+  "accountHash",
+  "anchorSlot",
+  "anchorBlockId",
+  "anchorBankHash",
+  "lastWriteSig",
+  "l1BlockAnchor",
+  "receipt",
+  "epochValidatorSetRoot",
+  "epochInclusionProof",
+  "unverified",
+]);
+
+const ALLOWED_COMPRESSED_KEYS = new Set([
+  "proofVersion",
+  "tier",
+  "kind",
+  "slot",
+  "poseidonProof",
+  "epochValidatorSetRoot",
+  "epochInclusionProof",
+  "unverified",
+]);
+
+const ALLOWED_SHRED_LEAF_KEYS = new Set([
+  "slot",
+  "fecSetIndex",
+  "shredIndexInSet",
+  "blockhashOffset",
+  "shredBytesHex",
+  "shredBytesBase64",
+  "shredPayload",
+  "shredBranch20B",
+  "fecRoot",
+  "fecSeal",
+]);
+
+const ALLOWED_TX_SHRED_LEAF_KEYS = new Set([
+  "slot",
+  "fecSetIndex",
+  "fecIndex",
+  "shredIndexInSet",
+  "shredBytesHex",
+  "shredBytesBase64",
+  "shredPayload",
+  "shredBranch20B",
+  "fecRoot",
+  "fecSeal",
+  "blockIdBranch",
+  "signatureOffsetInConcat",
+]);
+
+const ALLOWED_RECEIPT_V2_KEYS = new Set([
+  "version",
+  "algorithm",
+  "attestationPubkey",
+  "payloadHash",
+  "signature",
+  "signature64",
+  "timestampMs",
+]);
 
 function parsePinnedKeyList(
   entries: readonly BytesInput[] | undefined,
@@ -857,20 +1389,37 @@ function parsePinnedKeyList(
   return { provided: true, keys, error: null };
 }
 
+function resolveAliasedBytes(
+  primary: BytesInput | undefined,
+  alias: BytesInput | undefined,
+  expectedLen: number,
+  name: string,
+): Uint8Array {
+  let a: Uint8Array | null = null;
+  let b: Uint8Array | null = null;
+  if (primary !== undefined) a = decodeBytes(primary, expectedLen);
+  if (alias !== undefined) b = decodeBytes(alias, expectedLen);
+  if (a !== null && b !== null && !constantTimeEqual(a, b)) {
+    throw new Error(`Conflicting alias values for ${name}.`);
+  }
+  const out = a ?? b;
+  if (!out) {
+    throw new Error(`Missing required field ${name}.`);
+  }
+  return out;
+}
+
 /**
- * Verifies a full Blood proof bundle (Tier-1 L1 block/tx proof, Tier-1 Light Protocol
- * Poseidon compressed state proof, or Tier-2 fraud-provable L1 account attestation)
- * using strictly WebCrypto SHA-256 + Ed25519.
+ * Verifies a full Blood proof bundle (Tier-1 L1 block/tx proof with mandatory authenticated
+ * Solana shreds, Tier-1 Light Protocol Poseidon proof, or Tier-2 Account Proof V2 with full
+ * `BLOOD_ACCOUNT_STATE_V2` & `BLOOD_PROOF_RECEIPT_V2` reconstruction) using strictly WebCrypto
+ * SHA-256 + Ed25519.
  *
- * Security model (fail-closed by default):
- * - Signers inside a proof (`leaderPubkey`/`leader`, `attestation.bloodAttestPubkey`/
- *   `receipt.attestationPubkey`) are UNTRUSTED unless pinned via `options.trustedLeaders`
- *   and/or `options.trustedAttestationPubkeys`.
- * - Without matching authority pins, `verifyBloodProof()` rejects with `valid: false`,
- *   `trustLevel: "untrusted_rejected"`, and an `UNTRUSTED_SIGNER` check failure.
- * - Offline tamper demos and test harnesses must explicitly opt in via
- *   `options: { allowUntrustedSelfSigned: true }`, which still marks the verdict
- *   `trustLevel: "untrusted_self_signed"` so it can never be mistaken for a pinned mainnet proof.
+ * Fail-closed by default:
+ * - Every top-level field outside `unverified` MUST be cryptographically bound; any unknown or
+ *   mismatched field causes `valid: false`.
+ * - Signers inside a proof are UNTRUSTED unless pinned via `options.trustedLeaders` and/or
+ *   `options.trustedAttestationPubkeys` (or explicit `allowUntrustedSelfSigned: true` for tests).
  */
 export async function verifyBloodProof(
   proof: BloodProofBundle,
@@ -885,145 +1434,297 @@ export async function verifyBloodProof(
   let authorityRejected = false;
   let signatureFailed = false;
 
-  const isTier1BlockOrTx =
-    proof.kind === "block" || proof.kind === "transaction" || proof.kind === "tx";
-  const tier: BloodProofTier =
-    proof.kind === "account"
-      ? PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION
-      : proof.kind === "compressed_account"
-        ? PROOF_TIERS.L1_POSEIDON_MERKLE_PROOF
-        : PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF;
+  if (typeof proof !== "object" || proof === null || Array.isArray(proof)) {
+    return {
+      valid: false,
+      tier: PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF,
+      trustLevel: "untrusted_rejected",
+      checks: [
+        {
+          name: "proof_structure",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - startTotal),
+          detail: "Proof bundle must be a non-null object",
+        },
+      ],
+      totalMs: roundMs(nowMs() - startTotal),
+    };
+  }
 
-  // Support both canonical SDK field names and live `state/src/proof.rs` JSON wire aliases.
-  const anchor = proof.kind === "account" && proof.l1BlockAnchor ? proof.l1BlockAnchor : undefined;
-  const effBlockId = proof.blockId ?? anchor?.blockId;
-  const effBlockhash =
-    proof.blockhash ?? proof.lastBlockhash ?? anchor?.blockhash ?? anchor?.lastBlockhash;
-  const effLeaderPubkey =
-    proof.leaderPubkey ?? proof.leader ?? anchor?.leaderPubkey ?? anchor?.leader;
-  const effFecRoot = proof.fecRoot ?? anchor?.fecRoot;
-  const effFecIndex = proof.fecIndex ?? anchor?.fecIndex;
-  const effFecSeal64 =
-    proof.fecSeal64 ?? proof.fecSeal ?? anchor?.fecSeal64 ?? anchor?.fecSeal;
-  const effBranch20B =
-    proof.branch20B ?? proof.blockIdBranch ?? anchor?.branch20B ?? anchor?.blockIdBranch;
-  const effEpochValidatorSetRoot =
-    proof.epochValidatorSetRoot ?? anchor?.epochValidatorSetRoot;
+  const isBlockKind = proof.kind === "block" || proof.kind === "blockhash";
+  const isTxKind = proof.kind === "tx" || proof.kind === "transaction";
+  const isTier1BlockOrTx = isBlockKind || isTxKind;
+  const isAccountKind = proof.kind === "account";
+  const isCompressedKind = proof.kind === "compressed_account";
 
-  // 1. Optional shred leaf -> FEC root check (binds blockhash and/or tx signature into signed FEC root)
-  if (proof.shredLeaf && effFecRoot !== undefined) {
-    const tLeaf = nowMs();
+  const tier: BloodProofTier = isAccountKind
+    ? PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION
+    : isCompressedKind
+      ? PROOF_TIERS.L1_POSEIDON_MERKLE_PROOF
+      : PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF;
+
+  if (!isTier1BlockOrTx && !isAccountKind && !isCompressedKind) {
+    return {
+      valid: false,
+      tier,
+      trustLevel: "untrusted_rejected",
+      checks: [
+        {
+          name: "proof_structure",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - startTotal),
+          detail: `Unsupported proof kind "${String((proof as { kind?: unknown }).kind)}"`,
+        },
+      ],
+      totalMs: roundMs(nowMs() - startTotal),
+    };
+  }
+
+  // 0. Strict top-level field binding check (every field outside `unverified` MUST be bound!)
+  const allowedKeys = isAccountKind
+    ? ALLOWED_ACCOUNT_KEYS
+    : isTxKind
+      ? ALLOWED_TX_KEYS
+      : isBlockKind
+        ? ALLOWED_BLOCK_KEYS
+        : ALLOWED_COMPRESSED_KEYS;
+  const unknownTop = findUnknownKeys(proof as unknown as Record<string, unknown>, allowedKeys);
+  if (unknownTop.length > 0) {
+    checks.push({
+      name: "strict_field_binding",
+      ok: false,
+      elapsedMs: 0,
+      detail: `UNKNOWN_UNSIGNED_FIELD: Top-level field(s) [${unknownTop.join(", ")}] are not cryptographically bound (isolate decorative metadata inside "unverified")`,
+    });
+  }
+
+  // Validate `tier` and `proofVersion` when present (and require `proofVersion === 2` on block/tx/account)
+  if (proof.tier !== undefined && proof.tier !== tier) {
+    checks.push({
+      name: "strict_field_binding",
+      ok: false,
+      elapsedMs: 0,
+      detail: `Claimed tier "${String(proof.tier)}" does not match expected tier "${tier}" for kind "${proof.kind}"`,
+      computed: tier,
+      expected: String(proof.tier),
+    });
+  }
+  if ((isTier1BlockOrTx || isAccountKind) && proof.proofVersion !== 2) {
+    checks.push({
+      name: "strict_field_binding",
+      ok: false,
+      elapsedMs: 0,
+      detail: `Expected proofVersion 2, received ${String(proof.proofVersion)}`,
+      computed: "2",
+      expected: String(proof.proofVersion),
+    });
+  }
+
+  // Parse top-level `slot`
+  let proofSlot: bigint | null = null;
+  try {
+    proofSlot = parseU64(proof.slot, "slot");
+  } catch (err) {
+    checks.push({
+      name: "proof_structure",
+      ok: false,
+      elapsedMs: 0,
+      detail: err instanceof Error ? err.message : "Invalid slot",
+    });
+  }
+
+  // ==========================================================================
+  // PATH A: Tier-1 Block & Transaction Proofs (Mandatory Authenticated Shreds)
+  // ==========================================================================
+  if (isTier1BlockOrTx) {
+    let leaderBytes: Uint8Array | null = null;
+    let blockIdBytes: Uint8Array | null = null;
+    let blockhashBytes: Uint8Array | null = null;
+    let fecRootBytes: Uint8Array | null = null;
+    let fecSealBytes: Uint8Array | null = null;
+    let branchInput: readonly BranchStepInput[] | null = null;
+
     try {
-      const payload =
-        proof.shredLeaf.shredPayload instanceof Uint8Array
-          ? proof.shredLeaf.shredPayload
-          : decodeHex(proof.shredLeaf.shredPayload);
-      const expectedFecRoot = decodeBytes(effFecRoot, 32);
-
-      // Verify blockhash bytes are actually committed inside the authenticated shred payload
-      if (effBlockhash !== undefined && proof.shredLeaf.blockhashOffset !== undefined) {
-        const expectedBh = decodeBytes(effBlockhash, 32);
-        const off = proof.shredLeaf.blockhashOffset;
-        const slice = payload.subarray(off, off + 32);
-        const bhMatch = slice.byteLength === 32 && constantTimeEqual(slice, expectedBh);
-        if (!bhMatch) {
-          checks.push({
-            name: "blockhash_commitment",
-            ok: false,
-            elapsedMs: roundMs(nowMs() - tLeaf),
-            detail: "Claimed blockhash does not match bytes inside the authenticated FEC tick shred",
-          });
-        } else {
-          const leafHash = await shredLeafHash(payload);
-          const shredBranchRes = await verifyBlockIdBranch(
-            leafHash,
-            proof.shredLeaf.shredIndexInSet,
-            proof.shredLeaf.shredBranch20B,
-            expectedFecRoot,
-          );
-          checks.push({
-            name: "blockhash_commitment",
-            ok: shredBranchRes.ok,
-            elapsedMs: roundMs(nowMs() - tLeaf),
-            detail: shredBranchRes.ok
-              ? `Blockhash committed in shred leaf #${proof.shredLeaf.shredIndexInSet} -> verified FEC root`
-              : `Shred leaf hash failed to match signed FEC root: ${shredBranchRes.detail}`,
-          });
+      leaderBytes = resolveAliasedBytes(proof.leader, proof.leaderPubkey, 32, "leader");
+      blockIdBytes = decodeBytes(proof.blockId as BytesInput, 32);
+      blockhashBytes = resolveAliasedBytes(proof.lastBlockhash, proof.blockhash, 32, "blockhash");
+      fecRootBytes = decodeBytes(proof.fecRoot as BytesInput, 32);
+      fecSealBytes = resolveAliasedBytes(proof.fecSeal, proof.fecSeal64, 64, "fecSeal");
+      if (proof.blockIdBranch !== undefined && proof.branch20B !== undefined) {
+        if (proof.blockIdBranch.length !== proof.branch20B.length) {
+          throw new Error("Conflicting blockIdBranch and branch20B lengths.");
         }
       }
+      branchInput = proof.blockIdBranch ?? proof.branch20B ?? null;
+      if (!Array.isArray(branchInput)) {
+        throw new Error("Missing blockIdBranch / branch20B array.");
+      }
+      if (typeof proof.fecIndex !== "number" || !Number.isSafeInteger(proof.fecIndex) || proof.fecIndex < 0) {
+        throw new Error("Missing or invalid fecIndex.");
+      }
+    } catch (err) {
+      checks.push({
+        name: "proof_structure",
+        ok: false,
+        elapsedMs: 0,
+        detail: err instanceof Error ? err.message : "Missing required Tier-1 proof fields",
+      });
+    }
 
-      // Verify transaction signature bytes inside the authenticated shred payload (for tx proofs)
-      if (proof.txSignature !== undefined && proof.shredLeaf.txSignatureOffset !== undefined) {
-        const tTx = nowMs();
-        const expectedSig = decodeBytes(proof.txSignature, 64);
-        const off = proof.shredLeaf.txSignatureOffset;
-        const slice = payload.subarray(off, off + 64);
-        const sigMatch = slice.byteLength === 64 && constantTimeEqual(slice, expectedSig);
-        const leafHash = await shredLeafHash(payload);
+    // 1. Mandatory `shredLeaf` verification (NEVER silently skip!)
+    let parsedTickShred: ParsedSolanaDataShred | null = null;
+    const tLeaf = nowMs();
+    if (!proof.shredLeaf || typeof proof.shredLeaf !== "object") {
+      checks.push({
+        name: "shred_leaf_commitment",
+        ok: false,
+        elapsedMs: roundMs(nowMs() - tLeaf),
+        detail: "MISSING_SHRED_LEAF: Tier-1 block/tx proofs require an authenticated Solana tick shredLeaf",
+      });
+    } else {
+      const unknownLeafKeys = findUnknownKeys(
+        proof.shredLeaf as unknown as Record<string, unknown>,
+        ALLOWED_SHRED_LEAF_KEYS,
+      );
+      if (unknownLeafKeys.length > 0) {
+        checks.push({
+          name: "strict_field_binding",
+          ok: false,
+          elapsedMs: 0,
+          detail: `UNKNOWN_UNSIGNED_FIELD: shredLeaf contains unknown key(s): ${unknownLeafKeys.join(", ")}`,
+        });
+      }
+      try {
+        const rawTick = decodeRawShredInput(proof.shredLeaf);
+        const parsed = parseSolanaDataShred(rawTick);
+        parsedTickShred = parsed;
+
+        const leafSlot = parseU64(proof.shredLeaf.slot, "shredLeaf.slot");
+        const slotOk =
+          proofSlot !== null && parsed.slot === proofSlot && leafSlot === proofSlot;
+        checks.push({
+          name: "shred_header_slot",
+          ok: slotOk,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: slotOk
+            ? `Authenticated shred header slot (bytes 65..73 LE) matches slot ${parsed.slot.toString()}`
+            : `Shred header slot (${parsed.slot.toString()}) or shredLeaf.slot (${leafSlot.toString()}) does not match proof.slot (${proofSlot?.toString() ?? "invalid"})`,
+          computed: parsed.slot.toString(),
+          expected: proofSlot?.toString() ?? String(proof.slot),
+        });
+
+        // Validate shredLeaf metadata matches raw shred header + top-level FEC root/seal
+        const leafFecRoot = decodeBytes(proof.shredLeaf.fecRoot, 32);
+        const leafFecSeal = decodeBytes(proof.shredLeaf.fecSeal, 64);
+        const headerMetaOk =
+          proof.shredLeaf.shredIndexInSet === parsed.shredIndexInSet &&
+          proof.shredLeaf.fecSetIndex === parsed.fecSetIndex &&
+          constantTimeEqual(parsed.headerSeal, leafFecSeal) &&
+          (fecRootBytes === null || constantTimeEqual(leafFecRoot, fecRootBytes)) &&
+          (fecSealBytes === null || constantTimeEqual(leafFecSeal, fecSealBytes));
+
+        // Verify blockhash bytes inside authenticated shred data payload `[88..dataEnd]`
+        const bhOff = proof.shredLeaf.blockhashOffset;
+        const bhOffValid =
+          Number.isSafeInteger(bhOff) &&
+          bhOff >= SOLANA_DATA_SHRED_HEADER_LEN &&
+          bhOff + 32 <= parsed.dataEnd;
+        const bhSlice = bhOffValid ? rawTick.subarray(bhOff, bhOff + 32) : new Uint8Array(0);
+        const bhMatch =
+          bhOffValid &&
+          blockhashBytes !== null &&
+          bhSlice.byteLength === 32 &&
+          constantTimeEqual(bhSlice, blockhashBytes);
+
+        checks.push({
+          name: "blockhash_commitment",
+          ok: bhMatch,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: bhMatch
+            ? `Blockhash bytes at shred offset ${bhOff} match authenticated tick shred payload`
+            : !bhOffValid
+              ? `blockhashOffset ${String(bhOff)} outside authenticated shred data range [${SOLANA_DATA_SHRED_HEADER_LEN}..${parsed.dataEnd}]`
+              : "Claimed blockhash does not match bytes inside the authenticated FEC tick shred",
+          computed: bhSlice.byteLength === 32 ? encodeBase58(bhSlice) : "out_of_bounds",
+          expected: blockhashBytes ? encodeBase58(blockhashBytes) : String(proof.lastBlockhash ?? proof.blockhash),
+        });
+
+        // Verify embedded trailer siblings if full 1203B shred and matching proofSteps
+        let embeddedProofOk = true;
+        if (
+          rawTick.byteLength === SOLANA_DATA_SHRED_SIZE &&
+          Array.isArray(proof.shredLeaf.shredBranch20B) &&
+          proof.shredLeaf.shredBranch20B.length === parsed.proofSteps
+        ) {
+          for (let step = 0; step < parsed.proofSteps; step += 1) {
+            const at = parsed.proofOff + step * MERKLE_STEP_BYTES;
+            const embeddedSib = rawTick.subarray(at, at + MERKLE_STEP_BYTES);
+            const expectedStep = decodeBranchStep(
+              proof.shredLeaf.shredBranch20B[step],
+              step,
+              ((parsed.shredIndexInSet >>> step) & 1) === 0,
+            );
+            if (!constantTimeEqual(embeddedSib, expectedStep.sibling)) {
+              embeddedProofOk = false;
+              break;
+            }
+          }
+        }
+
+        // Verify `shredLeafHash(raw[64..proofOff])` + `shredBranch20B` -> `fecRoot`
+        const leafHash = await shredLeafHash(parsed.leafPayload);
         const shredBranchRes = await verifyBlockIdBranch(
           leafHash,
           proof.shredLeaf.shredIndexInSet,
           proof.shredLeaf.shredBranch20B,
-          expectedFecRoot,
+          leafFecRoot,
         );
-        const ok = sigMatch && shredBranchRes.ok;
+        const merkleOk = headerMetaOk && embeddedProofOk && shredBranchRes.ok;
         checks.push({
-          name: "tx_shred_inclusion",
-          ok,
-          elapsedMs: roundMs(nowMs() - tTx),
-          detail: ok
-            ? "64B transaction signature committed in shred leaf -> verified FEC root"
-            : !sigMatch
-              ? "Transaction signature mismatch against authenticated shred bytes"
-              : "Transaction shred leaf does not hash to leader-signed FEC root",
+          name: "shred_leaf_merkle",
+          ok: merkleOk,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: merkleOk
+            ? `Tick shred leaf #${parsed.shredIndexInSet} verified to leader-signed FEC root`
+            : !headerMetaOk
+              ? "shredLeaf metadata (fecSetIndex/shredIndexInSet/fecRoot/fecSeal) conflicts with shred header or block proof"
+              : !embeddedProofOk
+                ? "Raw shred embedded Merkle proof bytes diverged from shredBranch20B"
+                : `Shred leaf hash failed to match signed FEC root: ${shredBranchRes.detail}`,
+          computed: shredBranchRes.computedBlockIdBase58,
+          expected: encodeBase58(leafFecRoot),
+        });
+      } catch (err) {
+        checks.push({
+          name: "shred_leaf_commitment",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tLeaf),
+          detail: err instanceof Error ? err.message : "Invalid shredLeaf commitment",
         });
       }
-    } catch (err) {
+    }
+
+    // 2. Leader Ed25519 FEC seal + fail-closed leader authority pinning
+    if (leaderBytes && fecRootBytes && fecSealBytes) {
+      const sealRes = await verifyLeaderFecSeal(leaderBytes, fecRootBytes, fecSealBytes);
+      if (!sealRes.ok) signatureFailed = true;
       checks.push({
-        name: "blockhash_commitment",
+        name: "leader_fec_seal",
+        ok: sealRes.ok,
+        elapsedMs: sealRes.elapsedMs,
+        detail: sealRes.detail,
+      });
+    } else {
+      signatureFailed = true;
+      checks.push({
+        name: "leader_fec_seal",
         ok: false,
-        elapsedMs: roundMs(nowMs() - tLeaf),
-        detail: err instanceof Error ? err.message : "Invalid shred leaf commitment",
+        elapsedMs: 0,
+        detail: "Missing leader, fecRoot, or fecSeal for Tier-1 proof",
       });
     }
-  }
 
-  // 2. Leader Ed25519 FEC seal verification + fail-closed leader authority pinning
-  const hasFecSealInputs = effLeaderPubkey !== undefined || effFecSeal64 !== undefined;
-  if (
-    effLeaderPubkey !== undefined &&
-    effFecRoot !== undefined &&
-    effFecSeal64 !== undefined
-  ) {
-    const sealRes = await verifyLeaderFecSeal(effLeaderPubkey, effFecRoot, effFecSeal64);
-    if (!sealRes.ok) signatureFailed = true;
-    checks.push({
-      name: "leader_fec_seal",
-      ok: sealRes.ok,
-      elapsedMs: sealRes.elapsedMs,
-      detail: sealRes.detail,
-    });
-  } else if (isTier1BlockOrTx) {
-    signatureFailed = true;
-    checks.push({
-      name: "leader_fec_seal",
-      ok: false,
-      elapsedMs: 0,
-      detail: "Missing leaderPubkey, fecRoot, or fecSeal64 for Tier-1 proof",
-    });
-  }
-
-  if (hasFecSealInputs || isTier1BlockOrTx) {
     const tLeaderAuth = nowMs();
-    let leaderBytes: Uint8Array | null = null;
-    try {
-      if (effLeaderPubkey !== undefined) {
-        leaderBytes = decodeBytes(effLeaderPubkey, 32);
-      }
-    } catch {
-      leaderBytes = null;
-    }
-
     if (!leaderBytes) {
       authorityRejected = true;
       checks.push({
@@ -1076,242 +1777,510 @@ export async function verifyBloodProof(
           name: "trusted_leader_authority",
           ok: false,
           elapsedMs: roundMs(nowMs() - tLeaderAuth),
-          detail: `UNTRUSTED_SIGNER: No trustedLeaders pin provided for leader ${leaderShort}; pass options.trustedLeaders or set allowUntrustedSelfSigned: true for offline demos`,
+          detail: `UNTRUSTED_SIGNER: No trustedLeaders pin provided for leader ${leaderShort}`,
         });
       }
     }
-  }
 
-  // 3. Solana `block_id` 20-byte-truncated Merkle branch verification
-  if (
-    effFecRoot !== undefined &&
-    effFecIndex !== undefined &&
-    effBranch20B !== undefined &&
-    effBlockId !== undefined
-  ) {
-    const branchRes = await verifyBlockIdBranch(
-      effFecRoot,
-      effFecIndex,
-      effBranch20B,
-      effBlockId,
-    );
-    checks.push({
-      name: "block_id_merkle_branch",
-      ok: branchRes.ok,
-      elapsedMs: branchRes.elapsedMs,
-      detail: branchRes.detail,
-    });
-  } else if (isTier1BlockOrTx) {
-    checks.push({
-      name: "block_id_merkle_branch",
-      ok: false,
-      elapsedMs: 0,
-      detail: "Missing fecRoot, fecIndex, branch20B, or blockId for Tier-1 proof",
-    });
-  }
-
-  // 4. Optional chained FEC root continuity check
-  if (proof.chainedPrevFecRoot !== undefined && proof.chainedRoot !== undefined) {
-    const tChain = nowMs();
-    try {
-      const prev = decodeBytes(proof.chainedPrevFecRoot, 32);
-      const chained = decodeBytes(proof.chainedRoot, 32);
-      const ok = constantTimeEqual(prev, chained);
-      checks.push({
-        name: "chained_fec_continuity",
-        ok,
-        elapsedMs: roundMs(nowMs() - tChain),
-        detail: ok
-          ? "Chained FEC root matches previous FEC set root"
-          : "Chained FEC root link broken between adjacent FEC sets",
-      });
-    } catch (err) {
-      checks.push({
-        name: "chained_fec_continuity",
-        ok: false,
-        elapsedMs: roundMs(nowMs() - tChain),
-        detail: err instanceof Error ? err.message : "Invalid chained FEC root inputs",
-      });
-    }
-  }
-
-  // 5. Optional Epoch Validator Set Root Pinning (+ Merkle inclusion proof if supplied)
-  if (
-    options?.trustedEpochValidatorSetRoot !== undefined ||
-    proof.epochInclusionProof !== undefined
-  ) {
-    const tEpoch = nowMs();
-    try {
-      if (options?.trustedEpochValidatorSetRoot !== undefined) {
-        const pinnedEpochRoot = decodeBytes(options.trustedEpochValidatorSetRoot, 32);
-        let rootMatchOk = true;
-        if (effEpochValidatorSetRoot !== undefined) {
-          rootMatchOk = constantTimeEqual(
-            decodeBytes(effEpochValidatorSetRoot, 32),
-            pinnedEpochRoot,
-          );
-        } else if (proof.epochInclusionProof === undefined) {
-          rootMatchOk = false;
-        }
-
-        if (proof.epochInclusionProof !== undefined) {
-          const inclRes = await verifyBlockIdBranch(
-            proof.epochInclusionProof.leafHash,
-            proof.epochInclusionProof.leafIndex,
-            proof.epochInclusionProof.branch20B,
-            pinnedEpochRoot,
-          );
-          const ok = rootMatchOk && inclRes.ok;
-          if (ok) {
-            pinnedAuthorityMatches += 1;
-          } else {
-            authorityRejected = true;
-          }
-          checks.push({
-            name: "trusted_epoch_validator_set_root",
-            ok,
-            elapsedMs: roundMs(nowMs() - tEpoch),
-            detail: ok
-              ? `Epoch validator inclusion branch matched pinned root ${encodeBase58(pinnedEpochRoot).slice(0, 8)}...`
-              : `UNTRUSTED_SIGNER: Epoch validator set inclusion or root diverged from pinned trustedEpochValidatorSetRoot`,
-          });
-        } else if (rootMatchOk) {
-          pinnedAuthorityMatches += 1;
-          checks.push({
-            name: "trusted_epoch_validator_set_root",
-            ok: true,
-            elapsedMs: roundMs(nowMs() - tEpoch),
-            detail: `Proof epochValidatorSetRoot matched pinned root ${encodeBase58(pinnedEpochRoot).slice(0, 8)}...`,
-          });
-        } else {
-          authorityRejected = true;
-          checks.push({
-            name: "trusted_epoch_validator_set_root",
-            ok: false,
-            elapsedMs: roundMs(nowMs() - tEpoch),
-            detail:
-              effEpochValidatorSetRoot === undefined
-                ? "UNTRUSTED_SIGNER: Proof missing epochValidatorSetRoot required by trustedEpochValidatorSetRoot option"
-                : "UNTRUSTED_SIGNER: Proof epochValidatorSetRoot diverged from pinned trustedEpochValidatorSetRoot",
-          });
-        }
-      } else if (
-        allowUntrustedSelfSigned &&
-        proof.epochInclusionProof !== undefined &&
-        effEpochValidatorSetRoot !== undefined
-      ) {
-        const inclRes = await verifyBlockIdBranch(
-          proof.epochInclusionProof.leafHash,
-          proof.epochInclusionProof.leafIndex,
-          proof.epochInclusionProof.branch20B,
-          effEpochValidatorSetRoot,
-        );
-        selfSignedOptIns += 1;
-        checks.push({
-          name: "trusted_epoch_validator_set_root",
-          ok: inclRes.ok,
-          elapsedMs: roundMs(nowMs() - tEpoch),
-          detail: inclRes.ok
-            ? "UNTRUSTED_SELF_SIGNED: Epoch inclusion proof verified against self-supplied root (NOT pinned)"
-            : `Epoch inclusion proof failed against self-supplied root: ${inclRes.detail}`,
-        });
-      } else {
-        authorityRejected = true;
-        checks.push({
-          name: "trusted_epoch_validator_set_root",
-          ok: false,
-          elapsedMs: roundMs(nowMs() - tEpoch),
-          detail:
-            "UNTRUSTED_SIGNER: epochInclusionProof provided without pinned options.trustedEpochValidatorSetRoot",
-        });
-      }
-    } catch (err) {
-      authorityRejected = true;
-      checks.push({
-        name: "trusted_epoch_validator_set_root",
-        ok: false,
-        elapsedMs: roundMs(nowMs() - tEpoch),
-        detail: `UNTRUSTED_SIGNER: ${err instanceof Error ? err.message : "Invalid epochValidatorSetRoot inputs"}`,
-      });
-    }
-  }
-
-  // 6. Tier-2 Non-Repudiable Blood Ed25519 Attestation Receipt + fail-closed attestation authority pinning
-  const hasReceiptInput = proof.attestation !== undefined || proof.receipt !== undefined;
-  let resolvedAttestPubkey: BytesInput | undefined;
-  if (proof.attestation !== undefined) {
-    resolvedAttestPubkey = proof.attestation.bloodAttestPubkey;
-    const attestRes = await verifyAttestationReceipt(
-      proof.attestation.bloodAttestPubkey,
-      proof.attestation.receiptPayload,
-      proof.attestation.signature64,
-    );
-    if (!attestRes.ok) signatureFailed = true;
-    checks.push({
-      name: "attestation_receipt",
-      ok: attestRes.ok,
-      elapsedMs: attestRes.elapsedMs,
-      detail: attestRes.detail,
-    });
-  } else if (proof.receipt !== undefined) {
-    resolvedAttestPubkey = proof.receipt.attestationPubkey;
-    const tRec = nowMs();
-    try {
-      const sigInput = proof.receipt.signature64 ?? proof.receipt.signature;
-      if (sigInput === undefined) {
-        throw new Error("Missing receipt signature64 / signature");
-      }
-      let payloadInput: Uint8Array | string | AttestationReceiptFields;
-      if (proof.receipt.receiptPayload !== undefined) {
-        payloadInput = proof.receipt.receiptPayload;
-      } else if (proof.receipt.payloadHash !== undefined) {
-        payloadInput = decodeBytes(proof.receipt.payloadHash, 32);
-      } else {
-        throw new Error("Missing receipt receiptPayload / payloadHash");
-      }
-      const attestRes = await verifyAttestationReceipt(
-        proof.receipt.attestationPubkey,
-        payloadInput,
-        sigInput,
+    // 3. Solana `block_id` 20-byte-truncated Merkle branch verification
+    if (fecRootBytes && proof.fecIndex !== undefined && branchInput && blockIdBytes) {
+      const branchRes = await verifyBlockIdBranch(
+        fecRootBytes,
+        proof.fecIndex,
+        branchInput,
+        blockIdBytes,
       );
-      if (!attestRes.ok) signatureFailed = true;
       checks.push({
-        name: "attestation_receipt",
-        ok: attestRes.ok,
-        elapsedMs: attestRes.elapsedMs,
-        detail: attestRes.detail,
+        name: "block_id_merkle_branch",
+        ok: branchRes.ok,
+        elapsedMs: branchRes.elapsedMs,
+        detail: branchRes.detail,
+        computed: branchRes.computedBlockIdBase58,
+        expected: branchRes.expectedBlockIdBase58,
+      });
+    } else {
+      checks.push({
+        name: "block_id_merkle_branch",
+        ok: false,
+        elapsedMs: 0,
+        detail: "Missing fecRoot, fecIndex, blockIdBranch, or blockId for Tier-1 proof",
+      });
+    }
+
+    // 4. Optional chained FEC root continuity bound directly to authenticated shred `[proofOff-32..proofOff]`
+    if (proof.chainedRoot !== undefined || proof.chainedPrevFecRoot !== undefined) {
+      const tChain = nowMs();
+      try {
+        if (!parsedTickShred || !parsedTickShred.chainedRoot) {
+          throw new Error("Shred is not a chained Merkle shred; cannot bind chainedRoot.");
+        }
+        const shredChained = parsedTickShred.chainedRoot;
+        let ok = true;
+        if (proof.chainedRoot !== undefined) {
+          ok = ok && constantTimeEqual(decodeBytes(proof.chainedRoot, 32), shredChained);
+        }
+        if (proof.chainedPrevFecRoot !== undefined) {
+          ok = ok && constantTimeEqual(decodeBytes(proof.chainedPrevFecRoot, 32), shredChained);
+        }
+        checks.push({
+          name: "chained_fec_continuity",
+          ok,
+          elapsedMs: roundMs(nowMs() - tChain),
+          detail: ok
+            ? "Chained previous FEC root matches authenticated shred chained root"
+            : "Claimed chainedRoot / chainedPrevFecRoot diverged from authenticated shred header",
+          computed: encodeBase58(shredChained),
+          expected: encodeBase58(
+            decodeBytes((proof.chainedRoot ?? proof.chainedPrevFecRoot) as BytesInput, 32),
+          ),
+        });
+      } catch (err) {
+        checks.push({
+          name: "chained_fec_continuity",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tChain),
+          detail: err instanceof Error ? err.message : "Invalid chained FEC root inputs",
+        });
+      }
+    }
+
+    // 5. Mandatory `txShredLeaves` verification for `kind === "tx" | "transaction"` (1 or 2 consecutive shreds)
+    if (isTxKind) {
+      const tTx = nowMs();
+      if (proof.txSignature === undefined) {
+        checks.push({
+          name: "tx_signature_in_shred",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tTx),
+          detail: "Missing txSignature on transaction proof",
+        });
+      } else if (
+        !Array.isArray(proof.txShredLeaves) ||
+        proof.txShredLeaves.length < 1 ||
+        proof.txShredLeaves.length > 2
+      ) {
+        checks.push({
+          name: "tx_signature_in_shred",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tTx),
+          detail:
+            "MISSING_TX_SHRED_LEAF: Transaction proofs require 1 or 2 consecutive authenticated txShredLeaves",
+        });
+      } else {
+        try {
+          const expectedTxSig = decodeBytes(proof.txSignature, 64);
+          const parsedLeaves: ParsedSolanaDataShred[] = [];
+          const cleanPayloads: Uint8Array[] = [];
+          let sigOffset: number | null = null;
+          let allTxLeavesOk = true;
+          let txFailureDetail = "";
+
+          for (let i = 0; i < proof.txShredLeaves.length; i += 1) {
+            const leaf = proof.txShredLeaves[i];
+            if (!leaf || typeof leaf !== "object") {
+              throw new Error(`txShredLeaves[${i}] must be an object.`);
+            }
+            const unknownLeaf = findUnknownKeys(
+              leaf as unknown as Record<string, unknown>,
+              ALLOWED_TX_SHRED_LEAF_KEYS,
+            );
+            if (unknownLeaf.length > 0) {
+              throw new Error(
+                `UNKNOWN_UNSIGNED_FIELD: txShredLeaves[${i}] has unknown key(s): ${unknownLeaf.join(", ")}`,
+              );
+            }
+            if (!Number.isSafeInteger(leaf.signatureOffsetInConcat) || leaf.signatureOffsetInConcat < 0) {
+              throw new Error(`txShredLeaves[${i}].signatureOffsetInConcat must be a non-negative integer.`);
+            }
+            if (sigOffset === null) {
+              sigOffset = leaf.signatureOffsetInConcat;
+            } else if (sigOffset !== leaf.signatureOffsetInConcat) {
+              throw new Error(
+                `txShredLeaves signatureOffsetInConcat mismatch (${sigOffset} vs ${leaf.signatureOffsetInConcat}).`,
+              );
+            }
+
+            const raw = decodeRawShredInput(leaf);
+            const parsed = parseSolanaDataShred(raw);
+            const leafSlot = parseU64(leaf.slot, `txShredLeaves[${i}].slot`);
+            if (proofSlot === null || parsed.slot !== proofSlot || leafSlot !== proofSlot) {
+              allTxLeavesOk = false;
+              txFailureDetail = `txShredLeaves[${i}] header slot (${parsed.slot.toString()}) / slot (${leafSlot.toString()}) does not match proof.slot (${proofSlot?.toString() ?? "invalid"})`;
+              break;
+            }
+
+            const leafFecRoot = decodeBytes(leaf.fecRoot, 32);
+            const leafFecSeal = decodeBytes(leaf.fecSeal, 64);
+
+            if (
+              leaf.shredIndexInSet !== parsed.shredIndexInSet ||
+              leaf.fecSetIndex !== parsed.fecSetIndex ||
+              !constantTimeEqual(parsed.headerSeal, leafFecSeal)
+            ) {
+              allTxLeavesOk = false;
+              txFailureDetail = `txShredLeaves[${i}] metadata conflicts with raw shred header`;
+              break;
+            }
+
+            // Embedded proof trailer parity check for full 1203B shred
+            if (
+              raw.byteLength === SOLANA_DATA_SHRED_SIZE &&
+              Array.isArray(leaf.shredBranch20B) &&
+              leaf.shredBranch20B.length === parsed.proofSteps
+            ) {
+              for (let step = 0; step < parsed.proofSteps; step += 1) {
+                const at = parsed.proofOff + step * MERKLE_STEP_BYTES;
+                const embeddedSib = raw.subarray(at, at + MERKLE_STEP_BYTES);
+                const expectedStep = decodeBranchStep(
+                  leaf.shredBranch20B[step],
+                  step,
+                  ((parsed.shredIndexInSet >>> step) & 1) === 0,
+                );
+                if (!constantTimeEqual(embeddedSib, expectedStep.sibling)) {
+                  allTxLeavesOk = false;
+                  txFailureDetail = `txShredLeaves[${i}] raw embedded Merkle proof diverged from shredBranch20B`;
+                  break;
+                }
+              }
+              if (!allTxLeavesOk) break;
+            }
+
+            // 1. shredLeafHash(raw[64..proofOff]) + shredBranch20B -> leaf.fecRoot
+            const lh = await shredLeafHash(parsed.leafPayload);
+            const leafBr = await verifyBlockIdBranch(
+              lh,
+              leaf.shredIndexInSet,
+              leaf.shredBranch20B,
+              leafFecRoot,
+            );
+            if (!leafBr.ok) {
+              allTxLeavesOk = false;
+              txFailureDetail = `txShredLeaves[${i}] shred Merkle branch failed: ${leafBr.detail}`;
+              break;
+            }
+
+            // 2. Ed25519(leader, leaf.fecRoot, leaf.fecSeal)
+            if (!leaderBytes) {
+              signatureFailed = true;
+              allTxLeavesOk = false;
+              txFailureDetail = "Missing leader pubkey to verify txShredLeaves FEC seal";
+              break;
+            }
+            const leafSealRes = await verifyLeaderFecSeal(leaderBytes, leafFecRoot, leafFecSeal);
+            if (!leafSealRes.ok) {
+              signatureFailed = true;
+              allTxLeavesOk = false;
+              txFailureDetail = `txShredLeaves[${i}] Ed25519 leader FEC seal invalid`;
+              break;
+            }
+
+            // 3. leaf.fecRoot + leaf.blockIdBranch -> proof.blockId
+            if (!blockIdBytes || !Array.isArray(leaf.blockIdBranch)) {
+              allTxLeavesOk = false;
+              txFailureDetail = `txShredLeaves[${i}] missing blockIdBranch or blockId`;
+              break;
+            }
+            const bidBr = await verifyBlockIdBranch(
+              leafFecRoot,
+              leaf.fecIndex,
+              leaf.blockIdBranch,
+              blockIdBytes,
+            );
+            if (!bidBr.ok) {
+              allTxLeavesOk = false;
+              txFailureDetail = `txShredLeaves[${i}] blockIdBranch failed: ${bidBr.detail}`;
+              break;
+            }
+
+            parsedLeaves.push(parsed);
+            cleanPayloads.push(parsed.dataPayload);
+          }
+
+          if (!allTxLeavesOk) {
+            checks.push({
+              name: "tx_signature_in_shred",
+              ok: false,
+              elapsedMs: roundMs(nowMs() - tTx),
+              detail: txFailureDetail,
+            });
+          } else {
+            // Check strict consecutiveness when 2 shreds carry a split signature
+            if (parsedLeaves.length === 2) {
+              if (parsedLeaves[1].shredIndex !== parsedLeaves[0].shredIndex + 1) {
+                throw new Error(
+                  `Split tx shreds must be consecutive (got shred #${parsedLeaves[0].shredIndex} and #${parsedLeaves[1].shredIndex}).`,
+                );
+              }
+              if ((parsedLeaves[0].flags & 0x40) !== 0) {
+                throw new Error(
+                  "Split tx signature cannot cross a DATA_COMPLETE_SHRED (0x40) boundary.",
+                );
+              }
+              const p0Len = cleanPayloads[0].byteLength;
+              if (sigOffset === null || sigOffset >= p0Len || sigOffset + 64 <= p0Len) {
+                throw new Error(
+                  `2-shred tx proof signatureOffsetInConcat (${String(sigOffset)}) does not span the shred boundary (payload0=${p0Len}B).`,
+                );
+              }
+            }
+
+            const concatPayload =
+              cleanPayloads.length === 1
+                ? cleanPayloads[0]
+                : concatBytes(cleanPayloads[0], cleanPayloads[1]);
+            const off = sigOffset ?? 0;
+            if (off + 64 > concatPayload.byteLength) {
+              checks.push({
+                name: "tx_signature_in_shred",
+                ok: false,
+                elapsedMs: roundMs(nowMs() - tTx),
+                detail: `signatureOffsetInConcat (${off}..${off + 64}) exceeds concatenated clean shred payload (${concatPayload.byteLength}B)`,
+              });
+            } else {
+              const extractedSig = concatPayload.subarray(off, off + 64);
+              const sigOk = constantTimeEqual(extractedSig, expectedTxSig);
+              checks.push({
+                name: "tx_signature_in_shred",
+                ok: sigOk,
+                elapsedMs: roundMs(nowMs() - tTx),
+                detail: sigOk
+                  ? `64B txSignature verified at offset ${off} across ${cleanPayloads.length} authenticated data shred(s)`
+                  : `txSignature mismatch at offset ${off} inside authenticated shred payload`,
+                computed: encodeBase58(extractedSig),
+                expected: encodeBase58(expectedTxSig),
+              });
+            }
+          }
+        } catch (err) {
+          checks.push({
+            name: "tx_signature_in_shred",
+            ok: false,
+            elapsedMs: roundMs(nowMs() - tTx),
+            detail: err instanceof Error ? err.message : "Invalid txShredLeaves payload",
+          });
+        }
+      }
+    }
+  }
+
+  // ==========================================================================
+  // PATH B: Tier-2 Account Proof V2 (Full Reconstruction of Account & Receipt)
+  // ==========================================================================
+  if (isAccountKind) {
+    const tAcct = nowMs();
+    let computedAccountHash: Uint8Array | null = null;
+    let computedPayloadHash: Uint8Array | null = null;
+    let anchorSlotVal: bigint | null = null;
+    let anchorBlockIdBytes: Uint8Array | null = null;
+    let resolvedAttestBytes: Uint8Array | null = null;
+
+    // 1. Reconstruct `BLOOD_ACCOUNT_STATE_V2` (`accountHash`) from user-visible fields
+    try {
+      if (proof.pubkey === undefined) throw new Error("Missing account pubkey.");
+      if (proofSlot === null) throw new Error("Missing or invalid account slot.");
+      if (typeof proof.exists !== "boolean") throw new Error("Missing or invalid exists boolean.");
+      if (typeof proof.sure !== "boolean") throw new Error("Missing or invalid sure boolean.");
+      if (typeof proof.stale !== "boolean") throw new Error("Missing or invalid stale boolean.");
+      if (typeof proof.executable !== "boolean") {
+        throw new Error("Missing or invalid executable boolean.");
+      }
+      if (proof.accountHash === undefined) throw new Error("Missing accountHash.");
+
+      const lamportsVal = parseU64(proof.lamports, "lamports");
+      const rentEpochVal = parseU64(proof.rentEpoch, "rentEpoch");
+      const spaceVal = parseU64(proof.space, "space");
+
+      if (proof.exists) {
+        if (lamportsVal === 0n) throw new Error("exists=true requires lamports > 0.");
+        if (proof.owner === undefined || proof.owner === null) {
+          throw new Error("exists=true requires non-null owner.");
+        }
+        if (proof.accountSlot === undefined || proof.accountSlot === null) {
+          throw new Error("exists=true requires non-null accountSlot.");
+        }
+        if (proof.dataSha256 === undefined || proof.dataSha256 === null) {
+          throw new Error("exists=true requires non-null dataSha256.");
+        }
+        if (spaceVal === 0n) {
+          const dsha = decodeBytes(proof.dataSha256, 32);
+          if (encodeHex(dsha) !== EMPTY_SHA256_HEX) {
+            throw new Error("space=0 requires dataSha256 == SHA-256(empty).");
+          }
+        }
+      } else {
+        if (lamportsVal !== 0n) throw new Error("exists=false requires lamports == 0.");
+        if (proof.owner !== null && proof.owner !== undefined) {
+          throw new Error("exists=false requires owner == null.");
+        }
+        if (proof.executable !== false) throw new Error("exists=false requires executable == false.");
+        if (rentEpochVal !== 0n) throw new Error("exists=false requires rentEpoch == 0.");
+        if (spaceVal !== 0n) throw new Error("exists=false requires space == 0.");
+        if (proof.dataSha256 !== null && proof.dataSha256 !== undefined) {
+          throw new Error("exists=false requires dataSha256 == null.");
+        }
+        if (proof.accountSlot !== null && proof.accountSlot !== undefined) {
+          throw new Error("exists=false requires accountSlot == null.");
+        }
+      }
+
+      computedAccountHash = await computeAccountCommitmentV2({
+        pubkey: proof.pubkey,
+        slot: proofSlot,
+        exists: proof.exists,
+        accountSlot: proof.accountSlot,
+        lamports: lamportsVal,
+        owner: proof.owner,
+        executable: proof.executable,
+        rentEpoch: rentEpochVal,
+        space: spaceVal,
+        dataSha256: proof.dataSha256,
+        sure: proof.sure,
+        stale: proof.stale,
+      });
+
+      const claimedAccountHash = decodeBytes(proof.accountHash, 32);
+      const acctMatch = constantTimeEqual(computedAccountHash, claimedAccountHash);
+      checks.push({
+        name: "account_commitment_v2",
+        ok: acctMatch,
+        elapsedMs: roundMs(nowMs() - tAcct),
+        detail: acctMatch
+          ? "Reconstructed BLOOD_ACCOUNT_STATE_V2 hash matches accountHash"
+          : "Reconstructed BLOOD_ACCOUNT_STATE_V2 hash diverged from claimed accountHash (account field tampered)",
+        computed: encodeBase58(computedAccountHash),
+        expected: encodeBase58(claimedAccountHash),
       });
     } catch (err) {
+      checks.push({
+        name: "account_commitment_v2",
+        ok: false,
+        elapsedMs: roundMs(nowMs() - tAcct),
+        detail: err instanceof Error ? err.message : "Failed to reconstruct BLOOD_ACCOUNT_STATE_V2",
+      });
+    }
+
+    // 2. Reconstruct `BLOOD_PROOF_RECEIPT_V2` (`payloadHash`) & verify Ed25519 over REBUILT digest
+    const tRec = nowMs();
+    if (!proof.receipt || typeof proof.receipt !== "object") {
       signatureFailed = true;
       checks.push({
-        name: "attestation_receipt",
+        name: "receipt_payload_v2",
         ok: false,
         elapsedMs: roundMs(nowMs() - tRec),
-        detail: err instanceof Error ? err.message : "Invalid attestation receipt inputs",
+        detail: "Missing Tier-2 V2 receipt object",
       });
-    }
-  } else if (proof.kind === "account") {
-    signatureFailed = true;
-    checks.push({
-      name: "attestation_receipt",
-      ok: false,
-      elapsedMs: 0,
-      detail: "Missing Tier-2 Blood attestation receipt for L1 account proof",
-    });
-  }
-
-  if (hasReceiptInput || proof.kind === "account") {
-    const tAttestAuth = nowMs();
-    let attestBytes: Uint8Array | null = null;
-    try {
-      if (resolvedAttestPubkey !== undefined) {
-        attestBytes = decodeBytes(resolvedAttestPubkey, 32);
+      checks.push({
+        name: "attestation_receipt",
+        ok: false,
+        elapsedMs: 0,
+        detail: "Missing Tier-2 Blood attestation receipt",
+      });
+    } else {
+      const unknownReceiptKeys = findUnknownKeys(
+        proof.receipt as unknown as Record<string, unknown>,
+        ALLOWED_RECEIPT_V2_KEYS,
+      );
+      if (unknownReceiptKeys.length > 0) {
+        checks.push({
+          name: "strict_field_binding",
+          ok: false,
+          elapsedMs: 0,
+          detail: `UNKNOWN_UNSIGNED_FIELD: receipt contains unknown key(s): ${unknownReceiptKeys.join(", ")}`,
+        });
       }
-    } catch {
-      attestBytes = null;
+
+      try {
+        if (proof.receipt.version !== 2) {
+          throw new Error(`Expected receipt.version === 2, got ${String(proof.receipt.version)}`);
+        }
+        if (proof.receipt.algorithm !== "Ed25519") {
+          throw new Error(`Expected receipt.algorithm === "Ed25519", got ${String(proof.receipt.algorithm)}`);
+        }
+        resolvedAttestBytes = decodeBytes(proof.receipt.attestationPubkey, 32);
+        const receiptSig = resolveAliasedBytes(
+          proof.receipt.signature,
+          proof.receipt.signature64,
+          64,
+          "receipt.signature",
+        );
+        const claimedPayloadHash = decodeBytes(proof.receipt.payloadHash, 32);
+
+        if (proof.pubkey === undefined || proofSlot === null) {
+          throw new Error("Missing pubkey or slot for receipt reconstruction.");
+        }
+        if (computedAccountHash === null) {
+          throw new Error("Cannot reconstruct receipt without valid account_commitment_v2.");
+        }
+        if (typeof proof.sure !== "boolean" || typeof proof.stale !== "boolean") {
+          throw new Error("Missing sure/stale booleans for receipt reconstruction.");
+        }
+        if (proof.anchorSlot === undefined || proof.anchorBlockId === undefined || proof.anchorBankHash === undefined) {
+          throw new Error("Missing anchorSlot, anchorBlockId, or anchorBankHash.");
+        }
+
+        anchorSlotVal = parseU64(proof.anchorSlot, "anchorSlot");
+        anchorBlockIdBytes = decodeBytes(proof.anchorBlockId, 32);
+        const anchorBankHashBytes = decodeBytes(proof.anchorBankHash, 32);
+        const tsMs = parseU64(proof.receipt.timestampMs, "receipt.timestampMs");
+
+        const receiptPayloadBytes = encodeBloodProofReceiptV2({
+          pubkey: proof.pubkey,
+          slot: proofSlot,
+          accountHash: computedAccountHash,
+          sure: proof.sure,
+          stale: proof.stale,
+          anchorSlot: anchorSlotVal,
+          anchorBlockId: anchorBlockIdBytes,
+          anchorBankHash: anchorBankHashBytes,
+          lastWriteSig: proof.lastWriteSig ?? null,
+          timestampMs: tsMs,
+        });
+        computedPayloadHash = await sha256(receiptPayloadBytes);
+        const payloadMatch = constantTimeEqual(computedPayloadHash, claimedPayloadHash);
+        checks.push({
+          name: "receipt_payload_v2",
+          ok: payloadMatch,
+          elapsedMs: roundMs(nowMs() - tRec),
+          detail: payloadMatch
+            ? "Reconstructed SHA-256(BLOOD_PROOF_RECEIPT_V2) matches receipt.payloadHash"
+            : "Reconstructed SHA-256(BLOOD_PROOF_RECEIPT_V2) diverged from claimed receipt.payloadHash",
+          computed: encodeBase58(computedPayloadHash),
+          expected: encodeBase58(claimedPayloadHash),
+        });
+
+        // Verify Ed25519 signature strictly over the REBUILT `computedPayloadHash`!
+        const attestRes = await verifyAttestationReceipt(
+          resolvedAttestBytes,
+          computedPayloadHash,
+          receiptSig,
+        );
+        if (!attestRes.ok) signatureFailed = true;
+        checks.push({
+          name: "attestation_receipt",
+          ok: attestRes.ok,
+          elapsedMs: attestRes.elapsedMs,
+          detail: attestRes.detail,
+        });
+      } catch (err) {
+        signatureFailed = true;
+        checks.push({
+          name: "receipt_payload_v2",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tRec),
+          detail: err instanceof Error ? err.message : "Failed to reconstruct BLOOD_PROOF_RECEIPT_V2",
+        });
+        checks.push({
+          name: "attestation_receipt",
+          ok: false,
+          elapsedMs: 0,
+          detail: "Attestation Ed25519 signature could not be verified on invalid V2 receipt",
+        });
+      }
     }
 
-    if (!attestBytes) {
+    // 3. Fail-closed attestation authority pinning
+    const tAttestAuth = nowMs();
+    if (!resolvedAttestBytes) {
       authorityRejected = true;
       checks.push({
         name: "trusted_attestation_authority",
@@ -1320,7 +2289,7 @@ export async function verifyBloodProof(
         detail: "UNTRUSTED_SIGNER: Missing or invalid 32-byte attestationPubkey",
       });
     } else {
-      const attestShort = `${encodeBase58(attestBytes).slice(0, 8)}...`;
+      const attestShort = `${encodeBase58(resolvedAttestBytes).slice(0, 8)}...`;
       const pinned = parsePinnedKeyList(options?.trustedAttestationPubkeys, 32);
       if (pinned.error) {
         authorityRejected = true;
@@ -1331,7 +2300,7 @@ export async function verifyBloodProof(
           detail: `UNTRUSTED_SIGNER: Invalid trustedAttestationPubkeys option (${pinned.error})`,
         });
       } else if (pinned.provided) {
-        const matched = pinned.keys.some((pk) => constantTimeEqual(pk, attestBytes));
+        const matched = pinned.keys.some((pk) => constantTimeEqual(pk, resolvedAttestBytes!));
         if (matched) {
           pinnedAuthorityMatches += 1;
           checks.push({
@@ -1363,108 +2332,284 @@ export async function verifyBloodProof(
           name: "trusted_attestation_authority",
           ok: false,
           elapsedMs: roundMs(nowMs() - tAttestAuth),
-          detail: `UNTRUSTED_SIGNER: No trustedAttestationPubkeys pin provided for attestation key ${attestShort}; pass options.trustedAttestationPubkeys or set allowUntrustedSelfSigned: true for offline demos`,
+          detail: `UNTRUSTED_SIGNER: No trustedAttestationPubkeys pin provided for attestation key ${attestShort}`,
         });
+      }
+    }
+
+    // 4. L1 Block Anchor consistency & cryptographic verification
+    if (anchorSlotVal !== null && anchorBlockIdBytes !== null) {
+      if (anchorSlotVal > 0n) {
+        if (!proof.l1BlockAnchor) {
+          checks.push({
+            name: "l1_block_anchor",
+            ok: false,
+            elapsedMs: 0,
+            detail: `MISSING_L1_BLOCK_ANCHOR: anchorSlot ${anchorSlotVal.toString()} > 0 requires an authenticated l1BlockAnchor`,
+          });
+        } else {
+          const anchorVerdict = await verifyBloodProof(
+            proof.l1BlockAnchor as BloodProofBundle,
+            options,
+          );
+          for (const c of anchorVerdict.checks) {
+            checks.push({
+              ...c,
+              name: `l1BlockAnchor.${c.name}`,
+            });
+          }
+          if (anchorVerdict.trustLevel === "untrusted_rejected") {
+            authorityRejected = true;
+          } else if (anchorVerdict.trustLevel === "untrusted_self_signed") {
+            selfSignedOptIns += 1;
+          } else if (anchorVerdict.trustLevel === "trusted_pinned") {
+            pinnedAuthorityMatches += 1;
+          }
+
+          let anchorBindOk = false;
+          let anchorBindDetail = "l1BlockAnchor slot/blockId mismatch";
+          try {
+            const subSlot = parseU64(proof.l1BlockAnchor.slot, "l1BlockAnchor.slot");
+            const subBid = decodeBytes(proof.l1BlockAnchor.blockId as BytesInput, 32);
+            anchorBindOk =
+              subSlot === anchorSlotVal && constantTimeEqual(subBid, anchorBlockIdBytes);
+            anchorBindDetail = anchorBindOk
+              ? `l1BlockAnchor verified and bound to anchorSlot ${anchorSlotVal.toString()} & anchorBlockId`
+              : `l1BlockAnchor (slot=${subSlot.toString()}, blockId=${encodeBase58(subBid).slice(0, 8)}...) diverged from receipt anchor`;
+          } catch (err) {
+            anchorBindDetail = err instanceof Error ? err.message : anchorBindDetail;
+          }
+          checks.push({
+            name: "l1_block_anchor_binding",
+            ok: anchorBindOk && anchorVerdict.valid,
+            elapsedMs: 0,
+            detail: anchorBindDetail,
+          });
+        }
+      } else {
+        // anchorSlot === 0: ensure anchorBlockId, anchorBankHash are all zeros and l1BlockAnchor is null/absent
+        const bankZero =
+          proof.anchorBankHash !== undefined &&
+          isAllZero(decodeBytes(proof.anchorBankHash, 32));
+        const zeroAnchorOk =
+          isAllZero(anchorBlockIdBytes) &&
+          bankZero &&
+          (proof.l1BlockAnchor === null || proof.l1BlockAnchor === undefined);
+        if (!zeroAnchorOk) {
+          checks.push({
+            name: "l1_block_anchor_binding",
+            ok: false,
+            elapsedMs: 0,
+            detail:
+              "anchorSlot == 0 requires zeroed anchorBlockId/anchorBankHash and null l1BlockAnchor",
+          });
+        }
       }
     }
   }
 
-  // 7. Tier-1 Light Protocol Poseidon state tree root parity & proof format check
-  if (proof.poseidonProof !== undefined) {
-    const tPos = nowMs();
+  // ==========================================================================
+  // PATH C: Epoch Validator Set Root Pinning (applies to any proof carrying it)
+  // ==========================================================================
+  if (
+    options?.trustedEpochValidatorSetRoot !== undefined ||
+    proof.epochValidatorSetRoot !== undefined ||
+    proof.epochInclusionProof !== undefined
+  ) {
+    const tEpoch = nowMs();
     try {
-      const computed = decodeBytes(proof.poseidonProof.computedRoot, 32);
-      const onchain = decodeBytes(proof.poseidonProof.onchainRoot, 32);
-      const leaf = decodeBytes(proof.poseidonProof.leafHash, 32);
-      const siblingsOk =
-        proof.poseidonProof.siblings32B.length > 0 &&
-        proof.poseidonProof.siblings32B.every((s) => decodeBytes(s, 32).byteLength === 32);
-      const groth16Ok =
-        proof.poseidonProof.groth16Proof128B === undefined ||
-        decodeBytes(proof.poseidonProof.groth16Proof128B, 128).byteLength === 128;
-      const rootMatch = constantTimeEqual(computed, onchain);
-      const ok = rootMatch && leaf.byteLength === 32 && siblingsOk && groth16Ok;
-      checks.push({
-        name: "poseidon_state_root_audit",
-        ok,
-        elapsedMs: roundMs(nowMs() - tPos),
-        detail: ok
-          ? `V2 Poseidon tree ${proof.poseidonProof.stateTree.slice(0, 8)}... computed_root == onchain_root (${proof.poseidonProof.siblings32B.length} siblings)`
-          : !rootMatch
-            ? "Canonical V2 Poseidon computed_root diverged from onchain_root"
-            : "Malformed Poseidon Merkle siblings or 128B BN254 Groth16 proof",
-      });
+      if (options?.trustedEpochValidatorSetRoot !== undefined) {
+        const pinnedEpochRoot = decodeBytes(options.trustedEpochValidatorSetRoot, 32);
+        let rootMatchOk = true;
+        if (proof.epochValidatorSetRoot !== undefined) {
+          rootMatchOk = constantTimeEqual(
+            decodeBytes(proof.epochValidatorSetRoot, 32),
+            pinnedEpochRoot,
+          );
+        } else if (proof.epochInclusionProof === undefined) {
+          rootMatchOk = false;
+        }
 
-      // Enforce root pinning for compressed_account proofs (fail closed unless pinned or explicitly self-signed)
-      const pinnedRoots = parsePinnedKeyList(options?.trustedOnchainRoots, 32);
-      if (pinnedRoots.error) {
-        authorityRejected = true;
-        checks.push({
-          name: "trusted_poseidon_root",
-          ok: false,
-          elapsedMs: 0,
-          detail: `UNTRUSTED_SIGNER: Invalid trustedOnchainRoots option (${pinnedRoots.error})`,
-        });
-      } else if (pinnedRoots.provided) {
-        const matched = pinnedRoots.keys.some((r) => constantTimeEqual(r, onchain));
-        if (matched) {
+        if (proof.epochInclusionProof !== undefined) {
+          const inclRes = await verifyBlockIdBranch(
+            proof.epochInclusionProof.leafHash,
+            proof.epochInclusionProof.leafIndex,
+            proof.epochInclusionProof.branch20B,
+            pinnedEpochRoot,
+          );
+          const ok = rootMatchOk && inclRes.ok;
+          if (ok) {
+            pinnedAuthorityMatches += 1;
+          } else {
+            authorityRejected = true;
+          }
+          checks.push({
+            name: "trusted_epoch_validator_set_root",
+            ok,
+            elapsedMs: roundMs(nowMs() - tEpoch),
+            detail: ok
+              ? `Epoch validator inclusion branch matched pinned root ${encodeBase58(pinnedEpochRoot).slice(0, 8)}...`
+              : "UNTRUSTED_SIGNER: Epoch validator set inclusion or root diverged from pinned trustedEpochValidatorSetRoot",
+          });
+        } else if (rootMatchOk) {
           pinnedAuthorityMatches += 1;
           checks.push({
-            name: "trusted_poseidon_root",
+            name: "trusted_epoch_validator_set_root",
             ok: true,
-            elapsedMs: 0,
-            detail: `Poseidon onchainRoot matched pinned trustedOnchainRoots (${pinnedRoots.keys.length} pinned)`,
+            elapsedMs: roundMs(nowMs() - tEpoch),
+            detail: `Proof epochValidatorSetRoot matched pinned root ${encodeBase58(pinnedEpochRoot).slice(0, 8)}...`,
           });
         } else {
           authorityRejected = true;
           checks.push({
-            name: "trusted_poseidon_root",
+            name: "trusted_epoch_validator_set_root",
             ok: false,
-            elapsedMs: 0,
-            detail: "UNTRUSTED_SIGNER: Poseidon onchainRoot is not in pinned trustedOnchainRoots",
+            elapsedMs: roundMs(nowMs() - tEpoch),
+            detail:
+              proof.epochValidatorSetRoot === undefined
+                ? "UNTRUSTED_SIGNER: Proof missing epochValidatorSetRoot required by trustedEpochValidatorSetRoot option"
+                : "UNTRUSTED_SIGNER: Proof epochValidatorSetRoot diverged from pinned trustedEpochValidatorSetRoot",
           });
         }
-      } else if (pinnedAuthorityMatches === 0) {
-        if (allowUntrustedSelfSigned) {
-          selfSignedOptIns += 1;
-          checks.push({
-            name: "trusted_poseidon_root",
-            ok: true,
-            elapsedMs: 0,
-            detail:
-              "UNTRUSTED_SELF_SIGNED: Poseidon onchainRoot accepted only via allowUntrustedSelfSigned=true (NOT pinned)",
-          });
-        } else {
-          authorityRejected = true;
-          checks.push({
-            name: "trusted_poseidon_root",
-            ok: false,
-            elapsedMs: 0,
-            detail:
-              "UNTRUSTED_SIGNER: No trustedOnchainRoots pin provided for Poseidon proof; pass options.trustedOnchainRoots or set allowUntrustedSelfSigned: true for offline demos",
-          });
-        }
+      } else if (
+        allowUntrustedSelfSigned &&
+        proof.epochInclusionProof !== undefined &&
+        proof.epochValidatorSetRoot !== undefined
+      ) {
+        const inclRes = await verifyBlockIdBranch(
+          proof.epochInclusionProof.leafHash,
+          proof.epochInclusionProof.leafIndex,
+          proof.epochInclusionProof.branch20B,
+          proof.epochValidatorSetRoot,
+        );
+        selfSignedOptIns += 1;
+        checks.push({
+          name: "trusted_epoch_validator_set_root",
+          ok: inclRes.ok,
+          elapsedMs: roundMs(nowMs() - tEpoch),
+          detail: inclRes.ok
+            ? "UNTRUSTED_SELF_SIGNED: Epoch inclusion proof verified against self-supplied root (NOT pinned)"
+            : `Epoch inclusion proof failed against self-supplied root: ${inclRes.detail}`,
+        });
+      } else {
+        authorityRejected = true;
+        checks.push({
+          name: "trusted_epoch_validator_set_root",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tEpoch),
+          detail:
+            "UNTRUSTED_SIGNER: Top-level epochValidatorSetRoot / epochInclusionProof requires pinned options.trustedEpochValidatorSetRoot",
+        });
       }
     } catch (err) {
       authorityRejected = true;
       checks.push({
-        name: "poseidon_state_root_audit",
+        name: "trusted_epoch_validator_set_root",
         ok: false,
-        elapsedMs: roundMs(nowMs() - tPos),
-        detail: err instanceof Error ? err.message : "Invalid Poseidon proof payload",
+        elapsedMs: roundMs(nowMs() - tEpoch),
+        detail: `UNTRUSTED_SIGNER: ${err instanceof Error ? err.message : "Invalid epochValidatorSetRoot inputs"}`,
       });
     }
-  } else if (proof.kind === "compressed_account") {
-    authorityRejected = true;
-    checks.push({
-      name: "poseidon_state_root_audit",
-      ok: false,
-      elapsedMs: 0,
-      detail: "Missing Light Protocol Poseidon proof payload",
-    });
   }
 
-  // Guard against empty check arrays: an unverified proof can never be valid.
+  // ==========================================================================
+  // PATH D: Tier-1 Light Protocol Poseidon Compressed Account Proofs
+  // ==========================================================================
+  if (isCompressedKind) {
+    if (proof.poseidonProof !== undefined) {
+      const tPos = nowMs();
+      try {
+        const computed = decodeBytes(proof.poseidonProof.computedRoot, 32);
+        const onchain = decodeBytes(proof.poseidonProof.onchainRoot, 32);
+        const leaf = decodeBytes(proof.poseidonProof.leafHash, 32);
+        const siblingsOk =
+          proof.poseidonProof.siblings32B.length > 0 &&
+          proof.poseidonProof.siblings32B.every((s) => decodeBytes(s, 32).byteLength === 32);
+        const groth16Ok =
+          proof.poseidonProof.groth16Proof128B === undefined ||
+          decodeBytes(proof.poseidonProof.groth16Proof128B, 128).byteLength === 128;
+        const rootMatch = constantTimeEqual(computed, onchain);
+        const ok = rootMatch && leaf.byteLength === 32 && siblingsOk && groth16Ok;
+        checks.push({
+          name: "poseidon_state_root_audit",
+          ok,
+          elapsedMs: roundMs(nowMs() - tPos),
+          detail: ok
+            ? `V2 Poseidon tree ${proof.poseidonProof.stateTree.slice(0, 8)}... computed_root == onchain_root (${proof.poseidonProof.siblings32B.length} siblings)`
+            : !rootMatch
+              ? "Canonical V2 Poseidon computed_root diverged from onchain_root"
+              : "Malformed Poseidon Merkle siblings or 128B BN254 Groth16 proof",
+        });
+
+        const pinnedRoots = parsePinnedKeyList(options?.trustedOnchainRoots, 32);
+        if (pinnedRoots.error) {
+          authorityRejected = true;
+          checks.push({
+            name: "trusted_poseidon_root",
+            ok: false,
+            elapsedMs: 0,
+            detail: `UNTRUSTED_SIGNER: Invalid trustedOnchainRoots option (${pinnedRoots.error})`,
+          });
+        } else if (pinnedRoots.provided) {
+          const matched = pinnedRoots.keys.some((r) => constantTimeEqual(r, onchain));
+          if (matched) {
+            pinnedAuthorityMatches += 1;
+            checks.push({
+              name: "trusted_poseidon_root",
+              ok: true,
+              elapsedMs: 0,
+              detail: `Poseidon onchainRoot matched pinned trustedOnchainRoots (${pinnedRoots.keys.length} pinned)`,
+            });
+          } else {
+            authorityRejected = true;
+            checks.push({
+              name: "trusted_poseidon_root",
+              ok: false,
+              elapsedMs: 0,
+              detail: "UNTRUSTED_SIGNER: Poseidon onchainRoot is not in pinned trustedOnchainRoots",
+            });
+          }
+        } else if (pinnedAuthorityMatches === 0) {
+          if (allowUntrustedSelfSigned) {
+            selfSignedOptIns += 1;
+            checks.push({
+              name: "trusted_poseidon_root",
+              ok: true,
+              elapsedMs: 0,
+              detail:
+                "UNTRUSTED_SELF_SIGNED: Poseidon onchainRoot accepted only via allowUntrustedSelfSigned=true (NOT pinned)",
+            });
+          } else {
+            authorityRejected = true;
+            checks.push({
+              name: "trusted_poseidon_root",
+              ok: false,
+              elapsedMs: 0,
+              detail:
+                "UNTRUSTED_SIGNER: No trustedOnchainRoots pin provided for Poseidon proof",
+            });
+          }
+        }
+      } catch (err) {
+        authorityRejected = true;
+        checks.push({
+          name: "poseidon_state_root_audit",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tPos),
+          detail: err instanceof Error ? err.message : "Invalid Poseidon proof payload",
+        });
+      }
+    } else {
+      authorityRejected = true;
+      checks.push({
+        name: "poseidon_state_root_audit",
+        ok: false,
+        elapsedMs: 0,
+        detail: "Missing Light Protocol Poseidon proof payload",
+      });
+    }
+  }
+
   if (checks.length === 0) {
     authorityRejected = true;
     checks.push({
@@ -1477,14 +2622,12 @@ export async function verifyBloodProof(
 
   const allChecksOk = checks.length > 0 && checks.every((c) => c.ok);
   let trustLevel: BloodProofTrustLevel;
-  if (authorityRejected || signatureFailed) {
+  if (authorityRejected || signatureFailed || !allChecksOk) {
     trustLevel = "untrusted_rejected";
   } else if (selfSignedOptIns > 0) {
     trustLevel = "untrusted_self_signed";
-  } else if (pinnedAuthorityMatches > 0 && allChecksOk) {
+  } else if (pinnedAuthorityMatches > 0) {
     trustLevel = "trusted_pinned";
-  } else if (pinnedAuthorityMatches > 0 && !allChecksOk) {
-    trustLevel = "untrusted_rejected";
   } else if (allowUntrustedSelfSigned) {
     trustLevel = "untrusted_self_signed";
   } else {

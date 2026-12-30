@@ -95,7 +95,7 @@ pub fn pong_hash(token: [u8; 32]) -> [u8; 32] {
     file: "block.blood",
     text: raw`    if opens {
         if b.ended && set >= b.have.len() { return .Wrong }
-        if !is_signed_by(b.maker, s.root, seal_of(bytes)) { return .Wrong }
+        if !seal_verified && !is_signed_by(b.maker, s.root, seal_of(bytes)) { return .Wrong }
     } else {
         if s.root != b.roots[set] || s.chained != b.links[set] { return .Wrong }
         if b.has(s.index) { return .Known }

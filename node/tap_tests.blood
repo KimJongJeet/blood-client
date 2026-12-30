@@ -700,3 +700,255 @@ test "BTAP v2 EARLY_SLOT and EARLY_BATCH exact framing, real mainnet extraction,
     }
 }
 
+test "TAP_TYPE_BLOCK_SHREDS (7) encodes exact tick shred, blockhash_offset, Merkle branches, split tx signatures, and bounded BSHM framing" {
+    assert TAP_TYPE_BLOCK_SHREDS == 7u8
+
+    // 1. Real captured mainnet block: verify exact tick shred slot, blockhash_offset, 6-step Merkle branches,
+    //    wire round-trip, and every single one of 254 tx signatures committed across the data shreds!
+    provide { std.sys.Host } {
+        let b = real_block(1)?
+        let .Some(start) = real_start()? else { assert false; return }
+        let x = b.read(.Some(start))?
+        let maker = from_hex(MAKER)?
+        let .Some(shreds_art) = b.shreds_artifact(x) else { assert false; return }
+
+        assert shreds_art.slot == 486108995
+        assert shreds_art.tick_fec_set_index == 12u32
+        assert shreds_art.tick_shred_index_in_set == 0u32
+        assert shreds_art.blockhash_offset == 40u32
+        assert shreds_art.tick_branch.len() == STEPS
+        assert !shreds_art.data_shreds.is_empty()
+        assert shreds_art.verify(maker, x.last, b.roots[12])
+
+        // Check exact wire layout of TAP_TYPE_BLOCK_SHREDS = 7 frame.
+        let frame = tap_block_shreds_frame(shreds_art)
+        let fv = frame.view_of()
+        assert fv[0..4].eq(b"BTAP")
+        assert std.bytes.load_u32_le(fv, 4).to_u64() == fv.len() - TAP_HEADER_LEN
+        assert fv[8] == TAP_TYPE_BLOCK_SHREDS
+        assert std.bytes.load_u64_le(fv, 9) == 486108995
+        assert std.bytes.load_u32_le(fv, 17) == 12u32
+        assert std.bytes.load_u32_le(fv, 21) == 0u32
+        assert std.bytes.load_u32_le(fv, 25) == 40u32
+        let tick_len = std.bytes.load_u16_le(fv, 29).to_u64()
+        assert tick_len == shreds_art.tick_shred_bytes.len()
+        assert fv[31 + 1..31 + 9].eq(fv[9..17]) // header slot inside tick_shred_bytes matches frame slot
+        assert fv[31 + 40..31 + 72].eq(x.last) // exact blockhash_offset inside tick_shred_bytes
+
+        // Round-trip decode and verify cryptographic proofs + leader seals.
+        let .Some(dec) = decode_block_shreds_frame(fv) else { assert false; return }
+        assert dec.slot == 486108995
+        assert dec.tick_fec_set_index == 12u32 && dec.tick_shred_index_in_set == 0u32
+        assert dec.blockhash_offset == 40u32
+        assert dec.tick_shred_bytes == shreds_art.tick_shred_bytes
+        assert dec.data_shreds.len() == shreds_art.data_shreds.len()
+        assert dec.verify(maker, x.last, b.roots[12])
+
+        // Reconstruct contiguous data payload from dec.data_shreds and assert all 254 tx signatures appear verbatim!
+        let rebuilt = std.bytes.Bytes.with_capacity(x.body.len())
+        for rec in dec.data_shreds {
+            let end = std.bytes.load_u16_le(rec.shred_bytes, 22).to_u64()
+            let data_end = end - SEAL_LEN
+            assert data_end >= 24 && data_end <= rec.shred_bytes.len()
+            rebuilt.push_bytes(rec.shred_bytes[24..data_end])
+        }
+        let rebuilt_v = rebuilt.view_of()
+        for si in 0..x.signed.len() {
+            let sig = x.body.view_range(x.signed[si].seal, x.signed[si].seal + SIGNATURE)
+            assert std.bytes.find(rebuilt_v, 0, rebuilt_v.len(), sig) < rebuilt_v.len()
+        }
+
+        // Bounded frame packing: tiny cap ALWAYS keeps tick shred first and packs as many data shreds as fit!
+        let tiny_cap: u64 = 4096
+        let bounded = tap_block_shreds_frame_bounded(shreds_art, tiny_cap)
+        assert bounded.len() <= tiny_cap
+        let .Some(bdec) = decode_block_shreds_frame(bounded.view_of()) else { assert false; return }
+        assert bdec.slot == 486108995 && bdec.blockhash_offset == 40u32
+        assert bdec.tick_shred_bytes == shreds_art.tick_shred_bytes
+        assert bdec.data_shreds.len() >= 1 && bdec.data_shreds.len() < shreds_art.data_shreds.len()
+        assert bdec.verify(maker, x.last, b.roots[12])
+
+        // Publish into a small BSHM v3 ring via ShmRing.publish_block_shreds: never fails oversize!
+        let path = "/tmp/blood-test-bshm-v3-block-shreds.ring"
+        let ring = match (try ShmRing.open_sized(path, 8192, 0xfeed_face_cafe_0007u64)) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        defer { let _ = ring.close() }
+        assert ring.publish_block_shreds(888_000, shreds_art)
+        assert ring.published == 1 && ring.skipped_oversize == 0
+    }
+
+    // 2. Transaction signature deliberately split across 2 consecutive shreds in one FEC set:
+    //    both shreds must be emitted in TAP_TYPE_BLOCK_SHREDS and reconstruct the 64-byte signature!
+    let me = identity(4)
+    let before = genesis(2000)
+    let m = Made { slot: 2001, parent: before.slot, made_ms: 1_766_735_000_000, id: [0; 32], last: before.last, roots: [], shreds: [] }
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(0)
+    head.push_u16_le(1)
+    head.push_byte(1)
+    head.push_u16_le(41)
+    head.push_byte(1)
+    head.push_u64_le(before.slot)
+    head.push_bytes(before.id)
+    push_set(mut m, me, before.roots[before.roots.len() - 1], head, 0x40)
+
+    // Pack 6 payments into one entry (~1100+ bytes > PAYLOAD=963) so a transaction signature crosses the 963B shred boundary!
+    let entry_txs: Vec<std.bytes.Bytes> = []
+    let entry = std.bytes.Bytes.new()
+    let split_sig: [u8; 64] = [0; 64]
+    let found_split = false
+    let cur_off: u64 = 8 + 8 + 32 + 8 // entry_count + num_hashes + hash + tx_count = 56 bytes
+    for n in 0u64..8 {
+        let tx = payment(me, me, 200_100 + n)
+        let sig_start = cur_off + 1
+        let sig_end = sig_start + SIGNATURE
+        if sig_start < PAYLOAD && sig_end > PAYLOAD {
+            for k in 0..64 { split_sig[k] = tx.byte(1 + k) }
+            found_split = true
+        }
+        cur_off += tx.len()
+        entry_txs.push(move tx)
+    }
+    assert found_split
+
+    // Compute exact PoH entry hash over all 8 payment signatures.
+    let sig_leaves: Vec<[u8; 32]> = []
+    for tx in entry_txs { sig_leaves.push(hash_two(0, tx.view_range(1, 1 + SIGNATURE), [])) }
+    while sig_leaves.len() > 1 {
+        let above: Vec<[u8; 32]> = []
+        let k: u64 = 0
+        while k < sig_leaves.len() {
+            above.push(hash_two(1, sig_leaves[k], if k + 1 < sig_leaves.len() { sig_leaves[k + 1] } else { sig_leaves[k] }))
+            k += 2
+        }
+        sig_leaves = move above
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(m.last)
+    h.update(sig_leaves[0])
+    m.last = h.finish()
+    entry.push_u64_le(1)
+    entry.push_u64_le(1)
+    entry.push_bytes(m.last)
+    entry.push_u64_le(entry_txs.len())
+    for tx in entry_txs { entry.push_bytes(tx) }
+    push_set(mut m, me, m.roots[m.roots.len() - 1], entry, 0x40)
+
+    let foot = std.bytes.Bytes.new()
+    foot.push_u64_le(0)
+    foot.push_u16_le(1)
+    foot.push_byte(0)
+    foot.push_u16_le(42)
+    foot.push_byte(1)
+    foot.push_bytes([7u8; 32])
+    foot.push_u64_le(m.made_ms * 1_000_000)
+    foot.push_byte(0)
+    push_set(mut m, me, m.roots[m.roots.len() - 1], foot, 0x40)
+
+    m.last = std.crypto.sha256(m.last)
+    let tick = std.bytes.Bytes.new()
+    tick.push_u64_le(1)
+    tick.push_u64_le(1)
+    tick.push_bytes(m.last)
+    tick.push_u64_le(0)
+    push_set(mut m, me, m.roots[m.roots.len() - 1], tick, 0xc0)
+
+    let blk = Block.new(2001, me.key)
+    for sh in m.shreds { assert offer(mut blk, sh) == .New }
+    let xr = blk.read(.Some(before.last))?
+    let .Some(split_art) = blk.shreds_artifact(xr) else { assert false; return }
+    assert split_art.verify(me.key, m.last, m.roots[m.roots.len() - 1])
+
+    // Confirm FEC set 1 emitted BOTH shred 0 and shred 1, and their concatenated data contains the split 64B signature!
+    let set1_concat = std.bytes.Bytes.new()
+    let set1_count: u64 = 0
+    for rec in split_art.data_shreds {
+        if rec.fec_set_index == 1u32 {
+            let end = std.bytes.load_u16_le(rec.shred_bytes, 22).to_u64() - SEAL_LEN
+            set1_concat.push_bytes(rec.shred_bytes[24..end])
+            set1_count += 1
+        }
+    }
+    assert set1_count == 2
+    assert std.bytes.find(set1_concat.view_of(), 0, set1_concat.len(), split_sig) < set1_concat.len()
+}
+
+test "Desk routes TAP_TYPE_BLOCK_SHREDS (7) right after type 6 to GET /tap?proofs=1 without leaking to legacy GET /tap" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(7, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        let p_v1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move p_v1)
+        desk.welcome(listener, mut poll, after(100))
+        let fd_v1 = pending_caller_fd(desk)
+        std.sys.Net.send(p_v1, std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(p_v1, true)?
+        desk.serve(mut poll, fd_v1.to_u64() + FIRST_CALLER, pages, mut l, after(105))
+        let _ = recv_available(p_v1)
+
+        let p_prf = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move p_prf)
+        desk.welcome(listener, mut poll, after(110))
+        let fd_prf = pending_caller_fd(desk)
+        std.sys.Net.send(p_prf, std.bytes.of_str("GET /tap?proofs=1 HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(p_prf, true)?
+        desk.serve(mut poll, fd_prf.to_u64() + FIRST_CALLER, pages, mut l, after(115))
+        let _ = recv_available(p_prf)
+
+        let me = identity(1)
+        let start = genesis(1000)
+        let b1 = make(me, 1002, start, 1_766_736_001_000, 1)
+        let b2 = make(me, 1003, b1, 1_766_736_002_000, 1)
+        let blk1 = Block.new(1002, me.key)
+        for sh in b1.shreds { assert offer(mut blk1, sh) == .New }
+        let r1 = blk1.read(.Some(start.last))?
+        let prf1 = blk1.proof_artifact(r1, b1.id)
+        let .Some(sh1) = blk1.shreds_artifact(r1) else { assert false; return }
+
+        let blk2 = Block.new(1003, me.key)
+        for sh in b2.shreds { assert offer(mut blk2, sh) == .New }
+        let r2 = blk2.read(.Some(b1.last))?
+        let prf2 = blk2.proof_artifact(r2, b2.id)
+        let .Some(sh2) = blk2.shreds_artifact(r2) else { assert false; return }
+
+        l.tap.read_with_proof_and_shreds(r1, prf1, sh1, 1002, 1000, tap_block_time(r1.made_ms, 0))
+        l.tap.read_with_proof_and_shreds(r2, prf2, sh2, 1003, 1002, tap_block_time(r2.made_ms, 0))
+        desk.tell_tap(mut l.tap, mut poll)
+
+        let raw_v1 = recv_tap_available(p_v1, 65_536)
+        let types_v1: Vec<u8> = []
+        let pos1: u64 = 0
+        while pos1 < raw_v1.len() {
+            let flen = std.bytes.load_u32_le(raw_v1, pos1 + 4).to_u64()
+            types_v1.push(raw_v1[pos1 + 8])
+            pos1 += 8 + flen
+        }
+        assert types_v1 == [TAP_TYPE_BLOCK]
+
+        let raw_prf = recv_tap_available(p_prf, 262_144)
+        let types_prf: Vec<u8> = []
+        let pos2: u64 = 0
+        while pos2 < raw_prf.len() {
+            let flen = std.bytes.load_u32_le(raw_prf, pos2 + 4).to_u64()
+            let ftype = raw_prf[pos2 + 8]
+            types_prf.push(ftype)
+            if ftype == TAP_TYPE_BLOCK_SHREDS {
+                let .Some(ds) = decode_block_shreds_frame(raw_prf[pos2..pos2 + 8 + flen]) else { assert false; return }
+                assert ds.slot == 1002 && ds.verify(me.key, b1.last, b1.roots[b1.roots.len() - 1])
+            }
+            pos2 += 8 + flen
+        }
+        assert types_prf == [TAP_TYPE_BLOCK, TAP_TYPE_BLOCK_PROOF, TAP_TYPE_BLOCK_SHREDS]
+    }
+}
+

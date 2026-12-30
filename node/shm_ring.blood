@@ -1,6 +1,6 @@
 /// Zero-copy `/dev/shm` lock-free Single-Producer Multi-Consumer (SPMC) ring (`BSHM` v3) for
 /// streaming `BTAP` frames (`Block = 1`, `EARLY_SLOT = 2`, `EARLY_BATCH = 3`,
-/// `EARLY_ENTRIES = 4`, `SLOT_ABORT = 5`, `BLOCK_PROOF = 6`) from Blood `node` to Rust `blood-state`,
+/// `EARLY_ENTRIES = 4`, `SLOT_ABORT = 5`, `BLOCK_PROOF = 6`, `BLOCK_SHREDS = 7`) from Blood `node` to Rust `blood-state`,
 /// ShredStream, and Blood `svm` with sub-50us IPC latency and zero TCP loopback copies.
 ///
 /// Exact shared binary layout (little-endian, 64-byte cache-line aligned):
@@ -17,7 +17,7 @@
 ///   Metadata ring `mcache` (bytes 64..16_448, 256 entries × 64 bytes):
 ///     Entry `idx = seq & 255` at offset `64 + idx * 64`:
 ///     +0..8   seqlock        = odd (`seq*2 + 1`) while writing, even (`seq*2 + 2`) when published
-///     +8..12  frame_type     = 1 (Block), 2 (EARLY_SLOT), 3 (EARLY_BATCH), 4 (EARLY_ENTRIES), 5 (SLOT_ABORT), 6 (BLOCK_PROOF)
+///     +8..12  frame_type     = 1 (Block), 2 (EARLY_SLOT), 3 (EARLY_BATCH), 4 (EARLY_ENTRIES), 5 (SLOT_ABORT), 6 (BLOCK_PROOF), 7 (BLOCK_SHREDS)
 ///     +12..16 frame_len      = exact byte length of the BTAP wire frame in `dcache`
 ///     +16..24 dcache_off     = contiguous 8-byte aligned offset inside `dcache`
 ///     +24..32 slot           = Solana slot number
@@ -175,7 +175,7 @@ pub fn ShmRing.publish(mut r: ShmRing, frame_type: u8, slot: u64, now_ns: u64, f
 
 /// Inspects a raw `BTAP` frame header (`magic[4] | frame_len[4] | type[1] | slot[8]`) and publishes it.
 /// Supports all `BTAP` frame types `1` (`Block`), `2` (`EARLY_SLOT`), `3` (`EARLY_BATCH`),
-/// `4` (`EARLY_ENTRIES`), `5` (`SLOT_ABORT`), and `6` (`BLOCK_PROOF`).
+/// `4` (`EARLY_ENTRIES`), `5` (`SLOT_ABORT`), `6` (`BLOCK_PROOF`), and `7` (`BLOCK_SHREDS`).
 pub fn ShmRing.publish_btap(mut r: ShmRing, now_ns: u64, frame: [u8]) -> bool {
     if !r.map.is_live() || frame.len() < TAP_HEADER_LEN + 9 { return false }
     let frame_type = frame[TAP_HEADER_LEN]
@@ -224,6 +224,17 @@ pub fn ShmRing.publish_block_proof(mut r: ShmRing, now_ns: u64, proof: BlockProo
     let slot = proof.slot
     let frame = tap_block_proof_frame(proof)
     r.publish(TAP_TYPE_BLOCK_PROOF, slot, now_ns, frame.view_of())
+}
+
+/// Encodes and publishes one `TAP_TYPE_BLOCK_SHREDS` (`type = 7`) authenticated shred-leaf frame
+/// directly into `BSHM` v3, capping the frame to `min(TAP_BLOCK_SHREDS_MAX_FRAME_BYTES, dcache_size)`
+/// so tick shred inclusion is guaranteed and `publish` never fails oversize.
+pub fn ShmRing.publish_block_shreds(mut r: ShmRing, now_ns: u64, shreds: BlockShredsArtifact) -> bool {
+    if !r.map.is_live() || shreds.slot == 0 || r.dcache_size < 64 { return false }
+    let slot = shreds.slot
+    let cap = std.num.min(TAP_BLOCK_SHREDS_MAX_FRAME_BYTES, r.dcache_size & 0xffff_ffff_ffff_fff8u64)
+    let frame = tap_block_shreds_frame_bounded(shreds, cap)
+    r.publish(TAP_TYPE_BLOCK_SHREDS, slot, now_ns, frame.view_of())
 }
 
 /// Closes and unmaps the shared-memory ring cleanly. Returns `true` if unmapped without error.

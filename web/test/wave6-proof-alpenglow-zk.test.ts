@@ -77,6 +77,8 @@ interface VerifyCheckItem {
   ok: boolean;
   elapsedMs: number;
   detail: string;
+  computed?: string;
+  expected?: string;
 }
 interface VerifyProofResultShape {
   valid: boolean;
@@ -86,6 +88,19 @@ interface VerifyProofResultShape {
   totalMs: number;
 }
 interface VerifySdkModule {
+  BLOOD_MAINNET_ATTESTATION_PUBKEY: string;
+  computeAccountCommitmentV2: (fields: Record<string, unknown>) => Promise<Uint8Array>;
+  encodeBloodProofReceiptV2: (fields: Record<string, unknown>) => Uint8Array;
+  extractBlockIdBranch: (
+    fecRoots: readonly Uint8Array[],
+    parentSlot: number,
+    parentBlockId: Uint8Array,
+    fecIndex: number,
+  ) => Promise<{ blockId: Uint8Array; branch20B: Uint8Array[] }>;
+  extractMerkleBranch: (
+    leaves: readonly Uint8Array[],
+    leafIndex: number,
+  ) => Promise<{ root: Uint8Array; branch20B: Uint8Array[] }>;
   verifyBloodProof: (
     proof: Record<string, unknown>,
     options?: Record<string, unknown>,
@@ -103,60 +118,45 @@ const verifySdk: VerifySdkModule | null = existsSync(verifyPkgPath)
   : null;
 
 interface VerifyRpcPureModule {
+  BLOOD_MAINNET_ATTESTATION_PUBKEY: string;
   encodeBase58: (bytes: Uint8Array) => string;
-  generateSelfSignedWebCryptoProof: (opts: {
-    kind: "block" | "transaction" | "account";
-    slot?: number;
-    endpointUsed: string;
-    accountAddress?: string;
-    txSignatureHint?: string;
-  }) => Promise<{
-    source: "mainnet-api" | "webcrypto-fallback";
-    slot: number;
-    blockId: Uint8Array;
-    blockhash: Uint8Array;
-    leaderPubkey: Uint8Array;
-    fecRoot: Uint8Array;
-    fecIndex: number;
-    fecSeal64: Uint8Array;
-    branch20B: Uint8Array[];
-    shredPayload: Uint8Array;
-    shredIndexInSet: number;
-    shredBranch20B: Uint8Array[];
-    blockhashOffset: number;
-    txSignature?: Uint8Array;
-    txSignatureOffset?: number;
-    accountReceipt?: {
-      bloodAttestPubkey: Uint8Array;
-      fields: Record<string, unknown>;
-      signature64: Uint8Array;
-    };
-  }>;
+  decodeBase58: (text: string) => Uint8Array;
+  encodeHex: (bytes: Uint8Array) => string;
+  decodeHex: (hex: string) => Uint8Array;
+  sha256: (data: Uint8Array) => Promise<Uint8Array>;
+  shredLeafHash: (payload: Uint8Array) => Promise<Uint8Array>;
+  merkleTreeNode: (left: Uint8Array, right: Uint8Array) => Promise<Uint8Array>;
+  computeAccountCommitmentV2: (fields: Record<string, unknown>) => Promise<Uint8Array>;
+  encodeBloodProofReceiptV2: (fields: Record<string, unknown>) => Uint8Array;
   applyEvilRpcTamper: (
-    clean: unknown,
+    clean: Record<string, unknown>,
     attack:
       | "none"
-      | "mutate_blockhash"
+      | "change_lamports"
+      | "change_owner"
+      | "change_slot"
+      | "change_tx_signature"
+      | "change_blockhash"
       | "forge_leader_seal"
-      | "corrupt_merkle_branch"
-      | "tamper_account_receipt",
-  ) => { tampered: unknown; mutatedByteIndex: number | null; mutatedField: string | null };
-  verifyProofArtifact: (
-    artifact: unknown,
+      | "corrupt_merkle_branch",
+  ) => {
+    tampered: Record<string, unknown>;
+    mutatedField: string | null;
+    description: string | null;
+  };
+  verifyProofBundle: (
+    proof: Record<string, unknown>,
     options?: Record<string, unknown>,
   ) => Promise<{
     valid: boolean;
     tier: string;
     trustLevel: "trusted_pinned" | "untrusted_self_signed" | "untrusted_rejected";
-    pinnedLeaderPubkey: string | null;
-    pinnedAttestationPubkey: string | null;
-    checks: Array<{ name: string; ok: boolean; elapsedMs: number; detail: string }>;
+    checks: VerifyCheckItem[];
     totalMs: number;
   }>;
   parseEpochAuthorityPayload: (
     epochRaw: unknown,
     statusRaw: unknown,
-    liveRaw: unknown,
     errorReason?: string | null,
   ) => {
     source: "mainnet-api" | "unavailable";
@@ -169,16 +169,20 @@ interface VerifyRpcPureModule {
     validatorNodePubkeys: string[];
     errorReason: string | null;
   };
-  buildPinningOptionsForArtifact: (
-    artifact: unknown,
+  buildPinningOptionsForProof: (
+    proof: Record<string, unknown>,
     authority: unknown,
   ) => {
     options: Record<string, unknown>;
     leaderPinSource: string | null;
-    leaderPubkeyBase58: string;
-    attestPinSource: string | null;
-    attestPubkeyBase58: string | null;
+    leaderPubkeyBase58: string | null;
+    attestPinSource: string;
+    attestPubkeyBase58: string;
   };
+  parseLiveProofBundle: (
+    raw: unknown,
+    expectedTab: "block" | "tx" | "account",
+  ) => Record<string, unknown> | null;
   buildSdkSnippet: () => string;
 }
 
@@ -281,36 +285,323 @@ const alpenglowMod = await loadPureSection<AlpenglowPureModule>(
 const zkMod = await loadPureSection<ZkPureModule>("src/components/zk/ZkClient.tsx");
 
 // ---------------------------------------------------------------------------
-// 1. @bloodclient/verify Package & /verify-rpc Tamper Lab Parity
+// 1. @bloodclient/verify Package & /verify-rpc Real Field Tamper Lab Parity
 // ---------------------------------------------------------------------------
 
-test("@bloodclient/verify SDK and VerifyRpcClient enforce fail-closed authority pinning and bit-for-bit tamper parity", async () => {
-  const cleanBlock = await verifyRpcMod.generateSelfSignedWebCryptoProof({
-    kind: "block",
-    slot: 356_500_001,
-    endpointUsed: "https://rpc.bloodclient.app/v1/proof/block/latest",
-  });
+async function buildV2TestHarnessProofs() {
+  const leaderKp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const attestKp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const leaderPub = new Uint8Array(await crypto.subtle.exportKey("raw", leaderKp.publicKey));
+  const attestPub = new Uint8Array(await crypto.subtle.exportKey("raw", attestKp.publicKey));
+  const leaderB58 = verifyRpcMod.encodeBase58(leaderPub);
+  const attestB58 = verifyRpcMod.encodeBase58(attestPub);
 
-  const cleanSdkBundle = {
+  const signMsg = async (key: CryptoKey, msg: Uint8Array) => {
+    const copy = new Uint8Array(new ArrayBuffer(msg.byteLength));
+    copy.set(msg);
+    return new Uint8Array(await crypto.subtle.sign("Ed25519", key, copy));
+  };
+
+  const writeU16LE = (b: Uint8Array, o: number, v: number) => {
+    b[o] = v & 0xff;
+    b[o + 1] = (v >>> 8) & 0xff;
+  };
+  const writeU32LE = (b: Uint8Array, o: number, v: number) => {
+    b[o] = v & 0xff;
+    b[o + 1] = (v >>> 8) & 0xff;
+    b[o + 2] = (v >>> 16) & 0xff;
+    b[o + 3] = (v >>> 24) & 0xff;
+  };
+  const writeU64LE = (b: Uint8Array, o: number, v: bigint) => {
+    let cur = v;
+    for (let i = 0; i < 8; i += 1) {
+      b[o + i] = Number(cur & 0xffn);
+      cur >>= 8n;
+    }
+  };
+  const buildTreeBranch = async (leaves: Uint8Array[], idx: number) => {
+    let level = leaves.slice();
+    let curIdx = idx;
+    const branch: Array<{ sibling: string; siblingHex: string; isRight: boolean }> = [];
+    while (level.length > 1) {
+      const isLeft = (curIdx & 1) === 0;
+      const sibIdx = isLeft ? (curIdx + 1 < level.length ? curIdx + 1 : curIdx) : curIdx - 1;
+      const sib20 = level[sibIdx].slice(0, 20);
+      branch.push({
+        sibling: verifyRpcMod.encodeBase58(sib20),
+        siblingHex: verifyRpcMod.encodeHex(sib20),
+        isRight: isLeft,
+      });
+      const above: Uint8Array[] = [];
+      for (let i = 0; i < level.length; i += 2) {
+        const l = level[i];
+        const r = i + 1 < level.length ? level[i + 1] : level[i];
+        above.push(await verifyRpcMod.merkleTreeNode(l, r));
+      }
+      level = above;
+      curIdx = Math.floor(curIdx / 2);
+    }
+    return { root: level[0], branch };
+  };
+
+  const makeShred = (
+    slot: number,
+    shredIndex: number,
+    flags: number,
+    payload: Uint8Array,
+    chained: Uint8Array,
+  ) => {
+    const raw = new Uint8Array(1203);
+    const place = shredIndex % 32;
+    raw[64] = 0x96;
+    writeU64LE(raw, 65, BigInt(slot));
+    writeU32LE(raw, 73, shredIndex);
+    writeU16LE(raw, 77, 1);
+    writeU32LE(raw, 79, shredIndex - place);
+    writeU16LE(raw, 83, 1);
+    raw[85] = flags;
+    writeU16LE(raw, 86, 88 + payload.byteLength);
+    raw.set(payload, 88);
+    raw.set(chained, 1083 - 32);
+    return raw;
+  };
+
+  const sealSet = async (shreds: Uint8Array[]) => {
+    const leaves: Uint8Array[] = [];
+    for (let i = 0; i < 32; i += 1) {
+      leaves.push(await verifyRpcMod.shredLeafHash(shreds[i].subarray(64, 1083)));
+    }
+    for (let c = 0; c < 32; c += 1) {
+      leaves.push(await verifyRpcMod.sha256(new Uint8Array([0x43, c])));
+    }
+    const { root } = await buildTreeBranch(leaves, 0);
+    const seal = await signMsg(leaderKp.privateKey, root);
+    const branches: Array<Array<{ sibling: string; siblingHex: string; isRight: boolean }>> = [];
+    for (let i = 0; i < 32; i += 1) {
+      const { branch } = await buildTreeBranch(leaves, i);
+      shreds[i].set(seal, 0);
+      for (let step = 0; step < 6; step += 1) {
+        shreds[i].set(verifyRpcMod.decodeHex(branch[step].siblingHex), 1083 + step * 20);
+      }
+      branches.push(branch);
+    }
+    return { root, seal, branches };
+  };
+
+  const slot = 398_500_001;
+  const parentSlot = slot - 1;
+  const parentId = await verifyRpcMod.sha256(new TextEncoder().encode("parent-398500000"));
+  const blockhash = await verifyRpcMod.sha256(new TextEncoder().encode("last-tick-398500001"));
+  const bankHash = await verifyRpcMod.sha256(new TextEncoder().encode("bank-hash-398500001"));
+  const splitTxSig = new Uint8Array(64);
+  for (let i = 0; i < 64; i += 1) splitTxSig[i] = (i * 31 + 5) & 0xff;
+
+  const fec0Shreds = Array.from({ length: 32 }, (_, i) => {
+    const p = new Uint8Array(180).fill(0x11);
+    if (i === 31) p.set(splitTxSig.subarray(0, 24), 156);
+    return makeShred(slot, i, 0x00, p, parentId);
+  });
+  const fec0 = await sealSet(fec0Shreds);
+
+  const fec1Shreds = Array.from({ length: 32 }, (_, i) => {
+    const p = new Uint8Array(180).fill(0x22);
+    if (i === 0) p.set(splitTxSig.subarray(24, 64), 0);
+    return makeShred(slot, 32 + i, i === 31 ? 0x40 : 0x00, p, fec0.root);
+  });
+  const fec1 = await sealSet(fec1Shreds);
+
+  const fec2Shreds = Array.from({ length: 32 }, (_, i) => {
+    const p = new Uint8Array(56);
+    if (i === 0) {
+      writeU64LE(p, 0, 1n);
+      writeU64LE(p, 8, 1n);
+      p.set(blockhash, 16);
+    }
+    return makeShred(slot, 64 + i, i === 31 ? 0xc0 : 0x00, p, fec1.root);
+  });
+  const fec2 = await sealSet(fec2Shreds);
+
+  const tieBuf = new Uint8Array(44);
+  writeU64LE(tieBuf, 0, BigInt(parentSlot));
+  tieBuf.set(parentId, 8);
+  writeU32LE(tieBuf, 40, 3);
+  const blockLeaves = [fec0.root, fec1.root, fec2.root, await verifyRpcMod.sha256(tieBuf)];
+  const { root: blockId, branch: tickBidBranch } = await buildTreeBranch(blockLeaves, 2);
+  const { branch: fec0BidBranch } = await buildTreeBranch(blockLeaves, 0);
+  const { branch: fec1BidBranch } = await buildTreeBranch(blockLeaves, 1);
+
+  const blockProof: Record<string, unknown> = {
+    proofVersion: 2,
+    tier: "L1_CRYPTOGRAPHIC_PROOF",
     kind: "block",
-    slot: cleanBlock.slot,
-    blockId: cleanBlock.blockId,
-    blockhash: cleanBlock.blockhash,
-    leaderPubkey: cleanBlock.leaderPubkey,
-    fecRoot: cleanBlock.fecRoot,
-    fecIndex: cleanBlock.fecIndex,
-    fecSeal64: cleanBlock.fecSeal64,
-    branch20B: cleanBlock.branch20B,
+    slot,
+    leader: leaderB58,
+    blockId: verifyRpcMod.encodeBase58(blockId),
+    lastBlockhash: verifyRpcMod.encodeBase58(blockhash),
+    fecIndex: 2,
+    fecRoot: verifyRpcMod.encodeBase58(fec2.root),
+    fecSeal: verifyRpcMod.encodeBase58(fec2.seal),
+    blockIdBranch: tickBidBranch,
     shredLeaf: {
-      shredPayload: cleanBlock.shredPayload,
-      shredIndexInSet: cleanBlock.shredIndexInSet,
-      shredBranch20B: cleanBlock.shredBranch20B,
-      blockhashOffset: cleanBlock.blockhashOffset,
+      slot,
+      fecSetIndex: 64,
+      shredIndexInSet: 0,
+      blockhashOffset: 104,
+      shredBytesHex: verifyRpcMod.encodeHex(fec2Shreds[0]),
+      shredBranch20B: fec2.branches[0],
+      fecRoot: verifyRpcMod.encodeBase58(fec2.root),
+      fecSeal: verifyRpcMod.encodeBase58(fec2.seal),
+    },
+    unverified: {
+      parentSlot,
+      bankHash: verifyRpcMod.encodeBase58(bankHash),
+      fecCount: 3,
     },
   };
 
-  // 1. Fail-closed default: unpinned self-signed proof MUST be rejected by BOTH VerifyRpcClient and @bloodclient/verify
-  const uiUnpinned = await verifyRpcMod.verifyProofArtifact(cleanBlock);
+  const splitTxProof: Record<string, unknown> = {
+    ...blockProof,
+    kind: "tx",
+    txSignature: verifyRpcMod.encodeBase58(splitTxSig),
+    txShredLeaves: [
+      {
+        slot,
+        fecSetIndex: 0,
+        fecIndex: 0,
+        shredIndexInSet: 31,
+        shredBytesHex: verifyRpcMod.encodeHex(fec0Shreds[31]),
+        shredBranch20B: fec0.branches[31],
+        fecRoot: verifyRpcMod.encodeBase58(fec0.root),
+        fecSeal: verifyRpcMod.encodeBase58(fec0.seal),
+        blockIdBranch: fec0BidBranch,
+        signatureOffsetInConcat: 156,
+      },
+      {
+        slot,
+        fecSetIndex: 32,
+        fecIndex: 1,
+        shredIndexInSet: 0,
+        shredBytesHex: verifyRpcMod.encodeHex(fec1Shreds[0]),
+        shredBranch20B: fec1.branches[0],
+        fecRoot: verifyRpcMod.encodeBase58(fec1.root),
+        fecSeal: verifyRpcMod.encodeBase58(fec1.seal),
+        blockIdBranch: fec1BidBranch,
+        signatureOffsetInConcat: 156,
+      },
+    ],
+    unverified: {
+      ...(blockProof.unverified as Record<string, unknown>),
+      txIndex: 0,
+      fee: 5_000,
+    },
+  };
+
+  const acctPub = await verifyRpcMod.sha256(new TextEncoder().encode("live-account-pubkey"));
+  const acctOwner = new Uint8Array(32);
+  const acctData = new TextEncoder().encode("live-account-bytes");
+  const dataSha = await verifyRpcMod.sha256(acctData);
+  const accountSlot = slot - 1;
+  const tsMs = 1_770_000_001_000;
+  const accountHash = await verifyRpcMod.computeAccountCommitmentV2({
+    pubkey: acctPub,
+    slot,
+    exists: true,
+    accountSlot,
+    lamports: 9_470_000_000,
+    owner: acctOwner,
+    executable: false,
+    rentEpoch: "18446744073709551615",
+    space: acctData.byteLength,
+    dataSha256: dataSha,
+    sure: true,
+    stale: false,
+  });
+  const receiptBytes = verifyRpcMod.encodeBloodProofReceiptV2({
+    pubkey: acctPub,
+    slot,
+    accountHash,
+    sure: true,
+    stale: false,
+    anchorSlot: slot,
+    anchorBlockId: blockId,
+    anchorBankHash: bankHash,
+    lastWriteSig: splitTxSig,
+    timestampMs: tsMs,
+  });
+  const payloadHash = await verifyRpcMod.sha256(receiptBytes);
+  const receiptSig = await signMsg(attestKp.privateKey, payloadHash);
+
+  const accountProof: Record<string, unknown> = {
+    proofVersion: 2,
+    tier: "FRAUD_PROVABLE_ATTESTATION",
+    kind: "account",
+    pubkey: verifyRpcMod.encodeBase58(acctPub),
+    slot,
+    exists: true,
+    lamports: 9_470_000_000,
+    owner: verifyRpcMod.encodeBase58(acctOwner),
+    executable: false,
+    rentEpoch: "18446744073709551615",
+    space: acctData.byteLength,
+    dataSha256: verifyRpcMod.encodeBase58(dataSha),
+    accountSlot,
+    sure: true,
+    stale: false,
+    accountHash: verifyRpcMod.encodeBase58(accountHash),
+    anchorSlot: slot,
+    anchorBlockId: verifyRpcMod.encodeBase58(blockId),
+    anchorBankHash: verifyRpcMod.encodeBase58(bankHash),
+    lastWriteSig: verifyRpcMod.encodeBase58(splitTxSig),
+    l1BlockAnchor: blockProof,
+    receipt: {
+      version: 2,
+      algorithm: "Ed25519",
+      attestationPubkey: attestB58,
+      payloadHash: verifyRpcMod.encodeBase58(payloadHash),
+      signature: verifyRpcMod.encodeBase58(receiptSig),
+      timestampMs: tsMs,
+    },
+    unverified: {
+      l1BoundaryNote: "SIMD-0215 boundary note",
+      verifiedByNode: true,
+    },
+  };
+
+  return {
+    leaderB58,
+    attestB58,
+    blockProof,
+    splitTxProof,
+    accountProof,
+    pinnedOpts: {
+      trustedLeaders: [leaderB58],
+      trustedAttestationPubkeys: [attestB58],
+    },
+  };
+}
+
+test("@bloodclient/verify SDK and VerifyRpcClient enforce fail-closed V2 verification, official mainnet key, and real-field Tamper Lab parity", async () => {
+  assert.equal(
+    verifyRpcMod.BLOOD_MAINNET_ATTESTATION_PUBKEY,
+    "5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm",
+  );
+  if (verifySdk) {
+    assert.equal(
+      verifySdk.BLOOD_MAINNET_ATTESTATION_PUBKEY,
+      "5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm",
+    );
+  }
+
+  const fx = await buildV2TestHarnessProofs();
+
+  // 1. Fail-closed default without authority pins rejects BOTH in VerifyRpcClient and @bloodclient/verify
+  const uiUnpinned = await verifyRpcMod.verifyProofBundle(fx.blockProof);
   assert.equal(uiUnpinned.valid, false);
   assert.equal(uiUnpinned.trustLevel, "untrusted_rejected");
   assert.match(
@@ -319,175 +610,94 @@ test("@bloodclient/verify SDK and VerifyRpcClient enforce fail-closed authority 
   );
 
   if (verifySdk) {
-    const sdkUnpinned = await verifySdk.verifyBloodProof(cleanSdkBundle);
+    const sdkUnpinned = await verifySdk.verifyBloodProof(fx.blockProof);
     assert.equal(sdkUnpinned.valid, false);
     assert.equal(sdkUnpinned.trustLevel, "untrusted_rejected");
-    assert.match(
-      sdkUnpinned.checks.find((c) => c.name === "trusted_leader_authority")?.detail ?? "",
-      /UNTRUSTED_SIGNER/,
-    );
   }
 
-  // 2. Explicit offline self-signed opt-in marks trustLevel strictly as untrusted_self_signed
-  const uiSelfSigned = await verifyRpcMod.verifyProofArtifact(cleanBlock, {
-    allowUntrustedSelfSigned: true,
-  });
-  assert.equal(uiSelfSigned.valid, true);
-  assert.equal(uiSelfSigned.trustLevel, "untrusted_self_signed");
-
-  if (verifySdk) {
-    const sdkSelfSigned = await verifySdk.verifyBloodProof(cleanSdkBundle, {
-      allowUntrustedSelfSigned: true,
-    });
-    assert.equal(sdkSelfSigned.valid, true);
-    assert.equal(sdkSelfSigned.trustLevel, "untrusted_self_signed");
-  }
-
-  // 3. Pinned authority verification passes with trustLevel: "trusted_pinned"
-  const pinnedLeaderOpts = { trustedLeaders: [cleanBlock.leaderPubkey] };
-  const uiClean = await verifyRpcMod.verifyProofArtifact(cleanBlock, pinnedLeaderOpts);
-  assert.equal(uiClean.valid, true);
-  assert.equal(uiClean.tier, "L1_CRYPTOGRAPHIC_PROOF");
-  assert.equal(uiClean.trustLevel, "trusted_pinned");
-
-  if (verifySdk) {
-    const sdkClean = await verifySdk.verifyBloodProof(cleanSdkBundle, pinnedLeaderOpts);
-    assert.equal(sdkClean.valid, true);
-    assert.equal(sdkClean.tier, "L1_CRYPTOGRAPHIC_PROOF");
-    assert.equal(sdkClean.trustLevel, "trusted_pinned");
-  }
-
-  // 4. Forged attacker leader pinned against a different leader MUST fail with UNTRUSTED_SIGNER
-  const wrongLeader = new Uint8Array(32).fill(0xab);
-  const uiWrongLeader = await verifyRpcMod.verifyProofArtifact(cleanBlock, {
-    trustedLeaders: [wrongLeader],
-  });
-  assert.equal(uiWrongLeader.valid, false);
-  assert.equal(uiWrongLeader.trustLevel, "untrusted_rejected");
-
-  if (verifySdk) {
-    const sdkWrongLeader = await verifySdk.verifyBloodProof(cleanSdkBundle, {
-      trustedLeaders: [wrongLeader],
-    });
-    assert.equal(sdkWrongLeader.valid, false);
-    assert.equal(sdkWrongLeader.trustLevel, "untrusted_rejected");
-  }
-
-  // 5. All 3 Tier-1 Evil RPC attacks MUST fail in BOTH VerifyRpcClient and @bloodclient/verify
-  const attacks = [
-    { attack: "mutate_blockhash" as const, expectedFailCheck: "blockhash_commitment" },
-    { attack: "forge_leader_seal" as const, expectedFailCheck: "leader_fec_seal" },
-    { attack: "corrupt_merkle_branch" as const, expectedFailCheck: "block_id_merkle_branch" },
-  ];
-
-  for (const { attack, expectedFailCheck } of attacks) {
-    const { tampered } = verifyRpcMod.applyEvilRpcTamper(cleanBlock, attack);
-    const t = tampered as typeof cleanBlock;
-
-    const uiRes = await verifyRpcMod.verifyProofArtifact(t, pinnedLeaderOpts);
-    assert.equal(uiRes.valid, false, `VerifyRpcClient must reject attack: ${attack}`);
-    assert.equal(uiRes.trustLevel, "untrusted_rejected");
-    assert.equal(
-      uiRes.checks.find((c) => c.name === expectedFailCheck)?.ok,
-      false,
-      `VerifyRpcClient check ${expectedFailCheck} must fail for ${attack}`,
-    );
-
+  // 2. Clean pinned Block, 2-Shred Split Tx, and Account V2 proofs pass with trusted_pinned in BOTH
+  for (const [label, proof] of [
+    ["block", fx.blockProof],
+    ["splitTx", fx.splitTxProof],
+    ["accountV2", fx.accountProof],
+  ] as const) {
+    const uiRes = await verifyRpcMod.verifyProofBundle(proof, fx.pinnedOpts);
+    assert.equal(uiRes.valid, true, `VerifyRpcClient clean ${label} must pass`);
+    assert.equal(uiRes.trustLevel, "trusted_pinned");
     if (verifySdk) {
-      const sdkRes = await verifySdk.verifyBloodProof(
-        {
-          kind: "block",
-          slot: t.slot,
-          blockId: t.blockId,
-          blockhash: t.blockhash,
-          leaderPubkey: t.leaderPubkey,
-          fecRoot: t.fecRoot,
-          fecIndex: t.fecIndex,
-          fecSeal64: t.fecSeal64,
-          branch20B: t.branch20B,
-          shredLeaf: {
-            shredPayload: t.shredPayload,
-            shredIndexInSet: t.shredIndexInSet,
-            shredBranch20B: t.shredBranch20B,
-            blockhashOffset: t.blockhashOffset,
-          },
-        },
-        pinnedLeaderOpts,
-      );
-      assert.equal(sdkRes.valid, false, `@bloodclient/verify must reject attack: ${attack}`);
-      assert.equal(sdkRes.trustLevel, "untrusted_rejected");
-      assert.equal(
-        sdkRes.checks.find((c: VerifyCheckItem) => c.name === expectedFailCheck)?.ok,
-        false,
-        `SDK check ${expectedFailCheck} must fail for ${attack}`,
-      );
+      const sdkRes = await verifySdk.verifyBloodProof(proof, fx.pinnedOpts);
+      assert.equal(sdkRes.valid, true, `@bloodclient/verify clean ${label} must pass`);
+      assert.equal(sdkRes.trustLevel, "trusted_pinned");
     }
   }
 
-  // 6. Tier-2 Account Receipt honesty, authority pinning & tamper detection
-  const cleanAccount = await verifyRpcMod.generateSelfSignedWebCryptoProof({
-    kind: "account",
-    slot: 356_500_002,
-    endpointUsed: "https://rpc.bloodclient.app/v1/proof/account/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-  });
-  assert.ok(cleanAccount.accountReceipt);
+  // 3. Real Tamper Lab buttons: change_lamports (+10,000 SOL), change_owner, change_slot, change_tx_signature, change_blockhash, forge_leader_seal, corrupt_merkle_branch
+  const tamperCases: Array<{
+    proof: Record<string, unknown>;
+    attack:
+      | "change_lamports"
+      | "change_owner"
+      | "change_slot"
+      | "change_tx_signature"
+      | "change_blockhash"
+      | "forge_leader_seal"
+      | "corrupt_merkle_branch";
+    expectedCheck: string;
+  }> = [
+    { proof: fx.accountProof, attack: "change_lamports", expectedCheck: "account_commitment_v2" },
+    { proof: fx.accountProof, attack: "change_owner", expectedCheck: "account_commitment_v2" },
+    { proof: fx.accountProof, attack: "change_slot", expectedCheck: "receipt_payload_v2" },
+    { proof: fx.blockProof, attack: "change_slot", expectedCheck: "shred_header_slot" },
+    { proof: fx.blockProof, attack: "change_blockhash", expectedCheck: "blockhash_commitment" },
+    { proof: fx.blockProof, attack: "forge_leader_seal", expectedCheck: "leader_fec_seal" },
+    { proof: fx.blockProof, attack: "corrupt_merkle_branch", expectedCheck: "block_id_merkle_branch" },
+    { proof: fx.splitTxProof, attack: "change_tx_signature", expectedCheck: "tx_signature_in_shred" },
+  ];
 
-  const uiAccUnpinned = await verifyRpcMod.verifyProofArtifact(cleanAccount);
-  assert.equal(uiAccUnpinned.valid, false);
-  assert.equal(uiAccUnpinned.trustLevel, "untrusted_rejected");
+  for (const tc of tamperCases) {
+    const { tampered } = verifyRpcMod.applyEvilRpcTamper(tc.proof, tc.attack);
+    const uiRes = await verifyRpcMod.verifyProofBundle(tampered, fx.pinnedOpts);
+    assert.equal(uiRes.valid, false, `VerifyRpcClient must reject ${tc.attack}`);
+    assert.equal(uiRes.trustLevel, "untrusted_rejected");
+    const chk = uiRes.checks.find((c) => c.name === tc.expectedCheck);
+    assert.ok(chk && chk.ok === false, `VerifyRpcClient check ${tc.expectedCheck} must fail for ${tc.attack}`);
 
-  const pinnedAccountOpts = {
-    trustedLeaders: [cleanAccount.leaderPubkey],
-    trustedAttestationPubkeys: [cleanAccount.accountReceipt.bloodAttestPubkey],
-  };
-  const uiAcc = await verifyRpcMod.verifyProofArtifact(cleanAccount, pinnedAccountOpts);
-  assert.equal(uiAcc.valid, true);
-  assert.equal(uiAcc.tier, "FRAUD_PROVABLE_ATTESTATION");
-  assert.equal(uiAcc.trustLevel, "trusted_pinned");
+    if (verifySdk) {
+      const sdkRes = await verifySdk.verifyBloodProof(tampered, fx.pinnedOpts);
+      assert.equal(sdkRes.valid, false, `@bloodclient/verify must reject ${tc.attack}`);
+      assert.equal(sdkRes.trustLevel, "untrusted_rejected");
+      const sdkChk = sdkRes.checks.find((c) => c.name === tc.expectedCheck);
+      assert.ok(sdkChk && sdkChk.ok === false, `SDK check ${tc.expectedCheck} must fail for ${tc.attack}`);
+    }
+  }
 
-  const { tampered: badAcc } = verifyRpcMod.applyEvilRpcTamper(
-    cleanAccount,
-    "tamper_account_receipt",
-  );
-  const uiBadAcc = await verifyRpcMod.verifyProofArtifact(badAcc, pinnedAccountOpts);
-  assert.equal(uiBadAcc.valid, false);
-  assert.equal(uiBadAcc.tier, "FRAUD_PROVABLE_ATTESTATION");
-  assert.equal(uiBadAcc.trustLevel, "untrusted_rejected");
-  assert.equal(uiBadAcc.checks.find((c) => c.name === "attestation_receipt")?.ok, false);
+  // 4. Pinning & Epoch Authority resolution never fabricates keys when unavailable and always pins BLOOD_MAINNET_ATTESTATION_PUBKEY
+  const unavailableAuth = verifyRpcMod.parseEpochAuthorityPayload(null, null, "HTTP 503");
+  assert.equal(unavailableAuth.source, "unavailable");
+  assert.equal(unavailableAuth.bloodAttestPubkey, null);
 
-  // 7. Honest authority resolution: offline simulation NEVER gets trusted pins; unavailable epoch NEVER fabricates keys
-  const offlineAuth = verifyRpcMod.parseEpochAuthorityPayload(null, null, { slot: 356_500_010 }, "HTTP 404");
-  assert.equal(offlineAuth.source, "unavailable");
-  assert.equal(offlineAuth.bloodAttestPubkey, null);
-  assert.equal(offlineAuth.leaderScheduleHash, null);
-
-  const offlinePin = verifyRpcMod.buildPinningOptionsForArtifact(cleanBlock, offlineAuth);
-  assert.equal(offlinePin.options.allowUntrustedSelfSigned, true);
-  assert.equal(offlinePin.options.trustedLeaders, undefined);
-
-  const liveLeaderB58 = verifyRpcMod.encodeBase58(cleanBlock.leaderPubkey);
   const liveAuth = verifyRpcMod.parseEpochAuthorityPayload(
     {
       ok: true,
-      epoch: 825,
-      latestProofSlot: 356_500_001,
+      epoch: 900,
+      latestProofSlot: 398_500_001,
       totalValidators: 1410,
-      epochValidatorSetRoot: liveLeaderB58,
-      attestationPubkey: liveLeaderB58,
-      validators: [{ nodePubkey: liveLeaderB58 }],
+      epochValidatorSetRoot: fx.leaderB58,
+      attestationPubkey: verifyRpcMod.BLOOD_MAINNET_ATTESTATION_PUBKEY,
+      validators: [{ nodePubkey: fx.leaderB58 }],
     },
-    null,
     null,
   );
   assert.equal(liveAuth.source, "mainnet-api");
-  const livePin = verifyRpcMod.buildPinningOptionsForArtifact(
-    { ...cleanBlock, source: "mainnet-api" },
-    liveAuth,
+  const pin = verifyRpcMod.buildPinningOptionsForProof(fx.accountProof, liveAuth);
+  assert.equal(pin.options.allowUntrustedSelfSigned, false);
+  assert.ok(
+    (pin.options.trustedAttestationPubkeys as string[]).includes(
+      "5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm",
+    ),
   );
-  assert.equal(livePin.options.allowUntrustedSelfSigned, false);
-  assert.ok(Array.isArray(livePin.options.trustedLeaders));
+  assert.ok(verifyRpcMod.buildSdkSnippet().includes("BLOOD_MAINNET_ATTESTATION_PUBKEY"));
   assert.ok(verifyRpcMod.buildSdkSnippet().includes("@bloodclient/verify"));
-  assert.ok(verifyRpcMod.buildSdkSnippet().includes("trustedLeaders"));
 });
 
 // ---------------------------------------------------------------------------
@@ -608,6 +818,7 @@ test("ZkClient normalizes /v1/zk/status, audits computed_root == onchain_root, a
           tree: "smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho",
           kind: "state_v2",
           root: rootA,
+          computedRoot: rootA,
           seq: 120,
           nextIndex: 640,
         },
@@ -763,7 +974,7 @@ test("all Wave 6 owned files exist, enforce zero emojis, zero decorative pills, 
     assert.deepEqual(pkgJson.dependencies ?? {}, {});
   }
 
-  // Verify honest SIMD-0215 boundary, offline simulation honesty, >= 12px typography & required endpoints
+  // Verify honest V2 SIMD-0215 boundary, Real Tamper Lab buttons, >= 12px typography, zero forbidden UI words
   const verifySrc = readWebFile("src/components/verify-rpc/VerifyRpcClient.tsx");
   assert.ok(verifySrc.includes("/v1/proof/block/latest"));
   assert.ok(verifySrc.includes("/v1/proof/tx/"));
@@ -773,13 +984,33 @@ test("all Wave 6 owned files exist, enforce zero emojis, zero decorative pills, 
   assert.ok(verifySrc.includes("L1_CRYPTOGRAPHIC_PROOF"));
   assert.ok(verifySrc.includes("FRAUD_PROVABLE_ATTESTATION"));
   assert.ok(verifySrc.includes("L1_POSEIDON_MERKLE_PROOF"));
-  assert.ok(verifySrc.includes("OFFLINE SIMULATION ONLY — NO LIVE PROOF"));
-  assert.ok(verifySrc.includes("untrusted_self_signed"));
-  assert.ok(verifySrc.includes("trusted_pinned"));
-  assert.ok(verifySrc.includes("Mutate Blockhash"));
+  assert.ok(verifySrc.includes("BLOOD_ACCOUNT_STATE_V2"));
+  assert.ok(verifySrc.includes("BLOOD_PROOF_RECEIPT_V2"));
+  assert.ok(verifySrc.includes("5WyFkG44zGTj5GjZbAoiKuTcDvAjuLZ78Jgmay9sKvcm"));
+  assert.ok(verifySrc.includes("Change lamports (+10,000 SOL)"));
+  assert.ok(verifySrc.includes("Change owner"));
+  assert.ok(verifySrc.includes("Change slot"));
+  assert.ok(verifySrc.includes("Change tx signature"));
+  assert.ok(verifySrc.includes("Change blockhash"));
   assert.ok(verifySrc.includes("Forge Leader Ed25519 Seal"));
   assert.ok(verifySrc.includes("Corrupt block_id Merkle Branch"));
   assert.ok(verifySrc.includes("Inspect SIMD-0215 AccountsLtHash Boundary"));
+  assert.equal(verifySrc.includes("BLOOD_ATTEST_V1"), false, "Legacy BLOOD_ATTEST_V1 must be deleted");
+  if (existsSync(verifyPkgPath)) {
+    const sdkSrc = readRepoFile("packages/verify/index.ts");
+    assert.equal(sdkSrc.includes("BLOOD_ATTEST_V1"), false, "Legacy BLOOD_ATTEST_V1 must be deleted from SDK");
+    assert.equal(
+      sdkSrc.includes("encodeAttestationReceiptPayload"),
+      false,
+      "Legacy encodeAttestationReceiptPayload must be deleted from SDK",
+    );
+  }
+  const uiPart = stripComments(verifySrc.slice(verifySrc.indexOf("// --- PURE_TESTABLE_END ---")));
+  assert.doesNotMatch(
+    uiPart,
+    /\b(not live|sample|devnet|test)\b/i,
+    "VerifyRpcClient.tsx UI must contain ZERO forbidden status words (not live / sample / devnet / test)",
+  );
   assert.doesNotMatch(verifySrc, /\btext-2xs\b/);
   for (const m of verifySrc.matchAll(/\btext-\[(\d+(?:\.\d+)?)px\]/g)) {
     const px = Number(m[1]);

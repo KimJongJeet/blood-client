@@ -302,3 +302,105 @@ test "push_contact_packet and broadcast_self_contact emit valid signed Gossip PU
     assert v2.is_signed(c_pub.outbox[0].body) && v2.wallclock == START.ms + 5_000
     assert v2.contact is .Some(gc) && gc.tvu == .Some(tvu_addr) && gc.gossip == .Some(gossip_addr)
 }
+
+test "ContactInfo V2 parses SOCKET_RPC (2), SOCKET_RPC_PUBSUB (3), and /internal/cluster-nodes serves full fields localhost-only without leaking IPs on /nodes" {
+    assert SOCKET_RPC == 2 && SOCKET_RPC_PUBSUB == 3 && SOCKET_TPU_UDP == 5
+    let me = identity(15)
+    let ip = std.sys.IpAddr.parse("198.51.100.42")?
+
+    // Build ContactInfo V2 wire record with GOSSIP(8001), TPU_FORWARDS_QUIC(8003), TPU_QUIC(8004), RPC(8899), RPC_PUBSUB(8900).
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(me.key)
+    push_varint(mut wire, START.ms)
+    wire.push_u64_le(START.ms * 1000)
+    wire.push_u16_le(50093)
+    push_varint(mut wire, 2)
+    push_varint(mut wire, 2)
+    push_varint(mut wire, 14)
+    wire.push_u32_le(0x12345678)
+    wire.push_u32_le(3212345678)
+    push_varint(mut wire, 3) // Agave
+    push_varint(mut wire, 1) // 1 IP
+    push_ip(mut wire, ip)
+    push_varint(mut wire, 5) // 5 sockets in ascending port order
+    wire.push_byte(SOCKET_GOSSIP)
+    wire.push_byte(0)
+    push_varint(mut wire, 8001)
+    wire.push_byte(SOCKET_DOOR_FORWARD)
+    wire.push_byte(0)
+    push_varint(mut wire, 2) // 8003
+    wire.push_byte(SOCKET_DOOR)
+    wire.push_byte(0)
+    push_varint(mut wire, 1) // 8004
+    wire.push_byte(SOCKET_RPC)
+    wire.push_byte(0)
+    push_varint(mut wire, 895) // 8899
+    wire.push_byte(SOCKET_RPC_PUBSUB)
+    wire.push_byte(0)
+    push_varint(mut wire, 1) // 8900
+    push_varint(mut wire, 0) // 0 extensions
+
+    let r = std.bytes.Reader.new(wire)
+    let .Some(parsed) = read_contact(mut r) else { assert false; return }
+    assert r.is_empty()
+    assert parsed.shred_version == 50093
+    assert parsed.version.feature_set == 3212345678
+    assert parsed.gossip == .Some(std.sys.SocketAddr.from_ip(ip, 8001))
+    assert parsed.door_forward == .Some(std.sys.SocketAddr.from_ip(ip, 8003))
+    assert parsed.door == .Some(std.sys.SocketAddr.from_ip(ip, 8004))
+    assert parsed.rpc == .Some(std.sys.SocketAddr.from_ip(ip, 8899))
+    assert parsed.pubsub == .Some(std.sys.SocketAddr.from_ip(ip, 8900))
+    assert parsed.has(SOCKET_RPC) && parsed.has(SOCKET_RPC_PUBSUB)
+
+    // Ingest into a Client roster via a signed pull response and verify render_nodes stays IP-free while render_cluster_nodes exposes all fields!
+    let c = client()
+    let rec = std.bytes.Bytes.new()
+    rec.push_u32_le(11)
+    rec.push_bytes(wire)
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_u32_le(1)
+    pkt.push_bytes(me.key)
+    pkt.push_u64_le(1)
+    pkt.push_bytes(me.sign(rec))
+    pkt.push_bytes(rec)
+    c.on_packet(std.sys.SocketAddr.from_ip(ip, 8001), pkt, START)
+    assert c.roster.nodes.len() == 1
+
+    let public_nodes = render_nodes(c, START)
+    assert !(std.bytes.to_str(public_nodes) ?? "").contains("198.51.100.42")
+
+    let cluster_bytes = render_cluster_nodes(c, START)
+    let cj = std.json.Cursor.new(cluster_bytes)
+    assert cj.field("at")?.as_u64()? == START.ms
+    let entry = cj.field("nodes")?.index(0)?
+    assert entry.field("pubkey")?.as_str()? == base58(me.key)
+    assert entry.field("gossip")?.as_str()? == "198.51.100.42:8001"
+    assert entry.field("tpu")?.as_str()? == "198.51.100.42:8004"
+    assert entry.field("tpuQuic")?.as_str()? == "198.51.100.42:8004"
+    assert entry.field("tpuForwards")?.as_str()? == "198.51.100.42:8003"
+    assert entry.field("rpc")?.as_str()? == "198.51.100.42:8899"
+    assert entry.field("pubsub")?.as_str()? == "198.51.100.42:8900"
+    assert entry.field("version")?.as_str()? == "2.2.14"
+    assert entry.field("featureSet")?.as_u64()? == 3212345678
+    assert entry.field("shredVersion")?.as_u64()? == 50093
+
+    // Verify localhost-only authorization on GET /internal/cluster-nodes.
+    let word = std.bytes.of_str(WORD)
+    assert cluster_nodes_authorized(b"GET /internal/cluster-nodes HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n", word, true)
+    assert cluster_nodes_authorized(b"GET /internal/cluster-nodes HTTP/1.1\r\nHost: localhost:4790\r\n\r\n", b"", true)
+    assert !cluster_nodes_authorized(b"GET /internal/cluster-nodes HTTP/1.1\r\nHost: 127.0.0.1:4790\r\nX-Forwarded-For: 203.0.113.5\r\n\r\n", word, true)
+    assert !cluster_nodes_authorized(b"GET /internal/cluster-nodes HTTP/1.1\r\nHost: node.bloodclient.app\r\n\r\n", word, true)
+    assert !cluster_nodes_authorized(b"GET /internal/cluster-nodes HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n", word, false)
+    assert cluster_nodes_authorized(std.bytes.of_str("GET /internal/cluster-nodes HTTP/1.1\r\nX-Send-Key: $WORD\r\n\r\n"), word, false)
+
+    // Verify HTTP response headers omit CORS wildcard and set Cache-Control: no-store.
+    let pages = Pages { live: [], nodes: public_nodes, coins: [], cluster_nodes: cluster_bytes }
+    let l = Ledger.new(1, 50093, courier())
+    let ok_resp = answer(b"GET /internal/cluster-nodes HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n", pages, mut l, START).into_str()?
+    assert ok_resp.starts_with("HTTP/1.1 200 OK")
+    assert ok_resp.contains("Cache-Control: no-store")
+    assert !ok_resp.contains("Access-Control-Allow-Origin: *")
+    assert ok_resp.contains("\"rpc\":\"198.51.100.42:8899\"")
+    let denied_resp = answer(b"GET /internal/cluster-nodes HTTP/1.1\r\nHost: evil.example\r\n\r\n", pages, mut l, START).into_str()?
+    assert denied_resp.starts_with("HTTP/1.1 403 ")
+}

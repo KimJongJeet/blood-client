@@ -887,18 +887,25 @@ test "Ledger.pass emits TAP_TYPE_BLOCK_PROOF (6) immediately after every confirm
     assert l.block_proofs_captured == l.passed
     assert l.tap.told >= 1
     assert l.tap.block_proofs == l.tap.told
-    // Ready queue holds alternating [TAP_TYPE_BLOCK(slot), TAP_TYPE_BLOCK_PROOF(slot)] pairs!
-    assert l.tap.ready.len() == l.tap.told * 2
-    let pair: u64 = 0
-    while pair < l.tap.told {
-        let f_blk = l.tap.ready[pair * 2].view_of()
-        let f_prf = l.tap.ready[pair * 2 + 1].view_of()
+    assert l.tap.block_shreds == l.tap.told
+    // Ready queue holds alternating [TAP_TYPE_BLOCK(1), TAP_TYPE_BLOCK_PROOF(6), TAP_TYPE_BLOCK_SHREDS(7)] triples!
+    assert l.tap.ready.len() == l.tap.told * 3
+    let triple: u64 = 0
+    while triple < l.tap.told {
+        let f_blk = l.tap.ready[triple * 3].view_of()
+        let f_prf = l.tap.ready[triple * 3 + 1].view_of()
+        let f_shr = l.tap.ready[triple * 3 + 2].view_of()
         assert tap_frame_type(f_blk) == TAP_TYPE_BLOCK
         assert tap_frame_type(f_prf) == TAP_TYPE_BLOCK_PROOF
+        assert tap_frame_type(f_shr) == TAP_TYPE_BLOCK_SHREDS
         assert tap_frame_slot(f_blk) == tap_frame_slot(f_prf)
+        assert tap_frame_slot(f_blk) == tap_frame_slot(f_shr)
         let .Some(p) = decode_block_proof_frame(f_prf) else { assert false; return }
         assert p.slot == tap_frame_slot(f_blk) && p.verify_seals()
-        pair += 1
+        let .Some(s) = decode_block_shreds_frame(f_shr) else { assert false; return }
+        let tick_root = p.fec_entries[s.tick_fec_set_index.to_u64()].root
+        assert s.slot == p.slot && s.verify(p.leader, p.last_blockhash, tick_root)
+        triple += 1
     }
 }
 
