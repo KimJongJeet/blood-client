@@ -1,0 +1,303 @@
+/// The shelf: the pictures and the texts of the coins that come out on our launchpad. They lie on our own disk for
+/// good, and pump.fun and every terminal read them from there. shelf_main.blood is the server around it.
+///
+///   POST /shelf/picture   a png, jpg, gif or webp as it is         {"picture":"<url>/i/<40 hex of its hash>.<ending>"}
+///   POST /shelf/coin      what a coin says about itself, as JSON   {"uri":"<url>/m/<8 signs of its hash>"}
+///   GET  /i/<name>        a picture, whole or a part of it
+///   GET  /m/<name>        the text of a coin, as pump.fun writes it for its own
+///   GET  /shelf/health    whether it takes files
+///
+/// A name is made out of what it names. So what lies behind it never changes, and everybody may keep it for good.
+namespace bloodclient.shelf
+
+/// The biggest body that is taken. pump.fun itself takes no bigger picture.
+const BODY_MAX: u64 = 15 * 1_048_576
+
+/// How many signs the name of a text has, and how many more it can get.
+priv const SHORT: u64 = 8
+priv const PAD_MAX: u64 = 4
+
+/// How many pieces of its hash a text tries as its name before it gives up.
+priv const TURNS: u64 = 16
+
+priv const KEPT: str = "cache-control: public, max-age=31536000, immutable\r\naccept-ranges: bytes\r\naccess-control-allow-origin: *\r\ncross-origin-resource-policy: cross-origin\r\nx-content-type-options: nosniff\r\nconnection: close\r\n"
+
+/// What the one who runs the shelf decides.
+struct Rules {
+    /// The folder. Pictures lie in `i`, texts in `m`.
+    root: str
+    /// What stands before /i/ and /m/ when somebody asks from outside.
+    url: str
+    /// Whether it takes files. Reading always works.
+    is_open: bool
+    /// The pages that may hand something in from a browser.
+    origins: Vec<str>
+    /// So many bytes have to stay free on the disk. 0: it does not look.
+    min_free: u64
+}
+
+/// Why something is not done: the status, and one sentence for whoever asked.
+struct No {
+    status: str
+    why: str
+}
+
+/// Where something can be handed in.
+@derive(Copy, Eq)
+enum Door { Picture, Coin }
+
+/// Which bytes of a file somebody wants.
+@derive(Copy, Eq)
+enum Part {
+    Whole
+    Piece { from: u64, to: u64 }
+    /// Some that it does not have.
+    Outside
+}
+
+/// What a request gets, as far as its head says.
+enum Plan {
+    /// This answer.
+    Say(std.bytes.Bytes)
+    /// This head, and then these bytes of this file.
+    Show { head: std.bytes.Bytes, file: str, from: u64, to: u64 }
+    /// Its body comes first.
+    Take { door: Door, size: u64 }
+}
+
+/// The ending for a picture, out of its first bytes. What the browser calls it does not count.
+fn ending_of(bytes: [u8]) -> Option<str> {
+    if bytes.starts_with([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { return .Some("png") }
+    if bytes.starts_with([0xff, 0xd8, 0xff]) { return .Some("jpg") }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return .Some("gif") }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes[8..12].eq(b"WEBP") { return .Some("webp") }
+    .None
+}
+
+priv fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }
+
+priv fn is_sign(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' }
+
+/// The type of a picture with this name, if it is a name that we give.
+priv fn picture_type(name: [u8]) -> Option<str> {
+    if name.len() < 44 || name[40] != '.' { return .None }
+    for c in name[0..40] {
+        if !is_hex(c) { return .None }
+    }
+    let ending = name[41..name.len()]
+    if ending.eq(b"png") { return .Some("image/png") }
+    if ending.eq(b"jpg") { return .Some("image/jpeg") }
+    if ending.eq(b"gif") { return .Some("image/gif") }
+    if ending.eq(b"webp") { return .Some("image/webp") }
+    .None
+}
+
+/// The type of the file behind a path. Only names that we give are looked for, so no path leads out of the folder.
+fn type_of(path: [u8]) -> Option<str> {
+    if path.len() < 3 { return .None }
+    let name = path[3..path.len()]
+    if path.starts_with(b"/i/") { return picture_type(name) }
+    if !path.starts_with(b"/m/") || name.len() < SHORT || name.len() > SHORT + PAD_MAX { return .None }
+    for c in name {
+        if !is_sign(c) { return .None }
+    }
+    .Some("application/json")
+}
+
+/// The name of a text: `length` signs out of its hash. Every turn takes another piece of it.
+fn short_name(text: [u8], length: u64, turn: u64) -> str {
+    let hash = std.crypto.sha256(text)
+    for _ in 0..turn / 4 { hash = std.crypto.sha256(hash) }
+    let n = std.bytes.load_u64_be(hash, turn % 4 * 8)
+    let signs = b"0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = std.bytes.Bytes.with_capacity(length)
+    for _ in 0..length {
+        out.push_byte(signs[n % 36])
+        n /= 36
+    }
+    out.to_str() ?? ""
+}
+
+/// Puts a picture on the shelf and says its name. If it lies there already, that one stays.
+fn keep_picture(bytes: [u8], root: str) -> str needs { std.sys.Fs } fails { No, std.sys.IoError } {
+    let .Some(ending) = ending_of(bytes) else {
+        fail No { status: "415 Unsupported Media Type", why: "The picture has to be a png, jpg, gif or webp." }
+    }
+    let hash = std.crypto.sha256(bytes)
+    let name = "${std.enc.hex_str(hash[0..20])}.$ending"
+    if !std.sys.Fs.exists("$root/i/$name")? { std.sys.Fs.write_durable("$root/i/$name", bytes, .Stable)? }
+    name
+}
+
+/// Puts the text of a coin on the shelf and says its name, which has `length` signs. If another text has this name
+/// already, ours gets another one: what lies here is never written over.
+fn keep_text(text: [u8], length: u64, root: str) -> str needs { std.sys.Fs } fails { No, std.sys.IoError } {
+    for turn in 0..TURNS {
+        let name = short_name(text, length, turn)
+        if !std.sys.Fs.exists("$root/m/$name")? {
+            std.sys.Fs.write_durable("$root/m/$name", text, .Stable)?
+            return name
+        }
+        if std.bytes.eq(std.sys.Fs.read("$root/m/$name")?, text) { return name }
+    }
+    fail No { status: "500 Internal Server Error", why: "There is no free name for this coin." }
+}
+
+/// The text of a coin out of what the launch page sends, and how long its name shall be. What is empty is left out.
+fn coin_text(body: [u8], rules: Rules) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { No, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let pad: u64 = try {
+        let coin = std.json.Cursor.new(body)
+        for key in ["name", "symbol", "description", "image", "twitter", "telegram", "website"] {
+            let value = coin.str_or(key, "")?
+            if value.is_empty() {
+                if key != "name" && key != "symbol" && key != "image" { continue }
+                fail No { status: "400 Bad Request", why: "The coin has no $key." }
+            }
+            out.push_str(if out.is_empty() { "{" } else { "," })
+            std.json.push_str(mut out, key)
+            out.push_str(":")
+            std.json.push_str(mut out, value)
+            if key != "image" { continue }
+            if !is_ours(value, rules)? { fail No { status: "400 Bad Request", why: "The picture has to be uploaded here first." } }
+            out.push_str(",\"showName\":true,\"createdOn\":\"https://bloodclient.app\"")
+        }
+        out.push_str("}")
+        coin.u64_or("pad", 0)?
+    } catch {
+        std.json.Bad { .. } => fail No { status: "400 Bad Request", why: "This is not the JSON of a coin." },
+        _ => ?
+    }
+    if pad > PAD_MAX { fail No { status: "400 Bad Request", why: "The pad goes from 0 to $PAD_MAX." } }
+    (out, SHORT + pad)
+}
+
+/// Whether an address is the one of a picture that lies here.
+priv fn is_ours(image: str, rules: Rules) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !image.starts_with("${rules.url}/i/") { return false }
+    let path = image[rules.url.len()..image.len()]
+    type_of(std.bytes.of_str(path)) is .Some(_) && std.sys.Fs.exists("${rules.root}$path")?
+}
+
+/// Puts a body on the shelf and answers with its address.
+fn keep(door: Door, body: [u8], more: str, rules: Rules) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } {
+    let no: No = try {
+        let said = match door {
+            .Picture => "{\"picture\":\"${rules.url}/i/${keep_picture(body, rules.root)?}\"}",
+            .Coin => {
+                let (text, length) = coin_text(body, rules)?
+                "{\"uri\":\"${rules.url}/m/${keep_text(text, length, rules.root)?}\"}"
+            },
+        }
+        return say("200 OK", said, more)
+    } catch {
+        No { status, why } => No { status, why },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("a file could not be written ($kind): $path")
+            No { status: "500 Internal Server Error", why: "The file could not be saved. Please try again." }
+        },
+    }
+    refuse(no, more)
+}
+
+/// An answer that nobody keeps. `more`: further lines for its head.
+fn say(status: str, body: str, more: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(320 + body.len())
+    out.push_str("HTTP/1.1 $status\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n")
+    out.push_str("cache-control: no-store\r\nx-content-type-options: nosniff\r\nconnection: close\r\n$more\r\n")
+    out.push_str(body)
+    out
+}
+
+fn refuse(no: No, more: str) -> std.bytes.Bytes { say(no.status, "{\"error\":${std.json.encode(no.why)}}", more) }
+
+/// A number the way HTTP writes it: digits, and nothing else.
+fn digits(text: [u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Which part of a file of `size` bytes a request wants. Several parts at once, or what else we do not know, is as if it
+/// had asked for no part.
+fn part_of(head: [u8], size: u64) -> Part {
+    let (from, to) = bloodclient.header(head, b"range") ?? (0, 0)
+    let said = head[from..to]
+    let dash = std.bytes.find_byte(said, 0, said.len(), '-')
+    if dash == said.len() || dash < 6 || !said.starts_with(b"bytes=") { return .Whole }
+    let (first, last) = (digits(said[6..dash]), digits(said[dash + 1..said.len()]))
+    if dash == 6 {
+        let .Some(n) = last else { return .Whole }
+        if n == 0 || size == 0 { return .Outside }
+        return .Piece { from: size - std.num.min(n, size), to: size }
+    }
+    let .Some(a) = first else { return .Whole }
+    if dash + 1 < said.len() {
+        let .Some(b) = last else { return .Whole }
+        if b < a { return .Whole }
+        if a < size { return .Piece { from: a, to: std.num.min(b + 1, size) } }
+    }
+    if a < size { .Piece { from: a, to: size } } else { .Outside }
+}
+
+/// What a request asks for: its method and its path.
+fn asked(head: [u8]) -> ([u8], [u8]) from { head } {
+    let line = std.bytes.find(head, 0, head.len(), b"\r\n")
+    let a = std.bytes.find_byte(head, 0, line, ' ')
+    let from = std.num.min(a + 1, line)
+    let to = std.bytes.find_byte(head, from, line, ' ')
+    (head[0..a], head[from..std.bytes.find_byte(head, from, to, '?')])
+}
+
+/// Which pages may read the answer: every one what lies here, and only ours what comes of handing something in.
+fn readers(head: [u8], rules: Rules) -> str {
+    let (_, path) = asked(head)
+    if !path.eq(b"/shelf/picture") && !path.eq(b"/shelf/coin") { return "access-control-allow-origin: *\r\n" }
+    let (from, to) = bloodclient.header(head, b"origin") ?? (0, 0)
+    for origin in rules.origins {
+        if head[from..to].eq(std.bytes.of_str(origin)) { return "access-control-allow-origin: $origin\r\nvary: origin\r\n" }
+    }
+    "vary: origin\r\n"
+}
+
+/// What a request gets, by its head alone.
+fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs } fails { No } {
+    let (method, path) = asked(head)
+    if method.eq(b"OPTIONS") {
+        let may = "access-control-allow-methods: GET, HEAD, POST\r\naccess-control-allow-headers: content-type, range\r\naccess-control-max-age: 86400\r\n"
+        return .Say(say("200 OK", "{}", "$more$may"))
+    }
+    let door: Option<Door> = if path.eq(b"/shelf/picture") { .Some(.Picture) } else if path.eq(b"/shelf/coin") { .Some(.Coin) } else { .None }
+    if door is .Some(door) {
+        if !method.eq(b"POST") { fail No { status: "405 Method Not Allowed", why: "This only takes a POST." } }
+        if !rules.is_open { fail No { status: "403 Forbidden", why: "The shelf takes no files at the moment." } }
+        let .Some((from, to)) = bloodclient.header(head, b"content-length") else {
+            fail No { status: "411 Length Required", why: "The request has to say how long it is." }
+        }
+        let .Some(size) = digits(head[from..to]) else { fail No { status: "400 Bad Request", why: "The length is not a number." } }
+        if size > BODY_MAX { fail No { status: "413 Content Too Large", why: "A file can have 15 MB at most." } }
+        return .Take { door, size }
+    }
+    let is_head = method.eq(b"HEAD")
+    if !is_head && !method.eq(b"GET") { fail No { status: "405 Method Not Allowed", why: "This can only be read." } }
+    if path.eq(b"/shelf/health") { return .Say(say("200 OK", "{\"ok\":true,\"open\":${rules.is_open}}", more)) }
+    let gone = No { status: "404 Not Found", why: "There is no such file here." }
+    let .Some(kind) = type_of(path) else { fail gone }
+    let file = "${rules.root}${std.text.from_utf8_slice(path) ?? ""}"
+    let size: u64 = try { std.sys.Fs.stat(file)?.len } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail gone,
+        std.sys.IoError { .. } => fail No { status: "500 Internal Server Error", why: "The file cannot be read at the moment." },
+    }
+    let (status, from, to, lines): (str, u64, u64, str) = match part_of(head, size) {
+        .Whole => ("200 OK", 0, size, ""),
+        .Piece { from, to } => ("206 Partial Content", from, to, "content-range: bytes $from-${to - 1}/$size\r\n"),
+        .Outside => return .Say(refuse(No { status: "416 Range Not Satisfiable", why: "The file is not that long." }, "${more}content-range: bytes */$size\r\n")),
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("HTTP/1.1 $status\r\ncontent-type: $kind\r\ncontent-length: ${to - from}\r\n$lines$KEPT\r\n")
+    .Show { head: out, file, from, to: if is_head { from } else { to } }
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the Blood compiler on this package from a copy on the Linux disk, where it is many times
-# faster than under /mnt/c. Usage: node/blood.sh test | check | lint | build | knock | dig
+# faster than under /mnt/c. Usage: node/blood.sh test | check | lint | build | knock | dig | shelf
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="${BLOOD_CLIENT_WORK:-$HOME/.cache/blood-client}"
@@ -15,5 +15,6 @@ case "${1:-test}" in
   build) shift || true; blood build bloodclient.main -o "$work/bin/bloodclient" "$@" ;;
   knock) shift; blood build bloodclient.knock.main -o "$work/bin/knock" --release "$@" ;;
   dig) shift; blood build bloodclient.dig.main -o "$work/bin/dig" --release "$@" ;;
+  shelf) shift; blood build bloodclient.shelf.main -o "$work/bin/shelf" --release "$@" ;;
   *) blood "$@" ;;
 esac
