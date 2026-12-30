@@ -45,13 +45,20 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info, warn};
 
-const MAX_ACCOUNTS_BATCH: usize = 100;
+/// So many accounts can be asked for at once from outside, and so much data they may have together.
+const MAX_ACCOUNTS_BATCH: usize = 1_000;
+const MAX_ACCOUNTS_BYTES: usize = 32 * 1024 * 1024;
+/// Our own processes may ask for more: the engine reads all that it needs for a start.
+const MAX_OWN_ACCOUNTS_BATCH: usize = 100_000;
+const ACCOUNTS_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const ACCOUNTS_READ_AT_ONCE: usize = 100;
+const ACCOUNTS_READ_TRIES: usize = 4;
 const MAX_STATUSES_BATCH: usize = 256;
 const MAX_SEED_BATCH: usize = 100;
 const MAX_SEED_ACCOUNT_DATA: usize = 10 * 1024 * 1024;
 const SEED_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const RPC_BODY_LIMIT: usize = 262_144;
-const DEFAULT_TOKENS_LIMIT: usize = 200;
+const DEFAULT_TOKENS_LIMIT: usize = 1_000;
 const MAX_TOKENS_LIMIT: usize = crate::rpc::MAX_LIST_ACCOUNTS;
 const DEFAULT_SIGS_LIMIT: usize = 50;
 const MAX_SIGS_LIMIT: usize = 1_000;
@@ -644,8 +651,12 @@ pub fn extract_rate_limit_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> I
     resolve_rate_limit_identity(headers, peer, false).client_ip
 }
 
+/// The caller is a process on this machine, or our site: it knows the send key.
+#[derive(Clone, Copy)]
+struct Ours;
+
 async fn rate_limit_middleware(
-    State(limiter): State<Arc<IpTokenBucketLimiter>>,
+    State((limiter, send_key)): State<(Arc<IpTokenBucketLimiter>, Arc<str>)>,
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
@@ -655,7 +666,10 @@ async fn rate_limit_middleware(
         .map(|ci| ci.0);
     let is_unix_peer = req.extensions().get::<TrustedUnixPeer>().is_some();
     let identity = resolve_rate_limit_identity(req.headers(), peer, is_unix_peer);
-    if !limiter.check_identity(identity, Instant::now()) {
+    let has_key = !send_key.is_empty() && verify_send_key(req.headers(), &send_key).is_ok();
+    if identity.exempt_loopback || has_key {
+        req.extensions_mut().insert(Ours);
+    } else if !limiter.check_identity(identity, Instant::now()) {
         let mut resp = cors_json_response(
             StatusCode::TOO_MANY_REQUESTS,
             "no-store",
@@ -698,7 +712,10 @@ pub fn build_router_with_rate_limiter(
     state.rpc.attach_hub(Arc::clone(&state.hub));
     state.rpc.attach_zk(Arc::clone(&state.zk));
 
+    let send_key: Arc<str> = state.send_key.as_str().into();
     let seed_route = post(handle_seed).layer(DefaultBodyLimit::max(SEED_BODY_LIMIT));
+    let accounts_route =
+        post(handle_post_accounts).layer(DefaultBodyLimit::max(ACCOUNTS_BODY_LIMIT));
     let root_route = get(handle_root_get)
         .post(handle_rpc_post)
         .options(handle_rpc_options)
@@ -879,7 +896,7 @@ pub fn build_router_with_rate_limiter(
         .route("/state/ws", get(ws_endpoint))
         .route("/ws", get(ws_endpoint))
         .route("/state/account/:pubkey", get(handle_get_account))
-        .route("/state/accounts", post(handle_post_accounts))
+        .route("/state/accounts", accounts_route)
         .route("/state/tokens/:owner", get(handle_get_tokens))
         .route("/state/signatures/:address", get(handle_get_signatures))
         .route("/state/address/:address", get(handle_get_address))
@@ -895,7 +912,7 @@ pub fn build_router_with_rate_limiter(
         .route("/state/jito/statuses", post(handle_jito_statuses))
         .route("/state/jito/inflight", post(handle_jito_inflight))
         .with_state(state)
-        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
+        .layer(middleware::from_fn_with_state((limiter, send_key), rate_limit_middleware))
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,6 +1058,9 @@ struct TokensResponse {
     tip: u64,
     /// False if token accounts may be missing: while the full snapshot is loading, or beyond `limit`.
     complete: bool,
+    /// How many there are. `None` if they are too many to look for the richest, then none is listed.
+    total: Option<usize>,
+    /// The ones with the most in them come first.
     tokens: Vec<TokenAccountItemResponse>,
 }
 
@@ -3696,6 +3716,7 @@ async fn handle_get_account(
 
 async fn handle_post_accounts(
     State(state): State<Arc<AppState>>,
+    ours: Option<Extension<Ours>>,
     body: Bytes,
 ) -> Result<Json<AccountsBatchResponse>, (StatusCode, Json<ErrorBody>)> {
     let tokens: Vec<String> = split_tokens(&body)
@@ -3704,55 +3725,80 @@ async fn handle_post_accounts(
         .map(ToString::to_string)
         .collect();
 
-    if tokens.len() > MAX_ACCOUNTS_BATCH {
+    let (most, most_bytes) = match ours {
+        Some(_) => (MAX_OWN_ACCOUNTS_BATCH, usize::MAX),
+        None => (MAX_ACCOUNTS_BATCH, MAX_ACCOUNTS_BYTES),
+    };
+    if tokens.len() > most {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
-            format!("too many pubkeys (max {MAX_ACCOUNTS_BATCH})"),
+            format!("too many pubkeys (max {most})"),
         ));
     }
 
     let db = Arc::clone(&state.db);
-    let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<AccountsBatchResponse> {
-        let mut valid_keys = Vec::with_capacity(tokens.len());
-        let mut valid_positions = Vec::with_capacity(tokens.len());
-        for (idx, tok) in tokens.iter().enumerate() {
-            if let Some(pk) = decode_pubkey(tok) {
-                valid_keys.push(pk);
-                valid_positions.push(idx);
+    tokio::task::spawn_blocking(move || read_accounts_together(&db, &tokens, most_bytes))
+        .await
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
+        .map(Json)
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "these accounts have more than 32 MB of data, ask for fewer at once",
+            )
+        })
+}
+
+/// Reads any number of accounts, all with the same exact slot. `None` if they have more than `most_bytes` of data.
+fn read_accounts_together(
+    db: &StateDb,
+    tokens: &[String],
+    most_bytes: usize,
+) -> anyhow::Result<Option<AccountsBatchResponse>> {
+    'again: for _ in 0..ACCOUNTS_READ_TRIES {
+        let first = db.read_exact(&[])?;
+        let mut answer = AccountsBatchResponse {
+            slot: first.tip.max(first.exact_slot),
+            exact_slot: first.exact_slot,
+            accounts: Vec::with_capacity(tokens.len()),
+        };
+        let mut bytes = 0;
+        for part in tokens.chunks(ACCOUNTS_READ_AT_ONCE) {
+            let keys: Vec<Option<[u8; 32]>> = part.iter().map(|text| decode_pubkey(text)).collect();
+            let mut read = db.read_exact(&keys.iter().flatten().copied().collect::<Vec<_>>())?;
+            if read.exact_slot != answer.exact_slot {
+                // A new layer has come in between.
+                continue 'again;
+            }
+            answer.slot = read.tip.max(read.exact_slot);
+            let mut found = std::mem::take(&mut read.accounts).into_iter();
+            for key in keys {
+                let account = key.and_then(|_| found.next());
+                let row = account.as_ref().and_then(|account| account.row.as_ref());
+                bytes += row.map_or(0, |row| row.data.len());
+                answer.accounts.push(match account {
+                    Some(account) => account_lookup(&read, account),
+                    // What is no address stays unknown.
+                    None => AccountLookupResponse {
+                        slot: read.exact_slot,
+                        known: false,
+                        sure: false,
+                        stale: false,
+                        exact: false,
+                        partial: false,
+                        changed_slot: None,
+                        account: None,
+                    },
+                });
+            }
+            if bytes > most_bytes {
+                return Ok(None);
             }
         }
-
-        let mut read = db.read_exact(&valid_keys)?;
-        let accounts = std::mem::take(&mut read.accounts);
-        // What is no address stays unknown.
-        let mut out: Vec<AccountLookupResponse> = tokens
-            .iter()
-            .map(|_| AccountLookupResponse {
-                slot: read.exact_slot,
-                known: false,
-                sure: false,
-                stale: false,
-                exact: false,
-                partial: false,
-                changed_slot: None,
-                account: None,
-            })
-            .collect();
-        for (pos, account) in valid_positions.into_iter().zip(accounts) {
-            out[pos] = account_lookup(&read, account);
-        }
-
-        Ok(AccountsBatchResponse {
-            slot: read.tip.max(read.exact_slot),
-            exact_slot: read.exact_slot,
-            accounts: out,
-        })
-    })
-    .await
-    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?
-    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
-
-    Ok(Json(resp))
+        return Ok(Some(answer));
+    }
+    anyhow::bail!("the exact slot moved on each time while the accounts were read")
 }
 
 async fn handle_get_tokens(
@@ -3804,13 +3850,13 @@ async fn handle_get_tokens(
 
     let read = move |db: &StateDb| {
         if unsupported_program {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), Some(0)));
         }
         read_owner_tokens(db, &owner_key, mint_filter.as_ref(), program_filter, limit)
     };
 
     let db = &state.db;
-    let (slot, (tokens, cut), whole) =
+    let (slot, (tokens, total), whole) =
         match exact::read_list(db, owner_key, ReadAt::default(), read).await {
             Ok((slot, found)) => (slot, found, true),
             // The site may show what there is, as long as it says that something may be missing.
@@ -3835,21 +3881,28 @@ async fn handle_get_tokens(
         slot,
         exact_slot: slot,
         tip: db.indexed_slot().max(slot),
-        complete: whole && !cut,
+        complete: whole && total == Some(tokens.len()),
+        total,
         tokens,
     }))
 }
 
-/// The first `limit` token accounts of an owner, and whether there are more.
+/// The `limit` token accounts of an owner with the most in them, and how many there are. Nobody looks for the
+/// richest among more than [`MAX_TOKENS_LIMIT`].
 fn read_owner_tokens(
     db: &StateDb,
     owner: &[u8; 32],
     mint_filter: Option<&[u8; 32]>,
     program_filter: Option<u8>,
     limit: usize,
-) -> anyhow::Result<(Vec<TokenAccountItemResponse>, bool)> {
-    let mut entries = db.get_owner_tokens(owner, mint_filter, program_filter, limit + 1)?;
-    let cut = entries.len() > limit;
+) -> anyhow::Result<(Vec<TokenAccountItemResponse>, Option<usize>)> {
+    let mut entries =
+        db.get_owner_tokens(owner, mint_filter, program_filter, MAX_TOKENS_LIMIT + 1)?;
+    if entries.len() > MAX_TOKENS_LIMIT {
+        return Ok((Vec::new(), None));
+    }
+    let total = entries.len();
+    entries.sort_unstable_by_key(|entry| (std::cmp::Reverse(entry.amount), entry.token_account));
     entries.truncate(limit);
 
     let keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
@@ -3894,7 +3947,7 @@ fn read_owner_tokens(
             })
         })
         .collect();
-    Ok((tokens, cut))
+    Ok((tokens, Some(total)))
 }
 
 async fn handle_get_signatures(
@@ -6536,6 +6589,124 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(short(&accounts[0]), (100, [true, true, false, true], Some(1)));
         assert_eq!(short(&accounts[1]), (102, [true, true, false, false], Some(2)));
         assert_eq!(short(&accounts[2]), (102, [true, true, false, false], None));
+    }
+
+    /// A thousand accounts from outside, any number for our own processes and for the site with its key.
+    #[tokio::test]
+    async fn many_accounts_are_read_at_once_and_only_our_own_callers_have_no_limit() {
+        let (_, state, _dir) = spawn_test_server("the-key").await;
+        let long = StoredAccount {
+            slot: 90,
+            lamports: 1,
+            owner: [7; 32],
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: vec![1; 9 * 1024 * 1024],
+        };
+        let short = StoredAccount { data: vec![2; 3], ..long.clone() };
+        let key = |n: u16| {
+            let mut key = [3; 32];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            key
+        };
+        let mut rows: Vec<_> = (0..1_001).map(|n| (key(n), short.clone())).collect();
+        rows.extend((2_000..2_004).map(|n| (key(n), long.clone())));
+        snapshot(&state.db, 100, &rows);
+
+        // One question a minute for everybody else.
+        let limiter = Arc::new(IpTokenBucketLimiter::new(1.0 / 60.0, 1.0));
+        let router = build_router_with_rate_limiter(Arc::clone(&state), limiter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/state/accounts", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let app = router.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let ask = |keys: std::ops::Range<u16>, from: &'static str, send_key: &'static str| {
+            let body = keys.map(|n| encode_pubkey(&key(n))).collect::<Vec<_>>().join("\n");
+            let mut request = client.post(&url).body(body);
+            if !from.is_empty() {
+                request = request.header("x-blood-real-peer", from);
+            }
+            if !send_key.is_empty() {
+                request = request.header("x-send-key", send_key);
+            }
+            async move {
+                let answer = request.send().await.unwrap();
+                (answer.status().as_u16(), answer.json::<Value>().await.unwrap())
+            }
+        };
+
+        let (status, all) = ask(0..1_001, "", "").await;
+        assert_eq!((status, all["accounts"].as_array().unwrap().len()), (200, 1_001));
+        assert_eq!(all["exactSlot"], 100);
+        assert!(all["accounts"].as_array().unwrap().iter().all(|a| a["account"]["dataBase64"] == "AgIC"));
+        assert_eq!(ask(2_000..2_004, "", "").await.0, 200);
+
+        assert_eq!(ask(0..1_000, "203.0.113.1", "").await.0, 200);
+        assert_eq!(ask(0..1_001, "203.0.113.2", "").await.0, 400);
+        assert_eq!(ask(2_000..2_003, "203.0.113.3", "").await.0, 200);
+        assert_eq!(ask(2_000..2_004, "203.0.113.4", "").await.0, 400);
+
+        for _ in 0..3 {
+            assert_eq!(ask(0..1_001, "203.0.113.5", "the-key").await.0, 200);
+        }
+        assert_eq!(ask(0..1, "203.0.113.5", "the-kex").await.0, 200);
+        assert_eq!(ask(0..1, "203.0.113.5", "the-kex").await.0, 429);
+        assert_eq!(ask(0..1, "203.0.113.5", "").await.0, 429);
+    }
+
+    /// Whoever has more token accounts than fit in must not lose the ones with something in them.
+    #[tokio::test]
+    async fn the_token_accounts_with_the_most_in_them_come_first() {
+        let (base, state, _dir) = spawn_test_server("").await;
+        let (owner, mint) = ([0x51; 32], [0x52; 32]);
+        let rows: Vec<_> = [0, 5, 0, 9, 7, 5]
+            .iter()
+            .zip(1..)
+            .map(|(&amount, n)| {
+                let mut data = vec![0; 165];
+                data[..32].copy_from_slice(&mint);
+                data[32..64].copy_from_slice(&owner);
+                data[64..72].copy_from_slice(&u64::to_le_bytes(amount));
+                data[108] = 1;
+                let row = StoredAccount {
+                    slot: 90,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data,
+                };
+                ([n; 32], row)
+            })
+            .collect();
+        snapshot(&state.db, 100, &rows);
+
+        let read = |query: &str| {
+            let url = format!("{base}/state/tokens/{}{query}", encode_pubkey(&owner));
+            async move {
+                let page: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+                let tokens = page["tokens"].as_array().unwrap().iter();
+                let of = |t: &Value| (decode_pubkey(t["pubkey"].as_str().unwrap()).unwrap()[0], t["amount"].clone());
+                let tokens: Vec<_> = tokens.map(of).map(|(n, a)| (n, a.as_str().unwrap().to_owned())).collect();
+                (tokens, page["total"].clone(), page["complete"].clone())
+            }
+        };
+        let list = |tokens: &[(u8, &str)]| -> Vec<_> {
+            tokens.iter().map(|(n, amount)| (*n, (*amount).to_string())).collect()
+        };
+        let all = list(&[(4, "9"), (5, "7"), (2, "5"), (6, "5"), (1, "0"), (3, "0")]);
+        assert_eq!(read("").await, (all.clone(), 6.into(), true.into()));
+        assert_eq!(read("?limit=6").await, (all.clone(), 6.into(), true.into()));
+        assert_eq!(read("?limit=3").await, (all[..3].to_vec(), 6.into(), false.into()));
+        let other_program = format!("?program={}", encode_pubkey(&mint));
+        assert_eq!(read(&other_program).await, (Vec::new(), 0.into(), true.into()));
     }
 
     #[tokio::test]
