@@ -434,9 +434,10 @@ export async function BloodRpcApi() {
               redact URLs, API keys, and auth tokens within a 240-char cap).
             </li>
             <li>
-              <strong>Non-truncating <C>getProgramAccounts</C>:</strong> oversized program scans never silently
-              truncate; <C>blood-state</C> returns JSON-RPC <C>-32005</C> directing callers to cursor-paginated{" "}
-              <C>getProgramAccountsV2</C> (<C>limit</C> + <C>paginationKey</C>).
+              <strong>Non-truncating <C>getProgramAccounts</C>:</strong> up to <C>50,000</C> accounts and{" "}
+              <C>64 MB</C> per answer. Anything larger is never cut short but refused with JSON-RPC <C>-32005</C>: ask
+              the cursor-paginated <C>getProgramAccountsV2</C> (<C>limit</C> + <C>paginationKey</C>) instead. A look
+              through a whole program may take <C>30</C> seconds, and every caller has one of them at a time.
             </li>
             <li>
               <strong>Honest execution-status &amp; balance semantics:</strong> <C>getSignatureStatuses</C> and{" "}
@@ -661,7 +662,7 @@ export async function BloodRpcApi() {
               <MethodName>getProgramAccounts</MethodName>,
               "CF_PROGRAM_ACCOUNTS",
               "0 RPC",
-              <>Params: <C>[programId, &#123; encoding?, filters?, dataSlice?, withContext? &#125;?]</C>. Secondary-indexed scan with inline <C>dataSize</C> + 8-byte discriminator; oversized scans return non-truncating <C>-32005</C> directing to <C>getProgramAccountsV2</C>.</>,
+              <>Params: <C>[programId, &#123; encoding?, filters?, dataSlice?, withContext?, changedSinceSlot? &#125;?]</C>. Filters: <C>dataSize</C>, <C>memcmp</C>, <C>tokenAccountState</C>. Up to <C>50,000</C> accounts and <C>64 MB</C> per answer, otherwise <C>-32005</C>: use <C>getProgramAccountsV2</C>.</>,
             ],
             [
               <MethodName>getProgramAccountsV2</MethodName>,
@@ -986,10 +987,15 @@ export async function BloodRpcApi() {
               <C>noCache: true</C> skips the 10-second, 2,000-entry local Hybrid LRU cache.
             </li>
             <li>
-              <C>getProgramAccounts</C>: Backed by RocksDB <C>CF_PROGRAM_ACCOUNTS</C> with inline <C>dataSize</C> and
-              8-byte discriminator filters. When a scan exceeds safe single-response bounds, <C>blood-state</C> never
-              silently truncates — it returns JSON-RPC <C>-32005</C> instructing callers to paginate deterministically
-              via <C>getProgramAccountsV2</C>.
+              <C>getProgramAccounts</C> &amp; <C>getProgramAccountsV2</C>: Backed by RocksDB{" "}
+              <C>CF_PROGRAM_ACCOUNTS</C>. If an answer has <C>blood.emptyAccountsLeftOut</C> next to <C>result</C>, the
+              token accounts of the mint that hold nothing are not in the list; everything else is complete. The field
+              goes away by itself once our index has them.
+            </li>
+            <li>
+              Pages of <C>getProgramAccountsV2</C> by mint: <C>blood.pageBeforeSlot</C> says that the page before was
+              read at an older slot. Accounts whose amount changed in between can be missing or come twice; ask with{" "}
+              <C>changedSinceSlot</C> to get them.
             </li>
             <li>
               <C>sendTransaction</C>: Runs a dual-rail write path with zero upstream RPC overhead. On the direct QUIC
