@@ -165,20 +165,64 @@ test "a deployment is paid with the lamports of the buffer, as on mainnet" {
 }
 
 test "an old program goes on running, but none is deployed, put in its place or made final any more" {
+    provide { std.sys.Host } {
+        // A program of the first version, as the test of what a program is has it.
+        let file = std.sys.Fs.read("fixtures/lenient.bin")?
+        let old = file.view_range(4, 4 + std.bytes.load_u32_le(file, 0).to_u64()).to_vec()
+        assert read_program(old)?.version == 0
+        let b = pc_test_bank()
+        let payer = pc_test_key(1, 1)
+        let prog = pc_test_key(8, 1)
+        let buf = pc_test_key(8, 2)
+        let pd = lt_program(mut b, prog, payer, lt_elf(0, 200), PC_TEST_SOL)
+        b.store.put(buf, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: lt_buffer(payer, old), executable: false })
+        let upgrade = pc_test_loader_upgrade(pd, prog, buf, pc_test_key(1, 2), payer, true)
+        assert lt_why(b.run(pc_test_draft(payer, [upgrade], pc_test_key(9, 100)))) == .Some(INVALID_ACCOUNT)
+        let fresh = pc_test_key(8, 3)
+        let steps = [
+            pc_test_create_account(payer, fresh, 422_300, 36, THIRD_LOADER),
+            pc_test_loader_deploy(payer, loader_programdata_address(fresh) ?? SYSTEM, fresh, buf, .Some(payer), old.len()),
+        ]
+        assert lt_why(b.run(pc_test_draft(payer, steps, pc_test_key(9, 100)))) == .Some(INVALID_ACCOUNT)
+
+        // One that was deployed when that was still allowed.
+        b.store.put(pd, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: loader_home(7, payer, old, 45 + old.len()), executable: false })
+        assert lt_why(b.run(pc_test_draft(payer, [pc_test_loader_set_auth(pd, payer, .None)], pc_test_key(9, 100)))) == .Some(INVALID_ACCOUNT)
+        let handed = pc_test_loader_set_auth(pd, payer, .Some(pc_test_key(1, 2)))
+        assert lt_why(b.run(pc_test_draft(payer, [handed], pc_test_key(9, 100)))) is .None
+        let called = b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 100)))
+        assert called.units > 0 && lt_why(called) != .Some(UNSUPPORTED_PROGRAM)
+    }
+}
+
+test "nobody can call a program in the transaction that has put another one in its place, or given it more room" {
+    for (longer, again) in [(false, false), (false, true), (true, false), (true, true)] {
+        let b = pc_test_bank()
+        let payer = pc_test_key(1, 1)
+        let prog = pc_test_key(8, 1)
+        let buf = pc_test_key(8, 2)
+        let pd = lt_program(mut b, prog, payer, lt_elf(0, 200), PC_TEST_SOL)
+        b.store.put(buf, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: lt_buffer(payer, lt_elf(42, 200)), executable: false })
+        let steps: Vec<PcStep> = [lt_call(prog)]
+        steps.push(if longer { lt_extend(pd, prog, payer, true, 10_240) } else { pc_test_loader_upgrade(pd, prog, buf, pc_test_key(1, 2), payer, true) })
+        if again { steps.push(lt_call(prog)) }
+        let done = b.run(pc_test_draft(payer, steps, pc_test_key(9, 100)))
+        assert done.refusal == (if again { .Some(.Instruction { index: 2, why: UNSUPPORTED_PROGRAM }) } else { .None })
+    }
+}
+
+test "a program that was made final stays what it is" {
     let b = pc_test_bank()
     let payer = pc_test_key(1, 1)
     let prog = pc_test_key(8, 1)
     let buf = pc_test_key(8, 2)
-    let old = lt_elf(42, 200)
-    old.put_u32_le(48, 0)
-    let pd = lt_program(mut b, prog, payer, lt_elf(0, 200), PC_TEST_SOL)
-    b.store.put(buf, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: lt_buffer(payer, old), executable: false })
+    let pd = lt_program(mut b, prog, payer, lt_elf(7, 200), PC_TEST_SOL)
+    assert lt_why(b.run(pc_test_draft(payer, [pc_test_loader_set_auth(pd, payer, .None)], pc_test_key(9, 100)))) is .None
+    b.store.put(buf, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: lt_buffer(payer, lt_elf(42, 200)), executable: false })
     let upgrade = pc_test_loader_upgrade(pd, prog, buf, pc_test_key(1, 2), payer, true)
-    assert lt_why(b.run(pc_test_draft(payer, [upgrade], pc_test_key(9, 100)))) == .Some(INVALID_ACCOUNT)
-    b.store.put(pd, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: loader_home(7, payer, old, 245), executable: false })
-    assert lt_why(b.run(pc_test_draft(payer, [pc_test_loader_set_auth(pd, payer, .None)], pc_test_key(9, 100)))) == .Some(INVALID_ACCOUNT)
-    let handed = pc_test_loader_set_auth(pd, payer, .Some(pc_test_key(1, 2)))
-    assert lt_why(b.run(pc_test_draft(payer, [handed], pc_test_key(9, 100)))) is .None
+    assert lt_why(b.run(pc_test_draft(payer, [upgrade], pc_test_key(9, 100)))) == .Some(LOADER_IMMUTABLE)
+    assert lt_why(b.run(pc_test_draft(payer, [lt_extend(pd, prog, payer, true, 10_240)], pc_test_key(9, 100)))) == .Some(LOADER_IMMUTABLE)
+    assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 100)))) == .Some(custom(7))
 }
 
 test "a program that is named after its own data in the slot of its deployment is found again in the next" {
