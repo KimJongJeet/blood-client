@@ -36,6 +36,9 @@ use lists::{Index, NewRows};
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
+#[path = "programs.rs"]
+mod programs;
+pub use programs::{Amount, Most, Page, Picture, Place, Wanted};
 #[path = "results.rs"]
 mod results;
 pub use results::Heard;
@@ -105,6 +108,9 @@ const META_TXS_COUNT: &[u8] = b"txs_count";
 const META_SIGS_COUNT: &[u8] = b"sigs_count";
 const META_STAKE_VOTE_MIRRORED: &[u8] = b"stake_vote_mirrored";
 const META_INDEXES_READY: &[u8] = b"indexes_ready";
+/// The index by mint has every token account, those with nothing in them too. Stores that were filled before
+/// 2026-12-30 have only the others, until the next full load.
+const META_EMPTY_HOLDERS: &[u8] = b"empty_holders";
 const META_PROOF_SIGNER_SEED: &[u8] = b"proof_signer_seed";
 const META_PROOF_SIGNER_SEED_V2: &[u8] = b"proof_signer_seed_v2";
 const META_BANK_SUPPLY: &[u8] = b"bank_supply";
@@ -1716,6 +1722,7 @@ pub struct StateDb {
     snapshot_ready: AtomicBool,
     stake_vote_mirrored: AtomicBool,
     indexes_ready: AtomicBool,
+    empty_holders: AtomicBool,
     snapshot_slot: AtomicU64,
     indexed_slot: AtomicU64,
     latest_proof_slot: AtomicU64,
@@ -1844,6 +1851,18 @@ impl StateDb {
             )
         };
 
+        let empty_holders = {
+            let meta = db.cf_handle(CF_META).ok_or_else(|| anyhow!("missing meta column family"))?;
+            let accounts = db
+                .cf_handle(account_set.name_of(CF_ACCOUNTS))
+                .ok_or_else(|| anyhow!("missing accounts column family"))?;
+            // Whatever comes into a new store is listed from the beginning.
+            if db.iterator_cf(&accounts, IteratorMode::Start).next().is_none() {
+                db.put_cf(&meta, META_EMPTY_HOLDERS, [1u8])?;
+            }
+            db.get_cf(&meta, META_EMPTY_HOLDERS)?.as_deref() == Some(&[1])
+        };
+
         let chain = height::Chain::load(&db)?;
         let told = results::Told::load(&db)?;
         let exact = ExactState::new(load_view(&db)?);
@@ -1881,6 +1900,7 @@ impl StateDb {
             snapshot_ready: AtomicBool::new(snapshot_ready),
             stake_vote_mirrored: AtomicBool::new(stake_vote_mirrored),
             indexes_ready: AtomicBool::new(indexes_ready),
+            empty_holders: AtomicBool::new(empty_holders),
             snapshot_slot: AtomicU64::new(snapshot_slot),
             indexed_slot: AtomicU64::new(indexed_slot),
             latest_proof_slot: AtomicU64::new(latest_proof_slot),
@@ -2704,9 +2724,9 @@ impl StateDb {
                 if let Some((prev_mint, prev_amt)) = prev_tok_holder {
                     let unchanged = matches!(
                         item.token_meta,
-                        Some((m, _, a, _)) if m == prev_mint && a == prev_amt && a > 0
+                        Some((m, _, a, _)) if m == prev_mint && a == prev_amt
                     );
-                    if !unchanged && prev_amt > 0 {
+                    if !unchanged {
                         batch.delete_cf(
                             &cf_mint_holders,
                             mint_holder_key(&prev_mint, prev_amt, &item.key),
@@ -2722,13 +2742,11 @@ impl StateDb {
                 );
             }
             if let Some((mint, new_owner, amount, program)) = item.token_meta {
-                if amount > 0 {
-                    batch.put_cf(
-                        &cf_mint_holders,
-                        mint_holder_key(&mint, amount, &item.key),
-                        mint_holder_val(&new_owner, program),
-                    );
-                }
+                batch.put_cf(
+                    &cf_mint_holders,
+                    mint_holder_key(&mint, amount, &item.key),
+                    mint_holder_val(&new_owner, program),
+                );
             }
 
             let prev_owner: Option<[u8; 32]> = match existing_owner {
@@ -4657,26 +4675,20 @@ impl StateDb {
         let mut vote_accounts: Vec<([u8; 32], StoredAccount)> = Vec::new();
 
         // 1. Primary scan: Vote program accounts indexed in `CF_PROGRAM_ACCOUNTS`.
-        let mut cursor: Option<[u8; 32]> = None;
+        let wanted = Wanted {
+            program: VOTE_PROGRAM_ID,
+            ..Wanted::default()
+        };
+        let most = Most { rows: 10_000, ..Most::everything() };
+        let picture = self.picture_as_it_is();
+        let mut after = None;
         loop {
-            let (page, next_cursor) = self.get_program_accounts_indexed(
-                &VOTE_PROGRAM_ID,
-                None,
-                &[],
-                cursor.as_ref(),
-                10_000,
-            )?;
-            if page.is_empty() {
+            let page = picture.page(&wanted, after, &most)?;
+            let voters = page.rows.into_iter().filter(|(_, account)| !account.data.is_empty());
+            vote_accounts.extend(voters.map(|(key, account)| (key, Arc::unwrap_or_clone(account))));
+            after = page.next;
+            if after.is_none() || vote_accounts.len() >= 20_000 {
                 break;
-            }
-            for (pk, acct_arc) in page {
-                if acct_arc.lamports > 0 && !acct_arc.data.is_empty() {
-                    vote_accounts.push((pk, (*acct_arc).clone()));
-                }
-            }
-            match next_cursor {
-                Some(c) if vote_accounts.len() < 20_000 => cursor = Some(c),
-                _ => break,
             }
         }
 
@@ -6138,456 +6150,6 @@ impl StateDb {
         self.indexes_ready.load(Ordering::Acquire)
     }
 
-    /// Indexed `getProgramAccounts` / `getProgramAccountsV2` (`GPAv2`) query backed by
-    /// `CF_PROGRAM_ACCOUNTS` (`owner(32) || pubkey(32) -> slot(8)|len(4)|disc8(8)`) and
-    /// `CF_MINT_HOLDERS` (`mint(32) || (!amount_be)(8) || ata(32) -> owner(32)|tag(1)`).
-    ///
-    /// - When `program_id` is SPL Token or Token-2022 and `memcmp` filters a 32-byte mint at
-    ///   `offset == 0` (for token account sizes `>= 165`), queries `CF_MINT_HOLDERS` directly
-    ///   in `O(holders)` instead of scanning all token accounts.
-    /// - For all `CF_PROGRAM_ACCOUNTS` scans, always returns the last scanned index key as
-    ///   `next_cursor` when the 250,000-row window is exhausted (even if 0 accounts matched in
-    ///   that window), returning `None` ONLY when the RocksDB iterator genuinely reaches the end
-    ///   of the program prefix.
-    /// - Preserves exact `Arc<StoredAccount>` rows from `CF_ACCOUNTS` (`stale` / `sure` untouched).
-    pub fn get_program_accounts_indexed(
-        &self,
-        program_id: &[u8; 32],
-        data_size: Option<usize>,
-        memcmp: &[(usize, Vec<u8>)],
-        after_pubkey: Option<&[u8; 32]>,
-        limit: usize,
-    ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
-        const MAX_INDEX_SCAN: usize = 250_000;
-        self.get_program_accounts_indexed_with_scan_cap(
-            program_id,
-            data_size,
-            memcmp,
-            after_pubkey,
-            limit,
-            MAX_INDEX_SCAN,
-        )
-    }
-
-    pub(crate) fn get_program_accounts_indexed_with_scan_cap(
-        &self,
-        program_id: &[u8; 32],
-        data_size: Option<usize>,
-        memcmp: &[(usize, Vec<u8>)],
-        after_pubkey: Option<&[u8; 32]>,
-        limit: usize,
-        max_index_scan: usize,
-    ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
-        let cap = limit.clamp(1, 10_000);
-        let scan_cap = max_index_scan.max(1);
-
-        // Direct O(holders) index path for SPL Token / Token-2022 mint offset-0 queries.
-        if (*program_id == SPL_TOKEN_PROGRAM_ID || *program_id == TOKEN_2022_PROGRAM_ID)
-            && data_size.is_none_or(|sz| sz >= 165)
-        {
-            let mut mint_filter: Option<[u8; 32]> = None;
-            for (off, needle) in memcmp {
-                if *off == 0 && needle.len() == 32 {
-                    let mut m = [0u8; 32];
-                    m.copy_from_slice(needle);
-                    if let Some(prev) = mint_filter {
-                        if prev != m {
-                            return Ok((Vec::new(), None));
-                        }
-                    } else {
-                        mint_filter = Some(m);
-                    }
-                }
-            }
-            if let Some(mint) = mint_filter {
-                let want_prog_tag = if *program_id == SPL_TOKEN_PROGRAM_ID {
-                    TOKEN_PROGRAM_TAG_SPL
-                } else {
-                    TOKEN_PROGRAM_TAG_2022
-                };
-                return self.get_mint_holders_program_accounts(
-                    program_id,
-                    want_prog_tag,
-                    &mint,
-                    data_size,
-                    memcmp,
-                    after_pubkey,
-                    cap,
-                    scan_cap,
-                );
-            }
-        }
-
-        let mut ropts = ReadOptions::default();
-        ropts.set_prefix_same_as_start(true);
-        if let Some(upper) = next_prefix_32(program_id) {
-            ropts.set_iterate_upper_bound(upper);
-        }
-
-        // Start either at `owner || 0..0` or strictly after `owner || after_pubkey`.
-        let mut start_key = [0u8; 64];
-        start_key[0..32].copy_from_slice(program_id);
-        let mut skip_exact_start = false;
-        if let Some(cursor) = after_pubkey {
-            start_key[32..64].copy_from_slice(cursor);
-            skip_exact_start = true;
-        }
-
-        let view = self.exact.view.load_full();
-        let iter = self.index_rows(&view, Index::Programs, &start_key, ropts)?;
-
-        let mut results: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::with_capacity(cap.min(256));
-        let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(128);
-        let mut last_returned_key: Option<[u8; 32]> = None;
-        let mut last_iter_key: Option<[u8; 32]> = None;
-        let mut page_full = false;
-        let mut scan_cap_hit = false;
-        let mut scanned: usize = 0;
-
-        let flush_candidates = |cands: &mut Vec<[u8; 32]>,
-                                out: &mut Vec<([u8; 32], Arc<StoredAccount>)>,
-                                last_returned: &mut Option<[u8; 32]>,
-                                full: &mut bool|
-         -> Result<()> {
-            if cands.is_empty() {
-                return Ok(());
-            }
-            let fetched = self.multi_get_accounts_arc(cands)?;
-            for (pk, opt_acct) in cands.drain(..).zip(fetched.into_iter()) {
-                let Some(acct) = opt_acct else { continue };
-                if acct.lamports == 0 || acct.owner != *program_id {
-                    continue;
-                }
-                if let Some(want_len) = data_size {
-                    if acct.data.len() != want_len {
-                        continue;
-                    }
-                }
-                let mut matched = true;
-                for (off, needle) in memcmp {
-                    if off
-                        .checked_add(needle.len())
-                        .is_none_or(|end| end > acct.data.len())
-                        || &acct.data[*off..*off + needle.len()] != needle.as_slice()
-                    {
-                        matched = false;
-                        break;
-                    }
-                }
-                if !matched {
-                    continue;
-                }
-                if out.len() < cap {
-                    *last_returned = Some(pk);
-                    out.push((pk, acct));
-                } else {
-                    *full = true;
-                    break;
-                }
-            }
-            Ok(())
-        };
-
-        for item in iter {
-            let (k, v) = item?;
-            if k.len() != 64 || &k[0..32] != program_id.as_slice() {
-                break;
-            }
-            if skip_exact_start && k.as_ref() == start_key.as_slice() {
-                continue;
-            }
-            scanned += 1;
-            if scanned > scan_cap {
-                scan_cap_hit = true;
-                break;
-            }
-
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(&k[32..64]);
-            last_iter_key = Some(pk);
-
-            // Fast inline pre-filtering on `slot(8)|data_len(4)|disc8(8)` before touching `CF_ACCOUNTS`.
-            if v.len() >= 20 {
-                let idx_data_len = u32::from_le_bytes(v[8..12].try_into().unwrap()) as usize;
-                if let Some(want_len) = data_size {
-                    if idx_data_len != want_len {
-                        continue;
-                    }
-                }
-                let disc8 = &v[12..20];
-                let mut inline_ok = true;
-                for (off, needle) in memcmp {
-                    if off
-                        .checked_add(needle.len())
-                        .is_none_or(|end| end > idx_data_len)
-                    {
-                        inline_ok = false;
-                        break;
-                    }
-                    if *off < 8 && *off + needle.len() <= 8 {
-                        if &disc8[*off..*off + needle.len()] != needle.as_slice() {
-                            inline_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !inline_ok {
-                    continue;
-                }
-            }
-
-            candidates.push(pk);
-
-            if candidates.len() >= 128 {
-                flush_candidates(
-                    &mut candidates,
-                    &mut results,
-                    &mut last_returned_key,
-                    &mut page_full,
-                )?;
-                if page_full {
-                    break;
-                }
-            }
-        }
-
-        // Flush any remaining candidates collected before EOF or `scan_cap_hit`.
-        if !page_full && !candidates.is_empty() {
-            flush_candidates(
-                &mut candidates,
-                &mut results,
-                &mut last_returned_key,
-                &mut page_full,
-            )?;
-        }
-
-        // If the page filled with another match still waiting, resume right after `last_returned_key`.
-        // If the 250k scan window ended before EOF (even with 0 matches!), advance cursor to `last_iter_key`.
-        // Return `None` ONLY when the RocksDB iterator genuinely reached the end of the program prefix.
-        let next_cursor = if page_full {
-            last_returned_key
-        } else if scan_cap_hit {
-            last_iter_key
-        } else {
-            None
-        };
-        Ok((results, next_cursor))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn get_mint_holders_program_accounts(
-        &self,
-        program_id: &[u8; 32],
-        want_prog_tag: u8,
-        mint: &[u8; 32],
-        data_size: Option<usize>,
-        memcmp: &[(usize, Vec<u8>)],
-        after_pubkey: Option<&[u8; 32]>,
-        cap: usize,
-        scan_cap: usize,
-    ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
-        let mut ropts = ReadOptions::default();
-        ropts.set_prefix_same_as_start(true);
-        ropts.set_iterate_lower_bound(mint.to_vec());
-        if let Some(upper) = next_prefix_32(mint) {
-            ropts.set_iterate_upper_bound(upper);
-        }
-
-        let mut start_key = [0u8; 72];
-        start_key[0..32].copy_from_slice(mint);
-        let mut skip_exact_start = false;
-        let mut scan_until_cursor: Option<[u8; 32]> = None;
-
-        if let Some(cursor_pk) = after_pubkey {
-            if let Some(acct) = self.get_account(cursor_pk)? {
-                if let Some((acct_mint, _, amount, _)) =
-                    parse_token_account_meta(&acct.owner, &acct.data)
-                {
-                    if acct_mint == *mint && amount > 0 {
-                        start_key = mint_holder_key(mint, amount, cursor_pk);
-                        skip_exact_start = true;
-                    } else {
-                        scan_until_cursor = Some(*cursor_pk);
-                    }
-                } else {
-                    scan_until_cursor = Some(*cursor_pk);
-                }
-            } else {
-                scan_until_cursor = Some(*cursor_pk);
-            }
-        }
-
-        let view = self.exact.view.load_full();
-        let iter = self.index_rows(&view, Index::Mints, &start_key, ropts)?;
-
-        let mut results: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::with_capacity(cap.min(256));
-        let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(128);
-        let mut last_returned_key: Option<[u8; 32]> = None;
-        let mut last_iter_key: Option<[u8; 32]> = None;
-        let mut page_full = false;
-        let mut scan_cap_hit = false;
-        let mut scanned: usize = 0;
-
-        let flush_candidates = |cands: &mut Vec<[u8; 32]>,
-                                out: &mut Vec<([u8; 32], Arc<StoredAccount>)>,
-                                last_returned: &mut Option<[u8; 32]>,
-                                full: &mut bool|
-         -> Result<()> {
-            if cands.is_empty() {
-                return Ok(());
-            }
-            let fetched = self.multi_get_accounts_arc(cands)?;
-            for (pk, opt_acct) in cands.drain(..).zip(fetched.into_iter()) {
-                let Some(acct) = opt_acct else { continue };
-                if acct.lamports == 0 || acct.owner != *program_id {
-                    continue;
-                }
-                if let Some(want_len) = data_size {
-                    if acct.data.len() != want_len {
-                        continue;
-                    }
-                }
-                let mut matched = true;
-                for (off, needle) in memcmp {
-                    if off
-                        .checked_add(needle.len())
-                        .is_none_or(|end| end > acct.data.len())
-                        || &acct.data[*off..*off + needle.len()] != needle.as_slice()
-                    {
-                        matched = false;
-                        break;
-                    }
-                }
-                if !matched {
-                    continue;
-                }
-                if out.len() < cap {
-                    *last_returned = Some(pk);
-                    out.push((pk, acct));
-                } else {
-                    *full = true;
-                    break;
-                }
-            }
-            Ok(())
-        };
-
-        for item in iter {
-            let (k, v) = item?;
-            if k.len() != 72 || &k[0..32] != mint.as_slice() {
-                break;
-            }
-            if skip_exact_start && k.as_ref() == start_key.as_slice() {
-                continue;
-            }
-            let mut ata = [0u8; 32];
-            ata.copy_from_slice(&k[40..72]);
-
-            if let Some(target) = scan_until_cursor {
-                if ata == target {
-                    scan_until_cursor = None;
-                }
-                continue;
-            }
-
-            scanned += 1;
-            if scanned > scan_cap {
-                scan_cap_hit = true;
-                break;
-            }
-            last_iter_key = Some(ata);
-
-            // Fast inline filter on `owner(32) | program_tag(1)` in `CF_MINT_HOLDERS`.
-            if v.len() >= 33 {
-                if v[32] != want_prog_tag {
-                    continue;
-                }
-                let mut owner_ok = true;
-                for (off, needle) in memcmp {
-                    if *off >= 32 && *off + needle.len() <= 64 {
-                        let lo = *off - 32;
-                        let hi = lo + needle.len();
-                        if &v[lo..hi] != needle.as_slice() {
-                            owner_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !owner_ok {
-                    continue;
-                }
-            }
-
-            candidates.push(ata);
-            if candidates.len() >= 128 {
-                flush_candidates(
-                    &mut candidates,
-                    &mut results,
-                    &mut last_returned_key,
-                    &mut page_full,
-                )?;
-                if page_full {
-                    break;
-                }
-            }
-        }
-
-        if !page_full && !candidates.is_empty() {
-            flush_candidates(
-                &mut candidates,
-                &mut results,
-                &mut last_returned_key,
-                &mut page_full,
-            )?;
-        }
-
-        let next_cursor = if page_full {
-            last_returned_key
-        } else if scan_cap_hit {
-            last_iter_key
-        } else {
-            None
-        };
-        Ok((results, next_cursor))
-    }
-
-    /// O(K) descending top-holder lookup for `getTokenLargestAccounts` via `CF_MINT_HOLDERS`
-    /// (`mint(32) || (!amount_be)(8) || token_account(32)`).
-    pub fn get_token_largest_accounts_indexed(
-        &self,
-        mint: &[u8; 32],
-        limit: usize,
-    ) -> Result<Vec<([u8; 32], u64)>> {
-        let cap = limit.clamp(1, 20);
-        let mut ropts = ReadOptions::default();
-        ropts.set_prefix_same_as_start(true);
-        if let Some(upper) = next_prefix_32(mint) {
-            ropts.set_iterate_upper_bound(upper);
-        }
-
-        let mut start_key = [0u8; 72];
-        start_key[0..32].copy_from_slice(mint);
-        let view = self.exact.view.load_full();
-        let iter = self.index_rows(&view, Index::Mints, &start_key, ropts)?;
-
-        let mut out = Vec::with_capacity(cap);
-        for item in iter {
-            let (k, _) = item?;
-            if k.len() != 72 || &k[0..32] != mint.as_slice() {
-                break;
-            }
-            let inv_amt = u64::from_be_bytes(k[32..40].try_into().unwrap());
-            let amount = !inv_amt;
-            let mut ata = [0u8; 32];
-            ata.copy_from_slice(&k[40..72]);
-            out.push((ata, amount));
-            if out.len() >= cap {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
     /// Online non-blocking backfill populating `CF_PROGRAM_ACCOUNTS` and `CF_MINT_HOLDERS` from
     /// existing `CF_ACCOUNTS` records in 10,000-entry `disable_wal` batches without halting live RPC.
     pub fn backfill_program_and_mint_indexes(&self) -> Result<(u64, u64)> {
@@ -6646,15 +6208,13 @@ impl StateDb {
             if let Some((mint, tok_owner, amount, prog_tag)) =
                 parse_token_account_meta(&owner, data)
             {
-                if amount > 0 {
-                    batch.put_cf(
-                        &cf_holders,
-                        mint_holder_key(&mint, amount, &pk),
-                        mint_holder_val(&tok_owner, prog_tag),
-                    );
-                    holders_indexed += 1;
-                    batch_ops += 1;
-                }
+                batch.put_cf(
+                    &cf_holders,
+                    mint_holder_key(&mint, amount, &pk),
+                    mint_holder_val(&tok_owner, prog_tag),
+                );
+                holders_indexed += 1;
+                batch_ops += 1;
             }
 
             if batch_ops >= 10_000 {
@@ -6669,7 +6229,9 @@ impl StateDb {
         }
 
         self.db.put_cf(&cf_meta, META_INDEXES_READY, [1u8])?;
+        self.db.put_cf(&cf_meta, META_EMPTY_HOLDERS, [1u8])?;
         self.indexes_ready.store(true, Ordering::Release);
+        self.empty_holders.store(true, Ordering::Release);
         Ok((prog_indexed, holders_indexed))
     }
 }
@@ -8233,6 +7795,27 @@ mod tests {
             .is_empty());
     }
 
+    /// The accounts that fit, and where the list goes on.
+    fn page_of(
+        db: &StateDb,
+        program: [u8; 32],
+        data_size: Option<usize>,
+        memcmp: &[(usize, Vec<u8>)],
+        after: Option<Place>,
+        rows: usize,
+        looks: usize,
+    ) -> (Vec<([u8; 32], Arc<StoredAccount>)>, Option<Place>) {
+        let wanted = Wanted {
+            program,
+            data_size,
+            memcmp: memcmp.to_vec(),
+            ..Wanted::default()
+        };
+        let most = Most { rows, looks, ..Most::everything() };
+        let page = db.picture_as_it_is().page(&wanted, after, &most).unwrap();
+        (page.rows, page.next)
+    }
+
     #[test]
     fn program_accounts_gpav2_and_mint_holders_index_maintain_and_backfill_cleanly() {
         let dir = tempdir().unwrap();
@@ -8270,17 +7853,13 @@ mod tests {
 
         // Inline dataSize + disc8 + deep offset memcmp filtering + GPAv2 pagination (limit = 2).
         let filters = vec![(0usize, disc_pool.to_vec()), (16usize, b"GOLD".to_vec())];
-        let (page1, cursor1) = db
-            .get_program_accounts_indexed(&prog_a, Some(216), &filters, None, 2)
-            .unwrap();
+        let (page1, cursor1) = page_of(&db, prog_a, Some(216), &filters, None, 2, usize::MAX);
         assert_eq!(page1.len(), 2);
         assert_eq!(page1[0].0[0], 1);
         assert_eq!(page1[1].0[0], 2);
         assert!(cursor1.is_some());
 
-        let (page2, cursor2) = db
-            .get_program_accounts_indexed(&prog_a, Some(216), &filters, cursor1.as_ref(), 2)
-            .unwrap();
+        let (page2, cursor2) = page_of(&db, prog_a, Some(216), &filters, cursor1, 2, usize::MAX);
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0].0[0], 3);
         assert!(cursor2.is_none());
@@ -8302,9 +7881,7 @@ mod tests {
             },
         )
         .unwrap();
-        let (after_move, _) = db
-            .get_program_accounts_indexed(&prog_a, Some(216), &filters, None, 10)
-            .unwrap();
+        let (after_move, _) = page_of(&db, prog_a, Some(216), &filters, None, 10, usize::MAX);
         assert_eq!(after_move.len(), 2);
         assert_eq!(after_move[0].0[0], 1);
         assert_eq!(after_move[1].0[0], 3);
@@ -8322,13 +7899,14 @@ mod tests {
         db.put_account(&ata3, &make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner, 500, 100))
             .unwrap();
 
-        let top = db.get_token_largest_accounts_indexed(&mint, 20).unwrap();
+        let largest = || db.picture_as_it_is().largest(&mint, 20).unwrap();
+        let top = largest();
         assert_eq!(top, vec![(ata2, 9_000), (ata3, 500), (ata1, 100)]);
 
         // Update ata2 balance down to 50 -> old 9_000 row removed, no ghost duplicate!
         db.put_account(&ata2, &make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner, 50, 102))
             .unwrap();
-        let top2 = db.get_token_largest_accounts_indexed(&mint, 20).unwrap();
+        let top2 = largest();
         assert_eq!(top2, vec![(ata3, 500), (ata1, 100), (ata2, 50)]);
 
         // Backfill scans cleanly and flips indexes_ready.
@@ -8896,9 +8474,8 @@ mod tests {
         }
 
         let filters = vec![(0usize, mint.to_vec())];
-        let (rows, cursor) = db
-            .get_program_accounts_indexed(&SPL_TOKEN_PROGRAM_ID, Some(165), &filters, None, 10)
-            .unwrap();
+        let (rows, cursor) =
+            page_of(&db, SPL_TOKEN_PROGRAM_ID, Some(165), &filters, None, 10, usize::MAX);
         assert_eq!(rows.len(), 2, "must find all holders via CF_MINT_HOLDERS");
         assert!(cursor.is_none());
         let by_pk: HashMap<[u8; 32], Arc<StoredAccount>> = rows.into_iter().collect();
@@ -9174,21 +8751,12 @@ mod tests {
 
         // Paginate with `max_index_scan = 10` (simulating 250k windows with 0 matches!).
         let filters = vec![(0usize, want_tag.to_vec())];
-        let mut cursor: Option<[u8; 32]> = None;
+        let mut cursor: Option<Place> = None;
         let mut collected: Vec<u8> = Vec::new();
         let mut pages = 0usize;
         loop {
             pages += 1;
-            let (rows, next) = db
-                .get_program_accounts_indexed_with_scan_cap(
-                    &prog,
-                    Some(64),
-                    &filters,
-                    cursor.as_ref(),
-                    100,
-                    10,
-                )
-                .unwrap();
+            let (rows, next) = page_of(&db, prog, Some(64), &filters, cursor, 100, 10);
             for (pk, _) in rows {
                 collected.push(pk[0]);
             }
@@ -9228,18 +8796,11 @@ mod tests {
             db.put_account(&ata, &acct).unwrap();
         }
         let mint_filters = vec![(0usize, t22_mint.to_vec())];
-        let mut m_cursor: Option<[u8; 32]> = None;
+        let mut m_cursor: Option<Place> = None;
         let mut m_found: HashMap<[u8; 32], (bool, bool)> = HashMap::new();
         for _ in 0..5 {
-            let (rows, next) = db
-                .get_program_accounts_indexed(
-                    &TOKEN_2022_PROGRAM_ID,
-                    None,
-                    &mint_filters,
-                    m_cursor.as_ref(),
-                    2,
-                )
-                .unwrap();
+            let (rows, next) =
+                page_of(&db, TOKEN_2022_PROGRAM_ID, None, &mint_filters, m_cursor, 2, usize::MAX);
             for (pk, acct) in rows {
                 m_found.insert(pk, (acct.stale, acct.sure));
             }

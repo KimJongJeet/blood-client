@@ -1,7 +1,7 @@
 //! Tests of what `StateDb` calls exact, and at which slot. The rules stand at the top of `exact.rs`.
 
 use crate::db::lists::ListOf;
-use crate::db::{Fit, StateDb, LOADER_V4_ID, VOTE_PROGRAM_ID};
+use crate::db::{Fit, Most, Picture, StateDb, Wanted, LOADER_V4_ID, VOTE_PROGRAM_ID};
 use crate::exact::tests::{account, file};
 use crate::exact::{Broken, ExactAccount, Key, Layer, Touches, EVERY_SLOT_SYSVARS};
 use crate::solana::{AddressTableLookup, CompiledInstruction, ParsedTx};
@@ -257,26 +257,38 @@ const LIST_OWNERS: [Key; 3] = [[0x91; 32], [0x92; 32], [0x93; 32]];
 type Lists = [Vec<Vec<Key>>; 5];
 
 fn lists(db: &StateDb) -> Lists {
-    let pages = |program: &Key, filters: &[(usize, Vec<u8>)]| {
+    let [programs, holders, largest] = lists_in(&db.picture_as_it_is());
+    let cached = |owner| db.get_owner_tokens_cached(owner, None, None, 99).unwrap().iter().map(|e| e.token_account).collect();
+    let read = |owner| db.get_owner_tokens(owner, None, None, 99).unwrap().iter().map(|e| e.token_account).collect();
+    [
+        programs,
+        holders,
+        largest,
+        LIST_OWNERS.iter().map(cached).collect(),
+        LIST_OWNERS.iter().map(read).collect(),
+    ]
+}
+
+/// The first three of them. Of the largest only three are asked for, and there are many with the same amount.
+fn lists_in(picture: &Picture) -> [Vec<Vec<Key>>; 3] {
+    let pages = |program: &Key, memcmp: Vec<(usize, Vec<u8>)>| {
+        let wanted = Wanted { program: *program, memcmp, ..Wanted::default() };
+        let most = Most { rows: 2, ..Most::everything() };
         let (mut out, mut after) = (Vec::new(), None);
         loop {
-            let (page, next) = db.get_program_accounts_indexed(program, None, filters, after.as_ref(), 2).unwrap();
-            out.extend(page.iter().map(|(key, _)| *key));
-            after = next;
+            let page = picture.page(&wanted, after, &most).unwrap();
+            out.extend(page.rows.iter().map(|(key, _)| *key));
+            after = page.next;
             if after.is_none() {
                 return out;
             }
         }
     };
-    let largest = |mint| db.get_token_largest_accounts_indexed(mint, 20).unwrap().iter().map(|(key, _)| *key).collect();
-    let cached = |owner| db.get_owner_tokens_cached(owner, None, None, 99).unwrap().iter().map(|e| e.token_account).collect();
-    let read = |owner| db.get_owner_tokens(owner, None, None, 99).unwrap().iter().map(|e| e.token_account).collect();
+    let largest = |mint| picture.largest(mint, 3).unwrap().iter().map(|(key, _)| *key).collect();
     [
-        LIST_PROGRAMS.iter().map(|program| pages(program, &[])).collect(),
-        LIST_MINTS.iter().map(|mint| pages(&SPL_TOKEN_PROGRAM_ID, &[(0, mint.to_vec())])).collect(),
+        LIST_PROGRAMS.iter().map(|program| pages(program, vec![])).collect(),
+        LIST_MINTS.iter().map(|mint| pages(&SPL_TOKEN_PROGRAM_ID, vec![(0, mint.to_vec())])).collect(),
         LIST_MINTS.iter().map(largest).collect(),
-        LIST_OWNERS.iter().map(cached).collect(),
-        LIST_OWNERS.iter().map(read).collect(),
     ]
 }
 
@@ -292,15 +304,19 @@ fn lists_of(accounts: &BTreeMap<Key, StoredAccount>) -> Lists {
     };
     let holders = |mint: &Key| -> Vec<Key> {
         let mut found = tokens(0, mint);
-        found.retain(|(amount, _)| *amount > 0);
         found.sort_unstable_by_key(|(amount, key)| (std::cmp::Reverse(*amount), *key));
         found.into_iter().map(|(_, key)| key).collect()
+    };
+    let largest = |mint: &Key| -> Vec<Key> {
+        let mut found = tokens(0, mint);
+        found.sort_unstable_by_key(|entry| std::cmp::Reverse(*entry));
+        found.into_iter().map(|(_, key)| key).take(3).collect()
     };
     let of_owner = |owner: &Key| -> Vec<Key> { tokens(32, owner).into_iter().map(|(_, key)| key).collect() };
     [
         LIST_PROGRAMS.iter().map(of_program).collect(),
         LIST_MINTS.iter().map(holders).collect(),
-        LIST_MINTS.iter().map(holders).collect(),
+        LIST_MINTS.iter().map(largest).collect(),
         LIST_OWNERS.iter().map(of_owner).collect(),
         LIST_OWNERS.iter().map(of_owner).collect(),
     ]
@@ -363,6 +379,35 @@ fn the_lists_are_right_while_the_rows_of_a_layer_are_written() {
             db.write_out_layer_for_tests();
             assert_eq!(lists(&db), lists_of(&accounts));
         }
+    }
+}
+
+/// Whoever looks through a whole program needs longer than the time between two layers.
+#[test]
+fn a_picture_shows_the_lists_of_its_slot_whatever_comes_later() {
+    let mut rng = StdRng::seed_from_u64(9);
+    for _ in 0..20 {
+        let mut layers = layers_for_lists(&mut rng, 200..=204).into_iter();
+        let (_dir, db) = with_first(&layers.next().unwrap().0);
+        let mut pictures = Vec::new();
+        for (accounts, layer) in layers {
+            let slot = layer.slot;
+            // One picture while the rows are written, one after that.
+            db.break_next_write_for_tests(Broken::MoreRows);
+            assert!(db.apply_layer(layer, false).is_err());
+            let whole = ListOf::Program(SPL_TOKEN_PROGRAM_ID, None, vec![]);
+            pictures.push((db.picture(&whole).unwrap(), lists_of(&accounts)));
+            db.write_out_layer_for_tests();
+            pictures.push((db.picture(&whole).unwrap(), lists_of(&accounts)));
+            assert!(pictures.iter().rev().take(2).all(|(picture, _)| picture.slot == slot));
+        }
+        for (picture, expected) in &pictures {
+            assert_eq!(lists_in(picture), expected[..3]);
+            assert!(picture.holds());
+        }
+        // After a full load the old rows are gone, so nobody can go on with them.
+        db.start_over(300, || Ok(())).unwrap();
+        assert!(pictures.iter().all(|(picture, _)| !picture.holds()));
     }
 }
 

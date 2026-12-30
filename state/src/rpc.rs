@@ -9,6 +9,7 @@ mod blocks;
 mod chain;
 mod fees;
 mod instructions;
+pub(crate) mod programs;
 mod refusal;
 mod signatures;
 mod supply;
@@ -50,7 +51,7 @@ use crate::zk::{
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
@@ -183,11 +184,8 @@ const ERR_ACCOUNT_STALE: i64 = -32016;
 const ACCOUNT_STALE_ERROR_MSG: &str = "account state stale pending full SVM replay";
 /// The longest list of token accounts one answer holds. A longer one is refused, not cut.
 pub(crate) const MAX_LIST_ACCOUNTS: usize = 50_000;
-/// How many accounts are read from the program index at a time.
-const GPA_PAGE_ROWS: usize = 10_000;
 const LIST_TOO_LONG_ERROR_MSG: &str =
     "more than 50000 token accounts match; use getProgramAccountsV2 with cursor pagination";
-const GPA_TRUNCATED_ERROR_MSG: &str = "getProgramAccounts response exceeded cap; use getProgramAccountsV2 with cursor pagination or add dataSize/memcmp filters";
 
 const SUPPORTED_METHODS: &[&str] = &[
     "getHealth",
@@ -671,6 +669,7 @@ pub struct RpcEngine {
     tracked_bundles: Mutex<BundleTracker>,
     svm_stale_memo: SvmStaleMemo,
     sample_cache: Arc<SampleCache>,
+    long_looks: programs::LongLooks,
 }
 
 impl Drop for RpcEngine {
@@ -1145,6 +1144,7 @@ impl RpcEngine {
             tracked_bundles: Mutex::new(BundleTracker::new()),
             svm_stale_memo: SvmStaleMemo::new(),
             sample_cache: Arc::default(),
+            long_looks: programs::LongLooks::default(),
         }
     }
 
@@ -1785,19 +1785,18 @@ impl RpcEngine {
     /// `ArcSwap` templates when warm. Rate limiting is enforced solely by `http.rs`.
     pub async fn execute_ws_item(
         &self,
-        _client_ip: IpAddr,
+        client_ip: IpAddr,
         id: Value,
         method: String,
         params: Value,
     ) -> String {
         let want_proof = params_want_blood_proof(&params);
-        let outcome = self
-            .dispatch_single(RpcRequest {
-                id,
-                method: method.clone(),
-                params: params.clone(),
-            })
-            .await;
+        let request = RpcRequest {
+            id,
+            method: method.clone(),
+            params: params.clone(),
+        };
+        let outcome = programs::asked_by(Some(client_ip), self.dispatch_single(request)).await;
         let (outcome, _) = self
             .attach_blood_proof_if_requested(&method, &params, outcome, want_proof)
             .await;
@@ -4432,344 +4431,6 @@ impl RpcEngine {
         )
     }
 
-    async fn rpc_get_program_accounts(
-        &self,
-        id: Value,
-        params: &Value,
-        v2: bool,
-    ) -> DispatchOutcome {
-        let Some(arr) = params.as_array() else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "getProgramAccounts expects [programId, optional config]",
-                "blood-state",
-            );
-        };
-        let Some(prog_str) = arr.first().and_then(Value::as_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "first param must be a Base58 program pubkey",
-                "blood-state",
-            );
-        };
-        let Some(program_id) = decode_pubkey(prog_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "invalid Base58 programId", "blood-state");
-        };
-        if program_id == SYSTEM_PROGRAM_ID {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "getProgramAccounts on SystemProgram is disabled for safety",
-                "blood-state",
-            );
-        }
-
-        let cfg = arr.get(1).and_then(Value::as_object);
-        let encoding = match cfg
-            .and_then(|c| c.get("encoding"))
-            .and_then(Value::as_str)
-            .unwrap_or("base64")
-        {
-            "base64" => AccountEncoding::Base64,
-            "base64+zstd" => AccountEncoding::Base64Zstd,
-            "base58" => AccountEncoding::Base58,
-            "jsonParsed" => AccountEncoding::JsonParsed,
-            _ => {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "unsupported encoding; expected base64, base64+zstd, base58, or jsonParsed",
-                    "blood-state",
-                );
-            }
-        };
-        let with_context = cfg
-            .and_then(|c| c.get("withContext"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let data_slice = match cfg.and_then(|c| c.get("dataSlice")) {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(obj)) => {
-                let Some(offset) = obj.get("offset").and_then(Value::as_u64) else {
-                    return err_outcome(id, ERR_INVALID_PARAMS, "dataSlice.offset required", "blood-state");
-                };
-                let Some(length) = obj.get("length").and_then(Value::as_u64) else {
-                    return err_outcome(id, ERR_INVALID_PARAMS, "dataSlice.length required", "blood-state");
-                };
-                Some(DataSlice {
-                    offset: offset as usize,
-                    length: length as usize,
-                })
-            }
-            Some(_) => {
-                return err_outcome(id, ERR_INVALID_PARAMS, "dataSlice must be an object", "blood-state");
-            }
-        };
-
-        let mut data_size: Option<usize> = None;
-        let mut memcmp: Vec<(usize, Vec<u8>)> = Vec::new();
-        if let Some(filters) = cfg.and_then(|c| c.get("filters")).and_then(Value::as_array) {
-            if filters.len() > 8 {
-                return err_outcome(id, ERR_INVALID_PARAMS, "at most 8 filters supported", "blood-state");
-            }
-            for f in filters {
-                let Some(obj) = f.as_object() else {
-                    return err_outcome(id, ERR_INVALID_PARAMS, "filter must be an object", "blood-state");
-                };
-                if let Some(sz) = obj.get("dataSize").and_then(Value::as_u64) {
-                    data_size = Some(sz as usize);
-                } else if let Some(mc) = obj.get("memcmp").and_then(Value::as_object) {
-                    let Some(offset) = mc.get("offset").and_then(Value::as_u64) else {
-                        return err_outcome(id, ERR_INVALID_PARAMS, "memcmp.offset required", "blood-state");
-                    };
-                    let Some(bytes_str) = mc.get("bytes").and_then(Value::as_str) else {
-                        return err_outcome(id, ERR_INVALID_PARAMS, "memcmp.bytes string required", "blood-state");
-                    };
-                    let enc = mc.get("encoding").and_then(Value::as_str).unwrap_or("base58");
-                    let decoded = match enc {
-                        "base64" => base64::engine::general_purpose::STANDARD.decode(bytes_str).ok(),
-                        _ => bs58::decode(bytes_str).into_vec().ok(),
-                    };
-                    let Some(bytes) = decoded else {
-                        return err_outcome(id, ERR_INVALID_PARAMS, "invalid memcmp.bytes encoding", "blood-state");
-                    };
-                    if bytes.len() > 128 {
-                        return err_outcome(id, ERR_INVALID_PARAMS, "memcmp.bytes max length is 128", "blood-state");
-                    }
-                    memcmp.push((offset as usize, bytes));
-                }
-            }
-        }
-
-        let after_pubkey = match cfg
-            .and_then(|c| c.get("paginationKey"))
-            .and_then(Value::as_str)
-        {
-            Some(s) if !s.is_empty() => match decode_pubkey(s) {
-                Some(pk) => Some(pk),
-                None => {
-                    return err_outcome(id, ERR_INVALID_PARAMS, "invalid Base58 paginationKey", "blood-state");
-                }
-            },
-            _ => None,
-        };
-        let default_limit = if v2 { 1_000 } else { 2_500 };
-        let limit = cfg
-            .and_then(|c| c.get("limit"))
-            .and_then(Value::as_u64)
-            .map(|n| (n as usize).clamp(1, 10_000))
-            .unwrap_or(default_limit);
-
-        let at = match self.read_at(params, 1).await {
-            Ok(at) => at,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-        let list = ListOf::Program(program_id, data_size, memcmp.clone());
-        let found = self
-            .read_list(list, at, move |db| {
-                let (rows, next_cursor) = db.get_program_accounts_indexed(
-                    &program_id,
-                    data_size,
-                    &memcmp,
-                    after_pubkey.as_ref(),
-                    limit,
-                )?;
-                let encoded = encode_account_list(db, &rows, encoding, data_slice)?;
-                Ok((encoded, next_cursor.map(|key| encode_pubkey(&key))))
-            })
-            .await;
-
-        match found {
-            Ok((ctx_slot, (Ok(accounts), pagination_key))) => {
-                if !v2 && pagination_key.is_some() {
-                    return err_outcome(
-                        id,
-                        ERR_RATE_LIMITED,
-                        GPA_TRUNCATED_ERROR_MSG,
-                        "blood-state",
-                    );
-                }
-                let result = if v2 {
-                    let body = json!({
-                        "accounts": accounts,
-                        "paginationKey": pagination_key,
-                    });
-                    if with_context {
-                        json!({ "context": { "slot": ctx_slot }, "value": body })
-                    } else {
-                        body
-                    }
-                } else if with_context {
-                    json!({ "context": { "slot": ctx_slot }, "value": accounts })
-                } else {
-                    json!(accounts)
-                };
-                ok_outcome(id, result, "blood-state")
-            }
-            Ok((_, (Err(msg), _))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-            Err(why) => why.outcome(id),
-        }
-    }
-
-    async fn rpc_get_token_largest_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(mint) = param_arr_get(params, 0)
-            .and_then(Value::as_str)
-            .and_then(decode_pubkey)
-        else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "getTokenLargestAccounts expects [mintPubkey]",
-                "blood-state",
-            );
-        };
-        let at = match self.read_at(params, 1).await {
-            Ok(at) => at,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-
-        let found = self
-            .read_list(mint, at, move |db| {
-                let mint_row = db.multi_get_accounts_arc(&[mint])?.pop().flatten();
-                let Some(mint_row) = mint_row.filter(|row| row.lamports > 0) else {
-                    return Ok(Err("Invalid param: could not find mint"));
-                };
-                let Some(decimals) = parse_spl_mint_decimals(&mint_row) else {
-                    return Ok(Err("Invalid param: not a Token mint"));
-                };
-
-                let keys: Vec<[u8; 32]> = db
-                    .get_token_largest_accounts_indexed(&mint, 20)?
-                    .into_iter()
-                    .map(|(token_account, _)| token_account)
-                    .collect();
-                let rows = db.multi_get_accounts_arc(&keys)?;
-                let mut holders: Vec<([u8; 32], u64)> = keys
-                    .into_iter()
-                    .zip(rows)
-                    .filter_map(|(key, row)| {
-                        let row = row.filter(|r| r.lamports > 0)?;
-                        let (_, _, amount, _) = parse_token_account_meta(&row.owner, &row.data)?;
-                        Some((key, amount))
-                    })
-                    .collect();
-                holders.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                Ok(Ok(holders
-                    .into_iter()
-                    .map(|(key, amount)| {
-                        let mut entry = token_amount_json(amount, decimals);
-                        entry["address"] = json!(encode_pubkey(&key));
-                        entry
-                    })
-                    .collect::<Vec<_>>()))
-            })
-            .await;
-
-        match found {
-            Ok((slot, Ok(holders))) => ok_outcome(
-                id,
-                json!({
-                    "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
-                    "value": holders,
-                }),
-                "blood-state",
-            ),
-            Ok((_, Err(msg))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-            Err(why) => why.outcome(id),
-        }
-    }
-
-    async fn rpc_get_token_accounts_by_delegate(
-        &self,
-        id: Value,
-        params: &Value,
-    ) -> DispatchOutcome {
-        let filter = match parse_token_list_filter(params, "delegate") {
-            Ok(filter) => filter,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, &msg, "blood-state"),
-        };
-        let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 2)) {
-            Ok(cfg) => cfg,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-        let at = match self.read_at(params, 2).await {
-            Ok(at) => at,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-
-        let programs_to_scan = match filter.program {
-            Some(program) => vec![program],
-            None => vec![SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID],
-        };
-
-        // SPL Token / Token-2022 Account layout:
-        //   0..32   mint: Pubkey
-        //   72..76  delegate COption tag (`1u32 LE` = Some)
-        //   76..108 delegate: Pubkey
-        let mut delegate_coption = Vec::with_capacity(36);
-        delegate_coption.extend_from_slice(&1u32.to_le_bytes());
-        delegate_coption.extend_from_slice(&filter.subject);
-
-        let mut memcmp: Vec<(usize, Vec<u8>)> = Vec::with_capacity(2);
-        if let Some(mint_pk) = filter.mint {
-            memcmp.push((0, mint_pk.to_vec()));
-        }
-        memcmp.push((72, delegate_coption));
-
-        let found = self
-            .read_list(filter.subject, at, move |db| {
-                let mut matched: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::new();
-                for prog_id in &programs_to_scan {
-                    let data_size = (*prog_id == SPL_TOKEN_PROGRAM_ID).then_some(SPL_TOKEN_ACCOUNT_SPACE);
-                    let max_pages: usize = if filter.mint.is_some() { 64 } else { 1 };
-                    let mut cursor: Option<[u8; 32]> = None;
-                    for page in 0.. {
-                        if page >= max_pages {
-                            return Ok(Err(
-                                "getTokenAccountsByDelegate by programId exceeds unindexed scan window; pass a { mint } filter",
-                            ));
-                        }
-                        let (rows, next_cursor) = db.get_program_accounts_indexed(
-                            prog_id,
-                            data_size,
-                            &memcmp,
-                            cursor.as_ref(),
-                            GPA_PAGE_ROWS,
-                        )?;
-                        matched.extend(rows.into_iter().filter(|(_, acct)| {
-                            acct.lamports > 0
-                                && parse_token_account_meta(&acct.owner, &acct.data).is_some()
-                        }));
-                        if matched.len() > MAX_LIST_ACCOUNTS {
-                            return Ok(Err(LIST_TOO_LONG_ERROR_MSG));
-                        }
-                        if next_cursor.is_none() || next_cursor == cursor {
-                            break;
-                        }
-                        cursor = next_cursor;
-                    }
-                }
-                encode_account_list(db, &matched, encoding, data_slice).map(Ok)
-            })
-            .await;
-
-        match found {
-            Ok((slot, Ok(Ok(values)))) => ok_outcome(
-                id,
-                json!({
-                    "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
-                    "value": values,
-                }),
-                "blood-state",
-            ),
-            Ok((_, Ok(Err(msg)))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-            Ok((_, Err(msg))) => err_outcome(id, ERR_RATE_LIMITED, msg, "blood-state"),
-            Err(why) => why.outcome(id),
-        }
-    }
-
     async fn rpc_get_tip_floor(&self, id: Value, _params: &Value) -> DispatchOutcome {
         let snap = self.hub.load_full().and_then(|h| h.tip_oracle().snapshot());
         let value = match snap {
@@ -7191,10 +6852,12 @@ pub async fn handle_rpc_get(
 /// Native single-hop JSON-RPC 2.0 POST handler (`POST /`, `POST /rpc`, `POST /state/rpc`).
 pub async fn handle_rpc_post(
     State(state): State<Arc<crate::http::AppState>>,
+    identity: Option<Extension<crate::http::RateLimitIdentity>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    state.rpc.handle_post(&headers, body).await
+    let caller = identity.map(|Extension(identity)| identity.client_ip);
+    programs::asked_by(caller, state.rpc.handle_post(&headers, body)).await
 }
 
 // ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ use super::{
     ACCOUNT_STALE_ERROR_MSG, ERR_ACCOUNT_STALE, ERR_INTERNAL_ERROR,
 };
 use crate::db::lists::ListOf;
-use crate::db::StateDb;
+use crate::db::{Picture, StateDb};
 use crate::types::StoredAccount;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -198,30 +198,69 @@ where
     T: Send + 'static,
     F: Fn(&StateDb) -> anyhow::Result<T> + Send + Sync + 'static,
 {
-    let (list, read) = (Arc::new(list.into()), Arc::new(read));
+    let list = Arc::new(list.into());
+    let of = Arc::clone(&list);
+    read_one(db, &list, at, move |db| {
+        // The epoch before the slot: it turns odd no later than the slot moves on.
+        let epoch = db.exact_epoch();
+        let slot = db.exact_slot();
+        let value = read(db)?;
+        let is_one = epoch % 2 == 0 && db.exact_epoch() == epoch && db.list_is_exact(&of);
+        Ok(is_one.then_some((slot, value)))
+    })
+    .await
+}
+
+/// The same for what can take longer than the time between two layers: `read` gets a picture of the store that
+/// no later layer changes.
+pub(crate) async fn read_picture<T, F>(
+    db: &Arc<StateDb>,
+    list: impl Into<ListOf>,
+    at: ReadAt,
+    read: F,
+) -> Result<(u64, T), NotExact>
+where
+    T: Send + 'static,
+    F: Fn(&Picture) -> anyhow::Result<T> + Send + Sync + 'static,
+{
+    let list = Arc::new(list.into());
+    let of = Arc::clone(&list);
+    read_one(db, &list, at, move |db| {
+        let Some(picture) = db.picture(&of) else {
+            return Ok(None);
+        };
+        let value = read(&picture)?;
+        Ok(picture.holds().then_some((picture.slot, value)))
+    })
+    .await
+}
+
+/// Runs `read` until all that it has read belongs to one exact slot.
+async fn read_one<T, F>(
+    db: &Arc<StateDb>,
+    list: &ListOf,
+    at: ReadAt,
+    read: F,
+) -> Result<(u64, T), NotExact>
+where
+    T: Send + 'static,
+    F: Fn(&StateDb) -> anyhow::Result<Option<(u64, T)>> + Send + Sync + 'static,
+{
+    let read = Arc::new(read);
     let deadline = Instant::now() + LIST_WAIT;
     loop {
         let exact_slot = db.exact_slot();
-        if !db.list_is_exact(&list) || !is_recent(exact_slot, db.indexed_slot().max(exact_slot)) {
+        if !db.list_is_exact(list) || !is_recent(exact_slot, db.indexed_slot().max(exact_slot)) {
             return Err(NotExact::unknown(db, vec![list.key()]));
         }
         at.check(exact_slot)?;
 
         if db.exact_epoch() % 2 == 0 {
-            let (task_db, task_list, task_read) = (Arc::clone(db), Arc::clone(&list), Arc::clone(&read));
-            let found = tokio::task::spawn_blocking(move || {
-                // The epoch before the slot: it turns odd no later than the slot moves on.
-                let epoch = task_db.exact_epoch();
-                let slot = task_db.exact_slot();
-                let value = task_read(&task_db)?;
-                let is_one = epoch % 2 == 0
-                    && task_db.exact_epoch() == epoch
-                    && task_db.list_is_exact(&task_list);
-                anyhow::Ok(is_one.then_some((slot, value)))
-            })
-            .await
-            .map_err(|err| NotExact::Failed(format!("blocking task error: {err}")))?
-            .map_err(|err| NotExact::Failed(format!("state db error: {err}")))?;
+            let (task_db, task_read) = (Arc::clone(db), Arc::clone(&read));
+            let found = tokio::task::spawn_blocking(move || task_read(&task_db))
+                .await
+                .map_err(|err| NotExact::Failed(format!("blocking task error: {err}")))?
+                .map_err(|err| NotExact::Failed(format!("state db error: {err}")))?;
             if let Some((slot, value)) = found {
                 at.check(slot)?;
                 return Ok((slot, value));

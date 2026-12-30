@@ -1,0 +1,421 @@
+//! Lists of the accounts of a program, out of the indexes by program and by mint.
+
+use super::lists::{Index, ListOf};
+use super::*;
+use crate::exact::View;
+use rocksdb::SnapshotWithThreadMode;
+
+type Key = [u8; 32];
+
+/// So many accounts are read at a time, in parts of 64 side by side.
+const READ_AT_ONCE: usize = if cfg!(test) { 4 } else { 1_024 };
+/// After so many entries of an index the clock is looked at again.
+const LOOK_AT_ONCE: usize = if cfg!(test) { 8 } else { 32_768 };
+/// So much data the accounts of one page have at most.
+const MOST_BYTES: usize = if cfg!(test) { 1_000_000 } else { 64 * 1024 * 1024 };
+/// Where a token account has its amount.
+const AMOUNT: std::ops::Range<usize> = 64..72;
+
+/// Which accounts of a program are asked for.
+#[derive(Debug, Clone, Default)]
+pub struct Wanted {
+    pub program: Key,
+    pub data_size: Option<usize>,
+    pub memcmp: Vec<(usize, Vec<u8>)>,
+    /// Only token accounts that are in use.
+    pub token_account: bool,
+    /// Only accounts whose row is from this slot or a later one.
+    pub changed_since: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Amount {
+    Any,
+    /// Zero, as far as the filters look at it.
+    Zero,
+    NotZero,
+}
+
+/// An entry of a list. The next page begins behind it. A list by mint is sorted by amounts, so there the place
+/// has the amount that the account had, whatever it has now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub amount: u64,
+    pub key: Key,
+}
+
+/// What a page holds at most, and when the look for its accounts ends.
+#[derive(Debug, Clone)]
+pub struct Most {
+    pub rows: usize,
+    /// Entries of the index that are looked at.
+    pub looks: usize,
+    pub until: Option<Instant>,
+    /// Set when nobody waits for the page any more.
+    pub gone: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Default)]
+pub struct Page {
+    pub rows: Vec<(Key, Arc<StoredAccount>)>,
+    /// Where the list goes on. `None`: this was all.
+    pub next: Option<Place>,
+    /// More accounts fit, but not on this page. Otherwise a page with a `next` ended because of the looks.
+    pub full: bool,
+    bytes: usize,
+    last: Option<Place>,
+}
+
+/// The store as it was at one moment. Layers that come later do not change it.
+pub struct Picture<'a> {
+    db: &'a StateDb,
+    /// With what the newest layer brings, as long as not all of it stands in the rows.
+    view: Arc<View>,
+    rows: SnapshotWithThreadMode<'a, DB>,
+    /// The slot at which every row in it is right.
+    pub slot: u64,
+    /// Whether it lists the token accounts of a mint that have nothing in them too.
+    pub knows_empty: bool,
+}
+
+impl Most {
+    pub fn everything() -> Self {
+        Self {
+            rows: usize::MAX,
+            looks: usize::MAX,
+            until: None,
+            gone: Arc::default(),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.gone.load(Ordering::Relaxed) || self.until.is_some_and(|until| Instant::now() >= until)
+    }
+}
+
+impl Wanted {
+    /// The mint whose token accounts are asked for. `Err` if two are: no account has two mints.
+    pub fn mint(&self) -> Result<Option<Key>, ()> {
+        let is_token = [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].contains(&self.program);
+        if !is_token || self.data_size.is_some_and(|size| size < 165) {
+            return Ok(None);
+        }
+        let mut mints = self
+            .memcmp
+            .iter()
+            .filter(|(at, _)| *at == 0)
+            .filter_map(|(_, bytes)| Key::try_from(bytes.as_slice()).ok());
+        let mint = mints.next();
+        if mints.any(|other| Some(other) != mint) {
+            return Err(());
+        }
+        Ok(mint)
+    }
+
+    /// What the filters say about the amount of a token account.
+    pub fn amount(&self) -> Amount {
+        let mut amount = Amount::Any;
+        for (at, bytes) in &self.memcmp {
+            let asked = bytes.iter().enumerate().filter(|(i, _)| AMOUNT.contains(&at.saturating_add(*i)));
+            for (_, byte) in asked {
+                if *byte != 0 {
+                    return Amount::NotZero;
+                }
+                amount = Amount::Zero;
+            }
+        }
+        amount
+    }
+
+    fn fits(&self, account: &StoredAccount) -> bool {
+        account.lamports > 0
+            && account.owner == self.program
+            && account.slot >= self.changed_since
+            && self.data_size.is_none_or(|size| account.data.len() == size)
+            && self.memcmp.iter().all(|(at, bytes)| {
+                let end = at.checked_add(bytes.len());
+                end.and_then(|end| account.data.get(*at..end)) == Some(bytes)
+            })
+            && (!self.token_account || is_used_token_account(&account.data))
+    }
+
+    /// The same as far as an entry of the index by program tells: slot, length and the first eight bytes.
+    fn may_fit(&self, entry: &[u8]) -> bool {
+        if entry.len() < 20 {
+            return true;
+        }
+        let slot = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let length = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+        slot >= self.changed_since
+            && self.data_size.is_none_or(|size| length == size)
+            && self.memcmp.iter().all(|(at, bytes)| {
+                match at.checked_add(bytes.len()) {
+                    Some(end) if end <= length => end > 8 || entry[12 + at..12 + end] == bytes[..],
+                    _ => false,
+                }
+            })
+    }
+}
+
+/// What the token programs take for a token account: the right length or the right mark, and set up.
+fn is_used_token_account(data: &[u8]) -> bool {
+    data.get(108).is_some_and(|state| *state != 0)
+        && (data.len() == 165 || data.len() != 355 && data.get(165) == Some(&2))
+}
+
+impl StateDb {
+    /// The store as it is now, or `None` if this list is not complete at one slot at this moment.
+    pub fn picture(&self, list: &ListOf) -> Option<Picture<'_>> {
+        let epoch = self.exact_epoch();
+        let picture = self.picture_as_it_is();
+        let is_one = epoch % 2 == 0 && self.list_is_exact(list) && self.exact_epoch() == epoch;
+        is_one.then_some(picture)
+    }
+
+    /// As in a store that was filled when the index by mint had no empty accounts.
+    #[cfg(test)]
+    pub fn forget_empty_holders_for_tests(&self) {
+        self.db.delete_cf(&self.cf(CF_META).unwrap(), META_EMPTY_HOLDERS).unwrap();
+        self.empty_holders.store(false, Ordering::Release);
+    }
+
+    /// The same whether its rows belong to one slot or not.
+    pub fn picture_as_it_is(&self) -> Picture<'_> {
+        // The view first: a later one may not say any more which rows are old.
+        let view = self.exact.view.load_full();
+        Picture {
+            db: self,
+            slot: view.slot,
+            view,
+            knows_empty: self.empty_holders.load(Ordering::Acquire),
+            rows: self.db.snapshot(),
+        }
+    }
+}
+
+impl Picture<'_> {
+    pub fn db(&self) -> &StateDb {
+        self.db
+    }
+
+    /// False as soon as a full load has replaced the rows. What was read from them can be incomplete then.
+    pub fn holds(&self) -> bool {
+        self.db.full_slot() == self.view.full
+    }
+
+    fn options(&self) -> ReadOptions {
+        let mut options = ReadOptions::default();
+        options.set_snapshot(&self.rows);
+        options.set_async_io(true);
+        options
+    }
+
+    /// The entries of the list that begins with `prefix`, from `start` on or back from there.
+    fn entries(
+        &self,
+        index: Index,
+        prefix: &Key,
+        start: &[u8],
+        direction: Direction,
+    ) -> Result<impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>)>> + '_> {
+        let mut options = self.options();
+        options.set_total_order_seek(true);
+        options.set_iterate_lower_bound(prefix.to_vec());
+        if let Some(end) = next_prefix_32(prefix) {
+            options.set_iterate_upper_bound(end);
+        }
+        let prefix = *prefix;
+        let rows = self.db.index_rows_towards(&self.view, index, start, options, direction)?;
+        // The rows of a layer that are not written yet know no bounds.
+        Ok(rows
+            .take_while(move |row| row.as_ref().map_or(true, |(key, _)| key[..32] == prefix))
+            .map(|row| Ok(row?)))
+    }
+
+    /// The accounts that fit, from behind `after` on. The list of a program is sorted by addresses, the list of a
+    /// mint begins with the highest amounts.
+    pub fn page(&self, wanted: &Wanted, after: Option<Place>, most: &Most) -> Result<Page> {
+        let mut page = Page::default();
+        let Ok(mint) = wanted.mint() else {
+            return Ok(page);
+        };
+        let (index, prefix) = match mint {
+            Some(mint) => (Index::Mints, mint),
+            None => (Index::Programs, wanted.program),
+        };
+        let start = match (after, mint) {
+            (None, _) => prefix.to_vec(),
+            (Some(place), Some(mint)) => mint_holder_key(&mint, place.amount, &place.key).to_vec(),
+            (Some(place), None) => program_account_key(&prefix, &place.key).to_vec(),
+        };
+        let tag = match wanted.program {
+            SPL_TOKEN_PROGRAM_ID => TOKEN_PROGRAM_TAG_SPL,
+            _ => TOKEN_PROGRAM_TAG_2022,
+        };
+
+        let mut entries = self.entries(index, &prefix, &start, Direction::Forward)?;
+        let (mut looks, mut last) = (0, after);
+        loop {
+            let mut maybe: Vec<Place> = Vec::with_capacity(READ_AT_ONCE);
+            let (mut goes_on, mut bytes) = (false, 0);
+            let most_looks = LOOK_AT_ONCE.min(most.looks - looks);
+            for looked in 0.. {
+                if maybe.len() == READ_AT_ONCE || looked >= most_looks || bytes >= MOST_BYTES {
+                    goes_on = true;
+                    break;
+                }
+                let Some(entry) = entries.next() else { break };
+                let (key, value) = entry?;
+                if after.is_some() && key[..] == start[..] {
+                    continue;
+                }
+                let place = Place {
+                    amount: mint.map_or(0, |_| !u64::from_be_bytes(key[32..40].try_into().unwrap())),
+                    key: key[key.len() - 32..].try_into().unwrap(),
+                };
+                if mint.is_some() && place.amount == 0 && !self.knows_empty {
+                    break;
+                }
+                looks += 1;
+                last = Some(place);
+                let may_fit = match mint {
+                    Some(_) => value.get(32).is_none_or(|of| *of == tag),
+                    None => wanted.may_fit(&value),
+                };
+                if may_fit {
+                    maybe.push(place);
+                    if mint.is_none() && value.len() >= 12 {
+                        bytes += u32::from_le_bytes(value[8..12].try_into().unwrap()) as usize;
+                    }
+                }
+            }
+            self.fill(&mut page, wanted, mint.is_some(), &maybe, most.rows)?;
+            if page.full || !goes_on {
+                return Ok(page);
+            }
+            if looks >= most.looks || most.is_over() {
+                page.next = last;
+                return Ok(page);
+            }
+        }
+    }
+
+    /// Puts the accounts at `places` that fit on the page, until it is full.
+    fn fill(
+        &self,
+        page: &mut Page,
+        wanted: &Wanted,
+        by_mint: bool,
+        places: &[Place],
+        most_rows: usize,
+    ) -> Result<()> {
+        let keys: Vec<Key> = places.iter().map(|place| place.key).collect();
+        let rows = self.accounts(&keys, |row| wanted.fits(row))?;
+        for (place, row) in places.iter().zip(rows) {
+            let Some(row) = row else { continue };
+            // An entry that was left behind by an older version of the account counts for nothing.
+            if by_mint && row.data.get(AMOUNT) != Some(&place.amount.to_le_bytes()[..]) {
+                continue;
+            }
+            if page.rows.len() >= most_rows || page.bytes + row.data.len() > MOST_BYTES {
+                page.full = true;
+                page.next = page.last;
+                return Ok(());
+            }
+            page.bytes += row.data.len();
+            page.last = Some(*place);
+            page.rows.push((place.key, Arc::new(row)));
+        }
+        Ok(())
+    }
+
+    /// Reads many accounts side by side and keeps those that `fit`.
+    fn accounts(
+        &self,
+        keys: &[Key],
+        fits: impl Fn(&StoredAccount) -> bool + Sync,
+    ) -> Result<Vec<Option<StoredAccount>>> {
+        let parts: Vec<Result<Vec<Option<StoredAccount>>>> = keys
+            .par_chunks(64)
+            .map(|part| {
+                let family = self.db.cf(CF_ACCOUNTS)?;
+                let options = self.options();
+                let rows = self.db.db.batched_multi_get_cf_opt(&family, part, false, &options);
+                part.iter()
+                    .zip(rows)
+                    .map(|(key, row)| {
+                        let newer = self.view.layer.as_ref().and_then(|layer| layer.row(key));
+                        let row = match (newer, row?) {
+                            (Some(newer), _) => newer,
+                            (None, None) => return Ok(None),
+                            (None, Some(row)) => {
+                                bincode::deserialize(&row).context("failed to decode StoredAccount")?
+                            }
+                        };
+                        Ok(Some(row).filter(|row| fits(row)))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(keys.len());
+        for part in parts {
+            rows.extend(part?);
+        }
+        Ok(rows)
+    }
+
+    /// One account that exists.
+    pub fn account(&self, key: &Key) -> Result<Option<StoredAccount>> {
+        let row = self.accounts(std::slice::from_ref(key), |row| row.lamports > 0)?;
+        Ok(row.into_iter().next().flatten())
+    }
+
+    /// The `most` token accounts of a mint with the highest amounts. Of two with the same amount the one with the
+    /// higher address comes first, as at a validator.
+    pub fn largest(&self, mint: &Key, most: usize) -> Result<Vec<(Key, u64)>> {
+        let list = |from: &[u8], direction| {
+            let entries = self.entries(Index::Mints, mint, from, direction)?.map(|entry| {
+                let (key, _) = entry?;
+                let amount = !u64::from_be_bytes(key[32..40].try_into().unwrap());
+                Ok((Key::try_from(&key[40..72]).unwrap(), amount))
+            });
+            anyhow::Ok(entries.take_while(|entry: &Result<(Key, u64)>| {
+                self.knows_empty || entry.as_ref().map_or(true, |(_, amount)| *amount > 0)
+            }))
+        };
+        let mut found = list(mint, Direction::Forward)?.take(most).collect::<Result<Vec<_>>>()?;
+        if found.len() == most {
+            // The index begins with the lower address, so the last amount can have others behind it.
+            let lowest = found.last().map_or(0, |(_, amount)| *amount);
+            found.retain(|(_, amount)| *amount > lowest);
+            let end = mint_holder_key(mint, lowest, &[0xff; 32]);
+            let rest = most - found.len();
+            for entry in list(&end, Direction::Reverse)?.take(rest) {
+                let entry = entry?;
+                if entry.1 != lowest {
+                    break;
+                }
+                found.push(entry);
+            }
+        }
+        let keys: Vec<Key> = found.iter().map(|(key, _)| *key).collect();
+        let rows = self.accounts(&keys, |row| {
+            row.lamports > 0 && row.data.get(..32) == Some(&mint[..])
+        })?;
+        let mut found: Vec<(Key, u64)> = found
+            .into_iter()
+            .zip(rows)
+            .filter(|((_, amount), row)| {
+                let row = row.as_ref().and_then(|row| row.data.get(AMOUNT));
+                row == Some(&amount.to_le_bytes()[..])
+            })
+            .map(|(entry, _)| entry)
+            .collect();
+        found.sort_unstable_by_key(|(key, amount)| std::cmp::Reverse((*amount, *key)));
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
+#[path = "programs/tests.rs"]
+mod tests;

@@ -133,6 +133,9 @@ pub struct FastloadReport {
     /// What the bank says they are, if its manifest could be read.
     #[serde(default)]
     pub capitalization: Option<u64>,
+    /// The index by mint has the token accounts with nothing in them too. Older loads left them out.
+    #[serde(default)]
+    pub empty_holders: bool,
     /// Hash of the sum of all accounts, if the bank has the same sum in its manifest. It is the one in the name of
     /// the archive.
     #[serde(default)]
@@ -350,13 +353,11 @@ where
     let Some((mint, holder, amount, program)) = parse_token_account_meta(&owner, data) else {
         return Ok(false);
     };
-    if amount > 0 {
-        put(
-            Index::MintHolders,
-            &mint_holder_key(&mint, amount, key),
-            &mint_holder_val(&holder, program),
-        )?;
-    }
+    put(
+        Index::MintHolders,
+        &mint_holder_key(&mint, amount, key),
+        &mint_holder_val(&holder, program),
+    )?;
     let entry = OwnerTokenEntry {
         token_account: *key,
         mint,
@@ -1360,6 +1361,7 @@ impl Load {
             token_accounts: self.token_accounts.load(Ordering::Relaxed),
             lamports: self.lamports.load(Ordering::Relaxed),
             capitalization,
+            empty_holders: true,
             hash,
             files,
             seconds: self.started.elapsed().as_secs_f64(),
@@ -2305,6 +2307,7 @@ impl StateDb {
         batch.put_cf(&meta, META_OWNER_TOKENS_COUNT, report.token_accounts.to_le_bytes());
         batch.put_cf(&meta, META_STAKE_VOTE_MIRRORED, [1u8]);
         batch.put_cf(&meta, META_INDEXES_READY, [1u8]);
+        batch.put_cf(&meta, META_EMPTY_HOLDERS, [report.empty_holders as u8]);
         let mut wopts = WriteOptions::default();
         wopts.set_sync(true);
         self.db.write_opt(batch, &wopts)?;
@@ -2316,6 +2319,7 @@ impl StateDb {
             .store(report.token_accounts, Ordering::Release);
         self.stake_vote_mirrored.store(true, Ordering::Release);
         self.indexes_ready.store(true, Ordering::Release);
+        self.empty_holders.store(report.empty_holders, Ordering::Release);
         self.forget_cached_rows();
         // What accounts were before a block was read from the old rows.
         let mut ring = self.prestate_ring.write();
@@ -2955,6 +2959,23 @@ mod tests {
         load(io::empty(), &db, SLOT, &|| true, &|_| {}).unwrap();
         assert_indexes_fit(&db);
         assert!(!out.exists());
+        assert!(db.picture_as_it_is().knows_empty);
+    }
+
+    #[test]
+    fn a_load_of_an_older_version_does_not_list_the_empty_token_accounts() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        let out = dir.path().join("fastload");
+        run(&small(out.clone()), source(&archive(&some_appendvecs(10)[..4])), &|_| {}).unwrap();
+        let mut report: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join(REPORT_FILE)).unwrap()).unwrap();
+        assert_eq!(report.as_object_mut().unwrap().remove("empty_holders"), Some(true.into()));
+        fs::write(out.join(REPORT_FILE), report.to_string()).unwrap();
+        load(io::empty(), &db, SLOT, &|| true, &|_| {}).unwrap();
+        assert!(!db.picture_as_it_is().knows_empty);
+        drop(db);
+        assert!(!StateDb::open(dir.path(), 64).unwrap().picture_as_it_is().knows_empty);
     }
 
     #[test]

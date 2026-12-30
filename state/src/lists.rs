@@ -71,11 +71,10 @@ impl NewRows {
         let tokens = changed.par_iter().filter_map(|key| {
             let account = open(key)?;
             let (mint, owner, amount, _) = parse_token_account_meta(&account.owner, account.data)?;
-            Some((owner_token_key(&owner, key), (amount > 0).then(|| mint_holder_key(&mint, amount, key))))
+            Some((owner_token_key(&owner, key), mint_holder_key(&mint, amount, key)))
         });
-        let (mut owners, mints): (Vec<[u8; 64]>, Vec<Option<[u8; 72]>>) = tokens.unzip();
+        let (mut owners, mut mints): (Vec<[u8; 64]>, Vec<[u8; 72]>) = tokens.unzip();
         owners.par_sort_unstable();
-        let mut mints: Vec<[u8; 72]> = mints.into_iter().flatten().collect();
         mints.par_sort_unstable();
         Self {
             layer: Arc::clone(layer),
@@ -93,15 +92,20 @@ impl NewRows {
             || kept.entries.iter().any(|entry| self.changed.contains(&entry.token_account))
     }
 
-    /// The new rows of an index from `start` on.
-    fn rows_from<'a>(&'a self, index: Index, start: &[u8]) -> Box<dyn Iterator<Item = Row> + 'a> {
-        fn from<'a, const N: usize>(keys: &'a [[u8; N]], start: &[u8]) -> impl Iterator<Item = &'a [u8]> {
-            keys[keys.partition_point(|key| key[..] < *start)..].iter().map(|key| &key[..])
+    /// The new rows of an index from `start` on, or back from there.
+    fn rows_from<'a>(&'a self, index: Index, start: &[u8], back: bool) -> Box<dyn Iterator<Item = Row> + 'a> {
+        type Keys<'a> = Box<dyn Iterator<Item = &'a [u8]> + 'a>;
+        fn from<'a, const N: usize>(keys: &'a [[u8; N]], start: &[u8], back: bool) -> Keys<'a> {
+            if back {
+                Box::new(keys[..keys.partition_point(|key| key[..] <= *start)].iter().rev().map(|key| &key[..]))
+            } else {
+                Box::new(keys[keys.partition_point(|key| key[..] < *start)..].iter().map(|key| &key[..]))
+            }
         }
-        let keys: Box<dyn Iterator<Item = &'a [u8]> + 'a> = match index {
-            Index::Programs => Box::new(from(&self.programs, start)),
-            Index::Mints => Box::new(from(&self.mints, start)),
-            Index::Owners => Box::new(from(&self.owners, start)),
+        let keys: Keys<'a> = match index {
+            Index::Programs => from(&self.programs, start, back),
+            Index::Mints => from(&self.mints, start, back),
+            Index::Owners => from(&self.owners, start, back),
         };
         Box::new(keys.filter_map(move |key| Some((key.into(), self.value(index, account_of(key)?)?))))
     }
@@ -202,20 +206,33 @@ impl StateDb {
         start: &[u8],
         options: ReadOptions,
     ) -> Result<impl Iterator<Item = Result<Row, rocksdb::Error>> + 'a> {
+        self.index_rows_towards(view, index, start, options, Direction::Forward)
+    }
+
+    /// The same, or back from `start`.
+    pub(super) fn index_rows_towards<'a>(
+        &'a self,
+        view: &'a View,
+        index: Index,
+        start: &[u8],
+        options: ReadOptions,
+        direction: Direction,
+    ) -> Result<impl Iterator<Item = Result<Row, rocksdb::Error>> + 'a> {
+        let back = matches!(direction, Direction::Reverse);
         let new = view.new_rows.as_deref();
         let is_old = move |key: &[u8]| {
             new.is_some_and(|new| account_of(key).is_some_and(|account| new.changed.contains(account)))
         };
-        let from = IteratorMode::From(start, Direction::Forward);
+        let from = IteratorMode::From(start, direction);
         let mut stored = self
             .db
             .iterator_cf_opt(&self.cf(index.column_family())?, options, from)
             .filter(move |row| !row.as_ref().is_ok_and(|(key, _)| is_old(key)))
             .peekable();
-        let mut fresh = new.map(|new| new.rows_from(index, start)).into_iter().flatten().peekable();
+        let mut fresh = new.map(|new| new.rows_from(index, start, back)).into_iter().flatten().peekable();
         Ok(iter::from_fn(move || {
             let fresh_is_next = match (stored.peek(), fresh.peek()) {
-                (Some(Ok((old, _))), Some((new, _))) => new < old,
+                (Some(Ok((old, _))), Some((new, _))) => (new < old) != back,
                 (None, Some(_)) => true,
                 _ => false,
             };

@@ -1600,10 +1600,9 @@ async fn handle_root_get(
     headers: HeaderMap,
     query: Query<RpcGetQuery>,
 ) -> Response {
+    let caller = identity.map(|Extension(id)| id.client_ip);
     if let Some(ws) = ws {
-        let client_ip = identity
-            .map(|Extension(id)| id.client_ip)
-            .unwrap_or_else(|| extract_rate_limit_ip(&headers, None));
+        let client_ip = caller.unwrap_or_else(|| extract_rate_limit_ip(&headers, None));
         return crate::ws::handle_ws_upgrade(
             ws,
             Arc::clone(&state.hub),
@@ -1613,7 +1612,7 @@ async fn handle_root_get(
         )
         .await;
     }
-    handle_rpc_get(State(state), headers, query).await
+    crate::rpc::programs::asked_by(caller, handle_rpc_get(State(state), headers, query)).await
 }
 
 async fn ws_endpoint(
@@ -6657,6 +6656,50 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(ask(0..1, "203.0.113.5", "the-kex").await.0, 200);
         assert_eq!(ask(0..1, "203.0.113.5", "the-kex").await.0, 429);
         assert_eq!(ask(0..1, "203.0.113.5", "").await.0, 429);
+    }
+
+    /// Everybody has one long look at a time, whichever way the question comes in.
+    #[tokio::test]
+    async fn a_long_look_waits_for_the_last_one_of_the_same_caller() {
+        let (base, state, _dir) = spawn_test_server("").await;
+        let program = [0x61; 32];
+        let row = StoredAccount {
+            slot: 90,
+            lamports: 1,
+            owner: program,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: vec![1; 9],
+        };
+        // More than a quick look sees.
+        let rows: Vec<_> = (1..=40).map(|n| ([n; 32], row.clone())).collect();
+        snapshot(&state.db, 100, &rows);
+        let ask = |from: &'static str, get: bool| {
+            let program = encode_pubkey(&program);
+            let client = reqwest::Client::new();
+            let request = if get {
+                client.get(format!("{base}/?m=getProgramAccounts&p=[\"{program}\"]"))
+            } else {
+                client.post(&base).json(&serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "getProgramAccounts", "params": [program],
+                }))
+            };
+            let answer = request.header("x-blood-real-peer", from).send();
+            async move {
+                let answer = tokio::time::timeout(Duration::from_millis(700), answer).await.ok()?;
+                let answer: Value = answer.unwrap().json().await.unwrap();
+                Some(answer["result"].as_array().unwrap_or_else(|| panic!("{answer}")).len())
+            }
+        };
+        let turn = state.rpc.take_turn_for_tests("203.0.113.1".parse().unwrap()).await;
+        for get in [false, true] {
+            assert_eq!(ask("203.0.113.1", get).await, None);
+            assert_eq!(ask("203.0.113.2", get).await, Some(40));
+        }
+        drop(turn);
+        assert_eq!(ask("203.0.113.1", false).await, Some(40));
     }
 
     /// Whoever has more token accounts than fit in must not lose the ones with something in them.
