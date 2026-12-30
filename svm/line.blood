@@ -2031,6 +2031,20 @@ fn Live.maybe_save(mut l: Live, saver: Option<Saver>, mut last_save: u64, store_
     }
 }
 
+/// Takes all that has come over the line, `step` bytes at a time, and no more than the longest frame has at once. Whoever took only the beginning while he
+/// is late would leave the questions of visitors waiting behind blocks that he has no time for yet. False if the node has hung up.
+priv fn take_all(line: std.os.Fd, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut heard: std.bytes.Bytes, step: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let all: u64 = 0
+    while !events.is_empty() && all < LINE_MOST {
+        let more = std.sys.Net.recv_upto(line, mut heard, step)?
+        if more == 0 { return false }
+        all += more
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(0))?
+    }
+    true
+}
+
 /// One conversation with the node, until it hangs up. Polls optional `/dev/shm/bloodclient/btap-v3.ring`
 /// for mid-slot `EARLY_SLOT`, `EARLY_ENTRIES`, and `SLOT_ABORT` frames and publishes `BSPEC` v1 deltas
 /// to optional `/dev/shm/bloodclient/spec-v1.ring`, falling back gracefully if SHM is absent.
@@ -2120,7 +2134,7 @@ priv fn Live.talk(
         for text in move l.trials_due() { std.sys.Net.send(line, text)? }
         if events.is_empty() { continue }
 
-        if std.sys.Net.recv_upto(line, mut heard, LINE_TAKE)? == 0 { return }
+        if !take_all(line, mut poller, mut events, mut heard, LINE_TAKE)? { return }
         let from: u64 = 0
         if !greeted {
             // The greeting ends with an empty line.

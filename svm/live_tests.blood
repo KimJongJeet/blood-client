@@ -1628,3 +1628,42 @@ test "forensics enforces 80-wallet page cap and 256-transfer coin cap cleanly" {
     assert json.contains(synth_key(191, 0x71).text())
     assert !json.contains("[\"${synth_key(0, 0x71).text()}\",1.0,")
 }
+
+/// A line between two ends on this machine, the way the node and the engine have one: ours, and the node's.
+priv fn short_line() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    for port in 47_840u16..47_910 {
+        let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+        let bound: Option<std.os.Fd> = try { .Some(std.sys.Net.listen(at, std.sys.ListenOptions {})?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(door) = move bound else { continue }
+        defer std.sys.Net.close_quiet(move door)
+        let ours = std.sys.Net.connect(at, .None)?
+        match (try std.sys.Net.accept_nonblocking(door)) {
+            .Ok(node) => return (move ours, move node),
+            .Err(why) => { std.sys.Net.close_quiet(move ours); fail why },
+        }
+    }
+    fail std.sys.io(.Invalid, "no free port")
+}
+
+test "everything that has come over the line is taken at once, so no question waits behind blocks that we are late for" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let events: Vec<std.sys.PollEvent> = []
+        let heard = std.bytes.Bytes.with_capacity(0)
+        let (ours, node) = short_line()?
+        defer std.sys.Net.close_quiet(move ours)
+        {
+            defer std.sys.Net.close_quiet(move node)
+            std.sys.Poll.register_fd(mut poller, ours.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            // Fifty blocks, and behind them a visitor's question.
+            std.sys.Net.send(node, Vec.zeroed_u8(50_000))?
+            std.sys.Net.send(node, b"question")?
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000))?
+            assert take_all(ours, mut poller, mut events, mut heard, 1_000)?
+            assert heard.len() == 50_008 && heard.view_range(50_000, 50_008).eq(b"question")
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000))?
+        assert !take_all(ours, mut poller, mut events, mut heard, 1_000)?
+    }
+}
