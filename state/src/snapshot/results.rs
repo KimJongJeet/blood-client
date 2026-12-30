@@ -37,14 +37,15 @@ const LOOK_EVERY: Duration = Duration::from_secs(8);
 const CACHE_SLOTS: u64 = 300;
 
 /// The oldest block that an archive tells something new about is at least so far behind it. A lower number
-/// brings the results sooner, and costs more downloads.
-const PATIENCE_SLOTS: u64 = 200;
+/// brings the results sooner, and costs more downloads. All peers cut their archives at the same slots, one every
+/// 100. So with 200 there would be a single archive in which a second peer can tell about a block.
+const PATIENCE_SLOTS: u64 = 190;
 
 /// Blocks further back than this are in no archive any more.
 const REACH_SLOTS: u64 = 600;
 
 /// So many peers are asked what they have.
-const PEERS_ASKED: usize = 12;
+const PEERS_ASKED: usize = 24;
 
 /// The peers of the gossip are read again after this time.
 const PEERS_EVERY: Duration = Duration::from_secs(60);
@@ -438,9 +439,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_peer_has_two_archives_for_every_block() {
+        let (mut learner, _dir) = learner(&[]);
+        for slot in SLOT + 1..=SLOT + 600 {
+            record(&learner.db, slot, 1);
+        }
+        let txs: &[(u8, Option<&[u8]>)] = &[(0, None)];
+        let choose = |learner: &Learner, host: &str, slot| {
+            let offer = Offer { host: host.to_string(), url: String::new(), slot, compression_hint: None };
+            learner.choose(&[offer]).unwrap().is_some()
+        };
+        let mut read = |learner: &mut Learner, host: &str, slot: u64| {
+            let told: Vec<_> = (slot - 299..=slot).map(|slot| (slot, txs)).collect();
+            learner.db.hear_results(host, &status_cache(&told, 0)).unwrap();
+            learner.read.insert(host.to_string(), (slot, Instant::now()));
+        };
+        read(&mut learner, "a", SLOT + 300);
+        read(&mut learner, "b", SLOT + 300);
+        // The next archive but one of the first peer.
+        assert!(!choose(&learner, "a", SLOT + 400));
+        assert!(choose(&learner, "a", SLOT + 500));
+        read(&mut learner, "a", SLOT + 500);
+        // Nobody else had this one in time. The one after it is not too late.
+        assert!(choose(&learner, "b", SLOT + 600));
+        read(&mut learner, "b", SLOT + 600);
+        assert_eq!(learner.db.blocks_without_results(600).unwrap()[0].slot, SLOT + 501);
+    }
+
+    #[tokio::test]
     async fn no_peer_is_asked_before_it_is_worth_it() {
         let (mut learner, _dir) = learner(&["http://127.0.0.1:1"]);
-        for slot in SLOT + 1..=SLOT + 200 {
+        for slot in SLOT + 1..=SLOT + 190 {
             record(&learner.db, slot, 1);
         }
         learner.round().await.unwrap();
@@ -454,9 +483,9 @@ mod tests {
         let choose = |learner: &Learner, offers: &[Offer]| {
             learner.choose(offers).unwrap().map(|offer| (offer.host, offer.slot))
         };
-        // 199 slots are not enough yet.
-        assert_eq!(choose(&learner, &[offer("a", SLOT + 200)]), None);
-        for slot in SLOT + 201..=SLOT + 500 {
+        // 189 slots are not enough yet.
+        assert_eq!(choose(&learner, &[offer("a", SLOT + 190)]), None);
+        for slot in SLOT + 191..=SLOT + 500 {
             record(&learner.db, slot, 1);
         }
         let offers = [offer("a", SLOT + 300), offer("b", SLOT + 250), offer("c", SLOT + 300)];
