@@ -17,12 +17,13 @@ export const ZK_STATUS_API_URL = "https://rpc.bloodclient.app/v1/zk/status";
 /** Light's program that writes the trees. */
 export const TREE_PROGRAM = "compr6CUsB5m2jS4Y3831ztGSTnDpnKJTKS95d64XVq";
 
-/** A Merkle tree of Light as it lies on the chain. `slot` is the block it was last written in. */
+/** A Merkle tree of Light as it lies on the chain. `leaves` are all that were ever made, and `filled` those of them that
+ *  nobody has emptied since, where the tree tells it. `slot` is the block it was last written in. */
 export interface Tree {
   address: string;
   kind: string;
   leaves: number;
-  updates: number;
+  filled: number | null;
   height: number;
   root: string;
   slot: number;
@@ -40,7 +41,9 @@ export function readTrees(status: unknown): Tree[] {
       const { tree: address, root, rootSource, kind, leafCount, seq, height, slot } = (tree ?? {}) as Record<string, unknown>;
       if (typeof address !== "string" || typeof root !== "string" || !String(rootSource).startsWith("onchain_")) return [];
       const [what, version] = String(kind).split("_");
-      return [{ address, root, kind: [KINDS[what] ?? what, version?.toUpperCase()].filter(Boolean).join(" "), leaves: Number(leafCount) || 0, updates: Number(seq) || 0, height: Number(height) || 0, slot: Number(slot) || 0 }];
+      // In a V1 tree of accounts every change fills a new leaf or empties one, so the two counts tell how many are full.
+      const filled = kind === "state_v1" ? 2 * Number(leafCount) - Number(seq) : null;
+      return [{ address, root, kind: [KINDS[what] ?? what, version?.toUpperCase()].filter(Boolean).join(" "), leaves: Number(leafCount) || 0, filled, height: Number(height) || 0, slot: Number(slot) || 0 }];
     })
     .sort((a, b) => b.leaves - a.leaves);
 }
@@ -90,24 +93,25 @@ export function ZkClient() {
     return () => clearInterval(id);
   }, [forest]);
 
-  const sum = (of: "leaves" | "updates") => (trees.length ? count(trees.reduce((all, tree) => all + tree[of], 0)) : "…");
+  const counted = trees.filter(({ filled }) => filled !== null);
+  const sum = (of: "leaves" | "filled") => (trees.length ? count(counted.reduce((all, tree) => all + (tree[of] ?? 0), 0)) : "…");
   const listed = all ? trees : trees.slice(0, FIRST);
 
   return (
     <>
       <Panorama
         title="ZK Compression"
-        lead="Millions of accounts in a few trees."
+        lead="The trees of Light that our node follows."
         show={forest}
         over={trees.slice(0, STANDS.length).map(({ address, leaves }, i) => (
           <p key={address} title={address} className="figures absolute bottom-0 -translate-x-1/2 text-[16px] sm:text-[24px] lg:-bottom-6" style={{ left: `${STANDS[i] * 100}%` }}>{COMPACT.format(leaves)}</p>
         ))}
       />
-      <Figures items={[[sum("leaves"), "leaves"], [sum("updates"), "updates"], [trees.length || "…", "trees"]]} />
+      <Figures items={[[sum("filled"), "accounts in V1 trees"], [sum("leaves"), "ever made there"], [trees.length || "…", "trees we follow"]]} />
       <div className="mt-5 grid grid-cols-[minmax(0,1fr)] gap-5">
         <Proof
           title="The trees"
-          heads={[["Tree"], ["Holds", "max-lg:hidden"], ["Leaves"], ["Height", "max-lg:hidden"], ["Root"], ["Last written", "text-right max-sm:hidden"]]}
+          heads={[["Tree"], ["Holds", "max-lg:hidden"], ["Leaves made"], ["Height", "max-lg:hidden"], ["Root"], ["Last written", "text-right max-sm:hidden"]]}
           columns="grid-cols-[6.4rem_minmax(0,1fr)_6.2rem] sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.2fr)_7rem] lg:grid-cols-[minmax(0,1.3fr)_minmax(0,0.9fr)_minmax(0,0.8fr)_4.5rem_minmax(0,1.3fr)_7rem]"
           rows={Math.max(listed.length, 4)}
           lines={listed.map(({ address, kind, leaves, height, root, slot }) => ({
@@ -127,7 +131,7 @@ export function ZkClient() {
         )}
         <div className="grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-2">
           <Proof
-            title="Newest changes"
+            title="Newest transactions"
             heads={[["Transaction"], ["Block"], ["Ago", "text-right"]]}
             columns="grid-cols-[minmax(0,1fr)_6.6rem_3.6rem] sm:grid-cols-[minmax(0,1fr)_7rem_6rem]"
             rows={ROWS}

@@ -89,7 +89,7 @@ interface AlpenglowPureModule {
 
 interface ZkPureModule {
   ZK_STATUS_API_URL: string;
-  readTrees: (status: unknown) => Array<{ address: string; kind: string; leaves: number; updates: number; height: number; root: string; slot: number }>;
+  readTrees: (status: unknown) => Array<{ address: string; kind: string; leaves: number; filled: number | null; height: number; root: string; slot: number }>;
 }
 
 const alpenglowMod = await loadPureSection<AlpenglowPureModule>(
@@ -152,8 +152,8 @@ test("readTrees takes only trees that the node has read out of Light's accounts,
   const large = { tree: "smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT", kind: "state_v1", root: "TwWaiDvektaoLDYdoZxTTV4fwV9BXPUgDay4XFdETdx", rootSource: "onchain_light_v1_state", leafCount: 60_124_246, seq: 60_405_191, height: 26, slot: 487_868_769 };
 
   const trees = zkMod.readTrees({ trees: [small, large] });
-  assert.deepEqual(trees[0], { address: large.tree, kind: "Accounts V1", root: large.root, leaves: 60_124_246, updates: 60_405_191, height: 26, slot: 487_868_769 });
-  assert.deepEqual([trees.length, trees[1].kind, trees[1].height], [2, "Addresses V2", 40]);
+  assert.deepEqual(trees[0], { address: large.tree, kind: "Accounts V1", root: large.root, leaves: 60_124_246, filled: 59_843_301, height: 26, slot: 487_868_769 });
+  assert.deepEqual([trees.length, trees[1].kind, trees[1].height, trees[1].filled], [2, "Addresses V2", 40, null]);
 
   // A root that is not there, or that does not come from the chain, is no tree.
   assert.equal(zkMod.readTrees({ trees: [{ ...large, root: null, rootSource: "account too short" }, { ...small, rootSource: "computed" }] }).length, 0);
