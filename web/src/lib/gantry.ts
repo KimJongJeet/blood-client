@@ -35,6 +35,7 @@ export class Gantry {
   private wires = new Uint8Array(0);
   /** The pixels of the glass tanks: column, row, and how much light falls on them. */
   private globes: { x: number; y: number; r: number; pixels: Int8Array }[] = [];
+  private readonly waves = new Int8Array(32);
   private readonly found: Lit[] = [];
 
   constructor(still: Field, private readonly x: number, private readonly ground: number, moon: { x: number; y: number; r: number }) {
@@ -46,6 +47,7 @@ export class Gantry {
     this.bunker(still);
     for (const [gx, up, r] of GLOBES) if (x + gx - r > 1) this.globe(still, x + gx, ground - up, r);
     this.tower(still);
+    this.haze(still);
     this.wire(still);
     this.lit = Int32Array.from(this.found, ([at]) => at);
     this.inks = Uint8Array.from(this.found, ([, ink]) => ink);
@@ -63,11 +65,15 @@ export class Gantry {
 
   /** The tanks, `level` full. */
   stock(field: Field, level: number, seconds: number) {
+    const { waves } = this;
     for (const { x, y, r, pixels } of this.globes) {
       const top = r - 2 - level * (r * 2 - 5);
+      for (let dx = -r; dx <= r; dx++) waves[dx + r] = Math.round(top + 0.6 * Math.sin(seconds * 2.2 + dx * 0.5));
       for (let k = 0; k < pixels.length; k += 3) {
-        const [dx, dy, light] = [pixels[k], pixels[k + 1], pixels[k + 2] / 32];
-        const over = dy - Math.round(top + 0.6 * Math.sin(seconds * 2.2 + dx * 0.5));
+        const dx = pixels[k];
+        const dy = pixels[k + 1];
+        const light = pixels[k + 2] / 32;
+        const over = dy - waves[dx + r];
         const rim = dx * dx + dy * dy > (r - 0.7) * (r - 0.7);
         field.dot(x + dx, y + dy, rim ? (light > 0.45 ? 11 : light > -0.1 ? 7 : 4) : over < 0 ? (light > 0.8 ? 4 : 2) : over === 0 ? 10 : mix(6 + light * 2.6, x + dx, y + dy, 0.6));
       }
@@ -172,6 +178,21 @@ export class Gantry {
     if (day <= night) return;
     const from = Math.hypot(x - this.x, y - this.ground) / 230 + 0.14 * noise(x * 31 + y * 57);
     if (from < 1) this.found.push([y * still.width + x, day, from]);
+  }
+
+  /** The fire makes the night around the pad glow. */
+  private haze(still: Field) {
+    const { x, ground } = this;
+    const [middle, far] = [ground - 10, 74];
+    const taken = new Set(this.found.map(([at]) => at));
+    for (let y = Math.max(middle - far, 0); y < ground; y++) {
+      for (let px = Math.max(x - far, 0); px < Math.min(x + far, still.width); px++) {
+        const at = y * still.width + px;
+        const night = still.at[at];
+        const day = mix(night + 5.4 * Math.exp(-Math.hypot(px - x, (y - middle) * 1.15) / 25) - 0.3, px, y);
+        if (night < 6 && day > night && !taken.has(at)) this.found.push([at, day, 0.1 + 0.5 * noise(at)]);
+      }
+    }
   }
 
   private floor(still: Field, moon: { x: number; r: number }) {

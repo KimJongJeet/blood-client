@@ -1,37 +1,45 @@
 // The rocket of the launchpad: a glass tank that fills with blood, a nose of bone with blood running down it, three fins, and
 // a round window in the middle that shows the picture of a coin.
 
-import { CLEAR, drawn, Field, mix, noise } from "./pixels";
+import { CLEAR, drawn, Field, INK, mix, noise, SPILL } from "./pixels";
 
 /** How large it is with its dark outline. `middle` is the column of its needle, `engine` the row its fire begins at. */
-export const ROCKET = { wide: 37, high: 75, middle: 18, engine: 69, window: { y: 43, r: 5 } };
+export const ROCKET = { wide: 39, high: 75, middle: 19, engine: 69, window: { y: 44, r: 6 } };
 
 const NOSE = [6, 26];
 const TANK = [29, 58];
-const HALF = 10;
+const HALF = 11;
 
 /** Something round with the moon on its right: bone, blood behind glass, and the red paint of the fins. */
 const BONE = [5, 7, 8, 9, 10, 11, 11, 12, 12, 12, 13, 13, 13, 12, 10];
 const RED = [3, 4, 5, 6, 7, 7, 8, 8, 8, 8, 9, 9, 10, 9, 7];
-const FULL = [4, 5, 5, 6, 6, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 9, 8, 7, 7];
+const FULL = [4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 9, 9, 8, 7, 7];
 const round = (inks: number[], u: number) => inks[Math.min(Math.max(Math.round(((u + 1) / 2) * (inks.length - 1)), 0), inks.length - 1)];
 
 /** How far the blood runs down the nose: middle, half width and last row of every run. */
-const RUNS: [middle: number, half: number, end: number][] = [[-6, 0.8, 21], [-3, 1, 17], [0, 1, 23], [3, 0.7, 18], [5, 1, 25], [8, 0.7, 21]];
+const RUNS: [middle: number, half: number, end: number][] = [[-7, 0.8, 21], [-3, 1, 17], [0, 1, 23], [3, 0.7, 18], [6, 1, 25], [9, 0.7, 21]];
 
 /** Our own drop, for a rocket that carries no coin. */
 const DROP = drawn(`
-.....9.....
-....899....
-....a99....
-...8a999...
-..8a99999..
-.89dddd998.
-.89d999d98.
-.89dddd998.
-.89d999d98.
-..8dddd98..
-...78877...`);
+......9......
+.....899.....
+.....a99.....
+....8a999....
+....8a999....
+...8a99999...
+..8addddd99..
+..89dd99dd98.
+.889ddddd998.
+.889dd99dd98.
+..89ddddd98..
+..78999998...
+....77777....`);
+
+/** What a window shows: a small picture and the few colours it is made of. */
+export type Face = { picture: Field; colours: Uint32Array };
+const COLOURS = 48;
+
+const OURS: Face = { picture: DROP, colours: new Uint32Array(0) };
 
 export class Rocket {
   /** How full its tank is, from 0 to 1. */
@@ -39,9 +47,15 @@ export class Rocket {
   private readonly hull = new Field(ROCKET.wide, ROCKET.high);
   /** The pixels of the tank: column from the middle, row. */
   private readonly glass: Int8Array;
-  private face: Field = DROP;
+  /** How high the blood stands in every column of it. */
+  private readonly waves = new Int8Array(HALF * 2 + 1);
+  private face: Face | null = null;
+  /** Where its colours begin behind our inks. */
+  private readonly first: number;
 
-  constructor() {
+  /** Rockets in one picture need a `berth` each, 0 to 4. */
+  constructor(berth = 0) {
+    this.first = INK.length + berth * COLOURS;
     const { hull } = this;
     const { middle, window } = ROCKET;
     const row = (y: number, half: number, ink: (u: number, x: number) => number) => {
@@ -53,7 +67,7 @@ export class Rocket {
       const at = (x: number) => middle + side * x;
       for (let y = 49; y < ROCKET.high - 1; y++) {
         const t = (y - 49) / (ROCKET.high - 50);
-        const [inner, outer] = [y < 66 ? 7 : 7 + (y - 65) * 0.9, 9 + 7.4 * Math.min(t * 1.35, 1) ** 0.8];
+        const [inner, outer] = [y < 66 ? 7 : 7 + (y - 65) * 0.9, 10 + 7.4 * Math.min(t * 1.35, 1) ** 0.8];
         for (let x = Math.round(inner); x <= Math.round(outer); x++) {
           const edge = x === Math.round(outer);
           hull.dot(at(x), y, side > 0 ? (edge ? 11 : x > outer - 3 ? 9 : 8) : edge ? 8 : x > outer - 3 ? 6 : 5);
@@ -84,44 +98,47 @@ export class Rocket {
     for (let y = 56; y < ROCKET.high - 1; y++) for (let x = -1; x <= 1; x++) if (y > 57 || x === 0) hull.dot(middle + x, y, x > 0 ? 11 : x ? 6 : 8);
 
     const glass: number[] = [];
-    for (let y = TANK[0]; y <= TANK[1]; y++) for (let x = -HALF; x <= HALF; x++) if (Math.hypot(x, y - window.y) > window.r + 2.3) glass.push(x, y);
+    for (let y = TANK[0]; y <= TANK[1]; y++) for (let x = -HALF; x <= HALF; x++) if (Math.hypot(x, y - window.y) > window.r + 2.7) glass.push(x, y);
     this.glass = Int8Array.from(glass);
     // The window's ring.
-    for (let y = -7; y <= 7; y++) {
-      for (let x = -7; x <= 7; x++) {
+    for (let y = -9; y <= 9; y++) {
+      for (let x = -9; x <= 9; x++) {
         const far = Math.hypot(x, y);
-        if (far > 7.4 || far <= window.r + 0.5) continue;
-        hull.dot(middle + x, window.y + y, far < window.r + 1.2 ? 2 : round(BONE, (x - y) / 10 + 0.1));
+        if (far > window.r + 2.7 || far <= window.r + 0.5) continue;
+        hull.dot(middle + x, window.y + y, far <= window.r + 1.5 ? 1 : round(BONE, (x - y) / 12 + 0.1));
       }
     }
     this.outline();
   }
 
   /** The picture its window shows from now on, or our own drop. */
-  wear(face: Field | null) {
-    this.face = face ?? DROP;
+  wear(face: Face | null) {
+    this.face = face;
   }
 
   /** Paints it with its upper left corner at `x` and `y`. While it is `filling`, blood falls into the tank. */
   paint(field: Field, x: number, y: number, seconds: number, filling = false) {
-    const { glass, level, face } = this;
+    const { glass, waves, level, face, first } = this;
     const middle = x + ROCKET.middle;
     const high = TANK[1] - TANK[0] + 1;
     // Even a full one keeps a little air under its ring.
     const top = TANK[1] + 1 - level * (high - 3);
+    for (let k = 0; k < waves.length; k++) waves[k] = Math.round(top + 0.9 * Math.sin(seconds * 4 + k * 0.55));
     for (let k = 0; k < glass.length; k += 2) {
-      const [dx, dy] = [glass[k], glass[k + 1]];
-      const [px, py] = [middle + dx, y + dy];
+      const dx = glass[k];
+      const dy = glass[k + 1];
+      const px = middle + dx;
+      const py = y + dy;
       if (px < 0 || px >= field.width || py < 0 || py >= field.height) continue;
       const behind = field.at[py * field.width + px];
-      const over = dy - Math.round(top + 0.9 * Math.sin(seconds * 4 + dx * 0.55));
+      const over = dy - waves[dx + HALF];
       // The moon shines through the glass, and through the blood.
-      let ink = over < 0 ? (behind > 9 ? 8 : behind > 6 ? 5 : 2) : over === 0 ? 11 : over === 1 ? 9 : FULL[dx + HALF] + (behind > 9 ? 1 : 0);
+      let ink = over < 0 ? (behind > 9 ? 10 + ((px + py) & 1) : behind > 6 ? 5 : 2) : over === 0 ? (behind > 9 ? 13 : 11) : over === 1 ? 9 : FULL[dx + HALF] + (behind > 9 ? 1 : 0);
       if (dx === -HALF) ink = over < 0 ? 4 : 3;
       else if (dx === HALF) ink = over < 0 ? 9 : 7;
-      else if (dx === 6 && (dy < 34 || dy > 52) && dy > 30) ink = 12;
-      else if (dx === 7 && dy > 31 && dy < 36) ink = 11;
-      else if (dx === -8 && dy > 31 && dy < 55 && over > 1) ink = 7;
+      else if (dx === 7 && (dy < 34 || dy > 53) && dy > 30) ink = 13;
+      else if (dx === 8 && dy > 31 && dy < 36) ink = 12;
+      else if (dx === -9 && dy > 31 && dy < 56 && over > 1) ink = 7;
       field.at[py * field.width + px] = ink;
     }
     // Bubbles, and the blood that falls in.
@@ -130,17 +147,19 @@ export class Rocket {
         const rise = (seconds * (0.22 + noise(i * 7 + 3) * 0.2) + noise(i * 7 + 1)) % 1;
         const dx = Math.round(noise(i * 7 + 2) * 16 - 8);
         const dy = Math.round(TANK[1] - rise * (level * high - 3));
-        if (Math.hypot(dx, dy - ROCKET.window.y) > 8) field.dot(middle + dx, y + dy, 10);
+        if (Math.hypot(dx, dy - ROCKET.window.y) > 9) field.dot(middle + dx, y + dy, 10);
       }
     }
-    if (filling) for (let dy = TANK[0]; dy < top; dy++) field.dot(middle - 8, y + dy, (dy + Math.floor(seconds * 24)) % 5 ? 9 : 11);
+    if (filling) for (let dy = TANK[0]; dy < top; dy++) field.rect(middle - 9, y + dy, 2, 1, (dy + Math.floor(seconds * 24)) % 5 ? 9 : 11);
     field.lay(this.hull, x, y);
     const { window } = ROCKET;
+    const { picture, colours } = face ?? OURS;
+    if (face) SPILL.set(colours, first);
     for (let j = -window.r; j <= window.r; j++) {
       for (let i = -window.r; i <= window.r; i++) {
         if (Math.hypot(i, j) > window.r + 0.5) continue;
-        const ink = face.at[(j + window.r) * face.width + i + window.r];
-        field.dot(middle + i, y + window.y + j, ink === CLEAR ? 1 : ink);
+        const ink = picture.at[(j + window.r) * picture.width + i + window.r];
+        field.dot(middle + i, y + window.y + j, ink === CLEAR ? 1 : face ? first + ink : ink);
       }
     }
   }
@@ -176,39 +195,65 @@ export function fire(field: Field, x: number, y: number, long: number, seconds: 
   }
 }
 
-/** A coin's picture in our inks and small enough for the window, or null if its pixels may not be read. */
-export function reduced(face: HTMLImageElement): Field | null {
+/** A coin's picture as small as the window, or null if its pixels may not be read. */
+export function reduced(image: HTMLImageElement): Face | null {
   const size = ROCKET.window.r * 2 + 1;
-  // Four times as fine first: a picture made this small in one go is a matter of luck.
-  const fine = size * 4;
+  // Eight times as fine first: a picture made this small in one go is a matter of luck.
+  const fine = size * 8;
   try {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = fine;
     const context = canvas.getContext("2d", { willReadFrequently: true })!;
     context.imageSmoothingQuality = "high";
-    const cut = Math.min(face.naturalWidth, face.naturalHeight);
+    const cut = Math.min(image.naturalWidth, image.naturalHeight);
     if (!cut) return null;
-    context.drawImage(face, (face.naturalWidth - cut) / 2, (face.naturalHeight - cut) / 2, cut, cut, 0, 0, fine, fine);
-    return inked(context.getImageData(0, 0, fine, fine).data, fine, size);
+    context.fillStyle = INK[1];
+    context.fillRect(0, 0, fine, fine);
+    context.drawImage(image, (image.naturalWidth - cut) / 2, (image.naturalHeight - cut) / 2, cut, cut, 0, 0, fine, fine);
+    return shrunk(context.getImageData(0, 0, fine, fine).data, fine, size);
   } catch {
     return null;
   }
 }
 
-/** `size` x `size` pixels in our inks from a picture of `fine` x `fine` in full colour. The darkest of it becomes black and the
- *  lightest bone, so that a dull picture is seen too. */
-export function inked(rgba: ArrayLike<number>, fine: number, size: number): Field {
-  const light = new Float32Array(size * size);
+/** `size` x `size` pixels from `fine` x `fine` in full colour: sharper than they were, or a face would be a stain, and in no
+ *  more colours than a rocket has room for. */
+export function shrunk(rgba: ArrayLike<number>, fine: number, size: number): Face {
   const step = fine / size;
+  const mean = new Float32Array(size * size * 3);
   for (let y = 0; y < fine; y++) {
     for (let x = 0; x < fine; x++) {
-      const i = (y * fine + x) * 4;
-      const clear = rgba[i + 3] / 255;
-      light[Math.floor(y / step) * size + Math.floor(x / step)] += ((rgba[i] * 0.3 + rgba[i + 1] * 0.59 + rgba[i + 2] * 0.11) * clear) / 255 / (step * step);
+      const to = (Math.floor(y / step) * size + Math.floor(x / step)) * 3;
+      for (let k = 0; k < 3; k++) mean[to + k] += rgba[(y * fine + x) * 4 + k] / (step * step);
     }
   }
-  const [low, high] = [Math.min(...light), Math.max(...light)];
-  const field = new Field(size, size);
-  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) field.dot(x, y, Math.round(1 + 12 * ((light[y * size + x] - low) / Math.max(high - low, 0.12))));
-  return field;
+  const at = (x: number, y: number, k: number) => mean[(Math.min(Math.max(y, 0), size - 1) * size + Math.min(Math.max(x, 0), size - 1)) * 3 + k];
+  const picture = new Field(size, size);
+  const colours: number[] = [];
+  const middle = (size - 1) / 2;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (Math.hypot(x - middle, y - middle) > middle + 0.5) continue;
+      const [r, g, b] = [0, 1, 2].map((k) => {
+        const around = (at(x - 1, y, k) + at(x + 1, y, k) + at(x, y - 1, k) + at(x, y + 1, k)) / 4;
+        const crisp = (at(x, y, k) * 1.9 - around * 0.9 - 128) * 1.15 + 128;
+        return Math.round(Math.min(Math.max(crisp / 255, 0), 1) * 8) * 31.875;
+      });
+      const colour = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+      let ink = colours.indexOf(colour);
+      if (ink < 0 && colours.length < COLOURS) ink = colours.push(colour) - 1;
+      if (ink < 0) ink = nearest(colours, r, g, b);
+      picture.dot(x, y, ink);
+    }
+  }
+  return { picture, colours: Uint32Array.from(colours) };
+}
+
+function nearest(colours: number[], r: number, g: number, b: number): number {
+  let [best, least] = [0, Infinity];
+  for (const [i, colour] of colours.entries()) {
+    const far = ((colour & 255) - r) ** 2 + (((colour >> 8) & 255) - g) ** 2 + (((colour >> 16) & 255) - b) ** 2;
+    if (far < least) [best, least] = [i, far];
+  }
+  return best;
 }

@@ -2,10 +2,11 @@
 // field of numbers that point into it.
 
 export const INK = ["#060304", "#12050a", "#20070d", "#340a14", "#4d0d1a", "#6e1021", "#951627", "#bf1c2b", "#df2f34", "#f5534a", "#ff8470", "#ffb49d", "#ffdac8", "#fff4ec"];
-/** The inks as a canvas wants them. */
-export const SPILL = new Uint32Array(INK.map((ink) => 0xff000000 | (parseInt(ink.slice(5, 7), 16) << 16) | (parseInt(ink.slice(3, 5), 16) << 8) | parseInt(ink.slice(1, 3), 16)));
 /** A pixel that lets through what lies behind it. */
 export const CLEAR = 255;
+/** The inks as a canvas wants them. The places behind ours are free, for a small picture that keeps colours of its own. */
+export const SPILL = new Uint32Array(CLEAR);
+SPILL.set(INK.map((ink) => 0xff000000 | (parseInt(ink.slice(5, 7), 16) << 16) | (parseInt(ink.slice(3, 5), 16) << 8) | parseInt(ink.slice(1, 3), 16)));
 
 /** Always the same number between 0 and 1 for the same `n`. */
 export function noise(n: number): number {

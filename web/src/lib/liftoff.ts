@@ -2,11 +2,11 @@
 // tower go on from below, it lifts off over a sea of smoke and flies to the moon, where every coin that was launched is a
 // dot. While it is on its way the next one rolls in.
 
+import { bank } from "./clouds";
 import { Gantry } from "./gantry";
 import type { Place, Show } from "./panorama";
 import { CLEAR, Field, noise } from "./pixels";
-import { fire, reduced, Rocket, ROCKET } from "./rocket";
-import { bank } from "./clouds";
+import { type Face, fire, reduced, Rocket, ROCKET } from "./rocket";
 import { moon } from "./scenery";
 import { type Light, Smoke } from "./smoke";
 
@@ -24,10 +24,11 @@ const FLAME = 28;
 
 /** A bat near and one further off, each with its wings up and down. */
 const BATS = [
-  [["#.........#", "##..#.#..##", ".#########.", "..#######..", "....###...."], ["....#.#....", "..#######..", ".#########.", "##..###..##", "#....#....#"]],
-  [["#.....#", "##.#.##", ".#####.", "...#..."], ["..#.#..", ".#####.", "##.#.##", "#.....#"]],
+  [["#.........#", "##..#.#..##", "###.###.###", ".#########.", "..#.###.#..", ".....#....."], ["....#.#....", "..#######..", ".#########.", "###.###.###", "#.#..#..#.#", "#.........#"]],
+  [["#.....#", "##.#.##", ".#####.", ".#.#.#."], ["..#.#..", ".#####.", "##.#.##", "#..#..#"]],
 ];
-const FLOCK: [behind: number, beside: number, size: number][] = [[0, 0, 0], [15, -9, 1], [19, 7, 0], [31, -3, 1], [38, 11, 1]];
+/** They fly one behind the other. Beside each other they would give the moon a face. */
+const FLOCK: [behind: number, beside: number, size: number][] = [[0, 0, 0], [15, 6, 1], [27, 3, 0], [41, 13, 1], [50, 8, 1], [63, 17, 0]];
 
 const soft = (t: number) => {
   const s = Math.min(Math.max(t, 0), 1);
@@ -39,10 +40,10 @@ export class Liftoff implements Show {
   /** So many coins were launched: each of them is a dot on the moon. */
   landed = 0;
 
-  private pad = new Rocket();
-  private air = new Rocket();
+  private pad = new Rocket(0);
+  private air = new Rocket(1);
   private readonly smoke = new Smoke();
-  private readonly faces: Field[] = [];
+  private readonly faces: (Face | null)[] = [];
   private clock = FIRST;
   private hurry = false;
   private calm = false;
@@ -50,8 +51,9 @@ export class Liftoff implements Show {
   private flown = -1;
   private struck = -1;
   private turn = 0;
-  /** The dot that belongs to it. */
+  /** The dot that belongs to it, and the one of a coin whose rocket has not left yet, or -1. */
   private goal = 0;
+  private fresh = -1;
   private count = 0;
   private due = 0;
   private thread = 0;
@@ -68,27 +70,29 @@ export class Liftoff implements Show {
   private readonly at = { x: 0, y: 0, size: 1, turn: 0 };
   private readonly shot = new Field(ROCKET.wide, ROCKET.high + FLAME);
 
-  /** The next rocket carries this coin's picture in its window. Pictures that were given once take turns after that. */
+  /** The next rocket carries this coin's picture in its window, or with null our own drop. Whatever was given once takes turns
+   *  after that. */
   next(face: HTMLImageElement | null) {
-    const small = face && reduced(face);
-    if (small) this.faces.push(small);
+    this.faces.push(face && reduced(face));
   }
 
-  /** Starts the rocket at once, with this picture if there is one: a coin was launched while somebody looks. */
-  lift(face?: HTMLImageElement | null) {
+  /** Starts the rocket at once, with this picture if there is one: a coin was launched while somebody looks. Its dot is the
+   *  last of those that have `landed`, and is not seen before the rocket is there. */
+  lift(face: HTMLImageElement | null = null) {
     const small = face && reduced(face);
-    if (small) {
-      if (this.clock < AT.fire) this.pad.wear(small);
-      else this.faces.unshift(small);
-    }
+    if (this.clock < AT.fire) {
+      this.pad.wear(small);
+      this.faces.push(small);
+    } else this.faces.unshift(small);
     this.hurry = true;
+    this.fresh = Math.min(this.landed, this.slots.length) - 1;
   }
 
   build(still: Field, { words, room, phone }: Place) {
     const { width, height } = still;
     this.width = width;
     this.words = phone ? -200 : words.right;
-    this.ground = phone ? room.bottom - 8 : height - 17;
+    this.ground = Math.min(phone ? room.bottom - 8 : height, height - 17);
     this.x = Math.round(phone ? width * 0.46 : Math.max(width * 0.655, words.right + 60));
     const { x, ground } = this;
     const r = Math.round(Math.min(Math.max((ground - (phone ? room.top : 0)) * 0.37, 26), 34));
@@ -142,7 +146,7 @@ export class Liftoff implements Show {
       pad.paint(field, x + roll + shake - ROCKET.middle, top, seconds, clock > AT.fill && clock < AT.full);
     } else {
       // The empty table rolls out of the way, to the left.
-      gantry.table(field, Math.round(x - 60 * Math.max(clock - AT.lift - 1.3, 0) ** 1.9), up < 40);
+      gantry.table(field, Math.round(x - 90 * Math.max(clock - AT.lift - 1.75, 0) ** 1.8), up < 40);
     }
     if (this.flown >= 0) this.fly(field, seconds);
     gantry.arms(field, reach);
@@ -160,7 +164,9 @@ export class Liftoff implements Show {
     if (before < AT.lift && this.clock >= AT.lift) {
       [this.pad, this.air] = [this.air, this.pad];
       this.flown = this.clock - AT.lift;
-      this.goal = Math.min(this.landed, this.slots.length) ? this.turn % Math.min(this.landed, this.slots.length) : 0;
+      const many = Math.min(this.landed, this.slots.length);
+      this.goal = this.fresh >= 0 ? this.fresh : many ? this.turn % many : 0;
+      this.fresh = -1;
     } else if (this.flown >= 0) {
       this.flown += step;
       if (this.flown >= CLIMB + CURVE) [this.flown, this.struck] = [-1, 0];
@@ -169,9 +175,9 @@ export class Liftoff implements Show {
     if (this.clock >= AT.end) {
       this.clock -= AT.end;
       this.turn++;
-      const face = this.faces.shift() ?? null;
-      if (face) this.faces.push(face);
-      this.pad.wear(face);
+      const face = this.faces.shift();
+      if (face !== undefined) this.faces.push(face);
+      this.pad.wear(face ?? null);
     }
     const { clock } = this;
     const full = Math.min(Math.max((clock - AT.fill) / (AT.full - AT.fill), 0), 1) * PULSES;
@@ -254,7 +260,7 @@ export class Liftoff implements Show {
       field.dot(x + 2, y + 1, 10);
       field.dot(x + 2, y + 2, 10);
     };
-    for (let i = 0; i < many; i++) if (i !== goal || this.flown < 0) dot(slots[i]);
+    for (let i = 0; i < many; i++) if (i !== this.fresh && (i !== goal || this.flown < 0)) dot(slots[i]);
     if (struck < 0 || struck > 3 || !slots[goal]) return;
     if (struck < 2.4 || Math.sin(seconds * 12) > 0) dot(slots[goal]);
     if (struck > 0.7) return;
@@ -269,8 +275,8 @@ export class Liftoff implements Show {
     for (let i = 0; i < FLOCK.length; i++) {
       const [behind, beside, size] = FLOCK[i];
       const wings = BATS[size][Math.floor(seconds * (7 + size * 2) + i * 0.7) % 2];
-      const x0 = Math.round(moon.x + moon.r * (2.2 - 5.4 * along) + behind);
-      const y0 = Math.round(moon.y + moon.r * (0.35 - 1.15 * along) + beside + Math.sin(seconds * 1.4 + i * 1.7) * 2);
+      const x0 = Math.round(moon.x + moon.r * (2 - 6.2 * along) + behind);
+      const y0 = Math.round(moon.y + moon.r * (0.1 - 1.2 * along) + beside + Math.sin(seconds * 1.4 + i * 1.7) * 2);
       for (let row = 0; row < wings.length; row++) {
         for (let k = 0; k < wings[row].length; k++) {
           if (wings[row][k] === "#") field.dot(x0 + k, y0 + row, Math.hypot(x0 + k - moon.x, y0 + row - moon.y) < moon.r + 2 ? 0 : 2);
