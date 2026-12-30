@@ -3267,11 +3267,13 @@ mod tests {
             1_081,
             &[(vote_pk, node_pk, 99_000_000)],
         )]));
+        // The only account is everything that the bank has, or the load would be refused.
+        let sum = crate::lattice::Lattice::of(&acct_pk, cap, &SYSTEM_PROGRAM_ID, false, b"ok");
+        manifest.extend_from_slice(&sum.to_bytes());
 
         let av = encode_appendvec_record(
             1,
             &acct_pk,
-            // Everything that the bank counts, or the load would be refused.
             cap,
             0,
             &SYSTEM_PROGRAM_ID,
