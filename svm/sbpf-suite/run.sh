@@ -7,7 +7,8 @@
 #   blood       the same build on Blood Client's JIT
 #   broken      the same build on a copy of Blood Client's JIT whose add64 subtracts: here the suite has to fail
 #
-# Then the two tests that make up their programs run again with other seeds than the one that the suite has in it.
+# Then the two tests that make up their programs run again with other seeds than the one that the suite has in it,
+# and at the end a test of our own with the same seeds: random programs that get past the verifier.
 #
 # Usage: bash svm/sbpf-suite/run.sh [seed ...]
 # Needs Linux on x86-64, git, Rust, gcc, python3, rsync and Blood 0.0.23.
@@ -124,6 +125,14 @@ for seed in "${SEEDS[@]}"; do
     run_row "blood $seed" "${OURS[@]}" "SBPF_SEED=$seed" -- "${only[@]}"
 done
 
+# Not a test of the crate: random_programs.rs, for each of its five tests so many programs.
+cp "$HERE/random_programs.rs" tests/random_programs.rs
+export SBPF_PROGRAMS=50000
+for seed in "${SEEDS[@]}"; do
+    run_row "agave random $seed" SBPF_JIT_BACKEND=agave "SBPF_SEED=$seed" -- --test random_programs
+    run_row "blood random $seed" "${OURS[@]}" "SBPF_SEED=$seed" -- --test random_programs
+done
+
 {
     head_line
     for row in untouched agave blood broken; do row_line "$row"; done
@@ -138,6 +147,10 @@ done
     echo "The two tests that make up their programs, with other seeds:"
     head_line
     for seed in "${SEEDS[@]}"; do row_line "agave $seed"; row_line "blood $seed"; done
+    echo
+    echo "Not of the crate, our own: random programs that get past the verifier, the same seeds:"
+    head_line
+    for seed in "${SEEDS[@]}"; do row_line "agave random $seed"; row_line "blood random $seed"; done
     echo
     echo "git diff --stat -- tests"
     echo "$TESTS_DIFF"
@@ -155,8 +168,10 @@ expect "the broken add64 is red" test "${CODE[broken]}" != 0 -a "${FAILED[broken
 expect "only tests/jit.rs is changed" test "$(git diff --name-only -- tests)" = tests/jit.rs
 pairs=("agave:blood")
 for seed in "${SEEDS[@]}"; do
-    pairs+=("agave $seed:blood $seed")
-    expect "seed $seed is green on both" test "${CODE[agave $seed]} ${CODE[blood $seed]}" = "0 0"
+    for test in "" "random "; do
+        pairs+=("agave $test$seed:blood $test$seed")
+        expect "$test$seed is green on both" test "${CODE[agave $test$seed]} ${CODE[blood $test$seed]}" = "0 0"
+    done
 done
 for pair in "${pairs[@]}"; do
     theirs="${pair%%:*}" ours="${pair##*:}"

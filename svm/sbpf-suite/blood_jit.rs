@@ -410,7 +410,9 @@ impl Program {
                             EbpfError::CallOutsideTextSegment,
                         ),
                         7 => (context.pc - 1, EbpfError::UnsupportedInstruction),
-                        other => panic!("Blood Client's JIT ended with the unknown fault {}", other),
+                        other => {
+                            panic!("Blood Client's JIT ended with the unknown fault {}", other)
+                        }
                     };
                     break (pc, Some(error));
                 }
