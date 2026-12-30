@@ -113,6 +113,7 @@ export class Regatta implements Show {
   private over = false;
   private pace = 0;
   private drift = 0;
+  private sailed = 0;
   private readonly glints: Glint[] = Array.from({ length: GLINTS }, () => ({ side: "ours", x: 0, from: 0, high: 0, on: false }));
   private next = 0;
 
@@ -137,6 +138,11 @@ export class Regatta implements Show {
     glint.from = glint.x = x + (noise(this.next * 7) - 0.5) * r * 1.3;
     glint.high = 0.7 * noise(this.next * 11);
     glint.on = true;
+  }
+
+  /** Both are at once where they belong, for a picture that does not move. */
+  land() {
+    for (const ship of this.fleet) [ship.x, ship.wind] = [this.goal(ship), 0.9];
   }
 
   finish() {
@@ -174,13 +180,14 @@ export class Regatta implements Show {
   paint(field: Field, seconds: number, step: number) {
     const { fleet } = this;
     const [theirs, ours] = fleet;
+    // On a slow machine there are fewer pictures, but the ships are as fast as the race.
+    const passed = Math.min(Math.max(seconds - this.sailed, 0), 1.5);
+    this.sailed = seconds;
     let fastest = 0;
     for (const ship of fleet) {
-      const back = Math.min(Math.max((ship.side === "ours" ? -this.lead : this.lead) / 1000, 0) * SECOND, MOST);
-      const goal = ship.from + (ship.to - ship.from) * Math.max(this.way - back, 0);
-      const go = (goal - ship.x) * (1 - Math.exp(-step * 1.7));
+      const go = (this.goal(ship) - ship.x) * (1 - Math.exp(-passed * 1.7));
       ship.x += go;
-      const pace = step ? Math.min(go / step / 16, 1.6) : 0;
+      const pace = passed ? Math.min(go / passed / 16, 1.6) : 0;
       ship.wind += (pace - ship.wind) * Math.min(step * 3, 1);
       ship.lamp = Math.max(ship.lamp - step * 3, 0);
       fastest = Math.max(fastest, ship.wind);
@@ -193,6 +200,12 @@ export class Regatta implements Show {
     this.run(field, step);
     this.vessel(field, ours, seconds);
     this.swell(field, seconds);
+  }
+
+  /** Where a ship belongs: the earlier one is as far as the race is, the other one behind it by the lead. */
+  private goal({ side, from, to }: Vessel): number {
+    const back = Math.min(Math.max((side === "ours" ? -this.lead : this.lead) / 1000, 0) * SECOND, MOST);
+    return from + (to - from) * Math.max(this.way - back, 0);
   }
 
   /** Light on the water: thin lines everywhere, and the way of the moon. */

@@ -1,6 +1,7 @@
 "use client";
 
 import NumberFlow from "@number-flow/react";
+import { DownloadSimple } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { Drips } from "@/components/race/Drips";
 import { Lanes } from "@/components/race/Lanes";
@@ -9,6 +10,7 @@ import { Fold } from "@/components/Fold";
 import { Panorama } from "@/components/Panorama";
 import { atNode } from "@/lib/door";
 import { count } from "@/lib/format";
+import { racePicture } from "@/lib/race-picture";
 import { Regatta } from "@/lib/regatta";
 
 // --- PURE_TESTABLE_BEGIN ---
@@ -648,6 +650,14 @@ export function RaceClient() {
     };
   };
 
+  const keep = async () => {
+    const picture = lead !== null && (await racePicture({ lead, other: name, many: matches.length, at: new Date(matches[matches.length - 1].matchedAt) }));
+    if (!picture) return;
+    const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(picture), download: "blood-race.png" });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+  };
+
   const { medianLeadMs: lead, bloodWins, competitorWins } = computeRaceStats(matches);
   const best = Math.max(...matches.map(({ deltaMs }) => deltaMs), 0);
 
@@ -677,6 +687,7 @@ export function RaceClient() {
         <form onSubmit={(event) => { event.preventDefault(); start(); }} className="mt-3 flex w-0 min-w-full gap-3">
           {rival === "custom" && <input value={address} onChange={(event) => setAddress(event.target.value)} placeholder="wss://" aria-label="Address of your node" spellCheck={false} autoComplete="off" className="h-[54px] min-w-0 flex-1 rounded-[13px] border border-white/25 bg-black/80 px-4 text-[17px] outline-none placeholder:text-white/50 focus:border-white/45" />}
           <button type="submit" disabled={state === "runs"} className="h-[54px] rounded-[13px] bg-blood px-9 text-[18px] font-[650] text-white transition-opacity disabled:opacity-50">{state === "done" ? "Again" : "Start"}</button>
+          {state === "done" && rival !== "custom" && <button type="button" onClick={() => void keep()} className="flex h-[54px] items-center gap-2.5 whitespace-nowrap rounded-[13px] border border-white/25 bg-black/75 px-4 text-[17px] font-semibold transition-colors hover:border-white/60"><DownloadSimple size={20} weight="bold" /> Save picture</button>}
         </form>
         {problem && <p role="alert" className="mt-3 max-w-[34ch] text-[17px] leading-snug text-accent">{problem}</p>}
       </Panorama>
