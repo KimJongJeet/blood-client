@@ -11,6 +11,7 @@ use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 
 fn open() -> (TempDir, StateDb) {
@@ -1126,6 +1127,122 @@ fn end_in(dir: &TempDir, db: StateDb, layer: Layer) -> StateDb {
     db.write_half_a_layer_for_tests(layer);
     drop(db);
     StateDb::open(dir.path(), 16).unwrap()
+}
+
+#[test]
+fn after_a_stop_the_next_layer_is_held_against_the_last_one_and_not_against_all_its_rows() {
+    let (dir, db) = open();
+    db.apply_layer(layer(80, 200, &[(A, sol(1)), (B, sol(2)), (C, sol(3))]), false).unwrap();
+    assert!(db.leave_prints(Duration::ZERO).unwrap());
+    // No other layer comes in after that, or the fingerprints would not be those of the rows.
+    assert!(!db.leave_prints(Duration::ZERO).unwrap());
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    let next = |slot| layer(80, slot, &[(A, sol(1)), (B, sol(22)), (C, sol(3)), (D, sol(4))]);
+    let report = db.apply_layer(next(300), false).unwrap();
+    assert_eq!((report.changed, report.untold), (2, vec![]));
+    assert_eq!([A, B, C, D].map(|key| right(&db, key)), [1, 22, 3, 4].map(|sum| Some((Some(sum), 300))));
+    assert_eq!([A, B, C, D].map(|key| db.stored_lamports_for_tests(&key)), [1, 22, 3, 4].map(Some));
+    // They count for one start. If the process has ended without a word, only the accounts are known.
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    assert_eq!(db.apply_layer(next(400), false).unwrap().changed, 4);
+}
+
+#[test]
+fn fingerprints_that_are_not_those_of_the_rows_are_not_believed() {
+    let first = [(A, sol(1)), (B, sol(2))];
+    let start = |change: &dyn Fn(&TempDir, StateDb)| {
+        let (dir, db) = open();
+        db.apply_layer(layer(80, 200, &first), false).unwrap();
+        assert!(db.leave_prints(Duration::ZERO).unwrap());
+        let (prints, kept) = (dir.path().join("last-layer"), dir.path().join("kept"));
+        std::fs::rename(&prints, &kept).unwrap();
+        // It does not matter which version of the state runs in between, or for how long.
+        drop(db);
+        change(&dir, StateDb::open(dir.path(), 16).unwrap());
+        if kept.exists() {
+            std::fs::rename(&kept, &prints).unwrap();
+        }
+        let db = StateDb::open(dir.path(), 16).unwrap();
+        let report = db.apply_layer(layer(80, 400, &first), false).unwrap();
+        assert_eq!(report.changed, 2);
+        assert_eq!([A, B].map(|key| right(&db, key)), [1, 2].map(|sum| Some((Some(sum), 400))));
+        assert_eq!([A, B].map(|key| db.stored_lamports_for_tests(&key)), [1, 2].map(Some));
+    };
+    // Another layer has come in.
+    start(&|_, db| _ = db.apply_layer(layer(80, 300, &[(A, sol(7)), (B, sol(2))]), false).unwrap());
+    // One that was not finished has left rows, and the exact slot is still the same.
+    start(&|_, db| db.write_half_a_layer_for_tests(layer(80, 300, &[(A, sol(7))])));
+    // The file is not whole, or not ours.
+    let spoil = |spoil: fn(&mut Vec<u8>)| {
+        start(&|dir, _| {
+            let kept = dir.path().join("kept");
+            let mut bytes = std::fs::read(&kept).unwrap();
+            spoil(&mut bytes);
+            std::fs::write(&kept, bytes).unwrap();
+        })
+    };
+    spoil(|bytes| bytes.truncate(100));
+    spoil(|bytes| bytes.clear());
+    spoil(|bytes| bytes[90] ^= 1);
+    spoil(|bytes| bytes[40..48].fill(255));
+}
+
+/// As the engine asks: for many accounts at once, through every layer, and as soon as a new process answers.
+#[test]
+fn nobody_ever_gets_a_value_that_is_older_than_the_slot_that_is_told_with_it() {
+    const ACCOUNTS: u64 = 300;
+    let key = |n: u64| -> Key {
+        let mut key = [9; 32];
+        key[..8].copy_from_slice(&n.to_be_bytes());
+        key
+    };
+    // Some change with every layer, some with every second one, and so on. The value says which layer that was.
+    let sum = |n: u64, slot: u64| 1_000 + slot - slot % (n % 5 + 1);
+    let rows = |slot| (0..ACCOUNTS).map(|n| (key(n), sol(sum(n, slot)))).collect::<Vec<_>>();
+    let dir = tempdir().unwrap();
+    for (start, prepared) in [(100, true), (110, false), (120, true), (130, true)] {
+        let db = StateDb::open(dir.path(), 16).unwrap();
+        // The newest slot that was told, or the end.
+        let told = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for reader in 0..4 {
+                let (db, told) = (&db, &told);
+                scope.spawn(move || {
+                    for turn in 0.. {
+                        if told.load(Ordering::SeqCst) == u64::MAX {
+                            break;
+                        }
+                        let numbers: Vec<u64> = (0..100).map(|n| (n * 3 + turn + reader) % ACCOUNTS).collect();
+                        let keys: Vec<Key> = numbers.iter().map(|n| key(*n)).collect();
+                        let batch = db.read_exact(&keys).unwrap();
+                        if batch.exact_slot == 0 {
+                            continue;
+                        }
+                        let is_right = numbers.iter().zip(&batch.accounts).all(|(n, account)| {
+                            let value = Some(sum(*n, batch.exact_slot));
+                            account.exact && account.slot >= batch.exact_slot && lamports(account) == value
+                        });
+                        // If one is wrong, the others stop too.
+                        told.fetch_max(if is_right { batch.exact_slot } else { u64::MAX }, Ordering::SeqCst);
+                        assert!(is_right, "at {}: {:?}", batch.exact_slot, batch.accounts);
+                    }
+                });
+            }
+            for slot in start + 1..=start + 6 {
+                db.apply_layer(layer(80, slot, &rows(slot)), false).unwrap();
+                while told.load(Ordering::SeqCst) < slot {
+                    std::thread::yield_now();
+                }
+            }
+            told.store(u64::MAX, Ordering::SeqCst);
+        });
+        assert!(db.leave_prints(Duration::ZERO).unwrap());
+        if !prepared {
+            std::fs::remove_file(dir.path().join("last-layer")).unwrap();
+        }
+    }
 }
 
 /// The value of an account and the slot at which it is right, if it is.

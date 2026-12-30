@@ -1019,12 +1019,18 @@ fn a_window_is_judged_when_its_last_exact_slot_is_there() {
     blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
     let first = look(Some(first)).unwrap();
     assert_eq!((first.slot, waiting.lock().len(), db.effects(101).unwrap().is_some()), (X1, 5, false));
+    let last_window = || {
+        let last = db.last_window();
+        (last.from, last.to, last.transactions, last.told)
+    };
+    assert_eq!(last_window(), (0, 0, 0, 0));
 
     db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
     assert!(is_ready(&db, &waiting, X2) && !is_ready(&db, &waiting, X2 + 1));
     let next = look(Some(first)).unwrap();
     assert_eq!((next.slot, waiting.lock().keys().copied().collect::<Vec<_>>()), (X2, vec![105]));
     assert!([101, 102, 103].iter().all(|slot| db.effects(*slot).unwrap().is_some()));
+    assert_eq!(last_window(), (X1, X2, 4, 4));
 }
 
 /// Answers like the engine's side of the node, out of `blocks`, and writes down what it is asked. The first question for

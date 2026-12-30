@@ -24,9 +24,11 @@ use rocksdb::{
     WriteOptions, DB,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 #[path = "fastload.rs"]
@@ -39,7 +41,7 @@ pub mod lists;
 use lists::{Index, NewRows};
 #[path = "effects.rs"]
 pub(crate) mod effects;
-pub use effects::keep_effects_known;
+pub use effects::{keep_effects_known, LastWindow};
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
@@ -151,6 +153,9 @@ const META_EXACT_LOST: &[u8] = b"exact_lost";
 const META_UNTOLD: &[u8] = b"untold_accounts";
 /// Rows in `dirty_slots` with the accounts that the newest layer has listed: this byte, base, slot, part.
 const LAYER_KEYS: u8 = 0xff;
+/// Beside the files of the store between a stop and the next start: fingerprints of what those accounts have.
+const PRINTS_FILE: &str = "last-layer";
+const PRINTS_FILE_NEW: &str = "last-layer.new";
 /// Rows of a layer per write batch. Other writers wait for one batch at most.
 const LAYER_WRITE_BATCH: usize = if cfg!(test) { 2 } else { 4_096 };
 /// A peer is asked for the links from so many slots at most.
@@ -1786,6 +1791,7 @@ pub struct StateDb {
     /// The places of `fields.rs` that are listed, a bit for each.
     fields: AtomicU64,
     calls: Mutex<fields::Calls>,
+    last_window: Mutex<LastWindow>,
     snapshot_slot: AtomicU64,
     indexed_slot: AtomicU64,
     latest_proof_slot: AtomicU64,
@@ -1975,6 +1981,7 @@ impl StateDb {
             empty_holders: AtomicBool::new(empty_holders),
             fields: AtomicU64::new(fields.0),
             calls: Mutex::default(),
+            last_window: Mutex::default(),
             snapshot_slot: AtomicU64::new(snapshot_slot),
             indexed_slot: AtomicU64::new(indexed_slot),
             latest_proof_slot: AtomicU64::new(latest_proof_slot),
@@ -5494,7 +5501,8 @@ impl StateDb {
         report.lost = view.lost.len();
         view.doubts = Arc::new(self.doubts_of(&view)?);
 
-        let of = layer_pool().install(|| layer.prints(self.exact.seed));
+        let seed = last.seed;
+        let of = layer_pool().install(|| layer.prints(seed));
         let mut changed: Option<Vec<Key>> = None;
         if old.slot > 0 && last_is_known && !report.started_over {
             let new = of.iter().filter(|(key, print)| last.of.get(*key) != Some(*print));
@@ -5561,6 +5569,7 @@ impl StateDb {
             slot: layer.slot,
             of,
             lost,
+            seed,
         });
         // Before the rows: whoever finds one of them after a crash must know that a layer has listed it.
         self.keep_layer_keys(layer.base, layer.slot, &new_keys)?;
@@ -6096,7 +6105,12 @@ impl StateDb {
                 last.of.extend(keys.into_iter().map(|key| (key, 0)));
             }
         }
-        if let Some(last) = last {
+        let prints = self.take_prints();
+        if let Some(mut last) = last {
+            // The rows of an unfinished layer may have other values by now.
+            if unfinished.layers.is_empty() {
+                last.unpack_prints(&prints);
+            }
             *self.exact.last.lock() = Arc::new(last);
         }
         *self.exact.unfinished.lock() = unfinished;
@@ -6104,6 +6118,45 @@ impl StateDb {
         view.doubts = Arc::new(self.doubts_of(&view)?);
         self.exact.view.store(Arc::new(view));
         Ok(())
+    }
+
+    /// The last thing before the process ends: puts the fingerprints of the newest layer beside the store, and lets no
+    /// other layer in after that. Without them the next process has to read the stored row of every account that its first
+    /// layer lists, two million when the full snapshot below it is old. A layer that is being written may take up to
+    /// `most` to end. Returns whether the fingerprints are there.
+    pub fn leave_prints(&self, most: Duration) -> Result<bool> {
+        let began = Instant::now();
+        let one = loop {
+            match self.layer_lock.try_lock() {
+                Ok(one) => break one,
+                Err(TryLockError::Poisoned(_)) => bail!("state db layer lock poisoned"),
+                Err(TryLockError::WouldBlock) if began.elapsed() > most => return Ok(false),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let last = Arc::clone(&self.exact.last.lock());
+        let view = self.exact.view.load_full();
+        // Only rows that are written have the values of the fingerprints.
+        if view.layer.is_some() || last.slot != view.slot || last.of.is_empty() {
+            return Ok(false);
+        }
+        let (path, new) = (self.path.join(PRINTS_FILE), self.path.join(PRINTS_FILE_NEW));
+        let mut file = File::create(&new)?;
+        file.write_all(&last.pack_prints())?;
+        file.sync_all()?;
+        std::fs::rename(&new, &path)?;
+        std::mem::forget(one);
+        Ok(true)
+    }
+
+    /// What `leave_prints` has left, for one start only: nobody knows what comes after it.
+    fn take_prints(&self) -> Vec<u8> {
+        let path = self.path.join(PRINTS_FILE);
+        let prints = std::fs::read(&path).unwrap_or_default();
+        match std::fs::remove_file(&path) {
+            Ok(()) => prints,
+            Err(_) => Vec::new(),
+        }
     }
 
     fn load_runtime_written(&self) -> Result<()> {

@@ -18,6 +18,7 @@ use anyhow::{ensure, Context, Result};
 use rocksdb::{BoundColumnFamily, FlushOptions, WriteOptions};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[path = "effects/frame.rs"]
 mod frame;
@@ -141,7 +142,40 @@ struct Judged {
     body: Vec<u8>,
 }
 
+/// The last blocks that were held against the chain, for `/state/health`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastWindow {
+    /// The blocks after this slot, up to that one. Both are 0 if nothing was judged since the process started.
+    pub from: u64,
+    pub to: u64,
+    pub transactions: u64,
+    /// So many of them have balances now.
+    pub told: u64,
+    /// Since the verdict, or since the process started.
+    pub age_seconds: f64,
+    #[serde(skip)]
+    at: Instant,
+}
+
+impl Default for LastWindow {
+    fn default() -> Self {
+        Self { from: 0, to: 0, transactions: 0, told: 0, age_seconds: 0.0, at: Instant::now() }
+    }
+}
+
 impl StateDb {
+    pub fn last_window(&self) -> LastWindow {
+        let last = self.last_window.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        LastWindow { age_seconds: last.at.elapsed().as_secs_f64(), ..last }
+    }
+
+    fn note_window(&self, from: u64, to: u64, transactions: usize, told: usize) {
+        let [transactions, told] = [transactions, told].map(|n| n as u64);
+        *self.last_window.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            LastWindow { from, to, transactions, told, ..LastWindow::default() };
+    }
+
     /// What the transactions of a block did, if that was told and held against the chain.
     pub fn effects(&self, slot: u64) -> Result<Option<Effects>> {
         let Some(cf) = self.effects_family(slot) else {

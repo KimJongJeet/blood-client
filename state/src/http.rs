@@ -1,4 +1,4 @@
-use crate::db::StateDb;
+use crate::db::{LastWindow, StateDb};
 use crate::events::{SubscriptionHub, WsStats};
 use crate::exact::{ExactAccount, ExactBatch, HealStatus};
 use crate::jito::{
@@ -1002,10 +1002,12 @@ struct HealthResponse {
     ws: WsStats,
     /// At which slot all accounts are right, and how the loop that takes in newer snapshots is doing.
     heal: HealStatus,
+    /// How many of the last transactions have balances.
+    effects: LastWindow,
 }
 
 impl HealthResponse {
-    fn from_stats(s: StateStats, ws: WsStats, heal: HealStatus) -> Self {
+    fn from_stats(s: StateStats, ws: WsStats, heal: HealStatus, effects: LastWindow) -> Self {
         Self {
             ready: s.ready,
             snapshot_ready: s.snapshot_ready,
@@ -1020,6 +1022,7 @@ impl HealthResponse {
             snapshot: SnapshotProgressResponse::from(s.snapshot),
             ws,
             heal,
+            effects,
         }
     }
 }
@@ -3703,10 +3706,11 @@ async fn handle_health(
     let progress = state.snapshot_progress.read().await.clone();
     let ws_stats = state.hub.stats();
     let db = Arc::clone(&state.db);
-    let (stats, heal) = tokio::task::spawn_blocking(move || (db.stats(progress), db.heal_status()))
+    let numbers = move || (db.stats(progress), db.heal_status(), db.last_window());
+    let (stats, heal, effects) = tokio::task::spawn_blocking(numbers)
         .await
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?;
-    Ok(Json(HealthResponse::from_stats(stats, ws_stats, heal)))
+    Ok(Json(HealthResponse::from_stats(stats, ws_stats, heal, effects)))
 }
 
 async fn handle_get_schedule(State(state): State<Arc<AppState>>) -> Json<ScheduleStatusResponse> {
@@ -6663,7 +6667,10 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let all = ask().await;
         assert_eq!((&all["slot"], &all["exactSlot"]), (&104.into(), &100.into()));
         let health = client.get(format!("{base}/state/health")).send().await.unwrap();
-        let heal = &health.json::<Value>().await.unwrap()["heal"];
+        let health = health.json::<Value>().await.unwrap();
+        let effects = ["from", "to", "transactions", "told"].map(|n| health["effects"][n].as_u64());
+        assert!(effects == [Some(0); 4] && health["effects"]["ageSeconds"].as_f64().unwrap() > 0.0);
+        let heal = &health["heal"];
         let numbers = ["exactSlot", "contiguousSlot", "lagSlots", "missingBlock"].map(|n| heal[n].as_u64());
         assert_eq!(numbers, [100, 102, 4, 103].map(Some));
         let accounts = &all["accounts"];

@@ -166,7 +166,10 @@ pub(super) fn look<'a>(
     let frames = take_up_to(waiting, last.slot);
     if !frames.is_empty() {
         match window::judge(db, &first, &last, &frames) {
-            Ok(report) => tell(&report, first.slot, last.slot, began.elapsed()),
+            Ok(report) => {
+                db.note_window(first.slot, last.slot, report.txs, report.counted);
+                tell(&report, first.slot, last.slot, began.elapsed())
+            }
             Err(err) => warn!(
                 error = %format!("{err:#}"), after = first.slot, up_to = last.slot,
                 "what the transactions did could not be judged"

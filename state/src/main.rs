@@ -121,6 +121,8 @@ fn env_bool(key: &str) -> bool {
 const OPEN_CONNECTIONS_MAY_STAY: Duration = Duration::from_secs(5);
 /// So long the state goes on answering after the stop signal to write its memory to the disk, at most.
 const FLUSH_BEFORE_STOP: Duration = Duration::from_secs(20);
+/// So long of that a layer that is being written may take to end.
+const LAYER_MAY_END: Duration = Duration::from_secs(6);
 /// Then it has so long to end by itself.
 const MOST_FOR_THE_END: Duration = Duration::from_secs(15);
 
@@ -627,7 +629,14 @@ async fn async_main() -> Result<()> {
 /// nothing to replay. What is not done in time is replayed from the log.
 async fn flush_before_stop(db: &Arc<StateDb>) {
     let (db, began) = (Arc::clone(db), std::time::Instant::now());
-    let flush = tokio::task::spawn_blocking(move || db.flush_memtables());
+    let flush = tokio::task::spawn_blocking(move || {
+        match db.leave_prints(LAYER_MAY_END) {
+            Ok(true) => {}
+            Ok(false) => info!("the next start has to compare its first layer with all the rows"),
+            Err(err) => warn!(error = format!("{err:#}"), "the fingerprints of the newest layer are not kept"),
+        }
+        db.flush_memtables()
+    });
     match tokio::time::timeout(FLUSH_BEFORE_STOP, flush).await {
         Ok(Ok(Ok(families))) => {
             info!(families, seconds = began.elapsed().as_secs_f64(), "flushed before the stop")

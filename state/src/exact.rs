@@ -1018,12 +1018,11 @@ pub struct ExactState {
     pub broken: Mutex<Option<Broken>>,
     #[cfg(test)]
     pub before_commit: Mutex<Option<fn(&crate::db::StateDb)>>,
-    pub seed: KeyState,
     pub status: RwLock<HealStatus>,
 }
 
-/// The accounts that the newest layer has listed, with fingerprints of their values. After a restart only
-/// the accounts are known, and the fingerprints are 0.
+/// The accounts that the newest layer has listed, with fingerprints of their values. A fingerprint is 0 if only the
+/// account is known, as after a restart that nobody has prepared.
 #[derive(Default)]
 pub struct LastLayer {
     pub base: u64,
@@ -1031,6 +1030,52 @@ pub struct LastLayer {
     pub of: KeyMap<u64>,
     /// The accounts that were in doubt after it.
     pub lost: Arc<HashMap<Key, u64>>,
+    /// What the fingerprints were made with.
+    pub seed: KeyState,
+}
+
+const PRINTS_MAGIC: &[u8; 8] = b"PRINTS1\0";
+const PRINTS_HEAD: usize = 48;
+
+impl LastLayer {
+    /// The fingerprints for the next process.
+    pub fn pack_prints(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PRINTS_HEAD + self.of.len() * 40 + 8);
+        out.extend_from_slice(PRINTS_MAGIC);
+        for n in [self.seed.a, self.seed.b, self.base, self.slot, self.of.len() as u64] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        for (key, print) in &self.of {
+            out.extend_from_slice(key);
+            out.extend_from_slice(&print.to_le_bytes());
+        }
+        let sum = self.seed.hash_one(&out[..]);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    /// Takes over what `pack_prints` has written, if it belongs to this layer and is whole. `self` knows the accounts
+    /// already. Returns whether it was taken.
+    pub fn unpack_prints(&mut self, packed: &[u8]) -> bool {
+        let word = |at: usize| u64::from_le_bytes(packed[at..at + 8].try_into().unwrap());
+        if packed.len() < PRINTS_HEAD + 8 || &packed[..8] != PRINTS_MAGIC {
+            return false;
+        }
+        let (body, sum) = packed.split_at(packed.len() - 8);
+        let seed = KeyState { a: word(8), b: word(16) };
+        let is_whole = word(40).checked_mul(40) == Some((body.len() - PRINTS_HEAD) as u64)
+            && seed.hash_one(body).to_le_bytes() == *sum;
+        if !is_whole || (word(24), word(32)) != (self.base, self.slot) {
+            return false;
+        }
+        for pair in body[PRINTS_HEAD..].chunks_exact(40) {
+            if let Some(print) = self.of.get_mut(&pair[..32]) {
+                *print = u64::from_le_bytes(pair[32..].try_into().unwrap());
+            }
+        }
+        self.seed = seed;
+        true
+    }
 }
 
 impl ExactState {
@@ -1052,7 +1097,6 @@ impl ExactState {
             broken: Mutex::default(),
             #[cfg(test)]
             before_commit: Mutex::default(),
-            seed: KeyState::default(),
             status: RwLock::default(),
         }
     }
@@ -1420,6 +1464,7 @@ pub mod tests {
             slot: 300,
             of: [(listed, 0)].into_iter().collect(),
             lost: Arc::new(HashMap::from([(known, 260), (unknown, 240)])),
+            ..LastLayer::default()
         };
         let fate = |key: Key, slot: u64| view.fate_after(&own, &key, Some(&account(slot, 5, b"")));
         assert_eq!([90, 250, 300, 400].map(|slot| fate(listed, slot)), [Some(Fate::Closed); 4]);
