@@ -44,7 +44,7 @@ export function NextBuy({ bank }: { bank: Bank | null }) {
 
       <div className="grid gap-x-12 gap-y-3 border-t border-white/10 p-5 text-[17px] leading-relaxed text-white/70 sm:px-8 sm:py-7 lg:grid-cols-2">
         <p>The bank keeps every {bank?.coin ? ticker(bank) : "coin"} it buys. All creator fees go into these buys.</p>
-        <p>One buy may move the price by <strong className="font-semibold text-white">10%</strong> at most. If it would move it more, the heart buys less and does the rest later.</p>
+        <p>A buy spends all that is there. Only if that would move the price by more than <strong className="font-semibold text-white">25%</strong>, the heart buys less and does the rest later.</p>
       </div>
     </section>
   );
