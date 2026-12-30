@@ -2200,8 +2200,9 @@ function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
     const boughtUsd = finiteNonNeg(entry[5], MAX_USD) ?? 0;
     const soldUsd = finiteNonNeg(entry[6], MAX_USD) ?? 0;
     // As `svm/explorer.blood` writes it:
-    // ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,buys,sells,early_01,firstSlot,received,gainUsd]
-    // Only the engine knows which of the coins that were sold it had seen being bought. An older one does not say its gain.
+    // ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,gainUsd,buys,sells,early_01,firstSlot,received]
+    // Only the engine knows which of the coins that were sold it had seen being bought. An older one leaves its gain out.
+    const [gain, buys, sells, early, firstSlot, received] = entry.length > 12 ? entry.slice(7) : [null, ...entry.slice(7)];
     return {
       mint,
       symbol,
@@ -2210,12 +2211,12 @@ function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
       worthUsd,
       boughtUsd,
       soldUsd,
-      pnlUsd: worthUsd === null ? null : finiteNumber(entry[12], -MAX_USD, MAX_USD),
-      buys: nonNegInt(entry[7]),
-      sells: nonNegInt(entry[8]),
-      early: entry[9] === 1 || entry[9] === true,
-      firstSlot: positiveInt(entry[10]),
-      received: finiteNonNeg(entry[11]) ?? 0,
+      pnlUsd: worthUsd === null ? null : finiteNumber(gain, -MAX_USD, MAX_USD),
+      buys: nonNegInt(buys),
+      sells: nonNegInt(sells),
+      early: early === 1 || early === true,
+      firstSlot: positiveInt(firstSlot),
+      received: finiteNonNeg(received) ?? 0,
     };
   }
   if (!entry || typeof entry !== "object") return null;

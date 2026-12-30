@@ -162,7 +162,7 @@ test("the page of an address leaves out what nobody could read, and does not say
 });
 
 test("a coin without a price has no worth and no gain, and then nobody knows the gain of its owner", async () => {
-  const position = (amount: number, worth: number, pnl: number) => [HASH, "COIN", "Coin", amount, worth, 50, 20, 1, 1, 0, SLOT, 0, pnl];
+  const position = (amount: number, worth: number, pnl: number) => [HASH, "COIN", "Coin", amount, worth, 50, 20, pnl, 1, 1, 0, SLOT, 0];
   const page = async (...positions: unknown[]) => {
     const [, , , held] = positions[0] as number[];
     const { body } = await site({
@@ -178,7 +178,7 @@ test("a coin without a price has no worth and no gain, and then nobody knows the
 });
 
 test("a wallet holds what the chain says, not what the engine had to guess, and without the whole list nobody knows its gain", async () => {
-  const guessed = [HASH, "COIN", "Coin", 1_000_000_000, 280_000, 178, 1_058, 1, 5, 0, SLOT, 0, 280_880];
+  const guessed = [HASH, "COIN", "Coin", 1_000_000_000, 280_000, 178, 1_058, 280_880, 1, 5, 0, SLOT, 0];
   const page = async (tokens: unknown, position = guessed) => {
     const { body } = await site({
       [`/market/explorer/address/${PAYER}`]: () => ({ address: PAYER, sol: 60, positions: [position], trades: [] }),
@@ -194,10 +194,10 @@ test("a wallet holds what the chain says, not what the engine had to guess, and 
   assert.deepEqual(await page({ slot: SLOT, complete: false, total: 9_000, tokens: [row(SYSTEM, 1_000_000)] }), [null, null, null, 0, 0, null]);
   assert.deepEqual(await page(null), [null, null, null, 0, 0, null]);
   // Where the engine had the amount right its gain counts, and an engine that does not say one has none.
-  const known = guessed.with(3, 500).with(4, 50).with(12, 90);
+  const known = guessed.with(3, 500).with(4, 50).with(7, 90);
   const holds = { slot: SLOT, complete: true, total: 1, tokens: [row(SYSTEM, 500)] };
   assert.deepEqual(await page(holds, known), [500, 50, 90, 1, 50, 90]);
-  assert.deepEqual(await page(holds, known.slice(0, 12)), [500, 50, null, 1, 50, null]);
+  assert.deepEqual(await page(holds, known.toSpliced(7, 1)), [500, 50, null, 1, 50, null]);
 });
 
 test("the explorer's front page takes the leaders and the head from the state server's own addresses", async () => {
