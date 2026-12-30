@@ -103,7 +103,7 @@ priv fn an_hour_later() -> (Live, Key, u64) {
 test "a price from before a stop is not handed out as the one of now" {
     let (then, mint, _) = one_coin()
     let row = cells(then, mint)
-    assert row.len() == 31 && row[29] == "0" && row[30] == "0" && near(figure(row[4]), PRICE_THEN * 100.0) && near(figure(row[5]), PRICE_THEN)
+    assert row.len() == 32 && row[29] == "0" && row[30] == "0" && near(figure(row[4]), PRICE_THEN * 100.0) && near(figure(row[5]), PRICE_THEN)
     assert row[26] == "1800000000" && row[27] == "1000" && row[28] == "0"
     for path in ["/market/new", "/market/top/1h", "/market/top/24h"] { assert paged(then, path).contains(mint.text()) }
 
@@ -115,7 +115,7 @@ test "a price from before a stop is not handed out as the one of now" {
     let (l, _, place) = an_hour_later()
     let row = cells(l, mint)
     // No price, nothing in dollars, no change, and since when.
-    assert row.len() == 31 && row[4] == "null" && row[5] == "null" && row[7] == "null"
+    assert row.len() == 32 && row[4] == "null" && row[5] == "null" && row[7] == "null"
     for f in 21..26 { assert row[f].starts_with("[null,") && row[f].ends_with(",null,null]") }
     assert row[26] == "1800000000" && row[27] == "1000"
     assert l.market.dollars(place) == 0.0 && l.market.is_old(place)

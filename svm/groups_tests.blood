@@ -1,0 +1,615 @@
+namespace svm
+
+// Who bought a coin together, who paid for whom, what the trades of a coin have cost, and the pages that tell of all that.
+
+/// Addresses that can sign: wallets of real people, as they stand in pump.fun's books.
+priv const LONA: Key = key("83astBRguLMdt2h5U1Tpdq5tjFoJ6noeGwaY3mDLVcri")
+priv const LONB: Key = key("BLdZj4MJc4yS8uqHybz3EQFJtRCCGC2pYhL7JgPfxPMj")
+/// A service that gives orders itself and has the coins sent to its customers, and one that keeps a fee in the coin.
+priv const BUYS_FOR_OTHERS: Key = key("Em8J3gBWapfVBGVhVipwQnLrqCvnWBnLajw6XFsFECPF")
+priv const KEEPS_A_FEE: Key = key("8psNvWTrdNTiVRNzAgsou9kETXNJm2SXZyaKuJraVRtf")
+
+priv const TIP: u64 = 1_000_000
+
+/// How a coin stands behind each of these trades. Groups do not ask.
+priv fn bought(mint: Key, who: Key, coins: u64, money: u64) -> Event { deal_told(mint, who, true, money, coins, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0)) }
+priv fn sold(mint: Key, who: Key, coins: u64, money: u64) -> Event { deal_told(mint, who, false, money, coins, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0)) }
+
+/// The signature of the transaction at a place of a block.
+priv fn seal_at(slot: u64, place: u32) -> [u8; 64] {
+    let out: [u8; 64] = [7; 64]
+    let raw: Vec<u8> = []
+    raw.push_u64_le(slot)
+    raw.push_u32_le(place)
+    for i in 0..raw.len() { out[i] = raw[i] }
+    out
+}
+
+/// Somebody has this many coins instead of that many.
+priv fn has(mint: Key, who: Key, before: u64, after: u64) -> Holding { Holding { account: Key { bytes: std.crypto.sha256(who.bytes) }, mint, owner: who, before, after } }
+/// Coins that come to somebody, or leave him.
+priv fn gets(mint: Key, who: Key, coins: u64) -> Holding { has(mint, who, 0, coins) }
+priv fn loses(mint: Key, who: Key, coins: u64) -> Holding { has(mint, who, coins, 0) }
+
+/// A transaction that goes through while a block is read. `hash`: which one it is built on. `way`: in which way it was made. It costs 5,000 lamports, and a
+/// tip to Jito.
+priv fn Live.goes(mut l: Live, place: u32, hash: u8, way: u8, signers: [Key], tip: u64, events: [Event], holdings: [Holding]) {
+    let keys = signers.to_vec()
+    keys.push(who(way))
+    let t = Transaction {
+        kind: 0, signers: signers.len(), keys: keys.clone(), writable: [], own: keys.len(), orders: [Order { program: signers.len(), accounts: 0, count: 0, data: 0, length: 0 }],
+        lendings: [], hash: Key { bytes: [hash; 32] }, terms: Terms { units: 0, heap: 0, loaded: 0, tip: 0 },
+    }
+    let tips = NO_TIPS
+    tips.add(RELAY_JITO, tip)
+    let seal = seal_at(l.market.slot, place)
+    l.market.notes.place = place
+    l.market.landed(t, [0], keys, seal, 5_000, tips, true)
+    l.market.births(l.bank.store, events)
+    l.market.hold_in(l.bank.store, keys, holdings)
+    l.market.hear(l.bank.store, events, seal)
+    l.market.hand_over()
+}
+
+/// One wallet buys and pays for it.
+priv fn Live.buys(mut l: Live, place: u32, hash: u8, way: u8, one: Key, mint: Key, tip: u64) {
+    l.goes(place, hash, way, [one], tip, [bought(mint, one, 1_000_000_000_000, 100_000_000)], [gets(mint, one, 1_000_000_000_000)])
+}
+
+/// The block of this slot begins.
+priv fn Live.begins(mut l: Live, slot: u64) {
+    l.market.slot = slot
+    l.market.now = 1_800_000_000 + slot - 1000
+    l.market.new_block()
+}
+
+/// The launch that the tests share: in slot 1000 the maker makes the coin and buys, three others are in the same bundle, and its tip comes last. Two
+/// strangers buy in that block, one in the next.
+priv fn launch() -> (Live, Key, u64) {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, maker) = (who(1), who(2))
+    l.begins(1000)
+    l.goes(10, 1, 100, [maker, mint], 0, [birth(mint, maker), bought(mint, maker, 30_000_000_000_000, 1_000_000_000)], [gets(mint, maker, 30_000_000_000_000)])
+    for n in 3u8..6 { l.buys(8 + n.to_u32(), 1, 100, who(n), mint, 0) }
+    l.goes(14, 1, 101, [who(6)], TIP, [], [])
+    l.buys(15, 2, 100, who(7), mint, 0)
+    l.buys(17, 1, 100, who(8), mint, 0)
+    l.market.group_up()
+    l.begins(1001)
+    l.buys(3, 9, 100, who(9), mint, 0)
+    l.market.group_up()
+    let place = l.market.find(mint) ?? NO_PLACE
+    (move l, mint, place)
+}
+
+test "whoever buys behind a launch on the same hash came with it, and the tip proves it" {
+    let (l, _, place) = launch()
+    let c: view Coin = l.market.coins[place]
+    assert c.noted && c.born_place == 10 && c.born_seal == seal_at(1000, 10) && c.groups.len() == 2 && c.forgotten == 0
+    let g: view CoinGroup = c.groups[0]
+    assert g.kind == GROUP_BUNDLE && !g.near && g.slot == 1000 && g.place == 10 && g.at == 1_800_000_000 && g.txs == 4 && g.of == 4 && g.buys.len() == 4
+    assert g.tips == 1 && g.tip == TIP && g.relay == RELAY_JITO && g.tip_seal == seal_at(1000, 14) && g.tip_payer == who(6)
+    for i in 0u64..4 {
+        assert g.seals[i] == seal_at(1000, 10 + i.to_u32()) && g.payers[i] == who(2 + i.to_u8()) && g.buys[i].tx.to_u64() == i
+        assert c.wallets[g.buys[i].who.to_u64()].key == who(2 + i.to_u8())
+    }
+    assert near(g.coins.to_f64(), 33_000_000.0) && near(g.money.to_f64(), 1.3) && near(g.dollars.to_f64(), 130.0)
+    // One on another hash and one behind a gap have nothing in common with them but the slot, like one in the next block.
+    let ninth = l.market.coins[place].who.get_cloned(who(9)) ?? 0
+    let s: view CoinGroup = l.market.coins[place].groups[1]
+    assert s.kind == GROUP_SLOT && !s.near && s.slot == 1000 && s.place == 15 && s.of == 3 && s.txs == 3 && s.tips == 0 && s.buys[2].who == ninth
+    assert l.market.coins[place].groups[1].seals[2] == seal_at(1001, 3)
+}
+
+test "a launch lasts three slots, and one that nobody else is in makes no group" {
+    let (l, mint, place) = launch()
+    l.begins(1002)
+    l.buys(3, 9, 100, who(10), mint, 0)
+    l.market.group_up()
+    assert l.market.coins[place].groups[1].of == 4
+    l.begins(1003)
+    l.buys(3, 9, 100, who(11), mint, 0)
+    l.buys(5, 8, 100, who(12), mint, 0)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 2 && l.market.coins[place].groups[1].of == 4
+    // A maker who buys alone is no group, and with one stranger later on they are two in it, but no page calls that a bundle.
+    let other = who(40)
+    l.begins(1100)
+    l.goes(0, 1, 100, [who(41), other], 0, [birth(other, who(41)), bought(other, who(41), 5_000_000, 1_000)], [gets(other, who(41), 5_000_000)])
+    l.market.group_up()
+    let at = l.market.find(other) ?? NO_PLACE
+    assert l.market.coins[at].groups.len() == 1 && l.market.coins[at].groups[0].of == 1 && l.market.coins[at].born_place == 0
+    assert paged(l, "/market/bundles/${other.text()}").contains("\"seen\":{\"tx\":1,\"bundle\":1,\"slot\":1},\"groups\":[],")
+}
+
+test "without a tip only the launch itself ties whoever stands behind it" {
+    let l = calm_live()
+    let (mint, maker) = (who(1), who(2))
+    l.begins(1000)
+    l.goes(10, 1, 100, [maker, mint], 0, [birth(mint, maker), bought(mint, maker, 30_000_000_000_000, 1_000_000_000)], [gets(mint, maker, 30_000_000_000_000)])
+    l.buys(11, 1, 120, who(3), mint, 0)
+    l.market.group_up()
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert l.market.coins[place].groups.len() == 1 && l.market.coins[place].groups[0].kind == GROUP_BUNDLE && l.market.coins[place].groups[0].tips == 0
+    assert l.market.coins[place].groups[0].tip_seal == [0u8; 64] && l.market.coins[place].groups[0].tip_payer == SYSTEM
+    // Later, two that stand side by side on one hash and were made alike are told as that. If they were made in two ways, that is chance.
+    l.begins(2000)
+    l.buys(20, 5, 100, who(13), mint, 0)
+    l.buys(21, 5, 100, who(14), mint, 0)
+    l.buys(30, 6, 100, who(15), mint, 0)
+    l.buys(31, 6, 101, who(16), mint, 0)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 2
+    let g: view CoinGroup = l.market.coins[place].groups[1]
+    assert g.kind == GROUP_SLOT && g.near && g.slot == 2000 && g.of == 2 && g.place == 20 && g.tips == 0
+    // Everybody pays his own: that is nobody's bundle either.
+    l.begins(2001)
+    l.buys(20, 5, 100, who(13), mint, TIP)
+    l.buys(21, 5, 100, who(14), mint, TIP * 2)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 3 && l.market.coins[place].groups[2].near && l.market.coins[place].groups[2].tips == 2 && l.market.coins[place].groups[2].tip == TIP
+}
+
+test "one tip for several holds a bundle together at any time, but strangers in a busy block have to be made alike" {
+    let (l, mint, place) = launch()
+    l.begins(5000)
+    l.buys(20, 5, 100, who(13), mint, 0)
+    l.buys(21, 5, 101, who(14), mint, TIP)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 3
+    let g: view CoinGroup = l.market.coins[place].groups[2]
+    assert g.kind == GROUP_BUNDLE && g.slot == 5000 && g.tips == 1 && g.tip_seal == seal_at(5000, 21) && g.tip_payer == who(14) && g.of == 2
+    // The same two in a block with more than a dozen trades of the coin: chance would do that, too.
+    for (slot, way) in [(5001u64, 101u8), (5002u64, 100u8)] {
+        l.begins(slot)
+        l.buys(20, 5, 100, who(13), mint, 0)
+        l.buys(21, 5, way, who(14), mint, TIP)
+        for n in 0u8..12 { l.buys(40 + n.to_u32() * 2, 50 + n, 100, who(60 + n), mint, 0) }
+        l.market.group_up()
+        assert l.market.coins[place].groups.len() == (if way == 101 { 3 } else { 4 })
+    }
+    assert l.market.coins[place].groups[3].kind == GROUP_BUNDLE && l.market.coins[place].groups[3].slot == 5002
+}
+
+test "several wallets that buy in one transaction are one, and one that buys twice is not" {
+    let (l, mint, place) = launch()
+    l.begins(3000)
+    let (a, b) = (who(20), who(21))
+    l.goes(7, 5, 100, [a, b], 0, [bought(mint, a, 3_000_000_000, 30_000), bought(mint, b, 1_000_000_000, 10_000)], [gets(mint, a, 3_000_000_000), gets(mint, b, 1_000_000_000)])
+    l.goes(9, 6, 100, [who(22)], 0, [bought(mint, who(22), 3_000_000, 30), bought(mint, who(22), 1_000_000, 10)], [gets(mint, who(22), 4_000_000)])
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 3
+    let g: view CoinGroup = l.market.coins[place].groups[2]
+    assert g.kind == GROUP_TX && g.place == 7 && g.txs == 1 && g.of == 2 && g.seals.len() == 1 && g.payers[0] == a && near(g.coins.to_f64(), 4_000.0)
+    assert g.buys[0].tx == 0 && g.buys[1].tx == 0 && near(g.buys[1].coins.to_f64(), 1_000.0)
+}
+
+test "whoever gives an order for somebody else is not the one who bought" {
+    let (l, mint, place) = launch()
+    l.begins(3000)
+    // The program names the one who signs. The coins are on another wallet when the transaction is over.
+    let boss = who(20)
+    l.goes(7, 5, 100, [boss], 0, [bought(mint, boss, 3_000_000_000, 30_000_000)], [gets(mint, LONA, 3_000_000_000)])
+    l.market.group_up()
+    assert l.market.coins[place].who.get_cloned(boss) is .None
+    let lona = (l.market.coins[place].who.get_cloned(LONA) ?? 0).to_u64()
+    assert l.market.coins[place].wallets[lona].buys == 1 && near(l.market.coins[place].wallets[lona].paid.to_f64(), 0.03) && l.market.coins[place].wallets[lona].received == 0
+    assert l.market.coins[place].paid.len() == 1
+    let paid = l.market.coins[place].paid[0]
+    assert paid.payer == boss && paid.who.to_u64() == lona && paid.units == 3_000_000_000 && paid.times == 1 && paid.slot == 3000 && paid.seal == seal_at(3000, 7)
+    // A router that keeps a part of the coin has bought nothing.
+    l.begins(3001)
+    l.goes(7, 5, 100, [who(21)], 0, [bought(mint, who(21), 3_000_000_000, 30_000_000)], [gets(mint, KEEPS_A_FEE, 30_000_000), gets(mint, who(21), 2_970_000_000)])
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 2 && l.market.coins[place].transfers.len() == 0
+    let fee = (l.market.coins[place].who.get_cloned(KEEPS_A_FEE) ?? 0).to_u64()
+    assert l.market.coins[place].wallets[fee].buys == 0 && l.market.coins[place].wallets[fee].received == 0
+    // One who buys and deals the coins out in the same transaction has bought them, and the others have them from him.
+    l.begins(3002)
+    l.goes(7, 5, 100, [who(22)], 0, [bought(mint, who(22), 3_000_000_000, 30_000_000)], [gets(mint, LONB, 1_600_000_000), gets(mint, who(23), 1_400_000_000)])
+    l.market.group_up()
+    let from = (l.market.coins[place].who.get_cloned(who(22)) ?? 0).to_u64()
+    assert l.market.coins[place].wallets[from].buys == 1 && l.market.coins[place].wallets[from].gave == 3_000_000_000 && l.market.coins[place].transfers.len() == 2
+    for t in l.market.coins[place].transfers { assert t.from.to_u64() == from && t.at == 1_800_002_002 && t.slot == 3002 && t.seal == seal_at(3002, 7) && t.times == 1 }
+}
+
+test "a service that buys for others ties nobody" {
+    let l = calm_live()
+    // Two customers of one that everybody knows, in one transaction.
+    let (mint, maker) = (who(1), who(2))
+    l.begins(1000)
+    l.goes(10, 1, 100, [maker, mint], 0, [birth(mint, maker)], [])
+    l.goes(20, 2, 100, [BUYS_FOR_OTHERS], TIP, [bought(mint, LONA, 3_000_000_000, 30_000_000), bought(mint, LONB, 1_000_000_000, 10_000_000)], [gets(mint, LONA, 3_000_000_000), gets(mint, LONB, 1_000_000_000)])
+    l.market.group_up()
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert l.market.coins[place].groups.len() == 1 && l.market.coins[place].groups[0].kind == GROUP_SLOT && !l.market.coins[place].groups[0].near && l.market.coins[place].paid.len() == 0
+    assert l.market.is_hub(l.bank.store, BUYS_FOR_OTHERS) && !l.market.is_hub(l.bank.store, who(30))
+    // One that nobody knows yet: two wallets in one transaction are tied until he has paid for strangers in one coin after the other.
+    for n in 0u64..9 {
+        let one = synth_key(n, 0xa1)
+        l.begins(2000 + n * 10)
+        l.goes(1, 3, 100, [who(31), one], 0, [birth(one, who(31))], [])
+        let who_buys = if n % 2 == 0 { LONA } else { LONB }
+        l.goes(5, 4, 100, [who(30)], 0, [bought(one, who_buys, 2_000_000, 20_000)], [gets(one, who_buys, 2_000_000)])
+        l.market.group_up()
+        assert l.market.is_service(who(30)) == (n >= 7) && l.market.is_hub(l.bank.store, who(30)) == (n >= 7)
+    }
+    // Twenty wallets in one coin are most likely all his own.
+    l.begins(2500)
+    for n in 0u32..20 { l.goes(n * 2, 5, 100, [who(32)], 0, [bought(mint, if n % 2 == 0 { LONA } else { LONB }, 2_000_000, 20_000)], []) }
+    assert !l.market.is_service(who(32))
+}
+
+test "coins that neither stayed nor went to somebody are nobody's purchase" {
+    let (l, mint, place) = launch()
+    l.begins(3000)
+    // Bought in one place and sold in another within one transaction, by two who stand side by side on one hash.
+    for n in 0u8..2 {
+        l.goes(7 + n.to_u32(), 5, 100, [who(20 + n)], 0, [bought(mint, who(20 + n), 3_000_000_000, 30_000), sold(mint, who(20 + n), 3_000_000_000, 31_000)], [gets(mint, who(24), 0)])
+    }
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 3
+    // Where nobody tells whose coins have changed, a purchase is one.
+    l.begins(3001)
+    l.market.note_shifts([loses(mint, who(24), 5)])
+    assert l.market.notes.shifts.len() == 1
+    l.market.group_up()
+    assert l.market.notes.shifts.len() == 0
+}
+
+test "every transaction that trades a coin costs, once, with its tip" {
+    let (l, mint, place) = launch()
+    // Seven transactions so far. The one that only paid the tip has traded nothing.
+    assert l.market.coins[place].fees == 7 * 5_000
+    l.begins(1500)
+    l.goes(7, 5, 100, [who(3)], TIP, [sold(mint, who(3), 500_000, 1_000), sold(mint, who(3), 500_000, 1_000)], [loses(mint, who(3), 1_000_000)])
+    l.market.group_up()
+    assert l.market.coins[place].fees == 8 * 5_000 + TIP
+    assert near(figure(cells(l, mint)[31]), 0.001_04)
+    // A start of the engine that takes some seconds loses next to nothing. If more is missing than a hundredth of its time, or something of its first
+    // minute, nobody knows, nor of a coin from before we counted.
+    l.market.now = 1_800_000_000 + 2_000
+    l.market.coins[place].holes.push(CoinHole { from: 1_800_000_900, to: 1_800_000_904, price: 0.0, pool: 0.0 })
+    assert near(figure(cells(l, mint)[31]), 0.001_04)
+    l.market.coins[place].holes[0].to = 1_800_000_921
+    assert cells(l, mint)[31] == "null"
+    l.market.now = 1_800_000_000 + 2_100
+    assert near(figure(cells(l, mint)[31]), 0.001_04)
+    l.market.coins[place].holes[0] = CoinHole { from: 1_800_000_059, to: 1_800_000_060, price: 0.0, pool: 0.0 }
+    assert cells(l, mint)[31] == "null"
+    let (old, other, at) = one_coin()
+    assert old.market.coins[at].fees == std.u64.MAX && !old.market.coins[at].noted && cells(old, other)[31] == "null"
+}
+
+test "the relays' accounts are told apart from all others" {
+    for i in 0..RELAYS.len() {
+        assert relay_of(RELAYS[i].0) == RELAYS[i].1
+        if i > 0 { assert is_first(RELAYS[i - 1].0, RELAYS[i].0) }
+    }
+    assert relay_of(SYSTEM) == RELAY_NONE && relay_of(WRAPPED) == RELAY_NONE && relay_of(Key { bytes: [255; 32] }) == RELAY_NONE
+    let jito = key("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5")
+    assert relay_of(jito) == RELAY_JITO && (relay_name(RELAY_JITO) ?? "") == "Jito" && relay_name(RELAY_NAMELESS) is .None && relay_name(RELAY_LANE) is .None
+    // What a transaction of nothing but transfers says it gives them.
+    let raw = build_system_tx([who(1)], [jito, who(2)], [(0, 1, sys_transfer_data(TIP)), (0, 2, sys_transfer_data(5)), (0, 1, sys_transfer_data(7))])
+    let .Some(t) = read_transaction(raw) else { assert false; return }
+    assert plain_tips(t, raw, t.keys) == Tips { jito: TIP + 7, other: 0, lane: 0, relay: RELAY_JITO }
+    let sum = NO_TIPS
+    sum.add(RELAY_LANE, 5)
+    sum.add(RELAY_ASTRALANE, 9)
+    sum.add(RELAY_NOZOMI, 8)
+    assert sum == Tips { jito: 0, other: 17, lane: 5, relay: RELAY_ASTRALANE } && sum.all() == 22
+    sum.add(RELAY_JITO, 1)
+    assert sum.relay == RELAY_JITO && sum.all() == 23
+}
+
+test "too many groups: whichever the least was paid for leaves, but none of the launch" {
+    let (l, mint, place) = launch()
+    for n in 0u64..50 {
+        l.begins(2000 + n)
+        l.goes(7, 5, 100, [who(20), who(21)], 0, [
+            bought(mint, who(20), 1_000_000, (if n == 3 { 9 } else { 100 + n }) * 1_000_000), bought(mint, who(21), 1_000_000, 1_000_000),
+        ], [gets(mint, who(20), 1_000_000), gets(mint, who(21), 1_000_000)])
+        l.market.group_up()
+    }
+    let c: view Coin = l.market.coins[place]
+    assert c.groups.len() == GROUPS_MOST && c.forgotten == 12 && c.groups[0].slot == 1000 && c.groups[1].slot == 1000
+    for i in 0..c.groups.len() { assert c.groups[i].slot != 2003 }
+    assert c.groups[GROUPS_MOST - 1].slot == 2049
+}
+
+test "a file keeps the groups, and one from before still tells what its trades do" {
+    let (l, mint, place) = launch()
+    l.begins(3000)
+    l.goes(7, 5, 100, [who(20)], 0, [bought(mint, who(20), 3_000_000_000, 30_000_000)], [gets(mint, LONA, 3_000_000_000)])
+    l.goes(8, 6, 100, [who(3)], 0, [], [loses(mint, who(3), 1_000_000_000_000), gets(mint, who(30), 1_000_000_000_000)])
+    l.goes(9, 7, 100, [who(21), who(22)], 0, [bought(mint, who(21), 2_000_000, 100_000_000), bought(mint, who(22), 2_000_000, 200_000_000)], [gets(mint, who(21), 2_000_000), gets(mint, who(22), 2_000_000)])
+    l.market.group_up()
+    l.market.coins[place].missed = 3
+    l.market.coins[place].forgotten = 4
+    l.market.coins[place].sends.push(CoinSend { from: 1, to: LONB, lamports: 5, at: 6, slot: 7, seal: [8; 64] })
+    let secret = std.crypto.SipKey.from_bytes([5; 16])
+    let bytes = l.market.snapshot()
+    let .Some(back) = Market.restore(bytes, secret) else { assert false; return }
+    assert back.snapshot() == bytes
+    let (c, was): (view Coin, view Coin) = (back.coins[place], l.market.coins[place])
+    assert c.groups.len() == 3 && c.noted && c.missed == 3 && c.forgotten == 4 && c.born_place == 10 && c.born_seal == was.born_seal && c.fees == was.fees && c.paid.len() == 1 && c.sends.len() == 1
+    assert c.transfers.len() == 1 && c.transfers[0].seal == seal_at(3000, 8) && c.transfers[0].at == 1_800_002_000
+    // Every page says the same as before.
+    for path in door_paths(mint, [who(2), who(20), LONA, who(99)]) { assert door(back, l.bank.store, path) == door(l.market, l.bank.store, path) }
+
+    // A file of version 7 knows none of it. What was paid it finds in the trades, as long as all of them are there.
+    let .Some(old) = Market.restore(snapshot_v7(l.market), secret) else { assert false; return }
+    let o: view Coin = old.coins[place]
+    assert !o.noted && o.groups.is_empty() && o.fees == std.u64.MAX && o.paid.is_empty() && o.missed == 0 && o.transfers.len() == 1 && o.transfers[0].seal == [0u8; 64]
+    for i in 0..o.wallets.len() { assert near(o.wallets[i].paid.to_f64(), was.wallets[i].paid.to_f64()) && o.wallets[i].gave == was.wallets[i].gave && o.wallets[i].got == 0.0 }
+    let groups = o.old_groups()
+    assert groups.len() == 2 && groups[0].1.kind == GROUP_TX && groups[0].1.of == 2 && groups[0].1.seals == [seal_at(3000, 9)] && groups[0].1.slot == 3000 && groups[0].1.place == std.u32.MAX
+    assert groups[1].1.kind == GROUP_SLOT && groups[1].1.of == 7 && groups[1].1.txs == 7 && groups[1].1.seals.len() == 7
+    let told = door(old, l.bank.store, "/market/bundles/${mint.text()}")
+    assert told.contains("\"seen\":{\"tx\":1,\"bundle\":0,\"slot\":1}") && told.contains("\"id\":\"n8.tx\"") && told.contains("\"id\":\"n0.slot\"")
+    assert door(old, l.bank.store, "/market/marks/${mint.text()}").contains("\"bundled\":{\"count\":2,")
+    // What we have missed later on takes nothing of that. If something of the first minute is missing nobody can tell who was in the launch.
+    old.coins[place].holes = [CoinHole { from: 1_800_000_500, to: 1_800_000_504, price: 0.0, pool: 0.0 }]
+    assert old.coins[place].old_groups().len() == 2 && door(old, l.bank.store, "/market/bundles/${mint.text()}").contains("\"seen\":{\"tx\":1,\"bundle\":0,\"slot\":1}")
+    old.coins[place].holes[0].from = 1_800_000_010
+    assert old.coins[place].old_groups().len() == 1 && door(old, l.bank.store, "/market/bundles/${mint.text()}").contains("\"seen\":{\"tx\":0,\"bundle\":0,\"slot\":0}")
+
+    // With one trade gone, whoever made it has paid nobody knows what, and there is no telling who was in the launch.
+    let _ = taken(mut l.market.coins[place].trades, 1)
+    let .Some(less_of_it) = Market.restore(snapshot_v7(l.market), secret) else { assert false; return }
+    let gone = (less_of_it.coins[place].who.get_cloned(who(3)) ?? 0).to_u64()
+    assert !less_of_it.coins[place].wallets[gone].paid.is_finite() && near(less_of_it.coins[place].wallets[0].paid.to_f64(), 1.0) && less_of_it.coins[place].old_groups().len() == 1
+}
+
+test "a file with groups that cannot be is refused" {
+    let (l, _, place) = launch()
+    let secret = std.crypto.SipKey.from_bytes([5; 16])
+    let bytes = l.market.snapshot()
+    // The coin ends with the lists of who paid for others and of where SOL went, both empty. Behind it are one pool less than one, the funders and the truth.
+    let end = bytes.len() - SAVE_TRUTH_BYTES - SAVE_TRUTH_COIN_BYTES - 12 - 4
+    let start = end - l.market.coins[place].together_bytes()
+    let first = start + SAVE_TOGETHER_BYTES - 8
+    assert bytes[first - 1] == 2 && bytes[first] == GROUP_BUNDLE
+    for (at, value) in [(first - 1, 121u8), (first - 1, 1u8), (first, 0u8), (first, 4u8), (first + 1, 2u8), (end - 8, 1u8), (end - 4, 1u8)] {
+        let bad = bytes.clone()
+        bad[at] = value
+        assert Market.restore(bad, secret) is .None
+    }
+    // A purchase of a wallet that is not there, and one in a transaction that is not there.
+    let buys = first + SAVE_GROUP_BYTES + 4 * SAVE_GROUP_TX_BYTES
+    for (at, value) in [(buys, 200u8), (buys + 16, 4u8)] {
+        let bad = bytes.clone()
+        bad[at] = value
+        assert Market.restore(bad, secret) is .None
+    }
+}
+
+test "a coin that lay on the disk since before the groups comes back" {
+    let (l, _, place) = launch()
+    let raw: Vec<u8> = []
+    raw.push_u32_le(SAVE_VERSION_V7)
+    let file = snapshot_v7(l.market)
+    let from = 68 + SAVE_FOLDER_BYTES + 4 + SAVE_MAKER_BYTES + 4
+    raw.push_bytes(file.view_of()[from..file.len() - SAVE_TRUTH_BYTES - SAVE_TRUTH_COIN_BYTES - 12 - 4])
+    // No stretch of time without us.
+    raw.push(0)
+    let .Some(c) = cold_coin(raw, l.market.secret, l.market.keeps()) else { assert false; return }
+    assert c.mint == l.market.coins[place].mint && !c.noted && c.groups.is_empty() && c.trades.len() == 7
+    let .Some(now) = cold_coin(cold_bytes(l.market.coins[place], l.market.keeps()), l.market.secret, l.market.keeps()) else { assert false; return }
+    assert now.noted && now.groups.len() == 2 && now.groups[0].seals.len() == 4
+}
+
+/// What a market says on a page.
+priv fn door(m: Market, store: Store, path: str) -> str {
+    let made = m.page(store, std.bytes.of_str(path))
+    match move made { .Some(text) => Vec.into_str(move text) ?? "", .None => "none" }
+}
+
+priv fn door_paths(mint: Key, wallets: [Key]) -> Vec<str> {
+    let list = ""
+    for one in wallets { list = if list.len() == 0 { one.text() } else { "$list,${one.text()}" } }
+    let m = mint.text()
+    ["/market/bundles/$m", "/market/wallets/$m/$list", "/market/marks/$m", "/market/line/$m", "/market/of/$m", "/market/holders/$m", "/market/trades/$m"]
+}
+
+/// What stands at a place of a page: names and numbers with dots between them. A text comes without its quotes.
+priv fn at(page: str, path: str) -> str fails { std.json.Bad } { spot_at(std.json.Cursor.new(std.bytes.of_str(page)), std.bytes.of_str(path))? }
+
+priv fn spot_at(spot: std.json.Cursor, path: [u8]) -> str fails { std.json.Bad } {
+    let end: u64 = 0
+    while end < path.len() && path[end] != '.' { end += 1 }
+    let name = Vec.into_str(path[0..end].to_vec()) ?? ""
+    let next = if page_number(path[0..end]) is .Some(n) { spot.index(n)? } else { spot.field(name)? }
+    if end < path.len() { return spot_at(next, path[end + 1..path.len()])? }
+    let raw: [u8] = next.raw()?
+    let text = if raw.len() >= 2 && raw[0] == '"' { raw[1..raw.len() - 1].to_vec() } else { raw.to_vec() }
+    Vec.into_str(move text) ?? ""
+}
+
+/// The same as a number. 0 for one that is null.
+priv fn many(page: str, path: str) -> f64 fails { std.json.Bad } { figure(at(page, path)?) }
+
+/// How long a list on a page is.
+priv fn long(page: str, path: str) -> u64 fails { std.json.Bad } {
+    let out: u64 = 0
+    let list = std.json.Cursor.new(std.bytes.of_str(page)).field(path)?
+    while list.next_elem()? is .Some(_) { out += 1 }
+    out
+}
+
+/// Whether all of a page can be read.
+priv fn is_page(page: str) -> bool { (try std.json.Doc.parse_bytes(std.bytes.of_str(page))) is .Ok(_) }
+
+test "the page about bundles names the proof, the wallets and where their SOL came from" {
+    let (l, mint, place) = launch()
+    put_curve(mut l.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, false)
+    // Three of the four in the bundle got nearly the same from one address within minutes, and that one got its own from another.
+    for n in 3u8..6 { l.market.fund(who(n), who(50), 1_000_000_000 + n.to_u64() * 1_000_000, 1_799_999_000 + n.to_u32() * 60, 900) }
+    l.market.fund(who(50), who(51), 90_000_000_000, 1_799_990_000, 800)
+    l.market.fund(who(51), who(52), 95_000_000_000, 1_799_980_000, 700)
+    l.market.fund(who(52), who(53), 99_000_000_000, 1_799_970_000, 600)
+    // One of them sells the half, sends the other half on, and somebody pays for a purchase of a real wallet.
+    l.begins(1400)
+    l.goes(4, 6, 100, [who(3)], 0, [sold(mint, who(3), 500_000_000_000, 80_000_000)], [has(mint, who(3), 1_000_000_000_000, 500_000_000_000)])
+    l.goes(5, 7, 100, [who(3)], 0, [], [loses(mint, who(3), 500_000_000_000), gets(mint, who(31), 500_000_000_000)])
+    l.goes(6, 8, 100, [who(33)], 0, [bought(mint, who(33), 2_000_000, 100_000)], [gets(mint, LONA, 2_000_000)])
+    l.market.group_up()
+    let page = paged(l, "/market/bundles/${mint.text()}")
+    assert is_page(page) && at(page, "mint")? == mint.text() && at(page, "pair")? == "null" && at(page, "maker")? == who(2).text() && near(many(page, "supply")?, 1_000_000_000.0) && at(page, "whole")? == "1"
+    assert at(page, "launch.slot")? == "1000" && at(page, "launch.at")? == "1800000000" && at(page, "launch.place")? == "10" && at(page, "launch.signature")? == page_seal(seal_at(1000, 10))
+    assert at(page, "seen")? == "{\"tx\":1,\"bundle\":1,\"slot\":1}" && at(page, "forgotten")? == "0" && long(page, "groups")? == 2 && at(page, "collectors")? == "[]"
+    for (path, text) in [
+        ("id", "1000.10.bundle"), ("kind", "bundle"), ("why", "null"), ("slot", "1000"), ("at", "1800000000"), ("place", "10"), ("txs", "4"), ("of", "4"), ("maker", "1"), ("tips", "1"),
+        ("tip.lamports", "1000000"), ("tip.to", "Jito"), ("wallets.3.3", "3"),
+    ] { assert at(page, "groups.0.$path")? == text }
+    assert at(page, "groups.0.signatures.3")? == page_seal(seal_at(1000, 13)) && at(page, "groups.0.payers.1")? == who(3).text() && at(page, "groups.0.wallets.0.0")? == who(2).text()
+    assert near(many(page, "groups.0.wallets.0.1")?, 30_000_000.0) && near(many(page, "groups.0.wallets.0.2")?, 1.0) && near(many(page, "groups.0.paidUsd")?, 130.0) && near(many(page, "groups.0.paid")?, 1.3)
+    assert at(page, "groups.0.tip.signature")? == page_seal(seal_at(1000, 14)) && at(page, "groups.0.tip.payer")? == who(6).text()
+    assert at(page, "groups.1.id")? == "1000.15.slot" && at(page, "groups.1.kind")? == "slot" && at(page, "groups.1.tip")? == "null" && at(page, "groups.1.maker")? == "0" && at(page, "groups.1.tips")? == "0"
+    // The group first, then whoever holds the most.
+    assert long(page, "wallets")? == 9 && at(page, "wallets.0.wallet")? == who(2).text() && at(page, "wallets.0.maker")? == "1" && at(page, "wallets.0.groups")? == "[\"1000.10.bundle\"]"
+    assert at(page, "wallets.4.groups")? == "[\"1000.15.slot\"]" && at(page, "wallets.7.wallet")? == who(31).text() && at(page, "wallets.8.wallet")? == LONA.text()
+    for (path, text) in [
+        ("held", "0.0"), ("buys", "1"), ("sells", "1"), ("part", "0"), ("openUsd", "0.0"), ("first", "1800000000"), ("firstSlot", "1000"), ("last", "1800000400"), ("early", "1"), ("terminal", "0"),
+    ] { assert at(page, "wallets.1.$path")? == text }
+    for (path, sum) in [("bought", 1_000_000.0f64), ("sold", 500_000.0f64), ("paid", 0.1f64), ("got", 0.08f64), ("paidUsd", 10.0f64), ("gotUsd", 8.0f64), ("entryCap", 10_000.0f64), ("realizedUsd", 3.0f64), ("gave", 500_000.0f64)] {
+        assert near(many(page, "wallets.1.$path")?, sum)
+    }
+    assert at(page, "wallets.1.wallet")? == who(3).text() && at(page, "wallets.1.firstSignature")? == page_seal(seal_at(1000, 11))
+    // Whoever got coins as a gift has paid nothing, and what they are worth is his gain.
+    for (path, text) in [("buys", "0"), ("paid", "0.0"), ("entryCap", "null"), ("first", "null"), ("firstSignature", "null"), ("groups", "[]")] { assert at(page, "wallets.7.$path")? == text }
+    assert near(many(page, "wallets.7.received")?, 500_000.0) && many(page, "price")? > 0.0 && near(many(page, "wallets.7.openUsd")?, 500_000.0 * many(page, "price")?)
+    // Three steps back and no further.
+    assert long(page, "funders")? == 5 && at(page, "funders.0.wallet")? == who(3).text() && at(page, "funders.0.funder")? == who(50).text() && near(many(page, "funders.0.sol")?, 1.003)
+    assert at(page, "funders.0.children")? == "3" && at(page, "funders.0.hub")? == "0" && at(page, "funders.0.signature")? == "null" && at(page, "funders.1.wallet")? == who(50).text()
+    assert at(page, "funders.2.wallet")? == who(51).text() && at(page, "funders.2.funder")? == who(52).text() && at(page, "funders.3.wallet")? == who(4).text()
+    assert long(page, "funded")? == 1 && at(page, "funded.0.funder")? == who(50).text() && near(many(page, "funded.0.sol")?, 1.004) && at(page, "funded.0.from")? == "1799999180" && at(page, "funded.0.to")? == "1799999300"
+    for n in 0u64..3 { assert at(page, "funded.0.wallets.$n")? == who(3 + n.to_u8()).text() }
+    assert long(page, "transfers")? == 1 && at(page, "transfers.0.from")? == who(3).text() && at(page, "transfers.0.to")? == who(31).text() && at(page, "transfers.0.times")? == "1" && at(page, "transfers.0.signature")? == page_seal(seal_at(1400, 5))
+    assert long(page, "paidFor")? == 1 && at(page, "paidFor.0.payer")? == who(33).text() && at(page, "paidFor.0.wallet")? == LONA.text() && near(many(page, "paidFor.0.coins")?, 2.0) && at(page, "paidFor.0.hub")? == "0"
+    assert long(page, "moves")? == 9 && at(page, "moves.0.0")? == "0" && at(page, "moves.7.0")? == "1" && near(many(page, "moves.7.2")?, -500_000.0) && near(many(page, "moves.7.3")?, 0.08) && at(page, "movesSince")? == "1800000000"
+
+    // A trade has escaped us: whatever was there may be more.
+    l.market.coins[place].missed = 1
+    let shy = paged(l, "/market/bundles/${mint.text()}")
+    assert at(shy, "seen")? == "{\"tx\":0,\"bundle\":0,\"slot\":0}" && long(shy, "groups")? == 2 && at(shy, "wallets.0.part")? == "1"
+}
+
+test "coins that went over a market or an exchange tie nobody" {
+    let (l, mint, place) = launch()
+    l.begins(1400)
+    l.goes(5, 7, 100, [who(3)], 0, [], [has(mint, who(3), 1_000_000_000_000, 700_000_000_000), gets(mint, who(31), 300_000_000_000)])
+    // Nobody can sign for this one: a market that we do not know keeps its coins there.
+    l.goes(6, 8, 100, [who(3)], 0, [], [has(mint, who(3), 700_000_000_000, 500_000_000_000), gets(mint, who(30), 200_000_000_000)])
+    // And this one has given more than a hundred wallets their first SOL.
+    l.goes(7, 9, 100, [who(3)], 0, [], [has(mint, who(3), 500_000_000_000, 400_000_000_000), gets(mint, who(32), 100_000_000_000)])
+    l.market.group_up()
+    l.market.cold.kids.set(who(32), 101)
+    assert l.market.coins[place].transfers.len() == 3
+    for path in ["/market/bundles/${mint.text()}", "/market/wallets/${mint.text()}/${who(3).text()}"] {
+        let page = paged(l, path)
+        assert is_page(page) && long(page, "transfers")? == 1 && at(page, "transfers.0.to")? == who(31).text()
+    }
+    l.market.cold.kids.set(who(32), 100)
+    assert long(paged(l, "/market/bundles/${mint.text()}"), "transfers")? == 2
+}
+
+test "the page about wallets answers in the order it was asked, and says what nobody can know" {
+    let (l, mint, place) = launch()
+    put_curve(mut l.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, false)
+    let path = "/market/wallets/${mint.text()}/${who(9).text()},${who(99).text()},${who(3).text()},${who(9).text()}"
+    let page = paged(l, path)
+    assert is_page(page) && long(page, "wallets")? == 4 && at(page, "wallets.1")? == "null" && at(page, "wallets.0")? == at(page, "wallets.3")?
+    assert at(page, "wallets.0.wallet")? == who(9).text() && at(page, "wallets.0.groups.0")? == "1000.15.slot" && at(page, "wallets.0.firstSignature")? == page_seal(seal_at(1001, 3))
+    assert at(page, "wallets.2.wallet")? == who(3).text() && at(page, "wallets.2.groups.0")? == "1000.10.bundle" && at(page, "wallets.0.realizedUsd")? == "0.0"
+    assert (many(page, "wallets.0.openUsd")? - (1_000_000.0 * many(page, "price")? - 10.0)).abs() < 0.001
+    // A coin that is older than our books: somebody of whom we have seen no trade may have made many.
+    l.market.coins[place].whole = false
+    l.market.hold([gets(mint, who(60), 7_000_000)])
+    let part = paged(l, "/market/wallets/${mint.text()}/${who(60).text()},${who(3).text()}")
+    assert is_page(part) && at(part, "whole")? == "0" && near(many(part, "wallets.0.held")?, 7.0)
+    for path in ["buys", "sells", "bought", "paid", "paidUsd", "realizedUsd", "openUsd", "entryCap"] { assert at(part, "wallets.0.$path")? == "null" }
+    assert at(part, "wallets.0.part")? == "1" && at(part, "wallets.1.part")? == "1" && at(part, "wallets.1.buys")? == "1" && near(many(part, "wallets.1.paidUsd")?, 10.0) && at(part, "wallets.1.openUsd")? != "null"
+    assert paged(l, "/market/wallets/${mint.text()}") == "none" && paged(l, "/market/wallets/${who(98).text()}/${who(3).text()}") == "none" && paged(l, "/market/bundles/${who(98).text()}") == "none"
+}
+
+test "marks are for whoever still holds, and the line of holders is as long as we have looked" {
+    let (l, mint, place) = launch()
+    l.market.fund(who(7), who(50), 1_000_000_000, 1_799_999_000, 900)
+    l.market.fund(who(8), who(50), 1_000_000_000, 1_799_000_000, 100)
+    l.begins(1400)
+    l.goes(4, 6, 100, [who(3)], 0, [sold(mint, who(3), 1_000_000_000_000, 80_000_000)], [loses(mint, who(3), 1_000_000_000_000)])
+    l.market.group_up()
+    let marks = paged(l, "/market/marks/${mint.text()}")
+    assert is_page(marks) && at(marks, "seen.bundle")? == "1" && at(marks, "bundled.count")? == "3" && at(marks, "fresh")? == "{\"count\":1,\"wallets\":[\"${who(7).text()}\"]}" && at(marks, "early.count")? == "6"
+    for (n, one) in [(0u64, who(2)), (1u64, who(4)), (2u64, who(5))] { assert at(marks, "bundled.wallets.$n")? == one.text() }
+    // Whoever was there at the launch knows who bought it together, whatever happens later. If something of that is missing nobody can say that no one did.
+    let kept = std.mem.take(mut l.market.coins[place].groups)
+    l.market.coins[place].holes.push(CoinHole { from: 1_800_000_300, to: 1_800_000_310, price: 0.0, pool: 0.0 })
+    let late = paged(l, "/market/marks/${mint.text()}")
+    assert at(late, "seen")? == "{\"tx\":1,\"bundle\":1,\"slot\":1}" && at(late, "bundled")? == "{\"count\":0,\"wallets\":[]}"
+    l.market.coins[place].holes[0].from = 1_800_000_030
+    let soon = paged(l, "/market/marks/${mint.text()}")
+    assert at(soon, "seen")? == "{\"tx\":0,\"bundle\":0,\"slot\":0}" && at(soon, "bundled")? == "{\"count\":null,\"wallets\":[]}"
+    l.market.coins[place].holes = []
+    l.market.coins[place].groups = move kept
+    assert at(paged(l, "/market/marks/${mint.text()}"), "bundled.count")? == "3"
+    l.market.coins[place].groups = []
+    l.market.coins[place].whole = false
+    let none = paged(l, "/market/marks/${mint.text()}")
+    assert at(none, "bundled")? == "{\"count\":null,\"wallets\":[]}" && at(none, "early.count")? == "null"
+    l.market.coins[place].whole = true
+
+    let line = paged(l, "/market/line/${mint.text()}")
+    assert is_page(line) && at(line, "wide")? == "60" && at(line, "holders")? == "6" && long(line, "points")? == 2 && at(line, "points.0.1")? == "7" && at(line, "points.1")? == "[1800000360,6]" && at(line, "hour")? == "null" && at(line, "day")? == "null"
+    l.market.now += 4_000
+    let later = paged(l, "/market/line/${mint.text()}")
+    assert at(later, "hour")? == "6" && at(later, "day")? == "null"
+    l.market.coins[place].whole = false
+    let nobody = paged(l, "/market/line/${mint.text()}")
+    assert at(nobody, "holders")? == "null" && at(nobody, "points")? == "[]" && at(nobody, "hour")? == "null"
+}
+
+test "a line of holders that is too long keeps the last point of each stretch" {
+    let (l, mint, place) = launch()
+    let minutes: Vec<CoinBar> = []
+    for n in 0u32..3_100 {
+        minutes.push(CoinBar { at: 1_800_000_000 + n * 60, open: 1.0, high: 1.0, low: 1.0, close: 1.0, bought: 0.0, sold: 0.0, buys: 1, sells: 0, holders: n, pool: 0.0, rate: 0.0 })
+    }
+    l.market.coins[place].minutes = move minutes
+    l.market.coins[place].hours = [CoinBar { at: 1_799_996_400, open: 1.0, high: 1.0, low: 1.0, close: 1.0, bought: 0.0, sold: 0.0, buys: 1, sells: 0, holders: 77, pool: 0.0, rate: 0.0 }]
+    l.market.now = 1_800_000_000 + 3_100 * 60
+    let line = paged(l, "/market/line/${mint.text()}")
+    let last = long(line, "points")? - 1
+    assert is_page(line) && at(line, "wide")? == "180" && last < 1_500 && at(line, "points.0")? == "[1799996400,77]" && at(line, "points.$last.1")? == "3099" && at(line, "day")? == "1659" && at(line, "hour")? == "3039"
+}
+
+test "whoever asks for one wallet's trades hears since when they are all there" {
+    let (l, mint, place) = launch()
+    assert paged(l, "/market/trader/${mint.text()}/${who(3).text()}").contains("\"from\":1800000000,\"trades\":[[") && !paged(l, "/market/trades/${mint.text()}").contains("\"from\"")
+    l.market.coins[place].trades = []
+    assert paged(l, "/market/trader/${mint.text()}/${who(3).text()}").contains("\"from\":null,\"trades\":[]")
+}
+
+test "Mayhem's agent is no holder, no sniper and in no bundle, however much it was given" {
+    // Nobody has a key to it: it is what Mayhem gets for these words.
+    assert derived(std.bytes.of_str("sol-vault"), MAYHEM) == MAYHEM_AGENT && !is_point(false, MAYHEM_AGENT.bytes)
+    let l = calm_live()
+    let (mint, maker) = (who(1), who(2))
+    l.begins(1000)
+    l.goes(5, 1, 100, [maker, mint], 0, [birth_named(mint, maker, "Goat", "GOAT", "https://example.com/goat.json", true)], [has(mint, MAYHEM_AGENT, 0, 1_000_000_000_000_000)])
+    // It buys behind the launch, on the same hash as somebody else.
+    l.goes(6, 1, 100, [who(3)], 0, [bought(mint, MAYHEM_AGENT, 2_000_000_000_000, 50_000_000)], [has(mint, MAYHEM_AGENT, 1_000_000_000_000_000, 1_002_000_000_000_000)])
+    l.buys(7, 1, 100, who(4), mint, 0)
+    l.market.group_up()
+    let place = l.market.find(mint) ?? NO_PLACE
+    let c: view Coin = l.market.coins[place]
+    assert c.traded == 2 && c.holders == 1 && c.groups.len() == 1 && c.groups[0].kind == GROUP_SLOT && c.groups[0].of == 1
+    let row = cells(l, mint)
+    // One holder, who has a thousandth of the billion that pump.fun makes. The agent's own billion is not among it.
+    assert row[8] == "1" && near(figure(row[9]), figure(row[11])) && figure(row[9]) < 0.11 && row[19] == "1"
+    assert paged(l, "/market/holders/${mint.text()}").contains("[\"${MAYHEM_AGENT.text()}\",3,1002000000.0,") && paged(l, "/market/holders/${mint.text()}").contains(",null,\"Mayhem agent\"]")
+    assert !paged(l, "/market/bundles/${mint.text()}").contains(MAYHEM_AGENT.text()) && !paged(l, "/market/traders/${mint.text()}").contains(MAYHEM_AGENT.text())
+}

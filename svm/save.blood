@@ -11,7 +11,8 @@ priv const SAVE_VERSION_V3: u32 = 3
 priv const SAVE_VERSION_V4: u32 = 4
 priv const SAVE_VERSION_V5: u32 = 5
 priv const SAVE_VERSION_V6: u32 = 6
-priv const SAVE_VERSION: u32 = 7
+priv const SAVE_VERSION_V7: u32 = 7
+priv const SAVE_VERSION: u32 = 8
 priv const SAVE_NAME_MAX: u64 = 64
 priv const SAVE_SYMBOL_MAX: u64 = 24
 priv const SAVE_URI_MAX: u64 = 300
@@ -25,10 +26,20 @@ priv const SAVE_COIN_MIN_BYTES_V2: u64 = 299
 priv const SAVE_COIN_MIN_BYTES: u64 = 303
 priv const SAVE_BAR_BYTES: u64 = 48
 priv const SAVE_WALLET_BYTES_V2: u64 = 73
-priv const SAVE_WALLET_BYTES: u64 = 89
+priv const SAVE_WALLET_BYTES_V3: u64 = 89
+priv const SAVE_WALLET_BYTES: u64 = 107
 priv const SAVE_TRADE_BYTES_V3: u64 = 89
 priv const SAVE_TRADE_BYTES: u64 = 92
-priv const SAVE_TRANSFER_BYTES: u64 = 24
+priv const SAVE_TRANSFER_BYTES_V3: u64 = 24
+priv const SAVE_TRANSFER_BYTES: u64 = 96
+/// Since v8 every coin tells behind its transfers who bought it together and what its trades have cost: 94 bytes, 149 for a group, 96 for each of its
+/// transactions and 17 for each of its purchases, 124 for somebody who has paid for another one, and 120 for SOL that went on after a sale.
+priv const SAVE_TOGETHER_BYTES: u64 = 94
+priv const SAVE_GROUP_BYTES: u64 = 149
+priv const SAVE_GROUP_TX_BYTES: u64 = 96
+priv const SAVE_GROUP_BUY_BYTES: u64 = 17
+priv const SAVE_PAID_BYTES: u64 = 124
+priv const SAVE_SEND_BYTES: u64 = 120
 priv const SAVE_VENUE_MIN_BYTES: u64 = 229
 priv const SAVE_VENUE_HOUR_BYTES: u64 = 28
 /// Kinds of pools up to this number are read, also those that only a later engine understands. In this one they stay as they are and make no price.
@@ -76,6 +87,7 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
         cap += less(c.wallets.len(), m.coin_wallets_max) * SAVE_WALLET_BYTES
         cap += less(c.trades.len(), m.coin_trades_max) * SAVE_TRADE_BYTES
         cap += less(c.transfers.len(), m.coin_transfers_max) * SAVE_TRANSFER_BYTES
+        cap += c.together_bytes()
         cap += SAVE_TRUTH_COIN_BYTES + c.holes.len() * SAVE_HOLE_BYTES
     }
     for i in 0..venues_count {
@@ -184,19 +196,19 @@ priv fn load_truth(mut r: std.bytes.Reader, mut m: Market) -> Option<()> {
     .Some(())
 }
 
-/// Restores a market from a binary snapshot (v1-v7) under standard container caps.
+/// Restores a market from a binary snapshot (v1 to v8) under standard container caps.
 fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> {
     Market.restore_with(bytes, secret, Scale.standard())
 }
 
-/// Restores a market from a binary snapshot (v1 to v7) honoring `scale` caps, rebuilding all hash indexes cleanly. What lies in the folder beside the
+/// Restores a market from a binary snapshot (v1 to v8) honoring `scale` caps, rebuilding all hash indexes cleanly. What lies in the folder beside the
 /// file is not read yet: that is what `ColdFiles.open` does.
 /// Returns `.None` on any truncated, malformed, or out-of-bounds input. Nothing in it is followed: every price is as old as the file, or older.
 pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale) -> Option<Market> {
     let r = std.bytes.Reader.new(bytes)
     if !std.bytes.eq(r.take(8)?, SAVE_MAGIC) { return .None }
     let version = r.u32_le()?
-    if version != SAVE_VERSION_V1 && version != SAVE_VERSION_V2 && version != SAVE_VERSION_V3 && version != SAVE_VERSION_V4 && version != SAVE_VERSION_V5 && version != SAVE_VERSION_V6 && version != SAVE_VERSION { return .None }
+    if version < SAVE_VERSION_V1 || version > SAVE_VERSION { return .None }
 
     let since = r.u64_le()?
     let now = r.u64_le()?
@@ -208,7 +220,7 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
     if !sol.is_finite() || sol < 0.0 { return .None }
     if since > SAVE_U64_MAX || now > SAVE_U64_MAX || slot > SAVE_U64_MAX || sol_at > SAVE_U64_MAX { return .None }
 
-    let files: Vec<ColdFile> = if version >= SAVE_VERSION { load_cold(mut r)? } else { [] }
+    let files: Vec<ColdFile> = if version >= SAVE_VERSION_V7 { load_cold(mut r)? } else { [] }
     let far = files.len() > 0
     let makers_max = scale.coins_max * 2
     let makers_len = r.u32_le()?.to_u64()
@@ -248,7 +260,7 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
     let m = Market {
         coins: move coins, index: move index, spots: move spots, makers: move makers, secret,
         slot, now, sol, sol_at, since, made, trades, quotes: move quotes, venues: move venues, funders: move funders,
-        explorer: Explorer.new(secret), cold: Cold.new(secret),
+        explorer: Explorer.new(secret), cold: Cold.new(secret), notes: Notes.new(secret),
     }
     m.cold.files = move files
     if version >= SAVE_VERSION_V6 { load_truth(mut r, mut m)? } else {
@@ -258,6 +270,13 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
     if r.remaining() != 0 { return .None }
     m.apply_scale(scale)
     for i in 0..m.coins.len() { m.count_holders(i) }
+    for i in 0..m.funders.ring.len() { m.cold.kid(m.funders.ring[i].funder) }
+    for i in 0..m.coins.len() {
+        for k in 0..m.coins[i].paid.len() {
+            let one = m.coins[i].paid[k]
+            if one.payer != m.coins[i].maker { m.count_served(one.payer, m.coins[i].wallets[one.who.to_u64()].key, m.coins[i].mint) }
+        }
+    }
     .Some(move m)
 }
 
@@ -313,6 +332,11 @@ priv fn save_wallets(mut out: std.bytes.Bytes, wallets: [CoinWallet], most: u64)
         out.push_byte(if w.early { 1 } else { 0 })
         out.push_u64_le(w.first_slot)
         out.push_u64_le(w.received)
+        out.push_byte(w.spot)
+        out.push_u32_le(w.paid.to_bits())
+        out.push_u32_le(w.got.to_bits())
+        out.push_byte(w.origin)
+        out.push_u64_le(w.gave)
     }
 }
 
@@ -325,6 +349,67 @@ priv fn save_transfers(mut out: std.bytes.Bytes, transfers: [CoinTransfer], most
         out.push_u32_le(tr.to)
         out.push_u64_le(tr.amount)
         out.push_u64_le(tr.slot)
+        out.push_u32_le(tr.times)
+        out.push_u32_le(tr.at)
+        out.push_bytes(tr.seal)
+    }
+}
+
+/// How much `save_together` writes.
+pub fn Coin.together_bytes(c: Coin) -> u64 {
+    let out = SAVE_TOGETHER_BYTES + c.paid.len() * SAVE_PAID_BYTES + c.sends.len() * SAVE_SEND_BYTES
+    for i in 0..c.groups.len() { out += SAVE_GROUP_BYTES + c.groups[i].seals.len() * SAVE_GROUP_TX_BYTES + c.groups[i].buys.len() * SAVE_GROUP_BUY_BYTES }
+    out
+}
+
+/// Who bought a coin together, who paid for whom, and what its trades have cost.
+priv fn save_together(mut out: std.bytes.Bytes, c: Coin) {
+    out.push_u64_le(c.fees)
+    out.push_byte(if c.noted { 1 } else { 0 })
+    out.push_u32_le(c.missed)
+    out.push_u32_le(c.born_place)
+    out.push_bytes(c.born_seal)
+    out.push_u32_le(c.forgotten)
+    out.push_byte(c.groups.len().to_u8())
+    for i in 0..c.groups.len() {
+        let g: view CoinGroup = c.groups[i]
+        out.push_byte(g.kind)
+        out.push_byte(if g.near { 1 } else { 0 })
+        out.push_u64_le(g.slot)
+        for one in [g.at, g.place, g.txs, g.tips, g.of, g.coins.to_bits(), g.money.to_bits(), g.dollars.to_bits()] { out.push_u32_le(one) }
+        out.push_u64_le(g.tip)
+        out.push_byte(g.relay)
+        out.push_bytes(g.tip_seal)
+        out.push_bytes(g.tip_payer.bytes)
+        out.push_byte(g.seals.len().to_u8())
+        for k in 0..g.seals.len() {
+            out.push_bytes(g.seals[k])
+            out.push_bytes(g.payers[k].bytes)
+        }
+        out.push_byte(g.buys.len().to_u8())
+        for b in g.buys {
+            for one in [b.who, b.coins.to_bits(), b.money.to_bits(), b.dollars.to_bits()] { out.push_u32_le(one) }
+            out.push_byte(b.tx)
+        }
+    }
+    out.push_u32_le(c.paid.len().to_u32())
+    for one in c.paid {
+        out.push_bytes(one.payer.bytes)
+        out.push_u32_le(one.who)
+        out.push_u64_le(one.units)
+        out.push_u32_le(one.times)
+        out.push_u32_le(one.at)
+        out.push_u64_le(one.slot)
+        out.push_bytes(one.seal)
+    }
+    out.push_u32_le(c.sends.len().to_u32())
+    for one in c.sends {
+        out.push_u32_le(one.from)
+        out.push_bytes(one.to.bytes)
+        out.push_u64_le(one.lamports)
+        out.push_u32_le(one.at)
+        out.push_u64_le(one.slot)
+        out.push_bytes(one.seal)
     }
 }
 
@@ -395,6 +480,7 @@ priv fn save_coin(
     save_wallets(mut out, c.wallets, wallets_max)
     save_trades(mut out, c.trades, trades_max)
     save_transfers(mut out, c.transfers, transfers_max)
+    save_together(mut out, c)
 }
 
 priv fn load_bool(mut r: std.bytes.Reader) -> Option<bool> {
@@ -441,7 +527,7 @@ priv fn load_bars(mut r: std.bytes.Reader, most: u64) -> Option<Vec<CoinBar>> {
 
 priv fn load_wallets(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u32, wallets_max: u64) -> Option<(Vec<CoinWallet>, std.SecureMap<Key, u32>)> {
     let count = r.u32_le()?.to_u64()
-    let wallet_bytes = if version >= SAVE_VERSION_V3 { SAVE_WALLET_BYTES } else { SAVE_WALLET_BYTES_V2 }
+    let wallet_bytes = if version >= SAVE_VERSION { SAVE_WALLET_BYTES } else if version >= SAVE_VERSION_V3 { SAVE_WALLET_BYTES_V3 } else { SAVE_WALLET_BYTES_V2 }
     if count > wallets_max || r.remaining() < count * wallet_bytes { return .None }
     let wallets = Vec.with_capacity<CoinWallet>(count)
     let who = std.SecureMap.with_key_and_capacity<Key, u32>(secret, count)
@@ -460,14 +546,30 @@ priv fn load_wallets(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version
         let (first_slot, received) = if version >= SAVE_VERSION_V3 { (r.u64_le()?, r.u64_le()?) } else { (0u64, 0u64) }
         if first_slot > SAVE_U64_MAX || buys > std.u32.MAX - sells || who.contains(k) { return .None }
         who.insert(k, i.to_u32())
-        wallets.push(CoinWallet { key: k, amount, bought, sold, coins_bought, coins_sold, buys, sells, first, last, early, first_slot, received })
+        let w = CoinWallet { key: k, amount, bought, sold, coins_bought, coins_sold, buys, sells, first, last, early, first_slot, received }
+        if version >= SAVE_VERSION {
+            w.spot = r.u8()?
+            w.paid = std.f32.from_bits(r.u32_le()?)
+            w.got = std.f32.from_bits(r.u32_le()?)
+            w.origin = r.u8()?
+            w.gave = r.u64_le()?
+            if w.spot > SPOT_AGENT || w.origin.to_u64() >= ORIGIN_COUNT { return .None }
+        }
+        wallets.push(w)
     }
     .Some((move wallets, move who))
 }
 
-priv fn load_transfers(mut r: std.bytes.Reader, wallets_len: u64, transfers_max: u64) -> Option<Vec<CoinTransfer>> {
+priv fn load_seal(mut r: std.bytes.Reader) -> Option<[u8; 64]> {
+    let raw = r.take(64)?
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv fn load_transfers(mut r: std.bytes.Reader, wallets_len: u64, version: u32, transfers_max: u64) -> Option<Vec<CoinTransfer>> {
     let count = r.u32_le()?.to_u64()
-    if count > transfers_max || r.remaining() < count * SAVE_TRANSFER_BYTES { return .None }
+    if count > transfers_max || r.remaining() < count * (if version >= SAVE_VERSION { SAVE_TRANSFER_BYTES } else { SAVE_TRANSFER_BYTES_V3 }) { return .None }
     let out = Vec.with_capacity<CoinTransfer>(count)
     for _ in 0..count {
         let from = r.u32_le()?
@@ -475,9 +577,99 @@ priv fn load_transfers(mut r: std.bytes.Reader, wallets_len: u64, transfers_max:
         let amount = r.u64_le()?
         let slot = r.u64_le()?
         if from.to_u64() >= wallets_len || to.to_u64() >= wallets_len || slot > SAVE_U64_MAX { return .None }
-        out.push(CoinTransfer { from, to, amount, slot })
+        let one = CoinTransfer { from, to, amount, slot }
+        if version >= SAVE_VERSION {
+            one.times = r.u32_le()?
+            one.at = r.u32_le()?
+            one.seal = load_seal(mut r)?
+        }
+        out.push(one)
     }
     .Some(move out)
+}
+
+/// Reads what `save_together` wrote. `.None` if something in it cannot be.
+priv fn load_together(mut r: std.bytes.Reader, mut c: Coin) -> Option<()> {
+    let wallets = c.wallets.len()
+    c.fees = r.u64_le()?
+    c.noted = load_bool(mut r)?
+    c.missed = r.u32_le()?
+    c.born_place = r.u32_le()?
+    c.born_seal = load_seal(mut r)?
+    c.forgotten = r.u32_le()?
+    let many = r.u8()?.to_u64()
+    if many > GROUPS_MOST * 3 { return .None }
+    for _ in 0..many { c.groups.push(load_group(mut r, wallets)?) }
+    let paid = r.u32_le()?.to_u64()
+    if paid > PAID_MOST || r.remaining() < paid * SAVE_PAID_BYTES { return .None }
+    for _ in 0..paid {
+        let one = CoinPaid { payer: key_at(r.take(32)?, 0), who: r.u32_le()?, units: r.u64_le()?, times: r.u32_le()?, at: r.u32_le()?, slot: r.u64_le()?, seal: load_seal(mut r)? }
+        if one.who.to_u64() >= wallets || one.slot > SAVE_U64_MAX { return .None }
+        c.paid.push(one)
+    }
+    let sends = r.u32_le()?.to_u64()
+    if sends > SENDS_MOST || r.remaining() < sends * SAVE_SEND_BYTES { return .None }
+    for _ in 0..sends {
+        let one = CoinSend { from: r.u32_le()?, to: key_at(r.take(32)?, 0), lamports: r.u64_le()?, at: r.u32_le()?, slot: r.u64_le()?, seal: load_seal(mut r)? }
+        if one.from.to_u64() >= wallets || one.slot > SAVE_U64_MAX { return .None }
+        c.sends.push(one)
+    }
+    .Some(())
+}
+
+priv fn load_group(mut r: std.bytes.Reader, wallets: u64) -> Option<CoinGroup> {
+    let kind = r.u8()?
+    let near = load_bool(mut r)?
+    let slot = r.u64_le()?
+    let g = CoinGroup { kind, near, slot, at: r.u32_le()?, place: r.u32_le()? }
+    if kind < GROUP_TX || kind > GROUP_SLOT || slot > SAVE_U64_MAX { return .None }
+    g.txs = r.u32_le()?
+    g.tips = r.u32_le()?
+    g.of = r.u32_le()?
+    g.coins = std.f32.from_bits(r.u32_le()?)
+    g.money = std.f32.from_bits(r.u32_le()?)
+    g.dollars = std.f32.from_bits(r.u32_le()?)
+    g.tip = r.u64_le()?
+    g.relay = r.u8()?
+    g.tip_seal = load_seal(mut r)?
+    g.tip_payer = key_at(r.take(32)?, 0)
+    let txs = r.u8()?.to_u64()
+    if txs > GROUP_ROWS || r.remaining() < txs * SAVE_GROUP_TX_BYTES { return .None }
+    for _ in 0..txs { g.seals.push(load_seal(mut r)?); g.payers.push(key_at(r.take(32)?, 0)) }
+    let buys = r.u8()?.to_u64()
+    if buys > GROUP_ROWS || r.remaining() < buys * SAVE_GROUP_BUY_BYTES { return .None }
+    for _ in 0..buys {
+        let one = GroupBuy { who: r.u32_le()?, coins: std.f32.from_bits(r.u32_le()?), money: std.f32.from_bits(r.u32_le()?), dollars: std.f32.from_bits(r.u32_le()?), tx: r.u8()? }
+        if one.who.to_u64() >= wallets || one.tx.to_u64() >= txs { return .None }
+        g.buys.push(one)
+    }
+    .Some(move g)
+}
+
+/// Out of a file from before we wrote it down: what each wallet has paid and got, its terminal, and how many coins it has sent on. That is known if all of
+/// its trades are still there, and if no transfer is missing.
+priv fn Coin.learn_paid(mut c: Coin, transfers_max: u64) {
+    let trades: Vec<u32> = Vec.filled(c.wallets.len(), 0u32)
+    for i in 0..c.trades.len() {
+        let t = c.trades[i]
+        if t.who.to_u64() >= c.wallets.len() { continue }
+        let who = t.who.to_u64()
+        trades[who] += 1
+        if t.buy { c.wallets[who].paid += t.money } else { c.wallets[who].got += t.money }
+        if t.origin != ORIGIN_NONE { c.wallets[who].origin = t.origin }
+    }
+    let full = c.transfers.len() >= transfers_max
+    for i in 0..c.wallets.len() {
+        if full { c.wallets[i].gave = std.u64.MAX }
+        if trades[i] == c.wallets[i].buys + c.wallets[i].sells { continue }
+        c.wallets[i].paid = std.f32.NAN
+        c.wallets[i].got = std.f32.NAN
+    }
+    if full { return }
+    for i in 0..c.transfers.len() {
+        let from = c.transfers[i].from.to_u64()
+        c.wallets[from].gave = less(add_sat_u64(c.wallets[from].gave, c.transfers[i].amount), std.u64.MAX - 1)
+    }
 }
 
 priv fn load_trades(mut r: std.bytes.Reader, wallets_len: u64, version: u32, trades_max: u64) -> Option<Vec<CoinTrade>> {
@@ -542,7 +734,7 @@ priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u
     let hours = load_bars(mut r, scale.coin_hours_max)?
     let (wallets, who) = load_wallets(mut r, secret, version, scale.coin_wallets_max)?
     let trades = load_trades(mut r, wallets.len(), version, scale.coin_trades_max)?
-    let transfers = if version >= SAVE_VERSION_V3 { load_transfers(mut r, wallets.len(), scale.coin_transfers_max)? } else { [] }
+    let transfers = if version >= SAVE_VERSION_V3 { load_transfers(mut r, wallets.len(), version, scale.coin_transfers_max)? } else { [] }
     if traded < trades.len() { return .None }
     let c = Coin {
         mint, name: move name, symbol: move symbol, uri: move uri, maker, made, slot, quote, small, quote_small, supply,
@@ -553,6 +745,7 @@ priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u
         real: if curve != SYSTEM && pool is .None { real_of(inside, imagined, quote, quote_small, mayhem) } else { -1.0 },
     }
     if c.parts.len() > 0 { c.ask_unit() }
+    if version >= SAVE_VERSION { load_together(mut r, mut c)? } else { c.learn_paid(scale.coin_transfers_max) }
     .Some(move c)
 }
 

@@ -14,6 +14,10 @@
 ///   /market/pools/MINT                    every known pool across pump.fun, PumpSwap, Raydium, and Meteora, deepest first
 ///   /market/maker/WALLET                  summary and top coins launched by a maker wallet
 ///   /market/forensics/MINT                wallet first slots, direct transfers, and forensics data
+///   /market/bundles/MINT                  who bought it together, with proofs, and what is known about those wallets (`deep.blood`)
+///   /market/wallets/MINT/WALLET,WALLET    the same about up to a hundred wallets
+///   /market/marks/MINT                    who of the holders came first, bought together with others, or came with a new wallet
+///   /market/line/MINT                     how many holders there were, minute by minute
 ///   /market/explorer/overview             recent blocks, transactions, and SOL fundings newest-first
 ///   /market/explorer/block/SLOT           single block summary and its transactions
 ///   /market/explorer/tx/SIG               single recent transaction detail from the 20,000-tx ring
@@ -79,6 +83,10 @@ pub fn Market.page(m: Market, store: Store, path: [u8]) -> Option<Vec<u8>> {
     let place = m.find(page_key(parts[2])?)?
     if what.eq(b"about") { return .Some(m.page_about(place)) }
     if what.eq(b"forensics") { return .Some(m.page_forensics(store, place)) }
+    if what.eq(b"bundles") { return .Some(m.page_bundles(store, place)) }
+    if what.eq(b"marks") { return .Some(m.page_marks(store, place)) }
+    if what.eq(b"line") { return .Some(m.page_line(store, place)) }
+    if what.eq(b"wallets") && parts.len() > 3 { return .Some(m.page_deep(store, place, page_keys(parts[3]))) }
     if what.eq(b"holders") { return .Some(m.page_wallets(store, place, true)) }
     if what.eq(b"traders") { return .Some(m.page_wallets(store, place, false)) }
     if what.eq(b"trades") {
@@ -98,7 +106,12 @@ pub fn page_mints(path: [u8]) -> Vec<Key> {
     let out: Vec<Key> = []
     let parts = page_parts(path)
     if parts.len() < 3 || !parts[0].view_of().eq(b"market") { return out }
-    let list: [u8] = parts[2]
+    page_keys(parts[2])
+}
+
+/// The addresses in a list with commas, as many as a page tells of.
+priv fn page_keys(list: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
     let from: u64 = 0
     for i in 0..list.len() + 1 {
         if i < list.len() && list[i] != ',' { continue }
@@ -208,7 +221,7 @@ priv fn page_change(was: f64, now: f64) -> f64 { if was > 0.0 { (now / was - 1.0
 priv fn page_share(part: u64, all: u64) -> f64 { if all == 0 { 0.0 } else { std.f64.min(part.to_f64() / all.to_f64() * 100.0, 100.0) } }
 
 /// How many of a coin there are now.
-priv fn Coin.count(c: Coin, store: Store) -> u64 {
+fn Coin.count(c: Coin, store: Store) -> u64 {
     let place = store.place(c.mint)
     if place != NO_PLACE && store.kept[place].account.data.len() >= 44 { return std.bytes.load_u64_le(store.kept[place].account.data, 36) }
     c.supply
@@ -318,7 +331,7 @@ priv fn Market.page_old(m: Market, store: Store) -> Vec<u8> {
 }
 
 /// What every page of one coin says about how much we know of it.
-priv fn Market.push_whole(m: Market, place: u64, mut out: std.bytes.Bytes) {
+fn Market.push_whole(m: Market, place: u64, mut out: std.bytes.Bytes) {
     let c: view Coin = m.coins[place]
     out.push_str(if c.whole { ",\"whole\":1" } else { ",\"whole\":0" })
     let (at, slot) = m.true_at(place)
@@ -366,7 +379,9 @@ priv fn Market.page_rows(m: Market, store: Store, places: [u64]) -> Vec<u8> {
 /// when it bonded, its pool, what it trades against, its maker, how many he made and how many of them bonded, mayhem or not, when it
 /// was last traded. Then for each stretch of time what happened in it. At last when its price was last true and in which slot, since when we have seen
 /// every trade, 0 if since it was made or since we began, 1 if what all of it is worth at that price says nothing and must not be shown, and where it was
-/// made: 0 pump.fun, 1 Meteora DBC, 2 Raydium LaunchLab. Prices, and whatever is reckoned from them, are null if they are none of now.
+/// made: 0 pump.fun, 1 Meteora DBC, 2 Raydium LaunchLab. Then the SOL that all transactions which traded it have cost, with the tips; null if we have not
+/// seen the first of them or have missed more than a hundredth of the time since. Prices, and whatever is reckoned from them, are null if they are none of
+/// now.
 priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.Bytes) {
     let c: view Coin = m.coins[place]
     let rate = m.rate(c.quote)
@@ -396,7 +411,8 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     }
     page_count(mut out, c.bonded)
     out.push_byte(',')
-    match c.pool { .Some(pool) => page_quoted(mut out, pool.text()), .None => out.push_str("null") }
+    // Where nothing lies in its own pool, nobody has any use for that address.
+    match c.pool { .Some(pool) => page_quoted(mut out, (if c.lead != SYSTEM && c.is_bare() { c.lead } else { pool }).text()), .None => out.push_str("null") }
     out.push_byte(',')
     if c.quote == WRAPPED { out.push_str("null") } else { page_quoted(mut out, c.quote.text()) }
     out.push_byte(',')
@@ -426,6 +442,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_count(mut out, if c.holes.len() > 0 { c.holes[c.holes.len() - 1].to.to_u64() } else { 0 })
     page_count(mut out, if m.is_hollow(store, place) { 1 } else { 0 })
     page_count(mut out, c.pad().to_u64())
+    page_next(mut out, if c.fees != std.u64.MAX && c.nearly_whole(m.now) { c.fees.to_f64() / 1_000_000_000.0 } else { std.f64.NAN })
     out.push_byte(']')
 }
 
@@ -570,6 +587,7 @@ priv fn Market.page_trades(m: Market, place: u64, before: u64, who: Option<Key>)
     let c: view Coin = m.coins[place]
     let out = m.page_head()
     m.push_whole(place, mut out)
+    if who is .Some(_) { deep_time(mut out, "from", if c.trades.len() > 0 { c.trades[0].at.to_u64() } else { 0 }) }
     out.push_str(",\"trades\":[")
     let first = c.traded - c.trades.len()
     let i = if before <= first { 0 } else { less(before - first, c.trades.len()) }
@@ -629,7 +647,8 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
         first = false
         out.push_byte('[')
         page_quoted(mut out, w.key.text())
-        page_count(mut out, w.spot.to_u64())
+        // For whoever reads the page an agent is a lock with a name of its own.
+        page_count(mut out, less(w.spot.to_u64(), SPOT_LOCK.to_u64()))
         page_next(mut out, w.amount.to_f64() / c.small)
         page_next(mut out, w.bought.to_f64())
         page_next(mut out, w.sold.to_f64())
@@ -782,7 +801,7 @@ priv fn Market.page_pools(m: Market, store: Store, mint: Key) -> Option<Vec<u8>>
     let own: Option<Key> = .None
     if m.find(mint) is .Some(place) {
         let c: view Coin = m.coins[place]
-        if c.curve != SYSTEM {
+        if c.curve != SYSTEM && !(c.lead != SYSTEM && c.is_bare()) {
             let rate = m.rate(c.quote)
             let old = m.is_old(place)
             let liq = if !old && rate > 0.0 && c.money() > 0.0 { c.money() * rate * 2.0 } else { 0.0 }

@@ -387,3 +387,117 @@ test "the longest stretches without us are kept" {
     for one in holes { assert one.1 - one.0 != (100 - (HOLES_MOST - 1)).to_u32() }
     assert holes[HOLES_MOST - 1].1 - holes[HOLES_MOST - 1].0 == 300
 }
+
+/// The chain says that a coin has no pool of its own.
+priv fn no_pool(mut store: Store, mint: Key) {
+    let pool = pool_of(mint, WRAPPED)
+    for one in [pool, purse_of(pool, mint, TOKEN_2022), purse_of(pool, WRAPPED, TOKEN)] {
+        store.put_empty_at(one, 10_000)
+        store.prove(one, 10_000)
+    }
+}
+
+test "a coin whose own pool is empty costs what the deepest pool elsewhere says, after a start as well" {
+    let (dear, root) = (PRICE_GROWN * 1.5, root_of(PRICE_GROWN * 1.5))
+    // More than its own pool had, or less.
+    for money in [500 * SOL, 40 * SOL] {
+        let (l, mint, place) = grown_coin()
+        for _ in 0..2 {
+            l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, money))
+            l.market.now += 60
+        }
+        l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, money))
+        assert (l.market.coins[place].lead == who(60)) == (money > 85 * SOL)
+        let saved = l.market.snapshot()
+        // Its own pool was never made, like those of the oldest coins, or somebody has taken everything out. The chain tells of it first, or of the other one.
+        for one in [(true, true), (true, false), (false, true), (false, false)] {
+            let (never, first) = one
+            let next = calm_live()
+            assert next.load_market(saved)
+            let _ = next.take(empty_block_frame(10_000, 9_999, 1_800_003_600_000, who(9)))
+            next.market.sol = 100.0
+            next.market.sol_at = next.market.now
+            let at = next.market.find(mint) ?? NO_PLACE
+            assert at != NO_PLACE && next.market.is_old(at) && cells(next, mint)[4] == "null"
+            put_spl_mint(mut next.bank.store, mint, 1_000_000_000_000_000, 6)
+            for own in [first, !first] {
+                if own {
+                    if never { no_pool(mut next.bank.store, mint) } else { put_pool(mut next.bank.store, mint, 0, 0) }
+                    let _ = next.confirm(at)
+                } else {
+                    put_side(mut next.bank.store, 60, mint, root, (100_000_000_000_000, money))
+                    next.market.meet_venues(next.bank.store)
+                }
+            }
+            // Nobody has traded since, neither here nor there.
+            let c: view Coin = next.market.coins[at]
+            assert c.followed && c.lead == who(60) && near(c.price, dear) && c.inside == 0.0 && c.counted && !next.market.is_old(at)
+            assert near(figure(cells(next, mint)[4]), dear * 100.0) && near(figure(cells(next, mint)[7]), money.to_f64() / SOL.to_f64() * 100.0)
+            // The page names the pool that there is, and no other one.
+            assert cells(next, mint)[14] == "\"${who(60).text()}\""
+            let pools = paged(next, "/market/pools/${mint.text()}")
+            assert pools.contains(who(60).text()) && !pools.contains(pool_of(mint, WRAPPED).text())
+            let had = next.market.coins[at].traded
+            next.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, money))
+            assert next.market.coins[at].traded == had + 1
+            // When the money leaves that one as well, nobody knows any more what the coin costs.
+            put_side(mut next.bank.store, 60, mint, root, (1_000_000, SOL))
+            next.market.hear_venues(next.bank.store, [who(9), METEORA_DAMM, who(60)], [], [5; 64])
+            assert next.market.coins[at].lead == SYSTEM && !next.market.coins[at].followed
+            next.market.now += PRICE_FRESH
+            assert next.market.is_old(at) && cells(next, mint)[4] == "null"
+        }
+    }
+}
+
+test "a coin whose own pool is empty comes back as soon as money has stayed in another one for a minute" {
+    let (l, mint, place) = grown_coin()
+    no_pool(mut l.bank.store, mint)
+    assert !l.confirm(place) && !l.market.coins[place].followed
+    l.market.now += PRICE_FRESH
+    assert l.market.is_old(place)
+    l.side_swap(60, mint, root_of(PRICE_GROWN * 1.5), true, (1_000_000_000, 637_500), (100_000_000_000_000, 40 * SOL))
+    assert l.market.is_old(place)
+    l.market.now += 60
+    l.market.rejoin_all()
+    assert l.market.coins[place].followed && l.market.coins[place].lead == who(60) && near(l.market.coins[place].price, PRICE_GROWN * 1.5)
+    let had = l.market.coins[place].traded
+    l.side_swap(60, mint, root_of(PRICE_GROWN * 1.5), true, (1_000_000_000, 637_500), (100_000_000_000_000, 40 * SOL))
+    assert l.market.coins[place].traded == had + 1
+}
+
+test "when everything is taken out of a coin's own pool the next deepest one makes its price at once" {
+    let (l, mint, place) = grown_coin()
+    let root = root_of(PRICE_GROWN * 1.1)
+    for _ in 0..2 {
+        l.side_swap(60, mint, root, true, (1_000_000_000, 467_500), (100_000_000_000_000, 40 * SOL))
+        l.market.now += 60
+    }
+    assert l.market.coins[place].lead == SYSTEM && near(l.market.coins[place].price, PRICE_GROWN)
+    put_pool(mut l.bank.store, mint, 0, 0)
+    assert l.confirm(place) && l.market.coins[place].lead == who(60) && near(l.market.coins[place].price, PRICE_GROWN * 1.1)
+    // If somebody fills it again, the deeper one makes the price.
+    put_pool(mut l.bank.store, mint, 200_000_000_000_000, 85 * SOL)
+    assert l.confirm(place) && near(l.market.coins[place].inside, 85.0)
+    l.side_swap(60, mint, root, true, (1_000_000_000, 467_500), (100_000_000_000_000, 40 * SOL))
+    assert l.market.coins[place].lead == SYSTEM && near(l.market.coins[place].price, PRICE_GROWN)
+
+    // Without another one nobody knows what the coin costs, until there is something in its own pool again.
+    let (l, mint, place) = grown_coin()
+    put_pool(mut l.bank.store, mint, 0, 0)
+    assert !l.confirm(place) && !l.market.coins[place].followed && near(l.market.coins[place].price, PRICE_GROWN)
+    l.market.now += PRICE_FRESH
+    assert l.market.is_old(place) && cells(l, mint)[4] == "null"
+    put_pool(mut l.bank.store, mint, 200_000_000_000_000, 85 * SOL)
+    assert l.confirm(place) && !l.market.is_old(place) && near(l.market.coins[place].price, PRICE_GROWN)
+}
+
+test "a coin whose curve is full costs what the curve says until somebody moves it" {
+    let (l, mint, place) = one_coin()
+    no_pool(mut l.bank.store, mint)
+    put_curve(mut l.bank.store, mint, 279_900_000_000_000, 115_000_000_000, true)
+    assert l.confirm(place) && l.market.coins[place].pool is .None && l.market.coins[place].followed && near(l.market.coins[place].price, 115.0 / 279_900_000.0)
+    put_curve(mut l.bank.store, mint, 0, 0, true)
+    put_pool(mut l.bank.store, mint, 206_900_000_000_000, 84_990_000_000)
+    assert l.confirm(place) && l.market.coins[place].pool == .Some(pool_of(mint, WRAPPED)) && near(l.market.coins[place].price, 84.99 / 206_900_000.0)
+}

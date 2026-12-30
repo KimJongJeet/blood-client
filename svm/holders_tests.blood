@@ -201,3 +201,32 @@ test "a coin that left its curve on Meteora while nobody was looking goes on in 
         assert cells(l, mint)[14] == "\"${pool.text()}\"" && cells(l, mint)[30] == "1"
     }
 }
+
+test "the pool of a coin from Meteora that somebody has touched keeps its price until the chain has told what happened to it" {
+    let l = calm_live()
+    let mint = who(70)
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    put_dbc_curve(mut l.bank.store, 80, mint, 300_000_000_000_000, 40 * SOL, root_of(0.000_000_2), false)
+    let (low, high) = if is_first(mint, WRAPPED) { (mint, WRAPPED) } else { (WRAPPED, mint) }
+    let pool = spot_address("pool", [DAMM_TERMS[6], high, low], METEORA_DAMM)
+    put_damm_at(mut l.bank.store, pool, 110, mint, 0.000_000_425, 85 * SOL, 1_799_999_500)
+    l.market.take_pads(l.bank.store)
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.coins[place].pool == .Some(pool) && l.market.coins[place].followed
+    // Nobody could run what was done to it.
+    l.bank.store.spoil(pool)
+    let keys: Vec<Key> = [who(9), METEORA_DAMM, pool]
+    assert l.market.in_pad_pool(l.bank.store, pool, keys, [], [5; 64], ORIGIN_EMPTY)
+    assert l.market.coins[place].followed && l.market.coins[place].open_at == l.market.now
+    l.market.now += PRICE_FRESH
+    assert !l.market.is_old(place) && cells(l, mint)[4] != "null"
+    put_damm_at(mut l.bank.store, pool, 110, mint, 0.000_000_425, 85 * SOL, 1_799_999_500)
+    assert l.confirm(place) && l.market.coins[place].open_at == 0
+    // Somebody has taken everything out of it, and that is sure.
+    put_spl_vault(mut l.bank.store, who(110), mint, KEEPERS[2].0, 0)
+    put_spl_vault(mut l.bank.store, who(111), WRAPPED, KEEPERS[2].0, 0)
+    assert l.market.in_pad_pool(l.bank.store, pool, keys, [], [6; 64], ORIGIN_EMPTY)
+    assert !l.market.coins[place].followed && l.market.coins[place].inside == 0.0
+}

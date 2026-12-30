@@ -1273,6 +1273,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         l.bank.tracker.sig_count += t.signers
         l.wrote(t, keys, writes, true, true)
         l.sign_off(seal, keys, writes, true, certain)
+        if !l.fill.deaf { l.market.landed(t, raw, keys, seal, 0, plain_tips(t, raw, keys), false) }
         return
     }
     l.count.ran += 1
@@ -1311,6 +1312,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     l.count.passed += 1
     if o.doubt { l.count.doubted += 1 }
     let (made_before, trades_before) = (l.market.made, l.market.trades)
+    l.market.landed(t, raw, keys, seal, o.fee, o.tips, want_coin || want_venue)
     l.market.births(l.bank.store, o.events)
     l.market.hold_in(l.bank.store, keys, o.holdings)
     for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
@@ -1319,6 +1321,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if want_venue {
         if plain { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) } else { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
     }
+    l.market.hand_over()
     l.meet(o.events)
     if want_coin || want_venue {
         l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc)

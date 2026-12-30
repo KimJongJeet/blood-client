@@ -26,8 +26,9 @@ pub struct Outcome {
     ends: Vec<u32> = []
     /// Whom its programs have called and what they returned, if the bank keeps logs, the way `results.blood` writes it.
     traced: Vec<u8> = []
-    /// What it has cost.
+    /// What it has cost, and what it gave those who bring transactions to the leader.
     fee: u64 = 0
+    tips: Tips = NO_TIPS
 }
 
 /// A token account before and after a transaction. One that was not there or is not there any more has nothing.
@@ -1560,6 +1561,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         }
         let holdings = if done { r.holdings() } else { [] }
         let origin = if done && (r.events.len() > 0 || holdings.len() > 0) { classify_run(r, t, holdings) } else { ORIGIN_EMPTY }
+        let tips = if done { r.tips() } else { NO_TIPS }
         let units = if ran { g.units - r.left } else { 0 }
         let traced = if b.logging { r.traced() } else { [] }
         let guessed = g.purses.len() > 0 || g.sums.len() > 0 || g.prices.len() > 0 || g.units != terms.units
@@ -1571,7 +1573,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         b.sync_tracker_lthash()
         return Outcome {
             refusal, units, events: if done { move r.events } else { [] }, holdings: move holdings,
-            doubt, origin, log: move r.log, ends: move r.ends, traced: move traced, fee,
+            doubt, origin, log: move r.log, ends: move r.ends, traced: move traced, fee, tips,
         }
     }
     unrun(.Unknown, true)

@@ -1,0 +1,584 @@
+/// Who bought a coin together. The engine runs all transactions in their order, so it sees what nobody can hide: several wallets that buy in one
+/// transaction, and transactions that came to the leader as one bundle. Those stand behind one another in the block, are built on the same recent hash and
+/// pay one tip. Every group keeps the signatures that prove it.
+///
+/// While a block is read, `Notes` takes down each transaction that went through and each trade in it. When the block is over, `Market.group_up` finds the
+/// groups. It also adds up what the transactions that traded a coin have cost.
+namespace svm
+
+/// What ties the wallets of a group. `GROUP_TX`: they bought in one transaction. `GROUP_BUNDLE`: their transactions landed as one bundle. `GROUP_SLOT`: they
+/// bought in the slot of the launch or in one of the next two, and that is what strangers have in common, too. If such a group is `near`, its transactions
+/// stand behind one another on the same hash and were made in the same way, but no single tip holds them together.
+pub const GROUP_TX: u8 = 1
+pub const GROUP_BUNDLE: u8 = 2
+pub const GROUP_SLOT: u8 = 3
+
+/// So many slots behind its first one a coin is still being launched.
+pub const GROUP_LAUNCH: u64 = 2
+/// How many groups a coin keeps. Those of the launch never leave for others, and there may be three times as many of them.
+pub const GROUPS_MOST: u64 = 40
+/// How many purchases of a group are kept one by one, and as many transactions.
+pub const GROUP_ROWS: u64 = 200
+/// If more transactions than this trade a coin in one block, strangers may stand side by side on the same hash.
+priv const GROUP_BUSY: u64 = 12
+
+/// Whoever has given so many wallets their first SOL is an exchange, a bridge or a bot.
+pub const HUB_CHILDREN: u64 = 1_000
+/// So is whoever has paid for the purchases of so many others, each time of another coin.
+priv const HUB_SERVED: u32 = 8
+priv const SERVED_MOST: u64 = 50_000
+/// Services that sign and pay for purchases themselves and have the coins sent to their customers.
+priv const SERVICES: [Key; 3] = [
+    key("7JCe3GHwkEr3feHgtLXnmuJ1yB3A7coSeyynxTBgdG8k"),
+    key("Em8J3gBWapfVBGVhVipwQnLrqCvnWBnLajw6XFsFECPF"),
+    key("7iVCXQn4u6tiTEfNVqbWSEsRdEi69E9oYsSMiepuECwi"),
+]
+/// How many payers of others a coin keeps, and how many times that SOL went on after a sale.
+pub const PAID_MOST: u64 = 256
+pub const SENDS_MOST: u64 = 512
+
+/// A transaction that went through and is no vote: where it stands in the block, the head of the hash that it is built on, who paid for it, its first
+/// signature, what it gave the relays, in which way it was made, and all that it has cost.
+@derive(Copy)
+pub struct Landed { place: u32, hash: u64, payer: Key, seal: [u8; 64], tips: Tips, way: u64, fee: u64 }
+
+/// A trade in the transaction with this number among those. `own`: the wallet has signed it itself. `gone`: it has none of what it bought, nor has anybody
+/// got it from there, so it only took a difference between two pools. `units` is in the smallest ones.
+@derive(Copy)
+pub struct Dealt { mint: Key, step: u32, buy: bool, own: bool, gone: bool, who: u32, units: u64, coins: f32, money: f32, dollars: f32 }
+
+/// By how much somebody has more or less of a coin after a transaction.
+@derive(Copy)
+pub struct Shift { mint: Key, owner: Key, more: u64, fewer: u64 }
+
+/// A trade as a program tells it: whom it names, on which curve (by the coin) or in which pool, and how many of the smallest units.
+@derive(Copy)
+pub struct ToldTrade { who: Key, spot: Key, buy: bool, units: u64 }
+
+/// For how many others somebody has paid, and what the last time was.
+@derive(Copy)
+pub struct Served { many: u32, who: Key, mint: Key }
+
+/// What is written down about the block that is being read.
+pub struct Notes {
+    /// Where the transaction stands that is being read. Votes and failed ones count, too: so everybody else counts.
+    place: u32
+    steps: Vec<Landed>
+    deals: Vec<Dealt>
+    /// Who has signed the last one, and whose coins it has changed.
+    signers: Vec<Key>
+    shifts: Vec<Shift>
+    served: std.SecureMap<Key, Served>
+}
+
+pub fn Notes.new(secret: std.crypto.SipKey) -> Notes {
+    Notes { place: 0, steps: [], deals: [], signers: [], shifts: [], served: std.SecureMap.with_key(secret) }
+}
+
+/// One purchase of a group. `tx`: which of its transactions that was.
+@derive(Copy)
+pub struct GroupBuy { who: u32, coins: f32, money: f32, dollars: f32, tx: u8 }
+
+/// Wallets that bought together. Sums are whole coins, whole coins of what the coin trades against, and dollars. A sum that nobody knows is no number.
+pub struct CoinGroup {
+    kind: u8
+    near: bool = false
+    slot: u64
+    at: u32
+    /// Where the first of its transactions stands in the block, and how many of them there are. The first ones by signature, and who paid for each.
+    place: u32
+    txs: u32 = 0
+    seals: Vec<[u8; 64]> = []
+    payers: Vec<Key> = []
+    /// How many of the transactions paid a tip, what the first of those paid and to whom, which one that was and who paid for it.
+    tips: u32 = 0
+    tip: u64 = 0
+    relay: u8 = 0
+    tip_seal: [u8; 64] = [0; 64]
+    tip_payer: Key = SYSTEM
+    coins: f32 = 0.0
+    money: f32 = 0.0
+    dollars: f32 = 0.0
+    /// How many wallets there are in it.
+    of: u32 = 0
+    buys: Vec<GroupBuy> = []
+}
+
+/// Coins that somebody else than their owner has paid for, and signed for: how many in all, in how many purchases, and the first one of those.
+@derive(Copy)
+pub struct CoinPaid { payer: Key, who: u32, units: u64, times: u32, at: u32, slot: u64, seal: [u8; 64] }
+
+/// SOL that a wallet has sent on after it had sold the coin.
+@derive(Copy)
+pub struct CoinSend { from: u32, to: Key, lamports: u64, at: u32, slot: u64, seal: [u8; 64] }
+
+/// A new block begins.
+pub fn Market.new_block(mut m: Market) {
+    m.notes.place = 0
+    m.notes.steps.clear()
+    m.notes.deals.clear()
+    m.notes.signers.clear()
+    m.notes.shifts.clear()
+}
+
+/// In which way a transaction was made: the programs that it calls, what it wants from the two of pump.fun, and its budget, in whatever order and however
+/// often. Tips do not count, nor does how much of anything.
+priv fn way_of(t: Transaction, raw: [u8], keys: [Key]) -> u64 {
+    let seen: Vec<u64> = []
+    let out: u64 = 1
+    for order in t.orders {
+        if order.program >= keys.len() || order.data + order.length > raw.len() { continue }
+        let program = keys[order.program]
+        // Whoever sends SOL along pays for something: a tip, a fee, or nothing at all.
+        if program == SYSTEM { continue }
+        let said: [u8] = raw[order.data..order.data + order.length]
+        let what: u64 = if program == COMPUTE_BUDGET { std.hash.xxh64(said, 0) } else if (program == PUMP || program == POOLS) && said.len() >= 8 { std.bytes.load_u64_le(said, 0) } else { 0 }
+        let one = std.hash.xxh64(program.bytes, what)
+        let known = false
+        for old in seen { if old == one { known = true; break } }
+        if known { continue }
+        seen.push(one)
+        out = out.wrapping_add(one)
+    }
+    out
+}
+
+/// A transaction went through. This comes before all that is told about it. `deep`: somebody may have traded in it.
+pub fn Market.landed(mut m: Market, t: Transaction, raw: [u8], keys: [Key], seal: [u8; 64], fee: u64, tips: Tips, deep: bool) {
+    m.notes.shifts.clear()
+    m.notes.signers.clear()
+    if keys.len() == 0 { return }
+    for i in 0..less(t.signers, keys.len()) { m.notes.signers.push(keys[i]) }
+    m.notes.steps.push(Landed {
+        place: m.notes.place, hash: std.bytes.load_u64_le(t.hash.bytes, 0), payer: keys[0], seal, tips, way: if deep { way_of(t, raw, keys) } else { 0 },
+        fee: fee.saturating_add(tips.all()),
+    })
+}
+
+/// Whose coins the last transaction has changed.
+pub fn Market.note_shifts(mut m: Market, holdings: [Holding]) {
+    m.notes.shifts.clear()
+    for h in holdings {
+        if h.after == h.before { continue }
+        let at = NO_PLACE
+        for i in 0..m.notes.shifts.len() { if m.notes.shifts[i].owner == h.owner && m.notes.shifts[i].mint == h.mint { at = i; break } }
+        if at == NO_PLACE { at = m.notes.shifts.len(); m.notes.shifts.push(Shift { mint: h.mint, owner: h.owner, more: 0, fewer: 0 }) }
+        let one = m.notes.shifts[at]
+        if h.after > h.before { one.more = add_sat_u64(one.more, h.after - h.before) } else { one.fewer = add_sat_u64(one.fewer, h.before - h.after) }
+        m.notes.shifts[at] = one
+    }
+}
+
+/// All trades that the two programs of pump.fun tell of in a transaction.
+pub fn told_trades(events: [Event]) -> Vec<ToldTrade> {
+    let out: Vec<ToldTrade> = []
+    for i in 0..events.len() {
+        let data: [u8] = events[i].data
+        if data.len() < 16 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
+        let tag = std.bytes.load_u64_le(data, 8)
+        if events[i].program == PUMP && tag == COIN_TRADED && data.len() >= 97 {
+            out.push(ToldTrade { who: key_at(data, 65), spot: key_at(data, 16), buy: data[64] == 1, units: std.bytes.load_u64_le(data, 56) })
+        } else if events[i].program == POOLS && (tag == COIN_BOUGHT || tag == COIN_SOLD) && data.len() >= 192 {
+            out.push(ToldTrade { who: key_at(data, 160), spot: key_at(data, 128), buy: tag == COIN_BOUGHT, units: std.bytes.load_u64_le(data, 24) })
+        }
+    }
+    out
+}
+
+/// Who has traded, if a program names `who`. Routers and some services give the order themselves and have the coins sent to somebody else at once: then that
+/// one is the buyer, if he alone has got them. Whoever is named for a trade of his own stands for no other. `told`: all that the transaction tells of.
+pub fn Market.trader_of(m: Market, store: Store, mint: Key, spot: Key, buy: bool, who: Key, told: [ToldTrade]) -> Key {
+    let units: u64 = 0
+    for one in told { if one.who == who && one.spot == spot && one.buy == buy { units = add_sat_u64(units, one.units) } }
+    // All of it, but for what a router or the coin itself keeps.
+    let least = units / 5 * 4
+    let has = false
+    for i in 0..m.notes.shifts.len() {
+        let h = m.notes.shifts[i]
+        if h.mint != mint || h.owner != who || h.more == h.fewer { continue }
+        if (h.more > h.fewer) == buy && (if buy { h.more - h.fewer } else { h.fewer - h.more }) >= least { return who }
+        has = true
+    }
+    let (best, most) = (NO_PLACE, 0u64)
+    for i in 0..m.notes.shifts.len() {
+        let h = m.notes.shifts[i]
+        if h.mint != mint || h.more == h.fewer || (h.more > h.fewer) != buy { continue }
+        let by = if buy { h.more - h.fewer } else { h.fewer - h.more }
+        if by <= most || by < least || has && by > add_sat_u64(units, units / 10) || !m.can_trade(store, h.owner) { continue }
+        let named = false
+        for one in told { if one.who == h.owner { named = true; break } }
+        if named { continue }
+        best = i
+        most = by
+    }
+    if best == NO_PLACE { who } else { m.notes.shifts[best].owner }
+}
+
+/// Whether somebody whose coins have changed may have traded them: no pool, nobody who takes a fee, and nothing that belongs to a program.
+pub fn Market.can_trade(m: Market, store: Store, who: Key) -> bool {
+    if holds(m.notes.signers, who) { return true }
+    if fee_wallet_terminal(who) != ORIGIN_NONE || m.is_nobody(store, who) { return false }
+    m.notes.signers.len() == 0 || is_point(false, who.bytes)
+}
+
+/// The coin was made in the last transaction: nobody can have bought it without us.
+pub fn Market.born(mut m: Market, place: u64) {
+    let last = m.notes.steps.len()
+    if last == 0 || m.coins[place].traded > 0 { return }
+    m.coins[place].born_place = m.notes.steps[last - 1].place
+    m.coins[place].born_seal = m.notes.steps[last - 1].seal
+    m.coins[place].noted = true
+    m.coins[place].fees = 0
+}
+
+/// Takes down the trade that the coin at `place` has just written down, if it belongs to the last transaction.
+pub fn Market.dealt(mut m: Market, place: u64, units: u64) {
+    let last = m.notes.steps.len()
+    let many = m.coins[place].trades.len()
+    if last == 0 || many == 0 { return }
+    let t = m.coins[place].trades[many - 1]
+    if t.seal != m.notes.steps[last - 1].seal { return }
+    let who = t.who.to_u64()
+    let own = if who < m.coins[place].wallets.len() { holds(m.notes.signers, m.coins[place].wallets[who].key) } else { false }
+    let mint = m.coins[place].mint
+    let dollars = if t.rate > 0.0 { t.money * t.rate } else { std.f32.NAN }
+    m.notes.deals.push(Dealt { mint, step: (last - 1).to_u32(), buy: t.buy, own, gone: false, who: t.who, units, coins: t.coins, money: t.money, dollars })
+}
+
+/// A wallet has sent coins to another one.
+pub fn Market.give(mut m: Market, place: u64, from: u64, to: u64, amount: u64) {
+    if from == to || amount == 0 { return }
+    let had = m.coins[place].wallets[to].received
+    m.coins[place].wallets[to].received = add_sat_u64(had, amount)
+    let gave = m.coins[place].wallets[from].gave
+    // The largest number stands for one that nobody knows.
+    if gave != std.u64.MAX { m.coins[place].wallets[from].gave = less(add_sat_u64(gave, amount), std.u64.MAX - 1) }
+    let last = m.notes.steps.len()
+    let seal: [u8; 64] = if last > 0 { m.notes.steps[last - 1].seal } else { [0; 64] }
+    let at = if last > 0 { m.now.to_u32() } else { 0 }
+    m.coins[place].record_transfer(CoinTransfer { from: from.to_u32(), to: to.to_u32(), amount, slot: m.slot, at, seal }, m.coin_transfers_max)
+}
+
+/// All trades of the last transaction are written down. Whoever has more coins now than he bought in it, while another one has fewer, has them from that one:
+/// who wants to hide buys with one wallet and sends the coins on to others at once.
+pub fn Market.hand_over(mut m: Market) {
+    let (last, all) = (m.notes.steps.len(), m.notes.deals.len())
+    let from = all
+    while from > 0 && m.notes.deals[from - 1].step.to_u64() + 1 == last { from -= 1 }
+    if from == all { return }
+    let done: Vec<Key> = []
+    for i in from..all {
+        let mint = m.notes.deals[i].mint
+        if holds(done, mint) { continue }
+        done.push(mint)
+        m.pass_on(mint, from)
+    }
+    for i in from..all { m.pay_for(i) }
+}
+
+/// Somebody has paid for a trade of a wallet that has not signed for it.
+priv fn Market.pay_for(mut m: Market, at: u64) {
+    let d = m.notes.deals[at]
+    let .Some(place) = m.find(d.mint) else { return }
+    if d.own || d.who.to_u64() >= m.coins[place].wallets.len() { return }
+    let step = m.notes.steps[d.step.to_u64()]
+    let w = m.coins[place].wallets[d.who.to_u64()]
+    // What belongs to a program cannot sign, whoever it is.
+    if w.spot > 0 || w.key == step.payer || !is_point(false, w.key.bytes) { return }
+    // Who makes a coin and buys some of it for others is no service.
+    if step.payer != m.coins[place].maker { m.count_served(step.payer, w.key, d.mint) }
+    if !d.buy || m.is_service(step.payer) { return }
+    for i in 0..m.coins[place].paid.len() {
+        let one = m.coins[place].paid[i]
+        if one.payer != step.payer || one.who != d.who { continue }
+        one.units = add_sat_u64(one.units, d.units)
+        one.times += 1
+        m.coins[place].paid[i] = one
+        return
+    }
+    if m.coins[place].paid.len() < PAID_MOST {
+        m.coins[place].paid.push(CoinPaid { payer: step.payer, who: d.who, units: d.units, times: 1, at: m.now.to_u32(), slot: m.slot, seal: step.seal })
+    }
+}
+
+/// Counts for how many others somebody has paid. Only if it is another coin each time, too: twenty wallets in one coin are most likely all his own.
+pub fn Market.count_served(mut m: Market, payer: Key, who: Key, mint: Key) {
+    let had = m.notes.served.get_cloned(payer) ?? Served { many: 0, who: SYSTEM, mint: SYSTEM }
+    if had.who == who || had.mint == mint { return }
+    if m.notes.served.len() >= SERVED_MOST { m.notes.served = std.SecureMap.with_key(m.secret) }
+    m.notes.served.insert(payer, Served { many: had.many.saturating_add(1), who, mint })
+}
+
+/// Whether somebody buys for strangers.
+pub fn Market.is_service(m: Market, who: Key) -> bool {
+    if holds(SERVICES, who) { return true }
+    match m.notes.served.get_cloned(who) { .Some(had) => had.many >= HUB_SERVED, .None => false }
+}
+
+/// Adds to what somebody has more and fewer of than he should.
+priv fn add_part(mut parts: Vec<(u64, u64, u64)>, who: u64, more: u64, fewer: u64) {
+    for i in 0..parts.len() {
+        if parts[i].0 != who { continue }
+        parts[i] = (who, add_sat_u64(parts[i].1, more), add_sat_u64(parts[i].2, fewer))
+        return
+    }
+    parts.push((who, more, fewer))
+}
+
+/// Finds who has passed on one of the coins that were traded in the last transaction, and who has kept nothing of it. Its trades begin at `from`.
+priv fn Market.pass_on(mut m: Market, mint: Key, from: u64) {
+    let .Some(place) = m.find(mint) else { return }
+    let parts: Vec<(u64, u64, u64)> = []
+    let traded: u64 = 0
+    for i in from..m.notes.deals.len() {
+        let d = m.notes.deals[i]
+        if d.mint != mint { continue }
+        traded = add_sat_u64(traded, d.units)
+        if d.who.to_u64() < m.coins[place].wallets.len() { add_part(mut parts, d.who.to_u64(), if d.buy { 0 } else { d.units }, if d.buy { d.units } else { 0 }) }
+    }
+    for i in 0..m.notes.shifts.len() {
+        let h = m.notes.shifts[i]
+        if h.mint != mint || h.more == h.fewer || fee_wallet_terminal(h.owner) != ORIGIN_NONE { continue }
+        let .Some(at) = m.coins[place].who.get_cloned(h.owner) else { continue }
+        if m.coins[place].wallets[at.to_u64()].spot > 0 { continue }
+        add_part(mut parts, at.to_u64(), h.more, h.fewer)
+    }
+    // Who has fewer than he should, how many, and how many of those have gone to somebody else. Then who has more.
+    let givers: Vec<(u64, u64, u64)> = []
+    let takers: Vec<(u64, u64)> = []
+    let (all, most) = (0u64, 0u64)
+    for one in parts {
+        if one.1 > one.2 {
+            takers.push((one.0, one.1 - one.2))
+            all = add_sat_u64(all, one.1 - one.2)
+            most = std.num.max(most, one.1 - one.2)
+        } else if one.2 > one.1 { givers.push((one.0, one.2 - one.1, 0u64)) }
+    }
+    // A router that keeps its fee in the coin has got no gift.
+    let (g, t) = (0u64, if all < traded / 10 { takers.len() } else { 0u64 })
+    while g < givers.len() && t < takers.len() {
+        let (due, open) = (takers[t].1, givers[g].1 - givers[g].2)
+        if due == 0 || due < most / 10 { t += 1; continue }
+        if open == 0 { g += 1; continue }
+        let moved = less(open, due)
+        m.give(place, givers[g].0, takers[t].0, moved)
+        givers[g] = (givers[g].0, givers[g].1, givers[g].2 + moved)
+        takers[t] = (takers[t].0, due - moved)
+        // What is left of the last one is no gift of its own.
+        if due - moved < most / 10 { t += 1 }
+    }
+    if m.notes.shifts.len() == 0 { return }
+    for i in from..m.notes.deals.len() {
+        let d = m.notes.deals[i]
+        if d.mint != mint || !d.buy || d.who.to_u64() >= m.coins[place].wallets.len() { continue }
+        let (kept, who) = (0u64, m.coins[place].wallets[d.who.to_u64()].key)
+        for one in givers { if one.0 == d.who.to_u64() { kept = one.2 } }
+        for h in m.notes.shifts { if h.mint == mint && h.owner == who && h.more > h.fewer { kept = add_sat_u64(kept, h.more - h.fewer) } }
+        if kept < d.units / 10 { m.notes.deals[i].gone = true }
+    }
+}
+
+/// The block is over: finds out who has bought together in it, coin by coin.
+pub fn Market.group_up(mut m: Market) {
+    let steps = std.mem.take(mut m.notes.steps)
+    let deals = std.mem.take(mut m.notes.deals)
+    // What is told between two blocks belongs to no transaction.
+    m.notes.signers.clear()
+    m.notes.shifts.clear()
+    let order: Vec<(u64, u64, u64)> = Vec.with_capacity(deals.len())
+    for i in 0..deals.len() { order.push((std.bytes.load_u64_le(deals[i].mint.bytes, 0), std.bytes.load_u64_le(deals[i].mint.bytes, 8), i)) }
+    order.sort_by(|a, b| std.Ord.cmp(a, b))
+    let from: u64 = 0
+    while from < order.len() {
+        let mine: Vec<Dealt> = []
+        let to = from
+        while to < order.len() && order[to].0 == order[from].0 && order[to].1 == order[from].1 { mine.push(deals[order[to].2]); to += 1 }
+        m.group_coin(steps, mine)
+        from = to
+    }
+}
+
+/// How many different wallets there are in a list of purchases.
+priv fn wallets_in(buys: [Dealt]) -> u64 {
+    let seen: Vec<u32> = []
+    for one in buys {
+        let known = false
+        for who in seen { if who == one.who { known = true; break } }
+        if !known { seen.push(one.who) }
+    }
+    seen.len()
+}
+
+/// The first and the last of the steps that stand around the one at `at` without a gap and are built on the same hash.
+priv fn run_of(steps: [Landed], at: u64) -> (u64, u64) {
+    let (from, to) = (at, at)
+    while from > 0 && steps[from - 1].hash == steps[at].hash && steps[from - 1].place + 1 == steps[from].place { from -= 1 }
+    while to + 1 < steps.len() && steps[to + 1].hash == steps[at].hash && steps[to].place + 1 == steps[to + 1].place { to += 1 }
+    (from, to)
+}
+
+/// Finds the groups among the trades of one coin in this block, which are in the order of their transactions.
+priv fn Market.group_coin(mut m: Market, steps: [Landed], deals: [Dealt]) {
+    let .Some(place) = m.find(deals[0].mint) else { return }
+    let (trading, fees, last) = (0u64, 0u64, NO_PLACE)
+    let buys: Vec<Dealt> = []
+    // Purchases that nothing but the slot has in common with others: first those that a service has made for strangers.
+    let rest: Vec<Dealt> = []
+    for d in deals {
+        if d.step.to_u64() != last {
+            last = d.step.to_u64()
+            trading += 1
+            fees = fees.saturating_add(steps[last].fee)
+        }
+        if !d.buy || d.gone || d.who.to_u64() >= m.coins[place].wallets.len() { continue }
+        let w = m.coins[place].wallets[d.who.to_u64()]
+        if w.spot > 0 { continue }
+        if d.own || !m.is_service(steps[last].payer) && is_point(false, w.key.bytes) { buys.push(d) } else { rest.push(d) }
+    }
+    if m.coins[place].fees != std.u64.MAX { m.coins[place].fees = less(m.coins[place].fees.saturating_add(fees), std.u64.MAX - 1) }
+    let born = if m.coins[place].noted && m.coins[place].slot == m.slot { m.coins[place].born_place } else { std.u32.MAX }
+    let left: Vec<Dealt> = []
+    let i: u64 = 0
+    while i < buys.len() {
+        let (from, to) = run_of(steps, buys[i].step.to_u64())
+        let mine: Vec<Dealt> = []
+        let (txs, alike) = (1u64, true)
+        while i < buys.len() {
+            if buys[i].step.to_u64() > to { break }
+            if mine.len() > 0 {
+                if buys[i].step != mine[mine.len() - 1].step { txs += 1 }
+                if steps[buys[i].step.to_u64()].way != steps[mine[0].step.to_u64()].way { alike = false }
+            }
+            mine.push(buys[i])
+            i += 1
+        }
+        if txs > 1 && wallets_in(mine) > 1 {
+            let tips = tips_in(steps, from, to)
+            let calm = trading <= GROUP_BUSY
+            let launch = born != std.u32.MAX && steps[from].place <= born && born <= steps[to].place
+            // No stranger stands directly behind a launch on the same hash, whoever paid what. Later it takes one tip for all of them.
+            if launch || tips == 1 && (calm || alike) { m.push_group(place, GROUP_BUNDLE, false, steps, mine, from, to); continue }
+            if alike && (calm || tips > 1) {
+                let near: Vec<Dealt> = []
+                for d in mine { if wallets_in(same_step(mine, d.step)) > 1 { left.push(d) } else { near.push(d) } }
+                if wallets_in(near) > 1 { m.push_group(place, GROUP_SLOT, true, steps, near, from, to) } else { for d in near { left.push(d) } }
+                continue
+            }
+        }
+        for d in mine { left.push(d) }
+    }
+    let k: u64 = 0
+    while k < left.len() {
+        let mine = same_step(left, left[k].step)
+        let at = left[k].step.to_u64()
+        if wallets_in(mine) > 1 { m.push_group(place, GROUP_TX, false, steps, mine, at, at) } else { for d in mine { rest.push(d) } }
+        // Those of one transaction stand side by side here.
+        k += mine.len()
+    }
+    if rest.len() == 0 || !m.coins[place].noted || m.slot < m.coins[place].slot || m.slot - m.coins[place].slot > GROUP_LAUNCH { return }
+    rest.sort_by(|a, b| std.Ord.cmp(a.step, b.step))
+    m.push_launch(place, steps, rest)
+}
+
+/// How many of the steps from `from` to `to` pay a tip. If one of them pays Jito, the others do not count.
+priv fn tips_in(steps: [Landed], from: u64, to: u64) -> u64 {
+    let (jito, other) = (0u64, 0u64)
+    for i in from..to + 1 { if steps[i].tips.jito > 0 { jito += 1 } else if steps[i].tips.other > 0 { other += 1 } }
+    if jito > 0 { jito } else { other }
+}
+
+/// The purchases of one transaction.
+priv fn same_step(buys: [Dealt], step: u32) -> Vec<Dealt> {
+    let out: Vec<Dealt> = []
+    for d in buys { if d.step == step { out.push(d) } }
+    out
+}
+
+/// Takes in purchases of a block, in the order of their transactions.
+priv fn CoinGroup.join(mut g: CoinGroup, steps: [Landed], buys: [Dealt]) {
+    let (last, tx) = (std.u32.MAX, NO_PLACE)
+    for d in buys {
+        if d.step != last {
+            last = d.step
+            g.txs += 1
+            tx = NO_PLACE
+            if g.seals.len() < GROUP_ROWS {
+                tx = g.seals.len()
+                g.seals.push(steps[d.step.to_u64()].seal)
+                g.payers.push(steps[d.step.to_u64()].payer)
+            }
+        }
+        g.coins += d.coins
+        g.money += d.money
+        g.dollars += d.dollars
+        let (known, same) = (false, NO_PLACE)
+        for i in 0..g.buys.len() { if g.buys[i].who == d.who { known = true; if g.buys[i].tx.to_u64() == tx { same = i } } }
+        if !known { g.of += 1 }
+        if same != NO_PLACE {
+            g.buys[same].coins += d.coins
+            g.buys[same].money += d.money
+            g.buys[same].dollars += d.dollars
+        } else if tx != NO_PLACE && g.buys.len() < GROUP_ROWS { g.buys.push(GroupBuy { who: d.who, coins: d.coins, money: d.money, dollars: d.dollars, tx: tx.to_u8() }) }
+    }
+}
+
+/// Writes a group down. The tip may stand in any of the steps from `from` to `to`.
+priv fn Market.push_group(mut m: Market, place: u64, kind: u8, near: bool, steps: [Landed], buys: [Dealt], from: u64, to: u64) {
+    let g = CoinGroup { kind, near, slot: m.slot, at: m.now.to_u32(), place: steps[buys[0].step.to_u64()].place }
+    g.join(steps, buys)
+    let jito = false
+    for i in from..to + 1 { if steps[i].tips.jito > 0 { jito = true } }
+    for i in from..to + 1 {
+        let paid = if jito { steps[i].tips.jito } else { steps[i].tips.other }
+        if paid == 0 { continue }
+        g.tips += 1
+        if g.tips > 1 { continue }
+        g.tip = paid
+        g.relay = steps[i].tips.relay
+        g.tip_seal = steps[i].seal
+        g.tip_payer = steps[i].payer
+    }
+    m.coins[place].add_group(move g)
+}
+
+/// Whoever else bought while the coin was launched. All of them are one group, block after block.
+priv fn Market.push_launch(mut m: Market, place: u64, steps: [Landed], buys: [Dealt]) {
+    for i in 0..m.coins[place].groups.len() {
+        if m.coins[place].groups[i].kind != GROUP_SLOT || m.coins[place].groups[i].near { continue }
+        m.coins[place].groups[i].join(steps, buys)
+        return
+    }
+    let g = CoinGroup { kind: GROUP_SLOT, slot: m.slot, at: m.now.to_u32(), place: steps[buys[0].step.to_u64()].place }
+    g.join(steps, buys)
+    m.coins[place].add_group(move g)
+}
+
+/// Whether a group belongs to the launch of the coin.
+pub fn Coin.at_launch(c: Coin, slot: u64) -> bool { c.slot > 0 && slot >= c.slot && slot - c.slot <= GROUP_LAUNCH }
+
+/// Keeps a group. If there are too many, the one of the later ones for which the least was paid leaves.
+priv fn Coin.add_group(mut c: Coin, move g: CoinGroup) {
+    if c.groups.len() < GROUPS_MOST { c.groups.push(move g); return }
+    let launch = c.at_launch(g.slot)
+    let least = NO_PLACE
+    for i in 0..c.groups.len() {
+        if c.at_launch(c.groups[i].slot) { continue }
+        if least == NO_PLACE { least = i } else if !(c.groups[i].money >= c.groups[least].money) { least = i }
+    }
+    if least == NO_PLACE && launch && c.groups.len() < GROUPS_MOST * 3 { c.groups.push(move g); return }
+    c.forgotten += 1
+    if least == NO_PLACE || !launch && !(g.money > c.groups[least].money) { return }
+    let _ = taken(mut c.groups, least)
+    c.groups.push(move g)
+}
+
+/// How many wallets got their first SOL from this one.
+pub fn Market.children(m: Market, who: Key) -> u64 { (m.cold.kids.get(who) ?? 0).to_u64() }
+
+/// Whether money that comes from an address, or goes there, ties nobody: an exchange, a bridge, a program, a bot, or a service that buys for others.
+pub fn Market.is_hub(m: Market, store: Store, who: Key) -> bool {
+    if m.children(who) >= HUB_CHILDREN || is_known_program(who) || fee_wallet_terminal(who) != ORIGIN_NONE || relay_of(who) != RELAY_NONE { return true }
+    if m.is_service(who) || m.is_nobody(store, who) { return true }
+    let at = store.place(who)
+    at != NO_PLACE && (store.kept[at].account.owner != SYSTEM || store.kept[at].account.executable)
+}

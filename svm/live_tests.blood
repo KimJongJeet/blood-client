@@ -375,11 +375,35 @@ priv fn patch_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
     for i in 0u64..8 { buf[at + i] = ((v >> (i * 8)) & 0xff).to_u8() }
 }
 
+/// The market in a file of version 7: a wallet says nothing of what it has paid, a transfer nothing of its signature, and a coin ends behind its transfers.
+priv fn snapshot_v7(m: Market) -> Vec<u8> {
+    let now = m.snapshot()
+    let at = 68 + SAVE_FOLDER_BYTES + m.cold.files.len() * SAVE_COLD_BYTES + 4 + m.makers.len() * SAVE_MAKER_BYTES + 4
+    let out = now.view_of()[0..at].to_vec()
+    for i in 0..m.coins.len() {
+        let c: view Coin = m.coins[i]
+        let coin = std.bytes.Bytes.with_capacity(65_536)
+        save_coin(mut coin, c, m.coin_seconds_max, m.coin_minutes_max, m.coin_hours_max, m.coin_wallets_max, m.coin_trades_max, m.coin_transfers_max)
+        let end = at + coin.len()
+        let transfers = end - c.together_bytes() - c.transfers.len() * SAVE_TRANSFER_BYTES
+        let trades = transfers - 4 - c.trades.len() * SAVE_TRADE_BYTES - 4
+        let wallets = trades - c.wallets.len() * SAVE_WALLET_BYTES
+        out.push_bytes(now.view_of()[at..wallets])
+        for k in 0..c.wallets.len() { out.push_bytes(now.view_of()[wallets + k * SAVE_WALLET_BYTES..wallets + k * SAVE_WALLET_BYTES + SAVE_WALLET_BYTES_V3]) }
+        out.push_bytes(now.view_of()[trades..transfers])
+        for k in 0..c.transfers.len() { out.push_bytes(now.view_of()[transfers + k * SAVE_TRANSFER_BYTES..transfers + k * SAVE_TRANSFER_BYTES + SAVE_TRANSFER_BYTES_V3]) }
+        at = end
+    }
+    out.push_bytes(now.view_of()[at..now.len()])
+    patch_u32_le(mut out, 8, SAVE_VERSION_V7)
+    out
+}
+
 /// The market in a file of version 5: that says nothing about a folder beside it, and ends where version 6 tells when each price was last true.
 priv fn snapshot_v5(m: Market) -> Vec<u8> {
     let truth: u64 = SAVE_TRUTH_BYTES + m.coins.len() * SAVE_TRUTH_COIN_BYTES + m.venues.pools.len() * SAVE_TRUTH_VENUE_BYTES
     for i in 0..m.coins.len() { truth += m.coins[i].holes.len() * SAVE_HOLE_BYTES }
-    let now = m.snapshot()
+    let now = snapshot_v7(m)
     let out = now.view_of()[0..68].to_vec()
     out.push_bytes(now.view_of()[68 + SAVE_FOLDER_BYTES..now.len() - truth])
     patch_u32_le(mut out, 8, SAVE_VERSION_V5)
@@ -596,9 +620,9 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     bad_pool_tag[pool_tag_off] = 2
     assert Market.restore(bad_pool_tag, key_seed) is .None
 
-    // Out-of-bounds CoinTrade.who sits 7 bytes (3 origin/mask bytes + 4 who bytes) before transfers_len (u32 = 0), venues_len (u32 = 0), the empty
-    // funders (12) and what tells when the prices were last true.
-    let trade_who_off = snap.len() - SAVE_TRUTH_BYTES - SAVE_TRUTH_COIN_BYTES - 12 - 4 - 4 - 7
+    // Out-of-bounds CoinTrade.who sits 7 bytes (3 origin/mask bytes + 4 who bytes) before transfers_len (u32 = 0), what tells who bought together,
+    // venues_len (u32 = 0), the empty funders (12) and what tells when the prices were last true.
+    let trade_who_off = snap.len() - SAVE_TRUTH_BYTES - SAVE_TRUTH_COIN_BYTES - 12 - 4 - l.market.coins[0].together_bytes() - 4 - 7
     assert std.bytes.load_u32_le(snap, trade_who_off) == 0
     let bad_who = snap.clone()
     patch_u32_le(mut bad_who, trade_who_off, 1)
@@ -1583,7 +1607,7 @@ test "forensics snapshot v2 backward compatibility with wallets and venues, plus
 
     // Decode guards on v3 transfers: out-of-bounds `from`, out-of-bounds `to`, count > COIN_TRANSFERS.
     // The 1 venue pool (0 hours) + empty v5 funders tail (12B) sit at the end; right before them sits the 1 transfer (24B) + transfers_len (4B).
-    let transfers_len_off = v3_bytes.len() - 12 - (4 + SAVE_VENUE_MIN_BYTES) - (4 + SAVE_TRANSFER_BYTES)
+    let transfers_len_off = v3_bytes.len() - 12 - (4 + SAVE_VENUE_MIN_BYTES) - (4 + SAVE_TRANSFER_BYTES_V3)
     assert std.bytes.load_u32_le(v3_bytes, transfers_len_off) == 1
     let bad_from = v3_bytes.clone()
     patch_u32_le(mut bad_from, transfers_len_off + 4, 99)

@@ -6,22 +6,27 @@ namespace svm
 pub const SPOT_CURVE: u8 = 1
 pub const SPOT_POOL: u8 = 2
 pub const SPOT_LOCK: u8 = 3
+/// Mayhem's agent. It is given a billion of each of its coins, trades with them for a day and burns the rest. Nobody has a key to it.
+pub const SPOT_AGENT: u8 = 4
 
 /// The addresses that are never holders, whatever the coin, what they are, and what the pages call them. The first five sign for all that lies in the curves
 /// or in the pools of their program. A program whose pools own what lies in them themselves needs a line in `KEEPING` only.
-priv const KEEPERS: [(Key, u8, str); 8] = [
+priv const KEEPERS: [(Key, u8, str); 10] = [
     (key("FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM"), SPOT_CURVE, "Meteora DBC"),
     (key("WLHv2UAZm6z4KyaaELi5pjdbJh6RESMva1Rnn8pJVVh"), SPOT_CURVE, "Raydium LaunchLab"),
     (key("HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC"), SPOT_POOL, "Meteora DAMM v2"),
     (key("GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL"), SPOT_POOL, "Raydium CPMM"),
     (key("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"), SPOT_POOL, "Raydium"),
+    // It keeps the coins of all pools of the program dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n.
+    (key("FSUXyUKbTJ4A5Ccz5M6Uo4J2myc3RsDKTPU9vZwyeXru"), SPOT_POOL, "Pool"),
+    (MAYHEM_AGENT, SPOT_AGENT, "Mayhem agent"),
     (key("3f7GcQFG397GAaEnv51zR6tsTVihYRydnydDD1cXekxH"), SPOT_LOCK, "Locked"),
     (key("1nc1nerator11111111111111111111111111111111"), SPOT_LOCK, "Burned"),
     (SYSTEM, SPOT_LOCK, "Burned"),
 ]
 
 /// The programs whose accounts are curves, pools and locks, also those that we do not read.
-priv const KEEPING: [(Key, u8, str); 22] = [
+priv const KEEPING: [(Key, u8, str); 23] = [
     (PUMP, SPOT_CURVE, "pump.fun"),
     (POOLS, SPOT_POOL, "PumpSwap"),
     (BLOOD_AMM, SPOT_POOL, "Blood"),
@@ -42,6 +47,7 @@ priv const KEEPING: [(Key, u8, str); 22] = [
     (key("srmqPvymJeFKQ4zGQed1GFppgkRHL9kaELCbyksJtPX"), SPOT_POOL, "OpenBook"),
     (key("opnb2LAfJYbRMAHHvqjCwQxanZn7ReEHp1k81EohpZb"), SPOT_POOL, "OpenBook"),
     (key("2wT8Yq49kHgDzXuPxZSaeLaH1qbmGXtEyPy64bL7aD3c"), SPOT_POOL, "Lifinity"),
+    (key("dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n"), SPOT_POOL, "Pool"),
     (key("LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE"), SPOT_LOCK, "Locked"),
     (key("LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn"), SPOT_LOCK, "Locked"),
 ]
@@ -86,6 +92,7 @@ pub fn Market.no_holder(mut m: Market, place: u64, who: Key, spot: u8) {
 /// Token accounts have other balances now, after a transaction with these accounts that ran in `store`. First it is looked up who among the owners belongs to
 /// an exchange or a lock: a token account that owns itself is one, and in the pools of our own exchange everything belongs to an address of its own.
 pub fn Market.hold_in(mut m: Market, store: Store, keys: [Key], holdings: [Holding]) {
+    if keys.len() > 0 { m.note_shifts(holdings) }
     let vaults: Vec<Key> = []
     if holds(keys, BLOOD_AMM) {
         for one in keys {
@@ -138,6 +145,7 @@ priv fn Coin.drop_pool_gifts(mut c: Coin) {
         let (from, to) = (one.from.to_u64(), one.to.to_u64())
         if from >= c.wallets.len() || to >= c.wallets.len() || c.wallets[from].spot == 0 && c.wallets[to].spot == 0 { kept.push(one); continue }
         c.wallets[to].received -= less(one.amount, c.wallets[to].received)
+        if c.wallets[from].gave != std.u64.MAX { c.wallets[from].gave -= less(one.amount, c.wallets[from].gave) }
     }
     c.transfers = move kept
 }

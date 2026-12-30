@@ -264,6 +264,7 @@ priv fn Market.take_pad(mut m: Market, store: Store, curve: Key, new: bool) -> O
         m.makers.insert(maker, (had.0 + 1, had.1))
         m.made += 1
         m.coins[at].find_parts(store, coin.owner)
+        m.born(at)
         return .Some(())
     }
     if pool is .Some(one) {
@@ -292,6 +293,11 @@ priv fn Coin.turn(mut c: Coin, quote: Key, quote_small: f64) {
     c.hours = []
     c.trades = []
     c.holes = []
+    for i in 0..c.wallets.len() { c.wallets[i].paid = std.f32.NAN; c.wallets[i].got = std.f32.NAN }
+    for i in 0..c.groups.len() {
+        c.groups[i].money = std.f32.NAN
+        for k in 0..c.groups[i].buys.len() { c.groups[i].buys[k].money = std.f32.NAN }
+    }
 }
 
 priv fn told_at(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
@@ -335,7 +341,7 @@ priv fn Market.pad_trader(m: Market, store: Store, holdings: [Holding], mint: Ke
     let off = std.u64.MAX
     for i in 0..holdings.len() {
         let h = holdings[i]
-        if h.mint != mint || h.after == h.before || (h.after > h.before) != buy || holds(used, h.account) || m.is_nobody(store, h.owner) { continue }
+        if h.mint != mint || h.after == h.before || (h.after > h.before) != buy || holds(used, h.account) || !m.can_trade(store, h.owner) { continue }
         let by = if buy { h.after - h.before } else { h.before - h.after }
         let miss = if by > coins { by - coins } else { coins - by }
         if miss < off { best = i; off = miss }
@@ -384,11 +390,16 @@ priv fn Market.name_pad(mut m: Market, store: Store, place: u64) -> bool {
     true
 }
 
-/// Something other than a trade has happened to the pool of a coin. If there is nothing left in it, it makes no price any more.
+/// Something other than a trade has happened to the pool of a coin. If there is nothing left in it, it makes no price any more. As long as we are not sure of one
+/// of its accounts, the price waits for what the chain says, as it does after a trade that nobody could run.
 priv fn Market.look_again(mut m: Market, store: Store, place: u64) {
-    if m.confirm(store, place) { return }
+    if m.confirm(store, place) || !m.coins[place].followed { return }
+    for one in m.coins[place].parts {
+        if store.sure(one) { continue }
+        if m.coins[place].open_at == 0 { m.coins[place].open_at = m.now; m.coins[place].open_slot = m.slot }
+        return
+    }
     if m.coins[place].lead == SYSTEM { m.lose(place, m.slot, m.now) }
-    if m.is_drained(store, place) { m.coins[place].inside = 0.0 }
 }
 
 /// When the pool was opened to which a coin of the two launchpads has moved, in seconds. 0 if it does not say.

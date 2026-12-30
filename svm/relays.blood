@@ -1,0 +1,225 @@
+/// The accounts that take tips for bringing transactions to whoever makes the next block. A bundle pays one tip, wherever it stands in it.
+namespace svm
+
+/// Who takes a tip. 0 is nobody. `RELAY_NAMELESS` are accounts that take tips like the others, but nobody has told whose they are. `RELAY_LANE` sells a
+/// faster way to the leader for single transactions only: that is a fee, and says nothing of a bundle.
+pub const RELAY_NONE: u8 = 0
+pub const RELAY_JITO: u8 = 1
+pub const RELAY_ASTRALANE: u8 = 2
+pub const RELAY_NOZOMI: u8 = 3
+pub const RELAY_LUNAR: u8 = 4
+pub const RELAY_ZEROSLOT: u8 = 5
+pub const RELAY_RAZOR: u8 = 6
+pub const RELAY_NEXT: u8 = 7
+pub const RELAY_BLOX: u8 = 8
+pub const RELAY_NAMELESS: u8 = 9
+pub const RELAY_LANE: u8 = 10
+
+/// What a transaction paid to them, in lamports: to Jito, to the others, and to those that sell nothing but the way. `relay`: who of the first two got the
+/// most.
+@derive(Copy, Eq)
+pub struct Tips { jito: u64 = 0, other: u64 = 0, lane: u64 = 0, relay: u8 = 0 }
+
+pub const NO_TIPS: Tips = Tips { jito: 0, other: 0, lane: 0, relay: 0 }
+
+/// In the order of their bytes. The first eight of each are enough to tell them apart.
+priv const RELAYS: [(Key, u8); 140] = [
+    (key("NEXTbLoCkB51HpLBLojQfpyVAMorm3zzKg7w9NFdqid"), RELAY_NEXT),
+    (key("NeXTBLoCKs9F1y5PJS9CKrFNNLU1keHW71rfh7KgA1X"), RELAY_NEXT),
+    (key("NexTBLockJYZ7QD7p2byrUa6df8ndV2WSd8GkbWqfbb"), RELAY_NEXT),
+    (key("NexTbLoCkWykbLuB1NkjXgFWkX9oAtcoagQegygXXA2"), RELAY_NEXT),
+    (key("NextbLoCkVtMGcV47JzewQdvBpLqT9TxQFozQkN98pE"), RELAY_NEXT),
+    (key("Node14HHycwa2UcQUf88NrZVthyWBKNbofnaQbW4sLx"), RELAY_NAMELESS),
+    (key("Node15ygMa7UruUpcEBzMSGXcYuAnkNiq6pys5mAukR"), RELAY_NAMELESS),
+    (key("Node16PwMZ5ioZ3qXN6HPxn1VdEzbrWPYsAsKgUF8no"), RELAY_NAMELESS),
+    (key("SPeEDmkHkN3A2roSZf6aZyEMsmrGqTHKqwP51y2Y4rV"), RELAY_NAMELESS),
+    (key("SPeEdva37vW8vRtqgYjprQs1g3965icfVN5Rt7SMAyh"), RELAY_NAMELESS),
+    (key("SpEEdz8S1KorkMZqjMUxfxrmWwofmp6ReNP2Nx6CUmq"), RELAY_NAMELESS),
+    (key("SpEediGKLbbXndSYTzwmz6Z3NDgHQLDcTDEvGFkSMH9"), RELAY_NAMELESS),
+    (key("SpeeDy3GJM4wcrQmk1itRFWgidvxX4rwjTLMv78wwjE"), RELAY_NAMELESS),
+    (key("SpeedLdTJXh2RKpXEaP8JCxkWoUVXhtdPQ1EnxBJMxc"), RELAY_NAMELESS),
+    (key("TEMPaMeCRFAS9EKF53Jd6KpHxgL47uWLcpFArU1Fanq"), RELAY_NOZOMI),
+    (key("astra4uejePWneqNaJKuFFA8oonqCE1sqF6b45kDMZm"), RELAY_ASTRALANE),
+    (key("astra9xWY93QyfG6yM8zwsKsRodscjQ2uU2HKNL5prk"), RELAY_ASTRALANE),
+    (key("astraEJ2fEj8Xmy6KLG7B3VfbKfsHXhHrNdCQx7iGJK"), RELAY_ASTRALANE),
+    (key("astraRVUuTHjpwEVvNBeQEgwYx9w9CFyfxjYoobCZhL"), RELAY_ASTRALANE),
+    (key("astraZW5GLFefxNPAatceHhYjfA1ciq9gvfEg2S47xk"), RELAY_ASTRALANE),
+    (key("astraubkDw81n4LuutzSQ8uzHCv4BhPVhfvTcYv8SKC"), RELAY_ASTRALANE),
+    (key("astrawVNP4xDBKT7rAdxrLYiTSTdqtUr63fSMduivXK"), RELAY_ASTRALANE),
+    (key("astrazznxsGUhWShqgNtAdfrzP2G83DzcWVJDxwV9bF"), RELAY_ASTRALANE),
+    (key("moon17L6BgxXRX5uHKudAmqVF96xia9h8ygcmG2sL3F"), RELAY_LUNAR),
+    (key("moon26Sek222Md7ZydcAGxoKG832DK36CkLrS3PQY4c"), RELAY_LUNAR),
+    (key("moon7fwyajcVstMoBnVy7UBcTx87SBtNoGGAaH2Cb8V"), RELAY_LUNAR),
+    (key("moonBtH9HvLHjLqi9ivyrMVKgFUsSfrz9BwQ9khhn1u"), RELAY_LUNAR),
+    (key("moonCJg8476LNFLptX1qrK8PdRsA1HD1R6XWyu9MB93"), RELAY_LUNAR),
+    (key("moonF2sz7qwAtdETnrgxNbjonnhGGjd6r4W4UC9284s"), RELAY_LUNAR),
+    (key("moonKfftMiGSak3cezvhEqvkPSzwrmQxQHXuspC96yj"), RELAY_LUNAR),
+    (key("moonQBUKBpkifLcTd78bfxxt4PYLwmJ5admLW6cBBs8"), RELAY_LUNAR),
+    (key("moonXwpKwoVkMegt5Bc776cSW793X1irL5hHV1vJ3JA"), RELAY_LUNAR),
+    (key("moonZ6u9E2fgk6eWd82621eLPHt9zuJuYECXAYjMY1C"), RELAY_LUNAR),
+    (key("nEXTBLockYgngeRmRrjDV31mGSekVPqZoMGhQEZtPVG"), RELAY_NEXT),
+    (key("neXtBLock1LeC67jYd1QdAa32kbVeubsfPNTJC1V5At"), RELAY_NEXT),
+    (key("nextBLoCkPMgmG8ZgJtABeScP35qLa2AMCNKntAP7Xc"), RELAY_NEXT),
+    (key("noz3jAjPiHuBPqiSPkkugaJDkJscPuRhYnSpbi8UvC4"), RELAY_NOZOMI),
+    (key("noz3str9KXfpKknefHji8L1mPgimezaiUyCHYMDv1GE"), RELAY_NOZOMI),
+    (key("noz6uoYCDijhu1V7cutCpwxNiSovEwLdRHPwmgCGDNo"), RELAY_NOZOMI),
+    (key("noz9EPNcT7WH6Sou3sr3GGjHQYVkN3DNirpbvDkv9YJ"), RELAY_NOZOMI),
+    (key("nozFrhfnNGoyqwVuwPAW4aaGqempx4PU6g6D9CJMv7Z"), RELAY_NOZOMI),
+    (key("nozNVWs5N8mgzuD3qigrCG2UoKxZttxzZ85pvAQVrbP"), RELAY_NOZOMI),
+    (key("nozUacTVWub3cL4mJmGCYjKZTnE9RbdY5AP46iQgbPJ"), RELAY_NOZOMI),
+    (key("nozWCyTPppJjRuw2fpzDhhWbW355fzosWSzrrMYB1Qk"), RELAY_NOZOMI),
+    (key("nozWNju6dY353eMkMqURqwQEoM3SFgEKC6psLCSfUne"), RELAY_NOZOMI),
+    (key("nozc5yT15LazbLTFVZzoNZCwjh3yUtW86LoUyqsBu4L"), RELAY_NOZOMI),
+    (key("nozievPk7HyK1Rqy1MPJwVQ7qQg2QoJGyP71oeDwbsu"), RELAY_NOZOMI),
+    (key("noznbgwYnBLDHu8wcQVCEw6kDrXkPdKkydGJGNXGvL7"), RELAY_NOZOMI),
+    (key("nozpEGbwx4BcGp6pvEdAh1JoC2CQGZdU6HbNP1v2p6P"), RELAY_NOZOMI),
+    (key("nozrhjhkCr3zXT3BiT4WCodYCUFeQvcdUkM7MqhKqge"), RELAY_NOZOMI),
+    (key("nozrwQtWhEdrA6W8dkbt9gnUaMs52PdAv5byipnadq3"), RELAY_NOZOMI),
+    (key("nozxNBgWohjR75vdspfxR5H9ceC7XXH99xpxhVGt3Bb"), RELAY_NOZOMI),
+    (key("soyas4s6L8KWZ8rsSk1mF3d1mQScoTGGAgjk98bF8nP"), RELAY_NAMELESS),
+    (key("soyas5doVFUwH8s5zK8gEvCL5KR5ogDmf52LsrJEZ9h"), RELAY_NAMELESS),
+    (key("soyasDBdKjADwPz3xk82U3TNPRDKEWJj7wWLajNHZ1L"), RELAY_NAMELESS),
+    (key("soyasE2abjBAynmHbGWgEwk4ctBy7JMTUCNrMbjcnyH"), RELAY_NAMELESS),
+    (key("soyascXFW5wEEYiwfEmHy2pNwomqzvggJosGVD6TJdY"), RELAY_NAMELESS),
+    (key("soyasvdgUJWYcUCzDxpmjUnNjH7KamXLXTzLwFvdVPE"), RELAY_NAMELESS),
+    (key("speEdrSEpox5GUfHWcBc7tQjRuSfUin2yvB7qoYvvJh"), RELAY_NAMELESS),
+    (key("speede8xCcUq2Tiv1efXeTuE3k9TDNq8TnGKaKSc6J4"), RELAY_NAMELESS),
+    (key("ste111J5Lq54fgZtmCYZTM8emu2UbeDeN9qwhs69hqA"), RELAY_NAMELESS),
+    (key("ste113yP33KzDSqBFUErdbZJ3PGRojHToTPSthUkNTq"), RELAY_NAMELESS),
+    (key("ste11681PDwyYiQUUtFNoujLY3tUqThLMY4yKJrxPtj"), RELAY_NAMELESS),
+    (key("ste11JV3MLMM7x7EJUM2sXcJC1H7F4jBLnP9a9PG8PH"), RELAY_NAMELESS),
+    (key("ste11MWPjXCRfQryCshzi86SGhuXjF4Lv6xMXD2AoSt"), RELAY_NAMELESS),
+    (key("ste11TMV68LMi1BguM4RQujtbNCZvf1sjsASpqgAvSX"), RELAY_NAMELESS),
+    (key("ste11eZvF5bebo6EVyGMJHV6LtPtx7e6TzNZtxPfXGy"), RELAY_NAMELESS),
+    (key("ste11p5x8tJ53H1NbNQsRBg1YNRd4GcVpxtDw8PBpmb"), RELAY_NAMELESS),
+    (key("ste11p7e2KLYou5bwtt35H7BM6uMdo4pvioGjJXKFcN"), RELAY_NAMELESS),
+    (key("wyvPkWjVZz1M8fHQnMMCDTQDbkManefNNhweYk5WkcF"), RELAY_LANE),
+    (key("zero2d1pqq64CqskTWAbdLL7DUsST8BYktLPvPWca6T"), RELAY_LANE),
+    (key("zeroHwEE19hmY6f4KLBnR8wpNEu69Eonuv8iFhRwLfX"), RELAY_LANE),
+    (key("zeroeWR1agLQJuPMNsE2rhwnmSfu6QBECifJPsbjmjA"), RELAY_LANE),
+    (key("zeroi5xeiviCfByJm5jSGBDujLe5LjyaUsGaGz7g5a1"), RELAY_LANE),
+    (key("zeronRSk2KMCvv5NyQQ9j9q9ui9g9r7DB2cJdPGrxNb"), RELAY_LANE),
+    (key("zerooDpW7cNdxUxjFTQR369bukGupn1BYjDQ4X2B8fL"), RELAY_LANE),
+    (key("zeroocqbqnqa9GyU4QKeUTB6sE1Zra2sP2fSDragRoj"), RELAY_LANE),
+    (key("zeropqao3kkG9Xzdm5rXbEdYRtaxCbZggiL3w2bB2Lf"), RELAY_LANE),
+    (key("zeroqdq9qYYSq2o5EaRSBzoLYC5UdCP3XrfGWn1QeXV"), RELAY_LANE),
+    (key("zeroxrUEuBJBsAKG9yv7syUqVMLfMHF7a8NudMkBdtq"), RELAY_LANE),
+    (key("295Avbam4qGShBYK7E9H5Ldew4B3WyJGmgmXfiWdeeyV"), RELAY_RAZOR),
+    (key("2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD"), RELAY_LANE),
+    (key("2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ"), RELAY_LANE),
+    (key("3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"), RELAY_JITO),
+    (key("3KCKozbAaF75qEU33jtzozcJ29yJuaLJTy2jFdzUY8bT"), RELAY_LANE),
+    (key("3UQUKjhMKaY2S6bjcQD6yHB7utcZt5bfarRCmctpRtUd"), RELAY_BLOX),
+    (key("4ABhJh5rZPjv63RBJBuyWzBK3g9gWMUQdTZP2kiW31V9"), RELAY_RAZOR),
+    (key("4ACfpUFoaSD9bfPdeu6DBt89gB6ENTeHBXCAi87NhDEE"), RELAY_LANE),
+    (key("4TQLFNWK8AovT1gFvda5jfw2oJeRMKEmw7aH6MGBJ3or"), RELAY_LANE),
+    (key("4vieeGHPYPG2MmyPRcYjdiDmmhN3ww7hsFNap8pVN3Ey"), RELAY_LANE),
+    (key("5VY91ws6B2hMmBFRsXkoAAdsPHBJwRfBht4DXox3xkwn"), RELAY_LANE),
+    (key("5YktoWygr1Bp9wiS1xtMtUki1PeYuuzuCF98tqwYxf61"), RELAY_RAZOR),
+    (key("5jA59cXMKQqZAVdtopv8q3yyw9SYfiE3vUCbt7p8MfVf"), RELAY_RAZOR),
+    (key("68Pwb4jS7eZATjDfhmTXgRJjCiZmw1L7Huy4HNpnxJ3o"), RELAY_RAZOR),
+    (key("6rYLG55Q9RpsPGvqdPNJs4z5WTxJVatMB8zV3WJhs5EK"), RELAY_ZEROSLOT),
+    (key("95cfoy472fcQHaw4tPGBTKpn6ZQnfEPfBgDQx6gcRmRg"), RELAY_BLOX),
+    (key("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"), RELAY_JITO),
+    (key("9bnz4RShgq1hAnLnZbP8kbgBg1kEmcJBYQq3gQbmnSta"), RELAY_LANE),
+    (key("ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49"), RELAY_JITO),
+    (key("ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt"), RELAY_JITO),
+    (key("AP6qExwrbRgBAVaehg4b5xHENX815sMabtBzUzVB4v8S"), RELAY_RAZOR),
+    (key("ASTRaoF93eYt73TYvwtsv6fMWHWbGmMUZfVZPo3CRU9C"), RELAY_ASTRALANE),
+    (key("AStRAnpi6kFrKypragExgeRoJ1QnKH7pbSjLAKQVWUum"), RELAY_ASTRALANE),
+    (key("AStrAJv2RN2hKCHxwUMtqmSxgdcNZbihCwc1mCSnG83W"), RELAY_ASTRALANE),
+    (key("AsTRADtvb6tTmrsqULQ9Wji9PigDMjhfEMza6zkynEvV"), RELAY_ASTRALANE),
+    (key("AsTRAEoyMofR3vUPpf9k68Gsfb6ymTZttEtsAbv8Bk4d"), RELAY_ASTRALANE),
+    (key("AsTra79FET4aCKWspPqeSFvjJNyp96SvAnrmyAxqg5b7"), RELAY_ASTRALANE),
+    (key("AstrA1ejL4UeXC2SBP4cpeEmtcFPZVLxx3XGKXyCW6to"), RELAY_ASTRALANE),
+    (key("AstrABAu8CBTyuPXpV4eSCJ5fePEPnxN8NqBaPKQ9fHR"), RELAY_ASTRALANE),
+    (key("AstraT7S7BfzPFVBQRKNRSkv17Rq3pmaWqGyGXzp4NZ5"), RELAY_ASTRALANE),
+    (key("Astran35aiQUF57XZsmkWMtNCtXGLzs8upfiqXxth2bz"), RELAY_ASTRALANE),
+    (key("B2M4NG5eyZp5SBQrSdtemzk5TqVuaWGQnowGaCBt8GyM"), RELAY_RAZOR),
+    (key("BnGKHAC386n4Qmv9xtpBVbRaUTKixjBe3oagkPFKtoy6"), RELAY_RAZOR),
+    (key("Cix2bHfqPcKcM233mzxbLk14kSggUUiz2A87fJtGivXr"), RELAY_ZEROSLOT),
+    (key("Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY"), RELAY_JITO),
+    (key("D2L6yPZ2FmmmTKPgzaMKdhu6EWZcTpLy1Vhx8uvZe7NZ"), RELAY_LANE),
+    (key("Dd7K2Fp7AtoN8xCghKDRmyqr5U169t48Tw5fEd3wT9mq"), RELAY_RAZOR),
+    (key("DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh"), RELAY_JITO),
+    (key("DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL"), RELAY_JITO),
+    (key("EDi4rSy2LZgKJX74mbLTFk4mxoTgT6F7HxxzG2HBAFyK"), RELAY_RAZOR),
+    (key("ENxTEjSQ1YabmUpXAdCgevnHQ9MHdLv8tzFiuiYJqa13"), RELAY_ZEROSLOT),
+    (key("Eb2KpSC8uMt9GmzyAEm5Eb1AAAgTjRaXWFjKyFXHZxF3"), RELAY_ZEROSLOT),
+    (key("FAST3dMFZvESiEipBvLSiXq3QCV51o3xuoHScqRU6cB6"), RELAY_NAMELESS),
+    (key("FASTCKnwwY6iL3CknRgg3Zqir7jeagDDhxSnBQQy5a1C"), RELAY_NAMELESS),
+    (key("FASTHPW6akdGh9PFSdhMTbCuGkCSX7LsUjjnaB2RTQ4v"), RELAY_NAMELESS),
+    (key("FASTKL1AamNKrwnvbKwo4PU8434BBdqVrTtugM6oDU71"), RELAY_NAMELESS),
+    (key("FCjUJZ1qozm1e8romw216qyfQMaaWKxWsuySnumVCCNe"), RELAY_ZEROSLOT),
+    (key("FLASHRzANfcAKDuQ3RXv9hbkBy4WVEKDzoAgxJ56DiE4"), RELAY_NAMELESS),
+    (key("FLAShWTjcweNT4NSotpjpxAkwxUr2we3eXQGhpTVzRwy"), RELAY_NAMELESS),
+    (key("FLAsHZTRcf3Dy1APaz6j74ebdMC6Xx4g6i9YxjyrDybR"), RELAY_NAMELESS),
+    (key("FLAshyAyBcKb39KPxSzXcepiS8iDYUhDGwJcJDPX4g2B"), RELAY_NAMELESS),
+    (key("FLaSHJNm5dWYzEgnHJWWJP5ccu128Mu61NJLxUf7mUXU"), RELAY_NAMELESS),
+    (key("FLaSHR4Vv7sttd6TyDF4yR1bJyAxRwWKbohDytEMu3wL"), RELAY_NAMELESS),
+    (key("FLaShB3iXXTWE1vu9wQsChUKq3HFtpMAhb8kAh1pf1wi"), RELAY_NAMELESS),
+    (key("FLasHXTqrbNvpWFB6grN47HGZfK6pze9HLNTgbukfPSk"), RELAY_NAMELESS),
+    (key("FLasHstqx11M8W56zrSEqkCyhMCCpr6ze6Mjdvqope5s"), RELAY_NAMELESS),
+    (key("FLashhsorBmM9dLpuq6qATawcpqk1Y2aqaZfkd48iT3W"), RELAY_NAMELESS),
+    (key("FogxVNs6Mm2w9rnGL1vkARSwJxvLE8mujTv3LK8RnUhF"), RELAY_BLOX),
+    (key("HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"), RELAY_JITO),
+    (key("HWEoBxYs7ssKuudEjzjmpfJVX7Dvi7wescFsVx2L5yoY"), RELAY_BLOX),
+]
+
+/// Whether an account takes tips, and for whom.
+pub fn relay_of(who: Key) -> u8 {
+    let head = std.bytes.load_u64_be(who.bytes, 0)
+    let (from, to) = (0u64, RELAYS.len())
+    while from < to {
+        let at = (from + to) / 2
+        let one = std.bytes.load_u64_be(RELAYS[at].0.bytes, 0)
+        if one == head { return if RELAYS[at].0 == who { RELAYS[at].1 } else { RELAY_NONE } }
+        if one < head { from = at + 1 } else { to = at }
+    }
+    RELAY_NONE
+}
+
+/// How the pages call them. `None` if nobody has told.
+pub fn relay_name(relay: u8) -> Option<str> {
+    if relay == RELAY_JITO { return .Some("Jito") }
+    if relay == RELAY_ASTRALANE { return .Some("Astralane") }
+    if relay == RELAY_NOZOMI { return .Some("Nozomi") }
+    if relay == RELAY_LUNAR { return .Some("Lunar Lander") }
+    if relay == RELAY_ZEROSLOT { return .Some("0slot") }
+    if relay == RELAY_RAZOR { return .Some("BlockRazor") }
+    if relay == RELAY_NEXT { return .Some("NextBlock") }
+    if relay == RELAY_BLOX { return .Some("bloXroute") }
+    .None
+}
+
+/// Adds what one account got.
+pub fn Tips.add(mut t: Tips, relay: u8, lamports: u64) {
+    if relay == RELAY_NONE || lamports == 0 { return }
+    if relay == RELAY_LANE { t.lane = t.lane.saturating_add(lamports); return }
+    if t.relay == RELAY_NONE || relay == RELAY_JITO || t.relay != RELAY_JITO && lamports > t.other { t.relay = relay }
+    if relay == RELAY_JITO { t.jito = t.jito.saturating_add(lamports) } else { t.other = t.other.saturating_add(lamports) }
+}
+
+pub fn Tips.all(t: Tips) -> u64 { t.jito.saturating_add(t.other).saturating_add(t.lane) }
+
+/// What a transaction that went through has paid to the relays, however deep down.
+pub fn Run.tips(r: Run) -> Tips {
+    let out = NO_TIPS
+    for i in 0..r.held.len() {
+        let h: view Held = r.held[i]
+        if h.writable && h.lamports > h.was_lamports { out.add(relay_of(h.key), h.lamports - h.was_lamports) }
+    }
+    out
+}
+
+/// The same for one that consists of nothing but transfers, budgets and memos, out of what it says itself.
+pub fn plain_tips(t: Transaction, raw: [u8], keys: [Key]) -> Tips {
+    let out = NO_TIPS
+    for order in t.orders {
+        if order.program >= keys.len() || keys[order.program] != SYSTEM || order.length != 12 || order.count < 2 { continue }
+        if order.data + 12 > raw.len() || order.accounts + 2 > raw.len() || std.bytes.load_u32_le(raw, order.data) != 2 { continue }
+        let to = raw[order.accounts + 1].to_u64()
+        if to < keys.len() { out.add(relay_of(keys[to]), std.bytes.load_u64_le(raw, order.data + 4)) }
+    }
+    out
+}

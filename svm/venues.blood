@@ -587,13 +587,21 @@ priv fn find_vault_swap(holdings: [Holding], vault_base: Key, vault_quote: Key) 
     }
 }
 
-/// Identifies the trader wallet from non-vault token balance changes, falling back to the transaction fee payer: also if what this pool gave went into
-/// another one.
+/// Who has traded in a pool that does not say so: of all whose coins have changed that way whoever has signed, and among those the one with the most. If what
+/// this pool gave went into another one, it is whoever paid for the transaction.
 priv fn Market.find_venue_trader(m: Market, store: Store, holdings: [Holding], base: Key, vault_base: Key, buy: bool, keys: [Key]) -> Key {
-    for h in holdings {
-        if h.mint != base || h.account == vault_base { continue }
-        if (buy && h.after > h.before || !buy && h.before > h.after) && !m.is_nobody(store, h.owner) { return h.owner }
+    let (best, most, signed) = (NO_PLACE, 0u64, false)
+    for i in 0..holdings.len() {
+        let h = holdings[i]
+        if h.mint != base || h.account == vault_base || h.after == h.before || (h.after > h.before) != buy { continue }
+        let by = if buy { h.after - h.before } else { h.before - h.after }
+        let signs = holds(m.notes.signers, h.owner)
+        if signed && !signs || signed == signs && by <= most || !m.can_trade(store, h.owner) { continue }
+        best = i
+        most = by
+        signed = signs
     }
+    if best != NO_PLACE { return holdings[best].owner }
     if keys.len() > 0 { keys[0] } else { SYSTEM }
 }
 

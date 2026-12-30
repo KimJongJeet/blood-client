@@ -101,6 +101,8 @@ pub struct Cold {
     funders: u64
     got: Tags
     gave: Tags
+    /// How many wallets got their first SOL from an address, those included that are still in memory.
+    kids: Tags
     /// Coins that nobody has traded for long, as they were found last, and when that was.
     due: Vec<Key>
     looked: u64
@@ -115,7 +117,7 @@ pub struct Cold {
 pub fn Cold.new(secret: std.crypto.SipKey) -> Cold {
     Cold {
         lines: [], index: std.SecureMap.with_key(secret), makers: [], names: [], purses: [], files: [], own: false, coins_wait: [], lines_wait: [], funders_wait: [],
-        funders: 0, got: Tags.new(secret), gave: Tags.new(secret), due: [], looked: 0, woken: [], away: 0, back: 0, lost: 0,
+        funders: 0, got: Tags.new(secret), gave: Tags.new(secret), kids: Tags.new(secret), due: [], looked: 0, woken: [], away: 0, back: 0, lost: 0,
     }
 }
 
@@ -325,7 +327,7 @@ pub fn Market.warm_quote(mut m: Market, quote: Key) {
 }
 
 /// How much of a coin is kept.
-priv fn Market.keeps(m: Market) -> Scale {
+fn Market.keeps(m: Market) -> Scale {
     let s = Scale.standard()
     s.coin_seconds_max = m.coin_seconds_max
     s.coin_minutes_max = m.coin_minutes_max
@@ -466,7 +468,7 @@ priv fn Market.put_away(mut m: Market, place: u64) {
 /// A coin as it lies in the file: written like a market file of this version, and then the stretches of time without us.
 priv fn cold_bytes(c: Coin, s: Scale) -> Vec<u8> {
     let bars = c.seconds.len() + c.minutes.len() + c.hours.len()
-    let out = std.bytes.Bytes.with_capacity(1_024 + bars * SAVE_BAR_BYTES + c.wallets.len() * SAVE_WALLET_BYTES + c.trades.len() * SAVE_TRADE_BYTES + c.transfers.len() * SAVE_TRANSFER_BYTES)
+    let out = std.bytes.Bytes.with_capacity(1_024 + bars * SAVE_BAR_BYTES + c.wallets.len() * SAVE_WALLET_BYTES + c.trades.len() * SAVE_TRADE_BYTES + c.transfers.len() * SAVE_TRANSFER_BYTES + c.together_bytes())
     out.push_u32_le(SAVE_VERSION)
     save_coin(mut out, c, s.coin_seconds_max, s.coin_minutes_max, s.coin_hours_max, s.coin_wallets_max, s.coin_trades_max, s.coin_transfers_max)
     save_holes(mut out, c.holes)
@@ -476,7 +478,7 @@ priv fn cold_bytes(c: Coin, s: Scale) -> Vec<u8> {
 priv fn cold_coin(raw: [u8], secret: std.crypto.SipKey, s: Scale) -> Option<Coin> {
     let r = std.bytes.Reader.new(raw)
     let version = r.u32_le()?
-    if version != SAVE_VERSION { return .None }
+    if version != SAVE_VERSION && version != SAVE_VERSION_V7 { return .None }
     let c = load_coin(mut r, secret, version, s)?
     c.holes = load_holes(mut r)?
     if r.remaining() != 0 { return .None }
@@ -721,10 +723,14 @@ pub fn Cold.learn_funders(mut c: Cold, bytes: [u8]) {
     while at + COLD_FUNDER_BYTES <= bytes.len() {
         c.got.set(key_at(bytes, at), c.funders.to_u32())
         c.gave.set(key_at(bytes, at + 32), c.funders.to_u32())
+        c.kid(key_at(bytes, at + 32))
         c.funders += 1
         at += COLD_FUNDER_BYTES
     }
 }
+
+/// One more wallet has got its first SOL from this one.
+pub fn Cold.kid(mut c: Cold, funder: Key) { c.kids.set(funder, (c.kids.get(funder) ?? 0).saturating_add(1)) }
 
 /// The funder with this number, and the one before it that gave from the same wallet, counted from 1.
 fn Cold.funder(c: Cold, number: u64) -> Option<(FunderEntry, u64)> {
@@ -746,6 +752,7 @@ pub fn Market.fund(mut m: Market, wallet: Key, funder: Key, lamports: u64, at: u
     if m.funders.index.contains(wallet) || m.cold.got.get(wallet) is .Some(_) { return }
     if m.cold.own && m.funders.ring.len() >= m.funders.cap { m.cold.keep_funder(m.funders.ring[m.funders.cursor % m.funders.cap]) }
     m.funders.record(wallet, funder, lamports, at, slot)
+    m.cold.kid(funder)
 }
 
 /// Who gave a wallet its first SOL.
@@ -1007,7 +1014,7 @@ pub fn sync_cold(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.Io
 
 /// The number of the last files that a market file names, 0 if there are none.
 priv fn cold_last(bytes: [u8]) -> u64 {
-    if save_head(bytes) is .None || std.bytes.load_u32_le(bytes, 8) < SAVE_VERSION { return 0 }
+    if save_head(bytes) is .None || std.bytes.load_u32_le(bytes, 8) < SAVE_VERSION_V7 { return 0 }
     let many = std.bytes.load_u32_le(bytes, 76).to_u64()
     if many == 0 || bytes.len() < 80 + many * SAVE_COLD_BYTES { return 0 }
     std.bytes.load_u32_le(bytes, 80 + (many - 1) * SAVE_COLD_BYTES).to_u64()

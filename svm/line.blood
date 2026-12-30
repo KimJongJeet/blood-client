@@ -1023,6 +1023,7 @@ priv fn Live.finish_full_replay_txs(
         let pre_stale: [Key] = tx_meta[i].3
         let o: view Outcome = exec_res.outcomes[i]
         l.count.ran += 1
+        l.market.notes.place = i.to_u32()
 
         let is_unk = blind || !pre_stale.is_empty() || outcome_is_unknown(o)
         if is_unk {
@@ -1069,6 +1070,7 @@ priv fn Live.finish_full_replay_txs(
             if !want_venue && l.cares_venue(one) { want_venue = true }
             if want_coin && want_venue { break }
         }
+        if !is_vote_only(t, keys) { l.market.landed(t, raw, keys, seal, o.fee, o.tips, want_coin || want_venue) }
         if want_coin || want_venue || o.events.len() > 0 || o.holdings.len() > 0 {
             let made_before = l.market.made
             let trades_before = l.market.trades
@@ -1083,6 +1085,7 @@ priv fn Live.finish_full_replay_txs(
                 l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
                 if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
             }
+            l.market.hand_over()
             l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
         } else if exp_read_seal(raw, t.signers) is .Some(ok_seal) {
             let sig_addrs: Vec<Key> = []
@@ -1183,6 +1186,7 @@ priv fn Live.finish_block(
     l.bank.tracker.parallel_waves = if parallel_waves > 0 { parallel_waves } else { 1 }
     if mode_override is .Some(m) { l.bank.tracker.mode = m.clone() }
     if l.fill.deaf { return }
+    l.market.group_up()
     l.market.fees.finish_block(slot, l.market.now)
     l.market.explorer.record_block(ExpBlock {
         slot,
@@ -1225,6 +1229,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     l.open_letters(parent)
     l.drop_letters(parent, slot)
     l.market.slot = slot
+    l.market.new_block()
     l.market.now = made_ms / 1000
     if l.market.since == 0 { l.market.since = l.market.now }
     if gap {
@@ -1266,8 +1271,9 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
         collector = l.full_replay_collector
         l.finish_full_replay_txs(block_raws, tx_meta, exec_res, mut acc, mut stats)
     } else {
-        for _ in 0..tx_count.to_u64() {
+        for i in 0..tx_count.to_u64() {
             let size = r.u16_le()?.to_u64()
+            l.market.notes.place = i.to_u32()
             l.step(r.take(size)?, mut acc, mut ring_slot, mut stats)
         }
     }
@@ -1307,6 +1313,7 @@ priv fn Live.block_threaded(mut l: Live, mut r: std.bytes.Reader) -> Option<()> 
     l.open_letters(parent)
     l.drop_letters(parent, slot)
     l.market.slot = slot
+    l.market.new_block()
     l.market.now = made_ms / 1000
     if l.market.since == 0 { l.market.since = l.market.now }
     if gap {
@@ -1458,6 +1465,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
                     }
                 }
                 l.market.explorer.record_sig(fp_seal, l.market.slot, l.market.now.to_u32(), true, sig_addrs)
+                l.market.landed(t, raw, keys, fp_seal, 0, plain_tips(t, raw, keys), false)
             }
         } else {
             stats.unknown += 1
@@ -1500,6 +1508,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
     if o.doubt { l.count.doubted += 1 }
     let made_before = l.market.made
     let trades_before = l.market.trades
+    l.market.landed(t, raw, keys, seal, o.fee, o.tips, want_coin || want_venue)
     l.market.births(l.bank.store, o.events)
     l.market.hold_in(l.bank.store, keys, o.holdings)
     for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
@@ -1511,6 +1520,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
         l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
         if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
     }
+    l.market.hand_over()
     l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
 }
 

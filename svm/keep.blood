@@ -24,7 +24,7 @@ pub fn save_head(bytes: [u8]) -> Option<SaveHead> {
     if bytes.len() < SAVE_HEAD_BYTES || !std.bytes.eq(bytes[0..8], SAVE_MAGIC) { return .None }
     .Some(SaveHead {
         since: std.bytes.load_u64_le(bytes, 12), slot: std.bytes.load_u64_le(bytes, 28), made: std.bytes.load_u64_le(bytes, 52),
-        trades: std.bytes.load_u64_le(bytes, 60), cold: if std.bytes.load_u32_le(bytes, 8) >= SAVE_VERSION { std.bytes.load_u64_le(bytes, 68) } else { 0 },
+        trades: std.bytes.load_u64_le(bytes, 60), cold: if std.bytes.load_u32_le(bytes, 8) >= SAVE_VERSION_V7 { std.bytes.load_u64_le(bytes, 68) } else { 0 },
     })
 }
 
