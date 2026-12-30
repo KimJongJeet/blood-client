@@ -121,7 +121,7 @@ export function StudioClient() {
         }
       />
 
-      {built && <Figures items={[...(units === undefined ? [] : [[count(units), "compute units"] as [string, string]]), [count(built.bytes), "bytes"]]} />}
+      {built && <Figures className="mt-5 sm:hidden" items={[...(units === undefined ? [] : [[count(units), "compute units"] as [string, string]]), [count(built.bytes), "bytes"]]} />}
 
       {wrote.length > 0 && (
         <section className="card mt-5 p-5 sm:p-8">
@@ -146,7 +146,7 @@ export function StudioClient() {
               <Listing name="LLVM code" text={built.ir} />
               {logs.length > 0 && <Listing name="Log" text={logs.join("\n")} />}
               <a download={`${vial.of.id}.so`} href={`data:application/octet-stream;base64,${built.so}`} className="mt-6 inline-flex h-12 items-center gap-2.5 rounded-[12px] border border-white/20 px-5 text-[17px] font-semibold transition-colors hover:border-accent">
-                <DownloadSimple size={20} weight="bold" /> Program file
+                <DownloadSimple size={20} weight="bold" /> Program file, {count(built.bytes)} bytes
               </a>
             </>
           )}
