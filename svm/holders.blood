@@ -52,6 +52,10 @@ priv const KEEPING: [(Key, u8, str); 23] = [
     (key("LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn"), SPOT_LOCK, "Locked"),
 ]
 
+/// How many wallets one turn goes over in search of holders that nobody can sign for, and how many of those it tests.
+priv const UNSIGNED_SEEN: u64 = 20_000
+priv const UNSIGNED_TESTED: u64 = 100
+
 /// What the accounts of a program are.
 priv fn keeping(program: Key) -> u8 {
     for i in 0..KEEPING.len() { if KEEPING[i].0 == program { return KEEPING[i].1 } }
@@ -119,11 +123,54 @@ pub fn Market.hold_in(mut m: Market, store: Store, keys: [Key], holdings: [Holdi
 pub fn Market.recount_holders(mut m: Market, place: u64) {
     let was = m.coins[place].holders
     m.count_holders(place)
-    let by = m.coins[place].holders.to_f64() - was.to_f64()
+    m.coins[place].shift_bars(was)
+}
+
+/// The coin has another number of holders than the `was` that its bars go by.
+priv fn Coin.shift_bars(mut c: Coin, was: u64) {
+    let by = c.holders.to_f64() - was.to_f64()
     if by == 0.0 { return }
-    m.coins[place].seconds = graft_moved(m.coins[place].seconds, by)
-    m.coins[place].minutes = graft_moved(m.coins[place].minutes, by)
-    m.coins[place].hours = graft_moved(m.coins[place].hours, by)
+    c.seconds = graft_moved(c.seconds, by)
+    c.minutes = graft_moved(c.minutes, by)
+    c.hours = graft_moved(c.hours, by)
+}
+
+/// Up to `most` addresses that count as holders of a coin, although they have never traded it and nobody can sign for them, and which coin that is for each.
+/// An older engine did not look whose they are, and one that never moves its coins again would be counted for ever. `coin` and `wallet` say where to go on.
+/// One turn looks at a part of them.
+pub fn Market.unsigned_holders(m: Market, mut coin: u64, mut wallet: u64, most: u64) -> (Vec<Key>, Vec<Key>) {
+    let (who, mints): (Vec<Key>, Vec<Key>) = ([], [])
+    let (seen, tested) = (0u64, 0u64)
+    while coin < m.coins.len() && who.len() < most && seen < UNSIGNED_SEEN && tested < UNSIGNED_TESTED {
+        let c: view Coin = m.coins[coin]
+        seen += 1
+        if wallet >= c.wallets.len() { coin += 1; wallet = 0; continue }
+        let w = c.wallets[wallet]
+        wallet += 1
+        if w.spot > 0 || w.amount == 0 || w.buys + w.sells > 0 { continue }
+        tested += 1
+        if is_point(false, w.key.bytes) { continue }
+        who.push(w.key)
+        mints.push(c.mint)
+    }
+    (who, mints)
+}
+
+/// What an address is that has these in its account. A token account that owns itself is a lock (Streamflow keeps coins like that).
+pub fn spot_of(who: Key, is: Account) -> u8 {
+    if read_holding(is.owner, is.data) is .Some(h) { return if h.1 == who { SPOT_LOCK } else { 0 } }
+    keeping(is.owner)
+}
+
+/// The chain has told what these addresses are. Whoever is an account of a market or a lock was never a holder.
+pub fn Market.told_spots(mut m: Market, mint: Key, spots: [(Key, u8)]) {
+    let .Some(place) = m.find(mint) else { return }
+    let was = m.coins[place].holders
+    for one in spots {
+        if one.1 == 0 { continue }
+        if m.coins[place].who.get_cloned(one.0) is .Some(at) { if m.coins[place].wallets[at.to_u64()].spot == 0 { m.coins[place].no_holder(at.to_u64(), one.1) } }
+    }
+    m.coins[place].shift_bars(was)
 }
 
 /// Goes through the books of a coin: who in there is no holder, and how many are. What an older engine has taken for a gift from a pool, or to one, was a

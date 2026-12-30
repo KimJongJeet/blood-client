@@ -76,7 +76,7 @@ pub enum FillPhase {
 
 /// What a question is about.
 @derive(Copy, Eq)
-priv enum Aim { Look, Block, Start, Named, Side, Count, Purse, Void }
+priv enum Aim { Look, Block, Start, Named, Side, Count, Purse, Owner, Void }
 
 /// A block that has not been run. `read`: whether its lookup tables were asked for, and everything else that it names. It runs when question `wait` is
 /// answered. `dark`: some of its lookup tables were not there, or too short, when it was read.
@@ -154,6 +154,9 @@ pub struct Fill {
     pools: Vec<Key> = []
     /// Up to which line the mints of the coins on the disk have been asked how many there are.
     counted: u64 = 0
+    /// Up to which coin, and which wallet in it, the holders that nobody can sign for have been looked for.
+    owned: u64 = 0
+    owned_in: u64 = 0
     /// What there is to say in the log.
     notes: Vec<str> = []
     begun: u64 = 0
@@ -1012,9 +1015,15 @@ pub fn Live.side_next(mut l: Live) -> Option<Ask> {
     if keys.len() == 0 && l.fill.caught && l.fill.coins.len() == 0 {
         // There is time for the coins that nobody trades. Their mints do not come into the store.
         let mints = l.market.uncounted(mut l.fill.counted, ASK_MOST)
-        if mints.len() == 0 { return .None }
-        l.fill.side.push(Errand { number: 0, aim: .Count, keys: mints.clone(), block: 0, until, coins: [] })
-        return .Some(Ask { keys: move mints, least: 0 })
+        if mints.len() > 0 {
+            l.fill.side.push(Errand { number: 0, aim: .Count, keys: mints.clone(), block: 0, until, coins: [] })
+            return .Some(Ask { keys: move mints, least: 0 })
+        }
+        // Then for whoever stands among the holders and may be a market. They do not come into the store either.
+        let (whose, of) = l.market.unsigned_holders(mut l.fill.owned, mut l.fill.owned_in, ASK_MOST)
+        if whose.len() == 0 { return .None }
+        l.fill.side.push(Errand { number: 0, aim: .Owner, keys: whose.clone(), block: 0, until, coins: move of })
+        return .Some(Ask { keys: move whose, least: 0 })
     }
     if keys.len() == 0 { return .None }
     .Some(l.aside(move keys, until, move coins))
@@ -1036,6 +1045,7 @@ priv fn Live.side_unsent(mut l: Live) {
 priv fn Live.side_lost(mut l: Live, errand: Errand) {
     l.fill.side_pause = std.perf.now_ns() + FILL_PAUSE_NS
     if errand.aim == .Count { l.fill.counted = 0; return }
+    if errand.aim == .Owner { l.fill.owned = 0; l.fill.owned_in = 0; return }
     if errand.aim == .Purse { for i in 0..errand.keys.len() { l.market.odd.push((errand.coins[2 * i], errand.coins[2 * i + 1])) }; return }
     for one in errand.keys {
         if l.fill.asked.get_cloned(one) == .Some(NO_PLACE) { let _ = l.fill.asked.remove(one) }
@@ -1156,6 +1166,18 @@ pub fn Live.side_back(mut l: Live, move answer: Answer) {
     let from = answer.since()
     l.fill.newest = std.num.max(l.fill.newest, from)
     if errand.aim == .Purse { l.set_purses(answer, errand); return }
+    if errand.aim == .Owner {
+        let i: u64 = 0
+        while i < errand.keys.len() {
+            let (mint, spots): (Key, Vec<(Key, u8)>) = (errand.coins[i], [])
+            while i < errand.keys.len() && errand.coins[i] == mint {
+                if answer.grade(i) == GRADE_EXACT { if answer.accounts[i] is .Some(a) { spots.push((errand.keys[i], spot_of(errand.keys[i], a))) } }
+                i += 1
+            }
+            l.market.told_spots(mint, spots)
+        }
+        return
+    }
     if errand.aim == .Count {
         for i in 0..errand.keys.len() {
             if answer.grade(i) != GRADE_EXACT { continue }

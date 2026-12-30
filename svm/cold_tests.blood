@@ -327,6 +327,54 @@ test "without its folder a market goes on, and has its coins again once that is 
     }
 }
 
+test "an address that belongs to a market or is a lock is no holder, although an older engine has counted it" {
+    let (l, mint, place) = one_coin()
+    let c = l.market.coins[place].holders
+    // Five that nobody can sign for hold some and have never traded: an account of pump.fun's, one of a program that keeps nothing for anybody, one that the
+    // chain knows nothing of, one that is written down as the market that it is, and a token account that owns itself.
+    let ones: [Key] = [who(5), who(6), who(8), who(9), who(11)]
+    for i in 0u64..5 { l.market.hold([Holding { account: who(200 + i.to_u8()), mint, owner: ones[i], before: 0, after: 5_000 + i }]) }
+    l.market.no_holder(place, ones[3], SPOT_POOL)
+    // So does somebody who can sign, and one of whom nobody can, but he has traded.
+    l.market.hold([Holding { account: who(206), mint, owner: who(4), before: 0, after: 9_000 }])
+    l.market.hold([Holding { account: who(207), mint, owner: who(10), before: 0, after: 9_000 }])
+    let tenth = (l.market.coins[place].who.get_cloned(who(10)) ?? 0).to_u64()
+    l.market.coins[place].wallets[tenth].buys = 1
+    assert l.market.coins[place].holders == c + 6
+    let is = l.market.coins[place].minutes.len() - 1
+    l.market.coins[place].minutes[is].holders = (c + 6).to_u32()
+    // Everything is done that anybody waits for.
+    l.fill.phase = .Run
+    l.fill.caught = true
+    l.fill.listed = true
+    l.fill.at = 1_000
+    let .Some(ask) = l.side_next() else { assert false; return }
+    assert ask.keys == [ones[0], ones[1], ones[2], ones[4]] && l.side_next() is .None
+    let lock = Vec.zeroed_u8(165)
+    let _ = Vec.copy_from_slice(mut lock, 0, mint.bytes, 0, 32)
+    let _ = Vec.copy_from_slice(mut lock, 32, ones[4].bytes, 0, 32)
+    lock.put_u64_le(64, 5_004)
+    lock[108] = 1
+    let accounts: Vec<Option<Account>> = [
+        .Some(Account { owner: PUMP, lamports: 5, data: [1, 2], executable: false }), .Some(Account { owner: who(99), lamports: 5, data: [], executable: false }), .None,
+        .Some(Account { owner: TOKEN, lamports: 5, data: move lock, executable: false }),
+    ]
+    l.side_back(Answer { slot: 900, keys: ask.keys.clone(), accounts: move accounts, grades: [GRADE_EXACT, GRADE_EXACT, GRADE_EXACT, GRADE_EXACT], from: 900 })
+    let (first, last) = ((l.market.coins[place].who.get_cloned(ones[0]) ?? 0).to_u64(), (l.market.coins[place].who.get_cloned(ones[4]) ?? 0).to_u64())
+    assert l.market.coins[place].wallets[first].spot == SPOT_CURVE && l.market.coins[place].wallets[last].spot == SPOT_LOCK
+    assert l.market.coins[place].holders == c + 4 && l.market.coins[place].minutes[is].holders.to_u64() == c + 4
+    // Nothing of that comes into the store, and nobody is asked twice.
+    assert !l.bank.store.knows(ones[0]) && !l.bank.store.knows(ones[1]) && l.side_next() is .None
+    // If nobody answers it begins again, with those that are still among the holders.
+    l.fill.owned = 0
+    let .Some(again) = l.side_next() else { assert false; return }
+    assert again.keys == [ones[1], ones[2]]
+    l.side_back(Answer { slot: 0, keys: again.keys.clone(), accounts: [], grades: [], from: 0 })
+    l.fill.side_pause = 0
+    let .Some(third) = l.side_next() else { assert false; return }
+    assert third.keys == [ones[1], ones[2]]
+}
+
 /// The answer to a question about mints: how many there are of each, `None` if the chain does not know it.
 priv fn cold_told(ask: Ask, supplies: [Option<u64>]) -> Answer {
     let s = Store.new(std.crypto.SipKey.from_bytes([5; 16]))

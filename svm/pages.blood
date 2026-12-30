@@ -441,7 +441,8 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_count(mut out, slot)
     page_count(mut out, if c.holes.len() > 0 { c.holes[c.holes.len() - 1].to.to_u64() } else { 0 })
     page_count(mut out, if m.is_hollow(store, place) { 1 } else { 0 })
-    page_count(mut out, c.pad().to_u64())
+    // Of a coin whose curve we have never met nobody knows where it was made.
+    if c.curve == SYSTEM && c.pad() == 0 { out.push_str(",null") } else { page_count(mut out, c.pad().to_u64()) }
     page_next(mut out, if c.fees != std.u64.MAX && c.nearly_whole(m.now) { c.fees.to_f64() / 1_000_000_000.0 } else { std.f64.NAN })
     out.push_byte(']')
 }
