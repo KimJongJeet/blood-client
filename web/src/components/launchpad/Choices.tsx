@@ -45,7 +45,7 @@ export function PairRow({ draft: { pair }, change }: Choice) {
               return (
                 <label key={coin.mint} title={called(coin)} className={`cursor-pointer rounded-full outline-offset-2 outline-accent transition-opacity hover:opacity-100 has-[:focus-visible]:outline-[3px] ${on ? "outline-[3px]" : "opacity-65"}`}>
                   <input type="radio" name="pair" checked={on} onChange={() => change({ pair: coin })} aria-label={called(coin)} className="sr-only" />
-                  <TokenFace token={coin} className="size-11 border border-white/20 text-[19px]" />
+                  <TokenFace token={coin} className="size-11 border border-white/20" />
                 </label>
               );
             })}
@@ -113,7 +113,7 @@ function Burned({ draft: { burn, symbol, pair }, change, face }: Choice & { face
           <div className="flex flex-wrap gap-2">
             <Chip on={burn === SELF} onPick={() => change({ burn: SELF })} face={mine}>{calledOwn(symbol, "Your coin")}</Chip>
             <Chip on={burn !== SELF && !own} onPick={() => change({ burn: BLOOD })} face={<TokenFace token={BLOOD} className="size-7" />}>$BLOOD</Chip>
-            {own && <Chip on onPick={() => {}} face={<TokenFace token={own} className="size-7 text-[14px]" />}>{called(own)}</Chip>}
+            {own && <Chip on onPick={() => {}} face={<TokenFace token={own} className="size-7" />}>{called(own)}</Chip>}
             <button type="button" onClick={() => setOther(true)} className={`${CHIP} bg-white/10 text-white/90 hover:bg-white/20`}><Plus size={17} weight="bold" className="ml-1.5" />Another</button>
           </div>
         )}

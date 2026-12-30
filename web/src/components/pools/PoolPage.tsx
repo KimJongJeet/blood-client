@@ -42,7 +42,7 @@ export function PoolPage({ address }: { address: string }) {
         </Panorama>
         {sides && spots.map((spot, i) => (
           <Tower key={i} spot={spot} href={`/explorer/address/${sides[i].mint}`} title={sides[i].mint} word={sides[i].symbol} name={nice(toNumber(sides[i].has, sides[i].decimals))}>
-            <TokenFace token={sides[i]} className="size-full text-[40px]" />
+            <TokenFace token={sides[i]} className="size-full" />
           </Tower>
         ))}
       </div>

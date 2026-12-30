@@ -56,7 +56,7 @@ export function AmountGlass({ name, token, text, onType, onPick, balance, most, 
         {onPick ? (
           <TokenButton token={token} onPick={onPick} label={name} />
         ) : (
-          token && <span className="flex h-11 shrink-0 items-center gap-2 text-[17px] font-[650]"><TokenFace token={token} className="size-7 text-[15px]" /> <span className="max-w-[9ch] truncate">{token.symbol}</span></span>
+          token && <span className="flex h-11 shrink-0 items-center gap-2 text-[17px] font-[650]"><TokenFace token={token} className="size-7" /> <span className="max-w-[9ch] truncate">{token.symbol}</span></span>
         )}
       </div>
       <p className="mt-0.5 min-h-6 text-[15px] tabular-nums text-white/80">{amount && price ? dollars(amount * price) : ""}</p>

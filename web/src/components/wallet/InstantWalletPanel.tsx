@@ -580,7 +580,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               const amountNum = toNumber(token.amount, token.decimals);
               return (
                 <li key={token.mint} className="flex min-h-[58px] items-center gap-3.5 border-t-2 border-[#340a14] first:border-t-0">
-                  <TokenFace token={token} className="size-9 text-[16px]" />
+                  <TokenFace token={token} className="size-9" />
                   <span className={`${WORDS} min-w-0 flex-1 truncate text-[25px]`}>
                     {token.pool ? (
                       <Way href={`/pools/${token.pool}`} onClick={closeWalletDialog} className="transition-colors hover:text-accent">
@@ -804,7 +804,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                     return (
                       <li key={token.mint} className="border-t-2 border-[#340a14] py-2.5 first:border-t-0">
                         <div className="flex items-center gap-3">
-                          <TokenFace token={token} className="size-9 text-[16px]" />
+                          <TokenFace token={token} className="size-9" />
                           <div className="min-w-0 flex-1">
                             <p className={`${WORDS} truncate text-[24px]`}>{token.symbol}</p>
                             <p className="text-[15px] leading-5 tabular-nums text-white/65">

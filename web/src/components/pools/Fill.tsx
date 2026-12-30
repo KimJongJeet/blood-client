@@ -142,7 +142,7 @@ function Take({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
       <dl className="mt-3 grid gap-1 px-1">
         {([[pool.a, out.a], [pool.b, out.b]] as const).map(([side, amount]) => (
           <div key={side.mint} className="flex min-h-11 items-center justify-between gap-4 text-[17px]">
-            <dt className="flex items-center gap-2.5 font-medium"><TokenFace token={side} className="size-7 text-[14px]" /> {side.symbol}</dt>
+            <dt className="flex items-center gap-2.5 font-medium"><TokenFace token={side} className="size-7" /> {side.symbol}</dt>
             <dd className="font-semibold tabular-nums">{nice(toNumber(amount, side.decimals))}</dd>
           </div>
         ))}

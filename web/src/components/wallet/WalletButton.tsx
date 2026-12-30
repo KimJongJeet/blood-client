@@ -485,7 +485,7 @@ function ExternalAccount({
           const n = toNumber(token.amount, token.decimals);
           return (
             <li key={token.mint} className="flex min-h-[56px] items-center gap-3.5 px-1">
-              <TokenFace token={token} className="size-9 text-[16px]" />
+              <TokenFace token={token} className="size-9" />
               <span className={`${WORDS} min-w-0 flex-1 truncate text-[25px]`}>
                 {token.pool ? (
                   <Way href={`/pools/${token.pool}`} onClick={closeWalletDialog} className="transition-colors hover:text-accent">

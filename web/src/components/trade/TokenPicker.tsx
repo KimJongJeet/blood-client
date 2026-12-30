@@ -2,6 +2,7 @@
 
 import { CaretDown } from "@phosphor-icons/react";
 import { useState } from "react";
+import { DROP } from "@/lib/art";
 import { useCoin } from "@/lib/coin";
 import { GLYPHS } from "@/lib/glyphs";
 import { useHoldings } from "@/lib/holdings";
@@ -12,10 +13,10 @@ import { Pixels } from "../Pixels";
 import { Drops, FIELD, ROW, WORDS } from "../swap/Key";
 import { PixelWindow } from "../Window";
 
-/** A token's own picture, and its first letter until that has loaded or when there is none. */
-export const TokenFace = ({ token, className = "size-7" }: { token: Pick<Token, "mint" | "symbol">; className?: string }) => (
-  <Picture mint={token.mint} className={`rounded-full bg-[#2a0b0f] font-display text-accent ${className}`}>
-    <span>{token.symbol.replace(/^\$/, "").slice(0, 1).toUpperCase()}</span>
+/** A token's own picture, and a drop until that has loaded or when there is none. */
+export const TokenFace = ({ token, className = "size-7", eager }: { token: Pick<Token, "mint">; className?: string; eager?: boolean }) => (
+  <Picture mint={token.mint} eager={eager} className={`rounded-full bg-[#2a0b0f] ${className}`}>
+    <Pixels art={DROP} className="h-[62%]" />
   </Picture>
 );
 
@@ -30,7 +31,7 @@ export function TokenButton({ token, onPick, label }: { token: Token | null; onP
         aria-label={token ? `${label}: ${token.symbol}. Choose another token` : label}
         className="flex h-11 shrink-0 items-center gap-2 rounded-full border border-white/15 bg-[#0b0b0c] pl-2 pr-3 text-[17px] font-[650] transition-colors hover:border-accent/60 hover:bg-[#2b070c]"
       >
-        {token ? <TokenFace token={token} className="size-7 text-[15px]" /> : <span className="w-1" />}
+        {token ? <TokenFace token={token} className="size-7" /> : <span className="w-1" />}
         <span className="max-w-[8ch] truncate">{token?.symbol ?? "Choose"}</span>
         <CaretDown size={13} weight="fill" />
       </button>
@@ -82,7 +83,7 @@ function Picker({ onPick }: { onPick: (token: Token) => void }) {
           return (
             <li key={token.mint} className="min-w-0">
               <button type="button" onClick={() => onPick(token)} className={`${ROW} h-[60px]`}>
-                <TokenFace token={token} className="size-10 text-[19px]" />
+                <TokenFace token={token} className="size-10" />
                 <span className="min-w-0 flex-1">
                   <span className={`${WORDS} block truncate text-[27px]`}>{token.symbol}</span>
                   <span className="block truncate text-[15px] leading-5 text-white/60 group-hover:text-white/85">{token.name}</span>

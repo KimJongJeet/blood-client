@@ -10,12 +10,13 @@ import { Pixels } from "./Pixels";
 /** Seconds until a picture that did not come is asked for once more. That of a coin that was just made can take a moment. */
 const AGAIN = [10, 10, 20, 40];
 
-type Props = { mint: string; className?: string; children: ReactNode };
+/** `eager` is for one that stands on the screen from the start. */
+type Props = { mint: string; className?: string; eager?: boolean; children: ReactNode };
 
 /** The picture, and `children` as long as there is none. `className` is the frame around them. */
 export const Picture = (props: Props) => <Loading key={props.mint} {...props} />;
 
-function Loading({ mint, className = "", children }: Props) {
+function Loading({ mint, className = "", eager, children }: Props) {
   const [there, setThere] = useState(false);
   const [turn, setTurn] = useState(0);
   const spot = useRef<HTMLImageElement>(null);
@@ -36,7 +37,7 @@ function Loading({ mint, className = "", children }: Props) {
   return (
     <span aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden ${className}`}>
       {!there && children}
-      <img key={turn} ref={spot} loading="lazy" decoding="sync" src={pictureOf(mint)} alt="" onLoad={loaded} onError={failed} className={`absolute inset-0 size-full bg-black object-cover ${there ? "" : "opacity-0"}`} />
+      <img key={turn} ref={spot} loading={eager ? "eager" : "lazy"} decoding="sync" src={pictureOf(mint)} alt="" onLoad={loaded} onError={failed} className={`absolute inset-0 size-full bg-black object-cover ${there ? "" : "opacity-0"}`} />
     </span>
   );
 }

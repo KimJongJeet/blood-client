@@ -68,7 +68,7 @@ function TokenKey({ token, onPick, label }: { token: Token | null; onPick: (toke
   return (
     <>
       <button type="button" onClick={() => setOpen(true)} aria-label={token ? `${label}: ${token.symbol}. Choose another token` : label} className={`${KEY} h-11 gap-2.5 px-3 text-[27px] text-white [grid-area:token] sm:h-12`}>
-        {token && <TokenFace token={token} className="size-8 text-[17px]" />}
+        {token && <TokenFace token={token} eager className="size-8" />}
         <span className="max-w-[7ch] truncate sm:max-w-[9ch]">{token?.symbol ?? "Choose"}</span>
         <Pixels art={DOWN} className="h-[10px] w-[14px] shrink-0" />
       </button>

@@ -851,7 +851,7 @@ export function TradeBox({
               ) : from.mint === USDC_MINT ? (
                 <UsdcMark size={18} className="shrink-0" />
               ) : (
-                <TokenFace token={from} className="size-5 text-[12px]" />
+                <TokenFace token={from} eager className="size-5" />
               )}
               <span className="max-w-[7ch] truncate">{from.symbol}</span>
             </span>

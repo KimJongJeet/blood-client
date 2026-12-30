@@ -54,7 +54,7 @@ export function Another<T extends Coin>({ allowed, first = [], onPick, onClose }
           {no && <p role="alert" className="px-3.5 py-2 text-[16px] text-white">{no}</p>}
           {rows.map((coin) => (
             <button key={coin.mint} type="button" disabled={asked !== null} onClick={() => void pick(coin)} className="flex h-[56px] w-full items-center gap-3 px-3 text-left transition-colors hover:bg-blood/25">
-              <TokenFace token={coin} className="size-9 text-[17px]" />
+              <TokenFace token={coin} className="size-9" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[16px] font-semibold leading-tight">{coin.symbol}</span>
                 <span className="block truncate text-[15px] leading-snug text-white/70">{coin.name}</span>
