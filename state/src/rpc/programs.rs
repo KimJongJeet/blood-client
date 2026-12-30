@@ -2,15 +2,17 @@
 
 use super::*;
 use crate::db::lists::ListOf;
-use crate::db::{Amount, Most, Page, Picture, Place, Wanted};
+use crate::db::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};
 use std::net::IpAddr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// So many entries of an index every question may look at.
+/// So many entries of an index, and so much data, are a quick look.
 const QUICK_LOOKS: usize = if cfg!(test) { 10 } else { 250_000 };
-/// Whoever wants more has to wait for a turn, one per caller and some for all of them together.
-const LONG_LOOKS_TOGETHER: usize = 4;
-const LONG_LOOK_TIME: Duration = Duration::from_secs(30);
+const QUICK_BYTES: usize = if cfg!(test) { 100_000 } else { 16 * 1024 * 1024 };
+/// So many looks run at once, for one caller and for all of them together. The others wait for their turn.
+const QUICK_AT_ONCE: (usize, usize) = (8, 32);
+const LONG_AT_ONCE: (usize, usize) = (1, 4);
+const LOOK_TIME: Duration = Duration::from_secs(30);
 const TURN_WAIT: Duration = Duration::from_secs(30);
 
 const PAGE_ROWS: usize = 1_000;
@@ -20,7 +22,7 @@ const MOST_FILTER_BYTES: usize = 128;
 
 const TOO_MANY_MSG: &str = "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with cursor pagination or narrower filters";
 const TOO_LONG_MSG: &str = "too many accounts to look through in 30 seconds; use getProgramAccountsV2 with cursor pagination";
-const NO_TURN_MSG: &str = "too many long looks through whole programs at once; ask again when your last one is done";
+const NO_TURN_MSG: &str = "too many lists of whole programs at once; ask again when your last ones are done";
 const EMPTY_UNKNOWN_MSG: &str = "the token accounts of a mint with nothing in them are not all listed yet";
 
 tokio::task_local! {
@@ -36,9 +38,15 @@ pub(crate) async fn asked_by<F: std::future::Future>(caller: Option<IpAddr>, ans
     }
 }
 
-/// The long looks that are running now.
-pub(super) struct LongLooks {
-    /// Callers that nobody knows share one place.
+/// The looks through whole programs that are running now.
+pub(super) struct Looks {
+    quick: Turns,
+    long: Turns,
+}
+
+struct Turns {
+    each: usize,
+    /// Callers that nobody knows count as one.
     callers: Mutex<HashMap<Option<IpAddr>, Arc<Semaphore>>>,
     together: Arc<Semaphore>,
 }
@@ -49,11 +57,11 @@ struct Turn {
     _together: OwnedSemaphorePermit,
 }
 
-impl Default for LongLooks {
+impl Default for Looks {
     fn default() -> Self {
         Self {
-            callers: Mutex::default(),
-            together: Arc::new(Semaphore::new(LONG_LOOKS_TOGETHER)),
+            quick: Turns::new(QUICK_AT_ONCE),
+            long: Turns::new(LONG_AT_ONCE),
         }
     }
 }
@@ -61,17 +69,25 @@ impl Default for LongLooks {
 #[cfg(test)]
 impl RpcEngine {
     pub(crate) async fn take_turn_for_tests(&self, caller: IpAddr) -> Option<impl Sized> {
-        asked_by(Some(caller), self.long_looks.turn()).await
+        asked_by(Some(caller), self.looks.long.turn()).await
     }
 }
 
-impl LongLooks {
+impl Turns {
+    fn new((each, together): (usize, usize)) -> Self {
+        Self {
+            each,
+            callers: Mutex::default(),
+            together: Arc::new(Semaphore::new(together)),
+        }
+    }
+
     async fn turn(&self) -> Option<Turn> {
         let own = {
             let caller = CALLER.try_with(|caller| *caller).ok();
             let mut callers = self.callers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             callers.retain(|_, looks| Arc::strong_count(looks) > 1);
-            Arc::clone(callers.entry(caller).or_insert_with(|| Arc::new(Semaphore::new(1))))
+            Arc::clone(callers.entry(caller).or_insert_with(|| Arc::new(Semaphore::new(self.each))))
         };
         let both = async {
             Some(Turn {
@@ -80,6 +96,12 @@ impl LongLooks {
             })
         };
         tokio::time::timeout(TURN_WAIT, both).await.ok().flatten()
+    }
+}
+
+impl Most {
+    fn is_quick(&self) -> bool {
+        self.looks == QUICK_LOOKS
     }
 }
 
@@ -207,40 +229,37 @@ fn parse_page_key(by_mint: bool, text: &str) -> Option<(Place, Option<u64>)> {
 }
 
 impl RpcEngine {
-    /// Runs `read` with a limit of looks. If it says that they were not enough (`None`), it runs once more with
-    /// as many as it wants, as soon as it is this caller's turn.
+    /// Runs `read` as a quick look. If that was not enough (`None`), it runs once more as a long one.
     async fn look_through<T, F>(&self, list: ListOf, at: ReadAt, read: F) -> Result<(u64, T), NoList>
     where
         T: Send + 'static,
         F: Fn(&Picture, Most) -> anyhow::Result<Option<T>> + Send + Sync + 'static,
     {
         let gone = Gone::default();
-        let most = |looks| {
-            let gone = Arc::clone(&gone.0);
-            move || Most {
-                rows: MAX_LIST_ACCOUNTS,
-                looks,
-                until: Some(Instant::now() + LONG_LOOK_TIME),
-                gone: Arc::clone(&gone),
-            }
-        };
         let read = Arc::new(read);
-        let (quick, quick_most) = (Arc::clone(&read), most(QUICK_LOOKS));
-        let found = exact::read_picture(&self.db, list.clone(), at, move |picture| {
-            quick(picture, quick_most())
-        });
-        if let (slot, Some(value)) = found.await? {
-            return Ok((slot, value));
+        for (turns, looks, bytes) in [
+            (&self.looks.quick, QUICK_LOOKS, QUICK_BYTES),
+            (&self.looks.long, usize::MAX, MOST_BYTES),
+        ] {
+            let turn = turns.turn().await;
+            let turn = turn.ok_or(NoList::Refused(ERR_RATE_LIMITED, NO_TURN_MSG))?;
+            let (read, gone) = (Arc::clone(&read), Arc::clone(&gone.0));
+            let found = exact::read_picture(&self.db, list.clone(), at, move |picture| {
+                let _turn = &turn;
+                let most = Most {
+                    rows: MAX_LIST_ACCOUNTS,
+                    looks,
+                    bytes,
+                    until: Some(Instant::now() + LOOK_TIME),
+                    gone: Arc::clone(&gone),
+                };
+                read(picture, most)
+            });
+            if let (slot, Some(value)) = found.await? {
+                return Ok((slot, value));
+            }
         }
-        let turn = self.long_looks.turn().await;
-        let turn = turn.ok_or(NoList::Refused(ERR_RATE_LIMITED, NO_TURN_MSG))?;
-        let long_most = most(usize::MAX);
-        let found = exact::read_picture(&self.db, list, at, move |picture| {
-            let _turn = &turn;
-            read(picture, long_most())
-        });
-        let (slot, value) = found.await?;
-        Ok((slot, value.ok_or(NoList::Refused(ERR_RATE_LIMITED, TOO_LONG_MSG))?))
+        Err(NoList::Refused(ERR_RATE_LIMITED, TOO_LONG_MSG))
     }
 
     pub(super) async fn rpc_get_program_accounts(
@@ -299,15 +318,15 @@ impl RpcEngine {
                 if amount == Amount::Zero && !picture.knows_empty {
                     return Ok(Some(Err(EMPTY_UNKNOWN_MSG)));
                 }
-                let is_quick = most.looks == QUICK_LOOKS;
+                let is_quick = most.is_quick();
                 let page = picture.page(&wanted, after, &Most { rows, ..most })?;
-                let Page { mut rows, next, full, .. } = page;
-                if next.is_some() && !v2 && full {
-                    return Ok(Some(Err(TOO_MANY_MSG)));
-                }
-                // Some clients take a page without accounts for the end, so a page looks on until it has one.
-                if next.is_some() && !full && (!v2 || rows.is_empty() && is_quick) {
-                    return Ok(None);
+                let Page { mut rows, next, end, .. } = page;
+                match end {
+                    End::Bytes if is_quick => return Ok(None),
+                    End::Rows | End::Bytes if !v2 => return Ok(Some(Err(TOO_MANY_MSG))),
+                    // Some clients take a page without accounts for the end, so a page looks on until it has one.
+                    End::Looks if !v2 || rows.is_empty() && is_quick => return Ok(None),
+                    _ => {}
                 }
                 if !v2 {
                     rows.sort_unstable_by_key(|(key, _)| *key);
@@ -445,10 +464,11 @@ impl RpcEngine {
                 for wanted in &wanted {
                     let most = Most { rows: most.rows - rows.len(), ..most.clone() };
                     let page = picture.page(wanted, None, &most)?;
-                    match page.next {
-                        Some(_) if page.full => return Ok(Some(Err(LIST_TOO_LONG_ERROR_MSG))),
-                        Some(_) => return Ok(None),
-                        None => rows.extend(page.rows),
+                    match page.end {
+                        End::All => rows.extend(page.rows),
+                        End::Bytes if most.is_quick() => return Ok(None),
+                        End::Rows | End::Bytes => return Ok(Some(Err(LIST_TOO_LONG_ERROR_MSG))),
+                        End::Looks => return Ok(None),
                     }
                 }
                 rows.sort_unstable_by_key(|(key, _)| *key);

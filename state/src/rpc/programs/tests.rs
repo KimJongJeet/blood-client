@@ -191,11 +191,28 @@ async fn a_list_is_looked_for_to_the_end() {
     assert_eq!(refused["error"]["code"], ERR_RATE_LIMITED);
 }
 
+/// Much data takes a long look too, because it takes much memory.
+#[tokio::test]
+async fn accounts_with_much_data_are_listed_as_far_as_they_fit_in() {
+    let (engine, db, _dir) = build_engine(String::new(), "");
+    let rows: Vec<_> = (1..=3).map(|n| ([n; 32], row(PROGRAM, vec![n; 400_000]))).collect();
+    snapshot(&db, X, &rows[..2]);
+    let list = json!([encode_pubkey(&PROGRAM), { "dataSlice": { "offset": 0, "length": 1 } }]);
+    assert_eq!(numbers(&ask(&engine, "getProgramAccounts", list.clone()).await["result"]), [1, 2]);
+
+    snapshot(&db, X + 200, &rows[2..]);
+    let refused = ask(&engine, "getProgramAccounts", list.clone()).await;
+    assert_eq!(refused["error"]["message"], TOO_MANY_MSG);
+    let first = ask(&engine, "getProgramAccountsV2", list).await;
+    assert_eq!(numbers(&first["result"]["accounts"]), [1, 2]);
+    assert_eq!(first["result"]["paginationKey"], encode_pubkey(&[2; 32]));
+}
+
 #[tokio::test]
 async fn a_caller_has_one_long_look_at_a_time_and_all_together_have_four() {
-    let looks = LongLooks::default();
+    let looks = Looks::default();
     let turn = |n: u8| {
-        let turn = asked_by(Some(IpAddr::from([203, 0, 113, n])), looks.turn());
+        let turn = asked_by(Some(IpAddr::from([203, 0, 113, n])), looks.long.turn());
         tokio::time::timeout(Duration::from_millis(50), turn)
     };
     let first = turn(1).await.unwrap();
@@ -207,5 +224,5 @@ async fn a_caller_has_one_long_look_at_a_time_and_all_together_have_four() {
     drop(others);
     drop(turn(6).await.unwrap());
     // Nobody is remembered for ever.
-    assert_eq!(looks.callers.lock().unwrap().len(), 1);
+    assert_eq!(looks.long.callers.lock().unwrap().len(), 1);
 }

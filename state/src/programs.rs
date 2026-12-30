@@ -7,12 +7,13 @@ use rocksdb::SnapshotWithThreadMode;
 
 type Key = [u8; 32];
 
-/// So many accounts are read at a time, in parts of 64 side by side.
+/// So many accounts are read at a time, in parts side by side.
 const READ_AT_ONCE: usize = if cfg!(test) { 4 } else { 1_024 };
+const PART: usize = 64;
 /// After so many entries of an index the clock is looked at again.
 const LOOK_AT_ONCE: usize = if cfg!(test) { 8 } else { 32_768 };
 /// So much data the accounts of one page have at most.
-const MOST_BYTES: usize = if cfg!(test) { 1_000_000 } else { 64 * 1024 * 1024 };
+pub const MOST_BYTES: usize = if cfg!(test) { 1_000_000 } else { 64 * 1024 * 1024 };
 /// Where a token account has its amount.
 const AMOUNT: std::ops::Range<usize> = 64..72;
 
@@ -50,6 +51,8 @@ pub struct Most {
     pub rows: usize,
     /// Entries of the index that are looked at.
     pub looks: usize,
+    /// Data of all accounts together.
+    pub bytes: usize,
     pub until: Option<Instant>,
     /// Set when nobody waits for the page any more.
     pub gone: Arc<AtomicBool>,
@@ -58,12 +61,25 @@ pub struct Most {
 #[derive(Debug, Default)]
 pub struct Page {
     pub rows: Vec<(Key, Arc<StoredAccount>)>,
-    /// Where the list goes on. `None`: this was all.
+    /// Where the list goes on. `None`: this was all, or the first account alone has too many bytes.
     pub next: Option<Place>,
-    /// More accounts fit, but not on this page. Otherwise a page with a `next` ended because of the looks.
-    pub full: bool,
+    pub end: End,
     bytes: usize,
     last: Option<Place>,
+}
+
+/// Why a page has no more accounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum End {
+    /// No others fit.
+    #[default]
+    All,
+    /// Others fit, but this is as many as there may be.
+    Rows,
+    /// Others fit, but with them it is too much data.
+    Bytes,
+    /// Nobody knows whether others fit: it has looked at enough of them, or long enough.
+    Looks,
 }
 
 /// The store as it was at one moment. Layers that come later do not change it.
@@ -83,6 +99,7 @@ impl Most {
         Self {
             rows: usize::MAX,
             looks: usize::MAX,
+            bytes: MOST_BYTES,
             until: None,
             gone: Arc::default(),
         }
@@ -161,6 +178,18 @@ impl Wanted {
 fn is_used_token_account(data: &[u8]) -> bool {
     data.get(108).is_some_and(|state| *state != 0)
         && (data.len() == 165 || data.len() != 355 && data.get(165) == Some(&2))
+}
+
+/// Threads of its own for looks through whole programs, so that small reads never wait behind them.
+fn look_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(16)
+            .thread_name(|i| format!("look-{i}"))
+            .build()
+            .expect("failed to build the pool for looks")
+    })
 }
 
 impl StateDb {
@@ -257,10 +286,10 @@ impl Picture<'_> {
         let (mut looks, mut last) = (0, after);
         loop {
             let mut maybe: Vec<Place> = Vec::with_capacity(READ_AT_ONCE);
-            let (mut goes_on, mut bytes) = (false, 0);
+            let (mut goes_on, mut bytes) = (false, page.bytes);
             let most_looks = LOOK_AT_ONCE.min(most.looks - looks);
             for looked in 0.. {
-                if maybe.len() == READ_AT_ONCE || looked >= most_looks || bytes >= MOST_BYTES {
+                if maybe.len() == READ_AT_ONCE || looked >= most_looks || bytes > most.bytes {
                     goes_on = true;
                     break;
                 }
@@ -289,12 +318,12 @@ impl Picture<'_> {
                     }
                 }
             }
-            self.fill(&mut page, wanted, mint.is_some(), &maybe, most.rows)?;
-            if page.full || !goes_on {
+            self.fill(&mut page, wanted, mint.is_some(), &maybe, most)?;
+            if page.end != End::All || !goes_on {
                 return Ok(page);
             }
             if looks >= most.looks || most.is_over() {
-                page.next = last;
+                (page.end, page.next) = (End::Looks, last);
                 return Ok(page);
             }
         }
@@ -307,7 +336,7 @@ impl Picture<'_> {
         wanted: &Wanted,
         by_mint: bool,
         places: &[Place],
-        most_rows: usize,
+        most: &Most,
     ) -> Result<()> {
         let keys: Vec<Key> = places.iter().map(|place| place.key).collect();
         let rows = self.accounts(&keys, |row| wanted.fits(row))?;
@@ -317,8 +346,8 @@ impl Picture<'_> {
             if by_mint && row.data.get(AMOUNT) != Some(&place.amount.to_le_bytes()[..]) {
                 continue;
             }
-            if page.rows.len() >= most_rows || page.bytes + row.data.len() > MOST_BYTES {
-                page.full = true;
+            if page.rows.len() >= most.rows || page.bytes + row.data.len() > most.bytes {
+                page.end = if page.rows.len() >= most.rows { End::Rows } else { End::Bytes };
                 page.next = page.last;
                 return Ok(());
             }
@@ -335,28 +364,29 @@ impl Picture<'_> {
         keys: &[Key],
         fits: impl Fn(&StoredAccount) -> bool + Sync,
     ) -> Result<Vec<Option<StoredAccount>>> {
-        let parts: Vec<Result<Vec<Option<StoredAccount>>>> = keys
-            .par_chunks(64)
-            .map(|part| {
-                let family = self.db.cf(CF_ACCOUNTS)?;
-                let options = self.options();
-                let rows = self.db.db.batched_multi_get_cf_opt(&family, part, false, &options);
-                part.iter()
-                    .zip(rows)
-                    .map(|(key, row)| {
-                        let newer = self.view.layer.as_ref().and_then(|layer| layer.row(key));
-                        let row = match (newer, row?) {
-                            (Some(newer), _) => newer,
-                            (None, None) => return Ok(None),
-                            (None, Some(row)) => {
-                                bincode::deserialize(&row).context("failed to decode StoredAccount")?
-                            }
-                        };
-                        Ok(Some(row).filter(|row| fits(row)))
-                    })
-                    .collect()
-            })
-            .collect();
+        let read = |part: &[Key]| -> Result<Vec<Option<StoredAccount>>> {
+            let family = self.db.cf(CF_ACCOUNTS)?;
+            let options = self.options();
+            let rows = self.db.db.batched_multi_get_cf_opt(&family, part, false, &options);
+            part.iter()
+                .zip(rows)
+                .map(|(key, row)| {
+                    let newer = self.view.layer.as_ref().and_then(|layer| layer.row(key));
+                    let row = match (newer, row?) {
+                        (Some(newer), _) => newer,
+                        (None, None) => return Ok(None),
+                        (None, Some(row)) => {
+                            bincode::deserialize(&row).context("failed to decode StoredAccount")?
+                        }
+                    };
+                    Ok(Some(row).filter(|row| fits(row)))
+                })
+                .collect()
+        };
+        if keys.len() <= PART {
+            return read(keys);
+        }
+        let parts: Vec<_> = look_pool().install(|| keys.par_chunks(PART).map(read).collect());
         let mut rows = Vec::with_capacity(keys.len());
         for part in parts {
             rows.extend(part?);

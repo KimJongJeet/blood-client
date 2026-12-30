@@ -205,7 +205,8 @@ where
         let epoch = db.exact_epoch();
         let slot = db.exact_slot();
         let value = read(db)?;
-        let is_one = epoch % 2 == 0 && db.exact_epoch() == epoch && db.list_is_exact(&of);
+        // The epoch last: if it is still the same, then nothing has moved while the list was looked up either.
+        let is_one = epoch % 2 == 0 && db.list_is_exact(&of) && db.exact_epoch() == epoch;
         Ok(is_one.then_some((slot, value)))
     })
     .await

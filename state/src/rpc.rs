@@ -669,7 +669,7 @@ pub struct RpcEngine {
     tracked_bundles: Mutex<BundleTracker>,
     svm_stale_memo: SvmStaleMemo,
     sample_cache: Arc<SampleCache>,
-    long_looks: programs::LongLooks,
+    looks: programs::Looks,
 }
 
 impl Drop for RpcEngine {
@@ -1144,7 +1144,7 @@ impl RpcEngine {
             tracked_bundles: Mutex::new(BundleTracker::new()),
             svm_stale_memo: SvmStaleMemo::new(),
             sample_cache: Arc::default(),
-            long_looks: programs::LongLooks::default(),
+            looks: programs::Looks::default(),
         }
     }
 

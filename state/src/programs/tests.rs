@@ -70,7 +70,7 @@ fn list(db: &StateDb, wanted: &Wanted) -> Vec<u8> {
     let (picture, mut found, mut after) = (db.picture_as_it_is(), Vec::new(), None);
     loop {
         let page = picture.page(wanted, after, &most).unwrap();
-        assert!(page.rows.len() <= 2 && page.full == page.next.is_some());
+        assert!(page.rows.len() <= 2 && (page.end == End::Rows) == page.next.is_some());
         found.extend(numbers(&page.rows));
         after = page.next;
         if after.is_none() {
@@ -142,23 +142,25 @@ fn a_page_ends_with_its_rows_its_looks_its_bytes_or_its_time() {
     let picture = db.picture_as_it_is();
     let page = |most: Most, memcmp| {
         let page = picture.page(&of_program(memcmp), None, &most).unwrap();
-        (numbers(&page.rows), page.next.map(|place| place.key[0]), page.full)
+        (numbers(&page.rows), page.next.map(|place| place.key[0]), page.end)
     };
     let all: Vec<u8> = (1..=40).collect();
-    assert_eq!(page(Most::everything(), vec![]), (all.clone(), None, false));
-    assert_eq!(page(Most { rows: 40, ..Most::everything() }, vec![]), (all.clone(), None, false));
-    assert_eq!(page(Most { rows: 39, ..Most::everything() }, vec![]), (all[..39].to_vec(), Some(39), true));
-    assert_eq!(page(Most { looks: 10, ..Most::everything() }, vec![]), (all[..10].to_vec(), Some(10), false));
+    assert_eq!(page(Most::everything(), vec![]), (all.clone(), None, End::All));
+    assert_eq!(page(Most { rows: 40, ..Most::everything() }, vec![]), (all.clone(), None, End::All));
+    assert_eq!(page(Most { rows: 39, ..Most::everything() }, vec![]), (all[..39].to_vec(), Some(39), End::Rows));
+    assert_eq!(page(Most { looks: 10, ..Most::everything() }, vec![]), (all[..10].to_vec(), Some(10), End::Looks));
     // One that does not fit is looked at too.
     let last = vec![(8, vec![40])];
-    assert_eq!(page(Most { looks: 39, ..Most::everything() }, last.clone()), (vec![], Some(39), false));
-    assert_eq!(page(Most::everything(), last), (vec![40], None, false));
+    assert_eq!(page(Most { looks: 39, ..Most::everything() }, last.clone()), (vec![], Some(39), End::Looks));
+    assert_eq!(page(Most::everything(), last), (vec![40], None, End::All));
 
     let over = Most { until: Some(Instant::now()), ..Most::everything() };
-    assert_eq!(page(over, vec![]), (all[..4].to_vec(), Some(4), false));
+    assert_eq!(page(over, vec![]), (all[..4].to_vec(), Some(4), End::Looks));
     let nobody_waits = Most::everything();
     nobody_waits.gone.store(true, Ordering::Relaxed);
-    assert_eq!(page(nobody_waits, vec![]), (all[..4].to_vec(), Some(4), false));
+    assert_eq!(page(nobody_waits, vec![]), (all[..4].to_vec(), Some(4), End::Looks));
+    assert_eq!(page(Most { bytes: 90, ..Most::everything() }, vec![]), (all[..10].to_vec(), Some(10), End::Bytes));
+    assert_eq!(page(Most { bytes: 8, ..Most::everything() }, vec![]), (vec![], None, End::Bytes));
 
     let rows: Vec<_> = (1..=5).map(|n| (n, row(PROGRAM, vec![n; 400_000]))).collect();
     let (_dir, db) = store(&rows);
@@ -166,7 +168,7 @@ fn a_page_ends_with_its_rows_its_looks_its_bytes_or_its_time() {
     let mut after = None;
     for expected in [vec![1, 2], vec![3, 4], vec![5]] {
         let page = picture.page(&of_program(vec![]), after, &Most::everything()).unwrap();
-        assert_eq!((numbers(&page.rows), page.full), (expected, page.next.is_some()));
+        assert_eq!((numbers(&page.rows), page.end == End::Bytes), (expected, page.next.is_some()));
         after = page.next;
     }
     assert_eq!(after, None);

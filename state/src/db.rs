@@ -38,7 +38,7 @@ mod height;
 pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
 #[path = "programs.rs"]
 mod programs;
-pub use programs::{Amount, Most, Page, Picture, Place, Wanted};
+pub use programs::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};
 #[path = "results.rs"]
 mod results;
 pub use results::Heard;
