@@ -48,7 +48,7 @@ A change must not break these:
 
 ## What is welcome now
 
-- **Replay of everything.** The engine in [`svm/`](svm) runs the trades of coins, on accounts from a snapshot. All other transactions are missing, votes included, and with them a bank hash of our own that matches the chain's. It would make every account exact at the newest block, and tell at once which transactions failed. This is the largest piece, and most of what is missing waits for it.
+- **A bank hash of our own.** The engine in [`svm/`](svm) runs every transaction, but it holds only the accounts that blocks have named since it began. What is missing is the sum over every account of Solana, and what a block changes without a transaction: the leader's fees, the clock. Held against the chain's, that hash would make every account exact at the newest block, and tell at once which transactions failed. This is the largest piece, and most of what is missing waits for it.
 - **Alpenglow's certificates.** [`votor.blood`](node/votor.blood) can check one, and it knows the stakes and the keys of the validators. Nothing brings it the certificates of the live network yet.
 - **Other platforms.** So far the node is built and run on Linux on x86-64. Blood itself also supports Linux on arm64 and macOS on Apple silicon.
 
