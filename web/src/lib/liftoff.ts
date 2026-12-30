@@ -21,6 +21,10 @@ const CLIMB = 1.95;
 const CURVE = 3.5;
 const MOST = 40;
 const FLAME = 28;
+/** The tower is so high, and begins so far to the left of the rocket. */
+const TOWER = { high: 93, left: 46 };
+/** On a small phone the room under the words is lower than that. Everything stands to the right of the button then, which ends here. */
+const BUTTON = 80;
 
 /** A bat near and one further off, each with its wings up and down. */
 const BATS = [
@@ -93,9 +97,10 @@ export class Liftoff implements Show {
     this.width = width;
     this.words = phone ? -200 : words.right;
     this.ground = Math.min(phone ? room.bottom - 8 : height, height - 17);
-    this.x = Math.round(phone ? width * 0.46 : Math.max(width * 0.655, words.right + 60));
+    const beside = phone && this.ground - room.top < TOWER.high;
+    this.x = Math.round(beside ? Math.max(width * 0.67, BUTTON + TOWER.left) : phone ? width * 0.46 : Math.max(width * 0.655, words.right + 60));
     const { x, ground } = this;
-    const r = Math.round(Math.min(Math.max((ground - (phone ? room.top : 0)) * 0.37, 26), 34));
+    const r = Math.round(Math.min(Math.max(beside ? (width - x) / 2 - 1 : (ground - (phone ? room.top : 0)) * 0.37, 26), 34));
     this.moon.r = r;
     this.moon.x = x + r - 1;
     this.moon.y = phone ? ground - 44 - Math.round(r * 0.6) : r + 13;

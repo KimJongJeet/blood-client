@@ -31,7 +31,7 @@ export function Coins() {
       <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
         <h2 className="font-display text-[28px] leading-none">Coins <span className="ml-1 text-white/45">{all > 0 && count(all)}</span></h2>
         {all >= SEARCHED && (
-          <label className="pixel-box flex h-11 items-center gap-2.5 px-3.5 focus-within:[--edge:#df2f34] max-sm:order-last max-sm:w-full sm:ml-3 sm:w-[260px]">
+          <label className="pixel-box flex h-11 items-center gap-2.5 px-3.5 focus-within:[--edge:#df2f34] max-sm:flex-1 sm:ml-3 sm:w-[260px]">
             <MagnifyingGlass size={19} weight="bold" aria-hidden className="shrink-0 text-white/60" />
             <input value={words} onChange={(event) => setWords(event.target.value)} aria-label="Find a coin" placeholder="Name or address" spellCheck={false} autoComplete="off" className="h-full w-0 min-w-0 flex-1 bg-transparent text-[17px] text-bone outline-none placeholder:text-white/50" />
           </label>

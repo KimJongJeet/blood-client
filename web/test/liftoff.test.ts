@@ -91,6 +91,23 @@ describe("The launchpad's rocket", () => {
   });
 });
 
+describe("The launchpad on a phone", () => {
+  /** Under the words is the button, 27 pixels high and 75 wide with what is left of it. */
+  const [top, foot, button] = [111, 198, { high: 27, right: 75 }];
+
+  it("has the tower, the rocket and the whole moon beside the button, and nothing of them behind the words", () => {
+    for (const width of [180, 188, 197, 215]) {
+      const scene = new Liftoff();
+      new Panorama().build(new Field(width, foot), scene, { words: { left: 8, top: 20, right: width - 45, bottom: top }, room: { left: 8, top, right: width - 8, bottom: foot }, phone: true });
+      const { x, ground, moon } = scene as unknown as { x: number; ground: number; moon: { x: number; y: number; r: number } };
+      assert.ok(x - 46 > button.right, `${width}: the tower begins at ${x - 46}`);
+      assert.ok(moon.x + moon.r < width, `${width}: the moon ends at ${moon.x + moon.r}`);
+      const highest = Math.min(ground - 93, moon.y - moon.r);
+      assert.ok(highest > top - button.high - 5, `${width}: something is as high as ${highest}`);
+    }
+  });
+});
+
 describe("The moon", () => {
   /** Red on the part of the moon that the rocket leaves free. */
   const dots = (field: InstanceType<typeof Field>) => {

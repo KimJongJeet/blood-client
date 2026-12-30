@@ -47,7 +47,8 @@ export function Launchpad() {
   const [launching, setLaunching] = useState(false);
   return (
     <>
-      <Panorama title="Launchpad" lead="Launch on pump.fun, paired with $BLOOD or any coin it takes." show={scene} whole high="lg:h-[clamp(340px,calc(100dvh-311px),540px)]">
+      {/* The picture is only so high that the coins under it are in sight. On a phone the moon stands beside the button for that. */}
+      <Panorama title="Launchpad" lead="Launch on pump.fun, paired with $BLOOD or any coin it takes." show={scene} whole high="max-[479px]:[&>:last-child]:h-[174px] lg:h-[clamp(340px,calc(100dvh-311px),540px)]">
         {open ? (
           <Button onClick={() => setLaunching(true)} className={LARGE}>Launch</Button>
         ) : (
