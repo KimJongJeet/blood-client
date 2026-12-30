@@ -6,7 +6,7 @@ export const metadata: Metadata = { title: "Blood count, Blood Client" };
 
 export default function At() {
   return (
-    <Page picture="clients" title="Blood count" lead="Which client the nodes run. A full tube would be the whole network.">
+    <Page picture="clients" title="Blood count" lead="What the nodes of Solana run.">
       <Count />
     </Page>
   );

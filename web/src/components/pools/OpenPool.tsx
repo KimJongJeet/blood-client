@@ -7,7 +7,7 @@ import { openWith, type Stage } from "@/lib/carry";
 import { useCoin } from "@/lib/coin";
 import { FEE_MAX, stake } from "@/lib/curve";
 import { amountOf, useHoldings } from "@/lib/holdings";
-import { poolOpened, usePools } from "@/lib/pools";
+import { poolOpened } from "@/lib/pools";
 import { nice, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import { connectWallet, wallet } from "@/lib/wallet";
@@ -27,7 +27,6 @@ export function OpenPool() {
   const coin = useCoin();
   const common = useCommon();
   const holdings = useHoldings();
-  const pools = usePools();
   const [pair, setPair] = useState<[Token, Token]>([SOL_TOKEN, USDC_TOKEN]);
   const [texts, setTexts] = useState<[string, string]>(["", ""]);
   const [fee, setFee] = useState(100);
@@ -42,7 +41,6 @@ export function OpenPool() {
   const amounts = pair.map((token, i) => toNumber(units[i], token.decimals));
   const balances = pair.map((token) => (address ? amountOf(holdings, token) : null));
   const prices = pair.map((token) => common.find(({ mint }) => mint === token.mint)?.price ?? token.price);
-  const same = pools?.find(({ a, b }) => pair.every(({ mint }) => mint === a.mint || mint === b.mint));
 
   const settle = () => void (busy(stage) || setStage(null));
   const type = (i: 0 | 1) => (text: string) => {
@@ -85,7 +83,7 @@ export function OpenPool() {
         Open the pool
       </Act>
       <p className="mt-3.5 min-h-6 text-center text-[16px] text-white/65">
-        {same ? <>This pair has a pool. <Link href={`/pools/${same.address}`} className="font-medium text-white transition-colors hover:text-accent">Add to it instead</Link></> : "Its accounts keep about 0.004 SOL"}
+        Its accounts keep about 0.004 SOL
       </p>
     </div>
   );

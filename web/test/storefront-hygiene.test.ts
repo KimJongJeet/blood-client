@@ -172,13 +172,10 @@ test('screener/Strip.tsx does not render "behind the block" lag text', () => {
 // 5. Open Graph Image Routes & Root Metadata (`layout.tsx`)
 // ---------------------------------------------------------------------------
 
-test("all 4 opengraph-image.tsx routes exist and layout.tsx configures metadataBase + summary_large_image", () => {
-  const ogRoutes = [
-    "src/app/opengraph-image.tsx",
-    "src/app/rpc/opengraph-image.tsx",
-    "src/app/screener/[mint]/opengraph-image.tsx",
-    "src/app/explorer/address/[address]/opengraph-image.tsx",
-  ] as const;
+test("a coin has a preview picture of its own, and every other page shows public/og.jpg", () => {
+  const ogRoutes = ["src/app/screener/[mint]/opengraph-image.tsx"] as const;
+  assert.equal(existsSync(resolve(WEB_ROOT, "public/og.jpg")), true);
+  assert.match(readWebFile("src/app/layout.tsx"), /url: "\/og\.jpg/);
 
   for (const rel of ogRoutes) {
     const absPath = resolve(WEB_ROOT, rel);
@@ -203,84 +200,6 @@ test("all 4 opengraph-image.tsx routes exist and layout.tsx configures metadataB
     layoutCode.includes("summary_large_image"),
     'layout.tsx must configure Twitter card "summary_large_image"',
   );
-});
-
-// ---------------------------------------------------------------------------
-// 6. RPC Proof Card Export, Hostname Redaction & Workbench Invariants
-// ---------------------------------------------------------------------------
-
-test("RpcBenchmark.tsx includes client-side 1200x675 HiDPI Canvas2D PNG proof export with hostname redaction", () => {
-  const src = readWebFile("src/components/rpc/RpcBenchmark.tsx");
-  const code = stripComments(src);
-
-  assert.ok(code.includes("Copy Proof"), 'RpcBenchmark.tsx must keep "Copy Proof" button');
-  assert.ok(code.includes("Export PNG"), 'RpcBenchmark.tsx must render "Export PNG" button');
-  assert.ok(
-    code.includes("blood-rpc-benchmark.png"),
-    'RpcBenchmark.tsx must download PNG as "blood-rpc-benchmark.png"',
-  );
-  assert.ok(
-    code.includes("bloodclient.app/rpc"),
-    'RpcBenchmark.tsx proof card footer must include "bloodclient.app/rpc"',
-  );
-
-  // 1200x675 HiDPI Canvas2D + Blood palette tokens
-  assert.match(code, /\b1200\b/, "RpcBenchmark.tsx must define 1200px proof card width");
-  assert.match(code, /\b675\b/, "RpcBenchmark.tsx must define 675px proof card height");
-  assert.ok(
-    code.includes('getContext("2d")') || code.includes("getContext('2d')"),
-    "RpcBenchmark.tsx must render the proof card via Canvas2D",
-  );
-  assert.ok(code.includes("#050505"), "Proof card must use obsidian #050505 ground");
-  assert.ok(code.includes("#d3202b"), "Proof card must use crimson #d3202b accent");
-  assert.ok(code.includes("#f7f4f3"), "Proof card must use bone #f7f4f3 ink");
-  assert.match(
-    code,
-    /toBlob|toDataURL/,
-    "RpcBenchmark.tsx must export the canvas as a client-side PNG",
-  );
-  assert.ok(code.includes("image/png"), 'RpcBenchmark.tsx must encode PNG with "image/png"');
-
-  // Hostname redaction for custom RPC endpoints with embedded keys or query strings
-  assert.match(
-    code,
-    /function\s+redactCompetitorHost\b/,
-    "RpcBenchmark.tsx must define redactCompetitorHost() to strip custom RPC keys to bare hostname",
-  );
-  assert.match(
-    code,
-    /new URL\([^)]*\)\.hostname/,
-    "RpcBenchmark.tsx must extract bare hostname via URL parsing during redaction",
-  );
-  assert.match(
-    code,
-    /api\[-_\]\?key/i,
-    "RpcBenchmark.tsx must scrub inline API key query parameters as defense-in-depth",
-  );
-});
-
-test("RpcWorkbench.tsx keeps RpcBenchmark below the playground and preserves Wave B polish + sharpened SVM Local State KPI", () => {
-  const src = readWebFile("src/components/rpc/RpcWorkbench.tsx");
-  const code = stripComments(src);
-
-  const playgroundIdx = code.indexOf('id="playground"');
-  const benchmarkIdx = code.indexOf("<RpcBenchmark");
-  assert.ok(playgroundIdx > 0, 'RpcWorkbench.tsx must render id="playground"');
-  assert.ok(
-    benchmarkIdx > playgroundIdx,
-    "RpcWorkbench.tsx must render <RpcBenchmark /> strictly below the playground",
-  );
-  assert.ok(
-    !code.includes('href="#speed-test"'),
-    "RpcWorkbench.tsx must not hoist a #speed-test jump link above the playground",
-  );
-
-  // Wave B + Wave 1–3 polish + sharpened 3rd KPI invariants
-  assert.ok(code.includes("70+ RPC · 7 WS"), 'RpcWorkbench.tsx must preserve "70+ RPC · 7 WS"');
-  assert.ok(code.includes("JSON-RPC 2.0"), 'RpcWorkbench.tsx must preserve "JSON-RPC 2.0"');
-  assert.ok(code.includes("FEE_BAR_SLOTS = 30"), "RpcWorkbench.tsx must preserve 30-bar priority fee chart");
-  assert.ok(code.includes("SVM Local State"), 'RpcWorkbench.tsx must render "SVM Local State" KPI');
-  assert.ok(code.includes("1.25B NVMe"), 'RpcWorkbench.tsx must surface "1.25B NVMe" clarity on SVM Local State');
 });
 
 test("storefront cleanup files contain zero emojis, leaked IPv4 addresses, or Fly/internal hostnames", () => {

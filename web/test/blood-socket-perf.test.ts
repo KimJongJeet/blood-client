@@ -642,45 +642,6 @@ test("priority-fee.ts ingests pushed BloodSocket fees into active oracle and rep
 });
 
 // ---------------------------------------------------------------------------
-// 6. `RpcWorkbench.tsx` Zero-Preflight `text/plain` & WS-First Guards
-// ---------------------------------------------------------------------------
-
-test("RpcWorkbench.tsx uses zero-preflight text/plain for Playground POST, preserves application/json in Copy curl, and subscribes to BloodSocket", () => {
-  const src = readFileSync(resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"), "utf8");
-
-  // Playground fetch must send CORS-safelisted `content-type: text/plain` (eliminates +67 ms OPTIONS preflight).
-  const postBlock = /const postJsonRpc = async \(url: string\) => \{[\s\S]*?\};/.exec(src);
-  assert.ok(postBlock, "RpcWorkbench.tsx must define postJsonRpc");
-  assert.match(
-    postBlock[0],
-    /"content-type":\s*"text\/plain"/,
-    'Playground postJsonRpc must send "content-type": "text/plain" to eliminate CORS preflight',
-  );
-  assert.doesNotMatch(
-    postBlock[0],
-    /application\/json/,
-    "Playground postJsonRpc must not send application/json header",
-  );
-
-  // Copy curl snippet must keep standard `-H "Content-Type: application/json"` for external devs.
-  const copyCurlBlock = /const handleCopyCurl = async \(\) => \{[\s\S]*?\};/.exec(src);
-  assert.ok(copyCurlBlock, "RpcWorkbench.tsx must define handleCopyCurl");
-  assert.ok(
-    copyCurlBlock[0].includes('-H "Content-Type: application/json"'),
-    'Copy curl snippet must preserve -H "Content-Type: application/json"',
-  );
-
-  // Normalized WS endpoint, WS-first telemetry + direct /v1/* fallback, and WS default Live Push Stream with SSE fallback.
-  assert.ok(src.includes('"wss://rpc.bloodclient.app/ws"'));
-  assert.ok(src.includes("subscribeBloodState"));
-  assert.ok(src.includes('"/v1/live"'));
-  assert.ok(src.includes('"/v1/fees"'));
-  assert.ok(src.includes('"/v1/schedule"'));
-  assert.ok(src.includes('useState<StreamMode>("ws")'));
-  assert.ok(src.includes("onWsFallback"));
-});
-
-// ---------------------------------------------------------------------------
 // 7. Slow Vercel API Route Bottleneck Fixes (`/api/coin`, `/api/schedule`, `/api/fees`, `/api/nodes`, `/api/stream`)
 // ---------------------------------------------------------------------------
 

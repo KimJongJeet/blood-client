@@ -81,7 +81,7 @@ export function ExplorerShell({
 
         {showSearch && (
           <div className="w-full shrink-0 md:w-[340px] lg:w-[420px]">
-            <ExplorerSearch compact />
+            <ExplorerSearch />
           </div>
         )}
       </div>

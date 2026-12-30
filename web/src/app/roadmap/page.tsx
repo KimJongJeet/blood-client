@@ -1,21 +1,15 @@
 import type { Metadata } from "next";
-import { Page } from "@/components/Page";
-import { Roadmap } from "@/components/Roadmap";
+import { Climb } from "@/components/road/Climb";
 
 export const metadata: Metadata = {
-  title: "Technical Roadmap | Blood Client",
-  description:
-    "What of Blood Client runs today, what is being built, and what comes after that.",
+  title: "Roadmap | Blood Client",
+  description: "What Blood Client can do today, what is being built, and what comes after that.",
 };
 
 export default function At() {
   return (
-    <Page
-      picture="roadmap"
-      title="Technical Roadmap"
-      lead="What runs today, what is being built, and what comes after that."
-    >
-      <Roadmap full />
-    </Page>
+    <main className="wrap pt-6 sm:pt-7">
+      <Climb />
+    </main>
   );
 }

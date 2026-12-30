@@ -6,7 +6,7 @@ export const metadata: Metadata = { title: "The source, Blood Client" };
 
 export default function At() {
   return (
-    <Page picture="source" title="The source" lead="Before a node talks to you it asks you to sign a token. These are the lines of Blood that answer.">
+    <Page picture="source" title="The source" lead="The lines of Blood that answer another node.">
       <Source />
     </Page>
   );

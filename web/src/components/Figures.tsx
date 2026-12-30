@@ -7,7 +7,7 @@ export function Figures({ items, className = "mt-5" }: { items: [value: ReactNod
       {items.map(([value, label], i) => (
         <div key={label} className={`flex flex-col-reverse justify-end gap-2 bg-panel p-5 sm:px-8 sm:py-7 ${items.length % 2 && i === items.length - 1 ? "max-lg:col-span-2" : ""}`}>
           <dt className="text-[16px] leading-tight text-white/65 sm:text-[17px]">{label}</dt>
-          <dd className="figures min-h-[1em] text-[28px] sm:text-[38px]">{value}</dd>
+          <dd className="figures flex h-[1.2em] items-center text-[28px] sm:text-[38px]">{value}</dd>
         </div>
       ))}
     </dl>

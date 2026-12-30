@@ -1114,15 +1114,12 @@ test("all Wave 6 owned files exist, enforce zero emojis, zero decorative pills, 
 
   const alpSrc = readWebFile("src/components/alpenglow/AlpenglowClient.tsx");
   assert.ok(alpSrc.includes("https://rpc.bloodclient.app/v1/alpenglow"));
-  assert.ok(alpSrc.includes("https://rpc.bloodclient.app/v1/bankhash"));
-  assert.ok(alpSrc.includes("VoteStateV4"));
-  assert.ok(alpSrc.includes("BlockFooterV1.bank_hash"));
-  assert.ok(alpSrc.includes("AccountsLtHash"));
+  // The fires are the relays, and the village needs as many pieces as the erasure code does.
+  assert.ok(alpSrc.includes("new Beacons(ROTOR_TOTAL_SHREDS, ROTOR_REQUIRED_SHREDS)"));
 
   const zkSrc = readWebFile("src/components/zk/ZkClient.tsx");
   assert.ok(zkSrc.includes("https://rpc.bloodclient.app/v1/zk/status"));
   assert.ok(zkSrc.includes("computed_root == onchain_root"));
   assert.ok(zkSrc.includes("getCompressedAccount"));
   assert.ok(zkSrc.includes("getCompressedAccountProof"));
-  assert.ok(zkSrc.includes("BN254 Groth16"));
 });

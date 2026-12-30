@@ -3,9 +3,11 @@
 import { ArrowRight } from "@phosphor-icons/react";
 import Link from "next/link";
 import { useState } from "react";
+import { Fountain } from "@/lib/fountain";
 import { useHoldings } from "@/lib/holdings";
 import { usePools } from "@/lib/pools";
 import { brief, dollars, percent, type PoolView, toNumber, worthOf } from "@/lib/token";
+import { Panorama } from "../Panorama";
 import { TokenFace } from "../trade/TokenPicker";
 import { OpenPool } from "./OpenPool";
 import { Tank } from "./Tank";
@@ -36,50 +38,55 @@ export function Pools() {
   const pools = usePools();
   const { tokens } = useHoldings();
   const mine = (pool: PoolView) => Number(tokens.find(({ mint }) => mint === pool.sharesMint)?.amount ?? 0) / Number(pool.shares);
-  const list = [...(pools ?? [])].sort((x, y) => (worthOf(y) ?? 0) - (worthOf(x) ?? 0));
+  // Crumbs that somebody left behind are no pool to swap in.
+  const list = (pools ?? []).filter((pool) => (worthOf(pool) ?? 1) >= 1 || mine(pool) > 0).sort((x, y) => (worthOf(y) ?? 0) - (worthOf(x) ?? 0));
+
+  const [fountain] = useState(() => new Fountain());
 
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_484px]">
-      {pools && !list.length ? (
-        <First />
-      ) : (
-        <section className="card self-start overflow-hidden rounded-[17px]">
-          <div className={`${COLUMNS} h-[46px] bg-white/[0.045] text-[16px] text-white/60`}>
-            <span>Pool</span>
-            <span className="text-right xl:text-left">Liquidity</span>
-            <span className="max-xl:hidden">Fee</span>
-            <span className="max-xl:hidden">Grown by fees</span>
-            <span className="w-5 max-xl:hidden" />
-          </div>
-          <ul>
-            {list.map((pool) => (
-              <li key={pool.address} className="border-t border-white/10">
-                <Link href={`/pools/${pool.address}`} className={`${COLUMNS} group min-h-[84px] py-3 text-[17px] tabular-nums transition-colors hover:bg-blood/12`}>
-                  <span className="flex min-w-0 items-center gap-3 sm:gap-4">
-                    <Pair pool={pool} className="size-8 text-[16px] sm:size-9 sm:text-[17px]" />
-                    <span className="min-w-0">
-                      <span className="block truncate text-[17px] font-semibold sm:text-[18px]">{pairOf(pool)}</span>
-                      <span className="mt-0.5 block truncate text-[15px] text-white/60">
-                        1 {pool.a.symbol} = {brief(toNumber(pool.b.has, pool.b.decimals) / toNumber(pool.a.has, pool.a.decimals))}<span className="max-sm:hidden"> {pool.b.symbol}</span>
+    <>
+      <Panorama title="Pools" lead="Fill a pool with two tokens. Every swap pays you." show={fountain} high="lg:min-h-[650px]" card={<OpenPool />} />
+      <div className="mt-6">
+        {pools && !list.length ? (
+          <First />
+        ) : (
+          <section className="card overflow-hidden rounded-[17px]">
+            <div className={`${COLUMNS} h-[46px] bg-white/[0.045] text-[16px] text-white/60`}>
+              <span>Pool</span>
+              <span className="text-right xl:text-left">Liquidity</span>
+              <span className="max-xl:hidden">Fee</span>
+              <span className="max-xl:hidden">Grown by fees</span>
+              <span className="w-5 max-xl:hidden" />
+            </div>
+            <ul>
+              {list.map((pool) => (
+                <li key={pool.address} className="border-t border-white/10">
+                  <Link href={`/pools/${pool.address}`} className={`${COLUMNS} group min-h-[84px] py-3 text-[17px] tabular-nums transition-colors hover:bg-blood/12`}>
+                    <span className="flex min-w-0 items-center gap-3 sm:gap-4">
+                      <Pair pool={pool} className="size-8 text-[16px] sm:size-9 sm:text-[17px]" />
+                      <span className="min-w-0">
+                        <span className="block truncate text-[17px] font-semibold sm:text-[18px]">{pairOf(pool)}</span>
+                        <span className="mt-0.5 block truncate text-[15px] text-white/60">
+                          1 {pool.a.symbol} = {brief(toNumber(pool.b.has, pool.b.decimals) / toNumber(pool.a.has, pool.a.decimals))}<span className="max-sm:hidden"> {pool.b.symbol}</span>
+                        </span>
                       </span>
                     </span>
-                  </span>
-                  <span className="text-right font-semibold xl:text-left">
-                    <Inside pool={pool} />
-                    {mine(pool) > 0 && <span className="block text-[15px] font-medium text-accent">{percent(mine(pool))} yours</span>}
-                  </span>
-                  <span className="max-xl:hidden">{percent(pool.fee / 10_000)}</span>
-                  <span className="max-xl:hidden">{percent(grown(pool))}</span>
-                  <ArrowRight size={20} weight="bold" className="text-accent transition-transform group-hover:translate-x-1 max-xl:hidden" />
-                </Link>
-              </li>
-            ))}
-            {!pools && <li className="h-[252px] border-t border-white/10" />}
-          </ul>
-        </section>
-      )}
-      <OpenPool />
-    </div>
+                    <span className="text-right font-semibold xl:text-left">
+                      <Inside pool={pool} />
+                      {mine(pool) > 0 && <span className="block text-[15px] font-medium text-accent">{percent(mine(pool))} yours</span>}
+                    </span>
+                    <span className="max-xl:hidden">{percent(pool.fee / 10_000)}</span>
+                    <span className="max-xl:hidden">{percent(grown(pool))}</span>
+                    <ArrowRight size={20} weight="bold" className="text-accent transition-transform group-hover:translate-x-1 max-xl:hidden" />
+                  </Link>
+                </li>
+              ))}
+              {!pools && <li className="h-[252px] border-t border-white/10" />}
+            </ul>
+          </section>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -91,7 +98,6 @@ function First() {
   return (
     <section className="card self-start p-5 sm:p-8">
       <h2 className="font-display text-[28px] leading-[1.13]">The first pool could be yours</h2>
-      <p className="mt-3 max-w-[60ch] text-[17px] leading-relaxed text-white/70">A pool is as wide as it has of one token and as high as it has of the other. The one who opens it sets the first price.</p>
       <div className="mt-7"><Tank a={EXAMPLE[0]} b={EXAMPLE[1]} fee={100} at={at} onAt={setAt} /></div>
     </section>
   );

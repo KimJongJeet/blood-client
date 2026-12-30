@@ -436,43 +436,16 @@ test("executeRpcCall parses x-blood-edge-cache, x-blood-edge-colo, and x-blood-o
 });
 
 // ---------------------------------------------------------------------------
-// 2. RpcWorkbench & RpcBenchmark Direct Endpoint Wiring
+// 2. The addresses that /rpc shows and asks
 // ---------------------------------------------------------------------------
 
-test("RpcWorkbench.tsx uses direct https://rpc.bloodclient.app + wss://rpc.bloodclient.app/ws and omits top #speed-test link", () => {
-  const workbenchSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
-    "utf8",
-  );
-  assert.ok(
-    workbenchSrc.includes('"https://rpc.bloodclient.app"'),
-    'RpcWorkbench.tsx must reference "https://rpc.bloodclient.app"',
-  );
-  assert.ok(
-    workbenchSrc.includes('"wss://rpc.bloodclient.app/ws"'),
-    'RpcWorkbench.tsx must reference "wss://rpc.bloodclient.app/ws"',
-  );
-  assert.ok(
-    workbenchSrc.includes('"/api/rpc"'),
-    'RpcWorkbench.tsx must preserve "/api/rpc" fallback endpoint',
-  );
-  assert.ok(
-    !workbenchSrc.includes('href="#speed-test"'),
-    'RpcWorkbench.tsx must not render href="#speed-test" above the fold',
-  );
-
-  const benchmarkSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/rpc/RpcBenchmark.tsx"),
-    "utf8",
-  );
-  assert.ok(
-    benchmarkSrc.includes("MEASURED_BLOOD_ENDPOINT"),
-    "RpcBenchmark.tsx must wire MEASURED_BLOOD_ENDPOINT",
-  );
-  assert.ok(
-    benchmarkSrc.includes('id="speed-test"'),
-    'RpcBenchmark.tsx must keep id="speed-test" section anchor',
-  );
+test("/rpc shows https://rpc.bloodclient.app, asks our node itself, and falls back to this site", () => {
+  const askSrc = readFileSync(resolve(WEB_ROOT, "src/lib/ask-rpc.ts"), "utf8");
+  for (const token of ['"https://rpc.bloodclient.app"', '"wss://rpc.bloodclient.app/ws"', '"/api/rpc"', "atNode(RPC_ENDPOINT)"]) {
+    assert.ok(askSrc.includes(token), `ask-rpc.ts must reference ${token}`);
+  }
+  const benchmarkSrc = readFileSync(resolve(WEB_ROOT, "src/components/rpc/RpcBenchmark.tsx"), "utf8");
+  assert.ok(benchmarkSrc.includes('id="speed-test"'), 'RpcBenchmark.tsx must keep id="speed-test" section anchor');
 });
 
 // ---------------------------------------------------------------------------
@@ -657,7 +630,7 @@ test("BloodSocket uses zero-preflight Content-Type: text/plain on HTTP fallback 
   client.reset();
 });
 
-test("state/src/http.rs, RpcWorkbench.tsx and carry.ts wire the /v1/* GET routes and text/plain", () => {
+test("state/src/http.rs, ask-rpc.ts and carry.ts wire the /v1/* GET routes and text/plain", () => {
   const httpRs = readFileSync(resolve(WEB_ROOT, "..", "state/src/http.rs"), "utf8");
   for (const route of [
     '"/v1/slot"',
@@ -673,18 +646,8 @@ test("state/src/http.rs, RpcWorkbench.tsx and carry.ts wire the /v1/* GET routes
     assert.ok(httpRs.includes(route), `state/src/http.rs must expose ${route}`);
   }
 
-  const workbenchSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
-    "utf8",
-  );
-  assert.match(
-    workbenchSrc,
-    /"content-type":\s*"text\/plain"/,
-    'RpcWorkbench.tsx must send zero-preflight "content-type": "text/plain"',
-  );
-  for (const token of ['"/v1/fees"', '"/v1/live"', '"/v1/schedule"', "subscribeBloodState"]) {
-    assert.ok(workbenchSrc.includes(token), `RpcWorkbench.tsx must reference ${token}`);
-  }
+  const askSrc = readFileSync(resolve(WEB_ROOT, "src/lib/ask-rpc.ts"), "utf8");
+  assert.match(askSrc, /"content-type":\s*"text\/plain"/, 'ask-rpc.ts must send zero-preflight "content-type": "text/plain"');
 
   const carrySrc = readFileSync(resolve(WEB_ROOT, "src/lib/carry.ts"), "utf8");
   assert.ok(carrySrc.includes("/v1/blockhash"), "carry.ts must wire /v1/blockhash fallback");

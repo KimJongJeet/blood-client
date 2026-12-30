@@ -1,16 +1,11 @@
 "use client";
 
-import { ArrowClockwise, Pause, Play } from "@phosphor-icons/react";
-import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  CopyHashButton,
-  type ExplorerMetricItem,
-  ExplorerMetricStrip,
-  ExplorerSection,
-} from "@/components/explorer/ExplorerParts";
+import NumberFlow from "@number-flow/react";
+import { useCallback, useEffect, useState } from "react";
+import { Figures } from "@/components/Figures";
+import { Panorama } from "@/components/Panorama";
+import { Beacons } from "@/lib/beacons";
 import { atNode } from "@/lib/door";
-import { count, short } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
 
@@ -632,514 +627,60 @@ export function formatFailureProb(prob: number): string {
 
 // --- PURE_TESTABLE_END ---
 
-const POLL_INTERVAL_MS = 2_500;
+const POLL_MS = 2_500;
 
 export function AlpenglowClient() {
-  const [alpenglow, setAlpenglow] = useState<AlpenglowSnapshot>(() =>
-    normalizeAlpenglowSnapshot(null, null, null),
-  );
-  const [bankHash, setBankHash] = useState<BankHashSnapshot>(() =>
-    normalizeBankHashSnapshot(null, null),
-  );
-  const [dropPct, setDropPct] = useState<number>(8);
-  const [paused, setPaused] = useState<boolean>(false);
-  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [seen, setSeen] = useState<AlpenglowSnapshot>(() => normalizeAlpenglowSnapshot(null, null, null));
+  const [beacons] = useState(() => new Beacons(ROTOR_TOTAL_SHREDS, ROTOR_REQUIRED_SHREDS));
+  const [burning, setBurning] = useState(ROTOR_TOTAL_SHREDS);
 
   const poll = useCallback(async () => {
-    setRefreshing(true);
-    const fetchJson = async (url: string): Promise<unknown | null> => {
-      try {
-        const res = await fetch(atNode(url), {
-          cache: "no-store",
-          signal: AbortSignal.timeout(3_000),
-        });
-        if (!res.ok) return null;
-        return await res.json();
-      } catch {
-        return null;
-      }
-    };
-
-    const [alpRaw, bankRaw, liveRaw, schedRaw] = await Promise.all([
-      fetchJson(ALPENGLOW_API_URL),
-      fetchJson(BANKHASH_API_URL),
-      fetchJson(ALPENGLOW_LIVE_FALLBACK_URL),
-      fetchJson(ALPENGLOW_SCHEDULE_FALLBACK_URL),
-    ]);
-
-    setAlpenglow((had) => keepMeasured(had, normalizeAlpenglowSnapshot(alpRaw, liveRaw, schedRaw)));
-    const newest = normalizeBankHashSnapshot(bankRaw, liveRaw);
-    setBankHash((had) => (newest.source !== "bankhash" && had.source === "bankhash" ? had : newest));
-    setRefreshing(false);
+    const answer = await fetch(atNode(ALPENGLOW_API_URL), { cache: "no-store", signal: AbortSignal.timeout(3_000) }).then((r) => (r.ok ? r.json() : null), () => null);
+    setSeen((had) => keepMeasured(had, normalizeAlpenglowSnapshot(answer, null, null)));
   }, []);
-
   useEffect(() => {
     void poll();
-    if (paused) return;
-    const id = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      void poll();
-    }, POLL_INTERVAL_MS);
+    const id = setInterval(() => void (document.hidden || poll()), POLL_MS);
     return () => clearInterval(id);
-  }, [paused, poll]);
+  }, [poll]);
 
-  const rotorTolerance = useMemo(
-    () =>
-      computeRotorDropTolerance(dropPct, alpenglow.medianRotorMs, alpenglow.medianTurbineMs),
-    [dropPct, alpenglow.medianRotorMs, alpenglow.medianTurbineMs],
-  );
-
-  const hasLiveRotorSamples =
-    alpenglow.medianRotorMs > 0 && alpenglow.medianTurbineMs > 0 && alpenglow.recentSlots.length > 0;
-
-  const maxChartMs = useMemo(() => {
-    let peak = 1;
-    for (const s of alpenglow.recentSlots) {
-      if (s.turbineMs > peak) peak = s.turbineMs;
-      if (s.rotorMs + rotorTolerance.extraTailMs > peak) {
-        peak = s.rotorMs + rotorTolerance.extraTailMs;
-      }
-    }
-    return peak;
-  }, [alpenglow.recentSlots, rotorTolerance.extraTailMs]);
-
-  const kpiItems = useMemo<ExplorerMetricItem[]>(() => {
-    const items: ExplorerMetricItem[] = [];
-    if (alpenglow.medianFastFinalityMs !== null) {
-      items.push({
-        label: "Fast Finality (1 round)",
-        value: `${alpenglow.medianFastFinalityMs.toFixed(1)} ms`,
-        sub: `${Math.round(LEGACY_TOWERBFT_FINALITY_MS / alpenglow.medianFastFinalityMs)}x faster than 12.8 s TowerBFT`,
-        tone: "text-up",
-      });
-    }
-    items.push({
-      label: "VoteStateV4 BLS Keys",
-      value: count(alpenglow.blsValidatorsLoaded),
-      sub: alpenglow.totalValidators > 0 ? `of ${count(alpenglow.totalValidators)} validators` : undefined,
-    });
-    if (alpenglow.blsStakeCoveragePct !== null && alpenglow.blsStakeSol > 0) {
-      items.push({
-        label: "Stake with BLS Keys",
-        value: `${alpenglow.blsStakeCoveragePct.toFixed(alpenglow.blsStakeCoveragePct === 100 ? 0 : 2)}%`,
-        sub: `${(alpenglow.blsStakeSol / 1_000_000).toFixed(1)}M SOL`,
-      });
-    }
-    if (hasLiveRotorSamples && rotorTolerance.speedupVsTurbine > 0) {
-      items.push({
-        label: "PS-P Rotor vs Turbine",
-        value: `${rotorTolerance.speedupVsTurbine.toFixed(2)}x`,
-        sub: `${rotorTolerance.adjustedRotorMs} ms vs ${alpenglow.medianTurbineMs} ms`,
-        tone: "text-accent",
-      });
-    }
-    const chainSlot = `Chain slot #${count(alpenglow.slot)}`;
-    const epoch = `Epoch ${count(alpenglow.epoch)}`;
-    items.push(
-      alpenglow.finalizedSlot !== null
-        ? { label: "Votor Finalized Slot", value: count(alpenglow.finalizedSlot), sub: `${chainSlot} · ${epoch}` }
-        : { label: "Chain Slot", value: count(alpenglow.slot), sub: epoch },
-    );
-    return items;
-  }, [alpenglow, hasLiveRotorSamples, rotorTolerance]);
-
-  const [bankHashVerdict, bankHashTone] =
-    bankHash.replayStatus === "MATCH"
-      ? ["BANKHASH MATCH · ", "font-bold text-up"]
-      : bankHash.replayStatus === "MISMATCH"
-        ? ["BANKHASH MISMATCH · ", "font-bold text-down"]
-        : ["", "text-white/55"];
-
-  const votorRules = [
-    {
-      name: "Fast finalization",
-      needs: `≥ ${VOTOR_FAST_THRESHOLD_PCT}% stake`,
-      tone: "text-up",
-      bars: [["bg-up", VOTOR_FAST_THRESHOLD_PCT]] as const,
-      how: "One round, one NotarVote aggregate",
-      seen: alpenglow.fastFinalizations,
-    },
-    {
-      name: "Slow finalization",
-      needs: `${VOTOR_SLOW_NOTAR_THRESHOLD_PCT}% + ${VOTOR_SLOW_FINAL_THRESHOLD_PCT}%`,
-      tone: "text-accent",
-      bars: [["bg-blood", VOTOR_SLOW_NOTAR_THRESHOLD_PCT], ["bg-accent", VOTOR_SLOW_FINAL_THRESHOLD_PCT]] as const,
-      how: "Two rounds, NotarVote and FinalVote",
-      seen: alpenglow.slowFinalizations,
-    },
-    {
-      name: "Skip certificate",
-      needs: `≥ ${VOTOR_SKIP_THRESHOLD_PCT}% stake`,
-      tone: "text-[#fbbf24]",
-      bars: [["bg-[#fbbf24]", VOTOR_SKIP_THRESHOLD_PCT]] as const,
-      how: "SkipVote over a zeroed hash",
-      seen: alpenglow.skipCerts,
-    },
-  ];
+  const burn = (many: number) => {
+    beacons.burn(many);
+    setBurning(beacons.burning);
+  };
+  /** A fire that somebody touches goes out, or burns again. */
+  const touch = (event: React.MouseEvent<HTMLElement>) => {
+    const canvas = event.currentTarget.querySelector("canvas");
+    if (!canvas || (event.target as HTMLElement).closest("label")) return;
+    const { left, top, width } = canvas.getBoundingClientRect();
+    const fire = beacons.near(((event.clientX - left) * canvas.width) / width, ((event.clientY - top) * canvas.width) / width);
+    if (!fire) return;
+    beacons.turn(fire);
+    setBurning(beacons.burning);
+  };
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <header className="border-b border-white/10 pb-5">
-        <div className="flex flex-wrap items-baseline justify-between gap-4">
-          <div className="min-w-0">
-            <p className="font-mono text-[12px] font-semibold uppercase tracking-[0.08em] text-accent">
-              SIMD-0326 Votor BLS12-381 · PS-P 32-of-64 Rotor · SIMD-0223 BankHash
-            </p>
-            <h1 className="mt-2 font-display text-[clamp(1.9rem,3.6vw,2.9rem)] leading-[1.06] text-bone">
-              Alpenglow Finality Pulse
-            </h1>
-            <p className="mt-2.5 max-w-[68ch] text-[15px] leading-relaxed text-white/65">
-              Live BLS12-381 aggregate certificate telemetry, measured mainnet Turbine vs.
-              1-hop PS-P Rotor relay measurements, and deterministic Sealevel{" "}
-              <code className="font-mono text-[13.5px] text-bone">BlockFooterV1.bank_hash</code>{" "}
-              verification strictly from live Blood node endpoints.
-            </p>
-          </div>
+    <>
+      <div onClick={touch}>
+        <Panorama title="Alpenglow" lead="Half the fires are enough to bring a block home." show={beacons}>
+          <label className="block">
+            <span className="flex items-baseline justify-between gap-4 text-[18px] font-semibold">
+              Put out fires
+              <span className="figures text-[26px]">{burning} burn</span>
+            </span>
+            <input type="range" min={0} max={ROTOR_TOTAL_SHREDS} value={ROTOR_TOTAL_SHREDS - burning} onChange={(event) => burn(ROTOR_TOTAL_SHREDS - Number(event.target.value))} className="slide mt-2" />
+          </label>
+          <p aria-live="polite" className="mt-3 text-[18px] text-white/90">{burning >= ROTOR_REQUIRED_SHREDS ? "The block comes home." : "Too few. The village stays dark."}</p>
+        </Panorama>
+      </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setPaused((p) => !p)}
-              className="inline-flex h-9 items-center gap-1.5 rounded-[8px] border border-white/15 bg-white/[0.03] px-3 text-[13px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white"
-            >
-              {paused ? <Play size={14} weight="fill" /> : <Pause size={14} weight="fill" />}
-              <span>{paused ? "Resume" : "Pause"}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void poll()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-[8px] border border-white/15 bg-white/[0.03] px-3 text-[13px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white"
-            >
-              <ArrowClockwise size={14} weight="bold" className={refreshing ? "animate-spin" : ""} />
-              <span>Refresh</span>
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {/* Top KPI Strip (shown strictly when live telemetry exists) */}
-      {alpenglow.source !== "unavailable" && <ExplorerMetricStrip items={kpiItems} />}
-
-      {/* BLS12-381 Validator Set & Votor Thresholds (shown strictly when live telemetry exists) */}
-      {alpenglow.source === "alpenglow" && (
-        <ExplorerSection
-          title="Votor Quorum Thresholds"
-          right={<span className="font-mono text-[12px] text-white/55">/v1/alpenglow</span>}
-          bodyClassName="p-4 space-y-5"
-        >
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            {votorRules.map(({ name, needs, tone, bars, how, seen }) => (
-              <div key={name} className="min-w-0 border border-white/10 bg-ink/70 p-4">
-                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
-                  <span className="text-[13.5px] font-semibold text-bone">{name}</span>
-                  <span className={`whitespace-nowrap font-mono text-[13px] font-bold tabular-nums ${tone}`}>{needs}</span>
-                </div>
-                <div className="mt-2.5 flex gap-1.5">
-                  {bars.map(([color, share]) => (
-                    <div key={color} className="h-2 flex-1 bg-white/8">
-                      <div className={`h-full ${color}`} style={{ width: `${share}%` }} />
-                    </div>
-                  ))}
-                </div>
-                <p className="mt-2.5 text-[12px] leading-snug text-white/55">
-                  {how}
-                  {seen > 0 && <span className="tabular-nums text-bone"> · {count(seen)} seen</span>}
-                </p>
-              </div>
-            ))}
-          </div>
-
-          <div
-            className={`grid grid-cols-1 gap-px border border-white/10 bg-white/10 ${
-              alpenglow.certsVerified > 0 ? "sm:grid-cols-4" : "sm:grid-cols-3"
-            }`}
-          >
-            <div className="bg-panel px-3.5 py-2.5">
-              <p className="text-[12px] text-white/50">Prime-Order Subgroup Check</p>
-              <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-up">
-                {alpenglow.subgroupVerifiedCount > 0
-                  ? `${count(alpenglow.subgroupVerifiedCount)} keys`
-                  : "G1 & G2 enforced"}
-              </p>
-            </div>
-            {alpenglow.certsVerified > 0 && (
-              <div className="bg-panel px-3.5 py-2.5">
-                <p className="text-[12px] text-white/50">Certificates Verified</p>
-                <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
-                  {count(alpenglow.certsVerified)}
-                </p>
-              </div>
-            )}
-            <div className="bg-panel px-3.5 py-2.5">
-              <p className="text-[12px] text-white/50">Validator Set Root</p>
-              <Link
-                href="/verify-rpc"
-                title={alpenglow.validatorSetRoot ?? undefined}
-                className="mt-1 block font-mono text-[14px] font-semibold text-bone hover:text-accent"
-              >
-                {alpenglow.validatorSetRoot ? short(alpenglow.validatorSetRoot, 6) : "—"}
-              </Link>
-            </div>
-            <div className="bg-panel px-3.5 py-2.5">
-              <p className="text-[12px] text-white/50">Connected Peers</p>
-              <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
-                {alpenglow.peers !== null ? count(alpenglow.peers) : "—"}
-              </p>
-            </div>
-          </div>
-        </ExplorerSection>
-      )}
-
-      {/* Turbine Now vs. Rotor Tomorrow PS-P Split Radar + Adversarial Drop Slider */}
-      <ExplorerSection
-        title="Turbine Now vs. Rotor Tomorrow — PS-P 32-of-64 Split Radar"
-        right={
-          <span className="font-mono text-[12px] text-white/60">
-            Grey: Turbine Tree · Crimson: PS-P Rotor ({dropPct}% drop)
-          </span>
-        }
-        bodyClassName="divide-y divide-white/10"
-      >
-        {/* Interactive 0%-20% Adversarial Relay Drop Slider */}
-        <div className="bg-ink/60 p-4">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <div>
-              <label
-                htmlFor="rotor-drop-slider"
-                className="text-[13.5px] font-semibold text-bone"
-              >
-                Adversarial Relay Drop Simulator (0% – 20%)
-              </label>
-              <p className="mt-0.5 text-[12px] text-white/55">
-                Models PS-P stake-weighted 1-hop Rotor (32 data + 32 parity slices) against
-                Byzantine or dropped relay shards.
-              </p>
-            </div>
-            <div className="font-mono text-[15px] font-bold tabular-nums text-accent">
-              {dropPct}% Relays Dropped
-            </div>
-          </div>
-
-          <div className="mt-3">
-            <input
-              id="rotor-drop-slider"
-              type="range"
-              min={0}
-              max={20}
-              step={1}
-              value={dropPct}
-              onChange={(e) => setDropPct(Number(e.target.value))}
-              aria-label="Adversarial relay drop percentage"
-              className="slide"
-            />
-            <div className="mt-1 flex justify-between font-mono text-[12px] tabular-nums text-white/45">
-              <span>0%<span className="max-sm:hidden"> (Nominal)</span></span>
-              <span>5%</span>
-              <span>10%</span>
-              <span>15%</span>
-              <span>20%<span className="max-sm:hidden"> (Byzantine Ceiling)</span></span>
-            </div>
-          </div>
-
-          <dl className="mt-4 grid grid-cols-2 gap-px border border-white/10 bg-white/10 sm:grid-cols-4">
-            <div className="bg-panel px-3.5 py-2.5">
-              <dt className="text-[12px] text-white/50">Surviving Slices (of 64)</dt>
-              <dd className="mt-1 font-mono text-[16px] font-bold tabular-nums text-bone">
-                {rotorTolerance.expectedSurvivingSlices.toFixed(1)} / {rotorTolerance.totalSlices}
-              </dd>
-              <p className="mt-0.5 font-mono text-[12px] text-up">
-                +{rotorTolerance.sliceMargin.toFixed(1)} above 32-slice RS floor
-              </p>
-            </div>
-            <div className="bg-panel px-3.5 py-2.5">
-              <dt className="text-[12px] text-white/50">Adjusted Rotor Latency</dt>
-              <dd className="mt-1 font-mono text-[16px] font-bold tabular-nums text-accent">
-                {hasLiveRotorSamples ? `${rotorTolerance.adjustedRotorMs.toFixed(1)} ms` : "—"}
-              </dd>
-              <p className="mt-0.5 font-mono text-[12px] text-white/50">
-                {hasLiveRotorSamples ? `+${rotorTolerance.extraTailMs.toFixed(1)} ms tail shift` : "\u00A0"}
-              </p>
-            </div>
-            <div className="bg-panel px-3.5 py-2.5">
-              <dt className="text-[12px] text-white/50">Exact Slot Decode Failure</dt>
-              <dd className="mt-1 font-mono text-[16px] font-bold tabular-nums text-up">
-                {formatFailureProb(rotorTolerance.slotFailureProb)}
-              </dd>
-              <p className="mt-0.5 font-mono text-[12px] text-white/50">
-                RS cliff at {rotorTolerance.maxTolerableDropPct}% drop
-              </p>
-            </div>
-            <div className="bg-panel px-3.5 py-2.5">
-              <dt className="text-[12px] text-white/50">1-Hop Completion Verdict</dt>
-              <dd
-                className={`mt-1 font-mono text-[14px] font-bold ${
-                  rotorTolerance.resilient ? "text-up" : "text-down"
-                }`}
-              >
-                {rotorTolerance.resilient ? "1-HOP HOLDS" : "REPAIR NEEDED"}
-              </dd>
-              <p className="mt-0.5 font-mono text-[12px] text-white/50">
-                {hasLiveRotorSamples && rotorTolerance.speedupVsTurbine > 0
-                  ? `${rotorTolerance.speedupVsTurbine.toFixed(2)}x vs Turbine`
-                  : "Binomial RS(32, 64) model"}
-              </p>
-            </div>
-          </dl>
-        </div>
-
-        {/* Paired Slot Bar Comparison (Hidden when no live slot data exists) */}
-        {alpenglow.recentSlots.length > 0 && (
-          <div className="divide-y divide-white/8">
-            {alpenglow.recentSlots.map((row) => {
-              const adjRotor = round1(row.rotorMs + rotorTolerance.extraTailMs);
-              const turbinePct = Math.max(8, Math.min(100, Math.round((row.turbineMs / maxChartMs) * 100)));
-              const rotorPct = Math.max(6, Math.min(100, Math.round((adjRotor / maxChartMs) * 100)));
-              const savedMs = round1(row.turbineMs - adjRotor);
-
-              return (
-                <div
-                  key={row.slot}
-                  className="grid grid-cols-1 items-center gap-3 px-4 py-3 md:grid-cols-[160px_1fr_145px]"
-                >
-                  <div className="min-w-0">
-                    <Link
-                      href={`/explorer/block/${row.slot}`}
-                      className="font-mono text-[13px] font-semibold tabular-nums text-bone hover:text-accent"
-                    >
-                      #{count(row.slot)}
-                    </Link>
-                    <p className="truncate font-mono text-[12px] text-white/50">
-                      {row.leader.length > 16 ? short(row.leader, 4) : row.leader}
-                      {row.stakeVotedPct !== null ? ` · ${row.stakeVotedPct.toFixed(1)}%` : ""}
-                    </p>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center gap-2.5">
-                      <span className="w-[58px] shrink-0 font-mono text-[12px] text-white/55">
-                        Turbine
-                      </span>
-                      <div className="h-2.5 flex-1 bg-white/[0.06]">
-                        <div
-                          className="h-full bg-bone/35 transition-all duration-200"
-                          style={{ width: `${turbinePct}%` }}
-                        />
-                      </div>
-                      <span className="w-[68px] shrink-0 text-right font-mono text-[12px] tabular-nums text-white/75">
-                        {row.turbineMs.toFixed(1)} ms
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2.5">
-                      <span className="w-[58px] shrink-0 font-mono text-[12px] text-accent">
-                        Rotor
-                      </span>
-                      <div className="h-2.5 flex-1 bg-white/[0.06]">
-                        <div
-                          className="h-full bg-blood transition-all duration-200"
-                          style={{ width: `${rotorPct}%` }}
-                        />
-                      </div>
-                      <span className="w-[68px] shrink-0 text-right font-mono text-[12px] font-semibold tabular-nums text-bone">
-                        {adjRotor.toFixed(1)} ms
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-baseline justify-between font-mono text-[12px] tabular-nums md:flex-col md:items-end">
-                    <span className={savedMs > 0 ? "font-bold text-up" : "font-semibold text-[#fbbf24]"}>
-                      {savedMs > 0 ? `-${savedMs.toFixed(1)} ms` : `+${Math.abs(savedMs).toFixed(1)} ms`}
-                    </span>
-                    <span className="text-[12px] text-white/50">
-                      {row.finalityKind}
-                      {row.shredCount !== null ? ` · ${row.shredCount} relays` : ""}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </ExplorerSection>
-
-      {/* Live BankHash & Sealevel Replay Strip (Hidden when /v1/bankhash has no live data) */}
-      {bankHash.source !== "unavailable" && (
-      <ExplorerSection
-        title="Live BankHash & Deterministic Sealevel Replay Strip"
-        right={
-          <span className={`font-mono text-[12px] ${bankHashTone}`}>{bankHashVerdict}/v1/bankhash</span>
-        }
-        bodyClassName="divide-y divide-white/10"
-      >
-        <div className="grid grid-cols-1 gap-px bg-white/10 md:grid-cols-2">
-          <div className="bg-panel p-4">
-            <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/50">
-              BlockFooterV1.bank_hash (SIMD-0223)
-            </p>
-            <div className="mt-1.5 flex items-center justify-between gap-2">
-              <span className="truncate font-mono text-[13px] font-semibold text-bone">
-                {bankHash.bankHash ?? "—"}
-              </span>
-              {bankHash.bankHash && <CopyHashButton value={bankHash.bankHash} />}
-            </div>
-            <p className="mt-1.5 font-mono text-[12px] text-white/45">
-              SHA-256(SHA-256(parent_bank_hash || sig_count || last_blockhash) || lthash_checksum)
-            </p>
-          </div>
-
-          <div className="bg-panel p-4">
-            <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/50">
-              AccountsLtHash Checksum (SIMD-0215 BLAKE3 XOF)
-            </p>
-            <div className="mt-1.5 flex items-center justify-between gap-2">
-              <span className="truncate font-mono text-[13px] font-semibold text-bone">
-                {bankHash.accountsLtHashChecksum ?? "—"}
-              </span>
-              {bankHash.accountsLtHashChecksum && (
-                <CopyHashButton value={bankHash.accountsLtHashChecksum} />
-              )}
-            </div>
-            <p className="mt-1.5 font-mono text-[12px] text-white/45">
-              1,024 x u16 homomorphic lattice limbs (2,048 B) ·{" "}
-              <Link href="/verify-rpc" className="text-accent hover:underline">
-                Inspect proof boundary
-              </Link>
-            </p>
-          </div>
-        </div>
-
-        <dl className="grid grid-cols-2 gap-px bg-white/10 sm:grid-cols-4">
-          <div className="bg-panel px-4 py-3">
-            <dt className="text-[12px] text-white/50">Replayed Slot</dt>
-            <dd className="mt-1 font-mono text-[15px] font-bold tabular-nums text-bone">
-              {bankHash.slot > 0 ? `#${count(bankHash.slot)}` : "—"}
-            </dd>
-          </div>
-          <div className="bg-panel px-4 py-3">
-            <dt className="text-[12px] text-white/50">Transactions / Sigs</dt>
-            <dd className="mt-1 font-mono text-[15px] font-bold tabular-nums text-bone">
-              {bankHash.txCount !== null ? count(bankHash.txCount) : "—"} /{" "}
-              {bankHash.signatureCount !== null ? count(bankHash.signatureCount) : "—"}
-            </dd>
-          </div>
-          <div className="bg-panel px-4 py-3">
-            <dt className="text-[12px] text-white/50">Sealevel Replay Time</dt>
-            <dd className="mt-1 font-mono text-[15px] font-bold tabular-nums text-up">
-              {bankHash.replayMs !== null ? `${bankHash.replayMs.toFixed(1)} ms` : "—"}
-            </dd>
-          </div>
-          <div className="bg-panel px-4 py-3">
-            <dt className="text-[12px] text-white/50">Parallel Execution Lanes</dt>
-            <dd className="mt-1 font-mono text-[15px] font-bold tabular-nums text-bone">
-              {bankHash.parallelWorkers !== null
-                ? `${bankHash.parallelWorkers} Blood SVM ${bankHash.parallelWorkers === 1 ? "lane" : "lanes"}`
-                : "—"}
-            </dd>
-          </div>
-        </dl>
-      </ExplorerSection>
-      )}
-    </div>
+      <Figures
+        items={[
+          [seen.medianTurbineMs ? <NumberFlow key="today" value={seen.medianTurbineMs} suffix=" ms" /> : "…", "to reach us today"],
+          [seen.medianRotorMs ? <NumberFlow key="fires" value={seen.medianRotorMs} suffix=" ms" /> : "…", "over the fires"],
+          [seen.blsValidatorsLoaded ? <NumberFlow key="ready" value={seen.blsValidatorsLoaded} /> : "…", "validators ready"],
+        ]}
+      />
+    </>
   );
 }

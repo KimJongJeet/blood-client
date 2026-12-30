@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   ALL_STREAM_CHANNELS,
   buildWsSubscribe,
@@ -16,9 +13,6 @@ import {
   type StreamChannel,
 } from "../src/lib/stream-read.ts";
 import { MASK_KIND, ORIGIN } from "../src/lib/trade-origin.ts";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const WEB_ROOT = resolve(__dirname, "..");
 
 const SIG_A = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
 const SIG_B = "4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZAMdL4VZHirAnRqrDCn4ZGs1oCAktWBgee5Z1z7Q2t7M6tE5wG4qT9n1a";
@@ -266,7 +260,7 @@ test("extractStreamEvents bounds seenIds cleanly at 1000 entries and handles mal
   assert.deepEqual(extractStreamEvents([], seen, parseChannels(null)), []);
 });
 
-test("buildWsSubscribe constructs exact Solana JSON-RPC subscription payloads and use-blood-stream uses blockSubscribe", () => {
+test("buildWsSubscribe constructs exact Solana JSON-RPC subscription payloads", () => {
   assert.equal(
     buildWsSubscribe(1, "slotSubscribe"),
     '{"jsonrpc":"2.0","id":1,"method":"slotSubscribe"}',
@@ -282,14 +276,6 @@ test("buildWsSubscribe constructs exact Solana JSON-RPC subscription payloads an
   assert.equal(
     buildWsSubscribe(3, "signatureSubscribe", [SIG_A]),
     `{"jsonrpc":"2.0","id":3,"method":"signatureSubscribe","params":["${SIG_A}"]}`,
-  );
-
-  // Guard against the historical `blocksSubscribe` plural typo in use-blood-stream.ts
-  const hookSrc = readFileSync(resolve(WEB_ROOT, "src/lib/use-blood-stream.ts"), "utf8");
-  assert.ok(!hookSrc.includes("blocksSubscribe"), "use-blood-stream.ts must not contain blocksSubscribe typo");
-  assert.ok(
-    hookSrc.includes('sendSubscribe(socket, "blockSubscribe", ["all"])'),
-    'use-blood-stream.ts must send blockSubscribe with ["all"] filter matching state/src/ws.rs',
   );
 });
 

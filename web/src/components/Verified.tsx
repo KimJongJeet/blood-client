@@ -11,8 +11,8 @@ export function Verified() {
       <div className="flex flex-wrap items-center gap-x-9 gap-y-6 p-5 sm:px-10 sm:py-9">
         <Pixels art={PICTURES.verify} className="h-[88px] w-24 lg:h-[132px] lg:w-36" />
         <div className="min-w-[min(100%,300px)] flex-1">
-          <h2 className="font-display text-[34px] leading-[1.13]">Every block, verified</h2>
-          <p className="mt-2 max-w-[56ch] text-[17px] leading-[1.55] text-white/75">A tube for every slot of Solana. It fills with the shreds that strangers send. Once every signature in the block holds, plasma rises to the top.</p>
+          <h2 className="font-display text-[34px] leading-[1.13]">The last blocks</h2>
+          <p className="mt-2 max-w-[56ch] text-[17px] leading-[1.55] text-white/75">Every tube is a block, filling up as it reaches us.</p>
         </div>
         <div className="pair w-full sm:w-auto">
           <ButtonLink href="/verify" after={ArrowRight}>Look inside</ButtonLink>

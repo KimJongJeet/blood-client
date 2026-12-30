@@ -204,34 +204,6 @@ function sanitizeText(raw: string, maxLen = MAX_RPC_ERROR_LEN): string {
   return `${cleaned.slice(0, maxLen - 3).trimEnd()}...`;
 }
 
-function sanitizeCompetitorLabel(label: string): string {
-  if (typeof label !== "string") return "Custom RPC";
-  const trimmed = label.trim();
-  if (!trimmed) return "Custom RPC";
-
-  // If the entire label is a URL (with or without scheme), reduce it to its safe hostname
-  // so path-embedded API keys, query strings, and credentials are never leaked.
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      return parsed.hostname || "Custom RPC";
-    } catch {
-      return "Custom RPC";
-    }
-  }
-  if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?[/?#]/i.test(trimmed)) {
-    try {
-      const parsed = new URL(`https://${trimmed}`);
-      return parsed.hostname || "Custom RPC";
-    } catch {
-      return "Custom RPC";
-    }
-  }
-
-  const sanitized = sanitizeText(trimmed, 80);
-  return sanitized || "Custom RPC";
-}
-
 function isDisallowedIpv4(host: string): boolean {
   const match = IPV4_RE.exec(host);
   if (!match) return false;
@@ -421,68 +393,6 @@ export function computeBenchmarkSummary(
     deltaMs,
     winner,
   };
-}
-
-export function formatBenchmarkProof(
-  rows: readonly BenchmarkRowResult[],
-  competitorLabel: string,
-): string {
-  const safeCompetitor = sanitizeCompetitorLabel(competitorLabel);
-  const summary = computeBenchmarkSummary(rows);
-  const lines: string[] = [
-    `Blood RPC vs ${safeCompetitor} (Solana Mainnet)`,
-  ];
-
-  if (rows.length === 0) {
-    lines.push("No benchmark results recorded.");
-  } else {
-    for (const row of rows) {
-      const bloodRpcCount =
-        typeof row.blood.bloodRpcCalls === "number" && Number.isFinite(row.blood.bloodRpcCalls)
-          ? Math.max(0, Math.round(row.blood.bloodRpcCalls))
-          : 0;
-      const bloodSource = row.blood.bloodSource?.trim() || "blood-rpc";
-      const safeEdgeColo = row.blood.edgeColo ? sanitizeText(row.blood.edgeColo, 16) : "";
-      const edgePart = safeEdgeColo ? `, ${safeEdgeColo} edge` : "";
-      const bloodText = row.blood.ok
-        ? `${Math.round(row.blood.ms)}ms (${bloodSource}${edgePart}, ${bloodRpcCount} RPC)`
-        : `${sanitizeText(row.blood.error || "Failed", 60)} (${Math.round(row.blood.ms)}ms)`;
-
-      const compText = row.competitor.ok
-        ? `${Math.round(row.competitor.ms)}ms`
-        : sanitizeText(row.competitor.error || "Failed", 60);
-
-      const speedupSuffix =
-        row.speedup !== null && Number.isFinite(row.speedup) ? ` [${row.speedup}x]` : "";
-
-      lines.push(
-        `- ${row.method}: Blood ${bloodText} vs ${safeCompetitor} ${compText}${speedupSuffix}`,
-      );
-    }
-
-    const total = rows.length;
-    const sharedTag =
-      summary.sharedCount > 0 && summary.sharedCount < total
-        ? ` (${summary.sharedCount} shared)`
-        : "";
-    const bloodSummary =
-      summary.bloodAvgMs !== null
-        ? `Blood avg ${summary.bloodAvgMs}ms (${summary.bloodOkCount}/${total} ok, ${summary.bloodTotalExternalRpcCalls} RPC)`
-        : `Blood ${summary.bloodOkCount}/${total} ok (${summary.bloodTotalExternalRpcCalls} RPC)`;
-
-    const compSummary =
-      summary.competitorAvgMs !== null
-        ? `${safeCompetitor} avg ${summary.competitorAvgMs}ms (${summary.peerOkCount}/${total} ok)`
-        : `${safeCompetitor} ${summary.peerOkCount}/${total} ok`;
-
-    const speedupPart =
-      summary.speedupRatio !== null ? ` | Avg speedup: ${summary.speedupRatio}x` : "";
-
-    lines.push(`Summary${sharedTag}: ${bloodSummary} vs ${compSummary}${speedupPart}`);
-  }
-
-  lines.push(`Endpoint: ${MEASURED_BLOOD_ENDPOINT} | Live test: https://bloodclient.app/rpc`);
-  return lines.join("\n");
 }
 
 function estimateBase64Bytes(b64: string): number {
@@ -757,7 +667,6 @@ export async function executeRpcCall(opts: {
         method: opts.method,
         params: opts.params,
       }),
-      cache: "no-store",
       signal: merged.signal,
     });
 

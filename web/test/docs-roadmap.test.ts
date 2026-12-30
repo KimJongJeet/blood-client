@@ -456,16 +456,13 @@ test("Honest RPC, roadmap, and typography guards: the methods, no false zero-RPC
     'Scene.tsx must not claim blanket "zero external RPC" on the web app',
   );
 
-  // BloodRpcApi.tsx & RpcWorkbench.tsx must document the expanded 70+ Solana JSON-RPC coverage
+  // BloodRpcApi.tsx must document the expanded 70+ Solana JSON-RPC coverage, and the wall of /rpc must have it,
   // and protocol guarantees (finalized, per-IP 429/-32005, non-truncating GPA, honest execution status).
   const docSrc = readFileSync(
     resolve(WEB_ROOT, "src/components/docs/chapters/BloodRpcApi.tsx"),
     "utf8",
   );
-  const workbenchSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
-    "utf8",
-  );
+  const methodsSrc = readFileSync(resolve(WEB_ROOT, "src/lib/methods.ts"), "utf8");
 
   const expandedMethods = [
     "getTransactionCount",
@@ -491,19 +488,12 @@ test("Honest RPC, roadmap, and typography guards: the methods, no false zero-RPC
 
   for (const method of expandedMethods) {
     assert.ok(docSrc.includes(method), `BloodRpcApi.tsx must document ${method}`);
-    assert.ok(workbenchSrc.includes(method), `RpcWorkbench.tsx must document ${method}`);
+    assert.ok(methodsSrc.includes(`"${method}"`), `methods.ts must have ${method}`);
   }
 
   for (const token of ["finalized", "-32005", "getProgramAccountsV2"]) {
     assert.ok(docSrc.includes(token), `BloodRpcApi.tsx must document ${token}`);
-    assert.ok(workbenchSrc.includes(token), `RpcWorkbench.tsx must document ${token}`);
   }
-
-  // Keep Live RPC Speed Test below the playground in RpcWorkbench.tsx
-  assert.ok(
-    workbenchSrc.indexOf("<RpcBenchmark") > workbenchSrc.indexOf('id="playground"'),
-    "RpcWorkbench.tsx must keep Live RPC Speed Test below the playground",
-  );
 
   // Typography >= 12px and zero emojis across all owned TSX files
   const ownedTsx = [

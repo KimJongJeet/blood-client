@@ -707,26 +707,6 @@ test("facts.ts, QuicWritePath.tsx, Limits.tsx, and road.ts lock Prophet QUIC man
   }
 });
 
-test('RpcBenchmark.tsx exposes id="speed-test" without promoting a top anchor in RpcWorkbench.tsx', () => {
-  const benchmarkSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/rpc/RpcBenchmark.tsx"),
-    "utf8",
-  );
-  assert.ok(
-    benchmarkSrc.includes('id="speed-test"'),
-    'RpcBenchmark.tsx must expose id="speed-test"',
-  );
-
-  const workbenchSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
-    "utf8",
-  );
-  assert.ok(
-    !workbenchSrc.includes('href="#speed-test"'),
-    "RpcWorkbench.tsx must keep Live Speed Test below the playground rather than linking it at the top",
-  );
-});
-
 test("schedule route never touches external Solana/Helius RPC, and edited files contain zero leaked IPs, Fly URLs, emojis, or decorative pills", () => {
   const routeSrc = readFileSync(
     resolve(WEB_ROOT, "src/app/api/schedule/route.ts"),
@@ -777,22 +757,7 @@ test("schedule route never touches external Solana/Helius RPC, and edited files 
     );
   }
 
-  // Ensure RpcWorkbench QUIC KPI card, QuicWritePath, and Limits use bare typography (no decorative pill badges)
-  const workbenchSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
-    "utf8",
-  );
-  assert.ok(workbenchSrc.includes("Prophet 0.00ms"), "RpcWorkbench must render Prophet 0.00ms sublabel");
-  const kpiBlockMatch = /const kpiItems = useMemo\(\(\) => \{[\s\S]*?\}, \[[^\]]+\]\);/.exec(
-    workbenchSrc,
-  );
-  assert.ok(kpiBlockMatch, "kpiItems memo must exist in RpcWorkbench.tsx");
-  assert.doesNotMatch(
-    kpiBlockMatch[0],
-    /rounded-full|badge|pill/i,
-    "QUIC KPI strip must use bare typography with zero pill badges",
-  );
-
+  // QuicWritePath and Limits use bare typography (no decorative pill badges)
   for (const rel of [
     "src/components/docs/chapters/QuicWritePath.tsx",
     "src/components/docs/chapters/Limits.tsx",

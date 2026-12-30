@@ -12,7 +12,6 @@ import {
   type BenchmarkSide,
   COMPETITOR_PRESETS,
   computeBenchmarkSummary,
-  formatBenchmarkProof,
   parseHeaderFloat,
   runRpcBenchmark,
   validateCustomRpcUrl,
@@ -475,64 +474,6 @@ test("parseHeaderFloat preserves sub-millisecond x-blood-latency-ms precision wi
   assert.equal(parseHeaderFloat(h(""), "x-blood-latency-ms"), null);
   assert.equal(parseHeaderFloat(new Headers(), "x-blood-latency-ms"), null);
   assert.equal(parseHeaderFloat(undefined, "x-blood-latency-ms"), null);
-});
-
-test("formatBenchmarkProof formats methods, 0 RPC, speedup, bloodclient.app/rpc, zero emojis, and strips secrets", () => {
-  const rows: BenchmarkRowResult[] = [
-    makeRow({ id: "getSlot", bloodMs: 10, compMs: 120, bloodSource: "blood-node", bloodRpcCalls: 0 }),
-    makeRow({ id: "getLatestBlockhash", bloodMs: 11, compMs: 132, bloodSource: "blood-node", bloodRpcCalls: 0 }),
-    makeRow({ id: "getBalance", bloodMs: 14, compMs: 196, bloodSource: "blood-state", bloodRpcCalls: 0 }),
-    makeRow({
-      id: "getTokenAccountsByOwner",
-      bloodMs: 18,
-      compOk: false,
-      compMs: 310,
-      compError: "HTTP 403 at https://secret-node.example.com/rpc?api-key=LEAKED_ERR_SECRET_777",
-      bloodSource: "blood-state",
-      bloodRpcCalls: 0,
-    }),
-    makeRow({ id: "getPriorityFeeEstimate", bloodMs: 9, compMs: 135, bloodSource: "blood-svm", bloodRpcCalls: 0 }),
-    makeRow({ id: "getAccountInfo", bloodMs: 12, compMs: 144, bloodSource: "blood-state", bloodRpcCalls: 0 }),
-  ];
-
-  const proof = formatBenchmarkProof(
-    rows,
-    "https://mainnet.helius-rpc.com/v1?api-key=SUPER_SECRET_KEY_12345",
-  );
-
-  for (const method of [
-    "getSlot",
-    "getLatestBlockhash",
-    "getBalance",
-    "getTokenAccountsByOwner",
-    "getPriorityFeeEstimate",
-    "getAccountInfo",
-  ]) {
-    assert.ok(proof.includes(method), `Proof must include method ${method}`);
-  }
-
-  assert.ok(proof.includes("0 RPC"), "Proof must report 0 RPC");
-  assert.ok(proof.includes("Avg speedup:"), "Proof must include aggregate speedup");
-  assert.match(proof, /\[\d+(\.\d+)?x\]/, "Proof must include per-row speedup multiplier");
-  assert.ok(proof.includes("bloodclient.app/rpc"), "Proof must include bloodclient.app/rpc");
-
-  // Zero emojis anywhere in proof text
-  assert.doesNotMatch(proof, /\p{Extended_Pictographic}/u, "Proof must contain zero emojis");
-  assert.doesNotMatch(proof, /[\u2600-\u27BF]/u, "Proof must contain zero dingbat/emoji symbols");
-
-  // Never leaks API keys, query strings, or secrets from competitor label or error messages
-  assert.ok(!proof.includes("SUPER_SECRET_KEY_12345"), "Proof must never leak competitor URL api-key");
-  assert.ok(!proof.includes("LEAKED_ERR_SECRET_777"), "Proof must never leak error message api-key");
-  assert.ok(proof.includes("mainnet.helius-rpc.com"), "URL label should safely collapse to hostname");
-
-  // Plain-text label with embedded secret key=value also gets redacted
-  const redactedLabelProof = formatBenchmarkProof(rows, "Custom RPC api-key=PLAINTEXT_TOKEN_999");
-  assert.ok(!redactedLabelProof.includes("PLAINTEXT_TOKEN_999"), "Proof must redact inline api-key tokens");
-
-  // Empty benchmark rows still format cleanly
-  const emptyProof = formatBenchmarkProof([], "PublicNode RPC");
-  assert.ok(emptyProof.includes("bloodclient.app/rpc"));
-  assert.doesNotMatch(emptyProof, /\p{Extended_Pictographic}/u);
 });
 
 test("runRpcBenchmark runs symmetric warm-up, streams onSide progressively before slow peer resolves, parses sub-ms latency, and handles competitor 429 cleanly", async () => {

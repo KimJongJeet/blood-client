@@ -6,7 +6,7 @@ export const metadata: Metadata = { title: "Blood bank, Blood Client" };
 
 export default function At() {
   return (
-    <Page picture="bank" title="Blood bank" lead="Every trade of our coin leaves a fee, and every fee buys the coin back.">
+    <Page picture="bank" title="Blood bank" lead="Every fee buys the coin back.">
       <BloodBank />
     </Page>
   );

@@ -36,7 +36,7 @@ export function PoolPage({ address }: { address: string }) {
     ["Grown by fees", percent(grown(pool))],
   ];
   return (
-    <Page picture="pools" title={pairOf(pool)} lead={empty ? "This pool is open and still empty. The first to fill it sets its price." : "Three quarters of every fee stay in the pool, so each share is worth more after every swap."}>
+    <Page picture="pools" title={pairOf(pool)} lead={empty ? "Still empty. The first to fill it sets the price." : "Every swap makes your share worth more."}>
       <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_484px]">
         <section className="card self-start overflow-hidden">
           {!empty && (

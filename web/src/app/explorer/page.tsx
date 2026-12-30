@@ -1,21 +1,15 @@
 import type { Metadata } from "next";
 import { ExplorerHome } from "@/components/explorer/ExplorerHome";
-import { Page } from "@/components/Page";
 
 export const metadata: Metadata = {
-  title: "Blood Explorer, Blood Client",
-  description:
-    "Blocks, transactions, wallets, terminal attribution, anti-masking spoofs, and live SOL funding trails read straight from our Blood node and sBPF runtime.",
+  title: "Explorer, Blood Client",
+  description: "Every block, transaction, wallet and coin of Solana, read from our own node.",
 };
 
-export default function ExplorerPage() {
+export default function At() {
   return (
-    <Page
-      picture="verify"
-      title="Blood Explorer"
-      lead="Blocks, transactions, wallets, terminal spoofs, and live SOL funding trails."
-    >
+    <main className="wrap pt-6 sm:pt-7">
       <ExplorerHome />
-    </Page>
+    </main>
   );
 }

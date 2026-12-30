@@ -19,6 +19,8 @@ export interface Show {
   /** How bright the sky gets at the ground, 0 to 9. */
   glow?: number;
   stale?: boolean;
+  /** Whether the sky is seen there, for a picture that stands indoors: stars shine nowhere else. */
+  sky?(x: number, y: number): boolean;
   /** So many drops are to fall from the upper edge, for something that just happened. */
   drops?: number;
 }
@@ -47,7 +49,7 @@ export class Panorama {
     this.stars = Array.from({ length: Math.round((width * height) / 340) }, (_, i) => ({ x: Math.floor(noise(i * 3 + 40) * width), y: 4 + Math.floor(noise(i * 3 + 41) ** 1.3 * height * 0.72), ink: noise(i * 3 + 42) > 0.78 ? 8 : 5, phase: noise(i * 3 + 43) * 9 })).filter(({ x, y }) => !behind(x, y));
     show.build(this.still, place);
     // A star before a tree or a wall would be a hole in it.
-    this.stars = this.stars.filter(({ x, y }) => this.still.at[y * width + x] < 4);
+    this.stars = this.stars.filter(({ x, y }) => (show.sky ? show.sky(x, y) : this.still.at[y * width + x] < 4));
     const drips = fringe(width, 16);
     for (const drip of drips) {
       drip.holds = drip.x > words.left - 4 && drip.x < words.right + 4;

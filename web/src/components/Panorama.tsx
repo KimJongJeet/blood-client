@@ -5,14 +5,15 @@ import { type Box, Panorama as Night, type Show } from "@/lib/panorama";
 import { usePixels } from "@/lib/use-pixels";
 
 /** The top of an inner page that is one large living picture, as on the front page: the title and one sentence stand in it,
- *  `children` is what one can do, and `over` lies over the free part of the picture. */
-export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", over, children }: { title: string; lead: string; show: Show; high?: string; over?: ReactNode; children?: ReactNode }) {
+ *  `children` is what one can do, and `over` lies over the free part of the picture. With a `card` that stands on the
+ *  right, as the swap card does on the front page, and the picture is about what is left under the words. `pace` is how often a second it is painted. */
+export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 20, over, card, children }: { title: string; lead: string; show: Show; high?: string; pace?: number; over?: ReactNode; card?: ReactNode; children?: ReactNode }) {
   const night = useRef<Night>(null);
   night.current ??= new Night();
   const frame = useRef<HTMLElement>(null);
   const words = useRef<HTMLDivElement>(null);
   const room = useRef<HTMLDivElement>(null);
-  const canvas = usePixels((width) => (width < 480 ? 2 : width < 900 ? 3 : 4), 20, (field, seconds, size) => {
+  const canvas = usePixels((width) => (width < 480 ? 2 : width < 900 ? 3 : 4), pace, (field, seconds, size) => {
     if (!night.current!.fits(field, show)) {
       const panel = frame.current!.getBoundingClientRect();
       const box = (element: HTMLElement): Box => {
@@ -26,15 +27,34 @@ export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", over, c
   // The words are as wide as their font makes them.
   useEffect(() => void document.fonts.ready.then(() => (show.stale = true)), [show]);
 
+  const said = (
+    <div ref={words} className="h-fit w-fit">
+      <h1 className="text-balance font-display text-[clamp(2.3rem,5vw,4rem)] leading-[1.03]">{title}</h1>
+      <p className="mt-3 max-w-[34ch] text-pretty text-[18px] leading-[1.5] text-white/90 sm:text-[20px]">{lead}</p>
+      {children && <div className="mt-6">{children}</div>}
+    </div>
+  );
+  const picture = <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />;
+
+  if (card) {
+    return (
+      <header ref={frame} className="relative overflow-hidden rounded-[22px] bg-black">
+        {picture}
+        <div className={`relative grid grid-cols-[minmax(0,1fr)] gap-x-6 p-3.5 pt-9 sm:p-8 lg:grid-cols-[minmax(0,1fr)_440px] lg:p-10 xl:grid-cols-[minmax(0,1fr)_462px] xl:p-[55px] ${high}`}>
+          <div className="flex flex-col max-sm:px-2">
+            {said}
+            <div ref={room} className="relative h-[230px] sm:h-[300px] lg:h-auto lg:min-h-[200px] lg:flex-1">{over}</div>
+          </div>
+          {card}
+        </div>
+      </header>
+    );
+  }
   return (
     <header ref={frame} className="relative overflow-hidden rounded-[22px] bg-black">
-      <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />
+      {picture}
       <div className={`relative grid grid-cols-[minmax(0,1fr)] gap-x-8 p-5 pt-10 sm:p-9 sm:pt-12 lg:grid-cols-[minmax(0,26rem)_minmax(0,1fr)] lg:p-[52px] ${high}`}>
-        <div ref={words} className="h-fit">
-          <h1 className="text-balance font-display text-[clamp(2.3rem,5vw,4rem)] leading-[1.03]">{title}</h1>
-          <p className="mt-3 max-w-[34ch] text-pretty text-[18px] leading-[1.5] text-white/90 sm:text-[20px]">{lead}</p>
-          {children && <div className="mt-6">{children}</div>}
-        </div>
+        {said}
         <div ref={room} className="relative h-[300px] sm:h-[360px] lg:h-auto">{over}</div>
       </div>
     </header>

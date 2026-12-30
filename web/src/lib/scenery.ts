@@ -73,3 +73,33 @@ export function glints(field: Field, top: number, seconds: number, left = 0, rig
     if (Math.sin(seconds * 0.8 + noise(i * 5 + 904) * 6.3) > -0.2) field.rect(Math.round(x), y, long, 1, noise(i * 5 + 905) > 0.8 ? 10 : 8);
   }
 }
+
+/** A castle of `size` 1 is 50 pixels wide and 48 high. Black before the sky, its roofs lit from above, for `build`. Gives back its
+ *  windows, so that `paint` can light them. */
+export function castle(still: Field, left: number, foot: number, size = 1): [x: number, y: number, high: number][] {
+  const panes: [number, number, number][] = [];
+  const at = (n: number) => Math.round(n * size);
+  const tower = (x: number, wide: number, high: number, roof: number, lights: [x: number, y: number][]) => {
+    const [x0, w, top] = [left + at(x), Math.max(at(wide), 3), foot - at(high)];
+    still.rect(x0, top, w, foot - top + 3, 1);
+    still.rect(x0, top, 1, foot - top, 6);
+    if (roof) {
+      still.rect(x0 - 1, top, w + 2, 1, 6);
+      for (let j = 0; j < at(roof); j++) {
+        const half = ((w + 1) / 2) * (1 - j / at(roof));
+        const [from, to] = [Math.round(x0 + (w - 1) / 2 - half), Math.round(x0 + (w - 1) / 2 + half)];
+        still.rect(from, top - 1 - j, to - from + 1, 1, 0);
+        still.dot(from, top - 1 - j, 8);
+      }
+      still.rect(x0 + ((w - 1) >> 1), top - at(roof) - 3, 1, 3, 1);
+    } else for (let k = x0 - 1; k < x0 + w + 1; k += 3) still.rect(k, top - 2, 2, 3, k < x0 ? 6 : 1);
+    for (const [px, py] of lights) panes.push([x0 + Math.min(at(px), w - 2), top + at(py), size < 0.9 ? 1 : 2]);
+  };
+  tower(26, 9, 26, 12, [[4, 6], [4, 14]]);
+  tower(5, 24, 13, 0, [[5, 4], [17, 4]]);
+  tower(11, 9, 33, 15, [[4, 5], [4, 12], [4, 20]]);
+  tower(18, 5, 24, 8, [[2, 5]]);
+  tower(0, 7, 22, 10, [[3, 5], [3, 12]]);
+  tower(38, 12, 11, 0, [[4, 4], [8, 4]]);
+  return panes;
+}
