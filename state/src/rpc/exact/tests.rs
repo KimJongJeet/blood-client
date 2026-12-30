@@ -528,7 +528,7 @@ async fn multiplied_amounts_are_those_of_the_slot_of_the_answer() {
     // Subscribers get the same, or the bytes if the value belongs to another slot than the clock.
     let pushed = |slot| {
         let row = StoredAccount { slot, ..of_token(token(MINT, ALICE, 150_000_000)) };
-        encode_pushed_account(&row, AccountEncoding::JsonParsed, Some(&db))["data"].take()
+        encode_pushed_account(&[7; 32], &row, AccountEncoding::JsonParsed, Some(&db))["data"].take()
     };
     assert_eq!(pushed(X + 1)["parsed"]["info"]["tokenAmount"]["uiAmountString"], "15");
     assert_eq!(pushed(X)[1], "base64");

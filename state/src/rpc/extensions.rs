@@ -326,7 +326,7 @@ mod tests {
                 let account = StoredAccount { owner: owner_program, data, ..mint_with(0, 0, &[]) };
                 for decimals in [0, 6, 9, 19, 20, 255] {
                     let units = MintUnits::from([(mint, Units::plain(decimals))]);
-                    let one = encode_account_value(&account, AccountEncoding::JsonParsed, None, &units).unwrap();
+                    let one = encode_account_value(&[7; 32], &account, AccountEncoding::JsonParsed, None, &units).unwrap();
                     let list = [(CachedOwnerToken::from_parts([7; 32], mint, 0), Arc::new(account.clone()))];
                     let bytes = stream_token_accounts_response(
                         &json!(1),

@@ -10,6 +10,7 @@ mod chain;
 mod extensions;
 mod fees;
 mod instructions;
+mod native;
 mod newer;
 mod preflight;
 pub(crate) mod programs;
@@ -2925,10 +2926,10 @@ impl RpcEngine {
             }
         } else {
             let mut values = Vec::with_capacity(read.rows.len());
-            for row in &read.rows {
+            for (key, row) in keys.iter().zip(&read.rows) {
                 values.push(match row {
                     Some(acct) => {
-                        match encode_account_value(acct, encoding, data_slice, &units) {
+                        match encode_account_value(key, acct, encoding, data_slice, &units) {
                             Ok(value) => value,
                             Err(msg) => return refuse(id, msg),
                         }
@@ -4998,9 +4999,10 @@ impl RpcEngine {
         if want_inner {
             sim_path.push_str("?inner=1");
         }
-        if let Some(wanted) = wanted.as_ref().filter(|w| !w.addresses.is_empty()) {
+        if let Some(wanted) = wanted.as_ref().filter(|w| !w.keys.is_empty()) {
             sim_path.push_str(if want_inner { "&after=" } else { "?after=" });
-            sim_path.push_str(&wanted.addresses.join(","));
+            let addresses: Vec<String> = wanted.keys.iter().map(encode_pubkey).collect();
+            sim_path.push_str(&addresses.join(","));
         }
 
         let mut sim = match self
@@ -5066,7 +5068,7 @@ impl RpcEngine {
         // A transaction that fails changes nothing, and a node names no account then.
         let accounts = match &wanted {
             None => Value::Null,
-            Some(wanted) if !err_val.is_null() => json!(vec![Value::Null; wanted.addresses.len()]),
+            Some(wanted) if !err_val.is_null() => json!(vec![Value::Null; wanted.keys.len()]),
             Some(wanted) => match self.simulated_accounts(&id, &sim, slot, wanted).await {
                 Ok(accounts) => accounts,
                 Err(refusal) => return refusal,
@@ -5129,7 +5131,7 @@ impl RpcEngine {
         slot: u64,
         wanted: &SimulatedAccounts,
     ) -> Result<Value, DispatchOutcome> {
-        let count = wanted.addresses.len();
+        let count = wanted.keys.len();
         let after = sim["after"].as_array().map_or(&[][..], Vec::as_slice);
         if after.len() != count {
             let why = "The engine does not tell how the accounts stand after the run";
@@ -5141,11 +5143,11 @@ impl RpcEngine {
             if told["known"].as_bool() != Some(true) {
                 rest.push(i);
             } else if let Some(account) = parse_simulated_account(&told["account"], slot) {
-                out[i] = encode_pushed_account(&account, wanted.encoding, Some(&self.db));
+                out[i] = encode_pushed_account(&wanted.keys[i], &account, wanted.encoding, Some(&self.db));
             }
         }
         if !rest.is_empty() {
-            let keys: Vec<&str> = rest.iter().map(|i| wanted.addresses[*i].as_str()).collect();
+            let keys: Vec<String> = rest.iter().map(|i| encode_pubkey(&wanted.keys[*i])).collect();
             let params = json!([keys, { "encoding": wanted.encoding_name }]);
             let DispatchOutcome { payload, source } =
                 self.rpc_get_multiple_accounts(id.clone(), &params).await;
@@ -7483,7 +7485,7 @@ fn stream_token_accounts_response(
                     out.extend_from_slice(ibuf.format(acct.data.len()).as_bytes());
                     out.push(b'}');
                 } else {
-                    let fallback = encode_json_parsed_account_data(acct, data_slice, units);
+                    let fallback = encode_json_parsed_account_data(&entry.token_account, acct, data_slice, units);
                     let _ = serde_json::to_writer(&mut out, &fallback);
                 }
             }
@@ -8038,6 +8040,7 @@ fn known_mint_decimals(
 
 /// An account for the subscribers, in the same form as in an answer to a question.
 pub(crate) fn encode_pushed_account(
+    key: &[u8; 32],
     acct: &StoredAccount,
     form: impl Into<AccountForm>,
     db: Option<&StateDb>,
@@ -8055,7 +8058,7 @@ pub(crate) fn encode_pushed_account(
         Vec::new()
     };
     let units = db.and_then(|db| units::units_at(db, &mints, acct.slot).ok()).unwrap_or_default();
-    encode_account_value(acct, encoding, form.slice, &units).unwrap_or(Value::Null)
+    encode_account_value(key, acct, encoding, form.slice, &units).unwrap_or(Value::Null)
 }
 
 /// Encodes a list as `{ pubkey, account }` entries. The inner error is a mistake of the caller.
@@ -8073,7 +8076,7 @@ fn encode_account_list(
     Ok(rows
         .iter()
         .map(|(key, row)| {
-            encode_account_value(row, encoding, data_slice, &units)
+            encode_account_value(key, row, encoding, data_slice, &units)
                 .map(|account| json!({ "pubkey": encode_pubkey(key), "account": account }))
         })
         .collect())
@@ -8107,6 +8110,7 @@ fn slice_bytes(data: &[u8], data_slice: Option<DataSlice>) -> &[u8] {
 }
 
 fn encode_account_value(
+    key: &[u8; 32],
     acct: &StoredAccount,
     encoding: AccountEncoding,
     data_slice: Option<DataSlice>,
@@ -8140,7 +8144,7 @@ fn encode_account_value(
             json!([bs58::encode(slice).into_string(), "base58"])
         }
         AccountEncoding::JsonParsed => {
-            encode_json_parsed_account_data(acct, data_slice, units)
+            encode_json_parsed_account_data(key, acct, data_slice, units)
         }
     };
 
@@ -8157,6 +8161,7 @@ fn encode_account_value(
 /// Like Agave: what cannot be parsed, a token account of a mint we do not know included, is given
 /// as base64.
 fn encode_json_parsed_account_data(
+    key: &[u8; 32],
     acct: &StoredAccount,
     data_slice: Option<DataSlice>,
     units: &MintUnits,
@@ -8172,7 +8177,10 @@ fn encode_json_parsed_account_data(
     } else if acct.owner == SPL_TOKEN_PROGRAM_ID {
         "spl-token"
     } else {
-        return raw();
+        let Some((program, parsed)) = native::in_words(key, &acct.owner, &acct.data) else {
+            return raw();
+        };
+        return json!({ "parsed": parsed, "program": program, "space": acct.data.len() });
     };
     let parsed = |kind: &str, mut info: Map<String, Value>| {
         let extensions = extensions::extensions(acct);
@@ -8956,7 +8964,7 @@ fn encode_simulate_bundle_payload(wire_txs: &[Vec<u8>]) -> Vec<u8> {
 
 /// Which accounts the caller of `simulateTransaction` wants to see as they stand after the run, and how.
 struct SimulatedAccounts {
-    addresses: Vec<String>,
+    keys: Vec<[u8; 32]>,
     encoding: crate::events::AccountEncoding,
     encoding_name: &'static str,
 }
@@ -8988,17 +8996,16 @@ fn parse_simulated_accounts(
     if list.len() > MAX_ACCOUNTS_BATCH {
         return Err("Too many accounts provided; max 100");
     }
-    let addresses = list
+    let keys = list
         .iter()
         .map(|item| {
             item.as_str()
                 .and_then(decode_pubkey)
-                .map(|key| encode_pubkey(&key))
                 .ok_or("Invalid Solana address in accounts.addresses")
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(SimulatedAccounts {
-        addresses,
+        keys,
         encoding,
         encoding_name,
     }))
