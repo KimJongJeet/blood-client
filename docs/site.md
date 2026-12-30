@@ -2,7 +2,7 @@
 
 How [`web/`](../web) is built. It is a Next.js app with Tailwind CSS that shows what the node reads, and has the screener, the swap and the pools.
 
-![The front page: the bloody sea with the swap card](images/home.jpg)
+![The front page: a bloody sea with a ship, a moon and a castle, and the swap card in front of it](images/home.jpg)
 
 ## Run it
 
@@ -37,7 +37,7 @@ Without `STATE_URL` and `NODE_URL` the site asks our public RPC for balances and
 | Page | What it shows | Where that comes from |
 |---|---|---|
 | `/` | The sea with the swap card, a tube for every slot, the nodes, the roadmap | Node, engine, RPC |
-| `/verify` | The same tubes, one block with its check step by step, and the last blocks by leader | Node |
+| `/verify` | The block that was checked last under a magnifying glass, a cell for every shred, with the five steps of its check. Below it the tubes, and the last blocks by leader | Node |
 | `/explorer` and its pages for a block, a transaction and an address | Search by slot, signature, address or name; the last blocks and trades; who paid whom before a coin was bought | Engine, state server |
 | `/rpc` | The RPC to try out: methods, streams, fees, and a speed comparison with another RPC that you start yourself | RPC, node |
 | `/replay`, `/trace` | What the engine is running, and one transaction step by step | Engine |
@@ -113,7 +113,8 @@ The drawings are made of large pixels, and nothing in them is smoother than that
 - [`lib/pixels.ts`](../web/src/lib/pixels.ts) has the palette, 14 inks from black over blood to bone, and `Field`, one byte for every pixel. `mix` picks between two neighbouring inks with an ordered 4 by 4 dither. `noise` gives the same number for the same input, so a scene is laid out the same way after every reload.
 - [`lib/use-pixels.ts`](../web/src/lib/use-pixels.ts) paints a field into a canvas that has exactly as many pixels as the field, and CSS stretches it. It only paints while the canvas is on screen, and once a second for readers who ask for less motion.
 - [`lib/shore.ts`](../web/src/lib/shore.ts) is the sea on the front page. What stands still is painted once, and every frame starts from a copy of it. What moves is the network: a drop falls for every block that passed, and a star flares up when its node answers.
-- [`lib/night.ts`](../web/src/lib/night.ts) is the same night at the top of the other pages.
+- [`lib/night.ts`](../web/src/lib/night.ts) is the same night behind the title of a page, and behind that of a chapter of the docs.
+- [`lib/panorama.ts`](../web/src/lib/panorama.ts) is the night that the large pictures of the other pages begin with. What stands in it is a file of its own for every page: the magnifying glass of `/verify` ([`lib/lens.ts`](../web/src/lib/lens.ts)), the tubes of `/clients` ([`lib/sill.ts`](../web/src/lib/sill.ts)), the scaffold of `/record` ([`lib/scaffold.ts`](../web/src/lib/scaffold.ts)), the shelves of `/source` ([`lib/library.ts`](../web/src/lib/library.ts)).
 - [`lib/rack.ts`](../web/src/lib/rack.ts) is the row of tubes, one for every slot and four to a leader. It fills rectangles with the same inks, straight on its canvas.
 
 Small pictures such as the heart are written down as text in `lib/art.ts`, a character for every pixel.

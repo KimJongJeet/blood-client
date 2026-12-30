@@ -25,7 +25,7 @@ A Solana client written in [Blood](https://github.com/anomalyco/blood) and Rust.
 No RPC provider, no indexer and no price API stands behind any of it. Blocks, accounts and prices come from Solana's own peer-to-peer network. Only the MEV Shield needs somebody else: Jito.
 
 <p align="center">
-  <a href="https://bloodclient.app/verify"><img src="docs/images/verify.gif" alt="Blocks coming in live, one tube for every slot" width="100%"></a>
+  <a href="https://bloodclient.app/verify"><img src="docs/images/verify.gif" alt="Blocks as they come in, under a magnifying glass: a cell for every shred, and beside it the five steps of the check" width="100%"></a>
 </p>
 
 ## Where everything comes from
@@ -135,6 +135,10 @@ RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
   <tr>
     <td width="50%"><a href="https://screener.bloodclient.app"><img src="docs/images/screener.jpg" alt="The screener with its live list of coins"></a></td>
     <td width="50%"><img src="docs/images/coin.jpg" alt="The page of a coin with chart, trades and swap"></td>
+  </tr>
+  <tr>
+    <td><a href="https://bloodclient.app/clients"><img src="docs/images/clients.jpg" alt="What Solana's nodes run: a blood tube for every client, as full as it has nodes"></a></td>
+    <td><a href="https://bloodclient.app/launchpad"><img src="docs/images/launchpad.jpg" alt="The launchpad: a rocket before the moon, and below it the coins"></a></td>
   </tr>
 </table>
 

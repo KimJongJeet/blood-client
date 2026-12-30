@@ -129,6 +129,7 @@ writeFileSync(
       code: long,
     },
     lines: Object.fromEntries(sources.map((name) => [name, readFileSync(`../src/${name}`, "utf8").trimEnd().split("\n").length])),
+    bytes: sources.reduce((sum, name) => sum + Buffer.byteLength(readFileSync(`../src/${name}`, "utf8")), 0),
     text: program.subarray(from, from + 512).toString("base64"),
     multiply: forms("multiply"),
   })}\n`,

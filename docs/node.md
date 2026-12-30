@@ -6,7 +6,7 @@ It holds no accounts and runs no transactions. So a block that "passed" means ex
 
 Numbers without a date are constants in the code. Those with a date were [measured](#measured). The site explains the same with drawings: <https://bloodclient.app/docs>.
 
-![Tubes for the last slots, and one block with its check step by step](images/verify.jpg)
+![The block that was checked last under a magnifying glass, a cell for every shred, and beside it the five steps of its check](images/verify.jpg)
 
 ## Run it alone
 
