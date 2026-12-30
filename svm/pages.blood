@@ -45,6 +45,8 @@ priv const PAGE_MAKER: u64 = 8
 priv const MAKER_WEEK: u64 = 604_800
 priv const PAGE_FORENSICS_WALLETS: u64 = 80
 priv const FORENSICS_EARLY_SLOTS: u64 = 8
+/// All of a coin together at the price of its pool, that is its market cap. More than so many times the money in that pool, and it says nothing.
+priv const HOLLOW_TIMES: f64 = 10_000.0
 
 /// The stretches of time that every coin is measured over.
 priv const PAGE_FRAMES: [(str, u64); 5] = [("1m", 60), ("5m", 300), ("1h", 3_600), ("6h", 21_600), ("24h", 86_400)]
@@ -359,8 +361,9 @@ priv fn Market.page_rows(m: Market, store: Store, places: [u64]) -> Vec<u8> {
 /// A coin: address, name, ticker, when it was made; what it costs in dollars and in the coin that it trades against; how many there are, dollars in
 /// the curve or pool; holders, and percent with the ten largest, the maker, the first ones, all null if we have not seen the coin from its first trade on; percent of the curve;
 /// when it bonded, its pool, what it trades against, its maker, how many he made and how many of them bonded, mayhem or not, when it
-/// was last traded. Then for each stretch of time what happened in it. At last when its price was last true and in which slot, and since when we have
-/// seen every trade, 0 if since it was made or since we began. Prices, and whatever is reckoned from them, are null if they are none of now.
+/// was last traded. Then for each stretch of time what happened in it. At last when its price was last true and in which slot, since when we have seen
+/// every trade, 0 if since it was made or since we began, and 1 if what all of it is worth at that price says nothing and must not be shown. Prices, and
+/// whatever is reckoned from them, are null if they are none of now.
 priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.Bytes) {
     let c: view Coin = m.coins[place]
     let rate = m.rate(c.quote)
@@ -418,6 +421,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_count(mut out, at)
     page_count(mut out, slot)
     page_count(mut out, if c.holes.len() > 0 { c.holes[c.holes.len() - 1].to.to_u64() } else { 0 })
+    page_count(mut out, if m.is_hollow(store, place) { 1 } else { 0 })
     out.push_byte(']')
 }
 
@@ -428,6 +432,14 @@ priv fn Market.liquid(m: Market, place: u64) -> f64 {
         if m.venues.find_pool(c.lead) is .Some(at) { return m.venues.pools[at].quote_reserve * m.rate(m.venues.pools[at].quote) }
     }
     if c.money() >= 0.0 { c.money() * m.rate(c.quote) } else { std.f64.NAN }
+}
+
+/// Whether the market cap of a coin says nothing, because next to nobody could sell at the price that it is reckoned with. A curve always pays, so this is
+/// never true of a coin that is still on one, nor of one if nobody has told us how much money there is.
+pub fn Market.is_hollow(m: Market, store: Store, place: u64) -> bool {
+    let c: view Coin = m.coins[place]
+    if c.curve != SYSTEM && c.pool is .None { return false }
+    c.price * m.rate(c.quote) * (c.count(store).to_f64() / c.small) > m.liquid(place) * HOLLOW_TIMES
 }
 
 /// The places of the coins with the highest scores, best first. A score of 0 never counts.
@@ -468,7 +480,7 @@ priv fn Market.page_top(m: Market, store: Store, frame: [u8]) -> Option<Vec<u8>>
     let moved: Vec<(f64, u64)> = []
     for i in 0..m.coins.len() {
         let c: view Coin = m.coins[i]
-        if m.is_old(i) { continue }
+        if m.is_old(i) || m.is_hollow(store, i) { continue }
         if c.pool is .Some(_) { moved.push((c.bonded.to_f64(), i)) } else if c.curve != SYSTEM && c.heard + 3_600 > m.now && c.unsold < c.for_sale {
             soon.push(((c.for_sale - c.unsold).to_f64() / c.for_sale.to_f64(), i))
         }
@@ -538,7 +550,7 @@ priv fn Market.page_find(m: Market, store: Store, text: [u8]) -> Vec<u8> {
         let c: view Coin = m.coins[at]
         let fits = std.num.max(page_fits(std.bytes.of_str(c.symbol), sought) * 2, page_fits(std.bytes.of_str(c.name), sought))
         if fits == 0 { continue }
-        let worth = c.price * m.rate(c.quote) * c.supply.to_f64() / c.small
+        let worth = if m.is_hollow(store, at) { 0.0 } else { c.price * m.rate(c.quote) * c.supply.to_f64() / c.small }
         scores.push((fits.to_f64() * 1_000_000_000_000.0 + std.f64.min(worth, 900_000_000_000.0) + 1.0, at))
     }
     m.page_rows(store, page_best(scores, PAGE_FOUND))
@@ -846,7 +858,7 @@ priv fn Market.page_maker(m: Market, store: Store, maker: Key) -> Option<Vec<u8>
         if c.pool is .Some(_) { seen_bonded += 1 }
         if c.made > 0 && c.made + MAKER_WEEK >= m.now { week += 1 }
         let raw_cap = c.price * (c.count(store).to_f64() / c.small) * m.rate(c.quote)
-        let cap = if raw_cap.is_finite() { raw_cap } else { 0.0 }
+        let cap = if raw_cap.is_finite() && !m.is_hollow(store, i) { raw_cap } else { 0.0 }
         let entry = (i, cap, c.made)
         if picked.len() == PAGE_MAKER {
             let last = picked[PAGE_MAKER - 1]

@@ -43,6 +43,16 @@ test("reads coins from our node's row layout", () => {
   assert.equal(adopted.market.made, null);
 });
 
+test("shows no market cap if next to no money lies behind the price", () => {
+  const row = (hollow: number) => [MINT, "Jupiter", "JUP", 0, 0.19, 0.0032, 6_860_000_000, 3_071, null, null, null, null, null, 0, null, null, null, 0, 0, 0, 1_800_003_990, stat, stat, stat, stat, stat, 1_800_004_000, 400_000_000, 0, hollow];
+  const [real, hollow] = readCoins({ at: 1_800_004_000, since: 1_800_000_000, sol: 60.5, rows: [row(0), row(1)] })!.coins.map((one) => one.market);
+  assert.ok(Math.abs(real.cap! - 1_303_400_000) < 1 && real.fdv === real.cap);
+  assert.equal(hollow.cap, null);
+  assert.equal(hollow.fdv, null);
+  // Everything else about it stays.
+  assert.deepEqual({ ...hollow, cap: real.cap, fdv: real.fdv }, real);
+});
+
 test("merges our live figures over external metadata and respects timeframe coverage", () => {
   const page = readCoins({
     at: 1_800_001_000,

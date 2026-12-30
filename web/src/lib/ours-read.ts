@@ -52,7 +52,8 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
   if (!isAddress(mint)) return null;
   const [name, symbol] = [text(called, 60), text(ticker, 20)];
   const [cost, supply, born] = [number(price) || null, number(coins, 0, MANY) || null, time(made)];
-  const worth = cost && supply ? cost * supply : null;
+  // Our node says so if next to no money lies behind the price: what all of the coin would be worth at it says nothing then.
+  const worth = cost && supply && row[29] !== 1 ? cost * supply : null;
   const seen = born !== null;
   const curveShare = share(curve);
   const creator = isAddress(maker) && maker !== "11111111111111111111111111111111" ? maker : null;

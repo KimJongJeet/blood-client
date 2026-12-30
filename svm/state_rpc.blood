@@ -1117,7 +1117,8 @@ priv fn Market.page_rpc_asset(m: Market, store: Store, mint: Key) -> Vec<u8> {
         }
     }
 
-    let market_cap_usd = if price_usd > 0.0 && supply > 0 {
+    let hollow = if coin_place is .Some(place) { m.is_hollow(store, place) } else { false }
+    let market_cap_usd = if price_usd > 0.0 && supply > 0 && !hollow {
         price_usd * (supply.to_f64() / rpc_pow10(decimals))
     } else {
         0.0

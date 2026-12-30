@@ -190,6 +190,67 @@ test "a coin that we meet in a pool has a price when there is real money in it" 
     assert holes_told(l, mint) == [((l.market.now - 120).to_u32(), l.market.now.to_u32())]
 }
 
+/// What the pages say about a coin: its price, what it is worth in the explorer, whether that says nothing, and in how many lists it is.
+priv fn told_worth(l: Live, mint: Key) -> (f64, bool, bool, bool) {
+    let row = cells(l, mint)
+    let asset = paged(l, "/market/rpc/asset/${mint.text()}")
+    (figure(row[4]), asset.contains("\"marketCapUsd\":null"), row[29] == "1", paged(l, "/market/top/1h").contains(mint.text()))
+}
+
+test "a market cap with next to no money behind it is not one" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    // Thirty million of a coin at 0.4 dollars are 12,000,000 dollars, and 1,250 dollars lie in its pool: 9,600 times as much.
+    let (mint, root) = (who(50), root_of(0.004))
+    put_spl_mint(mut l.bank.store, mint, 30_000_000_000_000, 6)
+    l.side_swap(60, mint, root, true, (1_000_000, 4_000), (1_000_000_000_000, 12_500_000_000))
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.coins[place].lead == who(60)
+    let told = told_worth(l, mint)
+    assert near(told.0, 0.4) && !told.1 && !told.2 && told.3
+    // Some of the money goes, and 1,190 dollars are left: 10,084 times as much. It costs what it did, but what all of it is worth says nothing.
+    l.side_swap(60, mint, root, false, (1_000_000, 4_000), (1_000_000_000_000, 11_900_000_000))
+    let told = told_worth(l, mint)
+    assert near(told.0, 0.4) && told.1 && told.2 && !told.3
+    assert l.market.coins[place].minutes.len() == 1 && near(figure(cells(l, mint)[7]), 1_190.0)
+    // It is still found by its address and by its name, there behind one with a real worth.
+    l.market.coins[place].symbol = "HOLLOW"
+    let other = who(51)
+    put_spl_mint(mut l.bank.store, other, 1_000_000_000_000, 6)
+    l.side_swap(80, other, root, true, (1_000_000, 4_000), (1_000_000_000_000, 12_500_000_000))
+    let behind = l.market.find(other) ?? NO_PLACE
+    l.market.coins[behind].symbol = "HOLLOW"
+    let found = paged(l, "/market/find/hollow")
+    let (first, second) = (found.find(other.text()) ?? 0, found.find(mint.text()) ?? 0)
+    assert first > 0 && second > first
+    // The money comes back, and so does the coin.
+    l.side_swap(60, mint, root, true, (1_000_000, 4_000), (1_000_000_000_000, 13_000_000_000))
+    let told = told_worth(l, mint)
+    assert !told.1 && !told.2 && told.3
+}
+
+test "a coin on its curve has a market cap however little was paid in" {
+    let (l, mint, place) = one_coin()
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    l.market.coins[place].real = 0.000_001
+    let told = told_worth(l, mint)
+    assert told.0 > 0.0 && !told.1 && !told.2 && told.3
+    // In its pool it is like any other: 85 SOL and next to none of the coins.
+    let (l, mint, place) = grown_coin()
+    assert !told_worth(l, mint).2
+    l.own_swap(place, true, SOL, 1_000_000_000_000, (90_000_000_000, 85 * SOL))
+    let told = told_worth(l, mint)
+    assert told.0 > 0.0 && told.1 && told.2 && !told.3
+    // Among the coins of its maker it stands behind one that has just been made.
+    l.market.births(l.bank.store, [birth(who(4), who(2))])
+    let made = paged(l, "/market/maker/${who(2).text()}")
+    let (first, second) = (made.find(who(4).text()) ?? 0, made.find(mint.text()) ?? 0)
+    assert first > 0 && second > first
+}
+
 test "a pool that nobody can trade in any more makes no price" {
     let l = calm_live()
     l.market.sol = 100.0

@@ -150,5 +150,7 @@ export function useChoice(market: Market | null) {
     return () => clearTimeout(timer);
   }, [market, age]);
   const step = age && (steps[age] ?? AGES.find(([name]) => name === age)![2]);
-  return { ...rest, step, cut: (to: Step) => age && choose({ steps: { ...steps, [age]: to } }) };
+  // A coin with a price and without a market cap has candles of its price only.
+  const what = market?.price && !market.cap ? "price" : rest.what;
+  return { ...rest, what, step, cut: (to: Step) => age && choose({ steps: { ...steps, [age]: to } }) };
 }
