@@ -29,7 +29,7 @@ const EMPTY: Key = [0; 32];
 /// What somebody is told who asks for the proof of such an account.
 pub const SPENT_SINCE: &str = "This account was spent, and its leaf is empty now.";
 
-const ACCOUNT: Kind = b"zka:";
+pub(crate) const ACCOUNT: Kind = b"zka:";
 const SPENT: Kind = b"zks:";
 /// The newest account with an address.
 const ADDRESS: Kind = b"zkd:";

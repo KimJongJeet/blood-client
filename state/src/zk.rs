@@ -11,6 +11,8 @@ pub mod reader;
 #[cfg(test)]
 pub(crate) mod sample;
 mod trees;
+#[cfg(test)]
+pub(crate) use trees::{climb, Tree};
 
 use crate::db::StateDb;
 use crate::proof::{decode_hex, encode_hex};

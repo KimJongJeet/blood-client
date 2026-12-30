@@ -28,6 +28,14 @@ impl StateDb {
             .transpose()
     }
 
+    #[cfg(test)]
+    pub fn compressed_rows<T: DeserializeOwned>(&self, kind: Kind) -> Vec<T> {
+        let meta = self.cf(CF_META).unwrap();
+        let rows = self.db.iterator_cf(&meta, rocksdb::IteratorMode::From(kind, rocksdb::Direction::Forward));
+        let rows = rows.map(Result::unwrap).take_while(|(key, _)| key.starts_with(kind));
+        rows.map(|(_, row)| bincode::deserialize(&row).unwrap()).collect()
+    }
+
     pub fn write_compressed_rows(&self, rows: Rows) -> Result<()> {
         let meta = self.cf(CF_META)?;
         let mut batch = WriteBatch::default();

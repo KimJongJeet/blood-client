@@ -26,7 +26,7 @@ use tracing::{info, warn};
 
 const LOOK_EVERY: Duration = Duration::from_secs(20);
 /// Between two runs, since the engine has other work.
-const PAUSE: Duration = Duration::from_millis(200);
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 200 });
 /// So long the engine may refuse a transaction before it counts as one that cannot be read. After its start it lacks
 /// accounts for some minutes.
 const PATIENCE: Duration = Duration::from_secs(900);

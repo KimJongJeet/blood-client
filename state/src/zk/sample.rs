@@ -67,18 +67,22 @@ impl Sample {
 /// - `creation`: a new account with an address, in a queue. The program writes the slot into it.
 /// - `look`: an account is only looked at.
 pub(crate) fn transaction(name: &str) -> Sample {
-    let one = &light()["transactions"][name];
-    let (raw, tables) = (bytes_in(&one["raw"]), tables());
+    let sample = recorded(&light()["transactions"][name], &tables());
+    assert!(sample.parsed.alt_resolved);
+    sample
+}
+
+fn recorded(one: &Value, tables: &[(Key, StoredAccount)]) -> Sample {
+    let raw = bytes_in(&one["raw"]);
     let table = |key: &Key| tables.iter().find(|(table, _)| table == key).map(|(_, account)| account.clone());
     let parsed = parse_transaction_with_lookup(&raw, table).unwrap();
-    assert!(parsed.alt_resolved);
     let tx = StoredTx {
         signature: parsed.signatures[0],
         slot: one["slot"].as_u64().unwrap(),
-        tx_index: 0,
+        tx_index: one["place"].as_u64().unwrap_or(0) as u32,
         block_time: 1_798_000_000,
         fee: parsed.fee,
-        err: None,
+        err: (one["failed"] == true).then(String::new),
         signers: parsed.signers.clone(),
         writable: parsed.writable.clone(),
         programs: parsed.programs.clone(),
@@ -92,8 +96,32 @@ pub(crate) fn transaction(name: &str) -> Sample {
 
 /// The lookup tables that the transactions name.
 pub(crate) fn tables() -> Vec<(Key, StoredAccount)> {
-    let tables = light()["tables"].as_object().unwrap();
-    tables.iter().map(|(table, data)| (key(table), account(LOOKUP_TABLES, 1, bytes_in(data)))).collect()
+    tables_in(&light()["tables"])
+}
+
+fn tables_in(tables: &Value) -> Vec<(Key, StoredAccount)> {
+    let tables = tables.as_object().unwrap().iter();
+    tables.map(|(table, data)| (key(table), account(LOOKUP_TABLES, 1, bytes_in(data)))).collect()
+}
+
+/// What our node has of Light: all its transactions in their order with a second run of each, and after that the trees
+/// and queues as they stand.
+pub(crate) struct OfOurNode {
+    pub transactions: Vec<Sample>,
+    pub tables: Vec<(Key, StoredAccount)>,
+    pub trees: Vec<(Key, StoredAccount)>,
+}
+
+impl OfOurNode {
+    pub fn read(path: &str) -> Self {
+        let all: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let tables = tables_in(&all["tables"]);
+        let transactions = all["transactions"].as_array().unwrap().iter().map(|one| recorded(one, &tables)).collect();
+        let tree = |(tree, row): (&String, &Value)| {
+            (key(tree), account(key_in(&row["owner"]), row["slot"].as_u64().unwrap(), bytes_in(&row["data"])))
+        };
+        Self { transactions, tables, trees: all["accounts"].as_object().unwrap().iter().map(tree).collect() }
+    }
 }
 
 /// The nodes that a change writes down, from the leaf on.

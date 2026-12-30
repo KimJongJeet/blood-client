@@ -208,10 +208,13 @@ mod tests {
     use crate::proof::sha256;
     use crate::types::{StoredBlock, StoredTx};
     use crate::zk::accounts::tests::keep_older_nodes;
+    use crate::zk::accounts::{Account, ACCOUNT};
     use crate::zk::reader::Reader;
     use crate::zk::sample::{self, key, transaction, Sample};
+    use crate::zk::{climb, Tree};
     use axum::routing::post;
     use axum::Router;
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     /// An engine that says to every one of these transactions what ours said, and refuses all others.
@@ -234,28 +237,32 @@ mod tests {
         url
     }
 
-    /// Records each transaction in a block of its own and an empty one in slot `newest`, and the accounts that Light
-    /// had then.
+    /// Records the transactions in their blocks and an empty one in slot `newest`, and what Light had then.
     fn record(db: &StateDb, samples: &[&Sample], newest: u64) {
-        // Without them nobody sees that a transaction names Light.
+        // Without the tables nobody sees that a transaction names Light.
         db.put_accounts_batch(&sample::tables()).unwrap();
+        record_blocks(db, samples, newest);
+        snapshot(db, newest, &[sample::tree(), sample::queue()]);
+    }
+
+    fn record_blocks(db: &StateDb, samples: &[&Sample], newest: u64) {
+        let mut blocks: BTreeMap<u64, Vec<StoredTx>> = BTreeMap::from([(newest, Vec::new())]);
+        for sample in samples {
+            blocks.entry(sample.tx.slot).or_default().push(sample.tx.clone());
+        }
         let mut parent_slot = samples[0].tx.slot - 1;
-        let blocks = samples.iter().map(|sample| (sample.tx.slot, std::slice::from_ref(&sample.tx)));
-        for (slot, txs) in blocks.chain([(newest, &[][..])]) {
+        for (slot, txs) in blocks {
             let block = StoredBlock {
                 slot,
                 blockhash: encode_pubkey(&sha256(&slot.to_le_bytes())),
                 parent_slot,
                 block_time: 1_798_000_000,
                 tx_count: txs.len() as u32,
-                signatures: txs.iter().map(|tx: &StoredTx| encode_signature(&tx.signature)).collect(),
+                signatures: txs.iter().map(|tx| encode_signature(&tx.signature)).collect(),
             };
-            if samples.iter().any(|sample| sample.tx.slot == slot) || slot == newest {
-                db.put_block_and_txs(&block, txs).unwrap();
-            }
+            db.put_block_and_txs(&block, &txs).unwrap();
             parent_slot = slot;
         }
-        snapshot(db, newest, &[sample::tree(), sample::queue()]);
     }
 
     const TRANSFERRED: &str = "3qmnvrTu6Wd4RvP22fgvG2JEg6VA9YoNYvxYmDvY1BNB";
@@ -439,5 +446,59 @@ mod tests {
         reader.patience = Duration::ZERO;
         assert!(!reader.round().await.unwrap());
         assert!(zk.read_slots(&db).unwrap().is_none_or(|read| read.unread == 0 && read.from > creation.tx.slot));
+    }
+
+    /// `LIGHT_OF_OUR_NODE` is a file with all transactions of Light that our node has recorded, a second run of each, and
+    /// the accounts of its trees and queues as they stood after that.
+    #[tokio::test]
+    #[ignore = "needs transactions and trees of our node"]
+    async fn the_accounts_of_our_node_lead_to_the_roots_of_their_trees() {
+        let all = sample::OfOurNode::read(&std::env::var("LIGHT_OF_OUR_NODE").unwrap());
+        let samples: Vec<&Sample> = all.transactions.iter().collect();
+        let (rpc, db, _dir) = build_engine(engine(&samples).await, "");
+        let (rpc, zk) = (Arc::new(rpc), Arc::new(ZkWatcher::new()));
+        rpc.attach_zk(Arc::clone(&zk));
+        let newest = all.trees.iter().map(|(_, row)| row.slot).max().unwrap();
+        db.put_accounts_batch(&all.tables).unwrap();
+        record_blocks(&db, &samples, newest);
+        snapshot(&db, newest, &all.trees);
+        let began = std::time::Instant::now();
+        let mut reader = Reader::new(Arc::clone(&db), Arc::clone(&rpc), Arc::clone(&zk));
+        while reader.round().await.unwrap() {}
+        let mut status = zk.status_json(&db)["compressedAccounts"].take();
+        status["newest"].take();
+        println!("read in {:?}: {status}", began.elapsed());
+
+        // Each account through the answers that everybody gets, against the accounts of the trees themselves.
+        let (mut ways, mut places, mut spent, mut open) = (0, 0, [0; 2], BTreeMap::<String, u32>::new());
+        for account in db.compressed_rows::<Account>(ACCOUNT) {
+            let made = &account.made;
+            let hash = encode_pubkey(&made.hash);
+            let answer = call_rpc(&rpc, &hash).await;
+            if answer["result"]["value"].is_null() {
+                spent[usize::from(answer["blood"]["spent"].is_null())] += 1;
+                continue;
+            }
+            assert_eq!(answer["result"]["value"], account.to_json());
+            let proof = call(&rpc, "getCompressedAccountProof", json!([{ "hash": hash }])).await;
+            let value = &proof["result"]["value"];
+            let (_, row) = all.trees.iter().find(|(tree, _)| *tree == made.at()).unwrap();
+            if value["proveByIndex"] == true {
+                let at = value["queueOffset"].as_u64().unwrap() as usize;
+                assert_eq!(row.data[at..at + 32], made.hash);
+                places += 1;
+            } else if let Some(nodes) = value["proof"].as_array() {
+                let nodes: Vec<Key> = nodes.iter().map(|node| key(node.as_str().unwrap())).collect();
+                let root = climb(&made.hash, made.leaf, &nodes).unwrap();
+                assert_eq!(root, Tree::of(&row.owner, &row.data).unwrap().root);
+                assert_eq!(value["root"], encode_pubkey(&root));
+                ways += 1;
+            } else {
+                *open.entry(proof["error"]["message"].as_str().unwrap().to_string()).or_default() += 1;
+            }
+        }
+        println!("{ways} ways to the root on the chain, {places} places in a queue");
+        println!("{} spent by a transaction that we know, {} by another one; not proven: {open:#?}", spent[0], spent[1]);
+        assert!(ways > 0 && places > 0);
     }
 }
