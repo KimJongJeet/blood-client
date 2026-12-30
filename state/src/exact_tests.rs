@@ -770,6 +770,134 @@ fn a_full_snapshot_that_the_newest_layer_does_not_lie_on_settles_nothing() {
     assert_eq!(right(&db, A), Some((Some(9), 204)));
 }
 
+/// We are at 220 and on the old base 100, although there is a new one at 200. A was written before 200 and not since. B
+/// was opened after it. C was closed before 200 and opened again after it. D is as old as the full snapshot. The blocks up
+/// to 230 name them all, and F, which there never was.
+fn past_a_new_base() -> (TempDir, StateDb) {
+    let (dir, db) = with_full(&[(C, 3), (D, 4)]);
+    db.set_snapshot_ready(100).unwrap();
+    let owned = |amount| token([5; 32], [6; 32], amount);
+    db.apply_layer(layer(100, 220, &[(A, owned(10)), (B, owned(20)), (C, sol(30))]), false).unwrap();
+    record(&db, 221, 220, &[A, B, C, D, F]);
+    for slot in 222..=230 {
+        record(&db, slot, slot - 1, &[]);
+    }
+    (dir, db)
+}
+
+const F: Key = [0xF6; 32];
+
+#[test]
+fn a_link_tells_what_the_layer_on_a_new_base_does_not_list() {
+    let (dir, db) = past_a_new_base();
+    // B and C have been closed since. This peer says nothing about what was opened after its base and is gone again.
+    let report = db.apply_layer(layer(200, 230, &[(E, sol(5))]), false).unwrap();
+    assert_eq!((report.lost, db.lists_exact()), (3, false));
+    let mut link = layer(100, 200, &[(A, token([5; 32], [6; 32], 10))]);
+    link.close(C);
+    assert_eq!(db.settle_by_link(&link).unwrap(), 3);
+
+    let now = |db: &StateDb| [A, B, C, D, E, F].map(|key| right(db, key));
+    let is = [(Some(2_039_280), 230), (None, 230), (None, 230), (Some(4), 230), (Some(5), 230), (None, 230)].map(Some);
+    assert_eq!(now(&db), is);
+    assert!(db.in_doubt().1.is_empty() && db.lists_exact());
+    let amounts = |db: &StateDb| {
+        let tokens = db.get_owner_tokens(&[6; 32], None, None, 10).unwrap();
+        tokens.iter().map(|token| (token.token_account, token.amount)).collect::<Vec<_>>()
+    };
+    assert_eq!(amounts(&db), [(A, 10)]);
+    // It stays like that over the next layers, also if one of them comes from a peer with the old base, and after a
+    // restart. Transactions go on naming them.
+    let old = layer(100, 250, &[(A, token([5; 32], [6; 32], 10)), (C, sol(0)), (E, sol(6))]);
+    for (slot, next) in [(240, layer(200, 240, &[(E, sol(6))])), (250, old), (260, layer(200, 260, &[(E, sol(6))]))] {
+        record(&db, slot - 9, slot - 10, &[A, B, C, D, F]);
+        record(&db, slot, slot - 9, &[]);
+        let report = db.apply_layer(next, false).unwrap();
+        assert_eq!((report.lost, db.lists_exact()), (0, true), "at {slot}");
+    }
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    assert_eq!(now(&db).map(|a| a.map(|a| a.0)), [Some(2_039_280), None, None, Some(4), Some(6), None].map(Some));
+    assert_eq!(amounts(&db), [(A, 10)]);
+}
+
+#[test]
+fn a_link_that_begins_after_the_base_of_our_layer_does_not_know_everything() {
+    // This link begins at 150. A was written after 150, so it is in there. B is not: it was written before 150 and is
+    // still the same, or it was opened after 200 and is closed again. We know only that it was written after 100.
+    let (_dir, db) = past_a_new_base();
+    db.apply_layer(layer(200, 230, &[(C, sol(31))]), false).unwrap();
+    db.settle_by_link(&layer(150, 200, &[(A, token([5; 32], [6; 32], 11))])).unwrap();
+    assert_eq!([A, C, D].map(|key| right(&db, key)), [(Some(2_039_280), 230), (Some(31), 230), (Some(4), 230)].map(Some));
+    assert_eq!(read(&db, A).row.unwrap().data[64], 11);
+    assert_eq!(db.in_doubt().1.keys().copied().collect::<Vec<_>>(), [B]);
+    assert_eq!(right(&db, B), Some((Some(2_039_280), 220)));
+}
+
+#[test]
+fn a_link_that_begins_after_the_doubt_settles_only_what_it_lists() {
+    let (_dir, db) = with_full(&[(A, 1), (B, 2)]);
+    // No link leads from 120 to 150, and the block in between has touched both.
+    db.apply_layer(layer(100, 120, &[(C, sol(3))]), false).unwrap();
+    record(&db, 121, 120, &[A, B, F]);
+    for slot in 122..=210 {
+        record(&db, slot, slot - 1, &[]);
+    }
+    db.apply_layer(layer(150, 160, &[(D, sol(4))]), false).unwrap();
+    assert_eq!(db.in_doubt().1.len(), 3);
+    // A was written between 150 and 200. Of B and F we do not know what they were at 150.
+    db.apply_layer(layer(200, 210, &[(E, sol(5))]), false).unwrap();
+    db.settle_by_link(&layer(150, 200, &[(A, sol(11)), (D, sol(4))])).unwrap();
+    assert_eq!([A, C, D].map(|key| right(&db, key)), [(Some(11), 210), (Some(3), 210), (Some(4), 210)].map(Some));
+    assert_eq!(db.in_doubt().1.len(), 2);
+    assert_eq!([B, F].map(|key| right(&db, key)), [(Some(2), 120), (None, 120)].map(Some));
+}
+
+#[test]
+fn over_a_gap_a_link_knows_who_was_not_written_in_it() {
+    let start = |link_from: u64| {
+        let (dir, db) = with_full(&[(A, 1), (B, 2)]);
+        db.apply_layer(layer(100, 120, &[(C, sol(3)), (D, sol(4)), (F, sol(6))]), false).unwrap();
+        db.apply_layer(layer(link_from, 150, &[(D, sol(4)), (E, sol(5))]), false).unwrap();
+        record(&db, 151, 150, &[A, B, C, D, F]);
+        record(&db, 230, 151, &[]);
+        db.apply_layer(layer(200, 230, &[(E, sol(5))]), false).unwrap();
+        (dir, db)
+    };
+    let values = |db: &StateDb| [A, B, C, D, F].map(|key| right(db, key));
+    // At 150 all were what we have. Our layer from 120 has listed D, but not C and F. D is not in the link, so it was
+    // gone at 200, and F was changed.
+    let link = |from| layer(from, 200, &[(B, sol(22)), (F, sol(66))]);
+    let (_dir, db) = start(120);
+    assert_eq!(db.in_doubt().1.len(), 5);
+    assert_eq!(db.settle_by_link(&link(120)).unwrap(), 5);
+    let is = [(Some(1), 230), (Some(22), 230), (Some(3), 230), (None, 230), (Some(66), 230)].map(Some);
+    assert_eq!((values(&db), db.in_doubt().1.len()), (is, 0));
+
+    // After a restart nobody knows any more what the layer that ended at 150 has listed. Perhaps C was closed by then
+    // and opened again as it was before, and D was not written after 120. A was never listed.
+    let (dir, db) = start(120);
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    assert_eq!(db.settle_by_link(&link(120)).unwrap(), 3);
+    let is = [(Some(1), 230), (Some(22), 230), (Some(3), 150), (Some(4), 150), (Some(66), 230)].map(Some);
+    assert_eq!((values(&db), db.in_doubt().1.len()), (is, 2));
+    // But they were certainly there at 150, where this link begins.
+    assert_eq!(db.settle_by_link(&layer(150, 200, &[(B, sol(22)), (F, sol(66))])).unwrap(), 2);
+    let is = [(Some(1), 230), (Some(22), 230), (Some(3), 230), (Some(4), 230), (Some(66), 230)].map(Some);
+    assert_eq!((values(&db), db.in_doubt().1.len()), (is, 0));
+}
+
+#[test]
+fn a_link_that_does_not_lead_to_the_newest_layer_settles_nothing() {
+    let (_dir, db) = past_a_new_base();
+    db.apply_layer(layer(200, 230, &[(E, sol(5))]), false).unwrap();
+    for slot in [199, 201, 229] {
+        assert!(db.settle_by_link(&layer(100, slot, &[(A, sol(9))])).is_err());
+    }
+    assert_eq!(db.in_doubt().1.len(), 3);
+}
+
 #[test]
 fn a_settled_account_does_not_count_as_listed_by_a_layer_that_ends_at_the_same_slot() {
     let (dir, db) = with_full(&[(A, 1), (B, 5)]);

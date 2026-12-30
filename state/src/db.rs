@@ -5729,6 +5729,50 @@ impl StateDb {
     /// and does not list them, so they have been the same since. What a layer has listed in the meantime is not in
     /// doubt any more and keeps its newer value. Returns how many accounts were settled.
     pub fn settle_doubts(&self, full: &Layer) -> Result<usize> {
+        self.settle(full.slot, |_, key, _, _| full.row(key))
+    }
+
+    /// The same with a link, which ends where the newest layer begins. It has everything that was written between its
+    /// base and there, and is hundreds of times smaller than the full snapshot. An account that neither of them lists
+    /// is the same at both ends of both, so it is enough if our value was right at the first one or later. The others
+    /// stay in doubt.
+    pub fn settle_by_link(&self, link: &Layer) -> Result<usize> {
+        let left = self.exact.left.lock().clone();
+        let mut gone = Layer::new(link.base, link.slot);
+        self.in_doubt().1.keys().for_each(|key| gone.close(*key));
+        self.settle(link.slot, |view, key, since, row| {
+            if link.contains(key) || since < link.base {
+                return link.row(key);
+            }
+            let Some(row) = row.filter(|row| row.lamports > 0) else {
+                // If it had been there at first, one of them would list that it was closed.
+                return gone.row(key);
+            };
+            // Whether the layer that ended at `since` has listed it, and the base of that layer.
+            let ended_there = left.iter().find(|layer| layer.slot == since);
+            let is_closed = match ended_there.map(|layer| (layer.base, layer.of.contains_key(key))) {
+                _ if since == link.base => false,
+                // It was written after the base of the link, so one of them would list it if it were still there.
+                Some((base, true)) if base >= link.base => true,
+                Some((base, false)) if base <= link.base => false,
+                _ => match view.fate(link.base, Some(row), None) {
+                    Fate::Closed => true,
+                    // If a layer has listed it before that, it was perhaps closed and opened again as it was.
+                    Fate::Unchanged if row.slot < view.first => false,
+                    _ => return None,
+                },
+            };
+            if is_closed { gone.row(key) } else { Some(row.clone()) }
+        })
+    }
+
+    /// Gives accounts in doubt the value that they had at `full`, where the newest layer begins. `at` knows it, or
+    /// `None`, from the slot at which our value was right for the last time, and from that value.
+    fn settle(
+        &self,
+        full: u64,
+        at: impl Fn(&View, &Key, u64, Option<&StoredAccount>) -> Option<StoredAccount>,
+    ) -> Result<usize> {
         let _one = self
             .layer_lock
             .lock()
@@ -5736,18 +5780,36 @@ impl StateDb {
         self.write_out_left_layer()?;
         let mut view = View::clone(&self.exact.view.load());
         let base = view.steps.last().map_or(0, |step| step.base);
-        if !view.covers_all() || ![base, view.slot].contains(&full.slot) {
-            bail!("the newest layer {base}..{} does not begin at slot {}", view.slot, full.slot);
+        if !view.covers_all() || ![base, view.slot].contains(&full) {
+            bail!("the newest layer {base}..{} does not begin at slot {full}", view.slot);
         }
         // Not a slot at which one of our layers ends: that would say that the layer has listed the account, so that it
         // was written after the base of that layer.
-        let slot = (view.first..=full.slot)
+        let slot = (view.first..=full)
             .rev()
             .find(|slot| view.steps.iter().all(|step| step.slot != *slot))
-            .unwrap_or(full.slot);
+            .unwrap_or(full);
         let mut lost = HashMap::clone(&view.lost);
-        let mut keys: Vec<Key> = full.keys().filter(|key| lost.contains_key(*key)).copied().collect();
-        keys.sort_unstable();
+        let mut doubts: Vec<(Key, u64)> = lost.iter().map(|(key, since)| (*key, *since)).collect();
+        doubts.sort_unstable();
+        let mut keys: Vec<Key> = Vec::new();
+        let mut rows: Vec<(Key, StoredAccount)> = Vec::new();
+        for part in doubts.chunks(LAYER_WRITE_BATCH) {
+            let stored: Vec<Key> = part.iter().map(|(key, _)| *key).collect();
+            for ((key, since), stored) in part.iter().zip(self.stored_accounts(&stored)?) {
+                let Some(row) = at(&view, key, *since, stored.as_deref()) else {
+                    continue;
+                };
+                keys.push(*key);
+                // Many were opened and closed again before we ever saw them.
+                if row.lamports > 0 || stored.is_some() {
+                    rows.push((*key, StoredAccount { slot, ..row }));
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Ok(0);
+        }
         // The stored values were right at some slot before. That ends with the first new row, and must be known before
         // it, also after a crash.
         for key in &keys {
@@ -5762,23 +5824,14 @@ impl StateDb {
             slot,
             first: view.first,
         };
-        let mut tables: Vec<Key> = Vec::new();
-        for part in keys.chunks(LAYER_WRITE_BATCH) {
-            let mut rows: Vec<(Key, StoredAccount)> = Vec::with_capacity(part.len());
-            for (key, stored) in part.iter().zip(self.stored_accounts(part)?) {
-                let row = full.row(key).expect("the layer has its own keys");
-                // Many were opened and closed again before we ever saw them.
-                if row.lamports > 0 || stored.is_some() {
-                    rows.push((*key, StoredAccount { slot, ..row }));
-                }
-            }
-            let rows: Vec<(Key, &StoredAccount)> = rows.iter().map(|(k, a)| (*k, a)).collect();
-            self.write_accounts_internal(&rows, source)?;
+        for part in rows.chunks(LAYER_WRITE_BATCH) {
+            let part: Vec<(Key, &StoredAccount)> = part.iter().map(|(k, a)| (*k, a)).collect();
+            self.write_accounts_internal(&part, source)?;
             #[cfg(test)]
             self.break_here(Broken::Rows)?;
-            let new = rows.iter().filter(|(_, account)| account.owner == ALT_PROGRAM_ID);
-            tables.extend(new.map(|(key, _)| *key));
         }
+        let new = rows.iter().filter(|(_, account)| account.owner == ALT_PROGRAM_ID);
+        let tables: Vec<Key> = new.map(|(key, _)| *key).collect();
         for part in tables.chunks(64) {
             self.reindex_txs_for_hydrated_alts(part)?;
         }
@@ -5788,6 +5841,10 @@ impl StateDb {
         view.lost = Arc::new(lost);
         view.doubts = Arc::new(self.doubts_of(&view)?);
         self.save_view(&view)?;
+        // The next layer on this base must not doubt them again.
+        if let Some(last) = Arc::get_mut(&mut self.exact.last.lock()).filter(|last| last.slot == view.slot) {
+            last.lost = Arc::clone(&view.lost);
+        }
         self.show_view(view);
         let settled = keys.len();
         self.exact.settled.lock().append(&mut keys);

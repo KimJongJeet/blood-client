@@ -11,6 +11,9 @@
 //!   if the state goes back to an older slot, as it does when a full snapshot was loaded.
 //! * Layers with other bases leave accounts in doubt. So we rather wait for the next one on a base of ours,
 //!   or for the link, as long as our exact slot is still recent enough to answer from.
+//! * Often the layers of the others have led us past a new base before the first peer offers it. Its link is still
+//!   needed: the first layer on that base leaves accounts in doubt, and the link settles them. So it goes to our disk as
+//!   soon as somebody has it, because it stays there for some minutes only.
 //! * These are other people's validators. So there is one download at a time, the peers with the same file take
 //!   turns, and on average it is not more than 8 MB/s. Only while something is wrong it goes faster: at the
 //!   start, and if a block is missing.
@@ -56,6 +59,8 @@ const PATIENCE: u64 = 1_000;
 const STEP_BACK_EVERY: Duration = Duration::from_secs(900);
 /// Between two downloads, even if something is wrong.
 const SHORTEST_PAUSE: Duration = Duration::from_secs(20);
+/// A link that does not lead on may take so long. Then the next layer goes first.
+const LINK_TIMEOUT: Duration = Duration::from_secs(90);
 /// Links that stay on the disk, about 330 MB each. One comes every 90 minutes.
 const LINKS_KEPT: usize = 8;
 /// A peer that has not answered by then does not count in this round.
@@ -272,6 +277,8 @@ struct Healer {
     strangers_asked: Option<Instant>,
     /// Then we went back to an older base the last time.
     stepped_back: Option<Instant>,
+    /// The accounts in doubt that a link to this base has not settled either, see `settle_by_link`.
+    not_in_link: (u64, Arc<HashMap<Key, u64>>),
     /// The exact slot that nothing follows, for how long, and when we have seen that for the last time.
     nothing_follows: Option<(u64, Duration, Instant)>,
     last_download: Option<Instant>,
@@ -325,6 +332,7 @@ impl Healer {
             store: PeerNote::default(),
             strangers_asked: None,
             stepped_back: None,
+            not_in_link: Default::default(),
             nothing_follows: None,
             last_download: None,
             next: Instant::now(),
@@ -435,6 +443,21 @@ impl Healer {
         if steps_back {
             self.stepped_back = Some(began);
         }
+        self.has_loaded(&offer, bytes, began);
+        if !leads_on {
+            self.next = self.next.max(began + self.cfg.pause);
+            // The layer counts all the same.
+            if let Err(err) = self.settle_by_link().await {
+                warn!(error = %format!("{err:#}"), "the accounts in doubt stay so");
+            }
+            if let Err(err) = self.keep_link(&offers).await {
+                warn!(error = %format!("{err:#}"), "the link to the next base is not here yet");
+            }
+        }
+        Ok(leads_on)
+    }
+
+    fn has_loaded(&mut self, offer: &Offer, bytes: u64, began: Instant) {
         if let Place::Peer { label, .. } = &offer.place {
             self.last_download = Some(began);
             self.peers.insert(label.clone(), PeerNote { used: Some(began), ..PeerNote::default() });
@@ -442,10 +465,98 @@ impl Healer {
             let paid = Duration::from_secs_f64(bytes as f64 / BYTES_PER_SECOND);
             self.next = (self.next.max(began) + paid).min(began + 10 * self.cfg.pause);
         }
-        if !leads_on {
-            self.next = self.next.max(began + self.cfg.pause);
+    }
+
+    /// Looks up the accounts in doubt in the link that ends at the base of the newest layer. If nobody has it now, a
+    /// peer that comes to this base later will.
+    async fn settle_by_link(&mut self) -> Result<()> {
+        let (base, lost) = self.db.in_doubt();
+        let is_known = |(key, since)| self.not_in_link.1.get(key) == Some(since);
+        if !self.db.covers_all() || self.not_in_link.0 == base && lost.iter().all(is_known) {
+            return Ok(());
         }
-        Ok(leads_on)
+        let Some(oldest) = lost.values().min().copied() else {
+            return Ok(());
+        };
+        let began = Instant::now();
+        let Some((link, Unpacked { layer, bytes, .. })) = self.link_to(base, Some(oldest)).await? else {
+            return Ok(());
+        };
+        let db = Arc::clone(&self.db);
+        let settled = tokio::task::spawn_blocking(move || db.settle_by_link(&layer)).await??;
+        let left = self.db.in_doubt().1;
+        info!(
+            base = link.name.base,
+            slot = base,
+            from = link.label(),
+            accounts = settled,
+            still_in_doubt = left.len(),
+            megabytes = bytes / 1_000_000,
+            seconds = began.elapsed().as_secs_f64(),
+            "the link settles accounts in doubt"
+        );
+        self.not_in_link = (base, left);
+        Ok(())
+    }
+
+    /// Puts the link to the new base of a peer on our disk, if normal layers have led us past it. We need it when we
+    /// come to that base.
+    async fn keep_link(&mut self, offers: &[Offer]) -> Result<()> {
+        let passed = self.db.layer_base() + 1..=self.db.exact_slot();
+        let bases = offers.iter().map(|offer| offer.name.base);
+        let Some(base) = bases.filter(|base| passed.contains(base)).max() else {
+            return Ok(());
+        };
+        if self.on_disk().iter().any(|link| link.name.slot == base) {
+            return Ok(());
+        }
+        if let Some((link, unpacked)) = self.link_to(base, None).await? {
+            info!(
+                base = link.name.base,
+                slot = base,
+                from = link.label(),
+                megabytes = unpacked.bytes / 1_000_000,
+                "the link to the next base is kept"
+            );
+        }
+        Ok(())
+    }
+
+    /// The link that ends at `base`, from our disk or from somebody who has it, and then it stays on our disk. If
+    /// accounts are in doubt already, `doubt` is the oldest slot at which one of them was right.
+    async fn link_to(&mut self, base: u64, doubt: Option<u64>) -> Result<Option<(Offer, Unpacked)>> {
+        let mut starts = self.db.link_starts();
+        starts.retain(|start| *start < base);
+        let mut links = self.on_disk();
+        links.retain(|link| link.name.slot == base);
+        if links.is_empty() {
+            links = self.offers_of_peers(base - 1, &starts).await;
+            links.retain(|link| link.name.slot == base);
+        }
+        let may_ask = self.strangers_asked.is_none_or(|at| at.elapsed() >= STRANGERS_EVERY);
+        if links.is_empty() && doubt.is_some() && may_ask {
+            self.strangers_asked = Some(Instant::now());
+            links = self.offers_of_strangers(base - 1, &starts).await;
+            links.retain(|link| link.name.slot == base);
+        }
+        // It knows an account that it does not list only if ours was right at its base or later.
+        let settles = |link: &Offer| doubt.is_none_or(|slot| link.name.base <= slot);
+        let order = |link: &&Offer| (settles(link), link.name.base, Reverse(self.note(link).used));
+        let Some(link) = links.iter().max_by_key(order).cloned() else {
+            return Ok(None);
+        };
+        let began = Instant::now();
+        let fetched = timeout(LINK_TIMEOUT, self.fetch(&link, true)).await;
+        match fetched.unwrap_or_else(|_| bail!("it takes more than {} seconds", LINK_TIMEOUT.as_secs())) {
+            Ok(unpacked) => {
+                self.has_loaded(&link, unpacked.bytes, began);
+                Ok(Some((link, unpacked)))
+            }
+            Err(err) => {
+                self.blame(&link);
+                Err(err.context(format!("{} from {}", link.name, link.label())))
+            }
+        }
     }
 
     /// There are newer layers, but none follows `exact`. Returns for how long that has been so. A time in which
@@ -519,8 +630,13 @@ impl Healer {
         match self.fit(&offer.name) {
             Fit::Clean | Fit::StartsOver => false,
             Fit::Above | Fit::Below => is_early,
-            // No link leads to a base that we have passed. So it depends on whether a peer follows us still.
-            Fit::Beside => is_early && offers.iter().any(|other| self.db.has_followed(other.name.base)),
+            // The link on our disk settles them at once. Otherwise it depends on whether a peer follows us still.
+            Fit::Beside => {
+                let is_here = |other: &Offer| matches!(other.place, Place::Disk(_));
+                let has_link = offers.iter().any(|link| is_here(link) && link.name.slot == offer.name.base);
+                let follows = |other: &Offer| !is_here(other) && self.db.has_followed(other.name.base);
+                is_early && !has_link && offers.iter().any(follows)
+            }
         }
     }
 
@@ -1595,6 +1711,116 @@ mod tests {
         }
         // If there is a next doubt soon, the newer base goes first all the same.
         assert!(!bench.healer.can_step_back());
+    }
+
+    /// A peer has a new full snapshot of 2,000, but the layers of another one have led us past it to 2,050. A is as it
+    /// was at 2,000. C was opened after it, and is closed again.
+    async fn past_a_new_base() -> (Peer, Bench) {
+        let (new, old) = (Peer::start().await, Peer::start().await);
+        let mut bench = bench(&[&new, &old]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        bench.db.set_snapshot_ready(1_000).unwrap();
+        old.offer(1_000, 2_050, &[has(A, 2), has(C, 3)]);
+        assert!(!bench.round().await.unwrap());
+        bench.healer.cfg.peers.remove(1);
+        new.offer(2_000, 2_100, &[has(B, 5)]);
+        (new, bench)
+    }
+
+    fn doubts(bench: &Bench) -> (u64, usize, bool) {
+        (bench.db.exact_slot(), bench.db.in_doubt().1.len(), bench.db.lists_exact())
+    }
+
+    #[tokio::test]
+    async fn right_after_the_first_layer_on_a_new_base_the_link_settles_what_it_leaves_in_doubt() {
+        let (peer, mut bench) = past_a_new_base().await;
+        peer.keep(1_000, 2_000, &[has(A, 2)]);
+        // An older link on our disk does not mean that somebody still follows the old base.
+        fs::create_dir_all(&bench.healer.cfg.dir).unwrap();
+        let older = bench.healer.cfg.dir.join(name(1_000, 1_500).to_string());
+        fs::write(older, archive(1_500, &[has(A, 2)])).unwrap();
+        // One round, so it takes seconds.
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(doubts(&bench), (2_100, 0, true));
+        assert_eq!(bench.exact(&[A, B, C]).1, [Some(2), Some(5), Some(0)]);
+        assert_eq!(peer.asked(), [name(2_000, 2_100).to_string(), name(1_000, 2_000).to_string()]);
+
+        // Nor does the next layer leave them in doubt, though a transaction names them.
+        record(&bench.db, 2_101, 2_100, &[A, C]);
+        record(&bench.db, 2_200, 2_101, &[]);
+        peer.offer(2_000, 2_200, &[has(B, 6)]);
+        bench.round().await.unwrap();
+        assert_eq!(doubts(&bench), (2_200, 0, true));
+        assert_eq!(bench.exact(&[A, B, C]).1, [Some(2), Some(6), Some(0)]);
+        assert_eq!(peer.asked(), [name(2_000, 2_200).to_string()]);
+        // It is kept as any other link.
+        assert_eq!(bench.healer.on_disk().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_link_may_come_later_than_the_first_layer_on_its_base() {
+        let (peer, mut bench) = past_a_new_base().await;
+        bench.round().await.unwrap();
+        assert_eq!(doubts(&bench), (2_100, 2, false));
+        // Something is wrong with this one. The layer counts all the same.
+        peer.files.lock().unwrap().by_name.insert(name(1_000, 2_000).to_string(), b"nothing".to_vec());
+        peer.offer(2_000, 2_200, &[has(B, 6)]);
+        bench.round().await.unwrap();
+        assert_eq!((doubts(&bench), bench.healer.peers[&peer.addr].failures), ((2_200, 2, false), 1));
+        peer.keep(1_000, 2_000, &[has(A, 2)]);
+        peer.offer(2_000, 2_300, &[has(B, 7)]);
+        bench.round().await.unwrap();
+        assert_eq!(doubts(&bench), (2_300, 0, true));
+        assert_eq!(bench.exact(&[A, B, C]).1, [Some(2), Some(7), Some(0)]);
+    }
+
+    #[tokio::test]
+    async fn the_link_to_a_new_base_is_on_our_disk_before_we_come_there() {
+        let (peer, mut bench) = past_a_new_base().await;
+        let old = Peer::start().await;
+        bench.healer.cfg.peers.push(old.addr.clone());
+        peer.keep(1_000, 2_000, &[has(A, 2)]);
+        for slot in [2_110, 2_120] {
+            // The old base still leaves nobody in doubt.
+            old.offer(1_000, slot, &[has(A, 2), has(B, 5), has(C, 3)]);
+            bench.round().await.unwrap();
+            assert_eq!(doubts(&bench), (slot, 0, true));
+        }
+        assert_eq!(peer.asked(), [name(1_000, 2_000).to_string()]);
+
+        // By now the peer has thrown it away. Nor is there a reason to wait for the next layer on the old base.
+        peer.files.lock().unwrap().by_name.remove(&name(1_000, 2_000).to_string());
+        peer.offer(2_000, 2_200, &[has(B, 6)]);
+        bench.round().await.unwrap();
+        assert_eq!(doubts(&bench), (2_200, 0, true));
+        assert_eq!(bench.exact(&[A, B, C]).1, [Some(2), Some(6), Some(0)]);
+        assert_eq!(peer.asked(), [name(2_000, 2_200).to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_link_is_read_only_once_for_the_same_accounts() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        // No link leads to 1,500, and nobody has one later. B was named in between.
+        record(&bench.db, 1_200, 1_100, &[B]);
+        record(&bench.db, 2_101, 1_200, &[]);
+        peer.offer(1_500, 2_101, &[has(A, 3)]);
+        bench.round().await.unwrap();
+        assert_eq!(doubts(&bench).1, 1);
+        // Neither does the link from there to the next base know what B was at 1,500.
+        peer.asked();
+        peer.keep(1_500, 2_100, &[has(A, 3)]);
+        for (slot, parent) in [(2_200, 2_101), (2_300, 2_200)] {
+            record(&bench.db, slot, parent, &[]);
+            peer.offer(2_100, slot, &[has(C, slot)]);
+            bench.round().await.unwrap();
+            assert_eq!((doubts(&bench).1, bench.db.oldest_doubt()), (1, Some(1_100)));
+        }
+        let asked = [name(2_100, 2_200), name(1_500, 2_100), name(2_100, 2_300)];
+        assert_eq!(peer.asked(), asked.map(|name| name.to_string()));
     }
 
     #[tokio::test]
