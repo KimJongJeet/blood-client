@@ -36,6 +36,19 @@ const REDIRECTS = new Set([301, 302, 307, 308]);
 
 const BLOOD_STATE_URL = (process.env.BLOOD_STATE_URL ?? "").trim().replace(/\/+$/, "");
 
+/** These have no picture on the chain, so their logos are files of this site. */
+const OWN_LOGOS: ReadonlyMap<string, string> = new Map([
+  ["So11111111111111111111111111111111111111112", "/tokens/sol.svg"],
+  ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "/tokens/usdc.svg"],
+  ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "/tokens/usdt.svg"],
+]);
+
+/** The way to the logo of one of those, `null` for any other coin. */
+function ownLogo(mint: string): Response | null {
+  const location = OWN_LOGOS.get(mint);
+  return location ? new Response(null, { status: 308, headers: { location, "cache-control": "public, max-age=86400" } }) : null;
+}
+
 const imageCache = new BoundedImageLruCache({
   maxEntries: 256,
   maxTotalBytes: 32 * 1024 * 1024,
@@ -319,6 +332,8 @@ export async function GET(
   if (!ADDRESS.test(mint)) {
     return refuse("This is no address.", 400);
   }
+  const own = ownLogo(mint);
+  if (own) return own;
 
   const { image, hit } = await resolveCoinImage(mint);
   if (!image) {
@@ -344,6 +359,8 @@ export async function HEAD(
   if (!ADDRESS.test(mint)) {
     return refuse("This is no address.", 400);
   }
+  const own = ownLogo(mint);
+  if (own) return own;
 
   const { image, hit } = await resolveCoinImage(mint);
   if (!image) {
