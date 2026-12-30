@@ -431,11 +431,12 @@ pub fn Store.code(mut s: Store, place: u64) -> Code {
         if data.len() >= 36 && std.bytes.load_u32_le(data, 0) == 2 {
             let home = key_at(data, 4)
             let at = s.place(home)
-            if at == NO_PLACE { return .Broken }
-            if s.kept[at].account.owner == THIRD_LOADER && s.kept[at].account.data.len() > 45 {
-                let size = s.kept[at].account.data.len() + ACCOUNT_SIZE
-                code = s.load(at, 45, home, size)
-            }
+            // It is not there, or closed, or the transaction that asks has taken it out already.
+            if at == NO_PLACE || s.kept[at].account.owner != THIRD_LOADER || s.kept[at].account.data.len() <= 45 { return .Broken }
+            // What was deployed, upgraded or extended in this slot can be called from the next one on.
+            if s.slot > 0 && std.bytes.load_u64_le(s.kept[at].account.data, 4) == s.slot { return .Broken }
+            let size = s.kept[at].account.data.len() + ACCOUNT_SIZE
+            code = s.load(at, 45, home, size)
         }
     } else if owner.loads() {
         code = s.load(place, 0, s.kept[place].key, 0)

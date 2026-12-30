@@ -17,8 +17,16 @@ pub const VENUE_METEORA_DAMM: u8 = 3
 pub const VENUES_FULL: u64 = 8_000
 pub const VENUE_HOURS: u64 = 25
 
-/// Minimum pool USD liquidity required to create or update a coin entry in `Market.coins`, protecting against dust-pool price spoofing.
-priv const VENUE_MIN_LIQ_USD: f64 = 10.0
+/// How many dollars of real money, that is of the coin that it is paid with, a pool needs to begin making the price of a coin, and to go on doing so.
+/// What its coins would be worth at its own price counts for nothing: anybody can make up a price.
+pub const LEAD_USD: f64 = 1_000.0
+priv const LEAD_KEEP_USD: f64 = 500.0
+/// How many times more than the one that has made it so far.
+priv const LEAD_MORE: f64 = 1.1
+/// For how many seconds the money has to have been there. Who puts it in and takes it out again at once has risked nothing.
+priv const LEAD_AFTER: u64 = 60
+/// What a SOL counts for in dollars while nobody has said what it costs.
+priv const SOL_ABOUT: f64 = 100.0
 
 /// One hourly bucket of trading activity for an external venue pool.
 @derive(Copy)
@@ -58,6 +66,10 @@ pub struct VenuePool {
     /// Whether every block has run here since we knew its accounts. If not, its price was last true at `known_at`.
     followed: bool = false
     known_at: u64 = 0
+    /// The money, in whole coins, that has lain here without a break for a while, and what has been here at least since `since`, if that is more.
+    held: f64 = 0.0
+    more: f64 = 0.0
+    since: u64 = 0
 }
 
 /// Bounded index of external AMM pools, keyed by pool address and linked by base mint.
@@ -182,11 +194,12 @@ pub fn Venues.upsert(
         if liq_usd > 0.0 { v.pools[place].liq_usd = liq_usd }
         v.pools[place].base_reserve = base_reserve
         v.pools[place].quote_reserve = quote_reserve
+        v.pools[place].settle(now)
         return place
     }
     let fresh = VenuePool {
         address, kind, base, quote, vault_base, vault_quote, base_small, quote_small,
-        made, heard: now, price, liq_usd, base_reserve, quote_reserve, hours: [], next: NO_PLACE,
+        made, heard: now, price, liq_usd, base_reserve, quote_reserve, hours: [], next: NO_PLACE, more: quote_reserve, since: now,
     }
     let place = v.pools.len()
     if place < v.cap {
@@ -213,6 +226,18 @@ pub fn Venues.upsert(
     v.by_pool.insert(address, place)
     v.by_mint.insert(base, place)
     place
+}
+
+/// How much money the pool has had for the last minute at least, in whole coins.
+pub fn VenuePool.depth(p: VenuePool, now: u64) -> f64 { if p.more > p.held && p.since + LEAD_AFTER <= now { p.more } else { p.held } }
+
+/// Takes down how much money is in the pool now. Less counts at once, more only when it has stayed for a minute.
+priv fn VenuePool.settle(mut p: VenuePool, now: u64) {
+    let is = p.quote_reserve
+    let had = p.depth(now)
+    if had > p.held { p.held = had; p.more = 0.0 }
+    if is <= p.held { p.held = is; p.more = 0.0; return }
+    if p.more <= p.held { p.more = is; p.since = now } else { p.more = std.f64.min(p.more, is) }
 }
 
 /// Appends or merges a trade into the pool's rolling hourly buckets.
@@ -279,12 +304,17 @@ priv fn Market.met_venue(mut m: Market, store: Store, place: u64) {
     if sure { m.venues.pools[place].followed = true } else if p.known_at == 0 && !p.followed { m.venues.pools[place].known_at = m.now }
 }
 
+/// What lies in a pool, in dollars: its money, and its coins at its own price, but for no more than there is money to buy them.
+priv fn venue_usd(base_reserve: f64, quote_reserve: f64, price: f64, rate: f64) -> f64 {
+    if rate > 0.0 { (quote_reserve + std.f64.min(base_reserve * price, quote_reserve)) * rate } else { 0.0 }
+}
+
 /// Live both-sides USD liquidity for a venue pool, recomputed using the current quote USD rate. 0 if we do not know how it stands now.
 pub fn Market.venue_liq_usd(m: Market, p: VenuePool) -> f64 {
     if m.is_old_venue(p) { return 0.0 }
     let rate = m.rate(p.quote)
     if rate > 0.0 && (p.base_reserve > 0.0 || p.quote_reserve > 0.0) {
-        let val = p.base_reserve * p.price * rate + p.quote_reserve * rate
+        let val = venue_usd(p.base_reserve, p.quote_reserve, p.price, rate)
         if val.is_finite() && val >= 0.0 { return val }
     }
     if p.liq_usd.is_finite() && p.liq_usd >= 0.0 { p.liq_usd } else { 0.0 }
@@ -538,14 +568,28 @@ priv fn find_venue_trader(holdings: [Holding], base: Key, vault_base: Key, buy: 
 /// Refreshes a single venue pool's price and liquidity from `store` without recording a trade.
 pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
     if m.now == 0 { return }
-    let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now) else { return }
-    let rate = m.rate(sample.quote)
-    let liq_usd = if rate > 0.0 { sample.base_reserve * sample.price * rate + sample.quote_reserve * rate } else { 0.0 }
+    let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now) else { m.empty_venue(store, pool_key); return }
+    let liq_usd = venue_usd(sample.base_reserve, sample.quote_reserve, sample.price, m.rate(sample.quote))
     let place = m.venues.upsert(
         sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
         sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve,
     )
     m.met_venue(store, place)
+    m.follow(store, place)
+}
+
+/// Nobody can trade in this pool any more, as when somebody has taken out what was in it: then it makes no price. Nothing happens if we do not know the
+/// pool, or not all of its accounts.
+priv fn Market.empty_venue(mut m: Market, store: Store, pool: Key) {
+    let .Some(at) = m.venues.find_pool(pool) else { return }
+    let p: view VenuePool = m.venues.pools[at]
+    for one in [pool, p.vault_base, p.vault_quote] { if !store.knows(one) { return } }
+    if coin_unit(store, p.base) is .None || coin_unit(store, p.quote) is .None { return }
+    m.venues.pools[at].base_reserve = 0.0
+    m.venues.pools[at].quote_reserve = 0.0
+    m.venues.pools[at].liq_usd = 0.0
+    m.venues.pools[at].settle(m.now)
+    m.follow(store, at)
 }
 
 /// Inspects any Raydium v4, Raydium CPMM, or Meteora DAMM v2 pools touched by a passing transaction,
@@ -557,7 +601,7 @@ fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holdi
 /// Inspects external venue pools touched by a passing transaction, attaching the verified terminal origin.
 pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64], origin: TradeOrigin) {
     for k in keys {
-        let .Some(sample) = read_venue_pool(store, k, m.slot, m.now) else { continue }
+        let .Some(sample) = read_venue_pool(store, k, m.slot, m.now) else { m.empty_venue(store, k); continue }
         if m.venues.find_pool(sample.address) is .Some(known) {
             // It ran on a pool as that stood before a gap: neither the price nor the sum is the chain's. Its accounts are read again.
             let lost = [sample.address, sample.vault_base, sample.vault_quote]
@@ -569,7 +613,7 @@ pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdi
             }
         }
         let rate = m.rate(sample.quote)
-        let liq_usd = if rate > 0.0 { sample.base_reserve * sample.price * rate + sample.quote_reserve * rate } else { 0.0 }
+        let liq_usd = venue_usd(sample.base_reserve, sample.quote_reserve, sample.price, rate)
         let was_price = match m.venues.find_pool(sample.address) {
             .Some(old_idx) => m.venues.pools[old_idx].price,
             .None => 0.0,
@@ -579,27 +623,14 @@ pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdi
             sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve,
         )
         m.met_venue(store, vplace)
-        let .Some((buy, base_delta, quote_delta)) = find_vault_swap(holdings, sample.vault_base, sample.vault_quote) else { continue }
+        let .Some((buy, base_delta, quote_delta)) = find_vault_swap(holdings, sample.vault_base, sample.vault_quote) else { m.follow(store, vplace); continue }
         let quote_whole = quote_delta.to_f64() / sample.quote_small
         let base_whole = base_delta.to_f64() / sample.base_small
         let trade_usd = if rate > 0.0 { quote_whole * rate } else { 0.0 }
         m.venues.pools[vplace].record_hour(m.now, was_price, sample.price, trade_usd)
         // Track SOL/USDC as a venue pool only; skip creating a meme-coin entry for wrapped SOL or USDC.
         if sample.base == WRAPPED || sample.base == USDC { continue }
-        let deep_enough = if rate > 0.0 {
-            liq_usd >= VENUE_MIN_LIQ_USD
-        } else if sample.quote == WRAPPED {
-            sample.quote_reserve >= 0.05
-        } else if sample.quote == USDC {
-            sample.quote_reserve >= 5.0
-        } else {
-            sample.quote_reserve > 0.0
-        }
-        if !deep_enough { continue }
         let who = find_venue_trader(holdings, sample.base, sample.vault_base, buy, keys)
-        m.record_venue_trade(
-            store, sample.base, sample.quote, sample.base_small, sample.quote_small,
-            buy, who, base_whole, quote_whole, sample.price, sample.quote_reserve, rate, liq_usd, seal, origin,
-        )
+        m.record_venue_trade(store, vplace, buy, who, base_whole, quote_whole, seal, origin)
     }
 }

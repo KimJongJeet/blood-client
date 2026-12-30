@@ -242,7 +242,13 @@ fn Coin.stats(c: Coin, now: u64, long: u64) -> PageStats {
     if back is .Some(hole) { if i == 0 || list[i - 1].at < hole.to - hole.to % 60 { was = hole.price; pool = hole.pool } }
     out.change = page_change(was.to_f64(), c.price)
     out.holders = page_change(holders.to_f64(), c.holders.to_f64())
-    out.pool = page_change(pool.to_f64(), c.inside)
+    // A curve reckons with more money than there is: with the same sum on top all the time, but for Mayhem. Of a coin that was still on its curve then
+    // nobody has written down how much was really there.
+    if c.curve == SYSTEM || c.pool is .Some(_) {
+        out.pool = if c.bonded > from.to_u64() { std.f64.NAN } else { page_change(pool.to_f64(), c.inside) }
+    } else {
+        out.pool = if c.mayhem || c.real < 0.0 { std.f64.NAN } else { page_change(pool.to_f64() - (c.inside - c.real), c.real) }
+    }
     out
 }
 
@@ -372,7 +378,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     if known { page_next(mut out, c.price * rate) } else { out.push_str(",null") }
     page_next(mut out, if old { std.f64.NAN } else { c.price })
     page_next(mut out, all.to_f64() / c.small)
-    if known { page_next(mut out, c.inside * rate) } else { out.push_str(",null") }
+    if known { page_next(mut out, m.liquid(place)) } else { out.push_str(",null") }
     if c.whole {
         page_count(mut out, c.holders)
         page_next(mut out, page_share(shares.ten, all))
@@ -413,6 +419,15 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_count(mut out, slot)
     page_count(mut out, if c.holes.len() > 0 { c.holes[c.holes.len() - 1].to.to_u64() } else { 0 })
     out.push_byte(']')
+}
+
+/// The money that really lies where the coin gets its price, in dollars. No number if nobody has told us.
+priv fn Market.liquid(m: Market, place: u64) -> f64 {
+    let c: view Coin = m.coins[place]
+    if c.lead != SYSTEM {
+        if m.venues.find_pool(c.lead) is .Some(at) { return m.venues.pools[at].quote_reserve * m.rate(m.venues.pools[at].quote) }
+    }
+    if c.money() >= 0.0 { c.money() * m.rate(c.quote) } else { std.f64.NAN }
 }
 
 /// The places of the coins with the highest scores, best first. A score of 0 never counts.
@@ -749,7 +764,7 @@ priv fn Market.page_pools(m: Market, mint: Key) -> Option<Vec<u8>> {
         if c.curve != SYSTEM {
             let rate = m.rate(c.quote)
             let old = m.is_old(place)
-            let liq = if !old && rate > 0.0 && c.inside > 0.0 { c.inside * rate * 2.0 } else { 0.0 }
+            let liq = if !old && rate > 0.0 && c.money() > 0.0 { c.money() * rate * 2.0 } else { 0.0 }
             let s = c.stats(m.now, 86_400)
             let vol = std.f64.max(s.bought + s.sold, 0.0)
             let trades = s.buys + s.sells

@@ -823,8 +823,8 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
 pub fn Live.book(mut l: Live, missed: Missed) {
     let (place, was, is) = (missed.place, missed.was, missed.is)
     if place >= l.market.coins.len() { return }
-    // After a start, or when blocks were missing for too long, the difference is no trade of now: the coin comes back with the price that it has.
-    let back = l.market.is_old(place) || l.market.coins[place].back_at(l.market.now)
+    // After a start, or when blocks were missing, the difference is no trade of now: the coin comes back with the price that it has.
+    let back = l.market.is_old(place) || l.market.is_blind(place) || l.market.coins[place].back_at(l.market.now)
     if is.done && l.market.coins[place].pool is .None {
         // It has moved to a pool, and we have not heard of it.
         let pool = pool_of(l.market.coins[place].mint, l.market.coins[place].quote)
@@ -892,8 +892,9 @@ priv fn Coin.back_at(c: Coin, now: u64) -> bool { c.holes.len() > 0 && c.holes[c
 /// The coin stands like this, whoever brought that about.
 pub fn Coin.restate(mut c: Coin, is: Stand) {
     if is.coins == 0 { return }
-    c.price = std.f64.max(is.money.to_f64() + is.imagined.to_f64(), 0.0) / c.quote_small / (is.coins.to_f64() / c.small)
+    if c.lead == SYSTEM { c.price = std.f64.max(is.money.to_f64() + is.imagined.to_f64(), 0.0) / c.quote_small / (is.coins.to_f64() / c.small) }
     c.inside = is.money.to_f64() / c.quote_small
+    c.real = is.real.to_f64() / c.quote_small
     c.imagined = is.imagined
 }
 

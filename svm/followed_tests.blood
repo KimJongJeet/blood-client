@@ -137,7 +137,7 @@ test "after a stop the first price is the one that the chain tells" {
     put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
     assert l.confirm(place)
     let row = cells(l, mint)
-    assert near(figure(row[4]), PRICE_NOW * 100.0) && near(figure(row[7]), 4_500.0)
+    assert near(figure(row[4]), PRICE_NOW * 100.0) && near(figure(row[7]), 1_500.0)
     assert row[26] == "1800003600" && row[27] == "10000" && row[28] == "1800003600"
     // How the holders stand is not known any more, and what was traded in between is nobody's trade.
     assert row[8] == "null" && !l.market.coins[place].whole && l.market.coins[place].traded == 1 && l.market.trades == 1

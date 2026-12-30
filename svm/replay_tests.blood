@@ -353,6 +353,8 @@ test "a replay that begins before the market ends tells it nothing twice" {
         let l = woken(gone.market.snapshot())
         l.replays(world.store, blocks)?
         assert l.fill.at == 10_009 && l.market.trades == 5 && l.fill.unknown == 0
+        // The second coin came back with the last trade, but nobody had traded it since the file: that is no hole.
+        l.market.cut_holes(gone.market.now)
         assert l.holes_of(who(50)) == there.holes_of(who(50)) && l.holes_of(who(1)) == there.holes_of(who(1))
         assert l.volume_of(who(51)) == there.volume_of(who(51))
         for i in 0..2 {

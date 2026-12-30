@@ -592,8 +592,12 @@ priv fn Live.look_ahead(mut l: Live, frame: [u8]) {
 /// left alone in between.
 fn Market.cut_holes(mut m: Market, at: u64) {
     for i in 0..m.coins.len() {
-        for j in 0..m.coins[i].holes.len() {
-            if m.coins[i].holes[j].from.to_u64() < at && m.coins[i].holes[j].to.to_u64() > at { m.coins[i].holes[j].to = at.to_u32() }
+        let j: u64 = 0
+        while j < m.coins[i].holes.len() {
+            let hole = m.coins[i].holes[j]
+            if hole.from.to_u64() == at { let _ = taken(mut m.coins[i].holes, j); continue }
+            if hole.from.to_u64() < at && hole.to.to_u64() > at { m.coins[i].holes[j].to = at.to_u32() }
+            j += 1
         }
     }
 }

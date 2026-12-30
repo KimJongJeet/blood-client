@@ -717,10 +717,9 @@ test "BPFLoaderUpgradeable full lifecycle: InitializeBuffer -> Write -> Deploy -
     assert pd_acc.data[12] == 1 && key_at(pd_acc.data, 13) == auth1
     assert b.store.balance(buf1) == 0 // buffer drained back to payer
 
-    // 4. Execute the freshly deployed SBF v3 program -> returns 0 (success)!
+    // 4. In its own slot nobody can call the program yet.
     let tx_call_v1 = pc_test_draft(payer, [PcStep { program: prog, accounts: [], data: [] }], pc_test_key(9, 100))
-    let o_call_v1 = b.run(tx_call_v1)
-    assert o_call_v1.refusal is .None && o_call_v1.units == 2
+    assert b.run(tx_call_v1).refusal == .Some(Refusal.Instruction { index: 0, why: UNSUPPORTED_PROGRAM })
 
     // 5. Prepare Buffer 2 with ELF v2 (returns custom error 42) and test same-slot upgrade refusal.
     let buf2 = pc_test_key(3, 3)
@@ -745,22 +744,27 @@ test "BPFLoaderUpgradeable full lifecycle: InitializeBuffer -> Write -> Deploy -
     )
     assert b.run(tx_upg_same).refusal == .Some(Refusal.Instruction { index: 0, why: INVALID_ARGUMENT })
 
-    // 6. Advance to slot 101: Upgrade (3) succeeds, updates ProgramData slot, refunds buffer to spill, invalidates code cache!
+    // 6. Slot 101: the deployed program runs -> returns 0 (success). Upgrade (3) succeeds, updates ProgramData slot, cuts it to the
+    // length of the new program, refunds buffer and spare rent to spill, invalidates code cache!
     b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+    let o_call_v1 = b.run(pc_test_draft(payer, [PcStep { program: prog, accounts: [], data: [] }], pc_test_key(9, 101)))
+    assert o_call_v1.refusal is .None && o_call_v1.units == 2
     let spill_before = b.store.balance(spill)
+    let rent_before = b.store.balance(pd)
     let tx_upg = pc_test_draft(
         payer,
         [pc_test_loader_upgrade(pd, prog, buf2, spill, auth1, true)],
         pc_test_key(9, 101),
     )
     assert b.run(tx_upg).refusal is .None
-    assert b.store.balance(buf2) == 0 && b.store.balance(spill) == spill_before + buf2_rent
     let .Some(pd_after_upg) = b.store.account(pd) else { assert false; return }
-    assert std.bytes.load_u64_le(pd_after_upg.data, 4) == 101
+    assert std.bytes.load_u64_le(pd_after_upg.data, 4) == 101 && pd_after_upg.data.len() == 45 + elf_v2.len()
+    assert pd_after_upg.lamports == b.store.rent(45 + elf_v2.len())
+    assert b.store.balance(buf2) == 0 && b.store.balance(spill) == spill_before + buf2_rent + rent_before - pd_after_upg.lamports
 
-    // Invoke upgraded program: cached v1 code was invalidated, now executes v2 ELF returning custom(42)!
+    // Invoke upgraded program: cached v1 code was invalidated; from the next slot on it executes v2 ELF returning custom(42)!
     let tx_call_v2 = pc_test_draft(payer, [PcStep { program: prog, accounts: [], data: [] }], pc_test_key(9, 101))
-    assert b.run(tx_call_v2).refusal == .Some(Refusal.Instruction { index: 0, why: custom(42) })
+    assert b.run(tx_call_v2).refusal == .Some(Refusal.Instruction { index: 0, why: UNSUPPORTED_PROGRAM })
 
     // 7. SetAuthority (4): transfer ProgramData authority from auth1 -> auth2.
     let tx_set_auth = pc_test_draft(
@@ -774,6 +778,8 @@ test "BPFLoaderUpgradeable full lifecycle: InitializeBuffer -> Write -> Deploy -
 
     // Old authority auth1 can no longer close; new authority auth2 can close in slot 102!
     b.enter(102, 1_700_000_002, pc_test_key(9, 102))
+    let tx_call_later = pc_test_draft(payer, [PcStep { program: prog, accounts: [], data: [] }], pc_test_key(9, 102))
+    assert b.run(tx_call_later).refusal == .Some(Refusal.Instruction { index: 0, why: custom(42) })
     let tx_close_bad = pc_test_draft(payer, [pc_test_loader_close(pd, spill, auth1, .Some(prog))], pc_test_key(9, 102))
     assert b.run(tx_close_bad).refusal == .Some(Refusal.Instruction { index: 0, why: Wrong { number: 42, code: 0 } })
 
@@ -1047,7 +1053,8 @@ test "BPFLoaderUpgradeable supports SetAuthorityChecked, rolls back executable b
     )
     assert b.run(tx_prep).refusal is .None
 
-    // 1. Chained simulate_bundle: Tx 0 deploys program, Tx 1 invokes deployed program -> succeeds then rolls back 100%!
+    // 1. Chained simulate_bundle: Tx 0 deploys program, Tx 1 changes the authority of what it made -> succeeds then rolls back 100%!
+    // Tx 1 cannot call the program yet: that goes from the next slot on.
     let tx_deploy = pc_test_draft(
         payer,
         [pc_test_loader_deploy(payer, pd, prog, buf, .Some(payer), 256)],
@@ -1058,9 +1065,13 @@ test "BPFLoaderUpgradeable supports SetAuthorityChecked, rolls back executable b
         [PcStep { program: prog, accounts: [], data: [] }],
         pc_test_key(9, 100),
     )
-    let bundle = b.simulate_bundle([tx_deploy.clone(), tx_invoke], false)
+    let tx_hand_on = pc_test_draft(payer, [pc_test_loader_set_auth(pd, payer, .Some(auth2))], pc_test_key(9, 100))
+    let bundle = b.simulate_bundle([tx_deploy.clone(), tx_hand_on], false)
     assert bundle.sure && bundle.failed_index is .None && bundle.results.len() == 2
-    assert bundle.results[0].refusal is .None && bundle.results[1].refusal is .None && bundle.results[1].units == 2
+    assert bundle.results[0].refusal is .None && bundle.results[1].refusal is .None
+    let early = b.simulate_bundle([tx_deploy.clone(), tx_invoke], false)
+    assert early.sure && early.failed_index == .Some(1)
+    assert early.results[1].refusal == .Some(Refusal.Instruction { index: 0, why: UNSUPPORTED_PROGRAM })
     let .Some(prog_after_sim) = b.store.account(prog) else { assert false; return }
     assert !prog_after_sim.executable && !b.store.knows(pd)
 

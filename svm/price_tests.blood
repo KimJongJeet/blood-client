@@ -1,0 +1,302 @@
+namespace svm
+
+// Who may say what a coin costs, how much money lies where it is traded, and that no stretch of time without us is kept quiet.
+
+/// The accounts of a pool of Meteora that is paid with SOL, as they stand after a trade: `root` is the square root of its price in the smallest units,
+/// and `left` what lies in it, coins and lamports.
+priv fn put_side(mut store: Store, n: u8, mint: Key, root: f64, left: (u64, u64)) {
+    let whole = root.floor()
+    put_spl_vault(mut store, who(n + 1), mint, who(n), left.0)
+    put_spl_vault(mut store, who(n + 2), WRAPPED, who(n), left.1)
+    put_meteora_damm_pool(
+        mut store, who(n), 0, mint, WRAPPED, who(n + 1), who(n + 2), 1_000_000, 0,
+        ((root - whole) * 18_446_744_073_709_551_616.0).to_u64(), whole.to_u64(), 0, 0, 0, 100,
+    )
+}
+
+/// Somebody swaps in it: `swapped` are the coins and the lamports.
+priv fn Live.side_swap(mut l: Live, n: u8, mint: Key, root: f64, buy: bool, swapped: (u64, u64), left: (u64, u64)) {
+    put_side(mut l.bank.store, n, mint, root, left)
+    let was = if buy { (left.0 + swapped.0, left.1 - swapped.1) } else { (left.0 - swapped.0, left.1 + swapped.1) }
+    let swap: Vec<Holding> = [
+        Holding { account: who(n + 1), mint, owner: who(n), before: was.0, after: left.0 },
+        Holding { account: who(n + 2), mint: WRAPPED, owner: who(n), before: was.1, after: left.1 },
+    ]
+    l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(n), who(n + 1), who(n + 2)], swap, [n; 64])
+}
+
+/// The root that a pool has at a price in SOL for a coin of six digits.
+priv fn root_of(price: f64) -> f64 { (price * 1_000.0).sqrt() }
+
+/// Somebody trades in the coin's own pool, which has so much in it afterwards.
+priv fn Live.own_swap(mut l: Live, place: u64, buy: bool, money: u64, coins: u64, left: (u64, u64)) {
+    let mint = l.market.coins[place].mint
+    put_pool(mut l.bank.store, mint, left.0, left.1)
+    l.market.note(place, CoinDeal {
+        at: l.market.now, slot: l.market.slot, buy, who: .Some(who(8)), money, coins, inside: left.1, imagined: 0, coins_inside: left.0, seal: [8; 64], origin: ORIGIN_EMPTY,
+    })
+}
+
+/// A coin that has moved to its pool: 85 SOL and 200,000,000 coins, so it costs 0.000000425 SOL, and a SOL costs 100 dollars.
+priv fn grown_coin() -> (Live, Key, u64) {
+    let (l, mint, place) = one_coin()
+    l.market.bond(l.bank.store, place, pool_of(mint, WRAPPED))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    put_pool(mut l.bank.store, mint, 202_300_000_000_000, 84 * SOL)
+    assert l.confirm(place)
+    l.own_swap(place, true, SOL, 2_300_000_000_000, (200_000_000_000_000, 85 * SOL))
+    (move l, mint, place)
+}
+
+priv const PRICE_GROWN: f64 = 85.0 / 200_000_000.0
+
+/// From when until when a coin was traded without us.
+priv fn holes_told(l: Live, mint: Key) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if l.market.find(mint) is .Some(place) { for hole in l.market.coins[place].holes { out.push((hole.from, hole.to)) } }
+    out
+}
+
+test "a small trade in a stranger's pool does not say what a coin costs" {
+    let (l, mint, place) = one_coin()
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    l.market.sol = 50.0
+    let worth = 1_000_000_000.0 * l.market.dollars(place)
+    assert near(worth, 1_492.7) || (worth - 1_492.7).abs() < 1.0
+    let before = l.market.coins[place].minutes[0]
+    // 1,000 coins and 0.000004 SOL lie in the pool, and it says that a coin costs 3.969 SOL: 198,450,000,000 dollars for all of them.
+    l.side_swap(60, mint, 63.0, true, (1, 3_969), (1_000_000_000, 4_000))
+    assert l.market.venues.pools.len() == 1 && near(l.market.venues.pools[0].price, 3.969)
+    assert near(1_000_000_000.0 * l.market.dollars(place), worth)
+    let after = l.market.coins[place].minutes[0]
+    assert l.market.coins[place].minutes.len() == 1 && after.high == before.high && after.close == before.close && after.buys == before.buys + 1
+    // It is a trade all the same, for no more than such a crumb costs.
+    assert l.market.coins[place].traded == 2 && l.market.coins[place].trades[1].money.to_f64() < 0.000_001
+
+    // The same when the coin has a pool of its own, for as long as somebody likes.
+    let (l, mint, place) = grown_coin()
+    for _ in 0..5 {
+        l.side_swap(60, mint, 63.0, true, (1, 3_969), (1_000_000_000, 4_000))
+        l.market.now += 40
+        l.market.slot += 100
+    }
+    assert near(l.market.coins[place].price, PRICE_GROWN) && l.market.coins[place].lead == SYSTEM && near(figure(cells(l, mint)[7]), 8_500.0)
+    for one in l.market.coins[place].minutes { assert one.high.to_f64() < PRICE_GROWN * 1.001 }
+    // What lies in the pool counts for no more than the money in it could buy.
+    assert l.market.venue_liq_usd(l.market.venues.pools[0]) < 0.001
+}
+
+test "a trade elsewhere counts at the price of the coin and for no more than was paid" {
+    let (l, mint, place) = grown_coin()
+    let had = l.market.coins[place].traded
+    // A pool of 5 SOL where the coin costs ten times as much: 0.0425 SOL for 10,000 coins, which are worth a tenth of that.
+    l.side_swap(60, mint, root_of(PRICE_GROWN * 10.0), true, (10_000_000_000, 42_500_000), (1_000_000_000_000, 5 * SOL))
+    // And one where it costs a tenth: they pay 0.000425 SOL for as many.
+    l.side_swap(70, mint, root_of(PRICE_GROWN / 10.0), true, (10_000_000_000, 425_000), (1_000_000_000_000, 5 * SOL))
+    assert l.market.coins[place].traded == had + 2 && near(l.market.coins[place].price, PRICE_GROWN) && l.market.coins[place].lead == SYSTEM
+    let trades = l.market.coins[place].trades.clone()
+    let (dear, cheap) = (trades[trades.len() - 2], trades[trades.len() - 1])
+    assert near(dear.money.to_f64(), 0.004_25) && near(cheap.money.to_f64(), 0.000_425)
+    assert near(dear.price.to_f64(), PRICE_GROWN) && near(cheap.price.to_f64(), PRICE_GROWN)
+}
+
+test "the deepest pool makes the price once its money has stayed for a minute" {
+    let (l, mint, place) = grown_coin()
+    let (dear, root) = (PRICE_GROWN * 1.5, root_of(PRICE_GROWN * 1.5))
+    let start = l.market.now
+    // 500 SOL, but nobody knows for how long.
+    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 500 * SOL))
+    l.market.now = start + 59
+    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 500 * SOL))
+    assert near(l.market.coins[place].price, PRICE_GROWN) && l.market.coins[place].lead == SYSTEM
+    l.market.now = start + 60
+    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 500 * SOL))
+    assert near(l.market.coins[place].price, dear) && l.market.coins[place].lead == who(60)
+    assert near(figure(cells(l, mint)[7]), 50_000.0)
+    // A trade in its own pool counts at that price from now on, and does not move it.
+    l.market.now += 1
+    l.own_swap(place, true, SOL, 2_300_000_000_000, (197_700_000_000_000, 86 * SOL))
+    let c: view Coin = l.market.coins[place]
+    assert near(c.price, dear) && near(c.inside, 86.0) && near(c.trades[c.trades.len() - 1].money.to_f64(), 1.0) && near(c.trades[c.trades.len() - 1].price.to_f64(), dear)
+
+    // Somebody takes the money out of it: the coin costs what its own pool says, at once.
+    l.market.now += 1
+    put_side(mut l.bank.store, 60, mint, root, (1_000_000, SOL))
+    l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(60)], [], [5; 64])
+    assert l.market.coins[place].lead == SYSTEM && near(l.market.coins[place].price, 86.0 / 197_700_000.0)
+    assert near(figure(cells(l, mint)[7]), 8_600.0)
+}
+
+test "money that comes and goes does not make a pool a deep one" {
+    let (l, mint, place) = grown_coin()
+    let start = l.market.now
+    let root = root_of(PRICE_GROWN * 1_000.0)
+    for (after, lamports) in [(0u64, 5_000 * SOL), (30, SOL), (31, 5_000 * SOL), (61, 5_000 * SOL), (120, 5_000 * SOL)] {
+        l.market.now = start + after
+        l.side_swap(60, mint, root, true, (1_000_000, 425_000), (100_000_000_000_000, lamports))
+        assert near(l.market.coins[place].price, PRICE_GROWN) && l.market.coins[place].lead == SYSTEM
+    }
+    l.market.now = start + 121
+    l.side_swap(60, mint, root, true, (1_000_000, 425_000), (100_000_000_000_000, 5_000 * SOL))
+    assert l.market.coins[place].lead == who(60)
+}
+
+test "as long as a coin is on its curve no pool elsewhere makes its price" {
+    let (l, mint, place) = one_coin()
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    for _ in 0..3 {
+        l.side_swap(60, mint, 63.0, true, (1, 3_969), (1_000_000_000, 5_000 * SOL))
+        l.market.now += 60
+        l.market.slot += 150
+    }
+    assert near(l.market.coins[place].price, PRICE_THEN) && l.market.coins[place].lead == SYSTEM && l.market.coins[place].traded == 4
+}
+
+test "a coin that we meet in a pool has a price when there is real money in it" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, root) = (who(50), root_of(0.004))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    // A million coins at 0.004 SOL would be worth 400,000 dollars, but only 900 are in there to pay for them.
+    l.side_swap(60, mint, root, true, (1_000_000, 4_000), (1_000_000_000_000, 9 * SOL))
+    assert l.market.find(mint) is .None && l.market.venues.pools.len() == 1 && near(l.market.venue_liq_usd(l.market.venues.pools[0]), 1_800.0)
+    l.side_swap(60, mint, root, true, (1_000_000, 4_000), (1_000_000_000_000, 10 * SOL))
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && near(l.market.coins[place].price, 0.004) && l.market.coins[place].lead == who(60) && l.market.coins[place].traded == 1
+    assert near(figure(cells(l, mint)[7]), 1_000.0)
+
+    // Another pool of the same coin says what it likes until it is the deeper one.
+    l.side_swap(70, mint, 63.0, true, (1, 3_969), (1_000_000_000, 4_000))
+    assert near(l.market.coins[place].price, 0.004) && l.market.coins[place].minutes[0].high == 0.004f32
+    // It may lose some of its money, but not most of it.
+    l.market.now += 1
+    l.side_swap(60, mint, root, false, (1_000_000, 4_000), (1_000_000_000_000, 6 * SOL))
+    assert l.market.coins[place].lead == who(60) && !l.market.is_old(place)
+    // Then nobody says what the coin costs: after a minute it has no price, and stands in no list.
+    l.market.now += 1
+    l.side_swap(60, mint, root, false, (1_000_000, 4_000), (1_000_000_000_000, 4 * SOL))
+    let traded = l.market.coins[place].traded
+    assert l.market.coins[place].lead == SYSTEM && !l.market.coins[place].followed && !l.market.is_old(place)
+    l.market.now += 60
+    assert l.market.is_old(place) && cells(l, mint)[4] == "null" && !paged(l, "/market/top/1h").contains(mint.text())
+    l.side_swap(60, mint, root, false, (1_000_000, 4_000), (1_000_000_000_000, 4 * SOL))
+    assert l.market.coins[place].traded == traded
+    // Somebody fills it up again, and a minute later it speaks. The time in between is a hole.
+    l.side_swap(60, mint, root_of(0.008), true, (1_000_000, 8_000), (1_000_000_000_000, 40 * SOL))
+    l.market.now += 60
+    l.side_swap(60, mint, root_of(0.008), true, (1_000_000, 8_000), (1_000_000_000_000, 40 * SOL))
+    assert !l.market.is_old(place) && near(l.market.coins[place].price, 0.008) && l.market.coins[place].traded == traded + 1
+    assert holes_told(l, mint) == [((l.market.now - 120).to_u32(), l.market.now.to_u32())]
+}
+
+test "a pool that nobody can trade in any more makes no price" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let mint = who(50)
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    l.side_swap(60, mint, root_of(0.004), true, (1_000_000, 4_000), (1_000_000_000_000, 100 * SOL))
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.coins[place].lead == who(60)
+    // All of it is taken out at once.
+    put_side(mut l.bank.store, 60, mint, root_of(0.004), (0, 0))
+    l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(60), who(61), who(62)], [], [5; 64])
+    assert l.market.coins[place].lead == SYSTEM && !l.market.coins[place].followed && l.market.venue_liq_usd(l.market.venues.pools[0]) == 0.0
+    // One that we have not read whole says nothing about that.
+    l.side_swap(70, mint, root_of(0.004), true, (1_000_000, 4_000), (1_000_000_000_000, 100 * SOL))
+    let at = l.market.venues.find_pool(who(70)) ?? NO_PLACE
+    let some = Store.new(l.market.secret)
+    put_meteora_damm_pool(mut some, who(70), 0, mint, WRAPPED, who(71), who(72), 1_000_000, 0, 0, 2, 0, 0, 0, 100)
+    l.market.sync_venue_pool(some, who(70))
+    assert near(l.market.venues.pools[at].quote_reserve, 100.0)
+}
+
+test "the money of a coin is what is really in its curve" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    // Nobody has paid anything for a new coin.
+    let (mint, other) = (who(1), who(40))
+    l.market.births(l.bank.store, [birth(mint, who(2)), birth_named(other, who(2), "Mayhem", "MAY", "", true)])
+    let (place, second) = (l.market.find(mint) ?? NO_PLACE, l.market.find(other) ?? NO_PLACE)
+    assert cells(l, mint)[7] == "0.0" && cells(l, other)[7] == "0.0" && near(l.market.coins[place].inside, 30.0)
+    // Then a SOL. The pages about its pools say the same of it, twice: once for the coins.
+    l.market.hear(l.bank.store, [deal_told(mint, who(3), true, SOL, 34_612_903_225_807, 31 * SOL, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [1; 64])
+    assert near(figure(cells(l, mint)[7]), 100.0) && near(l.market.coins[place].money(), 1.0)
+    assert paged(l, "/market/pools/${mint.text()}").contains(",\"SOL\",200.0,")
+    // One of the coins that a program trades reckons with 1,500 SOL and has a hundredth of one.
+    let deal = deal_told(other, who(3), true, SOL, 34_612_903_225_807, 1_500 * SOL, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))
+    deal.data.put_u64_le(121, 10_000_000)
+    l.market.hear(l.bank.store, [move deal], [2; 64])
+    assert near(figure(cells(l, other)[7]), 1.0) && near(l.market.coins[second].inside, 1_500.0)
+
+    // All of that is still known after a stop, and in a file from before it was written down.
+    let back = calm_live()
+    assert back.load_market(l.market.snapshot())
+    assert near(back.market.coins[place].money(), 1.0) && near(back.market.coins[second].money(), 0.01)
+    assert real_of(31.0, 0, WRAPPED, 1.0e9, false) == 1.0 && real_of(1_500.0, 0, WRAPPED, 1.0e9, true) < 0.0 && real_of(1_500.0, 0, who(50), 1.0e6, false) < 0.0
+    // The accounts say it too.
+    let _ = back.take(empty_block_frame(10_000, 9_999, 1_800_000_020_000, who(9)))
+    back.market.sol = 100.0
+    put_curve(mut back.bank.store, mint, 715_333_333_333_333, 45 * SOL, false)
+    assert back.confirm(place) && near(back.market.coins[place].money(), 15.0) && near(figure(cells(back, mint)[7]), 1_500.0)
+    // In the pool it is what went there.
+    back.market.bond(back.bank.store, place, pool_of(mint, WRAPPED))
+    assert near(back.market.coins[place].money(), 15.0) && near(back.market.coins[place].inside, 15.0)
+}
+
+test "how much money has come to a curve is told without what it only reckons with" {
+    let (l, mint, place) = one_coin()
+    let bought = l.market.now
+    // An hour later there are 3 SOL in it instead of one.
+    l.market.now += 3_500
+    l.market.slot += 9_000
+    l.market.hear(l.bank.store, [deal_told(mint, who(4), true, 2 * SOL, 34_612_903_225_807, 33 * SOL, 975_454_545_454_545, 0, SYSTEM, (0, 0))], [2; 64])
+    l.market.now = bought + 3_601
+    let hour = l.market.coins[place].stats(l.market.now, 3_600)
+    assert near(hour.pool, 200.0)
+    // Of a coin whose program changes what it reckons with nobody can say that, nor across the move to its pool.
+    l.market.coins[place].mayhem = true
+    assert !l.market.coins[place].stats(l.market.now, 3_600).pool.is_finite()
+    l.market.coins[place].mayhem = false
+    l.market.bond(l.bank.store, place, pool_of(mint, WRAPPED))
+    assert !l.market.coins[place].stats(l.market.now, 3_600).pool.is_finite()
+}
+
+test "a stretch of a few seconds without us is told as well" {
+    let (l, mint, place) = one_coin()
+    let start = l.market.now.to_u32()
+    l.market.lose(place, l.market.slot, l.market.now)
+    l.market.now += 28
+    l.market.slot += 130
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place) && holes_told(l, mint) == [(start, start + 28)]
+    assert paged(l, "/market/candles/${mint.text()}/60/100").contains("\"holes\":[[$start,${start + 28}]]")
+    // Who holds it is still known but for what happened in there.
+    assert l.market.coins[place].whole && cells(l, mint)[8] != "null"
+    // If nobody has traded it, there is nothing to tell. Nor if no time has gone by.
+    l.market.lose(place, l.market.slot, l.market.now)
+    l.market.now += 28
+    assert l.confirm(place) && holes_told(l, mint).len() == 1
+    l.market.lose(place, l.market.slot, l.market.now)
+    put_curve(mut l.bank.store, mint, 700_000_000_000_000, 45_985_714_285, false)
+    assert l.confirm(place) && holes_told(l, mint).len() == 1 && near(l.market.coins[place].inside, 45.985_714_285)
+}
+
+test "the longest stretches without us are kept" {
+    let (l, mint, place) = one_coin()
+    let start = l.market.now
+    // 600 seconds, then ever shorter ones, and at last one of 300.
+    for i in 0..HOLES_MOST + 1 {
+        l.market.lose(place, l.market.slot, l.market.now)
+        l.market.now += if i == 0 { 600 } else if i == HOLES_MOST { 300 } else { 100 - i }
+        put_curve(mut l.bank.store, mint, 715_333_333_333_333 + i, (45 + i) * SOL, false)
+        assert l.confirm(place)
+        l.market.now += 10
+    }
+    let holes = holes_told(l, mint)
+    assert holes.len() == HOLES_MOST && holes[0] == (start.to_u32(), start.to_u32() + 600)
+    for one in holes { assert one.1 - one.0 != (100 - (HOLES_MOST - 1)).to_u32() }
+    assert holes[HOLES_MOST - 1].1 - holes[HOLES_MOST - 1].0 == 300
+}

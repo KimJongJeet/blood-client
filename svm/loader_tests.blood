@@ -1,0 +1,194 @@
+/// The loader against what mainnet did with real programs. The lengths and lamports are those of the accounts before and after the
+/// transactions named here; a small program with zeros behind it stands for the real ones.
+namespace svm
+
+/// A program of `length` bytes that ends with `exit_code`.
+priv fn lt_elf(exit_code: u32, length: u64) -> Vec<u8> {
+    let elf = pc_test_minimal_elf(exit_code)
+    elf.resize_u8(length, 0)
+    elf
+}
+
+priv fn lt_buffer(authority: Key, elf: [u8]) -> Vec<u8> {
+    let data = Vec.zeroed_u8(37)
+    data.put_u32_le(0, 1)
+    data[4] = 1u8
+    Vec.copy_from_slice(mut data, 5, authority.bytes, 0, 32)
+    data.push_bytes(elf)
+    data
+}
+
+/// A program that was deployed long ago: its account, and its data with the lamports `have`.
+priv fn lt_program(mut b: Bank, prog: Key, authority: Key, elf: [u8], have: u64) -> Key {
+    let pd = loader_programdata_address(prog) ?? SYSTEM
+    let pointer = Vec.zeroed_u8(36)
+    pointer.put_u32_le(0, 2)
+    Vec.copy_from_slice(mut pointer, 4, pd.bytes, 0, 32)
+    b.store.put(prog, Account { owner: THIRD_LOADER, lamports: 422_300, data: move pointer, executable: true })
+    b.store.put(pd, Account { owner: THIRD_LOADER, lamports: have, data: loader_home(7, authority, elf, 45 + elf.len()), executable: false })
+    pd
+}
+
+priv fn lt_extend(pd: Key, prog: Key, payer: Key, signed: bool, more: u32) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(6)
+    data.push_u32_le(more)
+    PcStep {
+        program: THIRD_LOADER,
+        accounts: [(pd, false, true), (prog, false, true), (SYSTEM, false, false), (payer, signed, true)],
+        data: move data,
+    }
+}
+
+priv fn lt_call(prog: Key) -> PcStep { PcStep { program: prog, accounts: [], data: [] } }
+
+priv fn lt_why(b: Outcome) -> Option<Wrong> {
+    match b.refusal { .Some(.Instruction { why, .. }) => .Some(why), .Some(_) => .Some(INVALID_ERROR), .None => .None }
+}
+
+test "an upgrade gives a program's data the length of the new program and hands out the rest, as mainnet did" {
+    // Transactions 206 of slot 487794997 and 248 of slot 487793442: one program got shorter, the other longer than its account was.
+    for (was, now, had, has) in [(361_493u64, 361_013u64, 931_174_075u64, 929_938_075u64), (94_741, 96_989, 244_287_675, 250_076_275)] {
+        let b = pc_test_bank()
+        let payer = pc_test_key(1, 1)
+        let spill = pc_test_key(1, 2)
+        let prog = pc_test_key(8, 1)
+        let buf = pc_test_key(8, 2)
+        let pd = lt_program(mut b, prog, payer, lt_elf(0, was - 45), had)
+        let lent = b.store.rent(37 + now - 45)
+        b.store.put(buf, Account { owner: THIRD_LOADER, lamports: lent, data: lt_buffer(payer, lt_elf(42, now - 45)), executable: false })
+        assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 100)))) is .None
+        let before = b.store.balance(spill)
+        let done = b.run(pc_test_draft(payer, [pc_test_loader_upgrade(pd, prog, buf, spill, payer, true)], pc_test_key(9, 100)))
+        assert done.refusal is .None && !done.doubt
+        let .Some(after) = b.store.account(pd) else { assert false; return }
+        assert after.data.len() == now && after.lamports == has
+        assert std.bytes.load_u64_le(after.data, 4) == 100 && key_at(after.data, 13) == payer
+        assert b.store.balance(spill) == before + had + lent - has && b.store.balance(buf) == 0
+        // The new program answers from the next slot on, in this one nobody can call it.
+        assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 100)))) == .Some(UNSUPPORTED_PROGRAM)
+        b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+        assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 101)))) == .Some(custom(42))
+    }
+}
+
+test "an upgrade that the lamports of both accounts cannot pay for changes nothing" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let prog = pc_test_key(8, 1)
+    let buf = pc_test_key(8, 2)
+    let pd = lt_program(mut b, prog, payer, lt_elf(0, 200), 1)
+    let needed = b.store.rent(45 + 300)
+    b.store.put(buf, Account { owner: THIRD_LOADER, lamports: needed - 2, data: lt_buffer(payer, lt_elf(42, 300)), executable: false })
+    let step = pc_test_loader_upgrade(pd, prog, buf, pc_test_key(1, 2), payer, true)
+    assert lt_why(b.run(pc_test_draft(payer, [step], pc_test_key(9, 100)))) == .Some(INSUFFICIENT_FUNDS)
+    let .Some(still) = b.store.account(pd) else { assert false; return }
+    assert still.data.len() == 245 && still.lamports == 1
+    b.store.put(buf, Account { owner: THIRD_LOADER, lamports: needed - 1, data: lt_buffer(payer, lt_elf(42, 300)), executable: false })
+    let again = pc_test_loader_upgrade(pd, prog, buf, pc_test_key(1, 2), payer, true)
+    assert lt_why(b.run(pc_test_draft(payer, [again], pc_test_key(9, 100)))) is .None
+    assert b.store.balance(pd) == needed
+}
+
+test "a program is extended, and whoever asks for it pays the rent of the new bytes, as on mainnet" {
+    // Transaction 118 of slot 487779836, 40,880 bytes more: 483,453 bytes and 1,245,221,075 lamports became 524,333 and 1,350,487,075.
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let stranger = pc_test_key(1, 2)
+    let prog = pc_test_key(8, 1)
+    let pd = lt_program(mut b, prog, stranger, lt_elf(42, 483_453 - 45), 1_245_221_075)
+    let before = b.store.balance(payer)
+    let done = b.run(pc_test_draft(payer, [lt_extend(pd, prog, payer, true, 40_880)], pc_test_key(9, 100)))
+    assert done.refusal is .None && !done.doubt
+    // The loader's units and those of the system program that it calls.
+    assert done.units == 2370 + 150
+    let .Some(after) = b.store.account(pd) else { assert false; return }
+    assert after.data.len() == 524_333 && after.lamports == 1_350_487_075
+    assert std.bytes.load_u64_le(after.data, 4) == 100 && key_at(after.data, 13) == stranger
+    assert before - b.store.balance(payer) == 1_350_487_075 - 1_245_221_075 + 5000
+
+    // Once in a slot, and the program can be called again from the next one on.
+    assert lt_why(b.run(pc_test_draft(payer, [lt_extend(pd, prog, payer, true, 40_880)], pc_test_key(9, 100)))) == .Some(INVALID_ARGUMENT)
+    assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 100)))) == .Some(UNSUPPORTED_PROGRAM)
+    b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+    assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 101)))) == .Some(custom(42))
+
+    // Not by nothing, not by less than 10 KiB unless that is all there is, not beyond the largest account, not at a stranger's cost.
+    for (more, why) in [(0u32, INVALID_INSTRUCTION), (10_239, INVALID_ARGUMENT), (10_485_760, INVALID_REALLOC)] {
+        assert lt_why(b.run(pc_test_draft(payer, [lt_extend(pd, prog, payer, true, more)], pc_test_key(9, 101)))) == .Some(why)
+    }
+    assert lt_why(b.run(pc_test_draft(payer, [lt_extend(pd, prog, stranger, false, 10_240)], pc_test_key(9, 101)))) == .Some(ESCALATION)
+
+    // A program whose authority is gone keeps its length.
+    let final_home = loader_home(7, payer, lt_elf(42, 200), 245)
+    final_home[12] = 0u8
+    b.store.put(pd, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: move final_home, executable: false })
+    assert lt_why(b.run(pc_test_draft(payer, [lt_extend(pd, prog, payer, true, 10_240)], pc_test_key(9, 101)))) == .Some(LOADER_IMMUTABLE)
+
+    // The last 100 bytes up to the largest account. They were paid for already.
+    let nearly = loader_home(7, payer, lt_elf(42, 200), 10_485_760 - 100)
+    b.store.put(pd, Account { owner: THIRD_LOADER, lamports: 28 * PC_TEST_SOL, data: move nearly, executable: false })
+    assert lt_why(b.run(pc_test_draft(payer, [lt_extend(pd, prog, payer, true, 100)], pc_test_key(9, 101)))) is .None
+}
+
+test "a line of the log has its numbers in it" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let step = pc_test_transfer(payer, pc_test_key(1, 2), 90 * PC_TEST_SOL)
+    let done = b.run(pc_test_draft(payer, [step], pc_test_key(9, 100)))
+    assert done.refusal is .Some(_)
+    let want = std.bytes.of_str("Transfer: insufficient lamports ${50 * PC_TEST_SOL - 5000}, need ${90 * PC_TEST_SOL}")
+    assert std.bytes.find(done.log, 0, done.log.len(), want) < done.log.len()
+}
+
+test "a deployment is paid with the lamports of the buffer, as on mainnet" {
+    // Transaction 387 of slot 487776206: the payer had 69,319,878 lamports, the buffer 145,078,075, and the program's data costs as much
+    // as the buffer again.
+    let b = pc_test_bank()
+    let payer = pc_test_key(6, 1)
+    let prog = pc_test_key(8, 1)
+    let buf = pc_test_key(8, 2)
+    let pd = loader_programdata_address(prog) ?? SYSTEM
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 69_319_878, data: [], executable: false })
+    b.store.put(buf, Account { owner: THIRD_LOADER, lamports: 145_078_075, data: lt_buffer(payer, lt_elf(42, 56_205 - 37)), executable: false })
+    let steps = [
+        pc_test_create_account(payer, prog, 422_300, 36, THIRD_LOADER),
+        pc_test_loader_deploy(payer, pd, prog, buf, .Some(payer), 56_168),
+    ]
+    let done = b.run(pc_test_draft(payer, steps, pc_test_key(9, 100)))
+    assert done.refusal is .None && !done.doubt
+    let .Some(after) = b.store.account(pd) else { assert false; return }
+    assert after.data.len() == 56_213 && after.lamports == b.store.rent(56_213) && after.lamports == 145_078_075
+    assert b.store.balance(payer) == 69_319_878 - 422_300 - 5000 * 2 && b.store.balance(buf) == 0
+    b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+    assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 101)))) == .Some(custom(42))
+}
+
+test "an old program goes on running, but none is deployed, put in its place or made final any more" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let prog = pc_test_key(8, 1)
+    let buf = pc_test_key(8, 2)
+    let old = lt_elf(42, 200)
+    old.put_u32_le(48, 0)
+    let pd = lt_program(mut b, prog, payer, lt_elf(0, 200), PC_TEST_SOL)
+    b.store.put(buf, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: lt_buffer(payer, old), executable: false })
+    let upgrade = pc_test_loader_upgrade(pd, prog, buf, pc_test_key(1, 2), payer, true)
+    assert lt_why(b.run(pc_test_draft(payer, [upgrade], pc_test_key(9, 100)))) == .Some(INVALID_ACCOUNT)
+    b.store.put(pd, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: loader_home(7, payer, old, 245), executable: false })
+    assert lt_why(b.run(pc_test_draft(payer, [pc_test_loader_set_auth(pd, payer, .None)], pc_test_key(9, 100)))) == .Some(INVALID_ACCOUNT)
+    let handed = pc_test_loader_set_auth(pd, payer, .Some(pc_test_key(1, 2)))
+    assert lt_why(b.run(pc_test_draft(payer, [handed], pc_test_key(9, 100)))) is .None
+}
+
+test "a program that is named after its own data in the slot of its deployment is found again in the next" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let prog = pc_test_key(8, 1)
+    let pd = lt_program(mut b, prog, payer, lt_elf(42, 200), PC_TEST_SOL)
+    b.store.put(pd, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: loader_home(100, payer, lt_elf(42, 200), 245), executable: false })
+    let named = PcStep { program: prog, accounts: [(pd, false, true)], data: [] }
+    assert lt_why(b.run(pc_test_draft(payer, [named], pc_test_key(9, 100)))) == .Some(UNSUPPORTED_PROGRAM)
+    b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+    assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 101)))) == .Some(custom(42))
+}

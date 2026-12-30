@@ -1804,6 +1804,10 @@ fn invalidate_loaded_code(mut store: Store, key: Key) {
         if store.kept[place].code is .Ready { at } { store.spare.push(at) }
         store.kept[place].code = .Unread
     }
+    // Hardly any of them is the data of a program that was called: each piece of a new program that is written into its buffer comes here.
+    let called = false
+    for one in store.programs { if one.home == key { called = true; break } }
+    if !called { return }
     for i in 0..store.kept.len() {
         if store.kept[i].code is .Ready { at } {
             if store.programs[at].home == key {

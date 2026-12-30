@@ -135,6 +135,11 @@ pub struct Coin {
     /// Since when a transaction waits for the chain's word that may have changed the price and that we could not run. 0 if none does.
     open_at: u64 = 0
     open_slot: u64 = 0
+    /// The money that really lies in its curve, in whole coins of the other side: most of `inside` is only reckoned with there. Less than nothing if nobody
+    /// has told us.
+    real: f64 = -1.0
+    /// The pool of another venue that makes its price. Nobody's address if its own curve or pool does.
+    lead: Key = SYSTEM
     /// The oldest first.
     holes: Vec<CoinHole> = []
     /// When somebody has last asked for it while it was not here, and which line of `Cold.lines` it has come back from.
@@ -293,6 +298,7 @@ priv fn Coin.new_unit(mut c: Coin, quote_small: f64) {
     c.quote_small = quote_small
     c.price = c.price * by
     c.inside = c.inside * by
+    if c.real > 0.0 { c.real = c.real * by }
     for i in 0..c.seconds.len() { c.seconds[i].scale(less_by) }
     for i in 0..c.minutes.len() { c.minutes[i].scale(less_by) }
     for i in 0..c.hours.len() { c.hours[i].scale(less_by) }
@@ -342,7 +348,7 @@ priv fn Market.create(mut m: Market, store: Store, data: [u8]) -> Option<()> {
         pool: .None, bonded: 0, mayhem: mayhem == 1, price: money_inside.to_f64() / quote_small / (coins_inside.to_f64() / small),
         inside: money_inside.to_f64() / quote_small, seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
         holders: 0, trades: [], transfers: [], traded: 0, heard: m.now, whole: true, imagined: 0, parts: [], sides: [], moved: m.slot, checked: 0,
-        followed: unit is .Some,
+        followed: unit is .Some, real: 0.0,
     }
     c.find_parts(store, program)
     let had = m.makers.get_cloned(maker) ?? (0, 0)
@@ -387,6 +393,8 @@ priv fn Market.move_coin(mut m: Market, store: Store, data: [u8]) {
 pub fn Market.bond(mut m: Market, store: Store, place: u64, pool: Key) {
     if m.coins[place].pool is .Some(_) { return }
     m.coins[place].pool = .Some(pool)
+    // What lay in the curve goes there, and nothing that it only reckoned with.
+    if m.coins[place].real >= 0.0 { m.coins[place].inside = m.coins[place].real }
     m.coins[place].bonded = m.now
     m.coins[place].unsold = 0
     m.coins[place].moved = m.slot
@@ -406,6 +414,7 @@ priv fn Market.on_curve(mut m: Market, store: Store, data: [u8], seal: [u8; 64],
     let place = m.place_of(key_at(data, 16))?
     let money = std.bytes.load_u64_le(data, 48)
     let inside = std.bytes.load_u64_le(data, 105)
+    let real = std.bytes.load_u64_le(data, 121)
     // Behind the name of the order: who shares the creator's fee, 34 bytes each, and then the coin that it trades against.
     let tail = 270 + std.bytes.load_u32_le(data, 266).to_u64()
     if data.len() >= tail + 37 {
@@ -413,10 +422,12 @@ priv fn Market.on_curve(mut m: Market, store: Store, data: [u8], seal: [u8; 64],
         if data.len() >= at + 56 && coin_quote(key_at(data, at)) != WRAPPED {
             money = std.bytes.load_u64_le(data, at + 32)
             inside = std.bytes.load_u64_le(data, at + 40)
+            real = std.bytes.load_u64_le(data, at + 48)
         }
     }
     m.coins[place].unsold = std.bytes.load_u64_le(data, 129)
     m.trade(store, place, data[64] == 1, key_at(data, 65), money, std.bytes.load_u64_le(data, 56), inside, 0, std.bytes.load_u64_le(data, 113), seal, origin)
+    if !m.is_old(place) { m.coins[place].real = real.to_f64() / m.coins[place].quote_small }
     .Some(())
 }
 
@@ -454,6 +465,7 @@ pub fn Market.note(mut m: Market, place: u64, deal: CoinDeal) {
     if deal.coins_inside == 0 || deal.coins == 0 { return }
     let rate = m.rate(m.coins[place].quote)
     m.trades += 1
+    let _ = m.choose(place)
     m.coins[place].trade(deal, rate, m.coin_seconds_max, m.coin_minutes_max, m.coin_hours_max, m.coin_wallets_max, m.coin_trades_max)
 }
 
@@ -497,9 +509,13 @@ pub fn Market.lose(mut m: Market, place: u64, slot: u64, at: u64) {
     m.coins[place].known_at = if open { m.coins[place].open_at } else { at }
     m.coins[place].known_slot = if open { m.coins[place].open_slot } else { slot }
     m.coins[place].followed = false
+    m.coins[place].lead = SYSTEM
     m.coins[place].open_at = 0
     m.coins[place].open_slot = 0
 }
+
+/// Whether blocks are missing since the price of a coin was last true.
+pub fn Market.is_blind(m: Market, place: u64) -> bool { !m.coins[place].followed && m.gaps > 0 && m.coins[place].known_at <= m.gap_from }
 
 /// Blocks are missing before the one that is being read.
 pub fn Market.lose_all(mut m: Market) {
@@ -545,7 +561,8 @@ pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
     if store.sure(m.coins[place].mint) && store.account(m.coins[place].mint) is .Some(a) { if a.is_coin() { m.coins[place].supply = std.bytes.load_u64_le(a.data, 36) } }
     let was = m.coins[place].price
     let gone = if m.coins[place].followed { m.coins[place].restate(is); false } else { m.coins[place].come_back(is, m.now) }
-    if !gone && was > 0.0 && !coin_same(was, m.coins[place].price) { m.redraw(place, was) }
+    // Accounts from before that price are no news.
+    if !gone && was > 0.0 && m.coins[place].known_at <= m.now && !coin_same(was, m.coins[place].price) { m.redraw(place, was) }
     true
 }
 
@@ -561,24 +578,31 @@ priv fn Market.redraw(mut m: Market, place: u64, was: f64) {
     add_bar(mut m.coins[place].hours, bar, m.now, 3600, m.coin_hours_max)
 }
 
-/// The coin stands like this, and from now on we follow it. Whether it was traded without us for so long that its chart has a hole there.
+/// The coin stands like this, and from now on we follow it. Whether it was traded without us.
 priv fn Coin.come_back(mut c: Coin, is: Stand, now: u64) -> bool {
     let (price, inside) = (c.price, c.inside)
     c.restate(is)
     c.followed = true
-    // Nobody has traded it, or a moment ago: then `Live.book` writes down what is missing.
-    if coin_same(price, c.price) && coin_same(inside, c.inside) || c.known_at + PRICE_FRESH > now { return false }
+    if coin_same(price, c.price) && coin_same(inside, c.inside) || c.known_at >= now { return false }
     c.gone_until(now)
     true
 }
 
-/// Remembers that the coin was traded without us from when its price was last true until now.
+/// Remembers that the coin was traded without us from when its price was last true until now, however short that was.
 priv fn Coin.gone_until(mut c: Coin, now: u64) {
-    // Who has some of it, and how much, we do not know any more.
-    c.whole = false
-    if c.holes.len() >= HOLES_MOST { Vec.drop_front(mut c.holes, 1) }
+    // After a while we do not know any more who has some of it, and how much.
+    if c.known_at + PRICE_FRESH <= now { c.whole = false }
+    if c.holes.len() >= HOLES_MOST {
+        // The shortest one is the least loss.
+        let least: u64 = 0
+        for i in 1..c.holes.len() { if c.holes[i].to - c.holes[i].from < c.holes[least].to - c.holes[least].from { least = i } }
+        let _ = taken(mut c.holes, least)
+    }
     c.holes.push(CoinHole { from: c.known_at.to_u32(), to: now.to_u32(), price: c.price.to_f32(), pool: c.inside.to_f32() })
 }
+
+/// The money that really lies in the coin's own curve or pool, in whole coins of the other side. Less than nothing if nobody has told us.
+pub fn Coin.money(c: Coin) -> f64 { if c.curve != SYSTEM && c.pool is .None { c.real } else { c.inside } }
 
 /// Whether two figures are the same but for what is lost in reckoning.
 priv fn coin_same(a: f64, b: f64) -> bool { (a - b).abs() <= std.f64.max(a.abs(), b.abs()) * 0.000_001 }
@@ -606,7 +630,10 @@ priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64, seconds_max: u64, min
     let (inside, imagined, coins_inside) = (deal.inside, deal.imagined, deal.coins_inside)
     let (sum, amount) = (money.to_f64() / c.quote_small, coins.to_f64() / c.small)
     let was = c.price
-    c.price = std.f64.max(inside.to_f64() + imagined.to_f64(), 0.0) / c.quote_small / (coins_inside.to_f64() / c.small)
+    // If a deeper pool makes the price, this trade counts at that one, and for no more than was paid.
+    if c.lead == SYSTEM {
+        c.price = std.f64.max(inside.to_f64() + imagined.to_f64(), 0.0) / c.quote_small / (coins_inside.to_f64() / c.small)
+    } else { sum = std.f64.min(sum, amount * c.price) }
     c.inside = inside.to_f64() / c.quote_small
     c.imagined = imagined
     if now > c.heard { c.heard = now }
@@ -863,31 +890,17 @@ pub fn Coin.find_parts(mut c: Coin, store: Store, program: Key) {
 /// How many digits the other coin has, only its mint can tell.
 pub fn Coin.ask_unit(mut c: Coin) { if c.quote != WRAPPED && c.quote != USDC && !holds(c.sides, c.quote) { c.sides.push(c.quote) } }
 
-/// Records a trade observed on an external AMM venue (Raydium v4, CPMM, Meteora DAMM v2) into `m.coins`.
-/// Creates a non-pump (`whole: false`, `curve: SYSTEM`) coin entry on first sight, or appends to an existing coin
-/// when the venue pool has meaningful liquidity relative to the coin's primary market.
-pub fn Market.record_venue_trade(
-    mut m: Market,
-    store: Store,
-    mint: Key,
-    quote: Key,
-    small: f64,
-    quote_small: f64,
-    buy: bool,
-    who: Key,
-    base_whole: f64,
-    quote_whole: f64,
-    price: f64,
-    quote_reserve: f64,
-    quote_rate: f64,
-    liq_usd: f64,
-    seal: [u8; 64],
-    origin: TradeOrigin,
-) {
-    if !price.is_finite() || price <= 0.0 || !base_whole.is_finite() || base_whole <= 0.0 || !quote_whole.is_finite() || quote_whole <= 0.0 { return }
+/// Writes down a trade in the pool of another venue, the one at `at`. The deepest pool of a coin makes its price, its candles and its market cap. A trade
+/// anywhere else counts at that price, and for no more than was paid: nobody can open a pool of his own and say there what a coin costs. Of a coin that we
+/// meet here for the first time nobody knows a price: the pool may tell one if there is enough money in it.
+pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool, who: Key, coins: f64, paid: f64, seal: [u8; 64], origin: TradeOrigin) {
+    let (pool, mint, quote) = (m.venues.pools[at].address, m.venues.pools[at].base, m.venues.pools[at].quote)
+    let (told, depth) = (m.venues.pools[at].price, m.venues.pools[at].quote_reserve)
+    if !told.is_finite() || told <= 0.0 || !coins.is_finite() || coins <= 0.0 || !paid.is_finite() || paid <= 0.0 { return }
     let place = match m.place_of(mint) {
-        .Some(p) => p,
+        .Some(known) => known,
         .None => {
+            if depth * m.weight(quote) < LEAD_USD { return }
             let supply: u64 = 0
             let words: (str, str, str) = ("", "", "")
             if store.account(mint) is .Some(acc) {
@@ -896,12 +909,13 @@ pub fn Market.record_venue_trade(
             }
             let c = Coin {
                 mint, name: words.0, symbol: words.1, uri: words.2, maker: SYSTEM, made: 0, slot: 0,
-                quote, small, quote_small, supply, curve: SYSTEM, for_sale: 0, unsold: 0,
-                pool: .None, bonded: 0, mayhem: false, price, inside: quote_reserve,
+                quote, small: m.venues.pools[at].base_small, quote_small: m.venues.pools[at].quote_small, supply, curve: SYSTEM, for_sale: 0, unsold: 0,
+                pool: .None, bonded: 0, mayhem: false, price: told, inside: depth,
                 seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
                 holders: 0, trades: [], transfers: [], traded: 0, heard: m.now, whole: false, imagined: 0,
-                parts: [], sides: [], moved: 0, checked: 0, followed: true,
+                parts: [], sides: [], moved: 0, checked: 0, followed: true, lead: pool,
             }
+            m.venues.pools[at].held = depth
             m.add(move c)
             m.find(mint) ?? NO_PLACE
         },
@@ -909,46 +923,24 @@ pub fn Market.record_venue_trade(
     if place == NO_PLACE || place >= m.coins.len() { return }
     // The price of a coin that has a curve comes from there first.
     if m.coins[place].curve != SYSTEM && !m.coins[place].followed && !m.confirm(store, place) && m.is_old(place) { return }
-    let c_quote = m.coins[place].quote
-    let c_rate = m.rate(c_quote)
-    let c_liq_usd = if c_rate > 0.0 && m.coins[place].inside > 0.0 { m.coins[place].inside * c_rate * 2.0 } else { 0.0 }
-    if quote_rate > 0.0 && c_liq_usd > 0.0 && liq_usd < c_liq_usd * 0.1 { return }
-    let (price_in_c, sum_in_c, inside_in_c) = if quote == c_quote {
-        (price, quote_whole, quote_reserve)
-    } else if quote_rate > 0.0 && c_rate > 0.0 {
-        let conv = quote_rate / c_rate
-        (price * conv, quote_whole * conv, quote_reserve * conv)
-    } else {
-        return
-    }
-    if !price_in_c.is_finite() || price_in_c <= 0.0 || !sum_in_c.is_finite() || sum_in_c <= 0.0 { return }
-    let best_inside = inside_in_c
-    if m.coins[place].curve == SYSTEM && c_rate > 0.0 {
-        let best_liq: f64 = 0.0
-        let vidx = m.venues.by_mint.get_cloned(mint) ?? NO_PLACE
-        let steps: u64 = 0
-        while vidx != NO_PLACE && steps < m.venues.cap {
-            let vp: view VenuePool = m.venues.pools[vidx]
-            let vl = m.venue_liq_usd(vp)
-            if vl > best_liq {
-                best_liq = vl
-                best_inside = vl / (2.0 * c_rate)
-            }
-            vidx = vp.next
-            steps += 1
-        }
-    }
-    if !m.coins[place].followed {
+    if m.choose(place) { let _ = m.confirm(store, place) }
+    let leads = m.coins[place].lead == pool
+    if !leads && m.is_old(place) { return }
+    let (rate, by) = (m.rate(m.coins[place].quote), m.exchange(quote, m.coins[place].quote))
+    let (price, inside) = if leads { (told * by, depth * by) } else { (m.coins[place].price, m.coins[place].inside) }
+    let sum = if leads { paid * by } else { std.f64.min(paid * by, coins * price) }
+    if !price.is_finite() || price <= 0.0 || !sum.is_finite() || sum <= 0.0 { return }
+    if leads && !m.coins[place].followed {
         // It comes back with this trade, not with a candle from the old price to the new one.
-        let had = m.coins[place].price
-        m.coins[place].price = price_in_c
-        if best_inside.is_finite() && best_inside > 0.0 { m.coins[place].inside = best_inside }
+        let was = m.coins[place].price
+        m.coins[place].price = price
+        if m.coins[place].curve == SYSTEM { m.coins[place].inside = inside }
         m.coins[place].followed = true
-        if !coin_same(had, price_in_c) && m.coins[place].known_at + PRICE_FRESH <= m.now { m.coins[place].gone_until(m.now) }
+        if !coin_same(was, price) && m.coins[place].known_at < m.now { m.coins[place].gone_until(m.now) }
     }
     m.trades += 1
     m.coins[place].venue_trade(
-        m.now, buy, who, sum_in_c, base_whole, price_in_c, best_inside, c_rate, seal, origin,
+        m.now, buy, who, sum, coins, price, inside, rate, seal, origin,
         m.coin_seconds_max, m.coin_minutes_max, m.coin_hours_max, m.coin_wallets_max, m.coin_trades_max,
     )
     if who != SYSTEM && m.slot > 0 {
@@ -959,6 +951,70 @@ pub fn Market.record_venue_trade(
             }
         }
     }
+}
+
+/// What a coin that a pool is paid with counts for in dollars when pools are compared. As long as nobody has said what a SOL costs, about what it does.
+priv fn Market.weight(m: Market, quote: Key) -> f64 { if quote == WRAPPED && m.sol <= 0.0 { SOL_ABOUT } else { m.rate(quote) } }
+
+/// How many of the coin `other` one of the coin `quote` is worth. 0 if nobody knows.
+priv fn Market.exchange(m: Market, quote: Key, other: Key) -> f64 {
+    if quote == other { return 1.0 }
+    let (one, two) = (m.rate(quote), m.rate(other))
+    if one > 0.0 && two > 0.0 { one / two } else { 0.0 }
+}
+
+/// Which pool of another venue makes the price of the coin at `place`: the one with the most money in it, if that is more than lies in the coin's own
+/// pool. `NO_PLACE` if none does. As long as a coin is on its curve, nothing else makes its price.
+priv fn Market.leader(m: Market, place: u64) -> u64 {
+    let c: view Coin = m.coins[place]
+    if c.curve != SYSTEM && c.pool is .None { return NO_PLACE }
+    let at = m.venues.by_mint.get_cloned(c.mint) ?? NO_PLACE
+    // Nothing is deeper than a pool of which nobody knows what its money is worth.
+    if at == NO_PLACE || c.curve != SYSTEM && m.weight(c.quote) <= 0.0 { return NO_PLACE }
+    let best = NO_PLACE
+    let most = if c.curve == SYSTEM { 0.0 } else { c.inside * m.weight(c.quote) * (if c.lead == SYSTEM { LEAD_MORE } else { 1.0 }) }
+    let steps: u64 = 0
+    while at != NO_PLACE && steps < m.venues.cap {
+        let p: view VenuePool = m.venues.pools[at]
+        let leads = p.address == c.lead
+        let dollars = p.depth(m.now) * m.weight(p.quote)
+        let counts = if leads { dollars * LEAD_MORE } else { dollars }
+        if dollars >= (if leads { LEAD_KEEP_USD } else { LEAD_USD }) && counts > most && m.exchange(p.quote, c.quote) > 0.0 && !m.is_old_venue(p) {
+            best = at
+            most = counts
+        }
+        at = p.next
+        steps += 1
+    }
+    best
+}
+
+/// Lets the deepest pool make the price of a coin. If no curve and no pool with enough money in it does, nobody knows what the coin costs. Whether its own
+/// pool makes the price again from now on: what it says has to be read then.
+priv fn Market.choose(mut m: Market, place: u64) -> bool {
+    let best = m.leader(place)
+    let lead = if best == NO_PLACE { SYSTEM } else { m.venues.pools[best].address }
+    if lead == m.coins[place].lead { return false }
+    if lead == SYSTEM && m.coins[place].curve == SYSTEM { m.lose(place, m.slot, m.now) }
+    m.coins[place].lead = lead
+    if best != NO_PLACE && m.coins[place].followed { m.led(place, best) }
+    lead == SYSTEM && m.coins[place].curve != SYSTEM
+}
+
+/// The coin at `place` costs what the pool of another venue at `at` says.
+priv fn Market.led(mut m: Market, place: u64, at: u64) {
+    let by = m.exchange(m.venues.pools[at].quote, m.coins[place].quote)
+    let price = m.venues.pools[at].price * by
+    if !price.is_finite() || price <= 0.0 { return }
+    m.coins[place].price = price
+    if m.coins[place].curve == SYSTEM { m.coins[place].inside = m.venues.pools[at].quote_reserve * by }
+}
+
+/// The pool at `at` stands in another way than before, and nobody has traded in it: so may the price of its coin.
+pub fn Market.follow(mut m: Market, store: Store, at: u64) {
+    let .Some(place) = m.find(m.venues.pools[at].base) else { return }
+    if m.choose(place) { let _ = m.confirm(store, place) }
+    if m.coins[place].followed && m.coins[place].lead == m.venues.pools[at].address { m.led(place, at) }
 }
 
 /// Applies one external-venue trade directly to `c`'s live price, bars, trader stats, and trade tape.

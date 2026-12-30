@@ -39,6 +39,8 @@ priv const SAVE_TRUTH_VENUE_BYTES: u64 = 8
 /// Since v7 the head is followed by how much of which files in the folder beside it belongs to the market (`cold.blood`): 12 bytes, and 28 for each.
 priv const SAVE_FOLDER_BYTES: u64 = 12
 priv const SAVE_COLD_BYTES: u64 = 28
+priv const SAVE_BEYOND_MOST: f64 = 1.0e18
+priv const SAVE_BEYOND_SOL: i64 = 30_000_000_000
 
 /// Maximum snapshot file size read from disk at startup.
 pub const SAVE_READ_MAX: u64 = 256_000_000
@@ -379,7 +381,7 @@ priv fn save_coin(
     out.push_u64_le(c.traded)
     out.push_u64_le(c.heard)
     out.push_byte(if c.whole { 1 } else { 0 })
-    out.push_u64_le(c.imagined.to_u64())
+    out.push_u64_le(c.beyond().to_u64())
     out.push_u64_le(c.moved)
     out.push_u64_le(c.checked)
     save_keys(mut out, c.parts, SAVE_PARTS_MAX)
@@ -545,9 +547,25 @@ priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u
         seconds: move seconds, minutes: move minutes, hours: move hours,
         wallets: move wallets, who: move who, holders, trades: move trades, transfers: move transfers, traded, heard, whole, imagined,
         parts: move parts, sides: move sides, moved, checked,
+        real: if curve != SYSTEM && pool is .None { real_of(inside, imagined, quote, quote_small, mayhem) } else { -1.0 },
     }
     if c.parts.len() > 0 { c.ask_unit() }
     .Some(move c)
+}
+
+/// What a coin is reckoned with that is not there, in the smallest units of the money. In a pool the price has it on top of what is inside. On a curve
+/// `inside` has it already: there it is one more than that, 0 in the files from before we wrote it down and less than nothing if nobody knows it.
+priv fn Coin.beyond(c: Coin) -> i64 {
+    if c.curve == SYSTEM || c.pool is .Some(_) { return c.imagined }
+    let more = ((c.inside - c.real) * c.quote_small).round()
+    if c.real < 0.0 || !more.is_finite() || more < 0.0 || more > SAVE_BEYOND_MOST { -1 } else { more.to_i64() + 1 }
+}
+
+/// The money that really lay in the curve of a coin that was saved like that.
+priv fn real_of(inside: f64, beyond: i64, quote: Key, quote_small: f64, mayhem: bool) -> f64 {
+    // Whoever launches a coin for SOL begins with 30 that are not there, and that never changes.
+    let more = if beyond > 0 { beyond - 1 } else if beyond == 0 && quote == WRAPPED && !mayhem { SAVE_BEYOND_SOL } else { return -1.0 }
+    std.f64.max(inside - more.to_f64() / quote_small, 0.0)
 }
 
 priv fn save_venue(mut out: std.bytes.Bytes, p: VenuePool) {
@@ -622,7 +640,7 @@ priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, venues_m
         by_mint.insert(base, place)
         pools.push(VenuePool {
             address, kind, base, quote, vault_base, vault_quote, base_small, quote_small,
-            made, heard, price, liq_usd, base_reserve, quote_reserve, hours: move hours, next: prev,
+            made, heard, price, liq_usd, base_reserve, quote_reserve, hours: move hours, next: prev, held: quote_reserve,
         })
     }
     .Some(Venues { pools: move pools, by_pool: move by_pool, by_mint: move by_mint, cap: venues_max })

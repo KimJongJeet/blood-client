@@ -73,7 +73,7 @@ pub fn Run.call(mut r: Run, store: Store, mut m: Machine, program: Program, mut 
         put(mut m, frame.owner_at(spot), held.owner.bytes)?
         let length = held.data.len()
         if length > frame.room(spot) {
-            r.say(b"Account data size realloc limited to ${frame.room(spot) - spot.length} in inner instructions")
+            r.say(std.bytes.of_str("Account data size realloc limited to ${frame.room(spot) - spot.length} in inner instructions"))
             fail INVALID_REALLOC
         }
         if number_at(m, program, one.length_at)? != length {

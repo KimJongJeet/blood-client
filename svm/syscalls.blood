@@ -67,7 +67,7 @@ pub fn Run.serve(mut r: Run, store: Store, mut m: Machine, program: Program, mut
     }
     if name == CALL_LOG_UNITS {
         pay(mut m, 100)?
-        if r.logging { r.say(b"Program consumption: ${m.left()} units remaining") }
+        if r.logging { r.say(std.bytes.of_str("Program consumption: ${m.left()} units remaining")) }
         return 0
     }
     if name == CALL_LOG_KEY {
