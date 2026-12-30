@@ -1,18 +1,9 @@
 "use client";
 
-import {
-  ArrowUpRight,
-  CaretDown,
-  CaretRight,
-  CheckCircle,
-  CircleNotch,
-  DownloadSimple,
-  Lightning,
-  SignOut,
-  Wallet,
-} from "@phosphor-icons/react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { CARE, CLICK, LOCKED, THERE } from "@/lib/art-swap";
+import { AWAY, INTO, LEAVE, NEXT } from "@/lib/art-wallet";
 import { ask } from "@/lib/ask";
 import { elsewhere } from "@/lib/block";
 import { short } from "@/lib/format";
@@ -42,12 +33,14 @@ import {
 import { Button } from "../Button";
 import { SolMark } from "../icons/BrandIcons";
 import { Pixels } from "../Pixels";
+import { Drops, KEY, LIT, PLAIN, RED, ROW, WORDS } from "../swap/Key";
 import { TokenFace } from "../trade/TokenPicker";
 import { TradeWalletVault, type VaultActivationKind } from "../trade/TradeWalletVault";
 import { Way } from "../Way";
-import { Window } from "../Window";
+import { PixelWindow } from "../Window";
 import { CopyOut } from "./CopyOut";
 import { InstantWalletPanel } from "./InstantWalletPanel";
+import { SHORT, SIDE, SMALL, TEXT } from "./look";
 
 /** How long a wallet may take before the window says what to do about one that shows nothing. */
 const SLOW_MS = 7_000;
@@ -113,18 +106,14 @@ export function WalletButton({ brief }: { brief: boolean }) {
           onClick={() => openWalletDialog()}
           aria-haspopup="dialog"
           aria-expanded={open}
-          className={`pixel-box flex h-10 shrink-0 items-center gap-2.5 px-3 font-pixel text-[23px] leading-none tabular-nums transition-colors max-sm:px-2.5 ${
-            instant
-              ? "text-bone [--edge:#1f7a4f] [--fill:#0d1712]"
-              : ""
-          }`}
+          className={`pixel-box flex h-10 shrink-0 items-center gap-2.5 px-3 font-pixel text-[23px] leading-none tabular-nums transition-colors max-sm:px-2.5 ${instant ? LIT : ""}`}
         >
           {instant ? (
             <>
-              <Lightning size={16} weight="fill" className="shrink-0 text-up" />
+              <Pixels art={CLICK} className="size-[20px] shrink-0" />
               {sol !== null ? (
                 <span className="inline-flex items-center gap-1.5">
-                  <SolMark size={12} className="shrink-0" />
+                  <SolMark size={15} className="shrink-0" />
                   <span>{nice(toNumber(sol, 9))}</span>
                 </span>
               ) : (
@@ -147,10 +136,10 @@ export function WalletButton({ brief }: { brief: boolean }) {
         </Button>
       )}
 
-      <Window open={open} onClose={closeWalletDialog} title={showTabbedModal ? "Your wallet" : "Connect your wallet"}>
+      <PixelWindow open={open} onClose={closeWalletDialog} title={showTabbedModal ? "Your wallet" : "Connect your wallet"}>
         {removed && (
-          <p role="status" className="mt-3 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13.5px] leading-snug text-white/85">
-            <CheckCircle size={16} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-up" />
+          <p role="status" className={`${TEXT} mt-3 flex min-w-0 items-start gap-2.5`}>
+            <Pixels art={THERE} className="mt-0.5 size-[18px] shrink-0" />
             <span className="min-w-0 flex-1 break-words">
               {short(removed.address, 4)} is gone from this browser.
               {removed.backedUp && " Its backup and your passcode bring it back."}
@@ -159,8 +148,7 @@ export function WalletButton({ brief }: { brief: boolean }) {
         )}
         {showTabbedModal ? (
           <>
-            {/* 2-tab segmented control */}
-            <div role="tablist" aria-label="Wallet mode" className="mt-4 grid grid-cols-2 gap-1 rounded-[12px] border border-white/10 bg-ink p-1">
+            <div role="tablist" aria-label="Wallet mode" className="mt-[15px] grid grid-cols-2 gap-2.5 px-0.5">
               <button
                 type="button"
                 role="tab"
@@ -170,13 +158,9 @@ export function WalletButton({ brief }: { brief: boolean }) {
                   setTab("instant");
                   setReturnToFund(false);
                 }}
-                className={`flex h-9 items-center justify-center gap-1.5 rounded-[9px] text-[14px] font-semibold transition-colors ${
-                  tab === "instant"
-                    ? "bg-well text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.12)]"
-                    : "text-white/55 hover:text-white/85"
-                }`}
+                className={`${TAB} ${tab === "instant" ? `${LIT} ${PLAIN}` : "text-white/75 hover:text-white"}`}
               >
-                <Lightning size={15} weight="fill" className={instant ? "text-up" : "text-accent"} />
+                <Pixels art={CLICK} className="size-[20px]" />
                 Instant 1-Click
               </button>
               <button
@@ -184,13 +168,9 @@ export function WalletButton({ brief }: { brief: boolean }) {
                 role="tab"
                 aria-selected={tab === "external"}
                 onClick={() => setTab("external")}
-                className={`flex h-9 items-center justify-center gap-1.5 rounded-[9px] text-[14px] font-semibold transition-colors ${
-                  tab === "external"
-                    ? "bg-well text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.12)]"
-                    : "text-white/55 hover:text-white/85"
-                }`}
+                className={`${TAB} ${tab === "external" ? LIT : "text-white/75 hover:text-white"}`}
               >
-                <Wallet size={15} weight="bold" />
+                <Pixels art={PURSE} className="h-[18px] w-[22px]" />
                 External Wallet
               </button>
             </div>
@@ -215,7 +195,7 @@ export function WalletButton({ brief }: { brief: boolean }) {
               />
             ) : (
               <div className="mt-4 flex min-h-0 flex-1 flex-col">
-                <p className="text-[14px] leading-snug text-white/65">
+                <p className={`${TEXT} px-1`}>
                   Link a browser wallet to fund your Instant Wallet in 1 click or sign trades directly.
                 </p>
                 <Wallets options={options} includeInstant={false} />
@@ -232,7 +212,7 @@ export function WalletButton({ brief }: { brief: boolean }) {
             }}
           />
         )}
-      </Window>
+      </PixelWindow>
     </>
   );
 }
@@ -240,18 +220,19 @@ export function WalletButton({ brief }: { brief: boolean }) {
 /** A wallet's own logo, on a tile when the logo is a mark without one. */
 function Logo({ option, className }: { option: WalletOption | undefined; className: string }) {
   return (
-    <span className={`grid shrink-0 place-items-center overflow-hidden rounded-[24%] ${option?.logo && !option.bare ? "" : "bg-[#1f1f22]"} ${className}`}>
+    <span className={`grid shrink-0 place-items-center overflow-hidden rounded-[24%] ${option?.logo && !option.bare ? "" : "bg-[#20070d]"} ${className}`}>
       {option?.logo ? (
         <img src={option.logo} alt="" className={option.bare ? "size-[74%] object-contain" : "size-full"} />
       ) : (
-        <Wallet weight="fill" className="size-[62%] text-white/75" />
+        <Pixels art={PURSE} className="w-[62%]" />
       )}
     </span>
   );
 }
 
-const ROW =
-  "group flex min-h-[68px] w-full min-w-0 items-center gap-4 rounded-[15px] border px-3.5 py-2.5 text-left text-[18px] font-semibold transition-[background-color,border-color,opacity] duration-150";
+const TAB = `${KEY} h-10 min-w-0 px-1 text-[22px] sm:text-[23px]`;
+/** The wallets are listed in the lines of the token window, a little higher. */
+const LINE = `${ROW} min-h-[64px] py-2`;
 
 /** Wallet picker rows: optional Blood Instant Wallet (with full encrypted vault form) at the top, followed by browser extensions. */
 function Wallets({
@@ -282,7 +263,6 @@ function Wallets({
   }, [connecting]);
 
   const list = [...options].sort((a, b) => Number(b.installed) - Number(a.installed));
-  const none = !options.some(({ installed }) => installed);
 
   const showInlineVault =
     includeInstant &&
@@ -326,7 +306,7 @@ function Wallets({
       initial="out"
       animate="in"
       variants={{ in: { transition: { staggerChildren: 0.045 } } }}
-      className="mt-4 grid min-w-0 gap-2.5 overflow-y-auto overflow-x-hidden pr-0.5 [scrollbar-width:thin]"
+      className="mt-[15px] grid min-w-0 content-start gap-2 overflow-y-auto overflow-x-hidden overscroll-contain p-0.5 [scrollbar-color:#6e1021_transparent] [scrollbar-width:thin]"
     >
       {includeInstant && (
         <motion.li
@@ -339,34 +319,24 @@ function Wallets({
             disabled={activatingInstant}
             aria-expanded={showInlineVault}
             onClick={() => void handleInstantClick()}
-            className={`${ROW} border-up/35 bg-[#0f1a15] hover:border-up/70 hover:bg-[#14251d] ${
-              connecting ? "opacity-55" : ""
-            }`}
+            className={`group pixel-box flex min-h-[78px] w-full min-w-0 items-center gap-3.5 px-3 py-2.5 text-left transition-colors ${RED} ${connecting ? "opacity-55" : ""}`}
           >
-            <span className="grid size-11 shrink-0 place-items-center rounded-[24%] bg-[#142a1f] text-up">
-              <Lightning size={23} weight="fill" />
+            <span className="pixel-box pointer-events-none grid size-[50px] shrink-0 place-items-center [--edge:#4d0d1a] [--fill:#12050a]">
+              <Pixels art={instantError || vault.storageError ? CARE : vault.status === "locked" ? LOCKED : CLICK} className="size-[33px]" />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block leading-tight text-white">Blood Instant Wallet</span>
-              <span
-                className={`mt-0.5 block whitespace-normal break-words text-[13px] font-normal leading-snug ${
-                  instantError || vault.storageError ? "text-down" : "text-white/65"
-                }`}
-              >
-                {instantSubtitle}
-              </span>
+              <span className="block font-pixel text-[31px] leading-none">Blood Instant Wallet</span>
+              <span className="mt-1 block whitespace-normal break-words text-[16px] font-semibold leading-snug [text-shadow:none]">{instantSubtitle}</span>
             </span>
             {activatingInstant ? (
-              <CircleNotch size={22} weight="bold" className="shrink-0 animate-spin text-up" />
-            ) : showInlineVault ? (
-              <CaretDown size={20} weight="bold" className="shrink-0 text-up" />
+              <Drops className="h-[22px]" />
             ) : (
-              <CaretRight size={20} weight="bold" className="shrink-0 text-up transition-transform group-hover:translate-x-1" />
+              <Pixels art={NEXT} className={`size-[18px] shrink-0 transition-transform [&>path]:fill-white ${showInlineVault ? "rotate-90" : "group-hover:translate-x-1"}`} />
             )}
           </button>
 
           {showInlineVault && (
-            <div className="mt-2 min-w-0 overflow-x-hidden">
+            <div className="-mx-0.5 mt-1.5 min-w-0 overflow-x-hidden p-0.5">
               <TradeWalletVault
                 open={showInlineVault}
                 embedded
@@ -392,25 +362,23 @@ function Wallets({
               : null;
         const inside = (
           <>
-            <Logo option={option} className="size-11" />
+            <Logo option={option} className="size-10" />
             <span className="min-w-0 flex-1">
-              {asked ? `Confirm in ${option.name}` : option.name}
-              {note && <span className="block text-[15px] font-normal leading-snug text-white/65">{note}</span>}
+              <span className={`${WORDS} block text-[27px]`}>{asked ? `Confirm in ${option.name}` : option.name}</span>
+              {note && <span className="mt-1 block text-[15px] leading-snug text-white/75">{note}</span>}
             </span>
           </>
         );
-        const look = `${ROW} ${
-          asked ? "border-blood bg-blood/20" : "border-white/12 bg-well hover:border-accent/60 hover:bg-[#2a0b0f]"
-        } ${connecting && !asked ? "opacity-55" : ""}`;
+        const look = `${LINE} ${asked ? "[--edge:#ff8470] [--fill:#6e1021]" : ""} ${connecting && !asked ? "opacity-55" : ""}`;
         return (
           <motion.li key={option.id} variants={{ out: { opacity: 0, y: 10 }, in: { opacity: 1, y: 0 } }} transition={{ duration: 0.24, ease: "easeOut" }}>
             {option.installed ? (
               <button type="button" onClick={() => void chooseWallet(option.id)} className={look}>
                 {inside}
                 {asked ? (
-                  <CircleNotch size={24} weight="bold" className="animate-spin text-accent" />
+                  <span className="text-accent"><Drops className="h-[22px]" /></span>
                 ) : (
-                  <CaretRight size={20} weight="bold" className="text-accent transition-transform group-hover:translate-x-1" />
+                  <Pixels art={NEXT} className="size-[18px] shrink-0 transition-transform group-hover:translate-x-1" />
                 )}
               </button>
             ) : (
@@ -428,22 +396,17 @@ function Wallets({
                 className={look}
               >
                 {inside}
-                <span className="flex items-center gap-1.5 text-[16px] text-white/70 group-hover:text-white pointer-coarse:hidden">
-                  Get <DownloadSimple size={18} weight="bold" />
+                <span className="flex items-center gap-2.5 font-pixel text-[24px] leading-none text-white/75 group-hover:text-white pointer-coarse:hidden">
+                  Get <Pixels art={INTO} className="h-[18px]" />
                 </span>
-                <span className="hidden items-center gap-1.5 text-[16px] text-white/70 pointer-coarse:flex">
-                  Open <ArrowUpRight size={18} weight="bold" />
+                <span className="hidden items-center gap-2.5 font-pixel text-[24px] leading-none text-white/75 pointer-coarse:flex">
+                  Open <Pixels art={AWAY} className="size-[16px]" />
                 </span>
               </a>
             )}
           </motion.li>
         );
       })}
-      {none && (
-        <li className="px-1 pt-1 text-[15px] text-white/60 pointer-coarse:hidden">
-          Install a browser wallet to deposit directly, or use Blood Instant Wallet right away.
-        </li>
-      )}
     </motion.ul>
   );
 }
@@ -491,53 +454,52 @@ function ExternalAccount({
 
   return (
     <>
-      <div className="mt-4 flex items-center justify-between gap-3">
+      <div className="mt-4 flex items-center justify-between gap-3 px-1">
         <div className="flex min-w-0 items-center gap-3.5">
           <Logo option={option} className="size-13" />
           <div className="min-w-0">
-            <p className="figures text-[30px] leading-none">{sol === null ? "…" : dollars(total)}</p>
+            <p className={`${WORDS} text-[40px] tabular-nums`}>{sol === null ? "…" : dollars(total)}</p>
             <CopyOut
               read={() => address}
               label={short(address, 6)}
               title="Copy the address"
-              size={16}
               iconLast
-              className="mt-1 flex min-h-7 items-center gap-1.5 font-mono text-[14px] text-white/70 transition-colors hover:text-white"
+              className={`${SHORT} flex min-h-8 items-center gap-2.5 text-white/75 transition-colors hover:text-white`}
             />
           </div>
         </div>
 
         {isActiveSigner ? (
-          <span className="shrink-0 text-[13px] font-semibold text-white/60">Active signer</span>
+          <span className="shrink-0 font-pixel text-[21px] leading-none text-white/75">Active signer</span>
         ) : (
           <button
             type="button"
             onClick={() => setWalletMode("external")}
-            className="h-9 shrink-0 rounded-[9px] border border-white/15 bg-well px-3 text-[13px] font-semibold text-white transition-colors hover:border-accent/60 hover:bg-[#2a0b0f]"
+            className={SMALL}
           >
             Use for signing
           </button>
         )}
       </div>
 
-      <ul className="-mx-1 mt-4 min-h-0 flex-1 overflow-y-auto border-t border-white/10 py-2 [scrollbar-width:thin]">
+      <ul className="mt-4 min-h-0 flex-1 overflow-y-auto border-t-2 border-[#4d0d1a] py-2 [scrollbar-color:#6e1021_transparent] [scrollbar-width:thin]">
         {rows.map((token) => {
           const n = toNumber(token.amount, token.decimals);
           return (
             <li key={token.mint} className="flex min-h-[56px] items-center gap-3.5 px-1">
               <TokenFace token={token} className="size-9 text-[16px]" />
-              <span className="min-w-0 flex-1 truncate text-[16px] font-semibold">
+              <span className={`${WORDS} min-w-0 flex-1 truncate text-[25px]`}>
                 {token.pool ? (
                   <Way href={`/pools/${token.pool}`} onClick={closeWalletDialog} className="transition-colors hover:text-accent">
-                    {token.symbol} <span className="font-normal text-white/60">pool</span>
+                    {token.symbol} <span className="text-white/60">pool</span>
                   </Way>
                 ) : (
                   token.symbol
                 )}
               </span>
               <span className="text-right tabular-nums">
-                <span className="block text-[16px] font-semibold leading-tight">{nice(n)}</span>
-                {token.price !== null && <span className="block text-[14px] text-white/60">{dollars(n * token.price)}</span>}
+                <span className={`${WORDS} block text-[24px]`}>{nice(n)}</span>
+                {token.price !== null && <span className="block text-[15px] leading-5 text-white/60">{dollars(n * token.price)}</span>}
               </span>
             </li>
           );
@@ -545,23 +507,23 @@ function ExternalAccount({
         {rows.length === 1 && !whole && <li className="flex min-h-[56px] items-center px-1 text-[15px] text-white/60">The tokens cannot be read right now.</li>}
       </ul>
 
-      <div className="mt-3 grid grid-cols-2 gap-3 text-[16px] font-semibold">
+      <div className="mt-3 grid grid-cols-2 gap-2.5 p-0.5">
         <a
           href={elsewhere("address", address)}
           target="_blank"
           rel="noreferrer"
           title="Open in Blood Explorer"
           aria-label="Open wallet in Blood Explorer"
-          className="flex h-[50px] items-center justify-center gap-2 rounded-[13px] border border-white/15 transition-colors hover:border-white/40"
+          className={SIDE}
         >
-          Explorer <ArrowUpRight size={18} weight="bold" />
+          Explorer <Pixels art={AWAY} className="size-[16px]" />
         </a>
         <button
           type="button"
           onClick={() => void disconnectExternalWallet()}
-          className="flex h-[50px] items-center justify-center gap-2 rounded-[13px] border border-white/15 transition-colors hover:border-blood hover:bg-blood/20"
+          className={SIDE}
         >
-          <SignOut size={19} weight="bold" /> Disconnect
+          <Pixels art={LEAVE} className="h-[18px]" /> Disconnect
         </button>
       </div>
     </>

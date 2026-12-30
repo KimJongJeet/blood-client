@@ -229,11 +229,11 @@ test("both ends are shown as what they are", async () => {
   const good = (await play(plain, { engine: (ms) => (ms < 1_000 ? heard : ranWell) })).stages.at(-1)!;
   const done = shown(good);
   assert.match(done.card, /\[CheckCircle\] Swapped/);
-  assert.match(done.window, /\[CheckCircle\] Withdrawn!/);
+  assert.match(done.window, /\[THERE\] Withdrawn!/);
   assert.equal(done.click.status, "done");
   assert.match(done.click.text, /^Bought ~4,950 COIN in 0\.6s/);
   const bad = shown((await play(plain, { engine: () => heard, state: (ms) => (ms < 85_000 ? undecided : failed) })).stages.at(-1)!);
-  assert.ok(bad.card.endsWith(`[WarningCircle] ${MOVED}`) && bad.window.endsWith(`[WarningCircle] ${MOVED}`));
+  assert.ok(bad.card.endsWith(`[WarningCircle] ${MOVED}`) && bad.window.endsWith(`[CARE] ${MOVED}`));
   assert.deepEqual([bad.click.status, bad.click.text], ["error", MOVED]);
 });
 

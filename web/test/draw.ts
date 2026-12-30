@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-// Draws parts of the site as they are, without a browser. An icon is drawn as its name.
+// Draws parts of the site as they are, without a browser. An icon is drawn as its name, and so is a sign of our own.
 
 type Resolved = { shortCircuit?: boolean; url: string };
 type Hooks = {
@@ -38,7 +38,9 @@ registerHooks({
     if (!/\.tsx(\?|$)/.test(url)) return next(url, context);
     const { outputText } = ts.transpileModule(readFileSync(fileURLToPath(url), "utf8"), { compilerOptions });
     // Only the icons that are used: all of them are thousands of files.
-    const source = outputText.replace(/import \{([^}]*)\} from "@phosphor-icons\/react";/, (_, names: string) => `import {${names}} from "${ICONS}${names.replace(/\s/g, "")}";`);
+    const source = outputText
+      .replace(/import \{([^}]*)\} from "@phosphor-icons\/react";/, (_, names: string) => `import {${names}} from "${ICONS}${names.replace(/\s/g, "")}";`)
+      .replace(/_jsx\(Pixels, \{ art: ([A-Z]+)/g, '_jsx("i", { children: "[$1]"');
     return { shortCircuit: true, format: "module", source };
   },
 });

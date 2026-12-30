@@ -1,22 +1,8 @@
 "use client";
 
-import {
-  ArrowDownLeft,
-  ArrowsClockwise,
-  ArrowUpRight,
-  Check,
-  CheckCircle,
-  CircleNotch,
-  Eye,
-  EyeSlash,
-  Key,
-  Lightning,
-  Lock,
-  ShieldWarning,
-  Trash,
-  Warning,
-} from "@phosphor-icons/react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { CARE, CLICK, LOCKED, SHIELD, THERE } from "@/lib/art-swap";
+import { AGAIN, AWAY, BIN, EYE, INTO, OUT, SECRET, SHUT } from "@/lib/art-wallet";
 import { ask } from "@/lib/ask";
 import { elsewhere } from "@/lib/block";
 import {
@@ -50,12 +36,15 @@ import {
   type WalletOption,
 } from "@/lib/wallet";
 import { SolMark } from "../icons/BrandIcons";
+import { Pixels } from "../Pixels";
+import { Drops, KEY, LIT, PLAIN, WORDS } from "../swap/Key";
 import { TokenFace } from "../trade/TokenPicker";
 import { TradeWalletVault } from "../trade/TradeWalletVault";
 import { Unsure } from "../trade/Unsure";
 import { Way } from "../Way";
 import { CopyOut } from "./CopyOut";
 import { HowItWent, onItsWay } from "./HowItWent";
+import { ALARM, BOX, HEAD, LETTERS, LINE, MAIN, ONE, SCROLL, SHORT, SIDE, SIGN, SMALL, TEXT, WRONG } from "./look";
 
 type ActionPanel = "overview" | "deposit" | "withdraw" | "backup";
 
@@ -71,6 +60,19 @@ function sanitizeDecimalInput(value: string): string {
   if (dot < 0) return cleaned;
   return `${cleaned.slice(0, dot + 1)}${cleaned.slice(dot + 1).replace(/\./g, "")}`;
 }
+
+/** Words that lead somewhere, and one of the three keys below the balance. */
+const LINK = "inline-flex min-h-8 shrink-0 items-center gap-1.5 font-pixel text-[21px] leading-none text-white/75 transition-colors hover:text-white sm:gap-2";
+const DOOR = (open: boolean) => `${KEY} h-11 min-w-0 px-1 text-[21px] max-sm:gap-1.5 sm:text-[23px] ${open ? `${LIT} ${PLAIN}` : "text-white/85 hover:text-white"}`;
+
+/** The field for an amount of SOL. */
+const Sol = (field: React.ComponentProps<"input">) => (
+  <div className="relative mt-2.5">
+    <SolMark size={19} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2" />
+    <input type="text" inputMode="decimal" autoComplete="off" spellCheck={false} className={`${LINE} pl-11 pr-14 tabular-nums`} {...field} />
+    <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 font-pixel text-[23px] leading-none text-white/60">SOL</span>
+  </div>
+);
 
 export interface InstantWalletPanelProps {
   initialAction?: ActionPanel;
@@ -271,22 +273,18 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   // --- Locked / Empty / Legacy v1 State: always render the full encrypted TradeWalletVault ---
   if (!instantAddress) {
     return (
-      <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden pr-0.5 [scrollbar-width:thin]">
-        <div className="min-w-0 rounded-[15px] border border-white/12 bg-well/75 p-3.5">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="grid size-10 shrink-0 place-items-center rounded-[12px] border border-up/30 bg-[#101c16] text-up">
-              <Lightning size={20} weight="fill" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-[16px] font-semibold leading-tight text-white">Instant Trade Wallet</p>
-              <p className="mt-0.5 whitespace-normal break-words text-[13px] text-white/60">
-                Trades without a popup
-              </p>
-            </div>
+      <div className={`${SCROLL} mt-3 grid content-start gap-3`}>
+        <div className="flex min-w-0 items-start gap-3.5 px-1">
+          <Pixels art={CLICK} className="mt-0.5 size-[42px] shrink-0" />
+          <div className="min-w-0 flex-1">
+            <p className={`${WORDS} text-[29px]`}>Instant Trade Wallet</p>
+            <p className="mt-1 whitespace-normal break-words text-[16px] leading-snug text-white/75">
+              Trades without a popup
+            </p>
+            <p className={`${TEXT} mt-1.5`}>
+              A wallet of your own, kept encrypted in this browser. Nobody else has its key or its passcode.
+            </p>
           </div>
-          <p className="mt-2.5 whitespace-normal break-words text-[13.5px] leading-relaxed text-white/75">
-            A wallet of your own, kept encrypted in this browser. Nobody else has its key or its passcode.
-          </p>
         </div>
 
         <TradeWalletVault
@@ -443,169 +441,115 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const otherSavedCount = Math.max(0, vault.wallets.length - 1);
 
   return (
-    <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
+    <div className="mt-[15px] flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden p-0.5">
       {/* Top balance & address bar */}
-      <div className="rounded-[14px] border border-white/12 bg-well/75 p-3.5">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-baseline gap-2">
-              <SolMark size={17} className="shrink-0 self-center" />
-              {instantSol === null ? (
-                balanceError ? (
-                  <p className="figures text-[26px] leading-none text-white/45">--</p>
-                ) : (
-                  <span
-                    aria-label="Loading SOL balance"
-                    className="inline-block h-[26px] w-[76px] self-center animate-pulse rounded-[6px] bg-white/10"
-                  />
-                )
+      <div className={BOX}>
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <SolMark size={26} className="shrink-0" />
+            {instantSol === null ? (
+              balanceError ? (
+                <p className={`${WORDS} text-[42px] text-white/45`}>--</p>
               ) : (
-                <p className="figures text-[26px] leading-none text-white">
-                  {nice(toNumber(instantSol, 9))}
-                </p>
-              )}
-              <span className="text-[13.5px] font-semibold text-white/55">SOL</span>
-            </div>
-            <div className="mt-1.5 flex items-center gap-2 text-[13px] tabular-nums text-white/60">
-              {instantSol !== null ? (
-                <span>
-                  {dollars(totalUsd)} {tokensUnread ? "in SOL" : "total"}
-                </span>
-              ) : balanceError ? (
-                <>
-                  <span>Balance unavailable</span>
-                  <button
-                    type="button"
-                    onClick={() => void refreshBalances()}
-                    className="font-semibold text-accent transition-colors hover:text-white"
-                  >
-                    Retry
-                  </button>
-                </>
-              ) : (
-                <span>Checking balance…</span>
-              )}
-            </div>
+                <span aria-label="Loading SOL balance" className="my-[3px] inline-block h-9 w-[100px] animate-pulse bg-[#4d0d1a] motion-reduce:animate-none" />
+              )
+            ) : (
+              <p className={`${WORDS} text-[42px] tabular-nums`}>{nice(toNumber(instantSol, 9))}</p>
+            )}
+            <span className={`${WORDS} text-[27px] text-white/65`}>SOL</span>
           </div>
 
           {instant ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 pt-0.5 text-[13px] font-semibold text-up">
-              <Lightning size={14} weight="fill" />
+            <span className="inline-flex shrink-0 items-center gap-2 font-pixel text-[21px] leading-none text-white/85">
+              <Pixels art={CLICK} className="size-[20px]" />
               Active · 0 popups
             </span>
           ) : (
-            <button
-              type="button"
-              onClick={() => setWalletMode("instant")}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[9px] border border-up/45 bg-[#102018] px-2.5 text-[13px] font-semibold text-up transition-colors hover:border-up hover:bg-[#163022]"
-            >
-              <Lightning size={13} weight="fill" />
+            <button type="button" onClick={() => setWalletMode("instant")} className={`${KEY} ${LIT} ${PLAIN} h-9 px-2.5 text-[21px]`}>
+              <Pixels art={CLICK} className="size-[20px]" />
               Switch to Instant
             </button>
           )}
         </div>
+        <div className="flex h-8 items-center justify-between gap-3 text-[15px] tabular-nums text-white/70">
+          {instantSol !== null ? (
+            <span>
+              {dollars(totalUsd)} {tokensUnread ? "in SOL" : "total"}
+            </span>
+          ) : balanceError ? (
+            <span>
+              Balance unavailable{" "}
+              <button type="button" onClick={() => void refreshBalances()} className="ml-1 font-semibold text-accent transition-colors hover:text-white">
+                Retry
+              </button>
+            </span>
+          ) : (
+            <span>Checking balance…</span>
+          )}
+          {vault.wallets.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                userPickedAction.current = true;
+                setAction("backup");
+              }}
+              className={LINK}
+            >
+              {vault.wallets.length} wallets
+            </button>
+          )}
+        </div>
 
-        <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/10 pt-2.5">
+        <div className="mt-1 flex items-center justify-between gap-2 border-t-2 border-[#4d0d1a] pt-2.5">
           <div className="flex min-w-0 flex-wrap items-center">
             <CopyOut
               read={() => instantAddress}
               label={short(instantAddress, 6)}
               title="Copy the address"
               iconLast
-              className="inline-flex min-h-7 items-center gap-1.5 font-mono text-[13px] text-white/75 transition-colors hover:text-white"
+              className={`${SHORT} inline-flex min-h-9 items-center gap-2 text-white/85 transition-colors hover:text-white sm:gap-2.5`}
             />
           </div>
 
-          <div className="flex items-center gap-2">
-            {vault.wallets.length > 1 && (
-              <button
-                type="button"
-                onClick={() => {
-                  userPickedAction.current = true;
-                  setAction("backup");
-                }}
-                className="inline-flex h-7 items-center text-[12.5px] font-semibold text-white/70 transition-colors hover:text-white"
-              >
-                {vault.wallets.length} wallets
-              </button>
-            )}
+          <div className="flex items-center gap-2 sm:gap-2.5">
             <a
               href={elsewhere("address", instantAddress)}
               target="_blank"
               rel="noreferrer"
               title="Open in Blood Explorer"
               aria-label="Open instant wallet in Blood Explorer"
-              className="inline-flex items-center gap-1 text-[13px] font-medium text-white/65 transition-colors hover:text-white"
+              className={LINK}
             >
-              Explorer <ArrowUpRight size={14} weight="bold" />
+              Explorer <Pixels art={AWAY} className="size-[13px]" />
             </a>
-            <button
-              type="button"
-              onClick={() => lockTradeWallet()}
-              aria-label="Lock instant wallet"
-              title="Lock instant wallet"
-              className="grid size-7 place-items-center rounded-[7px] text-white/55 transition-colors hover:bg-white/10 hover:text-white"
-            >
-              <Lock size={14} weight="bold" />
+            <button type="button" onClick={() => lockTradeWallet()} aria-label="Lock instant wallet" title="Lock instant wallet" className={SIGN}>
+              <Pixels art={LOCKED} className="size-[18px]" />
             </button>
-            <button
-              type="button"
-              onClick={() => void refreshBalances()}
-              aria-label="Refresh balances"
-              title="Refresh balances"
-              className="grid size-7 place-items-center rounded-[7px] text-white/55 transition-colors hover:bg-white/10 hover:text-white"
-            >
-              <ArrowsClockwise size={14} weight="bold" className={refreshing ? "animate-spin text-accent" : ""} />
+            <button type="button" onClick={() => void refreshBalances()} aria-label="Refresh balances" title="Refresh balances" className={SIGN}>
+              <Pixels art={AGAIN} className={`size-[20px] ${refreshing ? "animate-spin [animation-timing-function:steps(4)] motion-reduce:animate-none" : ""}`} />
             </button>
           </div>
         </div>
       </div>
 
       {/* Interactive 3-action strip */}
-      <div className="mt-2.5 grid grid-cols-3 gap-1.5">
-        <button
-          type="button"
-          onClick={() => pickAction("deposit")}
-          aria-expanded={action === "deposit"}
-          className={`flex h-10 items-center justify-center gap-1.5 rounded-[10px] border text-[13.5px] font-semibold transition-colors ${
-            action === "deposit"
-              ? "border-accent/60 bg-[#2a0b0f] text-white"
-              : "border-white/12 bg-well/60 text-white/75 hover:border-white/25 hover:text-white"
-          }`}
-        >
-          <ArrowDownLeft size={15} weight="bold" />
+      <div className="mt-3 grid grid-cols-[1fr_1.12fr_1.42fr] gap-2.5">
+        <button type="button" onClick={() => pickAction("deposit")} aria-expanded={action === "deposit"} className={DOOR(action === "deposit")}>
+          <Pixels art={INTO} className="h-[18px]" />
           Deposit
         </button>
-        <button
-          type="button"
-          onClick={() => pickAction("withdraw")}
-          aria-expanded={action === "withdraw"}
-          className={`flex h-10 items-center justify-center gap-1.5 rounded-[10px] border text-[13.5px] font-semibold transition-colors ${
-            action === "withdraw"
-              ? "border-accent/60 bg-[#2a0b0f] text-white"
-              : "border-white/12 bg-well/60 text-white/75 hover:border-white/25 hover:text-white"
-          }`}
-        >
-          <ArrowUpRight size={15} weight="bold" />
+        <button type="button" onClick={() => pickAction("withdraw")} aria-expanded={action === "withdraw"} className={DOOR(action === "withdraw")}>
+          <Pixels art={OUT} className="h-[18px]" />
           Withdraw
         </button>
-        <button
-          type="button"
-          onClick={() => pickAction("backup")}
-          aria-expanded={action === "backup"}
-          className={`flex h-10 items-center justify-center gap-1.5 rounded-[10px] border text-[13.5px] font-semibold transition-colors ${
-            action === "backup"
-              ? "border-accent/60 bg-[#2a0b0f] text-white"
-              : "border-white/12 bg-well/60 text-white/75 hover:border-white/25 hover:text-white"
-          }`}
-        >
-          <Key size={15} weight="bold" />
+        <button type="button" onClick={() => pickAction("backup")} aria-expanded={action === "backup"} className={DOOR(action === "backup")}>
+          <Pixels art={SECRET} className="h-[15px]" />
           Key / Backup
         </button>
       </div>
 
       {/* Scrollable sub-panel body */}
-      <div className="mt-3 min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden pr-0.5 [scrollbar-width:thin]">
+      <div className={`${SCROLL} -mx-0.5 mt-2.5`}>
         {/* Always surface storage alerts or unmigrated legacy v1 wallets even outside the Backup tab */}
         {action !== "backup" && (vault.storageError !== null || vault.legacyPublicKey !== null) && (
           <div className="mb-3">
@@ -618,139 +562,104 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
           </div>
         )}
         {action !== "backup" && !vault.unsaved && (!vault.backedUp || backedUpNow === instantAddress) && (
-          <div className="mb-3 min-w-0 rounded-[11px] border border-accent/60 bg-[#2a0b0f]/90 p-3">
-            <div className="flex min-w-0 items-start gap-2">
-              {vault.backedUp ? (
-                <CheckCircle size={18} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-up" />
-              ) : (
-                <ShieldWarning size={18} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-accent" />
-              )}
-              <div className="min-w-0 flex-1">
-                <p className="whitespace-normal break-words text-[13.5px] font-semibold text-white">
-                  {vault.backedUp ? "Now keep the backup somewhere safe" : "Save a backup before you deposit"}
-                </p>
-                <p className="mt-1 whitespace-normal break-words text-[12.5px] leading-snug text-white/80">
-                  This wallet is only in this browser. If its data is cleared, the backup and your passcode bring it back.
-                </p>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  {copyBackup(
-                    "inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-white/25 bg-ink px-2.5 text-[12.5px] font-semibold text-white transition-colors hover:border-white/50",
-                  )}
-                </div>
-              </div>
-            </div>
+          <div className={`${ALARM} mb-3`}>
+            <p className={`${HEAD} flex items-center gap-2.5 whitespace-normal break-words max-sm:text-[22px]`}>
+              <Pixels art={vault.backedUp ? THERE : SHIELD} className="size-[22px] shrink-0" />
+              {vault.backedUp ? "Now keep the backup somewhere safe" : "Save a backup before you deposit"}
+            </p>
+            <p className="mt-1.5 whitespace-normal break-words text-[15px] leading-snug text-white/85">
+              This wallet is only in this browser. If its data is cleared, the backup and your passcode bring it back.
+            </p>
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 p-0.5">{copyBackup(SMALL)}</div>
           </div>
         )}
         {/* OVERVIEW: Live Instant Wallet holdings */}
         {action === "overview" && (
-          <ul className="-mx-1 border-t border-white/10 py-1.5">
+          <ul className="px-1">
             {overviewRows.map((token) => {
               const amountNum = toNumber(token.amount, token.decimals);
               return (
-                <li key={token.mint} className="flex min-h-[54px] items-center gap-3 px-1">
-                  <TokenFace token={token} className="size-8 text-[15px]" />
-                  <span className="min-w-0 flex-1 truncate text-[15.5px] font-semibold">
+                <li key={token.mint} className="flex min-h-[58px] items-center gap-3.5 border-t-2 border-[#340a14] first:border-t-0">
+                  <TokenFace token={token} className="size-9 text-[16px]" />
+                  <span className={`${WORDS} min-w-0 flex-1 truncate text-[25px]`}>
                     {token.pool ? (
                       <Way href={`/pools/${token.pool}`} onClick={closeWalletDialog} className="transition-colors hover:text-accent">
-                        {token.symbol} <span className="font-normal text-white/60">pool</span>
+                        {token.symbol} <span className="text-white/60">pool</span>
                       </Way>
                     ) : (
                       token.symbol
                     )}
                   </span>
                   <span className="text-right tabular-nums">
-                    <span className="block text-[15.5px] font-semibold leading-tight">{nice(amountNum)}</span>
-                    {token.price !== null && <span className="block text-[13px] text-white/55">{dollars(amountNum * token.price)}</span>}
+                    <span className={`${WORDS} block text-[24px]`}>{nice(amountNum)}</span>
+                    {token.price !== null && <span className="block text-[15px] leading-5 text-white/65">{dollars(amountNum * token.price)}</span>}
                   </span>
                 </li>
               );
             })}
             {instantSol === null && (
-              <li className="flex h-20 items-center justify-center gap-2 text-[14px] text-white/55">
-                <CircleNotch size={16} weight="bold" className="animate-spin text-accent" />
+              <li className={`${HEAD} flex h-24 items-center justify-center gap-3.5 text-white/75`}>
+                <span className="text-accent"><Drops className="h-[20px]" /></span>
                 Loading holdings…
               </li>
             )}
-            {tokensUnread && <li className="px-1 py-2 text-[13.5px] text-white/60">The tokens cannot be read right now.</li>}
+            {tokensUnread && <li className={`${TEXT} py-2`}>The tokens cannot be read right now.</li>}
           </ul>
         )}
 
         {/* DEPOSIT SUB-PANEL */}
         {action === "deposit" && (
-          <div className="rounded-[14px] border border-white/12 bg-well/55 p-3.5">
+          <div className={BOX}>
             {externalAddress ? (
               <>
-                <div className="flex items-center justify-between gap-2 text-[13px]">
-                  <span className="font-semibold text-white">From {externalName}</span>
-                  <span className="inline-flex items-center gap-1 tabular-nums text-white/65">
-                    <SolMark size={11} />
+                <div className="flex items-center justify-between gap-2">
+                  <span className={HEAD}>From {externalName}</span>
+                  <span className={`${SHORT} inline-flex items-center gap-2 text-white/75`}>
+                    <SolMark size={14} />
                     {externalSol === null ? "…" : `${nice(toNumber(externalSol, 9))} SOL`}
                   </span>
                 </div>
 
-                <div className="mt-2.5 grid grid-cols-4 gap-1.5">
-                  {DEPOSIT_PRESETS.map((preset) => {
-                    const active = depositInput.trim() === preset;
-                    return (
-                      <button
-                        key={preset}
-                        type="button"
-                        disabled={depositBusy}
-                        onClick={() => {
-                          setDepositInput(preset);
-                          setDepositStage(null);
-                        }}
-                        className={`inline-flex h-9 items-center justify-center gap-1 rounded-[9px] border text-[13.5px] font-semibold tabular-nums transition-colors ${
-                          active
-                            ? "border-accent bg-blood text-white"
-                            : "border-white/12 bg-ink text-white/80 hover:border-white/30 hover:text-white"
-                        }`}
-                      >
-                        <SolMark size={11} />
-                        {preset}
-                      </button>
-                    );
-                  })}
+                <div className="mt-3 grid grid-cols-4 gap-2.5">
+                  {DEPOSIT_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={depositBusy}
+                      onClick={() => {
+                        setDepositInput(preset);
+                        setDepositStage(null);
+                      }}
+                      className={ONE(depositInput.trim() === preset)}
+                    >
+                      <SolMark size={13} />
+                      {preset}
+                    </button>
+                  ))}
                 </div>
 
-                <div className="relative mt-2.5">
-                  <SolMark size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    autoComplete="off"
-                    spellCheck={false}
-                    aria-label="Deposit amount in SOL"
-                    placeholder="0.5"
-                    disabled={depositBusy}
-                    value={depositInput}
-                    onChange={(event) => {
-                      setDepositInput(sanitizeDecimalInput(event.target.value));
-                      setDepositStage(null);
-                    }}
-                    className="h-11 w-full rounded-[10px] border border-white/15 bg-ink pl-9 pr-12 text-[15px] font-semibold tabular-nums text-white outline-none placeholder:text-white/35 focus:border-accent"
-                  />
-                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[13px] font-semibold text-white/50">
-                    SOL
-                  </span>
-                </div>
+                <Sol
+                  aria-label="Deposit amount in SOL"
+                  placeholder="0.5"
+                  disabled={depositBusy}
+                  value={depositInput}
+                  onChange={(event) => {
+                    setDepositInput(sanitizeDecimalInput(event.target.value));
+                    setDepositStage(null);
+                  }}
+                />
 
-                {depositProblem && <p className="mt-2 text-[12.5px] text-down">{depositProblem}</p>}
+                {depositProblem && <p className={`${WRONG} mt-2`}>{depositProblem}</p>}
 
-                <button
-                  type="button"
-                  disabled={!canDeposit}
-                  onClick={() => void handleDeposit()}
-                  className="mt-3 flex h-11 w-full items-center justify-center gap-2 rounded-[11px] bg-blood px-4 text-[15px] font-semibold text-white transition-colors hover:bg-[#e12733] disabled:opacity-45"
-                >
+                <button type="button" aria-busy={depositBusy} disabled={!canDeposit} onClick={() => void handleDeposit()} className={`${MAIN} mt-3 w-full`}>
                   {depositStage?.at === "signing" ? (
                     <>
-                      <CircleNotch size={17} weight="bold" className="animate-spin" />
+                      <Drops className="h-[20px]" />
                       Confirm in {externalName}…
                     </>
                   ) : depositStage?.at === "sending" ? (
                     <>
-                      <CircleNotch size={17} weight="bold" className="animate-spin" />
+                      <Drops className="h-[20px]" />
                       {onItsWay(depositStage)}
                     </>
                   ) : (
@@ -760,46 +669,30 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
 
                 <HowItWent stage={depositStage} done="Deposited!" tell={tellDeposit} />
 
-                <p className="mt-2.5 text-[12.5px] leading-snug text-white/60">
+                <p className={`${TEXT} mt-3`}>
                   Or transfer SOL directly to your Instant Wallet address from any wallet or exchange.
                 </p>
               </>
             ) : (
               <>
-                <p className="text-[13.5px] leading-snug text-white/75">
+                <p className={TEXT}>
                   Send SOL to your Instant Wallet address below, or link a browser wallet for 1-click deposits.
                 </p>
 
-                <div className="mt-2.5 flex flex-wrap items-center gap-2.5 rounded-[10px] border border-white/12 bg-ink px-3 py-2.5">
-                  <span className="min-w-0 flex-1 break-all font-mono text-[12px] leading-relaxed text-white/90 select-all">
-                    {instantAddress}
-                  </span>
-                  <CopyOut
-                    read={() => instantAddress}
-                    label="Copy"
-                    size={13}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[7px] border border-white/15 bg-well px-2.5 text-[12.5px] font-semibold text-white transition-colors hover:border-white/35"
-                  />
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <span className="min-w-0 flex-1 basis-[230px] select-all break-all font-mono text-[15px] leading-relaxed text-white">{instantAddress}</span>
+                  <CopyOut read={() => instantAddress} label="Copy" className={SMALL} />
                 </div>
 
                 {onLinkExternal ? (
-                  <button
-                    type="button"
-                    onClick={onLinkExternal}
-                    className="mt-3 flex h-11 w-full items-center justify-center gap-2 rounded-[11px] bg-blood px-4 text-[15px] font-semibold text-white transition-colors hover:bg-[#e12733]"
-                  >
+                  <button type="button" onClick={onLinkExternal} className={`${MAIN} mt-3.5 w-full`}>
                     Link browser wallet to deposit
                   </button>
                 ) : (
                   installedExternals.length > 0 && (
-                    <div className="mt-3 grid gap-1.5">
+                    <div className="mt-3.5 grid gap-2.5">
                       {installedExternals.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => void chooseWallet(opt.id)}
-                          className="flex h-10 w-full items-center justify-center gap-2 rounded-[10px] border border-white/15 bg-ink text-[14px] font-semibold text-white transition-colors hover:border-accent/60 hover:bg-[#2a0b0f]"
-                        >
+                        <button key={opt.id} type="button" onClick={() => void chooseWallet(opt.id)} className={`${SIDE} w-full`}>
                           Link {opt.name} to deposit
                         </button>
                       ))}
@@ -814,9 +707,9 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
         {/* WITHDRAW SUB-PANEL */}
         {action === "withdraw" && (
           <div className="grid gap-3">
-            <div className="rounded-[14px] border border-white/12 bg-well/55 p-3.5">
-              <div className="flex items-center justify-between gap-2 text-[13px]">
-                <label htmlFor="instant-withdraw-dest" className="font-semibold text-white">
+            <div className={BOX}>
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="instant-withdraw-dest" className={HEAD}>
                   Destination address
                 </label>
                 {externalAddress && trimmedDest !== externalAddress && (
@@ -826,7 +719,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                       destinationEdited.current = false;
                       setWithdrawTo(externalAddress);
                     }}
-                    className="text-[12.5px] font-semibold text-accent transition-colors hover:text-white"
+                    className={`${LINK} text-accent`}
                   >
                     Use {externalName}
                   </button>
@@ -846,86 +739,49 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                   setWithdrawTo(event.target.value);
                   setWithdrawStage(null);
                 }}
-                className="mt-2 h-10 w-full rounded-[10px] border border-white/15 bg-ink px-3 font-mono text-[12.5px] text-bone outline-none placeholder:font-sans placeholder:text-white/35 focus:border-accent"
+                className={`${LETTERS} mt-2.5 sm:px-2 sm:text-[14px]`}
               />
-              {destinationError && <p className="mt-1.5 text-[12.5px] text-down">{destinationError}</p>}
+              {destinationError && <p className={`${WRONG} mt-2`}>{destinationError}</p>}
 
-              <div className="mt-3 flex items-center justify-between text-[13px]">
-                <span className="font-semibold text-white">Amount</span>
-                <span className="tabular-nums text-white/60">
+              <div className="mt-4 flex items-center justify-between gap-2">
+                <span className={HEAD}>Amount</span>
+                <span className={`${SHORT} text-white/75`}>
                   Available: {instantSol === null ? "…" : `${nice(toNumber(instantSol, 9))} SOL`}
                 </span>
               </div>
 
-              <div className="relative mt-1.5">
-                <SolMark size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-label="Withdraw SOL amount"
-                  placeholder="0.00"
-                  disabled={withdrawBusy}
-                  value={withdrawAmount}
-                  onChange={(event) => {
-                    setWithdrawTyped(sanitizeDecimalInput(event.target.value));
-                    setWithdrawAll(false);
-                    setWithdrawStage(null);
-                  }}
-                  className="h-11 w-full rounded-[10px] border border-white/15 bg-ink pl-9 pr-12 text-[15px] font-semibold tabular-nums text-white outline-none placeholder:text-white/35 focus:border-accent"
-                />
-                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[13px] font-semibold text-white/50">
-                  SOL
-                </span>
+              <Sol
+                aria-label="Withdraw SOL amount"
+                placeholder="0.00"
+                disabled={withdrawBusy}
+                value={withdrawAmount}
+                onChange={(event) => {
+                  setWithdrawTyped(sanitizeDecimalInput(event.target.value));
+                  setWithdrawAll(false);
+                  setWithdrawStage(null);
+                }}
+              />
+
+              <div className="mt-2.5 grid grid-cols-3 gap-2.5">
+                {([[25n, "25%"], [50n, "50%"], [100n, "Max"]] as const).map(([share, name]) => (
+                  <button key={name} type="button" disabled={withdrawBusy || maxWithdrawLamports <= 0n} onClick={() => setWithdrawShare(share)} className={ONE(share === 100n && withdrawAll)}>
+                    {name}
+                  </button>
+                ))}
               </div>
 
-              <div className="mt-2 grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  disabled={withdrawBusy || maxWithdrawLamports <= 0n}
-                  onClick={() => setWithdrawShare(25n)}
-                  className="h-8 rounded-[8px] border border-white/12 bg-ink text-[12.5px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white disabled:opacity-40"
-                >
-                  25%
-                </button>
-                <button
-                  type="button"
-                  disabled={withdrawBusy || maxWithdrawLamports <= 0n}
-                  onClick={() => setWithdrawShare(50n)}
-                  className="h-8 rounded-[8px] border border-white/12 bg-ink text-[12.5px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white disabled:opacity-40"
-                >
-                  50%
-                </button>
-                <button
-                  type="button"
-                  disabled={withdrawBusy || maxWithdrawLamports <= 0n}
-                  onClick={() => setWithdrawShare(100n)}
-                  className="h-8 rounded-[8px] border border-white/12 bg-ink text-[12.5px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white disabled:opacity-40"
-                >
-                  Max
-                </button>
-              </div>
+              {withdrawProblem && <p className={`${WRONG} mt-2`}>{withdrawProblem}</p>}
+              {withdrawAll && nonSolTokens.length > 0 && <p className={`${TEXT} mt-2`}>Send the tokens first: that costs a little SOL.</p>}
 
-              {withdrawProblem && <p className="mt-2 text-[12.5px] text-down">{withdrawProblem}</p>}
-              {withdrawAll && nonSolTokens.length > 0 && (
-                <p className="mt-2 text-[12.5px] text-white/65">Send the tokens first: that costs a little SOL.</p>
-              )}
-
-              <button
-                type="button"
-                disabled={!canWithdrawSol}
-                onClick={() => void handleWithdrawSol()}
-                className="mt-3 flex h-11 w-full items-center justify-center gap-2 rounded-[11px] bg-blood px-4 text-[15px] font-semibold text-white transition-colors hover:bg-[#e12733] disabled:opacity-45"
-              >
+              <button type="button" aria-busy={withdrawBusy} disabled={!canWithdrawSol} onClick={() => void handleWithdrawSol()} className={`${MAIN} mt-3 w-full`}>
                 {withdrawStage?.at === "signing" ? (
                   <>
-                    <CircleNotch size={17} weight="bold" className="animate-spin" />
+                    <Drops className="h-[20px]" />
                     Signing…
                   </>
                 ) : withdrawStage?.at === "sending" ? (
                   <>
-                    <CircleNotch size={17} weight="bold" className="animate-spin" />
+                    <Drops className="h-[20px]" />
                     {onItsWay(withdrawStage)}
                   </>
                 ) : (
@@ -936,40 +792,35 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               <HowItWent stage={withdrawStage} done="Withdrawn!" tell={tellWithdraw} />
             </div>
 
-            {tokensUnread && <p className="px-1 text-[13px] text-white/60">The tokens cannot be read right now.</p>}
+            {tokensUnread && <p className={`${TEXT} px-1`}>The tokens cannot be read right now.</p>}
             {nonSolTokens.length > 0 && (
-              <div className="rounded-[14px] border border-white/12 bg-well/55 p-3.5">
-                <p className="text-[13px] font-semibold text-white">Held tokens</p>
-                <ul className="mt-2 grid gap-2">
+              <div className={BOX}>
+                <p className={HEAD}>Held tokens</p>
+                <ul className="mt-1">
                   {nonSolTokens.map((token) => {
                     const st = tokenStages[token.mint];
                     const busy = stageBusy(st);
                     const amountNum = toNumber(token.amount, token.decimals);
                     return (
-                      <li key={token.mint} className="rounded-[10px] border border-white/10 bg-ink/80 px-2.5 py-2">
-                        <div className="flex items-center gap-2.5">
-                          <TokenFace token={token} className="size-8 text-[14px]" />
+                      <li key={token.mint} className="border-t-2 border-[#340a14] py-2.5 first:border-t-0">
+                        <div className="flex items-center gap-3">
+                          <TokenFace token={token} className="size-9 text-[16px]" />
                           <div className="min-w-0 flex-1">
-                            <p className="truncate text-[14px] font-semibold text-white">{token.symbol}</p>
-                            <p className="text-[12.5px] tabular-nums text-white/55">
+                            <p className={`${WORDS} truncate text-[24px]`}>{token.symbol}</p>
+                            <p className="text-[15px] leading-5 tabular-nums text-white/65">
                               {nice(amountNum)}
                               {token.price !== null ? ` · ${dollars(amountNum * token.price)}` : ""}
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            disabled={!validDestination || busy || withdrawBusy || anyTokenWithdrawing}
-                            onClick={() => void handleWithdrawToken(token)}
-                            className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-[8px] border border-white/15 bg-well px-2.5 text-[12.5px] font-semibold text-white transition-colors hover:border-accent/60 hover:bg-[#2a0b0f] disabled:opacity-45"
-                          >
+                          <button type="button" disabled={!validDestination || busy || withdrawBusy || anyTokenWithdrawing} onClick={() => void handleWithdrawToken(token)} className={SMALL}>
                             {busy ? (
                               <>
-                                <CircleNotch size={13} weight="bold" className="animate-spin" />
+                                <Drops className="h-[16px]" />
                                 {st?.at === "signing" ? "Signing…" : "Sending…"}
                               </>
                             ) : st?.at === "done" ? (
                               <>
-                                <Check size={13} weight="bold" className="text-up" />
+                                <Pixels art={THERE} className="size-[16px]" />
                                 Sent
                               </>
                             ) : (
@@ -978,13 +829,11 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                           </button>
                         </div>
                         {st?.at === "unknown" && (
-                          <div className="mt-1.5 flex text-[12px] leading-snug text-white/80">
+                          <div className="mt-2 flex text-[15px] leading-snug text-white/85">
                             <Unsure stage={st} tell={tellToken(token.mint)} />
                           </div>
                         )}
-                        {st?.at === "failed" && (
-                          <p className="mt-1.5 whitespace-normal break-words text-[12px] text-down">{st.why}</p>
-                        )}
+                        {st?.at === "failed" && <p className={`${WRONG} mt-2`}>{st.why}</p>}
                       </li>
                     );
                   })}
@@ -996,7 +845,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
 
         {/* KEY / BACKUP SUB-PANEL */}
         {action === "backup" && (
-          <div className="grid min-w-0 gap-3 overflow-x-hidden">
+          <div className="-m-0.5 grid min-w-0 gap-3 overflow-x-hidden p-0.5">
             {/* Full AES-256-GCM Vault Manager (Lock, Encrypted Backup, Switch, Create, Import, Legacy v1 Migration) */}
             <TradeWalletVault
               open
@@ -1008,56 +857,33 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             />
 
             {/* Raw Private Key Export */}
-            <div className="min-w-0 overflow-hidden rounded-[14px] border border-white/12 bg-well/55 p-3.5">
+            <div className={BOX}>
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[13.5px] font-semibold text-white">Private key</p>
-                {revealedKey && (
-                  <span className="text-[12px] tabular-nums text-white/60">
-                    Auto-hides in {secondsLeft}s
-                  </span>
-                )}
+                <p className={HEAD}>Private key</p>
+                {revealedKey && <span className={`${SHORT} text-white/75`}>Auto-hides in {secondsLeft}s</span>}
               </div>
 
               {revealedKey ? (
                 <>
-                  <div className="mt-2.5 rounded-[10px] border border-blood/50 bg-ink p-2.5 font-mono text-[12px] leading-relaxed break-all select-all text-bone">
-                    {revealedKey}
-                  </div>
-                  <div className="mt-2.5 grid grid-cols-2 gap-2">
-                    <CopyOut
-                      read={() => revealedKey}
-                      label="Copy key"
-                      size={15}
-                      className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white transition-colors hover:border-white/35"
-                      onCopied={() => noteBackedUp([instantAddress])}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setRevealed(null)}
-                      className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/80 transition-colors hover:border-white/35 hover:text-white"
-                    >
-                      <EyeSlash size={15} />
+                  <div className="pixel-box mt-3 select-all break-all p-3 font-mono text-[15px] leading-relaxed text-white [--edge:#ff8470] [--fill:#060304]">{revealedKey}</div>
+                  <div className="mt-3 grid grid-cols-2 gap-2.5">
+                    <CopyOut read={() => revealedKey} label="Copy key" className={SIDE} onCopied={() => noteBackedUp([instantAddress])} />
+                    <button type="button" onClick={() => setRevealed(null)} className={SIDE}>
+                      <Pixels art={SHUT} className="h-[18px]" />
                       Hide
                     </button>
                   </div>
-                  <p className="mt-2 whitespace-normal break-words text-[12px] leading-snug text-white/60">
+                  <p className={`${TEXT} mt-3`}>
                     Show it to nobody. Whoever has this key can take everything out of the wallet.
                   </p>
                 </>
               ) : (
                 <>
-                  <div
-                    aria-hidden
-                    className="mt-2.5 w-full select-none overflow-hidden text-ellipsis whitespace-nowrap rounded-[10px] border border-white/10 bg-ink px-3 py-2.5 font-mono text-[12.5px] tracking-[0.18em] text-white/35"
-                  >
+                  <div aria-hidden className="mt-2.5 w-full select-none overflow-hidden text-ellipsis whitespace-nowrap px-0.5 font-mono text-[17px] tracking-[0.18em] text-white/40">
                     ••••••••••••••••••••••••••••••••••
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleRevealKey}
-                    className="mt-2.5 flex h-10 w-full items-center justify-center gap-2 rounded-[10px] border border-white/15 bg-ink text-[14px] font-semibold text-white transition-colors hover:border-accent/60 hover:bg-[#2a0b0f]"
-                  >
-                    <Eye size={16} weight="bold" />
+                  <button type="button" onClick={handleRevealKey} className={`${SIDE} mt-2.5 w-full`}>
+                    <Pixels art={EYE} className="h-[16px]" />
                     Reveal private key
                   </button>
                 </>
@@ -1072,49 +898,36 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                   setRemovalError(null);
                   setRemoval({ address: instantAddress, hadBackup: vault.backedUp });
                 }}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-[11px] border border-down/30 bg-down/[0.06] text-[14px] font-semibold text-down/90 transition-colors hover:border-down/70 hover:bg-down/15 hover:text-down"
+                className={`${SIDE} w-full`}
               >
-                <Trash size={16} weight="bold" />
+                <Pixels art={BIN} className="h-[18px]" />
                 Remove this wallet
               </button>
             ) : (
-              <div ref={removalBox} className="rounded-[12px] border border-down/50 bg-down/10 p-3.5">
+              <div ref={removalBox} className={ALARM}>
                 {lostWithIt && (
-                  <p className="mb-1.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] font-semibold text-down">
-                    <Warning size={16} weight="fill" className="mt-0.5 shrink-0" />
+                  <p className="mb-2 flex min-w-0 items-start gap-2.5 whitespace-normal break-words text-[16px] font-semibold leading-snug text-white">
+                    <Pixels art={CARE} className="mt-0.5 size-[20px] shrink-0" />
                     <span className="min-w-0 flex-1 break-words">{lostWithIt}</span>
                   </p>
                 )}
-                <p className="whitespace-normal break-words text-[13px] leading-snug text-white/85">
+                <p className="whitespace-normal break-words text-[15px] leading-snug text-white/90">
                   {vault.backedUp
                     ? `${short(instantAddress, 4)} goes from this browser. Its backup and your passcode bring it back.`
                     : "Copy its backup first. Without it nobody can get this wallet back."}
                   {otherSavedCount > 0 && " Your other wallets stay."}
                 </p>
                 {removalError && (
-                  <p role="alert" className="mt-2 whitespace-normal break-words text-[12.5px] text-down">
+                  <p role="alert" className={`${WRONG} mt-2`}>
                     {removalError}
                   </p>
                 )}
-                <div className="mt-3 grid grid-cols-2 gap-2">
-                  {!removing.hadBackup &&
-                    copyBackup(
-                      "col-span-full flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/25 bg-ink text-[13.5px] font-semibold text-white transition-colors hover:border-white/50",
-                    )}
-                  <button
-                    type="button"
-                    onClick={() => setRemoval(null)}
-                    className="h-9 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/85 transition-colors hover:text-white"
-                  >
+                <div className="mt-3 grid grid-cols-2 gap-2.5">
+                  {!removing.hadBackup && copyBackup(`${SIDE} col-span-full`)}
+                  <button type="button" onClick={() => setRemoval(null)} className={SIDE}>
                     Cancel
                   </button>
-                  <button
-                    type="button"
-                    disabled={!vault.backedUp}
-                    onClick={handleRemove}
-                    className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] bg-down text-[13.5px] font-semibold text-white transition-colors hover:bg-[#ff5660] disabled:opacity-45"
-                  >
-                    <Trash size={14} weight="bold" />
+                  <button type="button" disabled={!vault.backedUp} onClick={handleRemove} className={MAIN}>
                     Remove
                   </button>
                 </div>

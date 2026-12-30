@@ -1,14 +1,34 @@
 "use client";
 
 import { useState } from "react";
+import { DROP } from "@/lib/art";
 import { Pixels } from "../Pixels";
 
 /** What can be pressed on the machine, in the frame and the font of the menu. */
 export const KEY = "pixel-box inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap font-pixel leading-none transition-colors";
 /** One that is on. */
 export const LIT = "text-white [--edge:#ff8470] [--fill:#951627] hover:[--edge:#ffb49d]! hover:[--fill:#bf1c2b]!";
+/** The sign on a red key is white. */
+export const PLAIN = "[&_path]:fill-white";
 /** Words that may lie on blood. */
 export const WORDS = "font-pixel leading-none [text-shadow:0_2px_0_rgba(20,3,8,0.6)]";
+
+const STRIPS = "relative isolate text-white [text-shadow:0_2px_0_rgba(60,4,10,0.7)] before:absolute before:inset-x-0 before:top-0 before:-z-10 before:h-1 after:absolute after:inset-x-0 after:bottom-0 after:-z-10 after:h-1.5";
+/** The red one, which does what the window is there for, and the same while there is nothing to do yet. */
+export const RED = `${STRIPS} [--edge:#ff8470] [--fill:#d3202b] before:bg-[#ff6f68] after:bg-[#951627] hover:[--edge:#ffb49d]! hover:[--fill:#df2f34]!`;
+export const DIM = `${STRIPS} [--edge:#bf1c2b] [--fill:#6e1021] before:bg-[#951627] after:bg-[#4d0d1a] hover:[--edge:#ff8470]! hover:[--fill:#951627]!`;
+
+/** A line of a list to choose from. It lights up under the pointer. */
+export const ROW = "pixel-box group flex w-full min-w-0 items-center gap-3.5 px-3 text-left transition-colors hover:[--edge:#ff8470]! hover:[--fill:#6e1021]! focus-visible:[--edge:#ff8470] focus-visible:[--fill:#6e1021]";
+/** What something is typed into. */
+export const FIELD = "pixel-box w-full min-w-0 text-white outline-none transition-colors placeholder:text-white/55 focus:[--edge:#ff8470]";
+
+/** Something is on its way: three drops, one after the other. */
+export const Drops = ({ className = "h-[24px]" }: { className?: string }) => (
+  <span aria-hidden className="flex shrink-0 gap-1.5">
+    {["", "[animation-delay:250ms]", "[animation-delay:500ms]"].map((late) => <Pixels key={late} art={DROP} className={`animate-pulse motion-reduce:animate-none [&>path]:fill-current ${late} ${className}`} />)}
+  </span>
+);
 
 /** A sign and a word. */
 export function Key({ art, on = false, label, open, onClick, className = "", children }: { art: string; on?: boolean; label?: string; open?: boolean; onClick: () => void; className?: string; children?: React.ReactNode }) {

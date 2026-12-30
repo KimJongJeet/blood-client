@@ -1,7 +1,8 @@
 // The swap card is a machine: two tanks of glass in a black cabinet, a pipe from one to the other, and a wheel on the pipe
 // that turns the two round. What is paid stands in the upper tank as blood, and what comes out of it runs into the lower one.
 
-import { type Drip, Drips } from "./drips";
+import { bleeding, frame, lacquer } from "./cabinet";
+import type { Drips } from "./drips";
 import type { Box } from "./panorama";
 import { CLEAR, drawn, Field, mix, noise } from "./pixels";
 
@@ -29,22 +30,6 @@ const LID = 3;
 /** How far the ends of the pipe stand from the wheel. */
 const REACH = 27;
 
-/** The corner of the cabinet, in bone. */
-const CORNER = `
-...0000000000
-..00dddddddd0
-.00dcccccccb0
-00dcccccccb00
-0dccca9ab0000
-0dcca999a0...
-0dcc9999a0...
-0dcca999a0...
-0dccca9a00...
-0dcccbb00....
-0dccb000.....
-0dbb00.......
-00000........`;
-
 /** Two arrows, one for each way. */
 const TURN = drawn(`
 ..d...9..
@@ -56,15 +41,6 @@ ddddd.9..
 ..d.99999
 ..d..999.
 ..d...9..`);
-
-/** The four corners out of the one that is drawn: the light always comes from the upper left. */
-const corners = (() => {
-  const rows = CORNER.trim().split("\n");
-  const shade: Record<string, string> = { d: "b", c: "a", b: "9" };
-  const dark = (row: string) => row.replace(/[dcb]/g, (ink) => shade[ink]);
-  const turned = (list: string[]) => list.map((row) => [...row].reverse().join(""));
-  return [rows, turned(rows), [...rows].reverse().map(dark), turned([...rows].reverse().map(dark))].map((list) => drawn(list.join("\n")));
-})();
 
 /** The blood in a tank: it goes a little too far first when it moves, as blood in a glass does. */
 class Tide {
@@ -98,19 +74,11 @@ export class Transfusion {
   build({ width, height }: Field, plan: Plan) {
     this.stale = false;
     this.plan = plan;
-    const still = (this.still = new Field(width, height));
-    this.cabinet(still);
+    const still = (this.still = lacquer(width, height));
     for (const box of [plan.upper, plan.lower]) tank(still, box);
     this.pipe(still);
     glow(still, plan.screen, 4);
-    const { gap, upper } = plan;
-    const drips: Drip[] = [];
-    for (let x = 14, i = 0; x < width - 15; x += 6 + Math.floor(noise(i * 7 + 51) * 9), i++) {
-      const free = x > gap[0] + 1 && x < gap[1] - 3;
-      const most = free ? 4 + Math.floor(noise(i * 7 + 52) * (upper.top - 9)) : 1 + Math.floor(noise(i * 7 + 52) * 3);
-      drips.push({ x, y: 3, long: most * noise(i * 7 + 53), most, wide: free && noise(i * 7 + 54) > 0.4 ? 3 : 2, pace: 1 + noise(i * 7 + 55) * 2, wait: 0, holds: !free });
-    }
-    this.drips = new Drips(drips, () => upper.top - 1);
+    this.drips = bleeding(width, plan.gap, plan.upper.top);
   }
 
   paint(field: Field, seconds: number, now: Now, calm: boolean) {
@@ -145,13 +113,7 @@ export class Transfusion {
       this.next = clock + 3.4;
     }
     this.drips.paint(field, calm ? 0 : step);
-    frame(field, this.still);
-  }
-
-  /** Black lacquer in a red frame. */
-  private cabinet(still: Field) {
-    const { width, height } = still;
-    for (let y = 1; y < height - 1; y++) for (let x = 1; x < width - 1; x++) still.dot(x, y, mix(0.1 + 1.5 * (y / height) ** 3, x, y));
+    frame(field);
   }
 
   /** From the foot of the upper tank to the lid of the lower one, past the wheel. */
@@ -288,35 +250,6 @@ function marks(field: Field, { top, right, bottom }: Box, level: number) {
     const y = Math.round(bottom - LID - part * high);
     field.rect(right - (part === 0.5 ? 6 : 4), y, part === 0.5 ? 5 : 3, 1, y > level ? 12 : 6);
   }
-}
-
-/** The frame and its corners, over everything that ran down behind them. */
-function frame(field: Field, { width, height }: Field) {
-  for (let x = 10; x < width - 10; x++) {
-    field.dot(x, 0, 0);
-    if (field.at[field.width + x] === 1 || field.at[field.width + x] === 0) field.dot(x, 1, 7);
-    field.dot(x, height - 1, 0);
-    field.dot(x, height - 2, 6);
-    field.dot(x, height - 3, 8);
-    field.dot(x, height - 4, 0);
-  }
-  for (let y = 10; y < height - 10; y++) {
-    field.dot(0, y, 0);
-    field.dot(1, y, 9);
-    field.dot(2, y, 7);
-    field.dot(3, y, 0);
-    field.dot(width - 1, y, 0);
-    field.dot(width - 2, y, 6);
-    field.dot(width - 3, y, 8);
-    field.dot(width - 4, y, 0);
-  }
-  const [a, b, c, d] = corners;
-  field.lay(a, 0, 0);
-  field.lay(b, width - b.width, 0);
-  field.lay(c, 0, height - c.height);
-  field.lay(d, width - d.width, height - d.height);
-  // The scene behind the card shows at its corners.
-  for (const [x, y] of [[0, 0], [1, 0], [0, 1]]) for (const [i, j] of [[x, y], [width - 1 - x, y], [x, height - 1 - y], [width - 1 - x, height - 1 - y]]) field.at[j * width + i] = 255;
 }
 
 /** The screen under the tanks: black, with a line around it that lights up when there is something to read. */

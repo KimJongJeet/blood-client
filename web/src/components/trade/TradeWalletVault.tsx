@@ -1,21 +1,10 @@
 "use client";
 
-import {
-  CircleNotch,
-  DownloadSimple,
-  Eye,
-  EyeSlash,
-  Globe,
-  Key,
-  Lock,
-  LockOpen,
-  Plus,
-  ShieldWarning,
-  Swap,
-  WarningCircle,
-} from "@phosphor-icons/react";
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { CARE, LOCKED, SHIELD } from "@/lib/art-swap";
+import { EYE, INTO, MORE, OPENED, SECRET, SHUT } from "@/lib/art-wallet";
 import { short } from "@/lib/format";
+import { GLYPHS } from "@/lib/glyphs";
 import { readHoldings } from "@/lib/holdings";
 import {
   checkTradeWalletStorage,
@@ -38,7 +27,10 @@ import {
   unlockTradeWallet,
 } from "@/lib/trade-wallet";
 import { enableInstantWallet } from "@/lib/wallet";
+import { Pixels } from "../Pixels";
+import { Drops, KEY, LIT } from "../swap/Key";
 import { CopyOut } from "../wallet/CopyOut";
+import { ALARM, BOX, HEAD, LETTERS, MAIN, SHORT, SIDE, SMALL, TEXT, WRONG } from "../wallet/look";
 
 const PASSCODE_LOSS_WARNING =
   "A lost passcode cannot be recovered — save your backup before depositing.";
@@ -66,12 +58,11 @@ function formatOriginLabel(origin: string | null): string {
   }
 }
 
-const SMALL_BUTTON =
-  "inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-white/25 bg-ink px-2.5 text-[12.5px] font-semibold text-white transition-colors hover:border-white/50";
-const SIDE_BUTTON =
-  "flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink px-2.5 text-[13px] font-semibold text-white/85 transition-colors hover:border-white/35 hover:text-white disabled:opacity-50";
-const MAIN_BUTTON =
-  "flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-[9px] bg-blood px-3 text-[13px] font-semibold text-white transition-colors hover:bg-[#e12733] disabled:opacity-50";
+/** The eye in a field, which shows what was typed. */
+const LOOK = "absolute right-1.5 top-1/2 grid size-9 -translate-y-1/2 place-items-center opacity-75 transition-opacity hover:opacity-100";
+/** A heading with a sign. */
+const TITLE = `${HEAD} inline-flex min-w-0 items-center gap-2.5`;
+const Sign = ({ art }: { art: string }) => <Pixels art={art} className="h-[20px] shrink-0" />;
 
 /** A field for a passcode. With `shown` its letters can be read, and with `onShow` it has the button for that. */
 function Passcode({
@@ -102,16 +93,16 @@ function Passcode({
         placeholder={label}
         aria-label={name}
         autoComplete={fresh ? "new-password" : "current-password"}
-        className="h-10 w-full min-w-0 rounded-[9px] border border-white/15 bg-ink pl-3 pr-10 text-[13px] text-white outline-none placeholder:text-white/45 focus:border-accent"
+        className={`${LETTERS} ${onShow ? "pr-12" : ""}`}
       />
       {onShow && (
         <button
           type="button"
           onClick={onShow}
           aria-label={shown ? "Hide passcode" : "Show passcode"}
-          className="absolute right-1.5 top-1/2 grid size-7 -translate-y-1/2 place-items-center text-white/60 hover:text-white"
+          className={LOOK}
         >
-          {shown ? <EyeSlash size={15} /> : <Eye size={15} />}
+          <Pixels art={shown ? SHUT : EYE} className="w-[24px]" />
         </button>
       )}
     </div>
@@ -121,15 +112,15 @@ function Passcode({
 function Problem({ children }: { children: string | null }) {
   if (!children) return null;
   return (
-    <p role="alert" className="flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[12.5px] text-down">
-      <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" />
+    <p role="alert" className={`${WRONG} flex min-w-0 items-start gap-2.5`}>
+      <Pixels art={CARE} className="mt-0.5 size-[18px] shrink-0" />
       <span className="min-w-0 flex-1 break-words">{children}</span>
     </p>
   );
 }
 
 const Note = ({ children }: { children: React.ReactNode }) => (
-  <p className="whitespace-normal break-words text-[12px] leading-snug text-white/70">{children}</p>
+  <p className={TEXT}>{children}</p>
 );
 
 /**
@@ -277,11 +268,10 @@ export function TradeWalletVault({
     ? originHost.slice("screener.".length)
     : `screener.${originHost}`;
 
-  const copyBackup = (className: string, size = 14) => (
+  const copyBackup = (className: string) => (
     <CopyOut
       read={exportEncryptedBackup}
       label="Copy backup"
-      size={size}
       className={className}
       onCopied={() =>
         noteBackedUp(vault.unsaved && vault.publicKey ? [vault.publicKey] : vault.wallets.map(({ publicKey }) => publicKey))
@@ -292,25 +282,25 @@ export function TradeWalletVault({
 
   return (
     <div
-      className={`${embedded ? "" : "mt-2.5"} grid min-w-0 max-w-full gap-2.5 overflow-x-hidden rounded-[14px] border border-white/12 bg-well/90 p-3 text-[13px]`}
+      className={`${embedded ? "" : "mt-2.5"} ${BOX} grid max-w-full gap-3.5 overflow-x-hidden`}
     >
       {/* 1. The browser does not save, has lost the open wallet, or holds one that this page cannot read */}
       {vault.storageError && (
-        <div role="alert" className="min-w-0 rounded-[11px] border border-down/70 bg-down/15 p-3 text-white">
-          <div className="flex min-w-0 items-start gap-2">
-            <WarningCircle size={18} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-down" />
+        <div role="alert" className={`${ALARM} -mx-1.5`}>
+          <div className="flex min-w-0 items-start gap-3">
+            <Pixels art={CARE} className="mt-0.5 size-[24px] shrink-0" />
             <div className="min-w-0 flex-1">
-              <p className="whitespace-normal break-words text-[13.5px] font-semibold leading-snug text-white">
+              <p className={`${HEAD} whitespace-normal break-words`}>
                 {vault.unsaved
                   ? "This wallet is no longer saved"
                   : unreadable
                     ? "The stored wallet cannot be read"
                     : "Do not deposit yet"}
               </p>
-              <p className="mt-1 whitespace-normal break-words text-[12.5px] leading-snug text-white/85">
+              <p className="mt-1.5 whitespace-normal break-words text-[15px] leading-snug text-white/85">
                 {vault.storageError}
               </p>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
+              <div className="mt-2.5 flex flex-wrap items-center gap-2.5 p-0.5">
                 {vault.unsaved ? (
                   <button
                     type="button"
@@ -322,15 +312,15 @@ export function TradeWalletVault({
                         setError(err instanceof Error ? err.message : "That did not work. Try again.");
                       }
                     }}
-                    className={SMALL_BUTTON}
+                    className={SMALL}
                   >
                     Save it again
                   </button>
                 ) : unreadable ? (
                   <>
-                    <CopyOut read={exportStoredText} label="Copy stored text" className={SMALL_BUTTON} />
+                    <CopyOut read={exportStoredText} label="Copy stored text" className={SMALL} />
                     {vault.newer && (
-                      <button type="button" onClick={() => location.reload()} className={SMALL_BUTTON}>
+                      <button type="button" onClick={() => location.reload()} className={SMALL}>
                         Reload page
                       </button>
                     )}
@@ -342,24 +332,24 @@ export function TradeWalletVault({
                       const check = checkTradeWalletStorage();
                       setError(check.ok ? null : check.error);
                     }}
-                    className={SMALL_BUTTON}
+                    className={SMALL}
                   >
                     Try again
                   </button>
                 )}
-                {(hasEncryptedVault || vault.unsaved) && copyBackup(SMALL_BUTTON)}
+                {(hasEncryptedVault || vault.unsaved) && copyBackup(SMALL)}
               </div>
             </div>
           </div>
         </div>
       )}
       {vault.unreadable > 0 && !unreadable && (
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-[11px] border border-white/10 bg-ink/60 p-2.5">
-          <p className="min-w-0 flex-1 basis-[200px] whitespace-normal break-words text-[12.5px] leading-snug text-white/80">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2.5">
+          <p className={`${TEXT} min-w-0 flex-1 basis-[200px]`}>
             {vault.unreadable === 1 ? "1 stored wallet" : `${vault.unreadable} stored wallets`} cannot be read by this page.
             Nothing is lost: {vault.unreadable === 1 ? "it stays" : "they stay"} in this browser.
           </p>
-          <CopyOut read={exportStoredText} label="Copy stored text" className={SMALL_BUTTON} />
+          <CopyOut read={exportStoredText} label="Copy stored text" className={SMALL} />
         </div>
       )}
 
@@ -367,23 +357,23 @@ export function TradeWalletVault({
       {hasLegacy && (
         <form
           onSubmit={handleMigrateLegacy}
-          className="min-w-0 rounded-[11px] border border-accent/60 bg-[#2a0b0f]/90 p-3"
+          className={`${ALARM} -mx-1.5`}
         >
-          <div className="flex min-w-0 items-start gap-2">
-            <ShieldWarning size={18} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-accent" />
+          <div className="flex min-w-0 items-start gap-3">
+            <Pixels art={SHIELD} className="mt-0.5 size-[24px] shrink-0" />
             <div className="min-w-0 flex-1">
-              <p className="whitespace-normal break-words text-[13.5px] font-semibold text-white">
+              <p className={`${HEAD} whitespace-normal break-words`}>
                 Your wallet is not encrypted yet
               </p>
-              <p className="mt-1 whitespace-normal break-words text-[12.5px] leading-snug text-white/80">
+              <p className="mt-1.5 whitespace-normal break-words text-[15px] leading-snug text-white/85">
                 Set a passcode for{" "}
-                <span className="font-mono text-[12px] text-bone">{short(vault.legacyPublicKey ?? "", 4)}</span>. Its key
+                <span className="font-mono text-[14px] text-white">{short(vault.legacyPublicKey ?? "", 4)}</span>. Its key
                 is then stored encrypted, and the unencrypted copy is deleted.
               </p>
             </div>
           </div>
 
-          <div className="mt-2.5 grid min-w-0 gap-2">
+          <div className="mt-3 grid min-w-0 gap-2.5 p-0.5">
             <Passcode
               value={legacyPasscode}
               onChange={typed(setLegacyPasscode)}
@@ -402,16 +392,12 @@ export function TradeWalletVault({
             />
             <Note>{PASSCODE_LOSS_WARNING}</Note>
             <Problem>{legacyError}</Problem>
-            <div className="grid grid-cols-2 gap-2">
-              <button type="submit" disabled={busy !== null || disabled} className={MAIN_BUTTON}>
-                {busy === "migrated" ? (
-                  <CircleNotch size={15} weight="bold" className="animate-spin" />
-                ) : (
-                  <Lock size={15} weight="bold" />
-                )}
+            <div className="grid grid-cols-2 gap-2.5">
+              <button type="submit" aria-busy={busy === "migrated"} disabled={busy !== null || disabled} className={MAIN}>
+                {busy === "migrated" && <Drops className="h-[18px]" />}
                 {busy === "migrated" ? "Encrypting…" : "Encrypt wallet"}
               </button>
-              <CopyOut read={exportLegacySecretKey} label="Copy key" className={SIDE_BUTTON} />
+              <CopyOut read={exportLegacySecretKey} label="Copy key" className={SIDE} />
             </div>
           </div>
         </form>
@@ -419,15 +405,12 @@ export function TradeWalletVault({
 
       {/* 3. Multi-wallet vault switcher (always preserves every wallet, never silently overwrites) */}
       {vault.wallets.length > 1 && mode !== "create" && mode !== "import" && (
-        <div className="min-w-0 rounded-[11px] border border-white/10 bg-ink/60 p-2.5">
-          <div className="flex items-center justify-between gap-2 text-[12px]">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-white/85">
-              <Swap size={14} weight="bold" aria-hidden className="shrink-0 text-white/60" />
-              Saved wallets ({vault.wallets.length})
-            </span>
-            <span className="text-white/50">Select to switch</span>
+        <div className="min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className={HEAD}>Saved wallets ({vault.wallets.length})</span>
+            <span className={`${SHORT} text-white/65`}>Select to switch</span>
           </div>
-          <ul className="mt-2 grid min-w-0 gap-1.5">
+          <ul className="mt-2.5 grid min-w-0 gap-2.5 p-0.5">
             {vault.wallets.map((item) => {
               const selectedForSwitch = mode === "switch" && switchTarget === item.publicKey;
               return (
@@ -439,24 +422,12 @@ export function TradeWalletVault({
                       show(item.isActive ? "default" : "switch");
                       if (!item.isActive) setSwitchTarget(item.publicKey);
                     }}
-                    className={`flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-[8px] border px-2.5 text-left text-[12.5px] transition-colors ${
-                      item.isActive && item.isUnlocked
-                        ? "border-up/40 bg-[#102018] text-white"
-                        : selectedForSwitch
-                          ? "border-accent/60 bg-[#2a0b0f] text-white"
-                          : "border-white/10 bg-well/70 text-white/80 hover:border-white/30 hover:text-white"
+                    className={`${KEY} h-11 w-full min-w-0 justify-between! px-3 text-[22px] tabular-nums ${
+                      (item.isActive && item.isUnlocked) || selectedForSwitch ? LIT : "text-white/85 hover:text-white"
                     }`}
                   >
-                    <span className="truncate font-mono text-[12px] text-bone">{short(item.publicKey, 6)}</span>
-                    <span
-                      className={`shrink-0 text-[12px] font-semibold ${
-                        item.isActive && item.isUnlocked
-                          ? "text-up"
-                          : item.isActive
-                            ? "text-accent"
-                            : "text-white/55"
-                      }`}
-                    >
+                    <span className="truncate">{short(item.publicKey, 6)}</span>
+                    <span className={`shrink-0 text-[21px] ${item.isActive ? "" : "text-white/65"}`}>
                       {item.isActive && item.isUnlocked
                         ? "Active"
                         : item.isActive
@@ -473,13 +444,13 @@ export function TradeWalletVault({
 
       {/* 4. Switch to another saved wallet with its passcode */}
       {mode === "switch" && switchTarget && (
-        <form onSubmit={handleSwitchWallet} className="grid min-w-0 gap-2">
+        <form onSubmit={handleSwitchWallet} className="grid min-w-0 gap-2.5 p-0.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-white">
-              <Swap size={15} weight="bold" className="shrink-0 text-accent" />
+            <span className={TITLE}>
+              <Sign art={GLYPHS["/"]} />
               <span className="truncate">Switch wallet</span>
             </span>
-            <span className="shrink-0 font-mono text-[12px] text-white/65">{short(switchTarget, 4)}</span>
+            <span className={`${SHORT} shrink-0 text-white/75`}>{short(switchTarget, 4)}</span>
           </div>
           <Passcode
             value={passcode}
@@ -489,16 +460,12 @@ export function TradeWalletVault({
             {...eye}
           />
           <Problem>{error}</Problem>
-          <div className="grid grid-cols-2 gap-2">
-            <button type="button" onClick={() => show("default")} className={SIDE_BUTTON}>
+          <div className="grid grid-cols-2 gap-2.5">
+            <button type="button" onClick={() => show("default")} className={SIDE}>
               Cancel
             </button>
-            <button type="submit" disabled={busy !== null || disabled} className={MAIN_BUTTON}>
-              {busy === "switched" ? (
-                <CircleNotch size={14} weight="bold" className="animate-spin" />
-              ) : (
-                <LockOpen size={14} weight="bold" />
-              )}
+            <button type="submit" aria-busy={busy === "switched"} disabled={busy !== null || disabled} className={MAIN}>
+              {busy === "switched" && <Drops className="h-[18px]" />}
               {busy === "switched" ? "Unlocking…" : "Unlock & switch"}
             </button>
           </div>
@@ -507,28 +474,24 @@ export function TradeWalletVault({
 
       {/* 5. Locked encrypted vault unlock form */}
       {vault.status === "locked" && mode === "default" && (
-        <form onSubmit={handleUnlock} className="grid min-w-0 gap-2">
+        <form onSubmit={handleUnlock} className="grid min-w-0 gap-2.5 p-0.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-white">
-              <Lock size={15} weight="bold" className="shrink-0 text-accent" />
+            <span className={TITLE}>
+              <Sign art={LOCKED} />
               <span className="truncate">Unlock your wallet</span>
             </span>
             {vault.publicKey && (
-              <span className="shrink-0 font-mono text-[12px] text-white/60">{short(vault.publicKey, 4)}</span>
+              <span className={`${SHORT} shrink-0 text-white/75`}>{short(vault.publicKey, 4)}</span>
             )}
           </div>
           <Passcode value={passcode} onChange={typed(setPasscode)} label="Passcode" name="Trade wallet passcode" {...eye} />
           <Problem>{error}</Problem>
-          <div className="grid grid-cols-2 gap-2">
-            <button type="submit" disabled={busy !== null || disabled} className={MAIN_BUTTON}>
-              {busy === "unlocked" ? (
-                <CircleNotch size={14} weight="bold" className="animate-spin" />
-              ) : (
-                <LockOpen size={14} weight="bold" />
-              )}
+          <div className="grid grid-cols-2 gap-2.5">
+            <button type="submit" aria-busy={busy === "unlocked"} disabled={busy !== null || disabled} className={MAIN}>
+              {busy === "unlocked" && <Drops className="h-[18px]" />}
               {busy === "unlocked" ? "Unlocking…" : "Unlock"}
             </button>
-            {copyBackup(SIDE_BUTTON)}
+            {copyBackup(SIDE)}
           </div>
           <Note>Lost the passcode? Import the private key of this wallet and set a new one.</Note>
         </form>
@@ -536,18 +499,18 @@ export function TradeWalletVault({
 
       {/* 6. Unlocked encrypted vault controls */}
       {vault.status === "unlocked" && mode === "default" && (
-        <div className="grid min-w-0 gap-2">
+        <div className="grid min-w-0 gap-2.5 p-0.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-up">
-              <LockOpen size={15} weight="bold" className="shrink-0" />
+            <span className={TITLE}>
+              <Sign art={OPENED} />
               <span className="truncate">Unlocked</span>
             </span>
             {vault.publicKey && (
-              <span className="shrink-0 font-mono text-[12px] text-white/65">{short(vault.publicKey, 4)}</span>
+              <span className={`${SHORT} shrink-0 text-white/75`}>{short(vault.publicKey, 4)}</span>
             )}
           </div>
           <Problem>{error}</Problem>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
               disabled={disabled}
@@ -555,12 +518,12 @@ export function TradeWalletVault({
                 lockTradeWallet();
                 clearForms();
               }}
-              className={SIDE_BUTTON}
+              className={SIDE}
             >
-              <Lock size={14} weight="bold" className="shrink-0" />
+              <Pixels art={LOCKED} className="size-[18px] shrink-0" />
               <span className="truncate">Lock wallet</span>
             </button>
-            {copyBackup(SIDE_BUTTON)}
+            {copyBackup(SIDE)}
           </div>
           <Note>{PASSCODE_LOSS_WARNING}</Note>
         </div>
@@ -568,9 +531,9 @@ export function TradeWalletVault({
 
       {/* 7. Create encrypted wallet (shown when empty or when user explicitly adds a new wallet) */}
       {((vault.status === "empty" && mode === "default") || mode === "create") && (
-        <form onSubmit={handleCreate} className="grid min-w-0 gap-2">
-          <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-white">
-            <Key size={15} weight="bold" className="shrink-0 text-up" />
+        <form onSubmit={handleCreate} className="grid min-w-0 gap-2.5 p-0.5">
+          <span className={TITLE}>
+            <Sign art={SECRET} />
             <span className="truncate">{hasEncryptedVault ? "Add a wallet" : "Create your wallet"}</span>
           </span>
           <Note>
@@ -596,18 +559,14 @@ export function TradeWalletVault({
           />
           <Note>{PASSCODE_LOSS_WARNING}</Note>
           <Problem>{error}</Problem>
-          <div className={mode === "create" ? "grid grid-cols-2 gap-2" : "grid"}>
+          <div className={mode === "create" ? "grid grid-cols-2 gap-2.5" : "grid"}>
             {mode === "create" && (
-              <button type="button" onClick={() => show("default")} className={SIDE_BUTTON}>
+              <button type="button" onClick={() => show("default")} className={SIDE}>
                 Back
               </button>
             )}
-            <button type="submit" disabled={busy !== null || disabled} className={MAIN_BUTTON}>
-              {busy === "created" ? (
-                <CircleNotch size={15} weight="bold" className="animate-spin" />
-              ) : (
-                <Lock size={15} weight="bold" />
-              )}
+            <button type="submit" aria-busy={busy === "created"} disabled={busy !== null || disabled} className={MAIN}>
+              {busy === "created" && <Drops className="h-[18px]" />}
               {busy === "created" ? "Creating…" : "Create wallet"}
             </button>
           </div>
@@ -616,10 +575,10 @@ export function TradeWalletVault({
 
       {/* 8. Import encrypted backup JSON or raw private key */}
       {mode === "import" && (
-        <form onSubmit={handleImport} className="grid min-w-0 gap-2">
-          <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-white">
-            <DownloadSimple size={15} weight="bold" className="shrink-0 text-accent" />
-            <span className="truncate">Import a backup or a private key</span>
+        <form onSubmit={handleImport} className="grid min-w-0 gap-2.5 p-0.5">
+          <span className={TITLE}>
+            <Sign art={INTO} />
+            <span className="truncate max-sm:text-[21px]">Import a backup or a private key</span>
           </span>
           {hasEncryptedVault && <Note>Your other wallets stay as they are.</Note>}
           <div className="relative min-w-0">
@@ -631,15 +590,15 @@ export function TradeWalletVault({
               aria-label="Backup or private key"
               autoComplete="off"
               spellCheck={false}
-              className="h-10 w-full min-w-0 rounded-[9px] border border-white/15 bg-ink pl-3 pr-10 font-mono text-[12px] text-bone outline-none placeholder:font-sans placeholder:text-white/45 focus:border-accent"
+              className={`${LETTERS} pr-12`}
             />
             <button
               type="button"
               onClick={() => setShowImportSecret((prev) => !prev)}
               aria-label={showImportSecret ? "Hide key input" : "Show key input"}
-              className="absolute right-1.5 top-1/2 grid size-7 -translate-y-1/2 place-items-center text-white/60 hover:text-white"
+              className={LOOK}
             >
-              {showImportSecret ? <EyeSlash size={15} /> : <Eye size={15} />}
+              <Pixels art={showImportSecret ? SHUT : EYE} className="w-[24px]" />
             </button>
           </div>
           {backup && (
@@ -667,12 +626,12 @@ export function TradeWalletVault({
             />
           )}
           <Problem>{error}</Problem>
-          <div className="grid grid-cols-2 gap-2">
-            <button type="button" onClick={() => show("default")} className={SIDE_BUTTON}>
+          <div className="grid grid-cols-2 gap-2.5">
+            <button type="button" onClick={() => show("default")} className={SIDE}>
               Back
             </button>
-            <button type="submit" disabled={busy !== null || disabled} className={MAIN_BUTTON}>
-              {busy === "imported" && <CircleNotch size={14} weight="bold" className="animate-spin" />}
+            <button type="submit" aria-busy={busy === "imported"} disabled={busy !== null || disabled} className={MAIN}>
+              {busy === "imported" && <Drops className="h-[18px]" />}
               {busy === "imported" ? "Importing…" : "Import & unlock"}
             </button>
           </div>
@@ -680,37 +639,36 @@ export function TradeWalletVault({
       )}
 
       {/* 9. Where the wallets are, and how to add one */}
-      <div className="min-w-0 border-t border-white/10 pt-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-          <span className="inline-flex min-w-0 items-center gap-1.5 text-white/75">
-            <Globe size={14} weight="bold" aria-hidden className="shrink-0 text-white/55" />
+      <div className="min-w-0 border-t-2 border-[#4d0d1a] pt-1.5">
+        <div className={`${SHORT} flex flex-wrap items-center justify-between gap-x-3`}>
+          <span className="inline-flex min-h-8 min-w-0 items-center gap-2 text-white/75">
             <span>Saved on</span>
-            <span className="truncate font-mono text-[12px] text-bone">{originHost}</span>
+            <span className="truncate text-white">{originHost}</span>
           </span>
           {!unreadable && (
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-4">
               {hasEncryptedVault && (
                 <button
                   type="button"
                   onClick={() => show(mode === "create" ? "default" : "create")}
-                  className="inline-flex items-center gap-1 font-semibold text-white/80 transition-colors hover:text-white"
+                  className="inline-flex min-h-8 items-center gap-2 text-white/85 transition-colors hover:text-white"
                 >
-                  <Plus size={12} weight="bold" aria-hidden />
+                  {mode !== "create" && <Pixels art={MORE} className="size-[13px]" />}
                   {mode === "create" ? "Close new" : "New wallet"}
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => show(mode === "import" ? "default" : "import")}
-                className="font-semibold text-accent transition-colors hover:text-white"
+                className="min-h-8 text-accent transition-colors hover:text-white"
               >
                 {mode === "import" ? "Close import" : "Import"}
               </button>
             </div>
           )}
         </div>
-        <p className="mt-1 whitespace-normal break-words text-[12px] leading-snug text-white/55">
-          Only here, in this browser. To use a wallet on <span className="font-mono text-white/75">{peerOrigin}</span> or on
+        <p className={`${TEXT} mt-1`}>
+          Only here, in this browser. To use a wallet on <span className="text-white">{peerOrigin}</span> or on
           another device, copy its backup and import it there.
         </p>
       </div>

@@ -5,8 +5,7 @@ import { DOWN, PURSE } from "@/lib/glyphs";
 import type { Token } from "@/lib/token";
 import { Pixels } from "../Pixels";
 import { clean } from "../trade/Amount";
-import { Picker, TokenFace } from "../trade/TokenPicker";
-import { Window } from "../Window";
+import { TokenFace, TokenWindow } from "../trade/TokenPicker";
 import { KEY, WORDS } from "./Key";
 
 /** Large as long as it fits: a long amount gets smaller, so that all of it can be read. */
@@ -73,14 +72,7 @@ function TokenKey({ token, onPick, label }: { token: Token | null; onPick: (toke
         <span className="max-w-[7ch] truncate sm:max-w-[9ch]">{token?.symbol ?? "Choose"}</span>
         <Pixels art={DOWN} className="h-[10px] w-[14px] shrink-0" />
       </button>
-      <Window open={open} onClose={() => setOpen(false)} title="Choose a token">
-        <Picker
-          onPick={(picked) => {
-            onPick(picked);
-            setOpen(false);
-          }}
-        />
-      </Window>
+      <TokenWindow open={open} onClose={() => setOpen(false)} onPick={onPick} />
     </>
   );
 }
