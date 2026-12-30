@@ -327,6 +327,63 @@ test "without its folder a market goes on, and has its coins again once that is 
     }
 }
 
+/// The answer to a question about mints: how many there are of each, `None` if the chain does not know it.
+priv fn cold_told(ask: Ask, supplies: [Option<u64>]) -> Answer {
+    let s = Store.new(std.crypto.SipKey.from_bytes([5; 16]))
+    let accounts: Vec<Option<Account>> = []
+    let grades: Vec<u8> = []
+    for i in 0..ask.keys.len() {
+        if supplies[i] is .Some(many) { put_spl_mint(mut s, ask.keys[i], many, 6) }
+        accounts.push(if s.account(ask.keys[i]) is .Some(a) { .Some(a.clone()) } else { .None })
+        grades.push(GRADE_EXACT)
+    }
+    Answer { slot: 900, keys: ask.keys.clone(), accounts: move accounts, grades: move grades, from: 900 }
+}
+
+test "the mints of coins on the disk are asked how many there are, and a coin that never was leaves" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("counted")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        let mints: Vec<Key> = []
+        for n in 1u64..4 { mints.push(cold_coin_of(mut l, n, who(2))) }
+        cold_wait(mut l)
+        files.flush(mut l.market)?
+        assert l.market.coins.len() == 0 && l.market.cold.len() == 3 && l.market.makers.get_cloned(who(2)) == .Some((3, 0))
+        l.bank.store.remove(curve_of(mints[2]))
+        l.bank.store.remove(purse_of(curve_of(mints[2]), mints[2], TOKEN_2022))
+        // Everything is done that anybody waits for.
+        l.fill.phase = .Run
+        l.fill.caught = true
+        l.fill.at = 1_000
+        let .Some(ask) = l.side_next() else { assert false; return }
+        assert ask.keys.len() == 3 && l.side_next() is .None
+        // Of the first one there are as many as it says, of the second one twice as many, and the chain has never had the third.
+        let supplies: Vec<Option<u64>> = []
+        for one in ask.keys { supplies.push(if one == mints[0] { .Some(1_000_000_000_000_000) } else if one == mints[1] { .Some(2_000_000_000_000_000) } else { .None }) }
+        l.side_back(cold_told(ask, supplies))
+        assert l.market.cold.has(mints[0]) && !l.market.cold.has(mints[1]) && !l.bank.store.knows(mints[1])
+        assert l.market.coins[l.market.find(mints[1]) ?? 0].supply == 2_000_000_000_000_000
+        assert l.market.find(mints[2]) is .Some(_) && l.market.unmade == 0
+        let .Some(more) = l.side_next() else { assert false; return }
+        assert holds(more.keys, mints[2]) && holds(more.keys, curve_of(mints[2])) && !holds(more.keys, mints[1])
+        let nothing: Vec<Option<u64>> = []
+        for _ in more.keys { nothing.push(.None) }
+        l.side_back(cold_told(more, nothing))
+        assert l.market.find(mints[2]) is .None && l.market.unmade == 1 && l.market.count() == 2 && l.market.makers.get_cloned(who(2)) == .Some((2, 0))
+        // The one that came back goes away again with the right number. Neither of them is asked once more.
+        l.market.now += COLD_ASKED + COLD_EVERY
+        l.market.chill()
+        assert l.market.cold.len() == 2 && l.market.coins.len() == 0
+        l.fill.counted = 0
+        assert l.side_next() is .None
+        let .Some(place) = l.market.place_of(mints[1]) else { assert false; return }
+        assert l.market.coins[place].supply == 2_000_000_000_000_000
+    }
+}
+
 test "what a coin on the disk costs is said to be of now only if no block has been missing since" {
     provide { std.sys.Host } {
         for missing in [false, true] {

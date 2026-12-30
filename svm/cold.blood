@@ -31,11 +31,13 @@ priv const COLD_LINE_LEAST: u64 = 95
 /// A wallet's first SOL: `SAVE_FUNDER_BYTES`, and which one before it came from the same wallet.
 pub const COLD_FUNDER_BYTES: u64 = 88
 
-/// What the marks of a line say: what the coin trades against, whether it is in a pool, and whether it has no curve.
+/// What the marks of a line say: what the coin trades against, whether it is in a pool, whether it has no curve, and whether its mint has told how many
+/// there are of it.
 priv const COLD_IN_SOL: u8 = 1
 priv const COLD_IN_USDC: u8 = 2
 priv const COLD_BONDED: u8 = 4
 priv const COLD_NO_CURVE: u8 = 8
+priv const COLD_COUNTED: u8 = 16
 
 /// What is known of a coin that lies on the disk.
 @derive(Copy)
@@ -379,6 +381,41 @@ priv fn Market.take_out(mut m: Market, place: u64) -> Option<Coin> {
     .Some(move gone)
 }
 
+/// Up to `most` coins on the disk whose mints have not told how many there are of each, from line `from` on.
+pub fn Market.uncounted(m: Market, mut from: u64, most: u64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    while from < m.cold.lines.len() && out.len() < most {
+        if m.cold.lines[from].marks & COLD_COUNTED == 0 && m.cold.counts(from) { out.push(m.cold.lines[from].mint) }
+        from += 1
+    }
+    out
+}
+
+/// The mint of a coin on the disk says how many there are of it. The coin comes back if it knows another number, and goes away again with this one.
+pub fn Market.count_cold(mut m: Market, mint: Key, supply: u64) {
+    let .Some(at) = m.cold.index.get_cloned(mint) else { return }
+    let line = m.cold.lines[at.to_u64()]
+    let had: Option<u64> = if m.cold.read(line) is .Some(raw) { if cold_coin(raw, m.secret, m.keeps()) is .Some(c) { .Some(c.supply) } else { .None } } else { .None }
+    if had == .Some(supply) { m.cold.lines[at.to_u64()].marks = line.marks | COLD_COUNTED; return }
+    if m.fetch(at.to_u64(), false) is .Some(place) { m.coins[place].supply = supply; m.coins[place].counted = true }
+}
+
+/// Whether the chain knows nothing of a coin that we have: it was made in a transaction that failed there, or in a block that was dropped.
+pub fn Market.never_was(m: Market, store: Store, place: u64) -> bool {
+    if m.coins[place].parts.len() == 0 || !store.gone(m.coins[place].mint) { return false }
+    for one in m.coins[place].parts { if !store.gone(one) { return false } }
+    true
+}
+
+/// Such a coin leaves as if it had never been here. Not if they are too many: then it is the server that has lost something.
+pub fn Market.forget(mut m: Market, place: u64) {
+    if m.unmade * 20 > m.coins.len() + 1_000 { return }
+    let .Some(c) = m.take_out(place) else { return }
+    m.unmade += 1
+    let .Some(had) = m.makers.get_cloned(c.maker) else { return }
+    if had.0 > 1 { m.makers.insert(c.maker, (had.0 - 1, had.1)) } else { let _ = m.makers.remove(c.maker) }
+}
+
 /// Puts one coin away.
 priv fn Market.put_away(mut m: Market, place: u64) {
     let (known_at, known_slot) = m.true_at(place)
@@ -404,6 +441,7 @@ priv fn Market.put_away(mut m: Market, place: u64) {
     let pool: u32 = 0
     if c.pool is .Some(one) { marks = marks | COLD_BONDED; pool = cold_piece(one) }
     if c.curve == SYSTEM { marks = marks | COLD_NO_CURVE }
+    if c.counted { marks = marks | COLD_COUNTED }
     let worth = (c.price * (c.supply.to_f64() / c.small)).to_f32()
     let last = m.cold.files.len() - 1
     let line = ColdLine {
@@ -555,12 +593,12 @@ priv fn Market.warm_met(mut m: Market, who: Key) {
 
 priv fn Market.warm_lines(mut m: Market, list: [u64]) { for at in list { if m.cold.counts(at) { let _ = m.fetch(at, true) } } }
 
-/// For the state page: how many coins are in memory and how many on the disk, how many bytes lie there, how many wait to be written, and how many coins
-/// have gone and come back.
+/// For the state page: how many coins are in memory and how many on the disk, how many bytes lie there, how many wait to be written, how many coins have
+/// gone and come back, and how many have left for good because the chain has never had them.
 pub fn Market.cold_text(m: Market) -> str {
     let bytes: u64 = 0
     for i in 0..m.cold.files.len() { bytes += m.cold.files[i].coins + m.cold.files[i].lines + m.cold.files[i].funders }
-    ",\"warm\":${m.coins.len()},\"cold\":${m.cold.len()},\"coldBytes\":$bytes,\"coldWaits\":${m.cold.waits()},\"coldAway\":${m.cold.away},\"coldBack\":${m.cold.back},\"coldLost\":${m.cold.lost}"
+    ",\"warm\":${m.coins.len()},\"cold\":${m.cold.len()},\"coldBytes\":$bytes,\"coldWaits\":${m.cold.waits()},\"coldAway\":${m.cold.away},\"coldBack\":${m.cold.back},\"coldLost\":${m.cold.lost},\"unmade\":${m.unmade}"
 }
 
 /// Everything about the files has been read. Lines that do not count any more are forgotten, and so are those about coins that are in memory.

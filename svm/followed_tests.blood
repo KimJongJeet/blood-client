@@ -373,6 +373,23 @@ test "a coin has as many as its mint says, also when nobody trades it any more" 
     let next = calm_live()
     assert next.load_market(l.market.snapshot())
     assert next.market.coins[next.market.find(mint) ?? 0].supply == 952_688_505_000_000
+
+    // One whose price was read before the first block ran is followed at once. Its mint is asked for as soon as there is time.
+    put_curve(mut next.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, false)
+    next.fill.phase = .Run
+    next.fill.caught = true
+    next.fill.at = 10_000
+    let place = next.market.find(mint) ?? 0
+    assert next.confirm(place) && next.market.coins[place].followed && !next.market.coins[place].counted
+    let .Some(ask) = next.side_next() else { assert false; return }
+    assert ask.keys.len() == 1 && ask.keys[0] == mint
+    let told = Store.new(std.crypto.SipKey.from_bytes([5; 16]))
+    put_spl_mint(mut told, mint, 2_000_000_000_000_000, 6)
+    let is: Option<Account> = if told.account(mint) is .Some(a) { .Some(a.clone()) } else { .None }
+    next.side_back(Answer { slot: 9_990, keys: ask.keys.clone(), accounts: [move is], grades: [GRADE_EXACT], from: 9_990 })
+    assert next.market.coins[place].supply == 2_000_000_000_000_000 && next.market.coins[place].counted
+    next.fill.listed = false
+    assert next.side_next() is .None
 }
 
 test "a coin that is paid with another one is reckoned in the units of that one" {

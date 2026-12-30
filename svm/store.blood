@@ -220,6 +220,12 @@ pub fn Store.touched(s: Store, key: Key) -> u64 {
     if place == NO_PLACE { 0 } else { s.kept[place].touched }
 }
 
+/// Whether the chain itself has said that there is no such account, and nobody has written to it since.
+pub fn Store.gone(s: Store, key: Key) -> bool {
+    let place = s.place(key)
+    place != NO_PLACE && s.kept[place].account.lamports == 0 && s.sure(key) && s.kept[place].proven > 0 && s.kept[place].touched <= s.kept[place].proven
+}
+
 /// Blocks are missing: whatever somebody may write to can be another one by now. What is pinned stays, the programs and settings.
 pub fn Store.spoil_all(mut s: Store) { for i in 0..s.kept.len() { if s.kept[i].used != FOREVER { s.kept[i].stale = true } } }
 

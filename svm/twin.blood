@@ -270,7 +270,11 @@ pub fn Live.compare(mut l: Live, one: Key, move told: Option<Account>, from: u64
     if place == NO_PLACE || from > l.fill.at || l.bank.store.kept[place].touched > from || (l.fill.voters.get_cloned(one) ?? 0) > from { return }
     let is = move told ?? nobody()
     l.bank.store.prove(one, from)
-    if same_account(l.bank.store.kept[place].account, is) { l.doubts.right += 1; return }
+    if same_account(l.bank.store.kept[place].account, is) {
+        l.doubts.right += 1
+        if is.lamports == 0 { l.let_go(one) }
+        return
+    }
     l.doubts.wrong += 1
     l.fill.named += 1
     if l.fill.named <= 400 { l.fill.notes.push("the chain: ${difference(one, l.bank.store.kept[place], is)}") }

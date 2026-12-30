@@ -145,6 +145,8 @@ pub struct Coin {
     /// When somebody has last asked for it while it was not here, and which line of `Cold.lines` it has come back from.
     asked: u64 = 0
     line: u64 = NO_PLACE
+    /// Whether its mint has told how many there are of it.
+    counted: bool = false
 }
 
 pub struct Market {
@@ -177,6 +179,8 @@ pub struct Market {
     gaps: u64 = 0
     gap_from: u64 = 0
     gap_to: u64 = 0
+    /// How many coins have left because the chain has never had them.
+    unmade: u64 = 0
     /// External AMM pools (Raydium AMM v4, Raydium CPMM, Meteora DAMM v2).
     venues: Venues
     /// Live circular index of earliest SOL funders observed across every Solana block.
@@ -558,7 +562,7 @@ pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
     m.coins[place].open_at = 0
     m.coins[place].open_slot = 0
     // Somebody may have burnt some of them since we have heard of the coin.
-    if store.sure(m.coins[place].mint) && store.account(m.coins[place].mint) is .Some(a) { if a.is_coin() { m.coins[place].supply = std.bytes.load_u64_le(a.data, 36) } }
+    if store.sure(m.coins[place].mint) && store.account(m.coins[place].mint) is .Some(a) { if a.is_coin() { m.coins[place].supply = std.bytes.load_u64_le(a.data, 36); m.coins[place].counted = true } }
     let was = m.coins[place].price
     let gone = if m.coins[place].followed { m.coins[place].restate(is); false } else { m.coins[place].come_back(is, m.now) }
     // Accounts from before that price are no news.

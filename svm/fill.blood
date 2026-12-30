@@ -65,7 +65,7 @@ pub enum FillPhase {
 
 /// What a question is about.
 @derive(Copy, Eq)
-priv enum Aim { Look, Block, Start, Named, Side, Void }
+priv enum Aim { Look, Block, Start, Named, Side, Count, Void }
 
 /// A block that has not been run. `read`: whether its lookup tables were asked for, and everything else that it names. It runs when question `wait` is
 /// answered. `dark`: some of its lookup tables were not there, or too short, when it was read.
@@ -137,6 +137,8 @@ pub struct Fill {
     healed: u64 = 0
     coins: Vec<Key> = []
     listed: bool = false
+    /// Up to which line the mints of the coins on the disk have been asked how many there are.
+    counted: u64 = 0
     /// What there is to say in the log.
     notes: Vec<str> = []
     begun: u64 = 0
@@ -213,6 +215,7 @@ fn Live.start_over(mut l: Live, why: str) {
     l.fill.heal = []
     l.fill.coins = []
     l.fill.listed = false
+    l.fill.counted = 0
     l.fill.hole = .None
     l.fill.at = 0
     l.fill.base = 0
@@ -877,6 +880,13 @@ pub fn Live.side_next(mut l: Live) -> Option<Ask> {
         let .Some(one) = l.fill.check.try_pop() else { break }
         if l.bank.store.sure(one) && l.bank.store.touched(one) <= l.fill.newest && !l.fill.asked.contains(one) && !holds(keys, one) { keys.push(one) }
     }
+    if keys.len() == 0 && l.fill.caught && l.fill.coins.len() == 0 {
+        // There is time for the coins that nobody trades. Their mints do not come into the store.
+        let mints = l.market.uncounted(mut l.fill.counted, ASK_MOST)
+        if mints.len() == 0 { return .None }
+        l.fill.side.push(Errand { number: 0, aim: .Count, keys: mints.clone(), block: 0, until, coins: [] })
+        return .Some(Ask { keys: move mints, least: 0 })
+    }
     if keys.len() == 0 { return .None }
     for one in keys { if !l.fill.asked.contains(one) { l.fill.asked.insert(one, NO_PLACE) } }
     l.fill.side.push(Errand { number: 0, aim: .Side, keys: keys.clone(), block: 0, until, coins: move coins })
@@ -891,6 +901,7 @@ priv fn Live.side_unsent(mut l: Live) {
 /// Nobody has answered the question. Whatever it was about is asked for again.
 priv fn Live.side_lost(mut l: Live, errand: Errand) {
     l.fill.side_pause = std.perf.now_ns() + FILL_PAUSE_NS
+    if errand.aim == .Count { l.fill.counted = 0; return }
     for one in errand.keys {
         if l.fill.asked.get_cloned(one) == .Some(NO_PLACE) { let _ = l.fill.asked.remove(one) }
         if l.bank.store.knows(one) { l.bank.store.sick.push(one) } else { l.later(one) }
@@ -919,13 +930,15 @@ priv fn Live.pick_coins(mut l: Live, mut keys: Vec<Key>, mut coins: Vec<Key>) {
     if !l.fill.listed {
         l.fill.listed = true
         let order: Vec<(u64, u64)> = []
-        for i in 0..l.market.coins.len() { if !l.market.coins[i].followed && l.market.coins[i].parts.len() > 0 { order.push((l.market.coins[i].heard, i)) } }
+        for i in 0..l.market.coins.len() {
+            if l.market.coins[i].parts.len() > 0 && !(l.market.coins[i].followed && l.market.coins[i].counted) { order.push((l.market.coins[i].heard, i)) }
+        }
         order.sort_by(|a, b| std.Ord.cmp(a.0, b.0))
         for one in order { l.fill.coins.push(l.market.coins[one.1].mint) }
     }
     while l.fill.coins.len() > 0 {
         let .Some(place) = l.market.find(l.fill.coins[l.fill.coins.len() - 1]) else { let _ = l.fill.coins.try_pop(); continue }
-        if !l.market.coins[place].followed {
+        if !l.market.coins[place].followed || !l.market.coins[place].counted {
             let more: Vec<Key> = []
             for one in l.market.coins[place].parts { if !l.bank.store.knows(one) { more.push(one) } }
             for one in l.market.coins[place].sides { if !l.bank.store.knows(one) { more.push(one) } }
@@ -935,7 +948,7 @@ priv fn Live.pick_coins(mut l: Live, mut keys: Vec<Key>, mut coins: Vec<Key>) {
             if more.len() > 0 {
                 if !add_keys(mut keys, more) { return }
                 coins.push(l.market.coins[place].mint)
-            } else { let _ = l.confirm(place) }
+            } else if !l.confirm(place) { l.let_go(mint) }
         }
         let _ = l.fill.coins.try_pop()
     }
@@ -948,8 +961,22 @@ pub fn Live.side_back(mut l: Live, move answer: Answer) {
     if answer.slot == 0 || answer.accounts.len() != errand.keys.len() { l.side_lost(errand); return }
     let from = answer.since()
     l.fill.newest = std.num.max(l.fill.newest, from)
+    if errand.aim == .Count {
+        for i in 0..errand.keys.len() {
+            if answer.grade(i) != GRADE_EXACT { continue }
+            // One whose mint is not there comes back, and is asked for with all that belongs to it.
+            let supply: Option<u64> = if answer.accounts[i] is .Some(a) { if a.is_coin() { .Some(std.bytes.load_u64_le(a.data, 36)) } else { .None } } else { .None }
+            if supply is .Some(many) { l.market.count_cold(errand.keys[i], many) } else if l.market.place_of(errand.keys[i]) is .Some(place) {
+                let (at, slot) = l.market.true_at(place)
+                l.market.lose(place, slot, at)
+                l.look_at(errand.keys[i])
+            }
+        }
+        return
+    }
     l.lay_in(move answer, errand)
     for mint in errand.coins {
+        l.let_go(mint)
         if l.market.find(mint) is .Some(place) {
             // If it has moved to a pool in the meantime, that one is next.
             let more = !l.confirm(place) && for one in l.market.coins[place].parts { if !l.bank.store.knows(one) && !l.fill.absent.contains(one) { break true } } else { false }
@@ -967,6 +994,12 @@ pub fn Live.side_back(mut l: Live, move answer: Answer) {
             break
         }
     }
+}
+
+/// Forgets the coin that an account belongs to if the chain has said by now that there never was one.
+fn Live.let_go(mut l: Live, one: Key) {
+    let place = l.market.find(one) ?? (l.market.place_by(l.bank.store, one) ?? NO_PLACE)
+    if place != NO_PLACE && l.market.never_was(l.bank.store, place) { l.market.forget(place) }
 }
 
 /// Somebody looks at a coin that we have. If we do not know its price, it is the next that we ask for.
