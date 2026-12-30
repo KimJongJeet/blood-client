@@ -2241,15 +2241,11 @@ pub fn build_tier2_account_proof_json(
     }
     note_epoch(&mut unverified, epoch_bls, slot);
 
-    // Serialize `rentEpoch` as a canonical decimal string when > JS `Number.MAX_SAFE_INTEGER`
-    // (such as Solana's rent-exempt `u64::MAX = 18446744073709551615`) so browser/Node JSON.parse
-    // never loses precision during `BLOOD_ACCOUNT_STATE_V2` reconstruction.
+    // A canonical decimal string when > JS `Number.MAX_SAFE_INTEGER` (such as Solana's rent-exempt
+    // `u64::MAX = 18446744073709551615`, or the lamports of a wallet with more than 9,007,199 SOL) so
+    // browser/Node JSON.parse never loses precision during `BLOOD_ACCOUNT_STATE_V2` reconstruction.
     const JS_MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
-    let rent_epoch_json = if rent_epoch > JS_MAX_SAFE_INT {
-        json!(rent_epoch.to_string())
-    } else {
-        json!(rent_epoch)
-    };
+    let safe_u64 = |n: u64| if n > JS_MAX_SAFE_INT { json!(n.to_string()) } else { json!(n) };
 
     json!({
         "proofVersion": PROOF_VERSION_V2,
@@ -2258,10 +2254,10 @@ pub fn build_tier2_account_proof_json(
         "pubkey": encode_pubkey(pubkey),
         "slot": slot,
         "exists": exists,
-        "lamports": lamports,
+        "lamports": safe_u64(lamports),
         "owner": owner,
         "executable": executable,
-        "rentEpoch": rent_epoch_json,
+        "rentEpoch": safe_u64(rent_epoch),
         "space": space,
         "dataSha256": data_sha256.map(|h| encode_pubkey(&h)),
         "accountSlot": account_slot,

@@ -6824,6 +6824,124 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         mock_srv.abort();
     }
 
+    /// What the proof routes serve has to hold in the verifier that visitors use, so it is kept in the file
+    /// that `packages/verify/verify.test.ts` checks. With `UPDATE_PROOF_FIXTURE=1` this test writes it anew.
+    #[tokio::test]
+    async fn the_served_proofs_are_the_ones_that_the_verifier_checks() {
+        use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
+        use crate::proof::encode_block_shred_leaves_payload;
+        use crate::proof::tests::{parent_block, real_block};
+
+        let (base, state, _dir) = spawn_test_server("").await;
+        let db = &state.db;
+        let slot = 487_000_001;
+        let epoch = slot / 432_000;
+        let single: [u8; 64] = std::array::from_fn(|i| i as u8 * 3 + 1);
+        let split: [u8; 64] = std::array::from_fn(|i| i as u8 * 2 + 5);
+        let seed = [0x77; 32];
+        let parent = parent_block(&seed, slot - 1);
+        let (record, shreds) = real_block(&seed, slot, &parent, &single, &split);
+        db.put_block_proof(&parent).unwrap();
+        db.put_block_proof(&record).unwrap();
+        db.put_block_shred_leaves(slot, &encode_block_shred_leaves_payload(&shreds))
+            .unwrap();
+
+        let validators = [
+            ([0xA1; 32], record.leader, 70_000_000_000, Some([0x99; 48])),
+            ([0xA2; 32], [0xB2; 32], 90_000_000_000, None),
+        ]
+        .map(|(vote_pubkey, node_pubkey, stake, bls_pubkey)| VoteAccountStake {
+            vote_pubkey,
+            node_pubkey,
+            stake,
+            bls_pubkey,
+        });
+        let stakes: Vec<_> = validators
+            .iter()
+            .map(|v| (v.vote_pubkey, v.node_pubkey, v.stake))
+            .collect();
+        db.put_epoch_vote_stakes(epoch, &stakes).unwrap();
+        state.schedule.set_active_bls_set(collect_epoch_bls_validators(epoch, &validators));
+
+        let (alice, nobody) = ([0x19u8; 32], [0x1Au8; 32]);
+        let tx = |signature: [u8; 64], tx_index| StoredTx {
+            signature,
+            slot,
+            tx_index,
+            block_time: 1_798_000_000,
+            fee: 5_000,
+            err: None,
+            exec_verified: true,
+            signers: vec![alice],
+            writable: vec![alice],
+            programs: vec![SYSTEM_PROGRAM_ID],
+            raw: vec![1, 2, 3],
+        };
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot,
+                blockhash: encode_pubkey(&record.last_blockhash),
+                parent_slot: slot - 1,
+                block_time: 1_798_000_000,
+                tx_count: 2,
+                signatures: vec![encode_signature(&split), encode_signature(&single)],
+            },
+            &[tx(split, 0), tx(single, 1)],
+        )
+        .unwrap();
+        db.put_account(
+            &alice,
+            &StoredAccount {
+                slot,
+                // More than a JavaScript number can hold.
+                lamports: 12_345_678_901_234_567,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: u64::MAX,
+                sure: true,
+                stale: false,
+                data: vec![7; 40],
+            },
+        )
+        .unwrap();
+        complete_snapshot(db, slot);
+
+        let mut served = serde_json::Map::new();
+        for (name, path) in [
+            ("epoch", "epoch".to_string()),
+            ("block", "block/latest".to_string()),
+            ("transaction", format!("tx/{}", encode_signature(&single))),
+            ("splitTransaction", format!("tx/{}", encode_signature(&split))),
+            ("account", format!("account/{}", encode_pubkey(&alice))),
+            ("noAccount", format!("account/{}", encode_pubkey(&nobody))),
+        ] {
+            let resp = reqwest::get(format!("{base}/v1/proof/{path}")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{name}");
+            served.insert(name.to_string(), resp.json().await.unwrap());
+        }
+
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../packages/verify/fixtures/served-proofs.json"
+        );
+        if std::env::var_os("UPDATE_PROOF_FIXTURE").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(file).parent().unwrap()).unwrap();
+            let text = serde_json::to_string_pretty(&served).unwrap();
+            std::fs::write(file, text + "\n").unwrap();
+        }
+        let mut kept = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        // The key of the test server and the time are new in every run.
+        for proofs in [&mut served, &mut kept] {
+            proofs["epoch"]["attestationPubkey"].take();
+            for name in ["account", "noAccount"] {
+                for field in ["attestationPubkey", "timestampMs", "payloadHash", "signature"] {
+                    assert!(!proofs[name]["receipt"][field].take().is_null(), "{name} {field}");
+                }
+            }
+        }
+        assert_eq!(served, kept, "write the file anew and run the tests of packages/verify");
+    }
+
     #[tokio::test]
     async fn per_ip_rate_limiter_enforces_429_and_exempts_loopback() {
         let dir = tempdir().unwrap();

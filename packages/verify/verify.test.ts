@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import {
   BLOOD_MAINNET_ATTESTATION_PUBKEY,
@@ -1127,4 +1128,38 @@ test("CROSS-LANGUAGE PARITY: BLOOD_ACCOUNT_STATE_V2 and BLOOD_PROOF_RECEIPT_V2 m
     encodeHex(await sha256(receiptBytes)),
     "61e805d7cad0e707af112381ef70a3a6fb0c76326ba8d99c0e3fc170bdb19182",
   );
+});
+
+test("CROSS-LANGUAGE PROOFS: what state/src/http.rs serves at /v1/proof/* holds with the served authorities pinned", async () => {
+  const file = new URL("./fixtures/served-proofs.json", import.meta.url);
+  const { epoch, ...proofs } = JSON.parse(await readFile(file, "utf8"));
+  const trustedLeaders: string[] = epoch.validators.map((v: { nodePubkey: string }) => v.nodePubkey);
+  const trustedAttestationPubkeys = [epoch.attestationPubkey];
+  assert.deepEqual(Object.keys(proofs), [
+    "account",
+    "block",
+    "noAccount",
+    "splitTransaction",
+    "transaction",
+  ]);
+
+  for (const [name, proof] of Object.entries<BloodProofBundle>(proofs)) {
+    const verdict = await verifyBloodProof(proof, { trustedLeaders, trustedAttestationPubkeys });
+    assert.deepEqual(verdict.checks.filter((c) => !c.ok), [], name);
+    assert.equal(verdict.valid, true, name);
+    assert.equal(verdict.trustLevel, "trusted_pinned", name);
+
+    // Pinned to everybody but the leader of the slot, it is refused.
+    const others = trustedLeaders.filter((key) => key !== (proof.l1BlockAnchor ?? proof).leader);
+    assert.equal(others.length, trustedLeaders.length - 1, name);
+    const refused = await verifyBloodProof(proof, {
+      trustedLeaders: others,
+      trustedAttestationPubkeys,
+    });
+    assert.equal(refused.valid, false, name);
+    assert.equal(refused.trustLevel, "untrusted_rejected", name);
+  }
+  assert.equal(proofs.splitTransaction.txShredLeaves.length, 2);
+  assert.equal(proofs.account.lamports, "12345678901234567");
+  assert.equal(proofs.noAccount.exists, false);
 });
