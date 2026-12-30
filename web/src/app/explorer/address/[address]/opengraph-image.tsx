@@ -9,7 +9,7 @@ const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const STATS = [
   { value: "772M", label: "Owner-Token Index", accent: false },
   { value: "303M+", label: "Signatures", accent: false },
-  { value: "0", label: "External RPC", accent: true },
+  { value: "1.25B", label: "Blood-first NVMe", accent: true },
 ] as const;
 
 function sanitizeAddress(raw: string | undefined): {

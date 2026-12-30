@@ -134,6 +134,9 @@ pub struct StoredAccount {
     pub data: Vec<u8>,
 }
 
+/// Alias for [`StoredAccount`] used by pre-state undo ring APIs.
+pub type AccountRow = StoredAccount;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerTokenEntry {
     pub token_account: [u8; 32],
@@ -153,7 +156,7 @@ pub struct StoredBlock {
     pub signatures: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredTx {
     #[serde(with = "serde_sig64")]
     pub signature: [u8; 64],
@@ -166,6 +169,333 @@ pub struct StoredTx {
     pub writable: Vec<[u8; 32]>,
     pub programs: Vec<[u8; 32]>,
     pub raw: Vec<u8>,
+    #[serde(default)]
+    pub exec_verified: bool,
+}
+
+/// Legacy V1 layout of [`StoredTx`] (without trailing `exec_verified` flag) used for
+/// strict exact-length backwards-compatible binary decoding of existing `CF_TXS` rows.
+#[derive(Deserialize)]
+struct StoredTxV1 {
+    #[serde(with = "serde_sig64")]
+    signature: [u8; 64],
+    slot: u64,
+    tx_index: u32,
+    block_time: i64,
+    fee: u64,
+    err: Option<String>,
+    signers: Vec<[u8; 32]>,
+    writable: Vec<[u8; 32]>,
+    programs: Vec<[u8; 32]>,
+    raw: Vec<u8>,
+}
+
+impl From<StoredTxV1> for StoredTx {
+    fn from(v1: StoredTxV1) -> Self {
+        Self {
+            signature: v1.signature,
+            slot: v1.slot,
+            tx_index: v1.tx_index,
+            block_time: v1.block_time,
+            fee: v1.fee,
+            err: v1.err,
+            signers: v1.signers,
+            writable: v1.writable,
+            programs: v1.programs,
+            raw: v1.raw,
+            exec_verified: false,
+        }
+    }
+}
+
+/// Decodes a bincode-serialized [`StoredTx`] from `CF_TXS`, supporting both current V2 rows
+/// (with trailing `exec_verified: bool`) and legacy V1 rows (without trailing flag, decoding
+/// cleanly with `exec_verified = false` only when the byte length matches V1 exactly).
+pub fn decode_stored_tx(raw: &[u8]) -> Result<StoredTx, bincode::Error> {
+    #[derive(Deserialize)]
+    struct StoredTxV2Exact {
+        #[serde(with = "serde_sig64")]
+        signature: [u8; 64],
+        slot: u64,
+        tx_index: u32,
+        block_time: i64,
+        fee: u64,
+        err: Option<String>,
+        signers: Vec<[u8; 32]>,
+        writable: Vec<[u8; 32]>,
+        programs: Vec<[u8; 32]>,
+        raw: Vec<u8>,
+        exec_verified: bool,
+    }
+
+    match bincode::deserialize::<StoredTxV2Exact>(raw) {
+        Ok(v2) => Ok(StoredTx {
+            signature: v2.signature,
+            slot: v2.slot,
+            tx_index: v2.tx_index,
+            block_time: v2.block_time,
+            fee: v2.fee,
+            err: v2.err,
+            signers: v2.signers,
+            writable: v2.writable,
+            programs: v2.programs,
+            raw: v2.raw,
+            exec_verified: v2.exec_verified,
+        }),
+        Err(v2_err) => {
+            if let Ok(v1) = bincode::deserialize::<StoredTxV1>(raw) {
+                let expected_v1_len = bincode::serialized_size(&StoredTx {
+                    signature: v1.signature,
+                    slot: v1.slot,
+                    tx_index: v1.tx_index,
+                    block_time: v1.block_time,
+                    fee: v1.fee,
+                    err: v1.err.clone(),
+                    signers: v1.signers.clone(),
+                    writable: v1.writable.clone(),
+                    programs: v1.programs.clone(),
+                    raw: v1.raw.clone(),
+                    exec_verified: false,
+                })
+                .ok()
+                .and_then(|n| n.checked_sub(1));
+                if expected_v1_len == Some(raw.len() as u64) {
+                    return Ok(StoredTx::from(v1));
+                }
+            }
+            Err(v2_err)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredTx {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Signature,
+            Slot,
+            TxIndex,
+            BlockTime,
+            Fee,
+            Err,
+            Signers,
+            Writable,
+            Programs,
+            Raw,
+            ExecVerified,
+        }
+
+        struct Sig64Wrapper([u8; 64]);
+
+        impl<'de> Deserialize<'de> for Sig64Wrapper {
+            fn deserialize<D2>(d: D2) -> Result<Self, D2::Error>
+            where
+                D2: serde::Deserializer<'de>,
+            {
+                serde_sig64::deserialize(d).map(Sig64Wrapper)
+            }
+        }
+
+        struct StoredTxVisitor;
+
+        impl<'de> Visitor<'de> for StoredTxVisitor {
+            type Value = StoredTx;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct StoredTx")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let signature = seq
+                    .next_element::<Sig64Wrapper>()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?
+                    .0;
+                let slot = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let tx_index = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                let block_time = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+                let fee = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(4, &self))?;
+                let err = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(5, &self))?;
+                let signers = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(6, &self))?;
+                let writable = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(7, &self))?;
+                let programs = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(8, &self))?;
+                let raw = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(9, &self))?;
+                // Backwards compatibility for legacy 10-field bincode rows lacking trailing `exec_verified`.
+                let exec_verified = match seq.next_element::<bool>() {
+                    Ok(Some(v)) => v,
+                    Ok(None) => false,
+                    Err(e) => {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        if msg.contains("unexpected end of file")
+                            || msg.contains("failed to fill whole buffer")
+                            || msg.contains("eof")
+                        {
+                            false
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                Ok(StoredTx {
+                    signature,
+                    slot,
+                    tx_index,
+                    block_time,
+                    fee,
+                    err,
+                    signers,
+                    writable,
+                    programs,
+                    raw,
+                    exec_verified,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut signature = None;
+                let mut slot = None;
+                let mut tx_index = None;
+                let mut block_time = None;
+                let mut fee = None;
+                let mut err = None;
+                let mut signers = None;
+                let mut writable = None;
+                let mut programs = None;
+                let mut raw = None;
+                let mut exec_verified = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Signature => {
+                            if signature.is_some() {
+                                return Err(de::Error::duplicate_field("signature"));
+                            }
+                            signature = Some(map.next_value::<Sig64Wrapper>()?.0);
+                        }
+                        Field::Slot => {
+                            if slot.is_some() {
+                                return Err(de::Error::duplicate_field("slot"));
+                            }
+                            slot = Some(map.next_value()?);
+                        }
+                        Field::TxIndex => {
+                            if tx_index.is_some() {
+                                return Err(de::Error::duplicate_field("tx_index"));
+                            }
+                            tx_index = Some(map.next_value()?);
+                        }
+                        Field::BlockTime => {
+                            if block_time.is_some() {
+                                return Err(de::Error::duplicate_field("block_time"));
+                            }
+                            block_time = Some(map.next_value()?);
+                        }
+                        Field::Fee => {
+                            if fee.is_some() {
+                                return Err(de::Error::duplicate_field("fee"));
+                            }
+                            fee = Some(map.next_value()?);
+                        }
+                        Field::Err => {
+                            if err.is_some() {
+                                return Err(de::Error::duplicate_field("err"));
+                            }
+                            err = Some(map.next_value()?);
+                        }
+                        Field::Signers => {
+                            if signers.is_some() {
+                                return Err(de::Error::duplicate_field("signers"));
+                            }
+                            signers = Some(map.next_value()?);
+                        }
+                        Field::Writable => {
+                            if writable.is_some() {
+                                return Err(de::Error::duplicate_field("writable"));
+                            }
+                            writable = Some(map.next_value()?);
+                        }
+                        Field::Programs => {
+                            if programs.is_some() {
+                                return Err(de::Error::duplicate_field("programs"));
+                            }
+                            programs = Some(map.next_value()?);
+                        }
+                        Field::Raw => {
+                            if raw.is_some() {
+                                return Err(de::Error::duplicate_field("raw"));
+                            }
+                            raw = Some(map.next_value()?);
+                        }
+                        Field::ExecVerified => {
+                            if exec_verified.is_some() {
+                                return Err(de::Error::duplicate_field("exec_verified"));
+                            }
+                            exec_verified = Some(map.next_value()?);
+                        }
+                    }
+                }
+
+                Ok(StoredTx {
+                    signature: signature.ok_or_else(|| de::Error::missing_field("signature"))?,
+                    slot: slot.ok_or_else(|| de::Error::missing_field("slot"))?,
+                    tx_index: tx_index.ok_or_else(|| de::Error::missing_field("tx_index"))?,
+                    block_time: block_time.ok_or_else(|| de::Error::missing_field("block_time"))?,
+                    fee: fee.ok_or_else(|| de::Error::missing_field("fee"))?,
+                    err: err.ok_or_else(|| de::Error::missing_field("err"))?,
+                    signers: signers.ok_or_else(|| de::Error::missing_field("signers"))?,
+                    writable: writable.ok_or_else(|| de::Error::missing_field("writable"))?,
+                    programs: programs.ok_or_else(|| de::Error::missing_field("programs"))?,
+                    raw: raw.ok_or_else(|| de::Error::missing_field("raw"))?,
+                    exec_verified: exec_verified.unwrap_or(false),
+                })
+            }
+        }
+
+        const FIELDS: &[&str] = &[
+            "signature",
+            "slot",
+            "tx_index",
+            "block_time",
+            "fee",
+            "err",
+            "signers",
+            "writable",
+            "programs",
+            "raw",
+            "exec_verified",
+        ];
+        deserializer.deserialize_struct("StoredTx", FIELDS, StoredTxVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,14 +732,40 @@ mod tests {
             writable: vec![[1u8; 32], [2u8; 32]],
             programs: vec![SYSTEM_PROGRAM_ID],
             raw: vec![1, 2, 3, 4],
+            exec_verified: true,
         };
         let bin = bincode::serialize(&tx).expect("bincode serialize StoredTx");
         let tx_back: StoredTx = bincode::deserialize(&bin).expect("bincode deserialize StoredTx");
         assert_eq!(tx, tx_back);
+        assert_eq!(decode_stored_tx(&bin).expect("decode_stored_tx v2"), tx);
+
+        // Legacy V1 binary row (exact prefix without trailing `exec_verified` byte) must decode cleanly with `exec_verified = false`.
+        let legacy_bin = &bin[..bin.len() - 1];
+        let legacy_direct: StoredTx =
+            bincode::deserialize(legacy_bin).expect("bincode deserialize legacy StoredTx");
+        assert!(!legacy_direct.exec_verified);
+        assert_eq!(legacy_direct.signature, tx.signature);
+        assert_eq!(legacy_direct.slot, tx.slot);
+        assert_eq!(legacy_direct.raw, tx.raw);
+        let legacy_helper = decode_stored_tx(legacy_bin).expect("decode_stored_tx legacy v1");
+        assert_eq!(legacy_helper, legacy_direct);
+
+        // Corrupted trailing bool byte (e.g. 2) must be rejected cleanly.
+        let mut corrupt_bin = bin.clone();
+        *corrupt_bin.last_mut().unwrap() = 2;
+        assert!(decode_stored_tx(&corrupt_bin).is_err());
+        assert!(bincode::deserialize::<StoredTx>(&corrupt_bin).is_err());
 
         let js = serde_json::to_string(&tx).expect("json serialize StoredTx");
         let tx_js: StoredTx = serde_json::from_str(&js).expect("json deserialize StoredTx");
         assert_eq!(tx, tx_js);
+
+        // Legacy JSON missing `exec_verified` must default to `false`.
+        let mut js_val: serde_json::Value = serde_json::from_str(&js).unwrap();
+        js_val.as_object_mut().unwrap().remove("exec_verified");
+        let legacy_js: StoredTx = serde_json::from_value(js_val).expect("legacy json StoredTx");
+        assert!(!legacy_js.exec_verified);
+        assert_eq!(legacy_js.signature, tx.signature);
 
         let entry = AddrSigEntry {
             signature: sig,

@@ -13,7 +13,8 @@ const bytes = Red_Hat_Mono({ subsets: ["latin"], variable: "--font-bytes" });
 export const metadata: Metadata = {
   metadataBase: new URL("https://bloodclient.app"),
   title: "Blood Client",
-  description: "A Solana client written in Blood. It reads every block live, without an RPC.",
+  description:
+    "A Solana P2P client written in Blood. Direct UDP shreds, Blood-first NVMe state, and direct QUIC dispatch with upstream fallback.",
   openGraph: {
     siteName: "Blood Client",
     type: "website",

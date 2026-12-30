@@ -1,13 +1,13 @@
 {
   "engine": "Blood SVM (native blood build)",
   "sourceMode": "golden-protosol-suite",
-  "bloodSourcesHash": "8c5cf6965ba0d9a0",
+  "bloodSourcesHash": "61a2d93045b34029",
   "blake3FeatureId": "0xe994a4b8eeea84f4",
-  "timestamp": "2026-12-29T23:35:34.476Z",
+  "timestamp": "2026-12-30T07:06:18.491Z",
   "timingMs": {
-    "buildCheck": 98,
-    "bloodExecution": 452,
-    "total": 555
+    "buildCheck": 266,
+    "bloodExecution": 580,
+    "total": 861
   },
   "summary": {
     "total": 62,

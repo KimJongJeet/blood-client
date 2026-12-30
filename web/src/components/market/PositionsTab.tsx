@@ -197,7 +197,7 @@ export function PositionsTab({
               <Face sources={[market?.icon]} className="size-7 rounded-[7px]" />
               <span className="min-w-0 leading-[1.2]">
                 <span className="block truncate font-semibold text-bone">{ticker}</span>
-                <span className="block truncate text-[11.5px] text-white/50">
+                <span className="block truncate text-[12px] text-white/50">
                   {supplyShare !== null
                     ? `${supplyShare < 0.01 ? "<0.01%" : percent(supplyShare, false)} supply`
                     : position.tradeCount > 0
@@ -240,7 +240,7 @@ export function PositionsTab({
               >
                 <Quiet>{dollars(position.avgBuyCap)}</Quiet>
               </span>
-              <span className="mt-0.5 block truncate text-[11.5px] text-white/50">
+              <span className="mt-0.5 block truncate text-[12px] text-white/50">
                 {position.avgBuyPrice !== null ? <Price of={position.avgBuyPrice} /> : "-"}
               </span>
             </span>
@@ -401,7 +401,7 @@ function TwoLine({
       <span className={`flex min-w-0 items-center justify-end truncate font-semibold ${tone}`}>
         {top}
       </span>
-      <span className={`mt-0.5 block truncate text-[11.5px] ${bottomTone}`}>{bottom}</span>
+      <span className={`mt-0.5 block truncate text-[12px] ${bottomTone}`}>{bottom}</span>
     </span>
   );
 }

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  applyLeaderFallbacks,
   classifyExplorerQuery,
   explorerKindName,
   mergeTxDetail,
   parseRpcBlock,
   parseRpcTx,
+  parseSlotLeadersRange,
+  parseStateBlockDetail,
   parseSvmAddress,
   parseSvmBlock,
   parseSvmOverview,
@@ -692,4 +695,134 @@ test("parseSvmAddress parses exact svm/explorer.blood wallet, mint, and program 
 
   assert.equal(parseSvmAddress("not-an-address", {}), null);
   assert.equal(parseSvmAddress(WALLET_A, null), null);
+});
+
+test("Explorer leader resolution populates leader from /live (tuple, object, nested /v1/live), same-turn propagation, Prophet /v1/schedule, getSlotLeaders, and getBlock rewards", () => {
+  // 1. SVM overview blocks outside /live's 32-slot ring receive leaders from /live, same-4-slot turn,
+  //    Prophet /v1/schedule `upcoming`, and `getSlotLeaders` range.
+  //    Turns: 330_000_000..003 = turn 82_500_000; 330_000_004..007 = turn 82_500_001; 330_000_008..011 = turn 82_500_002
+  const svmOverview = {
+    at: 1_740_000_500,
+    sol: 155,
+    slot: 330_000_010,
+    blocks: [
+      [330_000_010, 330_000_009, 1_740_000_500, 120, 1000, 10, 10, 1500, 0, 5, 1, 0, BLOCK_HASH],
+      [330_000_009, 330_000_008, 1_740_000_499, 110, 950, 8, 8, 1400, 0, 4, 1, 0, BLOCK_HASH],
+      [330_000_006, 330_000_005, 1_740_000_496, 105, 900, 7, 7, 1300, 0, 3, 1, 0, BLOCK_HASH],
+      [330_000_001, 330_000_000, 1_740_000_491, 100, 880, 6, 6, 1200, 0, 2, 0, 0, BLOCK_HASH],
+    ],
+    txs: [],
+    fundings: [],
+  };
+
+  // Nested /v1/live payload with object-form `recent` entry carrying `who` (for slot 330_000_010 only;
+  // slot 330_000_009 shares turn 82_500_002 so same-turn propagation fills it too).
+  const nestedLive = {
+    slot: 330_000_010,
+    live: {
+      at: 1_740_000_500_000,
+      nodes: 1900,
+      passed: 100,
+      missed: 1,
+      recent: [
+        { slot: 330_000_010, who: LEADER_KEY, leaderName: "Firedancer", txCount: 1000 },
+      ],
+    },
+  };
+
+  // Prophet `/v1/schedule` supplies turn 82_500_001 (slots 330_000_004..007) -> WALLET_B
+  const schedule = {
+    ready: true,
+    epoch: 763,
+    upcoming: [
+      { turn: 82_500_001, slot: 330_000_004, leader: WALLET_B, stake: 1_000_000_000 },
+    ],
+  };
+
+  // `blood-state` `getSlotLeaders(330_000_000, 4)` supplies slots 330_000_000..003 -> WALLET_C
+  const slotLeaders = parseSlotLeadersRange(330_000_000, {
+    jsonrpc: "2.0",
+    id: 1,
+    result: [WALLET_C, WALLET_C, WALLET_C, WALLET_C],
+  });
+
+  const overview = parseSvmOverview(svmOverview, nestedLive, null, {
+    schedule,
+    slotLeaders,
+  });
+  assert.equal(overview.blocks.length, 4);
+  const bySlot = new Map(overview.blocks.map((b) => [b.slot, b]));
+  assert.equal(bySlot.get(330_000_010)?.leader, LEADER_KEY);
+  assert.equal(bySlot.get(330_000_010)?.leaderName, "Firedancer");
+  assert.equal(bySlot.get(330_000_009)?.leader, LEADER_KEY); // same 4-slot turn propagation
+  assert.equal(bySlot.get(330_000_006)?.leader, WALLET_B); // Prophet /v1/schedule lookup
+  assert.equal(bySlot.get(330_000_001)?.leader, WALLET_C); // getSlotLeaders lookup
+
+  // 2. Rejects placeholder SYSTEM_PROGRAM as leader and still fills from Prophet fallback
+  const sanitized = applyLeaderFallbacks(
+    [
+      {
+        ...overview.blocks[0],
+        slot: 330_000_005,
+        leader: null,
+      },
+    ],
+    {
+      schedule: {
+        upcoming: [
+          { turn: 82_500_001, slot: 330_000_004, leader: SYSTEM_PROGRAM },
+        ],
+      },
+      slotLeadersRange: {
+        startSlot: 330_000_004,
+        leaders: [WALLET_B, WALLET_B, WALLET_B, WALLET_B],
+      },
+    },
+  );
+  assert.equal(sanitized[0].leader, WALLET_B);
+
+  // 3. `parseStateBlockDetail` populates leader via Prophet fallback when /live doesn't cover the slot
+  const stateDetail = parseStateBlockDetail(
+    330_000_005,
+    {
+      found: true,
+      slot: 330_000_005,
+      blockhash: BLOCK_HASH,
+      parentSlot: 330_000_004,
+      blockTime: 1_740_000_495,
+      txCount: 12,
+      signatures: [SIG_A],
+    },
+    null,
+    { schedule },
+  );
+  assert.ok(stateDetail);
+  assert.equal(stateDetail.block.leader, WALLET_B);
+
+  // 4. `parseRpcBlock` extracts leader from `rewards` (`rewardType: "Fee"`)
+  const rpcWithRewards = parseRpcBlock(320_000_010, {
+    parentSlot: 320_000_009,
+    blockTime: 1_735_000_010,
+    blockhash: BLOCK_HASH,
+    rewards: [
+      { pubkey: WALLET_A, lamports: 5000, postBalance: 100_000, rewardType: "Rent" },
+      { pubkey: LEADER_KEY, lamports: 25_000, postBalance: 900_000, rewardType: "Fee" },
+    ],
+    transactions: [],
+  });
+  assert.ok(rpcWithRewards);
+  assert.equal(rpcWithRewards.block.leader, LEADER_KEY);
+
+  // 5. `parseSvmBlock` populates leader from Prophet schedule when /live is unavailable
+  const svmBlockWithSchedule = parseSvmBlock(
+    330_000_006,
+    {
+      block: [330_000_006, 330_000_005, 1_740_000_496, 105, 900, 7, 7, 1300, 0, 3, 1, 0, BLOCK_HASH],
+      txs: [],
+    },
+    null,
+    { schedule },
+  );
+  assert.ok(svmBlockWithSchedule);
+  assert.equal(svmBlockWithSchedule.block.leader, WALLET_B);
 });

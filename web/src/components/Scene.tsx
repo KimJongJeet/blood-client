@@ -54,16 +54,16 @@ export function Scene() {
           <p className="flex items-center gap-2.5 text-[17px] font-[650] text-[#ffb0ab]">
             <Pixels art={DROPS} className="h-[18px] w-7" /> Solana client written in Blood
           </p>
-          <h1 ref={title} className="mt-3 whitespace-nowrap font-display text-[clamp(1.85rem,8.7vw,3.9rem)] leading-[1.1] tracking-[-0.041em] lg:text-[clamp(2.7rem,calc((100vw-560px)/9),3.9rem)]">Every block. No RPC.</h1>
-          <p className="mt-3 max-w-[34rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">Bare-metal Solana client, 0.01ms NVMe RPC, Prophet direct QUIC writes, and 0%-fee swaps — zero external RPC.</p>
+          <h1 ref={title} className="mt-3 whitespace-nowrap font-display text-[clamp(1.85rem,8.7vw,3.9rem)] leading-[1.1] tracking-[-0.041em] lg:text-[clamp(2.7rem,calc((100vw-560px)/9),3.9rem)]">Every block. Verified.</h1>
+          <p className="mt-3 max-w-[34rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">Blood-first bare-metal state: direct P2P block verification, 0.01 ms NVMe reads, Prophet QUIC writes, and 0%-fee swaps. External fallback only for unexecuted replay.</p>
           <div className="pair mt-5 sm:w-fit">
             <ButtonLink href="/rpc" look="bone" after={ArrowRight}>Open Blood RPC</ButtonLink>
             <ButtonLink href="/screener" look="quiet" after={ArrowRight}>Live Screener</ButtonLink>
           </div>
           <p className="mt-3.5 font-mono text-[12px] leading-[1.6] text-white/60 tabular-nums">
-            <span className="whitespace-nowrap">0.01 ms hot RPC</span> ·{" "}
-            <span className="whitespace-nowrap">0.37 ms 500-token whale</span> ·{" "}
-            <span className="whitespace-nowrap">1.25B NVMe accounts</span> ·{" "}
+            <span className="whitespace-nowrap">0.01 ms hot NVMe</span> ·{" "}
+            <span className="whitespace-nowrap">Direct P2P verify (0 external RPC in node/)</span> ·{" "}
+            <span className="whitespace-nowrap">Prophet QUIC writes</span> ·{" "}
             <span className="whitespace-nowrap">0% swap fee</span>
           </p>
           <div ref={gap} className="h-[190px] sm:h-[270px] lg:h-auto lg:min-h-[180px] lg:flex-1" />

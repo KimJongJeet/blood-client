@@ -119,11 +119,11 @@ function entityTone(kind: ExplorerAddressData["labelKind"]): string {
 
 function sourceCaption(data: ExplorerAddressData): string {
   if (data.rpcCalls === 0) {
-    if (data.dataSource === "blood-state") return "0-RPC · Blood NVMe";
-    if (data.dataSource === "mixed") return "0-RPC · SVM + NVMe";
-    return "0-RPC · Blood SVM";
+    if (data.dataSource === "blood-state") return "Blood NVMe";
+    if (data.dataSource === "mixed") return "Blood SVM + NVMe";
+    return "Blood SVM";
   }
-  if (data.source === "blood") return "0-RPC · Blood SVM";
+  if (data.source === "blood") return "Blood SVM";
   if (data.source === "blood+rpc") return "Blood + RPC";
   return "RPC Fallback";
 }
@@ -413,7 +413,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
 
                 <div className="flex shrink-0 items-center gap-2">
                   {activeData && (
-                    <span className="hidden font-mono text-[10.5px] tabular-nums text-white/40 sm:inline">
+                    <span className="hidden font-mono text-[12px] tabular-nums text-white/40 sm:inline">
                       {sourceCaption(activeData)}
                     </span>
                   )}
@@ -457,7 +457,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                     href={`/explorer/address/${address}`}
                     onClick={close}
                     aria-label={`Open full Explorer page for ${address}`}
-                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] border border-white/[0.1] bg-white/[0.02] px-2 text-[11.5px] font-medium text-white/75 transition-colors hover:border-white/25 hover:text-white"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] border border-white/[0.1] bg-white/[0.02] px-2 text-[12px] font-medium text-white/75 transition-colors hover:border-white/25 hover:text-white"
                   >
                     <span>Explorer</span>
                     <ArrowUpRight size={12} weight="bold" aria-hidden />
@@ -490,7 +490,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
               </div>
 
               {trackNotice && (
-                <p role="alert" className="mt-1.5 text-[11.5px] text-down">
+                <p role="alert" className="mt-1.5 text-[12px] text-down">
                   {trackNotice}
                 </p>
               )}
@@ -525,27 +525,27 @@ export function WalletXRayDrawer(): React.JSX.Element {
                 <dl className="grid shrink-0 grid-cols-2 gap-px border-b border-white/[0.08] bg-white/[0.08] sm:grid-cols-4">
                   {/* 1. SOL Balance */}
                   <div className="min-w-0 bg-[#050505] px-3 py-2.5">
-                    <dt className="truncate text-[10.5px] font-medium uppercase tracking-[0.04em] text-white/45">
+                    <dt className="truncate text-[12px] font-medium uppercase tracking-[0.04em] text-white/45">
                       SOL Balance
                     </dt>
                     <dd className="mt-1 flex items-center gap-1 truncate font-mono text-[14px] font-semibold tabular-nums text-bone">
                       <SolMark size={12} />
                       <span className="truncate">{formatSol(activeData.solBalance)}</span>
                     </dd>
-                    <p className="mt-0.5 truncate font-mono text-[10.5px] tabular-nums text-white/40">
+                    <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/40">
                       {solUsdWorth ?? "Native SOL"}
                     </p>
                   </div>
 
                   {/* 2. Realized PnL */}
                   <div className="min-w-0 bg-[#050505] px-3 py-2.5">
-                    <dt className="truncate text-[10.5px] font-medium uppercase tracking-[0.04em] text-white/45">
+                    <dt className="truncate text-[12px] font-medium uppercase tracking-[0.04em] text-white/45">
                       Realized PnL
                     </dt>
                     <dd className={`mt-1 truncate font-mono text-[14px] font-semibold tabular-nums ${pnlTone}`}>
                       {hasSwapActivity ? formatSignedDollars(pnlUsd) : "-"}
                     </dd>
-                    <p className="mt-0.5 truncate font-mono text-[10.5px] tabular-nums text-white/40">
+                    <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/40">
                       {hasSwapActivity ? (
                         <>
                           <span className="text-up">{count(activeData.stats.buys)}B</span>
@@ -560,14 +560,14 @@ export function WalletXRayDrawer(): React.JSX.Element {
 
                   {/* 3. Token Count */}
                   <div className="min-w-0 bg-[#050505] px-3 py-2.5">
-                    <dt className="truncate text-[10.5px] font-medium uppercase tracking-[0.04em] text-white/45">
+                    <dt className="truncate text-[12px] font-medium uppercase tracking-[0.04em] text-white/45">
                       Tokens
                     </dt>
                     <dd className="mt-1 truncate font-mono text-[14px] font-semibold tabular-nums text-bone">
                       {count(tokenCount)}
                       {activeData.nvmeTokensComplete === false ? "+" : ""}
                     </dd>
-                    <p className="mt-0.5 truncate font-mono text-[10.5px] tabular-nums text-white/40">
+                    <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/40">
                       {hasNvmeTokens
                         ? t22Count > 0
                           ? `${count(tokenCount - t22Count)} SPL · ${count(t22Count)} T22`
@@ -578,7 +578,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
 
                   {/* 4. Terminal Origin */}
                   <div className="min-w-0 bg-[#050505] px-3 py-2.5">
-                    <dt className="truncate text-[10.5px] font-medium uppercase tracking-[0.04em] text-white/45">
+                    <dt className="truncate text-[12px] font-medium uppercase tracking-[0.04em] text-white/45">
                       Terminal
                     </dt>
                     <dd className="mt-1 flex min-h-[20px] items-center gap-1 truncate">
@@ -600,7 +600,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                         <span className="font-mono text-[13px] text-white/40">Direct</span>
                       )}
                     </dd>
-                    <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10.5px] tabular-nums text-white/45">
+                    <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[12px] tabular-nums text-white/45">
                       {topMask && topMaskDecoyMeta ? (
                         <>
                           <SpoofedTerminalMark decoyCode={topMask.decoy} size={11} />
@@ -636,7 +636,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                         >
                           {activeData.fundingChain[0].funderLabel ?? short(activeData.fundingChain[0].funder, 4)}
                         </button>
-                        <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-white/55">
+                        <span className="shrink-0 font-mono text-[12px] tabular-nums text-white/55">
                           {formatSol(activeData.fundingChain[0].sol)} SOL
                         </span>
                         {activeData.fundingChain.length > 1 && (
@@ -653,7 +653,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                                 )
                               }
                               title={`Inspect root ancestor ${activeData.fundingChain[activeData.fundingChain.length - 1].funder}`}
-                              className="shrink-0 font-mono text-[11px] tabular-nums text-white/45 transition-colors hover:text-bone hover:underline"
+                              className="shrink-0 font-mono text-[12px] tabular-nums text-white/45 transition-colors hover:text-bone hover:underline"
                             >
                               {count(activeData.fundingChain.length)} hops
                             </button>
@@ -668,7 +668,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                   </div>
 
                   {activeData.fundedChildren.length > 0 && (
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#fbbf24]">
+                    <span className="shrink-0 font-mono text-[12px] tabular-nums text-[#fbbf24]">
                       Funded {count(activeData.fundedChildren.length)}
                     </span>
                   )}
@@ -701,7 +701,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                       >
                         <span>{item.label}</span>
                         <span
-                          className={`font-mono text-[11px] font-medium tabular-nums ${
+                          className={`font-mono text-[12px] font-medium tabular-nums ${
                             active ? "text-accent" : "text-white/40"
                           }`}
                         >
@@ -746,7 +746,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                 </div>
 
                 {/* Ultra-thin Telemetry Footer */}
-                <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.08] bg-[#0a0a0a] px-4 py-2 font-mono text-[11px] text-white/40">
+                <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.08] bg-[#0a0a0a] px-4 py-2 font-mono text-[12px] text-white/40">
                   <span className="truncate tabular-nums">
                     {sourceCaption(activeData)}
                     {loading ? " · updating…" : ""}
@@ -819,12 +819,12 @@ function XRayTokensList({
                       {displaySymbol}
                     </span>
                     {tok.program === "token-2022" && (
-                      <span className="shrink-0 font-mono text-[10px] font-medium text-white/40">
+                      <span className="shrink-0 font-mono text-[12px] font-medium text-white/40">
                         T22
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-[11px] text-white/40">
+                  <p className="mt-0.5 truncate font-mono text-[12px] text-white/40">
                     {displayName && displayName !== displaySymbol
                       ? `${displayName} · ${short(tok.mint, 4)}`
                       : short(tok.mint, 6)}
@@ -840,7 +840,7 @@ function XRayTokensList({
                       {formatCompactBalance(tok.uiAmount, tok.uiAmountString)}
                     </p>
                     {usdValue !== null && (
-                      <p className="mt-0.5 text-[11px] text-white/50">{dollars(usdValue)}</p>
+                      <p className="mt-0.5 text-[12px] text-white/50">{dollars(usdValue)}</p>
                     )}
                   </div>
                   <ArrowUpRight
@@ -878,12 +878,12 @@ function XRayTokensList({
                       {pos.symbol || short(pos.mint, 4)}
                     </span>
                     {pos.early && (
-                      <span className="shrink-0 font-mono text-[10.5px] font-semibold text-accent">
+                      <span className="shrink-0 font-mono text-[12px] font-semibold text-accent">
                         Early
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-[11px] text-white/40">
+                  <p className="mt-0.5 truncate font-mono text-[12px] text-white/40">
                     {pos.name && pos.name !== pos.symbol
                       ? `${pos.name} · ${short(pos.mint, 4)}`
                       : short(pos.mint, 6)}
@@ -895,7 +895,7 @@ function XRayTokensList({
                     <p className="text-[12.5px] font-semibold text-bone">
                       {pos.amount > 0 ? amount(pos.amount) : "0"}
                     </p>
-                    <p className="mt-0.5 text-[11px]">
+                    <p className="mt-0.5 text-[12px]">
                       {pos.worthUsd > 0 ? (
                         <span className="text-white/55">{dollars(pos.worthUsd)}</span>
                       ) : (
@@ -993,7 +993,7 @@ function XRayTradesList({
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
                 <span
-                  className={`w-[30px] shrink-0 font-mono text-[11.5px] font-semibold ${
+                  className={`w-[34px] shrink-0 font-mono text-[12px] font-semibold ${
                     t.buy ? "text-up" : "text-down"
                   }`}
                 >
@@ -1015,7 +1015,7 @@ function XRayTradesList({
                   showDecoyLogo={isSpoof}
                 />
                 {isSpoof && decoyMeta && (
-                  <span className="hidden truncate font-mono text-[10.5px] text-[#fbbf24] sm:inline">
+                  <span className="hidden truncate font-mono text-[12px] text-[#fbbf24] sm:inline">
                     faking {decoyMeta.shortName}
                   </span>
                 )}
@@ -1025,13 +1025,13 @@ function XRayTradesList({
                 <span className="text-[12.5px] font-semibold text-bone">
                   {dollars(t.usd)}
                 </span>
-                <span className="ml-1.5 text-[11px] text-white/45">
+                <span className="ml-1.5 text-[12px] text-white/45">
                   {formatSol(t.sol)} SOL
                 </span>
               </div>
             </div>
 
-            <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-white/40">
+            <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[12px] tabular-nums text-white/40">
               <span title={formatUtc(t.at)}>{formatRelativeAge(t.at, now)}</span>
               <Way
                 href={`/explorer/tx/${t.sig}`}
@@ -1064,7 +1064,7 @@ function XRayOnChainList({
       <div className="px-6 py-12 text-center">
         <p className="text-[13.5px] font-semibold text-bone">No on-chain signatures</p>
         <p className="mt-1 text-[12px] text-white/45">
-          Recent 0-RPC Blood NVMe signatures for this wallet will appear here.
+          Recent Blood-first NVMe signatures for this wallet will appear here.
         </p>
       </div>
     );
@@ -1087,7 +1087,7 @@ function XRayOnChainList({
               <span className="truncate">{short(sig.signature, 8)}</span>
               <ArrowUpRight size={11} weight="bold" className="shrink-0 text-white/35" aria-hidden />
             </Way>
-            <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums text-white/40">
+            <div className="mt-0.5 flex items-center gap-2 font-mono text-[12px] tabular-nums text-white/40">
               <Way
                 href={`/explorer/block/${sig.slot}`}
                 onClick={onNavigate}
@@ -1106,7 +1106,7 @@ function XRayOnChainList({
 
           <span
             title={sig.err ?? undefined}
-            className={`shrink-0 font-mono text-[11.5px] font-semibold ${
+            className={`shrink-0 font-mono text-[12px] font-semibold ${
               sig.ok ? "text-up" : "text-down"
             }`}
           >

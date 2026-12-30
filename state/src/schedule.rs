@@ -1539,13 +1539,27 @@ impl ScheduleManager {
         std::mem::take(&mut rt.pending_push)
     }
 
-    fn active_epoch(&self) -> Option<u64> {
+    /// Returns the currently loaded active epoch, if any.
+    pub fn active_epoch(&self) -> Option<u64> {
         self.inner
             .read()
             .expect("schedule rwlock poisoned")
             .active_schedule
             .as_ref()
             .map(|s| s.epoch)
+    }
+
+    /// Resolves `(leader_pubkey, stake)` for `slot` from the active or next epoch schedule.
+    pub fn leader_for_slot(&self, slot: u64) -> Option<([u8; 32], u64)> {
+        let rt = self.inner.read().expect("schedule rwlock poisoned");
+        rt.active_schedule
+            .as_ref()
+            .and_then(|s| s.leader_for_slot(slot))
+            .or_else(|| {
+                rt.next_schedule
+                    .as_ref()
+                    .and_then(|s| s.leader_for_slot(slot))
+            })
     }
 
     fn next_epoch(&self) -> Option<u64> {
@@ -2281,6 +2295,209 @@ pub async fn push_bbls_frame(
         bail!("POST {push_url} returned HTTP {status}: {body}");
     }
     Ok(())
+}
+
+/// Scans local `Vote1111...` accounts in `StateDb` for `VoteStateV4` compressed BLS12-381
+/// public keys, persists and installs the resulting SIMD-0357 `EpochBlsSet` into `StateDb`
+/// and `ScheduleManager`, and pushes the binary `BBLS` v1 payload to `node/internal/votor-epoch`.
+pub async fn scan_and_push_vote_accounts_bls(
+    db: &Arc<StateDb>,
+    manager: &Arc<ScheduleManager>,
+    client: &Client,
+    votor_push_url: &str,
+    send_key: &str,
+    epoch: u64,
+) -> Result<Option<EpochBlsSet>> {
+    let db_scan = Arc::clone(db);
+    let bls_set = tokio::task::spawn_blocking(move || db_scan.scan_vote_accounts_for_bls(epoch))
+        .await
+        .context("vote account BLS scan task panicked")??;
+
+    if bls_set.total_validators == 0 && bls_set.validators.is_empty() {
+        return Ok(None);
+    }
+
+    let db_persist = Arc::clone(db);
+    let set_to_persist = bls_set.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        db_persist.put_epoch_bls_validators(set_to_persist.epoch, &set_to_persist)
+    })
+    .await;
+
+    manager.set_active_bls_set(bls_set.clone());
+
+    if !bls_set.validators.is_empty() && !votor_push_url.is_empty() {
+        match push_bbls_frame(
+            client,
+            votor_push_url,
+            send_key,
+            bls_set.epoch,
+            &bls_set.validators,
+        )
+        .await
+        {
+            Ok(()) => {
+                manager.record_bls_push_ok(bls_set.epoch, bls_set.epoch_validator_set_root);
+                info!(
+                    epoch = bls_set.epoch,
+                    total_validators = bls_set.total_validators,
+                    bls_validators = bls_set.validators.len(),
+                    "pushed scanned Vote1111 BBLS v1 validator set to node/internal/votor-epoch"
+                );
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                manager.record_bls_push_err(msg.clone());
+                warn!(
+                    epoch = bls_set.epoch,
+                    bls_validators = bls_set.validators.len(),
+                    error = %msg,
+                    "failed to push scanned Vote1111 BBLS v1 validator set; will retry"
+                );
+            }
+        }
+    }
+
+    Ok(Some(bls_set))
+}
+
+/// Boot-time and periodic epoch-transition mainnet `Vote1111...` BLS scanner task.
+///
+/// Runs immediately on startup (and re-scans on every epoch transition or while the active
+/// BLS set is empty), calling `StateDb::scan_vote_accounts_for_bls(current_epoch)` and pushing
+/// the resulting `BBLS` v1 payload to `POST {node_url}/internal/votor-epoch` so `/v1/alpenglow`
+/// and `/v1/proof/epoch` serve live mainnet validator data instead of `0`.
+pub async fn run_bls_scanner_loop(
+    db: Arc<StateDb>,
+    manager: Arc<ScheduleManager>,
+    node_url: String,
+    send_key: String,
+    snapshot_active: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let base = node_url.trim().trim_end_matches('/').to_string();
+    let votor_push_url = if base.is_empty() {
+        String::new()
+    } else {
+        format!("{base}/internal/votor-epoch")
+    };
+
+    let client = match Client::builder()
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .user_agent("blood-state-bls-scanner/0.1")
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, "failed to construct BLS scanner HTTP client");
+            return;
+        }
+    };
+
+    let mut last_scanned_epoch: Option<u64> = None;
+    let mut last_pushed_epoch: Option<u64> = None;
+
+    info!(
+        votor_push_url = %votor_push_url,
+        "Vote1111 boot-time and epoch-transition BLS scanner loop started"
+    );
+
+    while !shutdown.load(Ordering::Acquire) {
+        if snapshot_active.load(Ordering::Acquire) {
+            sleep_interruptible(Duration::from_secs(5), &shutdown).await;
+            continue;
+        }
+
+        let slot = manager
+            .status()
+            .current_slot
+            .max(db.indexed_slot())
+            .max(db.snapshot_slot());
+        let current_epoch = if slot > 0 {
+            manager.epoch_schedule().get_epoch(slot)
+        } else {
+            manager.active_epoch().unwrap_or(0)
+        };
+
+        let active_bls = manager.active_bls_set();
+        let need_scan = last_scanned_epoch != Some(current_epoch)
+            || active_bls
+                .as_ref()
+                .is_none_or(|s| s.epoch != current_epoch || s.validators.is_empty());
+
+        if need_scan {
+            match scan_and_push_vote_accounts_bls(
+                &db,
+                &manager,
+                &client,
+                &votor_push_url,
+                &send_key,
+                current_epoch,
+            )
+            .await
+            {
+                Ok(Some(set)) => {
+                    if !set.validators.is_empty() {
+                        last_scanned_epoch = Some(current_epoch);
+                        if manager.bls_push_stats().last_pushed_epoch == Some(current_epoch) {
+                            last_pushed_epoch = Some(current_epoch);
+                        }
+                    } else if set.total_validators > 0 {
+                        // Vote accounts exist but none have BLS keys yet; avoid tight re-scans.
+                        last_scanned_epoch = Some(current_epoch);
+                    }
+                }
+                Ok(None) => {
+                    debug!(
+                        epoch = current_epoch,
+                        "Vote1111 BLS scanner found no vote accounts yet; will retry"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        epoch = current_epoch,
+                        error = %err,
+                        "Vote1111 BLS scan failed; will retry"
+                    );
+                }
+            }
+        } else if last_pushed_epoch != Some(current_epoch) && !votor_push_url.is_empty() {
+            if let Some(set) = active_bls {
+                if !set.validators.is_empty() {
+                    match push_bbls_frame(
+                        &client,
+                        &votor_push_url,
+                        &send_key,
+                        set.epoch,
+                        &set.validators,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            manager.record_bls_push_ok(set.epoch, set.epoch_validator_set_root);
+                            last_pushed_epoch = Some(current_epoch);
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            manager.record_bls_push_err(msg);
+                        }
+                    }
+                }
+            }
+        }
+
+        let sleep_dur = if last_scanned_epoch == Some(current_epoch)
+            && (votor_push_url.is_empty() || last_pushed_epoch == Some(current_epoch))
+        {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        };
+        sleep_interruptible(sleep_dur, &shutdown).await;
+    }
+
+    info!("Vote1111 BLS scanner loop stopped");
 }
 
 /// Zero-RPC Prophet loop:
@@ -3813,5 +4030,108 @@ mod tests {
         assert_eq!(pushed_vals[0].bls_pubkey, bls_b);
         assert_eq!(pushed_vals[1].vote_pubkey, vote_a);
         assert_eq!(pushed_vals[1].bls_pubkey, bls_a);
+    }
+
+    #[tokio::test]
+    async fn boot_time_bls_scanner_scans_vote_accounts_and_pushes_votor_epoch() {
+        use axum::body::Bytes;
+        use axum::extract::State as AxumState;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+
+        let vote_pk = [0x71u8; 32];
+        let node_pk = [0x81u8; 32];
+        let stake_pk = [0x91u8; 32];
+        let bls_pk = [0xCCu8; 48];
+        let epoch = 915u64;
+        let slot = epoch * DEFAULT_SLOTS_PER_EPOCH + 10;
+
+        let mut vote_data = vec![0u8; 256];
+        vote_data[0..4].copy_from_slice(&3u32.to_le_bytes());
+        vote_data[4..36].copy_from_slice(&node_pk);
+        vote_data[144] = 1;
+        vote_data[145..193].copy_from_slice(&bls_pk);
+
+        db.put_accounts_batch(&[
+            (vote_pk, stored(slot, 1_000_000, VOTE_PROGRAM_ID, vote_data)),
+            (
+                stake_pk,
+                stored(
+                    slot,
+                    12_000_000_000,
+                    STAKE_PROGRAM_ID,
+                    make_stake_account_data(2, vote_pk, 12_000_000_000, 10, u64::MAX, 0.25),
+                ),
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(slot).unwrap();
+
+        let pushed_frames: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames_clone = Arc::clone(&pushed_frames);
+        let router = Router::new()
+            .route(
+                "/internal/votor-epoch",
+                post(
+                    move |AxumState(frames): AxumState<Arc<Mutex<Vec<Vec<u8>>>>>,
+                          headers: HeaderMap,
+                          body: Bytes| async move {
+                        if headers.get("x-send-key").and_then(|v| v.to_str().ok())
+                            != Some("scan-key")
+                        {
+                            return StatusCode::FORBIDDEN;
+                        }
+                        frames.lock().unwrap().push(body.to_vec());
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(frames_clone);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let manager = Arc::new(ScheduleManager::new());
+        let snapshot_active = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(run_bls_scanner_loop(
+            Arc::clone(&db),
+            Arc::clone(&manager),
+            format!("http://{addr}"),
+            "scan-key".to_string(),
+            snapshot_active,
+            Arc::clone(&shutdown),
+        ));
+
+        for _ in 0..30 {
+            if manager.bls_push_stats().push_ok_count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shutdown.store(true, Ordering::Release);
+        let _ = handle.await;
+        srv.abort();
+
+        assert!(manager.bls_push_stats().push_ok_count >= 1);
+        let active = manager.active_bls_set().expect("active BLS set installed");
+        assert_eq!(active.epoch, epoch);
+        assert_eq!(active.validators.len(), 1);
+        assert_eq!(active.validators[0].bls_pubkey, bls_pk);
+
+        let frames = pushed_frames.lock().unwrap();
+        assert!(!frames.is_empty());
+        let (pushed_epoch, pushed_vals) = crate::manifest::decode_bbls_frame(&frames[0]).unwrap();
+        assert_eq!(pushed_epoch, epoch);
+        assert_eq!(pushed_vals.len(), 1);
+        assert_eq!(pushed_vals[0].vote_pubkey, vote_pk);
     }
 }

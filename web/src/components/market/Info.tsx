@@ -102,7 +102,7 @@ export function Info({
       <dl className="grid grid-cols-4 gap-px border-t border-white/10 bg-white/10">
         {matrix.map(({ key, label, value, says, tone }) => (
           <div key={key} title={says} className="bg-panel px-2 py-2.5 text-center">
-            <dt className="text-[11.5px] text-white/55">{label}</dt>
+            <dt className="text-[12px] text-white/55">{label}</dt>
             <dd className={`mt-0.5 text-[14px] font-semibold tabular-nums ${tone}`}>
               <Quiet>{part(value)}</Quiet>
             </dd>

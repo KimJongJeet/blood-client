@@ -4,9 +4,9 @@ import { type Picture, PICTURES } from "@/lib/art";
 import { Pixels } from "./Pixels";
 
 const CARDS: [href: string, picture: Picture, name: string, says: string][] = [
-  ["/rpc", "reach", "Blood RPC", "0.01ms NVMe JSON-RPC 2.0, Prophet direct QUIC writes, Token DAS, and native WebSocket."],
-  ["/screener", "screener", "Live Screener", "Node-indexed launches, live pairs, OHLCV charts, and one-click Quick Buy at 0% swap fee."],
-  ["/explorer", "verify", "Block Explorer", "Blocks, transactions, wallet X-rays, terminal attribution, and live SOL funding trails."],
+  ["/rpc", "reach", "Blood RPC", "Blood-first NVMe JSON-RPC 2.0 (70+ methods), Prophet direct QUIC writes, Token DAS, and native WebSocket."],
+  ["/screener", "screener", "Live Screener", "Blood-first launches, live pairs, OHLCV charts, and one-click Quick Buy at 0% swap fee."],
+  ["/explorer", "verify", "Block Explorer", "Verified blocks, transactions, wallet X-rays, terminal attribution, and live SOL funding trails."],
   ["/bank", "bank", "Blood Bank", "On-chain fee ledger tracking creator fee inflows, automated coin buybacks, and node spend."],
 ];
 

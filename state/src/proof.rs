@@ -12,6 +12,8 @@
 use crate::db::StateDb;
 use crate::manifest::EpochBlsSet;
 use crate::types::{encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1162,10 +1164,11 @@ impl ProofSigner {
         }
     }
 
-    /// Loads or derives the deterministic Ed25519 attestation keypair:
+    /// Loads or generates the Ed25519 attestation keypair:
     /// 1. `BLOOD_PROOF_SIGNING_SEED` env var (64-char hex or Base58 32-byte seed), if set.
-    /// 2. Persisted `CF_META["proof_signer_seed"]` in `db`, or deterministic SHA-256 over the
-    ///    canonical DB path (persisted once so the key remains identical across restarts).
+    /// 2. `db.get_or_create_proof_signer_seed()`, which checks `BLOOD_PROOF_SIGNER_KEY_FILE`,
+    ///    `/etc/bloodclient/proof-signer.key`, or CSPRNG-generated `CF_META["proof_signer_seed_v2"]`.
+    /// 3. Ephemeral CSPRNG fallback (`OsRng`) if RocksDB is unavailable (never a predictable constant).
     pub fn from_db(db: &StateDb) -> Self {
         if let Ok(raw) = std::env::var("BLOOD_PROOF_SIGNING_SEED") {
             let trimmed = raw.trim();
@@ -1176,7 +1179,8 @@ impl ProofSigner {
         if let Ok(seed) = db.get_or_create_proof_signer_seed() {
             return Self::from_seed(seed);
         }
-        let fallback = sha256(b"BLOOD_PROOF_PROCESS_SIGNER_FALLBACK_V1");
+        let mut fallback = [0u8; 32];
+        OsRng.fill_bytes(&mut fallback);
         Self::from_seed(fallback)
     }
 

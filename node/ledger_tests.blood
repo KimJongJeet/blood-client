@@ -789,3 +789,46 @@ test "BlockFooterV1 bank_hash is extracted byte-for-byte into Reading, Past, and
         assert expected_real != [0; 32] && rx.bank_hash == expected_real
     }
 }
+
+test "Turbine on_tvu_packet accepts 1203B and 1228B padded data shreds and leader-authenticated ahead-of-lane slots" {
+    let l = Ledger.new(7, 50093, no_courier())
+    let leader_cur = identity(11)
+    let leader_ahead = identity(12)
+    let cur_slot: u64 = 1000
+    let ahead_slot: u64 = 1008 // 8 slots ahead of lane (beyond AHEAD=3)
+
+    // Register scheduled leaders for both turns so Turbine shreds authenticate without repair claims.
+    l.schedule.entries.push(ScheduledTurn { turn: cur_slot / TURN, key: leader_cur.key, stake: 1 })
+    l.schedule.entries.push(ScheduledTurn { turn: ahead_slot / TURN, key: leader_ahead.key, stake: 1 })
+
+    let base = genesis(cur_slot - 1)
+    let m_cur = make(leader_cur, cur_slot, base, DAWN, 1)
+    let m_ahead = make(leader_ahead, ahead_slot, m_cur, DAWN + 1600, 1)
+    l.open(cur_slot, START)
+
+    // 1. Standard 1203-byte data shred ingests via TVU and increments tvu_shreds.
+    assert l.on_tvu_packet(address(1), m_cur.shreds[0], START)
+    assert l.tvu_shreds == 1
+
+    // 2. 1228-byte zero-padded data shred (previously dropped in CODING_SHRED_SIZE branch) now ingests cleanly.
+    let padded = m_cur.shreds[1].clone()
+    while padded.len() < CODING_SHRED_SIZE { padded.push(0) }
+    assert padded.len() == CODING_SHRED_SIZE
+    assert l.on_tvu_packet(address(1), padded, START)
+    assert l.tvu_shreds == 2
+
+    // 3. Forged/unauthenticated UDP shred for ahead_slot is rejected and does NOT open any lane slot.
+    let forged = m_ahead.shreds[0].clone()
+    forged[0] ^= 0xff
+    assert !l.on_tvu_packet(address(2), forged, START)
+    assert l.lane.len() == 1 && l.tvu_shreds == 2
+
+    // 4. Genuine leader-signed Turbine shred 8 slots ahead opens the lane up to ahead_slot and increments tvu_shreds.
+    assert l.on_tvu_packet(address(2), m_ahead.shreds[0], START)
+    assert l.tvu_shreds == 3
+    let found_ahead = false
+    for w in l.lane {
+        if w.block.slot == ahead_slot { found_ahead = true }
+    }
+    assert found_ahead
+}

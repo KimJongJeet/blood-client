@@ -24,8 +24,8 @@ export function Overview() {
         </P>
         <P>
           Around that verified P2P core, Blood Client runs a four-layer production stack that turns raw Solana shreds into local sBPF execution, NVMe full-chain
-          account state, 0%-fee direct-QUIC and Jito MEV-Shield execution, and a full Solana JSON-RPC 2.0 + Token DAS API without delegating to third-party RPC
-          providers.
+          account state, 0%-fee direct-QUIC and Jito MEV-Shield execution, and a Blood-first Solana JSON-RPC 2.0 + Token DAS API backed by local NVMe state with
+          upstream fallback on cold paths.
         </P>
         <Table
           label="The four production layers of Blood Client"
@@ -54,7 +54,7 @@ export function Overview() {
             [
               <C key="l4">web/</C>,
               "TypeScript",
-              "Blood RPC 2.0 + Token DAS /api/rpc, 0%-fee direct-QUIC and Jito MEV-Shield DEX, Zero-Jupiter Screener, and on-chain Explorer.",
+              "Blood RPC 2.0 + Token DAS /api/rpc, 0%-fee direct-QUIC and Jito MEV-Shield DEX, Blood-first Screener, and on-chain Explorer.",
               <span key="e4" className="flex flex-wrap gap-x-2 gap-y-0.5"><C>web/src/app/api/rpc</C> <C>web/src/app/api/send/route.ts</C> <C>web/src/lib/blood-rpc.ts</C></span>,
             ],
           ]}

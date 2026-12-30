@@ -28,6 +28,12 @@ priv const LISTEN_BACKLOG: i32 = 1024
 /// Nobody guesses a SEND_KEY of this many letters.
 priv const WORD_MIN: u64 = 32
 
+/// Solana Gossip protocol tags for proactive signed `ContactInfo` PushMessage broadcasts.
+priv const GOSSIP_PUSH_TAG: u32 = 2
+priv const GOSSIP_CONTACT_TAG: u32 = 11
+/// Number of warm gossip peers pushed our signed `ContactInfo` (including `SOCKET_TVU`) every 5 s.
+priv const CONTACT_PUSH_FANOUT: u64 = 6
+
 /// A gossip packet and the moment it came out of its socket. One of them can take half a millisecond of
 /// signatures, and a pong that waits behind it must not look like a longer road.
 priv struct Held {
@@ -59,6 +65,73 @@ priv fn find_time_server() -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
 priv fn port_setting(name: str, fallback: u16) -> u16 needs { std.sys.Env } fails { Stopped } {
     let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
     std.num.parse_u16(text) ?? fail Stopped.BadSetting { name: name.clone(), want: "a port number" }
+}
+
+/// Optional explicit public IP override (`PUBLIC_IP`), falling back to `welcome.ip`.
+priv fn ip_setting(name: str, fallback: std.sys.IpAddr) -> std.sys.IpAddr needs { std.sys.Env } fails { Stopped } {
+    let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
+    try { std.sys.IpAddr.parse(text)? } catch {
+        std.Malformed { .. } => fail Stopped.BadSetting { name: name.clone(), want: "an IP address" },
+    }
+}
+
+/// Encodes one signed Solana Gossip `Protocol::PushMessage(me.key, [ContactInfo])` packet
+/// so cluster validators propagate our `ContactInfo` (including `SOCKET_TVU = 10`) into CRDS.
+pub fn push_contact_packet(me: Identity, contact: Contact) -> std.bytes.Bytes {
+    let record = std.bytes.Bytes.with_capacity(160)
+    record.push_u32_le(GOSSIP_CONTACT_TAG)
+    push_contact(mut record, contact)
+    let out = std.bytes.Bytes.with_capacity(4 + 32 + 8 + 64 + record.len())
+    out.push_u32_le(GOSSIP_PUSH_TAG)
+    out.push_bytes(me.key)
+    out.push_u64_le(1)
+    out.push_bytes(me.sign(record))
+    out.push_bytes(record)
+    out
+}
+
+/// Broadcasts our freshly timestamped signed `ContactInfo` via Gossip `PUSH` messages to up to
+/// `max_peers` public peers (preferring peers that already completed ping-pong with us).
+/// No-ops when `c.contact.gossip` is `.None` because Agave only inserts public gossip nodes into CRDS.
+pub fn broadcast_self_contact(mut c: Client, now: Now, max_peers: u64) -> u64 {
+    if c.contact.gossip is .None || max_peers == 0 { return 0 }
+    c.contact.wallclock = now.ms
+    let packet = push_contact_packet(c.me, c.contact)
+    let sent: u64 = 0
+    let targets: Vec<std.sys.SocketAddr> = []
+    let known = c.roster.nodes.len()
+    if known > 0 {
+        // First pass: pick warm/responsive peers that have already ping-verified our gossip address.
+        let attempts = std.num.min(known, max_peers * 8)
+        for _ in 0..attempts {
+            if targets.len() >= max_peers { break }
+            let i = c.rng.below(known)
+            let warm = c.roster.nodes[i].warm_ns > 0 || c.roster.nodes[i].beat_ms > 0
+            if !warm { continue }
+            let .Some(addr) = c.roster.nodes[i].contact.gossip else { continue }
+            if !is_public(addr) || targets.contains(addr) { continue }
+            targets.push(addr)
+        }
+        // Second pass: top up with any public gossip peer if fewer than `max_peers` are warm yet.
+        for _ in 0..attempts {
+            if targets.len() >= max_peers { break }
+            let i = c.rng.below(known)
+            let .Some(addr) = c.roster.nodes[i].contact.gossip else { continue }
+            if !is_public(addr) || targets.contains(addr) { continue }
+            targets.push(addr)
+        }
+    }
+    if targets.is_empty() {
+        for entry in c.entries {
+            if targets.len() >= max_peers { break }
+            if !targets.contains(entry) { targets.push(entry) }
+        }
+    }
+    for to in targets {
+        c.outbox.push(Letter { to, body: std.bytes.Bytes.from_vec(packet.view_of().to_vec()) })
+        sent += 1
+    }
+    sent
 }
 
 /// The IPv4 addresses of every entrypoint that resolves.
@@ -220,6 +293,9 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let web_port = port_setting("PORT", 4790)?
     let gossip_port = port_setting("GOSSIP_PORT", 0)?
     let tvu_port = port_setting("TVU_PORT", 0)?
+    if gossip_port > 0 && tvu_port == gossip_port {
+        fail Stopped.BadSetting { name: "TVU_PORT", want: "a port different from GOSSIP_PORT" }
+    }
     let verify_workers = u64_setting("VERIFY_WORKERS", DEFAULT_VERIFY_WORKERS)?
     let shm_path = std.sys.Env.var_non_empty("BTAP_SHM_PATH") ?? ""
     let web_host = std.sys.Env.var_non_empty("HOST") ?? "127.0.0.1"
@@ -228,6 +304,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
 
     let entries = find_entries()
     let welcome = first_welcome(entries)?
+    let public_ip = ip_setting("PUBLIC_IP", welcome.ip)?
     let gossip = std.sys.bind_udp(std.sys.SocketAddr.unspecified(gossip_port))?
     defer std.sys.Net.close_quiet(move gossip)
     std.sys.Net.set_nonblocking(gossip, true)?
@@ -258,16 +335,22 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         outset: start.ms * 1000
         shred_version: welcome.shred_version
         version: Version { major: 0, minor: 1, patch: 0, stage: .Stable, commit: 0, feature_set: 0, client: CLIENT_ID }
-        gossip: if gossip_port > 0 { .Some(std.sys.SocketAddr.from_ip(welcome.ip, gossip_port)) } else { .None }
+        gossip: if gossip_port > 0 { .Some(std.sys.SocketAddr.from_ip(public_ip, gossip_port)) } else { .None }
         repair: .None
         door: .None
         door_forward: .None
-        tvu: if tvu_port > 0 { .Some(std.sys.SocketAddr.from_ip(welcome.ip, tvu_port)) } else { .None }
+        tvu: if tvu_port > 0 { .Some(std.sys.SocketAddr.from_ip(public_ip, tvu_port)) } else { .None }
         sockets: sock_mask
     }
     std.sys.Stdio.eprintln("bloodclient ${base58(me.key)}, shred version ${welcome.shred_version}, feed on http://$web_host:$web_port/live")
+    if gossip_port > 0 {
+        std.sys.Stdio.eprintln("bloodclient gossip udp $public_ip:$gossip_port (SOCKET_GOSSIP advertised)")
+    }
     if tvu_port > 0 {
-        std.sys.Stdio.eprintln("bloodclient turbine tvu udp port $tvu_port (SOCKET_TVU advertised)")
+        std.sys.Stdio.eprintln("bloodclient turbine tvu udp $public_ip:$tvu_port (SOCKET_TVU=10 advertised)")
+        if gossip_port == 0 {
+            std.sys.Stdio.eprintln("bloodclient warning: TVU_PORT=$tvu_port set without GOSSIP_PORT; Solana peers will not insert ContactInfo into CRDS or route Turbine shreds until GOSSIP_PORT is set and publicly reachable")
+        }
     }
     if tpu_me is .Some(tid) {
         std.sys.Stdio.eprintln("bloodclient tpu mTLS identity ${base58(tid.key)}")
@@ -413,6 +496,10 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         } else if seconds >= 5 {
             seconds = 0
             pages.nodes = render_nodes(c, now)
+            if gossip_port > 0 {
+                let _ = broadcast_self_contact(mut c, now, CONTACT_PUSH_FANOUT)
+                c.stats.sent += deliver(gossip, mut c.outbox)
+            }
         } else {
             busy = l.work(c.me, mut c.roster, now)
         }
@@ -439,3 +526,4 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Cloc
     std.sys.Stdio.eprintln("bloodclient stopped: $why")
     1
 }
+

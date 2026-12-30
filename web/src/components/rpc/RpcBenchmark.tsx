@@ -260,7 +260,7 @@ function renderBenchmarkProofCanvas(opts: {
   ctx.fillText("BLOOD CLIENT", padX + 18, 46);
   const brandW = ctx.measureText("BLOOD CLIENT").width;
 
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText("  ·  LIVE BROWSER-MEASURED RPC BENCHMARK", padX + 18 + brandW, 46);
 
@@ -277,7 +277,7 @@ function renderBenchmarkProofCanvas(opts: {
     : `Direct · ${BLOOD_DIRECT_HOST}`;
   ctx.fillText(truncateCanvasText(ctx, routeLine, 370), rightEdge, 50);
 
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.subtle;
   ctx.fillText(
     `${formatUtcTimestamp(new Date())} · ${rows.length} live ${rows.length === 1 ? "call" : "calls"}`,
@@ -308,12 +308,12 @@ function renderBenchmarkProofCanvas(opts: {
   // KPI 1: Blood RPC Median
   const col1X = padX + 20;
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.font = `600 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText("BLOOD RPC MEDIAN", col1X, kpiY + 26);
 
   ctx.textAlign = "right";
-  ctx.font = `700 11px ${fonts.mono}`;
+  ctx.font = `700 12px ${fonts.mono}`;
   ctx.fillStyle =
     summary.bloodTotalExternalRpcCalls === 0 ? PROOF_PALETTE.up : PROOF_PALETTE.warn;
   ctx.fillText(
@@ -331,7 +331,7 @@ function renderBenchmarkProofCanvas(opts: {
     kpiY + 68,
   );
 
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   const bloodSub = [
     bloodMedianSrvMs !== null ? `srv ${formatServerMs(bloodMedianSrvMs)} ms` : null,
@@ -345,7 +345,7 @@ function renderBenchmarkProofCanvas(opts: {
   // KPI 2: Competitor Median
   const col2X = padX + colW + 20;
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.font = `600 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText(
     truncateCanvasText(ctx, `${safeCompetitor.toUpperCase()} MEDIAN`, colW - 40),
@@ -366,7 +366,7 @@ function renderBenchmarkProofCanvas(opts: {
         : PROOF_PALETTE.down;
   ctx.fillText(truncateCanvasText(ctx, peerHeadline, colW - 40), col2X, kpiY + 68);
 
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   const peerSub =
     peerMedianMs !== null
@@ -419,7 +419,7 @@ function renderBenchmarkProofCanvas(opts: {
   }
 
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.font = `600 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText(
     sharedRows.length > 0 ? "WIN MULTIPLIER" : "BENCHMARK RESULT",
@@ -431,7 +431,7 @@ function renderBenchmarkProofCanvas(opts: {
   ctx.fillStyle = winColor;
   ctx.fillText(truncateCanvasText(ctx, winHeadline, colW - 40), col3X, kpiY + 68);
 
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText(truncateCanvasText(ctx, winSub, colW - 40), col3X, kpiY + 91);
 
@@ -462,7 +462,7 @@ function renderBenchmarkProofCanvas(opts: {
   const deltaRightX = rightEdge - 20;
 
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.font = `600 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText("METHOD", methodX, tableY + 21);
   ctx.fillText("BLOOD RPC (RTT · SRV)", bloodX, tableY + 21);
@@ -492,7 +492,7 @@ function renderBenchmarkProofCanvas(opts: {
     ctx.fillStyle = PROOF_PALETTE.bone;
     ctx.fillText(truncateCanvasText(ctx, row.method, methodW), methodX, rowTop + 23);
 
-    ctx.font = `400 11px ${fonts.sans}`;
+    ctx.font = `400 12px ${fonts.sans}`;
     ctx.fillStyle = PROOF_PALETTE.subtle;
     ctx.fillText(truncateCanvasText(ctx, row.detail, methodW), methodX, rowTop + 41);
 
@@ -510,7 +510,7 @@ function renderBenchmarkProofCanvas(opts: {
         row.blood.serverLatencyMs !== undefined &&
         Number.isFinite(row.blood.serverLatencyMs)
       ) {
-        ctx.font = `500 11px ${fonts.mono}`;
+        ctx.font = `500 12px ${fonts.mono}`;
         ctx.fillStyle = PROOF_PALETTE.muted;
         ctx.fillText(` · ${formatServerMs(row.blood.serverLatencyMs)} ms srv`, bloodX + msW, rowTop + 23);
       }
@@ -520,14 +520,14 @@ function renderBenchmarkProofCanvas(opts: {
           ? row.blood.bloodRpcCalls
           : null;
       ctx.textAlign = "right";
-      ctx.font = `600 10.5px ${fonts.mono}`;
+      ctx.font = `600 12px ${fonts.mono}`;
       if (rpcCalls !== null) {
         const rpcLabel = `${rpcCalls} RPC`;
         ctx.fillStyle = rpcCalls === 0 ? PROOF_PALETTE.up : PROOF_PALETTE.warn;
         ctx.fillText(rpcLabel, bloodX + barW, rowTop + 23);
         const rpcW = ctx.measureText(rpcLabel).width;
         const srcText = `${row.blood.bloodSource ?? "blood-rpc"} · `;
-        ctx.font = `500 10.5px ${fonts.mono}`;
+        ctx.font = `500 12px ${fonts.mono}`;
         ctx.fillStyle = PROOF_PALETTE.subtle;
         ctx.fillText(
           truncateCanvasText(ctx, srcText, 130),
@@ -535,7 +535,7 @@ function renderBenchmarkProofCanvas(opts: {
           rowTop + 23,
         );
       } else {
-        ctx.font = `500 10.5px ${fonts.mono}`;
+        ctx.font = `500 12px ${fonts.mono}`;
         ctx.fillStyle = PROOF_PALETTE.subtle;
         ctx.fillText(
           truncateCanvasText(ctx, row.blood.bloodSource ?? "blood-rpc", 140),
@@ -559,7 +559,7 @@ function renderBenchmarkProofCanvas(opts: {
         bloodX,
         rowTop + 23,
       );
-      ctx.font = `500 11px ${fonts.mono}`;
+      ctx.font = `500 12px ${fonts.mono}`;
       ctx.fillStyle = PROOF_PALETTE.subtle;
       ctx.fillText(`${row.blood.ms} ms`, bloodX, rowTop + 41);
     }
@@ -586,7 +586,7 @@ function renderBenchmarkProofCanvas(opts: {
       ctx.fillStyle = compErr.tone.includes("fbbf24") ? PROOF_PALETTE.warn : PROOF_PALETTE.down;
       ctx.fillText(truncateCanvasText(ctx, compErr.text, barW), peerX, rowTop + 23);
 
-      ctx.font = `500 11px ${fonts.mono}`;
+      ctx.font = `500 12px ${fonts.mono}`;
       ctx.fillStyle = PROOF_PALETTE.subtle;
       const errMeta = row.competitor.httpStatus
         ? `HTTP ${row.competitor.httpStatus} · ${row.competitor.ms} ms`
@@ -611,7 +611,7 @@ function renderBenchmarkProofCanvas(opts: {
   // 5. Footer bar
   const footerY = 642;
   ctx.textAlign = "left";
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.subtle;
   ctx.fillText(
     `Equal 1-ping getHealth keep-alive warm-up · Live browser RTT · ${summary.bloodTotalExternalRpcCalls} external RPC`,
@@ -1099,7 +1099,7 @@ export function RpcBenchmark() {
                   role="tab"
                   aria-selected={selected}
                   onClick={() => handleSelectPreset(tab.key)}
-                  className={`flex-1 whitespace-nowrap rounded-[6px] px-2 py-1.5 text-[11.5px] font-semibold transition-colors sm:flex-none sm:px-3 sm:py-1 sm:text-[12px] ${
+                  className={`flex-1 whitespace-nowrap rounded-[6px] px-2 py-1.5 text-[12px] font-semibold transition-colors sm:flex-none sm:px-3 sm:py-1 ${
                     selected ? "bg-well text-bone" : "text-white/60 hover:text-white/90"
                   }`}
                 >
@@ -1208,19 +1208,19 @@ export function RpcBenchmark() {
                   : "border-white/12 focus:border-accent/65"
               }`}
             />
-            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[11.5px]">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[12px]">
               <p className="text-white/55">
                 Direct · {BLOOD_DIRECT_HOST} (Amsterdam) vs your browser-direct RPC · equal 1-ping keep-alive warm-up on both endpoints — key never touches Blood servers
               </p>
               {showCustomError && !customValidation.ok && (
-                <p role="alert" className="font-mono text-[11.5px] text-down">
+                <p role="alert" className="font-mono text-[12px] text-down">
                   {customValidation.reason}
                 </p>
               )}
             </div>
           </div>
         ) : (
-          <p className="mt-2.5 break-words font-mono text-[11px] text-white/55">
+          <p className="mt-2.5 break-words font-mono text-[12px] text-white/55">
             Direct · {BLOOD_DIRECT_HOST} (Amsterdam) vs{" "}
             {safeHostname(selectedMeta.displayTarget) ?? selectedMeta.displayTarget}
             {" · "}equal 1-ping keep-alive warm-up on both endpoints before timed calls
@@ -1236,7 +1236,7 @@ export function RpcBenchmark() {
         >
           {/* Blood RPC Avg */}
           <div className="min-w-0 bg-panel px-4 py-3">
-            <dt className="truncate text-[11.5px] font-medium text-white/60">
+            <dt className="truncate text-[12px] font-medium text-white/60">
               {summary.sharedCount > 0 && summary.sharedCount < summary.bloodOkCount
                 ? `Blood RPC Avg · ${summary.sharedCount} Shared`
                 : detectedEdgeColo
@@ -1267,7 +1267,7 @@ export function RpcBenchmark() {
                     : "Running…"
                   : "Failed"}
             </dd>
-            <p className="mt-1 truncate font-mono text-[11.5px] tabular-nums text-white/60">
+            <p className="mt-1 truncate font-mono text-[12px] tabular-nums text-white/60">
               {summary.bloodOkCount}/{totalCases} ok ·{" "}
               <span
                 className={
@@ -1283,7 +1283,7 @@ export function RpcBenchmark() {
 
           {/* Competitor Avg */}
           <div className="min-w-0 bg-panel px-4 py-3">
-            <dt className="truncate text-[11.5px] font-medium text-white/60">
+            <dt className="truncate text-[12px] font-medium text-white/60">
               {summary.sharedCount > 0 && summary.sharedCount < totalCases
                 ? `${activeLabel} Avg · ${summary.sharedCount} Shared`
                 : `${activeLabel} Avg`}
@@ -1302,7 +1302,7 @@ export function RpcBenchmark() {
                 : competitorFailureHeadline ??
                   (running ? (phase === "warmup" ? "Warming…" : "Running…") : "—")}
             </dd>
-            <p className="mt-1 truncate font-mono text-[11.5px] tabular-nums text-white/60">
+            <p className="mt-1 truncate font-mono text-[12px] tabular-nums text-white/60">
               {summary.peerOkCount}/{totalCases} ok
               {rows.length > summary.peerOkCount
                 ? ` · ${rows.length - summary.peerOkCount} failed`
@@ -1312,7 +1312,7 @@ export function RpcBenchmark() {
 
           {/* Speed Delta */}
           <div className="min-w-0 bg-panel px-4 py-3">
-            <dt className="truncate text-[11.5px] font-medium text-white/60">Speed Delta</dt>
+            <dt className="truncate text-[12px] font-medium text-white/60">Speed Delta</dt>
             <dd
               title={
                 summary.deltaMs !== null && summary.sharedCount > 0
@@ -1325,7 +1325,7 @@ export function RpcBenchmark() {
             </dd>
             <p
               title={speedDeltaSubline}
-              className="mt-1 truncate font-mono text-[11.5px] tabular-nums text-white/60"
+              className="mt-1 truncate font-mono text-[12px] tabular-nums text-white/60"
             >
               {speedDeltaSubline}
             </p>
@@ -1341,14 +1341,14 @@ export function RpcBenchmark() {
               <span className="block truncate font-mono text-[12.5px] font-semibold text-bone">
                 {item.method}
               </span>
-              <p className="mt-0.5 truncate text-[11.5px] text-white/55">{item.detail}</p>
+              <p className="mt-0.5 truncate text-[12px] text-white/55">{item.detail}</p>
             </li>
           ))}
         </ul>
       ) : (
         <>
           {/* Desktop Table Header */}
-          <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/60 sm:grid sm:grid-cols-[minmax(0,1.15fr)_minmax(0,1.25fr)_minmax(0,0.9fr)_86px] sm:items-center sm:gap-3">
+          <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[minmax(0,1.15fr)_minmax(0,1.25fr)_minmax(0,0.9fr)_86px] sm:items-center sm:gap-3">
             <span>Method</span>
             <span className="truncate">
               Direct · <span className="font-mono text-white/75">{BLOOD_DIRECT_HOST}</span>
@@ -1438,12 +1438,12 @@ export function RpcBenchmark() {
                     {item.method}
                   </span>
                   <span
-                    className={`shrink-0 whitespace-nowrap font-mono text-[11.5px] tabular-nums sm:hidden ${delta.tone}`}
+                    className={`shrink-0 whitespace-nowrap font-mono text-[12px] tabular-nums sm:hidden ${delta.tone}`}
                   >
                     {delta.text}
                   </span>
                 </div>
-                <p title={detailLine} className="mt-0.5 truncate text-[11.5px] text-white/55">
+                <p title={detailLine} className="mt-0.5 truncate text-[12px] text-white/55">
                   {detailLine}
                 </p>
               </div>
@@ -1469,17 +1469,17 @@ export function RpcBenchmark() {
                           {bloodSide.ms} ms
                         </span>
                         {bloodEdgeColo && (
-                          <span className="shrink-0 text-[10.5px] text-white/60">
+                          <span className="shrink-0 text-[12px] text-white/60">
                             · {bloodEdgeColo} edge
                           </span>
                         )}
                         {bloodSrvText && (
-                          <span className="shrink-0 text-[10.5px] text-white/50">
+                          <span className="shrink-0 text-[12px] text-white/50">
                             · {bloodSrvText}
                           </span>
                         )}
                       </span>
-                      <span className="flex min-w-0 items-baseline gap-1.5 text-[11px]">
+                      <span className="flex min-w-0 items-baseline gap-1.5 text-[12px]">
                         <span className="truncate text-white/55">
                           {bloodSide.bloodSource ?? "blood-rpc"}
                         </span>
@@ -1511,7 +1511,7 @@ export function RpcBenchmark() {
                     >
                       {bloodSide.error ?? "Failed"}
                     </span>
-                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-white/45">
+                    <span className="mt-0.5 block font-mono text-[12px] tabular-nums text-white/45">
                       {bloodSide.ms} ms
                     </span>
                   </div>
@@ -1559,7 +1559,7 @@ export function RpcBenchmark() {
                     >
                       {compError?.text ?? "Failed"}
                     </span>
-                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-white/45">
+                    <span className="mt-0.5 block font-mono text-[12px] tabular-nums text-white/45">
                       {compSide.httpStatus
                         ? `HTTP ${compSide.httpStatus} · ${compSide.ms} ms`
                         : `${compSide.ms} ms`}
@@ -1578,7 +1578,7 @@ export function RpcBenchmark() {
                 <div className="mt-2 grid grid-cols-2 gap-3 sm:hidden">
                   {/* Mobile Blood Cell */}
                   <div className="min-w-0">
-                    <div className="flex items-baseline justify-between gap-1 font-mono text-[11.5px] tabular-nums">
+                    <div className="flex items-baseline justify-between gap-1 font-mono text-[12px] tabular-nums">
                       <span className="text-white/55">Blood</span>
                       {!bloodSide ? (
                         <span className="text-accent">Racing…</span>
@@ -1589,7 +1589,7 @@ export function RpcBenchmark() {
                       )}
                     </div>
                     {!bloodSide ? (
-                      <p className="mt-1 font-mono text-[10.5px] text-white/45">
+                      <p className="mt-1 font-mono text-[12px] text-white/45">
                         {isBloodPending ? "In flight…" : "—"}
                       </p>
                     ) : bloodSide.ok ? (
@@ -1602,7 +1602,7 @@ export function RpcBenchmark() {
                             }`}
                           />
                         </div>
-                        <div className="mt-1 flex items-baseline justify-between gap-1 font-mono text-[10.5px]">
+                        <div className="mt-1 flex items-baseline justify-between gap-1 font-mono text-[12px]">
                           <span className="truncate text-white/50">{mobileBloodMeta}</span>
                           {bloodRpcCalls !== null && (
                             <span
@@ -1616,7 +1616,7 @@ export function RpcBenchmark() {
                         </div>
                       </>
                     ) : (
-                      <p className="mt-1 truncate font-mono text-[10.5px] text-down">
+                      <p className="mt-1 truncate font-mono text-[12px] text-down">
                         {bloodSide.error ?? "Failed"}
                       </p>
                     )}
@@ -1624,7 +1624,7 @@ export function RpcBenchmark() {
 
                   {/* Mobile Competitor Cell */}
                   <div className="min-w-0">
-                    <div className="flex items-baseline justify-between gap-1 font-mono text-[11.5px] tabular-nums">
+                    <div className="flex items-baseline justify-between gap-1 font-mono text-[12px] tabular-nums">
                       <span className="truncate text-white/55">{activeLabel}</span>
                       {!compSide ? (
                         <span className="shrink-0 text-accent">
@@ -1639,7 +1639,7 @@ export function RpcBenchmark() {
                       )}
                     </div>
                     {!compSide ? (
-                      <p className="mt-1 font-mono text-[10.5px] text-white/45">
+                      <p className="mt-1 font-mono text-[12px] text-white/45">
                         {isCompPending ? "In flight…" : "—"}
                       </p>
                     ) : compSide.ok ? (
@@ -1652,7 +1652,7 @@ export function RpcBenchmark() {
                     ) : (
                       <p
                         title={compSide.error ?? "Failed"}
-                        className={`mt-1 truncate font-mono text-[11px] font-semibold ${
+                        className={`mt-1 truncate font-mono text-[12px] font-semibold ${
                           compError?.tone ?? "text-down"
                         }`}
                       >
@@ -1670,7 +1670,7 @@ export function RpcBenchmark() {
       )}
 
       {/* Honest Methodology Footer */}
-      <div className="border-t border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] leading-relaxed text-white/55">
+      <div className="border-t border-white/10 bg-white/[0.02] px-4 py-2 text-[12px] leading-relaxed text-white/55">
         Both endpoints receive one untimed{" "}
         <span className="font-mono text-white/75">getHealth</span> keep-alive warm-up ping, then
         each method fires simultaneously from your browser to{" "}

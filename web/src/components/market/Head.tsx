@@ -247,7 +247,7 @@ export function Head({
               {transferFeePct !== null && (
                 <span
                   title="Token transfer fee applied on buys, sells, and transfers"
-                  className="inline-flex shrink-0 items-center gap-0.5 text-[11.5px] font-semibold leading-none tabular-nums text-[#f59e0b]"
+                  className="inline-flex shrink-0 items-center gap-0.5 text-[12px] font-semibold leading-none tabular-nums text-[#f59e0b]"
                 >
                   <Percent size={11} weight="bold" aria-hidden />
                   {formatTax(transferFeePct)}
@@ -268,7 +268,7 @@ export function Head({
             {/* Row 2: Visual-first telemetry micro-row + research/social icons */}
             <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 @[640px]:h-[20px] @[640px]:flex-nowrap">
               {hasMeta && (
-                <div className="flex min-w-0 items-center gap-x-2 text-[11.5px] leading-none text-white/65">
+                <div className="flex min-w-0 items-center gap-x-2 text-[12px] leading-none text-white/65">
                   {ageLabel && (
                     <span
                       title={`Created ${ageLabel} ago`}
@@ -293,7 +293,7 @@ export function Head({
                   {showNonSolQuote && place?.symbol && (
                     <span
                       title={venueTitle}
-                      className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-white/55"
+                      className="inline-flex shrink-0 items-center gap-0.5 text-[12px] font-medium text-white/55"
                     >
                       <span>/</span>
                       {place.symbol === "USDC" && <UsdcMark size={11} className="shrink-0" />}
@@ -355,7 +355,7 @@ export function Head({
         {/* Right terminal KPI strip */}
         <dl className="grid grid-cols-2 gap-px border-t border-white/10 bg-white/10 tabular-nums @[540px]:grid-cols-4 @[820px]:grid-cols-[minmax(0,1.25fr)_repeat(6,minmax(0,1fr))] @[1040px]:flex-1 @[1040px]:grid-cols-[minmax(108px,1.2fr)_minmax(84px,1fr)_minmax(74px,0.9fr)_minmax(66px,0.82fr)_minmax(82px,0.95fr)_minmax(106px,1.2fr)_minmax(70px,0.85fr)] @[1040px]:border-t-0 @[1040px]:border-l @[1040px]:border-white/10 @[1220px]:grid-cols-[minmax(112px,1.2fr)_minmax(86px,1fr)_minmax(76px,0.9fr)_minmax(68px,0.82fr)_minmax(84px,0.95fr)_minmax(112px,1.2fr)_minmax(72px,0.85fr)_minmax(76px,0.88fr)]">
           <div className="col-span-2 flex flex-col justify-center bg-[#101012] px-2.5 py-1.5 @[820px]:col-span-1 xl:px-3">
-            <dt className="flex h-[13px] items-center whitespace-nowrap text-[10.5px] font-medium leading-none text-white/50">
+            <dt className="flex h-[14px] items-center whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
               Market cap
             </dt>
             <dd className="mt-1 flex h-[20px] items-center whitespace-nowrap text-[19px] font-bold leading-none tracking-[-0.025em] text-bone sm:text-[21px]">
@@ -401,7 +401,7 @@ export function Head({
             }
             className="relative order-last col-span-2 flex flex-col justify-center bg-[#101012] px-2.5 pt-1.5 pb-3 @[540px]:order-none @[540px]:col-span-1 @[540px]:py-1.5 xl:px-3"
           >
-            <dt className="flex h-[13px] items-center gap-1 whitespace-nowrap text-[10.5px] font-medium leading-none text-white/50">
+            <dt className="flex h-[14px] items-center gap-1 whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
               <CrownSimple size={11} weight="fill" aria-hidden className="shrink-0 text-[#d4a843]" />
               <span>ATH</span>
             </dt>
@@ -411,7 +411,7 @@ export function Head({
               </span>
               {athDropLabel && (
                 <span
-                  className={`text-[11px] font-semibold leading-none ${
+                  className={`text-[12px] font-semibold leading-none ${
                     nearAth ? "text-up" : "text-white/55"
                   }`}
                 >
@@ -444,7 +444,7 @@ export function Head({
               aria-label={cabalTitle}
               className="flex size-full flex-col justify-center px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.04] focus-visible:-outline-offset-2 xl:px-3"
             >
-              <span className="flex h-[13px] items-center whitespace-nowrap text-[10.5px] font-medium leading-none text-white/50">
+              <span className="flex h-[14px] items-center whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
                 {cabalLabel}
               </span>
               <span
@@ -514,7 +514,7 @@ function Kpi({
       title={title}
       className={`flex flex-col justify-center bg-[#101012] px-2.5 py-1.5 xl:px-3 ${className}`}
     >
-      <dt className="flex h-[13px] items-center whitespace-nowrap text-[10.5px] font-medium leading-none text-white/50">
+      <dt className="flex h-[14px] items-center whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
         {label}
       </dt>
       <dd className="mt-1 flex h-[20px] items-center whitespace-nowrap text-[13.5px] font-semibold leading-none text-bone">

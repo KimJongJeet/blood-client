@@ -52,6 +52,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isUnverifiedDryRunPayload(raw: unknown): boolean {
+  if (!isPlainObject(raw)) return false;
+  if (raw.bloodUnverified === true || raw.unverified === true) return true;
+  if (raw.verified === false || raw.executed === false) return true;
+  if ("meta" in raw && raw.meta === null) return true;
+  return false;
+}
+
 function asNonNegInt(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
   const n = Math.trunc(value);
@@ -84,9 +92,8 @@ async function runZeroRpcDryRun(bytes: Uint8Array, budgetMs = DRY_RUN_BUDGET_MS)
   try {
     if (remainingMs() <= 50) return { status: "skipped" };
 
-    let svmSim = parseSvmSimulate(
-      parseJsonSafe(await postMarket("/market/rpc/simulate", bytes, Math.min(remainingMs(), 1_400))),
-    );
+    let rawSim = parseJsonSafe(await postMarket("/market/rpc/simulate", bytes, Math.min(remainingMs(), 1_400)));
+    let svmSim = parseSvmSimulate(rawSim);
 
     if (svmSim && !svmSim.sure) {
       const neededKeys = Array.from(new Set([...svmSim.missing, ...svmSim.stale]));
@@ -131,12 +138,14 @@ async function runZeroRpcDryRun(bytes: Uint8Array, budgetMs = DRY_RUN_BUDGET_MS)
                 (!isPlainObject(seedRes) || seedRes.ok !== false) &&
                 remainingMs() > 150
               ) {
-                const retried = parseSvmSimulate(
-                  parseJsonSafe(
-                    await postMarket("/market/rpc/simulate", bytes, Math.min(remainingMs(), 1_000)),
-                  ),
+                const retriedRaw = parseJsonSafe(
+                  await postMarket("/market/rpc/simulate", bytes, Math.min(remainingMs(), 1_000)),
                 );
-                if (retried) svmSim = retried;
+                const retried = parseSvmSimulate(retriedRaw);
+                if (retried) {
+                  rawSim = retriedRaw;
+                  svmSim = retried;
+                }
               }
             }
           }
@@ -153,6 +162,9 @@ async function runZeroRpcDryRun(bytes: Uint8Array, budgetMs = DRY_RUN_BUDGET_MS)
         source: "blood-svm",
         rpcCalls: 0,
       };
+    }
+    if (isUnverifiedDryRunPayload(rawSim)) {
+      return { status: "skipped" };
     }
     return { status: "passed" };
   } catch {
@@ -218,6 +230,9 @@ export async function POST(request: Request) {
   let signature: string;
   try {
     const { message, signatures } = VersionedTransaction.deserialize(bytes);
+    if (!signatures.length || signatures[0].every((byte) => byte === 0)) {
+      return refuse("This transaction is not signed.", 400);
+    }
     programs = message.compiledInstructions.map((one) => message.staticAccountKeys[one.programIdIndex]?.toBase58() ?? "");
     signature = base58(signatures[0]);
   } catch {

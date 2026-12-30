@@ -130,12 +130,12 @@ function entityKindLabel(kind: ExplorerAddressData["labelKind"]): string | null 
 
 function sourceLabel(data: ExplorerAddressData): string {
   if (data.rpcCalls === 0) {
-    if (data.dataSource === "mixed") return "0-RPC · Blood SVM + State NVMe";
-    if (data.dataSource === "blood-state") return "0-RPC · Blood State NVMe";
-    return "0-RPC · Blood SVM";
+    if (data.dataSource === "mixed") return "Blood SVM + State NVMe · 0 external RPC";
+    if (data.dataSource === "blood-state") return "Blood State NVMe · 0 external RPC";
+    return "Blood SVM · 0 external RPC";
   }
-  if (data.source === "blood") return "Zero-RPC Blood SVM";
-  if (data.source === "blood+rpc") return "Blood SVM + RPC";
+  if (data.source === "blood") return "Blood SVM · local";
+  if (data.source === "blood+rpc") return "Blood SVM + RPC fallback";
   return "RPC Fallback";
 }
 
@@ -572,7 +572,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                     </span>
                   </>
                 )}
-                <span className="ml-auto hidden font-mono text-[11.5px] text-white/40 sm:inline">
+                <span className="ml-auto hidden font-mono text-[12px] text-white/40 sm:inline">
                   {sourceLabel(data)}
                 </span>
               </div>
@@ -634,7 +634,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                 </p>
               )}
 
-              <p className="mt-1.5 font-mono text-[11px] text-white/40 sm:hidden">{sourceLabel(data)}</p>
+              <p className="mt-1.5 font-mono text-[12px] text-white/40 sm:hidden">{sourceLabel(data)}</p>
             </div>
 
             {showScreenerAction && (
@@ -714,14 +714,14 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                   <span className="font-medium text-white/75">Terminals:</span> No router fingerprints recorded
                 </span>
               </div>
-              <span className="font-mono text-[11px] text-white/40">0-RPC Blood SVM</span>
+              <span className="font-mono text-[12px] text-white/40">Blood SVM</span>
             </section>
           ) : (
             <div className="grid items-stretch gap-4 lg:grid-cols-2">
               {/* Left Card: SOL Funding Ancestry */}
               <ExplorerSection
                 title="SOL Funding Ancestry"
-                right={<span className="font-mono text-[11.5px] text-white/45">Zero-RPC Blood SVM</span>}
+                right={<span className="font-mono text-[12px] text-white/45">Blood SVM</span>}
                 className="flex h-full flex-col"
                 bodyClassName="flex flex-1 flex-col justify-between"
               >
@@ -740,17 +740,17 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                             className="absolute bottom-0 left-[11px] top-[22px] w-px bg-white/12"
                           />
                         )}
-                        <div className="relative z-10 mt-0.5 flex size-[22px] shrink-0 items-center justify-center font-mono text-[11px] font-semibold tabular-nums text-white/55">
+                        <div className="relative z-10 mt-0.5 flex size-[22px] shrink-0 items-center justify-center font-mono text-[12px] font-semibold tabular-nums text-white/55">
                           {String(idx + 1).padStart(2, "0")}
                         </div>
                         <div className="min-w-0 flex-1 border-b border-white/[0.06] pb-3.5 last:border-b-0 last:pb-0">
                           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                             <div className="flex min-w-0 items-baseline gap-2">
-                              <span className="shrink-0 text-[11.5px] font-medium text-white/45">
+                              <span className="shrink-0 text-[12px] font-medium text-white/45">
                                 {hopTitle}
                               </span>
                               {hopKind && (
-                                <span className={`shrink-0 font-mono text-[11px] font-semibold ${entityTone(edge.funderKind)}`}>
+                                <span className={`shrink-0 font-mono text-[12px] font-semibold ${entityTone(edge.funderKind)}`}>
                                   {hopKind}
                                 </span>
                               )}
@@ -768,7 +768,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                               kind={edge.funderKind}
                               shortEnds={5}
                             />
-                            <div className="flex shrink-0 items-center gap-2 font-mono text-[11.5px] tabular-nums text-white/45">
+                            <div className="flex shrink-0 items-center gap-2 font-mono text-[12px] tabular-nums text-white/45">
                               {edge.at && (
                                 <span title={formatUtcTimestamp(edge.at)}>
                                   {formatRelativeAge(edge.at, now)}
@@ -864,7 +864,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                               Masking caught
                             </span>
                           </div>
-                          <span className="shrink-0 font-mono text-[11.5px] font-semibold tabular-nums text-[#fde68a]">
+                          <span className="shrink-0 font-mono text-[12px] font-semibold tabular-nums text-[#fde68a]">
                             {count(evt.count)} {evt.count === 1 ? "trade" : "trades"}
                           </span>
                         </div>
@@ -912,7 +912,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                               {meta.name}
                             </span>
                             {entry.maskedCount > 0 && (
-                              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold tabular-nums text-[#fbbf24]">
+                              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[12px] font-semibold tabular-nums text-[#fbbf24]">
                                 <SpoofMaskMark size={13} />
                                 <span>{count(entry.maskedCount)} masked</span>
                               </span>
@@ -920,7 +920,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                           </div>
                           <div className="flex shrink-0 items-baseline gap-2 font-mono text-[12px] tabular-nums">
                             <span className="text-bone">{count(entry.count)}</span>
-                            <span className="w-[40px] text-right text-[11px] text-white/45">
+                            <span className="w-[40px] text-right text-[12px] text-white/45">
                               {share >= 10 ? Math.round(share) : share.toFixed(1)}%
                             </span>
                           </div>
@@ -979,7 +979,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                     )}
                     {item.countValue !== null && (
                       <span
-                        className={`font-mono text-[11px] font-medium tabular-nums sm:text-[11.5px] ${
+                        className={`font-mono text-[12px] font-medium tabular-nums ${
                           active ? "text-accent" : "text-white/50"
                         }`}
                       >
@@ -1044,7 +1044,7 @@ function AddressTradesTable({
     <div className="overflow-x-auto">
       <table className="w-full min-w-[660px] border-collapse text-left text-[13px] tabular-nums">
         <thead>
-          <tr className="border-b border-white/10 bg-white/[0.015] text-[11.5px] font-medium text-white/50">
+          <tr className="border-b border-white/10 bg-white/[0.015] text-[12px] font-medium text-white/50">
             <th className="px-4 py-2.5 font-medium">Time</th>
             <th className="px-3 py-2.5 font-medium">Side</th>
             <th className="px-3 py-2.5 font-medium">Token</th>
@@ -1105,7 +1105,7 @@ function AddressTradesTable({
                         {desc.real.shortName}
                       </span>
                       {desc.isMasked && desc.masked && (
-                        <span className="font-mono text-[11px] font-medium text-[#fbbf24]">
+                        <span className="font-mono text-[12px] font-medium text-[#fbbf24]">
                           faking {desc.masked.shortName}
                         </span>
                       )}
@@ -1150,7 +1150,7 @@ function AddressPositionsTable({
     <div className="overflow-x-auto">
       <table className="w-full min-w-[740px] border-collapse text-left text-[13px] tabular-nums">
         <thead>
-          <tr className="border-b border-white/10 bg-white/[0.015] text-[11.5px] font-medium text-white/50">
+          <tr className="border-b border-white/10 bg-white/[0.015] text-[12px] font-medium text-white/50">
             <th className="px-4 py-2.5 font-medium">Token</th>
             <th className="px-3 py-2.5 text-right font-medium">Holdings</th>
             <th className="px-3 py-2.5 text-right font-medium">Worth</th>
@@ -1179,18 +1179,18 @@ function AddressPositionsTable({
                       {pos.symbol}
                     </Link>
                     {pos.early && (
-                      <span className="shrink-0 font-mono text-[11px] font-semibold text-accent">
+                      <span className="shrink-0 font-mono text-[12px] font-semibold text-accent">
                         Early
                       </span>
                     )}
                     {isHiddenSplit && (
-                      <span className="shrink-0 font-mono text-[11px] font-semibold text-[#fbbf24]">
+                      <span className="shrink-0 font-mono text-[12px] font-semibold text-[#fbbf24]">
                         Split
                       </span>
                     )}
                   </div>
                   {pos.name && pos.name !== pos.symbol && (
-                    <p className="truncate text-[11.5px] text-white/45">{pos.name}</p>
+                    <p className="truncate text-[12px] text-white/45">{pos.name}</p>
                   )}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12.5px] text-bone">
@@ -1254,7 +1254,7 @@ function AddressFundedTable({
     <div className="overflow-x-auto">
       <table className="w-full min-w-[540px] border-collapse text-left text-[13px] tabular-nums">
         <thead>
-          <tr className="border-b border-white/10 bg-white/[0.015] text-[11.5px] font-medium text-white/50">
+          <tr className="border-b border-white/10 bg-white/[0.015] text-[12px] font-medium text-white/50">
             <th className="px-4 py-2.5 font-medium">Recipient Wallet</th>
             <th className="px-3 py-2.5 text-right font-medium">SOL Funded</th>
             <th className="px-3 py-2.5 text-right font-medium">Time</th>
@@ -1382,7 +1382,7 @@ function AddressAccountPanel({ data }: { data: ExplorerAddressData }): React.JSX
           <div className="overflow-x-auto">
             <table className="w-full min-w-[440px] border-collapse text-left text-[13px] tabular-nums">
               <thead>
-                <tr className="border-b border-white/[0.06] text-[11.5px] font-medium text-white/50">
+                <tr className="border-b border-white/[0.06] text-[12px] font-medium text-white/50">
                   <th className="px-4 py-2 font-medium">Token Mint</th>
                   <th className="px-3 py-2 text-right font-medium">Balance</th>
                   <th className="px-4 py-2 text-right font-medium">Screener</th>
@@ -1486,7 +1486,7 @@ function AddressNvmeTokensTable({
             ·
           </span>
           <span className="text-white/45">
-            0-RPC Blood State NVMe{complete === false ? " (partial snapshot)" : ""}
+            Blood State NVMe{complete === false ? " (partial snapshot)" : ""}
           </span>
         </span>
         {tokens.length > 8 && (
@@ -1535,7 +1535,7 @@ function AddressNvmeTokensTable({
                       </Link>
                       <CopyHashButton value={tok.mint} size={12} />
                       <span
-                        className={`shrink-0 font-mono text-[10.5px] font-semibold ${
+                        className={`shrink-0 font-mono text-[12px] font-semibold ${
                           isT22 ? "text-[#fbbf24]" : "text-white/45"
                         }`}
                       >
@@ -1570,7 +1570,7 @@ function AddressNvmeTokensTable({
           <div className="hidden overflow-x-auto sm:block">
             <table className="w-full min-w-[640px] border-collapse text-left text-[13px] tabular-nums">
               <thead>
-                <tr className="border-b border-white/10 bg-white/[0.015] text-[11.5px] font-medium text-white/50">
+                <tr className="border-b border-white/10 bg-white/[0.015] text-[12px] font-medium text-white/50">
                   <th className="px-4 py-2.5 font-medium">Token</th>
                   <th className="px-3 py-2.5 text-right font-medium">Balance</th>
                   <th className="px-3 py-2.5 text-right font-medium">Value</th>
@@ -1606,7 +1606,7 @@ function AddressNvmeTokensTable({
                           <CopyHashButton value={tok.mint} size={12} />
                         </div>
                         {tok.symbol && (
-                          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
+                          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-white/45">
                             {tok.name && tok.name !== tok.symbol && (
                               <span className="truncate">{tok.name}</span>
                             )}
@@ -1618,7 +1618,7 @@ function AddressNvmeTokensTable({
                             <Link
                               href={`/explorer/address/${tok.mint}`}
                               title={tok.mint}
-                              className="shrink-0 font-mono text-[11px] text-white/45 transition-colors hover:text-white/80 hover:underline"
+                              className="shrink-0 font-mono text-[12px] text-white/45 transition-colors hover:text-white/80 hover:underline"
                             >
                               {short(tok.mint, 5)}
                             </Link>
@@ -1641,7 +1641,7 @@ function AddressNvmeTokensTable({
                           <span className="text-white/35">-</span>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[11.5px] font-semibold">
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12px] font-semibold">
                         <span
                           title={isT22 ? "Token-2022 Program" : "SPL Token Program"}
                           className={isT22 ? "text-[#fbbf24]" : "text-white/55"}
@@ -1719,13 +1719,13 @@ function AddressNvmeSignaturesTable({
           <span aria-hidden className="mx-1.5 text-white/25">
             ·
           </span>
-          <span className="text-white/45">0-RPC Blood State NVMe</span>
+          <span className="text-white/45">Blood State NVMe</span>
         </span>
       </div>
       <div className="overflow-x-auto">
         <table className="w-full min-w-[560px] border-collapse text-left text-[13px] tabular-nums">
           <thead>
-            <tr className="border-b border-white/10 bg-white/[0.015] text-[11.5px] font-medium text-white/50">
+            <tr className="border-b border-white/10 bg-white/[0.015] text-[12px] font-medium text-white/50">
               <th className="px-4 py-2.5 font-medium">Signature</th>
               <th className="px-3 py-2.5 text-right font-medium">Slot</th>
               <th className="px-3 py-2.5 text-right font-medium">Age</th>

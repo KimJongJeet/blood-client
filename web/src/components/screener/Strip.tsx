@@ -104,8 +104,8 @@ export function Strip({ launches }: { launches: Launches | null }) {
   const pushLive = Boolean(launches?.pushLive);
   const feeStd = sseFeeStd ?? polledFeeStd;
   const feeTitle = pushLive
-    ? "Live 0-RPC Blood SVM priority fee (p50) · Native push active · Click to open Blood RPC & WebSocket workbench"
-    : "Live 0-RPC Blood SVM priority fee (p50) · Click to open Blood RPC & WebSocket workbench";
+    ? "Live Blood-first SVM priority fee (p50) · Native push active · Click to open Blood RPC & WebSocket workbench"
+    : "Live Blood-first SVM priority fee (p50) · Click to open Blood RPC & WebSocket workbench";
 
   return (
     <header className="relative z-[25]">

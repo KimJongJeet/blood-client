@@ -118,7 +118,7 @@ export async function JitoMevShield() {
             ["3.62 ms", "Amsterdam Block Engine relay hop"],
             ["1–5 txs", "atomic bundle size"],
             ["8", "official mainnet tip accounts"],
-            ["0 RPC", "dry-run and bundle simulation"],
+            ["Blood-first", "local dry-run & bundle sim"],
           ]}
         />
         <P>

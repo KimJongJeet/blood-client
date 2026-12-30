@@ -90,7 +90,7 @@ const SPOOF_JSON_CODE = `{
   "source": "blood-svm"
 }`;
 
-const CANDLES_HEADER_CODE = `// web/src/app/api/candles/[mint]/route.ts — verified zero-Jupiter, zero-RPC OHLCV path
+const CANDLES_HEADER_CODE = `// web/src/app/api/candles/[mint]/route.ts — Blood-first OHLCV path
 const RING_CACHE_MAX = 400;
 const RING_CACHE_TTL_MS = 30_000;
 const RING_CANDLES_MAX = 1_000;
@@ -117,7 +117,7 @@ export async function ForensicsEngine() {
         </P>
         <Code code={FUNDER_INGEST_CODE} file="svm/funder.blood" lang="blood" />
         <P>
-          When inspecting any wallet via <C>/market/explorer/address/&lt;ADDR&gt;</C> or the zero-RPC JSON-RPC method <C>blood_getFundingAncestry</C>, <C>svm/explorer.blood</C> walks up to <C>3</C> ancestor hops cycle-safely (<C>wallet -&gt; parent -&gt; grandparent -&gt; root</C>) and runs a scan-bounded reverse lookup (<C>EXP_FUNDER_SCAN_CAP = 400,000</C>) to surface sibling wallets funded by the same source (<C>fundedChildren</C>). In <C>web/src/lib/forensics-read.ts</C>, <C>KNOWN_FUNDERS</C> tags over 60 verified mainnet entities across centralized exchange hot wallets (Binance, OKX, Bybit, Coinbase, KuCoin, Gate.io, MEXC, Kraken, Bitget, HTX, Crypto.com, Upbit, Robinhood, Bitfinex, Bitstamp), cross-chain bridges and instant exchangers (ChangeNOW, FixedFloat, Relay, Mayan, deBridge, Wormhole, Allbridge, Circle CCTP, LayerZero), shielded privacy pools (Privacy Cash, Elusiv), and trading-bot fee routers.
+          When inspecting any wallet via <C>/market/explorer/address/&lt;ADDR&gt;</C> or the Blood-native JSON-RPC method <C>blood_getFundingAncestry</C>, <C>svm/explorer.blood</C> walks up to <C>3</C> ancestor hops cycle-safely (<C>wallet -&gt; parent -&gt; grandparent -&gt; root</C>) and runs a scan-bounded reverse lookup (<C>EXP_FUNDER_SCAN_CAP = 400,000</C>) to surface sibling wallets funded by the same source (<C>fundedChildren</C>). In <C>web/src/lib/forensics-read.ts</C>, <C>KNOWN_FUNDERS</C> tags over 60 verified mainnet entities across centralized exchange hot wallets (Binance, OKX, Bybit, Coinbase, KuCoin, Gate.io, MEXC, Kraken, Bitget, HTX, Crypto.com, Upbit, Robinhood, Bitfinex, Bitstamp), cross-chain bridges and instant exchangers (ChangeNOW, FixedFloat, Relay, Mayan, deBridge, Wormhole, Allbridge, Circle CCTP, LayerZero), shielded privacy pools (Privacy Cash, Elusiv), and trading-bot fee routers.
         </P>
       </Part>
 
@@ -170,7 +170,7 @@ export async function ForensicsEngine() {
           ]}
         />
         <P>
-          In the same zero-RPC pass, <C>read_coin_safety</C> in <C>svm/funder.blood</C> decodes live mint and pool accounts directly from <C>blood-svm</C>&apos;s <C>Store</C> to surface mint and freeze authorities, Token-2022 TLV extensions (epoch-aware transfer fee basis points, permanent delegate, transfer hook, default frozen state, close authority, metadata mutability), and bonding-curve or burned PumpSwap LP supply status (<C>lockKind: &quot;curve&quot; | &quot;burned&quot;</C>).
+          In the same local pass, <C>read_coin_safety</C> in <C>svm/funder.blood</C> decodes live mint and pool accounts directly from <C>blood-svm</C>&apos;s <C>Store</C> to surface mint and freeze authorities, Token-2022 TLV extensions (epoch-aware transfer fee basis points, permanent delegate, transfer hook, default frozen state, close authority, metadata mutability), and bonding-curve or burned PumpSwap LP supply status (<C>lockKind: &quot;curve&quot; | &quot;burned&quot;</C>).
         </P>
         <Callout look="rule" title="Why raw-block execution catches clusters that RPC terminals miss">
           Terminals built on rate-limited third-party RPC APIs must issue dozens of paginated <C>getSignaturesForAddress</C> and <C>getTransaction</C> requests per token just to trace 1-hop funders, forcing them to truncate holder sets, skip 2-hop grandparent backtracking, or serve stale caches. Because <C>blood-svm</C> indexes every verified System transfer, SPL split, and swap slot directly from raw mainnet blocks at <C>0 RPC</C>, multi-hop funding trees and stealth distributor clusters resolve in milliseconds without hitting API quotas.
@@ -250,18 +250,18 @@ export async function ForensicsEngine() {
             ["940k+", "live indexed SOL funders"],
             ["20", "fingerprinted terminals & bots"],
             ["400", "warm OHLCV ring-cache series"],
-            ["0", "Jupiter & RPC calls on hot routes"],
+            ["Blood-first", "SVM hot path + fallback"],
           ]}
         />
         <P>
-          The screener charting and discovery pipeline removes external Jupiter and third-party RPC dependencies from hot paths. <C>GET /api/candles/[mint]</C> (<C>web/src/app/api/candles/[mint]/route.ts</C>) reads live OHLCV bars across eight timeframes (<C>1s</C>, <C>15s</C>, <C>1m</C>, <C>5m</C>, <C>15m</C>, <C>1h</C>, <C>4h</C>, <C>1d</C>; up to <C>1,000</C> bars per call in market-cap or price, USD or SOL) directly from <C>blood-svm</C>&apos;s <C>/market/candles/</C> endpoint. To insulate active charts from brief process restarts, the route maintains a bounded <C>400</C>-entry warm LRU ring cache (<C>30 s</C> TTL, up to <C>1,000</C> merged bars per <C>(mint, step, what, unit)</C> series) and stamps every response with <C>X-Blood-Source: blood-svm</C>, <C>X-Blood-Rpc-Calls: 0</C>, and <C>X-Blood-Jupiter-Calls: 0</C>.
+          The screener charting and discovery pipeline serves hot paths from Blood SVM first, reserving external Jupiter or RPC fallbacks strictly for cold or unindexed misses. <C>GET /api/candles/[mint]</C> (<C>web/src/app/api/candles/[mint]/route.ts</C>) reads live OHLCV bars across eight timeframes (<C>1s</C>, <C>15s</C>, <C>1m</C>, <C>5m</C>, <C>15m</C>, <C>1h</C>, <C>4h</C>, <C>1d</C>; up to <C>1,000</C> bars per call in market-cap or price, USD or SOL) directly from <C>blood-svm</C>&apos;s <C>/market/candles/</C> endpoint. To insulate active charts from brief process restarts, the route maintains a bounded <C>400</C>-entry warm LRU ring cache (<C>30 s</C> TTL, up to <C>1,000</C> merged bars per <C>(mint, step, what, unit)</C> series) and stamps every response with <C>X-Blood-Source: blood-svm</C>, <C>X-Blood-Rpc-Calls: 0</C>, and <C>X-Blood-Jupiter-Calls: 0</C>.
         </P>
         <Code code={CANDLES_HEADER_CODE} file="web/src/app/api/candles/[mint]/route.ts" lang="typescript" />
         <P>
           Token discovery in <C>GET /api/tokens/search</C> (<C>web/src/app/api/tokens/search/route.ts</C>) executes a three-tier waterfall that keeps routine lookups entirely on local Blood infrastructure while preserving long-tail reach:
         </P>
         <Table
-          label="Three-tier Zero-Jupiter-first token search pipeline"
+          label="Three-tier Blood-first token search pipeline"
           head={["Search Tier", "Trigger Condition", "Resolution Path", "Verified Headers"]}
           named={[1, 2, 3]}
           widths="minmax(0,0.8fr) minmax(0,1fr) minmax(0,1.4fr) minmax(0,0.95fr)"
@@ -287,7 +287,7 @@ export async function ForensicsEngine() {
           ]}
         />
         <P>
-          Explore live zero-RPC candles, cluster graphs, and spoof badges in the <A href="/screener">Screener</A>, inspect any wallet or transaction directly in the <A href="/explorer">Explorer</A>, or integrate programmatic funding and spoof queries through the <A href="/docs/rpc-api">Blood RPC API</A>.
+          Explore live Blood-first candles, cluster graphs, and spoof badges in the <A href="/screener">Screener</A>, inspect any wallet or transaction directly in the <A href="/explorer">Explorer</A>, or integrate programmatic funding and spoof queries through the <A href="/docs/rpc-api">Blood RPC API</A>.
         </P>
       </Part>
     </Chapter>

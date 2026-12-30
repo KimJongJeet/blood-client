@@ -22,8 +22,9 @@ use crate::types::{
 use crate::zk::ZkWatcher;
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -31,6 +32,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,11 +247,183 @@ pub fn spawn_snapshot_if_idle(state: &Arc<AppState>) -> bool {
     true
 }
 
+const DEFAULT_RPC_RATE_LIMIT_RPS: f64 = 120.0;
+const RATE_LIMIT_MAX_BUCKETS: usize = 16_384;
+
+#[derive(Debug, Clone, Copy)]
+struct TokenBucketState {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// In-process per-IP token-bucket rate limiter for all HTTP routes.
+///
+/// Respects `CF-Connecting-IP`, then the first IP in `X-Forwarded-For`, then peer socket IP,
+/// and always exempts localhost loopback (`127.0.0.1` / `::1`) so local node and health checks
+/// are never throttled.
+pub struct IpTokenBucketLimiter {
+    rps: f64,
+    burst: f64,
+    buckets: parking_lot::Mutex<HashMap<IpAddr, TokenBucketState>>,
+}
+
+impl IpTokenBucketLimiter {
+    /// Creates a token-bucket rate limiter from `BLOOD_RPC_RATE_LIMIT_RPS` (default 120 RPS, burst 240).
+    pub fn from_env() -> Self {
+        let rps = std::env::var("BLOOD_RPC_RATE_LIMIT_RPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(DEFAULT_RPC_RATE_LIMIT_RPS);
+        Self::new(rps, rps * 2.0)
+    }
+
+    /// Creates a token-bucket rate limiter with explicit refill rate (`rps`) and maximum `burst`.
+    pub fn new(rps: f64, burst: f64) -> Self {
+        let safe_rps = if rps.is_finite() && rps > 0.0 {
+            rps
+        } else {
+            DEFAULT_RPC_RATE_LIMIT_RPS
+        };
+        let safe_burst = if burst.is_finite() && burst >= 1.0 {
+            burst
+        } else {
+            (safe_rps * 2.0).max(1.0)
+        };
+        Self {
+            rps: safe_rps,
+            burst: safe_burst,
+            buckets: parking_lot::Mutex::new(HashMap::with_capacity(256)),
+        }
+    }
+
+    /// Checks and consumes one token for `ip` at `now`. Loopback IPs are always exempt.
+    pub fn check_ip(&self, ip: IpAddr, now: Instant) -> bool {
+        if ip.is_loopback() {
+            return true;
+        }
+        let mut map = self.buckets.lock();
+        if !map.contains_key(&ip) && map.len() >= RATE_LIMIT_MAX_BUCKETS {
+            // Evict idle buckets that have fully refilled to bound memory under IP-spoofing floods.
+            let idle_cutoff = Duration::from_secs_f64((self.burst / self.rps).max(60.0));
+            map.retain(|_, b| now.saturating_duration_since(b.last_refill) < idle_cutoff);
+            if map.len() >= RATE_LIMIT_MAX_BUCKETS {
+                let mut oldest: Vec<(Instant, IpAddr)> =
+                    map.iter().map(|(&k, v)| (v.last_refill, k)).collect();
+                oldest.sort_unstable_by_key(|&(ts, _)| ts);
+                let drop_n = oldest
+                    .len()
+                    .min(64.max(map.len() - RATE_LIMIT_MAX_BUCKETS + 1));
+                for (_, old_ip) in oldest.into_iter().take(drop_n) {
+                    map.remove(&old_ip);
+                }
+            }
+        }
+
+        let bucket = map.entry(ip).or_insert(TokenBucketState {
+            tokens: self.burst,
+            last_refill: now,
+        });
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            bucket.tokens = (bucket.tokens + elapsed * self.rps).min(self.burst);
+            bucket.last_refill = now;
+        }
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn parse_ip_header_token(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa.ip());
+    }
+    None
+}
+
+/// Extracts client IP strictly prioritizing `CF-Connecting-IP`, then first `X-Forwarded-For`,
+/// then peer socket address, falling back to localhost loopback.
+pub fn extract_rate_limit_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> IpAddr {
+    if let Some(cf_ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_ip_header_token)
+    {
+        return cf_ip;
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.split(',') {
+            if let Some(ip) = parse_ip_header_token(part) {
+                return ip;
+            }
+        }
+    }
+    if let Some(addr) = peer {
+        return addr.ip();
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+async fn rate_limit_middleware(
+    State(limiter): State<Arc<IpTokenBucketLimiter>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let client_ip = extract_rate_limit_ip(req.headers(), peer);
+    if !limiter.check_ip(client_ip, Instant::now()) {
+        let mut resp = cors_json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "no-store",
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32005,
+                    "message": "Rate limit exceeded. Slow down and retry."
+                }
+            })
+            .to_string(),
+        );
+        resp.headers_mut().insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("1"),
+        );
+        return resp;
+    }
+    next.run(req).await
+}
+
 /// Builds the Axum HTTP router serving all Level 3 Blood State endpoints under `/state/*`, `/ws`,
 /// direct single-hop Solana JSON-RPC 2.0 on `/`, `/rpc`, and `/state/rpc` (including read-only
 /// `GET /rpc?m=...`), idempotent HTTP/3 0-RTT CDN-cacheable `GET /v1/*` routes, and WebSocket
-/// upgrade defense-in-depth on `GET /`.
+/// upgrade defense-in-depth on `GET /`, guarded by the per-IP token-bucket rate limiter.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with_rate_limiter(state, Arc::new(IpTokenBucketLimiter::from_env()))
+}
+
+/// Builds the Axum HTTP router with an explicit [`IpTokenBucketLimiter`] instance.
+pub fn build_router_with_rate_limiter(
+    state: Arc<AppState>,
+    limiter: Arc<IpTokenBucketLimiter>,
+) -> Router {
     // Attach the shared SubscriptionHub & ZkWatcher so RpcEngine reads 0-hop FeeOracle
     // snapshots, Light Protocol ZK state, and publishes `bloodStateSubscribe` deltas.
     state.rpc.attach_hub(Arc::clone(&state.hub));
@@ -451,6 +625,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/state/jito/statuses", post(handle_jito_statuses))
         .route("/state/jito/inflight", post(handle_jito_inflight))
         .with_state(state)
+        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,55 +1733,111 @@ async fn handle_v1_proof_epoch(
 }
 
 /// `GET /v1/proof/block/:slot` (& `/state/v1/proof/block/:slot`) — Tier-1 `L1_CRYPTOGRAPHIC_PROOF`
-/// from `CF_PROOFS` (or honest Tier-2 receipt fallback when slot is outside the rolling proof window).
+/// from `CF_PROOFS` (supporting `:slot = "latest"` via `db.get_latest_block_proof()`, or honest
+/// Tier-2 receipt fallback when a numeric slot is outside the rolling proof window).
 async fn handle_v1_proof_block(
     State(state): State<Arc<AppState>>,
     Path(slot_str): Path<String>,
     Query(q): Query<ProofFecQuery>,
 ) -> Response {
-    let Ok(slot) = slot_str.trim().parse::<u64>() else {
-        return cors_json_response(
-            StatusCode::BAD_REQUEST,
-            "no-store",
-            None,
-            serde_json::json!({ "ok": false, "error": "invalid slot number" }).to_string(),
-        );
+    let trimmed = slot_str.trim();
+    let is_latest = trimmed.eq_ignore_ascii_case("latest");
+    let parsed_slot = if is_latest {
+        None
+    } else {
+        match trimmed.parse::<u64>() {
+            Ok(s) => Some(s),
+            Err(_) => {
+                return cors_json_response(
+                    StatusCode::BAD_REQUEST,
+                    "no-store",
+                    None,
+                    serde_json::json!({ "ok": false, "error": "invalid slot number" }).to_string(),
+                );
+            }
+        }
     };
+
     let fec_index = q.fec_index.unwrap_or(0);
     let db = Arc::clone(&state.db);
     let signer = Arc::clone(state.rpc.proof_signer());
     let active_bls = state.schedule.active_bls_set();
+    let cur_epoch = state.schedule.epoch_schedule().get_epoch(head_slot(&db));
 
     match tokio::task::spawn_blocking(move || {
-        if let Some(rec) = db.get_block_proof(slot).ok().flatten() {
-            return Some((
-                build_tier1_block_proof_json(
+        let bls_set = active_bls
+            .or_else(|| db.get_epoch_bls_validators(cur_epoch).ok().flatten());
+        let enrich = |mut val: Value| -> Value {
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("attestationPubkey".to_string())
+                    .or_insert_with(|| Value::String(signer.pubkey_base58().to_string()));
+                if let Some(ref bls) = bls_set {
+                    let needs_root = obj
+                        .get("epochValidatorSetRoot")
+                        .is_none_or(Value::is_null);
+                    if needs_root {
+                        obj.insert(
+                            "epochValidatorSetRoot".to_string(),
+                            Value::String(encode_pubkey(&bls.epoch_validator_set_root)),
+                        );
+                    }
+                    let needs_epoch = obj.get("epoch").is_none_or(Value::is_null);
+                    if needs_epoch {
+                        obj.insert("epoch".to_string(), Value::from(bls.epoch));
+                    }
+                }
+            }
+            val
+        };
+
+        if is_latest {
+            if let Some(rec) = db.get_latest_block_proof().ok().flatten() {
+                let val = enrich(build_tier1_block_proof_json(
                     &db,
                     &rec,
                     "block",
                     fec_index,
-                    active_bls.as_ref(),
+                    bls_set.as_ref(),
                     None,
-                ),
-                PROOF_TIER_L1,
-                true,
+                ));
+                return Some((val, PROOF_TIER_L1, false));
+            }
+            let head = head_slot(&db);
+            if head > 0 {
+                if let Some(blk) = db.get_block(head).ok().flatten() {
+                    let val = enrich(build_unanchored_block_fallback_json(&blk, &signer, None));
+                    return Some((val, PROOF_TIER_ATTESTATION, false));
+                }
+            }
+            return None;
+        }
+
+        let slot = parsed_slot.unwrap();
+        if let Some(rec) = db.get_block_proof(slot).ok().flatten() {
+            let val = enrich(build_tier1_block_proof_json(
+                &db,
+                &rec,
+                "block",
+                fec_index,
+                bls_set.as_ref(),
+                None,
             ));
+            return Some((val, PROOF_TIER_L1, true));
         }
         if let Some(blk) = db.get_block(slot).ok().flatten() {
-            return Some((
-                build_unanchored_block_fallback_json(&blk, &signer, None),
-                PROOF_TIER_ATTESTATION,
-                false,
-            ));
+            let val = enrich(build_unanchored_block_fallback_json(&blk, &signer, None));
+            return Some((val, PROOF_TIER_ATTESTATION, false));
         }
         None
     })
     .await
     {
-        Ok(Some((val, tier, is_l1))) => cors_proof_json_response(
+        Ok(Some((val, tier, is_immutable))) => cors_proof_json_response(
             StatusCode::OK,
-            if is_l1 {
+            if is_immutable {
                 "public, max-age=60, s-maxage=86400, immutable"
+            } else if is_latest {
+                "public, max-age=1, stale-while-revalidate=3"
             } else {
                 "public, max-age=5, stale-while-revalidate=30"
             },
@@ -1617,8 +1848,15 @@ async fn handle_v1_proof_block(
             StatusCode::NOT_FOUND,
             "no-store",
             None,
-            serde_json::json!({ "ok": false, "error": format!("block proof not found for slot {slot}") })
-                .to_string(),
+            serde_json::json!({
+                "ok": false,
+                "error": if is_latest {
+                    "latest block proof not found".to_string()
+                } else {
+                    format!("block proof not found for slot {}", parsed_slot.unwrap_or(0))
+                }
+            })
+            .to_string(),
         ),
         Err(e) => cors_json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2119,6 +2357,8 @@ struct PreparedTraceInput {
     accounts_loaded: usize,
     program_data_loaded: usize,
     alt_tables_loaded: usize,
+    original_status_verified: Option<bool>,
+    original_err: Option<Value>,
     stdin_json: Vec<u8>,
 }
 
@@ -2133,6 +2373,8 @@ fn prepare_trace_from_db(
     explicit_state_mode: Option<&str>,
     window: Option<SvmTraceWindowJson>,
     overrides: Vec<([u8; 32], StoredAccount)>,
+    original_status_verified: Option<bool>,
+    original_err: Option<Value>,
 ) -> Result<PreparedTraceInput, (StatusCode, String)> {
     let parsed = parse_transaction(&raw_tx, db).ok_or_else(|| {
         (
@@ -2170,42 +2412,98 @@ fn prepare_trace_from_db(
         }
     }
 
-    // 2. Batch-load all referenced accounts straight from local RocksDB / HotAccountCache (0 RPC!).
-    let loaded_primary = db.multi_get_accounts_arc(&keys).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("StateDb multi_get error: {e}"),
-        )
-    })?;
-
+    // 2. For historical txs, check the pre-state undo ring (`get_account_prestate_at_slot`)
+    //    for every referenced account BEFORE falling back to tip state from RocksDB.
     let mut account_map: HashMap<[u8; 32], StoredAccount> = HashMap::with_capacity(keys.len() + 8);
+    let mut restored_from_prestate: HashSet<[u8; 32]> = HashSet::new();
+    let mut fallback_keys: Vec<[u8; 32]> = Vec::with_capacity(keys.len());
     let mut programdata_keys: Vec<[u8; 32]> = Vec::new();
     let mut programdata_seen: HashSet<[u8; 32]> = HashSet::new();
 
-    for (key, maybe_acct) in keys.iter().zip(loaded_primary.into_iter()) {
-        if let Some(acct_arc) = maybe_acct {
-            if let Some(pd_key) = parse_upgradeable_programdata_address(&acct_arc) {
-                if !seen.contains(&pd_key) && programdata_seen.insert(pd_key) {
-                    programdata_keys.push(pd_key);
+    if is_historical_from_db {
+        let snap_ready = db.is_snapshot_ready();
+        let signer_set: HashSet<[u8; 32]> = parsed.signers.iter().copied().collect();
+        for &key in &keys {
+            if let Some(maybe_pre) = db.get_account_prestate_at_slot(&key, slot) {
+                match maybe_pre {
+                    Some(pre_acct) => {
+                        restored_from_prestate.insert(key);
+                        if let Some(pd_key) = parse_upgradeable_programdata_address(&pre_acct) {
+                            if !seen.contains(&pd_key) && programdata_seen.insert(pd_key) {
+                                programdata_keys.push(pd_key);
+                            }
+                        }
+                        account_map.insert(key, pre_acct);
+                    }
+                    None if snap_ready && !signer_set.contains(&key) => {
+                        // Authoritative pre-state absence (account created during `slot` after
+                        // full snapshot was loaded).
+                        restored_from_prestate.insert(key);
+                    }
+                    None => {
+                        // Account was first observed at `slot` without full snapshot or is a tx
+                        // signer (which must pre-exist); fall back to tip state instead of dropping it.
+                        fallback_keys.push(key);
+                    }
                 }
+            } else {
+                fallback_keys.push(key);
             }
-            account_map.insert(*key, (*acct_arc).clone());
+        }
+    } else {
+        fallback_keys.extend_from_slice(&keys);
+    }
+
+    if !fallback_keys.is_empty() {
+        let loaded_primary = db.multi_get_accounts_arc(&fallback_keys).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("StateDb multi_get error: {e}"),
+            )
+        })?;
+        for (key, maybe_acct) in fallback_keys.iter().zip(loaded_primary.into_iter()) {
+            if let Some(acct_arc) = maybe_acct {
+                if let Some(pd_key) = parse_upgradeable_programdata_address(&acct_arc) {
+                    if !seen.contains(&pd_key) && programdata_seen.insert(pd_key) {
+                        programdata_keys.push(pd_key);
+                    }
+                }
+                account_map.insert(*key, (*acct_arc).clone());
+            }
         }
     }
 
-    // 3. Batch-load BPFLoaderUpgradeable ProgramData ELF accounts straight from local RocksDB (0 RPC!).
+    // 3. Batch-load BPFLoaderUpgradeable ProgramData ELF accounts straight from local RocksDB (0 RPC!),
+    //    also checking pre-state undo ring first for historical traces.
     let mut program_data_loaded = 0usize;
     if !programdata_keys.is_empty() {
-        let loaded_pd = db.multi_get_accounts_arc(&programdata_keys).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("StateDb ProgramData load error: {e}"),
-            )
-        })?;
-        for (pd_key, maybe_pd) in programdata_keys.into_iter().zip(loaded_pd.into_iter()) {
-            if let Some(pd_arc) = maybe_pd {
-                program_data_loaded += 1;
-                account_map.insert(pd_key, (*pd_arc).clone());
+        let mut pd_fallback: Vec<[u8; 32]> = Vec::new();
+        if is_historical_from_db {
+            for &pd_key in &programdata_keys {
+                if let Some(maybe_pre_pd) = db.get_account_prestate_at_slot(&pd_key, slot) {
+                    if let Some(pre_pd) = maybe_pre_pd {
+                        program_data_loaded += 1;
+                        account_map.insert(pd_key, pre_pd);
+                    }
+                } else {
+                    pd_fallback.push(pd_key);
+                }
+            }
+        } else {
+            pd_fallback = programdata_keys;
+        }
+        if !pd_fallback.is_empty() {
+            let loaded_pd = db.multi_get_accounts_arc(&pd_fallback).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("StateDb ProgramData load error: {e}"),
+                )
+            })?;
+            for (pd_key, maybe_pd) in pd_fallback.into_iter().zip(loaded_pd.into_iter()) {
+                if let Some(pd_arc) = maybe_pd {
+                    program_data_loaded += 1;
+                    account_map.insert(pd_key, (*pd_arc).clone());
+                }
             }
         }
     }
@@ -2217,24 +2515,36 @@ fn prepare_trace_from_db(
     }
 
     // 5. Determine explicit `stateMode: "pre_state" | "tip_replay"`.
+    //    For historical txs: "pre_state" when at least one touched account was restored from
+    //    the pre-state undo ring and every remaining touched non-sysvar account is unchanged
+    //    since before `slot` (or also restored from the undo ring), else "tip_replay".
     let state_mode: &'static str = match explicit_state_mode {
         Some("pre_state") => "pre_state",
         Some("tip_replay") => "tip_replay",
         _ if !is_historical_from_db => "pre_state",
         _ if has_overrides => "pre_state",
         _ => {
-            // Historical tx replayed from StateDb: if any referenced non-sysvar account was
-            // updated at or after `slot`, RocksDB holds post-tx/tip state -> `tip_replay`.
-            let any_post_or_tip = parsed.all_keys.iter().any(|k| {
-                !sysvar_set.contains(k)
-                    && account_map
-                        .get(k)
-                        .is_some_and(|a| a.slot >= slot)
-            });
-            if any_post_or_tip {
-                "tip_replay"
-            } else {
+            let mut saw_touched = false;
+            let mut all_touched_prestate = !restored_from_prestate.is_empty();
+            if all_touched_prestate {
+                for k in &keys {
+                    if sysvar_set.contains(k) {
+                        continue;
+                    }
+                    saw_touched = true;
+                    if restored_from_prestate.contains(k) {
+                        continue;
+                    }
+                    if !account_map.get(k).is_some_and(|a| a.slot < slot) {
+                        all_touched_prestate = false;
+                        break;
+                    }
+                }
+            }
+            if saw_touched && all_touched_prestate {
                 "pre_state"
+            } else {
+                "tip_replay"
             }
         }
     };
@@ -2293,6 +2603,8 @@ fn prepare_trace_from_db(
         accounts_loaded,
         program_data_loaded,
         alt_tables_loaded,
+        original_status_verified,
+        original_err,
         stdin_json,
     })
 }
@@ -2490,6 +2802,15 @@ async fn execute_svm_trace(
                     Value::from(prepared.alt_tables_loaded),
                 );
                 obj.insert("execMs".to_string(), Value::from(exec_ms));
+                if let Some(verified) = prepared.original_status_verified {
+                    obj.insert(
+                        "originalStatusVerified".to_string(),
+                        Value::Bool(verified),
+                    );
+                }
+                if let Some(orig_err) = prepared.original_err {
+                    obj.insert("originalErr".to_string(), orig_err);
+                }
                 cors_json_response(
                     StatusCode::OK,
                     cache_control,
@@ -2497,11 +2818,8 @@ async fn execute_svm_trace(
                     Value::Object(obj).to_string(),
                 )
             }
-            Ok(other) => cors_json_response(
-                StatusCode::OK,
-                cache_control,
-                None,
-                serde_json::json!({
+            Ok(other) => {
+                let mut body = serde_json::json!({
                     "ok": true,
                     "signature": prepared.signature,
                     "slot": prepared.slot,
@@ -2512,9 +2830,20 @@ async fn execute_svm_trace(
                     "altTablesLoaded": prepared.alt_tables_loaded,
                     "execMs": exec_ms,
                     "trace": other,
-                })
-                .to_string(),
-            ),
+                });
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(verified) = prepared.original_status_verified {
+                        obj.insert(
+                            "originalStatusVerified".to_string(),
+                            Value::Bool(verified),
+                        );
+                    }
+                    if let Some(orig_err) = prepared.original_err {
+                        obj.insert("originalErr".to_string(), orig_err);
+                    }
+                }
+                cors_json_response(StatusCode::OK, cache_control, None, body.to_string())
+            }
             Err(e) => cors_json_response(
                 StatusCode::BAD_GATEWAY,
                 "no-store",
@@ -2584,6 +2913,8 @@ async fn handle_v1_trace_sig(
             None,
             window,
             Vec::new(),
+            Some(tx.exec_verified),
+            Some(err_option_to_json(tx.err)),
         )
     })
     .await;
@@ -2816,6 +3147,8 @@ async fn handle_v1_trace_replay(
                 explicit_mode.as_deref(),
                 window,
                 parsed_overrides,
+                None,
+                None,
             )
         } else {
             let (sig_s, sig_b) = sig_lookup.unwrap();
@@ -2839,6 +3172,8 @@ async fn handle_v1_trace_replay(
                 explicit_mode.as_deref(),
                 window,
                 parsed_overrides,
+                Some(tx.exec_verified),
+                Some(err_option_to_json(tx.err)),
             )
         }
     })
@@ -3803,6 +4138,7 @@ mod tests {
                         block_time: 1_750_000_005,
                         fee: 5_000,
                         err: None,
+                        exec_verified: true,
                         signers: vec![owner],
                         writable: vec![owner, tok_a],
                         programs: vec![SPL_TOKEN_PROGRAM_ID],
@@ -3815,6 +4151,7 @@ mod tests {
                         block_time: 1_750_000_005,
                         fee: 10_000,
                         err: Some("{\"Custom\":9}".to_string()),
+                        exec_verified: true,
                         signers: vec![owner],
                         writable: vec![owner],
                         programs: vec![SYSTEM_PROGRAM_ID],
@@ -4900,6 +5237,7 @@ mod tests {
                 block_time: 1_760_000_100,
                 fee: 5_000,
                 err: None,
+                exec_verified: true,
                 signers: vec![signer],
                 writable: vec![signer],
                 programs: vec![SYSTEM_PROGRAM_ID],
@@ -5370,6 +5708,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                 block_time: 1_798_586_500,
                 fee: 5_000,
                 err: None,
+                exec_verified: true,
                 signers: vec![payer],
                 writable: vec![payer, alt_resolved_key],
                 programs: vec![prog],
@@ -5726,6 +6065,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                 block_time: 1_760_900_001,
                 fee: 5_000,
                 err: None,
+                exec_verified: true,
                 signers: vec![alice],
                 writable: vec![alice],
                 programs: vec![SYSTEM_PROGRAM_ID],
@@ -5831,5 +6171,311 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
 
         srv.abort();
         mock_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn per_ip_rate_limiter_enforces_429_and_exempts_loopback() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let zk = Arc::new(ZkWatcher::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            "http://127.0.0.1:1".to_string(),
+            String::new(),
+        ));
+        let state = Arc::new(AppState {
+            db,
+            hub,
+            zk,
+            jito,
+            schedule,
+            rpc,
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
+        });
+
+        // Strict limiter: 1 RPS / burst 2 so the 3rd rapid request from an external IP hits 429.
+        let limiter = Arc::new(IpTokenBucketLimiter::new(1.0, 2.0));
+        let router = build_router_with_rate_limiter(state, limiter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Loopback requests (no proxy headers) are exempt even above burst.
+        for _ in 0..6 {
+            let resp = client.get(format!("{base}/state/health")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // 2. CF-Connecting-IP takes precedence over X-Forwarded-For and enforces burst 2.
+        for _ in 0..2 {
+            let resp = client
+                .get(format!("{base}/state/health"))
+                .header("cf-connecting-ip", "203.0.113.10")
+                .header("x-forwarded-for", "198.51.100.77")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let limited = client
+            .get(format!("{base}/state/health"))
+            .header("cf-connecting-ip", "203.0.113.10")
+            .header("x-forwarded-for", "198.51.100.99")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers().get("retry-after").unwrap(), "1");
+        let body: Value = limited.json().await.unwrap();
+        assert_eq!(body["error"]["code"], -32005);
+
+        // 3. A different external IP via X-Forwarded-For has its own independent bucket.
+        let other = client
+            .get(format!("{base}/state/health"))
+            .header("x-forwarded-for", "198.51.100.42, 10.0.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::OK);
+
+        // 4. Explicit loopback header extraction check for IPv4 & IPv6.
+        let mut h_v6 = HeaderMap::new();
+        h_v6.insert("x-forwarded-for", HeaderValue::from_static("::1"));
+        assert_eq!(
+            extract_rate_limit_ip(&h_v6, None),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        );
+        let lim = IpTokenBucketLimiter::new(1.0, 1.0);
+        let now = Instant::now();
+        for _ in 0..5 {
+            assert!(lim.check_ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), now));
+            assert!(lim.check_ip(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), now));
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn v1_proof_block_latest_and_prestate_trace_metadata() {
+        use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
+        use crate::proof::{compute_block_id_with_parent, ed25519_public_key, ed25519_sign, sha256, FecSetProof, StoredBlockProof};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let zk = Arc::new(ZkWatcher::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+
+        let bls_set = collect_epoch_bls_validators(
+            905,
+            &[VoteAccountStake {
+                vote_pubkey: [0xC1u8; 32],
+                node_pubkey: [0xD1u8; 32],
+                stake: 50_000_000_000,
+                bls_pubkey: Some([0x22u8; 48]),
+            }],
+        );
+        let expected_epoch_root = encode_pubkey(&bls_set.epoch_validator_set_root);
+        schedule.set_active_bls_set(bls_set);
+
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            "http://127.0.0.1:1".to_string(),
+            String::new(),
+        ));
+
+        // Seed two block proofs (slot 910_000 and 910_005) to verify /v1/proof/block/latest picks 910_005.
+        let leader_seed = [0x44u8; 32];
+        let leader_pk = ed25519_public_key(&leader_seed);
+        let parent_id = sha256(b"latest-parent-910000");
+        db.put_block_proof(&StoredBlockProof {
+            slot: 910_000,
+            parent_slot: 909_999,
+            made_ms: 1_760_910_000_000,
+            sig_count: 5,
+            leader: leader_pk,
+            block_id: parent_id,
+            bank_hash: sha256(b"bh-910000"),
+            last_blockhash: sha256(b"lbh-910000"),
+            fec_sets: vec![FecSetProof {
+                fec_root: parent_id,
+                fec_seal: ed25519_sign(&leader_seed, &parent_id),
+            }],
+        })
+        .unwrap();
+
+        let latest_fec = vec![sha256(b"latest-fec-910005")];
+        let latest_block_id = compute_block_id_with_parent(&latest_fec, 910_000, &parent_id);
+        db.put_block_proof(&StoredBlockProof {
+            slot: 910_005,
+            parent_slot: 910_000,
+            made_ms: 1_760_910_005_000,
+            sig_count: 19,
+            leader: leader_pk,
+            block_id: latest_block_id,
+            bank_hash: sha256(b"bh-910005"),
+            last_blockhash: sha256(b"lbh-910005"),
+            fec_sets: latest_fec
+                .iter()
+                .map(|r| FecSetProof {
+                    fec_root: *r,
+                    fec_seal: ed25519_sign(&leader_seed, r),
+                })
+                .collect(),
+        })
+        .unwrap();
+
+        let state = Arc::new(AppState {
+            db: Arc::clone(&db),
+            hub,
+            zk,
+            jito,
+            schedule,
+            rpc: Arc::clone(&rpc),
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+            trace: Arc::new(TracePhysicsRuntime::from_env()),
+        });
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/v1/proof/block/latest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["slot"], 910_005u64);
+        assert_eq!(body["tier"], PROOF_TIER_L1);
+        assert_eq!(body["attestationPubkey"], rpc.proof_signer().pubkey_base58());
+        assert_eq!(body["epochValidatorSetRoot"], expected_epoch_root);
+
+        // Verify pre-state restoration in `prepare_trace_from_db`:
+        // Construct a simple legacy transaction touching `payer` and `SYSTEM_PROGRAM_ID`.
+        let payer = [0x33u8; 32];
+        let sig = [0x77u8; 64];
+        let mut raw_tx = Vec::new();
+        raw_tx.push(1); // 1 signature
+        raw_tx.extend_from_slice(&sig);
+        raw_tx.extend_from_slice(&[1, 0, 1]); // 1 req sig, 0 ro signed, 1 ro unsigned
+        raw_tx.push(2); // 2 account keys
+        raw_tx.extend_from_slice(&payer);
+        raw_tx.extend_from_slice(&SYSTEM_PROGRAM_ID);
+        raw_tx.extend_from_slice(&[0xABu8; 32]); // recent blockhash
+        raw_tx.push(0); // 0 instructions
+
+        // Current tip has mutated lamports (100), while pre-state undo ring at slot 910_005 has 9_000_000.
+        let pre_payer = StoredAccount {
+            slot: 910_004,
+            lamports: 9_000_000,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        let tip_payer = StoredAccount {
+            slot: 910_006,
+            lamports: 100,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        let pre_sys = StoredAccount {
+            slot: 910_004,
+            lamports: 1,
+            owner: [0u8; 32],
+            executable: true,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        db.put_accounts_batch(&[(payer, tip_payer), (SYSTEM_PROGRAM_ID, pre_sys.clone())])
+            .unwrap();
+
+        // Without undo-ring entries -> stateMode falls back to "tip_replay".
+        let tip_prep = prepare_trace_from_db(
+            db.as_ref(),
+            raw_tx.clone(),
+            910_005,
+            1_760_910_005,
+            Some(encode_signature(&sig)),
+            true,
+            None,
+            None,
+            Vec::new(),
+            Some(false),
+            Some(Value::String("{\"Custom\":42}".to_string())),
+        )
+        .unwrap();
+        assert_eq!(tip_prep.state_mode, "tip_replay");
+        assert_eq!(tip_prep.original_status_verified, Some(false));
+
+        // Record pre-state in the undo ring for all touched accounts -> stateMode becomes "pre_state"
+        // and serialized stdin payload carries the 9_000_000 pre-state lamports rather than tip 100!
+        db.record_account_prestate(910_005, payer, Some(pre_payer));
+        db.record_account_prestate(910_005, SYSTEM_PROGRAM_ID, Some(pre_sys));
+        let pre_prep = prepare_trace_from_db(
+            db.as_ref(),
+            raw_tx,
+            910_005,
+            1_760_910_005,
+            Some(encode_signature(&sig)),
+            true,
+            None,
+            None,
+            Vec::new(),
+            Some(true),
+            Some(Value::Null),
+        )
+        .unwrap();
+        assert_eq!(pre_prep.state_mode, "pre_state");
+        assert_eq!(pre_prep.original_status_verified, Some(true));
+        let stdin_val: Value = serde_json::from_slice(&pre_prep.stdin_json).unwrap();
+        let payer_b58 = encode_pubkey(&payer);
+        let payer_entry = stdin_val["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pubkey"] == payer_b58)
+            .unwrap();
+        assert_eq!(payer_entry["lamports"], 9_000_000u64);
+
+        srv.abort();
     }
 }

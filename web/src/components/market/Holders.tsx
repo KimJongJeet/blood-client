@@ -208,7 +208,7 @@ function Spread({ holders }: { holders: Holder[] | null }) {
           <span className="flex-1 bg-white/10" />
         )}
       </div>
-      <dl className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11.5px] leading-[1.25]">
+      <dl className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[12px] leading-[1.25]">
         {parts.map(([name, share, ink]) => (
           <div key={name} className="flex items-center gap-1.5">
             <dt className="flex items-center gap-1.5 text-white/55">

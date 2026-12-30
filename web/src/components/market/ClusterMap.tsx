@@ -890,7 +890,7 @@ export function ClusterMap({
               aria-live="polite"
               className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 max-w-[calc(100%-12px)] overflow-hidden rounded-[6px] border border-white/15 bg-[#09090b]/92 px-2 py-1 shadow-lg backdrop-blur-sm"
             >
-              <div className="flex items-center gap-1.5 truncate text-[11px] leading-tight tabular-nums">
+              <div className="flex items-center gap-1.5 truncate text-[12px] leading-tight tabular-nums">
                 <span className="shrink-0 font-mono font-semibold text-white">{hoverTitle}</span>
                 <span aria-hidden className="text-white/25">·</span>
                 <span className="shrink-0 font-semibold text-white">
@@ -902,7 +902,7 @@ export function ClusterMap({
                 </span>
               </div>
               {hoverFunding && (
-                <div className="mt-0.5 truncate text-[10.5px] leading-tight text-white/60 tabular-nums">
+                <div className="mt-0.5 truncate text-[12px] leading-tight text-white/60 tabular-nums">
                   {hoverFunding}
                 </div>
               )}
@@ -939,7 +939,7 @@ export function ClusterMap({
             <button
               type="button"
               onClick={onOpenClusters}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-white/15 bg-white/[0.06] px-2 text-[11.5px] font-semibold text-white/85 transition-colors hover:border-white/30 hover:bg-white/[0.12] hover:text-white"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-white/15 bg-white/[0.06] px-2 text-[12px] font-semibold text-white/85 transition-colors hover:border-white/30 hover:bg-white/[0.12] hover:text-white"
             >
               Investigate
               <ArrowsOutSimple size={11} weight="bold" />
@@ -993,7 +993,7 @@ export function ClusterMap({
                   setSelectedClusterId(null);
                   setFocusClusterId(null);
                 }}
-                className={`relative inline-flex h-full shrink-0 items-center whitespace-nowrap px-1.5 text-[11.5px] font-semibold transition-colors xl:px-2 xl:text-[12px] ${
+                className={`relative inline-flex h-full shrink-0 items-center whitespace-nowrap px-1.5 text-[12px] font-semibold transition-colors xl:px-2 ${
                   active
                     ? "bg-white/[0.05] text-white"
                     : "text-white/60 hover:bg-white/[0.04] hover:text-white/90"
@@ -1001,7 +1001,7 @@ export function ClusterMap({
               >
                 <span>{item.label}</span>
                 {item.id !== "all" && total > 0 && (
-                  <span className="ml-1 text-[10.5px] font-medium tabular-nums text-white/55">
+                  <span className="ml-1 text-[12px] font-medium tabular-nums text-white/55">
                     {total}
                   </span>
                 )}
@@ -1025,7 +1025,7 @@ export function ClusterMap({
               setFocusClusterId(null);
             }}
             title="Hide unlinked organic holders to isolate coordinated clusters"
-            className={`inline-flex h-[26px] shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] border px-2 text-[11px] font-semibold transition-colors ${
+            className={`inline-flex h-[26px] shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] border px-2 text-[12px] font-semibold transition-colors ${
               hideUnlinked
                 ? "border-accent/55 bg-[#2b070c] text-white hover:border-accent"
                 : "border-white/12 bg-ink/60 text-white/65 hover:border-white/25 hover:text-white"
@@ -1066,7 +1066,7 @@ export function ClusterMap({
               placeholder="Search wallet…"
               spellCheck={false}
               autoComplete="off"
-              className="h-[26px] w-[112px] rounded-[6px] border border-white/12 bg-ink pl-6 pr-5 font-mono text-[11px] text-white placeholder:font-sans placeholder:text-white/40 focus:border-white/35 focus:outline-none xl:w-[132px]"
+              className="h-[26px] w-[112px] rounded-[6px] border border-white/12 bg-ink pl-6 pr-5 font-mono text-[12px] text-white placeholder:font-sans placeholder:text-white/40 focus:border-white/35 focus:outline-none xl:w-[132px]"
             />
             {searchQuery && (
               <button
@@ -1150,7 +1150,7 @@ export function ClusterMap({
           }`}
         >
           {/* Subtle top-left bare graph telemetry */}
-          <div className="pointer-events-none absolute left-3 top-2.5 z-10 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] tabular-nums text-white/50">
+          <div className="pointer-events-none absolute left-3 top-2.5 z-10 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] tabular-nums text-white/50">
             <span>
               <span className="font-semibold text-white/85">{analyzedCount}</span> analyzed
             </span>
@@ -1176,7 +1176,7 @@ export function ClusterMap({
           </div>
 
           {hiddenSearchMatchCount > 0 && (
-            <div className="absolute left-3 top-8 z-10 flex items-center gap-2 text-[11.5px] text-white/65">
+            <div className="absolute left-3 top-8 z-10 flex items-center gap-2 text-[12px] text-white/65">
               <span>{hiddenSearchMatchCount} hidden by Linked only</span>
               <button
                 type="button"
@@ -1215,7 +1215,7 @@ export function ClusterMap({
           <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end justify-between gap-2 bg-gradient-to-t from-ink/90 via-ink/60 to-transparent px-3 pb-2 pt-4">
             <ul
               aria-label="Graph legend"
-              className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-white/60"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-white/60"
             >
               <li className="flex items-center gap-1.5">
                 <span aria-hidden className="size-2 rounded-full bg-[#ef4444]" />
@@ -1245,7 +1245,7 @@ export function ClusterMap({
                 <span>Hex = Mother / Funder Hub</span>
               </li>
             </ul>
-            <span className="hidden text-[10.5px] text-white/35 xl:inline">
+            <span className="hidden text-[12px] text-white/35 xl:inline">
               Drag to pan · Scroll to zoom · Click to lock
             </span>
           </div>
@@ -1366,7 +1366,7 @@ export function ClusterMap({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-2">
-                <span className="hidden font-mono text-[11px] text-white/35 sm:inline">ESC</span>
+                <span className="hidden font-mono text-[12px] text-white/35 sm:inline">ESC</span>
                 <button
                   type="button"
                   onClick={() => setFullscreen(false)}
@@ -1523,10 +1523,10 @@ function DetectiveSummaryBar({
     <dl className="grid grid-cols-2 gap-px border-b border-white/10 bg-white/[0.08] sm:grid-cols-3 xl:grid-cols-6">
       {cells.map((cell) => (
         <div key={cell.label} title={cell.title} className="bg-panel px-3 py-2">
-          <dt className="truncate text-[11px] font-medium text-white/45">{cell.label}</dt>
+          <dt className="truncate text-[12px] font-medium text-white/45">{cell.label}</dt>
           <dd className="mt-0.5 flex items-baseline justify-between gap-1.5 tabular-nums">
             <span className={`text-[14px] font-semibold ${cell.tone}`}>{cell.value}</span>
-            <span className="truncate text-[11px] text-white/45">{cell.sub}</span>
+            <span className="truncate text-[12px] text-white/45">{cell.sub}</span>
           </dd>
         </div>
       ))}
@@ -1624,7 +1624,7 @@ function CreatorProvenanceStrip({
             onClick={copy}
             aria-label={copied ? "Copied dev funder address" : `Copy dev funder ${address}`}
             title="Copy dev funder address"
-            className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-[11px] transition-colors hover:bg-white/10 ${
+            className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-[12px] transition-colors hover:bg-white/10 ${
               copied ? "text-accent" : "text-white/55 hover:text-white"
             }`}
           >
@@ -1635,7 +1635,7 @@ function CreatorProvenanceStrip({
             type="button"
             onClick={() => openWalletXRay(address)}
             aria-label={`X-Ray dev funder ${address}`}
-            title="X-Ray wallet (0-RPC holdings & track)"
+            title="X-Ray wallet (Blood-first holdings & track)"
             className="grid size-6 place-items-center rounded text-white/55 transition-colors hover:bg-white/10 hover:text-accent"
           >
             <Scan size={12} weight="bold" aria-hidden />
@@ -1833,12 +1833,12 @@ function WalletDossier({
               <X size={14} weight="bold" />
             </button>
           ) : (
-            <span className="shrink-0 text-[11px] text-white/35">Click to lock</span>
+            <span className="shrink-0 text-[12px] text-white/35">Click to lock</span>
           )}
         </div>
 
         {isHub && ext.hubLabel && (
-          <div className="mt-0.5 px-1.5 font-mono text-[11px] text-white/45">
+          <div className="mt-0.5 px-1.5 font-mono text-[12px] text-white/45">
             {short(node.address, 6)}
           </div>
         )}
@@ -1851,7 +1851,7 @@ function WalletDossier({
             <button
               type="button"
               onClick={() => onSelectCluster(clusterEntry.cluster.id)}
-              className="shrink-0 font-mono text-[11px] text-white/60 underline decoration-white/25 underline-offset-2 transition-colors hover:text-white"
+              className="shrink-0 font-mono text-[12px] text-white/60 underline decoration-white/25 underline-offset-2 transition-colors hover:text-white"
             >
               Cluster #{clusterEntry.index + 1}
             </button>
@@ -1873,7 +1873,7 @@ function WalletDossier({
             type="button"
             onClick={() => openWalletXRay(node.address)}
             aria-label={`X-Ray wallet ${node.address}`}
-            title="X-Ray wallet (0-RPC holdings & track)"
+            title="X-Ray wallet (Blood-first holdings & track)"
             className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border border-white/15 bg-white/[0.04] px-2.5 text-[12.5px] font-semibold text-bone transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white ${
               onPick ? "shrink-0" : "w-full"
             }`}
@@ -1887,7 +1887,7 @@ function WalletDossier({
       {/* Telemetry 2x2 Hairline Grid */}
       <dl className="grid grid-cols-2 gap-px border-b border-white/10 bg-white/[0.08]">
         <div className="bg-panel px-3 py-1.5">
-          <dt className="text-[11px] text-white/55">Supply share</dt>
+          <dt className="text-[12px] text-white/55">Supply share</dt>
           <dd className="mt-0.5 text-[13.5px] font-semibold tabular-nums text-white">
             {isHub && node.pct === 0 ? (
               <span className="text-[#f59e0b]">0% Hub</span>
@@ -1898,30 +1898,30 @@ function WalletDossier({
         </div>
 
         <div className="bg-panel px-3 py-1.5">
-          <dt className="text-[11px] text-white/55">Entry timing</dt>
+          <dt className="text-[12px] text-white/55">Entry timing</dt>
           <dd className={`mt-0.5 truncate text-[12.5px] font-semibold tabular-nums ${entryTimingTone}`}>
             {entryTimingValue}
           </dd>
         </div>
 
         <div className="bg-panel px-3 py-1.5">
-          <dt className="text-[11px] text-white/55">Activity</dt>
+          <dt className="text-[12px] text-white/55">Activity</dt>
           <dd className="mt-0.5 tabular-nums">
             <div className={`text-[12.5px] font-semibold ${noRecentTx ? "text-white/55" : "text-white/90"}`}>
               {activityMain}
             </div>
             {activitySub && (
-              <div className="truncate text-[11px] text-[#f59e0b]">{activitySub}</div>
+              <div className="truncate text-[12px] text-[#f59e0b]">{activitySub}</div>
             )}
           </dd>
         </div>
 
         <div className="bg-panel px-3 py-1.5">
-          <dt className="text-[11px] text-white/55">Funding</dt>
+          <dt className="text-[12px] text-white/55">Funding</dt>
           <dd className="mt-0.5 tabular-nums">
             <div className="truncate text-[12.5px] font-semibold text-white/90">{fundingMain}</div>
             {fundingSub && (
-              <div className="truncate text-[11px] text-white/60">{fundingSub}</div>
+              <div className="truncate text-[12px] text-white/60">{fundingSub}</div>
             )}
           </dd>
         </div>
@@ -1930,11 +1930,11 @@ function WalletDossier({
       {/* Visual On-Chain Funding Trail (2-Hop Ancestry Chain) */}
       <section aria-label="On-chain funding trail" className="border-b border-white/10 px-3 py-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[11px] font-semibold uppercase tracking-[0.06em] text-white/45">
+          <h3 className="text-[12px] font-semibold uppercase tracking-[0.06em] text-white/45">
             On-chain funding trail
           </h3>
           {(ext.grandparent || ext.grandparentLabel) && (
-            <span className="font-mono text-[10.5px] font-semibold text-[#f59e0b]">2-HOP</span>
+            <span className="font-mono text-[12px] font-semibold text-[#f59e0b]">2-HOP</span>
           )}
         </div>
 
@@ -1988,12 +1988,12 @@ function WalletDossier({
               <span className="truncate font-mono font-semibold text-white">
                 {isHub && ext.hubLabel ? ext.hubLabel : short(node.address, 4)}
               </span>
-              <span className={`truncate text-[11px] ${tone.textClass}`}>
+              <span className={`truncate text-[12px] ${tone.textClass}`}>
                 {topRoleText(node)}
               </span>
             </div>
             {!node.funder && !node.funderLabel && !ext.grandparent && outgoingSplits.length === 0 && (
-              <p className="mt-0.5 text-[11px] text-white/40">
+              <p className="mt-0.5 text-[12px] text-white/40">
                 No upstream funder or outgoing SPL split indexed
               </p>
             )}
@@ -2010,7 +2010,7 @@ function WalletDossier({
                 {outgoingSplits.slice(0, 6).map((split) => (
                   <li
                     key={split.to}
-                    className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums"
+                    className="flex items-center justify-between gap-2 text-[12px] tabular-nums"
                   >
                     <button
                       type="button"
@@ -2027,7 +2027,7 @@ function WalletDossier({
                   </li>
                 ))}
                 {outgoingSplits.length > 6 && (
-                  <li className="text-[11px] text-white/40">
+                  <li className="text-[12px] text-white/40">
                     +{outgoingSplits.length - 6} more recipients
                   </li>
                 )}
@@ -2040,10 +2040,10 @@ function WalletDossier({
       {/* Linked Conspirators (Connected Peers) */}
       <section aria-label="Linked conspirators" className="px-3.5 py-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[11px] font-semibold uppercase tracking-[0.06em] text-white/45">
+          <h3 className="text-[12px] font-semibold uppercase tracking-[0.06em] text-white/45">
             Linked conspirators
           </h3>
-          <span className="font-mono text-[11px] tabular-nums text-white/45">
+          <span className="font-mono text-[12px] tabular-nums text-white/45">
             {conspirators.length}
           </span>
         </div>
@@ -2075,7 +2075,7 @@ function WalletDossier({
                           {peerIsHub && peerExt.hubLabel ? peerExt.hubLabel : short(address, 4)}
                         </span>
                       </div>
-                      <div className="mt-0.5 truncate pl-3 text-[11px] text-white/45">
+                      <div className="mt-0.5 truncate pl-3 text-[12px] text-white/45">
                         {linkLabel || topRoleText(peer)}
                       </div>
                     </div>
@@ -2087,7 +2087,7 @@ function WalletDossier({
                     type="button"
                     onClick={() => openWalletXRay(address)}
                     aria-label={`X-Ray wallet ${address}`}
-                    title="X-Ray wallet (0-RPC holdings & track)"
+                    title="X-Ray wallet (Blood-first holdings & track)"
                     className="grid size-6 shrink-0 place-items-center rounded text-white/40 transition-colors hover:bg-white/10 hover:text-accent"
                   >
                     <Scan size={11} weight="bold" aria-hidden />
@@ -2096,7 +2096,7 @@ function WalletDossier({
               );
             })}
             {conspirators.length > 12 && (
-              <li className="pt-1.5 text-[11px] text-white/40">
+              <li className="pt-1.5 text-[12px] text-white/40">
                 +{conspirators.length - 12} more linked wallets on map
               </li>
             )}
@@ -2108,7 +2108,7 @@ function WalletDossier({
         )}
 
         {clusterEntry && (
-          <div className="mt-2.5 border-t border-white/[0.06] pt-2 text-[11.5px] text-white/50">
+          <div className="mt-2.5 border-t border-white/[0.06] pt-2 text-[12px] text-white/50">
             <span>{clusterKindTitle(clusterEntry.cluster, creatorAddress)}</span>
             <span className="mx-1.5 text-white/25">·</span>
             <span className="tabular-nums text-white/75">
@@ -2139,10 +2139,10 @@ function TrailStep({
         aria-hidden
         className={`absolute -left-[14px] top-1 size-[7px] ${markerClass}`}
       />
-      <div className="flex items-baseline justify-between gap-2 text-[11px]">
+      <div className="flex items-baseline justify-between gap-2 text-[12px]">
         <span className="text-white/45">{eyebrow}</span>
         {kindTag && (
-          <span className="shrink-0 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-white/60">
+          <span className="shrink-0 font-mono text-[12px] font-semibold uppercase tracking-wide text-white/60">
             {kindTag}
           </span>
         )}
@@ -2209,7 +2209,7 @@ function TrailAddressLine({
             type="button"
             onClick={() => openWalletXRay(address)}
             aria-label={`X-Ray wallet ${address}`}
-            title="X-Ray wallet (0-RPC holdings & track)"
+            title="X-Ray wallet (Blood-first holdings & track)"
             className="grid size-5 place-items-center rounded text-white/45 transition-colors hover:bg-white/10 hover:text-accent"
           >
             <Scan size={11} weight="bold" aria-hidden />
@@ -2234,7 +2234,7 @@ function TrailAddressLine({
 function TrailMetaLine({ sol, timing }: { sol: string | null; timing: string | null }) {
   if (!sol && !timing) return null;
   return (
-    <div className="mt-0.5 truncate text-[11px] tabular-nums text-white/50">
+    <div className="mt-0.5 truncate text-[12px] tabular-nums text-white/50">
       {sol && <span className="font-mono text-white/75">{sol}</span>}
       {sol && timing && <span className="mx-1.5 text-white/25">·</span>}
       {timing && <span>{timing}</span>}
@@ -2333,14 +2333,14 @@ function ConspiracyListPane({
                             <CaretRight size={10} weight="bold" className="inline -translate-y-px" />
                           )}
                         </span>
-                        <span className="shrink-0 font-mono text-[11.5px] text-white/55">
+                        <span className="shrink-0 font-mono text-[12px] text-white/55">
                           #{idx + 1}
                         </span>
                         <span className={`truncate font-semibold ${tone.textClass}`}>
                           {kindTitle}
                         </span>
                         {twoHop && (
-                          <span className="shrink-0 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#f59e0b]">
+                          <span className="shrink-0 font-mono text-[12px] font-semibold uppercase tracking-wider text-[#f59e0b]">
                             2-HOP
                           </span>
                         )}
@@ -2351,13 +2351,13 @@ function ConspiracyListPane({
                     </div>
 
                     {/* Line 2: Evidence metrics */}
-                    <div className="mt-1 truncate pl-4 text-[11.5px] tabular-nums text-white/60">
+                    <div className="mt-1 truncate pl-4 text-[12px] tabular-nums text-white/60">
                       {evidence}
                     </div>
 
                     {/* Line 3: Root funder provenance */}
                     {rootLine && (
-                      <div className="mt-0.5 truncate pl-4 font-mono text-[11px] text-white/45">
+                      <div className="mt-0.5 truncate pl-4 font-mono text-[12px] text-white/45">
                         {rootLine}
                       </div>
                     )}
@@ -2382,7 +2382,7 @@ function ConspiracyListPane({
                           return (
                             <li
                               key={wallet}
-                              className="flex min-h-8 items-center justify-between gap-2 py-1 text-[11.5px]"
+                              className="flex min-h-8 items-center justify-between gap-2 py-1 text-[12px]"
                             >
                               <button
                                 type="button"
@@ -2397,14 +2397,14 @@ function ConspiracyListPane({
                                   </span>
                                   {member && (
                                     <span
-                                      className={`truncate text-[10.5px] ${toneForNode(member).textClass}`}
+                                      className={`truncate text-[12px] ${toneForNode(member).textClass}`}
                                     >
                                       {topRoleText(member)}
                                     </span>
                                   )}
                                 </div>
                                 {sol && (
-                                  <div className="truncate font-mono text-[10.5px] text-white/45">
+                                  <div className="truncate font-mono text-[12px] text-white/45">
                                     {sol}
                                   </div>
                                 )}
@@ -2418,7 +2418,7 @@ function ConspiracyListPane({
                                   type="button"
                                   onClick={() => openWalletXRay(wallet)}
                                   aria-label={`X-Ray wallet ${wallet}`}
-                                  title="X-Ray wallet (0-RPC holdings & track)"
+                                  title="X-Ray wallet (Blood-first holdings & track)"
                                   className="grid size-6 place-items-center rounded text-white/45 transition-colors hover:bg-white/10 hover:text-accent"
                                 >
                                   <Scan size={11} weight="bold" aria-hidden />
@@ -2508,7 +2508,7 @@ function ConspiracyListPane({
                         <span className="truncate font-mono font-medium text-white/90">
                           {short(wallet.address, 4)}
                         </span>
-                        <span className={`truncate text-[11px] ${tone.textClass}`}>
+                        <span className={`truncate text-[12px] ${tone.textClass}`}>
                           {topRoleText(wallet)}
                         </span>
                       </div>
@@ -2517,7 +2517,7 @@ function ConspiracyListPane({
                       </span>
                     </div>
                     {intelParts.length > 0 && (
-                      <div className="mt-0.5 truncate pl-3 text-[11px] tabular-nums text-white/45">
+                      <div className="mt-0.5 truncate pl-3 text-[12px] tabular-nums text-white/45">
                         {intelParts.join(" · ")}
                       </div>
                     )}
@@ -2526,7 +2526,7 @@ function ConspiracyListPane({
                     type="button"
                     onClick={() => openWalletXRay(wallet.address)}
                     aria-label={`X-Ray wallet ${wallet.address}`}
-                    title="X-Ray wallet (0-RPC holdings & track)"
+                    title="X-Ray wallet (Blood-first holdings & track)"
                     className="grid size-6 shrink-0 place-items-center rounded text-white/40 transition-colors hover:bg-white/10 hover:text-accent"
                   >
                     <Scan size={11} weight="bold" aria-hidden />

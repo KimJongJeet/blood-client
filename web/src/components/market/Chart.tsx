@@ -265,7 +265,7 @@ function HoverBubbleTooltip({
   return (
     <div
       style={{ left: clampedLeft, top: clampedTop, width: tooltipW }}
-      className={`pointer-events-none absolute z-20 rounded-[8px] border border-white/14 border-l-2 ${accentBar} bg-[#101013]/96 px-2.5 py-1.5 text-[11.5px] leading-4 tabular-nums shadow-[0_12px_28px_rgba(0,0,0,0.78)] backdrop-blur-sm`}
+      className={`pointer-events-none absolute z-20 rounded-[8px] border border-white/14 border-l-2 ${accentBar} bg-[#101013]/96 px-2.5 py-1.5 text-[12px] leading-4 tabular-nums shadow-[0_12px_28px_rgba(0,0,0,0.78)] backdrop-blur-sm`}
     >
       <div className="flex items-center justify-between gap-2.5">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -273,13 +273,13 @@ function HoverBubbleTooltip({
           <span className="truncate font-semibold text-bone">
             {roleName} <span className={sideTone}>{sideLabel}</span>
             {mark.count > 1 && (
-              <span className="ml-1 font-mono text-[10.5px] font-normal text-white/55">×{mark.count}</span>
+              <span className="ml-1 font-mono text-[12px] font-normal text-white/55">×{mark.count}</span>
             )}
           </span>
         </div>
         <span className={`shrink-0 whitespace-nowrap font-semibold ${sideTone}`}>{dollars(mark.usd)}</span>
       </div>
-      <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-white/50">
+      <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-white/50">
         <span className="truncate">
           {cut?.what === "price" ? "Price" : "MC"}{" "}
           <span className="font-medium text-white/85">{formatCutLevel(mark.close, cut)}</span>
@@ -287,7 +287,7 @@ function HoverBubbleTooltip({
         <span className="shrink-0 whitespace-nowrap">{ageText} ago</span>
       </div>
       {extraCount > 0 && (
-        <div className="mt-1 border-t border-white/10 pt-1 text-[10px] leading-3.5 text-white/50">
+        <div className="mt-1 border-t border-white/10 pt-1 text-[12px] leading-4 text-white/50">
           +{extraCount} more {extraCount === 1 ? "marker" : "markers"} on candle
         </div>
       )}
@@ -312,7 +312,7 @@ function DrawingHint({ drawing }: { drawing: Drawing }) {
   if (tool === "cursor") return null;
 
   return (
-    <div className="pointer-events-none absolute bottom-2 left-1/2 z-20 -translate-x-1/2 whitespace-nowrap rounded-[6px] border border-white/12 bg-[#0d0d0e]/90 px-2.5 py-1 text-[11px] font-medium text-white/75 shadow-[0_8px_20px_rgba(0,0,0,0.55)] backdrop-blur-sm">
+    <div className="pointer-events-none absolute bottom-2 left-1/2 z-20 -translate-x-1/2 whitespace-nowrap rounded-[6px] border border-white/12 bg-[#0d0d0e]/90 px-2.5 py-1 text-[12px] font-medium text-white/75 shadow-[0_8px_20px_rgba(0,0,0,0.55)] backdrop-blur-sm">
       {TOOL_HINTS[tool]}
     </div>
   );

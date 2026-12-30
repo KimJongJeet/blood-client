@@ -10,6 +10,8 @@ import { isTooMuch } from "@/lib/pace";
 export const dynamic = "force-dynamic";
 
 export const MAX_STUDIO_SOURCE_BYTES = 32 * 1024;
+export const OFFLINE_COMPILER_NOTICE =
+  "Live compiler offline — showing pre-compiled preset artifacts only; custom source edits require live sandboxed backend";
 const STUDIO_RATE_LIMIT_PER_MIN = 120;
 const PROXY_TIMEOUT_MS = 6_000;
 
@@ -71,6 +73,14 @@ function getCompilerUrl(): string {
   return raw.replace(/\/+$/, "");
 }
 
+export function resolveStudioEndpoint(compilerUrl: string, action: string): string {
+  return `${compilerUrl.replace(/\/+$/, "")}/${action.replace(/^\/+/, "")}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function preverifiedCheckPayload(preset: StudioPreset, variant: "safe" | "exploit") {
   const isExploit = variant === "exploit";
   return {
@@ -79,10 +89,13 @@ function preverifiedCheckPayload(preset: StudioPreset, variant: "safe" | "exploi
       ? (preset.preverified.exploitCheckMs ?? 23)
       : preset.preverified.safeCheckMs,
     cache_hit: true,
-    sha256: `preverified-${preset.id}-${variant}`,
+    sha256: `preset-preview-${preset.id}-${variant}`,
     blood_version: "0.0.23",
     diagnostics: isExploit ? preset.preverified.exploitDiagnostics : [],
-    mode: "preverified",
+    mode: "preset_preview",
+    sandboxed: false,
+    compilerConnected: false,
+    notice: OFFLINE_COMPILER_NOTICE,
     preset_id: preset.id,
     variant,
   };
@@ -94,7 +107,7 @@ function preverifiedCompilePayload(preset: StudioPreset, variant: "safe" | "expl
       ok: false,
       elapsed_ms: preset.preverified.exploitCheckMs ?? 23,
       cache_hit: true,
-      sha256: `preverified-${preset.id}-exploit`,
+      sha256: `preset-preview-${preset.id}-exploit`,
       blood_version: "0.0.23",
       llvm_ir: "",
       ir_stats: { globals_count: 0, tls_count: 0, function_count: 0, ir_lines: 0 },
@@ -110,16 +123,19 @@ function preverifiedCompilePayload(preset: StudioPreset, variant: "safe" | "expl
       so_base64: "",
       diagnostics: preset.preverified.exploitDiagnostics,
       error: "Blood 0.0.23 refused compilation at type/safety check.",
-      mode: "preverified",
+      mode: "preset_preview",
+      sandboxed: false,
+      compilerConnected: false,
+      notice: OFFLINE_COMPILER_NOTICE,
     };
   }
   const { annotated, syscalls } = annotateSbpfDisassembly(preset.preverified.disassembly);
   return {
     ok: true,
-    elapsed_ms: 2,
+    elapsed_ms: preset.preverified.compileMs,
     cold_compile_ms: preset.preverified.compileMs,
     cache_hit: true,
-    sha256: `preverified-${preset.id}-safe`,
+    sha256: `preset-preview-${preset.id}-safe`,
     blood_version: "0.0.23",
     llvm_ir: preset.preverified.llvmIr,
     ir_stats: {
@@ -144,7 +160,10 @@ function preverifiedCompilePayload(preset: StudioPreset, variant: "safe" | "expl
     so_base64: preset.preverified.soBase64,
     diagnostics: [],
     error: null,
-    mode: "preverified",
+    mode: "preset_preview",
+    sandboxed: false,
+    compilerConnected: false,
+    notice: OFFLINE_COMPILER_NOTICE,
   };
 }
 
@@ -160,7 +179,10 @@ function preverifiedRunPayload(preset: StudioPreset) {
     logs: run.logs,
     account_delta: run.accountDelta,
     error: null,
-    mode: "preverified",
+    mode: "preset_preview",
+    sandboxed: false,
+    compilerConnected: false,
+    notice: OFFLINE_COMPILER_NOTICE,
   };
 }
 
@@ -173,7 +195,7 @@ async function proxyToStudioBackend(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
   try {
-    const res = await fetch(`${compilerUrl}/${action}`, {
+    const res = await fetch(resolveStudioEndpoint(compilerUrl, action), {
       method,
       headers: method === "POST" ? { "content-type": "application/json" } : undefined,
       body: method === "POST" ? JSON.stringify(body) : undefined,
@@ -217,6 +239,7 @@ export async function GET(
       {
         ok: true,
         blood_version: "0.0.23",
+        mode: "preset_preview",
         presets: STUDIO_PRESETS.map((p) => ({
           id: p.id,
           title: p.title,
@@ -230,7 +253,7 @@ export async function GET(
         })),
       },
       200,
-      "preverified",
+      "preset_preview",
     );
   }
 
@@ -238,17 +261,29 @@ export async function GET(
     const compilerUrl = getCompilerUrl();
     if (compilerUrl) {
       const upstream = await proxyToStudioBackend(compilerUrl, "health", "GET");
-      if (upstream && upstream.status === 200 && typeof upstream.data === "object" && upstream.data !== null) {
+      if (upstream && upstream.status === 200 && isRecord(upstream.data)) {
+        const upstreamSandboxed =
+          typeof upstream.data.sandboxed === "boolean"
+            ? upstream.data.sandboxed
+            : Boolean(upstream.data.bwrap_enabled && upstream.data.bwrap_available);
+        const upstreamMode =
+          upstream.data.mode === "sandbox_unavailable"
+            ? "sandbox_unavailable"
+            : upstreamSandboxed
+              ? "live_sandboxed"
+              : "live_unsandboxed_dev";
         return jsonWithMode(
           {
-            ...(upstream.data as Record<string, unknown>),
-            mode: "live",
+            ...upstream.data,
+            mode: upstreamMode,
+            sandboxed: upstreamSandboxed,
+            compilerConnected: true,
             live_backend_configured: true,
             live_backend_online: true,
             preverified_presets: STUDIO_PRESETS.length,
           },
           200,
-          "live",
+          upstreamMode,
         );
       }
       return jsonWithMode(
@@ -256,13 +291,16 @@ export async function GET(
           ok: true,
           service: "blood-studio",
           blood_version: "0.0.23",
-          mode: "preverified",
+          mode: "preset_preview",
+          sandboxed: false,
+          compilerConnected: false,
           live_backend_configured: true,
           live_backend_online: false,
           preverified_presets: STUDIO_PRESETS.length,
+          notice: OFFLINE_COMPILER_NOTICE,
         },
         200,
-        "preverified",
+        "preset_preview",
       );
     }
     return jsonWithMode(
@@ -270,13 +308,16 @@ export async function GET(
         ok: true,
         service: "blood-studio",
         blood_version: "0.0.23",
-        mode: "preverified",
+        mode: "preset_preview",
+        sandboxed: false,
+        compilerConnected: false,
         live_backend_configured: false,
         live_backend_online: false,
         preverified_presets: STUDIO_PRESETS.length,
+        notice: OFFLINE_COMPILER_NOTICE,
       },
       200,
-      "preverified",
+      "preset_preview",
     );
   }
 
@@ -334,11 +375,39 @@ export async function POST(
   if (compilerUrl) {
     const upstream = await proxyToStudioBackend(compilerUrl, action, "POST", body);
     if (upstream) {
-      return jsonWithMode(upstream.data, upstream.status, "live");
+      const upstreamObj = isRecord(upstream.data) ? upstream.data : { ok: false, error: "Invalid upstream response" };
+      if (upstream.status === 503 && upstreamObj.code === "SANDBOX_UNAVAILABLE") {
+        return jsonWithMode(
+          {
+            ...upstreamObj,
+            ok: false,
+            mode: "sandbox_unavailable",
+            sandboxed: false,
+            compilerConnected: true,
+          },
+          503,
+          "sandbox_unavailable",
+        );
+      }
+      if (upstream.status < 502) {
+        const sandboxed = upstreamObj.sandboxed === false ? false : true;
+        const mode = sandboxed ? "live_sandboxed" : "live_unsandboxed_dev";
+        return jsonWithMode(
+          {
+            ...upstreamObj,
+            mode,
+            sandboxed,
+            compilerConnected: true,
+          },
+          upstream.status,
+          mode,
+        );
+      }
     }
   }
 
-  // Instant pre-verified fallback for all 6 built-in Blood 0.0.23 presets (safe + exploit variants).
+  // Honest preset preview fallback when live compiler backend is unconfigured or unreachable.
+  // Never claims a pre-compiled preset artifact is a live compilation.
   if (action === "check" || action === "compile") {
     const matched = matchPreverifiedSource(source);
     if (matched) {
@@ -346,12 +415,12 @@ export async function POST(
         action === "check"
           ? preverifiedCheckPayload(matched.preset, matched.variant)
           : preverifiedCompilePayload(matched.preset, matched.variant);
-      return jsonWithMode(payload, 200, "preverified");
+      return jsonWithMode(payload, 200, "preset_preview");
     }
   } else if (action === "run") {
     const matchedBySource = source ? matchPreverifiedSource(source) : null;
     if (matchedBySource && matchedBySource.variant === "safe") {
-      return jsonWithMode(preverifiedRunPayload(matchedBySource.preset), 200, "preverified");
+      return jsonWithMode(preverifiedRunPayload(matchedBySource.preset), 200, "preset_preview");
     }
     if (matchedBySource && matchedBySource.variant === "exploit") {
       return jsonWithMode(
@@ -360,37 +429,41 @@ export async function POST(
           code: "compile_refused",
           error: "Cannot execute in Blood SVM: Blood 0.0.23 refused this exploit at compile time.",
           diagnostics: matchedBySource.preset.preverified.exploitDiagnostics,
-          mode: "preverified",
+          mode: "preset_preview",
+          sandboxed: false,
+          compilerConnected: false,
+          notice: OFFLINE_COMPILER_NOTICE,
         },
         200,
-        "preverified",
+        "preset_preview",
       );
     }
     const presetById = presetId ? findPresetById(presetId) : undefined;
     if (presetById && (!soBase64 || soBase64 === presetById.preverified.soBase64)) {
-      return jsonWithMode(preverifiedRunPayload(presetById), 200, "preverified");
+      return jsonWithMode(preverifiedRunPayload(presetById), 200, "preset_preview");
     }
     const presetByElf = soBase64
       ? STUDIO_PRESETS.find((p) => p.preverified.soBase64 === soBase64)
       : undefined;
     if (presetByElf) {
-      return jsonWithMode(preverifiedRunPayload(presetByElf), 200, "preverified");
+      return jsonWithMode(preverifiedRunPayload(presetByElf), 200, "preset_preview");
     }
   }
 
-  // Clear, honest status when custom user edits are submitted without a live compiler backend.
+  // Clear, honest status when custom user edits are submitted without a live sandboxed compiler backend.
   return jsonWithMode(
     {
       ok: false,
       backend_offline: true,
+      compilerConnected: false,
+      sandboxed: false,
       live_backend_configured: Boolean(compilerUrl),
-      mode: "offline",
+      mode: "preset_preview",
       code: "live_compiler_offline",
-      error: compilerUrl
-        ? "Live Blood 0.0.23 compiler backend is temporarily unreachable. Built-in presets and 1-click exploit toggles remain available from pre-verified artifacts."
-        : "Custom live compilation backend is offline (STUDIO_COMPILER_URL is not configured on this deployment). All 6 built-in presets and 1-click exploit toggles run instantaneously from pre-verified Blood 0.0.23 + Solana LLVM v3 artifacts.",
+      error: OFFLINE_COMPILER_NOTICE,
+      notice: OFFLINE_COMPILER_NOTICE,
     },
     503,
-    "offline",
+    "preset_preview",
   );
 }

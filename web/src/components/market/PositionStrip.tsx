@@ -175,17 +175,17 @@ function Cell({
 }) {
   return (
     <span title={title} className={`flex min-w-0 flex-col bg-panel px-1.5 py-1 ${className}`}>
-      <span className="flex items-center justify-between gap-0.5 text-[10.5px] leading-[11px] text-white/50">
+      <span className="flex items-center justify-between gap-0.5 text-[12px] leading-[14px] text-white/50">
         <span className="truncate">{label}</span>
         {trailing}
       </span>
-      <span className={`mt-[2px] flex min-w-0 items-baseline gap-0.5 truncate text-[12px] font-semibold leading-[13px] tabular-nums ${tone}`}>
+      <span className={`mt-[2px] flex min-w-0 items-baseline gap-0.5 truncate text-[12px] font-semibold leading-[14px] tabular-nums ${tone}`}>
         <span className="truncate">{value}</span>
         {unit && value !== "-" && (
-          <span className="shrink-0 text-[9.5px] font-medium text-white/45">{unit}</span>
+          <span className="shrink-0 text-[12px] font-medium text-white/45">{unit}</span>
         )}
       </span>
-      <span className={`mt-px truncate text-[10.5px] leading-[11px] tabular-nums ${subTone}`}>
+      <span className={`mt-px truncate text-[12px] leading-[14px] tabular-nums ${subTone}`}>
         {sub}
       </span>
     </span>

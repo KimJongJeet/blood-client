@@ -426,3 +426,108 @@ test("Roadmap and Docs sources contain zero bare-metal IPs, private Fly URLs, or
     );
   }
 });
+
+test("Honest RPC, roadmap, and typography guards: 70+ methods, no false zero-RPC homepage claims, honest Turbine/BankHash statuses, and >=12px fonts", async () => {
+  const { ROADMAP_PHASES } = await loadRoadModule();
+  assert.ok(Array.isArray(ROADMAP_PHASES));
+
+  const deliverables = ROADMAP_PHASES.flatMap((phase) => phase.deliverables);
+  const turbine = deliverables.find((item) => item.id === "native-turbine");
+  const bankhash = deliverables.find((item) => item.id === "bankhash-lthash-replay");
+  assert.ok(turbine, "road.ts must include native-turbine deliverable");
+  assert.ok(bankhash, "road.ts must include bankhash-lthash-replay deliverable");
+  assert.notEqual(
+    turbine.status,
+    "shipped",
+    "road.ts must NOT mark unstaked Turbine reception as shipped live",
+  );
+  assert.notEqual(
+    bankhash.status,
+    "shipped",
+    "road.ts must NOT mark full mainnet 1.25B-account BankHash replay as shipped live",
+  );
+
+  // Scene.tsx must not make blanket "No RPC" or "zero external RPC" homepage claims
+  const sceneSrc = readFileSync(resolve(WEB_ROOT, "src/components/Scene.tsx"), "utf8");
+  assert.doesNotMatch(sceneSrc, /\bNo RPC\b/i, 'Scene.tsx must not claim blanket "No RPC"');
+  assert.doesNotMatch(
+    sceneSrc,
+    /zero external RPC/i,
+    'Scene.tsx must not claim blanket "zero external RPC" on the web app',
+  );
+
+  // BloodRpcApi.tsx & RpcWorkbench.tsx must document the expanded 70+ Solana JSON-RPC coverage
+  // and protocol guarantees (finalized, per-IP 429/-32005, non-truncating GPA, honest execution status).
+  const docSrc = readFileSync(
+    resolve(WEB_ROOT, "src/components/docs/chapters/BloodRpcApi.tsx"),
+    "utf8",
+  );
+  const workbenchSrc = readFileSync(
+    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
+    "utf8",
+  );
+
+  const expandedMethods = [
+    "getTransactionCount",
+    "getFeeForMessage",
+    "getEpochSchedule",
+    "getInflationGovernor",
+    "getInflationRate",
+    "getInflationReward",
+    "getSupply",
+    "getLargestAccounts",
+    "getStakeMinimumDelegation",
+    "getClusterNodes",
+    "getRecentPerformanceSamples",
+    "getMaxRetransmitSlot",
+    "getMaxShredInsertSlot",
+    "getBlockCommitment",
+    "getBlockProduction",
+    "getBlocksWithLimit",
+    "getIdentity",
+    "minimumLedgerSlot",
+    "getFirstAvailableBlock",
+    "getHighestSnapshotSlot",
+    "getStakeActivation",
+  ] as const;
+
+  for (const method of expandedMethods) {
+    assert.ok(docSrc.includes(method), `BloodRpcApi.tsx must document ${method}`);
+    assert.ok(workbenchSrc.includes(method), `RpcWorkbench.tsx must document ${method}`);
+  }
+
+  for (const token of ["70+", "finalized", "-32005", "getProgramAccountsV2", "err: null"]) {
+    assert.ok(docSrc.includes(token), `BloodRpcApi.tsx must document ${token}`);
+    assert.ok(workbenchSrc.includes(token), `RpcWorkbench.tsx must document ${token}`);
+  }
+
+  // Keep Live RPC Speed Test below the playground in RpcWorkbench.tsx
+  assert.ok(
+    workbenchSrc.indexOf("<RpcBenchmark") > workbenchSrc.indexOf('id="playground"'),
+    "RpcWorkbench.tsx must keep Live RPC Speed Test below the playground",
+  );
+
+  // Typography >= 12px and zero emojis across all owned TSX files
+  const ownedTsx = [
+    "src/components/Scene.tsx",
+    "src/components/Explore.tsx",
+    "src/components/rpc/RpcWorkbench.tsx",
+    "src/components/docs/chapters/BloodRpcApi.tsx",
+    "src/components/explorer/ExplorerHome.tsx",
+    "src/components/explorer/ExplorerBlockView.tsx",
+    "src/components/explorer/ExplorerAddressView.tsx",
+    "src/components/explorer/ExplorerTxView.tsx",
+    "src/components/explorer/ExplorerParts.tsx",
+    "src/components/explorer/ExplorerSearch.tsx",
+  ];
+  const sub12Re = /text-\[(?:[0-9]|10|11)(?:\.[0-9]+)?px\]/;
+  const emojiRe = /\p{Extended_Pictographic}/u;
+
+  for (const rel of ownedTsx) {
+    const src = readFileSync(resolve(WEB_ROOT, rel), "utf8");
+    const sub12 = sub12Re.exec(src);
+    assert.equal(sub12, null, `${rel} must not use font sizes < 12px (found "${sub12?.[0] ?? ""}")`);
+    const emoji = emojiRe.exec(src);
+    assert.equal(emoji, null, `${rel} must not contain emojis (found "${emoji?.[0] ?? ""}")`);
+  }
+});

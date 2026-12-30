@@ -42,7 +42,7 @@ import {
 const NOOP_SUBSCRIBE = () => () => {};
 
 const CHIP =
-  "h-[26px] whitespace-nowrap rounded-[6px] px-1.5 text-[11.5px] font-semibold tabular-nums transition-colors focus-visible:outline-offset-0 @min-[980px]:px-2 @min-[980px]:text-[12px]";
+  "h-[26px] whitespace-nowrap rounded-[6px] px-1.5 text-[12px] font-semibold tabular-nums transition-colors focus-visible:outline-offset-0 @min-[980px]:px-2";
 const ON = "bg-white/[0.11] text-white";
 const OFF = "text-white/60 hover:bg-white/[0.06] hover:text-white";
 const MENU =
@@ -219,7 +219,7 @@ export function Bar({
               aria-label="Candle interval"
               value={step ?? "1m"}
               onChange={(event) => cut(event.target.value as Step)}
-              className="h-[26px] cursor-pointer appearance-none rounded-[6px] border border-white/15 bg-white/[0.09] pl-2 pr-5 text-[11.5px] font-semibold tabular-nums text-white [color-scheme:dark]"
+              className="h-[26px] cursor-pointer appearance-none rounded-[6px] border border-white/15 bg-white/[0.09] pl-2 pr-5 text-[12px] font-semibold tabular-nums text-white [color-scheme:dark]"
             >
               {STEPS.map((one) => (
                 <option key={one} value={one}>
@@ -256,7 +256,7 @@ export function Bar({
             </button>
             {openMenu === "style" && (
               <div role="menu" aria-label="Chart style" className={`${MENU} left-0 w-[178px]`}>
-                <div className="px-2 py-1 text-[11px] font-medium text-white/45">Chart style</div>
+                <div className="px-2 py-1 text-[12px] font-medium text-white/45">Chart style</div>
                 <div className="mt-0.5 flex flex-col gap-0.5">
                   {STYLE_OPTIONS.map(({ id, label, icon: Glyph }) => {
                     const active = chartStyle === id;
@@ -306,7 +306,7 @@ export function Bar({
               </span>
               <span className="hidden @min-[860px]:inline">Indicators</span>
               {activeIndicatorsCount > 0 && (
-                <span className="text-[10.5px] font-semibold tabular-nums text-accent">
+                <span className="text-[12px] font-semibold tabular-nums text-accent">
                   {activeIndicatorsCount}
                 </span>
               )}
@@ -325,7 +325,7 @@ export function Bar({
             </button>
             {openMenu === "indicators" && (
               <div role="menu" aria-label="Technical indicators" className={`${MENU} left-0 w-[228px]`}>
-                <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-white/45">
+                <div className="flex items-center justify-between px-2 py-1 text-[12px] font-medium text-white/45">
                   <span>Indicators</span>
                   {activeIndicatorsCount > 0 && (
                     <button
@@ -410,7 +410,7 @@ export function Bar({
                 className={`${MENU} -left-10 max-h-[min(390px,calc(100vh-160px))] w-[238px] overflow-y-auto @min-[640px]:left-0`}
               >
                 {/* Trade Markers */}
-                <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-white/45">
+                <div className="flex items-center justify-between px-2 py-0.5 text-[12px] font-medium text-white/45">
                   <span>Trade markers</span>
                   <button
                     type="button"
@@ -447,7 +447,7 @@ export function Bar({
                         </span>
                         <span className="inline-flex items-baseline gap-1.5 font-medium">
                           <span>{label}</span>
-                          {hint && <span className="font-mono text-[10px] font-normal text-white/40">{hint}</span>}
+                          {hint && <span className="font-mono text-[12px] font-normal text-white/40">{hint}</span>}
                         </span>
                         <span className="ml-auto grid w-4 place-items-center text-white">
                           {active && <Check size={12} weight="bold" aria-hidden />}
@@ -460,7 +460,7 @@ export function Bar({
                 <div className="my-1 h-px bg-white/10" />
 
                 {/* Price Lines */}
-                <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-white/45">
+                <div className="flex items-center justify-between px-2 py-0.5 text-[12px] font-medium text-white/45">
                   <span>Price lines</span>
                   <button
                     type="button"
@@ -503,7 +503,7 @@ export function Bar({
                 <div className="my-1 h-px bg-white/10" />
 
                 {/* Canvas layers — compact 3-column toggle row so menu never clips below chart pane */}
-                <div className="px-2 py-0.5 text-[11px] font-medium text-white/45">Canvas</div>
+                <div className="px-2 py-0.5 text-[12px] font-medium text-white/45">Canvas</div>
                 <div className="mt-0.5 grid grid-cols-3 gap-1 px-0.5">
                   <CanvasToggle
                     label="Volume"
@@ -576,7 +576,7 @@ export function Bar({
               className={alertToolActive ? "text-accent" : ""}
             />
             {alertCount > 0 && (
-              <span className="text-[10.5px] font-semibold tabular-nums text-accent">
+              <span className="text-[12px] font-semibold tabular-nums text-accent">
                 {alertCount}
               </span>
             )}
@@ -695,7 +695,7 @@ function InlinePair<T extends string>({
     <div
       role="group"
       aria-label={name}
-      className="inline-flex h-[26px] items-center text-[11.5px] font-semibold tabular-nums"
+      className="inline-flex h-[26px] items-center text-[12px] font-semibold tabular-nums"
     >
       <button
         type="button"
@@ -742,7 +742,7 @@ function CanvasToggle({
       aria-checked={checked}
       title={title}
       onClick={onToggle}
-      className={`flex h-[26px] items-center justify-center gap-1 rounded-[6px] px-1.5 text-[11.5px] font-medium transition-colors ${
+      className={`flex h-[26px] items-center justify-center gap-1 rounded-[6px] px-1.5 text-[12px] font-medium transition-colors ${
         checked
           ? "bg-white/[0.1] text-white hover:bg-white/[0.14]"
           : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"

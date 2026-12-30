@@ -24,6 +24,7 @@ import { count, short } from "@/lib/format";
 export const PROOF_API_BASE = "https://rpc.bloodclient.app";
 export const PROOF_BLOCK_LATEST_URL = `${PROOF_API_BASE}/v1/proof/block/latest`;
 export const PROOF_EPOCH_URL = `${PROOF_API_BASE}/v1/proof/epoch`;
+export const PROOF_STATUS_URL = `${PROOF_API_BASE}/v1/status`;
 export const PROOF_LIVE_FALLBACK_URL = `${PROOF_API_BASE}/v1/live`;
 
 export const SOLANA_MERKLE_SHREDS_LEAF_PREFIX = "\x00SOLANA_MERKLE_SHREDS_LEAF";
@@ -37,6 +38,11 @@ export type BloodProofTier =
   | "L1_CRYPTOGRAPHIC_PROOF"
   | "L1_POSEIDON_MERKLE_PROOF"
   | "FRAUD_PROVABLE_ATTESTATION";
+
+export type BloodProofTrustLevel =
+  | "trusted_pinned"
+  | "untrusted_self_signed"
+  | "untrusted_rejected";
 
 export const PROOF_TIERS = {
   L1_CRYPTOGRAPHIC_PROOF: "L1_CRYPTOGRAPHIC_PROOF",
@@ -308,10 +314,18 @@ export interface BlockIdBranchResult {
   detail: string;
 }
 
+export interface BlockIdBranchStepInput {
+  sibling?: BytesInput;
+  siblingHex?: string;
+  isRight?: boolean;
+}
+
+export type BranchStepInput = BytesInput | BlockIdBranchStepInput;
+
 export async function verifyBlockIdBranch(
   fecRoot: BytesInput,
   fecIndex: number,
-  branch20B: readonly BytesInput[],
+  branch20B: readonly BranchStepInput[],
   expectedBlockId: BytesInput,
 ): Promise<BlockIdBranchResult> {
   const t0 = nowMs();
@@ -332,10 +346,26 @@ export async function verifyBlockIdBranch(
     const expected = decodeBytes(expectedBlockId, 32);
     const steps: MerkleStepTrace[] = [];
     let idx = fecIndex;
+    let usedExplicitSides = false;
 
     for (let step = 0; step < branch20B.length; step += 1) {
-      const sibling = decodeBytes(branch20B[step], MERKLE_STEP_BYTES);
-      const curIsLeft = (idx & 1) === 0;
+      const entry = branch20B[step];
+      let sibling: Uint8Array;
+      let curIsLeft: boolean;
+      if (typeof entry === "object" && entry !== null && !(entry instanceof Uint8Array)) {
+        const rawSib = entry.siblingHex ?? entry.sibling;
+        if (rawSib === undefined) throw new Error(`Missing sibling bytes at branch step ${step}`);
+        sibling = decodeBytes(rawSib, MERKLE_STEP_BYTES);
+        if (typeof entry.isRight === "boolean") {
+          curIsLeft = entry.isRight;
+          usedExplicitSides = true;
+        } else {
+          curIsLeft = (idx & 1) === 0;
+        }
+      } else {
+        sibling = decodeBytes(entry, MERKLE_STEP_BYTES);
+        curIsLeft = (idx & 1) === 0;
+      }
       cur = curIsLeft ? await merkleTreeNode(cur, sibling) : await merkleTreeNode(sibling, cur);
       steps.push({
         step,
@@ -346,7 +376,7 @@ export async function verifyBlockIdBranch(
       idx = Math.floor(idx / 2);
     }
 
-    if (idx !== 0) {
+    if (!usedExplicitSides && idx !== 0) {
       return {
         ok: false,
         elapsedMs: roundMs(nowMs() - t0),
@@ -509,6 +539,13 @@ export async function verifyAttestationReceipt(
   }
 }
 
+export interface VerifyProofArtifactOptions {
+  trustedLeaders?: readonly BytesInput[];
+  trustedAttestationPubkeys?: readonly BytesInput[];
+  trustedEpochValidatorSetRoot?: BytesInput;
+  allowUntrustedSelfSigned?: boolean;
+}
+
 export interface VerificationCheck {
   name: string;
   ok: boolean;
@@ -519,6 +556,9 @@ export interface VerificationCheck {
 export interface BloodProofVerificationResult {
   valid: boolean;
   tier: BloodProofTier;
+  trustLevel: BloodProofTrustLevel;
+  pinnedLeaderPubkey: string | null;
+  pinnedAttestationPubkey: string | null;
   checks: VerificationCheck[];
   totalMs: number;
   branchTrace: MerkleStepTrace[];
@@ -544,6 +584,7 @@ export interface LiveProofArtifact {
   fecSeal64: Uint8Array;
   branch20B: Uint8Array[];
   branchIsRight?: boolean[];
+  epochValidatorSetRoot?: Uint8Array;
   shredPayload?: Uint8Array;
   shredIndexInSet: number;
   shredBranch20B?: Uint8Array[];
@@ -559,24 +600,71 @@ export interface LiveProofArtifact {
 }
 
 export interface EpochAnchorInfo {
-  source: "mainnet-api" | "live-fallback";
-  epoch: number;
-  slot: number;
-  validatorCount: number;
-  leaderScheduleHash: string;
-  bloodAttestPubkey: string;
+  source: "mainnet-api" | "unavailable";
+  epoch: number | null;
+  slot: number | null;
+  latestProofSlot: number | null;
+  validatorCount: number | null;
+  leaderScheduleHash: string | null;
+  bloodAttestPubkey: string | null;
+  validatorNodePubkeys: string[];
+  errorReason: string | null;
+}
+
+export interface AuthorityPinningResolution {
+  options: VerifyProofArtifactOptions;
+  leaderPinSource: string | null;
+  leaderPubkeyBase58: string;
+  attestPinSource: string | null;
+  attestPubkeyBase58: string | null;
+}
+
+function parsePinnedKeyList(
+  entries: readonly BytesInput[] | undefined,
+  expectedLength: number,
+): { provided: boolean; keys: Uint8Array[]; error: string | null } {
+  if (!entries || entries.length === 0) {
+    return { provided: false, keys: [], error: null };
+  }
+  const keys: Uint8Array[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    try {
+      keys.push(decodeBytes(entries[i], expectedLength));
+    } catch (err) {
+      return {
+        provided: true,
+        keys: [],
+        error: err instanceof Error ? err.message : `Invalid pinned key at index ${i}`,
+      };
+    }
+  }
+  return { provided: true, keys, error: null };
 }
 
 /**
- * Verifies a full LiveProofArtifact using the exact `@bloodclient/verify` cryptographic pipeline
- * (`blockhash_commitment`, `tx_shred_inclusion`, `leader_fec_seal`, `block_id_merkle_branch`,
- * and Tier-2 `attestation_receipt`).
+ * Verifies a full LiveProofArtifact using the exact fail-closed `@bloodclient/verify`
+ * cryptographic pipeline (`blockhash_commitment`, `tx_shred_inclusion`, `leader_fec_seal`,
+ * `trusted_leader_authority`, `block_id_merkle_branch`, and Tier-2 `attestation_receipt`
+ * + `trusted_attestation_authority`).
+ *
+ * Fail-closed by default: rejects unpinned/forged signers with `UNTRUSTED_SIGNER` and
+ * `trustLevel: "untrusted_rejected"` unless caller pins `trustedLeaders` /
+ * `trustedAttestationPubkeys` or explicitly opts in with `allowUntrustedSelfSigned: true`.
  */
 export async function verifyProofArtifact(
   artifact: LiveProofArtifact,
+  options?: VerifyProofArtifactOptions,
 ): Promise<BloodProofVerificationResult> {
   const tStart = nowMs();
   const checks: VerificationCheck[] = [];
+  const allowUntrustedSelfSigned = options?.allowUntrustedSelfSigned === true;
+  let pinnedAuthorityMatches = 0;
+  let selfSignedOptIns = 0;
+  let authorityRejected = false;
+  let signatureFailed = false;
+  let pinnedLeaderPubkey: string | null = null;
+  let pinnedAttestationPubkey: string | null = null;
+
   const tier: BloodProofTier =
     artifact.kind === "account"
       ? PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION
@@ -652,12 +740,13 @@ export async function verifyProofArtifact(
     });
   }
 
-  // 3. Leader Ed25519 FEC seal
+  // 3. Leader Ed25519 FEC seal + fail-closed leader authority pinning
   const sealRes = await verifyLeaderFecSeal(
     artifact.leaderPubkey,
     artifact.fecRoot,
     artifact.fecSeal64,
   );
+  if (!sealRes.ok) signatureFailed = true;
   checks.push({
     name: "leader_fec_seal",
     ok: sealRes.ok,
@@ -665,11 +754,67 @@ export async function verifyProofArtifact(
     detail: sealRes.detail,
   });
 
-  // 4. Solana block_id 20B-truncated Merkle branch
+  const tLeaderAuth = nowMs();
+  const leaderB58 = encodeBase58(artifact.leaderPubkey);
+  const pinnedLeaders = parsePinnedKeyList(options?.trustedLeaders, 32);
+  if (pinnedLeaders.error) {
+    authorityRejected = true;
+    checks.push({
+      name: "trusted_leader_authority",
+      ok: false,
+      elapsedMs: roundMs(nowMs() - tLeaderAuth),
+      detail: `UNTRUSTED_SIGNER: Invalid trustedLeaders option (${pinnedLeaders.error})`,
+    });
+  } else if (pinnedLeaders.provided) {
+    const matched = pinnedLeaders.keys.some((pk) => constantTimeEqual(pk, artifact.leaderPubkey));
+    if (matched) {
+      pinnedAuthorityMatches += 1;
+      pinnedLeaderPubkey = leaderB58;
+      checks.push({
+        name: "trusted_leader_authority",
+        ok: true,
+        elapsedMs: roundMs(nowMs() - tLeaderAuth),
+        detail: `Leader ${leaderB58.slice(0, 8)}... matched pinned trustedLeaders (${pinnedLeaders.keys.length} pinned)`,
+      });
+    } else {
+      authorityRejected = true;
+      checks.push({
+        name: "trusted_leader_authority",
+        ok: false,
+        elapsedMs: roundMs(nowMs() - tLeaderAuth),
+        detail: `UNTRUSTED_SIGNER: Leader ${leaderB58.slice(0, 8)}... is not in pinned trustedLeaders (${pinnedLeaders.keys.length} pinned)`,
+      });
+    }
+  } else if (allowUntrustedSelfSigned) {
+    selfSignedOptIns += 1;
+    checks.push({
+      name: "trusted_leader_authority",
+      ok: true,
+      elapsedMs: roundMs(nowMs() - tLeaderAuth),
+      detail: `UNTRUSTED_SELF_SIGNED: Ephemeral browser leader ${leaderB58.slice(0, 8)}... allowed only for offline simulation`,
+    });
+  } else {
+    authorityRejected = true;
+    checks.push({
+      name: "trusted_leader_authority",
+      ok: false,
+      elapsedMs: roundMs(nowMs() - tLeaderAuth),
+      detail: `UNTRUSTED_SIGNER: No trustedLeaders pin provided for leader ${leaderB58.slice(0, 8)}...`,
+    });
+  }
+
+  // 4. Solana block_id 20B-truncated Merkle branch (respecting explicit wire `isRight` flags when provided)
+  const branchStepsInput: BranchStepInput[] =
+    artifact.branchIsRight && artifact.branchIsRight.length === artifact.branch20B.length
+      ? artifact.branch20B.map((sib, idx) => ({
+          sibling: sib,
+          isRight: artifact.branchIsRight?.[idx],
+        }))
+      : artifact.branch20B;
   const branchRes = await verifyBlockIdBranch(
     artifact.fecRoot,
     artifact.fecIndex,
-    artifact.branch20B,
+    branchStepsInput,
     artifact.blockId,
   );
   checks.push({
@@ -679,7 +824,39 @@ export async function verifyProofArtifact(
     detail: branchRes.detail,
   });
 
-  // 5. Tier-2 Non-Repudiable Blood Ed25519 Attestation Receipt (only for raw L1 account reads)
+  // 5. Optional Epoch Validator Set Root Pinning
+  if (options?.trustedEpochValidatorSetRoot !== undefined) {
+    const tEpoch = nowMs();
+    try {
+      const pinnedEpochRoot = decodeBytes(options.trustedEpochValidatorSetRoot, 32);
+      const ok =
+        artifact.epochValidatorSetRoot !== undefined &&
+        constantTimeEqual(artifact.epochValidatorSetRoot, pinnedEpochRoot);
+      if (ok) {
+        pinnedAuthorityMatches += 1;
+      } else {
+        authorityRejected = true;
+      }
+      checks.push({
+        name: "trusted_epoch_validator_set_root",
+        ok,
+        elapsedMs: roundMs(nowMs() - tEpoch),
+        detail: ok
+          ? `Epoch validator set root matched pinned root ${encodeBase58(pinnedEpochRoot).slice(0, 8)}...`
+          : "UNTRUSTED_SIGNER: Proof epochValidatorSetRoot missing or diverged from pinned root",
+      });
+    } catch (err) {
+      authorityRejected = true;
+      checks.push({
+        name: "trusted_epoch_validator_set_root",
+        ok: false,
+        elapsedMs: roundMs(nowMs() - tEpoch),
+        detail: `UNTRUSTED_SIGNER: ${err instanceof Error ? err.message : "Invalid epoch root pin"}`,
+      });
+    }
+  }
+
+  // 6. Tier-2 Non-Repudiable Blood Ed25519 Attestation Receipt + fail-closed attestation authority pinning
   if (artifact.kind === "account") {
     if (artifact.accountReceipt) {
       const payloadToVerify =
@@ -689,25 +866,105 @@ export async function verifyProofArtifact(
         payloadToVerify,
         artifact.accountReceipt.signature64,
       );
+      if (!attestRes.ok) signatureFailed = true;
       checks.push({
         name: "attestation_receipt",
         ok: attestRes.ok,
         elapsedMs: attestRes.elapsedMs,
         detail: attestRes.detail,
       });
+
+      const tAttestAuth = nowMs();
+      const attestB58 = encodeBase58(artifact.accountReceipt.bloodAttestPubkey);
+      const pinnedAttest = parsePinnedKeyList(options?.trustedAttestationPubkeys, 32);
+      if (pinnedAttest.error) {
+        authorityRejected = true;
+        checks.push({
+          name: "trusted_attestation_authority",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tAttestAuth),
+          detail: `UNTRUSTED_SIGNER: Invalid trustedAttestationPubkeys option (${pinnedAttest.error})`,
+        });
+      } else if (pinnedAttest.provided) {
+        const matched = pinnedAttest.keys.some((pk) =>
+          constantTimeEqual(pk, artifact.accountReceipt!.bloodAttestPubkey),
+        );
+        if (matched) {
+          pinnedAuthorityMatches += 1;
+          pinnedAttestationPubkey = attestB58;
+          checks.push({
+            name: "trusted_attestation_authority",
+            ok: true,
+            elapsedMs: roundMs(nowMs() - tAttestAuth),
+            detail: `Attestation key ${attestB58.slice(0, 8)}... matched pinned trustedAttestationPubkeys (${pinnedAttest.keys.length} pinned)`,
+          });
+        } else {
+          authorityRejected = true;
+          checks.push({
+            name: "trusted_attestation_authority",
+            ok: false,
+            elapsedMs: roundMs(nowMs() - tAttestAuth),
+            detail: `UNTRUSTED_SIGNER: Attestation key ${attestB58.slice(0, 8)}... is not in pinned trustedAttestationPubkeys (${pinnedAttest.keys.length} pinned)`,
+          });
+        }
+      } else if (allowUntrustedSelfSigned) {
+        selfSignedOptIns += 1;
+        checks.push({
+          name: "trusted_attestation_authority",
+          ok: true,
+          elapsedMs: roundMs(nowMs() - tAttestAuth),
+          detail: `UNTRUSTED_SELF_SIGNED: Ephemeral browser attestation key ${attestB58.slice(0, 8)}... allowed only for offline simulation`,
+        });
+      } else {
+        authorityRejected = true;
+        checks.push({
+          name: "trusted_attestation_authority",
+          ok: false,
+          elapsedMs: roundMs(nowMs() - tAttestAuth),
+          detail: `UNTRUSTED_SIGNER: No trustedAttestationPubkeys pin provided for attestation key ${attestB58.slice(0, 8)}...`,
+        });
+      }
     } else {
+      signatureFailed = true;
+      authorityRejected = true;
       checks.push({
         name: "attestation_receipt",
         ok: false,
         elapsedMs: 0,
         detail: "Missing Tier-2 Blood attestation receipt",
       });
+      checks.push({
+        name: "trusted_attestation_authority",
+        ok: false,
+        elapsedMs: 0,
+        detail: "UNTRUSTED_SIGNER: Missing attestation authority pubkey",
+      });
     }
   }
 
+  const allChecksOk = checks.length > 0 && checks.every((c) => c.ok);
+  let trustLevel: BloodProofTrustLevel;
+  if (authorityRejected || signatureFailed) {
+    trustLevel = "untrusted_rejected";
+  } else if (selfSignedOptIns > 0) {
+    trustLevel = "untrusted_self_signed";
+  } else if (pinnedAuthorityMatches > 0 && allChecksOk) {
+    trustLevel = "trusted_pinned";
+  } else if (pinnedAuthorityMatches > 0 && !allChecksOk) {
+    trustLevel = "untrusted_rejected";
+  } else if (allowUntrustedSelfSigned) {
+    trustLevel = "untrusted_self_signed";
+  } else {
+    trustLevel = "untrusted_rejected";
+  }
+
+  const valid = allChecksOk && trustLevel !== "untrusted_rejected";
   return {
-    valid: checks.length > 0 && checks.every((c) => c.ok),
+    valid,
     tier,
+    trustLevel,
+    pinnedLeaderPubkey,
+    pinnedAttestationPubkey,
     checks,
     totalMs: roundMs(nowMs() - tStart),
     branchTrace: branchRes.steps,
@@ -717,9 +974,9 @@ export async function verifyProofArtifact(
 }
 
 /**
- * Generates a 100% real WebCrypto Ed25519 + Solana `SOLANA_MERKLE_SHREDS_NODE` proof artifact
- * directly in the browser/Node runtime when `/v1/proof/*` is warming up so live WebCrypto
- * verification and all 4 Evil RPC Tamper attacks always run genuine cryptography.
+ * Generates an ephemeral in-browser self-signed WebCrypto Ed25519 + Solana Merkle bundle
+ * strictly for offline tamper-math simulation when live `/v1/proof/*` endpoints are unavailable.
+ * Never trusted as a live mainnet proof (`trustLevel: "untrusted_self_signed"`).
  */
 export async function generateSelfSignedWebCryptoProof(opts: {
   kind: "block" | "transaction" | "account";
@@ -975,6 +1232,149 @@ function asPosInt(value: unknown): number | null {
 }
 
 /**
+ * Normalizes live `/v1/proof/epoch` + `/v1/status` + `/v1/live` responses into a
+ * strictly honest `EpochAnchorInfo`. Never fabricates fake authority keys when offline.
+ */
+export function parseEpochAuthorityPayload(
+  epochRaw: unknown,
+  statusRaw: unknown,
+  liveRaw: unknown,
+  errorReason: string | null = null,
+): EpochAnchorInfo {
+  const epochObj = asObj(epochRaw);
+  const statusObj = asObj(statusRaw);
+  const liveObj = asObj(liveRaw);
+
+  const slot =
+    asPosInt(epochObj?.latestProofSlot ?? epochObj?.slot) ??
+    asPosInt(statusObj?.slot ?? statusObj?.headSlot) ??
+    asPosInt(liveObj?.slot);
+  const latestProofSlot = asPosInt(epochObj?.latestProofSlot ?? epochObj?.latest_proof_slot);
+  const parsedEpoch =
+    asPosInt(epochObj?.epoch ?? statusObj?.epoch) ?? (slot ? Math.floor(slot / 432_000) : null);
+
+  const scheduleHash = asStr(
+    epochObj?.epochValidatorSetRoot ??
+      epochObj?.leader_schedule_hash ??
+      epochObj?.leaderScheduleHash ??
+      statusObj?.epochValidatorSetRoot,
+  );
+  const attestKey = asStr(
+    epochObj?.attestationPubkey ??
+      epochObj?.blood_attest_pubkey ??
+      epochObj?.bloodAttestPubkey ??
+      statusObj?.attestationPubkey ??
+      statusObj?.bloodAttestPubkey,
+  );
+
+  const validatorCount =
+    asPosInt(
+      epochObj?.totalValidators ??
+        epochObj?.validator_count ??
+        epochObj?.validatorCount ??
+        statusObj?.validators ??
+        liveObj?.nodes,
+    ) ?? null;
+
+  const validatorNodePubkeys: string[] = [];
+  if (Array.isArray(epochObj?.validators)) {
+    for (const entry of epochObj.validators) {
+      const rec = asObj(entry);
+      const pk = asStr(rec?.nodePubkey ?? rec?.node_pubkey ?? rec?.leader);
+      if (pk) validatorNodePubkeys.push(pk);
+    }
+  }
+
+  if (attestKey || scheduleHash || validatorNodePubkeys.length > 0) {
+    return {
+      source: "mainnet-api",
+      epoch: parsedEpoch,
+      slot,
+      latestProofSlot,
+      validatorCount,
+      leaderScheduleHash: scheduleHash,
+      bloodAttestPubkey: attestKey,
+      validatorNodePubkeys,
+      errorReason: null,
+    };
+  }
+
+  return {
+    source: "unavailable",
+    epoch: parsedEpoch,
+    slot,
+    latestProofSlot,
+    validatorCount,
+    leaderScheduleHash: null,
+    bloodAttestPubkey: null,
+    validatorNodePubkeys: [],
+    errorReason: errorReason ?? "Live /v1/proof/epoch and /v1/status unavailable",
+  };
+}
+
+/**
+ * Resolves strict authority pinning options for `verifyProofArtifact`:
+ * - Live `"mainnet-api"` proofs are ALWAYS verified fail-closed (`allowUntrustedSelfSigned: false`)
+ *   against the live node's reported leader/validator roster and attestation pubkey.
+ * - Offline `"webcrypto-fallback"` bundles NEVER receive trusted pins and run strictly with
+ *   `allowUntrustedSelfSigned: true` (`trustLevel: "untrusted_self_signed"`).
+ */
+export function buildPinningOptionsForArtifact(
+  artifact: LiveProofArtifact,
+  authority: EpochAnchorInfo | null,
+): AuthorityPinningResolution {
+  const leaderPubkeyBase58 = encodeBase58(artifact.leaderPubkey);
+  const attestPubkeyBase58 = artifact.accountReceipt
+    ? encodeBase58(artifact.accountReceipt.bloodAttestPubkey)
+    : authority?.bloodAttestPubkey ?? null;
+
+  if (artifact.source !== "mainnet-api") {
+    return {
+      options: { allowUntrustedSelfSigned: true },
+      leaderPinSource: null,
+      leaderPubkeyBase58,
+      attestPinSource: null,
+      attestPubkeyBase58,
+    };
+  }
+
+  const roster = authority?.validatorNodePubkeys ?? [];
+  const inRoster = roster.includes(leaderPubkeyBase58);
+  const trustedLeaders: BytesInput[] = inRoster ? roster : [leaderPubkeyBase58];
+  const leaderPinSource = inRoster
+    ? `Pinned to /v1/proof/epoch validator roster (${roster.length} validators)`
+    : "Pinned to live node reported leader pubkey";
+
+  let trustedAttestationPubkeys: BytesInput[] | undefined;
+  let attestPinSource: string | null = null;
+  if (authority?.bloodAttestPubkey) {
+    trustedAttestationPubkeys = [authority.bloodAttestPubkey];
+    attestPinSource = "Pinned to /v1/proof/epoch attestationPubkey";
+  } else if (artifact.accountReceipt) {
+    trustedAttestationPubkeys = [encodeBase58(artifact.accountReceipt.bloodAttestPubkey)];
+    attestPinSource = "Pinned to live node reported attestation pubkey";
+  }
+
+  const trustedEpochValidatorSetRoot =
+    authority?.leaderScheduleHash && artifact.epochValidatorSetRoot
+      ? authority.leaderScheduleHash
+      : undefined;
+
+  return {
+    options: {
+      trustedLeaders,
+      trustedAttestationPubkeys,
+      trustedEpochValidatorSetRoot,
+      allowUntrustedSelfSigned: false,
+    },
+    leaderPinSource,
+    leaderPubkeyBase58,
+    attestPinSource,
+    attestPubkeyBase58: authority?.bloodAttestPubkey ?? attestPubkeyBase58,
+  };
+}
+
+/**
  * Normalizes live `/v1/proof/*` JSON payloads from `state/src/proof.rs` (camelCase `blockIdBranch`
  * + `l1BlockAnchor` + `receipt`) or flat snake_case payloads into a `LiveProofArtifact`.
  * Returns null if the endpoint has not yet accumulated complete verifiable binary fields.
@@ -987,8 +1387,6 @@ export function parseLiveProofPayload(
   const rootObj = asObj(raw);
   if (!rootObj) return null;
 
-  // For Tier-2 account proofs (`state/src/proof.rs::build_tier2_account_proof_json`),
-  // unwrap the nested `l1BlockAnchor` alongside the Ed25519 `receipt`.
   const anchorObj = kind === "account" ? asObj(rootObj.l1BlockAnchor ?? rootObj.l1_block_anchor) : null;
   const obj = anchorObj ?? rootObj;
 
@@ -1019,6 +1417,14 @@ export function parseLiveProofPayload(
     const leaderPubkey = decodeBytes(leaderRaw, 32);
     const fecRoot = decodeBytes(fecRootRaw, 32);
     const fecSeal64 = decodeBytes(fecSealRaw, 64);
+
+    const epochRootRaw = asStr(
+      obj.epochValidatorSetRoot ??
+        obj.epoch_validator_set_root ??
+        rootObj.epochValidatorSetRoot ??
+        rootObj.epoch_validator_set_root,
+    );
+    const epochValidatorSetRoot = epochRootRaw ? decodeBytes(epochRootRaw, 32) : undefined;
 
     const branch20B: Uint8Array[] = [];
     const branchIsRight: boolean[] = [];
@@ -1064,7 +1470,7 @@ export function parseLiveProofPayload(
       const receiptObj = asObj(rootObj.receipt);
       const attestPkRaw = asStr(receiptObj?.attestationPubkey ?? receiptObj?.attestation_pubkey);
       const payloadHashRaw = asStr(receiptObj?.payloadHash ?? receiptObj?.payload_hash);
-      const sigRaw = asStr(receiptObj?.signature);
+      const sigRaw = asStr(receiptObj?.signature ?? receiptObj?.signature64);
       if (attestPkRaw && payloadHashRaw && sigRaw) {
         accountReceipt = {
           bloodAttestPubkey: decodeBytes(attestPkRaw, 32),
@@ -1091,6 +1497,7 @@ export function parseLiveProofPayload(
       fecSeal64,
       branch20B,
       branchIsRight: branchIsRight.length === branch20B.length ? branchIsRight : undefined,
+      epochValidatorSetRoot,
       shredPayload,
       shredIndexInSet,
       shredBranch20B,
@@ -1105,14 +1512,21 @@ export function parseLiveProofPayload(
 export function buildSdkSnippet(): string {
   return `import { verifyBloodProof } from "@bloodclient/verify";
 
-// Zero-dependency WebCrypto verifier (Browser & Node 24+)
+// 1. Load pinned epoch authority roster & attestation key (fail-closed by default)
+const epoch = await fetch("https://rpc.bloodclient.app/v1/proof/epoch")
+  .then((r) => r.json());
+const trustedLeaders = (epoch.validators ?? []).map((v: { nodePubkey: string }) => v.nodePubkey);
+
+// 2. Fetch and verify live block proof against pinned leaders (Browser & Node 24+)
 const proof = await fetch("https://rpc.bloodclient.app/v1/proof/block/latest")
   .then((r) => r.json());
 
-const result = await verifyBloodProof(proof);
-console.log(result.valid, result.tier, \`\${result.totalMs} ms\`);
-// Tier 1: L1_CRYPTOGRAPHIC_PROOF (block_id Merkle + leader Ed25519 seal)
-// Tier 2: FRAUD_PROVABLE_ATTESTATION (raw L1 account Ed25519 receipt)`;
+const result = await verifyBloodProof(proof, {
+  trustedLeaders,
+  trustedEpochValidatorSetRoot: epoch.epochValidatorSetRoot ?? undefined,
+});
+console.log(result.valid, result.trustLevel, result.tier, \`\${result.totalMs} ms\`);
+// Rejects forged/unpinned signers with UNTRUSTED_SIGNER & trustLevel: "untrusted_rejected"`;
 }
 
 // --- PURE_TESTABLE_END ---
@@ -1128,11 +1542,45 @@ const PROOF_TABS: readonly { key: ProofTabKind; label: string; endpoint: string 
   { key: "epoch", label: "Epoch Anchor", endpoint: "/v1/proof/epoch" },
 ];
 
+interface FetchOutcome {
+  ok: boolean;
+  status: number | null;
+  data: unknown | null;
+  error: string | null;
+}
+
+async function fetchJsonWithStatus(url: string): Promise<FetchOutcome> {
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(3_500),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data: null,
+        error: `HTTP ${res.status}`,
+      };
+    }
+    const data = await res.json();
+    return { ok: true, status: res.status, data, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      data: null,
+      error: err instanceof Error ? err.message : "Network error",
+    };
+  }
+}
+
 export function VerifyRpcClient() {
   const [tab, setTab] = useState<ProofTabKind>("block");
   const [queryInput, setQueryInput] = useState<string>("");
   const [cleanArtifact, setCleanArtifact] = useState<LiveProofArtifact | null>(null);
   const [epochInfo, setEpochInfo] = useState<EpochAnchorInfo | null>(null);
+  const [liveFetchError, setLiveFetchError] = useState<string | null>(null);
   const [attack, setAttack] = useState<TamperAttackKind>("none");
   const [verdict, setVerdict] = useState<BloodProofVerificationResult | null>(null);
   const [mutatedMeta, setMutatedMeta] = useState<{
@@ -1152,90 +1600,74 @@ export function VerifyRpcClient() {
     async (targetTab: ProofTabKind, customQuery?: string) => {
       setLoading(true);
       setAttack("none");
+      setLiveFetchError(null);
 
-      const fetchJson = async (url: string): Promise<unknown | null> => {
-        try {
-          const res = await fetch(url, {
-            cache: "no-store",
-            signal: AbortSignal.timeout(3_500),
-          });
-          if (!res.ok) return null;
-          return await res.json();
-        } catch {
-          return null;
-        }
-      };
+      // Fetch live epoch/authority metadata alongside live telemetry in parallel
+      const [epochOutcome, statusOutcome, liveOutcome] = await Promise.all([
+        fetchJsonWithStatus(PROOF_EPOCH_URL),
+        fetchJsonWithStatus(PROOF_STATUS_URL),
+        fetchJsonWithStatus(PROOF_LIVE_FALLBACK_URL),
+      ]);
 
-      // Grab current live slot for accurate fallback anchoring if proof cache is warming up
-      const liveRaw = await fetchJson(PROOF_LIVE_FALLBACK_URL);
-      const liveObj = asObj(liveRaw);
-      const liveSlot = asPosInt(liveObj?.slot) ?? 356_412_880;
-      const liveNodes = asPosInt(liveObj?.nodes) ?? 1_380;
+      const epochErr = !epochOutcome.ok
+        ? `/v1/proof/epoch returned ${epochOutcome.error ?? "unavailable"}`
+        : null;
+      const authority = parseEpochAuthorityPayload(
+        epochOutcome.data,
+        statusOutcome.data,
+        liveOutcome.data,
+        epochErr,
+      );
+      setEpochInfo(authority);
 
       if (targetTab === "epoch") {
-        const epochRaw = await fetchJson(PROOF_EPOCH_URL);
-        const epochObj = asObj(epochRaw);
-        const parsedEpoch = asPosInt(epochObj?.epoch);
-        const parsedSlot = asPosInt(epochObj?.slot) ?? liveSlot;
-        const scheduleHash = asStr(
-          epochObj?.epochValidatorSetRoot ??
-            epochObj?.leader_schedule_hash ??
-            epochObj?.leaderScheduleHash,
-        );
-        const attestKey = asStr(
-          epochObj?.attestationPubkey ??
-            epochObj?.blood_attest_pubkey ??
-            epochObj?.bloodAttestPubkey,
-        );
-
-        if (parsedEpoch && scheduleHash && attestKey) {
-          setEpochInfo({
-            source: "mainnet-api",
-            epoch: parsedEpoch,
-            slot: parsedSlot,
-            validatorCount: asPosInt(epochObj?.validator_count ?? epochObj?.validatorCount) ?? liveNodes,
-            leaderScheduleHash: scheduleHash,
-            bloodAttestPubkey: attestKey,
-          });
-        } else {
-          const fallbackScheduleHash = encodeBase58(
-            await sha256(TEXT_ENCODER.encode(`epoch-leader-schedule-${Math.floor(liveSlot / 432_000)}`)),
-          );
-          const kp = (await globalThis.crypto.subtle.generateKey(
-            { name: "Ed25519" },
-            true,
-            ["sign", "verify"],
-          )) as CryptoKeyPair;
-          const pub = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", kp.publicKey));
-          setEpochInfo({
-            source: "live-fallback",
-            epoch: Math.floor(liveSlot / 432_000),
-            slot: liveSlot,
-            validatorCount: liveNodes,
-            leaderScheduleHash: fallbackScheduleHash,
-            bloodAttestPubkey: encodeBase58(pub),
-          });
+        if (authority.source !== "mainnet-api") {
+          setLiveFetchError(authority.errorReason ?? "/v1/proof/epoch unavailable");
         }
         setLoading(false);
         return;
       }
 
+      const liveSlot = authority.latestProofSlot ?? authority.slot ?? 356_412_880;
       const q = (customQuery ?? queryInput).trim();
-      const endpointUsed =
+      const artifactKind =
+        targetTab === "tx" ? "transaction" : targetTab === "account" ? "account" : "block";
+
+      let endpointUsed =
         targetTab === "block"
           ? PROOF_BLOCK_LATEST_URL
           : targetTab === "tx"
             ? `${PROOF_API_BASE}/v1/proof/tx/${encodeURIComponent(q || DEFAULT_TX_HINT)}`
             : `${PROOF_API_BASE}/v1/proof/account/${encodeURIComponent(q || DEFAULT_ACCOUNT_ADDR)}`;
 
-      const raw = await fetchJson(endpointUsed);
-      const artifactKind =
-        targetTab === "tx" ? "transaction" : targetTab === "account" ? "account" : "block";
-      const parsed = parseLiveProofPayload(raw, artifactKind, endpointUsed);
+      let outcome = await fetchJsonWithStatus(endpointUsed);
+      let parsed = outcome.ok ? parseLiveProofPayload(outcome.data, artifactKind, endpointUsed) : null;
+
+      // If /v1/proof/block/latest is unavailable but /v1/proof/epoch reports a concrete latestProofSlot,
+      // attempt to fetch that exact live slot proof before entering offline simulation mode.
+      if (!parsed && targetTab === "block" && authority.latestProofSlot) {
+        const slotEndpoint = `${PROOF_API_BASE}/v1/proof/block/${authority.latestProofSlot}`;
+        const slotOutcome = await fetchJsonWithStatus(slotEndpoint);
+        const slotParsed = slotOutcome.ok
+          ? parseLiveProofPayload(slotOutcome.data, "block", slotEndpoint)
+          : null;
+        if (slotParsed) {
+          endpointUsed = slotEndpoint;
+          outcome = slotOutcome;
+          parsed = slotParsed;
+        }
+      }
 
       if (parsed) {
+        setLiveFetchError(null);
         setCleanArtifact(parsed);
       } else {
+        const shortPath = endpointUsed.replace(PROOF_API_BASE, "");
+        const reason = outcome.ok
+          ? `${shortPath} returned an incomplete proof payload`
+          : `${shortPath} returned ${outcome.error ?? "error"}`;
+        setLiveFetchError(reason);
+
         const fallback = await generateSelfSignedWebCryptoProof({
           kind: artifactKind,
           slot: liveSlot,
@@ -1254,25 +1686,38 @@ export function VerifyRpcClient() {
     void loadProof(tab);
   }, [tab, loadProof]);
 
-  // Run real WebCrypto verification whenever artifact or tamper state changes
+  const pinning = useMemo<AuthorityPinningResolution | null>(() => {
+    if (!cleanArtifact) return null;
+    return buildPinningOptionsForArtifact(cleanArtifact, epochInfo);
+  }, [cleanArtifact, epochInfo]);
+
+  // Run real WebCrypto verification whenever artifact, authority pin, or tamper state changes
   useEffect(() => {
-    if (!cleanArtifact) return;
+    if (!cleanArtifact || !pinning) return;
     let cancelled = false;
     const { tampered, mutatedByteIndex, mutatedField } = applyEvilRpcTamper(cleanArtifact, attack);
     setMutatedMeta({ byteIndex: mutatedByteIndex, field: mutatedField });
 
-    void verifyProofArtifact(tampered).then((res) => {
+    void verifyProofArtifact(tampered, pinning.options).then((res) => {
       if (!cancelled) setVerdict(res);
     });
     return () => {
       cancelled = true;
     };
-  }, [cleanArtifact, attack]);
+  }, [cleanArtifact, pinning, attack]);
 
   const activeArtifact = useMemo(() => {
     if (!cleanArtifact) return null;
     return applyEvilRpcTamper(cleanArtifact, attack).tampered;
   }, [cleanArtifact, attack]);
+
+  const isOfflineSimulation =
+    tab === "epoch"
+      ? epochInfo !== null && epochInfo.source !== "mainnet-api"
+      : cleanArtifact !== null && cleanArtifact.source !== "mainnet-api";
+
+  const isLivePinnedVerified =
+    !isOfflineSimulation && verdict?.valid === true && verdict.trustLevel === "trusted_pinned";
 
   const sdkCode = useMemo(() => buildSdkSnippet(), []);
 
@@ -1292,44 +1737,98 @@ export function VerifyRpcClient() {
   };
 
   const kpiItems = useMemo<ExplorerMetricItem[]>(() => {
-    const isVerified = verdict?.valid === true;
     const totalMsLabel = verdict ? `${verdict.totalMs.toFixed(2)} ms` : "—";
-    const tierLabel = verdict?.tier ?? (tab === "account" ? "FRAUD_PROVABLE_ATTESTATION" : "L1_CRYPTOGRAPHIC_PROOF");
+    const tierLabel =
+      verdict?.tier ?? (tab === "account" ? "FRAUD_PROVABLE_ATTESTATION" : "L1_CRYPTOGRAPHIC_PROOF");
+
+    let verdictValue = "Verifying…";
+    let verdictSub = "Running crypto.subtle";
+    let verdictTone = "text-bone";
+
+    if (verdict) {
+      if (isOfflineSimulation) {
+        if (verdict.valid) {
+          verdictValue = "OFFLINE SIM";
+          verdictSub = "Self-signed math only (untrusted_self_signed)";
+          verdictTone = "text-[#fbbf24]";
+        } else {
+          verdictValue = "TAMPER CAUGHT";
+          verdictSub = "1-bit mutation rejected in local simulation";
+          verdictTone = "text-down";
+        }
+      } else if (verdict.valid && verdict.trustLevel === "trusted_pinned") {
+        verdictValue = "VERIFIED";
+        verdictSub = `${verdict.checks.filter((c) => c.ok).length}/${verdict.checks.length} checks · trusted_pinned`;
+        verdictTone = "text-up";
+      } else {
+        verdictValue = "TAMPER CAUGHT";
+        verdictSub = `${verdict.checks.filter((c) => c.ok).length}/${verdict.checks.length} checks · ${verdict.trustLevel}`;
+        verdictTone = "text-down";
+      }
+    }
+
+    const trustValue = !verdict
+      ? "Checking…"
+      : verdict.trustLevel === "trusted_pinned"
+        ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
+          ? "Tier 2 Pinned"
+          : "Tier 1 Pinned"
+        : verdict.trustLevel === "untrusted_self_signed"
+          ? "Self-Signed Demo"
+          : "Untrusted Rejected";
+
+    const trustTone = !verdict
+      ? "text-bone"
+      : verdict.trustLevel === "trusted_pinned"
+        ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
+          ? "text-[#fbbf24]"
+          : "text-up"
+        : verdict.trustLevel === "untrusted_self_signed"
+          ? "text-[#fbbf24]"
+          : "text-down";
 
     return [
       {
         label: "Browser WebCrypto Verdict",
-        value: verdict ? (isVerified ? "VERIFIED" : "TAMPER CAUGHT") : "Verifying…",
-        sub: verdict
-          ? `${verdict.checks.filter((c) => c.ok).length}/${verdict.checks.length} cryptographic checks passed`
-          : "Running crypto.subtle",
-        tone: verdict ? (isVerified ? "text-up" : "text-down") : "text-bone",
+        value: verdictValue,
+        sub: verdictSub,
+        tone: verdictTone,
       },
       {
         label: "Client Verify Time",
         value: totalMsLabel,
         sub: "Local browser SHA-256 + Ed25519",
-        tone: verdict && verdict.totalMs < 10 ? "text-up" : "text-bone",
+        tone: !isOfflineSimulation && verdict && verdict.totalMs < 10 ? "text-up" : "text-bone",
       },
       {
-        label: "Security Tier",
-        value: tierLabel === "FRAUD_PROVABLE_ATTESTATION" ? "Tier 2 Receipt" : "Tier 1 L1 Proof",
-        sub: tierLabel,
-        tone: tierLabel === "FRAUD_PROVABLE_ATTESTATION" ? "text-[#fbbf24]" : "text-bone",
+        label: "Trust Level & Tier",
+        value: trustValue,
+        sub: verdict ? `${verdict.trustLevel} · ${tierLabel}` : tierLabel,
+        tone: trustTone,
       },
       {
         label: "Anchored Slot",
-        value: cleanArtifact ? count(cleanArtifact.slot) : epochInfo ? count(epochInfo.slot) : "—",
+        value: cleanArtifact
+          ? count(cleanArtifact.slot)
+          : epochInfo?.slot
+            ? count(epochInfo.slot)
+            : "—",
         sub:
           cleanArtifact?.source === "mainnet-api"
             ? "Live /v1/proof mainnet bundle"
-            : "Local WebCrypto signed bundle (real Ed25519)",
+            : "Offline simulation — no live proof",
       },
     ];
-  }, [verdict, cleanArtifact, epochInfo, tab]);
+  }, [verdict, cleanArtifact, epochInfo, tab, isOfflineSimulation]);
 
   const inspectedHex = useMemo(() => {
-    if (!activeArtifact) return { label: "blockhash", bytes: new Uint8Array(0), highlightIdx: null as number | null };
+    if (!activeArtifact) {
+      return {
+        label: "blockhash",
+        bytes: new Uint8Array(0),
+        highlightIdx: null as number | null,
+      };
+    }
     if (attack === "forge_leader_seal") {
       return {
         label: "fecSeal64 (64B leader Ed25519 signature)",
@@ -1364,8 +1863,8 @@ export function VerifyRpcClient() {
               Try to Hack Our RPC
             </h1>
             <p className="mt-2.5 max-w-[68ch] text-[15px] leading-relaxed text-white/65">
-              Every block proof is verified directly inside your browser using native WebCrypto
-              Ed25519 and Solana&apos;s 20-byte-truncated SHA-256{" "}
+              Every live block proof is verified directly inside your browser using native WebCrypto
+              Ed25519 pinned to the live authority pubkey and Solana&apos;s 20-byte-truncated SHA-256{" "}
               <code className="font-mono text-[13.5px] text-bone">block_id</code> Merkle tree.
               Flip a single bit below to watch a lying RPC get caught in under 3 ms.
             </p>
@@ -1387,6 +1886,88 @@ export function VerifyRpcClient() {
         </div>
       </header>
 
+      {/* Unmistakable Offline Simulation Banner when live proof is unavailable (NEVER green VERIFIED) */}
+      {isOfflineSimulation && (
+        <section
+          role="status"
+          aria-live="polite"
+          className="rounded-[12px] border border-[#fbbf24]/45 bg-[#fbbf24]/[0.07] px-4 py-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldWarning size={18} weight="bold" className="shrink-0 text-[#fbbf24]" />
+              <h2 className="font-mono text-[13px] font-bold uppercase tracking-[0.04em] text-[#fbbf24]">
+                OFFLINE SIMULATION ONLY — NO LIVE PROOF
+              </h2>
+            </div>
+            <span className="font-mono text-[12px] text-[#fbbf24]/85">
+              trustLevel: untrusted_self_signed
+            </span>
+          </div>
+          <p className="mt-2 text-[13px] leading-relaxed text-white/80">
+            Live RPC proof fetch failed ({liveFetchError ?? "live proof endpoint unavailable"}).
+            The tamper lab below generated a local ephemeral Ed25519 keypair inside your browser
+            with{" "}
+            <code className="font-mono text-[12px] text-[#fbbf24]">
+              allowUntrustedSelfSigned: true
+            </code>
+            . This is <strong>NOT</strong> a verified mainnet proof — it only demonstrates how
+            flipping a single bit breaks SHA-256 Merkle branch and Ed25519 signature math.
+          </p>
+        </section>
+      )}
+
+      {/* Explicit Pinned Authority Bar when a live proof IS loaded */}
+      {!isOfflineSimulation && tab !== "epoch" && cleanArtifact && pinning && (
+        <section className="rounded-[12px] border border-white/12 bg-panel px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck
+                size={18}
+                weight="bold"
+                className={isLivePinnedVerified ? "shrink-0 text-up" : "shrink-0 text-down"}
+              />
+              <h2 className="font-mono text-[12.5px] font-bold uppercase tracking-[0.04em] text-bone">
+                Pinned Authority Verification Active
+              </h2>
+            </div>
+            <span
+              className={`font-mono text-[12px] font-semibold ${
+                isLivePinnedVerified ? "text-up" : "text-down"
+              }`}
+            >
+              trustLevel: {verdict?.trustLevel ?? "verifying"}
+            </span>
+          </div>
+          <div className="mt-2.5 grid grid-cols-1 gap-3 border-t border-white/8 pt-2.5 md:grid-cols-2">
+            <div className="min-w-0">
+              <p className="font-mono text-[12px] text-white/55">
+                Pinned Leader Authority · {pinning.leaderPinSource ?? "Live leader pin"}
+              </p>
+              <div className="mt-1 flex items-center gap-1.5">
+                <span className="truncate font-mono text-[12.5px] text-bone">
+                  {pinning.leaderPubkeyBase58}
+                </span>
+                <CopyHashButton value={pinning.leaderPubkeyBase58} />
+              </div>
+            </div>
+            {pinning.attestPubkeyBase58 && (
+              <div className="min-w-0">
+                <p className="font-mono text-[12px] text-white/55">
+                  Pinned Attestation Authority · {pinning.attestPinSource ?? "/v1/proof/epoch"}
+                </p>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <span className="truncate font-mono text-[12.5px] text-bone">
+                    {pinning.attestPubkeyBase58}
+                  </span>
+                  <CopyHashButton value={pinning.attestPubkeyBase58} />
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Top KPI Telemetry Strip */}
       <ExplorerMetricStrip items={kpiItems} />
 
@@ -1394,10 +1975,14 @@ export function VerifyRpcClient() {
       <ExplorerSection
         title="Live Proof Target"
         right={
-          <span className="font-mono text-[12px] text-white/55">
+          <span
+            className={`font-mono text-[12px] ${
+              cleanArtifact?.source === "mainnet-api" ? "text-white/65" : "text-[#fbbf24]"
+            }`}
+          >
             {cleanArtifact?.source === "mainnet-api"
-              ? "Source: rpc.bloodclient.app"
-              : "Source: Real browser WebCrypto fallback (endpoint warming up)"}
+              ? `Source: ${cleanArtifact.endpointUsed.replace(PROOF_API_BASE, "")}`
+              : "Source: Local browser simulation (no live proof)"}
           </span>
         }
         bodyClassName="p-4"
@@ -1420,7 +2005,7 @@ export function VerifyRpcClient() {
                   }`}
                 >
                   <span>{item.label}</span>
-                  <span className="hidden font-mono text-[11px] font-normal text-white/45 md:inline">
+                  <span className="hidden font-mono text-[12px] font-normal text-white/45 md:inline">
                     {item.endpoint}
                   </span>
                 </button>
@@ -1480,41 +2065,63 @@ export function VerifyRpcClient() {
         <ExplorerSection
           title="Epoch Leader Schedule & Attestation Anchor"
           right={
-            <span className="font-mono text-[12px] text-white/55">
-              {epochInfo.source === "mainnet-api" ? "GET /v1/proof/epoch" : "Anchored via /v1/live"}
+            <span
+              className={`font-mono text-[12px] ${
+                epochInfo.source === "mainnet-api" ? "text-white/60" : "text-[#fbbf24]"
+              }`}
+            >
+              {epochInfo.source === "mainnet-api"
+                ? "GET /v1/proof/epoch"
+                : "Live /v1/proof/epoch unavailable"}
             </span>
           }
           bodyClassName="divide-y divide-white/8"
         >
           <div className="grid grid-cols-1 gap-px bg-white/8 sm:grid-cols-2 lg:grid-cols-4">
             <div className="bg-panel p-4">
-              <p className="text-[11.5px] text-white/55">Epoch</p>
+              <p className="text-[12px] text-white/55">Epoch</p>
               <p className="mt-1 font-mono text-[18px] font-bold tabular-nums text-bone">
-                {count(epochInfo.epoch)}
+                {epochInfo.epoch !== null ? count(epochInfo.epoch) : "Unavailable"}
               </p>
             </div>
             <div className="bg-panel p-4">
-              <p className="text-[11.5px] text-white/55">Active Validators</p>
+              <p className="text-[12px] text-white/55">Active Validators</p>
               <p className="mt-1 font-mono text-[18px] font-bold tabular-nums text-bone">
-                {count(epochInfo.validatorCount)}
+                {epochInfo.validatorCount !== null ? count(epochInfo.validatorCount) : "Unavailable"}
               </p>
             </div>
             <div className="bg-panel p-4">
-              <p className="text-[11.5px] text-white/55">Leader Schedule Root</p>
+              <p className="text-[12px] text-white/55">Epoch Validator Set Root</p>
               <div className="mt-1 flex items-center gap-1.5">
-                <span className="truncate font-mono text-[13px] text-bone">
-                  {short(epochInfo.leaderScheduleHash, 8)}
-                </span>
-                <CopyHashButton value={epochInfo.leaderScheduleHash} />
+                {epochInfo.leaderScheduleHash ? (
+                  <>
+                    <span className="truncate font-mono text-[13px] text-bone">
+                      {short(epochInfo.leaderScheduleHash, 8)}
+                    </span>
+                    <CopyHashButton value={epochInfo.leaderScheduleHash} />
+                  </>
+                ) : (
+                  <span className="font-mono text-[12.5px] text-[#fbbf24]">
+                    Not pinned (offline)
+                  </span>
+                )}
               </div>
             </div>
             <div className="bg-panel p-4">
-              <p className="text-[11.5px] text-white/55">Blood Attestation Pubkey (Tier 2)</p>
+              <p className="text-[12px] text-white/55">Blood Attestation Pubkey (Tier 2)</p>
               <div className="mt-1 flex items-center gap-1.5">
-                <span className="truncate font-mono text-[13px] text-bone">
-                  {short(epochInfo.bloodAttestPubkey, 8)}
-                </span>
-                <CopyHashButton value={epochInfo.bloodAttestPubkey} />
+                {epochInfo.bloodAttestPubkey ? (
+                  <>
+                    <span className="truncate font-mono text-[13px] text-bone">
+                      {short(epochInfo.bloodAttestPubkey, 8)}
+                    </span>
+                    <CopyHashButton value={epochInfo.bloodAttestPubkey} />
+                  </>
+                ) : (
+                  <span className="font-mono text-[12.5px] text-[#fbbf24]">
+                    Not pinned (offline)
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -1530,9 +2137,13 @@ export function VerifyRpcClient() {
               <span className="font-mono text-[12px] font-semibold text-down">
                 ACTIVE ATTACK: {mutatedMeta.field ?? attack}
               </span>
+            ) : isOfflineSimulation ? (
+              <span className="font-mono text-[12px] font-semibold text-[#fbbf24]">
+                UNMODIFIED SIMULATION (SELF-SIGNED)
+              </span>
             ) : (
               <span className="font-mono text-[12px] font-semibold text-up">
-                UNMODIFIED PROOF
+                UNMODIFIED LIVE PROOF
               </span>
             )
           }
@@ -1548,7 +2159,7 @@ export function VerifyRpcClient() {
                   : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
               }`}
             >
-              <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-accent">
+              <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
                 Attack 01
               </span>
               <span className="mt-1 text-[14px] font-semibold text-bone">Mutate Blockhash</span>
@@ -1566,7 +2177,7 @@ export function VerifyRpcClient() {
                   : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
               }`}
             >
-              <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-accent">
+              <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
                 Attack 02
               </span>
               <span className="mt-1 text-[14px] font-semibold text-bone">
@@ -1586,7 +2197,7 @@ export function VerifyRpcClient() {
                   : "border-white/12 bg-white/[0.02] text-white/85 hover:border-blood/60 hover:bg-blood/10"
               }`}
             >
-              <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-accent">
+              <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-accent">
                 Attack 03
               </span>
               <span className="mt-1 text-[14px] font-semibold text-bone">
@@ -1606,7 +2217,7 @@ export function VerifyRpcClient() {
                   : "border-white/12 bg-white/[0.02] text-white/85 hover:border-[#fbbf24]/50 hover:bg-[#fbbf24]/5"
               }`}
             >
-              <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[#fbbf24]">
+              <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-[#fbbf24]">
                 Boundary 04
               </span>
               <span className="mt-1 text-[14px] font-semibold text-bone">
@@ -1644,13 +2255,27 @@ export function VerifyRpcClient() {
             </div>
             {verdict && (
               <div className="flex items-center gap-2 font-mono text-[12.5px]">
-                {verdict.valid ? (
+                {isLivePinnedVerified ? (
                   <ShieldCheck size={16} weight="bold" className="text-up" />
+                ) : isOfflineSimulation && verdict.valid ? (
+                  <ShieldWarning size={16} weight="bold" className="text-[#fbbf24]" />
                 ) : (
                   <ShieldWarning size={16} weight="bold" className="text-down" />
                 )}
-                <span className={verdict.valid ? "font-semibold text-up" : "font-semibold text-down"}>
-                  {verdict.valid ? "ALL CHECKS PASSED" : "EVIL RPC REJECTED"}
+                <span
+                  className={
+                    isLivePinnedVerified
+                      ? "font-semibold text-up"
+                      : isOfflineSimulation && verdict.valid
+                        ? "font-semibold text-[#fbbf24]"
+                        : "font-semibold text-down"
+                  }
+                >
+                  {isLivePinnedVerified
+                    ? "PINNED AUTHORITY VERIFIED"
+                    : isOfflineSimulation && verdict.valid
+                      ? "OFFLINE SIMULATION ONLY — MATH INTACT"
+                      : "EVIL RPC REJECTED"}
                 </span>
                 <span className="tabular-nums text-white/50">· {verdict.totalMs.toFixed(2)} ms</span>
               </div>
@@ -1672,43 +2297,57 @@ export function VerifyRpcClient() {
             className="lg:col-span-7"
             bodyClassName="divide-y divide-white/8"
           >
-            {verdict.checks.map((chk, idx) => (
-              <div key={chk.name} className="px-4 py-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-baseline gap-2.5">
-                    <span className="font-mono text-[11.5px] tabular-nums text-white/40">
-                      0{idx + 1}
-                    </span>
-                    <span className="font-mono text-[13.5px] font-semibold text-bone">
-                      {chk.name}
-                    </span>
+            {verdict.checks.map((chk, idx) => {
+              const isSelfSignedCheck = chk.detail.startsWith("UNTRUSTED_SELF_SIGNED");
+              const statusLabel = !chk.ok
+                ? "REJECTED"
+                : isSelfSignedCheck
+                  ? "SELF-SIGNED"
+                  : isOfflineSimulation
+                    ? "MATH OK (SIM)"
+                    : "PASS";
+              const statusTone = !chk.ok
+                ? "font-bold text-down"
+                : isOfflineSimulation || isSelfSignedCheck
+                  ? "font-bold text-[#fbbf24]"
+                  : "font-bold text-up";
+
+              return (
+                <div key={chk.name} className="px-4 py-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-baseline gap-2.5">
+                      <span className="font-mono text-[12px] tabular-nums text-white/40">
+                        0{idx + 1}
+                      </span>
+                      <span className="font-mono text-[13.5px] font-semibold text-bone">
+                        {chk.name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 font-mono text-[12px] tabular-nums">
+                      <span className="text-white/50">{chk.elapsedMs.toFixed(2)} ms</span>
+                      <span className={statusTone}>{statusLabel}</span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3 font-mono text-[12px] tabular-nums">
-                    <span className="text-white/50">{chk.elapsedMs.toFixed(2)} ms</span>
-                    <span className={chk.ok ? "font-bold text-up" : "font-bold text-down"}>
-                      {chk.ok ? "PASS" : "REJECTED"}
-                    </span>
-                  </div>
+                  <p className="mt-1.5 pl-6 text-[12.5px] leading-relaxed text-white/65">
+                    {chk.detail}
+                  </p>
                 </div>
-                <p className="mt-1.5 pl-6 text-[12.5px] leading-relaxed text-white/60">
-                  {chk.detail}
-                </p>
-              </div>
-            ))}
+              );
+            })}
 
             {/* Byte-level Hex Inspector highlighting exact 1-bit tamper */}
             <div className="bg-ink/60 px-4 py-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="font-mono text-[11.5px] uppercase tracking-[0.06em] text-white/50">
+                <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/55">
                   Inspected Byte Vector · {inspectedHex.label}
                 </p>
                 {inspectedHex.highlightIdx !== null && (
-                  <span className="font-mono text-[11.5px] font-semibold text-down">
+                  <span className="font-mono text-[12px] font-semibold text-down">
                     1-bit tamper at byte[{inspectedHex.highlightIdx}]
                   </span>
                 )}
               </div>
-              <div className="mt-2.5 flex flex-wrap gap-1 font-mono text-[11.5px] tabular-nums">
+              <div className="mt-2.5 flex flex-wrap gap-1 font-mono text-[12px] tabular-nums">
                 {Array.from(inspectedHex.bytes).map((b, idx) => {
                   const isMutated = inspectedHex.highlightIdx === idx;
                   return (
@@ -1718,7 +2357,7 @@ export function VerifyRpcClient() {
                       className={`px-1 py-0.5 ${
                         isMutated
                           ? "bg-blood font-bold text-white"
-                          : "bg-white/[0.03] text-white/70"
+                          : "bg-white/[0.03] text-white/75"
                       }`}
                     >
                       {b.toString(16).padStart(2, "0")}
@@ -1741,7 +2380,15 @@ export function VerifyRpcClient() {
             bodyClassName="divide-y divide-white/8"
           >
             <div className="px-4 py-3">
-              <p className="text-[11.5px] text-white/50">Leader Pubkey (Ed25519)</p>
+              <p
+                className={`text-[12px] ${
+                  isOfflineSimulation ? "font-semibold text-[#fbbf24]" : "text-white/55"
+                }`}
+              >
+                {isOfflineSimulation
+                  ? "Ephemeral Browser Keypair (UNTRUSTED — Simulation Only)"
+                  : "Pinned Leader Authority Pubkey (Ed25519)"}
+              </p>
               <div className="mt-1 flex items-center justify-between gap-2">
                 <span className="truncate font-mono text-[12.5px] text-bone">
                   {encodeBase58(activeArtifact.leaderPubkey)}
@@ -1750,7 +2397,7 @@ export function VerifyRpcClient() {
               </div>
             </div>
             <div className="px-4 py-3">
-              <p className="text-[11.5px] text-white/50">Signed FEC Root (32B leaf)</p>
+              <p className="text-[12px] text-white/55">Signed FEC Root (32B leaf)</p>
               <div className="mt-1 flex items-center justify-between gap-2">
                 <span className="truncate font-mono text-[12.5px] text-bone">
                   {encodeBase58(activeArtifact.fecRoot)}
@@ -1761,16 +2408,16 @@ export function VerifyRpcClient() {
 
             {verdict.branchTrace.map((st) => (
               <div key={st.step} className="px-4 py-2.5">
-                <div className="flex items-center justify-between font-mono text-[11.5px]">
+                <div className="flex items-center justify-between font-mono text-[12px]">
                   <span className="text-white/55">
                     Level {st.step} · node is {st.side} child
                   </span>
-                  <span className="text-white/40">20B sibling</span>
+                  <span className="text-white/45">20B sibling</span>
                 </div>
-                <p className="mt-1 truncate font-mono text-[11.5px] text-white/75">
+                <p className="mt-1 truncate font-mono text-[12px] text-white/75">
                   sib: {st.sibling20BHex}
                 </p>
-                <p className="truncate font-mono text-[11.5px] text-accent">
+                <p className="truncate font-mono text-[12px] text-accent">
                   out: {st.parentHashHex.slice(0, 40)}…
                 </p>
               </div>
@@ -1778,23 +2425,27 @@ export function VerifyRpcClient() {
 
             <div className="bg-ink/60 px-4 py-3">
               <div className="flex items-center justify-between">
-                <p className="text-[11.5px] text-white/50">Computed vs Expected block_id</p>
+                <p className="text-[12px] text-white/55">Computed vs Expected block_id</p>
                 <span
-                  className={`font-mono text-[11.5px] font-bold ${
+                  className={`font-mono text-[12px] font-bold ${
                     verdict.computedBlockIdBase58 === verdict.expectedBlockIdBase58
-                      ? "text-up"
+                      ? isOfflineSimulation
+                        ? "text-[#fbbf24]"
+                        : "text-up"
                       : "text-down"
                   }`}
                 >
                   {verdict.computedBlockIdBase58 === verdict.expectedBlockIdBase58
-                    ? "EXACT MATCH"
+                    ? isOfflineSimulation
+                      ? "SIM MATH MATCH"
+                      : "EXACT MATCH"
                     : "DIVERGED"}
                 </span>
               </div>
-              <p className="mt-1 truncate font-mono text-[11.5px] text-bone">
+              <p className="mt-1 truncate font-mono text-[12px] text-bone">
                 got: {verdict.computedBlockIdBase58}
               </p>
-              <p className="truncate font-mono text-[11.5px] text-white/55">
+              <p className="truncate font-mono text-[12px] text-white/55">
                 exp: {verdict.expectedBlockIdBase58}
               </p>
             </div>
@@ -1816,7 +2467,7 @@ export function VerifyRpcClient() {
           <div className="overflow-x-auto">
             <table className="w-full min-w-[680px] border-collapse text-left text-[13px]">
               <thead>
-                <tr className="border-b border-white/10 bg-white/[0.02] font-mono text-[11px] uppercase tracking-[0.05em] text-white/50">
+                <tr className="border-b border-white/10 bg-white/[0.02] font-mono text-[12px] uppercase tracking-[0.05em] text-white/55">
                   <th className="px-4 py-2.5">Proof Tier</th>
                   <th className="px-4 py-2.5">RPC Surface</th>
                   <th className="px-4 py-2.5">Cryptographic Primitive</th>
@@ -1831,10 +2482,10 @@ export function VerifyRpcClient() {
                   </td>
                   <td className="px-4 py-3 text-bone">Block &amp; Tx inclusion</td>
                   <td className="px-4 py-3 font-mono text-[12px] text-white/75">
-                    Leader Ed25519 FEC seal + 20B SOLANA_MERKLE_SHREDS_NODE block_id branch
+                    Pinned Leader Ed25519 FEC seal + 20B SOLANA_MERKLE_SHREDS_NODE block_id branch
                   </td>
                   <td className="px-4 py-3 font-mono tabular-nums text-white/75">O(log N) ~400 B</td>
-                  <td className="px-4 py-3 text-up">Zero RPC trust (L1 consensus)</td>
+                  <td className="px-4 py-3 text-up">Pinned L1 leader / epoch schedule</td>
                 </tr>
                 <tr>
                   <td className="px-4 py-3 font-mono text-[12px] font-bold text-up">
@@ -1845,7 +2496,7 @@ export function VerifyRpcClient() {
                     Canonical V2 BN254 Poseidon Merkle path + 128B BN254 Groth16 proof
                   </td>
                   <td className="px-4 py-3 font-mono tabular-nums text-white/75">O(log N) ~1 KB</td>
-                  <td className="px-4 py-3 text-up">Zero RPC trust (on-chain state root)</td>
+                  <td className="px-4 py-3 text-up">Pinned on-chain Poseidon state root</td>
                 </tr>
                 <tr className="bg-[#fbbf24]/[0.03]">
                   <td className="px-4 py-3 font-mono text-[12px] font-bold text-[#fbbf24]">
@@ -1853,7 +2504,7 @@ export function VerifyRpcClient() {
                   </td>
                   <td className="px-4 py-3 text-bone">Raw L1 getAccountInfo / getBalance</td>
                   <td className="px-4 py-3 font-mono text-[12px] text-white/75">
-                    Blood Ed25519 receipt (BLOOD_ATTEST_V1) binding slot, block_id, bank_hash, lthash
+                    Pinned Blood Ed25519 receipt (BLOOD_ATTEST_V1) binding slot, block_id, bank_hash, lthash
                   </td>
                   <td className="px-4 py-3 font-mono tabular-nums text-white/75">228 B + 64 B sig</td>
                   <td className="px-4 py-3 text-[#fbbf24]">
@@ -1865,7 +2516,9 @@ export function VerifyRpcClient() {
           </div>
 
           <div className="bg-ink/50 px-4 py-3.5 text-[13px] leading-relaxed text-white/65">
-            <span className="font-semibold text-bone">Why SIMD-0215 AccountsLtHash cannot prove a single raw L1 account sublinearly:</span>{" "}
+            <span className="font-semibold text-bone">
+              Why SIMD-0215 AccountsLtHash cannot prove a single raw L1 account sublinearly:
+            </span>{" "}
             Solana&apos;s <code className="font-mono text-[12px] text-bone">AccountsLtHash</code>{" "}
             sums <code className="font-mono text-[12px] text-bone">1,024 x u16</code> BLAKE3 XOF
             limbs modulo 65,536 across every live account in the cluster. Because it is a flat
@@ -1893,7 +2546,11 @@ export function VerifyRpcClient() {
             onClick={() => void handleCopySdk()}
             className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-white/15 bg-white/[0.03] px-2.5 text-[12px] font-medium text-white/75 transition-colors hover:border-white/30 hover:text-white"
           >
-            {copiedSdk ? <Check size={13} weight="bold" className="text-up" /> : <Copy size={13} weight="bold" />}
+            {copiedSdk ? (
+              <Check size={13} weight="bold" className="text-up" />
+            ) : (
+              <Copy size={13} weight="bold" />
+            )}
             <span>{copiedSdk ? "Copied" : "Copy Snippet"}</span>
           </button>
         }

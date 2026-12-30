@@ -342,3 +342,98 @@ test "SpecSlot respects strict per-batch time budget and flags budget exhaustion
     let _ = b.spec_rollback(0)
     assert b.store.balance(who(1)) == 10 * SOL && b.store.balance(who(2)) == 10 * SOL
 }
+
+test "Live SpecSlot emits non-zero SpecDelta on mainnet SIMD-0385 from_set=1, handles out-of-order sets, and avoids spurious rollbacks across consecutive slots" {
+    provide { std.sys.Host } {
+        let now_ns = std.perf.now_ns()
+        let in_path = "/tmp/blood-svm-audit-btap-${now_ns}.ring"
+        let out_path = "/tmp/blood-svm-audit-spec-${now_ns}.ring"
+        defer {
+            let _ = try std.sys.Fs.remove(in_path)
+            let _ = try std.sys.Fs.remove(out_path)
+        }
+
+        let btap_writer = SpecShmWriter.open_sized(in_path, 65_536, 0x1234_5678_0001u64)?
+        defer { let _ = btap_writer.close() }
+        let spec_writer = SpecShmWriter.open_sized(out_path, 65_536, 0x1234_5678_0002u64)?
+        defer { let _ = spec_writer.close() }
+
+        let .Some(btap_reader) = ShmReader.open(in_path) else { assert false; return }
+        defer btap_reader.close()
+        let .Some(spec_reader) = ShmReader.open(out_path) else { assert false; return }
+        defer spec_reader.close()
+
+        let l = calm_live()
+        let rent: Vec<u8> = []
+        rent.push_u64_le(2575)
+        rent.push_u64_le(0x3ff0_0000_0000_0000)
+        rent.push(50)
+        l.bank.store.put(RENT, Account { owner: SYSVAR, lamports: SOL, data: move rent, executable: false })
+        l.bank.store.put(CLOCK, Account { owner: SYSVAR, lamports: SOL, data: Vec.zeroed_u8(40), executable: false })
+        l.bank.store.put(who(1), Account { owner: SYSTEM, lamports: 20 * SOL, data: [], executable: false })
+        l.bank.store.put(who(2), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+        l.bank.store.read_sysvars()
+        l.bank.enter(2000, 1_800_000_000, who(200))
+
+        // Mainnet SIMD-0385 slot 2001 (parent 2000): FEC set 0 is BlockHeader (no EARLY_ENTRIES for set 0).
+        // First EARLY_ENTRIES starts at from_set=1, then set 3 arrives out-of-order before set 2.
+        let tx_s1_a = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 1 * SOL)], who(99), 0x11)
+        let tx_s1_b = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 2 * SOL)], who(99), 0x12)
+        let tx_s1_c = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 3 * SOL)], who(99), 0x13)
+        let tx_s2_a = spec_t_tx_with_sig(who(1), [sending(who(1), who(2), 4 * SOL)], who(99), 0x21)
+
+        assert btap_writer.publish(TAP_TYPE_EARLY_SLOT, 2001, 1000, encode_btap_early_slot(2001, 2000))
+        assert btap_writer.publish(TAP_TYPE_EARLY_ENTRIES, 2001, 2000, encode_btap_early_entries(2001, 2000, 1, 1, 0x02, 1000, 2000, encode_solana_entries(4, who(201), [tx_s1_a.clone()])))
+        assert btap_writer.publish(TAP_TYPE_EARLY_ENTRIES, 2001, 2500, encode_btap_early_entries(2001, 2000, 3, 3, 0x00, 1000, 2500, encode_solana_entries(4, who(203), [tx_s1_c.clone()])))
+        assert btap_writer.publish(TAP_TYPE_EARLY_ENTRIES, 2001, 3000, encode_btap_early_entries(2001, 2000, 2, 2, 0x02, 1000, 3000, encode_solana_entries(4, who(202), [tx_s1_b.clone()])))
+
+        // Child slot 2002 (parent 2001) announces EARLY_SLOT + EARLY_ENTRIES over SHM BEFORE confirmed block 2001 arrives over /pipe!
+        assert btap_writer.publish(TAP_TYPE_EARLY_SLOT, 2002, 4000, encode_btap_early_slot(2002, 2001))
+        assert btap_writer.publish(TAP_TYPE_EARLY_ENTRIES, 2002, 4500, encode_btap_early_entries(2002, 2001, 1, 1, 0x02, 4000, 4500, encode_solana_entries(4, who(204), [tx_s2_a.clone()])))
+
+        let drained = l.poll_btap_shm(mut btap_reader, mut spec_writer)
+        assert drained == 6
+        assert l.spec_batches == 3 && l.spec_rollbacks == 0
+        assert l.bank.spec_slot() == .Some((2001, 2000))
+        assert l.bank.store.balance(who(2)) == 16 * SOL
+
+        // Read all 3 SpecDelta frames for slot 2001 (sets 1, 2, 3 in exact order) with 0 rollbacks.
+        for expect_set in [1u32, 2u32, 3u32] {
+            let .Some(sf) = spec_reader.try_next() else { assert false; return }
+            assert sf.frame_type == BSPEC_KIND_DELTA.to_u32() && sf.slot == 2001
+            let .Some(bs) = decode_bspec_v1(sf.bytes) else { assert false; return }
+            assert bs.kind == BSPEC_KIND_DELTA && bs.slot == 2001 && bs.set_idx == expect_set && bs.txs.len() == 1 && bs.txs[0].ok
+        }
+        assert spec_reader.try_next() is .None
+
+        // Now confirmed block 2001 arrives over /pipe -> reconciles cleanly (0 rollbacks), applies ONCE,
+        // and immediately activates queued child slot 2002 and executes its buffered from_set=1 batch!
+        let blk_2001 = spec_t_confirmed_block_frame(2001, 2000, 1_800_000_001_000, who(203), [tx_s1_a, tx_s1_b, tx_s1_c])
+        assert l.take(blk_2001) is .None
+        l.flush_spec_rollbacks(mut spec_writer)
+        assert l.spec_rollbacks == 0 && l.spec_batches == 4
+        assert l.bank.spec_slot() == .Some((2002, 2001))
+        assert l.bank.store.balance(who(2)) == 20 * SOL
+
+        let .Some(sf_2002) = spec_reader.try_next() else { assert false; return }
+        assert sf_2002.frame_type == BSPEC_KIND_DELTA.to_u32() && sf_2002.slot == 2002
+        let .Some(bs_2002) = decode_bspec_v1(sf_2002.bytes) else { assert false; return }
+        assert bs_2002.kind == BSPEC_KIND_DELTA && bs_2002.slot == 2002 && bs_2002.parent == 2001 && bs_2002.set_idx == 1
+        assert bs_2002.txs.len() == 1 && bs_2002.txs[0].ok && bs_2002.accts.len() == 2
+        assert spec_reader.try_next() is .None
+
+        // Confirmed block 2002 arrives over /pipe -> 0 rollbacks, exact single application of 1+2+3+4 = 10 SOL!
+        let blk_2002 = spec_t_confirmed_block_frame(2002, 2001, 1_800_000_002_000, who(204), [tx_s2_a])
+        assert l.take(blk_2002) is .None
+        l.flush_spec_rollbacks(mut spec_writer)
+        assert !l.bank.has_spec() && l.spec_rollbacks == 0
+        assert l.bank.store.balance(who(2)) == 20 * SOL
+        assert l.bank.store.balance(who(1)) == 10 * SOL - 20_000
+        assert spec_reader.try_next() is .None
+
+        // Empty EARLY_SLOT (2003, 2002) with zero deltas followed by skipped slot (2004, 2002) emits ZERO bogus rollbacks!
+        assert l.handle_btap_early(encode_btap_early_slot(2003, 2002)).is_empty()
+        assert l.handle_btap_early(encode_btap_early_slot(2004, 2002)).is_empty()
+        assert l.spec_rollbacks == 0 && l.bank.spec_slot() == .Some((2004, 2002))
+    }
+}

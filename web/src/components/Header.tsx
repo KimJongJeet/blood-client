@@ -160,7 +160,7 @@ export function Header() {
             />
             <span className={coin ? "max-2xl:sr-only" : "max-md:sr-only"}>Tracker</span>
             {trackedWallets.length > 0 && (
-              <span className="font-mono text-[11.5px] font-medium tabular-nums text-white/60">
+              <span className="font-mono text-[12px] font-medium tabular-nums text-white/60">
                 {count(trackedWallets.length)}
               </span>
             )}

@@ -271,14 +271,15 @@ The formulas exist twice, in [`curve.blood`](../amm/curve.blood) and in [`curve.
 |---|---|
 | Address | `PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm` |
 | Since | 28 December 2026, slot 486,746,498 |
-| Size | 16,496 bytes |
-| sha256 | `2d8fd39d6eb755774ca98180323db0e28d1b66daf12a482078be8734f8de8bb9` |
+| Deployed bytecode | **AMM v1** (`16,496` bytes, built from commit `308533212e6e99e97e2d8a2c579562a3e53063c9`) |
+| sha256 (v1) | `2d8fd39d6eb755774ca98180323db0e28d1b66daf12a482078be8734f8de8bb9` |
 
-A fresh clone of this repository, built on 28 December 2026 with `npm run amm build`, gave exactly this file. The tools were Blood 0.0.23, LLVM 21.1.8 and platform tools v1.57. Another LLVM may give other bytes.
+Current `main` holds **AMM v2** (`17,464` bytes, Knuth Algorithm D `div64` in `amm/wide.blood`, `-41.8%` own CU on swap), which is LiteSVM-verified and pending mainnet program upgrade. Compiling current `main` will not match the deployed v1 mainnet sha256 until the on-chain program is upgraded.
 
-To compare your own build with what is on mainnet:
+To verify the deployed mainnet v1 binary byte-for-byte (built with Blood 0.0.23, LLVM 21.1.8, and platform tools v1.57):
 
 ```sh
+git checkout 3085332
 RPC_URL=https://your-mainnet-rpc npm run amm verify
 ```
 

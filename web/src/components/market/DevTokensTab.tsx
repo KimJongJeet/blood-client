@@ -103,7 +103,7 @@ export function DevTokensTab({ mint, maker }: { mint: string; maker: string | nu
                         <span className="flex items-baseline gap-2">
                           <span className="truncate font-semibold text-white">{coin.symbol}</span>
                           {isCurrent && (
-                            <span className="shrink-0 font-mono text-[11px] font-semibold uppercase tracking-[0.03em] text-accent">
+                            <span className="shrink-0 font-mono text-[12px] font-semibold uppercase tracking-[0.03em] text-accent">
                               Current
                             </span>
                           )}

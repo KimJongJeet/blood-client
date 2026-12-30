@@ -238,7 +238,7 @@ export function ExplorerSearch({
         />
 
         {classificationHint && !compact && (
-          <span className="hidden shrink-0 font-mono text-[11.5px] font-medium text-white/50 sm:inline">
+          <span className="hidden shrink-0 font-mono text-[12px] font-medium text-white/50 sm:inline">
             {classificationHint}
           </span>
         )}
@@ -273,9 +273,7 @@ export function ExplorerSearch({
           !text && (
             <span
               aria-hidden
-              className={`hidden shrink-0 select-none pr-1 font-mono text-white/40 lg:inline ${
-                compact ? "text-[11px]" : "text-[12px]"
-              }`}
+              className="hidden shrink-0 select-none pr-1 font-mono text-[12px] text-white/40 lg:inline"
             >
               /
             </span>
@@ -300,7 +298,7 @@ export function ExplorerSearch({
                   onClick={() => setOpen(false)}
                   className="group flex min-w-0 flex-1 items-center gap-2.5"
                 >
-                  <span className="shrink-0 font-mono text-[11.5px] font-semibold text-accent">
+                  <span className="shrink-0 font-mono text-[12px] font-semibold text-accent">
                     {classified.kind === "slot"
                       ? "SLOT"
                       : classified.kind === "tx"
@@ -367,7 +365,7 @@ export function ExplorerSearch({
                       <span className="min-w-0 flex-1">
                         <span className="flex items-baseline gap-2">
                           <span className="truncate text-[13.5px] font-semibold text-bone">{symbol}</span>
-                          <span className="shrink-0 font-mono text-[11.5px] text-white/45">
+                          <span className="shrink-0 font-mono text-[12px] text-white/45">
                             {short(coin.mint, 4)}
                           </span>
                         </span>
@@ -377,7 +375,7 @@ export function ExplorerSearch({
                         <span className="block text-[13px] font-semibold text-bone">
                           {dollars(coin.cap)}
                         </span>
-                        <span className={`block text-[11.5px] ${tone(change24h)}`}>
+                        <span className={`block text-[12px] ${tone(change24h)}`}>
                           {percent(change24h)}
                         </span>
                       </span>
@@ -388,7 +386,7 @@ export function ExplorerSearch({
                       prefetch={false}
                       onClick={() => setOpen(false)}
                       title={`Open ${symbol} chart in Blood Screener`}
-                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] border border-white/12 px-2 text-[11.5px] font-medium text-white/65 transition-colors hover:border-white/30 hover:bg-white/[0.06] hover:text-white"
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] border border-white/12 px-2 text-[12px] font-medium text-white/65 transition-colors hover:border-white/30 hover:bg-white/[0.06] hover:text-white"
                     >
                       <span>Chart</span>
                       <ArrowUpRight size={11} weight="bold" aria-hidden />

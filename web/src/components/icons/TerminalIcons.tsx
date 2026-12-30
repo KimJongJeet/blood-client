@@ -693,7 +693,7 @@ function OriginPortalTooltip({
               Masking caught
             </span>
           </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] leading-tight">
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px] leading-tight">
             <span className="inline-flex items-center gap-1">
               <TerminalGlyph code={desc.real.code} masked size={15} />
               <span className="text-white/55">Real:</span>
@@ -714,7 +714,7 @@ function OriginPortalTooltip({
               </>
             )}
           </div>
-          <p className="mt-1 text-[11px] leading-snug text-white/70">{desc.proof}</p>
+          <p className="mt-1 text-[12px] leading-snug text-white/70">{desc.proof}</p>
         </>
       ) : (
         <>
@@ -724,7 +724,7 @@ function OriginPortalTooltip({
               {desc.real.name}
             </span>
           </div>
-          <p className="mt-1 text-[11px] leading-snug text-white/70">{desc.proof}</p>
+          <p className="mt-1 text-[12px] leading-snug text-white/70">{desc.proof}</p>
         </>
       )}
     </div>,
@@ -829,7 +829,7 @@ export function TerminalOriginMark({
       <TerminalGlyph code={desc.real.code as TradeOriginCode} masked={desc.isMasked} size={size} />
       {showLabel && (
         <span
-          className="truncate text-[11px] font-medium leading-none tracking-[-0.01em]"
+          className="truncate text-[12px] font-medium leading-none tracking-[-0.01em]"
           style={{ color: desc.real.color }}
         >
           {desc.real.shortName}

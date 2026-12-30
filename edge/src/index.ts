@@ -221,6 +221,15 @@ function matchV1Route(pathname: string): MatchedV1Route | null {
   const proofBlockMatch = /^\/v1\/proof\/block\/([^/]+)$/.exec(normalized);
   if (proofBlockMatch) {
     const seg = proofBlockMatch[1];
+    if (seg === "latest") {
+      return {
+        canonicalPath: normalized,
+        tier: "slot-hot",
+        swrMs: V1_HOT_SWR_MS,
+        staleMs: V1_HOT_STALE_MS,
+        l2MaxAgeSec: 0,
+      };
+    }
     if (seg.length > 0 && seg !== "." && seg !== "..") {
       return {
         canonicalPath: normalized,
@@ -994,9 +1003,10 @@ export function createEdgeHandler(deps?: EdgeDeps): {
       );
     }
 
-    let parsedParams: unknown = [];
+    let rawParamsJson = "[]";
     const rawParams = parsedUrl.searchParams.get("p");
     if (rawParams !== null && rawParams.trim().length > 0) {
+      let parsedParams: unknown;
       try {
         parsedParams = JSON.parse(rawParams);
       } catch {
@@ -1039,14 +1049,11 @@ export function createEdgeHandler(deps?: EdgeDeps): {
           { status: 400, headers },
         );
       }
+      // Preserve raw numeric literals in `p` (avoid JS Number rounding of >53-bit integers).
+      rawParamsJson = rawParams.trim();
     }
 
-    const syntheticBody = JSON.stringify({
-      jsonrpc: "2.0",
-      id: rpcId,
-      method: rpcMethod,
-      params: parsedParams,
-    });
+    const syntheticBody = `{"jsonrpc":"2.0","id":${JSON.stringify(rpcId)},"method":${JSON.stringify(rpcMethod)},"params":${rawParamsJson}}`;
 
     if (TEXT_ENCODER.encode(syntheticBody).byteLength > MAX_RPC_BODY_BYTES) {
       const headers = buildEdgeHeaders({

@@ -82,7 +82,7 @@ export const Row = memo(function Row({ line, frame, fresh, ours, drawn }: Props)
           {ours && (
             <span
               title={line.named != null ? `${amount(line.named)} block transactions naming this coin` : undefined}
-              className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55"
+              className="mt-0.5 truncate text-[12px] leading-tight text-white/55"
             >
               {line.named !== null ? `${amount(line.named)} tx` : "-"}
             </span>
@@ -209,7 +209,7 @@ const MarketCells = memo(
         {/* Mcap / Liq */}
         <Cell title={line.price !== null ? `Price: $${line.price}` : undefined}>
           <Figure n={line.cap} text={dollars(line.cap)} className="text-[14.5px] font-semibold leading-tight text-bone" />
-          <span className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55">
+          <span className="mt-0.5 truncate text-[12px] leading-tight text-white/55">
             Liq <Still n={line.liquidity} text={dollars(line.liquidity)} className="text-white/75" />
           </span>
         </Cell>
@@ -224,7 +224,7 @@ const MarketCells = memo(
               <Trend line={line} change={frameChange} className="h-[15px] w-[54px]" />
             </span>
           ) : (
-            <span className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55">
+            <span className="mt-0.5 truncate text-[12px] leading-tight text-white/55">
               <Price of={line.price} />
             </span>
           )}
@@ -233,7 +233,7 @@ const MarketCells = memo(
         {/* Volume / Signed Net Flow */}
         <Cell>
           <Still n={line.volume} text={dollars(line.volume)} className="text-[14px] font-semibold leading-tight text-bone" />
-          <span className={`mt-0.5 truncate text-[11.5px] leading-tight ${netTone}`}>
+          <span className={`mt-0.5 truncate text-[12px] leading-tight ${netTone}`}>
             {net !== null ? `Net ${signedCompact(net)}` : "-"}
           </span>
         </Cell>
@@ -269,7 +269,7 @@ const MarketCells = memo(
         {/* Holders + Active Traders / Fees */}
         <Cell className={HIDES.holders}>
           <Still n={line.holders} text={amount(line.holders)} className="text-[14px] font-semibold leading-tight text-bone" />
-          <span className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55">
+          <span className="mt-0.5 truncate text-[12px] leading-tight text-white/55">
             {line.traders !== null ? (
               <>{amount(line.traders)} trd</>
             ) : line.fees !== null ? (
@@ -285,7 +285,7 @@ const MarketCells = memo(
 
         {/* Fixed 2x2 icon-first Audit / Holder Risk grid (zero cryptic T10/D/S/I letters, zero pill chrome) */}
         <Cell className={`${HIDES.audit} font-mono pl-2`}>
-          <span className="grid grid-cols-[52px_52px] justify-end gap-x-2.5 text-[11.5px] leading-tight">
+          <span className="grid grid-cols-[56px_56px] justify-end gap-x-2 text-[12px] leading-tight">
             <AuditMetric
               href={`/screener/${line.mint}`}
               label="Top 10 holders"
@@ -310,7 +310,7 @@ const MarketCells = memo(
               icon={<DevMark size={13} className={dev === null || dev === 0 ? "opacity-45" : ""} />}
             />
           </span>
-          <span className="mt-1 grid grid-cols-[52px_52px] justify-end gap-x-2.5 text-[11.5px] leading-tight">
+          <span className="mt-1 grid grid-cols-[56px_56px] justify-end gap-x-2 text-[12px] leading-tight">
             {hasAuthorityDanger ? (
               <span
                 title={`${mintable ? "Mint authority active" : ""}${mintable && freezable ? " · " : ""}${freezable ? "Freeze authority active" : ""}`}
@@ -448,13 +448,13 @@ function AuditMetric({
             className="pointer-events-none fixed z-[90] w-max max-w-[230px] rounded-[8px] border border-white/15 bg-[#121215]/95 px-2.5 py-1.5 text-left font-sans shadow-[0_12px_28px_rgba(0,0,0,0.75)] backdrop-blur"
           >
             <div className="flex items-center justify-between gap-3">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-bone">
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-bone">
                 {icon}
                 {label}
               </span>
-              <span className={`font-mono text-[11.5px] font-semibold tabular-nums ${valueClass}`}>{value}</span>
+              <span className={`font-mono text-[12px] font-semibold tabular-nums ${valueClass}`}>{value}</span>
             </div>
-            <p className="mt-0.5 text-[10.5px] leading-snug text-white/55">{detail}</p>
+            <p className="mt-0.5 text-[12px] leading-snug text-white/55">{detail}</p>
           </div>,
           document.body,
         )}
@@ -592,7 +592,7 @@ export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
             </span>
           </span>
 
-          <span className="mt-0.5 flex items-center gap-2 text-[11.5px] text-white/55">
+          <span className="mt-0.5 flex items-center gap-2 text-[12px] text-white/55">
             {named !== null ? (
               <span className="shrink-0">{amount(named)} tx</span>
             ) : showName ? (

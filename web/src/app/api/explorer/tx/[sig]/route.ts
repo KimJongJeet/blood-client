@@ -56,10 +56,10 @@ function respondWithHeaders(
 }
 
 /**
- * Transaction detail endpoint powered by a 0-RPC Blood SVM + Level 3 Blood State NVMe waterfall.
- * Returns immediately at 0 RPC whenever either Blood tier finds the signature (unless `?full=1`
+ * Transaction detail endpoint powered by a Blood-first Blood SVM + Level 3 Blood State NVMe waterfall.
+ * Returns immediately at 0 external RPC whenever either local Blood tier finds the signature (unless `?full=1`
  * explicitly requests upstream RPC balance deltas and program logs), falling back to upstream
- * `getTransaction` only when both local tiers miss or `?full=1` is passed.
+ * `getTransaction` when both local tiers miss or `?full=1` is passed.
  */
 export async function GET(
   request: Request,

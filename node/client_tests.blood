@@ -250,3 +250,55 @@ test "parse_ed25519_keypair supports raw 64-byte and Solana JSON keypairs and re
     assert parse_ed25519_keypair(b"[256,0]") is .None
     assert parse_ed25519_keypair(b"not-a-key") is .None
 }
+
+test "push_contact_packet and broadcast_self_contact emit valid signed Gossip PUSH records carrying SOCKET_TVU" {
+    let me = identity(31)
+    let ip = std.sys.IpAddr.parse("203.0.113.55")?
+    let gossip_addr = std.sys.SocketAddr.from_ip(ip, 8001)
+    let tvu_addr = std.sys.SocketAddr.from_ip(ip, 8002)
+    let mask: u16 = (1u16 << SOCKET_GOSSIP) | (1u16 << SOCKET_TVU)
+    let self_contact = Contact {
+        key: me.key
+        wallclock: START.ms
+        outset: START.ms * 1000
+        shred_version: 50093
+        version: Version { major: 0, minor: 1, patch: 0, stage: .Stable, commit: 0, feature_set: 0, client: CLIENT_ID }
+        gossip: .Some(gossip_addr)
+        repair: .None
+        door: .None
+        door_forward: .None
+        tvu: .Some(tvu_addr)
+        sockets: mask
+    }
+
+    // Verify signed Gossip PUSH wire framing round-trips through read_packet + read_value + signature check.
+    let pkt = push_contact_packet(me, self_contact)
+    assert pkt.len() <= PACKET_MAX
+    assert std.bytes.load_u32_le(pkt, 0) == GOSSIP_PUSH_TAG
+    let .Records { count, at } = read_packet(pkt) else { assert false; return }
+    assert count == 1
+    let r = std.bytes.Reader.new(pkt)
+    r.skip(at)
+    let .Some(val) = read_value(mut r) else { assert false; return }
+    assert r.is_empty() && val.kind == .Contact && val.is_signed(pkt)
+    assert val.contact == .Some(self_contact)
+
+    // Verify broadcast_self_contact pushes to warm peers when gossip is advertised, and no-ops when gossip is None.
+    let c_quiet = client()
+    assert broadcast_self_contact(mut c_quiet, START, 4) == 0 && c_quiet.outbox.is_empty()
+
+    let c_pub = Client.new(identity(31), self_contact, [address(250)], [99u8; 32], START)
+    for n in 1u8..6 {
+        meet(mut c_pub, n)
+        c_pub.roster.nodes[(n - 1).to_u64()].warm_ns = START.ns
+    }
+    let pushed = broadcast_self_contact(mut c_pub, after(5_000), 3)
+    assert pushed == 3 && c_pub.outbox.len() == 3
+    let .Records { count: c2, at: at2 } = read_packet(c_pub.outbox[0].body) else { assert false; return }
+    assert c2 == 1
+    let r2 = std.bytes.Reader.new(c_pub.outbox[0].body)
+    r2.skip(at2)
+    let .Some(v2) = read_value(mut r2) else { assert false; return }
+    assert v2.is_signed(c_pub.outbox[0].body) && v2.wallclock == START.ms + 5_000
+    assert v2.contact is .Some(gc) && gc.tvu == .Some(tvu_addr) && gc.gossip == .Some(gossip_addr)
+}

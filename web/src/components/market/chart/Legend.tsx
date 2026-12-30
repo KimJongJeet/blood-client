@@ -53,7 +53,7 @@ export function Legend({
     : 0;
 
   return (
-    <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 flex max-w-[calc(100%-156px)] flex-col gap-0.5 text-[11.5px] leading-[16px] tabular-nums @max-[540px]:max-w-[calc(100%-78px)]">
+    <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 flex max-w-[calc(100%-156px)] flex-col gap-0.5 text-[12px] leading-[16px] tabular-nums @max-[540px]:max-w-[calc(100%-78px)]">
       {/* Line 1: Compact pair + C/% on narrow screens; full venue/OHLC/flow on desktop */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-white/60">
         <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
@@ -130,7 +130,7 @@ export function Legend({
           onClick={() => setExpandedChoice((prev) => (prev === null ? true : !prev))}
           aria-expanded={expandedChoice ?? false}
           aria-label="Toggle indicator readouts"
-          className="pointer-events-auto inline-flex h-[16px] shrink-0 items-center gap-1 rounded-[4px] px-1 text-[10.5px] text-white/60 transition-colors hover:bg-white/[0.08] hover:text-white @min-[540px]:hidden"
+          className="pointer-events-auto inline-flex h-[18px] shrink-0 items-center gap-1 rounded-[4px] px-1 text-[12px] text-white/60 transition-colors hover:bg-white/[0.08] hover:text-white @min-[540px]:hidden"
         >
           {expandedChoice === true ? (
             <CaretUp size={10} weight="bold" aria-hidden />
@@ -142,7 +142,7 @@ export function Legend({
         </button>
 
         <div
-          className={`flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-white/60 ${
+          className={`flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-white/60 ${
             expandedChoice === true
               ? "flex"
               : expandedChoice === false

@@ -143,7 +143,18 @@ type PresetKey =
   | "getVoteAccounts"
   | "getBlockTime"
   | "getBlocks"
+  | "getBlocksWithLimit"
   | "getFirstAvailableBlock"
+  | "minimumLedgerSlot"
+  | "getHighestSnapshotSlot"
+  | "getTransactionCount"
+  | "getEpochSchedule"
+  | "getInflationRate"
+  | "getSupply"
+  | "getClusterNodes"
+  | "getRecentPerformanceSamples"
+  | "getStakeMinimumDelegation"
+  | "getIdentity"
   | "blood_getFundingAncestry"
   | "sendTransaction";
 
@@ -165,79 +176,108 @@ interface MethodMatrixRow {
   note?: string;
   engine: string;
   detail?: string;
-  cost: "0 RPC" | "0 RPC (warm)" | "Fallback";
+  cost: "Local NVMe" | "Blood-first" | "Fallback";
   preset?: PresetKey;
 }
 
 const METHOD_MATRIX: readonly MethodMatrixRow[] = [
-  { method: "getSlot", engine: "Blood Node", cost: "0 RPC", preset: "getSlot" },
-  { method: "getBlockHeight", engine: "Blood Node", cost: "0 RPC" },
-  { method: "getHealth", engine: "Blood Node", cost: "0 RPC" },
-  { method: "getVersion", engine: "Blood Node", cost: "0 RPC" },
-  { method: "getGenesisHash", engine: "Blood State · RAM", cost: "0 RPC", preset: "getGenesisHash" },
+  { method: "getSlot", note: "finalized", engine: "Blood Node · P2P", cost: "Local NVMe", preset: "getSlot" },
+  { method: "getBlockHeight", note: "finalized", engine: "Blood Node + SVM", cost: "Local NVMe" },
+  { method: "getHealth", engine: "Blood Node", cost: "Local NVMe" },
+  { method: "getVersion", engine: "Blood Node", cost: "Local NVMe" },
+  { method: "getIdentity", engine: "Blood Node", cost: "Local NVMe", preset: "getIdentity" },
+  { method: "getGenesisHash", engine: "Blood State · RAM", cost: "Local NVMe", preset: "getGenesisHash" },
   {
     method: "getMinimumBalanceForRentExemption",
     engine: "Blood State · in-process",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getMinimumBalanceForRentExemption",
   },
-  { method: "getSlotLeader", engine: "Blood State · Prophet", cost: "0 RPC", preset: "getSlotLeader" },
+  { method: "getEpochSchedule", engine: "Blood State · Sysvar", cost: "Local NVMe", preset: "getEpochSchedule" },
+  { method: "getTransactionCount", engine: "Blood State · NVMe", cost: "Local NVMe", preset: "getTransactionCount" },
+  { method: "getSlotLeader", engine: "Blood State · Prophet", cost: "Local NVMe", preset: "getSlotLeader" },
   {
     method: "getSlotLeaders",
     engine: "Blood State · Prophet (1..5k)",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getSlotLeaders",
   },
   {
     method: "getLeaderSchedule",
     engine: "Blood State · EpochStakes",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getLeaderSchedule",
   },
   {
     method: "getVoteAccounts",
     engine: "Blood State · CF_EPOCH_STAKES",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getVoteAccounts",
   },
-  { method: "getLatestBlockhash", engine: "Blood QUIC", cost: "0 RPC", preset: "getLatestBlockhash" },
-  { method: "isBlockhashValid", engine: "Blood QUIC", cost: "0 RPC" },
-  { method: "sendTransaction", engine: "Blood QUIC", cost: "0 RPC", preset: "sendTransaction" },
-  { method: "getSignatureStatuses", engine: "Blood QUIC + SVM", cost: "0 RPC" },
+  { method: "getClusterNodes", engine: "Blood Node · CRDS roster", cost: "Local NVMe", preset: "getClusterNodes" },
+  {
+    method: "getRecentPerformanceSamples",
+    engine: "Blood State · block window",
+    cost: "Local NVMe",
+    preset: "getRecentPerformanceSamples",
+  },
+  { method: "getInflationGovernor", engine: "Blood State · mainnet", cost: "Local NVMe" },
+  { method: "getInflationRate", engine: "Blood State · epoch math", cost: "Local NVMe", preset: "getInflationRate" },
+  { method: "getInflationReward", engine: "Blood State · fallback", cost: "Blood-first" },
+  { method: "getSupply", engine: "Blood State · snapshot+NVMe", cost: "Blood-first", preset: "getSupply" },
+  { method: "getLargestAccounts", engine: "Blood State · NVMe", cost: "Blood-first" },
+  {
+    method: "getStakeMinimumDelegation",
+    engine: "Blood State · SIMD-0093",
+    cost: "Local NVMe",
+    preset: "getStakeMinimumDelegation",
+  },
+  { method: "getStakeActivation", engine: "Blood State · StakeHistory", cost: "Blood-first" },
+  { method: "getLatestBlockhash", note: "finalized", engine: "Blood QUIC", cost: "Local NVMe", preset: "getLatestBlockhash" },
+  { method: "isBlockhashValid", engine: "Blood QUIC", cost: "Local NVMe" },
+  { method: "getFeeForMessage", engine: "Blood State · wire fee", cost: "Blood-first" },
+  { method: "sendTransaction", engine: "Blood QUIC + Jito", cost: "Local NVMe", preset: "sendTransaction" },
+  {
+    method: "getSignatureStatuses",
+    note: "Honest err",
+    engine: "Blood SVM + NVMe + fallback",
+    detail: "Never fabricates err: null for unexecuted txs; falls back for unexecuted status verification",
+    cost: "Blood-first",
+  },
   {
     method: "sendBundle",
     note: "Jito",
     engine: "Jito Block Engine · 1–5 txs",
-    detail: "Atomic 1–5 tx bundle submission via multi-region Jito Block Engine",
-    cost: "0 RPC",
+    detail: "Atomic 1–5 tx bundle submission via Jito Block Engine + BAM DBI",
+    cost: "Local NVMe",
   },
   {
     method: "simulateBundle",
     note: "Jito",
     engine: "Blood sBPF + NVMe · 1–5 txs",
     detail: "Sequential 1–5 tx bundle dry-run in local sBPF VM + NVMe state",
-    cost: "0 RPC",
+    cost: "Blood-first",
   },
   {
     method: "getBundleStatuses",
     note: "Jito",
     engine: "Jito + Blood NVMe",
     detail: "Landed bundle confirmation across Jito + Blood NVMe",
-    cost: "0 RPC",
+    cost: "Blood-first",
   },
   {
     method: "getInflightBundleStatuses",
     note: "Jito",
     engine: "Jito Block Engine · inflight",
     detail: "In-flight Jito bundle tracking",
-    cost: "0 RPC",
+    cost: "Local NVMe",
   },
   {
     method: "getTipAccounts",
     note: "Jito",
     engine: "Jito Mainnet · 8 tips",
     detail: "Official mainnet Jito tip accounts",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getTipAccounts",
   },
   {
@@ -245,22 +285,22 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
     note: "BAM · 0-hop",
     engine: "TipFloorOracle · 30 slots",
     detail: "Zero-hop on-chain Jito/BAM tip percentiles + EMA (also GET /v1/tip-floor)",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getTipFloor",
   },
   {
     method: "getProgramAccounts",
-    note: "Indexed",
+    note: "Non-truncating",
     engine: "RocksDB CF_PROGRAM_ACCOUNTS",
-    detail: "Secondary-indexed program scan with inline dataSize + disc8 pre-filter",
-    cost: "0 RPC",
+    detail: "Secondary-indexed scan; returns -32005 -> getProgramAccountsV2 instead of truncating large sets",
+    cost: "Local NVMe",
   },
   {
     method: "getProgramAccountsV2",
     note: "GPAv2",
     engine: "RocksDB CF_PROGRAM_ACCOUNTS",
-    detail: "Helius-compatible cursor-paginated program scan (limit 1..10,000)",
-    cost: "0 RPC",
+    detail: "Cursor-paginated program scan (limit 1..10,000, paginationKey)",
+    cost: "Local NVMe",
     preset: "getProgramAccountsV2",
   },
   {
@@ -268,27 +308,46 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
     note: "Top-20",
     engine: "RocksDB CF_MINT_HOLDERS",
     detail: "O(20) descending prefix seek without scanning",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getTokenLargestAccounts",
   },
-  { method: "getRecentPrioritizationFees", engine: "Blood SVM", cost: "0 RPC", preset: "getRecentPrioritizationFees" },
-  { method: "getPriorityFeeEstimate", note: "Helius-compatible", engine: "Blood SVM", cost: "0 RPC", preset: "getPriorityFeeEstimate" },
-  { method: "getBlock", engine: "Blood State NVMe · full tx", cost: "0 RPC (warm)" },
-  { method: "getBlockTime", engine: "Blood State · CF_BLOCKS", cost: "0 RPC", preset: "getBlockTime" },
-  { method: "getBlocks", engine: "Blood State · up to 500k slots", cost: "0 RPC", preset: "getBlocks" },
+  { method: "getRecentPrioritizationFees", engine: "Blood SVM", cost: "Local NVMe", preset: "getRecentPrioritizationFees" },
+  { method: "getPriorityFeeEstimate", note: "Helius-compatible", engine: "Blood SVM", cost: "Local NVMe", preset: "getPriorityFeeEstimate" },
+  { method: "getBlock", engine: "Blood State NVMe · full tx", cost: "Blood-first" },
+  { method: "getBlockCommitment", engine: "Blood State · CF_BLOCKS", cost: "Local NVMe" },
+  { method: "getBlockProduction", engine: "Blood State · Prophet+blocks", cost: "Local NVMe" },
+  { method: "getBlockTime", engine: "Blood State · CF_BLOCKS", cost: "Local NVMe", preset: "getBlockTime" },
+  { method: "getBlocks", engine: "Blood State · up to 500k slots", cost: "Local NVMe", preset: "getBlocks" },
+  { method: "getBlocksWithLimit", engine: "Blood State · CF_BLOCKS", cost: "Local NVMe", preset: "getBlocksWithLimit" },
   {
     method: "getFirstAvailableBlock",
     engine: "Blood State · CF_BLOCKS",
-    cost: "0 RPC",
+    cost: "Local NVMe",
     preset: "getFirstAvailableBlock",
   },
-  { method: "getTransaction", engine: "Blood SVM", cost: "0 RPC (warm)" },
-  { method: "getBalance", engine: "Hybrid Cache + SVM", cost: "0 RPC (warm)", preset: "getBalance" },
-  { method: "getAccountInfo", engine: "Hybrid Cache + SVM", cost: "0 RPC (warm)" },
-  { method: "getTokenAccountsByOwner", engine: "Hybrid Cache + SVM", cost: "0 RPC (warm)" },
-  { method: "getAsset", note: "DAS", engine: "Blood SVM + Cache", cost: "0 RPC (warm)", preset: "getAsset" },
-  { method: "getAssetsByOwner", note: "DAS", engine: "Hybrid Cache + SVM", cost: "Fallback" },
-  { method: "blood_getFundingAncestry", engine: "Blood SVM", cost: "0 RPC", preset: "blood_getFundingAncestry" },
+  { method: "minimumLedgerSlot", engine: "Blood State · CF_BLOCKS", cost: "Local NVMe", preset: "minimumLedgerSlot" },
+  {
+    method: "getHighestSnapshotSlot",
+    engine: "Blood State · snapshot",
+    cost: "Local NVMe",
+    preset: "getHighestSnapshotSlot",
+  },
+  { method: "getMaxRetransmitSlot", engine: "Blood Node · slot head", cost: "Local NVMe" },
+  { method: "getMaxShredInsertSlot", engine: "Blood Node · shred head", cost: "Local NVMe" },
+  { method: "getTransaction", engine: "Blood SVM + NVMe + fallback", cost: "Blood-first" },
+  {
+    method: "getBalance",
+    note: "No stale auth",
+    engine: "Blood SVM + NVMe + fallback",
+    detail: "Falls back when local account is stale or unexecuted; never serves stale balance as authoritative",
+    cost: "Blood-first",
+    preset: "getBalance",
+  },
+  { method: "getAccountInfo", engine: "Blood SVM + NVMe + fallback", cost: "Blood-first" },
+  { method: "getTokenAccountsByOwner", engine: "OwnerTokenIndex + fallback", cost: "Blood-first" },
+  { method: "getAsset", note: "DAS", engine: "Blood SVM + fallback", cost: "Blood-first", preset: "getAsset" },
+  { method: "getAssetsByOwner", note: "DAS", engine: "Blood SVM + fallback", cost: "Fallback" },
+  { method: "blood_getFundingAncestry", engine: "Blood SVM", cost: "Local NVMe", preset: "blood_getFundingAncestry" },
 ];
 
 const QUICKSTART_TABS: { key: SnippetKey; label: string }[] = [
@@ -299,7 +358,7 @@ const QUICKSTART_TABS: { key: SnippetKey; label: string }[] = [
   { key: "das", label: "DAS getAsset" },
 ];
 
-const PRESET_LIST: { key: PresetKey; label: string; group: "core" | "wave1" | "write" }[] = [
+const PRESET_LIST: { key: PresetKey; label: string; group: "core" | "standard" | "write" }[] = [
   { key: "getLatestBlockhash", label: "getLatestBlockhash", group: "core" },
   { key: "getPriorityFeeEstimate", label: "getPriorityFeeEstimate", group: "core" },
   { key: "getRecentPrioritizationFees", label: "getRecentPrioritizationFees", group: "core" },
@@ -310,15 +369,26 @@ const PRESET_LIST: { key: PresetKey; label: string; group: "core" | "wave1" | "w
   { key: "getAsset", label: "getAsset (DAS)", group: "core" },
   { key: "getBalance", label: "getBalance", group: "core" },
   { key: "getSlot", label: "getSlot", group: "core" },
-  { key: "getMinimumBalanceForRentExemption", label: "getMinimumBalanceForRentExemption", group: "wave1" },
-  { key: "getGenesisHash", label: "getGenesisHash", group: "wave1" },
-  { key: "getSlotLeader", label: "getSlotLeader", group: "wave1" },
-  { key: "getSlotLeaders", label: "getSlotLeaders", group: "wave1" },
-  { key: "getLeaderSchedule", label: "getLeaderSchedule", group: "wave1" },
-  { key: "getVoteAccounts", label: "getVoteAccounts", group: "wave1" },
-  { key: "getBlockTime", label: "getBlockTime", group: "wave1" },
-  { key: "getBlocks", label: "getBlocks", group: "wave1" },
-  { key: "getFirstAvailableBlock", label: "getFirstAvailableBlock", group: "wave1" },
+  { key: "getMinimumBalanceForRentExemption", label: "getMinimumBalanceForRentExemption", group: "standard" },
+  { key: "getGenesisHash", label: "getGenesisHash", group: "standard" },
+  { key: "getIdentity", label: "getIdentity", group: "standard" },
+  { key: "getSlotLeader", label: "getSlotLeader", group: "standard" },
+  { key: "getSlotLeaders", label: "getSlotLeaders", group: "standard" },
+  { key: "getLeaderSchedule", label: "getLeaderSchedule", group: "standard" },
+  { key: "getVoteAccounts", label: "getVoteAccounts", group: "standard" },
+  { key: "getEpochSchedule", label: "getEpochSchedule", group: "standard" },
+  { key: "getTransactionCount", label: "getTransactionCount", group: "standard" },
+  { key: "getInflationRate", label: "getInflationRate", group: "standard" },
+  { key: "getSupply", label: "getSupply", group: "standard" },
+  { key: "getClusterNodes", label: "getClusterNodes", group: "standard" },
+  { key: "getRecentPerformanceSamples", label: "getRecentPerformanceSamples", group: "standard" },
+  { key: "getStakeMinimumDelegation", label: "getStakeMinimumDelegation", group: "standard" },
+  { key: "getBlockTime", label: "getBlockTime", group: "standard" },
+  { key: "getBlocks", label: "getBlocks", group: "standard" },
+  { key: "getBlocksWithLimit", label: "getBlocksWithLimit", group: "standard" },
+  { key: "getFirstAvailableBlock", label: "getFirstAvailableBlock", group: "standard" },
+  { key: "minimumLedgerSlot", label: "minimumLedgerSlot", group: "standard" },
+  { key: "getHighestSnapshotSlot", label: "getHighestSnapshotSlot", group: "standard" },
   { key: "blood_getFundingAncestry", label: "blood_getFundingAncestry", group: "write" },
   { key: "sendTransaction", label: "sendTransaction (info)", group: "write" },
 ];
@@ -331,11 +401,11 @@ const QUICK_PRESETS: readonly PresetKey[] = [
   "getSlotLeader",
   "getProgramAccountsV2",
   "getTokenLargestAccounts",
-  "getVoteAccounts",
+  "getEpochSchedule",
+  "getTransactionCount",
   "getAsset",
   "getBalance",
   "blood_getFundingAncestry",
-  "sendTransaction",
 ];
 
 const WIRE_PIPELINE_SPECS = [
@@ -347,17 +417,17 @@ const WIRE_PIPELINE_SPECS = [
   {
     label: "Secondary Indexes & BAM",
     value: "GPAv2 · Top-20 · TipFloor",
-    sub: "CF_PROGRAM_ACCOUNTS · Jito BAM DBI",
+    sub: "Non-truncating -32005 · Jito BAM DBI",
   },
   {
-    label: "Shred, FEC & Verify",
+    label: "P2P Verify, FEC & BSHM v3",
     value: "GF(2^8) RS · 4 Verify Tiles",
-    sub: "69.5% mid-slot hit · /dev/shm BSHM v3",
+    sub: "0 external RPC in node/ · /dev/shm ring",
   },
   {
-    label: "Conformance & Alpenglow",
+    label: "Conformance & Primitives",
     value: "Protosol 62/62 · BLS12-381",
-    sub: "4/4 official .fix · RFC 9380 Votor",
+    sub: "4/4 official .fix · RFC 9380 Votor verifier",
   },
 ] as const;
 
@@ -781,11 +851,88 @@ function buildPresetPayload(
           method: "getBlocks",
           params: [Math.max(0, recentSlot - 10), recentSlot],
         };
+      case "getBlocksWithLimit":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getBlocksWithLimit",
+          params: [Math.max(0, recentSlot - 10), 5],
+        };
       case "getFirstAvailableBlock":
         return {
           jsonrpc: "2.0",
           id: 1,
           method: "getFirstAvailableBlock",
+          params: [],
+        };
+      case "minimumLedgerSlot":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "minimumLedgerSlot",
+          params: [],
+        };
+      case "getHighestSnapshotSlot":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getHighestSnapshotSlot",
+          params: [],
+        };
+      case "getTransactionCount":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getTransactionCount",
+          params: [{ commitment: "confirmed" }],
+        };
+      case "getEpochSchedule":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getEpochSchedule",
+          params: [],
+        };
+      case "getInflationRate":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getInflationRate",
+          params: [],
+        };
+      case "getSupply":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getSupply",
+          params: [{ excludeNonCirculatingAccountsList: true }],
+        };
+      case "getClusterNodes":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getClusterNodes",
+          params: [],
+        };
+      case "getRecentPerformanceSamples":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getRecentPerformanceSamples",
+          params: [4],
+        };
+      case "getStakeMinimumDelegation":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getStakeMinimumDelegation",
+          params: [],
+        };
+      case "getIdentity":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getIdentity",
           params: [],
         };
       case "blood_getFundingAncestry":
@@ -1352,7 +1499,7 @@ export function RpcWorkbench() {
       {
         label: "Verified Head",
         value: headSlot > 0 ? count(headSlot) : "…",
-        sub: live?.nodes ? `0 RPC · ${count(live.nodes)} peers` : "0 RPC · live chain",
+        sub: live?.nodes ? `P2P node/ · 0 external RPC · ${count(live.nodes)} peers` : "P2P node/ · 0 external RPC",
         tone: "text-bone",
       },
       {
@@ -1373,18 +1520,18 @@ export function RpcWorkbench() {
           ramAccounts !== null
             ? coins !== null
               ? `${count(coins)} coins · ${funders !== null ? `${compactCount(funders)} funders` : "0.01ms hot cache"}`
-              : "NVMe state · 0.01ms hot cache"
+              : "Snapshot NVMe · fallback for unexecuted"
             : coins !== null
               ? funders !== null
-                ? `1.25B NVMe · ${compactCount(funders)} funders`
-                : `1.25B NVMe · ${compactCount(overview?.svmTrades ?? 0)} trades`
-              : "Full mainnet NVMe · 0.01ms cache",
+                ? `1.25B NVMe snapshot · ${compactCount(funders)} funders`
+                : `1.25B NVMe snapshot · ${compactCount(overview?.svmTrades ?? 0)} trades`
+              : "Snapshot NVMe · fallback for unexecuted",
         tone: "text-bone",
       },
       {
         label: "Method Coverage",
-        value: "48 RPC · 7 WS · gRPC",
-        sub: "35 core · 7 Jito/BAM · 6 blood_*",
+        value: "70+ RPC · 7 WS · gRPC",
+        sub: "Standard Solana · Jito/BAM · blood_*",
         tone: "text-accent",
       },
     ];
@@ -1431,7 +1578,7 @@ const bal = await connection.getBalance(
 );
 console.log({ slot, bh: bh.blockhash, bal });`,
 
-      jito: `// 1. Dry-run 1-5 txs sequentially (0 RPC)
+      jito: `// 1. Dry-run 1-5 txs sequentially in local sBPF
 const RPC = "${RPC_ENDPOINT}";
 const txs = [signedTxBase64, signedTipTxBase64];
 
@@ -1467,7 +1614,7 @@ console.log({
   bundleId,
 });`,
 
-      curl: `# 0-RPC live priority fee estimate
+      curl: `# Local Blood SVM priority fee estimate (X-Blood-Source: blood-svm)
 curl -sS -X POST ${RPC_ENDPOINT} \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -1565,7 +1712,7 @@ console.log(await res.json());`,
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
             <span className="shrink-0 font-medium text-white/65">JSON-RPC 2.0</span>
-            <span className="truncate font-mono text-[11.5px] text-up">Direct · 0-RPC · QUIC · Jito</span>
+            <span className="truncate font-mono text-[12px] text-up">Blood-first NVMe · QUIC · Jito · 70+ methods</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
             <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
@@ -1582,7 +1729,7 @@ console.log(await res.json());`,
               href={SSE_PATH}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex shrink-0 items-center gap-1 font-mono text-[11.5px] text-accent transition-colors hover:text-white"
+              className="inline-flex shrink-0 items-center gap-1 font-mono text-[12px] text-accent transition-colors hover:text-white"
             >
               <span>SSE {SSE_PATH}</span>
               <ArrowUpRight size={12} weight="bold" aria-hidden />
@@ -1615,7 +1762,7 @@ console.log(await res.json());`,
             >
               {item.value}
             </dd>
-            <p className="mt-0.5 text-[11.5px] leading-snug text-white/60">{item.sub}</p>
+            <p className="mt-0.5 text-[12px] leading-snug text-white/60">{item.sub}</p>
           </div>
         ))}
       </dl>
@@ -1627,7 +1774,7 @@ console.log(await res.json());`,
           <span className="font-mono text-[12px] tabular-nums text-white/65">
             {fees?.slot
               ? `20-slot window${fees.samples ? ` · ${count(fees.samples)} paid txs` : ""} · ${
-                  fees.source === "rpc-fallback" ? "RPC fallback" : "0 RPC"
+                  fees.source === "rpc-fallback" ? "Fallback RPC" : "blood-svm (0 external RPC)"
                 }`
               : offline
                 ? "Reconnecting to Blood SVM…"
@@ -1650,13 +1797,13 @@ console.log(await res.json());`,
                 <span className={item.highlight ? "font-semibold text-bone" : "font-medium text-white/75"}>
                   {item.name}
                 </span>
-                <span className="font-mono text-[11px] text-white/55">{item.pct}</span>
+                <span className="font-mono text-[12px] text-white/55">{item.pct}</span>
               </dt>
               <div className="text-right sm:mt-1.5 sm:text-left">
                 <dd className={`font-mono text-[15.5px] font-bold leading-none tabular-nums sm:text-[18px] ${item.tone}`}>
                   {item.tier ? `${formatMicroLamports(item.tier.microLamportsPerCu)} µL/CU` : "—"}
                 </dd>
-                <p className="mt-1 font-mono text-[11px] tabular-nums text-white/60 sm:mt-1.5 sm:text-[11.5px]">
+                <p className="mt-1 font-mono text-[12px] tabular-nums text-white/60 sm:mt-1.5">
                   {item.tier ? `${formatSolAmount(item.tier.solPer200kCu)} / 200k CU` : "Awaiting sample"}
                 </p>
               </div>
@@ -1668,10 +1815,10 @@ console.log(await res.json());`,
         <div className="px-4 py-3.5">
           <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[12px]">
             <span className="text-white/65">Per-slot priority fee (last 30 SVM blocks · log scale)</span>
-            <span className="font-mono text-[11px] tabular-nums text-white/55 sm:hidden">
+            <span className="font-mono text-[12px] tabular-nums text-white/55 sm:hidden">
               Peak {formatMicroLamports(chartMax)} µL/CU
             </span>
-            <span className="font-mono text-[11.5px] tabular-nums text-white/85">
+            <span className="font-mono text-[12px] tabular-nums text-white/85">
               {activeFeeBar
                 ? `Slot #${count(activeFeeBar.slot)} · p50 ${formatMicroLamports(activeFeeBar.p50)} µL/CU${
                     activeFeeBar.p90 !== null ? ` · p90 ${formatMicroLamports(activeFeeBar.p90)}` : ""
@@ -1754,7 +1901,7 @@ console.log(await res.json());`,
             </div>
           )}
 
-          <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-white/60">
+          <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[12px] tabular-nums text-white/60">
             <span className="truncate">{feeHistory[0] ? `#${count(feeHistory[0].slot)}` : "Oldest slot"}</span>
             <span className="hidden shrink-0 sm:inline">Peak {formatMicroLamports(chartMax)} µL/CU (log)</span>
             <span className="truncate text-right">
@@ -1780,8 +1927,8 @@ console.log(await res.json());`,
           {/* Method selector + quick preset bar */}
           <div className="space-y-2.5 border-b border-white/10 bg-white/[0.015] px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label htmlFor="rpc-method-selector" className="font-mono text-[11.5px] font-medium text-white/65">
-                Method Preset ({PRESET_LIST.length} interactive · 48 native RPC)
+              <label htmlFor="rpc-method-selector" className="font-mono text-[12px] font-medium text-white/65">
+                Method Preset ({PRESET_LIST.length} interactive · 70+ native RPC)
               </label>
               <select
                 id="rpc-method-selector"
@@ -1799,8 +1946,8 @@ console.log(await res.json());`,
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="Wave 1 Zero-Index Standard RPCs">
-                  {PRESET_LIST.filter((p) => p.group === "wave1").map((preset) => (
+                <optgroup label="Standard Solana JSON-RPC">
+                  {PRESET_LIST.filter((p) => p.group === "standard").map((preset) => (
                     <option key={preset.key} value={preset.key}>
                       {preset.label}
                     </option>
@@ -1825,7 +1972,7 @@ console.log(await res.json());`,
                     key={preset.key}
                     type="button"
                     onClick={() => handleSelectPreset(preset.key, preset.key !== "sendTransaction")}
-                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[11.5px] font-medium transition-colors ${
+                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors ${
                       selected
                         ? "bg-blood/30 text-bone ring-1 ring-inset ring-accent/70"
                         : "bg-white/[0.05] text-white/75 hover:bg-white/[0.1] hover:text-white"
@@ -1844,7 +1991,7 @@ console.log(await res.json());`,
               <label htmlFor="rpc-request-editor" className="font-medium text-white/70">
                 Request JSON
               </label>
-              <span className="font-mono text-[11px] text-white/55">Ctrl+Enter to send</span>
+              <span className="font-mono text-[12px] text-white/55">Ctrl+Enter to send</span>
             </div>
 
             <textarea
@@ -1896,7 +2043,7 @@ console.log(await res.json());`,
 
           {/* Live Response Output */}
           <div className="flex flex-1 flex-col border-t border-white/10 bg-[#080809]">
-            <div className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-2 font-mono text-[11.5px] tabular-nums">
+            <div className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-2 font-mono text-[12px] tabular-nums">
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3.5 gap-y-1">
                 <span>
                   <span className="text-white/55">Status </span>
@@ -1976,7 +2123,7 @@ console.log(await res.json());`,
         <ExplorerSection
           title="Live Push Stream"
           right={
-            <div className="flex items-center gap-3 font-mono text-[11.5px] tabular-nums">
+            <div className="flex items-center gap-3 font-mono text-[12px] tabular-nums">
               <span className={`font-semibold ${streamStatusTone}`}>{streamStatusLabel}</span>
               <span className="text-white/60">
                 {stream.eventsPerSec > 0 ? `${stream.eventsPerSec}/s · ` : ""}
@@ -2041,7 +2188,7 @@ console.log(await res.json());`,
           </div>
 
           {/* Active transport endpoint strip */}
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-white/[0.02] px-3.5 py-1.5 font-mono text-[11px] text-white/60">
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-white/[0.02] px-3.5 py-1.5 font-mono text-[12px] text-white/60">
             <span className="truncate">
               {transport === "sse" ? `GET ${SSE_PATH}` : WS_ENDPOINT}
             </span>
@@ -2049,7 +2196,7 @@ console.log(await res.json());`,
           </div>
 
           {/* Stream column header */}
-          <div className="hidden border-b border-white/10 bg-white/[0.015] px-3.5 py-1.5 text-[11px] font-medium text-white/60 sm:grid sm:grid-cols-[52px_minmax(0,1fr)_96px_30px] sm:items-center sm:gap-2">
+          <div className="hidden border-b border-white/10 bg-white/[0.015] px-3.5 py-1.5 text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[52px_minmax(0,1fr)_96px_30px] sm:items-center sm:gap-2">
             <span>Kind</span>
             <span>Event</span>
             <span className="text-right">Slot</span>
@@ -2099,7 +2246,7 @@ console.log(await res.json());`,
           )}
 
           {/* Bare-typography WebSocket subscription capability line */}
-          <div className="mt-auto border-t border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] leading-relaxed text-white/60">
+          <div className="mt-auto border-t border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] leading-relaxed text-white/60">
             <span className="font-medium text-white/75">WS streams:</span>{" "}
             <span className="font-mono text-white/85">bloodState</span> ·{" "}
             <span className="font-mono text-white/85">slot</span> ·{" "}
@@ -2116,9 +2263,9 @@ console.log(await res.json());`,
       {/* 5. Live Blood RPC vs Public RPC Speed-Test Benchmark */}
       <RpcBenchmark />
 
-      {/* 5b. Wave 1 & Wave 2 Bare-Hairline Engine Spec Strip */}
+      {/* 5b. Bare-Hairline Engine Spec Strip */}
       <dl
-        aria-label="Wave 1 and Wave 2 wire and shred pipeline specifications"
+        aria-label="Wire, index, and verification pipeline specifications"
         className="grid grid-cols-1 border-y border-white/10 sm:grid-cols-2 lg:grid-cols-4 lg:divide-x lg:divide-white/10"
       >
         {WIRE_PIPELINE_SPECS.map((spec, idx) => (
@@ -2130,9 +2277,9 @@ console.log(await res.json());`,
               idx % 2 === 1 ? "sm:max-lg:border-l sm:max-lg:border-white/10" : ""
             }`}
           >
-            <dt className="text-[11.5px] font-medium text-white/55">{spec.label}</dt>
+            <dt className="text-[12px] font-medium text-white/55">{spec.label}</dt>
             <dd className="mt-1 font-mono text-[13.5px] font-semibold text-bone">{spec.value}</dd>
-            <p className="mt-0.5 font-mono text-[11px] leading-snug text-white/60">{spec.sub}</p>
+            <p className="mt-0.5 font-mono text-[12px] leading-snug text-white/60">{spec.sub}</p>
           </div>
         ))}
       </dl>
@@ -2142,21 +2289,21 @@ console.log(await res.json());`,
         {/* Left: Method Support Matrix */}
         <ExplorerSection
           title="Method Coverage Matrix"
-          right={<span className="font-mono text-[12px] text-white/60">48 HTTP · 7 WS · gRPC</span>}
+          right={<span className="font-mono text-[12px] text-white/60">70+ HTTP · 7 WS · gRPC</span>}
           className="min-w-0"
         >
-          <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/65 sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3">
+          <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[12px] font-medium text-white/65 sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_104px] sm:items-center sm:gap-3">
             <span>Method</span>
             <span>Engine</span>
-            <span className="text-right">RPC Cost</span>
+            <span className="text-right">Data Path</span>
           </div>
 
           <ul className="divide-y divide-white/[0.07]">
             {METHOD_MATRIX.map((row, idx) => {
               const costTone =
-                row.cost === "0 RPC"
+                row.cost === "Local NVMe"
                   ? "text-up"
-                  : row.cost === "0 RPC (warm)"
+                  : row.cost === "Blood-first"
                     ? "text-[#60a5fa]"
                     : "text-[#fbbf24]";
 
@@ -2169,7 +2316,7 @@ console.log(await res.json());`,
                   className={
                     hiddenDesktop
                       ? "hidden"
-                      : `px-4 py-2.5 transition-colors hover:bg-blood/[0.08] sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3 sm:py-2 ${
+                      : `px-4 py-2.5 transition-colors hover:bg-blood/[0.08] sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_104px] sm:items-center sm:gap-3 sm:py-2 ${
                           hiddenMobileOnly ? "hidden" : ""
                         }`
                   }
@@ -2191,10 +2338,10 @@ console.log(await res.json());`,
                         </span>
                       )}
                       {row.note && (
-                        <span className="shrink-0 text-[11px] text-white/55">{row.note}</span>
+                        <span className="shrink-0 text-[12px] text-white/55">{row.note}</span>
                       )}
                     </div>
-                    <span className={`shrink-0 font-mono text-[11.5px] font-semibold sm:hidden ${costTone}`}>
+                    <span className={`shrink-0 font-mono text-[12px] font-semibold sm:hidden ${costTone}`}>
                       {row.cost}
                     </span>
                   </div>
@@ -2236,7 +2383,12 @@ console.log(await res.json());`,
               <span className="font-mono text-white/85">blood_getSchedule</span>,{" "}
               <span className="font-mono text-white/85">blood_getLive</span>,{" "}
               <span className="font-mono text-white/85">blood_getExplorerOverview</span>,{" "}
-              <span className="font-mono text-white/85">blood_getTerminalSpoofs</span>
+              <span className="font-mono text-white/85">blood_getTerminalSpoofs</span>,{" "}
+              <span className="font-mono text-white/85">blood_getProof</span>,{" "}
+              <span className="font-mono text-white/85">blood_getEpochValidators</span>,{" "}
+              <span className="font-mono text-white/85">getCompressedAccount</span>,{" "}
+              <span className="font-mono text-white/85">getCompressedAccountProof</span>,{" "}
+              <span className="font-mono text-white/85">blood_verifyGroth16</span>
             </p>
             <p className="mt-1">
               Live WS streams:{" "}
@@ -2272,7 +2424,7 @@ console.log(await res.json());`,
                     role="tab"
                     aria-selected={active}
                     onClick={() => setSnippetTab(tab.key)}
-                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[11.5px] font-medium transition-colors ${
+                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors ${
                       active
                         ? "bg-blood/30 text-bone ring-1 ring-inset ring-accent/70"
                         : "bg-white/[0.05] text-white/70 hover:bg-white/[0.1] hover:text-white"
@@ -2285,32 +2437,53 @@ console.log(await res.json());`,
             </div>
 
             <div className="max-w-full overflow-x-auto bg-[#080809] p-3 sm:p-4">
-              <pre className="w-max min-w-full font-mono text-[11px] leading-[1.55] text-white/90 sm:text-[12px] sm:leading-[1.6]">
+              <pre className="w-max min-w-full font-mono text-[12px] leading-[1.6] text-white/90">
                 <code>{snippets[snippetTab]}</code>
               </pre>
             </div>
           </ExplorerSection>
 
-          <ExplorerSection title="Response Verification Headers" className="min-w-0">
+          <ExplorerSection title="Response Verification & Protocol Guarantees" className="min-w-0">
             <dl className="divide-y divide-white/[0.07] text-[12.5px]">
               <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
                 <dt className="whitespace-nowrap font-mono font-semibold text-accent">X-Blood-Source</dt>
                 <dd className="text-white/80">
                   Serving engine (<span className="font-mono text-bone">blood-node</span>,{" "}
                   <span className="font-mono text-bone">blood-svm</span>,{" "}
-                  <span className="font-mono text-bone">blood-quic</span>, or cache).
+                  <span className="font-mono text-bone">blood-state</span>,{" "}
+                  <span className="font-mono text-bone">blood-quic</span>, or{" "}
+                  <span className="font-mono text-bone">rpc-fallback</span>).
                 </dd>
               </div>
               <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
                 <dt className="whitespace-nowrap font-mono font-semibold text-up">X-Blood-Rpc-Calls</dt>
                 <dd className="text-white/80">
-                  Upstream third-party RPC calls made for this request (<span className="font-mono text-bone">0</span> on local hits).
+                  Upstream third-party RPC calls made (<span className="font-mono text-bone">0</span> on verified local NVMe/P2P hits;{" "}
+                  <span className="font-mono text-bone">&ge; 1</span> on unexecuted replay fallback).
                 </dd>
               </div>
               <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
                 <dt className="whitespace-nowrap font-mono font-semibold text-bone">X-Blood-Latency-Ms</dt>
                 <dd className="text-white/80">
                   Server-side execution duration in milliseconds across single or batch JSON-RPC calls.
+                </dd>
+              </div>
+              <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
+                <dt className="whitespace-nowrap font-mono font-semibold text-bone">Commitment &amp; Limits</dt>
+                <dd className="text-white/80">
+                  Supports <span className="font-mono text-bone">processed</span>,{" "}
+                  <span className="font-mono text-bone">confirmed</span>, and{" "}
+                  <span className="font-mono text-bone">finalized</span>; per-IP rate limiting returns{" "}
+                  <span className="font-mono text-bone">429 / -32005</span>.
+                </dd>
+              </div>
+              <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
+                <dt className="whitespace-nowrap font-mono font-semibold text-bone">Honest State &amp; GPA</dt>
+                <dd className="text-white/80">
+                  Oversized <span className="font-mono text-bone">getProgramAccounts</span> returns{" "}
+                  <span className="font-mono text-bone">-32005</span> directing to{" "}
+                  <span className="font-mono text-bone">getProgramAccountsV2</span> (never silently truncates); unexecuted txs never receive synthetic{" "}
+                  <span className="font-mono text-bone">err: null</span>, and stale balances never masquerade as authoritative.
                 </dd>
               </div>
             </dl>
@@ -2376,15 +2549,15 @@ function StreamRow({
     >
       {/* Mobile top row / Desktop Col 1: Bare kind label */}
       <div className="flex items-center justify-between gap-2 sm:block">
-        <span className={`font-mono text-[11.5px] font-semibold ${kindTone}`}>{label}</span>
-        <span className="font-mono text-[11px] tabular-nums text-white/60 sm:hidden">
+        <span className={`font-mono text-[12px] font-semibold ${kindTone}`}>{label}</span>
+        <span className="font-mono text-[12px] tabular-nums text-white/60 sm:hidden">
           {event.slot > 0 ? `#${count(event.slot)} · ` : ""}
           {ageText}
         </span>
       </div>
 
       {/* Compact Event Summary */}
-      <p title={event.summary} className="mt-0.5 truncate font-mono text-[11.5px] text-white/85 sm:mt-0">
+      <p title={event.summary} className="mt-0.5 truncate font-mono text-[12px] text-white/85 sm:mt-0">
         {compactText}
       </p>
 
@@ -2394,17 +2567,17 @@ function StreamRow({
           <Link
             href={`/explorer/block/${event.slot}`}
             title={`Slot #${count(event.slot)}`}
-            className="whitespace-nowrap font-mono text-[11.5px] tabular-nums text-white/65 transition-colors hover:text-white"
+            className="whitespace-nowrap font-mono text-[12px] tabular-nums text-white/65 transition-colors hover:text-white"
           >
             #{count(event.slot)}
           </Link>
         ) : (
-          <span className="font-mono text-[11.5px] text-white/40">—</span>
+          <span className="font-mono text-[12px] text-white/40">—</span>
         )}
       </div>
 
       {/* Desktop Age */}
-      <span className="hidden text-right font-mono text-[11px] tabular-nums text-white/60 sm:block">
+      <span className="hidden text-right font-mono text-[12px] tabular-nums text-white/60 sm:block">
         {ageText}
       </span>
     </li>

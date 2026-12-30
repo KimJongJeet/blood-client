@@ -1,8 +1,8 @@
 "use client";
 
-import { ArrowsDownUp, ArrowsLeftRight, CaretDown, CaretRight, Lightning, Shield, ShieldCheck, SlidersHorizontal } from "@phosphor-icons/react";
+import { ArrowsDownUp, ArrowsLeftRight, CaretDown, CaretRight, Lightning, Lock, Shield, ShieldCheck, SlidersHorizontal } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { doSwap, type Stage } from "@/lib/carry";
 import { useCoin } from "@/lib/coin";
 import { amountOf, useHoldings } from "@/lib/holdings";
@@ -11,6 +11,12 @@ import { usePools } from "@/lib/pools";
 import { priceIn, pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
+import {
+  getTradeWalletState,
+  lockTradeWallet,
+  SERVER_TRADE_WALLET_STATE,
+  subscribeTradeWallet,
+} from "@/lib/trade-wallet";
 import { useMevShield } from "@/lib/use-mev-shield";
 import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
@@ -20,6 +26,7 @@ import { AmountText } from "./Amount";
 import { AmountGlass, levelOf, LOW, usable } from "./AmountGlass";
 import { Rates } from "./Rates";
 import { TokenButton } from "./TokenPicker";
+import { TradeWalletVault } from "./TradeWalletVault";
 
 /** In hundredths of a percent. */
 const SLIPPAGES = [50, 100, 300, 1000];
@@ -49,6 +56,11 @@ async function payerOf(mint: string): Promise<Token> {
 /** `receive` is the coin it starts with on that coin's own page, with the price it has there. */
 export function SwapCard({ receive: goal }: { receive?: Token }) {
   const { address, instant, instantAddress, externalAddress } = wallet.use();
+  const vault = useSyncExternalStore(
+    subscribeTradeWallet,
+    getTradeWalletState,
+    () => SERVER_TRADE_WALLET_STATE,
+  );
   const mev = useMevShield();
   const coin = useCoin();
   const common = useCommon();
@@ -58,6 +70,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   const [text, setText] = useState("");
   const [slippage, setSlippage] = useState(SLIPPAGES[0]);
   const [openPanel, setOpenPanel] = useState<"slippage" | "mev" | null>(null);
+  const [vaultOpen, setVaultOpen] = useState(false);
   const [turned, setTurned] = useState(false);
   const [stage, setStage] = useState<Stage | null>(null);
   const [asked, setAsked] = useState<Asked>({ key: "", quote: null, why: null });
@@ -162,13 +175,35 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   };
 
   const isInstant = Boolean(address && instant);
-  const instantLowSol = isInstant && from.mint === SOL_MINT && balance !== null && balance < 5_000_000n;
+  const instantLocked = isInstant && vault.status === "locked";
+  const instantLowSol = isInstant && vault.status === "unlocked" && from.mint === SOL_MINT && balance !== null && balance < 5_000_000n;
   const tipReserve = mev.config.enabled && mev.tipLamports > 0 ? BigInt(mev.tipLamports) : 0n;
   const keepSol = KEEP + tipReserve;
   const choosing = openPanel === "slippage";
   const mevOpen = openPanel === "mev";
 
   const act = async () => {
+    if (vault.storageError && (isInstant || !address)) {
+      setVaultOpen(true);
+      return setStage({
+        at: "failed",
+        why: "Browser storage failed. Do not deposit funds until storage works or your encrypted backup is saved.",
+      });
+    }
+    if (vault.status === "legacy_unencrypted" && (isInstant || !address)) {
+      setVaultOpen(true);
+      return setStage({
+        at: "failed",
+        why: "Encrypt your legacy unencrypted Trade Wallet with a passcode before trading.",
+      });
+    }
+    if (instantLocked) {
+      setVaultOpen(true);
+      return setStage({
+        at: "failed",
+        why: "Trade Wallet is locked. Unlock it with your passcode to sign.",
+      });
+    }
     const user = address ?? (await connectWallet());
     if (!user || !address) return;
     if (instantLowSol) {
@@ -412,8 +447,8 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
         </dl>
       </details>
 
-      {address && (
-        <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-white/10 px-1 pt-2 text-[13.5px]">
+      <div className="mt-1 border-t border-white/10 px-1 pt-2 text-[13.5px]">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           {isInstant ? (
             <>
               <button
@@ -426,15 +461,41 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
                 <span>
                   <span className="font-semibold text-up">Instant</span>
                   <span className="mx-1 text-white/35">·</span>
-                  <span className="text-white/65 transition-colors group-hover/inst:text-white">0 popups</span>
+                  <span className="text-white/65 transition-colors group-hover/inst:text-white">
+                    {instantLocked ? "Locked" : "0 popups"}
+                  </span>
                 </span>
                 <CaretRight size={12} weight="bold" aria-hidden className="shrink-0 text-white/35 transition-transform group-hover/inst:translate-x-0.5 group-hover/inst:text-white/75" />
               </button>
               <span className="inline-flex items-center gap-1">
                 <button
                   type="button"
+                  onClick={() => setVaultOpen((cur) => !cur)}
+                  aria-expanded={vaultOpen}
+                  className="inline-flex h-7 items-center gap-1 px-1.5 font-semibold text-white/75 transition-colors hover:text-white"
+                >
+                  <Lock size={13} weight="bold" aria-hidden className="shrink-0" />
+                  <span>{vaultOpen ? "Hide vault" : instantLocked ? "Unlock" : "Vault"}</span>
+                </button>
+                {vault.status === "unlocked" && (
+                  <>
+                    <span aria-hidden className="text-white/20">·</span>
+                    <button
+                      type="button"
+                      disabled={busy(stage)}
+                      onClick={() => lockTradeWallet()}
+                      className="inline-flex h-7 items-center px-1.5 font-medium text-white/60 transition-colors hover:text-white disabled:pointer-events-none disabled:opacity-40"
+                    >
+                      Lock
+                    </button>
+                  </>
+                )}
+                <span aria-hidden className="text-white/20">·</span>
+                <button
+                  type="button"
+                  disabled={vault.storageError !== null}
                   onClick={() => openWalletDialog("fund")}
-                  className="inline-flex h-7 items-center px-1.5 font-semibold text-up transition-colors hover:text-white"
+                  className="inline-flex h-7 items-center px-1.5 font-semibold text-up transition-colors hover:text-white disabled:pointer-events-none disabled:opacity-40"
                 >
                   + Fund
                 </button>
@@ -458,33 +519,57 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
             </>
           ) : (
             <>
-              <span className="text-white/55">Wallet popup mode</span>
+              <span className="text-white/55">
+                {vault.status === "locked"
+                  ? "Encrypted vault locked"
+                  : vault.status === "legacy_unencrypted"
+                    ? "Unencrypted legacy wallet"
+                    : address
+                      ? "Wallet popup mode"
+                      : "Encrypted Trade Wallet"}
+              </span>
               <button
                 type="button"
                 disabled={busy(stage)}
                 onClick={() => {
                   settle();
-                  if (instantAddress) setWalletMode("instant");
-                  else openWalletDialog("instant");
+                  if (vault.status === "unlocked" && instantAddress) setWalletMode("instant");
+                  else setVaultOpen((cur) => !cur);
                 }}
+                aria-expanded={vaultOpen}
                 className="group inline-flex h-7 items-center gap-1 px-1.5 font-semibold text-up transition-colors hover:text-white disabled:pointer-events-none disabled:opacity-40"
               >
-                <Lightning size={13} weight="fill" aria-hidden className="shrink-0 text-up" />
-                <span>Enable 1-click</span>
+                {vault.status === "locked" ? (
+                  <Lock size={13} weight="bold" aria-hidden className="shrink-0 text-accent" />
+                ) : (
+                  <Lightning size={13} weight="fill" aria-hidden className="shrink-0 text-up" />
+                )}
+                <span>
+                  {vault.status === "locked"
+                    ? "Unlock 1-click"
+                    : vault.status === "legacy_unencrypted"
+                      ? "Encrypt wallet"
+                      : vaultOpen
+                        ? "Hide vault"
+                        : "Enable 1-click"}
+                </span>
                 <CaretRight size={12} weight="bold" aria-hidden className="shrink-0 transition-transform group-hover:translate-x-0.5" />
               </button>
             </>
           )}
         </div>
-      )}
+        <TradeWalletVault open={vaultOpen} onOpenChange={setVaultOpen} disabled={busy(stage)} />
+      </div>
 
       <Act
         stage={stage}
         onClick={() => void act()}
         done={got}
-        tone={instantLowSol ? "blood" : !units && stage?.at !== "done" ? "idle" : "blood"}
+        tone={instantLowSol || instantLocked ? "blood" : !units && stage?.at !== "done" ? "idle" : "blood"}
       >
-        {instantLowSol ? (
+        {instantLocked ? (
+          "Unlock Trade Wallet"
+        ) : instantLowSol ? (
           "Deposit SOL to trade"
         ) : stage?.at === "done" ? (
           "Swap again"

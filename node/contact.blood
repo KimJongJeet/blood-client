@@ -130,8 +130,16 @@ pub fn push_contact(mut out: std.bytes.Bytes, c: Contact) {
     out.push_u32_le(c.version.feature_set)
     push_varint(mut out, c.version.client.to_u64())
     if c.gossip is .Some(g) && c.tvu is .Some(t) {
-        push_varint(mut out, 1)
-        push_ip(mut out, g.ip())
+        let same_ip = g.ip() == t.ip()
+        let tvu_idx: u8 = if same_ip { 0 } else { 1 }
+        if same_ip {
+            push_varint(mut out, 1)
+            push_ip(mut out, g.ip())
+        } else {
+            push_varint(mut out, 2)
+            push_ip(mut out, g.ip())
+            push_ip(mut out, t.ip())
+        }
         push_varint(mut out, 2)
         let gp = g.port().to_u64()
         let tp = t.port().to_u64()
@@ -140,11 +148,11 @@ pub fn push_contact(mut out: std.bytes.Bytes, c: Contact) {
             out.push_byte(0)
             push_varint(mut out, gp)
             out.push_byte(SOCKET_TVU)
-            out.push_byte(0)
+            out.push_byte(tvu_idx)
             push_varint(mut out, tp - gp)
         } else {
             out.push_byte(SOCKET_TVU)
-            out.push_byte(0)
+            out.push_byte(tvu_idx)
             push_varint(mut out, tp)
             out.push_byte(SOCKET_GOSSIP)
             out.push_byte(0)
@@ -169,4 +177,39 @@ pub fn push_contact(mut out: std.bytes.Bytes, c: Contact) {
         push_varint(mut out, 0)
     }
     push_varint(mut out, 0)
+}
+
+test "ContactInfo V2 encodes SOCKET_GOSSIP (0) and SOCKET_TVU (10) with ascending port offsets for same and distinct IPs" {
+    assert SOCKET_GOSSIP == 0 && SOCKET_TVU == 10
+    let ip_a = std.sys.IpAddr.parse("198.51.100.10")?
+    let ip_b = std.sys.IpAddr.parse("198.51.100.20")?
+    let mask: u16 = (1u16 << SOCKET_GOSSIP) | (1u16 << SOCKET_TVU)
+
+    for (g_addr, t_addr) in [
+        (std.sys.SocketAddr.from_ip(ip_a, 8001), std.sys.SocketAddr.from_ip(ip_a, 8002)),
+        (std.sys.SocketAddr.from_ip(ip_a, 8900), std.sys.SocketAddr.from_ip(ip_a, 8002)),
+        (std.sys.SocketAddr.from_ip(ip_a, 8001), std.sys.SocketAddr.from_ip(ip_b, 8002)),
+    ] {
+        let want = Contact {
+            key: [0x2au8; 32]
+            wallclock: 1766730000123
+            outset: 1766720000000000
+            shred_version: 50093
+            version: Version { major: 0, minor: 1, patch: 0, stage: .Stable, commit: 0, feature_set: 0, client: CLIENT_ID }
+            gossip: .Some(g_addr)
+            repair: .None
+            door: .None
+            door_forward: .None
+            tvu: .Some(t_addr)
+            sockets: mask
+        }
+        let wire = std.bytes.Bytes.new()
+        push_contact(mut wire, want)
+        let r = std.bytes.Reader.new(wire)
+        let .Some(got) = read_contact(mut r) else { assert false; return }
+        assert r.is_empty()
+        assert got == want
+        assert got.has(SOCKET_GOSSIP) && got.has(SOCKET_TVU)
+        assert got.gossip == .Some(g_addr) && got.tvu == .Some(t_addr)
+    }
 }

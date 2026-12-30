@@ -1175,7 +1175,7 @@ function Tables({
                 type="button"
                 onClick={() => onTab(id)}
                 aria-pressed={active}
-                className={`relative inline-flex h-[28px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-1.5 text-[11.5px] font-semibold transition-colors 2xl:px-2 2xl:text-[12px] xl:h-full xl:rounded-none ${
+                className={`relative inline-flex h-[28px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-1.5 text-[12px] font-semibold transition-colors 2xl:px-2 xl:h-full xl:rounded-none ${
                   id === "trades" && showTape ? "xl:hidden" : ""
                 } ${
                   active
@@ -1197,7 +1197,7 @@ function Tables({
                   />
                 )}
                 {counts[id] != null && (
-                  <span className="ml-1 text-[10.5px] font-medium tabular-nums text-white/55 max-sm:hidden">
+                  <span className="ml-1 text-[12px] font-medium tabular-nums text-white/55 max-sm:hidden">
                     {many(counts[id])}
                   </span>
                 )}
@@ -1225,9 +1225,9 @@ function Tables({
                 ? pushEvents > 0
                   ? `Blood SVM live push stream active (${pushEvents} live ${pushEvents === 1 ? "event" : "events"} on this coin) · Open Blood RPC`
                   : "Blood SVM live push stream active · Open Blood RPC"
-                : "Open Blood RPC (0-RPC QUIC + WebSocket)"
+                : "Open Blood RPC (Direct QUIC + WebSocket)"
             }
-            className="hidden h-[26px] shrink-0 items-center gap-0.5 whitespace-nowrap rounded-[6px] px-1.5 text-[11px] font-medium tabular-nums text-white/65 transition-colors hover:bg-white/[0.06] hover:text-white xl:inline-flex"
+            className="hidden h-[26px] shrink-0 items-center gap-0.5 whitespace-nowrap rounded-[6px] px-1.5 text-[12px] font-medium tabular-nums text-white/65 transition-colors hover:bg-white/[0.06] hover:text-white xl:inline-flex"
           >
             <span className="hidden min-[1400px]:inline">
               {pushConnected ? (pushEvents > 0 ? `QUIC + WS · ${pushEvents}` : "QUIC + WS") : "RPC"}
@@ -1273,7 +1273,7 @@ function Tables({
                 ? "Move trades to bottom table for a wider chart"
                 : "Dock trades as a vertical live tape beside the chart"
             }
-            className={`hidden h-[26px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] border px-2 text-[11.5px] font-semibold transition-colors xl:inline-flex ${
+            className={`hidden h-[26px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] border px-2 text-[12px] font-semibold transition-colors xl:inline-flex ${
               showTape
                 ? "border-white/15 bg-white/[0.03] text-white/75 hover:border-white/30 hover:bg-white/[0.07] hover:text-white"
                 : "border-accent/55 bg-[#2b070c] text-white hover:border-accent"

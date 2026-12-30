@@ -700,19 +700,39 @@ fn prepare_and_persist_block(
 
     // 1. Parse all raw transactions on the isolated 2-thread tap-parse Rayon pool (never touching
     // the global Rayon pool used by concurrent RPC multi-get reads), preserving block `tx_index` order.
-    let parsed_all: Vec<(u32, Option<ParsedTx>, Vec<u8>)> = tap_parse_pool().install(|| {
-        block
-            .raw_txs
-            .into_par_iter()
-            .enumerate()
-            .map(|(idx, raw)| {
-                let parsed = parse_transaction(&raw, db.as_ref());
-                (idx as u32, parsed, raw)
-            })
-            .collect()
-    });
+    // Also resolve ALL static + v0 ALT account keys (including partial ALT resolution) in parallel.
+    let parsed_all: Vec<(u32, Option<ParsedTx>, Vec<u8>, Vec<[u8; 32]>, Vec<[u8; 32]>, Vec<[u8; 32]>)> =
+        tap_parse_pool().install(|| {
+            block
+                .raw_txs
+                .into_par_iter()
+                .enumerate()
+                .map(|(idx, raw)| {
+                    let parsed = parse_transaction(&raw, db.as_ref());
+                    let (indexed_keys, all_writable, unresolved_alts) = match &parsed {
+                        Some(p) if !p.is_vote_only() => {
+                            db.collect_all_indexed_keys_for_parsed_tx(p)
+                        }
+                        _ => (Vec::new(), Vec::new(), Vec::new()),
+                    };
+                    (
+                        idx as u32,
+                        parsed,
+                        raw,
+                        indexed_keys,
+                        all_writable,
+                        unresolved_alts,
+                    )
+                })
+                .collect()
+        });
 
     let mut stored_txs: Vec<StoredTx> = Vec::with_capacity(parsed_all.len() / 3 + 1);
+    let mut indexed_keys_per_tx: Vec<Vec<[u8; 32]>> = Vec::with_capacity(parsed_all.len() / 3 + 1);
+    let mut non_vote_writable_per_tx: Vec<Vec<[u8; 32]>> =
+        Vec::with_capacity(parsed_all.len() / 3 + 1);
+    let mut unresolved_alt_keys: Vec<[u8; 32]> = Vec::new();
+    let mut unresolved_alt_seen: HashSet<[u8; 32]> = HashSet::new();
     let mut signatures: Vec<String> = Vec::with_capacity(parsed_all.len() / 3 + 1);
     let mut non_vote_parsed: Vec<ParsedTx> = Vec::new();
     let mut vote_writable: Vec<[u8; 32]> = Vec::new();
@@ -722,12 +742,15 @@ fn prepare_and_persist_block(
         Vec::new()
     };
 
-    for (tx_index, maybe_parsed, raw) in parsed_all {
+    for (tx_index, maybe_parsed, raw, indexed_keys, all_writable, unresolved_alts) in parsed_all {
         let Some(parsed) = maybe_parsed else {
             continue;
         };
         if parsed.is_vote_only() {
             vote_writable.extend_from_slice(&parsed.writable);
+            if let Some(&fee_payer) = parsed.signers.first() {
+                vote_writable.push(fee_payer);
+            }
             if has_subs {
                 live_txs.push(LiveTxEvent {
                     signature: parsed.signatures[0],
@@ -740,6 +763,11 @@ fn prepare_and_persist_block(
             }
             continue;
         }
+        for alt_pk in unresolved_alts {
+            if unresolved_alt_seen.insert(alt_pk) {
+                unresolved_alt_keys.push(alt_pk);
+            }
+        }
         let sig = parsed.signatures[0];
         signatures.push(encode_signature(&sig));
         stored_txs.push(StoredTx {
@@ -750,20 +778,23 @@ fn prepare_and_persist_block(
             fee: parsed.fee,
             err: None,
             signers: parsed.signers.clone(),
-            writable: parsed.writable.clone(),
+            writable: all_writable.clone(),
             programs: parsed.programs.clone(),
             raw,
+            exec_verified: false,
         });
         if has_subs {
             live_txs.push(LiveTxEvent {
                 signature: sig,
                 slot,
                 err: None,
-                mentions: build_tx_mentions(&parsed),
+                mentions: indexed_keys.clone(),
                 logs: build_tx_logs(&parsed, None),
                 is_vote: false,
             });
         }
+        indexed_keys_per_tx.push(indexed_keys);
+        non_vote_writable_per_tx.push(all_writable);
         non_vote_parsed.push(parsed);
     }
 
@@ -817,8 +848,8 @@ fn prepare_and_persist_block(
         signatures,
     };
 
-    // 2. Atomically persist block + non-vote txs + addr_sigs.
-    db.put_block_and_txs(&stored_block, &stored_txs)?;
+    // 2. Atomically persist block + non-vote txs + full static/ALT addr_sigs.
+    db.put_block_and_txs_with_keys(&stored_block, &stored_txs, &indexed_keys_per_tx)?;
 
     let mut report = BlockProcessReport {
         slot,
@@ -834,8 +865,8 @@ fn prepare_and_persist_block(
     // 3. Account state maintenance: dirty-slot log while snapshot loads, live fast-path + stale once ready.
     if snapshot_active {
         let mut all_writable = Vec::new();
-        for tx in &non_vote_parsed {
-            all_writable.extend_from_slice(&tx.writable);
+        for wkeys in &non_vote_writable_per_tx {
+            all_writable.extend_from_slice(wkeys);
         }
         all_writable.extend_from_slice(&vote_writable);
         db.record_dirty_slot(slot, &all_writable)?;
@@ -845,11 +876,11 @@ fn prepare_and_persist_block(
         // issuing sequential per-key `db.get_account` lookups inside the transaction loop.
         let mut prefetch_seen: HashSet<[u8; 32]> = HashSet::new();
         let mut prefetch_keys: Vec<[u8; 32]> = Vec::new();
-        for parsed in &non_vote_parsed {
+        for (parsed, wkeys) in non_vote_parsed.iter().zip(non_vote_writable_per_tx.iter()) {
             if !is_fast_path_candidate_tx(parsed) {
                 continue;
             }
-            for &k in &parsed.writable {
+            for &k in wkeys {
                 if prefetch_seen.insert(k) {
                     prefetch_keys.push(k);
                 }
@@ -887,10 +918,10 @@ fn prepare_and_persist_block(
         let mut hot_stale: Vec<[u8; 32]> = Vec::new();
         let mut hot_stale_seen: HashSet<[u8; 32]> = HashSet::new();
 
-        for parsed in &non_vote_parsed {
-            let touches_poisoned = parsed.writable.iter().any(|k| poisoned.contains(k));
+        for (parsed, wkeys) in non_vote_parsed.iter().zip(non_vote_writable_per_tx.iter()) {
+            let touches_poisoned = wkeys.iter().any(|k| poisoned.contains(k));
             if touches_poisoned || !is_fast_path_candidate_tx(parsed) {
-                for &k in &parsed.writable {
+                for &k in wkeys {
                     overlay.remove(&k);
                     poisoned.insert(k);
                     if hot_stale_seen.insert(k) {
@@ -917,7 +948,7 @@ fn prepare_and_persist_block(
                     overlay.insert(k, acct);
                 }
             } else {
-                for &k in &parsed.writable {
+                for &k in wkeys {
                     overlay.remove(&k);
                     poisoned.insert(k);
                     if hot_stale_seen.insert(k) {
@@ -925,6 +956,11 @@ fn prepare_and_persist_block(
                     }
                 }
             }
+        }
+
+        // Prevent any vote-touched account from staying in fast-path overlay without stale marking.
+        for &vk in &vote_writable {
+            overlay.remove(&vk);
         }
 
         if !overlay.is_empty() {
@@ -940,7 +976,14 @@ fn prepare_and_persist_block(
         all_stale.extend_from_slice(&hot_stale);
         all_stale.extend_from_slice(&vote_writable);
         if !all_stale.is_empty() {
-            report.stale_marked = db.mark_stale_batch_if_older(&all_stale, slot)?;
+            report.stale_marked = db.mark_accounts_stale(&all_stale, slot)?;
+        }
+        // Queue any missing/unextended ALT accounts for Blood SVM hydration so future v0 txs
+        // resolve all lookup entries without marking read-only ALTs stale in `CF_ACCOUNTS`.
+        for alt_pk in unresolved_alt_keys {
+            if hot_stale_seen.insert(alt_pk) {
+                hot_stale.push(alt_pk);
+            }
         }
         report.hot_stale_keys = hot_stale;
     }
@@ -2354,7 +2397,8 @@ mod tests {
             encode_pubkey(&[0xEE; 32])
         );
 
-        // 3. logsNotification for alice (with accurate Solana-format transfer logs)
+        // 3. logsNotification for alice (synthetic invoke/success lines are stripped for unexecuted txs,
+        //    preserving decoded transfer instruction details without fabricating success lines)
         let alice_log = messages
             .iter()
             .find(|m| {
@@ -2368,24 +2412,17 @@ mod tests {
         let logs_arr = alice_log["params"]["result"]["value"]["logs"]
             .as_array()
             .unwrap();
-        assert_eq!(
-            logs_arr[0],
-            format!("Program {} invoke [1]", encode_pubkey(&SYSTEM_PROGRAM_ID))
-        );
-        assert_eq!(logs_arr[1], "Program log: Transfer: 1000000 lamports");
-        assert_eq!(
-            logs_arr[2],
-            format!("Program {} success", encode_pubkey(&SYSTEM_PROGRAM_ID))
-        );
+        assert_eq!(logs_arr, &[serde_json::json!("Program log: Transfer: 1000000 lamports")]);
 
-        // 4. logsNotification AllWithVotes receives all 3 txs (including vote tx)
+        // 4. logsNotification AllWithVotes receives non-empty sanitized log events (never fabricated
+        //    invoke/success-only events for unexecuted vote/DEX txs)
         let all_votes_logs: Vec<_> = messages
             .iter()
             .filter(|m| {
                 m["method"] == "logsNotification" && m["params"]["subscription"] == logs_votes_sub
             })
             .collect();
-        assert_eq!(all_votes_logs.len(), 3);
+        assert_eq!(all_votes_logs.len(), 1);
 
         // 5. One-shot signatureNotification fired for tx_ab
         let sig_msg = messages
@@ -2440,7 +2477,7 @@ mod tests {
             2_500_000
         );
 
-        assert!(hub.stats().notifications_sent >= 10);
+        assert!(hub.stats().notifications_sent >= 8);
     }
 
     fn build_tx_with_cu_price(
@@ -2719,7 +2756,7 @@ mod tests {
 
     #[tokio::test]
     async fn ordered_block_committer_preserves_strict_slot_order_without_blocking_early_batch() {
-        use crate::events::{Commitment, LogsFilter};
+        use crate::events::{Commitment, GrpcStreamEvent};
 
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
@@ -2743,9 +2780,10 @@ mod tests {
         db.set_snapshot_ready(1_000).unwrap();
 
         let (client_id, mut ws_rx) = hub.register_client().unwrap();
-        let _processed_sub = hub
-            .subscribe_logs_with_commitment(client_id, LogsFilter::All, Commitment::Processed)
+        let _processed_slot_sub = hub
+            .subscribe_slot_with_commitment(client_id, Commitment::Processed)
             .unwrap();
+        let mut grpc_rx = hub.subscribe_grpc();
 
         let (block_tx, committer_handle) = spawn_ordered_block_committer(BlockCommitterDeps {
             db: Arc::clone(&db),
@@ -2794,7 +2832,7 @@ mod tests {
         };
 
         // Enqueue all 3 blocks immediately via the bounded channel without blocking the caller,
-        // and simultaneously publish an EARLY_BATCH for slot 1004 before commits even finish.
+        // and simultaneously publish EARLY_SLOT + EARLY_BATCH for slot 1004 before commits finish.
         block_tx.send(b1).await.unwrap();
         block_tx.send(b2).await.unwrap();
         block_tx.send(b3).await.unwrap();
@@ -2802,15 +2840,40 @@ mod tests {
         let early_tx = make_xfer(0xC4, alice, bob, 100_000);
         let (early_events, _) = parse_early_batch_with_db(vec![early_tx], db.as_ref(), true, false);
         assert_eq!(early_events.len(), 1);
+        hub.publish_early_slot(1_004, 1_003);
         hub.publish_early_batch(1_004, &early_events);
 
-        // Processed WS notification for slot 1004 must be delivered immediately!
-        let early_raw = tokio::time::timeout(Duration::from_millis(200), ws_rx.recv())
-            .await
-            .expect("EARLY_BATCH notification should arrive immediately")
-            .expect("ws msg");
-        let early_json: serde_json::Value = serde_json::from_str(&early_raw).unwrap();
-        assert_eq!(early_json["params"]["result"]["context"]["slot"], 1_004u64);
+        // Processed EARLY_SLOT WS notification and EARLY_BATCH gRPC event for slot 1004 arrive immediately!
+        let mut saw_early_slot = false;
+        for _ in 0..8 {
+            let raw = tokio::time::timeout(Duration::from_millis(200), ws_rx.recv())
+                .await
+                .expect("EARLY_SLOT notification should arrive immediately")
+                .expect("ws msg");
+            let j: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if j["method"] == "slotNotification" && j["params"]["result"]["slot"] == 1_004u64 {
+                saw_early_slot = true;
+                break;
+            }
+        }
+        assert!(saw_early_slot, "expected immediate EARLY_SLOT notification for slot 1004");
+
+        let mut saw_early_batch = false;
+        for _ in 0..8 {
+            let ev = tokio::time::timeout(Duration::from_millis(200), grpc_rx.recv())
+                .await
+                .expect("EARLY_BATCH gRPC event should arrive immediately")
+                .expect("grpc msg");
+            if let GrpcStreamEvent::EarlyBatch { slot, txs } = ev.as_ref() {
+                if *slot == 1_004 {
+                    assert_eq!(txs.len(), 1);
+                    assert!(txs[0].logs.is_empty(), "early shred batch must not emit synthetic logs");
+                    saw_early_batch = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_early_batch, "expected immediate EARLY_BATCH gRPC event for slot 1004");
 
         // Drop sender and await committer drain to verify strict sequential commits.
         drop(block_tx);
@@ -2999,5 +3062,172 @@ mod tests {
         assert_eq!(status["metrics"]["totalCompressedTxs"], 1u64);
         assert_eq!(status["metrics"]["lightSystemTxs"], 1u64);
         assert_eq!(status["metrics"]["lastCompressedSlot"], 600_001u64);
+    }
+
+    #[test]
+    fn process_block_marks_unverified_indexes_v0_alt_mints_and_marks_post_snapshot_wallets_stale() {
+        use crate::types::ALT_PROGRAM_ID;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+
+        let payer = [0x11u8; 32];
+        let existing_sender = [0x12u8; 32];
+        let brand_new_wallet = [0x13u8; 32]; // ABSENT from snapshot!
+        let static_ro_pool = [0x14u8; 32];
+        let dex_prog = [0x15u8; 32];
+        let alt_present = [0x71u8; 32];
+        let alt_missing = [0x72u8; 32]; // Missing post-snapshot ALT
+        let alt_writable_vault = [0x81u8; 32];
+        let blood_mint = [0x82u8; 32]; // Readonly mint inside v0 ALT!
+
+        // Build valid ALT account containing [alt_writable_vault, blood_mint].
+        let mut alt_data = vec![0u8; 56 + 64];
+        alt_data[56..88].copy_from_slice(&alt_writable_vault);
+        alt_data[88..120].copy_from_slice(&blood_mint);
+
+        let mk_sol = |lamports: u64| StoredAccount {
+            slot: 1_000,
+            lamports,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+
+        db.bulk_put_snapshot_batch(&[
+            (payer, mk_sol(50_000_000)),
+            (existing_sender, mk_sol(20_000_000)),
+            (alt_writable_vault, mk_sol(99_000_000)),
+            (
+                alt_present,
+                StoredAccount {
+                    slot: 1_000,
+                    lamports: 1_500_000,
+                    owner: ALT_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: alt_data,
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(1_000).unwrap();
+
+        // Tx 0: v0 DEX swap using BOTH `alt_present` (vault writable + blood_mint readonly) AND
+        // `alt_missing` (simulating partial ALT resolution where solana.rs drops alt_readonly).
+        let swap_sig = [0xD1u8; 64];
+        let mut v0_swap = Vec::new();
+        v0_swap.push(1); // 1 signature
+        v0_swap.extend_from_slice(&swap_sig);
+        v0_swap.push(0x80); // v0 prefix
+        v0_swap.push(1); // num_required_signatures
+        v0_swap.push(0); // num_readonly_signed
+        v0_swap.push(2); // num_readonly_unsigned (static_ro_pool, dex_prog)
+        v0_swap.push(3); // 3 static keys
+        v0_swap.extend_from_slice(&payer);
+        v0_swap.extend_from_slice(&static_ro_pool);
+        v0_swap.extend_from_slice(&dex_prog);
+        v0_swap.extend_from_slice(&[0xAAu8; 32]); // recent blockhash
+        v0_swap.push(1); // 1 instruction
+        v0_swap.push(2); // program_id_index = dex_prog
+        v0_swap.push(4); // 4 accounts
+        v0_swap.push(0);
+        v0_swap.push(1);
+        v0_swap.push(3);
+        v0_swap.push(4);
+        v0_swap.push(2); // ix data len
+        v0_swap.extend_from_slice(&[0xCA, 0xFE]);
+        v0_swap.push(2); // 2 address table lookups
+        // Lookup 0: alt_present -> writable=[0: alt_writable_vault], readonly=[1: blood_mint]
+        v0_swap.extend_from_slice(&alt_present);
+        v0_swap.push(1);
+        v0_swap.push(0);
+        v0_swap.push(1);
+        v0_swap.push(1);
+        // Lookup 1: alt_missing -> writable=[], readonly=[0]
+        v0_swap.extend_from_slice(&alt_missing);
+        v0_swap.push(0);
+        v0_swap.push(1);
+        v0_swap.push(0);
+
+        // Tx 1: Legacy SOL transfer funding a brand-new post-snapshot wallet (`brand_new_wallet`).
+        let mut xfer = Vec::new();
+        xfer.extend_from_slice(&2u32.to_le_bytes());
+        xfer.extend_from_slice(&2_000_000u64.to_le_bytes());
+        let fund_new_sig = [0xD2u8; 64];
+        let tx_fund_new = build_simple_legacy_tx(
+            0xD2,
+            existing_sender,
+            brand_new_wallet,
+            SYSTEM_PROGRAM_ID,
+            &xfer,
+        );
+
+        let block = BtapBlock {
+            slot: 1_001,
+            parent_slot: 1_000,
+            block_time: 1_760_001_001,
+            blockhash: [0xBC; 32],
+            tx_count: 2,
+            raw_txs: vec![v0_swap, tx_fund_new],
+        };
+
+        let report = process_block(&db, block, false, None).unwrap();
+        assert_eq!(report.stored_txs, 2);
+
+        // 1. Unexecuted block txs MUST be stored with `exec_verified = false`.
+        let stored_swap = db.get_tx(&swap_sig).unwrap().unwrap();
+        assert!(!stored_swap.exec_verified);
+        let stored_fund = db.get_tx(&fund_new_sig).unwrap().unwrap();
+        assert!(!stored_fund.exec_verified);
+
+        // 2. ALL static + ALT-resolved keys (including readonly `$BLOOD` mint, static readonly pool,
+        //    ALT writable vault, signer, and program) MUST be indexed in `CF_ADDR_SIGS`!
+        for addr in [
+            payer,
+            static_ro_pool,
+            dex_prog,
+            alt_writable_vault,
+            blood_mint,
+        ] {
+            let sigs = db.get_signatures_for_address(&addr, 10, None, None).unwrap();
+            assert_eq!(
+                sigs.len(),
+                1,
+                "expected swap signature indexed for {:?}",
+                encode_pubkey(&addr)
+            );
+            assert_eq!(sigs[0].signature, swap_sig);
+        }
+
+        // Missing ALT table is queued in `hot_stale_keys` for background Blood SVM hydration.
+        assert!(report.hot_stale_keys.contains(&alt_missing));
+
+        // 3. Brand-new post-snapshot wallet MUST have a `stale = true, sure = false` marker row
+        //    so `rpc.rs` never falsely returns `0 SOL`, and existing writable accounts keep lamports
+        //    with `stale = true, sure = false`!
+        let new_wallet_acct = db
+            .get_account(&brand_new_wallet)
+            .unwrap()
+            .expect("brand-new post-snapshot wallet must get a stale marker row");
+        assert!(new_wallet_acct.stale);
+        assert!(!new_wallet_acct.sure);
+        assert_eq!(new_wallet_acct.slot, 1_001);
+
+        let vault_acct = db.get_account(&alt_writable_vault).unwrap().unwrap();
+        assert!(vault_acct.stale);
+        assert!(!vault_acct.sure);
+        assert_eq!(vault_acct.slot, 1_001);
+        assert_eq!(vault_acct.lamports, 99_000_000);
+
+        let payer_acct = db.get_account(&payer).unwrap().unwrap();
+        assert!(payer_acct.stale);
+        assert!(!payer_acct.sure);
+        assert_eq!(payer_acct.lamports, 50_000_000);
     }
 }

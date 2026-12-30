@@ -403,16 +403,16 @@ export function classifyRpcRequest(
   };
 }
 
-function applyJsonRpcId(target: Record<string, unknown>, id: JsonRpcId): void {
-  if (id === undefined) {
-    delete target.id;
-  } else {
-    target.id = id;
-  }
-}
-
 function isAsciiWs(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+function isHexDigit(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
 }
 
 function skipWsForward(s: string, index: number, limit: number): number {
@@ -452,6 +452,560 @@ function findJsonStringEnd(s: string, openQuoteIdx: number, limit: number): numb
   return -1;
 }
 
+function scanJsonStringStrict(s: string, openQuoteIdx: number, limit: number): number {
+  let i = openQuoteIdx + 1;
+  while (i < limit) {
+    const ch = s.charCodeAt(i);
+    if (ch === 0x22) {
+      return i;
+    }
+    if (ch < 0x20) {
+      return -1;
+    }
+    if (ch === 0x5c) {
+      if (i + 1 >= limit) {
+        return -1;
+      }
+      const esc = s.charCodeAt(i + 1);
+      if (esc === 0x75) {
+        // `\uXXXX`
+        if (
+          i + 5 >= limit ||
+          !isHexDigit(s.charCodeAt(i + 2)) ||
+          !isHexDigit(s.charCodeAt(i + 3)) ||
+          !isHexDigit(s.charCodeAt(i + 4)) ||
+          !isHexDigit(s.charCodeAt(i + 5))
+        ) {
+          return -1;
+        }
+        i += 6;
+        continue;
+      }
+      if (
+        esc === 0x22 ||
+        esc === 0x5c ||
+        esc === 0x2f ||
+        esc === 0x62 ||
+        esc === 0x66 ||
+        esc === 0x6e ||
+        esc === 0x72 ||
+        esc === 0x74
+      ) {
+        i += 2;
+        continue;
+      }
+      return -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function scanJsonNumberStrict(s: string, start: number, limit: number): number {
+  let i = start;
+  if (i < limit && s.charCodeAt(i) === 0x2d) {
+    i += 1;
+  }
+  if (i >= limit) {
+    return -1;
+  }
+  const first = s.charCodeAt(i);
+  if (first === 0x30) {
+    i += 1;
+  } else if (first >= 0x31 && first <= 0x39) {
+    i += 1;
+    while (i < limit) {
+      const c = s.charCodeAt(i);
+      if (c < 0x30 || c > 0x39) {
+        break;
+      }
+      i += 1;
+    }
+  } else {
+    return -1;
+  }
+  if (i < limit && s.charCodeAt(i) === 0x2e) {
+    i += 1;
+    if (i >= limit) {
+      return -1;
+    }
+    const fracFirst = s.charCodeAt(i);
+    if (fracFirst < 0x30 || fracFirst > 0x39) {
+      return -1;
+    }
+    i += 1;
+    while (i < limit) {
+      const c = s.charCodeAt(i);
+      if (c < 0x30 || c > 0x39) {
+        break;
+      }
+      i += 1;
+    }
+  }
+  if (i < limit) {
+    const exp = s.charCodeAt(i);
+    if (exp === 0x65 || exp === 0x45) {
+      i += 1;
+      if (i < limit) {
+        const sign = s.charCodeAt(i);
+        if (sign === 0x2b || sign === 0x2d) {
+          i += 1;
+        }
+      }
+      if (i >= limit) {
+        return -1;
+      }
+      const expFirst = s.charCodeAt(i);
+      if (expFirst < 0x30 || expFirst > 0x39) {
+        return -1;
+      }
+      i += 1;
+      while (i < limit) {
+        const c = s.charCodeAt(i);
+        if (c < 0x30 || c > 0x39) {
+          break;
+        }
+        i += 1;
+      }
+    }
+  }
+  return i;
+}
+
+/**
+ * Iterative RFC 8259 JSON value scanner. Advances past one complete JSON value
+ * (object, array, string, number, boolean, or null) without ever converting
+ * numeric literals to IEEE-754 doubles or allocating parsed JS objects.
+ */
+function scanJsonValueStrict(s: string, start: number, limit: number): number {
+  let pos = skipWsForward(s, start, limit);
+  if (pos >= limit) {
+    return -1;
+  }
+
+  // Container stack: 1 = array, 2 = object.
+  const containers: number[] = [];
+  let expectValue = true;
+
+  while (true) {
+    if (expectValue) {
+      pos = skipWsForward(s, pos, limit);
+      if (pos >= limit) {
+        return -1;
+      }
+      const ch = s.charCodeAt(pos);
+      if (ch === 0x7b) {
+        pos = skipWsForward(s, pos + 1, limit);
+        if (pos >= limit) {
+          return -1;
+        }
+        if (s.charCodeAt(pos) === 0x7d) {
+          pos += 1;
+          expectValue = false;
+          continue;
+        }
+        if (s.charCodeAt(pos) !== 0x22) {
+          return -1;
+        }
+        const keyEnd = scanJsonStringStrict(s, pos, limit);
+        if (keyEnd === -1) {
+          return -1;
+        }
+        const colonPos = skipWsForward(s, keyEnd + 1, limit);
+        if (colonPos >= limit || s.charCodeAt(colonPos) !== 0x3a) {
+          return -1;
+        }
+        containers.push(2);
+        pos = colonPos + 1;
+        expectValue = true;
+        continue;
+      }
+      if (ch === 0x5b) {
+        pos = skipWsForward(s, pos + 1, limit);
+        if (pos >= limit) {
+          return -1;
+        }
+        if (s.charCodeAt(pos) === 0x5d) {
+          pos += 1;
+          expectValue = false;
+          continue;
+        }
+        containers.push(1);
+        expectValue = true;
+        continue;
+      }
+      if (ch === 0x22) {
+        const strEnd = scanJsonStringStrict(s, pos, limit);
+        if (strEnd === -1) {
+          return -1;
+        }
+        pos = strEnd + 1;
+        expectValue = false;
+        continue;
+      }
+      if (ch === 0x74) {
+        if (!s.startsWith("true", pos)) {
+          return -1;
+        }
+        pos += 4;
+        expectValue = false;
+        continue;
+      }
+      if (ch === 0x66) {
+        if (!s.startsWith("false", pos)) {
+          return -1;
+        }
+        pos += 5;
+        expectValue = false;
+        continue;
+      }
+      if (ch === 0x6e) {
+        if (!s.startsWith("null", pos)) {
+          return -1;
+        }
+        pos += 4;
+        expectValue = false;
+        continue;
+      }
+      if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+        const numEnd = scanJsonNumberStrict(s, pos, limit);
+        if (numEnd === -1) {
+          return -1;
+        }
+        pos = numEnd;
+        expectValue = false;
+        continue;
+      }
+      return -1;
+    }
+
+    if (containers.length === 0) {
+      return pos;
+    }
+    pos = skipWsForward(s, pos, limit);
+    if (pos >= limit) {
+      return -1;
+    }
+    const top = containers[containers.length - 1];
+    const ch = s.charCodeAt(pos);
+    if (top === 1) {
+      if (ch === 0x5d) {
+        containers.pop();
+        pos += 1;
+        continue;
+      }
+      if (ch === 0x2c) {
+        pos += 1;
+        expectValue = true;
+        continue;
+      }
+      return -1;
+    }
+    if (ch === 0x7d) {
+      containers.pop();
+      pos += 1;
+      continue;
+    }
+    if (ch === 0x2c) {
+      pos = skipWsForward(s, pos + 1, limit);
+      if (pos >= limit || s.charCodeAt(pos) !== 0x22) {
+        return -1;
+      }
+      const keyEnd = scanJsonStringStrict(s, pos, limit);
+      if (keyEnd === -1) {
+        return -1;
+      }
+      const colonPos = skipWsForward(s, keyEnd + 1, limit);
+      if (colonPos >= limit || s.charCodeAt(colonPos) !== 0x3a) {
+        return -1;
+      }
+      pos = colonPos + 1;
+      expectValue = true;
+      continue;
+    }
+    return -1;
+  }
+}
+
+function isIdJsonKey(s: string, openQuoteIdx: number, closeQuoteIdx: number): boolean {
+  const contentLen = closeQuoteIdx - openQuoteIdx - 1;
+  if (contentLen === 2) {
+    return (
+      s.charCodeAt(openQuoteIdx + 1) === 0x69 &&
+      s.charCodeAt(openQuoteIdx + 2) === 0x64
+    );
+  }
+  // Only unicode-escaped forms like `\u0069d` or `\u0069\u0064` can decode to `"id"`.
+  if (contentLen < 2 || contentLen > 12) {
+    return false;
+  }
+  let hasEscape = false;
+  for (let i = openQuoteIdx + 1; i < closeQuoteIdx; i += 1) {
+    if (s.charCodeAt(i) === 0x5c) {
+      hasEscape = true;
+      break;
+    }
+  }
+  if (!hasEscape) {
+    return false;
+  }
+  let decoded = "";
+  let i = openQuoteIdx + 1;
+  while (i < closeQuoteIdx) {
+    const ch = s.charCodeAt(i);
+    if (ch === 0x5c) {
+      if (i + 5 >= closeQuoteIdx || s.charCodeAt(i + 1) !== 0x75) {
+        return false;
+      }
+      const cp = parseInt(s.slice(i + 2, i + 6), 16);
+      decoded += String.fromCharCode(cp);
+      i += 6;
+      continue;
+    }
+    decoded += s[i];
+    i += 1;
+  }
+  return decoded === "id";
+}
+
+interface RawObjectMember {
+  keyStart: number;
+  valStart: number;
+  valEnd: number;
+  isId: boolean;
+  prevCommaIdx: number;
+  nextCommaIdx: number;
+}
+
+type RawRewriteOutcome =
+  | { status: "invalid" }
+  | { status: "unchanged" }
+  | { status: "rewritten"; text: string };
+
+/**
+ * Rewrites ONLY the top-level `"id"` member of the JSON object slice `s[objStart..objEnd)`
+ * without parsing or re-serializing any other field. Preserves >53-bit `u64` integers
+ * (such as lamports, AMM reserves, and `u64::MAX`) byte-for-byte.
+ */
+function rewriteJsonObjectSliceRaw(
+  s: string,
+  objStart: number,
+  objEnd: number,
+  targetId: JsonRpcId,
+): RawRewriteOutcome {
+  const closeBrace = objEnd - 1;
+  if (
+    objStart >= closeBrace ||
+    s.charCodeAt(objStart) !== 0x7b ||
+    s.charCodeAt(closeBrace) !== 0x7d
+  ) {
+    return { status: "invalid" };
+  }
+
+  let pos = skipWsForward(s, objStart + 1, closeBrace);
+  if (pos === closeBrace) {
+    if (targetId === undefined) {
+      return { status: "unchanged" };
+    }
+    return { status: "rewritten", text: `{"id":${JSON.stringify(targetId)}}` };
+  }
+
+  const members: RawObjectMember[] = [];
+  const idIndices: number[] = [];
+  let prevCommaIdx = -1;
+
+  while (pos < closeBrace) {
+    if (s.charCodeAt(pos) !== 0x22) {
+      return { status: "invalid" };
+    }
+    const keyStart = pos;
+    const keyEnd = scanJsonStringStrict(s, keyStart, closeBrace);
+    if (keyEnd === -1) {
+      return { status: "invalid" };
+    }
+    const colonPos = skipWsForward(s, keyEnd + 1, closeBrace);
+    if (colonPos >= closeBrace || s.charCodeAt(colonPos) !== 0x3a) {
+      return { status: "invalid" };
+    }
+    const valStart = skipWsForward(s, colonPos + 1, closeBrace);
+    const valEnd = scanJsonValueStrict(s, valStart, closeBrace);
+    if (valEnd === -1) {
+      return { status: "invalid" };
+    }
+    const afterVal = skipWsForward(s, valEnd, objEnd);
+    const isId = isIdJsonKey(s, keyStart, keyEnd);
+
+    if (afterVal === closeBrace) {
+      if (isId) {
+        idIndices.push(members.length);
+      }
+      members.push({
+        keyStart,
+        valStart,
+        valEnd,
+        isId,
+        prevCommaIdx,
+        nextCommaIdx: -1,
+      });
+      pos = closeBrace;
+      break;
+    }
+
+    if (afterVal < closeBrace && s.charCodeAt(afterVal) === 0x2c) {
+      if (isId) {
+        idIndices.push(members.length);
+      }
+      members.push({
+        keyStart,
+        valStart,
+        valEnd,
+        isId,
+        prevCommaIdx,
+        nextCommaIdx: afterVal,
+      });
+      prevCommaIdx = afterVal;
+      pos = skipWsForward(s, afterVal + 1, closeBrace);
+      if (pos === closeBrace) {
+        // Trailing comma is invalid JSON.
+        return { status: "invalid" };
+      }
+      continue;
+    }
+
+    return { status: "invalid" };
+  }
+
+  if (targetId === undefined) {
+    if (idIndices.length === 0) {
+      return { status: "unchanged" };
+    }
+    if (idIndices.length === 1) {
+      const m = members[idIndices[0]];
+      if (m.prevCommaIdx !== -1) {
+        return {
+          status: "rewritten",
+          text: s.slice(objStart, m.prevCommaIdx) + s.slice(m.valEnd, objEnd),
+        };
+      }
+      if (m.nextCommaIdx !== -1) {
+        return {
+          status: "rewritten",
+          text: s.slice(objStart, m.keyStart) + s.slice(m.nextCommaIdx + 1, objEnd),
+        };
+      }
+      return { status: "rewritten", text: "{}" };
+    }
+    const kept: string[] = [];
+    for (let i = 0; i < members.length; i += 1) {
+      if (!members[i].isId) {
+        kept.push(s.slice(members[i].keyStart, members[i].valEnd));
+      }
+    }
+    return { status: "rewritten", text: `{${kept.join(",")}}` };
+  }
+
+  const serializedId = JSON.stringify(targetId);
+
+  if (idIndices.length === 0) {
+    const last = members[members.length - 1];
+    return {
+      status: "rewritten",
+      text: `${s.slice(objStart, last.valEnd)},"id":${serializedId}${s.slice(last.valEnd, objEnd)}`,
+    };
+  }
+
+  if (idIndices.length === 1) {
+    const m = members[idIndices[0]];
+    if (
+      m.valEnd - m.valStart === serializedId.length &&
+      s.startsWith(serializedId, m.valStart)
+    ) {
+      return { status: "unchanged" };
+    }
+    return {
+      status: "rewritten",
+      text: s.slice(objStart, m.valStart) + serializedId + s.slice(m.valEnd, objEnd),
+    };
+  }
+
+  const parts: string[] = [];
+  for (let i = 0; i < members.length; i += 1) {
+    if (!members[i].isId) {
+      parts.push(s.slice(members[i].keyStart, members[i].valEnd));
+    }
+  }
+  parts.push(`"id":${serializedId}`);
+  return { status: "rewritten", text: `{${parts.join(",")}}` };
+}
+
+function rewriteBatchJsonRpcIdsRaw(cachedBody: string, idList: JsonRpcId[]): string {
+  const len = cachedBody.length;
+  const start = skipWsForward(cachedBody, 0, len);
+  const endInclusive = skipWsBackward(cachedBody, len - 1, start);
+  if (
+    start >= endInclusive ||
+    cachedBody.charCodeAt(start) !== 0x5b || // '['
+    cachedBody.charCodeAt(endInclusive) !== 0x5d // ']'
+  ) {
+    return cachedBody;
+  }
+
+  let pos = skipWsForward(cachedBody, start + 1, endInclusive);
+  if (pos === endInclusive) {
+    return cachedBody;
+  }
+
+  const elements: Array<{ elemStart: number; elemEnd: number }> = [];
+  while (pos < endInclusive) {
+    const elemStart = pos;
+    const elemEnd = scanJsonValueStrict(cachedBody, elemStart, endInclusive);
+    if (elemEnd === -1) {
+      return cachedBody;
+    }
+    elements.push({ elemStart, elemEnd });
+    const afterElem = skipWsForward(cachedBody, elemEnd, endInclusive + 1);
+    if (afterElem === endInclusive) {
+      break;
+    }
+    if (afterElem < endInclusive && cachedBody.charCodeAt(afterElem) === 0x2c) {
+      pos = skipWsForward(cachedBody, afterElem + 1, endInclusive);
+      if (pos === endInclusive) {
+        return cachedBody;
+      }
+      continue;
+    }
+    return cachedBody;
+  }
+
+  let changed = false;
+  const chunks: string[] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < elements.length; i += 1) {
+    const { elemStart, elemEnd } = elements[i];
+    if (cachedBody.charCodeAt(elemStart) !== 0x7b) {
+      continue;
+    }
+    const outcome = rewriteJsonObjectSliceRaw(cachedBody, elemStart, elemEnd, idList[i]);
+    if (outcome.status === "invalid") {
+      return cachedBody;
+    }
+    if (outcome.status === "rewritten") {
+      if (!changed) {
+        changed = true;
+      }
+      chunks.push(cachedBody.slice(cursor, elemStart), outcome.text);
+      cursor = elemEnd;
+    }
+  }
+
+  if (!changed) {
+    return cachedBody;
+  }
+  chunks.push(cachedBody.slice(cursor));
+  return chunks.join("");
+}
+
 function findJsonScalarValueEnd(
   s: string,
   valStart: number,
@@ -489,8 +1043,9 @@ function findJsonScalarValueEnd(
  * O(1) top-level `"id"` splice for large single JSON-RPC 2.0 responses (>4 KiB).
  * Inspects only the leading top-level fields before `"result"` and the trailing
  * `,"id":<scalar>}` member so large payloads (e.g. 264 KB `getTokenAccountsByOwner`)
- * avoid full-tree `JSON.parse()` + `JSON.stringify()` on every hit/miss.
- * Returns `null` on any non-standard shape so callers fall back safely to `JSON.parse`.
+ * avoid scanning the entire response tree on every hit/miss.
+ * Returns `null` on non-standard shapes so callers fall back to `rewriteJsonObjectSliceRaw`
+ * (never `JSON.parse`).
  */
 function tryFastRewriteSingleId(cachedBody: string, targetId: JsonRpcId): string | null {
   const len = cachedBody.length;
@@ -618,47 +1173,48 @@ function tryFastRewriteSingleId(cachedBody: string, targetId: JsonRpcId): string
   return null;
 }
 
+/**
+ * Rewrites top-level JSON-RPC `"id"` field(s) across both single responses (all sizes)
+ * and batch response arrays purely on the raw JSON text.
+ * Never calls `JSON.parse`/`JSON.stringify` on response values, so >53-bit `u64` integers
+ * (lamports, AMM reserves, `u64::MAX`) and nested `"id"` keys inside `"result"` remain
+ * untouched byte-for-byte.
+ */
 export function rewriteJsonRpcIds(
   cachedBody: string,
   ids: JsonRpcId | JsonRpcId[],
   isBatch: boolean,
 ): string {
-  if (!isBatch && cachedBody.length > FAST_REWRITE_THRESHOLD_BYTES) {
-    const targetId: JsonRpcId = Array.isArray(ids) ? ids[0] : ids;
+  if (isBatch) {
+    const idList = Array.isArray(ids) ? ids : [ids];
+    return rewriteBatchJsonRpcIdsRaw(cachedBody, idList);
+  }
+
+  const targetId: JsonRpcId = Array.isArray(ids) ? ids[0] : ids;
+
+  // O(1) fast path for large standard single responses (>4 KiB).
+  if (cachedBody.length > FAST_REWRITE_THRESHOLD_BYTES) {
     const fast = tryFastRewriteSingleId(cachedBody, targetId);
     if (fast !== null) {
       return fast;
     }
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cachedBody);
-  } catch {
+  const len = cachedBody.length;
+  const start = skipWsForward(cachedBody, 0, len);
+  const endInclusive = skipWsBackward(cachedBody, len - 1, start);
+  if (start >= endInclusive) {
     return cachedBody;
   }
 
-  if (isBatch) {
-    if (!Array.isArray(parsed)) {
-      return cachedBody;
-    }
-    const idList = Array.isArray(ids) ? ids : [ids];
-    for (let i = 0; i < parsed.length; i++) {
-      const item = parsed[i];
-      if (isPlainObject(item)) {
-        applyJsonRpcId(item, idList[i]);
-      }
-    }
-    return JSON.stringify(parsed);
-  }
-
-  if (!isPlainObject(parsed)) {
+  const outcome = rewriteJsonObjectSliceRaw(cachedBody, start, endInclusive + 1, targetId);
+  if (outcome.status !== "rewritten") {
     return cachedBody;
   }
-
-  const targetId: JsonRpcId = Array.isArray(ids) ? ids[0] : ids;
-  applyJsonRpcId(parsed, targetId);
-  return JSON.stringify(parsed);
+  if (start === 0 && endInclusive + 1 === len) {
+    return outcome.text;
+  }
+  return cachedBody.slice(0, start) + outcome.text + cachedBody.slice(endInclusive + 1);
 }
 
 function inspectSingleResponseItem(item: Record<string, unknown>): {

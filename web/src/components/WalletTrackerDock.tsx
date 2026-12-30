@@ -245,7 +245,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                 <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-bone">
                   Wallet Tracker
                 </h2>
-                <span className={`font-mono text-[11px] font-medium tabular-nums ${statusTone}`}>
+                <span className={`font-mono text-[12px] font-medium tabular-nums ${statusTone}`}>
                   {statusText}
                 </span>
               </div>
@@ -277,7 +277,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                 <span>Live Feed</span>
                 {events.length > 0 && (
                   <span
-                    className={`font-mono text-[11px] font-medium tabular-nums ${
+                    className={`font-mono text-[12px] font-medium tabular-nums ${
                       tab === "feed" ? "text-accent" : "text-white/40"
                     }`}
                   >
@@ -301,7 +301,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                 <span>Wallets</span>
                 {wallets.length > 0 && (
                   <span
-                    className={`font-mono text-[11px] font-medium tabular-nums ${
+                    className={`font-mono text-[12px] font-medium tabular-nums ${
                       tab === "wallets" ? "text-accent" : "text-white/40"
                     }`}
                   >
@@ -340,7 +340,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                           <p className="text-[13px] font-medium text-bone">
                             {connected ? "Listening live on Geyser WS" : "Connecting to Blood Geyser WS…"}
                           </p>
-                          <p className="mt-1 font-mono text-[11.5px] tabular-nums text-white/45">
+                          <p className="mt-1 font-mono text-[12px] tabular-nums text-white/45">
                             Watching {count(wallets.length)}{" "}
                             {wallets.length === 1 ? "wallet" : "wallets"} · waiting for confirmed logs
                           </p>
@@ -365,7 +365,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                                 {ev.label}
                               </button>
                               <span
-                                className={`shrink-0 font-mono text-[11.5px] font-semibold ${actionTone(
+                                className={`shrink-0 font-mono text-[12px] font-semibold ${actionTone(
                                   ev.action,
                                   ev.ok,
                                 )}`}
@@ -373,12 +373,12 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                                 {ev.actionLabel}
                               </span>
                               {!ev.ok && (
-                                <span className="shrink-0 font-mono text-[10.5px] font-semibold text-down">
+                                <span className="shrink-0 font-mono text-[12px] font-semibold text-down">
                                   Fail
                                 </span>
                               )}
                             </div>
-                            <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums text-white/40">
+                            <div className="mt-0.5 flex items-center gap-2 font-mono text-[12px] tabular-nums text-white/40">
                               <span>{short(ev.wallet, 4)}</span>
                               {ev.slot > 0 && (
                                 <>
@@ -392,14 +392,14 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                           </div>
 
                           <div className="flex shrink-0 items-center gap-2">
-                            <span className="font-mono text-[11px] tabular-nums text-white/45">
+                            <span className="font-mono text-[12px] tabular-nums text-white/45">
                               {formatEventAge(ev.timestamp, now)}
                             </span>
                             <Way
                               href={`/explorer/tx/${ev.signature}`}
                               title={`Inspect transaction ${ev.signature}`}
                               aria-label={`Inspect transaction ${short(ev.signature, 6)}`}
-                              className="inline-flex h-6 items-center gap-0.5 rounded-[5px] border border-white/[0.1] bg-white/[0.02] px-1.5 font-mono text-[11px] text-white/70 transition-colors hover:border-white/25 hover:text-white"
+                              className="inline-flex h-6 items-center gap-0.5 rounded-[5px] border border-white/[0.1] bg-white/[0.02] px-1.5 font-mono text-[12px] text-white/70 transition-colors hover:border-white/25 hover:text-white"
                             >
                               <span>Tx</span>
                               <ArrowUpRight size={11} weight="bold" aria-hidden />
@@ -452,7 +452,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                       </div>
                     </div>
                     {formError && (
-                      <p role="alert" className="text-[11.5px] text-down">
+                      <p role="alert" className="text-[12px] text-down">
                         {formError}
                       </p>
                     )}
@@ -521,7 +521,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                                     </button>
                                   </div>
                                 )}
-                                <p className="truncate font-mono text-[11px] text-white/45" title={w.address}>
+                                <p className="truncate font-mono text-[12px] text-white/45" title={w.address}>
                                   {short(w.address, 6)}
                                 </p>
                               </div>
@@ -531,7 +531,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                                   type="button"
                                   onClick={() => handleInspect(w.address)}
                                   aria-label={`Open X-Ray for ${w.label}`}
-                                  className="inline-flex h-7 items-center gap-1 rounded-[6px] border border-white/[0.1] bg-white/[0.02] px-2 text-[11.5px] font-medium text-white/80 transition-colors hover:border-[#dc2626]/50 hover:bg-[#dc2626]/10 hover:text-white"
+                                  className="inline-flex h-7 items-center gap-1 rounded-[6px] border border-white/[0.1] bg-white/[0.02] px-2 text-[12px] font-medium text-white/80 transition-colors hover:border-[#dc2626]/50 hover:bg-[#dc2626]/10 hover:text-white"
                                 >
                                   <Scan size={12} weight="bold" aria-hidden />
                                   <span>X-Ray</span>
@@ -586,7 +586,7 @@ function LiveActivityToast({
       <span className="min-w-0 max-w-[110px] truncate text-[12.5px] font-semibold text-bone">
         {event.label}
       </span>
-      <span className={`shrink-0 font-mono text-[11.5px] font-semibold ${actionTone(event.action, event.ok)}`}>
+      <span className={`shrink-0 font-mono text-[12px] font-semibold ${actionTone(event.action, event.ok)}`}>
         {event.actionLabel}
       </span>
       <div className="flex shrink-0 items-center gap-1 border-l border-white/[0.08] pl-2">
@@ -596,7 +596,7 @@ function LiveActivityToast({
             onInspect(event.wallet);
             onDismiss();
           }}
-          className="inline-flex h-6 items-center gap-1 rounded-[5px] border border-white/[0.1] bg-white/[0.03] px-1.5 text-[11px] font-semibold text-white/85 transition-colors hover:border-[#dc2626]/60 hover:text-white"
+          className="inline-flex h-6 items-center gap-1 rounded-[5px] border border-white/[0.1] bg-white/[0.03] px-1.5 text-[12px] font-semibold text-white/85 transition-colors hover:border-[#dc2626]/60 hover:text-white"
         >
           <Scan size={11} weight="bold" aria-hidden />
           <span>X-Ray</span>
@@ -605,7 +605,7 @@ function LiveActivityToast({
           href={`/explorer/tx/${event.signature}`}
           onClick={onDismiss}
           aria-label={`View transaction ${short(event.signature, 6)}`}
-          className="inline-flex h-6 items-center gap-0.5 rounded-[5px] border border-white/[0.1] bg-white/[0.03] px-1.5 font-mono text-[11px] text-white/75 transition-colors hover:border-white/25 hover:text-white"
+          className="inline-flex h-6 items-center gap-0.5 rounded-[5px] border border-white/[0.1] bg-white/[0.03] px-1.5 font-mono text-[12px] text-white/75 transition-colors hover:border-white/25 hover:text-white"
         >
           <span>Tx</span>
           <ArrowUpRight size={11} weight="bold" aria-hidden />

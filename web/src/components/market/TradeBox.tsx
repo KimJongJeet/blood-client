@@ -702,7 +702,7 @@ export function TradeBox({
                       onClick={() => setWalletMode("external")}
                       title="Switch to external extension wallet"
                       aria-label="Switch to external extension wallet"
-                      className="inline-flex h-7 items-center whitespace-nowrap px-1 text-[11.5px] font-medium text-white/55 transition-colors hover:text-white focus-visible:outline-offset-1"
+                      className="inline-flex h-7 items-center whitespace-nowrap px-1 text-[12px] font-medium text-white/55 transition-colors hover:text-white focus-visible:outline-offset-1"
                     >
                       Ext
                     </button>
@@ -739,7 +739,7 @@ export function TradeBox({
       <div className={address ? "px-2.5 py-1.5" : "p-2.5"}>
         {/* Blood pixel-liquid amount input (~62px) */}
         <Glass share={bloodShare} seconds={flowing ? 2.4 : 0.7} className="[&>span]:!rounded-[10px] [&>div]:!px-3 [&>div]:!py-2">
-          <div className="flex h-4 items-center justify-between gap-2 text-[11.5px] leading-none">
+          <div className="flex h-4 items-center justify-between gap-2 text-[12px] leading-none">
             <span className="shrink-0 font-medium text-white/65">{side === "buy" ? "Pay" : "Sell"}</span>
             <div className="flex min-w-0 items-center gap-2 tabular-nums">
               {heldLabel !== null ? (
@@ -779,7 +779,7 @@ export function TradeBox({
               ) : from.mint === USDC_MINT ? (
                 <UsdcMark size={18} className="shrink-0" />
               ) : (
-                <TokenFace token={from} className="size-5 text-[11px]" />
+                <TokenFace token={from} className="size-5 text-[12px]" />
               )}
               <span className="max-w-[7ch] truncate">{from.symbol}</span>
             </span>
@@ -854,7 +854,7 @@ export function TradeBox({
                 onClick={pickMax}
                 disabled={balance === null || maxUsable <= 0n}
                 title={balance !== null ? `Use max usable ${from.symbol}` : "Connect wallet to use Max"}
-                className="h-7 rounded-[6px] border border-white/12 bg-well px-2 text-[11.5px] font-semibold text-white/75 transition-colors hover:border-white/30 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                className="h-7 rounded-[6px] border border-white/12 bg-well px-2 text-[12px] font-semibold text-white/75 transition-colors hover:border-white/30 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Max
               </button>
@@ -895,7 +895,7 @@ export function TradeBox({
         )}
 
         {/* Two crisp execution meta rows — zero truncated route copy on desktop or 390px mobile */}
-        <div className="mt-1.5 space-y-1.5 text-[11.5px]">
+        <div className="mt-1.5 space-y-1.5 text-[12px]">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0 flex-1">
               {say ? (
@@ -960,7 +960,7 @@ export function TradeBox({
               type="button"
               onClick={() => setOpenPanel((cur) => (cur === "fee" ? null : "fee"))}
               aria-expanded={feeOpen}
-              title={`Blood 0-RPC priority fee: ${PRIORITY_FEE_LABELS[feeTier]} (${priorityFeeMicroLamports.toLocaleString("en-US")} µL/CU · ${formatFeeSol(priorityFeeMicroLamports)} / 200k CU) · Click to change speed`}
+              title={`Blood-first priority fee: ${PRIORITY_FEE_LABELS[feeTier]} (${priorityFeeMicroLamports.toLocaleString("en-US")} µL/CU · ${formatFeeSol(priorityFeeMicroLamports)} / 200k CU) · Click to change speed`}
               className={`flex h-6 items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
                 feeOpen
                   ? "border-accent/60 bg-[#2a0b0f] text-white"
@@ -985,8 +985,8 @@ export function TradeBox({
               aria-pressed={mev.config.enabled}
               title={
                 mev.config.enabled
-                  ? `MEV Shield (Jito) active · ${formatTipSol(mev.config.tipSol)} SOL tip${mev.config.dryRun ? " · 0-RPC dry-run on" : ""} · Click to configure`
-                  : `MEV Shield (Jito) off${mev.config.dryRun ? " · 0-RPC dry-run on" : ""} · Click to configure`
+                  ? `MEV Shield (Jito) active · ${formatTipSol(mev.config.tipSol)} SOL tip${mev.config.dryRun ? " · local dry-run on" : ""} · Click to configure`
+                  : `MEV Shield (Jito) off${mev.config.dryRun ? " · local dry-run on" : ""} · Click to configure`
               }
               className={`ml-auto flex h-6 items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 font-semibold transition-colors ${
                 mev.config.enabled
@@ -1041,13 +1041,13 @@ export function TradeBox({
                       <span className="block truncate text-[12px] font-semibold leading-tight text-white">
                         MEV Shield (Jito)
                       </span>
-                      <span className="block truncate text-[10.5px] leading-tight text-white/55">
+                      <span className="block truncate text-[12px] leading-tight text-white/55">
                         Private bundle · 0% fee
                       </span>
                     </span>
                   </span>
                   <span
-                    className={`shrink-0 text-[11px] font-semibold uppercase tracking-wide ${
+                    className={`shrink-0 text-[12px] font-semibold uppercase tracking-wide ${
                       mev.config.enabled ? "text-up" : "text-white/45"
                     }`}
                   >
@@ -1057,7 +1057,7 @@ export function TradeBox({
 
                 {mev.config.enabled && (
                   <div>
-                    <div className="mb-1 flex items-center justify-between text-[11px] text-white/55">
+                    <div className="mb-1 flex items-center justify-between text-[12px] text-white/55">
                       <span>Jito tip</span>
                       <span className="tabular-nums text-white/75">{formatTipSol(mev.config.tipSol)} SOL</span>
                     </div>
@@ -1072,7 +1072,7 @@ export function TradeBox({
                             aria-pressed={active}
                             onClick={() => mev.setTipSol(preset)}
                             title={`Set Jito bundle tip to ${label} SOL`}
-                            className={`inline-flex h-7 min-w-0 items-center justify-center gap-0.5 rounded-[6px] border px-1 text-[11px] font-semibold tabular-nums transition-colors ${
+                            className={`inline-flex h-7 min-w-0 items-center justify-center gap-0.5 rounded-[6px] border px-1 text-[12px] font-semibold tabular-nums transition-colors ${
                               active
                                 ? "border-up/60 bg-[#0f1d16] text-up"
                                 : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
@@ -1100,14 +1100,14 @@ export function TradeBox({
                 >
                   <span className="min-w-0">
                     <span className="block truncate text-[12px] font-semibold leading-tight text-white">
-                      0-RPC Pre-Flight Dry-Run
+                      Local Pre-Flight Dry-Run
                     </span>
-                    <span className="block truncate text-[10.5px] leading-tight text-white/55">
+                    <span className="block truncate text-[12px] leading-tight text-white/55">
                       Local sBPF check before send
                     </span>
                   </span>
                   <span
-                    className={`shrink-0 text-[11px] font-semibold uppercase tracking-wide ${
+                    className={`shrink-0 text-[12px] font-semibold uppercase tracking-wide ${
                       mev.config.dryRun ? "text-accent" : "text-white/45"
                     }`}
                   >
@@ -1147,22 +1147,22 @@ export function TradeBox({
                             : "border-white/12 bg-well text-white/80 hover:border-accent/55 hover:bg-[#2a0b0f] hover:text-white"
                         }`}
                       >
-                        <span className="text-[11.5px] font-semibold leading-tight">
+                        <span className="text-[12px] font-semibold leading-tight">
                           {PRIORITY_FEE_LABELS[tier]}
                         </span>
-                        <span className={`mt-0.5 text-[10.5px] leading-none ${active ? "text-white/90" : "text-white/65"}`}>
+                        <span className={`mt-0.5 text-[12px] leading-none ${active ? "text-white/90" : "text-white/65"}`}>
                           {formatCompactFee(ul)} µL/CU
                         </span>
                       </button>
                     );
                   })}
                 </div>
-                <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-white/65">
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[12px] tabular-nums text-white/65">
                   <span
                     className="truncate"
-                    title={`${feeOracle.source === "rpc-fallback" ? "RPC fallback" : feeOracle.source === "blood-svm" ? "Blood SVM 0-RPC oracle" : "Default priority fee floor"} · Estimated priority fee for 200,000 CU`}
+                    title={`${feeOracle.source === "rpc-fallback" ? "RPC fallback" : feeOracle.source === "blood-svm" ? "Blood SVM fee oracle" : "Default priority fee floor"} · Estimated priority fee for 200,000 CU`}
                   >
-                    {feeOracle.source === "rpc-fallback" ? "RPC fallback" : "0-RPC oracle"} · ~{formatFeeSol(priorityFeeMicroLamports)}
+                    {feeOracle.source === "rpc-fallback" ? "RPC fallback" : feeOracle.source === "blood-svm" ? "Blood SVM oracle" : "Default fee floor"} · ~{formatFeeSol(priorityFeeMicroLamports)}
                   </span>
                   <Way
                     href="/rpc"
@@ -1203,7 +1203,7 @@ export function TradeBox({
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               className="overflow-hidden"
             >
-              <dl className="mt-1.5 grid gap-1 border-t border-white/[0.08] pt-1.5 text-[11.5px]">
+              <dl className="mt-1.5 grid gap-1 border-t border-white/[0.08] pt-1.5 text-[12px]">
                 {best && pay > 0 && (
                   <DetailLine name="Rate">
                     1 {from.symbol} ≈ {short(receive / (paid || pay))} {to.symbol}

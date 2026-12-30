@@ -66,7 +66,7 @@ export function Roadmap({ full = false }: { full?: boolean }) {
             >
               <div className="flex items-baseline gap-2 xl:flex-col xl:gap-0.5">
                 <span
-                  className={`shrink-0 font-mono text-[11.5px] font-semibold tabular-nums leading-none ${
+                  className={`shrink-0 font-mono text-[12px] font-semibold tabular-nums leading-none ${
                     done ? "text-up/90" : isFrontier ? "text-accent" : "text-white/55"
                   }`}
                 >
@@ -347,7 +347,8 @@ export function Roadmap({ full = false }: { full?: boolean }) {
             Inspect every shipped subsystem in code and live on mainnet
           </h2>
           <p className="mt-2 max-w-[66ch] text-[15px] leading-[1.58] text-white/70">
-            All seven shipped milestones run in production with zero third-party RPC or Jupiter dependencies.
+            All seven shipped milestones run in production on Blood-first NVMe state and direct P2P ingestion,
+            with automatic upstream fallback on cold or edge paths.
             Trace wire layouts and state internals in the documentation, benchmark endpoints live on Blood RPC,
             or audit the Blood and Rust source tree directly.
           </p>

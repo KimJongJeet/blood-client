@@ -791,7 +791,7 @@ function renderRaceProofCanvas(opts: {
   ctx.fillText("BLOOD CLIENT", padX + 18, 46);
   const brandW = ctx.measureText("BLOOD CLIENT").width;
 
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText("  ·  PRE-BLOCK TIME MACHINE  ·  LIVE WS ARRIVAL RACE", padX + 18 + brandW, 46);
 
@@ -809,7 +809,7 @@ function renderRaceProofCanvas(opts: {
   const routeLine = `Direct · ${BLOOD_WS_HOST}/ws · ${opts.filterLabel}`;
   ctx.fillText(truncateCanvasText(ctx, routeLine, 380), rightEdge, 50);
 
-  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.subtle;
   ctx.fillText(
     `${formatUtcTimestamp(new Date())} · ${opts.specEnabled ? "logs + spec" : "logsSubscribe"} · processed`,
@@ -880,7 +880,7 @@ function renderRaceProofCanvas(opts: {
   kpiCells.forEach((cell, i) => {
     const x = padX + colW * i + 20;
     ctx.textAlign = "left";
-    ctx.font = `600 11px ${fonts.mono}`;
+    ctx.font = `600 12px ${fonts.mono}`;
     ctx.fillStyle = PROOF_PALETTE.muted;
     ctx.fillText(cell.label, x, kpiY + 25);
 
@@ -888,7 +888,7 @@ function renderRaceProofCanvas(opts: {
     ctx.fillStyle = cell.color;
     ctx.fillText(truncateCanvasText(ctx, cell.value, colW - 36), x, kpiY + 63);
 
-    ctx.font = `500 11px ${fonts.mono}`;
+    ctx.font = `500 12px ${fonts.mono}`;
     ctx.fillStyle = PROOF_PALETTE.muted;
     ctx.fillText(truncateCanvasText(ctx, cell.sub, colW - 36), x, kpiY + 84);
   });
@@ -918,7 +918,7 @@ function renderRaceProofCanvas(opts: {
   const deltaRightX = rightEdge - 20;
 
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.font = `600 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.muted;
   ctx.fillText("TX SIGNATURE", sigX, tableY + 21);
   ctx.fillText("SLOT", slotX, tableY + 21);
@@ -957,7 +957,7 @@ function renderRaceProofCanvas(opts: {
     ctx.fillText(row.slot ? `#${count(row.slot)}` : "—", slotX, rowTop + 30);
 
     // Blood rail relative bar
-    ctx.font = `600 11.5px ${fonts.mono}`;
+    ctx.font = `600 12px ${fonts.mono}`;
     ctx.fillStyle = bloodOffset === 0 ? PROOF_PALETTE.up : PROOF_PALETTE.bone;
     ctx.fillText(
       bloodOffset === 0 ? "0.0 ms (first)" : `+${bloodOffset.toFixed(1)} ms`,
@@ -974,7 +974,7 @@ function renderRaceProofCanvas(opts: {
     ctx.fillRect(bloodBarX, rowTop + 30, bloodFill, 7);
 
     // Competitor rail relative bar
-    ctx.font = `600 11.5px ${fonts.mono}`;
+    ctx.font = `600 12px ${fonts.mono}`;
     ctx.fillStyle = peerOffset === 0 ? PROOF_PALETTE.warn : "rgba(247, 244, 243, 0.78)";
     ctx.fillText(
       peerOffset === 0 ? "0.0 ms (first)" : `+${peerOffset.toFixed(1)} ms`,
@@ -1005,7 +1005,7 @@ function renderRaceProofCanvas(opts: {
   // 5. Footer Bar
   const footerY = 642;
   ctx.textAlign = "left";
-  ctx.font = `500 11px ${fonts.mono}`;
+  ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.subtle;
   ctx.fillText(
     "Client-clock deltaMs = competitor - blood · Browser-direct WSS · EU Amsterdam vs leader geography",
@@ -1449,7 +1449,7 @@ export function RaceClient() {
       <ExplorerSection
         title="Browser-Direct WebSocket Race"
         right={
-          <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] tabular-nums">
+          <div className="flex flex-wrap items-center gap-3 font-mono text-[12px] tabular-nums">
             <span>
               <span className="text-white/50">Blood </span>
               <span className={`font-semibold ${bloodState.tone}`}>{bloodState.text}</span>
@@ -1485,7 +1485,7 @@ export function RaceClient() {
                         setCompetitorPreset(tab.key);
                         if (tab.key !== "custom") setCustomTouched(false);
                       }}
-                      className={`flex-1 whitespace-nowrap rounded-[6px] px-2.5 py-1.5 text-[11.5px] font-semibold transition-colors sm:flex-none sm:px-3 sm:py-1 sm:text-[12px] ${
+                      className={`flex-1 whitespace-nowrap rounded-[6px] px-2.5 py-1.5 text-[12px] font-semibold transition-colors sm:flex-none sm:px-3 sm:py-1 ${
                         selected ? "bg-well text-bone" : "text-white/60 hover:text-white/90"
                       }`}
                     >
@@ -1499,7 +1499,7 @@ export function RaceClient() {
               <div className="flex items-center gap-2">
                 <label
                   htmlFor="race-filter-select"
-                  className="shrink-0 font-mono text-[11.5px] text-white/55"
+                  className="shrink-0 font-mono text-[12px] text-white/55"
                 >
                   Filter
                 </label>
@@ -1521,7 +1521,7 @@ export function RaceClient() {
               </div>
 
               {/* Optional bloodSpecSubscribe toggle */}
-              <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-[11.5px] text-white/75 select-none">
+              <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-[12px] text-white/75 select-none">
                 <input
                   type="checkbox"
                   checked={useSpecSubscribe}
@@ -1654,7 +1654,7 @@ export function RaceClient() {
                     : "border-white/12 focus:border-accent/65"
                 }`}
               />
-              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[11.5px]">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[12px]">
                 <p className="font-mono text-white/55">
                   Opened directly from your browser — API keys stay in client RAM and are stripped to bare hostname in proofs and PNG exports.
                 </p>
@@ -1669,7 +1669,7 @@ export function RaceClient() {
 
           {/* Dual-Rail Active Endpoint Readout */}
           <div className="grid grid-cols-1 gap-px overflow-hidden rounded-[9px] border border-white/10 bg-white/10 sm:grid-cols-2">
-            <div className="min-w-0 bg-ink px-3.5 py-2.5 font-mono text-[11.5px]">
+            <div className="min-w-0 bg-ink px-3.5 py-2.5 font-mono text-[12px]">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-accent">Left Rail · Blood Client</span>
                 <span className="tabular-nums text-white/60">
@@ -1681,7 +1681,7 @@ export function RaceClient() {
               {bloodError && <p className="mt-0.5 truncate text-down">{bloodError}</p>}
             </div>
 
-            <div className="min-w-0 bg-ink px-3.5 py-2.5 font-mono text-[11.5px]">
+            <div className="min-w-0 bg-ink px-3.5 py-2.5 font-mono text-[12px]">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-white/80">
                   Right Rail · {displayCompShort}
@@ -1704,18 +1704,18 @@ export function RaceClient() {
           className="grid grid-cols-2 gap-px border-b border-white/10 bg-white/10 lg:grid-cols-4"
         >
           <div className="min-w-0 bg-panel px-4 py-3">
-            <dt className="text-[11.5px] font-medium text-white/60">Matched Txs</dt>
+            <dt className="text-[12px] font-medium text-white/60">Matched Txs</dt>
             <dd className="mt-1 font-mono text-[20px] font-bold leading-tight tabular-nums text-bone">
               {count(stats.matchedCount)}
             </dd>
-            <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-white/55">
+            <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/55">
               {stats.bloodWins}W · {stats.competitorWins}L · {stats.ties}T
             </p>
           </div>
 
           <div className="relative min-w-0 bg-panel px-4 py-3">
             <span aria-hidden className="absolute inset-x-0 top-0 h-[2px] bg-blood" />
-            <dt className="text-[11.5px] font-medium text-white/60">Median Lead (ms)</dt>
+            <dt className="text-[12px] font-medium text-white/60">Median Lead (ms)</dt>
             <dd
               className={`mt-1 font-mono text-[20px] font-bold leading-tight tabular-nums ${
                 stats.medianLeadMs === null
@@ -1729,13 +1729,13 @@ export function RaceClient() {
             >
               {formatSignedLead(stats.medianLeadMs)}
             </dd>
-            <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-white/55">
+            <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/55">
               Mean {formatSignedLead(stats.meanLeadMs)}
             </p>
           </div>
 
           <div className="min-w-0 bg-panel px-4 py-3">
-            <dt className="text-[11.5px] font-medium text-white/60">p95 Lead (ms)</dt>
+            <dt className="text-[12px] font-medium text-white/60">p95 Lead (ms)</dt>
             <dd
               className={`mt-1 font-mono text-[20px] font-bold leading-tight tabular-nums ${
                 stats.p95LeadMs === null
@@ -1747,13 +1747,13 @@ export function RaceClient() {
             >
               {formatSignedLead(stats.p95LeadMs)}
             </dd>
-            <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-white/55">
+            <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/55">
               p5 {formatSignedLead(stats.p5LeadMs)}
             </p>
           </div>
 
           <div className="min-w-0 bg-panel px-4 py-3">
-            <dt className="text-[11.5px] font-medium text-white/60">Blood Win Rate (%)</dt>
+            <dt className="text-[12px] font-medium text-white/60">Blood Win Rate (%)</dt>
             <dd
               className={`mt-1 font-mono text-[20px] font-bold leading-tight tabular-nums ${
                 stats.bloodWinRatePct === null
@@ -1765,7 +1765,7 @@ export function RaceClient() {
             >
               {stats.bloodWinRatePct !== null ? `${stats.bloodWinRatePct.toFixed(1)}%` : "—"}
             </dd>
-            <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-white/55">
+            <p className="mt-0.5 truncate font-mono text-[12px] tabular-nums text-white/55">
               vs {displayCompShort}
             </p>
           </div>
@@ -1777,7 +1777,7 @@ export function RaceClient() {
             <span className="text-white/65">
               Arrival delta oscilloscope (last {OSCILLOSCOPE_WINDOW} matched txs · above line = Blood first)
             </span>
-            <span className="font-mono text-[11.5px] tabular-nums text-bone">
+            <span className="font-mono text-[12px] tabular-nums text-bone">
               {activeWavePoint
                 ? `${short(activeWavePoint.signature, 5)} · ${formatSignedLead(activeWavePoint.deltaMs)}${
                     activeWavePoint.slot ? ` · #${count(activeWavePoint.slot)}` : ""
@@ -1852,7 +1852,7 @@ export function RaceClient() {
             })}
           </div>
 
-          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-white/50">
+          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[12px] tabular-nums text-white/50">
             <span>+{Math.round(scaleMaxMs)} ms Blood lead</span>
             <span>0.0 ms parity</span>
             <span>-{Math.round(scaleMaxMs)} ms {displayCompShort} lead</span>
@@ -1860,7 +1860,7 @@ export function RaceClient() {
         </div>
 
         {/* 4. Dual-Track Per-Transaction Arrival Breakdown (Last 20 Matched Mainnet Txs) */}
-        <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[11.5px] font-medium text-white/60 sm:grid sm:grid-cols-[152px_102px_minmax(0,1fr)_minmax(0,1fr)_94px] sm:items-center sm:gap-3">
+        <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[152px_102px_minmax(0,1fr)_minmax(0,1fr)_94px] sm:items-center sm:gap-3">
           <span>Signature</span>
           <span>Slot</span>
           <span>Blood WS (ms)</span>
@@ -1926,7 +1926,7 @@ export function RaceClient() {
 
                   {/* Blood Track Bar */}
                   <div className="mt-1.5 sm:mt-0">
-                    <div className="flex items-baseline justify-between gap-2 text-[11px]">
+                    <div className="flex items-baseline justify-between gap-2 text-[12px]">
                       <span className="text-white/55 sm:hidden">Blood</span>
                       <span className={bloodOffset === 0 ? "font-semibold text-up" : "text-bone"}>
                         {bloodOffset === 0
@@ -1948,7 +1948,7 @@ export function RaceClient() {
 
                   {/* Competitor Track Bar */}
                   <div className="mt-1.5 sm:mt-0">
-                    <div className="flex items-baseline justify-between gap-2 text-[11px]">
+                    <div className="flex items-baseline justify-between gap-2 text-[12px]">
                       <span className="truncate text-white/55 sm:hidden">{displayCompShort}</span>
                       <span
                         className={
@@ -1983,7 +1983,7 @@ export function RaceClient() {
         )}
 
         {/* 5. Honest Geographic & Methodology Transparency Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1.5 border-t border-white/10 bg-white/[0.02] px-4 py-2.5 text-[11.5px] leading-relaxed text-white/55">
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1.5 border-t border-white/10 bg-white/[0.02] px-4 py-2.5 text-[12px] leading-relaxed text-white/55">
           <p className="min-w-0 flex-1">
             <span className="font-mono font-semibold text-white/75">Geography &amp; Fairness:</span>{" "}
             Blood ingests shreds in <span className="font-mono text-bone">EU Amsterdam</span>. Active
@@ -1994,7 +1994,7 @@ export function RaceClient() {
           </p>
           <Link
             href="/shreds"
-            className="inline-flex shrink-0 items-center gap-1 font-mono text-[11.5px] text-accent transition-colors hover:text-white"
+            className="inline-flex shrink-0 items-center gap-1 font-mono text-[12px] text-accent transition-colors hover:text-white"
           >
             <span>ShredStream gRPC</span>
             <ArrowUpRight size={12} weight="bold" aria-hidden />

@@ -1,4 +1,4 @@
-// Pure Blood Explorer query classifier, program registry, and zero-RPC / RPC data parsers.
+// Pure Blood Explorer query classifier, program registry, and local-state / RPC data parsers.
 // Kept free of `server-only` and `@solana/web3.js` so Node unit tests import it directly.
 
 import { base58 } from "./base58.ts";
@@ -567,6 +567,20 @@ export function explorerKindName(code: number): ExplorerTxSummary["kind"] {
   }
 }
 
+export interface ExplorerLeaderSources {
+  /** Prophet `/v1/schedule`, `/state/schedule`, or `/schedule` JSON payload. */
+  schedule?: unknown;
+  /** Explicit slot -> base58 leader pubkey lookup map. */
+  slotLeaders?: ReadonlyMap<number, string> | Record<string, string>;
+  /** Optional `getSlotLeaders(startSlot, limit)` slice (`string[]` or JSON-RPC `{ result: string[] }`). */
+  slotLeadersRange?: { startSlot: number; leaders: unknown };
+}
+
+interface LeaderLookup {
+  bySlot: Map<number, string>;
+  byTurn: Map<number, string>;
+}
+
 interface LiveBlockMeta {
   slot: number;
   parent: number | null;
@@ -580,27 +594,192 @@ interface LiveBlockMeta {
   signatures: number | null;
 }
 
-function parseBadge(badge: unknown): { leader: string | null; leaderName: string | null } {
-  if (!Array.isArray(badge)) return { leader: null, leaderName: null };
-  const leader = isAddress(badge[1]) ? badge[1] : cleanText(badge[1], 64);
-  const clientCode = typeof badge[2] === "number" && Number.isFinite(badge[2]) ? badge[2] : null;
-  const leaderName = clientCode !== null ? clientName(clientCode) : null;
-  return { leader, leaderName };
+const SLOTS_PER_LEADER_TURN = 4;
+
+function cleanLeaderKey(value: unknown): string | null {
+  if (isNonSystemAddress(value)) return value;
+  return null;
 }
 
-function parseLiveBlocksMap(liveJson: unknown): Map<number, LiveBlockMeta> {
-  const out = new Map<number, LiveBlockMeta>();
-  const live = record(liveJson);
+function parseBadge(badge: unknown): { leader: string | null; leaderName: string | null } {
+  if (typeof badge === "string") {
+    return { leader: cleanLeaderKey(badge), leaderName: null };
+  }
+  if (Array.isArray(badge)) {
+    const leader = cleanLeaderKey(badge[1]) ?? cleanLeaderKey(badge[0]);
+    const clientCode = typeof badge[2] === "number" && Number.isFinite(badge[2]) ? badge[2] : null;
+    const leaderName = clientCode !== null && clientCode !== 65535 ? clientName(clientCode) : null;
+    return { leader, leaderName };
+  }
+  if (badge && typeof badge === "object") {
+    const obj = record(badge);
+    const leader =
+      cleanLeaderKey(obj.leader) ??
+      cleanLeaderKey(obj.who) ??
+      cleanLeaderKey(obj.pubkey) ??
+      cleanLeaderKey(obj.key) ??
+      cleanLeaderKey(obj.identity) ??
+      cleanLeaderKey(obj.validator) ??
+      cleanLeaderKey(obj.name);
+    const clientCode = typeof obj.client === "number" && Number.isFinite(obj.client) ? obj.client : null;
+    const explicitName = cleanText(obj.leaderName ?? obj.leader_name ?? obj.clientName ?? obj.client_name, 40);
+    const leaderName =
+      explicitName ?? (clientCode !== null && clientCode !== 65535 ? clientName(clientCode) : null);
+    return { leader, leaderName };
+  }
+  return { leader: null, leaderName: null };
+}
 
-  // `/live` emits `blocks` (Past[]); also accept `past` alias if provided by a caller.
-  const pastList = Array.isArray(live.blocks) ? live.blocks : Array.isArray(live.past) ? live.past : [];
-  for (const entry of pastList) {
-    if (!Array.isArray(entry)) continue;
+function addLeaderForSlot(lookup: LeaderLookup, slot: number | null, leader: string | null): void {
+  if (slot === null || slot <= 0 || !leader) return;
+  if (!lookup.bySlot.has(slot)) lookup.bySlot.set(slot, leader);
+  const turn = Math.floor(slot / SLOTS_PER_LEADER_TURN);
+  if (turn > 0 && !lookup.byTurn.has(turn)) lookup.byTurn.set(turn, leader);
+}
+
+/**
+ * Parses a Solana JSON-RPC `getSlotLeaders(startSlot, limit)` response (`{ result: string[] }`
+ * or raw `string[]`) into a `Map<slot, leaderPubkey>`.
+ */
+export function parseSlotLeadersRange(startSlot: number, raw: unknown): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!Number.isSafeInteger(startSlot) || startSlot <= 0 || raw == null) return out;
+  const arr = Array.isArray(raw) ? raw : Array.isArray(record(raw).result) ? (record(raw).result as unknown[]) : [];
+  for (let i = 0; i < arr.length; i++) {
+    const leader = cleanLeaderKey(arr[i]);
+    if (leader) out.set(startSlot + i, leader);
+  }
+  return out;
+}
+
+function extractScheduleLeaders(sources?: ExplorerLeaderSources): LeaderLookup {
+  const lookup: LeaderLookup = { bySlot: new Map(), byTurn: new Map() };
+  if (!sources) return lookup;
+
+  if (sources.slotLeaders instanceof Map) {
+    for (const [slot, value] of sources.slotLeaders) {
+      if (Number.isSafeInteger(slot) && slot > 0) {
+        addLeaderForSlot(lookup, slot, cleanLeaderKey(value));
+      }
+    }
+  } else if (sources.slotLeaders && typeof sources.slotLeaders === "object") {
+    for (const [slotKey, value] of Object.entries(sources.slotLeaders)) {
+      const slot = positiveInt(Number(slotKey));
+      addLeaderForSlot(lookup, slot, cleanLeaderKey(value));
+    }
+  }
+
+  if (sources.slotLeadersRange) {
+    const rangeMap = parseSlotLeadersRange(
+      sources.slotLeadersRange.startSlot,
+      sources.slotLeadersRange.leaders,
+    );
+    for (const [slot, leader] of rangeMap) {
+      addLeaderForSlot(lookup, slot, leader);
+    }
+  }
+
+  const schedRoot = record(sources.schedule);
+  const schedContainers = [schedRoot, record(schedRoot.schedule), record(schedRoot.result)];
+  for (const sched of schedContainers) {
+    if (Object.keys(sched).length === 0) continue;
+
+    // Prophet `/v1/schedule`, `/state/schedule`, `/schedule` turn arrays (`upcoming`, `turns`, `recent`, `slots`).
+    for (const key of ["upcoming", "turns", "recent", "slots"] as const) {
+      for (const item of list(sched[key])) {
+        if (Array.isArray(item)) {
+          const turnOrSlot = positiveInt(item[0]);
+          const leader = cleanLeaderKey(item[1]);
+          if (turnOrSlot !== null && leader) {
+            if (key === "slots") {
+              addLeaderForSlot(lookup, turnOrSlot, leader);
+            } else {
+              if (!lookup.byTurn.has(turnOrSlot)) lookup.byTurn.set(turnOrSlot, leader);
+              const baseSlot = turnOrSlot * SLOTS_PER_LEADER_TURN;
+              for (let off = 0; off < SLOTS_PER_LEADER_TURN; off++) {
+                if (!lookup.bySlot.has(baseSlot + off)) lookup.bySlot.set(baseSlot + off, leader);
+              }
+            }
+          }
+          continue;
+        }
+        if (item && typeof item === "object") {
+          const obj = record(item);
+          const { leader } = parseBadge(obj.leader ?? obj.who ?? obj.pubkey ?? obj.identity ?? obj.validator ?? obj);
+          if (!leader) continue;
+          const slot = positiveInt(obj.slot);
+          const turn = positiveInt(obj.turn) ?? (slot !== null ? Math.floor(slot / SLOTS_PER_LEADER_TURN) : null);
+          if (turn !== null && !lookup.byTurn.has(turn)) {
+            lookup.byTurn.set(turn, leader);
+          }
+          if (slot !== null) {
+            if (slot % SLOTS_PER_LEADER_TURN === 0 && (obj.turn !== undefined || key === "upcoming" || key === "turns")) {
+              for (let off = 0; off < SLOTS_PER_LEADER_TURN; off++) {
+                if (!lookup.bySlot.has(slot + off)) lookup.bySlot.set(slot + off, leader);
+              }
+            } else {
+              addLeaderForSlot(lookup, slot, leader);
+            }
+          } else if (turn !== null) {
+            const baseSlot = turn * SLOTS_PER_LEADER_TURN;
+            for (let off = 0; off < SLOTS_PER_LEADER_TURN; off++) {
+              if (!lookup.bySlot.has(baseSlot + off)) lookup.bySlot.set(baseSlot + off, leader);
+            }
+          }
+        }
+      }
+    }
+
+    // Direct slot -> leader map (`bySlot` or `leaders`).
+    for (const mapKey of ["bySlot", "leaders"] as const) {
+      const slotMap = record(sched[mapKey]);
+      for (const [slotStr, val] of Object.entries(slotMap)) {
+        const slot = positiveInt(Number(slotStr));
+        const { leader } = parseBadge(val);
+        addLeaderForSlot(lookup, slot, leader);
+      }
+    }
+  }
+
+  return lookup;
+}
+
+/**
+ * Populates missing `leader` fields on block rows using exact slot matches, Prophet schedule
+ * lookups, and same-4-slot Solana leader-turn propagation. Never overwrites an existing leader.
+ */
+export function applyLeaderFallbacks(
+  blocks: ExplorerBlockRow[],
+  sources?: ExplorerLeaderSources,
+): ExplorerBlockRow[] {
+  const lookup = extractScheduleLeaders(sources);
+
+  // Seed same-turn lookup from any blocks in the batch that already carry a verified leader.
+  for (const b of blocks) {
+    if (b.leader && isNonSystemAddress(b.leader)) {
+      const turn = Math.floor(b.slot / SLOTS_PER_LEADER_TURN);
+      if (turn > 0 && !lookup.byTurn.has(turn)) {
+        lookup.byTurn.set(turn, b.leader);
+      }
+    }
+  }
+
+  return blocks.map((b) => {
+    if (b.leader) return b;
+    const turn = Math.floor(b.slot / SLOTS_PER_LEADER_TURN);
+    const resolved = lookup.bySlot.get(b.slot) ?? lookup.byTurn.get(turn) ?? null;
+    return resolved ? { ...b, leader: resolved } : b;
+  });
+}
+
+function parseLiveBlockListEntry(entry: unknown): LiveBlockMeta | null {
+  if (Array.isArray(entry)) {
     const slot = positiveInt(entry[0]);
-    if (slot === null) continue;
-    const hash = cleanText(entry[1], 64);
+    if (slot === null) return null;
+    let hash = cleanText(entry[1], 64);
+    if (hash === SYSTEM_PROGRAM) hash = null;
     const { leader, leaderName } = parseBadge(entry[2]);
-    out.set(slot, {
+    return {
       slot,
       parent: positiveInt(entry[8]),
       at: toUnixMs(entry[6]),
@@ -611,29 +790,123 @@ function parseLiveBlocksMap(liveJson: unknown): Map<number, LiveBlockMeta> {
       leaderName,
       shreds: nonNegIntOrNull(entry[3]),
       signatures: nonNegIntOrNull(entry[5]),
-    });
+    };
   }
-
-  // Include the active passed table block if present and not already listed.
-  const table = record(live.block);
-  const tableSlot = positiveInt(table.slot);
-  if (tableSlot !== null && table.phase === "passed" && !out.has(tableSlot)) {
-    const { leader, leaderName } = parseBadge(table.leader);
-    out.set(tableSlot, {
-      slot: tableSlot,
-      parent: positiveInt(table.parent),
-      at: toUnixMs(table.made),
-      lateMs: nonNegIntOrNull(table.late),
-      txCount: nonNegIntOrNull(table.transactions),
-      hash: cleanText(table.id, 64),
-      leader,
+  if (entry && typeof entry === "object") {
+    const obj = record(entry);
+    const slot = positiveInt(obj.slot);
+    if (slot === null) return null;
+    let hash = cleanText(obj.hash ?? obj.blockhash ?? obj.id, 64);
+    if (hash === SYSTEM_PROGRAM) hash = null;
+    const badge = parseBadge(
+      obj.leader ?? obj.who ?? obj.validator ?? obj.leaderKey ?? obj.leader_pubkey ?? obj.badge,
+    );
+    const leaderName =
+      cleanText(obj.leaderName ?? obj.leader_name, 40) ?? badge.leaderName;
+    return {
+      slot,
+      parent: positiveInt(obj.parent ?? obj.parentSlot ?? obj.parent_slot),
+      at: toUnixMs(obj.at ?? obj.made ?? obj.made_ms ?? obj.blockTime ?? obj.block_time),
+      lateMs: nonNegIntOrNull(obj.lateMs ?? obj.late_ms ?? obj.late),
+      txCount: nonNegIntOrNull(obj.txCount ?? obj.tx_count ?? obj.transactions ?? obj.txs),
+      hash,
+      leader: badge.leader,
       leaderName,
-      shreds: null,
-      signatures: nonNegIntOrNull(table.signatures),
-    });
+      shreds: nonNegIntOrNull(obj.shreds),
+      signatures: nonNegIntOrNull(obj.signatures),
+    };
+  }
+  return null;
+}
+
+function parseLiveBlocksMap(liveJson: unknown): {
+  bySlot: Map<number, LiveBlockMeta>;
+  byTurn: Map<number, { leader: string; leaderName: string | null }>;
+} {
+  const bySlot = new Map<number, LiveBlockMeta>();
+  const byTurn = new Map<number, { leader: string; leaderName: string | null }>();
+  const root = record(liveJson);
+  const nested = record(root.live);
+  const containers = [root, nested];
+
+  const recordMeta = (meta: LiveBlockMeta, overwriteExisting: boolean) => {
+    const existing = bySlot.get(meta.slot);
+    if (!existing) {
+      bySlot.set(meta.slot, meta);
+    } else if (overwriteExisting || (!existing.leader && meta.leader)) {
+      bySlot.set(meta.slot, {
+        ...existing,
+        parent: existing.parent ?? meta.parent,
+        at: existing.at ?? meta.at,
+        lateMs: existing.lateMs ?? meta.lateMs,
+        txCount: existing.txCount ?? meta.txCount,
+        hash: existing.hash ?? meta.hash,
+        leader: existing.leader ?? meta.leader,
+        leaderName: existing.leaderName ?? meta.leaderName,
+        shreds: existing.shreds ?? meta.shreds,
+        signatures: existing.signatures ?? meta.signatures,
+      });
+    }
+    if (meta.leader) {
+      const turn = Math.floor(meta.slot / SLOTS_PER_LEADER_TURN);
+      if (turn > 0 && !byTurn.has(turn)) {
+        byTurn.set(turn, { leader: meta.leader, leaderName: meta.leaderName });
+      }
+    }
+  };
+
+  for (const src of containers) {
+    if (Object.keys(src).length === 0) continue;
+
+    // `/live` emits `blocks` (Past[]); also accept `past`, `recent`, and `recentBlocks` aliases.
+    for (const key of ["blocks", "past", "recent", "recentBlocks"] as const) {
+      if (!Array.isArray(src[key])) continue;
+      for (const entry of src[key] as unknown[]) {
+        const meta = parseLiveBlockListEntry(entry);
+        if (meta) recordMeta(meta, false);
+      }
+    }
+
+    // Include the active passed table block if present and not already listed.
+    const table = record(src.block);
+    const tableSlot = positiveInt(table.slot);
+    if (tableSlot !== null) {
+      const { leader, leaderName } = parseBadge(table.leader ?? table.who);
+      if (table.phase === "passed") {
+        let hash = cleanText(table.id ?? table.blockhash ?? table.hash, 64);
+        if (hash === SYSTEM_PROGRAM) hash = null;
+        recordMeta(
+          {
+            slot: tableSlot,
+            parent: positiveInt(table.parent ?? table.parentSlot),
+            at: toUnixMs(table.made ?? table.at),
+            lateMs: nonNegIntOrNull(table.late ?? table.lateMs),
+            txCount: nonNegIntOrNull(table.transactions ?? table.txCount),
+            hash,
+            leader,
+            leaderName,
+            shreds: null,
+            signatures: nonNegIntOrNull(table.signatures),
+          },
+          false,
+        );
+      } else if (leader) {
+        const turn = Math.floor(tableSlot / SLOTS_PER_LEADER_TURN);
+        if (turn > 0 && !byTurn.has(turn)) byTurn.set(turn, { leader, leaderName });
+      }
+
+      const heirSlot = positiveInt(table.heir);
+      const nextBadge = parseBadge(table.next);
+      if (heirSlot !== null && nextBadge.leader) {
+        const heirTurn = Math.floor(heirSlot / SLOTS_PER_LEADER_TURN);
+        if (heirTurn > 0 && !byTurn.has(heirTurn)) {
+          byTurn.set(heirTurn, { leader: nextBadge.leader, leaderName: nextBadge.leaderName });
+        }
+      }
+    }
   }
 
-  return out;
+  return { bySlot, byTurn };
 }
 
 function liveMetaToBlockRow(meta: LiveBlockMeta): ExplorerBlockRow {
@@ -659,7 +932,11 @@ function liveMetaToBlockRow(meta: LiveBlockMeta): ExplorerBlockRow {
   };
 }
 
-function parseSvmBlockRow(entry: unknown, liveMeta?: LiveBlockMeta): ExplorerBlockRow | null {
+function parseSvmBlockRow(
+  entry: unknown,
+  liveMeta?: LiveBlockMeta,
+  fallbackLeader?: { leader: string | null; leaderName: string | null },
+): ExplorerBlockRow | null {
   let slot: number | null = null;
   let parent: number | null = null;
   let at: number | null = null;
@@ -679,7 +956,7 @@ function parseSvmBlockRow(entry: unknown, liveMeta?: LiveBlockMeta): ExplorerBlo
   let signatures: number | null = null;
 
   if (Array.isArray(entry)) {
-    // Compact SVM tuple: [slot, parent, at, lateMs, txCount, ran, passed, execUs, births, swaps, fundings, maskedCount, hash?]
+    // Compact SVM tuple: [slot, parent, at, lateMs, txCount, ran, passed, execUs, births, swaps, fundings, maskedCount, hash?, leader?, leaderName?]
     slot = positiveInt(entry[0]);
     parent = positiveInt(entry[1]);
     at = toUnixMs(entry[2]);
@@ -694,6 +971,11 @@ function parseSvmBlockRow(entry: unknown, liveMeta?: LiveBlockMeta): ExplorerBlo
     maskedCount = nonNegInt(entry[11]);
     hash = cleanText(entry[12], 64);
     if (hash === SYSTEM_PROGRAM) hash = null;
+    if (entry.length > 13 && entry[13] != null) {
+      const badge = parseBadge(entry[13]);
+      leader = badge.leader;
+      leaderName = cleanText(entry[14], 40) ?? badge.leaderName;
+    }
   } else if (entry && typeof entry === "object") {
     const obj = record(entry);
     slot = positiveInt(obj.slot);
@@ -710,8 +992,9 @@ function parseSvmBlockRow(entry: unknown, liveMeta?: LiveBlockMeta): ExplorerBlo
     maskedCount = nonNegInt(obj.maskedCount ?? obj.masked_count ?? obj.masked);
     hash = cleanText(obj.hash ?? obj.blockhash ?? obj.id, 64);
     if (hash === SYSTEM_PROGRAM) hash = null;
-    leader = isAddress(obj.leader) ? obj.leader : cleanText(obj.leader, 64);
-    leaderName = cleanText(obj.leaderName ?? obj.leader_name, 40);
+    const badge = parseBadge(obj.leader ?? obj.who ?? obj.validator ?? obj.leaderKey ?? obj.leader_pubkey);
+    leader = badge.leader;
+    leaderName = cleanText(obj.leaderName ?? obj.leader_name, 40) ?? badge.leaderName;
     shreds = nonNegIntOrNull(obj.shreds);
     signatures = nonNegIntOrNull(obj.signatures);
   }
@@ -732,8 +1015,8 @@ function parseSvmBlockRow(entry: unknown, liveMeta?: LiveBlockMeta): ExplorerBlo
     fundings,
     maskedCount,
     hash: hash ?? liveMeta?.hash ?? null,
-    leader: leader ?? liveMeta?.leader ?? null,
-    leaderName: leaderName ?? liveMeta?.leaderName ?? null,
+    leader: leader ?? liveMeta?.leader ?? fallbackLeader?.leader ?? null,
+    leaderName: leaderName ?? liveMeta?.leaderName ?? fallbackLeader?.leaderName ?? null,
     shreds: shreds ?? liveMeta?.shreds ?? null,
     signatures: signatures ?? liveMeta?.signatures ?? null,
     source: "blood",
@@ -869,20 +1152,32 @@ function parseFundingEdge(entry: unknown, defaultFunder?: string): ExplorerFundi
 }
 
 /**
- * Parses and merges Blood SVM `/market/explorer/overview`, `/live`, and `/market/state` into
- * the Explorer overview snapshot with zero RPC calls.
+ * Parses and merges Blood SVM `/market/explorer/overview`, `/live`, `/market/state`, and optional
+ * Prophet schedule / `getSlotLeaders` sources into the Explorer overview snapshot at 0 external RPC.
  */
-export function parseSvmOverview(svmJson: unknown, liveJson: unknown, stateJson: unknown): ExplorerOverviewData {
+export function parseSvmOverview(
+  svmJson: unknown,
+  liveJson: unknown,
+  stateJson: unknown,
+  leaderSources?: ExplorerLeaderSources,
+): ExplorerOverviewData {
   const svm = record(svmJson);
-  const live = record(liveJson);
+  const liveRoot = record(liveJson);
+  const liveNested = record(liveRoot.live);
+  const live = Object.keys(liveNested).length > 0 ? { ...liveNested, ...liveRoot } : liveRoot;
   const state = record(stateJson);
 
-  const liveBySlot = parseLiveBlocksMap(liveJson);
+  const { bySlot: liveBySlot, byTurn: liveByTurn } = parseLiveBlocksMap(liveJson);
   const blockMap = new Map<number, ExplorerBlockRow>();
 
   for (const rawBlock of list(svm.blocks)) {
     const rawSlot = Array.isArray(rawBlock) ? positiveInt(rawBlock[0]) : positiveInt(record(rawBlock).slot);
-    const parsed = parseSvmBlockRow(rawBlock, rawSlot !== null ? liveBySlot.get(rawSlot) : undefined);
+    const liveMeta = rawSlot !== null ? liveBySlot.get(rawSlot) : undefined;
+    const turnMeta =
+      rawSlot !== null && !liveMeta?.leader
+        ? liveByTurn.get(Math.floor(rawSlot / SLOTS_PER_LEADER_TURN))
+        : undefined;
+    const parsed = parseSvmBlockRow(rawBlock, liveMeta, turnMeta);
     if (parsed) blockMap.set(parsed.slot, parsed);
   }
 
@@ -893,7 +1188,8 @@ export function parseSvmOverview(svmJson: unknown, liveJson: unknown, stateJson:
     }
   }
 
-  const blocks = [...blockMap.values()].sort((a, b) => b.slot - a.slot).slice(0, 64);
+  const sortedBlocks = [...blockMap.values()].sort((a, b) => b.slot - a.slot).slice(0, 64);
+  const blocks = applyLeaderFallbacks(sortedBlocks, leaderSources);
 
   const txs: ExplorerTxSummary[] = [];
   const seenSigs = new Set<string>();
@@ -920,6 +1216,7 @@ export function parseSvmOverview(svmJson: unknown, liveJson: unknown, stateJson:
   const at =
     Math.max(
       toUnixMs(live.at) ?? 0,
+      toUnixMs(liveNested.at) ?? 0,
       toUnixMs(svm.at) ?? 0,
       toUnixMs(state.at) ?? 0,
       blocks[0]?.at ?? 0,
@@ -927,6 +1224,7 @@ export function parseSvmOverview(svmJson: unknown, liveJson: unknown, stateJson:
 
   const slot = Math.max(
     positiveInt(live.slot) ?? 0,
+    positiveInt(liveNested.slot) ?? 0,
     positiveInt(svm.slot) ?? 0,
     positiveInt(state.slot) ?? 0,
     blocks[0]?.slot ?? 0,
@@ -943,9 +1241,9 @@ export function parseSvmOverview(svmJson: unknown, liveJson: unknown, stateJson:
     at,
     solPrice,
     slot,
-    passedBlocks: nonNegInt(live.passed ?? state.blocks ?? blocks.length),
-    missedBlocks: nonNegInt(live.missed),
-    nodes: nonNegInt(live.nodes),
+    passedBlocks: nonNegInt(live.passed ?? liveNested.passed ?? state.blocks ?? blocks.length),
+    missedBlocks: nonNegInt(live.missed ?? liveNested.missed),
+    nodes: nonNegInt(live.nodes ?? liveNested.nodes),
     svmReady,
     svmCoins: nonNegInt(state.coins ?? svm.coins ?? svm.svmCoins),
     svmTrades: nonNegInt(state.trades ?? svm.trades ?? svm.svmTrades),
@@ -958,19 +1256,28 @@ export function parseSvmOverview(svmJson: unknown, liveJson: unknown, stateJson:
 }
 
 /**
- * Parses a Blood SVM `/market/explorer/block/<slot>` payload and enriches it with `/live` metadata,
- * or falls back cleanly to `/live` alone when the slot is in the live passed ring.
+ * Parses a Blood SVM `/market/explorer/block/<slot>` payload and enriches it with `/live`
+ * and optional Prophet schedule metadata, or falls back cleanly to `/live` alone when the slot
+ * is in the live passed ring.
  */
-export function parseSvmBlock(slot: number, svmJson: unknown, liveJson: unknown): ExplorerBlockDetailData | null {
+export function parseSvmBlock(
+  slot: number,
+  svmJson: unknown,
+  liveJson: unknown,
+  leaderSources?: ExplorerLeaderSources,
+): ExplorerBlockDetailData | null {
   if (!Number.isSafeInteger(slot) || slot <= 0) return null;
 
-  const liveBySlot = parseLiveBlocksMap(liveJson);
+  const { bySlot: liveBySlot, byTurn: liveByTurn } = parseLiveBlocksMap(liveJson);
   const liveMeta = liveBySlot.get(slot);
+  const turnMeta = !liveMeta?.leader ? liveByTurn.get(Math.floor(slot / SLOTS_PER_LEADER_TURN)) : undefined;
 
   if (svmJson && typeof svmJson === "object" && !Array.isArray(svmJson)) {
     const page = record(svmJson);
     const blockSource = page.block && typeof page.block === "object" ? page.block : page;
-    const rawBlockObj = Array.isArray(blockSource) ? blockSource : { ...record(blockSource), slot: positiveInt(record(blockSource).slot) ?? slot };
+    const rawBlockObj = Array.isArray(blockSource)
+      ? blockSource
+      : { ...record(blockSource), slot: positiveInt(record(blockSource).slot) ?? slot };
     const hasBlockSignal =
       Array.isArray(blockSource) ||
       positiveInt(record(blockSource).slot) !== null ||
@@ -978,8 +1285,9 @@ export function parseSvmBlock(slot: number, svmJson: unknown, liveJson: unknown)
       nonNegIntOrNull(record(blockSource).txCount ?? record(blockSource).tx_count) !== null;
 
     if (hasBlockSignal) {
-      const block = parseSvmBlockRow(rawBlockObj, liveMeta);
-      if (block && block.slot === slot) {
+      const parsedBlock = parseSvmBlockRow(rawBlockObj, liveMeta, turnMeta);
+      if (parsedBlock && parsedBlock.slot === slot) {
+        const [block] = applyLeaderFallbacks([parsedBlock], leaderSources);
         const txs: ExplorerTxSummary[] = [];
         const seen = new Set<string>();
         for (const rawTx of list(page.txs)) {
@@ -994,8 +1302,9 @@ export function parseSvmBlock(slot: number, svmJson: unknown, liveJson: unknown)
   }
 
   if (liveMeta) {
+    const [block] = applyLeaderFallbacks([liveMetaToBlockRow(liveMeta)], leaderSources);
     return {
-      block: liveMetaToBlockRow(liveMeta),
+      block,
       txs: [],
     };
   }
@@ -1382,9 +1691,14 @@ export function parseRpcTx(sig: string, rpcTx: unknown): ExplorerTxDetailData | 
 
 /**
  * Parses a Solana JSON-RPC `getBlock` (`jsonParsed`, `transactionDetails: "full"`) response into
- * `ExplorerBlockDetailData`.
+ * `ExplorerBlockDetailData`, extracting the block leader from `rewards` (`rewardType: "Fee"`)
+ * or optional Prophet schedule sources when present.
  */
-export function parseRpcBlock(slot: number, rpcBlock: unknown): ExplorerBlockDetailData | null {
+export function parseRpcBlock(
+  slot: number,
+  rpcBlock: unknown,
+  leaderSources?: ExplorerLeaderSources,
+): ExplorerBlockDetailData | null {
   if (!Number.isSafeInteger(slot) || slot <= 0) return null;
   if (!rpcBlock || typeof rpcBlock !== "object" || Array.isArray(rpcBlock)) return null;
 
@@ -1395,6 +1709,22 @@ export function parseRpcBlock(slot: number, rpcBlock: unknown): ExplorerBlockDet
 
   const parent = positiveInt(raw.parentSlot);
   const at = toUnixMs(raw.blockTime);
+
+  // Extract block leader from explicit fields or `rewards` (`rewardType: "Fee"`).
+  let leader = parseBadge(raw.leader ?? raw.who ?? raw.validator).leader;
+  if (!leader) {
+    for (const entry of list(raw.rewards)) {
+      const r = record(entry);
+      const rewardType = typeof r.rewardType === "string" ? r.rewardType.trim().toLowerCase() : "";
+      if (rewardType === "fee") {
+        const candidate = cleanLeaderKey(r.pubkey);
+        if (candidate) {
+          leader = candidate;
+          break;
+        }
+      }
+    }
+  }
 
   let passed = 0;
   let births = 0;
@@ -1449,27 +1779,34 @@ export function parseRpcBlock(slot: number, rpcBlock: unknown): ExplorerBlockDet
 
   const txs = interesting.length >= 160 ? interesting : [...interesting, ...other].slice(0, 160);
 
+  const [block] = applyLeaderFallbacks(
+    [
+      {
+        slot,
+        parent,
+        at,
+        lateMs: null,
+        txCount: rawTxs.length,
+        ran: null,
+        passed,
+        execUs: null,
+        births,
+        swaps,
+        fundings,
+        maskedCount: 0,
+        hash,
+        leader,
+        leaderName: null,
+        shreds: null,
+        signatures: signatures > 0 ? signatures : null,
+        source: "rpc",
+      },
+    ],
+    leaderSources,
+  );
+
   return {
-    block: {
-      slot,
-      parent,
-      at,
-      lateMs: null,
-      txCount: rawTxs.length,
-      ran: null,
-      passed,
-      execUs: null,
-      births,
-      swaps,
-      fundings,
-      maskedCount: 0,
-      hash,
-      leader: null,
-      leaderName: null,
-      shreds: null,
-      signatures: signatures > 0 ? signatures : null,
-      source: "rpc",
-    },
+    block,
     txs,
   };
 }
@@ -2710,13 +3047,14 @@ function decodeRawSolanaTx(rawBase64: string): DecodedRawSolanaTx | null {
 
 /**
  * Parses Level 3 Blood State NVMe `GET /state/block/<slot>` JSON into `ExplorerBlockDetailData`
- * at 0 RPC, enriching leader/shred metadata from `/live` when available.
+ * at 0 external RPC, enriching leader/shred metadata from `/live` and Prophet schedules when available.
  * Returns `null` when `stateJson` is null, malformed, or does not represent a valid block for `slot`.
  */
 export function parseStateBlockDetail(
   slot: number,
   stateJson: unknown,
   liveJson?: unknown,
+  leaderSources?: ExplorerLeaderSources,
 ): ExplorerBlockDetailData | null {
   if (!Number.isSafeInteger(slot) || slot <= 0) return null;
   if (!stateJson || typeof stateJson !== "object" || Array.isArray(stateJson)) return null;
@@ -2727,7 +3065,13 @@ export function parseStateBlockDetail(
   const parsedSlot = positiveInt(obj.slot);
   if (parsedSlot === null || parsedSlot !== slot) return null;
 
-  const liveMeta = liveJson ? parseLiveBlocksMap(liveJson).get(slot) : undefined;
+  const liveMaps = liveJson ? parseLiveBlocksMap(liveJson) : null;
+  const liveMeta = liveMaps?.bySlot.get(slot);
+  const turnMeta =
+    !liveMeta?.leader && liveMaps
+      ? liveMaps.byTurn.get(Math.floor(slot / SLOTS_PER_LEADER_TURN))
+      : undefined;
+  const stateBadge = parseBadge(obj.leader ?? obj.who ?? obj.validator ?? obj.leaderKey);
 
   let hash = cleanText(obj.blockhash ?? obj.hash, 64);
   if (hash === SYSTEM_PROGRAM) hash = null;
@@ -2787,27 +3131,39 @@ export function parseStateBlockDetail(
   const txCount = nonNegIntOrNull(obj.txCount ?? obj.tx_count) ?? liveMeta?.txCount ?? totalValidSigs;
   const signatures = liveMeta?.signatures ?? (totalValidSigs > 0 ? totalValidSigs : null);
 
+  const [block] = applyLeaderFallbacks(
+    [
+      {
+        slot,
+        parent,
+        at,
+        lateMs: liveMeta?.lateMs ?? null,
+        txCount,
+        ran: null,
+        passed: null,
+        execUs: null,
+        births: 0,
+        swaps: 0,
+        fundings: 0,
+        maskedCount: 0,
+        hash,
+        leader: stateBadge.leader ?? liveMeta?.leader ?? turnMeta?.leader ?? null,
+        leaderName:
+          cleanText(obj.leaderName ?? obj.leader_name, 40) ??
+          stateBadge.leaderName ??
+          liveMeta?.leaderName ??
+          turnMeta?.leaderName ??
+          null,
+        shreds: liveMeta?.shreds ?? null,
+        signatures,
+        source: "blood",
+      },
+    ],
+    leaderSources,
+  );
+
   return {
-    block: {
-      slot,
-      parent,
-      at,
-      lateMs: liveMeta?.lateMs ?? null,
-      txCount,
-      ran: null,
-      passed: null,
-      execUs: null,
-      births: 0,
-      swaps: 0,
-      fundings: 0,
-      maskedCount: 0,
-      hash,
-      leader: liveMeta?.leader ?? null,
-      leaderName: liveMeta?.leaderName ?? null,
-      shreds: liveMeta?.shreds ?? null,
-      signatures,
-      source: "blood",
-    },
+    block,
     txs,
   };
 }

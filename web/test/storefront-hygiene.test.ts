@@ -59,13 +59,13 @@ function findLeakedIpv4(source: string): string[] {
 // 1. Homepage Hero (`Scene.tsx`) Storefront CTAs
 // ---------------------------------------------------------------------------
 
-test('Scene.tsx links primary CTAs to /rpc and /screener (not "Read the docs" or "Explore nodes") and keeps "Every block. No RPC." + SwapCard', () => {
+test('Scene.tsx links primary CTAs to /rpc and /screener (not "Read the docs" or "Explore nodes") and keeps "Every block. Verified." + SwapCard', () => {
   const src = readWebFile("src/components/Scene.tsx");
   const code = stripComments(src);
 
   assert.ok(
-    code.includes("Every block. No RPC."),
-    'Scene.tsx must keep the "Every block. No RPC." headline',
+    code.includes("Every block. Verified."),
+    'Scene.tsx must keep the "Every block. Verified." headline',
   );
   assert.match(
     code,
@@ -276,7 +276,7 @@ test("RpcWorkbench.tsx keeps RpcBenchmark below the playground and preserves Wav
   );
 
   // Wave B + Wave 1–3 polish + sharpened 3rd KPI invariants
-  assert.ok(code.includes("48 RPC · 7 WS"), 'RpcWorkbench.tsx must preserve "48 RPC · 7 WS"');
+  assert.ok(code.includes("70+ RPC · 7 WS"), 'RpcWorkbench.tsx must preserve "70+ RPC · 7 WS"');
   assert.ok(code.includes("JSON-RPC 2.0"), 'RpcWorkbench.tsx must preserve "JSON-RPC 2.0"');
   assert.ok(code.includes("FEE_BAR_SLOTS = 30"), "RpcWorkbench.tsx must preserve 30-bar priority fee chart");
   assert.ok(code.includes("SVM Local State"), 'RpcWorkbench.tsx must render "SVM Local State" KPI');

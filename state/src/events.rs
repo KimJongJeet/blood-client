@@ -8,8 +8,7 @@
 use crate::solana::count_bincode_entries_and_txs;
 use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame};
 use crate::types::{
-    decode_signature, encode_pubkey, encode_signature, parse_token_account_meta,
-    COMPUTE_BUDGET_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, VOTE_PROGRAM_ID,
+    encode_pubkey, encode_signature, parse_token_account_meta, TOKEN_PROGRAM_TAG_2022,
 };
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
@@ -1417,6 +1416,10 @@ impl SubscriptionHub {
                     let mut matched: Vec<(u64, u64)> = Vec::new();
                     let mut seen_subs: HashSet<u64> = HashSet::new();
                     for tx in &live_txs {
+                        let real_logs = sanitize_execution_logs(&tx.logs);
+                        if real_logs.is_empty() {
+                            continue;
+                        }
                         matched.clear();
                         seen_subs.clear();
 
@@ -1452,7 +1455,7 @@ impl SubscriptionHub {
                             "value": {
                                 "signature": encode_signature(&tx.signature),
                                 "err": err_to_json(tx.err.as_deref()),
-                                "logs": &tx.logs,
+                                "logs": real_logs,
                             }
                         })
                         .to_string();
@@ -2012,197 +2015,30 @@ impl SubscriptionHub {
         }
     }
 
-    /// Delivers BTAP v2 `EARLY_BATCH` transaction notifications (`logsNotification`, one-shot
-    /// `signatureNotification`, and Yellowstone gRPC `PROCESSED` stream) without touching RocksDB.
+    /// Forwards BTAP v2 `EARLY_BATCH` raw shred transaction metadata to Yellowstone gRPC
+    /// subscribers (with all synthetic/fabricated logs stripped).
+    ///
+    /// Unexecuted shred transactions NEVER emit fabricated `logsNotification` or unverified
+    /// `err: null` `signatureNotification` frames to WebSocket clients; genuine `Commitment::Processed`
+    /// execution logs and verdicts are delivered via `publish_spec_delta` once Blood SVM executes them.
     pub fn publish_early_batch(&self, slot: u64, events: &[EarlyTxEvent]) {
         if events.is_empty() {
             return;
         }
         if self.grpc_tx.receiver_count() > 0 {
+            let sanitized: Vec<EarlyTxEvent> = events
+                .iter()
+                .map(|ev| EarlyTxEvent {
+                    signature: ev.signature.clone(),
+                    account_keys: ev.account_keys.clone(),
+                    program_ids: ev.program_ids.clone(),
+                    logs: Vec::new(),
+                })
+                .collect();
             let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::EarlyBatch {
                 slot,
-                txs: events.to_vec(),
+                txs: sanitized,
             }));
-        }
-        if self.processed_subs.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-
-        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
-        let mut decoded_sigs: Vec<Option<[u8; 64]>> = Vec::new();
-        let mut matched_sig_indices: Vec<(usize, [u8; 64])> = Vec::new();
-
-        {
-            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if inner.clients.is_empty() || inner.total_subscriptions == 0 {
-                return;
-            }
-
-            let check_sigs = !inner.signature_subs.is_empty();
-            let check_logs = !inner.logs_all_subs.is_empty() || !inner.logs_mention_subs.is_empty();
-            if !check_sigs && !check_logs {
-                return;
-            }
-
-            decoded_sigs.reserve(events.len());
-            for (idx, ev) in events.iter().enumerate() {
-                let sig_bytes = decode_signature(&ev.signature);
-                if check_sigs {
-                    if let Some(sb) = sig_bytes {
-                        if inner
-                            .signature_subs
-                            .get(&sb)
-                            .is_some_and(|subs| subs.iter().any(|s| s.commitment == Commitment::Processed))
-                        {
-                            matched_sig_indices.push((idx, sb));
-                        }
-                    }
-                }
-                decoded_sigs.push(sig_bytes);
-            }
-
-            if check_logs {
-                let mut matched: Vec<(u64, u64)> = Vec::new();
-                let mut seen_subs: HashSet<u64> = HashSet::new();
-
-                for ev in events {
-                    matched.clear();
-                    seen_subs.clear();
-
-                    let is_vote = !ev.program_ids.is_empty()
-                        && ev.program_ids.iter().any(|p| *p == VOTE_PROGRAM_ID)
-                        && ev
-                            .program_ids
-                            .iter()
-                            .all(|p| *p == VOTE_PROGRAM_ID || *p == COMPUTE_BUDGET_PROGRAM_ID);
-
-                    for sub in &inner.logs_all_subs {
-                        if sub.commitment == Commitment::Processed
-                            && (!is_vote || sub.include_votes)
-                            && seen_subs.insert(sub.sub_id)
-                        {
-                            matched.push((sub.sub_id, sub.client_id));
-                        }
-                    }
-
-                    if !inner.logs_mention_subs.is_empty() {
-                        for key in ev.account_keys.iter().chain(ev.program_ids.iter()) {
-                            if let Some(subs) = inner.logs_mention_subs.get(key) {
-                                for sub in subs {
-                                    if sub.commitment == Commitment::Processed
-                                        && seen_subs.insert(sub.sub_id)
-                                    {
-                                        matched.push((sub.sub_id, sub.client_id));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if matched.is_empty() {
-                        continue;
-                    }
-
-                    let result_str = json!({
-                        "context": { "slot": slot },
-                        "value": {
-                            "signature": &ev.signature,
-                            "err": Value::Null,
-                            "logs": &ev.logs,
-                        }
-                    })
-                    .to_string();
-
-                    for &(sub_id, client_id) in &matched {
-                        if let Some(client) = inner.clients.get(&client_id) {
-                            deliveries.push((
-                                client.sender.clone(),
-                                build_notification("logsNotification", &result_str, sub_id),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Record early signatures for Processed dedup against later confirmed block + fire one-shot Processed sigs.
-        {
-            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            for sig_bytes in decoded_sigs.into_iter().flatten() {
-                if inner.early_sigs_set.insert(sig_bytes) {
-                    inner.early_sigs_ring.push_back(sig_bytes);
-                    while inner.early_sigs_ring.len() > EARLY_SIGS_DEDUP_CAP {
-                        if let Some(evicted) = inner.early_sigs_ring.pop_front() {
-                            inner.early_sigs_set.remove(&evicted);
-                        }
-                    }
-                }
-            }
-
-            if !matched_sig_indices.is_empty() {
-                let mut removed_processed = 0u64;
-                for (_ev_idx, sig_bytes) in matched_sig_indices {
-                    let Some(bucket) = inner.signature_subs.get_mut(&sig_bytes) else {
-                        continue;
-                    };
-                    let mut fired: Vec<SignatureSub> = Vec::new();
-                    bucket.retain(|s| {
-                        if s.commitment == Commitment::Processed {
-                            fired.push(*s);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if bucket.is_empty() {
-                        inner.signature_subs.remove(&sig_bytes);
-                    }
-                    if fired.is_empty() {
-                        continue;
-                    }
-                    let result_str = json!({
-                        "context": { "slot": slot },
-                        "value": {
-                            "err": Value::Null,
-                        }
-                    })
-                    .to_string();
-
-                    for sub in fired {
-                        let removed_sender =
-                            inner.clients.get_mut(&sub.client_id).and_then(|client| {
-                                client.subs.remove(&sub.sub_id).map(|_| client.sender.clone())
-                            });
-                        if let Some(sender) = removed_sender {
-                            inner.total_subscriptions =
-                                inner.total_subscriptions.saturating_sub(1);
-                            removed_processed += 1;
-                            deliveries.push((
-                                sender,
-                                build_notification(
-                                    "signatureNotification",
-                                    &result_str,
-                                    sub.sub_id,
-                                ),
-                            ));
-                        }
-                    }
-                }
-                if removed_processed > 0 {
-                    self.processed_subs
-                        .fetch_sub(removed_processed, Ordering::Relaxed);
-                }
-            }
-        }
-
-        let mut sent = 0u64;
-        for (sender, msg) in deliveries {
-            if sender.try_send(msg).is_ok() {
-                sent += 1;
-            }
-        }
-        if sent > 0 {
-            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
         }
     }
 
@@ -2301,7 +2137,7 @@ impl SubscriptionHub {
                         .map(|sig| {
                             json!({
                                 "transaction": { "signatures": [sig] },
-                                "meta": { "err": Value::Null }
+                                "meta": Value::Null
                             })
                         })
                         .collect()
@@ -2369,6 +2205,10 @@ impl SubscriptionHub {
                 let mut seen_subs: HashSet<u64> = HashSet::new();
 
                 for tx in txs {
+                    let real_logs = sanitize_execution_logs(&tx.logs);
+                    if real_logs.is_empty() {
+                        continue;
+                    }
                     matched.clear();
                     seen_subs.clear();
                     let tx_sent_early = inner.early_sigs_set.contains(&tx.signature);
@@ -2406,7 +2246,7 @@ impl SubscriptionHub {
                         "value": {
                             "signature": encode_signature(&tx.signature),
                             "err": err_to_json(tx.err.as_deref()),
-                            "logs": &tx.logs,
+                            "logs": real_logs,
                         }
                     })
                     .to_string();
@@ -2515,15 +2355,59 @@ fn build_notification(method: &str, result_json: &str, sub_id: u64) -> String {
     out
 }
 
+/// Returns `true` if `line` is a synthetic invoke/success log line fabricated from
+/// instruction parsing rather than genuine SVM runtime execution.
+#[inline]
+fn is_synthetic_invoke_or_success_line(line: &str) -> bool {
+    if !line.starts_with("Program ") {
+        return false;
+    }
+    line.ends_with(" invoke [1]") || line.ends_with(" success")
+}
+
+/// Returns `true` when `logs` contain authentic runtime execution markers emitted by
+/// real SVM execution (compute-unit metering, program data, or program return data).
+#[inline]
+fn has_runtime_execution_markers(logs: &[String]) -> bool {
+    logs.iter().any(|l| {
+        l.contains(" consumed ")
+            || l.starts_with("Program data: ")
+            || l.starts_with("Program return: ")
+    })
+}
+
+/// Strips synthetic/fabricated invoke/success log lines (`"Program ... invoke [1]"`,
+/// `"Program ... success"`) when genuine SVM runtime execution evidence is absent.
+///
+/// Never emits fake `"success"` lines for unexecuted transactions.
+pub fn sanitize_execution_logs(logs: &[String]) -> Vec<String> {
+    if logs.is_empty() {
+        return Vec::new();
+    }
+    if has_runtime_execution_markers(logs) {
+        return logs.to_vec();
+    }
+    logs.iter()
+        .filter(|line| !is_synthetic_invoke_or_success_line(line))
+        .cloned()
+        .collect()
+}
+
 fn format_block_tx(tx: &LiveTxEvent) -> Value {
+    let real_logs = sanitize_execution_logs(&tx.logs);
+    let meta = if real_logs.is_empty() && tx.err.is_none() {
+        Value::Null
+    } else {
+        json!({
+            "err": err_to_json(tx.err.as_deref()),
+            "logMessages": real_logs,
+        })
+    };
     json!({
         "transaction": {
             "signatures": [encode_signature(&tx.signature)],
         },
-        "meta": {
-            "err": err_to_json(tx.err.as_deref()),
-            "logMessages": &tx.logs,
-        }
+        "meta": meta,
     })
 }
 
@@ -3114,7 +2998,7 @@ mod tests {
             slot: 4_000,
             err: None,
             mentions: vec![[0x01u8; 32]],
-            logs: vec!["Program Vote111111111111111111111111111111111111111 invoke [1]".to_string()],
+            logs: vec!["Program log: vote processed".to_string()],
             is_vote: true,
         };
         let dup_mention_tx = LiveTxEvent {
@@ -3615,16 +3499,44 @@ mod tests {
         assert_eq!(m_slot["params"]["result"]["slot"], 900);
         assert!(rx_conf.try_recv().is_err());
 
-        // 2. Early batch arrives -> ONLY Processed client gets logs + one-shot signatureNotification.
+        // 2. Unexecuted early shred batch MUST NOT emit fake logsNotification or err: null signatureNotification.
         hub.publish_early_batch(
             900,
             &[EarlyTxEvent {
                 signature: sig_b58.clone(),
                 account_keys: vec![watched_acct],
                 program_ids: vec![SYSTEM_PROGRAM_ID],
-                logs: vec!["Program log: early transfer".to_string()],
+                logs: vec![
+                    "Program 11111111111111111111111111111111 invoke [1]".to_string(),
+                    "Program 11111111111111111111111111111111 success".to_string(),
+                ],
             }],
         );
+        assert!(
+            rx_proc.try_recv().is_err(),
+            "unexecuted EarlyTxEvent must never emit fabricated logs or err: null status"
+        );
+        assert!(rx_conf.try_recv().is_err());
+
+        // 2b. Genuine speculative SVM execution via publish_spec_delta delivers to Processed ONLY
+        //     and deduplicates against the subsequent confirmed block.
+        use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta};
+        hub.publish_spec_delta(&SpecDeltaFrame {
+            slot: 900,
+            parent_slot: 899,
+            set_idx: 0,
+            flags: 0,
+            fec_done_ns: 1_000,
+            svm_done_ns: 2_000,
+            txs: vec![SpecTxDelta {
+                signature: sig_bytes,
+                ok: true,
+                compute_units: 450,
+                mentions: vec![watched_acct],
+                logs: vec!["Program log: real svm transfer".to_string()],
+            }],
+            accounts: Vec::new(),
+        });
         let m1 = parse_frame(&mut rx_proc);
         let m2 = parse_frame(&mut rx_proc);
         let methods: HashSet<&str> = [
@@ -3648,7 +3560,7 @@ mod tests {
             slot: 900,
             err: None,
             mentions: vec![watched_acct],
-            logs: vec!["Program log: early transfer".to_string()],
+            logs: vec!["Program log: real svm transfer".to_string()],
             is_vote: false,
         };
         hub.publish_block(&make_block(900), &[tx], &[]);
@@ -3663,6 +3575,50 @@ mod tests {
         assert!(conf_msgs.iter().any(|m| m["params"]["subscription"] == conf_slot_sub));
         assert!(conf_msgs.iter().any(|m| m["params"]["subscription"] == conf_logs_sub));
         assert!(conf_msgs.iter().any(|m| m["params"]["subscription"] == conf_sig_sub));
+    }
+
+    #[test]
+    fn synthetic_logs_are_stripped_and_unexecuted_txs_never_emit_fake_success() {
+        let hub = SubscriptionHub::new();
+        let (c_logs, mut rx_logs) = hub.register_client().unwrap();
+        let (c_blk, mut rx_blk) = hub.register_client().unwrap();
+        let _logs_sub = hub.subscribe_logs(c_logs, LogsFilter::All).unwrap();
+        let _blk_sub = hub.subscribe_block(c_blk, None).unwrap();
+
+        let synthetic_only = vec![
+            "Program 11111111111111111111111111111111 invoke [1]".to_string(),
+            "Program 11111111111111111111111111111111 success".to_string(),
+        ];
+        assert!(sanitize_execution_logs(&synthetic_only).is_empty());
+
+        // Real SVM execution logs with compute unit metering keep invoke/success intact.
+        let real_svm_logs = vec![
+            "Program 11111111111111111111111111111111 invoke [1]".to_string(),
+            "Program 11111111111111111111111111111111 consumed 150 of 200000 compute units".to_string(),
+            "Program 11111111111111111111111111111111 success".to_string(),
+        ];
+        assert_eq!(sanitize_execution_logs(&real_svm_logs), real_svm_logs);
+
+        // Publishing an unexecuted tx with fabricated invoke/success emits NO logsNotification
+        // and emits meta: null in blockNotification (never meta: { err: null }).
+        let unexec_tx = LiveTxEvent {
+            signature: [0xEEu8; 64],
+            slot: 9_001,
+            err: None,
+            mentions: vec![[0x11u8; 32]],
+            logs: synthetic_only,
+            is_vote: false,
+        };
+        hub.publish_block(&make_block(9_001), &[unexec_tx], &[]);
+        assert!(
+            rx_logs.try_recv().is_err(),
+            "fabricated invoke/success logs must never trigger logsNotification"
+        );
+        let blk_msg = parse_frame(&mut rx_blk);
+        assert!(
+            blk_msg["params"]["result"]["value"]["block"]["transactions"][0]["meta"].is_null(),
+            "unexecuted block tx must have meta: null"
+        );
     }
 
     #[test]

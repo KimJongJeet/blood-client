@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::compiler::{
     check_source, compile_source, run_in_svm, CompilerCache, ToolchainConfig, ValidationError,
-    BLOOD_VERSION, MAX_SOURCE_BYTES,
+    BLOOD_VERSION, MAX_SOURCE_BYTES, SANDBOX_UNAVAILABLE_CODE,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 128 * 1024;
@@ -71,6 +71,9 @@ struct HealthResponse {
     svm_ready: bool,
     bwrap_available: bool,
     bwrap_enabled: bool,
+    sandboxed: bool,
+    allow_unsandboxed_dev: bool,
+    mode: &'static str,
     cache_entries: usize,
     max_source_bytes: usize,
     uptime_ms: u64,
@@ -96,6 +99,15 @@ struct ApiErrorBody {
     error: String,
 }
 
+fn error_status_for(err: &ValidationError) -> StatusCode {
+    match err.code.as_str() {
+        SANDBOX_UNAVAILABLE_CODE => StatusCode::SERVICE_UNAVAILABLE,
+        "source_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
 fn err_response(status: StatusCode, err: ValidationError) -> (StatusCode, Json<serde_json::Value>) {
     (
         status,
@@ -117,6 +129,13 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> IpAddr {
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let mode = if state.toolchain.sandbox_active() {
+        "live_sandboxed"
+    } else if state.toolchain.allow_unsandboxed_dev {
+        "live_unsandboxed_dev"
+    } else {
+        "sandbox_unavailable"
+    };
     Json(HealthResponse {
         ok: true,
         service: "blood-studio",
@@ -124,8 +143,11 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         blood_ready: state.toolchain.blood_available(),
         solana_llvm_ready: state.toolchain.solana_llvm_available(),
         svm_ready: state.toolchain.svm_available(),
-        bwrap_available: state.toolchain.bwrap_bin.is_some(),
+        bwrap_available: state.toolchain.bwrap_available(),
         bwrap_enabled: state.toolchain.use_bwrap,
+        sandboxed: state.toolchain.sandbox_active(),
+        allow_unsandboxed_dev: state.toolchain.allow_unsandboxed_dev,
+        mode,
         cache_entries: state.cache.len(),
         max_source_bytes: MAX_SOURCE_BYTES,
         uptime_ms: state.started_at.elapsed().as_millis() as u64,
@@ -157,14 +179,7 @@ async fn handle_check(
     }
     match check_source(&state.toolchain, &state.cache, &req.source).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
-        Err(err) => {
-            let status = if err.code == "source_too_large" {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            err_response(status, err)
-        }
+        Err(err) => err_response(error_status_for(&err), err),
     }
 }
 
@@ -186,14 +201,7 @@ async fn handle_compile(
     }
     match compile_source(&state.toolchain, &state.cache, &req.source).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
-        Err(err) => {
-            let status = if err.code == "source_too_large" {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            err_response(status, err)
-        }
+        Err(err) => err_response(error_status_for(&err), err),
     }
 }
 
@@ -252,7 +260,7 @@ async fn handle_run(
                     },
                 )
             }
-            Err(err) => return err_response(StatusCode::BAD_REQUEST, err),
+            Err(err) => return err_response(error_status_for(&err), err),
         }
     } else {
         return err_response(
@@ -297,7 +305,7 @@ async fn handle_run(
 
     match run_in_svm(&state.toolchain, &so_bytes, &state_before, &ix_data).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
-        Err(err) => err_response(StatusCode::BAD_REQUEST, err),
+        Err(err) => err_response(error_status_for(&err), err),
     }
 }
 
@@ -337,12 +345,30 @@ async fn main() {
         started_at: Instant::now(),
     });
 
+    if !state.toolchain.sandbox_active() && state.toolchain.allow_unsandboxed_dev {
+        tracing::warn!(
+            allow_unsandboxed_dev = true,
+            bwrap_available = state.toolchain.bwrap_available(),
+            use_bwrap = state.toolchain.use_bwrap,
+            "SECURITY WARNING: STUDIO_ALLOW_UNSANDBOXED_DEV=1 is enabled; untrusted compiler and SVM workloads will run WITHOUT bubblewrap isolation! Never use in production."
+        );
+    } else if !state.toolchain.can_execute() {
+        tracing::error!(
+            bwrap_available = state.toolchain.bwrap_available(),
+            use_bwrap = state.toolchain.use_bwrap,
+            "SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is missing and STUDIO_ALLOW_UNSANDBOXED_DEV is not set; /check, /compile, and /run will fail closed with HTTP 503."
+        );
+    }
+
     tracing::info!(
         bind = %bind,
         blood_ready = state.toolchain.blood_available(),
         solana_llvm_ready = state.toolchain.solana_llvm_available(),
         svm_ready = state.toolchain.svm_available(),
+        bwrap_available = state.toolchain.bwrap_available(),
         bwrap_enabled = state.toolchain.use_bwrap,
+        sandboxed = state.toolchain.sandbox_active(),
+        allow_unsandboxed_dev = state.toolchain.allow_unsandboxed_dev,
         "Blood Studio compiler microservice starting"
     );
 
@@ -597,6 +623,57 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
     }
 
     #[tokio::test]
+    async fn api_routes_return_503_sandbox_unavailable_when_bwrap_missing() {
+        let mut toolchain = ToolchainConfig::from_env_lookup(|_| None);
+        toolchain.use_bwrap = true;
+        toolchain.bwrap_bin = None;
+        toolchain.allow_unsandboxed_dev = false;
+
+        let state = Arc::new(AppState {
+            toolchain,
+            cache: CompilerCache::new(),
+            rate_limiter: RateLimiter::new(30),
+            started_at: Instant::now(),
+        });
+        let app = build_router(state);
+
+        let valid_src = serde_json::json!({
+            "source": "namespace studio\n@export(\"entrypoint\")\npub fn entrypoint(input: u64) -> u64 { input }\npub fn main() {}\n"
+        })
+        .to_string();
+
+        for uri in ["/check", "/compile", "/run"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(valid_src.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri} must fail closed with HTTP 503 when bwrap is unavailable"
+            );
+            let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], SANDBOX_UNAVAILABLE_CODE);
+            assert!(
+                json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("SANDBOX_UNAVAILABLE"),
+                "{uri} error body must include SANDBOX_UNAVAILABLE"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn live_compiler_and_svm_end_to_end_when_toolchain_installed() {
         let state = test_state(60);
         if !state.toolchain.blood_available() || !state.toolchain.solana_llvm_available() {
@@ -604,12 +681,16 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
         }
         let flash = presets::find_preset("linear-flash-loan").unwrap();
 
-        // 1. Safe flash loan compiles cleanly and hits cache on second compile
+        // 1. Safe flash loan compiles cleanly inside bubblewrap and hits cache on second compile
         let c1 = compile_source(&state.toolchain, &state.cache, flash.safe_source)
             .await
             .expect("safe flash loan should compile");
         assert!(c1.ok);
         assert!(!c1.cache_hit);
+        if state.toolchain.sandbox_active() {
+            assert!(c1.sandboxed, "live compile must run sandboxed when bwrap is active");
+            assert_eq!(c1.mode, "live_sandboxed");
+        }
         assert!(c1.elf_size_bytes > 500 && c1.elf_size_bytes < 2048);
         assert!(c1.annotated_disassembly.contains("0xb6fc1a11 -> abort"));
 
@@ -626,7 +707,7 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
         assert!(!exp.ok);
         assert_eq!(exp.diagnostics[0].code, "linear_not_consumed");
 
-        // 3. Compiled .so executes inside Blood SVM when svm binary is present
+        // 3. Compiled .so executes inside Blood SVM (within bwrap) when svm binary is present
         if state.toolchain.svm_available() {
             let so_bytes = base64::engine::general_purpose::STANDARD
                 .decode(&c1.so_base64)
@@ -637,6 +718,10 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
                 .await
                 .expect("Blood SVM execution should succeed");
             assert!(run.ok);
+            if state.toolchain.sandbox_active() {
+                assert!(run.sandboxed, "live SVM run must execute sandboxed when bwrap is active");
+                assert_eq!(run.mode, "live_sandboxed");
+            }
             assert_eq!(run.return_code, 0);
             assert!(run.compute_units > 0 && run.compute_units < 500);
         }

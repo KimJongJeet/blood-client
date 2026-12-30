@@ -824,13 +824,15 @@ async fn execute_ws_method(
                 .map_err(|e| RpcFailure::new(RPC_ERR_INTERNAL, format!("db lookup error: {e}")))?;
 
             if let Some(stored_tx) = existing {
-                let sub_id = NEXT_IMMEDIATE_SIG_SUB_ID.fetch_add(1, Ordering::Relaxed);
-                immediate_notifications.push(build_signature_notification(
-                    sub_id,
-                    stored_tx.slot,
-                    stored_tx.err,
-                ));
-                return Ok(json!(sub_id));
+                if stored_tx.exec_verified {
+                    let sub_id = NEXT_IMMEDIATE_SIG_SUB_ID.fetch_add(1, Ordering::Relaxed);
+                    immediate_notifications.push(build_signature_notification(
+                        sub_id,
+                        stored_tx.slot,
+                        stored_tx.err,
+                    ));
+                    return Ok(json!(sub_id));
+                }
             }
 
             let sub_id = hub
@@ -846,9 +848,9 @@ async fn execute_ws_method(
                 .map_err(|e| RpcFailure::new(RPC_ERR_INTERNAL, format!("db lookup error: {e}")))?;
 
             if let Some(stored_tx) = raced {
-                // Only emit the immediate notification if `hub` has not already fired and
-                // auto-removed the one-shot signature subscription.
-                if hub.unsubscribe(client_id, sub_id) {
+                // Only emit the immediate notification if execution status is verified AND
+                // `hub` has not already fired and auto-removed the one-shot subscription.
+                if stored_tx.exec_verified && hub.unsubscribe(client_id, sub_id) {
                     immediate_notifications.push(build_signature_notification(
                         sub_id,
                         stored_tx.slot,
@@ -2021,6 +2023,7 @@ mod tests {
                 block_time: 1_760_000_000,
                 fee: 5_000,
                 err: None,
+                exec_verified: true,
                 signers: vec![payer],
                 writable: vec![payer],
                 programs: vec![SYSTEM_PROGRAM_ID],
@@ -2270,7 +2273,7 @@ mod tests {
                 slot: 400_000_001,
                 err: None,
                 mentions: vec![acct_pk],
-                logs: vec!["Program Tokenkeg invoke [1]".to_string()],
+                logs: vec!["Program log: token transfer executed".to_string()],
                 is_vote: false,
             }],
             &[LiveAccountChange {
@@ -2532,15 +2535,37 @@ mod tests {
         assert!(hub.has_processed_subs());
 
         hub.publish_early_slot(600_000_010, 600_000_009);
+        // Unexecuted raw shred early batches must NEVER emit synthetic invoke/success logs or err: null.
         hub.publish_early_batch(
             600_000_010,
             &[EarlyTxEvent {
                 signature: early_sig_b58.clone(),
                 account_keys: vec![wallet],
                 program_ids: vec![SYSTEM_PROGRAM_ID],
-                logs: vec!["Program 11111111111111111111111111111111 invoke [1]".to_string()],
+                logs: vec![
+                    "Program 11111111111111111111111111111111 invoke [1]".to_string(),
+                    "Program 11111111111111111111111111111111 success".to_string(),
+                ],
             }],
         );
+        // Real SVM execution via publish_spec_delta delivers Processed logsNotification & signatureNotification.
+        use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta};
+        hub.publish_spec_delta(&SpecDeltaFrame {
+            slot: 600_000_010,
+            parent_slot: 600_000_009,
+            set_idx: 0,
+            flags: 0,
+            fec_done_ns: 1_000,
+            svm_done_ns: 1_500,
+            txs: vec![SpecTxDelta {
+                signature: early_sig,
+                ok: true,
+                compute_units: 300,
+                mentions: vec![wallet],
+                logs: vec!["Program log: spec transfer".to_string()],
+            }],
+            accounts: Vec::new(),
+        });
 
         let mut early_notifs = std::collections::HashMap::new();
         for _ in 0..3 {
@@ -2671,6 +2696,98 @@ mod tests {
         let unsub = client.recv_json().await;
         assert_eq!(unsub["id"], 92);
         assert_eq!(unsub["result"], true);
+
+        client.send_close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_signature_subscribe_does_not_immediately_confirm_unverified_tx() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let rpc = make_test_rpc(&db, &hub);
+
+        let mut unverified_sig = [0u8; 64];
+        unverified_sig[0] = 0x5A;
+        unverified_sig[63] = 0xA5;
+        let sig_b58 = encode_signature(&unverified_sig);
+        let payer = [0x33u8; 32];
+
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 325_000_000,
+                blockhash: encode_pubkey(&[0x88u8; 32]),
+                parent_slot: 324_999_999,
+                block_time: 1_760_000_500,
+                tx_count: 1,
+                signatures: vec![sig_b58.clone()],
+            },
+            &[StoredTx {
+                signature: unverified_sig,
+                slot: 325_000_000,
+                tx_index: 0,
+                block_time: 1_760_000_500,
+                fee: 5_000,
+                err: None,
+                exec_verified: false,
+                signers: vec![payer],
+                writable: vec![payer],
+                programs: vec![SYSTEM_PROGRAM_ID],
+                raw: vec![1, 2, 3],
+            }],
+        )
+        .unwrap();
+
+        let hub_for_route = Arc::clone(&hub);
+        let db_for_route = Arc::clone(&db);
+        let rpc_for_route = Arc::clone(&rpc);
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                handle_ws_upgrade(
+                    ws,
+                    Arc::clone(&hub_for_route),
+                    Arc::clone(&db_for_route),
+                    Arc::clone(&rpc_for_route),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut client = RawWsClient::connect(addr, "/ws").await;
+        client
+            .send_text(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "unverified-sig",
+                    "method": "signatureSubscribe",
+                    "params": [sig_b58, { "commitment": "confirmed" }]
+                })
+                .to_string(),
+            )
+            .await;
+
+        let reply = client.recv_json().await;
+        assert_eq!(reply["id"], "unverified-sig");
+        let sub_id = reply["result"].as_u64().expect("sub id");
+        assert!(
+            sub_id < IMMEDIATE_SIG_SUB_ID_START,
+            "unverified tx must register a live sub instead of firing immediate fake err: null"
+        );
+
+        // Must NOT receive any spurious immediate signatureNotification claiming err: null.
+        let maybe_extra =
+            tokio::time::timeout(Duration::from_millis(120), client.recv_frame()).await;
+        assert!(
+            maybe_extra.is_err(),
+            "unverified tx must never emit immediate signatureNotification with err: null"
+        );
 
         client.send_close().await;
         server.abort();

@@ -134,7 +134,7 @@ const MARKS: Record<string, [name: string, says: string]> = {
   topPnl: ["Top trader", "Has made the most with this coin"],
 };
 export function Marks({ of, className = "" }: { of: string[] | undefined; className?: string }) {
-  return of?.map((mark) => MARKS[mark] && <span key={mark} title={MARKS[mark][1]} className={`shrink-0 whitespace-nowrap font-mono text-[11px] font-semibold tracking-tight text-white/55 ${className}`}>{MARKS[mark][0]}</span>);
+  return of?.map((mark) => MARKS[mark] && <span key={mark} title={MARKS[mark][1]} className={`shrink-0 whitespace-nowrap font-mono text-[12px] font-semibold tracking-tight text-white/55 ${className}`}>{MARKS[mark][0]}</span>);
 }
 
 /** A wallet by its name or its address. A click shows what it has traded. */

@@ -84,7 +84,7 @@ export function Foot({ drawing, choice }: FootProps) {
   };
 
   return (
-    <div className="flex h-[26px] shrink-0 items-center justify-between border-t border-white/10 bg-[#0b0b0d] px-2 text-[11px] tabular-nums select-none">
+    <div className="flex h-[26px] shrink-0 items-center justify-between border-t border-white/10 bg-[#0b0b0d] px-2 text-[12px] tabular-nums select-none">
       {/* Quick range zoom presets */}
       <div role="group" aria-label="Visible range zoom" className="flex items-center gap-0.5">
         {RANGE_PRESETS.map((preset) => (

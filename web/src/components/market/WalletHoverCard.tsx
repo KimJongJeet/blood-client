@@ -991,7 +991,7 @@ function ActiveWalletCardBody({
             onClick={onToggleUnit}
             aria-label={`Display unit: ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
             title={unit === "sol" ? "Switch amounts to USD" : "Switch amounts to SOL"}
-            className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-white/12 bg-white/[0.04] px-1.5 text-[11px] font-semibold text-white/85 transition-colors hover:border-accent/60 hover:text-white"
+            className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-white/12 bg-white/[0.04] px-1.5 text-[12px] font-semibold text-white/85 transition-colors hover:border-accent/60 hover:text-white"
           >
             {unit === "sol" ? (
               <>
@@ -1004,7 +1004,7 @@ function ActiveWalletCardBody({
           </button>
           <span
             title={`${totalTrades} ${totalTrades === 1 ? "trade" : "trades"} on this token`}
-            className="inline-flex items-center gap-0.5 text-[11px] font-medium tabular-nums text-white/65"
+            className="inline-flex items-center gap-0.5 text-[12px] font-medium tabular-nums text-white/65"
           >
             <ArrowsDownUp size={11} weight="bold" className="text-white/50" />
             {totalTrades}
@@ -1028,7 +1028,7 @@ function ActiveWalletCardBody({
 
       {/* Section 4: Recent Trades Mini-Table */}
       <div className="border-t border-white/10">
-        <div className="grid grid-cols-[minmax(0,1fr)_56px_66px_38px] items-center bg-[#141418]/65 px-3 py-1.5 text-[10.5px] font-medium text-white/60">
+        <div className="grid grid-cols-[minmax(0,1fr)_56px_66px_38px] items-center bg-[#141418]/65 px-3 py-1.5 text-[12px] font-medium text-white/60">
           <span>Trades</span>
           <span className="text-right">Tokens</span>
           <span className="text-right">{supply ? "MC" : "Price"}</span>
@@ -1050,7 +1050,7 @@ function ActiveWalletCardBody({
               return (
                 <li
                   key={trade.id}
-                  className={`relative grid h-[24px] grid-cols-[minmax(0,1fr)_56px_66px_38px] items-center px-3 text-[11.5px] tabular-nums transition-colors hover:bg-white/[0.04] ${
+                  className={`relative grid h-[24px] grid-cols-[minmax(0,1fr)_56px_66px_38px] items-center px-3 text-[12px] tabular-nums transition-colors hover:bg-white/[0.04] ${
                     trade.masked ? "bg-[#fbbf24]/[0.05]" : ""
                   }`}
                 >
@@ -1081,13 +1081,13 @@ function ActiveWalletCardBody({
                       dollars(trade.usd)
                     )}
                   </span>
-                  <span className="truncate text-right text-[11px] text-white/60">
+                  <span className="truncate text-right text-[12px] text-white/60">
                     {amount(trade.amount)}
                   </span>
                   <span className="truncate text-right text-bone">
                     {mc !== null ? dollars(mc) : <Price of={trade.price} />}
                   </span>
-                  <span className="text-right text-[11px] text-white/60">
+                  <span className="truncate text-right text-[12px] text-white/60">
                     {age((now - trade.at) / 1000)}
                   </span>
                 </li>
@@ -1095,11 +1095,11 @@ function ActiveWalletCardBody({
             })}
           </ul>
         ) : walletTrades === null && seededTrades.length === 0 ? (
-          <div className="px-3 py-2.5 text-center text-[11px] text-white/60">
+          <div className="px-3 py-2.5 text-center text-[12px] text-white/60">
             Loading wallet trades…
           </div>
         ) : (
-          <div className="px-3 py-2.5 text-center text-[11px] text-white/60">
+          <div className="px-3 py-2.5 text-center text-[12px] text-white/60">
             No on-chain trades recorded
           </div>
         )}
@@ -1107,7 +1107,7 @@ function ActiveWalletCardBody({
 
       {/* Section 5: Compact Action Footer */}
       {trackNotice && (
-        <div className="border-t border-white/10 bg-[#2b070c]/85 px-3 py-1 text-[11px] text-accent">
+        <div className="border-t border-white/10 bg-[#2b070c]/85 px-3 py-1 text-[12px] text-accent">
           {trackNotice}
         </div>
       )}
@@ -1116,9 +1116,9 @@ function ActiveWalletCardBody({
           <button
             type="button"
             onClick={handleOpenXRay}
-            title="X-Ray wallet (0-RPC holdings & signatures)"
+            title="X-Ray wallet (Blood-first holdings & signatures)"
             aria-label={`X-Ray wallet ${address}`}
-            className="inline-flex h-7 items-center gap-1 rounded-[6px] border border-white/14 bg-white/[0.04] px-2 text-[11px] font-semibold text-bone transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
+            className="inline-flex h-7 items-center gap-1 rounded-[6px] border border-white/14 bg-white/[0.04] px-2 text-[12px] font-semibold text-bone transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
           >
             <Scan size={13} weight="bold" aria-hidden />
             <span>X-Ray</span>
@@ -1172,12 +1172,12 @@ function ActiveWalletCardBody({
         </div>
 
         {stats.solBalance !== null ? (
-          <span className="truncate inline-flex items-center gap-1 text-[11px] tabular-nums text-white/60">
+          <span className="truncate inline-flex items-center gap-1 text-[12px] tabular-nums text-white/60">
             <SolMark size={10} monochrome className="shrink-0 text-white/55" />
             <span className="truncate">{compactSolInline(stats.solBalance)} SOL</span>
           </span>
         ) : (
-          <span className="truncate text-[10.5px] text-white/55">Click to filter</span>
+          <span className="truncate text-[12px] text-white/55">Click to filter</span>
         )}
       </div>
     </>
@@ -1240,7 +1240,7 @@ function ForensicsDossier({
 
   if (!hasSignals) {
     return (
-      <div className="flex items-center gap-1.5 border-b border-white/10 bg-[#141417] px-3 py-2 text-[11.5px] text-white/60">
+      <div className="flex items-center gap-1.5 border-b border-white/10 bg-[#141417] px-3 py-2 text-[12px] text-white/60">
         <ShieldCheck size={13} weight="bold" className="shrink-0 text-up" />
         <span>
           {safety === null
@@ -1264,7 +1264,7 @@ function ForensicsDossier({
     secondaryRoles.length > 0;
 
   return (
-    <div className="space-y-1.5 border-b border-white/10 bg-[#131317] px-2.5 py-2 text-[11.5px] leading-snug">
+    <div className="space-y-1.5 border-b border-white/10 bg-[#131317] px-2.5 py-2 text-[12px] leading-snug">
       {/* Anti-Masking / Terminal Spoofing Exposure — unmistakable high-impact forensic alert inset */}
       {hasMasking &&
         terminalSummary.maskEvents.slice(0, 2).map((evt) => (
@@ -1274,18 +1274,18 @@ function ForensicsDossier({
           >
             <div className="flex items-center gap-1.5">
               <SpoofMaskMark size={17} animate />
-              <span className="text-[11.5px] font-semibold tracking-normal text-[#fbbf24]">
+              <span className="text-[12px] font-semibold tracking-normal text-[#fbbf24]">
                 Masking caught
               </span>
               {evt.count > 1 && (
-                <span className="ml-auto shrink-0 tabular-nums text-[10.5px] font-semibold text-[#fbbf24]/85">
+                <span className="ml-auto shrink-0 tabular-nums text-[12px] font-semibold text-[#fbbf24]/85">
                   ×{evt.count}
                 </span>
               )}
             </div>
-            <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px]">
+            <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px]">
               <span className="inline-flex min-w-0 items-center gap-1">
-                <span className="text-[10.5px] text-white/55">Real</span>
+                <span className="text-[12px] text-white/55">Real</span>
                 <TerminalGlyph code={evt.real.code} masked size={15} />
                 <span className="truncate font-semibold text-bone">{evt.real.name}</span>
               </span>
@@ -1293,19 +1293,19 @@ function ForensicsDossier({
                 →
               </span>
               <span className="inline-flex min-w-0 items-center gap-1">
-                <span className="text-[10.5px] text-white/55">Faking</span>
+                <span className="text-[12px] text-white/55">Faking</span>
                 <SpoofedTerminalMark decoyCode={evt.decoy.code} size={15} />
                 <span className="truncate font-semibold text-[#fbbf24]">{evt.decoy.shortName}</span>
               </span>
             </div>
-            <p className="mt-1.5 text-[10.5px] leading-snug text-white/80">{evt.proof}</p>
+            <p className="mt-1.5 text-[12px] leading-snug text-white/80">{evt.proof}</p>
           </div>
         ))}
 
       {/* Verified Executing Trading Terminal(s) — slim single-line execution strip */}
       {hasTerminals && !hasMasking && (
         <div className="flex items-center justify-between gap-2 rounded-[6px] border border-white/[0.08] bg-white/[0.025] px-2 py-1">
-          <span className="shrink-0 text-[10.5px] font-medium text-white/55">Terminal</span>
+          <span className="shrink-0 text-[12px] font-medium text-white/55">Terminal</span>
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1">
             {terminalSummary.terminals.slice(0, 3).map(({ terminal, count }) => (
               <span
@@ -1316,7 +1316,7 @@ function ForensicsDossier({
                 <TerminalGlyph code={terminal.code} size={15} />
                 <span className="truncate">{terminal.name}</span>
                 {terminalSummary.terminals.length > 1 && (
-                  <span className="shrink-0 text-[10.5px] font-medium tabular-nums text-white/50">
+                  <span className="shrink-0 text-[12px] font-medium tabular-nums text-white/50">
                     ×{count}
                   </span>
                 )}
@@ -1327,7 +1327,7 @@ function ForensicsDossier({
       )}
 
       {!hasNonTerminalSignals && !hasMasking && !hasTerminals && (
-        <div className="flex items-center gap-1.5 px-0.5 text-[11.5px] text-white/60">
+        <div className="flex items-center gap-1.5 px-0.5 text-[12px] text-white/60">
           <ShieldCheck size={13} weight="bold" className="shrink-0 text-up" />
           <span>No bundle or cluster links detected</span>
         </div>
@@ -1404,7 +1404,7 @@ function ForensicsDossier({
             />
           </span>
           {clusterEvidence && (
-            <span className="mt-0.5 block w-full truncate pl-[19px] text-[10.5px] text-white/50">
+            <span className="mt-0.5 block w-full truncate pl-[19px] text-[12px] text-white/50">
               {clusterEvidence}
             </span>
           )}
@@ -1413,7 +1413,7 @@ function ForensicsDossier({
 
       {/* 1-Hop & 2-Hop Funding Provenance */}
       {hasFunder && (
-        <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-white/70">
+        <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-white/70">
           {node?.funderKind === "mixer" || node?.grandparentKind === "mixer" ? (
             <WalletRoleGlyph role="mixer" size={12} />
           ) : node?.funderKind === "bridge" || node?.grandparentKind === "bridge" ? (
@@ -1445,7 +1445,7 @@ function ForensicsDossier({
 
       {/* Remaining Secondary Role Indicators (bare inline icon + short label, zero pills) */}
       {secondaryRoles.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-[12px]">
           {secondaryRoles.map((badge) => (
             <span
               key={badge.id}
@@ -1524,7 +1524,7 @@ function TelemetryGrid({
             <ArrowDown size={10} weight="bold" className="shrink-0" />
             {unit === "sol" ? <SolAmount value={stats.boughtSol} /> : dollars(stats.boughtUsd)}
           </span>
-          <span className="mt-0.5 max-w-full truncate text-[10.5px] text-white/60">
+          <span className="mt-0.5 max-w-full truncate text-[12px] text-white/60">
             {stats.buys} {stats.buys === 1 ? "Buy" : "Buys"}
           </span>
         </div>
@@ -1535,7 +1535,7 @@ function TelemetryGrid({
             <ArrowUp size={10} weight="bold" className="shrink-0" />
             {unit === "sol" ? <SolAmount value={stats.soldSol} /> : dollars(stats.soldUsd)}
           </span>
-          <span className="mt-0.5 max-w-full truncate text-[10.5px] text-white/60">
+          <span className="mt-0.5 max-w-full truncate text-[12px] text-white/60">
             {stats.sells} {stats.sells === 1 ? "Sell" : "Sells"}
           </span>
         </div>
@@ -1562,7 +1562,7 @@ function TelemetryGrid({
               </>
             )}
           </span>
-          <span className="mt-0.5 max-w-full truncate text-[10.5px] text-white/60">
+          <span className="mt-0.5 max-w-full truncate text-[12px] text-white/60">
             {pnlVal === null
               ? hasHolding
                 ? "Transfer"
@@ -1585,7 +1585,7 @@ function TelemetryGrid({
               amount(stats.holdingTokens)
             )}
           </span>
-          <span className="mt-0.5 max-w-full truncate text-[10.5px] text-white/60">
+          <span className="mt-0.5 max-w-full truncate text-[12px] text-white/60">
             {stats.holdingPct !== null
               ? `${formatPctCompact(stats.holdingPct)}% (${amount(stats.holdingTokens)})`
               : hasHolding
@@ -1608,7 +1608,7 @@ function TelemetryGrid({
                   ? "Holding"
                   : "-"}
           </span>
-          <span className="mt-0.5 max-w-full truncate text-[10.5px] text-white/60">Holds</span>
+          <span className="mt-0.5 max-w-full truncate text-[12px] text-white/60">Holds</span>
           {barWidth > 0 && (
             <span
               aria-hidden
@@ -1634,7 +1634,7 @@ function TelemetryGrid({
               <span className="text-white/55">-</span>
             )}
           </span>
-          <span className="mt-0.5 max-w-full truncate text-[10.5px] text-white/60">
+          <span className="mt-0.5 max-w-full truncate text-[12px] text-white/60">
             {stats.holderSinceMs !== null
               ? "Holder Since"
               : node?.slotDelta != null

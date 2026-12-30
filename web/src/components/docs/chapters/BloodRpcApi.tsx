@@ -112,7 +112,7 @@ const connection = new Connection("https://rpc.bloodclient.app", {
   wsEndpoint: "wss://rpc.bloodclient.app/ws",
 });
 
-// Zero-RPC chain head, blockhash, and cold-account balance reads
+// Blood-first chain head, blockhash, and account balance reads (0 external RPC on local NVMe hits)
 const wallet = new PublicKey("86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY");
 const [slot, latestBlockhash, lamports] = await Promise.all([
   connection.getSlot("confirmed"),
@@ -165,8 +165,8 @@ curl -sS https://rpc.bloodclient.app/v1/blockhash
 curl -sS "https://rpc.bloodclient.app/rpc?m=getSlot"
 
 # Inspect the returned proof headers:
-#   X-Blood-Source: mixed          (blood-node + blood-svm + blood-state)
-#   X-Blood-Rpc-Calls: 0           (zero third-party upstream calls)
+#   X-Blood-Source: mixed          (blood-node + blood-svm + blood-state; rpc-fallback only when local state misses)
+#   X-Blood-Rpc-Calls: 0           (0 external RPC on verified local NVMe/P2P hits; >= 1 on fallback)
 #   X-Blood-Latency-Ms: 0.02       (0.01-0.04 ms AMS hot compute; 0.37 ms 500-token whale; 0.005 ms on blood-edge/)
 #   X-Blood-Edge-Colo: FRA         (present when served via regional blood-edge/ POP or optional edge/ Worker)`;
 
@@ -176,7 +176,7 @@ export async function BloodRpcApi() {
       <Part id="endpoints">
         <Figures
           items={[
-            ["48", "native Rust RPC methods"],
+            ["70+", "Solana JSON-RPC methods"],
             ["7 WS + gRPC", "Yellowstone at :443"],
             ["0.01–0.04 ms", "AMS hot (0.37 ms whale)"],
             ["0.005 ms", "blood-edge POP compute"],
@@ -184,29 +184,34 @@ export async function BloodRpcApi() {
         />
 
         <P>
-          Blood RPC exposes a drop-in Solana JSON-RPC 2.0, Yellowstone Dragon&apos;s Mouth gRPC, Metaplex/Helius DAS,
-          Priority Fee &amp; Jito Tip Floor Oracle, QUIC write-path, and Jito / BAM Block Engine surface served live
-          from Amsterdam bare-metal NVMe at <C>https://rpc.bloodclient.app</C>,{" "}
-          <C>wss://rpc.bloodclient.app/ws</C>, and <C>https://grpc.bloodclient.app:443</C>. Direct DNS <C>A</C> +{" "}
-          <C>HTTPS</C> (<C>alpn=h3,h2</C>) records advertise HTTP/3 QUIC and HTTP/2 into Caddy TLS over Linux{" "}
-          <C>BBR</C> + <C>fq</C> pacing + <C>initcwnd 32</C>, dispatching natively inside <C>blood-state</C> (
-          <C>state/src/rpc.rs</C>, <C>state/src/ws.rs</C>, and <C>state/src/grpc.rs</C>). <strong>Wave A (live in Amsterdam)</strong> pins
-          workloads across dual-CCD Ryzen 9 7950X isolation backed by a <C>60 GiB</C> DDR5 RAM hierarchy (
-          <C>48 GiB</C> RocksDB <C>HyperClockCache</C> + <C>6 GiB</C> 64-shard zero-<C>spawn_blocking</C>{" "}
-          <C>HotAccountCache</C> + <C>1M</C> <C>MintDecimalsCache</C> + <C>OwnerTokenIndex</C>), Rayon <C>QD=16</C>{" "}
-          <C>batched_multi_get_cf_opt</C>, zero-DOM streaming JSON with in-Rust <C>zstd</C> (serving a 500-token whale
-          warm in <C>0.37 ms</C>), a zero-hop in-process <C>FeeOracle</C> &amp; <C>TipFloorOracle</C>, shred-level{" "}
-          <C>BTAP v2</C> (<C>?early=1</C> &rarr; <C>processed</C> WS commitment), multiplexed full-duplex JSON-RPC +{" "}
-          <C>bloodStateSubscribe</C> over one WebSocket, idempotent <C>GET /v1/*</C> + <C>GET /rpc?m=...</C>, and
-          zero-preflight <C>Content-Type: text/plain</C> browser RPC. <strong>Wave B (<C>blood-edge/</C>)</strong> adds
-          a standalone Rust Push-Edge and Regional Write-Relay subscribing to Amsterdam&apos;s{" "}
-          <C>bloodStateSubscribe</C> + dynamic <C>accountSubscribe</C> stream for <C>0.005 ms</C> local compute with
-          zero single-user cache misses, a <C>2.5 s</C> post-write read-your-writes consistency bypass, and regional
-          Jito Block Engine vs Amsterdam Blood Prophet QUIC racing (complementing the optional <C>edge/</C> Cloudflare
-          Anycast Worker). Every response reports proof telemetry in <C>X-Blood-Source</C>, <C>X-Blood-Rpc-Calls</C>,
-          and <C>X-Blood-Latency-Ms</C> (plus <C>X-Blood-Edge-Cache</C>, <C>X-Blood-Edge-Colo</C>, and{" "}
-          <C>X-Blood-Origin-Ms</C> on edge POPs); <C>https://bloodclient.app/api/rpc</C> (EU-pinned <C>fra1</C>)
-          remains live as a backward-compatible alias.
+          Blood RPC exposes a Blood-first Solana JSON-RPC 2.0 (70+ methods), Yellowstone Dragon&apos;s Mouth gRPC,
+          Metaplex/Helius DAS, Priority Fee &amp; Jito Tip Floor Oracle, QUIC write-path, and Jito / BAM Block Engine
+          surface served live from Amsterdam bare-metal NVMe at <C>https://rpc.bloodclient.app</C>,{" "}
+          <C>wss://rpc.bloodclient.app/ws</C>, and <C>https://grpc.bloodclient.app:443</C>. The P2P verifying{" "}
+          <C>node/</C> ingests and verifies Solana blocks over gossip and shred repair with <C>0 external RPC</C>, and
+          every local NVMe/RAM hit (<C>X-Blood-Source: blood-state</C>, <C>blood-node</C>, or <C>blood-svm</C>) emits{" "}
+          <C>X-Blood-Rpc-Calls: 0</C>; unexecuted transaction status verification, cold/stale account balances outside
+          executed venues, and upstream-only historical queries transparently fail over rather than returning stale
+          balances as authoritative or synthetic <C>err: null</C>. Direct DNS <C>A</C> + <C>HTTPS</C> (
+          <C>alpn=h3,h2</C>) records advertise HTTP/3 QUIC and HTTP/2 into Caddy TLS over Linux <C>BBR</C> +{" "}
+          <C>fq</C> pacing + <C>initcwnd 32</C>, dispatching natively inside <C>blood-state</C> (
+          <C>state/src/rpc.rs</C>, <C>state/src/ws.rs</C>, and <C>state/src/grpc.rs</C>).{" "}
+          <strong>Wave A (live in Amsterdam)</strong> pins workloads across dual-CCD Ryzen 9 7950X isolation backed by
+          a <C>60 GiB</C> DDR5 RAM hierarchy (<C>48 GiB</C> RocksDB <C>HyperClockCache</C> + <C>6 GiB</C> 64-shard
+          zero-<C>spawn_blocking</C> <C>HotAccountCache</C> + <C>1M</C> <C>MintDecimalsCache</C> +{" "}
+          <C>OwnerTokenIndex</C>), Rayon <C>QD=16</C> <C>batched_multi_get_cf_opt</C>, zero-DOM streaming JSON with
+          in-Rust <C>zstd</C> (serving a 500-token whale warm in <C>0.37 ms</C>), a zero-hop in-process{" "}
+          <C>FeeOracle</C> &amp; <C>TipFloorOracle</C>, shred-level <C>BTAP v2</C> (<C>?early=1</C> &rarr;{" "}
+          <C>processed</C> WS commitment), multiplexed full-duplex JSON-RPC + <C>bloodStateSubscribe</C> over one
+          WebSocket, idempotent <C>GET /v1/*</C> + <C>GET /rpc?m=...</C>, and zero-preflight{" "}
+          <C>Content-Type: text/plain</C> browser RPC. <strong>Wave B (<C>blood-edge/</C>)</strong> adds a standalone
+          Rust Push-Edge and Regional Write-Relay subscribing to Amsterdam&apos;s <C>bloodStateSubscribe</C> + dynamic{" "}
+          <C>accountSubscribe</C> stream for <C>0.005 ms</C> local compute with zero single-user cache misses, a{" "}
+          <C>2.5 s</C> post-write read-your-writes consistency bypass, and regional Jito Block Engine vs Amsterdam
+          Blood Prophet QUIC racing (complementing the optional <C>edge/</C> Cloudflare Anycast Worker). Every response
+          reports proof telemetry in <C>X-Blood-Source</C>, <C>X-Blood-Rpc-Calls</C>, and <C>X-Blood-Latency-Ms</C>{" "}
+          (plus <C>X-Blood-Edge-Cache</C>, <C>X-Blood-Edge-Colo</C>, and <C>X-Blood-Origin-Ms</C> on edge POPs);{" "}
+          <C>https://bloodclient.app/api/rpc</C> (EU-pinned <C>fra1</C>) remains live as a backward-compatible alias.
         </P>
 
         <Table
@@ -229,10 +234,11 @@ export async function BloodRpcApi() {
                 <C>6 GiB</C> 64-shard <C>HotAccountCache</C> + <C>1M</C> <C>MintDecimalsCache</C> +{" "}
                 <C>OwnerTokenIndex</C>), Rayon <C>QD=16</C> <C>batched_multi_get_cf_opt</C>, zero-DOM streaming JSON +
                 in-Rust <C>zstd</C> (<C>0.37 ms</C> 500-token whale warm; <C>0.01–0.04 ms</C> hot SWR), zero-preflight{" "}
-                <C>Content-Type: text/plain</C> browser POSTs, 48 native Rust methods (30 core parity on <C>/api/rpc</C>,
-                up to <C>100</C>-item batch / <C>2 MiB</C> body, <C>45</C> read-only methods on <C>GET /rpc</C>),
-                SIMD-0385 Transaction v1 (<C>0x81</C>, up to <C>4,096 B</C>), <C>BlockFooterV1.bank_hash</C>, real{" "}
-                <C>getBlock(full)</C> NVMe tx hydration, RocksDB secondary-indexed <C>GPAv2</C> +{" "}
+                <C>Content-Type: text/plain</C> browser POSTs, 70+ native Rust Solana JSON-RPC methods (up to{" "}
+                <C>100</C>-item batch / <C>2 MiB</C> body, read-only methods on <C>GET /rpc</C>, <C>finalized</C>{" "}
+                commitment support, per-IP rate limiting at <C>429 / -32005</C>), SIMD-0385 Transaction v1 (
+                <C>0x81</C>, up to <C>4,096 B</C>), <C>BlockFooterV1.bank_hash</C>, real <C>getBlock(full)</C> NVMe
+                tx hydration, non-truncating RocksDB <C>getProgramAccounts</C> (<C>-32005</C> &rarr; <C>GPAv2</C>) +{" "}
                 <C>getTokenLargestAccounts</C>, zero-hop <C>TipFloorOracle</C>, and <C>GET /</C> manifest (
                 <C>blood-client-0.0.23</C>).
               </>,
@@ -312,9 +318,9 @@ export async function BloodRpcApi() {
                 <span className="text-[14px]"><C>https://bloodclient.app/api/stream</C></span>
               </>,
               <>
-                Zero-RPC Server-Sent Events push feed streaming verified <C>blocks</C>, <C>swaps</C>, <C>spoofs</C>,{" "}
-                <C>fundings</C>, and <C>fees</C> deltas (<C>?channels=...&amp;since=&lt;slot&gt;</C>) with 10 s{" "}
-                <C>: ping</C> keepalives and clean 50 s reconnect handoff.
+                Blood-first Server-Sent Events push feed streaming verified <C>blocks</C>, <C>swaps</C>,{" "}
+                <C>spoofs</C>, <C>fundings</C>, and <C>fees</C> deltas (<C>?channels=...&amp;since=&lt;slot&gt;</C>)
+                with 10 s <C>: ping</C> keepalives and clean 50 s reconnect handoff.
               </>,
             ],
           ]}
@@ -399,9 +405,9 @@ export async function BloodRpcApi() {
 
         <div className="card grid grid-cols-1 divide-y divide-white/10 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
           {[
-            ["Waves 1–2 · Wire v1, FEC & BSHM v3", "SIMD-0385 v1 (0x81, 4,096B), BlockFooterV1.bank_hash, GF(2^8) RS FEC (0x11d), 4-thread Verify Tiles (69.5% mid-slot hit), /dev/shm BSHM v3 SPMC ring"],
-            ["Wave 3 · 48 RPC, gRPC & BAM", "Live https://grpc.bloodclient.app:443 Yellowstone gRPC, CF_PROGRAM_ACCOUNTS GPAv2 + CF_MINT_HOLDERS top-20, Jito BAM DBI, 0-hop TipFloorOracle"],
-            ["Wave 4 · Protosol & Alpenglow", "Firedancer protosol 62/62 + 4/4 official .fix, 2026 syscalls & precompiles (Poseidon, BN254, Secp256r1), pure-Blood BLS12-381 RFC 9380 + Votor"],
+            ["Waves 1–2 · Wire v1, FEC & BSHM v3", "SIMD-0385 v1 (0x81, 4,096B), BlockFooterV1.bank_hash, GF(2^8) RS FEC (0x11d), 4-thread Verify Tiles, /dev/shm BSHM v3 SPMC ring"],
+            ["Wave 3+ · 70+ RPC, gRPC & BAM", "Live https://grpc.bloodclient.app:443 Yellowstone gRPC, non-truncating GPAv2 + CF_MINT_HOLDERS top-20, Jito BAM DBI, 0-hop TipFloorOracle"],
+            ["Wave 4 · Protosol & Alpenglow", "Firedancer protosol 62/62 + 4/4 official .fix, 2026 syscalls & precompiles (Poseidon, BN254, Secp256r1), pure-Blood BLS12-381 RFC 9380 + Votor verifier"],
           ].map(([tier, detail], i) => (
             <div key={tier} className="min-w-0 px-4 py-3.5">
               <p className={`font-mono text-[12px] font-semibold ${i === 2 ? "text-up" : "text-accent"}`}>{tier}</p>
@@ -410,7 +416,7 @@ export async function BloodRpcApi() {
           ))}
         </div>
 
-        <Callout look="rule" title="Strict envelope validation, batch caps, and error sanitization">
+        <Callout look="rule" title="Strict envelope validation, commitment depth, non-truncating GPA, and honest state semantics">
           <ul className="mt-2 grid gap-1.5 text-[15.5px] leading-[1.55]">
             <li>
               <C>2 MiB</C> body cap (<C>2,097,152 B</C>, <C>413 / -32600</C>) and single object or batch of{" "}
@@ -420,11 +426,26 @@ export async function BloodRpcApi() {
             <li>
               Invalid methods (<C>-32601</C>) and malformed Base58 pubkeys, signatures, blockhashes, 64-hex bundle IDs,
               legacy/v0 txs &gt; <C>1,232 B</C>, or SIMD-0385 Transaction v1 (<C>0x81</C>) txs &gt; <C>4,096 B</C> fail
-              at <C>-32602</C> with <C>0 RPC</C>.
+              at <C>-32602</C> with <C>0 external RPC</C>.
             </li>
             <li>
-              Error strings redact URLs, API keys, and auth tokens (240-char cap); rate limits enforce{" "}
-              <C>600 req/min</C> general and <C>60 req/min</C> send bursts (<C>429 / -32005</C>).
+              <strong>Commitment levels &amp; per-IP rate limiting:</strong> supports <C>processed</C>,{" "}
+              <C>confirmed</C>, and <C>finalized</C> commitment semantics across slot, height, account, block, and
+              signature queries; per-IP 64-shard rate limits enforce <C>600 req/min</C> general reads and{" "}
+              <C>60 req/min</C> mutating writes, returning HTTP <C>429</C> and JSON-RPC <C>-32005</C> (error strings
+              redact URLs, API keys, and auth tokens within a 240-char cap).
+            </li>
+            <li>
+              <strong>Non-truncating <C>getProgramAccounts</C>:</strong> oversized program scans never silently
+              truncate; <C>blood-state</C> returns JSON-RPC <C>-32005</C> directing callers to cursor-paginated{" "}
+              <C>getProgramAccountsV2</C> (<C>limit</C> + <C>paginationKey</C>).
+            </li>
+            <li>
+              <strong>Honest execution-status &amp; balance semantics:</strong> <C>getSignatureStatuses</C> and{" "}
+              <C>getTransaction</C> never synthesize a fake <C>err: null</C> for unexecuted transactions whose outcome
+              has not been verified; <C>getBalance</C> and <C>getAccountInfo</C> never serve stale unexecuted balances
+              as authoritative, falling back to upstream RPC (or surfacing an explicit miss under <C>bloodOnly: true</C>
+              ).
             </li>
           </ul>
         </Callout>
@@ -432,31 +453,28 @@ export async function BloodRpcApi() {
 
       <Part id="methods">
         <P>
-          All 48 native Rust methods in <C>state/src/rpc.rs</C> — spanning the 30 core methods in{" "}
-          <C>BLOOD_RPC_METHODS</C>, 5 Wave A extensions (<C>getTokenAccountBalance</C>, <C>getTokenSupply</C>,{" "}
-          <C>sendJitoTransaction</C>, <C>blood_getSchedule</C>, <C>blood_getLive</C>), 9 Wave 1 zero-index standard
-          Solana RPCs (<C>getMinimumBalanceForRentExemption</C>, <C>getGenesisHash</C>, <C>getSlotLeader</C>,{" "}
-          <C>getSlotLeaders</C>, <C>getLeaderSchedule</C>, <C>getVoteAccounts</C>, <C>getBlockTime</C>,{" "}
-          <C>getBlocks</C>, <C>getFirstAvailableBlock</C>), and 4 Wave 3 indexed &amp; BAM methods (
-          <C>getProgramAccounts</C>, <C>getProgramAccountsV2</C>, <C>getTokenLargestAccounts</C>, <C>getTipFloor</C>)
-          — are served natively in <C>blood-state</C> on <C>https://rpc.bloodclient.app</C> alongside live Yellowstone
-          Dragon&apos;s Mouth gRPC at <C>https://grpc.bloodclient.app:443</C>, with core parity in{" "}
-          <C>web/src/lib/blood-rpc.ts</C> for the EU-pinned (<C>fra1</C>) <C>https://bloodclient.app/api/rpc</C> alias.
-          Hot paths bypass Tokio <C>spawn_blocking</C> through dual-CCD Ryzen 9 7950X isolation and <C>60 GiB</C> of
-          DDR5 RAM (<C>48 GiB</C> RocksDB <C>HyperClockCache</C>, <C>6 GiB</C> 64-shard <C>HotAccountCache</C>,{" "}
-          <C>1M</C> <C>MintDecimalsCache</C>, and in-RAM <C>OwnerTokenIndex</C>), fed over the Wave 2 zero-copy{" "}
+          All 70+ native Rust methods in <C>state/src/rpc.rs</C> — spanning core Solana chain, cluster, slot, block,
+          epoch, inflation, supply, stake, account, SPL/Token-2022, transaction, priority fee, DAS, Jito/BAM bundle,
+          ZK proof, and <C>blood_*</C> intelligence RPCs — are served directly in <C>blood-state</C> on{" "}
+          <C>https://rpc.bloodclient.app</C> alongside live Yellowstone Dragon&apos;s Mouth gRPC at{" "}
+          <C>https://grpc.bloodclient.app:443</C>, with core compatibility in <C>web/src/lib/blood-rpc.ts</C> for the
+          EU-pinned (<C>fra1</C>) <C>https://bloodclient.app/api/rpc</C> alias. Hot paths bypass Tokio{" "}
+          <C>spawn_blocking</C> through dual-CCD Ryzen 9 7950X isolation and <C>60 GiB</C> of DDR5 RAM (
+          <C>48 GiB</C> RocksDB <C>HyperClockCache</C>, <C>6 GiB</C> 64-shard <C>HotAccountCache</C>, <C>1M</C>{" "}
+          <C>MintDecimalsCache</C>, and in-RAM <C>OwnerTokenIndex</C>), fed over the Wave 2 zero-copy{" "}
           <C>/dev/shm</C> <C>BSHM</C> v3 SPMC ring from pure-Blood <C>GF(2^8)</C> Reed-Solomon FEC and 4-thread Verify
           Tiles, streaming zero-DOM JSON with in-Rust <C>zstd</C> (<C>0.01–0.04 ms</C> hot compute; <C>0.37 ms</C> for
           a 500-token whale warm lookup). Browser callers avoid CORS preflight via <C>Content-Type: text/plain</C>{" "}
           POSTs, idempotent <C>GET /v1/*</C> / <C>GET /rpc?m=...</C>, or multiplexed unary calls over{" "}
           <C>wss://rpc.bloodclient.app/ws</C>, while Wave B <C>blood-edge/</C> POPs serve regional reads in{" "}
-          <C>0.005 ms</C> from live push state. Cold reads fan out over Rayon <C>QD=16</C>{" "}
-          <C>batched_multi_get_cf_opt</C> before any upstream fallback, dual-seeding misses back into NVMe.
+          <C>0.005 ms</C> from live push state. Cold or stale unexecuted reads fan out over Rayon <C>QD=16</C>{" "}
+          <C>batched_multi_get_cf_opt</C> before falling back transparently to upstream failover RPC (reporting{" "}
+          <C>X-Blood-Rpc-Calls &ge; 1</C>) and dual-seeding verified results back into NVMe.
         </P>
 
-        <GroupHeading>Chain, Cluster &amp; Blockhash (13 methods)</GroupHeading>
+        <GroupHeading>Chain, Cluster, Epoch, Inflation &amp; Blockhash (27 methods)</GroupHeading>
         <Table
-          label="Chain, cluster, and blockhash JSON-RPC methods"
+          label="Chain, cluster, epoch, inflation, and blockhash JSON-RPC methods"
           head={METHOD_HEAD}
           named={METHOD_NAMED}
           widths={METHOD_WIDTHS}
@@ -475,6 +493,12 @@ export async function BloodRpcApi() {
               <>Returns <C>solana-core: &quot;blood-client-0.0.23&quot;</C>, <C>feature-set: 0</C>, <C>blood-svm: true</C>.</>,
             ],
             [
+              <MethodName>getIdentity</MethodName>,
+              "Blood Node",
+              "0 RPC",
+              <>Returns the verifying node&apos;s Ed25519 identity pubkey (<C>&#123; identity &#125;</C>).</>,
+            ],
+            [
               <MethodName>getGenesisHash</MethodName>,
               "Blood State",
               "0 RPC",
@@ -490,7 +514,19 @@ export async function BloodRpcApi() {
               <MethodName>getSlot</MethodName>,
               "Blood Node",
               "0 RPC",
-              "Verified chain head slot directly from Blood Node gossip/repair state.",
+              <>Supports <C>processed</C>, <C>confirmed</C>, and <C>finalized</C> commitment levels directly from verified P2P state.</>,
+            ],
+            [
+              <MethodName>getMaxRetransmitSlot</MethodName>,
+              "Blood Node",
+              "0 RPC",
+              "Highest slot observed on retransmit / shred ingress stage.",
+            ],
+            [
+              <MethodName>getMaxShredInsertSlot</MethodName>,
+              "Blood Node",
+              "0 RPC",
+              "Highest slot with verified shreds inserted into the local ledger.",
             ],
             [
               <MethodName>getSlotLeader</MethodName>,
@@ -517,28 +553,94 @@ export async function BloodRpcApi() {
               <>Params: <C>[&#123; votePubkey?, keepUnstakedDelinquents?, delinquentSlotDistance? &#125;?]</C>. Active epoch vote stakes and commissions from <C>CF_EPOCH_STAKES</C>.</>,
             ],
             [
+              <MethodName>getClusterNodes</MethodName>,
+              "Blood Node CRDS",
+              "0 RPC",
+              "Live gossip peer roster with pubkey, gossip/TPU/RPC addresses, software version, and shred version.",
+            ],
+            [
               <MethodName>getBlockHeight</MethodName>,
               "Blood SVM → Node",
               "0 RPC",
-              <>Anchored chain height from <C>/market/rpc/epoch</C>; <C>finalized</C> uses fallback unless <C>bloodOnly: true</C>.</>,
+              <>Anchored chain height supporting <C>processed</C>, <C>confirmed</C>, and <C>finalized</C> commitment levels.</>,
             ],
             [
               <MethodName>getEpochInfo</MethodName>,
-              "Blood SVM",
+              "Blood SVM + State",
               "0 RPC",
               <>Returns <C>absoluteSlot</C>, <C>blockHeight</C>, <C>epoch</C>, <C>slotIndex</C>, <C>slotsInEpoch</C> (432,000), <C>transactionCount</C>.</>,
+            ],
+            [
+              <MethodName>getEpochSchedule</MethodName>,
+              "Blood State Sysvar",
+              "0 RPC",
+              <>Mainnet <C>EpochSchedule</C> sysvar (<C>slotsPerEpoch</C>, <C>leaderScheduleSlotOffset</C>, <C>warmup</C>, <C>firstNormalEpoch</C>, <C>firstNormalSlot</C>).</>,
+            ],
+            [
+              <MethodName>getTransactionCount</MethodName>,
+              "Blood State NVMe",
+              "0 RPC",
+              <>Cumulative ledger transaction count anchored from verified blocks (supports <C>commitment</C>).</>,
+            ],
+            [
+              <MethodName>getRecentPerformanceSamples</MethodName>,
+              "Blood State NVMe",
+              "0 RPC",
+              <>Params: <C>[limit?]</C> (up to 720). Per-window <C>numSlots</C>, <C>numTransactions</C>, <C>numNonVoteTransactions</C>, and <C>samplePeriodSecs</C>.</>,
+            ],
+            [
+              <MethodName>getInflationGovernor</MethodName>,
+              "Blood State",
+              "0 RPC",
+              <>Mainnet inflation parameters (<C>initial</C>, <C>terminal</C>, <C>taper</C>, <C>foundation</C>, <C>foundationTerm</C>).</>,
+            ],
+            [
+              <MethodName>getInflationRate</MethodName>,
+              "Blood State",
+              "0 RPC",
+              <>Current epoch inflation split (<C>total</C>, <C>validator</C>, <C>foundation</C>, <C>epoch</C>).</>,
+            ],
+            [
+              <MethodName>getInflationReward</MethodName>,
+              "Blood State + fallback",
+              "Blood-first",
+              <>Params: <C>[addresses[], &#123; epoch?, commitment?, minContextSlot? &#125;?]</C>. Epoch staking rewards per vote/stake address.</>,
+            ],
+            [
+              <MethodName>getSupply</MethodName>,
+              "Blood State NVMe",
+              "Blood-first",
+              <>Params: <C>[&#123; excludeNonCirculatingAccountsList?, commitment? &#125;?]</C>. Total, circulating, and non-circulating lamport supply.</>,
+            ],
+            [
+              <MethodName>getLargestAccounts</MethodName>,
+              "Blood State NVMe",
+              "Blood-first",
+              <>Params: <C>[&#123; filter?: &quot;circulating&quot; | &quot;nonCirculating&quot;, commitment? &#125;?]</C>. Top 20 lamport balances across NVMe snapshot state.</>,
+            ],
+            [
+              <MethodName>getStakeMinimumDelegation</MethodName>,
+              "Blood State",
+              "0 RPC",
+              <>Minimum active stake delegation in lamports under SIMD-0093 (<C>1 SOL</C>).</>,
+            ],
+            [
+              <MethodName>getStakeActivation</MethodName>,
+              "Blood State NVMe",
+              "Blood-first",
+              <>Params: <C>[stakePubkey, &#123; epoch?, commitment? &#125;?]</C>. Stake <C>state</C>, <C>active</C>, and <C>inactive</C> lamports from <C>SysvarStakeHistory</C>.</>,
             ],
             [
               <MethodName>getLatestBlockhash</MethodName>,
               "Blood Node + SVM",
               "0 RPC",
-              <>Verified blockhash (400 ms server coalesce) paired with anchored <C>lastValidBlockHeight</C>.</>,
+              <>Verified blockhash (supports <C>processed</C>, <C>confirmed</C>, <C>finalized</C>) paired with anchored <C>lastValidBlockHeight</C>.</>,
             ],
             [
               <MethodName>isBlockhashValid</MethodName>,
               "Blood Node",
               "0 RPC",
-              <>Params: <C>[blockhash]</C>. Checks validity directly against Blood Node&apos;s recent blockhash window.</>,
+              <>Params: <C>[blockhash, config?]</C>. Checks validity directly against Blood Node&apos;s recent blockhash window.</>,
             ],
           ]}
         />
@@ -553,51 +655,51 @@ export async function BloodRpcApi() {
           rows={[
             [
               <MethodName>getBalance</MethodName>,
-              "SVM → NVMe → LRU",
-              "0 RPC (warm)",
-              <>Params: <C>[address, config?]</C>. Resolves across SVM RAM, 1.25B-account NVMe, and LRU; cold misses dual-seed back.</>,
+              "SVM → NVMe → fallback",
+              "Blood-first",
+              <>Params: <C>[address, config?]</C>. Serves verified local state when fresh; stale/unexecuted accounts fall back cleanly (never serves stale balances as authoritative).</>,
             ],
             [
               <MethodName>getAccountInfo</MethodName>,
-              "SVM → NVMe → LRU",
-              "0 RPC (warm)",
-              <>Params: <C>[address, &#123; encoding?, dataSlice? &#125;?]</C>. Local 0-RPC fast path for <C>base64</C> with exact <C>dataSlice</C> slicing.</>,
+              "SVM → NVMe → fallback",
+              "Blood-first",
+              <>Params: <C>[address, &#123; encoding?, dataSlice?, commitment? &#125;?]</C>. Local NVMe fast path for <C>base64</C> with exact <C>dataSlice</C>; stale/unexecuted misses fall back.</>,
             ],
             [
               <MethodName>getMultipleAccounts</MethodName>,
-              "SVM → NVMe → LRU",
-              "0 RPC (warm)",
-              <>Params: <C>[addresses[0..100], &#123; encoding?, dataSlice?, noCache? &#125;?]</C>. Batch SVM + NVMe lookups; only misses hit 1 upstream fill.</>,
+              "SVM → NVMe → fallback",
+              "Blood-first",
+              <>Params: <C>[addresses[0..100], &#123; encoding?, dataSlice?, noCache? &#125;?]</C>. Batch local lookups; only stale or missing keys hit 1 upstream fill.</>,
             ],
             [
               <MethodName>getProgramAccounts</MethodName>,
               "CF_PROGRAM_ACCOUNTS",
               "0 RPC",
-              <>Params: <C>[programId, &#123; encoding?, filters?, dataSlice?, withContext? &#125;?]</C>. RocksDB secondary index with inline <C>dataSize</C> and 8-byte discriminator pre-filtering.</>,
+              <>Params: <C>[programId, &#123; encoding?, filters?, dataSlice?, withContext? &#125;?]</C>. Secondary-indexed scan with inline <C>dataSize</C> + 8-byte discriminator; oversized scans return non-truncating <C>-32005</C> directing to <C>getProgramAccountsV2</C>.</>,
             ],
             [
               <MethodName>getProgramAccountsV2</MethodName>,
               "CF_PROGRAM_ACCOUNTS",
               "0 RPC",
-              <>Params: <C>[programId, &#123; limit?: 1..10000, paginationKey?, changedSinceSlot?, filters? &#125;?]</C>. Cursor-paginated Helius-compatible GPAv2 over RocksDB prefix seek.</>,
+              <>Params: <C>[programId, &#123; limit?: 1..10000, paginationKey?, changedSinceSlot?, filters? &#125;?]</C>. Deterministic cursor-paginated GPAv2 over RocksDB prefix seek.</>,
             ],
             [
               <MethodName>getTokenAccountsByOwner</MethodName>,
               "OwnerTokenIndex → NVMe",
-              "0 RPC (warm)",
+              "Blood-first",
               <>Params: <C>[owner, &#123; mint &#125; | &#123; programId &#125;, config?]</C>. SPL + Token-2022 index (up to 500 accts) streamed via zero-DOM JSON + in-Rust <C>zstd</C> (500-token whale warm in <C>0.37 ms</C>).</>,
             ],
             [
               <MethodName>getTokenAccountBalance</MethodName>,
               "HotAccountCache → NVMe",
-              "0 RPC (warm)",
-              <>Params: <C>[tokenAccount, config?]</C>. Decodes SPL / Token-2022 balance + <C>MintDecimalsCache</C> directly from RAM/NVMe.</>,
+              "Blood-first",
+              <>Params: <C>[tokenAccount, config?]</C>. Decodes SPL / Token-2022 balance + <C>MintDecimalsCache</C> from local state, falling back if stale/unexecuted.</>,
             ],
             [
               <MethodName>getTokenSupply</MethodName>,
               "HotAccountCache → NVMe",
-              "0 RPC (warm)",
-              <>Params: <C>[mint, config?]</C>. Reads 82-byte SPL / Token-2022 mint supply and decimals directly from RAM/NVMe.</>,
+              "Blood-first",
+              <>Params: <C>[mint, config?]</C>. Reads 82-byte SPL / Token-2022 mint supply and decimals from local RAM/NVMe.</>,
             ],
             [
               <MethodName>getTokenLargestAccounts</MethodName>,
@@ -608,15 +710,15 @@ export async function BloodRpcApi() {
             [
               <MethodName>getSignaturesForAddress</MethodName>,
               "Blood State NVMe",
-              "0 RPC (warm)",
-              <>Params: <C>[address, &#123; limit?: 1..1000, before?, until?, bloodOnly? &#125;?]</C>. Served at 0 RPC when NVMe history is complete or satisfies <C>limit</C>.</>,
+              "Blood-first",
+              <>Params: <C>[address, &#123; limit?: 1..1000, before?, until?, bloodOnly? &#125;?]</C>. Served locally when NVMe history is complete or satisfies <C>limit</C>; otherwise falls back.</>,
             ],
           ]}
         />
 
-        <GroupHeading>Blocks, Transactions &amp; Execution (8 methods)</GroupHeading>
+        <GroupHeading>Blocks, Ledger Bounds, Transactions &amp; Execution (14 methods)</GroupHeading>
         <Table
-          label="Blocks, transactions, and execution JSON-RPC methods"
+          label="Blocks, ledger bounds, transactions, and execution JSON-RPC methods"
           head={METHOD_HEAD}
           named={METHOD_NAMED}
           widths={METHOD_WIDTHS}
@@ -625,8 +727,20 @@ export async function BloodRpcApi() {
             [
               <MethodName>getBlock</MethodName>,
               "Blood State NVMe",
-              "0 RPC (warm)",
-              <>Params: <C>[slot, &#123; encoding?, transactionDetails?, bloodOnly? &#125;?]</C>. Real <C>full</C> and <C>accounts</C> tx hydration from NVMe <C>CF_TXS</C> (plus <C>signatures</C>, <C>none</C>), parent <C>previousBlockhash</C>, and anchored <C>blockHeight</C>.</>,
+              "Blood-first",
+              <>Params: <C>[slot, &#123; encoding?, transactionDetails?, rewards?, bloodOnly? &#125;?]</C>. Real <C>full</C> and <C>accounts</C> tx hydration from NVMe <C>CF_TXS</C>, parent <C>previousBlockhash</C>, and anchored <C>blockHeight</C>.</>,
+            ],
+            [
+              <MethodName>getBlockCommitment</MethodName>,
+              "Blood State NVMe",
+              "0 RPC",
+              <>Params: <C>[slot]</C>. Stake commitment breakdown and total active stake for a verified block slot.</>,
+            ],
+            [
+              <MethodName>getBlockProduction</MethodName>,
+              "Blood State Prophet",
+              "0 RPC",
+              <>Params: <C>[&#123; identity?, range?: &#123; firstSlot, lastSlot? &#125;, commitment? &#125;?]</C>. Per-validator leader turns vs verified produced blocks.</>,
             ],
             [
               <MethodName>getBlockTime</MethodName>,
@@ -641,28 +755,52 @@ export async function BloodRpcApi() {
               <>Params: <C>[startSlot, endSlot?, config?]</C> (max <C>500,000</C> slots). Walks <C>CF_BLOCKS</C> and parent chains across skipped slots.</>,
             ],
             [
+              <MethodName>getBlocksWithLimit</MethodName>,
+              "Blood State NVMe",
+              "0 RPC",
+              <>Params: <C>[startSlot, limit, config?]</C>. Returns up to <C>limit</C> confirmed/finalized slots starting at <C>startSlot</C>.</>,
+            ],
+            [
               <MethodName>getFirstAvailableBlock</MethodName>,
               "Blood State NVMe",
               "0 RPC",
               "No parameters. Returns the earliest available block slot retained in local RocksDB NVMe.",
             ],
             [
+              <MethodName>minimumLedgerSlot</MethodName>,
+              "Blood State NVMe",
+              "0 RPC",
+              "No parameters. Returns the lowest slot with ledger metadata present in local storage.",
+            ],
+            [
+              <MethodName>getHighestSnapshotSlot</MethodName>,
+              "Blood State NVMe",
+              "0 RPC",
+              <>Returns <C>&#123; full, incremental &#125;</C> slots for the local snapshot baseline.</>,
+            ],
+            [
+              <MethodName>getFeeForMessage</MethodName>,
+              "Blood State",
+              "Blood-first",
+              <>Params: <C>[base64Message, config?]</C>. Computes signature base fee (5,000 lamports/sig) against a verified recent blockhash.</>,
+            ],
+            [
               <MethodName>getTransaction</MethodName>,
               "Blood SVM → NVMe",
-              "0 RPC (warm)",
-              <>Params: <C>[signature, &#123; encoding?, fullMeta?, bloodOnly? &#125;?]</C>. Serves <C>json</C>, <C>base64</C>, and <C>base58</C> locally from SVM 20k ring and NVMe (Legacy, v0, and SIMD-0385 v1).</>,
+              "Blood-first",
+              <>Params: <C>[signature, &#123; encoding?, fullMeta?, bloodOnly? &#125;?]</C>. Serves local SVM/NVMe records when executed; falls back for unexecuted/full-meta traces rather than fabricating <C>err: null</C>.</>,
             ],
             [
               <MethodName>getSignatureStatuses</MethodName>,
-              "SVM → Node → NVMe",
-              "0 RPC (warm)",
-              <>Params: <C>[signatures[1..256], config?]</C>. Batch SVM statuses, Node <C>/sent</C>, and batch NVMe lookup before any fallback.</>,
+              "SVM → Node → fallback",
+              "Blood-first",
+              <>Params: <C>[signatures[1..256], config?]</C>. Never fabricates <C>err: null</C> for unexecuted txs; falls back to verify execution outcome whenever local replay did not execute the tx.</>,
             ],
             [
               <MethodName>simulateTransaction</MethodName>,
               "Blood SVM sBPF",
-              "0 RPC (local)",
-              <>Params: <C>[encodedTx, config?]</C>. Local sBPF execution with 1-shot NVMe hydration (up to 100 keys) and optional <C>innerInstructions</C>.</>,
+              "Blood-first",
+              <>Params: <C>[encodedTx, config?]</C>. Local sBPF execution with 1-shot NVMe hydration (up to 100 keys) and fallback when <C>sigVerify</C> or unexecuted accounts require it.</>,
             ],
             [
               <MethodName>sendTransaction</MethodName>,
@@ -706,14 +844,14 @@ export async function BloodRpcApi() {
           rows={[
             [
               <MethodName>getAsset</MethodName>,
-              "Blood SVM",
-              "0 RPC (warm)",
+              "Blood SVM + fallback",
+              "Blood-first",
               <>Params: <C>&#123; id &#125;</C> or <C>[mint]</C>. Metaplex/Helius <C>FungibleToken</C> schema plus <C>blood_forensics</C> (cap, holders, curve, pool, authorities, extensions).</>,
             ],
             [
               <MethodName>getAssetsByOwner</MethodName>,
-              "Blood SVM",
-              "0 RPC",
+              "Blood SVM + fallback",
+              "Blood-first",
               <>Params: <C>&#123; ownerAddress, page?, limit? &#125;</C> or <C>[wallet]</C>. Paginated (<C>1..1000</C>) fungible balances with ATA and live USDC <C>price_info</C>.</>,
             ],
           ]}
@@ -772,9 +910,9 @@ export async function BloodRpcApi() {
           ]}
         />
 
-        <GroupHeading>Blood-Native Intelligence (6 methods)</GroupHeading>
+        <GroupHeading>Blood-Native Intelligence, Proofs &amp; ZK (11 methods)</GroupHeading>
         <Table
-          label="Blood-native intelligence JSON-RPC methods"
+          label="Blood-native intelligence, proofs, and ZK JSON-RPC methods"
           head={METHOD_HEAD}
           named={METHOD_NAMED}
           widths={METHOD_WIDTHS}
@@ -816,22 +954,60 @@ export async function BloodRpcApi() {
               "0 RPC",
               <>Params: <C>[wallet]</C> or <C>&#123; address &#125;</C>. Trading terminal attribution and decoy-mask spoofing proofs (<C>realName</C>, <C>decoyName</C>, <C>maskKind</C>).</>,
             ],
+            [
+              <MethodName>blood_getProof</MethodName>,
+              "Blood State Proof",
+              "0 RPC",
+              <>Cryptographic block, transaction, and account proof artifacts anchored to local verified state.</>,
+            ],
+            [
+              <MethodName>blood_getEpochValidators</MethodName>,
+              "Blood State Prophet",
+              "0 RPC",
+              <>Active epoch validator stake distribution and BLS metadata from <C>CF_EPOCH_STAKES</C>.</>,
+            ],
+            [
+              <MethodName>getCompressedAccount</MethodName>,
+              "Blood State ZK",
+              "0 RPC",
+              <>Reads Light Protocol compressed account state tracked locally by <C>ZkWatcher</C>.</>,
+            ],
+            [
+              <MethodName>getCompressedAccountProof</MethodName>,
+              "Blood State ZK",
+              "0 RPC",
+              <>Merkle inclusion proof for a locally indexed compressed account.</>,
+            ],
+            [
+              <MethodName>blood_verifyGroth16</MethodName>,
+              "Blood State ZK",
+              "0 RPC",
+              <>Pure-Rust BN254 Groth16 pairing verification inside <C>state/src/zk.rs</C>.</>,
+            ],
           ]}
         />
 
         <Callout look="note" title="Routing nuances and Blood-specific config flags">
           <ul className="mt-2 grid gap-2.5 text-[16.5px] leading-[1.6]">
             <li>
-              <C>getTransaction</C>: Default and <C>encoding: &quot;json&quot;</C> resolve from Blood SVM&apos;s 20,000-tx
-              ring and then Blood State NVMe (<C>0 RPC</C>); <C>encoding: &quot;base64&quot;</C> and{" "}
-              <C>&quot;base58&quot;</C> serve raw wire bytes directly from NVMe (<C>0 RPC</C>). Requests asking for{" "}
-              <C>encoding: &quot;jsonParsed&quot;</C>, <C>&quot;base64+zstd&quot;</C>, or <C>fullMeta: true</C> pass
-              through to upstream RPC for full parsed inner instruction metadata unless <C>bloodOnly: true</C> is set.
+              <C>getTransaction</C> &amp; <C>getSignatureStatuses</C>: Executed transactions in Blood SVM&apos;s
+              20,000-tx ring resolve locally (<C>X-Blood-Rpc-Calls: 0</C>). Unexecuted transactions never receive a
+              fabricated <C>err: null</C> — they fall back to upstream RPC to verify real execution status unless{" "}
+              <C>bloodOnly: true</C> is explicitly set. Requests asking for <C>encoding: &quot;jsonParsed&quot;</C>,{" "}
+              <C>&quot;base64+zstd&quot;</C>, or <C>fullMeta: true</C> also pass through for full parsed inner
+              instruction metadata.
             </li>
             <li>
-              <C>getMultipleAccounts</C>: Passing <C>noCache: true</C> in the config object skips the 10-second,
-              2,000-entry Hybrid LRU cache while still resolving from Blood SVM RAM and Level 3 Blood State NVMe before
-              any upstream fill. The flag is stripped before forwarding.
+              <C>getBalance</C>, <C>getAccountInfo</C> &amp; <C>getMultipleAccounts</C>: Local NVMe state is served
+              when fresh and authoritative; stale or unexecuted accounts fall back cleanly rather than returning stale
+              balances as authoritative. Passing <C>noCache: true</C> skips the 10-second, 2,000-entry Hybrid LRU cache
+              (flag stripped before forwarding).
+            </li>
+            <li>
+              <C>getProgramAccounts</C>: Backed by RocksDB <C>CF_PROGRAM_ACCOUNTS</C> with inline <C>dataSize</C> and
+              8-byte discriminator filters. When a scan exceeds safe single-response bounds, <C>blood-state</C> never
+              silently truncates — it returns JSON-RPC <C>-32005</C> instructing callers to paginate deterministically
+              via <C>getProgramAccountsV2</C>.
             </li>
             <li>
               <C>sendTransaction</C>: Runs a dual-rail write path with zero upstream RPC overhead. On the direct QUIC
@@ -953,7 +1129,7 @@ export async function BloodRpcApi() {
           <C>StateDb</C>, it combines all 6 standard Solana Geyser streams, Blood&apos;s unified{" "}
           <C>bloodStateSubscribe</C> push stream, shred-level <C>BTAP v2</C> (<C>?early=1</C>) ingestion feeding{" "}
           <C>processed</C> WS commitment before block completion, AND non-blocking unary JSON-RPC 2.0 dispatch for all
-          48 native methods (up to <C>16</C> concurrent in-flight calls per socket) over one persistent connection.
+          70+ native methods (up to <C>16</C> concurrent in-flight calls per socket) over one persistent connection.
           Browser clients share this socket via <C>web/src/lib/blood-socket.ts</C> (falling back cleanly to
           zero-preflight <C>Content-Type: text/plain</C> POSTs when closed), while Wave B <C>blood-edge/</C> POPs hold
           persistent <C>bloodStateSubscribe</C> + dynamic <C>accountSubscribe</C> streams to serve regional reads in{" "}
@@ -1103,7 +1279,7 @@ export async function BloodRpcApi() {
         <Code code={QUICKSTART_CURL} file="batch-verify.sh" lang="shellscript" />
 
         <Callout look="note" title="Interactive workbench, live speed test, and related architecture">
-          Test all 48 native Rust RPC methods interactively, inspect live WebSocket, Yellowstone gRPC (
+          Test all 70+ native Rust RPC methods interactively, inspect live WebSocket, Yellowstone gRPC (
           <C>https://grpc.bloodclient.app:443</C>), and SSE frames, and run the
           browser-measured{" "}
           <strong>Live RPC Speed Test</strong> (benchmarking 6 live mainnet queries: <C>getSlot</C>,{" "}

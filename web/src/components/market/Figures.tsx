@@ -82,7 +82,7 @@ export function Figures({ market, pools, sol }: { market: Market | null; pools: 
               aria-pressed={active}
               title={change != null ? `${one} change: ${percent(change)}` : `${one} change`}
               onClick={() => setFrame(one)}
-              className={`relative flex h-[28px] min-w-0 items-center justify-center gap-1 overflow-hidden px-1 text-[11px] leading-none tabular-nums transition-colors focus-visible:-outline-offset-2 xl:h-[36px] ${
+              className={`relative flex h-[28px] min-w-0 items-center justify-center gap-1 overflow-hidden px-1 text-[12px] leading-none tabular-nums transition-colors focus-visible:-outline-offset-2 xl:h-[36px] ${
                 active ? "bg-[#19191c]" : "bg-panel hover:bg-well"
               }`}
             >
@@ -174,9 +174,9 @@ function MetricCell({
 }) {
   return (
     <div title={title} className="min-w-0 bg-panel px-1.5 py-[5px] text-center">
-      <dt className="truncate text-[10.5px] font-medium leading-none text-white/65">{label}</dt>
+      <dt className="truncate text-[12px] font-medium leading-none text-white/65">{label}</dt>
       <dd className={`mt-[2px] truncate text-[13px] font-semibold leading-[15px] tabular-nums ${primaryTone}`}>{primary}</dd>
-      <p className={`mt-px truncate text-[10.5px] font-medium leading-[12px] tabular-nums ${secondaryTone}`}>{secondary}</p>
+      <p className={`mt-px truncate text-[12px] font-medium leading-[14px] tabular-nums ${secondaryTone}`}>{secondary}</p>
     </div>
   );
 }

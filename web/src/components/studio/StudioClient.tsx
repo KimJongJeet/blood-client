@@ -20,6 +20,7 @@ import {
 } from "@/components/explorer/ExplorerParts";
 import {
   annotateSbpfDisassembly,
+  countSbpfInstructions,
   STUDIO_PRESETS,
   type StudioAccountDelta,
   type StudioDiagnostic,
@@ -27,6 +28,28 @@ import {
   type StudioPreset,
   type StudioSyscallRef,
 } from "@/components/studio/presets";
+
+const OFFLINE_COMPILER_NOTICE =
+  "Live compiler offline — showing pre-compiled preset artifacts only; custom source edits require live sandboxed backend";
+
+type StudioExecutionMode =
+  | "preset_preview"
+  | "live_sandboxed"
+  | "live_unsandboxed_dev"
+  | "sandbox_unavailable";
+
+function parseStudioMode(
+  raw: unknown,
+  compilerConnected: boolean,
+  sandboxed: boolean,
+): StudioExecutionMode {
+  if (raw === "live_sandboxed") return "live_sandboxed";
+  if (raw === "live_unsandboxed_dev") return "live_unsandboxed_dev";
+  if (raw === "sandbox_unavailable") return "sandbox_unavailable";
+  if (raw === "preset_preview") return "preset_preview";
+  if (compilerConnected) return sandboxed ? "live_sandboxed" : "live_unsandboxed_dev";
+  return "preset_preview";
+}
 
 /**
  * 24x22 large-pixel Blood Studio sBPF compiler blade artwork in Blood Client's 14-ink palette.
@@ -60,7 +83,9 @@ interface CompileViewState {
   ok: boolean;
   elapsedMs: number;
   cacheHit: boolean;
-  mode: "preverified" | "live" | "offline";
+  mode: StudioExecutionMode;
+  sandboxed: boolean;
+  compilerConnected: boolean;
   llvmIr: string;
   globalsCount: number;
   tlsCount: number;
@@ -80,7 +105,9 @@ interface CompileViewState {
 interface CheckViewState {
   ok: boolean;
   elapsedMs: number;
-  mode: "preverified" | "live" | "offline";
+  mode: StudioExecutionMode;
+  sandboxed: boolean;
+  compilerConnected: boolean;
   diagnostics: StudioDiagnostic[];
   offlineNotice: string | null;
 }
@@ -88,7 +115,9 @@ interface CheckViewState {
 interface RunViewState {
   ok: boolean;
   elapsedMs: number;
-  mode: "preverified" | "live" | "offline";
+  mode: StudioExecutionMode;
+  sandboxed: boolean;
+  compilerConnected: boolean;
   computeUnits: number;
   computeBudget: number;
   returnCode: number;
@@ -104,7 +133,9 @@ function initialCompileFromPreset(preset: StudioPreset): CompileViewState {
     ok: true,
     elapsedMs: preset.preverified.compileMs,
     cacheHit: true,
-    mode: "preverified",
+    mode: "preset_preview",
+    sandboxed: false,
+    compilerConnected: false,
     llvmIr: preset.preverified.llvmIr,
     globalsCount: preset.preverified.irStats.globalsCount,
     tlsCount: preset.preverified.irStats.tlsCount,
@@ -126,7 +157,9 @@ function initialCheckFromPreset(preset: StudioPreset): CheckViewState {
   return {
     ok: true,
     elapsedMs: preset.preverified.safeCheckMs,
-    mode: "preverified",
+    mode: "preset_preview",
+    sandboxed: false,
+    compilerConnected: false,
     diagnostics: [],
     offlineNotice: null,
   };
@@ -137,7 +170,9 @@ function initialRunFromPreset(preset: StudioPreset): RunViewState {
   return {
     ok: r.ok,
     elapsedMs: 4,
-    mode: "preverified",
+    mode: "preset_preview",
+    sandboxed: false,
+    compilerConnected: false,
     computeUnits: r.computeUnits,
     computeBudget: r.computeBudget,
     returnCode: r.returnCode,
@@ -157,11 +192,9 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-function barPct(value: number, max: number): number {
-  if (max <= 0 || value <= 0) return 4;
-  // Mild log compression so 12 CU vs 1,840 CU stays clearly legible side-by-side.
-  const ratio = Math.log10(value + 10) / Math.log10(max + 10);
-  return Math.max(5, Math.min(100, Math.round(ratio * 100)));
+function budgetBarPct(cu: number, budget: number): number {
+  if (budget <= 0 || cu <= 0) return 2;
+  return Math.max(2, Math.min(100, (cu / budget) * 100));
 }
 
 function downloadBase64Elf(soBase64: string, filename: string) {
@@ -171,12 +204,12 @@ function downloadBase64Elf(soBase64: string, filename: string) {
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   const blob = new Blob([bytes], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
   URL.revokeObjectURL(url);
 }
 
@@ -267,7 +300,9 @@ export function StudioClient() {
   );
   const [runState, setRunState] = useState<RunViewState>(() => initialRunFromPreset(preset));
   const [busyAction, setBusyAction] = useState<"check" | "compile" | "run" | null>(null);
-  const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
+  const [compilerConnected, setCompilerConnected] = useState<boolean>(false);
+  const [backendSandboxed, setBackendSandboxed] = useState<boolean>(false);
+  const [backendMode, setBackendMode] = useState<StudioExecutionMode>("preset_preview");
 
   const gutterRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -278,10 +313,19 @@ export function StudioClient() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
-        setBackendOnline(Boolean(data.live_backend_online));
+        const connected = Boolean(data.compilerConnected ?? data.live_backend_online);
+        const sandboxed = Boolean(data.sandboxed);
+        const mode = parseStudioMode(data.mode, connected, sandboxed);
+        setCompilerConnected(connected);
+        setBackendSandboxed(sandboxed);
+        setBackendMode(mode);
       })
       .catch(() => {
-        if (active) setBackendOnline(false);
+        if (active) {
+          setCompilerConnected(false);
+          setBackendSandboxed(false);
+          setBackendMode("preset_preview");
+        }
       });
     return () => {
       active = false;
@@ -306,13 +350,22 @@ export function StudioClient() {
         body: JSON.stringify({ source: codeToCheck }),
       });
       const data = await res.json();
+      const connected = Boolean(data.compilerConnected);
+      const sandboxed = Boolean(data.sandboxed);
+      const mode = parseStudioMode(data.mode, connected, sandboxed);
+      setCompilerConnected(connected);
+      setBackendSandboxed(sandboxed);
+      setBackendMode(mode);
+
       if (data.backend_offline) {
         setCheckState({
           ok: false,
           elapsedMs: 0,
-          mode: "offline",
+          mode: "preset_preview",
+          sandboxed: false,
+          compilerConnected: false,
           diagnostics: [],
-          offlineNotice: data.error ?? "Live Blood 0.0.23 compiler backend is offline.",
+          offlineNotice: data.error ?? OFFLINE_COMPILER_NOTICE,
         });
         return;
       }
@@ -320,7 +373,9 @@ export function StudioClient() {
         setCheckState({
           ok: false,
           elapsedMs: 0,
-          mode: "live",
+          mode,
+          sandboxed,
+          compilerConnected: connected,
           diagnostics: [
             {
               stage: "sandbox",
@@ -340,17 +395,24 @@ export function StudioClient() {
       setCheckState({
         ok: Boolean(data.ok),
         elapsedMs: Number(data.elapsed_ms ?? 0),
-        mode: data.mode === "live" ? "live" : "preverified",
+        mode,
+        sandboxed,
+        compilerConnected: connected,
         diagnostics: Array.isArray(data.diagnostics) ? data.diagnostics : [],
         offlineNotice: null,
       });
     } catch {
+      setCompilerConnected(false);
+      setBackendSandboxed(false);
+      setBackendMode("preset_preview");
       setCheckState({
         ok: false,
         elapsedMs: 0,
-        mode: "offline",
+        mode: "preset_preview",
+        sandboxed: false,
+        compilerConnected: false,
         diagnostics: [],
-        offlineNotice: "Network error reaching /api/studio/check.",
+        offlineNotice: OFFLINE_COMPILER_NOTICE,
       });
     } finally {
       setBusyAction(null);
@@ -366,13 +428,22 @@ export function StudioClient() {
         body: JSON.stringify({ source: codeToCompile }),
       });
       const data = await res.json();
+      const connected = Boolean(data.compilerConnected);
+      const sandboxed = Boolean(data.sandboxed);
+      const mode = parseStudioMode(data.mode, connected, sandboxed);
+      setCompilerConnected(connected);
+      setBackendSandboxed(sandboxed);
+      setBackendMode(mode);
+
       if (data.backend_offline) {
         setCheckState({
           ok: false,
           elapsedMs: 0,
-          mode: "offline",
+          mode: "preset_preview",
+          sandboxed: false,
+          compilerConnected: false,
           diagnostics: [],
-          offlineNotice: data.error ?? "Live Blood 0.0.23 compiler backend is offline.",
+          offlineNotice: data.error ?? OFFLINE_COMPILER_NOTICE,
         });
         return;
       }
@@ -380,7 +451,9 @@ export function StudioClient() {
         setCheckState({
           ok: false,
           elapsedMs: Number(data.elapsed_ms ?? 0),
-          mode: data.mode === "live" ? "live" : "preverified",
+          mode,
+          sandboxed,
+          compilerConnected: connected,
           diagnostics: Array.isArray(data.diagnostics)
             ? data.diagnostics
             : data.error
@@ -404,7 +477,9 @@ export function StudioClient() {
       setCheckState({
         ok: true,
         elapsedMs: Number(data.elapsed_ms ?? 0),
-        mode: data.mode === "live" ? "live" : "preverified",
+        mode,
+        sandboxed,
+        compilerConnected: connected,
         diagnostics: [],
         offlineNotice: null,
       });
@@ -419,7 +494,9 @@ export function StudioClient() {
         ok: true,
         elapsedMs: Number(data.elapsed_ms ?? 0),
         cacheHit: Boolean(data.cache_hit),
-        mode: data.mode === "live" ? "live" : "preverified",
+        mode,
+        sandboxed,
+        compilerConnected: connected,
         llvmIr: String(data.llvm_ir ?? ""),
         globalsCount: Number(data.ir_stats?.globals_count ?? 0),
         tlsCount: Number(data.ir_stats?.tls_count ?? 0),
@@ -436,9 +513,15 @@ export function StudioClient() {
         soBase64: String(data.so_base64 ?? ""),
       });
     } catch {
+      setCompilerConnected(false);
+      setBackendSandboxed(false);
+      setBackendMode("preset_preview");
       setCheckState((prev) => ({
         ...prev,
-        offlineNotice: "Network error reaching /api/studio/compile.",
+        mode: "preset_preview",
+        sandboxed: false,
+        compilerConnected: false,
+        offlineNotice: OFFLINE_COMPILER_NOTICE,
       }));
     } finally {
       setBusyAction(null);
@@ -460,27 +543,41 @@ export function StudioClient() {
         }),
       });
       const data = await res.json();
+      const connected = Boolean(data.compilerConnected);
+      const sandboxed = Boolean(data.sandboxed);
+      const mode = parseStudioMode(data.mode, connected, sandboxed);
+      setCompilerConnected(connected);
+      setBackendSandboxed(sandboxed);
+      setBackendMode(mode);
+
       if (data.backend_offline) {
         setRunState((prev) => ({
           ...prev,
-          mode: "offline",
-          error: data.error ?? "Live Blood SVM backend is offline for custom edited binaries.",
+          mode: "preset_preview",
+          sandboxed: false,
+          compilerConnected: false,
+          error: data.error ?? OFFLINE_COMPILER_NOTICE,
         }));
         return;
       }
-      if (!data.ok && data.code === "compile_refused") {
+      if (!data.ok && (data.code === "compile_refused" || data.code === "SANDBOX_UNAVAILABLE")) {
         setRunState((prev) => ({
           ...prev,
           ok: false,
+          mode,
+          sandboxed,
+          compilerConnected: connected,
           error: data.error,
-          outcome: "refused at compile time",
+          outcome: data.code === "SANDBOX_UNAVAILABLE" ? "sandbox unavailable" : "refused at compile time",
         }));
         return;
       }
       setRunState({
         ok: Boolean(data.ok),
         elapsedMs: Number(data.elapsed_ms ?? 0),
-        mode: data.mode === "live" ? "live" : "preverified",
+        mode,
+        sandboxed,
+        compilerConnected: connected,
         computeUnits: Number(data.compute_units ?? 0),
         computeBudget: Number(data.compute_budget ?? 200_000),
         returnCode: Number(data.return_code ?? 0),
@@ -493,7 +590,16 @@ export function StudioClient() {
         error: data.error ?? null,
       });
     } catch {
-      setRunState((prev) => ({ ...prev, error: "Network error reaching /api/studio/run." }));
+      setCompilerConnected(false);
+      setBackendSandboxed(false);
+      setBackendMode("preset_preview");
+      setRunState((prev) => ({
+        ...prev,
+        mode: "preset_preview",
+        sandboxed: false,
+        compilerConnected: false,
+        error: OFFLINE_COMPILER_NOTICE,
+      }));
     } finally {
       setBusyAction(null);
     }
@@ -520,44 +626,44 @@ export function StudioClient() {
     () => compileState.annotatedDisassembly.split("\n"),
     [compileState.annotatedDisassembly],
   );
+  const instructionCount = useMemo(
+    () => countSbpfInstructions(compileState.annotatedDisassembly),
+    [compileState.annotatedDisassembly],
+  );
 
   const diagnosticLine = checkState.diagnostics[0]?.line ?? null;
   const primaryDiag = checkState.diagnostics[0] ?? null;
 
-  const cuBench = preset.preverified.svmRun.cuBenchmark;
-  const activeBloodCu = runState.computeUnits > 0 ? runState.computeUnits : cuBench.blood;
-  const maxCu = Math.max(activeBloodCu, cuBench.pinocchio, cuBench.anchor);
-  const speedupVsAnchor = activeBloodCu > 0 ? (cuBench.anchor / activeBloodCu).toFixed(1) : "—";
-  const sizeRatioVsAnchor =
-    compileState.elfSizeBytes > 0
-      ? Math.round(preset.preverified.anchorSizeBytes / compileState.elfSizeBytes)
-      : 0;
+  const activeBloodCu = runState.computeUnits;
+  const cuBudget = runState.computeBudget > 0 ? runState.computeBudget : 200_000;
+  const cuBudgetPct = (activeBloodCu / cuBudget) * 100;
+  const cuHeadroom = Math.max(0, cuBudget - activeBloodCu);
 
   const kpiItems = useMemo(
     () => [
       {
         label: "Compiled ELF (sBPF v3)",
         value: formatBytes(compileState.elfSizeBytes),
-        sub: `${compileState.rentExemptSol.toFixed(6)} SOL rent · ${sizeRatioVsAnchor}x smaller than Anchor`,
+        sub: `${instructionCount} sBPF insns · ${compileState.rentExemptSol.toFixed(6)} SOL rent · ${compileState.elapsedMs} ms`,
       },
       {
         label: "Blood SVM Compute",
         value: `${formatNum(activeBloodCu)} CU`,
-        sub: `${speedupVsAnchor}x faster than Anchor · 200k budget`,
+        sub: `${cuBudgetPct.toFixed(3)}% of ${formatNum(cuBudget)} budget · exit ${runState.returnCode}`,
         tone: activeBloodCu < 200 ? "text-up" : "text-bone",
       },
       {
         label: "Blood 0.0.23 Check",
         value: checkState.offlineNotice
-          ? "Live Offline"
+          ? "Preset Preview"
           : checkState.ok
             ? `Pass · ${checkState.elapsedMs} ms`
             : primaryDiag?.code ?? "Refused",
         sub: checkState.ok
-          ? "caps: [] · 0 errors · zero ambient FFI"
+          ? `caps: [] · 0 errors · ${checkState.mode === "live_sandboxed" ? "live_sandboxed" : "preset_preview"}`
           : primaryDiag
             ? `Refused in ${checkState.elapsedMs} ms at line ${primaryDiag.line ?? "?"}`
-            : "Connect STUDIO_COMPILER_URL for custom edits",
+            : "Custom source edits require live sandboxed backend",
         tone: checkState.offlineNotice
           ? "text-[#fbbf24]"
           : checkState.ok
@@ -567,33 +673,69 @@ export function StudioClient() {
       {
         label: "Stripped LLVM IR",
         value: `${compileState.globalsCount} globals · ${compileState.tlsCount} TLS`,
-        sub: `${compileState.rodataSizeBytes} B .rodata · ${compileState.textSizeBytes} B .text`,
+        sub: `${compileState.rodataSizeBytes} B .rodata · ${compileState.textSizeBytes} B .text · ${compileState.irLines} lines`,
       },
     ],
     [
       activeBloodCu,
       checkState.elapsedMs,
+      checkState.mode,
       checkState.offlineNotice,
       checkState.ok,
+      compileState.elapsedMs,
       compileState.elfSizeBytes,
       compileState.globalsCount,
+      compileState.irLines,
       compileState.rentExemptSol,
       compileState.rodataSizeBytes,
       compileState.textSizeBytes,
       compileState.tlsCount,
+      cuBudget,
+      cuBudgetPct,
+      instructionCount,
       primaryDiag,
-      sizeRatioVsAnchor,
-      speedupVsAnchor,
+      runState.returnCode,
     ],
   );
+
+  const backendStatusText =
+    backendMode === "live_sandboxed" && compilerConnected
+      ? "Live sandboxed compiler connected (bubblewrap)"
+      : backendMode === "sandbox_unavailable"
+        ? "Live compiler sandbox unavailable — refusing unsandboxed execution"
+        : backendMode === "live_unsandboxed_dev" && compilerConnected
+          ? "Live compiler connected (local dev unsandboxed)"
+          : "Preset preview mode — live compiler offline";
 
   return (
     <div className="space-y-5 pb-14">
       <Banner
         title="Blood Studio"
-        lead="Bare-metal Blood 0.0.23 to Solana sBPF v3 compiler, 1-click compile-time exploit lab, and live Blood SVM disassembler."
+        lead="Bare-metal Blood 0.0.23 to Solana sBPF v3 compiler, 1-click compile-time exploit lab, and Blood SVM disassembler."
         art={STUDIO_HERO_ART}
       />
+
+      {!compilerConnected && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-[12px] border border-[#fbbf24]/30 bg-[#1a1406] px-4 py-3 text-[13px] text-[#fde68a]"
+        >
+          <Warning size={16} weight="bold" className="mt-0.5 shrink-0 text-[#fbbf24]" aria-hidden />
+          <p className="leading-snug">{OFFLINE_COMPILER_NOTICE}</p>
+        </div>
+      )}
+
+      {compilerConnected && backendMode === "sandbox_unavailable" && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-[12px] border border-blood/50 bg-[#1f070a] px-4 py-3 text-[13px] text-bone"
+        >
+          <Warning size={16} weight="bold" className="mt-0.5 shrink-0 text-down" aria-hidden />
+          <p className="leading-snug">
+            SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is required on the compiler host; refusing unsandboxed execution.
+          </p>
+        </div>
+      )}
 
       <ExplorerMetricStrip items={kpiItems} />
 
@@ -602,16 +744,18 @@ export function StudioClient() {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-white/[0.025] px-4 py-2.5">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
             <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-bone">
-              Pre-Verified Solana Programs
+              Pre-Compiled Solana Programs
             </h2>
             <span className="font-mono text-[12px] text-white/50">
               6 presets · Blood 0.0.23 + Solana LLVM v3
             </span>
           </div>
-          <span className="font-mono text-[12px] text-white/55">
-            {backendOnline === true
-              ? "Live bare-metal compiler connected"
-              : "Pre-verified artifacts active · live backend optional"}
+          <span
+            className={`font-mono text-[12px] ${
+              compilerConnected && backendSandboxed ? "text-up" : "text-[#fbbf24]"
+            }`}
+          >
+            {backendStatusText}
           </span>
         </div>
 
@@ -630,13 +774,13 @@ export function StudioClient() {
                     : "border-white/10 bg-ink/70 text-white/75 hover:border-white/25 hover:text-bone"
                 }`}
               >
-                <span className="font-mono text-[11px] text-white/45 tabular-nums">
+                <span className="font-mono text-[12px] text-white/50 tabular-nums">
                   0{idx + 1} · {item.category}
                 </span>
                 <span className="mt-1 line-clamp-1 text-[13px] font-semibold leading-snug">
                   {item.shortTitle}
                 </span>
-                <span className="mt-1 font-mono text-[11px] text-white/55 tabular-nums">
+                <span className="mt-1 font-mono text-[12px] text-white/60 tabular-nums">
                   {item.preverified.elfSizeBytes} B · {item.preverified.svmRun.computeUnits} CU
                 </span>
               </button>
@@ -648,7 +792,7 @@ export function StudioClient() {
           <p className="text-white/75">
             <span className="font-semibold text-bone">{preset.title}:</span> {preset.summary}
           </p>
-          <span className="shrink-0 font-mono text-[11.5px] text-white/45">
+          <span className="shrink-0 font-mono text-[12px] text-white/50">
             caps: [] · target sbf-solana-solana · -mcpu=v3 -Oz
           </span>
         </div>
@@ -799,7 +943,7 @@ export function StudioClient() {
               <div className="flex items-start gap-2.5 border-l-2 border-[#fbbf24] pl-3">
                 <Warning size={16} weight="bold" className="mt-0.5 shrink-0 text-[#fbbf24]" aria-hidden />
                 <div className="min-w-0">
-                  <p className="font-semibold text-[#fbbf24]">Custom live compiler offline</p>
+                  <p className="font-semibold text-[#fbbf24]">Live compiler offline</p>
                   <p className="mt-0.5 text-white/70">{checkState.offlineNotice}</p>
                 </div>
               </div>
@@ -810,31 +954,31 @@ export function StudioClient() {
                     <span className="font-mono text-[12.5px] font-bold text-down">
                       [{primaryDiag.stage}] rejected {primaryDiag.code}
                     </span>
-                    <span className="font-mono text-[11.5px] text-white/50 tabular-nums">
+                    <span className="font-mono text-[12px] text-white/50 tabular-nums">
                       Blood 0.0.23 · refused in {checkState.elapsedMs} ms
                     </span>
                   </div>
-                  <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap font-mono text-[11.5px] leading-[1.5] text-bone/90">
+                  <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap font-mono text-[12px] leading-[1.5] text-bone/90">
                     {primaryDiag.raw}
                   </pre>
                 </div>
 
-                {/* Side-by-side Rust/Anchor vs Blood 0.0.23 comparison */}
+                {/* Side-by-side unchecked runtime risk vs Blood 0.0.23 static enforcement */}
                 <div className="grid gap-px overflow-hidden rounded-[9px] border border-white/10 bg-white/10 sm:grid-cols-2">
                   <div className="bg-ink p-2.5">
-                    <p className="font-mono text-[11px] font-semibold text-white/50">
-                      Rust / Anchor
+                    <p className="font-mono text-[12px] font-semibold text-white/55">
+                      Without Static Enforcement
                     </p>
                     <p className="mt-1 text-[12px] leading-snug text-white/75">
-                      {preset.rustComparison}
+                      {preset.uncheckedBehavior}
                     </p>
                   </div>
                   <div className="bg-[#160608] p-2.5">
-                    <p className="font-mono text-[11px] font-semibold text-accent">
+                    <p className="font-mono text-[12px] font-semibold text-accent">
                       Blood 0.0.23 · {checkState.elapsedMs} ms
                     </p>
                     <p className="mt-1 text-[12px] leading-snug text-bone">
-                      {preset.bloodComparison}
+                      {preset.bloodGuarantee}
                     </p>
                   </div>
                 </div>
@@ -847,8 +991,13 @@ export function StudioClient() {
                     Blood 0.0.23 check passed · 0 errors · {checkState.elapsedMs} ms
                   </span>
                 </div>
-                <span className="font-mono text-[11.5px] text-white/50">
-                  {checkState.mode === "live" ? "live compiler" : "pre-verified artifact"} · caps: []
+                <span className="font-mono text-[12px] text-white/55">
+                  {checkState.mode === "live_sandboxed"
+                    ? "live_sandboxed compiler"
+                    : checkState.mode === "live_unsandboxed_dev"
+                      ? "live_unsandboxed_dev compiler"
+                      : "preset_preview artifact"}{" "}
+                  · caps: []
                 </span>
               </div>
             )}
@@ -870,7 +1019,7 @@ export function StudioClient() {
           className="flex flex-col"
           bodyClassName="flex flex-1 flex-col"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-ink/70 px-3.5 py-2 font-mono text-[11.5px] text-white/55">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-ink/70 px-3.5 py-2 font-mono text-[12px] text-white/55">
             <span>blood --emit ir -&gt; llvm-link -&gt; retarget -&gt; opt globaldce -&gt; clang -Oz</span>
             <span className="tabular-nums text-white/65">
               {compileState.functionCount} fn · {compileState.irLines} lines
@@ -902,8 +1051,10 @@ export function StudioClient() {
           bodyClassName="flex flex-1 flex-col"
         >
           {/* Murmur3 syscall resolution summary */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-ink/70 px-3.5 py-2 font-mono text-[11.5px]">
-            <span className="text-white/50">Murmur3 syscalls:</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-ink/70 px-3.5 py-2 font-mono text-[12px]">
+            <span className="text-white/55">
+              {instructionCount} sBPF v3 insns · Murmur3 syscalls:
+            </span>
             <span className="text-accent">
               {compileState.syscallsUsed.length > 0
                 ? compileState.syscallsUsed
@@ -922,102 +1073,115 @@ export function StudioClient() {
             <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[9px] border border-white/10 bg-white/10 sm:grid-cols-4">
               {compileState.elfSections.map((sec) => (
                 <div key={sec.name} className="bg-panel px-3 py-2">
-                  <div className="font-mono text-[11px] text-white/50">
+                  <div className="font-mono text-[12px] text-white/55">
                     {sec.name} ({sec.flags})
                   </div>
                   <div className="mt-0.5 font-mono text-[14px] font-bold text-bone tabular-nums">
                     {sec.size} B
                   </div>
-                  <div className="font-mono text-[10.5px] text-white/40 tabular-nums">
+                  <div className="font-mono text-[12px] text-white/45 tabular-nums">
                     off 0x{sec.offset.toString(16)}
                   </div>
                 </div>
               ))}
               <div className="bg-panel px-3 py-2">
-                <div className="font-mono text-[11px] text-white/50">Rent-Exempt</div>
+                <div className="font-mono text-[12px] text-white/55">Rent-Exempt</div>
                 <div className="mt-0.5 font-mono text-[14px] font-bold text-up tabular-nums">
                   {compileState.rentExemptSol.toFixed(5)} SOL
                 </div>
-                <div className="font-mono text-[10.5px] text-white/45 tabular-nums">
-                  Anchor ~{(preset.preverified.anchorSizeBytes / 1024).toFixed(0)} KB (~
-                  {(((128 + preset.preverified.anchorSizeBytes) * 6960) / 1e9).toFixed(2)} SOL)
+                <div className="font-mono text-[12px] text-white/50 tabular-nums">
+                  {formatNum(compileState.rentExemptLamports)} lamports
                 </div>
               </div>
             </div>
           </div>
         </ExplorerSection>
 
-        {/* PANE 4: Live Blood SVM Execution & CU Comparison */}
+        {/* PANE 4: Blood SVM Execution & Measured Metrics */}
         <ExplorerSection
-          title="4 · Blood SVM Execution & CU Comparison"
+          title="4 · Blood SVM Execution & Measured Metrics"
           right={
             <span className="font-mono text-[12px] tabular-nums">
               <span className={runState.ok ? "font-semibold text-up" : "font-semibold text-down"}>
                 {runState.outcome} (exit {runState.returnCode})
               </span>
-              <span className="text-white/45"> · {formatNum(activeBloodCu)} / 200,000 CU</span>
+              <span className="text-white/50">
+                {" "}
+                · {formatNum(activeBloodCu)} / {formatNum(cuBudget)} CU
+              </span>
             </span>
           }
           className="flex flex-col"
           bodyClassName="flex flex-1 flex-col divide-y divide-white/10"
         >
-          {/* CU Comparison Bars: Blood sBPF v3 vs Pinocchio vs Anchor */}
+          {/* Real Measured Blood sBPF v3 Compiler & Blood SVM Telemetry */}
           <div className="space-y-3 bg-panel p-4">
-            <div className="flex items-baseline justify-between gap-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
               <span className="text-[12.5px] font-semibold text-bone">
-                Compute Units — Blood sBPF v3 vs Pinocchio vs Anchor
+                Measured Blood sBPF v3 Output &amp; Compute Budget
               </span>
               <span className="font-mono text-[12px] font-semibold text-up tabular-nums">
-                {speedupVsAnchor}x leaner than Anchor
+                {cuBudgetPct.toFixed(3)}% of {formatNum(cuBudget)} CU budget
               </span>
             </div>
 
-            {[
-              {
-                label: "Blood sBPF v3",
-                cu: activeBloodCu,
-                barClass: "bg-blood",
-                textClass: "text-bone font-bold",
-              },
-              {
-                label: "Pinocchio (Rust)",
-                cu: cuBench.pinocchio,
-                barClass: "bg-white/45",
-                textClass: "text-white/75",
-              },
-              {
-                label: "Anchor (Rust)",
-                cu: cuBench.anchor,
-                barClass: "bg-white/20",
-                textClass: "text-white/55",
-              },
-            ].map((row) => (
-              <div key={row.label} className="space-y-1">
-                <div className="flex items-baseline justify-between text-[12px]">
-                  <span className={row.textClass}>{row.label}</span>
-                  <span className={`font-mono tabular-nums ${row.textClass}`}>
-                    {formatNum(row.cu)} CU
-                  </span>
-                </div>
-                <div className="h-2.5 w-full overflow-hidden rounded-[4px] bg-well">
-                  <div
-                    className={`h-full transition-all duration-300 ${row.barClass}`}
-                    style={{ width: `${barPct(row.cu, maxCu)}%` }}
-                  />
+            <div className="space-y-1.5">
+              <div className="flex items-baseline justify-between text-[12px]">
+                <span className="font-semibold text-bone">Blood SVM Measured CU</span>
+                <span className="font-mono font-bold text-bone tabular-nums">
+                  {formatNum(activeBloodCu)} CU · {formatNum(cuHeadroom)} CU headroom
+                </span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-[4px] bg-well">
+                <div
+                  className="h-full bg-blood transition-all duration-300"
+                  style={{ width: `${budgetBarPct(activeBloodCu, cuBudget)}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[9px] border border-white/10 bg-white/10 sm:grid-cols-4">
+              <div className="bg-ink px-3 py-2">
+                <div className="font-mono text-[12px] text-white/55">ELF Size</div>
+                <div className="mt-0.5 font-mono text-[14px] font-bold text-bone tabular-nums">
+                  {formatNum(compileState.elfSizeBytes)} B
                 </div>
               </div>
-            ))}
+              <div className="bg-ink px-3 py-2">
+                <div className="font-mono text-[12px] text-white/55">sBPF Insns</div>
+                <div className="mt-0.5 font-mono text-[14px] font-bold text-bone tabular-nums">
+                  {formatNum(instructionCount)}
+                </div>
+              </div>
+              <div className="bg-ink px-3 py-2">
+                <div className="font-mono text-[12px] text-white/55">Compile Time</div>
+                <div className="mt-0.5 font-mono text-[14px] font-bold text-bone tabular-nums">
+                  {formatNum(compileState.elapsedMs)} ms
+                </div>
+              </div>
+              <div className="bg-ink px-3 py-2">
+                <div className="font-mono text-[12px] text-white/55">Execution CU</div>
+                <div className="mt-0.5 font-mono text-[14px] font-bold text-up tabular-nums">
+                  {formatNum(activeBloodCu)} CU
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* Verbatim Blood SVM Execution Logs */}
           <div className="bg-ink p-3.5">
-            <div className="mb-2 flex items-center justify-between text-[11.5px] font-mono text-white/50">
+            <div className="mb-2 flex items-center justify-between font-mono text-[12px] text-white/55">
               <span className="inline-flex items-center gap-1.5">
                 <TerminalWindow size={14} weight="bold" aria-hidden />
                 <span>Blood SVM Program Logs</span>
               </span>
               <span className="tabular-nums">
-                {runState.mode === "live" ? "live svm" : "verified svm trace"} · {runState.elapsedMs} ms
+                {runState.mode === "live_sandboxed"
+                  ? "live_sandboxed svm"
+                  : runState.mode === "live_unsandboxed_dev"
+                    ? "live_unsandboxed_dev svm"
+                    : "preset_preview trace"}{" "}
+                · {runState.elapsedMs} ms
               </span>
             </div>
             {runState.error && (
@@ -1025,7 +1189,7 @@ export function StudioClient() {
                 {runState.error}
               </p>
             )}
-            <div className="max-h-[145px] overflow-auto font-mono text-[11.5px] leading-[1.6]">
+            <div className="max-h-[145px] overflow-auto font-mono text-[12px] leading-[1.6]">
               {runState.logs.map((line, idx) => {
                 const isSuccess = line.endsWith(" success");
                 const isUnits = line.includes("compute units");
@@ -1052,14 +1216,14 @@ export function StudioClient() {
 
           {/* Account State Delta Table */}
           <div className="flex-1 bg-[#080809] p-3.5">
-            <div className="mb-2 flex items-center justify-between font-mono text-[11.5px] text-white/50">
+            <div className="mb-2 flex items-center justify-between font-mono text-[12px] text-white/55">
               <span>Account State Delta (Account #1 · Program-Owned)</span>
               <span>little-endian u64 words</span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left font-mono text-[12px] tabular-nums">
                 <thead>
-                  <tr className="border-b border-white/10 text-[11px] text-white/45">
+                  <tr className="border-b border-white/10 text-[12px] text-white/55">
                     <th className="py-1.5 pr-3 font-medium">Field</th>
                     <th className="py-1.5 pr-3 font-medium">Offset</th>
                     <th className="py-1.5 pr-3 text-right font-medium">Before</th>
@@ -1074,7 +1238,7 @@ export function StudioClient() {
                     return (
                       <tr key={`${entry.label}-${entry.offset}`} className="hover:bg-white/[0.02]">
                         <td className="py-1.5 pr-3 text-bone">{entry.label}</td>
-                        <td className="py-1.5 pr-3 text-white/45">+{entry.offset}B</td>
+                        <td className="py-1.5 pr-3 text-white/50">+{entry.offset}B</td>
                         <td className="py-1.5 pr-3 text-right text-white/60">
                           {formatNum(entry.before)}
                         </td>
@@ -1083,7 +1247,7 @@ export function StudioClient() {
                         </td>
                         <td
                           className={`py-1.5 text-right font-semibold ${
-                            delta > 0 ? "text-up" : delta < 0 ? "text-accent" : "text-white/45"
+                            delta > 0 ? "text-up" : delta < 0 ? "text-accent" : "text-white/50"
                           }`}
                         >
                           {deltaStr}

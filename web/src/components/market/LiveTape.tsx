@@ -45,7 +45,7 @@ const SIZES: readonly [least: number, label: string][] = [
 ];
 
 const COLUMNS =
-  "grid items-center gap-x-1 px-1.5 grid-cols-[50px_50px_minmax(0,1fr)_24px]";
+  "grid items-center gap-x-1 px-1.5 grid-cols-[50px_50px_minmax(0,1fr)_28px]";
 
 /** Duration in ms a newly arrived trade row stays highlighted. */
 const NEW_MS = 2_500;
@@ -402,7 +402,7 @@ export function LiveTape({
                   if (activeWho) onWho?.(null);
                   if (id === "all" && maskedOnly) setMaskedOnly(false);
                 }}
-                className={`relative h-[24px] shrink-0 whitespace-nowrap rounded-[4px] px-[3px] text-[10.5px] font-semibold tracking-[-0.015em] transition-colors focus-visible:-outline-offset-2 ${
+                className={`relative h-[24px] shrink-0 whitespace-nowrap rounded-[4px] px-[3px] text-[12px] font-semibold tracking-[-0.015em] transition-colors focus-visible:-outline-offset-2 ${
                   active || scopedWhileMasked
                     ? "bg-white/[0.09] text-white"
                     : disabled
@@ -445,7 +445,7 @@ export function LiveTape({
             />
             {maskedCount > 0 && (
               <span
-                className={`text-[10.5px] font-semibold tabular-nums leading-none ${
+                className={`text-[12px] font-semibold tabular-nums leading-none ${
                   maskedOnly ? "text-[#09090b]" : "text-[#fbbf24]"
                 }`}
               >
@@ -478,7 +478,7 @@ export function LiveTape({
             onClick={() => setUnit((current) => (current === "sol" ? "usd" : "sol"))}
             aria-label={`Showing amounts in ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
             title={unit === "sol" ? "Showing SOL (click for USD)" : "Showing USD (click for SOL)"}
-            className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] border border-white/12 bg-white/[0.03] text-[10.5px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white focus-visible:-outline-offset-2"
+            className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] border border-white/12 bg-white/[0.03] text-[12px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white focus-visible:-outline-offset-2"
           >
             {unit === "sol" ? <SolMark size={11} /> : "$"}
           </button>
@@ -487,7 +487,7 @@ export function LiveTape({
 
       {/* Active masked-only indicator strip so filtered tape never looks mysteriously sparse */}
       {maskedOnly && !activeWho && (
-        <div className="flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-[#fbbf24]/25 bg-[#fbbf24]/[0.07] px-2 text-[11px]">
+        <div className="flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-[#fbbf24]/25 bg-[#fbbf24]/[0.07] px-2 text-[12px]">
           <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-[#fde68a] tabular-nums">
             <SpoofMaskMark size={13} />
             <span className="truncate">
@@ -530,7 +530,7 @@ export function LiveTape({
                   type="button"
                   onClick={() => setKind({ ...activeKind, side })}
                   aria-pressed={active}
-                  className={`h-[22px] px-1.5 text-[11px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+                  className={`h-[22px] px-1.5 text-[12px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
                     active ? activeTone : "text-white/60 hover:text-white"
                   }`}
                 >
@@ -545,7 +545,7 @@ export function LiveTape({
               aria-label="Minimum trade size"
               value={activeKind.least}
               onChange={(event) => setKind({ ...activeKind, least: Number(event.target.value) })}
-              className={`h-[22px] cursor-pointer appearance-none rounded-[5px] border pl-2 pr-5 text-[11px] font-semibold tabular-nums transition-colors [color-scheme:dark] focus-visible:-outline-offset-2 ${
+              className={`h-[22px] cursor-pointer appearance-none rounded-[5px] border pl-2 pr-5 text-[12px] font-semibold tabular-nums transition-colors [color-scheme:dark] focus-visible:-outline-offset-2 ${
                 activeKind.least > 0
                   ? "border-accent/60 bg-[#2b070c] text-white hover:border-accent"
                   : "border-white/10 bg-white/[0.04] text-white/75 hover:border-white/25 hover:text-white"
@@ -570,7 +570,7 @@ export function LiveTape({
       {/* Compact single-row in-place wallet filter strip (hairline chip, zero solid-CTA competition) */}
       {activeWho && (
         <div
-          className={`flex h-[30px] shrink-0 items-center justify-between gap-1.5 border-b border-white/10 px-2 text-[11px] tabular-nums ${
+          className={`flex h-[30px] shrink-0 items-center justify-between gap-1.5 border-b border-white/10 px-2 text-[12px] tabular-nums ${
             whoTerminal?.isMasked
               ? "bg-[#fbbf24]/[0.06] shadow-[inset_3px_0_0_#fbbf24]"
               : "bg-white/[0.03]"
@@ -599,7 +599,7 @@ export function LiveTape({
                 type="button"
                 onClick={() => onWho?.(null)}
                 aria-label={`Clear wallet filter for ${activeWho}`}
-                className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[4px] border border-blood/50 bg-blood/15 px-1.5 font-mono text-[11px] font-medium text-bone transition-colors hover:border-blood hover:bg-blood/25 focus-visible:-outline-offset-2"
+                className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[4px] border border-blood/50 bg-blood/15 px-1.5 font-mono text-[12px] font-medium text-bone transition-colors hover:border-blood hover:bg-blood/25 focus-visible:-outline-offset-2"
               >
                 <span>{short(activeWho, 3)}</span>
                 <X size={10} weight="bold" aria-hidden className="text-white/75" />
@@ -622,7 +622,7 @@ export function LiveTape({
               type="button"
               onClick={() => openWalletXRay(activeWho)}
               aria-label={`X-Ray wallet ${activeWho}`}
-              title="X-Ray wallet (0-RPC holdings & track)"
+              title="X-Ray wallet (Blood-first holdings & track)"
               className="grid size-6 shrink-0 place-items-center rounded-[5px] text-white/60 transition-colors hover:bg-white/10 hover:text-accent"
             >
               <Scan size={12} weight="bold" aria-hidden />
@@ -641,7 +641,7 @@ export function LiveTape({
         className="relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]"
       >
         <div
-          className={`${COLUMNS} sticky top-0 z-10 h-7 border-b border-white/10 bg-[#161618] text-[11px] font-medium text-white/65`}
+          className={`${COLUMNS} sticky top-0 z-10 h-7 border-b border-white/10 bg-[#161618] text-[12px] font-medium text-white/65`}
         >
           {unit === "sol" ? (
             <span className="inline-flex items-center justify-end gap-1">
@@ -660,7 +660,7 @@ export function LiveTape({
               type="button"
               onClick={snapToTop}
               aria-label={`Show ${waiting} new trades`}
-              className="absolute right-1.5 top-1/2 z-10 flex h-[22px] -translate-y-1/2 items-center gap-1 rounded-[5px] bg-blood px-1.5 text-[11px] font-semibold tabular-nums text-white shadow-[0_4px_12px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#b51a24]"
+              className="absolute right-1.5 top-1/2 z-10 flex h-[22px] -translate-y-1/2 items-center gap-1 rounded-[5px] bg-blood px-1.5 text-[12px] font-semibold tabular-nums text-white shadow-[0_4px_12px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#b51a24]"
             >
               <ArrowUp size={11} weight="bold" /> {waiting} new
             </button>
@@ -828,7 +828,7 @@ const TapeRow = memo(function TapeRow({
             aria-label={
               picked ? `Clear trade filter for ${trader}` : `Filter trades by ${trader}`
             }
-            className={`min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[11.5px] tracking-[-0.015em] transition-colors hover:underline focus-visible:-outline-offset-2 ${
+            className={`min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[12px] tracking-[-0.015em] transition-colors hover:underline focus-visible:-outline-offset-2 ${
               picked ? "font-semibold text-accent hover:text-white" : "text-white/80 hover:text-white"
             }`}
           >
@@ -842,7 +842,7 @@ const TapeRow = memo(function TapeRow({
               openWalletXRay(trader);
             }}
             aria-label={`X-Ray wallet ${trader}`}
-            title="X-Ray wallet (0-RPC holdings & track)"
+            title="X-Ray wallet (Blood-first holdings & track)"
             className="pointer-events-none absolute right-0 top-1/2 grid size-[20px] -translate-y-1/2 place-items-center rounded-[4px] border border-white/15 bg-[#16161a]/95 text-white/75 opacity-0 shadow-[0_2px_6px_rgba(0,0,0,0.65)] transition-opacity hover:border-accent/60 hover:bg-[#2b070c] hover:text-white focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/row:pointer-events-auto group-hover/row:opacity-100"
           >
             <Scan size={11} weight="bold" aria-hidden />
@@ -850,7 +850,7 @@ const TapeRow = memo(function TapeRow({
         </WalletTrigger>
         <span
           title={new Date(at).toLocaleString("en-US")}
-          className="text-right text-[11.5px] text-white/60"
+          className="truncate text-right text-[12px] text-white/60"
         >
           {ageText}
         </span>

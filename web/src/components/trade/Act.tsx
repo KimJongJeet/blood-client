@@ -78,7 +78,7 @@ export function Act({
                     )}
                     <span className="text-white/85">{inWords(stage.journey)}</span>
                     {(stage.journey.jito || stage.journey.dryRunPassed) && (
-                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[max(11px,0.78em)] font-medium leading-tight">
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] font-medium leading-tight">
                         {stage.journey.jito && (
                           <span
                             title={stage.journey.bundleId ? `Jito bundle ${stage.journey.bundleId}` : "Private Jito bundle landing"}

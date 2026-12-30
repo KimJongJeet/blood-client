@@ -141,10 +141,19 @@ const traceHelpersPromise = loadPureSection<{
     sig: string;
     source: string;
     ok: boolean;
+    err: string | null;
+    originalStatusVerified: boolean;
+    originalErr: string | null;
+    originalStatus: "succeeded" | "failed" | "unverified";
     sbpfVersion: number;
     totalCu: number;
     faultStepIndex: number | null;
-    arrival: { stateMode: string; fecRecovered: boolean; verifyTile: number | null };
+    arrival: {
+      stateMode: string;
+      rawStateMode: "pre_state" | "tip_replay";
+      fecRecovered: boolean;
+      verifyTile: number | null;
+    };
     steps: Array<{ pc: number; mem: { kind: string; size: number } | null }>;
     accountDiffs: Array<{ pubkey: string; changedBytes: number }>;
   } | null;
@@ -154,7 +163,9 @@ const traceHelpersPromise = loadPureSection<{
     reason: string,
   ) => {
     source: string;
-    arrival: { stateMode: string };
+    originalStatusVerified: boolean;
+    originalStatus: "succeeded" | "failed" | "unverified";
+    arrival: { stateMode: string; rawStateMode: string; fecSet: number | null; verifyTile: number | null };
     frames: Array<{ id: string; parentId: string | null; depth: number; cu: number }>;
     steps: Array<{ step: number; pc: number }>;
     accountDiffs: Array<{ pubkey: string; changedBytes: number; chunks: Array<{ offset: number }> }>;
@@ -169,15 +180,14 @@ const traceHelpersPromise = loadPureSection<{
 const physicsHelpersPromise = loadPureSection<{
   normalizePhysicsSnapshot: (
     raw: unknown,
-    source: "physics" | "live-fallback",
     endpointUsed: string,
   ) => {
     source: string;
     slot: number;
     fecRecovered: number;
-    verifyParallel: number;
-    verifyMidSlotPct: number;
-    shmPublished: number;
+    verifyParallel: number | null;
+    verifyMidSlotPct: number | null;
+    shmPublished: number | null;
     activeSlot: {
       slot: number;
       shredsReceived: number;
@@ -185,9 +195,9 @@ const physicsHelpersPromise = loadPureSection<{
       repairInSlot: number;
       sets: Array<{ shreds: string[] }>;
     };
-    tiles: Array<{ tileId: number; midSlotHitPct: number; verifiedSigs: number; verifyUs: number }>;
-    pipeline: Array<{ id: string; label: string; latencyUs: number }>;
-    totalPipelineUs: number;
+    tiles: Array<{ tileId: number; midSlotHitPct: number | null; verifiedSigs: number | null; verifiedSets: number; verifyUs: number | null }>;
+    pipeline: Array<{ id: string; label: string; latencyUs: number | null }>;
+    totalPipelineUs: number | null;
   } | null;
 }>(
   "src/components/physics/PhysicsClient.tsx",
@@ -478,7 +488,7 @@ test("aggregateFlamegraph computes hierarchical inclusive/self CU, % shares, and
   assert.equal(byId.get("cpi-sys")?.sharePct, 20);
 });
 
-test("normalizeTracePayload honors Exact Pre-State vs Tip-State Replay and detects fault step", async () => {
+test("normalizeTracePayload honors pre_state vs tip_replay, originalStatusVerified/originalErr separation, and detects fault step", async () => {
   const { normalizeTracePayload } = await traceHelpersPromise;
   const sig = "5".repeat(88);
 
@@ -488,7 +498,9 @@ test("normalizeTracePayload honors Exact Pre-State vs Tip-State Replay and detec
       slot: 342_100_001,
       ok: false,
       err: "Custom(6001)",
-      stateMode: "exact_pre_state",
+      stateMode: "pre_state",
+      originalStatusVerified: true,
+      originalErr: "Custom(6001)",
       sbpfVersion: 3,
       fecSet: 4,
       fecRecovered: true,
@@ -520,11 +532,55 @@ test("normalizeTracePayload honors Exact Pre-State vs Tip-State Replay and detec
 
   assert.ok(exact);
   assert.equal(exact.arrival.stateMode, "Exact Pre-State");
+  assert.equal(exact.arrival.rawStateMode, "pre_state");
+  assert.equal(exact.originalStatusVerified, true);
+  assert.equal(exact.originalStatus, "failed");
+  assert.equal(exact.originalErr, "Custom(6001)");
   assert.equal(exact.arrival.fecRecovered, true);
   assert.equal(exact.arrival.verifyTile, 2);
   assert.equal(exact.faultStepIndex, 1);
   assert.equal(exact.steps[1]?.mem?.kind, "write");
   assert.equal(exact.accountDiffs[0]?.changedBytes, 2);
+
+  // Tip-state replay mismatch: tx SUCCEEDED on-chain, failed replay against current tip state
+  const tipMismatch = normalizeTracePayload(
+    {
+      signature: sig,
+      slot: 342_100_002,
+      ok: false,
+      err: { InstructionError: [0, { Custom: 6002 }] },
+      stateMode: "tip_replay",
+      originalStatusVerified: true,
+      originalErr: null,
+      units_consumed: 28_400,
+      steps: [],
+      account_diffs: [],
+    },
+    sig,
+  );
+  assert.ok(tipMismatch);
+  assert.equal(tipMismatch.arrival.stateMode, "Tip-State Replay");
+  assert.equal(tipMismatch.arrival.rawStateMode, "tip_replay");
+  assert.equal(tipMismatch.ok, false, "SVM replay result must record replay failure");
+  assert.equal(tipMismatch.originalStatusVerified, true);
+  assert.equal(tipMismatch.originalStatus, "succeeded", "Original on-chain status must remain succeeded");
+  assert.equal(tipMismatch.originalErr, null);
+
+  // Unverified original status when backend cannot verify on-chain receipt
+  const unverified = normalizeTracePayload(
+    {
+      signature: sig,
+      slot: 342_100_003,
+      ok: false,
+      err: "InsufficientFunds",
+      stateMode: "tip_replay",
+      originalStatusVerified: false,
+    },
+    sig,
+  );
+  assert.ok(unverified);
+  assert.equal(unverified.originalStatusVerified, false);
+  assert.equal(unverified.originalStatus, "unverified");
 });
 
 test("buildFallbackTraceFromExplorer reconstructs nested CPI tree and SPL/SOL byte diffs from Explorer metadata", async () => {
@@ -592,7 +648,12 @@ test("buildFallbackTraceFromExplorer reconstructs nested CPI tree and SPL/SOL by
   );
 
   assert.equal(fallback.source, "explorer-fallback");
+  assert.equal(fallback.originalStatusVerified, true);
+  assert.equal(fallback.originalStatus, "succeeded");
   assert.equal(fallback.arrival.stateMode, "Tip-State Replay");
+  assert.equal(fallback.arrival.rawStateMode, "tip_replay");
+  assert.equal(fallback.arrival.fecSet, null, "Must not fabricate slot % 16 FEC set in fallback");
+  assert.equal(fallback.arrival.verifyTile, null, "Must not fabricate slot % 4 verify tile in fallback");
   assert.equal(fallback.frames.length, 2);
   assert.equal(fallback.frames[0]?.depth, 0);
   assert.equal(fallback.frames[1]?.depth, 1);
@@ -603,7 +664,7 @@ test("buildFallbackTraceFromExplorer reconstructs nested CPI tree and SPL/SOL by
   assert.equal(fallback.accountDiffs[1]?.chunks[0]?.offset, 0x40);
 });
 
-test("normalizePhysicsSnapshot preserves explicit /v1/physics FEC masks and per-tile telemetry", async () => {
+test("normalizePhysicsSnapshot preserves explicit /v1/physics FEC masks and per-tile telemetry without fabricating missing fields", async () => {
   const { normalizePhysicsSnapshot } = await physicsHelpersPromise;
 
   const snap = normalizePhysicsSnapshot(
@@ -632,7 +693,6 @@ test("normalizePhysicsSnapshot preserves explicit /v1/physics FEC masks and per-
         { tileId: 3, midSlotHitPct: 93.5, verifiedSigs: 2950, verifyUs: 119 },
       ],
     },
-    "physics",
     "https://rpc.bloodclient.app/v1/physics",
   );
 
@@ -645,60 +705,109 @@ test("normalizePhysicsSnapshot preserves explicit /v1/physics FEC masks and per-
   assert.equal(snap.activeSlot.sets[0]?.shreds[0], "turbine");
   assert.equal(snap.tiles.length, 4);
   assert.equal(snap.tiles[0]?.verifyUs, 118);
+  // Unreported pipeline stages must stay null (never invented 42/86/310/38 us)
+  const streamStage = snap.pipeline.find((p) => p.id === "stream");
+  assert.equal(streamStage?.latencyUs, null);
 });
 
 // ---------------------------------------------------------------------------
-// 3. Physics Observatory Normalization (/v1/physics & /v1/live fallback)
+// 3. Physics Observatory Normalization (Strictly Live /v1/physics SlotPhysics)
 // ---------------------------------------------------------------------------
 
-test("normalizePhysicsSnapshot builds 32xN FEC matrix, 4 Verify Tiles, and 6-stage microsecond pipeline from /v1/live fallback", async () => {
+test("normalizePhysicsSnapshot parses native node/physics.blood SlotPhysics rings and returns null on empty/unreachable payloads", async () => {
   const { normalizePhysicsSnapshot } = await physicsHelpersPromise;
 
+  // Empty / unreachable payloads return null so UI shows honest waiting state
+  assert.equal(normalizePhysicsSnapshot(null, "https://rpc.bloodclient.app/v1/physics"), null);
+  assert.equal(normalizePhysicsSnapshot({}, "https://rpc.bloodclient.app/v1/physics"), null);
+  assert.equal(normalizePhysicsSnapshot({ ok: false, error: "unavailable" }, "https://rpc.bloodclient.app/v1/physics"), null);
+  assert.equal(normalizePhysicsSnapshot({ at: 1_767_000_000_000, active_slot: 0, slots: [] }, "https://rpc.bloodclient.app/v1/physics"), null);
+
+  // Real node/physics.blood GET /physics payload
   const snap = normalizePhysicsSnapshot(
     {
-      slot: 342_500_012,
       at: 1_767_000_000_000,
-      nodes: 1240,
-      passed: 1000,
-      missed: 12,
-      rtt: 4.2,
-      tvuShreds: 185_000,
-      codingShreds: 94_000,
-      fecRecovered: 4_120,
-      verifyWorkers: 4,
-      verifyParallel: 912_400,
-      verifyMidSlotHits: 874,
-      shmPublished: 1000,
-      asked: 600,
-      answered: 540,
-      helpers: 48,
-      block: {
-        slot: 342_500_012,
-        parent: 342_500_011,
-        phase: "passed",
-        have: [0xffffffff, 0xffffffff, 0x7fffffff],
-        transactions: 1120,
-        signatures: 2300,
-        checked: 2300,
-        late: 380,
-      },
+      active_slot: 342_500_012,
+      ring_capacity: 64,
+      tracked_slots: 16,
+      active: [],
+      slots: [
+        {
+          slot: 342_500_012,
+          parent: 342_500_011,
+          leader: "Vote111111111111111111111111111111111111111",
+          phase: "Passed",
+          verify_mid_slot_hits: 2,
+          confirm_us: 410,
+          bshm_pub_us: 12,
+          sets_seen: 2,
+          sets_closed: 2,
+          turbine_shreds: 60,
+          repair_shreds: 2,
+          fec_recovered: 2,
+          tx_count: 140,
+          sets: [
+            {
+              set_idx: 0,
+              first_shred_us: 45,
+              close_us: 210,
+              turbine_count: 30,
+              repair_count: 2,
+              coding_count: 16,
+              fec_recovered_count: 0,
+              data_mask: 0xffffffff,
+              repair_mask: 0xc0000000,
+              fec_mask: 0,
+              rs_decode_us: 0,
+              verify_tile_id: 0,
+              verify_us: 95,
+              tx_count: 72,
+              sealed: true,
+            },
+            {
+              set_idx: 1,
+              first_shred_us: 65,
+              close_us: 240,
+              turbine_count: 30,
+              repair_count: 0,
+              coding_count: 20,
+              fec_recovered_count: 2,
+              data_mask: 0xffffffff,
+              repair_mask: 0,
+              fec_mask: 0xc0000000,
+              rs_decode_us: 78,
+              verify_tile_id: 1,
+              verify_us: 105,
+              tx_count: 68,
+              sealed: true,
+            },
+          ],
+        },
+      ],
     },
-    "live-fallback",
-    "https://rpc.bloodclient.app/v1/live",
+    "https://rpc.bloodclient.app/v1/physics",
   );
 
-  assert.ok(snap, "Snapshot must normalize cleanly from /v1/live");
+  assert.ok(snap, "Native node/physics.blood payload must normalize cleanly");
   assert.equal(snap.slot, 342_500_012);
-  assert.equal(snap.activeSlot.sets.length, 3);
+  assert.equal(snap.activeSlot.sets.length, 2);
   assert.equal(snap.activeSlot.sets[0]?.shreds.length, 32);
-  assert.equal(snap.tiles.length, 4);
+  assert.equal(snap.fecRecovered, 2);
+  assert.equal(snap.tiles.length, 2, "Only tiles observed in live sets must be emitted");
+  assert.equal(snap.tiles[0]?.tileId, 0);
+  assert.equal(snap.tiles[0]?.verifyUs, 95);
+  assert.equal(snap.tiles[1]?.tileId, 1);
+  assert.equal(snap.tiles[1]?.verifyUs, 105);
   assert.equal(snap.pipeline.length, 6);
   assert.deepEqual(
     snap.pipeline.map((p) => p.id),
     ["turbine", "fec", "verify", "bshm", "svm", "stream"],
   );
-  assert.ok(snap.verifyMidSlotPct > 80 && snap.verifyMidSlotPct <= 100);
-  assert.ok(snap.totalPipelineUs > 0);
+  assert.equal(snap.pipeline.find((p) => p.id === "fec")?.latencyUs, 78);
+  assert.equal(snap.pipeline.find((p) => p.id === "bshm")?.latencyUs, 12);
+  assert.equal(snap.pipeline.find((p) => p.id === "svm")?.latencyUs, 410);
+  assert.equal(snap.pipeline.find((p) => p.id === "stream")?.latencyUs, null);
+  assert.equal(snap.verifyMidSlotPct, 100);
 });
 
 // ---------------------------------------------------------------------------
@@ -782,9 +891,17 @@ test("all physics and trace files exist, wire required endpoints/exports, and co
     );
   }
 
+  const SUB_12PX_RE = /\btext-\[(?:[0-9]|1[01])(?:\.[0-9]+)?px\]/;
+
   const physicsSrc = readWebFile("src/components/physics/PhysicsClient.tsx");
   assert.ok(physicsSrc.includes("/v1/physics"), "PhysicsClient must poll /v1/physics");
-  assert.ok(physicsSrc.includes("/v1/live"), "PhysicsClient must fall back to /v1/live");
+  assert.ok(
+    physicsSrc.includes("Waiting for live SlotPhysics stream"),
+    "PhysicsClient must render honest waiting state when /v1/physics is empty/unreachable",
+  );
+  assert.equal(physicsSrc.includes("slotShredHash"), false, "PhysicsClient must NOT contain synthetic shred hashing");
+  assert.equal(physicsSrc.includes("buildDerivedTiles"), false, "PhysicsClient must NOT fabricate derived verify tiles");
+  assert.equal(SUB_12PX_RE.exec(physicsSrc), null, "PhysicsClient must contain ZERO sub-12px classes");
   assert.ok(physicsSrc.includes("GF(2^8)"), "PhysicsClient must label pure-Blood GF(2^8) RS-FEC");
   assert.ok(physicsSrc.includes("/dev/shm BSHM v3"), "PhysicsClient must include /dev/shm BSHM v3 pipeline stage");
 
@@ -793,5 +910,16 @@ test("all physics and trace files exist, wire required endpoints/exports, and co
   assert.ok(traceSrc.includes("/api/explorer/overview"), "TraceDebuggerClient must fetch recent live mainnet txs from /api/explorer/overview");
   assert.ok(traceSrc.includes("/api/explorer/tx/"), "TraceDebuggerClient must gracefully fall back to /api/explorer/tx/<sig>");
   assert.ok(traceSrc.includes("Exact Pre-State") && traceSrc.includes("Tip-State Replay"), "TraceDebuggerClient must distinguish Exact Pre-State vs Tip-State Replay");
+  assert.ok(traceSrc.includes("pre_state") && traceSrc.includes("tip_replay"), "TraceDebuggerClient must handle raw pre_state vs tip_replay stateMode values");
+  assert.ok(traceSrc.includes("originalStatusVerified") && traceSrc.includes("originalErr"), "TraceDebuggerClient must read originalStatusVerified and originalErr");
+  assert.ok(
+    traceSrc.includes("Replayed against current tip state (historical pre-state outside 256-slot undo window). State-dependent transactions (such as swaps/curves) can fail replay even when they succeeded on-chain."),
+    "TraceDebuggerClient must display exact factual tip_replay notice",
+  );
+  assert.ok(
+    traceSrc.includes("Replayed against captured exact pre-slot state"),
+    "TraceDebuggerClient must label pre_state replays clearly",
+  );
+  assert.equal(SUB_12PX_RE.exec(traceSrc), null, "TraceDebuggerClient must contain ZERO sub-12px classes");
   assert.ok(traceSrc.includes("Export Trace PNG") && traceSrc.includes("2400×1350"), "TraceDebuggerClient must provide 2400x1350 HiDPI Export Trace PNG");
 });

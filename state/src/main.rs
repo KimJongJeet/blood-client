@@ -24,7 +24,7 @@ mod zk;
 use crate::db::StateDb;
 use crate::http::{build_router, spawn_snapshot_if_idle, AppState, TracePhysicsRuntime};
 use crate::rpc::RpcEngine;
-use crate::schedule::{run_prophet_loop, ScheduleManager};
+use crate::schedule::{run_bls_scanner_loop, run_prophet_loop, ScheduleManager};
 use crate::snapshot::SnapshotConfig;
 use crate::tap::run_tap_loop;
 use crate::types::SnapshotProgress;
@@ -355,10 +355,20 @@ async fn async_main() -> Result<()> {
     let prophet_handle = tokio::spawn(run_prophet_loop(
         Arc::clone(&db),
         Arc::clone(&schedule),
+        node_url.clone(),
+        send_key.clone(),
+        Arc::clone(&snapshot_active),
+        prophet_snapshot_config,
+        Arc::clone(&shutdown_flag),
+    ));
+
+    // Boot-time and epoch-transition mainnet Vote1111 BLS scanner -> POST node/internal/votor-epoch.
+    let bls_scanner_handle = tokio::spawn(run_bls_scanner_loop(
+        Arc::clone(&db),
+        Arc::clone(&schedule),
         node_url,
         send_key,
         Arc::clone(&snapshot_active),
-        prophet_snapshot_config,
         Arc::clone(&shutdown_flag),
     ));
 
@@ -471,7 +481,10 @@ async fn async_main() -> Result<()> {
 
     info!(addr = %bind_addr, "blood-state HTTP server listening");
 
-    axum::serve(listener, router)
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .tcp_nodelay(true)
         .with_graceful_shutdown(async move {
             let _ = tcp_shutdown_rx.wait_for(|&v| v).await;
@@ -500,9 +513,11 @@ async fn async_main() -> Result<()> {
     tap_handle.abort();
     spec_handle.abort();
     prophet_handle.abort();
+    bls_scanner_handle.abort();
     let _ = tap_handle.await;
     let _ = spec_handle.await;
     let _ = prophet_handle.await;
+    let _ = bls_scanner_handle.await;
     drop(app_state);
     drop(rpc);
     drop(schedule);

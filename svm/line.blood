@@ -66,12 +66,29 @@ pub const DEFAULT_BTAP_SHM_PATH: str = "/dev/shm/bloodclient/btap-v3.ring"
 pub const DEFAULT_SPEC_SHM_PATH: str = "/dev/shm/bloodclient/spec-v1.ring"
 /// Default data-ring capacity (16 MiB) for `/dev/shm/bloodclient/spec-v1.ring`.
 pub const SPEC_SHM_DCACHE_SIZE: u64 = 16 * 1024 * 1024
-/// Maximum speculative SHM frames drained per event-loop turn so confirmed blocks are never starved.
+/// Maximum speculative `EARLY_ENTRIES` executions per event-loop turn so confirmed blocks are never starved.
 priv const SPEC_POLL_MAX_PER_TICK: u64 = 8
+/// Maximum raw `btap-v3.ring` entries scanned per tick (allows skipping non-spec `Block`/`EARLY_BATCH` frames without stalling).
+priv const SPEC_RING_SCAN_MAX_PER_TICK: u64 = 64
+/// Maximum out-of-order / next-slot `EARLY_ENTRIES` batches buffered awaiting parent confirmation or earlier FEC sets.
+priv const SPEC_PENDING_MAX: u64 = 64
+/// Maximum slot lookahead before superseding a stalled speculative slot when the node jumps across a gap.
+priv const SPEC_JUMP_SLOTS: u64 = 8
 /// Poll timeout while actively tailing `btap-v3.ring` (1 ms) vs retry cadence when absent (100 ms / 2 s open retry).
 priv const SPEC_POLL_ACTIVE_NS: u64 = 1_000_000
 priv const SPEC_POLL_IDLE_NS: u64 = 100_000_000
 priv const SPEC_SHM_RETRY_NS: u64 = 2_000_000_000
+
+/// Buffered `TAP_TYPE_EARLY_ENTRIES` batch awaiting either its parent slot's confirmation or an earlier FEC set.
+priv struct PendingEarlyBatch {
+    slot: u64
+    parent: u64
+    from_set: u32
+    to_set: u32
+    flags: u8
+    fec_done_ns: u64
+    entries: Vec<u8>
+}
 
 /// Linear writer for `/dev/shm/bloodclient/spec-v1.ring` using the exact `BSHM` v3 seqlock ring layout
 /// compatible with `ShmReader` (`svm/shm_reader.blood`).
@@ -224,11 +241,14 @@ pub struct Live {
     replay_bytes: u64 = 0
     /// Runtime scaling profile (container defaults; expanded when `SVM_BARE_METAL=1`).
     scale: Scale = Scale.standard()
-    /// Shred-level speculative execution counters and queued rollback frames awaiting SHM publication.
+    /// Shred-level speculative execution counters and queued frames awaiting SHM publication.
     spec_slots: u64 = 0
     spec_batches: u64 = 0
     spec_rollbacks: u64 = 0
     pending_spec_rollbacks: Vec<(u64, Vec<u8>)> = []
+    pending_spec_deltas: Vec<(u64, Vec<u8>)> = []
+    pending_early_slot: Option<(u64, u64)> = .None
+    pending_early: Vec<PendingEarlyBatch> = []
     /// Nanosecond timestamp of the previous confirmed block (for Alpenglow SIMD-0326 clock clamping).
     last_made_ns: u64 = 0
 }
@@ -394,9 +414,10 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
         let want_inner = path_has_inner(path)
         .Some(page_rpc_simulate_bundle(mut l.bank, l.market.slot, body, want_inner))
     } else if path.eq(b"/market/rpc/seed") {
+        let rb_slot = match l.bank.spec_slot() { .Some((ss, _)) => ss, .None => l.market.slot }
         if l.bank.spec_rollback(SPEC_ABORT_SUPERSEDED) is .Some(rb) {
             l.spec_rollbacks += 1
-            l.pending_spec_rollbacks.push((l.market.slot, move rb))
+            l.pending_spec_rollbacks.push((rb_slot, move rb))
         }
         let (seed_slot, keys, json) = apply_rpc_seed(mut l.bank.store, body)
         if keys.len() > 0 && seed_slot > 0 && seed_slot < l.market.slot {
@@ -707,10 +728,12 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let start = std.perf.now_ns()
     let slot = r.u64_le()?
     let parent = r.u64_le()?
+    let rb_slot = match l.bank.spec_slot() { .Some((ss, _)) => ss, .None => slot }
     if l.bank.spec_reconcile_confirmed(slot, parent) is .Some(rb) {
         l.spec_rollbacks += 1
-        l.pending_spec_rollbacks.push((slot, move rb))
+        l.pending_spec_rollbacks.push((rb_slot, move rb))
     }
+    l.prune_pending_early(slot)
     let made_ms = r.u64_le()?
     l.count.late_ms = r.u64_le()?
     let last = key_at(r.take(32)?, 0)
@@ -780,6 +803,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
         masked_count: acc.masked_count,
         hash: last,
     })
+    l.activate_pending_spec_for_parent(slot)
     .Some(())
 }
 
@@ -940,34 +964,266 @@ priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
     }
 }
 
+/// Extracts the `slot` field (`bytes[6..14]`) from an encoded `BSPEC` v1 frame, falling back to `fallback`.
+priv fn bspec_frame_slot(frame: [u8], fallback: u64) -> u64 {
+    if frame.len() >= 14 { std.bytes.load_u64_le(frame, 6) } else { fallback }
+}
+
+/// Inserts an out-of-order or child-slot `EARLY_ENTRIES` batch into `l.pending_early`,
+/// deduplicating by `(slot, from_set)` and bounding total buffered batches to `SPEC_PENDING_MAX`.
+priv fn Live.queue_pending_early(mut l: Live, move batch: PendingEarlyBatch) {
+    for i in 0..l.pending_early.len() {
+        if l.pending_early[i].slot == batch.slot && l.pending_early[i].from_set == batch.from_set {
+            return
+        }
+    }
+    if l.pending_early.len() >= SPEC_PENDING_MAX {
+        let _ = l.pending_early.try_remove(0)
+    }
+    l.pending_early.push(move batch)
+}
+
+/// Removes all buffered early entries for `slot <= min_slot_exclusive` (already confirmed or superseded).
+priv fn Live.prune_pending_early(mut l: Live, min_slot_exclusive: u64) {
+    if l.pending_early_slot is .Some((ps, _)) && ps <= min_slot_exclusive {
+        l.pending_early_slot = .None
+    }
+    let i: u64 = 0
+    while i < l.pending_early.len() {
+        if l.pending_early[i].slot <= min_slot_exclusive {
+            let _ = l.pending_early.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Removes all buffered early entries for a specific aborted `slot`.
+priv fn Live.drop_pending_early_slot(mut l: Live, slot: u64) {
+    if l.pending_early_slot is .Some((ps, _)) && ps == slot {
+        l.pending_early_slot = .None
+    }
+    let i: u64 = 0
+    while i < l.pending_early.len() {
+        if l.pending_early[i].slot == slot {
+            let _ = l.pending_early.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Drains any buffered consecutive `EARLY_ENTRIES` batches matching the active `SpecSlot` overlay.
+priv fn Live.drain_pending_early(mut l: Live, mut out: Vec<(u8, u64, Vec<u8>)>) {
+    while true {
+        let .Some((cur_slot, cur_parent, next_set, batches_applied)) = l.bank.spec_progress() else { return }
+        let found: u64 = NO_PLACE
+        for i in 0..l.pending_early.len() {
+            let p: view PendingEarlyBatch = l.pending_early[i]
+            if p.slot != cur_slot || p.parent != cur_parent { continue }
+            let ready = p.from_set == next_set || (batches_applied == 0 && (p.from_set == 0 || p.from_set == 1))
+            if ready { found = i; break }
+        }
+        if found == NO_PLACE { return }
+        let .Some(batch) = l.pending_early.try_remove(found) else { return }
+        let b_slot = batch.slot
+        let (prior_rb, delta) = l.bank.spec_apply_entries(
+            b_slot, batch.parent, batch.from_set, batch.to_set, batch.flags,
+            batch.fec_done_ns, batch.entries, l.market.now, l.before, SPEC_BATCH_BUDGET_NS,
+        )
+        if move prior_rb is .Some(rb) {
+            let rb_slot = bspec_frame_slot(rb, b_slot)
+            l.spec_rollbacks += 1
+            out.push((BSPEC_KIND_ROLLBACK, rb_slot, move rb))
+        }
+        if move delta is .Some(d) {
+            l.spec_batches += 1
+            out.push((BSPEC_KIND_DELTA, b_slot, move d))
+        }
+    }
+}
+
+/// After confirmed block `confirmed_slot` finishes executing on `l.bank.store`, activates the next
+/// queued child speculative slot whose parent is now confirmed (`parent <= confirmed_slot`) and
+/// executes any buffered `EARLY_ENTRIES` batches for it immediately.
+priv fn Live.activate_pending_spec_for_parent(mut l: Live, confirmed_slot: u64) {
+    if l.bank.has_spec() { return }
+    let next_target: Option<(u64, u64)> = .None
+    if l.pending_early_slot is .Some((ps, pp)) && ps > confirmed_slot && pp <= confirmed_slot {
+        next_target = .Some((ps, pp))
+        l.pending_early_slot = .None
+    } else {
+        let best_slot: u64 = std.u64.MAX
+        let best_parent: u64 = 0
+        for i in 0..l.pending_early.len() {
+            let p: view PendingEarlyBatch = l.pending_early[i]
+            if p.slot > confirmed_slot && p.parent <= confirmed_slot && p.slot < best_slot {
+                best_slot = p.slot
+                best_parent = p.parent
+            }
+        }
+        if best_slot < std.u64.MAX {
+            next_target = .Some((best_slot, best_parent))
+        }
+    }
+    let .Some((nslot, nparent)) = next_target else { return }
+    let _ = l.bank.spec_begin(nslot, nparent, l.market.now, l.before)
+    l.spec_slots += 1
+    let out: Vec<(u8, u64, Vec<u8>)> = []
+    l.drain_pending_early(mut out)
+    for item in move out {
+        if item.0 == BSPEC_KIND_DELTA {
+            l.pending_spec_deltas.push((item.1, move item.2))
+        } else {
+            l.pending_spec_rollbacks.push((item.1, move item.2))
+        }
+    }
+}
+
 /// Processes one decoded `BTAP` early frame (`EARLY_SLOT=2`, `EARLY_ENTRIES=4`, `SLOT_ABORT=5`)
 /// against `l.bank`'s reversible `SpecSlot` overlay, returning zero or more `(bspec_kind, slot, frame)`
 /// items ready to publish onto `/dev/shm/bloodclient/spec-v1.ring`.
+///
+/// Key mainnet pipeline invariants:
+///   - FEC set 0 is the SIMD-0385 `BlockHeader` marker, so the first `EARLY_ENTRIES` of every mainnet
+///     slot has `from_set == 1` (while synthetic tests may start at `from_set == 0`).
+///   - Child slots (`parent == active_spec_slot` or `parent > confirmed_base_slot`) arriving over SHM
+///     before their parent confirms over `/pipe` TCP are queued rather than rolling back the active slot,
+///     eliminating spurious per-block `SPEC_ABORT_SUPERSEDED` / `SPEC_ABORT_FORK_MISMATCH` rollbacks.
+///   - Out-of-order FEC sets within the active slot are buffered and drained contiguously as gaps close.
 pub fn Live.handle_btap_early(mut l: Live, raw_frame: [u8]) -> Vec<(u8, u64, Vec<u8>)> {
     let out: Vec<(u8, u64, Vec<u8>)> = []
     let .Some(ev) = decode_btap_early_frame(raw_frame) else { return out }
+    let base_slot = l.bank.spec_base_slot()
     match move ev {
         .EarlySlot { slot, parent } => {
-            if l.bank.spec_begin(slot, parent, l.market.now, l.before) is .Some(rb) {
-                l.spec_rollbacks += 1
-                out.push((BSPEC_KIND_ROLLBACK, slot, move rb))
+            if base_slot > 0 && slot <= base_slot { return out }
+            match l.bank.spec_slot() {
+                .None => {
+                    if base_slot == 0 || parent <= base_slot {
+                        let _ = l.bank.spec_begin(slot, parent, l.market.now, l.before)
+                        l.spec_slots += 1
+                        l.drain_pending_early(mut out)
+                    } else {
+                        l.pending_early_slot = .Some((slot, parent))
+                    }
+                },
+                .Some((cur_slot, cur_parent)) => {
+                    if slot == cur_slot && parent == cur_parent {
+                        return out
+                    }
+                    if slot < cur_slot {
+                        return out
+                    }
+                    if parent == cur_slot {
+                        // Direct child slot announcing over SHM while parent `cur_slot` is confirming on `/pipe`.
+                        // Keep `cur_slot` alive and queue this child so it activates cleanly once `cur_slot` confirms.
+                        l.pending_early_slot = .Some((slot, parent))
+                        return out
+                    }
+                    if parent < cur_slot || slot > cur_slot + SPEC_JUMP_SLOTS {
+                        // `cur_slot` was genuinely skipped/forked or the node jumped across a multi-slot gap.
+                        if l.bank.spec_rollback(SPEC_ABORT_SUPERSEDED) is .Some(rb) {
+                            l.spec_rollbacks += 1
+                            out.push((BSPEC_KIND_ROLLBACK, cur_slot, move rb))
+                        }
+                        if base_slot == 0 || parent <= base_slot {
+                            let _ = l.bank.spec_begin(slot, parent, l.market.now, l.before)
+                            l.spec_slots += 1
+                            l.drain_pending_early(mut out)
+                        } else {
+                            l.pending_early_slot = .Some((slot, parent))
+                        }
+                    } else if l.pending_early_slot is .None {
+                        l.pending_early_slot = .Some((slot, parent))
+                    }
+                },
             }
-            l.spec_slots += 1
         },
         .EarlyEntries { slot, parent, from_set, to_set, flags, first_shred_ns: _, fec_done_ns, entries } => {
-            let (prior_rb, delta) = l.bank.spec_apply_entries(
-                slot, parent, from_set, to_set, flags, fec_done_ns, entries, l.market.now, l.before, SPEC_BATCH_BUDGET_NS,
-            )
-            if move prior_rb is .Some(rb) {
-                l.spec_rollbacks += 1
-                out.push((BSPEC_KIND_ROLLBACK, slot, move rb))
-            }
-            if move delta is .Some(d) {
-                l.spec_batches += 1
-                out.push((BSPEC_KIND_DELTA, slot, move d))
+            if to_set < from_set || (base_slot > 0 && slot <= base_slot) { return out }
+            match l.bank.spec_progress() {
+                .Some((cur_slot, cur_parent, next_set, batches_applied)) => {
+                    if slot == cur_slot && parent == cur_parent {
+                        let ready = from_set == next_set || (batches_applied == 0 && (from_set == 0 || from_set == 1))
+                        if ready {
+                            let (prior_rb, delta) = l.bank.spec_apply_entries(
+                                slot, parent, from_set, to_set, flags, fec_done_ns, entries, l.market.now, l.before, SPEC_BATCH_BUDGET_NS,
+                            )
+                            if move prior_rb is .Some(rb) {
+                                let rb_slot = bspec_frame_slot(rb, cur_slot)
+                                l.spec_rollbacks += 1
+                                out.push((BSPEC_KIND_ROLLBACK, rb_slot, move rb))
+                            }
+                            if move delta is .Some(d) {
+                                l.spec_batches += 1
+                                out.push((BSPEC_KIND_DELTA, slot, move d))
+                            }
+                            l.drain_pending_early(mut out)
+                        } else if from_set > next_set {
+                            l.queue_pending_early(PendingEarlyBatch {
+                                slot, parent, from_set, to_set, flags, fec_done_ns, entries: move entries,
+                            })
+                        }
+                    } else if slot > cur_slot && (parent < cur_slot || slot > cur_slot + SPEC_JUMP_SLOTS) && (base_slot == 0 || parent <= base_slot) {
+                        // Active slot was skipped/forked and this newer slot builds directly on confirmed state.
+                        if l.bank.spec_rollback(SPEC_ABORT_SUPERSEDED) is .Some(rb) {
+                            l.spec_rollbacks += 1
+                            out.push((BSPEC_KIND_ROLLBACK, cur_slot, move rb))
+                        }
+                        if from_set == 0 || from_set == 1 {
+                            let (_, delta) = l.bank.spec_apply_entries(
+                                slot, parent, from_set, to_set, flags, fec_done_ns, entries, l.market.now, l.before, SPEC_BATCH_BUDGET_NS,
+                            )
+                            l.spec_slots += 1
+                            if move delta is .Some(d) {
+                                l.spec_batches += 1
+                                out.push((BSPEC_KIND_DELTA, slot, move d))
+                            }
+                            l.drain_pending_early(mut out)
+                        } else {
+                            let _ = l.bank.spec_begin(slot, parent, l.market.now, l.before)
+                            l.spec_slots += 1
+                            l.queue_pending_early(PendingEarlyBatch {
+                                slot, parent, from_set, to_set, flags, fec_done_ns, entries: move entries,
+                            })
+                        }
+                    } else if slot > cur_slot {
+                        // Child/future slot arriving while `cur_slot` is still active; buffer until `cur_slot` confirms.
+                        l.queue_pending_early(PendingEarlyBatch {
+                            slot, parent, from_set, to_set, flags, fec_done_ns, entries: move entries,
+                        })
+                    }
+                },
+                .None => {
+                    if base_slot == 0 || parent <= base_slot {
+                        if from_set == 0 || from_set == 1 {
+                            let (_, delta) = l.bank.spec_apply_entries(
+                                slot, parent, from_set, to_set, flags, fec_done_ns, entries, l.market.now, l.before, SPEC_BATCH_BUDGET_NS,
+                            )
+                            l.spec_slots += 1
+                            if move delta is .Some(d) {
+                                l.spec_batches += 1
+                                out.push((BSPEC_KIND_DELTA, slot, move d))
+                            }
+                            l.drain_pending_early(mut out)
+                        } else {
+                            let _ = l.bank.spec_begin(slot, parent, l.market.now, l.before)
+                            l.spec_slots += 1
+                            l.queue_pending_early(PendingEarlyBatch {
+                                slot, parent, from_set, to_set, flags, fec_done_ns, entries: move entries,
+                            })
+                        }
+                    } else {
+                        l.queue_pending_early(PendingEarlyBatch {
+                            slot, parent, from_set, to_set, flags, fec_done_ns, entries: move entries,
+                        })
+                    }
+                },
             }
         },
         .SlotAbort { slot, parent, reason } => {
+            l.drop_pending_early_slot(slot)
             let matches_active = match l.bank.spec_slot() {
                 .Some((aslot, aparent)) => aslot == slot && (parent == 0 || aparent == parent),
                 .None => false,
@@ -983,27 +1239,36 @@ pub fn Live.handle_btap_early(mut l: Live, raw_frame: [u8]) -> Vec<(u8, u64, Vec
     out
 }
 
-/// Flushes any queued rollback frames (e.g. from confirmed block mismatch) to `spec_shm`.
-priv fn Live.flush_spec_rollbacks(mut l: Live, mut spec_shm: SpecShmWriter) {
-    if l.pending_spec_rollbacks.is_empty() { return }
-    let items = std.mem.take(mut l.pending_spec_rollbacks)
+/// Flushes any queued rollback and post-confirmation speculative delta frames to `spec_shm`.
+pub fn Live.flush_spec_rollbacks(mut l: Live, mut spec_shm: SpecShmWriter) {
     let now_ns = std.perf.now_ns()
-    for item in move items {
-        let _ = spec_shm.publish(BSPEC_KIND_ROLLBACK, item.0, now_ns, item.1)
+    if !l.pending_spec_rollbacks.is_empty() {
+        let items = std.mem.take(mut l.pending_spec_rollbacks)
+        for item in move items {
+            let _ = spec_shm.publish(BSPEC_KIND_ROLLBACK, item.0, now_ns, item.1)
+        }
+    }
+    if !l.pending_spec_deltas.is_empty() {
+        let deltas = std.mem.take(mut l.pending_spec_deltas)
+        for item in move deltas {
+            let _ = spec_shm.publish(BSPEC_KIND_DELTA, item.0, now_ns, item.1)
+        }
     }
 }
 
-/// Drains up to `SPEC_POLL_MAX_PER_TICK` frames from `btap_shm`, executes speculative overlays within
+/// Drains frames from `btap_shm`, executes up to `SPEC_POLL_MAX_PER_TICK` speculative early batches within
 /// strict per-batch time budgets, and publishes `BSPEC` v1 frames to `spec_shm`.
 pub fn Live.poll_btap_shm(mut l: Live, mut btap_shm: ShmReader, mut spec_shm: SpecShmWriter) -> u64 {
-    let handled: u64 = 0
-    while handled < SPEC_POLL_MAX_PER_TICK {
+    let scanned: u64 = 0
+    let exec_batches: u64 = 0
+    while scanned < SPEC_RING_SCAN_MAX_PER_TICK && exec_batches < SPEC_POLL_MAX_PER_TICK {
         let .Some(frame) = btap_shm.try_next() else { break }
-        handled += 1
+        scanned += 1
         let ft = frame.frame_type
         if ft != TAP_TYPE_EARLY_SLOT.to_u32() && ft != TAP_TYPE_EARLY_ENTRIES.to_u32() && ft != TAP_TYPE_SLOT_ABORT.to_u32() {
             continue
         }
+        if ft == TAP_TYPE_EARLY_ENTRIES.to_u32() { exec_batches += 1 }
         let published = l.handle_btap_early(frame.bytes)
         let now_ns = std.perf.now_ns()
         for item in move published {
@@ -1011,7 +1276,7 @@ pub fn Live.poll_btap_shm(mut l: Live, mut btap_shm: ShmReader, mut spec_shm: Sp
         }
     }
     l.flush_spec_rollbacks(mut spec_shm)
-    handled
+    scanned
 }
 
 /// Follows the node for good. If the line breaks, it knocks again a second later: what it knows, it keeps.
@@ -1201,3 +1466,4 @@ priv fn Live.talk(
         l.maybe_save(saver, mut last_save, store_saver, mut last_store_save)
     }
 }
+

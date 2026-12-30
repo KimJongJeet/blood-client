@@ -1569,16 +1569,188 @@ test("15. Large 264 KiB getTokenAccountsByOwner payloads rewrite top-level id wi
     const hitBody = await hitRes.text();
     assert.equal((origParse(hitBody) as { id: string }).id, "whale-hit-77");
 
-    // Unusual shape fallback: large object with NO top-level id falls back safely to JSON.parse
+    // Unusual shape: large object with NO top-level id injects id raw with 0 JSON.parse calls
     const noIdBody = `{"jsonrpc":"2.0","result":${resultJson}}`;
     parseCalls = 0;
+    largeStringifyCalls = 0;
     const addedId = rewriteJsonRpcIds(noIdBody, "injected-id", false);
-    assert.equal(parseCalls, 1, "Missing top-level id falls back safely to JSON.parse");
+    assert.equal(parseCalls, 0, "Missing top-level id must inject id raw without calling JSON.parse");
+    assert.equal(largeStringifyCalls, 0, "Missing top-level id must not stringify full payload");
     assert.equal((origParse(addedId) as { id: string }).id, "injected-id");
   } finally {
     JSON.parse = origParse;
     JSON.stringify = origStringify;
   }
+});
+
+// ---------------------------------------------------------------------------
+// 16. Big-Integer (>53-bit u64) Precision Preservation (Single + Batch + E2E)
+// ---------------------------------------------------------------------------
+
+test("16. rewriteJsonRpcIds preserves >53-bit u64 integers verbatim across small single responses, batches, and edge L1 hits", async () => {
+  const BIG_ODD = "9007199254740993"; // 2^53 + 1 (JS Number rounds to 9007199254740992)
+  const U64_MAX = "18446744073709551615"; // u64::MAX (JS Number rounds to 18446744073709552000)
+
+  const origParse = JSON.parse;
+  const origStringify = JSON.stringify;
+  let parseCalls = 0;
+
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parseCalls += 1;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+
+  try {
+    // 16a. Small single response (<4096 B) containing >53-bit integers AND nested `"id"` inside `result`
+    const smallSingle = `{"jsonrpc":"2.0","id":1,"result":{"id":"nested-keep-1","lamports":${BIG_ODD},"maxU64":${U64_MAX},"deep":[{"id":42,"reserve":${U64_MAX}}]}}`;
+    assert.ok(smallSingle.length < FAST_REWRITE_THRESHOLD_BYTES);
+
+    const numRewritten = rewriteJsonRpcIds(smallSingle, 99, false);
+    assert.equal(parseCalls, 0, "Small single rewrite must never call JSON.parse");
+    assert.equal(
+      numRewritten,
+      `{"jsonrpc":"2.0","id":99,"result":{"id":"nested-keep-1","lamports":${BIG_ODD},"maxU64":${U64_MAX},"deep":[{"id":42,"reserve":${U64_MAX}}]}}`,
+    );
+
+    // String id -> different string id
+    const strSingle = `{"jsonrpc":"2.0","result":{"id":"nested-str","amount":${BIG_ODD},"cap":${U64_MAX}},"id":"abc"}`;
+    const strRewritten = rewriteJsonRpcIds(strSingle, "xyz", false);
+    assert.equal(parseCalls, 0);
+    assert.equal(
+      strRewritten,
+      `{"jsonrpc":"2.0","result":{"id":"nested-str","amount":${BIG_ODD},"cap":${U64_MAX}},"id":"xyz"}`,
+    );
+
+    // Numeric id -> null
+    const nullRewritten = rewriteJsonRpcIds(smallSingle, null, false);
+    assert.equal(parseCalls, 0);
+    assert.equal(
+      nullRewritten,
+      `{"jsonrpc":"2.0","id":null,"result":{"id":"nested-keep-1","lamports":${BIG_ODD},"maxU64":${U64_MAX},"deep":[{"id":42,"reserve":${U64_MAX}}]}}`,
+    );
+
+    // Delete top-level id (`undefined`) while keeping nested `"id"` and big integers byte-for-byte
+    const deletedRewritten = rewriteJsonRpcIds(smallSingle, undefined, false);
+    assert.equal(parseCalls, 0);
+    assert.equal(
+      deletedRewritten,
+      `{"jsonrpc":"2.0","result":{"id":"nested-keep-1","lamports":${BIG_ODD},"maxU64":${U64_MAX},"deep":[{"id":42,"reserve":${U64_MAX}}]}}`,
+    );
+
+    // Inject top-level id when absent while keeping nested `"id"` and big integers byte-for-byte
+    const injectedRewritten = rewriteJsonRpcIds(deletedRewritten, "fresh-id", false);
+    assert.equal(parseCalls, 0);
+    assert.equal(
+      injectedRewritten,
+      `{"jsonrpc":"2.0","result":{"id":"nested-keep-1","lamports":${BIG_ODD},"maxU64":${U64_MAX},"deep":[{"id":42,"reserve":${U64_MAX}}]},"id":"fresh-id"}`,
+    );
+
+    // Escaped top-level key `\u0069d` rewritten without touching nested `"id"` or big integers
+    const escapedKeySingle = `{"jsonrpc":"2.0","\\u0069d":1,"result":{"id":"nested","v":${U64_MAX}}}`;
+    const escapedRewritten = rewriteJsonRpcIds(escapedKeySingle, 77, false);
+    assert.equal(parseCalls, 0);
+    assert.ok(escapedRewritten.includes(`"v":${U64_MAX}`));
+    assert.ok(escapedRewritten.includes(`"id":"nested"`));
+    assert.equal((origParse(escapedRewritten) as { id: number }).id, 77);
+
+    // 16b. Batch response `[obj1, obj2]` preserving `u64::MAX` & `9007199254740993` verbatim
+    const batchRaw = `[ {"jsonrpc":"2.0","id":1,"result":{"id":"inner-1","lamports":${BIG_ODD},"nested":{"id":10,"max":${U64_MAX}}}}, {"jsonrpc":"2.0","result":{"id":"inner-2","reserves":[${BIG_ODD},${U64_MAX}]},"id":"abc"} ]`;
+    parseCalls = 0;
+    const batchRewritten = rewriteJsonRpcIds(batchRaw, [99, "xyz"], true);
+    assert.equal(parseCalls, 0, "Batch rewrite must never call JSON.parse");
+    assert.equal(
+      batchRewritten,
+      `[ {"jsonrpc":"2.0","id":99,"result":{"id":"inner-1","lamports":${BIG_ODD},"nested":{"id":10,"max":${U64_MAX}}}}, {"jsonrpc":"2.0","result":{"id":"inner-2","reserves":[${BIG_ODD},${U64_MAX}]},"id":"xyz"} ]`,
+    );
+
+    // Batch with null + deleted id + missing id injection
+    const batchMixedRaw = `[{"jsonrpc":"2.0","id":1,"result":${U64_MAX}},{"jsonrpc":"2.0","id":"drop","result":${BIG_ODD}},{"jsonrpc":"2.0","result":{"v":${U64_MAX}}}]`;
+    const batchMixedRewritten = rewriteJsonRpcIds(batchMixedRaw, [null, undefined, 555], true);
+    assert.equal(parseCalls, 0);
+    assert.equal(
+      batchMixedRewritten,
+      `[{"jsonrpc":"2.0","id":null,"result":${U64_MAX}},{"jsonrpc":"2.0","result":${BIG_ODD}},{"jsonrpc":"2.0","result":{"v":${U64_MAX}},"id":555}]`,
+    );
+  } finally {
+    JSON.parse = origParse;
+    JSON.stringify = origStringify;
+  }
+
+  // 16c. End-to-end Edge Worker MISS + HIT-L1 single & batch responses preserve exact u64 digits
+  let nowMs = 1_700_002_000_000;
+  const handler = createEdgeHandler({
+    cache: new EdgeCache(),
+    now: () => nowMs,
+    fetcher: (async (_input: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as unknown;
+      if (Array.isArray(parsed)) {
+        return new Response(
+          `[{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":390000000},"value":${BIG_ODD}}},{"jsonrpc":"2.0","id":2,"result":{"context":{"slot":390000000},"value":${U64_MAX}}}]`,
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":390000000},"value":${U64_MAX},"exactOdd":${BIG_ODD},"id":"nested-account-id"}}`,
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch,
+  });
+
+  // Single MISS + HIT-L1
+  const singleMiss = await handler.fetch(
+    makeRpcRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "getBalance",
+      params: ["11111111111111111111111111111111"],
+    }),
+  );
+  assert.equal(singleMiss.headers.get("x-blood-edge-cache"), "MISS");
+  const singleMissText = await singleMiss.text();
+  assert.ok(singleMissText.includes(`"value":${U64_MAX}`));
+  assert.ok(singleMissText.includes(`"exactOdd":${BIG_ODD}`));
+
+  nowMs += 20;
+  const singleHit = await handler.fetch(
+    makeRpcRequest({
+      jsonrpc: "2.0",
+      id: "amm-verify-99",
+      method: "getBalance",
+      params: ["11111111111111111111111111111111"],
+    }),
+  );
+  assert.equal(singleHit.headers.get("x-blood-edge-cache"), "HIT-L1");
+  const singleHitText = await singleHit.text();
+  assert.equal(
+    singleHitText,
+    `{"jsonrpc":"2.0","id":"amm-verify-99","result":{"context":{"slot":390000000},"value":${U64_MAX},"exactOdd":${BIG_ODD},"id":"nested-account-id"}}`,
+  );
+
+  // Batch MISS + HIT-L1
+  const batchMiss = await handler.fetch(
+    makeRpcRequest([
+      { jsonrpc: "2.0", id: 1, method: "getBalance", params: ["11111111111111111111111111111111"] },
+      { jsonrpc: "2.0", id: 2, method: "getBalance", params: ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"] },
+    ]),
+  );
+  assert.equal(batchMiss.headers.get("x-blood-edge-cache"), "MISS");
+  const batchMissText = await batchMiss.text();
+  assert.ok(batchMissText.includes(`"value":${BIG_ODD}`));
+  assert.ok(batchMissText.includes(`"value":${U64_MAX}`));
+
+  nowMs += 20;
+  const batchHit = await handler.fetch(
+    makeRpcRequest([
+      { jsonrpc: "2.0", id: 99, method: "getBalance", params: ["11111111111111111111111111111111"] },
+      { jsonrpc: "2.0", id: "xyz", method: "getBalance", params: ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"] },
+    ]),
+  );
+  assert.equal(batchHit.headers.get("x-blood-edge-cache"), "HIT-L1");
+  const batchHitText = await batchHit.text();
+  assert.equal(
+    batchHitText,
+    `[{"jsonrpc":"2.0","id":99,"result":{"context":{"slot":390000000},"value":${BIG_ODD}}},{"jsonrpc":"2.0","id":"xyz","result":{"context":{"slot":390000000},"value":${U64_MAX}}}]`,
+  );
 });
 
 test("12. Edge worker files and deploy script contain zero hardcoded IPv4 addresses or secrets", () => {

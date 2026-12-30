@@ -559,18 +559,45 @@ test("BloodRpcApi.tsx preserves all Part IDs and documents direct Amsterdam Rust
     assert.ok(roadSrc.includes(token), `road.ts must preserve/document ${token}`);
   }
 
-  const releaseSrc = readFileSync(resolve(WEB_ROOT, "..", "scripts/release.mjs"), "utf8");
-  assert.ok(releaseSrc.includes('copy(join(ROOT, "edge"), "edge")'), "release.mjs must mirror edge/");
-  assert.ok(
-    releaseSrc.includes('copy(join(ROOT, "blood-edge"), "blood-edge")'),
-    "release.mjs must mirror blood-edge/",
-  );
-  assert.ok(
-    releaseSrc.includes('copy(join(ROOT, "deploy", "edge"), join("deploy", "edge"))'),
-    "release.mjs must mirror deploy/edge/ templates",
-  );
-  assert.ok(releaseSrc.includes("\\.wrangler"), "release.mjs must exclude .wrangler");
-  assert.ok(releaseSrc.includes("\\.dev\\.vars"), "release.mjs must exclude .dev.vars");
+  const releasePath = resolve(WEB_ROOT, "..", "scripts/release.mjs");
+  if (existsSync(releasePath)) {
+    const releaseSrc = readFileSync(releasePath, "utf8");
+    assert.ok(releaseSrc.includes('copy(join(ROOT, "edge"), "edge")'), "release.mjs must mirror edge/");
+    assert.ok(
+      releaseSrc.includes('copy(join(ROOT, "blood-edge"), "blood-edge")'),
+      "release.mjs must mirror blood-edge/",
+    );
+    assert.ok(
+      releaseSrc.includes('copy(join(ROOT, "deploy", "edge"), join("deploy", "edge"))'),
+      "release.mjs must mirror deploy/edge/ templates",
+    );
+    assert.ok(releaseSrc.includes("\\.wrangler"), "release.mjs must exclude .wrangler");
+    assert.ok(releaseSrc.includes("\\.dev\\.vars"), "release.mjs must exclude .dev.vars");
+  } else {
+    // Public repository checkout: scripts/release.mjs stays private-only because it holds
+    // rewrite rules for private hostnames/IPs. Verify the mirrored public outputs directly.
+    assert.equal(existsSync(resolve(WEB_ROOT, "..", "edge")), true, "public repo must include edge/");
+    assert.equal(
+      existsSync(resolve(WEB_ROOT, "..", "blood-edge")),
+      true,
+      "public repo must include blood-edge/",
+    );
+    assert.equal(
+      existsSync(resolve(WEB_ROOT, "..", "deploy/edge")),
+      true,
+      "public repo must include deploy/edge/",
+    );
+    assert.equal(
+      existsSync(resolve(WEB_ROOT, "..", "edge/.wrangler")),
+      false,
+      "public repo must exclude edge/.wrangler",
+    );
+    assert.equal(
+      existsSync(resolve(WEB_ROOT, "..", "edge/.dev.vars")),
+      false,
+      "public repo must exclude edge/.dev.vars",
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------

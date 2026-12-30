@@ -572,7 +572,7 @@ export function QuickBuyControl() {
             <div className="flex items-center justify-between text-[12px] text-white/55">
               <span className="font-semibold text-white">Priority fee</span>
               <span className="tabular-nums text-white/50">
-                {liveFees?.source === "rpc-fallback" ? "RPC fallback" : "Blood 0-RPC"}
+                {liveFees?.source === "rpc-fallback" ? "RPC fallback" : "Blood SVM"}
               </span>
             </div>
             <div className="mt-2 grid grid-cols-4 gap-1">
@@ -595,7 +595,7 @@ export function QuickBuyControl() {
                 );
               })}
             </div>
-            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] leading-tight text-white/65">
+            <div className="mt-2 flex items-center justify-between gap-2 text-[12px] leading-tight text-white/65">
               <span
                 className="truncate tabular-nums"
                 title="Live Blood SVM priority fee rate and estimated cost for 200,000 compute units"
@@ -640,7 +640,7 @@ export function QuickBuyControl() {
                 <span className="truncate">MEV Shield</span>
               </span>
               <span
-                className={`shrink-0 text-[11px] uppercase tracking-wide ${
+                className={`shrink-0 text-[12px] uppercase tracking-wide ${
                   mev.config.enabled ? "text-up" : "text-white/45"
                 }`}
               >
@@ -650,7 +650,7 @@ export function QuickBuyControl() {
 
             {mev.config.enabled && (
               <div className="mt-2">
-                <div className="mb-1 flex items-center justify-between text-[11px] text-white/55">
+                <div className="mb-1 flex items-center justify-between text-[12px] text-white/55">
                   <span>Jito tip</span>
                   <span className="tabular-nums text-white/75">{formatTipSol(mev.config.tipSol)} SOL</span>
                 </div>
@@ -665,7 +665,7 @@ export function QuickBuyControl() {
                         aria-pressed={active}
                         onClick={() => mev.setTipSol(preset)}
                         title={`Set Jito tip to ${label} SOL`}
-                        className={`inline-flex h-7 min-w-0 items-center justify-center gap-0.5 rounded-[7px] border px-1 text-[11px] font-semibold tabular-nums transition-colors ${
+                        className={`inline-flex h-7 min-w-0 items-center justify-center gap-0.5 rounded-[7px] border px-1 text-[12px] font-semibold tabular-nums transition-colors ${
                           active
                             ? "border-up/60 bg-[#0f1d16] text-up"
                             : "border-white/12 bg-well text-white/75 hover:border-white/30 hover:text-white"
@@ -692,11 +692,11 @@ export function QuickBuyControl() {
               }`}
             >
               <span className="min-w-0 truncate text-left">
-                <span className="font-semibold text-white">0-RPC Dry-Run</span>
-                <span className="ml-1.5 text-[11px] text-white/55">Local sBPF check</span>
+                <span className="font-semibold text-white">Local Dry-Run</span>
+                <span className="ml-1.5 text-[12px] text-white/55">Local sBPF check</span>
               </span>
               <span
-                className={`shrink-0 text-[11px] font-semibold uppercase tracking-wide ${
+                className={`shrink-0 text-[12px] font-semibold uppercase tracking-wide ${
                   mev.config.dryRun ? "text-accent" : "text-white/45"
                 }`}
               >
@@ -744,7 +744,7 @@ export function QuickBuyControl() {
             )}
           </div>
 
-          <p className="mt-3 border-t border-white/10 pt-2.5 text-[11.5px] leading-snug text-white/60">
+          <p className="mt-3 border-t border-white/10 pt-2.5 text-[12px] leading-snug text-white/60">
             {mev.config.enabled
               ? `0% Blood fee · private Jito bundle (${formatTipSol(mev.config.tipSol)} SOL tip).`
               : "0% Blood fee · routed straight to the leader via Blood Courier."}
@@ -875,7 +875,7 @@ export function QuickBuyToast() {
           {notice.text}
         </p>
         {notice.meta && (
-          <p className="mt-0.5 truncate text-[11.5px] tabular-nums text-white/55">
+          <p className="mt-0.5 truncate text-[12px] tabular-nums text-white/55">
             {notice.meta}
           </p>
         )}

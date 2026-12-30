@@ -258,7 +258,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               </h1>
               {block && (
                 <span className="font-mono text-[12px] text-white/45">
-                  {block.source === "blood" ? "Blood node · 0 RPC" : "Historical RPC"}
+                  {block.source === "blood" ? "Blood node · local P2P" : "Historical RPC fallback"}
                 </span>
               )}
             </div>
@@ -331,7 +331,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
             {/* Block metadata hairline row */}
             <dl className="grid gap-px overflow-hidden rounded-[12px] border border-white/10 bg-white/10 sm:grid-cols-2 lg:grid-cols-4">
               <div className="min-w-0 bg-panel px-4 py-3">
-                <dt className="text-[11.5px] font-medium text-white/45">Leader Validator</dt>
+                <dt className="text-[12px] font-medium text-white/45">Leader Validator</dt>
                 <dd className="mt-1 flex min-w-0 items-center gap-1.5 text-[13px]">
                   {block.leader ? (
                     <>
@@ -343,7 +343,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
                         {short(block.leader, 6)}
                       </Link>
                       {block.leaderName && (
-                        <span className="shrink-0 text-[11.5px] text-white/45">{block.leaderName}</span>
+                        <span className="shrink-0 text-[12px] text-white/45">{block.leaderName}</span>
                       )}
                       <CopyHashButton value={block.leader} size={12} className="-my-1" />
                     </>
@@ -354,7 +354,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               </div>
 
               <div className="min-w-0 bg-panel px-4 py-3">
-                <dt className="text-[11.5px] font-medium text-white/45">Parent Slot</dt>
+                <dt className="text-[12px] font-medium text-white/45">Parent Slot</dt>
                 <dd className="mt-1 flex min-w-0 items-baseline gap-2 text-[13px] tabular-nums">
                   {block.parent !== null ? (
                     <>
@@ -365,7 +365,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
                         #{count(block.parent)}
                       </Link>
                       {skippedGap > 0 && (
-                        <span className="truncate font-mono text-[11.5px] text-white/45">
+                        <span className="truncate font-mono text-[12px] text-white/45">
                           {count(skippedGap)} skipped
                         </span>
                       )}
@@ -377,7 +377,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               </div>
 
               <div className="min-w-0 bg-panel px-4 py-3">
-                <dt className="text-[11.5px] font-medium text-white/45">Blockhash</dt>
+                <dt className="text-[12px] font-medium text-white/45">Blockhash</dt>
                 <dd className="mt-1 flex min-w-0 items-center gap-1.5 text-[13px]">
                   {block.hash ? (
                     <>
@@ -393,12 +393,12 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               </div>
 
               <div className="min-w-0 bg-panel px-4 py-3">
-                <dt className="text-[11.5px] font-medium text-white/45">Timestamp</dt>
+                <dt className="text-[12px] font-medium text-white/45">Timestamp</dt>
                 <dd className="mt-1 truncate text-[13px] tabular-nums text-white/85">
                   {block.at ? (
                     <span title={formatUtcTimestamp(block.at)}>
                       {formatUtcTimestamp(block.at)}
-                      {ageText && <span className="ml-1.5 text-[11.5px] text-white/45">({ageText})</span>}
+                      {ageText && <span className="ml-1.5 text-[12px] text-white/45">({ageText})</span>}
                     </span>
                   ) : (
                     <span className="text-white/40">—</span>
@@ -441,7 +441,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
                         {showSpoofIcon && <SpoofMaskMark size={13} />}
                         <span>{item.label}</span>
                         <span
-                          className={`ml-0.5 font-mono text-[11px] tabular-nums ${
+                          className={`ml-0.5 font-mono text-[12px] tabular-nums ${
                             showSpoofIcon
                               ? "font-semibold text-[#fbbf24]"
                               : active
@@ -460,7 +460,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               {filteredTxs.length > 0 ? (
                 <div>
                   {/* Desktop header */}
-                  <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/60 md:grid md:grid-cols-[minmax(0,1.2fr)_70px_minmax(0,1.2fr)_minmax(80px,0.7fr)_96px_96px_68px] md:items-center md:gap-3">
+                  <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[12px] font-medium text-white/60 md:grid md:grid-cols-[minmax(0,1.2fr)_70px_minmax(0,1.2fr)_minmax(80px,0.7fr)_96px_96px_68px] md:items-center md:gap-3">
                     <span>Signature</span>
                     <span>Kind</span>
                     <span>Signer / Terminal</span>
@@ -528,14 +528,14 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
             >
               {short(tx.sig, 6)}
             </Link>
-            {!tx.ok && <span className="shrink-0 font-mono text-[11px] font-semibold text-down">Failed</span>}
+            {!tx.ok && <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>}
           </div>
           <span className="shrink-0 font-mono text-[12.5px] font-semibold tabular-nums text-bone">
             {amountText}
           </span>
         </div>
 
-        <div className="flex items-center justify-between gap-2 text-[11.5px] text-white/55">
+        <div className="flex items-center justify-between gap-2 text-[12px] text-white/55">
           <div className="flex min-w-0 items-center gap-1.5">
             <TerminalOriginMark
               origin={tx.origin}
@@ -579,7 +579,7 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
         >
           {short(tx.sig, 8)}
         </Link>
-        {!tx.ok && <span className="shrink-0 font-mono text-[11px] font-semibold text-down">Failed</span>}
+        {!tx.ok && <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>}
       </div>
 
       {/* Desktop Col 2: Kind */}

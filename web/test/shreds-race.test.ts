@@ -79,7 +79,7 @@ interface ShredsModule {
     name: string;
     shortLabel: string;
     programId: string;
-    sharePct: number;
+    category: string;
   }[];
   buildProgramFilterHeader: (selectedIds: readonly string[]) => {
     headerName: string;
@@ -88,17 +88,21 @@ interface ShredsModule {
     selectedNames: string[];
     count: number;
   };
-  estimateBandwidthSavings: (
-    selectedIds: readonly string[],
-    rawMbps?: number,
+  computeLiveBandwidthSavings: (
+    filteredBytes: number | null,
+    totalBytes: number | null,
   ) => {
-    isFiltered: boolean;
-    savedPct: number;
-    keptPct: number;
-    rawMbps: number;
-    filteredMbps: number;
-    savedMbps: number;
+    available: boolean;
+    savedPct: number | null;
+    keptPct: number | null;
+    savedBytes: number | null;
+    filteredBytes: number | null;
+    totalBytes: number | null;
   };
+  computeLiveRatioPct: (
+    numerator: number | null,
+    denominator: number | null,
+  ) => number | null;
   buildMigrationSnippets: (selectedIds: readonly string[]) => {
     rust: string;
     typescript: string;
@@ -115,19 +119,23 @@ interface ShredsModule {
     setsPerSec: number | null;
     medianLeadMs: number | null;
     subscribers: number | null;
+    totalBytes: number | null;
+    filteredBytes: number | null;
+    totalTransactions: number | null;
     entries: {
       id: string;
       slot: number;
       fecSet: number;
       rsFecRecovered: boolean;
-      recoveredShreds: number;
+      recoveredShreds: number | null;
       entriesBytes: number;
       txCount: number;
+      fecLatencyUs: number | null;
       arrivalLeadMs: number | null;
-      source: "shreds" | "slot-fallback";
+      source: "shreds";
     }[];
   } | null;
-  formatEntryBytes: (bytes: number) => string;
+  formatEntryBytes: (bytes: number | null) => string;
 }
 
 interface RaceMatch {
@@ -470,7 +478,7 @@ test("redactCompetitorHost and validateCustomWssUrl strip API keys and reject un
 // 4. Program-Filter Header Builder, Bandwidth Savings & Shreds Telemetry (`/shreds`)
 // ---------------------------------------------------------------------------
 
-test("buildProgramFilterHeader, estimateBandwidthSavings, and buildMigrationSnippets cover all 6 DEXes cleanly", () => {
+test("buildProgramFilterHeader, computeLiveBandwidthSavings, and buildMigrationSnippets cover all 6 DEXes with zero invented percentages", () => {
   assert.equal(shredsMod.SHREDSTREAM_ENDPOINT, "https://shreds.bloodclient.app");
   assert.equal(shredsMod.SHREDSTREAM_METHOD, "shredstream.ShredstreamProxy/SubscribeEntries");
   assert.equal(shredsMod.SHREDSTREAM_RS_FEC_MODE, "GF(2^8) 32+32");
@@ -482,16 +490,34 @@ test("buildProgramFilterHeader, estimateBandwidthSavings, and buildMigrationSnip
     expectedIds,
   );
 
-  // Empty selection -> unfiltered stream, 0% saved
+  // Empty selection -> unfiltered stream
   const emptyFilter = shredsMod.buildProgramFilterHeader([]);
   assert.equal(emptyFilter.headerName, "x-blood-program-filter");
   assert.equal(emptyFilter.headerValue, "");
   assert.equal(emptyFilter.count, 0);
 
-  const emptyBw = shredsMod.estimateBandwidthSavings([]);
-  assert.equal(emptyBw.isFiltered, false);
-  assert.equal(emptyBw.savedPct, 0);
-  assert.equal(emptyBw.keptPct, 100);
+  // Bandwidth savings must ONLY compute when BOTH numerator and denominator > 0
+  assert.deepEqual(shredsMod.computeLiveBandwidthSavings(null, null), {
+    available: false,
+    savedPct: null,
+    keptPct: null,
+    savedBytes: null,
+    filteredBytes: null,
+    totalBytes: null,
+  });
+  assert.equal(shredsMod.computeLiveBandwidthSavings(0, 1_000_000).available, false);
+  assert.equal(shredsMod.computeLiveBandwidthSavings(500_000, 0).available, false);
+  assert.equal(shredsMod.computeLiveBandwidthSavings(1_200_000, 1_000_000).available, false);
+
+  const liveBw = shredsMod.computeLiveBandwidthSavings(350_000, 1_000_000);
+  assert.equal(liveBw.available, true);
+  assert.equal(liveBw.keptPct, 35);
+  assert.equal(liveBw.savedPct, 65);
+  assert.equal(liveBw.savedBytes, 650_000);
+
+  assert.equal(shredsMod.computeLiveRatioPct(0, 100), null);
+  assert.equal(shredsMod.computeLiveRatioPct(50, 0), null);
+  assert.equal(shredsMod.computeLiveRatioPct(25, 200), 12.5);
 
   // Deduplication, canonical ordering, and raw pubkey acceptance
   const customFilter = shredsMod.buildProgramFilterHeader([
@@ -508,16 +534,6 @@ test("buildProgramFilterHeader, estimateBandwidthSavings, and buildMigrationSnip
     "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm",
   ]);
   assert.equal(customFilter.headerValue, customFilter.programIds.join(","));
-
-  // Bandwidth savings math sanity
-  const bwSingle = shredsMod.estimateBandwidthSavings(["pumpfun"], 12.0);
-  const bwCore = shredsMod.estimateBandwidthSavings(["pumpfun", "pumpswap", "raydium", "meteora"], 12.0);
-  const bwAll = shredsMod.estimateBandwidthSavings(expectedIds, 12.0);
-  assert.equal(bwSingle.isFiltered, true);
-  assert.ok(bwSingle.savedPct > bwCore.savedPct, "Fewer selected programs should save more bandwidth");
-  assert.ok(bwCore.savedPct > bwAll.savedPct, "Core 4 DEXes should save more than all 6");
-  assert.ok(bwAll.savedPct > 40 && bwAll.savedPct < 90, "All 6 DEXes should still filter out votes/noise");
-  assert.ok(Math.abs(bwCore.filteredMbps + bwCore.savedMbps - bwCore.rawMbps) <= 0.2);
 
   // Live-updated migration snippets for Rust, TypeScript, and grpcurl
   const snippets = shredsMod.buildMigrationSnippets(["pumpfun", "bloodamm"]);
@@ -552,6 +568,8 @@ test("parseShredsTelemetry normalizes snake_case and camelCase /v1/shreds payloa
     sets_per_sec: 48.2,
     median_lead_ms: 94.6,
     active_subscribers: 18,
+    total_bytes: 2_000_000,
+    filtered_bytes: 700_000,
     entries: [
       {
         slot: 350_300_049,
@@ -559,6 +577,7 @@ test("parseShredsTelemetry normalizes snake_case and camelCase /v1/shreds payloa
         rs_fec_recovered: false,
         entries_bytes: 28_400,
         tx_count: 34,
+        fec_latency_us: 180,
         arrival_lead_ms: 88.2,
       },
       {
@@ -568,6 +587,7 @@ test("parseShredsTelemetry normalizes snake_case and camelCase /v1/shreds payloa
         recovered_shreds: 3,
         entries_bytes: 39_120,
         tx_count: 51,
+        fec_latency_us: 240,
         arrival_lead_ms: 112.4,
       },
     ],
@@ -581,6 +601,8 @@ test("parseShredsTelemetry normalizes snake_case and camelCase /v1/shreds payloa
   assert.equal(parsed.setsPerSec, 48.2);
   assert.equal(parsed.medianLeadMs, 94.6);
   assert.equal(parsed.subscribers, 18);
+  assert.equal(parsed.totalBytes, 2_000_000);
+  assert.equal(parsed.filteredBytes, 700_000);
   assert.equal(parsed.entries.length, 2);
   // Sorted newest slot/fecSet first
   assert.equal(parsed.entries[0].slot, 350_300_050);
@@ -589,9 +611,18 @@ test("parseShredsTelemetry normalizes snake_case and camelCase /v1/shreds payloa
   assert.equal(parsed.entries[0].recoveredShreds, 3);
   assert.equal(parsed.entries[0].entriesBytes, 39_120);
   assert.equal(parsed.entries[0].txCount, 51);
+  assert.equal(parsed.entries[0].fecLatencyUs, 240);
   assert.equal(parsed.entries[0].arrivalLeadMs, 112.4);
   assert.equal(parsed.entries[0].source, "shreds");
 
+  // When recovered_shreds is omitted on an RS-FEC batch, recoveredShreds must stay null (not fabricated 1)
+  const noCountBatch = shredsMod.parseShredsTelemetry({
+    slot: 350_300_051,
+    entries: [{ slot: 350_300_051, fec_set: 0, rs_fec_recovered: true, entries_bytes: 1024, tx_count: 2 }],
+  });
+  assert.equal(noCountBatch?.entries[0]?.recoveredShreds, null);
+
+  assert.equal(shredsMod.formatEntryBytes(null), "—");
   assert.equal(shredsMod.formatEntryBytes(0), "—");
   assert.equal(shredsMod.formatEntryBytes(512), "512 B");
   assert.equal(shredsMod.formatEntryBytes(39_120), "39.1 KB");
@@ -661,11 +692,136 @@ test("RaceClient.tsx implements 2400x1350 HiDPI Canvas2D proof export and ShredS
 
   const shredsSrc = stripComments(readWebFile("src/components/shreds/ShredStreamClient.tsx"));
   assert.ok(shredsSrc.includes("https://rpc.bloodclient.app/v1/shreds"));
-  assert.ok(shredsSrc.includes("/api/live"));
   assert.ok(shredsSrc.includes("slotSubscribe"));
   assert.ok(shredsSrc.includes("https://shreds.bloodclient.app"));
   assert.ok(shredsSrc.includes("shredstream.ShredstreamProxy/SubscribeEntries"));
   assert.ok(shredsSrc.includes("GF(2^8) 32+32"));
   assert.ok(shredsSrc.includes("x-blood-program-filter"));
   assert.ok(shredsSrc.includes("jito-labs/shredstream-proxy"));
+});
+
+test("audit remediation regression guard: zero hardcoded fake numbers, zero mock fallbacks, and zero sub-12px classes across Alpenglow, ZK, Physics, and Shreds", async () => {
+  const auditedComponents = [
+    "src/components/alpenglow/AlpenglowClient.tsx",
+    "src/components/zk/ZkClient.tsx",
+    "src/components/physics/PhysicsClient.tsx",
+    "src/components/shreds/ShredStreamClient.tsx",
+    "src/components/trace/TraceDebuggerClient.tsx",
+  ] as const;
+
+  const SUB_12PX_RE = /\btext-\[(?:[0-9]|1[01])(?:\.[0-9]+)?px\]/;
+  const FORBIDDEN_LITERALS = [
+    "1,392",
+    "1392",
+    "1_392",
+    "61.3%",
+    "389_420_000",
+    "356_412_880",
+    "DEFAULT_V2_TREES",
+    "DEFAULT_RAW_STREAM_MBPS",
+    "deterministicSlotNoise",
+    "slotShredHash",
+  ] as const;
+
+  for (const rel of auditedComponents) {
+    const raw = readWebFile(rel);
+    const code = stripComments(raw);
+
+    assert.equal(
+      SUB_12PX_RE.exec(code),
+      null,
+      `${rel} must contain ZERO sub-12px Tailwind font classes (found "${SUB_12PX_RE.exec(code)?.[0] ?? ""}")`,
+    );
+    assert.doesNotMatch(
+      code,
+      /\brounded-full\b/,
+      `${rel} must contain ZERO decorative rounded-full pill badges`,
+    );
+    assert.equal(EMOJI_RE.exec(raw), null, `${rel} must contain ZERO emojis`);
+    assert.equal(DINGBAT_RE.exec(raw), null, `${rel} must contain ZERO dingbats`);
+
+    for (const forbidden of FORBIDDEN_LITERALS) {
+      assert.equal(
+        code.includes(forbidden),
+        false,
+        `${rel} must NOT contain hardcoded/synthetic literal "${forbidden}"`,
+      );
+    }
+  }
+
+  // Runtime verification: AlpenglowClient returns honest 0 / empty when live API returns 0 or null
+  const alpMod = await loadPureSection<{
+    normalizeAlpenglowSnapshot: (
+      alp: unknown,
+      live: unknown,
+      sched: unknown,
+    ) => {
+      blsValidatorsLoaded: number;
+      totalValidators: number;
+      activeStakeSol: number;
+      fastFinalizations: number;
+      slowFinalizations: number;
+      skipCerts: number;
+      medianFastFinalityMs: number | null;
+      medianRotorMs: number;
+      medianTurbineMs: number;
+      recentSlots: unknown[];
+    };
+    normalizeBankHashSnapshot: (
+      bank: unknown,
+      live: unknown,
+    ) => {
+      slot: number;
+      bankHash: string | null;
+      signatureCount: number | null;
+      txCount: number | null;
+      replayMs: number | null;
+    };
+  }>("src/components/alpenglow/AlpenglowClient.tsx");
+
+  const emptyAlp = alpMod.normalizeAlpenglowSnapshot(
+    { ok: true, slot: 360_000_000, blsValidatorCount: 0, totalValidators: 0, totalStakeLamports: 0 },
+    { slot: 360_000_000, nodes: 1400, rtt: 12 },
+    null,
+  );
+  assert.equal(emptyAlp.blsValidatorsLoaded, 0, "Must render honest 0 validators when API returns 0");
+  assert.equal(emptyAlp.totalValidators, 0);
+  assert.equal(emptyAlp.activeStakeSol, 0);
+  assert.equal(emptyAlp.fastFinalizations, 0);
+  assert.equal(emptyAlp.slowFinalizations, 0);
+  assert.equal(emptyAlp.skipCerts, 0);
+  assert.equal(emptyAlp.medianFastFinalityMs, null);
+  assert.equal(emptyAlp.medianRotorMs, 0);
+  assert.equal(emptyAlp.medianTurbineMs, 0);
+  assert.equal(emptyAlp.recentSlots.length, 0);
+
+  const emptyBank = alpMod.normalizeBankHashSnapshot(null, null);
+  assert.equal(emptyBank.slot, 0);
+  assert.equal(emptyBank.bankHash, null);
+  assert.equal(emptyBank.signatureCount, null);
+  assert.equal(emptyBank.txCount, null);
+  assert.equal(emptyBank.replayMs, null);
+
+  // Runtime verification: ZkClient returns 0 trees and null live verify timing when API is empty
+  const zkMod = await loadPureSection<{
+    normalizeZkStatus: (
+      zk: unknown,
+      live: unknown,
+    ) => {
+      groth16VerifiedTotal: number;
+      groth16MedianVerifyUs: number | null;
+      compressedAccountsIndexed: number;
+      allRootsMatch: boolean;
+      trees: unknown[];
+      recentTxs: unknown[];
+    };
+  }>("src/components/zk/ZkClient.tsx");
+
+  const emptyZk = zkMod.normalizeZkStatus(null, null);
+  assert.equal(emptyZk.groth16VerifiedTotal, 0);
+  assert.equal(emptyZk.groth16MedianVerifyUs, null);
+  assert.equal(emptyZk.compressedAccountsIndexed, 0);
+  assert.equal(emptyZk.allRootsMatch, false);
+  assert.equal(emptyZk.trees.length, 0, "Must NOT fabricate mock Merkle trees when /v1/zk/status is absent");
+  assert.equal(emptyZk.recentTxs.length, 0);
 });

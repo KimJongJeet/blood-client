@@ -5,7 +5,7 @@ import { RpcWorkbench } from "@/components/rpc/RpcWorkbench";
 export const metadata: Metadata = {
   title: "Blood RPC | Blood Client",
   description:
-    "Solana JSON-RPC 2.0, direct QUIC leader write path, live zero-RPC priority fees, Token DAS, and native WebSocket push straight from Blood Client.",
+    "Solana JSON-RPC 2.0, direct QUIC leader write path, live Blood-first priority fees, Token DAS, and native WebSocket push straight from Blood Client.",
 };
 
 export default function RpcPage() {

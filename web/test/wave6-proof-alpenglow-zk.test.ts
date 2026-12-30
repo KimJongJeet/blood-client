@@ -81,21 +81,29 @@ interface VerifyCheckItem {
 interface VerifyProofResultShape {
   valid: boolean;
   tier: string;
+  trustLevel: "trusted_pinned" | "untrusted_self_signed" | "untrusted_rejected";
   checks: VerifyCheckItem[];
   totalMs: number;
 }
 interface VerifySdkModule {
-  verifyBloodProof: (proof: Record<string, unknown>) => Promise<VerifyProofResultShape>;
-  verifyBlockIdBranch: (...args: unknown[]) => Promise<boolean>;
-  verifyLeaderFecSeal: (...args: unknown[]) => Promise<boolean>;
-  verifyAttestationReceipt: (...args: unknown[]) => Promise<boolean>;
+  verifyBloodProof: (
+    proof: Record<string, unknown>,
+    options?: Record<string, unknown>,
+  ) => Promise<VerifyProofResultShape>;
+  verifyBlockIdBranch: (...args: unknown[]) => Promise<unknown>;
+  verifyLeaderFecSeal: (...args: unknown[]) => Promise<unknown>;
+  verifyAttestationReceipt: (...args: unknown[]) => Promise<unknown>;
 }
 
-// Import real @bloodclient/verify package directly from packages/verify/index.ts
-const verifyPkgUrl = pathToFileURL(resolve(REPO_ROOT, "packages/verify/index.ts")).href;
-const verifySdk = (await import(verifyPkgUrl)) as VerifySdkModule;
+// Import real @bloodclient/verify package directly from packages/verify/index.ts when present
+// (Vercel web-only builds exclude /packages via .vercelignore, so keep the import runtime-guarded).
+const verifyPkgPath = resolve(REPO_ROOT, "packages/verify/index.ts");
+const verifySdk: VerifySdkModule | null = existsSync(verifyPkgPath)
+  ? ((await import(pathToFileURL(verifyPkgPath).href)) as VerifySdkModule)
+  : null;
 
 interface VerifyRpcPureModule {
+  encodeBase58: (bytes: Uint8Array) => string;
   generateSelfSignedWebCryptoProof: (opts: {
     kind: "block" | "transaction" | "account";
     slot?: number;
@@ -103,6 +111,7 @@ interface VerifyRpcPureModule {
     accountAddress?: string;
     txSignatureHint?: string;
   }) => Promise<{
+    source: "mainnet-api" | "webcrypto-fallback";
     slot: number;
     blockId: Uint8Array;
     blockhash: Uint8Array;
@@ -132,12 +141,44 @@ interface VerifyRpcPureModule {
       | "corrupt_merkle_branch"
       | "tamper_account_receipt",
   ) => { tampered: unknown; mutatedByteIndex: number | null; mutatedField: string | null };
-  verifyProofArtifact: (artifact: unknown) => Promise<{
+  verifyProofArtifact: (
+    artifact: unknown,
+    options?: Record<string, unknown>,
+  ) => Promise<{
     valid: boolean;
     tier: string;
+    trustLevel: "trusted_pinned" | "untrusted_self_signed" | "untrusted_rejected";
+    pinnedLeaderPubkey: string | null;
+    pinnedAttestationPubkey: string | null;
     checks: Array<{ name: string; ok: boolean; elapsedMs: number; detail: string }>;
     totalMs: number;
   }>;
+  parseEpochAuthorityPayload: (
+    epochRaw: unknown,
+    statusRaw: unknown,
+    liveRaw: unknown,
+    errorReason?: string | null,
+  ) => {
+    source: "mainnet-api" | "unavailable";
+    epoch: number | null;
+    slot: number | null;
+    latestProofSlot: number | null;
+    validatorCount: number | null;
+    leaderScheduleHash: string | null;
+    bloodAttestPubkey: string | null;
+    validatorNodePubkeys: string[];
+    errorReason: string | null;
+  };
+  buildPinningOptionsForArtifact: (
+    artifact: unknown,
+    authority: unknown,
+  ) => {
+    options: Record<string, unknown>;
+    leaderPinSource: string | null;
+    leaderPubkeyBase58: string;
+    attestPinSource: string | null;
+    attestPubkeyBase58: string | null;
+  };
   buildSdkSnippet: () => string;
 }
 
@@ -243,16 +284,14 @@ const zkMod = await loadPureSection<ZkPureModule>("src/components/zk/ZkClient.ts
 // 1. @bloodclient/verify Package & /verify-rpc Tamper Lab Parity
 // ---------------------------------------------------------------------------
 
-test("@bloodclient/verify SDK and VerifyRpcClient achieve bit-for-bit parity on clean and 1-bit tampered proofs", async () => {
+test("@bloodclient/verify SDK and VerifyRpcClient enforce fail-closed authority pinning and bit-for-bit tamper parity", async () => {
   const cleanBlock = await verifyRpcMod.generateSelfSignedWebCryptoProof({
     kind: "block",
     slot: 356_500_001,
     endpointUsed: "https://rpc.bloodclient.app/v1/proof/block/latest",
   });
 
-  // Verify clean artifact via BOTH VerifyRpcClient and @bloodclient/verify SDK
-  const uiClean = await verifyRpcMod.verifyProofArtifact(cleanBlock);
-  const sdkClean = await verifySdk.verifyBloodProof({
+  const cleanSdkBundle = {
     kind: "block",
     slot: cleanBlock.slot,
     blockId: cleanBlock.blockId,
@@ -268,14 +307,73 @@ test("@bloodclient/verify SDK and VerifyRpcClient achieve bit-for-bit parity on 
       shredBranch20B: cleanBlock.shredBranch20B,
       blockhashOffset: cleanBlock.blockhashOffset,
     },
+  };
+
+  // 1. Fail-closed default: unpinned self-signed proof MUST be rejected by BOTH VerifyRpcClient and @bloodclient/verify
+  const uiUnpinned = await verifyRpcMod.verifyProofArtifact(cleanBlock);
+  assert.equal(uiUnpinned.valid, false);
+  assert.equal(uiUnpinned.trustLevel, "untrusted_rejected");
+  assert.match(
+    uiUnpinned.checks.find((c) => c.name === "trusted_leader_authority")?.detail ?? "",
+    /UNTRUSTED_SIGNER/,
+  );
+
+  if (verifySdk) {
+    const sdkUnpinned = await verifySdk.verifyBloodProof(cleanSdkBundle);
+    assert.equal(sdkUnpinned.valid, false);
+    assert.equal(sdkUnpinned.trustLevel, "untrusted_rejected");
+    assert.match(
+      sdkUnpinned.checks.find((c) => c.name === "trusted_leader_authority")?.detail ?? "",
+      /UNTRUSTED_SIGNER/,
+    );
+  }
+
+  // 2. Explicit offline self-signed opt-in marks trustLevel strictly as untrusted_self_signed
+  const uiSelfSigned = await verifyRpcMod.verifyProofArtifact(cleanBlock, {
+    allowUntrustedSelfSigned: true,
   });
+  assert.equal(uiSelfSigned.valid, true);
+  assert.equal(uiSelfSigned.trustLevel, "untrusted_self_signed");
 
+  if (verifySdk) {
+    const sdkSelfSigned = await verifySdk.verifyBloodProof(cleanSdkBundle, {
+      allowUntrustedSelfSigned: true,
+    });
+    assert.equal(sdkSelfSigned.valid, true);
+    assert.equal(sdkSelfSigned.trustLevel, "untrusted_self_signed");
+  }
+
+  // 3. Pinned authority verification passes with trustLevel: "trusted_pinned"
+  const pinnedLeaderOpts = { trustedLeaders: [cleanBlock.leaderPubkey] };
+  const uiClean = await verifyRpcMod.verifyProofArtifact(cleanBlock, pinnedLeaderOpts);
   assert.equal(uiClean.valid, true);
-  assert.equal(sdkClean.valid, true);
   assert.equal(uiClean.tier, "L1_CRYPTOGRAPHIC_PROOF");
-  assert.equal(sdkClean.tier, "L1_CRYPTOGRAPHIC_PROOF");
+  assert.equal(uiClean.trustLevel, "trusted_pinned");
 
-  // All 3 Tier-1 Evil RPC attacks MUST fail in BOTH VerifyRpcClient and @bloodclient/verify
+  if (verifySdk) {
+    const sdkClean = await verifySdk.verifyBloodProof(cleanSdkBundle, pinnedLeaderOpts);
+    assert.equal(sdkClean.valid, true);
+    assert.equal(sdkClean.tier, "L1_CRYPTOGRAPHIC_PROOF");
+    assert.equal(sdkClean.trustLevel, "trusted_pinned");
+  }
+
+  // 4. Forged attacker leader pinned against a different leader MUST fail with UNTRUSTED_SIGNER
+  const wrongLeader = new Uint8Array(32).fill(0xab);
+  const uiWrongLeader = await verifyRpcMod.verifyProofArtifact(cleanBlock, {
+    trustedLeaders: [wrongLeader],
+  });
+  assert.equal(uiWrongLeader.valid, false);
+  assert.equal(uiWrongLeader.trustLevel, "untrusted_rejected");
+
+  if (verifySdk) {
+    const sdkWrongLeader = await verifySdk.verifyBloodProof(cleanSdkBundle, {
+      trustedLeaders: [wrongLeader],
+    });
+    assert.equal(sdkWrongLeader.valid, false);
+    assert.equal(sdkWrongLeader.trustLevel, "untrusted_rejected");
+  }
+
+  // 5. All 3 Tier-1 Evil RPC attacks MUST fail in BOTH VerifyRpcClient and @bloodclient/verify
   const attacks = [
     { attack: "mutate_blockhash" as const, expectedFailCheck: "blockhash_commitment" },
     { attack: "forge_leader_seal" as const, expectedFailCheck: "leader_fec_seal" },
@@ -286,40 +384,47 @@ test("@bloodclient/verify SDK and VerifyRpcClient achieve bit-for-bit parity on 
     const { tampered } = verifyRpcMod.applyEvilRpcTamper(cleanBlock, attack);
     const t = tampered as typeof cleanBlock;
 
-    const uiRes = await verifyRpcMod.verifyProofArtifact(t);
-    const sdkRes = await verifySdk.verifyBloodProof({
-      kind: "block",
-      slot: t.slot,
-      blockId: t.blockId,
-      blockhash: t.blockhash,
-      leaderPubkey: t.leaderPubkey,
-      fecRoot: t.fecRoot,
-      fecIndex: t.fecIndex,
-      fecSeal64: t.fecSeal64,
-      branch20B: t.branch20B,
-      shredLeaf: {
-        shredPayload: t.shredPayload,
-        shredIndexInSet: t.shredIndexInSet,
-        shredBranch20B: t.shredBranch20B,
-        blockhashOffset: t.blockhashOffset,
-      },
-    });
-
+    const uiRes = await verifyRpcMod.verifyProofArtifact(t, pinnedLeaderOpts);
     assert.equal(uiRes.valid, false, `VerifyRpcClient must reject attack: ${attack}`);
-    assert.equal(sdkRes.valid, false, `@bloodclient/verify must reject attack: ${attack}`);
+    assert.equal(uiRes.trustLevel, "untrusted_rejected");
     assert.equal(
       uiRes.checks.find((c) => c.name === expectedFailCheck)?.ok,
       false,
       `VerifyRpcClient check ${expectedFailCheck} must fail for ${attack}`,
     );
-    assert.equal(
-      sdkRes.checks.find((c: VerifyCheckItem) => c.name === expectedFailCheck)?.ok,
-      false,
-      `SDK check ${expectedFailCheck} must fail for ${attack}`,
-    );
+
+    if (verifySdk) {
+      const sdkRes = await verifySdk.verifyBloodProof(
+        {
+          kind: "block",
+          slot: t.slot,
+          blockId: t.blockId,
+          blockhash: t.blockhash,
+          leaderPubkey: t.leaderPubkey,
+          fecRoot: t.fecRoot,
+          fecIndex: t.fecIndex,
+          fecSeal64: t.fecSeal64,
+          branch20B: t.branch20B,
+          shredLeaf: {
+            shredPayload: t.shredPayload,
+            shredIndexInSet: t.shredIndexInSet,
+            shredBranch20B: t.shredBranch20B,
+            blockhashOffset: t.blockhashOffset,
+          },
+        },
+        pinnedLeaderOpts,
+      );
+      assert.equal(sdkRes.valid, false, `@bloodclient/verify must reject attack: ${attack}`);
+      assert.equal(sdkRes.trustLevel, "untrusted_rejected");
+      assert.equal(
+        sdkRes.checks.find((c: VerifyCheckItem) => c.name === expectedFailCheck)?.ok,
+        false,
+        `SDK check ${expectedFailCheck} must fail for ${attack}`,
+      );
+    }
   }
 
-  // Tier-2 Account Receipt honesty & tamper detection
+  // 6. Tier-2 Account Receipt honesty, authority pinning & tamper detection
   const cleanAccount = await verifyRpcMod.generateSelfSignedWebCryptoProof({
     kind: "account",
     slot: 356_500_002,
@@ -327,20 +432,62 @@ test("@bloodclient/verify SDK and VerifyRpcClient achieve bit-for-bit parity on 
   });
   assert.ok(cleanAccount.accountReceipt);
 
-  const uiAcc = await verifyRpcMod.verifyProofArtifact(cleanAccount);
+  const uiAccUnpinned = await verifyRpcMod.verifyProofArtifact(cleanAccount);
+  assert.equal(uiAccUnpinned.valid, false);
+  assert.equal(uiAccUnpinned.trustLevel, "untrusted_rejected");
+
+  const pinnedAccountOpts = {
+    trustedLeaders: [cleanAccount.leaderPubkey],
+    trustedAttestationPubkeys: [cleanAccount.accountReceipt.bloodAttestPubkey],
+  };
+  const uiAcc = await verifyRpcMod.verifyProofArtifact(cleanAccount, pinnedAccountOpts);
   assert.equal(uiAcc.valid, true);
   assert.equal(uiAcc.tier, "FRAUD_PROVABLE_ATTESTATION");
+  assert.equal(uiAcc.trustLevel, "trusted_pinned");
 
   const { tampered: badAcc } = verifyRpcMod.applyEvilRpcTamper(
     cleanAccount,
     "tamper_account_receipt",
   );
-  const uiBadAcc = await verifyRpcMod.verifyProofArtifact(badAcc);
+  const uiBadAcc = await verifyRpcMod.verifyProofArtifact(badAcc, pinnedAccountOpts);
   assert.equal(uiBadAcc.valid, false);
   assert.equal(uiBadAcc.tier, "FRAUD_PROVABLE_ATTESTATION");
+  assert.equal(uiBadAcc.trustLevel, "untrusted_rejected");
   assert.equal(uiBadAcc.checks.find((c) => c.name === "attestation_receipt")?.ok, false);
 
+  // 7. Honest authority resolution: offline simulation NEVER gets trusted pins; unavailable epoch NEVER fabricates keys
+  const offlineAuth = verifyRpcMod.parseEpochAuthorityPayload(null, null, { slot: 356_500_010 }, "HTTP 404");
+  assert.equal(offlineAuth.source, "unavailable");
+  assert.equal(offlineAuth.bloodAttestPubkey, null);
+  assert.equal(offlineAuth.leaderScheduleHash, null);
+
+  const offlinePin = verifyRpcMod.buildPinningOptionsForArtifact(cleanBlock, offlineAuth);
+  assert.equal(offlinePin.options.allowUntrustedSelfSigned, true);
+  assert.equal(offlinePin.options.trustedLeaders, undefined);
+
+  const liveLeaderB58 = verifyRpcMod.encodeBase58(cleanBlock.leaderPubkey);
+  const liveAuth = verifyRpcMod.parseEpochAuthorityPayload(
+    {
+      ok: true,
+      epoch: 825,
+      latestProofSlot: 356_500_001,
+      totalValidators: 1410,
+      epochValidatorSetRoot: liveLeaderB58,
+      attestationPubkey: liveLeaderB58,
+      validators: [{ nodePubkey: liveLeaderB58 }],
+    },
+    null,
+    null,
+  );
+  assert.equal(liveAuth.source, "mainnet-api");
+  const livePin = verifyRpcMod.buildPinningOptionsForArtifact(
+    { ...cleanBlock, source: "mainnet-api" },
+    liveAuth,
+  );
+  assert.equal(livePin.options.allowUntrustedSelfSigned, false);
+  assert.ok(Array.isArray(livePin.options.trustedLeaders));
   assert.ok(verifyRpcMod.buildSdkSnippet().includes("@bloodclient/verify"));
+  assert.ok(verifyRpcMod.buildSdkSnippet().includes("trustedLeaders"));
 });
 
 // ---------------------------------------------------------------------------
@@ -400,7 +547,7 @@ test("AlpenglowClient computes exact Votor thresholds, 32-of-64 PS-P Rotor drop 
   assert.equal(snap.medianRotorMs, 88);
   assert.equal(snap.recentSlots.length, 1);
 
-  // Fallback to /v1/live + /v1/schedule
+  // Fallback to /v1/live + /v1/schedule MUST NOT fabricate synthetic Rotor slots
   const fb = alpenglowMod.normalizeAlpenglowSnapshot(
     null,
     { slot: 356_600_200, nodes: 1388, rtt: 12 },
@@ -408,7 +555,7 @@ test("AlpenglowClient computes exact Votor thresholds, 32-of-64 PS-P Rotor drop 
   );
   assert.equal(fb.source, "live-schedule-fallback");
   assert.equal(fb.slot, 356_600_200);
-  assert.equal(fb.recentSlots.length, 12);
+  assert.equal(fb.recentSlots.length, 0);
 
   // Native /v1/bankhash normalization (exact svm/line.blood::bankhash_json payload)
   const bh = alpenglowMod.normalizeBankHashSnapshot(
@@ -595,38 +742,52 @@ test("all Wave 6 owned files exist, enforce zero emojis, zero decorative pills, 
     );
   }
 
-  for (const rel of pkgOwned) {
-    const abs = resolve(REPO_ROOT, rel);
-    assert.equal(existsSync(abs), true, `Expected file to exist: ${rel}`);
-    const raw = readRepoFile(rel);
+  if (existsSync(verifyPkgPath)) {
+    for (const rel of pkgOwned) {
+      const abs = resolve(REPO_ROOT, rel);
+      assert.equal(existsSync(abs), true, `Expected file to exist: ${rel}`);
+      const raw = readRepoFile(rel);
 
-    assert.equal(EMOJI_RE.exec(raw), null, `${rel} must contain ZERO emojis`);
-    assert.equal(DINGBAT_RE.exec(raw), null, `${rel} must contain ZERO dingbats`);
-    assert.equal(PRIVATE_HOST_RE.exec(raw), null, `${rel} must not leak private hostnames`);
-    assert.deepEqual(findLeakedIpv4(raw), [], `${rel} must contain ZERO IPv4 literals`);
+      assert.equal(EMOJI_RE.exec(raw), null, `${rel} must contain ZERO emojis`);
+      assert.equal(DINGBAT_RE.exec(raw), null, `${rel} must contain ZERO dingbats`);
+      assert.equal(PRIVATE_HOST_RE.exec(raw), null, `${rel} must not leak private hostnames`);
+      assert.deepEqual(findLeakedIpv4(raw), [], `${rel} must contain ZERO IPv4 literals`);
+    }
+
+    // Verify zero npm dependencies in packages/verify/package.json
+    const pkgJson = JSON.parse(readRepoFile("packages/verify/package.json")) as {
+      name: string;
+      dependencies?: Record<string, string>;
+    };
+    assert.equal(pkgJson.name, "@bloodclient/verify");
+    assert.deepEqual(pkgJson.dependencies ?? {}, {});
   }
 
-  // Verify zero npm dependencies in packages/verify/package.json
-  const pkgJson = JSON.parse(readRepoFile("packages/verify/package.json")) as {
-    name: string;
-    dependencies?: Record<string, string>;
-  };
-  assert.equal(pkgJson.name, "@bloodclient/verify");
-  assert.deepEqual(pkgJson.dependencies ?? {}, {});
-
-  // Verify honest SIMD-0215 boundary & required endpoints across the 3 pages
+  // Verify honest SIMD-0215 boundary, offline simulation honesty, >= 12px typography & required endpoints
   const verifySrc = readWebFile("src/components/verify-rpc/VerifyRpcClient.tsx");
   assert.ok(verifySrc.includes("/v1/proof/block/latest"));
   assert.ok(verifySrc.includes("/v1/proof/tx/"));
   assert.ok(verifySrc.includes("/v1/proof/account/"));
   assert.ok(verifySrc.includes("/v1/proof/epoch"));
+  assert.ok(verifySrc.includes("/v1/status"));
   assert.ok(verifySrc.includes("L1_CRYPTOGRAPHIC_PROOF"));
   assert.ok(verifySrc.includes("FRAUD_PROVABLE_ATTESTATION"));
   assert.ok(verifySrc.includes("L1_POSEIDON_MERKLE_PROOF"));
+  assert.ok(verifySrc.includes("OFFLINE SIMULATION ONLY — NO LIVE PROOF"));
+  assert.ok(verifySrc.includes("untrusted_self_signed"));
+  assert.ok(verifySrc.includes("trusted_pinned"));
   assert.ok(verifySrc.includes("Mutate Blockhash"));
   assert.ok(verifySrc.includes("Forge Leader Ed25519 Seal"));
   assert.ok(verifySrc.includes("Corrupt block_id Merkle Branch"));
   assert.ok(verifySrc.includes("Inspect SIMD-0215 AccountsLtHash Boundary"));
+  assert.doesNotMatch(verifySrc, /\btext-2xs\b/);
+  for (const m of verifySrc.matchAll(/\btext-\[(\d+(?:\.\d+)?)px\]/g)) {
+    const px = Number(m[1]);
+    assert.ok(
+      px >= 12,
+      `VerifyRpcClient.tsx must keep all font sizes >= 12px (found text-[${m[1]}px])`,
+    );
+  }
 
   const alpSrc = readWebFile("src/components/alpenglow/AlpenglowClient.tsx");
   assert.ok(alpSrc.includes("https://rpc.bloodclient.app/v1/alpenglow"));

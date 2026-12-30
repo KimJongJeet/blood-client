@@ -190,8 +190,8 @@ export function ExplorerHome() {
   const visibleFundings = fundings.slice(0, DESKTOP_ROW_LIMIT);
 
   const blockGridCols = anyBlockActivity
-    ? "sm:grid sm:grid-cols-[minmax(96px,1.05fr)_minmax(66px,0.75fr)_44px_minmax(60px,0.7fr)_112px_32px] sm:items-center sm:gap-2"
-    : "sm:grid sm:grid-cols-[minmax(102px,1.1fr)_minmax(80px,0.9fr)_54px_124px_34px] sm:items-center sm:gap-2.5";
+    ? "sm:grid sm:grid-cols-[minmax(94px,1fr)_minmax(80px,0.85fr)_44px_minmax(60px,0.7fr)_116px_34px] sm:items-center sm:gap-2"
+    : "sm:grid sm:grid-cols-[minmax(100px,1.05fr)_minmax(88px,0.9fr)_54px_124px_36px] sm:items-center sm:gap-2.5";
 
   return (
     <div className="space-y-5">
@@ -208,7 +208,7 @@ export function ExplorerHome() {
               {offline
                 ? "Reconnecting to Blood node…"
                 : data
-                  ? `${blocks.length} slots · 0 RPC`
+                  ? `${blocks.length} slots · local P2P`
                   : "Waiting for blocks…"}
             </span>
           }
@@ -216,7 +216,7 @@ export function ExplorerHome() {
           {visibleBlocks.length > 0 ? (
             <div>
               {/* Desktop column header */}
-              <div className={`hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] font-medium text-white/60 ${blockGridCols}`}>
+              <div className={`hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 ${blockGridCols}`}>
                 <span>Slot</span>
                 <span>Leader</span>
                 <span className="text-right">Txs</span>
@@ -286,12 +286,12 @@ export function ExplorerHome() {
               >
                 <span>Swaps &amp; Spoofs</span>
                 {swapTxs.length > 0 && (
-                  <span className="ml-1.5 font-mono text-[11px] text-white/55 tabular-nums">
+                  <span className="ml-1.5 font-mono text-[12px] text-white/55 tabular-nums">
                     {swapTxs.length}
                   </span>
                 )}
                 {spoofCount > 0 && (
-                  <span className="ml-1.5 inline-flex items-center gap-0.5 font-mono text-[11px] font-semibold text-[#fbbf24] tabular-nums">
+                  <span className="ml-1.5 inline-flex items-center gap-0.5 font-mono text-[12px] font-semibold text-[#fbbf24] tabular-nums">
                     <SpoofMaskMark size={12} />
                     <span>{spoofCount}</span>
                   </span>
@@ -310,7 +310,7 @@ export function ExplorerHome() {
               >
                 SOL Fundings
                 {fundings.length > 0 && (
-                  <span className="ml-1.5 font-mono text-[11px] text-white/55 tabular-nums">
+                  <span className="ml-1.5 font-mono text-[12px] text-white/55 tabular-nums">
                     {fundings.length}
                   </span>
                 )}
@@ -321,7 +321,7 @@ export function ExplorerHome() {
           {tab === "swaps" ? (
             visibleSwaps.length > 0 ? (
               <div>
-                <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] font-medium text-white/60 sm:grid sm:grid-cols-[54px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_84px_34px] sm:items-center sm:gap-2.5">
+                <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[54px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_84px_34px] sm:items-center sm:gap-2.5">
                   <span>Kind</span>
                   <span>Token</span>
                   <span className="text-right">Amount</span>
@@ -370,7 +370,7 @@ export function ExplorerHome() {
             )
           ) : visibleFundings.length > 0 ? (
             <div>
-              <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] font-medium text-white/60 sm:grid sm:grid-cols-[minmax(0,1.1fr)_14px_minmax(0,0.9fr)_74px_84px_34px] sm:items-center sm:gap-2">
+              <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[minmax(0,1.1fr)_14px_minmax(0,0.9fr)_74px_84px_34px] sm:items-center sm:gap-2">
                 <span>Funder</span>
                 <span aria-hidden />
                 <span>Recipient</span>
@@ -412,7 +412,7 @@ export function ExplorerHome() {
   );
 }
 
-/** One row in the Latest Verified Blocks feed. Clicking opens `/explorer/block/<slot>`. */
+/** One row in the Latest Verified Blocks feed. Clicking opens `/explorer/block/<slot>`, while Leader links to `/explorer/address/<leader>`. */
 function BlockRowItem({
   block,
   nowMs,
@@ -426,116 +426,142 @@ function BlockRowItem({
   gridCols: string;
   hideOnMobile: boolean;
 }) {
+  const router = useRouter();
   const verifyText = block.lateMs !== null ? `${count(block.lateMs)}ms` : "—";
   const replayText = block.execUs !== null ? `${(block.execUs / 1000).toFixed(1)}ms` : null;
   const ageText = formatAgeFromMs(block.at, nowMs);
 
   const hasActivity = block.births > 0 || block.swaps > 0 || block.maskedCount > 0;
+  const leaderTitle = block.leader
+    ? `${block.leader}${block.leaderName ? ` (${block.leaderName})` : ""}`
+    : undefined;
+
+  const handleRowClick = (event: React.MouseEvent<HTMLLIElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("a, button")) return;
+    router.push(`/explorer/block/${block.slot}`);
+  };
 
   return (
-    <li className={hideOnMobile ? "hidden sm:block" : undefined}>
-      <Link
-        href={`/explorer/block/${block.slot}`}
-        className={`block px-3.5 py-2.5 transition-colors hover:bg-blood/[0.1] ${gridCols} sm:py-2.5 ${
-          block.maskedCount > 0 ? "border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.055] pl-[11px]" : ""
-        }`}
-      >
-        {/* Mobile stacked layout / Desktop Col 1: Slot */}
-        <div className="flex items-center justify-between gap-2 sm:block sm:min-w-0">
-          <span className="block truncate font-mono text-[13px] font-semibold tabular-nums text-bone">
-            {count(block.slot)}
-          </span>
-          <span className="font-mono text-[11.5px] tabular-nums text-white/55 sm:hidden">{ageText}</span>
-        </div>
-
-        {/* Mobile secondary meta row */}
-        <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-white/60 sm:hidden">
-          <span className="truncate font-mono">
-            {block.leader ? short(block.leader, 4) : "—"}
-            {block.txCount !== null ? ` · ${count(block.txCount)} txs` : ""}
-          </span>
-          <span className="shrink-0 whitespace-nowrap font-mono tabular-nums text-white/75">
-            {verifyText}
-            {replayText ? ` / ${replayText}` : ""}
-          </span>
-        </div>
-
-        {/* Mobile activity strip if present */}
-        {hasActivity && (
-          <div className="mt-1 flex items-center gap-2.5 font-mono text-[11px] tabular-nums sm:hidden">
-            {block.births > 0 && <span className="text-[#fbbf24]">{block.births}L</span>}
-            {block.swaps > 0 && <span className="text-white/80">{block.swaps}S</span>}
-            {block.maskedCount > 0 && (
-              <span className="inline-flex items-center gap-1 font-semibold text-[#fbbf24]">
-                <SpoofMaskMark size={13} />
-                {block.maskedCount}
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Desktop Col 2: Leader */}
-        <span
-          title={block.leader ? `${block.leader}${block.leaderName ? ` (${block.leaderName})` : ""}` : undefined}
-          className="hidden min-w-0 truncate font-mono text-[12px] text-white/70 sm:block"
+    <li
+      onClick={handleRowClick}
+      className={`${hideOnMobile ? "hidden sm:grid" : "block"} cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-blood/[0.1] ${gridCols} sm:py-2.5 ${
+        block.maskedCount > 0 ? "border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.055] pl-[11px]" : ""
+      }`}
+    >
+      {/* Mobile stacked layout / Desktop Col 1: Slot */}
+      <div className="flex items-center justify-between gap-2 sm:block sm:min-w-0">
+        <Link
+          href={`/explorer/block/${block.slot}`}
+          className="block truncate font-mono text-[13px] font-semibold tabular-nums text-bone transition-colors hover:text-accent"
         >
-          {block.leader ? short(block.leader, 4) : "—"}
+          {count(block.slot)}
+        </Link>
+        <span className="font-mono text-[12px] tabular-nums text-white/55 sm:hidden">{ageText}</span>
+      </div>
+
+      {/* Mobile secondary meta row */}
+      <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-white/60 sm:hidden">
+        <span className="flex min-w-0 items-center gap-1.5 font-mono">
+          {block.leader ? (
+            <Link
+              href={`/explorer/address/${block.leader}`}
+              title={leaderTitle}
+              className="truncate text-white/80 transition-colors hover:text-accent hover:underline"
+            >
+              {short(block.leader, 4)}
+            </Link>
+          ) : (
+            <span className="text-white/40">—</span>
+          )}
+          {block.txCount !== null && <span className="shrink-0 text-white/55">· {count(block.txCount)} txs</span>}
         </span>
-
-        {/* Desktop Col 3: Txs */}
-        <span className="hidden text-right font-mono text-[12px] tabular-nums text-white/85 sm:block">
-          {block.txCount !== null ? count(block.txCount) : "—"}
-        </span>
-
-        {/* Desktop Col 4: Activity (only when live blocks carry coin/spoof activity) */}
-        {showActivity && (
-          <span className="hidden items-center justify-end gap-1.5 font-mono text-[11.5px] tabular-nums sm:flex">
-            {hasActivity ? (
-              <>
-                {block.births > 0 && (
-                  <span title={`${block.births} token launches`} className="text-[#fbbf24]">
-                    {block.births}L
-                  </span>
-                )}
-                {block.swaps > 0 && (
-                  <span title={`${block.swaps} coin swaps`} className="text-white/85">
-                    {block.swaps}S
-                  </span>
-                )}
-                {block.maskedCount > 0 && (
-                  <span
-                    title={`${block.maskedCount} caught anti-masking spoofs`}
-                    className="inline-flex items-center gap-1 font-semibold text-[#fbbf24]"
-                  >
-                    <SpoofMaskMark size={13} />
-                    {block.maskedCount}
-                  </span>
-                )}
-              </>
-            ) : (
-              <span className="text-white/35">—</span>
-            )}
-          </span>
-        )}
-
-        {/* Desktop Col 5: Verify / Replay (guaranteed unclipped) */}
-        <span
-          title={
-            replayText
-              ? `Verified in ${verifyText} · sBPF replayed in ${replayText}`
-              : `Verified in ${verifyText}`
-          }
-          className="hidden whitespace-nowrap text-right font-mono text-[11.5px] tabular-nums text-white/75 sm:block"
-        >
+        <span className="shrink-0 whitespace-nowrap font-mono tabular-nums text-white/75">
           {verifyText}
-          {replayText && <span className="text-white/50"> / {replayText}</span>}
+          {replayText ? ` / ${replayText}` : ""}
         </span>
+      </div>
 
-        {/* Desktop Col 6: Age */}
-        <span className="hidden text-right font-mono text-[11.5px] tabular-nums text-white/55 sm:block">
-          {ageText}
+      {/* Mobile activity strip if present */}
+      {hasActivity && (
+        <div className="mt-1 flex items-center gap-2.5 font-mono text-[12px] tabular-nums sm:hidden">
+          {block.births > 0 && <span className="text-[#fbbf24]">{block.births}L</span>}
+          {block.swaps > 0 && <span className="text-white/80">{block.swaps}S</span>}
+          {block.maskedCount > 0 && (
+            <span className="inline-flex items-center gap-1 font-semibold text-[#fbbf24]">
+              <SpoofMaskMark size={13} />
+              {block.maskedCount}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Desktop Col 2: Leader */}
+      {block.leader ? (
+        <Link
+          href={`/explorer/address/${block.leader}`}
+          title={leaderTitle}
+          className="hidden min-w-0 truncate font-mono text-[12px] text-white/80 transition-colors hover:text-accent hover:underline sm:block"
+        >
+          {short(block.leader, 4)}
+        </Link>
+      ) : (
+        <span className="hidden min-w-0 truncate font-mono text-[12px] text-white/35 sm:block">—</span>
+      )}
+
+      {/* Desktop Col 3: Txs */}
+      <span className="hidden text-right font-mono text-[12px] tabular-nums text-white/85 sm:block">
+        {block.txCount !== null ? count(block.txCount) : "—"}
+      </span>
+
+      {/* Desktop Col 4: Activity (only when live blocks carry coin/spoof activity) */}
+      {showActivity && (
+        <span className="hidden items-center justify-end gap-1.5 font-mono text-[12px] tabular-nums sm:flex">
+          {hasActivity ? (
+            <>
+              {block.births > 0 && (
+                <span title={`${block.births} token launches`} className="text-[#fbbf24]">
+                  {block.births}L
+                </span>
+              )}
+              {block.swaps > 0 && (
+                <span title={`${block.swaps} coin swaps`} className="text-white/85">
+                  {block.swaps}S
+                </span>
+              )}
+              {block.maskedCount > 0 && (
+                <span
+                  title={`${block.maskedCount} caught anti-masking spoofs`}
+                  className="inline-flex items-center gap-1 font-semibold text-[#fbbf24]"
+                >
+                  <SpoofMaskMark size={13} />
+                  {block.maskedCount}
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="text-white/35">—</span>
+          )}
         </span>
-      </Link>
+      )}
+
+      {/* Desktop Col 5: Verify / Replay (guaranteed unclipped) */}
+      <span
+        title={
+          replayText
+            ? `Verified in ${verifyText} · sBPF replayed in ${replayText}`
+            : `Verified in ${verifyText}`
+        }
+        className="hidden whitespace-nowrap text-right font-mono text-[12px] tabular-nums text-white/75 sm:block"
+      >
+        {verifyText}
+        {replayText && <span className="text-white/50"> / {replayText}</span>}
+      </span>
+
+      {/* Desktop Col 6: Age */}
+      <span className="hidden text-right font-mono text-[12px] tabular-nums text-white/55 sm:block">
+        {ageText}
+      </span>
     </li>
   );
 }
@@ -590,7 +616,7 @@ function ActivityTxRow({
       </div>
 
       {/* Mobile bottom row */}
-      <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] sm:hidden">
+      <div className="mt-1 flex items-center justify-between gap-2 text-[12px] sm:hidden">
         <div className="flex min-w-0 items-center gap-1.5">
           <TerminalOriginMark
             origin={tx.origin}
@@ -674,17 +700,17 @@ function ActivityTxRow({
         {tx.slot !== null ? (
           <Link
             href={`/explorer/block/${tx.slot}`}
-            className="font-mono text-[11.5px] tabular-nums text-white/60 transition-colors hover:text-white"
+            className="font-mono text-[12px] tabular-nums text-white/60 transition-colors hover:text-white"
           >
             {count(tx.slot)}
           </Link>
         ) : (
-          <span className="font-mono text-[11.5px] text-white/35">—</span>
+          <span className="font-mono text-[12px] text-white/35">—</span>
         )}
       </div>
 
       {/* Desktop Col 6: Age */}
-      <span className="hidden text-right font-mono text-[11.5px] tabular-nums text-white/55 sm:block">
+      <span className="hidden text-right font-mono text-[12px] tabular-nums text-white/55 sm:block">
         {ageText}
       </span>
     </li>
@@ -727,7 +753,7 @@ function FundingRow({
         </span>
       </div>
 
-      <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] sm:hidden">
+      <div className="mt-1 flex items-center justify-between gap-2 text-[12px] sm:hidden">
         <span className="inline-flex min-w-0 items-center gap-1.5 text-white/55">
           <ArrowRight size={11} weight="bold" aria-hidden className="shrink-0 text-white/35" />
           <Link
@@ -780,17 +806,17 @@ function FundingRow({
         {edge.slot !== null ? (
           <Link
             href={`/explorer/block/${edge.slot}`}
-            className="font-mono text-[11.5px] tabular-nums text-white/55 transition-colors hover:text-white"
+            className="font-mono text-[12px] tabular-nums text-white/55 transition-colors hover:text-white"
           >
             {count(edge.slot)}
           </Link>
         ) : (
-          <span className="font-mono text-[11.5px] text-white/30">—</span>
+          <span className="font-mono text-[12px] text-white/30">—</span>
         )}
       </div>
 
       {/* Desktop Col 6: Age */}
-      <span className="hidden text-right font-mono text-[11.5px] tabular-nums text-white/45 sm:block">
+      <span className="hidden text-right font-mono text-[12px] tabular-nums text-white/45 sm:block">
         {ageText}
       </span>
     </li>

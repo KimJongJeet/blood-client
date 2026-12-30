@@ -212,7 +212,7 @@ export function ExplorerMetricStrip({
             title={item.title}
             className={`flex min-w-0 flex-col justify-start bg-panel px-3.5 py-3 sm:px-4 sm:py-3.5 ${spanClass}`}
           >
-            <dt className="truncate text-[11.5px] font-medium leading-tight text-white/60">{item.label}</dt>
+            <dt className="truncate text-[12px] font-medium leading-tight text-white/60">{item.label}</dt>
             <dd
               className={`mt-1.5 truncate font-display text-[19px] font-bold leading-none tabular-nums tracking-[-0.025em] sm:text-[22px] ${
                 item.tone ?? "text-bone"
@@ -333,7 +333,7 @@ export function ExplorerFunderTag({
           <span className={`truncate text-[12.5px] font-semibold leading-tight group-hover:underline ${labelTone}`}>
             {label}
           </span>
-          <span className="shrink-0 font-mono text-[11.5px] leading-tight text-white/45 group-hover:text-white/75">
+          <span className="shrink-0 font-mono text-[12px] leading-tight text-white/45 group-hover:text-white/75">
             {short(address, shortEnds)}
           </span>
         </>

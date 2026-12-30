@@ -41,12 +41,6 @@ export interface StudioAccountDelta {
   after: number;
 }
 
-export interface StudioCuBenchmark {
-  blood: number;
-  pinocchio: number;
-  anchor: number;
-}
-
 export interface StudioSvmRun {
   ok: boolean;
   outcome: string;
@@ -55,7 +49,6 @@ export interface StudioSvmRun {
   computeBudget: number;
   logs: string[];
   accountDelta: StudioAccountDelta[];
-  cuBenchmark: StudioCuBenchmark;
 }
 
 export interface StudioPreverifiedArtifact {
@@ -72,7 +65,6 @@ export interface StudioPreverifiedArtifact {
   rentExemptLamports: number;
   rentExemptSol: number;
   soBase64: string;
-  anchorSizeBytes: number;
   exploitDiagnostics: StudioDiagnostic[];
   svmRun: StudioSvmRun;
 }
@@ -88,8 +80,8 @@ export interface StudioPreset {
   exploitLabel: string | null;
   exploitSummary: string | null;
   expectedErrorCode: string | null;
-  rustComparison: string;
-  bloodComparison: string;
+  uncheckedBehavior: string;
+  bloodGuarantee: string;
   stateBeforeHex: string;
   ixDataHex: string;
   preverified: StudioPreverifiedArtifact;
@@ -180,11 +172,22 @@ function parseCallImmediate(token: string): number | null {
     const mag = Number.parseInt(token.slice(2), 16);
     return Number.isFinite(mag) ? mag >>> 0 : null;
   }
-  if (/^-?d+$/.test(token)) {
+  if (/^-?\d+$/.test(token)) {
     const num = Number.parseInt(token, 10);
     return Number.isFinite(num) ? num >>> 0 : null;
   }
   return null;
+}
+
+/** Counts actual disassembled sBPF v3 instructions from `llvm-objdump -d` output. */
+export function countSbpfInstructions(disassembly: string): number {
+  let count = 0;
+  for (const line of disassembly.split("\n")) {
+    if (/^[0-9a-f]+:\s+[0-9a-f]{2}\s/i.test(line.trimStart())) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 /**
@@ -233,8 +236,8 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
     "exploitLabel": "Skip Repay",
     "exploitSummary": "Removes repay_flash(move receipt) to pocket 0.5 SOL without repaying the vault.",
     "expectedErrorCode": "linear_not_consumed",
-    "rustComparison": "Compiles cleanly -> runtime exploit drains vault if repayment guard is omitted",
-    "bloodComparison": "Refused at compile time (linear_not_consumed) before a single byte of sBPF is emitted",
+    "uncheckedBehavior": "Compiles cleanly -> runtime exploit drains vault if repayment guard is omitted",
+    "bloodGuarantee": "Refused at compile time (linear_not_consumed) before a single byte of sBPF is emitted",
     "stateBeforeHex": "00ca9a3b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
     "ixDataHex": "0065cd1d00000000804f120000000000",
     "preverified": {
@@ -278,7 +281,6 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
       "rentExemptLamports": 6236160,
       "rentExemptSol": 0.006236,
       "soBase64": "f0VMRgIBAQAAAAAAAAAAAAMA9wABAAAAAAAAAAEAAABAAAAAAAAAAAACAAAAAAAAAwAAAEAAOAADAEAABAADAAEAAAAEAAAA6AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAQAAAAEAAADwAAAAAAAAAAAAAAABAAAAAAAAAAEAAADwAAAAAAAAAPAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFQEcAAAAAAC3BgAAAQAAAHkSAAAAAAAApQIXAAIAAAC/EgAAAAAAAAcCAADAKAAAFQIWAAAAAAC3BgAAAgAAAHkjAAAAAAAApQMRAABlzR0HAwAAgE8SAHsxwCgAAAAAFQEQADjX//95EsgoAAAAAAcCAADQ3QYAeyHIKAAAAAAHAQAA0CgAABUBCwAAAAAAeRIAAAAAAAAHAgAAAQAAAHshAAAAAAAAtwYAAAAAAAC3AQAAAGXNHbcCAACATxIAtwQAAAkAAAC3BQAAAAAAAIUAAAB4MSpcv2AAAAAAAACVAAAAAAAAAIUAAAARGvy2AC5yb2RhdGEALnRleHQALnNoc3RydGFiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAEAAAACAAAAAAAAAAAAAAAAAAAA6AAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAkAAAABAAAABgAAAAAAAAAAAAAAAQAAAPAAAAAAAAAA8AAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAPAAAAAwAAAAAAAAAAAAAAAAAAAAAAAADgAQAAAAAAABkAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA",
-      "anchorSizeBytes": 238496,
       "exploitDiagnostics": [
         {
           "stage": "access",
@@ -322,12 +324,7 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
             "before": 0,
             "after": 1
           }
-        ],
-        "cuBenchmark": {
-          "blood": 129,
-          "pinocchio": 248,
-          "anchor": 3420
-        }
+        ]
       }
     }
   },
@@ -342,8 +339,8 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
     "exploitLabel": "Drop Signer Check",
     "exploitSummary": "Drops verify_signer() and attempts to construct studio.auth.SignerWitness directly.",
     "expectedErrorCode": "privacy_violation",
-    "rustComparison": "Compiles cleanly -> missing is_signer check lets any caller drain vault funds",
-    "bloodComparison": "Refused at compile time (privacy_violation) because priv field is sealed to studio.auth",
+    "uncheckedBehavior": "Compiles cleanly -> missing is_signer check lets any caller drain vault funds",
+    "bloodGuarantee": "Refused at compile time (privacy_violation) because priv field is sealed to studio.auth",
     "stateBeforeHex": "00f90295000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
     "ixDataHex": "80b2e60e00000000",
     "preverified": {
@@ -387,7 +384,6 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
       "rentExemptLamports": 6403200,
       "rentExemptSol": 0.006403,
       "soBase64": "f0VMRgIBAQAAAAAAAAAAAAMA9wABAAAAAAAAAAEAAABAAAAAAAAAABgCAAAAAAAAAwAAAEAAOAADAEAABAADAAEAAAAEAAAA6AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAQAAAAEAAADwAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAIAQAAAAAAAAgBAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFQEfAAAAAAC3BgAAAgAAAHkSAAAAAAAApQIYAAIAAAC/EgAAAAAAAAcCAAAJAAAAFQIZAAAAAABxIgAAAAAAABUCFQAAAAAAvxIAAAAAAAAHAgAAwCgAABUCFAAAAAAAtwYAAAMAAAB5IgAAAAAAAKUCDQCAsuYOBwIAAIBNGfF7IcAoAAAAAAcBAADIKAAAFQENAAAAAAB5EwAAAAAAAAcDAAABAAAAezEAAAAAAAC3BgAAAAAAALcBAACAsuYOtwMAAAEAAAC3BAAAAAAAALcFAAAAAAAAhQAAAHgxKly/YAAAAAAAAJUAAAAAAAAAtwYAAAEAAAAFAPz/AAAAAIUAAAARGvy2AC5yb2RhdGEALnRleHQALnNoc3RydGFiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAEAAAACAAAAAAAAAAAAAAAAAAAA6AAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAkAAAABAAAABgAAAAAAAAAAAAAAAQAAAPAAAAAAAAAACAEAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAPAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAD4AQAAAAAAABkAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA",
-      "anchorSizeBytes": 229120,
       "exploitDiagnostics": [
         {
           "stage": "check",
@@ -425,12 +421,7 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
             "before": 0,
             "after": 1
           }
-        ],
-        "cuBenchmark": {
-          "blood": 130,
-          "pinocchio": 235,
-          "anchor": 3180
-        }
+        ]
       }
     }
   },
@@ -445,8 +436,8 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
     "exploitLabel": "Sneak Host Clock",
     "exploitSummary": "Attempts to wire std.sys.Clock.Live inside a pure caps:[] on-chain handler.",
     "expectedErrorCode": "service_wiring",
-    "rustComparison": "Compiles cleanly -> ambient capabilities & dynamic trait object dispatch overhead",
-    "bloodComparison": "Refused at compile time (service_wiring) under caps:[] while Live layer inlines to 0 vtables",
+    "uncheckedBehavior": "Compiles cleanly -> ambient host capabilities can leak into on-chain handlers",
+    "bloodGuarantee": "Refused at compile time (service_wiring) under caps:[] while Live layer inlines to 0 vtables",
     "stateBeforeHex": "00286bee000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
     "ixDataHex": "3200000000000000",
     "preverified": {
@@ -490,7 +481,6 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
       "rentExemptLamports": 6180480,
       "rentExemptSol": 0.00618,
       "soBase64": "f0VMRgIBAQAAAAAAAAAAAAMA9wABAAAAAAAAAAEAAABAAAAAAAAAAPgBAAAAAAAAAwAAAEAAOAADAEAABAADAAEAAAAEAAAA6AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAQAAAAEAAADwAAAAAAAAAAAAAAABAAAAAAAAAAEAAADoAAAAAAAAAOgAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFQEbAAAAAAC3BgAAAQAAAHkSAAAAAAAApQIWAAIAAAC/EgAAAAAAAAcCAADAKAAAtwMAAAEAAACtEgEAAAAAALcDAAAAAAAAFQMSAAEAAAB5JAAAAAAAAL9DAAAAAAAAJwMAADIAAAA3AwAAECcAAL8xAAAAAAAAD0EAAAAAAAB7EgAAAAAAAAcCAAAIAAAAFQIJAAAAAAB7MgAAAAAAALcGAAAAAAAAtwIAADIAAAC3AwAAAAAAALcEAAAAAAAAtwUAAAAAAACFAAAAeDEqXL9gAAAAAAAAlQAAAAAAAACFAAAAERr8tgAucm9kYXRhAC50ZXh0AC5zaHN0cnRhYgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAAAgAAAAAAAAAAAAAAAAAAAOgAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAJAAAAAQAAAAYAAAAAAAAAAAAAAAEAAADwAAAAAAAAAOgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADwAAAAMAAAAAAAAAAAAAAAAAAAAAAAAA2AEAAAAAAAAZAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAA==",
-      "anchorSizeBytes": 224640,
       "exploitDiagnostics": [
         {
           "stage": "access",
@@ -528,12 +518,7 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
             "before": 0,
             "after": 20000000
           }
-        ],
-        "cuBenchmark": {
-          "blood": 128,
-          "pinocchio": 220,
-          "anchor": 2940
-        }
+        ]
       }
     }
   },
@@ -548,8 +533,8 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
     "exploitLabel": "Inject 2500 bps Spread",
     "exploitSummary": "Hardcodes a toxic 2,500 bps (25%) spread violating requires spread_bps <= 500.",
     "expectedErrorCode": "contract_violation_static",
-    "rustComparison": "Compiles cleanly -> unchecked spread constant corrupts live market-maker quotes",
-    "bloodComparison": "Refused at compile time (contract_violation_static) + executes in 46 CU on sBPF v3",
+    "uncheckedBehavior": "Compiles cleanly -> unchecked spread constant corrupts live market-maker quotes",
+    "bloodGuarantee": "Refused at compile time (contract_violation_static) + executes in 46 CU on sBPF v3",
     "stateBeforeHex": "203fff0a00000000d40f020b000000000a0000000000000029000000000000000000000000000000000000000000000000000000000000000000000000000000",
     "ixDataHex": "80ed090b000000000c00000000000000",
     "preverified": {
@@ -593,7 +578,6 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
       "rentExemptLamports": 7238400,
       "rentExemptSol": 0.007238,
       "soBase64": "f0VMRgIBAQAAAAAAAAAAAAMA9wABAAAAAAAAAAEAAABAAAAAAAAAAJACAAAAAAAAAwAAAEAAOAADAEAABAADAAEAAAAEAAAA6AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAQAAAAEAAADwAAAAAAAAAAAAAAABAAAAAAAAAAEAAACAAQAAAAAAAIABAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFQEuAAAAAAC3AAAAAQAAAHkSAAAAAAAApQIqAAIAAAC/EgAAAAAAAAcCAAAJAAAAFQIoAAAAAABxIgAAAAAAABUCJAAAAAAAvxIAAAAAAAAHAgAACFEAABUCIwAAAAAAtwAAAAMAAAB5IgAAAAAAAKUCHwAQAAAAFQEfAPCu//+/EgAAAAAAAAcCAAAYUQAAFQIcAAAAAAB5FBBRAAAAALcAAAAEAAAAFQQYAAAAAAB5IgAAAAAAACUCFgD0AQAAvxMAAAAAAAAHAwAA2CgAABUDFAAAAAAAvxUAAAAAAAAHBQAAwCgAABUFEQAAAAAAeTUAAAAAAAB7QcAoAAAAABUBDgA41///vyAAAAAAAAAvQAAAAAAAADcAAAAQJwAAD0AAAAAAAAB7AcgoAAAAAAcBAADQKAAAFQEHAAAAAAB7IQAAAAAAAAcFAAABAAAAe1MAAAAAAAC3AAAAAAAAAAUAAQAAAAAAtwAAAAIAAACVAAAAAAAAAIUAAAARGvy2AC5yb2RhdGEALnRleHQALnNoc3RydGFiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAEAAAACAAAAAAAAAAAAAAAAAAAA6AAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAkAAAABAAAABgAAAAAAAAAAAAAAAQAAAPAAAAAAAAAAgAEAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAPAAAAAwAAAAAAAAAAAAAAAAAAAAAAAABwAgAAAAAAABkAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA",
-      "anchorSizeBytes": 218368,
       "exploitDiagnostics": [
         {
           "stage": "check",
@@ -642,12 +626,7 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
             "before": 41,
             "after": 42
           }
-        ],
-        "cuBenchmark": {
-          "blood": 46,
-          "pinocchio": 138,
-          "anchor": 2680
-        }
+        ]
       }
     }
   },
@@ -662,8 +641,8 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
     "exploitLabel": "Inject 120% Fee",
     "exploitSummary": "Sets a predatory 12,000 bps fee violating requires fee_bps <= 1_000.",
     "expectedErrorCode": "contract_violation_static",
-    "rustComparison": "Compiles cleanly -> unbounded fee constant bricks swaps or extracts 100%+ user input",
-    "bloodComparison": "Refused at compile time (contract_violation_static) with 1,720 B ELF and k-invariant proof",
+    "uncheckedBehavior": "Compiles cleanly -> unbounded fee constant bricks swaps or extracts 100%+ user input",
+    "bloodGuarantee": "Refused at compile time (contract_violation_static) with 1,720 B ELF and k-invariant proof",
     "stateBeforeHex": "00e40b540200000080c2446e00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
     "ixDataHex": "00ca9a3b000000000068890900000000",
     "preverified": {
@@ -707,7 +686,6 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
       "rentExemptLamports": 12862080,
       "rentExemptSol": 0.012862,
       "soBase64": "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",
-      "anchorSizeBytes": 274944,
       "exploitDiagnostics": [
         {
           "stage": "check",
@@ -757,12 +735,7 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
             "before": 0,
             "after": 1
           }
-        ],
-        "cuBenchmark": {
-          "blood": 1607,
-          "pinocchio": 2490,
-          "anchor": 11850
-        }
+        ]
       }
     }
   },
@@ -777,8 +750,8 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
     "exploitLabel": null,
     "exploitSummary": null,
     "expectedErrorCode": null,
-    "rustComparison": "Anchor minimal program ships ~214 KB ELF (~1.49 SOL rent) and ~1,800+ CU dispatch overhead",
-    "bloodComparison": "Blood 0.0.23 + Solana LLVM v3 compiles to 632 B ELF (0.00529 SOL rent) and executes in 12 CU",
+    "uncheckedBehavior": "Bare-metal entrypoint with zero heap allocator or framework runtime scaffolding",
+    "bloodGuarantee": "Blood 0.0.23 + Solana LLVM v3 compiles to 632 B ELF (0.00529 SOL rent) and executes in 12 CU",
     "stateBeforeHex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
     "ixDataHex": "0100000000000000",
     "preverified": {
@@ -822,7 +795,6 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
       "rentExemptLamports": 5289600,
       "rentExemptSol": 0.00529,
       "soBase64": "f0VMRgIBAQAAAAAAAAAAAAMA9wABAAAAAAAAAAEAAABAAAAAAAAAAHgBAAAAAAAAAwAAAEAAOAADAEAABAADAAEAAAAEAAAA6AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAQAAAAEAAADwAAAAAAAAAAAAAAABAAAAAAAAAAEAAABoAAAAAAAAAGgAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFQELAAAAAAC3AAAAAQAAAHkSAAAAAAAABwIAAL////+lAgYAwf///wcBAADAKAAAFQEFAAAAAAB5EgAAAAAAAAcCAAABAAAAeyEAAAAAAAC3AAAAAAAAAJUAAAAAAAAAhQAAABEa/LYALnJvZGF0YQAudGV4dAAuc2hzdHJ0YWIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAIAAAAAAAAAAAAAAAAAAADoAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAACQAAAAEAAAAGAAAAAAAAAAAAAAABAAAA8AAAAAAAAABoAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAA8AAAADAAAAAAAAAAAAAAAAAAAAAAAAAFgBAAAAAAAAGQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAA=",
-      "anchorSizeBytes": 214528,
       "exploitDiagnostics": [],
       "svmRun": {
         "ok": true,
@@ -842,12 +814,7 @@ export const STUDIO_PRESETS: readonly StudioPreset[] = [
             "before": 0,
             "after": 1
           }
-        ],
-        "cuBenchmark": {
-          "blood": 12,
-          "pinocchio": 48,
-          "anchor": 1840
-        }
+        ]
       }
     }
   }

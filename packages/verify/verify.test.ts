@@ -267,45 +267,60 @@ test("verifyLeaderFecSeal verifies real WebCrypto Ed25519 seals and rejects 1-bi
   assert.equal(wrongLeader.ok, false);
 });
 
-test("verifyBloodProof accepts valid Tier-1 block & tx proofs and catches 1-bit tamper on blockhash, leader seal, and Merkle sibling", async () => {
+test("verifyBloodProof accepts valid pinned Tier-1 block & tx proofs and catches 1-bit tamper on blockhash, leader seal, and Merkle sibling", async () => {
   const fx = await buildRealSignedBlockFixture();
+  const pinnedOpts = { trustedLeaders: [fx.leader.publicKeyBytes] };
 
-  // 1. Valid Tier-1 block proof
-  const validRes = await verifyBloodProof(fx.proof);
+  // 1. Valid Tier-1 block proof with pinned leader
+  const validRes = await verifyBloodProof(fx.proof, pinnedOpts);
   assert.equal(validRes.valid, true);
   assert.equal(validRes.tier, PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF);
-  assert.equal(validRes.checks.length, 4);
+  assert.equal(validRes.trustLevel, "trusted_pinned");
+  assert.equal(validRes.checks.length, 5);
   assert.ok(validRes.checks.every((c) => c.ok));
+  assert.equal(
+    validRes.checks.find((c) => c.name === "trusted_leader_authority")?.ok,
+    true,
+  );
   assert.ok(validRes.totalMs >= 0);
 
-  // 2. Valid Tier-1 transaction inclusion proof
+  // 2. Valid Tier-1 transaction inclusion proof (both "transaction" and wire "tx" kind)
   const txProof: BloodProofBundle = {
     ...fx.proof,
     kind: "transaction",
     txSignature: fx.txSignature,
   };
-  const validTx = await verifyBloodProof(txProof);
+  const validTx = await verifyBloodProof(txProof, pinnedOpts);
   assert.equal(validTx.valid, true);
   assert.equal(validTx.tier, PROOF_TIERS.L1_CRYPTOGRAPHIC_PROOF);
+  assert.equal(validTx.trustLevel, "trusted_pinned");
   assert.ok(validTx.checks.some((c) => c.name === "tx_shred_inclusion" && c.ok));
 
   // 3. 1-bit tamper on blockhash -> caught by blockhash_commitment
-  const badBlockhash = await verifyBloodProof({
-    ...fx.proof,
-    blockhash: flipBit(fx.blockhash, 12, 0x04),
-  });
+  const badBlockhash = await verifyBloodProof(
+    {
+      ...fx.proof,
+      blockhash: flipBit(fx.blockhash, 12, 0x04),
+    },
+    pinnedOpts,
+  );
   assert.equal(badBlockhash.valid, false);
+  assert.equal(badBlockhash.trustLevel, "untrusted_rejected");
   assert.equal(
     badBlockhash.checks.find((c) => c.name === "blockhash_commitment")?.ok,
     false,
   );
 
   // 4. 1-bit tamper on leader Ed25519 seal -> caught by leader_fec_seal
-  const badSeal = await verifyBloodProof({
-    ...fx.proof,
-    fecSeal64: flipBit(fx.fecSeal64, 42, 0x02),
-  });
+  const badSeal = await verifyBloodProof(
+    {
+      ...fx.proof,
+      fecSeal64: flipBit(fx.fecSeal64, 42, 0x02),
+    },
+    pinnedOpts,
+  );
   assert.equal(badSeal.valid, false);
+  assert.equal(badSeal.trustLevel, "untrusted_rejected");
   assert.equal(
     badSeal.checks.find((c) => c.name === "leader_fec_seal")?.ok,
     false,
@@ -313,29 +328,37 @@ test("verifyBloodProof accepts valid Tier-1 block & tx proofs and catches 1-bit 
 
   // 5. 1-bit tamper on 20-byte Merkle sibling -> caught by block_id_merkle_branch
   const badBranch = fx.branch20B.map((s, idx) => (idx === 0 ? flipBit(s, 5, 0x10) : s));
-  const badMerkle = await verifyBloodProof({
-    ...fx.proof,
-    branch20B: badBranch,
-  });
+  const badMerkle = await verifyBloodProof(
+    {
+      ...fx.proof,
+      branch20B: badBranch,
+    },
+    pinnedOpts,
+  );
   assert.equal(badMerkle.valid, false);
+  assert.equal(badMerkle.trustLevel, "untrusted_rejected");
   assert.equal(
     badMerkle.checks.find((c) => c.name === "block_id_merkle_branch")?.ok,
     false,
   );
 
   // 6. 1-bit tamper on transaction signature -> caught by tx_shred_inclusion
-  const badTx = await verifyBloodProof({
-    ...txProof,
-    txSignature: flipBit(fx.txSignature, 0, 0x01),
-  });
+  const badTx = await verifyBloodProof(
+    {
+      ...txProof,
+      txSignature: flipBit(fx.txSignature, 0, 0x01),
+    },
+    pinnedOpts,
+  );
   assert.equal(badTx.valid, false);
+  assert.equal(badTx.trustLevel, "untrusted_rejected");
   assert.equal(
     badTx.checks.find((c) => c.name === "tx_shred_inclusion")?.ok,
     false,
   );
 });
 
-test("verifyAttestationReceipt and verifyBloodProof verify Tier-2 FRAUD_PROVABLE_ATTESTATION receipts and catch 1-bit tamper", async () => {
+test("verifyAttestationReceipt and verifyBloodProof verify pinned Tier-2 FRAUD_PROVABLE_ATTESTATION receipts and catch 1-bit tamper", async () => {
   const bloodAttestKey = await generateEd25519Keypair();
   const fx = await buildRealSignedBlockFixture();
 
@@ -395,24 +418,38 @@ test("verifyAttestationReceipt and verifyBloodProof verify Tier-2 FRAUD_PROVABLE
     },
   };
 
-  const verifiedAccount = await verifyBloodProof(accountProof);
+  const pinnedAccountOpts = {
+    trustedLeaders: [fx.leader.publicKeyBytes],
+    trustedAttestationPubkeys: [bloodAttestKey.publicKeyBytes],
+  };
+
+  const verifiedAccount = await verifyBloodProof(accountProof, pinnedAccountOpts);
   assert.equal(verifiedAccount.valid, true);
   assert.equal(verifiedAccount.tier, PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION);
+  assert.equal(verifiedAccount.trustLevel, "trusted_pinned");
   assert.equal(
     verifiedAccount.checks.find((c) => c.name === "attestation_receipt")?.ok,
     true,
   );
+  assert.equal(
+    verifiedAccount.checks.find((c) => c.name === "trusted_attestation_authority")?.ok,
+    true,
+  );
 
   // 1-bit tamper on lamports inside receipt -> rejected
-  const tamperedLamports = await verifyBloodProof({
-    ...accountProof,
-    attestation: {
-      bloodAttestPubkey: bloodAttestKey.publicKeyBytes,
-      receiptPayload: { ...receiptFields, lamports: 42_500_000_001n },
-      signature64,
+  const tamperedLamports = await verifyBloodProof(
+    {
+      ...accountProof,
+      attestation: {
+        bloodAttestPubkey: bloodAttestKey.publicKeyBytes,
+        receiptPayload: { ...receiptFields, lamports: 42_500_000_001n },
+        signature64,
+      },
     },
-  });
+    pinnedAccountOpts,
+  );
   assert.equal(tamperedLamports.valid, false);
+  assert.equal(tamperedLamports.trustLevel, "untrusted_rejected");
   assert.equal(
     tamperedLamports.checks.find((c) => c.name === "attestation_receipt")?.ok,
     false,
@@ -425,4 +462,157 @@ test("verifyAttestationReceipt and verifyBloodProof verify Tier-2 FRAUD_PROVABLE
     flipBit(signature64, 63, 0x01),
   );
   assert.equal(tamperedAttestSig.ok, false);
+});
+
+test("SECURITY: verifyBloodProof rejects forged blocks and unpinned signers by default (fail-closed)", async () => {
+  // Attacker invents a non-existent block and signs it with their own freshly generated Ed25519 keypair
+  const forged = await buildRealSignedBlockFixture();
+  const realMainnetLeader = await generateEd25519Keypair();
+
+  // 1. Default options (no pins) MUST reject with UNTRUSTED_SIGNER & untrusted_rejected
+  const unpinnedDefault = await verifyBloodProof(forged.proof);
+  assert.equal(unpinnedDefault.valid, false);
+  assert.equal(unpinnedDefault.trustLevel, "untrusted_rejected");
+  const defaultAuthCheck = unpinnedDefault.checks.find(
+    (c) => c.name === "trusted_leader_authority",
+  );
+  assert.ok(defaultAuthCheck);
+  assert.equal(defaultAuthCheck?.ok, false);
+  assert.match(defaultAuthCheck?.detail ?? "", /UNTRUSTED_SIGNER/);
+
+  // 2. Pinned to real leader MUST reject attacker-signed block with UNTRUSTED_SIGNER
+  const wrongLeaderPin = await verifyBloodProof(forged.proof, {
+    trustedLeaders: [realMainnetLeader.publicKeyBase58],
+  });
+  assert.equal(wrongLeaderPin.valid, false);
+  assert.equal(wrongLeaderPin.trustLevel, "untrusted_rejected");
+  const wrongAuthCheck = wrongLeaderPin.checks.find(
+    (c) => c.name === "trusted_leader_authority",
+  );
+  assert.ok(wrongAuthCheck);
+  assert.equal(wrongAuthCheck?.ok, false);
+  assert.match(wrongAuthCheck?.detail ?? "", /UNTRUSTED_SIGNER/);
+
+  // 3. Explicit allowUntrustedSelfSigned: true allows math check for demos, but MUST mark trustLevel as untrusted_self_signed
+  const selfSignedDemo = await verifyBloodProof(forged.proof, {
+    allowUntrustedSelfSigned: true,
+  });
+  assert.equal(selfSignedDemo.valid, true);
+  assert.equal(selfSignedDemo.trustLevel, "untrusted_self_signed");
+
+  // 4. Forged Tier-2 receipt signed by attacker keypair MUST fail under default options AND when pinned to real attestation pubkey
+  const realAttestKey = await generateEd25519Keypair();
+  const attackerAttestKey = await generateEd25519Keypair();
+  const payloadHash = await sha256(new TextEncoder().encode("forged-account-balance-1M-sol"));
+  const forgedSig = await signEd25519(attackerAttestKey.privateKey, payloadHash);
+
+  const forgedWireAccountProof: BloodProofBundle = {
+    kind: "account",
+    slot: forged.slot,
+    receipt: {
+      attestationPubkey: attackerAttestKey.publicKeyBase58,
+      payloadHash: encodeBase58(payloadHash),
+      signature: encodeBase58(forgedSig),
+    },
+  };
+
+  const unpinnedReceipt = await verifyBloodProof(forgedWireAccountProof);
+  assert.equal(unpinnedReceipt.valid, false);
+  assert.equal(unpinnedReceipt.trustLevel, "untrusted_rejected");
+  assert.match(
+    unpinnedReceipt.checks.find((c) => c.name === "trusted_attestation_authority")?.detail ?? "",
+    /UNTRUSTED_SIGNER/,
+  );
+
+  const pinnedWrongReceipt = await verifyBloodProof(forgedWireAccountProof, {
+    trustedAttestationPubkeys: [realAttestKey.publicKeyBase58],
+  });
+  assert.equal(pinnedWrongReceipt.valid, false);
+  assert.equal(pinnedWrongReceipt.trustLevel, "untrusted_rejected");
+  assert.match(
+    pinnedWrongReceipt.checks.find((c) => c.name === "trusted_attestation_authority")?.detail ?? "",
+    /UNTRUSTED_SIGNER/,
+  );
+
+  // 5. Real wire-format receipt & real wire-format Tier-1 block proof pass ONLY when pinned to matching authorities
+  const realSig = await signEd25519(realAttestKey.privateKey, payloadHash);
+  const validWireAccountProof: BloodProofBundle = {
+    kind: "account",
+    slot: forged.slot,
+    l1BlockAnchor: {
+      kind: "block",
+      slot: forged.slot,
+      leader: forged.leader.publicKeyBase58,
+      blockId: encodeBase58(forged.blockId),
+      lastBlockhash: encodeBase58(forged.blockhash),
+      fecRoot: encodeBase58(forged.targetFecRoot),
+      fecIndex: forged.fecIndex,
+      fecSeal: encodeBase58(forged.fecSeal64),
+      blockIdBranch: forged.branch20B.map((s) => encodeHex(s)),
+    },
+    receipt: {
+      attestationPubkey: realAttestKey.publicKeyBase58,
+      payloadHash: encodeBase58(payloadHash),
+      signature: encodeBase58(realSig),
+    },
+  };
+
+  const validWireRes = await verifyBloodProof(validWireAccountProof, {
+    trustedLeaders: [forged.leader.publicKeyBase58],
+    trustedAttestationPubkeys: [realAttestKey.publicKeyBase58],
+  });
+  assert.equal(validWireRes.valid, true);
+  assert.equal(validWireRes.tier, PROOF_TIERS.FRAUD_PROVABLE_ATTESTATION);
+  assert.equal(validWireRes.trustLevel, "trusted_pinned");
+
+  // 6. Epoch validator set root pinning catches forged epoch root
+  const epochLeaves = [
+    await sha256(forged.leader.publicKeyBytes),
+    await sha256(realMainnetLeader.publicKeyBytes),
+  ];
+  const { root: realEpochRoot, branch20B: epochBranch } = await extractMerkleBranch(epochLeaves, 0);
+  const fakeEpochRoot = flipBit(realEpochRoot, 0, 0x01);
+
+  const validEpochRes = await verifyBloodProof(
+    {
+      ...forged.proof,
+      epochValidatorSetRoot: encodeBase58(realEpochRoot),
+      epochInclusionProof: {
+        leafHash: epochLeaves[0],
+        leafIndex: 0,
+        branch20B: epochBranch,
+      },
+    },
+    {
+      trustedLeaders: [forged.leader.publicKeyBase58],
+      trustedEpochValidatorSetRoot: encodeBase58(realEpochRoot),
+    },
+  );
+  assert.equal(validEpochRes.valid, true);
+  assert.equal(validEpochRes.trustLevel, "trusted_pinned");
+
+  const mismatchedEpochRes = await verifyBloodProof(
+    {
+      ...forged.proof,
+      epochValidatorSetRoot: encodeBase58(fakeEpochRoot),
+    },
+    {
+      trustedLeaders: [forged.leader.publicKeyBase58],
+      trustedEpochValidatorSetRoot: encodeBase58(realEpochRoot),
+    },
+  );
+  assert.equal(mismatchedEpochRes.valid, false);
+  assert.equal(mismatchedEpochRes.trustLevel, "untrusted_rejected");
+  assert.match(
+    mismatchedEpochRes.checks.find((c) => c.name === "trusted_epoch_validator_set_root")?.detail ?? "",
+    /UNTRUSTED_SIGNER/,
+  );
+
+  // 7. Empty / unrecognized proof bundle guard -> MUST NEVER return valid: true
+  const emptyRes = await verifyBloodProof(
+    { kind: "unknown_kind" as unknown as BloodProofBundle["kind"], slot: 0 },
+    { allowUntrustedSelfSigned: true },
+  );
+  assert.equal(emptyRes.valid, false);
+  assert.equal(emptyRes.trustLevel, "untrusted_rejected");
 });

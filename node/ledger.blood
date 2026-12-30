@@ -538,25 +538,47 @@ pub fn Ledger.on_packet(mut l: Ledger, me: Identity, from: std.sys.SocketAddr, p
 
 /// Takes in a raw Turbine TVU datagram (data or coding shred). Every shred is authenticated
 /// cryptographically via Merkle root and leader Ed25519 signature without requiring a repair nonce.
+/// Accepts both unpadded (`SHRED_SIZE = 1203`) and zero-padded (`>= CODING_SHRED_SIZE = 1228`)
+/// data shreds alongside coding shreds (`CODING_SHRED_SIZE = 1228`).
 pub fn Ledger.on_tvu_packet(mut l: Ledger, from: std.sys.SocketAddr, packet: [u8], now: Now) -> bool {
-    if packet.len() == CODING_SHRED_SIZE {
-        if read_coding_shred(packet) is .Some(cs) {
-            if l.ingest_coding_shred(cs, packet, true, now) {
+    if packet.len() >= CODING_SHRED_SIZE {
+        let cbytes = packet[0..CODING_SHRED_SIZE]
+        if read_coding_shred(cbytes) is .Some(cs) {
+            if l.ingest_coding_shred(cs, cbytes, true, now) {
                 l.tvu_shreds += 1
                 return true
             }
+            return false
         }
-        return false
     }
-    if packet.len() == SHRED_SIZE {
-        if read_shred(packet) is .Some(s) {
-            if l.ingest_shred(from, s, packet, true, now) {
+    if packet.len() >= SHRED_SIZE {
+        let bytes = packet[0..SHRED_SIZE]
+        if read_shred(bytes) is .Some(s) {
+            if l.ingest_shred(from, s, bytes, true, now) {
                 l.tvu_shreds += 1
                 return true
             }
         }
     }
     false
+}
+
+/// Resolves `slot` in `l.lane`, or—for cryptographically leader-authenticated Turbine shreds that
+/// arrive ahead of the repair lookahead window (`AHEAD = 3`, e.g. across skipped leader turns)—opens
+/// the missing lane slots bounded by `LANE_MAX` after verifying the leader's Ed25519 signature.
+priv fn Ledger.tvu_place_or_open(mut l: Ledger, slot: u64, version: u16, root: [u8; 32], bytes: [u8], now: Now) -> Option<u64> {
+    if l.place(slot) is .Some(i) { return .Some(i) }
+    if version != l.version || l.scouting || l.lane.is_empty() { return .None }
+    let newest = l.lane[l.lane.len() - 1].block.slot
+    if slot <= newest || slot - l.lane[0].block.slot >= LANE_MAX { return .None }
+    let .Some(leader_key) = l.active_leader_key(slot / TURN) else { return .None }
+    if !is_signed_by(leader_key, root, seal_of(bytes)) { return .None }
+    let next = newest + 1
+    while next <= slot && l.lane.len() < LANE_MAX {
+        l.open(next, now)
+        next += 1
+    }
+    l.place(slot)
 }
 
 /// Ingests a Merkle-authenticated coding shred (`0x66` / `0x76`) from Repair and triggers
@@ -566,7 +588,7 @@ pub fn Ledger.on_coding_shred(mut l: Ledger, cs: CodingShred, bytes: [u8], now: 
 }
 
 priv fn Ledger.ingest_coding_shred(mut l: Ledger, cs: CodingShred, bytes: [u8], is_turbine: bool, now: Now) -> bool {
-    let .Some(i) = l.place(cs.slot) else { return false }
+    let .Some(i) = (if is_turbine { l.tvu_place_or_open(cs.slot, cs.version, cs.root, bytes, now) } else { l.place(cs.slot) }) else { return false }
     if cs.version != l.version || l.lane[i].phase != .Filling { return false }
     if l.lane[i].leader is .None { return false }
     let set = cs.fec_set_index / SET_SIZE
@@ -609,7 +631,7 @@ fn Ledger.on_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, bytes: [u8
 }
 
 priv fn Ledger.ingest_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, bytes: [u8], is_turbine: bool, now: Now) -> bool {
-    let .Some(i) = l.place(s.slot) else { return false }
+    let .Some(i) = (if is_turbine { l.tvu_place_or_open(s.slot, s.version, s.root, bytes, now) } else { l.place(s.slot) }) else { return false }
     if s.version != l.version || l.lane[i].phase != .Filling { return false }
     if l.lane[i].leader is .None { return l.lane[i].on_claim(from, s, bytes) }
     let set = s.index / SET_SIZE
@@ -1357,3 +1379,4 @@ priv fn Ledger.find_heir(mut l: Ledger) {
         return
     }
 }
+

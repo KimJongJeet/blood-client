@@ -72,8 +72,8 @@ function formatRelativeAge(ms: number | null | undefined, now: number | null): s
 }
 
 function sourceLabel(source: ExplorerTxDetailData["source"]): string {
-  if (source === "blood") return "Zero-RPC Blood SVM";
-  if (source === "blood+rpc") return "Blood SVM + RPC";
+  if (source === "blood") return "Blood SVM / NVMe · 0 external RPC";
+  if (source === "blood+rpc") return "Blood SVM + RPC fallback";
   return "RPC Fallback";
 }
 
@@ -201,7 +201,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
               address={data.funder}
               label={data.funderLabel}
               shortEnds={4}
-              className="text-[11.5px]"
+              className="text-[12px]"
             />
           </span>
         ) : undefined,
@@ -268,7 +268,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
             "-"
           ),
         sub: data.program ? (
-          <span className="font-mono text-[11.5px]">{short(data.program, 5)}</span>
+          <span className="font-mono text-[12px]">{short(data.program, 5)}</span>
         ) : undefined,
       },
     ];
@@ -339,7 +339,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
 
             <ExplorerTxKindLabel kind={data.kind} />
 
-            <span className="ml-auto font-mono text-[11.5px] text-white/40">{sourceLabel(data.source)}</span>
+            <span className="ml-auto font-mono text-[12px] text-white/40">{sourceLabel(data.source)}</span>
           </div>
 
           <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
@@ -457,20 +457,20 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
 
             <dl className="grid grid-cols-2 gap-px border-t border-white/10 bg-white/10 sm:grid-cols-4">
               <div className="bg-panel px-4 py-3">
-                <dt className="text-[11.5px] text-white/50">SOL Amount</dt>
+                <dt className="text-[12px] text-white/50">SOL Amount</dt>
                 <dd className="mt-1 inline-flex items-center gap-1.5 font-mono text-[14.5px] font-semibold tabular-nums text-bone">
                   <SolMark size={13} />
                   <span>{data.sol != null ? `${formatSolAmount(data.sol)} SOL` : "-"}</span>
                 </dd>
               </div>
               <div className="bg-panel px-4 py-3">
-                <dt className="text-[11.5px] text-white/50">USD Value</dt>
+                <dt className="text-[12px] text-white/50">USD Value</dt>
                 <dd className="mt-1 font-mono text-[14.5px] font-semibold tabular-nums text-bone">
                   {dollars(data.usd)}
                 </dd>
               </div>
               <div className="bg-panel px-4 py-3">
-                <dt className="text-[11.5px] text-white/50">Token Amount</dt>
+                <dt className="text-[12px] text-white/50">Token Amount</dt>
                 <dd className="mt-1 truncate font-mono text-[14.5px] font-semibold tabular-nums text-bone">
                   {data.tokens != null ? amount(data.tokens) : "-"}
                   {data.tokens != null && data.symbol ? (
@@ -479,7 +479,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
                 </dd>
               </div>
               <div className="bg-panel px-4 py-3">
-                <dt className="text-[11.5px] text-white/50">Execution Price</dt>
+                <dt className="text-[12px] text-white/50">Execution Price</dt>
                 <dd className="mt-1 font-mono text-[14.5px] font-semibold tabular-nums text-bone">
                   <Price of={data.priceUsd} />
                 </dd>
@@ -515,7 +515,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
               title="Detailed balance deltas unavailable"
               detail={
                 data.source === "blood"
-                  ? "Served directly from Blood SVM's zero-RPC live transaction ring; RPC balance traces did not return within the timeout."
+                  ? "Served directly from Blood SVM / NVMe local state; RPC balance traces are fetched only on fallback or ?full=1."
                   : "No non-zero SOL or SPL token balance changes were reported for this transaction."
               }
             />
@@ -629,7 +629,7 @@ function BalanceDeltaTable({
     <div className="overflow-x-auto">
       <table className="w-full min-w-[440px] border-collapse text-left text-[12.5px] tabular-nums">
         <thead>
-          <tr className="border-b border-white/10 bg-white/[0.015] text-[11px] font-medium text-white/50">
+          <tr className="border-b border-white/10 bg-white/[0.015] text-[12px] font-medium text-white/50">
             <th className="px-4 py-2 font-medium">{kind === "sol" ? "Account" : "Owner / Token"}</th>
             <th className="px-2.5 py-2 text-right font-medium">Before</th>
             <th className="px-2.5 py-2 text-right font-medium">After</th>
@@ -656,13 +656,13 @@ function BalanceDeltaTable({
                       {knownProg ?? short(displayAddr, 5)}
                     </Link>
                     {isSigner && (
-                      <span className="shrink-0 font-mono text-[10.5px] font-semibold text-accent">
+                      <span className="shrink-0 font-mono text-[12px] font-semibold text-accent">
                         Signer
                       </span>
                     )}
                   </div>
                   {kind === "token" && row.mint && (
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-white/45">
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-white/45">
                       <Link
                         href={`/explorer/address/${row.mint}`}
                         title={row.mint}
@@ -718,7 +718,7 @@ function InstructionRow({
           <Link
             href={`/explorer/address/${ix.program}`}
             title={ix.program}
-            className="font-mono text-[11.5px] text-white/40 transition-colors hover:text-white/75"
+            className="font-mono text-[12px] text-white/40 transition-colors hover:text-white/75"
           >
             {short(ix.program, 4)}
           </Link>
@@ -734,7 +734,7 @@ function InstructionRow({
       </div>
 
       {ix.accounts.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-6 text-[11.5px]">
+        <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-6 text-[12px]">
           {ix.type && /^(transfer|transferChecked|createAccount|createAccountWithSeed|transferWithSeed)$/i.test(ix.type) && ix.accounts.length >= 2 ? (
             <>
               <Link

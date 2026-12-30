@@ -12,10 +12,14 @@ use tokio::process::Command;
 pub const BLOOD_VERSION: &str = "0.0.23";
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
 pub const MAX_ELF_BYTES: usize = 256 * 1024;
+pub const MAX_CMD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const HARD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CACHE_ENTRIES: usize = 256;
 pub const RENT_LAMPORTS_PER_BYTE_YEAR: u64 = 6_960;
 pub const ACCOUNT_STORAGE_OVERHEAD: u64 = 128;
+pub const SANDBOX_UNAVAILABLE_CODE: &str = "SANDBOX_UNAVAILABLE";
+pub const SANDBOX_UNAVAILABLE_MESSAGE: &str =
+    "SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is required; refusing unsandboxed execution";
 
 /// Exact sBPF v3 linker script matching Solana's official v3 program layout.
 pub const PROGRAM_LD: &str = r#"/* The shape of a program of version 3, as in Solana's own compiler. */
@@ -122,29 +126,45 @@ pub struct ToolchainConfig {
     pub svm_bin: PathBuf,
     pub bwrap_bin: Option<PathBuf>,
     pub use_bwrap: bool,
+    pub allow_unsandboxed_dev: bool,
 }
 
 impl ToolchainConfig {
     pub fn from_env() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        let blood_bin = std::env::var("BLOOD_BIN")
+        Self::from_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_env_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let home = lookup("HOME").unwrap_or_else(|| "/tmp".to_string());
+        let blood_bin = lookup("BLOOD_BIN")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(format!("{home}/.blood/bin/blood")));
-        let llvm_bin = std::env::var("LLVM_BIN")
+            .unwrap_or_else(|| PathBuf::from(format!("{home}/.blood/bin/blood")));
+        let llvm_bin = lookup("LLVM_BIN")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/usr/bin"));
-        let solana_llvm_bin = std::env::var("SOLANA_LLVM_BIN")
+            .unwrap_or_else(|| PathBuf::from("/usr/bin"));
+        let solana_llvm_bin = lookup("SOLANA_LLVM_BIN")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(format!("{home}/.cache/solana/v1.57/platform-tools/llvm/bin")));
-        let svm_bin = std::env::var("SVM_BIN")
+            .unwrap_or_else(|| {
+                PathBuf::from(format!("{home}/.cache/solana/v1.57/platform-tools/llvm/bin"))
+            });
+        let svm_bin = lookup("SVM_BIN")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(format!("{home}/.cache/blood-svm/runtime/bin/svm")));
-        let bwrap_path = PathBuf::from("/usr/bin/bwrap");
+            .unwrap_or_else(|| PathBuf::from(format!("{home}/.cache/blood-svm/runtime/bin/svm")));
+        let bwrap_path = lookup("STUDIO_BWRAP_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"));
         let bwrap_bin = if bwrap_path.exists() { Some(bwrap_path) } else { None };
-        let use_bwrap = std::env::var("STUDIO_USE_BWRAP")
-            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false)
-            && bwrap_bin.is_some();
+        // Fail-closed default: bubblewrap sandboxing is ON by default.
+        let use_bwrap = lookup("STUDIO_USE_BWRAP")
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        // Unsandboxed execution is strictly opt-in for local dev ONLY.
+        let allow_unsandboxed_dev = lookup("STUDIO_ALLOW_UNSANDBOXED_DEV")
+            .map(|v| v == "1")
+            .unwrap_or(false);
 
         Self {
             blood_bin,
@@ -153,6 +173,7 @@ impl ToolchainConfig {
             svm_bin,
             bwrap_bin,
             use_bwrap,
+            allow_unsandboxed_dev,
         }
     }
 
@@ -168,6 +189,51 @@ impl ToolchainConfig {
 
     pub fn svm_available(&self) -> bool {
         self.svm_bin.exists()
+    }
+
+    pub fn bwrap_available(&self) -> bool {
+        self.bwrap_bin.as_ref().is_some_and(|p| p.exists())
+    }
+
+    pub fn sandbox_active(&self) -> bool {
+        self.use_bwrap && self.bwrap_available()
+    }
+
+    pub fn can_execute(&self) -> bool {
+        self.sandbox_active() || self.allow_unsandboxed_dev
+    }
+
+    pub fn execution_mode(&self) -> &'static str {
+        if self.sandbox_active() {
+            "live_sandboxed"
+        } else {
+            "live_unsandboxed_dev"
+        }
+    }
+
+    /// Fail-closed sandbox policy check before launching any compiler or SVM subprocess.
+    pub fn resolve_sandbox(&self) -> Result<Option<&Path>, ValidationError> {
+        if self.use_bwrap {
+            if let Some(bwrap) = self.bwrap_bin.as_deref().filter(|p| p.exists()) {
+                return Ok(Some(bwrap));
+            }
+            if self.allow_unsandboxed_dev {
+                return Ok(None);
+            }
+            return Err(ValidationError {
+                code: SANDBOX_UNAVAILABLE_CODE.to_string(),
+                message: SANDBOX_UNAVAILABLE_MESSAGE.to_string(),
+            });
+        }
+
+        if self.allow_unsandboxed_dev {
+            Ok(None)
+        } else {
+            Err(ValidationError {
+                code: SANDBOX_UNAVAILABLE_CODE.to_string(),
+                message: SANDBOX_UNAVAILABLE_MESSAGE.to_string(),
+            })
+        }
     }
 }
 
@@ -205,6 +271,7 @@ pub struct CheckResponse {
     pub blood_version: String,
     pub diagnostics: Vec<DiagnosticItem>,
     pub mode: String,
+    pub sandboxed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +320,7 @@ pub struct CompileResponse {
     pub diagnostics: Vec<DiagnosticItem>,
     pub error: Option<String>,
     pub mode: String,
+    pub sandboxed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,6 +343,7 @@ pub struct RunResponse {
     pub account_delta: Vec<AccountDeltaEntry>,
     pub error: Option<String>,
     pub mode: String,
+    pub sandboxed: bool,
 }
 
 pub struct CompilerCache {
@@ -875,50 +944,148 @@ pub fn parse_readelf_sections(readelf_out: &str) -> Vec<ElfSection> {
     sections
 }
 
+pub fn build_bwrap_args(
+    cfg: &ToolchainConfig,
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+) -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        "--unshare-all".into(),
+        "--unshare-net".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--ro-bind".into(), "/usr".into(), "/usr".into(),
+        "--ro-bind".into(), "/lib".into(), "/lib".into(),
+        "--ro-bind".into(), "/bin".into(), "/bin".into(),
+        "--proc".into(), "/proc".into(),
+        "--dev".into(), "/dev".into(),
+        "--tmpfs".into(), "/tmp".into(),
+    ];
+
+    if Path::new("/lib64").exists() {
+        out.extend(["--ro-bind".into(), "/lib64".into(), "/lib64".into()]);
+    }
+    if Path::new("/etc/ld.so.cache").exists() {
+        out.extend(["--ro-bind".into(), "/etc/ld.so.cache".into(), "/etc/ld.so.cache".into()]);
+    }
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let mut ro_binds: BTreeSet<PathBuf> = BTreeSet::new();
+    for candidate in [
+        PathBuf::from(format!("{home}/.blood")),
+        PathBuf::from(format!("{home}/.cache/solana")),
+        PathBuf::from(format!("{home}/.cache/blood-svm")),
+    ] {
+        if candidate.exists() {
+            ro_binds.insert(candidate);
+        }
+    }
+
+    for extra_path in [
+        cfg.blood_bin.parent().map(|p| p.to_path_buf()),
+        Some(cfg.llvm_bin.clone()),
+        Some(cfg.solana_llvm_bin.clone()),
+        cfg.svm_bin.parent().map(|p| p.to_path_buf()),
+        program.parent().map(|p| p.to_path_buf()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if extra_path.exists()
+            && !extra_path.starts_with("/usr")
+            && !extra_path.starts_with("/bin")
+            && !extra_path.starts_with("/lib")
+            && !extra_path.starts_with("/lib64")
+            && !extra_path.starts_with("/tmp")
+            && !extra_path.starts_with(cwd)
+            && !ro_binds.iter().any(|existing| extra_path.starts_with(existing))
+        {
+            ro_binds.insert(extra_path);
+        }
+    }
+
+    for dir in ro_binds {
+        let s = dir.to_string_lossy().to_string();
+        out.extend(["--ro-bind".into(), s.clone(), s]);
+    }
+
+    // Mount Blood's precompiled stdlib cache as a read-only lowerdir with an ephemeral
+    // in-memory tmpfs upperdir so untrusted builds get fast cache reads without ever
+    // mutating host cache state.
+    let blood_cache = PathBuf::from(format!("{home}/.cache/blood"));
+    if blood_cache.exists() {
+        let s = blood_cache.to_string_lossy().to_string();
+        out.extend(["--overlay-src".into(), s.clone(), "--tmp-overlay".into(), s]);
+    }
+
+    let cwd_s = cwd.to_string_lossy().to_string();
+    out.extend([
+        "--bind".into(), cwd_s.clone(), cwd_s.clone(),
+        "--chdir".into(), cwd_s,
+        "--clearenv".into(),
+        "--setenv".into(), "PATH".into(), "/usr/bin:/bin".into(),
+        "--setenv".into(), "TMPDIR".into(), "/tmp".into(),
+        "--setenv".into(), "HOME".into(), home,
+        "--".into(),
+        program.to_string_lossy().to_string(),
+    ]);
+    out.extend(args.iter().map(|s| (*s).to_string()));
+    out
+}
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::pin::Pin;
+    use std::task::Poll;
+    use tokio::io::ReadBuf;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = std::future::poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut reader).poll_read(cx, &mut rb) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            }
+        })
+        .await?;
+        if n == 0 {
+            return Ok((buf, false));
+        }
+        let remaining = limit.saturating_sub(buf.len());
+        if n > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
 async fn run_cmd_timeout(
     cfg: &ToolchainConfig,
     program: &Path,
     args: &[&str],
     cwd: &Path,
-) -> Result<(i32, String, String), String> {
-    let mut cmd = if cfg.use_bwrap {
-        if let Some(bwrap) = &cfg.bwrap_bin {
+    failure_code: &str,
+) -> Result<(i32, String, String), ValidationError> {
+    let bwrap_opt = cfg.resolve_sandbox()?;
+
+    let mut cmd = match bwrap_opt {
+        Some(bwrap) => {
             let mut c = Command::new(bwrap);
-            c.args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--new-session",
-                "--ro-bind", "/usr", "/usr",
-                "--ro-bind", "/lib", "/lib",
-                "--ro-bind", "/bin", "/bin",
-                "--tmpfs", "/tmp",
-            ]);
-            if Path::new("/lib64").exists() {
-                c.args(["--ro-bind", "/lib64", "/lib64"]);
-            }
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            let blood_dir = format!("{home}/.blood");
-            if Path::new(&blood_dir).exists() {
-                c.args(["--ro-bind", &blood_dir, &blood_dir]);
-            }
-            let cache_dir = format!("{home}/.cache");
-            if Path::new(&cache_dir).exists() {
-                c.args(["--ro-bind", &cache_dir, &cache_dir]);
-            }
-            let cwd_s = cwd.to_string_lossy().to_string();
-            c.args(["--bind", &cwd_s, &cwd_s, "--chdir", &cwd_s, "--"]);
-            c.arg(program);
-            c.args(args);
+            c.args(build_bwrap_args(cfg, program, args, cwd));
             c
-        } else {
+        }
+        None => {
             let mut c = Command::new(program);
             c.args(args).current_dir(cwd);
             c
         }
-    } else {
-        let mut c = Command::new(program);
-        c.args(args).current_dir(cwd);
-        c
     };
 
     cmd.stdin(Stdio::null())
@@ -926,19 +1093,133 @@ async fn run_cmd_timeout(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch {}: {e}", program.display()))?;
+    let mut child = cmd.spawn().map_err(|e| ValidationError {
+        code: failure_code.into(),
+        message: format!("failed to launch {}: {e}", program.display()),
+    })?;
 
-    let output = tokio::time::timeout(HARD_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| format!("process {} exceeded {}s sandbox timeout", program.display(), HARD_TIMEOUT.as_secs()))?
-        .map_err(|e| format!("failed waiting for {}: {e}", program.display()))?;
+    let stdout_pipe = child.stdout.take().ok_or_else(|| ValidationError {
+        code: failure_code.into(),
+        message: format!("failed to capture stdout for {}", program.display()),
+    })?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| ValidationError {
+        code: failure_code.into(),
+        message: format!("failed to capture stderr for {}", program.display()),
+    })?;
 
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    Ok((code, stdout, stderr))
+    let res = tokio::time::timeout(HARD_TIMEOUT, async {
+        let mut out_handle = tokio::spawn(read_pipe_bounded(stdout_pipe, MAX_CMD_OUTPUT_BYTES));
+        let mut err_handle = tokio::spawn(read_pipe_bounded(stderr_pipe, MAX_CMD_OUTPUT_BYTES));
+
+        let (stdout_res, stderr_res) = tokio::select! {
+            o = &mut out_handle => {
+                let o = o
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("stdout task failed for {}: {e}", program.display()),
+                    })?
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("failed reading stdout for {}: {e}", program.display()),
+                    })?;
+                if o.1 {
+                    let _ = child.kill().await;
+                    err_handle.abort();
+                    return Err(ValidationError {
+                        code: "output_limit_exceeded".into(),
+                        message: format!(
+                            "process {} exceeded {} byte sandbox output limit",
+                            program.display(),
+                            MAX_CMD_OUTPUT_BYTES
+                        ),
+                    });
+                }
+                let e = err_handle
+                    .await
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("stderr task failed for {}: {e}", program.display()),
+                    })?
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("failed reading stderr for {}: {e}", program.display()),
+                    })?;
+                (o, e)
+            }
+            e = &mut err_handle => {
+                let e = e
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("stderr task failed for {}: {e}", program.display()),
+                    })?
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("failed reading stderr for {}: {e}", program.display()),
+                    })?;
+                if e.1 {
+                    let _ = child.kill().await;
+                    out_handle.abort();
+                    return Err(ValidationError {
+                        code: "output_limit_exceeded".into(),
+                        message: format!(
+                            "process {} exceeded {} byte sandbox output limit",
+                            program.display(),
+                            MAX_CMD_OUTPUT_BYTES
+                        ),
+                    });
+                }
+                let o = out_handle
+                    .await
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("stdout task failed for {}: {e}", program.display()),
+                    })?
+                    .map_err(|e| ValidationError {
+                        code: failure_code.into(),
+                        message: format!("failed reading stdout for {}: {e}", program.display()),
+                    })?;
+                (o, e)
+            }
+        };
+
+        if stdout_res.1 || stderr_res.1 {
+            let _ = child.kill().await;
+            return Err(ValidationError {
+                code: "output_limit_exceeded".into(),
+                message: format!(
+                    "process {} exceeded {} byte sandbox output limit",
+                    program.display(),
+                    MAX_CMD_OUTPUT_BYTES
+                ),
+            });
+        }
+
+        let status = child.wait().await.map_err(|e| ValidationError {
+            code: failure_code.into(),
+            message: format!("failed waiting for {}: {e}", program.display()),
+        })?;
+
+        let code = status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&stdout_res.0).to_string();
+        let stderr = String::from_utf8_lossy(&stderr_res.0).to_string();
+        Ok((code, stdout, stderr))
+    })
+    .await;
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(ValidationError {
+                code: "sandbox_timeout".into(),
+                message: format!(
+                    "process {} exceeded {}s sandbox timeout",
+                    program.display(),
+                    HARD_TIMEOUT.as_secs()
+                ),
+            })
+        }
+    }
 }
 
 /// Runs `blood --json check` in an isolated temp directory with `caps: []`.
@@ -948,6 +1229,7 @@ pub async fn check_source(
     source: &str,
 ) -> Result<CheckResponse, ValidationError> {
     let validated = validate_source(source)?;
+    cfg.resolve_sandbox()?;
     let key = compute_cache_key("check", source, "");
     let started = Instant::now();
 
@@ -973,12 +1255,14 @@ pub async fn check_source(
         message: format!("failed to write source file: {e}"),
     })?;
 
-    let (_, stdout, stderr) = run_cmd_timeout(cfg, &cfg.blood_bin, &["--json", "check"], tmp.path())
-        .await
-        .map_err(|e| ValidationError {
-            code: "compiler_exec_failed".into(),
-            message: e,
-        })?;
+    let (_, stdout, stderr) = run_cmd_timeout(
+        cfg,
+        &cfg.blood_bin,
+        &["--json", "check"],
+        tmp.path(),
+        "compiler_exec_failed",
+    )
+    .await?;
 
     let last_json_line = stdout
         .lines()
@@ -1011,7 +1295,8 @@ pub async fn check_source(
         sha256: key.clone(),
         blood_version: BLOOD_VERSION.to_string(),
         diagnostics,
-        mode: "live".to_string(),
+        mode: cfg.execution_mode().to_string(),
+        sandboxed: cfg.sandbox_active(),
     };
     cache.insert_check(key, resp.clone());
     Ok(resp)
@@ -1024,6 +1309,7 @@ pub async fn compile_source(
     source: &str,
 ) -> Result<CompileResponse, ValidationError> {
     let validated = validate_source(source)?;
+    cfg.resolve_sandbox()?;
     let key = compute_cache_key("compile", source, "");
     let started = Instant::now();
 
@@ -1062,7 +1348,8 @@ pub async fn compile_source(
             so_base64: String::new(),
             diagnostics: check.diagnostics,
             error: Some("Blood 0.0.23 refused compilation at type/safety check.".into()),
-            mode: "live".to_string(),
+            mode: cfg.execution_mode().to_string(),
+            sandboxed: cfg.sandbox_active(),
         });
     }
 
@@ -1092,12 +1379,9 @@ pub async fn compile_source(
         &cfg.blood_bin,
         &["build", &entry_sym, "--target", "linux-arm64", "--emit", "ir", "-o", &ir_dir_s],
         dir,
+        "blood_build_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "blood_build_failed".into(),
-        message: e,
-    })?;
+    .await?;
     if status != 0 {
         return Err(ValidationError {
             code: "blood_build_failed".into(),
@@ -1129,12 +1413,14 @@ pub async fn compile_source(
         link_args.push(p.as_str());
     }
     link_args.extend(["-o", &linked_s]);
-    let (st, _, err) = run_cmd_timeout(cfg, &cfg.llvm_bin.join("llvm-link"), &link_args, dir)
-        .await
-        .map_err(|e| ValidationError {
-            code: "llvm_link_failed".into(),
-            message: e,
-        })?;
+    let (st, _, err) = run_cmd_timeout(
+        cfg,
+        &cfg.llvm_bin.join("llvm-link"),
+        &link_args,
+        dir,
+        "llvm_link_failed",
+    )
+    .await?;
     if st != 0 {
         return Err(ValidationError {
             code: "llvm_link_failed".into(),
@@ -1168,12 +1454,9 @@ pub async fn compile_source(
             &small_s,
         ],
         dir,
+        "llvm_opt_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "llvm_opt_failed".into(),
-        message: e,
-    })?;
+    .await?;
     if st != 0 {
         return Err(ValidationError {
             code: "llvm_opt_failed".into(),
@@ -1207,12 +1490,9 @@ pub async fn compile_source(
             &out_ll_s,
         ],
         dir,
+        "solana_clang_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "solana_clang_failed".into(),
-        message: e,
-    })?;
+    .await?;
     if st != 0 {
         return Err(ValidationError {
             code: "solana_clang_failed".into(),
@@ -1267,12 +1547,9 @@ pub async fn compile_source(
             &out_o_s,
         ],
         dir,
+        "solana_codegen_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "solana_codegen_failed".into(),
-        message: e,
-    })?;
+    .await?;
     if st != 0 {
         return Err(ValidationError {
             code: "solana_codegen_failed".into(),
@@ -1285,12 +1562,9 @@ pub async fn compile_source(
         &cfg.solana_llvm_bin.join("llvm-readelf"),
         &["--syms", "--wide", &out_o_s],
         dir,
+        "readelf_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "readelf_failed".into(),
-        message: e,
-    })?;
+    .await?;
     let undefined: Vec<&str> = sym_out
         .lines()
         .filter_map(|l| l.split(" UND ").nth(1))
@@ -1322,12 +1596,9 @@ pub async fn compile_source(
             &out_o_s,
         ],
         dir,
+        "lld_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "lld_failed".into(),
-        message: e,
-    })?;
+    .await?;
     if st != 0 {
         return Err(ValidationError {
             code: "lld_failed".into(),
@@ -1344,23 +1615,17 @@ pub async fn compile_source(
         &cfg.solana_llvm_bin.join("llvm-objdump"),
         &["-d", &out_so_s],
         dir,
+        "objdump_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "objdump_failed".into(),
-        message: e,
-    })?;
+    .await?;
     let (_, sections_out, _) = run_cmd_timeout(
         cfg,
         &cfg.solana_llvm_bin.join("llvm-readelf"),
         &["-S", &out_so_s],
         dir,
+        "readelf_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "readelf_failed".into(),
-        message: e,
-    })?;
+    .await?;
 
     // Normalize temporary directory path out of objdump header so output is deterministic & clean.
     let clean_objdump = objdump_out.replace(&out_so_s, "program.so");
@@ -1401,7 +1666,8 @@ pub async fn compile_source(
         so_base64,
         diagnostics: Vec::new(),
         error: None,
-        mode: "live".to_string(),
+        mode: cfg.execution_mode().to_string(),
+        sandboxed: cfg.sandbox_active(),
     };
     cache.insert_compile(key, resp.clone());
     Ok(resp)
@@ -1511,6 +1777,7 @@ pub async fn run_in_svm(
             message: "Payload is not a valid sBPF v3 ELF binary.".into(),
         });
     }
+    cfg.resolve_sandbox()?;
     let started = Instant::now();
     let tmp = TempDir::new().map_err(|e| ValidationError {
         code: "sandbox_io".into(),
@@ -1535,12 +1802,9 @@ pub async fn run_in_svm(
         &cfg.svm_bin,
         &["compare", &world_s, &trace_s, "0"],
         tmp.path(),
+        "svm_exec_failed",
     )
-    .await
-    .map_err(|e| ValidationError {
-        code: "svm_exec_failed".into(),
-        message: e,
-    })?;
+    .await?;
 
     if st != 0 {
         return Err(ValidationError {
@@ -1595,6 +1859,139 @@ pub async fn run_in_svm(
         logs,
         account_delta: Vec::new(),
         error: if ok { None } else { Some("Program returned non-zero status in Blood SVM.".into()) },
-        mode: "live".to_string(),
+        mode: cfg.execution_mode().to_string(),
+        sandboxed: cfg.sandbox_active(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_valid_blood_source() -> &'static str {
+        r#"namespace studio
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 { input }
+pub fn main() {}
+"#
+    }
+
+    #[test]
+    fn default_toolchain_config_enables_bwrap_and_disables_unsandboxed_dev() {
+        // Pure lookup with no env overrides proves defaults independent of ambient env.
+        let cfg_clean = ToolchainConfig::from_env_lookup(|_| None);
+        assert!(cfg_clean.use_bwrap, "use_bwrap must default to true");
+        assert!(
+            !cfg_clean.allow_unsandboxed_dev,
+            "allow_unsandboxed_dev must default to false"
+        );
+
+        // Also verify real from_env() when STUDIO_USE_BWRAP / STUDIO_ALLOW_UNSANDBOXED_DEV are unset.
+        if std::env::var("STUDIO_USE_BWRAP").is_err()
+            && std::env::var("STUDIO_ALLOW_UNSANDBOXED_DEV").is_err()
+        {
+            let cfg_env = ToolchainConfig::from_env();
+            assert!(cfg_env.use_bwrap, "ToolchainConfig::from_env() must default use_bwrap = true");
+            assert!(
+                !cfg_env.allow_unsandboxed_dev,
+                "ToolchainConfig::from_env() must default allow_unsandboxed_dev = false"
+            );
+        }
+
+        // Only STUDIO_ALLOW_UNSANDBOXED_DEV=1 enables allow_unsandboxed_dev.
+        let cfg_dev = ToolchainConfig::from_env_lookup(|k| match k {
+            "STUDIO_ALLOW_UNSANDBOXED_DEV" => Some("1".to_string()),
+            _ => None,
+        });
+        assert!(cfg_dev.allow_unsandboxed_dev);
+        assert!(cfg_dev.use_bwrap);
+
+        let cfg_dev_false = ToolchainConfig::from_env_lookup(|k| match k {
+            "STUDIO_ALLOW_UNSANDBOXED_DEV" => Some("true".to_string()),
+            _ => None,
+        });
+        assert!(
+            !cfg_dev_false.allow_unsandboxed_dev,
+            "only exact STUDIO_ALLOW_UNSANDBOXED_DEV=1 may opt into unsandboxed dev mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn compile_check_and_svm_fail_closed_when_bwrap_unavailable() {
+        let mut cfg = ToolchainConfig::from_env_lookup(|_| None);
+        cfg.use_bwrap = true;
+        cfg.bwrap_bin = None;
+        cfg.allow_unsandboxed_dev = false;
+
+        let cache = CompilerCache::new();
+
+        let compile_err = compile_source(&cfg, &cache, minimal_valid_blood_source())
+            .await
+            .expect_err("compile_source must fail closed when bwrap_bin is None");
+        assert_eq!(compile_err.code, SANDBOX_UNAVAILABLE_CODE);
+        assert_eq!(compile_err.message, SANDBOX_UNAVAILABLE_MESSAGE);
+
+        let check_err = check_source(&cfg, &cache, minimal_valid_blood_source())
+            .await
+            .expect_err("check_source must fail closed when bwrap_bin is None");
+        assert_eq!(check_err.code, SANDBOX_UNAVAILABLE_CODE);
+        assert_eq!(check_err.message, SANDBOX_UNAVAILABLE_MESSAGE);
+
+        let mut fake_elf = vec![0u8; 64];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        let run_err = run_in_svm(&cfg, &fake_elf, &[0u8; 64], &[0u8; 16])
+            .await
+            .expect_err("run_in_svm must fail closed when bwrap_bin is None");
+        assert_eq!(run_err.code, SANDBOX_UNAVAILABLE_CODE);
+        assert_eq!(run_err.message, SANDBOX_UNAVAILABLE_MESSAGE);
+
+        // Nonexistent bwrap path must also fail closed.
+        cfg.bwrap_bin = Some(PathBuf::from("/nonexistent/path/to/bwrap"));
+        let missing_err = compile_source(&cfg, &cache, minimal_valid_blood_source())
+            .await
+            .expect_err("compile_source must fail closed when bwrap binary does not exist");
+        assert_eq!(missing_err.code, SANDBOX_UNAVAILABLE_CODE);
+
+        // Setting use_bwrap = false without STUDIO_ALLOW_UNSANDBOXED_DEV=1 must also fail closed.
+        cfg.use_bwrap = false;
+        let disabled_err = compile_source(&cfg, &cache, minimal_valid_blood_source())
+            .await
+            .expect_err("compile_source must refuse unsandboxed execution unless allow_unsandboxed_dev is true");
+        assert_eq!(disabled_err.code, SANDBOX_UNAVAILABLE_CODE);
+    }
+
+    #[test]
+    fn bwrap_args_enforce_strong_isolation_flags() {
+        let cfg = ToolchainConfig::from_env_lookup(|_| None);
+        let args = build_bwrap_args(
+            &cfg,
+            Path::new("/usr/bin/true"),
+            &["--flag"],
+            Path::new("/tmp/blood-studio-test"),
+        );
+
+        for required in [
+            "--unshare-all",
+            "--unshare-net",
+            "--die-with-parent",
+            "--new-session",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            "/usr",
+            "--clearenv",
+            "--bind",
+            "--chdir",
+            "--",
+        ] {
+            assert!(
+                args.iter().any(|a| a == required),
+                "build_bwrap_args must include {required}; got: {args:?}"
+            );
+        }
+    }
 }

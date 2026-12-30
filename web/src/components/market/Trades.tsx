@@ -61,7 +61,7 @@ export function Kinds({
               type="button"
               onClick={() => onKind({ ...kind, side })}
               aria-pressed={active}
-              className={`h-full px-2 text-[11.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+              className={`h-full px-2 text-[12px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
                 active ? activeTone : "text-white/60 hover:bg-white/[0.05] hover:text-white"
               }`}
             >
@@ -75,7 +75,7 @@ export function Kinds({
           aria-label="Minimum trade size"
           value={kind.least}
           onChange={(event) => onKind({ ...kind, least: Number(event.target.value) })}
-          className={`h-[26px] cursor-pointer appearance-none rounded-[6px] border pl-2 pr-5 text-[11.5px] font-semibold tabular-nums transition-colors [color-scheme:dark] ${
+          className={`h-[26px] cursor-pointer appearance-none rounded-[6px] border pl-2 pr-5 text-[12px] font-semibold tabular-nums transition-colors [color-scheme:dark] ${
             kind.least
               ? "border-accent/55 bg-[#2b070c] text-white hover:border-accent"
               : "border-white/10 bg-white/[0.04] text-white/70 hover:border-white/25 hover:text-white"
@@ -110,7 +110,7 @@ export function Kinds({
             ? "Show all trades"
             : "Show only trades caught masking or spoofing another terminal"
         }
-        className={`inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-[6px] border px-2 text-[11.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+        className={`inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-[6px] border px-2 text-[12px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
           maskedActive
             ? "border-[#fbbf24] bg-[#fbbf24] text-[#09090b]"
             : "border-white/12 bg-transparent text-white/65 hover:border-[#fbbf24]/45 hover:bg-[#fbbf24]/[0.08] hover:text-[#fde68a]"
@@ -258,7 +258,7 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
               type="button"
               onClick={() => onWho(null)}
               aria-label={`Clear wallet filter for ${short(who, 4)}`}
-              className="inline-flex h-6 items-center gap-1 rounded-[5px] border border-white/15 bg-white/[0.04] px-2 text-[11.5px] font-semibold text-white/75 transition-colors hover:border-blood hover:bg-blood hover:text-white"
+              className="inline-flex h-6 items-center gap-1 rounded-[5px] border border-white/15 bg-white/[0.04] px-2 text-[12px] font-semibold text-white/75 transition-colors hover:border-blood hover:bg-blood hover:text-white"
             >
               <X size={11} weight="bold" aria-hidden />
               <span>Clear</span>

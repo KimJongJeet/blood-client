@@ -72,22 +72,22 @@ export const STEPS: RoadStep[] = [
   },
   {
     name: "RPC + Geyser",
-    says: "48 native Rust RPCs live at https://rpc.bloodclient.app (0.01–0.04 ms hot, 0.37 ms 500-token whale, GPAv2 cursor, getTokenLargestAccounts, getTipFloor, 100-item batch / 2 MiB, real getBlock(full), zstd, GET /v1/*, BTAP v2 early WS, multiplexed bloodStateSubscribe) + Wave B blood-edge/ Push-Edge.",
+    says: "70+ native Rust JSON-RPC methods live at https://rpc.bloodclient.app (0.01–0.04 ms hot, 0.37 ms 500-token whale, finalized commitment, non-truncating GPAv2, getTokenLargestAccounts, getTipFloor, per-IP rate limits, zstd, GET /v1/*, BTAP v2 early WS, multiplexed bloodStateSubscribe) + Wave B blood-edge/ Push-Edge.",
     done: true,
   },
   {
     name: "Jito + Forensics",
-    says: "AMS→FRA H2 Jito + BAM Direct Bundle Ingest, zero-hop TipFloorOracle, Blood Turbo auto-tip select! racing, 1-click MEV Shield, and 0-RPC cluster X-Ray.",
+    says: "AMS→FRA H2 Jito + BAM Direct Bundle Ingest, zero-hop TipFloorOracle, Blood Turbo auto-tip select! racing, 1-click MEV Shield, and Blood-first cluster X-Ray.",
     done: true,
   },
   {
-    name: "Turbine & gRPC",
-    says: "Wave 3 shipped: native Turbine TVU push socket, live Yellowstone Dragon's Mouth gRPC at https://grpc.bloodclient.app:443, RocksDB GPAv2 + getTokenLargestAccounts secondary indexes, Jito BAM DBI, and TipFloorOracle.",
+    name: "gRPC & Indexes",
+    says: "Wave 3 shipped: live Yellowstone Dragon's Mouth gRPC at https://grpc.bloodclient.app:443, RocksDB GPAv2 + getTokenLargestAccounts secondary indexes, Jito BAM DBI, and TipFloorOracle (shred ingress currently repair-driven on unstaked nodes; staked Turbine next).",
     done: true,
   },
   {
-    name: "Full Replay & Vote",
-    says: "Wave 4 primitives shipped (Firedancer protosol 62/62 + 4/4 official .fix conformance, 2026 crypto syscalls & precompiles, pure-Blood BLS12-381 RFC 9380 + Alpenglow Votor verifier); live mainnet Tower/Votor voting next.",
+    name: "Turbine, Replay & Vote",
+    says: "Wave 4 primitives built & tested (Firedancer protosol 62/62 + 4/4 official .fix conformance, 2026 crypto syscalls & precompiles, pure-Blood BLS12-381 RFC 9380 + Alpenglow Votor verifier); staked Turbine reception, full mainnet 1.25B-account BankHash replay, and live Tower/Votor voting next.",
     done: false,
   },
 ];
@@ -96,18 +96,18 @@ export const ROADMAP_METRICS: readonly RoadmapMetric[] = [
   {
     label: "Core Milestones Live",
     value: "8 / 9",
-    sub: "Waves 1–4 shipped · Mainnet voting next",
+    sub: "gRPC & 70+ RPC live · Staked Turbine & full replay next",
     tone: "up",
   },
   {
     label: "Blood RPC + gRPC",
-    value: "48 Rust · 7 WS · gRPC",
+    value: "70+ Rust · 7 WS · gRPC",
     sub: "rpc.bloodclient.app · grpc.bloodclient.app:443",
     tone: "accent",
   },
   {
     label: "DDR5 + NVMe State",
-    value: "60 GiB · 1.25B+",
+    value: "60 GiB · Snapshot NVMe",
     sub: "48 GiB HyperClockCache + 6 GiB HotAccountCache",
     tone: "bone",
   },
@@ -225,11 +225,11 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "Pure-Blood sBPF Runtime, LtHash & Local Simulation",
         status: "shipped",
         summary:
-          "In-process sBPF virtual machine implementing Solana syscall dispatch, compute-unit metering, Wave 1 LtHash lattice primitives (svm/lthash.blood), zero-copy BSHM v3 shared-memory ingestion (svm/shm_reader.blood), and deterministic local transaction simulation directly against verified block state.",
+          "In-process sBPF virtual machine implementing Solana syscall dispatch, compute-unit metering, Wave 1 LtHash lattice primitives (svm/lthash.blood), zero-copy BSHM v3 shared-memory ingestion (svm/shm_reader.blood), and deterministic local transaction simulation against verified venue state (falling back externally for unexecuted accounts).",
         specs: [
           "In-process sBPF VM + CU metering",
           "svm/lthash.blood + BSHM v3 reader",
-          "0-RPC local simulation",
+          "Blood-first local simulation",
         ],
         subsystems: [
           "svm/machine.blood",
@@ -241,12 +241,12 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "l3-nvme-state",
-        title: "Level 3 Full-Chain RocksDB NVMe & 60 GiB DDR5 Cache",
+        title: "Level 3 Snapshot-Bootstrapped RocksDB NVMe & 60 GiB DDR5 Cache",
         status: "shipped",
         summary:
-          "Full-chain snapshot AppendVec ingestion paired with live verified-block mutation indexing 1.25B mainnet accounts, 771M SPL tokens, and 58M+ signatures on dual-CCD Ryzen 9 7950X isolation under a bounded 2 GiB WAL cap, accelerated by 60 GiB DDR5 RAM (48 GiB RocksDB HyperClockCache + 6 GiB 64-shard HotAccountCache + 1M MintDecimalsCache + OwnerTokenIndex), Rayon QD=16 batched_multi_get_cf_opt, and zero-DOM streaming JSON + in-Rust zstd (500-token whale warm in 0.37 ms).",
+          "Snapshot AppendVec ingestion paired with live verified-block indexing for executed venues on dual-CCD Ryzen 9 7950X isolation under a bounded 2 GiB WAL cap, accelerated by 60 GiB DDR5 RAM (48 GiB RocksDB HyperClockCache + 6 GiB 64-shard HotAccountCache + 1M MintDecimalsCache + OwnerTokenIndex), Rayon QD=16 batched_multi_get_cf_opt, and zero-DOM streaming JSON + in-Rust zstd (500-token whale warm in 0.37 ms). Unexecuted cold account mutations fall back cleanly rather than claiming full mainnet BankHash replay.",
         specs: [
-          "1.25B accounts · 771M SPL tokens",
+          "Snapshot AppendVec NVMe + live venue index",
           "60 GiB DDR5 (48 GiB HyperClockCache + 6 GiB HotAccountCache)",
           "1M MintDecimals + OwnerTokenIndex",
           "Zero-DOM JSON + zstd (0.37 ms whale)",
@@ -259,14 +259,14 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "blood-rpc-geyser",
-        title: "Wave A + Waves 1–3 Blood RPC 2.0 (48 Methods), Yellowstone gRPC & BTAP v2 (Shipped)",
+        title: "Wave A + Waves 1–3 Blood RPC 2.0 (70+ Methods), Yellowstone gRPC & BTAP v2 (Shipped)",
         status: "shipped",
         summary:
-          "Live on Amsterdam bare-metal NVMe at https://rpc.bloodclient.app (state/src/rpc.rs), wss://rpc.bloodclient.app/ws (state/src/ws.rs), and https://grpc.bloodclient.app:443 (state/src/grpc.rs) behind Caddy HTTP/3 QUIC + HTTP/2 h2c (BBR + fq + initcwnd 32): 48 native Rust RPC methods including Wave 1 zero-index standard RPCs, Wave 3 RocksDB secondary-indexed getProgramAccounts / getProgramAccountsV2 (GPAv2 cursor pagination) + getTokenLargestAccounts + zero-hop TipFloorOracle (getTipFloor & GET /v1/tip-floor), 100-item batches / 2 MiB body cap, real getBlock(full) NVMe tx hydration, zero-hop FeeOracle, shred-level BTAP v2 (?early=1 -> processed WS commitment), multiplexed JSON-RPC + bloodStateSubscribe, idempotent GET /v1/* + GET /rpc?m=..., and zero-preflight text/plain browser RPC.",
+          "Live on Amsterdam bare-metal NVMe at https://rpc.bloodclient.app (state/src/rpc.rs), wss://rpc.bloodclient.app/ws (state/src/ws.rs), and https://grpc.bloodclient.app:443 (state/src/grpc.rs) behind Caddy HTTP/3 QUIC + HTTP/2 h2c (BBR + fq + initcwnd 32): 70+ native Rust Solana JSON-RPC methods with finalized commitment support, per-IP rate limiting (429 / -32005), non-truncating getProgramAccounts (-32005 -> getProgramAccountsV2 cursor pagination), getTokenLargestAccounts, zero-hop TipFloorOracle (getTipFloor & GET /v1/tip-floor), honest execution-status & balance semantics (no fake err: null or stale balances), 100-item batches / 2 MiB body cap, real getBlock(full) NVMe tx hydration, zero-hop FeeOracle, shred-level BTAP v2 (?early=1 -> processed WS commitment), multiplexed JSON-RPC + bloodStateSubscribe, idempotent GET /v1/* + GET /rpc?m=..., and zero-preflight text/plain browser RPC.",
         specs: [
-          "48 native Rust RPCs · 100-item batch / 2 MiB",
+          "70+ native Rust RPCs · 100-item batch / 2 MiB",
           "Yellowstone gRPC live at grpc.bloodclient.app:443",
-          "GPAv2 + getTokenLargestAccounts + TipFloorOracle",
+          "Non-truncating GPAv2 + Top-20 + TipFloorOracle",
           "Multiplexed WS RPC + bloodStateSubscribe + GET /v1/*",
         ],
         subsystems: ["state/src/rpc.rs", "state/src/grpc.rs", "state/src/ws.rs", "web/src/lib/blood-socket.ts", "edge/"],
@@ -285,7 +285,7 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
           "AMS→FRA H2 keep-alive Jito relay",
           "Blood Turbo auto-tip select! racing",
           "1–5 tx sequential simulateBundle",
-          "bundleOnly: true & 0-RPC dry-run",
+          "bundleOnly: true & local dry-run",
         ],
         subsystems: ["state/src/jito.rs", "web/src/lib/mev-shield.ts", "web/src/app/api/send/route.ts"],
         links: [
@@ -298,18 +298,18 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
   {
     id: "phase-03",
     code: "Phase 03",
-    title: "Zero-RPC Market Intelligence & Terminal",
+    title: "Blood-First Market Intelligence & Terminal",
     status: "shipped",
     summary:
-      "Real-time token discovery, OHLCV candles, cluster forensics, wallet X-Ray analytics, and head-to-head RPC benchmarking with zero external data dependencies.",
+      "Real-time token discovery, OHLCV candles, cluster forensics, wallet X-Ray analytics, and head-to-head RPC benchmarking backed primarily by verified local blocks and NVMe state, falling back externally only for pre-boot metadata or unexecuted state.",
     deliverables: [
       {
         id: "zero-jupiter-screener",
-        title: "Zero-Jupiter Screener, Candles & Token Search",
+        title: "Blood-First Screener, Candles & Token Search",
         status: "shipped",
         summary:
-          "Live DEX pair indexing, multi-interval OHLCV candle synthesis, and sub-millisecond token search backed purely by verified local blocks and attested with X-Blood-Jupiter-Calls: 0.",
-        specs: ["X-Blood-Jupiter-Calls: 0", "Local OHLCV candle engine", "Instant mint + symbol search"],
+          "Live DEX pair indexing, multi-interval OHLCV candle synthesis, and sub-millisecond token search backed first by verified local blocks (attested with X-Blood-Jupiter-Calls: 0 on local hits, with pre-boot metadata/search fallback only on cold misses).",
+        specs: ["X-Blood-Jupiter-Calls: 0 on local hits", "Local OHLCV candle engine", "Instant mint + symbol search"],
         subsystems: ["web/src/app/api/candles/[mint]/route.ts", "web/src/app/api/tokens/search/route.ts"],
         links: [
           { label: "Docs: Forensics", href: "/docs/forensics", kind: "docs" },
@@ -321,7 +321,7 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "On-Chain Forensics, Bundle Clustering & Spoof Unmasking",
         status: "shipped",
         summary:
-          "Multi-hop funding ancestry traversal, block-0 and stealth sniper cluster graph construction, deployer provenance tracking, and terminal spoof-mask detection computed directly on local NVMe state.",
+          "Multi-hop funding ancestry traversal, block-0 and stealth sniper cluster graph construction, deployer provenance tracking, and terminal spoof-mask detection computed first on local Blood SVM & NVMe state (with upstream fallback only when local history misses).",
         specs: ["Multi-hop funder ancestry", "Block-0 & stealth clusters", "Terminal mask unmasking"],
         subsystems: ["svm/funder.blood", "svm/origin.blood", "web/src/lib/forensics-read.ts"],
         links: [
@@ -331,12 +331,12 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "wallet-xray-benchmark",
-        title: "0-RPC Wallet X-Ray, Live Tracker Dock & Direct RPC Benchmark",
+        title: "Blood-First Wallet X-Ray, Live Tracker Dock & Direct RPC Benchmark",
         status: "shipped",
         summary:
-          "Instant portfolio inspection and realized PnL breakdown, wss://rpc.bloodclient.app/ws Geyser-backed live wallet alert dock, and reproducible browser-to-bare-metal RPC latency benchmark hitting https://rpc.bloodclient.app direct Rust JSON-RPC 2.0 (state/src/rpc.rs) with live server compute and automatic Anycast Edge PoP telemetry.",
+          "Instant portfolio inspection and realized PnL breakdown (falling back externally only for stale or unexecuted balances), wss://rpc.bloodclient.app/ws Geyser-backed live wallet alert dock, and reproducible browser-to-bare-metal RPC latency benchmark hitting https://rpc.bloodclient.app direct Rust JSON-RPC 2.0 (state/src/rpc.rs) with live server compute and automatic Anycast Edge PoP telemetry.",
         specs: [
-          "0-RPC wallet X-Ray",
+          "Blood-first wallet X-Ray",
           "wss://rpc.bloodclient.app/ws tracker dock",
           "Direct https://rpc.bloodclient.app benchmark",
           "Live server & Anycast Edge PoP telemetry",
@@ -359,14 +359,14 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
     title: "Wave 3–4 Streaming, Conformance, Alpenglow & Global Edge",
     status: "active",
     summary:
-      "Wave 3 Yellowstone Dragon's Mouth gRPC, GPAv2 + getTokenLargestAccounts indexes, Jito BAM DBI, TipFloorOracle, and native Turbine TVU ingress are live in Amsterdam; Wave 4 Firedancer protosol conformance (62/62 + 4/4 official .fix), 2026 crypto syscalls/precompiles, and pure-Blood BLS12-381 Alpenglow Votor are built and tested, paving the final mile to live mainnet voting.",
+      "Wave 3 Yellowstone Dragon's Mouth gRPC, GPAv2 + getTokenLargestAccounts indexes, Jito BAM DBI, and TipFloorOracle are live in Amsterdam; GF(2^8) RS FEC + 4-thread Verify Tiles + BSHM v3 run live while staked Turbine tree reception, full mainnet 1.25B-account BankHash replay, and live Tower/Votor voting remain active engineering milestones.",
     deliverables: [
       {
         id: "wave3-yellowstone-gpav2-bexe",
         title: "Wave 3: Yellowstone Dragon's Mouth gRPC, GPAv2 Indexes, TipFloorOracle & Jito BAM DBI (Shipped)",
         status: "shipped",
         summary:
-          "Live native HTTP/2 h2c Yellowstone Dragon's Mouth gRPC (tonic/prost, zero protoc) at https://grpc.bloodclient.app:443 (Caddy TLS -> /run/bloodclient/grpc.sock) serving bidi Subscribe + unary GetSlot/Ping/GetLatestBlockhash/GetBlockHeight/IsBlockhashValid/GetVersion, backed by RocksDB secondary indexes CF_PROGRAM_ACCOUNTS (getProgramAccounts & GPAv2 cursor pagination) and CF_MINT_HOLDERS (O(20) getTokenLargestAccounts), Jito BAM Direct Bundle Ingest parallel fanout (amsterdam.mainnet.bam.jito.wtf), and zero-hop in-process TipFloorOracle (getTipFloor + GET /v1/tip-floor).",
+          "Live native HTTP/2 h2c Yellowstone Dragon's Mouth gRPC (tonic/prost, zero protoc) at https://grpc.bloodclient.app:443 (Caddy TLS -> /run/bloodclient/grpc.sock) serving bidi Subscribe + unary GetSlot/Ping/GetLatestBlockhash/GetBlockHeight/IsBlockhashValid/GetVersion, backed by RocksDB secondary indexes CF_PROGRAM_ACCOUNTS (non-truncating getProgramAccounts & GPAv2 cursor pagination) and CF_MINT_HOLDERS (O(20) getTokenLargestAccounts), Jito BAM Direct Bundle Ingest parallel fanout (amsterdam.mainnet.bam.jito.wtf), and zero-hop in-process TipFloorOracle (getTipFloor + GET /v1/tip-floor).",
         specs: [
           "Live https://grpc.bloodclient.app:443 (Yellowstone gRPC)",
           "CF_PROGRAM_ACCOUNTS GPAv2 + CF_MINT_HOLDERS top-20",
@@ -381,28 +381,28 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "native-turbine",
-        title: "Wave 2–3: Native Turbine TVU, GF(2^8) RS FEC & 4-Tile Mid-Slot Verify (Shipped)",
-        status: "shipped",
+        title: "Wave 2–3: GF(2^8) RS FEC, 4-Tile Verify & Staked Turbine Reception (Active)",
+        status: "active",
         summary:
-          "Live on Amsterdam bare metal: native TVU UDP ingress (TVU_PORT=8002, CRDS SOCKET_TVU advertised), pure-Blood GF(2^8) (poly 0x11d) Reed-Solomon 32+32 coding-shred erasure recovery, 4-thread mid-slot Ed25519 Verify Tiles (69.5% zero-stall mid-slot pre-verify hit rate live), and zero-copy /dev/shm BSHM v3 SPMC streaming into blood-state and svm.",
+          "Pure-Blood GF(2^8) (poly 0x11d) Reed-Solomon 32+32 coding-shred erasure recovery, 4-thread mid-slot Ed25519 Verify Tiles, and zero-copy /dev/shm BSHM v3 SPMC streaming run live on Amsterdam bare metal (0 external RPC in node/). The TVU UDP socket (TVU_PORT=8002) and CRDS advertisement are wired, while live mainnet Turbine tree reception requires delegated validator stake (unstaked nodes currently ingest blocks via P2P repair).",
         specs: [
-          "Native TVU_PORT=8002 + GF(2^8) RS 32+32 FEC",
-          "4-thread mid-slot Verify Tiles (69.5% pre-verify hit)",
+          "GF(2^8) RS 32+32 FEC + 4-thread Verify Tiles live",
           "/dev/shm BSHM v3 SPMC ring (<50 us IPC)",
+          "TVU_PORT=8002 wired · staked Turbine tree reception next",
         ],
         subsystems: ["node/fec.blood", "node/verify_pool.blood", "node/shm_ring.blood", "node/contact.blood"],
         links: [{ label: "Foundation: Repair", href: "/docs/repair", kind: "docs" }],
       },
       {
         id: "bankhash-lthash-replay",
-        title: "Wave 4: Firedancer Protosol Conformance (62/62), 2026 Syscalls & Precompiles (Active)",
+        title: "Wave 4: Firedancer Protosol Conformance (62/62) & Full Mainnet BankHash Replay (Active)",
         status: "active",
         summary:
-          "Zero-dependency Firedancer protosol conformance harness (svm/conformance/) passes 62/62 golden vectors and 4/4 live official firedancer-io/test-vectors .fix fixtures bit-for-bit across ELF loading, VM validation, interpreter, and syscalls — joined by pure-Blood 2026 syscalls (sol_secp256k1_recover, sol_poseidon 12 widths, sol_alt_bn128 pairing/compression, sol_get_epoch_stake), native Ed25519/Secp256k1/Secp256r1 (SIMD-0075) precompiles, native BPFLoaderUpgradeable, and strict ALT checks; continuous full-block BankHash/LtHash consensus root replay is next.",
+          "Zero-dependency Firedancer protosol conformance harness (svm/conformance/) passes 62/62 golden vectors and 4/4 live official firedancer-io/test-vectors .fix fixtures bit-for-bit across ELF loading, VM validation, interpreter, and syscalls — joined by pure-Blood 2026 syscalls (sol_secp256k1_recover, sol_poseidon 12 widths, sol_alt_bn128 pairing/compression, sol_get_epoch_stake), native Ed25519/Secp256k1/Secp256r1 (SIMD-0075) precompiles, native BPFLoaderUpgradeable, and strict ALT checks. Continuous full-mainnet 1.25B-account BankHash/LtHash consensus root replay is NOT yet live and remains actively in progress.",
         specs: [
           "Firedancer protosol: 62/62 golden + 4/4 official .fix",
           "secp256k1_recover, Poseidon, BN254 alt_bn128, Secp256r1",
-          "Native BPFLoaderUpgradeable & strict ALT checks",
+          "Full 1.25B-account mainnet BankHash replay in progress",
         ],
         subsystems: ["svm/conformance/", "svm/crypto_ext.blood", "svm/precompiles.blood", "svm/lthash.blood"],
         links: [{ label: "Foundation: SVM & State", href: "/docs/svm-state", kind: "docs" }],

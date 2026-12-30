@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import * as nodeModule from "node:module";
+import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   annotateSbpfDisassembly,
+  countSbpfInstructions,
   findPresetById,
   matchPreverifiedSource,
   murmur3SyscallHash,
@@ -14,6 +18,44 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = resolve(__dirname, "..");
+
+interface ResolveHookResult {
+  url: string;
+  shortCircuit?: boolean;
+}
+
+type RegisterHooksFn = (hooks: {
+  resolve?: (
+    specifier: string,
+    context: unknown,
+    nextResolve: (specifier: string, context?: unknown) => ResolveHookResult,
+  ) => ResolveHookResult;
+}) => void;
+
+const registerHooks = (nodeModule as unknown as { registerHooks?: RegisterHooksFn }).registerHooks;
+registerHooks?.({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "server-only") {
+      return { url: "data:text/javascript,export default {};", shortCircuit: true };
+    }
+    if (specifier.startsWith("@/")) {
+      const base = resolve(WEB_ROOT, "src", specifier.slice(2));
+      for (const candidate of [`${base}.ts`, `${base}.tsx`, base]) {
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true };
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  GET: studioGet,
+  OFFLINE_COMPILER_NOTICE,
+  POST: studioPost,
+  resolveStudioEndpoint,
+} = await import("../src/app/api/studio/[action]/route.ts");
 
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 const PRIVATE_HOST_RE = /\bfly\.dev\b|\bflycast\b|\.[a-z0-9-]+\.internal\b/i;
@@ -88,15 +130,17 @@ test("STUDIO_PRESETS provides all 6 iconic Blood 0.0.23 presets with valid sBPF 
       `${preset.id} rent-exempt lamports must match Solana formula`,
     );
 
-    // Verify Blood SVM execution metrics and CU benchmark ordering
+    // Verify Blood SVM execution metrics and real disassembled instruction count
     const run = preset.preverified.svmRun;
     assert.equal(run.ok, true, `${preset.id} pre-verified SVM run must succeed`);
     assert.equal(run.returnCode, 0, `${preset.id} SVM return code must be 0`);
     assert.ok(run.computeUnits > 0 && run.computeUnits < 10_000, `${preset.id} must record realistic Blood SVM CU`);
     assert.ok(run.logs.some((l) => l.includes("consumed")), `${preset.id} must include real Solana CU log line`);
-    assert.ok(run.cuBenchmark.blood < run.cuBenchmark.pinocchio, `${preset.id} Blood CU must beat Pinocchio`);
-    assert.ok(run.cuBenchmark.pinocchio < run.cuBenchmark.anchor, `${preset.id} Pinocchio CU must beat Anchor`);
     assert.ok(run.accountDelta.length >= 1, `${preset.id} must report concrete account delta`);
+    assert.ok(
+      countSbpfInstructions(preset.preverified.disassembly) > 0,
+      `${preset.id} must count real sBPF v3 instructions from disassembly`,
+    );
 
     // Match lookup by normalized safe source
     const matched = matchPreverifiedSource(preset.safeSource.replace(/\n/g, "\r\n"));
@@ -216,24 +260,179 @@ test("Security & contract presets provide clean exploit toggles with verbatim Bl
 });
 
 // ---------------------------------------------------------------------------
-// 4. Studio API Route Sandbox Validation & Fallback Architecture
+// 4. Studio API Route Sandbox Validation, Endpoint Proxying & Honest Mode Status
 // ---------------------------------------------------------------------------
 
-test("Studio API route enforces sandbox rules, proxies STUDIO_COMPILER_URL, and falls back to pre-verified presets", () => {
+test("Studio API route enforces sandbox rules, supports subpath STUDIO_COMPILER_URL, and honestly distinguishes preset_preview vs live_sandboxed", async () => {
   const routeSrc = readWebFile("src/app/api/studio/[action]/route.ts");
 
   assert.ok(routeSrc.includes("STUDIO_COMPILER_URL"), "route.ts must support STUDIO_COMPILER_URL proxying");
   assert.ok(routeSrc.includes("MAX_STUDIO_SOURCE_BYTES = 32 * 1024"), "route.ts must enforce 32 KB source limit");
   assert.ok(routeSrc.includes("allow_ffi"), "route.ts must block allow_ffi escalation");
-  assert.ok(routeSrc.includes("matchPreverifiedSource"), "route.ts must provide instant pre-verified fallback");
+  assert.ok(routeSrc.includes("matchPreverifiedSource"), "route.ts must provide preset preview fallback");
   assert.ok(routeSrc.includes("backend_offline: true"), "route.ts must report clear offline status for custom edits");
+  assert.ok(routeSrc.includes('"preset_preview"'), "route.ts must emit honest preset_preview mode");
+  assert.ok(routeSrc.includes('"live_sandboxed"'), "route.ts must emit live_sandboxed mode");
+
+  assert.equal(
+    resolveStudioEndpoint("https://studio.bloodclient.app/", "compile"),
+    "https://studio.bloodclient.app/compile",
+  );
+  assert.equal(
+    resolveStudioEndpoint("https://rpc.bloodclient.app/studio-api/", "health"),
+    "https://rpc.bloodclient.app/studio-api/health",
+  );
+
+  const prevUrl = process.env.STUDIO_COMPILER_URL;
+  try {
+    // Offline (no STUDIO_COMPILER_URL): must return mode: "preset_preview" and compilerConnected: false
+    delete process.env.STUDIO_COMPILER_URL;
+
+    const healthOffline = await studioGet(
+      new Request("http://localhost/api/studio/health"),
+      { params: Promise.resolve({ action: "health" }) },
+    );
+    assert.equal(healthOffline.status, 200);
+    const healthOfflineJson = await healthOffline.json();
+    assert.equal(healthOfflineJson.mode, "preset_preview");
+    assert.equal(healthOfflineJson.compilerConnected, false);
+    assert.equal(healthOfflineJson.sandboxed, false);
+
+    const compilePresetOffline = await studioPost(
+      new Request("http://localhost/api/studio/compile", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source: STUDIO_PRESETS[0].safeSource }),
+      }),
+      { params: Promise.resolve({ action: "compile" }) },
+    );
+    assert.equal(compilePresetOffline.status, 200);
+    const compilePresetJson = await compilePresetOffline.json();
+    assert.equal(compilePresetJson.mode, "preset_preview");
+    assert.equal(compilePresetJson.compilerConnected, false);
+    assert.equal(compilePresetJson.sandboxed, false);
+    assert.equal(compilePresetJson.notice, OFFLINE_COMPILER_NOTICE);
+
+    // Custom edit when offline must fail with 503 + honest notice
+    const customOffline = await studioPost(
+      new Request("http://localhost/api/studio/compile", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          source: 'namespace studio\n@export("entrypoint")\npub fn entrypoint(x: u64) -> u64 { x + 1 }\npub fn main() {}\n',
+        }),
+      }),
+      { params: Promise.resolve({ action: "compile" }) },
+    );
+    assert.equal(customOffline.status, 503);
+    const customOfflineJson = await customOffline.json();
+    assert.equal(customOfflineJson.backend_offline, true);
+    assert.equal(customOfflineJson.compilerConnected, false);
+    assert.equal(customOfflineJson.mode, "preset_preview");
+
+    // Live connected compiler mock (subpath /studio-api) -> mode: "live_sandboxed", sandboxed: true, compilerConnected: true
+    const server = createServer((req, res) => {
+      if (req.url === "/studio-api/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            service: "blood-studio",
+            bwrap_available: true,
+            bwrap_enabled: true,
+            sandboxed: true,
+            mode: "live_sandboxed",
+          }),
+        );
+        return;
+      }
+      if (req.url === "/studio-api/compile") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            elapsed_ms: 412,
+            cache_hit: false,
+            mode: "live_sandboxed",
+            sandboxed: true,
+            elf_size_bytes: 632,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/studio-api/check") {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            code: "SANDBOX_UNAVAILABLE",
+            error: "SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is required; refusing unsandboxed execution",
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      process.env.STUDIO_COMPILER_URL = `http://127.0.0.1:${port}/studio-api`;
+
+      const healthLive = await studioGet(
+        new Request("http://localhost/api/studio/health"),
+        { params: Promise.resolve({ action: "health" }) },
+      );
+      const healthLiveJson = await healthLive.json();
+      assert.equal(healthLiveJson.mode, "live_sandboxed");
+      assert.equal(healthLiveJson.sandboxed, true);
+      assert.equal(healthLiveJson.compilerConnected, true);
+
+      const compileLive = await studioPost(
+        new Request("http://localhost/api/studio/compile", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            source: 'namespace studio\n@export("entrypoint")\npub fn entrypoint(x: u64) -> u64 { x + 7 }\npub fn main() {}\n',
+          }),
+        }),
+        { params: Promise.resolve({ action: "compile" }) },
+      );
+      assert.equal(compileLive.status, 200);
+      const compileLiveJson = await compileLive.json();
+      assert.equal(compileLiveJson.mode, "live_sandboxed");
+      assert.equal(compileLiveJson.sandboxed, true);
+      assert.equal(compileLiveJson.compilerConnected, true);
+
+      // Fail-closed upstream 503 SANDBOX_UNAVAILABLE must propagate honestly as 503 (never fall back silently)
+      const sandboxDenied = await studioPost(
+        new Request("http://localhost/api/studio/check", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ source: STUDIO_PRESETS[0].safeSource }),
+        }),
+        { params: Promise.resolve({ action: "check" }) },
+      );
+      assert.equal(sandboxDenied.status, 503);
+      const sandboxDeniedJson = await sandboxDenied.json();
+      assert.equal(sandboxDeniedJson.code, "SANDBOX_UNAVAILABLE");
+      assert.equal(sandboxDeniedJson.sandboxed, false);
+      assert.equal(sandboxDeniedJson.mode, "sandbox_unavailable");
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  } finally {
+    if (prevUrl === undefined) delete process.env.STUDIO_COMPILER_URL;
+    else process.env.STUDIO_COMPILER_URL = prevUrl;
+  }
 });
 
 // ---------------------------------------------------------------------------
-// 5. Strict Visual Hygiene: Zero Emojis, Zero Decorative Pills, Zero IPv4 Leaks
+// 5. Zero Invented Anchor/26.5x Claims, >=12px Typography & Strict Visual Hygiene
 // ---------------------------------------------------------------------------
 
-test("Studio UI & API files contain zero emojis, zero decorative pill badges, zero IPv4 leaks, and zero private hostnames", () => {
+test("Studio UI, presets, and API contain zero 26.5x/Anchor comparison claims, >=12px text, honest mode labels, zero emojis, zero decorative pills, and zero IPv4 leaks", () => {
   const studioFiles = [
     "src/app/studio/page.tsx",
     "src/components/studio/StudioClient.tsx",
@@ -264,15 +463,52 @@ test("Studio UI & API files contain zero emojis, zero decorative pill badges, ze
       [],
       `${rel} must not leak IPv4 addresses (found: ${ips.join(", ")})`,
     );
+
+    assert.doesNotMatch(
+      src,
+      /26\.5x|Anchor|Pinocchio|cuBenchmark|anchorSizeBytes|faster than|smaller than|leaner than/i,
+      `${rel} must not contain hardcoded 26.5x or invented Anchor/Pinocchio comparison claims`,
+    );
   }
 
-  // Ensure StudioClient.tsx contains zero decorative pill badges (`rounded-full` status/label chips)
+  // Also check Rust studio presets.rs has zero invented 26.5x / Anchor claims
+  const rustPresetsSrc = readFileSync(resolve(WEB_ROOT, "..", "studio", "src", "presets.rs"), "utf8");
+  assert.doesNotMatch(
+    rustPresetsSrc,
+    /26\.5x|Anchor|Pinocchio|faster than|smaller than|leaner than/i,
+    "studio/src/presets.rs must not contain hardcoded 26.5x or invented Anchor/Pinocchio comparison claims",
+  );
+
+  // Ensure StudioClient.tsx contains zero decorative pill badges, honest mode labels, and ALL font sizes >= 12px
   const uiSrc = readWebFile("src/components/studio/StudioClient.tsx");
   assert.doesNotMatch(
     uiSrc,
     /\brounded-full\b/,
     "StudioClient.tsx must not use decorative rounded-full pill badges or dot-status chips",
   );
+
+  const sub12pxSizes: string[] = [];
+  for (const m of uiSrc.matchAll(/\btext-\[(\d+(?:\.\d+)?)px\]/g)) {
+    const px = Number(m[1]);
+    if (px < 12) sub12pxSizes.push(m[0]);
+  }
+  assert.deepEqual(
+    sub12pxSizes,
+    [],
+    `StudioClient.tsx must keep ALL text >= 12px (found: ${sub12pxSizes.join(", ")})`,
+  );
+  assert.doesNotMatch(
+    uiSrc,
+    /\btext-(?:2xs|3xs)\b/,
+    "StudioClient.tsx must not use sub-12px font size utility tokens",
+  );
+
+  assert.ok(
+    uiSrc.includes(OFFLINE_COMPILER_NOTICE),
+    "StudioClient.tsx must display the exact honest offline compiler notice",
+  );
+  assert.ok(uiSrc.includes("preset_preview"), "StudioClient.tsx must support preset_preview labeling");
+  assert.ok(uiSrc.includes("live_sandboxed"), "StudioClient.tsx must support live_sandboxed labeling");
   assert.ok(uiSrc.includes("Inject Exploit"), "StudioClient.tsx must render 1-click Inject Exploit toggle");
   assert.ok(uiSrc.includes("Download .so"), "StudioClient.tsx must render .so binary download button");
   assert.ok(uiSrc.includes("Blood SVM Execution"), "StudioClient.tsx must render Pane 4 Blood SVM Execution panel");

@@ -362,7 +362,7 @@ export function TokenIntelRail({
             href={elsewhere("address", mint)}
             target="_blank"
             rel="noreferrer nofollow"
-            className="inline-flex items-center gap-0.5 whitespace-nowrap text-[11.5px] text-white/65 transition-colors hover:text-white"
+            className="inline-flex items-center gap-0.5 whitespace-nowrap text-[12px] text-white/65 transition-colors hover:text-white"
           >
             On-chain <ArrowUpRight size={12} weight="bold" />
           </a>
@@ -535,7 +535,7 @@ export function TokenIntelRail({
               </ul>
 
               {(cleanSummary.length > 0 || transferFeePct !== null) && (
-                <p className="truncate pt-1 text-[11.5px] leading-tight text-white/65">
+                <p className="truncate pt-1 text-[12px] leading-tight text-white/65">
                   {cleanSummary.join(" · ")}
                   {transferFeePct !== null && (
                     <>
@@ -665,7 +665,7 @@ function MatrixCell({
 }) {
   return (
     <div title={title} className="flex min-w-0 flex-col items-center bg-panel px-2 py-1 text-center">
-      <dt className="inline-flex max-w-full items-center justify-center gap-1 text-[10.5px] leading-none text-white/65">
+      <dt className="inline-flex max-w-full items-center justify-center gap-1 text-[12px] leading-none text-white/65">
         {icon}
         <span className="truncate">{label}</span>
       </dt>
@@ -674,7 +674,7 @@ function MatrixCell({
       </dd>
       {sub !== undefined && (
         <p
-          className={`mt-0.5 w-full truncate text-[10px] leading-none tabular-nums ${
+          className={`mt-0.5 w-full truncate text-[12px] leading-none tabular-nums ${
             sub === "-" ? "text-white/40" : subTone ?? "text-white/65"
           }`}
         >

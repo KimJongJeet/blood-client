@@ -157,7 +157,7 @@ export async function SvmAndState() {
           Blood Client separates network consensus ingestion, in-memory virtual machine execution, and full-chain disk persistence into three dedicated processes on the same bare-metal host. Every read, quote, priority fee estimate, and local transaction simulation traverses those three local tiers before an external Solana RPC endpoint is ever considered.
         </P>
         <Table
-          label="Three-tier zero-RPC data plane"
+          label="Three-tier Blood-first data plane"
           head={["Tier", "Backing Store", "Core Responsibilities", "Primary Internal Paths"]}
           named={[1, 2, 3]}
           widths="minmax(0,0.85fr) minmax(0,1fr) minmax(0,1.35fr) minmax(0,1fr)"

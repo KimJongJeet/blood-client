@@ -1,13 +1,13 @@
 import { ImageResponse } from "next/og";
 
-export const alt = "Blood Client — Every block. No RPC.";
+export const alt = "Blood Client — Direct P2P Solana Client & NVMe State";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
 const STATS = [
   { value: "0.01ms", label: "Hot RPC", accent: true },
   { value: "1.25B", label: "NVMe Accounts", accent: false },
-  { value: "0", label: "External RPC Calls", accent: false },
+  { value: "Blood-first", label: "NVMe + P2P State", accent: false },
 ] as const;
 
 export default function Image() {
@@ -171,7 +171,7 @@ export default function Image() {
                   }}
                 >
                   <span style={{ color: "#f7f4f3" }}>Every block.</span>
-                  <span style={{ color: "#d3202b" }}>No RPC.</span>
+                  <span style={{ color: "#d3202b" }}>Direct P2P.</span>
                 </div>
               </div>
 

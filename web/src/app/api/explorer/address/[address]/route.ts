@@ -90,11 +90,11 @@ function respondWithHeaders(
 }
 
 /**
- * 0-RPC Full Wallet X-Ray address inspection endpoint (wallet, mint, pool, or program).
+ * Blood-first Wallet X-Ray address inspection endpoint (wallet, mint, pool, or program).
  * Queries Blood SVM (funding graphs, positions, trade history, terminal anti-masking) and
- * Blood State NVMe (1.25B accounts, 771M SPL & Token-2022 holdings, 58M recent signatures) in parallel.
+ * Blood State NVMe (snapshot-indexed accounts, SPL & Token-2022 holdings, recent signatures) in parallel.
  * Uses Blood SVM account if fresh (`!stale`), else Blood State NVMe account if `known && sure && !stale`,
- * and only falls back to upstream RPC `getAccountInfo` when BOTH tiers lack a fresh sure entry.
+ * and falls back to upstream RPC `getAccountInfo` when BOTH tiers lack a fresh authoritative entry.
  */
 export async function GET(
   request: Request,

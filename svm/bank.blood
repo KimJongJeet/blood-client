@@ -2120,8 +2120,25 @@ pub fn Bank.spec_slot(b: Bank) -> Option<(u64, u64)> {
     }
 }
 
+/// Active speculative `(slot, parent, next_set, batches_applied)` if any.
+pub fn Bank.spec_progress(b: Bank) -> Option<(u64, u64, u32, u64)> {
+    match b.spec {
+        .Some(s) => .Some((s.slot, s.parent, s.next_set, s.batches_applied)),
+        .None => .None,
+    }
+}
+
+/// Canonical confirmed base slot beneath any active speculative overlay.
+pub fn Bank.spec_base_slot(b: Bank) -> u64 {
+    match b.spec {
+        .Some(s) => s.saved_slot,
+        .None => b.store.slot,
+    }
+}
+
 /// Opens a reversible `SpecSlot` overlay for `(slot, parent)` without mutating canonical confirmed history.
-/// If a different speculative slot was active, atomically rolls it back first and returns its `BSPEC` rollback frame.
+/// If a different speculative slot was active, atomically rolls it back first and returns its `BSPEC` rollback frame
+/// (only if at least one speculative delta batch had been published for the prior slot).
 pub fn Bank.spec_begin(mut b: Bank, slot: u64, parent: u64, time: u64, parent_hash: Key) -> Option<Vec<u8>> {
     let prior_rb: Option<Vec<u8>> = .None
     if b.spec is .Some(cur) {
@@ -2183,11 +2200,13 @@ pub fn Bank.spec_begin(mut b: Bank, slot: u64, parent: u64, time: u64, parent_ha
 
 /// Atomically rolls back the active `SpecSlot` overlay via `restore_bundle_orig`, restoring exact
 /// pre-spec account data, balances, owners, metadata, `Store` limits, `CLOCK`, and `Bank` fields.
-/// Returns the encoded `BSPEC` v1 `SpecRollback` frame if an overlay was active.
+/// Returns the encoded `BSPEC` v1 `SpecRollback` frame only when at least one `SpecDelta` batch
+/// was published for the overlay (preventing bogus rollback spam for slots with zero published deltas).
 pub fn Bank.spec_rollback(mut b: Bank, reason: u8) -> Option<Vec<u8>> {
     let .Some(spec) = b.spec.take() else { return .None }
     let slot = spec.slot
     let parent = spec.parent
+    let batches = spec.batches_applied
     let last_set = if spec.next_set > 0 { spec.next_set - 1 } else { 0u32 }
     restore_bundle_orig(mut b.store, move spec.orig)
     b.store.slot = spec.saved_slot
@@ -2199,6 +2218,7 @@ pub fn Bank.spec_rollback(mut b: Bank, reason: u8) -> Option<Vec<u8>> {
     if spec.saved_clock is .Some(clock_bytes) { b.store.set_sysvar(CLOCK, clock_bytes) }
     b.store.lthash = LtHash { limbs: spec.saved_lthash.limbs }
     b.store.track_lthash = spec.saved_track_lthash
+    if batches == 0 { return .None }
     .Some(encode_bspec_v1(BspecFrame {
         kind: BSPEC_KIND_ROLLBACK,
         slot,
@@ -2214,18 +2234,31 @@ pub fn Bank.spec_rollback(mut b: Bank, reason: u8) -> Option<Vec<u8>> {
 
 /// Reconciles an active `SpecSlot` overlay before executing a confirmed block `(confirmed_slot, confirmed_parent)`.
 /// Always restores the in-memory `Store` cleanly so the confirmed block never double-applies speculative writes;
-/// returns a `BSPEC` v1 `SpecRollback` frame whenever `(confirmed_slot, confirmed_parent)` mismatches the overlay.
+/// returns a `BSPEC` v1 `SpecRollback` frame only when published speculative deltas contradict the confirmed chain.
 pub fn Bank.spec_reconcile_confirmed(mut b: Bank, confirmed_slot: u64, confirmed_parent: u64) -> Option<Vec<u8>> {
-    let matched = match b.spec {
-        .Some(s) => s.slot == confirmed_slot && s.parent == confirmed_parent,
+    let (matched, reason) = match b.spec {
+        .Some(s) => {
+            if s.slot == confirmed_slot && s.parent == confirmed_parent {
+                (true, 0u8)
+            } else if s.slot > confirmed_slot && s.parent == confirmed_slot {
+                // Parent block confirmed while child slot overlay was open (SHM ahead of /pipe TCP).
+                // Unwind cleanly; only emit rollback if pre-parent deltas were already published.
+                (false, SPEC_ABORT_SUPERSEDED)
+            } else {
+                (false, SPEC_ABORT_FORK_MISMATCH)
+            }
+        },
         .None => return .None,
     }
-    let rb = b.spec_rollback(if matched { 0 } else { SPEC_ABORT_FORK_MISMATCH })
+    let rb = b.spec_rollback(reason)
     if matched { .None } else { rb }
 }
 
 /// Executes one contiguous `TAP_TYPE_EARLY_ENTRIES` FEC-set range `[from_set..=to_set]` on the reversible
 /// `SpecSlot` overlay within a strict per-batch time budget (`budget_ns`).
+/// Accepts `from_set == 0` (synthetic blocks without header marker) OR `from_set == 1` (live Solana mainnet
+/// SIMD-0385 blocks where FEC set 0 is the `BlockHeader` marker skipped by `extract_part_entries`) for the
+/// initial batch of a slot, then enforces strict contiguous progression (`from_set == spec.next_set`).
 /// Returns `(optional_prior_rollback, optional_delta_bspec_frame)`.
 pub fn Bank.spec_apply_entries(
     mut b: Bank,
@@ -2248,12 +2281,13 @@ pub fn Bank.spec_apply_entries(
         .None => true,
     }
     if need_begin {
-        if from_set != 0 { return (.None, .None) }
+        if from_set != 0 && from_set != 1 { return (.None, .None) }
         prior_rb = b.spec_begin(slot, parent, time, parent_hash)
     }
 
     let .Some(spec) = b.spec.take() else { return (move prior_rb, .None) }
-    if from_set != spec.next_set {
+    let first_batch_ok = spec.batches_applied == 0 && (from_set == 0 || from_set == 1)
+    if from_set != spec.next_set && !first_batch_ok {
         b.spec = .Some(move spec)
         return (move prior_rb, .None)
     }

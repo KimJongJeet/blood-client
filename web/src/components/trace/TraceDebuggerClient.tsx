@@ -42,6 +42,12 @@ import { count, short } from "@/lib/format";
 // === PURE TRACE HELPERS ===
 
 export type TraceStateMode = "Exact Pre-State" | "Tip-State Replay";
+export type TraceRawStateMode = "pre_state" | "tip_replay";
+export type OriginalOnChainStatus = "succeeded" | "failed" | "unverified";
+
+export const TIP_REPLAY_NOTICE =
+  "Replayed against current tip state (historical pre-state outside 256-slot undo window). State-dependent transactions (such as swaps/curves) can fail replay even when they succeeded on-chain.";
+export const PRE_STATE_NOTICE = "Replayed against captured exact pre-slot state";
 
 export interface ElfSymbolEntry {
   rawName: string;
@@ -162,14 +168,23 @@ export interface TracePhysicalArrival {
   verifyUs: number | null;
   arrivalUs: number | null;
   stateMode: TraceStateMode;
+  rawStateMode: TraceRawStateMode;
 }
 
 export interface TraceData {
   sig: string;
   source: "svm-trace" | "explorer-fallback";
   fallbackReason: string | null;
+  /** SVM replay execution outcome (`true` = succeeded in replay, `false` = failed in replay). */
   ok: boolean;
+  /** SVM replay error message or structured error string, if replay failed. */
   err: string | null;
+  /** Whether the original on-chain execution status was verified from chain metadata. */
+  originalStatusVerified: boolean;
+  /** Original on-chain error when verified (`null` if succeeded on-chain or unverified). */
+  originalErr: string | null;
+  /** Explicit original on-chain execution verdict, independent of tip-state replay outcome. */
+  originalStatus: OriginalOnChainStatus;
   sbpfVersion: number;
   totalCu: number;
   cuBudget: number;
@@ -211,6 +226,23 @@ function toOptInt(value: unknown): number | null {
 
 function toStr(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function formatErrValue(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    const t = value.trim();
+    return t.length > 0 ? t : null;
+  }
+  if (typeof value === "object") {
+    try {
+      const s = JSON.stringify(value);
+      return s && s !== "{}" ? s : null;
+    } catch {
+      return "ExecutionError";
+    }
+  }
+  return String(value);
 }
 
 function formatHex64(value: unknown): string {
@@ -293,7 +325,12 @@ export function demangleSymbolName(rawName: string): string {
     .join("::");
 }
 
-function readCString(bytes: Uint8Array, tableOffset: number, tableSize: number, strOffset: number): string {
+function readCString(
+  bytes: Uint8Array,
+  tableOffset: number,
+  tableSize: number,
+  strOffset: number,
+): string {
   if (strOffset >= tableSize) return "";
   const start = tableOffset + strOffset;
   const maxEnd = Math.min(bytes.length, tableOffset + tableSize);
@@ -453,7 +490,6 @@ export function parseElf64Symtab(buffer: Uint8Array): ElfParseResult {
     const type: ElfSymbolEntry["type"] =
       stType === 2 ? "func" : stType === 1 ? "object" : "other";
 
-    // Keep function, object, or non-zero address symbols
     if (type !== "func" && type !== "object" && stValue === 0) continue;
 
     symbols.push({
@@ -491,16 +527,12 @@ export function resolveSymbolForPc(
   const funcSymbols = elf.symbols.filter((s) => s.type === "func");
   const pool = funcSymbols.length > 0 ? funcSymbols : elf.symbols;
 
-  // Candidate addresses:
-  // 1) If PC looks like a full sBPF vaddr (>= 0x1_0000_0000), test raw and minus SBPF_TEXT_BASE.
-  // 2) If PC looks like an sBPF instruction index (small integer), test textAddr + pc * 8 and pc * 8.
   const candidates: number[] =
     pc >= SBPF_TEXT_BASE
       ? [pc, pc - SBPF_TEXT_BASE]
       : [elf.textAddr + pc * 8, pc * 8, pc];
 
   for (const targetAddr of candidates) {
-    // Exact range match first
     for (const sym of pool) {
       if (sym.size > 0 && targetAddr >= sym.address && targetAddr < sym.address + sym.size) {
         const offsetBytes = targetAddr - sym.address;
@@ -513,7 +545,6 @@ export function resolveSymbolForPc(
       }
     }
 
-    // Nearest preceding symbol within 4 KB when ELF symbol st_size == 0
     let best: ElfSymbolEntry | null = null;
     for (const sym of pool) {
       if (sym.address <= targetAddr) {
@@ -543,9 +574,8 @@ export function aggregateFlamegraph(
   steps: readonly TraceStep[],
   reportedTotalCu?: number,
 ): FlamegraphSummary {
-  let frames: TraceCallFrameInput[] = inputFrames.map((f) => ({ ...f }));
+  const frames: TraceCallFrameInput[] = inputFrames.map((f) => ({ ...f }));
 
-  // Derive frames from steps if none were explicitly provided
   if (frames.length === 0 && steps.length > 0) {
     let groupIdx = 0;
     let current: TraceCallFrameInput | null = null;
@@ -636,10 +666,7 @@ export function aggregateFlamegraph(
         : Math.max(0, Math.floor(inclusiveCu - childCuSum));
 
     const sharePct = Math.round(((inclusiveCu / totalCu) * 100) * 100) / 100;
-    const widthPct = Math.min(
-      parentSpanPct,
-      Math.max(1.2, (inclusiveCu / totalCu) * 100),
-    );
+    const widthPct = Math.min(parentSpanPct, Math.max(1.2, (inclusiveCu / totalCu) * 100));
 
     nodes.push({
       ...frame,
@@ -654,10 +681,7 @@ export function aggregateFlamegraph(
     let childCursor = startPct;
     const childScale = childCuSum > inclusiveCu && childCuSum > 0 ? inclusiveCu / childCuSum : 1;
     for (const child of children) {
-      const childW = Math.max(
-        0.8,
-        ((Math.max(0, child.cu) * childScale) / totalCu) * 100,
-      );
+      const childW = Math.max(0.8, ((Math.max(0, child.cu) * childScale) / totalCu) * 100);
       layoutSubtree(child, depth + 1, childCursor, Math.min(widthPct, childW));
       childCursor += childW;
     }
@@ -670,7 +694,6 @@ export function aggregateFlamegraph(
     rootCursor = Math.min(100, rootCursor + span);
   }
 
-  // Include any orphaned frames cleanly
   for (const frame of frames) {
     if (!visited.has(frame.id)) {
       layoutSubtree(frame, Math.max(0, frame.depth), 0, 100);
@@ -695,18 +718,23 @@ export function aggregateFlamegraph(
   };
 }
 
-function normalizeStateMode(raw: unknown): TraceStateMode {
+export function normalizeStateMode(raw: unknown): {
+  stateMode: TraceStateMode;
+  rawStateMode: TraceRawStateMode;
+} {
   const s = (toStr(raw) ?? "").toLowerCase();
   if (
+    s === "pre_state" ||
+    s === "pre-state" ||
     s === "exact" ||
     s === "exact_pre_state" ||
     s === "exact-pre-state" ||
     s === "exact pre-state" ||
     s === "historical"
   ) {
-    return "Exact Pre-State";
+    return { stateMode: "Exact Pre-State", rawStateMode: "pre_state" };
   }
-  return "Tip-State Replay";
+  return { stateMode: "Tip-State Replay", rawStateMode: "tip_replay" };
 }
 
 function u64ToLeHex(value: bigint): string {
@@ -734,38 +762,45 @@ function countDiffHexBytes(beforeHex: string, afterHex: string): number {
 
 /**
  * Normalizes a direct `https://rpc.bloodclient.app/v1/trace/<sig>` JSON response.
+ * Explicitly separates `originalStatusVerified` / `originalErr` (on-chain execution result)
+ * from `ok` / `err` (SVM replay result) and `stateMode` (`pre_state` vs `tip_replay`).
  */
 export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceData | null {
   const obj = toObj(raw);
-  if (obj.found === false || obj.ok === false && !obj.steps && !obj.frames && !obj.calls && !obj.slot) {
-    return null;
-  }
+  if (obj.found === false) return null;
 
   const sig = toStr(obj.sig ?? obj.signature) ?? fallbackSig;
   const arrivalObj = toObj(obj.arrival ?? obj.physical ?? obj.ingest);
-  const slot = toOptInt(obj.slot ?? arrivalObj.slot);
+  const slotPhysicsObj = toObj(obj.slotPhysics ?? obj.slot_physics);
+  const slot = toOptInt(obj.slot ?? arrivalObj.slot ?? slotPhysicsObj.slot);
   const rawSteps = Array.isArray(obj.steps)
     ? obj.steps
     : Array.isArray(obj.trace)
       ? obj.trace
       : [];
-  const rawFrames = Array.isArray(obj.frames)
-    ? obj.frames
-    : Array.isArray(obj.calls)
-      ? obj.calls
-      : Array.isArray(obj.cpiTree)
-        ? obj.cpiTree
-        : Array.isArray(obj.cpi_tree)
-          ? obj.cpi_tree
-          : [];
+  const rawFrames = Array.isArray(obj.flamegraph)
+    ? obj.flamegraph
+    : Array.isArray(obj.frames)
+      ? obj.frames
+      : Array.isArray(obj.calls)
+        ? obj.calls
+        : Array.isArray(obj.cpiTree)
+          ? obj.cpiTree
+          : Array.isArray(obj.cpi_tree)
+            ? obj.cpi_tree
+            : [];
 
-  if (slot === null && rawSteps.length === 0 && rawFrames.length === 0) {
+  const hasStateMode = toStr(obj.stateMode ?? obj.state_mode ?? arrivalObj.stateMode ?? arrivalObj.state_mode) !== null;
+  if (slot === null && rawSteps.length === 0 && rawFrames.length === 0 && !hasStateMode) {
     return null;
   }
 
   const sbpfVersion = Math.min(3, Math.max(0, Math.floor(toNum(obj.sbpfVersion ?? obj.sbpf_version, 2))));
   const cuBudget = Math.max(1, Math.floor(toNum(obj.cuBudget ?? obj.cu_budget ?? obj.computeBudget, DEFAULT_CU_BUDGET)));
-  const totalCu = Math.max(0, Math.floor(toNum(obj.totalCu ?? obj.total_cu ?? obj.unitsConsumed ?? obj.units, 0)));
+  const totalCu = Math.max(
+    0,
+    Math.floor(toNum(obj.totalCu ?? obj.total_cu ?? obj.unitsConsumed ?? obj.units_consumed ?? obj.units, 0)),
+  );
 
   const frames: TraceCallFrameInput[] = rawFrames.map((item, idx) => {
     const f = toObj(item);
@@ -775,30 +810,37 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
     const kind: TraceCallFrameInput["kind"] =
       rawKind === "syscall" ? "syscall" : rawKind === "cpi" || toNum(f.depth, 0) > 0 ? "cpi" : "program";
 
+    const rawId = f.id !== undefined && f.id !== null ? String(f.id) : `f-${idx}`;
+    const rawParent = f.parentId ?? f.parent_id;
+    const parentId = rawParent !== undefined && rawParent !== null ? String(rawParent) : null;
+
     return {
-      id: toStr(f.id) ?? `f-${idx}`,
-      parentId: toStr(f.parentId ?? f.parent_id),
+      id: rawId,
+      parentId,
       depth: Math.max(0, Math.floor(toNum(f.depth, 0))),
       program: prog,
       programName: resolvedName,
       label: toStr(f.label ?? f.instruction ?? f.syscall ?? f.fn) ?? resolvedName,
       kind,
-      cu: Math.max(0, Math.floor(toNum(f.cu ?? f.units ?? f.computeUnits, 0))),
-      selfCu: f.selfCu !== undefined || f.self_cu !== undefined
-        ? Math.max(0, Math.floor(toNum(f.selfCu ?? f.self_cu, 0)))
-        : undefined,
+      cu: Math.max(0, Math.floor(toNum(f.cu ?? f.cu_total ?? f.units ?? f.computeUnits, 0))),
+      selfCu:
+        f.selfCu !== undefined || f.self_cu !== undefined || f.cu_self !== undefined
+          ? Math.max(0, Math.floor(toNum(f.selfCu ?? f.self_cu ?? f.cu_self, 0)))
+          : undefined,
       startStep: Math.max(0, Math.floor(toNum(f.startStep ?? f.start_step, 0))),
       endStep: Math.max(0, Math.floor(toNum(f.endStep ?? f.end_step, Math.max(0, rawSteps.length - 1)))),
       ok: f.ok !== false && !f.err && !f.fault,
     };
   });
 
+  const faultObj = toObj(obj.fault);
+  const faultStepFromTop = toOptInt(faultObj.step);
   let faultStepIndex: number | null = null;
   const steps: TraceStep[] = rawSteps.map((item, idx) => {
     const s = toObj(item);
     const prog = toStr(s.program ?? s.programId ?? s.program_id) ?? frames[0]?.program ?? "11111111111111111111111111111111";
     const progName = toStr(s.programName ?? s.program_name) ?? programLabel(prog) ?? short(prog, 4);
-    const memObj = toObj(s.mem ?? s.memory);
+    const memObj = toObj(s.mem ?? s.memory ?? s.mem_op ?? s.memOp);
     const memKind = toStr(memObj.kind ?? memObj.op);
     const mem: TraceMemoryOp | null =
       memKind === "read" || memKind === "write" || memKind === "R" || memKind === "W"
@@ -810,11 +852,15 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
           }
         : null;
 
-    const fault = toStr(s.fault ?? s.error ?? s.err);
+    const stepNum = Math.max(0, Math.floor(toNum(s.step ?? s.index, idx)));
+    let fault = formatErrValue(s.fault ?? s.error ?? s.err);
+    if (!fault && faultStepFromTop !== null && stepNum === faultStepFromTop) {
+      fault = toStr(faultObj.message) ?? "Fault";
+    }
     if (fault && faultStepIndex === null) faultStepIndex = idx;
 
     return {
-      step: Math.max(0, Math.floor(toNum(s.step ?? s.index, idx))),
+      step: stepNum,
       pc: Math.max(0, Math.floor(toNum(s.pc, idx))),
       opcode: toStr(s.opcode ?? s.op) ?? "0x00",
       disasm: toStr(s.disasm ?? s.mnemonic ?? s.instruction) ?? "nop",
@@ -822,7 +868,10 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
       programName: progName,
       sbpfVersion: Math.min(3, Math.max(0, Math.floor(toNum(s.sbpfVersion ?? s.sbpf_version, sbpfVersion)))),
       cu: Math.max(0, Math.floor(toNum(s.cu ?? s.cost, 1))),
-      cuRemaining: Math.max(0, Math.floor(toNum(s.cuRemaining ?? s.cu_remaining, Math.max(0, cuBudget - idx)))),
+      cuRemaining: Math.max(
+        0,
+        Math.floor(toNum(s.cuRemaining ?? s.cu_remaining ?? s.cu_left, Math.max(0, cuBudget - idx))),
+      ),
       regs: normalizeRegisters(s.regs ?? s.registers),
       mem,
       fault,
@@ -841,17 +890,21 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
 
   const accountDiffs: TraceAccountDiff[] = rawDiffs.map((item) => {
     const d = toObj(item);
-    const pubkey = toStr(d.pubkey ?? d.account ?? d.address) ?? "11111111111111111111111111111111";
-    const owner = toStr(d.owner);
+    const pubkey = toStr(d.pubkey ?? d.key ?? d.account ?? d.address) ?? "11111111111111111111111111111111";
+    const owner = toStr(d.owner ?? d.owner_after ?? d.ownerAfter ?? d.owner_before ?? d.ownerBefore);
     const lamportsBefore = Math.max(0, Math.floor(toNum(d.lamportsBefore ?? d.lamports_before, 0)));
     const lamportsAfter = Math.max(0, Math.floor(toNum(d.lamportsAfter ?? d.lamports_after, lamportsBefore)));
     const rawChunks = Array.isArray(d.chunks)
       ? d.chunks
-      : Array.isArray(d.byteRanges)
-        ? d.byteRanges
-        : Array.isArray(d.byte_ranges)
-          ? d.byte_ranges
-          : [];
+      : Array.isArray(d.changed_slices)
+        ? d.changed_slices
+        : Array.isArray(d.changedSlices)
+          ? d.changedSlices
+          : Array.isArray(d.byteRanges)
+            ? d.byteRanges
+            : Array.isArray(d.byte_ranges)
+              ? d.byte_ranges
+              : [];
 
     const chunks: AccountByteChunk[] = rawChunks.map((c) => {
       const co = toObj(c);
@@ -896,29 +949,71 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
     ? obj.logs.filter((l): l is string => typeof l === "string")
     : [];
 
+  const { stateMode, rawStateMode } = normalizeStateMode(
+    obj.stateMode ?? obj.state_mode ?? arrivalObj.stateMode ?? arrivalObj.state_mode,
+  );
+
+  const replayErr =
+    formatErrValue(obj.err ?? obj.error) ?? toStr(faultObj.message);
+  const replayOk =
+    obj.ok !== false && replayErr === null && faultStepIndex === null;
+
+  const originalStatusVerified =
+    obj.originalStatusVerified === true || obj.original_status_verified === true;
+  const originalErr = formatErrValue(obj.originalErr ?? obj.original_err);
+  const originalStatus: OriginalOnChainStatus = originalStatusVerified
+    ? originalErr === null
+      ? "succeeded"
+      : "failed"
+    : "unverified";
+
+  const slotPhysFecRecovered = toNum(slotPhysicsObj.fec_recovered ?? slotPhysicsObj.fecRecovered, 0) > 0;
+
   return {
     sig,
     source: "svm-trace",
     fallbackReason: null,
-    ok: obj.ok !== false && !obj.err && !obj.error && faultStepIndex === null,
-    err: toStr(obj.err ?? obj.error),
+    ok: replayOk,
+    err: replayErr,
+    originalStatusVerified,
+    originalErr,
+    originalStatus,
     sbpfVersion,
     totalCu: totalCu > 0 ? totalCu : steps.reduce((sum, st) => sum + st.cu, 0),
     cuBudget,
     feeLamports: toOptInt(obj.fee ?? obj.feeLamports ?? obj.fee_lamports),
     arrival: {
       slot,
-      leader: toStr(obj.leader ?? arrivalObj.leader),
-      leaderClient: toStr(obj.leaderClient ?? obj.leader_client ?? arrivalObj.leaderClient ?? arrivalObj.leader_client),
-      fecSet: toOptInt(obj.fecSet ?? obj.fec_set ?? arrivalObj.fecSet ?? arrivalObj.fec_set),
-      shredIndex: toOptInt(obj.shredIndex ?? obj.shred_index ?? arrivalObj.shredIndex ?? arrivalObj.shred_index),
-      fecRecovered: Boolean(
-        obj.fecRecovered ?? obj.fec_recovered ?? obj.rsFec ?? arrivalObj.fecRecovered ?? arrivalObj.fec_recovered,
+      leader: toStr(obj.leader ?? arrivalObj.leader ?? slotPhysicsObj.leader),
+      leaderClient: toStr(
+        obj.leaderClient ??
+          obj.leader_client ??
+          arrivalObj.leaderClient ??
+          arrivalObj.leader_client,
       ),
-      verifyTile: toOptInt(obj.verifyTile ?? obj.verify_tile ?? arrivalObj.verifyTile ?? arrivalObj.verify_tile),
-      verifyUs: toOptInt(obj.verifyUs ?? obj.verify_us ?? arrivalObj.verifyUs ?? arrivalObj.verify_us),
-      arrivalUs: toOptInt(obj.arrivalUs ?? obj.arrival_us ?? arrivalObj.arrivalUs ?? arrivalObj.arrival_us),
-      stateMode: normalizeStateMode(obj.stateMode ?? obj.state_mode ?? arrivalObj.stateMode ?? arrivalObj.state_mode),
+      fecSet: toOptInt(obj.fecSet ?? obj.fec_set ?? arrivalObj.fecSet ?? arrivalObj.fec_set),
+      shredIndex: toOptInt(
+        obj.shredIndex ?? obj.shred_index ?? arrivalObj.shredIndex ?? arrivalObj.shred_index,
+      ),
+      fecRecovered: Boolean(
+        obj.fecRecovered ??
+          obj.fec_recovered ??
+          obj.rsFec ??
+          arrivalObj.fecRecovered ??
+          arrivalObj.fec_recovered ??
+          slotPhysFecRecovered,
+      ),
+      verifyTile: toOptInt(
+        obj.verifyTile ?? obj.verify_tile ?? arrivalObj.verifyTile ?? arrivalObj.verify_tile,
+      ),
+      verifyUs: toOptInt(
+        obj.verifyUs ?? obj.verify_us ?? arrivalObj.verifyUs ?? arrivalObj.verify_us,
+      ),
+      arrivalUs: toOptInt(
+        obj.arrivalUs ?? obj.arrival_us ?? arrivalObj.arrivalUs ?? arrivalObj.arrival_us,
+      ),
+      stateMode,
+      rawStateMode,
     },
     frames,
     steps,
@@ -929,8 +1024,8 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
 }
 
 /**
- * Reconstructs a rich, honest TraceData view from `/api/explorer/tx/<sig>` when the dedicated
- * `svm trace` worker is unavailable or warming up.
+ * Reconstructs an honest TraceData view from `/api/explorer/tx/<sig>` when the dedicated
+ * `svm trace` worker is unavailable or warming up. Never fabricates FEC set or verify tile indices.
  */
 export function buildFallbackTraceFromExplorer(
   sig: string,
@@ -941,7 +1036,6 @@ export function buildFallbackTraceFromExplorer(
   const stack: TraceCallFrameInput[] = [];
   let frameSeq = 0;
 
-  // Parse Solana execution logs into an authentic hierarchical CPI call tree + exact CU consumption
   const invokeRe = /^Program\s+([1-9A-HJ-NP-Za-km-z]{32,44})\s+invoke\s+\[(\d+)\]/;
   const consumedRe = /^Program\s+([1-9A-HJ-NP-Za-km-z]{32,44})\s+consumed\s+(\d+)\s+of\s+(\d+)\s+compute units/;
   const resultRe = /^Program\s+([1-9A-HJ-NP-Za-km-z]{32,44})\s+(success|failed.*)$/;
@@ -1011,7 +1105,6 @@ export function buildFallbackTraceFromExplorer(
     }
   }
 
-  // If no logs were returned, derive top-level frames from instructions or primary program
   if (frames.length === 0) {
     const ixList =
       tx.instructions.length > 0
@@ -1019,8 +1112,8 @@ export function buildFallbackTraceFromExplorer(
         : tx.program
           ? [{ program: tx.program, programName: tx.programName, type: tx.kind, accounts: [] }]
           : [];
-    const totalUnits = tx.units ?? 18_500;
-    const perIx = Math.max(150, Math.floor(totalUnits / Math.max(1, ixList.length)));
+    const totalUnits = tx.units ?? 0;
+    const perIx = ixList.length > 0 ? Math.floor(totalUnits / ixList.length) : 0;
 
     ixList.forEach((ix, idx) => {
       const name = ix.programName ?? programLabel(ix.program) ?? short(ix.program, 4);
@@ -1032,7 +1125,7 @@ export function buildFallbackTraceFromExplorer(
         programName: name,
         label: ix.type ? `${name}::${ix.type}` : name,
         kind: "program",
-        cu: idx === ixList.length - 1 ? Math.max(150, totalUnits - perIx * idx) : perIx,
+        cu: idx === ixList.length - 1 ? Math.max(0, totalUnits - perIx * idx) : perIx,
         startStep: idx,
         endStep: idx,
         ok: tx.ok || idx < ixList.length - 1,
@@ -1042,21 +1135,17 @@ export function buildFallbackTraceFromExplorer(
 
   const totalCu =
     tx.units ??
-    Math.max(
-      150,
-      frames
-        .filter((f) => f.depth === 0)
-        .reduce((sum, f) => sum + Math.max(150, f.cu), 0),
-    );
+    frames
+      .filter((f) => f.depth === 0)
+      .reduce((sum, f) => sum + Math.max(0, f.cu), 0);
 
-  // Build deterministic step-through trace checkpoints (entry, syscall/CPI, return/fault)
   const steps: TraceStep[] = [];
   let remainingCu = Math.max(detectedBudget, totalCu);
   let faultStepIndex: number | null = null;
   let stepCounter = 0;
 
   frames.forEach((frame, fIdx) => {
-    const frameCu = Math.max(150, frame.cu || Math.floor(totalCu / Math.max(1, frames.length)));
+    const frameCu = frame.cu || (frames.length > 0 ? Math.floor(totalCu / frames.length) : 0);
     frame.cu = frameCu;
     frame.startStep = stepCounter;
 
@@ -1071,7 +1160,7 @@ export function buildFallbackTraceFromExplorer(
     const rEntry = [
       formatHex64(0),
       `0x${inputPtr.toString(16).padStart(16, "0")}`,
-      formatHex64(tx.accountCount ?? 4),
+      formatHex64(tx.accountCount ?? 0),
       formatHex64(frame.depth),
       `0x${heapPtr.toString(16).padStart(16, "0")}`,
       formatHex64(frameCu),
@@ -1082,7 +1171,7 @@ export function buildFallbackTraceFromExplorer(
       `0x${stackPtr.toString(16).padStart(16, "0")}`,
     ];
 
-    const entryCost = Math.min(remainingCu, Math.max(1, Math.floor(frameCu * 0.15)));
+    const entryCost = Math.min(remainingCu, Math.floor(frameCu * 0.15));
     remainingCu = Math.max(0, remainingCu - entryCost);
 
     steps.push({
@@ -1100,14 +1189,14 @@ export function buildFallbackTraceFromExplorer(
         kind: "read",
         addr: `0x${inputPtr.toString(16).padStart(16, "0")}`,
         size: 8,
-        value: formatHex64(tx.accountCount ?? 4),
+        value: formatHex64(tx.accountCount ?? 0),
       },
       fault: null,
       frameId: frame.id,
       syscall: null,
     });
 
-    const midCost = Math.min(remainingCu, Math.max(1, Math.floor(frameCu * 0.7)));
+    const midCost = Math.min(remainingCu, Math.floor(frameCu * 0.7));
     remainingCu = Math.max(0, remainingCu - midCost);
     const rMid = [...rEntry];
     rMid[0] = formatHex64(frame.depth > 0 ? 1 : 0);
@@ -1137,7 +1226,7 @@ export function buildFallbackTraceFromExplorer(
       syscall: syscallName,
     });
 
-    const exitCost = Math.min(remainingCu, Math.max(1, frameCu - entryCost - midCost));
+    const exitCost = Math.min(remainingCu, Math.max(0, frameCu - entryCost - midCost));
     remainingCu = Math.max(0, remainingCu - exitCost);
     const isFaultFrame = !frame.ok || (!tx.ok && fIdx === frames.length - 1);
     const rExit = [...rMid];
@@ -1168,7 +1257,6 @@ export function buildFallbackTraceFromExplorer(
     frame.endStep = stepCounter - 1;
   });
 
-  // Build byte-level account diffs from SOL + SPL token balance deltas
   const diffMap = new Map<string, TraceAccountDiff>();
   const LAMPORTS_PER_SOL = 1_000_000_000;
 
@@ -1227,8 +1315,8 @@ export function buildFallbackTraceFromExplorer(
         ownerName: "SPL Token",
         signer: false,
         writable: true,
-        lamportsBefore: 2_039_280,
-        lamportsAfter: 2_039_280,
+        lamportsBefore: 0,
+        lamportsAfter: 0,
         lamportsDelta: 0,
         dataLenBefore: 165,
         dataLenAfter: 165,
@@ -1244,6 +1332,9 @@ export function buildFallbackTraceFromExplorer(
     fallbackReason: reason,
     ok: tx.ok,
     err: tx.err,
+    originalStatusVerified: true,
+    originalErr: tx.ok ? null : (tx.err ?? "On-chain transaction failed"),
+    originalStatus: tx.ok ? "succeeded" : "failed",
     sbpfVersion: 2,
     totalCu,
     cuBudget: Math.max(detectedBudget, totalCu),
@@ -1252,13 +1343,14 @@ export function buildFallbackTraceFromExplorer(
       slot: tx.slot,
       leader: null,
       leaderClient: null,
-      fecSet: tx.slot !== null ? tx.slot % 16 : null,
-      shredIndex: tx.slot !== null ? (tx.slot % 16) * 32 : null,
+      fecSet: null,
+      shredIndex: null,
       fecRecovered: false,
-      verifyTile: tx.slot !== null ? tx.slot % 4 : null,
+      verifyTile: null,
       verifyUs: null,
       arrivalUs: null,
       stateMode: "Tip-State Replay",
+      rawStateMode: "tip_replay",
     },
     frames,
     steps,
@@ -1391,7 +1483,6 @@ function renderTraceProofCanvas(
   const fMono = rootStyle.getPropertyValue("--font-bytes").trim() || '"Red Hat Mono", monospace';
   const fSans = rootStyle.getPropertyValue("--font-text").trim() || '"Instrument Sans", sans-serif';
 
-  // Obsidian ground + restrained top-left crimson wash + 4px crimson rule
   ctx.fillStyle = "#050505";
   ctx.fillRect(0, 0, EXPORT_CARD_WIDTH, EXPORT_CARD_HEIGHT);
 
@@ -1409,52 +1500,66 @@ function renderTraceProofCanvas(
   const contentW = EXPORT_CARD_WIDTH - padX * 2;
   const rightX = EXPORT_CARD_WIDTH - padX;
 
-  // Header
   drawBloodGlyphCanvas(ctx, padX, 32, 2);
   ctx.textAlign = "left";
   ctx.font = `700 12px ${fMono}`;
   ctx.fillStyle = "#ff6f68";
   ctx.fillText("BLOOD CLIENT", padX + 18, 44);
   const bw = ctx.measureText("BLOOD CLIENT").width;
-  ctx.font = `500 11.5px ${fMono}`;
+  ctx.font = `500 12px ${fMono}`;
   ctx.fillStyle = "rgba(247, 244, 243, 0.56)";
   ctx.fillText("  ·  sBPF TIME-TRAVEL TRACE", padX + 18 + bw, 44);
 
   ctx.font = `700 28px ${fDisp}`;
   ctx.fillStyle = "#f7f4f3";
-  ctx.fillText(truncateText(ctx, `Tx ${short(trace.sig, 12)}`, 740), padX, 84);
+  ctx.fillText(truncateText(ctx, `Tx ${short(trace.sig, 12)}`, 640), padX, 84);
+
+  const onChainLabel =
+    trace.originalStatus === "succeeded"
+      ? "ON-CHAIN: SUCCEEDED"
+      : trace.originalStatus === "failed"
+        ? "ON-CHAIN: FAILED"
+        : "ON-CHAIN: UNVERIFIED";
+  const replayLabel = trace.ok ? "REPLAY: SUCCEEDED" : "REPLAY: FAILED";
 
   ctx.textAlign = "right";
-  ctx.font = `700 13px ${fMono}`;
-  ctx.fillStyle = trace.ok ? "#46c988" : "#f0454f";
-  ctx.fillText(trace.ok ? "CONFIRMED" : "FAULT", rightX, 46);
+  ctx.font = `700 12px ${fMono}`;
+  ctx.fillStyle =
+    trace.originalStatus === "succeeded"
+      ? "#46c988"
+      : trace.originalStatus === "failed"
+        ? "#f0454f"
+        : "rgba(247, 244, 243, 0.65)";
+  ctx.fillText(`${onChainLabel}  ·  ${replayLabel}`, rightX, 46);
 
-  ctx.font = `600 11.5px ${fMono}`;
-  ctx.fillStyle = trace.arrival.stateMode === "Exact Pre-State" ? "#46c988" : "#fbbf24";
+  ctx.font = `600 12px ${fMono}`;
+  ctx.fillStyle = trace.arrival.rawStateMode === "pre_state" ? "#46c988" : "#fbbf24";
   ctx.fillText(trace.arrival.stateMode.toUpperCase(), rightX, 68);
 
-  ctx.font = `500 11px ${fMono}`;
-  ctx.fillStyle = "rgba(247, 244, 243, 0.45)";
+  ctx.font = `500 12px ${fMono}`;
+  ctx.fillStyle = "rgba(247, 244, 243, 0.5)";
   ctx.fillText(
     `sBPF v${trace.sbpfVersion} · ${trace.steps.length} steps · ${count(trace.totalCu)} CU`,
     rightX,
     88,
   );
 
-  // KPI strip
   const kpiY = 108;
   const kpiH = 74;
   const kpiCols = [
     {
       label: "SLOT",
-      val: trace.arrival.slot !== null ? count(trace.arrival.slot) : "-",
+      val: trace.arrival.slot !== null ? count(trace.arrival.slot) : "—",
       color: "#f7f4f3",
     },
     {
       label: "FEC / RS-FEC",
-      val: trace.arrival.fecRecovered
-        ? `Set ${trace.arrival.fecSet ?? 0} · GF(2^8)`
-        : `Set ${trace.arrival.fecSet ?? 0} · Turbine`,
+      val:
+        trace.arrival.fecSet !== null
+          ? trace.arrival.fecRecovered
+            ? `Set ${trace.arrival.fecSet} · GF(2^8)`
+            : `Set ${trace.arrival.fecSet} · Turbine`
+          : "—",
       color: trace.arrival.fecRecovered ? "#ff6f68" : "#f7f4f3",
     },
     {
@@ -1462,7 +1567,7 @@ function renderTraceProofCanvas(
       val:
         trace.arrival.verifyTile !== null
           ? `Tile ${trace.arrival.verifyTile}${trace.arrival.verifyUs ? ` · ${trace.arrival.verifyUs} us` : ""}`
-          : "Parallel 4x",
+          : "—",
       color: "#fbbf24",
     },
     {
@@ -1490,7 +1595,7 @@ function renderTraceProofCanvas(
       ctx.fillRect(x, kpiY, 1, kpiH);
     }
     ctx.textAlign = "left";
-    ctx.font = `600 10.5px ${fMono}`;
+    ctx.font = `600 12px ${fMono}`;
     ctx.fillStyle = "rgba(247, 244, 243, 0.52)";
     ctx.fillText(col.label, x + 16, kpiY + 24);
     ctx.font = `700 16px ${fMono}`;
@@ -1498,7 +1603,6 @@ function renderTraceProofCanvas(
     ctx.fillText(truncateText(ctx, col.val, kpiColW - 32), x + 16, kpiY + 54);
   });
 
-  // CU Flamegraph Panel
   const flameY = 200;
   const flameH = 196;
   ctx.fillStyle = "#0d0d0e";
@@ -1507,7 +1611,7 @@ function renderTraceProofCanvas(
   ctx.strokeRect(padX + 0.5, flameY + 0.5, contentW - 1, flameH - 1);
 
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fMono}`;
+  ctx.font = `600 12px ${fMono}`;
   ctx.fillStyle = "rgba(247, 244, 243, 0.55)";
   ctx.fillText("DETERMINISTIC CU FLAMEGRAPH", padX + 18, flameY + 24);
 
@@ -1539,10 +1643,14 @@ function renderTraceProofCanvas(
 
       if (bwPx >= 64) {
         ctx.textAlign = "left";
-        ctx.font = `600 11px ${fMono}`;
+        ctx.font = `600 12px ${fMono}`;
         ctx.fillStyle = "#f7f4f3";
         ctx.fillText(
-          truncateText(ctx, `${node.label} (${count(node.cu)} CU · ${node.sharePct.toFixed(1)}%)`, bwPx - 12),
+          truncateText(
+            ctx,
+            `${node.label} (${count(node.cu)} CU · ${node.sharePct.toFixed(1)}%)`,
+            bwPx - 12,
+          ),
           bx + 6,
           y + 17,
         );
@@ -1550,21 +1658,19 @@ function renderTraceProofCanvas(
     }
   });
 
-  // Bottom split: Active sBPF Step & Registers (left) + Account Diffs (right)
   const botY = 414;
   const botH = 198;
   const leftW = Math.floor(contentW * 0.56);
   const rightW = contentW - leftW - 16;
   const rightBoxX = padX + leftW + 16;
 
-  // Left box: Active Step & Registers
   ctx.fillStyle = "#0d0d0e";
   ctx.fillRect(padX, botY, leftW, botH);
   ctx.strokeStyle = "rgba(255, 255, 255, 0.10)";
   ctx.strokeRect(padX + 0.5, botY + 0.5, leftW - 1, botH - 1);
 
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fMono}`;
+  ctx.font = `600 12px ${fMono}`;
   ctx.fillStyle = "rgba(247, 244, 243, 0.55)";
   ctx.fillText("sBPF REGISTER & OPCODE FRAME", padX + 16, botY + 24);
 
@@ -1582,7 +1688,7 @@ function renderTraceProofCanvas(
       botY + 48,
     );
     if (resolved) {
-      ctx.font = `500 11px ${fMono}`;
+      ctx.font = `500 12px ${fMono}`;
       ctx.fillStyle = "#46c988";
       ctx.fillText(truncateText(ctx, `sym: ${resolved.display}`, leftW - 32), padX + 16, botY + 66);
     }
@@ -1593,37 +1699,40 @@ function renderTraceProofCanvas(
       const row = Math.floor(i / 2);
       const rx = padX + 16 + col * ((leftW - 32) / 2);
       const ry = regsStartY + row * 24;
-      ctx.font = `600 11px ${fMono}`;
+      ctx.font = `600 12px ${fMono}`;
       ctx.fillStyle = "rgba(247, 244, 243, 0.5)";
       ctx.fillText(`r${i}`, rx, ry);
       ctx.fillStyle = "#f7f4f3";
       ctx.fillText(activeStep.regs[i] ?? "0x0000000000000000", rx + 28, ry);
     }
-    ctx.font = `600 11px ${fMono}`;
+    ctx.font = `600 12px ${fMono}`;
     ctx.fillStyle = "rgba(247, 244, 243, 0.5)";
     ctx.fillText("r10", padX + 16, regsStartY + 78);
     ctx.fillStyle = "#fbbf24";
     ctx.fillText(activeStep.regs[10] ?? "0x0000000000000000", padX + 44, regsStartY + 78);
   }
 
-  // Right box: Account Diffs
   ctx.fillStyle = "#0d0d0e";
   ctx.fillRect(rightBoxX, botY, rightW, botH);
   ctx.strokeStyle = "rgba(255, 255, 255, 0.10)";
   ctx.strokeRect(rightBoxX + 0.5, botY + 0.5, rightW - 1, botH - 1);
 
   ctx.textAlign = "left";
-  ctx.font = `600 11px ${fMono}`;
+  ctx.font = `600 12px ${fMono}`;
   ctx.fillStyle = "rgba(247, 244, 243, 0.55)";
   ctx.fillText("BYTE-LEVEL ACCOUNT DIFFS", rightBoxX + 16, botY + 24);
 
   trace.accountDiffs.slice(0, 5).forEach((diff, idx) => {
     const dy = botY + 52 + idx * 28;
     ctx.textAlign = "left";
-    ctx.font = `600 11.5px ${fMono}`;
+    ctx.font = `600 12px ${fMono}`;
     ctx.fillStyle = "#f7f4f3";
     ctx.fillText(
-      truncateText(ctx, diff.label ? `${diff.label} (${short(diff.pubkey, 4)})` : short(diff.pubkey, 6), rightW - 160),
+      truncateText(
+        ctx,
+        diff.label ? `${diff.label} (${short(diff.pubkey, 4)})` : short(diff.pubkey, 6),
+        rightW - 160,
+      ),
       rightBoxX + 16,
       dy,
     );
@@ -1641,10 +1750,9 @@ function renderTraceProofCanvas(
     );
   });
 
-  // Footer
   const footY = 644;
   ctx.textAlign = "left";
-  ctx.font = `500 11px ${fSans}`;
+  ctx.font = `500 12px ${fSans}`;
   ctx.fillStyle = "rgba(247, 244, 243, 0.48)";
   ctx.fillText(
     `Exported ${new Date().toISOString().replace("T", " ").slice(0, 19)} UTC · 2400×1350 HiDPI · Zero-Login sBPF Debugger`,
@@ -1810,7 +1918,6 @@ export function TraceDebuggerClient({
   const activeStep = filteredSteps[clampedStepIdx] ?? null;
   const prevStep = clampedStepIdx > 0 ? filteredSteps[clampedStepIdx - 1] : null;
 
-  // Keyboard stepping ([ / ] or Left / Right when not typing in an input)
   useEffect(() => {
     if (filteredSteps.length <= 1) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1879,7 +1986,6 @@ export function TraceDebuggerClient({
     setStepIndex(trace.faultStepIndex);
   }, [trace]);
 
-  // Client-side .so ELF .symtab file ingestion (never uploaded)
   const handleElfFile = useCallback(async (file: File | null | undefined) => {
     if (!file) return;
     setElfError(null);
@@ -1934,6 +2040,7 @@ export function TraceDebuggerClient({
   // Physical Arrival Strip KPI items
   const arrivalItems = useMemo<ExplorerMetricItem[]>(() => {
     if (!trace) return [];
+    const isExactPreState = trace.arrival.rawStateMode === "pre_state";
     return [
       {
         label: "Slot",
@@ -1946,7 +2053,7 @@ export function TraceDebuggerClient({
               {count(trace.arrival.slot)}
             </Link>
           ) : (
-            "-"
+            "—"
           ),
         sub:
           trace.arrival.arrivalUs !== null
@@ -1960,16 +2067,13 @@ export function TraceDebuggerClient({
             {short(trace.arrival.leader, 4)}
           </span>
         ) : (
-          "-"
+          "—"
         ),
         sub: trace.arrival.leaderClient ?? "Validator identity",
       },
       {
         label: "FEC Set",
-        value:
-          trace.arrival.fecSet !== null
-            ? `Set #${trace.arrival.fecSet}`
-            : "-",
+        value: trace.arrival.fecSet !== null ? `Set #${trace.arrival.fecSet}` : "—",
         sub:
           trace.arrival.shredIndex !== null
             ? `Shred idx ${count(trace.arrival.shredIndex)}`
@@ -1977,18 +2081,21 @@ export function TraceDebuggerClient({
       },
       {
         label: "RS-FEC Recovery",
-        value: trace.arrival.fecRecovered ? "GF(2^8) Recovered" : "Direct Turbine",
+        value:
+          trace.arrival.fecSet !== null || trace.arrival.fecRecovered
+            ? trace.arrival.fecRecovered
+              ? "GF(2^8) Recovered"
+              : "Direct Turbine"
+            : "—",
         tone: trace.arrival.fecRecovered ? "text-accent" : "text-bone",
         sub: trace.arrival.fecRecovered
           ? "Reconstructed from parity"
-          : "Zero erasure loss",
+          : "Slot physics telemetry",
       },
       {
         label: "Verify Tile",
         value:
-          trace.arrival.verifyTile !== null
-            ? `Tile ${trace.arrival.verifyTile}`
-            : "Parallel 4x",
+          trace.arrival.verifyTile !== null ? `Tile ${trace.arrival.verifyTile}` : "—",
         sub:
           trace.arrival.verifyUs !== null
             ? `${trace.arrival.verifyUs} us Ed25519`
@@ -1997,14 +2104,8 @@ export function TraceDebuggerClient({
       {
         label: "State Mode",
         value: trace.arrival.stateMode,
-        tone:
-          trace.arrival.stateMode === "Exact Pre-State"
-            ? "text-up"
-            : "text-[#fbbf24]",
-        sub:
-          trace.arrival.stateMode === "Exact Pre-State"
-            ? "Bit-exact slot pre-image"
-            : "Replayed against live tip",
+        tone: isExactPreState ? "text-up" : "text-[#fbbf24]",
+        sub: isExactPreState ? PRE_STATE_NOTICE : "Replayed against current tip state",
       },
     ];
   }, [trace]);
@@ -2014,13 +2115,20 @@ export function TraceDebuggerClient({
     [selectedFrameId, flamegraph.nodes],
   );
 
+  const isPreState = trace?.arrival.rawStateMode === "pre_state";
+  const isTipReplayMismatch =
+    Boolean(trace) &&
+    !isPreState &&
+    !trace!.ok &&
+    trace!.originalStatus !== "failed";
+
   return (
     <div className="space-y-5">
       {/* Header & Zero-Login Signature Search Bar */}
       <section className="rounded-[14px] border border-white/10 bg-panel p-4 sm:p-5">
         <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
           <div>
-            <p className="font-mono text-[11.5px] font-semibold uppercase tracking-[0.12em] text-accent">
+            <p className="font-mono text-[12px] font-semibold uppercase tracking-[0.12em] text-accent">
               Zero-Login Solana VM Inspector
             </p>
             <h1 className="mt-1 font-display text-[26px] leading-none tracking-[-0.03em] text-bone sm:text-[32px]">
@@ -2090,7 +2198,7 @@ export function TraceDebuggerClient({
         {/* 1-Click Live Mainnet Tx Buttons */}
         {recentTxs.length > 0 && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 font-mono text-[11px] uppercase tracking-[0.06em] text-white/45">
+            <span className="mr-1 font-mono text-[12px] uppercase tracking-[0.06em] text-white/45">
               Live mainnet:
             </span>
             {recentTxs.map((tx) => {
@@ -2100,7 +2208,7 @@ export function TraceDebuggerClient({
                   key={tx.sig}
                   type="button"
                   onClick={() => handleSelectSignature(tx.sig)}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 font-mono text-[11.5px] transition-colors ${
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 font-mono text-[12px] transition-colors ${
                     isCurrent
                       ? "border-blood bg-blood/20 text-bone"
                       : "border-white/12 bg-[#08080a] text-white/75 hover:border-white/30 hover:text-white"
@@ -2119,7 +2227,7 @@ export function TraceDebuggerClient({
                   </span>
                   <span>{tx.symbol ?? short(tx.sig, 4)}</span>
                   {tx.slot !== null && (
-                    <span className="text-white/40">{count(tx.slot)}</span>
+                    <span className="text-white/45">{count(tx.slot)}</span>
                   )}
                 </button>
               );
@@ -2147,58 +2255,116 @@ export function TraceDebuggerClient({
 
       {!loading && trace && (
         <div className="space-y-5">
-          {/* Active Signature Status Bar + Honest Fallback Notice */}
-          <div className="rounded-[12px] border border-white/10 bg-panel px-4 py-3">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]">
-              <span
-                className={`inline-flex items-center gap-1.5 font-semibold ${
-                  trace.ok ? "text-up" : "text-down"
-                }`}
-              >
-                {trace.ok ? (
-                  <CheckCircle size={15} weight="bold" aria-hidden />
-                ) : (
-                  <XCircle size={15} weight="bold" aria-hidden />
+          {/* Active Signature Status Bar: Side-by-Side Original On-Chain Status vs SVM Replay Result */}
+          <div className="space-y-3 rounded-[12px] border border-white/10 bg-panel p-4">
+            <div className="grid grid-cols-1 gap-px overflow-hidden border border-white/10 bg-white/10 md:grid-cols-2">
+              {/* Original On-Chain Status */}
+              <div className="bg-[#09090b] px-4 py-3">
+                <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/50">
+                  Original On-Chain Status
+                </p>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-[14px] font-semibold">
+                  {trace.originalStatus === "succeeded" ? (
+                    <span className="inline-flex items-center gap-1.5 text-up">
+                      <CheckCircle size={16} weight="bold" aria-hidden />
+                      <span>Succeeded on-chain (Verified)</span>
+                    </span>
+                  ) : trace.originalStatus === "failed" ? (
+                    <span className="inline-flex items-center gap-1.5 text-down">
+                      <XCircle size={16} weight="bold" aria-hidden />
+                      <span>Failed on-chain (Verified)</span>
+                    </span>
+                  ) : (
+                    <span className="text-white/65">Unverified</span>
+                  )}
+                </div>
+                {trace.originalErr && (
+                  <p className="mt-1 break-all font-mono text-[12px] text-down">
+                    {trace.originalErr}
+                  </p>
                 )}
-                <span>{trace.ok ? "Confirmed" : "Faulted"}</span>
-              </span>
-              <span aria-hidden className="text-white/25">
-                ·
-              </span>
-              <span className="font-mono text-[12px] text-bone">
-                sBPF v{trace.sbpfVersion}
-              </span>
-              <span aria-hidden className="text-white/25">
-                ·
-              </span>
-              <span className="font-mono text-[12px] tabular-nums text-white/75">
-                {count(trace.totalCu)} / {count(trace.cuBudget)} CU
-              </span>
-              <span className="ml-auto font-mono text-[11.5px] text-white/50">
+              </div>
+
+              {/* SVM Replay Result */}
+              <div className="bg-[#09090b] px-4 py-3">
+                <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/50">
+                  SVM Replay Result ({trace.arrival.stateMode})
+                </p>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-[14px] font-semibold">
+                  {trace.ok ? (
+                    <span className="inline-flex items-center gap-1.5 text-up">
+                      <CheckCircle size={16} weight="bold" aria-hidden />
+                      <span>Replay Succeeded</span>
+                    </span>
+                  ) : (
+                    <span
+                      className={`inline-flex items-center gap-1.5 ${
+                        isTipReplayMismatch ? "text-[#fbbf24]" : "text-down"
+                      }`}
+                    >
+                      {isTipReplayMismatch ? (
+                        <Warning size={16} weight="bold" aria-hidden />
+                      ) : (
+                        <XCircle size={16} weight="bold" aria-hidden />
+                      )}
+                      <span>
+                        {isTipReplayMismatch
+                          ? "Replay Failed (Tip-State Mismatch)"
+                          : "Replay Failed"}
+                      </span>
+                    </span>
+                  )}
+                  <span className="font-mono text-[12px] font-normal tabular-nums text-white/60">
+                    sBPF v{trace.sbpfVersion} · {count(trace.totalCu)} / {count(trace.cuBudget)} CU
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* High-Visibility Factual State Mode Notice */}
+            {isPreState ? (
+              <div className="flex items-start gap-2.5 border border-up/30 bg-up/[0.06] px-3.5 py-2.5 font-mono text-[12px] text-up">
+                <CheckCircle size={15} weight="bold" aria-hidden className="mt-0.5 shrink-0" />
+                <span>{PRE_STATE_NOTICE}.</span>
+              </div>
+            ) : (
+              <div className="flex items-start gap-2.5 border border-[#fbbf24]/45 bg-[#fbbf24]/[0.09] px-3.5 py-2.5 font-mono text-[12px] leading-relaxed text-[#fbbf24]">
+                <Warning size={15} weight="bold" aria-hidden className="mt-0.5 shrink-0" />
+                <span>{TIP_REPLAY_NOTICE}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="break-all font-mono text-[12.5px] text-bone">
+                  {trace.sig}
+                </span>
+                <CopyHashButton value={trace.sig} />
+                <ExternalSolanaLink kind="tx" value={trace.sig} />
+              </div>
+              <span className="font-mono text-[12px] text-white/50">
                 {trace.source === "svm-trace"
                   ? "Blood SVM Trace Worker"
                   : "Blood Explorer Fallback"}
               </span>
             </div>
 
-            <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="break-all font-mono text-[12.5px] text-bone">
-                {trace.sig}
-              </span>
-              <CopyHashButton value={trace.sig} />
-              <ExternalSolanaLink kind="tx" value={trace.sig} />
-            </div>
-
             {trace.fallbackReason && (
-              <div className="mt-2.5 flex items-start gap-2 border-t border-white/10 pt-2.5 font-mono text-[11.5px] text-[#fbbf24]">
+              <div className="flex items-start gap-2 border-t border-white/10 pt-2.5 font-mono text-[12px] text-[#fbbf24]">
                 <Warning size={14} weight="bold" aria-hidden className="mt-0.5 shrink-0" />
                 <span>{trace.fallbackReason}</span>
               </div>
             )}
 
             {trace.err && (
-              <div className="mt-2.5 rounded-[8px] border border-down/30 bg-down/10 px-3 py-2 font-mono text-[12px] text-down break-all">
-                {trace.err}
+              <div
+                className={`rounded-[8px] border px-3 py-2 font-mono text-[12px] break-all ${
+                  isTipReplayMismatch
+                    ? "border-[#fbbf24]/35 bg-[#fbbf24]/10 text-[#fbbf24]"
+                    : "border-down/30 bg-down/10 text-down"
+                }`}
+              >
+                Replay error: {trace.err}
               </div>
             )}
           </div>
@@ -2216,7 +2382,7 @@ export function TraceDebuggerClient({
                   <button
                     type="button"
                     onClick={() => setSelectedFrameId(null)}
-                    className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-accent/40 bg-blood/15 px-2 text-[11px] font-semibold text-accent hover:bg-blood hover:text-white"
+                    className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-accent/40 bg-blood/15 px-2 text-[12px] font-semibold text-accent hover:bg-blood hover:text-white"
                   >
                     <X size={11} weight="bold" aria-hidden />
                     <span>Clear filter: {activeFrame.label}</span>
@@ -2251,7 +2417,7 @@ export function TraceDebuggerClient({
                               left: `${node.startPct}%`,
                               width: `${Math.max(4, Math.min(100 - node.startPct, node.widthPct))}%`,
                             }}
-                            className={`absolute top-0 flex h-8 items-center justify-between gap-2 overflow-hidden border px-2 text-left font-mono text-[11.5px] transition-colors hover:brightness-125 ${tone} ${
+                            className={`absolute top-0 flex h-8 items-center justify-between gap-2 overflow-hidden border px-2 text-left font-mono text-[12px] transition-colors hover:brightness-125 ${tone} ${
                               selected ? "ring-1 ring-white" : ""
                             }`}
                           >
@@ -2276,7 +2442,7 @@ export function TraceDebuggerClient({
             <div className="overflow-x-auto">
               <table className="w-full min-w-[640px] border-collapse text-left font-mono text-[12px] tabular-nums">
                 <thead>
-                  <tr className="border-b border-white/10 bg-white/[0.015] text-[11px] text-white/50">
+                  <tr className="border-b border-white/10 bg-white/[0.015] text-[12px] text-white/50">
                     <th className="px-4 py-2 font-medium">Call Hierarchy</th>
                     <th className="px-3 py-2 font-medium">Kind</th>
                     <th className="px-3 py-2 text-right font-medium">Total CU</th>
@@ -2305,19 +2471,23 @@ export function TraceDebuggerClient({
                                 └
                               </span>
                             )}
-                            <span className={node.ok ? "font-semibold text-bone" : "font-semibold text-down"}>
+                            <span
+                              className={
+                                node.ok ? "font-semibold text-bone" : "font-semibold text-down"
+                              }
+                            >
                               {node.label}
                             </span>
                             <Link
                               href={`/explorer/address/${node.program}`}
                               onClick={(e) => e.stopPropagation()}
-                              className="text-[11px] text-white/45 hover:text-accent hover:underline"
+                              className="text-[12px] text-white/45 hover:text-accent hover:underline"
                             >
                               {short(node.program, 4)}
                             </Link>
                           </div>
                         </td>
-                        <td className="px-3 py-2 text-[11px] uppercase text-white/55">
+                        <td className="px-3 py-2 text-[12px] uppercase text-white/55">
                           {node.kind}
                         </td>
                         <td className="px-3 py-2 text-right text-bone">{count(node.cu)}</td>
@@ -2330,7 +2500,7 @@ export function TraceDebuggerClient({
                                 style={{ width: `${Math.min(100, Math.max(3, node.sharePct))}%` }}
                               />
                             </div>
-                            <span className="w-11 text-right text-white/75">
+                            <span className="w-12 text-right text-white/75">
                               {node.sharePct.toFixed(1)}%
                             </span>
                           </div>
@@ -2359,7 +2529,7 @@ export function TraceDebuggerClient({
             right={
               <div className="flex flex-wrap items-center gap-1.5">
                 {selectedFrameId && (
-                  <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-accent">
+                  <span className="inline-flex items-center gap-1 font-mono text-[12px] text-accent">
                     <Funnel size={12} weight="bold" aria-hidden />
                     Filtered
                   </span>
@@ -2434,7 +2604,7 @@ export function TraceDebuggerClient({
               <div className="flex min-w-0 items-center gap-2.5">
                 <FileCode size={16} weight="bold" aria-hidden className="shrink-0 text-accent" />
                 {elfSymtab ? (
-                  <div className="min-w-0 font-mono text-[11.5px]">
+                  <div className="min-w-0 font-mono text-[12px]">
                     <span className="font-semibold text-up">{elfFileName}</span>
                     <span className="mx-2 text-white/30">·</span>
                     <span className="text-bone">
@@ -2446,7 +2616,7 @@ export function TraceDebuggerClient({
                     </span>
                   </div>
                 ) : (
-                  <span className="font-mono text-[11.5px] text-white/60">
+                  <span className="font-mono text-[12px] text-white/60">
                     Drop a local <span className="text-bone">.so</span> ELF binary to overlay Rust/Blood{" "}
                     <span className="text-bone">.symtab</span> symbols onto PCs (100% browser-local, never uploaded)
                   </span>
@@ -2464,7 +2634,7 @@ export function TraceDebuggerClient({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-white/15 bg-panel px-2.5 font-mono text-[11.5px] font-semibold text-bone transition-colors hover:border-blood/60 hover:bg-blood/15"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-white/15 bg-panel px-2.5 font-mono text-[12px] font-semibold text-bone transition-colors hover:border-blood/60 hover:bg-blood/15"
                 >
                   <UploadSimple size={12} weight="bold" aria-hidden />
                   <span>{elfSymtab ? "Replace .so ELF" : "Load .so ELF"}</span>
@@ -2477,7 +2647,7 @@ export function TraceDebuggerClient({
                       setElfFileName(null);
                       setElfError(null);
                     }}
-                    className="inline-flex h-7 items-center rounded-[6px] border border-white/12 px-2 font-mono text-[11.5px] text-white/60 hover:border-white/30 hover:text-white"
+                    className="inline-flex h-7 items-center rounded-[6px] border border-white/12 px-2 font-mono text-[12px] text-white/60 hover:border-white/30 hover:text-white"
                   >
                     Clear
                   </button>
@@ -2485,7 +2655,7 @@ export function TraceDebuggerClient({
               </div>
 
               {elfError && (
-                <p className="w-full font-mono text-[11.5px] text-down">{elfError}</p>
+                <p className="w-full font-mono text-[12px] text-down">{elfError}</p>
               )}
             </div>
 
@@ -2493,7 +2663,7 @@ export function TraceDebuggerClient({
             <div className="grid divide-y divide-white/10 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] lg:divide-x lg:divide-y-0">
               {/* Disassembled sBPF Instructions */}
               <div className="flex min-w-0 flex-col">
-                <div className="flex items-center justify-between border-b border-white/10 bg-[#09090b] px-4 py-2 font-mono text-[11px] text-white/50">
+                <div className="flex items-center justify-between border-b border-white/10 bg-[#09090b] px-4 py-2 font-mono text-[12px] text-white/50">
                   <span>DISASSEMBLED sBPF STREAM</span>
                   <span>
                     {activeStep ? `CU -${activeStep.cu} · Rem ${count(activeStep.cuRemaining)}` : ""}
@@ -2534,7 +2704,7 @@ export function TraceDebuggerClient({
                             )}
                             <span className="break-all text-bone">{st.disasm}</span>
                           </span>
-                          <span className="shrink-0 whitespace-nowrap text-right text-[11px] tabular-nums">
+                          <span className="shrink-0 whitespace-nowrap text-right text-[12px] tabular-nums">
                             {st.mem ? (
                               <span
                                 className={
@@ -2561,7 +2731,7 @@ export function TraceDebuggerClient({
 
               {/* r0..r10 Register Table with Changed-Register Crimson Highlight */}
               <div className="min-w-0 bg-panel">
-                <div className="flex items-center justify-between border-b border-white/10 bg-[#09090b] px-4 py-2 font-mono text-[11px] text-white/50">
+                <div className="flex items-center justify-between border-b border-white/10 bg-[#09090b] px-4 py-2 font-mono text-[12px] text-white/50">
                   <span>REGISTERS r0..r10 (64-BIT)</span>
                   <span className="text-accent">Crimson = mutated on step</span>
                 </div>
@@ -2586,7 +2756,7 @@ export function TraceDebuggerClient({
                               <td className="w-12 px-3.5 py-1.5 font-semibold text-white/60">
                                 r{rIdx}
                               </td>
-                              <td className="w-16 px-2 py-1.5 text-[11px] text-white/40">
+                              <td className="w-16 px-2 py-1.5 text-[12px] text-white/45">
                                 {REG_ROLES[rIdx]}
                               </td>
                               <td
@@ -2596,7 +2766,7 @@ export function TraceDebuggerClient({
                               >
                                 {val}
                               </td>
-                              <td className="px-3.5 py-1.5 text-right text-[11px]">
+                              <td className="px-3.5 py-1.5 text-right text-[12px]">
                                 {changed ? (
                                   <span className="text-accent" title={`Previous: ${prevVal}`}>
                                     MUTATED
@@ -2612,7 +2782,7 @@ export function TraceDebuggerClient({
                     </table>
 
                     {/* Active Step Memory Access Readout */}
-                    <div className="border-t border-white/10 bg-[#09090b] px-4 py-2.5 font-mono text-[11.5px]">
+                    <div className="border-t border-white/10 bg-[#09090b] px-4 py-2.5 font-mono text-[12px]">
                       {activeStep.mem ? (
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span
@@ -2692,7 +2862,7 @@ export function TraceDebuggerClient({
                             {diff.label ?? short(diff.pubkey, 5)}
                           </span>
                           <span
-                            className={`shrink-0 font-mono text-[11.5px] font-semibold tabular-nums ${
+                            className={`shrink-0 font-mono text-[12px] font-semibold tabular-nums ${
                               diff.lamportsDelta > 0
                                 ? "text-up"
                                 : diff.lamportsDelta < 0
@@ -2703,7 +2873,7 @@ export function TraceDebuggerClient({
                             {formatSolDelta(diff.lamportsDelta)}
                           </span>
                         </div>
-                        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[11px] text-white/45">
+                        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[12px] text-white/45">
                           <span className="truncate">{short(diff.pubkey, 6)}</span>
                           <span className="shrink-0 text-accent">
                             {diff.changedBytes}B diff
@@ -2728,10 +2898,15 @@ export function TraceDebuggerClient({
                           </Link>
                           <CopyHashButton value={activeDiff.pubkey} size={12} />
                         </div>
-                        <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-white/55">
-                          <span>Owner: {activeDiff.ownerName ?? (activeDiff.owner ? short(activeDiff.owner, 4) : "-")}</span>
+                        <div className="flex flex-wrap items-center gap-3 text-[12px] text-white/55">
                           <span>
-                            Data: {count(activeDiff.dataLenBefore)}B → {count(activeDiff.dataLenAfter)}B
+                            Owner:{" "}
+                            {activeDiff.ownerName ??
+                              (activeDiff.owner ? short(activeDiff.owner, 4) : "—")}
+                          </span>
+                          <span>
+                            Data: {count(activeDiff.dataLenBefore)}B →{" "}
+                            {count(activeDiff.dataLenAfter)}B
                           </span>
                           <span className="text-accent">{activeDiff.changedBytes} changed bytes</span>
                         </div>
@@ -2748,14 +2923,16 @@ export function TraceDebuggerClient({
                               key={`${chunk.offset}-${cIdx}`}
                               className="overflow-x-auto rounded-[8px] border border-white/10 bg-panel p-3"
                             >
-                              <div className="mb-2 flex items-center justify-between text-[11px] text-white/50">
+                              <div className="mb-2 flex items-center justify-between text-[12px] text-white/50">
                                 <span>Offset 0x{chunk.offset.toString(16).padStart(4, "0")}</span>
                                 <span>{maxLen} bytes</span>
                               </div>
 
                               <div className="grid gap-1.5">
                                 <div className="flex items-center gap-3">
-                                  <span className="w-12 shrink-0 text-[11px] text-white/45">BEFORE</span>
+                                  <span className="w-14 shrink-0 text-[12px] text-white/45">
+                                    BEFORE
+                                  </span>
                                   <div className="flex flex-wrap gap-1.5">
                                     {Array.from({ length: maxLen }, (_, bIdx) => {
                                       const bb = beforeBytes[bIdx] ?? "--";
@@ -2775,13 +2952,15 @@ export function TraceDebuggerClient({
                                       );
                                     })}
                                   </div>
-                                  <span className="ml-auto hidden text-[11px] text-white/35 sm:inline">
+                                  <span className="ml-auto hidden text-[12px] text-white/35 sm:inline">
                                     {hexToAscii(chunk.beforeHex)}
                                   </span>
                                 </div>
 
                                 <div className="flex items-center gap-3">
-                                  <span className="w-12 shrink-0 text-[11px] text-accent">AFTER</span>
+                                  <span className="w-14 shrink-0 text-[12px] text-accent">
+                                    AFTER
+                                  </span>
                                   <div className="flex flex-wrap gap-1.5">
                                     {Array.from({ length: maxLen }, (_, bIdx) => {
                                       const bb = beforeBytes[bIdx] ?? "--";
@@ -2801,7 +2980,7 @@ export function TraceDebuggerClient({
                                       );
                                     })}
                                   </div>
-                                  <span className="ml-auto hidden text-[11px] text-white/45 sm:inline">
+                                  <span className="ml-auto hidden text-[12px] text-white/45 sm:inline">
                                     {hexToAscii(chunk.afterHex)}
                                   </span>
                                 </div>
