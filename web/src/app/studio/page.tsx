@@ -3,8 +3,7 @@ import { StudioClient } from "@/components/studio/StudioClient";
 
 export const metadata: Metadata = {
   title: "Blood Studio | Blood Client",
-  description:
-    "Interactive 4-pane Blood 0.0.23 to Solana sBPF v3 browser compiler, 1-click compile-time exploit lab, Murmur3 syscall disassembler, and live Blood SVM runner.",
+  description: "Write a Solana program in Blood, build it and run it, right in the browser.",
 };
 
 export default function StudioPage() {
