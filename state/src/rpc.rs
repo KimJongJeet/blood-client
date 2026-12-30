@@ -4999,14 +4999,21 @@ impl RpcEngine {
             .and_then(|c| c.get("innerInstructions"))
             .and_then(Value::as_bool)
             == Some(true);
-        let sim_path = if want_inner {
-            "/market/rpc/simulate?inner=1"
-        } else {
-            "/market/rpc/simulate"
+        let wanted = match parse_simulated_accounts(cfg) {
+            Ok(wanted) => wanted,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm"),
         };
+        let mut sim_path = "/market/rpc/simulate".to_string();
+        if want_inner {
+            sim_path.push_str("?inner=1");
+        }
+        if let Some(wanted) = wanted.as_ref().filter(|w| !w.addresses.is_empty()) {
+            sim_path.push_str(if want_inner { "&after=" } else { "?after=" });
+            sim_path.push_str(&wanted.addresses.join(","));
+        }
 
         let mut sim = match self
-            .post_node_json(sim_path, "application/octet-stream", wire.clone(), true)
+            .post_node_json(&sim_path, "application/octet-stream", wire.clone(), true)
             .await
         {
             Some(v) => v,
@@ -5020,13 +5027,14 @@ impl RpcEngine {
             }
         };
 
+        // The engine reads by itself what it lacks before it answers. What it still names is handed to it.
         let mut hydrated_from_state = false;
-        if sim.get("sure").and_then(Value::as_bool) == Some(false) {
+        if !simulation_ran(&sim) {
             let needed = collect_missing_and_stale_keys(&sim);
             if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
                 if self.hydrate_svm_from_nvme(&needed).await {
                     if let Some(retried) = self
-                        .post_node_json(sim_path, "application/octet-stream", wire, true)
+                        .post_node_json(&sim_path, "application/octet-stream", wire, true)
                         .await
                     {
                         sim = retried;
@@ -5036,13 +5044,8 @@ impl RpcEngine {
             }
         }
 
-        if sim.get("sure").and_then(Value::as_bool) != Some(true) {
-            return err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Simulation could not resolve all required account state locally",
-                "blood-svm",
-            );
+        if !simulation_ran(&sim) {
+            return err_outcome(id, ERR_SERVER_ERROR, &simulation_refusal(&sim), "blood-svm");
         }
 
         let slot = json_u64_any(&sim, &["slot"]).unwrap_or_else(|| self.head_slot_local());
@@ -5062,10 +5065,33 @@ impl RpcEngine {
             .cloned()
             .unwrap_or(Value::Null);
 
+        // A transaction that fails changes nothing, and a node names no account then.
+        let accounts = match &wanted {
+            None => Value::Null,
+            Some(wanted) if !err_val.is_null() => json!(vec![Value::Null; wanted.addresses.len()]),
+            Some(wanted) => self.simulated_accounts(&sim, slot, wanted).await,
+        };
+
         let mut val_obj = Map::new();
         val_obj.insert("err".to_string(), err_val);
         val_obj.insert("logs".to_string(), logs);
-        val_obj.insert("accounts".to_string(), Value::Null);
+        val_obj.insert("accounts".to_string(), accounts);
+        let replaced = cfg
+            .and_then(|c| c.get("replaceRecentBlockhash"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if replaced {
+            let newest = self.templates.load();
+            if let Some(blockhash) = newest.last_blockhash.as_deref() {
+                val_obj.insert(
+                    "replacementBlockhash".to_string(),
+                    json!({
+                        "blockhash": blockhash,
+                        "lastValidBlockHeight": newest.last_valid_block_height,
+                    }),
+                );
+            }
+        }
         val_obj.insert("unitsConsumed".to_string(), json!(units_consumed));
         val_obj.insert("returnData".to_string(), return_data);
         val_obj.insert("loadedAccountsDataSize".to_string(), json!(loaded_size));
@@ -5094,6 +5120,34 @@ impl RpcEngine {
                 "blood-svm"
             },
         )
+    }
+
+    /// The accounts that the caller asked for as they stand after the run, in the order asked. What the engine cannot
+    /// say is not named by the transaction, so it is as the chain has it.
+    async fn simulated_accounts(&self, sim: &Value, slot: u64, wanted: &SimulatedAccounts) -> Value {
+        let mut out = vec![Value::Null; wanted.addresses.len()];
+        let mut rest = Vec::new();
+        for (i, entry) in out.iter_mut().enumerate() {
+            let told = &sim["after"][i];
+            if told["known"].as_bool() != Some(true) {
+                rest.push(i);
+            } else if let Some(account) = parse_simulated_account(&told["account"], slot) {
+                *entry = encode_pushed_account(&account, wanted.encoding, Some(&self.db));
+            }
+        }
+        if !rest.is_empty() {
+            let keys: Vec<&str> = rest.iter().map(|i| wanted.addresses[*i].as_str()).collect();
+            let params = json!([keys, { "encoding": wanted.encoding_name }]);
+            let answer = self
+                .rpc_get_multiple_accounts(Value::Null, &params)
+                .await
+                .payload
+                .into_value();
+            for (at, i) in rest.into_iter().enumerate() {
+                out[i] = answer["result"]["value"][at].clone();
+            }
+        }
+        Value::Array(out)
     }
 
     async fn rpc_send_bundle(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -5453,7 +5507,7 @@ impl RpcEngine {
             .post_node_json(sim_path, "application/octet-stream", payload.clone(), true)
             .await
         {
-            if sim.get("sure").and_then(Value::as_bool) == Some(false) {
+            if !simulation_ran(&sim) {
                 let needed = collect_missing_and_stale_keys(&sim);
                 if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
                     if self.hydrate_svm_from_nvme(&needed).await {
@@ -5468,7 +5522,7 @@ impl RpcEngine {
                 }
             }
 
-            if sim.get("sure").and_then(Value::as_bool) == Some(true) {
+            if simulation_ran(&sim) {
                 if let Some(formatted) = format_svm_simulate_bundle(&sim, &tx_sigs, want_inner) {
                     return ok_outcome(
                         id,
@@ -5481,12 +5535,7 @@ impl RpcEngine {
                     );
                 }
             } else {
-                return err_outcome(
-                    id,
-                    ERR_SERVER_ERROR,
-                    "Bundle simulation could not resolve all required account state locally",
-                    "blood-svm",
-                );
+                return err_outcome(id, ERR_SERVER_ERROR, &simulation_refusal(&sim), "blood-svm");
             }
         }
 
@@ -5513,13 +5562,8 @@ impl RpcEngine {
                     "blood-svm",
                 );
             };
-            if sim.get("sure").and_then(Value::as_bool) != Some(true) {
-                return err_outcome(
-                    id,
-                    ERR_SERVER_ERROR,
-                    "Bundle simulation could not resolve all required account state locally",
-                    "blood-svm",
-                );
+            if !simulation_ran(&sim) {
+                return err_outcome(id, ERR_SERVER_ERROR, &simulation_refusal(&sim), "blood-svm");
             }
             max_slot = max_slot.max(json_u64_any(&sim, &["slot"]).unwrap_or(0));
             let err_val = sim.get("err").cloned().unwrap_or(Value::Null);
@@ -8939,6 +8983,95 @@ fn encode_simulate_bundle_payload(wire_txs: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// Which accounts the caller of `simulateTransaction` wants to see as they stand after the run, and how.
+struct SimulatedAccounts {
+    addresses: Vec<String>,
+    encoding: crate::events::AccountEncoding,
+    encoding_name: &'static str,
+}
+
+fn parse_simulated_accounts(
+    cfg: Option<&Map<String, Value>>,
+) -> Result<Option<SimulatedAccounts>, &'static str> {
+    use crate::events::AccountEncoding as Wanted;
+    let Some(raw) = cfg.and_then(|c| c.get("accounts")).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let wanted = raw
+        .as_object()
+        .ok_or("accounts must be an object with addresses and an optional encoding")?;
+    let (encoding, encoding_name) = match wanted.get("encoding").filter(|v| !v.is_null()) {
+        None => (Wanted::Base64, "base64"),
+        Some(v) => match v.as_str() {
+            Some("base64") => (Wanted::Base64, "base64"),
+            Some("base64+zstd") => (Wanted::Base64Zstd, "base64+zstd"),
+            Some("jsonParsed") => (Wanted::JsonParsed, "jsonParsed"),
+            Some("base58") | Some("binary") => return Err("base58 encoding not supported"),
+            _ => return Err("Unsupported encoding: use base64, base64+zstd, or jsonParsed"),
+        },
+    };
+    let list = wanted
+        .get("addresses")
+        .and_then(Value::as_array)
+        .ok_or("accounts.addresses must be an array of Solana addresses")?;
+    if list.len() > MAX_ACCOUNTS_BATCH {
+        return Err("Too many accounts provided; max 100");
+    }
+    let addresses = list
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .and_then(decode_pubkey)
+                .map(|key| encode_pubkey(&key))
+                .ok_or("Invalid Solana address in accounts.addresses")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(SimulatedAccounts {
+        addresses,
+        encoding,
+        encoding_name,
+    }))
+}
+
+/// An account as the engine writes it after a simulation.
+fn parse_simulated_account(raw: &Value, slot: u64) -> Option<StoredAccount> {
+    Some(StoredAccount {
+        slot,
+        lamports: raw["lamports"].as_u64()?,
+        owner: raw["owner"].as_str().and_then(decode_pubkey)?,
+        executable: raw["executable"].as_bool().unwrap_or(false),
+        rent_epoch: u64::MAX,
+        sure: true,
+        stale: false,
+        data: base64::engine::general_purpose::STANDARD
+            .decode(raw["dataBase64"].as_str()?)
+            .ok()?,
+    })
+}
+
+/// Whether the engine has run it to its end. It need not be sure of every account: one that every block writes to is
+/// taken as the engine knows it, the way a node takes it from its newest bank.
+fn simulation_ran(sim: &Value) -> bool {
+    if sim["sure"].as_bool() == Some(true) {
+        return true;
+    }
+    let lacks_nothing = sim["missing"].as_array().is_some_and(Vec::is_empty);
+    lacks_nothing && sim["doubt"].as_bool() == Some(false)
+}
+
+/// Why the engine could not run it, for whoever asked.
+fn simulation_refusal(sim: &Value) -> String {
+    let missing: Vec<&str> = sim["missing"]
+        .as_array()
+        .map(|list| list.iter().filter_map(Value::as_str).take(4).collect())
+        .unwrap_or_default();
+    if missing.is_empty() {
+        "The transaction calls something that cannot be simulated here".to_string()
+    } else {
+        format!("Simulation needs accounts that are not known here yet: {}", missing.join(", "))
+    }
+}
+
 fn collect_missing_and_stale_keys(sim: &Value) -> Vec<String> {
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
@@ -11423,6 +11556,120 @@ mod tests {
         assert_eq!(&raw_seed[10..42], &fresh_pk);
 
         srv.abort();
+    }
+
+    /// A node whose simulations always answer `said`, and the paths that it was asked with.
+    async fn spawn_simulator(said: Value) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&asked);
+        let router = Router::new().route(
+            "/market/rpc/simulate",
+            post(move |uri: axum::http::Uri, _body: Bytes| {
+                let (heard, said) = (Arc::clone(&heard), said.clone());
+                async move {
+                    heard.lock().unwrap().push(uri.to_string());
+                    Json(said)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), asked, server)
+    }
+
+    async fn simulate(engine: &RpcEngine, config: Value) -> Value {
+        let (wire, _) = build_minimal_signed_tx(0x42);
+        let tx = base64::engine::general_purpose::STANDARD.encode(&wire);
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "simulateTransaction", "params": [tx, config] });
+        let request = Bytes::from(serde_json::to_vec(&request).unwrap());
+        read_response_json(engine.handle_post(&HeaderMap::new(), request).await).await.2
+    }
+
+    #[tokio::test]
+    async fn simulate_transaction_tells_how_the_accounts_stand_afterwards() {
+        let (paid, gone, other) = ([0xA1u8; 32], [0xA2u8; 32], [0xA3u8; 32]);
+        let said = json!({
+            "slot": 420_000_007u64, "sure": false, "doubt": false, "err": null, "logs": [], "unitsConsumed": 150u64,
+            "loadedAccountsDataSize": 0u64, "returnData": null, "innerInstructions": [], "missing": [],
+            "stale": [encode_pubkey(&paid)],
+            "after": [
+                { "known": true, "account": { "lamports": 77u64, "owner": encode_pubkey(&SPL_TOKEN_PROGRAM_ID), "executable": false, "space": 3u64, "dataBase64": "AQID" } },
+                { "known": true, "account": null },
+                { "known": false, "account": null }
+            ]
+        });
+        let (url, asked, server) = spawn_simulator(said).await;
+        let (engine, db, _dir) = build_engine(url, "");
+        let row = StoredAccount {
+            slot: 420_000_000, lamports: 5_000_000, owner: SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, sure: true, stale: false, data: Vec::new(),
+        };
+        db.put_accounts_batch(&[(other, row)]).unwrap();
+        complete_snapshot(&db, 420_000_000);
+
+        // One account that is written in every block does not keep it from running.
+        let addresses = [encode_pubkey(&paid), encode_pubkey(&gone), encode_pubkey(&other)];
+        let body = simulate(&engine, json!({ "encoding": "base64", "accounts": { "encoding": "base64", "addresses": addresses } })).await;
+        let value = &body["result"]["value"];
+        assert_eq!(body["result"]["context"]["slot"], 420_000_007u64, "{body}");
+        assert_eq!(value["accounts"].as_array().map(Vec::len), Some(3), "{body}");
+        assert_eq!(value["accounts"][0]["lamports"], 77u64);
+        assert_eq!(value["accounts"][0]["data"], json!(["AQID", "base64"]));
+        assert_eq!(value["accounts"][0]["owner"], encode_pubkey(&SPL_TOKEN_PROGRAM_ID));
+        assert_eq!(value["accounts"][0]["space"], 3u64);
+        assert!(value["accounts"][1].is_null());
+        // The transaction does not name this one, so it is as the chain has it.
+        assert_eq!(value["accounts"][2]["lamports"], 5_000_000u64);
+        assert_eq!(asked.lock().unwrap()[0], format!("/market/rpc/simulate?after={}", addresses.join(",")));
+
+        // Nobody asks, nobody is told. And a node knows no base58 here.
+        let body = simulate(&engine, json!({ "encoding": "base64", "innerInstructions": true })).await;
+        assert!(body["result"]["value"]["accounts"].is_null());
+        assert_eq!(asked.lock().unwrap()[1], "/market/rpc/simulate?inner=1");
+        for accounts in [
+            json!({ "encoding": "base58", "addresses": addresses }),
+            json!({ "addresses": ["nobody"] }),
+            json!({ "addresses": vec![addresses[0].clone(); MAX_ACCOUNTS_BATCH + 1] }),
+            json!([addresses[0]]),
+        ] {
+            let body = simulate(&engine, json!({ "encoding": "base64", "accounts": accounts })).await;
+            assert_eq!(body["error"]["code"], ERR_INVALID_PARAMS, "{body}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn simulate_transaction_names_no_accounts_if_it_fails_and_refuses_what_did_not_run() {
+        let said = |doubt: bool, missing: Value, err: Value| {
+            json!({
+                "slot": 420_000_007u64, "sure": false, "doubt": doubt, "err": err, "logs": [], "unitsConsumed": 150u64,
+                "loadedAccountsDataSize": 0u64, "returnData": null, "innerInstructions": [], "missing": missing, "stale": [], "after": []
+            })
+        };
+        let address = encode_pubkey(&[0xA1u8; 32]);
+        let config = json!({ "encoding": "base64", "accounts": { "addresses": [address, address] } });
+
+        let failed = json!({ "InstructionError": [0, { "Custom": 1 }] });
+        let (url, _, server) = spawn_simulator(said(false, json!([]), failed.clone())).await;
+        let (engine, _db, _dir) = build_engine(url, "");
+        let body = simulate(&engine, config.clone()).await;
+        assert_eq!(body["result"]["value"]["err"], failed, "{body}");
+        assert_eq!(body["result"]["value"]["accounts"], json!([null, null]));
+        server.abort();
+
+        for (doubt, missing, word) in [
+            (false, json!([address]), address.as_str()),
+            (true, json!([]), "cannot be simulated here"),
+        ] {
+            let (url, _, server) = spawn_simulator(said(doubt, missing, Value::Null)).await;
+            let (engine, _db, _dir) = build_engine(url, "");
+            let body = simulate(&engine, config.clone()).await;
+            assert_eq!(body["error"]["code"], ERR_SERVER_ERROR, "{body}");
+            assert!(body["error"]["message"].as_str().unwrap().contains(word), "{body}");
+            server.abort();
+        }
     }
 
     #[test]
