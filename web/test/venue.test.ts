@@ -6,7 +6,7 @@ import { PublicKey } from "@solana/web3.js";
 import type { Get } from "../src/lib/book.ts";
 import { USDC_MINT } from "../src/lib/token.ts";
 import { fillAt, type Kind, type Venue } from "../src/lib/venue.ts";
-import { type Find, readVenues, tradesAgainst } from "../src/lib/venue-read.ts";
+import { type Find, type Held, readVenues, tradesAgainst } from "../src/lib/venue-read.ts";
 import { venueSwap, workOf } from "../src/lib/venue-trade.ts";
 
 // The pools of Raydium and Meteora. The accounts are recorded from mainnet, and beside them stands what the programs there
@@ -200,6 +200,69 @@ test("pools that somebody has seen are found without asking the programs", async
     const found = await readVenues(again.coin, again.other, deaf, again.chain.get, seen);
     assert.deepEqual(found.map(({ address }) => address), all.map(({ address }) => address));
     assert.equal((await tradesAgainst(again.coin, deaf, again.chain.get, seen))?.toBase58(), other.toBase58());
+  }
+});
+
+/** Who has the most of a coin, out of the vaults of a pair. In those of `other` there is another amount than it was. */
+async function heldIn({ get }: ReturnType<typeof chainOf>, pools: Pair["pools"], coin: PublicKey, other: Record<string, bigint> = {}): ReturnType<Held> {
+  const vaults = pools.flatMap((pool) => pool.vaults).map((vault) => new PublicKey(vault));
+  const accounts = (await get(vaults)).map((account) => Buffer.from(account!.data));
+  const rows = accounts.map((data, i) => ({ address: vaults[i], mint: data.subarray(0, 32), owner: new PublicKey(data.subarray(32, 64)), amount: other[vaults[i].toBase58()] ?? data.readBigUInt64LE(64) }));
+  return rows.filter(({ mint }) => mint.equals(coin.toBuffer())).sort((x, y) => (x.amount < y.amount ? 1 : -1));
+}
+/** In these programs the vaults do not say which pool they are of. */
+const KEPT: Kind[] = ["raydium", "cpmm", "damm"];
+const addressesOf = (some: { address: string }[]) => some.map(({ address }) => address).sort();
+
+test("the pools of a coin are found by who has the most of it, and only one that nobody can name is looked for in its program", async () => {
+  const kinds = new Set<Kind>();
+  for (const pair of withPools) {
+    const [first, second] = [renamed(pair), renamed(pair)];
+    const alike = Object.fromEntries(pair.pools.flatMap(({ vaults }) => vaults).map((vault, i) => [vault, 1_000n + BigInt(i)]));
+    const found = await readVenues(first.coin, first.other, first.chain.find, first.chain.get, undefined, (coin) => heldIn(first.chain, pair.pools, coin, alike));
+    assert.deepEqual(addressesOf(found), addressesOf(pair.pools));
+    const kept = pair.pools.map(({ kind }) => kind).filter((kind) => KEPT.includes(kind));
+    assert.deepEqual([...new Set(first.chain.asked)].sort(), [...new Set(kept)].map((kind) => SIZES[kind]).sort());
+    // Whoever has seen the coin traded there can name it.
+    const seen = async () => pair.pools.map(({ address }) => new PublicKey(address));
+    const named = await readVenues(second.coin, second.other, second.chain.find, second.chain.get, seen, (coin) => heldIn(second.chain, pair.pools, coin, alike));
+    assert.deepEqual([addressesOf(named), second.chain.asked], [addressesOf(pair.pools), []]);
+    for (const { kind } of found) kinds.add(kind);
+  }
+  assert.deepEqual([...kinds].sort(), ["clmm", "cpmm", "damm", "dlmm", "raydium"]);
+});
+
+test("nobody goes through a whole program for a pool with next to nothing of the coin, nor for a coin that lies in none", async () => {
+  const pair = withPools.find(({ pools }) => new Set(pools.map(({ kind }) => kind)).size > 1)!;
+  const [deep, poor] = pair.pools;
+  const { chain, coin, other } = renamed(pair);
+  const seen = async () => [new PublicKey(deep.address)];
+  const amounts = Object.fromEntries([...deep.vaults.map((vault) => [vault, 10_000n]), ...poor.vaults.map((vault) => [vault, 9n])]) as Record<string, bigint>;
+  const found = await readVenues(coin, other, chain.find, chain.get, seen, (of) => heldIn(chain, pair.pools, of, amounts));
+  const none = renamed(pair);
+  const nothing = await readVenues(none.coin, none.other, none.chain.find, none.chain.get, undefined, async () => []);
+  assert.deepEqual([addressesOf(found), chain.asked, nothing, none.chain.asked], [[deep.address], [], [], []]);
+  // If nobody can say who has it, there may well be a pool.
+  const lost = renamed(pair);
+  await assert.rejects(readVenues(lost.coin, lost.other, lost.chain.find, lost.chain.get, undefined, () => Promise.reject(new Error("no answer"))), /cannot be read/);
+});
+
+test("a program that takes long holds up nobody who has a pool already, and the next one who asks has its pools too", async () => {
+  const pair = withPools.find(({ pools }) => new Set(pools.map(({ kind }) => kind)).size > 1)!;
+  const { chain: { find, get }, coin, other } = renamed(pair);
+  let answer = () => {};
+  const done = new Promise<void>((resolve) => (answer = resolve));
+  const read = async () => addressesOf(await readVenues(coin, other, (...asked) => done.then(() => find(...asked)), get, async () => [new PublicKey(pair.pools[0].address)]));
+  const start = performance.now();
+  assert.deepEqual(await read(), [pair.pools[0].address]);
+  assert.ok(performance.now() - start < 1_000);
+  answer();
+  const { now } = Date;
+  Date.now = () => now() + 2_100;
+  try {
+    assert.deepEqual(await read(), addressesOf(pair.pools));
+  } finally {
+    Date.now = now;
   }
 });
 

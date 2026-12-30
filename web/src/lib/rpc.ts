@@ -12,7 +12,7 @@ const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
 /** Our own server lets this site ask as often as it has to. Nobody else is told the key. */
 const headersFor = (door: string) => ({ "content-type": "application/json", ...(SEND_KEY && HOME && door === `${HOME}/state/rpc` ? { "x-send-key": SEND_KEY } : {}) });
 
-const RPC_TIMEOUT_MS = 8_000;
+const [RPC_TIMEOUT_MS, RPC_SLOW_MS] = [8_000, 30_000];
 /** Without an answer after this long, a question goes out once more. */
 const RPC_LATE_MS = 1_200;
 /** These do something, so nobody may ask for them twice. */
@@ -113,16 +113,21 @@ async function callBloodEndpoint<T>(
 }
 
 /** Asks our RPC. Only where nobody has heard the question, the next address is tried: an answer that says no is an answer. */
-export async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
+export const rpc = <T>(method: string, ...params: unknown[]) => ask<T>(method, params, RPC_TIMEOUT_MS, !DEEDS.includes(method));
+
+/** For what takes our RPC long, because it goes through all accounts of a program. It gets the time, and nobody makes it do that twice. */
+export const rpcSlowly = <T>(method: string, ...params: unknown[]) => ask<T>(method, params, RPC_SLOW_MS, false);
+
+async function ask<T>(method: string, params: unknown[], timeLimitMs: number, again: boolean): Promise<T> {
   let error: Error = new RpcError("Blood RPC endpoint is not configured.");
-  const until = Date.now() + RPC_TIMEOUT_MS;
+  const until = Date.now() + timeLimitMs;
   for (const door of DOORS) {
     const call = async (timeoutMs: number) => {
       const res = await callBloodEndpoint<T>(door, method, params, timeoutMs);
       if (!res.ok) error = res.error;
       return res.ok || !res.unheard || res.refused ? res : undefined;
     };
-    const res = await (DEEDS.includes(method) ? call(until - Date.now()) : twice(call, until - Date.now(), RPC_LATE_MS));
+    const res = await (again ? twice(call, until - Date.now(), RPC_LATE_MS) : call(until - Date.now()));
     if (res?.ok) return res.value;
     if (res && !res.unheard) throw res.error;
     if (Date.now() >= until) break;

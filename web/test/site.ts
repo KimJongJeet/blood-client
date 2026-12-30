@@ -15,12 +15,15 @@ const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "../src");
 const HOME = pathToFileURL(SRC).href;
 /** Every name leads somewhere on the internet, and one that begins with "inside." into the server's own network. */
 const DNS = `export const lookup = async (name) => [{ address: name.startsWith("inside.") ? "10.0.0.7" : "1.1.1.1", family: 4 }];`;
-const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS]]);
+/** What the server does after its answer is done here at once. */
+const NEXT = "export const after = (work) => void Promise.resolve().then(work);";
+const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS], ["virtual:next", NEXT]]);
 
 registerHooks({
   resolve(specifier, context, next) {
     const parent = context.parentURL ?? "";
     if (specifier === "server-only") return { shortCircuit: true, url: "virtual:server-only" };
+    if (specifier === "next/server" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:next" };
     if (specifier === "node:dns/promises" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:dns" };
     const path = specifier.startsWith("@/") ? resolve(SRC, specifier.slice(2)) : specifier.startsWith(".") && parent.startsWith(HOME) ? resolve(dirname(fileURLToPath(parent)), specifier) : null;
     const file = path && [path, `${path}.ts`].find((one) => one.endsWith(".ts") && existsSync(one));

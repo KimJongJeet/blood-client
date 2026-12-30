@@ -12,7 +12,7 @@ import {
 import { type BloodSource, isPlainObject, mergeBloodSources, type SvmAccountRecord } from "./blood-rpc";
 import { callBloodRpc } from "./blood-rpc-server";
 import { postMarket, postState, readState } from "./node";
-import { type Account, bytesOf, rpc, RpcError } from "./rpc";
+import { type Account, bytesOf, rpc, RpcError, rpcSlowly } from "./rpc";
 import { parseJsonSafe } from "./wallet-hybrid";
 
 // What this site's own pages read from the chain, out of our two servers: the price engine first, which runs the blocks as
@@ -201,10 +201,11 @@ async function everyoneIsFiled(): Promise<boolean> {
 
 /**
  * The accounts of a program that are `size` long and have these addresses in them, each with its bytes from `from` to `to`.
- * Throws if there seem to be none while not every account is filed yet: that says nothing.
+ * Throws if there seem to be none while not every account is filed yet: that says nothing. Of a program with millions of
+ * accounts this takes our state many seconds, and for that there is `by`.
  */
-export async function bloodFindAccounts(program: string, size: number, holds: readonly (readonly [at: number, address: string])[] = [], from = 0, to = 0): Promise<{ address: string; data: Buffer }[]> {
-  const { accounts } = await rpc<{ accounts: { pubkey: string; account: Account }[] }>("getProgramAccountsV2", program, {
+export async function bloodFindAccounts(program: string, size: number, holds: readonly (readonly [at: number, address: string])[] = [], from = 0, to = 0, by: typeof rpc = rpc): Promise<{ address: string; data: Buffer }[]> {
+  const { accounts } = await by<{ accounts: { pubkey: string; account: Account }[] }>("getProgramAccountsV2", program, {
     encoding: "base64",
     commitment: "confirmed",
     filters: [{ dataSize: size }, ...holds.map(([offset, bytes]) => ({ memcmp: { offset, bytes } }))],
@@ -215,11 +216,11 @@ export async function bloodFindAccounts(program: string, size: number, holds: re
   return accounts.map(({ pubkey, account }) => ({ address: pubkey, data: bytesOf(account) }));
 }
 
-/** The accounts with the most of a coin in them, the fullest one first: whose they are, how much is in there, and at which slot.
+/** The accounts with the most of a coin in them, the fullest one first: where and whose they are, how much is in there, and at which slot.
  *  Throws if there seem to be none while not every account is filed yet. */
-export async function bloodFullestAccounts(mint: string, program: string, most: number): Promise<{ slot: number; accounts: { owner: string; amount: bigint }[] }> {
+export async function bloodFullestAccounts(mint: string, program: string, most: number): Promise<{ slot: number; accounts: { address: string; owner: string; amount: bigint }[] }> {
   // The state server has the accounts of a coin in this order. The mint comes first in them, and then what is asked for here.
-  const { context, value } = await rpc<{ context: { slot: number }; value: { accounts: { account: Account }[] } }>("getProgramAccountsV2", program, {
+  const { context, value } = await rpc<{ context: { slot: number }; value: { accounts: { pubkey: string; account: Account }[] } }>("getProgramAccountsV2", program, {
     encoding: "base64",
     commitment: "confirmed",
     withContext: true,
@@ -228,8 +229,8 @@ export async function bloodFullestAccounts(mint: string, program: string, most: 
     limit: most,
   });
   if (!value.accounts.length && !(await everyoneIsFiled())) throw new RpcError("The accounts of this coin cannot be read right now");
-  const read = value.accounts.map(({ account }) => bytesOf(account));
-  return { slot: context.slot, accounts: read.map((bytes) => ({ owner: base58(bytes.subarray(0, 32)), amount: bytes.readBigUInt64LE(32) })) };
+  const read = value.accounts.map(({ pubkey, account }) => ({ address: pubkey, bytes: bytesOf(account) }));
+  return { slot: context.slot, accounts: read.map(({ address, bytes }) => ({ address, owner: base58(bytes.subarray(0, 32)), amount: bytes.readBigUInt64LE(32) })) };
 }
 
 /** What the engine has of these as they are right now, and undefined for the rest. Nobody is waited for. */

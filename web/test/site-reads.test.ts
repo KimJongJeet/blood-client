@@ -266,8 +266,16 @@ test("a pool that nobody has ever opened is not there, and one that cannot be re
   assert.deepEqual([lost.status, lost.body], [502, { error: "The pool cannot be read right now." }]);
 });
 
+/** Who has the most of a coin: accounts with the owner and the amount of each. What programs have besides is `else`. */
+const holding = (rows: [owner: string, amount: bigint][], other: Page = nothing): Page => (body) => {
+  const [, config] = JSON.parse(body) as [string, { withContext?: boolean }];
+  if (!config.withContext) return other(body);
+  const data = ([owner, amount]: [string, bigint]) => Buffer.concat([new PublicKey(owner).toBuffer(), Buffer.from(new BigUint64Array([amount]).buffer)]).toString("base64");
+  return { context: { slot: X }, value: { accounts: rows.map((row) => ({ pubkey: Keypair.generate().publicKey.toBase58(), account: { data: [data(row), "base64"], owner: "" } })) } };
+};
+
 test("pools of others that could not be looked for are looked for again right away", async () => {
-  const [one, other] = [WSOL, Keypair.generate().publicKey].map(String);
+  const [one, other] = [WSOL.toBase58(), BLOOD];
   // What the RPC says while it does not have every account yet.
   const refused: Page = () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32016, message: "Not every account is here yet." } });
   let list = refused;
@@ -279,7 +287,7 @@ test("pools of others that could not be looked for are looked for again right aw
   const [, , first] = await look();
   assert.ok(Number(first) > 0);
   assert.deepEqual(await look(), [502, undefined, first]);
-  list = nothing;
+  list = holding([[ME.toBase58(), 5n]]);
   const { now } = Date;
   Date.now = () => now() + 2_000;
   try {
@@ -289,6 +297,20 @@ test("pools of others that could not be looked for are looked for again right aw
   } finally {
     Date.now = now;
   }
+});
+
+test("a program is asked for a pool only if it has one, and only once, however long it takes", async () => {
+  const RAYDIUM = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1";
+  const look = async (rows: [string, bigint][]) => {
+    let long = 0;
+    const list = holding(rows, (body) => (long++, mute(body)));
+    const { get } = site({ "/state/accounts": state({ ...chain }), "/market/rpc/accounts": engine(), "/state/health": filed(true), "rpc getProgramAccountsV2": list });
+    const { status, body } = await get("venues/[one]/[other]", { one: WSOL.toBase58(), other: BLOOD });
+    return [status, body.venues, long];
+  };
+  assert.deepEqual(await look([[ME.toBase58(), 5n]]), [200, [], 0]);
+  // One for each of the two places where the coin may stand in a pool.
+  assert.deepEqual(await look([[ME.toBase58(), 50n], [RAYDIUM, 5n]]), [502, undefined, 2]);
 });
 
 test("our own servers are told that this site is asking, and nobody else is", async () => {

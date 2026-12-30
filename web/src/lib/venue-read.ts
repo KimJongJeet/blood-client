@@ -1,20 +1,24 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
 import { TOKEN_2022, WSOL } from "./amm.ts";
 import { type Book, book, type Get, type Raw, taxOf, unread } from "./book.ts";
+import { PUMP_SWAP } from "./pump-trade.ts";
 import { SOL_MINT, USDC_MINT } from "./token.ts";
 import type { Kind, Venue, VenueSide } from "./venue.ts";
-import { CLMM, CPMM, DAMM, DLMM, RAYDIUM } from "./venue-trade.ts";
+import { CLMM, CPMM, DAMM, DLMM, RAYDIUM, SIGNS } from "./venue-trade.ts";
 import { type Bin, type Bins, binFee, type Swing, type Tick, tickFee, type Ticks } from "./venue-walk.ts";
 
 // Finds the pools that Raydium and Meteora have for two tokens and reads them, for /api/venues. Nobody is asked for a list:
-// the pools are accounts of their programs, and every one of them names its two tokens.
+// a pool keeps its tokens in accounts of its own, and one that matters is among those who have the most of a coin.
 
-/** Asks a program for its accounts of one size that have these keys in these places. Of each it gets one part. */
+/** Asks a program for its accounts of one size that have these keys in these places. Of each it gets one part. For that somebody
+ *  has to go through everything that the program has, and with a large one it takes many seconds. */
 export type Find = (program: PublicKey, size: number, keys: [at: number, key: PublicKey][], from: number, to: number) => Promise<{ address: PublicKey; data: Uint8Array }[]>;
 
 /** Names pools that somebody has seen a token traded in, whatever exchange they are of. */
 export type Seen = (mint: string) => Promise<PublicKey[]>;
 const NOBODY: Seen = async () => [];
+/** The accounts with the most of a coin, the fullest one first: where each is, whose it is, and how much is in there. */
+export type Held = (coin: PublicKey) => Promise<{ address: PublicKey; owner: PublicKey; amount: bigint }[]>;
 
 interface Now {
   slot: bigint;
@@ -300,29 +304,90 @@ const spotsAt = async (kind: Kind, keys: [number, PublicKey][], find: Find): Pro
 
 /** Of the pools that a coin was seen in, so many are looked up, the deepest ones. */
 const MOST_SEEN = 60;
+/** A pool with less than this part of what the fullest one has of a coin is not worth a look. */
+const SCARCE = 1_000n;
+const KEEPERS = new Map(Object.entries(SIGNS).map(([kind, keeper]) => [keeper.toBase58(), kind as Kind]));
+const POOLS_OF = new Set([PUMP_SWAP, ...KINDS.map((kind) => LAYOUTS[kind].program)].map(String));
 
-/** The pools that somebody has seen a coin traded in. What they are stands in their accounts. */
-async function spotsSeen(coin: PublicKey, seen: Seen, get: Get): Promise<Spot[]> {
-  const places = (await seen(coin.toBase58())).slice(0, MOST_SEEN);
-  const pools = await inParts(places, get, places);
-  return pools.flatMap((pool, i) => {
+/** What is known around a coin. */
+interface Near {
+  spots: Spot[];
+  /** The programs that have one more pool of it, or may have one, and only they can say which. */
+  hidden: Kind[];
+  /** Whether everybody has answered. */
+  whole: boolean;
+}
+
+const nearby = new Map<string, { until: number; near: Promise<Near> }>();
+
+/**
+ * The pools of a coin, or of two sorts of money. In some programs the account with the coins of a pool belongs to the pool
+ * itself. In the others one address keeps them for all pools, and then it is only known that there is one, until somebody has
+ * seen the coin traded there. Money lies in so many pools that this says nothing. Without `held` every program may have some.
+ */
+async function lookAround(coins: PublicKey[], get: Get, seen: Seen, held?: Held): Promise<Near> {
+  const [lists, rich] = await Promise.all([
+    Promise.all(coins.map((coin) => seen(coin.toBase58()))),
+    Promise.all(held ? coins.map((coin) => held(coin).catch(() => null)) : []),
+  ]);
+  const full = rich.flatMap((some) => some ?? []);
+  const owners = full.map(({ owner }) => owner).filter((owner) => !KEEPERS.has(owner.toBase58()) && !PublicKey.isOnCurve(owner.toBytes()));
+  const places = [...new Map([...lists.flatMap((list) => list.slice(0, MOST_SEEN)), ...owners].map((place) => [place.toBase58(), place])).values()];
+  const accounts = await inParts(places, get, places);
+  const spots = accounts.flatMap((pool, i) => {
     const kind = pool && KINDS.find((one) => LAYOUTS[one].program.toBase58() === pool.owner && LAYOUTS[one].size === pool.data.length);
     return kind ? spotIn(kind, places[i], pool.data) : [];
   });
+  const whole = !accounts.includes(undefined) && !rich.includes(null);
+  if (!held || coins.length > 1) return { spots, hidden: held ? [] : KINDS, whole };
+
+  const pools = new Set([...KEEPERS.keys(), ...places.filter((_, i) => POOLS_OF.has(accounts[i]?.owner ?? "")).map(String)]);
+  const most = full.find(({ owner }) => pools.has(owner.toBase58()))?.amount ?? 0n;
+  const named = new Set(spots.flatMap(({ vaults }) => vaults.map(String)));
+  const nameless = full.filter(({ address, amount }) => amount * SCARCE >= most && !named.has(address.toBase58()));
+  const hidden = new Set(nameless.flatMap(({ owner }) => KEEPERS.get(owner.toBase58()) ?? []));
+  return { spots, hidden: [...hidden], whole };
 }
 
+/** The same, but nobody looks around again right after somebody has. */
+function near(coins: PublicKey[], get: Get, seen: Seen, held?: Held): Promise<Near> {
+  const name = coins.join(" ");
+  const old = nearby.get(name);
+  if (old && old.until > Date.now()) return old.near;
+  const now = { until: Date.now() + STAYS_MS, near: lookAround(coins, get, seen, held) };
+  now.near.then(({ spots, whole }) => (now.until = Date.now() + staysFor(spots, whole)), () => (now.until = 0));
+  nearby.delete(name);
+  if (nearby.size >= MOST_KNOWN) nearby.delete(nearby.keys().next().value!);
+  nearby.set(name, now);
+  return now.near;
+}
+
+const staysFor = (spots: Spot[], whole: boolean) => (!whole ? PART_MS : spots.length ? STAYS_MS : NONE_MS);
+
+/** Once there is a pool, nobody waits longer than this for the programs that are still looking. The next one who asks has theirs. */
+const MORE_MS = 250;
+
 /**
- * Everything that is found, each pool once, and whether everybody has answered. One program that cannot be asked does not
- * hide the pools of the others, nor those that were found `before`, but if there is nothing at all, it is not known that there
- * is nothing.
+ * Those that are there and everything else that is found, each pool once, and whether everybody has answered. A program that is
+ * slow or cannot be asked does not hide the pools of the others, nor those that were found `before`, but if there is nothing at
+ * all, it is not known that there is nothing.
  */
-async function gather(asked: Promise<Spot[]>[], before: Spot[] = []): Promise<{ spots: Spot[]; whole: boolean }> {
-  const answers = await Promise.allSettled(asked);
-  const failed = answers.find((one) => one.status === "rejected");
-  const found = answers.flatMap((one) => (one.status === "fulfilled" ? one.value : []));
-  const spots = new Map([...found, ...(failed ? before : [])].map((spot) => [spot.address.toBase58(), spot] as const));
-  if (!spots.size && failed) throw failed.reason;
-  return { spots: [...spots.values()], whole: !failed };
+function gather({ spots: there, whole }: Pick<Near, "spots" | "whole">, asked: Promise<Spot[]>[], before: Spot[] = []): Promise<Pick<Near, "spots" | "whole">> {
+  return new Promise((resolve, reject) => {
+    const found = [...there];
+    let [open, failed] = [asked.length, whole ? null : (unread() as unknown)];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      clearTimeout(timer);
+      const isWhole = !open && failed === null;
+      const spots = [...new Map([...found, ...(isWhole ? [] : before)].map((spot) => [spot.address.toBase58(), spot] as const)).values()];
+      if (spots.length || isWhole) resolve({ spots, whole: isWhole });
+      else reject(failed ?? unread());
+    };
+    const look = () => void (open ? (timer ??= found.length ? setTimeout(finish, MORE_MS) : undefined) : finish());
+    for (const one of asked) one.then((some) => found.push(...some), (error) => (failed = error)).then(() => (open--, look()));
+    look();
+  });
 }
 
 /** The same pools, those first that hold the most of a token, and last those where nobody can tell. */
@@ -335,7 +400,7 @@ async function byDepth(spots: Spot[], token: PublicKey, get: Get): Promise<{ spo
 }
 
 /** The pools of two tokens that are worth a look, whichever of the two stands first. */
-async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get, seen: Seen): Promise<Spot[]> {
+async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get, seen: Seen, held?: Held): Promise<Spot[]> {
   const name = `${one} ${other}`;
   const old = known.get(name);
   if (old && old.until > Date.now()) return old.spots;
@@ -345,14 +410,14 @@ async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get, s
   };
   const ofBoth = ({ mints }: Spot) => [one, other].every((mint) => mints.some((its) => its.equals(mint)));
   // The pools of two sorts of money are filed under one of them, and nobody says under which.
-  const named = rank(one) ? [one, other] : [one];
-  const asked = [...KINDS.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find))), ...named.map((coin) => spotsSeen(coin, seen, get).then((some) => some.filter(ofBoth)))];
-  const all = await gather(asked, old?.spots);
+  const { spots: there, hidden, whole } = await near(rank(one) ? [one, other] : [one], get, seen, held);
+  const asked = hidden.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find)));
+  const all = await gather({ spots: there.filter(ofBoth), whole }, asked, old?.spots);
   const deep = (await byDepth(all.spots, other, get)).map(({ spot }) => spot);
   const spots = KINDS.flatMap((kind) => deep.filter((spot) => spot.kind === kind).slice(0, CLOSE));
   known.delete(name);
   if (known.size >= MOST_KNOWN) known.delete(known.keys().next().value!);
-  known.set(name, { until: Date.now() + (!all.whole ? PART_MS : spots.length ? STAYS_MS : NONE_MS), spots });
+  known.set(name, { until: Date.now() + staysFor(spots, all.whole), spots });
   return spots;
 }
 
@@ -371,10 +436,10 @@ const rank = (mint: PublicKey) => (mint.equals(WSOL) ? 2 : mint.toBase58() === U
  * Every pool of a pair that somebody can swap in right now, as it stands at this moment. A pool that cannot be read right now
  * is left out, but if that leaves none, it throws: then it is not known whether there is one.
  */
-export async function readVenues(one: PublicKey, other: PublicKey, find: Find, get: Get, seen = NOBODY): Promise<Venue[]> {
+export async function readVenues(one: PublicKey, other: PublicKey, find: Find, get: Get, seen = NOBODY, held?: Held): Promise<Venue[]> {
   // Whoever asks for the pair the other way round gets the same. SOL or dollars stand second: they tell how deep a pool is.
   const [first, second] = [one, other].sort((x, y) => rank(x) - rank(y) || (String(x) < String(y) ? -1 : 1));
-  const spots = await spotsOf(first, second, find, get, seen);
+  const spots = await spotsOf(first, second, find, get, seen, held);
   if (!spots.length) return [];
   const { mints: [firstMint, secondMint], clock, looks } = await lookAt(spots, [first, second], get);
   if (firstMint === undefined || secondMint === undefined || clock === undefined) throw unread();
@@ -422,7 +487,9 @@ async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ m
       const all = [...new Set(wanted.flat())];
       if (all.some((part) => !known[i].has(part))) {
         const span = parts.span(book(pool));
-        spot.parts = new Map(all.map((part) => [part, known[i].get(part) ?? parts.address(spot.address, part, span)]));
+        // The price may stand right between two parts, and come back to one that it has just left.
+        const left = [...known[i].keys()].filter((part) => !all.includes(part)).slice(0, PARTS);
+        spot.parts = new Map([...all, ...left].map((part) => [part, known[i].get(part) ?? parts.address(spot.address, part, span)]));
         missed = true;
       }
       const seen = new Map([...known[i]].map(([part, address], n) => [part, { part, address, account: accounts[n] }]));
@@ -439,8 +506,9 @@ async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ m
 }
 
 /** What a coin trades against: the token that stands on the other side of the pool with the most of its coins. */
-export async function tradesAgainst(coin: PublicKey, find: Find, get: Get, seen = NOBODY): Promise<PublicKey | null> {
-  const { spots } = await gather([...KINDS.flatMap((kind) => LAYOUTS[kind].mints.map((at) => spotsAt(kind, [[at, coin]], find))), spotsSeen(coin, seen, get)]);
+export async function tradesAgainst(coin: PublicKey, find: Find, get: Get, seen = NOBODY, held?: Held): Promise<PublicKey | null> {
+  const around = await near([coin], get, seen, held);
+  const { spots } = await gather(around, around.hidden.flatMap((kind) => LAYOUTS[kind].mints.map((at) => spotsAt(kind, [[at, coin]], find))));
   const [deepest] = await byDepth(spots, coin, get);
   if (deepest?.has === null) throw unread();
   return deepest ? deepest.spot.mints[deepest.spot.mints[0].equals(coin) ? 1 : 0] : null;
