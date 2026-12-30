@@ -1,0 +1,46 @@
+namespace bloodclient.dig
+
+priv const KEY: str = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"
+
+test "a gap that is still wanted is dug again, and rests longer each time" {
+    let orders = "gap 10 - 12 $KEY\nleader 8 $KEY\nleader 12 $KEY\n"
+    let tried: Map<u64, Tried> = Map.new()
+    let first = due(read_orders(orders), mut tried, 0)
+    assert first.len() == 1 && first[0].before == 10 && first[0].after == 12
+    assert due(read_orders(orders), mut tried, REST_NS - 1).is_empty()
+    // Another one does not have to wait for it.
+    let two = "${orders}gap 13 - 15 $KEY\n"
+    let second = due(read_orders(two), mut tried, REST_NS - 1)
+    assert second.len() == 1 && second[0].after == 15
+    assert due(read_orders(orders), mut tried, REST_NS).len() == 1
+    assert due(read_orders(orders), mut tried, 3 * REST_NS - 1).is_empty()
+    assert due(read_orders(orders), mut tried, 3 * REST_NS).len() == 1
+}
+
+test "a gap whose leaders are not all known is left alone" {
+    assert read_orders("gap 10 - 12 $KEY\nleader 8 $KEY\n").is_empty()
+}
+
+test "what is dug of a gap goes into one file after the other" {
+    provide { std.sys.Host } {
+        // Every run writes the same two small files.
+        let folder = "/tmp/bloodclient-dig-test"
+        std.sys.Fs.make_dir_all(folder)?
+        let gaps = read_orders("gap 10 - 15 $KEY\nleader 8 $KEY\nleader 12 $KEY\n")
+        let top: u64 = 15
+        // Nothing is dug yet.
+        write_down(mut gaps[0], mut top, folder)?
+        assert top == 15
+        // The latest block comes first.
+        gaps[0].frames = [std.bytes.Bytes.from_vec([4, 5]), std.bytes.Bytes.from_vec([3])]
+        gaps[0].at = 12
+        write_down(mut gaps[0], mut top, folder)?
+        assert top == 12 && gaps[0].frames.is_empty()
+        gaps[0].frames = [std.bytes.Bytes.from_vec([1, 2])]
+        gaps[0].at = 10
+        write_down(mut gaps[0], mut top, folder)?
+        assert std.bytes.eq(std.sys.Fs.read("$folder/12-15.btap")?, [3, 4, 5])
+        assert std.bytes.eq(std.sys.Fs.read("$folder/10-12.btap")?, [1, 2])
+        assert !std.sys.Fs.exists("$folder/10-12.btap.part")?
+    }
+}

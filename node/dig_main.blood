@@ -2,10 +2,12 @@
 /// sockets of its own, so a node that runs next to it notices nothing.
 ///
 ///   node/blood.sh dig     builds it to ~/.cache/blood-client/bin/dig
-///   OUT=<folder>          where the files go, one for each gap: <slot before>-<slot after>.btap
+///   OUT=<folder>          where the files go: <slot before>-<slot after>.btap, more than one for a long gap
+///   WATCH=<folder>        instead of OUT: goes on until it is ended, digs whatever the file `wanted` in this folder asks
+///                         for, and puts the files there. The state server writes the one and reads the others
 ///   PACE=<number>         questions a second in all, 5000 unless set
 ///
-/// Every line on standard input names a gap or a leader:
+/// Every line on standard input, or in `wanted`, names a gap or a leader:
 ///   gap <slot before> <its blockhash, or -> <slot after> <its blockhash>
 ///   leader <first of four slots> <key>
 namespace bloodclient.dig
@@ -20,6 +22,21 @@ priv const EACH_A_SECOND: u64 = 20
 /// How long we ask when nothing moves any more.
 priv const PATIENCE_NS: u64 = 60 * SECOND_NS
 
+/// So many blocks go into one file, so that a long gap does not have to fit into memory.
+priv const PIECE_BLOCKS: u64 = 500
+
+/// How long a gap is left alone after it was dug. If it is still wanted then, it gets another try, and after each
+/// one it waits twice as long.
+const REST_NS: u64 = 300 * SECOND_NS
+priv const LONGEST_REST_NS: u64 = 7200 * SECOND_NS
+
+/// How often a gap was dug, and when it may be dug again.
+@derive(Copy)
+struct Tried {
+    times: u64
+    again_ns: u64
+}
+
 priv fn key_of_text(text: str) -> Option<[u8; 32]> { bloodclient.key_from(std.bytes.of_str(text)) }
 
 priv fn number(text: str) -> Option<u64> {
@@ -28,7 +45,7 @@ priv fn number(text: str) -> Option<u64> {
 }
 
 /// Reads the gaps, each with the leaders of its slots.
-priv fn read_orders(text: str) -> Vec<bloodclient.Gap> {
+fn read_orders(text: str) -> Vec<bloodclient.Gap> {
     let turns: Map<u64, [u8; 32]> = Map.new()
     for row in text.split("\n") {
         let words = row.trim().split(" ")
@@ -82,11 +99,51 @@ priv fn deliver(socket: std.os.Fd, mut outbox: Vec<bloodclient.Letter>) needs { 
     outbox.clear()
 }
 
+/// The gaps that do not rest. They rest from now on.
+fn due(move gaps: Vec<bloodclient.Gap>, mut tried: Map<u64, Tried>, now_ns: u64) -> Vec<bloodclient.Gap> {
+    let out: Vec<bloodclient.Gap> = []
+    for gap in move gaps {
+        // What is left of a gap still ends at the same block, or it is another one.
+        let last = tried.get_cloned(gap.after) ?? Tried { times: 0, again_ns: 0 }
+        if now_ns < last.again_ns { continue }
+        let rest = std.num.min(REST_NS << std.num.min(last.times, 5), LONGEST_REST_NS)
+        tried.insert(gap.after, Tried { times: last.times + 1, again_ns: now_ns + rest })
+        out.push(move gap)
+    }
+    out
+}
+
+/// Writes down what was dug since the last time, down to the slot that the way back has arrived at.
+fn write_down(mut gap: bloodclient.Gap, mut top: u64, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if gap.frames.is_empty() { return }
+    let name = "${gap.at}-$top"
+    let tale = gap.tale()
+    std.sys.Fs.write("$out/$name.btap.part", tale)?
+    std.sys.Fs.rename("$out/$name.btap.part", "$out/$name.btap")?
+    std.sys.Stdio.eprintln("wrote $name.btap, ${tale.len()} bytes")
+    gap.frames.clear()
+    top = gap.at
+}
+
 priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
-    let out = std.sys.Env.var_non_empty("OUT") ?? "."
     let pace = number(std.sys.Env.var_non_empty("PACE") ?? "") ?? 5000
-    let gaps = read_orders(std.bytes.Bytes.into_str(std.sys.Stdio.read_all_bytes(1 << 24)?) ?? "")
-    if gaps.is_empty() { return std.sys.Stdio.eprintln("no gap on standard input") }
+    let .Some(folder) = std.sys.Env.var_non_empty("WATCH") else {
+        let gaps = read_orders(std.bytes.Bytes.into_str(std.sys.Stdio.read_all_bytes(1 << 24)?) ?? "")
+        if gaps.is_empty() { return std.sys.Stdio.eprintln("no gap on standard input") }
+        return dig(move gaps, std.sys.Env.var_non_empty("OUT") ?? ".", pace)?
+    }
+    let tried: Map<u64, Tried> = Map.new()
+    while true {
+        let text: str = try { std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(std.sys.Fs.read("$folder/wanted")?)) ?? "" } catch {
+            std.sys.IoError { .. } => "",
+        }
+        let gaps = due(read_orders(text), mut tried, std.sys.Clock.now())
+        if !gaps.is_empty() { dig(move gaps, folder, pace)? }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+priv fn dig(move gaps: Vec<bloodclient.Gap>, out: str, pace: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
     let entries = find_entries()
     let welcome: Option<bloodclient.Welcome> = .None
     for entry in entries { if welcome is .None { welcome = bloodclient.say_hello(entry) ?? .None } }
@@ -107,8 +164,13 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let c = bloodclient.Client.new(move me, contact, move entries, bloodclient.key_of(std.sys.Random.bytes(32)?), start)
     let d = bloodclient.Digger.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), hello.shred_version)
     d.gaps = move gaps
-    let written: Vec<bool> = []
-    for _ in d.gaps { written.push(false) }
+    // For each gap whether it is over, and down to which slot it is written.
+    let over: Vec<bool> = []
+    let tops: Vec<u64> = []
+    for g in d.gaps {
+        over.push(false)
+        tops.push(g.after)
+    }
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register_fd(mut poll, gossip.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, repair.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
@@ -152,25 +214,20 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         }
         deliver(repair, mut d.outbox)
         deliver(gossip, mut c.outbox)
+        // Every block is named by the one after it, so what is dug is right even if the rest of the gap never comes.
+        let is_vain = now.ns - moved_ns > PATIENCE_NS
         for k in 0..d.gaps.len() {
-            if written[k] || d.gaps[k].state == .Digging { continue }
-            written[k] = true
-            let name = "${d.gaps[k].before}-${d.gaps[k].after}"
-            if d.gaps[k].state == .Whole {
-                let tale = d.gaps[k].tale()
-                let slots = d.gaps[k].after - d.gaps[k].before - 1
-                std.sys.Stdio.write_out("$name: ${d.gaps[k].blocks} blocks, ${slots - d.gaps[k].blocks} slots without one, ${d.gaps[k].transactions} transactions, ${tale.len()} bytes\n") ?? ()
-                std.sys.Fs.write("$out/$name.btap.part", tale)?
-                std.sys.Fs.rename("$out/$name.btap.part", "$out/$name.btap")?
-            } else {
-                std.sys.Stdio.write_out("$name: ${d.gaps[k].state}, nothing written\n") ?? ()
-            }
-            d.gaps[k].frames.clear()
+            if over[k] { continue }
+            over[k] = is_vain || d.gaps[k].state != .Digging
+            if !over[k] && d.gaps[k].frames.len() < 2 * PIECE_BLOCKS { continue }
+            write_down(mut d.gaps[k], mut tops[k], out)?
+            if !over[k] { continue }
+            let g = d.gaps[k]
+            let slots = g.after - g.before - 1
+            let how = if g.state == .Whole { "${slots - g.blocks} slots without one" } else { "${g.state} at ${g.at}" }
+            std.sys.Stdio.write_out("${g.before}-${g.after}: ${g.blocks} blocks, $how, ${g.transactions} transactions\n") ?? ()
         }
-        if now.ns - moved_ns > PATIENCE_NS {
-            for g in d.gaps { if g.state == .Digging { std.sys.Stdio.write_out("${g.before}-${g.after}: stopped at ${g.at}, nobody answers\n") ?? () } }
-            return
-        }
+        if is_vain { return }
     }
 }
 
