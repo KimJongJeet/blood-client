@@ -211,20 +211,63 @@ pub fn GfTables.pow(t: GfTables, a: u8, n: u64) -> u8 {
     t.exp[(t.log[a.to_u64()].to_u64() * n) % 255]
 }
 
-/// Builds a 256-byte row `out[x] = coeff * x` in GF(2^8) for branchless hot-loop shard XORing.
+/// For every factor its products with the sixteen low halves of a byte and with the sixteen high ones, each of them twice
+/// in a row: what the two shuffles of `gf_mul_add` look up.
+priv const GF_HALVES: [u8; 16384] = gf_halves()
+
+priv fn gf_halves() -> [u8; 16384] {
+    let out: [u8; 16384] = [0; 16384]
+    for factor in 1u64..256 {
+        for i in 1u64..16 {
+            let low = GF_EXP[GF_LOG[factor].to_u64() + GF_LOG[i].to_u64()]
+            let high = GF_EXP[GF_LOG[factor].to_u64() + GF_LOG[i << 4].to_u64()]
+            out[factor * 64 + i] = low
+            out[factor * 64 + i + 16] = low
+            out[factor * 64 + i + 32] = high
+            out[factor * 64 + i + 48] = high
+        }
+    }
+    out
+}
+
+/// Loaded from `n` on, the last `n` of 32 lanes are full and those before them empty.
+priv const LAST_LANES: [u8; 64] = last_lanes()
+
+priv fn last_lanes() -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 32u64..64 { out[i] = 0xff }
+    out
+}
+
+/// Adds `factor * src` to `dst` over GF(2^8), 32 bytes at a time. A product with a byte is the product with its low half
+/// plus the one with its high half, and there are only sixteen of each.
 @inline(always)
-priv fn GfTables.mul_row(t: GfTables, coeff: u8) -> [u8; 256] {
-    let row: [u8; 256] = [0u8; 256]
-    if coeff == 0 { return row }
-    if coeff == 1 {
-        for x in 0..256 { row[x] = x.to_u8() }
-        return row
+priv fn gf_mul_add(factor: u8, src: [u8], mut dst: [u8]) requires dst.len >= src.len {
+    if factor == 0 { return }
+    let row = factor.to_u64() * 64
+    let lows = std.simd.u8x32.load(GF_HALVES, row)
+    let highs = std.simd.u8x32.load(GF_HALVES, row + 32)
+    let len = src.len()
+    let at: u64 = 0
+    while at + 32 <= len {
+        let v = std.simd.u8x32.load(src, at)
+        let product = std.simd.u8x32.swizzle(lows, v & 15u8) ^ std.simd.u8x32.swizzle(highs, v >> 4u8)
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, at) ^ product, mut dst, at)
+        at += 32
     }
-    let lc = t.log[coeff.to_u64()].to_u64()
-    for x in 1..256 {
-        row[x] = t.exp[lc + t.log[x].to_u64()]
+    if at == len { return }
+    if len >= 32 {
+        // The last 32 bytes once more, without those that are done.
+        let v = std.simd.u8x32.load(src, len - 32)
+        let product = std.simd.u8x32.swizzle(lows, v & 15u8) ^ std.simd.u8x32.swizzle(highs, v >> 4u8)
+        let rest = product & std.simd.u8x32.load(LAST_LANES, len - at)
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, len - 32) ^ rest, mut dst, len - 32)
+        return
     }
-    row
+    while at < len {
+        dst[at] ^= GF_HALVES[row + (src[at] & 15).to_u64()] ^ GF_HALVES[row + 32 + (src[at] >> 4).to_u64()]
+        at += 1
+    }
 }
 
 /// Flat row-major matrix over GF(2^8).
@@ -294,22 +337,13 @@ priv fn mat_invert(t: GfTables, src: GfMatrix) -> Option<GfMatrix> {
                 aug.set(pivot, c, tmp)
             }
         }
+        let width = n * 2
         let scale = t.div(1, aug.get(col, col))
-        if scale != 1 {
-            let srow = t.mul_row(scale)
-            for c in col..n * 2 {
-                aug.set(col, c, srow[aug.get(col, c).to_u64()])
-            }
-        }
+        let lead: Vec<u8> = Vec.filled(width, 0)
+        gf_mul_add(scale, aug.data[col * width..(col + 1) * width], mut lead)
+        for c in 0..width { aug.set(col, c, lead[c]) }
         for r in 0..n {
-            if r == col { continue }
-            let factor = aug.get(r, col)
-            if factor == 0 { continue }
-            let frow = t.mul_row(factor)
-            for c in col..n * 2 {
-                let v = aug.get(r, c) ^ frow[aug.get(col, c).to_u64()]
-                aug.set(r, c, v)
-            }
+            if r != col { gf_mul_add(aug.get(r, col), lead, mut aug.data.slice_mut(r * width, (r + 1) * width)) }
         }
     }
     let inv = GfMatrix.new(n, n)
@@ -342,19 +376,6 @@ pub fn fec_build_generator_flat(t: GfTables, data_shards: u64, parity_shards: u6
     .Some(g.data)
 }
 
-/// Adds `coeff * src` into `dst` byte-by-byte over GF(2^8) using a single L1-hot 256-byte row.
-@inline(always)
-priv fn gf_mul_add_slice(t: GfTables, coeff: u8, src: [u8], mut dst: Vec<u8>) {
-    if coeff == 0 { return }
-    let len = src.len()
-    if coeff == 1 {
-        for b in 0..len { dst[b] ^= src[b] }
-        return
-    }
-    let row = t.mul_row(coeff)
-    for b in 0..len { dst[b] ^= row[src[b].to_u64()] }
-}
-
 /// Encodes `parity_shards` coding shards from `data_shards` using a reusable `FecCache`.
 /// Uses the precomputed `32 × 32` parity generator directly for all Solana `(32, M)` shapes.
 pub fn fec_encode_with_cache(cache: FecCache, data_shards: Vec<Vec<u8>>, parity_shards: u64) -> Option<Vec<Vec<u8>>> {
@@ -368,12 +389,11 @@ pub fn fec_encode_with_cache(cache: FecCache, data_shards: Vec<Vec<u8>>, parity_
     let out: Vec<Vec<u8>> = Vec.with_capacity(parity_shards)
     if k == FEC_MAX_DATA {
         for p in 0..parity_shards {
-            let dst: Vec<u8> = Vec.with_capacity(shard_len)
-            for _ in 0..shard_len { dst.push(0) }
+            let dst: Vec<u8> = Vec.filled(shard_len, 0)
             let row_off = p * FEC_MAX_DATA
             for c in 0..FEC_MAX_DATA {
                 let coeff = cache.gen32_parity[row_off + c]
-                gf_mul_add_slice(cache.tables, coeff, data_shards[c], mut dst)
+                gf_mul_add(coeff, data_shards[c], mut dst)
             }
             out.push(move dst)
         }
@@ -381,11 +401,10 @@ pub fn fec_encode_with_cache(cache: FecCache, data_shards: Vec<Vec<u8>>, parity_
     }
     let g = build_generator(cache.tables, k, parity_shards)?
     for p in 0..parity_shards {
-        let dst: Vec<u8> = Vec.with_capacity(shard_len)
-        for _ in 0..shard_len { dst.push(0) }
+        let dst: Vec<u8> = Vec.filled(shard_len, 0)
         for c in 0..k {
             let coeff = g.get(k + p, c)
-            gf_mul_add_slice(cache.tables, coeff, data_shards[c], mut dst)
+            gf_mul_add(coeff, data_shards[c], mut dst)
         }
         out.push(move dst)
     }
@@ -452,12 +471,11 @@ pub fn fec_reconstruct_with_cache(
             let .Some(inv) = mat_invert(cache.tables, sub) else { return false }
             for d in 0..FEC_MAX_DATA {
                 if present[d] { continue }
-                let recovered: Vec<u8> = Vec.with_capacity(shard_len)
-                for _ in 0..shard_len { recovered.push(0) }
+                let recovered: Vec<u8> = Vec.filled(shard_len, 0)
                 for i in 0..FEC_MAX_DATA {
                     let coeff = inv.get(d, i)
                     if coeff != 0 {
-                        gf_mul_add_slice(cache.tables, coeff, shards[avail[i]], mut recovered)
+                        gf_mul_add(coeff, shards[avail[i]], mut recovered)
                     }
                 }
                 shards[d] = move recovered
@@ -470,12 +488,11 @@ pub fn fec_reconstruct_with_cache(
             for p in 0..parity_count {
                 let idx = FEC_MAX_DATA + p
                 if present[idx] { continue }
-                let dst: Vec<u8> = Vec.with_capacity(shard_len)
-                for _ in 0..shard_len { dst.push(0) }
+                let dst: Vec<u8> = Vec.filled(shard_len, 0)
                 let row_off = p * FEC_MAX_DATA
                 for c in 0..FEC_MAX_DATA {
                     let coeff = cache.gen32_parity[row_off + c]
-                    gf_mul_add_slice(cache.tables, coeff, shards[c], mut dst)
+                    gf_mul_add(coeff, shards[c], mut dst)
                 }
                 shards[idx] = move dst
                 present[idx] = true
@@ -496,12 +513,11 @@ pub fn fec_reconstruct_with_cache(
         let .Some(inv) = mat_invert(cache.tables, sub) else { return false }
         for d in 0..data_count {
             if present[d] { continue }
-            let recovered: Vec<u8> = Vec.with_capacity(shard_len)
-            for _ in 0..shard_len { recovered.push(0) }
+            let recovered: Vec<u8> = Vec.filled(shard_len, 0)
             for i in 0..data_count {
                 let coeff = inv.get(d, i)
                 if coeff != 0 {
-                    gf_mul_add_slice(cache.tables, coeff, shards[avail[i]], mut recovered)
+                    gf_mul_add(coeff, shards[avail[i]], mut recovered)
                 }
             }
             shards[d] = move recovered
@@ -513,11 +529,10 @@ pub fn fec_reconstruct_with_cache(
         for p in 0..parity_count {
             let idx = data_count + p
             if present[idx] { continue }
-            let dst: Vec<u8> = Vec.with_capacity(shard_len)
-            for _ in 0..shard_len { dst.push(0) }
+            let dst: Vec<u8> = Vec.filled(shard_len, 0)
             for c in 0..data_count {
                 let coeff = g.get(idx, c)
-                gf_mul_add_slice(cache.tables, coeff, shards[c], mut dst)
+                gf_mul_add(coeff, shards[c], mut dst)
             }
             shards[idx] = move dst
             present[idx] = true
@@ -585,12 +600,11 @@ pub fn fec_reconstruct_uncached(
         let .Some(inv) = mat_invert(t, sub) else { return false }
         for d in 0..data_count {
             if present[d] { continue }
-            let recovered: Vec<u8> = Vec.with_capacity(shard_len)
-            for _ in 0..shard_len { recovered.push(0) }
+            let recovered: Vec<u8> = Vec.filled(shard_len, 0)
             for i in 0..data_count {
                 let coeff = inv.get(d, i)
                 if coeff != 0 {
-                    gf_mul_add_slice(t, coeff, shards[avail[i]], mut recovered)
+                    for b in 0..shard_len { recovered[b] ^= t.mul(coeff, shards[avail[i]][b]) }
                 }
             }
             shards[d] = move recovered
@@ -604,11 +618,10 @@ pub fn fec_reconstruct_uncached(
         for p in 0..parity_count {
             let idx = data_count + p
             if present[idx] { continue }
-            let dst: Vec<u8> = Vec.with_capacity(shard_len)
-            for _ in 0..shard_len { dst.push(0) }
+            let dst: Vec<u8> = Vec.filled(shard_len, 0)
             for c in 0..data_count {
                 let coeff = g2.get(idx, c)
-                gf_mul_add_slice(t2, coeff, shards[c], mut dst)
+                for b in 0..shard_len { dst[b] ^= t2.mul(coeff, shards[c][b]) }
             }
             shards[idx] = move dst
             present[idx] = true
