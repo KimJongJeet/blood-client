@@ -115,6 +115,16 @@ The RPC can prove a part of what it says, and [`packages/verify`](packages/verif
 
 The package refuses every signer that you have not named. Name the leader of the slot from a schedule that is not ours, and the roots of a tree from a node that is not ours, and you need not trust us. [`/verify-rpc`](https://bloodclient.app/verify-rpc) shows it at work.
 
+## The virtual machine
+
+Solana's two validator clients, Agave and Firedancer, both have to pass the [test vectors](https://github.com/firedancer-io/test-vectors) that Firedancer keeps for them. Of those for system calls, all 7,576 agree here: the error, the result, the compute units that are left, and the hash of every piece of memory. Of the 1,955 for the loader, 1,769 agree so far. One command fetches them from Firedancer's repository and runs them:
+
+```sh
+node svm/conformance/official.mjs
+```
+
+The vectors for whole instructions, transactions and blocks are not run yet. [svm/conformance](svm/conformance/README.md) says what exactly is compared, and why the rest of the loader's do not agree.
+
 ## The JIT
 
 [`svm/jit.blood`](svm/jit.blood) compiles a Solana program to machine code for x86-64, and is itself written in Blood. Solana's own sBPF test suite, [anza-xyz/sbpf](https://github.com/anza-xyz/sbpf), passes with our JIT in the place of theirs: 435 of 435 tests. The 150 of them that run programs on the JIT ran 64,395 programs in machine code made by our compiler. One command does all of it, from a fresh clone of their crate:
@@ -180,7 +190,8 @@ starts a node of your own and the site on http://localhost:4710. The node finds 
 ```sh
 bash node/blood.sh test                                # the node
 bash svm/blood.sh test                                 # the virtual machine and the engine
-node svm/conformance/runner.mjs                        # the virtual machine: 62 tests of our own, in Firedancer's format
+node svm/conformance/official.mjs                      # the virtual machine: Firedancer's vectors for system calls and the loader
+node svm/conformance/runner.mjs                        # the same with 62 vectors of our own
 bash svm/sbpf-suite/run.sh                             # the JIT in Solana's own sBPF test suite
 npm run amm test                                       # the swap program, formulas and LiteSVM
 bash propamm/propamm.sh test                           # the Prop-AMM
