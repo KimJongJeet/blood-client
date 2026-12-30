@@ -532,9 +532,7 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
             {txStatus === "failed" && (
               <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>
             )}
-            {txStatus === "unknown" && (
-              <span className="shrink-0 font-mono text-[12px] text-white/45">Unverified</span>
-            )}
+            {txStatus === "unknown" && <span className="shrink-0 font-mono text-[12px] text-white/45">-</span>}
           </div>
           <span className="shrink-0 font-mono text-[12.5px] font-semibold tabular-nums text-bone">
             {amountText}
@@ -588,9 +586,7 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
         {txStatus === "failed" && (
           <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>
         )}
-        {txStatus === "unknown" && (
-          <span className="shrink-0 font-mono text-[12px] text-white/45">Unverified</span>
-        )}
+        {txStatus === "unknown" && <span className="shrink-0 font-mono text-[12px] text-white/45">-</span>}
       </div>
 
       {/* Desktop Col 2: Kind */}

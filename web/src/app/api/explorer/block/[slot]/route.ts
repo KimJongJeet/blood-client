@@ -127,7 +127,7 @@ export async function GET(
   try {
     const rpcBlock = await rpc<unknown>("getBlock", slotNum, {
       encoding: "jsonParsed",
-      maxSupportedTransactionVersion: 0,
+      maxSupportedTransactionVersion: 1,
       transactionDetails: "full",
       rewards: true,
     });

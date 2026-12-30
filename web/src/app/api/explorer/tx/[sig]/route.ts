@@ -102,7 +102,7 @@ export async function GET(
   const rpcRaw = await withTimeout(
     rpc<unknown>("getTransaction", sig, {
       encoding: "jsonParsed",
-      maxSupportedTransactionVersion: 0,
+      maxSupportedTransactionVersion: 1,
       commitment: "confirmed",
     }),
     RPC_TIMEOUT_MS,

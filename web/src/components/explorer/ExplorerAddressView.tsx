@@ -264,7 +264,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
       }
     }
 
-    let lpValue: React.ReactNode = "Unverified";
+    let lpValue: React.ReactNode = "-";
     let lpTone = "text-white/55";
     let lpSub: React.ReactNode = undefined;
 
@@ -1762,9 +1762,7 @@ function AddressNvmeSignaturesTable({
                         Error
                       </span>
                     ) : (
-                      <span title="Execution status not verified" className="text-white/50">
-                        Unverified
-                      </span>
+                      <span className="text-white/50">-</span>
                     )}
                   </td>
                 </tr>

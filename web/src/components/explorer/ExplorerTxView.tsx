@@ -332,9 +332,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
                 <span>Failed</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 font-semibold text-white/60">
-                <span>Unverified</span>
-              </span>
+              <span className="font-semibold text-white/60">-</span>
             )}
 
             <span aria-hidden className="text-white/25">

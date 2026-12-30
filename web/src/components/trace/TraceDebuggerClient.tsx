@@ -2276,7 +2276,7 @@ export function TraceDebuggerClient({
                       <span>Failed on-chain (Verified)</span>
                     </span>
                   ) : (
-                    <span className="text-white/65">Unverified</span>
+                    <span className="text-white/65">-</span>
                   )}
                 </div>
                 {trace.originalErr && (

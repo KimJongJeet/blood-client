@@ -1125,6 +1125,9 @@ function resolveStateStatus(obj: Raw): {
   return { ok: true, status: "ok", execVerified: true, err: null };
 }
 
+/** The engine writes a plain payment down without running it, and calls it fine. How it ended nobody has looked at. */
+const isUnrun = (kind: ExplorerTxSummary["kind"], status: ExplorerTxStatus, units: number | null) => kind === "funding" && status === "ok" && !units;
+
 function parseSvmTxSummary(entry: unknown, defaultSlot: number | null = null, defaultAt: number | null = null): ExplorerTxSummary | null {
   let sig: string | null = null;
   let slot: number | null = defaultSlot;
@@ -1190,13 +1193,14 @@ function parseSvmTxSummary(entry: unknown, defaultSlot: number | null = null, de
   }
 
   if (!sig) return null;
+  const unrun = isUnrun(kind, status, units);
   return {
     sig,
     slot,
     at,
-    ok,
-    status,
-    execVerified,
+    ok: unrun ? null : ok,
+    status: unrun ? "unknown" : status,
+    execVerified: execVerified && !unrun,
     kind,
     signer,
     mint,
@@ -1855,6 +1859,7 @@ export function parseRpcBlock(
   }
 
   let passed = 0;
+  let unknown = 0;
   let births = 0;
   let swaps = 0;
   let fundings = 0;
@@ -1875,6 +1880,7 @@ export function parseRpcBlock(
     if (!detail) continue;
 
     if (detail.ok === true) passed += 1;
+    else if (detail.ok === null) unknown += 1;
     if (detail.kind === "create") births += 1;
     else if (detail.kind === "buy" || detail.kind === "sell") swaps += 1;
     else if (detail.kind === "funding") fundings += 1;
@@ -1918,7 +1924,7 @@ export function parseRpcBlock(
         lateMs: null,
         txCount: rawTxs.length,
         ran: null,
-        passed,
+        passed: unknown > 0 ? null : passed,
         execUs: null,
         births,
         swaps,
@@ -1991,6 +1997,9 @@ export function parseSvmTx(svmJson: unknown): ExplorerTxDetailData | null {
   const status = resolvedStatus.status;
   const execVerified = resolvedStatus.execVerified;
   const err = resolvedStatus.err;
+  const kind = coerceTxKind(raw.kind);
+  const units = nonNegIntOrNull(raw.units ?? raw.cu);
+  const unrun = isUnrun(kind, status, units);
   const program = isAddress(raw.program) ? raw.program : null;
   const programName = cleanText(raw.programName ?? raw.program_name, 48) ?? (program ? programLabel(program) : null);
   const funder = isNonSystemAddress(raw.funder) ? raw.funder : null;
@@ -2001,12 +2010,12 @@ export function parseSvmTx(svmJson: unknown): ExplorerTxDetailData | null {
     sig: rawSig,
     slot: positiveInt(raw.slot ?? page.slot),
     at: toUnixMs(raw.at ?? page.at),
-    ok,
-    status,
-    execVerified,
+    ok: unrun ? null : ok,
+    status: unrun ? "unknown" : status,
+    execVerified: execVerified && !unrun,
     err,
     source: "blood",
-    kind: coerceTxKind(raw.kind),
+    kind,
     signer: isNonSystemAddress(raw.signer ?? raw.trader ?? raw.wallet)
       ? ((raw.signer ?? raw.trader ?? raw.wallet) as string)
       : null,
@@ -2023,7 +2032,7 @@ export function parseSvmTx(svmJson: unknown): ExplorerTxDetailData | null {
     program,
     programName,
     fee: nonNegIntOrNull(raw.fee),
-    units: nonNegIntOrNull(raw.units ?? raw.cu),
+    units,
     accountCount: nonNegIntOrNull(raw.accountCount ?? raw.account_count ?? raw.accounts),
     ixCount: nonNegIntOrNull(raw.ixCount ?? raw.ix_count ?? raw.instructions_count),
     funder,
