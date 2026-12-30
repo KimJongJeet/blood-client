@@ -449,6 +449,35 @@ test "a coin that others trade against stays as long as they do, and comes back 
     }
 }
 
+test "a coin of another exchange comes back from the disk with the price that its pool has by then" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("pool")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        l.market.sol = 100.0
+        l.market.sol_at = l.market.now
+        let mint = who(50)
+        put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+        put_side(mut l.bank.store, 60, mint, root_of(0.004), (1_000_000_000_000, 100 * SOL))
+        let swap: Vec<Holding> = [
+            Holding { account: who(61), mint, owner: who(60), before: 1_000_001_000_000, after: 1_000_000_000_000 },
+            Holding { account: who(62), mint: WRAPPED, owner: who(60), before: 100 * SOL - 4_000, after: 100 * SOL },
+        ]
+        l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(60), who(61), who(62)], swap, [1; 64])
+        assert l.market.find(mint) is .Some
+        cold_wait(mut l)
+        assert l.market.find(mint) is .None && l.market.cold.has(mint)
+        // Blocks are missing, and then its pool is read again.
+        l.market.lose_all()
+        put_side(mut l.bank.store, 60, mint, root_of(0.005), (900_000_000_000, 105 * SOL))
+        l.market.sync_venue_pool(l.bank.store, who(60))
+        let place = l.market.place_of(mint) ?? NO_PLACE
+        assert place != NO_PLACE && l.market.coins[place].followed && !l.market.is_old(place) && near(l.market.coins[place].price, 0.005)
+    }
+}
+
 test "with a folder no coin has to go for another one" {
     provide { std.sys.Host } {
         let spot = cold_spot("limit")

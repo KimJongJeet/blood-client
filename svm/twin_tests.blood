@@ -2,8 +2,9 @@
 namespace svm
 
 /// A chain on which wallets send SOL to each other, and the state server beside it. `at`: the slot of its newest snapshot. `stands`: what every wallet has
-/// at the end of each slot. `secret`: a program that no engine here can run, and that gives somebody ten lamports whenever it is called.
-priv struct Fake { at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key> }
+/// at the end of each slot. `secret`: a program that no engine here can run, and that gives somebody ten lamports whenever it is called. `others`: accounts
+/// that never change.
+priv struct Fake { at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key>, others: Store }
 
 priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
 /// A lookup table of that chain. It has one address, that of wallet 5.
@@ -15,7 +16,7 @@ priv fn told_by(slot: u64) -> Key { Key { bytes: [255 - slot.to_u8(); 32] } }
 priv fn Fake.new(first: u64, wallets: [(Key, u64)]) -> Fake {
     let begin = spec_t_confirmed_block_frame(first, first - 1, 1_800_000_000_000 + first * 200, Key { bytes: [first.to_u8(); 32] }, [])
     begin.push_bytes(told_by(first).bytes)
-    Fake { at: first, first, blocks: [move begin], stands: [wallets.to_vec()], now: wallets.to_vec(), open: [], asked: [] }
+    Fake { at: first, first, blocks: [move begin], stands: [wallets.to_vec()], now: wallets.to_vec(), open: [], asked: [], others: Store.new(std.crypto.SipKey.from_bytes([7; 16])) }
 }
 
 priv fn Fake.last(f: Fake) -> u64 { f.first + f.blocks.len() - 1 }
@@ -91,7 +92,7 @@ priv fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
     for one in ask.keys {
         f.asked.push(one)
         let has = f.has(f.at, one)
-        accounts.push(if one == SECRET {
+        accounts.push(if f.others.knows(one) { f.others.account(one) } else if one == SECRET {
             .Some(Account { owner: FOURTH_LOADER, lamports: SOL, data: [1, 2, 3], executable: true })
         } else if one == CLOCK {
             .Some(Account { owner: SYSVAR, lamports: SOL, data: Vec.zeroed_u8(40), executable: false })
@@ -471,6 +472,63 @@ test "how many there are of the first coins is asked before the first block runs
     l.receive(f.shut())
     f.serves(mut l, false)
     assert l.fill.phase == .Run && holds(f.asked, curve_of(who(40))) && holds(f.asked, who(40))
+}
+
+/// Somebody buys coins of `mint` in a pool of Meteora that is paid with SOL, at `price`. `sol` lies in it afterwards.
+priv fn met_in_pool(mut m: Market, mut world: Store, n: u8, mint: Key, price: f64, sol: u64) {
+    put_spl_mint(mut world, mint, 1_000_000_000_000_000, 6)
+    put_side(mut world, n, mint, root_of(price), (1_000_000_000_000, sol * SOL))
+    let swap: Vec<Holding> = [
+        Holding { account: who(n + 1), mint, owner: who(n), before: 1_000_001_000_000, after: 1_000_000_000_000 },
+        Holding { account: who(n + 2), mint: WRAPPED, owner: who(n), before: sol * SOL - 4_000, after: sol * SOL },
+    ]
+    m.hear_venues(world, [who(9), METEORA_DAMM, who(n), who(n + 1), who(n + 2)], swap, [n; 64])
+}
+
+test "a coin that others are paid with has a price before the first block runs, wherever it is traded" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    let l = fake_live()?
+    l.market.now = 1_800_000_000
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    // It has no curve, only a pool of Meteora, and a coin of pump.fun is paid with it.
+    met_in_pool(mut l.market, mut f.others, 60, who(50), 0.004, 100)
+    l.market.births(l.bank.store, [birth_paid_with(who(40), who(41), who(50))])
+    let place = l.market.find(who(50)) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.coins[place].traded == 1 && near(l.market.rate(who(50)), 0.4)
+    // Then the engine is away for a while, and the coin goes up.
+    l.market.lose_all()
+    l.market.now += 10
+    put_side(mut f.others, 60, who(50), root_of(0.005), (900_000_000_000, 105 * SOL))
+    l.market.stopped = true
+    assert l.market.rate(who(50)) == 0.0
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.phase == .Run && holds(f.asked, who(60)) && holds(f.asked, who(61)) && holds(f.asked, who(62)) && holds(f.asked, who(50))
+    let c: view Coin = l.market.coins[place]
+    assert c.followed && c.lead == who(60) && near(c.price, 0.005) && near(c.inside, 105.0) && near(l.market.rate(who(50)), 0.5)
+    // Nobody has seen who traded in the meantime.
+    assert c.traded == 1 && c.holes.len() == 1
+}
+
+test "every pool of another venue is read when there is time" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    let l = fake_live()?
+    l.market.now = 1_800_000_000
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    // There is too little in it to say what the coin costs, so that one is not in the market.
+    met_in_pool(mut l.market, mut f.others, 60, who(50), 0.004, 2)
+    assert l.market.venues.pools.len() == 1 && l.market.find(who(50)) is .None
+    l.market.lose_all()
+    put_side(mut f.others, 60, who(50), root_of(0.005), (900_000_000_000, 3 * SOL))
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.phase == .Run && !holds(f.asked, who(60)) && !l.market.venues.pools[0].followed
+    f.serves(mut l, true)
+    assert l.market.venues.pools[0].followed && near(l.market.venues.pools[0].price, 0.005) && near(l.market.venues.pools[0].quote_reserve, 3.0)
 }
 
 test "whoever asks hears how the transactions of a block ended and what everybody had before and afterwards" {

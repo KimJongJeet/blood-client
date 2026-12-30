@@ -72,11 +72,12 @@ pub struct VenuePool {
     since: u64 = 0
 }
 
-/// Bounded index of external AMM pools, keyed by pool address and linked by base mint.
+/// Bounded index of external AMM pools, keyed by pool address and linked by base mint. `by_vault`: the same by the accounts in which their coins lie.
 pub struct Venues {
     pools: Vec<VenuePool>
     by_pool: std.SecureMap<Key, u64>
     by_mint: std.SecureMap<Key, u64>
+    by_vault: std.SecureMap<Key, u64>
     cap: u64 = VENUES_FULL
 }
 
@@ -109,6 +110,7 @@ pub fn Venues.new(secret: std.crypto.SipKey) -> Venues {
         pools: [],
         by_pool: std.SecureMap.with_key(secret),
         by_mint: std.SecureMap.with_key(secret),
+        by_vault: std.SecureMap.with_key(secret),
         cap: VENUES_FULL,
     }
 }
@@ -118,6 +120,15 @@ pub fn Venues.apply_scale(mut v: Venues, scale: Scale) {
 }
 
 pub fn Venues.find_pool(v: Venues, pool: Key) -> Option<u64> { v.by_pool.get_cloned(pool) }
+
+/// The pool that an account belongs to: it is the pool itself, or its coins or its money lie there.
+pub fn Venues.pool_with(v: Venues, one: Key) -> Option<u64> { if v.by_pool.get_cloned(one) is .Some(at) { .Some(at) } else { v.by_vault.get_cloned(one) } }
+
+/// Writes down where the coins and the money of a pool lie.
+pub fn Venues.learn_vaults(mut v: Venues, at: u64) {
+    v.by_vault.insert(v.pools[at].vault_base, at)
+    v.by_vault.insert(v.pools[at].vault_quote, at)
+}
 
 pub fn is_venue_program(k: Key) -> bool { k == RAYDIUM_V4 || k == RAYDIUM_CPMM || k == METEORA_DAMM }
 
@@ -208,6 +219,7 @@ pub fn Venues.upsert(
         v.pools.push(move fresh)
         v.by_pool.insert(address, place)
         v.by_mint.insert(base, place)
+        v.learn_vaults(place)
         return place
     }
     // Evict the pool that has been quiet for the longest time.
@@ -219,12 +231,14 @@ pub fn Venues.upsert(
     let old_addr = v.pools[place].address
     let old_base = v.pools[place].base
     let _ = v.by_pool.remove(old_addr)
+    for one in [v.pools[place].vault_base, v.pools[place].vault_quote] { let _ = v.by_vault.remove(one) }
     v.unlink_mint(old_base, place)
     let prev = v.by_mint.get_cloned(base) ?? NO_PLACE
     fresh.next = prev
     v.pools[place] = move fresh
     v.by_pool.insert(address, place)
     v.by_mint.insert(base, place)
+    v.learn_vaults(place)
     place
 }
 
@@ -301,7 +315,22 @@ pub fn Market.is_old_venue(m: Market, p: VenuePool) -> bool { !p.followed && (m.
 priv fn Market.met_venue(mut m: Market, store: Store, place: u64) {
     let p: view VenuePool = m.venues.pools[place]
     let sure = store.sure(p.address) && store.sure(p.vault_base) && store.sure(p.vault_quote)
-    if sure { m.venues.pools[place].followed = true } else if p.known_at == 0 && !p.followed { m.venues.pools[place].known_at = m.now }
+    if !sure {
+        if p.known_at == 0 && !p.followed { m.venues.pools[place].known_at = m.now }
+        return
+    }
+    m.venues.pools[place].followed = true
+    let coin = m.led_by(m.venues.pools[place].address)
+    if coin == NO_PLACE { return }
+    m.coins[coin].open_at = 0
+    m.coins[coin].open_slot = 0
+}
+
+/// The coin whose price comes from the pool that an account belongs to. `NO_PLACE` if there is none.
+pub fn Market.led_by(m: Market, one: Key) -> u64 {
+    let .Some(at) = m.venues.pool_with(one) else { return NO_PLACE }
+    let .Some(place) = m.find(m.venues.pools[at].base) else { return NO_PLACE }
+    if m.coins[place].lead == m.venues.pools[at].address { place } else { NO_PLACE }
 }
 
 /// What lies in a pool, in dollars: its money, and its coins at its own price, but for no more than there is money to buy them.
@@ -576,6 +605,24 @@ pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
     )
     m.met_venue(store, place)
     m.follow(store, place)
+}
+
+/// The accounts that tell how the pool at `at` stands, and the mints of what is in it.
+pub fn Market.venue_keys(m: Market, at: u64) -> Vec<Key> {
+    let p: view VenuePool = m.venues.pools[at]
+    [p.address, p.vault_base, p.vault_quote, p.base, p.quote]
+}
+
+/// Reads every pool that `store` has. First those that are paid with SOL or dollars: what the money in the others is worth hangs on them.
+pub fn Market.meet_venues(mut m: Market, store: Store) {
+    for plain in [true, false] {
+        for at in 0..m.venues.pools.len() {
+            let quote = m.venues.pools[at].quote
+            if (quote == WRAPPED || quote == USDC) != plain { continue }
+            let pool = m.venues.pools[at].address
+            if store.knows(pool) && store.knows(m.venues.pools[at].vault_base) && store.knows(m.venues.pools[at].vault_quote) { m.sync_venue_pool(store, pool) }
+        }
+    }
 }
 
 /// Nobody can trade in this pool any more, as when somebody has taken out what was in it: then it makes no price. Nothing happens if we do not know the

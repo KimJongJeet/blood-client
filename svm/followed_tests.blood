@@ -328,6 +328,88 @@ test "a pool of another venue is as old as its accounts" {
     assert l.market.venues.pools[place].followed && l.market.venue_liq_usd(l.market.venues.pools[place]) > 0.0
 }
 
+test "when the chain puts right what lies in a pool, the price of its coin is put right as well" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, pool, vault, purse) = (who(70), who(71), who(72), who(73))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, vault, mint, pool, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 25_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, vault, purse, 0, 0, 1_799_800_000)
+    let swap: Vec<Holding> = [
+        Holding { account: vault, mint, owner: pool, before: 110_000_000_000, after: 100_000_000_000 },
+        Holding { account: purse, mint: WRAPPED, owner: pool, before: 22_000_000_000, after: 25_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [who(74), RAYDIUM_V4, pool, vault, purse], swap, [31; 64])
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && near(l.market.coins[place].price, 0.000_25)
+    // The second run or the server says that there is less money in it.
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 20_000_000_000)
+    l.confirm_keys([purse])
+    assert near(l.market.coins[place].price, 0.000_2) && near(l.market.coins[place].inside, 20.0) && l.market.coins[place].traded == 1
+}
+
+test "a price waits while nobody knows what has become of the pool that makes it" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, pool, vault, purse) = (who(70), who(71), who(72), who(73))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, vault, mint, pool, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 25_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, vault, purse, 0, 0, 1_799_800_000)
+    let swap: Vec<Holding> = [
+        Holding { account: vault, mint, owner: pool, before: 110_000_000_000, after: 100_000_000_000 },
+        Holding { account: purse, mint: WRAPPED, owner: pool, before: 22_000_000_000, after: 25_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [who(74), RAYDIUM_V4, pool, vault, purse], swap, [31; 64])
+    let place = l.market.find(mint) ?? NO_PLACE
+    l.bank.store.spoil(purse)
+    l.hold_off([who(74), purse], [true, true])
+    assert l.market.coins[place].open_at == l.market.now && !l.market.is_old(place)
+    l.market.now += PRICE_OPEN
+    assert l.market.is_old(place)
+    // The chain says that nothing has changed.
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 25_000_000_000)
+    l.confirm_keys([purse])
+    assert l.market.coins[place].open_at == 0 && !l.market.is_old(place)
+}
+
+test "a pool that is paid with a coin is worth something as soon as that one is, whichever was read first" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    // A coin that is paid with PUMP, and PUMP itself in a pool behind it.
+    let (mint, first, second) = (who(70), who(71), who(81))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    put_spl_mint(mut l.bank.store, PUMP_TOKEN, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, who(72), mint, first, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, who(73), PUMP_TOKEN, first, 5_000_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, first, 6, mint, PUMP_TOKEN, who(72), who(73), 0, 0, 1_799_800_000)
+    put_spl_vault(mut l.bank.store, who(82), PUMP_TOKEN, second, 1_000_000_000_000)
+    put_spl_vault(mut l.bank.store, who(83), WRAPPED, second, 50 * SOL)
+    put_raydium_v4_pool(mut l.bank.store, second, 6, PUMP_TOKEN, WRAPPED, who(82), who(83), 0, 0, 1_799_800_000)
+    let some: Vec<Holding> = [
+        Holding { account: who(82), mint: PUMP_TOKEN, owner: second, before: 1_000_001_000_000, after: 1_000_000_000_000 },
+        Holding { account: who(83), mint: WRAPPED, owner: second, before: 49 * SOL, after: 50 * SOL },
+        Holding { account: who(72), mint, owner: first, before: 100_001_000_000, after: 100_000_000_000 },
+        Holding { account: who(73), mint: PUMP_TOKEN, owner: first, before: 4_999_000_000_000, after: 5_000_000_000_000 },
+    ]
+    l.market.sync_venue_pool(l.bank.store, first)
+    l.market.hear_venues(l.bank.store, [who(74), RAYDIUM_V4, second, first], some, [31; 64])
+    let (one, pump) = (l.market.find(mint) ?? NO_PLACE, l.market.find(PUMP_TOKEN) ?? NO_PLACE)
+    assert one != NO_PLACE && pump != NO_PLACE && l.market.venues.find_pool(first) == .Some(0)
+    let dollars = l.market.dollars(one)
+    assert dollars > 0.0
+    l.market.lose_all()
+    l.market.stopped = true
+    assert l.market.dollars(one) == 0.0
+    l.market.meet_venues(l.bank.store)
+    l.market.stopped = false
+    assert l.market.coins[pump].followed && l.market.coins[one].followed && near(l.market.dollars(one), dollars)
+}
+
 test "a chart comes to the price of now within the bar that a coin came back in" {
     let (l, mint, place) = one_coin()
     // Bought and then lost within the same hour, and back in it.

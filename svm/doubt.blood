@@ -191,6 +191,7 @@ pub fn Live.confirm(mut l: Live, place: u64) -> bool { l.market.confirm(l.bank.s
 pub fn Live.confirm_keys(mut l: Live, keys: [Key]) {
     for one in keys {
         if l.market.place_by(l.bank.store, one) is .Some(place) { let _ = l.confirm(place) }
+        if l.market.venues.pool_with(one) is .Some(at) { l.market.sync_venue_pool(l.bank.store, l.market.venues.pools[at].address) }
     }
 }
 

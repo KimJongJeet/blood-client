@@ -31,6 +31,10 @@ priv const FILL_RUN_NS: u64 = 80_000_000
 priv const FILL_PATIENCE_NS: u64 = 60_000_000_000
 /// How many coins have a price from the first block on: so many of those that were traded last, and of those that were traded most.
 priv const FILL_FIRST: u64 = 3_000
+/// How many pools of other venues are read before the first block runs, besides those of coins that others are paid with.
+priv const FILL_POOLS: u64 = 3_000
+/// Every so many slots somebody looks whether a coin without a curve has a pool again that says what it costs.
+pub const FILL_REJOIN: u64 = 64
 /// How often the log hears how things go.
 priv const FILL_TELL_NS: u64 = 60_000_000_000
 /// How often a block that is missing is asked for before everything begins once more.
@@ -137,6 +141,8 @@ pub struct Fill {
     healed: u64 = 0
     coins: Vec<Key> = []
     listed: bool = false
+    /// The pools of other venues that have not been read since the start, the most urgent last.
+    pools: Vec<Key> = []
     /// Up to which line the mints of the coins on the disk have been asked how many there are.
     counted: u64 = 0
     /// What there is to say in the log.
@@ -473,6 +479,14 @@ priv fn Live.ask_start(mut l: Live) {
         // How many there are of it.
         l.fill.first = std.num.max(l.fill.first, l.want(l.market.coins[place].mint, mut coins))
     }
+    let first = l.list_pools()
+    let i = l.fill.pools.len()
+    while i > 0 && (first > 0 || l.fill.frozen) {
+        i -= 1
+        first -= less(1, first)
+        let .Some(at) = l.market.venues.find_pool(l.fill.pools[i]) else { continue }
+        for one in l.market.venue_keys(at) { l.fill.first = std.num.max(l.fill.first, l.want(one, mut coins)) }
+    }
     // Nothing runs before all of this is there, so no block can have changed it by then.
     l.ask_list(.Named, coins, NO_PLACE)
 }
@@ -493,6 +507,27 @@ fn Live.first_coins(l: Live) -> Vec<u64> {
     if l.fill.frozen { for one in late { out.push(one.1) }; return out }
     for i in 0..less(late.len(), FILL_FIRST) { out.push(busy[i].1); out.push(late[i].1) }
     out
+}
+
+/// Writes down all pools of other venues, the most urgent last: those of coins that others are paid with, for without them nobody knows what those are
+/// worth, before them those of other coins that have no curve, and before them all the rest. Among themselves by when somebody last traded in them. Gives
+/// how many are to be read before the first block runs.
+priv fn Live.list_pools(mut l: Live) -> u64 {
+    let bases: std.SecureMap<Key, bool> = std.SecureMap.with_key(l.market.secret)
+    for i in 0..l.market.coins.len() { bases.insert(l.market.coins[i].quote, true) }
+    let order: Vec<(u64, u64)> = []
+    let (paying, bare) = (0u64, 0u64)
+    for i in 0..l.market.venues.pools.len() {
+        let p: view VenuePool = l.market.venues.pools[i]
+        let known = l.market.find(p.base)
+        let rank: u64 = if known is .Some(place) { if l.market.coins[place].curve != SYSTEM { 0 } else if bases.contains(p.base) { 2 } else { 1 } } else { 0 }
+        if rank == 2 { paying += 1 } else if rank == 1 { bare += 1 }
+        order.push((rank << 40 | less(p.heard, 0xff_ffff_ffff), i))
+    }
+    order.sort_by(|a, b| std.Ord.cmp(a.0, b.0))
+    l.fill.pools = []
+    for one in order { l.fill.pools.push(l.market.venues.pools[one.1].address) }
+    paying + less(bare, FILL_POOLS)
 }
 
 /// Everything is read for the end of block `to` from now on, so the blocks up to there need not run. What was read for an older one stays, but for what
@@ -798,12 +833,19 @@ priv fn Live.go(mut l: Live) {
     l.market.now = l.fill.base_ms / 1000
     l.last_made_ns = l.fill.base_ms * 1_000_000
     l.market.take_pads(l.bank.store)
-    for place in 0..l.market.coins.len() { let _ = l.confirm(place) }
+    l.confirm_all()
     l.epoch_anchored = false
     l.replay = []
     l.replay_bytes = 0
     l.fill.phase = .Run
     l.fill.notes.push("fill: ${l.bank.store.len()} accounts read for slot ${l.fill.base} after ${(std.perf.now_ns() - l.fill.begun) / 1_000_000} ms, ${l.fill.parcels.len()} blocks to run")
+}
+
+/// Every coin and every pool stands as the store says.
+priv fn Live.confirm_all(mut l: Live) {
+    for place in 0..l.market.coins.len() { let _ = l.confirm(place) }
+    l.market.meet_venues(l.bank.store)
+    l.market.rejoin_all()
 }
 
 /// Whether the state server has left us without an answer for a while.
@@ -831,7 +873,7 @@ priv fn Live.run_parcels(mut l: Live) {
         l.fill.at = one.slot
         while l.fill.plans.len() > 0 && l.fill.plans[0].slot <= one.slot { let _ = taken(mut l.fill.plans, 0) }
         // The prices are still those from before. Now the store is there too.
-        if l.fill.deaf && one.slot >= l.fill.heard { for place in 0..l.market.coins.len() { let _ = l.confirm(place) } }
+        if l.fill.deaf && one.slot >= l.fill.heard { l.confirm_all() }
         l.fill.deaf = false
         if std.perf.now_ns() - start > FILL_RUN_NS { break }
     }
@@ -879,6 +921,7 @@ pub fn Live.side_next(mut l: Live) -> Option<Ask> {
     while keys.len() < ASK_MOST { match l.fill.extra.try_pop() { .Some(one) => if !l.bank.store.knows(one) && !holds(keys, one) { keys.push(one) }, .None => break } }
     if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_sick(mut keys) }
     if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_coins(mut keys, mut coins) }
+    if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_pools(mut keys) }
     while keys.len() < ASK_MOST {
         let .Some(one) = l.fill.check.try_pop() else { break }
         if l.bank.store.sure(one) && l.bank.store.touched(one) <= l.fill.newest && !l.fill.asked.contains(one) && !holds(keys, one) { keys.push(one) }
@@ -954,6 +997,19 @@ priv fn Live.pick_coins(mut l: Live, mut keys: Vec<Key>, mut coins: Vec<Key>) {
             } else if !l.confirm(place) { l.let_go(mint) }
         }
         let _ = l.fill.coins.try_pop()
+    }
+}
+
+/// Adds pools of other venues that nobody has traded in since we began. Who has the most money in his pool makes the price, so all of them are read.
+priv fn Live.pick_pools(mut l: Live, mut keys: Vec<Key>) {
+    while l.fill.pools.len() > 0 {
+        if l.market.venues.find_pool(l.fill.pools[l.fill.pools.len() - 1]) is .Some(at) {
+            let more: Vec<Key> = []
+            for one in l.market.venue_keys(at) { if !l.bank.store.knows(one) && !l.fill.absent.contains(one) { more.push(one) } }
+            if !add_keys(mut keys, more) { return }
+            if more.len() == 0 { l.market.sync_venue_pool(l.bank.store, l.market.venues.pools[at].address) }
+        }
+        let _ = l.fill.pools.try_pop()
     }
 }
 
@@ -1036,11 +1092,12 @@ priv fn Market.amount_of(mut m: Market, mint: Key, who: Key) -> u64 {
 }
 
 /// A transaction that nobody could run may have changed what these coins cost. Until the chain has told, they are waiting.
-priv fn Live.hold_off(mut l: Live, keys: [Key], writes: [bool]) {
+fn Live.hold_off(mut l: Live, keys: [Key], writes: [bool]) {
     for i in 0..keys.len() {
         if !writes[i] || l.bank.store.firm(keys[i]) { continue }
-        let .Some(place) = l.market.place_by(l.bank.store, keys[i]) else { continue }
-        if !l.market.coins[place].followed || l.market.coins[place].open_at > 0 || !holds(l.market.coins[place].parts, keys[i]) { continue }
+        let place = l.market.led_by(keys[i])
+        if l.market.place_by(l.bank.store, keys[i]) is .Some(own) { if holds(l.market.coins[own].parts, keys[i]) { place = own } }
+        if place == NO_PLACE || !l.market.coins[place].followed || l.market.coins[place].open_at > 0 { continue }
         l.market.coins[place].open_at = l.market.now
         l.market.coins[place].open_slot = l.market.slot
     }

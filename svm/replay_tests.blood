@@ -320,12 +320,14 @@ test "a replay makes of the blocks what an engine makes of them that was there" 
         assert l.market.trades == 5 && l.bank.store.balance(who(33)) == 10 * SOL
         assert std.bytes.eq(l.market.snapshot(), there.market.snapshot())
 
-        // The accounts have told how the first coin stood, but the other one only came back when somebody traded it.
+        // The accounts have told how both of them stood: the first one on its curve, the other one in its pool.
         let (first, second) = (l.market.find(who(1)) ?? NO_PLACE, l.market.find(who(50)) ?? NO_PLACE)
         assert near(l.market.coins[first].price, PRICE_NOW) && !l.market.is_old(first) && !l.market.is_old(second)
         assert l.holes_of(who(1)) == [(1_800_000_000, STILL_AT.to_u32())]
-        assert l.holes_of(who(50)) == [(1_800_000_000, STILL_AT.to_u32() + 5)]
-        // Nobody has done that since the slot of the accounts, or it would have run here.
+        assert l.holes_of(who(50)) == [(1_800_000_000, STILL_AT.to_u32())]
+        // Had nobody known that pool, the coin had only come back when it was traded again. Nobody has done that since the slot of the accounts, or it
+        // would have run here.
+        l.market.coins[second].holes[0] = CoinHole { from: 1_800_000_000, to: STILL_AT.to_u32() + 5, price: 0.0, pool: 0.0 }
         l.market.coins[second].holes.push(CoinHole { from: STILL_AT.to_u32() + 2, to: STILL_AT.to_u32() + 4, price: 0.0, pool: 0.0 })
         l.market.cut_holes(STILL_AT)
         assert l.holes_of(who(1)) == [(1_800_000_000, STILL_AT.to_u32())]

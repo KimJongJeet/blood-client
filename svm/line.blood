@@ -1207,6 +1207,7 @@ priv fn Live.finish_block(
     if l.epoch_told is .Some((at, height, txs)) && slot >= at { l.apply_epoch_anchor(at, height, txs) }
     l.activate_pending_spec_for_parent(slot)
     for mint in std.mem.take(mut l.market.cold.woken) { l.look_at(mint) }
+    if slot / FILL_REJOIN != parent / FILL_REJOIN { l.market.rejoin_all() }
     l.market.chill()
 }
 

@@ -602,6 +602,7 @@ priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, venues_m
     let pools = Vec.with_capacity<VenuePool>(count)
     let by_pool = std.SecureMap.with_key_and_capacity<Key, u64>(secret, count)
     let by_mint = std.SecureMap.with_key_and_capacity<Key, u64>(secret, count)
+    let by_vault = std.SecureMap.with_key_and_capacity<Key, u64>(secret, count * 2)
     for place in 0..count {
         let address = key_at(r.take(32)?, 0)
         let kind = r.u8()?
@@ -638,12 +639,14 @@ priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, venues_m
         let prev = by_mint.get_cloned(base) ?? NO_PLACE
         by_pool.insert(address, place)
         by_mint.insert(base, place)
+        by_vault.insert(vault_base, place)
+        by_vault.insert(vault_quote, place)
         pools.push(VenuePool {
             address, kind, base, quote, vault_base, vault_quote, base_small, quote_small,
             made, heard, price, liq_usd, base_reserve, quote_reserve, hours: move hours, next: prev, held: quote_reserve,
         })
     }
-    .Some(Venues { pools: move pools, by_pool: move by_pool, by_mint: move by_mint, cap: venues_max })
+    .Some(Venues { pools: move pools, by_pool: move by_pool, by_mint: move by_mint, by_vault: move by_vault, cap: venues_max })
 }
 
 priv fn save_funders(mut out: std.bytes.Bytes, f: Funders) {

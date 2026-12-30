@@ -1020,8 +1020,31 @@ priv fn Market.led(mut m: Market, place: u64, at: u64) {
 /// The pool at `at` stands in another way than before, and nobody has traded in it: so may the price of its coin.
 pub fn Market.follow(mut m: Market, store: Store, at: u64) {
     let .Some(place) = m.find(m.venues.pools[at].base) else { return }
-    if m.choose(place) { let _ = m.confirm(store, place) }
+    if m.rejoin(place) { let _ = m.confirm(store, place) }
     if m.coins[place].followed && m.coins[place].lead == m.venues.pools[at].address { m.led(place, at) }
+}
+
+/// Lets the deepest pool make the price of a coin, and follows one without a curve again as soon as that pool is: after a start or a gap nobody has to
+/// trade in it first. Says what `choose` does.
+pub fn Market.rejoin(mut m: Market, place: u64) -> bool {
+    let own = m.choose(place)
+    if m.coins[place].curve != SYSTEM { return own }
+    let lead = m.coins[place].lead
+    if lead == SYSTEM { m.lose(place, m.slot, m.now) }
+    if m.coins[place].followed { return own }
+    let .Some(at) = m.venues.find_pool(lead) else { return own }
+    if !m.venues.pools[at].followed { return own }
+    let was = m.coins[place].price
+    m.led(place, at)
+    m.coins[place].followed = true
+    if !coin_same(was, m.coins[place].price) && m.coins[place].known_at < m.now { m.coins[place].gone_until(m.now) }
+    own
+}
+
+/// The same for all coins without a curve whose price nobody knows. The money in their pools may have been worth nothing to us when we read them, or not
+/// have been there for long enough.
+pub fn Market.rejoin_all(mut m: Market) {
+    for place in 0..m.coins.len() { if m.coins[place].curve == SYSTEM && !m.coins[place].followed { let _ = m.rejoin(place) } }
 }
 
 /// Applies one external-venue trade directly to `c`'s live price, bars, trader stats, and trade tape.
