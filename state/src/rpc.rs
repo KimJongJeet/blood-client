@@ -2546,11 +2546,10 @@ impl RpcEngine {
                     } else {
                         "block"
                     };
-                    result_slot_hint
-                        .and_then(|slot| prove_block(&db, slot, kind, bls, None).ok())
-                        .or_else(|| prove_newest_block(&db, kind, bls).ok())?
+                    prove_block(&db, result_slot_hint?, kind, bls, None).ok()?
                 }
-                _ => prove_newest_block(&db, "block", bls).ok()?,
+                // A block proves nothing about a list or a price, so there is nothing to put beside them.
+                _ => return None,
             };
             Some((proof, PROOF_TIER_L1))
         })
@@ -12256,13 +12255,29 @@ mod tests {
                 "data": { "slot": 1001, "retryAfterMs": 1000 }
             })
         );
-        // What asks for a proof beside an answer gets one of a kind that can be checked, or none.
-        let (_, tier, health) = read_response_json(ask("getHealth", json!([])).await).await;
-        assert_eq!(tier.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
-        assert_eq!(
-            (&health["bloodProof"]["kind"], &health["bloodProof"]["slot"]),
-            (&json!("block"), &json!(1000))
-        );
+        // What asks for a proof beside an answer gets one of this very answer, or none, and then no header says so.
+        let alice_b58 = encode_pubkey(&alice);
+        for (method, params) in [
+            ("getHealth", json!([])),
+            ("getSignaturesForAddress", json!([alice_b58])),
+            ("getTokenAccountsByOwner", json!([alice_b58, { "programId": SPL_TOKEN_PROGRAM_STR }])),
+        ] {
+            let (_, headers, answer) = read_response_json(ask(method, params).await).await;
+            assert!(headers.get("x-blood-proof-tier").is_none(), "{method}");
+            let has_proof = answer["bloodProof"].is_object() || answer["result"]["bloodProof"].is_object();
+            assert!(!has_proof, "{method}: {answer}");
+        }
+        let (_, headers, block) = read_response_json(ask("getBlock", json!([1000u64])).await).await;
+        assert_eq!(headers.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
+        assert_eq!(block["result"]["bloodProof"]["slot"], 1000);
+        let (_, headers, slot) = read_response_json(ask("getSlot", json!([])).await).await;
+        assert_eq!(headers.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
+        assert_eq!((&slot["result"], &slot["bloodProof"]["slot"]), (&json!(1000), &json!(1000)));
+        // The newest block has no proof yet, and that of the one before says nothing about it.
+        crate::rpc::exact::tests::block(&db, 1001, 1000, &[]);
+        let (_, headers, slot) = read_response_json(ask("getSlot", json!([])).await).await;
+        assert!(headers.get("x-blood-proof-tier").is_none());
+        assert_eq!((&slot["result"], &slot["bloodProof"]), (&json!(1001), &Value::Null));
 
         // 4. `blood_getProof` for tx & account
         let req_p = Bytes::from(
