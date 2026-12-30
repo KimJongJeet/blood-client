@@ -449,8 +449,7 @@ impl Healer {
             // The layer counts all the same.
             if let Err(err) = self.settle_by_link().await {
                 warn!(error = %format!("{err:#}"), "the accounts in doubt stay so");
-            }
-            if let Err(err) = self.keep_link(&offers).await {
+            } else if let Err(err) = self.keep_link(&offers).await {
                 warn!(error = %format!("{err:#}"), "the link to the next base is not here yet");
             }
         }
@@ -499,10 +498,10 @@ impl Healer {
         Ok(())
     }
 
-    /// Puts the link to the new base of a peer on our disk, if normal layers have led us past it. We need it when we
-    /// come to that base.
+    /// Puts the link to the new base of a peer on our disk, if normal layers have led us there or past it. We need it
+    /// when we come to that base, and whenever accounts are in doubt later on.
     async fn keep_link(&mut self, offers: &[Offer]) -> Result<()> {
-        let passed = self.db.layer_base() + 1..=self.db.exact_slot();
+        let passed = self.db.layer_base().max(1)..=self.db.exact_slot();
         let bases = offers.iter().map(|offer| offer.name.base);
         let Some(base) = bases.filter(|base| passed.contains(base)).max() else {
             return Ok(());
@@ -529,6 +528,9 @@ impl Healer {
         starts.retain(|start| *start < base);
         let mut links = self.on_disk();
         links.retain(|link| link.name.slot == base);
+        if links.is_empty() && starts.is_empty() {
+            return Ok(None);
+        }
         if links.is_empty() {
             links = self.offers_of_peers(base - 1, &starts).await;
             links.retain(|link| link.name.slot == base);
@@ -1795,6 +1797,25 @@ mod tests {
         assert_eq!(doubts(&bench), (2_200, 0, true));
         assert_eq!(bench.exact(&[A, B, C]).1, [Some(2), Some(6), Some(0)]);
         assert_eq!(peer.asked(), [name(2_000, 2_200).to_string()]);
+    }
+
+    #[tokio::test]
+    async fn the_link_is_kept_too_if_a_normal_layer_has_led_us_to_the_new_base() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        // Nobody knows yet that this one is a link.
+        peer.offer(1_000, 2_000, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        assert_eq!((doubts(&bench).0, bench.healer.on_disk().len()), (2_000, 0));
+        for slot in [2_100, 2_200] {
+            peer.offer(2_000, slot, &[has(B, slot)]);
+            bench.round().await.unwrap();
+            assert_eq!((bench.exact(&[A, B]), doubts(&bench).1), ((slot, vec![Some(2), Some(slot)]), 0));
+        }
+        let asked = [name(1_000, 2_000), name(2_000, 2_100), name(1_000, 2_000), name(2_000, 2_200)];
+        assert_eq!(peer.asked(), asked.map(|name| name.to_string()));
+        assert_eq!(bench.healer.on_disk().len(), 1);
     }
 
     #[tokio::test]

@@ -5741,7 +5741,9 @@ impl StateDb {
         let mut gone = Layer::new(link.base, link.slot);
         self.in_doubt().1.keys().for_each(|key| gone.close(*key));
         self.settle(link.slot, |view, key, since, row| {
-            if link.contains(key) || since < link.base {
+            // A layer that was not finished may have put a newer value in place of the one at `since`.
+            let is_newer = row.is_some_and(|row| row.slot > since);
+            if link.contains(key) || since < link.base || is_newer {
                 return link.row(key);
             }
             let Some(row) = row.filter(|row| row.lamports > 0) else {

@@ -889,6 +889,21 @@ fn over_a_gap_a_link_knows_who_was_not_written_in_it() {
 }
 
 #[test]
+fn what_an_unfinished_layer_has_left_is_not_taken_for_the_value_before_the_doubt() {
+    let (dir, db) = past_a_new_base();
+    db.apply_layer(layer(200, 230, &[(E, sol(5))]), false).unwrap();
+    // The next layer closes A and changes B, and the process ends while it is written.
+    let mut next = layer(200, 240, &[(B, token([5; 32], [6; 32], 21)), (E, sol(6))]);
+    next.close(A);
+    let db = end_in(&dir, db, next);
+    assert_eq!((db.exact_slot(), db.stored_lamports_for_tests(&A)), (230, Some(0)));
+    // This link does not list them, because they were not written between 150 and 200. C was closed there.
+    assert_eq!(db.settle_by_link(&layer(150, 200, &[(C, sol(0))])).unwrap(), 1);
+    assert_eq!([A, B, C].map(|key| right(&db, key)), [None, None, Some((None, 230))]);
+    assert_eq!(db.in_doubt().1.len(), 2);
+}
+
+#[test]
 fn a_link_that_does_not_lead_to_the_newest_layer_settles_nothing() {
     let (_dir, db) = past_a_new_base();
     db.apply_layer(layer(200, 230, &[(E, sol(5))]), false).unwrap();
