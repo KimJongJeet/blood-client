@@ -28,6 +28,7 @@ import {
   decodeFixture,
   Entrypoint,
   ErrKind,
+  xxh64,
   xxh64OrZero,
 } from "./proto.mjs";
 import {
@@ -43,6 +44,10 @@ export const DEFAULT_SCOREBOARD_PATH = join(__dirname, "scoreboard.json");
 
 const BATCH_MAGIC = Buffer.from("BCON", "ascii");
 const BATCH_VERSION = 1;
+
+/** In front of the registers of a vector from outside: everything in it counts as it stands, also what is 0. */
+const OUTSIDE = 1 << 31;
+const ALL_REGISTERS = 0x7ff;
 
 const KIND_ELF_LOADER = 1;
 const KIND_VM_VALIDATE = 2;
@@ -86,6 +91,8 @@ const CONFORMANCE_DRIVER_BLOOD = `/// Real Blood SVM conformance harness driver 
 namespace svm
 
 priv const BLAKE3_FEATURE: u64 = 0xe994a4b8eeea84f4
+/// The gate direct_account_pointers_in_program_input.
+priv const POINTERS_FEATURE: u64 = 0x4326215512ec440c
 
 priv fn read_blob(mut rd: std.bytes.Reader) -> Option<Vec<u8>> {
     let n = rd.u32_le()?.to_u64()
@@ -113,7 +120,7 @@ priv fn fault_code(f: Fault) -> u64 {
         .Overlap => 12,
         .BadSeeds => 13,
         .TooManySlices => 14,
-        .BadAttribute => 15,
+        .BadAttribute | .BadParameters | .BadEndianness => 15,
     }
 }
 
@@ -280,11 +287,13 @@ priv fn write_vm_error(mut out: Vec<u8>, kind: u8, err_kind: u32, err_code: u64,
     write_blob(mut out, b"")
     write_blob(mut out, b"")
     write_blob(mut out, b"")
+    out.push_u32_le(0)
     out.push_bytes(SYSTEM.bytes)
     write_blob(mut out, b"")
     out.push_u32_le(0)
     let mb: [u8] = msg
     write_blob(mut out, mb)
+    write_blob(mut out, b"")
 }
 
 priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) -> Option<()> {
@@ -301,6 +310,8 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
     let stack_prefix = read_blob(mut rd)?
     let program_id = key_at(rd.take(32)?, 0)
     let instr_data = read_blob(mut rd)?
+    // In a vector from outside everything counts as it stands, also what is 0.
+    let outside = reg_mask >> 31 == 1
 
     let store = Store.new(std.crypto.SipKey.from_bytes([7; 16]))
     // Seed default Clock and Rent sysvars (overridable by instr_ctx.accounts).
@@ -353,8 +364,15 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
 
     // Populate Run.held from instr_ctx accounts and load executable ELFs into Store.
     let held: Vec<Held> = Vec.with_capacity<Held>(acc_count + 1)
+    // Where each of them stands among those of the transaction. A vector also has accounts that no transaction would name
+    // for this instruction, like what a program's account points to: those only the store knows.
+    let places: Vec<u64> = Vec.with_capacity<u64>(acc_count)
     for i in 0..acc_count {
         let k = acc_keys[i]
+        let named = !outside || k == program_id
+        for index in ia_indices { if index == i { named = true } }
+        places.push(if named { held.len() } else { NO_PLACE })
+        if !named { continue }
         let owner = acc_owners[i]
         let lamports = acc_lamps[i]
         let executable = acc_execs[i]
@@ -383,8 +401,8 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
 
     let roles: Vec<Role> = Vec.with_capacity<Role>(ia_count)
     for i in 0..ia_count {
-        let idx = ia_indices[i]
-        if idx >= held.len() { continue }
+        if ia_indices[i] >= places.len() { continue }
+        let idx = places[ia_indices[i]]
         let first = i
         for k in 0..roles.len() { if roles[k].index == idx { first = k; break } }
         roles.push(Role { index: idx, signer: ia_signers[i], writable: ia_writables[i], first })
@@ -392,11 +410,12 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
     let roles_trace: Vec<Role> = []
     for role in roles { roles_trace.push(role) }
 
-    let heap_size: u64 = if req_heap > 0 { req_heap } else { 32768 }
+    let heap_size: u64 = if req_heap > 0 || outside { req_heap } else { 32768 }
     let r = Run {
         held: move held,
         left: cu_avail,
-        heap: heap_size,
+        // The size of the heap in a vector is that of the program that makes the call. Those it calls get the usual one.
+        heap: if outside { 32768 } else { heap_size },
         stack: [caller_idx],
         trace: [Traced { program: caller_idx, height: 0, caller: 0, roles: move roles_trace, data: instr_data.clone() }],
         surplus: (0, 0),
@@ -411,11 +430,13 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
         lack: .Nothing,
         logging: true,
         log: [],
-        log_most: LOG_MOST,
+        // The runner reads in it how many units a program had left.
+        log_most: if outside { std.u64.MAX } else { LOG_MOST },
         logged: 0,
         full: false,
     }
-    let frame = Frame { program: caller_idx, id: program_id, roles: move roles, spots: [], old: false, place: 0 }
+    let old = r.held[caller_idx].owner == FIRST_LOADER
+    let frame = Frame { program: caller_idx, id: program_id, roles: move roles, spots: [], old, place: 0 }
     let packed: Result<(Vec<u8>, Vec<Stretch>, u64), Wrong> = try { .Ok(r.pack(mut frame, instr_data)?) } catch { w => .Err(w) }
     let (input_bytes, stretches, data_at) = match move packed {
         .Ok(tuple) => move tuple,
@@ -423,6 +444,14 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
             write_vm_error(mut out, kind, 3, wrong_code(w), cu_avail, w.text())
             return .Some(())
         }
+    }
+    if outside && !old && !has_feature(features, POINTERS_FEATURE) {
+        // Without that feature nothing stands behind the address of the program.
+        let extra = (8 - instr_data.len() % 8) % 8 + 8 * frame.spots.len()
+        input_bytes.truncate(input_bytes.len() - extra)
+        let last = stretches.len() - 1
+        let length = stretches[last].length - extra
+        stretches[last] = Stretch { length, room: length, writable: true }
     }
 
     // Build Program: either load full ELF / raw sBPF text (VM_INTERP) or 2-word syscall trampoline (SYSCALL).
@@ -454,6 +483,7 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
 
     let start_units = if is_syscall_mode { cu_avail.saturating_add(1) } else { cu_avail }
     let m = Machine.new(program, move input_bytes, stretches, data_at, heap_size, start_units)
+    m.strict = !old
     if heap_prefix.len() > 0 {
         let n = std.num.min(heap_prefix.len(), m.heap.len())
         m.heap.copy_from_slice(0, heap_prefix, 0, n)
@@ -586,6 +616,9 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
         }
     }
 
+    // No machine can be given a unit more than the most there are, so the one for the call itself was missing.
+    if is_syscall_mode && cu_avail == std.u64.MAX { final_cu += 1 }
+
     out.push(kind)
     out.push_u32_le(err_kind)
     out.push_u64_le(err_code)
@@ -596,6 +629,12 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
     write_blob(mut out, m.heap)
     write_blob(mut out, m.stack)
     write_blob(mut out, program.data)
+    out.push_u32_le(m.pieces.len().to_u32())
+    for i in 0..m.pieces.len() {
+        out.push_u64_le(m.pieces[i].at)
+        out.push(if m.pieces[i].writable { 1 } else { 0 })
+        write_blob(mut out, m.stretch(i))
+    }
     out.push_bytes(r.answerer.bytes)
     write_blob(mut out, r.answer)
     out.push_u32_le(r.held.len().to_u32())
@@ -608,6 +647,7 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
     }
     let mb: [u8] = err_msg
     write_blob(mut out, mb)
+    write_blob(mut out, r.log)
     .Some(())
 }
 
@@ -825,6 +865,32 @@ class BinReader {
   }
 }
 
+const UPGRADEABLE_LOADER = "02a8f6914e88a1b0e210153ef763ae2b00c2b93d16c124d2c0537a1004800000";
+
+/**
+ * The accounts of an instruction with the rights that a transaction gives them: an account that is named twice has the rights
+ * of both, and nobody may write to the program that is called, unless the loader is there that can change it.
+ */
+export function transactionRights(instr) {
+  const accounts = instr.accounts ?? [];
+  const named = instr.instr_accounts ?? [];
+  const hex = (key) => Buffer.from(key ?? []).toString("hex");
+  const program = hex(instr.program_id);
+  const changeable =
+    program === UPGRADEABLE_LOADER || named.some((one) => hex(accounts[one.index ?? 0]?.address) === UPGRADEABLE_LOADER);
+  const writable = new Set();
+  const signer = new Set();
+  for (const one of named) {
+    if (one.is_writable) writable.add(one.index ?? 0);
+    if (one.is_signer) signer.add(one.index ?? 0);
+  }
+  return named.map((one) => {
+    const index = one.index ?? 0;
+    const called = hex(accounts[index]?.address) === program;
+    return { index, is_writable: writable.has(index) && (changeable || !called), is_signer: signer.has(index) };
+  });
+}
+
 function encodeVmOrSyscallRequest(w, kind, fixture, extraMeta) {
   const vm = fixture.input.vm_ctx;
   const instr = fixture.input.instr_ctx;
@@ -838,12 +904,14 @@ function encodeVmOrSyscallRequest(w, kind, fixture, extraMeta) {
 
   // Build register bitmask: overwrite any register explicitly set non-zero,
   // or specified via meta.regMask; preserve Blood's default r1/r2/r10 when unset.
+  // In a vector from outside all of them count: protobuf does not write a zero down.
   let regMask = extraMeta?.regMask ?? 0;
   for (let k = 0; k <= 10; k++) {
     const val = vm[`r${k}`] ?? 0n;
     if (val !== 0n) regMask |= 1 << k;
   }
-  w.u32(regMask);
+  if (!extraMeta?.golden) regMask = OUTSIDE | ALL_REGISTERS;
+  w.u32(regMask >>> 0);
   for (let k = 0; k <= 10; k++) {
     w.u64(vm[`r${k}`] ?? 0n);
   }
@@ -864,7 +932,7 @@ function encodeVmOrSyscallRequest(w, kind, fixture, extraMeta) {
     w.blob(a.data);
   }
 
-  const ias = instr.instr_accounts ?? [];
+  const ias = extraMeta?.golden ? (instr.instr_accounts ?? []) : transactionRights(instr);
   w.u32(ias.length);
   for (const ia of ias) {
     w.u32(ia.index ?? 0);
@@ -1014,6 +1082,12 @@ function executeBatch(decodedCases) {
         fullStack = Buffer.alloc(262144);
         stack.copy(fullStack, 0);
       }
+      const regions = [];
+      for (let k = rd.u32(); k > 0; k--) {
+        const offset = rd.u64();
+        const is_writable = rd.u8() === 1;
+        regions.push({ offset, is_writable, content_hash: xxh64OrZero(rd.blob()) });
+      }
       const return_data_program = rd.bytes(32);
       const return_data = rd.blob();
       const modCount = rd.u32();
@@ -1026,6 +1100,7 @@ function executeBatch(decodedCases) {
         accounts.push({ address, lamports, owner, data });
       }
       const err_msg = rd.blob().toString("utf8");
+      const log = rd.blob().toString("latin1").split("\n");
       results.push({
         kind: kind === KIND_VM_INTERP ? "vm_interp" : "syscall",
         error_kind,
@@ -1040,9 +1115,11 @@ function executeBatch(decodedCases) {
         heap_hash: xxh64OrZero(heap),
         stack_hash: xxh64OrZero(fullStack),
         rodata_hash: xxh64OrZero(rodata),
+        regions,
         return_data: { program_id: return_data_program, data: return_data },
         accounts,
         err_msg,
+        depleted_units: error_kind === ErrKind.UNSPECIFIED ? 0n : depletedUnits(log, cu_avail),
       });
     }
   }
@@ -1071,9 +1148,134 @@ function hex64(x) {
   return `0x${BigInt.asUintN(64, BigInt(x)).toString(16)}`;
 }
 
-function compareCase(item, actual) {
+/** The numbers that Solana gives the errors of a system call, by the words that stand in the logs for them. */
+const SYSCALL_WORDS = [
+  [/^(invalid utf-8|incomplete utf-8)/, 1],
+  [/^SBF program panicked$/, 2],
+  [/^SBF program Panicked in /, 3],
+  [/^Could not create program address with signer seeds: /, 6],
+  [/^Program \w+ not supported by inner instructions$/, 7],
+  [/^Unaligned pointer$/, 8],
+  [/^Too many signers$/, 9],
+  [/^Overlapping copy$/, 12],
+  [/^Return data too large /, 13],
+  [/^Hashing too many sequences$/, 14],
+  [/^InvalidLength$/, 15],
+  [/^Invoked an instruction with data that is too large /, 16],
+  [/^Invoked an instruction with too many accounts /, 17],
+  [/^Invoked an instruction with too many account info's /, 18],
+  [/^InvalidAttribute$/, 19],
+  [/^Invalid pointer$/, 20],
+  [/^Arithmetic overflow$/, 21],
+  // Poseidon has errors of its own, which are none of the list: -1 in the vectors.
+  [/^Invalid (parameters|endianness)\.$/, -1],
+];
+
+/** The same for those of the machine itself. */
+const MACHINE_WORDS = [
+  [/^exceeded max BPF to BPF call depth$/, 3],
+  [/^divide by zero /, 5],
+  [/^division overflow /, 6],
+  [/^attempted to execute past the end /, 7],
+  [/^callx attempted to call outside /, 8],
+  [/^exceeded CUs meter /, 9],
+  [/^Access violation in stack frame /, 13],
+  [/^Access violation /, 12],
+  [/^unsupported BPF instruction$/, 15],
+];
+
+/** The kind and the number that Solana has for the error that ended a call here: `[kind, number]`. */
+export function solanaError({ error_kind, error, err_msg }) {
+  if (error_kind === ErrKind.UNSPECIFIED) return [ErrKind.UNSPECIFIED, 0n];
+  if (error_kind === ErrKind.INSTRUCTION) {
+    // A program's own error stands in the middle of Solana's list, and at the end of ours.
+    if (error >= 1000n) return [ErrKind.INSTRUCTION, 26n];
+    const number = error - 100n;
+    return [ErrKind.INSTRUCTION, number < 25n ? number + 1n : number + 2n];
+  }
+  if (error === BigInt(FaultCode.OVER_BUDGET)) return [ErrKind.INSTRUCTION, 38n];
+  for (const [words, number] of MACHINE_WORDS) if (words.test(err_msg)) return [ErrKind.EBPF, BigInt(number)];
+  for (const [words, number] of SYSCALL_WORDS) if (words.test(err_msg)) return [ErrKind.SYSCALL, BigInt(number)];
+  return [-1, -1n];
+}
+
+/**
+ * How many units a called program still had when it failed in a way that takes all that are left. What it had at its end
+ * stands in the log, and `left` is what there was after that.
+ */
+function depletedUnits(log, left) {
+  const open = [];
+  for (const line of log) {
+    const consumed = /^Program \w+ consumed (\d+) of (\d+) compute units$/.exec(line);
+    if (/^Program \w+ invoke \[\d+\]$/.test(line)) open.push(left);
+    else if (consumed) open[open.length - 1] = BigInt(consumed[2]) - BigInt(consumed[1]);
+    else if (/^Program \w+ success$/.test(line)) open.pop();
+    else if (/^Program \w+ failed: /.test(line)) return open.pop() - left;
+  }
+  return 0n;
+}
+
+/** The fields of `SyscallEffects` that `compareSyscall` looks at. The others describe the run of a whole program. */
+const COMPARED_FIELDS = new Set([1, 2, 3, 11, 12, 13, 14, 15, 16]);
+
+/** Compares everything that a system call vector from outside says, whether the call has to work or to fail. */
+function compareSyscall(exp, actual) {
+  const diffs = [];
+  for (const field of exp._present) if (!COMPARED_FIELDS.has(field)) diffs.push(`field ${field} is not compared`);
+  const differs = (name, a, b, show = String) => {
+    if (a !== b) diffs.push(`${name}: expected ${show(a)}, got ${show(b)}`);
+  };
+  const [kind, error] = solanaError(actual);
+  if (exp.error_kind !== kind || exp.error !== error) {
+    const got = actual.err_msg ? `${kind}/${error} (${actual.err_msg})` : `${kind}/${error}`;
+    diffs.push(`error: expected ${exp.error_kind}/${exp.error}, got ${got}`);
+  }
+  const failed = kind !== ErrKind.UNSPECIFIED;
+  differs("r0", exp.r0, failed ? 0n : actual.r0, hex64);
+  differs("cu_avail", exp.cu_avail, actual.cu_avail);
+  differs("depleted_units", exp.depleted_units, actual.depleted_units);
+  differs("heap_hash", exp.heap_hash, actual.heap_hash, hex64);
+  differs("stack_hash", exp.stack_hash, actual.stack_hash, hex64);
+  differs("rodata_hash", exp.rodata_hash, actual.rodata_hash, hex64);
+  // A vector does not say what stands in the input after an error.
+  if (!failed) {
+    differs("input_data_regions", exp.input_data_regions.length, actual.regions.length);
+    exp.input_data_regions.slice(0, actual.regions.length).forEach((region, i) => {
+      const got = actual.regions[i];
+      differs(`region ${i} offset`, region.offset, got.offset, hex64);
+      differs(`region ${i} is_writable`, region.is_writable, got.is_writable);
+      differs(`region ${i} content_hash`, region.content_hash, got.content_hash, hex64);
+    });
+  }
+  return diffs;
+}
+
+/**
+ * Compares what a loader vector from outside says of a program that loads, but for the hash of the functions that are called.
+ * Of a program that does not, it compares only that it does not: our loader has no numbers for its reasons yet.
+ */
+function compareLoader(exp, actual) {
+  const refused = actual.err_code !== 0;
+  if ((exp.err_code !== 0) !== refused) return [`error: expected ${exp.err_code}, got ${refused ? "one" : 0}`];
+  if (refused) return [];
+  const diffs = [];
+  const differs = (name, a, b, show = String) => {
+    if (a !== b) diffs.push(`${name}: expected ${show(a)}, got ${show(b)}`);
+  };
+  differs("rodata_hash", exp.rodata_hash, xxh64(actual.rodata), hex64);
+  differs("text_cnt", exp.text_cnt, actual.text_cnt);
+  // In version 3 the text has an address of its own, and Firedancer writes 0 for its place in the file.
+  differs("text_off", exp.text_off, actual.version === 3 ? 0n : actual.text_off);
+  differs("entry_pc", exp.entry_pc, actual.entry_pc);
+  return diffs;
+}
+
+/** What does not agree between what a vector expects and what came out here, in words. */
+export function compareCase(item, actual) {
   const diffs = [];
   const strict = Boolean(item.meta?.golden);
+  if (item.schema === "syscall" && !strict) return compareSyscall(item.fixture.output, actual);
+  if (item.schema === "elf_loader" && !strict) return compareLoader(item.fixture.output, actual);
 
   if (item.schema === "elf_loader") {
     const exp = item.fixture.output;

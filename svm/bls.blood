@@ -1,0 +1,974 @@
+/// BLS12-381, the curve that Solana's newer programs prove and sign with: checking a point, unpacking one, adding, taking away,
+/// multiplying, and the pairing. Everything it is asked about is public, so nothing here hides how long it takes.
+///
+/// Which bytes are a point, which are refused, and to which power the pairing is raised at its end is as in the library that
+/// Solana's validators call (`solana-bls12-381-syscall` over `blst`), because two nodes must not disagree about one byte.
+/// Only Blood's standard library is behind it.
+namespace svm
+
+// ---------- The field: a number modulo p stands here times 2^384, in six limbs, the least first ----------
+
+priv const BLS_P: [u64; 6] = [0xb9feffffffffaaab, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a]
+/// -1/p modulo 2^64.
+priv const BLS_P_INV: u64 = 0x89f3fffcfffcfffd
+priv const BLS_ZERO: [u64; 6] = [0, 0, 0, 0, 0, 0]
+/// 2^384, which is how a one stands here.
+priv const BLS_ONE: [u64; 6] = [0x760900000002fffd, 0xebf4000bc40c0002, 0x5f48985753c758ba, 0x77ce585370525745, 0x5c071a97a256ec6d, 0x15f65ec3fa80e493]
+/// 2^768, which brings a plain number into this form.
+priv const BLS_RR: [u64; 6] = [0xf4df1f341c341746, 0x0a76e6a609d104f1, 0x8de5476c4c95b6d5, 0x67eb88a9939d83c0, 0x9a793e85b519952d, 0x11988fe592cae3aa]
+/// What the first curve adds to x^3. The second one adds it times 1 + u.
+priv const BLS_FOUR: [u64; 6] = [0xaa270000000cfff3, 0x53cc0032fc34000a, 0x478fe97a6b0a807f, 0xb1d37ebee6ba24d7, 0x8ec9733bbf78ab2f, 0x09d645513d83de7e]
+priv const BLS_HALF: [u64; 6] = [0x1804000000015554, 0x855000053ab00001, 0x633cb57c253c276f, 0x6e22d1ec31ebb502, 0xd3916126f2d14ca2, 0x17fbb8571a006596]
+/// (p - 3) / 4: the one power that roots and inverses are made of.
+priv const BLS_ROOT: [u64; 6] = [0xee7fbfffffffeaaa, 0x07aaffffac54ffff, 0xd9cc34a83dac3d89, 0xd91dd2e13ce144af, 0x92c6e9ed90d2eb35, 0x0680447a8e5ff9a6]
+/// (p - 1) / 2: a plain number above it is greater than its opposite.
+priv const BLS_MIDDLE: [u64; 6] = [0xdcff7fffffffd555, 0x0f55ffff58a9ffff, 0xb39869507b587b12, 0xb23ba5c279c2895f, 0x258dd3db21a5d66b, 0x0d0088f51cbff34d]
+
+/// How many points either group has: a scalar is below it.
+priv const BLS_ORDER: [u64; 4] = [0xffffffff00000001, 0x53bda402fffe5bfe, 0x3339d80809a1d805, 0x73eda753299d7d48]
+/// The number that the curve is made from, without its sign: it is negative.
+priv const BLS_Z: u64 = 0xd201000000010000
+
+@inline(always)
+priv fn bls_is_zero(a: [u64; 6]) -> bool { (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0 }
+
+/// a + b + carry, and what is carried on.
+@inline(always)
+priv fn bls_sum(a: [u64; 6], b: [u64; 6], carry: bool) -> ([u64; 6], bool) {
+    let (s0, c) = std.u64.carrying_add(a[0], b[0], carry)
+    let (s1, c) = std.u64.carrying_add(a[1], b[1], c)
+    let (s2, c) = std.u64.carrying_add(a[2], b[2], c)
+    let (s3, c) = std.u64.carrying_add(a[3], b[3], c)
+    let (s4, c) = std.u64.carrying_add(a[4], b[4], c)
+    let (s5, c) = std.u64.carrying_add(a[5], b[5], c)
+    ([s0, s1, s2, s3, s4, s5], c)
+}
+
+/// a - b - borrow, and what is borrowed on.
+@inline(always)
+priv fn bls_difference(a: [u64; 6], b: [u64; 6], borrow: bool) -> ([u64; 6], bool) {
+    let (d0, w) = std.u64.borrowing_sub(a[0], b[0], borrow)
+    let (d1, w) = std.u64.borrowing_sub(a[1], b[1], w)
+    let (d2, w) = std.u64.borrowing_sub(a[2], b[2], w)
+    let (d3, w) = std.u64.borrowing_sub(a[3], b[3], w)
+    let (d4, w) = std.u64.borrowing_sub(a[4], b[4], w)
+    let (d5, w) = std.u64.borrowing_sub(a[5], b[5], w)
+    ([d0, d1, d2, d3, d4, d5], w)
+}
+
+@inline(always)
+priv fn bls_choose(first: bool, a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    [
+        if first { a[0] } else { b[0] },
+        if first { a[1] } else { b[1] },
+        if first { a[2] } else { b[2] },
+        if first { a[3] } else { b[3] },
+        if first { a[4] } else { b[4] },
+        if first { a[5] } else { b[5] },
+    ]
+}
+
+@inline(always)
+priv fn bls_below(a: [u64; 6], b: [u64; 6]) -> bool { bls_difference(a, b, false).1 }
+
+/// Brings a number below 2p below p.
+@inline(always)
+priv fn bls_settle(a: [u64; 6]) -> [u64; 6] {
+    let (d, below) = bls_difference(a, BLS_P, false)
+    bls_choose(below, a, d)
+}
+
+@inline(always)
+priv fn bls_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] { bls_settle(bls_sum(a, b, false).0) }
+
+@inline(always)
+priv fn bls_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let (d, below) = bls_difference(a, b, false)
+    bls_sum(d, bls_choose(below, BLS_P, BLS_ZERO), false).0
+}
+
+@inline(always)
+priv fn bls_neg(a: [u64; 6]) -> [u64; 6] { bls_sub(BLS_ZERO, a) }
+
+/// t + a * b, and the limb above it.
+@inline(always)
+priv fn bls_row(t: [u64; 6], a: u64, b: [u64; 6]) -> ([u64; 6], u64) {
+    let (r0, c) = u64_mac(t[0], a, b[0], 0)
+    let (r1, c) = u64_mac(t[1], a, b[1], c)
+    let (r2, c) = u64_mac(t[2], a, b[2], c)
+    let (r3, c) = u64_mac(t[3], a, b[3], c)
+    let (r4, c) = u64_mac(t[4], a, b[4], c)
+    let (r5, c) = u64_mac(t[5], a, b[5], c)
+    ([r0, r1, r2, r3, r4, r5], c)
+}
+
+/// a * b / 2^384. What it carries along stays below 2p, so nothing is ever carried out of the highest limb.
+@overflow(wrap)
+priv fn bls_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let t = BLS_ZERO
+    for i in 0..6 {
+        let (s, high) = bls_row(t, a[i], b)
+        let (r, more) = bls_row(s, s[0] * BLS_P_INV, BLS_P)
+        t = [r[1], r[2], r[3], r[4], r[5], high + more]
+    }
+    bls_settle(t)
+}
+
+@inline(always)
+priv fn bls_square(a: [u64; 6]) -> [u64; 6] { bls_mul(a, a) }
+
+/// From a plain number below p into the form of this file, and back.
+priv fn bls_enter(a: [u64; 6]) -> [u64; 6] { bls_mul(a, BLS_RR) }
+priv fn bls_leave(a: [u64; 6]) -> [u64; 6] { bls_mul(a, [1, 0, 0, 0, 0, 0]) }
+
+/// a to the power (p - 3) / 4, four bits of the power at a time. Call it e: a * e is a root of a if there is one, and of -a
+/// if not, for p is 3 modulo 4.
+priv fn bls_power(a: [u64; 6]) -> [u64; 6] {
+    let powers: [[u64; 6]; 16] = [BLS_ONE; 16]
+    for i in 1..16 { powers[i] = bls_mul(powers[i - 1], a) }
+    let r = BLS_ONE
+    for i in 0..96 {
+        if i > 0 { for _ in 0..4 { r = bls_square(r) } }
+        let at = 95 - i
+        let bits = (BLS_ROOT[at / 16] >> (4 * (at % 16))) & 15
+        if bits != 0 { r = bls_mul(r, powers[bits]) }
+    }
+    r
+}
+
+/// a * 2^n and a / 2^n, for an n from 1 to 63 with which nothing is lost.
+@inline(always)
+priv fn bls_left(a: [u64; 6], n: u64) -> [u64; 6] {
+    let m = 64 - n
+    [a[0] << n, (a[1] << n) | (a[0] >> m), (a[2] << n) | (a[1] >> m), (a[3] << n) | (a[2] >> m), (a[4] << n) | (a[3] >> m), (a[5] << n) | (a[4] >> m)]
+}
+@inline(always)
+priv fn bls_right(a: [u64; 6], n: u64) -> [u64; 6] {
+    let m = 64 - n
+    [(a[0] >> n) | (a[1] << m), (a[1] >> n) | (a[2] << m), (a[2] >> n) | (a[3] << m), (a[3] >> n) | (a[4] << m), (a[4] >> n) | (a[5] << m), a[5] >> n]
+}
+
+/// 1 / a, and 0 for 0, by taking away and halving (Kaliski). As a power it would take many times as long, and every sum of two
+/// points, which costs a program next to nothing, ends with one.
+priv fn bls_inverse(a: [u64; 6]) -> [u64; 6] {
+    if bls_is_zero(a) { return a }
+    // u is odd and u * s + v * r = p, so none of the four ever reaches p. Modulo p, a * s is v * 2^k and a * r is -u * 2^k, or
+    // both with the other sign if `turned`.
+    let u = BLS_P
+    let v = a
+    let r = BLS_ZERO
+    let s: [u64; 6] = [1, 0, 0, 0, 0, 0]
+    let k: u64 = 0
+    let turned = false
+    while true {
+        while v[0] & 1 == 0 {
+            let n = if v[0] == 0 { 63 } else { v[0].trailing_zeros() }
+            v = bls_right(v, n)
+            r = bls_left(r, n)
+            k += n
+        }
+        if u == v { break }
+        // The smaller one stays, and the other one becomes what lies between them, which is even.
+        let (d, below) = bls_difference(v, u, false)
+        let sum = bls_sum(r, s, false).0
+        if below {
+            d = bls_difference(BLS_ZERO, d, false).0
+            u = v
+            r = s
+            turned = !turned
+        }
+        v = d
+        s = sum
+    }
+    // Both are 1 now, and a * s is 2^k or -2^k, with a k below 762. Times 2^768 / 2^k, for a stands here times 2^384 and so
+    // does 1 / a.
+    while k < 388 {
+        s = bls_add(s, s)
+        k += 1
+    }
+    let rest = BLS_ZERO
+    rest[(768 - k) / 64] = 1u64 << ((768 - k) % 64)
+    bls_mul(bls_mul(if turned { bls_neg(s) } else { s }, BLS_RR), rest)
+}
+
+priv fn bls_root(a: [u64; 6]) -> Option<[u64; 6]> {
+    let r = bls_mul(a, bls_power(a))
+    if bls_square(r) == a { .Some(r) } else { .None }
+}
+
+/// Whether a number is greater than its opposite.
+priv fn bls_is_greater(a: [u64; 6]) -> bool { bls_below(BLS_MIDDLE, bls_leave(a)) }
+
+/// A product before it is divided by 2^384: below p * 2^384. Sums of products are cheaper to divide once than one by one.
+@derive(Copy)
+priv struct BlsWide { low: [u64; 6], high: [u64; 6] }
+
+@overflow(wrap)
+priv fn bls_product(a: [u64; 6], b: [u64; 6]) -> BlsWide {
+    let low = BLS_ZERO
+    let t = BLS_ZERO
+    for i in 0..6 {
+        let (r, high) = bls_row(t, a[i], b)
+        low[i] = r[0]
+        t = [r[1], r[2], r[3], r[4], r[5], high]
+    }
+    BlsWide { low, high: t }
+}
+
+@overflow(wrap)
+priv fn bls_reduce(a: BlsWide) -> [u64; 6] {
+    let t = a.low
+    let carry = false
+    for i in 0..6 {
+        let (r, more) = bls_row(t, t[0] * BLS_P_INV, BLS_P)
+        let (high, c) = std.u64.carrying_add(a.high[i], more, carry)
+        carry = c
+        t = [r[1], r[2], r[3], r[4], r[5], high]
+    }
+    bls_settle(t)
+}
+
+@inline(always)
+priv fn bls_wide_add(a: BlsWide, b: BlsWide) -> BlsWide {
+    let (low, c) = bls_sum(a.low, b.low, false)
+    BlsWide { low, high: bls_settle(bls_sum(a.high, b.high, c).0) }
+}
+
+@inline(always)
+priv fn bls_wide_sub(a: BlsWide, b: BlsWide) -> BlsWide {
+    let (low, w) = bls_difference(a.low, b.low, false)
+    let (high, below) = bls_difference(a.high, b.high, w)
+    BlsWide { low, high: bls_sum(high, bls_choose(below, BLS_P, BLS_ZERO), false).0 }
+}
+
+// ---------- The field with a u whose square is -1: c0 + c1 u ----------
+
+@derive(Copy, Eq)
+priv struct BlsFp2 { c0: [u64; 6], c1: [u64; 6] }
+
+priv const BLS2_ZERO: BlsFp2 = BlsFp2 { c0: BLS_ZERO, c1: BLS_ZERO }
+priv const BLS2_ONE: BlsFp2 = BlsFp2 { c0: BLS_ONE, c1: BLS_ZERO }
+priv const BLS2_FOUR: BlsFp2 = BlsFp2 { c0: BLS_FOUR, c1: BLS_FOUR }
+
+@derive(Copy)
+priv struct BlsWide2 { c0: BlsWide, c1: BlsWide }
+
+@inline(always)
+priv fn bls2_is_zero(a: BlsFp2) -> bool { bls_is_zero(a.c0) && bls_is_zero(a.c1) }
+
+@inline(always)
+priv fn bls2_add(a: BlsFp2, b: BlsFp2) -> BlsFp2 { BlsFp2 { c0: bls_add(a.c0, b.c0), c1: bls_add(a.c1, b.c1) } }
+
+@inline(always)
+priv fn bls2_sub(a: BlsFp2, b: BlsFp2) -> BlsFp2 { BlsFp2 { c0: bls_sub(a.c0, b.c0), c1: bls_sub(a.c1, b.c1) } }
+
+@inline(always)
+priv fn bls2_neg(a: BlsFp2) -> BlsFp2 { BlsFp2 { c0: bls_neg(a.c0), c1: bls_neg(a.c1) } }
+
+/// c0 - c1 u.
+@inline(always)
+priv fn bls2_flip(a: BlsFp2) -> BlsFp2 { BlsFp2 { c0: a.c0, c1: bls_neg(a.c1) } }
+
+/// Times 1 + u.
+@inline(always)
+priv fn bls2_turn(a: BlsFp2) -> BlsFp2 { BlsFp2 { c0: bls_sub(a.c0, a.c1), c1: bls_add(a.c0, a.c1) } }
+
+/// Times a number without a u.
+@inline(always)
+priv fn bls2_scale(a: BlsFp2, k: [u64; 6]) -> BlsFp2 { BlsFp2 { c0: bls_mul(a.c0, k), c1: bls_mul(a.c1, k) } }
+
+/// Three products instead of four. The sums stay below 2p and their product below 4p^2, which is less than p * 2^384.
+priv fn bls2_product(a: BlsFp2, b: BlsFp2) -> BlsWide2 {
+    let first = bls_product(a.c0, b.c0)
+    let last = bls_product(a.c1, b.c1)
+    let all = bls_product(bls_sum(a.c0, a.c1, false).0, bls_sum(b.c0, b.c1, false).0)
+    BlsWide2 { c0: bls_wide_sub(first, last), c1: bls_wide_less(bls_wide_less(all, first), last) }
+}
+
+/// a - b where b is not greater.
+@inline(always)
+priv fn bls_wide_less(a: BlsWide, b: BlsWide) -> BlsWide {
+    let (low, w) = bls_difference(a.low, b.low, false)
+    BlsWide { low, high: bls_difference(a.high, b.high, w).0 }
+}
+
+/// (c0 + c1)(c0 - c1) and 2 c0 c1.
+priv fn bls2_square_wide(a: BlsFp2) -> BlsWide2 {
+    BlsWide2 {
+        c0: bls_product(bls_sum(a.c0, a.c1, false).0, bls_sub(a.c0, a.c1)),
+        c1: bls_product(bls_sum(a.c0, a.c0, false).0, a.c1),
+    }
+}
+
+@inline(always)
+priv fn bls2_reduce(a: BlsWide2) -> BlsFp2 { BlsFp2 { c0: bls_reduce(a.c0), c1: bls_reduce(a.c1) } }
+
+@inline(always)
+priv fn bls2_wide_add(a: BlsWide2, b: BlsWide2) -> BlsWide2 { BlsWide2 { c0: bls_wide_add(a.c0, b.c0), c1: bls_wide_add(a.c1, b.c1) } }
+
+@inline(always)
+priv fn bls2_wide_sub(a: BlsWide2, b: BlsWide2) -> BlsWide2 { BlsWide2 { c0: bls_wide_sub(a.c0, b.c0), c1: bls_wide_sub(a.c1, b.c1) } }
+
+@inline(always)
+priv fn bls2_wide_turn(a: BlsWide2) -> BlsWide2 { BlsWide2 { c0: bls_wide_sub(a.c0, a.c1), c1: bls_wide_add(a.c0, a.c1) } }
+
+priv fn bls2_mul(a: BlsFp2, b: BlsFp2) -> BlsFp2 { bls2_reduce(bls2_product(a, b)) }
+priv fn bls2_square(a: BlsFp2) -> BlsFp2 { bls2_reduce(bls2_square_wide(a)) }
+
+/// 1 / a, and 0 for 0.
+priv fn bls2_inverse(a: BlsFp2) -> BlsFp2 {
+    let k = bls_inverse(bls_add(bls_square(a.c0), bls_square(a.c1)))
+    BlsFp2 { c0: bls_mul(a.c0, k), c1: bls_neg(bls_mul(a.c1, k)) }
+}
+
+/// A root of a, if there is one. With n the root of c0^2 + c1^2 and h = (c0 + n) / 2, it is s + c1 / 2s u if h has a root s,
+/// and otherwise c1 / 2s + s u with s a root of -h.
+priv fn bls2_root(a: BlsFp2) -> Option<BlsFp2> {
+    let n = bls_root(bls_add(bls_square(a.c0), bls_square(a.c1)))?
+    let h = bls_mul(bls_add(a.c0, n), BLS_HALF)
+    // c0 is -n and c1 is 0: a is the opposite of a square, and its root has only a u.
+    if bls_is_zero(h) { return .Some(BlsFp2 { c0: BLS_ZERO, c1: bls_root(n)? }) }
+    let e = bls_power(h)
+    let s = bls_mul(h, e)
+    let other = bls_mul(bls_mul(a.c1, e), BLS_HALF)
+    let r = if bls_mul(s, e) == BLS_ONE { BlsFp2 { c0: s, c1: other } } else { BlsFp2 { c0: bls_neg(other), c1: s } }
+    if bls2_square(r) == a { .Some(r) } else { .None }
+}
+
+/// Whether a number is greater than its opposite: c1 decides, and c0 if there is no c1.
+priv fn bls2_is_greater(a: BlsFp2) -> bool { bls_is_greater(if bls_is_zero(a.c1) { a.c0 } else { a.c1 }) }
+
+// ---------- The two fields above it: with a v whose cube is 1 + u, and with a w whose square is v ----------
+
+priv struct BlsFp6 { c0: BlsFp2, c1: BlsFp2, c2: BlsFp2 }
+priv struct BlsWide6 { c0: BlsWide2, c1: BlsWide2, c2: BlsWide2 }
+priv struct BlsFp12 { c0: BlsFp6, c1: BlsFp6 }
+
+priv fn bls6_add(a: BlsFp6, b: BlsFp6) -> BlsFp6 { BlsFp6 { c0: bls2_add(a.c0, b.c0), c1: bls2_add(a.c1, b.c1), c2: bls2_add(a.c2, b.c2) } }
+priv fn bls6_neg(a: BlsFp6) -> BlsFp6 { BlsFp6 { c0: bls2_neg(a.c0), c1: bls2_neg(a.c1), c2: bls2_neg(a.c2) } }
+
+priv fn bls6_product(a: BlsFp6, b: BlsFp6) -> BlsWide6 {
+    let p0 = bls2_product(a.c0, b.c0)
+    let p1 = bls2_product(a.c1, b.c1)
+    let p2 = bls2_product(a.c2, b.c2)
+    let m12 = bls2_product(bls2_add(a.c1, a.c2), bls2_add(b.c1, b.c2))
+    let m01 = bls2_product(bls2_add(a.c0, a.c1), bls2_add(b.c0, b.c1))
+    let m02 = bls2_product(bls2_add(a.c0, a.c2), bls2_add(b.c0, b.c2))
+    BlsWide6 {
+        c0: bls2_wide_add(bls2_wide_turn(bls2_wide_sub(bls2_wide_sub(m12, p1), p2)), p0),
+        c1: bls2_wide_add(bls2_wide_sub(bls2_wide_sub(m01, p0), p1), bls2_wide_turn(p2)),
+        c2: bls2_wide_add(bls2_wide_sub(bls2_wide_sub(m02, p0), p2), p1),
+    }
+}
+
+/// Times x + y v.
+priv fn bls6_product_xy(a: BlsFp6, x: BlsFp2, y: BlsFp2) -> BlsWide6 {
+    let p0 = bls2_product(a.c0, x)
+    let p1 = bls2_product(a.c1, y)
+    let m01 = bls2_product(bls2_add(a.c0, a.c1), bls2_add(x, y))
+    BlsWide6 {
+        c0: bls2_wide_add(bls2_wide_turn(bls2_product(a.c2, y)), p0),
+        c1: bls2_wide_sub(bls2_wide_sub(m01, p0), p1),
+        c2: bls2_wide_add(bls2_product(a.c2, x), p1),
+    }
+}
+
+/// Times y v.
+priv fn bls6_product_y(a: BlsFp6, y: BlsFp2) -> BlsWide6 {
+    BlsWide6 { c0: bls2_wide_turn(bls2_product(a.c2, y)), c1: bls2_product(a.c0, y), c2: bls2_product(a.c1, y) }
+}
+
+priv fn bls6_wide_sub(a: BlsWide6, b: BlsWide6) -> BlsWide6 {
+    BlsWide6 { c0: bls2_wide_sub(a.c0, b.c0), c1: bls2_wide_sub(a.c1, b.c1), c2: bls2_wide_sub(a.c2, b.c2) }
+}
+
+/// a + b v.
+priv fn bls6_wide_add_turned(a: BlsWide6, b: BlsWide6) -> BlsWide6 {
+    BlsWide6 { c0: bls2_wide_add(a.c0, bls2_wide_turn(b.c2)), c1: bls2_wide_add(a.c1, b.c0), c2: bls2_wide_add(a.c2, b.c1) }
+}
+
+priv fn bls6_reduce(a: BlsWide6) -> BlsFp6 { BlsFp6 { c0: bls2_reduce(a.c0), c1: bls2_reduce(a.c1), c2: bls2_reduce(a.c2) } }
+priv fn bls6_mul(a: BlsFp6, b: BlsFp6) -> BlsFp6 { bls6_reduce(bls6_product(a, b)) }
+
+priv fn bls6_inverse(a: BlsFp6) -> BlsFp6 {
+    let t0 = bls2_sub(bls2_square(a.c0), bls2_turn(bls2_mul(a.c1, a.c2)))
+    let t1 = bls2_sub(bls2_turn(bls2_square(a.c2)), bls2_mul(a.c0, a.c1))
+    let t2 = bls2_sub(bls2_square(a.c1), bls2_mul(a.c0, a.c2))
+    let k = bls2_inverse(bls2_add(bls2_turn(bls2_add(bls2_mul(t1, a.c2), bls2_mul(t2, a.c1))), bls2_mul(t0, a.c0)))
+    BlsFp6 { c0: bls2_mul(t0, k), c1: bls2_mul(t1, k), c2: bls2_mul(t2, k) }
+}
+
+priv fn bls12_one() -> BlsFp12 {
+    BlsFp12 { c0: BlsFp6 { c0: BLS2_ONE, c1: BLS2_ZERO, c2: BLS2_ZERO }, c1: BlsFp6 { c0: BLS2_ZERO, c1: BLS2_ZERO, c2: BLS2_ZERO } }
+}
+
+/// c0 - c1 w. Where the final power works, that is 1 / a.
+priv fn bls12_flip(a: BlsFp12) -> BlsFp12 { BlsFp12 { c0: a.c0.clone(), c1: bls6_neg(a.c1) } }
+
+priv fn bls12_mul(a: BlsFp12, b: BlsFp12) -> BlsFp12 {
+    let p0 = bls6_product(a.c0, b.c0)
+    let p1 = bls6_product(a.c1, b.c1)
+    let all = bls6_product(bls6_add(a.c0, a.c1), bls6_add(b.c0, b.c1))
+    BlsFp12 { c0: bls6_reduce(bls6_wide_add_turned(p0, p1)), c1: bls6_reduce(bls6_wide_sub(bls6_wide_sub(all, p0), p1)) }
+}
+
+/// Times x + y v + z v w: a line of the pairing has nothing else.
+priv fn bls12_mul_line(a: BlsFp12, x: BlsFp2, y: BlsFp2, z: BlsFp2) -> BlsFp12 {
+    let p0 = bls6_product_xy(a.c0, x, y)
+    let p1 = bls6_product_y(a.c1, z)
+    let all = bls6_product_xy(bls6_add(a.c0, a.c1), x, bls2_add(y, z))
+    BlsFp12 { c0: bls6_reduce(bls6_wide_add_turned(p0, p1)), c1: bls6_reduce(bls6_wide_sub(bls6_wide_sub(all, p0), p1)) }
+}
+
+priv fn bls12_square(a: BlsFp12) -> BlsFp12 {
+    // (c0 + c1)(c0 + c1 v) = c0^2 + c1^2 v + c0 c1 (1 + v)
+    let turned = BlsFp6 { c0: bls2_add(a.c0.c0, bls2_turn(a.c1.c2)), c1: bls2_add(a.c0.c1, a.c1.c0), c2: bls2_add(a.c0.c2, a.c1.c1) }
+    let all = bls6_mul(bls6_add(a.c0, a.c1), turned)
+    let m = bls6_mul(a.c0, a.c1)
+    BlsFp12 {
+        c0: BlsFp6 {
+            c0: bls2_sub(bls2_sub(all.c0, m.c0), bls2_turn(m.c2)),
+            c1: bls2_sub(bls2_sub(all.c1, m.c1), m.c0),
+            c2: bls2_sub(bls2_sub(all.c2, m.c2), m.c1),
+        }
+        c1: bls6_add(m, m)
+    }
+}
+
+priv fn bls12_inverse(a: BlsFp12) -> BlsFp12 {
+    let k = bls6_inverse(bls6_reduce(bls6_wide_sub(bls6_product(a.c0, a.c0), bls6_wide_turn(bls6_product(a.c1, a.c1)))))
+    BlsFp12 { c0: bls6_mul(a.c0, k), c1: bls6_neg(bls6_mul(a.c1, k)) }
+}
+
+/// Times v.
+priv fn bls6_wide_turn(a: BlsWide6) -> BlsWide6 { BlsWide6 { c0: bls2_wide_turn(a.c2), c1: a.c0, c2: a.c1 } }
+
+/// (x + y w')^2 for a w' whose square is 1 + u.
+@inline(always)
+priv fn bls4_square(x: BlsFp2, y: BlsFp2) -> (BlsFp2, BlsFp2) {
+    let p0 = bls2_square_wide(x)
+    let p1 = bls2_square_wide(y)
+    let all = bls2_square_wide(bls2_add(x, y))
+    (bls2_reduce(bls2_wide_add(bls2_wide_turn(p1), p0)), bls2_reduce(bls2_wide_sub(bls2_wide_sub(all, p0), p1)))
+}
+
+/// 3 a - 2 b, and 3 a + 2 b.
+@inline(always)
+priv fn bls2_three_less_two(a: BlsFp2, b: BlsFp2) -> BlsFp2 {
+    let d = bls2_sub(a, b)
+    bls2_add(bls2_add(d, d), a)
+}
+@inline(always)
+priv fn bls2_three_and_two(a: BlsFp2, b: BlsFp2) -> BlsFp2 {
+    let s = bls2_add(a, b)
+    bls2_add(bls2_add(s, s), a)
+}
+
+/// The square of a number that the first half of the final power has been through (Granger and Scott): half the work.
+priv fn bls12_square_after(a: BlsFp12) -> BlsFp12 {
+    let (a0, a1) = bls4_square(a.c0.c0, a.c1.c1)
+    let (b0, b1) = bls4_square(a.c1.c0, a.c0.c2)
+    let (c0, c1) = bls4_square(a.c0.c1, a.c1.c2)
+    BlsFp12 {
+        c0: BlsFp6 {
+            c0: bls2_three_less_two(a0, a.c0.c0),
+            c1: bls2_three_less_two(b0, a.c0.c1),
+            c2: bls2_three_less_two(c0, a.c0.c2),
+        }
+        c1: BlsFp6 {
+            c0: bls2_three_and_two(bls2_turn(c1), a.c1.c0),
+            c1: bls2_three_and_two(a1, a.c1.c1),
+            c2: bls2_three_and_two(b1, a.c1.c2),
+        }
+    }
+}
+
+/// What a power p, p^2 or p^3 does to v, to v^2 and to w: (1 + u) to (p^n - 1) / 3, to twice that and to half that.
+priv const BLS_V: [BlsFp2; 3] = [
+    BlsFp2 { c0: BLS_ZERO, c1: [0xcd03c9e48671f071, 0x5dab22461fcda5d2, 0x587042afd3851b95, 0x8eb60ebe01bacb9e, 0x03f97d6e83d050d2, 0x18f0206554638741] }
+    BlsFp2 { c0: [0x30f1361b798a64e8, 0xf3b8ddab7ece5a2a, 0x16a8ca3ac61577f7, 0xc26a2ff874fd029b, 0x3636b76660701c6e, 0x051ba4ab241b6160], c1: BLS_ZERO }
+    BlsFp2 { c0: BLS_ZERO, c1: BLS_ONE }
+]
+priv const BLS_VV: [[u64; 6]; 3] = [
+    [0x890dc9e4867545c3, 0x2af322533285a5d5, 0x50880866309b7e2c, 0xa20d1b8c7e881024, 0x14e4f04fe2db9068, 0x14e56d3f1564853a]
+    [0xcd03c9e48671f071, 0x5dab22461fcda5d2, 0x587042afd3851b95, 0x8eb60ebe01bacb9e, 0x03f97d6e83d050d2, 0x18f0206554638741]
+    [0x43f5fffffffcaaae, 0x32b7fff2ed47fffd, 0x07e83a49a2e99d69, 0xeca8f3318332bb7a, 0xef148d1ea0f4c069, 0x040ab3263eff0206]
+]
+priv const BLS_W: [BlsFp2; 3] = [
+    BlsFp2 {
+        c0: [0x07089552b319d465, 0xc6695f92b50a8313, 0x97e83cccd117228f, 0xa35baecab2dc29ee, 0x1ce393ea5daace4d, 0x08f2220fb0fb66eb]
+        c1: [0xb2f66aad4ce5d646, 0x5842a06bfc497cec, 0xcf4895d42599d394, 0xc11b9cba40a8e8d0, 0x2e3813cbe5a0de89, 0x110eefda88847faf]
+    }
+    BlsFp2 { c0: [0xecfb361b798dba3a, 0xc100ddb891865a2c, 0x0ec08ff1232bda8e, 0xd5c13cc6f1ca4721, 0x47222a47bf7b5c04, 0x0110f184e51c5f59], c1: BLS_ZERO }
+    BlsFp2 {
+        c0: [0x3e2f585da55c9ad1, 0x4294213d86c18183, 0x382844c88b623732, 0x92ad2afd19103e18, 0x1d794e4fac7cf0b9, 0x0bd592fc7d825ec8]
+        c1: [0x7bcfa7a25aa30fda, 0xdc17dec12a927e7c, 0x2f088dd86b4ebef1, 0xd1ca2087da74d4a7, 0x2da2596696cebc1d, 0x0e2b7eedbbfd87d2]
+    }
+]
+
+/// a to the power p^n, for n from 1 to 3.
+priv fn bls12_power_p(a: BlsFp12, n: u64) -> BlsFp12 {
+    let c1 = bls6_power_p(a.c1, n)
+    let w = BLS_W[n - 1]
+    BlsFp12 { c0: bls6_power_p(a.c0, n), c1: BlsFp6 { c0: bls2_mul(c1.c0, w), c1: bls2_mul(c1.c1, w), c2: bls2_mul(c1.c2, w) } }
+}
+
+priv fn bls6_power_p(a: BlsFp6, n: u64) -> BlsFp6 {
+    let odd = n % 2 == 1
+    let (c0, c1, c2) = if odd { (bls2_flip(a.c0), bls2_flip(a.c1), bls2_flip(a.c2)) } else { (a.c0, a.c1, a.c2) }
+    BlsFp6 { c0, c1: bls2_mul(c1, BLS_V[n - 1]), c2: bls2_scale(c2, BLS_VV[n - 1]) }
+}
+
+// ---------- The first group: y^2 = x^3 + 4 ----------
+
+/// The point (x / z^2, y / z^3), or infinity if z is 0. A point that was just read has a z of 1.
+priv struct BlsG1 { x: [u64; 6], y: [u64; 6], z: [u64; 6] }
+
+priv const BLS_G1_NOTHING: BlsG1 = BlsG1 { x: BLS_ZERO, y: BLS_ZERO, z: BLS_ZERO }
+
+priv fn bls_g1_double(p: BlsG1) -> BlsG1 {
+    let a = bls_square(p.x)
+    let b = bls_square(p.y)
+    let c = bls_square(b)
+    let half = bls_sub(bls_sub(bls_square(bls_add(p.x, b)), a), c)
+    let d = bls_add(half, half)
+    let e = bls_add(bls_add(a, a), a)
+    let x = bls_sub(bls_square(e), bls_add(d, d))
+    let c2 = bls_add(c, c)
+    let c4 = bls_add(c2, c2)
+    let yz = bls_mul(p.y, p.z)
+    BlsG1 { x, y: bls_sub(bls_mul(e, bls_sub(d, x)), bls_add(c4, c4)), z: bls_add(yz, yz) }
+}
+
+/// Also right for a point and itself, for a point and its opposite, and for infinity.
+priv fn bls_g1_add(p: BlsG1, q: BlsG1) -> BlsG1 {
+    if bls_is_zero(p.z) { return q.clone() }
+    if bls_is_zero(q.z) { return p.clone() }
+    let zz = bls_square(p.z)
+    let (x1, y1, z) = (p.x, p.y, p.z)
+    if q.z != BLS_ONE {
+        let ww = bls_square(q.z)
+        x1 = bls_mul(p.x, ww)
+        y1 = bls_mul(p.y, bls_mul(ww, q.z))
+        z = bls_mul(p.z, q.z)
+    }
+    let h = bls_sub(bls_mul(q.x, zz), x1)
+    let r = bls_sub(bls_mul(q.y, bls_mul(zz, p.z)), y1)
+    if bls_is_zero(h) && bls_is_zero(r) { return bls_g1_double(p) }
+    let hh = bls_square(h)
+    let hhh = bls_mul(h, hh)
+    let v = bls_mul(x1, hh)
+    let x = bls_sub(bls_sub(bls_square(r), hhh), bls_add(v, v))
+    BlsG1 { x, y: bls_sub(bls_mul(r, bls_sub(v, x)), bls_mul(y1, hhh)), z: bls_mul(z, h) }
+}
+
+priv fn bls_g1_neg(p: BlsG1) -> BlsG1 { BlsG1 { x: p.x, y: bls_neg(p.y), z: p.z } }
+
+/// k times a point, for a k of any length, its least limb first.
+priv fn bls_g1_times(p: BlsG1, k: [u64]) -> BlsG1 {
+    let r = BLS_G1_NOTHING
+    for i in 0..64 * k.len() {
+        let at = 64 * k.len() - 1 - i
+        if i > 0 { r = bls_g1_double(r) }
+        if (k[at / 64] >> (at % 64)) & 1 == 1 { r = bls_g1_add(r, p) }
+    }
+    r
+}
+
+/// The same point with a z of 1, or infinity.
+priv fn bls_g1_plain(p: BlsG1) -> BlsG1 {
+    if bls_is_zero(p.z) { return BLS_G1_NOTHING }
+    let k = bls_inverse(p.z)
+    let kk = bls_square(k)
+    BlsG1 { x: bls_mul(p.x, kk), y: bls_mul(p.y, bls_mul(kk, k)), z: BLS_ONE }
+}
+
+/// Whether two points are the same, whatever their z is.
+priv fn bls_g1_same(p: BlsG1, q: BlsG1) -> bool {
+    if bls_is_zero(p.z) || bls_is_zero(q.z) { return bls_is_zero(p.z) && bls_is_zero(q.z) }
+    let zz = bls_square(p.z)
+    let ww = bls_square(q.z)
+    bls_mul(p.x, ww) == bls_mul(q.x, zz) && bls_mul(p.y, bls_mul(ww, q.z)) == bls_mul(q.y, bls_mul(zz, p.z))
+}
+
+/// A root of x^3 = 1: in the group, (x b, y) is -z^2 times (x, y).
+priv const BLS_B: [u64; 6] = [0x30f1361b798a64e8, 0xf3b8ddab7ece5a2a, 0x16a8ca3ac61577f7, 0xc26a2ff874fd029b, 0x3636b76660701c6e, 0x051ba4ab241b6160]
+
+/// Whether a point of the curve is in the group (Scott, https://eprint.iacr.org/2021/1130). Infinity is.
+priv fn bls_g1_belongs(p: BlsG1) -> bool {
+    let zzp = bls_g1_times(bls_g1_times(p, [BLS_Z]), [BLS_Z])
+    bls_g1_same(BlsG1 { x: bls_mul(p.x, BLS_B), y: p.y, z: p.z }, bls_g1_neg(zzp))
+}
+
+// ---------- The second group: y^2 = x^3 + 4 (1 + u) ----------
+
+priv struct BlsG2 { x: BlsFp2, y: BlsFp2, z: BlsFp2 }
+
+priv const BLS_G2_NOTHING: BlsG2 = BlsG2 { x: BLS2_ZERO, y: BLS2_ZERO, z: BLS2_ZERO }
+
+priv fn bls_g2_double(p: BlsG2) -> BlsG2 {
+    let a = bls2_square(p.x)
+    let b = bls2_square(p.y)
+    let c = bls2_square(b)
+    let half = bls2_sub(bls2_sub(bls2_square(bls2_add(p.x, b)), a), c)
+    let d = bls2_add(half, half)
+    let e = bls2_add(bls2_add(a, a), a)
+    let x = bls2_sub(bls2_square(e), bls2_add(d, d))
+    let c2 = bls2_add(c, c)
+    let c4 = bls2_add(c2, c2)
+    let yz = bls2_mul(p.y, p.z)
+    BlsG2 { x, y: bls2_sub(bls2_mul(e, bls2_sub(d, x)), bls2_add(c4, c4)), z: bls2_add(yz, yz) }
+}
+
+priv fn bls_g2_add(p: BlsG2, q: BlsG2) -> BlsG2 {
+    if bls2_is_zero(p.z) { return q.clone() }
+    if bls2_is_zero(q.z) { return p.clone() }
+    let zz = bls2_square(p.z)
+    let (x1, y1, z) = (p.x, p.y, p.z)
+    if q.z != BLS2_ONE {
+        let ww = bls2_square(q.z)
+        x1 = bls2_mul(p.x, ww)
+        y1 = bls2_mul(p.y, bls2_mul(ww, q.z))
+        z = bls2_mul(p.z, q.z)
+    }
+    let h = bls2_sub(bls2_mul(q.x, zz), x1)
+    let r = bls2_sub(bls2_mul(q.y, bls2_mul(zz, p.z)), y1)
+    if bls2_is_zero(h) && bls2_is_zero(r) { return bls_g2_double(p) }
+    let hh = bls2_square(h)
+    let hhh = bls2_mul(h, hh)
+    let v = bls2_mul(x1, hh)
+    let x = bls2_sub(bls2_sub(bls2_square(r), hhh), bls2_add(v, v))
+    BlsG2 { x, y: bls2_sub(bls2_mul(r, bls2_sub(v, x)), bls2_mul(y1, hhh)), z: bls2_mul(z, h) }
+}
+
+priv fn bls_g2_neg(p: BlsG2) -> BlsG2 { BlsG2 { x: p.x, y: bls2_neg(p.y), z: p.z } }
+
+priv fn bls_g2_times(p: BlsG2, k: [u64]) -> BlsG2 {
+    let r = BLS_G2_NOTHING
+    for i in 0..64 * k.len() {
+        let at = 64 * k.len() - 1 - i
+        if i > 0 { r = bls_g2_double(r) }
+        if (k[at / 64] >> (at % 64)) & 1 == 1 { r = bls_g2_add(r, p) }
+    }
+    r
+}
+
+priv fn bls_g2_plain(p: BlsG2) -> BlsG2 {
+    if bls2_is_zero(p.z) { return BLS_G2_NOTHING }
+    let k = bls2_inverse(p.z)
+    let kk = bls2_square(k)
+    BlsG2 { x: bls2_mul(p.x, kk), y: bls2_mul(p.y, bls2_mul(kk, k)), z: BLS2_ONE }
+}
+
+priv fn bls_g2_same(p: BlsG2, q: BlsG2) -> bool {
+    if bls2_is_zero(p.z) || bls2_is_zero(q.z) { return bls2_is_zero(p.z) && bls2_is_zero(q.z) }
+    let zz = bls2_square(p.z)
+    let ww = bls2_square(q.z)
+    bls2_mul(p.x, ww) == bls2_mul(q.x, zz) && bls2_mul(p.y, bls2_mul(ww, q.z)) == bls2_mul(q.y, bls2_mul(zz, p.z))
+}
+
+/// 1 / (1 + u) to (p - 1) / 3 and to (p - 1) / 2: with them, raising x and y to the power p leads back to the same curve, and
+/// in the group that is z times the point.
+priv const BLS_PSI_X: BlsFp2 = BlsFp2 { c0: BLS_ZERO, c1: [0x890dc9e4867545c3, 0x2af322533285a5d5, 0x50880866309b7e2c, 0xa20d1b8c7e881024, 0x14e4f04fe2db9068, 0x14e56d3f1564853a] }
+priv const BLS_PSI_Y: BlsFp2 = BlsFp2 {
+    c0: [0x3e2f585da55c9ad1, 0x4294213d86c18183, 0x382844c88b623732, 0x92ad2afd19103e18, 0x1d794e4fac7cf0b9, 0x0bd592fc7d825ec8],
+    c1: [0x7bcfa7a25aa30fda, 0xdc17dec12a927e7c, 0x2f088dd86b4ebef1, 0xd1ca2087da74d4a7, 0x2da2596696cebc1d, 0x0e2b7eedbbfd87d2],
+}
+
+/// Whether a point of the curve is in the group (Scott, the same paper). Infinity is.
+priv fn bls_g2_belongs(p: BlsG2) -> bool {
+    let psi = BlsG2 { x: bls2_mul(bls2_flip(p.x), BLS_PSI_X), y: bls2_mul(bls2_flip(p.y), BLS_PSI_Y), z: bls2_flip(p.z) }
+    bls_g2_same(psi, bls_g2_neg(bls_g2_times(p, [BLS_Z])))
+}
+
+// ---------- Points as bytes ----------
+
+/// The three highest bits of a point: it is packed, it is infinity, and (of a packed one) its y is the greater of the two.
+priv const BLS_PACKED: u64 = 4
+priv const BLS_INFINITY: u64 = 2
+priv const BLS_GREATER: u64 = 1
+
+/// The plain number of 48 bytes at a place.
+priv fn bls_number(bytes: [u8], at: u64, le: bool) -> [u64; 6] {
+    let r = BLS_ZERO
+    for i in 0..6 { r[i] = if le { std.bytes.load_u64_le(bytes, at + 8 * i) } else { std.bytes.load_u64_be(bytes, at + 40 - 8 * i) } }
+    r
+}
+
+priv fn bls_put_number(mut out: [u8], at: u64, le: bool, a: [u64; 6]) {
+    for i in 0..6 {
+        if le { std.bytes.store_u64_le_slice(mut out, at + 8 * i, a[i]) } else { std.bytes.store_u64_le_slice(mut out, at + 40 - 8 * i, a[i].swap_bytes()) }
+    }
+}
+
+/// Where c0 and where c1 of a pair of numbers stand: the greater one comes first if the greatest byte does.
+priv fn bls2_number(bytes: [u8], at: u64, le: bool) -> BlsFp2 {
+    let (c0, c1) = if le { (at, at + 48) } else { (at + 48, at) }
+    BlsFp2 { c0: bls_number(bytes, c0, le), c1: bls_number(bytes, c1, le) }
+}
+
+priv fn bls2_put_number(mut out: [u8], at: u64, le: bool, a: BlsFp2) {
+    let (c0, c1) = if le { (at, at + 48) } else { (at + 48, at) }
+    bls_put_number(mut out, c0, le, bls_leave(a.c0))
+    bls_put_number(mut out, c1, le, bls_leave(a.c1))
+}
+
+/// A point of the first curve from 96 bytes. It has to be on the curve; whether it is in the group nobody has asked yet, but
+/// (0, 2) and (0, -2), which are not, are refused here already, as in Solana's library.
+priv fn bls_g1_read(bytes: [u8], le: bool) -> Option<BlsG1> {
+    let x = bls_number(bytes, 0, le)
+    let y = bls_number(bytes, 48, le)
+    let marks = x[5] >> 61
+    if marks != 0 {
+        x[5] = x[5] ^ (BLS_INFINITY << 61)
+        return if bls_is_zero(x) && bls_is_zero(y) { .Some(BLS_G1_NOTHING) } else { .None }
+    }
+    if bls_is_zero(x) || !bls_below(x, BLS_P) || !bls_below(y, BLS_P) { return .None }
+    let p = BlsG1 { x: bls_enter(x), y: bls_enter(y), z: BLS_ONE }
+    if bls_square(p.y) == bls_add(bls_mul(bls_square(p.x), p.x), BLS_FOUR) { .Some(p) } else { .None }
+}
+
+/// The same from the 48 bytes of a packed point.
+priv fn bls_g1_unpack(bytes: [u8], le: bool) -> Option<BlsG1> {
+    let x = bls_number(bytes, 0, le)
+    let marks = x[5] >> 61
+    if marks & BLS_PACKED == 0 { return .None }
+    if marks & BLS_INFINITY != 0 {
+        x[5] = x[5] ^ ((BLS_PACKED | BLS_INFINITY) << 61)
+        return if bls_is_zero(x) { .Some(BLS_G1_NOTHING) } else { .None }
+    }
+    x[5] = x[5] ^ (marks << 61)
+    if bls_is_zero(x) || !bls_below(x, BLS_P) { return .None }
+    let x = bls_enter(x)
+    let y = bls_root(bls_add(bls_mul(bls_square(x), x), BLS_FOUR))?
+    .Some(BlsG1 { x, y: if bls_is_greater(y) == (marks & BLS_GREATER != 0) { y } else { bls_neg(y) }, z: BLS_ONE })
+}
+
+priv fn bls_g1_bytes(p: BlsG1, le: bool) -> [u8; 96] {
+    let out: [u8; 96] = [0; 96]
+    if bls_is_zero(p.z) {
+        if le { out[47] = 0x40 } else { out[0] = 0x40 }
+        return out
+    }
+    let plain = bls_g1_plain(p)
+    bls_put_number(mut out, 0, le, bls_leave(plain.x))
+    bls_put_number(mut out, 48, le, bls_leave(plain.y))
+    out
+}
+
+/// A point of the second curve from 192 bytes. It has to be on the curve.
+priv fn bls_g2_read(bytes: [u8], le: bool) -> Option<BlsG2> {
+    let x = bls2_number(bytes, 0, le)
+    let y = bls2_number(bytes, 96, le)
+    if x.c1[5] >> 61 != 0 {
+        x.c1[5] = x.c1[5] ^ (BLS_INFINITY << 61)
+        return if bls2_is_zero(x) && bls2_is_zero(y) { .Some(BLS_G2_NOTHING) } else { .None }
+    }
+    if !bls_below(x.c0, BLS_P) || !bls_below(x.c1, BLS_P) || !bls_below(y.c0, BLS_P) || !bls_below(y.c1, BLS_P) { return .None }
+    let p = BlsG2 { x: bls2_enter(x), y: bls2_enter(y), z: BLS2_ONE }
+    if bls2_square(p.y) == bls2_add(bls2_mul(bls2_square(p.x), p.x), BLS2_FOUR) { .Some(p) } else { .None }
+}
+
+/// The same from the 96 bytes of a packed point.
+priv fn bls_g2_unpack(bytes: [u8], le: bool) -> Option<BlsG2> {
+    let x = bls2_number(bytes, 0, le)
+    let marks = x.c1[5] >> 61
+    if marks & BLS_PACKED == 0 { return .None }
+    if marks & BLS_INFINITY != 0 {
+        x.c1[5] = x.c1[5] ^ ((BLS_PACKED | BLS_INFINITY) << 61)
+        return if bls2_is_zero(x) { .Some(BLS_G2_NOTHING) } else { .None }
+    }
+    x.c1[5] = x.c1[5] ^ (marks << 61)
+    if !bls_below(x.c0, BLS_P) || !bls_below(x.c1, BLS_P) { return .None }
+    let x = bls2_enter(x)
+    let y = bls2_root(bls2_add(bls2_mul(bls2_square(x), x), BLS2_FOUR))?
+    .Some(BlsG2 { x, y: if bls2_is_greater(y) == (marks & BLS_GREATER != 0) { y } else { bls2_neg(y) }, z: BLS2_ONE })
+}
+
+priv fn bls2_enter(a: BlsFp2) -> BlsFp2 { BlsFp2 { c0: bls_enter(a.c0), c1: bls_enter(a.c1) } }
+
+priv fn bls_g2_bytes(p: BlsG2, le: bool) -> [u8; 192] {
+    let out: [u8; 192] = [0; 192]
+    if bls2_is_zero(p.z) {
+        if le { out[95] = 0x40 } else { out[0] = 0x40 }
+        return out
+    }
+    let plain = bls_g2_plain(p)
+    bls2_put_number(mut out, 0, le, plain.x)
+    bls2_put_number(mut out, 96, le, plain.y)
+    out
+}
+
+/// A scalar of 32 bytes. It has to be below the order of the groups; 0 is one.
+priv fn bls_scalar(bytes: [u8], le: bool) -> Option<[u64; 4]> {
+    let k = if le { u256_from_le(bytes, 0) } else { u256_from_be(bytes, 0) }
+    if u256_ge(k, BLS_ORDER) { .None } else { .Some(k) }
+}
+
+// ---------- The pairing ----------
+
+/// Doubles t, and gives the line that touches the curve there as three numbers x, y and z: the line's value at a point
+/// (a, b) of the first curve is x - 2a y v + 2b z v w, times something that the final power makes 1 (https://eprint.iacr.org/2010/354).
+priv fn bls_line_double(mut t: BlsG2) -> (BlsFp2, BlsFp2, BlsFp2) {
+    let a = bls2_square(t.x)
+    let b = bls2_square(t.y)
+    let zz = bls2_square(t.z)
+    let c = bls2_square(b)
+    let half = bls2_sub(bls2_sub(bls2_square(bls2_add(t.x, b)), a), c)
+    let d = bls2_add(half, half)
+    let e = bls2_add(bls2_add(a, a), a)
+    let f = bls2_square(e)
+    let ex = bls2_add(e, t.x)
+    t.x = bls2_sub(bls2_sub(f, d), d)
+    t.z = bls2_sub(bls2_sub(bls2_square(bls2_add(t.y, t.z)), b), zz)
+    let c2 = bls2_add(c, c)
+    let c4 = bls2_add(c2, c2)
+    t.y = bls2_sub(bls2_mul(bls2_sub(d, t.x), e), bls2_add(c4, c4))
+    let b2 = bls2_add(b, b)
+    let x = bls2_sub(bls2_sub(bls2_sub(bls2_square(ex), a), f), bls2_add(b2, b2))
+    (x, bls2_mul(e, zz), bls2_mul(t.z, zz))
+}
+
+/// Adds q, whose z is 1, to t, and gives the line through both in the same way.
+priv fn bls_line_add(mut t: BlsG2, q: BlsG2) -> (BlsFp2, BlsFp2, BlsFp2) {
+    let zz = bls2_square(t.z)
+    let h = bls2_sub(bls2_mul(q.x, zz), t.x)
+    let hh = bls2_square(h)
+    let hh2 = bls2_add(hh, hh)
+    let i = bls2_add(hh2, hh2)
+    let j = bls2_mul(h, i)
+    let s = bls2_sub(bls2_mul(bls2_mul(q.y, t.z), zz), t.y)
+    let r = bls2_add(s, s)
+    let v = bls2_mul(t.x, i)
+    t.x = bls2_sub(bls2_sub(bls2_sub(bls2_square(r), j), v), v)
+    let yj = bls2_mul(j, t.y)
+    t.y = bls2_sub(bls2_sub(bls2_mul(bls2_sub(v, t.x), r), yj), yj)
+    t.z = bls2_sub(bls2_sub(bls2_square(bls2_add(t.z, h)), zz), hh)
+    let k = bls2_sub(bls2_mul(r, q.x), bls2_mul(q.y, t.z))
+    (bls2_add(k, k), r, t.z)
+}
+
+/// The product of the pairings of some points of the first group with as many of the second, before the final power. A pair
+/// with infinity in it counts as one.
+priv fn bls_miller(ps: [BlsG1], qs: [BlsG2]) -> BlsFp12 {
+    let f = bls12_one()
+    let ts: Vec<BlsG2> = Vec.with_capacity<BlsG2>(qs.len())
+    for q in qs { ts.push(q.clone()) }
+    // -2a and 2b of every point.
+    let ends: Vec<([u64; 6], [u64; 6])> = Vec.with_capacity<([u64; 6], [u64; 6])>(ps.len())
+    for p in ps { ends.push((bls_neg(bls_add(p.x, p.x)), bls_add(p.y, p.y))) }
+    for i in 1..64 {
+        if i > 1 { f = bls12_square(f) }
+        for k in 0..ts.len() {
+            if bls_is_zero(ps[k].z) || bls2_is_zero(qs[k].z) { continue }
+            let (x, y, z) = bls_line_double(mut ts[k])
+            f = bls12_mul_line(f, x, bls2_scale(y, ends[k].0), bls2_scale(z, ends[k].1))
+        }
+        if (BLS_Z >> (63 - i)) & 1 == 0 { continue }
+        for k in 0..ts.len() {
+            if bls_is_zero(ps[k].z) || bls2_is_zero(qs[k].z) { continue }
+            let (x, y, z) = bls_line_add(mut ts[k], qs[k])
+            f = bls12_mul_line(f, x, bls2_scale(y, ends[k].0), bls2_scale(z, ends[k].1))
+        }
+    }
+    // z is negative.
+    bls12_flip(f)
+}
+
+/// a to the power z / 2.
+priv fn bls12_power_half_z(a: BlsFp12) -> BlsFp12 {
+    let r = a.clone()
+    for i in 1..63 {
+        r = bls12_square_after(r)
+        if (BLS_Z >> (63 - i)) & 1 == 1 { r = bls12_mul(r, a) }
+    }
+    bls12_flip(r)
+}
+
+/// The final power. It is three times (p^12 - 1) / r, and not every library takes the same multiple: the result would differ.
+priv fn bls_final_power(f: BlsFp12) -> BlsFp12 {
+    let half = bls12_mul(bls12_flip(f), bls12_inverse(f))
+    let r = bls12_mul(bls12_power_p(half, 2), half)
+    let y0 = bls12_square_after(r)
+    let y1 = bls12_square_after(bls12_power_half_z(y0))
+    let y2 = bls12_power_half_z(y1)
+    let y1 = bls12_mul(bls12_flip(bls12_mul(y1, bls12_flip(r))), y2)
+    let y2 = bls12_square_after(bls12_power_half_z(y1))
+    let y3 = bls12_mul(bls12_square_after(bls12_power_half_z(y2)), bls12_flip(y1))
+    let y1 = bls12_mul(bls12_power_p(y1, 3), bls12_power_p(y2, 2))
+    let y2 = bls12_mul(bls12_mul(bls12_square_after(bls12_power_half_z(y3)), y0), r)
+    bls12_mul(bls12_mul(y1, y2), bls12_power_p(y3, 1))
+}
+
+/// The twelve numbers of the result, the least first, or everything the other way round.
+priv fn bls12_bytes(a: BlsFp12, le: bool) -> [u8; 576] {
+    let out: [u8; 576] = [0; 576]
+    let parts = [a.c0.c0, a.c0.c1, a.c0.c2, a.c1.c0, a.c1.c1, a.c1.c2]
+    for i in 0..6 {
+        bls_put_number(mut out, if le { 96 * i } else { 528 - 96 * i }, le, bls_leave(parts[i].c0))
+        bls_put_number(mut out, if le { 96 * i + 48 } else { 480 - 96 * i }, le, bls_leave(parts[i].c1))
+    }
+    out
+}
+
+// ---------- What the calls ask for ----------
+
+/// How many pairs one call may bring.
+priv const BLS_PAIRS: u64 = 8
+
+/// Whether 96 bytes are a point of the first group, or 192 bytes one of the second.
+fn bls_g1_valid(point: [u8], le: bool) -> bool { bls_g1_read(point, le) is .Some(p) && bls_g1_belongs(p) }
+fn bls_g2_valid(point: [u8], le: bool) -> bool { bls_g2_read(point, le) is .Some(p) && bls_g2_belongs(p) }
+
+/// The sum of two points, or their difference. They have to be on the curve, but not in the group.
+fn bls_g1_sum(a: [u8], b: [u8], less: bool, le: bool) -> Option<[u8; 96]> {
+    let p = bls_g1_read(a, le)?
+    let q = bls_g1_read(b, le)?
+    .Some(bls_g1_bytes(bls_g1_add(p, if less { bls_g1_neg(q) } else { q }), le))
+}
+fn bls_g2_sum(a: [u8], b: [u8], less: bool, le: bool) -> Option<[u8; 192]> {
+    let p = bls_g2_read(a, le)?
+    let q = bls_g2_read(b, le)?
+    .Some(bls_g2_bytes(bls_g2_add(p, if less { bls_g2_neg(q) } else { q }), le))
+}
+
+/// A scalar times a point of the group.
+fn bls_g1_scaled(scalar: [u8], point: [u8], le: bool) -> Option<[u8; 96]> {
+    let p = bls_g1_read(point, le)?
+    if !bls_g1_belongs(p) { return .None }
+    let k = bls_scalar(scalar, le)?
+    .Some(bls_g1_bytes(bls_g1_times(p, k), le))
+}
+fn bls_g2_scaled(scalar: [u8], point: [u8], le: bool) -> Option<[u8; 192]> {
+    let p = bls_g2_read(point, le)?
+    if !bls_g2_belongs(p) { return .None }
+    let k = bls_scalar(scalar, le)?
+    .Some(bls_g2_bytes(bls_g2_times(p, k), le))
+}
+
+/// A packed point of the group in full.
+fn bls_g1_unpacked(packed: [u8], le: bool) -> Option<[u8; 96]> {
+    let p = bls_g1_unpack(packed, le)?
+    if bls_g1_belongs(p) { .Some(bls_g1_bytes(p, le)) } else { .None }
+}
+fn bls_g2_unpacked(packed: [u8], le: bool) -> Option<[u8; 192]> {
+    let p = bls_g2_unpack(packed, le)?
+    if bls_g2_belongs(p) { .Some(bls_g2_bytes(p, le)) } else { .None }
+}
+
+/// The product of the pairings of n points of the first group (96 bytes each) with n of the second (192 bytes each).
+fn bls_pairing(firsts: [u8], seconds: [u8], le: bool) -> Option<[u8; 576]> {
+    let n = firsts.len() / 96
+    if n > BLS_PAIRS { return .None }
+    let ps: Vec<BlsG1> = Vec.with_capacity<BlsG1>(n)
+    let qs: Vec<BlsG2> = Vec.with_capacity<BlsG2>(n)
+    for i in 0..n {
+        let p = bls_g1_read(firsts[96 * i..96 * i + 96], le)?
+        if !bls_g1_belongs(p) { return .None }
+        let q = bls_g2_read(seconds[192 * i..192 * i + 192], le)?
+        if !bls_g2_belongs(q) { return .None }
+        ps.push(p)
+        qs.push(q)
+    }
+    .Some(bls12_bytes(if n == 0 { bls12_one() } else { bls_final_power(bls_miller(ps, qs)) }, le))
+}

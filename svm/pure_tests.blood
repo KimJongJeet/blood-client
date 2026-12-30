@@ -156,13 +156,8 @@ test "points, by way of a program" {
     assert came_to(one_call("sol_curve_group_op", Vec.filled<u8>(64, 255), [1, 0, at, at + 32, at + 64])?, 1, 521, 64, scalar(0))
     assert one_call("sol_curve_validate_point", heap, [2, at, 0, 0, 0])?.0 == inside(.BadAttribute)
     assert one_call("sol_curve_multiscalar_mul", heap, [0, at, at, 513, at])?.0 == inside(.BadLength)
-    // The curve that is not ours goes to the runtime, before anything is paid.
-    for (name, curve) in [("sol_curve_validate_point", 5u64), ("sol_curve_validate_point", 0x86), ("sol_curve_group_op", 6), ("sol_curve_group_op", 0x85)] {
-        let (end, took, m) = one_call(name, heap, [curve, 0, at, 0, 0])?
-        assert end == Stop.Call { name: syscall(name) } && took == 0 && m.register(1) == curve
-    }
-    // sol_curve_multiscalar_mul does NOT support BLS12-381 on mainnet / LiteSVM 1.6.5: length > 512 fails BadLength
-    // first, otherwise curve IDs 5, 6, 0x85, 0x86 fail BadAttribute with 0 syscall CUs spent.
+    // Many scalars at once are for these two curves only: more than 512 are too many first, and then BLS12-381 (`bls_tests.blood`)
+    // is a curve that the call does not know, for which nothing is paid.
     for curve in [5u64, 6, 0x85, 0x86] {
         let (end, took, _) = one_call("sol_curve_multiscalar_mul", heap, [curve, at, at + 32, 1, at + 64])?
         assert end == inside(.BadAttribute) && took == 0

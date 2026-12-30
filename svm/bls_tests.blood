@@ -1,0 +1,317 @@
+namespace svm
+
+// Points of BLS12-381. The known ones were worked out with the library that Solana itself calls (solana-bls12-381-syscall 0.1.1).
+// With the greatest byte first, unless `bls_order` turned them.
+
+/// One, and five times one, of the first group and of the second.
+priv fn bls_known(second: bool, five: bool) -> Vec<u8> fails { std.Malformed } {
+    ext_hex(match (second, five) {
+        (false, false) => "17f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb08b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1",
+        (false, true) => "10e7791fb972fe014159aa33a98622da3cdc98ff707965e536d8636b5fcc5ac7a91a8c46e59a00dca575af0f18fb13dc16ba437edcc6551e30c10512367494bfb6b01cc6681e8a4c3cd2501832ab5c4abc40b4578b85cbaffbf0bcd70d67c6e2",
+        (true, false) => "13e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb80606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be0ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801",
+        (true, true) => "00fb837804dba8213329db46608b6c121d973363c1234a86dd183baff112709cf97096c5e9a1a770ee9d7dc641a894d60411a5de6730ffece671a9f21d65028cc0f1102378de124562cb1ff49db6f004fcd14d683024b0548eff3d1468df2688093567b4228be17ee62d11a254edd041ee4b953bffb8b8c7f925bd6662b4298bac2822b446f5b5de3b893e1be5aa498619b5e8f5d4a72f2b75811ac084a7f814317360bac52f6aab15eed416b4ef9938e0bdc4865cc2c4d0fd947e7c6925fd14",
+    })?
+}
+
+/// A point on the curve that is not in its group, and what it comes to when it is added to itself.
+priv fn bls_stray(second: bool) -> (Vec<u8>, Vec<u8>) fails { std.Malformed } {
+    let x: Vec<u8> = Vec.filled<u8>(if second { 96 } else { 48 }, 0)
+    x[x.len() - 1] = if second { 2 } else { 4 }
+    x.push_hex_decoded(if second {
+        "172e93db764a8400a7d5071b6b6f5de0da2f0f4a063119abca014006b7c40a2cfe291a1924e65db0d6d0fcfbf3bf3d5c18c6b864ae17dc9da64203ffefb966306425a7bc6aeb7c75247438372716284a4173830420cd476ba1a365b95bfcec38"
+    } else {
+        "0a989badd40d6212b33cffc3f3763e9bc760f988c9926b26da9dd85e928483446346b8ed00e1de5d5ea93e354abe706c"
+    })?
+    (x, ext_hex(if second {
+        "1233f2f0c1d987d267c68eff9581c5c9f986b4dd10dd26b92ea22d0a4648ac4c7bdecccbe28799996898e66666662aaa17675cec66f31c57a9ff4a24095db52840d1c3f7a7f7c412a9abf0c41138dd86e86799986c653332f4324ccccccc7fff01bdc3e8fed50d43dc545a8fc7e054d4bc796e18659bb2f9ce2039e7c69ed88be275cea1a9278d42c8667788f7ce04d616a60336c734336c2e2a97dca413c918329ef5ea8d26cb8b2b800361b645555d26de5b42003e67e9a1de50b7adb0845a"
+    } else {
+        "061e5e9176f0eaf720bb36853d02bf41bd493ef21b2e5ec39fcf409e5829a353cafb4b4afc8c3c3c2bc387878787737403dce838b58d784d9e663fdf809f630c630692751c8af8af9b42d50ff90694b2e211bc0c19a333160a1ee6891b38838e"
+    })?)
+}
+
+/// The number that every number of a point has to be smaller than, and the number of points in each group.
+priv const BLS_TEST_P: str = "1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab"
+priv const BLS_TEST_R: str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001"
+
+/// The other order: the smallest byte first, and in the second group the first half of a number before the second.
+priv fn bls_order(point: [u8], second: bool, le: bool) -> Vec<u8> {
+    if le { ext_rev_chunks(point, if second { 96 } else { 48 }) } else { point.to_vec() }
+}
+
+priv fn bls_order_scalar(scalar: [u8], le: bool) -> Vec<u8> { if le { ext_rev_chunks(scalar, 32) } else { scalar.to_vec() } }
+
+priv fn bls_small(n: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(32, 0)
+    out[31] = n
+    out
+}
+
+/// The point that is nothing.
+priv fn bls_nothing(second: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(if second { 192 } else { 96 }, 0)
+    out[0] = 0x40
+    out
+}
+
+/// What `sol_curve_group_op` does: the sum (0), the difference (1), or a scalar times a point (2).
+priv fn bls_work(second: bool, op: u64, a: [u8], b: [u8], le: bool) -> Option<Vec<u8>> {
+    if second {
+        return .Some((if op == 2 { bls_g2_scaled(a, b, le) } else { bls_g2_sum(a, b, op == 1, le) })?.to_vec())
+    }
+    .Some((if op == 2 { bls_g1_scaled(a, b, le) } else { bls_g1_sum(a, b, op == 1, le) })?.to_vec())
+}
+
+priv fn bls_unpacked(second: bool, packed: [u8], le: bool) -> Option<Vec<u8>> {
+    if second { return .Some(bls_g2_unpacked(packed, le)?.to_vec()) }
+    .Some(bls_g1_unpacked(packed, le)?.to_vec())
+}
+
+priv fn bls_valid(second: bool, point: [u8], le: bool) -> bool {
+    if second { bls_g2_valid(point, le) } else { bls_g1_valid(point, le) }
+}
+
+priv fn gave(got: Option<Vec<u8>>, want: [u8]) -> bool { got is .Some(p) && std.bytes.eq(p, want) }
+
+/// The x of a point with its three bits.
+priv fn bls_packed(point: [u8], bits: u8) -> Vec<u8> {
+    let out = point[0..point.len() / 2].to_vec()
+    out[0] = out[0] | bits
+    out
+}
+
+test "BLS12-381: sums, multiples and packed points of both groups, in both orders of bytes" {
+    for second in [false, true] {
+        for le in [false, true] {
+            let one = bls_order(bls_known(second, false)?, second, le)
+            let five = bls_order(bls_known(second, true)?, second, le)
+            let nothing = bls_order(bls_nothing(second), second, le)
+            assert gave(bls_work(second, 2, bls_order_scalar(bls_small(5), le), one, le), five)
+            assert bls_valid(second, one, le) && bls_valid(second, five, le) && bls_valid(second, nothing, le)
+
+            // One and one, which is another formula than two different points, and on to five and back.
+            let .Some(two) = bls_work(second, 0, one, one, le) else { assert false; return }
+            let .Some(three) = bls_work(second, 0, two, one, le) else { assert false; return }
+            assert gave(bls_work(second, 0, two, three, le), five)
+            assert gave(bls_work(second, 1, five, three, le), two)
+
+            // Nothing, on every side.
+            assert gave(bls_work(second, 1, five, five, le), nothing)
+            assert gave(bls_work(second, 0, nothing, five, le), five) && gave(bls_work(second, 0, five, nothing, le), five)
+            assert gave(bls_work(second, 1, five, nothing, le), five) && gave(bls_work(second, 0, nothing, nothing, le), nothing)
+            assert gave(bls_work(second, 2, bls_small(0), five, le), nothing)
+            assert gave(bls_work(second, 2, bls_order_scalar(bls_small(7), le), nothing, le), nothing)
+            let .Some(minus) = bls_work(second, 1, nothing, five, le) else { assert false; return }
+            assert gave(bls_work(second, 0, minus, five, le), nothing) && !std.bytes.eq(minus, five)
+
+            // The greatest scalar there is is minus one.
+            let order = ext_hex(BLS_TEST_R)?
+            assert bls_work(second, 2, bls_order_scalar(order, le), one, le) is .None
+            order[31] = 0
+            let .Some(last) = bls_work(second, 2, bls_order_scalar(order, le), one, le) else { assert false; return }
+            assert gave(bls_work(second, 0, last, one, le), nothing)
+            assert bls_work(second, 2, Vec.filled<u8>(32, 255), one, le) is .None
+
+            // Five times one in the first group has the greater y of its two, in the second group the smaller one.
+            let known = bls_known(second, true)?
+            let (bits, other): (u8, u8) = if second { (0x80, 0xa0) } else { (0xa0, 0x80) }
+            assert gave(bls_unpacked(second, bls_order(bls_packed(known, bits), second, le), le), five)
+            assert gave(bls_unpacked(second, bls_order(bls_packed(known, other), second, le), le), minus)
+            assert gave(bls_unpacked(second, bls_order(bls_packed(bls_nothing(second), 0x80), second, le), le), nothing)
+        }
+    }
+}
+
+test "BLS12-381: a point outside of its group can be added and nothing else" {
+    for second in [false, true] {
+        for le in [false, true] {
+            let (stray, twice) = bls_stray(second)?
+            let point = bls_order(stray, second, le)
+            assert gave(bls_work(second, 0, point, point, le), bls_order(twice, second, le))
+            assert !bls_valid(second, point, le)
+            assert bls_work(second, 2, bls_order_scalar(bls_small(1), le), point, le) is .None
+            assert bls_unpacked(second, bls_order(bls_packed(stray, 0x80), second, le), le) is .None
+            assert bls_unpacked(second, bls_order(bls_packed(stray, 0xa0), second, le), le) is .None
+        }
+    }
+}
+
+/// Whether these bytes are refused on every side of a sum and as a point of the group.
+priv fn bls_refused(second: bool, p: [u8]) -> bool fails { std.Malformed } {
+    let one = bls_known(second, false)?
+    bls_work(second, 0, p, one, false) is .None && bls_work(second, 1, one, p, false) is .None && !bls_valid(second, p, false)
+}
+
+test "BLS12-381: bytes that are no point" {
+    for second in [false, true] {
+        let size: u64 = if second { 192 } else { 96 }
+        let one = bls_known(second, false)?
+        // All zero is not the point that is nothing, and one more bit beside its mark is too much.
+        assert bls_refused(second, Vec.filled<u8>(size, 0))?
+        for at in [0u64, 47, size - 1] {
+            let marked = bls_nothing(second)
+            marked[at] = marked[at] | 1
+            assert bls_refused(second, marked)?
+        }
+        // A point in full has neither the mark of a packed one nor the one of its y.
+        for bit in [0x20u8, 0x40, 0x80] {
+            let marked = one.clone()
+            marked[0] = marked[0] | bit
+            assert bls_refused(second, marked)?
+            marked = bls_nothing(second)
+            marked[0] = marked[0] ^ bit
+            assert bls_refused(second, marked)?
+        }
+        // Not on the curve.
+        let beside = one.clone()
+        beside[size - 1] = beside[size - 1] ^ 1
+        assert bls_refused(second, beside)?
+        // The same point with a number that is greater by the prime, which leaves the same remainder.
+        let (stray, _) = bls_stray(second)?
+        assert bls_work(second, 0, stray, one, false) is .Some(_)
+        let great = ext_hex(BLS_TEST_P)?
+        great[47] += if second { 2 } else { 4 }
+        stray.copy_from_slice(size / 2 - 48, great, 0, 48)
+        assert bls_refused(second, stray)?
+        // Packed: without its mark, with a number that is too great, and nothing with the mark of its y.
+        assert bls_unpacked(second, bls_packed(one, 0), false) is .None
+        assert bls_unpacked(second, bls_packed(bls_nothing(second), 0xa0), false) is .None
+        let packed = Vec.filled<u8>(size / 2, 0)
+        packed.copy_from_slice(0, ext_hex(BLS_TEST_P)?, 0, 48)
+        packed[0] = packed[0] | 0x80
+        assert bls_unpacked(second, packed, false) is .None
+    }
+    // On the first curve lie two points with x = 0, and Solana's library takes neither of them, whatever is asked.
+    let zero = Vec.filled<u8>(96, 0)
+    zero[95] = 2
+    assert bls_g1_sum(zero, bls_known(false, false)?, false, false) is .None && !bls_g1_valid(zero, false)
+    let packed = Vec.filled<u8>(48, 0)
+    packed[0] = 0x80
+    assert bls_g1_unpacked(packed, false) is .None
+}
+
+/// These points one behind the other.
+priv fn bls_row_of(points: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in points { out.push_bytes(p) }
+    out
+}
+
+test "BLS12-381: pairings" {
+    let p = bls_known(false, false)?
+    let q = bls_known(true, false)?
+    let five_p = bls_known(false, true)?
+    let five_q = bls_known(true, true)?
+    let .Some(big) = bls_pairing(p, q, false) else { assert false; return }
+    assert std.bytes.eq(std.crypto.sha256(big), ext_hex("300e47c99502f3af33ad2080847d528cabd90365a90ab98bc174565c27928591")?)
+    let .Some(small) = bls_pairing(bls_order(p, false, true), bls_order(q, true, true), true) else { assert false; return }
+    assert std.bytes.eq(std.crypto.sha256(small), ext_hex("ff9912603bb02b77bc6ec1deaeddf9d1fee40ac17a781fb13c9c6e7a9f74d22b")?)
+
+    // The five can stand on either side, and five pairs of one are as much.
+    let .Some(first) = bls_pairing(five_p, q, false) else { assert false; return }
+    let .Some(second) = bls_pairing(p, five_q, false) else { assert false; return }
+    let .Some(five) = bls_pairing(bls_row_of([p.clone(), p.clone(), p.clone(), p.clone(), p.clone()]), bls_row_of([q.clone(), q.clone(), q.clone(), q.clone(), q.clone()]), false) else { assert false; return }
+    assert std.bytes.eq(first, second) && std.bytes.eq(first, five) && !std.bytes.eq(first, big)
+
+    // No pair at all is one, a point and its opposite cancel, and a pair with nothing in it counts as one.
+    let .Some(one) = bls_pairing([], [], false) else { assert false; return }
+    let want = Vec.filled<u8>(576, 0)
+    want[575] = 1
+    assert std.bytes.eq(one, want)
+    let .Some(minus) = bls_g1_sum(bls_nothing(false), p, true, false) else { assert false; return }
+    assert bls_pairing(bls_row_of([p.clone(), minus.to_vec()]), bls_row_of([q.clone(), q.clone()]), false) is .Some(r) && std.bytes.eq(r, want)
+    assert bls_pairing(bls_row_of([bls_nothing(false), p.clone()]), bls_row_of([q.clone(), q.clone()]), false) is .Some(r) && std.bytes.eq(r, big)
+    assert bls_pairing(bls_row_of([p.clone(), p.clone()]), bls_row_of([q.clone(), bls_nothing(true)]), false) is .Some(r) && std.bytes.eq(r, big)
+
+    // Every point has to be in its group, also beside one that is nothing. Eight pairs are the most.
+    assert bls_pairing(bls_stray(false)?.0, bls_nothing(true), false) is .None
+    assert bls_pairing(bls_nothing(false), bls_stray(true)?.0, false) is .None
+    let ps: Vec<u8> = []
+    let qs: Vec<u8> = []
+    for _ in 0..8 {
+        ps.push_bytes(bls_nothing(false))
+        qs.push_bytes(q)
+    }
+    assert bls_pairing(ps, qs, false) is .Some(r) && std.bytes.eq(r, want)
+    ps.push_bytes(p)
+    qs.push_bytes(q)
+    assert bls_pairing(ps, qs, false) is .None
+}
+
+/// A call that the runtime makes for a program: register 0, the units, the heap afterwards, and what went wrong.
+priv fn bls_served(name: str, heap: [u8], a: [u64; 5], units: u64) -> (u64, u64, Vec<u8>, Option<Fault>) fails { BadProgram } {
+    let (r0, took, after, doubt, why) = run_host_syscall(Store.new(std.crypto.SipKey.from_bytes([1; 16])), name, heap, a, units)?
+    assert !doubt
+    (r0, took, move after, why)
+}
+
+test "BLS12-381, by way of a program: what each call costs, and when it does not look at its addresses" {
+    let at = HEAP_AT
+    let nowhere: u64 = 0x5_0000_0000
+    for (curve, second, le) in [(5u64, false, true), (0x85, false, false), (6, true, true), (0x86, true, false)] {
+        let size: u64 = if second { 192 } else { 96 }
+        let one = bls_order(bls_known(second, false)?, second, le)
+        let five = bls_order(bls_known(second, true)?, second, le)
+        let costs: [u64; 5] = if second { [1968, 203, 204, 8255, 3050] } else { [1565, 128, 129, 4627, 2100] }
+
+        // A place that is no point and is not all zero, for the calls to leave alone.
+        let heap = bls_row_of([one.clone(), five.clone(), bls_order_scalar(bls_small(5), le), Vec.filled<u8>(size, 7)])
+        let to = at + 2 * size + 32
+        assert came_to(one_call("sol_curve_validate_point", heap, [curve, at, 0, 0, 0])?, 0, costs[0], 0, one)
+        assert came_to(one_call("sol_curve_validate_point", heap, [curve, to, 0, 0, 0])?, 1, costs[0], 0, one)
+        let .Some(six) = bls_work(second, 0, one, five, le) else { assert false; return }
+        assert came_to(one_call("sol_curve_group_op", heap, [curve, 0, at, at + size, to])?, 0, costs[1], to - at, six)
+        let .Some(less) = bls_work(second, 1, one, five, le) else { assert false; return }
+        assert came_to(one_call("sol_curve_group_op", heap, [curve, 1, at, at + size, to])?, 0, costs[2], to - at, less)
+        assert came_to(one_call("sol_curve_group_op", heap, [curve, 2, at + 2 * size, at, to])?, 0, costs[3], to - at, five)
+
+        // Without a result nobody looks where it was to go. With one, or with a point that cannot be read, that is the end.
+        assert came_to(one_call("sol_curve_group_op", heap, [curve, 0, at, to, nowhere])?, 1, costs[1], to - at, Vec.filled<u8>(size, 7))
+        assert one_call("sol_curve_group_op", heap, [curve, 0, at, at + size, nowhere])?.0 == inside(.Memory { at: nowhere, length: size, write: true })
+        assert one_call("sol_curve_group_op", heap, [curve, 0, nowhere, to, nowhere])?.0 == inside(.Memory { at: nowhere, length: size, write: false })
+        assert one_call("sol_curve_group_op", heap, [curve, 2, nowhere, to, nowhere])?.0 == inside(.Memory { at: nowhere, length: 32, write: false })
+        let (end, took, _) = one_call("sol_curve_group_op", heap, [curve, 3, at, at, to])?
+        assert end == inside(.BadAttribute) && took == 0
+
+        // Packed.
+        let packed = bls_order(bls_packed(bls_known(second, true)?, if second { 0x80 } else { 0xa0 }), second, le)
+        let small = bls_row_of([packed, Vec.filled<u8>(size, 7)])
+        let got = bls_served("sol_curve_decompress", small, [curve, at, at + size / 2, 0, 0], 1_000_000)?
+        assert got.0 == 0 && got.1 == costs[4] && got.3 is .None && std.bytes.eq(got.2.view_range(size / 2, size / 2 + size), five)
+        got = bls_served("sol_curve_decompress", small, [curve, at + size / 2, nowhere, 0, 0], 1_000_000)?
+        assert got.0 == 1 && got.1 == costs[4] && got.3 is .None
+        got = bls_served("sol_curve_decompress", small, [curve, at, nowhere, 0, 0], 1_000_000)?
+        assert got.3 == .Some(.Memory { at: nowhere, length: size, write: true }) && got.1 == costs[4]
+        assert bls_served("sol_curve_decompress", small, [curve, at, at, 0, 0], costs[4] - 1)?.3 == .Some(.OverBudget)
+    }
+
+    // Curves that have no packed points, and curves that have no pairing.
+    for curve in [0u64, 1, 4, 0x84, 7] {
+        let got = bls_served("sol_curve_decompress", [], [curve, at, at, 0, 0], 1_000_000)?
+        assert got.3 == .Some(.BadAttribute) && got.1 == 0
+    }
+    for curve in [0u64, 1, 5, 6, 0x85, 0x86] {
+        let got = bls_served("sol_curve_pairing_map", [], [curve, 1, at, at, at], 1_000_000)?
+        assert got.3 == .Some(.BadAttribute) && got.1 == 0
+    }
+
+    for (curve, le) in [(4u64, true), (0x84, false)] {
+        let p = bls_order(bls_known(false, false)?, false, le)
+        let q = bls_order(bls_known(true, false)?, true, le)
+        let heap = bls_row_of([p.clone(), p.clone(), q.clone(), q.clone(), Vec.filled<u8>(576, 7)])
+        let to = at + 576
+        for (count, cost) in [(0u64, 25_445u64), (1, 25_445), (2, 38_468)] {
+            let got = bls_served("sol_curve_pairing_map", heap, [curve, count, at, at + 192, to], 1_000_000)?
+            assert got.0 == 0 && got.1 == cost && got.3 is .None
+            let .Some(want) = bls_pairing(heap.view_range(0, 96 * count), heap.view_range(192, 192 + 192 * count), le) else { assert false; return }
+            assert std.bytes.eq(got.2.view_range(576, 1152), want)
+        }
+        // Nine are too many, which is found out only after they are paid for and both lists are there.
+        let nine = Vec.filled<u8>(9 * 192, 0)
+        let got = bls_served("sol_curve_pairing_map", nine, [curve, 9, at, at, nowhere], 1_000_000)?
+        assert got.0 == 1 && got.1 == 129_629 && got.3 is .None
+        got = bls_served("sol_curve_pairing_map", nine, [curve, 9, at, nowhere, nowhere], 1_000_000)?
+        assert got.3 == .Some(.Memory { at: nowhere, length: 9 * 192, write: false }) && got.1 == 129_629
+        // More than anybody can pay, and more than a number holds.
+        assert bls_served("sol_curve_pairing_map", nine, [curve, 0xffff_ffff_ffff_ffff, at, at, at], 1_000_000)?.3 == .Some(.OverBudget)
+    }
+}

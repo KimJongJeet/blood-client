@@ -1182,14 +1182,7 @@ pub fn Jit.run_counted(jit: Jit, mut m: Machine, program: Program, mut handed: u
         }
         if kind == JIT_EXIT_PURE {
             jit_sync_regs(mut m, ctx)
-            let which = ctx.exit_aux
-            let foreign = pure_foreign(which, m.r[1])
-            if foreign != 0 {
-                jit_sync_callers(mut m, ctx)
-                jit_settle(mut m, foreign)
-                return .Call { name: foreign }
-            }
-            let res = try { m.pure(program, which)? } catch {
+            let res = try { m.pure(program, ctx.exit_aux)? } catch {
                 e => {
                     jit_sync_callers(mut m, ctx)
                     return .Fault { why: e, inside: true }

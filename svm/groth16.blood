@@ -2,7 +2,7 @@
 ///
 /// Reuses `svm/crypto_ext.blood`'s Agave-verified `alt_bn128` primitives (`alt_bn128_g1_decompress`,
 /// `alt_bn128_g2_decompress`, `alt_bn128_g1_compress`, `alt_bn128_g2_compress`, `alt_bn128_g1_mul`,
-/// `alt_bn128_g1_add`, `alt_bn128_g2_add`, `alt_bn128_pairing`) in big-endian EIP-197 / Agave layout.
+/// `alt_bn128_g1_add`, `alt_bn128_g2_mul`, `alt_bn128_pairing`) in big-endian EIP-197 / Agave layout.
 ///
 /// Supports both:
 /// - Light Protocol's 128-byte compressed proof (`a[32] | b[64] | c[32]`) with strict canonical `< q`
@@ -157,10 +157,14 @@ priv fn g16_copy_into(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len:
     }
 }
 
+/// Whether a y stands there without the two flags that the chain's library takes off a point written in full. Here every point
+/// has one way to be written, and that is the one without.
+priv fn g16_unflagged(bytes: [u8], y_at: u64) -> bool { bytes[y_at] & 0xc0 == 0 }
+
 /// Validates that `pt` is a valid canonical BN254 G1 point (either infinity or `x, y < q` on `y^2 = x^3 + 3`).
 priv fn g16_validate_g1(pt: [u8; 64]) -> bool {
     if g16_all_zero(pt) { return true }
-    alt_bn128_g1_add(pt, false) is .Some(_)
+    g16_unflagged(pt, 32) && alt_bn128_g1_add(pt, false) is .Some(_)
 }
 
 /// Validates that all four Fp coordinates of an uncompressed BE G2 point are strictly `< q` (or all-zero infinity).
@@ -189,9 +193,11 @@ priv fn g16_validate_g2_on_curve(pt: [u8; 128]) -> bool {
 /// Validates that `pt` is a valid canonical BN254 G2 point on the twist curve AND in the prime-order `r` subgroup.
 priv fn g16_validate_g2_subgroup(pt: [u8; 128]) -> bool {
     if g16_all_zero(pt) { return true }
-    let buf: [u8; 256] = [0u8; 256]
+    if !g16_unflagged(pt, 64) { return false }
+    // Adding takes any point of the curve, multiplying (here by zero) only one of the subgroup.
+    let buf: [u8; 160] = [0u8; 160]
     g16_copy_into(mut buf, 0, pt, 0, 128)
-    alt_bn128_g2_add(buf, false) is .Some(_)
+    alt_bn128_g2_mul(buf, false) is .Some(_)
 }
 
 /// Strictly decompresses a 32-byte BE compressed G1 point with canonical `< q` and canonical infinity checks.
@@ -383,6 +389,8 @@ pub fn verify_groth16_checked(
         }
     }
 
+    for i in 0..vk.ic_g1.len() { if !g16_unflagged(vk.ic_g1[i], 32) { return .Err(.InvalidVk) } }
+
     // 2. Compute vk_x = IC[0] + sum_{i=0..l-1} (x_i * IC[i + 1]).
     let vk_x: [u8; 64] = vk.ic_g1[0]
     let mul_buf: [u8; 96] = [0u8; 96]
@@ -436,6 +444,10 @@ pub fn verify_groth16_checked(
     g16_copy_into(mut pairing_buf, 576, proof.c, 0, 64)
     g16_copy_into(mut pairing_buf, 640, vk.delta_g2, 0, 128)
 
+    for i in 0..4 {
+        let at = i * 192
+        if !g16_unflagged(pairing_buf, at + 32) || !g16_unflagged(pairing_buf, at + 128) { return .Err(.PairingFailed) }
+    }
     let .Some(out) = alt_bn128_pairing(pairing_buf, false) else {
         return .Err(.PairingFailed)
     }

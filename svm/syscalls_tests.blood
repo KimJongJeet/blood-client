@@ -1,0 +1,137 @@
+namespace svm
+
+/// What comes of one system call: what the program finds in register 0, or the words for its failure, and the heap after it.
+priv struct Told { value: u64, words: str, heap: Vec<u8> }
+
+priv const PAYER: Key = Key { bytes: [0xa1; 32] }
+priv const CALLEE: Key = Key { bytes: [0xc1; 32] }
+priv const STRANGER: Key = Key { bytes: [0xd1; 32] }
+
+priv fn held(key: Key, owner: Key, executable: bool) -> Held {
+    Held {
+        key, place: NO_PLACE, writable: true, owner, lamports: 7, data: [], executable, code: .Unread, guess: false,
+        was_owner: owner, was_lamports: 7, was_length: 0, was: .None, version: 0,
+    }
+}
+
+/// Does the system call for a program that has an account it may write to and one that it may call. Its heap begins with
+/// `heap`, and `own` is what it has of its own file. `old` says that the oldest loader runs it.
+priv fn tell(name: str, heap: [u8], own: [u8], args: [u64; 5], old: bool) -> Told fails { BadProgram, Wrong } {
+    let p = assemble(3, [word(0x85, 0, 0, 0, syscall(name).to_i64()), LEAVE])?
+    p.data = own.to_vec()
+    let r = ext_test_run()
+    let id = Key { bytes: [0xb1; 32] }
+    r.held = [held(id, SECOND_LOADER, true), held(PAYER, id, false), held(CALLEE, SECOND_LOADER, true)]
+    r.stack = [0]
+    r.answer = b"abcd".to_vec()
+    r.answerer = id
+    let roles = [Role { index: 1, signer: false, writable: true, first: 0 }, Role { index: 2, signer: false, writable: false, first: 1 }]
+    let frame = Frame { program: 0, id, roles: roles.to_vec(), spots: [], old, place: 0 }
+    let (input, stretches, data_at) = r.pack(mut frame, [])?
+    let m = Machine.new(p, move input, stretches, data_at, 32_768, 100_000)
+    m.strict = !old
+    m.heap.copy_from_slice(0, heap, 0, heap.len())
+    for i in 0..5 { m.r[i + 1] = args[i] }
+    let .Call { name: call } = m.run(p) else { return Told { value: 0, words: "no call", heap: [] } }
+    let store = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let words: str = ""
+    let value = try { r.serve(store, mut m, p, mut frame, call)? } catch {
+        Wrong { number, code } => { words = Wrong { number, code }.text(); 0 },
+        Broke { why } => { words = m.why(p, why); 0 },
+        Words { text } => { words = move text; 0 },
+    }
+    Told { value, words, heap: m.heap.view_range(0, 512).to_vec() }
+}
+
+test "a place that cannot be written to is refused before anything is looked up" {
+    // Nobody knows this sysvar, and still the program ends if it wants the answer in its own file.
+    let name = STRANGER.bytes
+    let told = tell("sol_get_sysvar", name, [0u8; 64], [HEAP_AT, HEAP_AT + 64, 0, 8, 0], false)?
+    assert told.words == "" && told.value == 2
+    told = tell("sol_get_sysvar", name, [0u8; 64], [HEAP_AT, 0, 0, 8, 0], false)?
+    assert told.words == "Access violation writing 8 bytes at address 0x0 (in allocated region)"
+    // Nothing at all may go anywhere.
+    assert tell("sol_get_sysvar", name, [0u8; 64], [HEAP_AT, 0, 0, 0, 0], false)?.value == 2
+    assert tell("sol_get_clock_sysvar", [], [0u8; 64], [0, 0, 0, 0, 0], false)?.words
+        == "Access violation writing 40 bytes at address 0x0 (in allocated region)"
+}
+
+test "what a sysvar is written to stands where its numbers can stand" {
+    let calls = [("sol_get_clock_sysvar", 8u64), ("sol_get_rent_sysvar", 8), ("sol_get_epoch_schedule_sysvar", 8)
+        ("sol_get_last_restart_slot", 8), ("sol_get_epoch_rewards_sysvar", 16)]
+    for (name, fit) in calls {
+        assert tell(name, [], [], [HEAP_AT + fit / 2, 0, 0, 0, 0], false)?.words == "Unaligned pointer"
+        // This store has none of them.
+        assert tell(name, [], [], [HEAP_AT + fit, 0, 0, 0, 0], false)?.words == "Unsupported sysvar"
+    }
+}
+
+test "of what a program returned nothing is written if there is no place for all of it" {
+    let told = tell("sol_get_return_data", [], [0u8; 64], [HEAP_AT, 4, HEAP_AT + 64, 0, 0], false)?
+    assert told.value == 4 && std.bytes.eq(told.heap.view_range(0, 5), b"abcd\0") && told.heap[64] == 0xb1
+    told = tell("sol_get_return_data", [], [0u8; 64], [HEAP_AT, 4, 0, 0, 0], false)?
+    assert told.words == "Access violation writing 32 bytes at address 0x0 (in allocated region)" && told.heap[0] == 0
+    assert tell("sol_get_return_data", [], [], [HEAP_AT, 4, HEAP_AT + 3, 0, 0], false)?.words == "Overlapping copy"
+    assert tell("sol_get_return_data", [], [], [HEAP_AT + 32, 4, HEAP_AT, 0, 0], false)?.words == ""
+}
+
+test "a panic names its file only if that is text" {
+    assert tell("sol_panic_", b"a.rs", [], [HEAP_AT, 4, 7, 9, 0], false)?.words == "SBF program Panicked in a.rs at 7:9"
+    assert tell("sol_panic_", [0x61, 0xff], [], [HEAP_AT, 2, 7, 9, 0], false)?.words == "invalid utf-8 sequence"
+}
+
+/// A call as a program in C writes it: `callee` with the payer's account. The parts of it stand at 0, 64, 96 and 128.
+priv fn written(callee: Key, signer: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for number in [HEAP_AT + 64, HEAP_AT + 128, 1, HEAP_AT, 0] { out.push_u64_le(number) }
+    out.resize_u8(64, 0)
+    out.push_bytes(callee.bytes)
+    out.push_bytes(PAYER.bytes)
+    out.push_u64_le(HEAP_AT + 96)
+    out.push(1)
+    out.push(bit(signer))
+    out.resize_u8(144, 0)
+    out
+}
+
+test "a call needs a program that is there before it needs rights" {
+    let more = "Cross-program invocation with unauthorized signer or writable account"
+    let args = [HEAP_AT, HEAP_AT + 256, 0, 0, 0]
+    assert tell("sol_invoke_signed_c", written(CALLEE, true), [], args, false)?.words == more
+    assert tell("sol_invoke_signed_c", written(STRANGER, true), [], args, false)?.words == "An account required by the instruction is missing"
+}
+
+test "the parts of a call stand where they can stand, except for the oldest loader" {
+    let call = written(CALLEE, true)
+    let odd = call.clone()
+    odd.resize_u8(148, 0)
+    odd.push_bytes(call.view_range(0, 40))
+    let more = "Cross-program invocation with unauthorized signer or writable account"
+    // The call itself, its list of accounts, the list of signers and a list of seeds, each four bytes off.
+    assert tell("sol_invoke_signed_c", odd, [], [HEAP_AT + 148, 0, 0, 0, 0], false)?.words == "Unaligned pointer"
+    assert tell("sol_invoke_signed_c", odd, [], [HEAP_AT + 148, 0, 0, 0, 0], true)?.words == more
+    let list = call.clone()
+    list.resize_u8(148, 0)
+    list.push_bytes(call.view_range(128, 144))
+    let at: [u8; 8] = number_bytes(HEAP_AT + 148)
+    list.copy_from_slice(8, at, 0, 8)
+    assert tell("sol_invoke_signed_c", list, [], [HEAP_AT, 0, 0, 0, 0], false)?.words == "Unaligned pointer"
+    assert tell("sol_invoke_signed_c", list, [], [HEAP_AT, 0, 0, 0, 0], true)?.words == more
+    assert tell("sol_invoke_signed_c", call, [], [HEAP_AT, 0, 0, HEAP_AT + 196, 1], false)?.words == "Unaligned pointer"
+    let seeds = call.clone()
+    seeds.push_u64_le(HEAP_AT + 196)
+    seeds.push_u64_le(1)
+    assert tell("sol_invoke_signed_c", seeds, [], [HEAP_AT, 0, 0, HEAP_AT + 144, 1], false)?.words == "Unaligned pointer"
+}
+
+test "a caller keeps the length of an account's data where it can be written to" {
+    // The first account of the input: its address stands at 16, its owner at 48, its balance at 80, its data at 96.
+    let info: Vec<u8> = []
+    for number in [INPUT_AT + 16, INPUT_AT + 80, 0, INPUT_AT + 96, INPUT_AT + 48, 0, 0] { info.push_u64_le(number) }
+    let call = written(CALLEE, false)
+    assert tell("sol_invoke_signed_c", call, info, [HEAP_AT, 0, 1, 0, 0], false)?.words
+        == "Access violation writing 8 bytes at address 0x10 (in allocated region)"
+    call.push_bytes(info)
+    // From here on the call goes on to the program, which this store does not have.
+    assert tell("sol_invoke_signed_c", call, [], [HEAP_AT, HEAP_AT + 144, 1, 0, 0], false)?.words == "Unsupported program id"
+}

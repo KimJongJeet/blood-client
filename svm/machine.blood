@@ -101,6 +101,10 @@ pub enum Fault {
     TooManySlices
     /// A curve or an operation nobody knows.
     BadAttribute
+    /// Poseidon was asked for with other parameters than the ones there are.
+    BadParameters
+    /// The same for the order of its bytes.
+    BadEndianness
 }
 
 /// How Solana says it in the logs, behind `Program .. failed: `.
@@ -121,6 +125,8 @@ pub fn Machine.why(m: Machine, program: Program, f: Fault) -> str {
         .BadSeeds => "Could not create program address with signer seeds: Length of the seed is too long for address generation",
         .TooManySlices => "Hashing too many sequences",
         .BadAttribute => "InvalidAttribute",
+        .BadParameters => "Invalid parameters.",
+        .BadEndianness => "Invalid endianness.",
     }
 }
 
@@ -774,11 +780,6 @@ pub fn Machine.run(mut m: Machine, program: Program) -> Stop {
                 m.r = r
                 m.place = pc
                 m.units = left
-                let foreign = pure_foreign(w >> 32, r[1])
-                if foreign != 0 {
-                    m.settle(foreign)
-                    return .Call { name: foreign }
-                }
                 r[0] = try { m.pure(program, w >> 32)? } catch { e => return .Fault { why: e, inside: true } }
                 left = m.units
             }
@@ -1213,12 +1214,6 @@ pub fn Machine.run_traced(mut m: Machine, program: Program, mut tr: TraceRecorde
                 m.place = pc
                 m.units = left
                 let which = w >> 32
-                let foreign = pure_foreign(which, r[1])
-                if foreign != 0 {
-                    tr.record_step(call_depth, exec_pc, w, next_w, snap_regs11(r), left, .None)
-                    m.settle(foreign)
-                    return .Call { name: foreign }
-                }
                 let before_pure = left
                 let res: Result<u64, Fault> = try { .Ok(m.pure(program, which)?) } catch { e => .Err(e) }
                 let after_pure = m.units

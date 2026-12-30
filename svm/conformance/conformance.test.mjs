@@ -3,7 +3,8 @@
  *   1. Zero-dependency `protosol` Protobuf wire codec + XXH64 (seed 0) accuracy.
  *   2. All 62 golden `protosol`-encoded vectors decode cleanly across all 4 schemas.
  *   3. Real compiled Blood SVM binary executes the full conformance suite with 100% pass rate.
- *   4. Live `--dir` fixture directory runner loads `.fix` protobuf files and matches Blood SVM.
+ *   4. Live `--dir` fixture directory runner loads `.fix` protobuf files and matches Blood SVM, and such a vector has
+ *      to agree in everything that it says.
  *   5. `scoreboard.json` output schema and counters match execution results.
  */
 
@@ -23,7 +24,7 @@ import {
   xxh64,
   xxh64OrZero,
 } from "./proto.mjs";
-import { DEFAULT_SCOREBOARD_PATH, runConformance } from "./runner.mjs";
+import { compareCase, DEFAULT_SCOREBOARD_PATH, executeCasesBatch, runConformance, solanaError } from "./runner.mjs";
 import { BLAKE3_SYSCALL_FEATURE_ID, buildGoldenVectors } from "./vectors.mjs";
 
 describe("protosol wire codec & XXH64 (proto.mjs)", () => {
@@ -131,6 +132,41 @@ describe("golden conformance vectors (vectors.mjs)", () => {
   });
 });
 
+/**
+ * Vectors of ours the way that they come from outside. Ours say only what they are about, those from outside everything, so
+ * here they say what comes out of the virtual machine: `{ id, schema, fixture, meta, wire, actual }`.
+ */
+function vectorsFromOutside(ids) {
+  const golden = buildGoldenVectors();
+  const cases = ids.map((id) => {
+    const vector = golden.find((v) => v.id === id);
+    assert.ok(vector, `Missing sample vector ${id}`);
+    return { id, meta: {}, ...decodeFixture(vector.wire) };
+  });
+  return executeCasesBatch(cases).map((actual, i) => {
+    const { id, entrypoint, fixture } = cases[i];
+    const [error_kind, error] = actual.kind === "syscall" ? solanaError(actual) : [];
+    const output = {
+      elf_loader: () => ({ ...actual, rodata_hash: xxh64(actual.rodata), text_off: 0n }),
+      vm_validate: () => ({ result: actual.result, success: actual.success }),
+      vm_interp: () => fixture.output,
+      syscall: () => ({
+        error_kind,
+        error,
+        r0: error_kind ? 0n : actual.r0,
+        cu_avail: actual.cu_avail,
+        depleted_units: actual.depleted_units,
+        heap_hash: actual.heap_hash,
+        stack_hash: actual.stack_hash,
+        rodata_hash: actual.rodata_hash,
+        input_data_regions: actual.regions,
+      }),
+    }[actual.kind]();
+    const wire = encodeFixture(entrypoint, fixture.input, output);
+    return { id, meta: {}, wire, actual, ...decodeFixture(wire) };
+  });
+}
+
 describe("Blood SVM conformance runner (runner.mjs)", () => {
   it("executes all golden vectors against real Blood SVM with 100% pass rate and writes scoreboard.json", () => {
     const sb = runConformance({
@@ -158,18 +194,16 @@ describe("Blood SVM conformance runner (runner.mjs)", () => {
   it("supports live --dir loading of raw .fix protosol files on disk", () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "blood-svm-conformance-"));
     try {
-      const golden = buildGoldenVectors();
       // Pick one vector from each of the 4 schemas and materialize as `.fix` files
-      const sample = [
-        golden.find((v) => v.id === "elf/v3-strict-rodata-entry-offset-ok"),
-        golden.find((v) => v.id === "validate/reject-jump-into-lddw-second-word"),
-        golden.find((v) => v.id === "interp/callx-unaligned-truncation-v3"),
-        golden.find((v) => v.id === "syscall/sha256-multi-slice-abc"),
-        golden.find((v) => v.id === "syscall/blake3-multichunk-2049b-tree"),
-        golden.find((v) => v.id === "syscall/cpi-invoke-signed-c-pda-signer"),
-      ];
+      const sample = vectorsFromOutside([
+        "elf/v3-strict-rodata-entry-offset-ok",
+        "validate/reject-jump-into-lddw-second-word",
+        "interp/callx-unaligned-truncation-v3",
+        "syscall/sha256-multi-slice-abc",
+        "syscall/blake3-multichunk-2049b-tree",
+        "syscall/cpi-invoke-signed-c-pda-signer",
+      ]);
       sample.forEach((v, idx) => {
-        assert.ok(v, `Missing sample vector at ${idx}`);
         writeFileSync(join(tmpDir, `${idx}_${v.id.replace(/\//g, "_")}.fix`), v.wire);
       });
 
@@ -184,5 +218,39 @@ describe("Blood SVM conformance runner (runner.mjs)", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("holds a vector from outside to everything that it says", () => {
+    const [program, call, refusal] = vectorsFromOutside([
+      "elf/v3-strict-rodata-entry-offset-ok",
+      "syscall/cpi-invoke-signed-c-pda-signer",
+      "syscall/memcpy-overlap-fault",
+    ]);
+    /** The vector with another output has to disagree, and only in the thing that was changed. */
+    const disagrees = (item, name, change) => {
+      const output = structuredClone(item.fixture.output);
+      change(output);
+      const differences = compareCase({ ...item, fixture: { ...item.fixture, output } }, item.actual);
+      assert.equal(differences.length, 1, `${item.id}, ${name}: ${JSON.stringify(differences)}`);
+      assert.ok(differences[0].startsWith(name), differences[0]);
+    };
+    for (const item of [program, call, refusal]) assert.deepEqual(compareCase(item, item.actual), [], item.id);
+
+    for (const name of ["rodata_hash", "text_cnt", "text_off", "entry_pc"]) disagrees(program, name, (o) => (o[name] += 1n));
+    disagrees(program, "error", (o) => (o.err_code = 1));
+
+    for (const item of [call, refusal]) {
+      for (const name of ["r0", "cu_avail", "depleted_units", "heap_hash", "stack_hash", "rodata_hash"]) {
+        disagrees(item, name, (o) => (o[name] += 1n));
+      }
+    }
+    disagrees(call, "input_data_regions", (o) => o.input_data_regions.pop());
+    disagrees(call, "region 1 offset", (o) => (o.input_data_regions[1].offset += 1n));
+    disagrees(call, "region 1 is_writable", (o) => (o.input_data_regions[1].is_writable = !o.input_data_regions[1].is_writable));
+    disagrees(call, "region 1 content_hash", (o) => (o.input_data_regions[1].content_hash += 1n));
+    assert.notDeepEqual([refusal.fixture.output.error_kind, refusal.fixture.output.error], [0, 0n]);
+    disagrees(refusal, "error", (o) => (o.error += 1n));
+    disagrees(refusal, "error", (o) => (o.error_kind = 1));
+    disagrees(call, "field 10", (o) => o._present.add(10));
   });
 });

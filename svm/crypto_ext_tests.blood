@@ -192,14 +192,14 @@ priv const BN_G2_5_HEX: str = "0a09ccf561b55fd99d1c1208dee1162457b57ac5af3759d50
 priv const BN_G2_NEG1_HEX: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed275dc4a288d1afb3cbb1ac09187524c7db36395df7be3b99e673b13a075a65ec1d9befcd05a5323e6da4d435f3b617cdb3af83285c2df711ef39c01571827f9d"
 priv const BN_G2_BAD_SUBGROUP_HEX: str = "000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000022b76c179599bb92a963dac85546a005a777f7c13f6a7b75d5918b6b5808f5fde101f7278419308b95099eca02dcee0c5381f4d26d1d62313f057167f064101ce"
 
-test "alt_bn128 G1 add, sub, mul (BE & LE, padding, order wrap, invalid points)" {
+test "alt_bn128 G1 add, mul (BE & LE, padding, order wrap, invalid points)" {
     let g1 = ext_hex(BN_G1_1_HEX)?
     let g1_2 = ext_hex(BN_G1_2_HEX)?
     let g1_3 = ext_hex(BN_G1_3_HEX)?
     let g1_5 = ext_hex(BN_G1_5_HEX)?
     let inf = Vec.filled<u8>(64, 0)
 
-    // G1 + G1 == 2*G1, 2*G1 + 3*G1 == 5*G1, 5*G1 - 3*G1 == 2*G1, G1 - G1 == inf
+    // G1 + G1 == 2*G1, 2*G1 + 3*G1 == 5*G1, 2*G1 + -G1 == G1, G1 + -G1 == inf
     let add11 = g1.clone(); add11.push_bytes(g1)
     let .Some(r2) = alt_bn128_g1_add(add11, false) else { assert false; return }
     assert std.bytes.eq(r2, g1_2)
@@ -208,11 +208,13 @@ test "alt_bn128 G1 add, sub, mul (BE & LE, padding, order wrap, invalid points)"
     let .Some(r5) = alt_bn128_g1_add(add23, false) else { assert false; return }
     assert std.bytes.eq(r5, g1_5)
 
-    let sub53 = g1_5.clone(); sub53.push_bytes(g1_3)
-    let .Some(r2b) = alt_bn128_g1_sub(sub53, false) else { assert false; return }
-    assert std.bytes.eq(r2b, g1_2)
+    let g1_neg = ext_hex(BN_G1_NEG1_HEX)?
+    let less = g1_2.clone(); less.push_bytes(g1_neg)
+    let .Some(r1) = alt_bn128_g1_add(less, false) else { assert false; return }
+    assert std.bytes.eq(r1, g1)
 
-    let .Some(r_inf) = alt_bn128_g1_sub(add11, false) else { assert false; return }
+    let gone = g1.clone(); gone.push_bytes(g1_neg)
+    let .Some(r_inf) = alt_bn128_g1_add(gone, false) else { assert false; return }
     assert std.bytes.eq(r_inf, inf)
 
     // Short BE input right-padded with zeros -> (G1 + inf == G1) and (empty -> inf)
@@ -248,7 +250,7 @@ test "alt_bn128 G1 add, sub, mul (BE & LE, padding, order wrap, invalid points)"
     assert alt_bn128_g1_add(g1, true) is .None
 }
 
-test "alt_bn128 G2 add, sub, mul and optimal Ate pairing (EIP-197 & Agave)" {
+test "alt_bn128 G2 add, mul and optimal Ate pairing (EIP-197 & Agave)" {
     let g1 = ext_hex(BN_G1_1_HEX)?
     let g1_2 = ext_hex(BN_G1_2_HEX)?
     let g1_3 = ext_hex(BN_G1_3_HEX)?
@@ -267,12 +269,20 @@ test "alt_bn128 G2 add, sub, mul and optimal Ate pairing (EIP-197 & Agave)" {
     let g2_23 = g2_2.clone(); g2_23.push_bytes(g2_3)
     let .Some(g2_sum) = alt_bn128_g2_add(g2_23, false) else { assert false; return }
     assert std.bytes.eq(g2_sum, g2_5)
-    let g2_53 = g2_5.clone(); g2_53.push_bytes(g2_3)
-    let .Some(g2_diff) = alt_bn128_g2_sub(g2_53, false) else { assert false; return }
-    assert std.bytes.eq(g2_diff, g2_2)
+    let g2_less = g2_2.clone(); g2_less.push_bytes(g2_neg)
+    let .Some(g2_left) = alt_bn128_g2_add(g2_less, false) else { assert false; return }
+    assert std.bytes.eq(g2_left, g2)
     let g2_m5 = g2.clone(); g2_m5.push_bytes(ext_hex("0000000000000000000000000000000000000000000000000000000000000005")?)
     let .Some(g2_p5) = alt_bn128_g2_mul(g2_m5, false) else { assert false; return }
     assert std.bytes.eq(g2_p5, g2_5)
+
+    // A point of the curve that is not in the subgroup can be added, but not multiplied. One that is not on the curve is no point.
+    let outside = g2_bad.clone(); outside.push_bytes(Vec.filled<u8>(128, 0))
+    let .Some(same) = alt_bn128_g2_add(outside, false) else { assert false; return }
+    assert std.bytes.eq(same, g2_bad)
+    assert alt_bn128_g2_mul(outside.view_range(0, 160), false) is .None
+    outside[127] = outside[127] ^ 1
+    assert alt_bn128_g2_add(outside, false) is .None
 
     // Pairing: 0 pairs -> 1
     let .Some(p_empty) = alt_bn128_pairing([], false) else { assert false; return }
@@ -394,6 +404,84 @@ test "alt_bn128 G1 and G2 compression/decompression match Agave vectors and 0x80
     assert alt_bn128_g2_decompress(flagc0_g2, false) is .None
 }
 
+/// The pairing of a proof on mainnet: block 487929423, transaction
+/// qfvv63hHDkqLd8sf888dck2PqNn2LKX42wpuUpvb9FryCUtS843S7XZRR8JnfMxDBA3bH4m4rXbgYSimMAqyFS6 of the program
+/// ttaiNybR4ncnBFsBCQKdVus8BNHepErToRp5cuULduL, four pairs, big endian. The y of the first
+/// point (at byte 32) has the flag for "negative" on it.
+priv const MAINNET_PROOF_HEX: str = "1a7857361d4c11e94a21f7ad25aa1a17b0b4b3f1dba95ffa389769e1cb2317c7a6f71489552302211cb2f4074d22c9d78684abab7de1ff9efc782900c4cf8c7306f0166dc4fecc14a535936b96e427246eae3d143676750373179dde0b21674b23461025b75c621851dbd7fc3fa7f6abe056f46caa323cccffc4b99552aefef02603f59c0881a45a836bf8682f709f5e2c10039b7603dfe3dd03a429d9eed539190b40af235fec321a2be46e6dfbada1cda8139aa6cea97fe0dcef81dff1bb231a64baec73ae3d3617ac4331b7a5cd8f35a8b8a4da9f9fe80517c04b6640332f0e09d928be81484ba4236f46d5821b656637ada91bd7f11363252da3978e8ca0198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa0e867665ee5a3e568026c4c3264d1038a9a02bd02950a8bf517c1f5b52c9973103bfcd05c96ffc736d7739c5cf04c19cc15624075f38746634f0ca5a8216faec11b7e9276171bb0efd647fc63e38bbfba3076f20daca8cd52bcc7284d9b1c6eb1723616533dd6ae53502c9c506a81f23f543d68750b5133ebfbe1f4746b3b0110c4684810202d51d39e2b093a0a9187afacb75e203000170f23687b2cc786b2605865c701a782e7a81549613e8f8832f6a6d86a809ca794fd7e99b54e626080c21c7d728a5fd961fc179ec5eab938f564deba5b271e1c90c2c29a79648418fc12317bd9b644830ef5ffec1c2d46b5442aa8029d41eb58fb8fc939fb03365e00e1c3c9339849225980c7d3f824f80d19e2a9c2554b6ab2160fa9635528f693fc00d964538da2653f2e62499571e6c78afb8909d3ea8107f306bd6928253680a3a2c8e3c3c5153ef35c01baddac0d2e24dfee9dd922d819aae54fa90e175f9625e2677b02e199903c8131b8e9fafaa7d5b0eeda406cf3d190e01cfdce881ab30ca"
+
+test "a proof of mainnet is good although a point in it carries a flag" {
+    let proof = ext_hex(MAINNET_PROOF_HEX)?
+    assert proof.len() == 768 && proof[32] == 0xa6
+    let .Some(good) = alt_bn128_pairing(proof, false) else { assert false; return }
+    assert good[31] == 1
+    // The same point without its flag, and the whole proof with the bytes the other way round.
+    proof[32] = 0x26
+    let .Some(plain) = alt_bn128_pairing(proof, false) else { assert false; return }
+    assert std.bytes.eq(good, plain)
+    proof[32] = 0xa6
+    let turned: Vec<u8> = []
+    for i in 0..4 {
+        turned.push_bytes(ext_rev_chunks(proof.view_range(i * 192, i * 192 + 64), 32))
+        turned.push_bytes(ext_rev_chunks(proof.view_range(i * 192 + 64, i * 192 + 192), 64))
+    }
+    let .Some(little) = alt_bn128_pairing(turned, true) else { assert false; return }
+    assert little[0] == 1
+    // Another number in the proof makes it a bad one.
+    proof.copy_from_slice(192, ext_hex(BN_G1_1_HEX)?, 0, 64)
+    let .Some(bad) = alt_bn128_pairing(proof, false) else { assert false; return }
+    assert bad[31] == 0
+}
+
+/// The sum of two points of which the first carries `flag` on its y, whose highest byte stands at `top`.
+priv fn flagged_sum(first: [u8], second: [u8], top: u64, flag: u8, le: bool) -> Option<Vec<u8>> {
+    let both = first.to_vec()
+    both.push_bytes(second)
+    both[top] = both[top] | flag
+    if first.len() == 64 { .Some(alt_bn128_g1_add(both, le)?.to_vec()) } else { .Some(alt_bn128_g2_add(both, le)?.to_vec()) }
+}
+
+test "alt_bn128 takes the flags off the y of a point that is written in full, wherever it reads one" {
+    let points = [(ext_hex(BN_G1_1_HEX)?, ext_hex(BN_G1_2_HEX)?, ext_hex(BN_G1_3_HEX)?)
+        (ext_hex(BN_G2_1_HEX)?, ext_hex(BN_G2_2_HEX)?, ext_hex(BN_G2_3_HEX)?)]
+    for (one, two, three) in points {
+        let size = one.len()
+        // "Negative" changes nothing, "infinity" makes the point one, both together are no point.
+        assert flagged_sum(one, two, size / 2, 0x80, false) == .Some(three.clone())
+        assert flagged_sum(one, two, size / 2, 0x40, false) == .Some(two.clone())
+        assert flagged_sum(one, two, size / 2, 0xc0, false) is .None
+        // The same in little endian, where the highest byte of the y is the last of the point.
+        let (one_le, two_le, three_le) = (ext_rev_chunks(one, size / 2), ext_rev_chunks(two, size / 2), ext_rev_chunks(three, size / 2))
+        assert flagged_sum(one_le, two_le, size - 1, 0x80, true) == .Some(move three_le)
+        assert flagged_sum(one_le, two_le, size - 1, 0x40, true) == .Some(two_le.clone())
+        assert flagged_sum(one_le, two_le, size - 1, 0xc0, true) is .None
+    }
+    let (one, two) = (ext_hex(BN_G1_1_HEX)?, ext_hex(BN_G2_1_HEX)?)
+    // Made small, a point with the flag for infinity is the flag alone.
+    let marked: Vec<u8> = Vec.filled<u8>(64, 0)
+    marked[0] = 0x40
+    for flag in [0x80u8, 0x40, 0xc0] {
+        let (first, second) = (one.clone(), two.clone())
+        first[32] = first[32] | flag
+        second[64] = second[64] | flag
+        let (small, small_2) = (alt_bn128_g1_compress(first, false), alt_bn128_g2_compress(second, false))
+        if flag == 0xc0 { assert small is .None && small_2 is .None; continue }
+        if flag == 0x80 { assert small == alt_bn128_g1_compress(one, false) && small_2 == alt_bn128_g2_compress(two, false); continue }
+        let .Some(got) = small else { assert false; return }
+        let .Some(got_2) = small_2 else { assert false; return }
+        assert std.bytes.eq(got, marked.view_range(0, 32)) && std.bytes.eq(got_2, marked)
+    }
+    // Nobody asks whether a point at infinity is on the curve, but its numbers have to be below q. A flag on an x is none.
+    let far: Vec<u8> = Vec.filled<u8>(64, 0)
+    far[31] = 5
+    far[32] = 0x40
+    assert alt_bn128_g1_add(far, false) == .Some([0u8; 64])
+    far.copy_from_slice(0, ext_hex("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47")?, 0, 32)
+    assert alt_bn128_g1_add(far, false) is .None
+    one[0] = 0x80
+    assert alt_bn128_g1_add(one, false) is .None
+}
+
 // ============================================================================
 // 4. End-to-end VM syscall dispatch, CU costs, and `sol_get_epoch_stake` tests
 // ============================================================================
@@ -434,13 +522,15 @@ test "VM syscalls dispatch secp256k1_recover, poseidon, and alt_bn128 with exact
     )?
     assert pr0 == 0 && pcu == 61 * 4 + 542 && !pdoubt && perr is .None
     assert std.bytes.eq(pheap.view_range(256, 288), ext_hex("0d54e1938f8a8c1c7deb5e0355f26319207b84fe9ca2ce1b26e735c829821990")?)
-    // Bad parameter -> BadAttribute, n > 12 -> BadLength
+    // Parameters or an order of bytes that nobody knows, n > 12 -> BadLength
     let (_, _, _, _, perr_param) = run_host_syscall(store, "sol_poseidon", pos_heap, [1, 0, HEAP_AT, 2, HEAP_AT + 256], 1_000_000)?
-    assert perr_param == .Some(.BadAttribute)
+    assert perr_param == .Some(.BadParameters)
+    let (_, _, _, _, perr_order) = run_host_syscall(store, "sol_poseidon", pos_heap, [0, 2, HEAP_AT, 2, HEAP_AT + 256], 1_000_000)?
+    assert perr_order == .Some(.BadEndianness)
     let (_, _, _, _, perr_len) = run_host_syscall(store, "sol_poseidon", pos_heap, [0, 0, HEAP_AT, 13, HEAP_AT + 256], 1_000_000)?
     assert perr_len == .Some(.BadLength)
 
-    // --- sol_alt_bn128_group_op (G1_ADD=334, G1_SUB=334, G1_MUL=3840, PAIRING) ---
+    // --- sol_alt_bn128_group_op (G1_ADD=334, G1_MUL=3840, PAIRING) ---
     let g1 = ext_hex(BN_G1_1_HEX)?
     let g1_2 = ext_hex(BN_G1_2_HEX)?
     let g1_neg = ext_hex(BN_G1_NEG1_HEX)?
@@ -451,12 +541,6 @@ test "VM syscalls dispatch secp256k1_recover, poseidon, and alt_bn128 with exact
     )?
     assert ar0 == 0 && acu == 334 && !adoubt && aerr is .None
     assert std.bytes.eq(aheap.view_range(256, 320), g1_2)
-
-    let (sr0, scu, sheap, _, serr) = run_host_syscall(
-        store, "sol_alt_bn128_group_op", add_in, [1, HEAP_AT, 128, HEAP_AT + 256, 0], 1_000_000
-    )?
-    assert sr0 == 0 && scu == 334 && serr is .None
-    assert std.bytes.eq(sheap.view_range(256, 320), Vec.filled<u8>(64, 0))
 
     let mul_in = g1.clone(); mul_in.push_bytes(ext_hex("0000000000000000000000000000000000000000000000000000000000000002")?)
     let (mr0, mcu, mheap, _, merr) = run_host_syscall(
@@ -515,11 +599,13 @@ test "VM syscalls dispatch secp256k1_recover, poseidon, and alt_bn128 with exact
     )?
     assert ep_r0 == 0 && ep_cu == 36_481 && ep_err is .None && ep_heap[287] == 1
 
-    // Unknown group_op / compression op -> BadAttribute with 0 CU charged
-    let (_, bad_op_cu, _, _, bad_op_err) = run_host_syscall(
-        store, "sol_alt_bn128_group_op", [], [99, HEAP_AT, 0, HEAP_AT + 256, 0], 1_000_000
-    )?
-    assert bad_op_cu == 0 && bad_op_err == .Some(.BadAttribute)
+    // Unknown group_op / compression op -> BadAttribute with 0 CU charged. Taking away is one of them, for G1 and for G2.
+    for op in [1u64, 5, 7, 99, 0x81, 0x85, 0x100] {
+        let (_, bad_op_cu, _, _, bad_op_err) = run_host_syscall(
+            store, "sol_alt_bn128_group_op", [], [op, HEAP_AT, 0, HEAP_AT + 256, 0], 1_000_000
+        )?
+        assert bad_op_cu == 0 && bad_op_err == .Some(.BadAttribute)
+    }
     let (_, bad_cmp_cu, _, _, bad_cmp_err) = run_host_syscall(
         store, "sol_alt_bn128_compression", [], [4, HEAP_AT, 0, HEAP_AT + 256, 0], 1_000_000
     )?

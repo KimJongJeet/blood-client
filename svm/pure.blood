@@ -22,19 +22,6 @@ fn pure_number(name: u32) -> u64 {
     }
 }
 
-/// The name of a call about a point of BLS12-381, or 0. Mainnet knows that curve for `sol_curve_validate_point`
-/// (9) and `sol_curve_group_op` (10), and we do not — what becomes of a program that needs them is for the
-/// runtime to say. `sol_curve_multiscalar_mul` (11) supports only Curve25519 (0, 1) on mainnet / LiteSVM 1.6.5
-/// and fails with `InvalidAttribute` for BLS12-381 curve IDs, so it intentionally stays handled in `Machine.pure`.
-fn pure_foreign(which: u64, curve: u64) -> u32 {
-    if curve != 5 && curve != 6 && curve != 0x85 && curve != 0x86 { return 0 }
-    match which {
-        9 => 0xaa2607ca,
-        10 => 0xdd1c41a6,
-        _ => 0,
-    }
-}
-
 /// What they cost.
 priv const COPY_LEAST: u64 = 10
 priv const COPY_BYTES: u64 = 250
@@ -84,20 +71,8 @@ fn Machine.pure(mut m: Machine, program: Program, which: u64) -> u64 fails { Fau
         }
         5 | 6 | 13 => m.pure_hash(program, which, a, b, c)?,
         7 | 8 => m.pure_address(program, a, b, c, d, if which == 8 { .Some(e) } else { .None })?,
-        9 => {
-            if a > 1 { fail Fault.BadAttribute }
-            m.spend(if a == 0 { 159 } else { 169 })?
-            let point = m.range(program, b, 1, 32, 1, false)?
-            if is_point(a == 1, m.view(program, point)) { 0 } else { 1 }
-        }
-        10 => {
-            if a > 1 || b > 2 { fail Fault.BadAttribute }
-            let costs: [u64; 6] = [473, 475, 2177, 521, 519, 2208]
-            m.spend(costs[3 * a + b])?
-            let left = m.range(program, c, 1, 32, 1, false)?
-            let right = m.range(program, d, 1, 32, 1, false)?
-            m.pure_point(program, curve_work(a == 1, b, m.view(program, left), m.view(program, right)), e)?
-        }
+        9 => m.pure_point_check(program, a, b)?,
+        10 => m.pure_point_work(program, a, b, c, d, e)?,
         11 => {
             if d > 512 { fail Fault.BadLength }
             if a > 1 { fail Fault.BadAttribute }
@@ -294,12 +269,113 @@ priv fn pure_overlap(a: u64, a_length: u64, b: u64, b_length: u64) -> bool {
     if a > b { a - b < b_length } else { b - a < a_length }
 }
 
+/// The curves by the numbers that a program gives them: the two forms of Curve25519, and of BLS12-381 its two groups and the
+/// pairing. With bit 7 set, the numbers of a point of BLS12-381 stand with their greatest byte first.
+priv const CURVE_EDWARDS: u64 = 0
+priv const CURVE_RISTRETTO: u64 = 1
+priv const CURVE_PAIRING: u64 = 4
+priv const CURVE_G1: u64 = 5
+priv const CURVE_G2: u64 = 6
+priv const CURVE_G1_BIG: u64 = 0x85
+priv const CURVE_G2_BIG: u64 = 0x86
+priv const CURVE_BIG: u64 = 0x80
+
+/// `sol_curve_validate_point`: 0 if the bytes are a point of the group, 1 if they are not.
+priv fn Machine.pure_point_check(mut m: Machine, program: Program, curve: u64, at: u64) -> u64 fails { Fault } {
+    let (cost, size): (u64, u64) = match curve {
+        CURVE_EDWARDS => (159, 32),
+        CURVE_RISTRETTO => (169, 32),
+        CURVE_G1 | CURVE_G1_BIG => (1565, 96),
+        CURVE_G2 | CURVE_G2_BIG => (1968, 192),
+        _ => fail Fault.BadAttribute,
+    }
+    m.spend(cost)?
+    let range = m.range(program, at, 1, size, 1, false)?
+    let point = m.view(program, range)
+    let good = match size {
+        32 => is_point(curve == CURVE_RISTRETTO, point),
+        96 => bls_g1_valid(point, curve < CURVE_BIG),
+        _ => bls_g2_valid(point, curve < CURVE_BIG),
+    }
+    if good { 0 } else { 1 }
+}
+
+/// `sol_curve_group_op`: the sum (0) or the difference (1) of two points, or a scalar times a point (2). The scalar stands
+/// on the left.
+priv fn Machine.pure_point_work(mut m: Machine, program: Program, curve: u64, op: u64, a: u64, b: u64, to: u64) -> u64 fails { Fault } {
+    let (costs, size): ([u64; 3], u64) = match curve {
+        CURVE_EDWARDS => ([473, 475, 2177], 32),
+        CURVE_RISTRETTO => ([521, 519, 2208], 32),
+        CURVE_G1 | CURVE_G1_BIG => ([128, 129, 4627], 96),
+        CURVE_G2 | CURVE_G2_BIG => ([203, 204, 8255], 192),
+        _ => fail Fault.BadAttribute,
+    }
+    if op > 2 { fail Fault.BadAttribute }
+    m.spend(costs[op])?
+    let left = m.range(program, a, 1, if op == 2 { 32 } else { size }, 1, false)?
+    let right = m.range(program, b, 1, size, 1, false)?
+    let p = m.view(program, left)
+    let q = m.view(program, right)
+    let le = curve < CURVE_BIG
+    match size {
+        32 => m.pure_point(program, curve_work(curve == CURVE_RISTRETTO, op, p, q), to)?,
+        96 => {
+            let .Some(r) = (if op == 2 { bls_g1_scaled(p, q, le) } else { bls_g1_sum(p, q, op == 1, le) }) else { return 1 }
+            m.pure_tell(program, r, to)?
+        }
+        _ => {
+            let .Some(r) = (if op == 2 { bls_g2_scaled(p, q, le) } else { bls_g2_sum(p, q, op == 1, le) }) else { return 1 }
+            m.pure_tell(program, r, to)?
+        }
+    }
+}
+
 /// Writes the point that came out of a curve operation. 1 if none did.
 priv fn Machine.pure_point(mut m: Machine, program: Program, point: Option<[u8; 32]>, to: u64) -> u64 fails { Fault } {
     let .Some(p) = point else { return 1 }
-    let out = m.range(program, to, 1, 32, 1, true)?
-    m.put(out, p)
+    m.pure_tell(program, p, to)?
+}
+
+/// Writes what came out, and says that something did.
+priv fn Machine.pure_tell(mut m: Machine, program: Program, told: [u8], to: u64) -> u64 fails { Fault } {
+    let out = m.range(program, to, told.len(), 1, 1, true)?
+    m.put(out, told)
     0
+}
+
+/// `sol_curve_decompress`: a packed point of BLS12-381 in full. 1 if the bytes are not one of the group.
+fn Machine.pure_curve_decompress(mut m: Machine, program: Program) -> u64 fails { Fault } {
+    let curve = m.r[1]
+    let at = m.r[2]
+    let to = m.r[3]
+    let (cost, size): (u64, u64) = match curve {
+        CURVE_G1 | CURVE_G1_BIG => (2100, 48),
+        CURVE_G2 | CURVE_G2_BIG => (3050, 96),
+        _ => fail Fault.BadAttribute,
+    }
+    m.spend(cost)?
+    let range = m.range(program, at, 1, size, 1, false)?
+    let packed = m.view(program, range)
+    if size == 48 {
+        let .Some(p) = bls_g1_unpacked(packed, curve < CURVE_BIG) else { return 1 }
+        return m.pure_tell(program, p, to)?
+    }
+    let .Some(p) = bls_g2_unpacked(packed, curve < CURVE_BIG) else { return 1 }
+    m.pure_tell(program, p, to)?
+}
+
+/// `sol_curve_pairing_map`: the product of the pairings of up to eight points of the first group of BLS12-381 with as many of
+/// the second. 1 if there are more, or if one is not in its group.
+fn Machine.pure_curve_pairing(mut m: Machine, program: Program) -> u64 fails { Fault } {
+    let curve = m.r[1]
+    let count = m.r[2]
+    if curve & ~CURVE_BIG != CURVE_PAIRING { fail Fault.BadAttribute }
+    m.spend(count.saturating_sub(1).saturating_mul(13_023).saturating_add(25_445))?
+    let firsts = m.range(program, m.r[3], count, 96, 1, false)?
+    let seconds = m.range(program, m.r[4], count, 192, 1, false)?
+    if count > BLS_PAIRS { return 1 }
+    let .Some(told) = bls_pairing(m.view(program, firsts), m.view(program, seconds), curve < CURVE_BIG) else { return 1 }
+    m.pure_tell(program, told, m.r[5])?
 }
 
 /// `sol_alloc_free_`: gives away the heap piece by piece, and never takes one back.
@@ -340,7 +416,8 @@ fn Machine.pure_poseidon(mut m: Machine, program: Program) -> u64 fails { Fault 
     let vals_addr = m.r[3]
     let vals_len = m.r[4]
     let result_addr = m.r[5]
-    if parameters != 0 || endianness > 1 { fail Fault.BadAttribute }
+    if parameters != 0 { fail Fault.BadParameters }
+    if endianness > 1 { fail Fault.BadEndianness }
     if vals_len > 12 { fail Fault.BadLength }
     m.spend(61 * vals_len * vals_len + 542)?
     let _ = m.range(program, result_addr, 32, 1, 1, true)?
@@ -357,8 +434,8 @@ fn Machine.pure_poseidon(mut m: Machine, program: Program) -> u64 fails { Fault 
     0
 }
 
-/// `sol_alt_bn128_group_op`: BN254 G1_ADD(0), G1_SUB(1), G1_MUL(2), PAIRING(3), G2_ADD(4), G2_SUB(5), G2_MUL(6),
-/// plus little-endian variants (`op | 0x80`).
+/// `sol_alt_bn128_group_op`: BN254 G1_ADD(0), G1_MUL(2), PAIRING(3), G2_ADD(4), G2_MUL(6), plus little-endian variants
+/// (`op | 0x80`). The library also has numbers for taking away (1 and 5), but the call does not know them.
 fn Machine.pure_alt_bn128_group_op(mut m: Machine, program: Program) -> u64 fails { Fault } {
     let op = m.r[1]
     let input_addr = m.r[2]
@@ -368,7 +445,7 @@ fn Machine.pure_alt_bn128_group_op(mut m: Machine, program: Program) -> u64 fail
     let base_op = op & 0x7f
     if (op & 0xffffffffffffff00) != 0 { fail Fault.BadAttribute }
     let (cost, out_len): (u64, u64) = match base_op {
-        0 | 1 => (334, 64),
+        0 => (334, 64),
         2 => (3_840, 64),
         3 => {
             let pairs = input_size / 192
@@ -377,7 +454,7 @@ fn Machine.pure_alt_bn128_group_op(mut m: Machine, program: Program) -> u64 fail
             let total = 36_364u64.saturating_add(pair_extra).saturating_add(85).saturating_add(input_size).saturating_add(32)
             (total, 32)
         }
-        4 | 5 => (535, 128),
+        4 => (535, 128),
         6 => (15_670, 128),
         _ => fail Fault.BadAttribute,
     }
@@ -387,12 +464,6 @@ fn Machine.pure_alt_bn128_group_op(mut m: Machine, program: Program) -> u64 fail
     match base_op {
         0 => {
             let .Some(res) = alt_bn128_g1_add(m.view(program, inp), le) else { return 1 }
-            let out = m.range(program, result_addr, 64, 1, 1, true)?
-            m.put(out, res)
-            0
-        }
-        1 => {
-            let .Some(res) = alt_bn128_g1_sub(m.view(program, inp), le) else { return 1 }
             let out = m.range(program, result_addr, 64, 1, 1, true)?
             m.put(out, res)
             0
@@ -411,12 +482,6 @@ fn Machine.pure_alt_bn128_group_op(mut m: Machine, program: Program) -> u64 fail
         }
         4 => {
             let .Some(res) = alt_bn128_g2_add(m.view(program, inp), le) else { return 1 }
-            let out = m.range(program, result_addr, 128, 1, 1, true)?
-            m.put(out, res)
-            0
-        }
-        5 => {
-            let .Some(res) = alt_bn128_g2_sub(m.view(program, inp), le) else { return 1 }
             let out = m.range(program, result_addr, 128, 1, 1, true)?
             m.put(out, res)
             0

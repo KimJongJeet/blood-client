@@ -23,6 +23,8 @@ priv const CALL_SECP256K1_RECOVER: u32 = syscall("sol_secp256k1_recover")
 priv const CALL_POSEIDON: u32 = syscall("sol_poseidon")
 priv const CALL_ALT_BN128_GROUP_OP: u32 = syscall("sol_alt_bn128_group_op")
 priv const CALL_ALT_BN128_COMPRESSION: u32 = syscall("sol_alt_bn128_compression")
+priv const CALL_CURVE_DECOMPRESS: u32 = syscall("sol_curve_decompress")
+priv const CALL_CURVE_PAIRING: u32 = syscall("sol_curve_pairing_map")
 priv const CALL_ABORT: u32 = syscall("abort")
 priv const CALL_PANIC: u32 = syscall("sol_panic_")
 
@@ -91,7 +93,9 @@ pub fn Run.serve(mut r: Run, store: Store, mut m: Machine, program: Program, mut
             pay(mut m, (length + 32) / 250)?
             let to = m.register(1)
             let id = m.register(3)
-            if to < id && id - to < length || id <= to && to - id < 32 { fail Words { text: "Overlapping copy" } }
+            reach_to_write(mut m, to, length, 1)?
+            reach_to_write(mut m, id, 32, 1)?
+            if pure_overlap(to, length, id, 32) { fail Words { text: "Overlapping copy" } }
             put(mut m, to, r.answer.view_of()[0..length])?
             put(mut m, id, r.answerer.bytes)?
         }
@@ -133,11 +137,17 @@ pub fn Run.serve(mut r: Run, store: Store, mut m: Machine, program: Program, mut
     if name == CALL_ALT_BN128_COMPRESSION {
         return try { m.pure_alt_bn128_compression(program)? } catch { why => fail Broke { why } }
     }
+    if name == CALL_CURVE_DECOMPRESS {
+        return try { m.pure_curve_decompress(program)? } catch { why => fail Broke { why } }
+    }
+    if name == CALL_CURVE_PAIRING {
+        return try { m.pure_curve_pairing(program)? } catch { why => fail Broke { why } }
+    }
     if name == CALL_ABORT { fail Words { text: "SBF program panicked" } }
     if name == CALL_PANIC {
         pay(mut m, m.register(2))?
         let file = reach(m, program, m.register(1), m.register(2))?.to_vec()
-        let file_name = Vec.into_str(move file) ?? "?"
+        let file_name = Vec.into_str(move file) ?? fail Words { text: "invalid utf-8 sequence" }
         fail Words { text: "SBF program Panicked in $file_name at ${m.register(3)}:${m.register(4)}" }
     }
     r.doubt = true
@@ -157,7 +167,7 @@ priv fn Run.log_data(mut r: Run, mut m: Machine, program: Program) -> u64 fails 
     pay(mut m, 100)?
     let at = m.register(1)
     let count = m.register(2)
-    let _ = reach(m, program, at, list_size(count, 16)?)?
+    let _ = reach_fit(m, program, at, list_size(count, 16)?, 8)?
     pay(mut m, overflowing(0, count) * 100)?
     let size: u64 = 0
     for i in 0..count { size = overflowing(size, number_at(m, program, at + i * 16 + 8)?) }
@@ -188,12 +198,22 @@ priv fn Run.sibling(mut r: Run, mut m: Machine, program: Program, frame: Frame) 
         if one.caller != mine.caller || one.height != mine.height { continue }
         if seen == 0 || seen - 1 != back { seen += 1; continue }
         let head = m.register(2)
+        reach_to_write(mut m, head, 16, 8)?
         let length = number_at(m, program, head)?
         let count = number_at(m, program, head + 8)?
         if length != one.data.len() || count != one.roles.len() {
             put(mut m, head, number_bytes(one.data.len()))?
             put(mut m, head + 8, number_bytes(one.roles.len()))?
             return 1
+        }
+        // Everything has to have a place of its own before anything is written.
+        let places = [(m.register(3), 32u64), (m.register(4), length), (m.register(5), count * 34), (head, 16)]
+        for place in places { reach_to_write(mut m, place.0, place.1, 1)? }
+        for i in 0..4 {
+            for k in i + 1..4 {
+                let (a, b) = (places[i], places[k])
+                if a.1 > 0 && b.1 > 0 && pure_overlap(a.0, a.1, b.0, b.1) { fail Words { text: "Overlapping copy" } }
+            }
         }
         put(mut m, m.register(3), r.held[one.program].key.bytes)?
         put(mut m, m.register(4), one.data)?
@@ -215,6 +235,8 @@ priv fn Run.tell(mut r: Run, store: Store, mut m: Machine, frame: Frame, key: Ke
     let at = m.register(1)
     if frame.old { fail Words { text: "Unaligned pointer" } }
     if at >= INPUT_AT { fail Words { text: "Invalid pointer" } }
+    // The rewards have a number of 128 bits in them.
+    reach_to_write(mut m, at, size, if key == REWARDS { 16 } else { 8 })?
     let .Some(data) = store.sysvar(key) else { r.doubt = true; fail UNSUPPORTED_SYSVAR }
     let out: Vec<u8> = Vec.zeroed_u8(size)
     // In memory a number starts at a multiple of its size, in the account right behind the last one.
@@ -231,7 +253,8 @@ priv fn Run.tell_part(mut r: Run, store: Store, mut m: Machine, program: Program
     pay(mut m, 100 + more(length / 250, 10))?
     if frame.old { fail Words { text: "Unaligned pointer" } }
     if at >= INPUT_AT { fail Words { text: "Invalid pointer" } }
-    if length > 0 && m.read(program, at, length) is .None { fail Broke { why: .Memory { at, length, write: true } } }
+    // Whether the place can be written to counts before anything else, also where nothing will be written.
+    reach_to_write(mut m, at, length, 1)?
     let key = key_at(reach(m, program, m.register(1), 32)?, 0)
     if length > std.u64.MAX - offset || length > std.u64.MAX - at { fail OVERFLOW }
     let .Some(data) = store.sysvar(key) else { return 2 }

@@ -1380,7 +1380,7 @@ priv fn proto_fault_code(f: Fault) -> i64 {
         .Overlap => 12,
         .BadSeeds => 13,
         .TooManySlices => 14,
-        .BadAttribute => 15,
+        .BadAttribute | .BadParameters | .BadEndianness => 15,
     }
 }
 

@@ -1,5 +1,5 @@
 /// Tests for shred-level speculative execution (`SpecSlot`, `BSPEC` v1, SHM rings)
-/// and precomputed Poseidon hot-width (`t = 2, 3, 4, 5`) equivalence.
+/// and Poseidon over 1 to 12 numbers.
 namespace svm
 
 priv fn spec_t_hex(text: str) -> Vec<u8> fails { std.Malformed } {
@@ -31,44 +31,47 @@ priv fn spec_t_confirmed_block_frame(slot: u64, parent: u64, made_ms: u64, last:
 }
 
 // ============================================================================
-// 1. Precomputed Poseidon hot-width (`t = 2, 3, 4, 5`) equivalence & speedup
+// 1. Poseidon over 1 to 12 different numbers
 // ============================================================================
 
-test "precomputed Poseidon hot widths (t=2,3,4,5) match dynamic Grain+MDS bit-for-bit" {
-    let seed_a = spec_t_hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")?
-    let seed_b = spec_t_hex("1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f20")?
-    let seed_c = spec_t_hex("201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201")?
-    let seed_d = spec_t_hex("000000000000000000000000000000000000000000000000000000001eadbe2f")?
-    let all: Vec<Vec<u8>> = [move seed_a, move seed_b, move seed_c, move seed_d]
+test "Poseidon gives what Solana's own library gives, over 1 to 12 numbers and in both orders of the bytes" {
+    // Made with `solana-poseidon` 5.0.1. The bytes of the first number are 1 to 32, of the second one 17 to 48, and
+    // so on; the upper three bits of each number are 0, so that it is below the order.
+    let expected: [str; 12] = [
+        "1334c9f05301ea526610506d01861b5fba8f75e77de2ead4145b984ac9d217dd",
+        "2c21a7345f066a71993a93bed9b6155e417a37e9e2bf814b28bb8cbd0320fc43",
+        "0036e117e610c38161e404689878f167a0f27a16b5b809d66a532e73c2fbcab0",
+        "155aa4dde93be40210a222f7fe7931c6ffe78dcd7f542c65a8a1424adc98288d",
+        "051c3e2b7bbc8028a8423f64489e2fb3a9e5e26e0195a568f24c29d724864dd1",
+        "1bed52411c7692cb9be55f00f994d056fcfbd59fd0ebb9087662454f096b1d85",
+        "199b83d43a3df5553e072dcbe439f2e547058ed24e402454f9603532ec0ba43e",
+        "255eaee30ee174c98b018300c0cc3e07c9e1b5efd8d0587bef3fe98e887ecd7e",
+        "2a87250d741bf1d5ecc616439dfe7ee84d5eb7743926ff7355b513764452f85a",
+        "0b46cf3aee47dad38b82923b817ea9676423c52fdebb09bbefc5f4fddc033fc6",
+        "273cea5b50f005d731075c9556f20e30da2d753579b1aed774cd484dbe21d276",
+        "0d147b822d4204fcd274523b6abd93198d6a87fe8c7445f97b4596dc829540d8",
+    ]
+    let numbers: Vec<Vec<u8>> = []
+    let turned: Vec<Vec<u8>> = []
+    for n in 0u64..12 {
+        let number = Vec.filled<u8>(32, 0)
+        for i in 0u64..32 { number[i] = (16 * n + 1 + i).to_u8() }
+        number[0] = number[0] & 0x1f
+        turned.push(spec_t_turned(number))
+        numbers.push(move number)
 
-    for n in 1u64..=4 {
-        let batch: Vec<Vec<u8>> = []
-        for i in 0..n { batch.push(all[i].clone()) }
-
-        // Big-endian parity
-        let .Some(hot_be) = poseidon_hash(batch, false) else { assert false; return }
-        let .Some(dyn_be) = poseidon_hash_dynamic(batch, false) else { assert false; return }
-        assert std.bytes.eq(hot_be, dyn_be)
-
-        // Little-endian parity
-        let .Some(hot_le) = poseidon_hash(batch, true) else { assert false; return }
-        let .Some(dyn_le) = poseidon_hash_dynamic(batch, true) else { assert false; return }
-        assert std.bytes.eq(hot_le, dyn_le)
+        let want = spec_t_hex(expected[n])?
+        let .Some(big) = poseidon_hash(numbers, false) else { assert false; return }
+        assert std.bytes.eq(big, want)
+        let .Some(little) = poseidon_hash(turned, true) else { assert false; return }
+        assert std.bytes.eq(little, spec_t_turned(want))
     }
+}
 
-    // Verify precomputed path is significantly faster than dynamic Grain LFSR + Cauchy inversion.
-    let pair: Vec<Vec<u8>> = [all[0].clone(), all[1].clone()]
-    let t0 = std.perf.now_ns()
-    for _ in 0..5 {
-        let _ = poseidon_hash_dynamic(pair, false)
-    }
-    let dyn_ns = std.perf.now_ns() - t0
-    let t1 = std.perf.now_ns()
-    for _ in 0..5 {
-        let _ = poseidon_hash(pair, false)
-    }
-    let hot_ns = std.perf.now_ns() - t1
-    assert hot_ns < dyn_ns
+priv fn spec_t_turned(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() { out.push(bytes[bytes.len() - 1 - i]) }
+    out
 }
 
 // ============================================================================
