@@ -67,7 +67,8 @@ pub const BM_RPC_ACCOUNT_DATA_MAX: u64 = 4 * 1024 * 1024
 pub const BM_RPC_TOKENS_MAX: u64 = 256
 pub const BM_RPC_STREAM_SCAN_CAP: u64 = 8_192
 
-pub const BM_SAVE_READ_MAX: u64 = 2 * 1024 * 1024 * 1024
+/// A market file that is longer cannot be read any more. After two days it had 945 MB.
+pub const BM_SAVE_READ_MAX: u64 = 8 * 1024 * 1024 * 1024
 pub const BM_SAVE_EVERY_NS: u64 = 120_000_000_000
 pub const STORE_SAVE_MAX_STANDARD: u64 = 256 * 1024 * 1024
 pub const BM_STORE_SAVE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024

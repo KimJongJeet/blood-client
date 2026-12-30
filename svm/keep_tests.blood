@@ -1,0 +1,259 @@
+namespace svm
+
+// How the market lies on the disk, whatever happens to the engine that writes it.
+
+/// A path of its own for a test, and the names that go with it.
+priv fn scrap(word: str) -> str { "/tmp/blood-svm-keep-$word-${std.perf.now_ns()}.bin" }
+
+priv fn sweep_up(path: str) needs { std.sys.Fs } {
+    for end in ["", ".new", ".prev", ".tmp", ".prev.tmp", ".lock"] { let _ = try std.sys.Fs.remove("$path$end") }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// What is written in the file at `path`; nothing if there is none.
+priv fn on_disk(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+
+/// A market with so many coins, in this slot.
+priv fn market_with(coins: u64, slot: u64) -> Live {
+    let l = calm_live()
+    l.market.slot = slot
+    for i in 0..coins { l.market.births(l.bank.store, [birth(synth_key(i, 7), synth_key(i, 8))]) }
+    l
+}
+
+test "a new market takes the place of the last one, which stays beside it" {
+    let l = market_with(1, 1000)
+    let one = l.market.snapshot()
+    l.market.trades += 1
+    let two = l.market.snapshot()
+    l.market.trades += 1
+    let three = l.market.snapshot()
+    provide { std.sys.Host } {
+        let path = scrap("place")
+        defer { sweep_up(path) }
+        let ours: Option<FileMark> = .None
+        assert put_market(path, one, mut ours)? is .None && ours is .Some
+        assert std.bytes.eq(on_disk(path), one) && !there("$path.prev")
+        assert put_market(path, two, mut ours)? is .None
+        assert std.bytes.eq(on_disk(path), two) && std.bytes.eq(on_disk("$path.prev"), one)
+        assert put_market(path, three, mut ours)? is .None
+        assert std.bytes.eq(on_disk(path), three) && std.bytes.eq(on_disk("$path.prev"), two)
+        for end in [".new", ".tmp", ".prev.tmp"] { assert !there("$path$end") }
+    }
+}
+
+test "a market that the engine has not read stays where it is, and the new one is kept beside it" {
+    let old = market_with(3, 1000)
+    old.market.trades = 900
+    let good = old.market.snapshot()
+    let fresh = market_with(1, 2000)
+    provide { std.sys.Host } {
+        let path = scrap("stranger")
+        defer { sweep_up(path) }
+        std.sys.Fs.write(path, good.clone())?
+        // An engine that could not read it, for whatever reason, starts with an empty market and saves that.
+        let ours: Option<FileMark> = .None
+        for _ in 0..2 {
+            let why = put_market(path, fresh.market.snapshot(), mut ours)?
+            assert why is .Some && ours is .None
+            assert std.bytes.eq(on_disk(path), good) && !there("$path.prev")
+            assert std.bytes.eq(on_disk("$path.new"), fresh.market.snapshot())
+        }
+        // The next start finds the good one first.
+        let next = calm_live()
+        assert next.load_files(path) is .Some
+        assert next.market.coins.len() == 3 && next.market.trades == 900
+    }
+}
+
+test "a market that somebody puts in place while the engine runs is not written over, not even at the stop" {
+    let l = market_with(2, 1000)
+    let restored = l.market.snapshot()
+    l.market.trades = 50
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = scrap("restored")
+        defer { sweep_up(path) }
+        let saver = Saver.of_market(path, .None)?
+        saver.save_last(l.market.snapshot())
+        saver.save_last(l.market.snapshot())
+        // Two more than fit into the line: when the third is taken, the first is on the disk.
+        saver.save_last(l.market.snapshot())
+        while !there("$path.prev") { std.sys.Clock.sleep(std.time.millis(1)) }
+        saver.dismiss()
+        let mine = file_mark(path)?
+        std.sys.Fs.write(path, restored.clone())?
+        let later = Saver.of_market(path, mine)?
+        l.market.trades = 60
+        later.save_last(l.market.snapshot())
+        later.dismiss()
+        assert std.bytes.eq(on_disk(path), restored)
+        assert std.bytes.eq(on_disk("$path.new"), l.market.snapshot())
+    }
+}
+
+test "a market does not give way to another one, to an older one or to one that has lost most of it" {
+    let rich = market_with(40, 1000)
+    rich.market.trades = 100
+    let good = rich.market.snapshot()
+    let other = market_with(40, 1000)
+    other.market.trades = 100
+    other.market.since += 5
+    let older = market_with(40, 900)
+    older.market.trades = 99
+    let poor = market_with(2, 1001)
+    poor.market.trades = 101
+    poor.market.made = rich.market.made
+    provide { std.sys.Host } {
+        let path = scrap("poorer")
+        defer { sweep_up(path) }
+        let ours: Option<FileMark> = .None
+        assert put_market(path, good, mut ours)? is .None
+        for one in [other, older, poor] {
+            assert put_market(path, one.market.snapshot(), mut ours)? is .Some
+            assert std.bytes.eq(on_disk(path), good) && !there("$path.prev")
+        }
+        // The same market, a little later, does take its place.
+        rich.market.trades += 1
+        assert put_market(path, rich.market.snapshot(), mut ours)? is .None
+        assert std.bytes.eq(on_disk("$path.prev"), good)
+    }
+}
+
+test "a stop in the middle of a save loses nothing" {
+    let l = market_with(4, 1000)
+    let one = l.market.snapshot()
+    l.market.trades += 1
+    let two = l.market.snapshot()
+    provide { std.sys.Host } {
+        let path = scrap("stopped")
+        defer { sweep_up(path) }
+        let ours: Option<FileMark> = .None
+        assert put_market(path, one, mut ours)? is .None
+
+        // Killed while the new one was being written.
+        let half = two.clone()
+        half.truncate(two.len() / 2)
+        std.sys.Fs.write("$path.tmp", half)?
+        let next = calm_live()
+        let read = next.load_files(path)
+        assert read is .Some && next.market.coins.len() == 4
+        assert put_market(path, two, mut read)? is .None
+        assert std.bytes.eq(on_disk(path), two) && std.bytes.eq(on_disk("$path.prev"), one)
+
+        // Killed after the last one had got its second name, before the new one got its first.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$path.prev.tmp"))?
+        std.sys.Fs.rename("$path.prev.tmp", "$path.prev")?
+        l.market.trades += 1
+        let three = l.market.snapshot()
+        std.sys.Fs.write("$path.tmp", three.clone())?
+        let again = calm_live()
+        let mark = again.load_files(path)
+        assert mark is .Some && again.market.trades == l.market.trades - 1
+        assert put_market(path, three, mut mark)? is .None
+        assert std.bytes.eq(on_disk(path), three) && std.bytes.eq(on_disk("$path.prev"), two)
+    }
+}
+
+test "if the last market cannot be read, the start goes on from the newer of the two others and leaves it alone" {
+    let l = market_with(5, 1000)
+    let one = l.market.snapshot()
+    l.market.slot = 1500
+    l.market.trades += 9
+    let two = l.market.snapshot()
+    provide { std.sys.Host } {
+        let path = scrap("broken")
+        defer { sweep_up(path) }
+        let broken = one.clone()
+        broken.truncate(one.len() - 7)
+        std.sys.Fs.write(path, broken.clone())?
+        std.sys.Fs.write("$path.prev", one.clone())?
+        let first = calm_live()
+        let mark = first.load_files(path)
+        assert mark is .None && first.market.coins.len() == 5 && first.market.slot == 1000
+        assert put_market(path, two, mut mark)? is .Some
+        assert std.bytes.eq(on_disk(path), broken) && std.bytes.eq(on_disk("$path.prev"), one)
+
+        let second = calm_live()
+        assert second.load_files(path) is .None
+        assert second.market.slot == 1500 && second.market.trades == l.market.trades
+        // Whichever is newer.
+        l.market.slot = 1600
+        std.sys.Fs.write("$path.prev", l.market.snapshot())?
+        let third = calm_live()
+        assert third.load_files(path) is .None && third.market.slot == 1600
+
+        // As soon as the broken one is out of the way, the market is back in its place.
+        std.sys.Fs.remove(path)?
+        assert put_market(path, two, mut mark)? is .None && std.bytes.eq(on_disk(path), two)
+    }
+}
+
+test "two engines cannot hold the same market" {
+    provide { std.sys.Host } {
+        let path = scrap("lock")
+        defer { sweep_up(path) }
+        let .Some(first) = hold_market(path)? else { assert false; return }
+        assert (try { let _ = hold_market(path)?.map({ move fd => std.sys.Fs.close_quiet(move fd) }); false } catch { std.sys.IoError { kind, path: _ } => kind is .WouldBlock })
+        std.sys.Fs.close(move first)?
+        let .Some(second) = hold_market(path)? else { assert false; return }
+        std.sys.Fs.close(move second)?
+    }
+}
+
+test "the engine hears that it is to stop, once and for good" {
+    provide { std.sys.Signals.Test } {
+        let stop = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { let _ = try std.sys.Signals.close(move stop) }
+        let l = calm_live()
+        assert !l.asked_to_stop(stop) && !l.asked_to_stop(stop)
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        assert l.asked_to_stop(stop) && l.asked_to_stop(stop)
+    }
+}
+
+test "the market is saved although the start is not complete, but only if it has learned something" {
+    let l = market_with(2, 1000)
+    l.scale.save_every_ns = 0
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = scrap("early")
+        defer { sweep_up(path) }
+        l.doubts.ready = false
+        let saver: Option<Saver> = .Some(Saver.of_market(path, .None)?)
+        let nobody: Option<Saver> = .None
+        let (last_save, last_store) = (0u64, 0u64)
+        l.maybe_save(saver, mut last_save, nobody, mut last_store)
+        assert l.saved_at == l.market.now
+        // A minute later nothing has happened: the same market is not written once more.
+        l.market.now += 60
+        l.maybe_save(saver, mut last_save, nobody, mut last_store)
+        assert l.saved_at == l.market.now - 60
+        l.market.trades += 1
+        // As long as the writer is not done with the last one, this one does not count as saved.
+        while l.saved_at != l.market.now {
+            l.maybe_save(saver, mut last_save, nobody, mut last_store)
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        if move saver is .Some(s) { s.dismiss() }
+        if move nobody is .Some(s) { s.dismiss() }
+        assert std.bytes.eq(on_disk(path), l.market.snapshot())
+    }
+}
+
+test "a market that has only been read from its file is not written back" {
+    let l = market_with(2, 1000)
+    l.scale.save_every_ns = 0
+    let old = l.market.snapshot()
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = scrap("unread")
+        defer { sweep_up(path) }
+        assert l.load_market(old)
+        let saver: Option<Saver> = .Some(Saver.of_market(path, .None)?)
+        let nobody: Option<Saver> = .None
+        let (last_save, last_store) = (0u64, 0u64)
+        l.maybe_save(saver, mut last_save, nobody, mut last_store)
+        if move saver is .Some(s) { s.dismiss() }
+        if move nobody is .Some(s) { s.dismiss() }
+        assert l.saved_at == 0 && !there(path)
+    }
+}

@@ -24,10 +24,15 @@
 namespace svm
 
 pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
-    let server = std.sys.Env.var_non_empty("RPC_URL") ?? ""
     provide { std.sys.Host, http.DnsLookup } {
         let args = std.os.args()
         if args.len() == 3 && args[0] == "live" {
+            // Held back before the first thread starts, for every thread takes that over from the one that starts it: `docker stop` then ends the
+            // engine only after its market is on the disk.
+            let stop = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+            defer { let _ = try std.sys.Signals.close(move stop) }
+            // Our own state server, the only one that is ever asked. Without it no account is known, and so no price.
+            let server = std.sys.Env.var_non_empty("STATE_URL") ?? ""
             let word = std.sys.Env.var_non_empty("SEND_KEY") ?? ""
             let state_path = std.sys.Env.var_non_empty("MARKET_STATE") ?? ""
             let store_path = std.sys.Env.var_non_empty("SVM_STORE_STATE") ?? ""
@@ -39,7 +44,16 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             let crew: Vec<Clerk> = []
             defer { for one in move crew { one.dismiss() } }
             if scale.run_all { for _ in 0..FILL_CREW { crew.push(hire_with(server, FILL_EACH)?) } }
-            follow(world, args[2], word, clerk, crew, state_path, store_path, move scale) ?? std.sys.Stdio.eprintln("that is not a seed, or not an address")
+            let wrong: Option<str> = try {
+                follow(world, args[2], word, clerk, crew, stop, state_path, store_path, move scale)?
+                .None
+            } catch {
+                std.sys.IoError { kind, path } => .Some(if kind is .WouldBlock { "another engine holds $path" } else { "$path: $kind" }),
+                _ => .Some("that is not a seed, or not an address"),
+            }
+            if wrong is .Some(why) { std.sys.Stdio.eprintln("the engine cannot start: $why") }
+            // Without waiting for the clerks: they may have a minute to go for an answer that nobody needs any more.
+            std.sys.Process.exit(if wrong is .None { 0 } else { 1 })
             return
         }
         if args.len() >= 1 && args[0] == "trace" {

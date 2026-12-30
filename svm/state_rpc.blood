@@ -1782,13 +1782,14 @@ pub fn apply_rpc_seed(mut store: Store, body: [u8]) -> (u64, Vec<Key>, Vec<u8>) 
     (slot, move seeded_keys, out.into_vec())
 }
 
-/// `GET /market/rpc/epoch`: chain epoch info, true block height, transaction count, and anchor status.
+/// `GET /market/rpc/epoch`: the epoch, and with `anchored` the true height of the newest block and all transactions of the chain; `null` for what is
+/// not known.
 pub fn page_rpc_epoch(slot: u64, block_height: u64, tx_count: u64, anchored: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(192)
     out.push_str("{\"slot\":")
     out.push_u64(slot)
     out.push_str(",\"blockHeight\":")
-    out.push_u64(block_height)
+    if anchored { out.push_u64(block_height) } else { out.push_str("null") }
     out.push_str(",\"epoch\":")
     out.push_u64(slot / RPC_SLOTS_PER_EPOCH)
     out.push_str(",\"slotIndex\":")
@@ -1796,7 +1797,7 @@ pub fn page_rpc_epoch(slot: u64, block_height: u64, tx_count: u64, anchored: boo
     out.push_str(",\"slotsInEpoch\":")
     out.push_u64(RPC_SLOTS_PER_EPOCH)
     out.push_str(",\"transactionCount\":")
-    out.push_u64(tx_count)
+    if anchored && tx_count > 0 { out.push_u64(tx_count) } else { out.push_str("null") }
     out.push_str(",\"anchored\":")
     exp_push_bool(mut out, anchored)
     out.push_byte('}')

@@ -1,0 +1,225 @@
+/// How the market lies on the disk: `market.bin` is the last snapshot, `market.bin.prev` the one before it.
+///
+/// A new snapshot is written beside them (`.tmp`) and is on the disk before it gets a name, so a stop in the middle of a save costs that save and
+/// nothing else. It takes the place of the last one only if it goes on from it. A file that this engine has neither loaded nor written, because
+/// it could not be read or somebody has just put it there, stays where it is, and so does one that holds much more than the new one: the new
+/// one is kept as `market.bin.new` then, and the next start finds both.
+///
+/// One engine at a time: `market.bin.lock` is held as long as it runs.
+namespace svm
+
+/// What tells a file from another one of the same name.
+@derive(std.Eq, Copy) pub struct FileMark { inode: u64, size: u64, written: i64 }
+
+/// What a market file says about itself at its beginning.
+pub struct SaveHead { since: u64, slot: u64, made: u64, trades: u64 }
+
+/// Magic, version and the seven numbers behind them (`Market.snapshot`).
+priv const SAVE_HEAD_BYTES: u64 = 68
+/// How often it is said that the market is not in its place.
+priv const HELD_APART_NS: u64 = 600_000_000_000
+
+/// The head of a market file, of any version. `None` if this is none.
+pub fn save_head(bytes: [u8]) -> Option<SaveHead> {
+    if bytes.len() < SAVE_HEAD_BYTES || !std.bytes.eq(bytes[0..8], SAVE_MAGIC) { return .None }
+    .Some(SaveHead {
+        since: std.bytes.load_u64_le(bytes, 12), slot: std.bytes.load_u64_le(bytes, 28), made: std.bytes.load_u64_le(bytes, 52),
+        trades: std.bytes.load_u64_le(bytes, 60),
+    })
+}
+
+/// The head of the market file at `path`, if there is one.
+priv fn read_head(path: str) -> Option<SaveHead> needs { std.sys.Fs } {
+    let read = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.read_exact_at(fd, 0, SAVE_HEAD_BYTES)?
+    }
+    match move read { .Ok(bytes) => save_head(bytes), .Err(_) => .None }
+}
+
+/// Which file is at `path` now. `None` if there is none.
+pub fn file_mark(path: str) -> Option<FileMark> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(s) => .Some(FileMark { inode: s.inode, size: s.len, written: s.modified.ns }),
+        .Err(why) => if why.kind is .NotFound { .None } else { fail why },
+    }
+}
+
+/// The files that may hold the market at a start, the best one first: the last snapshot, then whichever of the other two is newer.
+pub fn market_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = [path.clone()]
+    let (new, prev) = ("$path.new", "$path.prev")
+    let (one, two) = (read_head(new), read_head(prev))
+    let newer = match (one, two) { (.Some(a), .Some(b)) => a.slot > b.slot, _ => one is .Some }
+    if newer { files.push(new.clone()) }
+    if two is .Some { files.push(prev.clone()) }
+    if !newer && one is .Some { files.push(new.clone()) }
+    files
+}
+
+/// Holds the market file at `path` for this engine alone, until the descriptor is closed or the engine ends. Fails with `WouldBlock` if another one has
+/// it: two of them would throw each other out of the node's pipe, and each would write over the other's market. `None` where no lock can be made,
+/// as in a folder that is not ours: nothing can be saved there either.
+pub fn hold_market(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let lock = "$path.lock"
+    let fd = match (try std.sys.Fs.open(lock, .ReadWriteCreate)) {
+        .Ok(it) => it,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("the market has no lock: $why")
+            return .None
+        },
+    }
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+        .Ok(_) => .Some(move fd),
+        .Err(why) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError { kind: why.kind, path: lock.clone() }
+        },
+    }
+}
+
+/// Writes a whole file and waits until the disk has it.
+priv fn write_out(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    match written {
+        .Ok(_) => std.sys.Fs.close(move fd)?,
+        .Err(why) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail why
+        },
+    }
+}
+
+/// Waits until the disk has the names in the folder of `path` too.
+priv fn sync_names(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent_in(.Posix, path) ?? ""
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+}
+
+/// Why the market in `bytes` may not take the place of the one at `path`, which this engine has loaded or written itself.
+priv fn poorer(path: str, bytes: [u8], size: u64) -> Option<str> needs { std.sys.Fs } {
+    let (.Some(old), .Some(new)) = (read_head(path), save_head(bytes)) else { return .Some("one of the two is no market") }
+    if new.since != old.since { return .Some("it holds another market, one that begins at ${old.since} and not at ${new.since}") }
+    if new.trades < old.trades || new.made < old.made { return .Some("it knows ${old.trades} trades, the new one ${new.trades}") }
+    if bytes.len() < size / 4 { return .Some("it is $size bytes long, the new one ${bytes.len()}") }
+    .None
+}
+
+/// Puts a new market in the place of the last one, which stays beside it as `.prev`. `ours` is the file at `path` that this engine has loaded or
+/// written last. Answers why the file at `path` stays, if it has to; the new one is at `.new` then.
+pub fn put_market(path: str, bytes: [u8], mut ours: Option<FileMark>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "$path.tmp"
+    write_out(fresh, bytes)?
+    if file_mark(path)? is .Some(there) {
+        let known = if ours is .Some(one) { one == there } else { false }
+        let why: Option<str> = if known { poorer(path, bytes, there.size) } else { .Some("this engine has neither read nor written it") }
+        if why is .Some {
+            std.sys.Fs.rename(fresh, "$path.new")?
+            sync_names(path)?
+            return why
+        }
+        // It gets its second name first, so that there is a file at `path` at every moment.
+        let (prev, second) = ("$path.prev", "$path.prev.tmp")
+        let _ = try std.sys.Fs.remove(second)
+        match (try std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(second))) {
+            .Ok(_) => std.sys.Fs.rename(second, prev)?,
+            .Err(_) => std.sys.Fs.rename(path, prev)?,
+        }
+    }
+    std.sys.Fs.rename(fresh, path)?
+    ours = file_mark(path)?
+    sync_names(path)?
+    .None
+}
+
+/// Background snapshot writer backed by a single-slot bounded channel so disk I/O never stalls blocks.
+pub linear struct Saver {
+    jobs: std.sync.Sink<Vec<u8>>
+    thread: std.sys.Thread<()>
+}
+
+/// `market`: whether the file is the market's (`put_market`) and not one that can be made anew at any time.
+priv linear struct SaverDesk {
+    path: str
+    market: bool
+    ours: Option<FileMark>
+    jobs: std.sync.Channel<Vec<u8>>
+}
+
+/// Spawns a dedicated background thread that atomically writes snapshots to `path`.
+pub fn Saver.start(path: str) -> Saver needs { std.sys.Threads, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } { saver_at(path, false, .None)? }
+
+/// The same for the market. `ours`: the file at `path` if it has been loaded, `None` if there was none or it could not be read.
+pub fn Saver.of_market(path: str, ours: Option<FileMark>) -> Saver needs { std.sys.Threads, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    saver_at(path, true, ours)?
+}
+
+priv fn saver_at(path: str, market: bool, ours: Option<FileMark>) -> Saver needs { std.sys.Threads, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let jobs = std.sync.Channel.new<Vec<u8>>(1)
+    let to_saver = jobs.sink()
+    match std.sys.Thread.spawn(SaverDesk { path: path.clone(), market, ours, jobs: move jobs }, std.sys.Thread.Options {}, { move desk => saver_works(move desk) }) {
+        .Ok(thread) => Saver { jobs: move to_saver, thread: move thread },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let SaverDesk { path: _, market: _, ours: _, jobs: line } = move arg
+            std.sync.Channel.release(move line)
+            std.sync.Sink.release(move to_saver)
+            fail error
+        },
+    }
+}
+
+/// Submits snapshot bytes to the background writer without blocking.
+/// Returns `false` if a prior write is still pending and this tick is skipped.
+pub fn Saver.save(s: Saver, move bytes: Vec<u8>) -> bool {
+    match s.jobs.try_send(move bytes) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Submits the last snapshot, and waits for the one before it if that is still being written. `dismiss` then waits for this one.
+pub fn Saver.save_last(s: Saver, move bytes: Vec<u8>) { let _ = s.jobs.send(move bytes) }
+
+/// Closes the writer channel and joins the background thread after any pending write finishes.
+pub fn Saver.dismiss(move s: Saver) {
+    let Saver { jobs, thread } = move s
+    std.sync.Sink.release(move jobs)
+    std.sys.Thread.join(move thread)
+}
+
+priv fn saver_works(move desk: SaverDesk) needs { std.sys.Fs, std.sys.Stdio } {
+    let SaverDesk { path, market, ours, jobs } = move desk
+    let told: u64 = 0
+    while true {
+        match (try jobs.recv()) {
+            .Ok(bytes) => {
+                let held: Option<str> = .None
+                match (try { if market { held = put_market(path, bytes, mut ours)? } else { put_file(path, bytes)? } }) {
+                    .Ok(_) => {},
+                    .Err(why) => { std.sys.Stdio.eprintln("snapshot save failed ($path): $why") },
+                }
+                let now = std.perf.now_ns()
+                if held is .Some(why) && (told == 0 || now - told >= HELD_APART_NS) {
+                    told = now
+                    std.sys.Stdio.eprintln("$path stays as it is: $why. The market is kept in $path.new")
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+/// Replaces a file that can be made anew at any time.
+priv fn put_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "$path.tmp"
+    write_out(fresh, bytes)?
+    std.sys.Fs.rename(fresh, path)?
+    sync_names(path)?
+}

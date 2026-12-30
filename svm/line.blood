@@ -23,6 +23,11 @@ priv const REPLAY_RING_MAX_BYTES: u64 = 12_000_000
 priv const REPLAY_PATIENCE_NS: u64 = 25_000_000
 /// Minimum slots between retries if a 1-shot `getEpochInfo` anchor request fails.
 priv const EPOCH_RETRY_SLOTS: u64 = 32
+/// Slot and block height of a bank of mainnet, out of its snapshot of 2026-12-30. Slots without a block only widen the distance between the two, so
+/// no later block is higher than its slot less this distance.
+priv const MAINNET_BANK: (u64, u64) = (487_769_720, 465_768_600)
+/// Seconds of the chain between two words about bank hashes that are not the chain's.
+priv const DIVERGED_APART: u64 = 600
 /// Maximum number of accounts queued from a single `POST /market/rpc/accounts` batch for read-through hydration.
 priv const RPC_BATCH_HYDRATE_MAX: u64 = 100
 
@@ -230,11 +235,14 @@ pub struct Live {
     before: Key
     /// What we could not run (`doubt.blood`).
     doubts: Doubts
-    /// True chain block height and total transaction count anchored once via `getEpochInfo`.
+    /// The height of our newest block and all transactions of the chain up to it (0: not known), both true only while `epoch_anchored`. Our state server
+    /// tells them of one block (`getEpochInfo`), and from there on we count.
     block_height: u64 = 0
     tx_total: u64 = 0
     epoch_anchored: bool = false
     epoch_anchor_slot: u64 = 0
+    /// What it has told of a block that has not come to us yet: slot, height and transactions.
+    epoch_told: Option<(u64, u64, u64)> = .None
     epoch_asking: bool = false
     epoch_ask_slot: u64 = 0
     /// Contiguous replay ring of recent non-vote transactions (`<= scale.replay_slots`, `<= scale.replay_max_bytes`).
@@ -258,6 +266,16 @@ pub struct Live {
     full_replay_collector: FeeCollector = .None
     /// Queued human-readable bank_hash divergence diagnostics flushed to stderr by `Live.talk`.
     pending_divergence_logs: Vec<str> = []
+    /// How many blocks had a bank hash that is not the chain's, how many of them have been told of, and when that was.
+    diverged: u64 = 0
+    diverged_told: u64 = 0
+    diverged_at: u64 = 0
+    /// Whether the engine has been asked to end.
+    stopping: bool = false
+    /// The last snapshot of the market: when it was taken, how long that kept the blocks waiting, and what the market had learned by then (`learned`).
+    saved_at: u64 = 0
+    save_us: u64 = 0
+    saved_with: u64 = 0
     /// How the engine comes by everything that the blocks name (`fill.blood`).
     fill: Fill = Fill.off()
 }
@@ -515,9 +533,10 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
 priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
-    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${l.block_height},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()},\"bankHashVerified\":${l.is_bank_hash_verified()},\"fullReplay\":${l.full_replay}}"
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${if l.epoch_anchored { "${l.block_height}" } else { "null" }},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()},\"bankHashVerified\":${l.is_bank_hash_verified()},\"fullReplay\":${l.full_replay}}"
     let out = std.bytes.of_str(text)
     let _ = out.try_pop()
+    out.push_str(",\"savedAt\":${l.saved_at},\"saveUs\":${l.save_us}")
     out.push_str(l.market.truth_text())
     out.push_str(l.fill.text())
     out.push_byte('}')
@@ -607,39 +626,61 @@ pub fn Live.record_footer_bank_hash(mut l: Live, slot: u64, footer_bank_hash: [u
         l.bank.tracker.slot = slot
     }
     let ok = l.bank.verify_footer_bank_hash(footer_bank_hash)
-    if !ok && l.bank.tracker.last_divergence_log.len() > 0 {
-        l.pending_divergence_logs.push(l.bank.tracker.last_divergence_log.clone())
-    }
+    if !ok && l.bank.tracker.last_divergence_log.len() > 0 { l.tell_divergence() }
     ok
 }
 
-/// Applies a confirmed `getEpochInfo` anchor `(info_slot, info_height, info_txs)` and rolls forward across
-/// any contiguous blocks already ingested in `l.market.explorer.blocks` above `info_slot`.
-pub fn Live.apply_epoch_anchor(mut l: Live, info_slot: u64, info_height: u64, info_txs: u64) {
-    if info_slot == 0 || info_height == 0 { return }
-    let delta_blocks: u64 = 0
-    let delta_txs: u64 = 0
-    if info_slot < l.market.slot {
-        let b_len = l.market.explorer.blocks.len()
-        if b_len > 0 {
-            let idx = exp_ring_newest(b_len, l.market.explorer.block_cursor, l.market.explorer.blocks_max)
-            let expect = l.market.slot
-            for _ in 0..b_len {
-                let blk = l.market.explorer.blocks[idx]
-                if blk.slot <= info_slot { break }
-                if blk.slot == expect {
-                    delta_blocks += 1
-                    delta_txs += blk.tx_count.to_u64()
-                    expect = blk.parent
-                    if blk.parent <= info_slot { break }
-                }
-                idx = if idx == 0 { b_len - 1 } else { idx - 1 }
-            }
+/// The bank hash of a block is not the chain's. As long as not every transaction is replayed it never can be, so that is said once, and then with the
+/// number of blocks at most every ten minutes. `/market/bankhash` has all there is to know about the last one, its accounts too.
+priv fn Live.tell_divergence(mut l: Live) {
+    l.diverged += 1
+    if l.diverged_told > 0 && l.market.now < l.diverged_at + DIVERGED_APART { return }
+    let text = l.bank.tracker.last_divergence_log.clone()
+    let to = if l.full_replay { text.len() } else { text.find(" keys=[") ?? text.len() }
+    l.pending_divergence_logs.push("${text[0..to]} blocks=${l.diverged - l.diverged_told}")
+    l.diverged_told = l.diverged
+    l.diverged_at = l.market.now
+}
+
+/// Whether the block in this slot can be so high. Who does not know the height may say the slot instead, and on mainnet the two are 22 million apart.
+priv fn height_fits(slot: u64, height: u64) -> bool {
+    if height == 0 || height > slot { return false }
+    slot < MAINNET_BANK.0 || height >= MAINNET_BANK.1 && height - MAINNET_BANK.1 <= slot - MAINNET_BANK.0
+}
+
+/// How many blocks we have seen after the one in `slot`, and how many transactions they hold. `None` if they do not lead back to it without a hole.
+priv fn Live.blocks_since(l: Live, slot: u64) -> Option<(u64, u64)> {
+    let e: view Explorer = l.market.explorer
+    let (blocks, txs, expect) = (0u64, 0u64, l.market.slot)
+    let count = e.blocks.len()
+    let at = if count > 0 { exp_ring_newest(count, e.block_cursor, e.blocks_max) } else { 0 }
+    for _ in 0..count {
+        if expect <= slot { break }
+        let b = e.blocks[at]
+        if b.slot == expect {
+            blocks += 1
+            txs += b.tx_count.to_u64()
+            expect = b.parent
         }
+        at = if at == 0 { count - 1 } else { at - 1 }
     }
-    l.block_height = info_height + delta_blocks
-    l.tx_total = info_txs + delta_txs
-    l.epoch_anchor_slot = std.num.max(info_slot, l.market.slot)
+    if expect == slot { .Some((blocks, txs)) } else { .None }
+}
+
+/// Our state server says that the block in `info_slot` is `info_height` high, and that the chain has `info_txs` transactions up to it (0: it does not
+/// know). That becomes true of our newest block by the blocks between the two, and only if we have seen all of them. Otherwise the height stays
+/// unknown, and the server is asked again.
+pub fn Live.apply_epoch_anchor(mut l: Live, info_slot: u64, info_height: u64, info_txs: u64) {
+    l.epoch_told = .None
+    if !height_fits(info_slot, info_height) { return }
+    if info_slot > l.market.slot {
+        l.epoch_told = .Some((info_slot, info_height, info_txs))
+        return
+    }
+    let .Some((blocks, txs)) = l.blocks_since(info_slot) else { return }
+    l.block_height = info_height + blocks
+    l.tx_total = if info_txs > 0 { info_txs + txs } else { 0 }
+    l.epoch_anchor_slot = l.market.slot
     l.epoch_anchored = true
 }
 
@@ -1077,7 +1118,7 @@ priv fn Live.finish_block(
     }
     let fr = l.bank.freeze_slot_bank_hash(last, collector, footer_bh)
     if !fr.matched && l.bank.tracker.last_divergence_log.len() > 0 && (fr.footer_present || stats.unknown > 0 || gap) {
-        l.pending_divergence_logs.push(l.bank.tracker.last_divergence_log.clone())
+        l.tell_divergence()
     }
     l.before = last
     l.push_replay_slot(move ring_slot)
@@ -1113,6 +1154,7 @@ priv fn Live.finish_block(
         masked_count: acc.masked_count,
         hash: last,
     })
+    if l.epoch_told is .Some((at, height, txs)) && slot >= at { l.apply_epoch_anchor(at, height, txs) }
     l.activate_pending_spec_for_parent(slot)
 }
 
@@ -1151,7 +1193,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let tx_count = r.u32_le()?
     if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
         l.block_height += 1
-        l.tx_total += tx_count.to_u64()
+        if l.tx_total > 0 { l.tx_total += tx_count.to_u64() }
     }
     let ran_before = l.count.ran
     let passed_before = l.count.passed
@@ -1232,7 +1274,7 @@ priv fn Live.block_threaded(mut l: Live, mut r: std.bytes.Reader) -> Option<()> 
     let tx_count = r.u32_le()?
     if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
         l.block_height += 1
-        l.tx_total += tx_count.to_u64()
+        if l.tx_total > 0 { l.tx_total += tx_count.to_u64() }
     }
     let ran_before = l.count.ran
     let passed_before = l.count.passed
@@ -1768,17 +1810,43 @@ pub fn Live.poll_btap_shm(mut l: Live, mut btap_shm: ShmReader, mut spec_shm: Sp
     scanned
 }
 
-/// Follows the node for good. If the line breaks, it knocks again a second later: what it knows, it keeps.
+/// Whether the engine has been asked to end, by `docker stop` for one.
+fn Live.asked_to_stop(mut l: Live, stop: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    if !l.stopping { l.stopping = (try std.sys.Signals.try_recv(stop)) is .Ok(.Some(_)) }
+    l.stopping
+}
+
+/// Takes over the newest market file that can be read. Answers which file is at `path` if it was that one; every other one stays as it is (`put_market`).
+fn Live.load_files(mut l: Live, path: str) -> Option<FileMark> needs { std.sys.Fs, std.sys.Stdio } {
+    for file in market_files(path) {
+        let mark: Option<FileMark> = file_mark(file) ?? .None
+        match (try std.sys.Fs.read_regular_bounded(file, l.scale.save_read_max)) {
+            .Ok(bytes) => {
+                if l.load_market(bytes) {
+                    std.sys.Stdio.eprintln("loaded ${l.market.coins.len()} coins from $file")
+                    return if file == path { mark } else { .None }
+                }
+                std.sys.Stdio.eprintln("$file holds no market that this engine can read")
+            },
+            .Err(why) => { std.sys.Stdio.eprintln("no market from $file: $why") },
+        }
+    }
+    std.sys.Stdio.eprintln("the market starts fresh")
+    .None
+}
+
+/// Follows the node until it is asked to stop, and saves the market then. If the line breaks, it knocks again a second later: what it knows, it keeps.
 pub fn follow(
     world: [u8],
     address: str,
     word: str,
     clerk: Clerk,
     crew: Vec<Clerk>,
+    stop: std.sys.SignalWatcher,
     state_path: str,
     store_path: str,
     move scale: Scale,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads } fails { BadSeed, std.Malformed, std.os.Errno } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Signals } fails { BadSeed, std.Malformed, std.os.Errno, std.sys.IoError } {
     let secret: [u8; 16] = [0; 16]
     let dice = std.sys.Random.bytes(16)?
     for i in 0..16 { secret[i] = dice[i] }
@@ -1791,41 +1859,35 @@ pub fn follow(
         "svm scale: bare_metal=${l.scale.bare_metal} full_replay=${l.full_replay} store=${l.scale.store_full}/${l.scale.store_heavy / 1_048_576}MiB replay=${l.scale.replay_slots}/${l.scale.replay_max_bytes / 1_048_576}MiB exp=${l.scale.exp_blocks_max}/${l.scale.exp_txs_max} coins=${l.scale.coins_max} funders=${l.scale.funders_max} rpc_lacks=${l.scale.rpc_lacks_most}/${l.scale.rpc_lacks_once}",
     )
     let at = std.sys.SocketAddr.parse(address)?
-    if store_path != "" {
-        match (try std.sys.Fs.read_regular_bounded(store_path, l.scale.store_save_max_bytes)) {
+    let lock: Option<std.os.Fd> = if state_path != "" { hold_market(state_path)? } else { .None }
+    defer { if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    // Whoever runs every transaction begins with an empty store (`fill.blood`) and has no use for what an earlier engine knew.
+    let fills = crew.len() > 0 && !l.full_replay && !clerk.idle
+    let warm_path = if fills { "" } else { store_path }
+    if warm_path != "" {
+        match (try std.sys.Fs.read_regular_bounded(warm_path, l.scale.store_save_max_bytes)) {
             .Ok(bytes) => {
                 let warmed = l.bank.store.load_warm(bytes)
                 if warmed > 0 {
-                    std.sys.Stdio.eprintln("warmed $warmed infrastructure accounts from $store_path")
+                    std.sys.Stdio.eprintln("warmed $warmed infrastructure accounts from $warm_path")
                 } else {
-                    std.sys.Stdio.eprintln("ignoring invalid warm store snapshot at $store_path")
+                    std.sys.Stdio.eprintln("ignoring invalid warm store snapshot at $warm_path")
                 }
             },
-            .Err(why) => { std.sys.Stdio.eprintln("starting store fresh ($store_path: $why)") },
+            .Err(why) => { std.sys.Stdio.eprintln("starting store fresh ($warm_path: $why)") },
         }
     }
-    if state_path != "" {
-        match (try std.sys.Fs.read_regular_bounded(state_path, l.scale.save_read_max)) {
-            .Ok(bytes) => {
-                if l.load_market(bytes) {
-                    std.sys.Stdio.eprintln("loaded ${l.market.coins.len()} coins from $state_path")
-                } else {
-                    std.sys.Stdio.eprintln("ignoring invalid market snapshot at $state_path")
-                }
-            },
-            .Err(why) => { std.sys.Stdio.eprintln("starting fresh ($state_path: $why)") },
-        }
-    }
-    if crew.len() > 0 && !l.full_replay && !clerk.idle { l.fill_begin(crew.len()) }
+    let ours: Option<FileMark> = if state_path != "" { l.load_files(state_path) } else { .None }
+    if fills { l.fill_begin(crew.len()) }
     let saver: Option<Saver> = if state_path != "" {
-        match (try Saver.start(state_path)) {
+        match (try Saver.of_market(state_path, ours)) {
             .Ok(s) => .Some(move s),
             .Err(why) => { std.sys.Stdio.eprintln("market saver disabled: $why"); .None },
         }
     } else { .None }
     defer { if move saver is .Some(s) { s.dismiss() } }
-    let store_saver: Option<Saver> = if store_path != "" {
-        match (try Saver.start(store_path)) {
+    let store_saver: Option<Saver> = if warm_path != "" {
+        match (try Saver.start(warm_path)) {
             .Ok(s) => .Some(move s),
             .Err(why) => { std.sys.Stdio.eprintln("store saver disabled: $why"); .None },
         }
@@ -1833,25 +1895,43 @@ pub fn follow(
     defer { if move store_saver is .Some(s) { s.dismiss() } }
     let last_save = std.perf.now_ns()
     let last_store_save = last_save
-    while true {
-        match (try l.talk(at, word, clerk, crew, saver, mut last_save, store_saver, mut last_store_save)) {
+    while !l.asked_to_stop(stop) {
+        match (try l.talk(at, word, clerk, crew, saver, mut last_save, store_saver, mut last_store_save, stop)) {
             .Ok(_) => {},
             .Err(why) => { std.sys.Stdio.eprintln("the line broke: $why") },
         }
-        std.sys.Clock.sleep(std.time.seconds(1))
+        if !l.stopping { l.stopping = (try std.sys.Signals.wait(stop, .Some(1_000_000_000))) is .Ok(.Some(_)) }
     }
+    // What has been learned since the last snapshot goes into one more. On the way out of here the writer is waited for.
+    if saver is .Some(s) { l.save_market(s, true) }
+    std.sys.Stdio.eprintln("asked to stop at slot ${l.market.slot}")
 }
 
-priv fn Live.maybe_save(l: Live, saver: Option<Saver>, mut last_save: u64, store_saver: Option<Saver>, mut last_store_save: u64) {
-    if !l.doubts.ready { return }
+/// What the market has learned so far, as a number that only grows.
+priv fn Live.learned(l: Live) -> u64 { l.market.trades + l.market.made + l.doubts.right + l.doubts.mended + l.doubts.adopted + l.fill.mended }
+
+/// Hands a snapshot of the market to its writer, unless the last one says the same or the writer is not done with it. `last`: he is waited for.
+priv fn Live.save_market(mut l: Live, s: Saver, last: bool) {
+    if l.market.stopped || l.market.coins.len() == 0 && l.market.venues.pools.len() == 0 { return }
+    // Blocks run once more whose trades the market has counted already. Whoever read it now would count them twice.
+    if l.market.slot < l.fill.heard { return }
+    if l.saved_at > 0 && l.learned() == l.saved_with { return }
+    let from = std.perf.now_ns()
+    let bytes = l.market.snapshot()
+    l.save_us = (std.perf.now_ns() - from) / 1000
+    if last { s.save_last(move bytes) } else if !s.save(move bytes) { return }
+    l.saved_at = l.market.now
+    l.saved_with = l.learned()
+}
+
+/// Hands the market to its writer when it is time to. The start need not be complete for that: the file says of every price from when it is.
+fn Live.maybe_save(mut l: Live, saver: Option<Saver>, mut last_save: u64, store_saver: Option<Saver>, mut last_store_save: u64) {
     let now_ns = std.perf.now_ns()
-    if (l.market.coins.len() > 0 || l.market.venues.pools.len() > 0) && saver is .Some(s) {
-        if now_ns >= last_save && now_ns - last_save >= l.scale.save_every_ns {
-            last_save = now_ns
-            let _ = s.save(l.market.snapshot())
-        }
+    if saver is .Some(s) && now_ns >= last_save && now_ns - last_save >= l.scale.save_every_ns {
+        last_save = now_ns
+        l.save_market(s, false)
     }
-    if store_saver is .Some(ss) && !l.bank.has_spec() {
+    if store_saver is .Some(ss) && l.doubts.ready && !l.bank.has_spec() {
         if now_ns >= last_store_save && now_ns - last_store_save >= l.scale.store_save_every_ns {
             last_store_save = now_ns
             let warm = l.bank.store.snapshot_warm(l.scale.store_save_max_bytes)
@@ -1873,14 +1953,17 @@ priv fn Live.talk(
     mut last_save: u64,
     store_saver: Option<Saver>,
     mut last_store_save: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError } {
+    stop: std.sys.SignalWatcher,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError } {
     let line = std.sys.Net.connect(at, .None)?
     defer std.sys.Net.close_quiet(move line)
     std.sys.Net.send(line, std.bytes.of_str("GET /pipe HTTP/1.1\r\nx-send-key: $word\r\n\r\n"))?
 
     let btap_path = std.sys.Env.var_non_empty("SVM_BTAP_SHM_PATH") ?? DEFAULT_BTAP_SHM_PATH
     let spec_path = std.sys.Env.var_non_empty("SVM_SPEC_SHM_PATH") ?? DEFAULT_SPEC_SHM_PATH
-    let btap_shm: Option<ShmReader> = ShmReader.open(btap_path)
+    // What comes in the middle of a slot names accounts that nobody has read yet. Whoever runs every transaction waits for the whole block.
+    let early = !l.fill.on()
+    let btap_shm: Option<ShmReader> = if early { ShmReader.open(btap_path) } else { .None }
     defer { if move btap_shm is .Some(r) { r.close() } }
 
     let spec_epoch = match (try std.sys.Random.bytes(8)) {
@@ -1905,9 +1988,9 @@ priv fn Live.talk(
 
     let heard = std.bytes.Bytes.with_capacity(LINE_TAKE * 4)
     let greeted = false
-    while true {
+    while !l.asked_to_stop(stop) {
         if greeted {
-            if btap_shm is .None {
+            if early && btap_shm is .None {
                 let now_ns = std.perf.now_ns()
                 if now_ns >= last_shm_try && now_ns - last_shm_try >= SPEC_SHM_RETRY_NS {
                     last_shm_try = now_ns
@@ -1962,15 +2045,12 @@ priv fn Live.talk(
             }
             let back = l.take_threaded(heard.view_range(from + 4, from + 4 + size))
             from += 4 + size
-            if !l.pending_divergence_logs.is_empty() {
-                let dlogs = std.mem.take(mut l.pending_divergence_logs)
-                for msg in move dlogs { std.sys.Stdio.eprintln(msg) }
-            }
             if back is .Some(text) { std.sys.Net.send(line, text)? }
             l.flush_spec_rollbacks(mut spec_shm)
             if !l.fill.on() { l.see_clerk(clerk, crew) }
         }
         heard.consume(from)
+        for text in move std.mem.take(mut l.pending_divergence_logs) { std.sys.Stdio.eprintln(text) }
         if !l.fill.behind() { l.maybe_save(saver, mut last_save, store_saver, mut last_store_save) }
     }
 }

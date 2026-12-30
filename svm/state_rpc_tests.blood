@@ -57,11 +57,11 @@ priv struct RpcSeedResp {
 @derive(Copy, std.Json)
 priv struct RpcEpochResp {
     slot: u64
-    blockHeight: u64
+    blockHeight: Option<u64> = .None
     epoch: u64
     slotIndex: u64
     slotsInEpoch: u64
-    transactionCount: u64
+    transactionCount: Option<u64> = .None
     anchored: bool
 }
 
@@ -1244,12 +1244,13 @@ test "apply_rpc_seed decodes binary wire format safely and page_rpc_epoch format
     let ep_json = page_rpc_epoch(432_000 * 712 + 123_456, 290_111_222, 987_654_321, true)
     let ep = std.json.decode_bytes<RpcEpochResp>(ep_json)?
     assert ep.slot == 432_000 * 712 + 123_456
-    assert ep.blockHeight == 290_111_222
+    assert ep.blockHeight == .Some(290_111_222)
     assert ep.epoch == 712 && ep.slotIndex == 123_456 && ep.slotsInEpoch == 432_000
-    assert ep.transactionCount == 987_654_321 && ep.anchored
+    assert ep.transactionCount == .Some(987_654_321) && ep.anchored
 
     let ep2 = std.json.decode_bytes<RpcEpochResp>(page_rpc_epoch(0, 0, 0, false))?
     assert ep2.epoch == 0 && ep2.slotIndex == 0 && ep2.slotsInEpoch == 432_000 && !ep2.anchored
+    assert ep2.blockHeight is .None && ep2.transactionCount is .None
 }
 
 test "page_rpc_simulate executes locally without mutating Store and formats Solana RPC err, logs, returnData, and innerInstructions" {

@@ -56,7 +56,7 @@ test "Scale profiles and env override parsing keep standard low-RAM defaults and
     assert std_s.rpc_lacks_most == 256 && bm.rpc_lacks_most == 2_048
     assert std_s.rpc_lacks_once == 40 && bm.rpc_lacks_once == 100
     assert std_s.rpc_account_data_max == 524_288 && bm.rpc_account_data_max == 4 * 1024 * 1024
-    assert std_s.save_read_max == 256_000_000 && bm.save_read_max == 2 * 1024 * 1024 * 1024
+    assert std_s.save_read_max == 256_000_000 && bm.save_read_max == 8 * 1024 * 1024 * 1024
 
     // Flag parsing.
     assert scale_flag_on("1") && scale_flag_on("true") && scale_flag_on("TRUE") && scale_flag_on("yes") && scale_flag_on("on")

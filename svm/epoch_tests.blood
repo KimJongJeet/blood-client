@@ -1,0 +1,107 @@
+namespace svm
+
+// What the engine says of the chain around its blocks: their height, the number of transactions, and that a bank hash is not the chain's.
+
+/// A block with two payments in it, on top of `parent`.
+priv fn paid_block(slot: u64, parent: u64) -> Vec<u8> {
+    let (a, b, before) = (who(41), who(42), synth_key(parent, 0x51))
+    make_pipe_block_frame(slot, parent, 1_800_000_000_000 + slot * 400, synth_key(slot, 0x51), [draft(a, [sending(a, b, 1)], before), draft(a, [sending(a, b, 2)], before)], .None)
+}
+
+/// An engine that has seen the blocks 1001 to 1003.
+priv fn three_blocks() -> Live {
+    let l = calm_live()
+    for slot in 1001u64..1004 { let _ = l.take(paid_block(slot, slot - 1)) }
+    l
+}
+
+priv fn epoch_page(l: Live) -> str { Vec.into_str(l.page(std.bytes.of_str("/market/rpc/epoch")) ?? []) ?? "" }
+
+test "the height of our newest block follows from that of an older one if our blocks lead back to it" {
+    let l = three_blocks()
+    assert !l.epoch_anchored && epoch_page(l).contains("\"blockHeight\":null") && epoch_page(l).contains("\"transactionCount\":null,\"anchored\":false")
+    assert paged(l, "/market/state").contains("\"blockHeight\":null,\"epochAnchored\":false")
+    l.apply_epoch_anchor(1001, 900, 5000)
+    assert l.epoch_anchored && l.block_height == 902 && l.tx_total == 5004
+    let _ = l.take(paid_block(1006, 1003))
+    assert l.block_height == 903 && l.tx_total == 5006
+    assert epoch_page(l).contains("\"blockHeight\":903") && epoch_page(l).contains("\"transactionCount\":5006,\"anchored\":true")
+    assert paged(l, "/market/state").contains("\"blockHeight\":903,\"epochAnchored\":true")
+
+    // The newest block itself, and a server that does not know the number of transactions.
+    l.apply_epoch_anchor(1006, 903, 0)
+    assert l.epoch_anchored && l.block_height == 903 && epoch_page(l).contains("\"transactionCount\":null,\"anchored\":true")
+    let _ = l.take(paid_block(1007, 1006))
+    assert l.block_height == 904 && epoch_page(l).contains("\"transactionCount\":null")
+}
+
+test "after a hole in the blocks the height is unknown, until the server tells of a block behind the hole" {
+    let l = three_blocks()
+    l.apply_epoch_anchor(1003, 902, 5004)
+    assert l.epoch_anchored
+    let _ = l.take(paid_block(1010, 1009))
+    let _ = l.take(paid_block(1011, 1010))
+    assert !l.epoch_anchored && epoch_page(l).contains("\"blockHeight\":null")
+    // Nobody knows how many blocks there were between 1003 and 1009.
+    l.apply_epoch_anchor(1003, 902, 5004)
+    assert !l.epoch_anchored
+    // A block that is not on the way from our newest one back: another one stood there, or none.
+    l.apply_epoch_anchor(1009, 907, 5100)
+    assert l.epoch_anchored && l.block_height == 909
+    let k = three_blocks()
+    let _ = k.take(paid_block(1006, 1003))
+    k.apply_epoch_anchor(1005, 904, 5004)
+    assert !k.epoch_anchored
+}
+
+test "a height that is told of a block before that block has come waits for it" {
+    let l = three_blocks()
+    l.apply_epoch_anchor(1005, 950, 7000)
+    assert !l.epoch_anchored
+    let _ = l.take(paid_block(1004, 1003))
+    assert !l.epoch_anchored
+    let _ = l.take(paid_block(1005, 1004))
+    assert l.epoch_anchored && l.block_height == 950 && l.tx_total == 7000
+    let _ = l.take(paid_block(1006, 1005))
+    assert l.block_height == 951 && l.tx_total == 7002
+    // The chain has gone on without the block that was told of.
+    let k = three_blocks()
+    k.apply_epoch_anchor(1005, 950, 7000)
+    let _ = k.take(paid_block(1006, 1003))
+    assert !k.epoch_anchored && k.epoch_told is .None
+}
+
+test "a slot is not taken for a height" {
+    // What a server said that did not know better, and what was true of that slot at the most.
+    let l = calm_live()
+    l.market.slot = 487_783_907
+    let _ = l.take(paid_block(487_783_908, 487_783_907))
+    l.apply_epoch_anchor(487_783_908, 487_783_882, 7_477_428)
+    assert !l.epoch_anchored && epoch_page(l).contains("\"blockHeight\":null")
+    l.apply_epoch_anchor(487_783_908, 465_782_789, 7_477_428)
+    assert !l.epoch_anchored
+    l.apply_epoch_anchor(487_783_908, 465_782_788, 7_477_428)
+    assert l.epoch_anchored && l.block_height == 465_782_788
+}
+
+test "a bank hash that is not the chain's is told of once, and then every ten minutes at most with the number of blocks" {
+    let l = three_blocks()
+    l.pending_divergence_logs = []
+    l.diverged = 0
+    l.diverged_told = 0
+    let wrong: [u8; 32] = [0xeeu8; 32]
+    assert !l.record_footer_bank_hash(1003, wrong)
+    assert l.pending_divergence_logs.len() == 1
+    let said = l.pending_divergence_logs[0].clone()
+    assert said.starts_with("BANKHASH DIVERGENCE slot=") && said.ends_with(" blocks=1") && !said.contains("keys=[")
+    for _ in 0..2999 {
+        l.market.now += 1
+        let _ = l.record_footer_bank_hash(1003, wrong)
+    }
+    assert l.pending_divergence_logs.len() == 5 && l.pending_divergence_logs[1].ends_with(" blocks=600")
+    // Where everything is replayed, a wrong hash is news: then the accounts are told of too.
+    l.set_full_replay(true)
+    l.market.now += 600
+    let _ = l.record_footer_bank_hash(1003, wrong)
+    assert l.pending_divergence_logs[5].contains("keys=[")
+}

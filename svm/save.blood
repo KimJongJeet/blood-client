@@ -655,8 +655,8 @@ pub fn Store.snapshot_warm(s: Store, max_bytes: u64) -> Vec<u8> {
     let bytes_total: u64 = 16
     for i in 0..s.kept.len() {
         let k: view Kept = s.kept[i]
-        if s.place(k.key) != i { continue }
-        if !is_warm_store_account(k.account) { continue }
+        // Most accounts belong to somebody's wallet. To look each of them up takes a second and a half with four million.
+        if !is_warm_store_account(k.account) || s.place(k.key) != i { continue }
         let rec_len = STORE_ACCOUNT_MIN_BYTES + k.account.data.len()
         if bytes_total + rec_len > max_bytes { break }
         bytes_total += rec_len
@@ -715,63 +715,4 @@ pub fn Store.load_warm(mut s: Store, bytes: [u8]) -> u64 {
         }
     }
     loaded
-}
-
-/// Background snapshot writer backed by a single-slot bounded channel so disk I/O never stalls blocks.
-pub linear struct Saver {
-    jobs: std.sync.Sink<Vec<u8>>
-    thread: std.sys.Thread<()>
-}
-
-priv linear struct SaverDesk {
-    path: str
-    jobs: std.sync.Channel<Vec<u8>>
-}
-
-/// Spawns a dedicated background thread that atomically writes snapshots to `path`.
-pub fn Saver.start(path: str) -> Saver needs { std.sys.Threads, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let jobs = std.sync.Channel.new<Vec<u8>>(1)
-    let to_saver = jobs.sink()
-    match std.sys.Thread.spawn(SaverDesk { path: path.clone(), jobs: move jobs }, std.sys.Thread.Options {}, { move desk => saver_works(move desk) }) {
-        .Ok(thread) => Saver { jobs: move to_saver, thread: move thread },
-        .Err(refused) => {
-            let std.sys.Thread.SpawnError { arg, error } = move refused
-            let SaverDesk { path: _, jobs: line } = move arg
-            std.sync.Channel.release(move line)
-            std.sync.Sink.release(move to_saver)
-            fail error
-        },
-    }
-}
-
-/// Submits snapshot bytes to the background writer without blocking.
-/// Returns `false` if a prior write is still pending and this tick is skipped.
-pub fn Saver.save(s: Saver, move bytes: Vec<u8>) -> bool {
-    match s.jobs.try_send(move bytes) {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-}
-
-/// Closes the writer channel and joins the background thread after any pending write finishes.
-pub fn Saver.dismiss(move s: Saver) {
-    let Saver { jobs, thread } = move s
-    std.sync.Sink.release(move jobs)
-    std.sys.Thread.join(move thread)
-}
-
-priv fn saver_works(move desk: SaverDesk) needs { std.sys.Fs, std.sys.Stdio } {
-    let SaverDesk { path, jobs } = move desk
-    while true {
-        match (try jobs.recv()) {
-            .Ok(bytes) => {
-                match (try std.sys.Fs.write_durable(path, bytes, .Ordered)) {
-                    .Ok(_) => {},
-                    .Err(why) => { std.sys.Stdio.eprintln("snapshot save failed ($path): $why") },
-                }
-            },
-            .Err(_) => break,
-        }
-    }
-    std.sync.Channel.release(move jobs)
 }
