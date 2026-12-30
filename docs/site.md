@@ -77,15 +77,15 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/coins`, `/api/coins/[mint]` | New coins as the node reads them in the blocks, and one of them with the last 60 transactions that name it | 2 s |
 | `/api/market/[...path]` | Prices, volume, trades, holders, pools and candles, from the engine | 2 to 30 s |
 | `/api/candles/[mint]` | The candles of a coin, from the engine | 2 s |
-| `/api/explorer/…` | The explorer's overview, a block, a transaction, an address | 1 to 5 s |
+| `/api/explorer/…` | The explorer's overview, a block with all of its transactions, a transaction, an address | 1 to 60 s, an old block 1 hour |
 | `/api/rpc` | The RPC under the site's own address, with fewer methods | Never |
 | `/api/fees`, `/api/schedule` | What the last blocks paid for priority, and who makes the next ones | 2 s, 10 s |
 | `/api/stream` | Blocks, trades and fees as they come (server-sent events) | Never |
 | `/api/about/[mint]` | Name, picture, description and links of a coin. They are read from the mint's metadata; the file behind it lies where the coin's creator has put it, on IPFS or Arweave as a rule | 1 hour |
 | `/api/coin-image/[mint]` | The picture of a coin, fetched by our server from the address in its metadata | 1 day |
-| `/api/holders/[mint]` | Who holds a coin, a hundred at a time in the order you ask for, and what is known of one of them: what it paid, made and sold, and who sent it its first SOL | 2 s, 15 s |
+| `/api/holders/[mint]` | Who holds a coin, who made the most with it and who came first, a hundred at a time in the order you ask for, and what is known of one of them: what it paid, made and sold, and who sent it its first SOL | 2 s, 15 s |
 | `/api/forensics/[mint]` | Which wallets bought a coin together, which passed it on, and what they still hold | 8 s |
-| `/api/safety/[mint]`, `/api/maker/[wallet]` | What a coin's creator can still change, who holds its liquidity, and what else that wallet has launched | 30 s |
+| `/api/safety/[mint]`, `/api/maker/[wallet]` | How much speaks against buying a coin, from 0 to 100, and what that is; and what else its creator has launched | 30 s |
 | `/api/tokens`, `/api/tokens/[mint]`, `/api/tokens/search` | The tokens of the swap card | 15 to 20 s |
 | `/api/pools`, `/api/pools/[address]` | The pools of our own swap program | 5 s, 1 s |
 | `/api/curve/[mint]`, `/api/launch-curve/[mint]`, `/api/venues/[one]/[other]` | The curve or the pools behind a coin at pump.fun, Raydium and Meteora, with all that the browser needs to work out a swap to the last unit and to build it | 1 s |
@@ -94,7 +94,8 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/send` | Hands a signed transaction to our node. It takes swaps at the programs above, and transfers into and out of the Instant Wallet | Never |
 | `/api/tx/[signature]` | How far a transaction is: not seen yet, in a block with its result still open, gone through, or failed. The last two are only said once our engine has run it or the state has the validators' own result | Never |
 | `/api/coin`, `/api/bank` | The project's own coin | 5 s |
-| `/api/launchpad` | The coins of the launchpad and their prices | 3 s |
+| `/api/launchpad`, `/api/launchpad/pairs`, `/api/launchpad/pairs/[mint]` | The coins of the launchpad and their prices, what a new one can be paired with, and the terms of one pair | 3 s, 30 s, 1 s |
+| `/api/launchpad/rounds/[mint]` | What was burned or paid out of a coin's fees. The service that does it is not in this repository, and without it the answer is empty | 3 to 20 s |
 | `/api/replay` | What the engine is doing | 1 s |
 | `/api/studio/[action]` | The way to the compiler | Never |
 
@@ -102,7 +103,7 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 
 What a swap brings in one of our own pools is worked out in the browser. `lib/curve.ts` has the formulas of `amm/curve.blood`, so a change to one needs the same change in the other.
 
-For coins of pump.fun the site goes to pump.fun's own programs, to the curve or to the pool behind it. [`lib/pump.ts`](../web/src/lib/pump.ts) works out what a swap brings, with every rounding as those programs do it, and [`lib/pump-trade.ts`](../web/src/lib/pump-trade.ts) builds the instruction. Launches at Raydium LaunchLab and Meteora DBC work the same way ([`lib/launch-curves.ts`](../web/src/lib/launch-curves.ts), [`lib/launch-curves-trade.ts`](../web/src/lib/launch-curves-trade.ts)). Any other coin is swapped at Raydium or Meteora: [`lib/venue-read.ts`](../web/src/lib/venue-read.ts) finds the pools and reads them, [`lib/venue.ts`](../web/src/lib/venue.ts) has their formulas, [`lib/venue-trade.ts`](../web/src/lib/venue-trade.ts) the instructions. In Raydium's CLMM and Meteora's DLMM the money lies in steps along the price. There a swap walks from one to the next, and [`lib/venue-walk.ts`](../web/src/lib/venue-walk.ts) walks the same way. [`lib/quote.ts`](../web/src/lib/quote.ts) asks all of them at once, also for a way over SOL or USDC, and takes whoever gives the most. [`lib/carry.ts`](../web/src/lib/carry.ts) puts the two swaps of such a way into one transaction if they fit.
+For coins of pump.fun the site goes to pump.fun's own programs, to the curve or to the pool behind it. [`lib/pump.ts`](../web/src/lib/pump.ts) works out what a swap brings, with every rounding as those programs do it, and [`lib/pump-trade.ts`](../web/src/lib/pump-trade.ts) builds the instruction. A coin there can be paired with another one, and that one with a third: [`lib/pump-way.ts`](../web/src/lib/pump-way.ts) goes all the way from SOL to the coin, or back, in one instruction. Launches at Raydium LaunchLab and Meteora DBC work the same way ([`lib/launch-curves.ts`](../web/src/lib/launch-curves.ts), [`lib/launch-curves-trade.ts`](../web/src/lib/launch-curves-trade.ts)). Any other coin is swapped at Raydium or Meteora: [`lib/venue-read.ts`](../web/src/lib/venue-read.ts) finds the pools and reads them, [`lib/venue.ts`](../web/src/lib/venue.ts) has their formulas, [`lib/venue-trade.ts`](../web/src/lib/venue-trade.ts) the instructions. In Raydium's CLMM and Meteora's DLMM the money lies in steps along the price. There a swap walks from one to the next, and [`lib/venue-walk.ts`](../web/src/lib/venue-walk.ts) walks the same way. [`lib/quote.ts`](../web/src/lib/quote.ts) asks all of them at once, also for a way over SOL or USDC, and takes whoever gives the most. [`lib/carry.ts`](../web/src/lib/carry.ts) puts the two swaps of such a way into one transaction if they fit.
 
 The tests hold these formulas against accounts and results recorded from mainnet, to the last unit.
 
@@ -115,7 +116,8 @@ The drawings are made of large pixels, and nothing in them is smoother than that
 - [`lib/pixels.ts`](../web/src/lib/pixels.ts) has the palette, 14 inks from black over blood to bone, and `Field`, one byte for every pixel. `mix` picks between two neighbouring inks with an ordered 4 by 4 dither. `noise` gives the same number for the same input, so a scene is laid out the same way after every reload.
 - [`lib/use-pixels.ts`](../web/src/lib/use-pixels.ts) paints a field into a canvas that has exactly as many pixels as the field, and CSS stretches it. It only paints while the canvas is on screen, and once a second for readers who ask for less motion.
 - [`lib/shore.ts`](../web/src/lib/shore.ts) is the sea on the front page. What stands still is painted once, and every frame starts from a copy of it. What moves is the network: a drop falls for every block that passed, and a star flares up when its node answers.
-- [`lib/night.ts`](../web/src/lib/night.ts) is the same night behind the title of a page, and behind that of a chapter of the docs.
+- [`lib/night.ts`](../web/src/lib/night.ts) is the same night behind the title of the screener.
+- [`lib/docs/scenes.ts`](../web/src/lib/docs/scenes.ts) gives every chapter of the docs the living picture of what it is about, and [`scripts/docs-stills.mjs`](../web/scripts/docs-stills.mjs) takes the small ones on their cards.
 - [`lib/panorama.ts`](../web/src/lib/panorama.ts) is the night that the large pictures of the other pages begin with. What stands in it is a file of its own for every page: the magnifying glass of `/verify` ([`lib/lens.ts`](../web/src/lib/lens.ts)), the tubes of `/clients` ([`lib/sill.ts`](../web/src/lib/sill.ts)), the scaffold of `/record` ([`lib/scaffold.ts`](../web/src/lib/scaffold.ts)), the shelves of `/source` ([`lib/library.ts`](../web/src/lib/library.ts)).
 - [`lib/rack.ts`](../web/src/lib/rack.ts) is the row of tubes, one for every slot and four to a leader. It fills rectangles with the same inks, straight on its canvas.
 
@@ -152,7 +154,18 @@ The list has a tab with the coins you gave a star. They stay in your browser. It
 
 Every line on the map says why it is there and links the transaction, so that you can look for yourself. The map can be played back from the launch to now. Of a coin that is older than the engine's books the first trades are missing. Then the sums say that they are the least it can be, and the page does not claim that nobody bundled the launch.
 
-[`lib/forensics/lay.ts`](../web/src/lib/forensics/lay.ts) lays the bubbles out, [`paint.ts`](../web/src/lib/forensics/paint.ts) draws them. The trades, the early buyers and the risk read the same picture, so all of the page says the same.
+[`lib/forensics/lay.ts`](../web/src/lib/forensics/lay.ts) lays the bubbles out, [`paint.ts`](../web/src/lib/forensics/paint.ts) draws them. The holders, the traders, the early buyers and the risk read the same picture, so all of the page says the same.
+
+## The risk of a coin
+
+[`lib/risk.ts`](../web/src/lib/risk.ts) says how much speaks against buying a coin now, from 0 to 100. Every thing it finds takes its part of what the others have left, so one that is bad enough is enough. It looks at:
+
+- **the way out:** how much all holders together can get out of its pools, how far it has fallen, and when it was traded last
+- **the launch:** how much of it was bundled, what of that is sold, and what those wallets still hold
+- **the large ones:** what the ten largest wallets, the creator, the early ones and the groups on the map hold
+- **its owner:** whether more can be minted, a wallet be frozen, coins be taken back or the liquidity be pulled, and how many other coins the creator has launched
+
+Beside the number stand the reasons, the heaviest first. If nobody knows what lies in its pools, and nothing else speaks against it, there is no number: what is unknown must not look safe.
 
 ## The screener's own address
 
