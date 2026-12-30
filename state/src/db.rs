@@ -3,7 +3,7 @@ use crate::exact::{
     Layer, Step, Touches, Unfinished, View, TOUCH_KEY_LEN,
 };
 use crate::types::{
-    decode_addr_sig_entry, decode_base58_32, decode_stored_tx,
+    decode_base58_32, decode_stored_tx,
     parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress, StateStats,
     StoredAccount, StoredBlock, StoredTx, ALT_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID,
     SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022,
@@ -37,6 +37,9 @@ use lists::{Index, NewRows};
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
+#[path = "history.rs"]
+mod history;
+pub use history::keep_disk_free;
 #[path = "programs.rs"]
 mod programs;
 pub use programs::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};
@@ -1094,6 +1097,9 @@ fn column_family_options(
         4 * 1024 * 1024
     };
 
+    // Their rows are large, or alike and many: they compress better in larger blocks, and need a smaller index.
+    let is_history = [CF_TXS, CF_ADDR_SIGS].contains(&name);
+
     let make_cf_opts = |wb_size: usize,
                         bloom: bool,
                         prefix32: bool,
@@ -1112,6 +1118,9 @@ fn column_family_options(
 
         let mut block_opts = BlockBasedOptions::default();
         block_opts.set_block_cache(block_cache);
+        if is_history {
+            block_opts.set_block_size(16 * 1024);
+        }
         if hot_point_cf && tuning.pin_index_filter {
             // Pin 100% of SST index + filter blocks permanently in TableReader RAM
             // (`max_open_files = -1`, `max_file_opening_threads = 16`), eliminating
@@ -1151,7 +1160,7 @@ fn column_family_options(
         CF_OWNER_BY_TOKEN => make_cf_opts(secondary_wb, true, false, true, true, DBCompressionType::Lz4),
         CF_BLOCKS => make_cf_opts(secondary_wb, false, false, false, false, DBCompressionType::Zstd),
         CF_TXS => make_cf_opts(primary_wb, true, false, false, false, DBCompressionType::Zstd),
-        CF_ADDR_SIGS => make_cf_opts(secondary_wb, true, true, false, false, DBCompressionType::Lz4),
+        CF_ADDR_SIGS => make_cf_opts(secondary_wb, true, true, false, false, DBCompressionType::Zstd),
         CF_EPOCH_STAKES | CF_PROOFS => {
             make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4)
         }
@@ -1708,6 +1717,8 @@ pub struct StateDb {
     db: Arc<DB>,
     path: PathBuf,
     account_set: fastload::AccountSet,
+    /// Transactions and signature lists, see `history.rs`.
+    history: history::History,
     account_write_lock: Mutex<()>,
     block_write_lock: Mutex<()>,
     proof_write_lock: Mutex<()>,
@@ -1799,12 +1810,14 @@ impl StateDb {
             is_prod,
             tuning,
         };
-        let cf_descriptors = fastload::families_to_open(&db_opts, path)
-            .into_iter()
+        let families = fastload::families_to_open(&db_opts, path);
+        let cf_descriptors = families
+            .iter()
             .map(|name| ColumnFamilyDescriptor::new(name, cf_options.of(name)));
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)
             .with_context(|| format!("failed to open rocksdb at {}", path.display()))?;
+        let history = history::History::open(&db, cf_options.clone(), &families)?;
         let account_set = fastload::AccountSet::open(&db, cf_options)?;
 
         let (first_proof_slot, latest_proof_slot, proofs_count) = count_block_proofs(&db)?;
@@ -1885,6 +1898,7 @@ impl StateDb {
             db: Arc::new(db),
             path: path.to_path_buf(),
             account_set,
+            history,
             account_write_lock: Mutex::new(()),
             block_write_lock: Mutex::new(()),
             proof_write_lock: Mutex::new(()),
@@ -2033,23 +2047,19 @@ impl StateDb {
             return Ok(0);
         }
 
-        let cf_txs = self.cf(CF_TXS)?;
-        let cf_addr_sigs = self.cf(CF_ADDR_SIGS)?;
         let _guard = self
             .block_write_lock
             .lock()
             .map_err(|_| anyhow!("state db block write lock poisoned"))?;
 
-        let raw_txs = self
-            .db
-            .multi_get_cf(pending_sigs.iter().map(|s| (&cf_txs, s.as_slice())));
+        let raw_txs = self.tx_rows(&pending_sigs)?;
 
         let mut batch = WriteBatch::default();
         let mut reindexed_txs = 0usize;
         let mut still_pending: Vec<([u8; 32], [u8; 64])> = Vec::new();
 
         for (sig, res) in pending_sigs.into_iter().zip(raw_txs.into_iter()) {
-            let Some(raw) = res? else {
+            let Some(raw) = res else {
                 continue;
             };
             let Ok(tx) = decode_stored_tx(&raw) else {
@@ -2071,6 +2081,10 @@ impl StateDb {
             if indexed_keys.is_empty() {
                 continue;
             }
+            let Some(shelf) = self.shelf_for(tx.slot)? else {
+                continue;
+            };
+            let [_, cf_addr_sigs] = self.families_of(&shelf)?;
             let sig_entry = AddrSigEntry {
                 signature: tx.signature,
                 slot: tx.slot,
@@ -3631,16 +3645,7 @@ impl StateDb {
 
         for (idx, tx) in txs.iter().enumerate() {
             let encoded_tx = bincode::serialize(tx).context("failed to encode StoredTx")?;
-            let sig_entry = AddrSigEntry {
-                signature: tx.signature,
-                slot: tx.slot,
-                tx_index: tx.tx_index,
-                block_time: tx.block_time,
-                err: tx.err.clone(),
-                exec_verified: tx.exec_verified,
-            };
-            let encoded_addr_sig =
-                bincode::serialize(&sig_entry).context("failed to encode AddrSigEntry")?;
+            let encoded_addr_sig = history::list_row(block, idx, tx)?;
 
             let extra = indexed_keys_per_tx
                 .get(idx)
@@ -3670,8 +3675,6 @@ impl StateDb {
         }
 
         let cf_blocks = self.cf(CF_BLOCKS)?;
-        let cf_txs = self.cf(CF_TXS)?;
-        let cf_addr_sigs = self.cf(CF_ADDR_SIGS)?;
         let cf_meta = self.cf(CF_META)?;
 
         let slot_key = block.slot.to_be_bytes();
@@ -3681,6 +3684,10 @@ impl StateDb {
             .lock()
             .map_err(|_| anyhow!("state db block write lock poisoned"))?;
 
+        let Some(mut shelf) = self.shelf_for(block.slot)? else {
+            return Ok(());
+        };
+        let [cf_txs, cf_addr_sigs] = self.families_of(&shelf)?;
         let block_existed = self.db.get_cf(&cf_blocks, slot_key)?.is_some();
 
         let mut batch = WriteBatch::default();
@@ -3721,6 +3728,8 @@ impl StateDb {
         batch.put_cf(&cf_meta, META_SIGS_COUNT, new_sigs.to_le_bytes());
         self.add_to_chain(&mut batch, block)?;
         self.add_known_results(&mut batch, block, txs)?;
+        let added = if block_existed { [0; 3] } else { [1, prepared.len() as u64, total_sigs] };
+        self.add_to_volumes(&mut batch, &mut shelf, added)?;
         if let Some(touches) = touches {
             batch.put_cf(
                 &self.cf(CF_DIRTY_SLOTS)?,
@@ -3731,6 +3740,7 @@ impl StateDb {
 
         self.db.write(batch)?;
 
+        self.shelve(shelf);
         if let Some(touches) = touches {
             self.exact.touch.record(touches);
         }
@@ -3757,8 +3767,7 @@ impl StateDb {
 
     /// Reads a stored transaction by 64-byte signature, with its result if that is known.
     pub fn get_tx(&self, sig: &[u8; 64]) -> Result<Option<StoredTx>> {
-        let cf = self.cf(CF_TXS)?;
-        match self.db.get_cf(&cf, sig)? {
+        match self.tx_row(sig)? {
             Some(raw) => {
                 let mut tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
                 (tx.exec_verified, tx.err) = self.results().of(tx.slot, tx.tx_index)?;
@@ -3776,14 +3785,10 @@ impl StateDb {
         if sigs.is_empty() {
             return Ok(Vec::new());
         }
-        let cf = self.cf(CF_TXS)?;
-        let results = self
-            .db
-            .multi_get_cf(sigs.iter().map(|s| (&cf, s.as_slice())));
         let mut out = Vec::with_capacity(sigs.len());
         let mut endings = self.results();
-        for res in results {
-            match res? {
+        for row in self.tx_rows(sigs)? {
+            match row {
                 Some(raw) => {
                     let tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
                     let (verified, err) = endings.of(tx.slot, tx.tx_index)?;
@@ -3804,93 +3809,6 @@ impl StateDb {
         until: Option<&[u8; 64]>,
     ) -> Result<Vec<AddrSigEntry>> {
         self.signatures_for_address_up_to(u64::MAX, addr, limit, before, until)
-    }
-
-    /// The same without the ones after slot `newest`.
-    pub fn signatures_for_address_up_to(
-        &self,
-        newest: u64,
-        addr: &[u8; 32],
-        limit: usize,
-        before: Option<&[u8; 64]>,
-        until: Option<&[u8; 64]>,
-    ) -> Result<Vec<AddrSigEntry>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let cf = self.cf(CF_ADDR_SIGS)?;
-
-        // The list is ordered by slot and place, so that it can be entered right behind `before`. A transaction
-        // that is not in `txs` is in no list either.
-        let mut seek_key = addr_sig_key(addr, newest, u32::MAX);
-        if let Some(before_sig) = before {
-            let Some(tx) = self.get_tx(before_sig)? else {
-                return Ok(Vec::new());
-            };
-            seek_key = seek_key.max(addr_sig_key(addr, tx.slot, tx.tx_index));
-        }
-
-        // Optional slot/tx_index stop bound when `until` exists in `txs`.
-        let until_pos: Option<(u64, u32)> = match until {
-            Some(until_sig) => self.get_tx(until_sig)?.map(|tx| (tx.slot, tx.tx_index)),
-            None => None,
-        };
-
-        let mut ropts = ReadOptions::default();
-        ropts.set_prefix_same_as_start(true);
-        ropts.set_iterate_lower_bound(addr.to_vec());
-        if let Some(upper) = next_prefix_32(addr) {
-            ropts.set_iterate_upper_bound(upper.to_vec());
-        }
-
-        let iter = self.db.iterator_cf_opt(
-            &cf,
-            ropts,
-            IteratorMode::From(&seek_key, Direction::Forward),
-        );
-
-        let mut out = Vec::with_capacity(limit.min(128));
-        let mut results = self.results();
-        // The slot that was looked at last, and whether its block is still part of the chain.
-        let mut looked_at = (u64::MAX, false);
-
-        for item in iter {
-            let (k, v) = item?;
-            if k.len() != 44 || &k[0..32] != addr {
-                break;
-            }
-            let mut entry = decode_addr_sig_entry(&v).context("failed to decode AddrSigEntry")?;
-
-            if before.is_some_and(|before| entry.signature == *before) {
-                continue;
-            }
-            if looked_at.0 != entry.slot {
-                looked_at = (entry.slot, self.chain_block(entry.slot)?.is_some());
-            }
-            if !looked_at.1 {
-                continue;
-            }
-
-            if let Some(until_sig) = until {
-                if entry.signature == *until_sig {
-                    break;
-                }
-                if let Some((u_slot, u_idx)) = until_pos {
-                    if (entry.slot, entry.tx_index) <= (u_slot, u_idx) {
-                        break;
-                    }
-                }
-            }
-
-            (entry.exec_verified, entry.err) = results.of(entry.slot, entry.tx_index)?;
-            out.push(entry);
-            if out.len() >= limit {
-                break;
-            }
-        }
-
-        Ok(out)
     }
 
     /// Records all writable keys modified in `slot` while a snapshot is loading so they can be reconciled later.
@@ -5387,7 +5305,8 @@ impl StateDb {
     /// gigabytes of it on one thread, and answers nobody before that is done. Returns how many families had some.
     pub fn flush_memtables(&self) -> Result<usize> {
         let mut flushed = 0;
-        for cf in ALL_CFS.into_iter().chain(fastload::second_names()).filter_map(|name| self.db.cf_handle(name)) {
+        let names = ALL_CFS.into_iter().chain(fastload::second_names()).map(String::from);
+        for cf in names.chain(self.history.families()).filter_map(|name| self.db.cf_handle(&name)) {
             let number = |property| self.db.property_int_value_cf(&cf, property);
             if number(NUM_ENTRIES_ACTIVE_MEM_TABLE)? > Some(0) || number(NUM_IMMUTABLE_MEM_TABLE)? > Some(0) {
                 self.db.flush_cf(&cf)?;

@@ -403,6 +403,9 @@ async fn async_main() -> Result<()> {
         Arc::clone(&shutdown_flag),
     ));
 
+    // The oldest transactions make room for new ones when the disk gets full.
+    let history_handle = tokio::spawn(db::keep_disk_free(Arc::clone(&db), Arc::clone(&shutdown_flag)));
+
     // Puts the newest incremental snapshots of the peers on top, again and again, so the accounts stay exact.
     let heal_handle = heal::HealConfig::from_env(&db, &prophet_snapshot_config)
         .map(|config| tokio::spawn(heal::run(Arc::clone(&db), Arc::clone(&hub), config)));
@@ -581,6 +584,7 @@ async fn async_main() -> Result<()> {
     spec_handle.abort();
     height_handle.abort();
     results_handle.abort();
+    history_handle.abort();
     if let Some(heal_handle) = heal_handle {
         heal_handle.abort();
         let _ = heal_handle.await;

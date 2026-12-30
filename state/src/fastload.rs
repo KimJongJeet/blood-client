@@ -1948,9 +1948,10 @@ pub(super) struct CfOptions {
 }
 
 impl CfOptions {
-    /// Options of the column family `name`, whichever set it belongs to.
+    /// Options of the column family `name`, whichever set or volume it belongs to.
     pub(super) fn of(&self, name: &str) -> Options {
         let name = name.strip_suffix("~2").unwrap_or(name);
+        let name = name.split_once('@').map_or(name, |(kind, _)| kind);
         column_family_options(name, &self.block_cache, self.is_prod, self.tuning)
     }
 }
@@ -1968,9 +1969,9 @@ pub(super) fn second_names() -> impl Iterator<Item = &'static str> {
 }
 
 /// Names of the column families to open: what the store has, or all of them if it is new.
-pub(super) fn families_to_open(db_opts: &Options, path: &Path) -> Vec<&'static str> {
-    let there = DB::list_cf(db_opts, path).unwrap_or_default();
-    let there = |name: &str| there.iter().any(|t| t == name);
+pub(super) fn families_to_open(db_opts: &Options, path: &Path) -> Vec<String> {
+    let all = DB::list_cf(db_opts, path).unwrap_or_default();
+    let there = |name: &str| all.iter().any(|t| t == name);
     let second_only = |name: &str| {
         LOADED_CFS
             .iter()
@@ -1980,6 +1981,8 @@ pub(super) fn families_to_open(db_opts: &Options, path: &Path) -> Vec<&'static s
         .into_iter()
         .filter(|name| !second_only(name))
         .chain(LOADED_CFS.iter().map(|&(_, second)| second).filter(|name| there(name)))
+        .chain(all.iter().map(String::as_str).filter(|name| history::is_of_volume(name)))
+        .map(String::from)
         .collect()
 }
 

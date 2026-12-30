@@ -737,6 +737,19 @@ impl StateDb {
         self.edit_chain(batch, |edit| edit.add(block.slot, row))
     }
 
+    /// Forgets every block before `first`. The block write lock is held.
+    pub(super) fn cut_chain(&self, batch: &mut WriteBatch, first: u64) -> Result<()> {
+        let left = self.read_chain(|chain| match chain.row(first)? {
+            Some(_) => Ok(Some(first)),
+            None => Ok(chain.above(first)?.map(|(slot, _)| slot)),
+        })?;
+        batch.delete_range_cf(&self.cf(CF_META)?, key(ROW_PREFIX, 0), key(ROW_PREFIX, first));
+        let mut rows = self.chain.0.write();
+        rows.near = rows.near.split_off(&first);
+        rows.first = left;
+        Ok(())
+    }
+
     fn edit_chain(
         &self,
         batch: &mut WriteBatch,

@@ -224,6 +224,11 @@ impl StateDb {
         self.put_results(batch, block.slot, &Row::new(blockhash, &endings))
     }
 
+    pub(super) fn forget_results_before(&self, batch: &mut WriteBatch, first: u64) -> Result<()> {
+        batch.delete_range_cf(&self.cf(CF_META)?, key(ROW_PREFIX, 0), key(ROW_PREFIX, first));
+        Ok(())
+    }
+
     fn put_results(&self, batch: &mut WriteBatch, slot: u64, row: &Row) -> Result<()> {
         let raw = bincode::serialize(row).context("failed to encode the results of a block")?;
         batch.put_cf(&self.cf(CF_META)?, key(ROW_PREFIX, slot), raw);
