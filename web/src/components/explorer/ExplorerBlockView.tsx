@@ -189,13 +189,13 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
             ? block.lateMs !== null
               ? `${count(block.lateMs)} ms`
               : "Verified"
-            : "RPC",
+            : "Blood State",
         sub:
           verifiedParts.length > 0
             ? verifiedParts.join(" · ")
             : block.source === "blood"
               ? "Verified from shreds"
-              : "Historical fallback",
+              : "Indexed block",
         tone: block.source === "blood" ? "text-up" : "text-white/75",
       },
       {
@@ -258,7 +258,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               </h1>
               {block && (
                 <span className="font-mono text-[12px] text-white/45">
-                  {block.source === "blood" ? "Blood node · local P2P" : "Historical RPC fallback"}
+                  {block.source === "blood" ? "Blood node · local P2P" : "Blood State NVMe"}
                 </span>
               )}
             </div>
@@ -510,6 +510,7 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
   const isSpoof = tx.masked > 0;
   const amountText = formatTxAmount(tx);
   const feeText = formatLamportsSol(tx.fee);
+  const txStatus = tx.status ?? (tx.ok === true ? "ok" : tx.ok === false ? "failed" : "unknown");
 
   return (
     <li
@@ -528,7 +529,12 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
             >
               {short(tx.sig, 6)}
             </Link>
-            {!tx.ok && <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>}
+            {txStatus === "failed" && (
+              <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>
+            )}
+            {txStatus === "unknown" && (
+              <span className="shrink-0 font-mono text-[12px] text-white/45">Unverified</span>
+            )}
           </div>
           <span className="shrink-0 font-mono text-[12.5px] font-semibold tabular-nums text-bone">
             {amountText}
@@ -579,7 +585,12 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
         >
           {short(tx.sig, 8)}
         </Link>
-        {!tx.ok && <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>}
+        {txStatus === "failed" && (
+          <span className="shrink-0 font-mono text-[12px] font-semibold text-down">Failed</span>
+        )}
+        {txStatus === "unknown" && (
+          <span className="shrink-0 font-mono text-[12px] text-white/45">Unverified</span>
+        )}
       </div>
 
       {/* Desktop Col 2: Kind */}

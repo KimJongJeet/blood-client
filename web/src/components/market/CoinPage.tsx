@@ -237,7 +237,11 @@ function useMintPushStream(
         });
       }
 
-      const ok = payload.ok !== false && payload.ok !== 0;
+      const ok =
+        (payload.ok === true || payload.ok === 1) &&
+        payload.status !== "unknown" &&
+        payload.status !== "failed" &&
+        payload.execVerified !== false;
       const kind = payload.kind;
       const signer =
         typeof payload.signer === "string" && PUSH_ADDRESS_RE.test(payload.signer)

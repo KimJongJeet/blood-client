@@ -10,6 +10,7 @@ import { MASK_KIND, ORIGIN, toMaskKindCode, toOriginCode } from "./trade-origin.
 export type { FunderKind, NodeSafety };
 
 export type ExplorerQueryKind = "slot" | "tx" | "address" | "search";
+export type ExplorerTxStatus = "ok" | "failed" | "unknown";
 
 const SLOT_RE = /^\d{1,12}$/;
 const TX_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
@@ -161,7 +162,9 @@ export interface ExplorerTxSummary {
   sig: string;
   slot: number | null;
   at: number | null;
-  ok: boolean;
+  ok: boolean | null;
+  status: ExplorerTxStatus;
+  execVerified?: boolean;
   kind: "buy" | "sell" | "create" | "funding" | "transfer" | "other";
   signer: string | null;
   mint: string | null;
@@ -230,7 +233,9 @@ export interface ExplorerTxDetailData {
   sig: string;
   slot: number | null;
   at: number | null;
-  ok: boolean;
+  ok: boolean | null;
+  status: ExplorerTxStatus;
+  execVerified?: boolean;
   err: string | null;
   source: "blood" | "blood+rpc" | "rpc";
   kind: ExplorerTxSummary["kind"];
@@ -313,7 +318,9 @@ export interface ExplorerNvmeSignature {
   slot: number;
   /** Unix timestamp in seconds (null if unavailable). */
   blockTime: number | null;
-  ok: boolean;
+  ok: boolean | null;
+  status: ExplorerTxStatus;
+  execVerified: boolean;
   err: string | null;
 }
 
@@ -1023,11 +1030,108 @@ function parseSvmBlockRow(
   };
 }
 
+function resolveTupleTxStatus(rawVal: unknown): {
+  ok: boolean | null;
+  status: ExplorerTxStatus;
+  execVerified: boolean;
+} {
+  if (rawVal === 1 || rawVal === true) {
+    return { ok: true, status: "ok", execVerified: true };
+  }
+  if (rawVal === 0 || rawVal === false) {
+    return { ok: false, status: "failed", execVerified: true };
+  }
+  return { ok: null, status: "unknown", execVerified: false };
+}
+
+function isExplicitlyUnverifiedRecord(obj: Raw, parent?: Raw): boolean {
+  if (
+    obj.execVerified === false ||
+    obj.exec_verified === false ||
+    obj.bloodUnverified === true ||
+    obj.unverified === true ||
+    obj.status === "unknown" ||
+    obj.status === "unverified" ||
+    ("meta" in obj && obj.meta === null)
+  ) {
+    return true;
+  }
+  if (
+    parent &&
+    (parent.execVerified === false ||
+      parent.exec_verified === false ||
+      parent.bloodUnverified === true ||
+      parent.unverified === true ||
+      parent.status === "unknown" ||
+      parent.status === "unverified" ||
+      ("meta" in parent && parent.meta === null))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveSvmObjectStatus(
+  obj: Raw,
+  parent?: Raw,
+): { ok: boolean | null; status: ExplorerTxStatus; execVerified: boolean; err: string | null } {
+  if (isExplicitlyUnverifiedRecord(obj, parent)) {
+    return { ok: null, status: "unknown", execVerified: false, err: null };
+  }
+  const hasErr = obj.err !== null && obj.err !== undefined && obj.err !== "";
+  const errText = hasErr ? formatStateErr(obj.err) : null;
+  const explicitVerified =
+    obj.execVerified === true ||
+    obj.exec_verified === true ||
+    parent?.execVerified === true ||
+    parent?.exec_verified === true;
+  if (explicitVerified) {
+    if (hasErr || obj.ok === false || obj.ok === 0) {
+      return { ok: false, status: "failed", execVerified: true, err: errText };
+    }
+    return { ok: true, status: "ok", execVerified: true, err: null };
+  }
+  if (hasErr || obj.ok === false || obj.ok === 0) {
+    return { ok: false, status: "failed", execVerified: true, err: errText };
+  }
+  if (obj.ok === true || obj.ok === 1) {
+    return { ok: true, status: "ok", execVerified: true, err: null };
+  }
+  return { ok: null, status: "unknown", execVerified: false, err: null };
+}
+
+function resolveStateStatus(obj: Raw): {
+  ok: boolean | null;
+  status: ExplorerTxStatus;
+  execVerified: boolean;
+  err: string | null;
+} {
+  if (isExplicitlyUnverifiedRecord(obj)) {
+    return { ok: null, status: "unknown", execVerified: false, err: null };
+  }
+  const explicitVerified = obj.execVerified === true || obj.exec_verified === true;
+  if (!explicitVerified) {
+    return { ok: null, status: "unknown", execVerified: false, err: null };
+  }
+  const hasErr = obj.err !== null && obj.err !== undefined && obj.err !== "";
+  if (hasErr || obj.ok === false || obj.ok === 0) {
+    return {
+      ok: false,
+      status: "failed",
+      execVerified: true,
+      err: hasErr ? formatStateErr(obj.err) : null,
+    };
+  }
+  return { ok: true, status: "ok", execVerified: true, err: null };
+}
+
 function parseSvmTxSummary(entry: unknown, defaultSlot: number | null = null, defaultAt: number | null = null): ExplorerTxSummary | null {
   let sig: string | null = null;
   let slot: number | null = defaultSlot;
   let at: number | null = defaultAt;
-  let ok = true;
+  let ok: boolean | null = null;
+  let status: ExplorerTxStatus = "unknown";
+  let execVerified = false;
   let kind: ExplorerTxSummary["kind"] = "other";
   let signer: string | null = null;
   let mint: string | null = null;
@@ -1045,7 +1149,10 @@ function parseSvmTxSummary(entry: unknown, defaultSlot: number | null = null, de
     sig = isSig(entry[0]) ? entry[0] : null;
     slot = positiveInt(entry[1]) ?? defaultSlot;
     at = toUnixMs(entry[2]) ?? defaultAt;
-    ok = entry[3] !== 0 && entry[3] !== false;
+    const resolved = resolveTupleTxStatus(entry[3]);
+    ok = resolved.ok;
+    status = resolved.status;
+    execVerified = resolved.execVerified;
     kind = coerceTxKind(entry[4]);
     signer = isNonSystemAddress(entry[5]) ? entry[5] : null;
     mint = isNonSystemAddress(entry[6]) ? entry[6] : null;
@@ -1063,7 +1170,10 @@ function parseSvmTxSummary(entry: unknown, defaultSlot: number | null = null, de
     sig = isSig(rawSig) ? rawSig : null;
     slot = positiveInt(obj.slot) ?? defaultSlot;
     at = toUnixMs(obj.at ?? obj.blockTime) ?? defaultAt;
-    ok = obj.ok !== false && obj.ok !== 0 && !obj.err;
+    const resolved = resolveSvmObjectStatus(obj);
+    ok = resolved.ok;
+    status = resolved.status;
+    execVerified = resolved.execVerified;
     kind = coerceTxKind(obj.kind);
     signer = isNonSystemAddress(obj.signer ?? obj.trader ?? obj.wallet)
       ? ((obj.signer ?? obj.trader ?? obj.wallet) as string)
@@ -1085,6 +1195,8 @@ function parseSvmTxSummary(entry: unknown, defaultSlot: number | null = null, de
     slot,
     at,
     ok,
+    status,
+    execVerified,
     kind,
     signer,
     mint,
@@ -1438,14 +1550,28 @@ export function parseRpcTx(sig: string, rpcTx: unknown): ExplorerTxDetailData | 
   const raw = record(rpcTx);
   if (!raw.transaction && !raw.meta && positiveInt(raw.slot) === null) return null;
 
-  const meta = record(raw.meta);
+  const hasMetaObject = raw.meta !== null && typeof raw.meta === "object" && !Array.isArray(raw.meta);
+  const meta = hasMetaObject ? (raw.meta as Raw) : {};
   const message = record(record(raw.transaction).message);
   const slot = positiveInt(raw.slot);
   const at = toUnixMs(raw.blockTime);
-  const ok = meta.err === null || meta.err === undefined;
+
+  let ok: boolean | null = null;
+  let status: ExplorerTxStatus = "unknown";
+  let execVerified = false;
   let err: string | null = null;
-  if (!ok) {
-    err = typeof meta.err === "string" ? cleanText(meta.err, 240) : cleanText(JSON.stringify(meta.err), 240);
+
+  if (!isExplicitlyUnverifiedRecord(raw) && hasMetaObject && "err" in meta) {
+    if (meta.err === null) {
+      ok = true;
+      status = "ok";
+      execVerified = true;
+    } else if (meta.err !== undefined) {
+      ok = false;
+      status = "failed";
+      execVerified = true;
+      err = typeof meta.err === "string" ? cleanText(meta.err, 240) : cleanText(JSON.stringify(meta.err), 240);
+    }
   }
 
   const { keys, signers } = extractRpcAccountKeys(raw);
@@ -1660,6 +1786,8 @@ export function parseRpcTx(sig: string, rpcTx: unknown): ExplorerTxDetailData | 
     slot,
     at,
     ok,
+    status,
+    execVerified,
     err,
     source: "rpc",
     kind,
@@ -1746,7 +1874,7 @@ export function parseRpcBlock(
     const detail = parseRpcTx(sig, { ...txObj, slot, blockTime: raw.blockTime });
     if (!detail) continue;
 
-    if (detail.ok) passed += 1;
+    if (detail.ok === true) passed += 1;
     if (detail.kind === "create") births += 1;
     else if (detail.kind === "buy" || detail.kind === "sell") swaps += 1;
     else if (detail.kind === "funding") fundings += 1;
@@ -1756,6 +1884,8 @@ export function parseRpcBlock(
       slot,
       at,
       ok: detail.ok,
+      status: detail.status,
+      execVerified: detail.execVerified,
       kind: detail.kind,
       signer: detail.signer,
       mint: detail.mint,
@@ -1856,8 +1986,11 @@ export function parseSvmTx(svmJson: unknown): ExplorerTxDetailData | null {
   const rawSig = raw.sig ?? raw.signature ?? page.sig;
   if (!isSig(rawSig)) return null;
 
-  const err = cleanText(raw.err, 240);
-  const ok = raw.ok !== false && raw.ok !== 0 && !err;
+  const resolvedStatus = resolveSvmObjectStatus(raw, page);
+  const ok = resolvedStatus.ok;
+  const status = resolvedStatus.status;
+  const execVerified = resolvedStatus.execVerified;
+  const err = resolvedStatus.err;
   const program = isAddress(raw.program) ? raw.program : null;
   const programName = cleanText(raw.programName ?? raw.program_name, 48) ?? (program ? programLabel(program) : null);
   const funder = isNonSystemAddress(raw.funder) ? raw.funder : null;
@@ -1869,6 +2002,8 @@ export function parseSvmTx(svmJson: unknown): ExplorerTxDetailData | null {
     slot: positiveInt(raw.slot ?? page.slot),
     at: toUnixMs(raw.at ?? page.at),
     ok,
+    status,
+    execVerified,
     err,
     source: "blood",
     kind: coerceTxKind(raw.kind),
@@ -1942,8 +2077,27 @@ export function mergeTxDetail(
   const funder = b.funder ?? r.funder;
   const funderLabel =
     b.funderLabel ?? r.funderLabel ?? (funder ? (KNOWN_FUNDERS.get(funder)?.label ?? null) : null);
-  const err = r.err ?? b.err;
-  const ok = err ? false : b.ok && r.ok;
+  const bStatus: ExplorerTxStatus = b.status ?? (b.ok === true ? "ok" : b.ok === false ? "failed" : "unknown");
+  const rStatus: ExplorerTxStatus = r.status ?? (r.ok === true ? "ok" : r.ok === false ? "failed" : "unknown");
+  const bVerified = b.execVerified ?? bStatus !== "unknown";
+  const rVerified = r.execVerified ?? rStatus !== "unknown";
+
+  let status: ExplorerTxStatus = "unknown";
+  let ok: boolean | null = null;
+  let execVerified = false;
+  let err: string | null = null;
+
+  if ((rVerified && rStatus === "failed") || (bVerified && bStatus === "failed")) {
+    status = "failed";
+    ok = false;
+    execVerified = true;
+    err = (rVerified ? r.err : null) ?? (bVerified ? b.err : null) ?? r.err ?? b.err;
+  } else if ((rVerified && rStatus === "ok") || (bVerified && bStatus === "ok")) {
+    status = "ok";
+    ok = true;
+    execVerified = true;
+    err = null;
+  }
   const source: ExplorerTxDetailData["source"] =
     b.source === "blood" && r.source === "blood"
       ? "blood"
@@ -1964,6 +2118,8 @@ export function mergeTxDetail(
     slot: b.slot ?? r.slot,
     at: b.at ?? r.at,
     ok,
+    status,
+    execVerified,
     err,
     source,
     kind: b.kind !== "other" ? b.kind : r.kind,
@@ -2631,13 +2787,15 @@ export function parseStateAddressSignatures(raw: unknown): ParsedStateAddressSig
     if (itemSlot === null) continue;
     seen.add(rawSig);
 
-    const hasErr = item.err !== null && item.err !== undefined;
+    const resolved = resolveStateStatus(item);
     signatures.push({
       signature: rawSig,
       slot: itemSlot,
       blockTime: toUnixSec(item.blockTime ?? item.block_time),
-      ok: !hasErr,
-      err: hasErr ? formatStateErr(item.err) : null,
+      ok: resolved.ok,
+      status: resolved.status,
+      execVerified: resolved.execVerified,
+      err: resolved.err,
     });
   }
 
@@ -3086,7 +3244,9 @@ export function parseStateBlockDetail(
 
   for (const entry of list(obj.signatures)) {
     let sig: string | null = null;
-    let ok = true;
+    let ok: boolean | null = null;
+    let status: ExplorerTxStatus = "unknown";
+    let execVerified = false;
     let signer: string | null = null;
     let fee: number | null = null;
     let itemAt = at;
@@ -3097,7 +3257,10 @@ export function parseStateBlockDetail(
       const item = record(entry);
       const rawSig = item.signature ?? item.sig;
       sig = isSig(rawSig) ? rawSig : null;
-      ok = item.ok !== false && item.ok !== 0 && (item.err === null || item.err === undefined);
+      const resolved = resolveStateStatus(item);
+      ok = resolved.ok;
+      status = resolved.status;
+      execVerified = resolved.execVerified;
       signer = isNonSystemAddress(item.signer) ? item.signer : null;
       fee = nonNegIntOrNull(item.fee);
       itemAt = toUnixMs(item.blockTime ?? item.block_time ?? item.at) ?? at;
@@ -3113,6 +3276,8 @@ export function parseStateBlockDetail(
         slot,
         at: itemAt,
         ok,
+        status,
+        execVerified,
         kind: "other",
         signer,
         mint: null,
@@ -3183,9 +3348,11 @@ export function parseStateTxDetail(sig: string, stateJson: unknown): ExplorerTxD
   const slot = positiveInt(obj.slot);
   if (slot === null) return null;
 
-  const hasErr = obj.err !== null && obj.err !== undefined;
-  const ok = !hasErr && obj.ok !== false && obj.ok !== 0;
-  const err = hasErr ? formatStateErr(obj.err) : null;
+  const resolvedStatus = resolveStateStatus(obj);
+  const ok = resolvedStatus.ok;
+  const status = resolvedStatus.status;
+  const execVerified = resolvedStatus.execVerified;
+  const err = resolvedStatus.err;
   const at = toUnixMs(obj.blockTime ?? obj.block_time ?? obj.at);
   const fee = nonNegIntOrNull(obj.fee);
   const units = nonNegIntOrNull(obj.units ?? obj.unitsConsumed ?? obj.units_consumed ?? obj.cu);
@@ -3282,6 +3449,8 @@ export function parseStateTxDetail(sig: string, stateJson: unknown): ExplorerTxD
     slot,
     at,
     ok,
+    status,
+    execVerified,
     err,
     source: "blood",
     kind,

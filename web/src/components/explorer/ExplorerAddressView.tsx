@@ -129,14 +129,9 @@ function entityKindLabel(kind: ExplorerAddressData["labelKind"]): string | null 
 }
 
 function sourceLabel(data: ExplorerAddressData): string {
-  if (data.rpcCalls === 0) {
-    if (data.dataSource === "mixed") return "Blood SVM + State NVMe · 0 external RPC";
-    if (data.dataSource === "blood-state") return "Blood State NVMe · 0 external RPC";
-    return "Blood SVM · 0 external RPC";
-  }
-  if (data.source === "blood") return "Blood SVM · local";
-  if (data.source === "blood+rpc") return "Blood SVM + RPC fallback";
-  return "RPC Fallback";
+  if (data.dataSource === "mixed") return "Blood SVM + State NVMe";
+  if (data.dataSource === "blood-state") return "Blood State NVMe";
+  return "Blood SVM · local";
 }
 
 function pickInitialTab(data: ExplorerAddressData): AddressTab {
@@ -481,7 +476,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
         <ExplorerSection title="Address Lookup Unavailable">
           <ExplorerEmpty
             title="Could not load address intelligence"
-            detail={error ?? "Blood SVM and fallback RPC did not return data for this address."}
+            detail={error ?? "Blood SVM and Blood State did not return data for this address."}
             action={
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -1769,11 +1764,15 @@ function AddressNvmeSignaturesTable({
                     {formatRelativeAge(ms, now)}
                   </td>
                   <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[12px] font-semibold">
-                    {sig.ok ? (
+                    {sig.status === "ok" || (sig.status === undefined && sig.ok === true) ? (
                       <span className="text-up">OK</span>
-                    ) : (
+                    ) : sig.status === "failed" || (sig.status === undefined && sig.ok === false) ? (
                       <span title={sig.err ?? "Transaction failed"} className="text-down">
                         Error
+                      </span>
+                    ) : (
+                      <span title="Execution status not verified" className="text-white/50">
+                        Unverified
                       </span>
                     )}
                   </td>

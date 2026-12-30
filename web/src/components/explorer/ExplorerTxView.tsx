@@ -72,9 +72,8 @@ function formatRelativeAge(ms: number | null | undefined, now: number | null): s
 }
 
 function sourceLabel(source: ExplorerTxDetailData["source"]): string {
-  if (source === "blood") return "Blood SVM / NVMe · 0 external RPC";
-  if (source === "blood+rpc") return "Blood SVM + RPC fallback";
-  return "RPC Fallback";
+  if (source === "blood") return "Blood SVM / NVMe";
+  return "Blood State";
 }
 
 function logLineTone(line: string): string {
@@ -113,7 +112,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         if (!res.ok) {
           let message =
             res.status === 404
-              ? "Transaction not found in Blood SVM's live window or Solana RPC."
+              ? "Transaction not found in Blood SVM or Blood State."
               : `Unable to load transaction (${res.status}).`;
           try {
             const body = (await res.json()) as { error?: string };
@@ -288,7 +287,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         <ExplorerSection title="Transaction Not Available">
           <ExplorerEmpty
             title="Transaction could not be loaded"
-            detail={error ?? "This signature was not found in Blood SVM or Solana RPC."}
+            detail={error ?? "This signature was not found in Blood SVM or Blood State."}
             action={
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -313,6 +312,8 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
   const decoyMeta = terminalMeta(data.masked);
   const hasSolChanges = data.solChanges.length > 0;
   const hasTokenChanges = data.tokenChanges.length > 0;
+  const txStatus =
+    data.status ?? (data.ok === true ? "ok" : data.ok === false ? "failed" : "unknown");
 
   return (
     <ExplorerShell section="Transaction">
@@ -320,18 +321,21 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         {/* Transaction Header Card */}
         <section className="rounded-[14px] border border-white/10 bg-panel p-4 sm:p-5">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]">
-            <span
-              className={`inline-flex items-center gap-1.5 font-semibold ${
-                data.ok ? "text-up" : "text-down"
-              }`}
-            >
-              {data.ok ? (
+            {txStatus === "ok" ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-up">
                 <CheckCircle size={16} weight="bold" aria-hidden />
-              ) : (
+                <span>Confirmed</span>
+              </span>
+            ) : txStatus === "failed" ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-down">
                 <XCircle size={16} weight="bold" aria-hidden />
-              )}
-              <span>{data.ok ? "Confirmed" : "Failed"}</span>
-            </span>
+                <span>Failed</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-white/60">
+                <span>Unverified</span>
+              </span>
+            )}
 
             <span aria-hidden className="text-white/25">
               ·
@@ -361,7 +365,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
             </Link>
           </div>
 
-          {!data.ok && data.err && (
+          {txStatus === "failed" && data.err && (
             <div className="mt-3 rounded-[8px] border border-down/30 bg-down/[0.08] px-3 py-2 font-mono text-[12px] text-down break-all">
               {data.err}
             </div>
@@ -489,7 +493,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         )}
 
         {/* SOL Balance Changes & Token Balance Changes */}
-        {hasSolChanges || hasTokenChanges ? (
+        {(hasSolChanges || hasTokenChanges) && (
           <div className={`grid gap-4 ${hasSolChanges && hasTokenChanges ? "lg:grid-cols-2" : "grid-cols-1"}`}>
             {hasSolChanges && (
               <ExplorerSection
@@ -509,53 +513,31 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
               </ExplorerSection>
             )}
           </div>
-        ) : (
-          <ExplorerSection title="Balance Changes">
-            <ExplorerEmpty
-              title="Detailed balance deltas unavailable"
-              detail={
-                data.source === "blood"
-                  ? "Served directly from Blood SVM / NVMe local state; RPC balance traces are fetched only on fallback or ?full=1."
-                  : "No non-zero SOL or SPL token balance changes were reported for this transaction."
-              }
-            />
-          </ExplorerSection>
         )}
 
         {/* Instructions */}
-        <ExplorerSection
-          title="Instructions"
-          right={
-            <span className="font-mono text-[12px] tabular-nums">
-              {count(data.instructions.length > 0 ? data.instructions.length : (data.ixCount ?? 0))}
-            </span>
-          }
-        >
-          {data.instructions.length > 0 ? (
+        {data.instructions.length > 0 && (
+          <ExplorerSection
+            title="Instructions"
+            right={
+              <span className="font-mono text-[12px] tabular-nums">
+                {count(data.instructions.length)}
+              </span>
+            }
+          >
             <ol className="divide-y divide-white/[0.06]">
               {data.instructions.map((ix, idx) => (
                 <InstructionRow key={`${ix.program}-${idx}`} index={idx + 1} ix={ix} />
               ))}
             </ol>
-          ) : (
-            <ExplorerEmpty
-              title="Instruction trace unavailable"
-              detail={
-                data.ixCount != null
-                  ? `Blood SVM recorded ${count(data.ixCount)} top-level ${
-                      data.ixCount === 1 ? "instruction" : "instructions"
-                    }; parsed instruction accounts require RPC enrichment.`
-                  : "No parsed instructions were returned for this transaction."
-              }
-            />
-          )}
-        </ExplorerSection>
+          </ExplorerSection>
+        )}
 
         {/* Collapsible Program Logs */}
-        <ExplorerSection
-          title="Program Logs"
-          right={
-            data.logs.length > 0 ? (
+        {data.logs.length > 0 && (
+          <ExplorerSection
+            title="Program Logs"
+            right={
               <div className="flex items-center gap-2">
                 <CopyHashButton value={data.logs.join("\n")} label="Copy logs" size={12} />
                 <button
@@ -575,42 +557,35 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
                   />
                 </button>
               </div>
+            }
+          >
+            {logsOpen ? (
+              <div className="max-h-[460px] overflow-auto bg-[#09090b] p-3.5 font-mono text-[12px] leading-relaxed [scrollbar-width:thin]">
+                <ol className="space-y-0.5">
+                  {data.logs.map((line, idx) => (
+                    <li key={idx} className="grid grid-cols-[2.25rem_minmax(0,1fr)] gap-2">
+                      <span className="select-none text-right tabular-nums text-white/25">{idx + 1}</span>
+                      <span className={`break-all whitespace-pre-wrap ${logLineTone(line)}`}>{line}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
             ) : (
-              <span className="font-mono text-[12px] text-white/40">0 lines</span>
-            )
-          }
-        >
-          {data.logs.length === 0 ? (
-            <ExplorerEmpty
-              title="No program logs captured"
-              detail="Execution log lines appear when RPC returns full transaction metadata."
-            />
-          ) : logsOpen ? (
-            <div className="max-h-[460px] overflow-auto bg-[#09090b] p-3.5 font-mono text-[12px] leading-relaxed [scrollbar-width:thin]">
-              <ol className="space-y-0.5">
-                {data.logs.map((line, idx) => (
-                  <li key={idx} className="grid grid-cols-[2.25rem_minmax(0,1fr)] gap-2">
-                    <span className="select-none text-right tabular-nums text-white/25">{idx + 1}</span>
-                    <span className={`break-all whitespace-pre-wrap ${logLineTone(line)}`}>{line}</span>
-                  </li>
-                ))}
-              </ol>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-3 bg-[#09090b] px-4 py-3 text-[12.5px] text-white/50">
-              <span className="truncate font-mono text-[12px] text-white/55">
-                {data.logs[0]}
-              </span>
-              <button
-                type="button"
-                onClick={() => setLogsOpen(true)}
-                className="shrink-0 font-medium text-accent transition-colors hover:text-white"
-              >
-                Expand {count(data.logs.length)} lines
-              </button>
-            </div>
-          )}
-        </ExplorerSection>
+              <div className="flex items-center justify-between gap-3 bg-[#09090b] px-4 py-3 text-[12.5px] text-white/50">
+                <span className="truncate font-mono text-[12px] text-white/55">
+                  {data.logs[0]}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLogsOpen(true)}
+                  className="shrink-0 font-medium text-accent transition-colors hover:text-white"
+                >
+                  Expand {count(data.logs.length)} lines
+                </button>
+              </div>
+            )}
+          </ExplorerSection>
+        )}
       </div>
     </ExplorerShell>
   );

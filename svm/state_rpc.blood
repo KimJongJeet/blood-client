@@ -639,8 +639,19 @@ priv fn rpc_path_wants_tokens(path: [u8]) -> bool {
     false
 }
 
-/// Routes all `/market/rpc/...` endpoints.
+/// Routes all `/market/rpc/...` endpoints with an explicit `bank_hash_verified` gate (fail-closed when false).
+pub fn Market.page_rpc_verified(m: Market, store: Store, path: [u8], bank_hash_verified: bool) -> Option<Vec<u8>> {
+    let parts = page_parts(path)
+    if parts.len() < 3 || !parts[0].view_of().eq(b"market") || !parts[1].view_of().eq(b"rpc") { return .None }
+    m.page_rpc_inner(store, parts, path, bank_hash_verified)
+}
+
+/// Routes all `/market/rpc/...` endpoints (defaults fail-closed with `bank_hash_verified = false`).
 pub fn Market.page_rpc(m: Market, store: Store, parts: [Vec<u8>], path: [u8]) -> Option<Vec<u8>> {
+    m.page_rpc_inner(store, parts, path, false)
+}
+
+priv fn Market.page_rpc_inner(m: Market, store: Store, parts: [Vec<u8>], path: [u8], bank_hash_verified: bool) -> Option<Vec<u8>> {
     if parts.len() < 3 { return .None }
     let sub: [u8] = parts[2]
     if sub.eq(b"fees") {
@@ -657,11 +668,11 @@ pub fn Market.page_rpc(m: Market, store: Store, parts: [Vec<u8>], path: [u8]) ->
     if parts.len() < 4 { return .None }
     if sub.eq(b"account") {
         let addr = page_key(parts[3])?
-        return .Some(m.page_rpc_account(store, addr))
+        return .Some(m.page_rpc_account(store, addr, bank_hash_verified))
     }
     if sub.eq(b"balance") {
         let addr = page_key(parts[3])?
-        return .Some(m.page_rpc_balance(store, addr, rpc_path_wants_tokens(path)))
+        return .Some(m.page_rpc_balance(store, addr, rpc_path_wants_tokens(path), bank_hash_verified))
     }
     if sub.eq(b"tokens") {
         let owner = page_key(parts[3])?
@@ -779,24 +790,28 @@ priv fn Market.page_rpc_fees(m: Market, account: Option<Key>) -> Vec<u8> {
 }
 
 /// Emits one account payload object for an unknown/unparseable key.
-priv fn rpc_push_unknown_account(mut out: std.bytes.Bytes, slot: u64) {
+priv fn rpc_push_unknown_account(mut out: std.bytes.Bytes, slot: u64, bank_hash_verified: bool) {
     out.push_str("{\"slot\":")
     out.push_u64(slot)
-    out.push_str(",\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}")
+    out.push_str(",\"known\":false,\"sure\":false,\"bankHashVerified\":")
+    exp_push_bool(mut out, bank_hash_verified)
+    out.push_str(",\"stale\":false,\"changedSlot\":0,\"account\":null}")
 }
 
 /// Emits one local SVM account payload JSON object for a pre-resolved store slot `place` at `slot`.
-/// Known zero-lamport accounts emit `"account":null`; oversized accounts (> `store.rpc_data_max` or exceeding
-/// `batch_budget` when non-zero) emit `"sure":false,"truncated":true,"account":null`; guessed accounts emit `"sure":false,"stale":true`.
-priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, place: u64, batch_budget: u64) {
+/// Strict verification invariant: `"sure":true` and `"bankHashVerified":true` are emitted ONLY when
+/// `bank_hash_verified` is true (the block's computed `bank_hash` matched `BlockFooterV1.bank_hash` with zero
+/// gaps and zero unknown transactions) AND the account is non-stale, non-guessed, and non-truncated.
+/// Whenever `!bank_hash_verified`, `"sure":false` AND `"bankHashVerified":false` are ALWAYS emitted.
+priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, place: u64, batch_budget: u64, bank_hash_verified: bool) {
     if place == NO_PLACE {
-        rpc_push_unknown_account(mut out, slot)
+        rpc_push_unknown_account(mut out, slot, bank_hash_verified)
         return
     }
 
     let k: view Kept = store.kept[place]
     let a: view Account = k.account
-    let sure = !k.stale && !k.guessed
+    let sure = bank_hash_verified && !k.stale && !k.guessed
     let stale = k.stale || k.guessed
 
     out.push_str("{\"slot\":")
@@ -805,6 +820,8 @@ priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, p
     if a.lamports == 0 {
         out.push_str(",\"known\":true,\"sure\":")
         exp_push_bool(mut out, sure)
+        out.push_str(",\"bankHashVerified\":")
+        exp_push_bool(mut out, bank_hash_verified)
         out.push_str(",\"stale\":")
         exp_push_bool(mut out, stale)
         out.push_str(",\"changedSlot\":")
@@ -816,7 +833,9 @@ priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, p
     let est_b64 = (a.data.len() + 2) / 3 * 4
     let over_batch = batch_budget > 0 && out.len() + est_b64 + 512 > batch_budget
     if a.data.len() > store.rpc_data_max || over_batch {
-        out.push_str(",\"known\":true,\"sure\":false,\"stale\":")
+        out.push_str(",\"known\":true,\"sure\":false,\"bankHashVerified\":")
+        exp_push_bool(mut out, bank_hash_verified)
+        out.push_str(",\"stale\":")
         exp_push_bool(mut out, stale)
         out.push_str(",\"truncated\":true,\"changedSlot\":")
         out.push_u64(k.changed)
@@ -826,6 +845,8 @@ priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, p
 
     out.push_str(",\"known\":true,\"sure\":")
     exp_push_bool(mut out, sure)
+    out.push_str(",\"bankHashVerified\":")
+    exp_push_bool(mut out, bank_hash_verified)
     out.push_str(",\"stale\":")
     exp_push_bool(mut out, stale)
     out.push_str(",\"changedSlot\":")
@@ -844,12 +865,12 @@ priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, p
 }
 
 /// Emits one local SVM account payload JSON object at `slot` using a single `store.place(addr)` lookup.
-priv fn rpc_push_account_object(mut out: std.bytes.Bytes, store: Store, slot: u64, addr: Key, batch_budget: u64) {
-    rpc_push_account_at(mut out, store, slot, store.place(addr), batch_budget)
+priv fn rpc_push_account_object(mut out: std.bytes.Bytes, store: Store, slot: u64, addr: Key, batch_budget: u64, bank_hash_verified: bool) {
+    rpc_push_account_at(mut out, store, slot, store.place(addr), batch_budget, bank_hash_verified)
 }
 
 /// `GET /market/rpc/account/<ADDRESS>`.
-priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
+priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key, bank_hash_verified: bool) -> Vec<u8> {
     let place = store.place(addr)
     let cap: u64 = 256
     if place != NO_PLACE {
@@ -859,12 +880,12 @@ priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
         }
     }
     let out = std.bytes.Bytes.with_capacity(cap)
-    rpc_push_account_at(mut out, store, m.slot, place, 0)
+    rpc_push_account_at(mut out, store, m.slot, place, 0, bank_hash_verified)
     out.into_vec()
 }
 
 /// `GET /market/rpc/balance/<ADDRESS>` (O(1) by default with `"trackedTokens":0`; pass `?tokens=1` to scan `m.coins`).
-priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key, include_tokens: bool) -> Vec<u8> {
+priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key, include_tokens: bool, bank_hash_verified: bool) -> Vec<u8> {
     let place = store.place(addr)
     let known = place != NO_PLACE
     let sure = false
@@ -873,7 +894,7 @@ priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key, include_toke
     let changed_slot: u64 = 0
     if known {
         let k: view Kept = store.kept[place]
-        sure = !k.stale && !k.guessed
+        sure = bank_hash_verified && !k.stale && !k.guessed
         stale = k.stale || k.guessed
         lamports = k.account.lamports
         changed_slot = k.changed
@@ -889,13 +910,15 @@ priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key, include_toke
         }
     }
 
-    let out = std.bytes.Bytes.with_capacity(192)
+    let out = std.bytes.Bytes.with_capacity(224)
     out.push_str("{\"slot\":")
     out.push_u64(m.slot)
     out.push_str(",\"known\":")
     exp_push_bool(mut out, known)
     out.push_str(",\"sure\":")
     exp_push_bool(mut out, sure)
+    out.push_str(",\"bankHashVerified\":")
+    exp_push_bool(mut out, bank_hash_verified)
     out.push_str(",\"stale\":")
     exp_push_bool(mut out, stale)
     out.push_str(",\"lamports\":")
@@ -1594,11 +1617,13 @@ priv fn rpc_parse_simulate_bundle_body(body: [u8]) -> Result<Vec<Vec<u8>>, str> 
 }
 
 /// `POST /market/rpc/accounts`: atomic single-slot batch lookup for up to 100 base58 pubkeys
-/// separated by `\n`, `\r`, `,`, or space.
-pub fn page_rpc_accounts_batch(store: Store, slot: u64, body: [u8]) -> Vec<u8> {
+/// separated by `\n`, `\r`, `,`, or space, gated strictly on `bank_hash_verified`.
+pub fn page_rpc_accounts_batch_verified(store: Store, slot: u64, body: [u8], bank_hash_verified: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4_096)
     out.push_str("{\"slot\":")
     out.push_u64(slot)
+    out.push_str(",\"bankHashVerified\":")
+    exp_push_bool(mut out, bank_hash_verified)
     out.push_str(",\"accounts\":[")
 
     let i: u64 = 0
@@ -1610,14 +1635,19 @@ pub fn page_rpc_accounts_batch(store: Store, slot: u64, body: [u8]) -> Vec<u8> {
         while i < body.len() && !rpc_is_sep(body[i]) { i += 1 }
         if count > 0 { out.push_byte(',') }
         match page_key(body[start..i]) {
-            .Some(addr) => rpc_push_account_object(mut out, store, slot, addr, RPC_BATCH_RESPONSE_MAX),
-            .None => rpc_push_unknown_account(mut out, slot),
+            .Some(addr) => rpc_push_account_object(mut out, store, slot, addr, RPC_BATCH_RESPONSE_MAX, bank_hash_verified),
+            .None => rpc_push_unknown_account(mut out, slot, bank_hash_verified),
         }
         count += 1
     }
 
     out.push_str("]}")
     out.into_vec()
+}
+
+/// `POST /market/rpc/accounts` fail-closed wrapper (`bank_hash_verified = false`).
+pub fn page_rpc_accounts_batch(store: Store, slot: u64, body: [u8]) -> Vec<u8> {
+    page_rpc_accounts_batch_verified(store, slot, body, false)
 }
 
 /// `POST /market/rpc/statuses`: batch confirmation lookup for up to 256 base58 signatures in `m.explorer`.

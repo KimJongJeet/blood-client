@@ -20,6 +20,7 @@ priv struct RpcAccountResp {
     slot: u64
     known: bool
     sure: bool
+    bankHashVerified: bool = false
     stale: bool
     truncated: bool = false
     changedSlot: u64
@@ -29,6 +30,7 @@ priv struct RpcAccountResp {
 @derive(std.Json)
 priv struct RpcAccountsBatchResp {
     slot: u64
+    bankHashVerified: bool = false
     accounts: Vec<RpcAccountResp>
 }
 
@@ -121,6 +123,7 @@ priv struct RpcBalanceResp {
     slot: u64
     known: bool
     sure: bool
+    bankHashVerified: bool = false
     stale: bool
     lamports: u64
     changedSlot: u64
@@ -294,10 +297,20 @@ test "rpc account and balance endpoints return base64 state, null closed account
     ])
     l.market.hold([Holding { account: synth_key(32, 0xa2), mint: m3, owner: wallet, before: 1_000_000, after: 0 }])
 
+    // 0. Before bank_hash verification, even fresh accounts MUST emit sure=false and bankHashVerified=false!
+    let unv_acc = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(paged(l, "/market/rpc/account/${wallet.text()}")))?
+    assert unv_acc.known && !unv_acc.sure && !unv_acc.bankHashVerified && !unv_acc.stale
+    let unv_bal = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(paged(l, "/market/rpc/balance/${wallet.text()}")))?
+    assert unv_bal.known && !unv_bal.sure && !unv_bal.bankHashVerified && !unv_bal.stale
+
+    // Mark bank_hash verified to test account/balance payload rules under verified consensus state.
+    l.bank.bank_hash_verified = true
+    l.bank.tracker.bank_hash_verified = true
+
     // 1. Known non-stale account with exact base64 roundtrip.
     let acc_json = paged(l, "/market/rpc/account/${wallet.text()}")
     let acc = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(acc_json))?
-    assert acc.slot == 910_000 && acc.known && acc.sure && !acc.stale && !acc.truncated && acc.changedSlot == 909_500
+    assert acc.slot == 910_000 && acc.known && acc.sure && acc.bankHashVerified && !acc.stale && !acc.truncated && acc.changedSlot == 909_500
     let .Some(body) = acc.account else { assert false; return }
     assert body.lamports == 4_567_890_123 && body.owner == PUMP.text() && !body.executable && body.space == 9
     let .Some(b64) = body.dataBase64 else { assert false; return }
@@ -391,6 +404,13 @@ test "page_rpc_balance skips O(N) coin scan by default and supports ?tokens=1 op
     l.market.births(l.bank.store, births)
     l.market.hold(holds)
     assert l.market.coins.len() == 64
+
+    // Unverified default fails closed with sure=false, bankHashVerified=false.
+    let unv_resp = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(paged(l, "/market/rpc/balance/${wallet.text()}")))?
+    assert unv_resp.known && !unv_resp.sure && !unv_resp.bankHashVerified
+
+    l.bank.bank_hash_verified = true
+    l.bank.tracker.bank_hash_verified = true
 
     // Default and non-opt-in query strings skip the coin scan and emit trackedTokens: 0 with full backwards-compatible JSON schema.
     for path in [
@@ -1099,11 +1119,18 @@ test "page_rpc_accounts_batch and page_rpc_statuses_batch serve atomic batches w
     l.bank.store.put_at(k_huge, Account { owner: THIRD_LOADER, lamports: 50_000_000, data: Vec.filled<u8>(530_000, 0xaa), executable: true }, 959_910)
 
     let batch_req = "${k_ok.text()},${k_empty.text()} ${k_stale.text()}\r\n${k_guess.text()}\n${k_huge.text()}, ${k_unk.text()} invalid-key\n"
-    let batch_json = page_rpc_accounts_batch(l.bank.store, 960_000, std.bytes.of_str(batch_req))
+    // Fail-closed default wrapper emits sure=false & bankHashVerified=false for every item.
+    let unv_batch = std.json.decode_bytes<RpcAccountsBatchResp>(page_rpc_accounts_batch(l.bank.store, 960_000, std.bytes.of_str(batch_req)))?
+    assert !unv_batch.bankHashVerified && unv_batch.accounts.len() == 7
+    assert unv_batch.accounts[0].known && !unv_batch.accounts[0].sure && !unv_batch.accounts[0].bankHashVerified
+    assert unv_batch.accounts[1].known && !unv_batch.accounts[1].sure && !unv_batch.accounts[1].bankHashVerified
+
+    // Verified bank_hash batch emits sure=true & bankHashVerified=true ONLY for valid non-stale non-guessed non-truncated accounts.
+    let batch_json = page_rpc_accounts_batch_verified(l.bank.store, 960_000, std.bytes.of_str(batch_req), true)
     let batch = std.json.decode_bytes<RpcAccountsBatchResp>(batch_json)?
-    assert batch.slot == 960_000 && batch.accounts.len() == 7
-    assert batch.accounts[0].known && batch.accounts[0].sure && !batch.accounts[0].stale && batch.accounts[0].account is .Some(_)
-    assert batch.accounts[1].known && batch.accounts[1].sure && !batch.accounts[1].stale && batch.accounts[1].account is .None
+    assert batch.slot == 960_000 && batch.bankHashVerified && batch.accounts.len() == 7
+    assert batch.accounts[0].known && batch.accounts[0].sure && batch.accounts[0].bankHashVerified && !batch.accounts[0].stale && batch.accounts[0].account is .Some(_)
+    assert batch.accounts[1].known && batch.accounts[1].sure && batch.accounts[1].bankHashVerified && !batch.accounts[1].stale && batch.accounts[1].account is .None
     assert batch.accounts[2].known && !batch.accounts[2].sure && batch.accounts[2].stale
     assert batch.accounts[3].known && !batch.accounts[3].sure && batch.accounts[3].stale
     assert batch.accounts[4].known && !batch.accounts[4].sure && batch.accounts[4].truncated && batch.accounts[4].account is .None
@@ -1451,4 +1478,75 @@ test "page_rpc_simulate_bundle parses binary wire payloads, emits exact JSON con
         assert inner_resp.results[0].innerInstructions.len() > 0 && inner_resp.results[0].innerInstructions[0].index == 0
     }
     assert l.bank.store.balance(alice) == 5_000_000_000 && !l.bank.store.knows(purse)
+}
+
+test "TDD-2a: unverified SVM never emits sure:true and emits bankHashVerified:false across account, balance, and batch RPC" {
+    let l = calm_live()
+    l.market.slot = 970_000
+    let w = synth_key(1, 0xe1)
+    let w2 = synth_key(3, 0xe1)
+    let closed_w = synth_key(2, 0xe1)
+    let stale_w = synth_key(4, 0xe1)
+    l.bank.store.put(RENT, Account { owner: SYSVAR, lamports: SOL, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    l.bank.store.put(SCHEDULE, Account { owner: SYSVAR, lamports: SOL, data: encode_epoch_schedule(EpochSchedule.mainnet()), executable: false })
+    l.bank.store.put(CLOCK, Account { owner: SYSVAR, lamports: SOL, data: encode_clock(ClockSysvar { slot: 970_000, epoch_start_timestamp: 1_800_000_000, epoch: 6, leader_schedule_epoch: 7, unix_timestamp: 1_800_000_000 }), executable: false })
+    l.bank.store.put_at(w, Account { owner: SYSTEM, lamports: 5_000_000_000, data: [], executable: false }, 969_999)
+    l.bank.store.put_at(w2, Account { owner: SYSTEM, lamports: 2_000_000_000, data: [], executable: false }, 969_999)
+    l.bank.store.put_empty_at(closed_w, 969_999)
+    l.bank.store.put_at(stale_w, Account { owner: SYSTEM, lamports: 1_000_000_000, data: [], executable: false }, 969_999)
+    l.bank.store.spoil(stale_w)
+    l.bank.store.read_sysvars()
+
+    // 1. Without a verified bank_hash match, every account/balance/batch RPC MUST emit sure:false AND bankHashVerified:false.
+    assert !l.is_bank_hash_verified()
+    let .Some(acc_f) = l.take(rpc_query_frame(1, "/market/rpc/account/${w.text()}")) else { assert false; return }
+    let acc_str = Vec.into_str(acc_f.view_of()[13..].to_vec()) ?? ""
+    assert acc_str.contains("\"sure\":false") && acc_str.contains("\"bankHashVerified\":false")
+
+    let .Some(closed_f) = l.take(rpc_query_frame(2, "/market/rpc/account/${closed_w.text()}")) else { assert false; return }
+    let closed_str = Vec.into_str(closed_f.view_of()[13..].to_vec()) ?? ""
+    assert closed_str.contains("\"sure\":false") && closed_str.contains("\"bankHashVerified\":false")
+
+    let .Some(bal_f) = l.take(rpc_query_frame(3, "/market/rpc/balance/${w.text()}")) else { assert false; return }
+    let bal_str = Vec.into_str(bal_f.view_of()[13..].to_vec()) ?? ""
+    assert bal_str.contains("\"sure\":false") && bal_str.contains("\"bankHashVerified\":false")
+
+    let .Some(batch_f) = l.take(rpc_post_frame(4, "/market/rpc/accounts", std.bytes.of_str("${w.text()}\n${closed_w.text()}"))) else { assert false; return }
+    let batch_str = Vec.into_str(batch_f.view_of()[13..].to_vec()) ?? ""
+    assert !batch_str.contains("\"sure\":true") && batch_str.contains("\"bankHashVerified\":false")
+
+    // 2. After a real block executes cleanly and its computed bank_hash matches BlockFooterV1.bank_hash:
+    let tx_ok = build_system_tx([w], [w2], [(0, 1, sys_transfer_data(500_000_000))])
+    let blk1 = exp_test_block_frame(970_001, 970_000, 1_800_000_400_000, 5, synth_key(50, 0xe1), [tx_ok])
+    assert l.take(blk1) is .None
+    // Still false before matching footer arrives!
+    assert !l.is_bank_hash_verified()
+    let computed = l.bank.tracker.last_computed_bank_hash
+    assert l.record_footer_bank_hash(970_001, computed)
+    assert l.is_bank_hash_verified()
+
+    // Now fresh accounts emit sure:true AND bankHashVerified:true, while stale accounts STILL emit sure:false!
+    let .Some(acc_ok) = l.take(rpc_query_frame(5, "/market/rpc/account/${w.text()}")) else { assert false; return }
+    let acc_ok_resp = std.json.decode_bytes<RpcAccountResp>(acc_ok.view_of()[13..].to_vec())?
+    assert acc_ok_resp.known && acc_ok_resp.sure && acc_ok_resp.bankHashVerified && !acc_ok_resp.stale
+
+    let .Some(bal_ok) = l.take(rpc_query_frame(6, "/market/rpc/balance/${w.text()}")) else { assert false; return }
+    let bal_ok_resp = std.json.decode_bytes<RpcBalanceResp>(bal_ok.view_of()[13..].to_vec())?
+    assert bal_ok_resp.known && bal_ok_resp.sure && bal_ok_resp.bankHashVerified && !bal_ok_resp.stale
+
+    let .Some(stale_ok) = l.take(rpc_query_frame(7, "/market/rpc/account/${stale_w.text()}")) else { assert false; return }
+    let stale_ok_resp = std.json.decode_bytes<RpcAccountResp>(stale_ok.view_of()[13..].to_vec())?
+    assert stale_ok_resp.known && !stale_ok_resp.sure && stale_ok_resp.bankHashVerified && stale_ok_resp.stale
+
+    let .Some(batch_ok) = l.take(rpc_post_frame(8, "/market/rpc/accounts", std.bytes.of_str("${w.text()}\n${stale_w.text()}"))) else { assert false; return }
+    let batch_ok_resp = std.json.decode_bytes<RpcAccountsBatchResp>(batch_ok.view_of()[13..].to_vec())?
+    assert batch_ok_resp.bankHashVerified && batch_ok_resp.accounts[0].sure && !batch_ok_resp.accounts[1].sure
+
+    // 3. As soon as a subsequent block arrives with a mismatched footer (or without a verified footer), fail closed immediately!
+    let blk2 = exp_test_block_frame(970_002, 970_001, 1_800_000_800_000, 5, synth_key(51, 0xe1), [])
+    assert l.take(blk2) is .None
+    assert !l.is_bank_hash_verified()
+    let .Some(acc_after) = l.take(rpc_query_frame(9, "/market/rpc/account/${w.text()}")) else { assert false; return }
+    let acc_after_resp = std.json.decode_bytes<RpcAccountResp>(acc_after.view_of()[13..].to_vec())?
+    assert acc_after_resp.known && !acc_after_resp.sure && !acc_after_resp.bankHashVerified
 }

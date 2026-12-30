@@ -17,11 +17,12 @@ export interface Sent {
 
 /** What this site's server says about it. */
 export interface Look {
-  status: "pending" | "done" | "failed";
+  status: "pending" | "done" | "failed" | "unknown";
   error?: string;
-  /** The block it is in, as the RPC server has it. */
+  /** The block it is in, as our node has it. */
   slot?: number;
   node: Sent | null;
+  unverified?: boolean;
 }
 
 /** Who sent it, and what the RPC server has against it, if it would not. */

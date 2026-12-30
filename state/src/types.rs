@@ -498,7 +498,7 @@ impl<'de> Deserialize<'de> for StoredTx {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AddrSigEntry {
     #[serde(with = "serde_sig64")]
     pub signature: [u8; 64],
@@ -506,6 +506,246 @@ pub struct AddrSigEntry {
     pub tx_index: u32,
     pub block_time: i64,
     pub err: Option<String>,
+    #[serde(default)]
+    pub exec_verified: bool,
+}
+
+/// Legacy V1 layout of [`AddrSigEntry`] (without trailing `exec_verified` flag) used for
+/// strict exact-length backwards-compatible binary decoding of existing `CF_ADDR_SIGS` rows.
+#[derive(Deserialize)]
+struct AddrSigEntryV1 {
+    #[serde(with = "serde_sig64")]
+    signature: [u8; 64],
+    slot: u64,
+    tx_index: u32,
+    block_time: i64,
+    err: Option<String>,
+}
+
+impl From<AddrSigEntryV1> for AddrSigEntry {
+    fn from(v1: AddrSigEntryV1) -> Self {
+        Self {
+            signature: v1.signature,
+            slot: v1.slot,
+            tx_index: v1.tx_index,
+            block_time: v1.block_time,
+            err: v1.err,
+            exec_verified: false,
+        }
+    }
+}
+
+/// Decodes a bincode-serialized [`AddrSigEntry`] from `CF_ADDR_SIGS`, returning `(entry, is_legacy_v1)`.
+///
+/// Current V2 rows include a trailing `exec_verified: bool` byte (`is_legacy_v1 = false`).
+/// Legacy V1 rows lacking the trailing byte decode cleanly with `exec_verified = false` and
+/// `is_legacy_v1 = true` only when the byte length matches V1 exactly (rejecting invalid bool bytes).
+pub fn decode_addr_sig_entry_with_legacy_flag(
+    raw: &[u8],
+) -> Result<(AddrSigEntry, bool), bincode::Error> {
+    #[derive(Deserialize)]
+    struct AddrSigEntryV2Exact {
+        #[serde(with = "serde_sig64")]
+        signature: [u8; 64],
+        slot: u64,
+        tx_index: u32,
+        block_time: i64,
+        err: Option<String>,
+        exec_verified: bool,
+    }
+
+    match bincode::deserialize::<AddrSigEntryV2Exact>(raw) {
+        Ok(v2) => Ok((
+            AddrSigEntry {
+                signature: v2.signature,
+                slot: v2.slot,
+                tx_index: v2.tx_index,
+                block_time: v2.block_time,
+                err: v2.err,
+                exec_verified: v2.exec_verified,
+            },
+            false,
+        )),
+        Err(v2_err) => {
+            if let Ok(v1) = bincode::deserialize::<AddrSigEntryV1>(raw) {
+                let candidate = AddrSigEntry::from(v1);
+                let expected_v1_len = bincode::serialized_size(&candidate)
+                    .ok()
+                    .and_then(|n| n.checked_sub(1));
+                if expected_v1_len == Some(raw.len() as u64) {
+                    return Ok((candidate, true));
+                }
+            }
+            Err(v2_err)
+        }
+    }
+}
+
+/// Decodes a bincode-serialized [`AddrSigEntry`] from `CF_ADDR_SIGS`, supporting both current V2
+/// rows (with trailing `exec_verified: bool`) and legacy V1 rows (decoding with `exec_verified = false`).
+#[allow(dead_code)]
+pub fn decode_addr_sig_entry(raw: &[u8]) -> Result<AddrSigEntry, bincode::Error> {
+    decode_addr_sig_entry_with_legacy_flag(raw).map(|(entry, _)| entry)
+}
+
+impl<'de> Deserialize<'de> for AddrSigEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Signature,
+            Slot,
+            TxIndex,
+            BlockTime,
+            Err,
+            ExecVerified,
+        }
+
+        struct Sig64Wrapper([u8; 64]);
+
+        impl<'de> Deserialize<'de> for Sig64Wrapper {
+            fn deserialize<D2>(d: D2) -> Result<Self, D2::Error>
+            where
+                D2: serde::Deserializer<'de>,
+            {
+                serde_sig64::deserialize(d).map(Sig64Wrapper)
+            }
+        }
+
+        struct AddrSigEntryVisitor;
+
+        impl<'de> Visitor<'de> for AddrSigEntryVisitor {
+            type Value = AddrSigEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct AddrSigEntry")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let signature = seq
+                    .next_element::<Sig64Wrapper>()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?
+                    .0;
+                let slot = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let tx_index = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                let block_time = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+                let err = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(4, &self))?;
+                // Backwards compatibility for legacy 5-field bincode rows lacking trailing `exec_verified`.
+                let exec_verified = match seq.next_element::<bool>() {
+                    Ok(Some(v)) => v,
+                    Ok(None) => false,
+                    Err(e) => {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        if msg.contains("unexpected end of file")
+                            || msg.contains("failed to fill whole buffer")
+                            || msg.contains("eof")
+                        {
+                            false
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                Ok(AddrSigEntry {
+                    signature,
+                    slot,
+                    tx_index,
+                    block_time,
+                    err,
+                    exec_verified,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut signature = None;
+                let mut slot = None;
+                let mut tx_index = None;
+                let mut block_time = None;
+                let mut err = None;
+                let mut exec_verified = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Signature => {
+                            if signature.is_some() {
+                                return Err(de::Error::duplicate_field("signature"));
+                            }
+                            signature = Some(map.next_value::<Sig64Wrapper>()?.0);
+                        }
+                        Field::Slot => {
+                            if slot.is_some() {
+                                return Err(de::Error::duplicate_field("slot"));
+                            }
+                            slot = Some(map.next_value()?);
+                        }
+                        Field::TxIndex => {
+                            if tx_index.is_some() {
+                                return Err(de::Error::duplicate_field("tx_index"));
+                            }
+                            tx_index = Some(map.next_value()?);
+                        }
+                        Field::BlockTime => {
+                            if block_time.is_some() {
+                                return Err(de::Error::duplicate_field("block_time"));
+                            }
+                            block_time = Some(map.next_value()?);
+                        }
+                        Field::Err => {
+                            if err.is_some() {
+                                return Err(de::Error::duplicate_field("err"));
+                            }
+                            err = Some(map.next_value()?);
+                        }
+                        Field::ExecVerified => {
+                            if exec_verified.is_some() {
+                                return Err(de::Error::duplicate_field("exec_verified"));
+                            }
+                            exec_verified = Some(map.next_value()?);
+                        }
+                    }
+                }
+
+                Ok(AddrSigEntry {
+                    signature: signature.ok_or_else(|| de::Error::missing_field("signature"))?,
+                    slot: slot.ok_or_else(|| de::Error::missing_field("slot"))?,
+                    tx_index: tx_index.ok_or_else(|| de::Error::missing_field("tx_index"))?,
+                    block_time: block_time.ok_or_else(|| de::Error::missing_field("block_time"))?,
+                    err: err.ok_or_else(|| de::Error::missing_field("err"))?,
+                    exec_verified: exec_verified.unwrap_or(false),
+                })
+            }
+        }
+
+        const FIELDS: &[&str] = &[
+            "signature",
+            "slot",
+            "tx_index",
+            "block_time",
+            "err",
+            "exec_verified",
+        ];
+        deserializer.deserialize_struct("AddrSigEntry", FIELDS, AddrSigEntryVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,11 +1013,52 @@ mod tests {
             tx_index: 42,
             block_time: 1_750_000_000,
             err: Some("Custom(1)".to_string()),
+            exec_verified: true,
         };
         let entry_bin = bincode::serialize(&entry).expect("bincode serialize AddrSigEntry");
         let entry_back: AddrSigEntry =
             bincode::deserialize(&entry_bin).expect("bincode deserialize AddrSigEntry");
         assert_eq!(entry, entry_back);
+        let (v2_decoded, is_legacy_v2) =
+            decode_addr_sig_entry_with_legacy_flag(&entry_bin).expect("decode V2 AddrSigEntry");
+        assert_eq!(v2_decoded, entry);
+        assert!(!is_legacy_v2);
+
+        // Legacy V1 AddrSigEntry (exact prefix without trailing `exec_verified` byte) must decode with `exec_verified = false`.
+        let legacy_entry_bin = &entry_bin[..entry_bin.len() - 1];
+        let legacy_entry_direct: AddrSigEntry =
+            bincode::deserialize(legacy_entry_bin).expect("bincode deserialize legacy AddrSigEntry");
+        assert!(!legacy_entry_direct.exec_verified);
+        assert_eq!(legacy_entry_direct.signature, entry.signature);
+        assert_eq!(legacy_entry_direct.slot, entry.slot);
+        assert_eq!(legacy_entry_direct.err, entry.err);
+        let (legacy_entry_helper, is_legacy_v1) =
+            decode_addr_sig_entry_with_legacy_flag(legacy_entry_bin)
+                .expect("decode V1 AddrSigEntry");
+        assert!(is_legacy_v1);
+        assert_eq!(legacy_entry_helper, legacy_entry_direct);
+        assert_eq!(
+            decode_addr_sig_entry(legacy_entry_bin).expect("decode_addr_sig_entry V1"),
+            legacy_entry_direct
+        );
+
+        // Corrupted trailing bool byte (e.g. 2) must be rejected cleanly.
+        let mut corrupt_entry_bin = entry_bin.clone();
+        *corrupt_entry_bin.last_mut().unwrap() = 2;
+        assert!(decode_addr_sig_entry(&corrupt_entry_bin).is_err());
+        assert!(bincode::deserialize::<AddrSigEntry>(&corrupt_entry_bin).is_err());
+
+        // Legacy JSON missing `exec_verified` must default to `false`.
+        let entry_js = serde_json::to_string(&entry).expect("json serialize AddrSigEntry");
+        let entry_js_back: AddrSigEntry =
+            serde_json::from_str(&entry_js).expect("json deserialize AddrSigEntry");
+        assert_eq!(entry_js_back, entry);
+        let mut entry_js_val: serde_json::Value = serde_json::from_str(&entry_js).unwrap();
+        entry_js_val.as_object_mut().unwrap().remove("exec_verified");
+        let legacy_entry_js: AddrSigEntry =
+            serde_json::from_value(entry_js_val).expect("legacy json AddrSigEntry");
+        assert!(!legacy_entry_js.exec_verified);
+        assert_eq!(legacy_entry_js.signature, entry.signature);
 
         let progress = SnapshotProgress::default();
         assert_eq!(progress.status, "idle");

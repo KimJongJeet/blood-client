@@ -356,11 +356,15 @@ function summarizeBlock(block: ParsedBlock): string {
   return parts.join(" · ");
 }
 
+export type StreamTxStatus = "ok" | "failed" | "unknown";
+
 interface ParsedTx {
   sig: string;
   slot: number | null;
   at: number | null;
-  ok: boolean;
+  ok: boolean | null;
+  status: StreamTxStatus;
+  execVerified: boolean;
   kind: TxKind;
   signer: string | null;
   mint: string | null;
@@ -374,17 +378,54 @@ interface ParsedTx {
   fee: number | null;
 }
 
+function resolveStreamTxStatus(obj: Raw): {
+  ok: boolean | null;
+  status: StreamTxStatus;
+  execVerified: boolean;
+} {
+  if (
+    obj.execVerified === false ||
+    obj.exec_verified === false ||
+    obj.bloodUnverified === true ||
+    obj.unverified === true ||
+    obj.status === "unknown" ||
+    obj.status === "unverified" ||
+    ("meta" in obj && obj.meta === null)
+  ) {
+    return { ok: null, status: "unknown", execVerified: false };
+  }
+  const hasErr = obj.err !== null && obj.err !== undefined && obj.err !== "";
+  if (obj.execVerified === true || obj.exec_verified === true) {
+    if (hasErr || obj.ok === false || obj.ok === 0) {
+      return { ok: false, status: "failed", execVerified: true };
+    }
+    return { ok: true, status: "ok", execVerified: true };
+  }
+  if (hasErr || obj.ok === false || obj.ok === 0) {
+    return { ok: false, status: "failed", execVerified: true };
+  }
+  if (obj.ok === true || obj.ok === 1) {
+    return { ok: true, status: "ok", execVerified: true };
+  }
+  return { ok: null, status: "unknown", execVerified: false };
+}
+
 function parseTxEntry(entry: unknown): ParsedTx | null {
   if (Array.isArray(entry)) {
     // 15-element Blood SVM ExpTx tuple:
     // [sig, slot, at, ok, kind, signer, mint, symbol, sol, usd, origin, masked, maskKind, units?, fee?]
     const sig = cleanSig(entry[0]);
     if (!sig) return null;
+    const okVal = entry[3];
+    const ok = okVal === 1 || okVal === true ? true : okVal === 0 || okVal === false ? false : null;
+    const status: StreamTxStatus = ok === true ? "ok" : ok === false ? "failed" : "unknown";
     return {
       sig,
       slot: positiveInt(entry[1]),
       at: toUnixMs(entry[2]),
-      ok: entry[3] !== 0 && entry[3] !== false,
+      ok,
+      status,
+      execVerified: ok !== null,
       kind: coerceTxKind(entry[4]),
       signer: isNonSystemAddress(entry[5]) ? entry[5] : cleanText(entry[5], 64),
       mint: isNonSystemAddress(entry[6]) ? entry[6] : cleanText(entry[6], 64),
@@ -407,12 +448,15 @@ function parseTxEntry(entry: unknown): ParsedTx | null {
   const rawSigner = obj.signer ?? obj.trader ?? obj.wallet;
   const signer = isNonSystemAddress(rawSigner) ? rawSigner : cleanText(rawSigner, 64);
   const mint = isNonSystemAddress(obj.mint) ? obj.mint : cleanText(obj.mint, 64);
+  const resolved = resolveStreamTxStatus(obj);
 
   return {
     sig,
     slot: positiveInt(obj.slot),
     at: toUnixMs(obj.at ?? obj.blockTime),
-    ok: obj.ok !== false && obj.ok !== 0 && !obj.err,
+    ok: resolved.ok,
+    status: resolved.status,
+    execVerified: resolved.execVerified,
     kind: coerceTxKind(obj.kind ?? obj.side, obj.buy),
     signer,
     mint,
@@ -602,6 +646,8 @@ export function extractStreamEvents(
         sig: tx.sig,
         slot: tx.slot ?? snapSlot,
         ok: tx.ok,
+        status: tx.status,
+        execVerified: tx.execVerified,
         kind: tx.kind,
         signer: tx.signer,
         mint: tx.mint,
@@ -640,6 +686,8 @@ export function extractStreamEvents(
             sig: tx.sig,
             slot: tx.slot ?? snapSlot,
             ok: tx.ok,
+            status: tx.status,
+            execVerified: tx.execVerified,
             kind: tx.kind,
             signer: tx.signer,
             mint: tx.mint,
@@ -884,13 +932,22 @@ export function parseWsNotification(raw: string): WsParsedMessage {
     const value = record(result.value);
     const slot = positiveInt(context.slot ?? result.slot);
     if (slot === null) return null;
-    const rawErr = value.err ?? null;
-    const ok = rawErr === null || rawErr === undefined;
-    const errText = ok
-      ? null
-      : typeof rawErr === "string"
-        ? plain(rawErr, 180)
-        : plain(JSON.stringify(rawErr), 180);
+    const unverified =
+      value.execVerified === false ||
+      value.exec_verified === false ||
+      value.bloodUnverified === true ||
+      value.unverified === true ||
+      !("err" in value) ||
+      value.err === undefined;
+    const rawErr = unverified ? null : value.err;
+    const ok: boolean | null = unverified ? null : rawErr === null;
+    const status: StreamTxStatus = ok === true ? "ok" : ok === false ? "failed" : "unknown";
+    const errText =
+      ok === false
+        ? typeof rawErr === "string"
+          ? plain(rawErr, 180)
+          : plain(JSON.stringify(rawErr), 180)
+        : null;
     const sig = cleanSig(result.signature ?? result.sig ?? params.signature);
     const at = toUnixMs(result.at) ?? Date.now();
     const label = sig ? `Signature ${short(sig, 4)}` : "Signature";
@@ -901,14 +958,19 @@ export function parseWsNotification(raw: string): WsParsedMessage {
       slot,
       at,
       source: "ws",
-      summary: ok
-        ? `${label} confirmed at slot #${count(slot)}`
-        : `${label} failed at slot #${count(slot)}${errText ? `: ${errText}` : ""}`,
+      summary:
+        ok === true
+          ? `${label} confirmed at slot #${count(slot)}`
+          : ok === false
+            ? `${label} failed at slot #${count(slot)}${errText ? `: ${errText}` : ""}`
+            : `${label} observed at slot #${count(slot)} (unverified)`,
       payload: {
         kind: "signature",
         slot,
         ok,
-        err: ok ? null : rawErr,
+        status,
+        execVerified: !unverified,
+        err: ok === false ? rawErr : null,
         errText,
         subscription,
         signature: sig,
