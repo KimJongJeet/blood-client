@@ -4,14 +4,14 @@
 //!
 //! Older ones come from files. `node/blood.sh dig` builds a program that asks other validators for them and writes
 //! down what the tap would have said. Files `*.btap` in the folder `missed` beside the database are read as soon as
-//! they are there, and then end in `.taken`.
+//! nobody writes to them any more, and then end in `.taken`. One that cannot be opened keeps its name.
 
 use super::{try_decode_btap_v2_frame, write_aside, BtapBlock, BtapFrame};
 use crate::db::{Hole, StateDb};
 use anyhow::{ensure, Context, Result};
 use bytes::BytesMut;
 use futures_util::StreamExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,9 @@ const MOST_TRIES: u32 = 6;
 /// If the node sends nothing for so long, the connection is given up.
 const SILENCE: Duration = Duration::from_secs(10);
 
+/// A file counts as complete when nobody has written to it for so many looks.
+const QUIET_LOOKS: u32 = 10;
+
 pub(super) struct Replay {
     db: Arc<StateDb>,
     files: PathBuf,
@@ -44,6 +47,8 @@ pub(super) struct Replay {
     asked: BTreeMap<u64, (u32, Instant)>,
     /// The node has forgotten everything before this slot.
     kept_from: u64,
+    /// Files with which something is wrong. It is said once and not at every look.
+    refused: HashSet<PathBuf>,
 }
 
 impl Replay {
@@ -64,6 +69,7 @@ impl Replay {
             look_every: LOOK_EVERY,
             asked: BTreeMap::new(),
             kept_from: 0,
+            refused: HashSet::new(),
         })
     }
 
@@ -80,10 +86,12 @@ impl Replay {
         if self.db.exact_slot() == 0 && self.db.is_snapshot_ready() {
             return;
         }
-        // What comes from a file is recorded before anybody is asked for the rest.
-        if self.read_files().await {
-            return;
-        }
+        // The node forgets its blocks, the files can wait.
+        self.ask_the_node().await;
+        self.read_a_file().await;
+    }
+
+    async fn ask_the_node(&mut self) {
         let holes = self.db.holes(self.db.indexed_slot().saturating_sub(REACH_SLOTS));
         self.asked.retain(|last, _| holes.iter().any(|hole| hole.to == *last));
         for hole in holes {
@@ -121,39 +129,48 @@ impl Replay {
         }
     }
 
-    /// Says whether there was a file.
-    async fn read_files(&self) -> bool {
-        let Ok(mut entries) = tokio::fs::read_dir(&self.files).await else { return false };
+    /// Takes the blocks of the first file that is complete.
+    async fn read_a_file(&mut self) {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.files).await else { return };
         let mut files = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             files.push(entry.path());
         }
-        files.retain(|file| file.extension().is_some_and(|ending| ending == "btap"));
+        files.retain(|path| path.extension().is_some_and(|ending| ending == "btap"));
         files.sort();
-        for file in &files {
-            let taken = file.with_extension("taken");
-            let read = match tokio::fs::rename(file, &taken).await {
-                Ok(()) => self.read_file(&taken).await,
-                Err(err) => Err(err.into()),
-            };
-            let file = file.display();
-            match read {
-                Ok(blocks) => info!(%file, blocks, "took the missed blocks from a file"),
-                Err(err) => warn!(%file, error = format!("{err:#}"), "cannot take the missed blocks from a file"),
+        for path in files {
+            let file = path.display();
+            match self.take_file(&path).await {
+                Ok(None) => {}
+                Ok(Some(blocks)) => {
+                    info!(%file, blocks, "took the missed blocks from a file");
+                    return;
+                }
+                Err(err) => {
+                    if self.refused.insert(path.clone()) {
+                        warn!(%file, error = format!("{err:#}"), "cannot take the missed blocks from a file");
+                    }
+                }
             }
         }
-        !files.is_empty()
     }
 
-    async fn read_file(&self, file: &Path) -> Result<usize> {
-        let mut file = tokio::fs::File::open(file).await?;
+    /// Returns how many blocks were in the file, or none while somebody may still be writing it.
+    async fn take_file(&self, path: &Path) -> Result<Option<usize>> {
+        let mut file = tokio::fs::File::open(path).await?;
+        let written = file.metadata().await?.modified()?;
+        if written.elapsed().is_ok_and(|ago| ago < self.look_every * QUIET_LOOKS) {
+            return Ok(None);
+        }
+        // It is read once, whatever comes out of it.
+        tokio::fs::rename(path, path.with_extension("taken")).await?;
         let mut buffer = BytesMut::with_capacity(1 << 20);
         let mut blocks = 0;
         while file.read_buf(&mut buffer).await? > 0 {
             blocks += self.take_frames(&mut buffer).await?;
         }
         ensure!(buffer.is_empty(), "the file ends in the middle of a block, {blocks} are taken");
-        Ok(blocks)
+        Ok(Some(blocks))
     }
 
     /// Hands the blocks of a hole that the node still has to the committer. Returns how many these are, and the
@@ -340,7 +357,8 @@ mod tests {
         let file: Vec<u8> = blocks.into_iter().flat_map(|(slot, parent)| frame(slot, parent)).collect();
         let node = vec![(1_010, 1_009)];
         let (db, asked, recorded) = replayed_with(node.clone(), 3, &file).await;
-        assert_eq!(asked, []);
+        // The node was asked first, and has forgotten them.
+        assert_eq!(asked, [(1_003, 1_009)]);
         assert_eq!(recorded, [1_001, 1_002, 1_003, 1_004, 1_006, 1_007, 1_009, 1_010]);
         assert!(db.holes(0).is_empty());
 
@@ -348,6 +366,28 @@ mod tests {
         let (db, _, recorded) = replayed_with(node, 3, &file[..file.len() - 1]).await;
         assert_eq!(recorded, [1_001, 1_002, 1_003, 1_004, 1_006, 1_007, 1_010]);
         assert_eq!(db.holes(0), [Hole { from: 1_008, to: 1_009 }]);
+    }
+
+    #[tokio::test]
+    async fn a_file_waits_until_it_can_be_read_and_is_complete() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(&dir.path().join("db"), 8).unwrap());
+        let (committer, mut blocks) = tokio::sync::mpsc::channel(8);
+        let mut replay = Replay::new(db, "", String::new(), committer).unwrap();
+        let (file, content) = (replay.files.join("1003-1003.btap"), dir.path().join("content"));
+        std::fs::create_dir(&replay.files).unwrap();
+        std::os::unix::fs::symlink(&content, &file).unwrap();
+        // There is nothing behind the name yet.
+        replay.read_a_file().await;
+        assert!(replay.refused.contains(&file) && file.is_symlink());
+        // It was written a moment ago.
+        std::fs::write(&content, frame(1_003, 1_002)).unwrap();
+        assert_eq!(replay.take_file(&file).await.unwrap(), None);
+        assert!(file.exists() && blocks.try_recv().is_err());
+        replay.look_every = Duration::ZERO;
+        replay.read_a_file().await;
+        assert_eq!(blocks.try_recv().unwrap().slot, 1_003);
+        assert!(!file.is_symlink() && file.with_extension("taken").exists());
     }
 
     #[tokio::test]
