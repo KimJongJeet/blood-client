@@ -134,6 +134,8 @@ It follows 2,000 coins. A "buy" is one that was sent: the node does not run tran
 
 The engine ([`svm/`](../svm)) does run them. It takes the accounts of a pool from the state server, which has them from the validators' snapshots, and runs every trade of the coin programs from there: pump.fun, PumpSwap, Raydium and Meteora. Prices, volume, candles, trades, holders and pools come from that, and from nowhere else. After a stop or a missing block it does not know what a pool holds until its accounts have come again. Then it says when the last price was true and gives none for now, and in the chart that time stays a hole.
 
+The engine also finds the new coins of two more launchpads, Meteora DBC and Raydium LaunchLab, and tells them in the same form as the node does those of pump.fun (`/market/pads`). `/api/coins` lays the two lists together.
+
 The list has a tab with the coins you gave a star. They stay in your browser. Its other tabs, sorting and filters stand in the address, so a link shows the same list.
 
 ## The screener's own address
