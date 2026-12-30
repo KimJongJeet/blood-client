@@ -1,7 +1,6 @@
 "use client";
 
 import NumberFlow, { type Format } from "@number-flow/react";
-import { ArrowRight } from "@phosphor-icons/react";
 import Link from "next/link";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { count } from "@/lib/format";
@@ -51,7 +50,7 @@ const USD: Format = { style: "currency", currency: "USD", minimumFractionDigits:
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-4 px-5 sm:grid-cols-[minmax(0,1.8fr)_0.95fr_0.95fr_0.75fr_0.6fr] sm:gap-x-6 sm:px-7";
 
 /** Polls `/api/replay` while the tab is visible and pauses cleanly when hidden. */
-function useReplay(intervalMs = POLL_MS): { data: ReplayData | null; receivedAt: number; offline: boolean } {
+function useReplay(): { data: ReplayData | null; receivedAt: number; offline: boolean } {
   const [state, setState] = useState<{ data: ReplayData | null; receivedAt: number; offline: boolean }>({
     data: null,
     receivedAt: 0,
@@ -65,7 +64,7 @@ function useReplay(intervalMs = POLL_MS): { data: ReplayData | null; receivedAt:
 
     const schedule = () => {
       clearTimeout(timer);
-      if (!stopped && !document.hidden) timer = setTimeout(poll, intervalMs);
+      if (!stopped && !document.hidden) timer = setTimeout(poll, POLL_MS);
     };
 
     const poll = async () => {
@@ -102,14 +101,14 @@ function useReplay(intervalMs = POLL_MS): { data: ReplayData | null; receivedAt:
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [intervalMs]);
+  }, []);
 
   return state;
 }
 
 /** The mill that the newest blocks turn, what came out of it, and the coins it priced last. */
 export function Replay() {
-  const { data, receivedAt, offline } = useReplay(POLL_MS);
+  const { data, receivedAt, offline } = useReplay();
   const [mill] = useState(() => new Mill());
   const last = useRef<{ blocks: number; seen: number }>(null);
 
@@ -174,38 +173,5 @@ export function Replay() {
         </ul>
       </section>
     </>
-  );
-}
-
-/** The same in one row, for the page of the blocks. */
-export function ReplayStrip({ className = "" }: { className?: string }) {
-  const { data } = useReplay(2000);
-
-  const metrics: { label: string; value: number | undefined; format?: Format; suffix?: string }[] = [
-    { label: "transactions in a block", value: data?.perBlock, format: WHOLE },
-    { label: "to run them all", value: data ? data.meanUs / 1000 : undefined, format: WHOLE, suffix: " ms" },
-    { label: "trades priced", value: data?.trades, format: WHOLE },
-    { label: "coins followed", value: data?.coins, format: WHOLE },
-  ];
-
-  return (
-    <section aria-label="Replay" className={`card overflow-hidden ${className}`}>
-      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-white/10 bg-white/[0.045] px-5 py-3.5 sm:px-7">
-        <p className="text-[16px] font-semibold text-white">Replay</p>
-        <Link href="/replay" className="group inline-flex items-center gap-1.5 text-[16px] font-semibold text-accent transition-colors hover:text-white">
-          See it run <ArrowRight size={17} weight="bold" className="transition-transform group-hover:translate-x-1" />
-        </Link>
-      </div>
-      <dl className="grid grid-cols-2 gap-px bg-white/10 lg:grid-cols-4">
-        {metrics.map(({ label, value, format, suffix }) => (
-          <div key={label} className="bg-panel px-5 py-4 sm:px-7 sm:py-5">
-            <dd className="figures text-[clamp(1.6rem,2.5vw,2.1rem)]">
-              {value === undefined ? "…" : <NumberFlow value={value} format={format} suffix={suffix} locales="en-US" />}
-            </dd>
-            <dt className="mt-2 text-[16px] leading-tight text-white/70">{label}</dt>
-          </div>
-        ))}
-      </dl>
-    </section>
   );
 }
