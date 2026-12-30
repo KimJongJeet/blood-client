@@ -81,10 +81,65 @@ test("an engine that says nothing does not hold up a price, and nor does a state
   assert.ok(running.ms < 400, `${running.ms}`);
 });
 
+test("while a price cannot be read the last good one stands in for a minute, with its own slot, and a no never does", async () => {
+  let up = true;
+  const { price, get } = curve({ "/state/accounts": (body) => (up ? state(chain) : down)(body), "/market/rpc/accounts": engine() });
+  const none = async () => (await get("curve/[mint]", { mint: ME.toBase58() })).status;
+  const first = await price();
+  assert.deepEqual([first.status, await none()], [200, 404]);
+  up = false;
+  const again = await price();
+  assert.deepEqual([again.status, again.body, again.headers.get("x-blood-slot"), await none()], [200, first.body, String(X), 502]);
+  const now = Date.now;
+  Date.now = () => now() + 61_000;
+  try {
+    assert.equal((await price()).status, 502);
+  } finally {
+    Date.now = now;
+  }
+});
+
+test("the bank outlives a restart of the heart, and nobody gets the zeros of one that has not looked yet", async () => {
+  const HEART = "http://127.0.0.1:4780/bank";
+  const [full, empty] = [{ coin: { mint: BLOOD }, earned: 12, at: 1_798_640_000_000 }, { coin: null, earned: 0, at: 0 }];
+  const { get } = site({ [HEART]: turns(() => full, () => empty) });
+  assert.equal((await get("bank", {})).body.earned, 12);
+  const now = Date.now;
+  Date.now = () => now() + 6_000;
+  try {
+    const { status, body } = await get("bank", {});
+    assert.deepEqual([status, body.earned, (body.coin as { mint: string }).mint], [200, 12, BLOOD]);
+  } finally {
+    Date.now = now;
+  }
+  for (const page of [() => empty, down]) assert.equal((await site({ [HEART]: page }).get("bank", {})).status, 503);
+});
+
 test("without anybody who can tell there is a short error and no price", async () => {
   const { status, body, ms } = await curve({}).price();
   assert.deepEqual([status, body], [502, { error: "There is no price right now. Try again." }]);
   assert.ok(ms < 300, `${ms}`);
+});
+
+// ---------------------------------------------------------------------------
+// What became of a transaction
+// ---------------------------------------------------------------------------
+
+test("a transaction has gone through as soon as the engine has run it, and the validators' own word counts for more", async () => {
+  const SIG = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+  const ran = (units: number) => ({ at: 1, tx: { sig: SIG, slot: T, ok: true, kind: 1, units } });
+  const said = (status: string, err: unknown = null) => ({ found: true, slot: T, execVerified: status !== "unknown", status, err });
+  const slipped = { InstructionError: [3, { Custom: 6002 }] };
+  const look = async (engineSays: unknown, stateSays: unknown) => {
+    const { get } = site({ [`/market/explorer/tx/${SIG}`]: () => engineSays, [`/state/tx/${SIG}`]: () => stateSays });
+    const { body, headers } = await get("tx/[signature]", { signature: SIG });
+    return [body.status, body.slot, headers.get("x-blood-source"), typeof body.error];
+  };
+  assert.deepEqual(await look(ran(64_761), said("unknown")), ["done", T, "blood-svm", "undefined"]);
+  assert.deepEqual(await look({}, said("ok")), ["done", T, "blood-state", "undefined"]);
+  assert.deepEqual(await look(ran(64_761), said("failed", slipped)), ["failed", T, "blood-state", "string"]);
+  // Seen in a block, and nobody has run it yet.
+  assert.equal((await look(ran(0), said("unknown")))[0], "unknown");
 });
 
 // ---------------------------------------------------------------------------

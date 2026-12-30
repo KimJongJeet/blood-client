@@ -2,16 +2,13 @@ import "server-only";
 import { COIN, HEART, LOCKS } from "./addresses";
 import type { Bank } from "./bank-types";
 import { bloodGetMultipleAccounts } from "./blood-chain";
-import { bytesOf } from "./rpc";
+import { bytesOf, refuse } from "./rpc";
 import { base58 } from "./base58";
 
 // The heart is the service that collects the coin's creator fees and buys the coin back with them. Its feed is read by
 // this site's server, so that browsers never talk to the heart itself.
 
 const HEART_URL = process.env.HEART_URL ?? "http://127.0.0.1:4780";
-
-/** The bank before the coin is launched, and for as long as the heart has never answered. */
-const EMPTY: Bank = { coin: null, usd: 0, earned: 0, waiting: 0, spent: 0, bought: 0, held: 0, node: 0, next: { has: 0, needs: 0.5 }, days: [], buys: [], claims: [], at: 0 };
 
 /** What lies in the lock. The last good answer stands in while the chain cannot be asked. */
 let locked: Bank["locked"];
@@ -40,6 +37,8 @@ async function read() {
     const [answer] = await Promise.all([fetch(`${HEART_URL}/bank`, { cache: "no-store", signal: AbortSignal.timeout(3000) }), readLock()]);
     if (!answer.ok) return;
     const bank = (await answer.json()) as Bank;
+    // Right after its start the heart has not looked yet, and says 0 to everything.
+    if (!bank.at) return;
     last = JSON.stringify(bank.coin ? { ...bank, wallet: HEART, locked } : bank);
   } catch {
     // The last good answer stands in.
@@ -53,7 +52,9 @@ export async function passOnBank(seconds: number): Promise<Response> {
     look = read();
   }
   await look;
-  return new Response(last ?? JSON.stringify(EMPTY), {
-    headers: { "content-type": "application/json", "cache-control": `public, max-age=0, s-maxage=${seconds}, stale-while-revalidate=${seconds * 10}` },
+  // Nothing known is not the same as nothing in it. The page keeps what it has, and the CDN hands out what it had.
+  if (!last) return refuse("The bank cannot be read right now.", 503);
+  return new Response(last, {
+    headers: { "content-type": "application/json", "cache-control": `public, max-age=0, s-maxage=${seconds}, stale-while-revalidate=${seconds * 10}, stale-if-error=60` },
   });
 }

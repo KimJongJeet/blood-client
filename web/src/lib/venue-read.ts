@@ -344,7 +344,9 @@ async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get, s
     return [[[a, one], [b, other]], [[a, other], [b, one]]];
   };
   const ofBoth = ({ mints }: Spot) => [one, other].every((mint) => mints.some((its) => its.equals(mint)));
-  const asked = [...KINDS.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find))), spotsSeen(one, seen, get).then((some) => some.filter(ofBoth))];
+  // The pools of two sorts of money are filed under one of them, and nobody says under which.
+  const named = rank(one) ? [one, other] : [one];
+  const asked = [...KINDS.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find))), ...named.map((coin) => spotsSeen(coin, seen, get).then((some) => some.filter(ofBoth)))];
   const all = await gather(asked, old?.spots);
   const deep = (await byDepth(all.spots, other, get)).map(({ spot }) => spot);
   const spots = KINDS.flatMap((kind) => deep.filter((spot) => spot.kind === kind).slice(0, CLOSE));

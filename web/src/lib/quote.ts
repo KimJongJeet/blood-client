@@ -1,4 +1,4 @@
-import { ask, Said } from "./ask.ts";
+import { ask, Said, Unsaid } from "./ask.ts";
 import { trade } from "./curve.ts";
 import { fillLaunchCurve, LAUNCH_CURVE_NAME, type LaunchCurve, launchCurveFee } from "./launch-curves.ts";
 import { buy, feeOf, type PumpCoin, sell } from "./pump.ts";
@@ -319,6 +319,21 @@ function hear(asked: Promise<unknown>[], enough: () => boolean): Promise<Promise
   });
 }
 
+/** What is shown for an order: the last price for it, or why there is none. The key says which order it is. */
+export interface Asked {
+  key: string;
+  quote: Quote | null;
+  why: string | null;
+  at: number;
+}
+
+/** So long a price stays on the page while nobody can say a newer one. */
+const STANDS_MS = 60_000;
+
+/** What is shown when no price has come for an order: the last one for the very same order, or else why there is none. */
+export const afterMiss = (before: Asked, key: string, error: unknown): Asked =>
+  before.quote && before.key === key && error instanceof Unsaid && Date.now() - before.at < STANDS_MS ? before : { key, quote: null, why: error instanceof Error ? error.message : null, at: Date.now() };
+
 /** Said when somebody who may have a price does not answer. The site's own routes say the same. */
 const SILENT = "There is no price right now. Try again.";
 
@@ -369,6 +384,6 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
   // Whoever did not answer may well have had a price.
   for (const one of [...answers, ...curves]) if (one.status === "rejected") throw one.reason;
   const pair = [from.mint, to.mint];
-  if (!known || pools.some(({ old, a, b }) => old && pair.includes(a.mint) && pair.includes(b.mint))) throw new Said(SILENT);
+  if (!known || pools.some(({ old, a, b }) => old && pair.includes(a.mint) && pair.includes(b.mint))) throw new Unsaid(SILENT);
   throw new Said(await refusal(from, to, amount, has.sold, has.bought, has.venues[0]!));
 }

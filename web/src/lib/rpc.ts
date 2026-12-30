@@ -140,7 +140,7 @@ export const bytesOf = (account: Account) => Buffer.from(account.data[0], "base6
 
 /** An answer for everybody: the CDN keeps it for `seconds`, and hands it out ten times as long while it asks again. */
 export const shared = (body: unknown, seconds: number) =>
-  Response.json(body, { headers: { "cache-control": `public, max-age=0, s-maxage=${seconds}, stale-while-revalidate=${seconds * 10}` } });
+  Response.json(body, { headers: { "cache-control": `public, max-age=0, s-maxage=${seconds}, stale-while-revalidate=${seconds * 10}, stale-if-error=60` } });
 
 export const fresh = (body: unknown) => Response.json(body, { headers: { "cache-control": "no-store" } });
 

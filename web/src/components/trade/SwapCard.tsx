@@ -3,12 +3,13 @@
 import { ArrowsDownUp, ArrowsLeftRight, CaretDown, CaretRight, Lightning, Lock, Shield, ShieldCheck, SlidersHorizontal } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Unsaid } from "@/lib/ask";
 import { doSwap, type Stage } from "@/lib/carry";
 import { useCoin } from "@/lib/coin";
 import { amountOf, useHoldings } from "@/lib/holdings";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
-import { priceIn, pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
+import { afterMiss, type Asked, priceIn, pumpCoin, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import {
@@ -36,12 +37,8 @@ const KEEP = 10_000_000n;
 const HEAVY = 0.1;
 /** A price is asked for again this often while the page is looked at. */
 const PACE_MS = 9_000;
-
-interface Asked {
-  key: string;
-  quote: Quote | null;
-  why: string | null;
-}
+/** And this soon after nobody could say one for a new order. */
+const SOON_MS = 2_500;
 
 /** An amount that has to stand beside the name of its token: millions are written short, or their end would be cut off. */
 const short = (n: number) => (nice(n).length > 8 ? brief(n) : nice(n));
@@ -73,7 +70,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   const [vaultOpen, setVaultOpen] = useState(false);
   const [turned, setTurned] = useState(false);
   const [stage, setStage] = useState<Stage | null>(null);
-  const [asked, setAsked] = useState<Asked>({ key: "", quote: null, why: null });
+  const [asked, setAsked] = useState<Asked>({ key: "", quote: null, why: null, at: 0 });
   const [round, setRound] = useState(0);
   const [got, setGot] = useState("");
   const field = useRef<HTMLInputElement>(null);
@@ -110,12 +107,15 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   useEffect(() => {
     if (!units || !to) return;
     const stop = new AbortController();
-    const timer = setTimeout(async () => {
+    let timer = setTimeout(async () => {
       try {
         const best = await quote(known.current, from, to, units, slippage, stop.signal);
-        if (!stop.signal.aborted) setAsked({ key, quote: best, why: null });
+        if (!stop.signal.aborted) setAsked({ key, quote: best, why: null, at: Date.now() });
       } catch (error) {
-        if (!stop.signal.aborted) setAsked({ key, quote: null, why: error instanceof Error ? error.message : null });
+        if (stop.signal.aborted) return;
+        setAsked((before) => afterMiss(before, key, error));
+        // Whoever did not answer the first time may have the answer in a moment.
+        if (error instanceof Unsaid && asked.key !== key) timer = setTimeout(() => setRound((n) => n + 1), SOON_MS);
       }
     }, 260);
     return () => {

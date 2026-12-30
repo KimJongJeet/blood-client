@@ -3,13 +3,14 @@
 import { ArrowUpRight, CaretDown, CaretRight, Check, Lightning, PencilSimple, Shield, ShieldCheck, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Unsaid } from "@/lib/ask";
 import { doSwap, type Stage } from "@/lib/carry";
 import { amountOf, readHoldings, useHoldings } from "@/lib/holdings";
 import type { Market } from "@/lib/market";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
 import type { WalletPosition } from "@/lib/position";
-import { pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
+import { afterMiss, type Asked, pumpCoin, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import {
@@ -39,6 +40,8 @@ const INSTANT_MIN_SOL = 5_000_000n;
 const HEAVY = 0.1;
 /** Quote refresh cadence while the tab is visible. */
 const PACE_MS = 9_000;
+/** And this soon after nobody could say one for a new order. */
+const SOON_MS = 2_500;
 /** Priority fee oracle refresh cadence while the tab is visible. */
 const FEE_POLL_MS = 6_000;
 const FEE_TIMEOUT_MS = 4_000;
@@ -169,12 +172,6 @@ export type QuickOrder = {
   nonce: number;      // increments so repeated clicks trigger effect
 };
 
-interface Asked {
-  key: string;
-  quote: Quote | null;
-  why: string | null;
-}
-
 const short = (n: number) => (nice(n).length > 8 ? brief(n) : nice(n));
 
 const formatPreset = (n: number) => Number(n.toPrecision(6)).toString();
@@ -237,7 +234,7 @@ export function TradeBox({
   const [editingPresets, setEditingPresets] = useState(false);
   const [draftPresets, setDraftPresets] = useState<string[]>(() => DEFAULT_BUY_PRESETS.map(formatPreset));
   const [stage, setStage] = useState<Stage | null>(null);
-  const [asked, setAsked] = useState<Asked>({ key: "", quote: null, why: null });
+  const [asked, setAsked] = useState<Asked>({ key: "", quote: null, why: null, at: 0 });
   const [round, setRound] = useState(0);
   const [got, setGot] = useState("");
   const [fetchingNow, setFetchingNow] = useState(false);
@@ -349,7 +346,7 @@ export function TradeBox({
       setSide("buy");
       setText("");
       setStage(null);
-      setAsked({ key: "", quote: null, why: null });
+      setAsked({ key: "", quote: null, why: null, at: 0 });
       setEditingPresets(false);
     }
     if (token.mint !== SOL_MINT) {
@@ -440,12 +437,15 @@ export function TradeBox({
     const stop = new AbortController();
     const delay = immediateQuote.current ? 0 : 200;
     immediateQuote.current = false;
-    const timer = setTimeout(async () => {
+    let timer = setTimeout(async () => {
       try {
         const best = await quote(known.current, from, to, units, slippage, stop.signal);
-        if (!stop.signal.aborted) setAsked({ key, quote: best, why: null });
+        if (!stop.signal.aborted) setAsked({ key, quote: best, why: null, at: Date.now() });
       } catch (error) {
-        if (!stop.signal.aborted) setAsked({ key, quote: null, why: error instanceof Error ? error.message : null });
+        if (stop.signal.aborted) return;
+        setAsked((before) => afterMiss(before, key, error));
+        // Whoever did not answer the first time may have the answer in a moment.
+        if (error instanceof Unsaid && asked.key !== key) timer = setTimeout(() => setRound((n) => n + 1), SOON_MS);
       }
     }, delay);
     return () => {
@@ -627,7 +627,7 @@ export function TradeBox({
       try {
         const stop = new AbortController();
         ready = await quote(known.current, from, to, units, slippage, stop.signal);
-        setAsked({ key, quote: ready, why: null });
+        setAsked({ key, quote: ready, why: null, at: Date.now() });
       } catch (error) {
         setFetchingNow(false);
         return setStage({ at: "failed", why: error instanceof Error ? error.message : "Could not quote this order." });

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { PublicKey } from "@solana/web3.js";
 import type { Get } from "../src/lib/book.ts";
+import { USDC_MINT } from "../src/lib/token.ts";
 import { fillAt, type Kind, type Venue } from "../src/lib/venue.ts";
 import { type Find, readVenues, tradesAgainst } from "../src/lib/venue-read.ts";
 import { venueSwap, workOf } from "../src/lib/venue-trade.ts";
@@ -167,6 +168,25 @@ test("pools that were found once stay while nobody can look for them, and go whe
   } finally {
     Date.now = now;
   }
+});
+
+test("the pools of two sorts of money are found under whichever of them they are filed", async () => {
+  const [{ coin, other, pools, accounts }] = pairs;
+  const [was, dollars, sol] = [new PublicKey(coin), new PublicKey(USDC_MINT), new PublicKey(other)];
+  const { get } = chainOf({ accounts });
+  // The same pools, as if their coin were dollars.
+  const inDollars: Get = async (keys) =>
+    (await get(keys.map((key) => (key.equals(dollars) ? was : key)))).map((account) => {
+      const data = account && Buffer.from(account.data);
+      const at = data ? data.indexOf(was.toBuffer()) : -1;
+      if (at >= 0) dollars.toBuffer().copy(data!, at);
+      return account && { ...account, data: data! };
+    });
+  const deaf: Find = () => Promise.reject(new Error("nobody answers"));
+  const seen = async (mint: string) => (mint === other ? pools.map(({ address }) => new PublicKey(address)) : []);
+  const found = await readVenues(dollars, sol, deaf, inDollars, seen);
+  assert.deepEqual(found.map(({ address }) => address).sort(), pools.map(({ address }) => address).sort());
+  assert.ok(found.every(({ a, b }) => [a.mint, b.mint].includes(USDC_MINT)));
 });
 
 test("pools that somebody has seen are found without asking the programs", async () => {

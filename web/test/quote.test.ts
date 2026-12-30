@@ -5,9 +5,11 @@ import * as web3 from "@solana/web3.js";
 import { PublicKey } from "@solana/web3.js";
 import { TOKEN } from "../src/lib/amm.ts";
 import { buildSwapOrders, MAX_TX_BYTES, measureOrder } from "../src/lib/carry.ts";
+import { Said, Unsaid } from "../src/lib/ask.ts";
 import type { PumpCoin } from "../src/lib/pump.ts";
 import { readCoin } from "../src/lib/pump-read.ts";
 import {
+  afterMiss,
   BRIDGE_SOL,
   BRIDGE_USDC,
   bridgesFor,
@@ -117,6 +119,28 @@ test("our pools go on when pump.fun does not answer", async () => {
   answers[BLOOD.mint] = [502, "There is no price right now. Try again."];
   assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n, [pool(SOL, 10n ** 12n, BLOOD, 10n ** 12n)])).way, ["Blood pool"]);
   await assert.rejects(swap(SOL, BLOOD, 10n ** 9n), { message: "There is no price right now. Try again." });
+});
+
+test("a price stays on the page while nobody can say a newer one, for a minute and for the very same order", async () => {
+  const best = await swap(SOL, STRANGE, 10n ** 9n, [pool(SOL, 10n ** 12n, STRANGE, 10n ** 12n)]);
+  const shown = { key: "one order", quote: best, why: null, at: Date.now() };
+  // Neither a route that has no price nor a connection that is gone takes it away.
+  answers[STRANGE.mint] = [502, "There is no price right now. Try again."];
+  const silent = await swap(SOL, STRANGE, 10n ** 9n).catch((error: unknown) => error);
+  assert.ok(silent instanceof Unsaid);
+  assert.equal(afterMiss(shown, "one order", silent), shown);
+  const answered = globalThis.fetch;
+  globalThis.fetch = () => Promise.reject(new TypeError("fetch failed"));
+  const gone = await swap(SOL, STRANGE, 10n ** 9n).catch((error: unknown) => error);
+  globalThis.fetch = answered;
+  assert.equal(afterMiss(shown, "one order", gone), shown);
+  const whyNot = (before: typeof shown, key: string, error: unknown) => {
+    const { quote, why } = afterMiss(before, key, error);
+    return [quote, why];
+  };
+  assert.deepEqual(whyNot(shown, "another order", silent), [null, "There is no price right now. Try again."]);
+  assert.deepEqual(whyNot({ ...shown, at: Date.now() - 61_000 }, "one order", silent), [null, "There is no price right now. Try again."]);
+  assert.deepEqual(whyNot(shown, "one order", new Said("The amount is too small.")), [null, "The amount is too small."]);
 });
 
 test("a pool of ours whose reserves are a minute old gives no price, and nobody says that there is none", async () => {

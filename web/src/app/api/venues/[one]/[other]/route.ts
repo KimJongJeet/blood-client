@@ -1,16 +1,20 @@
 import { PublicKey } from "@solana/web3.js";
+import { lastGood } from "@/lib/last-good";
 import { isTooMuch } from "@/lib/pace";
 import { poolsSeen, priceReads } from "@/lib/price-read";
 import { ADDRESS, refuse } from "@/lib/rpc";
 import { SOL_MINT, USDC_MINT } from "@/lib/token";
+import type { Elsewhere } from "@/lib/quote";
 import { readVenues, tradesAgainst } from "@/lib/venue-read";
 
 /** What coins are paid with. */
 const MONEY = [SOL_MINT, USDC_MINT];
 /** As with a price on pump.fun: old after a second, and the next one is asked for while this one still goes out. */
-const KEEP = { "cache-control": "public, max-age=0, s-maxage=1, stale-while-revalidate=1" };
+const KEEP = { "cache-control": "public, max-age=0, s-maxage=1, stale-while-revalidate=1, stale-if-error=60" };
 /** A first look at a pair is six questions to the chain. So much of that a visitor may ask for in a minute. */
 const MOST = 90;
+
+const answers = lastGood<Elsewhere & { from: Record<string, string> }>(({ venues, against }) => venues.length > 0 || against !== null);
 
 /** The pools of Raydium and Meteora for two tokens. If there are none, it says what the coin of the two trades against. */
 export async function GET(request: Request, { params }: RouteContext<"/api/venues/[one]/[other]">) {
@@ -26,11 +30,13 @@ export async function GET(request: Request, { params }: RouteContext<"/api/venue
 
   const { get, find, origin } = priceReads();
   try {
-    const venues = await readVenues(keys[0], keys[1], find, get, poolsSeen);
-    const coins = keys.filter((key) => !MONEY.includes(key.toBase58()));
-    const against = venues.length || coins.length !== 1 ? null : await tradesAgainst(coins[0], find, get, poolsSeen);
-    const headers = { ...KEEP, ...origin() };
-    return Response.json({ venues, against: against?.toBase58() ?? null }, { headers });
+    const { from, ...pair } = await answers(names.join("/"), async () => {
+      const venues = await readVenues(keys[0], keys[1], find, get, poolsSeen);
+      const coins = keys.filter((key) => !MONEY.includes(key.toBase58()));
+      const against = venues.length || coins.length !== 1 ? null : await tradesAgainst(coins[0], find, get, poolsSeen);
+      return { venues, against: against?.toBase58() ?? null, from: origin() };
+    });
+    return Response.json(pair, { headers: { ...KEEP, ...from } });
   } catch {
     return refuse("There is no price right now. Try again.", 502);
   }

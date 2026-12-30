@@ -1,11 +1,15 @@
 import { PublicKey } from "@solana/web3.js";
+import { lastGood } from "@/lib/last-good";
 import { isTooMuch } from "@/lib/pace";
 import { priceReads } from "@/lib/price-read";
+import type { PumpCoin } from "@/lib/pump";
 import { readCoin } from "@/lib/pump-read";
 import { ADDRESS, refuse } from "@/lib/rpc";
 
 /** A price is old after a second. Whoever comes in the next one still gets this answer, while the CDN asks for a new one. */
-const KEEP = { "cache-control": "public, max-age=0, s-maxage=1, stale-while-revalidate=1" };
+const KEEP = { "cache-control": "public, max-age=0, s-maxage=1, stale-while-revalidate=1, stale-if-error=60" };
+
+const answers = lastGood<{ coin: PumpCoin | null; from: Record<string, string> }>(({ coin }) => coin !== null);
 
 /** A coin of pump.fun, with everything that a browser needs to work out what a swap of it brings, and to build it. */
 export async function GET(request: Request, { params }: RouteContext<"/api/curve/[mint]">) {
@@ -21,8 +25,8 @@ export async function GET(request: Request, { params }: RouteContext<"/api/curve
 
   const { get, origin } = priceReads();
   try {
-    const coin = await readCoin(key, get);
-    const headers = { ...KEEP, ...origin() };
+    const { coin, from } = await answers(mint, async () => ({ coin: await readCoin(key, get), from: origin() }));
+    const headers = { ...KEEP, ...from };
     // A no is kept for as short as a price is: a coin that is being launched right now is there in a moment.
     return coin
       ? Response.json({ coin }, { headers })
