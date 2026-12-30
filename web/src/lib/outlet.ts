@@ -66,6 +66,10 @@ type Way = { climb: number; high: number; spouts: number[]; figure: Field | null
 
 export class Outlet {
   kind: Fees = "creator";
+  /** From when until when blood comes in at the beginning of the pipe. */
+  flow = { from: -Infinity, until: Infinity };
+  /** Whether the first picture shows the figures filled. */
+  filled = true;
 
   private shown: Fees = "creator";
   private fresh = true;
@@ -107,7 +111,7 @@ export class Outlet {
     const { climb, high, spouts, figure } = ways[shown];
     const down = Math.round(this.sunk * 25);
     const end = Math.round(this.end);
-    const beat = (along: number) => (((along - seconds * PACE) % GAP) + GAP) % GAP < PULSE;
+    const beat = (along: number) => (((along - seconds * PACE) % GAP) + GAP) % GAP < PULSE && this.came(along, seconds);
 
     field.rect(left, ground - 5, 2, 5, 12);
     field.rect(left + 2, ground - 5, 1, 5, 5);
@@ -144,6 +148,7 @@ export class Outlet {
       if (figure) this.figure(field, figure, x - (figure.width >> 1), down, levels[i], since[i], seconds);
       if (down) continue;
       const age = this.age(i, seconds);
+      if (!this.came(this.way(i), seconds - age)) continue;
       const from = this.from();
       const y = Math.round(from + (age < HANGS ? 0 : 0.5 * FALLS * (age - HANGS) ** 2));
       if (y >= this.land(i)) continue;
@@ -157,10 +162,21 @@ export class Outlet {
     }
   }
 
+  /** Whether what is so far along the pipe at a moment came in while there was a flow. */
+  private came(along: number, seconds: number) {
+    const start = seconds - along / PACE;
+    return start >= this.flow.from && start <= this.flow.until;
+  }
+
+  /** How long the way to a spout is. */
+  private way(i: number) {
+    const { high, spouts } = this.ways[this.shown];
+    return spouts[i] - this.left + high;
+  }
+
   /** Seconds since a pulse last came to a spout. */
   private age(i: number, seconds: number) {
-    const { high, spouts } = this.ways[this.shown];
-    return ((((seconds * PACE - spouts[i] + this.left - high) % GAP) + GAP) % GAP) / PACE;
+    return ((((seconds * PACE - this.way(i)) % GAP) + GAP) % GAP) / PACE;
   }
 
   /** The row in which a drop appears: under its spout, or inside where the pipe goes into something. */
@@ -182,7 +198,7 @@ export class Outlet {
       this.fresh = false;
       this.shown = kind;
       this.end = ways[kind].climb;
-      levels.fill(MOST[kind]);
+      levels.fill(this.filled ? MOST[kind] : 0);
     }
     if (this.shown !== kind) {
       this.sunk += step / SINKS;
@@ -200,7 +216,7 @@ export class Outlet {
       since[i] += step;
       const falls = HANGS + Math.sqrt((2 * Math.max(this.land(i) - this.from(), 1)) / FALLS);
       const age = this.age(i, seconds);
-      if (this.sunk || age < falls || age - step >= falls) continue;
+      if (this.sunk || age < falls || age - step >= falls || !this.came(this.way(i), seconds - age)) continue;
       since[i] = 0;
       levels[i] = Math.min(levels[i] + MOST[this.shown] / FILL[this.shown], MOST[this.shown]);
     }
