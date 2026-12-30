@@ -3014,22 +3014,27 @@ pub(crate) mod tests {
         put_real_block(&db, &seed, 1_005, &wrong, &[0x5a; 64]);
         db.put_block_shred_leaves(1_005, &shreds).unwrap();
         put_real_block(&db, &seed, 1_007, &parent_block(&seed, 1_006), &[0x5a; 64]);
-        // Sealed by somebody else than the leader.
-        let (mut stolen, shreds) = real_block(&seed, 1_008, &next, &[0x5a; 64], &[0x5b; 64]);
-        stolen.leader = ed25519_public_key(&[0x78; 32]);
-        db.put_block_proof(&stolen).unwrap();
-        db.put_block_shred_leaves(1_008, &encode_block_shred_leaves_payload(&shreds))
-            .unwrap();
+        // Sealed by somebody else than the leader, and a blockhash that is not the one in the shreds.
+        for (slot, is_stolen) in [(1_008, true), (1_009, false)] {
+            let (mut record, shreds) = real_block(&seed, slot, &next, &[0x5a; 64], &[0x5b; 64]);
+            if is_stolen {
+                record.leader = ed25519_public_key(&[0x78; 32]);
+            } else {
+                record.last_blockhash[31] ^= 1;
+            }
+            db.put_block_proof(&record).unwrap();
+            db.put_block_shred_leaves(slot, &encode_block_shred_leaves_payload(&shreds)).unwrap();
+        }
         assert_eq!(newest().unwrap(), 1_002);
-        for slot in 1_003..=1_008 {
+        for slot in 1_003..=1_009 {
             assert!(prove_block(&db, slot, "block", None, None).is_err(), "slot {slot}");
         }
 
         // A block of the future is waited for as long as it takes, one of the past is not.
         let retry = |slot| prove_block(&db, slot, "block", None, None).unwrap_err().retry_ms;
-        assert_eq!(retry(1_018), Some(5_000));
-        assert_eq!(retry(1_008 - PROOF_CAN_COME + 1), Some(1_000));
-        assert_eq!(retry(1_008 - PROOF_CAN_COME), None);
+        assert_eq!(retry(1_019), Some(5_000));
+        assert_eq!(retry(1_009 - PROOF_CAN_COME + 1), Some(1_000));
+        assert_eq!(retry(1_009 - PROOF_CAN_COME), None);
         assert_eq!(retry(u64::MAX), Some(u64::MAX));
     }
 

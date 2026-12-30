@@ -4,7 +4,7 @@ use super::super::tests::{
     build_engine, make_mint_data, make_token_account_data, read_response_json,
 };
 use super::super::{
-    RpcEngine, ERR_ACCOUNT_STALE, ERR_INVALID_PARAMS, SPL_TOKEN_PROGRAM_STR,
+    RpcEngine, ERR_ACCOUNT_STALE, ERR_INVALID_PARAMS, FINALIZED_SLOT_LAG, SPL_TOKEN_PROGRAM_STR,
 };
 use super::MAX_EXACT_LAG_SLOTS;
 use crate::db::{StateDb, SYSVAR_CLOCK_ID};
@@ -207,6 +207,26 @@ async fn untouched_accounts_are_right_at_the_tip_and_touched_ones_at_the_snapsho
 }
 
 #[tokio::test]
+async fn a_finalized_answer_is_not_newer_than_the_finalized_slot() {
+    let (engine, db, _dir) = build_engine(String::new(), "");
+    snapshot(&db, X, &[(ALICE, wallet(10)), (BOB, wallet(20))]);
+    let tip = X + FINALIZED_SLOT_LAG + 8;
+    for slot in X + 1..=tip {
+        block(&db, slot, slot - 1, if slot == tip { &[BOB] } else { &[] });
+        // The snapshot is made of a rooted bank: X is finalized, even if 32 slots have not passed.
+        let finalized = X.max(slot - FINALIZED_SLOT_LAG);
+        for (commitment, expected) in [("confirmed", slot), ("finalized", finalized)] {
+            let params = json!([encode_pubkey(&ALICE), { "commitment": commitment }]);
+            let answer = ask(&engine, "getBalance", params).await;
+            assert_eq!(slot_of(&answer), expected, "{commitment} at {slot}");
+        }
+    }
+    let both = [ALICE, BOB].map(|key| encode_pubkey(&key));
+    let params = json!([both, { "commitment": "finalized" }]);
+    assert_eq!(slot_of(&ask(&engine, "getMultipleAccounts", params).await), X);
+}
+
+#[tokio::test]
 async fn behind_a_missing_block_nothing_is_known_of_untouched_accounts() {
     let (engine, db, _dir) = build_engine(String::new(), "");
     snapshot(&db, X, &[(ALICE, wallet(10))]);
@@ -250,6 +270,31 @@ async fn what_is_not_exact_is_refused_with_both_slots() {
     block(&db, farthest + 1, farthest, &[]);
     for (method, params) in questions() {
         refused(&ask(&engine, method, params).await, X, farthest + 1);
+    }
+}
+
+/// The layers are there within seconds, the full snapshot takes much longer.
+#[tokio::test]
+async fn before_the_full_snapshot_is_in_only_what_a_layer_lists_is_known() {
+    let (engine, db, _dir) = build_engine(String::new(), "");
+    db.apply_layer(layer(X - 100, X, &world()), false).unwrap();
+    let [alice, nobody] = [ALICE, NOBODY].map(|key| encode_pubkey(&key));
+    let answer = ask(&engine, "getBalance", json!([alice])).await;
+    assert_eq!((slot_of(&answer), &answer["result"]["value"]), (X, &json!(10)));
+
+    // It may well be there, just not changed since the base of the layer.
+    for (method, params) in [
+        ("getBalance", json!([nobody])),
+        ("getAccountInfo", json!([nobody])),
+        ("getMultipleAccounts", json!([[alice, nobody]])),
+    ] {
+        let answer = ask(&engine, method, params).await;
+        assert_eq!(answer["error"]["code"], ERR_ACCOUNT_STALE, "{method}: {answer}");
+        assert_eq!(answer["error"]["data"]["staleAccounts"], json!([nobody]), "{method}");
+    }
+    for (method, params) in questions().into_iter().filter(|(_, params)| params[1].is_object()) {
+        let answer = ask(&engine, method, params).await;
+        assert_eq!(answer["error"]["code"], ERR_ACCOUNT_STALE, "{method}: {answer}");
     }
 }
 
