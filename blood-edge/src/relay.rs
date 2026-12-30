@@ -897,42 +897,35 @@ impl RegionalRelay {
             }
         };
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
+        // In a task of its own: whoever wins the race, the other rails still carry the transaction to its end.
+        // Dropping a `JoinHandle` leaves its task running, dropping the request itself would cancel it.
+        let sent = tokio::spawn(async move {
+            let resp = req.send().await.map_err(|err| (None::<StatusCode>, err.to_string()))?;
+            let status = resp.status();
+            match resp.bytes().await {
+                Ok(body) => Ok((status, body)),
+                Err(err) => Err((Some(status), format!("body read error: {err}"))),
+            }
+        })
+        .await
+        .unwrap_or_else(|err| Err((None, format!("rail task error: {err}"))));
+
+        let (status, resp_body) = match sent {
+            Ok(answer) => answer,
+            Err((status, err)) => {
                 warn!(
                     rail = %rail.winner_label,
                     url = %rail.url,
+                    status = status.map(|s| s.as_u16()),
                     error = %err,
                     "write relay rail transport failure"
                 );
                 return RailAttempt::Failure(RailFailure {
                     kind: rail.kind,
-                    status: None,
+                    status,
                     body: None,
                     has_jsonrpc_error: false,
                     transport_error: Some(format!("{}: {err}", rail.winner_label)),
-                });
-            }
-        };
-
-        let status = resp.status();
-        let resp_body = match resp.bytes().await {
-            Ok(b) => b,
-            Err(err) => {
-                warn!(
-                    rail = %rail.winner_label,
-                    url = %rail.url,
-                    status = status.as_u16(),
-                    error = %err,
-                    "write relay rail failed reading response body"
-                );
-                return RailAttempt::Failure(RailFailure {
-                    kind: rail.kind,
-                    status: Some(status),
-                    body: None,
-                    has_jsonrpc_error: false,
-                    transport_error: Some(format!("{}: body read error: {err}", rail.winner_label)),
                 });
             }
         };
@@ -1428,6 +1421,44 @@ mod tests {
         assert!(outcome.winner.starts_with("local-jito:"));
         assert!(String::from_utf8_lossy(&outcome.body).contains("LocalJitoSigFast"));
         assert_eq!(relay.status_json()["primary_wins"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn the_slower_rail_still_finishes_after_the_race_is_won() {
+        let (jito_url, _) = spawn_mock_http_server(
+            StatusCode::OK,
+            r#"{"jsonrpc":"2.0","result":"LocalJitoSigFast","id":3}"#,
+            Duration::ZERO,
+        )
+        .await;
+
+        // An origin that hands the transaction on only after its preflight, as `blood-state` does.
+        let handed_on = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&handed_on);
+        let router = Router::new().route(
+            "/",
+            post(move || async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                r#"{"jsonrpc":"2.0","result":"OriginSlowSig","id":3}"#
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let origin_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let relay =
+            RegionalRelay::from_parts("IST", Some(&jito_url), None, None, 1_500, Client::new())
+                .expect("relay");
+        let req_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":3,"method":"sendTransaction","params":["AAAA"]}"#,
+        );
+        let outcome = relay.race_send_transaction(req_body, &origin_url, None).await;
+
+        assert!(outcome.winner.starts_with("local-jito:"));
+        assert_eq!(handed_on.load(Ordering::SeqCst), 0, "Jito answers first");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(handed_on.load(Ordering::SeqCst), 1, "the origin still gets to hand it on");
     }
 
     #[tokio::test]
