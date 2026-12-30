@@ -211,6 +211,31 @@ test("a pool that nobody has ever opened is not there, and one that cannot be re
   assert.deepEqual([lost.status, lost.body], [502, { error: "The pool cannot be read right now." }]);
 });
 
+test("pools of others that could not be looked for are looked for again right away", async () => {
+  const [one, other] = [WSOL, Keypair.generate().publicKey].map(String);
+  // What the RPC says while it does not have every account yet.
+  const refused: Page = () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32016, message: "Not every account is here yet." } });
+  let list = refused;
+  const { get, asked } = site({ "/state/accounts": state({ ...chain }), "/market/rpc/accounts": engine(), "/state/health": filed(true), "rpc getProgramAccountsV2": (body) => list(body) });
+  const look = async () => {
+    const { status, body } = await get("venues/[one]/[other]", { one, other });
+    return [status, body.venues, asked.get("rpc getProgramAccountsV2")];
+  };
+  const [, , first] = await look();
+  assert.ok(Number(first) > 0);
+  assert.deepEqual(await look(), [502, undefined, first]);
+  list = nothing;
+  const { now } = Date;
+  Date.now = () => now() + 2_000;
+  try {
+    const [status, venues, all] = await look();
+    assert.deepEqual([status, venues], [200, []]);
+    assert.ok(Number(all) > Number(first));
+  } finally {
+    Date.now = now;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The list of tokens and the search in it
 // ---------------------------------------------------------------------------

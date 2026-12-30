@@ -11,20 +11,21 @@ import type { Find } from "./venue-read";
 
 type Found = Awaited<ReturnType<Find>>;
 
-/** The pools of a pair stay the same for a while. If there are none, one may be opened any moment. */
-const [FOUND_MS, NONE_MS] = [60_000, 10_000];
+/** The pools of a pair stay the same for a while. If there are none, one may be opened any moment. Whoever could not say it is
+ *  asked again right away. */
+const [FOUND_MS, NONE_MS, FAILED_MS] = [60_000, 10_000, 1_500];
 /** Nobody waits longer than this for a look around. What comes later is there for the next one who asks. */
 const LOOK_MS = 1_800;
 const MOST_FOUND = 500;
 const found = new Map<string, { until: number; items: Promise<Found> }>();
 
-/** The address of a pool stands first in the rows of the engine, and its exchange behind it. */
-const POOL_ROWS_MS = 1_500;
+/** The address of a pool stands first in the rows of the engine, and its exchange behind it. They are asked for this often. */
+const POOL_ROWS_SECONDS = 5;
 
 /** The pools that the engine has seen a token traded in. It may not know all of them, and it knows nothing of some tokens. */
 export async function poolsSeen(mint: string): Promise<PublicKey[]> {
   try {
-    const text = await readMarket(`/market/pools/${mint}`, POOL_ROWS_MS);
+    const text = await readMarket(`/market/pools/${mint}`, POOL_ROWS_SECONDS);
     const rows = text ? (JSON.parse(text) as { pools?: unknown }).pools : null;
     return Array.isArray(rows) ? rows.flatMap((row) => (Array.isArray(row) && typeof row[0] === "string" ? [new PublicKey(row[0])] : [])) : [];
   } catch {
@@ -56,8 +57,7 @@ export function priceReads() {
       sources.push("blood-state");
       const items = bloodFindAccounts(program.toBase58(), size, keys.map(([at, key]) => [at, key.toBase58()]), from, to).then((all) => all.map(({ address, data }) => ({ address: new PublicKey(address), data })));
       const asked = { until: Date.now() + FOUND_MS, items };
-      // A no may be over in a moment, and so may a failure.
-      items.then((all) => all.length > 0, () => false).then((some) => (asked.until = Date.now() + (some ? FOUND_MS : NONE_MS)));
+      items.then((all) => (all.length ? FOUND_MS : NONE_MS), () => FAILED_MS).then((ms) => (asked.until = Date.now() + ms));
       found.delete(name);
       if (found.size >= MOST_FOUND) found.delete(found.keys().next().value!);
       found.set(name, asked);

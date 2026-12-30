@@ -273,8 +273,9 @@ interface Spot {
 
 const known = new Map<string, { until: number; spots: Spot[] }>();
 const MOST_KNOWN = 3_000;
-/** How long the pools of a pair stay known: long if there are any, and a moment if none is there yet. */
-const [STAYS_MS, NONE_MS] = [600_000, 15_000];
+/** How long the pools of a pair stay known: long if there are any, a moment if none is there yet, and less if not everybody
+ *  could say what he has. */
+const [STAYS_MS, NONE_MS, PART_MS] = [600_000, 15_000, 2_000];
 /** So many of every kind are looked at closely, the deepest ones. */
 const CLOSE = 3;
 /** Anybody can open a pool, and most hold next to nothing: a swap there would cost more than it brings. With less than
@@ -346,7 +347,7 @@ async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get, s
   const spots = KINDS.flatMap((kind) => deep.filter((spot) => spot.kind === kind).slice(0, CLOSE));
   known.delete(name);
   if (known.size >= MOST_KNOWN) known.delete(known.keys().next().value!);
-  known.set(name, { until: Date.now() + (spots.length && all.whole ? STAYS_MS : NONE_MS), spots });
+  known.set(name, { until: Date.now() + (!all.whole ? PART_MS : spots.length ? STAYS_MS : NONE_MS), spots });
   return spots;
 }
 

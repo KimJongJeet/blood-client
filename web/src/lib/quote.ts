@@ -302,6 +302,23 @@ async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | 
   return worth < 10n ? "The amount is too small." : `There is not enough ${other.symbol} here for that many ${token.symbol}.`;
 }
 
+/** Whoever has a price waits no longer than this for those who may have a better one. In a moment they are all asked again. */
+const BETTER_MS = 600;
+
+/** Waits until all of them have answered or failed. As soon as `enough` says that there is a price, the others have `BETTER_MS` left. */
+function hear(asked: Promise<unknown>[], enough: () => boolean): Promise<PromiseSettledResult<unknown>[]> {
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const look = () => void (timer ??= enough() ? setTimeout(resolve, BETTER_MS, []) : undefined);
+    look();
+    for (const one of asked) one.then(look, () => undefined);
+    void Promise.allSettled(asked).then((answers) => {
+      clearTimeout(timer);
+      resolve(answers);
+    });
+  });
+}
+
 /** Said when somebody who may have a price does not answer. The site's own routes say the same. */
 const SILENT = "There is no price right now. Try again.";
 
@@ -312,76 +329,46 @@ const SILENT = "There is no price right now. Try again.";
 export async function quote(known: PoolView[] | null, from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
   const pools = known ?? [];
   const bridges = bridgesFor(from, to);
-  const [directSettled, bridgeSettled] = await Promise.all([
-    Promise.allSettled([pumpCoin(from.mint, signal), pumpCoin(to.mint, signal), venuesOf(from.mint, to.mint, signal)] as const),
-    Promise.all(
-      bridges.map(async (bridge) => {
-        const [first, second] = await Promise.allSettled([venuesOf(from.mint, bridge.mint, signal), venuesOf(bridge.mint, to.mint, signal)]);
-        return { bridge, first, second };
-      }),
-    ),
-  ]);
+  // The pair itself, and the two halves of every way around it.
+  const pairs = [[from, to], ...bridges.flatMap((bridge) => [[from, bridge], [bridge, to]])];
+  const has = {
+    sold: null as PumpCoin | null,
+    bought: null as PumpCoin | null,
+    soldCurve: null as LaunchCurve | null,
+    boughtCurve: null as LaunchCurve | null,
+    venues: pairs.map((): Elsewhere | null => null),
+  };
+  const best = (): Quote | null => {
+    const [direct, ...halves] = has.venues.map((one) => one?.venues);
+    const straight = quoteDirect({ ...has, pools, venues: direct }, from, to, amount, slippage);
+    const around = bridges.map((bridge, i) => quoteViaBridge({ ...has, pools, firstVenues: halves[2 * i], secondVenues: halves[2 * i + 1] }, from, bridge, to, amount, slippage));
+    return around.reduce(better, straight);
+  };
+
+  const answers = await hear(
+    [
+      pumpCoin(from.mint, signal).then((coin) => (has.sold = coin)),
+      pumpCoin(to.mint, signal).then((coin) => (has.bought = coin)),
+      ...pairs.map(([one, other], i) => venuesOf(one.mint, other.mint, signal).then((some) => (has.venues[i] = some))),
+    ],
+    () => best() !== null,
+  );
   signal.throwIfAborted();
-  const [sold, bought, elsewhere] = directSettled;
-  const out = sold.status === "fulfilled" ? sold.value : null;
-  const into = bought.status === "fulfilled" ? bought.value : null;
-  const directVenues = elsewhere.status === "fulfilled" ? elsewhere.value.venues : [];
-
-  let best = quoteDirect({ pools, sold: out, bought: into, venues: directVenues }, from, to, amount, slippage);
-
-  for (const { bridge, first, second } of bridgeSettled) {
-    const hopped = quoteViaBridge(
-      {
-        pools,
-        sold: out,
-        bought: into,
-        firstVenues: first.status === "fulfilled" ? first.value.venues : [],
-        secondVenues: second.status === "fulfilled" ? second.value.venues : [],
-      },
-      from,
-      bridge,
-      to,
-      amount,
-      slippage,
-    );
-    best = better(best, hopped);
-  }
-  if (best) return best;
+  const price = best();
+  if (price) return price;
 
   // If no Blood pool, pump.fun curve/pool, or DEX venue matched, check Raydium LaunchLab and Meteora DBC bonding curves.
-  const curves = await Promise.allSettled([out ? null : launchCurveOf(from.mint, signal), into ? null : launchCurveOf(to.mint, signal)]);
+  const curves = await Promise.allSettled([
+    has.sold ? null : launchCurveOf(from.mint, signal).then((curve) => (has.soldCurve = curve)),
+    has.bought ? null : launchCurveOf(to.mint, signal).then((curve) => (has.boughtCurve = curve)),
+  ]);
   signal.throwIfAborted();
-  const [soldCurve, boughtCurve] = curves.map((one) => (one.status === "fulfilled" ? one.value : null));
-  if (soldCurve || boughtCurve) {
-    best = quoteDirect({ pools, sold: out, bought: into, soldCurve, boughtCurve, venues: directVenues }, from, to, amount, slippage);
-    for (const { bridge, first, second } of bridgeSettled) {
-      const hopped = quoteViaBridge(
-        {
-          pools,
-          sold: out,
-          bought: into,
-          soldCurve,
-          boughtCurve,
-          firstVenues: first.status === "fulfilled" ? first.value.venues : [],
-          secondVenues: second.status === "fulfilled" ? second.value.venues : [],
-        },
-        from,
-        bridge,
-        to,
-        amount,
-        slippage,
-      );
-      best = better(best, hopped);
-    }
-    if (best) return best;
-  }
+  const onCurve = has.soldCurve || has.boughtCurve ? best() : null;
+  if (onCurve) return onCurve;
 
   // Whoever did not answer may well have had a price.
-  if (sold.status === "rejected") throw sold.reason;
-  if (bought.status === "rejected") throw bought.reason;
-  if (elsewhere.status === "rejected") throw elsewhere.reason;
-  for (const one of [...bridgeSettled.flatMap(({ first, second }) => [first, second]), ...curves]) if (one.status === "rejected") throw one.reason;
+  for (const one of [...answers, ...curves]) if (one.status === "rejected") throw one.reason;
   const pair = [from.mint, to.mint];
   if (!known || pools.some(({ old, a, b }) => old && pair.includes(a.mint) && pair.includes(b.mint))) throw new Said(SILENT);
-  throw new Said(await refusal(from, to, amount, out, into, elsewhere.value));
+  throw new Said(await refusal(from, to, amount, has.sold, has.bought, has.venues[0]!));
 }

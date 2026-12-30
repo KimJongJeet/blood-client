@@ -244,6 +244,25 @@ test("one source that does not answer does not stop the others", async () => {
   assert.deepEqual((await swap(SOL, STRANGE, 10n ** 9n)).way, ["Meteora pool"]);
 });
 
+test("a price that is there waits only a moment for those who say nothing, and a better one that comes in time still wins", async () => {
+  answers[BLOOD.mint] = await coinOf(BLOOD.mint);
+  const { out } = await swap(SOL, BLOOD, 10n ** 9n);
+  const site = globalThis.fetch;
+  const slow = (ms: number) => {
+    globalThis.fetch = (async (url: string) => {
+      if (url.startsWith("/api/venues/")) await new Promise((resolve) => setTimeout(resolve, ms).unref());
+      return site(url);
+    }) as typeof fetch;
+  };
+  const start = performance.now();
+  slow(60_000);
+  assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["PumpSwap pool"]);
+  assert.ok(performance.now() - start < 1_000, `${performance.now() - start}`);
+  elsewhere = { venues: [venue("cpmm", SOL, 10n ** 12n, BLOOD, out * 1_100n)], against: null };
+  slow(100);
+  assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["Raydium pool"]);
+});
+
 test("says what a coin of another exchange can be paid with, and what is wrong with an amount", async () => {
   elsewhere = { venues: [], against: USDC_MINT };
   await assert.rejects(swap(SOL, STRANGE, 10n ** 9n), { message: "ODD can only be bought with USDC." });
