@@ -665,6 +665,15 @@ fn prepare_and_persist_block(
             .collect()
     });
 
+    // Every account that this block could have written, votes included. They are marked before the block
+    // counts as recorded, see `exact.rs`.
+    let touches = db.touches_of(
+        slot,
+        block.parent_slot,
+        &block.blockhash,
+        parsed_all.iter().map(|(_, parsed, ..)| parsed.as_ref()),
+    );
+
     let mut stored_txs: Vec<StoredTx> = Vec::with_capacity(parsed_all.len() / 3 + 1);
     let mut indexed_keys_per_tx: Vec<Vec<[u8; 32]>> = Vec::with_capacity(parsed_all.len() / 3 + 1);
     let mut non_vote_writable_per_tx: Vec<Vec<[u8; 32]>> =
@@ -815,7 +824,12 @@ fn prepare_and_persist_block(
     };
 
     // 2. Atomically persist block + non-vote txs + full static/ALT addr_sigs.
-    db.put_block_and_txs_with_keys(&stored_block, &stored_txs, &indexed_keys_per_tx)?;
+    db.put_block_with_touches(
+        &stored_block,
+        &stored_txs,
+        &indexed_keys_per_tx,
+        Some(&touches),
+    )?;
 
     let mut report = BlockProcessReport {
         slot,
@@ -830,7 +844,9 @@ fn prepare_and_persist_block(
     let mut fast_path_updates: Vec<([u8; 32], StoredAccount)> = Vec::new();
 
     // 3. Account state maintenance: dirty-slot log while snapshot loads, live fast-path + stale once ready.
-    if snapshot_active {
+    if db.exact_slot() > 0 {
+        // Rows come from snapshots only, and the marks of this block are already set.
+    } else if snapshot_active {
         let mut all_writable = Vec::new();
         for wkeys in &non_vote_writable_per_tx {
             all_writable.extend_from_slice(wkeys);

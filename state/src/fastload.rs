@@ -2327,8 +2327,9 @@ mod tests {
         db.adopt_fastload(&out)
     }
 
-    /// Column families that have nothing to do with accounts.
-    const OTHER_CFS: [&str; 5] = [CF_BLOCKS, CF_TXS, CF_ADDR_SIGS, CF_DIRTY_SLOTS, CF_PROOFS];
+    /// Column families that have nothing to do with accounts. `dirty_slots` does: it holds what belongs to the
+    /// exact slot.
+    const OTHER_CFS: [&str; 4] = [CF_BLOCKS, CF_TXS, CF_ADDR_SIGS, CF_PROOFS];
 
     #[test]
     fn the_newest_version_of_an_account_stays() {
@@ -2439,11 +2440,10 @@ mod tests {
         let keys: Vec<[u8; 32]> = vecs[0].1.iter().map(|(key, _)| *key).collect();
 
         let done = AtomicBool::new(false);
-        let (during, after) = std::thread::scope(|scope| {
+        let during = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 let mut rng = Rng(5);
                 let names: Vec<[u8; 32]> = (0..5).map(|_| rng.key()).collect();
-                let mut after: HashMap<[u8; 32], StoredAccount> = HashMap::new();
                 let mut batches = [0, 0];
                 for slot in SLOT + 1.. {
                     let is_done = done.load(Ordering::Acquire);
@@ -2457,14 +2457,11 @@ mod tests {
                         .collect();
                     db.put_accounts_batch(&rows).unwrap();
                     batches[is_done as usize] += 1;
-                    if is_done {
-                        after.extend(rows);
-                    }
                     if batches[1] > 20 {
                         break;
                     }
                 }
-                (batches[0], after)
+                batches[0]
             });
             std::thread::sleep(Duration::from_millis(50));
             db.adopt_fastload(&out).unwrap();
@@ -2473,9 +2470,11 @@ mod tests {
         });
 
         assert!(during > 20, "only {during} batches");
-        for (key, acct) in &after {
-            assert_eq!(db.get_account(key).unwrap().as_ref(), Some(acct));
-        }
+        // From the swap on, only snapshots write accounts. A batch that waited for the lock is dropped as well.
+        let expected_dir = tempdir().unwrap();
+        let expected = StateDb::open(expected_dir.path(), 64).unwrap();
+        put_with_the_other_loader(&expected, &vecs);
+        assert!(accounts_of(&db) == accounts_of(&expected));
         assert_indexes_fit(&db);
     }
 

@@ -5,6 +5,9 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod appendvec;
 mod db;
 mod events;
+mod exact;
+#[cfg(test)]
+mod exact_tests;
 mod grpc;
 mod http;
 mod jito;

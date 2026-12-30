@@ -1497,6 +1497,7 @@ fn parse_memcmp_filter(val: &Value) -> Result<MemcmpFilter, RpcFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::exact::tests::complete_snapshot;
     use crate::events::{
         EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, MAX_SUBS_PER_CLIENT,
     };
@@ -2463,7 +2464,7 @@ mod tests {
             },
         )])
         .unwrap();
-        db.set_snapshot_ready(600_000_000).unwrap();
+        complete_snapshot(&db, 600_000_000);
 
         hub.fee_oracle()
             .record_block(600_000_001, &[(25_000, vec![wallet]), (75_000, vec![wallet])]);

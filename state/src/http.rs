@@ -911,6 +911,7 @@ struct SnapshotProgressResponse {
     total_bytes: u64,
     accounts_loaded: u64,
     owner_tokens_loaded: u64,
+    reason: Option<String>,
     last_error: Option<String>,
 }
 
@@ -924,6 +925,7 @@ impl From<SnapshotProgress> for SnapshotProgressResponse {
             total_bytes: p.total_bytes,
             accounts_loaded: p.accounts_loaded,
             owner_tokens_loaded: p.owner_tokens_loaded,
+            reason: p.reason,
             last_error: p.last_error,
         }
     }
@@ -4662,6 +4664,7 @@ async fn handle_jito_inflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::exact::tests::complete_snapshot;
     use crate::jito::{JitoConfig, JITO_BUNDLE_ID_HEADER};
     use crate::types::{StoredBlock, StoredTx};
     use axum::http::header::{HeaderName, HeaderValue};
@@ -4927,7 +4930,7 @@ mod tests {
         assert_eq!(absent_before["sure"], false);
 
         // Mark snapshot ready and re-check absent + closed + present accounts!
-        state.db.set_snapshot_ready(1_005).unwrap();
+        complete_snapshot(&state.db, 1_005);
         let absent_after: Value = client
             .get(format!("{base}/state/account/{}", encode_pubkey(&absent_acct)))
             .send()
@@ -5748,7 +5751,7 @@ mod tests {
                 },
             )])
             .unwrap();
-        state.db.set_snapshot_ready(9_876).unwrap();
+        complete_snapshot(&state.db, 9_876);
 
         let bal_resp = client
             .post(format!("{base}/rpc"))
@@ -6862,7 +6865,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let early: Value = early.json().await.unwrap();
         assert_eq!((&early["ok"], &early["exactSlot"]), (&Value::Bool(false), &serde_json::json!(0)));
         assert!(early.get("exists").is_none());
-        db.set_snapshot_ready(900_001).unwrap();
+        complete_snapshot(&db, 900_001);
 
         // 1. /v1/alpenglow & /state/v1/alpenglow
         for p in ["/v1/alpenglow", "/state/v1/alpenglow"] {

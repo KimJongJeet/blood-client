@@ -6,7 +6,9 @@
 //! without a gap; one that was written is known only as it was at X. So an answer carries C when
 //! all of its accounts are untouched, and X as soon as one of them is not. A list (accounts of an
 //! owner, a mint, a program) is always the list of X, because a block after X may have added an
-//! account the index does not have yet. What is not known to be exact is refused, never guessed.
+//! account the index does not have yet. An account in doubt is known only at an older slot than X, so
+//! it is answered with that slot, but never together with accounts that are known at X. What is not
+//! known to be exact is refused, never guessed.
 
 use super::{
     encode_pubkey, err_outcome, err_outcome_with_data, json, param_arr_get, DispatchOutcome, Value,
@@ -137,15 +139,22 @@ pub(crate) fn read_accounts(
         .read_exact(keys)
         .map_err(|err| NotExact::Failed(format!("state db error: {err}")))?;
     let (exact_slot, tip) = (read.exact_slot, read.tip.max(read.exact_slot));
-    let recent = is_recent(exact_slot, tip);
+    // C if all are untouched, X if one is not, and lower than that only with an account in doubt.
+    let slots = read.accounts.iter().map(|account| account.slot);
+    let lowest = slots.clone().min().unwrap_or(read.contiguous);
+    let floor = if slots.clone().all(|slot| slot == lowest) {
+        lowest
+    } else {
+        exact_slot
+    };
+    let recent = is_recent(exact_slot, tip) && is_recent(floor.min(exact_slot), tip);
 
     let mut unknown: Vec<[u8; 32]> = Vec::new();
-    let mut touched = false;
     for (key, account) in keys.iter().zip(&read.accounts) {
-        if !(recent && account.exact) && !unknown.contains(key) {
+        let known = recent && account.exact && account.slot >= floor;
+        if !known && !unknown.contains(key) {
             unknown.push(*key);
         }
-        touched |= account.touched;
     }
     if !unknown.is_empty() {
         return Err(NotExact::Unknown {
@@ -155,10 +164,10 @@ pub(crate) fn read_accounts(
         });
     }
 
-    let slot = if touched {
-        exact_slot
+    let slot = if lowest <= exact_slot {
+        lowest
     } else {
-        let newest = read.contiguous.min(tip).max(exact_slot);
+        let newest = lowest.min(tip).max(exact_slot);
         // A layer is made of a rooted bank, so X itself is always finalized.
         at.finalized_slot
             .map_or(newest, |slot| newest.min(slot.max(exact_slot)))
@@ -226,4 +235,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

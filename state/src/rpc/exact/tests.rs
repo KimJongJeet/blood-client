@@ -8,6 +8,8 @@ use super::super::{
 };
 use super::MAX_EXACT_LAG_SLOTS;
 use crate::db::{StateDb, SYSVAR_CLOCK_ID};
+use crate::exact::Touches;
+use crate::exact_tests::layer;
 use crate::proof::{
     compute_account_commitment_v2, ed25519_verify, encode_account_receipt_v2, sha256,
 };
@@ -19,6 +21,7 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -60,15 +63,25 @@ fn mint(decimals: u8, supply: u64) -> StoredAccount {
     account(SPL_TOKEN_PROGRAM_ID, 1_461_600, make_mint_data(decimals, supply, None))
 }
 
-/// The accounts as a complete snapshot of `slot` has them.
-fn snapshot(db: &StateDb, slot: u64, accounts: &[(Key, StoredAccount)]) {
-    db.put_accounts_batch(accounts).unwrap();
+/// The stored rows are all accounts of a full snapshot of `slot`.
+pub(crate) fn complete_snapshot(db: &StateDb, slot: u64) {
+    db.set_full_slot(slot).unwrap();
     db.set_snapshot_ready(slot).unwrap();
 }
 
+/// The accounts as they are at `slot`: in the full snapshot, and after that in a layer on top of it.
+pub(crate) fn snapshot(db: &StateDb, slot: u64, accounts: &[(Key, StoredAccount)]) {
+    if db.exact_slot() == 0 {
+        db.put_accounts_batch(accounts).unwrap();
+        complete_snapshot(db, slot);
+    } else {
+        db.apply_layer(layer(db.exact_slot(), slot, accounts), false)
+            .unwrap();
+    }
+}
+
 /// Records a block whose transactions could have written `touched`.
-fn block(db: &StateDb, slot: u64, parent_slot: u64, touched: &[Key]) {
-    db.mark_accounts_stale(touched, slot).unwrap();
+pub(crate) fn block(db: &StateDb, slot: u64, parent_slot: u64, touched: &[Key]) {
     let block = StoredBlock {
         slot,
         blockhash: encode_pubkey(&sha256(&slot.to_le_bytes())),
@@ -91,7 +104,16 @@ fn block(db: &StateDb, slot: u64, parent_slot: u64, touched: &[Key]) {
         raw: vec![1, 2, 3],
     };
     let txs = if touched.is_empty() { &[][..] } else { std::slice::from_ref(&tx) };
-    db.put_block_and_txs(&block, txs).unwrap();
+    let touches = Touches {
+        slot,
+        parent: parent_slot,
+        hash: sha256(&slot.to_le_bytes())[..8].try_into().unwrap(),
+        keys: touched.to_vec(),
+        ..Touches::default()
+    };
+    let indexed: Vec<Vec<Key>> = txs.iter().map(|tx| tx.writable.clone()).collect();
+    db.put_block_with_touches(&block, txs, &indexed, Some(&touches))
+        .unwrap();
 }
 
 fn signature_in(slot: u64) -> [u8; 64] {
@@ -217,7 +239,7 @@ async fn what_is_not_exact_is_refused_with_both_slots() {
         refused(&ask(&engine, method, params).await, 0, X + 1);
     }
 
-    db.set_snapshot_ready(X).unwrap();
+    complete_snapshot(&db, X);
     let farthest = X + MAX_EXACT_LAG_SLOTS;
     block(&db, farthest, farthest - 1, &[]);
     for (method, params) in questions() {
@@ -297,6 +319,92 @@ async fn a_list_is_the_whole_one_of_the_snapshot() {
         assert_eq!(slot_of(&answer), X, "{method}");
         assert_eq!(answer["result"]["value"].as_array().unwrap().len(), len, "{method}");
     }
+}
+
+/// Every layer closes a quarter of Alice's accounts and opens as many new ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_is_never_made_of_two_snapshots() {
+    const LAYERS: u32 = 8;
+    let (engine, db, _dir) = build_engine(String::new(), "");
+    let accounts_in = |n: u32| -> Vec<(Key, StoredAccount)> {
+        (n * 500..n * 500 + 2_000)
+            .map(|i| {
+                let mut key = [0x11; 32];
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                (key, token(MINT, ALICE, u64::from(n)))
+            })
+            .collect()
+    };
+    snapshot(&db, X, &[(MINT, mint(0, 1))]);
+    db.apply_layer(layer(X, X + 1, &accounts_in(0)), false).unwrap();
+
+    let writer = tokio::task::spawn_blocking(move || {
+        for n in 1..LAYERS {
+            db.apply_layer(layer(X, X + 1 + u64::from(n), &accounts_in(n)), false).unwrap();
+        }
+    });
+    let config = json!({ "encoding": "base64", "dataSlice": { "offset": 64, "length": 1 } });
+    let list = json!([encode_pubkey(&ALICE), { "programId": SPL_TOKEN_PROGRAM_STR }, config]);
+    let mut slot = 0;
+    while slot < X + u64::from(LAYERS) {
+        let answer = ask(&engine, "getTokenAccountsByOwner", list.clone()).await;
+        slot = slot_of(&answer);
+        let n = u32::try_from(slot - X - 1).unwrap();
+        let mut found: Vec<u32> = Vec::new();
+        for row in answer["result"]["value"].as_array().unwrap() {
+            let key = decode_pubkey(row["pubkey"].as_str().unwrap()).unwrap();
+            found.push(u32::from_be_bytes(key[..4].try_into().unwrap()));
+            let amount = base64::engine::general_purpose::STANDARD.decode(row["account"]["data"][0].as_str().unwrap()).unwrap();
+            assert_eq!(u32::from(amount[0]), n);
+        }
+        found.sort_unstable();
+        assert!(found.into_iter().eq(n * 500..n * 500 + 2_000), "layer {n}");
+    }
+    writer.await.unwrap();
+}
+
+/// What was written around the base of a layer that does not list it may have been closed since.
+#[tokio::test]
+async fn an_account_in_doubt_is_answered_at_the_last_slot_at_which_it_was_known() {
+    let (engine, db, _dir) = build_engine(String::new(), "");
+    snapshot(&db, X, &[(ALICE, wallet(10))]);
+    let in_all = (MINT, mint(6, 1));
+    for (base, slot, accounts) in [
+        (X, X + 100, vec![in_all.clone()]),
+        (X, X + 200, vec![in_all.clone(), (BOB, wallet(20)), (NEW, wallet(30))]),
+        (X + 150, X + 210, vec![in_all]),
+    ] {
+        db.apply_layer(layer(base, slot, &accounts), false).unwrap();
+    }
+
+    let read = async |keys: &[Key]| {
+        let keys: Vec<_> = keys.iter().map(encode_pubkey).collect();
+        ask(&engine, "getMultipleAccounts", json!([keys])).await
+    };
+    for (keys, slot, lamports) in [
+        (vec![ALICE], X + 210, vec![10]),
+        (vec![BOB], X + 200, vec![20]),
+        (vec![NEW, BOB], X + 200, vec![30, 20]),
+    ] {
+        let answer = read(&keys).await;
+        assert_eq!(slot_of(&answer), slot);
+        let found = answer["result"]["value"].as_array().unwrap().iter();
+        assert!(found.map(|row| row["lamports"].as_u64().unwrap()).eq(lamports), "{answer}");
+    }
+
+    // There is no slot at which both are known, and no list is whole.
+    let refused = read(&[ALICE, BOB]).await;
+    assert_eq!(refused["error"]["code"], ERR_ACCOUNT_STALE, "{refused}");
+    assert_eq!(refused["error"]["data"]["staleAccounts"], json!([encode_pubkey(&BOB)]));
+    let tokens = json!({ "programId": SPL_TOKEN_PROGRAM_STR });
+    let list = ask(&engine, "getTokenAccountsByOwner", json!([encode_pubkey(&ALICE), tokens])).await;
+    assert_eq!(list["error"]["code"], ERR_ACCOUNT_STALE, "{list}");
+
+    // Its slot gets too old before that of the others does.
+    let tip = X + 200 + MAX_EXACT_LAG_SLOTS + 1;
+    block(&db, tip, X + 210, &[]);
+    assert_eq!(slot_of(&read(&[ALICE]).await), tip);
+    assert_eq!(read(&[BOB]).await["error"]["code"], ERR_ACCOUNT_STALE);
 }
 
 #[tokio::test]

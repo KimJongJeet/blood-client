@@ -61,7 +61,6 @@ use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 pub(crate) mod exact;
-mod exact_stub;
 use self::exact::{parse_min_context_slot, ExactAccounts, NotExact, ReadAt};
 
 const RPC_API_VERSION: &str = "2.2.0";
@@ -12421,6 +12420,7 @@ fn format_das_assets_by_owner_json(
 
 #[cfg(test)]
 mod tests {
+    use super::exact::tests::{block, complete_snapshot, snapshot};
     use super::*;
     use crate::jito::JitoConfig;
     use crate::types::{StoredBlock, StoredTx};
@@ -13039,7 +13039,7 @@ mod tests {
             ),
         ])
         .unwrap();
-        db.set_snapshot_ready(310_000_005).unwrap();
+        complete_snapshot(&db, 310_000_005);
 
         // getBalance existing & absent (snapshot ready => 0)
         let req = serde_json::to_vec(&json!([
@@ -13212,7 +13212,7 @@ mod tests {
             ),
         ])
         .unwrap();
-        db.set_snapshot_ready(315_000_005).unwrap();
+        complete_snapshot(&db, 315_000_005);
 
         // getMultipleAccounts
         let req_multi = serde_json::to_vec(&json!({
@@ -13543,7 +13543,7 @@ mod tests {
             ),
         ])
         .unwrap();
-        db.set_snapshot_ready(320_000_100).unwrap();
+        complete_snapshot(&db, 320_000_100);
 
         let payload = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 1, "method": "getTipAccounts" },
@@ -14064,7 +14064,7 @@ mod tests {
             ));
         }
         db.put_accounts_batch(&records).unwrap();
-        db.set_snapshot_ready(500_000_020).unwrap();
+        complete_snapshot(&db, 500_000_020);
 
         let req_bytes = Bytes::from(
             serde_json::to_vec(&json!({
@@ -14357,13 +14357,14 @@ mod tests {
                     executable: false,
                     rent_epoch: 0,
                     sure: true,
-                    stale: true,
+                    stale: false,
                     data: Vec::new(),
                 },
             ),
         ])
         .unwrap();
-        db.set_snapshot_ready(420_000_000).unwrap();
+        complete_snapshot(&db, 420_000_000);
+        block(&db, 420_000_001, 420_000_000, &[stale_pk]);
 
         let (wire, _) = build_minimal_signed_tx(0x99);
         let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&wire);
@@ -14928,7 +14929,7 @@ mod tests {
             }],
         )
         .unwrap();
-        db.set_snapshot_ready(1000).unwrap();
+        complete_snapshot(&db, 1000);
 
         // 1. Opt-in `X-Blood-Proof: 1` on getBalance -> honest Tier-2 FRAUD_PROVABLE_ATTESTATION!
         let mut proof_headers = HeaderMap::new();
@@ -15209,8 +15210,8 @@ mod tests {
                     owner: SYSTEM_PROGRAM_ID,
                     executable: false,
                     rent_epoch: 0,
-                    sure: false,
-                    stale: true,
+                    sure: true,
+                    stale: false,
                     data: Vec::new(),
                 },
             ),
@@ -15229,11 +15230,13 @@ mod tests {
             ),
         ])
         .unwrap();
-        db.set_snapshot_ready(460_000_000).unwrap();
-        // Agent 1's contract: `mark_accounts_stale` marks BOTH existing token account AND
-        // newly-created post-snapshot wallet `post_snapshot_new` with `stale = true, sure = false`.
-        db.mark_accounts_stale(&[post_snapshot_new, stale_ata], 460_000_005)
-            .unwrap();
+        complete_snapshot(&db, 460_000_000);
+        block(
+            &db,
+            460_000_001,
+            460_000_000,
+            &[existing_stale, post_snapshot_new, stale_ata],
+        );
 
         let existing_b58 = encode_pubkey(&existing_stale);
         let new_b58 = encode_pubkey(&post_snapshot_new);
@@ -15266,9 +15269,9 @@ mod tests {
         assert_eq!(res[4]["result"]["value"][0]["pubkey"], encode_pubkey(&stale_ata));
 
         // 2. The next snapshot brings the new wallet, and the slot moves with it.
-        db.put_account(
-            &post_snapshot_new,
-            &StoredAccount {
+        snapshot(&db, 460_000_010, &[(
+            post_snapshot_new,
+            StoredAccount {
                 slot: 460_000_009,
                 lamports: 2_500_000_000,
                 owner: SYSTEM_PROGRAM_ID,
@@ -15278,9 +15281,7 @@ mod tests {
                 stale: false,
                 data: Vec::new(),
             },
-        )
-        .unwrap();
-        db.set_snapshot_ready(460_000_010).unwrap();
+        )]);
 
         let req_new = Bytes::from(
             serde_json::to_vec(&json!({
@@ -15322,7 +15323,7 @@ mod tests {
             ));
         }
         db.put_accounts_batch(&items).unwrap();
-        db.set_snapshot_ready(470_000_000).unwrap();
+        complete_snapshot(&db, 470_000_000);
 
         // 1. `getProgramAccounts` exceeding cap (`limit: 2` out of 5) -> MUST return `-32005` error!
         let req_trunc = Bytes::from(
@@ -15465,7 +15466,7 @@ mod tests {
             }],
         )
         .unwrap();
-        db.set_snapshot_ready(500_000).unwrap();
+        complete_snapshot(&db, 500_000);
 
         // 1. Default finalized derivation: `head.saturating_sub(32)` -> 500_068.
         let req_default = serde_json::to_vec(&json!([
@@ -15543,7 +15544,7 @@ mod tests {
             (
                 stake_acct_pk,
                 StoredAccount {
-                    slot: first_slot + 10,
+                    slot: first_slot,
                     lamports: 50_002_282_880,
                     owner: STAKE_PROGRAM_ID,
                     executable: false,
@@ -15556,7 +15557,7 @@ mod tests {
             (
                 vote_a,
                 StoredAccount {
-                    slot: first_slot + 10,
+                    slot: first_slot,
                     lamports: 10_000_000_000,
                     owner: VOTE_PROGRAM_ID,
                     executable: false,
@@ -15583,7 +15584,7 @@ mod tests {
             )
             .unwrap();
         }
-        db.set_snapshot_ready(first_slot + 4).unwrap();
+        complete_snapshot(&db, first_slot + 4);
         db.note_bank_anchor(first_slot, 300_000_000, 9_000_000).unwrap();
         db.put_bank_supply(640_100_000_000_000_000).unwrap();
         let infl_bytes = crate::manifest::encode_bank_inflation_json(
@@ -16133,7 +16134,7 @@ mod tests {
         let ata_b = [0xD6u8; 32];
         let ata_a_b58 = encode_pubkey(&ata_a);
 
-        db.set_snapshot_ready(483_000_000).unwrap();
+        complete_snapshot(&db, 482_999_900);
 
         // 1. A mint that does not exist is a mistake of the caller, decimals are never invented.
         let req_missing = Bytes::from(
@@ -16149,8 +16150,8 @@ mod tests {
             read_response_json(engine.handle_post(&headers, req_missing).await).await;
         assert_eq!(res_miss["error"]["code"], ERR_INVALID_PARAMS);
 
-        // 2. Seed mint (decimals=6, COLD in hot RAM cache!) + two holders, then mark top holder `ata_a` STALE.
-        db.put_accounts_batch(&[
+        // 2. A mint with 6 decimals and two holders, the bigger one of which a block touches afterwards.
+        snapshot(&db, 483_000_000, &[
             (
                 mint,
                 StoredAccount {
@@ -16190,10 +16191,8 @@ mod tests {
                     data: make_token_account_data(mint, owner_b, 2_000_000),
                 },
             ),
-        ])
-        .unwrap();
-        db.set_snapshot_ready(483_000_000).unwrap();
-        db.mark_accounts_stale(&[ata_a], 483_000_005).unwrap();
+        ]);
+        block(&db, 483_000_001, 483_000_000, &[ata_a]);
 
         // A holder that has moved since is given as it was at the snapshot.
         let req_stale_holder = Bytes::from(
@@ -16210,10 +16209,10 @@ mod tests {
         assert_eq!(res_sh["result"]["context"]["slot"], 483_000_000u64);
         assert_eq!(res_sh["result"]["value"][0]["address"], ata_a_b58);
 
-        // 3. Refresh `ata_a` to fresh: MUST return real decimals=6 via `get_mint_decimals_batch`!
-        db.put_account(
-            &ata_a,
-            &StoredAccount {
+        // 3. The next layer brings its new amount, and the decimals are the ones of the mint again.
+        snapshot(&db, 483_000_006, &[(
+            ata_a,
+            StoredAccount {
                 slot: 483_000_006,
                 lamports: 2_039_280,
                 owner: SPL_TOKEN_PROGRAM_ID,
@@ -16221,19 +16220,19 @@ mod tests {
                 rent_epoch: 0,
                 sure: true,
                 stale: false,
-                data: make_token_account_data(mint, owner_a, 9_000_000),
+                data: make_token_account_data(mint, owner_a, 8_000_000),
             },
-        )
-        .unwrap();
+        )]);
 
         let (_, _, res_ok) =
             read_response_json(engine.handle_post(&headers, req_stale_holder).await).await;
+        assert_eq!(res_ok["result"]["context"]["slot"], 483_000_006u64);
         let holders = res_ok["result"]["value"].as_array().unwrap();
         assert_eq!(holders.len(), 2);
         assert_eq!(holders[0]["address"], ata_a_b58);
         assert_eq!(holders[0]["decimals"], 6);
-        assert_eq!(holders[0]["amount"], "9000000");
-        assert_eq!(holders[0]["uiAmountString"], "9");
+        assert_eq!(holders[0]["amount"], "8000000");
+        assert_eq!(holders[0]["uiAmountString"], "8");
         assert_eq!(holders[1]["decimals"], 6);
         assert_eq!(holders[1]["uiAmountString"], "2");
     }
@@ -16352,7 +16351,7 @@ mod tests {
             },
         )
         .unwrap();
-        db.set_snapshot_ready(467_000_000).unwrap();
+        complete_snapshot(&db, 467_000_000);
 
         let post_batch = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 10, "method": "getSupply" },
@@ -16420,7 +16419,7 @@ mod tests {
         d_t22[76..108].copy_from_slice(&delegate);
         d_t22[121..129].copy_from_slice(&2_000_000u64.to_le_bytes());
 
-        db.put_accounts_batch(&[
+        snapshot(&db, 467_000_010, &[
             (
                 mint,
                 StoredAccount {
@@ -16473,8 +16472,7 @@ mod tests {
                     data: d_t22,
                 },
             ),
-        ])
-        .unwrap();
+        ]);
 
         let del_req = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 20, "method": "getTokenAccountsByDelegate", "params": [delegate_b58, { "programId": SPL_TOKEN_PROGRAM_STR }, { "encoding": "jsonParsed" }] },
@@ -16499,7 +16497,7 @@ mod tests {
         assert_eq!(mint_vals.len(), 2);
 
         // A block that touches `ata_spl` changes nothing: the list is the one of the snapshot.
-        db.mark_accounts_stale(&[ata_spl], 467_000_005).unwrap();
+        block(&db, 467_000_011, 467_000_010, &[ata_spl]);
         let del_stale_req = Bytes::from(
             serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
@@ -16511,7 +16509,7 @@ mod tests {
         );
         let (_, _, del_stale_res) =
             read_response_json(engine.handle_post(&headers, del_stale_req).await).await;
-        assert_eq!(del_stale_res["result"]["context"]["slot"], 467_000_000u64);
+        assert_eq!(del_stale_res["result"]["context"]["slot"], 467_000_010u64);
         assert_eq!(del_stale_res["result"]["value"][0]["pubkey"], encode_pubkey(&ata_spl));
 
         srv.abort();
@@ -16574,7 +16572,7 @@ mod tests {
             ),
         ])
         .unwrap();
-        db.set_snapshot_ready(484_000_000).unwrap();
+        complete_snapshot(&db, 484_000_000);
         // The snapshot is one slot too old to answer from.
         let tip = 484_000_000 + exact::MAX_EXACT_LAG_SLOTS + 1;
         db.put_block_and_txs(

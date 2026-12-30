@@ -757,6 +757,8 @@ pub struct SnapshotProgress {
     pub total_bytes: u64,
     pub accounts_loaded: u64,
     pub owner_tokens_loaded: u64,
+    /// Why the full snapshot is not ready yet.
+    pub reason: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -770,6 +772,7 @@ impl Default for SnapshotProgress {
             total_bytes: 0,
             accounts_loaded: 0,
             owner_tokens_loaded: 0,
+            reason: None,
             last_error: None,
         }
     }

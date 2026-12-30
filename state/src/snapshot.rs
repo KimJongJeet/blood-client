@@ -1,18 +1,16 @@
-//! Zero-temp-disk streaming Solana full snapshot downloader & RocksDB bulk loader.
+//! Full snapshot bootstrap: finds an archive, brings it onto the disk, loads it and tells when it counts.
 //!
-//! Pipeline:
-//! 1. Discover fastest EU snapshot peer strictly from P2P sources (`SNAPSHOT_URL`,
-//!    local Blood Node `/nodes` gossip roster, and `SNAPSHOT_PEERS` — zero external RPCs),
-//!    run concurrent `HEAD` probes (3s timeout, 1 redirect follow) across the top 40
-//!    lowest-RTT peers, and run a 1-second download throughput benchmark across top candidates.
-//! 2. Stream HTTP body directly through a bounded async->sync `ChannelReader` into
-//!    multi-frame Zstd (`zstd::stream::read::Decoder`) or multi-stream Bzip2
-//!    (`bzip2::bufread::MultiBzDecoder`) -> `tar::Archive` -> streaming `appendvec`
-//!    parser -> `StateDb::bulk_put_snapshot_batch` (8,192-account batches, WAL disabled).
-//!    Peak temp disk usage is 0 bytes.
-//! 3. Reconcile any accounts touched by live `/tap` blocks `> snapshot_slot` via
-//!    `StateDb::reconcile_dirty_since(snapshot_slot)`, flush SSTs and flip
-//!    `StateDb::set_snapshot_ready(snapshot_slot)`, then clear `snapshot_active`.
+//! 1. An archive on the own disk goes first (`SNAPSHOT_FILE`, or an own download that a restart has left). Otherwise
+//!    the peers are asked with `HEAD`: `SNAPSHOT_URL`, `SNAPSHOT_PEERS` and the gossip of the local Blood Node. No
+//!    outside service is ever asked.
+//! 2. The archive is written to the disk ([`fetch`]) and loaded while it still comes in. A connection that breaks
+//!    goes on where it stopped, and a load that fails begins again from the file.
+//! 3. The snapshot counts as ready when incremental layers lie on it and the recorded blocks connect from there to
+//!    the tip ([`Footing`]). Until then the service lives from what it has, and `/state/health` tells the reason.
+
+mod fetch;
+#[cfg(test)]
+mod test_peer;
 
 pub mod bank;
 
@@ -25,35 +23,38 @@ use crate::manifest::{
     parse_manifest_epoch_stakes, ManifestBankHeader, ManifestEpochStakes, MAX_MANIFEST_BYTES,
 };
 use crate::types::{SnapshotProgress, StoredAccount};
+use self::fetch::{Growth, GrowingFile, Offer};
 use anyhow::{anyhow, bail, Context, Result};
 use bzip2::bufread::MultiBzDecoder;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tar::Archive;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Notify, RwLock};
 use tracing::{debug, info, warn};
 
 /// Number of accounts flushed per `StateDb::bulk_put_snapshot_batch` call.
 const SNAPSHOT_BATCH_SIZE: usize = 8_192;
 
-/// Number of compressed HTTP chunks buffered between the async downloader and blocking parser.
-const STREAM_CHANNEL_CAPACITY: usize = 256;
-
 /// Buffered reader size feeding the decompressor (1 MiB).
 const DECOMPRESS_BUF_CAPACITY: usize = 1024 * 1024;
 
-/// Maximum number of lowest-RTT peers probed with `HEAD`.
-const MAX_HEAD_PROBE_PEERS: usize = 40;
+/// Maximum number of peers probed with `HEAD`. Gossip knows about 170 with an open RPC port, 30 have a full snapshot.
+const MAX_HEAD_PROBE_PEERS: usize = 256;
 
 /// Maximum concurrent `HEAD` probes.
-const HEAD_PROBE_CONCURRENCY: usize = 20;
+const HEAD_PROBE_CONCURRENCY: usize = 64;
+
+/// Redirects that lead to an archive, at most.
+const MAX_REDIRECTS: usize = 2;
 
 /// Per-peer `HEAD` probe timeout.
 const HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -67,11 +68,11 @@ const SPEED_PROBE_CONCURRENCY: usize = 4;
 /// Throughput probe measurement window.
 const SPEED_PROBE_DURATION: Duration = Duration::from_secs(1);
 
-/// Maximum stall time waiting for the next HTTP body chunk before failing over to next peer.
-const STREAM_CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The log gets the same reason for not being ready again after this time.
+const REPEAT_REASON_EVERY: Duration = Duration::from_secs(3600);
 
-/// Maximum retry attempts across ranked snapshot peers.
-const MAX_DOWNLOAD_ATTEMPTS: usize = 5;
+/// A download must leave so much room on the disk of the store.
+const ROOM_LEFT_BY_DOWNLOAD: u64 = if cfg!(test) { 0 } else { 50 << 30 };
 
 /// Minimum progress update interval to keep `RwLock` contention negligible.
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
@@ -168,11 +169,18 @@ struct RawPeer {
 struct SnapshotCandidate {
     peer_label: String,
     final_url: String,
+    /// `snapshot-<slot>-<hash>.tar.zst`
+    name: String,
     snapshot_slot: u64,
     total_bytes: u64,
+    etag: Option<String>,
     rtt_ms: f64,
     speed_mbps: f64,
     compression_hint: Option<CompressionKind>,
+    /// From the configuration, not from gossip.
+    configured: bool,
+    /// How often a download from this peer was given up.
+    letdowns: u32,
 }
 
 /// Result of streaming only the `snapshots/<slot>/<slot>` BankFields manifest from a P2P gossip peer.
@@ -195,230 +203,631 @@ struct ManifestPeerCandidate {
     compression_hint: Option<CompressionKind>,
 }
 
-/// Entrypoint for streaming Solana mainnet full-snapshot bootstrap into `StateDb`.
+/// Archives on the own disk.
+#[derive(Debug, Clone)]
+struct ArchiveFiles {
+    /// `SNAPSHOT_FILE`: an archive that somebody else puts on the disk, maybe right now (`<file>.part`).
+    given: Option<PathBuf>,
+    /// `SNAPSHOT_DIR`: the folder of the own downloads. Without it `snapshot` next to `STATE_DIR`.
+    dir: PathBuf,
+    /// `SNAPSHOT_KEEP_FILE`: a download stays after it was loaded.
+    keep: bool,
+}
+
+impl ArchiveFiles {
+    fn from_env(db: &StateDb) -> Self {
+        let path = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            given: path("SNAPSHOT_FILE").map(|file| fetch::final_path(&file)),
+            dir: path("SNAPSHOT_DIR").unwrap_or_else(|| db.folder().with_file_name("snapshot")),
+            keep: env_flag_enabled("SNAPSHOT_KEEP_FILE"),
+        }
+    }
+}
+
+/// Waiting times of the bootstrap. Tests use shorter ones.
+#[derive(Debug, Clone)]
+struct Times {
+    patience: fetch::Patience,
+    watch: fetch::Watch,
+    /// Between two looks at whether layers and blocks connect.
+    look: Duration,
+    /// Wait after the first search or load that failed. It doubles with every further one ...
+    first_retry: Duration,
+    /// ... up to this.
+    longest_retry: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            patience: fetch::Patience::default(),
+            watch: fetch::Watch::default(),
+            look: Duration::from_millis(500),
+            first_retry: Duration::from_secs(2),
+            longest_retry: Duration::from_secs(600),
+        }
+    }
+}
+
+/// What the store stands on, as far as it decides whether the full snapshot counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Footing {
+    /// Slot of the full snapshot that was read to its end.
+    full: u64,
+    /// The base of the newest layer. An older full snapshot is of no use any more.
+    base: u64,
+    /// The slot of the newest layer.
+    exact: u64,
+    /// The layers follow the full snapshot without a gap, so every account is known at `exact`.
+    whole: bool,
+    /// The recorded blocks connect from `exact` to here, parent by parent.
+    connected: u64,
+    /// Newest recorded block.
+    newest: u64,
+}
+
+impl Footing {
+    fn of(db: &StateDb) -> Self {
+        // The newest block first: one that is recorded in the meantime must not look like a hole.
+        let newest = db.indexed_slot();
+        Self {
+            full: db.full_slot(),
+            base: db.layer_base(),
+            exact: db.exact_slot(),
+            whole: db.covers_all(),
+            connected: db.contiguous_slot(),
+            newest,
+        }
+    }
+
+    /// There is no full snapshot, or the layers do not follow it any more.
+    fn needs_full(&self) -> bool {
+        self.full == 0 || !self.whole
+    }
+
+    /// Why the full snapshot does not count yet.
+    fn missing(&self) -> Option<String> {
+        let Self {
+            full,
+            exact,
+            whole,
+            connected,
+            newest,
+            ..
+        } = *self;
+        if full == 0 {
+            Some("no full snapshot is loaded".to_string())
+        } else if !whole {
+            Some(format!(
+                "the snapshot layers do not follow the full snapshot at slot {full} without a gap"
+            ))
+        } else if exact <= full {
+            Some(format!(
+                "no incremental layer lies on the full snapshot at slot {full} yet"
+            ))
+        } else if newest == 0 {
+            Some("no block is recorded yet".to_string())
+        } else if connected < newest {
+            Some(format!(
+                "the recorded blocks connect from the newest layer at slot {exact} only up to slot {connected}, \
+                 the newest block is {newest}"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Entrypoint of the full snapshot bootstrap of `StateDb`. It ends when the snapshot counts as ready:
 ///
-/// - Idempotent: if `db.is_snapshot_ready()` is already `true` (unless `SNAPSHOT_FORCE=1`),
-///   marks `progress.status = "ready"` with the stored `snapshot_slot` and returns immediately.
-/// - Streams directly from HTTP -> zstd/bzip2 -> tar -> AppendVec -> RocksDB with 0 temp files.
-/// - Retries automatically across ranked peers (up to 5 attempts with exponential backoff).
+/// - an archive was read to its end,
+/// - the newest incremental layer, or a chain of them, lies on it,
+/// - and the recorded blocks connect from there to the tip, parent by parent.
+///
+/// Until then `progress.reason` tells what is missing. Peers that are gone, connections that break and archives that
+/// cannot be read are only reasons to wait and to try again. The service goes on with what it has.
 pub async fn run_snapshot_bootstrap(
     db: Arc<StateDb>,
     cfg: SnapshotConfig,
     progress: Arc<RwLock<SnapshotProgress>>,
     snapshot_active: Arc<AtomicBool>,
 ) -> Result<()> {
+    let files = ArchiveFiles::from_env(&db);
     let force = env_flag_enabled("SNAPSHOT_FORCE");
-    run_snapshot_bootstrap_inner(
-        db,
-        cfg,
-        progress,
-        snapshot_active,
-        force,
-        Duration::from_secs(2),
-    )
-    .await
+    Bootstrap::new(db, cfg, files, Times::default(), progress, snapshot_active)?
+        .run(force)
+        .await
 }
 
-async fn run_snapshot_bootstrap_inner(
+/// The stores (by address) that a bootstrap is at work for.
+static AT_WORK: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+/// Ends the wait of a bootstrap that has found no archive.
+static SEARCH_NOW: Notify = Notify::const_new();
+
+/// Held by the one bootstrap of a store.
+struct Alone(usize);
+
+impl Alone {
+    fn with(db: &Arc<StateDb>) -> Option<Self> {
+        let store = Arc::as_ptr(db) as usize;
+        let is_free = AT_WORK.lock().unwrap().insert(store);
+        is_free.then(|| Self(store))
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        AT_WORK.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// `snapshot_active` is set as long as an archive is really being loaded, not while the bootstrap waits.
+struct WhileLoading<'a>(&'a AtomicBool);
+
+impl<'a> WhileLoading<'a> {
+    fn begin(active: &'a AtomicBool) -> Self {
+        active.store(true, Ordering::Release);
+        Self(active)
+    }
+}
+
+impl Drop for WhileLoading<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct Bootstrap {
     db: Arc<StateDb>,
     cfg: SnapshotConfig,
+    files: ArchiveFiles,
+    times: Times,
     progress: Arc<RwLock<SnapshotProgress>>,
-    snapshot_active: Arc<AtomicBool>,
-    force: bool,
-    base_retry_backoff: Duration,
-) -> Result<()> {
-    if db.is_snapshot_ready() && !force {
-        let slot = db.snapshot_slot();
-        snapshot_active.store(false, Ordering::Release);
-        {
-            let mut p = progress.write().await;
-            p.status = "ready".to_string();
-            p.snapshot_slot = slot;
-            p.last_error = None;
-        }
-        info!(
-            snapshot_slot = slot,
-            "snapshot already loaded in RocksDB; skipping download (set SNAPSHOT_FORCE=1 to reload)"
-        );
-        return Ok(());
+    active: Arc<AtomicBool>,
+    probe_client: Client,
+    stream_client: Client,
+    /// Files that were there from the first to the last byte and could not be loaded: the path of a given one, or
+    /// [`origin`] of a download. Under the same name another peer may have a good one.
+    broken: Mutex<HashSet<String>>,
+    /// How often a peer has let us down.
+    letdowns: Mutex<HashMap<String, u32>>,
+    /// The last reason in the log, without its numbers, and when it was written there.
+    told: Mutex<Option<(String, Instant)>>,
+}
+
+impl Bootstrap {
+    fn new(
+        db: Arc<StateDb>,
+        cfg: SnapshotConfig,
+        files: ArchiveFiles,
+        times: Times,
+        progress: Arc<RwLock<SnapshotProgress>>,
+        active: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>> {
+        let probe_client = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(HEAD_PROBE_TIMEOUT)
+            .timeout(HEAD_PROBE_TIMEOUT)
+            .user_agent("blood-state/0.1")
+            .build()
+            .context("failed to construct snapshot probe HTTP client")?;
+        let stream_client = Client::builder()
+            .redirect(redirects_on_same_host())
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .user_agent("blood-state/0.1")
+            .build()
+            .context("failed to construct snapshot stream HTTP client")?;
+        Ok(Arc::new(Self {
+            db,
+            cfg,
+            files,
+            times,
+            progress,
+            active,
+            probe_client,
+            stream_client,
+            broken: Mutex::default(),
+            letdowns: Mutex::default(),
+            told: Mutex::default(),
+        }))
     }
 
-    snapshot_active.store(true, Ordering::Release);
-    {
-        let mut p = progress.write().await;
-        p.status = "discovering".to_string();
-        p.peer = None;
-        p.bytes_downloaded = 0;
-        p.total_bytes = 0;
-        p.accounts_loaded = 0;
-        p.owner_tokens_loaded = 0;
+    async fn run(self: &Arc<Self>, force: bool) -> Result<()> {
+        let Some(_alone) = Alone::with(&self.db) else {
+            // The one that is at work already goes on, and looks for peers right now if it waits for them.
+            SEARCH_NOW.notify_waiters();
+            return Ok(());
+        };
+        if self.db.is_snapshot_ready() && !force && !self.footing().await?.needs_full() {
+            self.show_ready().await;
+            info!(
+                snapshot_slot = self.db.snapshot_slot(),
+                "snapshot already loaded in RocksDB; skipping download (set SNAPSHOT_FORCE=1 to reload)"
+            );
+            return Ok(());
+        }
+
+        let mut wanted = force;
+        let mut failures = 0;
+        loop {
+            let footing = self.footing().await?;
+            if wanted || footing.needs_full() {
+                if self.db.is_snapshot_ready() && footing.needs_full() {
+                    self.db.clear_snapshot_ready()?;
+                }
+                match self.load_one(footing.base, failures == 0).await {
+                    Ok(slot) => {
+                        info!(snapshot_slot = slot, "full snapshot loaded");
+                        wanted = false;
+                        failures = 0;
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        let why = format!("{e:#}");
+                        self.progress.write().await.last_error = Some(why.clone());
+                        self.waits("waiting", why).await;
+                        self.pause(failures).await;
+                    }
+                }
+                continue;
+            }
+            match footing.missing() {
+                Some(why) => {
+                    self.waits("connecting", why).await;
+                    tokio::time::sleep(self.times.look).await;
+                }
+                None => {
+                    let db = Arc::clone(&self.db);
+                    tokio::task::spawn_blocking(move || db.set_snapshot_ready(footing.full))
+                        .await
+                        .context("the task that marks the snapshot ready panicked")?
+                        .context("set_snapshot_ready failed")?;
+                    self.show_ready().await;
+                    info!(
+                        snapshot_slot = footing.full,
+                        layer_slot = footing.exact,
+                        newest_block = footing.newest,
+                        "full snapshot ready"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    async fn footing(&self) -> Result<Footing> {
+        let db = Arc::clone(&self.db);
+        Ok(tokio::task::spawn_blocking(move || Footing::of(&db)).await?)
+    }
+
+    async fn show_ready(&self) {
+        let mut p = self.progress.write().await;
+        p.status = "ready".to_string();
+        p.snapshot_slot = self.db.snapshot_slot();
+        p.reason = None;
         p.last_error = None;
     }
 
-    let probe_client = Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(HEAD_PROBE_TIMEOUT)
-        .timeout(HEAD_PROBE_TIMEOUT)
-        .user_agent("blood-state/0.1")
-        .build()
-        .context("failed to construct snapshot probe HTTP client")?;
-
-    let stream_client = Client::builder()
-        .redirect(Policy::limited(5))
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Some(Duration::from_secs(15)))
-        .user_agent("blood-state/0.1")
-        .build()
-        .context("failed to construct snapshot stream HTTP client")?;
-
-    let mut candidates = discover_snapshot_candidates(&probe_client, &stream_client, &cfg).await?;
-    if candidates.is_empty() {
-        snapshot_active.store(false, Ordering::Release);
-        let msg = "no reachable snapshot peers found".to_string();
-        {
-            let mut p = progress.write().await;
-            p.status = "error".to_string();
-            p.last_error = Some(msg.clone());
+    /// Publishes why the snapshot is not ready. The log gets that when something else is missing, or once an hour.
+    async fn waits(&self, status: &str, why: String) {
+        let kind: String = why.chars().filter(|c| !c.is_ascii_digit()).collect();
+        let is_news = {
+            let mut told = self.told.lock().unwrap();
+            let is_news = told
+                .as_ref()
+                .is_none_or(|(last, at)| *last != kind || at.elapsed() >= REPEAT_REASON_EVERY);
+            if is_news {
+                *told = Some((kind, Instant::now()));
+            }
+            is_news
+        };
+        if is_news {
+            warn!(status, "full snapshot not ready: {why}");
         }
-        bail!("{msg}");
+        let mut p = self.progress.write().await;
+        p.status = status.to_string();
+        p.reason = Some(why);
     }
 
-    let mut last_err: Option<anyhow::Error> = None;
-
-    for attempt in 0..MAX_DOWNLOAD_ATTEMPTS {
-        // Refresh candidate list if we exhausted every unique peer on earlier attempts.
-        if attempt > 0
-            && attempt >= candidates.len()
-            && cfg.explicit_url.as_deref().map(str::trim).unwrap_or("").is_empty()
-        {
-            if let Ok(fresh) =
-                discover_snapshot_candidates(&probe_client, &stream_client, &cfg).await
-            {
-                if !fresh.is_empty() {
-                    candidates = fresh;
-                }
-            }
+    /// Waits before the next search, a little longer after each failure.
+    async fn pause(&self, failures: u32) {
+        let wait = self
+            .times
+            .first_retry
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(self.times.longest_retry);
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = SEARCH_NOW.notified() => {}
         }
+    }
 
-        let candidate = candidates[attempt % candidates.len()].clone();
-        info!(
-            attempt = attempt + 1,
-            max_attempts = MAX_DOWNLOAD_ATTEMPTS,
-            peer = %candidate.peer_label,
-            url = %candidate.final_url,
-            snapshot_slot = candidate.snapshot_slot,
-            total_bytes = candidate.total_bytes,
-            speed_mbps = format_args!("{:.1}", candidate.speed_mbps),
-            "starting streaming snapshot download"
-        );
-
+    /// Loads one archive with a slot of at least `base` and returns its slot. Archives that are here already go first.
+    async fn load_one(self: &Arc<Self>, base: u64, first_try: bool) -> Result<u64> {
         {
-            let mut p = progress.write().await;
-            p.status = "downloading".to_string();
-            p.peer = Some(candidate.peer_label.clone());
-            p.snapshot_slot = candidate.snapshot_slot;
+            let mut p = self.progress.write().await;
+            p.status = "discovering".to_string();
+            p.peer = None;
             p.bytes_downloaded = 0;
-            p.total_bytes = candidate.total_bytes;
+            p.total_bytes = 0;
             p.accounts_loaded = 0;
             p.owner_tokens_loaded = 0;
         }
-
-        match stream_download_and_ingest(
-            &stream_client,
-            Arc::clone(&db),
-            &candidate,
-            Arc::clone(&progress),
-        )
-        .await
-        {
-            Ok(summary) => {
-                info!(
-                    peer = %candidate.peer_label,
-                    snapshot_slot = summary.snapshot_slot,
-                    bytes_downloaded = summary.bytes_downloaded,
-                    accounts_loaded = summary.accounts_loaded,
-                    owner_tokens_loaded = summary.owner_tokens_loaded,
-                    "snapshot stream ingestion complete; reconciling dirty slots"
-                );
-
-                {
-                    let mut p = progress.write().await;
-                    p.status = "reconciling".to_string();
-                    p.snapshot_slot = summary.snapshot_slot;
-                    p.bytes_downloaded = summary.bytes_downloaded;
-                    if p.total_bytes == 0 {
-                        p.total_bytes = summary.bytes_downloaded;
+        let mut given_failed = None;
+        if let Some(path) = &self.files.given {
+            match self.load_given(path, base, first_try).await {
+                Ok(slot) => return Ok(slot),
+                Err(e) => {
+                    let e = e.context(format!("{} was not loaded", path.display()));
+                    if first_try {
+                        warn!("{e:#}");
                     }
-                    p.accounts_loaded = summary.accounts_loaded;
-                    p.owner_tokens_loaded = summary.owner_tokens_loaded;
-                    p.last_error = None;
-                }
-
-                let snap_slot = summary.snapshot_slot;
-                let db_reconcile = Arc::clone(&db);
-                let reconciled = tokio::task::spawn_blocking(move || -> Result<u64> {
-                    let count = db_reconcile
-                        .reconcile_dirty_since(snap_slot)
-                        .context("reconcile_dirty_since failed")?;
-                    db_reconcile
-                        .set_snapshot_ready(snap_slot)
-                        .context("set_snapshot_ready failed")?;
-                    Ok(count)
-                })
-                .await
-                .context("snapshot reconciliation task panicked")??;
-
-                snapshot_active.store(false, Ordering::Release);
-                {
-                    let mut p = progress.write().await;
-                    p.status = "ready".to_string();
-                    p.snapshot_slot = snap_slot;
-                    p.last_error = None;
-                }
-
-                info!(
-                    snapshot_slot = snap_slot,
-                    reconciled_dirty_accounts = reconciled,
-                    accounts_loaded = summary.accounts_loaded,
-                    owner_tokens_loaded = summary.owner_tokens_loaded,
-                    "full snapshot ready"
-                );
-                return Ok(());
-            }
-            Err(err) => {
-                warn!(
-                    attempt = attempt + 1,
-                    max_attempts = MAX_DOWNLOAD_ATTEMPTS,
-                    peer = %candidate.peer_label,
-                    error = %err,
-                    "snapshot attempt failed"
-                );
-                {
-                    let mut p = progress.write().await;
-                    p.last_error = Some(format!("{}: {err:#}", candidate.peer_label));
-                    if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS {
-                        p.status = "retrying".to_string();
-                    }
-                }
-                last_err = Some(err);
-
-                if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS {
-                    let shift = (attempt as u32).min(4);
-                    let delay = base_retry_backoff.saturating_mul(1u32 << shift);
-                    tokio::time::sleep(delay).await;
+                    given_failed = Some(e);
                 }
             }
         }
+        for note in fetch::notes(&self.files.dir) {
+            if note.is_whole(&self.files.dir) && fits(&note.name, base).is_ok() {
+                return self.load_own(&note).await;
+            }
+        }
+        match (self.load_from_peer(base).await, given_failed) {
+            (Err(e), Some(given)) => Err(anyhow!("{e:#}; {given:#}")),
+            (result, _) => result,
+        }
     }
 
-    snapshot_active.store(false, Ordering::Release);
-    let final_err = last_err.unwrap_or_else(|| anyhow!("all snapshot download attempts failed"));
-    {
-        let mut p = progress.write().await;
-        p.status = "error".to_string();
-        p.last_error = Some(format!("{final_err:#}"));
+    fn is_broken(&self, file: &str) -> bool {
+        self.broken.lock().unwrap().contains(file)
     }
-    Err(final_err)
+
+    /// Loads the archive that `SNAPSHOT_FILE` names. It is only read.
+    async fn load_given(&self, path: &Path, base: u64, first_try: bool) -> Result<u64> {
+        let slot = fits(&file_name(path), base)?;
+        let origin = path.display().to_string();
+        if self.is_broken(&origin) {
+            bail!("it could not be loaded before");
+        }
+        let watch = &self.times.watch;
+        let wait = if first_try { watch.appear } else { Duration::ZERO };
+        let file = fetch::open_given(path, wait, watch).await?;
+        let (reporter, growth) = Growth::start();
+        let _follow = AbortOnDrop::new(tokio::spawn(fetch::follow(
+            Arc::clone(&file),
+            path.to_path_buf(),
+            reporter,
+            watch.clone(),
+        )));
+        info!(file = %path.display(), slot, "loading a full snapshot from a local file");
+        self.load(&origin, slot, &file, &growth).await?;
+        Ok(slot)
+    }
+
+    /// Loads an archive that an earlier run has downloaded.
+    async fn load_own(&self, note: &fetch::Note) -> Result<u64> {
+        let slot = fits(&note.name, 0)?;
+        let path = self.files.dir.join(&note.name);
+        let file = Arc::new(
+            File::open(&path).with_context(|| format!("failed to open {}", path.display()))?,
+        );
+        let (reporter, growth) = Growth::start();
+        reporter.grew_to(file.metadata()?.len());
+        reporter.finish();
+        info!(file = %path.display(), slot, "loading a full snapshot that was downloaded before");
+        let origin = origin(&note.url, note.etag.as_deref());
+        let loaded = self.load(&origin, slot, &file, &growth).await;
+        if loaded.is_err() || !self.files.keep {
+            fetch::remove(&self.files.dir, &note.name);
+        }
+        loaded?;
+        Ok(slot)
+    }
+
+    /// Downloads the archive of a peer and loads it while it comes in.
+    async fn load_from_peer(self: &Arc<Self>, base: u64) -> Result<u64> {
+        let dir = &self.files.dir;
+        let offers = self.offers_to_load(base).await?;
+        // A download that was begun goes on, if a peer still has the file.
+        let begun = fetch::notes(dir);
+        let offer = offers
+            .iter()
+            .find(|offer| {
+                begun
+                    .iter()
+                    .any(|note| note.safe > 0 && note.name == offer.name && note.total == offer.total)
+            })
+            .or(offers.first())
+            .context("no peer has a full snapshot that can be used")?
+            .clone();
+        for note in begun.iter().filter(|note| note.name != offer.name) {
+            fetch::remove(dir, &note.name);
+        }
+        let slot = fits(&offer.name, base)?;
+        let part = fetch::PartFile::open(dir, &offer)?;
+        if let Some(free) = fetch::free_bytes(dir) {
+            let needed = offer.total - part.written() + ROOM_LEFT_BY_DOWNLOAD;
+            if free < needed {
+                bail!(
+                    "{} has {} GB free, the download of {} needs {} GB",
+                    dir.display(),
+                    free >> 30,
+                    offer.name,
+                    needed >> 30
+                );
+            }
+        }
+        info!(
+            peer = %offer.peer,
+            url = %offer.url,
+            slot,
+            at = part.written(),
+            total_bytes = offer.total,
+            "downloading a full snapshot"
+        );
+        {
+            let mut p = self.progress.write().await;
+            p.peer = Some(offer.peer.clone());
+            p.total_bytes = offer.total;
+        }
+
+        let file = Arc::clone(part.file());
+        let (reporter, growth) = Growth::start();
+        let download = fetch::Download {
+            client: self.stream_client.clone(),
+            patience: self.times.patience.clone(),
+        };
+        let this = Arc::clone(self);
+        let (peer, name) = (offer.peer.clone(), offer.name.clone());
+        let origin = origin(&offer.url, offer.etag.as_deref());
+        let _download = AbortOnDrop::new(tokio::spawn(async move {
+            let others = || async { this.offers_by_peers().await.iter().map(offer_of).collect() };
+            if let Err(e) = download.run(offer, part, &reporter, others).await {
+                reporter.lose(format!("{e:#}"));
+            }
+        }));
+        let loaded = self.load(&origin, slot, &file, &growth).await;
+        if growth.lost().is_some() {
+            *self.letdowns.lock().unwrap().entry(peer).or_default() += 1;
+        } else if loaded.is_err() || !self.files.keep {
+            fetch::remove(dir, &name);
+        }
+        loaded?;
+        Ok(slot)
+    }
+
+    /// Loads an archive that lies on the disk, or is still coming in. If only the load fails, it is tried once more
+    /// from the same file.
+    async fn load(
+        &self,
+        origin: &str,
+        slot: u64,
+        file: &Arc<File>,
+        growth: &Arc<Growth>,
+    ) -> Result<()> {
+        let _loading = WhileLoading::begin(&self.active);
+        {
+            let mut p = self.progress.write().await;
+            p.snapshot_slot = slot;
+            p.reason = Some(format!("the full snapshot at slot {slot} is being loaded"));
+        }
+        for last_try in [false, true] {
+            let source = GrowingFile::new(file, growth);
+            let (db, progress) = (Arc::clone(&self.db), Arc::clone(&self.progress));
+            let mut loading =
+                tokio::task::spawn_blocking(move || load_archive(source, &db, slot, &progress));
+            let result = loop {
+                tokio::select! {
+                    done = &mut loading => break done.context("the loader panicked").and_then(|done| done),
+                    () = tokio::time::sleep(PROGRESS_UPDATE_INTERVAL) => self.show_growth(growth).await,
+                }
+            };
+            self.show_growth(growth).await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(_) if growth.lost().is_some() => {
+                    bail!("{origin} did not come in whole: {}", growth.lost().unwrap_or_default());
+                }
+                Err(e) if last_try => {
+                    self.broken.lock().unwrap().insert(origin.to_string());
+                    return Err(e.context(format!("{origin} could not be loaded")));
+                }
+                Err(e) => warn!(origin, "loading failed, once more from the same file: {e:#}"),
+            }
+        }
+        unreachable!("the last try returns")
+    }
+
+    async fn show_growth(&self, growth: &Growth) {
+        let mut p = self.progress.write().await;
+        p.bytes_downloaded = growth.written();
+        p.status = if growth.is_whole() {
+            p.total_bytes = p.bytes_downloaded;
+            "loading"
+        } else {
+            "downloading"
+        }
+        .to_string();
+    }
+
+    /// The archives with a slot of at least `base`, the best one first.
+    async fn offers_to_load(&self, base: u64) -> Result<Vec<Offer>> {
+        let all = self.offers_by_peers().await;
+        if all.is_empty() {
+            bail!("no peer offers a full snapshot");
+        }
+        let found = all.len();
+        let fitting: Vec<SnapshotCandidate> = all
+            .into_iter()
+            .filter(|c| {
+                c.total_bytes > 0
+                    && fits(&c.name, base).is_ok()
+                    && !self.is_broken(&origin(&c.final_url, c.etag.as_deref()))
+            })
+            .collect();
+        if fitting.is_empty() {
+            bail!("none of the {found} full snapshots of the peers can be used (needed: slot {base} or later)");
+        }
+        let letdowns = self.letdowns.lock().unwrap().clone();
+        let ranked =
+            benchmark_and_rank(&self.stream_client, fitting, &letdowns, self.cfg.min_speed_mbps).await;
+        Ok(ranked.iter().map(offer_of).collect())
+    }
+
+    async fn offers_by_peers(&self) -> Vec<SnapshotCandidate> {
+        match probe_snapshot_peers(&self.probe_client, &self.stream_client, &self.cfg).await {
+            Ok(found) => found,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "the search for snapshot peers failed");
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// The slot of the archive called `name`, if it can be used on top of layers that begin at slot `base`.
+fn fits(name: &str, base: u64) -> Result<u64> {
+    if is_incremental_snapshot_url(name) {
+        bail!("it is not a full snapshot");
+    }
+    let slot =
+        extract_snapshot_slot_from_filename(name).context("its name does not tell the slot")?;
+    if slot < base {
+        bail!("its slot {slot} lies below the snapshot layers, which begin at slot {base}");
+    }
+    Ok(slot)
+}
+
+/// Names one file of one peer, for as long as the peer does not change it.
+fn origin(url: &str, etag: Option<&str>) -> String {
+    match etag {
+        Some(etag) => format!("{url} {etag}"),
+        None => url.to_string(),
+    }
+}
+
+fn offer_of(candidate: &SnapshotCandidate) -> Offer {
+    Offer {
+        peer: candidate.peer_label.clone(),
+        url: candidate.final_url.clone(),
+        name: candidate.name.clone(),
+        total: candidate.total_bytes,
+        etag: candidate.etag.clone(),
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -429,10 +838,12 @@ fn env_flag_enabled(name: &str) -> bool {
 }
 
 // ============================================================================
-// Step 1: EU Snapshot Peer Discovery, HEAD Probe & 1-Second Speed Benchmark
+// Step 1: Snapshot Peer Discovery, HEAD Probe & 1-Second Speed Benchmark
 // ============================================================================
 
-async fn discover_snapshot_candidates(
+/// Asks the peers with `HEAD` for their full snapshots: the configured ones, and those that the gossip of our own
+/// Blood Node knows. No outside service is ever asked.
+async fn probe_snapshot_peers(
     probe_client: &Client,
     stream_client: &Client,
     cfg: &SnapshotConfig,
@@ -445,8 +856,13 @@ async fn discover_snapshot_candidates(
         .filter(|s| !s.is_empty())
     {
         let normalized = normalize_explicit_url(explicit)?;
-        let candidate = probe_explicit_url(probe_client, &normalized).await;
-        return Ok(vec![candidate]);
+        let peer = RawPeer {
+            base_url: normalized.clone(),
+            rtt_ms: 0.0,
+            is_explicit: true,
+        };
+        let found = probe_archive(probe_client, &peer, &normalized).await;
+        return Ok(found.into_iter().collect());
     }
 
     let mut raw_peers: Vec<RawPeer> = Vec::new();
@@ -462,31 +878,25 @@ async fn discover_snapshot_candidates(
         }
     }
 
-    // 2. Fetch Blood Node's own live Solana Gossip roster (`GET {node_url}/nodes`).
+    // 2. Fetch Blood Node's own live Solana Gossip roster.
     // Strictly zero outside services: never query external public Solana RPCs.
     match fetch_blood_node_peers(stream_client, &cfg.node_url).await {
         Ok(peers) => {
-            debug!(count = peers.len(), node_url = %cfg.node_url, "parsed RPC peers from Blood Node /nodes");
+            debug!(count = peers.len(), node_url = %cfg.node_url, "parsed RPC peers from the gossip of Blood Node");
             raw_peers.extend(peers);
         }
         Err(err) => {
-            debug!(error = %err, node_url = %cfg.node_url, "could not read Blood Node /nodes");
+            debug!(error = %err, node_url = %cfg.node_url, "could not read the gossip of Blood Node");
         }
     }
 
-    let deduped = dedupe_and_sort_peers(raw_peers);
-    if deduped.is_empty() {
-        return Ok(Vec::new());
-    }
+    let peers: Vec<RawPeer> = dedupe_and_sort_peers(raw_peers)
+        .into_iter()
+        .take(MAX_HEAD_PROBE_PEERS)
+        .collect();
+    debug!(peers = peers.len(), "probing snapshot peers with HEAD");
 
-    let top_peers: Vec<RawPeer> = deduped.into_iter().take(MAX_HEAD_PROBE_PEERS).collect();
-    info!(
-        peers = top_peers.len(),
-        "probing lowest-RTT snapshot peers with HEAD"
-    );
-
-    // Concurrent HEAD probe across top 40 lowest-RTT peers (3s timeout, 1 redirect follow).
-    let head_results: Vec<Option<SnapshotCandidate>> = stream::iter(top_peers)
+    let found: Vec<Option<SnapshotCandidate>> = stream::iter(peers)
         .map(|peer| {
             let client = probe_client.clone();
             async move { probe_peer_head(&client, &peer).await }
@@ -494,40 +904,52 @@ async fn discover_snapshot_candidates(
         .buffer_unordered(HEAD_PROBE_CONCURRENCY)
         .collect()
         .await;
+    Ok(drop_unconfirmed(found.into_iter().flatten().collect()))
+}
 
-    let mut valid: Vec<SnapshotCandidate> = head_results.into_iter().flatten().collect();
-    if valid.is_empty() {
-        return Ok(Vec::new());
+/// A peer that only gossip knows is a stranger. The name of an archive holds the slot and the hash of its accounts,
+/// which are the same at every honest peer. So what a stranger offers counts if a second host names the same.
+fn drop_unconfirmed(mut found: Vec<SnapshotCandidate>) -> Vec<SnapshotCandidate> {
+    let mut hosts: HashMap<String, HashSet<String>> = HashMap::new();
+    for c in &found {
+        hosts
+            .entry(c.name.clone())
+            .or_default()
+            .insert(host_of(&c.final_url));
+    }
+    found.retain(|c| c.configured || hosts[&c.name].len() > 1);
+    found
+}
+
+/// Measures the download speed of the most promising archives and puts the best one first.
+async fn benchmark_and_rank(
+    stream_client: &Client,
+    mut valid: Vec<SnapshotCandidate>,
+    letdowns: &HashMap<String, u32>,
+    min_speed_mbps: f64,
+) -> Vec<SnapshotCandidate> {
+    for c in &mut valid {
+        c.letdowns = letdowns.get(&c.peer_label).copied().unwrap_or(0);
     }
 
     // Prefer fresh high-slot snapshots (within FRESH_SLOT_WINDOW of the highest slot seen).
     let max_slot = valid.iter().map(|c| c.snapshot_slot).max().unwrap_or(0);
-    if max_slot > FRESH_SLOT_WINDOW {
-        let min_fresh_slot = max_slot - FRESH_SLOT_WINDOW;
-        let fresh: Vec<SnapshotCandidate> = valid
-            .iter()
-            .filter(|c| c.snapshot_slot == 0 || c.snapshot_slot >= min_fresh_slot)
-            .cloned()
-            .collect();
-        if !fresh.is_empty() {
-            valid = fresh;
-        }
-    }
+    valid.retain(|c| c.snapshot_slot >= max_slot.saturating_sub(FRESH_SLOT_WINDOW));
 
-    // Pre-rank by highest slot band then lowest RTT before running 1-second speed probes.
+    // Pre-rank by lowest RTT before running 1-second speed probes.
     valid.sort_by(|a, b| {
-        a.rtt_ms
-            .total_cmp(&b.rtt_ms)
+        (a.letdowns, !a.configured)
+            .cmp(&(b.letdowns, !b.configured))
+            .then_with(|| a.rtt_ms.total_cmp(&b.rtt_ms))
             .then_with(|| b.snapshot_slot.cmp(&a.snapshot_slot))
     });
-
-    let to_benchmark: Vec<SnapshotCandidate> = valid
-        .into_iter()
-        .take(MAX_SPEED_PROBE_CANDIDATES)
-        .collect();
+    valid.truncate(MAX_SPEED_PROBE_CANDIDATES);
+    if valid.len() < 2 {
+        return valid;
+    }
 
     // 1-second download throughput probe on top candidates.
-    let mut benchmarked: Vec<SnapshotCandidate> = stream::iter(to_benchmark)
+    let mut benchmarked: Vec<SnapshotCandidate> = stream::iter(valid)
         .map(|mut cand| {
             let client = stream_client.clone();
             async move {
@@ -540,7 +962,7 @@ async fn discover_snapshot_candidates(
         .collect()
         .await;
 
-    rank_candidates(&mut benchmarked, cfg.min_speed_mbps);
+    rank_candidates(&mut benchmarked, min_speed_mbps);
 
     for (idx, c) in benchmarked.iter().take(5).enumerate() {
         info!(
@@ -554,9 +976,10 @@ async fn discover_snapshot_candidates(
         );
     }
 
-    Ok(benchmarked)
+    benchmarked
 }
 
+/// Peers that have let us down go last, configured ones go before strangers, and among equals speed decides.
 fn rank_candidates(candidates: &mut [SnapshotCandidate], min_speed_mbps: f64) {
     let max_slot = candidates.iter().map(|c| c.snapshot_slot).max().unwrap_or(0);
     let fresh_floor = max_slot.saturating_sub(FRESH_SLOT_WINDOW);
@@ -577,51 +1000,34 @@ fn rank_candidates(candidates: &mut [SnapshotCandidate], min_speed_mbps: f64) {
             }
         };
 
-        tier(a_fast, a_fresh)
-            .cmp(&tier(b_fast, b_fresh))
+        (a.letdowns, !a.configured, tier(a_fast, a_fresh))
+            .cmp(&(b.letdowns, !b.configured, tier(b_fast, b_fresh)))
             .then_with(|| b.speed_mbps.total_cmp(&a.speed_mbps))
             .then_with(|| b.snapshot_slot.cmp(&a.snapshot_slot))
             .then_with(|| a.rtt_ms.total_cmp(&b.rtt_ms))
     });
 }
 
-async fn probe_explicit_url(probe_client: &Client, url: &str) -> SnapshotCandidate {
-    let label = peer_label_from_url(url);
-    let mut final_url = url.to_string();
-    let mut snapshot_slot = extract_snapshot_slot_from_filename(url).unwrap_or(0);
-    let mut total_bytes = 0u64;
-    let mut compression_hint = detect_compression_from_name(url);
-
-    if let Some((resolved, slot, len, comp)) = head_with_single_redirect(probe_client, url).await {
-        final_url = resolved;
-        if slot > 0 {
-            snapshot_slot = slot;
-        }
-        total_bytes = len;
-        if comp.is_some() {
-            compression_hint = comp;
-        }
-    }
-
-    SnapshotCandidate {
-        peer_label: label,
-        final_url,
-        snapshot_slot,
-        total_bytes,
-        rtt_ms: 0.0,
-        speed_mbps: 0.0,
-        compression_hint,
-    }
-}
-
+/// RPC addresses that the gossip of our own node knows. `/nodes` is the public list, which leaves them out in newer
+/// versions of the node.
 async fn fetch_blood_node_peers(client: &Client, node_url: &str) -> Result<Vec<RawPeer>> {
     let trimmed = node_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let url = format!("{trimmed}/nodes");
+    let mut result = Ok(Vec::new());
+    for path in ["/internal/cluster-nodes", "/nodes"] {
+        result = fetch_peers_from(client, &format!("{trimmed}{path}")).await;
+        if result.as_ref().is_ok_and(|peers| !peers.is_empty()) {
+            break;
+        }
+    }
+    result
+}
+
+async fn fetch_peers_from(client: &Client, url: &str) -> Result<Vec<RawPeer>> {
     let resp = client
-        .get(&url)
+        .get(url)
         .timeout(Duration::from_secs(5))
         .send()
         .await
@@ -745,175 +1151,154 @@ fn dedupe_and_sort_peers(peers: Vec<RawPeer>) -> Vec<RawPeer> {
 }
 
 /// Probes `http://<rpc>/snapshot.tar.zst` and `http://<rpc>/snapshot.tar.bz2` with `HEAD`
-/// (3s timeout, following 1 redirect to capture `full-snapshot-<SLOT>-<HASH>.tar.*` and
+/// (3s timeout, following the redirects to `full-snapshot-<SLOT>-<HASH>.tar.*` to capture its
 /// `Content-Length`).
 async fn probe_peer_head(client: &Client, peer: &RawPeer) -> Option<SnapshotCandidate> {
-    let start = Instant::now();
     // Try `.tar.bz2` and `.tar.zst`: Agave validators universally expose `/snapshot.tar.bz2`
     // as a 302 redirect to `/full-snapshot-<SLOT>-<HASH>.tar.zst` (or `.tar.bz2`), while some
     // mirrors expose `/snapshot.tar.zst` directly.
-    let endpoints = [
-        format!("{}/snapshot.tar.zst", peer.base_url),
-        format!("{}/snapshot.tar.bz2", peer.base_url),
-    ];
-
     let mut best: Option<SnapshotCandidate> = None;
-
-    for probe_url in &endpoints {
-        if let Some((final_url, slot, total_bytes, comp)) =
-            head_with_single_redirect(client, probe_url).await
+    for path in ["/snapshot.tar.zst", "/snapshot.tar.bz2"] {
+        let url = format!("{}{path}", peer.base_url);
+        let Some(cand) = probe_archive(client, peer, &url).await else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some(prev) => {
+                // Prefer higher slot, then Zstd over Bzip2 (faster decompression).
+                cand.snapshot_slot > prev.snapshot_slot
+                    || (cand.snapshot_slot == prev.snapshot_slot
+                        && cand.compression_hint == Some(CompressionKind::Zstd)
+                        && prev.compression_hint != Some(CompressionKind::Zstd))
+            }
+        };
+        if replace {
+            best = Some(cand);
+        }
+        // Fast path: if the first probe already returned a fresh Zstd full snapshot, skip second HEAD.
+        if best
+            .as_ref()
+            .is_some_and(|c| c.snapshot_slot > 0 && c.compression_hint == Some(CompressionKind::Zstd))
         {
-            let measured_rtt = start.elapsed().as_secs_f64() * 1_000.0;
-            let rtt_ms = if peer.rtt_ms > 0.0 && peer.rtt_ms < 500.0 {
-                peer.rtt_ms
-            } else {
-                measured_rtt
-            };
-
-            let cand = SnapshotCandidate {
-                peer_label: peer_label_from_url(&peer.base_url),
-                final_url,
-                snapshot_slot: slot,
-                total_bytes,
-                rtt_ms,
-                speed_mbps: 0.0,
-                compression_hint: comp,
-            };
-
-            let replace = match &best {
-                None => true,
-                Some(prev) => {
-                    // Prefer higher slot, then Zstd over Bzip2 (faster decompression).
-                    cand.snapshot_slot > prev.snapshot_slot
-                        || (cand.snapshot_slot == prev.snapshot_slot
-                            && cand.compression_hint == Some(CompressionKind::Zstd)
-                            && prev.compression_hint != Some(CompressionKind::Zstd))
-                }
-            };
-            if replace {
-                best = Some(cand);
-            }
-            // Fast path: if the first probe already returned a fresh Zstd full snapshot, skip second HEAD.
-            if best
-                .as_ref()
-                .map(|c| c.snapshot_slot > 0 && c.compression_hint == Some(CompressionKind::Zstd))
-                .unwrap_or(false)
-            {
-                break;
-            }
+            break;
         }
     }
-
     best
+}
+
+/// Asks `peer` with `HEAD` for the archive behind `url`.
+async fn probe_archive(client: &Client, peer: &RawPeer, url: &str) -> Option<SnapshotCandidate> {
+    let start = Instant::now();
+    let HeadProbeOutcome::Found {
+        final_url,
+        name,
+        snapshot_slot,
+        total_bytes,
+        etag,
+        compression_hint,
+    } = head_following_redirects(client, url).await
+    else {
+        return None;
+    };
+    let rtt_ms = if peer.rtt_ms > 0.0 && peer.rtt_ms < 500.0 {
+        peer.rtt_ms
+    } else {
+        start.elapsed().as_secs_f64() * 1_000.0
+    };
+    Some(SnapshotCandidate {
+        peer_label: peer_label_from_url(&peer.base_url),
+        final_url,
+        name,
+        snapshot_slot,
+        total_bytes,
+        etag,
+        rtt_ms,
+        speed_mbps: 0.0,
+        compression_hint,
+        configured: peer.is_explicit,
+        letdowns: 0,
+    })
 }
 
 enum HeadProbeOutcome {
     Found {
         final_url: String,
+        /// Name of the archive, as the URL or the peer tells it.
+        name: String,
         snapshot_slot: u64,
         total_bytes: u64,
+        etag: Option<String>,
         compression_hint: Option<CompressionKind>,
     },
     NotFound,
     TransportError,
 }
 
-/// Sends `HEAD` to `url` with a 3s timeout, following at most 1 redirect to read the final
-/// filename (`full-snapshot-<SLOT>-<HASH>.tar.zst` / `incremental-snapshot-<BASE>-<SLOT>-<HASH>.tar.zst`)
-/// and `Content-Length`, distinguishing HTTP non-2xx responses from transport errors.
-async fn head_with_single_redirect_outcome(client: &Client, url: &str) -> HeadProbeOutcome {
-    let resp = match client.head(url).timeout(HEAD_PROBE_TIMEOUT).send().await {
-        Ok(r) => r,
-        Err(_) => return HeadProbeOutcome::TransportError,
-    };
-    let status = resp.status();
-
-    if status.is_redirection() {
-        let Some(location) = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|h| h.to_str().ok())
-        else {
-            return HeadProbeOutcome::NotFound;
-        };
-        let Some(resolved_str) = Url::parse(url)
-            .ok()
-            .and_then(|base| base.join(location).ok())
-            .map(|u| u.to_string())
-        else {
-            return HeadProbeOutcome::NotFound;
-        };
-
-        let mut slot = extract_snapshot_slot_from_filename(&resolved_str).unwrap_or(0);
-        let mut comp = detect_compression_from_name(&resolved_str);
-
-        let resp2 = match client
-            .head(&resolved_str)
-            .timeout(HEAD_PROBE_TIMEOUT)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => return HeadProbeOutcome::TransportError,
-        };
-        if !resp2.status().is_success() {
-            return HeadProbeOutcome::NotFound;
-        }
-        if slot == 0 {
-            if let Some(cd_name) = content_disposition_filename(resp2.headers()) {
-                slot = extract_snapshot_slot_from_filename(&cd_name).unwrap_or(0);
-                if comp.is_none() {
-                    comp = detect_compression_from_name(&cd_name);
-                }
-            }
-        }
-        let len = parse_content_length(resp2.headers()).unwrap_or(0);
-        return HeadProbeOutcome::Found {
-            final_url: resolved_str,
-            snapshot_slot: slot,
-            total_bytes: len,
-            compression_hint: comp,
-        };
-    }
-
-    if status == StatusCode::OK {
-        let mut slot = extract_snapshot_slot_from_filename(url).unwrap_or(0);
-        let mut comp = detect_compression_from_name(url);
-        if let Some(cd_name) = content_disposition_filename(resp.headers()) {
-            if slot == 0 {
-                slot = extract_snapshot_slot_from_filename(&cd_name).unwrap_or(0);
-            }
-            if comp.is_none() {
-                comp = detect_compression_from_name(&cd_name);
-            }
-        }
-        let len = parse_content_length(resp.headers()).unwrap_or(0);
-        return HeadProbeOutcome::Found {
-            final_url: url.to_string(),
-            snapshot_slot: slot,
-            total_bytes: len,
-            compression_hint: comp,
-        };
-    }
-
-    HeadProbeOutcome::NotFound
+/// Validators point from `/snapshot.tar.bz2` to the real name of the file, and some of them first to another port.
+/// A redirect to another host is not followed.
+fn may_follow(from: &Url, to: &Url) -> bool {
+    from.host() == to.host() && matches!(to.scheme(), "http" | "https")
 }
 
-/// Sends `HEAD` to `url` with a 3s timeout, following at most 1 redirect to read the final
-/// filename (`full-snapshot-<SLOT>-<HASH>.tar.zst` / `.tar.bz2`) and `Content-Length`.
-async fn head_with_single_redirect(
-    client: &Client,
-    url: &str,
-) -> Option<(String, u64, u64, Option<CompressionKind>)> {
-    match head_with_single_redirect_outcome(client, url).await {
-        HeadProbeOutcome::Found {
-            final_url,
-            snapshot_slot,
-            total_bytes,
-            compression_hint,
-        } => Some((final_url, snapshot_slot, total_bytes, compression_hint)),
-        HeadProbeOutcome::NotFound | HeadProbeOutcome::TransportError => None,
+/// The same rule for requests that follow redirects by themselves.
+fn redirects_on_same_host() -> Policy {
+    Policy::custom(|attempt| {
+        let hops = attempt.previous();
+        if hops.len() <= MAX_REDIRECTS && hops.first().is_some_and(|from| may_follow(from, attempt.url())) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Sends `HEAD` to `url` with a 3s timeout and follows up to [`MAX_REDIRECTS`] redirects on the same host to read
+/// the final filename (`full-snapshot-<SLOT>-<HASH>.tar.zst` / `incremental-snapshot-<BASE>-<SLOT>-<HASH>.tar.zst`)
+/// and `Content-Length`, distinguishing HTTP non-2xx responses from transport errors.
+async fn head_following_redirects(client: &Client, url: &str) -> HeadProbeOutcome {
+    let Ok(mut at) = Url::parse(url) else {
+        return HeadProbeOutcome::NotFound;
+    };
+    for _ in 0..=MAX_REDIRECTS {
+        let Ok(resp) = client.head(at.clone()).timeout(HEAD_PROBE_TIMEOUT).send().await else {
+            return HeadProbeOutcome::TransportError;
+        };
+        let headers = resp.headers();
+        if resp.status().is_redirection() {
+            let next = headers
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|location| at.join(location).ok())
+                .filter(|next| may_follow(&at, next));
+            match next {
+                Some(next) => at = next,
+                None => return HeadProbeOutcome::NotFound,
+            }
+            continue;
+        }
+        if !resp.status().is_success() {
+            return HeadProbeOutcome::NotFound;
+        }
+        let in_url = at.path().rsplit('/').next().unwrap_or_default().to_string();
+        let mut name = in_url.clone();
+        if extract_snapshot_slot_from_filename(&in_url).is_none() {
+            // Only a plain file name: it becomes the name of a file on our disk.
+            if let Some(told) = content_disposition_filename(headers).filter(|n| !n.contains(['/', '\\'])) {
+                name = told;
+            }
+        }
+        return HeadProbeOutcome::Found {
+            snapshot_slot: extract_snapshot_slot_from_filename(&name).unwrap_or(0),
+            compression_hint: detect_compression_from_name(&in_url)
+                .or_else(|| detect_compression_from_name(&name)),
+            total_bytes: parse_content_length(headers).unwrap_or(0),
+            etag: fetch::etag(headers),
+            name,
+            final_url: at.to_string(),
+        };
     }
+    HeadProbeOutcome::NotFound
 }
 
 /// Benchmarks download throughput on `url` for up to 1 second and returns MiB/s.
@@ -1036,6 +1421,13 @@ fn peer_label_from_url(url: &str) -> String {
     }
 }
 
+fn host_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
 fn detect_compression_from_name(name: &str) -> Option<CompressionKind> {
     let lower = name.split('?').next().unwrap_or(name).to_ascii_lowercase();
     if lower.ends_with(".tar.zst") || lower.ends_with(".zst") {
@@ -1058,15 +1450,8 @@ fn is_incremental_snapshot_url(url: &str) -> bool {
 }
 
 // ============================================================================
-// Step 2: Zero-Temp-Disk Streaming Decompress + Tar + AppendVec -> RocksDB
+// Step 2: Streaming Decompress + Tar + AppendVec -> RocksDB
 // ============================================================================
-
-struct IngestSummary {
-    snapshot_slot: u64,
-    bytes_downloaded: u64,
-    accounts_loaded: u64,
-    owner_tokens_loaded: u64,
-}
 
 /// Bridges an async `tokio::sync::mpsc::Receiver<io::Result<Bytes>>` to a synchronous
 /// `std::io::Read` for zero-temp-disk streaming into `zstd`/`bzip2` + `tar::Archive`.
@@ -1122,157 +1507,28 @@ impl Read for ChannelReader {
     }
 }
 
-async fn stream_download_and_ingest(
-    client: &Client,
-    db: Arc<StateDb>,
-    candidate: &SnapshotCandidate,
-    progress: Arc<RwLock<SnapshotProgress>>,
-) -> Result<IngestSummary> {
-    let resp = client
-        .get(&candidate.final_url)
-        .send()
-        .await
-        .with_context(|| format!("GET {} failed", candidate.final_url))?;
-
-    if !resp.status().is_success() {
-        bail!(
-            "GET {} returned HTTP {}",
-            candidate.final_url,
-            resp.status()
-        );
+/// Loads a whole archive into the store. It blocks until the archive was read to its end and everything is durable.
+fn load_archive(
+    source: GrowingFile,
+    db: &StateDb,
+    slot: u64,
+    progress: &RwLock<SnapshotProgress>,
+) -> Result<()> {
+    let mut source = BufReader::with_capacity(DECOMPRESS_BUF_CAPACITY, source);
+    let compression = detect_compression_magic(&mut source, None)?;
+    info!(compression = ?compression, "detected snapshot compression format");
+    match compression {
+        CompressionKind::Zstd => {
+            let decoder = zstd::stream::read::Decoder::with_buffer(source)
+                .context("failed to initialize zstd streaming decoder")?;
+            ingest_tar_stream(decoder, db, slot, progress)?;
+        }
+        CompressionKind::Bzip2 => {
+            ingest_tar_stream(MultiBzDecoder::new(source), db, slot, progress)?;
+        }
+        CompressionKind::UncompressedTar => ingest_tar_stream(source, db, slot, progress)?,
     }
-
-    let resolved_url = resp.url().to_string();
-    let expected_total = parse_content_length(resp.headers()).unwrap_or(candidate.total_bytes);
-    let url_slot = extract_snapshot_slot_from_filename(&resolved_url)
-        .or_else(|| {
-            content_disposition_filename(resp.headers())
-                .and_then(|n| extract_snapshot_slot_from_filename(&n))
-        })
-        .unwrap_or(candidate.snapshot_slot);
-    let compression_hint = detect_compression_from_name(&resolved_url).or(candidate.compression_hint);
-
-    {
-        let mut p = progress.write().await;
-        p.status = "downloading".to_string();
-        p.total_bytes = expected_total;
-        if url_slot > 0 {
-            p.snapshot_slot = url_slot;
-        }
-    }
-
-    let bytes_downloaded = Arc::new(AtomicU64::new(0));
-    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(STREAM_CHANNEL_CAPACITY);
-
-    // Async producer: pulls HTTP chunks with stall timeout and feeds bounded channel.
-    let bytes_dl_prod = Arc::clone(&bytes_downloaded);
-    let progress_prod = Arc::clone(&progress);
-    let producer = tokio::spawn(async move {
-        let mut body = resp.bytes_stream();
-        let mut downloaded: u64 = 0;
-        let mut last_sync = Instant::now();
-
-        loop {
-            match tokio::time::timeout(STREAM_CHUNK_STALL_TIMEOUT, body.next()).await {
-                Ok(Some(Ok(chunk))) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    downloaded = downloaded.saturating_add(chunk.len() as u64);
-                    bytes_dl_prod.store(downloaded, Ordering::Relaxed);
-
-                    if last_sync.elapsed() >= PROGRESS_UPDATE_INTERVAL {
-                        if let Ok(mut p) = progress_prod.try_write() {
-                            p.bytes_downloaded = downloaded;
-                        }
-                        last_sync = Instant::now();
-                    }
-
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        // Consumer aborted early; stop reading immediately.
-                        return Err(anyhow!("snapshot consumer closed channel early"));
-                    }
-                }
-                Ok(Some(Err(err))) => {
-                    let msg = format!("HTTP stream read error after {downloaded} bytes: {err}");
-                    let _ = tx.send(Err(io::Error::other(msg.clone()))).await;
-                    return Err(anyhow!(msg));
-                }
-                Ok(None) => {
-                    if expected_total > 0 && downloaded < expected_total {
-                        let msg = format!(
-                            "truncated snapshot stream: got {downloaded} of {expected_total} bytes"
-                        );
-                        let _ = tx
-                            .send(Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg.clone())))
-                            .await;
-                        return Err(anyhow!(msg));
-                    }
-                    return Ok(downloaded);
-                }
-                Err(_) => {
-                    let msg = format!(
-                        "snapshot stream stalled for >{}s after {downloaded} bytes",
-                        STREAM_CHUNK_STALL_TIMEOUT.as_secs()
-                    );
-                    let _ = tx
-                        .send(Err(io::Error::new(io::ErrorKind::TimedOut, msg.clone())))
-                        .await;
-                    return Err(anyhow!(msg));
-                }
-            }
-        }
-    });
-
-    // Blocking consumer: single-pass decompress -> tar -> AppendVec -> RocksDB bulk batch.
-    let bytes_dl_cons = Arc::clone(&bytes_downloaded);
-    let progress_cons = Arc::clone(&progress);
-    let consumer = tokio::task::spawn_blocking(move || -> Result<IngestSummary> {
-        let channel_reader = ChannelReader::new(rx);
-        let mut buf_reader = BufReader::with_capacity(DECOMPRESS_BUF_CAPACITY, channel_reader);
-
-        let compression = detect_compression_magic(&mut buf_reader, compression_hint)?;
-        info!(compression = ?compression, "detected snapshot compression format");
-
-        match compression {
-            CompressionKind::Zstd => {
-                let decoder = zstd::stream::read::Decoder::with_buffer(buf_reader)
-                    .context("failed to initialize zstd streaming decoder")?;
-                ingest_tar_stream(
-                    decoder,
-                    &db,
-                    url_slot,
-                    &bytes_dl_cons,
-                    &progress_cons,
-                )
-            }
-            CompressionKind::Bzip2 => {
-                let decoder = MultiBzDecoder::new(buf_reader);
-                ingest_tar_stream(
-                    decoder,
-                    &db,
-                    url_slot,
-                    &bytes_dl_cons,
-                    &progress_cons,
-                )
-            }
-            CompressionKind::UncompressedTar => ingest_tar_stream(
-                buf_reader,
-                &db,
-                url_slot,
-                &bytes_dl_cons,
-                &progress_cons,
-            ),
-        }
-    });
-
-    let consumer_res = consumer.await.context("snapshot consumer task panicked")?;
-    let producer_res = producer.await.context("snapshot producer task panicked")?;
-
-    let mut summary = consumer_res?;
-    let producer_bytes = producer_res?;
-    summary.bytes_downloaded = producer_bytes.max(summary.bytes_downloaded);
-    Ok(summary)
+    db.set_full_slot(slot).context("set_full_slot failed")
 }
 
 /// Peeks the first 4 bytes of `reader` to identify Zstd (`28 B5 2F FD`) or Bzip2 (`BZh`),
@@ -1308,10 +1564,9 @@ fn detect_compression_magic<R: BufRead>(
 fn ingest_tar_stream<R: Read>(
     reader: R,
     db: &StateDb,
-    url_slot: u64,
-    bytes_downloaded: &AtomicU64,
+    slot: u64,
     progress: &RwLock<SnapshotProgress>,
-) -> Result<IngestSummary> {
+) -> Result<()> {
     let mut archive = Archive::new(reader);
     let mut batch: Vec<([u8; 32], StoredAccount)> = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
 
@@ -1319,7 +1574,6 @@ fn ingest_tar_stream<R: Read>(
     let mut owner_tokens_loaded: u64 = 0;
     let mut total_parsed_accounts: u64 = 0;
     let mut manifest_slot: Option<u64> = None;
-    let mut max_appendvec_slot: u64 = 0;
     let mut last_progress_sync = Instant::now();
 
     {
@@ -1365,9 +1619,6 @@ fn ingest_tar_stream<R: Read>(
             let Some(file_slot) = parse_appendvec_path_slot(&path_str) else {
                 continue;
             };
-            if file_slot > max_appendvec_slot {
-                max_appendvec_slot = file_slot;
-            }
 
             let report = parse_appendvec_reader(&mut entry, file_slot, |pubkey, acct| {
                 batch.push((pubkey, acct));
@@ -1380,16 +1631,9 @@ fn ingest_tar_stream<R: Read>(
                     batch.clear();
 
                     if last_progress_sync.elapsed() >= PROGRESS_UPDATE_INTERVAL {
-                        let current_slot = manifest_slot
-                            .or((url_slot > 0).then_some(url_slot))
-                            .unwrap_or(max_appendvec_slot);
                         let mut p = progress.blocking_write();
-                        p.bytes_downloaded = bytes_downloaded.load(Ordering::Relaxed);
                         p.accounts_loaded = accounts_loaded;
                         p.owner_tokens_loaded = owner_tokens_loaded;
-                        if current_slot > 0 {
-                            p.snapshot_slot = current_slot;
-                        }
                         last_progress_sync = Instant::now();
                     }
                 }
@@ -1411,35 +1655,24 @@ fn ingest_tar_stream<R: Read>(
         batch.clear();
     }
 
-    // Drain any trailing POSIX tar block padding so the decompressor verifies its final frame
-    // checksum and the HTTP producer reaches clean EOF.
+    // Two empty blocks end a tar. The first one has ended the loop above. Without the second the archive is cut off.
     let mut inner = archive.into_inner();
-    io::copy(&mut inner, &mut io::sink())
+    let rest = io::copy(&mut inner, &mut io::sink())
         .context("snapshot archive failed final decompression/checksum verification")?;
-
+    if rest < 512 {
+        bail!("the snapshot archive has no end, it is cut off");
+    }
+    if manifest_slot != Some(slot) {
+        bail!("the bank manifest in the archive is of slot {manifest_slot:?}, not {slot}");
+    }
     if total_parsed_accounts == 0 {
         bail!("snapshot archive contained zero valid AppendVec accounts");
     }
 
-    let final_slot = manifest_slot
-        .or((url_slot > 0).then_some(url_slot))
-        .unwrap_or(max_appendvec_slot);
-
-    let final_bytes = bytes_downloaded.load(Ordering::Relaxed);
-    {
-        let mut p = progress.blocking_write();
-        p.bytes_downloaded = final_bytes;
-        p.accounts_loaded = accounts_loaded;
-        p.owner_tokens_loaded = owner_tokens_loaded;
-        p.snapshot_slot = final_slot;
-    }
-
-    Ok(IngestSummary {
-        snapshot_slot: final_slot,
-        bytes_downloaded: final_bytes,
-        accounts_loaded,
-        owner_tokens_loaded,
-    })
+    let mut p = progress.blocking_write();
+    p.accounts_loaded = accounts_loaded;
+    p.owner_tokens_loaded = owner_tokens_loaded;
+    Ok(())
 }
 
 /// Stores what the bank manifest (`snapshots/<slot>/<slot>`) of an archive says about supply, inflation, block
@@ -1575,7 +1808,7 @@ pub async fn fetch_manifest_epoch_stakes_p2p(
         .context("failed to construct manifest probe HTTP client")?;
 
     let stream_client = Client::builder()
-        .redirect(Policy::limited(5))
+        .redirect(redirects_on_same_host())
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Some(Duration::from_secs(15)))
         .user_agent("blood-state/0.1")
@@ -1801,12 +2034,12 @@ async fn probe_manifest_peer_head(
     for (path, probed_incremental) in endpoints {
         let probe_url = format!("{}{path}", peer.base_url);
         let probe_start = Instant::now();
-        match head_with_single_redirect_outcome(client, &probe_url).await {
+        match head_following_redirects(client, &probe_url).await {
             HeadProbeOutcome::Found {
                 final_url,
                 snapshot_slot,
-                total_bytes: _,
                 compression_hint,
+                ..
             } => {
                 let rtt_ms = probe_start.elapsed().as_secs_f64() * 1_000.0;
                 let is_incremental =
@@ -1839,9 +2072,9 @@ async fn probe_explicit_manifest_url(probe_client: &Client, url: &str) -> Manife
     if let HeadProbeOutcome::Found {
         final_url: resolved,
         snapshot_slot: slot,
-        total_bytes: _,
         compression_hint: comp,
-    } = head_with_single_redirect_outcome(probe_client, url).await
+        ..
+    } = head_following_redirects(probe_client, url).await
     {
         rtt_ms = start.elapsed().as_secs_f64() * 1_000.0;
         final_url = resolved;
@@ -2035,6 +2268,7 @@ async fn stream_and_extract_manifest(
 
 #[cfg(test)]
 mod tests {
+    use super::test_peer::{Archive, Peer, Trouble};
     use super::*;
     use crate::appendvec::encode_appendvec_record;
     use crate::types::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID};
@@ -2048,6 +2282,7 @@ mod tests {
     use std::io::Write;
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
     fn build_synthetic_snapshot_tar(snapshot_slot: u64, accounts_files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut tar_buf = Vec::new();
@@ -2137,13 +2372,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_streaming_zstd_redirect_out_of_order_reconcile_and_idempotent() {
+    async fn end_to_end_streaming_zstd_redirect_and_out_of_order_appendvecs() {
         let snap_slot: u64 = 300_000_500;
         let wallet_a = [0x11u8; 32];
         let wallet_b = [0x22u8; 32];
         let mint = [0x33u8; 32];
         let token_ata = [0x44u8; 32];
-        let dirty_key = [0x55u8; 32];
+        let quiet_key = [0x55u8; 32];
         let closed_key = [0x66u8; 32];
 
         // Newer AppendVec appears FIRST in tar; older AppendVec appears SECOND!
@@ -2205,10 +2440,10 @@ mod tests {
             &[0u8; 32],
             &make_spl_account_bytes(mint, wallet_b, 999),
         ));
-        // Account touched in live block > snap_slot during download -> must reconcile to stale=true.
+        // An account that only the older AppendVec has.
         older_av.extend_from_slice(&encode_appendvec_record(
             1,
-            &dirty_key,
+            &quiet_key,
             4_200_000,
             0,
             &SYSTEM_PROGRAM_ID,
@@ -2267,35 +2502,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let dir = tempdir().unwrap();
-        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
-        // Simulate live /tap block at slot > snap_slot mutating `dirty_key` while snapshot loads.
-        db.record_dirty_slot(snap_slot + 5, &[dirty_key]).unwrap();
-
-        let progress = Arc::new(RwLock::new(SnapshotProgress::default()));
-        let active = Arc::new(AtomicBool::new(false));
-
-        let cfg = SnapshotConfig {
-            node_url: String::new(),
-            explicit_url: None,
-            extra_peers: vec![format!("127.0.0.1:{}", addr.port())],
-            min_speed_mbps: 0.01,
-        };
-
-        run_snapshot_bootstrap_inner(
-            Arc::clone(&db),
-            cfg.clone(),
-            Arc::clone(&progress),
-            Arc::clone(&active),
-            false,
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap();
-
-        assert!(db.is_snapshot_ready());
-        assert_eq!(db.snapshot_slot(), snap_slot);
-        assert!(!active.load(Ordering::Acquire));
+        let mut bench = Bench::with_peers(&[]);
+        bench.cfg.extra_peers = vec![format!("127.0.0.1:{}", addr.port())];
+        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), snap_slot);
+        let db = &bench.db;
+        assert_eq!(db.full_slot(), snap_slot);
+        assert!(!bench.active.load(Ordering::Acquire));
 
         // Verify newer slot won over out-of-order older slot!
         let acc_a = db.get_account(&wallet_a).unwrap().unwrap();
@@ -2310,30 +2522,13 @@ mod tests {
         assert_eq!(tok_a[0].amount, 777_000);
         assert!(db.get_owner_tokens(&wallet_b, None, None, 10).unwrap().is_empty());
 
-        // Verify dirty account was reconciled to stale = true!
-        let acc_dirty = db.get_account(&dirty_key).unwrap().unwrap();
-        assert!(acc_dirty.stale);
+        assert_eq!(db.get_account(&quiet_key).unwrap().unwrap().lamports, 4_200_000);
 
-        let p = progress.read().await.clone();
-        assert_eq!(p.status, "ready");
+        let p = bench.progress.read().await.clone();
         assert_eq!(p.snapshot_slot, snap_slot);
         assert!(p.accounts_loaded >= 4);
         assert_eq!(p.owner_tokens_loaded, 1);
-        assert!(p.last_error.is_none());
-
-        // Verify idempotency: running bootstrap again skips network completely!
-        let hits_before = hits.load(Ordering::Relaxed);
-        run_snapshot_bootstrap_inner(
-            Arc::clone(&db),
-            cfg,
-            Arc::clone(&progress),
-            Arc::clone(&active),
-            false,
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap();
-        assert_eq!(hits.load(Ordering::Relaxed), hits_before);
+        assert!(hits.load(Ordering::Relaxed) >= 1);
 
         server_task.abort();
     }
@@ -2407,35 +2602,15 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let dir = tempdir().unwrap();
-        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
-        let progress = Arc::new(RwLock::new(SnapshotProgress::default()));
-        let active = Arc::new(AtomicBool::new(false));
-
-        let cfg = SnapshotConfig {
-            node_url: String::new(),
-            explicit_url: Some(format!(
-                "http://127.0.0.1:{}/full-snapshot-300000900-Hash.tar.bz2",
-                addr.port()
-            )),
-            extra_peers: Vec::new(),
-            min_speed_mbps: 0.01,
-        };
-
-        run_snapshot_bootstrap_inner(
-            Arc::clone(&db),
-            cfg,
-            Arc::clone(&progress),
-            Arc::clone(&active),
-            false,
-            Duration::from_millis(20),
-        )
-        .await
-        .unwrap();
+        let bench = Bench::with_url(format!(
+            "http://127.0.0.1:{}/full-snapshot-300000900-Hash.tar.bz2",
+            addr.port()
+        ));
+        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), snap_slot);
+        let db = &bench.db;
 
         assert!(attempt_counter.load(Ordering::Relaxed) >= 2);
-        assert!(db.is_snapshot_ready());
-        assert_eq!(db.snapshot_slot(), snap_slot);
+        assert_eq!(db.full_slot(), snap_slot);
         let acc = db.get_account(&pk).unwrap().unwrap();
         assert_eq!(acc.lamports, 12_345_678);
         assert_eq!(acc.data, b"hello-bz2");
@@ -2939,32 +3114,13 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let dir = tempdir().unwrap();
-        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
-        let progress = Arc::new(RwLock::new(SnapshotProgress::default()));
-        let active = Arc::new(AtomicBool::new(false));
-        let cfg = SnapshotConfig {
-            node_url: String::new(),
-            explicit_url: Some(format!(
-                "http://127.0.0.1:{}/full-snapshot-300012000-ManifestHash.tar.zst",
-                addr.port()
-            )),
-            extra_peers: Vec::new(),
-            min_speed_mbps: 0.01,
-        };
+        let bench = Bench::with_url(format!(
+            "http://127.0.0.1:{}/full-snapshot-300012000-ManifestHash.tar.zst",
+            addr.port()
+        ));
+        bench.bootstrap().load_one(0, true).await.unwrap();
+        let db = &bench.db;
 
-        run_snapshot_bootstrap_inner(
-            Arc::clone(&db),
-            cfg,
-            Arc::clone(&progress),
-            Arc::clone(&active),
-            false,
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap();
-
-        assert!(db.is_snapshot_ready());
         let stored_acct = db.get_account(&acct_pk).unwrap().unwrap();
         assert_eq!(stored_acct.lamports, 5_555_555);
 
@@ -3089,30 +3245,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let dir = tempdir().unwrap();
-        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
-        let progress = Arc::new(RwLock::new(SnapshotProgress::default()));
-        let active = Arc::new(AtomicBool::new(false));
-        let cfg = SnapshotConfig {
-            node_url: String::new(),
-            explicit_url: Some(format!(
-                "http://127.0.0.1:{}/full-snapshot-467000000-BankHash.tar.zst",
-                addr.port()
-            )),
-            extra_peers: Vec::new(),
-            min_speed_mbps: 0.01,
-        };
-
-        run_snapshot_bootstrap_inner(
-            Arc::clone(&db),
-            cfg,
-            Arc::clone(&progress),
-            Arc::clone(&active),
-            false,
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap();
+        let bench = Bench::with_url(format!(
+            "http://127.0.0.1:{}/full-snapshot-467000000-BankHash.tar.zst",
+            addr.port()
+        ));
+        bench.bootstrap().load_one(0, true).await.unwrap();
+        let db = &bench.db;
 
         assert_eq!(db.get_bank_supply().unwrap(), Some(cap));
         assert_eq!(db.block_height_at(snap_slot), Some(445_000_000));
@@ -3149,12 +3287,471 @@ mod tests {
             extra_peers: Vec::new(),
             min_speed_mbps: 15.0,
         };
-        let cands = discover_snapshot_candidates(&probe_client, &stream_client, &cfg)
+        let cands = probe_snapshot_peers(&probe_client, &stream_client, &cfg)
             .await
             .unwrap();
         assert!(
             cands.is_empty(),
             "unconfigured snapshot discovery must NEVER fall back to external public Solana RPCs"
         );
+    }
+
+    fn quick_times() -> Times {
+        Times {
+            patience: fetch::Patience {
+                stall: Duration::from_millis(500),
+                first_wait: Duration::from_millis(5),
+                longest_wait: Duration::from_millis(20),
+                progress: 1,
+                ask_others_after: 3,
+                give_up_after: 6,
+                sync_every: 256 << 10,
+            },
+            watch: fetch::Watch {
+                tick: Duration::from_millis(5),
+                appear: Duration::from_millis(200),
+                settle: Duration::from_millis(50),
+                silence: Duration::from_millis(500),
+            },
+            look: Duration::from_millis(5),
+            first_retry: Duration::from_millis(10),
+            longest_retry: Duration::from_millis(50),
+        }
+    }
+
+    /// A store with a bootstrap of its own, in folders that are gone afterwards.
+    struct Bench {
+        db: Arc<StateDb>,
+        progress: Arc<RwLock<SnapshotProgress>>,
+        active: Arc<AtomicBool>,
+        cfg: SnapshotConfig,
+        files: ArchiveFiles,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Bench {
+        fn with_peers(peers: &[&Peer]) -> Self {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(StateDb::open(&dir.path().join("rocksdb"), 64).unwrap());
+            Self {
+                progress: Arc::default(),
+                active: Arc::default(),
+                cfg: SnapshotConfig {
+                    node_url: String::new(),
+                    explicit_url: None,
+                    extra_peers: peers.iter().map(|peer| peer.addr.clone()).collect(),
+                    min_speed_mbps: 0.01,
+                },
+                files: ArchiveFiles {
+                    given: None,
+                    ..ArchiveFiles::from_env(&db)
+                },
+                db,
+                _dir: dir,
+            }
+        }
+
+        fn with_url(url: String) -> Self {
+            let mut bench = Self::with_peers(&[]);
+            bench.cfg.explicit_url = Some(url);
+            bench
+        }
+
+        fn bootstrap(&self) -> Arc<Bootstrap> {
+            Bootstrap::new(
+                Arc::clone(&self.db),
+                self.cfg.clone(),
+                self.files.clone(),
+                quick_times(),
+                Arc::clone(&self.progress),
+                Arc::clone(&self.active),
+            )
+            .unwrap()
+        }
+
+        fn start(&self) -> JoinHandle<Result<()>> {
+            let bootstrap = self.bootstrap();
+            tokio::spawn(async move { bootstrap.run(false).await })
+        }
+
+        /// Waits until the reason for not being ready contains `words`.
+        async fn waits_for(&self, words: &str) -> SnapshotProgress {
+            let started = Instant::now();
+            loop {
+                let now = self.progress.read().await.clone();
+                if now.reason.as_ref().is_some_and(|why| why.contains(words)) {
+                    return now;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "no reason with {words:?}, but {now:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+
+        fn record_block(&self, slot: u64, parent_slot: u64) {
+            let block = crate::types::StoredBlock {
+                slot,
+                blockhash: format!("block-{slot}"),
+                parent_slot,
+                block_time: 0,
+                tx_count: 0,
+                signatures: Vec::new(),
+            };
+            let touches = crate::exact::Touches {
+                slot,
+                parent: parent_slot,
+                ..Default::default()
+            };
+            self.db
+                .put_block_with_touches(&block, &[], &[], Some(&touches))
+                .unwrap();
+        }
+
+        /// Applies a small layer that holds what was written in (`base`, `slot`].
+        fn put_layer(&self, base: u64, slot: u64) {
+            let written = [([0x55u8; 32], crate::exact::tests::account(slot, 1, b""))];
+            let layer = crate::exact_tests::layer(base, slot, &written);
+            self.db.apply_layer(layer, true).unwrap();
+        }
+
+        fn files_left(&self) -> usize {
+            std::fs::read_dir(&self.files.dir).map_or(0, Iterator::count)
+        }
+    }
+
+    const SLOT: u64 = 300_000_500;
+    const NAME: &str = "snapshot-300000500-Hash.tar.zst";
+
+    /// A snapshot of `SLOT` with one account, and with 2 MB that do not pack, so that it comes in many pieces.
+    fn small_archive(lamports: u64) -> Vec<u8> {
+        let mut accounts = encode_appendvec_record(
+            1,
+            &[0x77u8; 32],
+            lamports,
+            0,
+            &SYSTEM_PROGRAM_ID,
+            false,
+            &[0u8; 32],
+            b"here",
+        );
+        let filling = deterministic_incompressible_bytes(2_000_000);
+        for (i, filling) in (0..20u8).zip(filling.chunks(100_000)) {
+            accounts.extend_from_slice(&encode_appendvec_record(
+                1,
+                &[i; 32],
+                1,
+                0,
+                &[0x99u8; 32],
+                false,
+                &[0u8; 32],
+                filling,
+            ));
+        }
+        compress_zstd_multiframe(&build_synthetic_snapshot_tar(
+            SLOT,
+            &[(&format!("accounts/{SLOT}.0"), accounts)],
+        ))
+    }
+
+    fn lamports(db: &StateDb) -> Option<u64> {
+        db.get_account(&[0x77u8; 32]).unwrap().map(|a| a.lamports)
+    }
+
+    #[tokio::test]
+    async fn a_broken_connection_does_not_begin_the_load_again() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        peer.archive
+            .trouble([Trouble::BreakAfter(700_000), Trouble::BreakAfter(500_000)]);
+        let bench = Bench::with_peers(&[&peer]);
+
+        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), SLOT);
+
+        assert_eq!(lamports(&bench.db), Some(5));
+        assert_eq!(bench.db.full_slot(), SLOT);
+        let from_the_beginning = peer
+            .archive
+            .seen()
+            .iter()
+            .filter(|get| get.range.is_none())
+            .count();
+        assert_eq!((from_the_beginning, peer.archive.seen().len()), (1, 3));
+        let progress = bench.progress.read().await.clone();
+        assert_eq!(progress.bytes_downloaded, progress.total_bytes);
+        assert_eq!(progress.accounts_loaded, 21);
+        // What is loaded needs no file any more.
+        assert_eq!(bench.files_left(), 0);
+        assert!(!bench.active.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_counts_only_when_layers_and_blocks_connect() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let bench = Bench::with_peers(&[&peer]);
+        let running = bench.start();
+
+        // The archive alone is not enough.
+        let now = bench.waits_for("no incremental layer lies on").await;
+        assert_eq!(now.status, "connecting");
+        assert!(!bench.db.is_snapshot_ready());
+        assert!(!bench.active.load(Ordering::Acquire));
+
+        // The first recorded block does not connect to the layer: there is a hole.
+        bench.put_layer(SLOT, SLOT + 100);
+        bench.waits_for("no block is recorded yet").await;
+        bench.record_block(SLOT + 105, SLOT + 104);
+        let now = bench.waits_for("only up to slot 300000600").await;
+        assert!(now.reason.unwrap().contains("the newest block is 300000605"));
+        assert!(!running.is_finished() && !bench.db.is_snapshot_ready());
+
+        // A slot without a block is no hole, because the next block names its parent.
+        bench.record_block(SLOT + 102, SLOT + 100);
+        bench.record_block(SLOT + 104, SLOT + 102);
+        running.await.unwrap().unwrap();
+        assert!(bench.db.is_snapshot_ready());
+        assert_eq!(bench.db.snapshot_slot(), SLOT);
+        let now = bench.progress.read().await.clone();
+        assert_eq!((now.status.as_str(), now.reason), ("ready", None));
+
+        // The next start has nothing to do.
+        let requests = peer.archive.requests.load(Ordering::Relaxed);
+        bench.bootstrap().run(false).await.unwrap();
+        assert_eq!(peer.archive.requests.load(Ordering::Relaxed), requests);
+    }
+
+    #[test]
+    fn a_full_snapshot_below_the_layers_does_not_count() {
+        let whole = Footing {
+            full: 1000,
+            base: 1000,
+            exact: 1500,
+            whole: true,
+            connected: 1520,
+            newest: 1520,
+        };
+        assert_eq!(whole.missing(), None);
+        // The peers go on with a newer base, and the layers have followed them there.
+        let later = Footing { base: 1400, ..whole };
+        assert!(!later.needs_full() && later.missing().is_none());
+        // A layer that is newer than every recorded block.
+        assert_eq!(Footing { newest: 1400, connected: 1500, ..whole }.missing(), None);
+
+        let above = Footing { base: 1100, whole: false, ..whole };
+        assert!(above.needs_full());
+        assert!(above.missing().unwrap().contains("do not follow the full snapshot"));
+        let none = Footing { full: 0, ..whole };
+        assert!(none.needs_full());
+        assert!(!whole.needs_full());
+    }
+
+    #[tokio::test]
+    async fn a_ready_snapshot_is_taken_back_when_the_layers_lose_it() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let bench = Bench::with_peers(&[&peer]);
+        bench.db.set_full_slot(SLOT - 1000).unwrap();
+        bench.db.set_snapshot_ready(SLOT - 1000).unwrap();
+        bench.put_layer(SLOT, SLOT + 100);
+        let running = bench.start();
+        bench.waits_for("no incremental layer lies on").await;
+        assert!(!bench.db.is_snapshot_ready());
+        assert_eq!(bench.db.full_slot(), SLOT);
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_given_file_is_loaded_while_it_is_still_being_written() {
+        let folder = tempdir().unwrap();
+        let path = folder.path().join(NAME);
+        let mut bench = Bench::with_peers(&[]);
+        bench.files.given = Some(path.clone());
+        let bytes = small_archive(5);
+        let part = folder.path().join(format!("{NAME}.part"));
+        std::fs::write(&part, &bytes[..bytes.len() / 2]).unwrap();
+
+        let bootstrap = bench.bootstrap();
+        let loading = tokio::spawn(async move { bootstrap.load_one(0, true).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!loading.is_finished());
+        assert!(bench.active.load(Ordering::Acquire));
+        let mut out = std::fs::OpenOptions::new().append(true).open(&part).unwrap();
+        out.write_all(&bytes[bytes.len() / 2..]).unwrap();
+        std::fs::rename(&part, &path).unwrap();
+
+        assert_eq!(loading.await.unwrap().unwrap(), SLOT);
+        assert_eq!(lamports(&bench.db), Some(5));
+        // It belongs to somebody else and stays.
+        assert!(std::fs::read(&path).unwrap() == bytes);
+    }
+
+    #[tokio::test]
+    async fn a_given_file_that_is_no_good_does_not_stop_the_search() {
+        let folder = tempdir().unwrap();
+        let path = folder.path().join(NAME);
+        std::fs::write(&path, b"this is no archive at all").unwrap();
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let mut bench = Bench::with_peers(&[&peer]);
+        // The same name: that the given file is broken says nothing about the one of the peer.
+        bench.files.given = Some(path.clone());
+        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), SLOT);
+        assert_eq!(lamports(&bench.db), Some(5));
+        assert_eq!(std::fs::read(&path).unwrap(), b"this is no archive at all");
+    }
+
+    #[tokio::test]
+    async fn an_archive_without_an_end_is_loaded_twice_but_downloaded_once() {
+        let whole = zstd::stream::decode_all(&small_archive(5)[..]).unwrap();
+        // Without the two empty blocks at the end. The download itself is as long as announced.
+        let cut = compress_zstd_multiframe(&whole[..whole.len() - 1024]);
+        let peer = Peer::start(Archive::new(NAME, cut)).await;
+        let bench = Bench::with_peers(&[&peer]);
+        let bootstrap = bench.bootstrap();
+
+        let why = format!("{:#}", bootstrap.load_one(0, true).await.unwrap_err());
+        assert!(why.contains("it is cut off"), "{why}");
+        assert_eq!(bench.db.full_slot(), 0);
+        assert_eq!(peer.archive.seen().len(), 1);
+        assert_eq!(bench.files_left(), 0);
+
+        // It is not tried again and again.
+        let why = format!("{:#}", bootstrap.load_one(0, false).await.unwrap_err());
+        assert!(why.contains("can be used"), "{why}");
+        assert_eq!(peer.archive.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_peer_the_service_lives_on_and_tries_again() {
+        let peer = Peer::start(Archive::new("nothing-yet", small_archive(5))).await;
+        *peer.archive.points_to.lock().unwrap() = Some(format!("/{NAME}"));
+        let bench = Bench::with_peers(&[&peer]);
+        let running = bench.start();
+
+        let now = bench.waits_for("no peer offers a full snapshot").await;
+        assert_eq!(now.status, "waiting");
+        assert!(!bench.active.load(Ordering::Acquire));
+        let requests = peer.archive.requests.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(peer.archive.requests.load(Ordering::Relaxed) > requests);
+        assert!(!running.is_finished());
+
+        // A second start does not run beside the first one.
+        bench.start().await.unwrap().unwrap();
+        assert!(!running.is_finished());
+
+        *peer.archive.name.lock().unwrap() = NAME.to_string();
+        bench.waits_for("no incremental layer lies on").await;
+        assert_eq!(peer.archive.seen().len(), 1);
+        bench.put_layer(SLOT, SLOT + 1);
+        bench.record_block(SLOT + 1, SLOT);
+        running.await.unwrap().unwrap();
+        assert!(bench.db.is_snapshot_ready());
+    }
+
+    #[tokio::test]
+    async fn a_finished_download_is_loaded_after_a_restart_without_a_peer() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let bench = Bench::with_peers(&[]);
+        let offer = peer.offer();
+        let part = fetch::PartFile::open(&bench.files.dir, &offer).unwrap();
+        let download = fetch::Download {
+            client: Client::new(),
+            patience: quick_times().patience,
+        };
+        let (reporter, _growth) = Growth::start();
+        download
+            .run(offer, part, &reporter, || async { Vec::new() })
+            .await
+            .unwrap();
+        drop(peer);
+
+        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), SLOT);
+        assert_eq!(lamports(&bench.db), Some(5));
+        assert_eq!(bench.files_left(), 0);
+    }
+
+    #[tokio::test]
+    async fn archives_below_the_layers_are_not_loaded() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let bench = Bench::with_peers(&[&peer]);
+        let why = format!("{:#}", bench.bootstrap().load_one(SLOT + 1, true).await.unwrap_err());
+        assert!(why.contains("needed: slot 300000501 or later"), "{why}");
+        assert!(peer.archive.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redirects_are_followed_twice_but_only_on_the_same_host() {
+        let bench = Bench::with_peers(&[]);
+        let client = bench.bootstrap().probe_client.clone();
+        let real = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let front = Peer::start(Archive::new("unused", Vec::new())).await;
+        let ask = |addr: String| {
+            let client = client.clone();
+            let peer = RawPeer {
+                base_url: format!("http://{addr}"),
+                rtt_ms: 0.0,
+                is_explicit: true,
+            };
+            async move { probe_peer_head(&client, &peer).await }
+        };
+
+        *front.archive.points_to.lock().unwrap() =
+            Some(format!("http://{}/snapshot.tar.bz2", real.addr));
+        let found = ask(front.addr.clone()).await.unwrap();
+        assert_eq!(found.final_url, format!("http://{}/{NAME}", real.addr));
+        assert_eq!((found.name.as_str(), found.snapshot_slot), (NAME, SLOT));
+        assert_eq!(found.etag.as_deref(), Some("\"one\""));
+
+        let elsewhere = Peer::start_on("127.0.0.2", Archive::new(NAME, small_archive(5))).await;
+        *front.archive.points_to.lock().unwrap() =
+            Some(format!("http://{}/snapshot.tar.bz2", elsewhere.addr));
+        assert!(ask(front.addr.clone()).await.is_none());
+        assert_eq!(elsewhere.archive.requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn strangers_from_gossip_need_a_second_host_with_the_same_name() {
+        let bytes = small_archive(5);
+        let one = Peer::start_on("127.0.0.2", Archive::new(NAME, bytes.clone())).await;
+        let two = Peer::start_on("127.0.0.3", Archive::new(NAME, bytes.clone())).await;
+        let liar_name = "snapshot-300000900-Alone.tar.zst";
+        let liar = Peer::start_on("127.0.0.4", Archive::new(liar_name, bytes.clone())).await;
+        let gossip = serde_json::json!({"at": 1, "nodes": [
+            {"pubkey": "a", "rpc": one.addr},
+            {"pubkey": "b", "rpc": two.addr},
+            {"pubkey": "c", "rpc": liar.addr},
+            {"pubkey": "d", "rpc": null},
+        ]});
+        let app = Router::new().route(
+            "/internal/cluster-nodes",
+            get(move || async move { axum::Json(gossip) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}", listener.local_addr().unwrap());
+        let server = AbortOnDrop::new(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+
+        let mut bench = Bench::with_peers(&[]);
+        bench.cfg.node_url = node;
+        let mut found: Vec<String> = bench
+            .bootstrap()
+            .offers_to_load(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|offer| offer.peer)
+            .collect();
+        found.sort();
+        assert_eq!(found, [one.addr.clone(), two.addr.clone()]);
+
+        // A configured peer goes first, until it has let us down.
+        let own = Peer::start(Archive::new(NAME, bytes)).await;
+        bench.cfg.extra_peers.push(own.addr.clone());
+        let bootstrap = bench.bootstrap();
+        assert_eq!(bootstrap.offers_to_load(0).await.unwrap()[0].peer, own.addr);
+        bootstrap.letdowns.lock().unwrap().insert(own.addr.clone(), 1);
+        let offers = bootstrap.offers_to_load(0).await.unwrap();
+        assert_eq!(offers.last().unwrap().peer, own.addr);
+        drop(server);
     }
 }

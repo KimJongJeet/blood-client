@@ -1,3 +1,7 @@
+use crate::exact::{
+    runtime_written, ExactAccount, ExactBatch, ExactState, Fate, HealStatus, Key, KeyMap, LastLayer,
+    Layer, Step, Touches, View, TOUCH_KEY_LEN,
+};
 use crate::types::{
     decode_addr_sig_entry_with_legacy_flag, decode_base58_32, decode_stored_tx,
     parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress, StateStats,
@@ -19,7 +23,8 @@ use rocksdb::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[path = "fastload.rs"]
 pub(crate) mod fastload;
@@ -92,6 +97,16 @@ const META_PROOF_SIGNER_SEED: &[u8] = b"proof_signer_seed";
 const META_PROOF_SIGNER_SEED_V2: &[u8] = b"proof_signer_seed_v2";
 const META_BANK_SUPPLY: &[u8] = b"bank_supply";
 const META_BANK_INFLATION: &[u8] = b"bank_inflation";
+/// Exact slot, slot of the first layer, full slot, then base and slot of each applied layer, all `u64` LE.
+const META_EXACT: &[u8] = b"exact_state";
+/// Accounts in doubt with the slot at which the value was right for the last time, 40 bytes each.
+const META_EXACT_LOST: &[u8] = b"exact_lost";
+/// Rows in `dirty_slots` with the accounts that the newest layer has listed: this byte, base, slot, part.
+const LAYER_KEYS: u8 = 0xff;
+/// Rows of a layer per write batch. Other writers wait for one batch at most.
+const LAYER_WRITE_BATCH: usize = 4_096;
+/// So many recorded slots are looked at after a start without an exact slot.
+const TOUCH_RELOAD_SLOTS: u64 = 5_000;
 const BLOCK_SHRED_LEAVES_PREFIX: u8 = b'S';
 const DEFAULT_PROOF_SIGNER_KEY_FILE: &str = "/etc/bloodclient/proof-signer.key";
 const ALT_ACCOUNT_HEADER_LEN: usize = 56;
@@ -1560,8 +1575,107 @@ impl PendingAltReindex {
     }
 }
 
+/// Where account rows come from decides which one wins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSource {
+    /// Single rows, as given.
+    Live,
+    /// The full snapshot in any order: the row with the higher slot stays. Without WAL.
+    FullSnapshot,
+    /// A layer with this slot: it wins over every row that is not newer than the layer itself, whatever
+    /// slot that row has. `first` is the slot from which on rows are known to come from a layer.
+    Layer { slot: u64, first: u64 },
+}
+
+/// What [`StateDb::apply_layer`] did.
+#[derive(Debug, Clone, Default)]
+pub struct LayerReport {
+    pub accounts: usize,
+    /// Accounts whose value was new.
+    pub changed: usize,
+    /// Accounts that are closed because the layer does not list them any more.
+    pub closed: usize,
+    /// Changed accounts that no recorded block between the two layers had named, if that could be told.
+    pub untold: Vec<Key>,
+    /// Accounts in doubt after the layer.
+    pub lost: usize,
+    /// The recorded blocks name everything that was written between the two layers.
+    pub told: bool,
+    /// Only what the layer lists is exact, because it does not follow the one before.
+    pub started_over: bool,
+    /// From the start until readers saw the new exact slot.
+    pub visible: Duration,
+    /// From then until all rows were written.
+    pub written: Duration,
+}
+
+/// Reads the exact slot and what belongs to it.
+fn load_view(db: &DB) -> Result<View> {
+    let cf_meta = db
+        .cf_handle(CF_META)
+        .ok_or_else(|| anyhow!("missing meta column family"))?;
+    let state = db.get_cf(&cf_meta, META_EXACT)?.unwrap_or_default();
+    let numbers: Vec<u64> = state
+        .chunks_exact(8)
+        .map(|n| u64::from_le_bytes(n.try_into().unwrap()))
+        .collect();
+    let [slot, first, full, steps @ ..] = &numbers[..] else {
+        return Ok(View::default());
+    };
+    let steps = steps.chunks_exact(2).map(|step| Step {
+        base: step[0],
+        slot: step[1],
+    });
+    let lost = db.get_cf(&cf_meta, META_EXACT_LOST)?.unwrap_or_default();
+    let lost = lost.chunks_exact(40).map(|row| {
+        let since = u64::from_le_bytes(row[32..].try_into().unwrap());
+        (Key::try_from(&row[..32]).unwrap(), since)
+    });
+    Ok(View {
+        slot: *slot,
+        first: *first,
+        full: *full,
+        steps: Arc::new(steps.collect()),
+        lost: Arc::new(lost.collect()),
+        layer: None,
+    })
+}
+
+fn layer_keys_row(base: u64, slot: u64, part: u32) -> [u8; 21] {
+    let mut row = [LAYER_KEYS; 21];
+    row[1..9].copy_from_slice(&base.to_be_bytes());
+    row[9..17].copy_from_slice(&slot.to_be_bytes());
+    row[17..21].copy_from_slice(&part.to_be_bytes());
+    row
+}
+
+/// The addresses that an instruction of the address table program appends, if it does.
+fn appended_addresses(data: &[u8]) -> Option<Vec<Key>> {
+    if data.get(0..4)? != 2u32.to_le_bytes() {
+        return None;
+    }
+    let count = u64::from_le_bytes(data.get(4..12)?.try_into().unwrap()) as usize;
+    let addresses = data[12..].chunks_exact(32).take(count);
+    Some(addresses.map(|k| k.try_into().unwrap()).collect())
+}
+
+/// Threads of its own for the rows of a layer, so that reads of the RPC never wait behind them.
+fn layer_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .thread_name(|i| format!("layer-{i}"))
+            .build()
+            .expect("failed to build the layer pool")
+    })
+}
+
 /// Thread-safe RocksDB NVMe state and archive engine backing Level 3 Blood RPC.
 pub struct StateDb {
+    /// What is exactly right, and at which slot.
+    exact: ExactState,
+    layer_lock: Mutex<()>,
     db: Arc<DB>,
     path: PathBuf,
     account_set: fastload::AccountSet,
@@ -1724,6 +1838,7 @@ impl StateDb {
         };
 
         let chain = height::Chain::load(&db)?;
+        let exact = ExactState::new(load_view(&db)?);
 
         let hot_cache_mb = env_usize_opt("STATE_HOT_CACHE_MB").unwrap_or(HOT_ACCOUNT_DEFAULT_MB);
         let owner_token_cache_mb = env_usize_opt("STATE_OWNER_TOKEN_CACHE_MB").unwrap_or_else(|| {
@@ -1734,7 +1849,9 @@ impl StateDb {
             }
         });
 
-        Ok(Self {
+        let opened = Self {
+            exact,
+            layer_lock: Mutex::new(()),
             db: Arc::new(db),
             path: path.to_path_buf(),
             account_set,
@@ -1768,7 +1885,9 @@ impl StateDb {
             owner_token_rocksdb_scans: AtomicU64::new(0),
             #[cfg(test)]
             alt_cache_rocksdb_misses: AtomicU64::new(0),
-        })
+        };
+        opened.load_marks()?;
+        Ok(opened)
     }
 
     #[inline]
@@ -1805,6 +1924,15 @@ impl StateDb {
     }
 
     fn load_alt_table_cached(&self, key: &[u8; 32]) -> Option<CachedAltTable> {
+        if let Some(layer) = &self.exact.view.load().layer {
+            if let Some(row) = layer.row(key) {
+                let addresses = Arc::new(parse_alt_addresses(&row)?);
+                return Some(CachedAltTable {
+                    account: Arc::new(row),
+                    addresses,
+                });
+            }
+        }
         let epoch_before = match self.alt_cache.get_or_epoch(key) {
             CacheLookup::Hit(entry) => return entry,
             CacheLookup::Miss(epoch) => epoch,
@@ -1961,8 +2089,7 @@ impl StateDb {
     #[inline]
     #[allow(dead_code)]
     pub fn get_account_hot_cached(&self, pubkey: &[u8; 32]) -> Option<Option<StoredAccount>> {
-        self.hot_accounts
-            .get_cached(pubkey)
+        self.get_account_hot_arc(pubkey)
             .map(|opt| opt.map(|arc| (*arc).clone()))
     }
 
@@ -1971,7 +2098,13 @@ impl StateDb {
     /// Returns `Some(Some(arc))` on cached hit, `Some(None)` on cached absence, and `None` on miss.
     #[inline]
     pub fn get_account_hot_arc(&self, pubkey: &[u8; 32]) -> Option<Option<Arc<StoredAccount>>> {
-        self.hot_accounts.get_cached(pubkey)
+        self.in_one_view(|view| {
+            let row = match view.layer.as_ref().and_then(|layer| layer.row(pubkey)) {
+                Some(row) => Some(Arc::new(row)),
+                None => self.hot_accounts.get_cached(pubkey)?,
+            };
+            Some(self.with_marks(view, pubkey, row))
+        })
     }
 
     /// Synchronously probes `HotAccountCache` for every key in `keys`, returning `Some(vec)` ONLY if
@@ -1983,8 +2116,7 @@ impl StateDb {
         }
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let cached = self.hot_accounts.get_cached(key)?;
-            out.push(cached);
+            out.push(self.get_account_hot_arc(key)?);
         }
         Some(out)
     }
@@ -1996,6 +2128,11 @@ impl StateDb {
         &self,
         key: &[u8; 32],
     ) -> Result<Option<(u64, u64, bool, bool)>> {
+        if self.exact_slot() > 0 {
+            return Ok(self
+                .get_account_arc(key)?
+                .map(|a| (a.lamports, a.slot, a.sure, a.stale)));
+        }
         let epoch_before = match self.hot_accounts.get_or_epoch(key) {
             CacheLookup::Hit(acct) => {
                 return Ok(acct.map(|arc| (arc.lamports, arc.slot, arc.sure, arc.stale)));
@@ -2017,8 +2154,22 @@ impl StateDb {
     /// Reads a single account by 32-byte pubkey, serving from `HotAccountCache` on hit
     /// and populating it on RocksDB miss.
     pub fn get_account(&self, key: &[u8; 32]) -> Result<Option<StoredAccount>> {
+        Ok(self.get_account_arc(key)?.map(|arc| (*arc).clone()))
+    }
+
+    fn get_account_arc(&self, key: &[u8; 32]) -> Result<Option<Arc<StoredAccount>>> {
+        self.in_one_view(|view| {
+            let row = match view.layer.as_ref().and_then(|layer| layer.row(key)) {
+                Some(row) => Some(Arc::new(row)),
+                None => self.stored_account(key)?,
+            };
+            Ok(self.with_marks(view, key, row))
+        })
+    }
+
+    fn stored_account(&self, key: &[u8; 32]) -> Result<Option<Arc<StoredAccount>>> {
         let epoch_before = match self.hot_accounts.get_or_epoch(key) {
-            CacheLookup::Hit(acct) => return Ok(acct.map(|arc| (*arc).clone())),
+            CacheLookup::Hit(acct) => return Ok(acct),
             CacheLookup::Miss(epoch) => epoch,
         };
 
@@ -2034,7 +2185,7 @@ impl StateDb {
 
         self.hot_accounts
             .insert_if_epoch_matches(*key, loaded.clone(), epoch_before);
-        Ok(loaded.map(|arc| (*arc).clone()))
+        Ok(loaded)
     }
 
     /// Batch-reads accounts as zero-copy `Arc<StoredAccount>` from `HotAccountCache` first,
@@ -2045,6 +2196,34 @@ impl StateDb {
         &self,
         keys: &[[u8; 32]],
     ) -> Result<Vec<Option<Arc<StoredAccount>>>> {
+        self.in_one_view(|view| {
+            let rows = self.rows_in_view(view, keys)?;
+            Ok(keys
+                .iter()
+                .zip(rows)
+                .map(|(key, row)| self.with_marks(view, key, row))
+                .collect())
+        })
+    }
+
+    /// The rows as `view` has them, without marks.
+    fn rows_in_view(
+        &self,
+        view: &View,
+        keys: &[[u8; 32]],
+    ) -> Result<Vec<Option<Arc<StoredAccount>>>> {
+        let mut rows = self.stored_accounts(keys)?;
+        if let Some(layer) = &view.layer {
+            for (key, row) in keys.iter().zip(&mut rows) {
+                if let Some(newer) = layer.row(key) {
+                    *row = Some(Arc::new(newer));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn stored_accounts(&self, keys: &[[u8; 32]]) -> Result<Vec<Option<Arc<StoredAccount>>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -2238,7 +2417,7 @@ impl StateDb {
     #[allow(dead_code)]
     pub fn put_account(&self, key: &[u8; 32], acct: &StoredAccount) -> Result<()> {
         let refs = [(*key, acct)];
-        self.write_accounts_internal(&refs, false, false)?;
+        self.write_accounts_internal(&refs, RowSource::Live)?;
         self.maybe_reindex_hydrated_alts(&refs);
         Ok(())
     }
@@ -2251,7 +2430,7 @@ impl StateDb {
         }
         let refs: Vec<([u8; 32], &StoredAccount)> =
             items.iter().map(|(k, a)| (*k, a)).collect();
-        self.write_accounts_internal(&refs, false, false)?;
+        self.write_accounts_internal(&refs, RowSource::Live)?;
         self.maybe_reindex_hydrated_alts(&refs);
         Ok(())
     }
@@ -2270,22 +2449,63 @@ impl StateDb {
         }
         let refs: Vec<([u8; 32], &StoredAccount)> =
             items.iter().map(|(k, a)| (*k, a)).collect();
-        self.write_accounts_internal(&refs, true, true)
+        self.write_accounts_internal(&refs, RowSource::FullSnapshot)
+    }
+
+    /// Stored rows of `keys` in the order of `keys`. Many are read in parallel, on the pool of the caller.
+    fn stored_rows(&self, cf_name: &str, keys: &[[u8; 32]]) -> Result<Vec<Option<Vec<u8>>>> {
+        if keys.len() < PARALLEL_MULTI_GET_THRESHOLD {
+            let cf = self.cf(cf_name)?;
+            return self
+                .db
+                .multi_get_cf(keys.iter().map(|k| (&cf, k.as_slice())))
+                .into_iter()
+                .map(|row| Ok(row?))
+                .collect();
+        }
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by_key(|&i| keys[i]);
+        let parts: Vec<Result<Vec<(usize, Option<Vec<u8>>)>>> = order
+            .par_chunks(64)
+            .map(|part| {
+                let cf = self.cf(cf_name)?;
+                let mut options = ReadOptions::default();
+                options.set_async_io(true);
+                self.db
+                    .batched_multi_get_cf_opt(&cf, part.iter().map(|&i| &keys[i]), true, &options)
+                    .into_iter()
+                    .zip(part)
+                    .map(|(row, &i)| Ok((i, row?.map(|v| v.to_vec()))))
+                    .collect()
+            })
+            .collect();
+        let mut out = vec![None; keys.len()];
+        for part in parts {
+            for (i, row) in part? {
+                out[i] = row;
+            }
+        }
+        Ok(out)
     }
 
     fn write_accounts_internal(
         &self,
         items: &[([u8; 32], &StoredAccount)],
-        disable_wal: bool,
-        enforce_slot_monotonic: bool,
+        source: RowSource,
     ) -> Result<(u64, u64)> {
+        // Then rows come from snapshots only. What we have computed ourselves is never called exact.
+        let is_refused = || source == RowSource::Live && self.exact_slot() > 0;
+        if is_refused() {
+            return Ok((0, 0));
+        }
+        let disable_wal = source == RowSource::FullSnapshot;
         // Deduplicate within the incoming batch (keeping the newest slot if monotonic, or last write otherwise).
         let mut dedup_idx: HashMap<[u8; 32], usize> = HashMap::with_capacity(items.len());
         let mut ordered_indices: Vec<usize> = Vec::with_capacity(items.len());
         for (i, (key, acct)) in items.iter().enumerate() {
             if let Some(&prev_pos) = dedup_idx.get(key) {
                 let prev_i = ordered_indices[prev_pos];
-                if !enforce_slot_monotonic || acct.slot >= items[prev_i].1.slot {
+                if source != RowSource::FullSnapshot || acct.slot >= items[prev_i].1.slot {
                     ordered_indices[prev_pos] = i;
                 }
             } else {
@@ -2343,6 +2563,10 @@ impl StateDb {
             .account_write_lock
             .lock()
             .map_err(|_| anyhow!("state db account write lock poisoned"))?;
+        // Once more, because the rows of a snapshot may have come in while we waited for the lock.
+        if is_refused() {
+            return Ok((0, 0));
+        }
 
         // Under the lock, because a finished full load swaps these column families (`fastload.rs`).
         let cf_accounts = self.cf(CF_ACCOUNTS)?;
@@ -2353,16 +2577,14 @@ impl StateDb {
         let cf_mint_holders = self.cf(CF_MINT_HOLDERS)?;
         let cf_meta = self.cf(CF_META)?;
 
-        let existing_accounts = self
-            .db
-            .multi_get_cf(prepared.iter().map(|p| (&cf_accounts, p.key.as_slice())));
-        let existing_owners = self
-            .db
-            .multi_get_cf(prepared.iter().map(|p| (&cf_owner_by_token, p.key.as_slice())));
+        let keys: Vec<[u8; 32]> = prepared.iter().map(|p| p.key).collect();
+        let existing_accounts = self.stored_rows(CF_ACCOUNTS, &keys)?;
+        let existing_owners = self.stored_rows(CF_OWNER_BY_TOKEN, &keys)?;
 
         let mut batch = WriteBatch::default();
         let mut written_indices: Vec<usize> = Vec::with_capacity(prepared.len());
-        let mut prestate_captures: Vec<(u64, [u8; 32], Option<AccountRow>)> = if !disable_wal {
+        let capture_prestate = source == RowSource::Live;
+        let mut prestate_captures: Vec<(u64, [u8; 32], Option<AccountRow>)> = if capture_prestate {
             Vec::with_capacity(prepared.len())
         } else {
             Vec::new()
@@ -2373,16 +2595,25 @@ impl StateDb {
         let mut new_accounts_delta: u64 = 0;
         let mut owner_tokens_delta: i64 = 0;
 
-        for ((prep_idx, item), (existing_acc_res, existing_owner_res)) in prepared
+        for ((prep_idx, item), (existing_acc_bytes, existing_owner)) in prepared
             .iter()
             .enumerate()
             .zip(existing_accounts.into_iter().zip(existing_owners.into_iter()))
         {
-            let existing_acc_bytes = existing_acc_res?;
             if let Some(ref raw) = existing_acc_bytes {
-                if enforce_slot_monotonic && raw.len() >= 8 {
+                if raw.len() >= 8 {
                     let stored_slot = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                    if stored_slot > item.acct.slot {
+                    let keep = match source {
+                        RowSource::Live => false,
+                        RowSource::FullSnapshot => stored_slot > item.acct.slot,
+                        // The same value, already confirmed by a layer, keeps its older slot. A row with a
+                        // higher slot is what an unfinished layer has left.
+                        RowSource::Layer { slot, first } => {
+                            (first..=slot).contains(&stored_slot)
+                                && raw[8..] == item.encoded_acct[8..]
+                        }
+                    };
+                    if keep {
                         continue;
                     }
                 }
@@ -2393,7 +2624,7 @@ impl StateDb {
             // Capture existing pre-state right before overwriting during live writes (never during
             // bulk initial snapshot ingestion where `disable_wal == true`, and skipping oversized
             // >2 MiB accounts before deserialization for zero hot-path overhead).
-            if !disable_wal && item.acct.slot > 0 {
+            if capture_prestate && item.acct.slot > 0 {
                 let prev = match existing_acc_bytes.as_deref() {
                     Some(raw)
                         if raw.len()
@@ -2488,7 +2719,7 @@ impl StateDb {
                 }
             }
 
-            let prev_owner: Option<[u8; 32]> = match existing_owner_res? {
+            let prev_owner: Option<[u8; 32]> = match existing_owner {
                 Some(raw) if raw.len() == 32 => {
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(&raw);
@@ -2570,7 +2801,10 @@ impl StateDb {
             wopts.set_sync(false);
             self.db.write_opt(batch, &wopts)?;
         } else {
-            self.db.write(batch)?;
+            let mut wopts = WriteOptions::default();
+            // Blocks go first when RocksDB has to slow writers down.
+            wopts.set_low_pri(matches!(source, RowSource::Layer { .. }));
+            self.db.write_opt(batch, &wopts)?;
             if !prestate_captures.is_empty() {
                 let mut ring = self.prestate_ring.write();
                 for (slot, pk, prev) in prestate_captures {
@@ -2582,8 +2816,8 @@ impl StateDb {
         // Phase 2 (after commit): write-through into `HotAccountCache` for live block commits
         // (`!disable_wal && batch <= 8192`) or already-cached keys so active accounts stay 100%
         // RAM-hot across 400 ms block commits while advancing shard epochs to fence racing readers.
-        let write_through_all =
-            !disable_wal && written_indices.len() <= HOT_ACCOUNT_WRITE_THROUGH_MAX_BATCH;
+        let write_through_all = source == RowSource::Live
+            && written_indices.len() <= HOT_ACCOUNT_WRITE_THROUGH_MAX_BATCH;
         for (&prep_idx, was_cached) in written_indices.iter().zip(was_cached_flags.into_iter()) {
             let item = &prepared[prep_idx];
             let acct_arc = if write_through_all || was_cached || item.acct.owner == ALT_PROGRAM_ID {
@@ -2661,6 +2895,11 @@ impl StateDb {
     ) -> Result<u64> {
         if keys.is_empty() {
             return Ok(0);
+        }
+        // Once there is an exact slot, a row keeps its value at that slot and the mark stands beside it.
+        if self.exact_slot() > 0 {
+            self.exact.touch.mark(keys, slot);
+            return Ok(keys.len() as u64);
         }
         let _guard = self
             .account_write_lock
@@ -2764,7 +3003,7 @@ impl StateDb {
         }
 
         if !cold_keys.is_empty() {
-            let fetched = self.multi_get_accounts_arc(&cold_keys)?;
+            let fetched = self.stored_accounts(&cold_keys)?;
             for (key, opt_acct) in cold_keys.into_iter().zip(fetched.into_iter()) {
                 match opt_acct {
                     Some(acct) => {
@@ -3322,6 +3561,18 @@ impl StateDb {
         txs: &[StoredTx],
         indexed_keys_per_tx: &[Vec<[u8; 32]>],
     ) -> Result<()> {
+        self.put_block_with_touches(block, txs, indexed_keys_per_tx, None)
+    }
+
+    /// The same with the accounts that the block could have written. They are stored in the same batch and
+    /// marked before the block counts, so that no reader takes one of them for untouched.
+    pub fn put_block_with_touches(
+        &self,
+        block: &StoredBlock,
+        txs: &[StoredTx],
+        indexed_keys_per_tx: &[Vec<[u8; 32]>],
+        touches: Option<&Touches>,
+    ) -> Result<()> {
         let encoded_block = bincode::serialize(block).context("failed to encode StoredBlock")?;
 
         struct PreparedTx {
@@ -3425,9 +3676,19 @@ impl StateDb {
         batch.put_cf(&cf_meta, META_TXS_COUNT, new_txs.to_le_bytes());
         batch.put_cf(&cf_meta, META_SIGS_COUNT, new_sigs.to_le_bytes());
         self.add_to_chain(&mut batch, block)?;
+        if let Some(touches) = touches {
+            batch.put_cf(
+                &self.cf(CF_DIRTY_SLOTS)?,
+                touches.row_key(),
+                touches.encode(),
+            );
+        }
 
         self.db.write(batch)?;
 
+        if let Some(touches) = touches {
+            self.exact.touch.record(touches);
+        }
         self.indexed_slot.store(new_indexed, Ordering::Release);
         self.blocks_count.store(new_blocks, Ordering::Release);
         self.txs_count.store(new_txs, Ordering::Release);
@@ -3701,10 +3962,17 @@ impl StateDb {
     /// newly-created post-snapshot accounts not present in `CF_ACCOUNTS`), deletes processed
     /// `dirty_slots` entries `<= snap_slot`, and returns the number of accounts reconciled.
     pub fn reconcile_dirty_since(&self, snap_slot: u64) -> Result<u64> {
+        // With an exact slot the marks stand beside the rows, see `touched_since_exact`.
+        if self.exact_slot() > 0 {
+            return Ok(0);
+        }
         let _guard = self
             .account_write_lock
             .lock()
             .map_err(|_| anyhow!("state db account write lock poisoned"))?;
+        let cf_dirty = self.cf(CF_DIRTY_SLOTS)?;
+        let cf_accounts = self.cf(CF_ACCOUNTS)?;
+        let cf_meta = self.cf(CF_META)?;
 
         let cf_dirty = self.cf(CF_DIRTY_SLOTS)?;
         let cf_accounts = self.cf(CF_ACCOUNTS)?;
@@ -3720,6 +3988,10 @@ impl StateDb {
                 continue;
             }
             let slot = u64::from_be_bytes(k[0..8].try_into().unwrap());
+            if k.len() == TOUCH_KEY_LEN {
+                // A touch row belongs to the exact slot, which forgets it by itself.
+                continue;
+            }
             if slot <= snap_slot {
                 old_dirty_keys.push(k.to_vec());
             } else {
@@ -4893,6 +5165,749 @@ impl StateDb {
         self.snapshot_ready.load(Ordering::Acquire)
     }
 
+    /// X: the slot at which every known account value is right. 0 as long as there is none. The rules for
+    /// all functions from here to `apply_layer` stand at the top of `exact.rs`.
+    pub fn exact_slot(&self) -> u64 {
+        self.exact.view.load().slot
+    }
+
+    /// C: what no recorded block has touched since the exact slot still has its value here. Read it before
+    /// the accounts. It is never below the exact slot, but it can go back when a hole shows up.
+    pub fn contiguous_slot(&self) -> u64 {
+        let contiguous = self.exact.touch.contiguous();
+        contiguous.max(self.exact_slot())
+    }
+
+    /// The base of the newest layer.
+    pub fn layer_base(&self) -> u64 {
+        self.exact.view.load().steps.last().map_or(0, |step| step.base)
+    }
+
+    /// Whether every account is known at the exact slot, up to a few in doubt.
+    pub fn covers_all(&self) -> bool {
+        self.exact.view.load().covers_all()
+    }
+
+    /// Whether that would be so with a full snapshot of this slot.
+    pub fn full_would_fit(&self, full: u64) -> bool {
+        self.exact.view.load().fits(full)
+    }
+
+    /// Whether the lists (by owner, by mint, by program) are complete at the exact slot. An account in doubt
+    /// could be missing in any of them.
+    pub fn lists_exact(&self) -> bool {
+        let view = self.exact.view.load();
+        self.is_snapshot_ready() && view.covers_all() && view.lost.is_empty()
+    }
+
+    /// Slot of the full snapshot that is completely in, 0 if none is.
+    pub fn full_slot(&self) -> u64 {
+        self.exact.view.load().full
+    }
+
+    /// Odd while a new layer becomes visible. If it is even and the same before and after, everything that
+    /// was read in between belongs to one exact slot.
+    pub fn exact_epoch(&self) -> u64 {
+        self.exact.epoch.load(Ordering::SeqCst)
+    }
+
+    /// The same for the lists (by owner, by mint, by program): odd while the rows of a layer are written.
+    pub fn index_epoch(&self) -> u64 {
+        self.exact.index_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Whether the account could have been written after the exact slot.
+    pub fn touched_since_exact(&self, key: &[u8; 32]) -> bool {
+        self.in_one_view(|view| self.exact.touched(view, self.indexed_slot(), key, None))
+    }
+
+    /// Whether the value of `row`, or the absence of the account if there is no row, is right at the exact
+    /// slot.
+    pub fn account_known_at_exact(&self, key: &[u8; 32], row: Option<&StoredAccount>) -> bool {
+        self.exact.view.load().exact(key, row)
+    }
+
+    /// Accounts with the slot at which each value is right, all read at one moment.
+    pub fn read_exact(&self, keys: &[[u8; 32]]) -> Result<ExactBatch> {
+        self.in_one_view(|view| {
+            // The contiguous slot first: a block that comes in later marks its accounts before it counts.
+            let contiguous = self.exact.touch.contiguous().max(view.slot);
+            let tip = self.indexed_slot();
+            let accounts = keys
+                .iter()
+                .zip(self.rows_in_view(view, keys)?)
+                .map(|(key, row)| {
+                    let since = view.lost.get(key).copied();
+                    let exact = view.exact(key, row.as_deref());
+                    let partial = view.partial(key, row.as_deref());
+                    let touched =
+                        since.is_some() || self.exact.touched(view, tip, key, row.as_deref());
+                    let row = row.filter(|row| row.lamports > 0);
+                    ExactAccount {
+                        known: exact || row.is_some(),
+                        slot: match since {
+                            Some(since) => since,
+                            None if touched || !exact => view.slot,
+                            None => contiguous,
+                        },
+                        row,
+                        exact: exact || since > Some(0),
+                        partial,
+                        touched,
+                    }
+                })
+                .collect();
+            Ok(ExactBatch {
+                tip,
+                exact_slot: view.slot,
+                contiguous,
+                accounts,
+            })
+        })
+    }
+
+    /// Runs `read` until no new layer became visible meanwhile. Then rows and marks belong together: marks
+    /// up to the new exact slot are thrown away, and rows of the new layer come in, only after that.
+    fn in_one_view<T>(&self, read: impl Fn(&View) -> T) -> T {
+        loop {
+            let view = self.exact.view.load_full();
+            let out = read(&view);
+            if self.exact.view.load().slot == view.slot {
+                return out;
+            }
+        }
+    }
+
+    /// The row with `sure` and `stale` as they are now. Without an exact slot the stored marks count.
+    fn with_marks(
+        &self,
+        view: &View,
+        key: &[u8; 32],
+        row: Option<Arc<StoredAccount>>,
+    ) -> Option<Arc<StoredAccount>> {
+        let row = row?;
+        if view.slot == 0 {
+            return Some(row);
+        }
+        let stale = view.lost.contains_key(key)
+            || self.exact.touched(view, self.indexed_slot(), key, Some(&row));
+        let sure = !stale && view.exact(key, Some(&row));
+        if (row.stale, row.sure) == (stale, sure) {
+            return Some(row);
+        }
+        let mut row = (*row).clone();
+        (row.stale, row.sure) = (stale, sure);
+        Some(Arc::new(row))
+    }
+
+    /// Accounts that a block may have written, from its transactions. `None` stands for a transaction that
+    /// could not be read.
+    pub fn touches_of<'a>(
+        &self,
+        slot: u64,
+        parent: u64,
+        blockhash: &[u8; 32],
+        txs: impl Iterator<Item = Option<&'a crate::solana::ParsedTx>>,
+    ) -> Touches {
+        let view = self.exact.view.load_full();
+        let mut keys: HashSet<Key> = HashSet::new();
+        let mut out = Touches {
+            slot,
+            parent,
+            hash: blockhash[..8].try_into().unwrap(),
+            ..Touches::default()
+        };
+        for tx in txs {
+            let Some(tx) = tx else {
+                out.unreadable = true;
+                continue;
+            };
+            keys.extend(&tx.writable);
+            keys.extend(tx.signers.first());
+            for lookup in tx.lookups.iter().filter(|l| !l.writable_indexes.is_empty()) {
+                let (table, indexes) = (&lookup.account_key, &lookup.writable_indexes);
+                if !self.touched_through_table(&view, None, table, indexes, &mut keys) {
+                    out.open.push((*table, indexes.clone()));
+                }
+            }
+            for ix in &tx.instructions {
+                let program = tx.all_keys.get(ix.program_id_index as usize);
+                let table = ix.accounts.first().and_then(|&i| tx.all_keys.get(i as usize));
+                if program == Some(&ALT_PROGRAM_ID) {
+                    if let (Some(table), Some(new)) = (table, appended_addresses(&ix.data)) {
+                        out.tables.push((*table, new));
+                    }
+                }
+            }
+        }
+        out.keys = keys.into_iter().collect();
+        out
+    }
+
+    /// Adds the writable accounts that a transaction names through an address table. If an index lies behind
+    /// the end of the table as we know it, all addresses that blocks have tried to append since then are
+    /// added, because we do not know which of these transactions failed. False if that does not explain it.
+    /// `newer` is a layer that may have the table as it is now.
+    fn touched_through_table(
+        &self,
+        view: &View,
+        newer: Option<&Layer>,
+        key: &Key,
+        indexes: &[u8],
+        keys: &mut HashSet<Key>,
+    ) -> bool {
+        let newer = newer
+            .and_then(|layer| layer.row(key))
+            .and_then(|row| parse_alt_addresses(&row));
+        if let Some(addresses) = newer {
+            let named: Vec<_> = indexes.iter().map(|&i| addresses.get(i as usize)).collect();
+            keys.extend(named.iter().flatten().copied());
+            if named.iter().all(Option::is_some) {
+                return true;
+            }
+        }
+        let table = self.load_alt_table_cached(key);
+        let known = table.as_ref().map_or(&[][..], |t| t.addresses.as_slice());
+        let mut behind = 0;
+        for &index in indexes {
+            match known.get(index as usize) {
+                Some(address) => _ = keys.insert(*address),
+                None => behind = behind.max(index as usize + 1 - known.len()),
+            }
+        }
+        if behind == 0 {
+            return true;
+        }
+        let row = match &table {
+            Some(table) => Some(Arc::clone(&table.account)),
+            None => self.get_account_arc(key).ok().flatten(),
+        };
+        let appended = self.exact.touch.appended(key, view.slot);
+        let explained = view.exact(key, row.as_deref()) && appended.len() >= behind;
+        keys.extend(appended);
+        explained
+    }
+
+    /// Tries once more to name the accounts of recorded blocks that stood behind unknown address tables.
+    fn name_open_accounts(&self, newer: Option<&Layer>) -> Result<()> {
+        let view = self.exact.view.load_full();
+        let cf = self.cf(CF_DIRTY_SLOTS)?;
+        for mut touches in self.exact.touch.take_open() {
+            let mut keys = HashSet::new();
+            let before = touches.open.len();
+            touches.open.retain(|(table, indexes)| {
+                !self.touched_through_table(&view, newer, table, indexes, &mut keys)
+            });
+            touches.keys = keys.into_iter().collect();
+            self.exact.touch.record(&touches);
+            if touches.open.len() < before {
+                let row_key = touches.row_key();
+                let stored = self.db.get_cf(&cf, row_key)?;
+                if let Some(mut stored) = stored.and_then(|raw| Touches::decode(&row_key, &raw)) {
+                    stored.keys.append(&mut touches.keys);
+                    stored.open = touches.open;
+                    self.db.put_cf(&cf, row_key, stored.encode())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The account rows are those of the full snapshot of `slot`, all of them and nothing else.
+    pub fn set_full_slot(&self, slot: u64) -> Result<()> {
+        // A loader may have written them without the write-ahead log.
+        for name in ALL_CFS {
+            self.db.flush_cf(&self.cf(name)?)?;
+        }
+        self.start_over(slot, || Ok(()))
+    }
+
+    /// Replaces all rows of accounts by those of the full snapshot of `slot`: `swap` does it. Its slot is the
+    /// exact slot then, until the next layer comes. If the process ends in between, the store knows nothing.
+    pub(crate) fn start_over(&self, slot: u64, swap: impl FnOnce() -> Result<()>) -> Result<()> {
+        let _one = self
+            .layer_lock
+            .lock()
+            .map_err(|_| anyhow!("state db layer lock poisoned"))?;
+        let old = View::clone(&self.exact.view.load());
+        self.save_view(&View::default())?;
+        self.exact.index_epoch.fetch_or(1, Ordering::SeqCst);
+        // Nothing is exact, but rows still come from snapshots only.
+        self.show_view(View {
+            slot,
+            first: slot + 1,
+            ..View::default()
+        });
+        if let Err(err) = swap() {
+            let saved = View {
+                layer: None,
+                ..old.clone()
+            };
+            if old.layer.is_none() {
+                self.save_view(&saved)?;
+            }
+            self.show_view(old);
+            return Err(err);
+        }
+        let view = View {
+            first: slot + 1,
+            full: slot,
+            ..View::default()
+        }
+        .with_step(Step { base: slot, slot });
+        *self.exact.last.lock() = LastLayer {
+            base: slot,
+            slot,
+            of: KeyMap::default(),
+        };
+        self.forget_layer_keys(None)?;
+        self.keep_layer_keys(slot, slot, &[])?;
+        self.save_view(&view)?;
+        self.load_runtime_written()?;
+        self.show_view(view);
+        self.exact.index_epoch.fetch_add(1, Ordering::SeqCst);
+        self.name_open_accounts(None)
+    }
+
+    /// Makes `layer` the newest one. All its accounts become visible at once, its rows are written after
+    /// that. If a row cannot be written, the layer stays in front of the stored rows until the next call.
+    /// A layer that does not follow the one before is refused, or with `start_over` everything that it does
+    /// not list is not exact any more. The rules stand at the top of `exact.rs`.
+    pub fn apply_layer(&self, mut layer: Layer, start_over: bool) -> Result<LayerReport> {
+        let _one = self
+            .layer_lock
+            .lock()
+            .map_err(|_| anyhow!("state db layer lock poisoned"))?;
+        self.write_out_layer(None)?;
+        let started = Instant::now();
+        let old = self.exact.view.load_full();
+        if layer.slot <= old.slot || layer.base >= layer.slot || layer.len() == 0 {
+            bail!(
+                "layer {}..{} with {} accounts does not come after the exact slot {}",
+                layer.base,
+                layer.slot,
+                layer.len(),
+                old.slot
+            );
+        }
+        let mut report = LayerReport {
+            accounts: layer.len(),
+            ..LayerReport::default()
+        };
+        let mut runtime = HashSet::clone(&self.exact.runtime.load());
+        for key in layer.keys() {
+            let account = layer.find(key).expect("the layer has its own keys");
+            if account.owner == VOTE_PROGRAM_ID {
+                runtime.extend(runtime_written(key, account.data));
+            }
+        }
+        // The layer has the address tables as they are now, so most open accounts can be named.
+        self.name_open_accounts(Some(&layer))?;
+        report.told = old.slot > 0 && self.exact.touch.connects(layer.slot);
+
+        let step = Step {
+            base: layer.base,
+            slot: layer.slot,
+        };
+        let last = std::mem::take(&mut *self.exact.last.lock());
+        let last_is_known = last.slot == old.slot;
+        let mut view = old.with_step(step);
+        let follows = old.follows(layer.base, report.told)
+            && (report.told || layer.base == old.slot || last_is_known);
+        if old.slot > 0 && follows {
+            let (closed, lost) = self.judge_unlisted(&old, &layer, &last, &runtime, report.told)?;
+            report.closed = closed.len();
+            closed.into_iter().for_each(|key| layer.close(key));
+            view.lost = Arc::new(lost);
+        } else if old.slot == 0 || start_over {
+            report.started_over = old.slot > 0;
+            view.first = layer.slot;
+            view.steps = Arc::new(vec![step]);
+            view.lost = Arc::default();
+        } else {
+            *self.exact.last.lock() = last;
+            bail!(
+                "layer {}..{} does not follow the exact slot {}, and the blocks in between are not all known",
+                layer.base,
+                layer.slot,
+                old.slot
+            );
+        }
+        report.lost = view.lost.len();
+
+        let layer = Arc::new(layer);
+        view.layer = Some(Arc::clone(&layer));
+        self.exact.runtime.store(Arc::new(runtime));
+        // The lists are behind from now on until all rows are written.
+        self.exact.index_epoch.fetch_or(1, Ordering::SeqCst);
+        self.show_view(view);
+        report.visible = started.elapsed();
+
+        let seen = Instant::now();
+        let of = layer_pool().install(|| layer.prints(self.exact.seed));
+        let mut changed: Option<Vec<Key>> = None;
+        if old.slot > 0 && last_is_known && !report.started_over {
+            let new = of.iter().filter(|(key, print)| last.of.get(*key) != Some(*print));
+            let new: Vec<Key> = new.map(|(key, _)| *key).collect();
+            for key in new.iter().filter(|_| report.told) {
+                // Without a fingerprint, or if it was not listed before and the base was higher, the
+                // account may have changed before the exact slot.
+                let sure = match last.of.get(key) {
+                    Some(print) => *print != 0,
+                    None => layer.base >= last.base,
+                };
+                if sure {
+                    let row = layer.row(key);
+                    if !self.exact.touched(&old, layer.slot, key, row.as_ref()) {
+                        report.untold.push(*key);
+                    }
+                }
+            }
+            changed = Some(new);
+        }
+        report.changed = changed.as_ref().map_or(of.len(), Vec::len);
+        let new_keys: Vec<Key> = if layer.base == last.base {
+            of.keys().filter(|key| !last.of.contains_key(*key)).copied().collect()
+        } else {
+            of.keys().copied().collect()
+        };
+        drop(last);
+        // Before the rows: whoever finds one of them after a crash must know that a layer has listed it.
+        self.keep_layer_keys(layer.base, layer.slot, &new_keys)?;
+        self.write_out_layer(changed)?;
+        self.forget_layer_keys(Some(layer.base))?;
+        *self.exact.last.lock() = LastLayer {
+            base: layer.base,
+            slot: layer.slot,
+            of,
+        };
+        report.written = seen.elapsed();
+        Ok(report)
+    }
+
+    /// Which accounts that `layer` does not list are closed, and which are in doubt after it.
+    fn judge_unlisted(
+        &self,
+        old: &View,
+        layer: &Layer,
+        last: &LastLayer,
+        runtime: &HashSet<Key>,
+        told: bool,
+    ) -> Result<(Vec<Key>, HashMap<Key, u64>)> {
+        let mut closed: Vec<Key> = Vec::new();
+        let mut lost: HashMap<Key, u64> = HashMap::new();
+        // The accounts to look at, with the slot at which the stored value was right for the last time.
+        let mut doubts: Vec<(Key, u64)> = Vec::new();
+        for (key, since) in old.lost.iter().filter(|(key, _)| !layer.contains(key)) {
+            if layer.base <= *since {
+                doubts.push((*key, *since));
+            } else {
+                lost.insert(*key, *since);
+            }
+        }
+        if told && layer.base != old.slot {
+            let written = self.touched_between(old.slot, layer.slot, runtime)?;
+            for (key, slot) in written {
+                if layer.contains(&key) || old.lost.contains_key(&key) {
+                    continue;
+                }
+                if layer.base < old.slot {
+                    doubts.push((key, old.slot));
+                } else if slot <= layer.base {
+                    lost.insert(key, old.slot);
+                }
+            }
+        }
+        if layer.base < old.slot && (!told || layer.base <= last.base) {
+            let unlisted = last.of.keys().filter(|key| !layer.contains(key));
+            doubts.extend(unlisted.map(|key| (*key, old.slot)));
+        }
+        doubts.sort_unstable();
+        doubts.dedup_by_key(|(key, _)| *key);
+        for part in doubts.chunks(LAYER_WRITE_BATCH) {
+            let keys: Vec<Key> = part.iter().map(|(key, _)| *key).collect();
+            for ((key, since), row) in part.iter().zip(self.stored_accounts(&keys)?) {
+                let in_last = *since == old.slot
+                    && last.of.contains_key(key)
+                    && (told || layer.base <= last.base);
+                match old.fate(layer.base, row.as_deref(), in_last) {
+                    Fate::Unchanged => {}
+                    Fate::Closed => closed.push(*key),
+                    Fate::Unclear => _ = lost.insert(*key, *since),
+                }
+            }
+        }
+        // An account whose value was not exact before has no slot at which it was right.
+        for (key, since) in lost.iter_mut().filter(|(key, _)| !old.lost.contains_key(*key)) {
+            let row = self.stored_account(key)?;
+            if !old.exact(key, row.as_deref()) {
+                *since = 0;
+            }
+        }
+        Ok((closed, lost))
+    }
+
+    /// Writes the rows of the layer that is in front of the stored ones, and then takes it away. `changed`
+    /// are the accounts whose stored rows are not up to date, `None` if that is not known.
+    fn write_out_layer(&self, changed: Option<Vec<Key>>) -> Result<()> {
+        let mut view = View::clone(&self.exact.view.load());
+        let Some(layer) = view.layer.take() else {
+            return Ok(());
+        };
+        let source = RowSource::Layer {
+            slot: layer.slot,
+            first: view.first,
+        };
+        let mut tables: Vec<Key> = Vec::new();
+        layer_pool().install(|| -> Result<()> {
+            let mut keys = changed.unwrap_or_else(|| layer.keys().copied().collect());
+            // Neighbours lie in the same blocks of the database.
+            keys.par_sort_unstable();
+            for part in keys.chunks(LAYER_WRITE_BATCH) {
+                let rows: Vec<(Key, StoredAccount)> = part
+                    .par_iter()
+                    .filter_map(|key| layer.row(key).map(|row| (*key, row)))
+                    .collect();
+                let rows: Vec<(Key, &StoredAccount)> = rows.iter().map(|(k, a)| (*k, a)).collect();
+                self.write_accounts_internal(&rows, source)?;
+                let new = rows.iter().filter(|(_, account)| account.owner == ALT_PROGRAM_ID);
+                tables.extend(new.map(|(key, _)| *key));
+            }
+            Ok(())
+        })?;
+        // Transactions that waited for one of these address tables get their accounts indexed.
+        for part in tables.chunks(64) {
+            self.reindex_txs_for_hydrated_alts(part)?;
+        }
+        self.save_view(&view)?;
+        self.exact.view.store(Arc::new(view));
+        self.exact.index_epoch.fetch_add(1, Ordering::SeqCst);
+        self.exact.touch.forget(layer.slot, || self.stored_touches(layer.slot + 1))
+    }
+
+    fn show_view(&self, view: View) {
+        let slot = view.slot;
+        self.exact.epoch.fetch_add(1, Ordering::SeqCst);
+        self.exact.view.store(Arc::new(view));
+        self.exact.touch.restart(slot);
+        self.exact.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Every account that could have been written in (from, to], with the first slot that touched it. The
+    /// recorded blocks must connect. What the runtime writes by itself counts for all of them.
+    fn touched_between(
+        &self,
+        from: u64,
+        to: u64,
+        runtime: &HashSet<Key>,
+    ) -> Result<HashMap<Key, u64>> {
+        let mut out: HashMap<Key, u64> = runtime.iter().map(|key| (*key, from + 1)).collect();
+        for touches in self.stored_touches(from + 1)? {
+            if touches.slot <= to {
+                for key in touches.keys {
+                    out.entry(key).or_insert(touches.slot);
+                }
+            }
+        }
+        if crate::exact::epoch_began(from, to) {
+            let (stakes, _, _) = self.scan_mirrored_stake_vote()?;
+            out.extend(stakes.into_iter().map(|(key, _)| (key, from + 1)));
+        }
+        Ok(out)
+    }
+
+    /// Adds accounts to the list of those that the layers with this base have listed.
+    fn keep_layer_keys(&self, base: u64, slot: u64, keys: &[Key]) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        let parts = keys.chunks(LAYER_WRITE_BATCH).chain([&[][..]]);
+        for (part, keys) in parts.enumerate() {
+            let cf = self.cf(CF_DIRTY_SLOTS)?;
+            batch.put_cf(&cf, layer_keys_row(base, slot, part as u32), keys.concat());
+            if batch.size_in_bytes() > 4 << 20 {
+                self.db.write(std::mem::take(&mut batch))?;
+            }
+        }
+        self.db.write(batch)?;
+        Ok(())
+    }
+
+    /// Deletes the lists of layers with another base than `keep`.
+    fn forget_layer_keys(&self, keep: Option<u64>) -> Result<()> {
+        let cf = self.cf(CF_DIRTY_SLOTS)?;
+        let mut batch = WriteBatch::default();
+        let from = keep.map_or(0, |base| base + 1);
+        batch.delete_range_cf(&cf, layer_keys_row(from, 0, 0), layer_keys_row(u64::MAX, 0, 0));
+        if let Some(base) = keep {
+            batch.delete_range_cf(&cf, layer_keys_row(0, 0, 0), layer_keys_row(base, 0, 0));
+        }
+        self.db.write(batch)?;
+        Ok(())
+    }
+
+    /// The touches of all recorded blocks from `slot` on.
+    fn stored_touches(&self, slot: u64) -> Result<Vec<Touches>> {
+        let cf = self.cf(CF_DIRTY_SLOTS)?;
+        let from = slot.to_be_bytes();
+        let mut options = ReadOptions::default();
+        options.set_iterate_upper_bound(vec![LAYER_KEYS]);
+        let rows = self.db.iterator_cf_opt(
+            &cf,
+            options,
+            IteratorMode::From(&from, Direction::Forward),
+        );
+        let mut out = Vec::new();
+        for item in rows {
+            let (key, value) = item?;
+            out.extend(Touches::decode(&key, &value));
+        }
+        Ok(out)
+    }
+
+    fn save_view(&self, view: &View) -> Result<()> {
+        let mut state = Vec::with_capacity(24 + view.steps.len() * 16);
+        for n in [view.slot, view.first, view.full] {
+            state.extend_from_slice(&n.to_le_bytes());
+        }
+        for step in view.steps.iter() {
+            state.extend_from_slice(&step.base.to_le_bytes());
+            state.extend_from_slice(&step.slot.to_le_bytes());
+        }
+        let mut lost = Vec::with_capacity(view.lost.len() * 40);
+        for (key, since) in view.lost.iter() {
+            lost.extend_from_slice(key);
+            lost.extend_from_slice(&since.to_le_bytes());
+        }
+        let cf_meta = self.cf(CF_META)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&cf_meta, META_EXACT, state);
+        batch.put_cf(&cf_meta, META_EXACT_LOST, lost);
+        // The marks up to the exact slot are of no use any more.
+        if view.slot > 0 {
+            batch.delete_range_cf(
+                &self.cf(CF_DIRTY_SLOTS)?,
+                0u64.to_be_bytes(),
+                (view.slot + 1).to_be_bytes(),
+            );
+        }
+        let mut options = WriteOptions::default();
+        options.set_sync(true);
+        self.db.write_opt(batch, &options)?;
+        Ok(())
+    }
+
+    /// Reads back which accounts have been touched since the exact slot, which ones the runtime writes, and
+    /// which ones the newest layer has listed.
+    fn load_marks(&self) -> Result<()> {
+        let from = match self.exact_slot() {
+            0 => self.indexed_slot().saturating_sub(TOUCH_RELOAD_SLOTS),
+            slot => slot + 1,
+        };
+        for touches in self.stored_touches(from)? {
+            self.exact.touch.record(&touches);
+        }
+        self.load_runtime_written()?;
+
+        let cf = self.cf(CF_DIRTY_SLOTS)?;
+        let mut last = LastLayer {
+            slot: self.exact_slot(),
+            base: u64::MAX,
+            of: KeyMap::default(),
+        };
+        let rows = self
+            .db
+            .iterator_cf(&cf, IteratorMode::From(&[LAYER_KEYS], Direction::Forward));
+        for item in rows {
+            let (row, keys) = item?;
+            if row.len() == 21 {
+                // If a layer with another base was not finished, both lists count, from the lower base on.
+                last.base = last.base.min(u64::from_be_bytes(row[1..9].try_into().unwrap()));
+                last.of.extend(keys.chunks_exact(32).map(|key| (Key::try_from(key).unwrap(), 0)));
+            }
+        }
+        if last.base != u64::MAX {
+            *self.exact.last.lock() = last;
+        }
+        Ok(())
+    }
+
+    fn load_runtime_written(&self) -> Result<()> {
+        let mut runtime = HashSet::new();
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let first = [MIRROR_PREFIX_VOTE];
+        for item in self
+            .db
+            .iterator_cf(&cf, IteratorMode::From(&first, Direction::Forward))
+        {
+            let (key, value) = item?;
+            if key.first() != Some(&MIRROR_PREFIX_VOTE) {
+                break;
+            }
+            if let (Ok(vote), Ok(row)) = (
+                Key::try_from(&key[1..]),
+                bincode::deserialize::<StoredAccount>(&value),
+            ) {
+                runtime.extend(runtime_written(&vote, &row.data));
+            }
+        }
+        // Validators that lead in this epoch by the stakes of an earlier one.
+        let epoch = self.indexed_slot() / 432_000;
+        for epoch in epoch.saturating_sub(1)..=epoch + 1 {
+            for (vote, node, _) in self.get_epoch_vote_stakes(epoch)?.into_iter().flatten() {
+                runtime.extend([vote, node]);
+            }
+        }
+        self.exact.runtime.store(Arc::new(runtime));
+        Ok(())
+    }
+
+    /// What is on disk if the process ends after some rows of a layer: the rows, but not the new exact slot.
+    #[cfg(test)]
+    pub fn write_half_a_layer_for_tests(&self, layer: Layer) {
+        let source = RowSource::Layer {
+            slot: layer.slot,
+            first: self.exact.view.load().first,
+        };
+        let rows: Vec<_> = layer.keys().map(|key| (*key, layer.row(key).unwrap())).collect();
+        let rows: Vec<_> = rows.iter().map(|(key, row)| (*key, row)).collect();
+        self.write_accounts_internal(&rows, source).unwrap();
+    }
+
+    #[cfg(test)]
+    pub fn saved_exact_slot_for_tests(&self) -> u64 {
+        load_view(&self.db).unwrap().slot
+    }
+
+    #[cfg(test)]
+    pub fn stored_lamports_for_tests(&self, key: &[u8; 32]) -> Option<u64> {
+        self.stored_account(key).unwrap().map(|row| row.lamports)
+    }
+
+    /// How the heal loop is doing, with the numbers of this moment.
+    pub fn heal_status(&self) -> HealStatus {
+        let view = self.exact.view.load();
+        HealStatus {
+            exact_slot: view.slot,
+            contiguous_slot: self.contiguous_slot(),
+            lag_slots: self.indexed_slot().saturating_sub(view.slot),
+            base_slot: self.layer_base(),
+            full_slot: view.full,
+            covers_all: view.covers_all(),
+            lost: view.lost.len() as u64,
+            touched: self.exact.touch.len() as u64,
+            missing_block: self.exact.touch.missing(),
+            ..self.exact.status.read().clone()
+        }
+    }
+
+    pub fn update_heal_status(&self, update: impl FnOnce(&mut HealStatus)) {
+        update(&mut self.exact.status.write());
+    }
+
+    /// The slot of the block that is missing in front of the newest one, see `TouchIndex::missing`.
+    pub fn missing_block(&self) -> Option<u64> {
+        self.exact.touch.missing()
+    }
+
     pub fn snapshot_slot(&self) -> u64 {
         self.snapshot_slot.load(Ordering::Acquire)
     }
@@ -5475,6 +6490,10 @@ impl StateDb {
 }
 
 impl StateDb {
+    pub fn folder(&self) -> &Path {
+        &self.path
+    }
+
     /// Takes the ready mark back: the full snapshot no longer carries what lies on top of it.
     pub fn clear_snapshot_ready(&self) -> Result<()> {
         let cf_meta = self.cf(CF_META)?;
@@ -5486,47 +6505,6 @@ impl StateDb {
         Ok(())
     }
 }
-
-// >>> Stand-ins of fix/resume. fix/heal has the real ones; drop this block in the merge.
-const META_FULL_SLOT: &[u8] = b"full_slot";
-
-impl StateDb {
-    /// Slot of the full snapshot archive that was read to its end and is durable, 0 if there is none.
-    pub fn full_slot(&self) -> u64 {
-        let read = || -> Result<Option<u64>> {
-            let cf_meta = self.cf(CF_META)?;
-            Ok(self
-                .db
-                .get_cf(&cf_meta, META_FULL_SLOT)?
-                .and_then(|v| v.as_slice().try_into().ok())
-                .map(u64::from_le_bytes))
-        };
-        read().ok().flatten().unwrap_or(0)
-    }
-
-    pub fn set_full_slot(&self, slot: u64) -> Result<()> {
-        let cf_meta = self.cf(CF_META)?;
-        let mut wopts = WriteOptions::default();
-        wopts.set_sync(true);
-        self.db
-            .put_cf_opt(&cf_meta, META_FULL_SLOT, slot.to_le_bytes(), &wopts)?;
-        Ok(())
-    }
-
-    /// Replaces all rows of accounts by those of the full snapshot of `slot`; `swap` does it. If the process dies
-    /// on the way, the store does not say that it knows anything.
-    pub(crate) fn start_over(&self, slot: u64, swap: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.set_full_slot(0)?;
-        swap()?;
-        self.set_full_slot(slot)
-    }
-
-    /// Lowest slot from which the applied layers reach `exact_slot()` without a gap.
-    pub fn layer_base(&self) -> u64 {
-        self.full_slot()
-    }
-}
-// <<< End of the stand-ins.
 
 /// Parses a proof signer key file accepting either 32 raw bytes or 64 hex chars (optional `0x` + whitespace).
 fn parse_proof_signer_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
