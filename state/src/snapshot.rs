@@ -656,7 +656,9 @@ impl Bootstrap {
     /// Brings in one full snapshot and returns its slot. What is on the own disk goes first, even if the newest layers
     /// begin above it: the state goes back to the slot of the archive, and `heal.rs` puts the layers on top from there.
     async fn load_one(self: &Arc<Self>, footing: Footing, first_try: bool) -> Result<u64> {
-        let above = footing.left_behind();
+        // Whoever forces a load wants the one that lies there, whatever its slot.
+        let is_forced = self.forced.load(Ordering::Acquire);
+        let above = if is_forced { 0 } else { footing.left_behind() };
         {
             let mut p = self.progress.write().await;
             p.status = "discovering".to_string();
@@ -3829,6 +3831,29 @@ mod tests {
         assert_eq!(bench.progress.read().await.accounts_loaded, 21);
     }
 
+    /// `SNAPSHOT_FORCE`: somebody has put a finished load into the folder of a store that is ready and newer, or that
+    /// the layers have led away from this very snapshot.
+    #[tokio::test]
+    async fn a_forced_start_takes_the_finished_load_that_lies_there_whatever_its_slot() {
+        for layers_follow in [true, false] {
+            let bench = Bench::with_peers(&[]);
+            bench.finish_load(&small_archive(5));
+            bench.load_one().await.unwrap();
+            bench.put_layer(SLOT + if layers_follow { 0 } else { 50 }, SLOT + 100, !layers_follow);
+            bench.record_block(SLOT + 101, SLOT + 100);
+            bench.db.set_snapshot_ready(SLOT).unwrap();
+            assert_eq!(bench.db.covers_all(), layers_follow);
+
+            let folder = bench.finish_load(&small_archive(6));
+            let bootstrap = bench.bootstrap();
+            let running = tokio::spawn(async move { bootstrap.run(true).await });
+            bench.waits_for("no incremental layer lies on the full snapshot at slot 300000500").await;
+            assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (SLOT, Some(6)));
+            assert!(!folder.exists());
+            running.abort();
+        }
+    }
+
     /// Rows that were streamed into a store in use would mix with the ones that are there: a closed account would
     /// stay alive, and a label above the archive would beat it.
     #[tokio::test]
@@ -4014,7 +4039,8 @@ mod tests {
             // But not once more, if the layers did not find the way from there.
             bench.put_layer(SLOT + 50_000, SLOT + 50_100, true);
             prepare(&mut bench).await;
-            assert!(bench.load_one().await.is_err(), "{source}");
+            let once_more = bench.bootstrap().load_one(Footing::of(&bench.db), true).await;
+            assert!(once_more.is_err(), "{source}");
             assert_eq!(bench.db.exact_slot(), SLOT + 50_100, "{source}");
         }
     }
