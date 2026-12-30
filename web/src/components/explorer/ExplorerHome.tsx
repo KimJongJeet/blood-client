@@ -68,7 +68,7 @@ export function ExplorerHome() {
         <Large label="trades we priced" value={data?.svmTrades} />
       </dl>
 
-      <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
+      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
         <Blocks past={past} held={held} />
         <Trades txs={data?.txs} held={held} away={away || data?.svmReady === false} />
       </div>
