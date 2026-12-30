@@ -1168,6 +1168,8 @@ impl RpcEngine {
     /// Attaches the live [`SubscriptionHub`] so `RpcEngine` can read the 0-hop in-process
     /// `FeeOracle` and publish `bloodStateSubscribe` deltas without breaking the 5-arg `new` signature.
     pub fn attach_hub(&self, hub: Arc<SubscriptionHub>) {
+        let db = Arc::clone(&self.db);
+        hub.set_mint_decimals(move |mint| known_decimals(&db, mint));
         self.hub.store(Some(hub));
     }
 
@@ -9458,6 +9460,31 @@ fn known_mint_decimals(
             Some((*mint, decimals))
         })
         .collect())
+}
+
+fn known_decimals(db: &StateDb, mint: &[u8; 32]) -> Option<u8> {
+    known_mint_decimals(db, std::slice::from_ref(mint)).ok()?.remove(mint)
+}
+
+/// An account for the subscribers, in the same form as in an answer to a question.
+pub(crate) fn encode_pushed_account(
+    acct: &StoredAccount,
+    encoding: crate::events::AccountEncoding,
+    decimals_of: Option<&crate::events::MintDecimals>,
+) -> Value {
+    use crate::events::AccountEncoding as Wanted;
+    let encoding = match encoding {
+        Wanted::Base64 => AccountEncoding::Base64,
+        Wanted::Base64Zstd => AccountEncoding::Base64Zstd,
+        Wanted::JsonParsed => AccountEncoding::JsonParsed,
+    };
+    let mints = if encoding == AccountEncoding::JsonParsed {
+        mints_of(std::iter::once(acct))
+    } else {
+        Vec::new()
+    };
+    let decimals = mints.into_iter().filter_map(|mint| Some((mint, decimals_of?(&mint)?))).collect();
+    encode_account_value(acct, encoding, None, &decimals).unwrap_or(Value::Null)
 }
 
 /// Encodes a list as `{ pubkey, account }` entries. The inner error is a mistake of the caller.

@@ -7,17 +7,14 @@
 
 use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
 use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxOutcome};
-use crate::types::{
-    encode_pubkey, encode_signature, parse_token_account_meta, TOKEN_PROGRAM_TAG_2022,
-    VOTE_PROGRAM_ID,
-};
+use crate::types::{encode_pubkey, encode_signature, StoredAccount, VOTE_PROGRAM_ID};
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::{broadcast, mpsc};
 
 /// Maximum simultaneous WebSocket clients allowed in the hub.
@@ -929,7 +926,11 @@ pub struct SubscriptionHub {
     shred_dropped_frames: AtomicU64,
     shred_stats: parking_lot::RwLock<ShredStatsInner>,
     spec_stats: parking_lot::RwLock<SpecStatsInner>,
+    mint_decimals: OnceLock<Box<MintDecimals>>,
 }
+
+/// How many decimals a mint has, if that is known.
+pub type MintDecimals = dyn Fn(&[u8; 32]) -> Option<u8> + Send + Sync;
 
 impl Default for SubscriptionHub {
     fn default() -> Self {
@@ -937,77 +938,23 @@ impl Default for SubscriptionHub {
     }
 }
 
-/// Formats a live account change into a Solana JSON-RPC 2.0 account object.
-///
-/// Produces `lamports`, `owner` (Base58), `executable`, `rentEpoch`, `space`, and `data`:
-/// - `Base64` -> `["<b64>", "base64"]`
-/// - `Base64Zstd` -> `["<b64-zstd>", "base64+zstd"]`
-/// - `JsonParsed` -> parsed SPL Token / Token-2022 account JSON, falling back to `["<b64>", "base64"]`
-///   for non-token accounts.
-pub fn format_account_value(acct: &LiveAccountChange, encoding: AccountEncoding) -> Value {
-    let data = match encoding {
-        AccountEncoding::Base64 => {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
-            json!([b64, "base64"])
-        }
-        AccountEncoding::Base64Zstd => match zstd::stream::encode_all(acct.data.as_slice(), 1) {
-            Ok(compressed) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
-                json!([b64, "base64+zstd"])
-            }
-            Err(_) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
-                json!([b64, "base64"])
-            }
-        },
-        AccountEncoding::JsonParsed => {
-            if let Some((mint, token_owner, amount, program_tag)) =
-                parse_token_account_meta(&acct.owner, &acct.data)
-            {
-                let program = if program_tag == TOKEN_PROGRAM_TAG_2022 {
-                    "spl-token-2022"
-                } else {
-                    "spl-token"
-                };
-                let state = if acct.data.get(108).copied() == Some(2) {
-                    "frozen"
-                } else {
-                    "initialized"
-                };
-                let amount_str = amount.to_string();
-                json!({
-                    "program": program,
-                    "parsed": {
-                        "type": "account",
-                        "info": {
-                            "mint": encode_pubkey(&mint),
-                            "owner": encode_pubkey(&token_owner),
-                            "state": state,
-                            "tokenAmount": {
-                                "amount": amount_str,
-                                "decimals": 0,
-                                "uiAmount": Value::Null,
-                                "uiAmountString": amount_str,
-                            }
-                        }
-                    },
-                    "space": acct.data.len(),
-                })
-            } else {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
-                json!([b64, "base64"])
-            }
-        }
+/// The account as the answer to `getAccountInfo` has it.
+fn format_account_value(
+    acct: &LiveAccountChange,
+    encoding: AccountEncoding,
+    decimals_of: Option<&MintDecimals>,
+) -> Value {
+    let row = StoredAccount {
+        slot: acct.slot,
+        lamports: acct.lamports,
+        owner: acct.owner,
+        executable: acct.executable,
+        rent_epoch: acct.rent_epoch,
+        sure: true,
+        stale: false,
+        data: acct.data.clone(),
     };
-
-    json!({
-        "lamports": acct.lamports,
-        "owner": encode_pubkey(&acct.owner),
-        "executable": acct.executable,
-        "rentEpoch": acct.rent_epoch,
-        "space": acct.data.len(),
-        "data": data,
-    })
+    crate::rpc::encode_pushed_account(&row, encoding, decimals_of)
 }
 
 impl SubscriptionHub {
@@ -1042,6 +989,7 @@ impl SubscriptionHub {
             shred_dropped_frames: AtomicU64::new(0),
             shred_stats: parking_lot::RwLock::new(ShredStatsInner::default()),
             spec_stats: parking_lot::RwLock::new(SpecStatsInner::default()),
+            mint_decimals: OnceLock::new(),
         }
     }
 
@@ -1436,7 +1384,7 @@ impl SubscriptionHub {
             if !live_accounts.is_empty()
                 && (!inner.account_subs.is_empty() || !inner.program_subs.is_empty())
             {
-                collect_account_and_program_deliveries(&inner, &live_accounts, &mut deliveries, true);
+                self.push_accounts(&inner, &live_accounts, &mut deliveries, true);
             }
 
             if !live_txs.is_empty() {
@@ -1662,10 +1610,13 @@ impl SubscriptionHub {
         self.processed_subs.load(Ordering::Relaxed) > 0 || self.grpc_tx.receiver_count() > 0
     }
 
-    /// Associated alias for [`format_account_value`].
-    #[allow(dead_code)]
-    pub fn format_account_value(acct: &LiveAccountChange, encoding: AccountEncoding) -> Value {
-        self::format_account_value(acct, encoding)
+    /// Tells where the decimals of a mint are to be found. A token account of a mint that is unknown there
+    /// is pushed as base64.
+    pub fn set_mint_decimals(
+        &self,
+        decimals_of: impl Fn(&[u8; 32]) -> Option<u8> + Send + Sync + 'static,
+    ) {
+        let _ = self.mint_decimals.set(Box::new(decimals_of));
     }
 
     /// Registers a new WebSocket client and returns its `(client_id, receiver)`.
@@ -2202,7 +2153,7 @@ impl SubscriptionHub {
             {
                 return;
             }
-            collect_account_and_program_deliveries(&inner, accounts, &mut deliveries, false);
+            self.push_accounts(&inner, accounts, &mut deliveries, false);
         }
         let mut sent = 0u64;
         for (sender, msg) in deliveries {
@@ -2213,6 +2164,22 @@ impl SubscriptionHub {
         if sent > 0 {
             self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
         }
+    }
+
+    fn push_accounts(
+        &self,
+        inner: &HubInner,
+        accounts: &[LiveAccountChange],
+        deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
+        only_processed: bool,
+    ) {
+        collect_account_and_program_deliveries(
+            inner,
+            accounts,
+            self.mint_decimals.get().map(AsRef::as_ref),
+            deliveries,
+            only_processed,
+        );
     }
 
     /// Fans out Solana JSON-RPC 2.0 notifications for a newly indexed block to all matching
@@ -2352,7 +2319,7 @@ impl SubscriptionHub {
 
             // 4 & 6. accountNotification + programNotification (O(1) map lookups + shared encoding cache)
             if !inner.account_subs.is_empty() || !inner.program_subs.is_empty() {
-                collect_account_and_program_deliveries(&inner, accounts, &mut deliveries, false);
+                self.push_accounts(&inner, accounts, &mut deliveries, false);
             }
 
             // 5. logsNotification (O(1) mentions lookup with per-tx sub_id deduplication + all/allWithVotes)
@@ -2861,6 +2828,7 @@ fn matches_program_filter(data: &[u8], filter: &ProgramSubFilter) -> bool {
 fn collect_account_and_program_deliveries(
     inner: &HubInner,
     accounts: &[LiveAccountChange],
+    decimals_of: Option<&MintDecimals>,
     deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
     only_processed: bool,
 ) {
@@ -2885,7 +2853,7 @@ fn collect_account_and_program_deliveries(
                 let idx = encoding_idx(sub.encoding);
                 let result_str = cached_acct_result[idx].get_or_insert_with(|| {
                     let val = cached_acct_val[idx]
-                        .get_or_insert_with(|| format_account_value(acct, sub.encoding));
+                        .get_or_insert_with(|| format_account_value(acct, sub.encoding, decimals_of));
                     json!({
                         "context": { "slot": acct.slot },
                         "value": val,
@@ -2915,8 +2883,9 @@ fn collect_account_and_program_deliveries(
                 let idx = encoding_idx(sub.filter.encoding);
                 let result_str = cached_prog_result[idx].get_or_insert_with(|| {
                     let pk_str = pubkey_b58.get_or_insert_with(|| encode_pubkey(&acct.pubkey));
-                    let val = cached_acct_val[idx]
-                        .get_or_insert_with(|| format_account_value(acct, sub.filter.encoding));
+                    let val = cached_acct_val[idx].get_or_insert_with(|| {
+                        format_account_value(acct, sub.filter.encoding, decimals_of)
+                    });
                     json!({
                         "context": { "slot": acct.slot },
                         "value": {
@@ -3232,6 +3201,7 @@ mod tests {
     #[test]
     fn account_notification_formats_base64_zstd_and_json_parsed() {
         let hub = SubscriptionHub::new();
+        hub.set_mint_decimals(|mint| (mint == &[0x33u8; 32]).then_some(6));
         let (c1, mut rx1) = hub.register_client().unwrap();
         let (c2, mut rx2) = hub.register_client().unwrap();
         let (c3, mut rx3) = hub.register_client().unwrap();
@@ -3241,6 +3211,7 @@ mod tests {
         let token_pk = [0x55u8; 32];
         let t22_pk = [0x66u8; 32];
         let sys_pk = [0x77u8; 32];
+        let other_pk = [0x88u8; 32];
 
         let sub_b64 = hub
             .subscribe_account(c1, token_pk, AccountEncoding::Base64)
@@ -3257,15 +3228,19 @@ mod tests {
         let sub_parsed_fallback = hub
             .subscribe_account(c3, sys_pk, AccountEncoding::JsonParsed)
             .unwrap();
+        let sub_unknown_mint = hub
+            .subscribe_account(c3, other_pk, AccountEncoding::JsonParsed)
+            .unwrap();
 
         let mut watched = hub.watched_accounts();
         watched.sort();
-        assert_eq!(watched, vec![token_pk, t22_pk, sys_pk]);
+        assert_eq!(watched, vec![token_pk, t22_pk, sys_pk, other_pk]);
 
         let spl_data = make_spl_token_data(mint, wallet, 9_876_543, 1);
         let mut t22_data = make_spl_token_data(mint, wallet, 555, 2);
         t22_data.extend_from_slice(&[2, 0, 0, 0, 0]); // Token-2022 AccountType::Account TLV tail
         let sys_data = b"hello-solana".to_vec();
+        let other_data = make_spl_token_data([0x34u8; 32], wallet, 5, 1);
 
         let accounts = vec![
             LiveAccountChange {
@@ -3294,6 +3269,15 @@ mod tests {
                 executable: false,
                 rent_epoch: 0,
                 data: sys_data.clone(),
+            },
+            LiveAccountChange {
+                pubkey: other_pk,
+                slot: 3_000,
+                lamports: 2_039_280,
+                owner: SPL_TOKEN_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 361,
+                data: other_data.clone(),
             },
         ];
 
@@ -3341,14 +3325,15 @@ mod tests {
                 "parsed": {
                     "type": "account",
                     "info": {
+                        "isNative": false,
                         "mint": encode_pubkey(&mint),
                         "owner": encode_pubkey(&wallet),
                         "state": "initialized",
                         "tokenAmount": {
                             "amount": "9876543",
-                            "decimals": 0,
-                            "uiAmount": Value::Null,
-                            "uiAmountString": "9876543",
+                            "decimals": 6,
+                            "uiAmount": 9.876543,
+                            "uiAmountString": "9.876543",
                         }
                     }
                 },
@@ -3387,10 +3372,15 @@ mod tests {
             ])
         );
 
-        // Verify associated alias matches free function identically.
+        // 6. Nobody knows the decimals of that mint, so there is no amount that could be told.
+        let m_unknown = parse_frame(&mut rx3);
+        assert_eq!(m_unknown["params"]["subscription"], sub_unknown_mint);
         assert_eq!(
-            SubscriptionHub::format_account_value(&accounts[0], AccountEncoding::JsonParsed),
-            format_account_value(&accounts[0], AccountEncoding::JsonParsed)
+            m_unknown["params"]["result"]["value"]["data"],
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(&other_data),
+                "base64"
+            ])
         );
     }
 
