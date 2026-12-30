@@ -151,10 +151,11 @@ export function Pile({ live, answered }: { live: Live | null; answered: (readonl
   });
 
   return (
-    <section className="card mt-5 p-5 sm:p-9">
+    <section className="card mt-5 p-5 sm:p-8">
+      <h2 className="font-display text-[28px] leading-[1.13]">Every node by its round trip</h2>
       <canvas
         ref={canvas}
-        className="h-[420px] w-full sm:h-[500px]"
+        className="mt-2 h-[380px] w-full sm:h-[460px]"
         onPointerMove={(event) => void (pointer.current = event.nativeEvent.offsetX)}
         onPointerLeave={() => void (pointer.current = null)}
         role="img"
