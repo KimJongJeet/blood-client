@@ -120,108 +120,90 @@ export function buildProgramFilterHeader(
   };
 }
 
-/**
- * Generates copy-pasteable 1-line drop-in Jito ShredStream migration snippets in Rust (`tonic`),
- * TypeScript (`@grpc/grpc-js`), and `grpcurl`, dynamically embedding `x-blood-program-filter`.
- */
-export function buildMigrationSnippets(
-  selectedIds: readonly string[],
-): Record<MigrationLang, string> {
-  const filter = buildProgramFilterHeader(selectedIds);
-  const hasFilter = filter.count > 0;
-  const commentLabel = hasFilter ? filter.selectedNames.join(", ") : "full unfiltered stream";
+/** A whole program for each language that prints what comes, for all of the stream or only for these programs. They bring the
+ *  shape of a message along, because our server does not tell it. */
+export function buildMigrationSnippets(selectedIds: readonly string[]): Record<MigrationLang, string> {
+  const { headerValue, selectedNames } = buildProgramFilterHeader(selectedIds);
+  const only = (comment: string, line: string) => (headerValue ? `\n${comment} Only ${selectedNames.join(", ")}\n${line}` : "");
 
-  const rust = hasFilter
-    ? `use tonic::{metadata::MetadataValue, Request};
-use jito_protos::shredstream::{
-    shredstream_proxy_client::ShredstreamProxyClient,
-    SubscribeEntriesRequest,
-};
+  const rust = `// Jito's own client works as well, only the address is another.
+// cargo add tonic@0.12 --features tls-webpki-roots
+// cargo add prost@0.13
+// cargo add tokio --features full
+use tonic::{client::Grpc, codec::ProstCodec, Request};
+use tonic::transport::{Channel, ClientTlsConfig};
 
-// Replace deprecated jito-labs/shredstream-proxy with 1 line:
-let mut client = ShredstreamProxyClient::connect(
-    "${SHREDSTREAM_ENDPOINT}"
-).await?;
+#[derive(Clone, PartialEq, prost::Message)]
+struct Entries {
+    #[prost(uint64, tag = "1")]
+    slot: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    entries: Vec<u8>,
+}
 
-let mut req = Request::new(SubscribeEntriesRequest {});
-// Server-side filter (${commentLabel}):
-req.metadata_mut().insert(
-    "${PROGRAM_FILTER_HEADER}",
-    MetadataValue::try_from(
-        "${filter.headerValue}"
-    )?,
-);
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let channel = Channel::from_static("${SHREDSTREAM_ENDPOINT}")
+        .tls_config(ClientTlsConfig::new().with_webpki_roots())?
+        .connect()
+        .await?;
+    let mut client = Grpc::new(channel);
+    client.ready().await?;
 
-let mut stream = client.subscribe_entries(req).await?.into_inner();
-while let Some(entry) = stream.message().await? {
-    println!("slot={} bytes={}", entry.slot, entry.entries.len());
-}`
-    : `use tonic::Request;
-use jito_protos::shredstream::{
-    shredstream_proxy_client::ShredstreamProxyClient,
-    SubscribeEntriesRequest,
-};
-
-// Replace deprecated jito-labs/shredstream-proxy with 1 line:
-let mut client = ShredstreamProxyClient::connect(
-    "${SHREDSTREAM_ENDPOINT}"
-).await?;
-
-let req = Request::new(SubscribeEntriesRequest {});
-let mut stream = client.subscribe_entries(req).await?.into_inner();
-while let Some(entry) = stream.message().await? {
-    println!("slot={} bytes={}", entry.slot, entry.entries.len());
+    let ${headerValue ? "mut " : ""}request = Request::new(());${only("    //", `    request.metadata_mut().insert(
+        "${PROGRAM_FILTER_HEADER}",
+        "${headerValue}".parse()?,
+    );`)}
+    let path = "/${SHREDSTREAM_METHOD}".parse()?;
+    let codec = ProstCodec::<(), Entries>::default();
+    let mut stream = client.server_streaming(request, path, codec).await?.into_inner();
+    while let Some(part) = stream.message().await? {
+        println!("slot {} {} bytes", part.slot, part.entries.len());
+    }
+    Ok(())
 }`;
 
-  const typescript = hasFilter
-    ? `import * as grpc from "@grpc/grpc-js";
-import { ShredstreamProxyClient } from "./generated/shredstream";
+  const typescript = `// npm install @grpc/grpc-js protobufjs
+import { Client, credentials, Metadata } from "@grpc/grpc-js";
+import protobuf from "protobufjs";
 
-// Replace deprecated jito-labs/shredstream-proxy with 1 line:
-const client = new ShredstreamProxyClient(
-  "${SHREDSTREAM_GRPC_HOST}",
-  grpc.credentials.createSsl(),
-);
+const Entries = protobuf
+  .parse(\`syntax = "proto3"; message Entries { uint64 slot = 1; bytes entries = 2; }\`)
+  .root.lookupType("Entries");
 
-// Server-side filter (${commentLabel}):
-const metadata = new grpc.Metadata();
-metadata.add(
+const metadata = new Metadata();${only("//", `metadata.set(
   "${PROGRAM_FILTER_HEADER}",
-  "${filter.headerValue}",
-);
+  "${headerValue}",
+);`)}
 
-const stream = client.SubscribeEntries({}, metadata);
-stream.on("data", (entry: { slot: string; entries: Buffer }) => {
-  console.log({ slot: entry.slot, bytes: entry.entries.length });
-});`
-    : `import * as grpc from "@grpc/grpc-js";
-import { ShredstreamProxyClient } from "./generated/shredstream";
+const client = new Client("${SHREDSTREAM_GRPC_HOST}", credentials.createSsl());
+client
+  .makeServerStreamRequest(
+    "/${SHREDSTREAM_METHOD}",
+    () => Buffer.alloc(0),
+    (bytes) => Entries.decode(bytes) as unknown as { slot: number; entries: Uint8Array },
+    {},
+    metadata,
+  )
+  .on("data", ({ slot, entries }) => console.log(\`slot \${slot} \${entries.length} bytes\`));`;
 
-// Replace deprecated jito-labs/shredstream-proxy with 1 line:
-const client = new ShredstreamProxyClient(
-  "${SHREDSTREAM_GRPC_HOST}",
-  grpc.credentials.createSsl(),
-);
-
-const stream = client.SubscribeEntries({});
-stream.on("data", (entry: { slot: string; entries: Buffer }) => {
-  console.log({ slot: entry.slot, bytes: entry.entries.length });
-});`;
-
-  const grpcurl = hasFilter
-    ? `# Server-side filter (${commentLabel})
-grpcurl -d '{}' \\
-  -H "${PROGRAM_FILTER_HEADER}: ${filter.headerValue}" \\
-  ${SHREDSTREAM_GRPC_HOST} \\
-  ${SHREDSTREAM_METHOD}`
-    : `# Full unfiltered mainnet entry stream
-grpcurl -d '{}' \\
+  const grpcurl = `cat > shredstream.proto <<'END'
+syntax = "proto3";
+package shredstream;
+message SubscribeEntriesRequest {}
+message Entry { uint64 slot = 1; bytes entries = 2; }
+service ShredstreamProxy {
+  rpc SubscribeEntries(SubscribeEntriesRequest) returns (stream Entry);
+}
+END
+${only("#", "").trimEnd()}
+grpcurl -proto shredstream.proto -d '{}' \\${headerValue ? `
+  -H "${PROGRAM_FILTER_HEADER}: ${headerValue}" \\` : ""}
   ${SHREDSTREAM_GRPC_HOST} \\
   ${SHREDSTREAM_METHOD}`;
 
   return { rust, typescript, grpcurl };
 }
-
 // --- PURE_TESTABLE_END ---
 
 const POLL_MS = 1_100;
@@ -337,7 +319,7 @@ function Connect() {
         </div>
         <button type="button" onClick={() => copy(code)} className="h-11 text-[17px] font-semibold text-accent hover:text-white">{done ? "Copied" : "Copy"}</button>
       </div>
-      <pre className="mt-2 overflow-x-auto rounded-[13px] bg-black p-5 font-mono text-[15px] leading-[1.7] text-[#ffdac8]">{code}</pre>
+      <pre className="mt-2 max-h-[560px] overflow-auto rounded-[13px] bg-black p-5 font-mono text-[15px] leading-[1.7] text-[#ffdac8]">{code}</pre>
     </section>
   );
 }

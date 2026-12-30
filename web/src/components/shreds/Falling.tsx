@@ -6,7 +6,7 @@ import { BlockLink, Proof } from "@/components/Proof";
 import type { Downpour, Fallen } from "@/lib/downpour";
 
 /** What falls is a hundred times too fast to read, so a new row comes only so often, as soon as the list is full. */
-const ROWS = 11;
+const ROWS = 13;
 const EVERY_MS = 650;
 const AT_FIRST_MS = 90;
 
