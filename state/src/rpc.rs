@@ -1168,8 +1168,7 @@ impl RpcEngine {
     /// Attaches the live [`SubscriptionHub`] so `RpcEngine` can read the 0-hop in-process
     /// `FeeOracle` and publish `bloodStateSubscribe` deltas without breaking the 5-arg `new` signature.
     pub fn attach_hub(&self, hub: Arc<SubscriptionHub>) {
-        let db = Arc::clone(&self.db);
-        hub.set_mint_decimals(move |mint| known_decimals(&db, mint));
+        hub.attach_db(Arc::clone(&self.db));
         self.hub.store(Some(hub));
     }
 
@@ -3037,28 +3036,24 @@ impl RpcEngine {
                 true,
             )
             .await?;
-        let batch_verified = svm_bank_hash_verified(&raw);
-        let batch_slot = json_u64_any(&raw, &["slot"]).unwrap_or(0);
-        let items = raw
-            .get("accounts")
-            .and_then(Value::as_array)
-            .filter(|items| items.len() == keys.len())?;
-
-        let mut slot = batch_slot;
+        let known = accounts_of_engine(&raw, keys.len())?;
+        let items = raw.get("accounts").and_then(Value::as_array)?;
+        let mut slots = Vec::with_capacity(keys.len());
         let mut rows = Vec::with_capacity(keys.len());
-        for (key, item) in keys.iter().zip(items) {
-            if let Some((item_slot, row)) =
-                parse_svm_account_response_with_batch(item, batch_slot, batch_verified)
-            {
+        for ((key, item), known) in keys.iter().zip(items).zip(known) {
+            if let Some((slot, row)) = known {
                 self.svm_stale_memo.remove(key);
-                slot = slot.max(item_slot);
+                slots.push(slot);
                 rows.push(row.filter(|acct| acct.lamports > 0).map(Arc::new));
             } else if svm_response_is_stale_or_unknown(item) {
                 self.svm_stale_memo.record(*key, head);
             }
         }
+        // All of them at once are right only at a slot that they have in common.
+        let slot = *slots.first()?;
         if rows.len() != keys.len()
             || slot == 0
+            || slots.iter().any(|other| *other != slot)
             || at.finalized_slot.is_some_and(|finalized| slot > finalized)
             || at.check(slot).is_err()
         {
@@ -9462,15 +9457,11 @@ fn known_mint_decimals(
         .collect())
 }
 
-fn known_decimals(db: &StateDb, mint: &[u8; 32]) -> Option<u8> {
-    known_mint_decimals(db, std::slice::from_ref(mint)).ok()?.remove(mint)
-}
-
 /// An account for the subscribers, in the same form as in an answer to a question.
 pub(crate) fn encode_pushed_account(
     acct: &StoredAccount,
     encoding: crate::events::AccountEncoding,
-    decimals_of: Option<&crate::events::MintDecimals>,
+    db: Option<&StateDb>,
 ) -> Value {
     use crate::events::AccountEncoding as Wanted;
     let encoding = match encoding {
@@ -9483,7 +9474,7 @@ pub(crate) fn encode_pushed_account(
     } else {
         Vec::new()
     };
-    let decimals = mints.into_iter().filter_map(|mint| Some((mint, decimals_of?(&mint)?))).collect();
+    let decimals = db.and_then(|db| known_mint_decimals(db, &mints).ok()).unwrap_or_default();
     encode_account_value(acct, encoding, None, &decimals).unwrap_or(Value::Null)
 }
 
@@ -9756,6 +9747,22 @@ fn svm_item_bank_hash_verified(item: &Value, batch_verified: bool) -> bool {
         Some(v) => v,
         None => batch_verified,
     }
+}
+
+/// The slot of a value of the engine and the account then, `None` for one that does not exist.
+type EngineAccount = (u64, Option<StoredAccount>);
+
+/// What the engine answers about `count` accounts, `None` for each one that it is not sure of. Without a
+/// checked bank hash it is sure of none.
+pub(crate) fn accounts_of_engine(raw: &Value, count: usize) -> Option<Vec<Option<EngineAccount>>> {
+    let verified = svm_bank_hash_verified(raw);
+    let slot = json_u64_any(raw, &["slot"]).unwrap_or(0);
+    let items = raw.get("accounts").and_then(Value::as_array)?;
+    let known = items
+        .iter()
+        .map(|item| parse_svm_account_response_with_batch(item, slot, verified))
+        .collect();
+    (items.len() == count).then_some(known)
 }
 
 fn parse_svm_account_response(

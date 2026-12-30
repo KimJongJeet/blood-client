@@ -5,9 +5,12 @@
 //! `accountSubscribe`, `logsSubscribe`, `programSubscribe`) with strict
 //! non-blocking backpressure (`try_send` only; slow clients never stall fast ones).
 
+use crate::db::StateDb;
 use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
 use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxOutcome};
-use crate::types::{encode_pubkey, encode_signature, StoredAccount, VOTE_PROGRAM_ID};
+use crate::types::{
+    encode_pubkey, encode_signature, StoredAccount, SYSTEM_PROGRAM_ID, VOTE_PROGRAM_ID,
+};
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
 use serde::Serialize;
@@ -15,6 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
 /// Maximum simultaneous WebSocket clients allowed in the hub.
@@ -50,6 +54,17 @@ const FEE_ORACLE_WINDOW_SLOTS: usize = 150;
 const FEE_ORACLE_TIER_WINDOW_SLOTS: usize = 20;
 /// Maximum tracked writable accounts in [`FeeOracle`] before O(1) FIFO eviction.
 const FEE_ORACLE_MAX_ACCOUNTS: usize = 4_096;
+
+/// So many accounts of a new layer are read at once, and then the clients get this pause to take what was
+/// sent to them.
+const LAYER_PUSH_BATCH: usize = 256;
+const LAYER_PUSH_PAUSE: Duration = Duration::from_millis(10);
+
+/// So many slots after a checked bank hash the engine is trusted with a block that still comes in.
+const EARLY_TRUST_SLOTS: u64 = 32;
+
+/// Of so many accounts is remembered what went out ahead of the layers.
+const TOLD_AHEAD_MAX: usize = 1 << 20;
 
 const EARLY_SLOTS_DEDUP_CAP: usize = 128;
 const EARLY_SIGS_DEDUP_CAP: usize = 8_192;
@@ -460,7 +475,6 @@ pub enum GrpcStreamEvent {
     ConfirmedBlock {
         block: LiveBlockEvent,
         txs: Vec<LiveTxEvent>,
-        accounts: Vec<LiveAccountChange>,
     },
     AccountUpdates {
         accounts: Vec<LiveAccountChange>,
@@ -735,6 +749,41 @@ pub struct LiveAccountChange {
     pub data: Vec<u8>,
 }
 
+impl LiveAccountChange {
+    /// The account as it is at `slot`. A closed one looks like one that never was.
+    pub fn at(pubkey: [u8; 32], slot: u64, row: Option<&StoredAccount>) -> Self {
+        let row = row.filter(|row| row.lamports > 0);
+        Self {
+            pubkey,
+            slot,
+            lamports: row.map_or(0, |row| row.lamports),
+            owner: row.map_or(SYSTEM_PROGRAM_ID, |row| row.owner),
+            executable: row.is_some_and(|row| row.executable),
+            rent_epoch: row.map_or(0, |row| row.rent_epoch),
+            data: row.map_or_else(Vec::new, |row| row.data.clone()),
+        }
+    }
+
+    /// The same with a value of the engine, which does not tell the rent epoch. A transaction that writes an
+    /// account marks it as exempt from rent for good, if it has enough lamports, and new accounts without
+    /// enough are refused. So the mark is certain where a row has it, or where there was no account. Otherwise
+    /// `None`: a layer has to tell.
+    pub fn of_engine(
+        db: &StateDb,
+        pubkey: [u8; 32],
+        slot: u64,
+        row: Option<&StoredAccount>,
+    ) -> Option<Self> {
+        let mut change = Self::at(pubkey, slot, row);
+        if change.lamports > 0 {
+            let before = db.read_exact(&[pubkey]).ok()?.accounts.pop()?;
+            let is_exempt = before.row.map_or(before.known, |row| row.rent_epoch == u64::MAX);
+            change.rent_epoch = is_exempt.then_some(u64::MAX)?;
+        }
+        Some(change)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveTxEvent {
     pub signature: [u8; 64],
@@ -885,6 +934,93 @@ struct ProgramSub {
     commitment: Commitment,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushedFrom {
+    /// The engine, while the block still comes in. That is only for those who want `processed`.
+    EarlyBlock,
+    /// The engine, after a block, with a checked bank hash.
+    Engine,
+    /// A new layer, so it is exact.
+    Layer,
+}
+
+/// Who gets a value.
+#[derive(Debug, Clone, Copy)]
+struct Reach {
+    processed: bool,
+    others: bool,
+}
+
+impl Reach {
+    fn has(self, commitment: Commitment) -> bool {
+        match commitment {
+            Commitment::Processed => self.processed,
+            _ => self.others,
+        }
+    }
+}
+
+/// The slots of the newest values of an account that went out ahead of the layers.
+#[derive(Debug, Default, Clone, Copy)]
+struct Ahead {
+    /// To everybody.
+    checked: u64,
+    /// While the block still came in.
+    early: u64,
+}
+
+/// What went out already.
+#[derive(Debug, Default)]
+struct Told {
+    /// The exact slot of the newest layer.
+    layer: u64,
+    /// The newest slot at which the bank hash of the engine was checked.
+    engine: u64,
+    ahead: HashMap<[u8; 32], Ahead>,
+}
+
+impl Told {
+    /// Who gets the value of an account at `slot`: nobody gets an older one after a newer one.
+    fn reach(&mut self, key: &[u8; 32], slot: u64, from: PushedFrom) -> Reach {
+        let ahead = self.ahead.get(key).copied().unwrap_or_default();
+        let is_new = slot >= ahead.checked.max(self.layer);
+        let reach = Reach {
+            processed: is_new && slot >= ahead.early,
+            others: is_new && from != PushedFrom::EarlyBlock,
+        };
+        if is_new && from != PushedFrom::Layer {
+            if self.ahead.len() >= TOLD_AHEAD_MAX {
+                self.ahead.clear();
+            }
+            let ahead = self.ahead.entry(*key).or_default();
+            match from {
+                PushedFrom::EarlyBlock => ahead.early = ahead.early.max(slot),
+                _ => ahead.checked = slot,
+            }
+        }
+        reach
+    }
+}
+
+/// What somebody wants to hear about: accounts by their address, and all accounts of a program.
+#[derive(Debug, Default)]
+pub struct Watched {
+    pub accounts: HashSet<[u8; 32]>,
+    pub programs: HashSet<[u8; 32]>,
+}
+
+/// Keeps in the hub what a gRPC stream wants to hear about, until it is dropped.
+pub struct StreamWatch {
+    hub: Arc<SubscriptionHub>,
+    id: u64,
+}
+
+impl Drop for StreamWatch {
+    fn drop(&mut self) {
+        self.hub.stream_watches.write().remove(&self.id);
+    }
+}
+
 #[derive(Debug, Default)]
 struct HubInner {
     clients: HashMap<u64, ClientEntry>,
@@ -926,11 +1062,11 @@ pub struct SubscriptionHub {
     shred_dropped_frames: AtomicU64,
     shred_stats: parking_lot::RwLock<ShredStatsInner>,
     spec_stats: parking_lot::RwLock<SpecStatsInner>,
-    mint_decimals: OnceLock<Box<MintDecimals>>,
+    /// For what the engine does not say about an account.
+    db: OnceLock<Arc<StateDb>>,
+    stream_watches: parking_lot::RwLock<HashMap<u64, Watched>>,
+    told: parking_lot::Mutex<Told>,
 }
-
-/// How many decimals a mint has, if that is known.
-pub type MintDecimals = dyn Fn(&[u8; 32]) -> Option<u8> + Send + Sync;
 
 impl Default for SubscriptionHub {
     fn default() -> Self {
@@ -942,7 +1078,7 @@ impl Default for SubscriptionHub {
 fn format_account_value(
     acct: &LiveAccountChange,
     encoding: AccountEncoding,
-    decimals_of: Option<&MintDecimals>,
+    db: Option<&StateDb>,
 ) -> Value {
     let row = StoredAccount {
         slot: acct.slot,
@@ -954,7 +1090,7 @@ fn format_account_value(
         stale: false,
         data: acct.data.clone(),
     };
-    crate::rpc::encode_pushed_account(&row, encoding, decimals_of)
+    crate::rpc::encode_pushed_account(&row, encoding, db)
 }
 
 impl SubscriptionHub {
@@ -989,7 +1125,9 @@ impl SubscriptionHub {
             shred_dropped_frames: AtomicU64::new(0),
             shred_stats: parking_lot::RwLock::new(ShredStatsInner::default()),
             spec_stats: parking_lot::RwLock::new(SpecStatsInner::default()),
-            mint_decimals: OnceLock::new(),
+            db: OnceLock::new(),
+            stream_watches: parking_lot::RwLock::default(),
+            told: parking_lot::Mutex::default(),
         }
     }
 
@@ -1293,17 +1431,24 @@ impl SubscriptionHub {
             return;
         }
 
+        // While its bank hash is not checked, the values of the engine can be wrong.
+        let is_trusted = delta.slot <= self.told.lock().engine.saturating_add(EARLY_TRUST_SLOTS);
         let live_accounts: Vec<LiveAccountChange> = delta
             .accounts
             .iter()
-            .map(|a| LiveAccountChange {
-                pubkey: a.pubkey,
-                slot: delta.slot,
-                lamports: a.lamports,
-                owner: a.owner,
-                executable: a.executable,
-                rent_epoch: 0,
-                data: a.data.clone(),
+            .filter(|_| is_trusted)
+            .filter_map(|a| {
+                let row = StoredAccount {
+                    slot: delta.slot,
+                    lamports: a.lamports,
+                    owner: a.owner,
+                    executable: a.executable,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: a.data.clone(),
+                };
+                LiveAccountChange::of_engine(self.db.get()?, a.pubkey, delta.slot, Some(&row))
             })
             .collect();
 
@@ -1372,6 +1517,8 @@ impl SubscriptionHub {
             return;
         }
 
+        self.push_accounts(&live_accounts, PushedFrom::EarlyBlock);
+
         let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
         let mut matched_sig_indices: Vec<usize> = Vec::new();
 
@@ -1379,12 +1526,6 @@ impl SubscriptionHub {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if inner.clients.is_empty() || inner.total_subscriptions == 0 {
                 return;
-            }
-
-            if !live_accounts.is_empty()
-                && (!inner.account_subs.is_empty() || !inner.program_subs.is_empty())
-            {
-                self.push_accounts(&inner, &live_accounts, &mut deliveries, true);
             }
 
             if !live_txs.is_empty() {
@@ -1556,6 +1697,10 @@ impl SubscriptionHub {
                 source: "bspec_rollback",
             });
         }
+        // What went out of that block does not count any more. The next values correct it.
+        for ahead in self.told.lock().ahead.values_mut() {
+            ahead.early = ahead.early.min(rb.parent_slot);
+        }
         if self.grpc_tx.receiver_count() > 0 {
             let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::SpecRollback {
                 slot: rb.slot,
@@ -1610,13 +1755,9 @@ impl SubscriptionHub {
         self.processed_subs.load(Ordering::Relaxed) > 0 || self.grpc_tx.receiver_count() > 0
     }
 
-    /// Tells where the decimals of a mint are to be found. A token account of a mint that is unknown there
-    /// is pushed as base64.
-    pub fn set_mint_decimals(
-        &self,
-        decimals_of: impl Fn(&[u8; 32]) -> Option<u8> + Send + Sync + 'static,
-    ) {
-        let _ = self.mint_decimals.set(Box::new(decimals_of));
+    /// Where the decimals of mints and the rent epochs are found.
+    pub fn attach_db(&self, db: Arc<StateDb>) {
+        let _ = self.db.set(db);
     }
 
     /// Registers a new WebSocket client and returns its `(client_id, receiver)`.
@@ -2048,22 +2189,29 @@ impl SubscriptionHub {
         true
     }
 
-    /// Returns all account pubkeys currently watched by at least one `accountSubscribe`.
-    pub fn watched_accounts(&self) -> Vec<[u8; 32]> {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        inner.account_subs.keys().copied().collect()
+    /// Everything that somebody wants to hear about, over WebSocket or gRPC.
+    pub fn watched(&self) -> Watched {
+        let mut watched = Watched::default();
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            watched.accounts.extend(inner.account_subs.keys());
+            watched.programs.extend(inner.program_subs.keys());
+        }
+        for stream in self.stream_watches.read().values() {
+            watched.accounts.extend(&stream.accounts);
+            watched.programs.extend(&stream.programs);
+        }
+        watched
     }
 
-    /// Returns `true` if at least one `programSubscribe` subscription is active.
-    pub fn has_program_subs(&self) -> bool {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        !inner.program_subs.is_empty()
-    }
-
-    /// Returns all program IDs currently watched by at least one `programSubscribe`.
-    pub fn watched_programs(&self) -> Vec<[u8; 32]> {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        inner.program_subs.keys().copied().collect()
+    /// The filters of a gRPC stream. They count as long as the returned value lives.
+    pub fn watch_for_stream(self: &Arc<Self>, watched: Watched) -> StreamWatch {
+        let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        self.stream_watches.write().insert(id, watched);
+        StreamWatch {
+            hub: Arc::clone(self),
+            id,
+        }
     }
 
     /// Delivers a BTAP v2 `EARLY_SLOT` notification exclusively to `Commitment::Processed`
@@ -2131,29 +2279,89 @@ impl SubscriptionHub {
     /// exclusively via `publish_spec_delta` once Blood SVM actually executes them.
     pub fn publish_early_batch(&self, _slot: u64, _events: &[EarlyTxEvent]) {}
 
-    /// Fans out `accountNotification` and `programNotification` frames only (used by decoupled
-    /// background SVM hydration tasks so watched exotic accounts push immediately when fresh
-    /// without re-emitting slot/block/logs notifications).
+    /// Pushes values that the engine has after a block, with a checked bank hash. They run ahead of the
+    /// layers.
     pub fn publish_accounts(&self, accounts: &[LiveAccountChange]) {
-        if accounts.is_empty() {
+        self.push_accounts(accounts, PushedFrom::Engine);
+    }
+
+    /// Pushes what a new layer has changed: `news`, see [`crate::db::LayerReport`]. The accounts are read
+    /// anew, so everything that goes out is exact at its slot. One thread calls this for one layer after the
+    /// other. It takes its time, because a layer can have more for a client than fits in its queue.
+    pub fn publish_layer(&self, db: &StateDb, news: &[[u8; 32]]) -> anyhow::Result<()> {
+        let watched = self.watched();
+        if watched.accounts.is_empty() && watched.programs.is_empty() {
+            self.told.lock().ahead.clear();
+            return Ok(());
+        }
+        // Of what went out ahead of the layers, the exact value goes out as well.
+        let mut keys: Vec<[u8; 32]> = self.told.lock().ahead.keys().copied().collect();
+        keys.extend(
+            news.iter()
+                .filter(|key| !watched.programs.is_empty() || watched.accounts.contains(*key)),
+        );
+        keys.sort_unstable();
+        keys.dedup();
+        for part in keys.chunks(LAYER_PUSH_BATCH) {
+            let read = db.read_exact(part)?;
+            let slot = read.exact_slot;
+            let accounts: Vec<LiveAccountChange> = part
+                .iter()
+                .zip(read.accounts)
+                // One in doubt follows as soon as a layer lists it again.
+                .filter(|(_, account)| account.exact && account.slot >= slot)
+                .map(|(key, account)| LiveAccountChange::at(*key, slot, account.row.as_deref()))
+                .filter(|change| {
+                    watched.accounts.contains(&change.pubkey)
+                        || watched.programs.contains(&change.owner)
+                })
+                .collect();
+            if !accounts.is_empty() {
+                self.push_accounts(&accounts, PushedFrom::Layer);
+                std::thread::sleep(LAYER_PUSH_PAUSE);
+            }
+        }
+        let mut told = self.told.lock();
+        let layer = told.layer;
+        told.ahead.retain(|_, ahead| ahead.checked.max(ahead.early) > layer);
+        Ok(())
+    }
+
+    /// Pushes those of `accounts` that somebody watches, unless a newer value went out already.
+    fn push_accounts(&self, accounts: &[LiveAccountChange], from: PushedFrom) {
+        let Some(newest) = accounts.iter().map(|account| account.slot).max() else {
             return;
+        };
+        // Held until everything is sent, so that the values of two threads cannot change places.
+        let mut told = self.told.lock();
+        match from {
+            PushedFrom::EarlyBlock => {}
+            PushedFrom::Engine => told.engine = told.engine.max(newest),
+            PushedFrom::Layer => told.layer = told.layer.max(newest),
         }
-        if self.grpc_tx.receiver_count() > 0 {
-            let _ = self
-                .grpc_tx
-                .send(Arc::new(GrpcStreamEvent::AccountUpdates {
-                    accounts: accounts.to_vec(),
-                }));
-        }
+        // Their streams get early values by themselves.
+        let has_streams = from != PushedFrom::EarlyBlock && self.grpc_tx.receiver_count() > 0;
         let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut for_streams: Vec<LiveAccountChange> = Vec::new();
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if inner.clients.is_empty()
-                || (inner.account_subs.is_empty() && inner.program_subs.is_empty())
-            {
-                return;
+            for account in accounts {
+                let is_watched = inner.account_subs.contains_key(&account.pubkey)
+                    || inner.program_subs.contains_key(&account.owner);
+                if !is_watched && !has_streams {
+                    continue;
+                }
+                let reach = told.reach(&account.pubkey, account.slot, from);
+                if reach.others && has_streams {
+                    for_streams.push(account.clone());
+                }
+                let db = self.db.get().map(AsRef::as_ref);
+                collect_account_deliveries(&inner, account, reach, db, &mut deliveries);
             }
-            self.push_accounts(&inner, accounts, &mut deliveries, false);
+        }
+        if !for_streams.is_empty() {
+            let accounts = for_streams;
+            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::AccountUpdates { accounts }));
         }
         let mut sent = 0u64;
         for (sender, msg) in deliveries {
@@ -2166,30 +2374,10 @@ impl SubscriptionHub {
         }
     }
 
-    fn push_accounts(
-        &self,
-        inner: &HubInner,
-        accounts: &[LiveAccountChange],
-        deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
-        only_processed: bool,
-    ) {
-        collect_account_and_program_deliveries(
-            inner,
-            accounts,
-            self.mint_decimals.get().map(AsRef::as_ref),
-            deliveries,
-            only_processed,
-        );
-    }
-
     /// Fans out Solana JSON-RPC 2.0 notifications for a newly indexed block to all matching
-    /// subscribers without blocking or awaiting while holding any lock.
-    pub fn publish_block(
-        &self,
-        block: &LiveBlockEvent,
-        txs: &[LiveTxEvent],
-        accounts: &[LiveAccountChange],
-    ) {
+    /// subscribers without blocking or awaiting while holding any lock. What it has written goes out on its
+    /// own, see `publish_accounts`.
+    pub fn publish_block(&self, block: &LiveBlockEvent, txs: &[LiveTxEvent]) {
         if self.grpc_tx.receiver_count() > 0 {
             let verified_grpc_txs: Vec<LiveTxEvent> = txs
                 .iter()
@@ -2201,7 +2389,6 @@ impl SubscriptionHub {
                 .send(Arc::new(GrpcStreamEvent::ConfirmedBlock {
                     block: block.clone(),
                     txs: verified_grpc_txs,
-                    accounts: accounts.to_vec(),
                 }));
         }
         let rooted_slot = block.slot.saturating_sub(32);
@@ -2317,12 +2504,7 @@ impl SubscriptionHub {
                 }
             }
 
-            // 4 & 6. accountNotification + programNotification (O(1) map lookups + shared encoding cache)
-            if !inner.account_subs.is_empty() || !inner.program_subs.is_empty() {
-                self.push_accounts(&inner, accounts, &mut deliveries, false);
-            }
-
-            // 5. logsNotification (O(1) mentions lookup with per-tx sub_id deduplication + all/allWithVotes)
+            // 4. logsNotification (O(1) mentions lookup with per-tx sub_id deduplication + all/allWithVotes)
             if !inner.logs_all_subs.is_empty() || !inner.logs_mention_subs.is_empty() {
                 let mut matched: Vec<(u64, u64)> = Vec::new();
                 let mut seen_subs: HashSet<u64> = HashSet::new();
@@ -2825,81 +3007,67 @@ fn matches_program_filter(data: &[u8], filter: &ProgramSubFilter) -> bool {
     true
 }
 
-fn collect_account_and_program_deliveries(
+fn collect_account_deliveries(
     inner: &HubInner,
-    accounts: &[LiveAccountChange],
-    decimals_of: Option<&MintDecimals>,
+    acct: &LiveAccountChange,
+    reach: Reach,
+    db: Option<&StateDb>,
     deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
-    only_processed: bool,
 ) {
-    for acct in accounts {
-        let acct_subs = inner.account_subs.get(&acct.pubkey);
-        let prog_subs = inner.program_subs.get(&acct.owner);
-        if acct_subs.is_none() && prog_subs.is_none() {
-            continue;
+    let mut cached_acct_val: [Option<Value>; 3] = [None, None, None];
+
+    if let Some(subs) = inner.account_subs.get(&acct.pubkey) {
+        let mut cached_acct_result: [Option<String>; 3] = [None, None, None];
+        for sub in subs.iter().filter(|sub| reach.has(sub.commitment)) {
+            let Some(client) = inner.clients.get(&sub.client_id) else {
+                continue;
+            };
+            let idx = encoding_idx(sub.encoding);
+            let result_str = cached_acct_result[idx].get_or_insert_with(|| {
+                let val = cached_acct_val[idx]
+                    .get_or_insert_with(|| format_account_value(acct, sub.encoding, db));
+                json!({
+                    "context": { "slot": acct.slot },
+                    "value": val,
+                })
+                .to_string()
+            });
+            deliveries.push((
+                client.sender.clone(),
+                build_notification("accountNotification", result_str, sub.sub_id),
+            ));
         }
+    }
 
-        let mut cached_acct_val: [Option<Value>; 3] = [None, None, None];
-
-        if let Some(subs) = acct_subs {
-            let mut cached_acct_result: [Option<String>; 3] = [None, None, None];
-            for sub in subs {
-                if only_processed && sub.commitment != Commitment::Processed {
-                    continue;
-                }
-                let Some(client) = inner.clients.get(&sub.client_id) else {
-                    continue;
-                };
-                let idx = encoding_idx(sub.encoding);
-                let result_str = cached_acct_result[idx].get_or_insert_with(|| {
-                    let val = cached_acct_val[idx]
-                        .get_or_insert_with(|| format_account_value(acct, sub.encoding, decimals_of));
-                    json!({
-                        "context": { "slot": acct.slot },
-                        "value": val,
-                    })
-                    .to_string()
-                });
-                deliveries.push((
-                    client.sender.clone(),
-                    build_notification("accountNotification", result_str, sub.sub_id),
-                ));
+    // A closed account belongs to no program.
+    if let Some(subs) = inner.program_subs.get(&acct.owner).filter(|_| acct.lamports > 0) {
+        let mut pubkey_b58: Option<String> = None;
+        let mut cached_prog_result: [Option<String>; 3] = [None, None, None];
+        for sub in subs.iter().filter(|sub| reach.has(sub.commitment)) {
+            if !matches_program_filter(&acct.data, &sub.filter) {
+                continue;
             }
-        }
-
-        if let Some(subs) = prog_subs {
-            let mut pubkey_b58: Option<String> = None;
-            let mut cached_prog_result: [Option<String>; 3] = [None, None, None];
-            for sub in subs {
-                if only_processed && sub.commitment != Commitment::Processed {
-                    continue;
-                }
-                if !matches_program_filter(&acct.data, &sub.filter) {
-                    continue;
-                }
-                let Some(client) = inner.clients.get(&sub.client_id) else {
-                    continue;
-                };
-                let idx = encoding_idx(sub.filter.encoding);
-                let result_str = cached_prog_result[idx].get_or_insert_with(|| {
-                    let pk_str = pubkey_b58.get_or_insert_with(|| encode_pubkey(&acct.pubkey));
-                    let val = cached_acct_val[idx].get_or_insert_with(|| {
-                        format_account_value(acct, sub.filter.encoding, decimals_of)
-                    });
-                    json!({
-                        "context": { "slot": acct.slot },
-                        "value": {
-                            "pubkey": pk_str,
-                            "account": val,
-                        }
-                    })
-                    .to_string()
-                });
-                deliveries.push((
-                    client.sender.clone(),
-                    build_notification("programNotification", result_str, sub.sub_id),
-                ));
-            }
+            let Some(client) = inner.clients.get(&sub.client_id) else {
+                continue;
+            };
+            let idx = encoding_idx(sub.filter.encoding);
+            let result_str = cached_prog_result[idx].get_or_insert_with(|| {
+                let pk_str = pubkey_b58.get_or_insert_with(|| encode_pubkey(&acct.pubkey));
+                let val = cached_acct_val[idx]
+                    .get_or_insert_with(|| format_account_value(acct, sub.filter.encoding, db));
+                json!({
+                    "context": { "slot": acct.slot },
+                    "value": {
+                        "pubkey": pk_str,
+                        "account": val,
+                    }
+                })
+                .to_string()
+            });
+            deliveries.push((
+                client.sender.clone(),
+                build_notification("programNotification", result_str, sub.sub_id),
+            ));
         }
     }
 }
@@ -2965,6 +3133,9 @@ fn remove_sub_from_index(inner: &mut HubInner, sub_id: u64, kind: SubKind) {
 }
 
 #[cfg(test)]
+mod push_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
@@ -3025,7 +3196,7 @@ mod tests {
         let (c1, mut rx1) = hub.register_client().unwrap();
         let sub_id = hub.subscribe_slot(c1).unwrap();
 
-        hub.publish_block(&make_block(500), &[], &[]);
+        hub.publish_block(&make_block(500), &[]);
         let msg = parse_frame(&mut rx1);
         assert_eq!(msg["jsonrpc"], "2.0");
         assert_eq!(msg["method"], "slotNotification");
@@ -3040,7 +3211,7 @@ mod tests {
         );
 
         // Slot < 32 saturates root to 0 without underflow.
-        hub.publish_block(&make_block(10), &[], &[]);
+        hub.publish_block(&make_block(10), &[]);
         let low = parse_frame(&mut rx1);
         assert_eq!(low["params"]["result"]["parent"], 9);
         assert_eq!(low["params"]["result"]["root"], 0);
@@ -3070,7 +3241,7 @@ mod tests {
             logs: vec!["Program log: unrelated".to_string()],
             is_vote: false,
         };
-        hub.publish_block(&block, &[tx_other], &[]);
+        hub.publish_block(&block, &[tx_other]);
 
         let msg_all = parse_frame(&mut rx_all);
         assert_eq!(msg_all["jsonrpc"], "2.0");
@@ -3117,7 +3288,7 @@ mod tests {
             logs: vec!["Program log: matched".to_string()],
             is_vote: false,
         };
-        hub.publish_block(&make_block(1_001), &[tx_match], &[]);
+        hub.publish_block(&make_block(1_001), &[tx_match]);
 
         let _ = parse_frame(&mut rx_all);
         let msg_m = parse_frame(&mut rx_mention);
@@ -3156,7 +3327,7 @@ mod tests {
             logs: vec!["Program log: executed ok".to_string()],
             is_vote: false,
         };
-        hub.publish_block(&make_block(2_000), &[tx_ok.clone()], &[]);
+        hub.publish_block(&make_block(2_000), &[tx_ok.clone()]);
 
         let m1 = parse_frame(&mut rx1);
         let m2 = parse_frame(&mut rx2);
@@ -3174,7 +3345,7 @@ mod tests {
         assert!(!hub.unsubscribe(c2, sub2));
 
         // Re-publishing the same signature must NOT fire again.
-        hub.publish_block(&make_block(2_001), &[tx_ok], &[]);
+        hub.publish_block(&make_block(2_001), &[tx_ok]);
         assert!(rx1.try_recv().is_err());
         assert!(rx2.try_recv().is_err());
 
@@ -3187,7 +3358,7 @@ mod tests {
             logs: vec![],
             is_vote: false,
         };
-        hub.publish_block(&make_block(2_002), &[tx_err], &[]);
+        hub.publish_block(&make_block(2_002), &[tx_err]);
         let m3 = parse_frame(&mut rx1);
         assert_eq!(m3["params"]["subscription"], sub3);
         assert_eq!(m3["params"]["result"]["context"]["slot"], 2_002);
@@ -3201,7 +3372,23 @@ mod tests {
     #[test]
     fn account_notification_formats_base64_zstd_and_json_parsed() {
         let hub = SubscriptionHub::new();
-        hub.set_mint_decimals(|mint| (mint == &[0x33u8; 32]).then_some(6));
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
+        let mut mint_data = vec![0u8; 82];
+        mint_data[44..46].copy_from_slice(&[6, 1]);
+        let mint_row = StoredAccount {
+            slot: 2_000,
+            lamports: 1_461_600,
+            owner: SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: u64::MAX,
+            sure: true,
+            stale: false,
+            data: mint_data,
+        };
+        db.put_accounts_batch(&[([0x33u8; 32], mint_row)]).unwrap();
+        db.set_full_slot(2_000).unwrap();
+        hub.attach_db(db);
         let (c1, mut rx1) = hub.register_client().unwrap();
         let (c2, mut rx2) = hub.register_client().unwrap();
         let (c3, mut rx3) = hub.register_client().unwrap();
@@ -3232,9 +3419,7 @@ mod tests {
             .subscribe_account(c3, other_pk, AccountEncoding::JsonParsed)
             .unwrap();
 
-        let mut watched = hub.watched_accounts();
-        watched.sort();
-        assert_eq!(watched, vec![token_pk, t22_pk, sys_pk, other_pk]);
+        assert_eq!(hub.watched().accounts, HashSet::from([token_pk, t22_pk, sys_pk, other_pk]));
 
         let spl_data = make_spl_token_data(mint, wallet, 9_876_543, 1);
         let mut t22_data = make_spl_token_data(mint, wallet, 555, 2);
@@ -3281,7 +3466,7 @@ mod tests {
             },
         ];
 
-        hub.publish_block(&make_block(3_000), &[], &accounts);
+        hub.publish_accounts(&accounts);
 
         // 1. Base64
         let m_b64 = parse_frame(&mut rx1);
@@ -3417,7 +3602,7 @@ mod tests {
             is_vote: false,
         };
 
-        hub.publish_block(&make_block(4_000), &[vote_tx, dup_mention_tx], &[]);
+        hub.publish_block(&make_block(4_000), &[vote_tx, dup_mention_tx]);
 
         // LogsFilter::All skips vote_tx, receives only dup_mention_tx.
         let m_all = parse_frame(&mut rx_all);
@@ -3468,8 +3653,7 @@ mod tests {
         let (c1, mut rx1) = hub.register_client().unwrap();
         let (c2, mut rx2) = hub.register_client().unwrap();
 
-        assert!(!hub.has_program_subs());
-        assert!(hub.watched_programs().is_empty());
+        assert!(hub.watched().programs.is_empty());
 
         let prog = [0xDEu8; 32];
         let sub_filtered = hub
@@ -3509,8 +3693,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(hub.has_program_subs());
-        assert_eq!(hub.watched_programs(), vec![prog]);
+        assert_eq!(hub.watched().programs, HashSet::from([prog]));
 
         let mut good_data = vec![0u8; 16];
         good_data[0..2].copy_from_slice(&[0xAA, 0xBB]);
@@ -3566,7 +3749,7 @@ mod tests {
             },
         ];
 
-        hub.publish_block(&make_block(5_000), &[], &accounts);
+        hub.publish_accounts(&accounts);
 
         let msg = parse_frame(&mut rx1);
         assert_eq!(msg["jsonrpc"], "2.0");
@@ -3652,9 +3835,8 @@ mod tests {
         hub.unregister_client(c1);
         assert_eq!(hub.stats().clients, 1);
         assert_eq!(hub.stats().subscriptions, 2);
-        assert_eq!(hub.watched_accounts(), vec![acct2]);
-        assert_eq!(hub.watched_programs(), vec![prog2]);
-        assert!(hub.has_program_subs());
+        assert_eq!(hub.watched().accounts, HashSet::from([acct2]));
+        assert_eq!(hub.watched().programs, HashSet::from([prog2]));
         assert!(matches!(
             rx1.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
@@ -3673,19 +3855,15 @@ mod tests {
             assert!(!inner.program_subs.contains_key(&prog1));
         }
 
-        hub.publish_block(
-            &make_block(6_000),
-            &[],
-            &[LiveAccountChange {
-                pubkey: acct2,
-                slot: 6_000,
-                lamports: 42,
-                owner: prog2,
-                executable: false,
-                rent_epoch: 0,
-                data: vec![1, 2, 3],
-            }],
-        );
+        hub.publish_accounts(&[LiveAccountChange {
+            pubkey: acct2,
+            slot: 6_000,
+            lamports: 42,
+            owner: prog2,
+            executable: false,
+            rent_epoch: 0,
+            data: vec![1, 2, 3],
+        }]);
         let m1 = parse_frame(&mut rx2);
         let m2 = parse_frame(&mut rx2);
         let sub_ids: HashSet<u64> = [
@@ -3701,9 +3879,7 @@ mod tests {
         hub.unregister_client(c2);
         assert_eq!(hub.stats().clients, 0);
         assert_eq!(hub.stats().subscriptions, 0);
-        assert!(hub.watched_accounts().is_empty());
-        assert!(hub.watched_programs().is_empty());
-        assert!(!hub.has_program_subs());
+        assert!(hub.watched().accounts.is_empty() && hub.watched().programs.is_empty());
     }
 
     #[test]
@@ -3764,7 +3940,7 @@ mod tests {
 
         for i in 0..total_blocks {
             // Must never block even after slow client's bounded channel fills completely.
-            hub.publish_block(&make_block(10_000 + i as u64), &[], &[]);
+            hub.publish_block(&make_block(10_000 + i as u64), &[]);
             while rx_fast.try_recv().is_ok() {
                 fast_received += 1;
             }
@@ -3970,7 +4146,7 @@ mod tests {
             logs: vec!["Program log: real svm transfer".to_string()],
             is_vote: false,
         };
-        hub.publish_block(&make_block(900), &[tx], &[]);
+        hub.publish_block(&make_block(900), &[tx]);
 
         assert!(rx_proc.try_recv().is_err(), "Processed must not double-receive slot 900");
 
@@ -4016,7 +4192,7 @@ mod tests {
             logs: synthetic_only,
             is_vote: false,
         };
-        hub.publish_block(&make_block(9_001), &[unexec_tx], &[]);
+        hub.publish_block(&make_block(9_001), &[unexec_tx]);
         assert!(
             rx_logs.try_recv().is_err(),
             "fabricated invoke/success logs must never trigger logsNotification"
@@ -4123,6 +4299,13 @@ mod tests {
         let _c_sig = hub
             .subscribe_signature_with_commitment(c_conf, sig, Commitment::Confirmed)
             .unwrap();
+
+        // The account is new, and the engine was checked at the block before.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
+        crate::rpc::exact::tests::complete_snapshot(&db, 554_000);
+        hub.attach_db(db);
+        hub.publish_accounts(&[LiveAccountChange::at([0xAB; 32], 555_000, None)]);
 
         let mut spec_rx = hub.subscribe_spec();
         let mut grpc_rx = hub.subscribe_grpc();
@@ -4363,15 +4546,15 @@ mod tests {
         assert!(hub.has_vote_subs());
 
         // 1. Confirmed block 500 advances root to 468.
-        hub.publish_block(&make_block(500), &[], &[]);
+        hub.publish_block(&make_block(500), &[]);
         let m1 = parse_frame(&mut rx1);
         assert_eq!(m1["method"], "rootNotification");
         assert_eq!(m1["params"]["subscription"], root_sub);
         assert_eq!(m1["params"]["result"], 468u64);
 
         // Regressive or duplicate block (499, 500) must NOT re-emit rootNotification!
-        hub.publish_block(&make_block(499), &[], &[]);
-        hub.publish_block(&make_block(500), &[], &[]);
+        hub.publish_block(&make_block(499), &[]);
+        hub.publish_block(&make_block(500), &[]);
         assert!(rx1.try_recv().is_err());
 
         // Explicit finalized root advance (e.g., Votor) advances monotonically to 500.
@@ -4381,7 +4564,7 @@ mod tests {
         assert_eq!(m2["params"]["result"], 500u64);
 
         // Subsequent block 505 (rooted 473 <= 500) must NOT regress root!
-        hub.publish_block(&make_block(505), &[], &[]);
+        hub.publish_block(&make_block(505), &[]);
         assert!(rx1.try_recv().is_err());
 
         // 2. Real Solana TowerSync (opcode 14) wire vote transaction parses & notifies accurately!

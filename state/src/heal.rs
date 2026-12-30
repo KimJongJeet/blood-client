@@ -14,7 +14,8 @@
 
 use crate::appendvec::parse_appendvec_path_slot;
 use crate::db::{Fit, LayerReport, StateDb};
-use crate::exact::Layer;
+use crate::events::SubscriptionHub;
+use crate::exact::{Key, Layer};
 use crate::db::fastload::ArchiveFile;
 use crate::manifest::{parse_manifest_tar_path, MAX_MANIFEST_BYTES};
 use crate::snapshot::{
@@ -199,8 +200,25 @@ struct PeerNote {
     leave_until: Option<Instant>,
 }
 
+/// Tells the subscribers what the layers have changed. That has its own thread, because it can take longer
+/// than the next layer does. It ends when the sender is gone.
+fn spawn_news(db: Arc<StateDb>, hub: Arc<SubscriptionHub>) -> std::sync::mpsc::Sender<Vec<Key>> {
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<Key>>();
+    std::thread::spawn(move || {
+        while let Ok(mut news) = receiver.recv() {
+            news.extend(receiver.try_iter().flatten());
+            if let Err(err) = hub.publish_layer(&db, &news) {
+                warn!(error = %format!("{err:#}"), "the subscribers miss what a layer has changed");
+            }
+        }
+    });
+    sender
+}
+
 struct Healer {
     db: Arc<StateDb>,
+    /// Takes the accounts that a layer has changed, see `spawn_news`.
+    news: std::sync::mpsc::Sender<Vec<Key>>,
     cfg: HealConfig,
     times: Times,
     /// Follows redirects only where the code does it by hand.
@@ -218,8 +236,8 @@ struct Healer {
 }
 
 /// Runs until it is aborted.
-pub async fn run(db: Arc<StateDb>, cfg: HealConfig) {
-    let mut healer = match Healer::new(db, cfg, Times::default()) {
+pub async fn run(db: Arc<StateDb>, hub: Arc<SubscriptionHub>, cfg: HealConfig) {
+    let mut healer = match Healer::new(db, hub, cfg, Times::default()) {
         Ok(healer) => healer,
         Err(err) => return warn!(error = %format!("{err:#}"), "the heal loop cannot start"),
     };
@@ -247,7 +265,12 @@ pub async fn run(db: Arc<StateDb>, cfg: HealConfig) {
 }
 
 impl Healer {
-    fn new(db: Arc<StateDb>, cfg: HealConfig, times: Times) -> Result<Self> {
+    fn new(
+        db: Arc<StateDb>,
+        hub: Arc<SubscriptionHub>,
+        cfg: HealConfig,
+        times: Times,
+    ) -> Result<Self> {
         let client = |policy| {
             Client::builder()
                 .redirect(policy)
@@ -256,6 +279,7 @@ impl Healer {
                 .build()
         };
         Ok(Self {
+            news: spawn_news(Arc::clone(&db), hub),
             db,
             cfg,
             times,
@@ -436,13 +460,14 @@ impl Healer {
         let Unpacked { layer, manifest, bytes } = self.fetch(offer, is_link).await?;
         let fetched = began.elapsed();
         let (db, slot) = (Arc::clone(&self.db), offer.name.slot);
-        let report: LayerReport = tokio::task::spawn_blocking(move || {
+        let mut report: LayerReport = tokio::task::spawn_blocking(move || {
             let report = db.apply_layer_from(layer, start_over_from)?;
             persist_manifest(&db, slot, &manifest)?;
             anyhow::Ok(report)
         })
         .await
         .context("applying the layer panicked")??;
+        let _ = self.news.send(std::mem::take(&mut report.news));
 
         let seconds = (fetched + report.visible).as_secs_f64();
         info!(
@@ -649,7 +674,6 @@ fn unpack(source: impl Read, name: &Name) -> Result<Unpacked> {
 mod tests {
     use super::*;
     use crate::exact::tests::{account, file};
-    use crate::exact::Key;
     use crate::types::StoredAccount;
     use axum::body::Body;
     use axum::extract::State;
@@ -829,6 +853,7 @@ mod tests {
     struct Bench {
         _folder: tempfile::TempDir,
         db: Arc<StateDb>,
+        hub: Arc<SubscriptionHub>,
         healer: Healer,
     }
 
@@ -846,9 +871,10 @@ mod tests {
             give_up: Duration::from_secs(3600),
             stall: Duration::from_secs(5),
         };
-        let mut healer = Healer::new(Arc::clone(&db), cfg, times).unwrap();
+        let hub = Arc::new(SubscriptionHub::new());
+        let mut healer = Healer::new(Arc::clone(&db), Arc::clone(&hub), cfg, times).unwrap();
         healer.next = Instant::now();
-        Bench { _folder: folder, db, healer }
+        Bench { _folder: folder, db, hub, healer }
     }
 
     impl Bench {
@@ -913,6 +939,21 @@ mod tests {
         assert!(!bench.round().await.unwrap());
         assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![Some(2), Some(3), Some(0)]));
         assert_eq!(peer.asked(), [name(2_000, 2_100).to_string()]);
+    }
+
+    #[tokio::test]
+    async fn subscribers_hear_what_a_layer_has_changed() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        let (client, mut inbox) = bench.hub.register_client().unwrap();
+        bench.hub.subscribe_account(client, [7; 32], crate::events::AccountEncoding::Base64).unwrap();
+        peer.offer(100, 150, &[([7; 32], account(140, 77, b"x"))]);
+        bench.round().await.unwrap();
+        let message = timeout(Duration::from_secs(20), inbox.recv()).await.unwrap().unwrap();
+        let message: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(message["method"], "accountNotification");
+        assert_eq!(message["params"]["result"]["context"]["slot"], 150);
+        assert_eq!(message["params"]["result"]["value"]["lamports"], 77);
     }
 
     #[tokio::test]
@@ -1051,7 +1092,8 @@ mod tests {
         }
         fs::write(dir.join("something else"), b"x").unwrap();
         let cfg = HealConfig { dir: dir.clone(), pause: Duration::ZERO, peers: vec![], node_url: String::new() };
-        let healer = Healer::new(db, cfg, Times::default()).unwrap();
+        let hub = Arc::new(SubscriptionHub::new());
+        let healer = Healer::new(db, hub, cfg, Times::default()).unwrap();
         healer.forget_old_links();
         let mut left: Vec<u64> = healer.on_disk().iter().map(|offer| offer.name.base).collect();
         left.sort_unstable();

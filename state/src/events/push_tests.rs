@@ -1,0 +1,248 @@
+//! What subscribers hear about accounts: only values that are right at the slot that stands next to them, and
+//! never an older one after a newer one.
+
+use super::*;
+use crate::exact_tests::{layer, record};
+use crate::rpc::exact::tests::complete_snapshot;
+use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame};
+use tempfile::{tempdir, TempDir};
+
+type Key = [u8; 32];
+
+const A: Key = [0xA1; 32];
+const B: Key = [0xB2; 32];
+const C: Key = [0xC3; 32];
+const D: Key = [0xD4; 32];
+const PROGRAM: Key = [0x99; 32];
+
+fn owned_by(owner: Key, lamports: u64) -> StoredAccount {
+    StoredAccount {
+        slot: 90,
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: u64::MAX,
+        sure: true,
+        stale: false,
+        data: Vec::new(),
+    }
+}
+
+fn sol(lamports: u64) -> StoredAccount {
+    owned_by(SYSTEM_PROGRAM_ID, lamports)
+}
+
+struct Bench {
+    _dir: TempDir,
+    db: Arc<StateDb>,
+    hub: SubscriptionHub,
+    client: u64,
+    inbox: mpsc::Receiver<String>,
+}
+
+/// One client, and the full snapshot of slot 100.
+fn bench(accounts: &[(Key, StoredAccount)]) -> Bench {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
+    db.put_accounts_batch(accounts).unwrap();
+    complete_snapshot(&db, 100);
+    let hub = SubscriptionHub::new();
+    hub.attach_db(Arc::clone(&db));
+    let (client, inbox) = hub.register_client().unwrap();
+    Bench { _dir: dir, db, hub, client, inbox }
+}
+
+impl Bench {
+    fn watch(&self, key: Key, commitment: Commitment) -> u64 {
+        self.hub
+            .subscribe_account_with_commitment(self.client, key, AccountEncoding::Base64, commitment)
+            .unwrap()
+    }
+
+    fn watch_program(&self, program: Key) -> u64 {
+        let filter = ProgramSubFilter {
+            encoding: AccountEncoding::Base64,
+            data_size: None,
+            memcmp: Vec::new(),
+        };
+        self.hub.subscribe_program(self.client, program, filter).unwrap()
+    }
+
+    fn new_layer(&self, base: u64, slot: u64, accounts: &[(Key, StoredAccount)]) {
+        let report = self.db.apply_layer(layer(base, slot, accounts), false).unwrap();
+        self.hub.publish_layer(&self.db, &report.news).unwrap();
+    }
+
+    /// The engine has a value, with a checked bank hash.
+    fn engine(&self, key: Key, slot: u64, lamports: u64) {
+        let row = sol(lamports);
+        let change = LiveAccountChange::of_engine(&self.db, key, slot, Some(&row)).unwrap();
+        self.hub.publish_accounts(&[change]);
+    }
+
+    /// The engine has a value of a block that still comes in.
+    fn early(&self, key: Key, slot: u64, lamports: u64) {
+        self.hub.publish_spec_delta(&SpecDeltaFrame {
+            slot,
+            parent_slot: slot - 1,
+            set_idx: 0,
+            flags: 0,
+            fec_done_ns: 1,
+            svm_done_ns: 2,
+            txs: Vec::new(),
+            accounts: vec![SpecAccountDelta {
+                pubkey: key,
+                owner: SYSTEM_PROGRAM_ID,
+                lamports,
+                executable: false,
+                data: Vec::new(),
+            }],
+        });
+    }
+
+    fn messages(&mut self) -> Vec<Value> {
+        std::iter::from_fn(|| self.inbox.try_recv().ok())
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+            .collect()
+    }
+
+    /// The subscription, the slot and the lamports of everything that came in since the last time.
+    fn heard(&mut self) -> Vec<(u64, u64, u64)> {
+        let number = |value: &Value| value.as_u64().unwrap();
+        self.messages()
+            .iter()
+            .map(|message| {
+                let result = &message["params"]["result"];
+                let value = result["value"].get("account").unwrap_or(&result["value"]);
+                let subscription = number(&message["params"]["subscription"]);
+                (subscription, number(&result["context"]["slot"]), number(&value["lamports"]))
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_new_layer_is_news_for_those_who_watch_what_it_has_changed() {
+    let of_program = |lamports| owned_by(PROGRAM, lamports);
+    let mut bench = bench(&[(A, sol(1)), (B, sol(2)), (C, of_program(3)), (D, sol(4))]);
+    let [a, b, _same] = [A, B, D].map(|key| bench.watch(key, Commitment::Confirmed));
+    let program = bench.watch_program(PROGRAM);
+
+    // It closes B. Nobody watches the last one.
+    let nobodys = ([0xE5; 32], sol(50));
+    bench.new_layer(100, 150, &[(A, sol(10)), (B, sol(0)), (C, of_program(30)), nobodys]);
+    assert_eq!(bench.heard(), [(a, 150, 10), (b, 150, 0), (program, 150, 30)]);
+
+    // A closed account belongs to no program, and looks like one that never was.
+    let c = bench.watch(C, Commitment::Finalized);
+    bench.new_layer(100, 160, &[(A, sol(10)), (B, sol(0)), (C, of_program(0))]);
+    let messages = bench.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(
+        messages[0]["params"],
+        json!({
+            "subscription": c,
+            "result": {
+                "context": { "slot": 160 },
+                "value": {
+                    "lamports": 0,
+                    "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
+                    "executable": false,
+                    "rentEpoch": 0,
+                    "space": 0,
+                    "data": ["", "base64"],
+                },
+            },
+        })
+    );
+}
+
+#[test]
+fn nobody_hears_an_older_value_after_a_newer_one() {
+    let mut bench = bench(&[(A, sol(1))]);
+    let confirmed = bench.watch(A, Commitment::Confirmed);
+    let processed = bench.watch(A, Commitment::Processed);
+    let both = |slot, lamports| vec![(confirmed, slot, lamports), (processed, slot, lamports)];
+
+    bench.engine(A, 110, 10);
+    assert_eq!(bench.heard(), both(110, 10));
+    // This layer says how it was before that.
+    bench.new_layer(100, 105, &[(A, sol(10))]);
+    assert_eq!(bench.heard(), []);
+    // The next one does not change it, but only now what the engine has said is exact.
+    bench.new_layer(100, 120, &[(A, sol(10)), (B, sol(2))]);
+    assert_eq!(bench.heard(), both(120, 10));
+    bench.new_layer(100, 121, &[(A, sol(10)), (B, sol(3))]);
+    assert_eq!(bench.heard(), []);
+
+    bench.early(A, 125, 25);
+    assert_eq!(bench.heard(), [(processed, 125, 25)]);
+    bench.engine(A, 122, 22);
+    assert_eq!(bench.heard(), [(confirmed, 122, 22)]);
+    // That block is taken back.
+    bench.hub.publish_spec_rollback(&SpecRollbackFrame {
+        slot: 125,
+        parent_slot: 124,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 1,
+        svm_done_ns: 2,
+        reason: 1,
+    });
+    bench.engine(A, 124, 24);
+    assert_eq!(bench.heard(), both(124, 24));
+
+    // This answer of the engine took longer than the next layer.
+    bench.new_layer(100, 130, &[(A, sol(30))]);
+    assert_eq!(bench.heard(), both(130, 30));
+    bench.engine(A, 128, 28);
+    assert_eq!(bench.heard(), []);
+}
+
+#[test]
+fn early_values_go_out_only_shortly_after_the_engine_was_checked() {
+    let mut bench = bench(&[(A, sol(1)), (B, sol(2))]);
+    let processed = bench.watch(A, Commitment::Processed);
+    bench.early(A, 200, 1);
+    assert_eq!(bench.heard(), []);
+    bench.engine(B, 200, 2);
+    bench.early(A, 200 + EARLY_TRUST_SLOTS, 3);
+    assert_eq!(bench.heard(), [(processed, 200 + EARLY_TRUST_SLOTS, 3)]);
+    bench.early(A, 201 + EARLY_TRUST_SLOTS, 4);
+    assert_eq!(bench.heard(), []);
+}
+
+#[test]
+fn the_rent_epoch_that_the_engine_does_not_tell_is_never_made_up() {
+    let old = StoredAccount { rent_epoch: 361, ..sol(2) };
+    let bench = bench(&[(A, sol(1)), (B, old)]);
+    let rent_epoch = |key, lamports| {
+        LiveAccountChange::of_engine(&bench.db, key, 110, Some(&sol(lamports))).map(|change| change.rent_epoch)
+    };
+    assert_eq!(rent_epoch(A, 5), Some(u64::MAX));
+    // The mark is missing in our row, and nothing says that the block has set it.
+    assert_eq!(rent_epoch(B, 5), None);
+    // A new account, and a closed one.
+    assert_eq!(rent_epoch(C, 5), Some(u64::MAX));
+    assert_eq!(rent_epoch(B, 0), Some(0));
+
+    // Without a full snapshot an account that is missing here can still be an old one.
+    let dir = tempdir().unwrap();
+    let empty = StateDb::open(dir.path(), 8).unwrap();
+    assert!(LiveAccountChange::of_engine(&empty, C, 110, Some(&sol(5))).is_none());
+}
+
+#[test]
+fn an_account_in_doubt_is_no_news() {
+    let mut bench = bench(&[(A, sol(1)), (B, sol(2))]);
+    let a = bench.watch(A, Commitment::Confirmed);
+    // A block writes it, and the next layer begins only after that block.
+    record(&bench.db, 101, 100, &[A]);
+    record(&bench.db, 102, 101, &[B]);
+    bench.engine(A, 101, 11);
+    assert_eq!(bench.heard(), [(a, 101, 11)]);
+    bench.new_layer(101, 102, &[(B, sol(3))]);
+    assert_eq!(bench.heard(), []);
+    bench.new_layer(101, 103, &[(A, sol(12)), (B, sol(3))]);
+    assert_eq!(bench.heard(), [(a, 103, 12)]);
+}

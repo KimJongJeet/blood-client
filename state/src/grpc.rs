@@ -8,7 +8,7 @@
 //! and `shreds.bloodclient.app`) and/or optional TCP socket (`STATE_GRPC_ADDR`).
 
 use crate::db::StateDb;
-use crate::events::{GrpcStreamEvent, SubscriptionHub, DEFAULT_SHREDSTREAM_MAX_SUBS};
+use crate::events::{GrpcStreamEvent, SubscriptionHub, Watched, DEFAULT_SHREDSTREAM_MAX_SUBS};
 use crate::rpc::{RpcEngine, ERR_INVALID_PARAMS};
 use crate::solana::filter_bincode_entries_by_programs;
 use crate::types::{decode_pubkey, decode_signature};
@@ -512,6 +512,19 @@ impl ActiveSubscription {
         s
     }
 
+    fn watched(&self) -> Watched {
+        let mut watched = Watched::default();
+        for (_, filter) in &self.accounts {
+            // With both, the program would only narrow it down.
+            if filter.accounts.is_empty() {
+                watched.programs.extend(&filter.owners);
+            } else {
+                watched.accounts.extend(&filter.accounts);
+            }
+        }
+        watched
+    }
+
     fn emit_event(&self, ev: &GrpcStreamEvent, tx: &mpsc::Sender<Result<SubscribeUpdate, Status>>) {
         match ev {
             GrpcStreamEvent::EarlySlot { slot, parent } => {
@@ -596,11 +609,7 @@ impl ActiveSubscription {
                     )),
                 }));
             }
-            GrpcStreamEvent::ConfirmedBlock {
-                block,
-                txs,
-                accounts,
-            } => {
+            GrpcStreamEvent::ConfirmedBlock { block, txs } => {
                 if !self.slots.is_empty() {
                     let filters: Vec<String> = self
                         .slots
@@ -661,9 +670,6 @@ impl ActiveSubscription {
                             }));
                         }
                     }
-                }
-                if !self.accounts.is_empty() {
-                    self.emit_accounts(accounts, tx);
                 }
             }
             GrpcStreamEvent::AccountUpdates { accounts } => {
@@ -809,6 +815,7 @@ impl StreamingService<SubscribeRequest> for SubscribeSvc {
 
             tokio::spawn(async move {
                 let mut active = ActiveSubscription::default();
+                let mut _watch = svc.hub.watch_for_stream(active.watched());
                 let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
                 ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ping_interval.tick().await;
@@ -828,6 +835,7 @@ impl StreamingService<SubscribeRequest> for SubscribeSvc {
                                         }));
                                     } else {
                                         active = ActiveSubscription::from_request(&req);
+                                        _watch = svc.hub.watch_for_stream(active.watched());
                                     }
                                 }
                                 Some(Err(e)) => {
@@ -1553,6 +1561,7 @@ mod tests {
 
         // Give subscriber task 20 ms to apply subscription filters, then emit live events.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(hub.watched().programs, HashSet::from([watched_owner]));
         hub.publish_early_slot(487_800_002, 487_800_001);
         hub.publish_block(
             &LiveBlockEvent {
@@ -1564,16 +1573,16 @@ mod tests {
                 signatures: Vec::new(),
             },
             &[],
-            &[LiveAccountChange {
-                pubkey: [0xCDu8; 32],
-                slot: 487_800_002,
-                lamports: 9_999,
-                owner: watched_owner,
-                executable: false,
-                rent_epoch: 0,
-                data: vec![1, 2, 3, 4],
-            }],
         );
+        hub.publish_accounts(&[LiveAccountChange {
+            pubkey: [0xCDu8; 32],
+            slot: 487_800_002,
+            lamports: 9_999,
+            owner: watched_owner,
+            executable: false,
+            rent_epoch: 0,
+            data: vec![1, 2, 3, 4],
+        }]);
         let _ = EarlyTxEvent {
             signature: String::new(),
             account_keys: Vec::new(),
@@ -1612,6 +1621,14 @@ mod tests {
 
         drop(sub_tx);
         drop(stream);
+        // Nobody watches any more when the stream is gone.
+        for _ in 0..200 {
+            if hub.watched().programs.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(hub.watched().programs.is_empty());
         drop(client);
         drop(channel);
         let _ = tx_stop.send(true);
@@ -1909,6 +1926,10 @@ mod tests {
             .into_inner();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
+        // The account is new, and the engine was checked at the block before.
+        crate::rpc::exact::tests::complete_snapshot(&db, 9000);
+        hub.attach_db(Arc::clone(&db));
+        hub.publish_accounts(&[LiveAccountChange::at([0xAB; 32], 9002, None)]);
         hub.publish_spec_delta(&crate::spec_shm::SpecDeltaFrame {
             slot: 9003,
             parent_slot: 9002,

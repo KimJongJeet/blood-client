@@ -2341,16 +2341,16 @@ mod tests {
                 logs: vec!["Program log: token transfer executed".to_string()],
                 is_vote: false,
             }],
-            &[LiveAccountChange {
-                pubkey: acct_pk,
-                slot: 400_000_001,
-                lamports: 2_039_280,
-                owner: SPL_TOKEN_PROGRAM_ID,
-                executable: false,
-                rent_epoch: 0,
-                data: vec![0x00, 0xCA, 0xFE, 0x01],
-            }],
         );
+        hub.publish_accounts(&[LiveAccountChange {
+            pubkey: acct_pk,
+            slot: 400_000_001,
+            lamports: 2_039_280,
+            owner: SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            data: vec![0x00, 0xCA, 0xFE, 0x01],
+        }]);
 
         let mut methods_seen = std::collections::HashMap::new();
         for _ in 0..5 {

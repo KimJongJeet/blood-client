@@ -576,28 +576,37 @@ fn decode_btap_payload(payload: &[u8]) -> Result<BtapBlock> {
     })
 }
 
-struct PendingAccountPublish {
-    live_accounts: Vec<LiveAccountChange>,
-    watched_need_svm: Vec<[u8; 32]>,
-    watched_fallbacks: HashMap<[u8; 32], StoredAccount>,
-}
-
 struct PreparedBlockPublish {
     report: BlockProcessReport,
-    publish: Option<PendingAccountPublish>,
+    /// Accounts that the block could have written and that somebody watches.
+    watched: Vec<[u8; 32]>,
 }
 
-#[inline]
-fn stored_account_to_live(pubkey: [u8; 32], acct: &StoredAccount) -> LiveAccountChange {
-    LiveAccountChange {
-        pubkey,
-        slot: acct.slot,
-        lamports: acct.lamports,
-        owner: acct.owner,
-        executable: acct.executable,
-        rent_epoch: acct.rent_epoch,
-        data: acct.data.clone(),
+/// Those of `written` that somebody watches, by address or by the program that owned them so far.
+fn watched_among<'a>(
+    db: &StateDb,
+    hub: &SubscriptionHub,
+    written: impl Iterator<Item = &'a [u8; 32]>,
+) -> Result<Vec<[u8; 32]>> {
+    let watched = hub.watched();
+    if watched.accounts.is_empty() && watched.programs.is_empty() {
+        return Ok(Vec::new());
     }
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let (mut found, others): (Vec<[u8; 32]>, Vec<[u8; 32]>) = written
+        .copied()
+        .filter(|key| seen.insert(*key))
+        .partition(|key| watched.accounts.contains(key));
+    if !watched.programs.is_empty() {
+        let rows = db.multi_get_accounts_arc(&others)?;
+        let of_programs = others.into_iter().zip(rows).filter(|(_, row)| {
+            row.as_ref().is_some_and(|row| watched.programs.contains(&row.owner))
+        });
+        found.extend(of_programs.map(|(key, _)| key));
+    }
+    // What does not fit into one question comes with the next layer.
+    found.truncate(SVM_ACCOUNTS_BATCH_MAX);
+    Ok(found)
 }
 
 /// Builds the deduplicated union of `signers`, `writable`, `all_keys` (static + ALT), and `programs`.
@@ -766,7 +775,7 @@ fn prepare_and_persist_block(
                 tx_count: block.tx_count,
                 signatures: signatures.clone(),
             };
-            hub_ref.publish_block(&live_block, &live_txs, &[]);
+            hub_ref.publish_block(&live_block, &live_txs);
             if !vote_raw_txs.is_empty() {
                 hub_ref.publish_votes_from_raw_txs(&vote_raw_txs);
             }
@@ -840,8 +849,6 @@ fn prepare_and_persist_block(
         hot_stale_keys: Vec::new(),
         priority_alt_keys: unresolved_alt_keys.clone(),
     };
-
-    let mut fast_path_updates: Vec<([u8; 32], StoredAccount)> = Vec::new();
 
     // 3. Account state maintenance: dirty-slot log while snapshot loads, live fast-path + stale once ready.
     if db.exact_slot() > 0 {
@@ -985,9 +992,6 @@ fn prepare_and_persist_block(
             let updates: Vec<([u8; 32], StoredAccount)> = overlay.into_iter().collect();
             report.fast_path_accounts = updates.len();
             db.put_accounts_batch(&updates)?;
-            if has_subs {
-                fast_path_updates = updates;
-            }
         }
 
         let mut all_stale = Vec::with_capacity(hot_stale.len() + vote_writable.len());
@@ -1010,123 +1014,16 @@ fn prepare_and_persist_block(
         report.hot_stale_keys = hot_stale;
     }
 
-    // 4. Assemble live account/program WebSocket deltas ONLY when account/program subs exist.
-    let publish = if has_subs {
-        if let Some(hub_ref) = hub {
-            let watched_accounts = hub_ref.watched_accounts();
-            let has_program_subs = hub_ref.has_program_subs();
-            if !watched_accounts.is_empty() || has_program_subs {
-                let mut live_accounts: Vec<LiveAccountChange> = Vec::new();
-                let mut watched_need_svm: Vec<[u8; 32]> = Vec::new();
-                let mut watched_fallbacks: HashMap<[u8; 32], StoredAccount> = HashMap::new();
-
-                let watched_account_set: HashSet<[u8; 32]> =
-                    watched_accounts.into_iter().collect();
-                let watched_program_set: HashSet<[u8; 32]> = if has_program_subs {
-                    hub_ref.watched_programs().into_iter().collect()
-                } else {
-                    HashSet::new()
-                };
-
-                let mut fast_path_keys: HashSet<[u8; 32]> =
-                    HashSet::with_capacity(fast_path_updates.len());
-                for (key, acct) in &fast_path_updates {
-                    fast_path_keys.insert(*key);
-                    if watched_account_set.contains(key)
-                        || watched_program_set.contains(&acct.owner)
-                    {
-                        live_accounts.push(stored_account_to_live(*key, acct));
-                    }
-                }
-
-                let mut need_svm_seen: HashSet<[u8; 32]> = HashSet::new();
-                let mut prog_candidates: Vec<[u8; 32]> = Vec::new();
-                let mut prog_seen: HashSet<[u8; 32]> = HashSet::new();
-
-                for wkeys in &non_vote_writable_per_tx {
-                    for &k in wkeys {
-                        if fast_path_keys.contains(&k) {
-                            continue;
-                        }
-                        if watched_account_set.contains(&k) {
-                            if watched_need_svm.len() < SVM_ACCOUNTS_BATCH_MAX
-                                && need_svm_seen.insert(k)
-                            {
-                                watched_need_svm.push(k);
-                            }
-                        } else if has_program_subs && prog_seen.insert(k) {
-                            prog_candidates.push(k);
-                        }
-                    }
-                }
-
-                let watch_vote_program = watched_program_set.contains(&VOTE_PROGRAM_ID);
-                for &k in &vote_writable {
-                    if fast_path_keys.contains(&k) {
-                        continue;
-                    }
-                    if watched_account_set.contains(&k) {
-                        if watched_need_svm.len() < SVM_ACCOUNTS_BATCH_MAX
-                            && need_svm_seen.insert(k)
-                        {
-                            watched_need_svm.push(k);
-                        }
-                    } else if watch_vote_program && prog_seen.insert(k) {
-                        prog_candidates.push(k);
-                    }
-                }
-
-                // Read StateDb fallback snapshots for directly watched accountSubscribe keys.
-                if !watched_need_svm.is_empty() {
-                    if let Ok(existing) = db.get_accounts_batch(&watched_need_svm) {
-                        for (&k, maybe_acct) in watched_need_svm.iter().zip(existing.into_iter()) {
-                            if let Some(acct) = maybe_acct {
-                                watched_fallbacks.insert(k, acct);
-                            }
-                        }
-                    }
-                }
-
-                // Check remaining writable keys against watched program owners in StateDb.
-                if has_program_subs
-                    && !prog_candidates.is_empty()
-                    && watched_need_svm.len() < SVM_ACCOUNTS_BATCH_MAX
-                {
-                    if let Ok(existing) = db.get_accounts_batch(&prog_candidates) {
-                        for (k, maybe_acct) in
-                            prog_candidates.into_iter().zip(existing.into_iter())
-                        {
-                            if watched_need_svm.len() >= SVM_ACCOUNTS_BATCH_MAX {
-                                break;
-                            }
-                            if let Some(acct) = maybe_acct {
-                                if watched_program_set.contains(&acct.owner)
-                                    && need_svm_seen.insert(k)
-                                {
-                                    watched_need_svm.push(k);
-                                    watched_fallbacks.insert(k, acct);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Some(PendingAccountPublish {
-                    live_accounts,
-                    watched_need_svm,
-                    watched_fallbacks,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
+    // 4. The block itself does not say which values it has written. That is asked for, or a layer brings it.
+    let watched = match hub {
+        Some(hub) if has_subs => {
+            let written = non_vote_writable_per_tx.iter().flatten().chain(&vote_writable);
+            watched_among(db, hub, written)?
         }
-    } else {
-        None
+        _ => Vec::new(),
     };
 
-    Ok(PreparedBlockPublish { report, publish })
+    Ok(PreparedBlockPublish { report, watched })
 }
 
 /// Processes one received `BTAP` block:
@@ -1160,17 +1057,6 @@ pub fn process_block_with_zk(
         hub.as_deref(),
         zk.as_deref(),
     )?;
-
-    if let (Some(hub_arc), Some(mut pending)) = (hub, prepared.publish) {
-        for key in &pending.watched_need_svm {
-            if let Some(acct) = pending.watched_fallbacks.remove(key) {
-                pending.live_accounts.push(stored_account_to_live(*key, &acct));
-            }
-        }
-        if !pending.live_accounts.is_empty() {
-            hub_arc.publish_accounts(&pending.live_accounts);
-        }
-    }
 
     Ok(prepared.report)
 }
@@ -1343,73 +1229,46 @@ pub fn apply_svm_accounts_response(
     Ok(apply_svm_accounts_response_with_updates(db, requested_keys, body)?.len())
 }
 
-async fn fetch_and_apply_svm_accounts(
+/// What the engine says about accounts that the block of `slot` could have written, as soon as it has that
+/// block too. It is empty if the engine is not sure of itself, see `accounts_of_engine`.
+async fn written_by(
     client: &reqwest::Client,
     accounts_url: &str,
     send_key: &str,
-    db: &Arc<StateDb>,
+    slot: u64,
     keys: &[[u8; 32]],
-) -> Vec<([u8; 32], StoredAccount)> {
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    let batch_len = keys.len().min(SVM_ACCOUNTS_BATCH_MAX);
-    let batch = &keys[..batch_len];
-
-    let mut body_text = String::with_capacity(batch.len() * 45);
-    for (i, k) in batch.iter().enumerate() {
-        if i > 0 {
-            body_text.push('\n');
+) -> Vec<([u8; 32], u64, Option<StoredAccount>)> {
+    let question = keys.iter().map(encode_pubkey).collect::<Vec<_>>().join("\n");
+    for wait_ms in [0, 200, 400, 800] {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        let mut request = client
+            .post(accounts_url)
+            .header("Content-Type", "text/plain")
+            .body(question.clone());
+        if !send_key.is_empty() {
+            request = request.header("X-Send-Key", send_key);
         }
-        body_text.push_str(&encode_pubkey(k));
-    }
-
-    let mut req = client
-        .post(accounts_url)
-        .header("Content-Type", "text/plain")
-        .body(body_text);
-    if !send_key.is_empty() {
-        req = req.header("X-Send-Key", send_key);
-    }
-
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-            Ok(bytes) => {
-                let db_clone = Arc::clone(db);
-                let req_keys = batch.to_vec();
-                match tokio::task::spawn_blocking(move || {
-                    apply_svm_accounts_response_with_updates(db_clone.as_ref(), &req_keys, &bytes)
-                })
-                .await
-                {
-                    Ok(Ok(updates)) => updates,
-                    Ok(Err(e)) => {
-                        debug!("failed to apply watched SVM accounts response: {e}");
-                        Vec::new()
-                    }
-                    Err(e) => {
-                        warn!("watched SVM accounts apply task panicked: {e}");
-                        Vec::new()
-                    }
-                }
+        let answer = match request.send().await.and_then(|resp| resp.error_for_status()) {
+            Ok(resp) => resp.json::<serde_json::Value>().await,
+            Err(err) => Err(err),
+        };
+        let known = match answer {
+            Ok(answer) => crate::rpc::accounts_of_engine(&answer, keys.len()).unwrap_or_default(),
+            Err(err) => {
+                debug!("the engine does not answer about watched accounts: {err}");
+                return Vec::new();
             }
-            Err(e) => {
-                debug!("failed reading watched SVM accounts response body: {e}");
-                Vec::new()
-            }
-        },
-        Ok(resp) => {
-            debug!(
-                "local Blood SVM /market/rpc/accounts returned {} for watched batch",
-                resp.status()
-            );
-            Vec::new()
-        }
-        Err(e) => {
-            debug!("local Blood SVM watched accounts request failed: {e}");
-            Vec::new()
+        };
+        let is_behind = known.iter().flatten().any(|(at, _)| *at < slot);
+        if !is_behind {
+            return keys
+                .iter()
+                .zip(known)
+                .filter_map(|(key, known)| known.map(|(at, row)| (*key, at, row)))
+                .collect();
         }
     }
+    Vec::new()
 }
 
 async fn run_svm_hydration_loop(
@@ -1562,63 +1421,29 @@ fn spawn_ordered_block_committer(
                 Ok(Ok(prepared)) => {
                     let report = prepared.report;
 
-                    // Slot/block/signature notifications were already published inside
-                    // `prepare_and_persist_block` BEFORE synchronous RocksDB writes; now emit
-                    // fast-path account deltas and hydrate exotic watched accounts asynchronously.
-                    if let Some(pending) = prepared.publish {
-                        if !pending.live_accounts.is_empty() {
-                            hub.publish_accounts(&pending.live_accounts);
-                        }
-
-                        if !pending.watched_need_svm.is_empty() {
-                            let watched_keys = pending.watched_need_svm;
-                            let mut fallbacks = pending.watched_fallbacks;
-                            if let Ok(permit) = Arc::clone(&watched_svm_sem).try_acquire_owned() {
-                                let client = watched_svm_client.clone();
-                                let url = accounts_url.clone();
-                                let key = send_key.clone();
-                                let db_bg = Arc::clone(&db);
-                                let hub_bg = Arc::clone(&hub);
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let fresh = fetch_and_apply_svm_accounts(
-                                        &client,
-                                        &url,
-                                        &key,
-                                        &db_bg,
-                                        &watched_keys,
-                                    )
-                                    .await;
-                                    let mut hydrated_set: HashSet<[u8; 32]> =
-                                        HashSet::with_capacity(fresh.len());
-                                    let mut followup: Vec<LiveAccountChange> =
-                                        Vec::with_capacity(watched_keys.len());
-                                    for (k, acct) in fresh {
-                                        hydrated_set.insert(k);
-                                        followup.push(stored_account_to_live(k, &acct));
-                                    }
-                                    for k in &watched_keys {
-                                        if !hydrated_set.contains(k) {
-                                            if let Some(acct) = fallbacks.remove(k) {
-                                                followup.push(stored_account_to_live(*k, &acct));
-                                            }
-                                        }
-                                    }
-                                    if !followup.is_empty() {
-                                        hub_bg.publish_accounts(&followup);
-                                    }
-                                });
-                            } else {
-                                let mut followup = Vec::with_capacity(watched_keys.len());
-                                for k in &watched_keys {
-                                    if let Some(acct) = fallbacks.remove(k) {
-                                        followup.push(stored_account_to_live(*k, &acct));
-                                    }
-                                }
-                                if !followup.is_empty() {
-                                    hub.publish_accounts(&followup);
-                                }
-                            }
+                    // The slot, the block and its signatures are out already. What the block has written
+                    // the engine may know. If it has too much to do, that comes with the next layer.
+                    if !prepared.watched.is_empty() {
+                        if let Ok(permit) = Arc::clone(&watched_svm_sem).try_acquire_owned() {
+                            let client = watched_svm_client.clone();
+                            let (url, key) = (accounts_url.clone(), send_key.clone());
+                            let (db, hub) = (Arc::clone(&db), Arc::clone(&hub));
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let values =
+                                    written_by(&client, &url, &key, report.slot, &prepared.watched)
+                                        .await;
+                                let publish = move || {
+                                    let accounts: Vec<LiveAccountChange> = values
+                                        .iter()
+                                        .filter_map(|(key, at, row)| {
+                                            LiveAccountChange::of_engine(&db, *key, *at, row.as_ref())
+                                        })
+                                        .collect();
+                                    hub.publish_accounts(&accounts);
+                                };
+                                let _ = tokio::task::spawn_blocking(publish).await;
+                            });
                         }
                     }
 
@@ -2392,23 +2217,16 @@ mod tests {
             .unwrap();
         let sig_ab = [0xA1u8; 64];
         let sig_sub = hub.subscribe_signature(client_id, sig_ab).unwrap();
-        let acct_alice_sub = hub
-            .subscribe_account(client_id, alice, AccountEncoding::Base64)
-            .unwrap();
-        let acct_charlie_sub = hub
-            .subscribe_account(client_id, charlie, AccountEncoding::Base64)
-            .unwrap();
-        let prog_dex_sub = hub
-            .subscribe_program(
-                client_id,
-                dex_prog,
-                ProgramSubFilter {
-                    encoding: AccountEncoding::Base64,
-                    data_size: Some(4),
-                    memcmp: Vec::new(),
-                },
-            )
-            .unwrap();
+        for key in [alice, charlie] {
+            hub.subscribe_account(client_id, key, AccountEncoding::Base64)
+                .unwrap();
+        }
+        let filter = ProgramSubFilter {
+            encoding: AccountEncoding::Base64,
+            data_size: Some(4),
+            memcmp: Vec::new(),
+        };
+        hub.subscribe_program(client_id, dex_prog, filter).unwrap();
 
         let mut xfer = Vec::new();
         xfer.extend_from_slice(&2u32.to_le_bytes());
@@ -2433,9 +2251,9 @@ mod tests {
             raw_txs: vec![tx_vote, tx_ab, tx_dex],
         };
 
-        let report = process_block(&db, block, false, Some(Arc::clone(&hub))).unwrap();
-        assert_eq!(report.slot, 701);
-        assert_eq!(report.stored_txs, 2);
+        let prepared = prepare_and_persist_block(&db, block, false, Some(&hub), None).unwrap();
+        assert_eq!(prepared.report.slot, 701);
+        assert_eq!(prepared.report.stored_txs, 2);
 
         let mut messages: Vec<serde_json::Value> = Vec::new();
         while let Ok(raw) = rx.try_recv() {
@@ -2493,50 +2311,68 @@ mod tests {
             "unexecuted wire block must not emit unverified err:null signatureNotification"
         );
 
-        // 6. accountNotification for fast-path mutated alice (10_000_000 - 5_000 - 1_000_000)
-        let alice_acct_msg = messages
-            .iter()
-            .find(|m| {
-                m["method"] == "accountNotification"
-                    && m["params"]["subscription"] == acct_alice_sub
-            })
-            .expect("missing alice accountNotification");
-        assert_eq!(alice_acct_msg["params"]["result"]["context"]["slot"], 701);
-        assert_eq!(
-            alice_acct_msg["params"]["result"]["value"]["lamports"],
-            8_995_000
-        );
+        // 6. The block does not say what it has written, so nobody hears a value. The engine is asked about
+        //    what is watched: alice and charlie by address, dex_pool by its program, and not bob.
+        let is_about_accounts = |m: &&serde_json::Value| {
+            m["method"] == "accountNotification" || m["method"] == "programNotification"
+        };
+        assert_eq!(messages.iter().find(is_about_accounts), None);
+        assert_eq!(HashSet::from_iter(prepared.watched), HashSet::from([alice, charlie, dex_pool]));
 
-        // 7. accountNotification for watched non-fast-path charlie (StateDb fallback)
-        let charlie_acct_msg = messages
-            .iter()
-            .find(|m| {
-                m["method"] == "accountNotification"
-                    && m["params"]["subscription"] == acct_charlie_sub
-            })
-            .expect("missing charlie accountNotification");
-        assert_eq!(
-            charlie_acct_msg["params"]["result"]["value"]["lamports"],
-            3_000_000
-        );
+        assert!(hub.stats().notifications_sent >= 2);
+    }
 
-        // 8. programNotification for dex_pool owned by watched dex_prog
-        let dex_prog_msg = messages
-            .iter()
-            .find(|m| {
-                m["method"] == "programNotification" && m["params"]["subscription"] == prog_dex_sub
-            })
-            .expect("missing dex programNotification");
-        assert_eq!(
-            dex_prog_msg["params"]["result"]["value"]["pubkey"],
-            encode_pubkey(&dex_pool)
-        );
-        assert_eq!(
-            dex_prog_msg["params"]["result"]["value"]["account"]["lamports"],
-            2_500_000
-        );
+    /// The engine answers with a value of its own slot. It can be behind the block, and it can be wrong as long
+    /// as its bank hash is not checked.
+    #[tokio::test]
+    async fn the_engine_is_asked_until_it_has_the_block_and_believed_only_if_it_was_checked() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::collections::VecDeque;
 
-        assert!(hub.stats().notifications_sent >= 5);
+        type Answers = Arc<Mutex<VecDeque<(u64, bool)>>>;
+        async fn answer(State(answers): State<Answers>, body: String) -> Json<serde_json::Value> {
+            let (slot, checked) = answers.lock().unwrap().pop_front().unwrap();
+            let accounts: Vec<serde_json::Value> = body
+                .lines()
+                .enumerate()
+                .map(|(i, _)| {
+                    let account = serde_json::json!({
+                        "lamports": slot * 10 + i as u64,
+                        "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
+                        "executable": false,
+                        "dataBase64": "",
+                    });
+                    // It is not sure of the second one.
+                    serde_json::json!({ "slot": slot, "known": true, "sure": i != 1, "account": account })
+                })
+                .collect();
+            Json(serde_json::json!({ "slot": slot, "bankHashVerified": checked, "accounts": accounts }))
+        }
+
+        let answers = Answers::default();
+        let app = Router::new().route("/", post(answer)).with_state(Arc::clone(&answers));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (client, keys) = (reqwest::Client::new(), [[1u8; 32], [2; 32], [3; 32]]);
+        let ask = |next: Vec<(u64, bool)>| {
+            answers.lock().unwrap().extend(next);
+            async {
+                let values = written_by(&client, &url, "", 701, &keys).await;
+                let left = std::mem::take(&mut *answers.lock().unwrap()).len();
+                let values: Vec<_> = values
+                    .into_iter()
+                    .map(|(key, slot, row)| (key[0], slot, row.unwrap().lamports))
+                    .collect();
+                (values, left)
+            }
+        };
+
+        assert_eq!(ask(vec![(702, true)]).await, (vec![(1, 702, 7_020), (3, 702, 7_022)], 0));
+        assert_eq!(ask(vec![(700, true), (701, true)]).await, (vec![(1, 701, 7_010), (3, 701, 7_012)], 0));
+        assert_eq!(ask(vec![(701, false)]).await, (vec![], 0));
+        // It does not get any further.
+        assert_eq!(ask(vec![(700, true); 5]).await, (vec![], 1));
     }
 
     fn build_tx_with_cu_price(

@@ -1606,6 +1606,8 @@ pub struct LayerReport {
     pub accounts: usize,
     /// Accounts whose value was new.
     pub changed: usize,
+    /// All accounts whose rows were written, so everything that has changed is in it.
+    pub news: Vec<Key>,
     /// Accounts that are closed because the layer does not list them any more.
     pub closed: usize,
     /// Changed accounts that no recorded block between the two layers had named, if that could be told.
@@ -5611,7 +5613,7 @@ impl StateDb {
         drop(last);
         // Before the rows: whoever finds one of them after a crash must know that a layer has listed it.
         self.keep_layer_keys(layer.base, layer.slot, &new_keys)?;
-        self.write_out_layer(changed)?;
+        report.news = self.write_out_layer(changed)?;
         self.forget_layer_keys(Some(layer.base))?;
         *self.exact.last.lock() = LastLayer {
             base: layer.base,
@@ -5685,18 +5687,19 @@ impl StateDb {
     }
 
     /// Writes the rows of the layer that is in front of the stored ones, and then takes it away. `changed`
-    /// are the accounts whose stored rows are not up to date, `None` if that is not known.
-    fn write_out_layer(&self, changed: Option<Vec<Key>>) -> Result<()> {
+    /// are the accounts whose stored rows are not up to date, `None` if that is not known. Returns those that
+    /// were written.
+    fn write_out_layer(&self, changed: Option<Vec<Key>>) -> Result<Vec<Key>> {
         let mut view = View::clone(&self.exact.view.load());
         let Some(layer) = view.layer.take() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let source = RowSource::Layer {
             slot: layer.slot,
             first: view.first,
         };
         let mut tables: Vec<Key> = Vec::new();
-        layer_pool().install(|| -> Result<()> {
+        let written = layer_pool().install(|| -> Result<Vec<Key>> {
             let mut keys = changed.unwrap_or_else(|| layer.keys().copied().collect());
             // Neighbours lie in the same blocks of the database.
             keys.par_sort_unstable();
@@ -5710,7 +5713,7 @@ impl StateDb {
                 let new = rows.iter().filter(|(_, account)| account.owner == ALT_PROGRAM_ID);
                 tables.extend(new.map(|(key, _)| *key));
             }
-            Ok(())
+            Ok(keys)
         })?;
         // Transactions that waited for one of these address tables get their accounts indexed.
         for part in tables.chunks(64) {
@@ -5719,7 +5722,8 @@ impl StateDb {
         self.save_view(&view)?;
         self.exact.view.store(Arc::new(view));
         self.exact.index_epoch.fetch_add(1, Ordering::SeqCst);
-        self.exact.touch.forget(layer.slot, || self.stored_touches(layer.slot + 1))
+        self.exact.touch.forget(layer.slot, || self.stored_touches(layer.slot + 1))?;
+        Ok(written)
     }
 
     fn show_view(&self, view: View) {

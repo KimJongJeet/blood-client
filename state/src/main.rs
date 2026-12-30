@@ -370,7 +370,7 @@ async fn async_main() -> Result<()> {
 
     // Puts the newest incremental snapshots of the peers on top, again and again, so the accounts stay exact.
     let heal_handle = heal::HealConfig::from_env(&db, &prophet_snapshot_config)
-        .map(|config| tokio::spawn(heal::run(Arc::clone(&db), config)));
+        .map(|config| tokio::spawn(heal::run(Arc::clone(&db), Arc::clone(&hub), config)));
 
     // Zero-RPC Prophet ChaCha20 epoch leader schedule engine + live self-auditor + BSCH v1 pusher.
     let prophet_handle = tokio::spawn(run_prophet_loop(
