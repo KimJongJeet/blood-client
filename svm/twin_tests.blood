@@ -207,6 +207,33 @@ test "blocks that the node still has to dig are waited for, and nothing that hap
     assert l.fill.fine == 5 && l.fill.shaky + l.fill.unknown == 0 && l.bank.store.sure(who(2)) && l.market.coins[coin].followed
 }
 
+test "a block that was missing does not run on what the server knew after it" {
+    let (f, l) = begun()?
+    // Wallet 4 gets its money in the first of two blocks that are missing, and spends some of it in the second one. Wallet 6 comes only after them.
+    f.sends(who(1), who(4), 10 * SOL, 2, false)
+    let _ = f.shut()
+    f.sends(who(4), who(2), SOL, 3, false)
+    let _ = f.shut()
+    f.sends(who(4), who(6), SOL, 4, false)
+    f.lost = 102
+    l.receive(f.shut())
+    // Before they come the server goes over to a snapshot from behind them, and whoever the last block names is read from that one.
+    f.at = 103
+    for _ in 0..FILL_TRIES { l.fill.pause = 0; f.serves(mut l, false) }
+    assert l.fill.at == 101 && l.bank.store.sure(who(4)) && l.bank.store.balance(who(4)) == f.has(103, who(4))
+    f.lost = 0
+    l.fill.pause = 0
+    f.serves(mut l, false)
+    // Nobody can say what wallet 4 had in the first one. Whoever dealt with it is in doubt, and nothing that comes out of this is called certain.
+    assert l.fill.at == 104 && !l.bank.store.sure(who(4)) && !l.bank.store.sure(who(1)) && l.fill.shaky == 3
+    // The next snapshot brings all of them back.
+    f.at = 104
+    f.sends(who(3), who(7), SOL, 5, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    for one in 1u8..=7 { assert one == 5 || l.bank.store.sure(who(one)) && l.bank.store.balance(who(one)) == f.has(105, who(one)) }
+}
+
 test "blocks that nobody has are given up after a while, and the engine begins behind them" {
     let (f, l) = begun()?
     for mark in 2u8..4 { f.sends(who(1), who(2), SOL, mark, false); let _ = f.shut() }

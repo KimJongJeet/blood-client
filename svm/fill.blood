@@ -1294,6 +1294,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     for one in keys {
         if one == INSTRUCTIONS || one.native() { continue }
         let place = l.bank.store.place(one)
+        if l.bank.store.ahead(place, l.market.slot) { l.bank.store.spoil(one) }
         if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place])) { certain = false }
         if sure && (!certain && !l.bank.store.firm(one) || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one) }
         if !want_coin && l.cares_coin(one) { want_coin = true }

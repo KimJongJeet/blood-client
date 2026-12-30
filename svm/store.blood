@@ -232,6 +232,10 @@ pub fn Store.touched(s: Store, key: Key) -> u64 {
     if place == NO_PLACE { 0 } else { s.kept[place].touched }
 }
 
+/// Whether what we have of the account at `place` is from the end of block `slot` or from later on. A block that was missing may name an account that one
+/// behind it has asked for in the meantime. What the server said then is right for that one, but nobody knows how the account was in this block.
+fn Store.ahead(s: Store, place: u64, slot: u64) -> bool { place != NO_PLACE && s.kept[place].proven >= slot }
+
 /// Whether the chain itself has said that there is no such account, and nobody has written to it since.
 pub fn Store.gone(s: Store, key: Key) -> bool {
     let place = s.place(key)
