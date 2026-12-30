@@ -7,7 +7,7 @@ const NAME: &str = "snapshot-300000500-Hash.tar.zst";
 
 fn quick() -> Patience {
     Patience {
-        stall: Duration::from_millis(400),
+        stall: Duration::from_millis(1_500),
         window: Duration::from_secs(60),
         least: 0,
         first_wait: Duration::from_millis(5),
@@ -160,7 +160,7 @@ async fn a_peer_that_only_trickles_is_left_for_another_one() {
     let same = Peer::start(Archive::new(NAME, bytes.clone())).await;
     let dir = tempdir().unwrap();
     let patience = Patience {
-        window: Duration::from_millis(50),
+        window: Duration::from_millis(500),
         least: 500_000,
         ..quick()
     };
@@ -299,7 +299,7 @@ fn quick_watch() -> Watch {
         tick: Duration::from_millis(5),
         appear: Duration::from_secs(5),
         settle: Duration::from_millis(50),
-        silence: Duration::from_millis(500),
+        silence: Duration::from_secs(2),
     }
 }
 

@@ -271,6 +271,7 @@ mod tests {
     use super::*;
     use crate::db::{result_tests::record, SlotState};
     use crate::events::{GrpcStreamEvent, SubscriptionHub};
+    use crate::patience::until;
     use crate::types::SYSTEM_PROGRAM_ID;
     use axum::body::Body;
     use axum::extract::{Query, State};
@@ -356,18 +357,20 @@ mod tests {
             sleep(Duration::from_millis(5)).await;
         }
 
+        let (found, mut blocks) = tokio::sync::mpsc::channel(64);
         let mut replay =
-            Replay::new(Arc::clone(&db), &url, KEY.to_string(), missed, Box::new(leader_of)).unwrap();
+            Replay::new(Arc::clone(&db), &url, KEY.to_string(), found, Box::new(leader_of)).unwrap();
         replay.look_every = Duration::ZERO;
         for _ in 0..rounds {
             replay.round().await;
-            // The committer has everything as soon as nothing waits for it and it takes no block any more.
-            while replay.committer.capacity() < replay.committer.max_capacity() {
-                sleep(Duration::from_millis(5)).await;
+            // The next round begins when everything that this one has found is recorded.
+            while let Ok(block) = blocks.try_recv() {
+                let slot = block.slot;
+                missed.send(block).await.unwrap();
+                until("the block is recorded", || db.chain_block(slot).unwrap().is_some()).await;
             }
-            sleep(Duration::from_millis(50)).await;
         }
-        drop((live, replay));
+        drop((live, missed, replay));
         committer.await.unwrap();
         server.abort();
         if !file.is_empty() {

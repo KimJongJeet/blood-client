@@ -389,12 +389,10 @@ mod tests {
     use axum::response::{IntoResponse, Redirect};
     use axum::Router;
     use serde_json::{json, Value};
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
     use tempfile::{tempdir, TempDir};
 
     const SLOT: u64 = 487_790_400;
-    const PIECE: usize = 64 << 10;
 
     /// An archive with this status cache behind its bank, and 16 MB of accounts that do not compress.
     fn archive(slot: u64, status_cache: &[u8]) -> Bytes {
@@ -423,11 +421,12 @@ mod tests {
     }
 
     /// What a peer has, the newest last, and what it has handed out.
-    #[derive(Debug, Default)]
+    #[derive(Default)]
     struct Served {
         archives: Mutex<Vec<(u64, Bytes)>>,
         downloads: Mutex<Vec<u64>>,
-        pieces: AtomicUsize,
+        /// So many bytes of an archive come, and whoever wants the rest waits for good.
+        only: OnceLock<usize>,
     }
 
     impl Served {
@@ -458,11 +457,14 @@ mod tests {
                 if method == Method::GET {
                     peer.downloads.lock().unwrap().push(slot);
                 }
-                let pieces = (0..archive.len().div_ceil(PIECE)).map(move |n| {
-                    peer.pieces.fetch_add(1, Ordering::Relaxed);
-                    Ok::<_, io::Error>(archive.slice(n * PIECE..archive.len().min((n + 1) * PIECE)))
-                });
-                Body::from_stream(stream::iter(pieces)).into_response()
+                let only = *peer.only.get().unwrap_or(&archive.len());
+                let rest = if only < archive.len() {
+                    stream::pending().left_stream()
+                } else {
+                    stream::empty().right_stream()
+                };
+                let some = stream::iter([Ok::<_, io::Error>(archive.slice(..only))]);
+                Body::from_stream(some.chain(rest)).into_response()
             }
         };
         let router = Router::new().fallback(serve);
@@ -512,15 +514,13 @@ mod tests {
         let failed = learner.hub.subscribe_signature(client, signature(SLOT + 7, 1)).unwrap();
         learner.hub.subscribe_signature(client, signature(SLOT + 301, 0)).unwrap();
 
+        // Most of the archive are accounts, and nobody waits for them.
+        served.only.set(archive.len() / 2).unwrap();
         learner.round().await.unwrap();
         assert!(!known(&learner, SLOT + 7));
         assert_eq!(learner.db.blocks_without_results(600).unwrap()[6].told_by, ["127.0.0.1"]);
         assert!(messages.try_recv().is_err());
-        // Most of the archive are accounts, and they stayed where they are.
-        let pieces = archive.len().div_ceil(PIECE);
-        assert!(served.pieces.load(Ordering::Relaxed) < pieces * 2 / 3, "{served:?} of {pieces}");
-        // This archive has nothing new any more. The pieces do not tell that: the peer may still be sending some
-        // that nobody takes.
+        // This archive has nothing new any more.
         learner.round().await.unwrap();
         assert_eq!(served.downloads(), [SLOT + 300]);
 

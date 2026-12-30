@@ -9480,6 +9480,7 @@ mod tests {
     use super::*;
     use crate::solana::rent_sysvar;
     use crate::jito::JitoConfig;
+    use crate::patience::{until, Door, LONG};
     use crate::types::{StoredBlock, StoredTx};
     use axum::extract::Path;
     use axum::routing::{get, post};
@@ -10855,11 +10856,11 @@ mod tests {
     #[tokio::test]
     async fn swr_cache_serves_stale_immediately_and_warm_refresher_populates() {
         let bh_version = Arc::new(AtomicUsize::new(1));
-        let bh_delay_ms = Arc::new(AtomicUsize::new(0));
+        let bh_door = Door::default();
         let live_hits = Arc::new(AtomicUsize::new(0));
 
         let v_bh = Arc::clone(&bh_version);
-        let d_bh = Arc::clone(&bh_delay_ms);
+        let d_bh = bh_door.clone();
         let c_live = Arc::clone(&live_hits);
 
         let router = Router::new()
@@ -10877,12 +10878,9 @@ mod tests {
                 "/blockhash",
                 get(move || {
                     let v = Arc::clone(&v_bh);
-                    let d = Arc::clone(&d_bh);
+                    let d = d_bh.clone();
                     async move {
-                        let delay = d.load(Ordering::SeqCst) as u64;
-                        if delay > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                        }
+                        d.pass().await;
                         let ver = v.load(Ordering::SeqCst) as u8;
                         Json(json!({
                             "slot": 400_000_100u64 + ver as u64,
@@ -10922,12 +10920,11 @@ mod tests {
 
         let (engine, db, _dir) = build_engine(format!("http://{addr}"), "k");
 
-        // 1. Wait ~220 ms with zero incoming RPC requests: proactive 150 ms warm refresher must populate all 3 caches.
-        tokio::time::sleep(Duration::from_millis(230)).await;
+        // 1. Nobody asks for anything: the refreshers fill all three caches by themselves.
+        let caches = [&engine.live_cache, &engine.blockhash_cache, &engine.fees_cache];
+        let is_filled = |slot: &Arc<SwrCacheSlot>| slot.entry.try_read().is_ok_and(|entry| entry.is_some());
+        until("the caches are filled", || caches.into_iter().all(is_filled)).await;
         assert!(live_hits.load(Ordering::SeqCst) >= 1);
-        assert!(engine.live_cache.entry.read().await.is_some());
-        assert!(engine.blockhash_cache.entry.read().await.is_some());
-        assert!(engine.fees_cache.entry.read().await.is_some());
 
         // 2. getSlot must take max(cached_node_slot, db.indexed_slot()) to reflect live BTAP tip immediately.
         let blk = StoredBlock {
@@ -10945,10 +10942,10 @@ mod tests {
             read_response_json(engine.handle_post(&headers, slot_req).await).await;
         assert_eq!(slot_res["result"], 400_000_999u64);
 
-        // 3. Inject an expired-but-within-SWR (1 s old) blockhash entry while node has 250 ms delay:
-        //    `cached_blockhash()` must return the SWR value IMMEDIATELY (< 50 ms) without blocking!
+        // 3. Inject an expired-but-within-SWR (1 s old) blockhash entry while the node does not answer:
+        //    `cached_blockhash()` must return the SWR value without waiting for it!
+        let closed = bh_door.close().await;
         bh_version.store(2, Ordering::SeqCst);
-        bh_delay_ms.store(250, Ordering::SeqCst);
         {
             let past = Instant::now() - Duration::from_secs(1);
             let mut guard = engine.blockhash_cache.entry.write().await;
@@ -10968,13 +10965,13 @@ mod tests {
         let swr_elapsed = t0.elapsed();
         assert_eq!(swr_bh["blockhash"], encode_pubkey(&[1u8; 32]));
         assert!(
-            swr_elapsed < Duration::from_millis(80),
-            "SWR hit should return immediately, took {:?}",
+            swr_elapsed < NODE_HTTP_TIMEOUT / 2,
+            "SWR hit should not wait for the node, took {:?}",
             swr_elapsed
         );
 
         // 4. Critically stale (> 5 s) entry must await synchronous refresh and return updated version 2!
-        bh_delay_ms.store(10, Ordering::SeqCst);
+        drop(closed);
         {
             let critical_past = Instant::now() - Duration::from_secs(6);
             let mut guard = engine.blockhash_cache.entry.write().await;
@@ -11000,7 +10997,7 @@ mod tests {
         let quic_hits = Arc::new(AtomicUsize::new(0));
         let jito_hits = Arc::new(AtomicUsize::new(0));
         let quic_status = Arc::new(Mutex::new(StatusCode::OK));
-        let jito_delay_ms = Arc::new(AtomicUsize::new(220));
+        let jito_door = Door::default();
         let jito_status = Arc::new(Mutex::new(StatusCode::OK));
 
         // Mock Blood Node `/send`
@@ -11026,19 +11023,16 @@ mod tests {
 
         // Mock Jito Block Engine `/api/v1/transactions`
         let j_hits = Arc::clone(&jito_hits);
-        let j_delay = Arc::clone(&jito_delay_ms);
+        let j_door = jito_door.clone();
         let j_st = Arc::clone(&jito_status);
         let jito_router = Router::new().route(
             "/api/v1/transactions",
             post(move || {
                 let hits = Arc::clone(&j_hits);
-                let delay = Arc::clone(&j_delay);
+                let door = j_door.clone();
                 let st = Arc::clone(&j_st);
                 async move {
-                    let ms = delay.load(Ordering::SeqCst) as u64;
-                    if ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                    }
+                    door.pass().await;
                     hits.fetch_add(1, Ordering::SeqCst);
                     let code = *st.lock().unwrap();
                     if code.is_success() {
@@ -11066,6 +11060,8 @@ mod tests {
         let jito = Arc::new(
             JitoRelay::new(JitoConfig {
                 regions: vec![format!("http://{jito_addr}")],
+                request_timeout: LONG,
+                write_timeout: LONG,
                 ..JitoConfig::default()
             })
             .unwrap(),
@@ -11073,7 +11069,7 @@ mod tests {
         let schedule = Arc::new(ScheduleManager::new());
         let engine = RpcEngine::new(
             Arc::clone(&db),
-            jito,
+            Arc::clone(&jito),
             schedule,
             format!("http://{node_addr}"),
             String::new(),
@@ -11086,7 +11082,8 @@ mod tests {
             build_tx_with_keys(true, 0x7A, &[payer, JITO_TIP_PUBKEYS[0], SYSTEM_PROGRAM_ID]);
         let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&wire);
 
-        // 1. Auto-tip triggers dual-rail; fast Blood QUIC wins first-ACK in < 120 ms while slow 220 ms Jito completes detached.
+        // 1. Auto-tip triggers dual-rail; fast Blood QUIC wins first-ACK while slow Jito completes detached.
+        let closed = jito_door.close().await;
         let req = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -11094,18 +11091,14 @@ mod tests {
             "params": [&tx_b64, { "encoding": "base64", "skipPreflight": true }]
         }))
         .unwrap();
-        let t0 = Instant::now();
         let (status, resp_headers, body) =
             read_response_json(engine.handle_post(&headers, Bytes::from(req.clone())).await).await;
-        let elapsed = t0.elapsed();
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resp_headers.get("x-blood-source").unwrap(), "blood-quic");
         assert_eq!(body["result"], expected_sig);
-        assert!(
-            elapsed < Duration::from_millis(150),
-            "first-ACK should not wait for 220 ms slower rail; took {:?}",
-            elapsed
-        );
+        // The slower rail has neither answered nor run out of its time: nobody has waited for it.
+        assert_eq!(jito_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(jito.status().regions[0].requests_err, 0);
         // Verify x-blood-latency-ms stack-buffer header parses as a valid f64.
         let lat_hdr = resp_headers
             .get("x-blood-latency-ms")
@@ -11114,14 +11107,14 @@ mod tests {
             .unwrap();
         assert!(lat_hdr.parse::<f64>().is_ok(), "invalid latency header: {lat_hdr}");
 
-        // Wait for detached Jito rail to finish in the background.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The detached Jito rail finishes in the background.
+        drop(closed);
+        until("Jito is answered", || jito.status().regions[0].requests_ok == 1).await;
         assert_eq!(quic_hits.load(Ordering::SeqCst), 1);
         assert_eq!(jito_hits.load(Ordering::SeqCst), 1);
 
         // 2. When Blood QUIC fails and Jito succeeds -> succeeds via `blood-jito`.
         *quic_status.lock().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
-        jito_delay_ms.store(0, Ordering::SeqCst);
         let (_, hdr2, body2) =
             read_response_json(engine.handle_post(&headers, Bytes::from(req.clone())).await).await;
         assert_eq!(hdr2.get("x-blood-source").unwrap(), "blood-jito");

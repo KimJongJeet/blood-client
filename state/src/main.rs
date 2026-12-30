@@ -15,6 +15,8 @@ mod http;
 mod jito;
 mod lattice;
 mod manifest;
+#[cfg(test)]
+mod patience;
 mod proof;
 mod rpc;
 mod schedule;

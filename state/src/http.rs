@@ -4627,6 +4627,7 @@ mod tests {
     use crate::ws::tests::RawWsClient;
     use crate::rpc::exact::tests::{block, complete_snapshot, snapshot};
     use crate::jito::{JitoConfig, JITO_BUNDLE_ID_HEADER};
+    use crate::patience::{until, LONG};
     use crate::types::{StoredBlock, StoredTx};
     use axum::http::header::{HeaderName, HeaderValue};
     use tempfile::tempdir;
@@ -5781,7 +5782,7 @@ mod tests {
             let mut tmp = [0u8; 256];
             loop {
                 let n = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
+                    LONG,
                     stream.read(&mut tmp),
                 )
                 .await
@@ -5807,16 +5808,7 @@ mod tests {
 
             // Drop the socket and confirm hub unregisters cleanly.
             drop(stream);
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                loop {
-                    if state.hub.stats().clients == 0 {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("WS client must unregister cleanly after disconnect");
+            until("the client is unregistered", || state.hub.stats().clients == 0).await;
         }
     }
 
@@ -6196,7 +6188,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             std::fs::set_permissions(&mock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             let slow_path = dir.path().join("slow-svm");
-            let slow_script = "#!/bin/sh\nsleep 1\nprintf '{\"ok\":true}\\n'\n";
+            let slow_script = "#!/bin/sh\nexec sleep 5\n";
             std::fs::write(&slow_path, slow_script).unwrap();
             std::fs::set_permissions(&slow_path, std::fs::Permissions::from_mode(0o755)).unwrap();
             (mock_path, slow_path)
@@ -6221,7 +6213,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let trace_rt = Arc::new(TracePhysicsRuntime::with_config(
             mock_svm_path.clone(),
             2,
-            Duration::from_millis(250),
+            LONG,
         ));
         let state = Arc::new(AppState {
             db: Arc::clone(&db),
@@ -6523,7 +6515,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             assert_eq!(j_replay["slotPhysics"]["slot"], 800_000_005u64);
             assert_eq!(j_replay["programDataLoaded"], 1);
 
-            // Slow binary (> 120ms timeout) -> 504 Gateway Timeout graceful JSON!
+            // Slow binary (> 1 s timeout) -> 504 Gateway Timeout graceful JSON!
             let slow_state = Arc::new(AppState {
                 db: Arc::clone(&db),
                 hub: Arc::clone(&hub),
@@ -6540,7 +6532,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                     2,
                     0, // zero queue depth -> 3rd simultaneous call hits 429 queue full
                     Duration::from_millis(50),
-                    Duration::from_millis(120),
+                    Duration::from_secs(1),
                 )),
             });
             let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6592,7 +6584,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             trace: Arc::new(TracePhysicsRuntime::with_config(
                 PathBuf::from("/nonexistent/bloodclient/svm"),
                 2,
-                Duration::from_millis(250),
+                LONG,
             )),
         });
         let miss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6874,15 +6866,16 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         }
         let _asleep = sockets.pop().unwrap();
         let mut awake = sockets.pop().unwrap();
+        let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = Arc::clone(&read);
         let reader = tokio::spawn(async move {
-            let mut messages = 0;
-            while let Some((opcode, _)) = awake.recv_frame().await {
-                messages += u32::from(opcode == 1);
-                if messages == 30 {
-                    return true;
+            while let Some((opcode, payload)) = awake.recv_frame().await {
+                if opcode == 9 {
+                    // Whoever does not answer a ping is taken for one asleep, too.
+                    awake.send_frame(10, &payload).await;
                 }
+                count.fetch_add(u64::from(opcode == 1), Ordering::Relaxed);
             }
-            false
         });
         // Four megabytes with every change, more than the lines and all that may wait hold.
         for slot in 0..30 {
@@ -6895,16 +6888,10 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                 rent_epoch: 0,
                 data: vec![1; 3 << 20],
             }]);
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            until("whoever reads misses nothing", || read.load(Ordering::Relaxed) == slot + 1).await;
         }
-        assert!(reader.await.unwrap(), "whoever reads misses nothing");
-        for _ in 0..500 {
-            if state.hub.stats().clients == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the socket of the one asleep is still there");
+        until("the socket of the one asleep is gone", || state.hub.stats().clients == 1).await;
+        reader.abort();
     }
 
     /// Everybody has one long look at a time, whichever way the question comes in.
@@ -6925,7 +6912,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         // More than a quick look sees.
         let rows: Vec<_> = (1..=40).map(|n| ([n; 32], row.clone())).collect();
         snapshot(&state.db, 100, &rows);
-        let ask = |from: &'static str, get: bool| {
+        let ask = |from: &'static str, get: bool, limit: Duration| {
             let program = encode_pubkey(&program);
             let client = reqwest::Client::new();
             let request = if get {
@@ -6937,18 +6924,18 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             };
             let answer = request.header("x-blood-real-peer", from).send();
             async move {
-                let answer = tokio::time::timeout(Duration::from_millis(700), answer).await.ok()?;
+                let answer = tokio::time::timeout(limit, answer).await.ok()?;
                 let answer: Value = answer.unwrap().json().await.unwrap();
                 Some(answer["result"].as_array().unwrap_or_else(|| panic!("{answer}")).len())
             }
         };
         let turn = state.rpc.take_turn_for_tests("203.0.113.1".parse().unwrap()).await;
         for get in [false, true] {
-            assert_eq!(ask("203.0.113.1", get).await, None);
-            assert_eq!(ask("203.0.113.2", get).await, Some(40));
+            assert_eq!(ask("203.0.113.1", get, Duration::from_millis(700)).await, None);
+            assert_eq!(ask("203.0.113.2", get, LONG).await, Some(40));
         }
         drop(turn);
-        assert_eq!(ask("203.0.113.1", false).await, Some(40));
+        assert_eq!(ask("203.0.113.1", false, LONG).await, Some(40));
     }
 
     /// Whoever has more token accounts than fit in must not lose the ones with something in them.
@@ -8461,10 +8448,12 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
             snapshot_active: Arc::new(AtomicBool::new(false)),
             snapshot_config: SnapshotConfig::default(),
-            trace: Arc::new(TracePhysicsRuntime::with_config(
+            trace: Arc::new(TracePhysicsRuntime::with_full_config(
                 mock_svm_path,
                 2,
-                Duration::from_secs(2),
+                TRACE_MAX_QUEUE_DEPTH,
+                LONG,
+                LONG,
             )),
         });
         let router = build_router(Arc::clone(&state));

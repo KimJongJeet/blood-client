@@ -1607,7 +1607,7 @@ mod tests {
         let mut bench = bench(&[&peer]);
         bench.load_full(1_000, &[has(A, 1)]);
         peer.offer(1_000, 1_100, &[has(A, 2)]);
-        bench.healer.times.look = Duration::from_millis(200);
+        bench.healer.times.look = Duration::from_secs(60);
         bench.db.break_next_write_for_tests(crate::exact::Broken::Judge);
         let why = bench.round().await.unwrap_err();
         assert!(format!("{why:#}").contains("could not be written"), "{why:#}");
@@ -1615,7 +1615,8 @@ mod tests {
         // It is not downloaded again and again meanwhile.
         assert!(!bench.round().await.unwrap());
         assert_eq!(peer.asked().len(), 1);
-        sleep(Duration::from_millis(250)).await;
+        // A minute later.
+        bench.healer.store.leave_until = Some(Instant::now());
         bench.round().await.unwrap();
         assert_eq!(bench.exact(&[A]), (1_100, vec![Some(2)]));
         assert_eq!(bench.healer.store.failures, 0);
@@ -1663,7 +1664,7 @@ mod tests {
         peer.offer(1_000, 1_100, &[has(A, 2)]);
         peer.files.lock().unwrap().trickles = true;
         bench.healer.times.stall = Duration::from_millis(300);
-        let why = timeout(Duration::from_secs(5), bench.round()).await.expect("still loading");
+        let why = timeout(Duration::from_secs(60), bench.round()).await.expect("still loading");
         assert!(format!("{:#}", why.unwrap_err()).contains("bytes came in"));
         assert_eq!(bench.healer.peers[&peer.addr].failures, 1);
     }

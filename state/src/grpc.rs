@@ -1308,11 +1308,24 @@ mod tests {
     use super::*;
     use crate::events::{EarlyTxEvent, LiveAccountChange, LiveBlockEvent};
     use crate::jito::{JitoConfig, JitoRelay};
+    use crate::patience::LONG;
     use crate::schedule::ScheduleManager;
     use crate::types::{encode_pubkey, StoredBlock};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
+
+    /// A ping is answered after everything that was asked before it. So the filters of the stream are in place then.
+    async fn has_its_filters(
+        asks: &mpsc::Sender<SubscribeRequest>,
+        stream: &mut tonic::Streaming<SubscribeUpdate>,
+    ) {
+        let ping = Some(SubscribeRequestPing { id: 7 });
+        asks.send(SubscribeRequest { ping, ..SubscribeRequest::default() }).await.unwrap();
+        let answer = tokio::time::timeout(LONG, stream.next()).await.unwrap().unwrap().unwrap();
+        let pong = subscribe_update::UpdateOneof::Pong(SubscribeUpdatePong { id: 7 });
+        assert_eq!(answer.update_oneof, Some(pong));
+    }
 
     /// What the JSON-RPC does not know is an error here too: no slot in the place of a height, and
     /// no blockhash that there never was.
@@ -1559,8 +1572,7 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        // Give subscriber task 20 ms to apply subscription filters, then emit live events.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        has_its_filters(&sub_tx, &mut stream).await;
         assert_eq!(hub.watched().programs, HashSet::from([watched_owner]));
         hub.publish_early_slot(487_800_002, 487_800_001);
         hub.publish_block(
@@ -1590,7 +1602,7 @@ mod tests {
             logs: Vec::new(),
         };
 
-        let u1 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        let u1 = tokio::time::timeout(LONG, stream.next())
             .await
             .unwrap()
             .unwrap()
@@ -1607,7 +1619,7 @@ mod tests {
         let mut saw_acct = false;
         for _ in 0..3 {
             if let Ok(Some(Ok(u))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await
+                tokio::time::timeout(LONG, stream.next()).await
             {
                 if let Some(subscribe_update::UpdateOneof::Account(a)) = u.update_oneof {
                     assert_eq!(a.slot, 487_800_002);
@@ -1821,8 +1833,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err3.code(), tonic::Code::ResourceExhausted);
 
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-
         let tx_other = build_test_legacy_tx(0x01, payer, dest, other_prog);
         let tx_target = build_test_legacy_tx(0x02, payer, dest, target_prog);
 
@@ -1834,7 +1844,7 @@ mod tests {
         let batch2 = encode_bincode_entries(&[(9, [0x22; 32], vec![tx_other, tx_target.clone()])]);
         hub.publish_shred_entries(9002, 9001, 1, 1, 0b111, 3_000, 4_000, batch2.clone());
 
-        let m1_a = tokio::time::timeout(std::time::Duration::from_secs(2), stream1.next())
+        let m1_a = tokio::time::timeout(LONG, stream1.next())
             .await
             .unwrap()
             .unwrap()
@@ -1842,7 +1852,7 @@ mod tests {
         assert_eq!(m1_a.slot, 9001);
         assert_eq!(m1_a.entries, batch1);
 
-        let m1_b = tokio::time::timeout(std::time::Duration::from_secs(2), stream1.next())
+        let m1_b = tokio::time::timeout(LONG, stream1.next())
             .await
             .unwrap()
             .unwrap()
@@ -1851,7 +1861,7 @@ mod tests {
         assert_eq!(m1_b.entries, batch2);
 
         // stream2 MUST skip slot 9001 and receive only the filtered slot 9002 entry with tx_target!
-        let m2 = tokio::time::timeout(std::time::Duration::from_secs(2), stream2.next())
+        let m2 = tokio::time::timeout(LONG, stream2.next())
             .await
             .unwrap()
             .unwrap()
@@ -1924,7 +1934,8 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        has_its_filters(&sub_tx, &mut g_stream).await;
+        has_its_filters(&conf_tx, &mut g_conf_stream).await;
 
         // The account is new, and the engine was checked at the block before.
         crate::rpc::exact::tests::complete_snapshot(&db, 9000);
@@ -1946,7 +1957,7 @@ mod tests {
                 data: vec![9, 8, 7],
             }],
         });
-        let gu = tokio::time::timeout(std::time::Duration::from_secs(2), g_stream.next())
+        let gu = tokio::time::timeout(LONG, g_stream.next())
             .await
             .unwrap()
             .unwrap()
@@ -2055,7 +2066,7 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        has_its_filters(&sub_tx, &mut stream).await;
 
         let unexec_sig = [0x99u8; 64];
         hub.publish_early_batch(
@@ -2116,7 +2127,7 @@ mod tests {
             accounts: Vec::new(),
         });
 
-        let ok_upd = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        let ok_upd = tokio::time::timeout(LONG, stream.next())
             .await
             .unwrap()
             .unwrap()

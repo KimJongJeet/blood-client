@@ -2866,7 +2866,7 @@ mod tests {
         // Processed EARLY_SLOT WS notification and EARLY_SLOT gRPC event for slot 1004 arrive immediately!
         let mut saw_early_slot = false;
         for _ in 0..8 {
-            let raw = tokio::time::timeout(Duration::from_millis(200), ws_rx.recv())
+            let raw = tokio::time::timeout(crate::patience::LONG, ws_rx.recv())
                 .await
                 .expect("EARLY_SLOT notification should arrive immediately")
                 .expect("ws msg");
@@ -2880,7 +2880,7 @@ mod tests {
 
         let mut saw_early_slot_grpc = false;
         for _ in 0..8 {
-            let ev = tokio::time::timeout(Duration::from_millis(200), grpc_rx.recv())
+            let ev = tokio::time::timeout(crate::patience::LONG, grpc_rx.recv())
                 .await
                 .expect("EARLY_SLOT gRPC event should arrive immediately")
                 .expect("grpc msg");

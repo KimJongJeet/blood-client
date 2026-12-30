@@ -1059,8 +1059,8 @@ async fn regional_relay_races_local_jito_and_handles_429_cooldown() {
     let origin = spawn_mock_origin().await;
     let jito = spawn_mock_jito(1).await;
 
-    // Case A: Mock Amsterdam sleeps 150ms while mock local Jito replies in 1ms.
-    origin.state.set_delay_ms(150);
+    // Case A: Mock Amsterdam sleeps 2.5 s while mock local Jito replies in 1ms.
+    origin.state.set_delay_ms(2_500);
     let cfg = base_edge_config(&origin, Some(jito.base_url.clone())).await;
     let edge = spawn_edge(cfg).await;
 
@@ -1093,8 +1093,8 @@ async fn regional_relay_races_local_jito_and_handles_429_cooldown() {
     );
     assert_eq!(case_a.json["result"], JITO_TX_SIG);
     assert!(
-        case_a_elapsed < Duration::from_millis(140),
-        "expected local Jito to win well before 150ms origin sleep (took {:?})",
+        case_a_elapsed < Duration::from_secs(2),
+        "expected local Jito to win well before 2.5 s origin sleep (took {:?})",
         case_a_elapsed
     );
     assert!(jito.state.calls.load(Ordering::SeqCst) >= 1);
@@ -1104,7 +1104,7 @@ async fn regional_relay_races_local_jito_and_handles_429_cooldown() {
     // after so local Jito's 429 completes first and triggers cooldown while origin succeeds.
     jito.state.delay_ms.store(0, Ordering::SeqCst);
     jito.state.return_429.store(true, Ordering::SeqCst);
-    origin.state.set_delay_ms(40);
+    origin.state.set_delay_ms(400);
 
     let case_b = send_json_request(
         edge.client
@@ -1157,10 +1157,10 @@ async fn regional_relay_races_local_jito_and_handles_429_cooldown() {
     assert_eq!(bundle_cooldown.json["result"], ORIGIN_BUNDLE_ID);
     assert!(!bundle_cooldown.header("x-blood-write-ts").is_empty());
 
-    // C2: Fresh relay with healthy 1ms local Jito vs 150ms origin wins `sendBundle` via local Jito.
+    // C2: Fresh relay with healthy 1ms local Jito vs 2.5 s origin wins `sendBundle` via local Jito.
     jito.state.return_429.store(false, Ordering::SeqCst);
     jito.state.delay_ms.store(1, Ordering::SeqCst);
-    origin.state.set_delay_ms(150);
+    origin.state.set_delay_ms(2_500);
     let fresh_cfg = base_edge_config(&origin, Some(jito.base_url.clone())).await;
     let fresh_edge = spawn_edge(fresh_cfg).await;
 

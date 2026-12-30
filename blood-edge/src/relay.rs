@@ -1276,7 +1276,7 @@ mod tests {
         assert!(!relay.is_endpoint_in_cooldown(1));
         assert!(!relay.is_endpoint_in_cooldown(99));
 
-        relay.trigger_cooldown(0, 60);
+        relay.trigger_cooldown(0, 60_000);
         assert!(relay.is_endpoint_in_cooldown(0));
         assert!(!relay.is_endpoint_in_cooldown(1));
 
@@ -1284,7 +1284,9 @@ mod tests {
         assert_eq!(status["primary_in_cooldown"], Value::Bool(true));
         assert_eq!(status["secondary_in_cooldown"], Value::Bool(false));
 
-        tokio::time::sleep(Duration::from_millis(85)).await;
+        // One that is short from the beginning could be over before the test has looked.
+        relay.endpoints[0].cooldown_until_ms.store(relay.now_ms() + 20, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!relay.is_endpoint_in_cooldown(0));
     }
 
@@ -1336,7 +1338,7 @@ mod tests {
         let (origin_url, origin_requests) = spawn_mock_http_server(
             StatusCode::OK,
             r#"{"jsonrpc":"2.0","result":"OriginProphetSig111","id":1}"#,
-            Duration::from_millis(35),
+            Duration::from_millis(400),
         )
         .await;
 
@@ -1405,7 +1407,7 @@ mod tests {
         let (origin_url, _) = spawn_mock_http_server(
             StatusCode::OK,
             r#"{"jsonrpc":"2.0","result":"OriginSlowSig","id":3}"#,
-            Duration::from_millis(120),
+            Duration::from_millis(1_400),
         )
         .await;
 
@@ -1477,13 +1479,13 @@ mod tests {
         let (secondary_url, _) = spawn_mock_http_server(
             StatusCode::OK,
             r#"{"jsonrpc":"2.0","result":"bundleSecondaryWin","id":2}"#,
-            Duration::from_millis(15),
+            Duration::from_millis(400),
         )
         .await;
         let (origin_url, _) = spawn_mock_http_server(
             StatusCode::OK,
             r#"{"jsonrpc":"2.0","result":"bundleOriginSlow","id":2}"#,
-            Duration::from_millis(120),
+            Duration::from_millis(1_400),
         )
         .await;
 
@@ -1568,7 +1570,7 @@ mod tests {
         let (secondary_url, secondary_reqs) = spawn_mock_http_server(
             StatusCode::OK,
             r#"{"jsonrpc":"2.0","result":"SecondaryJitoBundleOnlySig","id":13}"#,
-            Duration::from_millis(20),
+            Duration::from_millis(400),
         )
         .await;
         let (origin_url, origin_reqs) = spawn_mock_http_server(

@@ -3700,8 +3700,8 @@ mod tests {
             Arc::clone(&shutdown),
         ));
 
-        // Wait up to 4 seconds for first cycle to compute, audit 5 turns, flip strict, and push BSCH.
-        for _ in 0..40 {
+        // Wait for first cycle to compute, audit 5 turns, flip strict, and push BSCH.
+        for _ in 0..300 {
             let st = manager.status();
             if st.strict && st.push_ok_count >= 1 {
                 break;
@@ -4031,7 +4031,7 @@ mod tests {
             SnapshotConfig::default(),
             Arc::clone(&shutdown),
         ));
-        for _ in 0..80 {
+        for _ in 0..300 {
             if frames.lock().unwrap().len() >= 3 {
                 break;
             }
@@ -4196,7 +4196,7 @@ mod tests {
             Arc::clone(&shutdown),
         ));
 
-        for _ in 0..40 {
+        for _ in 0..300 {
             if manager.bls_push_stats().push_ok_count >= 1 && manager.status().push_ok_count >= 1 {
                 break;
             }
@@ -4298,7 +4298,7 @@ mod tests {
             Arc::clone(&shutdown),
         ));
 
-        for _ in 0..30 {
+        for _ in 0..600 {
             if manager.bls_push_stats().push_ok_count >= 1 {
                 break;
             }

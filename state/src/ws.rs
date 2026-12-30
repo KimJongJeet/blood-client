@@ -1527,6 +1527,7 @@ pub(crate) mod tests {
         EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, MAX_SUBS_PER_CLIENT,
     };
     use crate::jito::{JitoConfig, JitoRelay};
+    use crate::patience::LONG;
     use crate::schedule::ScheduleManager;
     use crate::types::{
         encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx,
@@ -1601,7 +1602,7 @@ pub(crate) mod tests {
             }
         }
 
-        async fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
+        pub(crate) async fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
             let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
             let mut frame = Vec::with_capacity(14 + payload.len());
             frame.push(0x80 | (opcode & 0x0f));
@@ -1670,7 +1671,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn recv_json(&mut self) -> Value {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(LONG, async {
                 loop {
                     let (opcode, payload) = self
                         .recv_frame()
@@ -2308,7 +2309,7 @@ pub(crate) mod tests {
         client.send_close().await;
 
         // Wait briefly for RAII ClientGuard cleanup and verify zero leaked clients/subs.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(LONG, async {
             loop {
                 let st = hub.stats();
                 if st.clients == 0 && st.subscriptions == 0 {
@@ -2470,7 +2471,7 @@ pub(crate) mod tests {
 
         // Abruptly drop TCP stream without Close frame; RAII ClientGuard must clean up all 128 subs!
         drop(client);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(LONG, async {
             loop {
                 let st = hub.stats();
                 if st.clients == 0 && st.subscriptions == 0 {
@@ -2489,7 +2490,7 @@ pub(crate) mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), big_client.recv_frame()).await;
         drop(big_client);
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(LONG, async {
             loop {
                 if hub.stats().clients == 0 {
                     break;

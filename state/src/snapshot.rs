@@ -2649,6 +2649,7 @@ mod tests {
     use super::test_peer::{Archive, Peer, Trouble};
     use super::*;
     use crate::appendvec::encode_appendvec_record;
+    use crate::patience::until;
     use crate::types::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID};
     use axum::extract::State;
     use axum::http::{header, StatusCode as AxumStatus};
@@ -3601,7 +3602,7 @@ mod tests {
     fn quick_times() -> Times {
         Times {
             patience: fetch::Patience {
-                stall: Duration::from_millis(500),
+                stall: Duration::from_millis(1_500),
                 window: Duration::from_secs(60),
                 least: 0,
                 first_wait: Duration::from_millis(5),
@@ -3615,7 +3616,7 @@ mod tests {
                 tick: Duration::from_millis(5),
                 appear: Duration::from_millis(200),
                 settle: Duration::from_millis(50),
-                silence: Duration::from_millis(500),
+                silence: Duration::from_secs(2),
             },
             look: Duration::from_millis(5),
             first_retry: Duration::from_millis(10),
@@ -4339,9 +4340,8 @@ mod tests {
         let bootstrap = bench.bootstrap();
         let footing = Footing::of(&bench.db);
         let loading = tokio::spawn(async move { bootstrap.load_one(footing, true).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until("it has begun", || bench.active.load(Ordering::Acquire)).await;
         assert!(!loading.is_finished());
-        assert!(bench.active.load(Ordering::Acquire));
         let mut out = std::fs::OpenOptions::new().append(true).open(&part).unwrap();
         out.write_all(&bytes[bytes.len() / 2..]).unwrap();
         std::fs::rename(&part, &path).unwrap();

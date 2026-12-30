@@ -394,6 +394,7 @@ pub(super) mod tests {
     use super::*;
     use crate::db::result_tests;
     use crate::jito::{JitoConfig, JitoRelay};
+    use crate::patience::LONG;
     use crate::types::StoredBlock;
     use axum::body::Bytes;
     use axum::http::HeaderMap;
@@ -647,8 +648,12 @@ pub(super) mod tests {
         let page: Value = serde_json::from_slice(&page).unwrap();
         assert_eq!(page["value"], newest, "{page}");
         // The page for our own site is made anew several times a second.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let live = call(&engine, "blood_getLive", json!([])).await;
+        let limit = tokio::time::Instant::now() + LONG;
+        let mut live = call(&engine, "blood_getLive", json!([])).await;
+        while live["result"]["blockhash"] != hash(TIP) && tokio::time::Instant::now() < limit {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            live = call(&engine, "blood_getLive", json!([])).await;
+        }
         assert_eq!(live["result"]["blockhash"], hash(TIP));
         assert_eq!(live["result"]["lastValidBlockHeight"], 465_768_889 + 150);
 

@@ -1503,6 +1503,7 @@ impl StrTruncCompat for str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patience::{until, Door, LONG};
     use axum::extract::{Query, State};
     use axum::http::header::{HeaderName, HeaderValue as AxumHeaderValue};
     use axum::http::{HeaderMap, StatusCode as AxumStatusCode};
@@ -1703,6 +1704,13 @@ mod tests {
         assert_eq!(relay.select_attempt_order()[0], 0);
     }
 
+    /// A rest that is short from the beginning could be over before the test has looked.
+    fn ends_soon(relay: &JitoRelay) {
+        let soon = relay.now_ms() + 20;
+        relay.regions[0].cooldown_until_ms.store(soon, Ordering::Release);
+        relay.last_rate_limit_until_ms.store(soon, Ordering::Release);
+    }
+
     #[tokio::test]
     async fn proximity_recovery_after_short_cooldown_hits_amsterdam_again() {
         let (ams_url, ams_reqs) = spawn_mock_jito(
@@ -1720,8 +1728,6 @@ mod tests {
 
         let relay = JitoRelay::new(JitoConfig {
             regions: vec![ams_url.clone(), fra_url.clone()],
-            rate_limit_cooldown: Duration::from_millis(60),
-            error_cooldown: Duration::from_millis(60),
             ..JitoConfig::default()
         })
         .expect("relay init");
@@ -1735,14 +1741,15 @@ mod tests {
         assert_eq!(fra_reqs.lock().await.len(), 0);
 
         // 2. Cooldown Amsterdam -> falls back to Frankfurt.
-        relay.mark_cooldown(&relay.regions[0], Duration::from_millis(60));
+        relay.mark_cooldown(&relay.regions[0], LONG);
         let r3 = relay.send_bundle(&["AQID".to_string()], Some("base64")).await.unwrap();
         assert_eq!(r3.region, fra_url);
         assert_eq!(r3.attempts, 1);
         assert_eq!(fra_reqs.lock().await.len(), 1);
 
         // 3. Wait past cooldown -> Amsterdam automatically recovers as primary!
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        ends_soon(&relay);
+        until("Amsterdam has rested", || relay.region_cooldown_remaining_ms(0) == 0).await;
         let r4 = relay.send_bundle(&["AQID".to_string()], Some("base64")).await.unwrap();
         assert_eq!(r4.region, ams_url);
         assert_eq!(r4.attempts, 1);
@@ -1969,47 +1976,27 @@ mod tests {
         assert!(relay.get_inflight_bundle_statuses(&[]).await.is_err());
     }
 
+    /// Answers when the door is open, and counts its answers.
     async fn spawn_delayed_mock_jito(
         status: AxumStatusCode,
         response: Value,
-        delay: Duration,
+        door: &Door,
     ) -> (String, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = Arc::clone(&hits);
-        let resp_bundles = response.clone();
+        let answer = {
+            let (h, door) = (Arc::clone(&hits), door.clone());
+            move || {
+                let (h, door, resp) = (Arc::clone(&h), door.clone(), response.clone());
+                async move {
+                    door.pass().await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (status, Json(resp))
+                }
+            }
+        };
         let router = Router::new()
-            .route(
-                BUNDLES_PATH,
-                post(move || {
-                    let h = Arc::clone(&hits_clone);
-                    let resp = resp_bundles.clone();
-                    async move {
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        h.fetch_add(1, Ordering::SeqCst);
-                        (status, Json(resp))
-                    }
-                }),
-            )
-            .route(
-                TRANSACTIONS_PATH,
-                post({
-                    let h = Arc::clone(&hits);
-                    let resp = response.clone();
-                    move || {
-                        let h = Arc::clone(&h);
-                        let resp = resp.clone();
-                        async move {
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
-                            h.fetch_add(1, Ordering::SeqCst);
-                            (status, Json(resp))
-                        }
-                    }
-                }),
-            );
+            .route(BUNDLES_PATH, post(answer.clone()))
+            .route(TRANSACTIONS_PATH, post(answer));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -2047,43 +2034,43 @@ mod tests {
 
     #[tokio::test]
     async fn send_parallel_dual_wins_first_ok_detaches_slower_and_enforces_rate_limit_guard() {
-        // 1. Primary is slow (220 ms), secondary is fast (0 ms) -> secondary wins immediately and primary finishes detached.
+        // 1. Primary is slow, secondary is fast -> secondary wins immediately and primary finishes detached.
+        let (at_once, slow) = (Door::default(), Door::default());
         let (slow_url, slow_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"slow-bundle","id":1}),
-            Duration::from_millis(220),
+            &slow,
         )
         .await;
         let (fast_url, fast_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"fast-bundle","id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
 
         let relay = JitoRelay::new(JitoConfig {
             regions: vec![slow_url.clone(), fast_url.clone()],
+            write_timeout: DEFAULT_REQUEST_TIMEOUT,
             ..JitoConfig::default()
         })
         .unwrap();
         assert!(relay.dual_region_active());
 
-        let t0 = Instant::now();
+        let closed = slow.close().await;
         let res = relay
             .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
             .await
             .expect("parallel dual should succeed via fast secondary");
-        let elapsed = t0.elapsed();
         assert_eq!(res.result, "fast-bundle");
         assert_eq!(res.region, fast_url);
-        assert!(
-            elapsed < Duration::from_millis(150),
-            "parallel dual must return on first 200 OK without waiting 220ms; took {:?}",
-            elapsed
-        );
+        // The slow one has neither answered nor run out of its time: nobody has waited for it.
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(relay.status().regions[0].requests_err, 0);
 
-        // Wait for detached slower region to complete cleanly in the background.
-        tokio::time::sleep(Duration::from_millis(280)).await;
+        // The slower region completes cleanly in the background.
+        drop(closed);
+        until("the slow region is answered", || relay.status().regions[0].requests_ok == 1).await;
         assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
         assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
 
@@ -2092,18 +2079,19 @@ mod tests {
         let (auth_r1, auth_r1_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"auth-primary","id":1}),
-            Duration::from_millis(180),
+            &slow,
         )
         .await;
         let (auth_r2, auth_r2_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"auth-secondary","id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
         let auth_relay = JitoRelay::new(JitoConfig {
             regions: vec![auth_r1.clone(), auth_r2.clone()],
             uuid: Some("global-uuid-token".to_string()),
+            write_timeout: DEFAULT_REQUEST_TIMEOUT,
             ..JitoConfig::default()
         })
         .unwrap();
@@ -2111,26 +2099,25 @@ mod tests {
         assert!(!auth_relay.is_rate_limit_guard_active());
         assert!(auth_relay.dual_region_active());
 
-        let auth_t0 = Instant::now();
+        let closed = slow.close().await;
         let auth_res = auth_relay
             .send_transaction_parallel_dual("AQID", Some("base64"), false, None)
             .await
             .expect("authenticated dual-region race should succeed via fast secondary");
         assert_eq!(auth_res.result, "auth-secondary");
         assert_eq!(auth_res.region, auth_r2);
-        assert!(
-            auth_t0.elapsed() < Duration::from_millis(140),
-            "authenticated dual-region race must not wait for 180ms primary"
-        );
-        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert_eq!(auth_r1_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(auth_relay.status().regions[0].requests_err, 0);
+        drop(closed);
+        until("the primary is answered", || auth_relay.status().regions[0].requests_ok == 1).await;
         assert_eq!(auth_r1_hits.load(Ordering::SeqCst), 1);
         assert_eq!(auth_r2_hits.load(Ordering::SeqCst), 1);
 
         // When one region of an authenticated 2-region relay enters cooldown, dual-region pauses cleanly.
-        auth_relay.mark_cooldown(&auth_relay.regions[0], Duration::from_millis(100));
+        auth_relay.mark_cooldown(&auth_relay.regions[0], LONG);
         assert!(!auth_relay.dual_region_active());
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(auth_relay.dual_region_active());
+        ends_soon(&auth_relay);
+        until("both regions are raced again", || auth_relay.dual_region_active()).await;
 
         // 3. Adaptive guard on HTTP 429 (including authenticated relays): first dual call fails
         //    over to healthy peer and activates rate-limit guard so subsequent call degrades to
@@ -2138,26 +2125,26 @@ mod tests {
         let (rl_url, _) = spawn_delayed_mock_jito(
             AxumStatusCode::TOO_MANY_REQUESTS,
             json!({"jsonrpc":"2.0","error":{"code":-32097,"message":"Rate limit exceeded"},"id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
         let (ok2_url, ok2_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"ok-region-2","id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
         let (ok3_url, ok3_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"ok-region-3","id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
 
         let rl_relay = JitoRelay::new(JitoConfig {
             regions: vec![rl_url, ok2_url.clone(), ok3_url],
             uuid: Some("prod-auth-uuid".to_string()),
-            rate_limit_cooldown: Duration::from_secs(5),
+            rate_limit_cooldown: LONG,
             ..JitoConfig::default()
         })
         .unwrap();
@@ -2169,9 +2156,8 @@ mod tests {
             .await
             .expect("healthy region 2 should win while region 1 returns 429");
         assert_eq!(r_first.region, ok2_url);
-        // Wait briefly for region 1's 429 task if it was racing concurrently.
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(rl_relay.is_rate_limit_guard_active());
+        // Region 1's 429 may still be on its way.
+        until("the 429 is noted", || rl_relay.is_rate_limit_guard_active()).await;
         assert!(!rl_relay.dual_region_active());
 
         // Next call must degrade to 1-region (hits only ok2, NOT ok3 even though ok3 is healthy!).
@@ -2184,16 +2170,17 @@ mod tests {
         assert_eq!(ok2_hits.load(Ordering::SeqCst), 2);
         assert_eq!(ok3_hits.load(Ordering::SeqCst), 0);
 
-        // 4. Write timeout enforcement: write call times out quickly using `write_timeout` (not 10s).
+        // 4. Write timeout enforcement: write call times out quickly using `write_timeout` (not `request_timeout`).
         let (hang_url, _) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"too-late","id":1}),
-            Duration::from_millis(600),
+            &slow,
         )
         .await;
+        let _closed = slow.close().await;
         let fast_to_relay = JitoRelay::new(JitoConfig {
             regions: vec![hang_url],
-            request_timeout: Duration::from_secs(10),
+            request_timeout: LONG,
             write_timeout: Duration::from_millis(120),
             ..JitoConfig::default()
         })
@@ -2204,7 +2191,7 @@ mod tests {
             .await;
         assert!(err.is_err());
         assert!(
-            t_to.elapsed() < Duration::from_millis(400),
+            t_to.elapsed() < LONG / 2,
             "write timeout should cut off promptly, took {:?}",
             t_to.elapsed()
         );
@@ -2212,29 +2199,30 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_jito_relay_keeps_dual_region_active_and_recovers_after_429() {
+        let at_once = Door::default();
         let (rl_url, rl_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","error":{"code":-32097,"message":"Globally rate limited"},"id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
         let (ok1_url, ok1_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"bundle-ok-1","id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
         let (ok2_url, ok2_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"bundle-ok-2","id":1}),
-            Duration::ZERO,
+            &at_once,
         )
         .await;
 
         let relay = JitoRelay::new(JitoConfig {
             regions: vec![rl_url, ok1_url.clone(), ok2_url],
             uuid: Some("prod-jito-uuid-key".to_string()),
-            rate_limit_cooldown: Duration::from_millis(90),
+            rate_limit_cooldown: LONG,
             ..JitoConfig::default()
         })
         .expect("authenticated relay init");
@@ -2250,9 +2238,8 @@ mod tests {
             .await
             .expect("ok1 wins race");
         assert_eq!(r1.region, ok1_url);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        until("the 429 is noted", || relay.is_rate_limit_guard_active()).await;
         assert_eq!(rl_hits.load(Ordering::SeqCst), 1);
-        assert!(relay.is_rate_limit_guard_active());
         assert!(!relay.dual_region_active());
 
         // While rate-limit cooldown is active, next call degrades cleanly to 1-region (ok1 only).
@@ -2265,9 +2252,9 @@ mod tests {
         assert_eq!(ok1_hits.load(Ordering::SeqCst), 2);
         assert_eq!(ok2_hits.load(Ordering::SeqCst), 0);
 
-        // Once the short cooldown expires, dual-region racing automatically recovers!
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Once the cooldown expires, dual-region racing automatically recovers!
+        ends_soon(&relay);
+        until("both regions are raced again", || relay.dual_region_active()).await;
         assert!(!relay.is_rate_limit_guard_active());
-        assert!(relay.dual_region_active());
     }
 }
