@@ -9,6 +9,7 @@ mod exact;
 #[cfg(test)]
 mod exact_tests;
 mod grpc;
+mod heal;
 mod http;
 mod jito;
 mod lattice;
@@ -367,6 +368,10 @@ async fn async_main() -> Result<()> {
         Arc::clone(&shutdown_flag),
     ));
 
+    // Puts the newest incremental snapshots of the peers on top, again and again, so the accounts stay exact.
+    let heal_handle = heal::HealConfig::from_env(&db, &prophet_snapshot_config)
+        .map(|config| tokio::spawn(heal::run(Arc::clone(&db), config)));
+
     // Zero-RPC Prophet ChaCha20 epoch leader schedule engine + live self-auditor + BSCH v1 pusher.
     let prophet_handle = tokio::spawn(run_prophet_loop(
         Arc::clone(&db),
@@ -529,6 +534,10 @@ async fn async_main() -> Result<()> {
     tap_handle.abort();
     spec_handle.abort();
     height_handle.abort();
+    if let Some(heal_handle) = heal_handle {
+        heal_handle.abort();
+        let _ = heal_handle.await;
+    }
     prophet_handle.abort();
     bls_scanner_handle.abort();
     let _ = tap_handle.await;

@@ -1587,6 +1587,19 @@ enum RowSource {
     Layer { slot: u64, first: u64 },
 }
 
+/// How a layer follows the exact slot X, the best one last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// Not at all: only what it lists would be exact after it.
+    StartsOver,
+    /// Its base is above X. Only the recorded blocks tell what was written in between, and not the values.
+    Above,
+    /// Its base is another one below X. A few accounts could be in doubt after it.
+    Below,
+    /// Its base is X, or the base of the layer before.
+    Clean,
+}
+
 /// What [`StateDb::apply_layer`] did.
 #[derive(Debug, Clone, Default)]
 pub struct LayerReport {
@@ -5181,6 +5194,23 @@ impl StateDb {
     /// The base of the newest layer.
     pub fn layer_base(&self) -> u64 {
         self.exact.view.load().steps.last().map_or(0, |step| step.base)
+    }
+
+    /// How a layer (base, slot] would follow the exact slot.
+    pub fn layer_fit(&self, base: u64, slot: u64) -> Fit {
+        let view = self.exact.view.load();
+        let last_is_known = self.exact.last.lock().slot == view.slot;
+        let told = self.exact.touch.connects(slot);
+        let is_last_base = last_is_known && view.steps.last().is_some_and(|step| step.base == base);
+        if view.slot == 0 || base == view.slot || is_last_base {
+            Fit::Clean
+        } else if !view.follows(base, told) || !(told || last_is_known) {
+            Fit::StartsOver
+        } else if base < view.slot {
+            Fit::Below
+        } else {
+            Fit::Above
+        }
     }
 
     /// Whether every account is known at the exact slot, up to a few in doubt.

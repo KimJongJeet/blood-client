@@ -150,16 +150,16 @@ impl SnapshotConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompressionKind {
+pub(crate) enum CompressionKind {
     Zstd,
     Bzip2,
     UncompressedTar,
 }
 
 #[derive(Debug, Clone)]
-struct RawPeer {
-    base_url: String,
-    rtt_ms: f64,
+pub(crate) struct RawPeer {
+    pub(crate) base_url: String,
+    pub(crate) rtt_ms: f64,
     is_explicit: bool,
 }
 
@@ -1122,7 +1122,7 @@ fn rank_candidates(candidates: &mut [SnapshotCandidate], min_speed_mbps: f64) {
 
 /// RPC addresses that the gossip of our own node knows. `/nodes` is the public list, which leaves them out in newer
 /// versions of the node.
-async fn fetch_blood_node_peers(client: &Client, node_url: &str) -> Result<Vec<RawPeer>> {
+pub(crate) async fn fetch_blood_node_peers(client: &Client, node_url: &str) -> Result<Vec<RawPeer>> {
     let trimmed = node_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -1333,7 +1333,7 @@ async fn probe_archive(client: &Client, peer: &RawPeer, url: &str) -> Option<Sna
     })
 }
 
-enum HeadProbeOutcome {
+pub(crate) enum HeadProbeOutcome {
     Found {
         final_url: String,
         /// Name of the archive, as the URL or the peer tells it.
@@ -1354,7 +1354,7 @@ fn may_follow(from: &Url, to: &Url) -> bool {
 }
 
 /// The same rule for requests that follow redirects by themselves.
-fn redirects_on_same_host() -> Policy {
+pub(crate) fn redirects_on_same_host() -> Policy {
     Policy::custom(|attempt| {
         let hops = attempt.previous();
         if hops.len() <= MAX_REDIRECTS && hops.first().is_some_and(|from| may_follow(from, attempt.url())) {
@@ -1368,7 +1368,7 @@ fn redirects_on_same_host() -> Policy {
 /// Sends `HEAD` to `url` with a 3s timeout and follows up to [`MAX_REDIRECTS`] redirects on the same host to read
 /// the final filename (`full-snapshot-<SLOT>-<HASH>.tar.zst` / `incremental-snapshot-<BASE>-<SLOT>-<HASH>.tar.zst`)
 /// and `Content-Length`, distinguishing HTTP non-2xx responses from transport errors.
-async fn head_following_redirects(client: &Client, url: &str) -> HeadProbeOutcome {
+pub(crate) async fn head_following_redirects(client: &Client, url: &str) -> HeadProbeOutcome {
     let Ok(mut at) = Url::parse(url) else {
         return HeadProbeOutcome::NotFound;
     };
@@ -1486,7 +1486,7 @@ fn normalize_explicit_url(raw: &str) -> Result<String> {
     }
 }
 
-fn normalize_peer_base_url(raw: &str) -> Option<String> {
+pub(crate) fn normalize_peer_base_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
@@ -1520,7 +1520,7 @@ fn normalize_peer_base_url(raw: &str) -> Option<String> {
     Some(candidate)
 }
 
-fn peer_label_from_url(url: &str) -> String {
+pub(crate) fn peer_label_from_url(url: &str) -> String {
     match Url::parse(url) {
         Ok(u) => {
             let host = u.host_str().unwrap_or(url);
@@ -1567,7 +1567,7 @@ fn is_incremental_snapshot_url(url: &str) -> bool {
 
 /// Bridges an async `tokio::sync::mpsc::Receiver<io::Result<Bytes>>` to a synchronous
 /// `std::io::Read` for zero-temp-disk streaming into `zstd`/`bzip2` + `tar::Archive`.
-struct ChannelReader {
+pub(crate) struct ChannelReader {
     rx: mpsc::Receiver<io::Result<Bytes>>,
     current: Bytes,
     offset: usize,
@@ -1575,7 +1575,7 @@ struct ChannelReader {
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<io::Result<Bytes>>) -> Self {
+    pub(crate) fn new(rx: mpsc::Receiver<io::Result<Bytes>>) -> Self {
         Self {
             rx,
             current: Bytes::new(),

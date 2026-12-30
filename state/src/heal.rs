@@ -1,0 +1,1036 @@
+//! Keeps the accounts exact: again and again the newest incremental snapshot of a peer goes on top of the
+//! stored rows, as the next layer (`exact.rs` says what that means).
+//!
+//! * We follow the newest base that a peer has, because its layers are the smallest.
+//! * A peer that has made a new full snapshot offers layers on that one only. But it still has the last layer
+//!   on the old base, which ends exactly where the new base begins: the link. Its name follows from the names
+//!   of the two full snapshots. It goes first, and it stays on our disk, because we need it once more if the
+//!   state goes back to an older slot, as it does when a full snapshot was loaded.
+//! * These are other people's validators. So there is one download at a time, the peers with the same file take
+//!   turns, and on average it is not more than 8 MB/s. Only while something is wrong it goes faster: at the
+//!   start, and if a block is missing.
+//! * If nothing follows for some minutes, the newest layer starts over. Then `snapshot.rs` sees that the full
+//!   snapshot does not fit any more, and gets a new one.
+
+use crate::appendvec::parse_appendvec_path_slot;
+use crate::db::{Fit, LayerReport, StateDb};
+use crate::exact::Layer;
+use crate::db::fastload::ArchiveFile;
+use crate::manifest::{parse_manifest_tar_path, MAX_MANIFEST_BYTES};
+use crate::snapshot::{
+    fetch_blood_node_peers, head_following_redirects, normalize_peer_base_url, peer_label_from_url,
+    persist_manifest, redirects_on_same_host, ChannelReader, HeadProbeOutcome, SnapshotConfig,
+};
+use anyhow::{bail, Context, Result};
+use futures_util::stream::{self, StreamExt};
+use reqwest::{redirect::Policy, Client};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+use tracing::{info, warn};
+
+/// On average no more than that is downloaded.
+const BYTES_PER_SECOND: f64 = 8e6;
+/// If the peers are so many slots ahead, their layer is taken at once.
+const FAR_BEHIND: u64 = 1_000;
+/// Between two downloads, even if something is wrong.
+const SHORTEST_PAUSE: Duration = Duration::from_secs(20);
+/// Links that stay on the disk, about 330 MB each. One comes every 90 minutes.
+const LINKS_KEPT: usize = 8;
+/// A peer that has not answered by then does not count in this round.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
+/// So many peers from the gossip are asked if the configured ones have nothing, and not more often than this.
+const STRANGERS: usize = 64;
+const STRANGERS_EVERY: Duration = Duration::from_secs(60);
+/// An unpacked layer has 1 to 5 GB.
+const MOST_UNPACKED: u64 = 24 << 30;
+
+/// Settings of the loop.
+#[derive(Debug, Clone)]
+pub struct HealConfig {
+    /// `SNAPSHOT_LAYER_DIR`: links are kept here, and layers that lie here already are taken as well. Without
+    /// it `layers` next to `STATE_DIR`.
+    pub dir: PathBuf,
+    /// `SNAPSHOT_LAYER_PAUSE`: seconds from the beginning of one round to the next.
+    pub pause: Duration,
+    /// `SNAPSHOT_PEERS`
+    pub peers: Vec<String>,
+    /// Our own node, whose gossip knows more peers.
+    pub node_url: String,
+}
+
+impl HealConfig {
+    /// `None` if `STATE_HEAL=0`.
+    pub fn from_env(db: &StateDb, snapshot: &SnapshotConfig) -> Option<Self> {
+        let text = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        if text("STATE_HEAL").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false")) {
+            return None;
+        }
+        let pause = text("SNAPSHOT_LAYER_PAUSE").and_then(|v| v.parse::<f64>().ok());
+        Some(Self {
+            dir: text("SNAPSHOT_LAYER_DIR")
+                .map_or_else(|| db.folder().with_file_name("layers"), PathBuf::from),
+            pause: Duration::from_secs_f64(pause.filter(|p| (1.0..=3600.0).contains(p)).unwrap_or(60.0)),
+            peers: snapshot.extra_peers.clone(),
+            node_url: snapshot.node_url.clone(),
+        })
+    }
+}
+
+/// Waiting times. Tests have shorter ones.
+#[derive(Debug, Clone, Copy)]
+struct Times {
+    /// Between two looks at whether there is something to do.
+    look: Duration,
+    /// So long nothing has to follow before we start over.
+    give_up: Duration,
+    /// A download that brings nothing for so long is given up.
+    stall: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            look: Duration::from_secs(5),
+            give_up: Duration::from_secs(300),
+            stall: Duration::from_secs(10),
+        }
+    }
+}
+
+/// `incremental-snapshot-<base>-<slot>-<hash>.tar.zst`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Name {
+    base: u64,
+    slot: u64,
+    /// Hash of the sum of all accounts at `slot`, so it is the same whatever the base is.
+    hash: String,
+}
+
+impl Name {
+    fn parse(file: &str) -> Option<Self> {
+        let mut parts = file.strip_prefix("incremental-snapshot-")?.strip_suffix(".tar.zst")?.split('-');
+        let name = Self {
+            base: parts.next()?.parse().ok()?,
+            slot: parts.next()?.parse().ok()?,
+            hash: parts.next().filter(|hash| is_hash(hash))?.to_string(),
+        };
+        (parts.next().is_none() && name.base < name.slot).then_some(name)
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "incremental-snapshot-{}-{}-{}.tar.zst", self.base, self.slot, self.hash)
+    }
+}
+
+fn is_hash(text: &str) -> bool {
+    bs58::decode(text).into_vec().is_ok_and(|bytes| bytes.len() == 32)
+}
+
+/// Slot and hash of `snapshot-<slot>-<hash>.tar.zst`.
+fn full_name(file: &str) -> Option<(u64, String)> {
+    let (slot, hash) = file.strip_prefix("snapshot-")?.strip_suffix(".tar.zst")?.split_once('-')?;
+    Some((slot.parse().ok()?, is_hash(hash).then(|| hash.to_string())?))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    Disk(PathBuf),
+    Peer { label: String, url: String },
+}
+
+/// A layer that we could take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Offer {
+    name: Name,
+    place: Place,
+}
+
+impl Offer {
+    fn label(&self) -> &str {
+        match &self.place {
+            Place::Disk(_) => "disk",
+            Place::Peer { label, .. } => label,
+        }
+    }
+}
+
+/// The best of the offers that follow the exact slot: what follows by itself goes before what could leave
+/// accounts in doubt, a link before the layers that do not lead to a newer base, then the newest base, whose
+/// layers are the smallest, then the newest slot. `rested` says which of the peers with the same file had more
+/// time since we were there.
+fn choose<T: Ord>(
+    offers: &[Offer],
+    exact_slot: u64,
+    fit: impl Fn(&Name) -> Fit,
+    rested: impl Fn(&Offer) -> T,
+) -> Option<&Offer> {
+    let leads_on = |link: &Name| {
+        exact_slot > 0
+            && offers.iter().any(|next| next.name.base == link.slot && next.name.slot > link.slot)
+    };
+    offers
+        .iter()
+        .filter(|offer| offer.name.slot > exact_slot)
+        .map(|offer| (fit(&offer.name), offer))
+        .filter(|(fit, _)| *fit != Fit::StartsOver)
+        .max_by_key(|(fit, offer)| {
+            let name = &offer.name;
+            let is_here = matches!(offer.place, Place::Disk(_));
+            (*fit, leads_on(name), name.base, name.slot, is_here, rested(offer))
+        })
+        .map(|(_, offer)| offer)
+}
+
+/// What the loop remembers about a peer.
+#[derive(Debug, Clone, Copy, Default)]
+struct PeerNote {
+    used: Option<Instant>,
+    failures: u32,
+    leave_until: Option<Instant>,
+}
+
+struct Healer {
+    db: Arc<StateDb>,
+    cfg: HealConfig,
+    times: Times,
+    /// Follows redirects only where the code does it by hand.
+    probe: Client,
+    client: Client,
+    peers: HashMap<String, PeerNote>,
+    /// Files on the disk that could not be read.
+    broken: HashSet<PathBuf>,
+    strangers_asked: Option<Instant>,
+    /// Since when there are newer layers, but none that follows.
+    nothing_since: Option<Instant>,
+    last_download: Option<Instant>,
+    /// The next round is due then.
+    next: Instant,
+}
+
+/// Runs until it is aborted.
+pub async fn run(db: Arc<StateDb>, cfg: HealConfig) {
+    let mut healer = match Healer::new(db, cfg, Times::default()) {
+        Ok(healer) => healer,
+        Err(err) => return warn!(error = %format!("{err:#}"), "the heal loop cannot start"),
+    };
+    info!(
+        peers = healer.cfg.peers.len(),
+        dir = %healer.cfg.dir.display(),
+        pause_seconds = healer.cfg.pause.as_secs_f64(),
+        "heal loop started"
+    );
+    loop {
+        if Instant::now() >= healer.next || healer.is_urgent() {
+            match healer.round().await {
+                // The first layer on the new base is there already.
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    let why = format!("{err:#}");
+                    warn!(error = %why, exact_slot = healer.db.exact_slot(), "no new snapshot layer");
+                    healer.db.update_heal_status(|status| status.last_error = Some(why));
+                }
+            }
+        }
+        sleep(healer.times.look).await;
+    }
+}
+
+impl Healer {
+    fn new(db: Arc<StateDb>, cfg: HealConfig, times: Times) -> Result<Self> {
+        let client = |policy| {
+            Client::builder()
+                .redirect(policy)
+                .connect_timeout(Duration::from_secs(3))
+                .user_agent("blood-state/0.1")
+                .build()
+        };
+        Ok(Self {
+            db,
+            cfg,
+            times,
+            probe: client(Policy::none())?,
+            client: client(redirects_on_same_host())?,
+            peers: HashMap::new(),
+            broken: HashSet::new(),
+            strangers_asked: None,
+            nothing_since: None,
+            last_download: None,
+            next: Instant::now(),
+        })
+    }
+
+    /// Something is wrong that a layer would mend, so it is worth asking the peers more often.
+    fn is_urgent(&self) -> bool {
+        let exact = self.db.exact_slot();
+        exact == 0
+            || self.db.missing_block().is_some()
+            || self.db.indexed_slot() > exact + 2 * FAR_BEHIND
+    }
+
+    /// Whether this layer would mend it.
+    fn mends(&self, name: &Name) -> bool {
+        let exact = self.db.exact_slot();
+        exact == 0
+            || name.slot > exact + FAR_BEHIND
+            || self.db.missing_block().is_some_and(|slot| slot <= name.slot)
+    }
+
+    /// Takes one layer if there is a new one. `true` if the next one should follow at once.
+    async fn round(&mut self) -> Result<bool> {
+        let began = Instant::now();
+        let (exact, base) = (self.db.exact_slot(), self.db.layer_base());
+        let mut offers = self.on_disk();
+        offers.extend(self.offers_of_peers(exact, base).await);
+        let mut chosen = self.best(&offers, exact);
+        if chosen.is_none() && self.strangers_asked.is_none_or(|at| at.elapsed() >= STRANGERS_EVERY) {
+            self.strangers_asked = Some(Instant::now());
+            offers.extend(self.offers_of_strangers(exact, base).await);
+            chosen = self.best(&offers, exact);
+        }
+        let mut starts_over = false;
+        if chosen.is_some() {
+            self.nothing_since = None;
+        } else if offers.iter().any(|offer| offer.name.slot > exact) {
+            let since = *self.nothing_since.get_or_insert_with(Instant::now);
+            starts_over = since.elapsed() >= self.times.give_up;
+            if starts_over {
+                chosen = choose(&offers, exact, |_| Fit::Clean, |o| Reverse(self.note(o).used)).cloned();
+            } else {
+                self.db.update_heal_status(|status| {
+                    status.last_error = Some(format!("no layer follows the exact slot {exact}"));
+                });
+            }
+        }
+        let Some(offer) = chosen else {
+            return Ok(false);
+        };
+        let leads_on = offers.iter().any(|next| next.name.base == offer.name.slot);
+        let is_quick = leads_on || matches!(offer.place, Place::Disk(_));
+        if Instant::now() < self.next && !is_quick {
+            let rested = self.last_download.is_none_or(|at| at.elapsed() >= SHORTEST_PAUSE);
+            if !(rested && self.mends(&offer.name)) {
+                return Ok(false);
+            }
+        }
+
+        let bytes = match self.take(&offer, leads_on, starts_over, began).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.blame(&offer);
+                return Err(err.context(format!("{} from {}", offer.name, offer.label())));
+            }
+        };
+        self.nothing_since = None;
+        if let Place::Peer { label, .. } = &offer.place {
+            self.last_download = Some(began);
+            self.peers.insert(label.clone(), PeerNote { used: Some(began), ..PeerNote::default() });
+            // What was loaded in a hurry is waited for later.
+            let paid = Duration::from_secs_f64(bytes as f64 / BYTES_PER_SECOND);
+            self.next = (self.next.max(began) + paid).min(began + 10 * self.cfg.pause);
+        }
+        if !leads_on {
+            self.next = self.next.max(began + self.cfg.pause);
+        }
+        Ok(leads_on)
+    }
+
+    fn note(&self, offer: &Offer) -> PeerNote {
+        self.peers.get(offer.label()).copied().unwrap_or_default()
+    }
+
+    fn best(&self, offers: &[Offer], exact: u64) -> Option<Offer> {
+        let fit = |name: &Name| self.db.layer_fit(name.base, name.slot);
+        choose(offers, exact, fit, |offer| Reverse(self.note(offer).used)).cloned()
+    }
+
+    /// The peer, or the file, is left alone for a while, longer with every further failure.
+    fn blame(&mut self, offer: &Offer) {
+        match &offer.place {
+            Place::Disk(path) => _ = self.broken.insert(path.clone()),
+            Place::Peer { label, .. } => {
+                let note = self.peers.entry(label.clone()).or_default();
+                note.used = Some(Instant::now());
+                let wait = self.times.look * (1 << note.failures.min(7));
+                note.leave_until = Some(Instant::now() + wait);
+                note.failures += 1;
+            }
+        }
+    }
+
+    /// Layers that lie on our disk.
+    fn on_disk(&self) -> Vec<Offer> {
+        let files = fs::read_dir(&self.cfg.dir).into_iter().flatten().flatten();
+        files
+            .map(|file| file.path())
+            .filter(|path| !self.broken.contains(path))
+            .filter_map(|path| {
+                let name = Name::parse(path.file_name()?.to_str()?)?;
+                Some(Offer { name, place: Place::Disk(path) })
+            })
+            .collect()
+    }
+
+    async fn offers_of_peers(&self, exact: u64, base: u64) -> Vec<Offer> {
+        let peers: Vec<String> = self
+            .cfg
+            .peers
+            .iter()
+            .filter_map(|peer| normalize_peer_base_url(peer))
+            .filter(|peer| {
+                let note = self.peers.get(&peer_label_from_url(peer));
+                note.and_then(|n| n.leave_until).is_none_or(|until| Instant::now() >= until)
+            })
+            .collect();
+        self.ask(peers, exact, base).await
+    }
+
+    /// Peers that only the gossip knows. Their file counts if two of them have it, or one of our own peers.
+    async fn offers_of_strangers(&self, exact: u64, base: u64) -> Vec<Offer> {
+        let Ok(known) = fetch_blood_node_peers(&self.client, &self.cfg.node_url).await else {
+            return Vec::new();
+        };
+        let mut peers: Vec<_> = known.into_iter().map(|peer| (peer.rtt_ms, peer.base_url)).collect();
+        peers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        peers.truncate(STRANGERS);
+        let found = self.ask(peers.into_iter().map(|(_, url)| url).collect(), exact, base).await;
+        let mut hosts: HashMap<&Name, HashSet<&str>> = HashMap::new();
+        for offer in &found {
+            let host = offer.label().split(':').next().unwrap_or_default();
+            hosts.entry(&offer.name).or_default().insert(host);
+        }
+        found.iter().filter(|offer| hosts[&offer.name].len() > 1).cloned().collect()
+    }
+
+    async fn ask(&self, peers: Vec<String>, exact: u64, base: u64) -> Vec<Offer> {
+        let answers = stream::iter(peers).map(|peer| {
+            let probe = self.probe.clone();
+            async move {
+                timeout(ANSWER_TIMEOUT, offers_of(&probe, &peer, exact, base)).await.unwrap_or_default()
+            }
+        });
+        answers.buffer_unordered(16).concat().await
+    }
+
+    /// Gets a layer and applies it. Returns how many bytes it had.
+    async fn take(&self, offer: &Offer, is_link: bool, starts_over: bool, began: Instant) -> Result<u64> {
+        let Unpacked { layer, manifest, bytes } = self.fetch(offer, is_link).await?;
+        let fetched = began.elapsed();
+        let (db, slot) = (Arc::clone(&self.db), offer.name.slot);
+        let report: LayerReport = tokio::task::spawn_blocking(move || {
+            let report = db.apply_layer(layer, starts_over)?;
+            persist_manifest(&db, slot, &manifest)?;
+            anyhow::Ok(report)
+        })
+        .await
+        .context("applying the layer panicked")??;
+
+        let seconds = (fetched + report.visible).as_secs_f64();
+        info!(
+            base = offer.name.base,
+            slot,
+            from = offer.label(),
+            is_link,
+            accounts = report.accounts,
+            changed = report.changed,
+            closed = report.closed,
+            lost = report.lost,
+            untold = report.untold.len(),
+            started_over = report.started_over,
+            megabytes = bytes / 1_000_000,
+            fetch_seconds = fetched.as_secs_f64(),
+            seconds,
+            write_seconds = report.written.as_secs_f64(),
+            "snapshot layer applied"
+        );
+        self.db.update_heal_status(|status| {
+            status.rounds += 1;
+            status.last_peer = Some(offer.label().to_string());
+            status.last_error = None;
+            status.last_seconds = seconds;
+            status.last_write_seconds = report.written.as_secs_f64();
+            status.last_bytes = bytes;
+            status.accounts = report.accounts as u64;
+            status.changed = report.changed as u64;
+            status.closed += report.closed as u64;
+            status.untold += report.untold.len() as u64;
+            if let Some(key) = report.untold.first() {
+                status.untold_example = Some(bs58::encode(key).into_string());
+            }
+        });
+        Ok(bytes)
+    }
+
+    async fn fetch(&self, offer: &Offer, keep: bool) -> Result<Unpacked> {
+        let name = offer.name.clone();
+        let url = match &offer.place {
+            Place::Disk(path) => {
+                let source = ArchiveFile::open(path)?;
+                let bytes = fs::metadata(path)?.len();
+                let unpacked = tokio::task::spawn_blocking(move || unpack(source, &name)).await?;
+                return unpacked.map(|unpacked| Unpacked { bytes, ..unpacked });
+            }
+            Place::Peer { url, .. } => url,
+        };
+        let response = self.client.get(url).send().await?.error_for_status()?;
+        let size = response.content_length();
+        let kept = keep.then(|| self.cfg.dir.join(name.to_string()));
+        let part = kept.as_ref().map(|path| path.with_extension("part"));
+        let copy = part.as_deref().and_then(|part| {
+            let file = fs::create_dir_all(&self.cfg.dir).and_then(|()| File::create(part));
+            file.map_err(|err| warn!(error = %err, file = %part.display(), "the link is not kept")).ok()
+        });
+        let is_copied = copy.is_some();
+        let (send, receive) = mpsc::channel(64);
+        let source = Copied { source: ChannelReader::new(receive), copy };
+        let reader = tokio::task::spawn_blocking(move || unpack(source, &name));
+
+        let mut body = response.bytes_stream();
+        let mut bytes = 0;
+        loop {
+            let Ok(piece) = timeout(self.times.stall, body.next()).await else {
+                bail!("nothing came for {} seconds after {bytes} bytes", self.times.stall.as_secs_f64());
+            };
+            let Some(piece) = piece else { break };
+            let piece = piece.with_context(|| format!("the download broke after {bytes} bytes"))?;
+            bytes += piece.len() as u64;
+            // The reader has found something wrong, and says it below.
+            if send.send(Ok(piece)).await.is_err() {
+                break;
+            }
+        }
+        drop(send);
+        let unpacked = reader.await.context("unpacking the layer panicked")??;
+        if size.is_some_and(|size| size != bytes) {
+            bail!("the download ended after {bytes} of {size:?} bytes");
+        }
+        if let (Some(kept), Some(part), true) = (&kept, &part, is_copied) {
+            match fs::rename(part, kept) {
+                Ok(()) => self.forget_old_links(),
+                Err(err) => warn!(error = %err, file = %kept.display(), "the link is not kept"),
+            }
+        }
+        Ok(Unpacked { bytes, ..unpacked })
+    }
+
+    fn forget_old_links(&self) {
+        let mut links = self.on_disk();
+        links.sort_by_key(|link| Reverse(link.name.slot));
+        for link in links.iter().skip(LINKS_KEPT) {
+            if let Place::Disk(path) = &link.place {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// The newest layer of a peer. If its base is above the exact slot, also the link from there or from the base
+/// that we follow, if the peer has it.
+async fn offers_of(probe: &Client, peer: &str, exact: u64, base: u64) -> Vec<Offer> {
+    let label = peer_label_from_url(peer);
+    let ask = |url: String| async move {
+        match head_following_redirects(probe, &url).await {
+            HeadProbeOutcome::Found { final_url, name, .. } => Some((final_url, name)),
+            _ => None,
+        }
+    };
+    let offer = |name, url| Offer { name, place: Place::Peer { label: label.clone(), url } };
+
+    let Some((url, file)) = ask(format!("{peer}/incremental-snapshot.tar.bz2")).await else {
+        return Vec::new();
+    };
+    let Some(name) = Name::parse(&file) else {
+        return Vec::new();
+    };
+    let new_base = name.base;
+    let mut found = vec![offer(name, url)];
+    let mut starts = vec![exact, base];
+    starts.dedup();
+    starts.retain(|start| *start > 0);
+    if new_base <= exact || starts.is_empty() {
+        return found;
+    }
+    let Some((url, file)) = ask(format!("{peer}/snapshot.tar.bz2")).await else {
+        return found;
+    };
+    let Some((slot, hash)) = full_name(&file).filter(|(slot, _)| *slot > exact) else {
+        return found;
+    };
+    for start in starts {
+        let link = Name { base: start, slot, hash: hash.clone() };
+        let folder = &url[..url.rfind('/').map_or(0, |at| at + 1)];
+        if let Some((url, _)) = ask(format!("{folder}{link}")).await {
+            found.push(offer(link, url));
+        }
+    }
+    found
+}
+
+struct Unpacked {
+    layer: Layer,
+    manifest: Vec<u8>,
+    bytes: u64,
+}
+
+/// Writes down what is read.
+struct Copied<R> {
+    source: R,
+    copy: Option<File>,
+}
+
+impl<R: Read> Read for Copied<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read(buf)?;
+        if let Some(copy) = &mut self.copy {
+            copy.write_all(&buf[..n])?;
+        }
+        Ok(n)
+    }
+}
+
+/// Reads an incremental snapshot to its end.
+fn unpack(source: impl Read, name: &Name) -> Result<Unpacked> {
+    let source = BufReader::with_capacity(1 << 20, source);
+    let mut archive = tar::Archive::new(zstd::stream::read::Decoder::with_buffer(source)?);
+    let mut layer = Layer::new(name.base, name.slot);
+    let mut manifest = None;
+    let mut unpacked = 0;
+    for entry in archive.entries()? {
+        let mut entry = entry.context("the archive is broken")?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let label = parse_appendvec_path_slot(&path);
+        let is_manifest = parse_manifest_tar_path(&path) == Some(name.slot);
+        if label.is_none() && !is_manifest {
+            continue;
+        }
+        unpacked += entry.size();
+        if unpacked > MOST_UNPACKED || is_manifest && entry.size() > MAX_MANIFEST_BYTES as u64 {
+            bail!("{path} makes the archive too large");
+        }
+        let mut body = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut body).with_context(|| format!("{path} is broken"))?;
+        match label {
+            Some(label) => layer.add_file(label, body)?,
+            None => manifest = Some(body),
+        }
+    }
+    // Two empty blocks end a tar. The first one has ended the loop above. Without the second it is cut off.
+    let rest = io::copy(&mut archive.into_inner(), &mut io::sink()).context("the archive is broken")?;
+    if rest < 512 {
+        bail!("the archive has no end");
+    }
+    let manifest = manifest.context("the archive has no bank manifest of its slot")?;
+    Ok(Unpacked { layer, manifest, bytes: 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exact::tests::{account, file};
+    use crate::exact::Key;
+    use crate::types::StoredAccount;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{header, StatusCode, Uri};
+    use axum::response::{IntoResponse, Response};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Some hash for a slot, the same one for every base.
+    fn hash(slot: u64) -> String {
+        let mut bytes = [7u8; 32];
+        bytes[..8].copy_from_slice(&slot.to_le_bytes());
+        bs58::encode(bytes).into_string()
+    }
+
+    fn name(base: u64, slot: u64) -> Name {
+        Name { base, slot, hash: hash(slot) }
+    }
+
+    fn full(slot: u64) -> String {
+        format!("snapshot-{slot}-{}.tar.zst", hash(slot))
+    }
+
+    fn at(base: u64, slot: u64, peer: &str) -> Offer {
+        let place = Place::Peer { label: peer.into(), url: format!("http://{peer}/{}", name(base, slot)) };
+        Offer { name: name(base, slot), place }
+    }
+
+    #[test]
+    fn only_whole_names_count() {
+        let good = name(100, 200).to_string();
+        assert_eq!(Name::parse(&good), Some(name(100, 200)));
+        let bad = [
+            good.replace("100-200", "200-100"),
+            good.replace(".zst", ".bz2"),
+            good.replace("incremental-", ""),
+            good.replace("-200-", "-200-3-"),
+            good.replace("-200-", "-200-../"),
+            format!("incremental-snapshot-1-2-{}.tar.zst", "a".repeat(20)),
+            format!("{good}.part"),
+        ];
+        for bad in bad {
+            assert_eq!(Name::parse(&bad), None, "{bad}");
+        }
+        assert_eq!(full_name(&full(200)), Some((200, hash(200))));
+        assert_eq!(full_name("snapshot-200-x.tar.zst"), None);
+    }
+
+    #[test]
+    fn the_smallest_layer_that_follows_is_taken_and_links_go_first() {
+        // We are at 150 and follow the base 100.
+        let fit = |name: &Name| match name.base {
+            100 | 150 => Fit::Clean,
+            101..150 => Fit::Below,
+            _ => Fit::StartsOver,
+        };
+        let pick = |offers: &[Offer]| {
+            choose(offers, 150, fit, |_| 0).map(|o| (o.name.base, o.name.slot, o.label().to_string()))
+        };
+        let own = |base, slot, peer: &str| Some((base, slot, peer.to_string()));
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&[at(100, 150, "a"), at(100, 140, "b")]), None);
+        assert_eq!(pick(&[at(100, 170, "a"), at(100, 180, "b"), at(50, 190, "c")]), own(100, 180, "b"));
+        // A base in between could leave accounts in doubt.
+        assert_eq!(pick(&[at(100, 170, "a"), at(120, 180, "b")]), own(100, 170, "a"));
+        assert_eq!(pick(&[at(50, 170, "a"), at(120, 180, "b")]), own(120, 180, "b"));
+        // The link leads to the new base of peer b.
+        let link = at(100, 160, "b");
+        assert_eq!(pick(&[at(100, 170, "a"), link.clone(), at(160, 180, "b")]), own(100, 160, "b"));
+        assert_eq!(pick(&[at(100, 170, "a"), link, at(161, 180, "b")]), own(100, 170, "a"));
+        // Nothing follows.
+        assert_eq!(pick(&[at(160, 180, "b"), at(50, 190, "c")]), None);
+
+        // At the very beginning everything will do, and the newest base is the fastest.
+        let first = [at(100, 160, "a"), at(160, 180, "b"), at(50, 190, "c")];
+        assert_eq!(choose(&first, 0, |_| Fit::Clean, |_| 0), Some(&first[1]));
+        // Peers with the same file take turns, and a file on the disk costs nobody anything.
+        let same = [at(100, 170, "a"), at(100, 170, "b"), at(100, 170, "c")];
+        assert_eq!(choose(&same, 150, fit, |o| o.label() == "b"), Some(&same[1]));
+        let disk = Offer { place: Place::Disk("x".into()), ..same[0].clone() };
+        let with_disk = [same[0].clone(), disk.clone(), same[1].clone()];
+        assert_eq!(choose(&with_disk, 150, fit, |o| o.label() == "b"), Some(&disk));
+    }
+
+    fn archive(slot: u64, accounts: &[(Key, StoredAccount)]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut put = |path: String, body: &[u8]| {
+            let mut head = tar::Header::new_gnu();
+            head.set_size(body.len() as u64);
+            head.set_mode(0o644);
+            tar.append_data(&mut head, path, body).unwrap();
+        };
+        put("version".into(), b"1.2.0");
+        put(format!("snapshots/{slot}/{slot}"), b"a bank");
+        for (i, part) in accounts.chunks(2).enumerate() {
+            put(format!("accounts/{}.{i}", slot - 1), &file(part));
+        }
+        zstd::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Files {
+        by_name: BTreeMap<String, Vec<u8>>,
+        /// `/incremental-snapshot.tar.bz2` and `/snapshot.tar.bz2`
+        newest: BTreeMap<String, String>,
+        asked: Vec<String>,
+        /// The connection breaks after half of the next file.
+        breaks: bool,
+    }
+
+    /// A peer with some files. It breaks off, or has something else inside, on demand.
+    struct Peer {
+        addr: String,
+        files: Arc<Mutex<Files>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl Peer {
+        async fn start() -> Self {
+            let files = Arc::new(Mutex::new(Files::default()));
+            let app = axum::Router::new().fallback(Self::answer).with_state(Arc::clone(&files));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { addr, files, server }
+        }
+
+        async fn answer(State(files): State<Arc<Mutex<Files>>>, method: axum::http::Method, uri: Uri) -> Response {
+            let mut files = files.lock().unwrap();
+            let path = uri.path().trim_start_matches('/').to_string();
+            if let Some(to) = files.newest.get(&path) {
+                return (StatusCode::FOUND, [(header::LOCATION, format!("/{to}"))]).into_response();
+            }
+            let Some(body) = files.by_name.get(&path).cloned() else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let size = [(header::CONTENT_LENGTH, body.len().to_string())];
+            if method == axum::http::Method::HEAD {
+                return (size, Body::empty()).into_response();
+            }
+            files.asked.push(path);
+            if std::mem::take(&mut files.breaks) {
+                let half = bytes::Bytes::copy_from_slice(&body[..body.len() / 2]);
+                let pieces = [Ok(half), Err(io::Error::other("the connection breaks"))];
+                return (size, Body::from_stream(stream::iter(pieces))).into_response();
+            }
+            (size, body).into_response()
+        }
+
+        /// From now on this is the newest layer of the peer.
+        fn offer(&self, base: u64, slot: u64, accounts: &[(Key, StoredAccount)]) {
+            let mut files = self.files.lock().unwrap();
+            let file = name(base, slot).to_string();
+            files.by_name.insert(file.clone(), archive(slot, accounts));
+            files.by_name.entry(full(base)).or_default();
+            files.newest.insert("incremental-snapshot.tar.bz2".into(), file);
+            files.newest.insert("snapshot.tar.bz2".into(), full(base));
+        }
+
+        /// It has this one too, but one has to know the name.
+        fn keep(&self, base: u64, slot: u64, accounts: &[(Key, StoredAccount)]) {
+            let file = name(base, slot).to_string();
+            self.files.lock().unwrap().by_name.insert(file, archive(slot, accounts));
+        }
+
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut self.files.lock().unwrap().asked)
+        }
+    }
+
+    struct Bench {
+        _folder: tempfile::TempDir,
+        db: Arc<StateDb>,
+        healer: Healer,
+    }
+
+    fn bench(peers: &[&Peer]) -> Bench {
+        let folder = tempfile::tempdir().unwrap();
+        let db = Arc::new(StateDb::open(&folder.path().join("db"), 8).unwrap());
+        let cfg = HealConfig {
+            dir: folder.path().join("layers"),
+            pause: Duration::ZERO,
+            peers: peers.iter().map(|peer| peer.addr.clone()).collect(),
+            node_url: String::new(),
+        };
+        let times = Times {
+            look: Duration::ZERO,
+            give_up: Duration::from_secs(3600),
+            stall: Duration::from_secs(5),
+        };
+        let mut healer = Healer::new(Arc::clone(&db), cfg, times).unwrap();
+        healer.next = Instant::now();
+        Bench { _folder: folder, db, healer }
+    }
+
+    impl Bench {
+        async fn round(&mut self) -> Result<bool> {
+            self.healer.next = Instant::now();
+            self.healer.round().await
+        }
+
+        /// Lamports of the accounts that are exact at the exact slot, 0 for a closed one, `None` if it is not exact.
+        fn exact(&self, keys: &[Key]) -> (u64, Vec<Option<u64>>) {
+            let batch = self.db.read_exact(keys).unwrap();
+            let value = |a: &crate::exact::ExactAccount| a.exact.then(|| a.row.as_ref().map_or(0, |r| r.lamports));
+            (batch.exact_slot, batch.accounts.iter().map(value).collect())
+        }
+
+        fn load_full(&self, slot: u64, accounts: &[(Key, StoredAccount)]) {
+            self.db.bulk_put_snapshot_batch(accounts).unwrap();
+            self.db.set_full_slot(slot).unwrap();
+        }
+    }
+
+    const A: Key = [1; 32];
+    const B: Key = [2; 32];
+    const C: Key = [3; 32];
+
+    fn has(key: Key, lamports: u64) -> (Key, StoredAccount) {
+        (key, account(0, lamports, b"data"))
+    }
+
+    #[tokio::test]
+    async fn the_loop_follows_a_peer_over_the_link_to_its_new_full_snapshot() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1), has(C, 1)]);
+
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A, B, C]), (1_100, vec![Some(2), Some(1), Some(1)]));
+        assert_eq!(peer.asked(), [name(1_000, 1_100).to_string()]);
+        // Nothing new.
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(peer.asked(), [""; 0]);
+
+        // The peer has a new full snapshot, and offers layers on that one only. B was written before it.
+        peer.keep(1_000, 2_000, &[has(A, 2), has(B, 3)]);
+        peer.offer(2_000, 2_100, &[has(C, 0)]);
+        assert!(bench.round().await.unwrap(), "the layer after the link follows at once");
+        assert_eq!(bench.exact(&[A, B, C]), (2_000, vec![Some(2), Some(3), Some(1)]));
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![Some(2), Some(3), Some(0)]));
+        assert!(bench.db.covers_all());
+        assert_eq!(peer.asked(), [name(1_000, 2_000).to_string(), name(2_000, 2_100).to_string()]);
+
+        let status = bench.db.heal_status();
+        assert_eq!((status.exact_slot, status.base_slot, status.rounds), (2_100, 2_000, 3));
+        assert_eq!((status.last_peer, status.last_error), (Some(peer.addr.clone()), None));
+        assert!(status.last_bytes > 0 && status.last_seconds > 0.0);
+
+        // The full snapshot is loaded once more: the link lies on our disk now.
+        bench.load_full(1_000, &[has(A, 1), has(B, 1), has(C, 1)]);
+        assert!(bench.round().await.unwrap());
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![Some(2), Some(3), Some(0)]));
+        assert_eq!(peer.asked(), [name(2_000, 2_100).to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_breaks_changes_nothing_and_another_peer_is_asked() {
+        let (one, two) = (Peer::start().await, Peer::start().await);
+        let mut bench = bench(&[&one, &two]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        for peer in [&one, &two] {
+            peer.offer(1_000, 1_100, &[has(A, 2)]);
+            peer.files.lock().unwrap().breaks = true;
+        }
+        bench.healer.times.look = Duration::from_secs(60);
+        for _ in 0..2 {
+            assert!(bench.round().await.is_err());
+            assert_eq!(bench.exact(&[A]), (1_000, vec![Some(1)]));
+        }
+        assert_eq!((one.asked().len(), two.asked().len()), (1, 1));
+        // Both are left alone for a while.
+        assert!(!bench.round().await.unwrap());
+        bench.healer.peers.values_mut().for_each(|note| note.leave_until = None);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A]), (1_100, vec![Some(2)]));
+    }
+
+    #[tokio::test]
+    async fn peers_with_the_same_file_take_turns() {
+        let (one, two) = (Peer::start().await, Peer::start().await);
+        let mut bench = bench(&[&one, &two]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        for round in 1..=4 {
+            for peer in [&one, &two] {
+                peer.offer(1_000, 1_000 + round * 100, &[has(A, round)]);
+            }
+            bench.round().await.unwrap();
+        }
+        assert_eq!((one.asked().len(), two.asked().len()), (2, 2));
+        assert_eq!(bench.exact(&[A]), (1_400, vec![Some(4)]));
+    }
+
+    #[tokio::test]
+    async fn a_file_with_something_else_inside_is_refused() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        let good = archive(1_100, &[has(A, 2)]);
+        let raw = zstd::decode_all(&good[..]).unwrap();
+        let bad = [
+            // The bank of another slot, half an archive, a tar without its end, no archive.
+            archive(1_200, &[has(A, 2)]),
+            good[..good.len() / 2].to_vec(),
+            zstd::encode_all(&raw[..raw.len() - 1_024], 1).unwrap(),
+            b"nothing".to_vec(),
+        ];
+        for (i, bad) in bad.into_iter().enumerate() {
+            peer.files.lock().unwrap().by_name.insert(name(1_000, 1_100).to_string(), bad);
+            assert!(bench.round().await.is_err(), "{i}");
+            assert_eq!(bench.exact(&[A]), (1_000, vec![Some(1)]));
+        }
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A]), (1_100, vec![Some(2)]));
+    }
+
+    #[tokio::test]
+    async fn if_nothing_follows_the_newest_layer_starts_over() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        // The peer has no link any more.
+        peer.offer(2_000, 2_100, &[has(A, 2)]);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A, B]), (1_000, vec![Some(1), Some(1)]));
+        assert!(bench.db.heal_status().last_error.unwrap().contains("no layer follows"));
+
+        bench.healer.times.give_up = Duration::ZERO;
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A, B]), (2_100, vec![Some(2), None]));
+        // This is what makes `snapshot.rs` get a new full snapshot.
+        assert!(!bench.db.covers_all());
+    }
+
+    #[tokio::test]
+    async fn the_first_layer_needs_no_full_snapshot() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A, B]), (1_100, vec![Some(2), None]));
+    }
+
+    #[tokio::test]
+    async fn a_download_waits_for_its_turn_unless_something_is_wrong() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        bench.healer.next = Instant::now() + Duration::from_secs(60);
+        assert!(!bench.healer.round().await.unwrap());
+        assert_eq!(bench.db.exact_slot(), 1_000);
+        // The peers are far ahead.
+        peer.offer(1_000, 2_500, &[has(A, 2)]);
+        bench.healer.round().await.unwrap();
+        assert_eq!(bench.db.exact_slot(), 2_500);
+        // Not twice in a row.
+        peer.offer(1_000, 4_000, &[has(A, 3)]);
+        bench.healer.next = Instant::now() + Duration::from_secs(60);
+        assert!(!bench.healer.round().await.unwrap());
+        assert_eq!(bench.db.exact_slot(), 2_500);
+    }
+
+    #[test]
+    fn only_the_newest_links_stay_on_the_disk() {
+        let folder = tempfile::tempdir().unwrap();
+        let db = Arc::new(StateDb::open(&folder.path().join("db"), 8).unwrap());
+        let dir = folder.path().join("layers");
+        fs::create_dir(&dir).unwrap();
+        for i in 0..LINKS_KEPT as u64 + 3 {
+            fs::write(dir.join(name(i, i + 1).to_string()), b"x").unwrap();
+        }
+        fs::write(dir.join("something else"), b"x").unwrap();
+        let cfg = HealConfig { dir: dir.clone(), pause: Duration::ZERO, peers: vec![], node_url: String::new() };
+        let healer = Healer::new(db, cfg, Times::default()).unwrap();
+        healer.forget_old_links();
+        let mut left: Vec<u64> = healer.on_disk().iter().map(|offer| offer.name.base).collect();
+        left.sort_unstable();
+        assert_eq!(left, (3..LINKS_KEPT as u64 + 3).collect::<Vec<_>>());
+        assert!(dir.join("something else").exists());
+    }
+}
