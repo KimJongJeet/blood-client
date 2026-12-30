@@ -1,17 +1,17 @@
 import "server-only";
+import { rpcDoors } from "./door";
 
-// The site's own Blood RPC door to our node (`BLOOD_RPC_URL` -> `https://rpc.bloodclient.app`).
-// Strictly zero outside RPC providers, never falling back to Helius or third-party endpoints.
+// The site's way to our own RPC: at the node's address (`STATE_URL`, `NODE_URL`), not through the CDN in front of
+// https://rpc.bloodclient.app. Strictly zero outside RPC providers, never falling back to Helius or third-party endpoints.
 
 const DEFAULT_BLOOD_RPC_URL = "https://rpc.bloodclient.app";
-const DOOR = (
-  process.env.BLOOD_RPC_URL ??
-  process.env.NEXT_PUBLIC_RPC_URL ??
-  DEFAULT_BLOOD_RPC_URL
-)
-  .trim()
-  .replace(/\/+$/, "");
+const DOORS = rpcDoors(
+  process.env.STATE_URL?.trim() || process.env.NODE_URL,
+  process.env.BLOOD_RPC_URL ?? process.env.NEXT_PUBLIC_RPC_URL,
+  DEFAULT_BLOOD_RPC_URL,
+);
 
+const RPC_TIMEOUT_MS = 8_000;
 const PRIMARY_AUTH_COOLDOWN_MS = 60_000;
 const PRIMARY_RATE_LIMIT_COOLDOWN_MS = 10_000;
 
@@ -51,14 +51,15 @@ async function callBloodEndpoint<T>(
   endpoint: string,
   method: string,
   params: unknown[],
-): Promise<{ ok: true; value: T } | { ok: false; error: Error }> {
+  timeoutMs: number,
+): Promise<{ ok: true; value: T } | { ok: false; error: Error; unheard?: boolean }> {
   try {
     const answer = await fetch(endpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       cache: "no-store",
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (!answer.ok) {
@@ -70,6 +71,7 @@ async function callBloodEndpoint<T>(
       return {
         ok: false,
         error: new RpcError(`Blood RPC HTTP ${answer.status}`),
+        unheard: true,
       };
     }
 
@@ -95,17 +97,22 @@ async function callBloodEndpoint<T>(
     return {
       ok: false,
       error: err instanceof Error ? err : new RpcError("Blood RPC request failed"),
+      unheard: true,
     };
   }
 }
 
+/** Asks our RPC. Only where nobody has heard the question, the next address is tried: an answer that says no is an answer. */
 export async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
-  if (!DOOR) {
-    throw new RpcError("Blood RPC endpoint is not configured.");
+  let error: Error = new RpcError("Blood RPC endpoint is not configured.");
+  const until = Date.now() + RPC_TIMEOUT_MS;
+  for (const door of DOORS) {
+    const res = await callBloodEndpoint<T>(door, method, params, until - Date.now());
+    if (res.ok) return res.value;
+    error = res.error;
+    if (!res.unheard || Date.now() >= until) break;
   }
-  const res = await callBloodEndpoint<T>(DOOR, method, params);
-  if (res.ok) return res.value;
-  throw res.error;
+  throw error;
 }
 
 /** An account as the chain gives it in base64. */

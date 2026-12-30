@@ -169,9 +169,19 @@ interface VerifyRpcPureModule {
     validatorNodePubkeys: string[];
     errorReason: string | null;
   };
+  sealedSlotOf: (proof: Record<string, unknown>) => number | null;
+  slotLeaderQuestion: (slot: number) => string;
+  parseSlotLeader: (raw: unknown) => string | null;
+  pickRecentSignature: (overview: unknown, latestProofSlot: number | null) => string | null;
+  proofOutcome: (
+    result: unknown,
+    tampered: boolean,
+    leaderPinned: boolean,
+  ) => "verified" | "rejected" | "unpinned" | "failed";
   buildPinningOptionsForProof: (
     proof: Record<string, unknown>,
     authority: unknown,
+    slotLeader?: string | null,
   ) => {
     options: Record<string, unknown>;
     leaderPinSource: string | null;
@@ -698,6 +708,88 @@ test("@bloodclient/verify SDK and VerifyRpcClient enforce fail-closed V2 verific
   );
   assert.ok(verifyRpcMod.buildSdkSnippet().includes("BLOOD_MAINNET_ATTESTATION_PUBKEY"));
   assert.ok(verifyRpcMod.buildSdkSnippet().includes("@bloodclient/verify"));
+});
+
+test("/verify-rpc accepts an untouched proof by the leader of its slot when the epoch has no validators, and calls only a tampered one evil", async () => {
+  const fx = await buildV2TestHarnessProofs();
+  const slot = fx.blockProof.slot as number;
+  // What our node answers today: an epoch without validators, and the leader of any slot.
+  const bare = verifyRpcMod.parseEpochAuthorityPayload(
+    { ok: true, epoch: 0, latestProofSlot: slot, totalValidators: 0, validators: [], attestationPubkey: fx.attestB58 },
+    null,
+  );
+  assert.deepEqual(bare.validatorNodePubkeys, []);
+  assert.deepEqual(JSON.parse(verifyRpcMod.slotLeaderQuestion(slot)), {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getSlotLeaders",
+    params: [slot, 1],
+  });
+  const leader = verifyRpcMod.parseSlotLeader({ jsonrpc: "2.0", id: 1, result: [fx.leaderB58] });
+  assert.equal(leader, fx.leaderB58);
+  for (const none of [null, {}, { result: [] }, { result: ["not base58 0OIl"] }, { error: { code: -32000 } }]) {
+    assert.equal(verifyRpcMod.parseSlotLeader(none), null);
+  }
+
+  const proofs = [
+    ["block", fx.blockProof, ["change_slot", "change_blockhash", "forge_leader_seal", "corrupt_merkle_branch"]],
+    ["tx", fx.splitTxProof, ["change_tx_signature", "change_slot", "forge_leader_seal"]],
+    ["account", fx.accountProof, ["change_lamports", "change_owner", "change_slot", "change_blockhash", "forge_leader_seal"]],
+  ] as const;
+  for (const [label, proof, attacks] of proofs) {
+    assert.equal(verifyRpcMod.sealedSlotOf(proof), slot, label);
+    const pinned = verifyRpcMod.buildPinningOptionsForProof(proof, bare, leader);
+    assert.deepEqual(pinned.options.trustedLeaders, [fx.leaderB58]);
+    assert.match(pinned.leaderPinSource ?? "", new RegExp(`leader schedule of slot ${slot}`));
+
+    const clean = await verifyRpcMod.verifyProofBundle(proof, pinned.options);
+    assert.equal(clean.valid, true, `an untouched ${label} proof`);
+    assert.equal(verifyRpcMod.proofOutcome(clean, false, true), "verified");
+    for (const attack of attacks) {
+      const { tampered } = verifyRpcMod.applyEvilRpcTamper(proof, attack);
+      const seen = await verifyRpcMod.verifyProofBundle(tampered, pinned.options);
+      assert.equal(verifyRpcMod.proofOutcome(seen, true, true), "rejected", `${label} ${attack}`);
+    }
+
+    // Nobody could be asked who leads the slot: the proof is not verified, but nobody has tampered with it either.
+    const alone = verifyRpcMod.buildPinningOptionsForProof(proof, bare, null);
+    assert.equal(alone.leaderPinSource, null);
+    const unpinned = await verifyRpcMod.verifyProofBundle(proof, alone.options);
+    assert.equal(unpinned.valid, false);
+    assert.equal(verifyRpcMod.proofOutcome(unpinned, false, false), "unpinned", label);
+
+    // Another leader than the one that has sealed the block: that does not add up.
+    const other = verifyRpcMod.buildPinningOptionsForProof(proof, bare, fx.attestB58);
+    const wrong = await verifyRpcMod.verifyProofBundle(proof, other.options);
+    assert.equal(verifyRpcMod.proofOutcome(wrong, false, true), "failed", label);
+  }
+
+  // A state server from before 2b21c32 puts its own key next to a block proof. That is no part of what the block's seal
+  // covers: the page keeps it as something said, and the proof itself still stands.
+  const chatty = { ...fx.blockProof, attestationPubkey: fx.attestB58 };
+  const { options } = verifyRpcMod.buildPinningOptionsForProof(chatty, bare, leader);
+  assert.equal((await verifyRpcMod.verifyProofBundle(chatty, options)).valid, false);
+  const parsed = verifyRpcMod.parseLiveProofBundle(chatty, "block");
+  assert.ok(parsed);
+  assert.equal((parsed.unverified as Record<string, unknown>).attestationPubkey, fx.attestB58);
+  assert.equal((await verifyRpcMod.verifyProofBundle(parsed, options)).valid, true);
+
+  // The validators of the epoch stay the first choice.
+  const full = verifyRpcMod.parseEpochAuthorityPayload(
+    { ok: true, epoch: 900, latestProofSlot: slot, validators: [{ nodePubkey: fx.leaderB58 }] },
+    null,
+  );
+  const roster = verifyRpcMod.buildPinningOptionsForProof(fx.blockProof, full, fx.attestB58);
+  assert.deepEqual(roster.options.trustedLeaders, [fx.leaderB58]);
+  assert.match(roster.leaderPinSource ?? "", /validator roster/);
+});
+
+test("/verify-rpc opens the transaction tab with one that has a proof, and none if there is none", () => {
+  const overview = { txs: [{ sig: "young", slot: 105 }, { sig: "proven", slot: 100 }, { sig: "older", slot: 90 }] };
+  assert.equal(verifyRpcMod.pickRecentSignature(overview, 100), "proven");
+  assert.equal(verifyRpcMod.pickRecentSignature(overview, 80), null);
+  assert.equal(verifyRpcMod.pickRecentSignature(overview, null), null);
+  assert.equal(verifyRpcMod.pickRecentSignature({}, 100), null);
 });
 
 // ---------------------------------------------------------------------------

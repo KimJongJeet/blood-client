@@ -17,6 +17,7 @@ import {
   ExplorerSection,
 } from "@/components/explorer/ExplorerParts";
 import { toClipboard } from "@/lib/clipboard";
+import { atNode } from "@/lib/door";
 import { count, short } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
@@ -2044,14 +2045,67 @@ export function parseEpochAuthorityPayload(
   };
 }
 
+/** The slot whose leader has sealed the shreds of a proof: that of its anchor, if it is about an account. */
+export function sealedSlotOf(proof: BloodProofBundle): number | null {
+  const slot = proof.kind === "account" ? proof.l1BlockAnchor?.slot : proof.slot;
+  return asPosInt(typeof slot === "bigint" ? Number(slot) : slot);
+}
+
+/** The question to our node who leads a slot, and what it answers. */
+export const slotLeaderQuestion = (slot: number): string =>
+  JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlotLeaders", params: [slot, 1] });
+
+export function parseSlotLeader(raw: unknown): string | null {
+  const result = asObj(raw)?.result;
+  const leader = Array.isArray(result) ? asStr(result[0]) : null;
+  try {
+    return leader && decodeBase58(leader).byteLength === 32 ? leader : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A transaction of a block that has a proof by now, out of the explorer's newest ones. */
+export function pickRecentSignature(overview: unknown, latestProofSlot: number | null): string | null {
+  const txs = asObj(overview)?.txs;
+  if (!Array.isArray(txs) || !latestProofSlot) return null;
+  for (const entry of txs) {
+    const [sig, slot] = [asStr(asObj(entry)?.sig), asPosInt(asObj(entry)?.slot)];
+    if (sig && slot && slot <= latestProofSlot) return sig;
+  }
+  return null;
+}
+
+/** What this page may call a proof that it has looked at. */
+export type ProofOutcome = "verified" | "rejected" | "unpinned" | "failed";
+
+/**
+ * Only what somebody has tampered with is called rejected. An untouched proof that does not pass either lacks the leader
+ * that it is held against, or it does not add up, and neither of the two is an attack.
+ */
+export function proofOutcome(
+  result: BloodProofVerificationResult,
+  tampered: boolean,
+  leaderPinned: boolean,
+): ProofOutcome {
+  if (result.valid && result.trustLevel === "trusted_pinned") return "verified";
+  if (tampered) return "rejected";
+  const wrong = result.checks.filter(
+    ({ ok, name }) =>
+      !ok && !name.endsWith("trusted_leader_authority") && name !== "l1_block_anchor_binding",
+  );
+  return leaderPinned || wrong.length > 0 ? "failed" : "unpinned";
+}
+
 /**
  * Resolves strict fail-closed authority pinning options for a live `BloodProofBundle`.
- * Always pins `BLOOD_MAINNET_ATTESTATION_PUBKEY` (and live `/v1/proof/epoch` roster) with
- * `allowUntrustedSelfSigned: false`.
+ * Always pins `BLOOD_MAINNET_ATTESTATION_PUBKEY` and the validators of `/v1/proof/epoch`, or without them the one leader
+ * that our node's schedule has for the slot, with `allowUntrustedSelfSigned: false`.
  */
 export function buildPinningOptionsForProof(
   proof: BloodProofBundle,
   authority: EpochAnchorInfo | null,
+  slotLeader: string | null = null,
 ): AuthorityPinningResolution {
   const leaderRaw =
     proof.kind === "account" && proof.l1BlockAnchor
@@ -2066,11 +2120,13 @@ export function buildPinningOptionsForProof(
 
   const roster = authority?.validatorNodePubkeys ?? [];
   const trustedLeaders: BytesInput[] | undefined =
-    roster.length > 0 ? roster : undefined;
+    roster.length > 0 ? roster : slotLeader ? [slotLeader] : undefined;
   const leaderPinSource =
     roster.length > 0
       ? `Pinned to /v1/proof/epoch validator roster (${roster.length} validators)`
-      : null;
+      : slotLeader
+        ? `Pinned to the leader schedule of slot ${sealedSlotOf(proof) ?? "?"}`
+        : null;
 
   const attestPins: string[] = [BLOOD_MAINNET_ATTESTATION_PUBKEY];
   if (authority?.bloodAttestPubkey && !attestPins.includes(authority.bloodAttestPubkey)) {
@@ -2105,6 +2161,11 @@ export function parseLiveProofBundle(
   if (expectedTab === "tx" && kind !== "tx" && kind !== "transaction") return null;
   if (expectedTab === "block" && kind !== "block" && kind !== "blockhash") return null;
   if (obj.slot === undefined || obj.slot === null) return null;
+  if (kind !== "account" && obj.attestationPubkey !== undefined) {
+    // Nothing in the seal of a block covers this key, so it belongs to what the proof says without proving it.
+    const { attestationPubkey, ...proven } = obj;
+    return { ...proven, unverified: { ...asObj(obj.unverified), attestationPubkey } } as unknown as BloodProofBundle;
+  }
   return obj as unknown as BloodProofBundle;
 }
 
@@ -2133,9 +2194,10 @@ console.log(result.valid, result.trustLevel, result.tier, \`\${result.totalMs} m
 
 // --- PURE_TESTABLE_END ---
 
-const DEFAULT_ACCOUNT_ADDR = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-const DEFAULT_TX_HINT =
-  "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+/** The mint of our own coin. */
+const DEFAULT_ACCOUNT_ADDR = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
+/** This site's own list of the newest transactions. */
+const RECENT_TXS_URL = "/api/explorer/overview";
 
 const PROOF_TABS: readonly { key: ProofTabKind; label: string; endpoint: string }[] = [
   { key: "block", label: "Block Proof", endpoint: "/v1/proof/block/latest" },
@@ -2144,6 +2206,14 @@ const PROOF_TABS: readonly { key: ProofTabKind; label: string; endpoint: string 
   { key: "epoch", label: "Epoch Anchor", endpoint: "/v1/proof/epoch" },
 ];
 
+/** The words for each outcome. Nothing is called evil that nobody has tampered with. */
+const OUTCOMES: Record<ProofOutcome, { value: string; says: string; trust: string; tone: string }> = {
+  verified: { value: "VERIFIED", says: "PINNED AUTHORITY VERIFIED", trust: "trusted_pinned", tone: "text-up" },
+  rejected: { value: "REJECTED", says: "EVIL RPC REJECTED", trust: "untrusted_rejected", tone: "text-down" },
+  unpinned: { value: "NOT PINNED", says: "LEADER NOT LOOKED UP, NOT VERIFIED", trust: "not_pinned", tone: "text-[#fbbf24]" },
+  failed: { value: "NOT VERIFIED", says: "THIS PROOF DOES NOT ADD UP", trust: "not_verified", tone: "text-[#fbbf24]" },
+};
+
 interface FetchOutcome {
   ok: boolean;
   status: number | null;
@@ -2151,11 +2221,12 @@ interface FetchOutcome {
   error: string | null;
 }
 
-async function fetchJsonWithStatus(url: string): Promise<FetchOutcome> {
+async function fetchJsonWithStatus(url: string, question?: string): Promise<FetchOutcome> {
   try {
-    const res = await fetch(url, {
+    const res = await fetch(atNode(url), {
+      ...(question === undefined ? {} : { method: "POST", body: question }),
       cache: "no-store",
-      signal: AbortSignal.timeout(4_000),
+      signal: AbortSignal.timeout(6_000),
     });
     if (!res.ok) {
       return { ok: false, status: res.status, data: null, error: `HTTP ${res.status}` };
@@ -2190,9 +2261,10 @@ export function VerifyRpcClient() {
   const [cleanProof, setCleanProof] = useState<BloodProofBundle | null>(null);
   const [endpointUsed, setEndpointUsed] = useState<string>("");
   const [epochInfo, setEpochInfo] = useState<EpochAnchorInfo | null>(null);
+  const [slotLeader, setSlotLeader] = useState<string | null>(null);
   const [liveFetchError, setLiveFetchError] = useState<string | null>(null);
   const [attack, setAttack] = useState<TamperAttackKind>("none");
-  const [verdict, setVerdict] = useState<BloodProofVerificationResult | null>(null);
+  const [looked, setLooked] = useState<{ verdict: BloodProofVerificationResult; outcome: ProofOutcome } | null>(null);
   const [mutatedMeta, setMutatedMeta] = useState<{
     field: string | null;
     description: string | null;
@@ -2212,19 +2284,18 @@ export function VerifyRpcClient() {
       setAttack("none");
       setLiveFetchError(null);
       setCleanProof(null);
-      setVerdict(null);
+      setSlotLeader(null);
+      setLooked(null);
 
-      const [epochOutcome, statusOutcome] = await Promise.all([
-        fetchJsonWithStatus(PROOF_EPOCH_URL),
-        fetchJsonWithStatus(PROOF_STATUS_URL),
-      ]);
+      const epochOutcome = await fetchJsonWithStatus(PROOF_EPOCH_URL);
+      const statusOutcome = epochOutcome.ok ? null : await fetchJsonWithStatus(PROOF_STATUS_URL);
 
       const epochErr = !epochOutcome.ok
         ? `/v1/proof/epoch returned ${epochOutcome.error ?? "unavailable"}`
         : null;
       const authority = parseEpochAuthorityPayload(
         epochOutcome.data,
-        statusOutcome.data,
+        statusOutcome?.data,
         epochErr,
       );
       setEpochInfo(authority);
@@ -2237,12 +2308,21 @@ export function VerifyRpcClient() {
         return;
       }
 
-      const q = (customQuery ?? queryInput).trim();
+      let q = (customQuery ?? queryInput).trim();
+      if (targetTab === "tx" && !q) {
+        const recent = await fetchJsonWithStatus(RECENT_TXS_URL);
+        q = pickRecentSignature(recent.data, authority.latestProofSlot) ?? "";
+        if (!q) {
+          setLiveFetchError("No recent transaction could be loaded. Enter the signature of one.");
+          setLoading(false);
+          return;
+        }
+      }
       let url =
         targetTab === "block"
           ? PROOF_BLOCK_LATEST_URL
           : targetTab === "tx"
-            ? `${PROOF_API_BASE}/v1/proof/tx/${encodeURIComponent(q || DEFAULT_TX_HINT)}`
+            ? `${PROOF_API_BASE}/v1/proof/tx/${encodeURIComponent(q)}`
             : `${PROOF_API_BASE}/v1/proof/account/${encodeURIComponent(q || DEFAULT_ACCOUNT_ADDR)}`;
 
       let outcome = await fetchJsonWithStatus(url);
@@ -2261,13 +2341,21 @@ export function VerifyRpcClient() {
 
       setEndpointUsed(url);
       if (parsed) {
+        const sealed = authority.validatorNodePubkeys.length > 0 ? null : sealedSlotOf(parsed);
+        if (sealed) {
+          const answer = await fetchJsonWithStatus(PROOF_API_BASE, slotLeaderQuestion(sealed));
+          setSlotLeader(parseSlotLeader(answer.data));
+        }
         setCleanProof(parsed);
         setLiveFetchError(null);
       } else {
         const shortPath = url.replace(PROOF_API_BASE, "");
-        const reason = outcome.ok
-          ? `${shortPath} returned an unrecognized proof response`
-          : `${shortPath} returned ${outcome.error ?? "network error"}`;
+        const reason =
+          outcome.status === 404
+            ? `There is no proof for this ${targetTab === "tx" ? "transaction" : targetTab} at ${shortPath}. Our node keeps those of the newest blocks.`
+            : outcome.ok
+              ? `${shortPath} returned an unrecognized proof response`
+              : `${shortPath} returned ${outcome.error ?? "network error"}`;
         setLiveFetchError(reason);
       }
       setLoading(false);
@@ -2281,8 +2369,8 @@ export function VerifyRpcClient() {
 
   const pinning = useMemo<AuthorityPinningResolution | null>(() => {
     if (!cleanProof) return null;
-    return buildPinningOptionsForProof(cleanProof, epochInfo);
-  }, [cleanProof, epochInfo]);
+    return buildPinningOptionsForProof(cleanProof, epochInfo, slotLeader);
+  }, [cleanProof, epochInfo, slotLeader]);
 
   const tamperState = useMemo(() => {
     if (!cleanProof) return null;
@@ -2298,16 +2386,19 @@ export function VerifyRpcClient() {
       field: tamperState.mutatedField,
       description: tamperState.description,
     });
-    void verifyProofBundle(tamperState.tampered, pinning.options).then((res) => {
-      if (!cancelled) setVerdict(res);
+    const { tampered, mutatedField } = tamperState;
+    void verifyProofBundle(tampered, pinning.options).then((res) => {
+      if (!cancelled) setLooked({ verdict: res, outcome: proofOutcome(res, mutatedField !== null, pinning.leaderPinSource !== null) });
     });
     return () => {
       cancelled = true;
     };
   }, [tamperState, pinning]);
 
-  const isLivePinnedVerified =
-    verdict?.valid === true && verdict.trustLevel === "trusted_pinned";
+  const verdict = looked?.verdict ?? null;
+  const outcome = looked?.outcome ?? null;
+  const isLivePinnedVerified = outcome === "verified";
+  const words = outcome ? OUTCOMES[outcome] : null;
 
   const sdkCode = useMemo(() => buildSdkSnippet(), []);
 
@@ -2327,7 +2418,7 @@ export function VerifyRpcClient() {
   };
 
   const kpiItems = useMemo<ExplorerMetricItem[]>(() => {
-    if (!cleanProof || !verdict) return [];
+    if (!cleanProof || !verdict || !words) return [];
     const passed = verdict.checks.filter((c) => c.ok).length;
     const total = verdict.checks.length;
     const tierLabel = verdict.tier;
@@ -2335,9 +2426,9 @@ export function VerifyRpcClient() {
     return [
       {
         label: "Browser WebCrypto Verdict",
-        value: isLivePinnedVerified ? "VERIFIED" : "REJECTED",
-        sub: `${passed}/${total} checks · ${verdict.trustLevel}`,
-        tone: isLivePinnedVerified ? "text-up" : "text-down",
+        value: words.value,
+        sub: `${passed}/${total} checks · ${words.trust}`,
+        tone: words.tone,
       },
       {
         label: "Client Verify Time",
@@ -2352,14 +2443,16 @@ export function VerifyRpcClient() {
             ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
               ? "Tier 2 Pinned"
               : "Tier 1 Pinned"
-            : "Untrusted Rejected",
-        sub: `${verdict.trustLevel} · ${tierLabel}`,
+            : outcome === "rejected"
+              ? "Untrusted Rejected"
+              : words.value,
+        sub: `${words.trust} · ${tierLabel}`,
         tone:
           verdict.trustLevel === "trusted_pinned"
             ? tierLabel === "FRAUD_PROVABLE_ATTESTATION"
               ? "text-[#fbbf24]"
               : "text-up"
-            : "text-down",
+            : words.tone,
       },
       {
         label: "Anchored Slot",
@@ -2367,7 +2460,7 @@ export function VerifyRpcClient() {
         sub: endpointUsed.replace(PROOF_API_BASE, "") || "Live Mainnet Proof",
       },
     ];
-  }, [cleanProof, activeProof, verdict, isLivePinnedVerified, endpointUsed]);
+  }, [cleanProof, activeProof, verdict, outcome, words, endpointUsed]);
 
   const activeAnchorBlock =
     activeProof?.kind === "account" ? activeProof.l1BlockAnchor ?? null : activeProof;
@@ -2478,7 +2571,7 @@ export function VerifyRpcClient() {
                 onChange={(e) => setQueryInput(e.target.value)}
                 placeholder={
                   tab === "tx"
-                    ? `Enter Base58 tx signature (default: ${short(DEFAULT_TX_HINT, 8)})`
+                    ? "Enter Base58 tx signature (default: a recent one)"
                     : `Enter Solana account pubkey (default: ${short(DEFAULT_ACCOUNT_ADDR, 8)})`
                 }
                 className="h-9 w-full rounded-[8px] border border-white/15 bg-ink pl-9 pr-3 font-mono text-[12.5px] text-bone placeholder:text-white/35 focus:border-blood focus:outline-none"
@@ -2504,7 +2597,7 @@ export function VerifyRpcClient() {
             <div className="flex items-center gap-2">
               <ShieldWarning size={18} weight="bold" className="shrink-0 text-down" />
               <h2 className="font-mono text-[13px] font-bold uppercase tracking-[0.04em] text-down">
-                Live Proof Endpoint Unavailable
+                No Proof Fetched
               </h2>
             </div>
             <button
@@ -2527,25 +2620,23 @@ export function VerifyRpcClient() {
               <ShieldCheck
                 size={18}
                 weight="bold"
-                className={isLivePinnedVerified ? "shrink-0 text-up" : "shrink-0 text-down"}
+                className={`shrink-0 ${words?.tone ?? "text-white/55"}`}
               />
               <h2 className="font-mono text-[12.5px] font-bold uppercase tracking-[0.04em] text-bone">
                 Pinned Authority Verification Active
               </h2>
             </div>
             <span
-              className={`font-mono text-[12px] font-semibold ${
-                isLivePinnedVerified ? "text-up" : "text-down"
-              }`}
+              className={`font-mono text-[12px] font-semibold ${words?.tone ?? "text-white/55"}`}
             >
-              trustLevel: {verdict?.trustLevel ?? "verifying"}
+              trustLevel: {words?.trust ?? "verifying"}
             </span>
           </div>
           <div className="mt-2.5 grid grid-cols-1 gap-3 border-t border-white/8 pt-2.5 md:grid-cols-2">
             {pinning.leaderPubkeyBase58 && (
               <div className="min-w-0">
                 <p className="font-mono text-[12px] text-white/55">
-                  Leader Authority · {pinning.leaderPinSource ?? "Epoch roster unavailable"}
+                  Leader Authority · {pinning.leaderPinSource ?? "Not pinned, the leader of this slot could not be looked up"}
                 </p>
                 <div className="mt-1 flex items-center gap-1.5">
                   <span className="truncate font-mono text-[12.5px] text-bone">
@@ -2906,16 +2997,14 @@ export function VerifyRpcClient() {
                 <span className="font-mono text-[12px] text-down">{mutatedMeta.description}</span>
               )}
             </div>
-            {verdict && (
+            {verdict && words && (
               <div className="flex items-center gap-2 font-mono text-[12.5px]">
                 {isLivePinnedVerified ? (
-                  <ShieldCheck size={16} weight="bold" className="text-up" />
+                  <ShieldCheck size={16} weight="bold" className={words.tone} />
                 ) : (
-                  <ShieldWarning size={16} weight="bold" className="text-down" />
+                  <ShieldWarning size={16} weight="bold" className={words.tone} />
                 )}
-                <span className={isLivePinnedVerified ? "font-semibold text-up" : "font-semibold text-down"}>
-                  {isLivePinnedVerified ? "PINNED AUTHORITY VERIFIED" : "EVIL RPC REJECTED"}
-                </span>
+                <span className={`font-semibold ${words.tone}`}>{words.says}</span>
                 <span className="tabular-nums text-white/50">· {verdict.totalMs.toFixed(2)} ms</span>
               </div>
             )}
@@ -2950,7 +3039,7 @@ export function VerifyRpcClient() {
                   <div className="flex items-center gap-3 font-mono text-[12px] tabular-nums">
                     <span className="text-white/50">{chk.elapsedMs.toFixed(2)} ms</span>
                     <span className={chk.ok ? "font-bold text-up" : "font-bold text-down"}>
-                      {chk.ok ? "PASS" : "REJECTED"}
+                      {chk.ok ? "PASS" : outcome === "rejected" ? "REJECTED" : "FAILED"}
                     </span>
                   </div>
                 </div>
