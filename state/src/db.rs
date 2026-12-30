@@ -10,6 +10,8 @@ use crate::types::{
     TOKEN_PROGRAM_TAG_SPL, WRAPPED_SOL_MINT,
 };
 pub use crate::types::{AccountRow, VOTE_PROGRAM_ID};
+#[cfg(test)]
+use crate::exact::Broken;
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::RwLock;
 use rand::rngs::OsRng;
@@ -4046,6 +4048,8 @@ impl StateDb {
     /// Marks the full snapshot as ready at `snap_slot`, flushing bulk-loaded memtables to disk
     /// and persisting durable metadata counters in `meta`.
     pub fn set_snapshot_ready(&self, snap_slot: u64) -> Result<()> {
+        #[cfg(test)]
+        self.break_here(Broken::Mark)?;
         // Canonical lock acquisition order: account_write_lock -> block_write_lock (deadlock-free).
         let _acct_guard = self
             .account_write_lock
@@ -5136,6 +5140,18 @@ impl StateDb {
             && self.exact.unfinished.lock().layers.is_empty()
     }
 
+    /// We know every account at the exact slot `slot`, but no layer of any peer follows it any more. What we know
+    /// stays, and `snapshot.rs` brings in a new full snapshot beside it.
+    pub fn note_stranded(&self, slot: u64) {
+        self.exact.stranded.store(slot, Ordering::Release);
+    }
+
+    /// Whether that is so. It is over as soon as the exact slot moves.
+    pub fn is_stranded(&self) -> bool {
+        let slot = self.exact.stranded.load(Ordering::Acquire);
+        slot > 0 && slot == self.exact_slot()
+    }
+
     /// Slot of the full snapshot that is completely in, 0 if none is.
     pub fn full_slot(&self) -> u64 {
         self.exact.view.load().full
@@ -5401,11 +5417,11 @@ impl StateDb {
             ..View::default()
         }
         .with_step(Step { base: slot, slot });
-        *self.exact.last.lock() = LastLayer {
+        *self.exact.last.lock() = Arc::new(LastLayer {
             base: slot,
             slot,
             of: KeyMap::default(),
-        };
+        });
         *self.exact.unfinished.lock() = Unfinished::default();
         self.forget_layer_keys(&[])?;
         self.keep_layer_keys(slot, slot, &[])?;
@@ -5432,6 +5448,11 @@ impl StateDb {
             .layer_lock
             .lock()
             .map_err(|_| anyhow!("state db layer lock poisoned"))?;
+        if let Some(layer) = &self.exact.view.load_full().layer {
+            // The disk has failed this one, maybe before its keys were written. They come before its rows.
+            let keys: Vec<Key> = layer.keys().copied().collect();
+            self.keep_layer_keys(layer.base, layer.slot, &keys)?;
+        }
         self.write_out_layer(None)?;
         let started = Instant::now();
         let old = self.exact.view.load_full();
@@ -5463,7 +5484,7 @@ impl StateDb {
             base: layer.base,
             slot: layer.slot,
         };
-        let last = std::mem::take(&mut *self.exact.last.lock());
+        let last = Arc::clone(&self.exact.last.lock());
         let last_is_known = last.slot == old.slot;
         let mut view = old.with_step(step);
         let follows = old.follows(layer.base, report.told)
@@ -5479,7 +5500,6 @@ impl StateDb {
             view.steps = Arc::new(vec![step]);
             view.lost = Arc::default();
         } else {
-            *self.exact.last.lock() = last;
             bail!(
                 "layer {}..{} does not follow the exact slot {}, and the blocks in between are not all known",
                 layer.base,
@@ -5533,15 +5553,16 @@ impl StateDb {
             of.keys().copied().collect()
         };
         drop(last);
+        // Everybody sees this layer already. So it is the last one, even if it cannot be written out now.
+        *self.exact.last.lock() = Arc::new(LastLayer {
+            base: layer.base,
+            slot: layer.slot,
+            of,
+        });
         // Before the rows: whoever finds one of them after a crash must know that a layer has listed it.
         self.keep_layer_keys(layer.base, layer.slot, &new_keys)?;
         report.news = self.write_out_layer(changed)?;
         self.forget_layer_keys(&[&unfinished[..], &[layer.base]].concat())?;
-        *self.exact.last.lock() = LastLayer {
-            base: layer.base,
-            slot: layer.slot,
-            of,
-        };
         report.written = seen.elapsed();
         Ok(report)
     }
@@ -5555,6 +5576,8 @@ impl StateDb {
         runtime: &HashSet<Key>,
         told: bool,
     ) -> Result<(Vec<Key>, HashMap<Key, u64>)> {
+        #[cfg(test)]
+        self.break_here(Broken::Judge)?;
         let left = self.judge_left_behind(old, layer, runtime, told)?;
         let mut closed: Vec<Key> = Vec::new();
         let mut lost: HashMap<Key, u64> = HashMap::new();
@@ -5669,6 +5692,8 @@ impl StateDb {
         let Some(layer) = view.layer.take() else {
             return Ok(Vec::new());
         };
+        #[cfg(test)]
+        self.break_here(Broken::Rows)?;
         let source = RowSource::Layer {
             slot: layer.slot,
             first: view.first,
@@ -5734,6 +5759,8 @@ impl StateDb {
 
     /// Adds accounts to the list of those that the layers with this base have listed.
     fn keep_layer_keys(&self, base: u64, slot: u64, keys: &[Key]) -> Result<()> {
+        #[cfg(test)]
+        self.break_here(Broken::Keys)?;
         let mut batch = WriteBatch::default();
         let parts = keys.chunks(LAYER_WRITE_BATCH).chain([&[][..]]);
         for (part, keys) in parts.enumerate() {
@@ -5866,7 +5893,7 @@ impl StateDb {
             }
         }
         if let Some(last) = last {
-            *self.exact.last.lock() = last;
+            *self.exact.last.lock() = Arc::new(last);
         }
         *self.exact.unfinished.lock() = unfinished;
         Ok(())
@@ -5900,6 +5927,24 @@ impl StateDb {
         }
         self.exact.runtime.store(Arc::new(runtime));
         Ok(())
+    }
+
+    /// The next write of this kind fails, as if the disk was full.
+    #[cfg(test)]
+    pub fn break_next_write_for_tests(&self, broken: Broken) {
+        *self.exact.broken.lock() = Some(broken);
+    }
+
+    #[cfg(test)]
+    fn break_here(&self, here: Broken) -> Result<()> {
+        let mut broken = self.exact.broken.lock();
+        if *broken != Some(here) {
+            return Ok(());
+        }
+        *broken = None;
+        // An error that comes out of RocksDB itself.
+        self.db.create_cf(CF_META, &Options::default())?;
+        unreachable!("the column family is there already")
     }
 
     /// What is on disk if the process ends after some rows of a layer: the rows, but not the new exact slot.

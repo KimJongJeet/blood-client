@@ -1903,10 +1903,13 @@ pub struct LoadSummary {
 ///
 /// If a finished load of this slot lies in the folder of the store ([`finished_slot`]), that one is taken and
 /// `source` is not read. One that cannot be handed over is put aside, so it does not stand in the way again.
+///
+/// `is_needed` is asked right before the hand-over. If the store has found something better meanwhile, it stays.
 pub fn load<R: Read + Send>(
     source: R,
     db: &StateDb,
     url_slot: u64,
+    is_needed: &(dyn Fn() -> bool + Sync),
     on_progress: &(dyn Fn(LoadProgress) + Sync),
 ) -> Result<LoadSummary> {
     let dir = folder_of(db);
@@ -1943,6 +1946,10 @@ pub fn load<R: Read + Send>(
         on_progress(now);
     })
     .with_context(|| format!("failed to load the snapshot of slot {url_slot}{refused}"))?;
+    if !is_needed() {
+        fs::remove_dir_all(&dir)?;
+        bail!("the full snapshot of slot {url_slot} is not needed any more");
+    }
     let report = db.adopt_fastload(&dir)?;
     if aside.exists() {
         let _ = fs::remove_dir_all(&aside);
@@ -2676,11 +2683,11 @@ mod tests {
             ("empty", Vec::new()),
             ("no archive", vec![7; 5000]),
         ] {
-            assert!(load(&bytes[..], &db, SLOT, &|_| {}).is_err(), "{what}");
+            assert!(load(&bytes[..], &db, SLOT, &|| true, &|_| {}).is_err(), "{what}");
             assert!(rows_of(&db, CF_ACCOUNTS).is_empty(), "{what}");
             assert_eq!(db.full_slot(), 0, "{what}");
         }
-        let summary = load(&whole[..], &db, SLOT, &|_| {}).unwrap();
+        let summary = load(&whole[..], &db, SLOT, &|| true, &|_| {}).unwrap();
         assert_eq!(summary.snapshot_slot, SLOT);
         assert_eq!(summary.bytes, whole.len() as u64);
         assert_eq!(summary.accounts, rows_of(&db, CF_ACCOUNTS).len() as u64);
@@ -2698,7 +2705,7 @@ mod tests {
         run(&small(out.clone()), source(&archive(vecs)), &|_| {}).unwrap();
         assert_eq!(finished_slot(&db), Some(SLOT));
         // The archive is not read a second time.
-        load(io::empty(), &db, SLOT, &|_| {}).unwrap();
+        load(io::empty(), &db, SLOT, &|| true, &|_| {}).unwrap();
         assert_indexes_fit(&db);
         assert!(!out.exists());
     }
@@ -2718,6 +2725,18 @@ mod tests {
     }
 
     #[test]
+    fn a_load_that_is_not_needed_any_more_changes_nothing() {
+        let vecs = &some_appendvecs(12)[..4];
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        let error = load(&archive(vecs)[..], &db, SLOT, &|| false, &|_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("not needed any more"), "{error:#}");
+        assert!(rows_of(&db, CF_ACCOUNTS).is_empty());
+        assert_eq!(db.full_slot(), 0);
+        assert!(!dir.path().join("fastload").exists());
+    }
+
+    #[test]
     fn a_finished_load_with_a_missing_file_does_not_stand_in_the_way() {
         let vecs = &some_appendvecs(16)[..4];
         let dir = tempdir().unwrap();
@@ -2726,12 +2745,12 @@ mod tests {
         let report = run(&small(out.clone()), source(&archive(vecs)), &|_| {}).unwrap();
         fs::remove_file(out.join(&report.files[CF_MINT_HOLDERS][0].name)).unwrap();
 
-        let error = load(io::empty(), &db, SLOT, &|_| {}).unwrap_err();
+        let error = load(io::empty(), &db, SLOT, &|| true, &|_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("missing file"), "{error:#}");
         assert_eq!((finished_slot(&db), db.full_slot()), (None, 0));
         assert!(rows_of(&db, CF_ACCOUNTS).is_empty());
 
-        load(&archive(vecs)[..], &db, SLOT, &|_| {}).unwrap();
+        load(&archive(vecs)[..], &db, SLOT, &|| true, &|_| {}).unwrap();
         assert_indexes_fit(&db);
         assert!(!dir.path().join("fastload.refused").exists());
     }
@@ -2788,7 +2807,7 @@ mod tests {
         let db = StateDb::open(&path, cache_mb).unwrap();
         link_folder();
         say("first hand-over, to an empty store");
-        let summary = load(io::empty(), &db, slot, &|_| {}).unwrap();
+        let summary = load(io::empty(), &db, slot, &|| true, &|_| {}).unwrap();
         assert_eq!(summary.accounts, report.accounts);
         memory(&db, "first hand-over done");
         let (rows, lamports) = {
@@ -2876,7 +2895,7 @@ mod tests {
             });
             std::thread::sleep(Duration::from_secs(5));
             say("second hand-over, while the store is in use");
-            let result = load(io::empty(), &db, slot, &|_| {});
+            let result = load(io::empty(), &db, slot, &|| true, &|_| {});
             say("second hand-over done");
             std::thread::sleep(Duration::from_secs(5));
             stop.store(true, Ordering::Release);

@@ -1,8 +1,8 @@
 //! Tests of what `StateDb` calls exact, and at which slot. The rules stand at the top of `exact.rs`.
 
-use crate::db::{StateDb, VOTE_PROGRAM_ID};
+use crate::db::{Fit, StateDb, VOTE_PROGRAM_ID};
 use crate::exact::tests::{account, file};
-use crate::exact::{ExactAccount, Key, Layer, Touches, EVERY_SLOT_SYSVARS};
+use crate::exact::{Broken, ExactAccount, Key, Layer, Touches, EVERY_SLOT_SYSVARS};
 use crate::solana::{AddressTableLookup, CompiledInstruction, ParsedTx};
 use crate::types::{StoredAccount, StoredBlock, ALT_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID};
 use tempfile::{tempdir, TempDir};
@@ -573,6 +573,39 @@ fn an_unfinished_layer_does_not_change_the_old_value_of_an_account_in_doubt() {
     // Nor later, when the exact slot is above the one of its row.
     db.apply_layer(layer(102, 300, &[(A, sol(3))]), false).unwrap();
     assert_eq!(right(&db, B), Some((Some(9), 200)));
+}
+
+#[test]
+fn a_layer_that_could_not_be_written_out_does_not_cost_the_complete_state() {
+    for broken in [Broken::Judge, Broken::Keys, Broken::Rows] {
+        let (_dir, db) = with_full(&[(A, 1), (B, 5)]);
+        db.apply_layer(layer(100, 200, &[(A, sol(10))]), false).unwrap();
+        // The disk is full for a moment. Block 202 never comes, so the blocks connect to no later layer.
+        db.break_next_write_for_tests(broken);
+        assert!(db.apply_layer(layer(100, 210, &[(A, sol(11)), (C, sol(3))]), false).is_err());
+        record(&db, 203, 202, &[B]);
+        assert_eq!(db.layer_fit(100, 300), Fit::Clean, "{broken:?}");
+        let report = db.apply_layer(layer(100, 300, &[(A, sol(12)), (C, sol(3))]), false).unwrap();
+        assert!(!report.started_over && db.covers_all());
+        for (key, value) in [(A, 12), (B, 5), (C, 3)] {
+            assert_eq!(right(&db, key), Some((Some(value), 300)), "{broken:?}");
+        }
+    }
+}
+
+#[test]
+fn an_account_of_a_layer_that_was_written_out_late_is_still_known_as_listed_after_a_restart() {
+    let (dir, db) = with_full(&[(A, 1)]);
+    db.apply_layer(layer(100, 200, &[(A, sol(10))]), false).unwrap();
+    // C is listed for the first time, and its key does not get on the disk with it.
+    db.break_next_write_for_tests(Broken::Keys);
+    assert!(db.apply_layer(layer(100, 210, &[(A, sol(10)), (C, sol(3))]), false).is_err());
+    db.apply_layer(layer(100, 220, &[(A, sol(10)), (C, sol(3))]), false).unwrap();
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    // C has been closed since, and no recorded block tells us.
+    db.apply_layer(layer(100, 300, &[(A, sol(10))]), false).unwrap();
+    assert_eq!((right(&db, C), right(&db, A)), (Some((None, 300)), Some((Some(10), 300))));
 }
 
 #[test]

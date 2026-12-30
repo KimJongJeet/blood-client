@@ -250,6 +250,13 @@ struct Times {
     guard: Duration,
 }
 
+impl Times {
+    /// Wait after so many failures in a row, this one not counted.
+    fn retry_after(&self, failures: u32) -> Duration {
+        self.first_retry.saturating_mul(1 << failures.min(16)).min(self.longest_retry)
+    }
+}
+
 impl Default for Times {
     fn default() -> Self {
         Self {
@@ -271,6 +278,8 @@ struct Footing {
     full: u64,
     /// The layers that came after it have followed one another, beginning with it.
     carries: bool,
+    /// No layer of any peer follows the newest one any more.
+    stranded: bool,
     /// Base of the newest layer.
     base: u64,
     /// Slot of the newest layer.
@@ -288,6 +297,7 @@ impl Footing {
         Self {
             full: db.full_slot(),
             carries: db.covers_all(),
+            stranded: db.is_stranded(),
             base: db.layer_base(),
             exact: db.exact_slot(),
             connected: db.contiguous_slot(),
@@ -295,18 +305,23 @@ impl Footing {
         }
     }
 
-    /// There is no full snapshot, or the layers do not follow it any more.
-    fn needs_full(&self) -> bool {
-        self.full == 0 || !self.carries
+    /// Every account is known at `exact`, however old that may be.
+    fn knows_all(&self) -> bool {
+        self.full > 0 && self.carries
     }
 
-    /// The slot of the full snapshot that the layers do not follow any more, 0 if there is none. To load it again, or
-    /// an older one, would end the same way.
+    /// There is no full snapshot, or the layers do not follow it any more, or the peers have none that follows these.
+    fn needs_full(&self) -> bool {
+        !self.knows_all() || self.stranded
+    }
+
+    /// The layers do not lead on from this slot any more, 0 if there is no such slot. To load a full snapshot that is
+    /// not newer would end the same way.
     fn left_behind(&self) -> u64 {
-        if self.carries {
-            0
-        } else {
-            self.full
+        match (self.knows_all(), self.stranded) {
+            (true, true) => self.exact,
+            (true, false) => 0,
+            (false, _) => self.full,
         }
     }
 
@@ -315,6 +330,7 @@ impl Footing {
         let Self {
             full,
             carries,
+            stranded,
             base,
             exact,
             connected,
@@ -326,6 +342,8 @@ impl Footing {
             Some(format!(
                 "the newest layer (base {base}, slot {exact}) does not follow the full snapshot at slot {full}"
             ))
+        } else if stranded {
+            Some(format!("no layer of any peer follows slot {exact} any more"))
         } else if exact <= full {
             Some(format!(
                 "no incremental layer lies on the full snapshot at slot {full} yet"
@@ -354,8 +372,10 @@ impl Footing {
 /// Until then `progress.reason` tells what is missing. Peers that are gone, connections that break and archives that
 /// cannot be read are only reasons to wait and to try again. The service goes on with what it has.
 ///
-/// It stays when the snapshot is ready, and brings in the next one when the layers do not follow it any more. If it
-/// already runs for this store, a second call only ends its wait.
+/// It stays when the snapshot is ready, and brings in the next one when the layers do not follow it any more. As long
+/// as every account is known, that happens beside the store in use: it answers and counts as ready until the next one
+/// takes its place, and keeps its place if a layer follows after all. If the bootstrap already runs for this store, a
+/// second call only ends its wait.
 pub async fn run_snapshot_bootstrap(
     db: Arc<StateDb>,
     cfg: SnapshotConfig,
@@ -424,6 +444,8 @@ struct Bootstrap {
     letdowns: Mutex<HashMap<String, u32>>,
     /// The last reason in the log, without its numbers, and when it was written there.
     told: Mutex<Option<(String, Instant)>>,
+    /// A full snapshot has to come in, whatever the store has.
+    forced: AtomicBool,
 }
 
 impl Bootstrap {
@@ -461,6 +483,7 @@ impl Bootstrap {
             broken: Mutex::default(),
             letdowns: Mutex::default(),
             told: Mutex::default(),
+            forced: AtomicBool::default(),
         }))
     }
 
@@ -470,48 +493,65 @@ impl Bootstrap {
             SEARCH_NOW.notify_waiters();
             return Ok(());
         };
-        let mut force = force;
+        self.forced.store(force, Ordering::Release);
+        let mut failures = 0;
         loop {
-            self.until_ready(force).await?;
-            force = false;
-            while !self.footing().await?.needs_full() {
-                self.pause(self.times.guard).await;
-            }
-            warn!("the layers no longer follow the full snapshot, the next one is needed");
+            let Err(e) = self.until_the_next_is_needed().await else {
+                failures = 0;
+                continue;
+            };
+            // Our own store could not write, mostly because the disk is full. That passes, and nobody would start
+            // this once more.
+            let why = format!("{e:#}");
+            self.progress.write().await.last_error = Some(why.clone());
+            self.waits("waiting", why).await;
+            self.pause(self.times.retry_after(failures)).await;
+            failures += 1;
         }
     }
 
-    async fn until_ready(self: &Arc<Self>, force: bool) -> Result<()> {
-        if self.db.is_snapshot_ready() && !force && !self.footing().await?.needs_full() {
-            self.show_ready().await;
-            info!(
-                snapshot_slot = self.db.snapshot_slot(),
-                "snapshot already loaded in RocksDB; skipping download (set SNAPSHOT_FORCE=1 to reload)"
-            );
-            return Ok(());
-        }
+    async fn until_the_next_is_needed(self: &Arc<Self>) -> Result<()> {
+        self.until_ready().await?;
+        let why = loop {
+            let footing = self.footing().await?;
+            if footing.needs_full() {
+                break footing.missing().unwrap_or_default();
+            }
+            self.pause(self.times.guard).await;
+        };
+        warn!("the next full snapshot is needed: {why}");
+        Ok(())
+    }
 
-        let mut wanted = force;
+    async fn until_ready(self: &Arc<Self>) -> Result<()> {
         let mut failures = 0;
         loop {
             let footing = self.footing().await?;
-            if wanted || footing.needs_full() {
-                if self.db.is_snapshot_ready() && footing.needs_full() {
+            let is_forced = self.forced.load(Ordering::Acquire);
+            // The mark was made when layers and blocks did connect. A block that is missing now does not take it away.
+            let is_marked = self.db.is_snapshot_ready() && self.db.snapshot_slot() == footing.full;
+            if is_marked && !is_forced && !footing.needs_full() {
+                self.show_ready().await;
+                info!(snapshot_slot = footing.full, "the full snapshot in the store is ready");
+                return Ok(());
+            }
+            if is_forced || footing.needs_full() {
+                if self.db.is_snapshot_ready() && !footing.knows_all() {
                     self.db.clear_snapshot_ready()?;
                 }
                 match self.load_one(footing, failures == 0).await {
                     Ok(slot) => {
                         info!(snapshot_slot = slot, "full snapshot loaded");
-                        wanted = false;
+                        self.forced.store(false, Ordering::Release);
                         failures = 0;
                     }
+                    Err(e) if !self.is_needed().await => info!("{e:#}"),
                     Err(e) => {
                         let why = format!("{e:#}");
                         self.progress.write().await.last_error = Some(why.clone());
                         self.waits("waiting", why).await;
-                        let retry = self.times.first_retry.saturating_mul(1 << failures.min(16));
+                        self.pause(self.times.retry_after(failures)).await;
                         failures += 1;
-                        self.pause(retry.min(self.times.longest_retry)).await;
                     }
                 }
                 continue;
@@ -548,12 +588,29 @@ impl Bootstrap {
         Ok(tokio::task::spawn_blocking(move || Footing::of(&db)).await?)
     }
 
+    /// Whether a full snapshot has to come in, as things are now.
+    async fn is_needed(&self) -> bool {
+        let is_forced = self.forced.load(Ordering::Acquire);
+        is_forced || self.footing().await.map_or(true, |footing| footing.needs_full())
+    }
+
+    /// Returns when no full snapshot has to come in any more, because a layer has followed after all.
+    async fn until_needless(&self) {
+        while self.is_needed().await {
+            tokio::time::sleep(self.times.guard).await;
+        }
+    }
+
     async fn show_ready(&self) {
         self.active.store(false, Ordering::Release);
         if !self.files.keep {
-            // A process that ended right after a load has left its archive.
+            // A process that ended right after a load has left its archive. One that is newer than all we have was
+            // begun because nothing followed. That can happen again, and then it goes on.
+            let exact = self.db.exact_slot();
             for note in fetch::notes(&self.files.dir) {
-                fetch::remove(&self.files.dir, &note.name);
+                if fits(&note.name, exact).is_err() {
+                    fetch::remove(&self.files.dir, &note.name);
+                }
             }
         }
         let mut p = self.progress.write().await;
@@ -745,8 +802,13 @@ impl Bootstrap {
         let origin = origin(&offer.url, offer.etag.as_deref());
         let mut download = AbortOnDrop::new(tokio::spawn(async move {
             let others = || async { this.offers_by_peers().await.iter().map(offer_of).collect() };
-            if let Err(e) = download.run(offer, part, &reporter, others).await {
-                reporter.lose(format!("{e:#}"));
+            tokio::select! {
+                done = download.run(offer, part, &reporter, others) => {
+                    if let Err(e) = done {
+                        reporter.lose(format!("{e:#}"));
+                    }
+                }
+                () = this.until_needless() => reporter.lose("a layer has followed after all"),
             }
         }));
         let loaded = self.load(&origin, slot, &file, &growth).await;
@@ -757,7 +819,9 @@ impl Bootstrap {
             // It must not write into the folder any more.
             download.abort_and_wait().await;
         }
-        if is_lost {
+        if loaded.is_err() && !self.is_needed().await {
+            // The peer has done nothing wrong. What has come in is deleted when the store has something newer.
+        } else if is_lost {
             *self.letdowns.lock().unwrap().entry(peer).or_default() += 1;
         } else if loaded.is_err() || !self.files.keep {
             fetch::remove(dir, &name);
@@ -815,6 +879,7 @@ impl Bootstrap {
                 .with_context(|| format!("failed to open {origin} for reading"))?;
             match self.run_loader(source, slot, Some(growth)).await {
                 Ok(()) => return Ok(()),
+                Err(e) if !self.is_needed().await => return Err(e),
                 Err(_) if growth.lost().is_some() => {
                     bail!("{origin} did not come in whole: {}", growth.lost().unwrap_or_default());
                 }
@@ -838,8 +903,10 @@ impl Bootstrap {
     ) -> Result<()> {
         let now = Arc::new(Mutex::new(LoadProgress::default()));
         let (db, told) = (Arc::clone(&self.db), Arc::clone(&now));
+        let is_forced = self.forced.load(Ordering::Acquire);
         let mut loading = tokio::task::spawn_blocking(move || {
-            fastload::load(source, &db, slot, &|now| *told.lock().unwrap() = now)
+            let is_needed = || is_forced || Footing::of(&db).needs_full();
+            fastload::load(source, &db, slot, &is_needed, &|now| *told.lock().unwrap() = now)
         });
         loop {
             let done = tokio::select! {
@@ -961,8 +1028,7 @@ impl Bootstrap {
     }
 }
 
-/// The slot of the archive called `name`, if it can be loaded and is newer than the one at slot `above`, which the
-/// layers have left behind.
+/// The slot of the archive called `name`, if it can be loaded and is newer than `above`, from where no layer leads on.
 fn fits(name: &str, above: u64) -> Result<u64> {
     if is_incremental_snapshot_url(name) {
         bail!("it is not a full snapshot");
@@ -973,7 +1039,7 @@ fn fits(name: &str, above: u64) -> Result<u64> {
     let slot =
         extract_snapshot_slot_from_filename(name).context("its name does not tell the slot")?;
     if slot <= above {
-        bail!("the layers do not follow the full snapshot at slot {above} any more, and this one is of slot {slot}");
+        bail!("the layers do not lead on from slot {above} any more, and this one is of slot {slot}");
     }
     Ok(slot)
 }
@@ -3336,8 +3402,11 @@ mod tests {
             .unwrap()
         }
 
+        /// Loads one, whether the store needs it or not.
         async fn load_one(&self) -> Result<u64> {
-            self.bootstrap().load_one(Footing::of(&self.db), true).await
+            let bootstrap = self.bootstrap();
+            bootstrap.forced.store(true, Ordering::Release);
+            bootstrap.load_one(Footing::of(&self.db), true).await
         }
 
         fn start(&self) -> JoinHandle<Result<()>> {
@@ -3516,8 +3585,22 @@ mod tests {
 
         // The next start has nothing to do.
         let requests = peer.archive.requests.load(Ordering::Relaxed);
-        bench.bootstrap().until_ready(false).await.unwrap();
+        bench.bootstrap().until_ready().await.unwrap();
         assert_eq!(peer.archive.requests.load(Ordering::Relaxed), requests);
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_is_full_for_a_moment_does_not_end_the_bootstrap() {
+        let bench = Bench::with_peers(&[]);
+        bench.finish_load(&small_archive(5));
+        bench.db.break_next_write_for_tests(crate::exact::Broken::Mark);
+        let running = bench.start();
+        bench.waits_for("no incremental layer lies on").await;
+        bench.put_layer(SLOT, SLOT + 100, false);
+        bench.record_block(SLOT + 101, SLOT + 100);
+        bench.is_ready().await;
+        assert!(!running.is_finished());
+        running.abort();
     }
 
     #[test]
@@ -3525,6 +3608,7 @@ mod tests {
         let whole = Footing {
             full: 1000,
             carries: true,
+            stranded: false,
             base: 1000,
             exact: 1500,
             connected: 1520,
@@ -3542,6 +3626,11 @@ mod tests {
         assert!(hole.missing().unwrap().contains("only up to slot 1519"));
         let only_archive = Footing { exact: 1000, ..whole };
         assert!(only_archive.missing().unwrap().contains("no incremental layer"));
+        // The state is whole but gets old: only something newer than all of it helps.
+        let stranded = Footing { stranded: true, ..whole };
+        assert!(stranded.needs_full() && stranded.knows_all());
+        assert!(stranded.missing().unwrap().contains("follows slot 1500 any more"));
+        assert_eq!([whole, above, stranded].map(|footing| footing.left_behind()), [0, 1000, 1500]);
     }
 
     #[tokio::test]
@@ -3571,6 +3660,86 @@ mod tests {
         bench.is_ready().await;
         assert_eq!(bench.db.snapshot_slot(), next);
         running.abort();
+    }
+
+    /// A store with a full snapshot, a layer and a block, which counts as ready. The next full snapshot of the peer
+    /// is 25,000 slots newer.
+    async fn ready_with_a_newer_peer() -> (Bench, Peer, u64) {
+        let next = SLOT + 25_000;
+        let name = format!("snapshot-{next}-Hash.tar.zst");
+        let peer = Peer::start(Archive::new(&name, small_archive_of(next, 6))).await;
+        let bench = Bench::with_peers(&[&peer]);
+        bench.finish_load(&small_archive(5));
+        bench.load_one().await.unwrap();
+        bench.put_layer(SLOT, SLOT + 100, false);
+        bench.record_block(SLOT + 101, SLOT + 100);
+        bench.db.set_snapshot_ready(SLOT).unwrap();
+        (bench, peer, next)
+    }
+
+    #[tokio::test]
+    async fn a_state_that_nothing_follows_answers_until_the_next_full_snapshot_is_in() {
+        let (bench, peer, next) = ready_with_a_newer_peer().await;
+        let running = bench.start();
+        bench.is_ready().await;
+        assert!(peer.archive.seen().is_empty());
+
+        // The archive comes in up to its middle, and nothing more for a while.
+        peer.archive.trouble([Trouble::SilentAfter(1_000_000)]);
+        bench.db.note_stranded(SLOT + 100);
+        while peer.archive.sent.load(Ordering::Relaxed) < 1_000_000 {
+            assert!(bench.db.is_snapshot_ready() && bench.db.covers_all());
+            assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (SLOT + 100, Some(5)));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(bench.db.is_snapshot_ready());
+
+        // Then it takes the place of the old state in one step, and counts when a layer lies on it.
+        bench.waits_for("no incremental layer lies on the full snapshot at slot 300025500").await;
+        assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (next, Some(6)));
+        assert!(!bench.db.is_snapshot_ready());
+        bench.put_layer(next, next + 100, false);
+        bench.record_block(next + 101, next + 100);
+        bench.is_ready().await;
+        assert_eq!(bench.db.snapshot_slot(), next);
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_state_that_goes_on_after_all_keeps_its_place() {
+        let (bench, peer, _) = ready_with_a_newer_peer().await;
+        peer.archive.trouble([Trouble::SilentAfter(1_000_000); 6]);
+        bench.db.note_stranded(SLOT + 100);
+        let running = bench.start();
+        while peer.archive.sent.load(Ordering::Relaxed) < 1_000_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_ne!(bench.progress.read().await.status, "ready");
+
+        // Somebody has the link after all, and the newest layer.
+        bench.put_layer(SLOT + 100, SLOT + 25_000, false);
+        bench.put_layer(SLOT + 25_000, SLOT + 25_100, false);
+        bench.is_ready().await;
+        assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (SLOT + 25_100, Some(5)));
+        assert_eq!((bench.db.full_slot(), bench.db.snapshot_slot()), (SLOT, SLOT));
+        // The download has ended, and what it has brought is older than the state now.
+        let requests = peer.archive.seen().len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((peer.archive.seen().len(), bench.files_left()), (requests, 0));
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_begun_download_that_is_newer_than_the_state_survives_a_restart() {
+        let (bench, peer, _) = ready_with_a_newer_peer().await;
+        let part = fetch::PartFile::open(&bench.files.dir, &peer.offer()).unwrap();
+        drop(part);
+        bench.bootstrap().until_ready().await.unwrap();
+        assert_eq!(bench.files_left(), 2);
+        // Once the state is newer it is of no use.
+        bench.put_layer(SLOT + 100, SLOT + 25_000, false);
+        bench.bootstrap().until_ready().await.unwrap();
+        assert_eq!(bench.files_left(), 0);
     }
 
     #[tokio::test]

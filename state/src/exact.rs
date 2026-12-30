@@ -884,7 +884,6 @@ pub struct HealStatus {
     pub touched: u64,
 }
 
-/// The part of `StateDb` that knows what is exact.
 /// What layers that were not finished when the process ended have left in the stored rows.
 #[derive(Debug, Default)]
 pub struct Unfinished {
@@ -910,15 +909,31 @@ impl Unfinished {
     }
 }
 
+/// Where the disk fails in a test: while a layer is judged and not visible yet, when its keys or its rows are
+/// written, or when the full snapshot is marked as ready.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Broken {
+    Judge,
+    Keys,
+    Rows,
+    Mark,
+}
+
+/// The part of `StateDb` that knows what is exact.
 pub struct ExactState {
     pub view: ArcSwap<View>,
     pub epoch: AtomicU64,
     pub index_epoch: AtomicU64,
+    /// The exact slot that no layer of any peer follows any more, 0 if there is none.
+    pub stranded: AtomicU64,
     pub touch: TouchIndex,
     /// Accounts that the runtime writes without a transaction, see `runtime_written`.
     pub runtime: ArcSwap<HashSet<Key>>,
-    pub last: Mutex<LastLayer>,
+    pub last: Mutex<Arc<LastLayer>>,
     pub unfinished: Mutex<Unfinished>,
+    #[cfg(test)]
+    pub broken: Mutex<Option<Broken>>,
     pub seed: KeyState,
     pub status: RwLock<HealStatus>,
 }
@@ -940,10 +955,13 @@ impl ExactState {
             view: ArcSwap::from_pointee(view),
             epoch: AtomicU64::new(0),
             index_epoch: AtomicU64::new(0),
+            stranded: AtomicU64::new(0),
             touch,
             runtime: ArcSwap::from_pointee(HashSet::new()),
             last: Mutex::default(),
             unfinished: Mutex::default(),
+            #[cfg(test)]
+            broken: Mutex::default(),
             seed: KeyState::default(),
             status: RwLock::default(),
         }

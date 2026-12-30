@@ -12,8 +12,10 @@
 //! * These are other people's validators. So there is one download at a time, the peers with the same file take
 //!   turns, and on average it is not more than 8 MB/s. Only while something is wrong it goes faster: at the
 //!   start, and if a block is missing.
-//! * If nothing follows for some minutes, the newest layer starts over. Then `snapshot.rs` sees that the full
-//!   snapshot does not fit any more, and gets a new one.
+//! * If nothing follows, we go on asking. As long as we do not know every account, the newest layer starts over
+//!   after some minutes. Once we know them all, that would throw them away: they stay as they are and only get
+//!   older. After half an hour without a way to the layers of the peers `snapshot.rs` brings in a new full
+//!   snapshot, and that takes their place in one step.
 
 use crate::appendvec::parse_appendvec_path_slot;
 use crate::db::{Fit, LayerReport, StateDb};
@@ -100,6 +102,8 @@ struct Times {
     look: Duration,
     /// So long nothing has to follow before we start over.
     give_up: Duration,
+    /// The same if we know every account, before a new full snapshot is asked for.
+    hold_on: Duration,
     /// A download that brings nothing for so long is given up.
     stall: Duration,
 }
@@ -109,6 +113,7 @@ impl Default for Times {
         Self {
             look: Duration::from_secs(5),
             give_up: Duration::from_secs(300),
+            hold_on: Duration::from_secs(1800),
             stall: Duration::from_secs(10),
         }
     }
@@ -211,6 +216,19 @@ struct PeerNote {
     leave_until: Option<Instant>,
 }
 
+impl PeerNote {
+    /// It is left alone for `first`, twice as long with every further failure, but not more than `doublings` times.
+    fn failed(&mut self, first: Duration, doublings: u32) {
+        self.used = Some(Instant::now());
+        self.leave_until = Some(Instant::now() + first * (1 << self.failures.min(doublings)));
+        self.failures += 1;
+    }
+
+    fn rests(&self) -> bool {
+        self.leave_until.is_some_and(|until| Instant::now() < until)
+    }
+}
+
 /// Tells the subscribers what the layers have changed. That has its own thread, because it can take longer
 /// than the next layer does. It ends when the sender is gone.
 fn spawn_news(db: Arc<StateDb>, hub: Arc<SubscriptionHub>) -> std::sync::mpsc::Sender<Vec<Key>> {
@@ -236,11 +254,13 @@ struct Healer {
     probe: Client,
     client: Client,
     peers: HashMap<String, PeerNote>,
-    /// Files on the disk that could not be read.
-    broken: HashSet<PathBuf>,
+    /// Files on the disk that could not be read. Maybe somebody is still copying them.
+    broken: HashMap<PathBuf, PeerNote>,
+    /// Our own database, when it could not take a layer.
+    store: PeerNote,
     strangers_asked: Option<Instant>,
-    /// Since when there are newer layers, but none that follows.
-    nothing_since: Option<Instant>,
+    /// The exact slot that nothing follows, for how long, and when we have seen that for the last time.
+    nothing_follows: Option<(u64, Duration, Instant)>,
     last_download: Option<Instant>,
     /// The next round is due then.
     next: Instant,
@@ -287,9 +307,10 @@ impl Healer {
             probe: client(Policy::none())?,
             client: client(redirects_on_same_host())?,
             peers: HashMap::new(),
-            broken: HashSet::new(),
+            broken: HashMap::new(),
+            store: PeerNote::default(),
             strangers_asked: None,
-            nothing_since: None,
+            nothing_follows: None,
             last_download: None,
             next: Instant::now(),
         })
@@ -334,6 +355,9 @@ impl Healer {
 
     /// Takes one layer if there is a new one. `true` if the next one should follow at once.
     async fn round(&mut self) -> Result<bool> {
+        if self.store.rests() {
+            return Ok(false);
+        }
         let began = Instant::now();
         let (exact, starts) = (self.db.exact_slot(), self.db.link_starts());
         let mut offers = self.on_disk();
@@ -348,11 +372,13 @@ impl Healer {
             return Ok(false);
         }
         let mut starts_over = false;
-        if chosen.is_some() {
-            self.nothing_since = None;
-        } else if offers.iter().any(|offer| offer.name.slot > exact) {
-            let since = *self.nothing_since.get_or_insert_with(Instant::now);
-            starts_over = since.elapsed() >= self.times.give_up;
+        if chosen.is_none() && offers.iter().any(|offer| offer.name.slot > exact) {
+            let waited = self.count_refusal(exact);
+            if self.db.covers_all() {
+                self.ask_for_full(exact, waited);
+            } else {
+                starts_over = waited >= self.times.give_up;
+            }
             if starts_over {
                 chosen =
                     choose(&offers, exact, None, |_| Fit::Clean, |o| Reverse(self.note(o).used)).cloned();
@@ -376,6 +402,11 @@ impl Healer {
 
         let bytes = match self.take(&offer, leads_on, starts_over.then_some(exact), began).await {
             Ok(bytes) => bytes,
+            // The disk is full, or something like that. Another file would end the same way.
+            Err(err) if err.chain().any(|cause| cause.is::<rocksdb::Error>()) => {
+                self.store.failed(self.times.look, 4);
+                return Err(err.context(format!("{} could not be written", offer.name)));
+            }
             Err(err) => {
                 // If a full snapshot has come in meanwhile, the peer has done nothing wrong.
                 if self.db.exact_slot() == exact {
@@ -384,7 +415,7 @@ impl Healer {
                 return Err(err.context(format!("{} from {}", offer.name, offer.label())));
             }
         };
-        self.nothing_since = None;
+        self.store = PeerNote::default();
         if let Place::Peer { label, .. } = &offer.place {
             self.last_download = Some(began);
             self.peers.insert(label.clone(), PeerNote { used: Some(began), ..PeerNote::default() });
@@ -396,6 +427,33 @@ impl Healer {
             self.next = self.next.max(began + self.cfg.pause);
         }
         Ok(leads_on)
+    }
+
+    /// There are newer layers, but none follows `exact`. Returns for how long that has been so. A time in which
+    /// nobody had anything newer does not count: whoever comes back then may have what follows.
+    fn count_refusal(&mut self, exact: u64) -> Duration {
+        let now = Instant::now();
+        let waited = match self.nothing_follows {
+            Some((slot, waited, seen)) if slot == exact => waited + (now - seen).min(12 * self.times.look),
+            _ => Duration::ZERO,
+        };
+        self.nothing_follows = Some((exact, waited, now));
+        waited
+    }
+
+    /// We know every account at `exact`. That stays, however old it gets, until a new full snapshot is in.
+    fn ask_for_full(&self, exact: u64, waited: Duration) {
+        // On a full snapshot that has no layer yet nobody relies, so the next one may come sooner.
+        let is_bare = exact == self.db.full_slot();
+        let patience = if is_bare { self.times.give_up } else { self.times.hold_on };
+        if waited >= patience && !self.db.is_stranded() {
+            warn!(
+                exact_slot = exact,
+                minutes = waited.as_secs() / 60,
+                "no layer of any peer follows any more, a new full snapshot is needed"
+            );
+            self.db.note_stranded(exact);
+        }
     }
 
     fn note(&self, offer: &Offer) -> PeerNote {
@@ -423,18 +481,12 @@ impl Healer {
         }
     }
 
-    /// The peer, or the file, is left alone for a while, longer with every further failure.
     fn blame(&mut self, offer: &Offer) {
-        match &offer.place {
-            Place::Disk(path) => _ = self.broken.insert(path.clone()),
-            Place::Peer { label, .. } => {
-                let note = self.peers.entry(label.clone()).or_default();
-                note.used = Some(Instant::now());
-                let wait = self.times.look * (1 << note.failures.min(7));
-                note.leave_until = Some(Instant::now() + wait);
-                note.failures += 1;
-            }
-        }
+        let note = match &offer.place {
+            Place::Disk(path) => self.broken.entry(path.clone()).or_default(),
+            Place::Peer { label, .. } => self.peers.entry(label.clone()).or_default(),
+        };
+        note.failed(self.times.look, 7);
     }
 
     /// Layers that lie on our disk.
@@ -442,7 +494,7 @@ impl Healer {
         let files = fs::read_dir(&self.cfg.dir).into_iter().flatten().flatten();
         files
             .map(|file| file.path())
-            .filter(|path| !self.broken.contains(path))
+            .filter(|path| !self.broken.get(path).is_some_and(PeerNote::rests))
             .filter_map(|path| {
                 let name = Name::parse(path.file_name()?.to_str()?)?;
                 Some(Offer { name, place: Place::Disk(path) })
@@ -456,10 +508,7 @@ impl Healer {
             .peers
             .iter()
             .filter_map(|peer| normalize_peer_base_url(peer))
-            .filter(|peer| {
-                let note = self.peers.get(&peer_label_from_url(peer));
-                note.and_then(|n| n.leave_until).is_none_or(|until| Instant::now() >= until)
-            })
+            .filter(|peer| !self.peers.get(&peer_label_from_url(peer)).is_some_and(PeerNote::rests))
             .collect();
         self.ask(peers, exact, starts).await
     }
@@ -592,6 +641,10 @@ impl Healer {
             bail!("the download ended after {bytes} of {size:?} bytes");
         }
         if let (Some(kept), Some(part), true) = (&kept, &part, is_copied) {
+            if fs::metadata(part).map_or(true, |copy| copy.len() != bytes) {
+                let _ = fs::remove_file(part);
+                return Ok(Unpacked { bytes, ..unpacked });
+            }
             match fs::rename(part, kept) {
                 Ok(()) => self.forget_old_links(),
                 Err(err) => warn!(error = %err, file = %kept.display(), "the link is not kept"),
@@ -656,7 +709,7 @@ struct Unpacked {
     bytes: u64,
 }
 
-/// Writes down what is read.
+/// Writes down what is read, as long as the disk takes it.
 struct Copied<R> {
     source: R,
     copy: Option<File>,
@@ -665,8 +718,10 @@ struct Copied<R> {
 impl<R: Read> Read for Copied<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.source.read(buf)?;
-        if let Some(copy) = &mut self.copy {
-            copy.write_all(&buf[..n])?;
+        // The layer itself is worth more than its copy.
+        if let Some(Err(err)) = self.copy.as_mut().map(|copy| copy.write_all(&buf[..n])) {
+            warn!(error = %err, "the link is not kept");
+            self.copy = None;
         }
         Ok(n)
     }
@@ -913,6 +968,7 @@ mod tests {
         let times = Times {
             look: Duration::ZERO,
             give_up: Duration::from_secs(3600),
+            hold_on: Duration::from_secs(3600),
             stall: Duration::from_secs(5),
         };
         let hub = Arc::new(SubscriptionHub::new());
@@ -1196,18 +1252,146 @@ mod tests {
     async fn if_nothing_follows_the_newest_layer_starts_over() {
         let peer = Peer::start().await;
         let mut bench = bench(&[&peer]);
-        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 1), has(B, 1)]);
+        bench.round().await.unwrap();
         // The peer has no link any more.
         peer.offer(2_000, 2_100, &[has(A, 2)]);
         assert!(!bench.round().await.unwrap());
-        assert_eq!(bench.exact(&[A, B]), (1_000, vec![Some(1), Some(1)]));
+        assert_eq!(bench.exact(&[A, B]), (1_100, vec![Some(1), Some(1)]));
         assert!(bench.db.heal_status().last_error.unwrap().contains("no layer follows"));
 
         bench.healer.times.give_up = Duration::ZERO;
         bench.round().await.unwrap();
         assert_eq!(bench.exact(&[A, B]), (2_100, vec![Some(2), None]));
-        // This is what makes `snapshot.rs` get a new full snapshot.
-        assert!(!bench.db.covers_all());
+    }
+
+    #[tokio::test]
+    async fn what_we_know_of_every_account_is_never_thrown_away_for_a_layer() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        // The peer has a new full snapshot, and nobody has the link.
+        peer.offer(2_000, 2_100, &[has(A, 3)]);
+        bench.healer.times.give_up = Duration::ZERO;
+        for _ in 0..3 {
+            assert!(!bench.round().await.unwrap());
+        }
+        assert_eq!(bench.exact(&[A, B]), (1_100, vec![Some(2), Some(1)]));
+        assert!(bench.db.covers_all() && !bench.db.is_stranded());
+
+        // After a long time a new full snapshot is asked for. That costs nothing of what we have.
+        bench.healer.times.hold_on = Duration::ZERO;
+        assert!(!bench.round().await.unwrap());
+        assert!(bench.db.is_stranded() && bench.db.covers_all());
+        assert_eq!(bench.exact(&[A, B]), (1_100, vec![Some(2), Some(1)]));
+
+        // The link turns up after all.
+        peer.keep(1_000, 2_000, &[has(A, 2), has(B, 0)]);
+        assert!(bench.round().await.unwrap());
+        assert!(!bench.db.is_stranded());
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A, B]), (2_100, vec![Some(3), Some(0)]));
+        assert!(bench.db.covers_all());
+    }
+
+    #[tokio::test]
+    async fn a_full_snapshot_without_any_layer_does_not_wait_so_long_for_the_next_one() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        peer.offer(2_000, 2_100, &[has(A, 3)]);
+        assert!(!bench.round().await.unwrap() && !bench.db.is_stranded());
+        bench.healer.times.give_up = Duration::ZERO;
+        assert!(!bench.round().await.unwrap() && bench.db.is_stranded());
+        assert_eq!(bench.exact(&[A]), (1_000, vec![Some(1)]));
+    }
+
+    #[tokio::test]
+    async fn while_nobody_has_anything_newer_the_time_does_not_run() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        peer.offer(1_000, 1_100, &[has(A, 1)]);
+        bench.round().await.unwrap();
+        bench.healer.times.look = Duration::from_millis(10);
+        bench.healer.times.give_up = Duration::from_millis(300);
+        peer.offer(2_000, 2_100, &[has(A, 2)]);
+        assert!(!bench.round().await.unwrap());
+        // The peer is away for a while.
+        let newest = std::mem::take(&mut peer.files.lock().unwrap().newest);
+        sleep(Duration::from_millis(400)).await;
+        assert!(!bench.round().await.unwrap());
+        // It is back. The link is there a moment later than the layer.
+        peer.files.lock().unwrap().newest = newest;
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A]), (1_100, vec![Some(1)]));
+        peer.keep(1_000, 2_000, &[has(A, 3)]);
+        assert!(bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A]), (2_000, vec![Some(3)]));
+
+        // While somebody has something newer it does run.
+        peer.offer(3_000, 3_100, &[has(A, 4)]);
+        let began = Instant::now();
+        while bench.db.exact_slot() == 2_000 {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            bench.round().await.unwrap();
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(began.elapsed() >= Duration::from_millis(300));
+        assert_eq!(bench.exact(&[A]), (3_100, vec![Some(4)]));
+    }
+
+    #[tokio::test]
+    async fn a_link_that_is_still_being_copied_to_the_disk_is_taken_later() {
+        let mut bench = bench(&[]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        fs::create_dir_all(&bench.healer.cfg.dir).unwrap();
+        let path = bench.healer.cfg.dir.join(name(1_000, 2_000).to_string());
+        let whole = archive(2_000, &[has(A, 2)]);
+        fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        assert!(bench.round().await.is_err());
+        fs::write(&path, &whole).unwrap();
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A]), (2_000, vec![Some(2)]));
+    }
+
+    #[tokio::test]
+    async fn if_our_own_database_cannot_write_nobody_else_is_left_alone_for_it() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        peer.offer(1_000, 1_100, &[has(A, 2)]);
+        bench.healer.times.look = Duration::from_millis(200);
+        bench.db.break_next_write_for_tests(crate::exact::Broken::Judge);
+        let why = bench.round().await.unwrap_err();
+        assert!(format!("{why:#}").contains("could not be written"), "{why:#}");
+        assert_eq!((bench.exact(&[A]), bench.healer.peers.len()), ((1_000, vec![Some(1)]), 0));
+        // It is not downloaded again and again meanwhile.
+        assert!(!bench.round().await.unwrap());
+        assert_eq!(peer.asked().len(), 1);
+        sleep(Duration::from_millis(250)).await;
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A]), (1_100, vec![Some(2)]));
+        assert_eq!(bench.healer.store.failures, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_link_that_cannot_be_kept_is_applied_all_the_same() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        peer.keep(1_000, 2_000, &[has(A, 2)]);
+        peer.offer(2_000, 2_100, &[has(B, 3)]);
+        // Everything that is written there fails with "no space left on device".
+        let dir = bench.healer.cfg.dir.clone();
+        fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join(name(1_000, 2_000).to_string());
+        std::os::unix::fs::symlink("/dev/full", kept.with_extension("part")).unwrap();
+        assert!(bench.round().await.unwrap());
+        assert_eq!(bench.exact(&[A]), (2_000, vec![Some(2)]));
+        assert!(kept.symlink_metadata().is_err(), "half a link is kept");
     }
 
     #[tokio::test]
