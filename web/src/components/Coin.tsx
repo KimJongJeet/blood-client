@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { toClipboard } from "@/lib/clipboard";
 import { buyAt, type Coin, KNOWN, useCoin } from "@/lib/coin";
 import { short } from "@/lib/format";
+import { percent } from "@/lib/money";
 import { usePixels } from "@/lib/use-pixels";
 import { bloodBag } from "./bank/bag";
 import { ButtonLink } from "./Button";
@@ -58,7 +59,7 @@ export function CoinBand() {
           <div className="self-start lg:col-start-3 lg:min-w-[176px] lg:row-span-2 lg:row-start-1 lg:self-center">
             <p className="text-[16px] font-medium text-white/70">Market cap</p>
             <p className="figures mt-2 text-[34px] sm:text-[40px]">{coin.cap > 0 ? <NumberFlow value={coin.cap} locales="en-US" format={WHOLE} /> : "…"}</p>
-            <p className="mt-2 min-h-6 text-[16px] tabular-nums text-white/70">{level(coin)}</p>
+            <p className="mt-2 min-h-6 text-[16px] tabular-nums text-white/70">{coin.stage === "pool" ? <Day change={coin.change} /> : level(coin)}</p>
           </div>
           <p className="col-span-2 max-w-[52ch] text-[17px] leading-relaxed text-white/70 lg:col-span-1 lg:mt-3 lg:self-start">
             Every creator fee buys the coin back.{" "}
@@ -97,10 +98,11 @@ export function CoinAddress() {
   );
 }
 
-function level({ stage, progress }: Coin): string {
-  if (stage === "pool") return "The curve is full";
-  return progress === null ? "" : `${Math.floor(progress * 100)}% of the curve is full`;
-}
+const level = ({ progress }: Coin) => (progress === null ? "" : `${Math.floor(progress * 100)}% of the curve is full`);
+
+/** How the price moved in a day. Nothing as long as nobody knows. */
+const Day = ({ change }: { change: number | null }) =>
+  change !== null && <><span className={`font-semibold ${change < 0 ? "text-[#ffa49f]" : "text-[#6fe3a8]"}`}>{percent(change)}</span> in 24 hours</>;
 
 /** The coin's address. A click copies it and says so. */
 function Address({ mint, whole = false, className = "" }: { mint: string; whole?: boolean; className?: string }) {

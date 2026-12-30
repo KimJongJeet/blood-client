@@ -36,8 +36,9 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
     if (!MINT) return;
     const body = await readRows(`/market/of/${MINT}`, 3);
     if (!body) return;
-    const market = readCoins(JSON.parse(body))?.coins.find(({ market }) => market.mint === MINT)?.market;
-    if (!market) return;
+    const found = readCoins(JSON.parse(body))?.coins.find(({ market }) => market.mint === MINT);
+    if (!found) return;
+    const { market, full } = found;
     const bonded = Boolean(market.bonded || market.pool);
     return {
       mint: MINT,
@@ -48,6 +49,7 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
       cap: amount(market.cap),
       stage: bonded ? "pool" : "curve",
       progress: bonded ? 1 : market.curve !== null ? Math.min(market.curve / 100, 1) : null,
+      change: full.includes("24h") ? market.stats["24h"].change : null,
     };
   },
   // The price engine is away. The chain still knows the coin.
@@ -64,6 +66,7 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
       cap: now.price * (Number(supply.amount) / 10 ** supply.decimals),
       stage: now.bonded ? "pool" : "curve",
       progress: now.bonded ? 1 : null,
+      change: null,
     };
   },
   async () => {
@@ -87,6 +90,7 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
       price: amount(coin.price),
       cap: amount(coin.cap),
       progress: Math.min(amount(coin.progress), 1),
+      change: null,
     };
   },
 ];

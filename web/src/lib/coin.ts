@@ -6,11 +6,12 @@ import type { BankCoin } from "./bank-types";
 // One reader for the whole page: every three seconds until the coin is launched, every ten after.
 
 /** The coin as the site shows it. `progress` is null until somebody answers who can see the curve; `cap` and `price` are 0
- *  until the first trade is counted. */
-export type Coin = Omit<BankCoin, "quote" | "progress"> & { progress: number | null };
+ *  until the first trade is counted. `change` is how its price moved in 24 hours, in percent, and null unless our node has
+ *  seen all of them. */
+export type Coin = Omit<BankCoin, "quote" | "progress"> & { progress: number | null; change: number | null };
 
 /** Our coin before anybody has answered. Its address and its name stay as they are, what it is worth is asked for. */
-export const KNOWN: Coin = { mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", name: "Blood Client", symbol: "BLOOD", image: null, price: 0, cap: 0, stage: "pool", progress: 1 };
+export const KNOWN: Coin = { mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", name: "Blood Client", symbol: "BLOOD", image: null, price: 0, cap: 0, stage: "pool", progress: 1, change: null };
 
 let coin: Coin | null = null;
 const watchers = new Set<() => void>();
@@ -25,6 +26,7 @@ const merge = (before: Coin | null, next: Coin): Coin => ({
   price: next.price || before?.price || 0,
   cap: next.cap || before?.cap || 0,
   progress: next.progress ?? before?.progress ?? null,
+  change: next.change ?? null,
 });
 
 async function round(mine: number) {
