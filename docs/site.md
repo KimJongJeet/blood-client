@@ -84,6 +84,7 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/about/[mint]` | Name, picture, description and links of a coin. They are read from the mint's metadata; the file behind it lies where the coin's creator has put it, on IPFS or Arweave as a rule | 1 hour |
 | `/api/coin-image/[mint]` | The picture of a coin, fetched by our server from the address in its metadata | 1 day |
 | `/api/holders/[mint]` | Who holds a coin, who made the most with it and who came first, a hundred at a time in the order you ask for, and what is known of one of them: what it paid, made and sold, and who sent it its first SOL | 2 s, 15 s |
+| `/api/unread/[mint]` | What an old coin costs in the pools that our engine does not run yet, and what lies in them | 2 s, 1 minute without any |
 | `/api/forensics/[mint]` | Which wallets bought a coin together, which passed it on, and what they still hold | 8 s |
 | `/api/safety/[mint]`, `/api/maker/[wallet]` | How much speaks against buying a coin, from 0 to 100, and what that is; and what else its creator has launched | 30 s |
 | `/api/tokens`, `/api/tokens/[mint]`, `/api/tokens/search` | The tokens of the swap card | 15 to 20 s |
@@ -136,9 +137,11 @@ The node finds these by itself, in the blocks:
 
 It follows 2,000 coins. A "buy" is one that was sent: the node does not run transactions, so it cannot say whether it went through.
 
-The engine ([`svm/`](../svm)) does run them. It takes the accounts of a pool from the state server, which has them from the validators' snapshots, and runs every transaction of every block from there. Prices, volume, candles, trades and pools come from the swaps among them at pump.fun, PumpSwap, Raydium and Meteora, and from nowhere else. After a stop or a missing block it does not know what a pool holds until its accounts have come again. Then it says when the last price was true and gives none for now, and in the chart that time stays a hole.
+The engine ([`svm/`](../svm)) does run them. It takes the accounts of a pool from the state server, which has them from the validators' snapshots, and runs every transaction of every block from there. Prices, volume, candles, trades and pools come from the swaps among them at pump.fun, PumpSwap, Raydium and Meteora. After a stop or a missing block it does not know what a pool holds until its accounts have come again. Then it says when the last price was true and gives none for now, and in the chart that time stays a hole.
 
-The holders come from the state server. It counts the token accounts of a coin by owner and tells apart what lies in pools, in locks and at dead addresses, for those are no holders. What each of them paid and made comes from the engine, as far back as it has followed the coin.
+Most of an old and large coin can lie in pools whose money stands in steps along the price: Raydium's CLMM, Meteora's DLMM, Orca. The engine does not run those yet. [`lib/unread/`](../web/src/lib/unread) reads their accounts instead, so such a coin has a price, a market cap and its liquidity. That tells of no trades, so there is a chart only if a smaller pool, one that the engine does run, goes along with that price.
+
+The holders come from the state server. It counts the token accounts of a coin by owner and tells apart what lies in pools, in locks and at dead addresses, for those are no holders. Exchanges and programs keep coins for others: they stand in the list by name, have a part of the bar of their own, and take no place among the largest. What a holder paid and made comes from the engine, as far back as it has followed the coin.
 
 The engine also finds the new coins of two more launchpads, Meteora DBC and Raydium LaunchLab, and tells them in the same form as the node does those of pump.fun (`/market/pads`). `/api/coins` lays the two lists together.
 
