@@ -1,0 +1,11 @@
+namespace bloodclient
+
+test "the node hears that it is to end" {
+    provide { std.sys.Signals.Test } {
+        let stop = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer { let _ = try std.sys.Signals.close(move stop) }
+        assert !asked_to_stop(stop)
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        assert asked_to_stop(stop)
+    }
+}

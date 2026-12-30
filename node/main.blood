@@ -295,7 +295,12 @@ priv fn flush_tap_and_shm(mut desk: Desk, mut l: Ledger, mut shm: ShmRing, mut p
     desk.tell_tap(mut l.tap, mut poll)
 }
 
-priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { Stopped, std.sys.IoError, std.os.Errno, std.Malformed } {
+/// Whether somebody wants the node to end, `docker stop` for one.
+fn asked_to_stop(stop: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (try std.sys.Signals.try_recv(stop)) is .Ok(.Some(_))
+}
+
+priv fn run(stop: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Signals } fails { Stopped, std.sys.IoError, std.os.Errno, std.Malformed } {
     let web_port = port_setting("PORT", 4790)?
     let gossip_port = port_setting("GOSSIP_PORT", 0)?
     let tvu_port = port_setting("TVU_PORT", 0)?
@@ -511,6 +516,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
             now = watch.now()
         }
         if now.ns >= tick_at {
+            if asked_to_stop(stop) { return }
             tick_at = now.ns + TICK_NS
             l.tick(c.me, c.roster, now)
             // The pings leave before anything else is done: whatever they wait for would count as road.
@@ -552,8 +558,15 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
-    let why: str = try { run()?; "" } catch {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Signals } {
+    let why: str = try {
+        // Held back before the first thread starts, for every thread takes that over from the one that starts it.
+        let stop = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer { let _ = try std.sys.Signals.close(move stop) }
+        run(stop)?
+        std.sys.Stdio.eprintln("bloodclient has ended, as it was asked to")
+        return 0
+    } catch {
         Stopped.NoEntrypoint => "no Solana entrypoint answered",
         Stopped.BadSetting { name, want } => "$name must be $want",
         std.sys.IoError { path, .. } => "a socket failed: $path",
