@@ -1,0 +1,181 @@
+/// Writes into a market file the stretches of time in which coins were traded without us, where no engine has done it:
+///
+///   svm holes MARKET OUT LIST
+///
+/// An engine that comes back holds every coin against the chain, and writes a hole into each that somebody has traded meanwhile (`Coin.gone_until`). The
+/// first ones did not, and after some of their restarts they did not even follow the coins of before any more. Such a coin looks as if nobody had touched it
+/// for hours, and its pages say of people that they still have what they have sold long ago. LIST has a line for every hole: the coin, the second in which
+/// it begins, the one in which it ends, what the coin cost then, and how much money its pool had. The last two are 0 if nobody can say. A line that begins
+/// with `#` says nothing.
+///
+/// Of a coin with a hole nobody knows any more who has some, so it is not whole. Holes that touch become one, and of too many the shortest leaves. Coins come
+/// in from the folder for it. One that the market does not have is left out, and the log says how many those are.
+///
+/// MARKET is the file of an engine that has been stopped, in its place beside `market.cold`. It is only read, and so is that folder. OUT must not be there
+/// yet and has to lie beside the same folder, for it goes on naming those files. No file is written unless an engine can read it, and unless it has every
+/// coin of MARKET at the same place, bit for bit but for the holes.
+namespace svm
+
+/// A list of that many bytes has a hole for each of a million coins.
+priv const HOLES_LIST_MOST: u64 = 100_000_000
+/// So many coins are named in the log, those first of which the most wallets have had some.
+priv const HOLES_NAMES: u64 = 10
+
+/// A stretch of time in which a coin was traded without us.
+@derive(Copy)
+pub struct ToldHole { mint: Key, hole: CoinHole }
+
+/// What has come of a list: how many holes went into how many coins, how many of those came from the disk and how many were called whole, and how many holes
+/// belong to coins that the market does not have.
+pub struct HolesTold { holes: u64 = 0, coins: Vec<Key> = [], woken: u64 = 0, whole: u64 = 0, absent: u64 = 0 }
+
+/// The holes in a list.
+pub fn read_holes(text: [u8]) -> Vec<ToldHole> fails { NoGraft } {
+    let out: Vec<ToldHole> = []
+    let (from, number) = (0u64, 0u64)
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text[i] != '\n' { continue }
+        let line = text[from..i]
+        from = i + 1
+        number += 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        out.push(hole_told(line) ?? fail NoGraft { why: "line $number of the list is no hole" })
+    }
+    out
+}
+
+priv fn hole_told(line: [u8]) -> Option<ToldHole> {
+    let words: Vec<Vec<u8>> = [[]]
+    for b in line { if b == ' ' { words.push([]) } else { words[words.len() - 1].push(b) } }
+    if words.len() != 5 { return .None }
+    let (from, to) = (page_number(words[1])?, page_number(words[2])?)
+    let (price, pool) = (decimal(words[3])?, decimal(words[4])?)
+    if from == 0 || from >= to || to > std.u32.MAX.to_u64() { return .None }
+    .Some(ToldHole { mint: page_key(words[0])?, hole: CoinHole { from: from.to_u32(), to: to.to_u32(), price, pool } })
+}
+
+priv fn decimal(text: [u8]) -> Option<f32> {
+    let name = Vec.into_str(text.to_vec()) ?? ""
+    let out: Option<f64> = try { .Some(std.num.parse_f64(name)?) } catch { _ => .None }
+    let one = (out?).to_f32()
+    if one.is_finite() && one >= 0.0 { .Some(one) } else { .None }
+}
+
+/// The coin was traded without us in this stretch as well. Those that touch are one, which ends as the last of them did.
+pub fn Coin.add_hole(mut c: Coin, hole: CoinHole) {
+    let one = hole
+    let holes: Vec<CoinHole> = []
+    for had in c.holes {
+        if had.to < one.from || had.from > one.to { holes.push(had); continue }
+        if had.to >= one.to { one.to = had.to; one.price = had.price; one.pool = had.pool }
+        if had.from < one.from { one.from = had.from }
+    }
+    holes.push(one)
+    holes.sort_by(|a, b| std.Ord.cmp(a.to, b.to))
+    while holes.len() > HOLES_MOST { let _ = taken(mut holes, shortest_hole(holes)) }
+    c.holes = move holes
+    c.whole = false
+}
+
+/// Writes these holes into their coins.
+pub fn Market.tell_holes(mut m: Market, list: [ToldHole]) -> HolesTold {
+    let out = HolesTold {}
+    let told: std.SecureMap<Key, bool> = std.SecureMap.with_key(m.secret)
+    for one in list {
+        let woken = !m.index.contains(one.mint)
+        let .Some(place) = m.place_of(one.mint) else { out.absent += 1; continue }
+        if !told.contains(one.mint) {
+            told.insert(one.mint, true)
+            out.coins.push(one.mint)
+            if woken { out.woken += 1 }
+            if m.coins[place].whole { out.whole += 1 }
+        }
+        m.coins[place].add_hole(one.hole)
+        out.holes += 1
+    }
+    out
+}
+
+/// Fails unless `now` is the market `was` with holes in those coins: every coin at its place, bit for bit but for them, and behind those what has come from
+/// the disk.
+priv fn holes_check(mut was: Market, now: Market, told: [Key]) fails { NoGraft } {
+    if was.since != now.since || was.now != now.now || was.slot != now.slot || was.sol_at != now.sol_at || was.made != now.made || was.trades != now.trades { fail NoGraft { why: "the new market is another one" } }
+    if was.makers.len() != now.makers.len() || was.venues.pools.len() != now.venues.pools.len() || was.funders.ring.len() != now.funders.ring.len() || was.cold.files.len() != now.cold.files.len() {
+        fail NoGraft { why: "the new market has not everything that the old one has" }
+    }
+    let holed: std.SecureMap<Key, bool> = std.SecureMap.with_key(was.secret)
+    for mint in told { holed.insert(mint, true) }
+    if now.coins.len() < was.coins.len() { fail NoGraft { why: "the new market has ${now.coins.len()} coins, the old one ${was.coins.len()}" } }
+    let keeps = was.keeps()
+    for i in 0..was.coins.len() {
+        if holed.contains(was.coins[i].mint) {
+            was.coins[i].holes = now.coins[i].holes.clone()
+            was.coins[i].whole = false
+        }
+        let (a, b): (view Coin, view Coin) = (was.coins[i], now.coins[i])
+        if a.known_at != b.known_at || a.known_slot != b.known_slot || cold_bytes(a, keeps) != cold_bytes(b, keeps) { fail NoGraft { why: "${a.mint.text()} has changed" } }
+    }
+    for mint in told {
+        let .Some(place) = now.find(mint) else { fail NoGraft { why: "${mint.text()} has left" } }
+        if now.coins[place].whole || now.coins[place].holes.len() == 0 { fail NoGraft { why: "${mint.text()} has no hole" } }
+    }
+}
+
+/// What the log hears about it.
+pub fn HolesTold.report(h: HolesTold, m: Market) -> str {
+    let out = "holes: ${h.holes} went into ${h.coins.len()} coins, ${h.woken} of them from the disk. ${h.whole} of them were called whole. ${h.absent} holes belong to coins that are not here\n"
+    let order: Vec<(u64, Key)> = Vec.with_capacity(h.coins.len())
+    for mint in h.coins { if m.find(mint) is .Some(place) { order.push((m.coins[place].wallets.len(), mint)) } }
+    order.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
+    for (wallets, mint) in order.view_of()[0..less(order.len(), HOLES_NAMES)] {
+        let .Some(place) = m.find(mint) else { continue }
+        let c: view Coin = m.coins[place]
+        let last = c.holes[c.holes.len() - 1]
+        out = "${out}  ${mint.text()} ${c.symbol}: $wallets wallets, ${c.holes.len()} holes, the last one from ${moment(last.from.to_u64())} to ${moment(last.to.to_u64())}\n"
+    }
+    out
+}
+
+/// The command. It ends the program: with 0 if OUT is there, and otherwise with 1 and the reason in the log.
+pub fn holes(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    let wrong: Option<str> = try {
+        holes_files(args[1], args[2], args[3], Scale.bare_metal())?
+        .None
+    } catch {
+        NoGraft { why } => .Some(why),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+        std.os.Errno { .. } => .Some("there is no chance to be had from this machine"),
+    }
+    if wrong is .Some(why) { std.sys.Stdio.eprintln("holes: $why") }
+    std.sys.Process.exit(if wrong is .None { 0 } else { 1 })
+}
+
+/// Makes the market file `to` out of `from` and a list of holes.
+fn holes_files(from: str, to: str, list: str, scale: Scale) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { NoGraft, std.os.Errno, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    graft_ready(to, from)?
+    let told = read_holes(std.sys.Fs.read_regular_bounded(list, HOLES_LIST_MOST)?)?
+    let key = graft_secret()?
+    let was = file_mark(from)?
+    let bytes: Vec<u8> = []
+    let coins: Vec<Key> = []
+    {
+        let m = graft_read(from, key, scale)?
+        let notes: Vec<str> = []
+        let far = ColdMaps.open(from, mut m, mut notes)
+        defer { far.close() }
+        if notes.len() > 0 { fail NoGraft { why: notes[0].clone() } }
+        std.sys.Stdio.eprintln("holes: $from has ${m.coins.len()} coins and ${m.cold.len()} on the disk, up to slot ${m.slot} at ${moment(m.now)}. $list has ${told.len()} holes. Read after ${graft_ms(start)} ms")
+        let done = m.tell_holes(told)
+        if m.cold.lost > 0 { fail NoGraft { why: "${m.cold.lost} coins in the folder cannot be read" } }
+        std.sys.Stdio.eprintln(done.report(m))
+        coins = move done.coins
+        bytes = m.snapshot()
+    }
+    let back = Market.restore_with(bytes, key, scale) ?? fail NoGraft { why: "no engine could read what has come out" }
+    let before = graft_read(from, key, scale)?
+    holes_check(mut before, back, coins)?
+    std.sys.Stdio.eprintln("holes: held against $from after ${graft_ms(start)} ms")
+    graft_put(to, bytes, from, was)?
+    std.sys.Stdio.eprintln("holes: $to has ${bytes.len()} bytes, written after ${graft_ms(start)} ms")
+}

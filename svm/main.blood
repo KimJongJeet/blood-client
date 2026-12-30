@@ -30,6 +30,7 @@
 ///                                              asked to stop
 ///   svm graft LIVE DONOR OUT BASE              puts into the market file LIVE what DONOR knows better, and writes OUT. BASE: the market out of which
 ///                                              both have come (`graft.blood`)
+///   svm holes MARKET OUT LIST                  writes the holes of a list into the coins of a market file, and writes OUT (`holes.blood`)
 namespace svm
 
 pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
@@ -97,6 +98,7 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             return
         }
         if args.len() == 5 && args[0] == "graft" { graft(args); return }
+        if args.len() == 4 && args[0] == "holes" { holes(args); return }
         if args.len() >= 1 && args[0] == "trace" {
             let input: Vec<u8> = if args.len() >= 2 {
                 std.sys.Fs.read(args[1])?
@@ -122,7 +124,7 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             std.sys.Stdio.write_out(lthash_report(world, parent_hex, sig_count, blockhash_hex) ?? "not a seed\n")?
             return
         }
-        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE | lthash WORLD | blake3 FILE | trace [FILE] | replay IN OUT ACCOUNTS BLOCKS [LAST | stay] | graft LIVE DONOR OUT BASE\n")?; return }
+        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE | lthash WORLD | blake3 FILE | trace [FILE] | replay IN OUT ACCOUNTS BLOCKS [LAST | stay] | graft LIVE DONOR OUT BASE | holes MARKET OUT LIST\n")?; return }
         let world = std.sys.Fs.read(args[1])?
         let trace = std.sys.Fs.read(args[2])?
         let text = if args[0] == "compare" {

@@ -678,13 +678,15 @@ priv fn Coin.come_back(mut c: Coin, is: Stand, now: u64) -> bool {
 priv fn Coin.gone_until(mut c: Coin, now: u64) {
     // After a while we do not know any more who has some of it, and how much.
     if c.known_at + PRICE_FRESH <= now { c.whole = false }
-    if c.holes.len() >= HOLES_MOST {
-        // The shortest one is the least loss.
-        let least: u64 = 0
-        for i in 1..c.holes.len() { if c.holes[i].to - c.holes[i].from < c.holes[least].to - c.holes[least].from { least = i } }
-        let _ = taken(mut c.holes, least)
-    }
+    if c.holes.len() >= HOLES_MOST { let _ = taken(mut c.holes, shortest_hole(c.holes)) }
     c.holes.push(CoinHole { from: c.known_at.to_u32(), to: now.to_u32(), price: c.price.to_f32(), pool: c.inside.to_f32() })
+}
+
+/// The place of the hole that is the least loss.
+priv fn shortest_hole(holes: [CoinHole]) -> u64 {
+    let least: u64 = 0
+    for i in 1..holes.len() { if holes[i].to - holes[i].from < holes[least].to - holes[least].from { least = i } }
+    least
 }
 
 /// The money that really lies in the coin's own curve or pool, in whole coins of the other side. Less than nothing if nobody has told us.

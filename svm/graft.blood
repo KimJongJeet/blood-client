@@ -358,11 +358,7 @@ priv fn Market.join_holes(mut m: Market, place: u64, d: Coin, until: u64, clear:
         if price > 0.0 && !coin_same(d.price, price.to_f64()) { holes.push(CoinHole { from: until.to_u32(), to: met.to_u32(), price, pool }) }
     }
     holes.sort_by(|a, b| std.Ord.cmp(a.to, b.to))
-    while holes.len() > HOLES_MOST {
-        let least: u64 = 0
-        for i in 1..holes.len() { if holes[i].to - holes[i].from < holes[least].to - holes[least].from { least = i } }
-        let _ = taken(mut holes, least)
-    }
+    while holes.len() > HOLES_MOST { let _ = taken(mut holes, shortest_hole(holes)) }
     let whole = c.whole || d.whole && clear && !long
     if whole && !c.whole { out.whole += 1 }
     m.coins[place].holes = move holes
@@ -751,13 +747,8 @@ priv fn graft_end(path: str, since: u64) -> u64 needs { std.sys.Fs } fails { NoG
 /// Makes the market file `to` out of `live` and `donor`, which have both come out of the one in `base`.
 fn graft_files(live: str, donor: str, to: str, base: str, scale: Scale) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { NoGraft, std.os.Errno, std.sys.IoError } {
     let start = std.perf.now_ns()
-    let fresh = "$to.tmp"
-    for one in [to.clone(), fresh.clone()] { if file_mark(one)? is .Some { fail NoGraft { why: "$one is there already" } } }
-    if cold_folder(to) != cold_folder(live) { fail NoGraft { why: "$to does not lie beside $live" } }
-    let secret: [u8; 16] = [0; 16]
-    let dice = std.sys.Random.bytes(16)?
-    for i in 0..16 { secret[i] = dice[i] }
-    let key = std.crypto.SipKey.from_bytes(secret)
+    graft_ready(to, live)?
+    let key = graft_secret()?
     let was = file_mark(live)?
     let bytes: Vec<u8> = []
     {
@@ -777,11 +768,30 @@ fn graft_files(live: str, donor: str, to: str, base: str, scale: Scale) needs { 
         std.sys.Stdio.eprintln("graft: joined after ${graft_ms(start)} ms")
     }
     if Market.restore_with(bytes, key, scale) is .None { fail NoGraft { why: "no engine could read what has come out" } }
-    if file_mark(live)? != was { fail NoGraft { why: "somebody has written to $live in the meantime" } }
+    graft_put(to, bytes, live, was)?
+    std.sys.Stdio.eprintln("graft: $to has ${bytes.len()} bytes, written after ${graft_ms(start)} ms")
+}
+
+/// Fails if there is a file at `to` already, or if it would lie beside another folder than the market file `from`.
+priv fn graft_ready(to: str, from: str) needs { std.sys.Fs } fails { NoGraft, std.sys.IoError } {
+    for one in [to.clone(), "$to.tmp"] { if file_mark(one)? is .Some { fail NoGraft { why: "$one is there already" } } }
+    if cold_folder(to) != cold_folder(from) { fail NoGraft { why: "$to does not lie beside $from" } }
+}
+
+priv fn graft_secret() -> std.crypto.SipKey needs { std.sys.Random } fails { std.os.Errno } {
+    let secret: [u8; 16] = [0; 16]
+    let dice = std.sys.Random.bytes(16)?
+    for i in 0..16 { secret[i] = dice[i] }
+    std.crypto.SipKey.from_bytes(secret)
+}
+
+/// Writes the new market to `to`, unless the file `from` out of which it was made has changed since it was `was`.
+priv fn graft_put(to: str, bytes: [u8], from: str, was: Option<FileMark>) needs { std.sys.Fs } fails { NoGraft, std.sys.IoError } {
+    let fresh = "$to.tmp"
+    if file_mark(from)? != was { fail NoGraft { why: "somebody has written to $from in the meantime" } }
     write_out(fresh, bytes)?
     std.sys.Fs.rename(fresh, to)?
     sync_names(to)?
-    std.sys.Stdio.eprintln("graft: $to has ${bytes.len()} bytes, written after ${graft_ms(start)} ms")
 }
 
 priv fn graft_ms(start: u64) -> u64 { (std.perf.now_ns() - start) / 1_000_000 }

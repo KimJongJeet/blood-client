@@ -1,0 +1,136 @@
+namespace svm
+
+// Holes that somebody tells: a coin that was traded while no engine watched it must not look as if nobody had touched it.
+
+/// What the command says about these files. Nothing if it has made the new one.
+priv fn holes_say(from: str, to: str, list: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    try { holes_files(from, to, list, Scale.bare_metal())?; "" } catch {
+        NoGraft { why } => why,
+        std.sys.IoError { path, .. } => path,
+        std.os.Errno { .. } => "no chance",
+    }
+}
+
+/// Why a list is none, or nothing.
+priv fn list_says(text: str) -> str { try { let _ = read_holes(std.bytes.of_str(text))?; "" } catch { NoGraft { why } => why } }
+
+test "a list of holes says of every line that is none which one it is" {
+    let mint = who(1).text()
+    let list = read_holes(std.bytes.of_str("# coin, from, to, price, pool\n$mint 1800000000 1800000060 2.5e-8 30.25\n\n$mint 1800000100 1800000200 0 0\n"))?
+    assert list.len() == 2 && list[0].mint == who(1) && list[1].mint == who(1)
+    assert list[0].hole.from == 1_800_000_000 && list[0].hole.to == 1_800_000_060 && list[0].hole.price == (0.000_000_025f64).to_f32() && list[0].hole.pool == 30.25f32
+    assert list[1].hole.price == 0.0f32 && list[1].hole.pool == 0.0f32
+    assert list_says("") == "" && list_says("$mint 5 6 0 0") == ""
+    for wrong in [
+        "$mint 5 6 0", "$mint 5 6 0 0 0", "$mint 6 6 0 0", "$mint 7 6 0 0", "$mint 0 6 0 0", "$mint 5 4294967296 0 0", "$mint 5 6 -1 0", "$mint 5 6 nan 0", "$mint 5 6 0 inf",
+        "$mint 5 6 x 0", "$mint five 6 0 0", "nobody 5 6 0 0", "$mint  5 6 0 0", "$mint 5 6 0 0\r",
+    ] { assert list_says("#\n$wrong\n") == "line 2 of the list is no hole" }
+}
+
+test "holes that touch are one, and of too many the shortest leaves" {
+    let (l, _, place) = one_coin()
+    let at = l.market.now.to_u32()
+    assert l.market.coins[place].whole
+    l.market.coins[place].holes = [CoinHole { from: at + 1_000, to: at + 1_100, price: 3.0, pool: 30.0 }]
+    // Ends where the other one begins: what the coin cost when that one was over still counts.
+    l.market.coins[place].add_hole(CoinHole { from: at + 500, to: at + 1_000, price: 2.0, pool: 20.0 })
+    let one = l.market.coins[place].holes.clone()
+    assert one.len() == 1 && one[0].from == at + 500 && one[0].to == at + 1_100 && one[0].price == 3.0f32 && one[0].pool == 30.0f32 && !l.market.coins[place].whole
+    // One that goes on longer is the last word, one inside of it is none.
+    l.market.coins[place].add_hole(CoinHole { from: at + 1_050, to: at + 1_200, price: 4.0, pool: 40.0 })
+    l.market.coins[place].add_hole(CoinHole { from: at + 600, to: at + 700, price: 9.0, pool: 90.0 })
+    let two = l.market.coins[place].holes.clone()
+    assert two.len() == 1 && two[0].from == at + 500 && two[0].to == at + 1_200 && two[0].price == 4.0f32 && two[0].pool == 40.0f32
+    // They stand in their order, and one that closes the way between two makes one of all three.
+    l.market.coins[place].add_hole(CoinHole { from: at + 2_000, to: at + 2_100, price: 6.0, pool: 60.0 })
+    l.market.coins[place].add_hole(CoinHole { from: at + 100, to: at + 200, price: 1.0, pool: 10.0 })
+    assert l.market.coins[place].holes.len() == 3 && l.market.coins[place].holes[0].to == at + 200 && l.market.coins[place].holes[2].to == at + 2_100
+    l.market.coins[place].add_hole(CoinHole { from: at + 1_200, to: at + 2_000, price: 5.0, pool: 50.0 })
+    let three = l.market.coins[place].holes.clone()
+    assert three.len() == 2 && three[1].from == at + 500 && three[1].to == at + 2_100 && three[1].price == 6.0f32
+    for i in 0..HOLES_MOST { l.market.coins[place].add_hole(CoinHole { from: at + 3_000 + i.to_u32() * 100, to: at + 3_050 + i.to_u32() * 100 - (if i == 5 { 1u32 } else { 0 }), price: 1.0, pool: 1.0 }) }
+    let many = l.market.coins[place].holes.clone()
+    assert many.len() == HOLES_MOST && many[0].to == at + 200 && many[1].to == at + 2_100
+    for hole in many { assert hole.to - hole.from >= 50 }
+}
+
+test "the command writes holes into the coins of a list, those on the disk as well, and changes nothing else" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("holes")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let (at, out, list) = ("$spot/market.bin", "$spot/new.bin", "$spot/list.txt")
+        for n in 1u64..4 { let _ = cold_coin_of(mut l, n, who(2)) }
+        let start = l.market.now
+        {
+            let files = cold_begin(spot, mut l)?
+            defer { files.close() }
+            cold_wait(mut l)
+            assert l.market.coins.len() == 0 && l.market.cold.len() == 3
+            files.flush(mut l.market)?
+            for n in 4u64..7 { let _ = cold_coin_of(mut l, n, who(3)) }
+            write_out(at, l.market.snapshot())?
+        }
+        let names = ["market.bin", "market.cold/1700000000.coins", "market.cold/1700000000.funders", "market.cold/1700000000.lines"]
+        let was: Vec<Vec<u8>> = []
+        for name in names { was.push(std.sys.Fs.read("$spot/$name")?) }
+        // The second coin lies on the disk, the fifth one does not, and nobody knows the ninth.
+        let (two, five, nine) = (synth_key(2, 0xc0), synth_key(5, 0xc0), synth_key(9, 0xc0))
+        write_out(list, std.bytes.of_str("${two.text()} ${start + 60} ${start + 360} 0.00000004 35\n${five.text()} ${start + 100} ${start + 200} 0 0\n${five.text()} ${start + 200} ${start + 300} 0.00000005 36.5\n${nine.text()} 5 6 0 0\n"))?
+        // It does nothing if something is wrong, and says what.
+        write_out("$spot/bad.txt", std.bytes.of_str("${two.text()} 6 5 0 0"))?
+        write_out("$spot/none.bin", std.bytes.of_str("this is no market at all, but it is long enough"))?
+        assert holes_say(at, out, "$spot/bad.txt") == "line 1 of the list is no hole"
+        assert holes_say(at, out, "$spot/nobody.txt").contains("nobody.txt")
+        assert holes_say("$spot/none.bin", out, list).contains("holds no market")
+        assert holes_say(at, "$spot/market.cold/new.bin", list).contains("does not lie beside")
+        assert holes_say(at, at, list).contains("is there already")
+        assert file_mark(out)? is .None && file_mark("$out.tmp")? is .None
+        assert holes_say(at, out, list) == ""
+        assert holes_say(at, out, list).contains("is there already")
+        for i in 0..names.len() { assert std.sys.Fs.read("$spot/${names[i]}")? == was[i] }
+
+        let (then, now) = (calm_live(), calm_live())
+        assert then.load_files(at) is .Some && now.load_files(out) is .Some
+        let .Some(one) = then.open_cold(at) else { assert false; return }
+        defer { one.close() }
+        let .Some(other) = now.open_cold(out) else { assert false; return }
+        defer { other.close() }
+        assert now.market.count() == 6 && now.market.cold.len() == 2 && now.market.slot == then.market.slot && now.market.trades == then.market.trades
+        for n in 1u64..7 {
+            let (.Some(i), .Some(k)) = (then.market.place_of(synth_key(n, 0xc0)), now.market.place_of(synth_key(n, 0xc0))) else { assert false; return }
+            let holed = n == 2 || n == 5
+            assert then.market.coins[i].whole && then.market.coins[i].holes.len() == 0 && now.market.coins[k].whole == !holed && now.market.coins[k].holes.len() == (if holed { 1 } else { 0 })
+            then.market.coins[i].whole = !holed
+            then.market.coins[i].holes = now.market.coins[k].holes.clone()
+            assert cold_bytes(then.market.coins[i], then.market.keeps()) == cold_bytes(now.market.coins[k], now.market.keeps())
+        }
+        // The two holes of the fifth one touch.
+        let hole = now.market.coins[now.market.find(five) ?? 0].holes[0]
+        assert hole.from.to_u64() == start + 100 && hole.to.to_u64() == start + 300 && hole.pool == 36.5f32
+        assert asked(mut now, "/market/about/${two.text()}").contains("\"whole\":0,") && asked(mut now, "/market/about/${synth_key(1, 0xc0).text()}").contains("\"whole\":1,")
+    }
+}
+
+test "the new market is held against the old one, and any other difference is told" {
+    let l = calm_live()
+    for n in 1u64..4 { let _ = cold_coin_of(mut l, n, who(2)) }
+    let was = l.market.snapshot()
+    let key = std.crypto.SipKey.from_bytes([3; 16])
+    let two = synth_key(2, 0xc0)
+    let hole = ToldHole { mint: two, hole: CoinHole { from: l.market.now.to_u32() - 100, to: l.market.now.to_u32() - 50, price: 0.0, pool: 0.0 } }
+    let done = l.market.tell_holes([hole])
+    assert done.holes == 1 && done.coins == [two] && done.whole == 1 && done.woken == 0 && done.absent == 0
+    for wrong in 0u64..7 {
+        let .Some(before) = Market.restore(was, key) else { assert false; return }
+        let .Some(now) = Market.restore(l.market.snapshot(), key) else { assert false; return }
+        if wrong == 1 { now.coins[0].holders += 1 }
+        if wrong == 2 { now.coins[2].known_at += 1 }
+        if wrong == 3 { now.coins[1].wallets[0].amount += 1 }
+        if wrong == 4 { now.coins[1].holes = [] }
+        if wrong == 5 { now.trades += 1 }
+        if wrong == 6 { now.coins.truncate(2) }
+        let says = try { holes_check(mut before, now, done.coins)?; "" } catch { NoGraft { why } => why }
+        assert if wrong == 0 { says == "" } else if wrong == 4 { says.contains("has no hole") } else if wrong == 5 { says.contains("another one") } else if wrong == 6 { says.contains("has 2 coins") } else { says.contains("has changed") }
+    }
+}
