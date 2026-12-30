@@ -191,8 +191,10 @@ impl Source<ArchiveFile> {
     }
 }
 
-/// Entry of the subcommand. `--check <folder>` reads a finished load once more, see [`check_finished`].
+/// Entry of the subcommand. With `--check <folder>` a finished load is read once more ([`check_finished`]), with
+/// `--sum <folder>` the accounts of a store are added up ([`sum_of_store`]).
 pub fn run_cli(args: &[String]) -> Result<()> {
+    raise_open_file_limit();
     let mut named: HashMap<&str, &str> = HashMap::new();
     for pair in args.chunks(2) {
         let &[ref name, ref value] = pair else {
@@ -201,10 +203,16 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         named.insert(name.as_str(), value.as_str());
     }
     let mut path = |name: &str| named.remove(name).map(PathBuf::from);
-    if let Some(dir) = path("--check") {
+    if let Some(dir) = path("--check").or_else(|| path("--sum")) {
+        let is_store = args.iter().any(|arg| arg == "--sum");
         let tmp = path("--tmp").unwrap_or_else(|| dir.join("tmp"));
-        let threads = named.remove("--threads").map_or(Ok(FastloadConfig::new(dir.clone()).threads), str::parse)?;
-        println!("{}", check_finished(&dir, &tmp, threads)?);
+        let usual = FastloadConfig::new(dir.clone()).threads;
+        let threads = named.remove("--threads").map_or(Ok(usual), str::parse)?;
+        let found = match is_store {
+            true => serde_json::to_string(&sum_of_store(&dir, threads)?)?,
+            false => check_finished(&dir, &tmp, threads)?,
+        };
+        println!("{found}");
         return Ok(());
     }
     let file = path("--file").ok_or_else(|| anyhow!("--file <snapshot.tar.zst> is missing"))?;
@@ -1827,35 +1835,14 @@ fn the_same_sum(sum: &Lattice, manifest: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
-/// Reads the accounts of a finished load once more, from the files that the store takes over, and returns the hash of
-/// their sum. It is an error if the bank has another one, or if the number of rows is not the one in the report.
-fn check_finished(dir: &Path, tmp: &Path, threads: usize) -> Result<String> {
+/// Reads all rows of the column family `accounts` and returns their sum and their number.
+fn sum_of_accounts(db: &DB, accounts: &str, threads: usize) -> Result<(Lattice, u64)> {
     /// The first bits of the key tell to which part an account belongs.
     const PARTS: u32 = 4096;
-    let report = read_report(dir)?;
-    let options = CfOptions {
-        block_cache: Cache::new_lru_cache(256 << 20),
-        is_prod: true,
-        tuning: DbSiliconTuning::default(),
-    };
-    let mut db_opts = Options::default();
-    db_opts.create_if_missing(true);
-    db_opts.create_missing_column_families(true);
-    db_opts.set_use_direct_reads(cfg!(target_os = "linux"));
-    let links = tmp.join("links");
-    fs::create_dir_all(&links)?;
-    let db = DB::open_cf_with_opts(
-        &db_opts,
-        tmp.join("db"),
-        [("default", Options::default()), (CF_ACCOUNTS, options.of(CF_ACCOUNTS))],
-    )?;
-    let accounts = || db.cf_handle(CF_ACCOUNTS).ok_or_else(|| anyhow!("missing column family: {CF_ACCOUNTS}"));
-    ingest_files(&db, &accounts()?, dir, &links, report.files.get(CF_ACCOUNTS).map_or(&[], Vec::as_slice))?;
-
     let next = AtomicU64::new(0);
     let read = || -> Result<(Lattice, u64)> {
         lower_priority();
-        let cf = accounts()?;
+        let cf = db.cf_handle(accounts).ok_or_else(|| anyhow!("missing column family: {accounts}"))?;
         let (mut sum, mut rows) = (Lattice::default(), 0);
         loop {
             let part = next.fetch_add(1, Ordering::Relaxed) as u32;
@@ -1887,10 +1874,56 @@ fn check_finished(dir: &Path, tmp: &Path, threads: usize) -> Result<String> {
         }
         Ok(())
     })?;
+    Ok((sum, rows))
+}
+
+/// Reads the accounts of a finished load once more, from the files that the store takes over, and returns the hash of
+/// their sum. It is an error if the bank has another one, or if the number of rows is not the one in the report.
+fn check_finished(dir: &Path, tmp: &Path, threads: usize) -> Result<String> {
+    let report = read_report(dir)?;
+    let options = CfOptions {
+        block_cache: Cache::new_lru_cache(256 << 20),
+        is_prod: true,
+        tuning: DbSiliconTuning::default(),
+    };
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true);
+    db_opts.set_use_direct_reads(cfg!(target_os = "linux"));
+    let links = tmp.join("links");
+    fs::create_dir_all(&links)?;
+    let families = [("default", Options::default()), (CF_ACCOUNTS, options.of(CF_ACCOUNTS))];
+    let db = DB::open_cf_with_opts(&db_opts, tmp.join("db"), families)?;
+    {
+        let cf = db.cf_handle(CF_ACCOUNTS).ok_or_else(|| anyhow!("missing column family: {CF_ACCOUNTS}"))?;
+        ingest_files(&db, &cf, dir, &links, report.files.get(CF_ACCOUNTS).map_or(&[], Vec::as_slice))?;
+    }
+    let (sum, rows) = sum_of_accounts(&db, CF_ACCOUNTS, threads)?;
     if rows != report.accounts {
         bail!("the files hold {rows} accounts, not {}", report.accounts);
     }
     the_same_sum(&sum, &fs::read(dir.join(MANIFEST_FILE))?)
+}
+
+/// What the accounts of a store add up to, one that nobody else has open. A snapshot of the same slot has the same
+/// hash in its name if every account is right.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct StoreSum {
+    slot: u64,
+    hash: String,
+    accounts: u64,
+    /// Accounts whose value is not certain at `slot`.
+    in_doubt: u64,
+}
+
+fn sum_of_store(path: &Path, threads: usize) -> Result<StoreSum> {
+    if !path.join("CURRENT").exists() {
+        bail!("there is no store in {}", path.display());
+    }
+    let db = StateDb::open(path, 256)?;
+    let (sum, accounts) = sum_of_accounts(&db.db, db.account_set.name_of(CF_ACCOUNTS), threads)?;
+    let in_doubt = db.exact.view.load().lost.len() as u64;
+    Ok(StoreSum { slot: db.exact_slot(), hash: sum.name(), accounts, in_doubt })
 }
 
 // ============================================================================
@@ -2716,6 +2749,13 @@ mod tests {
         for wrong in ["lamports", "sum"] {
             assert!(!dir.path().join(wrong).join(REPORT_FILE).exists(), "{wrong}");
         }
+
+        // A store that has taken it over says the same.
+        let store = dir.path().join("store");
+        let db = StateDb::open(&store, 64).unwrap();
+        put_with_the_other_loader(&db, &vecs);
+        drop(db);
+        assert_eq!(Some(sum_of_store(&store, 3).unwrap().hash), report.hash);
 
         // The files themselves say the same, and one that is not right is found.
         let (right, tmp) = (dir.path().join("right"), dir.path().join("tmp"));
