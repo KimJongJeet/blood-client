@@ -5539,122 +5539,18 @@ impl RpcEngine {
                 }
             }
 
-            if simulation_ran(&sim) {
-                if let Some(formatted) = format_svm_simulate_bundle(&sim, &tx_sigs, want_inner) {
-                    return ok_outcome(
-                        id,
-                        formatted,
-                        if hydrated_from_state {
-                            "blood-state"
-                        } else {
-                            "blood-svm"
-                        },
-                    );
-                }
-            } else {
-                return err_outcome(id, ERR_SERVER_ERROR, &simulation_refusal(&sim), "blood-svm");
-            }
-        }
-
-        // Fallback: run sequential local `/market/rpc/simulate` for each tx when `/simulate-bundle` is unavailable.
-        let single_path = if want_inner {
-            "/market/rpc/simulate?inner=1"
-        } else {
-            "/market/rpc/simulate"
-        };
-        let mut results = Vec::with_capacity(wire_txs.len());
-        let mut total_cu: u64 = 0;
-        let mut max_slot: u64 = 0;
-        let mut failed_index: Option<usize> = None;
-
-        for (idx, wire) in wire_txs.into_iter().enumerate() {
-            let Some(sim) = self
-                .post_node_json(single_path, "application/octet-stream", wire, true)
-                .await
-            else {
-                return err_outcome(
-                    id,
-                    ERR_SERVER_ERROR,
-                    "Blood SVM bundle simulator unavailable",
-                    "blood-svm",
-                );
-            };
             if !simulation_ran(&sim) {
                 return err_outcome(id, ERR_SERVER_ERROR, &simulation_refusal(&sim), "blood-svm");
             }
-            max_slot = max_slot.max(json_u64_any(&sim, &["slot"]).unwrap_or(0));
-            let err_val = sim.get("err").cloned().unwrap_or(Value::Null);
-            let cu = json_u64_any(&sim, &["unitsConsumed", "units_consumed"]).unwrap_or(0);
-            total_cu = total_cu.saturating_add(cu);
-            let logs = sim
-                .get("logs")
-                .cloned()
-                .filter(Value::is_array)
-                .unwrap_or_else(|| Value::Array(Vec::new()));
-            let return_data = sim
-                .get("returnData")
-                .or_else(|| sim.get("return_data"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let inner = if want_inner {
-                sim.get("innerInstructions")
-                    .or_else(|| sim.get("inner_instructions"))
-                    .cloned()
-                    .filter(Value::is_array)
-                    .unwrap_or_else(|| Value::Array(Vec::new()))
-            } else {
-                Value::Null
+            let source = if hydrated_from_state { "blood-state" } else { "blood-svm" };
+            return match format_svm_simulate_bundle(&sim, &tx_sigs, want_inner) {
+                Some(formatted) => ok_outcome(id, formatted, source),
+                None => err_outcome(id, ERR_SERVER_ERROR, "The engine has not run the whole bundle", source),
             };
-
-            let failed_here = !err_val.is_null();
-            results.push(json!({
-                "err": err_val,
-                "logs": logs,
-                "unitsConsumed": cu,
-                "returnData": return_data,
-                "innerInstructions": inner,
-            }));
-            if failed_here && failed_index.is_none() {
-                failed_index = Some(idx);
-                break;
-            }
         }
 
-        let summary = match failed_index {
-            None => json!("succeeded"),
-            Some(fi) => {
-                let tx_err = results
-                    .get(fi)
-                    .and_then(|r| r.get("err"))
-                    .cloned()
-                    .unwrap_or_else(|| json!("failed"));
-                let tx_sig = tx_sigs.get(fi).and_then(|s| s.clone());
-                json!({
-                    "failed": {
-                        "error": {
-                            "TransactionFailure": [fi, tx_err],
-                        },
-                        "txSignature": tx_sig,
-                    }
-                })
-            }
-        };
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": "blood-svm",
-                    "slot": max_slot,
-                },
-                "value": {
-                    "summary": summary,
-                    "transactionResults": results,
-                    "totalUnitsConsumed": total_cu,
-                }
-            }),
-            "blood-svm",
-        )
+        // To run its transactions one by one says nothing: each of them builds on what those before it did.
+        err_outcome(id, ERR_SERVER_ERROR, ENGINE_AWAY, "blood-svm")
     }
 
     async fn rpc_get_bundle_statuses(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -9074,6 +8970,8 @@ fn collect_missing_and_stale_keys(sim: &Value) -> Vec<String> {
     keys
 }
 
+/// The answer for a bundle. `None` if the engine has not run all of it: a bundle ends at its first transaction that fails,
+/// and without one it takes all of them.
 fn format_svm_simulate_bundle(
     sim: &Value,
     tx_sigs: &[Option<String>],
@@ -9121,11 +9019,15 @@ fn format_svm_simulate_bundle(
         }));
     }
 
-    let failed_index = match sim.get("failedIndex").or_else(|| sim.get("failed_index")) {
-        Some(Value::Null) => None,
-        Some(v) => v.as_u64().map(|n| n as usize),
-        None => first_err_idx,
+    let named = sim.get("failedIndex").or_else(|| sim.get("failed_index")).and_then(Value::as_u64);
+    let failed_index = named.map(|n| n as usize).or(first_err_idx);
+    let has_run = match failed_index {
+        Some(failed) => results.get(failed).is_some_and(|result| !result["err"].is_null()),
+        None => results.len() == tx_sigs.len(),
     };
+    if !has_run {
+        return None;
+    }
     let total_cu =
         json_u64_any(sim, &["totalUnitsConsumed", "total_units_consumed"]).unwrap_or(computed_cu);
 
@@ -10684,6 +10586,58 @@ mod tests {
             read_response_json(engine.handle_post(&headers, Bytes::from(req_bad)).await).await;
         assert_eq!(res_bad[0]["error"]["code"], ERR_INVALID_PARAMS);
         assert_eq!(res_bad[1]["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn a_bundle_that_has_not_run_to_its_end_is_no_success() {
+        let ok = json!({ "err": null, "logs": ["ok"], "unitsConsumed": 500 });
+        let failed = json!({ "err": { "InstructionError": [0, { "Custom": 1 }] }, "logs": ["no"], "unitsConsumed": 150 });
+        let said = Arc::new(Mutex::new(Value::Null));
+        let (bundle, alone) = (Arc::clone(&said), ok.clone());
+        let router = Router::new()
+            .route("/market/rpc/simulate-bundle", post(move || {
+                let said = bundle.lock().unwrap().clone();
+                async move { if said.is_null() { Err(StatusCode::SERVICE_UNAVAILABLE) } else { Ok(Json(said)) } }
+            }))
+            // Each of them goes through if it runs alone.
+            .route("/market/rpc/simulate", post(move || {
+                let mut sim = alone.clone();
+                (sim["slot"], sim["sure"]) = (json!(320_000_500u64), json!(true));
+                async move { Json(sim) }
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let (engine, _db, _dir) = build_engine(url, "");
+
+        let bundle: Vec<String> = [0x71, 0x72]
+            .map(|n| base64::engine::general_purpose::STANDARD.encode(build_minimal_signed_tx(n).0))
+            .to_vec();
+        let ask = |results: Option<Vec<&Value>>, failed_index: Value| {
+            *said.lock().unwrap() = results.map_or(Value::Null, |results| {
+                json!({ "slot": 320_000_500u64, "sure": true, "failedIndex": failed_index, "results": results })
+            });
+            let params = json!([{ "encodedTransactions": bundle }]);
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "simulateBundle", "params": params }).to_string();
+            let engine = &engine;
+            async move { read_response_json(engine.handle_post(&HeaderMap::new(), Bytes::from(body)).await).await.2 }
+        };
+
+        let whole = ask(Some(vec![&ok, &ok]), Value::Null).await;
+        assert_eq!(whole["result"]["value"]["summary"], "succeeded");
+        for index in [json!(1), Value::Null] {
+            let stopped = ask(Some(vec![&ok, &failed]), index).await;
+            let failure = &stopped["result"]["value"]["summary"]["failed"]["error"]["TransactionFailure"];
+            assert_eq!(*failure, json!([1, { "InstructionError": [0, { "Custom": 1 }] }]));
+        }
+        let first = ask(Some(vec![&failed]), json!(0)).await;
+        assert_eq!(first["result"]["value"]["summary"]["failed"]["error"]["TransactionFailure"][0], 0);
+
+        // The second one is missing, or the one that is said to have failed.
+        for (results, index) in [(Some(vec![&ok]), Value::Null), (Some(vec![&ok]), json!(1)), (Some(vec![]), Value::Null), (None, Value::Null)] {
+            let answer = ask(results, index).await;
+            assert_eq!((answer.get("result"), &answer["error"]["code"]), (None, &json!(ERR_SERVER_ERROR)), "{answer}");
+        }
     }
 
     #[tokio::test]
