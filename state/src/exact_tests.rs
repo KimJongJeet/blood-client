@@ -1021,8 +1021,45 @@ fn only_what_has_changed_is_written_and_silent_changes_are_reported() {
     let report = db.apply_layer(layer(70, 204, &older[1..]), false).unwrap();
     assert_eq!((report.closed, report.untold), (1, vec![]));
     record(&db, 205, 204, &[]);
-    let report = db.apply_layer(layer(70, 205, &older[2..]), false).unwrap();
-    assert_eq!((report.closed, report.untold), (1, vec![B]));
+    let without_c = [&older[1..2], &older[3..]].concat();
+    let report = db.apply_layer(layer(70, 205, &without_c), false).unwrap();
+    assert_eq!((report.closed, report.untold), (1, vec![C]));
+}
+
+#[test]
+fn what_the_chain_writes_by_itself_is_never_shown_as_right_at_the_tip() {
+    let (dir, db) = open();
+    let clock = crate::types::decode_base58_32("GaGQ2vyb3xuUwjKiq9tQQWoqhzWYh7LbiLXvqG2sUzzG");
+    let at = |db: &StateDb, key: Key| (read(db, key).slot, read(db, key).touched);
+    db.apply_layer(layer(80, 200, &[(A, sol(10)), (B, sol(20)), (clock, sol(1))]), false).unwrap();
+    record(&db, 201, 200, &[]);
+    record(&db, 202, 201, &[]);
+    assert_eq!([A, B, clock].map(|key| at(&db, key)), [(202, false), (202, false), (200, true)]);
+
+    // No block has told that B would change. It can happen again at any time, so from now on B is only right at X.
+    let report = db.apply_layer(layer(80, 202, &[(A, sol(10)), (B, sol(21)), (clock, sol(2))]), false).unwrap();
+    assert_eq!(report.untold, [B]);
+    record(&db, 203, 202, &[]);
+    let expected = [(203, false), (202, true), (202, true)];
+    assert_eq!([A, B, clock].map(|key| at(&db, key)), expected);
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    assert_eq!([A, B, clock].map(|key| at(&db, key)), expected);
+}
+
+#[test]
+fn what_a_validator_lists_without_a_change_is_not_a_silent_change() {
+    let (_dir, db) = open();
+    db.apply_layer(layer(80, 200, &[(A, sol(10)), (B, sol(20))]), false).unwrap();
+    record(&db, 201, 200, &[A]);
+    record(&db, 202, 201, &[]);
+    // The next validator starts from a newer base. It still has the traces of accounts that were closed long ago, and
+    // it has written B anew as it was.
+    let next = [(A, sol(11)), (B, sol(20)), (C, sol(0)), (D, sol(0))];
+    let report = db.apply_layer(layer(150, 202, &next), false).unwrap();
+    assert!(report.untold.is_empty());
+    record(&db, 203, 202, &[]);
+    assert_eq!([A, B].map(|key| read(&db, key).slot), [203, 203]);
 }
 
 #[test]

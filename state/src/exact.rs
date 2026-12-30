@@ -85,12 +85,13 @@ const TOUCH_MAGIC: &[u8; 4] = b"TCH1";
 /// Length of the key of a touch row in `dirty_slots`: slot, start of the blockhash, b'T'.
 pub const TOUCH_KEY_LEN: usize = 17;
 
-/// Sysvars that the runtime writes in every slot without a transaction.
-pub const EVERY_SLOT_SYSVARS: [Key; 4] = [
+/// Accounts that the runtime writes in every slot without a transaction. The last one is its clock in nanoseconds.
+pub const EVERY_SLOT_SYSVARS: [Key; 5] = [
     crate::types::decode_base58_32("SysvarC1ock11111111111111111111111111111111"),
     crate::types::decode_base58_32("SysvarS1otHashes111111111111111111111111111"),
     crate::types::decode_base58_32("SysvarS1otHistory11111111111111111111111111"),
     crate::types::decode_base58_32("SysvarRecentB1ockHashes11111111111111111111"),
+    crate::types::decode_base58_32("GaGQ2vyb3xuUwjKiq9tQQWoqhzWYh7LbiLXvqG2sUzzG"),
 ];
 
 /// The runtime writes accounts of these owners at the start of an epoch without a transaction: stake
@@ -977,7 +978,8 @@ pub struct ExactState {
     /// Rows come from snapshots only, also while there is no exact slot yet.
     pub snapshots_only: AtomicBool,
     pub touch: TouchIndex,
-    /// Accounts that the runtime writes without a transaction, see `runtime_written`.
+    /// Accounts that the runtime writes without a transaction, see `runtime_written`, and all that a layer has ever
+    /// reported as changed without a word of the blocks.
     pub runtime: ArcSwap<HashSet<Key>>,
     pub last: Mutex<Arc<LastLayer>>,
     /// The last layers of the two bases before, if we come back to them.

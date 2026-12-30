@@ -120,6 +120,8 @@ const META_BANK_INFLATION: &[u8] = b"bank_inflation";
 const META_EXACT: &[u8] = b"exact_state";
 /// Accounts in doubt with the slot at which the value was right for the last time, 40 bytes each.
 const META_EXACT_LOST: &[u8] = b"exact_lost";
+/// Accounts that have changed without a word of the blocks, one after the other.
+const META_UNTOLD: &[u8] = b"untold_accounts";
 /// Rows in `dirty_slots` with the accounts that the newest layer has listed: this byte, base, slot, part.
 const LAYER_KEYS: u8 = 0xff;
 /// Rows of a layer per write batch. Other writers wait for one batch at most.
@@ -177,14 +179,14 @@ const NON_MUTABLE_RESERVED_KEYS: [[u8; 32]; 31] = [
     decode_base58_32("SysvarLastRestartS1ot1111111111111111111111"),
     decode_base58_32("Sysvar1nstructions1111111111111111111111111"),
     decode_base58_32("SysvarFees111111111111111111111111111111111"),
-    decode_base58_32("SysvarRewards11111111111111111111111111111"),
+    decode_base58_32("SysvarRewards111111111111111111111111111111"),
     decode_base58_32("SysvarS1otHistory11111111111111111111111111"),
     decode_base58_32("Config1111111111111111111111111111111111111"),
     decode_base58_32("Feature111111111111111111111111111111111111"),
     STAKE_PROGRAM_ID,
     decode_base58_32("StakeConfig11111111111111111111111111111111"),
     decode_base58_32("ZkE1Gama1Proof11111111111111111111111111111"),
-    decode_base58_32("ZkTokenProof111111111111111111111111111111"),
+    decode_base58_32("ZkTokenProof1111111111111111111111111111111"),
 ];
 
 #[inline]
@@ -5529,7 +5531,8 @@ impl StateDb {
         if old.slot > 0 && last_is_known && !report.started_over {
             let new = of.iter().filter(|(key, print)| last.of.get(*key) != Some(*print));
             let new: Vec<Key> = new.map(|(key, _)| *key).collect();
-            for key in new.iter().filter(|_| report.told) {
+            let mut untold = Vec::new();
+            for key in new.iter().filter(|key| report.told && !old.lost.contains_key(*key)) {
                 // Without a fingerprint, or if it was not listed before and the base was higher, the
                 // account may have changed before the exact slot.
                 let sure = match last.of.get(key) {
@@ -5539,13 +5542,19 @@ impl StateDb {
                 if sure {
                     let row = layer.row(key);
                     if !self.exact.touched(&old, layer.slot, key, row.as_ref()) {
-                        report.untold.push(*key);
+                        untold.push(*key);
                     }
                 }
             }
+            report.untold = self.with_other_values(&layer, untold)?;
             changed = Some(new);
         }
         report.changed = changed.as_ref().map_or(of.len(), Vec::len);
+        // The chain writes these by itself, and it will do so again.
+        if !report.untold.is_empty() {
+            self.keep_untold(&report.untold)?;
+            runtime.extend(&report.untold);
+        }
 
         let layer = Arc::new(layer);
         view.layer = Some(Arc::clone(&layer));
@@ -5592,6 +5601,48 @@ impl StateDb {
         self.forget_layer_keys(&[&unfinished[..], &[layer.base]].concat())?;
         report.written = seen.elapsed();
         Ok(report)
+    }
+
+    /// Those of `keys` that `layer` gives another value than the stored one. Validators also list accounts that were
+    /// closed long ago, or that were written again as they were.
+    fn with_other_values(&self, layer: &Layer, mut keys: Vec<Key>) -> Result<Vec<Key>> {
+        let mut other = HashSet::new();
+        for part in keys.chunks(LAYER_WRITE_BATCH) {
+            for (key, row) in part.iter().zip(self.stored_accounts(part)?) {
+                let old = row.as_deref().filter(|row| row.lamports > 0);
+                let new = layer.find(key).filter(|account| account.lamports > 0);
+                let is_same = match (old, new) {
+                    (None, None) => true,
+                    (Some(old), Some(new)) => {
+                        (old.lamports, old.owner, old.executable) == (new.lamports, new.owner, new.executable)
+                            && old.data == new.data
+                    }
+                    _ => false,
+                };
+                if !is_same {
+                    other.insert(*key);
+                }
+            }
+        }
+        keys.retain(|key| other.contains(key));
+        Ok(keys)
+    }
+
+    /// Remembers accounts that have changed without a word of the blocks, also after a restart.
+    fn keep_untold(&self, new: &[Key]) -> Result<()> {
+        let mut keys = self.untold()?;
+        let known = keys.len();
+        keys.extend(new);
+        if keys.len() > known {
+            let row: Vec<u8> = keys.into_iter().flatten().collect();
+            self.db.put_cf(&self.cf(CF_META)?, META_UNTOLD, row)?;
+        }
+        Ok(())
+    }
+
+    fn untold(&self) -> Result<HashSet<Key>> {
+        let row = self.db.get_cf(&self.cf(CF_META)?, META_UNTOLD)?.unwrap_or_default();
+        Ok(row.chunks_exact(32).map(|key| Key::try_from(key).unwrap()).collect())
     }
 
     /// Which accounts that `layer` does not list are closed, and which are in doubt after it.
@@ -6088,7 +6139,7 @@ impl StateDb {
     }
 
     fn load_runtime_written(&self) -> Result<()> {
-        let mut runtime = HashSet::new();
+        let mut runtime = self.untold()?;
         let cf = self.cf(CF_EPOCH_STAKES)?;
         let first = [MIRROR_PREFIX_VOTE];
         for item in self
