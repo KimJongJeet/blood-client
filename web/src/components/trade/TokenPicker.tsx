@@ -43,7 +43,7 @@ export function TokenButton({ token, onPick, label }: { token: Token | null; onP
   );
 }
 
-function Picker({ onPick }: { onPick: (token: Token) => void }) {
+export function Picker({ onPick }: { onPick: (token: Token) => void }) {
   const [text, setText] = useState("");
   const common = useCommon();
   const coin = useCoin();

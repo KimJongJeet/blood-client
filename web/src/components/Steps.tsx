@@ -14,7 +14,7 @@ export function Steps({ block }: { block: Block | null }) {
   return (
     <ul>
       <Step label="Shreds in place" share={all ? shreds / all : 0}>{shreds ? <Of n={shreds} all={all} /> : "…"}</Step>
-      <Step label="Sets signed by the leader" share={sets ? sealed / sets : 0}>{sealed ? <Of n={sealed} all={sets} /> : "…"}</Step>
+      <Step label="Leader signatures" share={sets ? sealed / sets : 0}>{sealed ? <Of n={sealed} all={sets} /> : "…"}</Step>
       <Step label="Entries in one chain" share={entries ? 1 : 0} broken={broken !== undefined && broken !== "bad signature"}>
         {entries ? <NumberFlow value={entries} locales="en-US" /> : "…"}
       </Step>
@@ -36,7 +36,7 @@ function Of({ n, all }: { n: number; all: number }) {
 
 function Step({ label, share, broken = false, children }: { label: string; share: number; broken?: boolean; children: React.ReactNode }) {
   return (
-    <li className="flex items-center gap-3.5 py-2 text-[17px]">
+    <li className="flex items-center gap-3.5 py-2 text-[17px] max-sm:gap-2.5 max-sm:text-[16px]">
       <span className={`relative grid size-7 shrink-0 place-items-center overflow-hidden rounded-full border ${broken ? "border-white bg-white text-black" : "border-white/30"}`} aria-hidden>
         {broken ? <X size={16} weight="bold" /> : <motion.span className="absolute inset-x-0 bottom-0 bg-blood" initial={false} animate={{ height: `${share * 100}%` }} transition={{ duration: 0.8, ease: "linear" }} />}
         {!broken && share >= 1 && <Check size={16} weight="bold" className="relative" />}
