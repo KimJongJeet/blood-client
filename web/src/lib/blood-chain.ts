@@ -1,5 +1,6 @@
 import "server-only";
 import { readAccounts, type Servers, type Standing, type Want } from "./account-read";
+import { base58 } from "./base58";
 import {
   calcSolanaRentExemption,
   type DecodedMintSupply,
@@ -212,6 +213,23 @@ export async function bloodFindAccounts(program: string, size: number, holds: re
   });
   if (!accounts.length && !(await everyoneIsFiled())) throw new RpcError("The accounts of this program cannot be read right now");
   return accounts.map(({ pubkey, account }) => ({ address: pubkey, data: bytesOf(account) }));
+}
+
+/** The accounts with the most of a coin in them, the fullest one first: whose they are, how much is in there, and at which slot.
+ *  Throws if there seem to be none while not every account is filed yet. */
+export async function bloodFullestAccounts(mint: string, program: string, most: number): Promise<{ slot: number; accounts: { owner: string; amount: bigint }[] }> {
+  // The state server has the accounts of a coin in this order. The mint comes first in them, and then what is asked for here.
+  const { context, value } = await rpc<{ context: { slot: number }; value: { accounts: { account: Account }[] } }>("getProgramAccountsV2", program, {
+    encoding: "base64",
+    commitment: "confirmed",
+    withContext: true,
+    filters: [{ memcmp: { offset: 0, bytes: mint } }],
+    dataSlice: { offset: 32, length: 40 },
+    limit: most,
+  });
+  if (!value.accounts.length && !(await everyoneIsFiled())) throw new RpcError("The accounts of this coin cannot be read right now");
+  const read = value.accounts.map(({ account }) => bytesOf(account));
+  return { slot: context.slot, accounts: read.map((bytes) => ({ owner: base58(bytes.subarray(0, 32)), amount: bytes.readBigUInt64LE(32) })) };
 }
 
 /** What the engine has of these as they are right now, and undefined for the rest. Nobody is waited for. */

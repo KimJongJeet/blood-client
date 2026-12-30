@@ -28,7 +28,7 @@ export type Spare = { pool: string | null; supply: number | null; sol: number | 
 const OURS_TIMEOUT_MS = 6_000;
 
 /** Older iPhones cannot join two signals. They do without the time limit. */
-const within = (signal: AbortSignal, ms = 9_000) => ({ signal: AbortSignal.any?.([signal, AbortSignal.timeout(ms)]) ?? signal });
+const within = (signal: AbortSignal, ms: number) => ({ signal: AbortSignal.any?.([signal, AbortSignal.timeout(ms)]) ?? signal });
 const good = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
 
 /** Lazy import for `"use client"` Blood helpers so pure candle utilities stay safe in server routes and Node tests. */
@@ -84,7 +84,7 @@ export function mergeCandleSeries(older: readonly Candle[], newer: readonly Cand
   return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
 
-/** Candles computed directly by our Blood SVM engine via `/api/candles/[mint]`, with seamless fallback to `/api/market/candles`. */
+/** Candles computed directly by our Blood SVM engine, via `/api/candles/[mint]`. Null if it knows of none. Throws if nobody answers. */
 export async function fromOurs(cut: Cut, count: number, before: number | null, signal: AbortSignal): Promise<{ whole: boolean; candles: Candle[] } | null> {
   if (signal.aborted) return null;
   const clamped = Math.min(Math.max(Math.round(count), 1), 1000);
@@ -94,32 +94,17 @@ export async function fromOurs(cut: Cut, count: number, before: number | null, s
     what: cut.what,
     unit: cut.unit,
   });
-  let beforeSec: number | null = null;
   if (before !== null) {
-    beforeSec = Math.floor(before);
+    const beforeSec = Math.floor(before);
     if (!Number.isFinite(beforeSec) || beforeSec <= 0) return null;
     params.set("before", String(beforeSec));
   }
 
-  try {
-    const response = await fetch(`/api/candles/${encodeURIComponent(cut.mint)}?${params.toString()}`, within(signal, OURS_TIMEOUT_MS));
-    if (response.ok) {
-      const body = (await response.json()) as { whole?: unknown; candles?: unknown } | null;
-      if (body && Array.isArray(body.candles)) {
-        return { whole: body.whole === true, candles: clean(body.candles) };
-      }
-    } else if (response.status === 404 || response.status === 400) {
-      return null;
-    }
-  } catch {
-    if (signal.aborted) return null;
-  }
-
-  if (signal.aborted) return null;
-  const oursModule = await loadOurs();
-  if (!oursModule) return null;
-  const res = await oursModule.ourCandles(cut, clamped, beforeSec, signal);
-  return res ? { whole: res.whole, candles: clean(res.candles) } : null;
+  const response = await fetch(`/api/candles/${encodeURIComponent(cut.mint)}?${params.toString()}`, within(signal, OURS_TIMEOUT_MS));
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`/api/candles says ${response.status}`);
+  const body = (await response.json()) as { whole?: unknown; candles?: unknown };
+  return { whole: body.whole === true, candles: clean(body.candles) };
 }
 
 /** Where the last candle stands that began at `time` or before, or -1. */

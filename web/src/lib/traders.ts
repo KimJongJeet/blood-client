@@ -25,8 +25,8 @@ export type Trader = {
 const reader = polled<Trader[] | null>(30_000, null, async (mint) => {
   if (!isAddress(mint)) return () => [];
   const ours = await ourTraders(mint);
-  return () => ours ?? [];
+  return (had) => ours ?? had;
 });
 
-/** The hundred wallets that made the most with a coin. Null until they are here. */
+/** The hundred wallets that made the most with a coin. Null until they are here, and as long as nobody knows them. */
 export const useTraders = (mint: string): Trader[] | null => reader.use(mint);

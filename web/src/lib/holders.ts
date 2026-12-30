@@ -27,11 +27,12 @@ export type Holder = {
 const reader = polled<Holder[] | null>(15_000, null, async (mint) => {
   if (!isAddress(mint)) return () => [];
   const ours = await ourHolders(mint);
-  return () => ours ?? [];
+  // Nobody knows them right now, and those that were there may still be there.
+  return (had) => ours ?? had;
 });
 
 /** The largest ones first, a hundred at most. */
 export function useHolders(mint: string, supply: number | null): Holder[] | null {
   const holders = reader.use(mint);
-  return useMemo(() => holders?.map((one) => ({ ...one, share: supply ? Math.min((one.amount / supply) * 100, 100) : null })) ?? null, [holders, supply]);
+  return useMemo(() => holders?.map((one) => ({ ...one, share: supply ? Math.min((one.amount / supply) * 100, 100) : one.share })) ?? null, [holders, supply]);
 }

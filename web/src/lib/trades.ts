@@ -31,6 +31,8 @@ type State = Pages & { busy: boolean };
 type OriginFields = Pick<Trade, "origin" | "masked" | "maskKind">;
 const NOTHING: State = { trades: null, next: null, busy: false };
 const PAGES = 4;
+/** Trades go on while our node restarts, so nobody waits longer than this for the next look. */
+const LONGEST = 10_000;
 const OUR_CURSOR = /^\d{1,12}$/;
 
 const hasOrigin = (trade: OriginFields): boolean => Boolean(trade.origin || trade.masked || trade.maskKind);
@@ -102,7 +104,7 @@ const reader = polled<State>(2_500, NOTHING, async (mint, had) => {
     if (joined === now && trades === now.trades) return now;
     return { ...joined, trades, busy: now.busy };
   };
-});
+}, LONGEST);
 
 const own = polled<Trade[] | null>(10_000, null, async (key) => {
   const [mint, trader] = key.split(" ");

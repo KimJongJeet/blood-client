@@ -224,7 +224,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
   }
 
   return Response.json(
-    { whole: false, candles: [], source: "none", error: "The candle engine is not ready right now." },
+    { whole: false, candles: [], source: "none", error: "The candles cannot be read right now." },
     { status: 503, headers: UNAVAILABLE_HEADERS },
   );
 }

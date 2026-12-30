@@ -56,7 +56,7 @@ export async function GET(request: Request) {
   const [stateText, newText] = await Promise.all([readMarket("/market/state", 1), readMarket("/market/new", 2)]);
   const parsedState = parseJson(stateText);
   if (!parsedState || typeof parsedState !== "object" || Array.isArray(parsedState)) {
-    return refuse("The replay engine is not ready right now.", 503);
+    return refuse("The trades cannot be read right now.", 503);
   }
 
   const state = record(parsedState);

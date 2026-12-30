@@ -237,6 +237,74 @@ test("pools of others that could not be looked for are looked for again right aw
 });
 
 // ---------------------------------------------------------------------------
+// Who holds a coin
+// ---------------------------------------------------------------------------
+
+test("who holds a coin that the engine has not followed all the time stands in the accounts of the coin", async () => {
+  const [wallet, other, pump] = [ME, Keypair.generate().publicKey, new PublicKey("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")];
+  const amm = Keypair.generate().publicKey;
+  // The wallet has two accounts, and each of them has less than the pool.
+  const inside: [PublicKey, bigint][] = [[amm, 500_000_000n], [wallet, 300_000_000n], [wallet, 250_000_000n], [other, 0n]];
+  const cut = ([owner, amount]: (typeof inside)[number]) => slip(coin, owner, amount).subarray(32, 72).toString("base64");
+  const list = { context: { slot: X }, value: { accounts: inside.map((one) => ({ pubkey: mine, account: { data: [cut(one), "base64"], owner: newer.toBase58() } })) } };
+  const has = { ...chain, ...me, [amm.toBase58()]: { owner: pump.toBase58(), data: Buffer.alloc(301), lamports: 3_000_000 } };
+  const told = (whole: number) => ({ whole, price: 0.25, supply: 1, wallets: [[other.toBase58(), 0, 1_000_000_000]] });
+  const pages = (more: Record<string, Page>) => site({ "/state/accounts": state(has), "/market/rpc/accounts": engine(), "/state/health": filed(true), [`/market/holders/${BLOOD}`]: () => told(0), ...more });
+  const holders = (home: ReturnType<typeof site>) => home.get("market/[...path]", { path: ["holders", BLOOD] });
+
+  const { status, body } = await holders(pages({ "rpc getProgramAccountsV2": () => list }));
+  assert.deepEqual([status, body.held, body.knownSlot, body.price], [200, 1, X, 0.25]);
+  assert.ok(Number(body.supply) > 900_000_000);
+  const empty = [null, null, null, null, null, null, 0];
+  assert.deepEqual(body.wallets, [[wallet.toBase58(), 0, 550, ...empty, 2.5, null], [amm.toBase58(), 2, 500, ...empty, 0.003, "PumpSwap"]]);
+  // An engine that knows them all is asked and nobody else, and what it says of some of them is still there if nobody else answers.
+  const whole = pages({ [`/market/holders/${BLOOD}`]: () => told(1) });
+  assert.deepEqual([(await holders(whole)).body, whole.asked.get("rpc getProgramAccountsV2")], [told(1), undefined]);
+  assert.deepEqual((await holders(pages({}))).body, told(0));
+  // It may not know the coin at all.
+  const unheard = { [`/market/holders/${BLOOD}`]: () => new Response("", { status: 404 }) };
+  assert.equal((await holders(pages({ ...unheard, "rpc getProgramAccountsV2": () => list }))).body.held, 1);
+  assert.equal((await holders(pages(unheard))).status, 502);
+  assert.equal((await holders(pages({ ...unheard, "/state/accounts": state({}) }))).status, 404);
+});
+
+test("in the browser no answer is one thing, and a coin that nobody knows another one", async () => {
+  const { load } = site({});
+  let status = 404;
+  globalThis.fetch = async () => new Response("null", { status });
+  const { ourCoins, ourHolders, ourTrades, ourTrader, ourTraders, ourPools } = await load<typeof import("../src/lib/ours.ts")>("lib/ours.ts");
+  const { fromOurs } = await load<typeof import("../src/lib/candles.ts")>("lib/candles.ts");
+  const candles = () => fromOurs({ mint: BLOOD, step: "1m", what: "cap", unit: "usd" }, 100, null, new AbortController().signal);
+  const all = [() => ourHolders(BLOOD), () => ourTraders(BLOOD), () => ourTrades(BLOOD), () => ourTrader(BLOOD, STRANGER), () => ourPools(BLOOD), candles];
+  for (const ask of all) assert.equal(await ask(), null);
+  status = 502;
+  for (const ask of all) await assert.rejects(ask, /says 502/);
+  assert.equal(await ourCoins("new"), null);
+});
+
+test("a chart says that there are no candles only if somebody has said so", async () => {
+  const { load } = site({});
+  const { follow } = await load<typeof import("../src/components/market/chart/follow.ts")>("components/market/chart/follow.ts");
+  Object.assign(globalThis, { document: { hidden: false, addEventListener() {}, removeEventListener() {} } });
+  const drawing = { holds: () => 100, show() {}, clear() {}, add() {}, dig() {}, edge() {}, near: false };
+  const said = async (answer: Response) => {
+    globalThis.fetch = async () => answer;
+    const states: string[] = [];
+    const stop = follow(drawing as never, new Map(), { mint: BLOOD, step: "1m", what: "cap", unit: "usd" }, () => ({ pool: null, supply: null, sol: null }), (state) => states.push(state));
+    await new Promise((done) => setTimeout(done, 20));
+    stop();
+    return states;
+  };
+  try {
+    assert.deepEqual(await said(new Response("", { status: 503 })), ["lost"]);
+    assert.deepEqual(await said(new Response("", { status: 404 })), ["none"]);
+    assert.deepEqual(await said(Response.json({ whole: true, candles: [[1_798_600_000, 1, 1, 1, 1, 1]] })), ["there"]);
+  } finally {
+    Reflect.deleteProperty(globalThis, "document");
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Prices that the engine does not know
 // ---------------------------------------------------------------------------
 

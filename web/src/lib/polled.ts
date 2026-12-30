@@ -11,8 +11,9 @@ type Entry<T> = { state: T; watchers: Set<() => void>; timer?: ReturnType<typeof
 /** What nobody looks at any more is remembered for a while: this many of each. */
 const REMEMBERED = 12;
 
-/** `ask` hands back what to do with the state, which may have changed while it was waiting. */
-export function polled<T>(every: number, empty: T, ask: (key: string, had: T) => Promise<(had: T) => T>) {
+/** `ask` hands back what to do with the state, which may have changed while it was waiting. After failures it is `longest` until
+ *  the next question at most. */
+export function polled<T>(every: number, empty: T, ask: (key: string, had: T) => Promise<(had: T) => T>, longest?: number) {
   const entries = new Map<string, Entry<T>>();
   let listening = false;
 
@@ -43,7 +44,7 @@ export function polled<T>(every: number, empty: T, ask: (key: string, had: T) =>
 
   function plan(key: string, entry: Entry<T>) {
     clearTimeout(entry.timer);
-    if (entry.watchers.size && !document.hidden) entry.timer = setTimeout(run, Math.max(entry.ran + wait(entry.failed, every) - Date.now(), 0), key, entry);
+    if (entry.watchers.size && !document.hidden) entry.timer = setTimeout(run, Math.max(entry.ran + wait(entry.failed, every, longest) - Date.now(), 0), key, entry);
   }
 
   function watch(key: string, watcher: () => void) {

@@ -358,7 +358,8 @@ const trends = polled<Market[] | null>(30_000, null, async (frame) => {
     learnOurs(ours);
     if (ours.coins.length) hydrateAbout(ours.coins.map((one) => one.market.mint), true);
     const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
-    return (had) => (list.length ? list : had ?? []);
+    // Somebody always trades something: a node that has no coin here has only just begun to look.
+    return (had) => (list.length ? list : had);
   }
   throw new Error("Trending coins unavailable");
 });

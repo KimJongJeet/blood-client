@@ -10,6 +10,7 @@ const names = (n: number, from = 0) => Array.from({ length: n }, (_, i) => `coin
 test("waits twice as long after each failure, a minute at most", () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5, 50].map((failed) => wait(failed, 2_500)), [2_500, 5_000, 10_000, 20_000, 40_000, 60_000, 60_000]);
   assert.deepEqual([0, 1, 2].map((failed) => wait(failed, 30_000)), [30_000, 60_000, 60_000]);
+  assert.deepEqual([0, 1, 2, 3].map((failed) => wait(failed, 2_500, 10_000)), [2_500, 5_000, 10_000, 10_000]);
 });
 
 test("a coin that many want is asked for once, where it matters most", () => {

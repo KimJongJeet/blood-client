@@ -43,8 +43,10 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, _
     let bloodLive = false;
     let bloodExhausted = true;
 
-    const own = await fromOurs(cut, count, null, signal).catch(() => null);
+    const own = await fromOurs(cut, count, null, signal);
     if (signal.aborted) return;
+    // A node that knows nothing of the coin any more does not take back what is on the chart.
+    if (!own && track?.candles.length) return;
 
     if (own && own.whole && own.candles.length > 0) {
       candles = own.candles;

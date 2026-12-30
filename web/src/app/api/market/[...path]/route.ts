@@ -1,3 +1,4 @@
+import { readHolders } from "@/lib/holders-server";
 import { readRows } from "@/lib/now-price";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse } from "@/lib/rpc";
@@ -52,8 +53,10 @@ export async function GET(request: Request, { params }: RouteContext<"/api/marke
   const { path: segments } = await params;
   const spec = target(segments);
   if (!spec) return refuse("Unknown market page.", 400);
-  const body = await readRows(spec.path, spec.seconds);
-  if (body === undefined) return refuse("The price engine is not ready right now.", 503);
+  const holders = segments[0] === "holders";
+  const body = holders ? await readHolders(segments[1], spec.seconds) : await readRows(spec.path, spec.seconds);
+  // With a 503 the engine is away, and a browser leaves it alone for a while. The holders come from elsewhere, too.
+  if (body === undefined) return refuse("This cannot be read right now.", holders ? 502 : 503);
   if (body === null) {
     return new Response("null", {
       status: 404,

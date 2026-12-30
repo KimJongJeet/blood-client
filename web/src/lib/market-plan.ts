@@ -11,8 +11,8 @@ export const CALL = 100;
 export const MOST = 500;
 const LONGEST = 60_000;
 
-/** How long to wait: `every` when all is well, twice as long after each failure, a minute at most. */
-export const wait = (failed: number, every: number): number => (failed ? Math.max(Math.min(every * 2 ** failed, LONGEST), every) : every);
+/** How long to wait: `every` when all is well, twice as long after each failure, a minute at most if nothing else is said. */
+export const wait = (failed: number, every: number, longest = LONGEST): number => (failed ? Math.max(Math.min(every * 2 ** failed, longest), every) : every);
 
 /** A list of coins somebody wants to see, what matters most first. `slow` ones may be a little old. */
 export type Want = { mints: readonly string[]; slow?: boolean };

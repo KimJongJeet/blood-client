@@ -174,6 +174,14 @@ test("reads trades, holders, traders, candles and about from our node", () => {
   assert.deepEqual(readOurTraders(unpriced)!.map(({ address, gained, gain }) => [address, gained, gain]), [[MAKER, 30, 60], [FAN, null, null]]);
   assert.deepEqual(readOurHolders(unpriced)!.map(({ gained }) => gained), [null, null]);
 
+  // A page out of the accounts knows what everybody holds, but not what anybody has made.
+  const held = {
+    ...{ whole: 0, held: 1, supply: 1_000, price: 0.5 },
+    wallets: [[POOL, 2, 500, null, null, null, null, null, null, 0, 90, "Raydium CPMM"], [MAKER, 1, 200, null, null, null, null, null, null, 0, null, null], [FAN, 0, 100, null, null, null, null, null, null, 0, 1.5, null]],
+  };
+  assert.deepEqual(readOurHolders(held)!.map(({ kind, name, share, sol, gained }) => [kind, name, share, sol, gained]), [["pool", "Raydium CPMM", 50, 90, null], ["curve", "pump.fun curve", 20, null, null], ["wallet", null, 10, 1.5, null]]);
+  assert.equal(readOurTraders(held), null);
+
   const candles = readOurCandles(
     { at: 1_800_000_100, since: 1_800_000_000, sol: 50, whole: 1, supply: 1_000_000_000, candles: [[1_800_000_000, 0.00001, 0.00002, 0.00001, 0.000015, 10, 50]] },
     { what: "cap", unit: "usd" },

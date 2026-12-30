@@ -162,17 +162,19 @@ export function readOurTrades(answer: unknown): OurTrades | null {
   return { whole: isWhole(page), trades, next: page.trades.length >= PAGE && last ? String(last) : null };
 }
 
-type Wallet = { address: string; kind: Holder["kind"]; holds: number; bought: number; sold: number; boughtCoins: number; soldCoins: number; buys: number; sells: number; gained: number | null; gain: number | null; marks: string[] };
-const KINDS = ["wallet", "curve", "pool"] as const;
-const NAMES = { curve: "pump.fun curve", pool: "PumpSwap" };
+type Wallet = { address: string; kind: Holder["kind"]; name: string | null; sol: number | null; holds: number; bought: number; sold: number; boughtCoins: number; soldCoins: number; buys: number; sells: number; gained: number | null; gain: number | null; marks: string[] };
+/** What a holder is, as the pages count it. */
+export const KINDS = ["wallet", "curve", "pool", "lock"] as const;
+const NAMES = { wallet: null, curve: "pump.fun curve", pool: "PumpSwap", lock: "Locked" };
 
 function wallets(answer: unknown): Wallet[] | null {
   const page = record(answer);
-  if (!Array.isArray(page.wallets) || !isWhole(page)) return null;
+  if (!Array.isArray(page.wallets)) return null;
   const price = number(page.price);
   return page.wallets.flatMap((row): Wallet[] => {
-    const [address, kind, coins, ...rest] = list(row);
+    const [address, code, coins, ...rest] = list(row);
     if (!isAddress(address)) return [];
+    const kind = KINDS[whole(code) ?? 0] ?? "wallet";
     const [bought, sold] = rest.slice(0, 2).map((v) => number(v, 0, MONEY) ?? 0);
     const [boughtCoins, soldCoins] = rest.slice(2, 4).map((v) => number(v, 0, MANY) ?? 0);
     const holds = number(coins, 0, MANY) ?? 0;
@@ -180,7 +182,9 @@ function wallets(answer: unknown): Wallet[] | null {
     const gained = holds > 0 && price === null ? null : sold + holds * (price ?? 0) - bought;
     return [{
       address,
-      kind: KINDS[whole(kind) ?? 0] ?? "wallet",
+      kind,
+      name: text(rest[8], 40) || NAMES[kind],
+      sol: number(rest[7], 0, MANY),
       holds,
       bought,
       sold,
@@ -195,21 +199,28 @@ function wallets(answer: unknown): Wallet[] | null {
   });
 }
 
-/** The largest wallets, or null if the node has not seen the coin from its first trade on: then it does not know who else has some. */
-export const readOurHolders = (answer: unknown): Holder[] | null =>
-  wallets(answer)
-    ?.filter(({ holds }) => holds > 0)
-    .map(({ address, kind, holds, bought, gained, gain, marks }) => {
-      const market = kind === "curve" || kind === "pool";
-      return { address, amount: holds, share: null, name: market ? NAMES[kind] : null, kind, who: null, sol: null, marks, gained: market || !bought ? null : gained, gain: market ? null : gain };
-    }) ?? null;
+/** The largest wallets, or null if nobody knows them all: a node that has not seen the coin from its first trade on does not know
+ *  who else has some. A page out of the accounts themselves is `held`: it does, but not what the wallets have made. */
+export function readOurHolders(answer: unknown): Holder[] | null {
+  const page = record(answer);
+  if (!isWhole(page) && page.held !== 1) return null;
+  const supply = number(page.supply, 0, MANY);
+  const holders = wallets(answer)?.filter(({ holds }) => holds > 0);
+  return holders?.map(({ address, kind, name, sol, holds, bought, gained, gain, marks }) => {
+    const share = supply ? Math.min((holds / supply) * 100, 100) : null;
+    const made = kind === "wallet" && bought > 0;
+    return { address, amount: holds, share, name, kind, who: null, sol, marks, gained: made ? gained : null, gain: made ? gain : null };
+  }) ?? null;
+}
 
-/** Those who made the most with it, the best one first. */
-export const readOurTraders = (answer: unknown): Trader[] | null =>
-  wallets(answer)
-    ?.filter(({ kind, buys, sells }) => kind === "wallet" && buys + sells > 0)
-    .map(({ kind: _, ...one }) => ({ ...one, name: null, who: null }))
+/** Those who made the most with it, the best one first, or null if the node has not seen everything that they did. */
+export function readOurTraders(answer: unknown): Trader[] | null {
+  if (!isWhole(record(answer))) return null;
+  const traders = wallets(answer)?.filter(({ kind, buys, sells }) => kind === "wallet" && buys + sells > 0);
+  return traders
+    ?.map(({ kind: _, sol: __, ...one }) => ({ ...one, name: null, who: null }))
     .sort((a, b) => (b.gained ?? -Infinity) - (a.gained ?? -Infinity) || b.sold - a.sold) ?? null;
+}
 
 /** Candles of the market cap or the price, in dollars or SOL. The node keeps them in what the coin trades against, together with what that cost. */
 export function readOurCandles(answer: unknown, { what, unit }: Pick<Cut, "what" | "unit">): { whole: boolean; candles: Candle[] } | null {
