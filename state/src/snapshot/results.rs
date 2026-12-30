@@ -313,6 +313,7 @@ mod tests {
     use crate::db::result_tests::{record, signature, status_cache, CUSTOM_1};
     use crate::types::encode_pubkey;
     use axum::body::Body;
+    use axum::http::Method;
     use axum::response::Redirect;
     use axum::routing::get;
     use axum::Router;
@@ -349,15 +350,26 @@ mod tests {
         zstd::stream::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap().into()
     }
 
-    /// A peer under this name of the own computer. It counts the pieces of the archive that it has sent.
-    async fn peer(host: &str, slot: u64, archive: &Bytes) -> (String, Arc<AtomicUsize>) {
+    /// What a peer has handed out.
+    #[derive(Debug, Default)]
+    struct Served {
+        downloads: AtomicUsize,
+        pieces: AtomicUsize,
+    }
+
+    /// A peer under this name of the own computer.
+    async fn peer(host: &str, slot: u64, archive: &Bytes) -> (String, Arc<Served>) {
         let name = format!("/incremental-snapshot-487700000-{slot}-{}.tar.zst", encode_pubkey(&[9; 32]));
-        let sent = Arc::new(AtomicUsize::new(0));
-        let (count, target, archive) = (Arc::clone(&sent), name.clone(), archive.clone());
-        let serve = move || {
+        let served = Arc::new(Served::default());
+        let (count, target, archive) = (Arc::clone(&served), name.clone(), archive.clone());
+        let serve = move |method: Method| {
             let (count, archive) = (Arc::clone(&count), archive.clone());
+            // Whoever only asks for the head comes here as well.
+            if method == Method::GET {
+                count.downloads.fetch_add(1, Ordering::Relaxed);
+            }
             let pieces = (0..archive.len().div_ceil(PIECE)).map(move |n| {
-                count.fetch_add(1, Ordering::Relaxed);
+                count.pieces.fetch_add(1, Ordering::Relaxed);
                 Ok::<_, io::Error>(archive.slice(n * PIECE..archive.len().min((n + 1) * PIECE)))
             });
             async move { Body::from_stream(stream::iter(pieces)) }
@@ -370,7 +382,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        (format!("http://{host}:{port}"), sent)
+        (format!("http://{host}:{port}"), served)
     }
 
     fn learner(peers: &[&str]) -> (Learner, TempDir) {
@@ -395,7 +407,7 @@ mod tests {
         let txs: &[(u8, Option<&[u8]>)] = &[(0, None), (1, Some(CUSTOM_1))];
         let told: Vec<_> = blocks.iter().map(|slot| (*slot, txs)).collect();
         let archive = archive(SLOT + 300, &status_cache(&told, 0));
-        let (one, sent) = peer("127.0.0.1", SLOT + 300, &archive).await;
+        let (one, served) = peer("127.0.0.1", SLOT + 300, &archive).await;
         // The same computer under another port is no second opinion.
         let (twin, _) = peer("127.0.0.1", SLOT + 300, &archive).await;
         let (mut learner, _dir) = learner(&[&one, &twin]);
@@ -413,11 +425,11 @@ mod tests {
         assert!(messages.try_recv().is_err());
         // Most of the archive are accounts, and they stayed where they are.
         let pieces = archive.len().div_ceil(PIECE);
-        assert!(sent.load(Ordering::Relaxed) < pieces * 2 / 3, "{sent:?} of {pieces}");
-        // This archive has nothing new any more.
-        let before = sent.load(Ordering::Relaxed);
+        assert!(served.pieces.load(Ordering::Relaxed) < pieces * 2 / 3, "{served:?} of {pieces}");
+        // This archive has nothing new any more. The pieces do not tell that: the peer may still be sending some
+        // that nobody takes.
         learner.round().await.unwrap();
-        assert_eq!(sent.load(Ordering::Relaxed), before);
+        assert_eq!(served.downloads.load(Ordering::Relaxed), 1);
 
         let (other, _) = peer("localhost", SLOT + 300, &archive).await;
         learner.cfg.extra_peers.push(other);
