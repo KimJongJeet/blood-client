@@ -30,9 +30,10 @@ pub const SANDBOX_UNAVAILABLE_CODE: &str = "SANDBOX_UNAVAILABLE";
 pub const SANDBOX_UNAVAILABLE_MESSAGE: &str =
     "SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is required; refusing unsandboxed execution";
 
-/// Checks the source and builds it in one sandbox. The build then finds the work of the check in the compiler's cache,
-/// which ends with the sandbox: without it the same build takes more than ten times as much of the processor.
-const CHECK_AND_BUILD: &str = r#""$0" check >&2 && exec "$0" build "$@""#;
+/// Builds the source, which has been checked before. The compiler needs what it knows of its library for that, k2-std in its
+/// cache: the image has it (deploy/studio/Dockerfile), and a build takes half a second of the processor. Without it, it would take
+/// 30. Then a check in the same sandbox comes first, whose work the build finds in the cache, and both take two seconds.
+const BUILD: &str = r#"[ -d "$HOME/.cache/blood/k2-std" ] || "$0" check >&2 || exit; exec "$0" build "$@""#;
 
 static TURNS: Semaphore = Semaphore::const_new(MAX_PARALLEL);
 
@@ -1403,7 +1404,7 @@ pub async fn compile_source(
     let (status, stdout, stderr) = run_cmd_timeout(
         cfg,
         Path::new("/bin/sh"),
-        &["-c", CHECK_AND_BUILD, &blood_s, &entry_sym, "--target", "linux-arm64", "--emit", "ir", "-o", &ir_dir_s],
+        &["-c", BUILD, &blood_s, &entry_sym, "--target", "linux-arm64", "--emit", "ir", "-o", &ir_dir_s],
         dir,
         "blood_build_failed",
     )
