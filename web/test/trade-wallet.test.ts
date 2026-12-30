@@ -38,6 +38,7 @@ import {
   lockTradeWallet,
   migrateLegacyPlaintextWallet,
   MIN_PASSCODE_LENGTH,
+  noteBackedUp,
   parseEncryptedEnvelope,
   parseEncryptedVault,
   parseSecretKeyInput,
@@ -463,6 +464,7 @@ test("encrypted trade wallet lifecycle: create, lock, unlock, wrong-passcode rej
     assert.equal(storedAfterImport.includes(extB58), false);
     assert.equal(parseEncryptedEnvelope(storedAfterImport)?.publicKey, ext.publicKey.toBase58());
 
+    noteBackedUp([created.address]);
     removeEncryptedTradeWallet(ext.publicKey.toBase58());
     removeEncryptedTradeWallet(created.address);
     assert.equal(backing.size, 0);
@@ -1192,6 +1194,7 @@ test("1b: multi-wallet vault NEVER silently overwrites an existing wallet and NE
     assert.equal(wallet.get().instantAddress, walletA.address);
 
     // 7. Removing ONE wallet (wallet B) leaves A, C, and V1 completely untouched
+    noteBackedUp([walletB.address]);
     removeEncryptedTradeWallet(walletB.address);
     const vaultAfterRemove = parseEncryptedVault(backing.get(INSTANT_STORAGE_KEY));
     assert.ok(vaultAfterRemove);

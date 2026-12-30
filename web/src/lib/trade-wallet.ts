@@ -543,23 +543,29 @@ function readStrayText(): string | null {
   }
 }
 
+/** What the browser did not let the page note. The page knows it for as long as it is open. */
+let unwrittenBackedUp: string[] = [];
+
 /** The addresses that are noted as backed up. A note that cannot be read only means that the page asks for a backup again. */
 function readBackedUp(): string[] {
   try {
     const noted: unknown = JSON.parse(getStorageOrNull()?.getItem(BACKED_UP_STORAGE_KEY) ?? "[]");
-    return Array.isArray(noted) ? noted.filter((one) => typeof one === "string") : [];
+    return Array.isArray(noted) ? [...noted.filter((one) => typeof one === "string"), ...unwrittenBackedUp] : unwrittenBackedUp;
   } catch {
-    return [];
+    return unwrittenBackedUp;
   }
 }
 
 function writeBackedUp(addresses: string[]): void {
   const storage = getStorageOrNull();
+  unwrittenBackedUp = addresses;
   try {
-    if (addresses.length > 0) storage?.setItem(BACKED_UP_STORAGE_KEY, JSON.stringify(addresses));
-    else if (storage?.getItem(BACKED_UP_STORAGE_KEY)) storage.removeItem(BACKED_UP_STORAGE_KEY);
+    if (!storage) return;
+    if (addresses.length > 0) storage.setItem(BACKED_UP_STORAGE_KEY, JSON.stringify(addresses));
+    else if (storage.getItem(BACKED_UP_STORAGE_KEY)) storage.removeItem(BACKED_UP_STORAGE_KEY);
+    unwrittenBackedUp = [];
   } catch {
-    // The page asks for a backup again.
+    // After a reload the page asks for a backup again.
   }
 }
 
@@ -1294,9 +1300,11 @@ export function selectActiveTradeWallet(publicKey: string): void {
 
 /**
  * Removes a single encrypted wallet from the multi-wallet vault without touching any other saved wallets, and forgets its
- * key if it is open. Other tabs are told that this is meant, so that they forget it as well.
+ * key if it is open. Other tabs are told that this is meant, so that they forget it as well. A wallet of which nobody has a
+ * copy stays, whatever its balance seems to be: a deposit may be on its way, and a list of tokens may not have come.
  */
 export function removeEncryptedTradeWallet(publicKey: string): void {
+  if (!readBackedUp().includes(publicKey)) throw new Error("Copy its backup first. Without it nobody can get this wallet back.");
   const storage = getStorageOrNull();
   try {
     storage?.setItem(REMOVED_STORAGE_KEY, publicKey);

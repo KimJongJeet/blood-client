@@ -30,6 +30,7 @@ import {
 } from "@/lib/carry";
 import { short } from "@/lib/format";
 import { readHoldings, useHoldings } from "@/lib/holdings";
+import { afterAnswer, otherTokens, stillInside, UNREAD, type WalletAnswer, type WalletSnapshot } from "@/lib/instant-balance";
 import { usePriorityFees } from "@/lib/priority-fee";
 import { dollars, fromUnits, type Held, nice, SOL_MINT, toNumber, toUnits } from "@/lib/token";
 import { useCommon } from "@/lib/tokens";
@@ -60,16 +61,7 @@ type ActionPanel = "overview" | "deposit" | "withdraw" | "backup";
 
 const SOL_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const DEPOSIT_PRESETS = ["0.25", "0.5", "1", "2"] as const;
-const SAFETY_SOL_THRESHOLD = 1_000_000n; // 0.001 SOL
 const KEY_AUTO_HIDE_SECONDS = 30;
-
-interface WalletSnapshot {
-  address: string | null;
-  sol: bigint | null;
-  tokens: Held[];
-}
-
-const EMPTY_SNAPSHOT: WalletSnapshot = { address: null, sol: null, tokens: [] };
 
 const stageBusy = (stage: Stage | null | undefined) => stage?.at === "signing" || stage?.at === "sending";
 
@@ -78,13 +70,6 @@ function sanitizeDecimalInput(value: string): string {
   const dot = cleaned.indexOf(".");
   if (dot < 0) return cleaned;
   return `${cleaned.slice(0, dot + 1)}${cleaned.slice(dot + 1).replace(/\./g, "")}`;
-}
-
-function summarizeProtectedFunds(sol: bigint | null, tokenCount: number): string {
-  const parts: string[] = [];
-  if (sol !== null && sol > SAFETY_SOL_THRESHOLD) parts.push(`${nice(toNumber(sol, 9))} SOL`);
-  if (tokenCount > 0) parts.push(`${tokenCount} ${tokenCount === 1 ? "token" : "tokens"}`);
-  return parts.join(" and ");
 }
 
 export interface InstantWalletPanelProps {
@@ -106,8 +91,8 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const sendingCost = costOfSending(usePriorityFees().microLamports);
 
   // Live balances for Instant and External wallets.
-  const [instantSnap, setInstantSnap] = useState<WalletSnapshot>(EMPTY_SNAPSHOT);
-  const [externalSnap, setExternalSnap] = useState<WalletSnapshot>(EMPTY_SNAPSHOT);
+  const [instantSnap, setInstantSnap] = useState<WalletSnapshot>(UNREAD);
+  const [externalSnap, setExternalSnap] = useState<WalletSnapshot>(UNREAD);
   const [balanceError, setBalanceError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const instantReqId = useRef(0);
@@ -188,9 +173,9 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
     const req = ++instantReqId.current;
     setBalanceError(false);
     try {
-      const data = await ask<{ sol: string; tokens: Held[] }>(`/api/wallet/${target}`);
+      const data = await ask<WalletAnswer>(`/api/wallet/${target}`);
       if (instantReqId.current === req) {
-        setInstantSnap({ address: target, sol: BigInt(data.sol), tokens: data.tokens });
+        setInstantSnap((before) => afterAnswer(target, data, before));
         setBalanceError(false);
       }
     } catch {
@@ -203,9 +188,9 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const fetchExternalBalance = useCallback(async (target: string) => {
     const req = ++externalReqId.current;
     try {
-      const data = await ask<{ sol: string; tokens: Held[] }>(`/api/wallet/${target}`);
+      const data = await ask<WalletAnswer>(`/api/wallet/${target}`);
       if (externalReqId.current === req) {
-        setExternalSnap({ address: target, sol: BigInt(data.sol), tokens: data.tokens });
+        setExternalSnap((before) => afterAnswer(target, data, before));
       }
     } catch {
       // Keep last known snapshot on transient RPC errors.
@@ -227,7 +212,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   // Fetch instant holdings on mount and whenever instantAddress changes.
   useEffect(() => {
     if (!instantAddress) {
-      setInstantSnap(EMPTY_SNAPSHOT);
+      setInstantSnap(UNREAD);
       return;
     }
     userPickedAction.current = false;
@@ -240,7 +225,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   // Fetch external holdings whenever linked.
   useEffect(() => {
     if (!externalAddress) {
-      setExternalSnap(EMPTY_SNAPSHOT);
+      setExternalSnap(UNREAD);
       return;
     }
     void fetchExternalBalance(externalAddress);
@@ -249,37 +234,22 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   // Keep instant snapshot synced with global useHoldings() updates when instant is active.
   useEffect(() => {
     if (instantAddress && held.owner === instantAddress && held.sol !== null) {
-      setInstantSnap({ address: instantAddress, sol: held.sol, tokens: held.tokens });
+      setInstantSnap({ address: instantAddress, sol: held.sol, tokens: held.tokens, whole: held.whole });
     }
-  }, [instantAddress, held.owner, held.sol, held.tokens]);
+  }, [instantAddress, held.owner, held.sol, held.tokens, held.whole]);
 
   // Keep external snapshot synced with global useHoldings() updates when external is active.
   useEffect(() => {
     if (externalAddress && held.owner === externalAddress && held.sol !== null) {
-      setExternalSnap({ address: externalAddress, sol: held.sol, tokens: held.tokens });
+      setExternalSnap({ address: externalAddress, sol: held.sol, tokens: held.tokens, whole: held.whole });
     }
-  }, [externalAddress, held.owner, held.sol, held.tokens]);
+  }, [externalAddress, held.owner, held.sol, held.tokens, held.whole]);
 
-  const instantSol =
-    instantAddress && instantSnap.address === instantAddress
-      ? instantSnap.sol
-      : instantAddress && held.owner === instantAddress
-        ? held.sol
-        : null;
-
-  const instantTokens =
-    instantAddress && instantSnap.address === instantAddress
-      ? instantSnap.tokens
-      : instantAddress && held.owner === instantAddress
-        ? held.tokens
-        : [];
-
-  const externalSol =
-    externalAddress && externalSnap.address === externalAddress
-      ? externalSnap.sol
-      : externalAddress && held.owner === externalAddress
-        ? held.sol
-        : null;
+  const known = (address: string | null, snapshot: WalletSnapshot) =>
+    !address ? UNREAD : snapshot.address === address ? snapshot : held.owner === address ? held : UNREAD;
+  const inside = known(instantAddress, instantSnap);
+  const instantSol = inside.sol;
+  const externalSol = known(externalAddress, externalSnap).sol;
 
   // Auto-open Deposit when Instant Wallet has 0 SOL and user has not manually chosen another panel.
   useEffect(() => {
@@ -289,13 +259,11 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   }, [instantAddress, instantSol, action]);
 
   const solToken = common.find(({ mint }) => mint === SOL_MINT);
-  const nonSolTokens = instantTokens.filter(({ mint, amount }) => mint !== SOL_MINT && BigInt(amount) > 0n);
+  const nonSolTokens = otherTokens(inside);
+  const tokensUnread = instantSol !== null && !inside.whole && nonSolTokens.length === 0;
   const overviewRows: Held[] =
     instantSol === null || !solToken ? [] : [{ ...solToken, amount: String(instantSol) }, ...nonSolTokens];
   const totalUsd = overviewRows.reduce((sum, { price, amount, decimals }) => sum + (price ?? 0) * toNumber(amount, decimals), 0);
-
-  const hasProtectedFunds = instantSol === null || instantSol > SAFETY_SOL_THRESHOLD || nonSolTokens.length > 0;
-  const protectedSummary = summarizeProtectedFunds(instantSol, nonSolTokens.length);
 
   // --- Locked / Empty / Legacy v1 State: always render the full encrypted TradeWalletVault ---
   if (!instantAddress) {
@@ -465,8 +433,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
       }}
     />
   );
-  // Whatever may still be in the wallet is lost without a backup, so that comes first.
-  const needsBackup = hasProtectedFunds && !vault.backedUp;
+  const lostWithIt = stillInside(inside);
 
   const installedExternals = options.filter(({ installed }) => installed);
   const otherSavedCount = Math.max(0, vault.wallets.length - 1);
@@ -497,7 +464,9 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             </div>
             <div className="mt-1.5 flex items-center gap-2 text-[13px] tabular-nums text-white/60">
               {instantSol !== null ? (
-                <span>{dollars(totalUsd)} total</span>
+                <span>
+                  {dollars(totalUsd)} {tokensUnread ? "in SOL" : "total"}
+                </span>
               ) : balanceError ? (
                 <>
                   <span>Balance unavailable</span>
@@ -698,6 +667,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                 Loading holdings…
               </li>
             )}
+            {tokensUnread && <li className="px-1 py-2 text-[13.5px] text-white/60">The tokens cannot be read right now.</li>}
           </ul>
         )}
 
@@ -1008,6 +978,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               )}
             </div>
 
+            {tokensUnread && <p className="px-1 text-[13px] text-white/60">The tokens cannot be read right now.</p>}
             {nonSolTokens.length > 0 && (
               <div className="rounded-[14px] border border-white/12 bg-well/55 p-3.5">
                 <p className="text-[13px] font-semibold text-white">Held tokens</p>
@@ -1145,20 +1116,16 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               </button>
             ) : (
               <div ref={removalBox} className="rounded-[12px] border border-down/50 bg-down/10 p-3.5">
-                {hasProtectedFunds && (
+                {lostWithIt && (
                   <p className="mb-1.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] font-semibold text-down">
                     <Warning size={16} weight="fill" className="mt-0.5 shrink-0" />
-                    <span className="min-w-0 flex-1 break-words">
-                      {protectedSummary ? `This wallet still holds ${protectedSummary}.` : "Its balance is not known right now."}
-                    </span>
+                    <span className="min-w-0 flex-1 break-words">{lostWithIt}</span>
                   </p>
                 )}
                 <p className="whitespace-normal break-words text-[13px] leading-snug text-white/85">
-                  {needsBackup
-                    ? "Copy its backup first. Without it nobody can get this wallet back."
-                    : vault.backedUp
-                      ? `${short(instantAddress, 4)} goes from this browser. Its backup and your passcode bring it back.`
-                      : `${short(instantAddress, 4)} is empty and has no backup. It cannot be brought back.`}
+                  {vault.backedUp
+                    ? `${short(instantAddress, 4)} goes from this browser. Its backup and your passcode bring it back.`
+                    : "Copy its backup first. Without it nobody can get this wallet back."}
                   {otherSavedCount > 0 && " Your other wallets stay."}
                 </p>
                 {removalError && (
@@ -1180,7 +1147,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                   </button>
                   <button
                     type="button"
-                    disabled={needsBackup}
+                    disabled={!vault.backedUp}
                     onClick={handleRemove}
                     className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] bg-down text-[13.5px] font-semibold text-white transition-colors hover:bg-[#ff5660] disabled:opacity-45"
                   >

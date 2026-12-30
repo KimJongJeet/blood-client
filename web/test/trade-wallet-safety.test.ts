@@ -111,6 +111,12 @@ class Tab {
   }
 }
 
+/** Removes a wallet the way somebody does who has copied its backup. */
+function remove(tab: Tab, address: string): void {
+  tab.do((code) => code.noteBackedUp([address]));
+  tab.do((code) => code.removeEncryptedTradeWallet(address));
+}
+
 const seal = (key: Keypair, passcode = PASS) => page.encryptSecretKey(key.secretKey, passcode);
 const text = (key: Keypair) => page.encodeSecretKey(key.secretKey);
 const vault = (entries: Entry[], more: object = {}) =>
@@ -177,7 +183,7 @@ for (const [name, write] of UNREADABLE) {
       assert.equal(browser.slot, kept, what);
     }
     assert.throws(() => tab.do((code) => code.selectActiveTradeWallet(address)));
-    tab.do((code) => code.removeEncryptedTradeWallet(address));
+    remove(tab, address);
     assert.equal(browser.slot, kept);
     assert.equal(browser.stored.get(FIRST_SLOT), text(plain), "the unencrypted key is still its only copy");
     assert.equal(tab.do((code) => code.exportStoredText()), kept);
@@ -222,7 +228,7 @@ test("unreadable: entries that cannot be read go through every change letter by 
   carried("unlock another one");
   assert.deepEqual(new Set(tab.state.wallets.map(({ publicKey }) => publicKey)), new Set([...addresses, created.address]));
 
-  for (const address of [...addresses, created.address]) tab.do((code) => code.removeEncryptedTradeWallet(address));
+  for (const address of [...addresses, created.address]) remove(tab, address);
   carried("remove all that can be read", [...strange, more]);
   assert.equal(tab.state.status, "unreadable");
   assert.equal(tab.state.publicKey, null);
@@ -358,7 +364,7 @@ test("tabs: a wallet that is removed in one tab is closed in the other one, whic
     one.do((code) => code.subscribeTradeWallet(() => {}));
     await one.do((code) => code.unlockTradeWallet(PASS));
   }
-  other.do((code) => code.removeEncryptedTradeWallet(code.getTradeWalletState().publicKey!));
+  remove(other, other.state.publicKey!);
   assert.equal(tab.state.status, "empty");
   assert.equal(tab.state.unsaved, false);
   assert.equal(tab.do((code) => code.loadInstantWallet()), null);
@@ -406,7 +412,7 @@ test("storage: a wallet whose removal is not stored stays open", async () => {
   browser.save = () => {
     throw new Error("QuotaExceededError");
   };
-  assert.throws(() => tab.do((code) => code.removeEncryptedTradeWallet(mine.publicKey)), /did not save/);
+  assert.throws(() => remove(tab, mine.publicKey), /did not save/);
   assert.equal(tab.state.status, "unlocked");
   assert.ok(tab.do((code) => code.exportInstantSecretKey()));
 });
@@ -480,6 +486,38 @@ test("backup: the page knows which wallets somebody has a copy of, and forgets i
   browser.stored.set(page.BACKED_UP_STORAGE_KEY, "{");
   assert.equal(tab.state.backedUp, false);
   assert.equal(tab.state.status, "unlocked");
+});
+
+test("removing: a wallet that nobody has a copy of stays, whether it is stored or only open", async () => {
+  const browser = new Browser();
+  const tab = await browser.open();
+  tab.do((code) => code.subscribeTradeWallet(() => {}));
+  const { address } = await tab.do((code) => code.createEncryptedTradeWallet(PASS));
+  const stored = browser.slot;
+  const refused = () => assert.throws(() => tab.do((code) => code.removeEncryptedTradeWallet(address)), /Copy its backup first/);
+  refused();
+  assert.equal(browser.slot, stored);
+  browser.clear();
+  refused();
+  assert.ok(tab.do((code) => code.exportInstantSecretKey()), "what is open in the page is now the only copy");
+  remove(tab, address);
+  assert.equal(tab.state.status, "empty");
+});
+
+test("removing: where the browser cannot note a copy, the page knows of it for as long as it is open", async () => {
+  const mine = await seal(Keypair.generate());
+  const browser = new Browser(vault([mine]));
+  const [tab, save] = [await browser.open(), browser.save];
+  browser.save = (key, value) => {
+    if (key === page.BACKED_UP_STORAGE_KEY) throw new Error("QuotaExceededError");
+    save(key, value);
+  };
+  assert.equal(tab.state.backedUp, false);
+  tab.do((code) => code.noteBackedUp([mine.publicKey]));
+  assert.equal(tab.state.backedUp, true);
+  tab.do((code) => code.removeEncryptedTradeWallet(mine.publicKey));
+  assert.equal(browser.slot, null);
+  assert.equal(tab.state.backedUp, false);
 });
 
 test("backup: the page says what a pasted text holds before it asks for the passcode", async () => {
