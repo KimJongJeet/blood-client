@@ -663,15 +663,16 @@ function toWslPath(winPath) {
 }
 
 function runShell(cmd, maxBuffer = 64 * 1024 * 1024) {
-  const prologue =
-    'LIN_HOME="$(getent passwd "$(id -u)" | cut -d: -f6 2>/dev/null || echo "$HOME")"\n' +
-    'export HOME="$LIN_HOME"\n';
-  const script = prologue + cmd + "\n";
+  const script = cmd + "\n";
   if (process.platform === "win32") {
+    // WSL can get the HOME of Windows, which is not a folder there.
+    const prologue =
+      'LIN_HOME="$(getent passwd "$(id -u)" | cut -d: -f6 2>/dev/null || echo "$HOME")"\n' +
+      'export HOME="$LIN_HOME"\n';
     const cleanEnv = { ...process.env };
     delete cleanEnv.HOME;
     return execFileSync("wsl", ["--", "bash", "-s"], {
-      input: script,
+      input: prologue + script,
       encoding: "utf8",
       maxBuffer,
       env: cleanEnv,
@@ -740,6 +741,8 @@ export function ensureBloodBinary({ rebuild = false } = {}) {
     `cp "${svmDirPosix}/package.blood" "${svmDirPosix}/package.lock" "$WORK/svm/"`,
     `printf '%s' '${driverB64}' | base64 -d > "$WORK/svm/main.blood"`,
     `cd "$WORK/svm"`,
+    // The packages of package.lock, for a machine that does not have them yet.
+    `blood pkg fetch`,
     `blood build svm.main -o "$WORK/bin/svm-conformance" --release`,
     `printf '%s' '${stamp}' > "$WORK/stamp.txt"`,
     `echo BUILT`,

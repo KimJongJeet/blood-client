@@ -10,6 +10,8 @@ command -v blood >/dev/null || { echo "Blood is not installed. See https://blood
 mkdir -p "$work/svm" "$work/bin"
 rsync -a --delete --exclude .blood --exclude compare/ --exclude measure/ --include '*/' --include '*.blood' --include '*.bin' --include package.lock --exclude '*' "$here/" "$work/svm/"
 cd "$work/svm"
+# The packages of package.lock, for a machine that does not have them yet.
+blood pkg fetch > /dev/null
 
 case "${1:-test}" in
   build) shift || true; blood build svm.main -o "$work/bin/svm" --release "$@" ;;
