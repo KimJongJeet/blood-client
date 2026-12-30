@@ -31,7 +31,7 @@ use crate::manifest::decode_bank_inflation_json;
 use crate::proof::{
     build_epoch_validators_json, build_tier2_account_proof_json, decode_hex, prove_block,
     prove_newest_block, EpochValidators, NoProof, ProofSigner, L1_BOUNDARY_NOTE,
-    PROOF_TIER_ATTESTATION, PROOF_TIER_L1, PROOF_TIER_ZK,
+    PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
 };
 use crate::schedule::{
     aggregate_vote_stakes, compute_epoch_leader_schedule_with_first_slot,
@@ -50,8 +50,8 @@ use crate::types::{
     VOTE_PROGRAM_ID, WRAPPED_SOL_MINT,
 };
 use crate::zk::{
-    bn254_pairing_check_be, decode_crypto_bytes, format_compressed_account_json,
-    verify_groth16_bn254_raw, Groth16VerifyOutcome, ZkWatcher,
+    bn254_pairing_check_be, decode_crypto_bytes, verify_groth16_bn254_raw, Groth16VerifyOutcome,
+    ZkWatcher, NOT_READ,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
@@ -2488,19 +2488,12 @@ impl RpcEngine {
                     .or_else(|| r.get("context").and_then(|c| c.get("slot")).and_then(Value::as_u64))
                     .or_else(|| r.get("slot").and_then(Value::as_u64))
             });
-        let result_compressed_hash = val
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.get("hash"))
-            .and_then(Value::as_str)
-            .and_then(decode_pubkey);
         let answered_blockhash = ["/result/value/blockhash", "/result/blockhash"]
             .iter()
             .find_map(|path| val.pointer(path))
             .cloned();
 
         let db = Arc::clone(&self.db);
-        let zk = self.zk_watcher();
         let active_bls = self.schedule.active_bls_set();
         let method_owned = method.to_string();
         let params_owned = params.clone();
@@ -2517,11 +2510,6 @@ impl RpcEngine {
                 "getBlock" => {
                     let slot = param_arr_get(&params_owned, 0).and_then(Value::as_u64)?;
                     prove_block(&db, slot, "block", bls, None).ok()?
-                }
-                "getCompressedAccount" => {
-                    let hash = result_compressed_hash?;
-                    let view = zk.get_compressed_account_proof(&hash)?;
-                    return Some((serde_json::to_value(view).ok()?, PROOF_TIER_ZK));
                 }
                 "getLatestBlockhash" | "getSlot" => {
                     let kind = if method_owned == "getLatestBlockhash" {
@@ -2808,9 +2796,8 @@ impl RpcEngine {
             "blood_getEpochValidators" => {
                 self.rpc_blood_get_epoch_validators(id, &params).await
             }
-            "getCompressedAccount" => self.rpc_get_compressed_account(id, &params).await,
-            "getCompressedAccountProof" => {
-                self.rpc_get_compressed_account_proof(id, &params).await
+            "getCompressedAccount" | "getCompressedAccountProof" => {
+                self.refuse_compressed_account(id, &params)
             }
             "blood_verifyGroth16" => self.rpc_blood_verify_groth16(id, &params).await,
             _ => DispatchOutcome {
@@ -6316,7 +6303,6 @@ impl RpcEngine {
         }
 
         let db = Arc::clone(&self.db);
-        let zk = self.zk_watcher();
         let active_bls = self.schedule.active_bls_set();
 
         type Refusal = (i64, String, Option<Value>);
@@ -6342,25 +6328,12 @@ impl RpcEngine {
                     prove_block(&db, tx.slot, "tx", bls, Some(&tx)).map_err(none)
                 }
                 "compressed" | "compressedaccount" | "zk" => {
-                    let hash = if let Some(h_str) = hash_opt.as_deref() {
-                        decode_pubkey_or_hex32(h_str)
-                            .ok_or_else(|| invalid("Invalid compressed account hash"))?
-                    } else if let Some(a_str) = address_opt.as_deref() {
-                        let addr = decode_pubkey_or_hex32(a_str)
-                            .ok_or_else(|| invalid("Invalid compressed account address"))?;
-                        match zk.get_compressed_account(None, Some(&addr)) {
-                            Some(rec) => rec.hash,
-                            None => return Ok(Value::Null),
-                        }
-                    } else {
-                        return Err(invalid(
-                            "Expected hash or address for compressedAccount proof",
-                        ));
-                    };
-                    match zk.get_compressed_account_proof(&hash) {
-                        Some(view) => Ok(serde_json::to_value(view).unwrap_or(Value::Null)),
-                        None => Ok(Value::Null),
-                    }
+                    let asked = hash_opt.as_deref().or(address_opt.as_deref()).ok_or_else(|| {
+                        invalid("Expected hash or address for compressedAccount proof")
+                    })?;
+                    decode_pubkey_or_hex32(asked)
+                        .ok_or_else(|| invalid("Invalid compressed account hash or address"))?;
+                    Err((ERR_SERVER_ERROR, NOT_READ.to_string(), None))
                 }
                 _ => Err(invalid(
                     "Unsupported proof type: use block, tx, account, compressedAccount, or epoch",
@@ -6451,61 +6424,12 @@ impl RpcEngine {
         self.answer_epoch_validators(id, epoch_opt, limit_opt).await
     }
 
-    async fn rpc_get_compressed_account(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let (hash_opt, addr_opt) = match parse_compressed_account_selector(params) {
-            Ok(sel) => sel,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-        let zk = self.zk_watcher();
-        let slot = self.head_slot_local();
-        let value = zk
-            .get_compressed_account(hash_opt.as_ref(), addr_opt.as_ref())
-            .map(|rec| format_compressed_account_json(&rec))
-            .unwrap_or(Value::Null);
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": slot,
-                },
-                "value": value,
-            }),
-            "blood-state",
-        )
-    }
-
-    async fn rpc_get_compressed_account_proof(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let (hash_opt, addr_opt) = match parse_compressed_account_selector(params) {
-            Ok(sel) => sel,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-        let zk = self.zk_watcher();
-        let slot = self.head_slot_local();
-        let resolved_hash = match hash_opt {
-            Some(h) => Some(h),
-            None => addr_opt
-                .as_ref()
-                .and_then(|a| zk.get_compressed_account(None, Some(a)))
-                .map(|r| r.hash),
-        };
-        let value = resolved_hash
-            .and_then(|h| zk.get_compressed_account_proof(&h))
-            .and_then(|v| serde_json::to_value(v).ok())
-            .unwrap_or(Value::Null);
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": slot,
-                },
-                "value": value,
-            }),
-            "blood-state",
-        )
+    /// Compressed accounts cannot be read here yet. `null` would say that there is none.
+    fn refuse_compressed_account(&self, id: Value, params: &Value) -> DispatchOutcome {
+        match parse_compressed_account_selector(params) {
+            Ok(_) => err_outcome(id, ERR_SERVER_ERROR, NOT_READ, "blood-state"),
+            Err(msg) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        }
     }
 
     async fn rpc_blood_verify_groth16(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -12089,7 +12013,6 @@ mod tests {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
         use crate::proof::tests::{parent_block, put_real_block, real_block, two_transactions};
         use crate::proof::{encode_hex, sha256};
-        use crate::zk::CANONICAL_V2_STATE_TREE_1;
 
         assert_eq!(SUPPORTED_METHODS.len(), 72);
 
@@ -12327,19 +12250,8 @@ mod tests {
             L1_BOUNDARY_NOTE
         );
 
-        // 5. `getCompressedAccount`, `getCompressedAccountProof`, and `blood_verifyGroth16`
-        let c_hash = sha256(b"rpc-zk-leaf-1");
-        let c_addr = sha256(b"rpc-zk-addr-1");
-        zk.upsert_compressed_account(
-            c_hash,
-            Some(c_addr),
-            alice,
-            1_234_567,
-            CANONICAL_V2_STATE_TREE_1,
-            1000,
-            sig_bytes,
-            vec![1, 2, 3, 4],
-        );
+        // 5. A compressed account cannot be read yet, and nobody is told that it does not exist.
+        let asked = encode_pubkey(&sha256(b"rpc-zk-leaf-1"));
 
         // Build a valid BN254 EIP-197 empty-pair & generator-negation pairing check (e(G1,G2)*e(-G1,G2)==1).
         let mut g1_pos = [0u8; 64];
@@ -12368,19 +12280,29 @@ mod tests {
 
         let req_zk = Bytes::from(
             serde_json::to_vec(&json!([
-                { "jsonrpc": "2.0", "id": 20, "method": "getCompressedAccount", "params": [{ "address": encode_pubkey(&c_addr) }] },
-                { "jsonrpc": "2.0", "id": 21, "method": "getCompressedAccountProof", "params": [{ "hash": encode_pubkey(&c_hash) }] },
-                { "jsonrpc": "2.0", "id": 22, "method": "blood_verifyGroth16", "params": [{ "pairingInputHex": encode_hex(&pairing_ok) }] }
+                { "jsonrpc": "2.0", "id": 20, "method": "blood_verifyGroth16", "params": [{ "pairingInputHex": encode_hex(&pairing_ok) }] },
+                { "jsonrpc": "2.0", "id": 21, "method": "getCompressedAccount", "params": [{ "address": asked }] },
+                { "jsonrpc": "2.0", "id": 22, "method": "getCompressedAccount", "params": [{ "hash": asked }, { "bloodProof": true }] },
+                { "jsonrpc": "2.0", "id": 23, "method": "getCompressedAccountProof", "params": [{ "hash": asked }] },
+                { "jsonrpc": "2.0", "id": 24, "method": "blood_getProof", "params": [{ "type": "compressedAccount", "hash": asked }] },
+                { "jsonrpc": "2.0", "id": 25, "method": "blood_getProof", "params": [{ "type": "compressedAccount", "address": asked }] },
+                { "jsonrpc": "2.0", "id": 26, "method": "getCompressedAccount", "params": [{ "hash": "no hash" }] },
+                { "jsonrpc": "2.0", "id": 27, "method": "blood_getProof", "params": [{ "type": "compressedAccount", "hash": "no hash" }] }
             ]))
             .unwrap(),
         );
         let (_, _, body_zk) =
             read_response_json(engine.handle_post(&HeaderMap::new(), req_zk).await).await;
-        assert_eq!(body_zk[0]["result"]["value"]["lamports"], 1_234_567u64);
-        assert_eq!(body_zk[1]["result"]["value"]["tier"], PROOF_TIER_ZK);
-        assert_eq!(body_zk[1]["result"]["value"]["verified"], true);
-        assert_eq!(body_zk[2]["result"]["valid"], true);
-        assert_eq!(body_zk[2]["result"]["curve"], "BN254");
+        assert_eq!(body_zk[0]["result"]["valid"], true);
+        assert_eq!(body_zk[0]["result"]["curve"], "BN254");
+        for answer in &body_zk.as_array().unwrap()[1..6] {
+            assert!(answer.get("result").is_none(), "{answer}");
+            assert_eq!(answer["error"]["code"], ERR_SERVER_ERROR);
+            assert_eq!(answer["error"]["message"], NOT_READ);
+        }
+        for answer in &body_zk.as_array().unwrap()[6..] {
+            assert_eq!(answer["error"]["code"], ERR_INVALID_PARAMS, "{answer}");
+        }
     }
 
     #[tokio::test]
