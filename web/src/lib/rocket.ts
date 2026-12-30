@@ -107,13 +107,14 @@ export class Rocket {
     const { glass, level, face } = this;
     const middle = x + ROCKET.middle;
     const high = TANK[1] - TANK[0] + 1;
-    const top = TANK[1] + 1 - level * high;
+    // Even a full one keeps a little air under its ring.
+    const top = TANK[1] + 1 - level * (high - 3);
     for (let k = 0; k < glass.length; k += 2) {
       const [dx, dy] = [glass[k], glass[k + 1]];
       const [px, py] = [middle + dx, y + dy];
       if (px < 0 || px >= field.width || py < 0 || py >= field.height) continue;
       const behind = field.at[py * field.width + px];
-      const over = dy - Math.round(top + (level > 0.98 ? 0 : 0.9 * Math.sin(seconds * 4 + dx * 0.55)));
+      const over = dy - Math.round(top + 0.9 * Math.sin(seconds * 4 + dx * 0.55));
       // The moon shines through the glass, and through the blood.
       let ink = over < 0 ? (behind > 9 ? 8 : behind > 6 ? 5 : 2) : over === 0 ? 11 : over === 1 ? 9 : FULL[dx + HALF] + (behind > 9 ? 1 : 0);
       if (dx === -HALF) ink = over < 0 ? 4 : 3;
@@ -125,7 +126,7 @@ export class Rocket {
     }
     // Bubbles, and the blood that falls in.
     if (level > 0.15) {
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 9; i++) {
         const rise = (seconds * (0.22 + noise(i * 7 + 3) * 0.2) + noise(i * 7 + 1)) % 1;
         const dx = Math.round(noise(i * 7 + 2) * 16 - 8);
         const dy = Math.round(TANK[1] - rise * (level * high - 3));
