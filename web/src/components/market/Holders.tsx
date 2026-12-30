@@ -5,6 +5,7 @@ import { memo, type RefObject, useCallback, useDeferredValue, useEffect, useMemo
 import { usePicture } from "@/lib/forensics/use";
 import { useHolderList } from "@/lib/holders";
 import { FIRST_VIEW, fromMap, type Row, type View, type Whom } from "@/lib/holders-read";
+import { inSight } from "@/lib/in-sight";
 import type { Market } from "@/lib/market";
 import { type Column, columnsFor, type Facts, GAP, PLACE, templateOf } from "./holders/columns";
 import { Head } from "./holders/Head";
@@ -113,12 +114,11 @@ function useWidth() {
   return [box, width] as const;
 }
 
-/** Says whether the element is in the part of the list that can be seen, or so near to it, and says it again as soon as that changes.
- *  A page that is busy hears of several changes at once: the last one counts. */
+/** Says whether the element is in the part of the list that can be seen, or so near to it, and says it again as soon as that changes. */
 function useNear(place: RefObject<HTMLElement | null>, margin: number, onNear: ((near: boolean) => void) | null) {
   useEffect(() => {
     if (!place.current || !onNear) return;
-    const watch = new IntersectionObserver((seen) => onNear(seen[seen.length - 1].isIntersecting), { root: place.current.closest("[data-holders]"), rootMargin: `${margin}px` });
+    const watch = new IntersectionObserver((seen) => onNear(inSight(seen)), { root: place.current.closest("[data-holders]"), rootMargin: `${margin}px` });
     watch.observe(place.current);
     return () => watch.disconnect();
   }, [place, margin, onNear]);

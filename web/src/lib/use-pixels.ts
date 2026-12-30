@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { inSight } from "./in-sight";
 import { CLEAR, Field } from "./pixels";
 
 export type Paint = (field: Field, seconds: number, size: number) => void;
@@ -47,9 +48,9 @@ export function usePixels(size: number | ((width: number) => number), pace: numb
     };
     // Paint an immediate first frame so canvases mounted inside expanding drawers/modals never appear blank.
     render(performance.now(), true);
-    const sight = new IntersectionObserver(([entry]) => {
+    const sight = new IntersectionObserver((seen) => {
       cancelAnimationFrame(frame);
-      if (entry.isIntersecting) frame = requestAnimationFrame(loop);
+      if (inSight(seen)) frame = requestAnimationFrame(loop);
     });
     sight.observe(around);
     const resize =

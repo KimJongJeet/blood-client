@@ -5,6 +5,7 @@ import { useReducedMotion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { ms, PLAN_NS, SET_SIZE, SLOT_US, WINDOW } from "@/lib/docs/facts";
 import { useWidth } from "@/lib/docs/use-width";
+import { inSight } from "@/lib/in-sight";
 import { Press } from "../Controls";
 
 const SETS = 13;
@@ -91,8 +92,8 @@ export function Filling() {
   /** It starts by itself once, when it comes into view. */
   useEffect(() => {
     if (!box.current) return;
-    const sight = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
+    const sight = new IntersectionObserver((seen) => {
+      if (!inSight(seen)) return;
       sight.disconnect();
       play();
     }, { threshold: 0.6 });

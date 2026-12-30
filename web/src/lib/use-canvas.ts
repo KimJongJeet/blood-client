@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { inSight } from "./in-sight";
 
 export type Paint = (context: CanvasRenderingContext2D, width: number, height: number, seconds: number) => void;
 
@@ -32,9 +33,9 @@ export function useCanvas(paint: Paint) {
       context.clearRect(0, 0, width, height);
       latest.current(context, width, height, now / 1000);
     };
-    const sight = new IntersectionObserver(([entry]) => {
+    const sight = new IntersectionObserver((seen) => {
       cancelAnimationFrame(frame);
-      if (entry.isIntersecting) frame = requestAnimationFrame(loop);
+      if (inSight(seen)) frame = requestAnimationFrame(loop);
     });
     sight.observe(element);
     return () => {
