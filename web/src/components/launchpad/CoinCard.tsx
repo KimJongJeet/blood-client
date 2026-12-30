@@ -3,12 +3,13 @@
 import Link from "next/link";
 import { memo, useState } from "react";
 import { DROP } from "@/lib/art";
+import { BURN_SIGN, HOLDERS_SIGN } from "@/lib/art-launchpad";
 import { plain } from "@/lib/format";
 import type { PadCoin } from "@/lib/launchpad-read";
 import { dollars, percent } from "@/lib/money";
 import { usePixels } from "@/lib/use-pixels";
 import { Vat } from "@/lib/vat";
-import { Picture } from "../Picture";
+import { Face, Picture } from "../Picture";
 import { Pixels } from "../Pixels";
 
 /** Corners in two steps, three CSS pixels each. */
@@ -24,6 +25,18 @@ const SECOND = `${LINE} mt-0.5 h-[22px] text-[15px] leading-[22px] sm:text-[16px
 /** Stands where no coin is yet, or no picture of it: the drop of every coin without one, in the darkest inks. */
 const DROPLET = <Pixels art={DROP.replace(/[789a]/g, (ink) => ({ 7: "2", 8: "3", 9: "4", a: "5" })[ink]!)} className="absolute inset-0 m-auto h-[38%]" />;
 
+/** What the coin trades against, in the corner of its picture, and a sign if its fees do not go to whoever made it. */
+const SIGN = { creator: null, holders: [HOLDERS_SIGN, "Its fees go to the holders"], burn: [BURN_SIGN, "Its fees buy and burn a coin"] } as const;
+const Corner = ({ pair, fees }: Pick<PadCoin, "pair" | "fees">) => {
+  const sign = SIGN[fees];
+  return (
+    <span style={{ clipPath: "polygon(6px 0, 100% 0, 100% 100%, 0 100%, 0 6px, 3px 6px, 3px 3px, 6px 3px)" }} className="absolute bottom-0 right-0 flex items-center gap-1.5 bg-[#12050a] p-1.5 pl-2 pt-2">
+      {sign && <span role="img" aria-label={sign[1]} title={sign[1]}><Pixels art={sign[0]} className="size-[18px] sm:size-[27px]" /></span>}
+      <Face mint={pair} className="size-[22px] rounded-full sm:size-7" />
+    </span>
+  );
+};
+
 function Blood({ share, near }: { share: number; near: boolean }) {
   const [vat] = useState(() => new Vat());
   const canvas = usePixels((width) => (width < 190 ? 2 : 3), 14, (field, seconds) => vat.paint(field, seconds, share, near));
@@ -31,7 +44,7 @@ function Blood({ share, near }: { share: number; near: boolean }) {
 }
 
 /** A coin as a vessel: the blood in it stands as high as its curve is full, and a full one glows and runs over. */
-export const CoinCard = memo(function CoinCard({ coin: { mint, name, symbol, cap, change, curve, bonded } }: { coin: PadCoin }) {
+export const CoinCard = memo(function CoinCard({ coin: { mint, pair, fees, name, symbol, cap, change, curve, bonded } }: { coin: PadCoin }) {
   const [near, setNear] = useState(false);
   return (
     <Link
@@ -48,8 +61,9 @@ export const CoinCard = memo(function CoinCard({ coin: { mint, name, symbol, cap
       <span aria-hidden className="absolute inset-x-1.5 top-full h-[15px] overflow-hidden">
         <span className={`runs block transition-transform duration-500 ease-out group-hover:-translate-y-[3px] group-focus-visible:-translate-y-[3px] ${bonded ? "-translate-y-[9px]" : "-translate-y-full"}`} />
       </span>
-      <span style={CUT} className="block bg-[#12050a] p-[3px]">
+      <span style={CUT} className="relative block bg-[#12050a] p-[3px]">
         <span style={CUT} className="block"><Picture mint={mint} className="aspect-square w-full bg-[#080405]">{DROPLET}</Picture></span>
+        <Corner pair={pair} fees={fees} />
       </span>
       <span className={FIRST}>
         <span className="min-w-0 truncate font-display">${plain(symbol.replace(/^\$/, ""), 16)}</span>

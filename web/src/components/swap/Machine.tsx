@@ -11,7 +11,7 @@ const SIZE = 3;
 type Part = RefObject<HTMLElement | null>;
 
 /** The machine behind everything on the card. It stands around what is on the page, wherever that is. */
-export function Machine({ upper, lower, title, tools, now }: { upper: Part; lower: Part; title: Part; tools: Part; now: Omit<Now, "near"> & { near: RefObject<boolean> } }) {
+export function Machine({ parts, now }: { parts: Record<"title" | "tools" | "upper" | "lower" | "screen", Part>; now: Omit<Now, "near"> & { near: RefObject<boolean> } }) {
   const picture = useRef<Transfusion>(null);
   picture.current ??= new Transfusion();
   const canvas = usePixels((width) => width / Math.round(width / SIZE), 20, (field, seconds, size) => {
@@ -22,7 +22,7 @@ export function Machine({ upper, lower, title, tools, now }: { upper: Part; lowe
         const { left, top, right, bottom } = part.current!.getBoundingClientRect();
         return { left: Math.round((left - card.left) / size), top: Math.round((top - card.top) / size), right: Math.round((right - card.left) / size), bottom: Math.round((bottom - card.top) / size) };
       };
-      machine.build(field, { upper: box(upper), lower: box(lower), gap: [box(title).right, box(tools).left] });
+      machine.build(field, { upper: box(parts.upper), lower: box(parts.lower), screen: box(parts.screen), gap: [box(parts.title).right, box(parts.tools).left] });
     }
     machine.paint(field, seconds, { ...now, near: now.near.current }, matchMedia("(prefers-reduced-motion: reduce)").matches);
   });

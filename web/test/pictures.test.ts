@@ -33,7 +33,7 @@ test("a page draws a coin by its mint, and nothing that is drawn comes from anot
     assert.equal(sources.length, [...text.matchAll(/<img\b|new Image\(|next\/image|backgroundImage: `?url/g)].length, `every picture in ${name} says where it comes from`);
     return sources;
   });
-  assert.deepEqual(drawn.sort(), ["components/Mark.tsx: logo.src", "components/Picture.tsx: pictureOf(mint)", "components/icons/BrandIcons.tsx: RAYDIUM", "components/launchpad/Form.tsx: face", "components/launchpad/Launchpad.tsx: pictureOf(mint)", "components/wallet/WalletButton.tsx: logo", "components/wallet/WalletButton.tsx: option.logo"]);
+  assert.deepEqual(drawn.sort(), ["components/Mark.tsx: logo.src", "components/Picture.tsx: pictureOf(mint)", "components/icons/BrandIcons.tsx: RAYDIUM", "components/launchpad/Choices.tsx: face", "components/launchpad/Form.tsx: face", "components/launchpad/Form.tsx: face", "components/launchpad/Launchpad.tsx: pictureOf(mint)", "components/wallet/WalletButton.tsx: logo", "components/wallet/WalletButton.tsx: option.logo"]);
   for (const [, path] of read("src/lib/wallet.ts").matchAll(/^    logo: "([^"]+)"/gm)) assert.ok(existsSync(resolve(WEB, `public${path}`)), `${path} is there`);
   // And the browser would refuse one.
   assert.match(read("next.config.ts"), /"img-src 'self' data: blob:",/);

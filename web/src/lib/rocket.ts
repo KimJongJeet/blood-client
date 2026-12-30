@@ -164,6 +164,19 @@ export class Rocket {
     }
   }
 
+  /** A dark plate on the hull above the window, held by four rivets, for a word that would be lost on the glass. */
+  plate(field: Field, x: number, y: number) {
+    const { middle, window } = ROCKET;
+    const [left, top, wide, high] = [x + middle - 11, y + window.y - window.r - 10, 23, 8];
+    field.rect(left, top + 1, wide, high - 2, 1);
+    field.rect(left + 1, top, wide - 2, high, 1);
+    field.rect(left + 1, top + 1, wide - 2, high - 2, 2);
+    // The moon stands on its right.
+    field.rect(left + 1, top + 1, wide - 2, 1, 4);
+    field.rect(left + wide - 2, top + 1, 1, high - 2, 5);
+    for (const at of [left + 2, left + wide - 3]) for (const row of [top + 2, top + high - 3]) field.dot(at, row, 8);
+  }
+
   /** A dark line around it, so that bone stands out before the moon. */
   private outline() {
     const { hull, glass } = this;

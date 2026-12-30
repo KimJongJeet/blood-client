@@ -28,7 +28,7 @@ function useScene(): Liftoff {
     if (!page) return;
     const first = !known.current;
     const had = (known.current ??= new Set());
-    scene.landed = page.coins.length;
+    scene.landed = page.coins.length + (page.ours ? 1 : 0);
     if (first) scene.next(null);
     const all = page.coins.filter(({ mint }) => !had.has(mint));
     for (const { mint } of all) had.add(mint);

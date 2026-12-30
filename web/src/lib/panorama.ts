@@ -6,9 +6,9 @@ import { Field, mix, noise } from "./pixels";
 
 /** A box of the page in pixels of the picture. */
 export type Box = { left: number; top: number; right: number; bottom: number };
-/** `words` is where the title stands, so nothing bright may lie behind it. `room` is free for what the picture is about:
+/** `words` is where the title stands, so nothing bright may lie behind it, and `also` where others stand. `room` is free for what the picture is about:
  *  beside the words, or on a phone under them. */
-export type Place = { words: Box; room: Box; phone: boolean };
+export type Place = { words: Box; also?: Box; room: Box; phone: boolean };
 
 /** What a page shows in its night. */
 export interface Show {
@@ -41,19 +41,20 @@ export class Panorama {
   }
 
   build({ width, height }: Field, show: Show, place: Place) {
-    const { words } = place;
+    const quiet = [place.words, ...(place.also ? [place.also] : [])];
     show.stale = false;
     this.still = new Field(width, height, 0);
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) this.still.dot(x, y, mix(0.15 + (show.glow ?? 4.6) * (y / height) ** 2.3, x, y));
-    const behind = (x: number, y: number) => x > words.left - 3 && x < words.right + 3 && y > words.top - 3 && y < words.bottom + 3;
+    const behind = (x: number, y: number) => quiet.some(({ left, top, right, bottom }) => x > left - 3 && x < right + 3 && y > top - 3 && y < bottom + 3);
     this.stars = Array.from({ length: Math.round((width * height) / 340) }, (_, i) => ({ x: Math.floor(noise(i * 3 + 40) * width), y: 4 + Math.floor(noise(i * 3 + 41) ** 1.3 * height * 0.72), ink: noise(i * 3 + 42) > 0.78 ? 8 : 5, phase: noise(i * 3 + 43) * 9 })).filter(({ x, y }) => !behind(x, y));
     show.build(this.still, place);
     // A star before a tree or a wall would be a hole in it.
     this.stars = this.stars.filter(({ x, y }) => (show.sky ? show.sky(x, y) : this.still.at[y * width + x] < 4));
     const drips = fringe(width, 16);
     for (const drip of drips) {
-      drip.holds = drip.x > words.left - 4 && drip.x < words.right + 4;
-      if (drip.holds) drip.long = Math.min(drip.long, (drip.most = Math.max(Math.min(drip.most, words.top - 3), 1)));
+      const under = quiet.find(({ left, right }) => drip.x > left - 4 && drip.x < right + 4);
+      drip.holds = Boolean(under);
+      if (under) drip.long = Math.min(drip.long, (drip.most = Math.max(Math.min(drip.most, under.top - 3), 1)));
     }
     this.drips = new Drips(drips, () => height + 3);
   }

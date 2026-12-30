@@ -2,6 +2,7 @@
 // its round window the picture. It counts down while the coin is signed and on its way, and flies off once it is out.
 
 import { LAMPS, Gantry } from "./gantry";
+import { type Fees, Outlet } from "./outlet";
 import type { Box, Place, Show } from "./panorama";
 import { type Field, noise } from "./pixels";
 import { fire, Rocket, ROCKET } from "./rocket";
@@ -20,6 +21,8 @@ export class Stand implements Show {
   glow = 5;
   /** How full the tank is to be. */
   fuel = 0;
+  /** Who gets the fees: what stands at the end of the pipe. */
+  fees: Fees = "creator";
   /** Whether the picture of the coin lies over the round window. */
   worn = false;
   /** The box that the blood comes from, in pixels of the picture. */
@@ -34,13 +37,15 @@ export class Stand implements Show {
   private rocket = new Rocket();
   private readonly smoke = new Smoke();
   private gantry!: Gantry;
+  private outlet!: Outlet;
   private ground = 0;
   private x = 0;
   private arms = 1;
   private power = 0;
   private count = 0;
   private due = 0;
-  private readonly moon = { x: 0, y: 0 };
+  /** Where the moon stands behind it, and how large it is. */
+  readonly moon = { x: 0, y: 0, r: 0 };
   private readonly light: Light = { moon: this.moon, fire: { x: 0, y: 0, power: 0 }, dim: () => 1 };
 
   constructor() {
@@ -54,16 +59,19 @@ export class Stand implements Show {
     this.since = 0;
   }
 
-  build(still: Field, { phone }: Place) {
+  build(still: Field, { room, phone }: Place) {
     const { width, height } = still;
     this.ground = height - 10;
-    this.x = Math.round(phone ? width * 0.53 : width / 2);
+    // In the middle of what is free: the tower needs 44 pixels on its left, its hull 14 on its right.
+    this.x = Math.round(phone ? width * 0.53 : (room.left + 44 + room.right - 14) / 2);
     const { x, ground } = this;
-    const r = phone ? 25 : 31;
-    this.moon.x = x + r + (phone ? 0 : 12);
-    this.moon.y = Math.round(phone ? r + 12 : r + 9);
+    // The moon stands right behind the rocket, so that words can lie on the sky beside it.
+    const r = (this.moon.r = phone ? 25 : 29);
+    this.moon.x = x + (phone ? 20 : 2);
+    this.moon.y = r + 11;
     moon(still, this.moon.x, this.moon.y, r);
-    this.gantry = new Gantry(still, x, ground, { ...this.moon, r });
+    this.gantry = new Gantry(still, x, ground, this.moon, true);
+    this.outlet = new Outlet(still, x + 22, width, ground);
     this.at.x = x - ROCKET.middle;
     this.at.y = ground - 5 - ROCKET.high;
   }
@@ -79,6 +87,8 @@ export class Stand implements Show {
     gantry.lamps(field, stage === "open" ? 0 : stage === "signing" ? Math.min(Math.floor(since / LAMP), LAMPS - (seconds % 0.9 < 0.45 ? 1 : 0)) : LAMPS, seconds);
     this.pipe(field, pumping, seconds);
     gantry.hoses(field, this.arms, pumping, seconds);
+    this.outlet.kind = this.fees;
+    this.outlet.paint(field, seconds, step);
 
     light.fire.x = x;
     light.fire.y = ground - 4 + off.y * 0.6;
@@ -91,7 +101,10 @@ export class Stand implements Show {
       const top = this.at.y + Math.round(off.y);
       if (power) fire(field, x + shake, top + ROCKET.engine, Math.round(power * (stage === "out" ? 26 : 8) + 2 * noise(Math.floor(seconds * 20))), seconds);
       rocket.paint(field, this.at.x + shake, top, seconds, pumping);
-      if (!this.worn) this.plus(field, x + shake, top + ROCKET.window.y, seconds % 1.4 < 0.8 ? 12 : 7);
+      if (!this.worn) {
+        rocket.plate(field, this.at.x + shake, top);
+        this.plus(field, x + shake, top + ROCKET.window.y, seconds % 1.4 < 0.8 ? 12 : 7);
+      }
     }
     gantry.arms(field, this.arms);
     smoke.paint(field, true, light);
@@ -145,7 +158,7 @@ export class Stand implements Show {
   /** The pipe from the box of the first buy into the tanks. */
   private pipe(field: Field, pumping: boolean, seconds: number) {
     const { x, ground, pump } = this;
-    if (!pump) return;
+    if (!pump || this.stage !== "open") return;
     const [px, end] = [x - 63, ground - 27];
     for (let y = pump.bottom; y < end; y++) {
       const full = pumping && (((y - seconds * 40) % 12) + 12) % 12 < 5;

@@ -1,6 +1,5 @@
 "use client";
 
-import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CARE, CLICK, LOCKED, ROUND, ROUTE, SHIELD, SLIDES } from "@/lib/art-swap";
 import { Unsaid } from "@/lib/ask";
@@ -8,17 +7,20 @@ import { doSwap, type Stage } from "@/lib/carry";
 import { useCoin } from "@/lib/coin";
 import { amountOf, useHoldings } from "@/lib/holdings";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
+import { OFF, offMarket, offNow } from "@/lib/off-market";
 import { usePools } from "@/lib/pools";
-import { afterMiss, type Asked, priceIn, pumpCoin, quote, venuesOf } from "@/lib/quote";
+import { afterMiss, type Asked, HEAVY, priceIn, pumpCoin, quote, type Quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import { getTradeWalletState, SERVER_TRADE_WALLET_STATE, subscribeTradeWallet } from "@/lib/trade-wallet";
 import { useMevShield } from "@/lib/use-mev-shield";
 import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { Pixels } from "../Pixels";
-import { Choices, Key, Switch, WORDS } from "../swap/Key";
+import { Hatch } from "../swap/Hatch";
+import { Choices, Key, KEY, LIT, Switch, WORDS } from "../swap/Key";
 import { Machine } from "../swap/Machine";
-import { Press, Word } from "../swap/Press";
+import { Press } from "../swap/Press";
+import { Odd, Told } from "../swap/Screen";
 import { Tank } from "../swap/Tank";
 import { Way } from "../Way";
 import { busy } from "./Act";
@@ -28,12 +30,13 @@ import { levelOf, LOW, usable } from "./AmountGlass";
 const SLIPPAGES = [50, 100, 300, 1000];
 /** What stays in the wallet when all of the SOL is paid. */
 const KEEP = 10_000_000n;
-/** From here on the card says that a swap moves the price: most of what is lost then is lost by its size. */
-const HEAVY = 0.1;
 /** A price is asked for again this often while the page is looked at. */
 const PACE_MS = 9_000;
 /** And this soon after nobody could say one for a new order. */
 const SOON_MS = 2_500;
+
+/** What everybody is offered first. The list of the site has its price in a moment. */
+const BLOOD: Token = { mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", symbol: "BLOOD", name: "Blood Client", image: "/tokens/logobloodclient.png", decimals: 6, newer: true, price: null };
 
 /** An amount that has to stand beside the name of its token: millions are written short, or their end would be cut off. */
 const short = (n: number) => (nice(n).length > 8 ? brief(n) : nice(n));
@@ -43,6 +46,21 @@ async function payerOf(mint: string): Promise<Token> {
   const coin = await pumpCoin(mint).catch(() => null);
   const other = coin && coin.at !== "away" ? coin.quote.mint : (await venuesOf(mint, SOL_MINT).catch(() => null))?.against;
   return (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN;
+}
+
+/** How far a price is from the market, or null while nobody can tell. The prices of the page may be a minute old, so what
+ *  looks wrong by them is looked up again before anybody hears of it. Where a coin of pump.fun trades is its market. */
+function useOff(key: string, best: Quote | null, payPrice: number | null, getPrice: number | null): number | null {
+  const [sure, setSure] = useState<{ key: string; off: number | null }>({ key: "", off: null });
+  const off = best && !best.pump ? offMarket(best, payPrice, getPrice) : null;
+  const odd = off !== null && Math.abs(off) >= OFF;
+  useEffect(() => {
+    if (!best || !odd) return;
+    const stop = new AbortController();
+    void offNow(best, off, stop.signal).then((off) => stop.signal.aborted || setSure({ key, off }));
+    return () => stop.abort();
+  }, [best, odd]);
+  return odd && sure.key === key && sure.off !== null && Math.abs(sure.off) >= OFF ? sure.off : null;
 }
 
 /** The machine on the front page: what is paid stands in its upper tank, what comes out of it in the lower one. */
@@ -58,11 +76,10 @@ export function SwapCard() {
   const common = useCommon();
   const holdings = useHoldings();
   const pools = usePools();
-  const [[from, to], setPair] = useState<[Token, Token | null]>([SOL_TOKEN, null]);
+  const [[from, to], setPair] = useState<[Token, Token | null]>([SOL_TOKEN, BLOOD]);
   const [text, setText] = useState("");
   const [slippage, setSlippage] = useState(SLIPPAGES[0]);
-  const [openPanel, setOpenPanel] = useState<"slippage" | "mev" | null>(null);
-  const [route, setRoute] = useState(false);
+  const [hatch, setHatch] = useState<"mev" | "slippage" | "route" | null>(null);
   const [turned, setTurned] = useState(false);
   const [stage, setStage] = useState<Stage | null>(null);
   const [asked, setAsked] = useState<Asked>({ key: "", quote: null, why: null, at: 0 });
@@ -71,12 +88,12 @@ export function SwapCard() {
   const [turns, setTurns] = useState(0);
   const near = useRef(false);
   const field = useRef<HTMLInputElement>(null);
-  const [title, tools, upper, lower] = [useRef<HTMLHeadingElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null)];
+  const [title, tools, upper, lower, screen] = [useRef<HTMLHeadingElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null)];
   const touched = useRef(false);
   const known = useRef(pools);
   known.current = pools;
 
-  // A link may name the pair: /?from=…&to=…. Without one the coin is offered as soon as it is launched.
+  // A link may name the pair: /?from=…&to=…. Without one it is SOL for the coin.
   useEffect(() => {
     const wanted = new URLSearchParams(location.search);
     const [first, second] = [wanted.get("from"), wanted.get("to")];
@@ -129,14 +146,19 @@ export function SwapCard() {
   const paid = best ? toNumber(best.pays, from.decimals) : 0;
   const receive = best ? toNumber(best.out, best.to.decimals) : 0;
   const balance = address ? amountOf(holdings, from) : null;
-  const rate = best ? receive / paid : payPrice && getPrice ? payPrice / getPrice : to && priceIn(pools ?? [], from, to);
+  // Our own pools say what a token costs that has no price in dollars, but not before it is known that it has none.
+  const rate = best ? receive / paid : payPrice && getPrice ? payPrice / getPrice : to && payPrice ? priceIn(pools ?? [], from, to) : null;
+  const off = useOff(key, best, payPrice, getPrice);
+  // One thing at a time: the first that is true.
   const say =
     answer?.why ??
     (best && paid < pay * 0.99
       ? `Only ${nice(paid)} ${from.symbol} worth is left on the curve, and that is all you pay.`
-      : best && best.impact >= HEAVY
-        ? `This swap moves the price by ${percent(best.impact)}. A smaller one gets you more for each ${from.symbol}.`
-        : null);
+      : off !== null
+        ? `This price is ${percent(Math.abs(off))} ${off > 0 ? "worse" : "better"} than the market.`
+        : best && best.impact >= HEAVY
+          ? `This swap moves the price by ${percent(best.impact)}. A smaller one gets you more for each ${from.symbol}.`
+          : null);
 
   // How full the tanks are: by the part of the wallet that is paid, and once it is signed by how far the swap is.
   const level = levelOf(units, balance, pay * (payPrice ?? 1));
@@ -178,8 +200,6 @@ export function SwapCard() {
   const instantLowSol = isInstant && vault.status === "unlocked" && from.mint === SOL_MINT && balance !== null && balance < 5_000_000n;
   const tipReserve = mev.config.enabled && mev.tipLamports > 0 ? BigInt(mev.tipLamports) : 0n;
   const keepSol = KEEP + tipReserve;
-  const choosing = openPanel === "slippage";
-  const mevOpen = openPanel === "mev";
 
   const act = async () => {
     // Nobody knows how the last one ended: whoever wants another one says so first.
@@ -215,7 +235,7 @@ export function SwapCard() {
       type("");
       return field.current?.focus();
     }
-    if (!to) return setStage({ at: "failed", why: "Choose what you want to receive." });
+    if (!to) return setStage({ at: "failed", why: "Choose what you want to get." });
     if (balance !== null && balance < units) return setStage({ at: "failed", why: `You have ${nice(toNumber(balance, from.decimals))} ${from.symbol} in this wallet.` });
     if (from.mint === SOL_MINT && balance !== null && tipReserve > 0n && balance < units + tipReserve) {
       return setStage({ at: "failed", why: `Leave at least ${formatTipSol(mev.config.tipSol)} SOL for the Jito tip.` });
@@ -246,85 +266,90 @@ export function SwapCard() {
   const held = balance === null ? null : nice(toNumber(balance, from.decimals));
   const all = usable(from, balance ?? 0n, keepSol);
 
+  const turnHatch = (one: NonNullable<typeof hatch>) => () => setHatch(hatch === one ? null : one);
+  const close = () => setHatch(null);
+  const told = stage && stage.at !== "signing" ? stage : null;
+
   return (
     <section aria-label="Swap" className="relative isolate self-start p-[15px] shadow-[0_18px_50px_rgba(0,0,0,0.6)] sm:p-[21px]">
-      <Machine upper={upper} lower={lower} title={title} tools={tools} now={{ upper: high, lower: low, through: best !== null || busy(stage) || stage?.at === "unknown", runs: stage?.at === "sending", full: stage?.at === "done", turns, near }} />
-      <div className="flex h-[42px] items-center justify-between gap-3 pl-1.5">
-        <h2 ref={title} className={`${WORDS} text-[44px]`}>Swap</h2>
-        <div ref={tools} className="flex items-center gap-3 pr-1">
-          <Key art={SHIELD} on={mev.config.enabled} open={mevOpen} label={mev.config.enabled ? `MEV Shield is on, with a tip of ${formatTipSol(mev.config.tipSol)} SOL` : "MEV Shield"} onClick={() => setOpenPanel(mevOpen ? null : "mev")}>MEV</Key>
-          <Key art={SLIDES} open={choosing} label={`Slippage: ${percent(slippage / 10_000)}`} onClick={() => setOpenPanel(choosing ? null : "slippage")} className="tabular-nums">{percent(slippage / 10_000)}</Key>
+      <Machine
+        parts={{ title, tools, upper, lower, screen }}
+        now={{ upper: high, lower: low, through: best !== null || busy(stage) || stage?.at === "unknown", runs: stage?.at === "sending", full: stage?.at === "done", alarm: say !== null || stage?.at === "failed" || stage?.at === "unknown", turns, near }}
+      />
+      <div className="flex h-[42px] items-center justify-between pl-3 sm:pl-1.5">
+        <h2 ref={title} className={`${WORDS} text-[38px] sm:text-[44px]`}>Swap</h2>
+        <div ref={tools} className="flex items-center gap-2 pr-0.5 sm:gap-3">
+          <Key art={SHIELD} on={mev.config.enabled} open={hatch === "mev"} label={mev.config.enabled ? `MEV Shield is on, with a tip of ${formatTipSol(mev.config.tipSol)} SOL` : "MEV Shield"} onClick={turnHatch("mev")}>MEV</Key>
+          <Key art={SLIDES} open={hatch === "slippage"} label={`Slippage: ${percent(slippage / 10_000)}`} onClick={turnHatch("slippage")} className="tabular-nums">{percent(slippage / 10_000)}</Key>
         </div>
       </div>
-      <Drawer open={mevOpen}>
-        <Switch name="MEV Shield" on={mev.config.enabled} onClick={() => void mev.toggleEnabled()}>Goes to Jito in private.</Switch>
-        {mev.config.enabled && <Choices name="Tip in SOL" value={mev.config.tipSol} choices={JITO_TIP_PRESETS} say={formatTipSol} onChange={mev.setTipSol} />}
-        <Switch name="Dry run" on={mev.config.dryRun} onClick={() => void mev.setDryRun(!mev.config.dryRun)}>Runs it here first, so that one that would fail costs nothing.</Switch>
-      </Drawer>
-      <Drawer open={choosing}>
-        <Choices name="Slippage" value={slippage} choices={SLIPPAGES} say={(one) => percent(one / 10_000)} onChange={setSlippage} other={9_900} />
-      </Drawer>
 
-      <div className="mt-[15px]">
-        <Tank name="You pay" ref={upper} token={from} onPick={choose(0)} text={text} onType={type} field={field} held={held} onAll={() => type(all > 0n ? fromUnits(all, from.decimals) : "")} dollars={pay && payPrice ? dollars(pay * payPrice) : ""} />
-        <button type="button" onClick={flip} onPointerEnter={() => (near.current = true)} onPointerLeave={() => (near.current = false)} aria-label="Turn the pair around" className="relative z-10 mx-auto -my-[15px] block size-[66px] rounded-full" />
-        <Tank name="You receive" ref={lower} token={to} onPick={choose(1)} text={best ? short(receive) : units && to && !answer ? "…" : "0"} dollars={best && getPrice ? dollars(receive * getPrice) : ""} />
+      <div className="relative mt-[15px]">
+        <div inert={hatch !== null}>
+          <Tank name="You pay" ref={upper} token={from} onPick={choose(0)} text={text} onType={type} field={field} held={held} onAll={() => type(all > 0n ? fromUnits(all, from.decimals) : "")} dollars={pay && payPrice ? dollars(pay * payPrice) : ""} />
+          <button type="button" onClick={flip} onPointerEnter={() => (near.current = true)} onPointerLeave={() => (near.current = false)} aria-label="Turn the pair around" className="relative z-10 mx-auto -my-[15px] block size-[66px] rounded-full" />
+          <Tank name="You get" ref={lower} token={to} onPick={choose(1)} text={best ? short(receive) : units && to && !answer ? "…" : "0"} dollars={best && getPrice ? dollars(receive * getPrice) : ""} />
+        </div>
+        <Hatch name="MEV Shield" open={hatch === "mev"} onClose={close}>
+          <Switch name="Private" on={mev.config.enabled} onClick={() => void mev.toggleEnabled()}>Your swap goes to Jito, unseen by bots.</Switch>
+          {mev.config.enabled && <Choices name="Tip in SOL" value={mev.config.tipSol} choices={JITO_TIP_PRESETS} say={formatTipSol} onChange={mev.setTipSol} />}
+          <Switch name="Dry run" on={mev.config.dryRun} onClick={() => void mev.setDryRun(!mev.config.dryRun)}>A swap that would fail is never sent.</Switch>
+        </Hatch>
+        <Hatch name="Slippage" open={hatch === "slippage"} onClose={close}>
+          <p className="text-[16px] leading-snug text-white/80">If the price gets worse by more than this, nothing is swapped.</p>
+          <Choices name="Slippage" bare value={slippage} choices={SLIPPAGES} say={(one) => percent(one / 10_000)} onChange={setSlippage} other={9_900} />
+        </Hatch>
+        <Hatch name="Route and fees" open={hatch === "route"} onClose={close}>
+          <dl className="grid gap-2 text-[16px] leading-snug">
+            <Line name="Route">{best ? best.way.join(", then ") : "Our pools, pump.fun, Raydium or Meteora"}</Line>
+            <Line name="You get at least">{best ? `${nice(toNumber(best.least, best.to.decimals))} ${best.to.symbol}` : `${percent(1 - slippage / 10_000)} of the price shown`}</Line>
+            <Line name="Moves the price by">{best ? percent(best.impact) : "…"}</Line>
+            <Line name="Swap fee">{best ? percent(best.fee) : "…"}</Line>
+            <Line name="Network fee">0.00005 SOL</Line>
+            {mev.config.enabled && <Line name="Jito tip">{formatTipSol(mev.config.tipSol)} SOL</Line>}
+            <Line name="New accounts, once">Up to 0.0015 SOL</Line>
+          </dl>
+          <Way href="/docs/amm-fees" className="w-fit text-[16px] font-semibold text-accent transition-colors hover:text-white">How fees work</Way>
+        </Hatch>
       </div>
 
-      <button type="button" onClick={() => setTurned(!turned)} aria-label="Show the price the other way round" className={`${WORDS} mt-[9px] flex min-h-9 w-full items-center gap-2.5 px-1.5 text-left text-[23px] tabular-nums text-white/90 hover:text-white`}>
-        {!to ? "Choose what you receive" : rate ? <Rate one={turned ? to : from} other={turned ? from : to} rate={turned ? 1 / rate : rate} price={turned ? getPrice : payPrice} /> : "…"}
-        {to && <Pixels art={ROUND} className="h-[12px] w-[18px] shrink-0" />}
-      </button>
-      {say && (
-        <p className="flex items-center gap-3.5 px-1.5 pb-1.5 pt-1 text-[16px] leading-snug">
-          <Pixels art={CARE} className="size-[27px] shrink-0" /> {say}
-        </p>
-      )}
-      <div className="mt-1.5 grid grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] gap-3 px-0.5">
-        <Key art={ROUTE} open={route} onClick={() => setRoute(!route)} className="h-11">Route and fees</Key>
-        <Key art={oneClick.art} on={isInstant && !instantLocked} onClick={goOneClick} className="h-11">{oneClick.word}</Key>
+      <div ref={screen} className="mt-3 flex min-h-[105px] flex-col justify-center gap-1 px-[15px] py-[9px]">
+        {!told && (
+          <div className="flex h-10 items-center justify-between gap-3">
+            <button type="button" onClick={() => setTurned(!turned)} aria-label="Show the price the other way round" className={`${WORDS} flex h-full min-w-0 items-center gap-2.5 text-left text-[22px] tabular-nums text-white/95 hover:text-white sm:text-[24px]`}>
+              {!to ? "Choose what you get" : rate ? <Rate one={turned ? to : from} other={turned ? from : to} rate={turned ? 1 / rate : rate} /> : "…"}
+            </button>
+            <Key art={ROUTE} open={hatch === "route"} label="Route and fees" onClick={turnHatch("route")}><span className="max-sm:hidden">Fees</span></Key>
+          </div>
+        )}
+        <div aria-live="polite">{told ? <Told stage={told} tell={setStage} done={got} /> : say && <Odd>{say}</Odd>}</div>
+        {!told && !say && (
+          <p className={`${WORDS} flex h-[42px] items-center gap-5 truncate pb-2 text-[22px] tabular-nums text-white/65`}>
+            {best ? `${best.way.join(", ")}, ${percent(best.fee)} fee` : [{ ...from, price: payPrice }, to && { ...to, price: getPrice }].map((one) => one?.price && <span key={one.mint}>{one.symbol} {inDollars(one.price)}</span>)}
+          </p>
+        )}
       </div>
-      <Drawer open={route}>
-        <dl className="grid gap-2 px-1.5 text-[16px]">
-          <Line name="Route">{best ? best.way.join(", then ") : "Our pools, pump.fun, Raydium or Meteora"}</Line>
-          <Line name="You get at least">{best ? `${nice(toNumber(best.least, best.to.decimals))} ${best.to.symbol}` : `${percent(1 - slippage / 10_000)} of the price shown`}</Line>
-          <Line name="Moves the price by">{best ? percent(best.impact) : "…"}</Line>
-          <Line name="Swap fee">{best ? percent(best.fee) : "…"}</Line>
-          <Line name="Network fee">0.00005 SOL</Line>
-          {mev.config.enabled && <Line name="MEV Shield">Jito bundle, {formatTipSol(mev.config.tipSol)} SOL tip</Line>}
-          <Line name="New accounts, once">Up to 0.0015 SOL</Line>
-        </dl>
-        <Way href="/docs/amm-fees" className="w-fit px-1.5 text-[16px] font-semibold text-accent transition-colors hover:text-white">How fees work</Way>
-      </Drawer>
 
-      <div className="mt-[15px] px-0.5">
+      <div className="mt-3.5 flex items-stretch gap-3.5 px-0.5">
+        <button type="button" onClick={goOneClick} title="Trade with one click" className={`${KEY} min-w-[74px] flex-col gap-1.5 px-2 text-[21px] ${isInstant && !instantLocked ? LIT : "text-white/90 hover:text-white"}`}>
+          <Pixels art={oneClick.art} className="size-[22px]" /> {oneClick.word}
+        </button>
         <Press stage={stage} ready={stage?.at !== "unknown" && (instantLowSol || instantLocked || units > 0n || stage?.at === "done")} onClick={() => void act()}>
           {instantLocked ? "Unlock your wallet" : instantLowSol ? "Deposit SOL to trade" : stage?.at === "done" ? "Swap again" : stage?.at === "unknown" ? "Try again" : units ? "Swap" : "Enter an amount"}
         </Press>
-        <Word stage={stage} tell={setStage} done={got} />
       </div>
     </section>
   );
 }
 
-/** A part of the card that opens, with everything in it below each other. */
-function Drawer({ open, children }: { open: boolean; children: React.ReactNode }) {
-  return (
-    <AnimatePresence initial={false}>
-      {open && (
-        <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }} className="overflow-hidden">
-          <div className="grid gap-3.5 px-0.5 pb-0.5 pt-4">{children}</div>
-        </motion.div>
-      )}
-    </AnimatePresence>
-  );
-}
+const inDollars = (price: number) => (price >= 0.01 ? dollars(price) : `$${nice(price)}`);
 
-function Rate({ one, other, rate, price }: { one: Token; other: Token; rate: number; price: number | null }) {
+function Rate({ one, other, rate }: { one: Token; other: Token; rate: number }) {
   return (
-    <span>
-      1 {one.symbol} = {nice(rate)} {other.symbol} {price ? <span className="text-white/60">({price >= 0.01 ? dollars(price) : `$${nice(price)}`})</span> : null}
-    </span>
+    <>
+      <span className="truncate">1 {one.symbol} = {nice(rate)} {other.symbol}</span>
+      <Pixels art={ROUND} className="h-[12px] w-[18px] shrink-0" />
+    </>
   );
 }
 

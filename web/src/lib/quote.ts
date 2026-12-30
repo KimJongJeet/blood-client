@@ -306,12 +306,27 @@ async function refusal(from: Token, to: Token, sold: PumpCoin | null, bought: Pu
 
 /** Whoever has a price waits no longer than this for those who may have a better one. In a moment they are all asked again. */
 const BETTER_MS = 600;
+/** So long they have when it is a poor one. */
+const WORSE_MS = 4_000;
+/** From here on a swap moves the price so much that somebody has to hear of it. */
+export const HEAVY = 0.1;
 
-/** Waits until all of them have answered or failed. As soon as `enough` says that there is a price, the others have `BETTER_MS` left. */
-function hear(asked: Promise<unknown>[], enough: () => boolean): Promise<PromiseSettledResult<unknown>[]> {
+/** The price of a pool of ours with too little in it. Our pools are known before anybody is asked, so it is none as long as
+ *  somebody else may have a better one. */
+const isPoor = ({ impact, pool, hop }: Quote) => impact >= HEAVY && Boolean(pool ?? hop?.first.pool ?? hop?.second.pool);
+
+/** Waits until all of them have answered or failed. `left` says how long they still have, or null while there is no price. */
+function hear(asked: Promise<unknown>[], left: () => number | null): Promise<PromiseSettledResult<unknown>[]> {
   return new Promise((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const look = () => void (timer ??= enough() ? setTimeout(resolve, BETTER_MS, []) : undefined);
+    let end = Infinity;
+    const look = () => {
+      const ms = left();
+      if (ms === null || performance.now() + ms >= end) return;
+      end = performance.now() + ms;
+      clearTimeout(timer);
+      timer = setTimeout(resolve, ms, []);
+    };
     look();
     for (const one of asked) one.then(look, () => undefined);
     void Promise.allSettled(asked).then((answers) => {
@@ -373,10 +388,15 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
       pumpCoin(to.mint, signal).then((coin) => (has.bought = coin)),
       ...pairs.map(([one, other], i) => venuesOf(one.mint, other.mint, signal).then((some) => (has.venues[i] = some))),
     ],
-    () => best() !== null || isTooSmall(),
+    () => {
+      const price = best();
+      return price ? (isPoor(price) ? WORSE_MS : BETTER_MS) : isTooSmall() ? BETTER_MS : null;
+    },
   );
   signal.throwIfAborted();
   const price = best();
+  const all = answers.length > 0 && answers.every(({ status }) => status === "fulfilled");
+  if (price && isPoor(price) && !all) throw new Unsaid(SILENT);
   if (price) return price;
 
   // If no Blood pool, pump.fun curve/pool, or DEX venue matched, check Raydium LaunchLab and Meteora DBC bonding curves.

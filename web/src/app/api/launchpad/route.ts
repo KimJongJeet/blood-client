@@ -1,5 +1,5 @@
 import { lastGood } from "@/lib/last-good";
-import { cardOf, type PadCoin, type PadPage } from "@/lib/launchpad-read";
+import { cardOf, type Launched, OWN, type PadCoin, type PadPage } from "@/lib/launchpad-read";
 import { ourCoins } from "@/lib/launchpad-server";
 import { OURS, readRows } from "@/lib/now-price";
 import { readCoins } from "@/lib/ours-read";
@@ -18,15 +18,17 @@ const ONCE = 64;
 /** The engine is away for a moment now and then. It is asked twice, and then what it said last stands for a while. */
 const stands = lastGood<PadPage>(({ ours }) => ours !== null);
 
-async function cards(mints: string[]): Promise<PadCoin[]> {
-  const page = await readRows(`/market/of/${mints.join(",")}`, 3);
+async function cards(some: Launched[]): Promise<PadCoin[]> {
+  const page = await readRows(`/market/of/${some.map(({ mint }) => mint).join(",")}`, 3);
   if (!page) throw new Error("no answer");
-  return (readCoins(JSON.parse(page))?.coins ?? []).map(cardOf);
+  const coins = new Map((readCoins(JSON.parse(page))?.coins ?? []).map((coin) => [coin.market.mint, coin]));
+  return some.flatMap((launched) => (coins.has(launched.mint) ? [cardOf(coins.get(launched.mint)!, launched)] : []));
 }
 
 async function read(): Promise<PadPage> {
-  const mints = [...new Set([OURS, ...(await ourCoins()).filter((mint) => ADDRESS.test(mint))])];
-  const some = Array.from({ length: Math.ceil(mints.length / ONCE) }, (_, i) => mints.slice(i * ONCE, (i + 1) * ONCE));
+  const theirs = (await ourCoins()).filter(({ mint }) => ADDRESS.test(mint) && mint !== OURS);
+  const coins = [{ ...OWN, mint: OURS }, ...new Map(theirs.map((coin) => [coin.mint, coin])).values()];
+  const some = Array.from({ length: Math.ceil(coins.length / ONCE) }, (_, i) => coins.slice(i * ONCE, (i + 1) * ONCE));
   const all = (await Promise.all(some.map(cards))).flat();
   return { ours: all.find(({ mint }) => mint === OURS) ?? null, coins: all.filter(({ mint }) => mint !== OURS) };
 }

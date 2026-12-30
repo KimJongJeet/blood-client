@@ -15,6 +15,7 @@ const CAPS: Record<number, [name: string, cap: string]> = {
   11: ["Harmonic Frankendancer", "#38a39d"],
   12: ["FireBAM", "#f09bb4"],
   13: ["Raiku", "#ececec"],
+  45325: ["Blood Client", "#df2f34"],
 };
 
 const OTHER: [string, string] = ["Other", "#8a7f7f"];

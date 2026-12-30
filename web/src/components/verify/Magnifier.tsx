@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { elsewhere, SET } from "@/lib/block";
 import type { Block } from "@/lib/feed-types";
-import { count, short } from "@/lib/format";
+import { count, short, took } from "@/lib/format";
 import { Lens } from "@/lib/lens";
 import { useTable } from "@/lib/table";
 import { Badge } from "../Badge";
@@ -62,7 +62,7 @@ function Checked({ block }: { block: Block | null }) {
         {block ? <Link href={elsewhere("block", block.slot)} prefetch={false} className="transition-colors hover:text-accent"><NumberFlow value={block.slot} locales="en-US" /></Link> : "…"}
       </p>
       <p className="mt-2 flex min-h-7 flex-wrap items-center gap-x-2 text-[17px] tabular-nums text-white/75">
-        {block ? `done ${block.late < 1000 ? `${block.late} ms` : `${(block.late / 1000).toFixed(1)} s`} after it was made` : "…"}
+        {block ? `done ${took(block.late).join("")} after it was made` : "…"}
         {block?.leader && <span className="flex gap-2">by <span className="text-white"><Badge node={block.leader} /></span></span>}
       </p>
       <div className="mt-3"><Steps block={block} /></div>

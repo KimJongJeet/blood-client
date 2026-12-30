@@ -1,10 +1,17 @@
+import type { Fees } from "./launchpad-form.ts";
 import type { Ours } from "./ours-read.ts";
+import { SOL_MINT } from "./token.ts";
 
 // What the launchpad knows of its coins, and the order they stand in. Nothing here needs a browser, so the tests can run it.
 
+/** A coin as it left the launchpad: what it trades against, who gets its fees, and which coin they burn if they burn one. */
+export type Launched = { mint: string; pair: string; fees: Fees; burn: string | null };
+
+/** Our own coin came out before there was a launchpad. */
+export const OWN = { pair: SOL_MINT, fees: "creator", burn: null } as const;
+
 /** A coin as its card shows it: dollars, percent and milliseconds, null where nothing is known. */
-export type PadCoin = {
-  mint: string;
+export type PadCoin = Omit<Launched, "burn"> & {
   name: string;
   symbol: string;
   cap: number | null;
@@ -20,11 +27,11 @@ export type PadCoin = {
 /** Our own coin stands by itself: it is always the first. */
 export type PadPage = { ours: PadCoin | null; coins: PadCoin[] };
 
-export function cardOf({ market, full }: Ours): PadCoin {
+export function cardOf({ market, full }: Ours, { pair, fees }: Omit<Launched, "mint" | "burn">): PadCoin {
   const { mint, name, symbol, cap, made, curve, pool, stats } = market;
   const bonded = Boolean(market.bonded || pool);
   const day = stats["24h"];
-  return { mint, name, symbol, cap, change: full.includes("24h") ? day.change : null, volume: day.bought + day.sold, curve: bonded ? 100 : Math.min(curve ?? 0, 100), bonded, made };
+  return { mint, pair, fees, name, symbol, cap, change: full.includes("24h") ? day.change : null, volume: day.bought + day.sold, curve: bonded ? 100 : Math.min(curve ?? 0, 100), bonded, made };
 }
 
 export const SORTS = [["new", "New"], ["cap", "Market cap"], ["volume", "Volume"]] as const;

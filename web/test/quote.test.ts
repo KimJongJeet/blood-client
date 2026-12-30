@@ -321,6 +321,30 @@ test("a price that is there waits only a moment for those who say nothing, and a
   assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["Raydium pool"]);
 });
 
+test("a pool of ours with next to nothing in it is no price while somebody else is still asked", async () => {
+  answers[BLOOD.mint] = await coinOf(BLOOD.mint);
+  // It is known before anybody is asked, and a swap would take all it has.
+  const crumbs = pool(SOL, 39n, BLOOD, 26_234n);
+  const site = globalThis.fetch;
+  const slow = (ms: number) => {
+    globalThis.fetch = (async (url: string) => {
+      if (url.startsWith("/api/curve/")) await new Promise((resolve) => setTimeout(resolve, ms).unref());
+      return site(url);
+    }) as typeof fetch;
+  };
+  slow(1_200);
+  assert.deepEqual((await swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs])).way, ["PumpSwap pool"]);
+  // As long as somebody who may have more does not answer, there is no price.
+  slow(0);
+  answers[BLOOD.mint] = [502, "There is no price right now. Try again."];
+  await assert.rejects(swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs]), (error) => error instanceof Unsaid);
+  // Whoever says no is not waited for.
+  const start = performance.now();
+  delete answers[BLOOD.mint];
+  assert.deepEqual((await swap(SOL, BLOOD, 5n * 10n ** 8n, [crumbs])).way, ["Blood pool"]);
+  assert.ok(performance.now() - start < 500, `${performance.now() - start}`);
+});
+
 test("says what a coin of another exchange can be paid with, and what is wrong with an amount", async () => {
   elsewhere = { venues: [], against: USDC_MINT };
   await assert.rejects(swap(SOL, STRANGE, 10n ** 9n), { message: "ODD can only be bought with USDC." });

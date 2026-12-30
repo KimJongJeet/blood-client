@@ -6,7 +6,7 @@ import type { Box } from "./panorama";
 import { drawn, Field, mix, noise } from "./pixels";
 
 /** Where things stand, in pixels of the picture. The title and the buttons beside it leave `gap` free for the drips. */
-export type Plan = { upper: Box; lower: Box; gap: [from: number, to: number] };
+export type Plan = { upper: Box; lower: Box; screen: Box; gap: [from: number, to: number] };
 
 /** What the card shows: how full the tanks are, 0 to 1. */
 export interface Now {
@@ -17,6 +17,8 @@ export interface Now {
   runs: boolean;
   /** The lower one is full of what was bought, and glows. */
   full: boolean;
+  /** The screen says something that has to be read. */
+  alarm: boolean;
   /** How often the two were turned round, and whether the pointer is on the wheel. */
   turns: number;
   near: boolean;
@@ -97,6 +99,7 @@ export class Transfusion {
     this.cabinet(still);
     for (const box of [plan.upper, plan.lower]) tank(still, box);
     this.pipe(still);
+    glow(still, plan.screen, 4);
     const { gap, upper } = plan;
     const drips: Drip[] = [];
     for (let x = 14, i = 0; x < width - 15; x += 6 + Math.floor(noise(i * 7 + 51) * 9), i++) {
@@ -133,6 +136,7 @@ export class Transfusion {
     this.blood(field, this.plan.lower, low, clock, now.full ? 6 + 0.5 * Math.sin(clock * 2) : 4.4);
     this.stream(field, clock, now.runs || low.speed > 0.03);
     this.wheel(field);
+    if (now.alarm) glow(field, this.plan.screen, Math.sin(clock * 3) > 0 || calm ? 9 : 7);
     if (clock > this.next) {
       this.drips.bleed(1);
       this.next = clock + 3.4;
@@ -306,4 +310,11 @@ function frame(field: Field, { width, height }: Field) {
   field.lay(d, width - d.width, height - d.height);
   // The scene behind the card shows at its corners.
   for (const [x, y] of [[0, 0], [1, 0], [0, 1]]) for (const [i, j] of [[x, y], [width - 1 - x, y], [x, height - 1 - y], [width - 1 - x, height - 1 - y]]) field.at[j * width + i] = 255;
+}
+
+/** The screen under the tanks: black, with a line around it that lights up when there is something to read. */
+function glow(field: Field, { left, top, right, bottom }: Box, ink: number) {
+  if (ink === 4) field.rect(left + 1, top + 1, right - left - 2, bottom - top - 2, 0);
+  for (let x = left + 1; x < right - 1; x++) for (const y of [top, bottom - 1]) field.dot(x, y, ink);
+  for (let y = top + 1; y < bottom - 1; y++) for (const x of [left, right - 1]) field.dot(x, y, ink);
 }

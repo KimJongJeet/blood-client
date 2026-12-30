@@ -103,3 +103,17 @@ export const BURN_SIGN = `
 89bccbba8
 .8acddb9.
 ..9bcc9..`;
+
+/** The mark of a choice, chosen or not. */
+export const CHOSEN = `
+..aaaaa..
+.a.....a.
+a..ddd..a
+a.ddddd.a
+a.ddddd.a
+a.ddddd.a
+a..ddd..a
+.a.....a.
+..aaaaa..`;
+
+export const FREE = CHOSEN.replaceAll("d", ".").replaceAll("a", "6");

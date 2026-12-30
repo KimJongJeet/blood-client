@@ -11,7 +11,7 @@ import { KEY, WORDS } from "./Key";
 
 /** Large as long as it fits: a long amount gets smaller, so that all of it can be read. */
 const sizeOf = ({ length }: string) => (length > 13 ? "text-[30px]" : length > 9 ? "text-[40px]" : "text-[56px]");
-const FIGURE = `${WORDS} h-full w-full min-w-0 flex-1 bg-transparent tabular-nums text-white`;
+const FIGURE = `${WORDS} h-[54px] w-full min-w-0 bg-transparent tabular-nums text-white [grid-area:amount]`;
 
 interface Props {
   /** "You pay". */
@@ -29,37 +29,36 @@ interface Props {
   dollars: string;
 }
 
+/** Where everything stands on the glass, on a phone and on a wider screen. */
+const PLACES = "grid grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[45px_54px_21px] [grid-template-areas:'name_name_token'_'amount_amount_held'_'worth_worth_worth'] sm:grid-rows-[36px_63px] sm:[grid-template-areas:'name_worth_held'_'amount_amount_token']";
+
 /** What stands on the glass of a tank: an amount, its token, and what it is worth. */
 export function Tank({ name, ref, token, onPick, text, onType, field, held, onAll, dollars }: Props) {
   return (
-    <div ref={ref} className="relative px-[18px] pb-3 pt-[15px]">
-      <div className="flex h-9 items-center justify-between gap-4">
-        <span className={`${WORDS} text-[25px] text-white/90`}>{name}</span>
-        {held && (
-          <button type="button" onClick={onAll} aria-label={`Use all of it: ${held} ${token?.symbol}`} className={`${WORDS} group flex h-9 items-center gap-2 text-[23px] tabular-nums text-white/90 hover:text-white`}>
-            <Pixels art={PURSE} className="h-[18px] w-[22px]" /> {held}
-            <span className={`${KEY} ml-1 h-7 px-2 text-[21px] group-hover:[--edge:#df2f34]`}>Max</span>
-          </button>
-        )}
-      </div>
-      <div className="mt-[3px] flex h-[51px] items-center gap-3">
-        {onType ? (
-          <input
-            ref={field}
-            value={text}
-            onChange={(event) => onType(clean(event.target.value, token ?? { decimals: 9 }))}
-            aria-label={`${name}: how much${token ? ` ${token.symbol}` : ""}`}
-            inputMode="decimal"
-            autoComplete="off"
-            placeholder="0"
-            className={`${FIGURE} ${sizeOf(text)} outline-none placeholder:text-white/40`}
-          />
-        ) : (
-          <output className={`${FIGURE} ${sizeOf(text)} flex items-center ${text === "0" || text === "…" ? "text-white/40" : ""}`}>{text}</output>
-        )}
-        <TokenKey token={token} onPick={onPick} label={name} />
-      </div>
-      <p className={`${WORDS} flex h-6 items-center text-[22px] tabular-nums text-white/85`}>{dollars}</p>
+    <div ref={ref} className={`${PLACES} relative items-center gap-x-3 px-[15px] py-3 sm:px-[18px] sm:pt-[15px]`}>
+      <span className={`${WORDS} truncate text-[25px] text-white/90 [grid-area:name]`}>{name}</span>
+      <span className={`${WORDS} truncate text-[23px] tabular-nums text-white/70 [grid-area:worth]`}>{dollars}</span>
+      {onType ? (
+        <input
+          ref={field}
+          value={text}
+          onChange={(event) => onType(clean(event.target.value, token ?? { decimals: 9 }))}
+          aria-label={`${name}: how much${token ? ` ${token.symbol}` : ""}`}
+          inputMode="decimal"
+          autoComplete="off"
+          placeholder="0"
+          className={`${FIGURE} ${sizeOf(text)} outline-none placeholder:text-white/40`}
+        />
+      ) : (
+        <output className={`${FIGURE} ${sizeOf(text)} flex items-center ${text === "0" || text === "…" ? "text-white/40" : ""}`}>{text}</output>
+      )}
+      {held && (
+        <button type="button" onClick={onAll} aria-label={`Use all of it: ${held} ${token?.symbol}`} className={`${WORDS} group flex h-9 items-center gap-2 text-[23px] tabular-nums text-white/90 [grid-area:held] hover:text-white`}>
+          <Pixels art={PURSE} className="h-[18px] w-[22px] max-sm:hidden" /> {held}
+          <span className={`${KEY} ml-1 h-7 px-2 text-[21px] group-hover:[--edge:#df2f34]`}>Max</span>
+        </button>
+      )}
+      <TokenKey token={token} onPick={onPick} label={name} />
     </div>
   );
 }
@@ -69,9 +68,9 @@ function TokenKey({ token, onPick, label }: { token: Token | null; onPick: (toke
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button type="button" onClick={() => setOpen(true)} aria-label={token ? `${label}: ${token.symbol}. Choose another token` : label} className={`${KEY} h-12 gap-2.5 px-3 text-[27px] text-white`}>
+      <button type="button" onClick={() => setOpen(true)} aria-label={token ? `${label}: ${token.symbol}. Choose another token` : label} className={`${KEY} h-11 gap-2.5 px-3 text-[27px] text-white [grid-area:token] sm:h-12`}>
         {token && <TokenFace token={token} className="size-8 text-[17px]" />}
-        <span className="max-w-[9ch] truncate">{token?.symbol ?? "Choose"}</span>
+        <span className="max-w-[7ch] truncate sm:max-w-[9ch]">{token?.symbol ?? "Choose"}</span>
         <Pixels art={DOWN} className="h-[10px] w-[14px] shrink-0" />
       </button>
       <Window open={open} onClose={() => setOpen(false)} title="Choose a token">
