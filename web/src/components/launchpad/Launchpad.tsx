@@ -41,7 +41,7 @@ export function Launchpad() {
   const scene = useScene();
   return (
     <>
-      <Panorama title="Launchpad" lead="Every coin here is paired with $BLOOD." show={scene} whole high="lg:h-[clamp(340px,calc(100dvh-311px),540px)]">
+      <Panorama title="Launchpad" lead="Launch on pump.fun, paired with $BLOOD or any coin you like." show={scene} whole high="lg:h-[clamp(340px,calc(100dvh-311px),540px)]">
         {open ? (
           <Button onClick={() => {}} className={LARGE}>Launch</Button>
         ) : (
