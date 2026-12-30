@@ -4,10 +4,10 @@
 //! know is said to be unknown; a slot is never handed out as a height. The node only chooses which recent
 //! blockhash to build a transaction on.
 
+use super::refusal::{commitment_param, Refusal, ERR_MIN_CONTEXT_SLOT};
 use super::{
-    decode_pubkey, encode_pubkey, err_outcome, err_outcome_with_data, is_empty_or_null_params_raw,
-    json_u64_any, ok_outcome, param_arr_get, parse_commitment_from_value,
-    validate_optional_config_arg, CommitmentLevel, DispatchOutcome, HotTemplate, RpcEngine,
+    decode_pubkey, encode_pubkey, err_outcome, is_empty_or_null_params_raw, json_u64_any,
+    ok_outcome, param_arr_get, CommitmentLevel, DispatchOutcome, HotTemplate, RpcEngine,
     ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS, ERR_SERVER_ERROR, RPC_API_VERSION,
 };
 use crate::db::{BlockhashAge, StateDb};
@@ -15,8 +15,6 @@ use crate::schedule::ScheduleManager;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-const ERR_MIN_CONTEXT_SLOT: i64 = -32016;
 
 /// A transaction may land in so many blocks after the block of its blockhash.
 const BLOCKHASH_LIFE: u64 = 150;
@@ -137,8 +135,8 @@ fn min_context_slot(config: Option<&Value>) -> Result<Option<u64>, &'static str>
 
 /// The slot a call is answered at.
 #[derive(Debug, Clone, Copy)]
-struct AnswerSlot {
-    slot: u64,
+pub(super) struct AnswerSlot {
+    pub slot: u64,
     finalized: bool,
     min_context_slot: Option<u64>,
 }
@@ -158,26 +156,19 @@ impl RpcEngine {
     }
 
     /// Reads the config at `index` of the parameters.
-    async fn answer_slot(
+    pub(super) async fn answer_slot(
         &self,
-        id: &Value,
         params: &Value,
         index: usize,
-    ) -> Result<AnswerSlot, DispatchOutcome> {
-        let refuse = |msg| err_outcome(id.clone(), ERR_INVALID_PARAMS, msg, "blood-state");
-        validate_optional_config_arg(params, index).map_err(refuse)?;
-        let config = param_arr_get(params, index);
-        let commitment = parse_commitment_from_value(config).map_err(refuse)?;
-        let min_context_slot = min_context_slot(config).map_err(refuse)?;
+    ) -> Result<AnswerSlot, Refusal> {
+        let commitment = commitment_param(params, index)?;
+        let min_context_slot =
+            min_context_slot(param_arr_get(params, index)).map_err(Refusal::params)?;
         let slot = self.chain_slot(commitment).await;
         if min_context_slot.is_some_and(|min| slot < min) {
-            return Err(err_outcome_with_data(
-                id.clone(),
-                ERR_MIN_CONTEXT_SLOT,
-                "Minimum context slot has not been reached",
-                json!({ "contextSlot": slot }),
-                "blood-state",
-            ));
+            let message = "Minimum context slot has not been reached";
+            let data = json!({ "contextSlot": slot });
+            return Err(Refusal::new(ERR_MIN_CONTEXT_SLOT, message).with(data));
         }
         Ok(AnswerSlot {
             slot,
@@ -187,9 +178,9 @@ impl RpcEngine {
     }
 
     pub(super) async fn rpc_get_block_height(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let at = match self.answer_slot(&id, params, 0).await {
+        let at = match self.answer_slot(params, 0).await {
             Ok(at) => at,
-            Err(refused) => return refused,
+            Err(refusal) => return refusal.outcome(id),
         };
         match self.db.block_height_at(at.slot) {
             Some(height) => ok_outcome(id, json!(height), "blood-state"),
@@ -203,9 +194,9 @@ impl RpcEngine {
     }
 
     pub(super) async fn rpc_get_epoch_info(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let at = match self.answer_slot(&id, params, 0).await {
+        let at = match self.answer_slot(params, 0).await {
             Ok(at) => at,
-            Err(refused) => return refused,
+            Err(refusal) => return refusal.outcome(id),
         };
         if at.slot == 0 {
             return err_outcome(id, ERR_SERVER_ERROR, "Epoch info unavailable", "blood-state");
@@ -220,13 +211,13 @@ impl RpcEngine {
         id: Value,
         params: &Value,
     ) -> DispatchOutcome {
-        match self.answer_slot(&id, params, 0).await {
+        match self.answer_slot(params, 0).await {
             Ok(at) => ok_outcome(
                 id,
                 json!(self.db.transaction_count_at(at.slot)),
                 "blood-state",
             ),
-            Err(refused) => refused,
+            Err(refusal) => refusal.outcome(id),
         }
     }
 
@@ -248,9 +239,9 @@ impl RpcEngine {
         id: Value,
         params: &Value,
     ) -> DispatchOutcome {
-        let at = match self.answer_slot(&id, params, 0).await {
+        let at = match self.answer_slot(params, 0).await {
             Ok(at) => at,
-            Err(refused) => return refused,
+            Err(refusal) => return refusal.outcome(id),
         };
 
         if at.finalized {
@@ -303,9 +294,9 @@ impl RpcEngine {
                 "blood-state",
             );
         };
-        let at = match self.answer_slot(&id, params, 1).await {
+        let at = match self.answer_slot(params, 1).await {
             Ok(at) => at,
-            Err(refused) => return refused,
+            Err(refusal) => return refusal.outcome(id),
         };
         let age = match self.db.blockhash_age(&hash, at.slot, BLOCKHASH_LIFE) {
             Ok(age) => age,

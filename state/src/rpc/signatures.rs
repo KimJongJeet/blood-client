@@ -1,0 +1,450 @@
+//! `getSignatureStatuses` and `getSignaturesForAddress`: which transactions are on the chain, and how they
+//! ended.
+//!
+//! That a transaction is in a block is known at once, how it ended only later. Neither answer has a way to
+//! say so: null instead of a status means that the transaction has not landed, and who believes that pays
+//! twice; `err: null` means that all went well. So a call that comes to such a transaction is refused, and
+//! told which ones they are. With `includeUnverified` it gets them, without `err`.
+
+use super::refusal::{Refusal, ERR_MIN_CONTEXT_SLOT};
+use super::transactions::memos;
+use super::{
+    encode_signature, err_option_to_json, param_arr_get, validate_optional_config_arg,
+    CommitmentLevel, DispatchOutcome, RpcEngine, RPC_API_VERSION,
+};
+use crate::db::StateDb;
+use crate::types::{decode_pubkey, decode_signature, StoredTx};
+use anyhow::Result;
+use serde_json::{json, Value};
+
+const MAX_STATUSES: usize = 256;
+const MAX_LISTED: usize = 1_000;
+
+/// Solana counts the blocks on top of a transaction no further than that.
+const MAX_CONFIRMATIONS: usize = 31;
+
+fn signature_param(value: Option<&Value>) -> Result<Option<[u8; 64]>, Refusal> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(text) => match text.as_str().and_then(decode_signature) {
+            Some(signature) => Ok(Some(signature)),
+            None => Err(Refusal::params("Invalid transaction signature")),
+        },
+    }
+}
+
+fn include_unverified(params: &Value) -> Result<bool, Refusal> {
+    validate_optional_config_arg(params, 1).map_err(Refusal::params)?;
+    match param_arr_get(params, 1).and_then(|config| config.get("includeUnverified")) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(include)) => Ok(*include),
+        Some(_) => Err(Refusal::params("includeUnverified must be a boolean")),
+    }
+}
+
+/// The transactions of a call whose result nobody knows yet.
+#[derive(Default)]
+struct Open(Vec<Value>);
+
+impl Open {
+    fn add(&mut self, signature: &[u8; 64], slot: u64) {
+        self.0.push(json!({ "signature": encode_signature(signature), "slot": slot }));
+    }
+
+    fn refuse_unless(self, include: bool) -> Result<(), Refusal> {
+        if self.0.is_empty() || include {
+            return Ok(());
+        }
+        let message = "The transaction is in a block, but it is not known yet how it ended";
+        let which = json!({ "unverifiedSignatures": self.0 });
+        Err(Refusal::new(ERR_MIN_CONTEXT_SLOT, message).with(which))
+    }
+}
+
+fn confirmation_status(slot: u64, finalized: u64) -> &'static str {
+    if slot <= finalized {
+        "finalized"
+    } else {
+        "confirmed"
+    }
+}
+
+/// The transaction, if its block is part of the chain.
+fn on_chain(db: &StateDb, signature: &[u8; 64]) -> Result<Option<StoredTx>> {
+    match db.get_tx(signature)? {
+        Some(tx) if db.chain_block(tx.slot)?.is_some() => Ok(Some(tx)),
+        _ => Ok(None),
+    }
+}
+
+fn status_of(db: &StateDb, tx: &StoredTx, finalized: u64) -> Result<Value> {
+    // Null stands for more than Solana counts.
+    let confirmations = if tx.slot <= finalized {
+        None
+    } else {
+        Some(db.chain_blocks(tx.slot + 1, u64::MAX, MAX_CONFIRMATIONS)?.len())
+    };
+    let mut status = json!({
+        "slot": tx.slot,
+        "confirmations": confirmations,
+        "confirmationStatus": confirmation_status(tx.slot, finalized),
+    });
+    if tx.exec_verified {
+        let err = err_option_to_json(tx.err.clone());
+        status["status"] = if err.is_null() { json!({ "Ok": null }) } else { json!({ "Err": err }) };
+        status["err"] = err;
+    } else {
+        status["execVerified"] = json!(false);
+    }
+    Ok(status)
+}
+
+impl RpcEngine {
+    pub(super) async fn rpc_get_signature_statuses(
+        &self,
+        id: Value,
+        params: &Value,
+    ) -> DispatchOutcome {
+        let read = || -> Result<(Vec<[u8; 64]>, bool), Refusal> {
+            let list = param_arr_get(params, 0).and_then(Value::as_array);
+            let list = list.filter(|list| list.len() <= MAX_STATUSES).ok_or_else(|| {
+                Refusal::params(format!("Expected an array of up to {MAX_STATUSES} signatures"))
+            })?;
+            let signatures = list.iter().map(|text| {
+                signature_param(Some(text))?
+                    .ok_or_else(|| Refusal::params("Invalid transaction signature"))
+            });
+            Ok((signatures.collect::<Result<_, _>>()?, include_unverified(params)?))
+        };
+        let (signatures, include) = match read() {
+            Ok(call) => call,
+            Err(refusal) => return refusal.outcome(id),
+        };
+        let finalized = self.chain_slot(CommitmentLevel::Finalized).await;
+        self.answer_from_db(id, move |db| {
+            let mut slot = db.indexed_slot();
+            let mut open = Open::default();
+            let mut statuses = Vec::with_capacity(signatures.len());
+            for signature in &signatures {
+                let Some(tx) = on_chain(db, signature)? else {
+                    statuses.push(Value::Null);
+                    continue;
+                };
+                slot = slot.max(tx.slot);
+                if !tx.exec_verified {
+                    open.add(signature, tx.slot);
+                }
+                statuses.push(status_of(db, &tx, finalized)?);
+            }
+            open.refuse_unless(include)?;
+            Ok(json!({
+                "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
+                "value": statuses,
+            }))
+        })
+        .await
+    }
+
+    pub(super) async fn rpc_get_signatures_for_address(
+        &self,
+        id: Value,
+        params: &Value,
+    ) -> DispatchOutcome {
+        struct Call {
+            address: [u8; 32],
+            limit: usize,
+            before: Option<[u8; 64]>,
+            until: Option<[u8; 64]>,
+            include: bool,
+        }
+        let read = || -> Result<Call, Refusal> {
+            let address = param_arr_get(params, 0).and_then(Value::as_str).and_then(decode_pubkey);
+            let include = include_unverified(params)?;
+            let option = |name| param_arr_get(params, 1).and_then(|config| config.get(name));
+            let limit = match option("limit") {
+                None | Some(Value::Null) => MAX_LISTED,
+                Some(limit) => limit
+                    .as_u64()
+                    .and_then(|limit| usize::try_from(limit).ok())
+                    .filter(|limit| (1..=MAX_LISTED).contains(limit))
+                    .ok_or_else(|| Refusal::params("limit must be from 1 to 1000"))?,
+            };
+            Ok(Call {
+                address: address.ok_or_else(|| Refusal::params("Invalid Solana address"))?,
+                limit,
+                before: signature_param(option("before"))?,
+                until: signature_param(option("until"))?,
+                include,
+            })
+        };
+        let call = match read() {
+            Ok(call) => call,
+            Err(refusal) => return refusal.outcome(id),
+        };
+        let newest = match self.answer_slot(params, 1).await {
+            Ok(at) => at.slot,
+            Err(refusal) => return refusal.outcome(id),
+        };
+        let finalized = self.chain_slot(CommitmentLevel::Finalized).await;
+        self.answer_from_db(id, move |db| {
+            // An empty list would say that there is nothing older.
+            if let Some(before) = &call.before {
+                if db.get_tx(before)?.is_none() {
+                    return Err(Refusal::params("The transaction of before is not recorded here"));
+                }
+            }
+            let listed = db.signatures_for_address_up_to(
+                newest,
+                &call.address,
+                call.limit,
+                call.before.as_ref(),
+                call.until.as_ref(),
+            )?;
+            let mut open = Open::default();
+            let mut list = Vec::with_capacity(listed.len());
+            for tx in listed {
+                let memo = db.get_tx(&tx.signature)?.and_then(|tx| memos(&tx.raw));
+                let mut entry = json!({
+                    "signature": encode_signature(&tx.signature),
+                    "slot": tx.slot,
+                    "memo": memo,
+                    "blockTime": (tx.block_time > 0).then_some(tx.block_time),
+                    "confirmationStatus": confirmation_status(tx.slot, finalized),
+                });
+                if call.include {
+                    entry["execVerified"] = json!(tx.exec_verified);
+                }
+                if tx.exec_verified {
+                    entry["err"] = err_option_to_json(tx.err);
+                } else {
+                    open.add(&tx.signature, tx.slot);
+                }
+                list.push(entry);
+            }
+            open.refuse_unless(call.include)?;
+            Ok(Value::Array(list))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::chain::tests::{build_engine, call, hash};
+    use super::*;
+    use crate::types::{encode_pubkey, StoredBlock, MEMO_V2_PROGRAM_ID};
+
+    const SLOT: u64 = 487_790_400;
+    const TIME: i64 = 1_798_632_800;
+    const PAYER: [u8; 32] = [0x41; 32];
+
+    /// A transaction of `PAYER` with a memo, or without one.
+    fn tx(slot: u64, index: u32, result: Option<Result<(), &str>>, memo: Option<&[u8]>) -> StoredTx {
+        let mut signature = [index as u8 + 1; 64];
+        signature[..8].copy_from_slice(&slot.to_le_bytes());
+        let mut raw = vec![1];
+        raw.extend(signature);
+        raw.extend([1, 0, 1, 2]);
+        raw.extend(PAYER);
+        raw.extend(MEMO_V2_PROGRAM_ID);
+        raw.extend([0; 32]);
+        raw.push(u8::from(memo.is_some()));
+        if let Some(memo) = memo {
+            raw.extend([1, 0, memo.len() as u8]);
+            raw.extend(memo);
+        }
+        StoredTx {
+            signature,
+            slot,
+            tx_index: index,
+            block_time: TIME + slot as i64,
+            fee: 5_000,
+            err: result.and_then(|result| result.err().map(str::to_string)),
+            signers: vec![PAYER],
+            writable: vec![PAYER],
+            programs: vec![MEMO_V2_PROGRAM_ID],
+            raw,
+            exec_verified: result.is_some(),
+        }
+    }
+
+    fn put(db: &StateDb, slot: u64, parent: u64, txs: &[StoredTx]) {
+        let block = StoredBlock {
+            slot,
+            blockhash: hash(slot),
+            parent_slot: parent,
+            block_time: TIME + slot as i64,
+            tx_count: txs.len() as u32,
+            signatures: txs.iter().map(|tx| encode_signature(&tx.signature)).collect(),
+        };
+        db.put_block_and_txs(&block, txs).unwrap();
+    }
+
+    fn names(txs: &[&StoredTx]) -> Vec<String> {
+        txs.iter().map(|tx| encode_signature(&tx.signature)).collect()
+    }
+
+    fn listed(answer: &Value) -> Vec<String> {
+        let list = answer["result"].as_array().unwrap_or_else(|| panic!("{answer}"));
+        list.iter().map(|entry| entry["signature"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_status_counts_the_blocks_on_top_until_the_transaction_is_final() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let failed = r#"{"InstructionError":[0,{"Custom":1}]}"#;
+        let (fine, bad) = (tx(SLOT, 0, Some(Ok(())), None), tx(SLOT + 2, 0, Some(Err(failed)), None));
+        put(&db, SLOT, SLOT - 1, &[fine.clone()]);
+        put(&db, SLOT + 2, SLOT, &[bad.clone()]);
+        put(&db, SLOT + 3, SLOT + 2, &[]);
+        engine.set_votor_finalized_slot(SLOT);
+        let ask = || call(&engine, "getSignatureStatuses", json!([names(&[&fine, &bad])]));
+        let err = json!({ "InstructionError": [0, { "Custom": 1 }] });
+        let answer = ask().await;
+        assert_eq!(answer["result"]["context"]["slot"], SLOT + 3);
+        assert_eq!(
+            answer["result"]["value"],
+            json!([
+                {
+                    "slot": SLOT,
+                    "confirmations": null,
+                    "confirmationStatus": "finalized",
+                    "err": null,
+                    "status": { "Ok": null },
+                },
+                {
+                    "slot": SLOT + 2,
+                    "confirmations": 1,
+                    "confirmationStatus": "confirmed",
+                    "err": err,
+                    "status": { "Err": err },
+                },
+            ])
+        );
+        for slot in SLOT + 4..SLOT + 50 {
+            put(&db, slot, slot - 1, &[]);
+        }
+        assert_eq!(ask().await["result"]["value"][1]["confirmations"], 31);
+
+        let none = call(&engine, "getSignatureStatuses", json!([[]])).await;
+        assert_eq!(none["result"]["value"], json!([]));
+        let too_many = vec![encode_signature(&[1; 64]); 257];
+        for wrong in [json!([]), json!([["abc"]]), json!([[5]]), json!([[null]]), json!([too_many])] {
+            let refused = call(&engine, "getSignatureStatuses", wrong).await;
+            assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transaction_of_a_block_that_the_chain_left_has_not_landed() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let (dropped, kept) = (tx(SLOT + 1, 0, Some(Ok(())), None), tx(SLOT + 2, 0, Some(Ok(())), None));
+        put(&db, SLOT, SLOT - 1, &[]);
+        put(&db, SLOT + 1, SLOT, &[dropped.clone()]);
+        let list = || call(&engine, "getSignaturesForAddress", json!([encode_pubkey(&PAYER)]));
+        assert_eq!(listed(&list().await), names(&[&dropped]));
+        // The chain goes on from the block below.
+        put(&db, SLOT + 2, SLOT, &[kept.clone()]);
+        assert_eq!(listed(&list().await), names(&[&kept]));
+        let statuses = call(&engine, "getSignatureStatuses", json!([names(&[&dropped, &kept])])).await;
+        assert_eq!(statuses["result"]["value"][0], Value::Null);
+        assert_eq!(statuses["result"]["value"][1]["slot"], SLOT + 2);
+        let gone = call(&engine, "getTransaction", json!([names(&[&dropped])[0]])).await;
+        assert_eq!(gone["result"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn the_transactions_of_an_address_are_listed_as_solana_lists_them() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let failed = r#"{"InstructionError":[0,"InvalidArgument"]}"#;
+        let old = tx(SLOT, 0, Some(Ok(())), Some(b"gm"));
+        let bad = tx(SLOT, 1, Some(Err(failed)), Some(&[0xff, 0xfe]));
+        let new = tx(SLOT + 1, 0, Some(Ok(())), None);
+        put(&db, SLOT, SLOT - 1, &[old.clone(), bad.clone()]);
+        put(&db, SLOT + 1, SLOT, &[new.clone()]);
+        engine.set_votor_finalized_slot(SLOT);
+        let ask = |config: Value| {
+            call(&engine, "getSignaturesForAddress", json!([encode_pubkey(&PAYER), config]))
+        };
+        assert_eq!(
+            ask(json!({})).await["result"],
+            json!([
+                {
+                    "signature": encode_signature(&new.signature),
+                    "slot": SLOT + 1,
+                    "err": null,
+                    "memo": null,
+                    "blockTime": new.block_time,
+                    "confirmationStatus": "confirmed",
+                },
+                {
+                    "signature": encode_signature(&bad.signature),
+                    "slot": SLOT,
+                    "err": { "InstructionError": [0, "InvalidArgument"] },
+                    "memo": "[2] (unparseable)",
+                    "blockTime": bad.block_time,
+                    "confirmationStatus": "finalized",
+                },
+                {
+                    "signature": encode_signature(&old.signature),
+                    "slot": SLOT,
+                    "err": null,
+                    "memo": "[2] gm",
+                    "blockTime": old.block_time,
+                    "confirmationStatus": "finalized",
+                },
+            ])
+        );
+        let finalized = ask(json!({ "commitment": "finalized" })).await;
+        assert_eq!(listed(&finalized), names(&[&bad, &old]));
+        let name = |tx: &StoredTx| encode_signature(&tx.signature);
+        let page = ask(json!({ "before": name(&new), "until": name(&old) })).await;
+        assert_eq!(listed(&page), names(&[&bad]));
+        // A cursor above the commitment does not bring back what is not final yet.
+        let page = ask(json!({ "before": name(&new), "commitment": "finalized", "limit": 1 })).await;
+        assert_eq!(listed(&page), names(&[&bad]));
+
+        // An empty page would say that there is nothing before a transaction that nobody here knows.
+        let unknown = encode_signature(&[9; 64]);
+        for (config, code) in [
+            (json!({ "before": unknown }), -32602),
+            (json!({ "before": "abc" }), -32602),
+            (json!({ "limit": 0 }), -32602),
+            (json!({ "limit": 1_001 }), -32602),
+            (json!({ "limit": "5" }), -32602),
+            (json!({ "includeUnverified": 1 }), -32602),
+            (json!({ "minContextSlot": SLOT + 9 }), -32016),
+        ] {
+            assert_eq!(ask(config.clone()).await["error"]["code"], code, "{config}");
+        }
+        assert_eq!(listed(&ask(json!({ "until": unknown })).await).len(), 3);
+        let wrong = call(&engine, "getSignaturesForAddress", json!(["abc"])).await;
+        assert_eq!(wrong["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn an_open_result_is_only_in_the_way_of_who_comes_to_it() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let (known, open) = (tx(SLOT, 0, Some(Ok(())), None), tx(SLOT + 1, 0, None, None));
+        put(&db, SLOT, SLOT - 1, &[known.clone()]);
+        put(&db, SLOT + 1, SLOT, &[open.clone()]);
+        let which = json!([{ "signature": encode_signature(&open.signature), "slot": SLOT + 1 }]);
+        let address = encode_pubkey(&PAYER);
+        let before = json!({ "before": encode_signature(&open.signature) });
+        for (method, params) in [
+            ("getSignatureStatuses", json!([names(&[&known, &open])])),
+            ("getSignaturesForAddress", json!([address])),
+        ] {
+            let refused = call(&engine, method, params).await;
+            assert_eq!(refused["error"]["code"], -32016, "{method}");
+            assert_eq!(refused["error"]["data"]["unverifiedSignatures"], which, "{method}");
+        }
+        let older = call(&engine, "getSignaturesForAddress", json!([address, before])).await;
+        assert_eq!(listed(&older), names(&[&known]));
+        let with = json!([address, { "includeUnverified": true }]);
+        let list = call(&engine, "getSignaturesForAddress", with).await;
+        assert_eq!(list["result"][0].get("err"), None);
+        assert_eq!(list["result"][0]["execVerified"], false);
+        assert_eq!(list["result"][1]["execVerified"], true);
+    }
+}

@@ -3823,25 +3823,33 @@ impl StateDb {
         before: Option<&[u8; 64]>,
         until: Option<&[u8; 64]>,
     ) -> Result<Vec<AddrSigEntry>> {
+        self.signatures_for_address_up_to(u64::MAX, addr, limit, before, until)
+    }
+
+    /// The same without the ones after slot `newest`.
+    pub fn signatures_for_address_up_to(
+        &self,
+        newest: u64,
+        addr: &[u8; 32],
+        limit: usize,
+        before: Option<&[u8; 64]>,
+        until: Option<&[u8; 64]>,
+    ) -> Result<Vec<AddrSigEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
 
         let cf = self.cf(CF_ADDR_SIGS)?;
 
-        // If `before` is known in `txs`, jump directly to its inverted (slot, tx_index) key in O(log N).
-        let (seek_key, need_scan_before): (Vec<u8>, bool) = if let Some(before_sig) = before {
-            if let Some(before_tx) = self.get_tx(before_sig)? {
-                (
-                    addr_sig_key(addr, before_tx.slot, before_tx.tx_index).to_vec(),
-                    false,
-                )
-            } else {
-                (addr.to_vec(), true)
-            }
-        } else {
-            (addr.to_vec(), false)
-        };
+        // The list is ordered by slot and place, so that it can be entered right behind `before`. A transaction
+        // that is not in `txs` is in no list either.
+        let mut seek_key = addr_sig_key(addr, newest, u32::MAX);
+        if let Some(before_sig) = before {
+            let Some(tx) = self.get_tx(before_sig)? else {
+                return Ok(Vec::new());
+            };
+            seek_key = seek_key.max(addr_sig_key(addr, tx.slot, tx.tx_index));
+        }
 
         // Optional slot/tx_index stop bound when `until` exists in `txs`.
         let until_pos: Option<(u64, u32)> = match until {
@@ -3864,7 +3872,8 @@ impl StateDb {
 
         let mut out = Vec::with_capacity(limit.min(128));
         let mut legacy_indices: Vec<usize> = Vec::new();
-        let mut passed_before = !need_scan_before;
+        // The slot that was looked at last, and whether its block is still part of the chain.
+        let mut looked_at = (u64::MAX, false);
 
         for item in iter {
             let (k, v) = item?;
@@ -3874,17 +3883,14 @@ impl StateDb {
             let (entry, is_legacy) = decode_addr_sig_entry_with_legacy_flag(&v)
                 .context("failed to decode AddrSigEntry")?;
 
-            if let Some(before_sig) = before {
-                if !passed_before {
-                    if entry.signature == *before_sig {
-                        passed_before = true;
-                    }
-                    continue;
-                }
-                // Skip the exact cursor key itself when we jumped directly via `txs`.
-                if entry.signature == *before_sig || k.as_ref() == seek_key.as_slice() {
-                    continue;
-                }
+            if before.is_some_and(|before| entry.signature == *before) {
+                continue;
+            }
+            if looked_at.0 != entry.slot {
+                looked_at = (entry.slot, self.chain_block(entry.slot)?.is_some());
+            }
+            if !looked_at.1 {
+                continue;
             }
 
             if let Some(until_sig) = until {

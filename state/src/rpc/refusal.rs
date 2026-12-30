@@ -13,6 +13,8 @@ pub(super) const ERR_BLOCK_CLEANED_UP: i64 = -32001;
 pub(super) const ERR_BLOCK_NOT_AVAILABLE: i64 = -32004;
 pub(super) const ERR_SLOT_SKIPPED: i64 = -32007;
 pub(super) const ERR_UNSUPPORTED_VERSION: i64 = -32015;
+/// Solana's code for a node that has not come so far yet. Clients ask again a little later.
+pub(super) const ERR_MIN_CONTEXT_SLOT: i64 = -32016;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Refusal {

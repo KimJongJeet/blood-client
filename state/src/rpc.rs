@@ -9,6 +9,7 @@ mod blocks;
 mod chain;
 mod instructions;
 mod refusal;
+mod signatures;
 mod transactions;
 
 use self::blocks::{is_lasting, SampleCache};
@@ -87,8 +88,6 @@ const MAX_TX_BYTES: usize = MAX_LEGACY_TX_BYTES;
 const MAX_SLOT_LEADERS_LIMIT: u64 = 5_000;
 const MAX_GET_BLOCKS_RANGE: u64 = 500_000;
 const MAX_ACCOUNTS_BATCH: usize = 100;
-const MAX_STATUSES_BATCH: usize = 256;
-const MAX_SIGS_LIMIT: usize = 1_000;
 const MAX_BUNDLE_TXS: usize = 5;
 const MAX_BUNDLE_STATUS_IDS: usize = 5;
 const MAX_FEE_ACCOUNTS: usize = 128;
@@ -178,8 +177,6 @@ const ERR_NO_SNAPSHOT: i64 = -32008;
 const ERR_ACCOUNT_STALE: i64 = -32016;
 
 const ACCOUNT_STALE_ERROR_MSG: &str = "account state stale pending full SVM replay";
-const UNVERIFIED_TX_ERROR_MSG: &str =
-    "unverified transaction execution status pending full SVM replay";
 /// The longest list of token accounts one answer holds. A longer one is refused, not cut.
 pub(crate) const MAX_LIST_ACCOUNTS: usize = 50_000;
 /// How many accounts are read from the program index at a time.
@@ -3289,481 +3286,6 @@ impl RpcEngine {
                 "value": token_amount_json(mint.supply, mint.decimals),
             }),
             read.source,
-        )
-    }
-
-    async fn rpc_get_signatures_for_address(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(addr_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
-        };
-        let Some(addr) = decode_pubkey(addr_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
-        };
-
-        let mut limit = MAX_SIGS_LIMIT;
-        let mut before: Option<[u8; 64]> = None;
-        let mut until: Option<[u8; 64]> = None;
-        let mut include_unverified = false;
-
-        if let Some(cfg_val) = param_arr_get(params, 1).filter(|v| !v.is_null()) {
-            let Some(cfg) = cfg_val.as_object() else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Optional config parameter must be an object",
-                    "blood-state",
-                );
-            };
-            if let Some(lim_val) = cfg.get("limit").filter(|v| !v.is_null()) {
-                let Some(lim) = lim_val.as_u64() else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "limit must be a positive integer <= 1000",
-                        "blood-state",
-                    );
-                };
-                if lim == 0 || lim > MAX_SIGS_LIMIT as u64 {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "limit must be a positive integer <= 1000",
-                        "blood-state",
-                    );
-                }
-                limit = lim as usize;
-            }
-            if let Some(b_val) = cfg.get("before").filter(|v| !v.is_null()) {
-                let Some(sig) = b_val.as_str().and_then(decode_signature) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid before signature",
-                        "blood-state",
-                    );
-                };
-                before = Some(sig);
-            }
-            if let Some(u_val) = cfg.get("until").filter(|v| !v.is_null()) {
-                let Some(sig) = u_val.as_str().and_then(decode_signature) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid until signature",
-                        "blood-state",
-                    );
-                };
-                until = Some(sig);
-            }
-            if let Some(inc_val) = cfg.get("includeUnverified").filter(|v| !v.is_null()) {
-                let Some(b) = inc_val.as_bool() else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "includeUnverified must be a boolean",
-                        "blood-state",
-                    );
-                };
-                include_unverified = b;
-            }
-        }
-
-        let db = Arc::clone(&self.db);
-        let res = tokio::task::spawn_blocking(move || {
-            db.get_signatures_for_address(&addr, limit, before.as_ref(), until.as_ref())
-        })
-        .await;
-
-        match res {
-            Ok(Ok(rows)) => {
-                if !include_unverified {
-                    let unverified: Vec<Value> = rows
-                        .iter()
-                        .filter(|r| !r.exec_verified)
-                        .map(|r| {
-                            json!({
-                                "signature": encode_signature(&r.signature),
-                                "slot": r.slot,
-                            })
-                        })
-                        .collect();
-                    if !unverified.is_empty() {
-                        return err_outcome_with_data(
-                            id,
-                            ERR_ACCOUNT_STALE,
-                            UNVERIFIED_TX_ERROR_MSG,
-                            json!({ "unverifiedSignatures": unverified }),
-                            "blood-state",
-                        );
-                    }
-                }
-
-                let items: Vec<Value> = rows
-                    .into_iter()
-                    .map(|r| {
-                        let block_time = if r.block_time > 0 {
-                            json!(r.block_time)
-                        } else {
-                            Value::Null
-                        };
-                        let mut obj = Map::new();
-                        obj.insert("signature".to_string(), json!(encode_signature(&r.signature)));
-                        obj.insert("slot".to_string(), json!(r.slot));
-                        if r.exec_verified {
-                            obj.insert("err".to_string(), err_option_to_json(r.err));
-                        }
-                        obj.insert("memo".to_string(), Value::Null);
-                        obj.insert("blockTime".to_string(), block_time);
-                        obj.insert("confirmationStatus".to_string(), json!("confirmed"));
-                        if include_unverified {
-                            obj.insert("execVerified".to_string(), json!(r.exec_verified));
-                        }
-                        Value::Object(obj)
-                    })
-                    .collect();
-                ok_outcome(id, Value::Array(items), "blood-state")
-            }
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("state db error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
-        }
-    }
-
-    async fn rpc_get_signature_statuses(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(raw_sigs) = param_arr_get(params, 0).and_then(Value::as_array) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "params[0] must be an array of 1 to 256 transaction signatures",
-                "blood-state",
-            );
-        };
-        if raw_sigs.is_empty() || raw_sigs.len() > MAX_STATUSES_BATCH {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "params[0] must be an array of 1 to 256 transaction signatures",
-                "blood-state",
-            );
-        }
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let mut include_unverified = false;
-        if let Some(cfg) = param_arr_get(params, 1).and_then(Value::as_object) {
-            if let Some(inc_val) = cfg.get("includeUnverified").filter(|v| !v.is_null()) {
-                let Some(b) = inc_val.as_bool() else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "includeUnverified must be a boolean",
-                        "blood-state",
-                    );
-                };
-                include_unverified = b;
-            }
-        }
-
-        let mut sig_strs = Vec::with_capacity(raw_sigs.len());
-        let mut decoded_sigs = Vec::with_capacity(raw_sigs.len());
-        for item in raw_sigs {
-            let Some(s) = item.as_str() else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Invalid transaction signature",
-                    "blood-state",
-                );
-            };
-            let Some(sig) = decode_signature(s) else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Invalid transaction signature",
-                    "blood-state",
-                );
-            };
-            sig_strs.push(s.to_string());
-            decoded_sigs.push(sig);
-        }
-
-        let db = Arc::clone(&self.db);
-        let sigs_bg = decoded_sigs.clone();
-        let db_res = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let mut rows = Vec::with_capacity(sigs_bg.len());
-            for sig in &sigs_bg {
-                let st = db
-                    .get_tx(sig)?
-                    .map(|tx| (tx.slot, tx.err, tx.exec_verified));
-                rows.push(st);
-            }
-            Ok::<_, anyhow::Error>((head, rows))
-        })
-        .await;
-
-        let (head, db_statuses) = match db_res {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
-        };
-
-        let tip_slot = head.max(self.current_slot().await);
-        let finalized_slot = self.resolve_finalized_slot(tip_slot).await;
-
-        let mut results: Vec<Value> = vec![Value::Null; sig_strs.len()];
-        let mut unresolved = Vec::new();
-        let mut in_db_unverified: HashMap<usize, u64> = HashMap::new();
-        let mut sources: Vec<&'static str> = Vec::new();
-        let mut max_slot = head;
-
-        for (idx, maybe_st) in db_statuses.into_iter().enumerate() {
-            match maybe_st {
-                Some((slot, err_opt, true)) => {
-                    max_slot = max_slot.max(slot);
-                    let err_val = err_option_to_json(err_opt);
-                    let status_val = if err_val.is_null() {
-                        json!({ "Ok": Value::Null })
-                    } else {
-                        json!({ "Err": &err_val })
-                    };
-                    let conf_status = if finalized_slot > 0 && slot <= finalized_slot {
-                        "finalized"
-                    } else {
-                        "confirmed"
-                    };
-                    results[idx] = json!({
-                        "slot": slot,
-                        "confirmations": Value::Null,
-                        "err": err_val,
-                        "confirmationStatus": conf_status,
-                        "status": status_val,
-                    });
-                    sources.push("blood-state");
-                }
-                Some((slot, _err_opt, false)) => {
-                    // NEVER return `null` (which means "never landed") OR `err: null` for a
-                    // known unexecuted raw-block tx (`exec_verified == false`).
-                    max_slot = max_slot.max(slot);
-                    in_db_unverified.insert(idx, slot);
-                    unresolved.push(idx);
-                }
-                None => {
-                    unresolved.push(idx);
-                }
-            }
-        }
-
-        // Tier 2: Localhost Blood SVM batch POST /market/rpc/statuses for unresolved signatures.
-        let mut still_unresolved = Vec::new();
-        let mut verified_cache_updates: Vec<([u8; 64], Option<String>)> = Vec::new();
-        if !unresolved.is_empty() {
-            let body: String = unresolved
-                .iter()
-                .map(|&i| sig_strs[i].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(raw) = self
-                .post_node_json(
-                    "/market/rpc/statuses",
-                    "text/plain; charset=utf-8",
-                    body.into_bytes(),
-                    true,
-                )
-                .await
-            {
-                if let Some(batch_slot) = json_u64_any(&raw, &["slot"]) {
-                    max_slot = max_slot.max(batch_slot);
-                }
-                if let Some(arr) = raw.get("statuses").and_then(Value::as_array) {
-                    if arr.len() == unresolved.len() {
-                        for (&orig_idx, item) in unresolved.iter().zip(arr.iter()) {
-                            let found = item.get("found").and_then(Value::as_bool) == Some(true);
-                            let item_slot = json_u64_any(item, &["slot"]);
-                            let ok_opt = item.get("ok").and_then(Value::as_bool);
-                            if found {
-                                if let (Some(slot), Some(ok)) = (item_slot, ok_opt) {
-                                    max_slot = max_slot.max(slot);
-                                    let err_val = if ok {
-                                        Value::Null
-                                    } else {
-                                        item.get("err")
-                                            .cloned()
-                                            .filter(|v| !v.is_null())
-                                            .unwrap_or_else(|| json!({ "Custom": 0 }))
-                                    };
-                                    let err_str = if err_val.is_null() {
-                                        None
-                                    } else {
-                                        Some(err_val.to_string())
-                                    };
-                                    if in_db_unverified.remove(&orig_idx).is_some() {
-                                        verified_cache_updates
-                                            .push((decoded_sigs[orig_idx], err_str));
-                                    }
-                                    let status_val = if err_val.is_null() {
-                                        json!({ "Ok": Value::Null })
-                                    } else {
-                                        json!({ "Err": &err_val })
-                                    };
-                                    let conf_status =
-                                        if finalized_slot > 0 && slot <= finalized_slot {
-                                            "finalized"
-                                        } else {
-                                            "confirmed"
-                                        };
-                                    results[orig_idx] = json!({
-                                        "slot": slot,
-                                        "confirmations": Value::Null,
-                                        "err": err_val,
-                                        "confirmationStatus": conf_status,
-                                        "status": status_val,
-                                    });
-                                    sources.push("blood-svm");
-                                    continue;
-                                }
-                            }
-                            still_unresolved.push(orig_idx);
-                        }
-                    } else {
-                        still_unresolved = unresolved;
-                    }
-                } else {
-                    still_unresolved = unresolved;
-                }
-            } else {
-                still_unresolved = unresolved;
-            }
-        }
-
-        // Persist newly verified statuses back to `StateDb` atomically.
-        if !verified_cache_updates.is_empty() {
-            let db_upd = Arc::clone(&self.db);
-            let _ = tokio::task::spawn_blocking(move || {
-                for (sig, err_opt) in verified_cache_updates {
-                    let _ = db_upd.update_tx_verified_status(&sig, err_opt);
-                }
-            })
-            .await;
-        }
-
-        // Item 2c: Known signatures in `CF_TXS` with `exec_verified == false` MUST NEVER return `null`!
-        if !in_db_unverified.is_empty() {
-            let mut remaining_unverified: Vec<(usize, u64)> =
-                in_db_unverified.iter().map(|(&i, &s)| (i, s)).collect();
-            remaining_unverified.sort_unstable_by_key(|&(i, _)| i);
-
-            if !include_unverified {
-                let unverified_entries: Vec<Value> = remaining_unverified
-                    .into_iter()
-                    .map(|(idx, slot)| {
-                        json!({
-                            "signature": sig_strs[idx],
-                            "slot": slot,
-                        })
-                    })
-                    .collect();
-                return err_outcome_with_data(
-                    id,
-                    ERR_ACCOUNT_STALE,
-                    UNVERIFIED_TX_ERROR_MSG,
-                    json!({ "unverifiedSignatures": unverified_entries }),
-                    "blood-state",
-                );
-            }
-
-            for (idx, slot) in remaining_unverified {
-                let conf_status = if finalized_slot > 0 && slot <= finalized_slot {
-                    "finalized"
-                } else {
-                    "confirmed"
-                };
-                results[idx] = json!({
-                    "slot": slot,
-                    "confirmations": Value::Null,
-                    "confirmationStatus": conf_status,
-                    "execVerified": false,
-                });
-                sources.push("blood-state");
-            }
-        }
-
-        // Tier 3: Localhost Blood Node /sent/<sig> ONLY for signatures NOT marked unverified in DB.
-        let sent_candidates: Vec<usize> = still_unresolved
-            .into_iter()
-            .filter(|idx| !in_db_unverified.contains_key(idx))
-            .collect();
-        if !sent_candidates.is_empty() && sent_candidates.len() <= 8 {
-            let checks = join_all(sent_candidates.iter().map(|&idx| {
-                let path = format!("/sent/{}", sig_strs[idx]);
-                async move { (idx, self.fetch_node_json(&path, true).await) }
-            }))
-            .await;
-
-            for (idx, maybe_sent) in checks {
-                if let Some(sent) = maybe_sent {
-                    if let Some(slot) = json_u64_any(&sent, &["slot"]).filter(|&s| s > 0) {
-                        max_slot = max_slot.max(slot);
-                        let conf_status = if finalized_slot > 0 && slot <= finalized_slot {
-                            "finalized"
-                        } else {
-                            "confirmed"
-                        };
-                        results[idx] = json!({
-                            "slot": slot,
-                            "confirmations": Value::Null,
-                            "err": Value::Null,
-                            "confirmationStatus": conf_status,
-                            "status": { "Ok": Value::Null },
-                        });
-                        sources.push("blood-node");
-                    }
-                }
-            }
-        }
-
-        if max_slot == 0 {
-            max_slot = self.current_slot().await;
-        }
-        let source = if sources.is_empty() {
-            "blood-state"
-        } else {
-            merge_sources(&sources)
-        };
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": max_slot,
-                },
-                "value": results,
-            }),
-            source,
         )
     }
 
@@ -11702,7 +11224,8 @@ mod tests {
         assert_eq!(rows[1]["signature"], sig1_b58);
         assert!(rows[1]["err"].is_null());
 
-        // getSignatureStatuses spanning RocksDB + Blood SVM + Blood Node /sent + unknown null
+        // getSignatureStatuses tells only what is in the recorded blocks. The engine names a result that nobody
+        // has checked, and the node knows only that it has seen the signature somewhere.
         let sig_missing = encode_signature(&[0xCCu8; 64]);
         let req_st = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
@@ -11715,9 +11238,7 @@ mod tests {
             read_response_json(engine.handle_post(&headers, Bytes::from(req_st)).await).await;
         let st_vals = res_st["result"]["value"].as_array().unwrap();
         assert_eq!(st_vals[0]["slot"], 318_000_000u64);
-        assert_eq!(st_vals[1]["slot"], 320_000_508u64);
-        assert_eq!(st_vals[2]["slot"], 320_000_510u64);
-        assert!(st_vals[3].is_null());
+        assert_eq!(st_vals[1..], [Value::Null, Value::Null, Value::Null]);
 
         // getTransaction & getBlock
         let req_tx_blk = serde_json::to_vec(&json!([
@@ -14267,7 +13788,7 @@ mod tests {
             assert!(res_def[idx]["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("unverified"));
+                .contains("not known yet"));
             let unv = res_def[idx]["error"]["data"]["unverifiedSignatures"]
                 .as_array()
                 .expect("error.data.unverifiedSignatures array");

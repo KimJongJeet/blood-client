@@ -18,7 +18,9 @@ use super::{
 };
 use crate::db::StateDb;
 use crate::solana::{parse_transaction, parse_transaction_with_lookup, ParsedTx};
-use crate::types::{decode_signature, encode_signature, StoredTx};
+use crate::types::{
+    decode_signature, encode_signature, StoredTx, MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID,
+};
 use anyhow::Context;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -323,6 +325,20 @@ fn accounts(parsed: &ParsedTx) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// The memos of a transaction as Solana puts them into a list: each one behind its length in bytes.
+pub(super) fn memos(raw: &[u8]) -> Option<String> {
+    let parsed = parse_transaction_with_lookup(raw, |_| None)?;
+    let mut memos = Vec::new();
+    for ix in &parsed.instructions {
+        let program = parsed.all_keys.get(usize::from(ix.program_id_index));
+        if matches!(program, Some(&MEMO_V1_PROGRAM_ID | &MEMO_V2_PROGRAM_ID)) {
+            let text = std::str::from_utf8(&ix.data).unwrap_or("(unparseable)");
+            memos.push(format!("[{}] {text}", ix.data.len()));
+        }
+    }
+    (!memos.is_empty()).then(|| memos.join("; "))
 }
 
 impl RpcEngine {
