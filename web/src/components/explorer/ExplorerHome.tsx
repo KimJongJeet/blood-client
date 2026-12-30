@@ -29,6 +29,12 @@ const POLL_MS = 2500;
 const DESKTOP_ROW_LIMIT = 20;
 const MOBILE_ROW_LIMIT = 10;
 
+/** In a narrow panel the slot gives way first: the blocks beside it say it, too. */
+const SWAP_COLS =
+  "sm:grid sm:grid-cols-[60px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_34px] sm:@[496px]:grid-cols-[60px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_84px_34px] sm:items-center sm:gap-2.5";
+const FUNDING_COLS =
+  "sm:grid sm:grid-cols-[minmax(0,1.1fr)_14px_minmax(0,0.9fr)_74px_34px] sm:@[496px]:grid-cols-[minmax(0,1.1fr)_14px_minmax(0,0.9fr)_74px_84px_34px] sm:items-center sm:gap-2";
+
 type ActivityTab = "swaps" | "fundings";
 
 const known = (n: number | null) => (n === null ? "—" : count(n));
@@ -192,9 +198,10 @@ export function ExplorerHome() {
   const visibleSwaps = swapTxs.slice(0, DESKTOP_ROW_LIMIT);
   const visibleFundings = fundings.slice(0, DESKTOP_ROW_LIMIT);
 
-  const blockGridCols = anyBlockActivity
-    ? "sm:grid sm:grid-cols-[minmax(94px,1fr)_minmax(80px,0.85fr)_44px_minmax(60px,0.7fr)_116px_34px] sm:items-center sm:gap-2"
-    : "sm:grid sm:grid-cols-[minmax(100px,1.05fr)_minmax(88px,0.9fr)_54px_124px_36px] sm:items-center sm:gap-2.5";
+  // Side by side on a small laptop, a panel has no room for every column.
+  const blockGridCols = `sm:grid sm:grid-cols-[minmax(94px,1fr)_minmax(80px,0.85fr)_44px_116px_34px] ${
+    anyBlockActivity ? "sm:@[496px]:grid-cols-[minmax(94px,1fr)_minmax(80px,0.85fr)_44px_minmax(60px,0.7fr)_116px_34px]" : ""
+  } sm:items-center sm:gap-2`;
 
   return (
     <div className="space-y-5">
@@ -202,7 +209,7 @@ export function ExplorerHome() {
 
       <ExplorerMetricStrip items={metrics} />
 
-      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
+      <div className="grid items-start gap-5 lg:grid-cols-[repeat(2,minmax(0,1fr))] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
         {/* Left panel: Latest Verified Blocks */}
         <ExplorerSection
           title="Latest Verified Blocks"
@@ -213,13 +220,13 @@ export function ExplorerHome() {
           }
         >
           {visibleBlocks.length > 0 ? (
-            <div>
+            <div className="@container">
               {/* Desktop column header */}
               <div className={`hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 ${blockGridCols}`}>
                 <span>Slot</span>
                 <span>Leader</span>
                 <span className="text-right">Txs</span>
-                {anyBlockActivity && <span className="text-right">Activity</span>}
+                {anyBlockActivity && <span className="hidden text-right sm:@[496px]:block">Activity</span>}
                 <span className="text-right">Verify / Replay</span>
                 <span className="text-right">Age</span>
               </div>
@@ -315,13 +322,13 @@ export function ExplorerHome() {
         >
           {tab === "swaps" ? (
             visibleSwaps.length > 0 ? (
-              <div>
-                <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[54px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_84px_34px] sm:items-center sm:gap-2.5">
+              <div className="@container">
+                <div className={`hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 ${SWAP_COLS}`}>
                   <span>Kind</span>
                   <span>Token</span>
                   <span className="text-right">Amount</span>
                   <span className="pl-1">Trader</span>
-                  <span className="text-right">Slot</span>
+                  <span className="hidden text-right sm:@[496px]:block">Slot</span>
                   <span className="text-right">Age</span>
                 </div>
                 <ul className="divide-y divide-white/[0.07]">
@@ -364,13 +371,13 @@ export function ExplorerHome() {
               />
             )
           ) : visibleFundings.length > 0 ? (
-            <div>
-              <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[minmax(0,1.1fr)_14px_minmax(0,0.9fr)_74px_84px_34px] sm:items-center sm:gap-2">
+            <div className="@container">
+              <div className={`hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[12px] font-medium text-white/60 ${FUNDING_COLS}`}>
                 <span>Funder</span>
                 <span aria-hidden />
                 <span>Recipient</span>
                 <span className="text-right">SOL</span>
-                <span className="text-right">Slot</span>
+                <span className="hidden text-right sm:@[496px]:block">Slot</span>
                 <span className="text-right">Age</span>
               </div>
               <ul className="divide-y divide-white/[0.07]">
@@ -511,7 +518,7 @@ function BlockRowItem({
 
       {/* Desktop Col 4: Activity (only when live blocks carry coin/spoof activity) */}
       {showActivity && (
-        <span className="hidden items-center justify-end gap-1.5 font-mono text-[12px] tabular-nums sm:flex">
+        <span className="hidden items-center justify-end gap-1.5 font-mono text-[12px] tabular-nums sm:@[496px]:flex">
           {hasActivity ? (
             <>
               {block.births > 0 && (
@@ -590,7 +597,7 @@ function ActivityTxRow({
   return (
     <li
       onClick={handleRowClick}
-      className={`${hideOnMobile ? "hidden sm:grid" : ""} cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-blood/[0.1] sm:grid sm:grid-cols-[54px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_84px_34px] sm:items-center sm:gap-2.5 ${
+      className={`${hideOnMobile ? "hidden sm:grid" : ""} cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-blood/[0.1] ${SWAP_COLS} ${
         isSpoof ? "border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.075] pl-[11px]" : ""
       }`}
     >
@@ -691,7 +698,7 @@ function ActivityTxRow({
       </div>
 
       {/* Desktop Col 5: Slot */}
-      <div className="hidden text-right sm:block">
+      <div className="hidden text-right sm:@[496px]:block">
         {tx.slot !== null ? (
           <Link
             href={`/explorer/block/${tx.slot}`}
@@ -731,7 +738,7 @@ function FundingRow({
         : edge.sol.toFixed(3);
 
   return (
-    <li className={`${hideOnMobile ? "hidden sm:grid" : ""} px-3.5 py-2.5 transition-colors hover:bg-blood/[0.08] sm:grid sm:grid-cols-[minmax(0,1.1fr)_14px_minmax(0,0.9fr)_74px_84px_34px] sm:items-center sm:gap-2`}>
+    <li className={`${hideOnMobile ? "hidden sm:grid" : ""} px-3.5 py-2.5 transition-colors hover:bg-blood/[0.08] ${FUNDING_COLS}`}>
       {/* Mobile layout */}
       <div className="flex items-center justify-between gap-2 sm:hidden">
         <div className="min-w-0 flex-1">
@@ -797,7 +804,7 @@ function FundingRow({
       </span>
 
       {/* Desktop Col 5: Slot */}
-      <div className="hidden text-right sm:block">
+      <div className="hidden text-right sm:@[496px]:block">
         {edge.slot !== null ? (
           <Link
             href={`/explorer/block/${edge.slot}`}
