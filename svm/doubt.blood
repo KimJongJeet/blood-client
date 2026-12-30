@@ -196,7 +196,7 @@ pub fn Live.confirm_keys(mut l: Live, keys: [Key]) {
 }
 
 /// Whether an address ends the way nearly all of pump.fun's coins do.
-priv fn Key.pumps(k: Key) -> bool {
+fn Key.pumps(k: Key) -> bool {
     let rest: u64 = 0
     for b in k.bytes { rest = (rest * 256 + b.to_u64()) % 11_316_496 }
     // The letters p, u, m, p as digits.

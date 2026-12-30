@@ -1,0 +1,423 @@
+/// Closes a hole in the market out of our own records:
+///
+///   svm replay IN OUT ACCOUNTS BLOCKS [LAST]
+///
+/// While the engine is blind nobody writes down what is traded. But our state server keeps every block, and a copy of its accounts can be served as
+/// they stood at the end of one slot in the middle of the hole. From there on the hole is closed with what really happened. This does what the live
+/// engine does at its start (`fill.blood`): it takes the market of before the hole from the file IN, reads all accounts from the server at ACCOUNTS
+/// and runs one block after the other, each transaction but the votes. Only there is no node that sends the blocks. They are fetched from the server
+/// at BLOCKS, a few hundred at a time.
+///
+/// It ends behind the block in slot LAST, or when it has caught up with the chain, and writes the market to the file OUT. IN is only read. The hole
+/// of every coin then ends at the slot of the accounts, and everything behind it is what the live engine would have written.
+///
+/// The server at ACCOUNTS stands still (`Fill.frozen`). What it knows of an account is right only until the first block that writes to it, so nothing
+/// may be forgotten here and read once more: the store grows with every block, and when it is full the replay ends there.
+///
+///   SVM_START_LIST       the addresses that have to be there before the first transaction, as for `svm live`
+///   REPLAY_MAX_ACCOUNTS  how many accounts the store may hold
+///   REPLAY_MAX_BYTES     and how many bytes of data
+namespace svm
+
+/// Where that list is if nobody says so.
+priv const REPLAY_LIST: str = "/opt/bloodclient/start.txt"
+/// So many blocks are in memory at the most, those that are on their way included. One has half a megabyte to two.
+priv const REPLAY_AHEAD: u64 = 256
+/// The server may have kept blocks that the chain has dropped. So one runs only when the chain leads back to it from so many slots later.
+priv const REPLAY_SURE: u64 = 32
+/// If no more slots than that are missing behind those, it has caught up.
+priv const REPLAY_NEAR: u64 = 24
+/// Nothing runs before so many blocks are there: in one of them somebody says what a SOL costs.
+priv const REPLAY_FIRST: u64 = 100
+/// How many clerks fetch blocks, and how many questions each of them has at a time.
+priv const REPLAY_PORTERS: u64 = 4
+priv const REPLAY_EACH: u64 = 2
+/// So long nobody is asked after a block was missing, and between two looks at how far the chain is. In nanoseconds, like the next one.
+priv const REPLAY_REST_NS: u64 = 500_000_000
+/// If nothing goes on for so long, nothing ever will.
+priv const REPLAY_STUCK_NS: u64 = 120_000_000_000
+/// How often the log hears how far it is, in blocks.
+priv const REPLAY_TELL: u64 = 1_000
+/// An hour has 17,000 blocks, and each of them names 200 accounts that none before it has named.
+priv const REPLAY_STORE_FULL: u64 = 40_000_000
+priv const REPLAY_STORE_HEAVY: u64 = 24 * 1024 * 1024 * 1024
+
+/// Why there is no replay, or why it ended before it was done.
+@derive(Eq, Show)
+pub struct NoReplay { why: str }
+
+@derive(std.Json) priv struct RpcSlotReply { result: Option<u64> = .None }
+
+/// A block that has come, the way the node's pipe sends one.
+priv struct Brought { slot: u64, parent: u64, frame: Vec<u8> }
+
+/// Brings the blocks of the chain into their order, whichever of them comes first.
+pub struct Feed {
+    /// The last block that was handed out.
+    last: u64
+    /// The first slot that nobody has been asked about, the newest one that the server has, and the last one that is wanted.
+    next: u64
+    tip: u64
+    end: u64
+    /// Whether the last blocks are handed out as well, although nobody knows yet if the chain keeps them.
+    closing: bool = false
+    /// The slots that somebody is at, and the blocks that wait, the oldest first.
+    road: Vec<u64> = []
+    got: Vec<Brought> = []
+    /// Which block was missing last. Then nobody is asked for a moment.
+    lacks: str = ""
+    pause: u64 = 0
+    rest_ns: u64 = REPLAY_REST_NS
+}
+
+/// The blocks behind `base` up to `end`.
+pub fn Feed.behind(base: u64, end: u64) -> Feed { Feed { last: base, next: base + 1, tip: base, end } }
+
+/// The last slot that is asked about. Those behind the last one that is wanted tell whether the chain has kept that one.
+priv fn Feed.goal(f: Feed) -> u64 { less(f.tip, if f.closing || f.end > std.u64.MAX - REPLAY_SURE { f.end } else { f.end + REPLAY_SURE }) }
+
+/// Up to this slot every answer has come.
+priv fn Feed.clear(f: Feed) -> u64 {
+    let out = f.next - 1
+    for one in f.road { out = less(out, one - 1) }
+    out
+}
+
+/// Up to this slot blocks may be handed out.
+priv fn Feed.sure(f: Feed) -> u64 {
+    let clear = f.clear()
+    less(f.end, if f.closing { clear } else { clear - less(clear, REPLAY_SURE) })
+}
+
+priv fn Feed.has(f: Feed, slot: u64) -> bool {
+    for one in f.road { if one == slot { return true } }
+    for i in 0..f.got.len() { if f.got[i].slot == slot { return true } }
+    false
+}
+
+/// The next slot to ask about, as long as no more than `most` blocks wait or are on their way.
+pub fn Feed.ask(mut f: Feed, most: u64) -> Option<u64> {
+    if std.perf.now_ns() < f.pause { return .None }
+    while f.next <= f.goal() && f.got.len() + f.road.len() < most {
+        let slot = f.next
+        f.next += 1
+        if f.has(slot) { continue }
+        f.road.push(slot)
+        return .Some(slot)
+    }
+    .None
+}
+
+/// Nobody has taken the last question.
+pub fn Feed.unasked(mut f: Feed) { if f.road.try_pop() is .Some(slot) { f.next = less(f.next, slot) } }
+
+/// Whether everybody is back with everything that there is to ask about for now.
+pub fn Feed.rests(f: Feed) -> bool { f.next > f.goal() && f.road.len() == 0 }
+
+/// The block in a slot, or nothing if the server has none there.
+pub fn Feed.came(mut f: Feed, slot: u64, move frame: Vec<u8>) {
+    let at = for i in 0..f.road.len() { if f.road[i] == slot { break i } } else { NO_PLACE }
+    if at == NO_PLACE { return }
+    let _ = taken(mut f.road, at)
+    if frame.len() < FRAME_HEAD || slot <= f.last { return }
+    let parent = std.bytes.load_u64_le(frame, 9)
+    let to = f.got.len()
+    while to > 0 && f.got[to - 1].slot > slot { to -= 1 }
+    try { f.got.insert(to, Brought { slot, parent, frame: move frame })? } catch { std.NotFound { .. } => {} }
+}
+
+/// The blocks that may run now, in their order. Each names the one before it, so the way is found from its end: a block that is not on it was dropped
+/// by the chain, and if one is missing on it, all of them are asked for once more.
+pub fn Feed.ready(mut f: Feed) -> Vec<Vec<u8>> fails { NoReplay } {
+    let (clear, sure) = (f.clear(), f.sure())
+    if f.got.len() == 0 || f.got[0].slot > sure { return [] }
+    let at = f.got.len()
+    while at > 0 && f.got[at - 1].slot > clear { at -= 1 }
+    if at == 0 { return [] }
+    let way: Vec<u64> = []
+    let need = f.got[at - 1].slot
+    let by = need
+    while at > 0 && need > f.last && f.got[at - 1].slot >= need {
+        at -= 1
+        if f.got[at].slot > need { continue }
+        by = need
+        way.push(need)
+        need = f.got[at].parent
+    }
+    if need < f.last { fail NoReplay { why: "the chain does not lead over the block in slot ${f.last}: the one in $by is built on $need" } }
+    if need > f.last {
+        f.lacks = "the server does not have the block in slot $need, on which the one in $by is built"
+        f.got = []
+        f.next = f.last + 1
+        f.pause = std.perf.now_ns() + f.rest_ns
+        return []
+    }
+    let out: Vec<Vec<u8>> = []
+    while f.got.len() > 0 && f.got[0].slot <= sure {
+        let .Some(one) = taken(mut f.got, 0) else { break }
+        if way.len() == 0 || way[way.len() - 1] != one.slot { continue }
+        let _ = way.try_pop()
+        f.last = one.slot
+        out.push(std.mem.take(mut one.frame))
+    }
+    out
+}
+
+/// Nothing comes any more behind the last slot that was asked about.
+pub fn Feed.close(mut f: Feed) {
+    f.closing = true
+    f.end = less(f.end, f.next - 1)
+}
+
+/// Whether everything that is wanted has been handed out.
+pub fn Feed.over(f: Feed) -> bool { f.sure() >= f.end && (f.got.len() == 0 || f.got[0].slot > f.end) }
+
+/// The newest slot that the server has a block of.
+priv fn newest_slot(url: str) -> Option<u64> needs { http.Client } {
+    if !clerk_is_local_url(url) { return .None }
+    let request = http.ClientRequest.post(url).with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSlot\",\"params\":[{\"commitment\":\"confirmed\"}]}")
+        .with_timeout(http.ClientTimeout { total_ms: EPOCH_REPLY_MS }).with_max_response_bytes(EPOCH_REPLY_MOST)
+    let reply = match (try http.Client.execute(request)) { .Ok(reply) => move reply, .Err(_) => return .None }
+    if reply.status != 200 { return .None }
+    let said: Option<RpcSlotReply> = try { .Some(std.json.decode_bytes<RpcSlotReply>(reply.body)?) } catch { std.json.Bad { .. } => .None }
+    said?.result
+}
+
+/// As the live engine on its own machine, but without what only visitors look at, and with room for every account that the blocks name.
+priv fn replay_scale() -> Scale needs { std.sys.Env } {
+    let (out, small) = (Scale.bare_metal(), Scale.standard())
+    out.exp_blocks_max = small.exp_blocks_max
+    out.exp_txs_max = small.exp_txs_max
+    out.exp_sigs_max = small.exp_sigs_max
+    out.exp_addrs_max = small.exp_addrs_max
+    out.exp_addr_sigs_max = small.exp_addr_sigs_max
+    out.exp_block_txs_max = small.exp_block_txs_max
+    out.exp_addr_children_max = small.exp_addr_children_max
+    out.exp_addr_positions_max = small.exp_addr_positions_max
+    out.exp_addr_trades_max = small.exp_addr_trades_max
+    out.replay_slots = 1
+    out.replay_max_bytes = 1_000_000
+    // A block waits until every coin is found that it trades, however many those are.
+    out.wishes_most = 100_000
+    out.store_full = env_u64("REPLAY_MAX_ACCOUNTS") ?? REPLAY_STORE_FULL
+    out.store_heavy = env_u64("REPLAY_MAX_BYTES") ?? REPLAY_STORE_HEAVY
+    out
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A second of the chain, and what the clock said then.
+priv fn moment(at: u64) -> str { "$at (${two_digits(at / 3600 % 24)}:${two_digits(at / 60 % 60)}:${two_digits(at % 60)} UTC)" }
+
+/// The command. It ends the program: with 0 if all went well, or if somebody has stopped it, and otherwise with 1 and the reason in the log.
+pub fn replay(args: [str], stop: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup } {
+    let list = std.sys.Env.var_non_empty("SVM_START_LIST") ?? REPLAY_LIST
+    let last: Option<u64> = if args.len() > 5 { try { .Some(std.num.parse_u64(args[5])?) } catch { _ => .None } } else { .Some(std.u64.MAX) }
+    let wrong: Option<str> = try {
+        let .Some(end) = last else { fail NoReplay { why: "${args[5]} is no slot" } }
+        replay_file(args[1], args[2], args[3], args[4], end, list, replay_scale(), stop)?
+        .None
+    } catch {
+        NoReplay { why } => .Some(why),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+        BadSeed { .. } => .Some("$list holds no addresses"),
+        std.os.Errno { .. } => .Some("there is no chance to be had from this machine"),
+    }
+    if wrong is .Some(why) { std.sys.Stdio.eprintln("replay: $why") }
+    std.sys.Process.exit(if wrong is .None { 0 } else { 1 })
+}
+
+/// Makes the market file `to` out of `from`.
+fn replay_file(from: str, to: str, accounts: str, blocks: str, end: u64, list: str, move scale: Scale, stop: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { NoReplay, BadSeed, std.os.Errno, std.sys.IoError } {
+    for url in [accounts.clone(), blocks.clone()] { if !clerk_is_local_url(url) { fail NoReplay { why: "$url is not on this machine, and nobody else is asked" } } }
+    for one in [to.clone(), "$to.tmp", "$to.new"] { if file_mark(one)? is .Some { fail NoReplay { why: "$one is there already" } } }
+    let secret: [u8; 16] = [0; 16]
+    let dice = std.sys.Random.bytes(16)?
+    for i in 0..16 { secret[i] = dice[i] }
+    let l = Live.new(std.sys.Fs.read(list)?, std.crypto.SipKey.from_bytes(secret))?
+    l.apply_scale(move scale)
+    if !l.load_market(std.sys.Fs.read_regular_bounded(from, l.scale.save_read_max)?) { fail NoReplay { why: "$from holds no market that this engine can read" } }
+    let (was_at, was_slot, was_trades, was_made) = (l.market.now, l.market.slot, l.market.trades, l.market.made)
+    std.sys.Stdio.eprintln("replay: $from has ${l.market.coins.len()} coins and $was_trades trades, up to slot $was_slot at ${moment(was_at)}")
+
+    let side = hire_at(accounts, l.scale.clerk_line)?
+    defer { side.dismiss() }
+    let crew: Vec<Clerk> = []
+    defer { for one in move crew { one.dismiss() } }
+    for _ in 0..FILL_CREW { crew.push(hire_at(accounts, FILL_EACH)?) }
+    let porters: Vec<Clerk> = []
+    defer { for one in move porters { one.dismiss() } }
+    for _ in 0..REPLAY_PORTERS { porters.push(hire_at(blocks, REPLAY_EACH)?) }
+
+    // The blocks have to begin with the one whose accounts those are.
+    let base = side.stands_at() ?? fail NoReplay { why: "$accounts does not say of which slot its accounts are" }
+    let first = porters[0].fetch(base) ?? fail NoReplay { why: "$blocks does not have the block in slot $base, the one of the accounts" }
+    let base_at = std.bytes.load_u64_le(first, 17) / 1000
+    if end <= base { fail NoReplay { why: "the accounts are those of slot $base already" } }
+    std.sys.Stdio.eprintln("replay: the accounts are those of slot $base at ${moment(base_at)}")
+    l.replay_begin(crew.len(), first)
+
+    let feed = Feed.behind(base, end)
+    let wrong: Option<str> = try { l.replay_blocks(mut feed, crew, side, porters, blocks, stop)?; .None } catch { NoReplay { why } => .Some(why) }
+    std.sys.Stdio.eprintln(l.fill.report())
+    // Whatever ended it, the market is right up to the last block that ran.
+    if l.count.blocks == 0 || l.market.slot < l.fill.heard { fail NoReplay { why: wrong ?? "it has not come to where the market was, so there is nothing to save" } }
+    l.market.cut_holes(base_at)
+    std.sys.Stdio.eprintln("replay: ${l.count.blocks} blocks up to slot ${l.market.slot} at ${moment(l.market.now)}, ${l.market.trades - was_trades} trades more, ${l.market.made - was_made} coins more; ${l.market.holes_text(was_at, base_at)}")
+    l.replay_saved(to)?
+    if wrong is .Some(why) { fail NoReplay { why: "it ended early, $to holds the market up to there: $why" } }
+}
+
+/// The slot of the server's accounts.
+priv fn Clerk.stands_at(c: Clerk) -> Option<u64> {
+    if c.asks.send(Ask { keys: [CLOCK], least: 0 }) is .Err(_) { return .None }
+    match (try c.answers.recv()) { .Ok(answer) => if answer.slot > 0 && answer.grade(0) == GRADE_EXACT { .Some(answer.since()) } else { .None }, .Err(_) => .None }
+}
+
+/// One block.
+priv fn Clerk.fetch(c: Clerk, slot: u64) -> Option<Vec<u8>> {
+    if c.asks.send(Ask { keys: [], least: 0, block: slot }) is .Err(_) { return .None }
+    match (try c.answers.recv()) { .Ok(answer) => if answer.frame.len() >= FRAME_HEAD { .Some(std.mem.take(mut answer.frame)) } else { .None }, .Err(_) => .None }
+}
+
+/// Begins with the accounts as they are at the end of the block in `first`, from a server that stands still there.
+fn Live.replay_begin(mut l: Live, crew: u64, first: [u8]) {
+    l.fill.frozen = true
+    l.fill_begin(crew)
+    // Nothing waits yet, and that does not mean that it has come to the newest block.
+    l.fill.caught = true
+    l.receive(first)
+}
+
+/// Runs the blocks as they come from the porters, until there are no more or somebody wants it to stop.
+fn Live.replay_blocks(mut l: Live, mut feed: Feed, crew: Vec<Clerk>, side: Clerk, porters: Vec<Clerk>, blocks: str, stop: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { NoReplay } {
+    let (start, begun) = (std.perf.now_ns(), l.fill.begun)
+    let at_work: Vec<u64> = []
+    for _ in 0..porters.len() { at_work.push(0) }
+    // The blocks that are next, until everything is ready for them.
+    let line: Vec<Vec<u8>> = []
+    let (running, told, look) = (false, 0u64, 0u64)
+    let (mark, mark_at) = ((0u64, 0u64, 0u64), start)
+    while !l.asked_to_stop(stop) {
+        let idle = true
+        for i in 0..porters.len() {
+            while true {
+                match porters[i].answers.try_recv() {
+                    .Ok(answer) => { at_work[i] -= 1; feed.came(answer.block, std.mem.take(mut answer.frame)); idle = false },
+                    .Err(_) => break,
+                }
+            }
+        }
+        for frame in move feed.ready()? { l.look_ahead(frame); line.push(move frame); idle = false }
+        let room = REPLAY_AHEAD - less(REPLAY_AHEAD, l.fill.parcels.len() + line.len())
+        for i in 0..porters.len() {
+            while at_work[i] < REPLAY_EACH {
+                let .Some(slot) = feed.ask(room) else { break }
+                if porters[i].asks.try_send(Ask { keys: [], least: 0, block: slot }) is .Err(_) { feed.unasked(); break }
+                at_work[i] += 1
+            }
+        }
+        // How far is the chain by now? If nothing is left but its last seconds, that is the end.
+        let now = std.perf.now_ns()
+        if feed.rests() && now >= look && !feed.closing && (!running || line.len() + l.fill.parcels.len() == 0) {
+            look = now + REPLAY_REST_NS
+            let tip = provide { http.ClientFetch(clerk_reach(blocks)) } { newest_slot(blocks) }
+            if tip is .Some(slot) {
+                feed.tip = std.num.max(feed.tip, slot)
+                if feed.tip <= feed.last + REPLAY_SURE + REPLAY_NEAR && feed.rests() { feed.close() }
+            }
+        }
+        if !running && l.fill.phase == .Run && (line.len() >= REPLAY_FIRST || feed.over()) {
+            running = true
+            l.hear_sol(line)
+        }
+        // Not before all coins are found that they trade.
+        if running && l.doubts.wishes.len() == 0 { for frame in move std.mem.take(mut line) { l.receive(frame); idle = false } }
+        l.tend(crew, side)
+        for note in move std.mem.take(mut l.fill.notes) { std.sys.Stdio.eprintln(note) }
+        // As long as votes are not run no bank hash is the chain's.
+        l.pending_divergence_logs = []
+        if l.fill.begun != begun { fail NoReplay { why: "the accounts and the blocks do not fit together" } }
+        if l.fill.base > 0 && l.fill.newest > l.fill.base { fail NoReplay { why: "the accounts were those of slot ${l.fill.base}, and now they are those of ${l.fill.newest}: that server has to stand still" } }
+        if l.bank.store.nearly_full() || l.bank.store.swept > 0 { fail NoReplay { why: "the store is full with ${l.bank.store.len()} accounts and ${l.bank.store.weight / 1_048_576} MB of data" } }
+        if l.count.blocks >= told + REPLAY_TELL {
+            told = l.count.blocks
+            std.sys.Stdio.eprintln(l.replay_told(feed, now - start))
+        }
+        if running && feed.over() && line.len() + l.fill.parcels.len() == 0 { return }
+        let here = (l.fill.at, feed.last, l.fill.read)
+        if here != mark { mark = here; mark_at = now } else if now > mark_at + REPLAY_STUCK_NS {
+            fail NoReplay { why: "nothing has gone on for two minutes behind slot ${l.fill.at}: ${if feed.lacks == "" { "a server does not answer" } else { feed.lacks }}" }
+        }
+        if idle && !l.fill_busy() && !l.stopping { l.stopping = (try std.sys.Signals.wait(stop, .Some(1_000_000))) is .Ok(.Some(_)) }
+    }
+    std.sys.Stdio.eprintln("replay: asked to stop")
+}
+
+/// Whether the next blocks may bring the store to where it forgets what nobody has used for a while.
+priv fn Store.nearly_full(s: Store) -> bool { s.len() + s.full / 50 >= s.full || s.weight + s.heavy / 50 >= s.heavy }
+
+/// How far it is.
+priv fn Live.replay_told(l: Live, feed: Feed, spent_ns: u64) -> str {
+    let left = less(feed.tip, feed.end)
+    "replay: slot ${l.fill.at} at ${moment(l.market.now)}, ${left - less(left, l.fill.at)} slots to go; ${l.count.blocks} blocks in ${spent_ns / 1_000_000_000} s, ${l.count.all_ns / std.num.max(l.count.blocks, 1) / 1_000_000} ms each; ${l.market.trades} trades, ${l.bank.store.len()} accounts, ${l.bank.store.weight / 1_048_576} MB; ${l.fill.unknown} transactions unknown"
+}
+
+/// Looks into the first blocks for what a SOL costs. The market only knows what it cost before the hole, and nothing may be reckoned with that.
+priv fn Live.hear_sol(mut l: Live, line: [Vec<u8>]) {
+    let (now, before) = (l.market.now, l.market.sol_at)
+    for i in 0..line.len() {
+        if l.market.sol_at != before { break }
+        l.market.now = std.bytes.load_u64_le(line[i], 17) / 1000
+        l.market.forget_sol()
+        let at = FRAME_HEAD
+        while next_tx(line[i], mut at) is .Some((from, to)) {
+            let raw: [u8] = line[i].view_of()[from..to]
+            if read_transaction(raw) is .Some(t) { if t.keys.len() > 0 { l.market.price_sol(t.keys[0], raw) } }
+        }
+    }
+    l.market.now = now
+}
+
+/// Looks for the coins of pump.fun that a block trades and that the market does not have: those that were made while nobody was watching. The live
+/// engine looks for one when it is traded, and the first trades are lost. Here there is time to do it before.
+priv fn Live.look_ahead(mut l: Live, frame: [u8]) {
+    let at = FRAME_HEAD
+    while next_tx(frame, mut at) is .Some((from, to)) {
+        let .Some(t) = read_transaction(frame[from..to]) else { continue }
+        if !holds(t.keys, PUMP) && !holds(t.keys, POOLS) { continue }
+        for one in t.keys { if one.pumps() { l.wish_for(one) } }
+    }
+}
+
+/// Every block since `at` has run here, so nobody has traded a coin without us after that. One that came back only when it was traded again had been
+/// left alone in between.
+fn Market.cut_holes(mut m: Market, at: u64) {
+    for i in 0..m.coins.len() {
+        for j in 0..m.coins[i].holes.len() {
+            if m.coins[i].holes[j].from.to_u64() < at && m.coins[i].holes[j].to.to_u64() > at { m.coins[i].holes[j].to = at.to_u32() }
+        }
+    }
+}
+
+/// For the log: how many coins have a hole that ends at `to`, and how many another one since `from`.
+priv fn Market.holes_text(m: Market, from: u64, to: u64) -> str {
+    let (known, others, first, followed) = (0u64, 0u64, to, 0u64)
+    for i in 0..m.coins.len() {
+        if m.coins[i].followed { followed += 1 }
+        for hole in m.coins[i].holes {
+            if hole.to.to_u64() == to { known += 1; first = less(first, hole.from.to_u64()) } else if hole.to.to_u64() > from { others += 1 }
+        }
+    }
+    "$followed of ${m.coins.len()} coins followed, $known holes that end at ${moment(to)}, the longest begins at ${moment(first)}, and $others others"
+}
+
+/// Writes the market to a file that is not there yet, and sees that it can be read.
+priv fn Live.replay_saved(l: Live, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { NoReplay, std.sys.IoError } {
+    let nobody: Option<FileMark> = .None
+    if put_market(path, l.market.snapshot(), mut nobody)? is .Some(why) { fail NoReplay { why: "$path: $why" } }
+    let bytes = std.sys.Fs.read_regular_bounded(path, l.scale.save_read_max)?
+    let .Some(back) = Market.restore_with(bytes, l.market.secret, l.scale) else { fail NoReplay { why: "$path cannot be read again" } }
+    if back.slot != l.market.slot || back.trades != l.market.trades || back.coins.len() != l.market.coins.len() { fail NoReplay { why: "$path does not hold what was written" } }
+    std.sys.Stdio.eprintln("replay: $path has ${back.coins.len()} coins and ${back.trades} trades in ${bytes.len()} bytes, up to slot ${back.slot} at ${moment(back.now)}")
+}

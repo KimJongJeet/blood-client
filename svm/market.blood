@@ -356,7 +356,9 @@ pub fn Market.add(mut m: Market, move c: Coin) {
         place = 0
         let quiet = std.u64.MAX
         for i in 0..m.coins.len() {
-            if m.coins[i].heard < quiet && m.coins[i].made + COIN_YOUNG < m.now { quiet = m.coins[i].heard; place = i }
+            // Of one that we have met since, nobody has told us when it was traded last.
+            let last = if m.coins[i].heard > 0 { m.coins[i].heard } else { m.coins[i].known_at }
+            if last < quiet && m.coins[i].made + COIN_YOUNG < m.now { quiet = last; place = i }
         }
         let _ = m.index.remove(m.coins[place].mint)
         if m.coins[place].curve != SYSTEM { let _ = m.spots.remove(m.coins[place].curve) }

@@ -145,7 +145,12 @@ pub fn clerk_resolve_url(configured_url: str, state_url_env: Option<str>) -> Opt
 /// Hires a clerk who reads accounts ONLY from local `blood-state` (`STATE_URL` or local loopback `url`),
 /// with bounded channel capacity `depth`. Non-local URLs are refused cleanly with zero outbound calls.
 pub fn hire_with(url: str, depth: u64) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Env } fails { std.sys.IoError } {
-    let resolved = clerk_resolve_url(url, std.sys.Env.var_non_empty("STATE_URL")) ?? ""
+    hire_at(clerk_resolve_url(url, std.sys.Env.var_non_empty("STATE_URL")) ?? "", depth)?
+}
+
+/// The same for the server at `url` and no other one, whatever `STATE_URL` says.
+pub fn hire_at(url: str, depth: u64) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+    let resolved = clerk_resolve_url(url, .None) ?? ""
     let idle = resolved == ""
     let cap = std.num.max(depth, 2)
     let asks = std.sync.Channel.new<Ask>(cap)

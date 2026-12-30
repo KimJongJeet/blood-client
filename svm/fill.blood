@@ -89,6 +89,8 @@ priv struct Taint { key: Key, times: u64 }
 
 pub struct Fill {
     phase: FillPhase = .Off
+    /// The server stands still at `base`, and the blocks come from somebody else (`replay.blood`). It never tells again what has become of an account.
+    frozen: bool = false
     /// What is read before anything runs: programs, their settings, and what the chain says about itself.
     start: Vec<Key> = []
     /// The blocks that have not been run, the oldest first, and the slot of the last one that was.
@@ -458,7 +460,7 @@ priv fn Live.ask_start(mut l: Live) {
 }
 
 /// The coins that have a price before the first block runs: those that were traded last, and those that were traded most. All others come afterwards.
-priv fn Live.first_coins(l: Live) -> Vec<u64> {
+fn Live.first_coins(l: Live) -> Vec<u64> {
     let late: Vec<(u64, u64)> = []
     let busy: Vec<(u64, u64)> = []
     for i in 0..l.market.coins.len() {
@@ -469,6 +471,8 @@ priv fn Live.first_coins(l: Live) -> Vec<u64> {
     late.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
     busy.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
     let out: Vec<u64> = []
+    // From a server that stands still nobody can learn afterwards how a coin stood in the meantime.
+    if l.fill.frozen { for one in late { out.push(one.1) }; return out }
     for i in 0..less(late.len(), FILL_FIRST) { out.push(busy[i].1); out.push(late[i].1) }
     out
 }
@@ -762,7 +766,7 @@ priv fn Live.go(mut l: Live) {
 }
 
 /// Whether the state server has left us without an answer for a while.
-priv fn Fill.mute(f: Fill) -> bool { f.road.len() + f.out.len() > 0 && std.perf.now_ns() > f.spoke + FILL_MUTE_NS }
+priv fn Fill.mute(f: Fill) -> bool { !f.frozen && f.road.len() + f.out.len() > 0 && std.perf.now_ns() > f.spoke + FILL_MUTE_NS }
 
 /// Runs the blocks at the front of the line for which everything is there.
 priv fn Live.run_parcels(mut l: Live) {
@@ -1003,7 +1007,8 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     l.bank.generous = !sure
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
     l.bank.generous = true
-    let known = sure && !outcome_is_unknown(o) && !o.never_ran()
+    // Where nobody ever tells what has become of an account in doubt, what we have made of it is the best there is, and the doubt does not spread.
+    let known = (sure || l.fill.frozen && !blind) && !outcome_is_unknown(o) && !o.never_ran()
     if sure && !known { l.told_odd(keys, seal, o) }
     if sure && o.unpaid() && l.bank.store.sure(keys[0]) {
         // Whoever makes a block need not have looked whether there is somebody to pay for each transaction. One without does nothing, and costs nothing.
@@ -1016,7 +1021,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if known && o.refusal is .Some { stats.failed += 1 }
     l.wrote(t, keys, writes, o.refusal is .None, known)
     if l.fill.deaf { return }
-    if !known { l.hold_off(keys, writes) }
+    if !known && !l.fill.frozen { l.hold_off(keys, writes) }
     if o.refusal is .Some { return }
     l.count.passed += 1
     if o.doubt { l.count.doubted += 1 }
