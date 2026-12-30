@@ -916,12 +916,14 @@ fn a_window_is_judged_when_its_last_exact_slot_is_there() {
     assert!([101, 102, 103].iter().all(|slot| db.effects(*slot).unwrap().is_some()));
 }
 
-/// Answers like the engine's side of the node, out of `blocks`, and writes down what it is asked.
-async fn node(blocks: Arc<Lock<BTreeMap<u64, Vec<u8>>>>, asked: Arc<Lock<Vec<u64>>>) -> String {
+/// Answers like the engine's side of the node, out of `blocks`, and writes down what it is asked. The first question for
+/// what comes behind `early` comes too early.
+async fn node(blocks: Arc<Lock<BTreeMap<u64, Vec<u8>>>>, asked: Arc<Lock<Vec<u64>>>, early: u64) -> String {
     let answer = move |Path(after): Path<u64>| async move {
+        let is_early = after == early && !asked.lock().contains(&after);
         asked.lock().push(after);
         let next = blocks.lock().range(after + 1..).next().map(|(_, raw)| raw.clone());
-        next.ok_or(StatusCode::NOT_FOUND)
+        next.filter(|_| !is_early).ok_or(StatusCode::NOT_FOUND)
     };
     let router = axum::Router::new().route("/market/results/:after", axum::routing::get(answer));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -935,7 +937,7 @@ async fn the_engine_is_asked_for_every_block() {
     let raw = |slot: u64| frame(1, [slot, slot - 1], blockhash(slot), &[]);
     let told = Arc::new(Lock::new(BTreeMap::from([99, 101, 102, 104].map(|slot| (slot, raw(slot))))));
     let asked = Arc::new(Lock::default());
-    let url = node(Arc::clone(&told), Arc::clone(&asked)).await;
+    let url = node(Arc::clone(&told), Arc::clone(&asked), 0).await;
     let (_dir, db) = store();
     let (db, waiting, stop) = (Arc::new(db), Arc::new(Waiting::default()), Arc::new(AtomicBool::new(false)));
     let asking = {
@@ -980,6 +982,29 @@ async fn the_engine_is_asked_for_every_block() {
     assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [104, 107, 2_103]);
     stop.store(true, Ordering::Release);
     asking.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_block_that_is_done_between_two_questions_is_not_left_out() {
+    let raw = |slot: u64| frame(1, [slot, slot - 1], blockhash(slot), &[]);
+    let told = Arc::new(Lock::new(BTreeMap::from([101, 102, 103].map(|slot| (slot, raw(slot))))));
+    let url = node(told, Arc::default(), 101).await;
+    let (_dir, db) = store();
+    let (db, waiting, stop) = (Arc::new(db), Arc::new(Waiting::default()), Arc::new(AtomicBool::new(false)));
+    let asking = {
+        let (waiting, stop) = (Arc::clone(&waiting), Arc::clone(&stop));
+        tokio::spawn(async move { keep_asking(&db, &url, &waiting, &stop).await })
+    };
+    // Behind 101 it asks for two at once. For the first one nothing is there yet, and the second one finds 103.
+    for _ in 0..1_000 {
+        if waiting.lock().contains_key(&103) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.store(true, Ordering::Release);
+    asking.await.unwrap();
+    assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [101, 102, 103]);
 }
 
 /// `TOLD_BLOCKS` is a file with blocks of the real engine: each one without the two slots ahead, behind its length.

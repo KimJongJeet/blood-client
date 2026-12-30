@@ -83,9 +83,12 @@ pub(super) async fn keep_asking(db: &StateDb, node_url: &str, waiting: &Waiting,
                 Err(err) => {
                     tracing::debug!(error = %format!("{err:#}"), "the engine does not tell what it saw");
                     pause = Some(NO_ANSWER);
-                    // Those behind it are asked for once more, so that none is left out.
-                    break;
                 }
+            }
+            if pause.is_some() {
+                // Those behind it are asked for once more, so that none is left out. The next block can have been done
+                // between two questions, and then only the later one has found something.
+                break;
             }
         }
         if let Some(pause) = pause {
