@@ -239,6 +239,19 @@ async fn a_quiet_download_leaves_room_on_the_line() {
     assert!(begun.elapsed() >= Duration::from_millis(290), "{:?}", begun.elapsed());
 }
 
+#[test]
+fn a_quiet_download_does_not_make_up_for_a_slow_time() {
+    let from = Instant::now();
+    let at = |seconds| from + Duration::from_secs(seconds);
+    let mut pace = Pace { per_second: 100, from, at: 5_000 };
+    assert_eq!(pace.ahead(at(1), 5_300), Duration::from_secs(2));
+    assert_eq!(pace.ahead(at(4), 5_300), Duration::ZERO);
+    // Then it comes fast again.
+    assert_eq!(pace.ahead(at(4), 5_900), Duration::from_secs(5));
+    assert_eq!(pace.ahead(at(20), 5_950), Duration::ZERO);
+    assert_eq!(pace.ahead(at(20), 6_150), Duration::from_secs(2));
+}
+
 #[tokio::test]
 async fn progress_is_noted_while_the_download_runs() {
     let peer = Peer::start(Archive::new(NAME, noise(30 << 20, 9))).await;

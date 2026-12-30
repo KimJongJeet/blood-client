@@ -228,6 +228,25 @@ impl Read for GrowingFile {
     }
 }
 
+/// Keeps a download from taking the whole line.
+struct Pace {
+    per_second: u64,
+    from: Instant,
+    at: u64,
+}
+
+impl Pace {
+    /// How long to wait at this place of the file. What was not used for more than a second is not made up for:
+    /// after a slow time the peer would have the whole line for minutes.
+    fn ahead(&mut self, now: Instant, at: u64) -> Duration {
+        let due = self.from + Duration::from_secs_f64((at - self.at) as f64 / self.per_second as f64);
+        if now.saturating_duration_since(due) > Duration::from_secs(1) {
+            (self.from, self.at) = (now, at);
+        }
+        due.saturating_duration_since(now)
+    }
+}
+
 /// Tells the system what becomes of a part of the file. It is only a hint, so nobody asks whether it worked.
 fn advise(file: &File, at: u64, len: u64, advice: libc::c_int) {
     // SAFETY: the call takes nothing but numbers.
@@ -576,8 +595,8 @@ impl Download {
 
         let mut body = answer.bytes_stream();
         let mut piece: Vec<u8> = Vec::with_capacity(PIECE);
-        let begun = (Instant::now(), at);
-        let mut window = begun;
+        let mut window = (Instant::now(), at);
+        let mut pace = self.pace.map(|per_second| Pace { per_second, from: Instant::now(), at });
         let step = loop {
             let mut chunk = match timeout(stall, body.next()).await {
                 Ok(Some(Ok(chunk))) => chunk,
@@ -611,11 +630,9 @@ impl Download {
                 }
                 window = (Instant::now(), at);
             }
-            if let Some(pace) = self.pace {
-                let due = Duration::from_secs_f64((at - begun.1) as f64 / pace as f64);
-                if let Some(early) = due.checked_sub(begun.0.elapsed()) {
-                    sleep(early).await;
-                }
+            let early = pace.as_mut().map_or(Duration::ZERO, |pace| pace.ahead(Instant::now(), at));
+            if !early.is_zero() {
+                sleep(early).await;
             }
         };
         if !piece.is_empty() {

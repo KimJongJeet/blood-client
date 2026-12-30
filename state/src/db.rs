@@ -6509,6 +6509,20 @@ mod tests {
     }
 
     #[test]
+    fn who_reads_begins_again_when_rows_have_come_in_at_the_same_exact_slot() {
+        let (_dir, db, full) = crate::exact_tests::over_a_gap();
+        let rounds = std::cell::Cell::new(0);
+        let in_doubt = db.in_one_view(|view| {
+            rounds.set(rounds.get() + 1);
+            if rounds.get() == 1 {
+                db.settle_doubts(&full).unwrap();
+            }
+            view.lost.len()
+        });
+        assert_eq!((in_doubt, rounds.get()), (0, 2));
+    }
+
+    #[test]
     fn accounts_and_owner_tokens_prevent_ghosts_on_reassign_and_close() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 64).unwrap();

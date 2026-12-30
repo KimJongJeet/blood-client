@@ -658,7 +658,7 @@ fn a_new_base_leaves_only_those_in_doubt_that_the_blocks_in_between_have_touched
 
 /// The newest layer begins at 202, none leads there from 200, and the blocks in between have touched A, B, C and D.
 /// Besides, what the full snapshot of 202 has of them.
-fn over_a_gap() -> (TempDir, StateDb, Layer) {
+pub(crate) fn over_a_gap() -> (TempDir, StateDb, Layer) {
     let (dir, db) = with_full(&[(A, 1), (B, 2)]);
     db.set_snapshot_ready(100).unwrap();
     db.apply_layer(layer(100, 200, &[(C, token([5; 32], [6; 32], 30))]), false).unwrap();

@@ -76,10 +76,6 @@ const ROOM_FOR_LOAD: u64 = 45;
 /// So much must stay free on the disk of the store besides.
 const SPARE_ROOM: u64 = 50 << 30;
 
-/// Bytes per second at most of an archive that is only read for accounts in doubt. The line has 1 GBit/s, and the
-/// blocks and the layers of the peers come in over it at the same time.
-const QUIET_PACE: u64 = 64 << 20;
-
 /// Minimum progress update interval to keep `RwLock` contention negligible.
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -257,6 +253,9 @@ struct Times {
     guard: Duration,
     /// Accounts that are in doubt for so long are looked up in a full snapshot. Mostly the next layers settle them.
     doubt: Duration,
+    /// Bytes per second of that snapshot at most. The line has 1 GBit/s, and the blocks and the layers of the peers
+    /// come in over it at the same time.
+    quiet_pace: u64,
 }
 
 impl Times {
@@ -277,6 +276,7 @@ impl Default for Times {
             forgive: Duration::from_secs(3600),
             guard: Duration::from_secs(30),
             doubt: Duration::from_secs(300),
+            quiet_pace: 64 << 20,
         }
     }
 }
@@ -957,7 +957,7 @@ impl Bootstrap {
         let download = fetch::Download {
             client: self.stream_client.clone(),
             patience: self.times.patience.clone(),
-            pace: (purpose == Purpose::Settle).then_some(QUIET_PACE),
+            pace: (purpose == Purpose::Settle).then_some(self.times.quiet_pace),
         };
         let this = Arc::clone(self);
         let (peer, name) = (offer.peer.clone(), offer.name.clone());
@@ -3598,6 +3598,7 @@ mod tests {
             forgive: Duration::from_secs(3600),
             guard: Duration::from_millis(5),
             doubt: Duration::from_millis(50),
+            quiet_pace: 20_000_000,
         }
     }
 
@@ -4048,9 +4049,13 @@ mod tests {
     async fn accounts_that_stay_in_doubt_are_looked_up_in_the_full_snapshot_of_the_newest_layers() {
         let (bench, peer, next) = in_doubt_after_a_gap().await;
         peer.archive.trouble([Trouble::BreakAfter(700_000)]);
+        let begun = Instant::now();
         let running = bench.start();
         until_nothing_is_in_doubt(&bench).await;
         assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (next + 100, Some(6)));
+        // Never the whole line.
+        let size = peer.archive.bytes.lock().unwrap().len();
+        assert!(begun.elapsed().as_secs_f64() > size as f64 / quick_times().quiet_pace as f64);
         // All of that beside a state that has stayed what it was.
         assert_eq!((bench.db.full_slot(), bench.db.snapshot_slot()), (SLOT, SLOT));
         let seen = peer.archive.seen();
@@ -4103,6 +4108,7 @@ mod tests {
         let requests = peer.archive.seen().len();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(peer.archive.seen().len(), requests);
+        assert!(peer.archive.sent.load(Ordering::Relaxed) < peer.archive.bytes.lock().unwrap().len() as u64);
         assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (next + 200, Some(7)));
         running.abort();
     }

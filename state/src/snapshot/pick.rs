@@ -262,7 +262,7 @@ mod tests {
         println!("{} accounts are wanted, half of them do not exist", wanted.len());
 
         let started = std::time::Instant::now();
-        let file = std::fs::File::open(&path).unwrap();
+        let file = crate::db::fastload::ArchiveFile::open(path.as_ref()).unwrap();
         let found = pick(file, slot, &wanted, &|| true).unwrap();
         println!("read in {:?}", started.elapsed());
         assert_eq!(found.len(), wanted.len());
