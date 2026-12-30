@@ -755,6 +755,78 @@ test "a replay ends when it has caught up, and one that stays writes the market 
     }
 }
 
+/// The whole command, from the market in a folder to the file `to`, where one server has all that it needs. Answers why it has failed.
+priv fn replayed(world: Store, blocks: [Vec<u8>], folder: str, to: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup } fails { std.sys.IoError } {
+    std.sys.Fs.write("$folder/list", std.bytes.of_str("${CLOCK.text()}\n${RENT.text()}\n${BLOCKHASHES.text()}\n"))?
+    let stop = std.sys.Signals.open([std.sys.Signal.Usr1])?
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let last = slot_of(blocks[blocks.len() - 1])
+    let (booth, url) = open_booth(world, blocks, (last, last), to, 0)?
+    let why = try { replay_file(ReplayWay { from: "$folder/market.bin", to: to.clone(), accounts: url.clone(), blocks: url.clone(), list: "$folder/list", patience_ns: 20_000_000_000 }, Scale.standard(), stop)?; "" } catch { NoReplay { why } => why, _ => "something else" }
+    close_booth(move booth, url)
+    why
+}
+
+test "a coin that lies on the disk comes back in a replay when somebody trades it, and the others stay there" {
+    let blocks: Vec<Vec<u8>> = [filled(10_000, 9_999, []), filled(10_001, 10_000, [pricing(120, STILL_AT)])]
+    for slot in 10_002u64..10_151 {
+        let txs: Vec<Vec<u8>> = []
+        if slot == 10_005 { txs.push(swapping(true, 5 * SOL, 20_000_000_000)) }
+        blocks.push(filled(slot, slot - 1, txs))
+    }
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let world = world_then()?
+        let spot = cold_spot("replay")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let (path, new) = ("$spot/market.bin", "$spot/new.bin")
+        let quiet = synth_key(7, 0xc0)
+        {
+            // Nobody has traded any of the three coins for more than a day, and one of two wallets has got its first SOL so long ago that it is there too.
+            let l = woken(market_before())
+            let files = cold_begin(spot, mut l)?
+            defer { files.close() }
+            assert cold_coin_of(mut l, 7, who(2)) == quiet
+            l.market.funders.cap = 1
+            for one in [who(61), who(62)] { l.market.fund(one, who(60), SOL, 1, 1) }
+            for i in 0..l.market.coins.len() { l.market.coins[i].made = 0; l.market.coins[i].asked = 0; l.market.coins[i].heard = l.market.now - COLD_AFTER }
+            l.market.chill()
+            files.flush(mut l.market)?
+            assert l.market.coins.len() == 0 && l.market.cold.len() == 3 && l.market.cold.funders == 1
+            std.sys.Fs.write(path, l.market.snapshot())?
+        }
+        assert replayed(world.store, blocks, spot, new)? == ""
+        // The new market is whole with the folder as it was: it names one file there, and the engine that reads it begins the second one.
+        let l = calm_live()
+        assert l.load_files(new) is .Some
+        let .Some(files) = l.open_cold(new) else { assert false; return }
+        defer { files.close() }
+        assert l.market.trades == 4 && l.market.count() == 3 && l.market.cold.funders == 1 && l.market.cold.files.len() == 2 && l.market.find(quiet) is .None
+        let .Some(place) = l.market.find(who(50)) else { assert false; return }
+        assert l.market.coins[place].traded == 2 && l.market.coins[place].trades.len() == 2 && l.market.coins[place].heard == STILL_AT + 5
+        for one in [who(1), quiet] {
+            let .Some(at) = l.market.place_of(one) else { assert false; return }
+            assert l.market.coins[at].traded == 1
+        }
+        assert l.market.cold.lost == 0
+        // Whoever only reads them does not take a second first SOL for the first one either.
+        let m = calm_live()
+        assert m.load_files(path) is .Some
+        let notes: Vec<str> = []
+        let maps = ColdMaps.open(path, mut m.market, mut notes)
+        defer { maps.close() }
+        for one in [who(61), who(62), who(63)] { m.market.fund(one, who(64), SOL, 9, 9) }
+        assert notes.len() == 0 && m.market.funded() == 3
+        for (one, from) in [(who(61), who(60)), (who(62), who(60)), (who(63), who(64))] {
+            let .Some(e) = m.market.funder_of(one) else { assert false; return }
+            assert e.funder == from
+        }
+        // Without the folder nobody begins: the coins would be lost for good.
+        std.sys.Fs.rename("$spot/market.cold", "$spot/elsewhere")?
+        assert replayed(world.store, blocks, spot, "$spot/again.bin")?.contains("is missing")
+        assert !std.sys.Fs.exists("$spot/again.bin")?
+    }
+}
+
 test "a replay sees when nine tenths of the memory of its container are gone" {
     provide { std.sys.MemFs } {
         // On another machine nobody says how much there is.

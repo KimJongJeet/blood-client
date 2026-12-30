@@ -743,10 +743,8 @@ fn Cold.funder(c: Cold, number: u64) -> Option<(FunderEntry, u64)> {
 
 /// Writes down who gave a wallet its first SOL. The first one counts, however long ago that was.
 pub fn Market.fund(mut m: Market, wallet: Key, funder: Key, lamports: u64, at: u32, slot: u64) {
-    if m.cold.own {
-        if m.funders.index.contains(wallet) || m.cold.got.get(wallet) is .Some(_) { return }
-        if m.funders.ring.len() >= m.funders.cap { m.cold.keep_funder(m.funders.ring[m.funders.cursor % m.funders.cap]) }
-    }
+    if m.funders.index.contains(wallet) || m.cold.got.get(wallet) is .Some(_) { return }
+    if m.cold.own && m.funders.ring.len() >= m.funders.cap { m.cold.keep_funder(m.funders.ring[m.funders.cursor % m.funders.cap]) }
     m.funders.record(wallet, funder, lamports, at, slot)
 }
 
@@ -869,15 +867,7 @@ pub fn ColdFiles.open(path: str, now: u64, mut m: Market, mut notes: Vec<str>) -
         .Err(why) => { std.sys.Fs.close_quiet(move coins); std.sys.Fs.close_quiet(move lines); fail why },
     }
     let files = ColdFiles { folder, coins: move coins, lines: move lines, funders: move funders, maps: [] }
-    for i in 0..m.cold.files.len() {
-        match (try files.learn(i, mut m)) {
-            .Ok(_) => {},
-            .Err(why) => notes.push("what lies in ${files.folder}/${m.cold.files[i].number} is missing: $why"),
-        }
-        // Whatever came of it, the numbers of the funders behind it do not change.
-        m.cold.funders = m.cold.files[i].first + m.cold.files[i].funders / COLD_FUNDER_BYTES
-    }
-    m.cold_learned()
+    m.learn_cold(files.folder, mut files.maps, mut notes)
     m.cold.files.push(ColdFile { number, first: m.cold.funders })
     m.cold.own = true
     m.part_funders()
@@ -888,9 +878,39 @@ pub fn ColdFiles.open(path: str, now: u64, mut m: Market, mut notes: Vec<str>) -
     files
 }
 
-/// Reads one of the older files.
-priv fn ColdFiles.learn(mut f: ColdFiles, i: u64, mut m: Market) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let name = "${f.folder}/${m.cold.files[i].number}"
+/// The maps of the files that a market names, for somebody who goes on with it in another place and puts nothing away.
+pub linear struct ColdMaps { maps: Vec<ColdMap> }
+
+/// Reads what the market that was loaded from the file at `path` has in the folder beside it. Its coins come back from there, and nothing is written there.
+/// The next file of this market goes on naming those files, so it belongs beside the same ones.
+pub fn ColdMaps.open(path: str, mut m: Market, mut notes: Vec<str>) -> ColdMaps needs { std.sys.Fs } {
+    let out = ColdMaps { maps: [] }
+    m.learn_cold(cold_folder(path), mut out.maps, mut notes)
+    out
+}
+
+/// The market cannot read its coins any more after that.
+pub fn ColdMaps.close(move c: ColdMaps) {
+    let ColdMaps { maps } = move c
+    for one in move maps { one.close() }
+}
+
+/// Reads all files that the market names.
+priv fn Market.learn_cold(mut m: Market, folder: str, mut maps: Vec<ColdMap>, mut notes: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..m.cold.files.len() {
+        match (try m.learn_file(folder, i, mut maps)) {
+            .Ok(_) => {},
+            .Err(why) => notes.push("what lies in $folder/${m.cold.files[i].number} is missing: $why"),
+        }
+        // Whatever came of it, the numbers of the funders behind it do not change.
+        m.cold.funders = m.cold.files[i].first + m.cold.files[i].funders / COLD_FUNDER_BYTES
+    }
+    m.cold_learned()
+}
+
+/// Reads one of them.
+priv fn Market.learn_file(mut m: Market, folder: str, i: u64, mut maps: Vec<ColdMap>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "$folder/${m.cold.files[i].number}"
     let (number, coins, lines, funders) = (m.cold.files[i].number, m.cold.files[i].coins, m.cold.files[i].lines, m.cold.files[i].funders)
     if funders > 0 {
         let fd = std.sys.Fs.open("$name.funders", .ReadWrite)?
@@ -898,7 +918,7 @@ priv fn ColdFiles.learn(mut f: ColdFiles, i: u64, mut m: Market) needs { std.sys
         m.cold.learn_funders(std.sys.Fs.read_exact_at(fd, 0, funders)?)
         let map = std.sys.mmap_shm_rw_fd(fd)?
         m.cold.files[i].funder_map = .Some(map.handle())
-        f.maps.push(ColdMap { number, funders: true, map: move map })
+        maps.push(ColdMap { number, funders: true, map: move map })
     }
     if coins > 0 {
         let fd = std.sys.Fs.open("$name.coins", .ReadWrite)?
@@ -906,7 +926,7 @@ priv fn ColdFiles.learn(mut f: ColdFiles, i: u64, mut m: Market) needs { std.sys
         if std.sys.Fs.size(fd)? < coins { fail std.sys.io(.UnexpectedEof, "$name.coins") }
         let map = std.sys.mmap_shm_rw_fd(fd)?
         m.cold.files[i].coin_map = .Some(map.handle())
-        f.maps.push(ColdMap { number, funders: false, map: move map })
+        maps.push(ColdMap { number, funders: false, map: move map })
     }
     if lines > 0 {
         let fd = std.sys.Fs.open("$name.lines", .Read)?

@@ -286,8 +286,13 @@ fn replay_file(way: ReplayWay, move scale: Scale, stop: std.sys.SignalWatcher) n
     let l = Live.new(std.sys.Fs.read(way.list)?, std.crypto.SipKey.from_bytes(secret))?
     l.apply_scale(move scale)
     if !l.load_market(std.sys.Fs.read_regular_bounded(from, l.scale.save_read_max)?) { fail NoReplay { why: "$from holds no market that this engine can read" } }
+    // What nobody had traded for long lies in the folder beside that file, and comes back from there. The new file goes on naming what is in it.
+    let notes: Vec<str> = []
+    let far = ColdMaps.open(from, mut l.market, mut notes)
+    defer { far.close() }
+    if notes.len() > 0 { fail NoReplay { why: notes[0].clone() } }
     let (was_at, was_slot, was_trades, was_made) = (l.market.now, l.market.slot, l.market.trades, l.market.made)
-    std.sys.Stdio.eprintln("replay: $from has ${l.market.coins.len()} coins and $was_trades trades, up to slot $was_slot at ${moment(was_at)}")
+    std.sys.Stdio.eprintln("replay: $from has ${l.market.count()} coins and $was_trades trades, up to slot $was_slot at ${moment(was_at)}")
 
     let side = hire_at(accounts, l.scale.clerk_line)?
     defer { side.dismiss() }
@@ -622,5 +627,5 @@ priv fn Live.replay_saved(mut l: Live, path: str, mut ours: Option<FileMark>, wa
     let bytes = std.sys.Fs.read_regular_bounded(path, l.scale.save_read_max)?
     let .Some(back) = Market.restore_with(bytes, l.market.secret, l.scale) else { fail NoReplay { why: "$path cannot be read again" } }
     if back.slot != l.market.slot || back.trades != l.market.trades || back.coins.len() != l.market.coins.len() { fail NoReplay { why: "$path does not hold what was written" } }
-    std.sys.Stdio.eprintln("replay: $path has ${back.coins.len()} coins and ${back.trades} trades in ${bytes.len()} bytes, up to slot ${back.slot} at ${moment(back.now)}")
+    std.sys.Stdio.eprintln("replay: $path has ${l.market.count()} coins and ${back.trades} trades in ${bytes.len()} bytes, up to slot ${back.slot} at ${moment(back.now)}")
 }
