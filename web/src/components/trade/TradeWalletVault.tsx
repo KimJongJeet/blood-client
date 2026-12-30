@@ -32,8 +32,7 @@ import { Drops, KEY, LIT } from "../swap/Key";
 import { CopyOut } from "../wallet/CopyOut";
 import { ALARM, BOX, HEAD, LETTERS, MAIN, SHORT, SIDE, SMALL, TEXT, WRONG } from "../wallet/look";
 
-const PASSCODE_LOSS_WARNING =
-  "A lost passcode cannot be recovered — save your backup before depositing.";
+const PASSCODE_LOSS_WARNING = "A lost passcode cannot be recovered. Save your backup before depositing.";
 
 type VaultMode = "default" | "create" | "import" | "switch";
 

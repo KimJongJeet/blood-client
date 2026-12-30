@@ -10,8 +10,6 @@ export const BACKED_UP_STORAGE_KEY = "blood.instantWallet.backedUp";
 
 export const PBKDF2_ITERATIONS = 210_000;
 export const MIN_PASSCODE_LENGTH = 6;
-export const UNRECOVERABLE_PASSCODE_WARNING =
-  "A lost passcode cannot be recovered — save your backup before depositing.";
 
 const SALT_BYTES = 16;
 const IV_BYTES = 12;

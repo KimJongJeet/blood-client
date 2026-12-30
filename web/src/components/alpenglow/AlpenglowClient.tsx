@@ -268,7 +268,7 @@ export function normalizeAlpenglowSnapshot(
 
           return {
             slot: s,
-            leader: asStr(r.leader ?? r.leader_pubkey ?? r.leaderPubkey) ?? "—",
+            leader: asStr(r.leader ?? r.leader_pubkey ?? r.leaderPubkey) ?? "-",
             turbineMs: round1(turbineMsRaw),
             rotorMs: round1(rotorMsRaw),
             rotor10DropMs: asNonNegNum(r.rotor10DropMs ?? r.rotor_10_drop_ms),

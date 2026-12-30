@@ -194,7 +194,7 @@ export function Head({
             <div className="flex h-[20px] min-w-0 items-center gap-1.5">
               <div className="flex min-w-0 items-baseline gap-1.5">
                 <h1
-                  title={showName ? `${symbol} — ${name}` : primary}
+                  title={showName ? `$${symbol.replace(/^\$/, "")}, ${name}` : primary}
                   className="max-w-[11ch] shrink-0 truncate font-display text-[18px] font-bold leading-none tracking-[-0.02em] text-bone sm:max-w-[14ch] sm:text-[19px]"
                 >
                   <Quiet>{primary}</Quiet>
