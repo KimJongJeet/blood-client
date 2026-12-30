@@ -10,9 +10,8 @@ export function SvmAndState() {
     <Chapter slug="svm-state">
       <Part id="tiers">
         <P>
-          Everything runs on one machine, in three programs, and none of them asks an outside service. What they know
-          comes from Solana&apos;s own network: the blocks as they are made, and the snapshots of all accounts that
-          validators hand out.
+          Three programs on one machine. All they know comes from Solana&apos;s own network: the blocks as they are made,
+          and the snapshots that validators hand out.
         </P>
         <Table
           label="The three programs"
@@ -28,7 +27,7 @@ export function SvmAndState() {
             [
               <C key="p">blood-svm</C>,
               "The accounts it works with, in memory",
-              "Runs transactions. Prices, candles, quotes and who paid whom come out of that. A transaction can be tried out here before it is sent. Written in Blood.",
+              "Runs every transaction but the votes. Prices, candles, quotes and who paid whom come out of that. A transaction can be tried out here before it is sent. Written in Blood.",
             ],
             [
               <C key="p">blood-state</C>,
@@ -72,8 +71,8 @@ export function SvmAndState() {
         </P>
         <Callout look="open" title="Not there yet">
           <p>
-            Running every transaction of the chain, votes included, and with it a bank hash of our own that matches the
-            chain&apos;s. Until then the outcome of a transaction is known only if it ran here.
+            Votes do not run here, so there is no bank hash of our own to hold against the chain&apos;s. Until then two
+            validators have to say the same about how a transaction ended.
           </p>
         </Callout>
       </Part>
@@ -105,16 +104,16 @@ export function SvmAndState() {
           ]}
         />
         <P>
-          An inverted number sorts the other way round. With the slot inverted, the newest transaction of an address
-          comes first, and the older ones follow row by row.
+          An inverted number sorts the other way round, so the newest transaction of an address comes first. Blocks,
+          transactions and their lists stay as long as the disk has room. Then the oldest go.
         </P>
         <Source name="addressKey" />
       </Part>
 
       <Part id="ingestion">
         <P>
-          A new validator does not start from the first block. It loads a snapshot: every account of the chain at one
-          slot, from a validator that is already running. We do the same.
+          A snapshot is every account of the chain at one slot. A new validator loads one from a validator that is
+          already running. We do the same.
         </P>
         <Table
           label="From a snapshot to every account"
@@ -154,9 +153,8 @@ export function SvmAndState() {
           ]}
         />
         <P>
-          The slot stands in every answer as <C>context.slot</C>. Whoever needs a newer one asks with{" "}
-          <C>minContextSlot</C> and gets the error until it is reached. The answers are described in{" "}
-          <A href="/docs/rpc-api">Blood RPC</A>.
+          The slot stands in every answer as <C>context.slot</C>. With <C>minContextSlot</C> an older one is an error.
+          All answers: <A href="/docs/rpc-api">Blood RPC</A>.
         </P>
       </Part>
     </Chapter>
