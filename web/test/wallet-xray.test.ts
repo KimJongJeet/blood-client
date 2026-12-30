@@ -58,6 +58,7 @@ const MEMO_V2_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const JITOSOL_MINT = "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn";
 const MINT_A = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const MINT_B = "BjdvnudrRnjvpiBEoG3uevey841WArmYy35rry3opump";
 const MINT_C = "CzLSujWBLFsSjncfkh59rUFqvafWcY5tzedWJSuypump";
@@ -758,11 +759,18 @@ test("parseStateAddressTokens parses SPL & Token-2022 entries, enriches SVM posi
           decimals: 6,
           program: "spl-token",
         },
-        // 7. Unpriced USDC (no position, not WSOL) with larger uiAmount (1000) than MINT_C (5)
+        // 7. A dollar is worth a dollar, without a position: 50 USDC = $50
         {
           pubkey: makeBase58Address(400),
           mint: USDC_MINT,
-          amount: "1000000000",
+          amount: "50000000",
+          program: SPL_TOKEN_PROGRAM,
+        },
+        // 8. Unpriced JitoSOL (known name, no price) with larger uiAmount (1000) than MINT_C (5)
+        {
+          pubkey: makeBase58Address(402),
+          mint: JITOSOL_MINT,
+          amount: "1000000000000",
           program: SPL_TOKEN_PROGRAM,
         },
         // Malformed entries safely skipped
@@ -779,12 +787,12 @@ test("parseStateAddressTokens parses SPL & Token-2022 entries, enriches SVM posi
   assert.equal(parsed.slot, 345_710_000);
   assert.equal(parsed.complete, true);
   assert.equal(parsed.emptyCount, 2);
-  assert.equal(parsed.tokens.length, 5);
+  assert.equal(parsed.tokens.length, 6);
 
-  // Order: valueUsd desc (WSOL $500 -> MINT_A $308.625 -> MINT_B $100), then unpriced uiAmount desc (USDC 1000 -> MINT_C 5)
+  // Order: valueUsd desc (WSOL $500 -> MINT_A $308.625 -> MINT_B $100 -> USDC $50), then unpriced uiAmount desc (JitoSOL 1000 -> MINT_C 5)
   assert.deepEqual(
     parsed.tokens.map((t) => t.mint),
-    [WSOL_MINT, MINT_A, MINT_B, USDC_MINT, MINT_C],
+    [WSOL_MINT, MINT_A, MINT_B, USDC_MINT, JITOSOL_MINT, MINT_C],
   );
 
   // #1 WSOL
@@ -814,19 +822,26 @@ test("parseStateAddressTokens parses SPL & Token-2022 entries, enriches SVM posi
   assert.equal(parsed.tokens[2]?.priceUsd, 0.0002);
   assert.equal(parsed.tokens[2]?.valueUsd, 100);
 
-  // #4 USDC (known NVMe mint metadata & default 6 decimals, unpriced -> valueUsd: null)
+  // #4 USDC (known NVMe mint metadata & default 6 decimals, a dollar each)
   assert.equal(parsed.tokens[3]?.symbol, "USDC");
   assert.equal(parsed.tokens[3]?.name, "USD Coin");
   assert.equal(parsed.tokens[3]?.decimals, 6);
-  assert.equal(parsed.tokens[3]?.uiAmountString, "1000");
-  assert.equal(parsed.tokens[3]?.valueUsd, null);
+  assert.equal(parsed.tokens[3]?.uiAmountString, "50");
+  assert.equal(parsed.tokens[3]?.priceUsd, 1);
+  assert.equal(parsed.tokens[3]?.valueUsd, 50);
 
-  // #5 Unknown Token-2022 by program pubkey
-  assert.equal(parsed.tokens[4]?.program, "token-2022");
-  assert.equal(parsed.tokens[4]?.symbol, null);
-  assert.equal(parsed.tokens[4]?.name, null);
-  assert.equal(parsed.tokens[4]?.uiAmountString, "5");
+  // #5 JitoSOL (known NVMe mint metadata, unpriced -> valueUsd: null)
+  assert.equal(parsed.tokens[4]?.symbol, "JitoSOL");
+  assert.equal(parsed.tokens[4]?.decimals, 9);
+  assert.equal(parsed.tokens[4]?.uiAmountString, "1000");
   assert.equal(parsed.tokens[4]?.valueUsd, null);
+
+  // #6 Unknown Token-2022 by program pubkey
+  assert.equal(parsed.tokens[5]?.program, "token-2022");
+  assert.equal(parsed.tokens[5]?.symbol, null);
+  assert.equal(parsed.tokens[5]?.name, null);
+  assert.equal(parsed.tokens[5]?.uiAmountString, "5");
+  assert.equal(parsed.tokens[5]?.valueUsd, null);
 
   // Exact uint64 formatting for sub-1 amounts and decimals = 0
   const precisionCheck = parseStateAddressTokens({

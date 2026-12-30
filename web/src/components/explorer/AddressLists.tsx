@@ -12,7 +12,7 @@ import { age, amount, dollars } from "@/lib/money";
 import { More, Row, TxRow } from "./Rows";
 
 const ROWS = 10;
-const LINE = "flex h-[63px] items-center gap-4 text-[17px] transition-colors hover:text-accent";
+const LINE = "flex h-[63px] items-center gap-3 text-[17px] sm:gap-4 transition-colors hover:text-accent";
 const CODE = "font-mono text-[15px] text-white/60";
 
 type Tab = { id: string; name: string; many: number; row: (i: number) => ReactNode };
@@ -75,8 +75,8 @@ const Coin = ({ coin, at }: { coin: ExplorerNvmeToken; at: number }) => (
       <Face mint={coin.mint} className="size-10 rounded-[9px]" />
       <span className="min-w-0 flex-1 truncate font-semibold">{coinName(coin) ?? "SOL"}</span>
       <span className={`${CODE} w-[178px] max-md:hidden`}>{short(coin.pubkey, 8)}</span>
-      <span className="w-[130px] text-right tabular-nums text-white/75">{amount(coin.uiAmount)}</span>
-      <span className="figures w-[96px] text-right text-[19px]">{coin.valueUsd === null ? "" : dollars(coin.valueUsd)}</span>
+      <span className="text-right tabular-nums text-white/75 sm:w-[130px]">{amount(coin.uiAmount)}</span>
+      <span className="figures w-[74px] text-right text-[19px] sm:w-[96px]">{coin.valueUsd === null ? "" : dollars(coin.valueUsd)}</span>
     </Link>
   </Row>
 );

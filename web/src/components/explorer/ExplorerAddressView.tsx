@@ -61,7 +61,7 @@ export function ExplorerAddressView({ address }: { address: string }) {
         ))}
       </div>
 
-      {!gone && data?.kind !== "program" && <Figures items={data ? figures(data) : ["worth", "SOL", "coins", "trades"].map((label) => ["…", label])} />}
+      {!gone && data?.kind !== "program" && <Figures items={data ? figures(data) : ["SOL", "coins", "trades"].map((label) => ["…", label])} />}
       {data?.maskEvents.map(({ real, decoy, maskKind, count: times }) => <Mask key={`${real} ${decoy} ${maskKind}`} real={real} decoy={decoy} maskKind={maskKind} times={times} />)}
       <Facts items={[["Address", <Hash key="a" value={address} />], ...(data ? facts(data) : [])]} />
       {!gone && <AddressLists data={data} />}
@@ -86,15 +86,14 @@ function Track({ address, name }: { address: string; name?: string }) {
   );
 }
 
-/** The four numbers that say the most about this kind of address. */
+/** The numbers that say the most about this kind of address. What it is worth stands above them. */
 function figures(data: ExplorerAddressData): [ReactNode, string][] {
   const { kind, mintInfo: coin, solBalance, nvmeTokens, nvmeTokensComplete, stats } = data;
   const known = (all: [ReactNode, string][]) => all.filter(([value]) => value !== null && value !== undefined);
   if (kind === "mint") return known([[coin?.mcapUsd ? dollars(coin.mcapUsd) : null, "market cap"], [coin?.priceUsd ? <span key="p" className="max-sm:text-[23px]">{price(coin.priceUsd)}</span> : null, "a coin"], [coin?.holders ? count(coin.holders) : null, "holders"], [coin?.supply ? amount(coin.supply) : null, "coins"]]);
-  if (kind === "pool" && nvmeTokens?.length) return [[dollars(worth(data)), "worth"], ...nvmeTokens.slice(0, 3).map((one): [ReactNode, string] => [amount(one.uiAmount), coinName(one) ?? "SOL"])];
-  const [all, gain, trades] = [worth(data), won(data), stats.buys + stats.sells];
+  if (kind === "pool" && nvmeTokens?.length) return nvmeTokens.slice(0, 3).map((one) => [amount(one.uiAmount), coinName(one) ?? "SOL"]);
+  const [gain, trades] = [won(data), stats.buys + stats.sells];
   return known([
-    [dollars(all), "worth"],
     [solBalance === null ? null : sol(solBalance), "SOL"],
     [`${count(nvmeTokens?.length ?? stats.holdingsCount)}${nvmeTokensComplete === false ? "+" : ""}`, "coins"],
     gain === null ? [trades ? count(trades) : null, "trades"] : [<span key="g" className={gain < 0 ? "text-down" : "text-up"}>{dollars(Math.abs(gain))}</span>, gain < 0 ? "lost" : "won"],
@@ -102,7 +101,7 @@ function figures(data: ExplorerAddressData): [ReactNode, string][] {
 }
 
 /** Everything that proves that it is real. */
-function facts({ kind, account, mintInfo: coin, fundingChain, maker, terminals, dataSource, traced }: ExplorerAddressData): [string, ReactNode][] {
+function facts({ kind, account, mintInfo: coin, fundingChain, maker, terminals }: ExplorerAddressData): [string, ReactNode][] {
   const safety = coin?.safety;
   const risks = safety && [safety.permanentDelegate && "a permanent delegate", safety.transferHook && "a transfer hook", safety.defaultFrozen && "accounts that start frozen", safety.closeAuthority && "a close authority"].filter(Boolean).join(", ");
   return [
@@ -130,9 +129,8 @@ function facts({ kind, account, mintInfo: coin, fundingChain, maker, terminals, 
     )],
     ["Coins launched", maker && maker.made > 0 && `${count(maker.made)}${maker.bonded ? `, ${count(maker.bonded)} of them graduated` : ""}`],
     ["Trades with", terminals.length > 0 && <span className="flex flex-wrap gap-x-6 gap-y-1">{terminals.map(({ code, count: times }) => <span key={code} className="inline-flex items-center gap-2"><Glyph code={code} /> {terminalMeta(code)?.name ?? "Something else"} <span className="text-white/65">{count(times)}</span></span>)}</span>],
-    ["Owner program", account && <Hash value={account.owner} href={at(account.owner)} note={account.ownerName} />],
+    ["Owner program", account && kind !== "wallet" && <Hash value={account.owner} href={at(account.owner)} note={account.ownerName} />],
     ["Balance", account && `${count(account.lamports)} lamports`],
     ["Data", account && kind !== "wallet" && `${count(account.dataLen)} bytes${account.executable ? ", executable" : ""}`],
-    ["Read from", dataSource === "blood-svm" ? "Our own SVM" : dataSource && (traced === false || dataSource === "blood-state") ? "Our own copy of Solana's state" : "Our own copy of Solana's state, and our own SVM"],
   ];
 }

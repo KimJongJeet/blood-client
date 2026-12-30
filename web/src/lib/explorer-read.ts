@@ -2540,10 +2540,10 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
   };
 }
 
-const KNOWN_NVME_MINTS: ReadonlyMap<string, { symbol: string; name: string; decimals: number }> = new Map([
+const KNOWN_NVME_MINTS: ReadonlyMap<string, { symbol: string; name: string; decimals: number; price?: number }> = new Map([
   [WSOL_MINT, { symbol: "WSOL", name: "Wrapped SOL", decimals: 9 }],
-  ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", { symbol: "USDC", name: "USD Coin", decimals: 6 }],
-  ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", { symbol: "USDT", name: "Tether USD", decimals: 6 }],
+  ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", { symbol: "USDC", name: "USD Coin", decimals: 6, price: 1 }],
+  ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", { symbol: "USDT", name: "Tether USD", decimals: 6, price: 1 }],
   ["J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", { symbol: "JitoSOL", name: "Jito Staked SOL", decimals: 9 }],
   ["mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", { symbol: "mSOL", name: "Marinade Staked SOL", decimals: 9 }],
 ]);
@@ -2752,6 +2752,8 @@ export function parseStateAddressTokens(
       }
     } else if (mint === WSOL_MINT && validSolPrice !== null) {
       priceUsd = validSolPrice;
+    } else if (knownMint?.price) {
+      priceUsd = knownMint.price;
     }
 
     let valueUsd: number | null = null;
