@@ -159,7 +159,7 @@ Anybody can make the first deposit, not only whoever opened the pool. A client t
 
 ## Which tokens it takes
 
-| | |
+| Token program | Which mints |
 |---|---|
 | Token | Every mint |
 | Token-2022 | Mints with nothing on them but metadata and groups, extensions 18 to 23 |
@@ -174,7 +174,7 @@ A vault has to belong to the authority, must not be frozen, and must have no del
 
 Solana shows them in hex: `custom program error: 0xb` is number 11. The program writes no log lines of its own. A sum that overflows ends in `abort`.
 
-| | | |
+| Number | Error | When |
 |---|---|---|
 | 1 | BadInstruction | Another tag, another length, or more than 32 accounts |
 | 2 | MissingAccount | The list of accounts ends too early |
@@ -269,9 +269,8 @@ The formulas exist twice, in [`curve.blood`](../amm/curve.blood) and in [`curve.
 
 ## On mainnet
 
-| | |
-|---|---|
 | Address | `PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm` |
+|---|---|
 | Since | 28 December 2026, slot 486,746,498 |
 | Deployed bytecode | **AMM v1** (`16,496` bytes, built from commit `308533212e6e99e97e2d8a2c579562a3e53063c9`) |
 | sha256 (v1) | `2d8fd39d6eb755774ca98180323db0e28d1b66daf12a482078be8734f8de8bb9` |

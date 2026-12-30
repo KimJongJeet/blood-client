@@ -32,7 +32,7 @@ No RPC provider, no indexer and no price API stands behind any of it. Blocks, ac
 
 ![Solana's validators send shreds and signed records straight into our node. It repairs what is missing, checks it, and feeds the site and the screener.](docs/images/overview.png)
 
-| | |
+| What | Where it comes from |
 | --- | --- |
 | **Blocks** | The node joins gossip, takes in shreds over Turbine and asks other validators for the ones that are missing. It checks the Merkle proof and the leader's signature of every set of shreds, the chain of hashes, and the signature of every transaction. |
 | **Accounts** | Snapshots that validators hand out: a full one, and about once a minute the newest incremental one on top of it. The blocks after that tell which accounts may have changed since. |
@@ -49,7 +49,7 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 
 `minContextSlot` works as in every Solana RPC.
 
-| | |
+| Interface | Address |
 | --- | --- |
 | JSON-RPC | `https://node.bloodclient.app/state/rpc` |
 | WebSocket | `wss://node.bloodclient.app/state/ws` |
@@ -64,7 +64,7 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 
 ## What works, and what does not yet
 
-| | |
+| Status | What |
 | --- | --- |
 | **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>Every transaction of every block, run by our own engine, and the prices of coins out of that<br>Who holds a coin, with pools, locks and dead addresses told apart<br>Which wallets bought a coin together, each time with the transaction<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs that your browser checks by itself: of blocks, of transactions, and of compressed accounts that were made since our node reads them<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
 | **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
@@ -90,7 +90,7 @@ Transactions with a Jito tip also go to Jito's block engine, which is where vali
 | [`packages/verify/`](packages/verify) | TypeScript | Checks our proofs in a browser or in Node.js, without dependencies |
 | [`blood-edge/`](blood-edge), [`edge/`](edge) | Rust, TypeScript | A relay and a Cloudflare worker that can stand in front of the RPC |
 
-GitHub does not know `.blood` files yet, so its language bar shows only Rust and TypeScript.
+GitHub does not know `.blood` files yet, so its language bar shows every language but Blood.
 
 ## How a block gets in
 
@@ -190,7 +190,7 @@ starts a node of your own and the site on http://localhost:4710. The node finds 
 ```sh
 bash node/blood.sh test                                # the node
 bash svm/blood.sh test                                 # the virtual machine and the engine
-node svm/conformance/official.mjs                      # the virtual machine: Firedancer's vectors for system calls and the loader
+node svm/conformance/official.mjs                      # the virtual machine: Firedancer's vectors
 node svm/conformance/runner.mjs                        # the same with 62 vectors of our own
 bash svm/sbpf-suite/run.sh                             # the JIT in Solana's own sBPF test suite
 npm run amm test                                       # the swap program, formulas and LiteSVM
@@ -232,7 +232,7 @@ docker run --rm -p 8090:8090 -v blood-state-data:/data bloodclient state
 
 ## Documentation
 
-| | |
+| Page | What it is about |
 | --- | --- |
 | [docs/node.md](docs/node.md) | Gossip, repair, shreds, hashes and QUIC, down to the bytes |
 | [docs/amm.md](docs/amm.md) | The swap program: instructions, formulas, how to check what is on mainnet |
