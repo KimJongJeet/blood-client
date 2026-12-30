@@ -33,7 +33,7 @@ export function PairRow({ draft: { pair }, change }: Choice) {
   const known = all.slice(0, ROW);
   const row = known.some(({ mint }) => mint === pair.mint) ? known : [...known.slice(0, ROW - 1), pair];
   return (
-    <fieldset className="min-w-0">
+    <fieldset data-finding={other || undefined} className="peer min-w-0">
       <legend className={TITLE}>Paired with {called(pair)}</legend>
       <div className="mt-2 min-h-11">
         {other ? (
@@ -85,6 +85,7 @@ export function Fees({ draft, change, face }: Choice & { face: string | null }) 
                 </span>
                 <Pixels art={on ? CHOSEN : FREE} className="size-[27px] shrink-0" />
               </label>
+              {who === "holders" && on && <p className="px-3 pb-3 text-[15px] leading-[1.4] text-white/80">Paid by share. Pools, locks and multisig wallets get none.</p>}
               {who === "burn" && on && <Burned draft={draft} change={change} face={face} />}
             </div>
           );

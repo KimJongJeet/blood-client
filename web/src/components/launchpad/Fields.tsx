@@ -27,10 +27,11 @@ export function Plate({ draft: { name, symbol }, change, wrong, still }: Fields)
   );
 }
 
-/** The first buy, which fills the tank. `part` is how much of all coins it brings. */
+/** The first buy, which fills the tank. `part` is how much of all coins it brings. On a wide screen the list of pairs opens
+ *  over it, and it steps aside for so long. */
 export function Fuel({ draft: { sol }, change, still, part }: Fields & { part: number }) {
   return (
-    <div className="grid grid-cols-[1fr_auto] items-baseline gap-y-2 xl:w-[212px] xl:grid-cols-1">
+    <div className="grid grid-cols-[1fr_auto] items-baseline gap-y-2 xl:w-[212px] xl:grid-cols-1 xl:peer-data-finding:invisible">
       <label htmlFor="first-buy" className="text-[17px] font-semibold">First buy</label>
       <p className="text-[16px] text-white/80 xl:order-last"><b className="figures text-[18px] text-white">{part ? `${(part * 100).toFixed(part < 0.1 ? 2 : 1)}%` : "0%"}</b> of all coins</p>
       <span className={`${BOX} col-span-full flex h-[56px] items-center gap-2 px-4 xl:col-span-1`}>

@@ -24,7 +24,9 @@ export function Another<T extends Coin>({ allowed, first = [], onPick, onClose }
   const { found, busy, failed } = useSearch(text);
 
   const words = text.trim().replace(/^\$/, "").toLowerCase();
-  const near = first.filter(({ mint, symbol, name }) => !words || mint.toLowerCase() === words || symbol.toLowerCase().includes(words) || name.toLowerCase().includes(words));
+  // Whoever types a ticker means the coin that has it, and not the first one with these letters somewhere.
+  const rank = ({ mint, symbol, name }: Coin) => ([mint, symbol].some((one) => one.toLowerCase() === words) ? 0 : symbol.toLowerCase().startsWith(words) ? 1 : `${symbol} ${name}`.toLowerCase().includes(words) ? 2 : 3);
+  const near = words ? first.filter((coin) => rank(coin) < 3).sort((a, b) => rank(a) - rank(b)) : first;
   const others = words ? found.filter(({ mint }) => !near.some((coin) => coin.mint === mint)) : [];
   // Many coins share a name. What one of them costs tells them apart.
   const rows: (Coin & { price?: number | null })[] = [...near, ...others];
