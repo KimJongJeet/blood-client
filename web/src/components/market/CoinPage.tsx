@@ -820,7 +820,7 @@ function Tables({
     return count;
   }, [tradesPage.trades]);
 
-  const rounds = useRounds(mint);
+  const rounds = useRounds(mint, market?.launchpad);
   const { name: roundsName, count: roundsCount } = roundsTab(rounds);
 
   const counts: Partial<Record<TerminalTab, number | null>> = {

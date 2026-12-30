@@ -1,6 +1,8 @@
 "use client";
 
 import type { Holder } from "./holders";
+import type { Market } from "./market";
+import { record } from "./market-read";
 import type { Pools } from "./more-read";
 import { type OurCoins, type OurTrades, readAboutCoin, readCoins, readOurHolders, readOurPools, readOurTraders, readOurTrades } from "./ours-read";
 import type { Trader } from "./traders";
@@ -20,11 +22,36 @@ async function askOurs(path: string): Promise<unknown | null> {
   return response.json();
 }
 
+/** An address that a stranger wrote down, if a browser opens it as a page. */
+function page(v: unknown): string | null {
+  if (typeof v !== "string" || v.length > 600) return null;
+  try {
+    const url = new URL(v.trim());
+    return /^https?:$/.test(url.protocol) && url.hostname.includes(".") && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Where the maker of a coin can be found, or null if nothing is said about it. */
+export function readLinks(v: unknown): Market["links"] | null {
+  const { site, x, telegram, discord } = record(v);
+  const links = { site: page(site), x: page(x), telegram: page(telegram), discord: page(discord) };
+  return Object.values(links).some(Boolean) ? links : null;
+}
+
+/** Rows of coins, with the links that our server puts beside them. */
+function readPage(answer: unknown): OurCoins | null {
+  const said = readCoins(answer);
+  const links = record(record(answer).links);
+  return said && { ...said, coins: said.coins.map((one) => ({ ...one, market: { ...one.market, links: readLinks(links[one.market.mint]) ?? one.market.links } })) };
+}
+
 /** Rows of coins. A coin that our node does not know is not among them, so there is nothing to tell apart: null if nobody answers. */
-const askCoins = (path: string): Promise<OurCoins | null> => askOurs(path).then(readCoins, () => null);
+const askCoins = (path: string): Promise<OurCoins | null> => askOurs(path).then(readPage, () => null);
 
 /** Maximum mints per `/api/market/of/` request so URLs stay well under the Blood node's 4 KB HTTP request buffer. */
-const OF_CHUNK = 32;
+export const OF_CHUNK = 32;
 
 export async function ourCoins(path: string): Promise<OurCoins | null> {
   if (path.startsWith("of/")) {

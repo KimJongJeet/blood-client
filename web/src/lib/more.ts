@@ -10,10 +10,10 @@ import type {
   FunderKind,
   HolderRole,
 } from "./forensics-read";
-import type { Market } from "./market";
+import { hearLinks, type Market } from "./market";
 import { isAddress, list, number, record, share, text, whole } from "./market-read";
 import type { Maker, Pools } from "./more-read";
-import { ourPools } from "./ours";
+import { ourPools, readLinks } from "./ours";
 import { polled } from "./polled";
 import type { SafetyReport, SafetyRisk } from "./safety-read";
 
@@ -314,5 +314,6 @@ export const useAbout = about<string | null>(600_000, async (mint) => {
   if (answer.status === 404) return null;
   if (!answer.ok) throw new Error(`/api/about/${mint} says ${answer.status}`);
   const raw = record(await answer.json());
+  hearLinks(mint, readLinks(raw.links));
   return typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : null;
 });

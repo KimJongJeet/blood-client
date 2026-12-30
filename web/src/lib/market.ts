@@ -2,14 +2,13 @@
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { due, LANES, type Lane, MOST, rank, wait, type Want } from "./market-plan";
-import { isAddress, merge, record, SOL } from "./market-read";
-import { ourCoins } from "./ours";
+import { isAddress, merge, SOL } from "./market-read";
+import { OF_CHUNK, ourCoins } from "./ours";
 import { both, type Latest, type OurCoins, type Ours, priced } from "./ours-read";
 import { polled } from "./polled";
 
-// Live prices, volumes, holders and stats come strictly from our own Blood node (`/api/market/*`),
-// and links for node-tracked coins come from `/api/about/*`.
-// Zero external third-party market APIs are queried.
+// Live prices, volumes, holders and stats come strictly from our own Blood node (`/api/market/*`), and beside them where the maker
+// of each coin can be found. Zero external third-party market APIs are queried.
 
 export const FRAMES = ["5m", "1h", "6h", "24h"] as const;
 export type Frame = (typeof FRAMES)[number];
@@ -87,22 +86,14 @@ const REMEMBERED = 3_000;
 /** How often the page looks whether something is due. It costs nothing. */
 const LOOK = 500;
 
-type AboutMeta = Pick<Market, "links">;
-/** Maximum concurrent `/api/about/[mint]` hydration requests and queue cap per wave. */
-const ABOUT_CONCURRENCY = 3;
-const ABOUT_QUEUE_MAX = 24;
-
 let known = NOTHING;
 let ourSol: number | null = null;
 const oursByMint = new Map<string, Ours>();
 /** What each coin cost in the latest block that anybody has told us about. */
 const prices = new Map<string, Latest>();
 const later = (mint: string, { slot }: Latest) => slot > (prices.get(mint)?.slot ?? 0);
-const aboutByMint = new Map<string, AboutMeta>();
-const aboutAsked = new Set<string>();
-const aboutQueue: string[] = [];
-let aboutFlying = 0;
-let aboutQuietUntil = 0;
+/** Links of the coins that somebody has opened, from what their makers say about them. */
+const linksByMint = new Map<string, Market["links"]>();
 const asked = new Map<string, number>();
 const wants = new Set<Want>();
 const watchers = new Set<() => void>();
@@ -120,33 +111,9 @@ function prune(next: Map<string, Market>) {
   for (const mint of next.keys()) {
     if (next.size <= REMEMBERED * 0.8) break;
     if (!wanted.has(mint)) {
-      for (const map of [next, oursByMint, prices, aboutByMint, asked]) map.delete(mint);
-      aboutAsked.delete(mint);
+      for (const map of [next, oursByMint, prices, linksByMint, asked]) map.delete(mint);
     }
   }
-}
-
-function href(v: unknown): string | null {
-  if (typeof v !== "string" || v.length > 600) return null;
-  try {
-    const url = new URL(v.trim());
-    return /^https?:$/.test(url.protocol) && url.hostname.includes(".") && !url.username && !url.password ? url.href : null;
-  } catch {
-    return null;
-  }
-}
-
-function applyAbout(market: Market, meta: AboutMeta | undefined): Market {
-  if (!meta) return market;
-  return {
-    ...market,
-    links: {
-      site: meta.links.site ?? market.links.site,
-      x: meta.links.x ?? market.links.x,
-      telegram: meta.links.telegram ?? market.links.telegram,
-      discord: meta.links.discord ?? market.links.discord ?? null,
-    },
-  };
 }
 
 function commit(touched: Iterable<string>) {
@@ -155,9 +122,8 @@ function commit(touched: Iterable<string>) {
   for (const mint of touched) {
     const base = both(oursByMint.get(mint), undefined);
     if (!base) continue;
-    const combined = applyAbout(base, aboutByMint.get(mint));
     const had = next.get(mint);
-    const now = merge(had, combined);
+    const now = merge(had, { ...base, links: linksByMint.get(mint) ?? base.links });
     if (now === had) continue;
     next.set(mint, now);
     changed = true;
@@ -166,68 +132,6 @@ function commit(touched: Iterable<string>) {
   prune(next);
   known = next;
   notify();
-}
-
-async function fetchAbout(mint: string) {
-  if (Date.now() < aboutQuietUntil) return;
-  try {
-    const answer = await fetch(`/api/about/${mint}`, { signal: AbortSignal.timeout(8_000) });
-    if (answer.status === 429 || answer.status === 503) {
-      aboutQuietUntil = Date.now() + 30_000;
-      aboutQueue.length = 0;
-      return;
-    }
-    if (!answer.ok) return;
-    const raw = record(await answer.json());
-    const rawLinks = record(raw.links);
-    aboutByMint.set(mint, {
-      links: {
-        site: href(rawLinks.site),
-        x: href(rawLinks.x),
-        telegram: href(rawLinks.telegram),
-        discord: href(rawLinks.discord),
-      },
-    });
-    commit([mint]);
-  } catch {
-    // Do not tight-loop retry aborted or timed-out metadata lookups.
-  }
-}
-
-function drainAbout() {
-  if (Date.now() < aboutQuietUntil) {
-    aboutQueue.length = 0;
-    return;
-  }
-  while (aboutFlying < ABOUT_CONCURRENCY && aboutQueue.length) {
-    const mint = aboutQueue.shift()!;
-    const ours = oursByMint.get(mint);
-    if (!ours) {
-      aboutAsked.delete(mint);
-      continue;
-    }
-    aboutFlying++;
-    void fetchAbout(mint).finally(() => {
-      aboutFlying--;
-      drainAbout();
-    });
-  }
-}
-
-function hydrateAbout(mints: Iterable<string>, includeAdopted = false) {
-  if (Date.now() < aboutQuietUntil) return;
-  let added = false;
-  for (const mint of mints) {
-    if (aboutQueue.length >= ABOUT_QUEUE_MAX) break;
-    if (mint === SOL || aboutAsked.has(mint) || aboutByMint.has(mint)) continue;
-    const ours = oursByMint.get(mint);
-    if (!ours) continue;
-    if (!includeAdopted && !ours.whole) continue;
-    aboutAsked.add(mint);
-    aboutQueue.push(mint);
-    added = true;
-  }
-  if (added) drainAbout();
 }
 
 /** Takes a page from our own Blood node in. */
@@ -259,12 +163,20 @@ export function hear(mint: string, latest: Latest) {
   commit([mint]);
 }
 
+/** Whoever has opened a coin hears of its links together with what its maker says about it. */
+export function hearLinks(mint: string, links: Market["links"] | null) {
+  if (!links) return;
+  linksByMint.set(mint, links);
+  commit([mint]);
+}
+
 /** What is known of a coin at this moment. */
 export const marketNow = (mint: string): Market | null => known.get(mint) ?? null;
 
-async function fetchOurs(lane: Lane, mints: string[]): Promise<string[]> {
+async function fetchOurs(lane: Lane, mints: string[]) {
   const seen = new Set<string>();
-  if (lane === "fast") {
+  // The page of the newest coins saves a list several questions, and says next to nothing to whoever looks at a few of them.
+  if (lane === "fast" && mints.length > OF_CHUNK) {
     const fresh = await ourCoins("new");
     if (fresh) {
       learnOurs(fresh);
@@ -273,7 +185,6 @@ async function fetchOurs(lane: Lane, mints: string[]): Promise<string[]> {
   }
   const rest = mints.filter((mint) => !seen.has(mint) && mint !== SOL).sort();
   if (rest.length) learnOurs(await ourCoins(`of/${rest.join(",")}`));
-  return [...seen];
 }
 
 async function call(lane: Lane, mints: string[]) {
@@ -281,11 +192,7 @@ async function call(lane: Lane, mints: string[]) {
   const now = Date.now();
   for (const mint of mints) asked.set(mint, now);
   try {
-    const learnedNew = await fetchOurs(lane, mints);
-    // Hydrate links from our own `/api/about/[mint]` for coins our node knows completely.
-    const { fast, slow } = rank(wants);
-    const wanted = new Set([...fast, ...slow]);
-    hydrateAbout([...mints, ...learnedNew.filter((mint) => wanted.has(mint))]);
+    await fetchOurs(lane, mints);
   } catch {
     for (const mint of mints) if (!known.has(mint)) asked.delete(mint);
   }
@@ -378,7 +285,6 @@ const trends = polled<Market[] | null>(30_000, null, async (frame) => {
   const ours = await ourCoins(`top/${span}`);
   if (ours) {
     learnOurs(ours);
-    if (ours.coins.length) hydrateAbout(ours.coins.map((one) => one.market.mint), true);
     const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
     // Somebody always trades something: a node that has no coin here has only just begun to look.
     return (had) => (list.length ? list : had);
@@ -442,9 +348,6 @@ async function search(wanted: string): Promise<Market[]> {
   const matchedOurs = addressQuery
     ? ours.coins.filter((one) => one.market.mint === wanted)
     : ours.coins;
-  if (matchedOurs.length > 0) {
-    hydrateAbout(matchedOurs.map((one) => one.market.mint), true);
-  }
 
   const byMint = new Map<string, Market>();
   for (const one of matchedOurs) {
@@ -452,7 +355,8 @@ async function search(wanted: string): Promise<Market[]> {
     byMint.set(mint, known.get(mint) ?? one.market);
   }
   const found = [...byMint.values()];
-  heard.set(wanted, { at: Date.now(), found });
+  // A price that nobody can tell for a moment is asked for again with the next look.
+  if (found.every(({ elsewhere }) => elsewhere !== null)) heard.set(wanted, { at: Date.now(), found });
   for (const word of [...heard.keys()].slice(0, Math.max(heard.size - 50, 0))) heard.delete(word);
   return found;
 }
