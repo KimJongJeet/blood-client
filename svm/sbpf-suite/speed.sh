@@ -8,8 +8,9 @@
 #                 not in the machine code as they are
 #   blood         Blood Client's JIT
 #
-# and then Blood Client's interpreter against its JIT, in Blood itself. Everything on one core, one after the other, and
-# all of it in several rounds: the table has the median of the rounds, and behind it the lowest and the highest.
+# Everything on one core, one after the other, and all of it in several rounds. The table has the best round, because
+# other work on the machine can only make a round slower, and behind it the median of the rounds. The factors are best
+# round against best round.
 #
 # Usage: bash svm/sbpf-suite/speed.sh [core] [rounds]
 # Needs what run.sh needs. Works in $SBPF_SUITE_WORK/speed, by default ~/.cache/blood-sbpf-suite/speed.
@@ -68,7 +69,7 @@ for round in $(seq "$ROUNDS"); do
 done
 
 python3 - "$WORK/rounds" <<'PYTHON' | tee "$WORK/table.txt"
-import glob, json, statistics, sys
+import glob, json, math, statistics, sys
 
 times = {}
 for path in glob.glob(sys.argv[1] + "/*/*/**/new/benchmark.json", recursive=True):
@@ -78,15 +79,16 @@ for path in glob.glob(sys.argv[1] + "/*/*/**/new/benchmark.json", recursive=True
     times.setdefault(name, {}).setdefault(column, []).append(median)
 
 def time(values):
-    middle = statistics.median(values)
-    size, unit = (1, "ns") if middle < 1e3 else (1e3, "us") if middle < 1e6 else (1e6, "ms")
+    best = min(values)
+    size, unit = (1, "ns") if best < 1e3 else (1e3, "us") if best < 1e6 else (1e6, "ms")
     number = lambda x: f"{x / size:.{0 if x / size >= 100 else 1 if x / size >= 10 else 2}f}"
-    return f"{number(middle)} {unit} ({number(min(values))}-{number(max(values))})"
+    return f"{number(best)} {unit} ({number(statistics.median(values))})"
 
 def factor(row, column):
-    if column not in row:
-        return "-"
-    return f"{statistics.median(row[column]) / statistics.median(row['blood']):.2f}x"
+    return min(row[column]) / min(row["blood"])
+
+def cell(row, column):
+    return f"{factor(row, column):.2f}x" if column in row else "-"
 
 for title, wanted in [("One run", lambda n: not n.startswith("compile/")), ("To compile", lambda n: n.startswith("compile/"))]:
     print(f"\n{title:34}" + "".join(f"{c:>26}" for c in ["interpreter", "agave", "agave plain", "blood"])
@@ -94,5 +96,13 @@ for title, wanted in [("One run", lambda n: not n.startswith("compile/")), ("To 
     for name in sorted(filter(wanted, times)):
         row = times[name]
         print(f"{name:34}" + "".join(f"{time(row[c]) if c in row else '-':>26}" for c in ["interpreter", "agave", "plain", "blood"])
-              + f"{factor(row, 'interpreter'):>38}{factor(row, 'agave'):>9}{factor(row, 'plain'):>9}")
+              + f"{cell(row, 'interpreter'):>38}{cell(row, 'agave'):>9}{cell(row, 'plain'):>9}")
+
+own = [row for name, row in times.items() if not name.startswith(("compile/", "real/"))]
+print(f"\nBlood Client's JIT in the {len(own)} benchmarks of the crate's vm_execution.rs:")
+for column, what in [("agave", "the crate's JIT"), ("plain", "that without its two precautions"), ("interpreter", "the crate's interpreter")]:
+    factors = [factor(row, column) for row in own]
+    faster, slower = sum(f > 1.1 for f in factors), sum(f < 0.9 for f in factors)
+    print(f"  against {what}: faster in {faster}, within 10% in {len(own) - faster - slower}, slower in {slower}, "
+          f"from {min(factors):.2f}x to {max(factors):.2f}x, geometric mean {math.exp(statistics.fmean(map(math.log, factors))):.2f}x")
 PYTHON

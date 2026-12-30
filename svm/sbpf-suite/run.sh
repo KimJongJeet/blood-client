@@ -8,7 +8,8 @@
 #   broken      the same build on a copy of Blood Client's JIT whose add64 subtracts: here the suite has to fail
 #
 # Then the two tests that make up their programs run again with other seeds than the one that the suite has in it,
-# and at the end a test of our own with the same seeds: random programs that get past the verifier.
+# and at the end a test of our own with the same seeds: random programs that get past the verifier, SBPF_PROGRAMS of
+# them for each version of the format, by default 50,000.
 #
 # Usage: bash svm/sbpf-suite/run.sh [seed ...]
 # Needs Linux on x86-64, git, Rust, gcc, python3, rsync and Blood 0.0.23.
@@ -127,7 +128,7 @@ done
 
 # Not a test of the crate: random_programs.rs, for each of its five tests so many programs.
 cp "$HERE/random_programs.rs" tests/random_programs.rs
-export SBPF_PROGRAMS=50000
+export SBPF_PROGRAMS="${SBPF_PROGRAMS:-50000}"
 for seed in "${SEEDS[@]}"; do
     run_row "agave random $seed" SBPF_JIT_BACKEND=agave "SBPF_SEED=$seed" -- --test random_programs
     run_row "blood random $seed" "${OURS[@]}" "SBPF_SEED=$seed" -- --test random_programs
