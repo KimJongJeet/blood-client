@@ -60,7 +60,8 @@ const MAX_BUNDLE_ITEMS = 5;
 
 const JITO_ERR_RATE_LIMITED = -32097;
 const JITO_ERR_SERVER = -32000;
-const JITO_ERR_INVALID_PARAMS = -32602;
+/** What Jito says no to for good: whatever was sent with it, it has not taken. */
+export const JITO_ERR_INVALID_PARAMS = -32602;
 
 interface RegionCooldownState {
   until: number;
@@ -245,6 +246,8 @@ async function callJitoJsonRpc<T = unknown>(
     code: JITO_ERR_SERVER,
     message: "Jito Block Engine request failed",
   };
+  // A region that broke off may have taken what it was sent. That another one says no to it changes nothing about that.
+  let silent: typeof lastError | null = null;
 
   for (const region of candidates) {
     try {
@@ -276,7 +279,7 @@ async function callJitoJsonRpc<T = unknown>(
 
       if (response.status >= 500) {
         markRegionCooldown(region, ERROR_COOLDOWN_MS, "error");
-        lastError = {
+        silent ??= {
           code: rpcError?.code ?? JITO_ERR_SERVER,
           message: sanitizeJitoErrorMessage(
             rpcError?.message || rawText,
@@ -301,7 +304,7 @@ async function callJitoJsonRpc<T = unknown>(
           lastError = { code: errorCode, message: sanitized };
           continue;
         }
-        return { ok: false, code: errorCode, message: sanitized };
+        return { ok: false, ...(silent ?? { code: errorCode, message: sanitized }) };
       }
 
       if (!response.ok) {
@@ -317,20 +320,14 @@ async function callJitoJsonRpc<T = unknown>(
           };
           continue;
         }
-        return {
-          ok: false,
-          code: response.status === 400 ? JITO_ERR_INVALID_PARAMS : JITO_ERR_SERVER,
-          message: sanitizeJitoErrorMessage(
-            rawText,
-            `Jito Block Engine rejected request (HTTP ${response.status})`,
-            authUuid,
-          ),
-        };
+        const code = response.status === 400 ? JITO_ERR_INVALID_PARAMS : JITO_ERR_SERVER;
+        const message = sanitizeJitoErrorMessage(rawText, `Jito Block Engine rejected request (HTTP ${response.status})`, authUuid);
+        return { ok: false, ...(silent ?? { code, message }) };
       }
 
       if (!isPlainObject(payload) || !("result" in payload)) {
         markRegionCooldown(region, ERROR_COOLDOWN_MS, "error");
-        lastError = {
+        silent ??= {
           code: JITO_ERR_SERVER,
           message: "Invalid JSON-RPC response from Jito Block Engine",
         };
@@ -342,7 +339,7 @@ async function callJitoJsonRpc<T = unknown>(
       markRegionCooldown(region, ERROR_COOLDOWN_MS, "error");
       const isTimeout =
         err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-      lastError = {
+      silent ??= {
         code: JITO_ERR_SERVER,
         message: isTimeout
           ? "Jito Block Engine request timed out"
@@ -355,7 +352,7 @@ async function callJitoJsonRpc<T = unknown>(
     }
   }
 
-  return { ok: false, code: lastError.code, message: lastError.message };
+  return { ok: false, ...(silent ?? lastError) };
 }
 
 function isValidEncoding(encoding: unknown): encoding is JitoEncoding {
@@ -520,7 +517,9 @@ export async function jitoSendTransaction(
     };
   }
 
+  let late = false;
   if (typeof opts?.relay === "function") {
+    const asked = Date.now();
     const relayRaw = await opts
       .relay(
         "/state/jito/transactions",
@@ -534,6 +533,7 @@ export async function jitoSendTransaction(
       .catch(() => null);
     const parsed = parseRelayTxResponse(relayRaw, opts.uuid?.trim() || undefined);
     if (parsed) return parsed;
+    late = Date.now() - asked >= resolveTimeoutMs(opts.timeoutMs);
   }
 
   const path =
@@ -544,7 +544,8 @@ export async function jitoSendTransaction(
     [encodedTx, { encoding }],
     opts,
   );
-  if (!res.ok) return res;
+  // A relay that ran out of time may have passed it on, whatever is said to it here.
+  if (!res.ok) return late ? { ok: false, code: JITO_ERR_SERVER, message: "Jito's relay did not answer in time" } : res;
 
   if (typeof res.result !== "string" || res.result.trim().length === 0) {
     return {

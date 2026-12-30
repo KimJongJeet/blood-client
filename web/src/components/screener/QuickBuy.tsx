@@ -1,10 +1,9 @@
 "use client";
 
-import { ArrowUpRight, CaretDown, Check, Lightning, ShieldCheck, SpinnerGap, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowUpRight, CaretDown, Check, Lightning, Question, ShieldCheck, SpinnerGap, WarningCircle, X } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { elsewhere } from "@/lib/block";
-import { doSwap, type Stage } from "@/lib/carry";
-import { readHoldings } from "@/lib/holdings";
+import { askOn, doSwap, type Stage } from "@/lib/carry";
 import { formatTipSol, JITO_TIP_PRESETS, loadMevShieldConfig, solToTipLamports } from "@/lib/mev-shield";
 import { pictureOf } from "@/lib/picture";
 import { readPools } from "@/lib/pools";
@@ -22,6 +21,7 @@ import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wa
 import { SolMark } from "../icons/BrandIcons";
 import { Way } from "../Way";
 import type { Line } from "./lines";
+import { type Deal, noticeOf, type QuickBuyNotice, type RowStatus } from "./quick-buy-notice";
 import {
   DEFAULT_QUICK_BUY,
   formatFeeMicroLamports,
@@ -41,19 +41,6 @@ import {
 
 /** Floating quick-buy execution state per mint + toolbar SOL/slippage/priority-fee store. */
 
-type RowStatus = "idle" | "quoting" | "signing" | "sending" | "done" | "error";
-
-export interface QuickBuyNotice {
-  id: number;
-  mint: string;
-  symbol: string;
-  status: Exclude<RowStatus, "idle">;
-  text: string;
-  meta?: string;
-  signature?: string;
-  action?: "fund";
-}
-
 interface CachedLiveFees {
   tiers: LiveFeeTiers;
   source: "blood-svm" | "rpc-fallback";
@@ -69,7 +56,6 @@ const FEE_TIER_LABELS: Record<QuickBuyFeeTier, string> = {
 
 const LIVE_FEES_TTL_MS = 5_000;
 const QUICK_BUY_FEE_TIMEOUT_MS = 800;
-const NEEDS_FUNDING = /enough|insufficient|lamports|balance|funds/i;
 
 const configStore = createStore<QuickBuyConfig>(DEFAULT_QUICK_BUY);
 const rowStatusStore = createStore<Record<string, RowStatus>>({});
@@ -204,22 +190,17 @@ function setRowStatus(mint: string, status: RowStatus, autoResetMs?: number) {
   }
 }
 
-function showNotice(
-  mint: string,
-  symbol: string,
-  status: Exclude<RowStatus, "idle">,
-  text: string,
-  signature?: string,
-  action?: QuickBuyNotice["action"],
-  meta?: string,
-) {
+/** Shows a notice in place of the one before, and returns its number. One without an end stays until somebody closes it. */
+function showNotice(mint: string, symbol: string, notice: Omit<QuickBuyNotice, "id" | "mint" | "symbol">): number {
   const id = ++noticeSeq;
-  noticeStore.set({ notice: { id, mint, symbol, status, text, meta, signature, action } });
+  const { status, action } = notice;
+  noticeStore.set({ notice: { ...notice, id, mint, symbol } });
   if (status === "done" || status === "error") {
     setTimeout(() => {
       if (noticeStore.get().notice?.id === id) noticeStore.set({ notice: null });
     }, status === "done" ? 8_000 : action === "fund" ? 9_000 : 6_500);
   }
+  return id;
 }
 
 /** Resolves enough token metadata to quote and build a swap instruction immediately. */
@@ -257,8 +238,9 @@ async function executeQuickBuy(line: Line) {
   const { solAmount, slippageBps, priorityTier } = configStore.get();
   const label = line.symbol || line.mint.slice(0, 5);
   const units = toUnits(String(solAmount), SOL_TOKEN.decimals);
+  const say = (status: QuickBuyNotice["status"], text: string) => showNotice(line.mint, label, { status, text });
   if (units <= 0n) {
-    showNotice(line.mint, label, "error", "Set a valid quick-buy SOL amount first.");
+    say("error", "Set a valid quick-buy SOL amount first.");
     return;
   }
 
@@ -267,12 +249,12 @@ async function executeQuickBuy(line: Line) {
   if (!user) {
     if (vaultState.storageError) {
       openWalletDialog("instant");
-      showNotice(line.mint, label, "error", "Browser storage failed. Check your encrypted vault before trading.");
+      say("error", "Browser storage failed. Check your encrypted vault before trading.");
       return;
     }
     if (vaultState.status === "legacy_unencrypted") {
       openWalletDialog("instant");
-      showNotice(line.mint, label, "error", "Encrypt your legacy unencrypted Trade Wallet with a passcode first.");
+      say("error", "Encrypt your legacy unencrypted Trade Wallet with a passcode first.");
       return;
     }
     user = await connectWallet(vaultState.status === "locked" ? "instant" : "default");
@@ -282,7 +264,7 @@ async function executeQuickBuy(line: Line) {
   const isInstant = wallet.get().instant;
 
   setRowStatus(line.mint, "quoting");
-  showNotice(line.mint, label, "quoting", `Quoting ${formatQuickSol(solAmount)} SOL -> ${label}…`);
+  say("quoting", `Quoting ${formatQuickSol(solAmount)} SOL -> ${label}…`);
 
   try {
     const [target, pools, liveFees] = await Promise.all([
@@ -294,88 +276,35 @@ async function executeQuickBuy(line: Line) {
     const mev = loadMevShieldConfig();
     const jitoTipLamports = mev.enabled ? solToTipLamports(mev.tipSol) : 0;
     const best = await quote(pools, SOL_TOKEN, target, units, slippageBps, AbortSignal.timeout(12_000));
-    const estOut = nice(toNumber(best.out, best.to.decimals));
-
-    let finalStage: Stage | null = null;
-    await doSwap(
-      user,
-      best,
-      (stage) => {
-        finalStage = stage;
-        if (stage.at === "signing") {
-          setRowStatus(line.mint, "signing");
-          showNotice(
-            line.mint,
-            label,
-            "signing",
-            isInstant
-              ? `Instant signing ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}…`
-              : `Approve ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}`,
-          );
-        } else if (stage.at === "sending") {
-          setRowStatus(line.mint, "sending");
-          const { leaders } = stage.journey;
-          showNotice(
-            line.mint,
-            label,
-            "sending",
-            mev.enabled
-              ? `Sending private Jito bundle (${best.way.join(" -> ")})…`
-              : leaders > 0
-                ? `Sent to ${leaders} leader${leaders === 1 ? "" : "s"} via QUIC…`
-                : `Sending to leader (${best.way.join(" -> ")})…`,
-            stage.journey.signature,
-            undefined,
-            mev.enabled
-              ? `${feeWords(best)} · ${formatTipSol(mev.tipSol)} SOL tip`
-              : leaders > 0
-                ? `${feeWords(best)} · ${best.way.join(" -> ")}`
-                : undefined,
-          );
-        } else if (stage.at === "done") {
-          setRowStatus(line.mint, "done", 3_000);
-          const { leaders, ms, helped } = stage.journey;
-          const secs = ms && ms > 0 ? (ms / 1000).toFixed(1) : null;
-          const landing = mev.enabled
-            ? `${secs ? `landed in ${secs}s via ` : "landed via "}Jito MEV Shield`
-            : secs && leaders > 0
-              ? `landed in ${secs}s via ${leaders} leader${leaders === 1 ? "" : "s"}`
-              : secs
-                ? `landed in ${secs}s`
-                : leaders > 0
-                  ? `landed via ${leaders} leader${leaders === 1 ? "" : "s"}`
-                  : `${formatQuickSol(solAmount)} SOL${helped ? " · RPC assist" : ""}`;
-          const landingDetail = `${feeWords(best)} · ${landing}`;
-          showNotice(
-            line.mint,
-            label,
-            "done",
-            `Bought ~${estOut} ${label}${secs ? ` in ${secs}s` : ""}${mev.enabled ? " · Jito" : leaders > 0 ? ` · ${leaders}L QUIC` : ""}`,
-            stage.journey.signature,
-            undefined,
-            landingDetail,
-          );
-        } else if (stage.at === "failed") {
-          setRowStatus(line.mint, "error", 3_000);
-          const action = isInstant && NEEDS_FUNDING.test(stage.why) ? "fund" : undefined;
-          showNotice(line.mint, label, "error", stage.why, undefined, action);
-        }
-      },
-      {
-        priorityFeeMicroLamports,
-        mevShield: mev.enabled,
-        jitoTipLamports,
-        dryRun: mev.dryRun,
-      },
-    );
-
-    if ((finalStage as Stage | null)?.at === "done") {
-      void readHoldings();
-    }
+    const deal: Deal = {
+      symbol: label,
+      out: nice(toNumber(best.out, best.to.decimals)),
+      sol: formatQuickSol(solAmount),
+      way: best.way.join(" -> "),
+      fees: feeWords(best),
+      tip: mev.enabled ? formatTipSol(mev.tipSol) : null,
+      instant: isInstant,
+    };
+    const tell = (stage: Stage) => {
+      const notice = noticeOf(stage, deal);
+      setRowStatus(line.mint, notice.status, notice.status === "done" || notice.status === "error" ? 3_000 : undefined);
+      const id = showNotice(line.mint, label, notice);
+      if (stage.at !== "unknown") return;
+      // As long as this notice stands there, somebody wants to know how it ended.
+      void askOn(stage, tell, () => noticeStore.get().notice?.id === id).then(() => {
+        if (rowStatusStore.get()[line.mint] === "unknown") setRowStatus(line.mint, "idle");
+      });
+    };
+    await doSwap(user, best, tell, {
+      priorityFeeMicroLamports,
+      mevShield: mev.enabled,
+      jitoTipLamports,
+      dryRun: mev.dryRun,
+    });
   } catch (error) {
     const message = error instanceof Error && error.message ? error.message : "Could not quote this coin right now.";
     setRowStatus(line.mint, "error", 3_000);
-    showNotice(line.mint, label, "error", message);
+    say("error", message);
   }
 }
 
@@ -823,18 +752,22 @@ export function QuickBuyButton({ line, compact = false }: { line: Line; compact?
           ? "Send…"
           : status === "done"
             ? "Bought"
-            : status === "error"
-              ? "Retry"
-              : null;
+            : status === "unknown"
+              ? "Look up"
+              : status === "error"
+                ? "Retry"
+                : null;
 
   const look =
     status === "done"
       ? "border-up/60 bg-up/15 text-up"
-      : status === "error"
-        ? "border-down/60 bg-down/15 text-down hover:bg-down/25"
-        : busy
-          ? "border-accent/60 bg-[#320910] text-white/85"
-          : "border-blood/60 bg-[#24060b] text-white hover:border-accent hover:bg-blood";
+      : status === "unknown"
+        ? "border-white/30 bg-white/10 text-white/85 hover:border-white/50"
+        : status === "error"
+          ? "border-down/60 bg-down/15 text-down hover:bg-down/25"
+          : busy
+            ? "border-accent/60 bg-[#320910] text-white/85"
+            : "border-blood/60 bg-[#24060b] text-white hover:border-accent hover:bg-blood";
 
   return (
     <button
@@ -843,10 +776,13 @@ export function QuickBuyButton({ line, compact = false }: { line: Line; compact?
       onClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        void executeQuickBuy(line);
+        if (status !== "unknown") return void executeQuickBuy(line);
+        // The first one may have gone through, so this is no button to buy with until somebody knows.
+        const { notice } = noticeStore.get();
+        if (notice?.mint === line.mint && notice.signature) window.open(elsewhere("tx", notice.signature), "_blank", "noreferrer");
       }}
-      title={`Quick buy ${line.symbol} with ${amountLabel} SOL (0% Blood fee)`}
-      aria-label={`Quick buy ${line.symbol} for ${amountLabel} SOL`}
+      title={status === "unknown" ? `Look up what became of buying ${line.symbol}` : `Quick buy ${line.symbol} with ${amountLabel} SOL (0% Blood fee)`}
+      aria-label={status === "unknown" ? `Look up what became of buying ${line.symbol}` : `Quick buy ${line.symbol} for ${amountLabel} SOL`}
       className={`relative z-10 inline-flex items-center justify-center gap-1 rounded-[8px] border font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-white ${
         compact ? "h-8 min-w-[60px] px-2 text-[12.5px]" : "h-8 min-w-[84px] px-2.5 text-[12.5px]"
       } ${look}`}
@@ -859,6 +795,11 @@ export function QuickBuyButton({ line, compact = false }: { line: Line; compact?
       ) : status === "done" ? (
         <>
           <Check size={13} weight="bold" className="shrink-0" />
+          <span className="truncate">{statusLabel}</span>
+        </>
+      ) : status === "unknown" ? (
+        <>
+          <Question size={13} weight="bold" className="shrink-0" />
           <span className="truncate">{statusLabel}</span>
         </>
       ) : status === "error" ? (
@@ -892,7 +833,9 @@ export function QuickBuyToast() {
       ? "border-up/45"
       : notice.status === "error"
         ? "border-down/50"
-        : "border-accent/50";
+        : notice.status === "unknown"
+          ? "border-white/30"
+          : "border-accent/50";
 
   return (
     <div
@@ -905,6 +848,8 @@ export function QuickBuyToast() {
           <SpinnerGap size={17} weight="bold" className="animate-spin text-accent" />
         ) : notice.status === "done" ? (
           <Check size={17} weight="bold" className="text-up" />
+        ) : notice.status === "unknown" ? (
+          <Question size={17} weight="fill" className="text-white/85" />
         ) : (
           <WarningCircle size={17} weight="fill" className="text-down" />
         )}
@@ -912,8 +857,8 @@ export function QuickBuyToast() {
       <div className="min-w-0 flex-1">
         <p
           className={
-            notice.status === "error"
-              ? "line-clamp-2 font-semibold leading-snug text-white"
+            notice.status === "error" || notice.status === "unknown"
+              ? "line-clamp-3 font-semibold leading-snug text-white"
               : "truncate font-semibold tabular-nums text-white"
           }
         >
@@ -931,7 +876,7 @@ export function QuickBuyToast() {
             rel="noreferrer nofollow"
             className="mt-0.5 inline-flex items-center gap-1 text-[12px] text-white/60 transition-colors hover:text-white"
           >
-            Blood Explorer <ArrowUpRight size={12} weight="bold" aria-hidden />
+            {notice.status === "unknown" ? "Look it up before you try again" : "Blood Explorer"} <ArrowUpRight size={12} weight="bold" aria-hidden />
           </Way>
         )}
       </div>

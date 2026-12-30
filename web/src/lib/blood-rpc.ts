@@ -20,7 +20,7 @@ import {
   type JitoSendBundleResult,
   type JitoSendTxResult,
 } from "./jito.ts";
-import type { Sent } from "./journey.ts";
+import { ran } from "./outcome.ts";
 import { maskProofShort, ORIGIN, terminalMeta } from "./trade-origin.ts";
 
 // Pure Blood RPC helpers, JSON-RPC 2.0 validators, binary transaction/account decoders,
@@ -39,6 +39,8 @@ export const HYBRID_CACHE_TTL_MS = 10_000;
 export const MAX_TRACKED_BUNDLES = 1_000;
 export const MAX_BUNDLE_TXS = 5;
 export const MAX_BUNDLE_STATUS_IDS = 5;
+/** For so many signatures the engine is asked one by one how they ended: as many as there can be in the bundles of one question. */
+const MOST_RUNS = MAX_BUNDLE_STATUS_IDS * MAX_BUNDLE_TXS;
 
 /** The same as in state/src/rpc.rs. */
 export const BLOOD_SOLANA_CORE_VERSION = "2.2.0+blood-client-0.0.23";
@@ -383,21 +385,6 @@ export interface SvmSimulateBundleResponse {
   stale: string[];
 }
 
-export interface SvmStatusBatchItem {
-  found: true;
-  slot: number;
-  ok: boolean;
-  err?: unknown;
-}
-
-export interface StateStatusBatchItem {
-  signature: string;
-  found: true;
-  slot: number;
-  err: unknown;
-  confirmationStatus: "processed" | "confirmed" | "finalized";
-}
-
 export interface StateSignatureEntry {
   signature: string;
   slot: number;
@@ -410,6 +397,8 @@ export interface StateSignatureEntry {
 export interface StateSignaturesResponse {
   slot: number;
   complete: boolean;
+  /** Of one of them the result is still on its way. */
+  open: boolean;
   indexedSince: number | null;
   signatures: StateSignatureEntry[];
 }
@@ -1189,28 +1178,6 @@ export function parseSvmSimulateBundle(raw: unknown): SvmSimulateBundleResponse 
   };
 }
 
-export function parseSvmStatusesBatch(
-  raw: unknown,
-  expectedLength: number,
-): { slot: number; statuses: (SvmStatusBatchItem | null)[] } | null {
-  if (!isPlainObject(raw) || !Array.isArray(raw.statuses) || raw.statuses.length !== expectedLength) {
-    return null;
-  }
-  const slot = asNonNegInt(raw.slot) ?? 0;
-  const statuses: (SvmStatusBatchItem | null)[] = raw.statuses.map((item) => {
-    if (!isPlainObject(item) || item.found !== true) return null;
-    const itemSlot = asNonNegInt(item.slot);
-    if (itemSlot === null || typeof item.ok !== "boolean") return null;
-    return {
-      found: true,
-      slot: itemSlot,
-      ok: item.ok,
-      ...(item.err !== undefined ? { err: item.err } : {}),
-    };
-  });
-  return { slot, statuses };
-}
-
 function normalizeConfirmationStatus(value: unknown): "processed" | "confirmed" | "finalized" {
   if (value === "processed" || value === "finalized" || value === "confirmed") return value;
   return "confirmed";
@@ -1222,42 +1189,18 @@ function asNullableInt(value: unknown): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-export function parseStateStatusesBatch(
-  raw: unknown,
-  expectedLength: number,
-): { slot: number; statuses: (StateStatusBatchItem | null)[] } | null {
-  if (!isPlainObject(raw) || !Array.isArray(raw.statuses) || raw.statuses.length !== expectedLength) {
-    return null;
-  }
-  const slot = asNonNegInt(raw.slot) ?? 0;
-  const statuses: (StateStatusBatchItem | null)[] = raw.statuses.map((item) => {
-    if (!isPlainObject(item) || item.found !== true) return null;
-    const itemSlot = asNonNegInt(item.slot);
-    if (itemSlot === null) return null;
-    const signature = isValidSignature(item.signature) ? item.signature : "";
-    return {
-      signature,
-      found: true,
-      slot: itemSlot,
-      err: item.err === undefined ? null : item.err,
-      confirmationStatus: normalizeConfirmationStatus(
-        item.confirmationStatus ?? item.confirmation_status,
-      ),
-    };
-  });
-  return { slot, statuses };
-}
-
 export function parseStateSignatures(raw: unknown): StateSignaturesResponse | null {
   if (!isPlainObject(raw) || !Array.isArray(raw.signatures)) return null;
   const slot = asNonNegInt(raw.slot) ?? 0;
   const complete = raw.complete === true;
   const indexedSince = asNonNegInt(raw.indexedSince ?? raw.indexed_since);
   const signatures: StateSignatureEntry[] = [];
+  let open = false;
   for (const item of raw.signatures) {
     if (!isPlainObject(item) || !isValidSignature(item.signature)) continue;
     const itemSlot = asNonNegInt(item.slot);
     if (itemSlot === null) continue;
+    open ||= item.execVerified !== true;
     signatures.push({
       signature: item.signature,
       slot: itemSlot,
@@ -1269,7 +1212,7 @@ export function parseStateSignatures(raw: unknown): StateSignaturesResponse | nu
       ),
     });
   }
-  return { slot, complete, indexedSince, signatures };
+  return { slot, complete, open, indexedSince, signatures };
 }
 
 export function parseStateTx(raw: unknown): StateTxResponse | null {
@@ -2391,8 +2334,7 @@ export interface BloodRpcDeps {
   readNodeLive(): Promise<unknown>;
   fetchNodeBlockhash(): Promise<unknown>;
   fetchNodeBlockhashValid(hash: string): Promise<unknown>;
-  giveToNode(wireBytes: Uint8Array<ArrayBuffer>): Promise<boolean>;
-  seenByNode(signature: string): Promise<Sent | null>;
+  giveToNode(wireBytes: Uint8Array<ArrayBuffer>): Promise<boolean | null>;
   readMarketJson(path: string, seconds: number): Promise<unknown>;
   postMarketJson?: (path: string, body: string | Uint8Array, timeoutMs?: number) => Promise<unknown>;
   readStateJson?: (path: string, seconds?: number, timeoutMs?: number) => Promise<unknown>;
@@ -2502,6 +2444,33 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
   async function currentLiveSlot(): Promise<number> {
     const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
     return live?.slot ?? 0;
+  }
+
+  /**
+   * How these transactions ended, as Solana's RPC says it. Ours has it written down, and while it still says null, the engine
+   * may know it already. That somebody has seen one in a block is no answer, because it may have failed there.
+   */
+  async function statusesOf(signatures: readonly string[], ...config: unknown[]): Promise<{ slot: number; value: (Raw | null)[]; sources: BloodSource[] }> {
+    const [told, runs] = await Promise.all([
+      deps.rpcCall<{ context?: { slot?: number }; value?: unknown[] }>("getSignatureStatuses", signatures, ...config).catch((error: unknown) => ({ error })),
+      signatures.length <= MOST_RUNS ? Promise.all(signatures.map((sig) => deps.readMarketJson(`/market/explorer/tx/${sig}`, 1).then(ran, () => null))) : [],
+    ]);
+    const sources = new Set<BloodSource>();
+    const written = "error" in told ? [] : (told.value ?? []);
+    const value = signatures.map((_, i): Raw | null => {
+      const [said, run] = [written[i], runs[i]];
+      if (isPlainObject(said) && (said.execVerified !== false || !run)) {
+        sources.add("rpc-fallback");
+        return said;
+      }
+      if (!run) return null;
+      sources.add("blood-svm");
+      return { slot: run.slot, confirmations: 0, err: run.err, status: run.err === null ? { Ok: null } : { Err: run.err }, confirmationStatus: "confirmed" };
+    });
+    if ("error" in told && value.includes(null)) throw told.error;
+    // Null says that it is in no block up to this slot. So the slot goes on only if there is no null.
+    const slots = value.includes(null) ? [] : value.map((one) => asNonNegInt(one?.slot) ?? 0);
+    return { slot: Math.max("error" in told ? 0 : (asNonNegInt(told.context?.slot) ?? 0), ...slots), value, sources: [...(sources.size ? sources : ["rpc-fallback" as const])] };
   }
 
   function seedColdAccounts(slot: number, items: readonly SeedAccountItem[]): void {
@@ -3490,7 +3459,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 10. getSignatureStatuses (Blood SVM POST /market/rpc/statuses -> Blood Node /sent -> Blood State NVMe POST /state/statuses -> single RPC fill)
+      // 10. getSignatureStatuses: from our RPC, and from the engine what that has not written down yet
       case "getSignatureStatuses": {
         const sigs = arr[0];
         if (!Array.isArray(sigs) || sigs.length === 0 || sigs.length > 256) {
@@ -3513,170 +3482,22 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             };
           }
         }
-        const config = isPlainObject(arr[1]) ? arr[1] : undefined;
 
-        const results: unknown[] = new Array(sigs.length).fill(null);
-        let unresolvedAfterHot: number[] = [];
-        const sources: BloodSource[] = [];
-        let maxSlot = 0;
-
-        if (typeof deps.postMarketJson === "function") {
-          const batchRaw = await deps
-            .postMarketJson("/market/rpc/statuses", (sigs as string[]).join("\n"), 2_000)
-            .catch(() => null);
-          const parsedBatch = parseSvmStatusesBatch(batchRaw, sigs.length);
-          if (parsedBatch && parsedBatch.slot > maxSlot) maxSlot = parsedBatch.slot;
-
-          const unresolvedIndices: number[] = [];
-          for (let idx = 0; idx < sigs.length; idx++) {
-            const entry = parsedBatch?.statuses[idx] ?? null;
-            if (entry) {
-              if (entry.slot > maxSlot) maxSlot = entry.slot;
-              const errVal = entry.ok ? null : (entry.err ?? { Custom: 0 });
-              results[idx] = {
-                slot: entry.slot,
-                confirmations: null,
-                err: errVal,
-                status: entry.ok ? { Ok: null } : { Err: errVal },
-                confirmationStatus: "confirmed",
-              };
-              sources.push("blood-svm");
-            } else {
-              unresolvedIndices.push(idx);
-            }
-          }
-
-          if (unresolvedIndices.length > 0 && unresolvedIndices.length <= 8) {
-            await Promise.all(
-              unresolvedIndices.map(async (idx) => {
-                const sent = await deps.seenByNode(sigs[idx] as string).catch(() => null);
-                if (sent && sent.slot !== undefined) {
-                  if (sent.slot > maxSlot) maxSlot = sent.slot;
-                  results[idx] = {
-                    slot: sent.slot,
-                    confirmations: null,
-                    err: null,
-                    status: { Ok: null },
-                    confirmationStatus: "confirmed",
-                  };
-                  sources.push("blood-node");
-                  return;
-                }
-                unresolvedAfterHot.push(idx);
-              }),
-            );
-          } else {
-            unresolvedAfterHot = unresolvedIndices;
-          }
-        } else {
-          await Promise.all(
-            sigs.map(async (sig, idx) => {
-              const [sent, svmRaw] = await Promise.all([
-                deps.seenByNode(sig as string).catch(() => null),
-                deps.readMarketJson(`/market/explorer/tx/${sig}`, 5).catch(() => null),
-              ]);
-
-              const svmTx = parseSvmTx(svmRaw);
-              if (svmTx && svmTx.slot !== null) {
-                if (svmTx.slot > maxSlot) maxSlot = svmTx.slot;
-                const errVal = svmTx.ok ? null : (svmTx.err ?? { Custom: 0 });
-                results[idx] = {
-                  slot: svmTx.slot,
-                  confirmations: null,
-                  err: errVal,
-                  status: svmTx.ok ? { Ok: null } : { Err: errVal },
-                  confirmationStatus: "confirmed",
-                };
-                sources.push("blood-svm");
-                return;
-              }
-
-              if (sent && sent.slot !== undefined) {
-                if (sent.slot > maxSlot) maxSlot = sent.slot;
-                results[idx] = {
-                  slot: sent.slot,
-                  confirmations: null,
-                  err: null,
-                  status: { Ok: null },
-                  confirmationStatus: "confirmed",
-                };
-                sources.push("blood-node");
-                return;
-              }
-
-              unresolvedAfterHot.push(idx);
-            }),
-          );
+        try {
+          const { slot, value, sources } = await statusesOf(sigs as string[], ...arr.slice(1));
+          return {
+            response: makeRpcResult(id, { context: { slot: slot || (await currentLiveSlot()) }, value }),
+            source: mergeBloodSources(sources),
+            rpcCalls: 1,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, info.code, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
         }
-
-        // Preserve deterministic ordering after parallel seenByNode checks.
-        unresolvedAfterHot.sort((a, b) => a - b);
-
-        // Tier 3: Blood State NVMe batch POST /state/statuses for any sigs not found in Blood SVM / Blood Node.
-        const missingIndices: number[] = [];
-        if (unresolvedAfterHot.length > 0 && typeof deps.postStateJson === "function") {
-          const checkSigs = unresolvedAfterHot.map((idx) => sigs[idx] as string);
-          const stateRaw = await deps
-            .postStateJson("/state/statuses", checkSigs.join("\n"), 2_000)
-            .catch(() => null);
-          const parsedState = parseStateStatusesBatch(stateRaw, unresolvedAfterHot.length);
-          if (parsedState && parsedState.slot > maxSlot) maxSlot = parsedState.slot;
-
-          for (let i = 0; i < unresolvedAfterHot.length; i++) {
-            const idx = unresolvedAfterHot[i];
-            const entry = parsedState?.statuses[i] ?? null;
-            if (entry) {
-              if (entry.slot > maxSlot) maxSlot = entry.slot;
-              results[idx] = {
-                slot: entry.slot,
-                confirmations: null,
-                err: entry.err,
-                status: entry.err === null ? { Ok: null } : { Err: entry.err },
-                confirmationStatus: entry.confirmationStatus,
-              };
-              sources.push("blood-state");
-            } else {
-              missingIndices.push(idx);
-            }
-          }
-        } else {
-          for (const idx of unresolvedAfterHot) missingIndices.push(idx);
-        }
-
-        let rpcCalls = 0;
-        if (missingIndices.length > 0) {
-          const missingSigs = missingIndices.map((idx) => sigs[idx] as string);
-          try {
-            const rpcRes = await deps.rpcCall<{
-              context?: { slot?: number };
-              value?: unknown[];
-            }>("getSignatureStatuses", missingSigs, ...(config ? [config] : []));
-            rpcCalls = 1;
-            sources.push("rpc-fallback");
-            const rpcSlot = asPosInt(rpcRes?.context?.slot);
-            if (rpcSlot !== null && rpcSlot > maxSlot) maxSlot = rpcSlot;
-            const rpcValues = Array.isArray(rpcRes?.value) ? rpcRes.value : [];
-            for (let i = 0; i < missingIndices.length; i++) {
-              results[missingIndices[i]] = rpcValues[i] ?? null;
-            }
-          } catch (err) {
-            if (sources.length === 0) {
-              const info = extractRpcErrorDetails(err);
-              return {
-                response: makeRpcError(id, info.code, info.message, info.data),
-                source: "rpc-fallback",
-                rpcCalls: 1,
-              };
-            }
-          }
-        }
-
-        if (maxSlot === 0) maxSlot = await currentLiveSlot();
-        return {
-          response: makeRpcResult(id, { context: { slot: maxSlot }, value: results }),
-          source: mergeBloodSources(sources),
-          rpcCalls,
-        };
       }
 
       // 10b. getSignaturesForAddress (Blood State NVMe GET /state/signatures/:address when complete or contiguous tip satisfies limit, else RPC)
@@ -3742,7 +3563,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               .readStateJson!(`/state/signatures/${address}?${qs.toString()}`, 1, 2_000)
               .catch(() => null),
           );
-          if (stateSigs) {
+          if (stateSigs && !stateSigs.open) {
             const hasFullContiguousTip =
               !hasBefore && stateSigs.signatures.length >= requestedLimit;
             if (stateSigs.complete || hasFullContiguousTip || bloodOnly) {
@@ -3755,6 +3576,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           }
         }
 
+        // One whose result is on its way is left out by our RPC, or shown as what it is.
         const forwardArgs = stripConfigKey(arr, 1, "bloodOnly");
         try {
           const sigs = await deps.rpcCall<unknown>("getSignaturesForAddress", ...forwardArgs);
@@ -4649,7 +4471,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
       case "simulateBundle":
         return handleSimulateBundle(id, params);
 
-      // 17c. getBundleStatuses (Jito Block Engine + Blood NVMe / SVM 0-RPC cross-verification)
+      // 17c. getBundleStatuses: from Jito, and what it no longer knows from the results of the transactions
       case "getBundleStatuses": {
         const bundleIds = arr[0];
         if (
@@ -4729,105 +4551,34 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             }
           }
 
-          if (
-            missingTracked.length > 0 &&
-            (typeof deps.postStateJson === "function" || typeof deps.postMarketJson === "function")
-          ) {
-            const allSigs = Array.from(
-              new Set(missingTracked.flatMap((entry) => entry.signatures)),
-            );
-            const sigStatuses = new Map<
-              string,
-              { slot: number; err: unknown; source: "blood-state" | "blood-svm" }
-            >();
-
-            if (typeof deps.postStateJson === "function" && allSigs.length > 0) {
-              const stateRaw = await deps
-                .postStateJson("/state/statuses", allSigs.join("\n"), 2_000)
-                .catch(() => null);
-              const parsedState = parseStateStatusesBatch(stateRaw, allSigs.length);
-              if (parsedState) {
-                if (parsedState.slot > contextSlot) contextSlot = parsedState.slot;
-                for (let i = 0; i < allSigs.length; i++) {
-                  const entry = parsedState.statuses[i];
-                  if (entry) {
-                    sigStatuses.set(allSigs[i], {
-                      slot: entry.slot,
-                      err: entry.err,
-                      source: "blood-state",
-                    });
-                    if (entry.slot > contextSlot) contextSlot = entry.slot;
-                  }
-                }
-              }
-            }
-
-            const unresolvedSigs = allSigs.filter((sig) => !sigStatuses.has(sig));
-            if (typeof deps.postMarketJson === "function" && unresolvedSigs.length > 0) {
-              const svmRaw = await deps
-                .postMarketJson("/market/rpc/statuses", unresolvedSigs.join("\n"), 2_000)
-                .catch(() => null);
-              const parsedSvm = parseSvmStatusesBatch(svmRaw, unresolvedSigs.length);
-              if (parsedSvm) {
-                if (parsedSvm.slot > contextSlot) contextSlot = parsedSvm.slot;
-                for (let i = 0; i < unresolvedSigs.length; i++) {
-                  const entry = parsedSvm.statuses[i];
-                  if (entry) {
-                    sigStatuses.set(unresolvedSigs[i], {
-                      slot: entry.slot,
-                      err: entry.ok ? null : (entry.err ?? { Custom: 0 }),
-                      source: "blood-svm",
-                    });
-                    if (entry.slot > contextSlot) contextSlot = entry.slot;
-                  }
-                }
-              }
-            }
-
-            const sources: BloodSource[] = validExisting.length > 0 ? ["blood-jito"] : [];
+          const allSigs = Array.from(new Set(missingTracked.flatMap((entry) => entry.signatures)));
+          const told = allSigs.length > 0 ? await statusesOf(allSigs).catch(() => null) : null;
+          if (told) {
             const mergedValue: unknown[] = [...validExisting];
-            let synthesizedCount = 0;
-
             for (const item of missingTracked) {
-              let allLanded = true;
-              let bundleMaxSlot = 0;
-              let firstErr: unknown = null;
-              const bundleSources: ("blood-state" | "blood-svm")[] = [];
-
-              for (const sig of item.signatures) {
-                const st = sigStatuses.get(sig);
-                if (!st) {
-                  allLanded = false;
-                  break;
-                }
-                if (st.slot > bundleMaxSlot) bundleMaxSlot = st.slot;
-                if (firstErr === null && st.err !== null) firstErr = st.err;
-                bundleSources.push(st.source);
-              }
-
-              if (allLanded) {
-                if (bundleMaxSlot > contextSlot) contextSlot = bundleMaxSlot;
-                mergedValue.push({
-                  bundle_id: item.bundleId,
-                  transactions: [...item.signatures],
-                  slot: bundleMaxSlot,
-                  confirmation_status: "confirmed",
-                  err: firstErr === null ? { Ok: null } : { Err: firstErr },
-                });
-                synthesizedCount++;
-                for (const s of bundleSources) sources.push(s);
-              }
+              // As long as one of them is open, nobody can say how the bundle ended.
+              const ends = item.signatures.map((sig) => told.value[allSigs.indexOf(sig)]);
+              if (ends.includes(null)) continue;
+              const slot = Math.max(...ends.map((end) => asNonNegInt(end?.slot) ?? 0));
+              const err = ends.find((end) => end?.err !== null)?.err ?? null;
+              contextSlot = Math.max(contextSlot, slot);
+              mergedValue.push({
+                bundle_id: item.bundleId,
+                transactions: [...item.signatures],
+                slot,
+                confirmation_status: "confirmed",
+                err: err === null ? { Ok: null } : { Err: err },
+              });
             }
 
-            if (synthesizedCount > 0) {
-              if (contextSlot === 0) contextSlot = await currentLiveSlot();
+            if (mergedValue.length > validExisting.length) {
               return {
                 response: makeRpcResult(id, {
-                  context: { slot: contextSlot },
+                  context: { slot: Math.max(contextSlot, told.slot) },
                   value: mergedValue,
                 }),
-                source: mergeBloodSources(sources),
-                rpcCalls: 0,
+                source: mergeBloodSources([...(validExisting.length > 0 ? ["blood-jito" as const] : []), ...told.sources]),
+                rpcCalls: 1,
               };
             }
           }

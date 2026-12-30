@@ -686,12 +686,12 @@ test("inWords(journey) formats Jito MEV Shield waiting & landed states accuratel
     jito: true,
     bundleId: BUNDLE_ID,
     dryRunPassed: true,
-  });
+  }, "sending");
   assert.match(waitingWords, /Jito MEV Shield/i);
   assert.match(waitingWords, /waiting|bundle/i);
   assert.equal(waitingWords.includes("An RPC server sent it"), false);
 
-  const landedWords = inWords({
+  const landed: Journey = {
     signature: SIG,
     helped: false,
     leaders: 0,
@@ -700,26 +700,15 @@ test("inWords(journey) formats Jito MEV Shield waiting & landed states accuratel
     jito: true,
     bundleId: BUNDLE_ID,
     dryRunPassed: true,
-  });
+  };
+  const landedWords = inWords(landed, "done");
   assert.match(landedWords, /Jito MEV Shield/i);
   assert.ok(landedWords.includes("486,871,228"));
   assert.ok(landedWords.includes("0.6 s"));
   assert.equal(landedWords.includes("An RPC server sent it"), false);
 
-  const landedWsWords = inWords({
-    signature: SIG,
-    helped: false,
-    leaders: 0,
-    slot: SLOT,
-    ms: 410,
-    viaWs: true,
-    jito: true,
-    bundleId: BUNDLE_ID,
-    dryRunPassed: true,
-  });
-  assert.match(landedWsWords, /Jito MEV Shield/i);
-  assert.ok(landedWsWords.includes("Confirmed directly in block 486,871,228, 0.4 s after it was sent."));
-  assert.equal(landedWsWords.includes("An RPC server sent it"), false);
+  // In a block, and nobody has said yet how it ended there.
+  assert.equal(inWords(landed, "sending"), `${landedWords} Waiting for the result.`);
 
   const doubtWords = inWords({
     signature: SIG,
@@ -727,7 +716,7 @@ test("inWords(journey) formats Jito MEV Shield waiting & landed states accuratel
     leaders: 0,
     jito: true,
     doubt: "The price moved. Try again or allow more slippage.",
-  });
+  }, "sending");
   assert.equal(doubtWords, "It may not go through. The price moved.");
 });
 
@@ -793,23 +782,19 @@ test("non-Jito follow() and inWords() behavior remains 100% preserved", async (t
 
   // Exact non-Jito copy regression checks
   assert.equal(
-    inWords({ signature: SIG, helped: false, leaders: 0 }),
+    inWords({ signature: SIG, helped: false, leaders: 0 }, "sending"),
     "Our node has it and waits for the next leader.",
   );
   assert.equal(
-    inWords({ signature: SIG, helped: false, leaders: 1, slot: SLOT, ms: 612 }),
+    inWords({ signature: SIG, helped: false, leaders: 1, slot: SLOT, ms: 612 }, "done"),
     "Our node sent it straight to the leader. In block 486,871,228, 0.6 s after it was sent.",
   );
   assert.equal(
-    inWords({ signature: SIG, helped: false, leaders: 1, slot: SLOT, ms: 410, viaWs: true }),
-    "Our node sent it straight to the leader. Confirmed directly in block 486,871,228, 0.4 s after it was sent.",
-  );
-  assert.equal(
-    inWords({ signature: SIG, helped: true, leaders: 0, slot: SLOT }),
+    inWords({ signature: SIG, helped: true, leaders: 0, slot: SLOT }, "done"),
     "An RPC server sent it this time. In block 486,871,228.",
   );
   assert.equal(
-    inWords({ signature: SIG, helped: true, leaders: 2, slot: SLOT, ms: 5_013 }),
+    inWords({ signature: SIG, helped: true, leaders: 2, slot: SLOT, ms: 5_013 }, "done"),
     "Our node and an RPC server both sent it. In block 486,871,228, 5.0 s after it was sent.",
   );
 });

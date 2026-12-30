@@ -15,7 +15,6 @@ import {
   ShieldWarning,
   Trash,
   Warning,
-  WarningCircle,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ask } from "@/lib/ask";
@@ -53,8 +52,10 @@ import {
 import { SolMark } from "../icons/BrandIcons";
 import { TokenFace } from "../trade/TokenPicker";
 import { TradeWalletVault } from "../trade/TradeWalletVault";
+import { Unsure } from "../trade/Unsure";
 import { Way } from "../Way";
 import { CopyOut } from "./CopyOut";
+import { HowItWent, onItsWay } from "./HowItWent";
 
 type ActionPanel = "overview" | "deposit" | "withdraw" | "backup";
 
@@ -326,16 +327,17 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
         : null;
   const canDeposit = Boolean(externalAddress) && depositLamports > 0n && depositProblem === null && !depositBusy;
 
+  const tellDeposit = (stage: Stage) => {
+    setDepositStage(stage);
+    if (stage.at === "done") {
+      setDepositInput("");
+      void refreshBalances();
+    }
+  };
   const handleDeposit = async () => {
     if (!externalAddress || !canDeposit) return;
     setDepositStage(null);
-    await depositSolToInstant(externalAddress, instantAddress, depositLamports, (stage) => {
-      setDepositStage(stage);
-      if (stage.at === "done") {
-        setDepositInput("");
-        void refreshBalances();
-      }
-    });
+    await depositSolToInstant(externalAddress, instantAddress, depositLamports, tellDeposit);
   };
 
   // Withdraw calculations & handlers.
@@ -380,31 +382,31 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
     setWithdrawStage(null);
   };
 
+  const tellWithdraw = (stage: Stage) => {
+    setWithdrawStage(stage);
+    if (stage.at === "done") {
+      setWithdrawTyped("");
+      setWithdrawAll(false);
+      void refreshBalances();
+    }
+  };
   const handleWithdrawSol = async () => {
     if (!canWithdrawSol || instantSol === null) return;
     setWithdrawStage(null);
     // Everything goes by the balance, not by the amount on the screen: the fee may have moved since Max was pressed.
     const amount = withdrawLeaves === 0n ? { all: instantSol } : withdrawLamports;
-    await withdrawSolFromInstant(instantAddress, trimmedDest, amount, (stage) => {
-      setWithdrawStage(stage);
-      if (stage.at === "done") {
-        setWithdrawTyped("");
-        setWithdrawAll(false);
-        void refreshBalances();
-      }
-    });
+    await withdrawSolFromInstant(instantAddress, trimmedDest, amount, tellWithdraw);
   };
 
+  const tellToken = (mint: string) => (stage: Stage) => {
+    setTokenStages((prev) => ({ ...prev, [mint]: stage }));
+    if (stage.at === "done") void refreshBalances();
+  };
   const handleWithdrawToken = async (token: Held) => {
     if (!validDestination || withdrawBusy || anyTokenWithdrawing) return;
     const units = BigInt(token.amount);
     if (units <= 0n) return;
-    await withdrawTokenFromInstant(instantAddress, trimmedDest, { mint: token.mint, newer: token.newer }, units, (stage) => {
-      setTokenStages((prev) => ({ ...prev, [token.mint]: stage }));
-      if (stage.at === "done") {
-        void refreshBalances();
-      }
-    });
+    await withdrawTokenFromInstant(instantAddress, trimmedDest, { mint: token.mint, newer: token.newer }, units, tellToken(token.mint));
   };
 
   // Key / Backup handlers.
@@ -749,37 +751,14 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                   ) : depositStage?.at === "sending" ? (
                     <>
                       <CircleNotch size={17} weight="bold" className="animate-spin" />
-                      Sending…
+                      {onItsWay(depositStage)}
                     </>
                   ) : (
                     <>Deposit from {externalName}</>
                   )}
                 </button>
 
-                {depositStage?.at === "done" && (
-                  <div className="mt-2.5 flex items-center justify-between gap-2 rounded-[10px] border border-up/35 bg-[#0f1f17] px-3 py-2 text-[13.5px] text-up">
-                    <span className="inline-flex items-center gap-1.5 font-semibold">
-                      <CheckCircle size={16} weight="fill" />
-                      Deposited!
-                    </span>
-                    <a
-                      href={elsewhere("tx", depositStage.journey.signature)}
-                      target="_blank"
-                      rel="noreferrer"
-                      title="Open transaction in Blood Explorer"
-                      className="inline-flex items-center gap-1 text-white/80 transition-colors hover:text-white"
-                    >
-                      See tx <ArrowUpRight size={14} weight="bold" />
-                    </a>
-                  </div>
-                )}
-
-                {depositStage?.at === "failed" && (
-                  <p className="mt-2.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] text-down">
-                    <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" />
-                    <span className="min-w-0 flex-1 break-words">{depositStage.why}</span>
-                  </p>
-                )}
+                <HowItWent stage={depositStage} done="Deposited!" tell={tellDeposit} />
 
                 <p className="mt-2.5 text-[12.5px] leading-snug text-white/60">
                   Or transfer SOL directly to your Instant Wallet address from any wallet or exchange.
@@ -947,37 +926,14 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                 ) : withdrawStage?.at === "sending" ? (
                   <>
                     <CircleNotch size={17} weight="bold" className="animate-spin" />
-                    Sending…
+                    {onItsWay(withdrawStage)}
                   </>
                 ) : (
                   "Withdraw SOL (0 popups)"
                 )}
               </button>
 
-              {withdrawStage?.at === "done" && (
-                <div className="mt-2.5 flex items-center justify-between gap-2 rounded-[10px] border border-up/35 bg-[#0f1f17] px-3 py-2 text-[13.5px] text-up">
-                  <span className="inline-flex items-center gap-1.5 font-semibold">
-                    <CheckCircle size={16} weight="fill" />
-                    Withdrawn!
-                  </span>
-                  <a
-                    href={elsewhere("tx", withdrawStage.journey.signature)}
-                    target="_blank"
-                    rel="noreferrer"
-                    title="Open transaction in Blood Explorer"
-                    className="inline-flex items-center gap-1 text-white/80 transition-colors hover:text-white"
-                  >
-                    See tx <ArrowUpRight size={14} weight="bold" />
-                  </a>
-                </div>
-              )}
-
-              {withdrawStage?.at === "failed" && (
-                <p className="mt-2.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] text-down">
-                  <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" />
-                  <span className="min-w-0 flex-1 break-words">{withdrawStage.why}</span>
-                </p>
-              )}
+              <HowItWent stage={withdrawStage} done="Withdrawn!" tell={tellWithdraw} />
             </div>
 
             {tokensUnread && <p className="px-1 text-[13px] text-white/60">The tokens cannot be read right now.</p>}
@@ -1021,6 +977,11 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                             )}
                           </button>
                         </div>
+                        {st?.at === "unknown" && (
+                          <div className="mt-1.5 flex text-[12px] leading-snug text-white/80">
+                            <Unsure stage={st} tell={tellToken(token.mint)} />
+                          </div>
+                        )}
                         {st?.at === "failed" && (
                           <p className="mt-1.5 whitespace-normal break-words text-[12px] text-down">{st.why}</p>
                         )}

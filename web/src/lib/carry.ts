@@ -1,9 +1,10 @@
 import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
-import { ask, Said } from "./ask.ts";
+import { ask, Said, sleep, Unsaid } from "./ask.ts";
+import { base58 } from "./base58.ts";
 import { BLOOD_DIRECT_RPC_URL, getBloodStateSnapshot } from "./blood-socket.ts";
 import { atNode } from "./door.ts";
 import { JITO_TIP_ACCOUNTS } from "./jito.ts";
-import { follow, type Given, type Journey, type Look, PATIENCE_MS } from "./journey.ts";
+import { follow, type Given, type Journey, lookAt, PATIENCE_MS, Untold } from "./journey.ts";
 import { pickJitoTipAccount } from "./mev-shield.ts";
 import { clampPriorityFee, DEFAULT_PRIORITY_FEE_UL } from "./priority-fee-read.ts";
 import type { Quote } from "./quote.ts";
@@ -14,12 +15,23 @@ import { CLOSED } from "./why.ts";
 // Everything a visitor signs: built here, signed in the wallet, and followed on its way to the chain until it is done.
 // The Solana library is loaded with the first signature, not with the page.
 
-/** Where a transaction is on its way. `step` counts from 0 when there is more than one to sign. */
+/**
+ * Where a transaction is on its way. `step` counts from 0 when there is more than one to sign. It is "sending" as long as its
+ * result is open, in a block or not, and "unknown" once time is up. That is neither of the two ends: whoever shows it says
+ * where to look it up, and goes on asking with `askOn`.
+ */
 export type Stage =
   | { at: "signing"; step: number; steps: number }
   | { at: "sending"; step: number; steps: number; journey: Journey }
+  | Unknown
   | { at: "done"; journey: Journey }
   | { at: "failed"; why: string };
+export interface Unknown {
+  at: "unknown";
+  step: number;
+  steps: number;
+  journey: Journey;
+}
 
 type Tell = (stage: Stage) => void;
 type Signer = "active" | "external" | "instant";
@@ -383,6 +395,7 @@ async function through(
   // The wallet signs first, because it may add checks of its own; the fresh keys sign what it hands back.
   if (finalOrder.keys?.length) signed.partialSign(...finalOrder.keys);
   const transaction = Buffer.from(signed.serialize()).toString("base64");
+  const signature = base58(signed.signatures[0].signature!);
   return follow({
     give: (again) =>
       ask<Given>("/api/send", {
@@ -394,15 +407,20 @@ async function through(
           ...(mevShield ? { jito: true } : {}),
           ...(dryRun ? { dryRun: true } : {}),
         }),
+      }).catch((error: unknown) => {
+        // Without an answer, somebody may have it all the same. So it is looked for like one that was taken.
+        if (again || !(error instanceof Unsaid) || error.turnedAway) throw error;
+        return { signature, by: mevShield ? "jito" : "node", doubt: error.message };
       }),
-    look: (signature) => ask<Look>(`/api/tx/${signature}`, { cache: "no-store" }),
+    look: lookAt,
     tell: (journey) => tell({ at: "sending", step, steps, journey }),
     watch: watchSignatureViaWs,
   });
 }
 
 /**
- * Runs orders one after the other and tells how far they are. Whatever goes wrong is told as well, never thrown.
+ * Runs orders one after the other and tells how far they are. Whatever goes wrong is told as well, never thrown, and after
+ * one that nobody can say anything about there is no next one.
  * Returns how many of them went through, whether that was all, and the block of the last one.
  */
 async function run(
@@ -413,19 +431,43 @@ async function run(
   options?: SwapOptions,
 ): Promise<{ went: number; all: boolean; slot?: number }> {
   const went: Journey[] = [];
+  let steps = 0;
   try {
     const list = await orders();
+    steps = list.length;
     for (const order of list) {
-      went.push(await through(order, user, tell, went.length, list.length, signer, options));
+      went.push(await through(order, user, tell, went.length, steps, signer, options));
     }
     tell({ at: "done", journey: went[went.length - 1] });
     return { went: went.length, all: true, slot: went.at(-1)?.slot };
   } catch (error) {
-    if (!(error instanceof Said)) console.error(error);
-    tell({ at: "failed", why: error instanceof Said ? error.message : "Something went wrong. Try again." });
+    if (error instanceof Untold) tell({ at: "unknown", step: went.length, steps, journey: error.journey });
+    else {
+      if (!(error instanceof Said)) console.error(error);
+      tell({ at: "failed", why: error instanceof Said ? error.message : "Something went wrong. Try again." });
+    }
     return { went: went.length, all: false };
   } finally {
-    void import("./holdings").then(({ readHoldings }) => readHoldings());
+    readAgain();
+  }
+}
+
+const readAgain = () => void import("./holdings").then(({ readHoldings }) => readHoldings());
+
+/** So long and so often one is asked about that is "unknown". That is enough for the validators' own word, the slowest there is. */
+const [LATE_MS, LATE_STEP_MS] = [120_000, 2_000];
+
+/** Goes on asking how one ended that is "unknown", as long as somebody wants to know, and tells it. */
+export async function askOn({ step, steps, journey }: Unknown, tell: Tell, wanted: () => boolean): Promise<void> {
+  for (const start = Date.now(); wanted() && Date.now() - start < LATE_MS; await sleep(LATE_STEP_MS)) {
+    const look = await lookAt(journey.signature).catch(() => null);
+    if (!wanted()) return;
+    if (look?.status !== "done" && look?.status !== "failed") continue;
+    readAgain();
+    if (look.status === "failed") return tell({ at: "failed", why: look.error ?? "It failed on the chain." });
+    // What was to come after it has never been signed.
+    if (step + 1 < steps) return tell({ at: "failed", why: `Step ${step + 1} of ${steps} went through. The next one was not sent.` });
+    return tell({ at: "done", journey: { ...journey, slot: look.slot ?? journey.slot } });
   }
 }
 

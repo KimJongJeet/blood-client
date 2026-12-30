@@ -5,7 +5,6 @@ import {
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "../src/lib/blood-rpc.ts";
-import type { Sent } from "../src/lib/journey.ts";
 import { type PoolView, SOL_MINT, type Token, USDC_MINT } from "../src/lib/token.ts";
 import {
   assembleHeldTokens,
@@ -17,12 +16,9 @@ import {
   mergeWalletTokens,
   parseJsonSafe,
   parseSvmDasAsset,
-  parseSvmTxStatus,
   resolveHybridBalance,
-  resolveHybridTxStatus,
   type RpcParsedTokenAccount,
 } from "../src/lib/wallet-hybrid.ts";
-import { why } from "../src/lib/why.ts";
 
 const OWNER = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
 const MINT_PUMP = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
@@ -31,8 +27,6 @@ const MINT_T22 = "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi";
 const MINT_NFT = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 const MINT_SHARE = "8uKzq9nHjHtuvGxMTRybhtrx9pqs4nXxpFyLhwDhduuK";
 const POOL_ADDR = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9";
-const SIG_OK = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
-const SIG_OTHER = "4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZAMdL4VZHirAnRqrDCn4ZGs1oCAktWBgee5Z1z7Q2t7M6tE5wG4qT9n1a";
 
 function makeRpcAccount(mint: string, amount: string, decimals: number, owner?: string): RpcParsedTokenAccount {
   return {
@@ -385,130 +379,6 @@ test("determineWalletHeaders reports exact X-Blood-Source and X-Blood-Rpc-Calls 
     }),
     { source: "blood-hybrid", rpcCalls: 1 },
   );
-});
-
-test("Blood SVM /market/explorer/tx/<sig> ok:true confirms instantly at 0 RPC while ok:false falls through for why() error", async () => {
-  const nodeSeen: Sent = { leaders: 4, slot: 320_200_005, ms: 380, over: false };
-
-  // 1. Canonical nested Blood SVM explorer tx payload with ok: true -> instant "done" at 0 RPC!
-  let rpcCalled = 0;
-  const fastDone = await resolveHybridTxStatus({
-    signature: SIG_OK,
-    node: nodeSeen,
-    svmTxRaw: {
-      at: 1_735_450_000,
-      sol: 190.5,
-      tx: {
-        sig: SIG_OK,
-        slot: 320_200_005,
-        at: 1_735_450_000,
-        ok: true,
-        kind: 1,
-      },
-    },
-    fetchRpcStatus: async () => {
-      rpcCalled++;
-      return { status: "done", slot: 320_200_005 };
-    },
-    explainError: why,
-  });
-
-  assert.equal(rpcCalled, 0);
-  assert.deepEqual(fastDone, {
-    look: { status: "done", slot: 320_200_005, node: nodeSeen },
-    source: "blood-svm",
-    rpcCalls: 0,
-  });
-
-  // 2. Blood SVM ok: false -> MUST fall through to upstream RPC so why(...) returns the exact human-readable error!
-  const rpcErr = { InstructionError: [2, { Custom: 6002 }] };
-  const failedViaRpc = await resolveHybridTxStatus({
-    signature: SIG_OK,
-    node: nodeSeen,
-    svmTxRaw: {
-      tx: { sig: SIG_OK, slot: 320_200_006, ok: false },
-    },
-    fetchRpcStatus: async () => {
-      rpcCalled++;
-      return { status: "failed", error: why({ err: rpcErr }), slot: 320_200_006 };
-    },
-    explainError: why,
-  });
-
-  assert.equal(rpcCalled, 1);
-  assert.equal(failedViaRpc?.source, "rpc-fallback");
-  assert.equal(failedViaRpc?.rpcCalls, 1);
-  assert.equal(failedViaRpc?.look.status, "failed");
-  assert.equal(failedViaRpc?.look.slot, 320_200_006);
-  assert.equal(failedViaRpc?.look.error, why({ err: rpcErr }));
-
-  // 3. Blood SVM ok: false when upstream RPC is down -> still degrades cleanly to failed verdict at 0 RPC!
-  const failedOffline = await resolveHybridTxStatus({
-    signature: SIG_OK,
-    node: nodeSeen,
-    svmTxRaw: {
-      tx: { sig: SIG_OK, slot: 320_200_007, ok: false, err: "BlockhashNotFound" },
-    },
-    fetchRpcStatus: async () => {
-      throw new Error("RPC down");
-    },
-    explainError: why,
-  });
-  assert.equal(failedOffline?.source, "blood-svm");
-  assert.equal(failedOffline?.rpcCalls, 0);
-  assert.equal(failedOffline?.look.status, "failed");
-  assert.equal(failedOffline?.look.slot, 320_200_007);
-  assert.match(failedOffline?.look.error ?? "", /sign/i);
-
-  // 4. Mismatched signature or invalid slot in SVM payload is ignored safely and falls through to RPC.
-  assert.equal(parseSvmTxStatus({ tx: { sig: SIG_OTHER, slot: 320_200_008, ok: true } }, SIG_OK), null);
-  assert.equal(parseSvmTxStatus({ tx: { sig: SIG_OK, slot: 0, ok: true } }, SIG_OK), null);
-  assert.equal(parseSvmTxStatus({ tx: { sig: SIG_OK, slot: 320_200_008 } }, SIG_OK), null);
-
-  let fallbackCalls = 0;
-  const rpcDone = await resolveHybridTxStatus({
-    signature: SIG_OK,
-    node: null,
-    svmTxRaw: null,
-    fetchRpcStatus: async () => {
-      fallbackCalls++;
-      return { status: "done", slot: 320_200_009 };
-    },
-    explainError: why,
-  });
-  assert.equal(fallbackCalls, 1);
-  assert.deepEqual(rpcDone, {
-    look: { status: "done", slot: 320_200_009, node: null },
-    source: "rpc-fallback",
-    rpcCalls: 1,
-  });
-
-  // 5. Node-only telemetry when RPC fails and SVM has not seen tx yet -> pending; both null -> null (502).
-  const nodeOnly = await resolveHybridTxStatus({
-    signature: SIG_OK,
-    node: nodeSeen,
-    svmTxRaw: null,
-    fetchRpcStatus: async () => {
-      throw new Error("RPC down");
-    },
-    explainError: why,
-  });
-  assert.deepEqual(nodeOnly, {
-    look: { status: "pending", node: nodeSeen },
-    source: "blood-node",
-    rpcCalls: 0,
-  });
-
-  const allDown = await resolveHybridTxStatus({
-    signature: SIG_OK,
-    node: null,
-    svmTxRaw: null,
-    fetchRpcStatus: async () => {
-      throw new Error("RPC down");
-    },
-    explainError: why,
-  });
-  assert.equal(allDown, null);
 });
 
 test("parseSvmDasAsset and hydrateMintsViaSvmDas decode SPL & Token-2022 mints at 0 RPC and isolate misses", async () => {

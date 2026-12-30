@@ -9,7 +9,7 @@ import {
   toRpcAccountValue,
 } from "@/lib/blood-rpc";
 import { giveToNode } from "@/lib/courier";
-import { jitoSendTransaction } from "@/lib/jito";
+import { JITO_ERR_INVALID_PARAMS, jitoSendTransaction } from "@/lib/jito";
 import type { Given } from "@/lib/journey";
 import { postMarket, postState, readNode } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
@@ -280,9 +280,12 @@ export async function POST(request: Request) {
           dryRunHeader,
         );
       }
+      // What Jito says no to, nobody has, unless it is there already. If it says nothing it may have it, and the page goes on
+      // looking for it.
+      const refused = jitoRes.code === JITO_ERR_INVALID_PARAMS && !/already/i.test(jitoRes.message);
       return refuseWithHeaders(
         JITO_REJECTED_ERROR,
-        isJitoRateLimit(jitoRes.code, jitoRes.message) ? 429 : 502,
+        isJitoRateLimit(jitoRes.code, jitoRes.message) ? 429 : refused ? 422 : 502,
         "blood-jito",
         0,
         dryRunHeader,
@@ -293,9 +296,8 @@ export async function POST(request: Request) {
   }
 
   // Step C: Standard Blood Node QUIC courier -> RPC fallback.
-  if (!again && !isTooMuch(request, "node", NODE_MOST) && (await giveToNode(bytes))) {
-    return given({ signature, by: "node", ...dryRunField }, "blood-quic", 0, dryRunHeader);
-  }
+  const taken = !again && !isTooMuch(request, "node", NODE_MOST) && (await giveToNode(bytes));
+  if (taken) return given({ signature, by: "node", ...dryRunField }, "blood-quic", 0, dryRunHeader);
   try {
     await rpc<string>("sendTransaction", text, { encoding: "base64", preflightCommitment: "confirmed", maxRetries: 5 });
     return given({ signature, by: "rpc", ...dryRunField }, "rpc-fallback", 1, dryRunHeader);
@@ -309,8 +311,8 @@ export async function POST(request: Request) {
       return given({ signature, by: "node", ...dryRunField }, "rpc-fallback", 1, dryRunHeader);
     }
     const doubt = why(data, programs);
-    // Our node still has it, so it may land yet: this is no refusal.
-    return again
+    // Our node still has it, or may have it, so it may land yet: this is no refusal.
+    return again || taken === null
       ? given({ signature, by: "node", doubt }, "rpc-fallback", 1, dryRunHeader)
       : refuseWithHeaders(doubt, 422, "rpc-fallback", 1, dryRunHeader);
   }

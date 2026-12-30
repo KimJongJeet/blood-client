@@ -1,12 +1,13 @@
 "use client";
 
-import { ArrowUpRight, CheckCircle, CircleNotch, PaperPlaneTilt, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
+import { ArrowUpRight, CheckCircle, CircleNotch, PaperPlaneTilt, Question, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { elsewhere } from "@/lib/block";
 import type { Stage } from "@/lib/carry";
 import { inWords } from "@/lib/journey";
 import { useWalletOptions, wallet } from "@/lib/wallet";
 import { Button } from "../Button";
+import { Unsure } from "./Unsure";
 
 export const busy = (stage: Stage | null) => stage?.at === "signing" || stage?.at === "sending";
 
@@ -22,12 +23,15 @@ const TONE_CLASS: Record<ActTone, string> = {
 /** The big button of a card that ends in the wallet. Under it stands how far the last press is and who took it to the chain. */
 export function Act({
   stage,
+  tell,
   onClick,
   done,
   tone = "blood",
   children,
 }: {
   stage: Stage | null;
+  /** Hears how a transaction ended that nobody could say anything about in time. */
+  tell: (stage: Stage) => void;
   onClick: () => void;
   done: React.ReactNode;
   tone?: ActTone;
@@ -65,9 +69,12 @@ export function Act({
                   ) : (
                     <PaperPlaneTilt size={23} weight="fill" className="mt-px shrink-0 text-white/80" />
                   ))}
+                {stage.at === "unknown" && <Question size={23} weight="fill" className="mt-px shrink-0 text-white/80" />}
                 {stage.at === "failed" && <WarningCircle size={23} weight="fill" className="mt-px shrink-0 text-white/80" />}
                 {stage.at === "failed" ? (
                   <span className="[overflow-wrap:anywhere]">{stage.why}</span>
+                ) : stage.at === "unknown" ? (
+                  <Unsure stage={stage} tell={tell} />
                 ) : (
                   <span className="grid flex-1 gap-1">
                     {stage.at === "done" && (
@@ -76,7 +83,7 @@ export function Act({
                         <a href={elsewhere("tx", stage.journey.signature)} target="_blank" rel="noreferrer" className="flex items-center gap-1 text-white/75 transition-colors hover:text-white">See it <ArrowUpRight size={17} /></a>
                       </span>
                     )}
-                    <span className="text-white/85">{inWords(stage.journey)}</span>
+                    <span className="text-white/85">{inWords(stage.journey, stage.at)}</span>
                     {(stage.journey.jito || stage.journey.dryRunPassed) && (
                       <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] font-medium leading-tight">
                         {stage.journey.jito && (

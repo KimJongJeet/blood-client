@@ -163,9 +163,6 @@ function createMockDeps(overrides: Partial<BloodRpcDeps> = {}) {
     async giveToNode() {
       return true;
     },
-    async seenByNode() {
-      return null;
-    },
     async readMarketJson() {
       return null;
     },
@@ -877,108 +874,46 @@ test("getBundleStatuses and getInflightBundleStatuses reject invalid bundle IDs 
   assert.equal(rpcLog.length, 0);
 });
 
-test("getBundleStatuses cross-verifies landed bundle signatures via Blood State NVMe (/state/statuses) at 0 RPC when Jito returns empty value", async () => {
+test("getBundleStatuses names a bundle that Jito has forgotten only once the result of every one in it is known", async () => {
   const tx1 = buildSignedLegacyTx("nvme-bundle-1");
   const tx2 = buildSignedV0Tx(5_000);
-  const stateStatusPosts: { path: string; body: string }[] = [];
-  let stateLandedSigs = new Set<string>([tx1.signature, tx2.signature]);
-
-  const { deps, rpcLog } = createMockDeps({
+  const passed = (slot: number) => ({ slot, confirmations: null, err: null, status: { Ok: null }, confirmationStatus: "finalized" });
+  const written = new Map<string, unknown>();
+  const { deps } = createMockDeps({
     async jitoSendBundle() {
       return { ok: true, bundleId: BUNDLE_ID_A, region: TEST_REGIONS[0] };
     },
     async jitoGetBundleStatuses() {
-      // Jito pruned or lagging -> empty value: []
-      return {
-        ok: true,
-        region: TEST_REGIONS[0],
-        result: { context: { slot: 360_500_005 }, value: [] },
-      };
+      return { ok: true, region: TEST_REGIONS[0], result: { context: { slot: 360_500_005 }, value: [] } };
     },
-    async postStateJson(path, body) {
-      if (path === "/state/statuses" && typeof body === "string") {
-        stateStatusPosts.push({ path, body });
-        const sigs = body.split("\n");
-        return {
-          slot: 360_500_020,
-          statuses: sigs.map((sig) => {
-            if (stateLandedSigs.has(sig)) {
-              return {
-                signature: sig,
-                found: true,
-                slot: sig === tx1.signature ? 360_500_014 : 360_500_016,
-                err: null,
-                confirmationStatus: "confirmed",
-              };
-            }
-            return {
-              signature: sig,
-              found: false,
-              slot: 0,
-              err: null,
-              confirmationStatus: "confirmed",
-            };
-          }),
-        };
-      }
-      return null;
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      assert.equal(method, "getSignatureStatuses");
+      return { context: { slot: 360_500_020 }, value: (params[0] as string[]).map((sig) => written.get(sig) ?? null) } as T;
     },
   });
   const dispatcher = createBloodRpcDispatcher(deps);
-
-  // 1. Submit bundle so dispatcher tracks bundleId -> [tx1.signature, tx2.signature]
-  const sent = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "sendBundle",
-    params: [[tx1.base64, tx2.base64], { encoding: "base64" }],
-  });
-  assert.equal(sent.source, "blood-jito");
-  assert.equal(sent.rpcCalls, 0);
+  const sent = await dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 1, method: "sendBundle", params: [[tx1.base64, tx2.base64], { encoding: "base64" }] });
   assert.equal("result" in sent.response && sent.response.result, BUNDLE_ID_A);
+  const statuses = async () => {
+    const { response, source } = await dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 2, method: "getBundleStatuses", params: [[BUNDLE_ID_A]] });
+    return { source, result: "result" in response && response.result };
+  };
+  const nothing = { source: "blood-jito", result: { context: { slot: 360_500_005 }, value: [] } };
+  const bundle = { bundle_id: BUNDLE_ID_A, transactions: [tx1.signature, tx2.signature], slot: 360_500_016, confirmation_status: "confirmed" };
 
-  // 2. Query getBundleStatuses -> Jito returns value: [] -> Blood State NVMe verifies all tracked sigs landed!
-  const statusRes = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "getBundleStatuses",
-    params: [[BUNDLE_ID_A]],
-  });
-  assert.equal(statusRes.rpcCalls, 0);
-  assert.equal(statusRes.source, "blood-state");
-  assert.equal(rpcLog.length, 0);
-  assert.equal(stateStatusPosts.length, 1);
-  assert.equal(stateStatusPosts[0].body, `${tx1.signature}\n${tx2.signature}`);
-  assert.ok("result" in statusRes.response);
-  assert.deepEqual(statusRes.response.result, {
-    context: { slot: 360_500_020 },
-    value: [
-      {
-        bundle_id: BUNDLE_ID_A,
-        transactions: [tx1.signature, tx2.signature],
-        slot: 360_500_016,
-        confirmation_status: "confirmed",
-        err: { Ok: null },
-      },
-    ],
-  });
+  // Of none, then of one of the two there is a result.
+  assert.deepEqual(await statuses(), nothing);
+  written.set(tx1.signature, passed(360_500_016));
+  assert.deepEqual(await statuses(), nothing);
+  // The other one is in a block as well, but nobody can say how it ended.
+  written.set(tx2.signature, null);
+  assert.deepEqual(await statuses(), nothing);
 
-  // 3. Partial landing (only tx1 found in NVMe) must NOT fabricate a landed bundle status
-  stateLandedSigs = new Set([tx1.signature]);
-  const partialRes = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 3,
-    method: "getBundleStatuses",
-    params: [[BUNDLE_ID_A]],
-  });
-  assert.equal(partialRes.rpcCalls, 0);
-  assert.equal(partialRes.source, "blood-jito");
-  assert.ok("result" in partialRes.response);
-  assert.deepEqual(partialRes.response.result, {
-    context: { slot: 360_500_005 },
-    value: [],
-  });
-  assert.equal(rpcLog.length, 0);
+  written.set(tx2.signature, passed(360_500_016));
+  assert.deepEqual(await statuses(), { source: "rpc-fallback", result: { context: { slot: 360_500_020 }, value: [{ ...bundle, err: { Ok: null } }] } });
+  const err = { InstructionError: [1, { Custom: 6_001 }] };
+  written.set(tx2.signature, { ...passed(360_500_016), err, status: { Err: err } });
+  assert.deepEqual(await statuses(), { source: "rpc-fallback", result: { context: { slot: 360_500_020 }, value: [{ ...bundle, err: { Err: err } }] } });
 });
 
 // ---------------------------------------------------------------------------
@@ -1854,9 +1789,38 @@ test("Amsterdam Jito Relay routes bundles, txs, statuses, and inflight queries r
   assert.equal(redacted.message.includes(secretUuid), false);
 });
 
-test("sendTransaction with { bundleOnly: true } tracks relay-returned bundleId for 0-RPC NVMe getBundleStatuses cross-verification", async () => {
+test("a no to a transaction counts only if nobody before it may have taken it", async () => {
+  const tx = buildSignedLegacyTx("silent-1");
+  const no = () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "transaction could not be decoded" } }, { status: 400 });
+  const tooMany = () => new Response("rate limit exceeded", { status: 429 });
+  const brokeOff = () => {
+    throw new TypeError("socket hang up");
+  };
+  /** The code that is left when the regions answer like this one after the other, and the relay after so many milliseconds. */
+  const codeOf = async (answers: (() => Response)[], relayTakes?: number) => {
+    resetJitoCooldownsForTest();
+    const sent = await jitoSendTransaction(tx.base64, "base64", {
+      bundleOnly: true,
+      timeoutMs: 40,
+      regions: TEST_REGIONS.slice(0, answers.length),
+      fetchImpl: (async () => answers.shift()!()) as typeof fetch,
+      ...(relayTakes !== undefined && { relay: () => new Promise((resolve) => setTimeout(resolve, relayTakes, null)) }),
+    });
+    return sent.ok ? "sent" : sent.code;
+  };
+  assert.equal(await codeOf([no]), -32602);
+  assert.equal(await codeOf([tooMany, no]), -32602);
+  assert.equal(await codeOf([brokeOff, no]), -32000);
+  assert.equal(await codeOf([brokeOff, tooMany]), -32000);
+  // The relay was not there at all, or it ran out of time.
+  assert.equal(await codeOf([no], 0), -32602);
+  assert.equal(await codeOf([no], 60), -32000);
+  assert.equal(await codeOf([tooMany], 60), -32000);
+});
+
+test("sendTransaction with { bundleOnly: true } remembers the relay's bundleId, so that getBundleStatuses finds its result", async () => {
   const tx = buildSignedV0Tx(8_000);
-  const { deps, rpcLog } = createMockDeps({
+  const { deps } = createMockDeps({
     async jitoSendTransaction(_encodedTx, _encoding, bundleOnly) {
       assert.equal(bundleOnly, true);
       return {
@@ -1873,22 +1837,12 @@ test("sendTransaction with { bundleOnly: true } tracks relay-returned bundleId f
         result: { context: { slot: 360_500_700 }, value: [] },
       };
     },
-    async postStateJson(path, body) {
-      if (path === "/state/statuses" && body === tx.signature) {
-        return {
-          slot: 360_500_710,
-          statuses: [
-            {
-              signature: tx.signature,
-              found: true,
-              slot: 360_500_708,
-              err: null,
-              confirmationStatus: "confirmed",
-            },
-          ],
-        };
-      }
-      return null;
+    async readMarketJson(path) {
+      if (path !== `/market/explorer/tx/${tx.signature}`) return null;
+      return { tx: { sig: tx.signature, slot: 360_500_708, ok: true, units: 450 } };
+    },
+    async rpcCall<T>(): Promise<T> {
+      return { context: { slot: 360_500_710 }, value: [null] } as T;
     },
   });
   const dispatcher = createBloodRpcDispatcher(deps);
@@ -1909,9 +1863,7 @@ test("sendTransaction with { bundleOnly: true } tracks relay-returned bundleId f
     method: "getBundleStatuses",
     params: [[BUNDLE_ID_E]],
   });
-  assert.equal(statusRes.source, "blood-state");
-  assert.equal(statusRes.rpcCalls, 0);
-  assert.equal(rpcLog.length, 0);
+  assert.equal(statusRes.source, "blood-svm");
   assert.ok("result" in statusRes.response);
   assert.deepEqual(statusRes.response.result, {
     context: { slot: 360_500_710 },

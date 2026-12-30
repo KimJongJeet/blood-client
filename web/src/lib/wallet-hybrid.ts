@@ -10,14 +10,12 @@ import {
   TOKEN_2022_PROGRAM_ID,
 } from "./blood-rpc.ts";
 import { plain, short } from "./format.ts";
-import type { Look, Sent } from "./journey.ts";
 import { type Held, type PoolView, SOL_MINT, type Token, worthOf } from "./token.ts";
 
-// Pure hybrid local account-state, zero-RPC swap confirmation, and zero-RPC Token DAS helpers.
+// Pure hybrid local account-state and zero-RPC Token DAS helpers.
 // Kept free of `server-only` so Node unit tests import it directly.
 
 export type WalletHybridSource = BloodSource | "blood-hybrid";
-export type TxHybridSource = BloodSource;
 
 export interface RpcParsedTokenAccount {
   account: {
@@ -88,30 +86,6 @@ export interface WalletHeaderInput {
   svmContributed: boolean;
 }
 
-export interface SvmTxStatus {
-  ok: boolean;
-  slot: number;
-  err: unknown;
-}
-
-export interface StateTxStatusInput {
-  err: unknown;
-  confirmationStatus: string | null;
-  slot: number;
-}
-
-export interface ChainTxStatusResult {
-  look: Omit<Look, "node">;
-  source: TxHybridSource;
-  rpcCalls: number;
-}
-
-export interface HybridTxResult {
-  look: Look;
-  source: TxHybridSource;
-  rpcCalls: number;
-}
-
 export interface SvmDasToken {
   token: Token;
   uri: string | null;
@@ -128,10 +102,6 @@ const UINT_RE = /^\d+$/;
 
 function isValidLamports(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isPositiveSafeInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 function isPositivePrice(value: unknown): value is number {
@@ -478,135 +448,7 @@ export function determineWalletHeaders(input: WalletHeaderInput): {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Zero-RPC First Swap / Transaction Confirmation
-// ---------------------------------------------------------------------------
-
-/**
- * Decodes Blood SVM `/market/explorer/tx/<signature>` into a strict execution status.
- * Accepts both Blood SVM's canonical `{ tx: { sig, slot, ok, err? } }` wrapper and flat objects.
- * Returns null if `slot` is not a positive safe integer, `ok` is missing, or `sig` mismatches.
- */
-export function parseSvmTxStatus(raw: unknown, expectedSignature?: string): SvmTxStatus | null {
-  if (!isPlainObject(raw)) return null;
-  const inner = isPlainObject(raw.tx) ? raw.tx : raw;
-
-  const rawSig = inner.sig ?? inner.signature ?? raw.sig;
-  if (rawSig !== undefined) {
-    if (typeof rawSig !== "string" || rawSig.length === 0) return null;
-    if (expectedSignature && rawSig !== expectedSignature) return null;
-  }
-
-  const slot = inner.slot ?? raw.slot;
-  if (!isPositiveSafeInt(slot)) return null;
-
-  const rawOk = inner.ok;
-  if (typeof rawOk !== "boolean" && rawOk !== 0 && rawOk !== 1) return null;
-
-  const err = inner.err !== undefined && inner.err !== null && inner.err !== "" ? inner.err : null;
-  const ok = (rawOk === true || rawOk === 1) && err === null;
-
-  return { ok, slot, err };
-}
-
-/**
- * Resolves transaction confirmation with Blood SVM FIRST at 0 RPC:
- * - If Blood SVM executed & confirmed (`ok === true && slot > 0`), returns `status: "done"` immediately at 0 RPC.
- * - If `stateStatus` is supplied (from Level 3 Blood State NVMe), resolves confirmed/failed transactions at 0 RPC.
- * - If `fetchChainStatus` is supplied (3-tier Blood Chain `bloodGetSignatureStatuses`), resolves through Blood SVM ->
- *   Blood Node -> Blood State NVMe -> upstream RPC fallback with accurate source and `rpcCalls` reporting.
- * - Otherwise falls back cleanly to `fetchRpcStatus` (upstream RPC `getSignatureStatuses`), degrading to Blood SVM
- *   failure or Blood Node pending telemetry if upstream fails.
- */
-export async function resolveHybridTxStatus(input: {
-  signature: string;
-  node: Sent | null;
-  svmTxRaw: unknown;
-  stateStatus?: StateTxStatusInput | null;
-  fetchChainStatus?: () => Promise<ChainTxStatusResult | null>;
-  fetchRpcStatus?: () => Promise<Omit<Look, "node">>;
-  explainError: (data: unknown) => string;
-}): Promise<HybridTxResult | null> {
-  const svmTx = parseSvmTxStatus(input.svmTxRaw, input.signature);
-
-  if (svmTx && svmTx.ok && svmTx.slot > 0) {
-    return {
-      look: { status: "done", slot: svmTx.slot, node: input.node },
-      source: "blood-svm",
-      rpcCalls: 0,
-    };
-  }
-
-  if (input.stateStatus) {
-    if (input.stateStatus.err) {
-      return {
-        look: {
-          status: "failed",
-          error: input.explainError({ err: input.stateStatus.err }),
-          slot: input.stateStatus.slot,
-          node: input.node,
-        },
-        source: "blood-state",
-        rpcCalls: 0,
-      };
-    }
-    if (
-      input.stateStatus.confirmationStatus === "confirmed" ||
-      input.stateStatus.confirmationStatus === "finalized"
-    ) {
-      return {
-        look: { status: "done", slot: input.stateStatus.slot, node: input.node },
-        source: "blood-state",
-        rpcCalls: 0,
-      };
-    }
-  }
-
-  if (input.fetchChainStatus) {
-    const chain = await input.fetchChainStatus().catch(() => null);
-    if (chain) {
-      return {
-        look: { ...chain.look, node: input.node },
-        source: chain.source,
-        rpcCalls: chain.rpcCalls,
-      };
-    }
-  } else if (input.fetchRpcStatus) {
-    const said = await input.fetchRpcStatus().catch(() => null);
-    if (said) {
-      return {
-        look: { ...said, node: input.node },
-        source: "rpc-fallback",
-        rpcCalls: 1,
-      };
-    }
-  }
-
-  if (svmTx && !svmTx.ok && svmTx.slot > 0) {
-    return {
-      look: {
-        status: "failed",
-        error: input.explainError({ err: svmTx.err }),
-        slot: svmTx.slot,
-        node: input.node,
-      },
-      source: "blood-svm",
-      rpcCalls: 0,
-    };
-  }
-
-  if (input.node) {
-    return {
-      look: { status: "pending", node: input.node },
-      source: "blood-node",
-      rpcCalls: 0,
-    };
-  }
-
-  return null;
-}
-
-// ---------------------------------------------------------------------------
-// 4. Zero-RPC Token DAS Fast Path (`/market/rpc/asset/<mint>`)
+// 3. Zero-RPC Token DAS Fast Path (`/market/rpc/asset/<mint>`)
 // ---------------------------------------------------------------------------
 
 /**

@@ -2,7 +2,14 @@
 export class Said extends Error {}
 
 /** Said while nobody can answer. Another try may bring one, and until then what was known before may stay. */
-export class Unsaid extends Said {}
+export class Unsaid extends Said {
+  /** Whether the server said no to the question before it looked at it: there were too many. */
+  turnedAway: boolean;
+  constructor(message: string, turnedAway = false) {
+    super(message);
+    this.turnedAway = turnedAway;
+  }
+}
 
 /** Asks for JSON. */
 export async function ask<T>(url: string, init?: RequestInit): Promise<T> {
@@ -14,7 +21,10 @@ export async function ask<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Unsaid("There is no connection right now.");
   }
   const body = (await answer.json().catch(() => null)) as (T & { error?: string }) | null;
-  if (!answer.ok || !body) throw new (body && answer.status < 500 && answer.status !== 429 ? Said : Unsaid)(body?.error ?? "There is no answer right now.");
+  if (!answer.ok || !body) {
+    const words = body?.error ?? "There is no answer right now.";
+    throw body && answer.status < 500 && answer.status !== 429 ? new Said(words) : new Unsaid(words, answer.status === 429);
+  }
   return body;
 }
 

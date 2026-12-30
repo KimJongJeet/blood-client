@@ -89,7 +89,7 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/wallet/[address]` | The balances of a wallet | Never |
 | `/api/blockhash` | A blockhash to sign with, and the rent of a new pool | Never |
 | `/api/send` | Hands a signed transaction to our node. It takes swaps at the programs above, and transfers into and out of the Instant Wallet | Never |
-| `/api/tx/[signature]` | Whether a transaction is in a block. If it did not run here, its outcome is unknown, and the answer says so | Never |
+| `/api/tx/[signature]` | How far a transaction is: not seen yet, in a block with its result still open, gone through, or failed. The last two are only said once our engine has run it or the state has the validators' own result | Never |
 | `/api/coin`, `/api/bank` | The project's own coin | 5 s |
 | `/api/replay` | What the engine is doing | 1 s |
 | `/api/studio/[action]` | The way to the compiler | Never |

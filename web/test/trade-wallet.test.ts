@@ -626,40 +626,8 @@ test("storage write failures and read-back verification mismatches throw TradeWa
 });
 
 // ---------------------------------------------------------------------------
-// 4. `/api/tx/[signature]` Execution Verification & `proxy.ts` Image-Only Bot Preview
+// 4. `proxy.ts` Image-Only Bot Preview
 // ---------------------------------------------------------------------------
-
-type TxRouteMocks = {
-  seenByNode: (sig: string) => Promise<unknown>;
-  readMarket: (path: string, ttl: number) => Promise<string | null>;
-  readState: (path: string, ttl: number) => Promise<string | null>;
-  bloodGetSignatureStatuses: (sigs: readonly string[]) => Promise<{
-    value: Array<{
-      slot: number;
-      confirmations: number | null;
-      err: unknown;
-      confirmationStatus: "processed" | "confirmed" | "finalized" | null;
-      status?: { Ok: null } | { Err: unknown };
-      meta?: unknown;
-      bloodUnverified?: boolean;
-      verified?: boolean;
-      executed?: boolean;
-    } | null>;
-    source: string;
-    rpcCalls: number;
-  }>;
-  rpc: (method: string, ...params: unknown[]) => Promise<unknown>;
-};
-
-const activeTxMocks: TxRouteMocks = {
-  seenByNode: async () => null,
-  readMarket: async () => null,
-  readState: async () => null,
-  bloodGetSignatureStatuses: async () => ({ value: [null], source: "blood-svm", rpcCalls: 0 }),
-  rpc: async () => null,
-};
-
-(globalThis as Record<string, unknown>).__BLOOD_TX_ROUTE_MOCKS__ = activeTxMocks;
 
 type ResolveResult = { shortCircuit?: boolean; url: string };
 type LoadResult = { shortCircuit?: boolean; format: string; source: string };
@@ -680,7 +648,7 @@ const registerHooksFn = (
   nodeModule as unknown as { registerHooks?: (hooks: SyncModuleHooks) => void }
 ).registerHooks;
 
-// Install synchronous ESM hook to resolve Next.js aliases (`@/*`, `next/server`) and mock server I/O for route & proxy tests.
+// Install synchronous ESM hook to resolve Next.js aliases (`@/*`, `next/server`) for the proxy test.
 registerHooksFn?.({
   resolve(specifier, context, nextResolve) {
     if (specifier === "server-only") {
@@ -688,21 +656,6 @@ registerHooksFn?.({
     }
     if (specifier === "next/server") {
       return { shortCircuit: true, url: "virtual:next-server" };
-    }
-    if (specifier === "@/lib/blood-chain") {
-      return { shortCircuit: true, url: "virtual:blood-chain" };
-    }
-    if (specifier === "@/lib/courier") {
-      return { shortCircuit: true, url: "virtual:courier" };
-    }
-    if (specifier === "@/lib/node") {
-      return { shortCircuit: true, url: "virtual:node" };
-    }
-    if (specifier === "@/lib/pace") {
-      return { shortCircuit: true, url: "virtual:pace" };
-    }
-    if (specifier === "@/lib/rpc") {
-      return { shortCircuit: true, url: "virtual:rpc" };
     }
     if (specifier.startsWith("@/")) {
       const target = resolve(WEB_ROOT, "src", `${specifier.slice(2)}.ts`);
@@ -740,187 +693,8 @@ registerHooksFn?.({
         `,
       };
     }
-    if (url === "virtual:blood-chain") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: `
-          export const bloodGetSignatureStatuses = (sigs) => globalThis.__BLOOD_TX_ROUTE_MOCKS__.bloodGetSignatureStatuses(sigs);
-        `,
-      };
-    }
-    if (url === "virtual:courier") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: `
-          export const seenByNode = (sig) => globalThis.__BLOOD_TX_ROUTE_MOCKS__.seenByNode(sig);
-        `,
-      };
-    }
-    if (url === "virtual:node") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: `
-          export const readMarket = (path, ttl) => globalThis.__BLOOD_TX_ROUTE_MOCKS__.readMarket(path, ttl);
-          export const readState = (path, ttl) => globalThis.__BLOOD_TX_ROUTE_MOCKS__.readState(path, ttl);
-        `,
-      };
-    }
-    if (url === "virtual:pace") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: `export const isTooMuch = () => false;`,
-      };
-    }
-    if (url === "virtual:rpc") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: `
-          export const refuse = (error, status) => Response.json({ error }, { status, headers: { "cache-control": "no-store" } });
-          export const rpc = (method, ...params) => globalThis.__BLOOD_TX_ROUTE_MOCKS__.rpc(method, ...params);
-        `,
-      };
-    }
     return nextLoad(url, context);
   },
-});
-
-const TEST_SIG = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
-
-test("/api/tx/[signature] NEVER returns 'done' for failed, meta:null, bloodUnverified, or unverified Blood Node/State transactions", async () => {
-  const txRouteMod = await import(
-    pathToFileURL(resolve(WEB_ROOT, "src/app/api/tx/[signature]/route.ts")).href
-  );
-  const GET = txRouteMod.GET as (
-    request: Request,
-    ctx: { params: Promise<{ signature: string }> },
-  ) => Promise<Response>;
-
-  const callTx = async () => {
-    const res = await GET(new Request(`https://bloodclient.app/api/tx/${TEST_SIG}`), {
-      params: Promise.resolve({ signature: TEST_SIG }),
-    });
-    return {
-      status: res.status,
-      headers: res.headers,
-      body: (await res.json()) as { status?: string; error?: string; slot?: number; unverified?: boolean },
-    };
-  };
-
-  // Case 1: Blood SVM reports err != null -> immediately "failed" (never "done")
-  activeTxMocks.seenByNode = async () => ({ leaders: 3, slot: 350_000_001, ms: 210, over: false });
-  activeTxMocks.readMarket = async () =>
-    JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_001, ok: false, err: { InstructionError: [0, { Custom: 6002 }] } } });
-  activeTxMocks.readState = async () => null;
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-svm", rpcCalls: 0 });
-  activeTxMocks.rpc = async () => {
-    throw new Error("external RPC must never be called by /api/tx");
-  };
-  const c1 = await callTx();
-  assert.equal(c1.status, 200);
-  assert.equal(c1.body.status, "failed");
-  assert.ok(c1.body.error);
-
-  // Case 2: Blood SVM returns ok: false without detailed err -> still "failed" (never "done", never calls external RPC)
-  activeTxMocks.readMarket = async () => JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_002, ok: false } });
-  const c2 = await callTx();
-  assert.equal(c2.body.status, "failed");
-  assert.notEqual(c2.body.status, "done");
-
-  // Case 3: Blood SVM returns ok: true with meta: null (unverified!) -> "unknown" (never "done", never calls external RPC)
-  activeTxMocks.readMarket = async () =>
-    JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_003, ok: true, meta: null } });
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({
-    value: [{ slot: 350_000_003, confirmations: null, err: null, confirmationStatus: "confirmed" }],
-    source: "blood-state",
-    rpcCalls: 0,
-  });
-  const c3 = await callTx();
-  assert.equal(c3.body.status, "unknown");
-  assert.equal(c3.body.unverified, true);
-  assert.equal(c3.headers.get("X-Blood-Verified"), "0");
-
-  // Case 4: Blood SVM returns bloodUnverified: true -> "unknown" (unverified), NEVER "done"!
-  activeTxMocks.readMarket = async () =>
-    JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_004, ok: true, bloodUnverified: true } });
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({
-    value: [{ slot: 350_000_004, confirmations: null, err: null, confirmationStatus: "confirmed", bloodUnverified: true }],
-    source: "blood-state",
-    rpcCalls: 0,
-  });
-  const c4 = await callTx();
-  assert.equal(c4.status, 200);
-  assert.equal(c4.body.status, "unknown");
-  assert.equal(c4.body.unverified, true);
-  assert.equal(c4.headers.get("X-Blood-Verified"), "0");
-
-  // Case 5: Blood State `/state/tx` returns execVerified: true with err != null -> "failed" (NEVER "done"!)
-  activeTxMocks.readMarket = async () => null;
-  activeTxMocks.readState = async () =>
-    JSON.stringify({
-      signature: TEST_SIG,
-      slot: 350_000_005,
-      execVerified: true,
-      err: { InstructionError: [0, { Custom: 1 }] },
-      logs: ["Program log: insufficient funds"],
-    });
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-state", rpcCalls: 0 });
-  const c5 = await callTx();
-  assert.equal(c5.body.status, "failed");
-  assert.match(c5.body.error ?? "", /not enough|wallet/i);
-
-  // Case 6: Blood Node/State claims confirmed without execVerified -> "unknown" (NEVER "done"!)
-  activeTxMocks.readState = async () =>
-    JSON.stringify({ signature: TEST_SIG, slot: 350_000_006, execVerified: false, meta: null });
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({
-    value: [{ slot: 350_000_006, confirmations: null, err: null, confirmationStatus: "confirmed" }],
-    source: "blood-node",
-    rpcCalls: 0,
-  });
-  const c6 = await callTx();
-  assert.equal(c6.body.status, "unknown");
-  assert.equal(c6.body.unverified, true);
-  assert.equal(c6.headers.get("X-Blood-Verified"), "0");
-
-  // Case 7: Blood Chain returns err != null directly -> "failed" immediately
-  activeTxMocks.readState = async () => null;
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({
-    value: [{ slot: 350_000_007, confirmations: null, err: "BlockhashNotFound", confirmationStatus: "confirmed" }],
-    source: "blood-svm",
-    rpcCalls: 0,
-  });
-  const c7 = await callTx();
-  assert.equal(c7.body.status, "failed");
-
-  // Case 8: Unverified Blood SVM `{ ok: true }` without verified/executed/meta proof -> "unknown" (NEVER "done"!)
-  activeTxMocks.readMarket = async () => JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_008, ok: true } });
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-svm", rpcCalls: 0 });
-  const c8 = await callTx();
-  assert.equal(c8.body.status, "unknown");
-
-  // Case 9: Blood State `/state/tx` explicitly confirms execVerified: true, ok: true, err: null -> "done" with X-Blood-Verified: 1 at 0 external RPC
-  activeTxMocks.readMarket = async () => null;
-  activeTxMocks.readState = async () =>
-    JSON.stringify({ signature: TEST_SIG, slot: 350_000_009, execVerified: true, ok: true, err: null });
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-state", rpcCalls: 0 });
-  const c9 = await callTx();
-  assert.equal(c9.body.status, "done");
-  assert.equal(c9.body.slot, 350_000_009);
-  assert.equal(c9.headers.get("X-Blood-Verified"), "1");
-
-  // Case 10: Blood SVM explicitly verified execution (ok: true, executed: true, meta: { err: null }) -> "done" at 0 RPC
-  activeTxMocks.readMarket = async () =>
-    JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_010, ok: true, executed: true, meta: { err: null } } });
-  activeTxMocks.readState = async () => null;
-  const c10 = await callTx();
-  assert.equal(c10.body.status, "done");
-  assert.equal(c10.headers.get("X-Blood-Source"), "blood-svm");
-  assert.equal(c10.headers.get("X-Blood-Rpc-Calls"), "0");
-  assert.equal(c10.headers.get("X-Blood-Verified"), "1");
 });
 
 test("proxy.ts answers preview bots with ONLY image tags (og:image + twitter:image) and ZERO title, description, or site_name", async () => {

@@ -1,9 +1,9 @@
-import { Said } from "./ask.ts";
+import { ask, Said } from "./ask.ts";
 
 // What becomes of a transaction once it is signed. Our node takes it straight to whoever leads and looks for it in the
 // blocks. If it does not turn up there in time, an RPC server sends it as well: the same signature lands only once.
 // Whether it went through is the word of our engine, which runs the blocks, or of the validators' own snapshots, which our
-// state server reads: that takes up to a minute and a half.
+// state server reads: that takes up to a minute and a half. To be in a block is neither: it may have failed there.
 
 /** What our node knows about a transaction. */
 export interface Sent {
@@ -16,14 +16,13 @@ export interface Sent {
   over: boolean;
 }
 
-/** What this site's server says about it. */
+/** What this site's server says about it. "unknown" is in a block, and nobody can say yet how it ended there. */
 export interface Look {
   status: "pending" | "done" | "failed" | "unknown";
   error?: string;
-  /** The block it is in, as our node has it. */
+  /** The block it is in. */
   slot?: number;
   node: Sent | null;
-  unverified?: boolean;
 }
 
 /** Who sent it, and what the RPC server has against it, if it would not. */
@@ -40,8 +39,6 @@ export interface Journey extends Omit<Sent, "over"> {
   signature: string;
   helped: boolean;
   doubt?: string;
-  /** True when block landing was detected in real time via Blood Node WebSocket `signatureSubscribe`. */
-  viaWs?: boolean;
   /** True when routed privately through Jito MEV Shield without public mempool exposure. */
   jito?: boolean;
   /** Jito Block Engine bundle identifier when available. */
@@ -54,8 +51,6 @@ export interface Journey extends Omit<Sent, "over"> {
 export const HELP_MS = 4_000;
 /** A blockhash is good for 150 blocks, which is less than this. */
 export const PATIENCE_MS = 60_000;
-/** Once it is in a block, somebody will know how it went before this is over. */
-const TRUTH_MS = 150_000;
 const STEP_MS = 400;
 /** Who has the block and no word after a while asks less often. */
 const [CALM_MS, CALM_STEP_MS] = [10_000, 1_500];
@@ -80,9 +75,21 @@ export interface Hands {
   watch?: (signature: string, onLanded: (slot: number) => void) => () => void;
 }
 
+/** Thrown when time is up and nobody can say how a transaction ended. That is no failure: it may have gone through. */
+export class Untold extends Error {
+  journey: Journey;
+  constructor(journey: Journey) {
+    super("Nobody knows how it ended.");
+    this.journey = journey;
+  }
+}
+
+/** Asks this site's server how far a transaction is. */
+export const lookAt = (signature: string) => ask<Look>(`/api/tx/${signature}`, { cache: "no-store" });
+
 /**
- * Hands a signed transaction in and follows it until it went through. Throws a sentence if it did not, but never as long
- * as it still might: whoever tries again too early would pay twice.
+ * Hands a signed transaction in and follows it until it went through. Throws a sentence if it failed, and `Untold` if
+ * nobody can say so by the time that no leader takes it any more.
  */
 export async function follow({ give, look, tell, watch }: Hands): Promise<Journey> {
   const { signature, by, doubt, bundleId, dryRunPassed } = await give(false);
@@ -137,7 +144,7 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
         if (live.finished || typeof slot !== "number" || !Number.isSafeInteger(slot) || slot <= 0) return;
         const ms = journey.ms ?? Math.max(0, Date.now() - start);
         live.landed = { slot, ms };
-        journey = { ...journey, slot, ms, viaWs: true };
+        journey = { ...journey, slot, ms };
         tell(journey);
         live.woke = true;
         live.wake?.();
@@ -148,7 +155,7 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
   }
 
   try {
-    for (; Date.now() - start < (journey.slot === undefined ? PATIENCE_MS : TRUTH_MS); await waitStep()) {
+    for (; Date.now() - start < PATIENCE_MS; await waitStep()) {
       live.woke = false;
       const seen = await look(signature).catch(() => null);
       if (seen) {
@@ -163,7 +170,7 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
         if (status === "done") return journey;
         if (status === "failed") throw new Said(error);
         tell(journey);
-        if (node?.over) break;
+        if (node?.over && journey.slot === undefined) break;
       }
       if (asked || journey.slot !== undefined || Date.now() - start < HELP_MS) continue;
       const help = await give(true).catch(() => null);
@@ -189,24 +196,18 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
       // Ignore watcher cleanup errors.
     }
   }
-  if (journey.slot !== undefined) throw new Said(`It is in block ${journey.slot.toLocaleString("en-US")}, but nobody has said yet whether it went through. Look into your wallet before you try again.`);
-  throw new Said(journey.doubt ?? "It did not get through in time. Look into your wallet before you try again.");
+  throw new Untold(journey);
 }
 
 /** How far a transaction is, in plain words. Our node gets no credit for what an RPC server sent. */
-export function inWords({ helped, leaders, slot, ms, doubt, viaWs, jito }: Journey): string {
-  if (slot === undefined && doubt) return `It may not go through. ${doubt.replace(/ Try again.*$/, "")}`;
+export function inWords({ helped, leaders, slot, ms, doubt, jito }: Journey, at: "sending" | "done" | "unknown"): string {
+  const block = slot?.toLocaleString("en-US");
+  const but = doubt?.replace(/ Try again.*$/, "");
+  if (at === "unknown") return block ? `It is in block ${block}, but nobody can say yet whether it went through.` : `${but ? `${but} ` : ""}Nobody has seen it in a block.`;
+  if (!block && but) return `It may not go through. ${but}`;
   const timing = ms === undefined ? "" : `, ${(ms / 1_000).toFixed(1)} s after it was sent`;
-  const where =
-    slot === undefined
-      ? ""
-      : viaWs
-        ? `Confirmed directly in block ${slot.toLocaleString("en-US")}${timing}.`
-        : `In block ${slot.toLocaleString("en-US")}${timing}.`;
-  if (jito) {
-    if (slot !== undefined) return `Landed privately via Jito MEV Shield. ${where}`;
-    return "Submitted privately via Jito MEV Shield (3.62 ms relay), waiting for bundle inclusion.";
-  }
+  const where = block ? `In block ${block}${timing}.${at === "sending" ? " Waiting for the result." : ""}` : "";
+  if (jito) return where ? `Landed privately via Jito MEV Shield. ${where}` : "Submitted privately via Jito MEV Shield, waiting for bundle inclusion.";
   if (helped) return `${leaders ? "Our node and an RPC server both sent it." : "An RPC server sent it this time."} ${where}`.trim();
   if (leaders) return `Our node sent it straight to ${leaders === 1 ? "the leader" : `${leaders} leaders`}. ${where}`.trim();
   return where || "Our node has it and waits for the next leader.";

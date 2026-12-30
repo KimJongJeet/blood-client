@@ -42,7 +42,6 @@ import {
   parseRpcEnvelope,
   parseStateBlock,
   parseStateSignatures,
-  parseStateStatusesBatch,
   parseStateTx,
   parseSvmAccount,
   parseSvmAsset,
@@ -51,7 +50,6 @@ import {
   parseSvmFees,
   parseSvmSimulate,
   parseSvmSimulateBundle,
-  parseSvmStatusesBatch,
   parseSvmTokens,
   RPC_ERR,
   sanitizeErrorMessage,
@@ -185,9 +183,6 @@ function createMockDeps(overrides: Partial<BloodRpcDeps> = {}) {
     },
     async giveToNode() {
       return true;
-    },
-    async seenByNode() {
-      return null;
     },
     async readMarketJson(path: string) {
       return marketMap.has(path) ? marketMap.get(path) : null;
@@ -1025,76 +1020,73 @@ test("Hybrid Local Account-State Engine serves getBalance, getAccountInfo, and g
   assert.equal(multiValues[2].lamports, 777_000);
 });
 
-test("getSignatureStatuses checks Blood Node /sent and Blood SVM /explorer/tx first and only calls RPC for missing signatures", async () => {
-  const { deps, marketMap, rpcLog } = createMockDeps({
-    async seenByNode(sig) {
-      if (sig === SIG_A) return { leaders: 4, slot: 350_000_510, ms: 340, over: false };
-      return null;
-    },
+/** What our engine's page says about a transaction that it ran itself. */
+const ranPage = (sig: string, slot: number, more: object = {}) => ({
+  at: 1_750_000_000,
+  sol: 142.5,
+  tx: { sig, slot, at: 1_750_000_000, ok: true, kind: 1, signer: WALLET_A, mint: MINT_A, fee: 5_000, units: 84_210, accounts: 12, ...more },
+});
+
+test("getSignatureStatuses: a transaction went through or failed only when somebody knows it", async () => {
+  const written = new Map<string, unknown>();
+  const { deps, marketMap } = createMockDeps({
     async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
-      rpcLog.push({ method, params });
-      if (method === "getSignatureStatuses") {
-        assert.deepEqual(params[0], [SIG_C]);
-        return {
-          context: { slot: 350_000_515 },
-          value: [
-            {
-              slot: 350_000_499,
-              confirmations: null,
-              err: null,
-              status: { Ok: null },
-              confirmationStatus: "finalized",
-            },
-          ],
-        } as T;
-      }
-      throw new Error(`Unexpected ${method}`);
+      assert.equal(method, "getSignatureStatuses");
+      assert.deepEqual(params[1], { searchTransactionHistory: true });
+      return { context: { slot: 350_300_000 }, value: (params[0] as string[]).map((sig) => written.get(sig) ?? null) } as T;
     },
   });
-
-  marketMap.set(`/market/explorer/tx/${SIG_B}`, {
-    sig: SIG_B,
-    slot: 350_000_512,
-    at: 1_750_000_000,
-    ok: true,
-    kind: 1,
-    signer: WALLET_A,
-    mint: MINT_A,
-  });
-
   const dispatcher = createBloodRpcDispatcher(deps);
+  const statuses = async (...signatures: string[]) => {
+    const { response, source } = await dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 1, method: "getSignatureStatuses", params: [signatures, { searchTransactionHistory: true }] });
+    assert.ok("result" in response);
+    return { source, ...(response.result as { context: { slot: number }; value: ({ slot: number; err: unknown; status: unknown } | null)[] }) };
+  };
 
-  // 1. Both SIG_A (Blood Node) & SIG_B (Blood SVM) -> 0 RPC!
-  const zeroRpc = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getSignatureStatuses",
-    params: [[SIG_A, SIG_B]],
-  });
-  assert.equal(zeroRpc.rpcCalls, 0);
-  assert.equal(zeroRpc.source, "mixed");
-  assert.equal(rpcLog.length, 0);
-  assert.ok("result" in zeroRpc.response);
-  const pair = (zeroRpc.response.result as { value: { slot: number; confirmationStatus: string }[] }).value;
-  assert.equal(pair[0].slot, 350_000_510);
-  assert.equal(pair[1].slot, 350_000_512);
-  assert.equal(pair[0].confirmationStatus, "confirmed");
+  // Our engine has heard of the first one, and ran the second with accounts that it had to guess: nobody knows how they ended.
+  marketMap.set(`/market/explorer/tx/${SIG_A}`, ranPage(SIG_A, 350_300_005, { units: 0 }));
+  marketMap.set(`/market/explorer/tx/${SIG_B}`, ranPage(SIG_B, 350_300_006, { sure: false }));
+  assert.deepEqual(await statuses(SIG_A, SIG_B, SIG_C), { source: "rpc-fallback", context: { slot: 350_300_000 }, value: [null, null, null] });
 
-  // 2. Mix of SIG_A, SIG_B, and missing SIG_C -> only SIG_C sent to RPC (1 call total)
-  const mixed = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "getSignatureStatuses",
-    params: [[SIG_A, SIG_B, SIG_C]],
+  // It ran both of them itself. As long as the third one is open, the slot is the one up to which that holds.
+  const err = { InstructionError: [2, { Custom: 6_002 }] };
+  marketMap.set(`/market/explorer/tx/${SIG_A}`, ranPage(SIG_A, 350_300_005));
+  marketMap.set(`/market/explorer/tx/${SIG_B}`, ranPage(SIG_B, 350_300_006, { ok: false, err }));
+  const passed = { slot: 350_300_005, confirmations: 0, err: null, status: { Ok: null }, confirmationStatus: "confirmed" };
+  const failed = { slot: 350_300_006, confirmations: 0, err, status: { Err: err }, confirmationStatus: "confirmed" };
+  assert.deepEqual(await statuses(SIG_A, SIG_B, SIG_C), { source: "blood-svm", context: { slot: 350_300_000 }, value: [passed, failed, null] });
+  assert.equal((await statuses(SIG_A, SIG_B)).context.slot, 350_300_006);
+
+  // What the validators recorded counts more than what our engine says.
+  const recorded = { slot: 350_300_005, confirmations: null, err, status: { Err: err }, confirmationStatus: "finalized" };
+  written.set(SIG_A, recorded);
+  assert.deepEqual(await statuses(SIG_A, SIG_B), { source: "mixed", context: { slot: 350_300_006 }, value: [recorded, failed] });
+});
+
+test("getSignatureStatuses: what our RPC cannot tell is said as it says it, unless our engine knows all of it", async () => {
+  const open = { slot: 350_300_005, confirmations: null, confirmationStatus: "finalized", execVerified: false };
+  let includes = false;
+  const { deps, marketMap } = createMockDeps({
+    async rpcCall<T>(): Promise<T> {
+      if (includes) return { context: { slot: 350_300_009 }, value: [open] } as T;
+      throw Object.assign(new Error("The transaction is in a block, but it is not known yet how it ended."), { code: -32016, data: { unverifiedSignatures: [{ signature: SIG_A, slot: 350_300_005 }] } });
+    },
   });
-  assert.equal(mixed.rpcCalls, 1);
-  assert.equal(mixed.source, "mixed");
-  assert.ok("result" in mixed.response);
-  const triple = (mixed.response.result as { value: { slot: number; confirmationStatus: string }[] }).value;
-  assert.equal(triple[0].slot, 350_000_510);
-  assert.equal(triple[1].slot, 350_000_512);
-  assert.equal(triple[2].slot, 350_000_499);
-  assert.equal(triple[2].confirmationStatus, "finalized");
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const statuses = (...signatures: string[]) => dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 1, method: "getSignatureStatuses", params: [signatures] });
+
+  const refused = (await statuses(SIG_A)).response;
+  assert.ok("error" in refused);
+  assert.equal(refused.error.code, -32016);
+  includes = true;
+  const shown = (await statuses(SIG_A)).response;
+  assert.deepEqual("result" in shown && (shown.result as { value: unknown }).value, [open]);
+
+  includes = false;
+  marketMap.set(`/market/explorer/tx/${SIG_A}`, ranPage(SIG_A, 350_300_005));
+  const known = (await statuses(SIG_A)).response;
+  assert.deepEqual("result" in known && (known.result as { value: { err: unknown }[] }).value[0].err, null);
+  assert.ok("error" in (await statuses(SIG_A, SIG_B)).response);
 });
 
 test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwner, and the short forms of getBlock and getTransaction serve 0 RPC from Blood SVM", async () => {
@@ -2243,93 +2235,6 @@ test("encodeSeedBatch produces exact binary layout and cold getBalance/getAccoun
   assert.equal(seedPayloads[2][42], 0);
 });
 
-test("getSignatureStatuses uses single batch POST /market/rpc/statuses instead of N+1 per-signature requests", async () => {
-  const postLog: { path: string; body: string | Uint8Array }[] = [];
-  let legacyReadCalls = 0;
-
-  const { deps, rpcLog } = createMockDeps({
-    async readMarketJson() {
-      legacyReadCalls++;
-      return null;
-    },
-    async postMarketJson(path, body) {
-      postLog.push({ path, body });
-      if (path === "/market/rpc/statuses") {
-        const list = (body as string).split("\n");
-        return {
-          slot: 350_300_010,
-          statuses: list.map((s) => {
-            if (s === SIG_A) return { found: true, slot: 350_300_005, ok: true };
-            if (s === SIG_B) return { found: true, slot: 350_300_008, ok: false };
-            return null;
-          }),
-        };
-      }
-      return null;
-    },
-    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
-      rpcLog.push({ method, params });
-      if (method === "getSignatureStatuses") {
-        assert.deepEqual(params[0], [SIG_C]);
-        return {
-          context: { slot: 350_300_012 },
-          value: [
-            {
-              slot: 350_300_001,
-              confirmations: null,
-              err: null,
-              status: { Ok: null },
-              confirmationStatus: "finalized",
-            },
-          ],
-        } as T;
-      }
-      throw new Error(`Unexpected ${method}`);
-    },
-  });
-
-  const dispatcher = createBloodRpcDispatcher(deps);
-
-  // 1. All resolved by Blood SVM in 1 single batch POST -> 0 RPC, 0 legacy GETs
-  const batchHit = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getSignatureStatuses",
-    params: [[SIG_A, SIG_B]],
-  });
-  assert.equal(batchHit.source, "blood-svm");
-  assert.equal(batchHit.rpcCalls, 0);
-  assert.equal(legacyReadCalls, 0);
-  assert.equal(postLog.length, 1);
-  assert.equal(postLog[0].path, "/market/rpc/statuses");
-  assert.equal(postLog[0].body, `${SIG_A}\n${SIG_B}`);
-  assert.ok("result" in batchHit.response);
-  const vals = (
-    batchHit.response.result as {
-      context: { slot: number };
-      value: { slot: number; err: unknown; confirmationStatus: string }[];
-    }
-  ).value;
-  assert.equal(vals[0].slot, 350_300_005);
-  assert.equal(vals[0].err, null);
-  assert.equal(vals[1].slot, 350_300_008);
-  assert.deepEqual(vals[1].err, { Custom: 0 });
-
-  // 2. Partial hit -> only missing SIG_C sent to upstream RPC
-  const batchMixed = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "getSignatureStatuses",
-    params: [[SIG_A, SIG_C]],
-  });
-  assert.equal(batchMixed.source, "mixed");
-  assert.equal(batchMixed.rpcCalls, 1);
-  assert.equal(rpcLog.length, 1);
-  assert.equal(legacyReadCalls, 0);
-  assert.ok(parseSvmStatusesBatch({ slot: 1, statuses: [null] }, 1));
-  assert.equal(parseSvmStatusesBatch({ slot: 1, statuses: [] }, 1), null);
-});
-
 test("anchored /market/rpc/epoch powers 0-RPC getEpochInfo, getBlockHeight, and exact getLatestBlockhash while keeping finalized exact", async () => {
   const { deps, marketMap, rpcLog } = createMockDeps({
     async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
@@ -2841,77 +2746,6 @@ test("a run of the engine counts if it is sure, or if it lacked nothing and leav
   }
 });
 
-test("Level 3 NVMe resolves getSignatureStatuses via POST /state/statuses across all 3 local tiers before touching RPC", async () => {
-  const statePosts: { path: string; body: string | Uint8Array }[] = [];
-  const { deps, rpcLog } = createMockDeps({
-    async postMarketJson(path, body) {
-      if (path === "/market/rpc/statuses") {
-        const list = (body as string).split("\n");
-        return {
-          slot: 360_200_050,
-          statuses: list.map((s) => (s === SIG_A ? { found: true, slot: 360_200_045, ok: true } : null)),
-        };
-      }
-      return null;
-    },
-    async seenByNode(sig) {
-      if (sig === SIG_B) return { leaders: 3, slot: 360_200_048, ms: 280, over: false };
-      return null;
-    },
-    async postStateJson(path, body) {
-      statePosts.push({ path, body });
-      if (path === "/state/statuses") {
-        const list = (body as string).split("\n");
-        return {
-          slot: 360_200_050,
-          statuses: list.map((s) =>
-            s === SIG_C
-              ? {
-                  signature: SIG_C,
-                  found: true,
-                  slot: 355_000_000,
-                  err: { InstructionError: [0, { Custom: 42 }] },
-                  confirmationStatus: "confirmed",
-                }
-              : { signature: s, found: false, slot: 0, err: null, confirmationStatus: "confirmed" },
-          ),
-        };
-      }
-      return null;
-    },
-  });
-
-  const dispatcher = createBloodRpcDispatcher(deps);
-  const res = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getSignatureStatuses",
-    params: [[SIG_A, SIG_B, SIG_C]],
-  });
-
-  assert.equal(res.rpcCalls, 0);
-  assert.equal(res.source, "mixed");
-  assert.equal(rpcLog.length, 0);
-  assert.equal(statePosts.length, 1);
-  assert.equal(statePosts[0].path, "/state/statuses");
-  // Only SIG_C missed both Blood SVM and Blood Node /sent!
-  assert.equal(statePosts[0].body, SIG_C);
-  assert.ok("result" in res.response);
-  const vals = (
-    res.response.result as {
-      value: { slot: number; err: unknown; status: unknown; confirmationStatus: string }[];
-    }
-  ).value;
-  assert.equal(vals[0].slot, 360_200_045);
-  assert.equal(vals[1].slot, 360_200_048);
-  assert.equal(vals[2].slot, 355_000_000);
-  assert.deepEqual(vals[2].err, { InstructionError: [0, { Custom: 42 }] });
-  assert.deepEqual(vals[2].status, { Err: { InstructionError: [0, { Custom: 42 }] } });
-
-  // Pure parser edge check
-  assert.equal(parseStateStatusesBatch({ slot: 1, statuses: [] }, 2), null);
-});
-
 test("Level 3 NVMe getSignaturesForAddress serves contiguous tip at 0 RPC and falls back honestly on partial history or before cursor", async () => {
   let stateResp: unknown = null;
   const { deps, rpcLog } = createMockDeps({
@@ -2936,8 +2770,8 @@ test("Level 3 NVMe getSignaturesForAddress serves contiguous tip at 0 RPC and fa
     complete: false,
     indexedSince: 359_000_000,
     signatures: [
-      { signature: SIG_A, slot: 360_299_999, err: null, memo: null, blockTime: 1_750_000_100, confirmationStatus: "confirmed" },
-      { signature: SIG_B, slot: 360_299_990, err: null, memo: null, blockTime: 1_750_000_090, confirmationStatus: "confirmed" },
+      { signature: SIG_A, slot: 360_299_999, execVerified: true, status: "ok", err: null, memo: null, blockTime: 1_750_000_100, confirmationStatus: "confirmed" },
+      { signature: SIG_B, slot: 360_299_990, execVerified: true, status: "failed", err: { InstructionError: [0, { Custom: 1 }] }, memo: null, blockTime: 1_750_000_090, confirmationStatus: "confirmed" },
     ],
   };
   assert.equal(parseStateSignatures(stateResp)?.signatures.length, 2);
@@ -2980,7 +2814,7 @@ test("Level 3 NVMe getSignaturesForAddress serves contiguous tip at 0 RPC and fa
     complete: true,
     indexedSince: 1,
     signatures: [
-      { signature: SIG_A, slot: 360_299_999, err: null, memo: null, blockTime: 1_750_000_100, confirmationStatus: "confirmed" },
+      { signature: SIG_A, slot: 360_299_999, execVerified: true, status: "ok", err: null, memo: null, blockTime: 1_750_000_100, confirmationStatus: "confirmed" },
     ],
   };
   const completeHit = await dispatcher.dispatchSingle({
@@ -2992,6 +2826,17 @@ test("Level 3 NVMe getSignaturesForAddress serves contiguous tip at 0 RPC and fa
   assert.equal(completeHit.source, "blood-state");
   assert.equal(completeHit.rpcCalls, 0);
   assert.equal(rpcLog.length, 2);
+
+  // 5. The result of one is still on its way. That is no `err: null`: our RPC says what it can.
+  stateResp = {
+    slot: 360_300_000,
+    complete: true,
+    indexedSince: 1,
+    signatures: [{ signature: SIG_A, slot: 360_299_999, execVerified: false, status: "unknown", memo: null, blockTime: 1_750_000_100, confirmationStatus: "confirmed" }],
+  };
+  const openResult = await dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 5, method: "getSignaturesForAddress", params: [WALLET_A, { limit: 50 }] });
+  assert.equal(openResult.source, "rpc-fallback");
+  assert.equal(rpcLog.length, 3);
 });
 
 test("Level 3 NVMe serves the short forms of getTransaction and getBlock on Blood SVM miss, without an outcome that nobody has written down", async () => {

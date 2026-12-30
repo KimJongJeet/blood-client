@@ -13,8 +13,6 @@ import { parseJsonSafe } from "./wallet-hybrid";
 
 export { type DecodedMintSupply, decodeMintSupplyBytes };
 
-const MAX_SIGNATURES_BATCH = 256;
-
 const SERVERS: Servers = {
   engine: async (addresses, timeoutMs) => parseJsonSafe(await postMarket("/market/rpc/accounts", addresses, timeoutMs)),
   state: async (addresses, timeoutMs) => parseJsonSafe(await postState("/state/accounts", addresses, timeoutMs)),
@@ -90,20 +88,6 @@ export interface BloodTokenAccountsResult {
   rpcCalls: number;
 }
 
-export interface BloodSignatureStatus {
-  slot: number;
-  confirmations: number | null;
-  err: unknown;
-  confirmationStatus: "processed" | "confirmed" | "finalized" | null;
-  status?: { Ok: null } | { Err: unknown };
-}
-
-export interface BloodSignatureStatusesResult {
-  value: (BloodSignatureStatus | null)[];
-  source: BloodSource;
-  rpcCalls: number;
-}
-
 export interface BloodTokenSupplyResult {
   value: {
     amount: string;
@@ -120,37 +104,6 @@ export interface BloodBlockhashResult {
 }
 
 const infoOf = ({ dataBase64, owner, lamports, executable }: SvmAccountRecord): BloodAccountInfo => ({ data: [dataBase64, "base64"], owner, lamports, executable });
-
-function normalizeSignatureStatus(raw: unknown): BloodSignatureStatus | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  const slot =
-    typeof rec.slot === "number" && Number.isFinite(rec.slot) && rec.slot >= 0
-      ? Math.floor(rec.slot)
-      : 0;
-  const confirmations =
-    typeof rec.confirmations === "number" && Number.isFinite(rec.confirmations)
-      ? Math.floor(rec.confirmations)
-      : null;
-  const cs = rec.confirmationStatus;
-  const confirmationStatus: "processed" | "confirmed" | "finalized" | null =
-    cs === "processed" || cs === "confirmed" || cs === "finalized" ? cs : null;
-  const err = rec.err !== undefined ? rec.err : null;
-  const status =
-    typeof rec.status === "object" && rec.status !== null && !Array.isArray(rec.status)
-      ? (rec.status as { Ok: null } | { Err: unknown })
-      : err === null
-        ? { Ok: null }
-        : { Err: err };
-
-  return {
-    slot,
-    confirmations,
-    err,
-    confirmationStatus,
-    status,
-  };
-}
 
 async function readFrom(wants: readonly Want[], together = false): Promise<BloodAccountsBatchResult> {
   const { newest, values } = await readAccounts(SERVERS, wants, together);
@@ -258,53 +211,6 @@ export async function bloodGetTokenAccountsByOwner(
     value,
     source: res.source,
     rpcCalls: res.rpcCalls,
-  };
-}
-
-/**
- * Fetches confirmation statuses for one or more transaction signatures through Blood RPC,
- * automatically chunking > 256 signatures in parallel and preserving exact input order.
- */
-export async function bloodGetSignatureStatuses(
-  signatures: readonly string[],
-): Promise<BloodSignatureStatusesResult> {
-  if (signatures.length === 0) {
-    return { value: [], source: "blood-svm", rpcCalls: 0 };
-  }
-
-  const chunks: string[][] = [];
-  for (let i = 0; i < signatures.length; i += MAX_SIGNATURES_BATCH) {
-    chunks.push(signatures.slice(i, i + MAX_SIGNATURES_BATCH));
-  }
-
-  const batchResults = await Promise.all(
-    chunks.map((chunk) =>
-      callBloodRpc<{ context?: { slot?: number }; value?: unknown[] }>("getSignatureStatuses", [
-        chunk,
-        { searchTransactionHistory: true },
-      ]),
-    ),
-  );
-
-  const values: (BloodSignatureStatus | null)[] = [];
-  const sources: BloodSource[] = [];
-  let totalRpcCalls = 0;
-
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
-    const batchRes = batchResults[i];
-    const rawValues = Array.isArray(batchRes.value?.value) ? batchRes.value.value : [];
-    for (let j = 0; j < chunk.length; j++) {
-      values.push(normalizeSignatureStatus(rawValues[j] ?? null));
-    }
-    sources.push(batchRes.source);
-    totalRpcCalls += batchRes.rpcCalls;
-  }
-
-  return {
-    value: values,
-    source: mergeBloodSources(sources),
-    rpcCalls: totalRpcCalls,
   };
 }
 

@@ -1326,6 +1326,7 @@ export function TradeBox({
         <div className="[&>button]:!mt-1.5 [&>button]:!h-10 [&>button]:!rounded-[8px] [&>button]:!text-[14px] [&_[aria-live]>div>div]:!mt-2 [&_[aria-live]>div>div]:!rounded-[8px] [&_[aria-live]>div>div]:!px-2.5 [&_[aria-live]>div>div]:!py-2 [&_[aria-live]>div>div]:!text-[12px]">
           <Act
             stage={stage}
+            tell={setStage}
             onClick={() => void act()}
             done={got}
             tone={

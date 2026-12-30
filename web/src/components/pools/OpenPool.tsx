@@ -79,7 +79,7 @@ export function OpenPool() {
         Fee on every swap <Link href="/docs/amm-fees" className="text-white transition-colors hover:text-accent">How fees work</Link>
       </p>
       <Rates name="Fee" value={fee} onChange={setFee} choices={FEES} most={FEE_MAX} />
-      <Act stage={stage} onClick={() => void act()} done="The pool is open">
+      <Act stage={stage} tell={setStage} onClick={() => void act()} done="The pool is open">
         Open the pool
       </Act>
       <p className="mt-3.5 min-h-6 text-center text-[16px] text-white/65 lg:[@media(height<700px)]:hidden">

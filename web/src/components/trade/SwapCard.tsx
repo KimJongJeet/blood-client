@@ -563,6 +563,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
 
       <Act
         stage={stage}
+        tell={setStage}
         onClick={() => void act()}
         done={got}
         tone={instantLowSol || instantLocked ? "blood" : !units && stage?.at !== "done" ? "idle" : "blood"}

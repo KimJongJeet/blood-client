@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { PublicKey } from "@solana/web3.js";
 import { base58 } from "../src/lib/base58.ts";
-import { follow, type Given, inWords, type Look, readSent, type Sent } from "../src/lib/journey.ts";
+import { follow, type Given, inWords, type Look, readSent, type Sent, Untold } from "../src/lib/journey.ts";
 
 // What a visitor is told while a transaction is on its way, and when the RPC server is asked for help. The clock is ours.
 
@@ -36,8 +36,11 @@ async function play({ by = "node", node = () => waiting(), rpc = () => ({ status
       return { signature: "S", ...help(at()) };
     },
     look: async () => ({ ...rpc(at()), node: node(at()) }),
-    tell: (journey) => say(inWords(journey)),
-  }).then((journey) => (end = inWords(journey)), (error: Error) => (end = `No: ${error.message}`));
+    tell: (journey) => say(inWords(journey, "sending")),
+  }).then(
+    (journey) => (end = inWords(journey, "done")),
+    (error: Error) => (end = error instanceof Untold ? `Nobody knows: ${inWords(error.journey, "unknown")}` : `No: ${error.message}`),
+  );
   while (end === null) {
     await new Promise((resolve) => setImmediate(resolve));
     mock.timers.tick(100);
@@ -47,15 +50,15 @@ async function play({ by = "node", node = () => waiting(), rpc = () => ({ status
 
 const WAITS = "Our node has it and waits for the next leader.";
 const SENT = "Our node sent it straight to the leader.";
-const LATE = "It did not get through in time. Look into your wallet before you try again.";
+const OPEN = "Waiting for the result.";
 
 test("our node takes it to the leader, and nobody is asked for help", async () => {
   const { said, asked, end, took } = await play({
     node: (at) => (at < 300 ? waiting() : at < 900 ? waiting(1) : read(612)),
     rpc: (at) => ({ status: at < 1_500 ? "pending" : "done", slot: at < 1_500 ? undefined : SLOT }),
   });
-  assert.deepEqual(said, [WAITS, SENT, `${SENT} In block 486,871,228, 0.6 s after it was sent.`]);
-  assert.equal(end, said[2]);
+  assert.deepEqual(said, [WAITS, SENT, `${SENT} In block 486,871,228, 0.6 s after it was sent. ${OPEN}`]);
+  assert.equal(end, `${SENT} In block 486,871,228, 0.6 s after it was sent.`);
   assert.deepEqual(asked, []);
   assert.ok(took < 2_200);
 });
@@ -90,7 +93,7 @@ test("a doubt is told, and it ends when no leader takes it any more", async () =
   const doubt = "The price moved. Try again or allow more slippage.";
   const { said, asked, end, took } = await play({ help: () => ({ by: "node", doubt }), node: (at) => ({ leaders: 0, over: at > 33_000 }) });
   assert.deepEqual(said, [WAITS, "It may not go through. The price moved."]);
-  assert.equal(end, `No: ${doubt}`);
+  assert.equal(end, "Nobody knows: The price moved. Nobody has seen it in a block.");
   assert.ok(asked.length === 1 && took > 33_000 && took < 35_000);
   const after = await play({ help: () => ({ by: "node", doubt }), node: (at) => (at < 9_000 ? waiting() : read(8_800)), rpc: (at) => ({ status: at < 9_500 ? "pending" : "done" }) });
   assert.equal(after.end, `${SENT} In block 486,871,228, 8.8 s after it was sent.`);
@@ -113,20 +116,26 @@ test("a block that the network left behind does not count", async () => {
   assert.ok(asked.length === 1 && asked[0] >= 4_000);
 });
 
-test("it failed, or nobody says anything for a minute", async () => {
-  assert.equal((await play({ node: () => read(400), rpc: (at) => (at < 1_000 ? { status: "pending" } : { status: "failed", error: "The price moved." }) })).end, "No: The price moved.");
+test("it was seen in a block, and there it failed", async () => {
+  const { said, end } = await play({ node: () => read(400), rpc: (at) => (at < 1_000 ? { status: "unknown", slot: SLOT } : { status: "failed", slot: SLOT, error: "The price moved." }) });
+  assert.deepEqual(said, [WAITS, `${SENT} In block 486,871,228, 0.4 s after it was sent. ${OPEN}`]);
+  assert.equal(end, "No: The price moved.");
+});
+
+test("nobody says anything for a minute", async () => {
   const silence = await play({ rpc: () => { throw new Error("no connection"); }, help: () => { throw new Error("no connection"); } });
-  assert.equal(silence.end, `No: ${LATE}`);
+  assert.equal(silence.end, "Nobody knows: Nobody has seen it in a block.");
   assert.ok(silence.took >= 60_000 && silence.took < 62_000);
 });
 
-test("once it is in a block, whoever waits hears how it went even if that takes more than a minute", async () => {
-  const { end, took } = await play({ node: () => read(700), rpc: (at) => ({ status: at < 85_000 ? "unknown" : "done", slot: SLOT }) });
-  assert.equal(end, `${SENT} In block 486,871,228, 0.7 s after it was sent.`);
-  assert.ok(took >= 85_000 && took < 88_000);
-  const nobody = await play({ node: () => read(700), rpc: () => ({ status: "unknown", slot: SLOT }) });
-  assert.match(nobody.end, /^No: It is in block 486,871,228, but nobody has said yet whether it went through\./);
-  assert.ok(nobody.took >= 150_000 && nobody.took < 153_000);
+test("to be in a block is no end: it is waited for as long as a blockhash holds, and then nobody knows", async () => {
+  const slow = await play({ node: () => read(700), rpc: (at) => ({ status: at < 55_000 ? "unknown" : "done", slot: SLOT }) });
+  assert.equal(slow.end, `${SENT} In block 486,871,228, 0.7 s after it was sent.`);
+  const { said, end, took, asked } = await play({ node: (at) => ({ ...read(700), over: at > 40_000 }), rpc: () => ({ status: "unknown", slot: SLOT }) });
+  assert.deepEqual(said, [WAITS, `${SENT} In block 486,871,228, 0.7 s after it was sent. ${OPEN}`]);
+  assert.equal(end, "Nobody knows: It is in block 486,871,228, but nobody can say yet whether it went through.");
+  assert.ok(took >= 60_000 && took < 62_000);
+  assert.deepEqual(asked, []);
 });
 
 test("only our node's own page is read", () => {

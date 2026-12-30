@@ -204,7 +204,7 @@ test("measureOrder keeps exact same 9-byte SetComputeUnitPrice size across all p
   assert.equal(measureOrder(web3, USER, order, Number.NaN), baseline);
 });
 
-test("follow() wakes immediately on WS signatureNotification, marks viaWs, and cleans up unwatch()", async () => {
+test("follow() wakes immediately on WS signatureNotification, takes it for no more than a block, and cleans up unwatch()", async () => {
   const told: Journey[] = [];
   let lookCalls = 0;
   let unwatchCalls = 0;
@@ -239,9 +239,11 @@ test("follow() wakes immediately on WS signatureNotification, marks viaWs, and c
   assert.equal(lookCalls, 2);
   assert.ok(elapsed < 390, `the message has to end the sleep of 400 ms, but it took ${elapsed} ms`);
   assert.equal(unwatchCalls, 1);
-  assert.equal(journey.viaWs, true);
   assert.equal(journey.slot, SLOT);
-  assert.ok(told.some((item) => item.viaWs === true && item.slot === SLOT));
+  // Told at once, and as something that is still going on.
+  const seen = told.find((item) => item.slot === SLOT);
+  assert.ok(seen);
+  assert.match(inWords(seen, "sending"), /In block 486,871,228, 0\.\d s after it was sent\. Waiting for the result\.$/);
 });
 
 test("follow() wakes immediately when WS notification arrives mid-look and cleans up unwatch() on failure", async () => {
@@ -291,7 +293,6 @@ test("follow() ignores throwing watch() and unwatch() callbacks safely", async (
     },
   });
   assert.equal(journey.slot, SLOT);
-  assert.equal(journey.viaWs, undefined);
 
   const journey2 = await follow({
     give: async () => ({ signature: SIG, by: "node" }),
@@ -304,23 +305,14 @@ test("follow() ignores throwing watch() and unwatch() callbacks safely", async (
   assert.equal(journey2.slot, SLOT);
 });
 
-test("inWords() describes direct WebSocket confirmation cleanly while preserving non-WS copy", () => {
-  assert.equal(
-    inWords({ signature: SIG, helped: false, leaders: 1, slot: SLOT, ms: 612 }),
-    "Our node sent it straight to the leader. In block 486,871,228, 0.6 s after it was sent.",
-  );
-  assert.equal(
-    inWords({ signature: SIG, helped: false, leaders: 1, slot: SLOT, ms: 410, viaWs: true }),
-    "Our node sent it straight to the leader. Confirmed directly in block 486,871,228, 0.4 s after it was sent.",
-  );
-  assert.equal(
-    inWords({ signature: SIG, helped: false, leaders: 0, slot: SLOT, ms: 250, viaWs: true }),
-    "Confirmed directly in block 486,871,228, 0.3 s after it was sent.",
-  );
-  assert.equal(
-    inWords({ signature: SIG, helped: true, leaders: 0, slot: SLOT, viaWs: true }),
-    "An RPC server sent it this time. Confirmed directly in block 486,871,228.",
-  );
+test("inWords() says how far it is, and calls nothing confirmed that is only in a block", () => {
+  const ours: Journey = { signature: SIG, helped: false, leaders: 1, slot: SLOT, ms: 612 };
+  assert.equal(inWords(ours, "done"), "Our node sent it straight to the leader. In block 486,871,228, 0.6 s after it was sent.");
+  assert.equal(inWords(ours, "sending"), "Our node sent it straight to the leader. In block 486,871,228, 0.6 s after it was sent. Waiting for the result.");
+  assert.equal(inWords(ours, "unknown"), "It is in block 486,871,228, but nobody can say yet whether it went through.");
+  assert.equal(inWords({ ...ours, slot: undefined, ms: undefined }, "unknown"), "Nobody has seen it in a block.");
+  assert.equal(inWords({ ...ours, leaders: 0, ms: 250 }, "done"), "In block 486,871,228, 0.3 s after it was sent.");
+  assert.equal(inWords({ ...ours, helped: true, leaders: 0, ms: undefined }, "done"), "An RPC server sent it this time. In block 486,871,228.");
 });
 
 test("watchSignatureViaWs subscribes, invokes onLanded on signatureNotification, and tears down cleanly", () => {

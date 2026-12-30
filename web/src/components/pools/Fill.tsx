@@ -39,6 +39,12 @@ export function Fill({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
   );
 }
 
+/** Hears it when one that nobody could say anything about has gone through after all. */
+const late = (setStage: (stage: Stage) => void, onDone: () => void) => (stage: Stage) => {
+  setStage(stage);
+  if (stage.at === "done") onDone();
+};
+
 function Add({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
   const { address } = wallet.use();
   const holdings = useHoldings();
@@ -89,7 +95,7 @@ function Add({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
       <p className="mt-3.5 flex min-h-8 items-center justify-between gap-4 px-1 text-[16px] font-medium text-white/85">
         Your part of the pool <span className="tabular-nums">{got ? percent(part) : "…"}</span>
       </p>
-      <Act stage={stage} onClick={() => void act()} done="It is in the pool">
+      <Act stage={stage} tell={late(setStage, onDone)} onClick={() => void act()} done="It is in the pool">
         {stage?.at === "done" ? "Add more" : got ? "Add liquidity" : "Enter an amount"}
       </Act>
     </>
@@ -138,7 +144,7 @@ function Take({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
           </div>
         ))}
       </dl>
-      <Act stage={stage} onClick={() => void act()} done="It is back in your wallet">
+      <Act stage={stage} tell={late(setStage, onDone)} onClick={() => void act()} done="It is back in your wallet">
         Take out
       </Act>
     </>

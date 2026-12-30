@@ -20,6 +20,7 @@ const localStorage = {
 };
 Object.assign(globalThis, {
   localStorage,
+  WebSocket: undefined,
   window: { localStorage, location: { origin: "https://bloodclient.app", host: "bloodclient.app" }, addEventListener() {} },
 });
 

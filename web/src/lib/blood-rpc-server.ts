@@ -14,7 +14,7 @@ import {
   parseSvmFees,
   toFeesOracleResponse,
 } from "./blood-rpc";
-import { giveToNode, seenByNode } from "./courier";
+import { giveToNode } from "./courier";
 import {
   jitoGetBundleStatuses,
   jitoGetInflightBundleStatuses,
@@ -101,7 +101,6 @@ const dispatcher = createBloodRpcDispatcher({
   fetchNodeBlockhash,
   fetchNodeBlockhashValid,
   giveToNode,
-  seenByNode,
   async readMarketJson(path: string, seconds: number) {
     return parseJsonSafe(await readMarket(path, seconds));
   },
