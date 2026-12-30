@@ -6,7 +6,7 @@
 
 use super::programs::NoList;
 use super::*;
-use crate::db::{Count, Kind, MintFacts, Most, OwnerAccount, TOP};
+use crate::db::{Count, HolderKind as Kind, MintFacts, Most, OwnerAccount, TOP};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
