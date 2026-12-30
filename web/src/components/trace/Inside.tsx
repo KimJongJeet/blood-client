@@ -16,16 +16,14 @@ export function Inside({ trace, asked }: { trace: Trace; asked: { call: number }
   const { sig, run, calls, ok, logs } = trace;
   const lines = useMemo(() => together(calls), [calls]);
   // Of one that failed the end is worth seeing.
-  const [place, setPlace] = useState<Place>(() => from(run && ok === false ? Math.max(run.total - 24, 0) : 0, run?.total ?? 0));
-  // A long list of calls has room for the log beside it, under the instructions.
-  const few = lines.length < 8 || !run;
-  const machine = useRef<HTMLElement>(null);
+  const [place, setPlace] = useState<Place>(() => from(run && ok === false ? Math.max(run.total - 24, 0) : 0));
+  const [list, machine, rows] = [useRef<HTMLElement>(null), useRef<HTMLElement>(null), useRef<HTMLOListElement>(null)];
   const here = run ? callAt(run.starts, place.n) : -1;
   const most = Math.max(...lines.map(({ units }) => units ?? 0), 1);
 
   const jump = useCallback((call: number) => {
     const start = run?.starts[call];
-    if (start) setPlace(from(start.n, run.total));
+    if (start) setPlace(from(start.n));
   }, [run]);
 
   useEffect(() => {
@@ -34,14 +32,20 @@ export function Inside({ trace, asked }: { trace: Trace; asked: { call: number }
     machine.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [asked, jump]);
 
+  // In a long list the call that runs stays in sight.
+  useEffect(() => {
+    const [box, row] = [rows.current!, rows.current!.querySelector<HTMLElement>("[aria-current]")?.parentElement];
+    if (row && (row.offsetTop < box.scrollTop || row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight)) box.scrollTop = row.offsetTop - box.clientHeight / 3;
+  }, [here]);
+
   return (
-    <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,420px)_minmax(0,1fr)]">
-      <section className="card min-w-0 self-start overflow-hidden">
+    <div className={`mt-5 grid items-start gap-5 ${run ? "lg:grid-cols-[minmax(0,420px)_minmax(0,1fr)]" : ""}`}>
+      <section ref={list} className="card min-w-0 overflow-hidden">
         <div className="p-5 sm:px-7">
           <h2 className="font-display text-[28px] leading-[1.13]">Step by step</h2>
           <Link href={`/explorer/tx/${sig}`} prefetch={false} className="mt-2 block break-all font-mono text-[15px] leading-[1.45] text-white/65 transition-colors hover:text-white">{sig}</Link>
         </div>
-        <ol>
+        <ol ref={rows} className="relative max-h-[880px] overflow-y-auto [scrollbar-color:#6e1021_transparent] [scrollbar-width:thin]">
           {lines.map((line) => (
             <li key={line.at} className="border-t border-white/10">
               <Row
@@ -57,11 +61,8 @@ export function Inside({ trace, asked }: { trace: Trace; asked: { call: number }
           ))}
         </ol>
       </section>
-      <div className="flex min-w-0 flex-col gap-5">
-        {run && here >= 0 && <Machine trace={trace} call={calls[here]} place={place} move={setPlace} card={machine} />}
-        {logs.length > 0 && !few && <Log lines={logs} />}
-      </div>
-      {logs.length > 0 && few && <Log lines={logs} whole />}
+      {run && here >= 0 && <Machine trace={trace} call={calls[here]} place={place} move={setPlace} card={machine} beside={list} />}
+      {logs.length > 0 && <Log lines={logs} />}
     </div>
   );
 }

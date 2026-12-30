@@ -133,7 +133,7 @@ export function TraceClient({ sig: first }: { sig?: string }) {
           {fresh.length > 0 && <button type="button" onClick={() => void fall()} className={PICK}><Pixels art={SKULL} className={`h-6 ${HANGS}`} /> Failed</button>}
         </div>
         <p role="status" className="mt-1 min-h-7 max-w-[26rem] text-[17px] leading-snug text-accent">
-          {trouble ? TROUBLE[trouble] : trace && (trace.run ? trace.reason : trace.later ? TROUBLE.away : "Its accounts have changed since, so it cannot run again.")}
+          {trouble ? TROUBLE[trouble] : trace && (trace.run ? trace.reason : trace.later ? TROUBLE.away : "Its accounts have changed. It cannot run again.")}
         </p>
       </Panorama>
 

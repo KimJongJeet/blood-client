@@ -204,3 +204,23 @@ export const relicArt = (name: string, did: string | null): string => KINDS.find
 export const relic = (name: string, did: string | null): Field => once(relicArt(name, did));
 export const skull = (): Field => once(SKULL);
 export const bones = (i: number): Field => once(BONES[i % BONES.length]);
+
+/** The blood that a transaction has for its work, in units, as every bag of blood has them: `part` of it is left. */
+export function bag(part: number): string {
+  const [wide, high] = [18, 21];
+  const top = part > 0 ? Math.min(Math.round((1 - part) * (high - 3)) + 1, high - 3) : high;
+  const row = (y: number) => {
+    const corner = Math.max(2 - y, y - (high - 3), 0);
+    return Array.from({ length: wide }, (_, x) => {
+      const [left, right] = [x - corner, wide - 1 - corner - x];
+      if (left < 0 || right < 0) return ".";
+      if (left === 0 || y === 0) return "c";
+      if (right === 0 || y === high - 1) return "a";
+      if (y > 8 && y < 16 && x > 5 && x < 12) return y % 2 || x === 6 || x === 11 ? "d" : "7";
+      if (y < top) return left === 2 && y > 2 ? "5" : "3";
+      return y === top ? "b" : left < 3 ? "9" : right < 4 ? "7" : "8";
+    }).join("");
+  };
+  const middle = (ink: string) => ".".repeat(8) + ink + ".".repeat(8);
+  return [middle("cc"), ".......c..c.......", middle("cc"), ...Array.from({ length: high }, (_, y) => row(y)), middle("ca"), middle("98"), middle("98"), middle("98")].join("\n");
+}

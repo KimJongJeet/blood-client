@@ -1,11 +1,10 @@
-/** What the programs wrote, word for word, each line as far in as its call lies deep: the `whole` of it, or as much as there is
- *  room for beside the calls. */
-export function Log({ lines, whole }: { lines: string[]; whole?: boolean }) {
+/** What the programs wrote, word for word, each line as far in as its call lies deep. */
+export function Log({ lines }: { lines: string[] }) {
   let deep = 0;
   return (
-    <section className={`card flex min-w-0 flex-col overflow-hidden ${whole ? "lg:col-span-2" : "min-h-[380px] flex-1"}`}>
+    <section className="card col-span-full min-w-0 overflow-hidden">
       <h2 className="p-5 pb-3 font-display text-[28px] leading-[1.13] sm:px-7">Log</h2>
-      <ol className={`${whole ? "" : "h-0 flex-1"} overflow-auto overscroll-x-contain pb-5 font-mono text-[15px] leading-[1.75] [scrollbar-color:#6e1021_transparent]`}>
+      <ol className="max-h-[420px] overflow-auto pb-5 font-mono text-[15px] leading-[1.75] [scrollbar-color:#6e1021_transparent] sm:max-h-[640px]">
         {lines.map((line, i) => {
           const [, begins] = /^Program \w{32,44} invoke \[(\d+)\]$/.exec(line) ?? [];
           if (begins) deep = Number(begins) - 1;
