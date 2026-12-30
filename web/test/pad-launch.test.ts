@@ -187,16 +187,18 @@ interface World extends Omit<Phantom, "user"> {
   /** How the transactions end on the chain, in their order. One that is "gone" was never seen, and its time is up. */
   ends?: ("done" | "failed" | "gone")[];
   form?: Partial<LaunchForm>;
+  /** Further tries on the same page, and what is different in each. */
+  more?: Partial<LaunchForm>[];
 }
 
 const fine = (count: number): Run[] => Array.from({ length: count }, () => ({ err: null, logs: [], unitsConsumed: 300_000 }));
 let copies = 0;
 
 /** Runs a whole launch of the site as it is, in a browser, with a wallet and a node that are made up. */
-async function launched({ versions, signs, trial = fine, ends = [], form }: World) {
+async function launched({ versions, signs, trial = fine, ends = [], form, more = [] }: World) {
   const home = site(NODE_PAGES);
   const nodeFetch = globalThis.fetch;
-  const [sent, posted]: [VersionedTransaction[], { path: string; body: unknown }[]] = [[], []];
+  const [sent, posted, tried]: [VersionedTransaction[], { path: string; body: unknown }[], string[][]] = [[], [], []];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const path = url.replace("https://node.bloodclient.app", "");
@@ -217,6 +219,7 @@ async function launched({ versions, signs, trial = fine, ends = [], form }: Worl
     }
     if (url.includes("blockhash")) return Response.json({ blockhash: Keypair.generate().publicKey.toBase58(), open: true });
     const question = path === "/state/rpc" ? (JSON.parse(String(init!.body)) as { id: number; method: string; params: [string & { encodedTransactions: string[] }] }) : null;
+    if (question?.method.startsWith("simulate")) tried.push(question.params[0].encodedTransactions ?? [question.params[0]]);
     if (question?.method === "simulateTransaction") {
       const [run] = trial(1) ?? [];
       return Response.json(run ? { jsonrpc: "2.0", id: question.id, result: { value: { ...run, accounts: [null] } } } : { jsonrpc: "2.0", id: question.id, error: { code: -32_000, message: "Nobody can run it." } });
@@ -239,11 +242,14 @@ async function launched({ versions, signs, trial = fine, ends = [], form }: Worl
     const { launch, Unsure } = await load<typeof import("../src/lib/pad/launch.ts")>("lib/pad/launch.ts");
     const picture = new File([new Uint8Array([1, 2, 3])], "coin.png", { type: "image/png" });
     const wish: LaunchForm = { name: TEXT.name, symbol: TEXT.symbol, description: "A coin.", website: "", x: "https://x.com/coin", telegram: "", picture, sol: 0.5, pair: SOL, fees: "creator", burn: null, ...form };
-    const end = await launch(wish, (step) => steps.push(step)).then(
-      (out) => ({ out, error: null, unsure: false }),
-      (error: Error) => ({ out: null, error, unsure: error instanceof Unsure }),
-    );
-    return { ...end, steps, sent, asked, posted };
+    const tries = [];
+    for (const other of [{}, ...more]) {
+      tries.push(await launch({ ...wish, ...other }, (step) => steps.push(step)).then(
+        (out) => ({ out, error: null, unsure: false }),
+        (error: Error) => ({ out: null, error, unsure: error instanceof Unsure }),
+      ));
+    }
+    return { ...tries.at(-1)!, tries, steps, sent, asked, posted, tried };
   });
 }
 
@@ -277,6 +283,53 @@ test("the fees of a coin that burns or pays its holders go to a wallet that our 
     assert.ok(bytes.includes(Buffer.from(["blood:pad", form.fees, ...(coin ? [coin] : [])].join(" "))));
     assert.ok(sent[0].message.staticAccountKeys.some((key) => key.equals(splitOf(new PublicKey(mint)))));
   }
+});
+
+test("our server gets nothing before it is known that the wallet signs the launch and can pay for it", async () => {
+  const poor = () => [{ err: { InstructionError: [0, { Custom: 1 }] }, logs: ["Transfer: insufficient lamports 5, need 10"], unitsConsumed: 1 }];
+  for (const form of [{ fees: "creator", burn: null }, { fees: "holders", burn: null }, { fees: "burn", burn: "self" }] as const) {
+    const short = await launched({ versions: ["legacy", 0], form: { ...form, pair: BLOOD } });
+    assert.deepEqual([short.error!.message, short.posted], ["Phantom cannot sign this one yet. Use the Blood Instant Wallet.", []]);
+    const empty = await launched({ versions: [1], trial: poor, form: { ...form, pair: BLOOD } });
+    assert.deepEqual([empty.error!.message, empty.posted], ["There is not enough in your wallet for this, fees included.", []]);
+  }
+});
+
+test("that is found out with a launch that is as long as the real one, and nothing of it is signed", async () => {
+  for (const pair of [SOL, BLOOD]) {
+    const { sent, tried, posted } = await launched({ versions: [1], form: { pair, fees: "burn", burn: BLOOD } });
+    assert.deepEqual(posted.map(({ path }) => path), ["/shelf/picture", "/shelf/coin", "/pad/wallet"]);
+    const [before, after] = tried.map(([text]) => Buffer.from(text, "base64"));
+    assert.deepEqual([tried.length, before.length], [2, after.length]);
+    // The launcher stands in for the coin's wallet, so nobody else could ever get the fees.
+    const [wallet, link] = [rest.publicKey.toBuffer(), Buffer.from(TEXT.uri)];
+    assert.deepEqual([before, after, Buffer.from(sent[0].message.serialize())].map((bytes) => [bytes.includes(wallet), bytes.includes(link)]), [[false, false], [true, true], [true, true]]);
+  }
+});
+
+test("another try takes up what the last one has left with our server", async () => {
+  const says = (...no: boolean[]) => (transaction: VersionedTransaction) => {
+    if (no.shift()) throw new Error("User rejected the request.");
+    transaction.sign([user]);
+    return transaction;
+  };
+  const form = { pair: BLOOD, fees: "holders", burn: null } as const;
+  const paths = (posted: { path: string }[]) => posted.map(({ path }) => path);
+  const mints = (posted: { path: string; body: unknown }[]) => posted.filter(({ path }) => path === "/pad/wallet").map(({ body }) => (body as { mint: string }).mint);
+
+  const same = await launched({ versions: [1], form, signs: says(true, false, false), more: [{}, {}] });
+  assert.deepEqual(same.tries.map(({ error }) => error?.message), ["You said no in your wallet.", undefined, undefined]);
+  assert.deepEqual(paths(same.posted), ["/shelf/picture", "/shelf/coin", "/pad/wallet", "/pad/wallet", "/pad/wallet"]);
+  const [first, second, third] = mints(same.posted);
+  assert.equal(first, second, "the wallet that is there already is taken");
+  assert.deepEqual(same.sent.map(mintIn), [second, third]);
+  assert.notEqual(second, third, "a coin that was sent has its address for itself");
+
+  // Another name is another text, and another choice for the fees another wallet. The picture stays.
+  const other = await launched({ versions: [1], form, signs: says(true, true, false), more: [{ name: "Another" }, { fees: "burn", burn: BLOOD }] });
+  assert.deepEqual(paths(other.posted), ["/shelf/picture", "/shelf/coin", "/pad/wallet", "/shelf/coin", "/pad/wallet", "/pad/wallet"]);
+  const [one, two, three] = mints(other.posted);
+  assert.deepEqual([one === two, two === three], [true, false]);
 });
 
 test("a wallet may add checks of its own: the coin signs what comes back", async () => {

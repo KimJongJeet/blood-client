@@ -1,3 +1,4 @@
+import type { Keypair } from "@solana/web3.js";
 import { Said } from "../ask.ts";
 import { type LaunchForm, SELF } from "../launchpad-form.ts";
 
@@ -16,12 +17,16 @@ export class Unsure extends Error {
   }
 }
 
+/** The address of the last coin, as long as it was not sent, and what its fees were to do. Our server may hold a wallet for it
+ *  already, so the next try that wants the same goes on with it. */
+let left: { key: Keypair; rule: string } | null = null;
+
 /** Launches a coin. It says when the wallet is asked and when the coin is on its way, and is done once it is on the chain.
  *  What goes wrong is thrown as one plain sentence. */
 export async function launch(form: LaunchForm, tell: (step: "signing" | "sending") => void): Promise<{ mint: string; signature: string }> {
   try {
     // The Solana library comes with the first launch, not with the page.
-    const [{ Keypair, PublicKey }, { signsLarge, wallet }, { keepFiles, walletFor }, { readTables }, { carryOut, prepare, priceNow }] = await Promise.all([
+    const [{ Keypair, PublicKey }, { signsLarge, wallet }, { ANY_TEXT, keepFiles, walletFor }, { readTables }, { carryOut, prepare, priceNow }] = await Promise.all([
       import("@solana/web3.js"),
       import("../wallet.ts"),
       import("./files.ts"),
@@ -30,16 +35,26 @@ export async function launch(form: LaunchForm, tell: (step: "signing" | "sending
     ]);
     const { address, instant } = wallet.get();
     if (!address) throw new Said("Connect a wallet first.");
-    const key = Keypair.generate();
-    const mint = key.publicKey.toBase58();
     const { fees, pair } = form;
+    const rule = [pair, fees, form.burn].join(" ");
+    const key = left?.rule === rule ? left.key : Keypair.generate();
+    left = { key, rule };
+    const mint = key.publicKey.toBase58();
     const burn = form.burn === SELF ? mint : form.burn;
-    const [uri, rest, tables] = await Promise.all([keepFiles(form), fees === "creator" ? address : walletFor({ mint, pair, fees, burn }), readTables()]);
-    const paper = { user: new PublicKey(address), large: signsLarge(), adds: !instant, tables, price: priceNow() };
+    const paper = { user: new PublicKey(address), large: signsLarge(), adds: !instant, tables: await readTables(), price: priceNow() };
     const memo = fees === "creator" ? null : ["blood:pad", fees, ...(burn ? [burn] : [])].join(" ");
-    const ready = await prepare({ form, mint: key.publicKey, uri, rest, memo, paper });
+    const wish = { form, mint: key.publicKey, memo, paper };
+    // What our server gets, it keeps for good. So it gets nothing before a launch of the same length has shown that this wallet
+    // signs it and can pay for it. There the launcher stands in for the coin's wallet, and nothing of it is signed.
+    await prepare({ ...wish, uri: ANY_TEXT, rest: address });
+    const uri = await keepFiles(form);
+    const rest = fees === "creator" ? address : await walletFor({ mint, pair, fees, burn });
+    const ready = await prepare({ ...wish, uri, rest });
     if (wallet.get().address !== address) throw new Said("Another wallet was chosen in the meantime. Try again.");
-    return await carryOut(ready, paper, key, tell);
+    return await carryOut(ready, paper, key, (step) => {
+      if (step === "sending") left = null;
+      tell(step);
+    });
   } catch (error) {
     if (error instanceof Said || error instanceof Unsure) throw error;
     console.error(error);

@@ -5,6 +5,8 @@ import type { LaunchForm } from "../launchpad-form.ts";
 // its fees go to, if they do not go to whoever launches.
 
 const HOME = "https://node.bloodclient.app";
+/** Stands in for the address of a text. All of them have the same length. */
+export const ANY_TEXT = `${HOME}/m/${"0".repeat(8)}`;
 /** A large picture takes a while on a slow line. */
 const [LONG_MS, SHORT_MS] = [300_000, 20_000];
 /** The server takes only so many at once, and says so. Then it is asked again. Sending the same twice does no harm. */
@@ -21,25 +23,26 @@ async function post<T>(path: string, body: BodyInit, ms: number): Promise<T> {
   }
 }
 
-/** Whoever tries a second time does not send the same picture again. */
-const pictures = new WeakMap<File, Promise<string>>();
-function keepPicture(file: File): Promise<string> {
-  const known = pictures.get(file);
+/** Where that lies which this page has sent already. Whoever tries a second time does not send the same again. */
+const kept = new Map<File | string, Promise<string>>();
+function once(what: File | string, keep: () => Promise<string>): Promise<string> {
+  const known = kept.get(what);
   if (known) return known;
-  const kept = post<{ picture: string }>("/shelf/picture", file, LONG_MS).then(({ picture }) => picture);
-  pictures.set(file, kept);
-  kept.catch(() => pictures.delete(file));
-  return kept;
+  const now = keep();
+  kept.set(what, now);
+  now.catch(() => kept.delete(what));
+  return now;
 }
 
 /** Keeps the picture and the text of a coin, and says where the text is. */
 export async function keepFiles({ picture, name, symbol, description, website, x, telegram }: LaunchForm): Promise<string> {
-  const image = await keepPicture(picture);
-  const { uri } = await post<{ uri: string }>("/shelf/coin", JSON.stringify({ name, symbol, description, image, website, twitter: x, telegram }), SHORT_MS);
-  return uri;
+  const image = await once(picture, async () => (await post<{ picture: string }>("/shelf/picture", picture, LONG_MS)).picture);
+  const text = JSON.stringify({ name, symbol, description, image, website, twitter: x, telegram });
+  return once(text, async () => (await post<{ uri: string }>("/shelf/coin", text, SHORT_MS)).uri);
 }
 
-/** The address of a wallet for this coin alone, whose key our server holds. `burn` is the coin that it burns, if it does. */
+/** The address of a wallet for this coin alone, whose key our server holds. `burn` is the coin that it burns, if it does. Whoever
+ *  asks again for the same coin and the same rule gets the same one. */
 export async function walletFor(rule: { mint: string; pair: string; fees: "holders" | "burn"; burn: string | null }): Promise<string> {
   const { address } = await post<{ address: string }>("/pad/wallet", JSON.stringify(rule), SHORT_MS);
   return address;
