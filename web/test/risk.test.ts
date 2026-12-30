@@ -3,6 +3,7 @@ import test from "node:test";
 import { LIMITS } from "../src/lib/forensics/report.ts";
 import type { ForensicsReport, FunderKind } from "../src/lib/forensics-read.ts";
 import { backerOf, type Facts, marketOf, type Standing, scoreSafety } from "../src/lib/risk.ts";
+import type { UnreadPool } from "../src/lib/unread/merge.ts";
 
 /** A coin with money in its pool that people trade. */
 const HEALTHY: Standing = { money: 40_000, only: true, seen: true, cap: 500_000, top: 600_000, hour: 25_000, quiet: 3, bonded: true, failed: 0 };
@@ -271,15 +272,17 @@ test("the money in all the pools of a coin counts, and who reads the smaller par
   const pools = { at: NOW, since: 1, sol: 58.9, pools: [["HKuJrP5tYQLbEUdjKwjgnHs2957QKjR2iWhJKTtMa1xs", "Raydium CPMM", "SOL", 1_937.4, 27.9, 59, 0.87, 0], ["uCk125EJf7iCjz43aSdzuyMAT5eii6c5zKVxEnGnosa", "Raydium", "SOL", 1_268, 17.8, 56, 0.94, 0]] };
   // Both sides stand in the page about the pools.
   assert.ok(Math.abs((marketOf(page(), pools, CANDLES)?.money ?? 0) - 1_602.7) < 1e-9);
-  // Our engine says that next to nothing lies behind its price, and the other pools say what does.
-  const most = marketOf(page({ 4: 0.75, 28: 0, 29: 1 }), pools, CANDLES, 2_459_754);
-  assert.deepEqual([Math.round(most?.money ?? 0), most?.only, most?.seen, most?.cap, most?.hour, most?.quiet], [2_461_357, true, false, 750_000_000, null, null]);
+  // Our engine says that next to nothing lies behind its price, and the other pools say what does. Nor are its highs any then.
+  const unread = (price: number, ...money: number[]): UnreadPool[] => money.map((money, i) => ({ address: `${i}`, dex: "Orca", against: "SOL", price, money, coins: 1e9 }));
+  const most = marketOf(page({ 4: 0.8, 28: 0, 29: 1 }), pools, CANDLES, unread(0.75, 2_000_000, 459_754));
+  assert.deepEqual([Math.round(most?.money ?? 0), most?.only, most?.seen, most?.cap, most?.top, most?.hour, most?.quiet], [2_461_357, true, false, 750_000_000, null, null, null]);
   assert.equal(marketOf(page({ 29: 1 }), pools, CANDLES)?.cap, null);
   // A little more somewhere else changes nothing about that.
-  const little = marketOf(page({ 28: 0 }), pools, CANDLES, 900);
-  assert.deepEqual([little?.seen, little?.quiet], [true, 1_242]);
-  assert.deepEqual([marketOf(page(), pools, CANDLES, null)?.money, marketOf(page(), pools, CANDLES, null)?.seen], [null, false]);
-  const listed = marketOf(page({ 28: 0 }), pools, CANDLES, 0, true);
+  const little = marketOf(page({ 28: 0 }), pools, CANDLES, unread(0.75, 900));
+  assert.deepEqual([little?.seen, little?.quiet, Math.round(little?.cap ?? 0)], [true, 1_242, 1_690]);
+  const untold = marketOf(page(), pools, CANDLES, null);
+  assert.deepEqual([untold?.money, untold?.seen], [null, false]);
+  const listed = marketOf(page({ 28: 0 }), pools, CANDLES, [], true);
   assert.deepEqual([listed?.only, listed?.seen, listed?.hour], [false, false, null]);
 });
 

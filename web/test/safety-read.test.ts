@@ -8,8 +8,6 @@ import {
   extractPoolLpMint,
   INCINERATOR_ADDRESS,
   isLockAccount,
-  METEORA_DLMM_PROGRAM,
-  ORCA_WHIRLPOOL_PROGRAM,
   parseMetaplexMutable,
   parseMintSafety,
   parsePoolLpState,
@@ -23,7 +21,6 @@ import {
   SYSTEM_PROGRAM,
   TOKEN_2022_PROGRAM,
   TOKEN_PROGRAM,
-  vaultsOf,
 } from "../src/lib/safety-read.ts";
 
 function filledKey(seed: number): Uint8Array {
@@ -519,29 +516,6 @@ test("computeHolderConcentration excludes pool vaults, curves, burns, lockers, a
     top1Pct: null,
     devPct: null,
   });
-});
-
-const [TRUMP, USDC] = ["6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"];
-/** The first bytes of the largest pool of TRUMP on Meteora DLMM, Orca and Raydium CLMM, as our node gave them on December 31, 2026. */
-const TRUMPS: [program: string, size: number, head: string][] = [
-  [METEORA_DLMM_PROGRAM, 904, "IQsxYrVlsQ0QJx4AWAKIE0CcAAAwVwUAVlX//6qqAADoAwAAAAAAACBOAAAAAAAA3f7//wAAAADoczVrAAAAAAAAAAAAAAAA/goAAN/+//8KAAABECcAAFZbeLrsW9b/BmMzGOog5/Y5jS8ygOj3+MOATiiOeKeNxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWG1Gp0hHVYdRherODgpBNN1UezvGkpeaGygbfpf/BhzF/aAv1YgWYSsdHYzByzXnLXu3W8tOsXTDPFHxVg2V9Lc4QDoAAAAAAAzGckBAAAAAAAAAAAAAAAAAAAAAAA="],
-  [ORCA_WHIRLPOOL_PROGRAM, 653, "P5XRDOGAYwkT5EH4ORPKaLBjT7Al/eqohzfoQRDRJV41ezN33e4czf8QAAYEQAYUBRi8OhhMAAAAAAAAAAAAAACAT+V0LwiI3QAAAAAAAAAAs/T//50oEwAAAAAAP9IIAAAAAABWW3i67FvW/wZjMxjqIOf2OY0vMoDo9/jDgE4ojninjUXLPKtZmNoa0hUALu5qDagOKqV9TabZJzScUNDwgPuoJfbRKBtpHxcAAAAAAAAAAMb6evO+2606PWXzaqvJdDGxu+TC0vbg5HymAgNFL11hINMhcp3aBYjx9EruMkk8f8bsOq1izAWRSJiCp3VJq7M="],
-  [RAYDIUM_CLMM_PROGRAM, 1544, "9+3j9dfD3kb/vwMkKhXOGC0+xLadlmOwEYhmCdTRCky/7YydGycrB2nwsFQPpVGboxO9AutV20DPVDKfLKg2qvJOtdwjCT8DE1ZbeLrsW9b/BmMzGOog5/Y5jS8ygOj3+MOATiiOeKeNxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWESp5RyOf67i/6F/QQboDJJ3Yb/kALDeTDBt53OhsiR13boVOk9GYTS/2nhkGPi+W+rjXUDBSXB4jUCIRZaKxrdd42Pdk2uE/5Kk+VXz22o9Y81cYyUWTt1a8zLA5x37I8GBgoAvlVbuzwAAAA="],
-];
-
-test("the pools with their money in steps along the price say where their two coins lie", () => {
-  const read = TRUMPS.map(([program, size, head]) => {
-    const bytes = new Uint8Array(size);
-    bytes.set(Buffer.from(head, "base64"));
-    assert.equal(vaultsOf(program, bytes.subarray(1)), null);
-    assert.equal(vaultsOf(RAYDIUM_CPMM_PROGRAM, bytes), null);
-    return vaultsOf(program, bytes);
-  });
-  assert.deepEqual(read, [
-    [{ mint: TRUMP, vault: "DBxLBME3MbN1oEQhah8adNxYFwuLwhkr7BM3SEJ4uoTC" }, { mint: USDC, vault: "HbFACE7GxA7XP9PrwYBiR7ZvBbQh7fmUFcRJWrPDt51M" }],
-    [{ mint: TRUMP, vault: "5hSskQ2oidp518ok5ycpYZvmpsX23Qoa6bw8HFKcP1ro" }, { mint: USDC, vault: "3D8mjpfA89AQvBfj56hhDsVMoLHYLahCEWyxdX9C9zdQ" }],
-    [{ mint: TRUMP, vault: "2FpYjFwLvkxQjvHCLhy6pDeESNvNzjchFz8SFt5pRUmc" }, { mint: USDC, vault: "91AarR58PaEwfuZuYcWn4jvcFiqWL7Q2e4tZ3zzaiTkY" }],
-  ]);
 });
 
 test("the authorities of the lock programs are those that sign for them", () => {

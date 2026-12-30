@@ -37,7 +37,8 @@ export function Legend({
   if (!look) return null;
 
   const { cut, candle, flow } = look;
-  const { open, close, volume } = candle;
+  const { open, close } = candle;
+  const volume = market?.elsewhere ? null : candle.volume;
   const tone = close >= open ? "text-up" : "text-down";
   const pctMove = open > 0 ? (close / open - 1) * 100 : 0;
 

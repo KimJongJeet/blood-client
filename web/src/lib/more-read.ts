@@ -4,8 +4,10 @@ import { isAddress, list, number, readAll, record, share, text, whole } from "./
 // What other public pages know about a coin: its pools, its risks, what its creator made before. Read with the same care as
 // the market, and without a browser, so that the tests can run it.
 
-/** One place where the coin is traded. Dollars are of the last day, `liquidity` is both sides together. */
-export type Pool = { address: string; dex: string; against: string; liquidity: number; volume: number; trades: number; change: number | null; made: number | null };
+/** One place where the coin is traded. Dollars are of the last day, `liquidity` is both sides together. Null is what nobody knows. */
+export type Pool = { address: string; dex: string; against: string; liquidity: number; volume: number | null; trades: number | null; change: number | null; made: number | null };
+/** The deepest pool first. */
+export const byDepth = (a: Pool, b: Pool) => b.liquidity - a.liquidity || (b.volume ?? 0) - (a.volume ?? 0);
 /** Wallets that traded in the busiest pool, and how many of them bought and sold. Many do both. */
 export type People = { traders: number; buyers: number; sellers: number };
 export type Pools = { pools: Pool[]; liquidity: number | null; people: Partial<Record<Frame, People>> };
@@ -39,8 +41,8 @@ export function readPools(mint: string, answer: unknown): Pools {
       change: figure(record(raw.price_change_percentage).h24, -100, 1e12),
       made: born(raw.pool_created_at),
     }];
-  }).sort((a, b) => b.liquidity - a.liquidity || b.volume - a.volume);
-  const busiest = [...pools].sort((a, b) => b.trades - a.trades)[0]?.address;
+  }).sort(byDepth);
+  const busiest = [...pools].sort((a, b) => (b.trades ?? 0) - (a.trades ?? 0))[0]?.address;
   const all = record(record(list(page.data).map(record).map((one) => record(one.attributes)).find(({ address }) => address === busiest)).transactions);
   const people: Pools["people"] = {};
   for (const [frame, key] of TIMES) {

@@ -52,8 +52,6 @@ export function CurveTube({ mint, market, place }: { mint: string; market: Marke
             <span className="font-normal text-white/65">{place?.dex}</span>
           ) : curveShare !== null ? (
             `${part(curveShare * 100)} full`
-          ) : market && !market.launchpad ? (
-            <span className="font-normal text-white/65">Launched without one</span>
           ) : (
             <span className="font-normal text-white/45">-</span>
           )}

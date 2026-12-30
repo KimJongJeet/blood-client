@@ -196,7 +196,7 @@ test("the sentence says how much was bundled, by how many, for how much, and wha
   // A minute later it is no launch any more, and nobody claims anything about a launch that was not watched.
   const later = [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]], { slot: BORN + 150, at: LAUNCH + 60 })];
   assert.equal(says(see({ groups: later }, [has(1, 31_000)])), "Nobody bundled the launch. 2 wallets in 1 group belong together. They hold 3.10%.");
-  assert.equal(says(see({ launch: null, seen: {} }, [has(1, 31_000)])), "No holder is tied to another one.");
+  assert.equal(says(see({ launch: null, seen: {} }, [has(1, 31_000)])), "No tie between its holders is known.");
 
   // A creator that sent its coins to many is no bundle, and that these belong together nobody can know: only what it did.
   const many = (from: string, n: number) => Array.from({ length: n }, (_, i) => ({ from, to: W(100 + i), coins: 20_000, times: 1, at: LAUNCH + 60, signature: TX(100 + i) }));

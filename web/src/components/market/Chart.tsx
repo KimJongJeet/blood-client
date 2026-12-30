@@ -1,12 +1,13 @@
 "use client";
 
 import { ArrowLineRight, BellRinging, X } from "@phosphor-icons/react";
-import { type RefObject, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Cut, Spare } from "@/lib/candles";
+import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { Cut } from "@/lib/candles";
 import { plain } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, price } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
+import { hasChart, type Now } from "@/lib/unread/merge";
 import { Bar } from "./chart/Bar";
 import { useChoice } from "./chart/choice";
 import { Drawing, type MarkRole, type Track } from "./chart/draw";
@@ -29,6 +30,8 @@ export type ChartProps = {
   topHoldersAvgBuy?: number | null;  // USD price per token
   topHoldersAvgSell?: number | null; // USD price per token
   onAth?: (athUsdCap: number | null) => void;
+  /** Stands there for a coin that has no chart. */
+  instead?: ReactNode;
 };
 
 const NOOP_SUBSCRIBE = () => () => {};
@@ -75,14 +78,16 @@ function Board({
   topHoldersAvgBuy,
   topHoldersAvgSell,
   onAth,
+  instead,
 }: ChartProps) {
   const box = useRef<HTMLDivElement>(null);
   const tracks = useRef(new Map<string, Track>());
-  const spare = useRef<Spare>({ pool: null, supply: null, sol: null });
-  spare.current = { pool: market?.pool ?? null, supply: market?.supply ?? null, sol };
+  const now = useRef<Now | null>(null);
+  now.current = market?.elsewhere && market.price ? { price: market.price, supply: market.supply, sol } : null;
   const [drawing, setDrawing] = useState<Drawing | null>(null);
   const [state, setState] = useState<State>("wait");
   const choice = useChoice(market);
+  const shown = hasChart(market);
   const overlays = useOverlayPrefs();
   const {
     step,
@@ -135,14 +140,13 @@ function Board({
   }, [drawing, log, percent, autoScale]);
 
   useEffect(() => {
-    drawing?.setDisplayOptions({ showVolume, showGrid, showWatermark, hideAll });
-  }, [drawing, showVolume, showGrid, showWatermark, hideAll]);
+    drawing?.setDisplayOptions({ showVolume: showVolume && !market?.elsewhere, showGrid, showWatermark, hideAll });
+  }, [drawing, showVolume, market?.elsewhere, showGrid, showWatermark, hideAll]);
 
   useEffect(() => {
-    if (drawing && step) {
-      return follow(drawing, tracks.current, { mint, step, what, unit }, () => spare.current, setState);
-    }
-  }, [drawing, mint, step, what, unit]);
+    if (drawing && step && shown) return follow(drawing, tracks.current, { mint, step, what, unit }, () => now.current, setState);
+    drawing?.clear();
+  }, [drawing, mint, step, what, unit, shown]);
 
   const ticker = plain(market?.symbol ?? "", 12);
   useEffect(() => drawing?.name(ticker), [drawing, ticker]);
@@ -203,7 +207,8 @@ function Board({
               prefs={overlays}
             />
           )}
-          {(state === "none" || state === "lost") && (
+          {market?.elsewhere === "nothing" && instead}
+          {shown && (state === "none" || state === "lost") && (
             <p className="pointer-events-none absolute inset-0 z-10 grid place-items-center pb-6 text-[16px] text-white/65">
               {state === "none" ? "No candles yet." : "There are no candles right now."}
             </p>

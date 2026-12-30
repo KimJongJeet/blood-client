@@ -191,5 +191,5 @@ export function verdict(picture: Picture, symbol: string): { bold: string; rest:
     return { bold: `${first.sent.maker ? "The creator" : "One wallet"} sent ${part(first.sent.share)} to ${wallets(first.sent.others)}.`, rest: `Together they hold ${rest(first.held)}.${more}` };
   }
   const says = people ? `${wallets(people)} in ${groups.length} ${groups.length === 1 ? "group" : "groups"} belong together. They hold ${rest(held)}.` : "";
-  return watched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No holder is tied to another one.", rest: "" };
+  return watched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No tie between its holders is known.", rest: "" };
 }

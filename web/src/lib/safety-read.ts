@@ -450,21 +450,6 @@ export function parsePoolLpState(owner: string, bytes: Uint8Array): PoolLpState 
   return null;
 }
 
-/** Where a pool of these programs names its two coins and the accounts that they lie in, and how long it is. */
-const APART: Readonly<Record<string, { size: number; mints: readonly number[]; vaults: readonly number[] }>> = {
-  [RAYDIUM_CLMM_PROGRAM]: { size: 1544, mints: [73, 105], vaults: [137, 169] },
-  [METEORA_DLMM_PROGRAM]: { size: 904, mints: [88, 120], vaults: [152, 184] },
-  [ORCA_WHIRLPOOL_PROGRAM]: { size: 653, mints: [101, 181], vaults: [133, 213] },
-};
-
-/** The two coins of a pool with its money in steps along the price, and the account that each lies in. Null if it is none. */
-export function vaultsOf(program: string, bytes: Uint8Array): { mint: string; vault: string }[] | null {
-  const where = APART[program];
-  if (!where || bytes.length !== where.size) return null;
-  const [mints, vaults] = [where.mints, where.vaults].map((places) => places.map((at) => readPubkey(bytes, at)));
-  return mints.flatMap((mint, i) => (mint && vaults[i] ? [{ mint, vault: vaults[i]! }] : []));
-}
-
 /** Extracts the LP token mint address and DEX name from a supported pool account. */
 export function extractPoolLpMint(owner: string, bytes: Uint8Array): PoolLpInfo | null {
   const state = parsePoolLpState(owner, bytes);

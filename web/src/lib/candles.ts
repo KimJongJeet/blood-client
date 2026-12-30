@@ -22,8 +22,6 @@ export const lasts = (step: Step) => CUTS[step].seconds;
 export type Cut = { mint: string; step: Step; what: "cap" | "price"; unit: "usd" | "sol" };
 /** `time` is the second it begins in. A stretch without a trade has no candle. */
 export type Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
-/** Supplemental coin context kept for chart callers. */
-export type Spare = { pool: string | null; supply: number | null; sol: number | null };
 
 const OURS_TIMEOUT_MS = 6_000;
 

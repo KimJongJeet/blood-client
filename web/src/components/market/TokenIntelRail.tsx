@@ -107,7 +107,7 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
           </span>
         </div>
         {safety && score !== null && <Weighs risks={safety.risks} />}
-        <CurveTube mint={mint} market={market} place={place} />
+        {(!market || market.launchpad !== null || market.curve !== null || market.bonded !== null) && <CurveTube mint={mint} market={market} place={place} />}
       </div>
     </div>
   );
@@ -149,7 +149,8 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
   // Whoever got the coins from those who bundled holds them for them.
   const left = found && found.held + found.passed;
   const groups = picture?.groups ?? [];
-  const linked = picture ? groups.reduce((sum, { held }) => sum + held, 0) : null;
+  // Of a coin whose launch nobody watched, finding no group does not mean that there is none.
+  const linked = groups.length || picture?.watched ? groups.reduce((sum, { held }) => sum + held, 0) : null;
   const fresh = picture && newOnes(picture);
   return (
     <dl className="grid shrink-0 grid-cols-3 gap-px bg-white/10">
@@ -171,7 +172,7 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
         moreInk={left !== null ? tone(left, LIMITS.left) : undefined}
         says={found ? `${wallets(found.wallets)} bundled ${part(found.took)} at the launch, and this is what they hold of it now` : "Bought together at the launch"}
       />
-      <Figure name="Linked" value={rest(linked)} ink={tone(linked, LIMITS.linked)} more={picture ? `${groups.length} ${groups.length === 1 ? "group" : "groups"}` : "-"} says="What all wallets hold that belong together" />
+      <Figure name="Linked" value={rest(linked)} ink={tone(linked, LIMITS.linked)} more={linked === null ? "-" : `${groups.length} ${groups.length === 1 ? "group" : "groups"}`} says="What all wallets hold that belong together" />
       <Figure name="New wallets" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? wallets(fresh.wallets.length) : "-"} says="Holders that got their first SOL less than a day before they bought" />
     </dl>
   );

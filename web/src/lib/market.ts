@@ -71,6 +71,9 @@ export type Market = {
   paid?: number | null;
   /** Made in pump.fun's mayhem mode. */
   mayhem?: boolean;
+  /** Set if most of it lies in pools whose trades nobody has read, so its volume and its highs are not known. The small pool that the engine
+   *  reads goes along with their price, or says nothing about it. Null while that is looked up. */
+  elsewhere?: "along" | "nothing" | null;
   /** The coin it pretends to be. */
   copies?: string | null;
 };

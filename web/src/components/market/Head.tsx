@@ -147,7 +147,7 @@ export function Head({
   const athCap = ath != null && Number.isFinite(ath) && ath > 0 ? ath : 0;
   const liveCap =
     market?.cap != null && Number.isFinite(market.cap) && market.cap > 0 ? market.cap : 0;
-  const bestAth = Math.max(athCap, liveCap) || null;
+  const bestAth = market?.elsewhere === undefined ? Math.max(athCap, liveCap) || null : null;
   const athRatio = bestAth && liveCap > 0 ? Math.min(Math.max(liveCap / bestAth, 0), 1) : null;
   const athDrawdownPct = athRatio != null ? (athRatio - 1) * 100 : null;
   const nearAth = athRatio != null && athRatio >= 0.98;

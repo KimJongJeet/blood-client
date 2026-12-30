@@ -393,7 +393,7 @@ export function Overlays({
       }
     }
 
-    if (prefs.lines.ath && maxHigh !== null && Number.isFinite(maxHigh) && maxHigh > 0) {
+    if (prefs.lines.ath && !market?.elsewhere && maxHigh !== null && Number.isFinite(maxHigh) && maxHigh > 0) {
       next.push({
         id: "ath",
         price: maxHigh,
@@ -404,7 +404,7 @@ export function Overlays({
     }
 
     return next;
-  }, [cut, maxHigh, myAvgBuy, topHoldersAvgBuy, topHoldersAvgSell, supply, sol, prefs.lines]);
+  }, [cut, market?.elsewhere, maxHigh, myAvgBuy, topHoldersAvgBuy, topHoldersAvgSell, supply, sol, prefs.lines]);
 
   useEffect(() => {
     drawing.setPriceLines(lines);

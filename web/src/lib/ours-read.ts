@@ -3,7 +3,7 @@ import type { Holder } from "./holders.ts";
 import { PADS } from "./launch.ts";
 import type { Frame, Market, Stats } from "./market.ts";
 import { isAddress, list, number, record, share, SOL, text, whole } from "./market-read.ts";
-import type { Pool, Pools } from "./more-read.ts";
+import { byDepth, type Pool, type Pools } from "./more-read.ts";
 import { short } from "./format.ts";
 import type { Trader } from "./traders.ts";
 import { MASK_KIND, ORIGIN, toMaskKindCode, toOriginCode } from "./trade-origin.ts";
@@ -266,7 +266,7 @@ export function readOurPools(answer: unknown): Pools | null {
         made: time(made),
       }];
     })
-    .sort((a, b) => b.liquidity - a.liquidity || b.volume - a.volume);
+    .sort(byDepth);
   if (!pools.length) return null;
   // A curve that the coin has left is empty.
   const open = pools.filter(({ liquidity }) => liquidity >= 1);

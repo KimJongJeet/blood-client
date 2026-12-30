@@ -10,6 +10,7 @@ import { age, amount, dollars } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { summarizeWalletTerminals } from "@/lib/trade-origin";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
+import { hasChart } from "@/lib/unread/merge";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { openWalletXRay } from "@/lib/wallet-tracker";
 import { MayhemMark, SolMark } from "../icons/BrandIcons";
@@ -324,7 +325,9 @@ export function LiveTape({
       ? `Filter to ${maskedCount} caught masked/spoofed ${maskedCount === 1 ? "trade" : "trades"}`
       : "Filter masked/spoofed trades";
 
-  const emptyMessage = activeWho
+  const emptyMessage = !hasChart(market)
+    ? market?.elsewhere && "No trades to show."
+    : activeWho
     ? !focusedTrades
       ? "Loading wallet trades."
       : maskedOnly

@@ -4,6 +4,7 @@ import { list, number, record } from "./market-read.ts";
 import { age, dollars } from "./money.ts";
 import { readCoins, readOurCandles, readOurPools } from "./ours-read.ts";
 import { roundPct, type SafetyReport, type SafetyRisk } from "./safety-read.ts";
+import { type UnreadPool, worthOf } from "./unread/merge.ts";
 
 // How much speaks against buying a coin now, from 0 to 100, and what that is. Every thing that is found takes its part of what the others have
 // left: so one that is bad enough is enough, and a second one makes it worse without the sum running over.
@@ -59,9 +60,9 @@ export const backerOf = (mint: string): string | null => BACKED[mint] ?? null;
 
 const HOUR = 3_600;
 
-/** The market out of the engine's row for the coin, its pools and its hourly candles. `elsewhere` is the money in the pools that the engine
- *  does not read, null if nobody knows it, and `listed` says that more of the coin lies on exchanges than in pools. */
-export function marketOf(page: unknown, pools: unknown, candles: unknown, elsewhere: number | null = 0, listed = false): Standing | null {
+/** The market out of the engine's row for the coin, its pools and its hourly candles. `unread` are the pools that the engine does not read,
+ *  null if nobody can tell, and `listed` says that more of the coin lies on exchanges than in pools. */
+export function marketOf(page: unknown, pools: unknown, candles: unknown, unread: readonly UnreadPool[] | null = [], listed = false): Standing | null {
   const read = readCoins(page);
   const market = read?.coins[0]?.market;
   if (!read || !market) return null;
@@ -71,17 +72,20 @@ export function marketOf(page: unknown, pools: unknown, candles: unknown, elsewh
   // Nobody can say that a coin was not traded while the engine was away.
   const from = Math.max(hole, made || since);
   const { bought, sold } = market.stats["1h"];
-  const inPools = (readOurPools(pools)?.liquidity ?? 0) / 2;
+  const its = readOurPools(pools);
+  const inPools = (its?.liquidity ?? 0) / 2;
   const here = market.liquidity === null && !inPools ? null : Math.max(market.liquidity ?? 0, inPools);
+  const others = unread?.filter(({ address }) => !its?.pools.some((one) => one.address === address)) ?? [];
+  const elsewhere = unread && others.reduce((sum, { money }) => sum + money, 0);
   const seen = market.price !== null && !listed && elsewhere !== null && elsewhere <= (here ?? 0);
   const highs = readOurCandles(candles, { what: "cap", unit: "usd" })?.candles.map(({ high }) => high) ?? [];
   return {
     money: elsewhere === null || (here === null && !elsewhere) ? null : (here ?? 0) + elsewhere,
     only: !listed,
     seen,
-    // Our engine says nothing about what all of it is worth if next to nothing lies in its own pools.
-    cap: market.cap ?? (elsewhere && market.price && market.supply ? market.price * market.supply : null),
-    top: highs.length ? Math.max(...highs) : null,
+    // The engine does not say what all of it is worth if next to nothing lies in its own pools, and then its highs say nothing either.
+    cap: market.cap ?? worthOf(others, market.supply),
+    top: market.cap !== null && highs.length ? Math.max(...highs) : null,
     hour: seen && now - from >= HOUR ? bought + sold : null,
     quiet: seen ? Math.max(now - Math.max(last, from), 0) : null,
     bonded: market.curve === null || market.pool !== null,

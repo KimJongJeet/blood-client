@@ -6,6 +6,7 @@ import { plain, short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
 import { type Trade, type Trades as Page, useTradesOf } from "@/lib/trades";
+import { hasChart } from "@/lib/unread/merge";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { Button } from "../Button";
 import { SolMark } from "../icons/BrandIcons";
@@ -333,7 +334,9 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center px-5 py-6 text-center">
               <p className="text-[13px] text-white/60">
-                {who
+                {!hasChart(market)
+                  ? market?.elsewhere && "No trades to show."
+                  : who
                   ? own
                     ? hasFilters
                       ? "No matching trades for this wallet."

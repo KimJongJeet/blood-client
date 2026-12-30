@@ -6,7 +6,7 @@ import type { Market } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
 import type { Pools as All } from "@/lib/more-read";
 import { SolMark, UsdcMark, VenueMark } from "../icons/BrandIcons";
-import { Change, Look, useCopy, useNow } from "./parts";
+import { Change, Look, Quiet, useCopy, useNow } from "./parts";
 
 const COLUMNS = "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[minmax(0,1fr)_76px_76px_34px] md:grid-cols-[minmax(150px,1.15fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_64px_72px_52px_122px_34px]";
 const BLANK = Array.from({ length: 6 }, (_, i) => i);
@@ -57,10 +57,10 @@ export function Pools({ all, market }: { all: All | null; market: Market | null 
                       </span>
                     </span>
                     <span className="truncate text-right font-semibold">{dollars(liquidity)}</span>
-                    <span className="truncate text-right">{dollars(volume)}</span>
-                    <span className="truncate text-right max-md:hidden">{amount(trades)}</span>
+                    <span className="truncate text-right"><Quiet>{dollars(volume)}</Quiet></span>
+                    <span className="truncate text-right max-md:hidden"><Quiet>{amount(trades)}</Quiet></span>
                     <Change of={change} className="truncate text-right max-md:hidden" />
-                    <span className="text-right text-white/65 max-md:hidden">{made === null ? "-" : age((now - made) / 1000)}</span>
+                    <span className="text-right text-white/65 max-md:hidden"><Quiet>{made === null ? "-" : age((now - made) / 1000)}</Quiet></span>
                     <Address of={address} />
                     <Look at={address} />
                   </div>

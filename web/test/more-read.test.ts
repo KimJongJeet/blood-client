@@ -15,7 +15,7 @@ test("the pools of a coin, the deepest first, without the curve it has left", ()
   assert.deepEqual(pools.map(({ dex, against }) => [dex, against]), [["PumpSwap", "SOL"], [pools[1].dex, pools[1].against]]);
   assert.ok(pools[0].liquidity > pools[1].liquidity && pools[1].liquidity >= 1);
   assert.equal(liquidity, pools[0].liquidity + pools[1].liquidity);
-  assert.ok(pools[0].trades > 0 && pools[0].volume > 0 && pools[0].change !== null);
+  assert.ok(pools[0].trades && pools[0].volume && pools[0].change !== null);
   assert.ok(pools[0].made && pools[0].made < Date.now());
   // The fixture has the last day only.
   const { buyers, sellers, unique_traders: traders } = raw.data.find((one: any) => one.attributes.address === pools[0].address).attributes.transactions.h24;

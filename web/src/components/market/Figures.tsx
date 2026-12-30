@@ -15,7 +15,7 @@ function signedDollars(n: number | null | undefined): string {
 /** Razor-sharp Blood volume, order flow, and net-flow module (~82px) for the right terminal rail. */
 export function Figures({ market, pools, sol }: { market: Market | null; pools: Pools | null; sol: number | null }) {
   const [frame, setFrame] = useState<Frame>("24h");
-  const stats = market?.stats[frame] ?? null;
+  const stats = (market?.elsewhere === undefined && market?.stats[frame]) || null;
   const people = pools?.people[frame];
 
   const totalVol = stats ? stats.bought + stats.sold : null;

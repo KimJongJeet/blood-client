@@ -1,4 +1,5 @@
-import { type Candle, type Cut, fromOurs, lasts, mergeCandleSeries, type Spare } from "@/lib/candles";
+import { type Candle, type Cut, fromOurs, lasts, mergeCandleSeries } from "@/lib/candles";
+import { type Now, untilNow } from "@/lib/unread/merge";
 import type { Drawing, Track } from "./draw";
 
 /** Milliseconds between two questions for the newest candles from Blood SVM. */
@@ -23,8 +24,9 @@ const bloodState = new WeakMap<Track, BloodMeta>();
 
 const keyOf = ({ step, what, unit }: Cut) => `${step} ${what} ${unit}`;
 
-/** Shows a cut and keeps it up to date strictly from Blood SVM. `tracks` holds what was shown of the coin before. */
-export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, _spare: () => Spare, tell: (state: State) => void): () => void {
+/** Shows a cut and keeps it up to date strictly from Blood SVM. `tracks` holds what was shown of the coin before, and `now` says what the
+ *  coin costs if its last candle does not. */
+export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, now: () => Now | null, tell: (state: State) => void): () => void {
   const end = new AbortController();
   const { signal } = end;
   let track = tracks.get(keyOf(cut));
@@ -64,6 +66,7 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, _
     }
 
     if (signal.aborted) return;
+    candles = untilNow(candles, cut, now());
     track = { cut, candles, whole, asked, spare: false, ours };
     bloodState.set(track, { bloodLive, bloodExhausted });
     tracks.set(keyOf(cut), track);
@@ -86,7 +89,7 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, _
     if (signal.aborted) return;
     if (!own) return begin();
     if (own.whole && !known.ours) known.ours = true;
-    const fresh = own.candles;
+    const fresh = untilNow(now() ? mergeCandleSeries(known.candles.slice(-count), own.candles) : own.candles, cut, now());
     if (signal.aborted) return;
     known.asked = asked;
     drawing.add(known, fresh);

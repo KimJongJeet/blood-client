@@ -10,7 +10,6 @@ import { type Ours, readCoins, readOurHolders, readOurPools, stillOnCurve } from
 import { isTooMuch } from "@/lib/pace";
 import { curveOf, poolOf } from "@/lib/pump-trade";
 import { backerOf, type Facts, marketOf, scoreSafety } from "@/lib/risk";
-import { moneyElsewhere } from "@/lib/risk-server";
 import { type Account, ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
 import {
   type ChainHolder,
@@ -30,6 +29,7 @@ import {
   type PoolLpState,
   type SafetyReport,
 } from "@/lib/safety-read";
+import { unreadIn } from "@/lib/unread/server";
 
 export const dynamic = "force-dynamic";
 
@@ -189,8 +189,8 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   // The same analysis as the map, so that the risk never says anything else.
   const forensics = picture ? asReport(picture) : null;
   const standing = picture ? standingOf(picture) : null;
-  const elsewhere = picture ? await moneyElsewhere(picture) : 0;
-  const market = marketOf(parseJsonSafe(ofRaw), parseJsonSafe(poolsRaw), parseJsonSafe(candlesRaw), elsewhere, standing?.listed);
+  const unread = picture ? await unreadIn(picture).catch(() => null) : [];
+  const market = marketOf(parseJsonSafe(ofRaw), parseJsonSafe(poolsRaw), parseJsonSafe(candlesRaw), unread, standing?.listed);
   const scored = ({ top10Pct, top1Pct, devPct, snipersPct, ...facts }: Omit<Facts, "forensics" | "market">) =>
     scoreSafety({
       ...facts,

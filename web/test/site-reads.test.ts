@@ -434,7 +434,7 @@ test("a chart says that there are no candles only if somebody has said so", asyn
   const said = async (answer: Response) => {
     globalThis.fetch = async () => answer;
     const states: string[] = [];
-    const stop = follow(drawing as never, new Map(), { mint: BLOOD, step: "1m", what: "cap", unit: "usd" }, () => ({ pool: null, supply: null, sol: null }), (state) => states.push(state));
+    const stop = follow(drawing as never, new Map(), { mint: BLOOD, step: "1m", what: "cap", unit: "usd" }, () => null, (state) => states.push(state));
     await new Promise((done) => setTimeout(done, 20));
     stop();
     return states;
