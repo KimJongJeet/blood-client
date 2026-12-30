@@ -10,6 +10,7 @@ import { Glass } from "../Glass";
 import { Act, busy } from "../trade/Act";
 import { AmountGlass, levelOf, usable } from "../trade/AmountGlass";
 import { TokenFace } from "../trade/TokenPicker";
+import { Cares } from "./Cares";
 
 /** Others may swap between the look at the page and the deposit: a hundredth less than shown is still fine. */
 const nearly = (n: bigint) => (n * 99n) / 100n;
@@ -95,6 +96,7 @@ function Add({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
       <p className="mt-3.5 flex min-h-8 items-center justify-between gap-4 px-1 text-[16px] font-medium text-white/85">
         Your part of the pool <span className="tabular-nums">{got ? percent(part) : "…"}</span>
       </p>
+      <Cares a={pool.a} b={pool.b} has={free ? [units[0], units[1]] : [books.a.has, books.b.has]} />
       <Act stage={stage} tell={late(setStage, onDone)} onClick={() => void act()} done="It is in the pool">
         {stage?.at === "done" ? "Add more" : got ? "Add liquidity" : "Enter an amount"}
       </Act>
