@@ -1,7 +1,8 @@
 import "server-only";
 import { PublicKey } from "@solana/web3.js";
 import { readFromChain } from "../about-server";
-import { bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, bloodReadQuoteAccounts, decodeMintSupplyBytes } from "../blood-chain";
+import { bloodFullestAccounts, bloodReadFiled, bloodReadQuoteAccounts, decodeMintSupplyBytes } from "../blood-chain";
+import { isOnCurve } from "../on-curve";
 import { programLabel } from "../explorer-read";
 import type { Picture } from "../forensics/judge";
 import { knownToken } from "../known-tokens";
@@ -16,12 +17,14 @@ import { PROGRAMS, type Spot, spotOf, stockOf } from "./pools";
 const [LOOKED_AT, MOST] = [300, 12];
 /** Which pools there are hardly ever changes, and what lies in them does with every block. */
 const [FOUND_MS, FAILED_MS, READ_MS] = [600_000, 5_000, 2_000];
-const KEPT = 500;
+const KEPT = 2_000;
 
-/** The answers to a question about a coin, each good for as long as `lasts` says, and the same for everybody who asks meanwhile. */
+/** The answers to a question about a coin, each good for as long as `lasts` says, and the same for everybody who asks meanwhile. `has` says
+ *  whether somebody has asked already. */
 function kept<T, More extends unknown[]>(ask: (mint: string, ...more: More) => Promise<T>, lasts: number) {
   const all = new Map<string, { until: number; answer: Promise<T> }>();
-  return (mint: string, ...more: More): Promise<T> => {
+  const has = (mint: string) => (all.get(mint)?.until ?? 0) > Date.now();
+  const get = (mint: string, ...more: More): Promise<T> => {
     const had = all.get(mint);
     if (had && had.until > Date.now()) return had.answer;
     const one = { until: Date.now() + lasts, answer: ask(mint, ...more) };
@@ -31,22 +34,28 @@ function kept<T, More extends unknown[]>(ask: (mint: string, ...more: More) => P
     all.set(mint, one);
     return one.answer;
   };
+  return Object.assign(get, { has });
 }
 
 type Found = { spots: Spot[]; supply: number; decimals: number };
 
 /** The pools of a coin that the engine does not read: among these addresses if somebody knows them, or among those with the most of it. */
 const find = kept(async (mint: string, among?: readonly string[]): Promise<Found | null> => {
-  const { value } = await bloodGetAccountInfo(mint, "once");
+  const { value: [value] } = await bloodReadFiled([mint]);
+  if (value === undefined) throw new Error("This coin cannot be read right now");
   const coin = value && decodeMintSupplyBytes(value.owner, bytesOf(value));
   if (!coin) return null;
-  const owners = among ?? (await bloodFullestAccounts(mint, value.owner, LOOKED_AT)).accounts.map(({ owner }) => owner);
-  const places = [...new Set(owners)].filter((owner) => !PublicKey.isOnCurve(owner));
-  const accounts = places.length ? (await bloodGetMultipleAccounts(places, "once")).value : [];
+  // Whoever has a key is no pool. Of three hundred owners that leaves a third.
+  const owners = among ?? (await bloodFullestAccounts(mint, value.owner, LOOKED_AT, (owner) => !isOnCurve(owner))).accounts.map(({ owner }) => owner);
+  const places = [...new Set(owners)];
+  const accounts = places.length ? (await bloodReadFiled(places)).value : [];
   if (accounts.includes(undefined)) throw new Error("Not all of its owners can be read right now");
   const spots = places.flatMap((address, i) => (accounts[i] && spotOf(mint, address, accounts[i].owner, bytesOf(accounts[i]))) || []);
   return { spots: spots.slice(0, MOST), supply: Number(coin.amount) / 10 ** coin.decimals, decimals: coin.decimals };
 }, FOUND_MS);
+
+/** Whether it is known already where the pools of a coin are, or that it has none. To look there again takes next to nothing. */
+export const isFound = (mint: string): boolean => find.has(mint);
 
 /** The pools of a coin that the engine does not read, with all that lies in them at one moment, the deepest first. Null if there are
  *  none, and it throws if nobody can tell. */
@@ -93,11 +102,10 @@ const named = kept(async (mint: string) => {
   if (failed) throw new Error("Its name cannot be read right now");
   return meta;
 }, FOUND_MS);
+/** What everybody calls a coin, or what the chain says. Null if it has no name, or nobody can tell in time. */
+export const nameOf = async (mint: string, ms: number): Promise<{ name: string; symbol: string } | null> => knownToken(mint) ?? inTime(named(mint), ms, null);
 /** A coin that the engine has never seen a trade of, as one of its rows. */
-export async function rowOf(mint: string, supply: number): Promise<unknown[]> {
-  const about = knownToken(mint) ?? (await named(mint).catch(() => null));
-  return [mint, about?.name, about?.symbol, 0, null, null, supply];
-}
+export const rowOf = (mint: string, supply: number): unknown[] => [mint, "", "", 0, null, null, supply];
 
 const NAMES = new Set(PROGRAMS.map(programLabel));
 /** These pools of a coin whose largest owners somebody has listed already. */

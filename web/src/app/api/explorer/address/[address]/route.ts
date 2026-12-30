@@ -11,6 +11,7 @@ import { KNOWN_FUNDERS } from "@/lib/forensics-read";
 import { readMarket, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse, shared } from "@/lib/rpc";
+import { costsOf } from "@/lib/token-facts";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
@@ -86,7 +87,7 @@ export async function GET(
     return refuse("Invalid Solana address.", 400);
   }
 
-  const [svmText, tokensText, signaturesText, held] = await Promise.all([
+  const [svmText, tokensText, signaturesText, read] = await Promise.all([
     readMarket(`/market/explorer/address/${address}`, 5),
     readState(`/state/tokens/${address}?limit=1000`, 5),
     readState(`/state/signatures/${address}?limit=50`, 5),
@@ -94,14 +95,18 @@ export async function GET(
   ]);
 
   const svm = parseSvmAddress(address, parseJson(svmText));
-  const tokens = parseStateAddressTokens(parseJson(tokensText), svm?.positions ?? [], svm?.solPrice ?? null);
+  const [listed, positions] = [parseJson(tokensText), svm?.positions ?? []];
+  // The most valuable ones first: more than a hundred are not asked about.
+  const mints = [...positions].sort((a, b) => (b.worthUsd ?? 0) - (a.worthUsd ?? 0)).map(({ mint }) => mint);
+  const held = new Set(parseStateAddressTokens(listed)?.tokens.map(({ mint }) => mint));
+  const tokens = parseStateAddressTokens(listed, positions, svm?.solPrice ?? null, await costsOf([...mints.filter((mint) => held.has(mint)), ...held]));
   const signatures = parseStateAddressSignatures(parseJson(signaturesText));
-  if (!svm && !tokens && !signatures && !held) {
+  if (!svm && !tokens && !signatures && !read) {
     return refuse("This address cannot be read right now.", 502);
   }
 
-  const account = held?.value ? accountOf(held.value) : null;
-  const byState = tokens !== null || signatures !== null || held?.source === "blood-state";
+  const account = read?.value ? accountOf(read.value) : null;
+  const byState = tokens !== null || signatures !== null || read?.source === "blood-state";
   const dataSource = !byState ? "blood-svm" : svm ? "mixed" : "blood-state";
   const about = svm ?? untold(address);
   const payload: ExplorerAddressData = {
@@ -109,7 +114,7 @@ export async function GET(
     ...(svm ? asHeld(svm, tokens) : {}),
     kind: account?.executable ? "program" : about.kind,
     account,
-    solBalance: held ? (account?.lamports ?? 0) / LAMPORTS_PER_SOL : null,
+    solBalance: read ? (account?.lamports ?? 0) / LAMPORTS_PER_SOL : null,
     ...(svm || svmText === null ? {} : { traced: false }),
     ...(tokens ? { nvmeTokens: tokens.tokens, nvmeTokensComplete: tokens.complete } : {}),
     ...(signatures ? { nvmeSignatures: signatures.signatures } : {}),

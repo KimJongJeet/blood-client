@@ -1,6 +1,6 @@
 import "server-only";
-import { PublicKey } from "@solana/web3.js";
 import { bloodGetMultipleAccounts } from "../blood-chain";
+import { isOnCurve } from "../on-curve";
 import { parseSvmAddress } from "../explorer-read";
 import { readMarket, readState } from "../node";
 import { inTime } from "../patience";
@@ -27,7 +27,7 @@ function keep<T>(all: Map<string, T>, key: string, value: T): T {
 
 const programs = new Map<string, boolean>();
 /** Nobody can have the key to an address that is not on the curve, so it belongs to a program. */
-export const isProgram = (address: string): boolean => programs.get(address) ?? keep(programs, address, !PublicKey.isOnCurve(address));
+export const isProgram = (address: string): boolean => programs.get(address) ?? keep(programs, address, !isOnCurve(address));
 
 async function ask(address: string): Promise<Looked | null> {
   const [page, coins] = await Promise.all([readMarket(`/market/explorer/address/${address}`, 5), readState(`/state/tokens/${address}?limit=${ACCOUNTS}`, 5)]);

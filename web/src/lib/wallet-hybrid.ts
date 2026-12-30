@@ -354,12 +354,14 @@ export function mergeWalletTokens(
 
 /**
  * Combines merged wallet holdings, AMM LP pool shares, and resolved `facts(...)` metadata into the
- * final value-sorted `Held[]` array. Pure and non-mutating.
+ * final value-sorted `Held[]` array. A coin in `costs` costs what stands there: that is the price on its page.
+ * Pure and non-mutating.
  */
 export function assembleHeldTokens(
   holdings: ReadonlyMap<string, MergedTokenHolding>,
   pools: readonly PoolView[],
   factsByMint: ReadonlyMap<string, Token>,
+  costs: ReadonlyMap<string, Pick<Token, "price">> = new Map(),
 ): Held[] {
   const handledShares = new Set<string>();
   const shares: Held[] = [];
@@ -387,9 +389,10 @@ export function assembleHeldTokens(
   const tokens: Held[] = [...shares];
   for (const [mint, holding] of holdings) {
     if (handledShares.has(mint)) continue;
+    const cost = costs.get(mint);
 
     if (holding.directToken) {
-      tokens.push({ ...holding.directToken, amount: holding.amount.toString() });
+      tokens.push({ ...holding.directToken, ...(cost && { price: cost.price }), amount: holding.amount.toString() });
       continue;
     }
 
@@ -401,7 +404,7 @@ export function assembleHeldTokens(
           : null;
       tokens.push({
         ...fact,
-        price: svmPrice ?? fact.price,
+        price: cost ? cost.price : (svmPrice ?? fact.price),
         amount: holding.amount.toString(),
       });
       continue;
@@ -410,6 +413,7 @@ export function assembleHeldTokens(
     if (holding.svmToken) {
       tokens.push({
         ...svmTokenToToken(holding.svmToken, holding.decimals, holding.newer),
+        ...(cost && { price: cost.price }),
         amount: holding.amount.toString(),
       });
       continue;

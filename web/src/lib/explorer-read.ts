@@ -2688,6 +2688,7 @@ export function parseStateAddressTokens(
   raw: unknown,
   positions: readonly ExplorerAddressPosition[] = [],
   solPrice: number | null = null,
+  costs: ReadonlyMap<string, { symbol: string; name: string; price: number | null }> = new Map(),
 ): ParsedStateAddressTokens | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = record(raw);
@@ -2741,11 +2742,17 @@ export function parseStateAddressTokens(
     const uiAmount = Number.isFinite(parsedUi) && parsedUi >= 0 ? parsedUi : 0;
 
     const pos = positionByMint.get(mint);
-    const symbol = (pos ? cleanText(pos.symbol, 20) : null) ?? knownMint?.symbol ?? null;
-    const name = (pos ? cleanText(pos.name, 60) : null) ?? knownMint?.name ?? null;
+    // What it costs on its page, if it has one.
+    const cost = costs.get(mint);
+    // Without a name a coin goes by its address, which is no name.
+    const called = (text: string | undefined, most: number) => (text === short(mint, 4) ? null : cleanText(text, most));
+    const symbol = called(pos?.symbol, 20) ?? knownMint?.symbol ?? called(cost?.symbol, 20);
+    const name = called(pos?.name, 60) ?? knownMint?.name ?? called(cost?.name, 60);
 
     let priceUsd: number | null = null;
-    if (pos?.amount && pos.worthUsd) {
+    if (cost) {
+      priceUsd = cost.price;
+    } else if (pos?.amount && pos.worthUsd) {
       const derived = pos.worthUsd / pos.amount;
       if (Number.isFinite(derived) && derived > 0 && derived <= MAX_USD) {
         priceUsd = derived;
@@ -2806,24 +2813,29 @@ const same = (a: number, b: number) => Math.abs(a - b) <= 1e-6 * Math.max(a, b);
 /**
  * What a wallet holds, as the chain has it. The engine adds it up from the trades that it has seen, and where it had not
  * known an account before a trade it took a guess: a wallet with nothing seemed to hold a billion coins. So an amount of
- * the engine is never shown, and its gain only where it had the amount right.
+ * the engine is never shown, and its gain only where it had the amount right. What it has no name for gets the one that the
+ * chain says.
  */
 export function asHeld(
-  { positions, stats }: Pick<ExplorerAddressData, "positions" | "stats">,
+  { positions, stats, trades }: Pick<ExplorerAddressData, "positions" | "stats" | "trades">,
   tokens: ParsedStateAddressTokens | null,
-): Pick<ExplorerAddressData, "positions" | "stats"> {
-  const held = new Map<string, { amount: number; priceUsd: number | null }>();
-  for (const { mint, uiAmount, priceUsd } of tokens?.tokens ?? []) held.set(mint, { amount: (held.get(mint)?.amount ?? 0) + uiAmount, priceUsd });
+): Pick<ExplorerAddressData, "positions" | "stats" | "trades"> {
+  const held = new Map<string, { amount: number } & Pick<ExplorerNvmeToken, "priceUsd" | "symbol" | "name">>();
+  for (const { mint, uiAmount, priceUsd, symbol, name } of tokens?.tokens ?? []) held.set(mint, { amount: (held.get(mint)?.amount ?? 0) + uiAmount, priceUsd, symbol, name });
+  const called = (what: "symbol" | "name", mint: string, said: string) => (said === short(mint, 4) && held.get(mint)?.[what]) || said;
   const real = positions.map((one) => {
     const has = held.get(one.mint);
     const amount = tokens?.complete ? (has?.amount ?? 0) : null;
     const worthUsd = amount === 0 ? 0 : amount === null || !has || has.priceUsd === null ? null : amount * has.priceUsd;
-    return { ...one, amount, worthUsd, pnlUsd: amount !== null && same(amount, one.amount ?? -1) ? one.pnlUsd : null };
+    // The engine reckons with its own price, which may be that of a small pool.
+    const pnlUsd = amount !== null && same(amount, one.amount ?? -1) && worthUsd !== null && one.pnlUsd !== null ? one.pnlUsd + worthUsd - (one.worthUsd ?? 0) : null;
+    return { ...one, symbol: called("symbol", one.mint, one.symbol), name: called("name", one.mint, one.name), amount, worthUsd, pnlUsd };
   });
   // The engine lists the positions that are worth the most, by its own books.
   const whole = positions.length >= stats.coinsTraded;
   return {
     positions: real,
+    trades: trades.map((one) => ({ ...one, symbol: called("symbol", one.mint, one.symbol) })),
     stats: {
       ...stats,
       holdingsCount: real.filter(({ amount }) => amount).length,

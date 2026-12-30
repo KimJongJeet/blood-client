@@ -4,6 +4,7 @@ import { base58 } from "./base58";
 import { type DecodedMintSupply, decodeMintSupplyBytes } from "./blood-chain-pure";
 import { type BloodSource, isPlainObject, mergeBloodSources, type SvmAccountRecord } from "./blood-rpc";
 import { callBloodRpc } from "./blood-rpc-server";
+import { joined } from "./joined";
 import { postMarket, postState, readState } from "./node";
 import { type Account, bytesOf, rpc, RpcError, rpcSlowly } from "./rpc";
 import { parseJsonSafe } from "./wallet-hybrid";
@@ -14,9 +15,10 @@ import { parseJsonSafe } from "./wallet-hybrid";
 export { type DecodedMintSupply, decodeMintSupplyBytes };
 
 const SERVERS: Servers = {
-  engine: async (addresses, timeoutMs) => parseJsonSafe(await postMarket("/market/rpc/accounts", addresses, timeoutMs)),
-  state: async (addresses, timeoutMs) => parseJsonSafe(await postState("/state/accounts", addresses, timeoutMs)),
+  engine: joined(async (addresses, timeoutMs) => parseJsonSafe(await postMarket("/market/rpc/accounts", addresses, timeoutMs))),
+  state: joined(async (addresses, timeoutMs) => parseJsonSafe(await postState("/state/accounts", addresses, timeoutMs))),
 };
+const NOBODY = async () => null;
 
 export interface BloodAccountInfo {
   data: [string, "base64"];
@@ -105,8 +107,8 @@ export interface BloodBlockhashResult {
 
 const infoOf = ({ dataBase64, owner, lamports, executable }: SvmAccountRecord): BloodAccountInfo => ({ data: [dataBase64, "base64"], owner, lamports, executable });
 
-async function readFrom(wants: readonly Want[], together = false): Promise<BloodAccountsBatchResult> {
-  const { newest, values } = await readAccounts(SERVERS, wants, together);
+async function readFrom(wants: readonly Want[], together = false, servers = SERVERS): Promise<BloodAccountsBatchResult> {
+  const { newest, values } = await readAccounts(servers, wants, together);
   const readings = values.filter((one) => one !== undefined);
   return {
     value: values.map((one) => one && (one.value && infoOf(one.value))),
@@ -123,6 +125,12 @@ async function readFrom(wants: readonly Want[], together = false): Promise<Blood
  */
 export function bloodGetMultipleAccounts(addresses: readonly string[], needs: Standing = "then"): Promise<BloodAccountsBatchResult> {
   return readFrom(addresses.map((address) => ({ address, needs })));
+}
+
+/** Reads what hardly ever changes out of the state server alone: a pool's settings, or whose an address is. The engine fetches every account
+ *  that it is asked for and does not have, and of the owners of a coin that would be hundreds that nobody trades with. */
+export function bloodReadFiled(addresses: readonly string[]): Promise<BloodAccountsBatchResult> {
+  return readFrom(addresses.map((address) => ({ address, needs: "once" })), false, { ...SERVERS, engine: NOBODY });
 }
 
 /** Reads one account, and throws if nobody can tell what is there. */
@@ -156,8 +164,13 @@ export async function bloodFindAccounts(program: string, size: number, holds: re
 }
 
 /** The accounts with the most of a coin in them, the fullest one first: where and whose they are, how much is in there, and at which slot.
- *  Throws if there seem to be none while not every account is filed yet. */
-export async function bloodFullestAccounts(mint: string, program: string, most: number): Promise<{ slot: number; accounts: { address: string; owner: string; amount: bigint }[] }> {
+ *  Throws if there seem to be none while not every account is filed yet. With `isMeant` those of other owners are left out. */
+export async function bloodFullestAccounts(
+  mint: string,
+  program: string,
+  most: number,
+  isMeant?: (owner: Uint8Array) => boolean,
+): Promise<{ slot: number; accounts: { address: string; owner: string; amount: bigint }[] }> {
   // The state server has the accounts of a coin in this order. The mint comes first in them, and then what is asked for here.
   const { context, value } = await rpc<{ context: { slot: number }; value: { accounts: { pubkey: string; account: Account }[] } }>("getProgramAccountsV2", program, {
     encoding: "base64",
@@ -168,7 +181,8 @@ export async function bloodFullestAccounts(mint: string, program: string, most: 
     limit: most,
   });
   if (!value.accounts.length && !(await everyoneIsFiled())) throw new RpcError("The accounts of this coin cannot be read right now");
-  const read = value.accounts.map(({ pubkey, account }) => ({ address: pubkey, bytes: bytesOf(account) }));
+  const all = value.accounts.map(({ pubkey, account }) => ({ address: pubkey, bytes: bytesOf(account) }));
+  const read = isMeant ? all.filter(({ bytes }) => isMeant(bytes.subarray(0, 32))) : all;
   return { slot: context.slot, accounts: read.map(({ address, bytes }) => ({ address, owner: base58(bytes.subarray(0, 32)), amount: bytes.readBigUInt64LE(32) })) };
 }
 
@@ -182,7 +196,7 @@ export async function bloodAccountsOf(owner: string, mint: string): Promise<stri
 
 /** What the engine has of these as they are right now, and undefined for the rest. Nobody is waited for. */
 export async function bloodReadRunning(addresses: readonly string[]): Promise<(SvmAccountRecord | null | undefined)[]> {
-  const { values } = await readAccounts({ ...SERVERS, state: async () => null }, addresses.map((address) => ({ address, needs: "now" })));
+  const { values } = await readAccounts({ ...SERVERS, state: NOBODY }, addresses.map((address) => ({ address, needs: "now" })));
   return values.map((one) => one && one.value);
 }
 

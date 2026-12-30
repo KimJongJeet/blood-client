@@ -6,7 +6,7 @@ import { inTime } from "@/lib/patience";
 import { allPools } from "@/lib/pool-list";
 import { refuse } from "@/lib/rpc";
 import type { Token } from "@/lib/token";
-import { facts } from "@/lib/token-facts";
+import { costsOf, facts } from "@/lib/token-facts";
 import { assembleHeldTokens, mergeWalletTokens, parseJsonSafe } from "@/lib/wallet-hybrid";
 import { byProgram, newSlips, readSlips, settled } from "@/lib/wallet-read";
 
@@ -51,7 +51,12 @@ export async function GET(request: Request, { params }: RouteContext<"/api/walle
     const merged = mergeWalletTokens(byProgram(held), traded && { ...traded, tokens: traded.tokens.filter(({ mint }) => mints.has(mint)) });
     const shareMints = new Set(pools.map((pool) => pool.sharesMint));
     const needFacts = merged.mintsNeedingFacts.filter((mint) => !shareMints.has(mint)).slice(0, 100);
-    const known = needFacts.length ? await facts(needFacts).catch(() => new Map<string, Token>()) : new Map<string, Token>();
+    // Of an old coin the engine may only know the price in a small pool. The most valuable ones come first: more than a hundred are not asked about.
+    const priced = [...(traded?.tokens ?? [])].sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0)).map(({ mint }) => mint);
+    const [known, costs] = await Promise.all([
+      needFacts.length ? facts(needFacts).catch(() => new Map<string, Token>()) : new Map<string, Token>(),
+      costsOf([...priced, ...needFacts].filter((mint) => merged.holdings.has(mint) && !shareMints.has(mint))),
+    ]);
 
     const sources: BloodSource[] = [balance.source];
     if (list) sources.push("blood-state");
@@ -60,7 +65,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/walle
       {
         sol: String(balance.value),
         least: least === null ? null : String(least),
-        tokens: assembleHeldTokens(merged.holdings, pools, known),
+        tokens: assembleHeldTokens(merged.holdings, pools, known, costs),
         complete: list?.whole === true && held.every(({ decimals }) => decimals !== null),
         slot: balance.slot,
       },

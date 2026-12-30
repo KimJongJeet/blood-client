@@ -2,6 +2,7 @@ import "server-only";
 import { aboutOf } from "./about-server";
 import { bloodGetMultipleAccounts } from "./blood-chain";
 import { plain } from "./format";
+import { priceOf } from "./holders-read";
 import type { Market } from "./market";
 import { readPage } from "./market-page";
 import { readMarket } from "./node";
@@ -15,7 +16,7 @@ import { hydrateMintsViaSvmDas, parseJsonSafe, type SvmDasToken } from "./wallet
 // Names, pictures and prices of tokens, resolved strictly from our own Blood node & state:
 // 1. Built-in curated metadata for core Solana tokens (SOL via Blood node Pyth price; USDC/USDT $1 stablecoins).
 // 2. Blood SVM `/market/of/<mints>` for node-tracked coins (live prices, symbols, names).
-// 3. Blood SVM Token DAS (`/market/rpc/asset/<mint>`), Blood State NVMe (`bloodGetMultipleAccounts`), and on-chain `aboutOf(mint)`.
+// 3. Blood SVM Token DAS (`/market/rpc/asset/<mint>`), Blood State NVMe (`bloodGetMultipleAccounts`), and the name on the chain.
 // Strictly zero external APIs or third-party fallbacks.
 
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -120,13 +121,25 @@ async function fromChain(mints: string[]): Promise<{ tokens: Token[]; unread: st
   return { tokens, unread: mints.filter((_, i) => value[i] === undefined) };
 }
 
-async function readOurCoins(path: string) {
+async function readOurCoins(path: string, seconds = 5) {
   try {
-    const body = await readPage(path, 5);
+    const body = await readPage(path, seconds);
     return body ? readCoins(JSON.parse(body)) : null;
   } catch {
     return null;
   }
+}
+
+/** What a coin is called on its page, and what it costs there. */
+export type Cost = Pick<Token, "symbol" | "name" | "price">;
+/**
+ * What these coins cost on their pages right now, the first hundred of them. A price of null means that nobody can tell, or that next to
+ * nothing lies behind it, and a coin that is not in here has no page. What stands for a dollar or is SOL is left out.
+ */
+export async function costsOf(mints: readonly string[]): Promise<Map<string, Cost>> {
+  const asked = [...new Set(mints)].filter((mint) => !CORE_TOKENS.has(mint)).slice(0, 100).sort();
+  const page = asked.length ? await readOurCoins(`/market/of/${asked.join(",")}`, 2) : null;
+  return new Map(page?.coins.map(({ market }) => [market.mint, { symbol: market.symbol, name: market.name, price: priceOf(market) }]));
 }
 
 /**
@@ -173,11 +186,19 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       });
     }
 
-    // Step 3: For remaining non-core mints, resolve strictly via Blood SVM Token DAS,
-    // Blood State NVMe (`bloodGetMultipleAccounts`), and on-chain `aboutOf(mint)` metadata.
+    // Step 3: For remaining non-core mints, resolve strictly via Blood State NVMe (`bloodGetMultipleAccounts`, all in one question),
+    // Blood SVM Token DAS (one question for each), and on-chain `aboutOf(mint)` metadata.
     const remaining = old.filter((mint) => !CORE_TOKENS.has(mint) && !oursByMint.has(mint));
-    const oursNeedChain = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token);
-    const needDas = [...oursNeedChain, ...remaining];
+    const needChain = [...oursByMint.keys(), ...remaining].filter((mint) => !known.get(mint)?.token);
+    const chainByMint = new Map<string, Token>();
+    if (needChain.length) {
+      const chain = await fromChain(needChain).catch(() => ({ tokens: [], unread: needChain }));
+      for (const token of chain.tokens) chainByMint.set(token.mint, token);
+      unread = chain.unread;
+    }
+
+    // The engine's other door knows what an account of it says, and what it costs where the first door was shut.
+    const needDas = ourPage ? needChain.filter((mint) => !chainByMint.has(mint)) : remaining;
     const dasByMint: Map<string, SvmDasToken> = needDas.length
       ? (
           await hydrateMintsViaSvmDas(needDas, async (mint) =>
@@ -186,18 +207,8 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         ).dasByMint
       : new Map<string, SvmDasToken>();
 
-    const needChainOurs = oursNeedChain.filter((mint) => !dasByMint.has(mint));
-    const needChainRemaining = remaining.filter((mint) => !dasByMint.has(mint) && !known.get(mint)?.token);
-    const needChain = [...needChainOurs, ...needChainRemaining];
-    const chainByMint = new Map<string, Token>();
-    if (needChain.length) {
-      const chain = await fromChain(needChain).catch(() => ({ tokens: [], unread: needChain }));
-      for (const token of chain.tokens) chainByMint.set(token.mint, token);
-      unread = chain.unread;
-    }
-
     // Hydrate names/symbols from Blood node `/market/about/<mint>` + on-chain Token-2022/Metaplex metadata.
-    const oursNeedAbout = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token);
+    const oursNeedAbout = [...oursByMint].flatMap(([mint, { name, symbol }]) => (known.get(mint)?.token || (isRealLabel(name, mint) && isRealLabel(symbol, mint)) ? [] : [mint]));
     const remainingNeedAbout = remaining.filter((mint) => {
       const prior = known.get(mint)?.token;
       const das = dasByMint.get(mint);
@@ -212,7 +223,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
     if (needAbout.length) {
       await Promise.all(
         needAbout.map(async (mint) => {
-          const about = await aboutOf(mint).catch(() => null);
+          const about = await aboutOf(mint, { skipJson: true }).catch(() => null);
           if (about) aboutByMint.set(mint, about);
         }),
       );

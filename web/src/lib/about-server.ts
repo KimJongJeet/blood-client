@@ -175,16 +175,23 @@ async function fetchMetadata(base: ChainMeta): Promise<{ about: CoinAbout; degra
   return { about: fallback, degraded: hadError };
 }
 
+/** With `skipJson` only what our engine and the chain say counts: enough for a name, and nobody waits for the file that its maker keeps elsewhere. */
+export interface AboutOptions {
+  skipChainRpc?: boolean;
+  skipJson?: boolean;
+}
+
 async function resolveFresh(
   mint: string,
   mintKey: PublicKey,
-  skipChainRpc = false,
+  { skipChainRpc = false, skipJson = false }: AboutOptions,
 ): Promise<AboutResult> {
+  const complete = skipJson ? (base: ChainMeta) => ({ about: readMetadataJson({}, base), degraded: false }) : fetchMetadata;
   const nodeMeta = await readFromNode(mint);
   const nodeHasUri = Boolean(nodeMeta?.uri);
   const nodeHasRealName = Boolean(nodeMeta && nodeMeta.name && nodeMeta.name !== mint);
-  if (nodeMeta && nodeHasUri && nodeHasRealName) {
-    const { about, degraded } = await fetchMetadata(nodeMeta);
+  if (nodeMeta && nodeHasRealName && (nodeHasUri || (skipJson && nodeMeta.symbol))) {
+    const { about, degraded } = await complete(nodeMeta);
     return { status: 200, about, degraded };
   }
 
@@ -194,7 +201,7 @@ async function resolveFresh(
         ? { name: nodeHasRealName ? nodeMeta.name : "", symbol: nodeMeta.symbol, uri: nodeMeta.uri }
         : null;
     if (!localOnly) return { status: 404, cacheable: false };
-    const { about, degraded } = await fetchMetadata(localOnly);
+    const { about, degraded } = await complete(localOnly);
     return { status: 200, about, degraded };
   }
 
@@ -211,7 +218,7 @@ async function resolveFresh(
 
   if (!merged) return { status: 404, cacheable: !chain.failed };
 
-  const { about, degraded } = await fetchMetadata(merged);
+  const { about, degraded } = await complete(merged);
   return { status: 200, about, degraded };
 }
 
@@ -219,19 +226,16 @@ async function resolveFresh(
 export function resolveAboutMint(
   mint: string,
   mintKey?: PublicKey,
-  options?: { skipChainRpc?: boolean },
+  options: AboutOptions = {},
 ): Promise<AboutResult> {
   const own = OWN_ABOUT.get(mint);
   if (own) return Promise.resolve({ status: 200, about: own, degraded: false });
-  const skipChainRpc = options?.skipChainRpc === true;
   const now = Date.now();
-  const fullCached = inflight.get(mint);
-  if (fullCached && fullCached.until > now) return fullCached.pending;
-
-  const cacheKey = skipChainRpc ? `${mint}:nochain` : mint;
-  if (skipChainRpc) {
-    const noChainCached = inflight.get(cacheKey);
-    if (noChainCached && noChainCached.until > now) return noChainCached.pending;
+  const cacheKey = `${mint}${options.skipChainRpc ? ":nochain" : ""}${options.skipJson ? ":nojson" : ""}`;
+  // Whoever wants less is served with all of it, if that is there.
+  for (const key of new Set([mint, cacheKey])) {
+    const cached = inflight.get(key);
+    if (cached && cached.until > now) return cached.pending;
   }
 
   let key: PublicKey;
@@ -254,7 +258,7 @@ export function resolveAboutMint(
 
   const entry: CacheEntry = {
     until: now + HIT_TTL_MS,
-    pending: resolveFresh(mint, key, skipChainRpc),
+    pending: resolveFresh(mint, key, options),
   };
   inflight.delete(cacheKey);
   inflight.set(cacheKey, entry);
@@ -282,7 +286,7 @@ export function resolveAboutMint(
 /** Convenience helper returning just the sanitized `CoinAbout` record (or null). */
 export async function aboutOf(
   mint: string,
-  options?: { skipChainRpc?: boolean },
+  options?: AboutOptions,
 ): Promise<CoinAbout | null> {
   const result = await resolveAboutMint(mint, undefined, options);
   return result.status === 200 ? result.about : null;

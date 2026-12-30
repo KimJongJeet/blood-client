@@ -1,10 +1,10 @@
 import "server-only";
-import { KNOWN_TOKENS } from "./known-tokens";
+import { KNOWN_TOKENS, knownToken } from "./known-tokens";
 import { readRows } from "./now-price";
 import { type Ours, readCoins } from "./ours-read";
 import { SOL_MINT } from "./token";
 import { isUnpriced, mayHave } from "./unread/merge";
-import { rowOf, unreadOf } from "./unread/server";
+import { isFound, nameOf, rowOf, unreadOf } from "./unread/server";
 
 // The pages of our engine about coins, as every part of this site gets them, so that a coin costs the same wherever it stands.
 
@@ -13,8 +13,14 @@ const PAGES = new Set(["of", "top", "find"]);
 
 /** So long a page about one coin waits for what lies in the pools that the engine does not read, and a list. */
 const [ALONE_MS, LIST_MS] = [4_000, 2_500];
-/** So many coins of a list are looked up there, and so many of them that the engine has never heard of. */
-const [MOST, MOST_NEW] = [20, 5];
+/** For so many coins of a list somebody searches for such pools at a time. */
+const MOST = 30;
+/** Where a row has the name and the symbol of its coin, what it costs, and when somebody last traded it. */
+const [NAME, SYMBOL, PRICE, LAST] = [1, 2, 4, 20];
+
+/** Which of the coins without a price come first: those that everybody knows, those with a price out of a pool that is as good as
+ *  empty, those that are still traded, and those that the engine has never heard of. Nearly all others are dead. */
+const turnOf = (mint: string, row: unknown[] | undefined) => (knownToken(mint) ? 0 : !row ? 3 : row[PRICE] ? 1 : row[LAST] ? 2 : 4);
 
 /** What everybody means by a word, before the many coins that only carry the same name. */
 function meantBy(word: string): string[] {
@@ -48,14 +54,24 @@ export async function readPage(path: string, seconds: number, stands = false): P
   const page = JSON.parse(text) as Page;
   const rows = new Map([...(first ? (JSON.parse(first) as Page).rows : []), ...page.rows].map((row) => [row[0] as string, row]));
   const wanted = what === "of" ? asked.split(",") : meant;
-  const absent = wanted.filter((mint) => mint !== SOL_MINT && !rows.has(mint)).slice(0, MOST_NEW);
-  // Nearly all that the engine has no price for are dead, so in a long list only those are looked up that somebody has asked for.
+  const absent = wanted.filter((mint) => mint !== SOL_MINT && !rows.has(mint));
+  // Of those that nobody has asked for by name only the ones with a price are looked up.
   const isOpen = ({ market }: Ours) => isUnpriced(market) && (market.price !== null || wanted.includes(market.mint));
   const open = (readCoins({ ...page, rows: [...rows.values()] })?.coins ?? []).filter(isOpen).map(({ market }) => market.mint);
-  const unread = await unreadOf([...absent, ...open].slice(0, MOST), what === "of" && wanted.length === 1 ? ALONE_MS : LIST_MS);
-  if (!meant.length && !Object.keys(unread).length) return text;
+  const turns = [...absent, ...open].sort((a, b) => turnOf(a, rows.get(a)) - turnOf(b, rows.get(b)));
+  const patience = what === "of" && wanted.length === 1 ? ALONE_MS : LIST_MS;
+  // Where the pools of a coin are is known for a while, so with every look at a long list the search gets on.
+  let left = MOST;
+  const unread = await unreadOf(turns.filter((mint) => isFound(mint) || left-- > 0), patience);
+  for (const mint of absent) if (unread[mint]) rows.set(mint, rowOf(mint, unread[mint].supply));
+  // The engine has not read what every old coin is called.
+  const bare = [...rows].filter(([, row]) => !row[NAME] && !row[SYMBOL]).slice(0, MOST);
+  if (!meant.length && !Object.keys(unread).length && !bare.length) return text;
 
-  await Promise.all(absent.map(async (mint) => unread[mint] && rows.set(mint, await rowOf(mint, unread[mint].supply))));
+  await Promise.all(bare.map(async ([mint, row]) => {
+    const called = await nameOf(mint, patience);
+    if (called) rows.set(mint, row.with(NAME, called.name).with(SYMBOL, called.symbol));
+  }));
   const order = new Set([...meant.filter((mint) => rows.has(mint)), ...rows.keys()]);
   return JSON.stringify({ ...page, rows: [...order].map((mint) => rows.get(mint)), unread });
 }
