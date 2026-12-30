@@ -27,7 +27,7 @@ export function SvmAndState() {
             [
               <C key="p">blood-svm</C>,
               "The accounts it works with, in memory",
-              "Runs every transaction but the votes. Prices, candles, quotes and who paid whom come out of that. A transaction can be tried out here before it is sent. Written in Blood.",
+              "Runs every transaction. Prices, candles, quotes and who paid whom come out of that. A transaction can be tried out here before it is sent. Written in Blood.",
             ],
             [
               <C key="p">blood-state</C>,
@@ -71,8 +71,9 @@ export function SvmAndState() {
         </P>
         <Callout look="open" title="Not there yet">
           <p>
-            Votes do not run here, so there is no bank hash of our own to hold against the chain&apos;s. Until then two
-            validators have to say the same about how a transaction ended.
+            There is no bank hash of our own to hold against the chain&apos;s. It needs the sum over every account, and what
+            a block changes without a transaction: the leader&apos;s fees, the clock. The engine holds only the accounts that
+            blocks have named since it began. Until then two validators have to say the same about how a transaction ended.
           </p>
         </Callout>
       </Part>

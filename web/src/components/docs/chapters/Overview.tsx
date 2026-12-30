@@ -38,7 +38,7 @@ export function Overview() {
             [
               <C key="l2">svm/</C>,
               "Blood",
-              "The engine: a virtual machine that runs the swaps of the coin programs. Prices, candles, fees, quotes and who paid whom come out of it.",
+              "The engine: a virtual machine that runs every transaction. Prices, candles, fees, quotes and who paid whom come out of it.",
               <span key="e2" className="flex flex-wrap gap-x-2 gap-y-0.5"><C>svm/main.blood</C> <C>svm/machine.blood</C> <C>svm/state_rpc.blood</C> <C>svm/fees.blood</C> <C>svm/funder.blood</C></span>,
             ],
             [
@@ -72,8 +72,8 @@ export function Overview() {
           ]}
           between="Not checked yet"
           open={[
-            ["What a transaction did", "Only the swaps of coins are run here so far. How the others ended we take from other validators."],
-            ["The bank hash", "It sums up every account after a block. For that, every transaction has to run here."],
+            ["What a transaction did", "Our engine runs every one, but it holds only the accounts that blocks have named since it began. How one ended we take from two validators that have to agree."],
+            ["The bank hash", "It sums up every account of Solana after a block. We do not make that sum yet."],
             ["The votes", "Whether enough of the stake has voted for a block."],
           ]}
         />

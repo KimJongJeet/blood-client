@@ -185,7 +185,7 @@ export const CHAPTERS = [
     group: "Execution & State",
     name: "SVM & state",
     title: "The virtual machine and the accounts",
-    lead: "One program reads the blocks, one runs the swaps in them, one keeps every account. An answer always says for which slot it is right.",
+    lead: "One program reads the blocks, one runs them, one keeps every account. An answer always says for which slot it is right.",
     files: ["svm/machine.blood", "svm/syscalls.blood", "svm/state_rpc.blood", "state/src/db.rs", "state/src/appendvec.rs", "state/src/snapshot.rs"],
     parts: [
       ["tiers", "Three programs on one machine"],

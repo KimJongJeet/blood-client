@@ -123,7 +123,7 @@ export async function ForensicsEngine() {
 
       <Part id="screener">
         <P>
-          Prices and candles are made here. The engine runs the swaps of the coins it follows, and each one leaves a price.
+          Prices and candles are made here. The engine runs every transaction, and each swap of a coin it follows leaves a price.
           Out of these it builds candles of 1 and 15 seconds, of 1, 5 and 15 minutes, of 1 and 4 hours, and of a day.
         </P>
         <Table
