@@ -97,6 +97,24 @@ test("a wallet may be a minute old, with its slot, and a price may not", async (
   assert.deepEqual((await readAccounts({ engine, state }, want("now", WALLET))).values, [undefined]);
 });
 
+test("an engine that is a little slow still has the word where the other one only knows what was there a minute ago", async () => {
+  const slow = (post: Post): Post => (...question) => new Promise((resolve) => setTimeout(resolve, 300)).then(() => post(...question));
+  const engine = slow(server(T, { [WALLET]: running(5), [POOL]: running(1), [VAULT]: running(2) }));
+  // The wallet has just swapped.
+  const state = server(T, { [WALLET]: touched(9), [POOL]: touched(10), [VAULT]: touched(20) });
+  const { values: [wallet] } = await readAccounts({ engine, state }, want("then", WALLET));
+  assert.deepEqual([wallet?.value?.lamports, wallet?.slot], [5, T]);
+  const pool = await readAccounts({ engine, state }, want("then", POOL, VAULT), true);
+  assert.deepEqual(pool.values.map((one) => one?.value?.lamports), [1, 2]);
+  const [{ values }, ms] = await took(readAccounts({ engine, state: server(T, { [WALLET]: untouched(5) }) }, want("then", WALLET)));
+  assert.equal(values[0]?.value?.lamports, 5);
+  assert.ok(ms < 280, `${ms}`);
+  // Without a word from it there is the old one, and that before long.
+  const [old, waited] = await took(readAccounts({ engine: mute(), state }, want("then", WALLET)));
+  assert.deepEqual([old.values[0]?.value?.lamports, old.values[0]?.slot], [9, X]);
+  assert.ok(waited < 1_000, `${waited}`);
+});
+
 test("the two sides of a pool are of the same moment", async () => {
   const state = server(X, { [POOL]: untouched(10, X), [VAULT]: untouched(20, X), [MINT]: untouched(30, X) });
   const price = async (has: Record<string, Said>) => {

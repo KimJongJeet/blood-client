@@ -234,16 +234,16 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   // Keep instant snapshot synced with global useHoldings() updates when instant is active.
   useEffect(() => {
     if (instantAddress && held.owner === instantAddress && held.sol !== null) {
-      setInstantSnap({ address: instantAddress, sol: held.sol, tokens: held.tokens, whole: held.whole });
+      setInstantSnap({ address: instantAddress, sol: held.sol, tokens: held.tokens, whole: held.whole, slot: held.slot });
     }
-  }, [instantAddress, held.owner, held.sol, held.tokens, held.whole]);
+  }, [instantAddress, held.owner, held.sol, held.tokens, held.whole, held.slot]);
 
   // Keep external snapshot synced with global useHoldings() updates when external is active.
   useEffect(() => {
     if (externalAddress && held.owner === externalAddress && held.sol !== null) {
-      setExternalSnap({ address: externalAddress, sol: held.sol, tokens: held.tokens, whole: held.whole });
+      setExternalSnap({ address: externalAddress, sol: held.sol, tokens: held.tokens, whole: held.whole, slot: held.slot });
     }
-  }, [externalAddress, held.owner, held.sol, held.tokens, held.whole]);
+  }, [externalAddress, held.owner, held.sol, held.tokens, held.whole, held.slot]);
 
   const known = (address: string | null, snapshot: WalletSnapshot) =>
     !address ? UNREAD : snapshot.address === address ? snapshot : held.owner === address ? held : UNREAD;

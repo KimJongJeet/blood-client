@@ -72,7 +72,7 @@ test("one answer that gets lost or fails is no missing price", async () => {
 test("an engine that says nothing does not hold up a price, and nor does a state server that is not needed", async () => {
   const alone = await curve({ "/state/accounts": state(chain), "/market/rpc/accounts": mute }).price();
   assert.equal(alone.status, 200);
-  assert.ok(alone.ms < 400, `${alone.ms}`);
+  assert.ok(alone.ms < 750, `${alone.ms}`);
   // The first time it takes both of them to tell what kind of coin it is.
   const { price } = curve({ "/state/accounts": turns(state(chain), mute), "/market/rpc/accounts": engine(chain) });
   await price();
@@ -182,6 +182,10 @@ test("after a swap a wallet shows what the engine has seen, long before the next
     "/market/rpc/accounts": now,
   });
   assert.deepEqual(held(first.body), [[BLOOD, "9000000"]]);
+  // The engine may take longer than the state server, which only has the SOL from before the swap.
+  const late: Page = async (body, headers) => (await new Promise((resolve) => setTimeout(resolve, 300)), engine({ ...me, [ME.toBase58()]: { ...me[ME.toBase58()], lamports: 1_900_000_000 } })(body, headers));
+  const spent = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: listed("7000000"), "/market/rpc/accounts": late });
+  assert.deepEqual([spent.body.sol, spent.body.slot], ["1900000000", T]);
   // It has sold all of it.
   const none = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: listed("7000000"), "/market/rpc/accounts": engine({ ...me, [mine]: { owner: newer.toBase58(), data: slip(coin, ME, 0n) } }) });
   assert.deepEqual([held(none.body), none.body.complete], [[], true]);

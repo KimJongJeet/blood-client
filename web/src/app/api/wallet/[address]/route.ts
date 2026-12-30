@@ -32,7 +32,8 @@ export async function GET(request: Request, { params }: RouteContext<"/api/walle
     const [balance, listed, heard, pools] = await Promise.all([
       bloodGetBalance(address).catch(() => null),
       readState(`/state/tokens/${address}?limit=${MOST_LISTED}`, 1, LIST_MS),
-      readMarket(`/market/rpc/tokens/${address}`, 1),
+      // Not even a second old: a coin that was bought just now is in no other list yet.
+      readMarket(`/market/rpc/tokens/${address}`, 0),
       inTime(allPools(), POOLS_MS, []),
     ]);
     if (!balance || !Number.isSafeInteger(balance.value) || balance.value < 0) return refuse("The wallet cannot be read right now.", 502);

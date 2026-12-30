@@ -404,7 +404,7 @@ async function through(
 
 /**
  * Runs orders one after the other and tells how far they are. Whatever goes wrong is told as well, never thrown.
- * Returns how many of them went through, and whether that was all.
+ * Returns how many of them went through, whether that was all, and the block of the last one.
  */
 async function run(
   user: string,
@@ -412,7 +412,7 @@ async function run(
   orders: () => Promise<Order[]>,
   signer: Signer = "active",
   options?: SwapOptions,
-): Promise<{ went: number; all: boolean }> {
+): Promise<{ went: number; all: boolean; slot?: number }> {
   const went: Journey[] = [];
   try {
     const list = await orders();
@@ -420,7 +420,7 @@ async function run(
       went.push(await through(order, user, tell, went.length, list.length, signer, options));
     }
     tell({ at: "done", journey: went[went.length - 1] });
-    return { went: went.length, all: true };
+    return { went: went.length, all: true, slot: went.at(-1)?.slot };
   } catch (error) {
     if (!(error instanceof Said)) console.error(error);
     tell({ at: "failed", why: error instanceof Said ? error.message : "Something went wrong. Try again." });
@@ -595,8 +595,12 @@ export async function buildSwapOrders(user: string, quote: Quote, options?: Swap
   });
 }
 
-export const doSwap = (user: string, quote: Quote, tell: Tell, options?: SwapOptions) =>
-  run(user, tell, () => buildSwapOrders(user, quote, options), "active", options);
+export async function doSwap(user: string, quote: Quote, tell: Tell, options?: SwapOptions) {
+  const done = await run(user, tell, () => buildSwapOrders(user, quote, options), "active", options);
+  const { slot } = done;
+  if (slot) void import("./holdings").then(({ showSwap }) => showSwap(user, slot, quote));
+  return done;
+}
 
 /** The two sides of a pool that lies on the chain, as the program's client wants them. */
 interface Place {

@@ -2,40 +2,42 @@
 
 import { useEffect } from "react";
 import { ask } from "./ask";
+import { afterAnswer, afterSwap, UNREAD, type WalletAnswer, type WalletSnapshot } from "./instant-balance";
+import type { Quote } from "./quote";
 import { createStore } from "./store";
-import { type Held, SOL_MINT, type Token } from "./token";
+import { SOL_MINT, type Token } from "./token";
 import { wallet } from "./wallet";
 
 // What the connected wallet holds. One reader for the whole page.
 
-interface Holdings {
+interface Holdings extends Omit<WalletSnapshot, "address"> {
   owner: string | null;
-  sol: bigint | null;
-  tokens: Held[];
-  /** Whether that is every token there is in the wallet. */
-  whole: boolean;
 }
 
-const EMPTY: Holdings = { owner: null, sol: null, tokens: [], whole: false };
+const holdingsOf = ({ address, ...rest }: WalletSnapshot): Holdings => ({ owner: address, ...rest });
+const snapshotOf = ({ owner, ...rest }: Holdings): WalletSnapshot => ({ address: owner, ...rest });
+
+const EMPTY = holdingsOf(UNREAD);
 const PACE_MS = 15_000;
 const holdings = createStore<Holdings>(EMPTY);
 let readers = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
-
-/** Where a list may lack some, those that were there before stay. */
-export const withOld = (tokens: Held[], old: Held[]): Held[] => [...tokens, ...old.filter(({ mint }) => !tokens.some((one) => one.mint === mint))];
 
 export async function readHoldings(): Promise<void> {
   const owner = wallet.get().address;
   if (!owner) return holdings.set(EMPTY);
   if (holdings.get().owner !== owner) holdings.set({ ...EMPTY, owner });
   try {
-    const { sol, tokens, complete } = await ask<{ sol: string; tokens: Held[]; complete: boolean }>(`/api/wallet/${owner}`);
-    if (wallet.get().address === owner) holdings.set({ owner, sol: BigInt(sol), tokens: complete ? tokens : withOld(tokens, holdings.get().tokens), whole: complete });
+    const answer = await ask<WalletAnswer>(`/api/wallet/${owner}`);
+    if (wallet.get().address === owner) holdings.set((before) => holdingsOf(afterAnswer(owner, answer, snapshotOf(before))));
   } catch {
     // What is shown stays; the next round asks again.
   }
 }
+
+/** Shows at once what a swap of this wallet has changed. */
+export const showSwap = (owner: string, slot: number, quote: Quote): void =>
+  holdings.set((before) => (before.owner === owner ? holdingsOf(afterSwap(slot, quote, snapshotOf(before))) : {}));
 
 export function useHoldings(): Holdings {
   const { address } = wallet.use();

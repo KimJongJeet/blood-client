@@ -52,8 +52,8 @@ const BATCH = 100;
 const [ENGINE_MS, STATE_MS] = [1_200, 2_200];
 /** Without an answer after this long, a question goes out once more. Most of them take a tenth of that. */
 const LATE_MS = 350;
-/** So long the engine may take longer than the state server. */
-const GRACE_MS = 150;
+/** So long the engine may take longer than the state server, and so long if that one cannot tell what is there right now. */
+const [GRACE_MS, NEWER_MS] = [150, 500];
 /** What is right at one of the last so many blocks, some four seconds, is right now. */
 const NEAR = 20;
 
@@ -172,7 +172,15 @@ export async function readAccounts({ engine, state }: Servers, wants: readonly W
   const lasting = all.filter((address) => address !== CLOCK);
 
   const asked = { running: askFor(engine, all, ENGINE_MS), kept: askFor(state, lasting, STATE_MS) };
-  const running = await Promise.race([asked.running, asked.kept.then((said) => (said.raw.size ? wait(GRACE_MS).then(() => SILENCE) : asked.running))]);
+  const without = asked.kept.then((said) => {
+    if (!said.raw.size) return asked.running;
+    const old = lasting.some((address) => {
+      const reading = ofState(said.raw.get(address), said.slot, said.newest);
+      return !reading || (needs.get(address) !== "once" && reading.standing !== "now");
+    });
+    return wait(old ? NEWER_MS : GRACE_MS).then(() => SILENCE);
+  });
+  const running = await Promise.race([asked.running, without]);
   const settled = lasting.every((address) => {
     const reading = ofEngine(running.raw.get(address), running.slot, running.newest);
     return reading && does(reading, together && needs.get(address) !== "once" ? "now" : needs.get(address)!);
