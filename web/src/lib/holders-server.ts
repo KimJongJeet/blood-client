@@ -15,7 +15,7 @@ import { parseJsonSafe } from "./wallet-hybrid";
 const [MOST, LOOKED_AT] = [100, 200];
 
 /** What a holder is, and its name if it is no wallet. `program` is the one that its own account belongs to. */
-function whatIs(holder: string, program?: string): [kind: (typeof KINDS)[number], name: string | null] {
+export function whatIs(holder: string, program?: string): [kind: (typeof KINDS)[number], name: string | null] {
   if (isBurnAddress(holder)) return ["lock", "Burned"];
   if (isLockAccount(holder, program)) return ["lock", "Locked"];
   const market = SIGNS_FOR[holder] ?? program ?? "";

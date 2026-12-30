@@ -599,6 +599,7 @@ export function CoinPage({ mint }: { mint: string }) {
                 onWho={setWho}
                 onPickWallet={pickWallet}
                 seek={seek}
+                onMap={openMap}
                 onRow={openRow}
                 showTape={showTape}
                 onToggleTape={toggleTape}
@@ -748,6 +749,7 @@ function Tables({
   onWho,
   onPickWallet,
   seek,
+  onMap,
   onRow,
   showTape,
   onToggleTape,
@@ -780,6 +782,7 @@ function Tables({
   onWho: (wallet: string | null) => void;
   onPickWallet: (wallet: string) => void;
   seek: Seek;
+  onMap: (wallet: string) => void;
   onRow: (wallet: string) => void;
   showTape: boolean;
   onToggleTape: () => void;
@@ -973,7 +976,7 @@ function Tables({
       )}
 
       {tab === "holders" && (
-        <Holders mint={mint} market={market} safety={safety} onPick={onPickWallet} />
+        <Holders mint={mint} market={market} onPick={onPickWallet} onMap={onMap} seek={seek?.on === "holders" ? seek : null} />
       )}
 
       {tab === "traders" && (

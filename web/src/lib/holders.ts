@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
+import { type About, FIRST_VIEW, type Page, type Row, type View } from "./holders-read";
 import { isAddress } from "./market-read";
 import { ourHolders } from "./ours";
 import { polled } from "./polled";
@@ -36,3 +37,54 @@ export function useHolders(mint: string, supply: number | null): Holder[] | null
   const holders = reader.use(mint);
   return useMemo(() => holders?.map((one) => ({ ...one, share: supply ? Math.min((one.amount / supply) * 100, 100) : one.share })) ?? null, [holders, supply]);
 }
+
+// ---- All of them, a page at a time
+
+/** The pages that somebody has scrolled to. The first one is asked for each time, and the others take turns. */
+type Loaded = { pages: Page[]; turn: number; busy: boolean };
+
+async function ask<T>(address: string): Promise<T> {
+  const response = await fetch(address, { signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) throw new Error(`${response.status}`);
+  return response.json();
+}
+const startsAt = (pages: readonly Page[], i: number) => pages.slice(0, i).reduce((sum, { rows }) => sum + rows.length, 0);
+const at = (key: string, from: number) => `${key}${from ? `${key.includes("?") ? "&" : "?"}from=${from}` : ""}`;
+
+const lists = polled<Loaded | null>(10_000, null, async (key, had) => {
+  const others = (had?.pages.length ?? 1) - 1;
+  const turn = others > 0 ? 1 + ((had?.turn ?? 0) % others) : 0;
+  const [first, other] = await Promise.all([ask<Page>(key), turn ? ask<Page>(at(key, startsAt(had!.pages, turn))) : null]);
+  return (now) => ({ pages: now ? now.pages.map((page, i) => (i === 0 ? first : i === turn && other ? other : page)) : [first], turn, busy: now?.busy ?? false });
+});
+
+async function loadMore(key: string) {
+  const had = lists.get(key);
+  const from = had?.pages.at(-1)?.next;
+  if (!had || had.busy || !from) return;
+  lists.set(key, (now) => now && { ...now, busy: true });
+  const page = await ask<Page>(at(key, from)).catch(() => null);
+  lists.set(key, (now) => now && { ...now, busy: false, pages: page && now.pages.length === had.pages.length ? [...now.pages, page] : now.pages });
+}
+
+/** Who holds a coin, in the order and of the kind that somebody has chosen. `more` reads on, and is null at the end. */
+export function useHolderList(mint: string, { sort, up, only, find }: View): { pages: Page[] | null; more: (() => void) | null; busy: boolean } {
+  const query = new URLSearchParams({ ...(sort === FIRST_VIEW.sort ? {} : { sort }), ...(up ? { up: "1" } : {}), ...(only ? { only } : {}), ...(find ? { find } : {}) }).toString();
+  const key = `/api/holders/${mint}${query && `?${query}`}`;
+  const loaded = lists.use(key);
+  const more = useCallback(() => void loadMore(key), [key]);
+  const pages = useMemo(() => {
+    if (!loaded) return null;
+    // Between two pages somebody may have moved from one to the other.
+    const seen = new Set<string>();
+    return loaded.pages.map((page) => ({ ...page, rows: page.rows.filter(({ address }: Row) => !seen.has(address) && seen.add(address)) }));
+  }, [loaded]);
+  return { pages, more: loaded?.pages.at(-1)?.next ? more : null, busy: loaded?.busy ?? false };
+}
+
+const reports = polled<About | null>(60_000, null, async (key) => {
+  const about = await ask<About>(key);
+  return () => about;
+});
+/** What the open row of a holder tells. Null while it is looked up. */
+export const useAbout = (mint: string, wallet: string) => reports.use(`/api/holders/${mint}?wallet=${wallet}`);

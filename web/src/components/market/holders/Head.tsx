@@ -1,0 +1,116 @@
+"use client";
+
+import { Drop, Fire, Lock } from "@phosphor-icons/react";
+import { useState } from "react";
+import { type Apart, type Page, PARTS, type Spread } from "@/lib/holders-read";
+import type { Market } from "@/lib/market";
+import { dollars, percent } from "@/lib/money";
+import { many } from "../parts";
+
+type Name = keyof Spread;
+const hatched = (dark: string, light: string) => `repeating-linear-gradient(135deg, ${dark} 0 3px, ${light} 3px 6px)`;
+/** The deeper the red, the fewer hands. What belongs to nobody is hatched. */
+const LOOK: Record<Name, { name: string; says: string; ink: string }> = {
+  top10: { name: "Top 10", says: "The 10 largest", ink: "#c21d28" },
+  top50: { name: "11–50", says: "Places 11 to 50", ink: "#83161e" },
+  top100: { name: "51–100", says: "Places 51 to 100", ink: "#531116" },
+  rest: { name: "Others", says: "Everybody else", ink: "#2b2b2f" },
+  pools: { name: "Pools", says: "In pools", ink: hatched("#17282b", "#1d3237") },
+  locked: { name: "Locked", says: "Locked or burned", ink: hatched("#262229", "#322c37") },
+};
+const SIGN = { pool: Drop, lock: Lock, burn: Fire };
+
+/** The pools and the locks by their names, the largest first. */
+function byName(apart: readonly Apart[], supply: number) {
+  const sums = new Map<string, { kind: Apart["kind"]; name: string; share: number }>();
+  for (const { kind, name, coins } of apart) {
+    const one = sums.get(name) ?? { kind, name, share: 0 };
+    sums.set(name, { ...one, share: one.share + (coins / supply) * 100 });
+  }
+  return [...sums.values()].filter(({ share }) => share >= 0.005).sort((a, b) => b.share - a.share).slice(0, 6);
+}
+
+/** How many hold the coin, how that has moved, and how the supply is spread over them. */
+export function Head({ page, market }: { page: Page | null; market: Market | null }) {
+  const [at, setAt] = useState<Name | null>(null);
+  const count = page?.count ?? market?.holders ?? null;
+  const parts = page ? PARTS.filter((name) => page.spread[name].share >= 0.05) : [];
+  const atLeast = page?.count != null && !page.exact;
+  return (
+    <div className="flex h-[36px] items-center gap-x-4 px-3 max-md:h-auto max-md:flex-col max-md:items-stretch max-md:gap-y-1.5 max-md:py-2">
+      {count !== null && (
+        <p className="flex shrink-0 items-baseline gap-1.5">
+          <span className="text-[19px] font-semibold leading-none tabular-nums tracking-tight">{many(count)}{atLeast ? "+" : ""}</span>
+          <span className="text-[13px] text-white/60">holders</span>
+          <Moved page={page} count={count} />
+        </p>
+      )}
+      <div className="flex h-[24px] min-w-0 flex-1 gap-px max-md:flex-none" onPointerLeave={() => setAt(null)}>
+        {!page && <span className="flex-1 bg-white/[0.06]" />}
+        {page &&
+          parts.map((name, i) => {
+            const { share } = page.spread[name];
+            return (
+              <div key={name} className="relative min-w-[4px] transition-[flex-grow] duration-300" style={{ flexGrow: share, flexBasis: 0 }}>
+                <button
+                  type="button"
+                  onPointerEnter={() => setAt(name)}
+                  onFocus={() => setAt(name)}
+                  onBlur={() => setAt(null)}
+                  onClick={() => setAt(name)}
+                  aria-label={`${LOOK[name].says}: ${percent(share, false)} of the supply`}
+                  className={`@container block size-full cursor-default overflow-hidden transition-opacity duration-200 focus-visible:-outline-offset-2 ${at && at !== name ? "opacity-45" : ""}`}
+                  style={{ background: LOOK[name].ink }}
+                >
+                  <span className="flex h-full items-center justify-center gap-1.5 whitespace-nowrap text-[13px] tabular-nums">
+                    <span className="hidden text-white/70 @min-[98px]:inline">{LOOK[name].name}</span>
+                    <span className="hidden font-semibold text-white @min-[42px]:inline">{percent(share, false)}</span>
+                  </span>
+                </button>
+                {at === name && <Says name={name} page={page} price={market?.price ?? null} right={i >= parts.length / 2} />}
+              </div>
+            );
+          })}
+      </div>
+    </div>
+  );
+}
+
+/** What stands behind a part of the bar. */
+function Says({ name, page, price, right }: { name: Name; page: Page; price: number | null; right: boolean }) {
+  const { wallets, share } = page.spread[name];
+  const apart = name === "pools" ? byName(page.apart.filter(({ kind }) => kind === "pool"), page.supply) : name === "locked" ? byName(page.apart.filter(({ kind }) => kind !== "pool"), page.supply) : null;
+  return (
+    <div role="tooltip" className={`pointer-events-none absolute top-[calc(100%+6px)] z-30 w-max rounded-[7px] border border-white/15 bg-[#1a1a1d] px-3 py-2 text-[13px] leading-[20px] shadow-[0_10px_30px_rgb(0_0_0/0.6)] ${right ? "right-0" : "left-0"}`}>
+      <p className="text-white/65">
+        {LOOK[name].says} <b className="font-semibold tabular-nums text-white">{percent(share, false)}</b>
+        {price !== null && <> worth <b className="font-semibold tabular-nums text-white">{dollars((share / 100) * page.supply * price)}</b></>}
+        {name === "rest" && wallets > 0 && <>, {many(wallets)} wallets</>}
+      </p>
+      {apart?.map(({ kind, name, share }) => {
+        const Sign = SIGN[kind];
+        return (
+          <p key={name} className="flex items-center gap-1.5 text-white/85">
+            <Sign size={13} weight="fill" aria-hidden className="text-white/45" />
+            {name}
+            <span className="ml-auto pl-5 font-semibold tabular-nums">{percent(share, false)}</span>
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+/** How many more or fewer there are than an hour and a day ago, if somebody has counted them then. */
+function Moved({ page, count }: { page: Page | null; count: number | null }) {
+  if (!page || count === null) return null;
+  return ([["1h", page.past.hour], ["24h", page.past.day]] as const).map(([stretch, before]) => {
+    if (before === null) return null;
+    const more = count - before;
+    return (
+      <span key={stretch} className="ml-1 text-[13px]">
+        <span className={`font-medium tabular-nums ${more === 0 ? "text-white/70" : more > 0 ? "text-up" : "text-down"}`}>{more > 0 ? "+" : ""}{many(more)}</span> <span className="text-white/45">{stretch}</span>
+      </span>
+    );
+  });
+}
