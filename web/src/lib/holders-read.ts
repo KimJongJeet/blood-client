@@ -65,17 +65,21 @@ export type Tied = { id: string; name: string; colour: string; kind: "bundle" | 
 /** How long after the coin's first trade somebody came: in slots, in milliseconds, and as which of the buyers. */
 export type Came = { slots: number | null; ms: number | null; turn: number | null };
 
-/** Somebody who holds the coin, or did. `place` is his in the list, 1 has the most, and null if nobody has counted that far. */
+/** Somebody who holds the coin, or did. `place` is his in the list, 1 has the most, and null if nobody has counted that far. A `vault` is no
+ *  person but an exchange or the address of a program: it has no place, and what goes through it are the trades of others. */
 export type Row = { address: string; place: number | null; kind: "wallet" | "vault"; name: string | null; coins: number; sol: number | null; did: Did | null; from: Step | null; came: Came | null; marks: Mark[]; tied: Tied | null };
-/** What lies in a pool or in a lock, was burned, or belongs to pump.fun's agent, which trades along in a Mayhem coin. */
-export type Apart = { address: string; kind: "pool" | "lock" | "burn" | "agent"; name: string; coins: number; lock?: Lock };
+/** What lies in a pool or in a lock, was burned, belongs to pump.fun's agent, which trades along in a Mayhem coin, or is kept for others by
+ *  an exchange or a program. */
+export type Apart = { address: string; kind: "pool" | "lock" | "burn" | "agent" | "exchange" | "program"; name: string; coins: number; lock?: Lock };
 /** What a lock says about itself: when its first coins come free and when the last ones do, and whether somebody may end it before.
  *  `until` may have passed, and nobody has taken them out yet. What nobody can read there is null. */
 export type Lock = { from: number | null; until: number; cancelable: boolean | null };
 
 /** So many wallets and their share of the supply in percent. */
 export type Part = { wallets: number; share: number };
-export const PARTS = ["top10", "top50", "top100", "rest", "pools", "agent", "locked"] as const;
+export const PARTS = ["top10", "top50", "top100", "rest", "exchanges", "programs", "pools", "agent", "locked"] as const;
+/** What belongs to no person, by the part of the whole that it is. */
+export const APART = { exchanges: ["exchange"], programs: ["program"], pools: ["pool"], agent: ["agent"], locked: ["lock", "burn"] } as const satisfies Partial<Record<(typeof PARTS)[number], readonly Apart["kind"][]>>;
 export type Spread = Record<(typeof PARTS)[number], Part>;
 
 export type Head = {
@@ -331,9 +335,10 @@ export const readTape = (answer: unknown): Traded[] =>
   });
 
 /** `/market/trades/<mint>/<upto>`, the first pages of the tape: who bought first, as which one and how long after the coin's first trade, and
- *  what they did on these pages. Nobody if that trade is not on them. */
+ *  what they did on these pages. Nobody if that trade is not on them. The engine counts from the first one that it has seen, which is the
+ *  coin's own only where it has followed the coin from there on. */
 export function readFirst(pages: readonly unknown[]): { came: Map<string, Came>; did: Map<string, Booked> } {
-  const rows = pages.flatMap((page) => list(record(page).trades).map(list)).sort(([a], [b]) => Number(a) - Number(b));
+  const rows = pages.map(record).flatMap(({ whole, trades }) => (whole === 1 ? list(trades).map(list) : [])).sort(([a], [b]) => Number(a) - Number(b));
   const born = rows[0]?.[0] === 0 ? time(rows[0][2]) : null;
   const [came, theirs] = [new Map<string, Came>(), new Map<string, unknown[]>()];
   if (born !== null) {
@@ -419,18 +424,31 @@ export function readLine(answer: unknown): Past {
   return { hour: whole(page.hour), day: whole(page.day), points };
 }
 
+/** What serves many: an exchange or the like, or an address that belongs to a program. */
+export type Stranger = { kind: "exchange" | "program"; name: string };
+/** Those that the map has found among the holders. pump.fun's agent has a part of its own. */
+export const strangersOf = (places: Picture["places"]) => places.flatMap(({ address, kind, name, share }) => ((kind === "exchange" || kind === "program") && address !== MAYHEM_AGENT ? [{ address, kind, name, share }] : []));
+/** They go by these where nobody knows a better name. */
+export const NAMELESS: readonly string[] = ["Program", "Service", "Exchange"];
+/** What there is to say about them. */
+export const SERVES: Record<Stranger["kind"], string> = {
+  exchange: "An exchange or a service like one: its coins and its trades are those of its customers.",
+  program: "An address of a program. Nobody has a key to it, and whatever it does, it does for somebody else.",
+};
+
 /** The largest holders by the map, which is there first: what they have, and who belongs together. All else is still on its way. */
 export function fromMap({ bubbles, places, groups, maker, supply }: Pick<Picture, "bubbles" | "places" | "groups" | "maker" | "supply">): Row[] {
   const tied = new Map(groups.flatMap(({ id, name, colour, proven, wallets }) => wallets.map((wallet) => [wallet, { id, name, colour, kind: proven ? "bundle" : "linked" }] as [string, Tied])));
-  const owners = [...bubbles.map(({ address, held }) => ({ address, name: null, held })), ...places.filter(({ address, kind }) => (kind === "exchange" || kind === "program") && address !== MAYHEM_AGENT).map(({ address, name, share }) => ({ address, name, held: share }))];
+  const owners = [...bubbles.map(({ address, held }) => ({ address, kind: "wallet" as const, name: null, held })), ...strangersOf(places).map(({ address, name, share }) => ({ address, kind: "vault" as const, name, held: share }))];
+  let people = 0;
   return owners
     .flatMap(({ held, ...one }) => (held && !isGone(held) ? [{ ...one, held }] : []))
     .sort((a, b) => b.held - a.held)
     .slice(0, 100)
-    .map(({ address, name, held }, i): Row => {
+    .map(({ address, kind, name, held }): Row => {
       const group = tied.get(address) ?? null;
-      const marks = MARKS.filter((mark) => (mark === "dev" ? address === maker : mark === "bundled" ? group?.kind === "bundle" : mark === "linked" ? group : mark === "whale" && held >= WHALE));
-      return { address, place: i + 1, kind: "wallet", name, coins: (held / 100) * supply, sol: null, did: null, from: null, came: null, marks, tied: group };
+      const marks = MARKS.filter((mark) => (mark === "dev" ? address === maker : mark === "bundled" ? group?.kind === "bundle" : mark === "linked" ? group : mark === "whale" && kind === "wallet" && held >= WHALE));
+      return { address, place: kind === "wallet" ? ++people : null, kind, name, coins: (held / 100) * supply, sol: null, did: null, from: null, came: null, marks, tied: group };
     });
 }
 
@@ -479,14 +497,14 @@ export function profitOf({ did, coins }: Pick<Row, "coins" | "did">, price: numb
   return { realized: did.realized, open, all, percent: all === null || !(sold + own) ? null : (all / ((sold + own) * cost)) * 100 };
 }
 
-/** How the supply is spread: over the holders from the largest down, and over what belongs to nobody. */
+/** How the supply is spread: over the people from the largest down, `count` of them in all, and over what belongs to none of them. */
 export function spreadOf(rows: Pick<Row, "coins">[], apart: Apart[], supply: number, count: number | null): Spread {
   const part = (some: { coins: number }[]): Part => ({ wallets: some.length, share: Math.min((some.reduce((all, { coins }) => all + coins, 0) / supply) * 100, 100) });
-  const [pools, agent, locked] = [["pool"], ["agent"], ["lock", "burn"]].map((kinds) => part(apart.filter(({ kind }) => kinds.includes(kind))));
+  const others = Object.fromEntries(Object.entries(APART).map(([name, kinds]) => [name, part(apart.filter(({ kind }) => (kinds as readonly string[]).includes(kind)))])) as Record<keyof typeof APART, Part>;
   const [top10, top50, top100] = [part(rows.slice(0, 10)), part(rows.slice(10, 50)), part(rows.slice(50, 100))];
   const named = [top10, top50, top100];
-  const share = Math.max([...named, pools, agent, locked].reduce((left, one) => left - one.share, 100), 0);
-  return { top10, top50, top100, pools, agent, locked, rest: { wallets: Math.max((count ?? rows.length) - named.reduce((all, { wallets }) => all + wallets, 0), 0), share } };
+  const share = Math.max([...named, ...Object.values(others)].reduce((left, one) => left - one.share, 100), 0);
+  return { top10, top50, top100, ...others, rest: { wallets: Math.max((count ?? rows.length) - named.reduce((all, { wallets }) => all + wallets, 0), 0), share } };
 }
 
 /** Most of a year. A day farther away than that needs its year. */

@@ -1,9 +1,10 @@
 "use client";
 
-import { Drop, Fire, Lock, Robot } from "@phosphor-icons/react";
+import { Drop, Fire, Lock, Robot, Vault } from "@phosphor-icons/react";
 import { useState } from "react";
 import { part } from "@/lib/forensics/words";
-import { type Apart, lockSays, type Page, PARTS, type Spread } from "@/lib/holders-read";
+import { short } from "@/lib/format";
+import { APART, type Apart, lockSays, NAMELESS, type Page, PARTS, type Spread } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { dollars } from "@/lib/money";
 import { many } from "../parts";
@@ -16,18 +17,21 @@ const LOOK: Record<Name, { name: string; says: string; ink: string }> = {
   top50: { name: "11–50", says: "Places 11 to 50", ink: "#83161e" },
   top100: { name: "51–100", says: "Places 51 to 100", ink: "#531116" },
   rest: { name: "Others", says: "Everybody else", ink: "#2b2b2f" },
+  exchanges: { name: "Exchanges", says: "With exchanges and services", ink: hatched("#1c2038", "#262b4a") },
+  programs: { name: "Programs", says: "With programs", ink: hatched("#1e1e22", "#2a2a30") },
   pools: { name: "Pools", says: "In pools", ink: hatched("#17282b", "#1d3237") },
   agent: { name: "Mayhem agent", says: "With pump.fun's own agent, which trades along,", ink: hatched("#1d2a1e", "#253627") },
   locked: { name: "Locked", says: "Locked or burned", ink: hatched("#262229", "#322c37") },
 };
-const SIGN = { pool: Drop, lock: Lock, burn: Fire, agent: Robot };
+const SIGN = { pool: Drop, lock: Lock, burn: Fire, agent: Robot, exchange: Vault, program: Vault };
 
-/** The pools and the locks by their names, the largest first. Of a lock it counts as well until when it holds. */
+/** What belongs to no person, by its names and the largest first. Of a lock it counts as well until when it holds, and what has no name
+ *  stands there with its address. */
 function byName(apart: readonly Apart[], supply: number) {
   const now = Date.now();
   const sums = new Map<string, { kind: Apart["kind"]; name: string; says: string | null; share: number }>();
-  for (const { kind, name, coins, lock } of apart) {
-    const says = lock ? lockSays(lock, now) : null;
+  for (const { address, kind, name, coins, lock } of apart) {
+    const says = lock ? lockSays(lock, now) : NAMELESS.includes(name) ? short(address, 4) : null;
     const one = sums.get(`${name} ${says}`) ?? { kind, name, says, share: 0 };
     sums.set(`${name} ${says}`, { ...one, share: one.share + (coins / supply) * 100 });
   }
@@ -39,13 +43,15 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
   const [at, setAt] = useState<Name | null>(null);
   // Until the list has come nobody is not nobody yet.
   const count = page ? (page.count ?? market?.holders ?? null) : market?.holders || null;
-  const parts = page ? PARTS.filter((name) => page.spread[name].share >= 0.05) : [];
+  // An answer that the browser has kept may be older than one of them.
+  const parts = page ? PARTS.filter((name) => page.spread[name]?.share >= 0.05) : [];
+  const upTo = (n: number) => parts.slice(0, n).reduce((sum, name) => sum + page!.spread[name].share, 0);
   const atLeast = page?.count != null && !page.exact;
   return (
     <div className="flex h-[36px] items-center gap-x-4 px-3 max-md:h-auto max-md:flex-col max-md:items-stretch max-md:gap-y-1.5 max-md:py-2">
       {count !== null && (
         <p className="flex shrink-0 items-baseline gap-1.5">
-          <span className="text-[19px] font-semibold leading-none tabular-nums tracking-tight">{many(count)}{atLeast ? "+" : ""}</span>
+          <span className="text-[19px] font-semibold leading-none tabular-nums tracking-tight">{count.toLocaleString("en-US")}{atLeast ? "+" : ""}</span>
           <span className="text-[13px] text-white/60">{count === 1 && !atLeast ? "holder" : "holders"}</span>
           <Moved page={page} count={count} />
         </p>
@@ -72,7 +78,7 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
                     <span className="hidden font-semibold text-white @min-[42px]:inline">{part(share)}</span>
                   </span>
                 </button>
-                {at === name && <Says name={name} page={page} price={market?.price ?? null} right={i >= parts.length / 2} />}
+                {at === name && <Says name={name} page={page} price={market?.price ?? null} right={upTo(i) + share / 2 > upTo(parts.length) / 2} />}
               </div>
             );
           })}
@@ -84,7 +90,8 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
 /** What stands behind a part of the bar. */
 function Says({ name, page, price, right }: { name: Name; page: Page; price: number | null; right: boolean }) {
   const { wallets, share } = page.spread[name];
-  const apart = name === "pools" ? byName(page.apart.filter(({ kind }) => kind === "pool"), page.supply) : name === "locked" ? byName(page.apart.filter(({ kind }) => kind === "lock" || kind === "burn"), page.supply) : null;
+  const kinds: readonly string[] = (name in APART && name !== "agent" && APART[name as keyof typeof APART]) || [];
+  const apart = byName(page.apart.filter(({ kind }) => kinds.includes(kind)), page.supply);
   return (
     <div role="tooltip" className={`pointer-events-none absolute top-[calc(100%+6px)] z-30 w-max rounded-[7px] border border-white/15 bg-[#1a1a1d] px-3 py-2 text-[13px] leading-[20px] shadow-[0_10px_30px_rgb(0_0_0/0.6)] ${right ? "right-0" : "left-0"}`}>
       <p className="text-white/65">
@@ -92,7 +99,7 @@ function Says({ name, page, price, right }: { name: Name; page: Page; price: num
         {price !== null && <> worth <b className="font-semibold tabular-nums text-white">{dollars((share / 100) * page.supply * price)}</b></>}
         {name === "rest" && wallets > 0 && <>, {many(wallets)} wallets</>}
       </p>
-      {apart?.map(({ kind, name, says, share }) => {
+      {apart.map(({ kind, name, says, share }) => {
         const Sign = SIGN[kind];
         return (
           <p key={`${name} ${says}`} className="flex items-center gap-1.5 text-white/85">

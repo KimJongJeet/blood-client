@@ -10,7 +10,7 @@ import { isGone, line, part, tell } from "@/lib/forensics/words";
 import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import { useHolder } from "@/lib/holders";
-import { dayOf, type Row, soldAll } from "@/lib/holders-read";
+import { dayOf, type Row, SERVES, soldAll, strangersOf } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
 import { summarizeWalletTerminals, type WalletTerminalSummary } from "@/lib/trade-origin";
@@ -76,17 +76,23 @@ export function WalletCard({ shown, mint, market, sol, trades, myWallet, node, c
 
   const isAgent = address === MAYHEM_AGENT;
   const isDrawn = picture?.bubbles.some((one) => one.address === address) ?? false;
+  const place = strangersOf(picture?.places ?? []).find((one) => one.address === address);
+  // What goes through it are the trades of others.
+  const stranger = isAgent ? null : (place?.kind ?? (row?.kind === "vault" ? "program" : null));
+  const name = isAgent ? MAYHEM_NAME : (place?.name ?? row?.name ?? null);
   return (
     <>
-      <Top {...{ address, roles, inDollars, onMoney }} name={isAgent ? MAYHEM_NAME : (row?.name ?? null)} trades={row?.did ? (row.did.buys ?? 0) + (row.did.sells ?? 0) : null} />
+      <Top {...{ address, name, inDollars, onMoney }} roles={stranger ? roles.filter(({ id }) => id === "you" || id === "dev") : roles} trades={row?.did && !stranger ? (row.did.buys ?? 0) + (row.did.sells ?? 0) : null} />
       {isAgent ? (
         <p className="flex items-center gap-2 border-b border-white/10 px-3 py-2 text-pretty text-white/70"><MayhemMark size={18} className="shrink-0" />pump.fun's own agent, which trades along in every coin that was made in Mayhem Mode.</p>
+      ) : stranger ? (
+        <p className="border-b border-white/10 px-3 py-2 text-pretty text-white/70">{SERVES[stranger]}</p>
       ) : (
         <Ties {...{ group, reason, roles, through, now }} from={fromOf(row, node)} isKnown={isDrawn} onMap={act(onMap)} />
       )}
-      <Numbers {...{ row, sol, now, inDollars, supply }} price={market?.price ?? null} trades={its} waits={one === undefined} since={one && !one.whole ? one.since : null} />
-      <Last {...{ sol, now, inDollars, supply }} trades={its} waits={listed === null} />
-      <Doings address={address} name={row?.name ?? null} sol={row?.sol ?? null} onXRay={act(openWalletXRay)} onPick={act(onPick)} onMap={isDrawn ? act(onMap) : null} />
+      <Numbers {...{ row, sol, now, inDollars, supply }} price={market?.price ?? null} trades={its} waits={one === undefined} since={one && !one.whole ? one.since : null} servesOthers={stranger !== null} />
+      {!stranger && <Last {...{ sol, now, inDollars, supply }} trades={its} waits={listed === null} />}
+      <Doings address={address} name={name} sol={row?.sol ?? null} onXRay={act(openWalletXRay)} onPick={act(onPick)} onMap={isDrawn ? act(onMap) : null} />
     </>
   );
 }
@@ -230,8 +236,8 @@ function Money({ of, inDollars, more = "", signed = false }: { of: Sum | null; i
   return inDollars ? <>{sign}{dollars(n)}{more}</> : <span className="inline-flex items-center gap-1"><SolMark size={11} monochrome className="opacity-60" />{sign}{sols(n)}{more}</span>;
 }
 
-/** What it bought, sold and made of it, and what is left. */
-function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars }: { row: Row | null; trades: Trade[]; price: number | null; sol: number | null; supply: number | null; since: number | null; waits: boolean; now: number; inDollars: boolean }) {
+/** What it bought, sold and made of it, and what is left. Of an address that serves others only what lies there. */
+function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars, servesOthers }: { row: Row | null; trades: Trade[]; price: number | null; sol: number | null; supply: number | null; since: number | null; waits: boolean; now: number; inDollars: boolean; servesOthers: boolean }) {
   const all = useMemo(() => (row && supply ? figuresOf({ row, trades, price, solUsd: sol, supply }) : null), [row, trades, price, sol, supply]);
   const did = row?.did ?? null;
   const more = did?.part ? "+" : "";
@@ -239,7 +245,12 @@ function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars
   const dark = since === null ? undefined : `Our books begin on ${dayOf(since)}`;
   const { profit = null } = all ?? {};
   const out = did?.sold && did.got && supply ? (did.got / did.sold) * supply : null;
-  const cells: Cell[] = [
+  const its: Cell[] = [
+    { name: "Holds", value: all && part(all.share) },
+    { name: "Worth", value: all && <Money of={all.worth} inDollars={inDollars} /> },
+    { name: "Coins", value: row && amount(row.coins) },
+  ];
+  const cells: Cell[] = servesOthers ? its : [
     did?.received && !did.buys
       ? { name: "Received", value: amount(did.received), below: "without buying" }
       : { name: "Bought", value: did?.buys || (did && !did.part) ? <Money of={all?.bought ?? null} inDollars={inDollars} more={more} /> : null, below: did?.buys ? times(did.buys, "buy", did.part) : undefined, says: lacks ?? dark },
@@ -255,7 +266,7 @@ function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars
         <div key={name} title={says} className="min-w-0 bg-[#101012] px-3 py-[7px]">
           <dt className="truncate text-white/50">{name}</dt>
           <dd className={`truncate text-[15px] font-semibold leading-[20px] tabular-nums ${value ? tone : "text-white/35"}`}>{waits ? <span className="mt-[4px] block h-[12px] w-3/4 animate-pulse bg-white/[0.08] motion-reduce:animate-none" /> : (value ?? "-")}</dd>
-          <dd className="truncate tabular-nums text-white/55">{(!waits && value && below) || "\u00a0"}</dd>
+          {!servesOthers && <dd className="truncate tabular-nums text-white/55">{(!waits && value && below) || "\u00a0"}</dd>}
           {bar != null && !waits && <dd aria-hidden className="mt-1 h-[3px] bg-white/10"><span className="block h-full bg-blood" style={{ width: `${bar * 100}%` }} /></dd>}
         </div>
       ))}

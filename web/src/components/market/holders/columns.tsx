@@ -51,6 +51,7 @@ export const WALLET: Column = {
     return (
     <>
       <span className={`block truncate ${name ? "font-semibold" : "font-mono text-[13.5px] tracking-tight"}`}>{name ?? short(address, 4)}</span>
+      {name && !marks.length && <span className="block truncate font-mono tracking-tight text-white/50">{short(address, 4)}</span>}
       {marks.length > 0 && (
         <span className="@container block text-white/60">
           <span className="flex h-[16px] items-center gap-2">

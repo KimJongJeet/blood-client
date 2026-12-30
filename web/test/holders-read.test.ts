@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MAYHEM_AGENT } from "../src/lib/forensics/known.ts";
+import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
 import { allOf, type Booked, caughtUp, type Did, found, fromMap, type Held, lockSays, matched, type One, type Owner, type Page, profitOf, readFirst, readHeld, readLine, readMarks, readOldPages, readPosition, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
 import { site } from "./site.ts";
 
@@ -118,11 +119,41 @@ test("the map's holders stand in the list until it has come, without what is not
   const bubble = (address: string, held: number | null, group: string | null = null) => ({ address, held, group }) as Parameters<typeof fromMap>[0]["bubbles"][number];
   const group = { id: "1", name: "Group 1", colour: "#3b82f6", proven: true, wallets: [B, C] } as Parameters<typeof fromMap>[0]["groups"][number];
   const rows = fromMap({ bubbles: [bubble(A, 0.5), bubble(B, 4, "1"), bubble(C, 0, "1"), bubble(FROM, null)], places: [{ address: POOL, kind: "exchange", name: "Kraken", share: 2 }, { address: TX.slice(0, 44), kind: "pool", name: "PumpSwap", share: 9 }], groups: [group], maker: A, supply: SUPPLY });
-  assert.deepEqual(rows.map(({ address, place, coins, name, marks, tied, did }) => [address, place, coins, name, marks, tied?.name, did]), [
-    [B, 1, 40_000, null, ["bundled", "linked", "whale"], "Group 1", null],
-    [POOL, 2, 20_000, "Kraken", ["whale"], undefined, null],
-    [A, 3, 5_000, null, ["dev"], undefined, null],
+  // An exchange is among them, but it is nobody's place.
+  assert.deepEqual(rows.map(({ address, place, kind, coins, name, marks, tied, did }) => [address, place, kind, coins, name, marks, tied?.name, did]), [
+    [B, 1, "wallet", 40_000, null, ["bundled", "linked", "whale"], "Group 1", null],
+    [POOL, null, "vault", 20_000, "Kraken", [], undefined, null],
+    [A, 2, "wallet", 5_000, null, ["dev"], undefined, null],
   ]);
+});
+
+test("an exchange and a program hold the coins of others: they have a name and no place, and what goes through them is no trade of theirs", async () => {
+  const MINT = "DrC3PH4es5G8yDqyMeds9VV6x7qnvfZaZVEYSDp6pump";
+  const NOW = Math.floor(Date.now() / 1000);
+  const [BINANCE] = [...KNOWN_FUNDERS].find(([, { kind }]) => kind === "cex")!;
+  // Nobody can have a key to this one, because it is not on the curve.
+  const TILL = "FSUXyUKbTJ4A5Ccz5M6Uo4J2myc3RsDKTPU9vZwyeXru";
+  const holder = (owner: string, coins: number, kind: string, rank: number | null) => ({ owner, amount: String(coins), rank, lamports: 5e9, program: "11111111111111111111111111111111", wallet: kind === "wallet", kind, name: null });
+  const holders = [holder(TILL, 300_000, "program", 1), holder(POOL, 200_000, "pool", null), holder(BINANCE, 100_000, "wallet", 2), holder(A, 50_000, "wallet", 3), holder(B, 7_500, "wallet", 4)];
+  const { load } = site({
+    [`/state/holders/${MINT}`]: () => ({ mint: MINT, slot: 487_900_000, complete: true, decimals: 0, supply: String(SUPPLY), holderCount: 4, holders, next: null }),
+    "/state/accounts": (body) => ({ slot: 5, exactSlot: 5, accounts: body.split("\n").filter(Boolean).map(() => ({ account: null, known: true, sure: true, slot: 5, stale: false })) }),
+    [`/market/holders/${MINT}`]: () => ({ whole: 0, at: NOW, known: NOW, knownSlot: 487_900_250, supply: SUPPLY, price: 2, wallets: [[A, 0, 50_000, 30, 0, 50_000, 0, 2, 0, 0], [TILL, 0, 300_000, 900, 800, 700_000, 400_000, 90, 80, 0], [BINANCE, 0, 100_000, 5, 5, 5, 5, 1, 1, 0]] }),
+    [`/market/traders/${MINT}`]: () => ({ whole: 0, at: NOW, supply: SUPPLY, price: 2, wallets: [[TILL, 0, 300_000, 900, 800, 700_000, 400_000, 90, 80, 0], [A, 0, 50_000, 30, 0, 50_000, 0, 2, 0, 0], [BINANCE, 0, 100_000, 5, 5, 5, 5, 1, 1, 0]] }),
+  });
+  const { readPage } = await load<{ readPage: (mint: string, view: View, from: number) => Promise<Page | null> }>("lib/holders-page.ts");
+  const list = await readPage(MINT, { who: "holders", sort: "share", up: false, only: null, find: "" }, 0);
+  assert.deepEqual(list?.rows.map(({ address, place, kind, name, marks, did }) => [address, place, kind, name, marks, did?.buys]), [
+    [TILL, null, "vault", "Program", [], undefined],
+    [BINANCE, null, "vault", "Binance", [], undefined],
+    [A, 1, "wallet", null, ["whale"], 2],
+    [B, 2, "wallet", null, [], undefined],
+  ]);
+  const { top10, exchanges, programs, pools, rest } = list!.spread;
+  assert.deepEqual([list?.count, top10, exchanges, programs, pools, rest.wallets], [4, { wallets: 2, share: 5.75 }, { wallets: 1, share: 10 }, { wallets: 1, share: 30 }, { wallets: 1, share: 20 }, 0]);
+  assert.deepEqual([list?.marks.whale, list?.apart.map(({ kind, name }) => [kind, name])], [{ wallets: 1, share: 5 }, [["program", "Program"], ["pool", "Pool"], ["exchange", "Binance"]]]);
+  const traders = await readPage(MINT, { who: "traders", sort: "profit", up: false, only: null, find: "" }, 0);
+  assert.deepEqual(traders?.rows.map(({ address, place }) => [address, place]), [[A, 1]]);
 });
 
 test("what the engine does not know of a wallet stays unknown and never becomes a zero", () => {
@@ -208,10 +239,10 @@ test("the first buyers stand in the order in which they came, whatever they stil
   const NOW = Math.floor(Date.now() / 1000);
   const trade = (n: number, at: number, buy: number, wallet: string) => [n, TX, NOW - 60 + at, buy, 5, 1, 9, 0.5, wallet, 0];
   const tape = [trade(3, 12, 1, B), trade(2, 1, 0, A), trade(1, 1, 1, C), trade(0, 0, 1, A)];
-  const { came, did } = readFirst([{ trades: tape }, { trades: [trade(100, 40, 1, FROM)] }, null]);
+  const { came, did } = readFirst([{ whole: 1, trades: tape }, { whole: 1, trades: [trade(100, 40, 1, FROM)] }, null]);
   assert.deepEqual([...came], [[A, { slots: null, ms: 0, turn: 1 }], [C, { slots: null, ms: 1_000, turn: 2 }], [B, { slots: null, ms: 12_000, turn: 3 }], [FROM, { slots: null, ms: 40_000, turn: 4 }]]);
-  // It does not begin with the first trade, so nobody knows who was before them.
-  assert.deepEqual(readFirst([{ trades: tape.slice(0, 3) }]), { came: new Map(), did: new Map() });
+  // It does not begin with the first trade, or only with the first that the engine has seen, so nobody knows who was before them.
+  for (const page of [{ whole: 1, trades: tape.slice(0, 3) }, { whole: 0, trades: tape }]) assert.deepEqual(readFirst([page]), { came: new Map(), did: new Map() });
   // What they did afterwards is on other pages, so these are the least sums.
   const { buys, sells, paid, got, bought, holds, part, first } = did.get(A)!;
   assert.deepEqual([buys, sells, paid, got, bought, holds, part, first], [1, 1, 5, 5, 9, 0, true, (NOW - 60) * 1000]);
@@ -230,7 +261,7 @@ test("the first buyers stand in the order in which they came, whatever they stil
     [`/market/traders/${MINT}`]: () => ({ whole: 1, at: NOW, supply: SUPPLY, price: 2, wallets: [[A, 0, 0, 5, 9, 50, 50, 1, 1, 1]] }),
     // The page about forensics knows the slot of two of them. One was in the first block, and so was the one before it.
     [`/market/forensics/${MINT}`]: () => ({ whole: 1, at: NOW, known: NOW, knownSlot: 487_900_250, birthSlot: 487_900_000, maker: A, wallets: [[C, 0, 487_900_000, 1, 1, 0], [B, 60, 487_900_062, 2, 0, 0]], funders: [], transfers: [] }),
-    [`/market/trades/${MINT}/100`]: () => ({ trades: tape }),
+    [`/market/trades/${MINT}/100`]: () => ({ whole: 1, trades: tape }),
     [`/market/of/${MINT}`]: () => ({ at: NOW, since: 1, rows: [[MINT, "New", "NEW", NOW - 60]] }),
   });
   const { readPage } = await load<{ readPage: (mint: string, view: View, from: number) => Promise<Page | null> }>("lib/holders-page.ts");
@@ -300,8 +331,8 @@ test("in an older coin a profit is told if all that somebody has was bought sinc
 
 test("the spread counts people from the largest down, and pools and locks apart", () => {
   const rows = Array.from({ length: 120 }, (_, i) => ({ coins: i < 10 ? 20_000 : 1_000 }));
-  const spread = spreadOf(rows, [{ address: POOL, kind: "pool", name: "PumpSwap", coins: 100_000 }, { address: C, kind: "burn", name: "Burned", coins: 50_000 }, { address: MAYHEM_AGENT, kind: "agent", name: "Mayhem agent", coins: 20_000 }], SUPPLY, 5_000);
-  assert.deepEqual(Object.fromEntries(Object.entries(spread).map(([name, { wallets, share }]) => [name, [wallets, Math.round(share * 10) / 10]])), { top10: [10, 20], top50: [40, 4], top100: [50, 5], rest: [4_900, 54], pools: [1, 10], agent: [1, 2], locked: [1, 5] });
+  const spread = spreadOf(rows, [{ address: POOL, kind: "pool", name: "PumpSwap", coins: 100_000 }, { address: C, kind: "burn", name: "Burned", coins: 50_000 }, { address: MAYHEM_AGENT, kind: "agent", name: "Mayhem agent", coins: 20_000 }, { address: A, kind: "exchange", name: "Kraken", coins: 30_000 }, { address: B, kind: "program", name: "Program", coins: 10_000 }], SUPPLY, 5_000);
+  assert.deepEqual(Object.fromEntries(Object.entries(spread).map(([name, { wallets, share }]) => [name, [wallets, Math.round(share * 10) / 10]])), { top10: [10, 20], top50: [40, 4], top100: [50, 5], rest: [4_900, 50], exchanges: [1, 3], programs: [1, 1], pools: [1, 10], agent: [1, 2], locked: [1, 5] });
 });
 
 test("a list goes in every order, and what nobody knows stands at its end", () => {

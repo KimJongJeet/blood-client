@@ -112,7 +112,7 @@ function onRead(tell: () => void) {
  *  different things. */
 function newest(mint: string, row: Row, slot: number): Row {
   const one = alone.get(aloneAt(mint, row.address));
-  return one?.row && one.slot > slot ? { ...row, coins: one.row.coins, sol: one.row.sol, did: one.row.did } : row;
+  return one?.row && one.slot > slot ? { ...row, coins: one.row.coins, sol: one.row.sol, did: row.kind === "vault" ? row.did : one.row.did } : row;
 }
 /** What one wallet has and did with the coin, wherever somebody meets it. What the list knows of it stands until it is read alone. */
 export function useHolder(mint: string, wallet: string): One | null | undefined {

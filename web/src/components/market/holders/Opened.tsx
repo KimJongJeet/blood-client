@@ -8,7 +8,7 @@ import { usePicture } from "@/lib/forensics/use";
 import { isGone, part, tell, why } from "@/lib/forensics/words";
 import { short } from "@/lib/format";
 import { useAbout } from "@/lib/holders";
-import { type About, profitOf, type Row } from "@/lib/holders-read";
+import { type About, profitOf, type Row, SERVES, strangersOf } from "@/lib/holders-read";
 import { age, amount, dollars } from "@/lib/money";
 import { polled } from "@/lib/polled";
 import { type Trade, useTradesOf } from "@/lib/trades";
@@ -26,6 +26,8 @@ export function Opened({ mint, row, facts, made, shown, onPick, onMap, onRow }: 
   const [listed, told] = [useTradesOf(mint, row.address), useAbout(mint, row.address)];
   const [trades, about] = [listed ?? (late ? NONE : null), told ?? (late ? NOTHING : null)];
   const [hot, setHot] = useState<string | null>(null);
+  const { picture } = usePicture(mint);
+  const stranger = row.kind === "vault" ? (strangersOf(picture?.places ?? []).find((one) => one.address === row.address)?.kind ?? "program") : null;
   // A coin that is traded a lot has more trades than anybody lists. Those of a wallet that came early are not among them then.
   const older = trades ? Math.max((row.did?.buys ?? 0) + (row.did?.sells ?? 0) - trades.length, 0) : 0;
 
@@ -40,12 +42,18 @@ export function Opened({ mint, row, facts, made, shown, onPick, onMap, onRow }: 
   return (
     <div ref={place} className="border-t border-white/[0.06] px-3 pb-3 pt-2 text-[13px]">
       <div className="flex items-start gap-4 max-md:flex-col max-md:gap-2">
-        <Numbers {...{ row, facts, trades, shown }} />
+        <Numbers {...{ row, facts, shown }} trades={stranger ? null : trades} />
         <Tools address={row.address} onPick={onPick} onMap={row.tied && onMap ? onMap : undefined} />
       </div>
       <div className="mt-1.5 grid gap-x-6 gap-y-4 @min-[700px]:flex">
-        <Course {...{ mint, row, facts, made, older, late, hot }} trades={trades ?? (soon ? NONE : null)} onHot={setHot} />
-        {(listed || !late) && <Last {...{ trades, older, facts, hot }} first={row.did?.tx ?? null} onHot={setHot} onAll={() => onPick(row.address)} />}
+        {stranger ? (
+          <p className="min-w-0 max-w-[460px] flex-[2_1_0] text-pretty text-[14px] leading-[20px] text-white/75">{SERVES[stranger]}</p>
+        ) : (
+          <>
+            <Course {...{ mint, row, facts, made, older, late, hot }} trades={trades ?? (soon ? NONE : null)} onHot={setHot} />
+            {(listed || !late) && <Last {...{ trades, older, facts, hot }} first={row.did?.tx ?? null} onHot={setHot} onAll={() => onPick(row.address)} />}
+          </>
+        )}
         <Ties {...{ mint, row, about, facts, onRow }} />
       </div>
     </div>
