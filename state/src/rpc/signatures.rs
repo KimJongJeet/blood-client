@@ -105,7 +105,7 @@ fn confirmation_status(slot: u64, finalized: u64) -> &'static str {
 }
 
 /// The transaction, if its block is part of the chain.
-fn on_chain(db: &StateDb, signature: &[u8; 64]) -> Result<Option<StoredTx>> {
+pub(super) fn on_chain(db: &StateDb, signature: &[u8; 64]) -> Result<Option<StoredTx>> {
     match db.get_tx(signature)? {
         Some(tx) if db.chain_block(tx.slot)?.is_some() => Ok(Some(tx)),
         _ => Ok(None),
