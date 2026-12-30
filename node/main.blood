@@ -31,6 +31,9 @@ priv const GOSSIP_SLICE_MAX: u64 = 8
 /// TCP accept queue depth for the HTTP/WebSocket/pipe listener behind a reverse proxy.
 priv const LISTEN_BACKLOG: i32 = 1024
 
+/// The state server sends the leader schedule within two seconds. If it is away, we begin without.
+priv const SCHEDULE_WAIT_NS: u64 = 15 * SECOND_NS
+
 /// Nobody guesses a SEND_KEY of this many letters.
 priv const WORD_MIN: u64 = 32
 
@@ -370,6 +373,8 @@ priv fn run(stop: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.
     // Most leaders stand behind a builder's door, which shows a key of its own. Solana's own client asks for no more either.
     let sender = Courier.new(key_of(std.sys.Random.bytes(32)?), .Door, std.bytes.of_str(word))
     let l = Ledger.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), welcome.shred_version, move sender)
+    // Whoever may hand in a schedule has the word, too. Without one nobody can, and there is nothing to wait for.
+    if word.len() > 0 { l.wait_for_schedule(SCHEDULE_WAIT_NS) }
     l.tap.keep_max = u64_setting("TAP_KEEP_MB", 1024)? * 1_048_576
 
     let verify_pool = VerifyPool.start(verify_workers)

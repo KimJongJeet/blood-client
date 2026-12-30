@@ -10,7 +10,8 @@ namespace bloodclient
 @derive(Copy, Eq, Show)
 pub enum Phase { Filling, Checking, Passed, Loose, Refused }
 
-/// The first set of a block whose leader we do not know yet, as one helper showed it to us.
+/// The first set of a block, as one helper showed it to us: of one whose leader we do not know yet, or of one that the leader in
+/// the schedule did not sign.
 @derive(Copy)
 priv struct Claim {
     from: std.sys.SocketAddr
@@ -20,13 +21,14 @@ priv struct Claim {
 
 /// A block on its way. `due` says for each shred when the answer to our last question is overdue, 0 if we
 /// did not ask yet. `moved_ns` is when something new came in, `probed_ns` when we last asked how far the
-/// block goes, and `skipped` says that a later block is built on an earlier one.
+/// block goes, and `skipped` says that a later block is built on an earlier one. `scheduled` says that the
+/// leader is the one of the schedule, and `doubted` that a helper showed us a shred of somebody else.
 pub struct Work {
     phase: Phase
     block: Block
     leader: Option<Badge>
     scheduled: bool
-    priv schedule_missed: Option<[u8; 32]>
+    priv doubted: bool
     claims: Vec<Claim>
     born_ns: u64
     moved_ns: u64
@@ -54,11 +56,13 @@ pub struct Work {
     verify_failed: bool
 }
 
-/// Four slots in a row belong to one leader. It has no badge when nobody we know signed them.
+/// Four slots in a row belong to one leader. It has no badge when nobody we know signed them. `instead_of` is
+/// the leader that the schedule named, if our helpers proved it wrong.
 priv struct Turn {
     number: u64
     key: [u8; 32]
     badge: Option<Badge>
+    instead_of: Option<[u8; 32]>
 }
 
 /// The search for the node that signed `root`. The likeliest suspects are last. Turn 0 is no search.
@@ -95,7 +99,8 @@ pub struct Past {
 /// tell since when no block was left out. While `scouting` we read one old block, whose time tells where the
 /// newest ones are, and we are `rooted` once the first block after a landing gave the next one its start.
 /// `mark` is the slot of the last block we read and the time it was made. `lost_from` is the slot a long
-/// silence began with, 0 if there was none since we landed.
+/// silence began with, 0 if there was none since we landed. `wait_ns` is how long we wait for the first
+/// schedule after a start, and `ready_ns` when we began to.
 pub struct Ledger {
     outbox: Vec<Letter>
     helpers: Helpers
@@ -120,6 +125,8 @@ pub struct Ledger {
     rooted: bool
     mark: (u64, u64)
     lost_from: u64
+    wait_ns: u64
+    ready_ns: u64
     passed: u64
     refused: u64
     missed: u64
@@ -221,7 +228,7 @@ priv fn Work.new(slot: u64, now: Now) -> Work {
         block: Block.new(slot, [0; 32])
         leader: .None
         scheduled: false
-        schedule_missed: .None
+        doubted: false
         claims: []
         born_ns: now.ns
         moved_ns: now.ns
@@ -276,6 +283,8 @@ pub fn Ledger.new(seed: u64, version: u16, move courier: Courier) -> Ledger {
         rooted: false
         mark: (0, 0)
         lost_from: 0
+        wait_ns: 0
+        ready_ns: 0
         passed: 0
         refused: 0
         missed: 0
@@ -428,20 +437,25 @@ pub fn Ledger.current_turn(l: Ledger) -> u64 {
     l.active_slot() / TURN
 }
 
+/// The leader that the schedule names for a turn, unless our helpers proved it wrong there.
+priv fn Ledger.scheduled_key(l: Ledger, turn: u64) -> Option<[u8; 32]> {
+    let st = l.schedule.leader_for_turn(turn)?
+    for seen in l.turns {
+        if seen.number == turn && seen.instead_of == .Some(st.key) { return .None }
+    }
+    .Some(st.key)
+}
+
 /// Resolves the leader pubkey for `turn`: prefers an authenticated/scheduled slot in `lane`,
-/// then the authoritative schedule (unless audit-missed on an active slot), then observed `turns`.
+/// then the authoritative schedule (unless our helpers overruled it for this turn), then observed `turns`.
 priv fn Ledger.active_leader_key(l: Ledger, turn: u64) -> Option<[u8; 32]> {
     if turn == 0 { return .None }
     let zero: [u8; 32] = [0; 32]
-    let missed_key: Option<[u8; 32]> = .None
     for w in l.lane {
         if w.block.slot / TURN != turn { continue }
         if w.leader is .Some(_) && w.block.maker != zero { return .Some(w.block.maker) }
-        if w.schedule_missed is .Some(mk) { missed_key = .Some(mk) }
     }
-    if l.schedule.leader_for_turn(turn) is .Some(st) {
-        if missed_key != .Some(st.key) { return .Some(st.key) }
-    }
+    if l.scheduled_key(turn) is .Some(key) { return .Some(key) }
     for seen in l.turns {
         if seen.number == turn && seen.badge is .Some(_) && seen.key != zero { return .Some(seen.key) }
     }
@@ -459,24 +473,40 @@ priv fn Ledger.sync_active_leader(mut l: Ledger) {
     l.courier.sync_upcoming(cur_turn, l.schedule.upcoming(cur_turn, UPCOMING_MAX))
 }
 
-/// Upgrades any unlabelled filling work in the lane once a matching schedule entry is available,
-/// then pushes the active leader and upcoming scheduled look-ahead window to the courier.
-pub fn Ledger.sync_schedule(mut l: Ledger) {
+/// Gives every filling slot in the lane the leader that the schedule names. One that we found ourselves gives way to
+/// it, and what came in under that name is thrown away. Then pushes the active leader and upcoming scheduled
+/// look-ahead window to the courier.
+pub fn Ledger.sync_schedule(mut l: Ledger, now: Now) {
     for i in 0..l.lane.len() {
-        if l.lane[i].phase != .Filling || l.lane[i].leader is .Some(_) { continue }
-        let turn = l.lane[i].block.slot / TURN
-        let .Some(st) = l.schedule.leader_for_turn(turn) else { continue }
-        if l.lane[i].schedule_missed == .Some(st.key) { continue }
-        l.lane[i].block.maker = st.key
+        if l.lane[i].phase != .Filling { continue }
+        let slot = l.lane[i].block.slot
+        let .Some(key) = l.scheduled_key(slot / TURN) else { continue }
+        if l.lane[i].leader is .Some(_) {
+            if l.lane[i].block.maker == key { l.lane[i].scheduled = true; continue }
+            if l.lane[i].block.size() > 0 { l.tap.emit_slot_abort(slot, l.lane[i].block.parent, TAP_ABORT_ORPHANED) }
+            l.lane[i] = Work.new(slot, now)
+        }
+        l.lane[i].block.maker = key
         l.lane[i].scheduled = true
-        l.lane[i].leader = .Some(Badge { id: 0, name: base58(st.key), client: 65535 })
+        l.lane[i].leader = .Some(Badge { id: 0, name: base58(key), client: 65535 })
         l.lane[i].claims.clear()
         l.lane[i].probed_ns = 0
         l.schedule.hits += 1
-        l.physics.set_leader(l.lane[i].block.slot, st.key)
-        if l.hunt.turn == turn { l.hunt.turn = 0 }
+        l.physics.set_leader(slot, key)
+        if l.hunt.turn == slot / TURN { l.hunt.turn = 0 }
     }
     l.sync_active_leader()
+}
+
+/// Makes the lane wait up to `wait_ns` for the first schedule after a start.
+pub fn Ledger.wait_for_schedule(mut l: Ledger, wait_ns: u64) { l.wait_ns = wait_ns }
+
+/// Whether the first schedule may still come. Without one, three helpers together could tell us who leads. But whoever sends it
+/// may be gone, and then we go on without.
+priv fn Ledger.is_waiting(mut l: Ledger, now: Now) -> bool {
+    if l.schedule.updates > 0 { return false }
+    if l.ready_ns == 0 { l.ready_ns = now.ns }
+    now.ns - l.ready_ns < l.wait_ns
 }
 
 /// Enriches placeholder badges on scheduled slots once their leader appears in the gossip roster.
@@ -516,8 +546,8 @@ pub fn Ledger.tick(mut l: Ledger, me: Identity, roster: Roster, now: Now) {
     }
     if l.lane.is_empty() {
         let slot = roster.slot()
-        if slot == 0 || !l.helpers.ready() {
-            l.sync_schedule()
+        if slot == 0 || !l.helpers.ready() || l.is_waiting(now) {
+            l.sync_schedule(now)
             return
         }
         l.scouting = true
@@ -527,7 +557,7 @@ pub fn Ledger.tick(mut l: Ledger, me: Identity, roster: Roster, now: Now) {
     l.settle(now)
     if l.lane.len() >= LANE_MAX { l.land(now) }
     l.open_more(now)
-    l.sync_schedule()
+    l.sync_schedule(now)
     l.resolve_scheduled_badges(roster)
     l.find_heir()
 }
@@ -618,11 +648,12 @@ pub fn Ledger.on_tvu_packet(mut l: Ledger, from: std.sys.SocketAddr, packet: [u8
     if variant == 0x96 || variant == 0xb6 {
         let index = std.bytes.load_u32_le(packet, 73).to_u64()
         if l.place(slot) is .Some(i) {
-            if l.lane[i].phase != .Filling {
+            // Turbine is open to everybody, so what comes from there never tells us who leads.
+            if l.lane[i].phase != .Filling || l.lane[i].leader is .None {
                 l.tvu_prefilter_drops += 1
                 return false
             }
-            if l.lane[i].leader is .Some(_) && index < l.lane[i].block.size() && l.lane[i].block.has(index) {
+            if index < l.lane[i].block.size() && l.lane[i].block.has(index) {
                 l.tvu_prefilter_drops += 1
                 return false
             }
@@ -752,7 +783,7 @@ priv fn Ledger.ingest_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, b
         (idx, false)
     }
     if s.version != l.version || l.lane[i].phase != .Filling { return false }
-    if l.lane[i].leader is .None { return l.lane[i].on_claim(from, s, bytes) }
+    if l.lane[i].leader is .None { return !is_turbine && l.lane[i].on_claim(from, s, bytes) }
     let set = s.index / SET_SIZE
     let prev_size = l.lane[i].block.size()
     let prev_ended = l.lane[i].block.ended
@@ -764,19 +795,12 @@ priv fn Ledger.ingest_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, b
     let recovered = l.lane[i].block.fec_recovered - prev_rec
     match taken {
         .Wrong => {
-            if l.lane[i].scheduled && l.lane[i].block.size() == 0 {
-                if l.schedule.strict {
-                    l.schedule.strict_rejects += 1
-                    return false
-                }
-                l.schedule.misses += 1
-                l.lane[i].schedule_missed = .Some(l.lane[i].block.maker)
-                l.lane[i].scheduled = false
-                l.lane[i].leader = .None
-                l.lane[i].block.maker = [0; 32]
-                l.lane[i].probed_ns = 0
-                l.physics.set_leader(s.slot, [0; 32])
-                return l.lane[i].on_claim(from, s, bytes)
+            if !l.lane[i].scheduled || l.lane[i].block.size() > 0 { return false }
+            if l.schedule.holds() { l.schedule.strict_rejects += 1 } else { l.schedule.misses += 1 }
+            // It is thrown away and the leader stays. Only helpers that we asked may speak against the schedule, see `outvoted`.
+            if !is_turbine {
+                l.lane[i].doubted = true
+                let _ = l.lane[i].on_claim(from, s, bytes)
             }
             return false
         },
@@ -806,6 +830,7 @@ priv fn Ledger.ingest_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, b
 }
 
 priv fn Ledger.after_shred_progress(mut l: Ledger, i: u64, prev_size: u64, ended_now: bool, now: Now) {
+    if l.lane[i].scheduled { l.schedule.weigh(l.lane[i].block.slot / TURN, true) }
     // Advance contiguous complete Merkle-chained set prefix count.
     let total_sets = l.lane[i].block.have.len()
     let contig = l.lane[i].contiguous_sets
@@ -1072,10 +1097,10 @@ priv fn Work.agreed(w: Work) -> Option<Claim> {
 fn Ledger.open(mut l: Ledger, slot: u64, now: Now) {
     let work = Work.new(slot, now)
     let turn = slot / TURN
-    if l.schedule.leader_for_turn(turn) is .Some(st) {
-        work.block.maker = st.key
+    if l.scheduled_key(turn) is .Some(key) {
+        work.block.maker = key
         work.scheduled = true
-        work.leader = .Some(Badge { id: 0, name: base58(st.key), client: 65535 })
+        work.leader = .Some(Badge { id: 0, name: base58(key), client: 65535 })
         l.schedule.hits += 1
     } else {
         for seen in l.turns {
@@ -1113,6 +1138,20 @@ priv fn Ledger.is_lost(l: Ledger, slot: u64) -> bool {
     false
 }
 
+/// Whether our helpers may take the leader of slot `i` away that the schedule names: never one that signed anything in this turn, and
+/// only once. Where the schedule is an estimate one turn is enough, a strict one has to be wrong several times in a row. The block that
+/// we look for the newest one with goes nowhere.
+priv fn Ledger.outvoted(mut l: Ledger, i: u64) -> bool {
+    let turn = l.lane[i].block.slot / TURN
+    for w in l.lane {
+        if w.block.slot / TURN == turn && w.scheduled && w.block.size() > 0 { return false }
+    }
+    for seen in l.turns { if seen.number == turn { return false } }
+    if l.scouting { return true }
+    l.schedule.weigh(turn, false)
+    !l.schedule.holds()
+}
+
 /// Lists what to ask for: first how far the newest blocks go, then what is missing, from the oldest block
 /// on and no more than there is room for on the road.
 priv fn Ledger.plan(mut l: Ledger, roster: Roster, now: Now) {
@@ -1146,11 +1185,11 @@ priv fn Ledger.plan(mut l: Ledger, roster: Roster, now: Now) {
     }
 }
 
-/// Asks how far block `i` goes, or for its first shreds as long as nobody knows who makes it.
+/// Asks how far block `i` goes, or for its first shreds as long as nobody knows for sure who makes it.
 priv fn Ledger.probe(mut l: Ledger, i: u64, roster: Roster, now: Now) {
     let slot = l.lane[i].block.slot
     if l.is_lost(slot) { return }
-    if l.lane[i].leader is .None && l.lane[i].agreed() is .Some(claim) {
+    if l.lane[i].agreed() is .Some(claim) && (l.lane[i].leader is .None || l.outvoted(i)) {
         if l.hunt.turn == 0 { l.hunt = Hunt { turn: slot / TURN, root: claim.root, seal: claim.seal, suspects: suspects(roster) } }
         return
     }
@@ -1163,9 +1202,10 @@ priv fn Ledger.probe(mut l: Ledger, i: u64, roster: Roster, now: Now) {
         PROBE_NS
     }
     if now.ns - l.lane[i].probed_ns < pause { return }
-    if l.lane[i].leader is .None {
+    if l.lane[i].leader is .None || l.lane[i].doubted {
         for index in 0..AGREE { l.wishes.push(.Shred { slot, index }) }
-    } else {
+    }
+    if l.lane[i].leader is .Some(_) {
         for _ in 0..2 { l.wishes.push(.Last { slot }) }
     }
 }
@@ -1216,7 +1256,8 @@ priv fn suspects(roster: Roster) -> Vec<[u8; 32]> {
 
 /// Tries a few more suspects on the signature we look into.
 ///
-/// Whether it was this node's turn to lead takes the stakes to know, which we do not have yet.
+/// Whether it was this node's turn to lead only the schedule can tell. This is for the turns that it does not know, or
+/// has wrong.
 priv fn Ledger.hunt_some(mut l: Ledger, mut roster: Roster) -> bool {
     if l.hunt.turn == 0 { return false }
     for _ in 0..CHECKS {
@@ -1227,9 +1268,14 @@ priv fn Ledger.hunt_some(mut l: Ledger, mut roster: Roster) -> bool {
         let turn = l.hunt.turn
         l.hunt.turn = 0
         l.schedule.fallback_hunts += 1
+        let instead_of: Option<[u8; 32]> = .None
+        if badge is .Some(_) && l.schedule.leader_for_turn(turn) is .Some(st) { instead_of = .Some(st.key) }
         for i in 0..l.lane.len() {
-            if l.lane[i].block.slot / TURN != turn { continue }
+            if l.lane[i].block.slot / TURN != turn || l.lane[i].block.size() > 0 { continue }
             l.lane[i].claims = []
+            l.lane[i].doubted = false
+            // The leader of the schedule stays if nobody we know signed what the helpers show.
+            if l.lane[i].scheduled && badge is .None { continue }
             l.lane[i].scheduled = false
             l.lane[i].block.maker = key
             l.lane[i].leader = badge.clone()
@@ -1237,7 +1283,7 @@ priv fn Ledger.hunt_some(mut l: Ledger, mut roster: Roster) -> bool {
             l.physics.set_leader(l.lane[i].block.slot, key)
         }
         if l.turns.len() >= TURNS_MAX { let _ = l.turns.try_remove(0) }
-        l.turns.push(Turn { number: turn, key, badge })
+        l.turns.push(Turn { number: turn, key, badge, instead_of })
         l.sync_active_leader()
         return true
     }
@@ -1396,6 +1442,7 @@ priv fn Ledger.land(mut l: Ledger, now: Now) {
     l.scouting = false
     l.rooted = false
     l.run_len = 0
+    l.schedule.judged = 0
     l.open(slot, now)
 }
 

@@ -14,6 +14,10 @@ pub const SCHEDULE_POST_MAX: u64 = 65_536
 /// Default look-ahead window in leader turns (`T..T+5`, 6 turns / 24 slots total).
 pub const UPCOMING_MAX: u64 = 6
 
+/// So many turns in a row have to speak against a strict schedule until our helpers may overrule it, and as many for it until
+/// it is strict again. It is so few that a schedule that is wrong costs us no more than a handful of blocks.
+pub const DOUBTS: u64 = 3
+
 /// Wire format constants for the locked `BSCH` v1 binary frame contract.
 priv const BSCH_VERSION: u8 = 1
 priv const BSCH_FLAG_STRICT: u8 = 1
@@ -29,10 +33,14 @@ pub struct ScheduledTurn {
     stake: u64
 }
 
-/// Authoritative leader schedule ring and Prophet telemetry counters.
+/// Authoritative leader schedule ring and Prophet telemetry counters. `misses` and `strict_rejects` count the shreds that
+/// somebody else than the scheduled leader signed: all of them were thrown away. `doubts` and `judged` belong to `weigh`.
 pub struct Schedule {
     epoch: u64
     strict: bool
+    overruled: bool
+    doubts: u64
+    judged: u64
     entries: Vec<ScheduledTurn>
     updates: u64
     hits: u64
@@ -47,6 +55,9 @@ pub fn Schedule.new() -> Schedule {
     Schedule {
         epoch: 0
         strict: false
+        overruled: false
+        doubts: 0
+        judged: 0
         entries: []
         updates: 0
         hits: 0
@@ -121,6 +132,22 @@ pub fn Schedule.apply_bsch(mut s: Schedule, body: [u8], now: Now) -> bool {
     true
 }
 
+/// Whether the leaders of the schedule stay, whatever our helpers say.
+pub fn Schedule.holds(s: Schedule) -> bool { s.strict && !s.overruled }
+
+/// Takes in what turn `turn` says about the schedule: a shred that its leader signed `fits`, and helpers that agree on another
+/// leader speak against it. While the network is there, a shred that fits comes every few milliseconds, so that nobody can talk us
+/// out of a schedule that is right. One that is wrong must not make the node stand still.
+pub fn Schedule.weigh(mut s: Schedule, turn: u64, fits: bool) {
+    if fits != s.overruled { s.doubts = 0; return }
+    if turn <= s.judged { return }
+    s.judged = turn
+    s.doubts += 1
+    if s.doubts < DOUBTS { return }
+    s.overruled = !s.overruled
+    s.doubts = 0
+}
+
 /// Looks up the scheduled leader for `turn` (`slot / 4`).
 /// Uses O(1) direct indexing on contiguous rings and falls back to O(log n) binary search on gapped schedules.
 pub fn Schedule.leader_for_turn(s: Schedule, turn: u64) -> Option<ScheduledTurn> {
@@ -177,6 +204,7 @@ pub fn render_schedule(s: Schedule, cur_turn: u64) -> Vec<u8> {
     out.push_str("{\"epoch\":")
     out.push_u64(s.epoch)
     push_schedule_bool(mut out, "strict", s.strict)
+    push_schedule_bool(mut out, "overruled", s.overruled)
     push_number(mut out, "turns", s.entries.len())
     push_number(mut out, "updates", s.updates)
     push_number(mut out, "hits", s.hits)
@@ -218,6 +246,7 @@ pub fn push_prophet(mut out: std.bytes.Bytes, s: Schedule, prewarmed: u64, prewa
     out.push_u64(s.epoch)
     push_number(mut out, "turns", s.entries.len())
     push_schedule_bool(mut out, "strict", s.strict)
+    push_schedule_bool(mut out, "overruled", s.overruled)
     push_number(mut out, "updates", s.updates)
     push_number(mut out, "hits", s.hits)
     push_number(mut out, "misses", s.misses)

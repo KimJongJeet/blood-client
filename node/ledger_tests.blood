@@ -532,7 +532,7 @@ test "scheduled_leader_skips_claims_and_hunt" {
         ScheduledTurn { turn, key: leader_a.key, stake: 5_000_000_000 },
     ])
     assert l.schedule.apply_bsch(frame, moment(8))
-    l.sync_schedule()
+    l.sync_schedule(moment(8))
     assert l.lane[0].scheduled && l.lane[0].block.maker == leader_b.key && l.schedule.hits == 1
     l.resolve_scheduled_badges(c.roster)
     assert l.lane[0].leader is .Some(eb) && eb.id > 0 && eb.name == base58(leader_b.key)
@@ -581,7 +581,7 @@ test "strict_schedule_rejects_forged_leader_shreds" {
     l.open(slot, moment(10))
     assert l.lane.len() == 1 && l.lane[0].scheduled && l.lane[0].block.maker == leader_a.key
 
-    // Even shreds sent by multiple distinct helpers signed by impostor_b are strictly rejected.
+    // Even shreds sent by multiple distinct helpers signed by impostor_b are strictly rejected. One turn takes no leader away.
     for k in 0..forged.shreds.len() {
         let from = address((10 + k % 4).to_u8())
         let .Some(s) = read_shred(forged.shreds[k]) else { assert false; return }
@@ -592,11 +592,11 @@ test "strict_schedule_rejects_forged_leader_shreds" {
     assert l.schedule.strict_rejects == forged.shreds.len() && l.schedule.strict_rejects >= 1
     assert l.schedule.misses == 0 && l.schedule.fallback_hunts == 0
     assert l.lane.len() == 1 && l.lane[0].scheduled && l.lane[0].block.maker == leader_a.key
-    assert l.lane[0].block.size() == 0 && l.lane[0].claims.is_empty() && l.lane[0].phase == .Filling
-    assert l.passed == 0 && l.past.is_empty()
+    assert l.lane[0].block.size() == 0 && l.lane[0].claims.len() == 4 && l.lane[0].phase == .Filling
+    assert l.schedule.holds() && l.schedule.doubts == 1 && l.passed == 0 && l.past.is_empty()
 }
 
-test "audit_schedule_falls_back_on_mismatch" {
+test "an estimated schedule that is wrong gives way to three helpers together, and not to one" {
     let c = client_in_a_crowd()
     let l = Ledger.new(7, 50093, no_courier())
     let leader_a = identity(1)
@@ -616,36 +616,253 @@ test "audit_schedule_falls_back_on_mismatch" {
     l.open(slot, moment(10))
     assert l.lane.len() == 1 && l.lane[0].scheduled && l.lane[0].block.maker == wrong_key
 
-    // Feed 3 helper claims of shred 0 signed by real leader_a; first triggers audit fallback.
+    // One helper shows us shred 0 of the real leader_a. The leader stays.
     let .Some(s0) = read_shred(real_block.shreds[0]) else { assert false; return }
-    assert l.on_shred(address(10), s0, real_block.shreds[0], moment(15))
-    assert l.schedule.misses == 1 && !l.lane[0].scheduled && l.lane[0].leader is .None && l.lane[0].claims.len() == 1
+    assert !l.on_shred(address(10), s0, real_block.shreds[0], moment(15))
+    while l.work(c.me, mut c.roster, moment(20)) {}
+    assert l.schedule.misses == 1 && l.schedule.fallback_hunts == 0
+    assert l.lane[0].scheduled && l.lane[0].block.maker == wrong_key && l.lane[0].claims.len() == 1
 
-    // A periodic sync_schedule tick must not overwrite the audit fallback or wipe collected claims.
-    l.sync_schedule()
-    assert !l.lane[0].scheduled && l.lane[0].leader is .None && l.lane[0].claims.len() == 1
-
-    assert l.on_shred(address(11), s0, real_block.shreds[0], moment(16))
-    assert l.on_shred(address(12), s0, real_block.shreds[0], moment(17))
+    // A periodic sync_schedule tick must not wipe collected claims.
+    l.sync_schedule(moment(20))
+    assert l.lane[0].claims.len() == 1
+    assert !l.on_shred(address(11), s0, real_block.shreds[0], moment(26))
+    assert !l.on_shred(address(12), s0, real_block.shreds[0], moment(27))
     assert l.lane[0].claims.len() == 3
 
-    // Plan and hunt_some recover the true leader from the roster.
-    while l.work(c.me, mut c.roster, moment(20)) {}
+    // Plan and hunt_some recover the true leader from the roster, and the schedule does not bring the wrong one back.
+    while l.work(c.me, mut c.roster, moment(40)) {}
+    l.sync_schedule(moment(40))
     assert l.schedule.fallback_hunts == 1 && !l.lane[0].scheduled
     assert l.lane[0].block.maker == leader_a.key && l.lane[0].leader is .Some(lb) && lb.name == base58(leader_a.key)
+    // It holds for the slots of this turn that come later, too.
+    l.open(slot + 1, moment(41))
+    assert !l.lane[1].scheduled && l.lane[1].block.maker == leader_a.key
 
     // Feed all shreds of real_block and confirm the block passes cleanly.
     for shred in real_block.shreds {
         let .Some(s) = read_shred(shred) else { assert false; return }
-        assert l.on_shred(address(10), s, shred, moment(30))
+        assert l.on_shred(address(10), s, shred, moment(50))
     }
     assert l.lane[0].block.is_whole()
-    while l.work(c.me, mut c.roster, moment(40)) {}
+    while l.work(c.me, mut c.roster, moment(60)) {}
 
-    assert l.schedule.misses >= 1 && l.schedule.fallback_hunts >= 1
+    assert l.schedule.misses >= 1 && l.schedule.fallback_hunts == 1
     assert l.passed == 1 && l.past.len() == 1 && l.past[0].slot == slot
     assert l.past[0].leader.name == base58(leader_a.key)
     assert l.table.block.slot == slot && l.table.phase == .Passed
+}
+
+/// The schedule of our network from one slot to another, the way the state sends it. In the `wrong` turns it names somebody else.
+priv fn schedule_of(strict: bool, from: u64, to: u64, wrong: Vec<u64>) -> Vec<u8> {
+    let turns: Vec<ScheduledTurn> = []
+    for turn in from / TURN..=to / TURN {
+        let key = if wrong.contains(turn) { identity(50).key } else { leader_of(turn * TURN).key }
+        turns.push(ScheduledTurn { turn, key, stake: 1 })
+    }
+    ledger_bsch_frame(strict, 1, turns)
+}
+
+/// Checks that every block from `from` to `to` passed without a break, and that the latest ones carry the names of their leaders.
+priv fn check_run(l: Ledger, from: u64, to: u64) {
+    assert l.run_from == from && l.run_len == to - from + 1 && l.passed == l.run_len
+    assert l.missed == 0 && l.skipped == 0 && l.refused == 0
+    for one in l.past { assert one.leader.name == base58(leader_of(one.slot).key) }
+}
+
+/// When a stranger tries to put blocks of its own into the chain: before the first schedule came, while it is only an estimate,
+/// in the first turn of a new epoch, or while it is strict.
+@derive(Copy, Eq)
+priv enum Hour { NoSchedule, Estimate, NewEpoch, Strict }
+
+test "a stranger never gets a block into the chain over Turbine, at no hour" {
+    for hour in [Hour.NoSchedule, Hour.Estimate, Hour.NewEpoch, Hour.Strict] {
+        let c = client_in_a_crowd()
+        let l = Ledger.new(7, 50093, no_courier())
+        let stranger = identity(2)
+        let slot = FIRST
+        let before = genesis(slot - 1)
+        let forged = make(stranger, slot, before, DAWN, 1)
+        let forged_next = make(stranger, slot + 1, forged, DAWN + 218, 1)
+        let real = make(leader_of(slot), slot, before, DAWN, 1)
+        let real_next = make(leader_of(slot + 1), slot + 1, real, DAWN + 218, 1)
+        l.ends.push(End { slot: before.slot, id: .Some(before.id), last: before.last })
+        match hour {
+            .NoSchedule => {},
+            .Estimate => { assert l.schedule.apply_bsch(schedule_of(false, slot, slot + 40, []), moment(0)) },
+            // The epoch begins with this very turn, and the state sent it together with the last ones of the epoch before.
+            .NewEpoch => { assert l.schedule.apply_bsch(schedule_of(true, slot - 40, slot + 40, []), moment(0)) },
+            .Strict => { assert l.schedule.apply_bsch(schedule_of(true, slot, slot + 40, []), moment(0)) },
+        }
+        l.open(slot, moment(10))
+        l.open(slot + 1, moment(10))
+        // Its shreds are here before the real ones, and it writes as many senders on them as it likes.
+        for from in 200u8..216 {
+            for k in 0..3 { assert !l.on_tvu_packet(address(from), forged.shreds[k], moment(15)) }
+        }
+        while l.work(c.me, mut c.roster, moment(20)) {}
+        let tried = forged.shreds.len() + forged_next.shreds.len()
+        for m in [forged, forged_next] {
+            for shred in m.shreds { assert !l.on_tvu_packet(address(200), shred, moment(30)) }
+        }
+        while l.work(c.me, mut c.roster, moment(40)) {}
+        assert l.passed == 0 && l.turns.is_empty() && l.schedule.fallback_hunts == 0 && l.schedule.doubts == 0
+        for work in l.lane { assert work.claims.is_empty() && work.block.size() == 0 && work.block.maker != stranger.key }
+        if hour == .NoSchedule {
+            // Then the state sends the first one.
+            assert l.schedule.apply_bsch(schedule_of(true, slot, slot + 40, []), moment(50))
+            l.sync_schedule(moment(50))
+        } else {
+            assert l.schedule.strict_rejects + l.schedule.misses == 16 * 3 + tried
+        }
+        // The real blocks pass, whatever came before them.
+        let (first, second) = (real.id, real_next.id)
+        for m in [real, real_next] {
+            for shred in m.shreds { assert l.on_tvu_packet(address(201), shred, moment(60)) }
+        }
+        while l.work(c.me, mut c.roster, moment(70)) {}
+        assert l.passed == 2 && l.past[0].id == first && l.past[1].id == second && l.refused == 0
+        assert l.past[0].leader.name == base58(leader_of(slot).key)
+    }
+}
+
+test "a leader that we found ourselves gives way to the schedule, and what came in under that name is thrown away" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    let stranger = identity(2)
+    let before = genesis(FIRST - 1)
+    let forged = make(stranger, FIRST, before, DAWN, 1)
+    let real = make(leader_of(FIRST), FIRST, before, DAWN, 1)
+    l.ends.push(End { slot: before.slot, id: .Some(before.id), last: before.last })
+    l.open(FIRST, moment(0))
+    // Three helpers of ours belong to the stranger, and nobody has sent us a schedule yet.
+    for n in 10u8..13 {
+        let .Some(s) = read_shred(forged.shreds[0]) else { assert false; return }
+        assert l.on_shred(address(n), s, forged.shreds[0], moment(5))
+    }
+    while l.work(c.me, mut c.roster, moment(10)) {}
+    assert l.lane[0].block.maker == stranger.key && l.schedule.fallback_hunts == 1
+    for k in 0..40 {
+        let .Some(s) = read_shred(forged.shreds[k]) else { assert false; return }
+        assert l.on_shred(address(10), s, forged.shreds[k], moment(15))
+    }
+    assert l.schedule.apply_bsch(schedule_of(true, FIRST, FIRST + 40, []), moment(20))
+    l.sync_schedule(moment(20))
+    assert l.lane[0].scheduled && l.lane[0].block.maker == leader_of(FIRST).key && l.lane[0].block.size() == 0
+    for shred in real.shreds {
+        let .Some(s) = read_shred(shred) else { assert false; return }
+        assert l.on_shred(address(20), s, shred, moment(30))
+    }
+    while l.work(c.me, mut c.roster, moment(40)) {}
+    assert l.passed == 1 && l.past[0].id == real.id && l.schedule.fallback_hunts == 1
+}
+
+test "after a start the lane waits for the schedule, but not for ever" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    l.wait_for_schedule(1_000_000_000)
+    let w = crowd(chain(1030, []))
+    play(mut l, mut c, mut w, 0, 900)
+    assert l.helpers.ready() && l.lane.is_empty()
+    let first = schedule_of(true, FIRST, FIRST + 200, [])
+    assert l.schedule.apply_bsch(first, moment(900))
+    play(mut l, mut c, mut w, 900, 1000)
+    assert !l.lane.is_empty() && l.lane[0].scheduled
+    // Nobody sends one here, so that it begins without.
+    let alone = Ledger.new(7, 50093, no_courier())
+    alone.wait_for_schedule(1_000_000_000)
+    let d = client_in_a_crowd()
+    let v = crowd(chain(1030, []))
+    let t = play_landing(mut alone, mut d, mut v, 0)
+    let landed = alone.lane[0].block.slot
+    assert t > 1000 && is_newest(alone, t)
+    play(mut alone, mut d, mut v, t, 6500)
+    check_past(alone, v, landed + 1, [])
+}
+
+test "a schedule that is not sent again stays good for all its turns" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    let w = crowd(chain(1060, []))
+    // The state sent it once and was away from then on.
+    assert l.schedule.apply_bsch(schedule_of(true, FIRST, FIRST + 100, []), moment(0))
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    play(mut l, mut c, mut w, t, 13_500)
+    check_run(l, landed + 1, 1059)
+    assert l.schedule.holds() && l.schedule.fallback_hunts == 0 && l.schedule.strict_rejects == 0 && l.turns.is_empty()
+}
+
+test "a strict schedule that is wrong costs a few blocks and does not stop the node, and a right one takes over again" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    let w = crowd(chain(1160, []))
+    assert l.schedule.apply_bsch(schedule_of(true, FIRST, FIRST + 200, []), moment(0))
+    let t = play_landing(mut l, mut c, mut w, 0)
+    play(mut l, mut c, mut w, t, 5000)
+    let missed = l.missed
+    assert missed == 0 && l.schedule.holds() && l.schedule.fallback_hunts == 0
+    // Every turn from here on is wrong, the way it would be if an epoch began with a rule that we do not know.
+    let from = l.active_slot() / TURN + 1
+    let wrong: Vec<u64> = []
+    for turn in from..(FIRST + 200) / TURN + 1 { wrong.push(turn) }
+    assert l.schedule.apply_bsch(schedule_of(true, FIRST, FIRST + 200, wrong), moment(5000))
+    l.sync_schedule(moment(5000))
+    play(mut l, mut c, mut w, 5000, 16_000)
+    assert l.schedule.overruled && !l.schedule.holds() && l.schedule.fallback_hunts > 5
+    let lost = l.missed + l.skipped
+    assert lost <= 4 && l.refused == 0
+    // It goes on without losing any more.
+    play(mut l, mut c, mut w, 16_000, 22_000)
+    assert l.missed + l.skipped == lost && l.run_len > 60
+    // The state has the right one again.
+    assert l.schedule.apply_bsch(schedule_of(true, FIRST, FIRST + 200, []), moment(22_000))
+    l.sync_schedule(moment(22_000))
+    let hunts = l.schedule.fallback_hunts
+    play(mut l, mut c, mut w, 22_000, 34_000)
+    assert l.schedule.holds() && !l.schedule.overruled && l.schedule.fallback_hunts <= hunts + 1
+    assert l.missed + l.skipped == lost && l.refused == 0
+}
+
+test "helpers cannot vote a leader out who has signed something in the same turn" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    let real = make(leader_of(FIRST), FIRST, genesis(FIRST - 1), DAWN, 1)
+    let forged_next = make(identity(2), FIRST + 1, real, DAWN + 218, 1)
+    assert l.schedule.apply_bsch(schedule_of(false, FIRST, FIRST + 40, []), moment(0))
+    l.open(FIRST, moment(10))
+    l.open(FIRST + 1, moment(10))
+    assert l.on_tvu_packet(address(201), real.shreds[0], moment(15))
+    let .Some(s) = read_shred(forged_next.shreds[0]) else { assert false; return }
+    for n in 10u8..13 { assert !l.on_shred(address(n), s, forged_next.shreds[0], moment(16)) }
+    while l.work(c.me, mut c.roster, moment(20)) {}
+    assert l.lane[1].claims.len() == 3 && l.schedule.fallback_hunts == 0
+    assert l.lane[1].scheduled && l.lane[1].block.maker == leader_of(FIRST + 1).key
+}
+
+test "helpers that lie together cannot talk us out of a strict schedule" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    let w = crowd(chain(1060, []))
+    assert l.schedule.apply_bsch(schedule_of(true, FIRST, FIRST + 100, []), moment(0))
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    let lies: u64 = 0
+    while t < 13_500 {
+        // Whatever slot opens, three of our helpers show us a first set of the same stranger before the real one is there.
+        for i in 0..l.lane.len() {
+            if l.lane[i].block.size() > 0 || l.lane[i].claims.len() > 0 || l.lane[i].phase != .Filling { continue }
+            let own = Made { slot: l.lane[i].block.slot, parent: l.lane[i].block.slot - 1, made_ms: 0, id: [0; 32], last: [0; 32], roots: [], shreds: [] }
+            push_set(mut own, identity(2), [2; 32], [], 0x40)
+            let .Some(s) = read_shred(own.shreds[0]) else { assert false; return }
+            for n in 10u8..13 { assert !l.on_shred(address(n), s, own.shreds[0], moment(t)) }
+            lies += 3
+        }
+        play(mut l, mut c, mut w, t, t + 10)
+        t += 10
+    }
+    assert lies > 100 && l.schedule.strict_rejects >= lies && l.schedule.fallback_hunts == 0 && l.schedule.holds()
+    check_run(l, landed + 1, 1059)
 }
 
 test "active leader stays locked on turn T across slots 4k+1, 4k+2, 4k+3 and switches immediately on 4k+3 ends_block" {
@@ -678,7 +895,7 @@ test "active leader stays locked on turn T across slots 4k+1, 4k+2, 4k+3 and swi
     l.open(1000, moment(10))
     l.open(1001, moment(10))
     l.open(1002, moment(10))
-    l.sync_schedule()
+    l.sync_schedule(moment(10))
     assert l.lane.len() == 3 && l.active_slot() == 1000 && l.current_turn() == turn_t
     assert l.courier.turn == turn_t && l.courier.leader == leader_t.key
     assert l.courier.upcoming == [leader_t.key, leader_next.key, leader_after.key]
@@ -701,7 +918,7 @@ test "active leader stays locked on turn T across slots 4k+1, 4k+2, 4k+3 and swi
     assert l.courier.upcoming[0] == leader_t.key
 
     // Even after periodic sync_schedule(), slot 1004 in lane MUST NOT advance courier to T+1.
-    l.sync_schedule()
+    l.sync_schedule(moment(30))
     assert l.courier.turn == turn_t && l.courier.leader == leader_t.key && l.courier.upcoming[0] == leader_t.key
 
     // End slot 1002 via on_shred: open_more opens 1005 (turn T+1). Active slot is 1003 (4k+3): STILL turn T!

@@ -223,7 +223,7 @@ priv fn hand_in_schedule_conn(request: [u8], mut l: Ledger, loopback_listener: b
     if header(request[0..head], b"content-length") is .None { return (page_with_conn("411 Length Required", b"{}", false), false) }
     if request.len() - head > SCHEDULE_POST_MAX { return (page_with_conn("413 Content Too Large", b"{}", false), false) }
     if l.schedule.apply_bsch(request[head..request.len()], now) {
-        l.sync_schedule()
+        l.sync_schedule(now)
         (page_with_conn("200 OK", render_schedule_ack(l.schedule), keep_alive), keep_alive)
     } else {
         (page_with_conn("400 Bad Request", b"{}", false), false)
