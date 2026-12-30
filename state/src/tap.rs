@@ -509,7 +509,7 @@ fn extract_cu_price(parsed: &ParsedTx) -> u64 {
             continue;
         }
         if parsed.all_keys[pidx] == COMPUTE_BUDGET_PROGRAM_ID
-            && ix.data.len() == 9
+            && ix.data.len() >= 9
             && ix.data[0] == 3
         {
             cu_price = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
@@ -2447,9 +2447,10 @@ mod tests {
         xfer.extend_from_slice(&2u32.to_le_bytes());
         xfer.extend_from_slice(&100_000u64.to_le_bytes());
 
-        let mut price_ix = Vec::with_capacity(9);
+        let mut price_ix = Vec::with_capacity(10);
         price_ix.push(3u8); // SetComputeUnitPrice
         price_ix.extend_from_slice(&cu_price.to_le_bytes());
+        price_ix.push(0); // Solana does not mind a byte behind the price
 
         let mut raw = Vec::new();
         raw.push(1); // 1 signature
