@@ -843,6 +843,9 @@ fn prepare_and_persist_block(
         signatures,
     };
 
+    // What programs have made in this block is in no list yet, see `rpc/newer.rs`.
+    db.note_calls(slot, &non_vote_parsed);
+
     // 2. Atomically persist block + non-vote txs + full static/ALT addr_sigs.
     db.put_block_with_touches(
         &stored_block,
@@ -2069,6 +2072,28 @@ mod tests {
         // Bad magic rejected
         let mut bad = BytesMut::from(&b"NOPE\x3d\x00\x00\x00"[..]);
         assert!(try_decode_btap_frame(&mut bad).is_err());
+    }
+
+    #[test]
+    fn a_block_tells_with_which_accounts_it_has_called_the_programs_that_are_listed_by_address() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let fees = decode_pubkey("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ").unwrap();
+        let [maker, split, other] = [[0x21; 32], [0x22; 32], [0x23; 32]];
+        let block = BtapBlock {
+            slot: 501,
+            parent_slot: 500,
+            block_time: 1_750_000_501,
+            blockhash: [0xCC; 32],
+            tx_count: 2,
+            raw_txs: vec![
+                build_simple_legacy_tx(0xA1, maker, split, fees, &[1]),
+                build_simple_legacy_tx(0xA2, maker, other, [0x99; 32], &[1]),
+            ],
+        };
+        process_block(&db, block, false, None).unwrap();
+        assert_eq!(db.called_since_exact(&fees), [(maker, 501), (split, 501)]);
+        assert_eq!(db.called_since_exact(&[0x99; 32]), []);
     }
 
     #[test]

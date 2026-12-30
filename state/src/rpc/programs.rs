@@ -301,6 +301,11 @@ impl RpcEngine {
             Err(msg) => return refuse(id, msg),
         };
 
+        let newer = match parse_commitment_from_value(arr.get(1)) {
+            Ok(CommitmentLevel::Processed) => self.newer_accounts(program).await,
+            _ => HashMap::new(),
+        };
+
         // By program every account is listed. By mint the empty ones can be missing, see `Picture::knows_empty`.
         let amount = if by_mint { wanted.amount() } else { Amount::NotZero };
         let list = ListOf::Program(program, wanted.data_size, wanted.memcmp.clone());
@@ -310,7 +315,8 @@ impl RpcEngine {
                     return Ok(Some(Err(EMPTY_UNKNOWN_MSG)));
                 }
                 let is_quick = most.is_quick();
-                let page = picture.page(&wanted, after, &Most { rows, ..most })?;
+                let mut page = picture.page(&wanted, after, &Most { rows, ..most })?;
+                newer::renew(&mut page, &newer, picture.slot, after, &wanted, rows);
                 let Page { mut rows, next, end, .. } = page;
                 match end {
                     End::Bytes if is_quick => return Ok(None),

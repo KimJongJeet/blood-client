@@ -10,6 +10,8 @@
 //! program are looked through as before.
 
 use super::*;
+use crate::exact::KeyState;
+use crate::solana::ParsedTx;
 use crate::types::encode_pubkey;
 use std::ops::Range;
 use tracing::{info, warn};
@@ -229,6 +231,13 @@ pub(super) fn lists_of(wanted: &Wanted, whole: Fields) -> Vec<Key> {
     fields.filter_map(|(_, field)| Some(field.list(asked(field)?))).collect()
 }
 
+/// The accounts with which the blocks after X have called the programs of the table, by slot and program. Among them
+/// are all that these programs have made since then, and those are in no list before the next layer.
+pub(super) type Calls = BTreeMap<u64, Arc<HashMap<Address, Vec<Key>>>>;
+
+/// Behind so many blocks no list is answered any more.
+const MOST_CALLS: usize = 1_500;
+
 /// Threads of their own, so that nobody waits behind them.
 fn fill_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
@@ -261,6 +270,62 @@ pub async fn keep_fields_filled(db: Arc<StateDb>, stop: Arc<AtomicBool>) {
 }
 
 impl StateDb {
+    /// Takes down with which accounts a block calls the programs of the table to write them. It has to come before
+    /// the block counts as recorded.
+    pub fn note_calls(&self, slot: u64, txs: &[ParsedTx]) {
+        let mut calls: HashMap<Address, Vec<Key>> = HashMap::new();
+        for tx in txs {
+            // If an address table is not known, the numbers behind the keys of the transaction itself are not right.
+            let known = if tx.alt_resolved { tx.all_keys.len() } else { tx.static_key_count };
+            let written = |i: &u8| {
+                let i = usize::from(*i);
+                (i < known && tx.effective_writable.get(i) == Some(&true)).then(|| tx.all_keys.get(i)).flatten()
+            };
+            for call in &tx.instructions {
+                let program = tx.all_keys.get(usize::from(call.program_id_index));
+                if let Some(program) = program.filter(|program| !fields_of(program).1.is_empty()) {
+                    calls.entry(*program).or_default().extend(call.accounts.iter().filter_map(written));
+                }
+            }
+        }
+        let exact_slot = self.exact_slot();
+        let mut blocks = self.calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *blocks = blocks.split_off(&(exact_slot + 1));
+        if slot > exact_slot {
+            // Of two blocks with the same slot either can be the one that counts.
+            for (program, keys) in blocks.get(&slot).into_iter().flat_map(|before| before.iter()) {
+                calls.entry(*program).or_default().extend(keys);
+            }
+            for keys in calls.values_mut() {
+                keys.sort_unstable();
+                keys.dedup();
+            }
+            blocks.insert(slot, Arc::new(calls));
+        }
+        while blocks.len() > MOST_CALLS {
+            blocks.pop_first();
+        }
+    }
+
+    /// The accounts with which blocks after X have called this program to write them, each with the newest of these
+    /// blocks. The newest come first.
+    pub fn called_since_exact(&self, program: &Key) -> Vec<(Key, u64)> {
+        if fields_of(program).1.is_empty() {
+            return Vec::new();
+        }
+        let blocks: Vec<_> = {
+            let blocks = self.calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            blocks.range(self.exact_slot() + 1..).rev().map(|(slot, calls)| (*slot, Arc::clone(calls))).collect()
+        };
+        let mut seen: HashSet<Key, KeyState> = HashSet::default();
+        let mut called = Vec::new();
+        for (slot, calls) in &blocks {
+            let keys = calls.get(program).into_iter().flatten().filter(|key| seen.insert(**key));
+            called.extend(keys.map(|key| (*key, *slot)));
+        }
+        called
+    }
+
     /// The places for which the index can be asked. It has to be known before the rows are read.
     pub(super) fn whole_fields(&self) -> Fields {
         Fields(self.fields.load(Ordering::Acquire))

@@ -10,6 +10,7 @@ mod chain;
 mod extensions;
 mod fees;
 mod instructions;
+mod newer;
 mod preflight;
 pub(crate) mod programs;
 mod refusal;
@@ -675,6 +676,7 @@ pub struct RpcEngine {
     svm_stale_memo: SvmStaleMemo,
     sample_cache: Arc<SampleCache>,
     looks: programs::Looks,
+    newer: newer::Newer,
 }
 
 impl Drop for RpcEngine {
@@ -1146,6 +1148,7 @@ impl RpcEngine {
             svm_stale_memo: SvmStaleMemo::new(),
             sample_cache: Arc::default(),
             looks: programs::Looks::default(),
+            newer: newer::Newer::default(),
         }
     }
 
@@ -8356,11 +8359,18 @@ fn parse_svm_account_response_with_batch(
     fallback_slot: u64,
     batch_bank_hash_verified: bool,
 ) -> Option<(u64, Option<StoredAccount>)> {
+    svm_item_bank_hash_verified(raw, batch_bank_hash_verified)
+        .then(|| sure_account_of_engine(raw, fallback_slot))
+        .flatten()
+}
+
+/// An account of which the engine has seen every transaction. Whether the chain has come to the same is not said here.
+fn sure_account_of_engine(raw: &Value, fallback_slot: u64) -> Option<EngineAccount> {
     let obj = raw.as_object()?;
     let known = obj.get("known").and_then(Value::as_bool)?;
     let sure = obj.get("sure").and_then(Value::as_bool)?;
     let stale = obj.get("stale").and_then(Value::as_bool).unwrap_or(false);
-    if !known || !sure || stale || !svm_item_bank_hash_verified(raw, batch_bank_hash_verified) {
+    if !known || !sure || stale {
         return None;
     }
     if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
