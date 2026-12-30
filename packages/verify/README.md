@@ -123,6 +123,8 @@ if (!verdict.valid || verdict.trustLevel !== "trusted_pinned") {
 
 ### Tier-1 Compressed Account (with the Roots of Its Tree)
 
+Our RPC cannot read compressed accounts yet and answers this question with an error. The check itself works, and `fixtures/compressed-accounts.json` has proofs to try it on.
+
 ```ts
 import { readStateTreeRoots, verifyBloodProof } from "./index.ts";
 
