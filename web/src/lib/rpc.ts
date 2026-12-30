@@ -3,7 +3,7 @@ import { rpcDoors } from "./door";
 import { twice } from "./patience";
 
 // The site's way to our own RPC: at the node's address (`STATE_URL`, `NODE_URL`), not through the CDN in front of
-// https://rpc.bloodclient.app. Strictly zero outside RPC providers, never falling back to Helius or third-party endpoints.
+// https://rpc.bloodclient.app. No RPC of anybody else is ever asked, not as a fallback either.
 
 const DEFAULT_BLOOD_RPC_URL = "https://rpc.bloodclient.app";
 const HOME = (process.env.STATE_URL?.trim() || process.env.NODE_URL?.trim() || "").replace(/\/+$/, "");

@@ -24,7 +24,7 @@ import type { Sent } from "./journey.ts";
 import { maskProofShort, ORIGIN, terminalMeta } from "./trade-origin.ts";
 
 // Pure Blood RPC helpers, JSON-RPC 2.0 validators, binary transaction/account decoders,
-// priority fee oracle normalizer, hybrid LRU account-state cache, Metaplex/Helius DAS formatters,
+// priority fee oracle normalizer, hybrid LRU account-state cache, DAS formatters,
 // and dependency-injected dispatcher. Kept free of `server-only` so Node tests import it directly.
 
 export const RPC_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -3126,7 +3126,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 8. getPriorityFeeEstimate (Helius-compatible, 0 RPC via Blood SVM /market/rpc/fees)
+      // 8. getPriorityFeeEstimate, out of what the engine has seen paid (/market/rpc/fees)
       case "getPriorityFeeEstimate": {
         const cfg: Raw = isPlainObject(arr[0]) ? arr[0] : obj ?? {};
         const nestedOptions = isPlainObject(cfg.options) ? cfg.options : {};
@@ -4326,7 +4326,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 16. getAsset (Metaplex / Helius DAS Standard — 0 RPC for tracked coins!)
+      // 16. getAsset, in the form of the DAS standard. A coin that the engine follows needs no RPC
       case "getAsset": {
         const mint = extractAddressParam(params, ["id", "mint", "address"]);
         if (!mint) {
