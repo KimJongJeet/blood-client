@@ -122,6 +122,7 @@ interface ShredsModule {
     totalBytes: number | null;
     filteredBytes: number | null;
     totalTransactions: number | null;
+    totalEntries: number | null;
     entries: {
       id: string;
       slot: number;
@@ -136,6 +137,15 @@ interface ShredsModule {
     }[];
   } | null;
   formatEntryBytes: (bytes: number | null) => string;
+  withMark: (marks: readonly StreamMark[], next: StreamMark, kept?: number) => StreamMark[];
+  streamRates: (marks: readonly StreamMark[]) => { entries: number; transactions: number } | null;
+  formatLatency: (us: number) => string;
+}
+
+interface StreamMark {
+  atMs: number;
+  entries: number;
+  transactions: number;
 }
 
 interface RaceMatch {
@@ -653,6 +663,22 @@ test("parseShredsTelemetry normalizes snake_case and camelCase /v1/shreds payloa
   assert.equal(shredsMod.formatEntryBytes(39_120), "39.1 KB");
 });
 
+test("the shreds page counts what flows per second, and never over a restart of the stream", () => {
+  const { withMark, streamRates, formatLatency } = shredsMod;
+  const at = (atMs: number, entries: number, transactions: number): StreamMark => ({ atMs, entries, transactions });
+  assert.equal(shredsMod.parseShredsTelemetry({ slot: 7, totalEntries: 8_871_612 })?.totalEntries, 8_871_612);
+
+  const first = withMark([], at(1_000, 100, 200));
+  assert.equal(streamRates(first), null, "one look says nothing about the speed");
+  const second = withMark(first, at(3_000, 4_100, 5_200));
+  assert.deepEqual(streamRates(second), { entries: 2_000, transactions: 2_500 });
+  assert.equal(withMark(second, at(5_000, 8_100, 9_000), 2).length, 2, "old looks are left behind");
+
+  const anew = withMark(second, at(5_000, 30, 40));
+  assert.deepEqual([anew.length, streamRates(anew)], [1, null], "counters that fell start a new row of looks");
+  assert.deepEqual([formatLatency(240), formatLatency(17_446)], ["240 us", "17.4 ms"]);
+});
+
 // ---------------------------------------------------------------------------
 // 5. Hygiene, Zero-Emoji, Zero-IPv4, Zero-Pill & Canvas Proof Guards
 // ---------------------------------------------------------------------------
@@ -781,6 +807,7 @@ test("audit remediation regression guard: zero hardcoded fake numbers, zero mock
       live: unknown,
       sched: unknown,
     ) => {
+      slot: number;
       blsValidatorsLoaded: number;
       totalValidators: number;
       activeStakeSol: number;
@@ -801,7 +828,9 @@ test("audit remediation regression guard: zero hardcoded fake numbers, zero mock
       signatureCount: number | null;
       txCount: number | null;
       replayMs: number | null;
+      replayStatus: string;
     };
+    keepMeasured: <T>(had: T, next: T) => T;
   }>("src/components/alpenglow/AlpenglowClient.tsx");
 
   const emptyAlp = alpMod.normalizeAlpenglowSnapshot(
@@ -826,6 +855,16 @@ test("audit remediation regression guard: zero hardcoded fake numbers, zero mock
   assert.equal(emptyBank.signatureCount, null);
   assert.equal(emptyBank.txCount, null);
   assert.equal(emptyBank.replayMs, null);
+
+  // A service that starts anew empties no panel, and null from the comparison of the hashes is no "no".
+  const slots = [{ slot: 360_000_001, turbineMs: 45, rotorMs: 14 }];
+  const measured = alpMod.normalizeAlpenglowSnapshot({ ok: true, slot: 360_000_001, nodeAlpenglow: { rotor: { medianTurbineMs: 45, medianRotorMs: 14, slots } } }, null, null);
+  assert.equal(alpMod.keepMeasured(measured, alpMod.normalizeAlpenglowSnapshot(null, null, null)), measured);
+  const later = alpMod.keepMeasured(measured, { ...emptyAlp, slot: 360_000_009 });
+  assert.deepEqual([later.slot, later.medianRotorMs, later.recentSlots.length], [360_000_009, 14, 1]);
+  const engine = { slot: 360_000_001, match: false, computedBankHash: "BankHash11111111111111111111111111111111111" };
+  assert.equal(alpMod.normalizeBankHashSnapshot({ ok: true, bankHashMatch: null, svmBankhash: engine }, null).replayStatus, "SYNCING");
+  assert.equal(alpMod.normalizeBankHashSnapshot({ ok: true, svmBankhash: engine }, null).replayStatus, "MISMATCH");
 
   // Runtime verification: ZkClient returns 0 trees and null live verify timing when API is empty
   const zkMod = await loadPureSection<{

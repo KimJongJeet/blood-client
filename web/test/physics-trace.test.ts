@@ -197,6 +197,7 @@ const physicsHelpersPromise = loadPureSection<{
     };
     tiles: Array<{ tileId: number; midSlotHitPct: number | null; verifiedSigs: number | null; verifiedSets: number; verifyUs: number | null }>;
     pipeline: Array<{ id: string; label: string; latencyUs: number | null }>;
+    pipelineSlot: number;
     totalPipelineUs: number | null;
   } | null;
 }>(
@@ -705,9 +706,9 @@ test("normalizePhysicsSnapshot preserves explicit /v1/physics FEC masks and per-
   assert.equal(snap.activeSlot.sets[0]?.shreds[0], "turbine");
   assert.equal(snap.tiles.length, 4);
   assert.equal(snap.tiles[0]?.verifyUs, 118);
-  // Unreported pipeline stages must stay null (never invented 42/86/310/38 us)
-  const streamStage = snap.pipeline.find((p) => p.id === "stream");
-  assert.equal(streamStage?.latencyUs, null);
+  // A stage that nobody reports is left out (never invented 42/86/310/38 us)
+  assert.equal(snap.pipeline.some((p) => p.id === "stream"), false);
+  assert.equal(snap.pipeline.find((p) => p.id === "bshm")?.latencyUs, null);
 });
 
 // ---------------------------------------------------------------------------
@@ -738,8 +739,9 @@ test("normalizePhysicsSnapshot parses native node/physics.blood SlotPhysics ring
           leader: "Vote111111111111111111111111111111111111111",
           phase: "Passed",
           verify_mid_slot_hits: 2,
+          ends_block_us: 240,
           confirm_us: 410,
-          bshm_pub_us: 12,
+          bshm_pub_us: 422,
           sets_seen: 2,
           sets_closed: 2,
           turbine_shreds: 60,
@@ -798,16 +800,31 @@ test("normalizePhysicsSnapshot parses native node/physics.blood SlotPhysics ring
   assert.equal(snap.tiles[0]?.verifyUs, 95);
   assert.equal(snap.tiles[1]?.tileId, 1);
   assert.equal(snap.tiles[1]?.verifyUs, 105);
-  assert.equal(snap.pipeline.length, 6);
+  // Times count from the birth of the slot; a stage lasts from its first moment to its last one.
   assert.deepEqual(
-    snap.pipeline.map((p) => p.id),
-    ["turbine", "fec", "verify", "bshm", "svm", "stream"],
+    snap.pipeline.map((p) => [p.id, p.latencyUs]),
+    [["turbine", 170], ["fec", 78], ["verify", 100], ["block", 170], ["bshm", 12]],
   );
-  assert.equal(snap.pipeline.find((p) => p.id === "fec")?.latencyUs, 78);
-  assert.equal(snap.pipeline.find((p) => p.id === "bshm")?.latencyUs, 12);
-  assert.equal(snap.pipeline.find((p) => p.id === "svm")?.latencyUs, 410);
-  assert.equal(snap.pipeline.find((p) => p.id === "stream")?.latencyUs, null);
+  assert.deepEqual([snap.pipelineSlot, snap.totalPipelineUs], [342_500_012, 422 - 45]);
   assert.equal(snap.verifyMidSlotPct, 100);
+});
+
+test("the pipeline of the physics page is about the newest slot that has gone all the way", async () => {
+  const { normalizePhysicsSnapshot } = await physicsHelpersPromise;
+  const set = { set_idx: 0, first_shred_us: 100, close_us: 1_100, data_mask: 1, verify_tile_id: 0, verify_us: 50 };
+  const snap = normalizePhysicsSnapshot(
+    {
+      active_slot: 9,
+      slots: [
+        { slot: 9, phase: "filling", confirm_us: null, bshm_pub_us: null, sets: [set] },
+        { slot: 8, phase: "passed", ends_block_us: 5_000, confirm_us: 9_000, bshm_pub_us: 9_500, sets: [set] },
+        { slot: 7, phase: "passed", ends_block_us: 1, confirm_us: 2, bshm_pub_us: 3, sets: [set] },
+      ],
+    },
+    "https://rpc.bloodclient.app/v1/physics",
+  );
+  assert.deepEqual([snap?.slot, snap?.pipelineSlot, snap?.totalPipelineUs], [9, 8, 9_400]);
+  assert.deepEqual(snap?.pipeline.map((p) => p.latencyUs), [1_000, null, 50, 4_000, 500]);
 });
 
 // ---------------------------------------------------------------------------
@@ -896,8 +913,8 @@ test("all physics and trace files exist, wire required endpoints/exports, and co
   const physicsSrc = readWebFile("src/components/physics/PhysicsClient.tsx");
   assert.ok(physicsSrc.includes("/v1/physics"), "PhysicsClient must poll /v1/physics");
   assert.ok(
-    physicsSrc.includes("Waiting for live SlotPhysics stream"),
-    "PhysicsClient must render honest waiting state when /v1/physics is empty/unreachable",
+    physicsSrc.includes("cannot be read right now"),
+    "PhysicsClient must say it when /v1/physics cannot be read",
   );
   assert.equal(physicsSrc.includes("slotShredHash"), false, "PhysicsClient must NOT contain synthetic shred hashing");
   assert.equal(physicsSrc.includes("buildDerivedTiles"), false, "PhysicsClient must NOT fabricate derived verify tiles");

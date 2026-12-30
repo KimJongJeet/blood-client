@@ -60,6 +60,8 @@ export interface AlpenglowSnapshot {
   medianTurbineMs: number;
   medianRotorMs: number;
   nodeReachable: boolean;
+  peers: number | null;
+  validatorSetRoot: string | null;
   recentSlots: RotorSlotSample[];
 }
 
@@ -465,8 +467,18 @@ export function normalizeAlpenglowSnapshot(
     medianTurbineMs,
     medianRotorMs,
     nodeReachable,
+    peers: asPosInt(asObj(live?.live)?.nodes ?? live?.nodes),
+    validatorSetRoot: asStr(alp?.epochValidatorSetRoot ?? alp?.epoch_validator_set_root),
     recentSlots,
   };
+}
+
+/** What was measured last stays until something newer has been measured: a service that starts anew empties no panel. */
+export function keepMeasured(had: AlpenglowSnapshot, next: AlpenglowSnapshot): AlpenglowSnapshot {
+  if (next.source !== "alpenglow") return had.source === "alpenglow" ? had : next;
+  if (next.recentSlots.length > 0 || had.recentSlots.length === 0) return next;
+  const { recentSlots, medianTurbineMs, medianRotorMs } = had;
+  return { ...next, recentSlots, medianTurbineMs, medianRotorMs };
 }
 
 /**
@@ -552,6 +564,7 @@ export function normalizeBankHashSnapshot(
       b?.txCount ??
       svmBh?.tx_count ??
       svmBh?.txCount ??
+      svmBh?.executedTxs ??
       liveBlock?.transactions,
   );
 
@@ -578,7 +591,7 @@ export function normalizeBankHashSnapshot(
     asStr(b?.replay_status ?? b?.replayStatus ?? b?.status ?? svmBh?.status) ?? ""
   ).toUpperCase();
   const explicitMatch =
-    typeof b?.bankHashMatch === "boolean"
+    b !== null && (typeof b.bankHashMatch === "boolean" || b.bankHashMatch === null)
       ? b.bankHashMatch
       : typeof b?.match === "boolean"
         ? b.match
@@ -654,8 +667,9 @@ export function AlpenglowClient() {
       fetchJson(ALPENGLOW_SCHEDULE_FALLBACK_URL),
     ]);
 
-    setAlpenglow(normalizeAlpenglowSnapshot(alpRaw, liveRaw, schedRaw));
-    setBankHash(normalizeBankHashSnapshot(bankRaw, liveRaw));
+    setAlpenglow((had) => keepMeasured(had, normalizeAlpenglowSnapshot(alpRaw, liveRaw, schedRaw)));
+    const newest = normalizeBankHashSnapshot(bankRaw, liveRaw);
+    setBankHash((had) => (newest.source !== "bankhash" && had.source === "bankhash" ? had : newest));
     setRefreshing(false);
   }, []);
 
@@ -690,73 +704,78 @@ export function AlpenglowClient() {
   }, [alpenglow.recentSlots, rotorTolerance.extraTailMs]);
 
   const kpiItems = useMemo<ExplorerMetricItem[]>(() => {
-    const finalitySpeedup =
-      alpenglow.medianFastFinalityMs !== null && alpenglow.medianFastFinalityMs > 0
-        ? Math.round(LEGACY_TOWERBFT_FINALITY_MS / alpenglow.medianFastFinalityMs)
-        : null;
-
-    const blsSub =
-      alpenglow.blsValidatorsLoaded === 0
-        ? "0 active · Awaiting mainnet VoteStateV4 BLS activation"
-        : `${count(alpenglow.subgroupVerifiedCount)} subgroup${
-            alpenglow.popVerifiedCount !== null ? ` · ${count(alpenglow.popVerifiedCount)} PoP ok` : ""
-          }`;
-
-    return [
-      {
-        label: "Fast Finality (1-Round >=80%)",
-        value:
-          alpenglow.medianFastFinalityMs !== null
-            ? `${alpenglow.medianFastFinalityMs.toFixed(1)} ms`
-            : "—",
-        sub:
-          finalitySpeedup !== null
-            ? `${finalitySpeedup}x faster than 12.8s TowerBFT`
-            : "Awaiting mainnet Votor BLS certificates",
-        tone: alpenglow.medianFastFinalityMs !== null ? "text-up" : "text-white/60",
-      },
-      {
-        label: "VoteStateV4 BLS Pubkeys",
-        value: alpenglow.source === "unavailable" ? "—" : count(alpenglow.blsValidatorsLoaded),
-        sub: alpenglow.source === "unavailable" ? "Awaiting /v1/alpenglow telemetry" : blsSub,
-      },
-      {
+    const items: ExplorerMetricItem[] = [];
+    if (alpenglow.medianFastFinalityMs !== null) {
+      items.push({
+        label: "Fast Finality (1 round)",
+        value: `${alpenglow.medianFastFinalityMs.toFixed(1)} ms`,
+        sub: `${Math.round(LEGACY_TOWERBFT_FINALITY_MS / alpenglow.medianFastFinalityMs)}x faster than 12.8 s TowerBFT`,
+        tone: "text-up",
+      });
+    }
+    items.push({
+      label: "VoteStateV4 BLS Keys",
+      value: count(alpenglow.blsValidatorsLoaded),
+      sub: alpenglow.totalValidators > 0 ? `of ${count(alpenglow.totalValidators)} validators` : undefined,
+    });
+    if (alpenglow.blsStakeCoveragePct !== null && alpenglow.blsStakeSol > 0) {
+      items.push({
+        label: "Stake with BLS Keys",
+        value: `${alpenglow.blsStakeCoveragePct.toFixed(alpenglow.blsStakeCoveragePct === 100 ? 0 : 2)}%`,
+        sub: `${(alpenglow.blsStakeSol / 1_000_000).toFixed(1)}M SOL`,
+      });
+    }
+    if (hasLiveRotorSamples && rotorTolerance.speedupVsTurbine > 0) {
+      items.push({
         label: "PS-P Rotor vs Turbine",
-        value:
-          hasLiveRotorSamples && rotorTolerance.speedupVsTurbine > 0
-            ? `${rotorTolerance.speedupVsTurbine.toFixed(2)}x`
-            : "—",
-        sub: hasLiveRotorSamples
-          ? `${rotorTolerance.adjustedRotorMs} ms Rotor vs ${alpenglow.medianTurbineMs} ms Turbine`
-          : "Awaiting live Shadow-Rotor telemetry",
-        tone: hasLiveRotorSamples ? "text-accent" : "text-white/60",
-      },
-      {
-        label: "Votor Finalized Slot",
-        value: alpenglow.finalizedSlot !== null ? count(alpenglow.finalizedSlot) : "—",
-        sub:
-          alpenglow.slot > 0
-            ? `Chain slot #${count(alpenglow.slot)} · Epoch ${alpenglow.epoch > 0 ? count(alpenglow.epoch) : "—"}`
-            : "Waiting for live chain slot",
-      },
-    ];
+        value: `${rotorTolerance.speedupVsTurbine.toFixed(2)}x`,
+        sub: `${rotorTolerance.adjustedRotorMs} ms vs ${alpenglow.medianTurbineMs} ms`,
+        tone: "text-accent",
+      });
+    }
+    const chainSlot = `Chain slot #${count(alpenglow.slot)}`;
+    const epoch = `Epoch ${count(alpenglow.epoch)}`;
+    items.push(
+      alpenglow.finalizedSlot !== null
+        ? { label: "Votor Finalized Slot", value: count(alpenglow.finalizedSlot), sub: `${chainSlot} · ${epoch}` }
+        : { label: "Chain Slot", value: count(alpenglow.slot), sub: epoch },
+    );
+    return items;
   }, [alpenglow, hasLiveRotorSamples, rotorTolerance]);
 
-  const bankHashStatusText =
+  const [bankHashVerdict, bankHashTone] =
     bankHash.replayStatus === "MATCH"
-      ? "BANKHASH MATCH · /v1/bankhash"
+      ? ["BANKHASH MATCH · ", "font-bold text-up"]
       : bankHash.replayStatus === "MISMATCH"
-        ? "BANKHASH MISMATCH · /v1/bankhash"
-        : bankHash.source === "bankhash"
-          ? "SYNCING · /v1/bankhash"
-          : "AWAITING /v1/bankhash";
+        ? ["BANKHASH MISMATCH · ", "font-bold text-down"]
+        : ["", "text-white/55"];
 
-  const bankHashStatusTone =
-    bankHash.replayStatus === "MATCH"
-      ? "text-up"
-      : bankHash.replayStatus === "MISMATCH"
-        ? "text-down"
-        : "text-[#fbbf24]";
+  const votorRules = [
+    {
+      name: "Fast finalization",
+      needs: `≥ ${VOTOR_FAST_THRESHOLD_PCT}% stake`,
+      tone: "text-up",
+      bars: [["bg-up", VOTOR_FAST_THRESHOLD_PCT]] as const,
+      how: "One round, one NotarVote aggregate",
+      seen: alpenglow.fastFinalizations,
+    },
+    {
+      name: "Slow finalization",
+      needs: `${VOTOR_SLOW_NOTAR_THRESHOLD_PCT}% + ${VOTOR_SLOW_FINAL_THRESHOLD_PCT}%`,
+      tone: "text-accent",
+      bars: [["bg-blood", VOTOR_SLOW_NOTAR_THRESHOLD_PCT], ["bg-accent", VOTOR_SLOW_FINAL_THRESHOLD_PCT]] as const,
+      how: "Two rounds, NotarVote and FinalVote",
+      seen: alpenglow.slowFinalizations,
+    },
+    {
+      name: "Skip certificate",
+      needs: `≥ ${VOTOR_SKIP_THRESHOLD_PCT}% stake`,
+      tone: "text-[#fbbf24]",
+      bars: [["bg-[#fbbf24]", VOTOR_SKIP_THRESHOLD_PCT]] as const,
+      how: "SkipVote over a zeroed hash",
+      seen: alpenglow.skipCerts,
+    },
+  ];
 
   return (
     <div className="space-y-6">
@@ -803,136 +822,73 @@ export function AlpenglowClient() {
       {alpenglow.source !== "unavailable" && <ExplorerMetricStrip items={kpiItems} />}
 
       {/* BLS12-381 Validator Set & Votor Thresholds (shown strictly when live telemetry exists) */}
-      {alpenglow.source !== "unavailable" && (
-      <ExplorerSection
-        title="Alpenglow BLS12-381 Validator Set & Votor Quorum Thresholds"
-        right={
-          <span className="font-mono text-[12px] text-white/55">
-            {alpenglow.source === "alpenglow"
-              ? "Live /v1/alpenglow"
-              : "Chain Slot Only (/v1/alpenglow unavailable)"}
-          </span>
-        }
-        bodyClassName="p-4 space-y-5"
-      >
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {/* Fast Finalization >=80% */}
-          <div className="border border-white/10 bg-ink/70 p-4">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-[12px] font-semibold text-bone">
-                Fast Finalization (1-Round)
-              </span>
-              <span className="font-mono text-[13px] font-bold tabular-nums text-up">
-                &gt;= {VOTOR_FAST_THRESHOLD_PCT}% stake
-              </span>
-            </div>
-            <div className="mt-2.5 h-2 w-full bg-white/8">
-              <div className="h-full bg-up" style={{ width: `${VOTOR_FAST_THRESHOLD_PCT}%` }} />
-            </div>
-            <div className="mt-2.5 flex items-center justify-between font-mono text-[12px] text-white/55">
-              <span>Single NotarVote BLS G2 agg</span>
-              <span className="tabular-nums text-bone">
-                {count(alpenglow.fastFinalizations)} certs
-              </span>
-            </div>
-          </div>
-
-          {/* Slow Finalization 60% + 60% */}
-          <div className="border border-white/10 bg-ink/70 p-4">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-[12px] font-semibold text-bone">
-                Slow Finalization (2-Round)
-              </span>
-              <span className="font-mono text-[13px] font-bold tabular-nums text-accent">
-                {VOTOR_SLOW_NOTAR_THRESHOLD_PCT}% + {VOTOR_SLOW_FINAL_THRESHOLD_PCT}%
-              </span>
-            </div>
-            <div className="mt-2.5 grid grid-cols-2 gap-1.5">
-              <div className="h-2 bg-white/8">
-                <div
-                  className="h-full bg-blood"
-                  style={{ width: `${VOTOR_SLOW_NOTAR_THRESHOLD_PCT}%` }}
-                />
+      {alpenglow.source === "alpenglow" && (
+        <ExplorerSection
+          title="Votor Quorum Thresholds"
+          right={<span className="font-mono text-[12px] text-white/55">/v1/alpenglow</span>}
+          bodyClassName="p-4 space-y-5"
+        >
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            {votorRules.map(({ name, needs, tone, bars, how, seen }) => (
+              <div key={name} className="min-w-0 border border-white/10 bg-ink/70 p-4">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                  <span className="text-[13.5px] font-semibold text-bone">{name}</span>
+                  <span className={`whitespace-nowrap font-mono text-[13px] font-bold tabular-nums ${tone}`}>{needs}</span>
+                </div>
+                <div className="mt-2.5 flex gap-1.5">
+                  {bars.map(([color, share]) => (
+                    <div key={color} className="h-2 flex-1 bg-white/8">
+                      <div className={`h-full ${color}`} style={{ width: `${share}%` }} />
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-2.5 text-[12px] leading-snug text-white/55">
+                  {how}
+                  {seen > 0 && <span className="tabular-nums text-bone"> · {count(seen)} seen</span>}
+                </p>
               </div>
-              <div className="h-2 bg-white/8">
-                <div
-                  className="h-full bg-accent"
-                  style={{ width: `${VOTOR_SLOW_FINAL_THRESHOLD_PCT}%` }}
-                />
+            ))}
+          </div>
+
+          <div
+            className={`grid grid-cols-1 gap-px border border-white/10 bg-white/10 ${
+              alpenglow.certsVerified > 0 ? "sm:grid-cols-4" : "sm:grid-cols-3"
+            }`}
+          >
+            <div className="bg-panel px-3.5 py-2.5">
+              <p className="text-[12px] text-white/50">Prime-Order Subgroup Check</p>
+              <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-up">
+                {alpenglow.subgroupVerifiedCount > 0
+                  ? `${count(alpenglow.subgroupVerifiedCount)} keys`
+                  : "G1 & G2 enforced"}
+              </p>
+            </div>
+            {alpenglow.certsVerified > 0 && (
+              <div className="bg-panel px-3.5 py-2.5">
+                <p className="text-[12px] text-white/50">Certificates Verified</p>
+                <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
+                  {count(alpenglow.certsVerified)}
+                </p>
               </div>
-            </div>
-            <div className="mt-2.5 flex items-center justify-between font-mono text-[12px] text-white/55">
-              <span>NotarVote (&gt;=60%) + FinalVote (&gt;=60%)</span>
-              <span className="tabular-nums text-bone">
-                {count(alpenglow.slowFinalizations)} certs
-              </span>
-            </div>
-          </div>
-
-          {/* Skip Certificate >=60% */}
-          <div className="border border-white/10 bg-ink/70 p-4">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-[12px] font-semibold text-bone">
-                Skip Certificate
-              </span>
-              <span className="font-mono text-[13px] font-bold tabular-nums text-[#fbbf24]">
-                &gt;= {VOTOR_SKIP_THRESHOLD_PCT}% stake
-              </span>
-            </div>
-            <div className="mt-2.5 h-2 w-full bg-white/8">
-              <div
-                className="h-full bg-[#fbbf24]"
-                style={{ width: `${VOTOR_SKIP_THRESHOLD_PCT}%` }}
-              />
-            </div>
-            <div className="mt-2.5 flex items-center justify-between font-mono text-[12px] text-white/55">
-              <span>SkipVote (zeroed 32B hash)</span>
-              <span className="tabular-nums text-bone">{count(alpenglow.skipCerts)} skips</span>
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-px border border-white/10 bg-white/10 sm:grid-cols-4">
-          <div className="bg-panel px-3.5 py-2.5">
-            <p className="text-[12px] text-white/50">VoteStateV4 BLS G1 Keys</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
-              {count(alpenglow.blsValidatorsLoaded)} / {count(alpenglow.totalValidators)}
-            </p>
-            {alpenglow.blsValidatorsLoaded === 0 && (
-              <p className="mt-0.5 font-mono text-[12px] text-white/50">
-                0 active (pre-activation)
-              </p>
             )}
-          </div>
-          <div className="bg-panel px-3.5 py-2.5">
-            <p className="text-[12px] text-white/50">Prime-Order Subgroup Check</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold text-up">
-              {alpenglow.subgroupVerifiedCount > 0
-                ? `${count(alpenglow.subgroupVerifiedCount)} VERIFIED`
-                : "G1 & G2 ENFORCED"}
-            </p>
-          </div>
-          <div className="bg-panel px-3.5 py-2.5">
-            <p className="text-[12px] text-white/50">Certificates Verified</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
-              {count(alpenglow.certsVerified)}
-            </p>
-          </div>
-          <div className="bg-panel px-3.5 py-2.5">
-            <p className="text-[12px] text-white/50">Active Epoch Stake</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
-              {alpenglow.activeStakeSol > 0
-                ? `${(alpenglow.activeStakeSol / 1_000_000).toFixed(2)}M SOL`
-                : "0 SOL"}
-            </p>
-            {alpenglow.blsStakeCoveragePct !== null && (
-              <p className="mt-0.5 font-mono text-[12px] tabular-nums text-white/50">
-                BLS stake coverage: {alpenglow.blsStakeCoveragePct.toFixed(2)}%
+            <div className="bg-panel px-3.5 py-2.5">
+              <p className="text-[12px] text-white/50">Validator Set Root</p>
+              <Link
+                href="/verify-rpc"
+                title={alpenglow.validatorSetRoot ?? undefined}
+                className="mt-1 block font-mono text-[14px] font-semibold text-bone hover:text-accent"
+              >
+                {alpenglow.validatorSetRoot ? short(alpenglow.validatorSetRoot, 6) : "—"}
+              </Link>
+            </div>
+            <div className="bg-panel px-3.5 py-2.5">
+              <p className="text-[12px] text-white/50">Connected Peers</p>
+              <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
+                {alpenglow.peers !== null ? count(alpenglow.peers) : "—"}
               </p>
-            )}
+            </div>
           </div>
-        </div>
-      </ExplorerSection>
+        </ExplorerSection>
       )}
 
       {/* Turbine Now vs. Rotor Tomorrow PS-P Split Radar + Adversarial Drop Slider */}
@@ -978,11 +934,11 @@ export function AlpenglowClient() {
               className="slide"
             />
             <div className="mt-1 flex justify-between font-mono text-[12px] tabular-nums text-white/45">
-              <span>0% (Nominal)</span>
+              <span>0%<span className="max-sm:hidden"> (Nominal)</span></span>
               <span>5%</span>
               <span>10%</span>
               <span>15%</span>
-              <span>20% (Byzantine Ceiling)</span>
+              <span>20%<span className="max-sm:hidden"> (Byzantine Ceiling)</span></span>
             </div>
           </div>
 
@@ -1002,9 +958,7 @@ export function AlpenglowClient() {
                 {hasLiveRotorSamples ? `${rotorTolerance.adjustedRotorMs.toFixed(1)} ms` : "—"}
               </dd>
               <p className="mt-0.5 font-mono text-[12px] text-white/50">
-                {hasLiveRotorSamples
-                  ? `+${rotorTolerance.extraTailMs.toFixed(1)} ms tail shift`
-                  : "Awaiting live Rotor telemetry"}
+                {hasLiveRotorSamples ? `+${rotorTolerance.extraTailMs.toFixed(1)} ms tail shift` : "\u00A0"}
               </p>
             </div>
             <div className="bg-panel px-3.5 py-2.5">
@@ -1114,9 +1068,7 @@ export function AlpenglowClient() {
       <ExplorerSection
         title="Live BankHash & Deterministic Sealevel Replay Strip"
         right={
-          <span className={`font-mono text-[12px] font-bold ${bankHashStatusTone}`}>
-            {bankHashStatusText}
-          </span>
+          <span className={`font-mono text-[12px] ${bankHashTone}`}>{bankHashVerdict}/v1/bankhash</span>
         }
         bodyClassName="divide-y divide-white/10"
       >
@@ -1181,7 +1133,7 @@ export function AlpenglowClient() {
             <dt className="text-[12px] text-white/50">Parallel Execution Lanes</dt>
             <dd className="mt-1 font-mono text-[15px] font-bold tabular-nums text-bone">
               {bankHash.parallelWorkers !== null
-                ? `${bankHash.parallelWorkers} Blood SVM lanes`
+                ? `${bankHash.parallelWorkers} Blood SVM ${bankHash.parallelWorkers === 1 ? "lane" : "lanes"}`
                 : "—"}
             </dd>
           </div>

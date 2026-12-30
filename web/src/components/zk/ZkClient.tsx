@@ -557,7 +557,8 @@ export function ZkClient() {
       fetchJson(ZK_STATUS_API_URL),
       fetchJson(ZK_LIVE_FALLBACK_URL),
     ]);
-    setStatus(normalizeZkStatus(zkRaw, liveRaw));
+    const newest = normalizeZkStatus(zkRaw, liveRaw);
+    setStatus((had) => (newest.source !== "zk-status" && had.source === "zk-status" ? had : newest));
     setRefreshing(false);
   }, []);
 
@@ -648,17 +649,17 @@ export function ZkClient() {
     const isLive = status.source === "zk-status";
     const grothSub =
       status.groth16MedianVerifyUs !== null
-        ? `${(status.groth16MedianVerifyUs / 1000).toFixed(2)} ms live median · ${count(status.groth16ValidCount)} valid`
+        ? `${(status.groth16MedianVerifyUs / 1000).toFixed(2)} ms median · ${count(status.groth16ValidCount)} valid`
         : isLive
           ? `${count(status.groth16ValidCount)} valid · ${GROTH16_COMPRESSED_PROOF_BYTES}B BN254 Groth16`
-          : "Awaiting /v1/zk/status";
+          : undefined;
 
     const v1Count = status.trees.filter((t) => t.treeVersion === "v1").length;
     const v2Count = status.trees.filter((t) => t.treeVersion === "v2").length;
 
     const treeLabel = hasIndependentAudit
       ? "Poseidon Root Audit (Live)"
-      : "On-Chain Light Trees (V1 & V2)";
+      : "On-Chain Light Trees";
 
     const treeValue = !isLive
       ? "—"
@@ -669,12 +670,12 @@ export function ZkClient() {
           : `${parity.onchainCount}/${parity.totalCount} PARSED`;
 
     const treeSub = !isLive
-      ? "Awaiting /v1/zk/status"
+      ? undefined
       : parity.totalCount === 0
-        ? "No state trees reported by /v1/zk/status"
+        ? undefined
         : hasIndependentAudit
           ? "Independent computed_root vs onchain_root"
-          : `${v1Count} V1 Concurrent · ${v2Count} V2 BatchMta`;
+          : `${v1Count} V1 · ${v2Count} V2`;
 
     const treeTone =
       parity.totalCount === 0
@@ -687,30 +688,44 @@ export function ZkClient() {
             ? "text-up"
             : "text-white/60";
 
+    // What nobody has asked for yet makes room for what the trees say themselves.
+    const leaves = status.trees.reduce((sum, t) => sum + (t.kind.startsWith("State") ? (t.leaves ?? 0) : 0), 0);
+    const updates = status.trees.reduce((sum, t) => sum + (t.seq ?? 0), 0);
+
     return [
-      {
-        label: "Live Groth16 Verifications",
-        value: isLive ? count(status.groth16VerifiedTotal) : "—",
-        sub: grothSub,
-        tone: isLive && status.groth16VerifiedTotal > 0 ? "text-up" : "text-bone",
-      },
+      status.groth16VerifiedTotal > 0
+        ? {
+            label: "Live Groth16 Verifications",
+            value: count(status.groth16VerifiedTotal),
+            sub: grothSub,
+            tone: "text-up",
+          }
+        : {
+            label: "Compressed Leaves",
+            value: leaves > 0 ? count(leaves) : "—",
+            sub: "In the state trees",
+          },
       {
         label: treeLabel,
         value: treeValue,
         sub: treeSub,
         tone: treeTone,
       },
+      status.compressedAccountsIndexed > 0
+        ? {
+            label: "Indexed Compressed Accounts",
+            value: count(status.compressedAccountsIndexed),
+            sub: `${count(status.totalCompressedTxs)} compressed txs`,
+          }
+        : {
+            label: "Root Updates",
+            value: updates > 0 ? count(updates) : "—",
+            sub: status.indexedSlot > 0 ? `Slot #${count(status.indexedSlot)}` : undefined,
+          },
       {
-        label: "Indexed Compressed Accounts",
-        value: isLive ? count(status.compressedAccountsIndexed) : "—",
-        sub: isLive
-          ? `${count(status.totalCompressedTxs)} compressed txs · Slot ${status.indexedSlot > 0 ? `#${count(status.indexedSlot)}` : "—"}`
-          : "Awaiting /v1/zk/status stream",
-      },
-      {
-        label: "External Photon / Helius Calls",
+        label: "External Indexer Calls",
         value: isLive ? `${status.externalPhotonCalls + status.externalHeliusCalls}` : "—",
-        sub: "100% sovereign Blood StateDb + BN254 pairing",
+        sub: "All from Blood's own state",
         tone:
           isLive && status.externalPhotonCalls + status.externalHeliusCalls === 0
             ? "text-up"

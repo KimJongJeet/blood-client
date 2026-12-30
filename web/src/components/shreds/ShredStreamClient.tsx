@@ -23,7 +23,7 @@ import {
 } from "@/lib/blood-socket";
 import { toClipboard } from "@/lib/clipboard";
 import { atNode } from "@/lib/door";
-import { count } from "@/lib/format";
+import { count, short } from "@/lib/format";
 
 // --- PURE_TESTABLE_BEGIN ---
 
@@ -132,7 +132,15 @@ export interface ShredsTelemetry {
   totalBytes: number | null;
   filteredBytes: number | null;
   totalTransactions: number | null;
+  totalEntries: number | null;
   entries: ShredFecEntry[];
+}
+
+/** The counters of the stream at one moment. */
+export interface StreamMark {
+  atMs: number;
+  entries: number;
+  transactions: number;
 }
 
 const PROGRAM_BY_ID = new Map<string, ShredProgramSpec>(
@@ -521,8 +529,31 @@ export function parseShredsTelemetry(raw: unknown, nowMs = Date.now()): ShredsTe
     totalBytes,
     filteredBytes,
     totalTransactions,
+    totalEntries: asNonNegInt(obj.totalEntries ?? obj.total_entries),
     entries,
   };
+}
+
+/** Adds a look at the counters to the last ones. Counters that fell belong to a stream that started anew. */
+export function withMark(marks: readonly StreamMark[], next: StreamMark, kept = 6): StreamMark[] {
+  const last = marks[marks.length - 1];
+  const goesOn = last && next.atMs > last.atMs && next.entries >= last.entries && next.transactions >= last.transactions;
+  return [...(goesOn ? marks : []), next].slice(-kept);
+}
+
+/** What flows per second between the first and the last look; null before there is a second one. */
+export function streamRates(marks: readonly StreamMark[]): { entries: number; transactions: number } | null {
+  if (marks.length < 2) return null;
+  const [first, last] = [marks[0], marks[marks.length - 1]];
+  const seconds = (last.atMs - first.atMs) / 1000;
+  return {
+    entries: Math.round((last.entries - first.entries) / seconds),
+    transactions: Math.round((last.transactions - first.transactions) / seconds),
+  };
+}
+
+export function formatLatency(us: number): string {
+  return us >= 1_000 ? `${(us / 1_000).toFixed(1)} ms` : `${us} us`;
 }
 
 export function formatEntryBytes(bytes: number | null): string {
@@ -612,11 +643,11 @@ export function ShredStreamClient() {
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
   const [telemetry, setTelemetry] = useState<ShredsTelemetry | null>(null);
-  const [feedMode, setFeedMode] = useState<"connecting" | "shreds" | "awaiting">("connecting");
+  const [live, setLive] = useState(false);
+  const [marks, setMarks] = useState<StreamMark[]>([]);
   const [liveSlot, setLiveSlot] = useState<number>(0);
   const [liveNodes, setLiveNodes] = useState<number>(0);
   const [liveRttMs, setLiveRttMs] = useState<number | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
   const [entries, setEntries] = useState<ShredFecEntry[]>([]);
 
   const pausedRef = useRef(paused);
@@ -682,7 +713,6 @@ export function ShredStreamClient() {
       onOpen: (transport) => {
         if (cancelled) return;
         activeTransport = transport;
-        setWsConnected(true);
         const id = transport.nextId();
         slotReqId = id;
         try {
@@ -719,7 +749,6 @@ export function ShredStreamClient() {
       onClose: () => {
         if (cancelled) return;
         activeTransport = null;
-        setWsConnected(false);
         slotSubId = null;
         slotReqId = null;
       },
@@ -777,17 +806,18 @@ export function ShredStreamClient() {
 
         if (!stopped && parsedShreds) {
           setTelemetry(parsedShreds);
+          const { totalEntries, totalTransactions } = parsedShreds;
+          if (totalEntries !== null && totalTransactions !== null) {
+            const mark = { atMs: Date.now(), entries: totalEntries, transactions: totalTransactions };
+            setMarks((had) => withMark(had, mark));
+          }
           if (parsedShreds.slot > 0) {
             setLiveSlot((prev) => Math.max(prev, parsedShreds.slot));
           }
-          if (parsedShreds.entries.length > 0) {
-            setFeedMode("shreds");
-            mergeEntries(parsedShreds.entries);
-          } else {
-            setFeedMode("awaiting");
-          }
+          setLive(parsedShreds.entries.length > 0);
+          mergeEntries(parsedShreds.entries);
         } else if (!stopped) {
-          setFeedMode("awaiting");
+          setLive(false);
         }
 
         // Optionally refresh chain head slot from `/api/live` without fabricating any shred rows.
@@ -894,43 +924,35 @@ export function ShredStreamClient() {
   const kpiItems = useMemo(() => {
     const rsSub =
       telemetry?.rsFecRecoveredTotal !== null && telemetry?.rsFecRecoveredTotal !== undefined
-        ? `${compactCount(telemetry.rsFecRecoveredTotal)} recovered${
-            telemetry.recoveryRatePct !== null ? ` · ${telemetry.recoveryRatePct}% ratio` : ""
-          }`
-        : "32 data + 32 coding · /dev/shm ring";
+        ? telemetry.recoveryRatePct !== null
+          ? `${telemetry.recoveryRatePct}% recovered`
+          : `${compactCount(telemetry.rsFecRecoveredTotal)} recovered`
+        : "32 data + 32 coding";
 
-    const headSub =
-      feedMode === "shreds"
-        ? `Live /v1/shreds${telemetry?.setsPerSec ? ` · ${telemetry.setsPerSec} sets/s` : ""}`
-        : wsConnected
-          ? `WS slotSubscribe${liveNodes > 0 ? ` · ${count(liveNodes)} peers` : ""}`
-          : liveNodes > 0
-            ? `/api/live · ${count(liveNodes)} peers`
-            : "Waiting for /v1/shreds";
+    const headSub = liveNodes > 0 ? `${count(liveNodes)} peers` : "";
 
     const leadValue =
       telemetry?.medianLeadMs !== null && telemetry?.medianLeadMs !== undefined
         ? `+${telemetry.medianLeadMs} ms`
         : medianFecLatencyUs !== null
-          ? `${medianFecLatencyUs} us FEC`
+          ? formatLatency(medianFecLatencyUs)
           : liveRttMs !== null
             ? `${liveRttMs} ms RTT`
             : "—";
 
     const leadSub =
       telemetry?.medianLeadMs !== null && telemetry?.medianLeadMs !== undefined
-        ? `${
-            telemetry.subscribers !== null ? `${count(telemetry.subscribers)} gRPC streams · ` : ""
-          }vs standard RPC`
+        ? "vs standard RPC"
         : medianFecLatencyUs !== null
-          ? `Live batch median · ${telemetry?.subscribers ?? 0} gRPC streams`
-          : "Awaiting live /v1/shreds timing";
+          ? "Median per batch"
+          : "";
+    const rates = streamRates(marks);
 
     return [
       {
-        label: "ShredStream Endpoint",
-        value: SHREDSTREAM_GRPC_HOST,
-        sub: "TLS 1.3 h2c · Jito drop-in",
+        label: "Entries per Second",
+        value: rates ? count(rates.entries) : "…",
+        sub: rates ? `${count(rates.transactions)} tx per second` : "",
         tone: "text-bone",
       },
       {
@@ -952,25 +974,12 @@ export function ShredStreamClient() {
         tone: leadValue !== "—" ? "text-up" : "text-white/60",
       },
     ];
-  }, [activeSlot, feedMode, liveNodes, liveRttMs, medianFecLatencyUs, telemetry, wsConnected]);
+  }, [activeSlot, liveNodes, liveRttMs, marks, medianFecLatencyUs, telemetry]);
 
   const streamHeaderRight = useMemo(() => {
-    const modeLabel =
-      feedMode === "shreds"
-        ? "Live · /v1/shreds"
-        : feedMode === "awaiting"
-          ? "Awaiting live FEC batches · /v1/shreds"
-          : "Connecting…";
-    const modeTone =
-      feedMode === "shreds"
-        ? "text-up"
-        : feedMode === "awaiting"
-          ? "text-[#fbbf24]"
-          : "text-white/60";
-
     return (
       <div className="flex flex-wrap items-center gap-2.5 font-mono text-[12px] tabular-nums">
-        <span className={`font-semibold ${modeTone}`}>{modeLabel}</span>
+        <span className={live ? "font-semibold text-up" : "text-white/60"}>{live ? "Live · " : ""}/v1/shreds</span>
         <button
           type="button"
           onClick={() => setPaused((prev) => !prev)}
@@ -994,7 +1003,7 @@ export function ShredStreamClient() {
         </button>
       </div>
     );
-  }, [feedMode, paused]);
+  }, [live, paused]);
 
   return (
     <div className="min-w-0 space-y-5 pb-10">
@@ -1007,13 +1016,13 @@ export function ShredStreamClient() {
       {/* 1. 2-Column Endpoint & Protocol Strip */}
       <section
         aria-label="Blood ShredStream gRPC endpoints"
-        className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-white/10 bg-white/10 md:grid-cols-2"
+        className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-white/10 bg-white/10 lg:grid-cols-2"
       >
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
             <span className="shrink-0 font-medium text-white/65">ShredStream Endpoint</span>
             <span className="truncate font-mono text-[12px] text-up">
-              Drop-in · TLS 1.3 · 0 External RPC
+              Drop-in · TLS 1.3<span className="max-sm:hidden"> · 0 External RPC</span>
             </span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
@@ -1041,7 +1050,7 @@ export function ShredStreamClient() {
             </Link>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
-            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[13.5px]">
+            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate lg:text-[12.5px] xl:text-[13.5px]">
               {SHREDSTREAM_METHOD}
             </code>
             <CopyHashButton
@@ -1082,13 +1091,13 @@ export function ShredStreamClient() {
       {/* 3. Live Entry Stream Table (Hidden when no live /v1/shreds batches have arrived) */}
       {entries.length > 0 && (
       <ExplorerSection title="Live Entry Stream" right={streamHeaderRight} className="min-w-0">
-        <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] font-medium text-white/60 sm:grid sm:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] sm:items-center sm:gap-3">
+        <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 font-mono text-[12px] font-medium text-white/60 md:grid md:grid-cols-[104px_64px_140px_100px_72px_minmax(0,1fr)] lg:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] md:items-center md:gap-3">
           <span>Slot</span>
           <span>FEC Set</span>
           <span>RS-FEC</span>
           <span className="text-right">Entries Bytes</span>
           <span className="text-right">Tx Count</span>
-          <span className="text-right">Lead / FEC Latency</span>
+          <span className="text-right">FEC Latency</span>
         </div>
 
         <ul className="divide-y divide-white/[0.07]">
@@ -1096,7 +1105,7 @@ export function ShredStreamClient() {
             const fecStatusText = row.rsFecRecovered
               ? row.recoveredShreds !== null
                 ? `Recovered (+${row.recoveredShreds})`
-                : "RS-FEC Recovered"
+                : "Recovered"
               : "Clean 32/32";
             const fecStatusTone = row.rsFecRecovered ? "text-[#fbbf24]" : "text-up";
             const leadPct = leadBarPct(row.arrivalLeadMs, maxRowLeadMs);
@@ -1104,60 +1113,60 @@ export function ShredStreamClient() {
               row.arrivalLeadMs !== null
                 ? `${row.arrivalLeadMs >= 0 ? "+" : ""}${row.arrivalLeadMs.toFixed(1)} ms`
                 : row.fecLatencyUs !== null
-                  ? `${row.fecLatencyUs} us`
+                  ? formatLatency(row.fecLatencyUs)
                   : "—";
 
             return (
               <li
                 key={row.id}
-                className={`px-4 py-2.5 font-mono text-[12px] tabular-nums transition-colors hover:bg-blood/[0.05] sm:grid sm:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] sm:items-center sm:gap-3 sm:py-2 ${
+                className={`px-4 py-2.5 font-mono text-[12px] tabular-nums transition-colors hover:bg-blood/[0.05] md:grid md:grid-cols-[104px_64px_140px_100px_72px_minmax(0,1fr)] lg:grid-cols-[128px_86px_150px_116px_86px_minmax(0,1fr)] md:items-center md:gap-3 md:py-2 ${
                   idx === 0 ? "border-l-2 border-l-blood bg-blood/[0.045] pl-[14px]" : ""
                 }`}
               >
                 {/* Slot + Mobile Timing */}
-                <div className="flex items-baseline justify-between gap-2 sm:block">
+                <div className="flex items-baseline justify-between gap-2 md:block">
                   <Link
                     href={`/explorer/block/${row.slot}`}
                     className="font-semibold text-bone transition-colors hover:text-accent"
                   >
                     #{count(row.slot)}
                   </Link>
-                  <span className="font-semibold text-up sm:hidden">{timingLabel}</span>
+                  <span className="font-semibold text-up md:hidden">{timingLabel}</span>
                 </div>
 
                 {/* FEC Set */}
-                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] sm:mt-0 sm:block">
+                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] md:mt-0 md:block">
                   <span className="text-white/75">
-                    <span className="text-white/45 sm:hidden">FEC </span>#{row.fecSet}
+                    <span className="text-white/45 md:hidden">FEC </span>#{row.fecSet}
                   </span>
-                  <span className={`font-semibold sm:hidden ${fecStatusTone}`}>
+                  <span className={`font-semibold md:hidden ${fecStatusTone}`}>
                     {fecStatusText}
                   </span>
                 </div>
 
                 {/* Desktop RS-FEC */}
-                <span className={`hidden font-semibold sm:block ${fecStatusTone}`}>
+                <span className={`hidden font-semibold md:block ${fecStatusTone}`}>
                   {fecStatusText}
                 </span>
 
                 {/* Entries Bytes */}
-                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-white/75 sm:mt-0 sm:block sm:text-right">
-                  <span className="text-white/50 sm:hidden">
+                <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-white/75 md:mt-0 md:block md:text-right">
+                  <span className="text-white/50 md:hidden">
                     {formatEntryBytes(row.entriesBytes)}
                   </span>
-                  <span className="hidden sm:inline">{formatEntryBytes(row.entriesBytes)}</span>
-                  <span className="text-white/70 sm:hidden">
+                  <span className="hidden md:inline">{formatEntryBytes(row.entriesBytes)}</span>
+                  <span className="text-white/70 md:hidden">
                     {row.txCount > 0 ? `${count(row.txCount)} txs` : "—"}
                   </span>
                 </div>
 
                 {/* Desktop Tx Count */}
-                <span className="hidden text-right text-bone sm:block">
+                <span className="hidden text-right text-bone md:block">
                   {row.txCount > 0 ? count(row.txCount) : "—"}
                 </span>
 
                 {/* Desktop Arrival Lead / Live FEC Latency */}
-                <div className="hidden items-center justify-end gap-2.5 sm:flex">
+                <div className="hidden items-center justify-end gap-2.5 md:flex">
                   {leadPct > 0 && (
                     <div className="h-[4px] w-full max-w-[140px] overflow-hidden rounded-[2px] bg-white/[0.06]">
                       <div
@@ -1333,7 +1342,7 @@ export function ShredStreamClient() {
                           </span>
                         </span>
                         <span className="block truncate font-mono text-[12px] text-white/55">
-                          {prog.programId}
+                          {short(prog.programId)}
                         </span>
                       </span>
                     </span>
@@ -1403,7 +1412,7 @@ export function ShredStreamClient() {
                 <span>{copiedHeader ? "Copied Header" : "Copy Header"}</span>
               </button>
             </div>
-            <div className="max-h-[84px] overflow-auto rounded-[8px] border border-white/10 bg-ink px-3 py-2 font-mono text-[12px] leading-[1.5] text-white/85 break-all">
+            <div className="max-h-[144px] overflow-auto rounded-[8px] border border-white/10 bg-ink px-3 py-2 font-mono text-[12px] leading-[1.5] text-white/85 break-all">
               {filterResult.count > 0
                 ? `${filterResult.headerName}: ${filterResult.headerValue}`
                 : "No filter header — streaming 100% of mainnet entries"}

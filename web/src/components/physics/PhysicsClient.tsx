@@ -11,6 +11,7 @@ import Link from "next/link";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ExplorerEmpty,
   type ExplorerMetricItem,
   ExplorerMetricStrip,
   ExplorerSection,
@@ -52,7 +53,7 @@ export interface VerifyTileLane {
 }
 
 export interface PipelineStageMetric {
-  id: "turbine" | "fec" | "verify" | "bshm" | "svm" | "stream";
+  id: "turbine" | "fec" | "verify" | "block" | "bshm" | "stream";
   label: string;
   sublabel: string;
   latencyUs: number | null;
@@ -111,6 +112,9 @@ export interface PhysicsSnapshot {
   recentSlots: PhysicsSlotSnapshot[];
   tiles: VerifyTileLane[];
   pipeline: PipelineStageMetric[];
+  /** The slot the pipeline is about: the newest one that has gone all the way. */
+  pipelineSlot: number;
+  /** From the first shred of that slot until it lay in the shared ring. */
   totalPipelineUs: number | null;
 }
 
@@ -428,108 +432,90 @@ function avgPositive(values: readonly (number | null)[]): number | null {
   return n > 0 ? Math.round(sum / n) : null;
 }
 
+/** Microseconds from one moment of a slot to a later one; null when one of them is not known. */
+function between(from: number | null, to: number | null): number | null {
+  return from !== null && to !== null && to >= from ? to - from : null;
+}
+
+/**
+ * The way of one slot through the node. Every time of `/v1/physics` counts from the birth of the slot,
+ * so a stage lasts as long as from its first to its last moment.
+ */
 function parsePipelineStages(
   rawPipeline: unknown,
-  activeSlot: PhysicsSlotSnapshot,
-  metrics: {
-    tvuShreds: number;
-    answered: number;
-    codingShreds: number;
-    fecRecovered: number;
-    verifyParallel: number | null;
-    verifyWorkers: number | null;
-    shmPublished: number | null;
-    passed: number | null;
-    tilesAvgUs: number | null;
-  },
+  slot: PhysicsSlotSnapshot,
+  metrics: { verifyWorkers: number | null; shmPublished: number | null; tilesAvgUs: number | null },
 ): PipelineStageMetric[] {
   const p = asObj(rawPipeline);
+  const reported = (...names: string[]) => {
+    for (const name of names) {
+      const us = asNonNegInt(p[name]);
+      if (us !== null) return us;
+    }
+    return null;
+  };
+  const coding = slot.sets.reduce((sum, row) => sum + row.codingCount, 0);
+  const streamUs = reported("streamUs", "stream_us", "grpcUs", "grpc_us", "wsUs", "ws_us");
 
-  const turbineUs =
-    asNonNegInt(p.turbineUs ?? p.turbine_us ?? p.ingestUs ?? p.ingest_us) ??
-    avgPositive(activeSlot.sets.map((s) => s.firstShredUs));
-
-  const fecUs =
-    asNonNegInt(p.fecUs ?? p.fec_us ?? p.rsFecUs ?? p.rs_fec_us) ??
-    avgPositive(activeSlot.sets.map((s) => s.rsDecodeUs));
-
-  const verifyUs =
-    asNonNegInt(p.verifyUs ?? p.verify_us ?? p.sigverifyUs ?? p.sigverify_us) ??
-    avgPositive(activeSlot.sets.map((s) => s.verifyUs)) ??
-    metrics.tilesAvgUs;
-
-  const bshmUs =
-    asNonNegInt(p.bshmUs ?? p.bshm_us ?? p.shmUs ?? p.shm_us) ?? activeSlot.bshmPubUs;
-
-  const svmUs =
-    asNonNegInt(p.svmUs ?? p.svm_us ?? p.execUs ?? p.exec_us) ?? activeSlot.confirmUs;
-
-  const streamUs = asNonNegInt(
-    p.streamUs ?? p.stream_us ?? p.grpcUs ?? p.grpc_us ?? p.wsUs ?? p.ws_us,
-  );
-
-  return [
+  const stages: PipelineStageMetric[] = [
     {
       id: "turbine",
       label: "Turbine / Repair",
-      sublabel: "UDP TVU + Repair",
-      latencyUs: turbineUs,
-      throughput: `${count(metrics.tvuShreds)} tvu · ${count(metrics.answered)} rep`,
+      sublabel: "Filling one FEC set",
+      latencyUs:
+        reported("turbineUs", "turbine_us", "ingestUs", "ingest_us") ??
+        avgPositive(slot.sets.map((s) => between(s.firstShredUs, s.closeUs))),
+      throughput: `${count(slot.turbineInSlot)} tvu · ${count(slot.repairInSlot)} rep`,
       accent: "bone",
     },
     {
       id: "fec",
       label: "RS-FEC",
       sublabel: "Blood GF(2^8)",
-      latencyUs: fecUs,
-      throughput: `${count(metrics.fecRecovered)} rec · ${count(metrics.codingShreds)} parity`,
+      latencyUs:
+        reported("fecUs", "fec_us", "rsFecUs", "rs_fec_us") ?? avgPositive(slot.sets.map((s) => s.rsDecodeUs)),
+      throughput: `${count(slot.fecRecoveredInSlot)} rec · ${count(coding)} parity`,
       accent: "crimson",
     },
     {
       id: "verify",
       label: "Verify Tiles",
-      sublabel:
-        metrics.verifyWorkers !== null ? `${metrics.verifyWorkers}x Ed25519` : "Ed25519 Verify",
-      latencyUs: verifyUs,
-      throughput:
-        metrics.verifyParallel !== null
-          ? `${count(metrics.verifyParallel)} sigs`
-          : `${count(activeSlot.verifyMidSlotHits)} mid-slot hits`,
+      sublabel: metrics.verifyWorkers !== null ? `${metrics.verifyWorkers}x Ed25519` : "Ed25519",
+      latencyUs:
+        reported("verifyUs", "verify_us", "sigverifyUs", "sigverify_us") ??
+        avgPositive(slot.sets.map((s) => s.verifyUs)) ??
+        metrics.tilesAvgUs,
+      throughput: `${count(slot.transactions)} txs`,
       accent: "amber",
+    },
+    {
+      id: "block",
+      label: "Whole Block",
+      sublabel: "Last shred to verified",
+      latencyUs: between(slot.endsBlockUs, slot.confirmUs),
+      throughput: `${count(slot.setsClosed)} sets closed`,
+      accent: "bone",
     },
     {
       id: "bshm",
       label: "/dev/shm BSHM v3",
       sublabel: "Zero-Copy Ring",
-      latencyUs: bshmUs,
-      throughput:
-        metrics.shmPublished !== null
-          ? `${count(metrics.shmPublished)} pub`
-          : activeSlot.bshmPubUs !== null
-            ? `${count(activeSlot.setsClosed)} sets closed`
-            : "Awaiting ring timing",
+      latencyUs: reported("bshmUs", "bshm_us", "shmUs", "shm_us") ?? between(slot.confirmUs, slot.bshmPubUs),
+      throughput: metrics.shmPublished !== null ? `${count(metrics.shmPublished)} pub` : "Verified to published",
       accent: "up",
     },
-    {
-      id: "svm",
-      label: "SVM",
-      sublabel: "sBPF Runtime",
-      latencyUs: svmUs,
-      throughput:
-        metrics.passed !== null
-          ? `${count(metrics.passed)} blocks`
-          : `${count(activeSlot.transactions)} txs in slot`,
-      accent: "bone",
-    },
-    {
+  ];
+  if (streamUs !== null) {
+    stages.push({
       id: "stream",
       label: "gRPC / WS",
       sublabel: "Edge Broadcast",
       latencyUs: streamUs,
-      throughput: streamUs !== null ? "Live stream" : "Awaiting fanout metric",
+      throughput: "Live stream",
       accent: "up",
-    },
-  ];
+    });
+  }
+  return stages;
 }
 
 /**
@@ -635,25 +621,14 @@ export function normalizePhysicsSnapshot(
 
   const tilesAvgUs = avgPositive(tiles.map((t) => t.verifyUs));
 
-  const pipeline = parsePipelineStages(obj.pipeline ?? obj.pipelineUs ?? obj.pipeline_us, activeSlot, {
-    tvuShreds,
-    answered,
-    codingShreds,
-    fecRecovered,
-    verifyParallel,
+  const through = parsedSlots.find((s) => s.bshmPubUs !== null) ?? activeSlot;
+  const pipeline = parsePipelineStages(obj.pipeline ?? obj.pipelineUs ?? obj.pipeline_us, through, {
     verifyWorkers,
     shmPublished,
-    passed,
     tilesAvgUs,
   });
-
-  const nonNullStageLatencies = pipeline
-    .map((stage) => stage.latencyUs)
-    .filter((v): v is number => v !== null && v > 0);
-  const totalPipelineUs =
-    nonNullStageLatencies.length > 0
-      ? nonNullStageLatencies.reduce((sum, val) => sum + val, 0)
-      : null;
+  const began = through.sets.map((s) => s.firstShredUs).filter((us): us is number => us !== null);
+  const totalPipelineUs = between(began.length > 0 ? Math.min(...began) : null, through.bshmPubUs);
 
   return {
     source: "physics",
@@ -682,6 +657,7 @@ export function normalizePhysicsSnapshot(
     recentSlots: parsedSlots.slice(0, 12),
     tiles,
     pipeline,
+    pipelineSlot: through.slot,
     totalPipelineUs,
   };
 }
@@ -723,7 +699,7 @@ const ORIGIN_STYLE: Record<
     textClass: "text-accent",
   },
   missing: {
-    label: "Awaiting Shred",
+    label: "Missing",
     fill: "rgba(255, 255, 255, 0.06)",
     textClass: "text-white/45",
   },
@@ -737,7 +713,7 @@ function formatUs(us: number | null): string {
 
 export function PhysicsClient(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<PhysicsSnapshot | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
   const [live, setLive] = useState(true);
   const [selectedSlotNum, setSelectedSlotNum] = useState<number | null>(null);
   const [hoveredShred, setHoveredShred] = useState<HoveredShred | null>(null);
@@ -766,19 +742,16 @@ export function PhysicsClient(): React.JSX.Element {
         signal,
         cache: "no-store",
       });
-      if (!res.ok) {
-        throw new Error(`/v1/physics returned HTTP ${res.status}.`);
-      }
+      if (!res.ok) throw new Error(String(res.status));
       const json = (await res.json()) as unknown;
       const data = normalizePhysicsSnapshot(json, PHYSICS_URL);
       if (!data) {
-        setSnapshot(null);
-        setError("Waiting for live SlotPhysics stream — /v1/physics returned no active slots yet.");
+        setFailed(true);
         return;
       }
 
       setSnapshot(data);
-      setError(null);
+      setFailed(false);
       setTileHistory((prevHist) => {
         const next: Record<number, number[]> = { ...prevHist };
         for (const tile of data.tiles) {
@@ -788,14 +761,8 @@ export function PhysicsClient(): React.JSX.Element {
         }
         return next;
       });
-    } catch (err: unknown) {
-      if (signal?.aborted) return;
-      setSnapshot(null);
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to reach /v1/physics live SlotPhysics endpoint.",
-      );
+    } catch {
+      if (!signal?.aborted) setFailed(true);
     }
   }, []);
 
@@ -816,10 +783,9 @@ export function PhysicsClient(): React.JSX.Element {
 
   const viewedSlot = useMemo<PhysicsSlotSnapshot | null>(() => {
     if (!snapshot) return null;
-    if (selectedSlotNum === null) return snapshot.activeSlot;
-    return (
-      snapshot.recentSlots.find((s) => s.slot === selectedSlotNum) ?? snapshot.activeSlot
-    );
+    // A slot that has only just begun has nothing to draw: the head is the newest one with shreds.
+    const head = snapshot.recentSlots.find((s) => s.sets.length > 0) ?? snapshot.activeSlot;
+    return snapshot.recentSlots.find((s) => s.slot === selectedSlotNum) ?? head;
   }, [snapshot, selectedSlotNum]);
 
   // Animated 32xN FEC Shred Matrix Canvas (strictly driven by live /v1/physics FEC sets)
@@ -1040,11 +1006,8 @@ export function PhysicsClient(): React.JSX.Element {
             : `${count(snapshot.verifyMidSlotHits)} mid-slot hits`,
       },
       {
-        label: "/dev/shm BSHM v3",
-        value:
-          snapshot.shmPublished !== null
-            ? count(snapshot.shmPublished)
-            : formatUs(snapshot.activeSlot.bshmPubUs),
+        label: "First Shred to Ring",
+        value: formatUs(snapshot.totalPipelineUs),
         sub:
           snapshot.verifyWorkers !== null
             ? `${snapshot.verifyWorkers} verify tiles${snapshot.rttMs !== null ? ` · ${snapshot.rttMs.toFixed(1)} ms RTT` : ""}`
@@ -1075,8 +1038,8 @@ export function PhysicsClient(): React.JSX.Element {
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[12px] text-white/55">
             <span>
               Feed:{" "}
-              <span className={snapshot ? "text-up" : "text-white/60"}>
-                {snapshot ? "/v1/physics live" : "Waiting for /v1/physics"}
+              <span className={snapshot && !failed ? "text-up" : "text-white/60"}>
+                /v1/physics{snapshot && !failed ? " live" : ""}
               </span>
             </span>
             <span aria-hidden className="text-white/25">
@@ -1121,6 +1084,12 @@ export function PhysicsClient(): React.JSX.Element {
         </div>
       </section>
 
+      {!snapshot && failed && (
+        <ExplorerSection title="Live FEC Shred Matrix">
+          <ExplorerEmpty title="The slots cannot be read right now" />
+        </ExplorerSection>
+      )}
+
       {snapshot && (
         <>
           {/* Top KPI Strip */}
@@ -1131,11 +1100,15 @@ export function PhysicsClient(): React.JSX.Element {
             title="Microsecond Ingest-to-Stream Pipeline"
             right={
               <span className="font-mono text-[12px] tabular-nums text-bone">
-                Total {formatUs(snapshot.totalPipelineUs)}
+                Slot {count(snapshot.pipelineSlot)} · {formatUs(snapshot.totalPipelineUs)}
               </span>
             }
           >
-            <div className="grid grid-cols-1 gap-px bg-white/10 sm:grid-cols-2 lg:grid-cols-6">
+            <div
+              className={`grid grid-cols-2 gap-px bg-white/10 max-lg:[&>*:last-child:nth-child(odd)]:col-span-2 ${
+                snapshot.pipeline.length === 5 ? "lg:grid-cols-5" : "lg:grid-cols-6"
+              }`}
+            >
               {snapshot.pipeline.map((stage, idx) => {
                 const pct =
                   stage.latencyUs !== null && stage.latencyUs > 0
@@ -1169,7 +1142,7 @@ export function PhysicsClient(): React.JSX.Element {
                       <span className="font-mono text-[12px] font-semibold text-white/45">
                         0{idx + 1}
                       </span>
-                      {idx < 5 && (
+                      {idx < snapshot.pipeline.length - 1 && (
                         <ArrowRight
                           size={12}
                           weight="bold"
@@ -1271,15 +1244,18 @@ export function PhysicsClient(): React.JSX.Element {
 
               {/* Matrix Canvas (hidden when slot has no per-FEC-set bitmaps) */}
               {viewedSlot && viewedSlot.sets.length > 0 && (
-                <div className="overflow-x-auto bg-[#08080a] p-3">
-                  <canvas
-                    ref={canvasRef}
-                    onMouseMove={handleCanvasMove}
-                    onMouseLeave={() => setHoveredShred(null)}
-                    className="block w-full cursor-crosshair"
-                    role="img"
-                    aria-label="Live 32 by N mainnet FEC shred matrix showing Turbine, Repair, and GF(2^8) RS-FEC reconstructed shreds"
-                  />
+                <div className="bg-[#08080a] p-3">
+                  {/* The drawing takes the width of this box, which therefore has no padding of its own. */}
+                  <div className="overflow-x-auto">
+                    <canvas
+                      ref={canvasRef}
+                      onMouseMove={handleCanvasMove}
+                      onMouseLeave={() => setHoveredShred(null)}
+                      className="block w-full cursor-crosshair"
+                      role="img"
+                      aria-label="Live 32 by N mainnet FEC shred matrix showing Turbine, Repair, and GF(2^8) RS-FEC reconstructed shreds"
+                    />
+                  </div>
                 </div>
               )}
 
@@ -1387,35 +1363,26 @@ export function PhysicsClient(): React.JSX.Element {
                         </div>
                       </div>
 
-                      <dl className="mt-3 grid grid-cols-3 gap-px overflow-hidden rounded-[8px] border border-white/10 bg-white/10 font-mono text-[12px] tabular-nums">
-                        <div className="bg-[#09090b] px-2.5 py-2">
-                          <dt className="text-[12px] text-white/45">Mid-Slot Hit</dt>
-                          <dd className="mt-0.5 text-[14px] font-bold text-up">
-                            {tile.midSlotHitPct !== null
-                              ? `${tile.midSlotHitPct.toFixed(1)}%`
-                              : "—"}
-                          </dd>
-                        </div>
-                        <div className="bg-[#09090b] px-2.5 py-2">
-                          <dt className="text-[12px] text-white/45">Verified</dt>
-                          <dd className="mt-0.5 text-[14px] font-bold text-bone">
-                            {tile.verifiedSigs !== null
-                              ? count(tile.verifiedSigs)
-                              : `${count(tile.verifiedSets)} sets`}
-                          </dd>
-                        </div>
-                        <div className="bg-[#09090b] px-2.5 py-2">
-                          <dt className="text-[12px] text-white/45">Core Load</dt>
-                          <dd className="mt-0.5 text-[14px] font-bold text-accent">
-                            {tile.utilizationPct !== null ? `${tile.utilizationPct}%` : "—"}
-                          </dd>
-                        </div>
+                      <dl className="mt-3 flex gap-px overflow-hidden rounded-[8px] border border-white/10 bg-white/10 font-mono text-[12px] tabular-nums">
+                        {[
+                          ["Mid-Slot Hit", tile.midSlotHitPct !== null ? `${tile.midSlotHitPct.toFixed(1)}%` : null, "text-up"],
+                          ["Transactions", tile.verifiedSigs !== null ? count(tile.verifiedSigs) : null, "text-bone"],
+                          ["FEC Sets", tile.verifiedSets > 0 ? count(tile.verifiedSets) : null, "text-bone"],
+                          ["Core Load", tile.utilizationPct !== null ? `${tile.utilizationPct}%` : null, "text-accent"],
+                        ].map(([name, value, tone]) =>
+                          value === null ? null : (
+                            <div key={name} className="flex-1 bg-[#09090b] px-2.5 py-2">
+                              <dt className="text-[12px] text-white/45">{name}</dt>
+                              <dd className={`mt-0.5 text-[14px] font-bold ${tone}`}>{value}</dd>
+                            </div>
+                          ),
+                        )}
                       </dl>
 
                       {hist.length > 0 && (
                         <div className="mt-3 flex items-center justify-between gap-3">
                           <span className="font-mono text-[12px] text-white/45">
-                            Live verify latency history ({hist.length} slots)
+                            Verify latency
                           </span>
                           <div
                             aria-label={`${tile.name} recent verification microseconds`}
