@@ -9,7 +9,7 @@ type Ask = (method: string, params: unknown) => Promise<Answer>;
 
 /** Light's program for tokens. */
 export const TOKENS = "cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m";
-/** What an empty leaf holds. */
+/** What a leaf holds once its account is spent. */
 const NOTHING = "1".repeat(32);
 /** So many leaves before the one that is looked for are shown. */
 const BEFORE = 240;
@@ -55,7 +55,7 @@ export type Found = {
   ms: number;
   /** In a V1 tree the way up to the root. */
   steps?: Step[];
-  /** In a V2 tree the leaves up to it in the queue, and the number of the first one. An empty one is null. */
+  /** In a V2 tree the leaves up to it in the queue, and the number of the first one. Null where the account is spent. */
   queue?: { address: string; first: number; leaves: (string | null)[] };
 };
 
@@ -92,7 +92,7 @@ export async function prove(text: string, ask: Ask): Promise<Found> {
   const { hash, proof, root, rootSeq, queue, queueOffset } = (answer.result as { value: Told }).value;
   const known = await ask("getCompressedAccount", [{ hash }]);
   const account = (known.result as { value: Account | null } | undefined)?.value;
-  if (!account) throw new Error(known.problem ?? "This account has just been spent.");
+  if (!account) throw new Error(known.problem ?? "This account has been spent.");
 
   const [{ computeCompressedAccountHash, poseidonHash }, token] = await Promise.all([import("./verify-package.ts"), tokenOf(account, ask)]);
   const started = performance.now();

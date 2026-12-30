@@ -31,6 +31,9 @@ function factsOf({ account, token, steps, queue }: Found): [name: string, value:
   ];
 }
 
+/** The node names the transaction that has spent an account. */
+const SIGNATURE = /([1-9A-HJ-NP-Za-km-z]{80,90})/;
+
 /** A compressed account and the proof that it is there. The browser computes every hash of it. */
 export function Climb({ wanted, onWant }: { wanted: string; onWant: (text: string) => void }) {
   const [found, setFound] = useState<Found | null>(null);
@@ -96,7 +99,7 @@ export function Climb({ wanted, onWant }: { wanted: string; onWant: (text: strin
                 <p className="font-semibold text-accent">{short(on.step.both)}</p>
               </Note>
             ) : (
-              <Note title={`Leaf ${count(on.leaf)}`}><p className="text-white/80">{on.hash ? short(on.hash) : "Empty"}</p></Note>
+              <Note title={`Leaf ${count(on.leaf)}`}><p className="text-white/80">{on.hash ? short(on.hash) : "Spent"}</p></Note>
             )}
           </div>
         )}
@@ -110,7 +113,7 @@ export function Climb({ wanted, onWant }: { wanted: string; onWant: (text: strin
             </p>
           </>
         )}
-        {says && <p className="max-w-[76ch] text-pretty text-[17px] leading-relaxed text-white/75 [overflow-wrap:anywhere]">{says}</p>}
+        {says && <p className="max-w-[76ch] text-pretty text-[17px] leading-relaxed text-white/75 [overflow-wrap:anywhere]">{says.split(SIGNATURE).map((part, i) => (i % 2 ? <Link key={i} href={`/explorer/tx/${part}`} prefetch={false} className="font-semibold text-white transition-colors hover:text-accent"><Ends of={part} /></Link> : part))}</p>}
       </div>
       {found && (
         <dl className="mt-5 grid grid-cols-2 gap-x-8 gap-y-5 border-t border-white/10 pt-6 lg:grid-cols-4">
