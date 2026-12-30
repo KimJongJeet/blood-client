@@ -407,7 +407,6 @@ async fn async_main() -> Result<()> {
     let effects_handle = tokio::spawn(db::keep_effects_known(
         Arc::clone(&db),
         node_url.clone(),
-        None,
         Arc::clone(&shutdown_flag),
     ));
 

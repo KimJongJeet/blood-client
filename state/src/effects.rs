@@ -105,25 +105,6 @@ impl Purse {
     }
 }
 
-/// Somebody who wants to hear of certain transactions as soon as it is known what they did.
-pub trait Watch: Send + Sync {
-    /// Whether a transaction with these accounts is one of them.
-    fn wants(&self, keys: &[Key]) -> bool;
-    /// Every block of the chain once, in their order, also one without such a transaction.
-    fn hear(&self, slot: u64, parent: u64, txs: &[Seen<'_>]);
-}
-
-/// A transaction that somebody wants to hear of.
-pub struct Seen<'a> {
-    pub signature: [u8; 64],
-    /// The addresses that the indexes stand for.
-    pub keys: &'a [Key],
-    /// `None` if the engine says nothing of it.
-    pub effect: Option<Effect<'a>>,
-    /// Whether the effect fits the chain.
-    pub counts: bool,
-}
-
 #[derive(Serialize, Deserialize)]
 struct Row<'a> {
     version: u8,

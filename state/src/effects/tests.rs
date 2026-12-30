@@ -482,7 +482,6 @@ fn went(
     blocks: &BTreeMap<u64, Vec<Tx>>,
     frames: &BTreeMap<u64, Vec<u8>>,
     changes: &[(Key, StoredAccount)],
-    watch: Option<&dyn Watch>,
 ) -> (Report, [Vec<u32>; 3], TempDir, StateDb) {
     let (dir, db) = store();
     let report = {
@@ -490,7 +489,7 @@ fn went(
         blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
         db.apply_layer(layer(X1, X2, changes), false).unwrap();
         assert!(db.settled_picture(X2).is_none());
-        judge(&db, &first, &db.settled_picture(X1).unwrap(), frames, watch).unwrap()
+        judge(&db, &first, &db.settled_picture(X1).unwrap(), frames).unwrap()
     };
     let places = |effects: Effects| {
         assert_eq!(effects.window, (X1, X2));
@@ -503,7 +502,7 @@ fn went(
 #[test]
 fn everything_that_fits_is_kept_in_the_order_of_solana() {
     let blocks = blocks();
-    let (report, counting, dir, db) = went(&blocks, &frames(&blocks), &changes(), None);
+    let (report, counting, dir, db) = went(&blocks, &frames(&blocks), &changes());
     let whole = Report {
         blocks: 4,
         told_blocks: 4,
@@ -543,7 +542,7 @@ fn everything_that_fits_is_kept_in_the_order_of_solana() {
 fn with(change: impl FnOnce(&mut BTreeMap<u64, Vec<Tx>>, &mut Vec<(Key, StoredAccount)>)) -> (Report, [Vec<u32>; 3]) {
     let (mut blocks, mut changes) = (blocks(), changes());
     change(&mut blocks, &mut changes);
-    let (report, counting, ..) = went(&blocks, &frames(&blocks), &changes, None);
+    let (report, counting, ..) = went(&blocks, &frames(&blocks), &changes);
     (report, counting)
 }
 
@@ -595,11 +594,11 @@ fn a_block_that_the_engine_does_not_tell_is_no_reason_to_believe_what_was_before
     let mut frames = frames(&blocks);
     // The engine has run another block for this slot.
     frames.insert(102, zstd::encode_all(&frame(1, [102, 101], [0xEE; 32], &[])[..], 1).unwrap());
-    let (report, counting, ..) = went(&blocks, &frames, &changes(), None);
+    let (report, counting, ..) = went(&blocks, &frames, &changes());
     assert_eq!((report.told_blocks, report.told, report.txs), (3, 2, 4));
     assert_eq!(counting, [vec![], vec![], vec![0]]);
     // Nothing at all is told.
-    let (report, counting, ..) = went(&blocks, &BTreeMap::new(), &changes(), None);
+    let (report, counting, ..) = went(&blocks, &BTreeMap::new(), &changes());
     assert_eq!((report.told_blocks, report.counted, counting), (0, 0, [vec![], vec![], vec![]]));
 
     // It does not know what one of the accounts has, or names one that is not there.
@@ -616,39 +615,6 @@ fn a_block_that_the_engine_does_not_tell_is_no_reason_to_believe_what_was_before
     }
 }
 
-/// Writes down everything that it hears of the transactions that name an account.
-struct Notes(Key, Lock<Vec<(u64, u64, Vec<([u8; 64], usize, Option<u64>, bool)>)>>);
-
-impl Watch for Notes {
-    fn wants(&self, keys: &[Key]) -> bool {
-        keys.contains(&self.0)
-    }
-
-    fn hear(&self, slot: u64, parent: u64, txs: &[Seen<'_>]) {
-        let note = |tx: &Seen<'_>| {
-            let first = tx.effect.as_ref().map(|effect| effect.before[0]);
-            (tx.signature, tx.keys.len(), first, tx.counts)
-        };
-        self.1.lock().push((slot, parent, txs.iter().map(note).collect()));
-    }
-}
-
-#[test]
-fn a_watch_hears_of_every_block_and_of_its_own_transactions() {
-    let mut blocks = blocks();
-    blocks.get_mut(&101).unwrap()[0].said = None;
-    let notes = Notes(FRIEND, Lock::default());
-    let (_, counting, ..) = went(&blocks, &frames(&blocks), &changes(), Some(&notes));
-    assert_eq!(counting, [vec![], vec![0, 1], vec![0]]);
-    let heard = [
-        (101, 100, vec![(signature(101, 0), 3, None, false)]),
-        (102, 101, vec![(signature(102, 0), 6, Some(994_990), true), (signature(102, 1), 3, Some(989_990), true)]),
-        (103, 102, vec![]),
-        (104, 103, vec![]),
-    ];
-    assert_eq!(*notes.1.lock(), heard);
-}
-
 #[test]
 fn a_window_is_judged_when_its_last_exact_slot_is_there() {
     let blocks = blocks();
@@ -656,7 +622,7 @@ fn a_window_is_judged_when_its_last_exact_slot_is_there() {
     let (waiting, stop) = (Waiting::new(frames(&blocks)), AtomicBool::new(false));
     waiting.lock().insert(99, Vec::new());
     waiting.lock().insert(X2 + 1, vec![7]);
-    let look = |first| look(&db, &waiting, None, &stop, first);
+    let look = |first| look(&db, &waiting, &stop, first);
     let first = look(None).unwrap();
     // What lies before the first exact slot that it sees is of no use.
     assert_eq!((first.slot, waiting.lock().keys().copied().collect::<Vec<_>>()), (X1, vec![101, 102, 103, 104, 105]));

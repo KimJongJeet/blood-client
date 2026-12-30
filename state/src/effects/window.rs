@@ -2,7 +2,7 @@
 
 use super::frame::{Frame, Order, NO_SUM};
 use super::judge::{Judge, Stand};
-use super::{Call, Effect, Judged, Purse, Seen, Watch, PACKING};
+use super::{Call, Effect, Judged, Purse, PACKING};
 use crate::db::results::Results;
 use crate::db::{ChainBlock, Picture, StateDb};
 use crate::exact::{Key, KeyState};
@@ -44,19 +44,10 @@ pub(super) struct Report {
 /// A block that waits for the verdict.
 struct Block {
     slot: u64,
-    parent: u64,
     blockhash: Key,
     /// The numbers that the judge has given to the transactions in the body.
     numbers: Vec<usize>,
     body: Vec<u8>,
-    watched: Vec<Watched>,
-}
-
-struct Watched {
-    signature: [u8; 64],
-    keys: Vec<Key>,
-    /// Encoded, with its number.
-    effect: Option<(Vec<u8>, usize)>,
 }
 
 struct Window<'a> {
@@ -75,13 +66,12 @@ struct Window<'a> {
     report: Report,
 }
 
-/// Judges what the engine says about the blocks after `first` up to `last`, keeps what counts and tells it to `watch`.
+/// Judges what the engine says about the blocks after `first` up to `last` and keeps what counts.
 pub(super) fn judge(
     db: &StateDb,
     first: &Picture<'_>,
     last: &Picture<'_>,
     frames: &BTreeMap<u64, Vec<u8>>,
-    watch: Option<&dyn Watch>,
 ) -> Result<Report> {
     let mut window = Window {
         db,
@@ -97,7 +87,7 @@ pub(super) fn judge(
     };
     let mut blocks = Vec::new();
     for chain in db.chain_blocks(first.slot + 1, last.slot, usize::MAX)? {
-        blocks.push(window.go_through(&chain, frames.get(&chain.slot), watch)?);
+        blocks.push(window.go_through(&chain, frames.get(&chain.slot))?);
     }
     let Window { judge, state, mut report, .. } = window;
     let verdict = judge.verdict(|keys| stands(last, &state, keys))?;
@@ -115,25 +105,7 @@ pub(super) fn judge(
         }
     }
     db.put_effects((first.slot, last.slot), &judged)?;
-    if let Some(watch) = watch {
-        for block in &blocks {
-            let seen: Vec<Seen<'_>> = block.watched.iter().map(|tx| tx.seen(&verdict.counts)).collect::<Result<_>>()?;
-            watch.hear(block.slot, block.parent, &seen);
-        }
-    }
     Ok(report)
-}
-
-impl Watched {
-    fn seen(&self, counts: &[bool]) -> Result<Seen<'_>> {
-        let effect = self.effect.as_ref().map(|(raw, _)| bincode::deserialize(raw)).transpose();
-        Ok(Seen {
-            signature: self.signature,
-            keys: &self.keys,
-            effect: effect.context("failed to decode what a transaction did")?,
-            counts: self.effect.as_ref().is_some_and(|(_, number)| counts[*number]),
-        })
-    }
 }
 
 /// What accounts have in a picture, `None` where that is not known.
@@ -166,7 +138,7 @@ fn purse_print(state: &KeyState, mint: &Key, owner: &Key, program: &Key) -> u64 
 }
 
 impl<'a> Window<'a> {
-    fn go_through(&mut self, chain: &ChainBlock, frame: Option<&Vec<u8>>, watch: Option<&dyn Watch>) -> Result<Block> {
+    fn go_through(&mut self, chain: &ChainBlock, frame: Option<&Vec<u8>>) -> Result<Block> {
         let txs = self.db.txs_in(chain.slot)?;
         let raw = frame.map(|frame| zstd::decode_all(frame.as_slice())).transpose().context("failed to unpack a block")?;
         let frame = raw.as_deref().map(Frame::read).transpose()?;
@@ -189,11 +161,9 @@ impl<'a> Window<'a> {
 
         let mut block = Block {
             slot: chain.slot,
-            parent: chain.parent_slot,
             blockhash: chain.blockhash,
             numbers: Vec::new(),
             body: Vec::new(),
-            watched: Vec::new(),
         };
         let mut effects = Vec::with_capacity(told.len());
         for (tx, parsed) in txs.iter().zip(&parsed) {
@@ -204,16 +174,6 @@ impl<'a> Window<'a> {
             if effect.is_none() {
                 let writes = parsed.iter().flat_map(|tx| &tx.writable);
                 self.judge.miss(writes);
-            }
-            let keys = parsed.as_ref().map_or(&[][..], |tx| &tx.all_keys);
-            if watch.is_some_and(|watch| watch.wants(keys)) {
-                let encoded = effect.as_ref().map(bincode::serialize).transpose();
-                let encoded = encoded.context("failed to encode what a transaction did")?;
-                block.watched.push(Watched {
-                    signature: tx.signature,
-                    keys: keys.to_vec(),
-                    effect: encoded.map(|raw| (raw, self.next)),
-                });
             }
             if let Some(effect) = effect {
                 self.report.told += 1;

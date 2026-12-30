@@ -4,7 +4,7 @@
 //! After a start the first question goes from the exact slot on, and the first window begins there.
 
 use super::window::{self, Report};
-use super::{frame, Watch, TOLD_WITHIN};
+use super::{frame, TOLD_WITHIN};
 use crate::db::{Picture, StateDb};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -27,19 +27,14 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 pub(super) type Waiting = Mutex<BTreeMap<u64, Vec<u8>>>;
 
 /// Runs until `stop`, or not at all with `STATE_EFFECTS=0`.
-pub async fn keep_effects_known(
-    db: Arc<StateDb>,
-    node_url: String,
-    watch: Option<Arc<dyn Watch>>,
-    stop: Arc<AtomicBool>,
-) {
+pub async fn keep_effects_known(db: Arc<StateDb>, node_url: String, stop: Arc<AtomicBool>) {
     if node_url.is_empty() || std::env::var("STATE_EFFECTS").is_ok_and(|v| matches!(v.trim(), "0" | "false")) {
         return;
     }
     let waiting = Arc::new(Waiting::default());
     let judge = {
         let (db, waiting, stop) = (Arc::clone(&db), Arc::clone(&waiting), Arc::clone(&stop));
-        let judge = move || keep_judging(&db, &waiting, watch.as_deref(), &stop);
+        let judge = move || keep_judging(&db, &waiting, &stop);
         std::thread::Builder::new().name("effects".to_string()).spawn(judge)
     };
     if let Err(err) = judge {
@@ -89,11 +84,11 @@ async fn ask(client: &Client, node_url: &str, slot: u64) -> Result<Option<(u64, 
     Ok(Some((next, packed.context("failed to pack a block")?)))
 }
 
-fn keep_judging(db: &StateDb, waiting: &Waiting, watch: Option<&dyn Watch>, stop: &AtomicBool) {
+fn keep_judging(db: &StateDb, waiting: &Waiting, stop: &AtomicBool) {
     let mut first = None;
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(LOOK_EVERY);
-        first = look(db, waiting, watch, stop, first);
+        first = look(db, waiting, stop, first);
     }
 }
 
@@ -102,7 +97,6 @@ fn keep_judging(db: &StateDb, waiting: &Waiting, watch: Option<&dyn Watch>, stop
 pub(super) fn look<'a>(
     db: &'a StateDb,
     waiting: &Waiting,
-    watch: Option<&dyn Watch>,
     stop: &AtomicBool,
     first: Option<Picture<'a>>,
 ) -> Option<Picture<'a>> {
@@ -121,8 +115,8 @@ pub(super) fn look<'a>(
     }
     let began = Instant::now();
     let frames = take_up_to(waiting, last.slot);
-    if !frames.is_empty() || watch.is_some() {
-        match window::judge(db, &first, &last, &frames, watch) {
+    if !frames.is_empty() {
+        match window::judge(db, &first, &last, &frames) {
             Ok(report) => tell(&report, first.slot, last.slot, began.elapsed()),
             Err(err) => warn!(
                 error = %format!("{err:#}"), after = first.slot, up_to = last.slot,
