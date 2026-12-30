@@ -3,11 +3,14 @@
 use super::super::tests::{
     build_engine, make_mint_data, make_token_account_data, read_response_json,
 };
+use super::super::units::tests::{mint_with, multiplier};
 use super::super::{
-    RpcEngine, ERR_ACCOUNT_STALE, ERR_INVALID_PARAMS, FINALIZED_SLOT_LAG, SPL_TOKEN_PROGRAM_STR,
+    encode_pushed_account, RpcEngine, ERR_ACCOUNT_STALE, ERR_INVALID_PARAMS, FINALIZED_SLOT_LAG, SPL_TOKEN_PROGRAM_STR,
+    TOKEN_2022_PROGRAM_STR,
 };
 use super::MAX_EXACT_LAG_SLOTS;
 use crate::db::{StateDb, SYSVAR_CLOCK_ID};
+use crate::events::AccountEncoding;
 use crate::exact::Touches;
 use crate::exact_tests::layer;
 use crate::proof::{
@@ -15,7 +18,7 @@ use crate::proof::{
 };
 use crate::types::{
     decode_pubkey, decode_signature, encode_pubkey, encode_signature, StoredAccount, StoredBlock,
-    StoredTx, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, WRAPPED_SOL_MINT,
+    StoredTx, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WRAPPED_SOL_MINT,
 };
 use axum::body::Bytes;
 use axum::http::HeaderMap;
@@ -465,6 +468,90 @@ async fn a_token_program_that_there_is_not_is_no_empty_list() {
         let answer = ask(&engine, method, json!([encode_pubkey(&ALICE), other])).await;
         assert_eq!(answer["error"]["code"], ERR_INVALID_PARAMS, "{method}: {answer}");
     }
+}
+
+fn clock(now: i64) -> StoredAccount {
+    let data = [&[0; 32][..], &now.to_le_bytes()].concat();
+    account(decode_pubkey("Sysvar1111111111111111111111111111111111111").unwrap(), 1, data)
+}
+
+/// Tokenized shares are split by a multiplier in the mint, from a certain time on.
+#[tokio::test]
+async fn multiplied_amounts_are_those_of_the_slot_of_the_answer() {
+    let (engine, db, _dir) = build_engine(String::new(), "");
+    let of_token = |account| StoredAccount { owner: TOKEN_2022_PROGRAM_ID, ..account };
+    let shares = StoredAccount { slot: X, ..mint_with(8, 900_000_000, &[multiplier(1.0, 1_000, 10.0)]) };
+    snapshot(&db, X, &[
+        (MINT, shares),
+        (BOB, of_token(token(MINT, ALICE, 150_000_000))),
+        (SYSVAR_CLOCK_ID, clock(999)),
+    ]);
+    block(&db, X + 1, X, &[]);
+
+    let [alice, bob, mint] = [ALICE, BOB, MINT].map(|key| encode_pubkey(&key));
+    let parsed = json!({ "encoding": "jsonParsed", "withContext": true });
+    let of_program = json!({ "programId": TOKEN_2022_PROGRAM_STR });
+    let of_account = "/account/data/parsed/info/tokenAmount";
+    let questions = [
+        ("getTokenAccountBalance", json!([bob]), "/value".to_string(), 1.5),
+        ("getTokenSupply", json!([mint]), "/value".to_string(), 9.0),
+        ("getTokenLargestAccounts", json!([mint]), "/value/0".to_string(), 1.5),
+        ("getAccountInfo", json!([bob, parsed]), "/value/data/parsed/info/tokenAmount".to_string(), 1.5),
+        ("getMultipleAccounts", json!([[alice, bob], parsed]),
+            "/value/1/data/parsed/info/tokenAmount".to_string(), 1.5),
+        ("getTokenAccountsByOwner", json!([alice, of_program, parsed]), format!("/value/0{of_account}"), 1.5),
+        ("getProgramAccounts", json!([TOKEN_2022_PROGRAM_STR, parsed]), format!("/value/0{of_account}"), 1.5),
+    ];
+    // The clock belongs to the snapshot, so nothing is answered for a later slot.
+    for (method, params, place, shown) in &questions {
+        let answer = ask(&engine, method, params.clone()).await;
+        assert_eq!(slot_of(&answer), X, "{method}");
+        let amount = answer["result"].pointer(place).unwrap_or_else(|| panic!("{method}: {answer}"));
+        assert_eq!((&amount["uiAmount"], &amount["decimals"]), (&json!(shown), &json!(8)), "{method}");
+        assert_eq!(amount["uiAmountString"], shown.to_string(), "{method}");
+    }
+
+    // Nobody has written the mint, but its time has come.
+    snapshot(&db, X + 1, &[(SYSVAR_CLOCK_ID, clock(1_000))]);
+    for (method, params, place, shown) in &questions {
+        let answer = ask(&engine, method, params.clone()).await;
+        let amount = answer["result"].pointer(place).unwrap_or_else(|| panic!("{method}: {answer}"));
+        assert_eq!((slot_of(&answer), &amount["uiAmount"]), (X + 1, &json!(shown * 10.0)), "{method}");
+    }
+
+    // The mint itself says why.
+    let answer = ask(&engine, "getAccountInfo", json!([mint, parsed])).await;
+    let extensions = &answer["result"]["value"]["data"]["parsed"]["info"]["extensions"];
+    assert_eq!(extensions[0]["extension"], "scaledUiAmountConfig");
+    assert_eq!(extensions[0]["state"]["newMultiplier"], "10");
+
+    // Subscribers get the same, or the bytes if the value belongs to another slot than the clock.
+    let pushed = |slot| {
+        let row = StoredAccount { slot, ..of_token(token(MINT, ALICE, 150_000_000)) };
+        encode_pushed_account(&row, AccountEncoding::JsonParsed, Some(&db))["data"].take()
+    };
+    assert_eq!(pushed(X + 1)["parsed"]["info"]["tokenAmount"]["uiAmountString"], "15");
+    assert_eq!(pushed(X)[1], "base64");
+    assert_eq!(pushed(X + 2)[1], "base64");
+}
+
+#[tokio::test]
+async fn several_owners_of_one_token_account_are_told() {
+    let (engine, db, _dir) = build_engine(String::new(), "");
+    let mut data = [&[2, 3, 1][..], &ALICE, &BOB, &NEW].concat();
+    data.resize(355, 0);
+    snapshot(&db, X, &[(NOBODY, account(SPL_TOKEN_PROGRAM_ID, 1, data))]);
+    let params = json!([encode_pubkey(&NOBODY), { "encoding": "jsonParsed" }]);
+    let answer = ask(&engine, "getAccountInfo", params).await;
+    assert_eq!(
+        answer["result"]["value"]["data"],
+        json!({ "program": "spl-token", "space": 355, "parsed": { "type": "multisig", "info": {
+            "numRequiredSigners": 2,
+            "numValidSigners": 3,
+            "isInitialized": true,
+            "signers": [encode_pubkey(&ALICE), encode_pubkey(&BOB), encode_pubkey(&NEW)],
+        } } })
+    );
 }
 
 #[tokio::test]

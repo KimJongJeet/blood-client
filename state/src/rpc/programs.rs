@@ -331,7 +331,7 @@ impl RpcEngine {
                 if !v2 {
                     rows.sort_unstable_by_key(|(key, _)| *key);
                 }
-                let accounts = encode_account_list(picture.db(), &rows, encoding, data_slice)?;
+                let accounts = encode_account_list(picture, &rows, encoding, data_slice)?;
                 let next = next.map(|place| page_key(by_mint, picture.slot, place));
                 Ok(Some(Ok((accounts, next, amount == Amount::Any && !picture.knows_empty))))
             })
@@ -388,16 +388,17 @@ impl RpcEngine {
         };
 
         let found = exact::read_picture(&self.db, mint, at, move |picture| {
-            let Some(mint_row) = picture.account(&mint)? else {
+            if picture.account(&mint)?.is_none() {
                 return Ok(Err("Invalid param: could not find mint"));
-            };
-            let Some(decimals) = parse_spl_mint_decimals(&mint_row) else {
+            }
+            let units = units::units_in(picture, &[mint])?;
+            let Some(units) = units.get(&mint) else {
                 return Ok(Err("Invalid param: not a Token mint"));
             };
             let largest = picture.largest(&mint, MOST)?;
             let left_out = largest.len() < MOST && !picture.knows_empty;
             let entries = largest.into_iter().map(|(key, amount)| {
-                let mut entry = token_amount_json(amount, decimals);
+                let mut entry = units.json(amount);
                 entry["address"] = json!(encode_pubkey(&key));
                 entry
             });
@@ -472,7 +473,7 @@ impl RpcEngine {
                     }
                 }
                 rows.sort_unstable_by_key(|(key, _)| *key);
-                let accounts = encode_account_list(picture.db(), &rows, encoding, data_slice)?;
+                let accounts = encode_account_list(picture, &rows, encoding, data_slice)?;
                 Ok(Some(Ok((accounts, by_mint && !picture.knows_empty))))
             })
             .await;

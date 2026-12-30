@@ -7,6 +7,7 @@
 
 mod blocks;
 mod chain;
+mod extensions;
 mod fees;
 mod instructions;
 pub(crate) mod programs;
@@ -14,13 +15,15 @@ mod refusal;
 mod signatures;
 mod supply;
 mod transactions;
+mod units;
 mod votes;
 
 use self::blocks::{is_lasting, SampleCache};
 use self::chain::{asks_for_newest, at_deadline, epoch_info, RecentBlockhash};
 use self::refusal::{ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED};
+use self::units::MintUnits;
 use crate::db::lists::ListOf;
-use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
+use crate::db::{CachedOwnerToken, Picture, StateDb, SYSVAR_CLOCK_ID, SYSVAR_STAKE_HISTORY_ID};
 use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
 use crate::manifest::decode_bank_inflation_json;
@@ -2921,6 +2924,15 @@ impl RpcEngine {
             Ok(read) => read,
             Err(why) => return (why.outcome(id), None),
         };
+        let (read, units) = if encoding == AccountEncoding::JsonParsed {
+            let mints = mints_of(read.rows.iter().filter_map(Option::as_deref));
+            match self.with_units(&keys, read, mints, at).await {
+                Ok(found) => found,
+                Err(why) => return (why.outcome(id), None),
+            }
+        } else {
+            (read, MintUnits::new())
+        };
 
         let outcome = if method == "getBalance" {
             let lamports = read.rows[0].as_ref().map_or(0, |acct| acct.lamports);
@@ -2931,22 +2943,11 @@ impl RpcEngine {
                 source: read.source,
             }
         } else {
-            let mint_decimals = if encoding == AccountEncoding::JsonParsed {
-                match self
-                    .known_mint_decimals(mints_of(read.rows.iter().filter_map(Option::as_deref)))
-                    .await
-                {
-                    Ok(map) => map,
-                    Err(why) => return (why.outcome(id), None),
-                }
-            } else {
-                HashMap::new()
-            };
             let mut values = Vec::with_capacity(read.rows.len());
             for row in &read.rows {
                 values.push(match row {
                     Some(acct) => {
-                        match encode_account_value(acct, encoding, data_slice, &mint_decimals) {
+                        match encode_account_value(acct, encoding, data_slice, &units) {
                             Ok(value) => value,
                             Err(msg) => return refuse(id, msg),
                         }
@@ -3072,22 +3073,35 @@ impl RpcEngine {
         })
     }
 
-    async fn known_mint_decimals(
+    /// Adds the units of `mints` to the accounts of `keys`. If one of them depends on the time, everything is
+    /// read once more together with the clock, so that all of it belongs to one slot.
+    async fn with_units(
         &self,
+        keys: &[[u8; 32]],
+        read: ExactAccounts,
         mints: Vec<[u8; 32]>,
-    ) -> Result<HashMap<[u8; 32], u8>, NotExact> {
+        at: ReadAt,
+    ) -> Result<(ExactAccounts, MintUnits), NotExact> {
         if mints.is_empty() {
-            return Ok(HashMap::new());
+            return Ok((read, MintUnits::new()));
         }
         let found = if self.db.get_accounts_hot_all(&mints).is_some() {
-            known_mint_decimals(&self.db, &mints)
+            units::plain_units(&self.db, &mints)
         } else {
             let db = Arc::clone(&self.db);
-            tokio::task::spawn_blocking(move || known_mint_decimals(&db, &mints))
+            tokio::task::spawn_blocking(move || units::plain_units(&db, &mints))
                 .await
                 .unwrap_or_else(|err| Err(anyhow::anyhow!("blocking task error: {err}")))
         };
-        found.map_err(|err| NotExact::Failed(format!("state db error: {err}")))
+        let (mut units, timed) =
+            found.map_err(|err| NotExact::Failed(format!("state db error: {err}")))?;
+        if timed.is_empty() {
+            return Ok((read, units));
+        }
+        let all = [keys, &timed, &[SYSVAR_CLOCK_ID]].concat();
+        let mut read = self.read_accounts(&all, at, false).await?;
+        units::add_timed(&mut units, &timed, &read.rows.split_off(keys.len()));
+        Ok((read, units))
     }
 
     /// Runs `read` over the indexes for a list that is complete at the slot returned with it.
@@ -3143,15 +3157,16 @@ impl RpcEngine {
                     .zip(db.multi_get_accounts_arc(&keys)?)
                     .filter_map(|(entry, row)| row.filter(|r| r.lamports > 0).map(|r| (entry, r)))
                     .collect();
-                let mint_decimals = if encoding == AccountEncoding::JsonParsed {
-                    known_mint_decimals(db, &mints_of(paired.iter().map(|(_, row)| row.as_ref())))?
+                let units = if encoding == AccountEncoding::JsonParsed {
+                    let mints = mints_of(paired.iter().map(|(_, row)| row.as_ref()));
+                    units::units_at(db, &mints, db.exact_slot())?
                 } else {
-                    HashMap::new()
+                    MintUnits::new()
                 };
-                Ok(Some((paired, mint_decimals)))
+                Ok(Some((paired, units)))
             })
             .await;
-        let (slot, (paired, mint_decimals)) = match found {
+        let (slot, (paired, units)) = match found {
             Ok((slot, Some(list))) => (slot, list),
             Ok((_, None)) => {
                 return err_outcome(id, ERR_RATE_LIMITED, LIST_TOO_LONG_ERROR_MSG, "blood-state")
@@ -3168,7 +3183,7 @@ impl RpcEngine {
             &paired,
             encoding,
             data_slice,
-            &mint_decimals,
+            &units,
         ) {
             Ok(bytes) => DispatchOutcome {
                 payload: RpcResponsePayload::Raw(bytes),
@@ -3206,7 +3221,7 @@ impl RpcEngine {
                 read.source,
             );
         };
-        let Some((mint, _, amount, _)) = parse_token_account_meta(&acct.owner, &acct.data) else {
+        let Some((mint, ..)) = parse_token_account_meta(&acct.owner, &acct.data) else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
@@ -3214,11 +3229,17 @@ impl RpcEngine {
                 read.source,
             );
         };
-        let decimals = match self.known_mint_decimals(vec![mint]).await {
-            Ok(map) => map.get(&mint).copied(),
+        let (read, units) = match self.with_units(&[token_key], read, vec![mint], at).await {
+            Ok(found) => found,
             Err(why) => return why.outcome(id),
         };
-        let Some(decimals) = decimals else {
+        // It may be read anew.
+        let amount = read.rows[0]
+            .as_deref()
+            .and_then(|acct| parse_token_account_meta(&acct.owner, &acct.data))
+            .filter(|(of, ..)| *of == mint)
+            .map(|(_, _, amount, _)| amount);
+        let (Some(amount), Some(units)) = (amount, units.get(&mint)) else {
             // Either the mint is really gone, or the database has not got it yet.
             return match self.read_accounts(&[mint], ReadAt::default(), false).await {
                 Ok(_) => err_outcome(
@@ -3235,7 +3256,7 @@ impl RpcEngine {
             id,
             json!({
                 "context": { "apiVersion": RPC_API_VERSION, "slot": read.slot },
-                "value": token_amount_json(amount, decimals),
+                "value": units.json(amount),
             }),
             read.source,
         )
@@ -3261,6 +3282,10 @@ impl RpcEngine {
             Ok(read) => read,
             Err(why) => return why.outcome(id),
         };
+        let (read, units) = match self.with_units(&[mint_key], read, vec![mint_key], at).await {
+            Ok(found) => found,
+            Err(why) => return why.outcome(id),
+        };
         let Some(acct) = &read.rows[0] else {
             return err_outcome(
                 id,
@@ -3277,11 +3302,16 @@ impl RpcEngine {
                 read.source,
             );
         };
+        // The engine can have a mint that the database does not know.
+        let units = units.get(&mint_key).copied().or_else(|| units::plain_of(acct));
+        let Some(units) = units else {
+            return NotExact::unknown(&self.db, vec![mint_key]).outcome(id);
+        };
         ok_outcome(
             id,
             json!({
                 "context": { "apiVersion": RPC_API_VERSION, "slot": read.slot },
-                "value": token_amount_json(mint.supply, mint.decimals),
+                "value": units.json(mint.supply),
             }),
             read.source,
         )
@@ -7358,7 +7388,7 @@ fn stream_token_accounts_response(
     paired: &[(CachedOwnerToken, Arc<StoredAccount>)],
     encoding: AccountEncoding,
     data_slice: Option<DataSlice>,
-    mint_decimals: &HashMap<[u8; 32], u8>,
+    units: &MintUnits,
 ) -> Result<Vec<u8>, &'static str> {
     let mut ibuf = itoa::Buffer::new();
     let mut dbuf = itoa::Buffer::new();
@@ -7432,7 +7462,10 @@ fn stream_token_accounts_response(
                 };
 
                 let meta = parse_token_account_meta(&acct.owner, &acct.data);
-                let decimals = meta.and_then(|meta| mint_decimals.get(&meta.0).copied());
+                let decimals = meta
+                    .and_then(|meta| units.get(&meta.0))
+                    .filter(|units| units.is_plain() && units.decimals < 20)
+                    .map(|units| units.decimals);
                 if let (
                     Some(prog_name),
                     Some((mint_pk, tok_owner_pk, amount, _tag)),
@@ -7514,13 +7547,19 @@ fn stream_token_accounts_response(
                         out.push(b'"');
                     }
 
+                    let extensions = extensions::extensions(acct);
+                    if !extensions.is_empty() {
+                        out.extend_from_slice(br#","extensions":"#);
+                        let _ = serde_json::to_writer(&mut out, &extensions);
+                    }
+
                     out.extend_from_slice(br#"},"type":"account"},"program":""#);
                     out.extend_from_slice(prog_name.as_bytes());
                     out.extend_from_slice(br#"","space":"#);
                     out.extend_from_slice(ibuf.format(acct.data.len()).as_bytes());
                     out.push(b'}');
                 } else {
-                    let fallback = encode_json_parsed_account_data(acct, data_slice, mint_decimals);
+                    let fallback = encode_json_parsed_account_data(acct, data_slice, units);
                     let _ = serde_json::to_writer(&mut out, &fallback);
                 }
             }
@@ -8061,18 +8100,15 @@ fn known_mint_decimals(
     mints: &[[u8; 32]],
 ) -> anyhow::Result<HashMap<[u8; 32], u8>> {
     let rows = db.multi_get_accounts_arc(mints)?;
-    Ok(mints
-        .iter()
-        .zip(rows)
-        .filter_map(|(mint, row)| {
-            let decimals = if *mint == WRAPPED_SOL_MINT {
-                9
-            } else {
-                parse_spl_mint_decimals(row.as_deref()?)?
-            };
-            Some((*mint, decimals))
-        })
-        .collect())
+    let known = mints.iter().zip(rows).filter_map(|(mint, row)| {
+        let decimals = if *mint == WRAPPED_SOL_MINT {
+            9
+        } else {
+            parse_spl_mint_decimals(row.as_deref()?)?
+        };
+        Some((*mint, decimals))
+    });
+    Ok(known.collect())
 }
 
 /// An account for the subscribers, in the same form as in an answer to a question.
@@ -8092,26 +8128,26 @@ pub(crate) fn encode_pushed_account(
     } else {
         Vec::new()
     };
-    let decimals = db.and_then(|db| known_mint_decimals(db, &mints).ok()).unwrap_or_default();
-    encode_account_value(acct, encoding, None, &decimals).unwrap_or(Value::Null)
+    let units = db.and_then(|db| units::units_at(db, &mints, acct.slot).ok()).unwrap_or_default();
+    encode_account_value(acct, encoding, None, &units).unwrap_or(Value::Null)
 }
 
 /// Encodes a list as `{ pubkey, account }` entries. The inner error is a mistake of the caller.
 fn encode_account_list(
-    db: &StateDb,
+    picture: &Picture,
     rows: &[([u8; 32], Arc<StoredAccount>)],
     encoding: AccountEncoding,
     data_slice: Option<DataSlice>,
 ) -> anyhow::Result<Result<Vec<Value>, &'static str>> {
-    let mint_decimals = if encoding == AccountEncoding::JsonParsed {
-        known_mint_decimals(db, &mints_of(rows.iter().map(|(_, row)| row.as_ref())))?
+    let units = if encoding == AccountEncoding::JsonParsed {
+        units::units_in(picture, &mints_of(rows.iter().map(|(_, row)| row.as_ref())))?
     } else {
-        HashMap::new()
+        MintUnits::new()
     };
     Ok(rows
         .iter()
         .map(|(key, row)| {
-            encode_account_value(row, encoding, data_slice, &mint_decimals)
+            encode_account_value(row, encoding, data_slice, &units)
                 .map(|account| json!({ "pubkey": encode_pubkey(key), "account": account }))
         })
         .collect())
@@ -8148,7 +8184,7 @@ fn encode_account_value(
     acct: &StoredAccount,
     encoding: AccountEncoding,
     data_slice: Option<DataSlice>,
-    mint_decimals: &HashMap<[u8; 32], u8>,
+    units: &MintUnits,
 ) -> Result<Value, &'static str> {
     let space = acct.data.len();
     let encoded_data = match encoding {
@@ -8178,7 +8214,7 @@ fn encode_account_value(
             json!([bs58::encode(slice).into_string(), "base58"])
         }
         AccountEncoding::JsonParsed => {
-            encode_json_parsed_account_data(acct, data_slice, mint_decimals)
+            encode_json_parsed_account_data(acct, data_slice, units)
         }
     };
 
@@ -8197,7 +8233,7 @@ fn encode_account_value(
 fn encode_json_parsed_account_data(
     acct: &StoredAccount,
     data_slice: Option<DataSlice>,
-    mint_decimals: &HashMap<[u8; 32], u8>,
+    units: &MintUnits,
 ) -> Value {
     let raw = || {
         json!([
@@ -8212,11 +8248,22 @@ fn encode_json_parsed_account_data(
     } else {
         return raw();
     };
+    let parsed = |kind: &str, mut info: Map<String, Value>| {
+        let extensions = extensions::extensions(acct);
+        if !extensions.is_empty() {
+            info.insert("extensions".to_string(), json!(extensions));
+        }
+        json!({
+            "parsed": { "info": info, "type": kind },
+            "program": program_name,
+            "space": acct.data.len(),
+        })
+    };
 
     if let Some((mint_pk, owner_pk, amount, _tag)) =
         parse_token_account_meta(&acct.owner, &acct.data)
     {
-        let Some(decimals) = mint_decimals.get(&mint_pk).copied() else {
+        let Some(units) = units.get(&mint_pk) else {
             return raw();
         };
         let state = match acct.data[108] {
@@ -8231,17 +8278,11 @@ fn encode_json_parsed_account_data(
         info.insert("mint".to_string(), json!(encode_pubkey(&mint_pk)));
         info.insert("owner".to_string(), json!(encode_pubkey(&owner_pk)));
         info.insert("state".to_string(), json!(state));
-        info.insert(
-            "tokenAmount".to_string(),
-            token_amount_json(amount, decimals),
-        );
+        info.insert("tokenAmount".to_string(), units.json(amount));
 
         if is_native {
             let reserve = u64::from_le_bytes(acct.data[113..121].try_into().unwrap());
-            info.insert(
-                "rentExemptReserve".to_string(),
-                token_amount_json(reserve, decimals),
-            );
+            info.insert("rentExemptReserve".to_string(), units.json(reserve));
         }
 
         if u32::from_le_bytes(acct.data[72..76].try_into().unwrap()) == 1 {
@@ -8249,10 +8290,7 @@ fn encode_json_parsed_account_data(
             del_pk.copy_from_slice(&acct.data[76..108]);
             let del_amt = u64::from_le_bytes(acct.data[121..129].try_into().unwrap());
             info.insert("delegate".to_string(), json!(encode_pubkey(&del_pk)));
-            info.insert(
-                "delegatedAmount".to_string(),
-                token_amount_json(del_amt, decimals),
-            );
+            info.insert("delegatedAmount".to_string(), units.json(del_amt));
         }
 
         if u32::from_le_bytes(acct.data[129..133].try_into().unwrap()) == 1 {
@@ -8264,34 +8302,34 @@ fn encode_json_parsed_account_data(
             );
         }
 
-        return json!({
-            "parsed": {
-                "info": Value::Object(info),
-                "type": "account",
-            },
-            "program": program_name,
-            "space": acct.data.len(),
-        });
+        return parsed("account", info);
     }
 
     if let Some(mint) = parse_spl_mint_account(&acct.owner, &acct.data) {
-        return json!({
-            "parsed": {
-                "info": {
-                    "decimals": mint.decimals,
-                    "freezeAuthority": mint.freeze_authority.as_ref().map(encode_pubkey),
-                    "isInitialized": mint.is_initialized,
-                    "mintAuthority": mint.mint_authority.as_ref().map(encode_pubkey),
-                    "supply": mint.supply.to_string(),
-                },
-                "type": "mint",
-            },
-            "program": program_name,
-            "space": acct.data.len(),
-        });
+        let info = [
+            ("decimals", json!(mint.decimals)),
+            ("freezeAuthority", json!(mint.freeze_authority.as_ref().map(encode_pubkey))),
+            ("isInitialized", json!(mint.is_initialized)),
+            ("mintAuthority", json!(mint.mint_authority.as_ref().map(encode_pubkey))),
+            ("supply", json!(mint.supply.to_string())),
+        ];
+        return parsed("mint", info.map(|(name, value)| (name.to_string(), value)).into_iter().collect());
     }
 
-    raw()
+    match &acct.data[..] {
+        [required, valid, 1, signers @ ..] if signers.len() == 11 * 32 => {
+            let signers = signers.chunks_exact(32).filter(|key| key.iter().any(|byte| *byte != 0));
+            let signers: Vec<_> = signers.map(|key| bs58::encode(key).into_string()).collect();
+            let info = [
+                ("isInitialized", json!(true)),
+                ("numRequiredSigners", json!(required)),
+                ("numValidSigners", json!(valid)),
+                ("signers", json!(signers)),
+            ];
+            parsed("multisig", info.map(|(name, value)| (name.to_string(), value)).into_iter().collect())
+        }
+        _ => raw(),
+    }
 }
 
 // ---------------------------------------------------------------------------

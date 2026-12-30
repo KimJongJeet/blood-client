@@ -400,6 +400,12 @@ impl Picture<'_> {
         Ok(row.into_iter().next().flatten())
     }
 
+    /// The same, but only if it is right at the slot of the picture. Outside of the lists an account can be in
+    /// doubt.
+    pub fn exact_account(&self, key: &Key) -> Result<Option<StoredAccount>> {
+        Ok(self.account(key)?.filter(|row| self.view.exact(key, Some(row))))
+    }
+
     /// The `most` token accounts of a mint with the highest amounts. Of two with the same amount the one with the
     /// higher address comes first, as at a validator.
     pub fn largest(&self, mint: &Key, most: usize) -> Result<Vec<(Key, u64)>> {
