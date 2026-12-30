@@ -282,11 +282,20 @@ priv fn Seats.name(s: Seats, g: CoinGroup, number: u64, mut ids: Vec<Vec<str>>) 
     }
 }
 
+/// Whether a wallet has what its trades and gifts leave it with, but for a thousandth. If not, something that it did has escaped us, even if the price of the
+/// coin has never told.
+priv fn Coin.adds_up(c: Coin, w: CoinWallet) -> bool {
+    let (bought, sold, received, held) = (w.coins_bought.to_f64(), w.coins_sold.to_f64(), w.received.to_f64() / c.small, w.amount.to_f64() / c.small)
+    let gave = if w.gave == std.u64.MAX { std.f64.max(bought + received - sold - held, 0.0) } else { w.gave.to_f64() / c.small }
+    let most = std.f64.max(std.f64.max(bought + received, sold + gave), held)
+    (bought + received - sold - gave - held).abs() <= std.f64.max(most * 0.001, 1_000.0 / c.small)
+}
+
 /// What one wallet has done. `price` is the one of now in dollars, 0 if nobody knows it; `all`: how many of the coin there are; `seal`: the signature of its
 /// first trade. What it has got as a gift has cost it nothing.
 priv fn Coin.push_wallet(c: Coin, at: u64, price: f64, all: f64, seal: [u8; 64], groups: [str], mut out: std.bytes.Bytes) {
     let w = c.wallets[at]
-    let (known, traded, none) = (c.is_known(), w.buys + w.sells > 0, std.f64.NAN)
+    let (known, traded, none) = (c.is_known() && c.adds_up(w), w.buys + w.sells > 0, std.f64.NAN)
     let tells = known || traded
     let (held, bought, sold) = (w.amount.to_f64() / c.small, w.coins_bought.to_f64(), w.coins_sold.to_f64())
     let paid = if bought > 0.0 && !(w.bought > 0.0) { none } else { w.bought.to_f64() }
@@ -609,11 +618,13 @@ pub fn Market.page_line(m: Market, store: Store, place: u64) -> Vec<u8> {
         for b in c.hours { if b.at.to_u64() + 3_600 <= near { points.push((b.at.to_u64(), b.holders.to_u64())) } }
         for b in c.minutes { points.push((b.at.to_u64(), b.holders.to_u64())) }
     }
-    let wide = 60 * std.num.max((points.len() + DEEP_POINTS - 1) / DEEP_POINTS, 1)
     let out = m.deep_head(store, place)
     deep_count(mut out, "holders", if c.whole { c.holders } else { std.u64.MAX })
     deep_count(mut out, "hour", c.holders_at(points, m.now, 3_600))
     deep_count(mut out, "day", c.holders_at(points, m.now, DEEP_DAY))
+    // Somebody may have sent all of his to another wallet since the last trade, and that makes no bar.
+    if points.len() > 0 { if points[points.len() - 1].1 != c.holders { points.push((std.num.max(m.now, points[points.len() - 1].0), c.holders)) } }
+    let wide = 60 * std.num.max((points.len() + DEEP_POINTS - 1) / DEEP_POINTS, 1)
     deep_count(mut out, "wide", wide)
     out.push_str(",\"points\":[")
     let some = false

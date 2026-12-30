@@ -530,6 +530,19 @@ test "the page about wallets answers in the order it was asked, and says what no
     assert at(page, "wallets.0.wallet")? == who(9).text() && at(page, "wallets.0.groups.0")? == "1000.15.slot" && at(page, "wallets.0.firstSignature")? == page_seal(seal_at(1001, 3))
     assert at(page, "wallets.2.wallet")? == who(3).text() && at(page, "wallets.2.groups.0")? == "1000.10.bundle" && at(page, "wallets.0.realizedUsd")? == "0.0"
     assert (many(page, "wallets.0.openUsd")? - (1_000_000.0 * many(page, "price")? - 10.0)).abs() < 0.001
+    // Coins have left one of them, and we have not seen how. Whatever else he did in the meantime nobody knows either.
+    let at_three = (l.market.coins[place].who.get_cloned(who(3)) ?? 0).to_u64()
+    assert at(page, "wallets.0.part")? == "0" && at(page, "wallets.2.part")? == "0"
+    l.market.coins[place].wallets[at_three].amount -= 500_000_000
+    assert at(paged(l, path), "wallets.2.part")? == "0"
+    l.market.coins[place].wallets[at_three].amount -= 1_000_000_000
+    let short = paged(l, path)
+    assert at(short, "whole")? == "1" && at(short, "wallets.0.part")? == "0" && at(short, "wallets.2.part")? == "1" && at(short, "wallets.2.buys")? == "1" && near(many(short, "wallets.2.held")?, 998_500.0)
+    // Older engines did not count what somebody gave away. It is whatever is left over.
+    l.market.coins[place].wallets[at_three].gave = std.u64.MAX
+    assert at(paged(l, path), "wallets.2.part")? == "0" && at(paged(l, path), "wallets.2.gave")? == "null"
+    l.market.coins[place].wallets[at_three].amount += 3_000_000_000
+    assert at(paged(l, path), "wallets.2.part")? == "1"
     // A coin that is older than our books: somebody of whom we have seen no trade may have made many.
     l.market.coins[place].whole = false
     l.market.hold([gets(mint, who(60), 7_000_000)])
@@ -576,7 +589,11 @@ test "marks are for whoever still holds, and the line of holders is as long as w
     assert is_page(line) && at(line, "wide")? == "60" && at(line, "holders")? == "6" && long(line, "points")? == 2 && at(line, "points.0.1")? == "7" && at(line, "points.1")? == "[1800000360,6]" && at(line, "hour")? == "null" && at(line, "day")? == "null"
     l.market.now += 4_000
     let later = paged(l, "/market/line/${mint.text()}")
-    assert at(later, "hour")? == "6" && at(later, "day")? == "null"
+    assert at(later, "hour")? == "6" && at(later, "day")? == "null" && long(later, "points")? == 2
+    // Somebody gives all of his to another one who has some already: one holder less, and no trade. The line ends with as many as there are.
+    l.market.hold([loses(mint, who(4), 1_000_000_000_000), gets(mint, who(5), 1_000_000_000_000)])
+    let given = paged(l, "/market/line/${mint.text()}")
+    assert at(given, "holders")? == "5" && long(given, "points")? == 3 && at(given, "points.1")? == "[1800000360,6]" && at(given, "points.2")? == "[1800004380,5]"
     l.market.coins[place].whole = false
     let nobody = paged(l, "/market/line/${mint.text()}")
     assert at(nobody, "holders")? == "null" && at(nobody, "points")? == "[]" && at(nobody, "hour")? == "null"
@@ -591,6 +608,7 @@ test "a line of holders that is too long keeps the last point of each stretch" {
     l.market.coins[place].minutes = move minutes
     l.market.coins[place].hours = [CoinBar { at: 1_799_996_400, open: 1.0, high: 1.0, low: 1.0, close: 1.0, bought: 0.0, sold: 0.0, buys: 1, sells: 0, holders: 77, pool: 0.0, rate: 0.0 }]
     l.market.now = 1_800_000_000 + 3_100 * 60
+    l.market.coins[place].holders = 3_099
     let line = paged(l, "/market/line/${mint.text()}")
     let last = long(line, "points")? - 1
     assert is_page(line) && at(line, "wide")? == "180" && last < 1_500 && at(line, "points.0")? == "[1799996400,77]" && at(line, "points.$last.1")? == "3099" && at(line, "day")? == "1659" && at(line, "hour")? == "3039"
