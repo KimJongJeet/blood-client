@@ -1,15 +1,20 @@
 //! `getSignatureStatuses` and `getSignaturesForAddress`: which transactions are on the chain, and how they
 //! ended.
 //!
-//! That a transaction is in a block is known at once, how it ended about a minute later. Neither answer has a
-//! way to say so: null instead of a status means that the transaction has not landed, and who believes that
-//! pays twice; `err: null` means that all went well. So a call that comes to such a transaction is refused, and
-//! told which ones they are. With `includeUnverified` it gets them, without `err`.
+//! That a transaction is in a block is known at once, how it ended about a minute later. Until then its status
+//! is null, like that of one which has not landed. Every client waits on after that, while an error ends the
+//! wait of most. None of them gives the transaction up before its time is over, and the answers about that wait
+//! for the results as well (`chain.rs`).
+//!
+//! Some results never come, for one because the block is from a time when nobody asked for them. Null would
+//! then stand until the time is over, and who believes that such a transaction has not landed pays twice. So a
+//! call that comes to one of these is refused, and told which ones they are. With `includeUnverified` it gets
+//! every transaction that is in a block, without `err` where that is unknown.
 //!
 //! A list leaves out the newest blocks, whose results are still on their way. Else there would be none for an
-//! address that is in every block. And it ends above a transaction whose result nobody will tell any more,
-//! because its block is from a time when nobody asked for results. Who then asks for what comes next is refused,
-//! so whoever reads on until a page is empty does not take that for the first transaction of the address.
+//! address that is in every block. And it ends above a transaction whose result nobody will tell any more. Who
+//! then asks for what comes next is refused, so whoever reads on until a page is empty does not take that for
+//! the first transaction of the address. With `until` a list has to be complete, so there it is refused at once.
 
 use super::refusal::{Refusal, ERR_MIN_CONTEXT_SLOT};
 use super::transactions::memos;
@@ -47,7 +52,7 @@ fn include_unverified(params: &Value) -> Result<bool, Refusal> {
     }
 }
 
-/// The transactions of a call whose result nobody knows yet.
+/// The transactions of a call whose result is not known, and is not expected any more.
 #[derive(Default)]
 struct Open(Vec<Value>);
 
@@ -127,21 +132,25 @@ impl RpcEngine {
         };
         let finalized = self.chain_slot(CommitmentLevel::Finalized).await;
         self.answer_from_db(id, move |db| {
-            let mut slot = db.indexed_slot();
+            let settled = db.settled_slot()?;
             let mut open = Open::default();
             let mut statuses = Vec::with_capacity(signatures.len());
             for signature in &signatures {
-                let Some(tx) = on_chain(db, signature)? else {
+                let tx = on_chain(db, signature)?;
+                let Some(tx) = tx.filter(|tx| tx.exec_verified || include || tx.slot <= settled) else {
                     statuses.push(Value::Null);
                     continue;
                 };
-                slot = slot.max(tx.slot);
                 if !tx.exec_verified {
                     open.add(signature, tx.slot);
                 }
                 statuses.push(status_of(db, &tx, finalized)?);
             }
             open.refuse_unless(include)?;
+            // Null says that the transaction has not landed by this slot. web3.js asks again while the slot is
+            // below the one where it saw the nonce of the transaction used.
+            let is_open = !include && statuses.contains(&Value::Null);
+            let slot = if is_open { settled } else { db.indexed_slot() };
             Ok(json!({
                 "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
                 "value": statuses,
@@ -199,7 +208,7 @@ impl RpcEngine {
                 }
             }
             if !call.include {
-                at.slot = db.results_until(at.slot);
+                at.slot = at.slot.min(db.settled_slot()?);
                 at.check()?;
             }
             let listed = db.signatures_for_address_up_to(
@@ -232,7 +241,7 @@ impl RpcEngine {
                 }
                 list.push(entry);
             }
-            open.refuse_unless(!list.is_empty())?;
+            open.refuse_unless(!list.is_empty() && call.until.is_none())?;
             Ok(Value::Array(list))
         })
         .await
@@ -434,22 +443,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_result_is_only_in_the_way_of_who_comes_to_it() {
+    async fn a_status_is_null_until_its_result_is_told_and_refused_when_nobody_tells_it() {
         let (engine, db, _dir) = build_engine(String::new());
         let (known, open) = (tx(SLOT, 0, Some(Ok(())), None), tx(SLOT + 1, 0, None, None));
         put(&db, SLOT, SLOT - 1, &[known.clone()]);
         put(&db, SLOT + 1, SLOT, &[open.clone()]);
-        let which = json!([{ "signature": encode_signature(&open.signature), "slot": SLOT + 1 }]);
-        let both = || json!([names(&[&known, &open])]);
-        let refused = call(&engine, "getSignatureStatuses", both()).await;
+        put(&db, SLOT + 2, SLOT + 1, &[]);
+        let ask = |txs: &[&StoredTx], config: Value| {
+            call(&engine, "getSignatureStatuses", json!([names(txs), config]))
+        };
+        let both = ask(&[&known, &open], json!({})).await;
+        assert_eq!(both["result"]["value"][0]["err"], Value::Null);
+        assert_eq!(both["result"]["value"][0]["slot"], SLOT);
+        assert_eq!(both["result"]["value"][1], Value::Null);
+        assert_eq!(both["result"]["context"]["slot"], SLOT);
+        let alone = ask(&[&known], json!({})).await;
+        assert_eq!(alone["result"]["context"]["slot"], SLOT + 2);
+        let with = ask(&[&known, &open], json!({ "includeUnverified": true })).await;
+        assert_eq!(with["result"]["value"][1]["slot"], SLOT + 1);
+        assert_eq!(with["result"]["value"][1].get("err"), None);
+        assert_eq!(with["result"]["value"][1]["execVerified"], false);
+        assert_eq!(with["result"]["context"]["slot"], SLOT + 2);
+
+        // Null would now say that it has not landed.
+        put(&db, SLOT + 1_500, SLOT + 2, &[]);
+        let refused = ask(&[&known, &open], json!({})).await;
         assert_eq!(refused["error"]["code"], -32016);
-        assert_eq!(refused["error"]["data"]["unverifiedSignatures"], which);
-        let alone = call(&engine, "getSignatureStatuses", json!([names(&[&known])])).await;
-        assert_eq!(alone["result"]["value"][0]["err"], Value::Null);
-        let with = json!([both()[0], { "includeUnverified": true }]);
-        let statuses = call(&engine, "getSignatureStatuses", with).await;
-        assert_eq!(statuses["result"]["value"][1].get("err"), None);
-        assert_eq!(statuses["result"]["value"][1]["execVerified"], false);
+        assert_eq!(
+            refused["error"]["data"]["unverifiedSignatures"],
+            json!([{ "signature": encode_signature(&open.signature), "slot": SLOT + 1 }])
+        );
+        db.update_tx_verified_status(&open.signature, None).unwrap();
+        let told = ask(&[&known, &open], json!({})).await;
+        assert_eq!(told["result"]["value"][1]["status"], json!({ "Ok": null }));
+    }
+
+    /// Whether the time of a transaction is over, as web3.js and `solana program deploy` find it out, @solana/kit,
+    /// and the other commands of Solana.
+    async fn is_over(engine: &RpcEngine, blockhash: &Value, last_valid: u64) -> [bool; 3] {
+        let config = json!({ "commitment": "confirmed" });
+        let height = call(engine, "getBlockHeight", json!([config])).await;
+        let info = call(engine, "getEpochInfo", json!([config])).await;
+        let valid = call(engine, "isBlockhashValid", json!([blockhash, config])).await;
+        [
+            height["result"].as_u64().unwrap() > last_valid,
+            info["result"]["blockHeight"].as_u64().unwrap() > last_valid,
+            !valid["result"]["value"].as_bool().unwrap(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn no_client_gives_up_a_transaction_whose_result_is_on_its_way() {
+        let (engine, db, _dir) = build_engine(String::new());
+        put(&db, SLOT, SLOT - 1, &[]);
+        db.note_bank_anchor(SLOT, 465_789_280, 573_000_000).unwrap();
+        let recent = &call(&engine, "getLatestBlockhash", json!([])).await["result"]["value"];
+        let last_valid = recent["lastValidBlockHeight"].as_u64().unwrap();
+        assert_eq!(last_valid, 465_789_280 + 150);
+        let (landed, lost) = (tx(SLOT + 1, 0, None, None), tx(SLOT + 1, 1, None, None));
+        put(&db, SLOT + 1, SLOT, &[landed.clone()]);
+        let statuses = || async {
+            let both = json!([names(&[&landed, &lost])]);
+            call(&engine, "getSignatureStatuses", both).await["result"]["value"].clone()
+        };
+        // By the newest block their time is over since 250 blocks.
+        for slot in SLOT + 2..=SLOT + 400 {
+            put(&db, slot, slot - 1, &[]);
+        }
+        assert_eq!(statuses().await, json!([null, null]));
+        assert_eq!(is_over(&engine, &recent["blockhash"], last_valid).await, [false; 3]);
+
+        db.update_tx_verified_status(&landed.signature, None).unwrap();
+        let told = statuses().await;
+        assert_eq!(told[0]["status"], json!({ "Ok": null }));
+        assert_eq!(told[1], Value::Null);
+        assert_eq!(is_over(&engine, &recent["blockhash"], last_valid).await, [true; 3]);
     }
 
     #[tokio::test]
@@ -491,6 +559,9 @@ mod tests {
         put(&db, SLOT + 1_503, SLOT + 1_502, &[new.clone()]);
         assert_eq!(listed(&list(json!({})).await), names(&[&new]));
         refuses(list(json!({ "before": encode_signature(&new.signature) })).await);
+        // Whoever asks for all since the last time would never hear of what is below it.
+        refuses(list(json!({ "until": encode_signature(&known.signature) })).await);
+        assert_eq!(listed(&list(json!({ "until": encode_signature(&open.signature) })).await), names(&[&new]));
         let all = list(json!({ "includeUnverified": true })).await;
         assert_eq!(listed(&all), names(&[&new, &open, &known]));
     }

@@ -1865,7 +1865,7 @@ impl StateDb {
         };
 
         let chain = height::Chain::load(&db)?;
-        let told = results::Told::load(&db)?;
+        let told = results::Told::default();
         let exact = ExactState::new(load_view(&db)?);
 
         let hot_cache_mb = env_usize_opt("STATE_HOT_CACHE_MB").unwrap_or(HOT_ACCOUNT_DEFAULT_MB);

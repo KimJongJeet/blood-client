@@ -17,7 +17,7 @@ mod transactions;
 mod votes;
 
 use self::blocks::{is_lasting, SampleCache};
-use self::chain::{asks_for_newest, epoch_info, RecentBlockhash};
+use self::chain::{asks_for_newest, at_deadline, epoch_info, RecentBlockhash};
 use self::refusal::{ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED};
 use crate::db::lists::ListOf;
 use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
@@ -2074,13 +2074,14 @@ impl RpcEngine {
                 if !asks_for_newest(params_raw) {
                     return None;
                 }
-                let height = self.db.block_height_at(self.db.indexed_slot())?;
+                let slot = at_deadline(&self.db, self.db.indexed_slot()).ok()?;
+                let height = self.db.block_height_at(slot)?;
                 let mut ibuf = itoa::Buffer::new();
                 let s = ibuf.format(height);
                 Some((splice_rpc_result(id_raw, s.as_bytes()), "blood-state"))
             }
             "getEpochInfo" => {
-                let slot = self.db.indexed_slot();
+                let slot = at_deadline(&self.db, self.db.indexed_slot()).ok()?;
                 if slot == 0 || !asks_for_newest(params_raw) {
                     return None;
                 }

@@ -11,17 +11,22 @@
 //! The results of a block are one small row in the meta column family, and everybody who reads a transaction
 //! gets them from there. The flag and the error in the stored transaction itself do not count. Older versions
 //! wrote there what the engine alone had said.
+//!
+//! They come about a minute after their block. In that minute the sender of a transaction must not hear that
+//! its time is over: he would take it for lost and sign another one. So two slots follow behind the tip: up to
+//! [`StateDb::settled_slot`] everything is known, and [`StateDb::deadline_slot`] is the one for whoever asks
+//! whether a time is over.
 
-use super::height::{key, slot_of};
+use super::height::{key, ChainBlock};
 use super::{StateDb, CF_META};
 use crate::types::{decode_signature, StoredBlock, StoredTx};
 use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex;
-use rocksdb::{Direction, IteratorMode, WriteBatch, DB};
+use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 const ROW_PREFIX: &[u8; 4] = b"res:";
@@ -32,8 +37,13 @@ const MOST_PEERS: usize = 4;
 /// What a single peer told is forgotten when the chain is so many slots further.
 const TOLD_SLOTS: u64 = 1_000;
 
-/// Without new results for so many slots, something is wrong with them. Before that they are only late.
-const LATE_SLOTS: u64 = 1_500;
+/// So long the results of a block are waited for, and a block that was missed. An archive has the results of 300
+/// blocks, it is the newest of its peer for 100 slots, and 200 more go by until it is there and read.
+const GIVEN_UP_SLOTS: u64 = 700;
+
+/// So long after new results a time that runs out with them is still said to run. Some callers look for the
+/// result only every few seconds, and at the time after that.
+const HEAD_START: Duration = Duration::from_secs(5);
 
 /// Bytes of a signature that a status cache keeps.
 const PIECE: usize = 20;
@@ -121,24 +131,26 @@ struct Telling {
     endings: Vec<Option<Ending>>,
 }
 
-/// What was told about blocks that need more peers.
+/// What was told about blocks that need more peers, and how far the results go.
+#[derive(Default)]
 pub(super) struct Told {
     blocks: Mutex<BTreeMap<u64, Vec<Telling>>>,
-    /// The newest block with results.
-    newest: AtomicU64,
+    settled: Mutex<Settled>,
 }
 
-impl Told {
-    pub(super) fn load(db: &DB) -> Result<Self> {
-        let meta = db.cf_handle(CF_META).context("missing meta column family")?;
-        let last = key(ROW_PREFIX, u64::MAX);
-        let mut rows = db.iterator_cf(&meta, IteratorMode::From(&last, Direction::Reverse));
-        let newest = rows.next().transpose()?.and_then(|(key, _)| slot_of(ROW_PREFIX, &key));
-        Ok(Self {
-            blocks: Mutex::default(),
-            newest: AtomicU64::new(newest.unwrap_or(0)),
-        })
-    }
+/// Up to where nothing is open.
+#[derive(Default)]
+struct Settled {
+    slot: u64,
+    /// When new results were written, or none while they are, and the slot from before that. The oldest first, and
+    /// none older than `HEAD_START`.
+    before: VecDeque<(Option<Instant>, u64)>,
+}
+
+/// Whether somebody can tell how the transactions of a block ended. A vote has a place in its block, but is not
+/// among the stored transactions.
+fn has_results(block: &ChainBlock) -> bool {
+    block.voteless && block.tx_count > 0 && block.tx_count <= u32::from(u16::MAX)
 }
 
 /// The endings that two of the peers agree about, and whether the peers contradict each other elsewhere.
@@ -215,31 +227,51 @@ impl StateDb {
     fn put_results(&self, batch: &mut WriteBatch, slot: u64, row: &Row) -> Result<()> {
         let raw = bincode::serialize(row).context("failed to encode the results of a block")?;
         batch.put_cf(&self.cf(CF_META)?, key(ROW_PREFIX, slot), raw);
-        self.told.newest.fetch_max(slot, Ordering::AcqRel);
         Ok(())
     }
 
-    /// Up to where the results are there if `slot` is the newest block that counts. They come about a minute
-    /// after a block, so somebody who needs them gets what was known at that slot. If they are missing for
-    /// longer, the answer is `slot` itself.
-    pub fn results_until(&self, slot: u64) -> u64 {
-        let newest = self.told.newest.load(Ordering::Acquire);
-        if newest < slot && slot - newest <= LATE_SLOTS {
-            newest
-        } else {
-            slot
+    /// The newest slot up to which nothing is open: every block of the chain is recorded, and has its results. A
+    /// transaction that is not there by then has not landed by then. What stays open for too long is passed over,
+    /// and so is the first block of all.
+    pub fn settled_slot(&self) -> Result<u64> {
+        let given_up = self.indexed_slot().saturating_sub(GIVEN_UP_SLOTS);
+        let mut settled = self.told.settled.lock();
+        if settled.slot < given_up {
+            let below = self.chain_block_below(given_up)?.map_or(0, |block| block.slot);
+            settled.slot = settled.slot.max(below);
         }
+        if settled.slot == 0 {
+            settled.slot = self.chain_block_above(0)?.map_or(0, |block| block.slot);
+        }
+        while let Some(next) = self.chain_block_above(settled.slot)? {
+            let is_missed = next.parent_slot > settled.slot;
+            if is_missed || has_results(&next) && self.results_row(next.slot)?.is_none() {
+                break;
+            }
+            settled.slot = next.slot;
+        }
+        Ok(settled.slot)
+    }
+
+    /// The slot by which a caller learns whether the time of a transaction is over. The settled one, but a moment
+    /// after it: results come for hundreds of blocks at once, and whoever waits for one of them has to hear it
+    /// before he hears that he waited too long.
+    pub fn deadline_slot(&self) -> Result<u64> {
+        let slot = self.settled_slot()?;
+        let before = &mut self.told.settled.lock().before;
+        let is_over = |when: Option<Instant>| when.is_some_and(|when| when.elapsed() >= HEAD_START);
+        while before.front().is_some_and(|(when, _)| is_over(*when)) {
+            before.pop_front();
+        }
+        Ok(before.front().map_or(slot, |(_, before)| slot.min(*before)))
     }
 
     /// The blocks of the last `slots` slots whose results are not all told yet, from old to new.
     pub fn blocks_without_results(&self, slots: u64) -> Result<Vec<OpenBlock>> {
         let newest = self.indexed_slot();
         let mut open = Vec::new();
-        for block in self.chain_blocks(newest.saturating_sub(slots), newest, usize::MAX)? {
-            // A vote has a place in its block, but is not among the stored transactions.
-            if !block.voteless || block.tx_count == 0 || block.tx_count > u32::from(u16::MAX) {
-                continue;
-            }
+        let blocks = self.chain_blocks(newest.saturating_sub(slots), newest, usize::MAX)?;
+        for block in blocks.into_iter().filter(has_results) {
             let told = self.told.blocks.lock();
             let told_by = told.get(&block.slot).map(|told| told.iter().map(|t| t.peer.clone()).collect());
             drop(told);
@@ -303,7 +335,15 @@ impl StateDb {
             }
             heard.settled.push(slot);
         }
-        self.db.write(batch)?;
+        if !heard.settled.is_empty() {
+            let before = self.settled_slot()?;
+            self.told.settled.lock().before.push_back((None, before));
+            let written = self.db.write(batch);
+            if let Some((when, _)) = self.told.settled.lock().before.back_mut() {
+                *when = Some(Instant::now());
+            }
+            written?;
+        }
         *blocks = blocks.split_off(&newest.saturating_sub(TOLD_SLOTS));
         Ok(heard)
     }
@@ -678,7 +718,6 @@ pub(crate) mod tests {
         drop(db);
         let db = StateDb::open(dir.path(), 8).unwrap();
         assert_eq!(endings(&db, SLOT, 4), ["ok", CUSTOM_1_JSON, "ok", "?"]);
-        assert_eq!(db.results_until(SLOT + 9), SLOT);
     }
 
     #[test]
@@ -806,13 +845,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn results_are_late_for_a_while_and_then_missing() {
-        let (_dir, db) = open();
+    fn nothing_is_open_up_to_the_settled_slot() {
+        let (dir, db) = open();
+        let settled = || db.settled_slot().unwrap();
+        let known = |slot: u64| put(&db, slot, [slot as u8; 32], 1, true);
+        assert_eq!(settled(), 0);
         record(&db, SLOT, 1);
-        assert_eq!(db.results_until(SLOT), SLOT);
-        db.update_tx_verified_status(&signature(SLOT, 0), None).unwrap();
-        assert_eq!(db.results_until(SLOT - 3), SLOT - 3);
-        assert_eq!(db.results_until(SLOT + 400), SLOT);
-        assert_eq!(db.results_until(SLOT + 1_501), SLOT + 1_501);
+        record(&db, SLOT + 1, 1);
+        known(SLOT + 2);
+        assert_eq!(settled(), SLOT);
+        db.update_tx_verified_status(&signature(SLOT + 1, 0), None).unwrap();
+        assert_eq!(settled(), SLOT + 2);
+        // A transaction may be in a block that was missed.
+        known(SLOT + 4);
+        assert_eq!(settled(), SLOT + 2);
+        known(SLOT + 3);
+        assert_eq!(settled(), SLOT + 4);
+        // Without transactions there is nothing to wait for.
+        record(&db, SLOT + 5, 0);
+        assert_eq!(settled(), SLOT + 5);
+
+        // Whatever is still open after a while stays open, first the results of a block and then a missed one.
+        record(&db, SLOT + 6, 1);
+        known(SLOT + 7);
+        known(SLOT + 5 + GIVEN_UP_SLOTS);
+        assert_eq!(settled(), SLOT + 5);
+        known(SLOT + 6 + GIVEN_UP_SLOTS);
+        assert_eq!(settled(), SLOT + 7);
+        known(SLOT + 4 + 2 * GIVEN_UP_SLOTS);
+        assert_eq!(settled(), SLOT + 7);
+        known(SLOT + 5 + 2 * GIVEN_UP_SLOTS);
+        assert_eq!(settled(), SLOT + 6 + GIVEN_UP_SLOTS);
+        drop(db);
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        assert_eq!(db.settled_slot().unwrap(), SLOT + 6 + GIVEN_UP_SLOTS);
+    }
+
+    #[test]
+    fn a_result_is_heard_before_the_time_is_over() {
+        let (_dir, db) = open();
+        put(&db, SLOT, [1; 32], 1, true);
+        for slot in SLOT + 1..=SLOT + 200 {
+            record(&db, slot, 1);
+        }
+        let slots = || (db.settled_slot().unwrap(), db.deadline_slot().unwrap());
+        let tell = |peer: &str, slots: std::ops::RangeInclusive<u64>| {
+            let told: Vec<_> = slots.map(|slot| (slot, &[(0, None)][..])).collect();
+            db.hear_results(peer, &status_cache(&told, 0)).unwrap();
+        };
+        let wait = |step: usize| {
+            let when = &mut db.told.settled.lock().before[step].0;
+            *when = when.map(|when| when - HEAD_START);
+        };
+        tell("10.0.0.1", SLOT + 1..=SLOT + 200);
+        assert_eq!(slots(), (SLOT, SLOT));
+        tell("10.0.0.2", SLOT + 1..=SLOT + 100);
+        assert_eq!(slots(), (SLOT + 100, SLOT));
+        tell("10.0.0.3", SLOT + 1..=SLOT + 200);
+        assert_eq!(slots(), (SLOT + 200, SLOT));
+        wait(0);
+        assert_eq!(slots(), (SLOT + 200, SLOT + 100));
+        wait(0);
+        assert_eq!(slots(), (SLOT + 200, SLOT + 200));
     }
 }

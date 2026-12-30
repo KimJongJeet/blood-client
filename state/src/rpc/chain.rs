@@ -3,6 +3,13 @@
 //! These numbers come out of the recorded blocks and the snapshot manifests (`height.rs`). What those do not
 //! know is said to be unknown; a slot is never handed out as a height. The node only chooses which recent
 //! blockhash to build a transaction on.
+//!
+//! Three answers tell a client that a transaction of its own can no longer land: the block height (web3.js and
+//! `solana program deploy`), the epoch info (@solana/kit), and whether a blockhash is still valid (the other
+//! commands of Solana). A client that has not heard by then how the transaction ended takes it for lost, and
+//! somebody signs a second one. We ourselves hear that about a minute after the block. So these three speak for
+//! the last block up to which all results are known, whatever the commitment, and not for the newest one. The
+//! newest slot and the newest blockhash are named at once.
 
 use super::refusal::{commitment_param, Refusal, ERR_MIN_CONTEXT_SLOT};
 use super::{
@@ -158,6 +165,14 @@ impl AnswerSlot {
     }
 }
 
+/// Lowers a slot to the last one of which a caller could have heard how his transactions ended.
+pub(super) fn at_deadline(db: &StateDb, slot: u64) -> anyhow::Result<u64> {
+    Ok(match db.deadline_slot()? {
+        0 => slot,
+        deadline => slot.min(deadline),
+    })
+}
+
 impl RpcEngine {
     /// The slot that a commitment stands for: that of the newest recorded block, or the newest finalized one.
     pub(super) async fn chain_slot(&self, commitment: CommitmentLevel) -> u64 {
@@ -189,8 +204,19 @@ impl RpcEngine {
         at.check()
     }
 
+    /// The same for one of the answers by which a caller judges whether his transaction can still land.
+    async fn deadline_answer_slot(
+        &self,
+        params: &Value,
+        index: usize,
+    ) -> Result<AnswerSlot, Refusal> {
+        let mut at = self.answer_slot(params, index).await?;
+        at.slot = at_deadline(&self.db, at.slot)?;
+        at.check()
+    }
+
     pub(super) async fn rpc_get_block_height(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let at = match self.answer_slot(params, 0).await {
+        let at = match self.deadline_answer_slot(params, 0).await {
             Ok(at) => at,
             Err(refusal) => return refusal.outcome(id),
         };
@@ -206,7 +232,7 @@ impl RpcEngine {
     }
 
     pub(super) async fn rpc_get_epoch_info(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let at = match self.answer_slot(params, 0).await {
+        let at = match self.deadline_answer_slot(params, 0).await {
             Ok(at) => at,
             Err(refusal) => return refusal.outcome(id),
         };
@@ -306,7 +332,7 @@ impl RpcEngine {
                 "blood-state",
             );
         };
-        let at = match self.answer_slot(params, 1).await {
+        let at = match self.deadline_answer_slot(params, 1).await {
             Ok(at) => at,
             Err(refusal) => return refusal.outcome(id),
         };
@@ -330,8 +356,8 @@ impl RpcEngine {
         }
     }
 
-    /// Whether the blockhash is the one of the newest block at `slot` or of one of the `max` blocks before it, and
-    /// who says so.
+    /// Whether the blockhash is the one of the newest block at `slot`, of one of the `max` blocks before it or of a
+    /// later one, and who says so.
     pub(super) async fn knows_blockhash(
         &self,
         hash: &[u8; 32],
@@ -358,6 +384,7 @@ impl RpcEngine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::db::result_tests;
     use crate::jito::{JitoConfig, JitoRelay};
     use crate::types::StoredBlock;
     use axum::body::Bytes;
@@ -386,7 +413,8 @@ pub(super) mod tests {
         (engine, db, dir)
     }
 
-    /// Records blocks as `(slot, parent)` with ten transactions each.
+    /// Records blocks as `(slot, parent)` with ten transactions each, all of them votes. So nobody waits for
+    /// their results.
     fn record(db: &StateDb, blocks: &[(u64, u64)]) {
         for (slot, parent) in blocks {
             let block = StoredBlock {
@@ -504,31 +532,82 @@ pub(super) mod tests {
         record(&db, &[(TIP + 19, TIP + 18), (TIP + 20, TIP + 19)]);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-        let height = call(&engine, "getBlockHeight", json!([])).await;
-        assert_eq!(height["error"]["code"], ERR_SERVER_ERROR);
-        let info = call(&engine, "getEpochInfo", json!([])).await;
-        assert_eq!(info["result"]["absoluteSlot"], TIP + 20);
-        assert!(info["result"].get("blockHeight").is_none());
-        assert!(info["result"].get("transactionCount").is_none());
         let count = call(&engine, "getTransactionCount", json!([])).await;
         assert_eq!(count.get("result"), Some(&Value::Null));
         let live = call(&engine, "blood_getLive", json!([])).await;
         assert_eq!(live["result"]["blockHeight"], Value::Null);
-
         // Not a block too early: every missed slot may have had a block.
         let recent = call(&engine, "getLatestBlockhash", json!([])).await;
         assert_eq!(recent["result"]["value"]["blockhash"], hash(TIP + 20));
         let last_valid = &recent["result"]["value"]["lastValidBlockHeight"];
         assert_eq!(*last_valid, 465_768_889 + 20 + 150);
 
+        // Whoever waits for a transaction hears the last height from before the hole until it is closed. When
+        // that takes too long, the time goes on.
+        assert_eq!(call(&engine, "getBlockHeight", json!([])).await["result"], 465_768_889);
+        let info = call(&engine, "getEpochInfo", json!([])).await;
+        assert_eq!(info["result"]["absoluteSlot"], TIP);
+        record(&db, &(TIP + 21..=TIP + 1_000).map(|slot| (slot, slot - 1)).collect::<Vec<_>>());
+        let height = call(&engine, "getBlockHeight", json!([])).await;
+        assert_eq!(height["error"]["code"], ERR_SERVER_ERROR);
+        let info = call(&engine, "getEpochInfo", json!([])).await;
+        assert_eq!(info["result"]["absoluteSlot"], TIP + 1_000);
+        assert!(info["result"].get("blockHeight").is_none());
+        assert!(info["result"].get("transactionCount").is_none());
+
         // The next manifest from above the hole tells everything again. Two of the missed slots had no block.
         db.note_bank_anchor(TIP + 19, 465_768_906, 573_000_500).unwrap();
         let height = call(&engine, "getBlockHeight", json!([])).await;
-        assert_eq!(height["result"], 465_768_907);
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let recent = call(&engine, "getLatestBlockhash", json!([])).await;
+        assert_eq!(height["result"], 465_768_906 + 981);
+        let params = json!([{ "minContextSlot": TIP + 1_000 }]);
+        let recent = call(&engine, "getLatestBlockhash", params).await;
+        assert_eq!(recent["result"]["value"]["blockhash"], hash(TIP + 1_000));
         let last_valid = &recent["result"]["value"]["lastValidBlockHeight"];
-        assert_eq!(*last_valid, 465_768_907 + 150);
+        assert_eq!(*last_valid, 465_768_906 + 981 + 150);
+    }
+
+    #[tokio::test]
+    async fn the_time_of_a_transaction_runs_as_far_as_the_results_are_known() {
+        let (engine, db, _dir) = build_engine(String::new());
+        record_chain(&db);
+        for slot in TIP + 1..=TIP + 5 {
+            result_tests::record(&db, slot, 1);
+        }
+        let hash = |slot: u64| encode_pubkey(&[slot as u8; 32]);
+        engine.set_votor_finalized_slot(TIP + 3);
+        for config in [
+            json!({}),
+            json!({ "commitment": "processed" }),
+            json!({ "commitment": "confirmed", "minContextSlot": TIP }),
+            json!({ "commitment": "finalized" }),
+        ] {
+            let ask = |method| call(&engine, method, json!([config]));
+            assert_eq!(ask("getBlockHeight").await["result"], 465_768_889, "{config}");
+            let info = ask("getEpochInfo").await;
+            assert_eq!(info["result"]["absoluteSlot"], TIP, "{config}");
+            assert_eq!(info["result"]["blockHeight"], 465_768_889, "{config}");
+            assert_eq!(info["result"]["transactionCount"], 573_000_090, "{config}");
+            let valid = call(&engine, "isBlockhashValid", json!([hash(TIP + 5), config])).await;
+            assert_eq!(valid["result"]["context"]["slot"], TIP, "{config}");
+            assert_eq!(valid["result"]["value"], true, "{config}");
+            // Whoever sends something new needs the newest.
+            let newest = if config["commitment"] == "finalized" { TIP + 3 } else { TIP + 5 };
+            assert_eq!(ask("getSlot").await["result"], newest, "{config}");
+            let recent = ask("getLatestBlockhash").await;
+            assert_eq!(recent["result"]["value"]["blockhash"], hash(newest), "{config}");
+            let last_valid = 465_768_889 + (newest - TIP) + 150;
+            assert_eq!(recent["result"]["value"]["lastValidBlockHeight"], last_valid, "{config}");
+        }
+        for method in ["getBlockHeight", "getEpochInfo"] {
+            let answer = call(&engine, method, json!([{ "minContextSlot": TIP + 1 }])).await;
+            assert_eq!(answer["error"]["code"], ERR_MIN_CONTEXT_SLOT, "{method}");
+            assert_eq!(answer["error"]["data"]["contextSlot"], TIP, "{method}");
+        }
+
+        for slot in TIP + 1..=TIP + 5 {
+            db.update_tx_verified_status(&result_tests::signature(slot, 0), None).unwrap();
+        }
+        assert_eq!(call(&engine, "getBlockHeight", json!([])).await["result"], 465_768_894);
     }
 
     #[tokio::test]
@@ -599,6 +678,10 @@ pub(super) mod tests {
         assert_eq!(validity(TIP + 10).await["result"]["value"], true);
         assert_eq!(validity(TIP + 9).await["result"]["value"], false);
         assert_eq!(validity(5).await["result"]["value"], false);
+        // It may be the one of a block that was missed.
+        record(&db, &[(TIP + 171, TIP + 170)]);
+        assert_eq!(validity(TIP + 171).await["result"]["value"], true);
+        assert_eq!(validity(5).await["error"]["code"], ERR_SERVER_ERROR);
         let wrong = call(&engine, "isBlockhashValid", json!(["abc"])).await;
         assert_eq!(wrong["error"]["code"], ERR_INVALID_PARAMS);
     }

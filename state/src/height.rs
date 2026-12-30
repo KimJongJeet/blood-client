@@ -926,11 +926,20 @@ impl StateDb {
         Ok(next.map(|(slot, row)| ChainBlock::of(slot, &row)))
     }
 
-    /// Looks for the block of a blockhash among the newest block at `slot` and the `max` blocks before it.
+    /// Looks for the block of a blockhash among the newest block at `slot`, the `max` blocks before it and all
+    /// that came later. A later one has the age 0.
     pub fn blockhash_age(&self, hash: &[u8; 32], slot: u64, max: u64) -> Result<BlockhashAge> {
         let Some(newest) = self.chain_block_below(slot)? else {
             return Ok(BlockhashAge::Unknown);
         };
+        let (mut below, mut is_missing) = (newest.slot, false);
+        for later in self.chain_blocks(newest.slot + 1, u64::MAX, usize::MAX)? {
+            if later.blockhash == *hash {
+                return Ok(BlockhashAge::Blocks(0));
+            }
+            is_missing |= later.parent_slot > below;
+            below = later.slot;
+        }
         self.read_chain(|chain| {
             let mut at = newest.slot;
             for age in 0..=max {
@@ -945,7 +954,7 @@ impl StateDb {
                 }
                 at = row.parent;
             }
-            Ok(BlockhashAge::Older)
+            Ok(if is_missing { BlockhashAge::Unknown } else { BlockhashAge::Older })
         })
     }
 
@@ -1264,6 +1273,7 @@ mod tests {
         assert_eq!(age(1_011, 1_011, 150), BlockhashAge::Blocks(0));
         assert_eq!(age(1_002, 1_011, 150), BlockhashAge::Blocks(2));
         assert_eq!(age(1_002, 1_009, 150), BlockhashAge::Blocks(0));
+        assert_eq!(age(1_011, 1_009, 150), BlockhashAge::Blocks(0));
         assert_eq!(age(1_001, 1_011, 2), BlockhashAge::Older);
         // Slot 1,000 was not recorded, so nobody knows what its hash was.
         assert_eq!(age(1_000, 1_011, 150), BlockhashAge::Unknown);
