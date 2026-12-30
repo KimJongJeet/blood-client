@@ -35,14 +35,14 @@ export function Links({ address, steps, honest, seen, why }: Props) {
           const before = honest.find((step) => step.id === id)?.values ?? [];
           const lies = ({ name, text }: Value) => state === "broken" && before.some((value) => value.name === name && value.text !== text);
           return (
-            <Row key={id} picture={RINGS[state]} side={next && state !== "broken" ? SIDES[next === "dark" ? "dark" : "lit"] : undefined} name={name} dim={i >= seen} tint={state === "broken" ? "text-accent" : ""}>
-              {state === "broken" && <p className="text-[17px] leading-9 text-accent">{why}</p>}
+            <Row key={id} picture={RINGS[state]} side={next && state !== "broken" ? SIDES[next === "dark" ? "dark" : "lit"] : undefined} name={name} dim={state === "dark"} tint={state === "broken" ? "text-accent" : ""}>
+              {state === "broken" && <p className="py-1.5 text-[17px] leading-6 text-accent">{why}</p>}
               <dl>
                 {values.filter(({ text }) => text !== differs?.should && text !== differs?.is).map((value) => <Line key={`${value.name}${value.text}`} {...value} tint={lies(value) ? "text-accent" : ""} />)}
                 {state === "broken" && differs && <Line name="Should be" text={differs.should} />}
                 {state === "broken" && differs && <Line name="Is" text={differs.is} tint="text-accent" />}
               </dl>
-              {id === "seal" && <p className="text-[16px] leading-9 text-white/60">Whose turn it was, our own node says.</p>}
+              {id === "seal" && <p className="py-1.5 text-[16px] leading-6 text-white/60">Whose turn it was, our own node says.</p>}
             </Row>
           );
         })}
@@ -53,13 +53,13 @@ export function Links({ address, steps, honest, seen, why }: Props) {
 
 function Row({ picture, high = "h-[48px]", side, name, dim, tint = "", children }: { picture: string; high?: string; side?: string; name: string; dim?: boolean; tint?: string; children: ReactNode }) {
   return (
-    <li className="grid grid-cols-[39px_minmax(0,1fr)] gap-x-4 sm:gap-x-6">
+    <li className="grid grid-cols-[39px_minmax(0,1fr)] gap-x-4 sm:gap-x-5 last:[&>div]:min-h-0 last:[&>div]:pb-0">
       <span className="flex flex-col items-center">
         <Pixels art={picture} className={`w-[39px] shrink-0 ${high}`} />
         {side && <span className="-my-1.5 w-[9px] flex-1" style={{ background: side }} />}
       </span>
-      <div className={`grid min-h-[72px] content-start gap-x-6 pb-5 transition-opacity duration-200 sm:grid-cols-[150px_minmax(0,1fr)] ${dim ? "opacity-40" : ""}`}>
-        <h3 className={`text-[18px] font-semibold leading-9 ${tint}`}>{name}</h3>
+      <div className={`grid min-h-[72px] content-start gap-x-5 pb-5 transition-opacity duration-200 sm:grid-cols-[128px_minmax(0,1fr)] ${dim ? "opacity-50" : ""}`}>
+        <h3 className={`py-1.5 text-[18px] font-semibold leading-6 ${tint}`}>{name}</h3>
         <div className="min-w-0">{children}</div>
       </div>
     </li>
@@ -69,9 +69,9 @@ function Row({ picture, high = "h-[48px]", side, name, dim, tint = "", children 
 /** One value. What is a number or a few words needs no button that copies it. */
 function Line({ name, text, href, tint = "" }: Value & { tint?: string }) {
   return (
-    <div className={`gap-x-4 sm:flex ${tint}`}>
-      {name && <dt className="shrink-0 text-[16px] leading-9 text-white/60 max-sm:-mb-1.5 sm:w-[92px]">{name}</dt>}
-      <dd className="min-w-0 tabular-nums">
+    <div className={`gap-x-3 sm:flex ${tint}`}>
+      {name && <dt className="shrink-0 text-[16px] leading-9 text-white/60 max-sm:-mb-1.5 sm:w-[84px]">{name}</dt>}
+      <dd className={`min-w-0 tabular-nums ${text.length > 44 ? "sm:py-1.5" : ""}`}>
         {/[\s,]/.test(text) ? <span className={`${MONO} leading-9`}>{href ? <Link href={href} prefetch={false} className="transition-colors hover:text-accent">{text}</Link> : text}</span> : <Hash value={text} href={href} />}
       </dd>
     </div>

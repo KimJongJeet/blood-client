@@ -284,5 +284,6 @@ test("the code runs as it stands, and comes to the same as the page", async () =
   assert.equal((await run(GOOD.tx, NEW.splitTransaction)).pop(), "Not shown.");
   assert.equal((await run(asked("tx", OLD.tx.txSignature, OLD.tx), OLD.tx)).pop(), "Not shown.");
   // Before anything has been asked it takes the newest block.
-  assert.match(codeOf(null), /\/v1\/proof\/block\/latest"/);
+  assert.match(codeOf(null), /const wanted = "latest";/);
+  assert.match(codeOf(null), /\/v1\/proof\/block\/\$\{wanted\}\?v=3`/);
 });

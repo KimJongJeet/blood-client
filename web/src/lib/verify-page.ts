@@ -385,22 +385,24 @@ export function forge(asked: Asked, kind: string): Asked {
 /** Where our node gives the proof out, for who wants to see it himself, or nothing if there is no such question. */
 export const addressOf = ({ subject, query }: Asked): string => (subjectOf(query) === subject ? atNode(`${PROOFS}/${subject}/${query}${VERSION}`) : "");
 
-/** What has to be about the thing that was asked for, and what is shown if all of it holds. */
-const SHOWN: Record<Subject, readonly [about: (query: string) => string, words: string]> = {
-  tx: [(query) => `proof.txSignature === "${query}"`, "In the block."],
-  account: [(query) => `proof.pubkey === "${query}"`, "Signed by their node."],
-  block: [(query) => `Number(proof.slot) === ${Number(query)}`, "Sealed by its leader."],
+/** What has to be the thing that was asked for, and what is said if all of it holds. */
+const SHOWN: Record<Subject, readonly [about: string, words: string]> = {
+  tx: ["proof.txSignature", "In the block."],
+  account: ["proof.pubkey", "Signed by their node."],
+  block: ["String(proof.slot)", "Sealed by its leader."],
 };
 
 /** The same check for a terminal. It takes the checker out of our public repository, npm does not have it. */
 export function codeOf(asked: Asked | null): string {
-  const address = asked ? addressOf(asked) : "";
-  const [about, words] = SHOWN[address ? asked!.subject : "block"];
+  const known = asked !== null && addressOf(asked) !== "";
+  const [subject, wanted] = known ? [asked.subject, asked.query] : ["block" as const, "latest"];
+  const [about, words] = SHOWN[subject];
   return `// curl -O https://raw.githubusercontent.com/blood-client/blood-client/main/packages/verify/index.ts
 // Save this beside it as check.mjs, then: node check.mjs
 import { BLOOD_MAINNET_ATTESTATION_PUBKEY, verifyBloodProof } from "./index.ts";
 
-const proof = await (await fetch("${address || atNode(`${PROOFS}/block/latest`)}")).json();
+const wanted = "${wanted}";
+const proof = await (await fetch(\`${atNode(PROOFS)}/${subject}/\${wanted}${VERSION}\`)).json();
 
 // Whose turn was the slot? Ask another Solana node here, then it is not our word.
 const rpc = "${atNode("https://rpc.bloodclient.app")}";
@@ -412,5 +414,5 @@ const { result: trustedLeaders } = await answer.json();
 const ourKeys = [BLOOD_MAINNET_ATTESTATION_PUBKEY];
 const { valid, checks } = await verifyBloodProof(proof, { trustedLeaders, trustedAttestationPubkeys: ourKeys });
 for (const { ok, name, computed = "" } of checks) console.log(ok ? "holds " : "broken", name, computed);
-console.log(valid${address ? ` && ${about(asked!.query)}` : ""} ? "${words}" : "Not shown.");`;
+console.log(valid${known ? ` && ${about} === wanted` : ""} ? "${words}" : "Not shown.");`;
 }

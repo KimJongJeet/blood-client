@@ -126,11 +126,11 @@ export function Gate() {
         </Panorama>
       </div>
 
-      <div className={`mt-9 grid items-start gap-x-8 gap-y-9 ${none ? "" : "lg:grid-cols-[minmax(0,1fr)_368px]"}`}>
+      <div className={`mt-9 grid items-start gap-x-6 gap-y-9 ${none ? "" : "lg:grid-cols-[minmax(0,1fr)_320px]"}`}>
         {!none && (
           <section className="lg:sticky lg:top-[72px] lg:pt-8">
             <h2 className="font-display text-[28px] leading-[1.13]">Try to fool it</h2>
-            <ul className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4 lg:grid-cols-2">
+            <ul className="mt-5 grid auto-rows-fr grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4 lg:grid-cols-2">
               {KINDS[asked?.subject ?? "tx"].map(({ id, name }) => (
                 <li key={id}>
                   <button type="button" onClick={() => void lie(id)} aria-pressed={kind === id} className={`card group flex h-full w-full flex-col items-center bg-[radial-gradient(circle_at_50%_38%,#3a0b14,transparent_68%)] px-2 pb-5 pt-7 transition-colors ${kind === id ? "border-accent" : "hover:border-blood"}`}>
