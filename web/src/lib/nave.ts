@@ -50,6 +50,7 @@ export function nave(still: Field, { words, room, phone }: Place, light: number)
   wall(still, here, light);
   if (!phone) for (const aside of [-116, -172]) bay(still, x + aside, here.floor, light, words.right);
   for (const side of [-1, 1]) pillar(still, here, side, light);
+  if (phone) vault(still, Math.min(words.bottom, room.top - 12), room.top - 4);
   gallery(still, here, light);
   ground(still, here, light);
   for (const side of [-1, 1]) candles(still, here, x + side * 47, light);
@@ -98,6 +99,11 @@ function wall(still: Field, { x, y, r, floor }: Nave, light: number) {
       if (far < RINGS.length) still.dot(x + i, y + j, far < 0 ? 0 : RINGS[Math.floor(far)]);
     }
   }
+}
+
+/** On a phone the words stand over the window: up there everything is lost in the dark. */
+function vault(still: Field, from: number, to: number) {
+  for (let j = 0; j < to; j++) for (let i = 0; i < still.width; i++) still.dot(i, j, mix(still.at[j * still.width + i] * Math.max((j - from) / (to - from), 0), i, j));
 }
 
 /** One of the arches along the nave, and the window in the dark behind it. */

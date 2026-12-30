@@ -47,8 +47,13 @@ export const SCENES: Record<Slug, () => Promise<Scene>> = {
       },
     };
   },
-  // The road up to the castle, for everybody who wants to come in.
-  joining: async () => ({ show: new (await import("../climb")).Road() }),
+  // The road up to the castle, for everybody who wants to come in. On a phone the castle stands above the room.
+  joining: async () => {
+    const show = new (await import("../climb")).Road();
+    const build = show.build.bind(show);
+    show.build = (still, { room, ...place }) => build(still, { ...place, room: place.phone ? { ...room, top: room.top + 26 } : room });
+    return { show };
+  },
   gossip: async () => {
     const show = new (await import("../eyes")).Eyes();
     return {

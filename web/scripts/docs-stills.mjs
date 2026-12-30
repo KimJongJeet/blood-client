@@ -33,7 +33,7 @@ const load = (path) => import(pathToFileURL(join(WEB, "src", "lib", path)).href)
 const [{ SCENES }, { stillOf }, { Panorama }, { Field, INK }] = await Promise.all(["docs/scenes.ts", "docs/chapters.ts", "panorama.ts", "pixels.ts"].map(load));
 
 const read = async (at) => {
-  const answer = await fetch(new URL(at, SITE));
+  const answer = await fetch(new URL(at, SITE)).catch(() => fetch(new URL(at, SITE)));
   if (!answer.ok) throw new Error(`${at}: ${answer.status}`);
   return answer.json();
 };
