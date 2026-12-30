@@ -797,6 +797,7 @@ priv fn Live.go(mut l: Live) {
     l.market.slot = l.fill.base
     l.market.now = l.fill.base_ms / 1000
     l.last_made_ns = l.fill.base_ms * 1_000_000
+    l.market.take_pads(l.bank.store)
     for place in 0..l.market.coins.len() { let _ = l.confirm(place) }
     l.epoch_anchored = false
     l.replay = []
@@ -1107,6 +1108,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     let (made_before, trades_before) = (l.market.made, l.market.trades)
     l.market.births(l.bank.store, o.events)
     l.market.hold(o.holdings)
+    for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
     let plain = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
     if plain { l.market.hear(l.bank.store, o.events, seal) } else { l.market.hear_origin(l.bank.store, o.events, seal, o.origin) }
     if want_venue {

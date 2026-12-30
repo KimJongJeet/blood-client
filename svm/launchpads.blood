@@ -1,0 +1,532 @@
+/// Coins that are made on other launchpads than pump.fun: on Meteora's Dynamic Bonding Curve and on Raydium's LaunchLab.
+///
+/// To the market they are coins like all others: first a curve, then a pool, and one chart for both. Three things are different. Whoever sets up such a
+/// launch chooses what the coin trades against, how much money the curve takes and what shape it has, so all of that is read from the accounts of the
+/// curve and of its terms. What lies in a curve belongs to one address for all coins of the launchpad. And the programs do not say who traded: that is
+/// whoever has more or fewer of the coin afterwards.
+///
+/// Such a coin has the address of its launchpad's program among its `sides`. Nothing else tells it from one of pump.fun.
+namespace svm
+
+pub const DBC: Key = key("dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN")
+pub const LAUNCHLAB: Key = key("LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj")
+
+/// How the pages call the launchpads. 0 is pump.fun.
+pub const PAD_DBC: u8 = 1
+pub const PAD_LAB: u8 = 2
+
+/// How Meteora marks a curve, and one of a coin that asks a program of its own at every transfer. How Raydium marks a curve.
+priv const DBC_CURVE: u64 = 0x5c77_4562_d105_e0d5
+priv const DBC_HOOKED_CURVE: u64 = 0x23a9_bd2a_17b8_dbed
+priv const LAB_CURVE: u64 = 0x46de_c3d7_f5e3_edf7
+
+/// What Meteora's program tells: that a curve was made, and a trade. It tells every trade in three ways, each with more in it than the one before.
+priv const DBC_MADE: u64 = 0x2586_42cb_55f6_32e4
+priv const DBC_HOOKED_MADE: u64 = 0x6e0f_4ac1_35a4_89d5
+priv const DBC_SECOND: u64 = 0x9975_5026_a833_42bd
+priv const DBC_HOOKED_SECOND: u64 = 0xe772_335e_78a8_3b86
+priv const DBC_THIRD: u64 = 0x3f40_ffaf_0df8_77bb
+priv const DBC_HOOKED_THIRD: u64 = 0x5da5_92e3_31bc_589c
+/// The same of Raydium's.
+priv const LAB_MADE: u64 = 0xae73_a176_09e2_d797
+priv const LAB_TRADED: u64 = 0xee61_e64e_d37f_dbbd
+
+/// Who owns what lies in the curves of the two launchpads, and what lies in the pools to which their coins move: DAMM v2, CPMM and AMM v4.
+priv const CURVE_KEEPERS: [Key; 2] = [key("FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM"), key("WLHv2UAZm6z4KyaaELi5pjdbJh6RESMva1Rnn8pJVVh")]
+priv const POOL_KEEPERS: [Key; 3] = [
+    key("HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC"), key("GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL"), key("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"),
+]
+
+/// The terms of the DAMM v2 pool that follows on a curve, for each fee that its maker can choose. The last ones leave the fee to him.
+priv const DAMM_TERMS: [Key; 7] = [
+    key("7F6dnUcRuyM2TwR8myT1dYypFXpPSxqwKNSFNkxyNESd"), key("2nHK1kju6XjphBLbNxpM5XRGFj7p9U8vvNzyZiha1z6k"), key("Hv8Lmzmnju6m7kcokVKvwqz7QPmdX9XfKjJsXz8RXcjp"),
+    key("2c4cYd4reUYVRAB9kUUkrq55VPyy2FNQ3FDL4o12JXmq"), key("AkmQWebAwFvWk55wBoCr5D62C6VVDTzi84NJuD9H7cFD"), key("DbCRBj8McvPYHJG1ukj8RE15h2dCNUdTAESG49XpQ44u"),
+    key("A8gMrEPJkacWkcb3DGwtJwTe16HktSEfvwtuDh2MCtck"),
+]
+
+/// How many dollars a curve has to take in before its coin moves on. Some take next to nothing: there anybody can say for free what his coin costs. We leave
+/// those alone, and the pools to which they move at once count like every other one, that is with real money in them (`LEAD_USD`).
+priv const PAD_LEAST_USD: f64 = 100.0
+
+pub fn is_pad(one: Key) -> bool { one == DBC || one == LAUNCHLAB }
+
+/// Whether somebody only looks after what lies in a curve or in a pool.
+priv fn is_keeper(one: Key) -> bool { holds(CURVE_KEEPERS, one) || holds(POOL_KEEPERS, one) }
+
+/// The launchpad on which a coin was made.
+pub fn Coin.pad(c: Coin) -> u8 {
+    for one in c.sides { if one == DBC { return PAD_DBC } else if one == LAUNCHLAB { return PAD_LAB } }
+    0
+}
+
+/// 1 for the curve of a coin or whoever keeps what lies there, 2 for its pool, 0 for everybody else.
+pub fn Coin.spot(c: Coin, who: Key) -> u64 {
+    if c.curve != SYSTEM && who == c.curve { return 1 }
+    if c.pool is .Some(pool) { if pool == who { return 2 } }
+    if c.sides.len() == 0 || !is_keeper(who) || c.pad() == 0 { return 0 }
+    if holds(CURVE_KEEPERS, who) { 1 } else { 2 }
+}
+
+/// Whether an account among the `parts` of a coin has the terms of its curve: that one belongs to the launchpad and to many coins.
+pub fn Coin.is_terms(c: Coin, one: Key) -> bool { c.pool is .None && c.parts.len() == 3 && c.parts[1] == one && c.pad() > 0 }
+
+/// When a coin was last traded, as far as we know. Of one that `start.txt` names nobody says it, only that it was not long ago.
+pub fn Coin.last_trade(c: Coin) -> u64 { if c.traded == 0 && !c.whole && c.pad() > 0 { 0 } else { c.heard } }
+
+priv fn Account.is_pad_curve(a: Account) -> bool {
+    if a.owner == DBC { return a.data.len() == 424 && (std.bytes.load_u64_le(a.data, 0) == DBC_CURVE || std.bytes.load_u64_le(a.data, 0) == DBC_HOOKED_CURVE) }
+    a.owner == LAUNCHLAB && a.data.len() >= 429 && std.bytes.load_u64_le(a.data, 0) == LAB_CURVE
+}
+
+/// The square of a root that is written down in 128 bits, half of them behind the point: what one of the smallest units costs.
+priv fn squared(data: [u8], at: u64) -> f64 {
+    let root = std.bytes.load_u64_le(data, at + 8).to_f64() + std.bytes.load_u64_le(data, at).to_f64() / 18_446_744_073_709_551_616.0
+    root * root
+}
+
+/// How a coin stands whose price does not follow from what lies there: the money that this price takes and that is not there is imagined. That has 63 bits,
+/// so fewer coins are reckoned with where each of them costs a lot.
+priv fn stand_at(coins: u64, money: u64, unit: f64, left: u64, done: bool) -> Option<Stand> {
+    if !unit.is_finite() || unit <= 0.0 { return .None }
+    let some = std.num.max(coins, 1_000_000)
+    while some > 1_000 && unit * some.to_f64() > 4.0e18 { some = some / 2 }
+    let short = unit * some.to_f64() - money.to_f64()
+    if short.abs() > 9.0e18 { return .None }
+    .Some(Stand { coins: some, money, imagined: short.to_i64(), real: money, left, done })
+}
+
+/// How a coin of the two launchpads stands. On its curve: `second` is the account with the terms, and what is `left` is money. In the pool to which it has
+/// moved: `second` is where the coin lies there, and `third` where the money does.
+pub fn read_pad_stand(pooled: bool, first: Account, second: Option<Account>, third: Option<Account>) -> Option<Stand> {
+    let .Some(by) = second else { return .None }
+    let d: [u8] = first.data
+    if !pooled {
+        let t: [u8] = by.data
+        if !first.is_pad_curve() || by.owner != first.owner { return .None }
+        if first.owner == DBC {
+            if t.len() < 1048 { return .None }
+            let (coins, money, goal) = (std.bytes.load_u64_le(d, 232), std.bytes.load_u64_le(d, 240), std.bytes.load_u64_le(t, 264))
+            return stand_at(coins, money, squared(d, 280), goal - less(money, goal), d[305] != 0)
+        }
+        // Raydium has curves of other shapes, too. Nobody uses them.
+        if t.len() < 17 || t[16] != 0 { return .None }
+        let (coins, imagined) = (std.bytes.load_u64_le(d, 37), std.bytes.load_i64_le(d, 45))
+        let (sold, money, goal) = (std.bytes.load_u64_le(d, 53), std.bytes.load_u64_le(d, 61), std.bytes.load_u64_le(d, 69))
+        if sold >= coins || imagined < 0 { return .None }
+        return .Some(Stand { coins: coins - sold, money, imagined, real: money, left: goal - less(money, goal), done: d[17] == 2 })
+    }
+    let .Some(other) = third else { return .None }
+    let (coins, money) = (read_holding(by.owner, by.data)?, read_holding(other.owner, other.data)?)
+    if first.owner == METEORA_DAMM && d.len() == 1112 {
+        let ahead = key_at(d, 168) == coins.0
+        if d[484] == 2 {
+            let (a, b) = (std.bytes.load_u64_le(d, 680), std.bytes.load_u64_le(d, 688))
+            let (inside, paid) = if ahead { (a, b) } else { (b, a) }
+            return if inside == 0 { .None } else { .Some(Stand { coins: inside, money: paid, imagined: 0, real: paid, left: 0, done: false }) }
+        }
+        let unit = squared(d, 456)
+        return stand_at(coins.2, money.2, if ahead { unit } else { 1.0 / unit }, 0, false)
+    }
+    // What the pool owes to its owners does not count.
+    let (a, b, ahead) = if first.owner == RAYDIUM_CPMM && d.len() == 637 {
+        let owed = [0u64, 0]
+        for at in [341u64, 357, 397] { for k in 0..2 { owed[k] = sat_add_u64(owed[k], std.bytes.load_u64_le(d, at + 8 * k)) } }
+        (owed[0], owed[1], key_at(d, 168) == coins.0)
+    } else if first.owner == RAYDIUM_V4 && d.len() == 752 {
+        (std.bytes.load_u64_le(d, 192), std.bytes.load_u64_le(d, 200), key_at(d, 400) == coins.0)
+    } else { return .None }
+    let (owed_coins, owed_money) = if ahead { (a, b) } else { (b, a) }
+    if coins.2 <= owed_coins || money.2 <= owed_money { return .None }
+    let paid = money.2 - owed_money
+    .Some(Stand { coins: coins.2 - owed_coins, money: paid, imagined: 0, real: paid, left: 0, done: false })
+}
+
+/// Whether there is next to nothing in the pool of a coin of the two launchpads, and all coins together would be worth more than a thousand times that.
+/// Somebody has taken his money out of it: whoever has the coin cannot get for it what the pool says, so that is no price. Another pool may have one.
+pub fn Market.is_drained(m: Market, store: Store, place: u64) -> bool {
+    let c: view Coin = m.coins[place]
+    if c.sides.len() == 0 || c.pool is .None || c.parts.len() < 3 || c.pad() == 0 { return false }
+    let .Some(pool) = store.account(c.parts[0]) else { return false }
+    let .Some(is) = read_pad_stand(true, pool, store.account(c.parts[1]), store.account(c.parts[2])) else { return false }
+    let money = is.money.to_f64()
+    money / c.quote_small * m.weight(c.quote) < LEAD_USD && is.unit() * c.supply.to_f64() > money * 1_000.0
+}
+
+/// Whether `a` comes before `b`.
+priv fn Key.before(a: Key, b: Key) -> bool {
+    for i in 0..32 { if a.bytes[i] != b.bytes[i] { return a.bytes[i] < b.bytes[i] } }
+    false
+}
+
+/// The address that `program` has for a word and some other addresses.
+priv fn spot_address(word: str, keys: [Key], program: Key) -> Key {
+    let words = std.bytes.of_str(word)
+    for one in keys { words.push_bytes(one.bytes) }
+    derived(words, program)
+}
+
+/// The pool to which a coin moves when its curve is full, if that can be told in advance.
+pub fn Coin.next_pool(c: Coin, store: Store) -> Option<Key> { if c.pad() == 0 { .Some(pool_of(c.mint, c.quote)) } else { store.account(c.curve)?.pad_pool(store, c.mint, c.quote) } }
+
+/// The same out of the account of the curve. A pool of Meteora's older kind cannot be told, nor one of Raydium's.
+priv fn Account.pad_pool(curve: Account, store: Store, mint: Key, quote: Key) -> Option<Key> {
+    if !curve.is_pad_curve() { return .None }
+    let (low, high) = if mint.before(quote) { (mint, quote) } else { (quote, mint) }
+    if curve.owner == DBC {
+        let terms = store.account(key_at(curve.data, 72))?
+        if terms.data.len() < 1048 || terms.data[233] != 1 || terms.data[243].to_u64() >= DAMM_TERMS.len() { return .None }
+        return .Some(spot_address("pool", [DAMM_TERMS[terms.data[243].to_u64()], high, low], METEORA_DAMM))
+    }
+    let platform = store.account(key_at(curve.data, 173))?
+    if curve.data[20] != 1 || platform.owner != LAUNCHLAB || platform.data.len() < 720 { return .None }
+    .Some(spot_address("pool", [key_at(platform.data, 688), low, high], RAYDIUM_CPMM))
+}
+
+/// The accounts that tell how a coin of the two launchpads stands: the curve, its terms and where the coin lies, or the pool and where it keeps the coin and
+/// the money. Fewer if nobody can tell.
+pub fn Coin.pad_parts(c: Coin, store: Store) -> Vec<Key> {
+    let .Some(pool) = c.pool else {
+        let .Some(curve) = store.account(c.curve) else { return [c.curve] }
+        if !curve.is_pad_curve() { return [c.curve] }
+        return if curve.owner == DBC { [c.curve, key_at(curve.data, 72), key_at(curve.data, 168)] } else { [c.curve, key_at(curve.data, 141), key_at(curve.data, 269)] }
+    }
+    if store.account(pool) is .Some(a) {
+        let d: [u8] = a.data
+        // Where the pool says which coins it is for, and what they lie in.
+        let (coins, vaults): (u64, u64) = if a.owner == METEORA_DAMM && d.len() == 1112 { (168u64, 232u64) } else if a.owner == RAYDIUM_CPMM && d.len() == 637 { (168u64, 72u64) } else if a.owner == RAYDIUM_V4 && d.len() == 752 { (400u64, 336u64) } else { return [pool] }
+        let (a_vault, b_vault) = (key_at(d, vaults), key_at(d, vaults + 32))
+        return if key_at(d, coins) == c.mint { [pool, a_vault, b_vault] } else { [pool, b_vault, a_vault] }
+    }
+    if c.pad() == PAD_DBC { return [pool, spot_address("token_vault", [c.mint, pool], METEORA_DAMM), spot_address("token_vault", [c.quote, pool], METEORA_DAMM)] }
+    [pool, spot_address("pool_vault", [pool, c.mint], RAYDIUM_CPMM), spot_address("pool_vault", [pool, c.quote], RAYDIUM_CPMM)]
+}
+
+/// The coins that the two launchpads made in a transaction, and those that were traded on a curve that we have not met so far.
+pub fn Market.pad_births(mut m: Market, store: Store, events: [Event]) {
+    for i in 0..events.len() {
+        if !is_pad(events[i].program) { continue }
+        let data: [u8] = events[i].data
+        if data.len() < 48 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
+        let tag = std.bytes.load_u64_le(data, 8)
+        let ours = events[i].program == DBC
+        let made = ours && (tag == DBC_MADE || tag == DBC_HOOKED_MADE) || !ours && tag == LAB_MADE
+        let traded = ours && (tag == DBC_THIRD || tag == DBC_HOOKED_THIRD || tag == DBC_SECOND || tag == DBC_HOOKED_SECOND) || !ours && tag == LAB_TRADED
+        if made || traded { let _ = m.take_pad(store, key_at(data, 16), made) }
+    }
+}
+
+/// Takes in the coins whose curves the store knows before the first block runs. When `start.txt` names one that we have never heard of, nobody says when it was
+/// traded last: it is in the lists for ten minutes, and whoever is traded in them stays.
+pub fn Market.take_pads(mut m: Market, store: Store) {
+    for i in 0..store.kept.len() {
+        let one = store.kept[i].key
+        if !is_pad(store.kept[i].account.owner) || store.place(one) != i || m.take_pad(store, one, false) is .None { continue }
+        if m.spots.get_cloned(one) is .Some(at) { if m.coins[at].heard == 0 { m.coins[at].heard = m.now - less(3_000, m.now) } }
+    }
+}
+
+/// Takes in the coin of a curve, the way the store has it. `new`: it was made in the transaction that ran just now. Otherwise it is older than we are, or we
+/// know it from another pool already: then it stays the same coin with the same chart.
+priv fn Market.take_pad(mut m: Market, store: Store, curve: Key, new: bool) -> Option<()> {
+    if m.spots.contains(curve) { return .None }
+    let place = store.place(curve)
+    if place == NO_PLACE || !store.kept[place].account.is_pad_curve() { return .None }
+    let a: view Account = store.kept[place].account
+    let ours = a.owner == DBC
+    let (mint, maker) = if ours { (key_at(a.data, 136), key_at(a.data, 104)) } else { (key_at(a.data, 205), key_at(a.data, 333)) }
+    let terms = store.account(key_at(a.data, if ours { 72 } else { 141 }))?
+    let is = read_pad_stand(false, a, .Some(terms.clone()), .None)?
+    let coin = store.account(mint)?
+    if !coin.is_coin() { return .None }
+    let (quote, goal, unit) = if ours { (key_at(terms.data, 8), std.bytes.load_u64_le(terms.data, 264), squared(terms.data, 392)) } else {
+        (key_at(a.data, 237), std.bytes.load_u64_le(a.data, 69), std.bytes.load_u64_le(a.data, 45).to_f64() / std.bytes.load_u64_le(a.data, 37).to_f64())
+    }
+    if goal == 0 || !unit.is_finite() { return .None }
+    let full = if ours { std.bytes.load_u64_le(a.data, 344) } else { 0 }
+    let known = coin_unit(store, quote)
+    let (small, quote_small) = (coin_small(store, mint), known ?? 1_000_000_000.0)
+    let weight = m.weight(quote)
+    if weight > 0.0 && goal.to_f64() / quote_small * weight < PAD_LEAST_USD { return .None }
+    // Without the pool to which it has moved nobody can say what it costs. Then it stays what it is to us, if it is anything.
+    let pool: Option<Key> = if is.done { a.pad_pool(store, mint, quote) } else { .None }
+    if is.done && !(match pool { .Some(one) => store.knows(one), .None => false }) { return .None }
+    let at = m.place_of(mint) ?? NO_PLACE
+    if at != NO_PLACE && m.coins[at].curve != SYSTEM { return .None }
+    if at == NO_PLACE {
+        let words = store.words_of(mint, coin) ?? ("", "", "")
+        m.add(Coin {
+            mint, name: words.0, symbol: words.1, uri: words.2, maker, made: if new { m.now } else { 0 }, slot: if new { m.slot } else { 0 }, quote, small, quote_small,
+            supply: std.bytes.load_u64_le(coin.data, 36), curve, for_sale: goal, unsold: goal, pool: .None, bonded: 0, mayhem: false,
+            price: unit / quote_small * small, inside: 0.0, seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret), holders: 0,
+            trades: [], transfers: [], traded: 0, heard: if new { m.now } else { 0 }, whole: new, imagined: 0, parts: [], sides: [if ours { DBC } else { LAUNCHLAB }],
+            moved: m.slot, checked: 0, followed: new && known is .Some, real: 0.0,
+        })
+        at = m.find(mint)?
+    } else {
+        m.coins[at].turn(quote, quote_small)
+        m.coins[at].curve = curve
+        m.coins[at].lead = SYSTEM
+        m.coins[at].maker = maker
+        m.coins[at].for_sale = goal
+        m.coins[at].sides = [if ours { DBC } else { LAUNCHLAB }]
+        m.coins[at].moved = m.slot
+        m.spots.insert(curve, at)
+        let _ = m.name_pad(store, at)
+    }
+    if new {
+        let had = m.makers.get_cloned(maker) ?? (0, 0)
+        m.makers.insert(maker, (had.0 + 1, had.1))
+        m.made += 1
+        m.coins[at].find_parts(store, coin.owner)
+        return .Some(())
+    }
+    if pool is .Some(one) {
+        m.coins[at].pool = .Some(one)
+        m.spots.insert(one, at)
+        // Raydium's curve does not say when that was, but the pool does.
+        if full == 0 && store.account(one) is .Some(b) { if b.owner == RAYDIUM_CPMM && b.data.len() == 637 { full = std.bytes.load_u64_le(b.data, 373) } }
+        m.coins[at].bonded = full
+        m.coins[at].unsold = 0
+    }
+    m.coins[at].find_parts(store, coin.owner)
+    if m.stand(store, at) is .Some(now) { m.coins[at].restate(now) }
+    m.coins[at].followed = false
+    m.coins[at].known_at = m.now
+    m.coins[at].known_slot = m.slot
+    let _ = m.confirm(store, at)
+    .Some(())
+}
+
+/// From now on the coin is reckoned in what its curve takes. What was written down in another coin says nothing any more.
+priv fn Coin.turn(mut c: Coin, quote: Key, quote_small: f64) {
+    if c.quote == quote { c.new_unit(quote_small); return }
+    c.quote = quote
+    c.quote_small = quote_small
+    c.seconds = []
+    c.minutes = []
+    c.hours = []
+    c.trades = []
+    c.holes = []
+}
+
+priv fn told_at(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+
+/// How far two numbers are from each other.
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// A trade on a curve, in the smallest units: what the curve took in and gave, and how it stood afterwards.
+priv struct PadDeal { curve: Key, buy: bool, money: u64, coins: u64, is: Stand }
+
+/// The trade that one of the two programs tells of. `third`: Meteora's has told it in all three ways.
+priv fn read_pad_deal(store: Store, event: Event, third: bool) -> Option<PadDeal> {
+    let d: [u8] = event.data
+    if d.len() < 155 || !std.bytes.eq(d[0..8], COIN_TOLD) { return .None }
+    let (tag, curve) = (std.bytes.load_u64_le(d, 8), key_at(d, 16))
+    if event.program == LAUNCHLAB {
+        if tag != LAB_TRADED { return .None }
+        let (all, imagined, sold, inside) = (told_at(d, 56), std.bytes.load_i64_le(d, 64), told_at(d, 88), told_at(d, 96))
+        if sold >= all || imagined < 0 { return .None }
+        let is = Stand { coins: all - sold, money: inside, imagined, real: inside, left: 0, done: false }
+        return .Some(PadDeal { curve, buy: d[152] == 0, money: apart(told_at(d, 80), inside), coins: apart(told_at(d, 72), sold), is })
+    }
+    if event.program != DBC || (if third { tag != DBC_THIRD && tag != DBC_HOOKED_THIRD || d.len() < 172 } else { tag != DBC_SECOND && tag != DBC_HOOKED_SECOND || d.len() < 195 }) { return .None }
+    let buy = d[80] == 1
+    // The fee is paid in what the curve takes, unless the maker of the coin wanted it otherwise. It does not go into the curve.
+    let (in_all, in_net, out_all, out_net, fees, inside, unit) = if third {
+        (told_at(d, 84), told_at(d, 92), told_at(d, 100), told_at(d, 108), if d[83] == 0 { [told_at(d, 116), told_at(d, 124), told_at(d, 132)] } else { [0u64, 0, 0] }, told_at(d, 156), squared(d, 140))
+    } else { (told_at(d, 99), told_at(d, 99), told_at(d, 123), told_at(d, 123), if buy { [told_at(d, 99) - less(told_at(d, 107), told_at(d, 99)), 0, 0] } else { [told_at(d, 147), told_at(d, 155), told_at(d, 163)] }, told_at(d, 171), squared(d, 131)) }
+    let fee = sat_add_u64(sat_add_u64(fees[0], fees[1]), fees[2])
+    // Only the curve itself says how many coins it still has.
+    let place = store.place(curve)
+    let coins: u64 = if place != NO_PLACE && store.kept[place].account.is_pad_curve() { std.bytes.load_u64_le(store.kept[place].account.data, 232) } else { 0 }
+    let is = stand_at(coins, inside, unit, 0, false)?
+    .Some(if buy { PadDeal { curve, buy, money: in_net - less(fee, in_net), coins: out_net, is } } else { PadDeal { curve, buy, money: sat_add_u64(out_all, fee), coins: in_all, is } })
+}
+
+/// Who traded: the wallet whose account of the coin has changed by about that much, if it has not been named already. A program that has passed the coins on
+/// has none of them afterwards. Then it is whoever paid for the transaction.
+priv fn pad_trader(holdings: [Holding], mint: Key, buy: bool, coins: u64, mut used: Vec<Key>, keys: [Key]) -> Key {
+    let best = NO_PLACE
+    let off = std.u64.MAX
+    for i in 0..holdings.len() {
+        let h = holdings[i]
+        if h.mint != mint || h.after == h.before || (h.after > h.before) != buy || is_keeper(h.owner) || holds(used, h.account) { continue }
+        let by = if buy { h.after - h.before } else { h.before - h.after }
+        let miss = if by > coins { by - coins } else { coins - by }
+        if miss < off { best = i; off = miss }
+    }
+    if best == NO_PLACE { return if keys.len() > 0 { keys[0] } else { SYSTEM } }
+    used.push(holdings[best].account)
+    holdings[best].owner
+}
+
+/// Reads what the two launchpads told about trades in a transaction that went through, in the order in which they did. Gives back the accounts that have the
+/// names of coins that we could not name.
+pub fn Market.hear_pads(mut m: Market, store: Store, keys: [Key], events: [Event], holdings: [Holding], seal: [u8; 64], origin: TradeOrigin) -> Vec<Key> {
+    let (some, third) = (false, false)
+    for i in 0..events.len() {
+        if !is_pad(events[i].program) || events[i].data.len() < 16 { continue }
+        some = true
+        let tag = std.bytes.load_u64_le(events[i].data, 8)
+        if events[i].program == DBC && (tag == DBC_THIRD || tag == DBC_HOOKED_THIRD) { third = true }
+    }
+    let lacks: Vec<Key> = []
+    if !some { return lacks }
+    let used: Vec<Key> = []
+    for i in 0..events.len() {
+        if !is_pad(events[i].program) { continue }
+        let .Some(deal) = read_pad_deal(store, events[i], third) else { continue }
+        let .Some(place) = m.spots.get_cloned(deal.curve) else { continue }
+        let mint = m.coins[place].mint
+        if !m.name_pad(store, place) && store.owner(mint) == .Some(TOKEN) { lacks.push(metadata_of(mint)) }
+        let who = pad_trader(holdings, mint, deal.buy, deal.coins, mut used, keys)
+        let goal = m.coins[place].for_sale
+        m.coins[place].unsold = goal - less(deal.is.money, goal)
+        m.trade(store, place, deal.buy, who, deal.money, deal.coins, deal.is.money, deal.is.imagined, deal.is.coins, seal, origin)
+        if !m.is_old(place) { m.coins[place].real = deal.is.money.to_f64() / m.coins[place].quote_small }
+    }
+    lacks
+}
+
+/// A coin that is older than we are gets its name as soon as the account is there that has it. Whether it has one now.
+priv fn Market.name_pad(mut m: Market, store: Store, place: u64) -> bool {
+    if m.coins[place].name.len() > 0 { return true }
+    let .Some(coin) = store.account(m.coins[place].mint) else { return false }
+    let .Some(words) = store.words_of(m.coins[place].mint, coin) else { return false }
+    m.coins[place].name = words.0
+    m.coins[place].symbol = words.1
+    m.coins[place].uri = words.2
+    true
+}
+
+/// Something other than a trade has happened to the pool of a coin. If there is nothing left in it, it makes no price any more.
+priv fn Market.look_again(mut m: Market, store: Store, place: u64) {
+    if m.confirm(store, place) { return }
+    if m.coins[place].lead == SYSTEM { m.lose(place, m.slot, m.now) }
+    if m.is_drained(store, place) { m.coins[place].inside = 0.0 }
+}
+
+/// Looks at one of the accounts of a transaction that went through: whether it is the pool to which a coin of the two launchpads has moved. If the transaction
+/// has made it, the coin moves there now. Otherwise whatever was traded there is written down. `false` if it is none of these pools.
+pub fn Market.in_pad_pool(mut m: Market, store: Store, pool: Key, keys: [Key], holdings: [Holding], seal: [u8; 64], origin: TradeOrigin) -> bool {
+    if m.spots.get_cloned(pool) is .Some(place) {
+        if m.coins[place].pad() == 0 || m.coins[place].pool != .Some(pool) || m.coins[place].parts.len() < 3 { return false }
+        let _ = m.name_pad(store, place)
+        let (mint, coins_in, money_in) = (m.coins[place].mint, m.coins[place].parts[1], m.coins[place].parts[2])
+        if m.stand(store, place) is .Some(is) && find_vault_swap(holdings, coins_in, money_in) is .Some((buy, coins, money)) {
+            let used: Vec<Key> = []
+            let who = pad_trader(holdings, mint, buy, coins, mut used, keys)
+            m.trade(store, place, buy, who, money, coins, is.money, is.imagined, is.coins, seal, origin)
+            return true
+        }
+        m.coins[place].moved = m.slot
+        m.look_again(store, place)
+        return true
+    }
+    let at = store.place(pool)
+    if at == NO_PLACE { return false }
+    let a: view Account = store.kept[at].account
+    let coins: u64 = if a.owner == METEORA_DAMM && a.data.len() == 1112 || a.owner == RAYDIUM_CPMM && a.data.len() == 637 { 168 } else if a.owner == RAYDIUM_V4 && a.data.len() == 752 { 400 } else { return false }
+    for mint in [key_at(a.data, coins), key_at(a.data, coins + 32)] {
+        let .Some(place) = m.find(mint) else { continue }
+        if m.coins[place].pad() == 0 || m.coins[place].pool is .Some || !holds(keys, m.coins[place].curve) { continue }
+        let .Some(is) = m.stand(store, place) else { continue }
+        if !is.done { continue }
+        m.bond(store, place, pool)
+        m.look_again(store, place)
+        return true
+    }
+    false
+}
+
+/// How the pages call the curve of a coin, or its pool.
+pub fn Coin.spot_name(c: Coin, store: Store, curve: bool) -> str {
+    let pad = c.pad()
+    if curve { return if pad == PAD_DBC { "Meteora DBC" } else if pad == PAD_LAB { "Raydium LaunchLab" } else { "pump.fun curve" } }
+    if pad == 0 { return "PumpSwap" }
+    let owner = store.owner(c.pool ?? SYSTEM) ?? (if pad == PAD_DBC { METEORA_DAMM } else { RAYDIUM_CPMM })
+    venue_dex_name(if owner == METEORA_DAMM { VENUE_METEORA_DAMM } else if owner == RAYDIUM_CPMM { VENUE_RAYDIUM_CPMM } else { VENUE_RAYDIUM_V4 })
+}
+
+/// How many coins of each kind the page of the two launchpads has: the newest, those with the most trades in the last two minutes and in the last hour, those
+/// that will bond soon, and those that did.
+priv const PADS_NEW: u64 = 80
+priv const PADS_EACH: u64 = 40
+/// The last two minutes in bars of three seconds, as the node counts them.
+priv const PADS_BARS: u64 = 40
+priv const PADS_WIDE: u64 = 3
+
+/// The coins of the two launchpads in the form in which the node tells those of pump.fun (`node/coins.blood`): the slot, when that was in milliseconds, 0, the
+/// address, the maker, what it trades against, the name, the ticker, how many trades there were and in each of the last bars, how many wallets had it, and the
+/// launchpad. The first two are 0 for a coin that is older than we are.
+pub fn Market.page_pads(m: Market, store: Store) -> Vec<u8> {
+    let lists: [Vec<(f64, u64)>; 5] = [[], [], [], [], []]
+    for i in 0..m.coins.len() {
+        let c: view Coin = m.coins[i]
+        if c.sides.len() == 0 || c.pad() == 0 || c.name.len() == 0 || c.heard + 86_400 <= m.now || m.is_old(i) { continue }
+        lists[0].push((c.slot.to_f64(), i))
+        if c.heard + 3_600 <= m.now { continue }
+        let (now, hour) = (c.stats(m.now, 120), c.stats(m.now, 3_600))
+        lists[1].push(((now.buys + now.sells).to_f64(), i))
+        lists[2].push(((hour.buys + hour.sells).to_f64(), i))
+        if c.pool is .Some(_) { lists[4].push((c.bonded.to_f64(), i)) } else if c.unsold < c.for_sale { lists[3].push(((c.for_sale - c.unsold).to_f64() / c.for_sale.to_f64(), i)) }
+    }
+    let taken: Vec<bool> = Vec.filled(m.coins.len(), false)
+    let out = m.page_head()
+    out.push_str(",\"coins\":[")
+    let some = false
+    for k in 0..5 {
+        for place in page_best(lists[k], if k == 0 { PADS_NEW } else { PADS_EACH }) {
+            if taken[place] { continue }
+            taken[place] = true
+            if some { out.push_byte(',') }
+            some = true
+            m.push_pad(store, place, mut out)
+        }
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// What a coin is paid with. If we do not follow that one itself, its own account says how it is called.
+priv fn Market.pair_name(m: Market, store: Store, quote: Key) -> str {
+    if quote != WRAPPED && quote != USDC && m.find(quote) is .None && store.account(quote) is .Some(a) {
+        if store.words_of(quote, a) is .Some(words) { if words.1.len() > 0 { return words.1 } }
+    }
+    m.quote_symbol(quote)
+}
+
+priv fn Market.push_pad(m: Market, store: Store, place: u64, mut out: std.bytes.Bytes) {
+    let c: view Coin = m.coins[place]
+    out.push_byte('[')
+    out.push_u64(c.slot)
+    page_count(mut out, c.made * 1_000)
+    out.push_str(",0,")
+    page_quoted(mut out, c.mint.text())
+    out.push_byte(',')
+    page_quoted(mut out, c.maker.text())
+    out.push_byte(',')
+    page_quoted(mut out, m.pair_name(store, c.quote))
+    out.push_byte(',')
+    page_quoted(mut out, c.name)
+    out.push_byte(',')
+    page_quoted(mut out, c.symbol)
+    page_count(mut out, c.traded)
+    out.push_str(",[")
+    let last = m.now / PADS_WIDE
+    let bars: [u64; 40] = [0; 40]
+    let i = c.seconds.len()
+    while i > 0 && c.seconds[i - 1].at.to_u64() / PADS_WIDE + PADS_BARS > last {
+        i -= 1
+        let back = last - less(c.seconds[i].at.to_u64() / PADS_WIDE, last)
+        bars[PADS_BARS - 1 - back] += (c.seconds[i].buys + c.seconds[i].sells).to_u64()
+    }
+    let some = false
+    for one in bars {
+        if some { page_count(mut out, one) } else if one > 0 { some = true; out.push_u64(one) }
+    }
+    out.push_byte(']')
+    page_count(mut out, c.wallets.len())
+    page_count(mut out, c.pad().to_u64())
+    out.push_byte(']')
+}

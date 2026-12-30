@@ -249,6 +249,7 @@ pub fn Market.births(mut m: Market, store: Store, events: [Event]) {
             let _ = m.create(store, data)
         }
     }
+    m.pad_births(store, events)
 }
 
 /// Reads what the two programs told about trades in a transaction that went through, in the order in which they did.
@@ -295,7 +296,7 @@ priv fn coin_unit(store: Store, mint: Key) -> Option<f64> {
 priv fn coin_small(store: Store, mint: Key) -> f64 { coin_unit(store, mint) ?? 1_000_000.0 }
 
 /// Whatever was reckoned with another unit of what the coin trades against is set right.
-priv fn Coin.new_unit(mut c: Coin, quote_small: f64) {
+fn Coin.new_unit(mut c: Coin, quote_small: f64) {
     if quote_small == c.quote_small { return }
     let by = c.quote_small / quote_small
     let less_by = by.to_f32()
@@ -457,7 +458,7 @@ pub fn reckoned(data: [u8], at: u64) -> i64 {
 }
 
 /// Writes a trade down. `inside` and `coins_inside` are what the curve or the pool has afterwards.
-priv fn Market.trade(mut m: Market, store: Store, place: u64, buy: bool, who: Key, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64], origin: TradeOrigin) {
+fn Market.trade(mut m: Market, store: Store, place: u64, buy: bool, who: Key, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64], origin: TradeOrigin) {
     m.coins[place].moved = m.slot
     // It ran on a pool as that stood long ago: neither the price nor the sum is the chain's.
     if (!m.coins[place].followed || m.coins[place].open_at > 0) && !m.confirm(store, place) && m.is_old(place) { return }
@@ -538,7 +539,8 @@ pub fn Market.stand(m: Market, store: Store, place: u64) -> Option<Stand> {
     let pooled = c.pool is .Some(_)
     if c.parts.len() < 2 || pooled && c.parts.len() < 3 { return .None }
     let first = store.account(c.parts[0])?
-    if !pooled { return read_stand(false, first, .None, .None) }
+    if !pooled { return read_stand(false, first, if c.pad() > 0 { store.account(c.parts[1]) } else { .None }, .None) }
+    if m.is_drained(store, place) { return .None }
     read_stand(true, first, store.account(c.parts[1]), store.account(c.parts[2]))
 }
 
@@ -553,7 +555,8 @@ pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
     if m.coins[place].pool is .None {
         if is.done {
             // It has moved to a pool, and we have not heard of it.
-            m.bond(store, place, pool_of(m.coins[place].mint, m.coins[place].quote))
+            let .Some(next) = m.coins[place].next_pool(store) else { return false }
+            m.bond(store, place, next)
             if !m.coins[place].followed { return false }
             return m.confirm(store, place)
         }
@@ -757,10 +760,7 @@ priv fn Coin.record_transfer(mut c: Coin, from: u32, to: u32, amount: u64, slot:
 }
 
 /// Whether it is the curve or the pool itself.
-pub fn Coin.is_market(c: Coin, who: Key) -> bool {
-    if c.curve != SYSTEM && who == c.curve { return true }
-    match c.pool { .Some(pool) => pool == who, .None => false }
-}
+pub fn Coin.is_market(c: Coin, who: Key) -> bool { c.spot(who) > 0 }
 
 /// Token accounts have other balances now.
 pub fn Market.hold(mut m: Market, holdings: [Holding]) {
@@ -875,6 +875,7 @@ pub fn Market.price_sol(mut m: Market, payer: Key, raw: [u8]) {
 /// The accounts that tell how the coin's curve or pool stands: the curve and what is in it, or the pool and what is in that. `program` is the token
 /// program that the coin belongs to.
 pub fn Coin.find_parts(mut c: Coin, store: Store, program: Key) {
+    if c.pad() > 0 { c.parts = c.pad_parts(store); c.ask_unit(); return }
     let other = store.owner(c.quote) ?? TOKEN
     let parts: Vec<Key> = []
     if c.pool is .Some(pool) {
@@ -926,7 +927,7 @@ pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool
     }
     if place == NO_PLACE || place >= m.coins.len() { return }
     // The price of a coin that has a curve comes from there first.
-    if m.coins[place].curve != SYSTEM && !m.coins[place].followed && !m.confirm(store, place) && m.is_old(place) { return }
+    if m.coins[place].curve != SYSTEM && !m.coins[place].followed && !m.confirm(store, place) && m.is_old(place) && !m.is_drained(store, place) { return }
     if m.choose(place) { let _ = m.confirm(store, place) }
     let leads = m.coins[place].lead == pool
     if !leads && m.is_old(place) { return }
@@ -958,7 +959,7 @@ pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool
 }
 
 /// What a coin that a pool is paid with counts for in dollars when pools are compared. As long as nobody has said what a SOL costs, about what it does.
-priv fn Market.weight(m: Market, quote: Key) -> f64 { if quote == WRAPPED && m.sol <= 0.0 { SOL_ABOUT } else { m.rate(quote) } }
+fn Market.weight(m: Market, quote: Key) -> f64 { if quote == WRAPPED && m.sol <= 0.0 { SOL_ABOUT } else { m.rate(quote) } }
 
 /// How many of the coin `other` one of the coin `quote` is worth. 0 if nobody knows.
 priv fn Market.exchange(m: Market, quote: Key, other: Key) -> f64 {
@@ -980,6 +981,8 @@ priv fn Market.leader(m: Market, place: u64) -> u64 {
     let steps: u64 = 0
     while at != NO_PLACE && steps < m.venues.cap {
         let p: view VenuePool = m.venues.pools[at]
+        // Its own pool is no other one: we may have known it before we knew where the coin comes from.
+        if c.pool == .Some(p.address) { at = p.next; steps += 1; continue }
         let leads = p.address == c.lead
         let dollars = p.depth(m.now) * m.weight(p.quote)
         let counts = if leads { dollars * LEAD_MORE } else { dollars }

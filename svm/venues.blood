@@ -567,7 +567,7 @@ priv fn find_venue_trader(holdings: [Holding], base: Key, vault_base: Key, buy: 
 
 /// Refreshes a single venue pool's price and liquidity from `store` without recording a trade.
 pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
-    if m.now == 0 { return }
+    if m.now == 0 || m.spots.contains(pool_key) { return }
     let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now) else { m.empty_venue(store, pool_key); return }
     let liq_usd = venue_usd(sample.base_reserve, sample.quote_reserve, sample.price, m.rate(sample.quote))
     let place = m.venues.upsert(
@@ -601,6 +601,7 @@ fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holdi
 /// Inspects external venue pools touched by a passing transaction, attaching the verified terminal origin.
 pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64], origin: TradeOrigin) {
     for k in keys {
+        if m.in_pad_pool(store, k, keys, holdings, seal, origin) { continue }
         let .Some(sample) = read_venue_pool(store, k, m.slot, m.now) else { m.empty_venue(store, k); continue }
         if m.venues.find_pool(sample.address) is .Some(known) {
             // It ran on a pool as that stood before a gap: neither the price nor the sum is the chain's. Its accounts are read again.

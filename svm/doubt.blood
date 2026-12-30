@@ -72,7 +72,7 @@ priv struct Letter { answer: Answer, number: u64, coins: Vec<Key> }
 pub struct Stand { coins: u64, money: u64, imagined: i64, real: u64, left: u64, done: bool }
 
 /// What one of the smallest units costs, in the smallest units of the other side.
-priv fn Stand.unit(s: Stand) -> f64 { if s.coins == 0 { 0.0 } else { std.f64.max(s.money.to_f64() + s.imagined.to_f64(), 0.0) / s.coins.to_f64() } }
+fn Stand.unit(s: Stand) -> f64 { if s.coins == 0 { 0.0 } else { std.f64.max(s.money.to_f64() + s.imagined.to_f64(), 0.0) / s.coins.to_f64() } }
 
 pub struct Doubts {
     unsure: Vec<Unsure>
@@ -165,6 +165,7 @@ pub fn Account.is_coin(a: Account) -> bool {
 
 /// What stands in the accounts of a coin's curve or pool, in the order of `Coin.parts`.
 pub fn read_stand(pooled: bool, first: Account, second: Option<Account>, third: Option<Account>) -> Option<Stand> {
+    if is_pad(first.owner) || is_venue_program(first.owner) { return read_pad_stand(pooled, first, second, third) }
     if !pooled {
         if !first.is_curve() { return .None }
         let d: [u8] = first.data
@@ -827,8 +828,7 @@ pub fn Live.book(mut l: Live, missed: Missed) {
     let back = l.market.is_old(place) || l.market.is_blind(place) || l.market.coins[place].back_at(l.market.now)
     if is.done && l.market.coins[place].pool is .None {
         // It has moved to a pool, and we have not heard of it.
-        let pool = pool_of(l.market.coins[place].mint, l.market.coins[place].quote)
-        l.market.bond(l.bank.store, place, pool)
+        if l.market.coins[place].next_pool(l.bank.store) is .Some(pool) { l.market.bond(l.bank.store, place, pool) }
     } else if !is.done { l.market.coins[place].unsold = is.left }
     if back { let _ = l.confirm(place); return }
     if was == is { l.doubts.right += 1; let _ = l.confirm(place); return }

@@ -1,6 +1,7 @@
 /// What the site gets to read: pages about coins, as JSON.
 ///
 ///   /market/new                           the coins that were made last
+///   /market/pads                          the coins of Meteora DBC and Raydium LaunchLab, as the node tells those of pump.fun on /coins
 ///   /market/top/1h                        the coins that matter over 1m, 5m, 1h, 6h or 24h
 ///   /market/of/MINT,MINT                  these coins, those we know
 ///   /market/find/TEXT                     coins by name, ticker or address
@@ -66,13 +67,14 @@ pub fn Market.page(m: Market, store: Store, path: [u8]) -> Option<Vec<u8>> {
     let what: [u8] = parts[1]
     if what.eq(b"new") { return .Some(m.page_new(store)) }
     if what.eq(b"old") { return .Some(m.page_old(store)) }
+    if what.eq(b"pads") { return .Some(m.page_pads(store)) }
     if parts.len() < 3 { return .None }
     if what.eq(b"explorer") { return m.page_explorer(store, parts) }
     if what.eq(b"rpc") { return m.page_rpc(store, parts, path) }
     if what.eq(b"top") { return m.page_top(store, parts[2]) }
     if what.eq(b"of") { return .Some(m.page_of(store, page_mints(path))) }
     if what.eq(b"find") { return .Some(m.page_find(store, parts[2])) }
-    if what.eq(b"pools") { return m.page_pools(page_key(parts[2])?) }
+    if what.eq(b"pools") { return m.page_pools(store, page_key(parts[2])?) }
     if what.eq(b"maker") { return m.page_maker(store, page_key(parts[2])?) }
     let place = m.find(page_key(parts[2])?)?
     if what.eq(b"about") { return .Some(m.page_about(place)) }
@@ -273,7 +275,7 @@ priv fn Coin.shares(c: Coin, now: u64) -> PageShares {
 }
 
 /// The beginning of every page: when the last block was made, dollars for a SOL, and since when we count.
-priv fn Market.page_head(m: Market) -> std.bytes.Bytes {
+fn Market.page_head(m: Market) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(65_536)
     out.push_str("{\"at\":")
     out.push_u64(m.now)
@@ -362,8 +364,8 @@ priv fn Market.page_rows(m: Market, store: Store, places: [u64]) -> Vec<u8> {
 /// the curve or pool; holders, and percent with the ten largest, the maker, the first ones, all null if we have not seen the coin from its first trade on; percent of the curve;
 /// when it bonded, its pool, what it trades against, its maker, how many he made and how many of them bonded, mayhem or not, when it
 /// was last traded. Then for each stretch of time what happened in it. At last when its price was last true and in which slot, since when we have seen
-/// every trade, 0 if since it was made or since we began, and 1 if what all of it is worth at that price says nothing and must not be shown. Prices, and
-/// whatever is reckoned from them, are null if they are none of now.
+/// every trade, 0 if since it was made or since we began, 1 if what all of it is worth at that price says nothing and must not be shown, and where it was
+/// made: 0 pump.fun, 1 Meteora DBC, 2 Raydium LaunchLab. Prices, and whatever is reckoned from them, are null if they are none of now.
 priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.Bytes) {
     let c: view Coin = m.coins[place]
     let rate = m.rate(c.quote)
@@ -402,7 +404,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_count(mut out, made.0.to_u64())
     page_count(mut out, made.1.to_u64())
     page_count(mut out, if c.mayhem { 1 } else { 0 })
-    page_count(mut out, c.heard)
+    page_count(mut out, c.last_trade())
     for f in 0..5 {
         let s = c.stats(m.now, PAGE_FRAMES[f].1)
         if old { s.change = std.f64.NAN; s.holders = std.f64.NAN; s.pool = std.f64.NAN }
@@ -422,6 +424,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_count(mut out, slot)
     page_count(mut out, if c.holes.len() > 0 { c.holes[c.holes.len() - 1].to.to_u64() } else { 0 })
     page_count(mut out, if m.is_hollow(store, place) { 1 } else { 0 })
+    page_count(mut out, c.pad().to_u64())
     out.push_byte(']')
 }
 
@@ -625,7 +628,7 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
         first = false
         out.push_byte('[')
         page_quoted(mut out, w.key.text())
-        page_count(mut out, if w.key == c.curve { 1 } else if c.is_market(w.key) { 2 } else { 0 })
+        page_count(mut out, c.spot(w.key))
         page_next(mut out, w.amount.to_f64() / c.small)
         page_next(mut out, w.bought.to_f64())
         page_next(mut out, w.sold.to_f64())
@@ -634,6 +637,11 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
         page_count(mut out, w.buys.to_u64())
         page_count(mut out, w.sells.to_u64())
         page_count(mut out, if w.key == c.maker { 1 } else if w.early { 2 } else { 0 })
+        // What the site calls these by itself are the names on pump.fun.
+        if c.pad() > 0 && c.spot(w.key) > 0 {
+            out.push_str(",null,")
+            page_quoted(mut out, c.spot_name(store, c.spot(w.key) == 1))
+        }
         out.push_byte(']')
     }
     out.push_str("]}")
@@ -745,7 +753,7 @@ priv struct PoolRow {
 }
 
 /// Human-readable symbol for a pool's quote mint.
-priv fn Market.quote_symbol(m: Market, quote: Key) -> str {
+fn Market.quote_symbol(m: Market, quote: Key) -> str {
     if quote == WRAPPED { return "SOL" }
     if quote == USDC { return "USDC" }
     if quote == PUMP_TOKEN { return "PUMP" }
@@ -769,8 +777,9 @@ priv fn page_nonneg(mut out: std.bytes.Bytes, x: f64) {
 }
 
 /// All known pools for `mint` across pump.fun, PumpSwap, Raydium, and Meteora, sorted deepest USD liquidity first.
-priv fn Market.page_pools(m: Market, mint: Key) -> Option<Vec<u8>> {
+priv fn Market.page_pools(m: Market, store: Store, mint: Key) -> Option<Vec<u8>> {
     let rows: Vec<PoolRow> = []
+    let own: Option<Key> = .None
     if m.find(mint) is .Some(place) {
         let c: view Coin = m.coins[place]
         if c.curve != SYSTEM {
@@ -781,17 +790,20 @@ priv fn Market.page_pools(m: Market, mint: Key) -> Option<Vec<u8>> {
             let vol = std.f64.max(s.bought + s.sold, 0.0)
             let trades = s.buys + s.sells
             let change: Option<f64> = if !old && trades > 0 && s.change.is_finite() { .Some(s.change) } else { .None }
-            let (addr, dex, made) = match c.pool {
-                .Some(pool) => (pool.text(), "PumpSwap", if c.bonded > 0 { c.bonded } else { c.made }),
-                .None => (c.curve.text(), "pump.fun curve", c.made),
+            let (addr, made) = match c.pool {
+                .Some(pool) => (pool.text(), if c.bonded > 0 { c.bonded } else { c.made }),
+                .None => (c.curve.text(), c.made),
             }
-            rows.push(PoolRow { address: move addr, dex, quote: m.quote_symbol(c.quote), liq, vol, trades, change, made })
+            own = c.pool
+            rows.push(PoolRow { address: move addr, dex: c.spot_name(store, c.pool is .None), quote: m.quote_symbol(c.quote), liq, vol, trades, change, made })
         }
     }
     let idx = m.venues.by_mint.get_cloned(mint) ?? NO_PLACE
     let steps: u64 = 0
     while idx != NO_PLACE && steps < m.venues.cap {
         let p: view VenuePool = m.venues.pools[idx]
+        // One that we knew before we knew where the coin comes from.
+        if own == .Some(p.address) { idx = p.next; steps += 1; continue }
         let liq = m.venue_liq_usd(p)
         let s = p.stats_24h(m.now)
         rows.push(PoolRow {

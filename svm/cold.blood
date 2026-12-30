@@ -403,7 +403,8 @@ pub fn Market.count_cold(mut m: Market, mint: Key, supply: u64) {
 /// Whether the chain knows nothing of a coin that we have: it was made in a transaction that failed there, or in a block that was dropped.
 pub fn Market.never_was(m: Market, store: Store, place: u64) -> bool {
     if m.coins[place].parts.len() == 0 || !store.gone(m.coins[place].mint) { return false }
-    for one in m.coins[place].parts { if !store.gone(one) { return false } }
+    // The terms of a curve are there without it.
+    for one in m.coins[place].parts { if !store.gone(one) && !m.coins[place].is_terms(one) { return false } }
     true
 }
 

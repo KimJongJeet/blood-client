@@ -310,7 +310,7 @@ pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed 
     let store = Store.new(secret)
     let sown = world.len() > 8 && std.bytes.eq(world[0..8], b"BLOODSVM")
     if sown { store.sow(world)? }
-    let watched: Vec<Key> = [PUMP, POOLS, BLOOD_AMM]
+    let watched: Vec<Key> = [PUMP, POOLS, BLOOD_AMM, DBC, LAUNCHLAB]
     let l = Live {
         bank: Bank.new(move store, move watched), market: Market.new(secret),
         count: LineCount { blocks: 0, seen: 0, ran: 0, passed: 0, doubted: 0, dark: 0, last_ns: 0, all_ns: 0, late_ms: 0 }, before: SYSTEM, doubts: Doubts.new(secret),
@@ -1079,6 +1079,7 @@ priv fn Live.finish_full_replay_txs(
             let trades_before = l.market.trades
             l.market.births(l.bank.store, o.events)
             l.market.hold(o.holdings)
+            for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
             let plain_origin = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
             if plain_origin {
                 l.market.hear(l.bank.store, o.events, seal)
@@ -1375,7 +1376,7 @@ priv fn Live.program_loaded(l: Live, prog: Key) -> bool {
 
 /// Whether an account says that a transaction has to do with pump.fun / PumpSwap / Blood AMM coins or lookup tables.
 fn Live.cares_coin(l: Live, one: Key) -> bool {
-    if one == PUMP || one == BLOOD_AMM || one == LOOKUP_TABLE || l.market.spots.contains(one) { return true }
+    if one == PUMP || one == BLOOD_AMM || one == LOOKUP_TABLE || is_pad(one) || l.market.spots.contains(one) { return true }
     if l.market.index.get_cloned(one) is .Some(p) {
         if l.market.coins[p].curve != SYSTEM { return true }
     }
@@ -1505,6 +1506,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
     let trades_before = l.market.trades
     l.market.births(l.bank.store, o.events)
     l.market.hold(o.holdings)
+    for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
     let plain_origin = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
     if plain_origin {
         l.market.hear(l.bank.store, o.events, seal)
