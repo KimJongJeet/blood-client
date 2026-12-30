@@ -1,122 +1,170 @@
 "use client";
 
+import { MagnifyingGlass, X } from "@phosphor-icons/react";
 import NumberFlow from "@number-flow/react";
-import { Fragment, useRef, useState } from "react";
-import { FindMethod } from "@/components/rpc/FindMethod";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { FIRST, Group, type Mark } from "@/components/rpc/Methods";
+import { paramsOf, Question } from "@/components/rpc/Question";
 import { type Answer, askRpc } from "@/lib/ask-rpc";
-import { BLOOD, EXAMPLES, METHODS, type Want } from "@/lib/methods";
-import { usePixels } from "@/lib/use-pixels";
-import { CELL, Wall } from "@/lib/wall";
+import { findExamples } from "@/lib/examples";
+import { findMethods, GROUPS, METHODS, sends } from "@/lib/methods";
 
 export type Ask = (method: string, params: unknown) => Promise<Answer>;
 
-/** Blocks behind the newest one, so that nobody asks for one that is still on its way. */
-const BEHIND = 40;
+/** So many are asked at the same time when all of them are. */
+const AT_ONCE = 3;
+const NARROW = "(width < 64rem)";
+const usePhone = () => useSyncExternalStore((tell) => {
+  const narrow = matchMedia(NARROW);
+  narrow.addEventListener("change", tell);
+  return () => narrow.removeEventListener("change", tell);
+}, () => matchMedia(NARROW).matches, () => false);
 
-/** Something real for the field: the newest there is of what changes all the time. */
-async function example(want: Want, slot: number): Promise<string> {
-  if (want === "Block") return slot ? String(slot - BEHIND) : "";
-  if (want === "Signature") return ((await askRpc("getSignaturesForAddress", [BLOOD, { limit: 1 }])).result as { signature: string }[] | undefined)?.[0]?.signature ?? "";
-  if (want === "Blockhash") return ((await askRpc("getLatestBlockhash", [])).result as { value: { blockhash: string } } | undefined)?.value.blockhash ?? "";
-  return EXAMPLES[want] ?? "";
-}
+const groupOf = (i: number) => FIRST.findLastIndex((first) => first <= i);
 
-/** A long name goes on in the next line at one of its capitals. */
-const Name = ({ of }: { of: string }) => of.split(/(?=[A-Z])/).map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>);
-
-/** All methods as drops. The one that is picked stands beside them, to be asked. */
-export function Playground({ ask, newest }: { ask: Ask; newest: () => number }) {
-  const [wall] = useState(() => new Wall(METHODS.length));
+/** All methods by name, each a drop on the vein of its group that fills when it answers, and the chosen one to be asked. */
+export function Playground({ ask }: { ask: Ask }) {
+  const phone = usePhone();
+  const [example] = useState(() => findExamples(askRpc));
+  const [marks, setMarks] = useState<Record<number, Mark>>({});
+  const [answers, setAnswers] = useState<Record<number, { value: string; answer: Answer }>>({});
   const [chosen, setChosen] = useState(0);
-  const [over, setOver] = useState<number | null>(null);
+  const [open, setOpen] = useState(false);
+  const [group, setGroup] = useState(0);
   const [value, setValue] = useState("");
-  const [answer, setAnswer] = useState<Answer | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [text, setText] = useState("");
+  const [running, setRunning] = useState(false);
   const turn = useRef(0);
-  const pipes = useRef<HTMLDivElement>(null);
-  const canvas = usePixels(CELL.dot, 20, (field, seconds) => wall.paint(field, seconds));
-  const method = METHODS[chosen];
-  const named = METHODS[over ?? chosen];
+  const gone = useRef(false);
+  const list = useRef<HTMLDivElement>(null);
+  const tabs = useRef<HTMLDivElement>(null);
+  const held = useRef<{ name: string; top: number } | null>(null);
+  const found = useMemo(() => (text.trim() ? findMethods(text) : null), [text]);
+  const only = useMemo(() => found && new Set(found), [found]);
+  const full = Object.values(marks).filter(({ state }) => state === "full").length;
 
-  const point = (i: number | null) => {
-    wall.over = i;
-    setOver(i);
-  };
-  /** On a phone the wall is longer than the screen. */
-  const reach = (i: number) => {
-    const box = pipes.current;
-    const drop = box?.querySelectorAll("li")[i];
-    if (box && drop) box.scrollTo({ left: drop.offsetLeft - (box.clientWidth - drop.clientWidth) / 2, behavior: "smooth" });
-  };
-  const pick = async (i: number) => {
+  const put = useCallback(async (i: number, given: string) => {
+    const wanted = paramsOf(METHODS[i], given);
+    if (!wanted) return;
+    setMarks((all) => ({ ...all, [i]: { state: "asked", inside: null } }));
+    const answer = await ask(METHODS[i].name, wanted.params);
+    if (gone.current) return;
+    setAnswers((all) => ({ ...all, [i]: { value: given, answer } }));
+    setMarks((all) => ({ ...all, [i]: { state: answer.problem ? "refused" : "full", inside: answer.inside } }));
+  }, [ask]);
+
+  /** Shows a method. The first time it is asked at once, unless it sends something. */
+  const show = useCallback(async (i: number, known: { value: string } | undefined) => {
     const mine = ++turn.current;
-    wall.release(i);
-    wall.chosen = i;
     setChosen(i);
-    setAnswer(null);
-    setValue("");
+    setGroup(groupOf(i));
+    setValue(known?.value ?? "");
+    if (known || sends(METHODS[i])) return;
     const { want } = METHODS[i];
-    const given = want ? await example(want, newest()) : "";
-    if (mine === turn.current) setValue((typed) => typed || given);
+    const given = want ? await example(want) : "";
+    if (mine !== turn.current || gone.current) return;
+    setValue((typed) => typed || given);
+    if (given || !want) await put(i, given);
+  }, [example, put]);
+
+  const latest = useRef({ answers, chosen, open, phone, show });
+  latest.current = { answers, chosen, open, phone, show };
+  const pick = useCallback((i: number) => {
+    const now = latest.current;
+    const again = now.phone && now.open && i === now.chosen;
+    const row = list.current?.querySelector(`[data-method="${METHODS[i].name}"]`);
+    if (now.phone && row) held.current = { name: METHODS[i].name, top: row.getBoundingClientRect().top };
+    setOpen(!again);
+    if (!again) void now.show(i, now.answers[i]);
+  }, []);
+  // What opens under a name takes the place of what was open above it: the name stays under the finger.
+  useLayoutEffect(() => {
+    const row = held.current && list.current?.querySelector(`[data-method="${held.current.name}"]`);
+    if (row) scrollBy(0, row.getBoundingClientRect().top - held.current!.top);
+    held.current = null;
+  }, [chosen, open]);
+
+  // The tab of the group is in sight, also when a method was found by its name.
+  useEffect(() => {
+    const tab = tabs.current?.children[group] as HTMLElement | undefined;
+    if (tab) tabs.current!.scrollTo({ left: tab.offsetLeft - (tabs.current!.clientWidth - tab.clientWidth) / 2, behavior: "smooth" });
+  }, [group, only]);
+
+  useEffect(() => {
+    gone.current = false;
+    const first = setTimeout(() => void latest.current.show(0, undefined), 700);
+    return () => {
+      gone.current = true;
+      clearTimeout(first);
+    };
+  }, []);
+
+  const askAll = async () => {
+    setRunning(true);
+    setMarks({});
+    const left = METHODS.keys();
+    await Promise.all(Array.from({ length: AT_ONCE }, async () => {
+      for (const i of left) {
+        if (gone.current) return;
+        if (sends(METHODS[i])) continue;
+        const { want } = METHODS[i];
+        await put(i, want ? await example(want) : "");
+      }
+    }));
+    setRunning(false);
   };
-  const send = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const mine = turn.current;
-    let params: unknown;
-    try {
-      params = method.params(value.trim());
-    } catch {
-      return setAnswer({ ms: 0, inside: null, text: "", size: 0, problem: "That cannot be read." });
-    }
-    setBusy(true);
-    const came = await ask(method.name, params);
-    if (mine === turn.current) setAnswer(came);
-    setBusy(false);
-  };
+
+  const panel = (
+    <Question
+      method={METHODS[chosen]}
+      value={value}
+      onValue={setValue}
+      onSend={() => void put(chosen, value)}
+      busy={marks[chosen]?.state === "asked"}
+      answer={answers[chosen]?.answer ?? null}
+      className={phone ? "my-2 rounded-[16px] border border-white/15 bg-panel p-4" : "card p-6"}
+    />
+  );
+  const groups = (from: number, to: number) => GROUPS.slice(from, to).map((_, n) => (
+    <Group key={from + n} g={from + n} marks={marks} chosen={chosen} only={only} onPick={pick} under={phone ? open && panel : undefined} className={only || from + n === group ? "" : "max-lg:hidden"} />
+  ));
 
   return (
-    <section id="playground" className="card mt-5 grid grid-cols-[minmax(0,1fr)] overflow-hidden lg:grid-cols-[540px_minmax(0,1fr)] lg:grid-rows-[auto_1fr] lg:gap-x-10 lg:gap-y-7 lg:p-8">
-      <FindMethod
-        className="max-lg:m-4 max-lg:mb-1 lg:col-start-2"
-        onFound={(found, i) => {
-          wall.found = found;
-          point(found && i >= 0 ? i : null);
-          if (found && i >= 0) reach(i);
-        }}
-        onPick={(i) => {
-          reach(i);
-          void pick(i);
-        }}
-      />
-
-      <div ref={pipes} className="overflow-x-auto max-lg:border-b max-lg:border-white/10 max-lg:pt-3 lg:col-start-1 lg:row-span-2 lg:row-start-1">
-        <ul className="relative grid w-max auto-cols-[60px] grid-flow-col grid-rows-[repeat(4,66px)] pb-3 lg:grid-flow-row lg:auto-rows-[66px] lg:grid-cols-[repeat(9,60px)] lg:grid-rows-none lg:pb-0" onPointerLeave={() => point(null)}>
-          <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />
-          {METHODS.map(({ name }, i) => (
-            <li key={name} className="relative">
-              <button type="button" aria-label={name} aria-pressed={i === chosen} onPointerEnter={(event) => event.pointerType === "mouse" && point(i)} onFocus={() => point(i)} onBlur={() => point(null)} onClick={() => void pick(i)} className="block size-full" />
-            </li>
-          ))}
-        </ul>
+    <section id="playground" className="mt-9">
+      <div className="flex flex-wrap items-center gap-3 lg:gap-5">
+        <form
+          role="search"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (found?.length) pick(found[0]);
+          }}
+          className="flex h-[58px] min-w-0 flex-1 basis-[280px] items-center gap-3 rounded-[14px] border border-white/20 bg-black/75 pl-4 pr-1.5 transition-colors focus-within:border-white/45"
+        >
+          <MagnifyingGlass size={22} weight="bold" aria-hidden className="shrink-0 text-white/60" />
+          <input value={text} onChange={(event) => setText(event.target.value)} onKeyDown={(event) => event.key === "Escape" && setText("")} placeholder="Find a method" aria-label="Find a method" spellCheck={false} autoComplete="off" autoCapitalize="none" className="h-full w-0 min-w-0 flex-1 bg-transparent text-[18px] text-bone outline-none placeholder:text-white/50" />
+          {text && <button type="button" aria-label="Clear" onClick={() => setText("")} className="grid size-11 shrink-0 place-items-center rounded-[10px] text-white/60 transition-colors hover:text-white"><X size={19} weight="bold" /></button>}
+        </form>
+        <button type="button" disabled={running} onClick={() => void askAll()} className="flex h-[58px] items-center justify-center gap-3 rounded-[14px] bg-blood px-8 text-[19px] font-[650] text-white transition-[background-color,opacity] hover:bg-[#df2f34] active:translate-y-px disabled:pointer-events-none disabled:opacity-55 max-sm:w-full">Ask all {METHODS.length}</button>
+        <p aria-live="polite" className="figures flex min-w-[150px] items-baseline gap-2 text-[34px] max-sm:w-full max-sm:justify-center"><NumberFlow value={full} /> <span className="text-[22px] text-white/65">of {METHODS.length}</span></p>
       </div>
 
-      <div className="flex min-w-0 flex-col p-5 lg:col-start-2 lg:p-0">
-        <h2 className={`font-display text-[1.6rem] leading-[1.15] transition-colors max-lg:min-h-[2.3em] lg:text-[1.9rem] ${over !== null && over !== chosen ? "text-accent" : ""}`}><Name of={named.name} /></h2>
-        <form onSubmit={send} className="mt-5 flex gap-3">
-          {method.want && (
-            <input value={value} onChange={(event) => setValue(event.target.value)} placeholder={method.want} aria-label={method.want} spellCheck={false} autoComplete="off" className="h-[54px] min-w-0 flex-1 rounded-[13px] border border-white/20 bg-black/75 px-4 text-[17px] outline-none placeholder:text-white/50 focus:border-white/45" />
-          )}
-          <button type="submit" disabled={busy || (!!method.want && !value.trim())} className="h-[54px] rounded-[13px] bg-blood px-8 text-[17px] font-[650] text-white transition-opacity disabled:opacity-50">Send</button>
-        </form>
-        <div className="mt-6 min-h-[270px]" aria-live="polite">
-          {answer && !answer.problem && (
-            <>
-              <p className="figures text-[clamp(2.6rem,5vw,3.6rem)]"><NumberFlow value={answer.ms} suffix=" ms" locales="en-US" /></p>
-              <pre className="mt-5 max-h-[196px] overflow-auto whitespace-pre-wrap font-mono text-[15px] leading-[1.6] text-[#ffdac8] [overflow-wrap:anywhere]">{answer.text}</pre>
-            </>
-          )}
-          {answer?.problem && <p role="alert" className="text-[18px] leading-[1.5] text-accent">{answer.problem}</p>}
-        </div>
+      <div ref={tabs} role="group" aria-label="Groups" className={`relative -mx-[max(14px,4.5vw)] mt-5 flex gap-2 overflow-x-auto px-[max(14px,4.5vw)] [scrollbar-width:none] lg:hidden ${only ? "hidden" : ""}`}>
+        {GROUPS.map(([name, methods], g) => {
+          const share = methods.filter((_, n) => marks[FIRST[g] + n]?.state === "full").length / methods.length;
+          return (
+            <button key={name} type="button" aria-pressed={g === group} onClick={() => { setGroup(g); setOpen(false); }} className={`relative h-[48px] shrink-0 overflow-hidden whitespace-nowrap rounded-[12px] border px-4 text-[17px] font-semibold ${g === group ? "border-bone text-white" : "border-white/20 text-white/80"}`}>
+              <span aria-hidden className="absolute inset-0 origin-bottom bg-[#951627] transition-transform duration-300" style={{ transform: `scaleY(${share})` }} />
+              <span className="relative">{name}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div ref={list} className="mt-8 grid grid-cols-[minmax(0,1fr)] items-start gap-x-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_400px]">
+        <div className="grid gap-11">{groups(0, 4)}</div>
+        <div className="grid gap-11">{groups(4, 8)}</div>
+        <aside className="sticky top-[78px] max-h-[calc(100dvh-96px)] overflow-y-auto [scrollbar-width:none] max-lg:hidden">{!phone && panel}</aside>
+        {found?.length === 0 && <p className="text-[18px] text-white/75 lg:col-span-2 lg:row-start-1">There is no such method.</p>}
       </div>
     </section>
   );

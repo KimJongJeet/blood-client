@@ -1,0 +1,84 @@
+/* The veins of /rpc: a row is 45 CSS pixels high, three of them to a pixel, so that a piece of vein is 15 pixels long and fits
+   to the next one. The pictures come from `Methods.tsx` as variables. */
+.group {
+  --row: 45px;
+}
+
+.vein,
+.blood,
+.light {
+  position: absolute;
+  left: 0;
+  width: 27px;
+  background-size: 27px var(--row);
+  image-rendering: pixelated;
+}
+
+.vein {
+  background-image: var(--vein);
+}
+
+/* Blood comes as far down as `--deep` says. */
+.blood {
+  overflow: hidden;
+  background-image: var(--blood);
+  clip-path: inset(0 0 calc(100% - var(--deep)) 0);
+  transition: clip-path 0.28s linear;
+}
+
+.light {
+  top: calc(var(--row) * -1);
+  bottom: 0;
+  background-image: var(--light);
+  animation: run 0.9s steps(15) infinite;
+}
+
+@keyframes run {
+  to {
+    transform: translateY(var(--row));
+  }
+}
+
+.drop {
+  position: relative;
+  width: 27px;
+  height: 36px;
+  background: var(--empty) center / 27px 36px no-repeat;
+  image-rendering: pixelated;
+}
+
+.drop::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--full) center / 27px 36px no-repeat;
+  clip-path: inset(100% 0 0 0);
+  transition: clip-path 0.36s steps(12);
+}
+
+.drop[data-state="full"]::after {
+  clip-path: inset(0);
+}
+
+.drop[data-state="asked"]::after {
+  clip-path: inset(62% 0 0 0);
+  animation: beat 0.42s steps(4) infinite alternate;
+}
+
+@keyframes beat {
+  to {
+    clip-path: inset(38% 0 0 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .light,
+  .drop[data-state="asked"]::after {
+    animation: none;
+  }
+
+  .blood,
+  .drop::after {
+    transition: none;
+  }
+}

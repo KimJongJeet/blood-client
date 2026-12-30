@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { askRpc, readAnswer } from "../src/lib/ask-rpc.ts";
-import { findMethods, METHODS } from "../src/lib/methods.ts";
+import { type Answer, askRpc, curlOf, questionOf, readAnswer } from "../src/lib/ask-rpc.ts";
+import { bundleOf, findExamples, messageOf } from "../src/lib/examples.ts";
+import { findMethods, METHODS, sends } from "../src/lib/methods.ts";
 import { slotIn } from "../src/lib/slots.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -27,10 +28,11 @@ async function asking(answer: (url: string) => Response, job: () => Promise<void
 
 test("a question goes to the node itself as plain text, so that the browser need not ask for leave first", async () => {
   const asked = await asking(
-    () => new Response('{"jsonrpc":"2.0","id":1,"result":42}', { headers: { "x-blood-latency-ms": "0.03" } }),
+    () => new Response('{"jsonrpc":"2.0","id":1,"result":42}', { headers: { "x-blood-latency-ms": "0.03", "x-blood-source": "blood-state", server: "Caddy" } }),
     async () => {
       const answer = await askRpc("getSlot", []);
       assert.deepEqual([answer.result, answer.text, answer.inside, answer.problem], [42, "42", 0.03, null]);
+      assert.deepEqual(answer.heads, [["x-blood-latency-ms", "0.03"], ["x-blood-source", "blood-state"]]);
       assert.ok(answer.ms >= 1);
     },
   );
@@ -65,16 +67,48 @@ test("an answer is its result, or what is wrong with the question, and a long on
   assert.ok(long.text.length < 3_000 && long.text.startsWith('"xxx') && long.text.endsWith("…"));
 });
 
-test("every drop on the wall is a method that our server knows, once", () => {
+test("every name on the page is a method that our server knows, once", () => {
   const server = readFileSync(resolve(ROOT, "state/src/rpc.rs"), "utf8");
-  assert.equal(new Set(METHODS.map(({ name }) => name)).size, METHODS.length);
+  assert.equal(new Set(METHODS.map(({ name }) => name)).size, 71);
+  assert.equal(METHODS.length, 71);
   for (const { name } of METHODS) assert.ok(server.includes(`"${name}" =>`), `${name} is not in state/src/rpc.rs`);
+  assert.deepEqual(METHODS.filter(sends).map(({ name }) => name).sort(), ["sendBundle", "sendJitoTransaction", "sendTransaction"]);
   const of = (name: string) => METHODS.find((method) => method.name === name)!;
   assert.deepEqual(of("getSlot").params(""), []);
   assert.deepEqual(of("getBlocks").params("100"), [100, 109]);
   assert.deepEqual(of("getAsset").params("mint"), { id: "mint" });
   assert.deepEqual(of("getMultipleAccounts").params("a, b"), [["a", "b"], { encoding: "base64" }]);
   assert.throws(() => of("blood_verifyGroth16").params("{"));
+});
+
+test("the signed part of a transaction is cut out of both versions", () => {
+  const signature = (n: number) => new Uint8Array(64).fill(n);
+  const old = [0x80, 1, 0, 1, 9, 9, 9];
+  const text = (...parts: (number[] | Uint8Array)[]) => Buffer.concat(parts.map((part) => Buffer.from(part))).toString("base64");
+  assert.equal(messageOf(text([2], signature(1), signature(2), old)), text(old));
+  const first = [0x81, 2, 0, 1, 7, 7, 7];
+  assert.equal(messageOf(text(first, signature(1), signature(2))), text(first));
+});
+
+test("an example is looked for once, a field without one stays empty, and what sends is never filled", async () => {
+  const asked: string[] = [];
+  const answer = (result: unknown): Answer => ({ ms: 1, inside: 0, heads: [], text: "", size: 0, problem: null, result });
+  const find = findExamples(async (method) => {
+    asked.push(method);
+    if (method === "getSignaturesForAddress") return answer([{ signature: "failed", err: {} }, { signature: "good", err: null }]);
+    return answer(method === "getSlot" ? 1000 : undefined);
+  });
+  assert.deepEqual([await find("Block"), await find("Signature"), await find("Signature")], ["960", "good", "good"]);
+  assert.deepEqual(asked, ["getSlot", "getSignaturesForAddress"]);
+  assert.deepEqual([await find("Blockhash"), await find("Signed transaction")], ["", ""]);
+  assert.equal(JSON.parse(await find("Proof")).publicInputs.length, 1);
+  assert.equal(await bundleOf("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+});
+
+test("a question can be pasted into a terminal, whatever is in it", () => {
+  const curl = curlOf(questionOf("getHealth", ["it's"]));
+  assert.ok(curl.startsWith("curl https://node.bloodclient.app/state/rpc "));
+  assert.ok(curl.endsWith(`-d '{"jsonrpc":"2.0","id":1,"method":"getHealth","params":["it'\\''s"]}'`));
 });
 
 test("a method is found by any part of its name, and what begins like it comes first", () => {

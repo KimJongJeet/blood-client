@@ -439,11 +439,11 @@ test("executeRpcCall parses x-blood-edge-cache, x-blood-edge-colo, and x-blood-o
 // 2. The addresses that /rpc shows and asks
 // ---------------------------------------------------------------------------
 
-test("/rpc shows https://rpc.bloodclient.app, asks our node itself, and falls back to this site", () => {
-  const askSrc = readFileSync(resolve(WEB_ROOT, "src/lib/ask-rpc.ts"), "utf8");
-  for (const token of ['"https://rpc.bloodclient.app"', '"wss://rpc.bloodclient.app/ws"', '"/api/rpc"', "atNode(RPC_ENDPOINT)"]) {
-    assert.ok(askSrc.includes(token), `ask-rpc.ts must reference ${token}`);
-  }
+test("/rpc shows and asks our node itself, and falls back to this site", async () => {
+  const ask = await import("../src/lib/ask-rpc.ts");
+  assert.equal(ask.RPC_ENDPOINT, atNode(EXPECTED_DIRECT_HTTP));
+  assert.equal(ask.WS_ENDPOINT, atNode(EXPECTED_DIRECT_WS));
+  assert.ok(readFileSync(resolve(WEB_ROOT, "src/lib/ask-rpc.ts"), "utf8").includes('"/api/rpc"'));
   const benchmarkSrc = readFileSync(resolve(WEB_ROOT, "src/components/rpc/RpcBenchmark.tsx"), "utf8");
   assert.ok(benchmarkSrc.includes('id="speed-test"'), 'RpcBenchmark.tsx must keep id="speed-test" section anchor');
 });
