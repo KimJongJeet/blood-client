@@ -1087,7 +1087,7 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     let bad_kind = v2_snap.clone()
     // Find venues_len right before the 2 pools (ahead of empty 12B v5 funders tail) and corrupt kind byte of pool 0 (32 bytes past address).
     let tail_start = v2_snap.len() - 12 - (SAVE_VENUE_MIN_BYTES * 2 + SAVE_VENUE_HOUR_BYTES)
-    bad_kind[tail_start + 32] = 9
+    bad_kind[tail_start + 32] = 99
     assert Market.restore(bad_kind, std.crypto.SipKey.from_bytes([19; 16])) is .None
 }
 

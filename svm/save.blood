@@ -31,6 +31,8 @@ priv const SAVE_TRADE_BYTES: u64 = 92
 priv const SAVE_TRANSFER_BYTES: u64 = 24
 priv const SAVE_VENUE_MIN_BYTES: u64 = 229
 priv const SAVE_VENUE_HOUR_BYTES: u64 = 28
+/// Kinds of pools up to this number are read, also those that only a later engine understands. In this one they stay as they are and make no price.
+priv const SAVE_VENUE_KINDS: u8 = 31
 /// Since v6 the last section tells when each price was last true: 24 bytes for the market, 17 for a coin, 16 for a hole of it and 8 for a venue pool.
 priv const SAVE_TRUTH_BYTES: u64 = 24
 priv const SAVE_TRUTH_COIN_BYTES: u64 = 17
@@ -607,7 +609,7 @@ priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey, venues_m
     for place in 0..count {
         let address = key_at(r.take(32)?, 0)
         let kind = r.u8()?
-        if kind < VENUE_RAYDIUM_V4 || kind > VENUE_METEORA_DAMM { return .None }
+        if kind < VENUE_RAYDIUM_V4 || kind > SAVE_VENUE_KINDS { return .None }
         let base = key_at(r.take(32)?, 0)
         let quote = key_at(r.take(32)?, 0)
         let vault_base = key_at(r.take(32)?, 0)

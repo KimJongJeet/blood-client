@@ -125,6 +125,8 @@ priv fn pc_test_bank() -> Bank {
     let bank = Bank.new(move store, [])
     bank.generous = false
     bank.logging = true
+    // What a program does is no matter of how busy this machine is.
+    bank.patience = 0
     bank.enter(100, 1_700_000_000, pc_test_key(9, 100))
     bank
 }

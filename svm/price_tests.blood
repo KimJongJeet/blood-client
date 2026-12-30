@@ -251,6 +251,32 @@ test "a coin on its curve has a market cap however little was paid in" {
     assert first > 0 && second > first
 }
 
+test "an engine reads the market file of a later one, and a pool of a kind that it does not understand makes no price" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, other) = (who(50), who(51))
+    for one in [mint, other] { put_spl_mint(mut l.bank.store, one, 1_000_000_000_000_000, 6) }
+    l.side_swap(60, mint, root_of(0.004), true, (1_000_000, 4_000), (1_000_000_000_000, 100 * SOL))
+    l.side_swap(70, other, root_of(0.002), true, (1_000_000, 2_000), (1_000_000_000_000, 100 * SOL))
+    let at = l.market.venues.find_pool(who(60)) ?? NO_PLACE
+    l.market.venues.pools[at].kind = 9
+    let again = calm_live()
+    assert again.load_market(l.market.snapshot())
+    assert again.market.venues.pools.len() == 2 && again.market.coins.len() == 2
+    again.market.stopped = false
+    again.market.now += 3_600
+    again.market.sol = 100.0
+    again.market.sol_at = again.market.now
+    // Its account belongs to a program that this engine has never heard of.
+    for i in 60u8..63 { if l.bank.store.account(who(i)) is .Some(a) { again.bank.store.put(who(i), a) } }
+    for i in 70u8..73 { if l.bank.store.account(who(i)) is .Some(a) { again.bank.store.put(who(i), a) } }
+    for one in [mint, other] { put_spl_mint(mut again.bank.store, one, 1_000_000_000_000_000, 6) }
+    again.bank.store.put(who(60), Account { owner: who(99), lamports: SOL, data: [1, 2, 3], executable: false })
+    again.market.meet_venues(again.bank.store)
+    assert again.market.rate(mint) == 0.0 && near(again.market.rate(other), 0.2)
+}
+
 test "a pool that nobody can trade in any more makes no price" {
     let l = calm_live()
     l.market.sol = 100.0
