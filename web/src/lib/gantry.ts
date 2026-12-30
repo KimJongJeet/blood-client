@@ -1,8 +1,9 @@
 // What stands around the rocket of the launchpad: the tower with its lamps, arms and hoses, the glass tanks that keep the
 // blood, a bunker, the rails and a barbed fence. Every place is counted from the middle of the rocket and from the ground.
 
-import { drawn, type Field, mix, noise } from "./pixels";
+import { drawn, type Field, mix } from "./pixels";
 import { castle, hills } from "./scenery";
+import { GRID } from "./smoke";
 
 export const LAMPS = 8;
 const STOREY = 10;
@@ -177,7 +178,7 @@ export class Gantry {
     if (x < 0 || x >= still.width || y < 0 || y >= still.height) return;
     still.dot(x, y, night);
     if (day <= night) return;
-    const from = Math.hypot(x - this.x, y - this.ground) / 230 + 0.14 * noise(x * 31 + y * 57);
+    const from = Math.hypot(x - this.x, y - this.ground) / 230 + 0.14 * GRID[(y & 3) * 4 + (x & 3)];
     if (from < 1) this.found.push([y * still.width + x, day, from]);
   }
 
@@ -191,7 +192,7 @@ export class Gantry {
         const at = y * still.width + px;
         const night = still.at[at];
         const day = mix(night + 5.4 * Math.exp(-Math.hypot(px - x, (y - middle) * 1.15) / 25) - 0.3, px, y);
-        if (night < 6 && day > night && !taken.has(at)) this.found.push([at, day, 0.1 + 0.5 * noise(at)]);
+        if (night < 6 && day > night && !taken.has(at)) this.found.push([at, day, 0.1 + 0.5 * GRID[(y & 3) * 4 + (px & 3)]]);
       }
     }
   }

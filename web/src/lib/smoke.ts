@@ -6,8 +6,8 @@ const MANY = 200;
 const LARGEST = 17;
 const KINDS = 7;
 
-/** The grid of `mix`, written out here because this runs some ten thousand times a picture. */
-const GRID = Float32Array.from([0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5], (n) => (n + 0.5) / 16);
+/** The grid of `mix` from 0 to 1, written out here because this runs some ten thousand times a picture. */
+export const GRID = Float32Array.from([0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5], (n) => (n + 0.5) / 16);
 
 /** The pixels of a heap of balls that is about `r` large: where they are, and which way its surface looks there, in 1/64. */
 function heap(r: number, seed: number): Int8Array {
