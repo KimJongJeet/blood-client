@@ -11,6 +11,7 @@ mod exact_tests;
 mod grpc;
 mod http;
 mod jito;
+mod lattice;
 mod manifest;
 mod proof;
 mod rpc;
