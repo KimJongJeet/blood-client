@@ -5446,8 +5446,9 @@ impl StateDb {
         *self.exact.last.lock() = Arc::new(LastLayer {
             base: slot,
             slot,
-            of: KeyMap::default(),
+            ..LastLayer::default()
         });
+        self.exact.left.lock().clear();
         *self.exact.unfinished.lock() = Unfinished::default();
         self.forget_layer_keys(&[])?;
         self.keep_layer_keys(slot, slot, &[])?;
@@ -5557,6 +5558,15 @@ impl StateDb {
         view.layer = Some(Arc::clone(&layer));
         let new_rows = layer_pool().install(|| NewRows::of(&layer, changed.as_deref()));
         view.new_rows = Some(Arc::new(new_rows));
+        let lost = Arc::clone(&view.lost);
+        if report.started_over {
+            self.exact.left.lock().clear();
+        } else if last.base != layer.base && last_is_known {
+            let mut left = self.exact.left.lock();
+            left.retain(|own| own.base != last.base && own.base != layer.base);
+            left.insert(0, Arc::clone(&last));
+            left.truncate(2);
+        }
         self.exact.runtime.store(Arc::new(runtime));
         let unfinished: Vec<u64> = {
             let mut unfinished = self.exact.unfinished.lock();
@@ -5580,6 +5590,7 @@ impl StateDb {
             base: layer.base,
             slot: layer.slot,
             of,
+            lost,
         });
         // Before the rows: whoever finds one of them after a crash must know that a layer has listed it.
         self.keep_layer_keys(layer.base, layer.slot, &new_keys)?;
@@ -5602,6 +5613,9 @@ impl StateDb {
         #[cfg(test)]
         self.break_here(Broken::Judge)?;
         let left = self.judge_left_behind(old, layer, runtime, told)?;
+        let behind = self.exact.left.lock().clone();
+        let known = || std::iter::once(last).chain(behind.iter().map(Arc::as_ref));
+        let own = known().find(|own| own.base == layer.base && own.slot > 0);
         let mut closed: Vec<Key> = Vec::new();
         let mut lost: HashMap<Key, u64> = HashMap::new();
         let is_open = |key: &Key| !layer.contains(key) && !left.contains_key(key);
@@ -5636,10 +5650,14 @@ impl StateDb {
         for part in doubts.chunks(LAYER_WRITE_BATCH) {
             let keys: Vec<Key> = part.iter().map(|(key, _)| *key).collect();
             for ((key, since), row) in part.iter().zip(self.stored_accounts(&keys)?) {
-                let in_last = *since == old.slot
-                    && last.of.contains_key(key)
-                    && (told || layer.base <= last.base);
-                match old.fate(layer.base, row.as_deref(), in_last) {
+                let row = row.as_deref();
+                let own = own.filter(|_| *since == old.slot && old.exact(key, row));
+                let fate = own.and_then(|own| old.fate_after(own, key, row)).unwrap_or_else(|| {
+                    let ended_there = known().find(|layer| layer.slot == *since && layer.of.contains_key(key));
+                    let counts = told || layer.base <= last.base || *since < old.slot;
+                    old.fate(layer.base, row, ended_there.filter(|_| counts).map(|layer| layer.base))
+                });
+                match fate {
                     Fate::Unchanged => {}
                     Fate::Closed => closed.push(*key),
                     Fate::Unclear => _ = lost.insert(*key, *since),
@@ -6001,7 +6019,8 @@ impl StateDb {
                 let last = last.get_or_insert_with(|| LastLayer {
                     base: step.base,
                     slot: view.slot,
-                    of: KeyMap::default(),
+                    lost: Arc::clone(&view.lost),
+                    ..LastLayer::default()
                 });
                 last.of.extend(keys.into_iter().map(|key| (key, 0)));
             }

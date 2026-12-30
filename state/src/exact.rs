@@ -29,7 +29,9 @@
 //! 3. The recorded blocks connect from X up to S and all their touched accounts are known ("told"). Then
 //!    only those can have changed. If B < X, such an account is closed if it was written after B, unchanged
 //!    if it was there at B already, and in doubt if we cannot tell. If B > X, it is in doubt if a block up
-//!    to B has touched it.
+//!    to B has touched it. The last layer with the base B can tell, even if others with other bases came after
+//!    it: what it has listed was written after B, and what it has not listed was there at B if we knew that it
+//!    was there when that layer ended.
 //! 4. Neither, but the base of the layer before < B < X. As in 2, only what that layer listed can be closed
 //!    now, and it is judged as in 3.
 //! 5. Otherwise the layer starts over: exact is what it lists, and nothing else. Only when nothing better is
@@ -472,8 +474,9 @@ impl View {
     }
 
     /// What has become of an account with this stored value, which was right at some slot >= `base`, if a
-    /// later layer with this base does not list it. `in_last`: the newest layer has listed it.
-    pub fn fate(&self, base: u64, row: Option<&StoredAccount>, in_last: bool) -> Fate {
+    /// later layer with this base does not list it. `listed_after`: the base of the layer that ended at that slot, if
+    /// it has listed the account.
+    pub fn fate(&self, base: u64, row: Option<&StoredAccount>, listed_after: Option<u64>) -> Fate {
         let there = row.filter(|row| row.lamports > 0);
         let Some(from_layer) = row.filter(|row| row.slot >= self.first) else {
             // No layer has listed it, so it has been unchanged since the full snapshot.
@@ -486,17 +489,39 @@ impl View {
         }
         // Whatever a layer lists was written after its base.
         let listed_by = self.steps.binary_search_by_key(&from_layer.slot, |step| step.slot);
-        let mut written_after = listed_by.map_or(0, |i| self.steps[i].base);
-        if in_last {
-            written_after = written_after.max(self.steps.last().map_or(0, |step| step.base));
-        }
+        let written_after = listed_by.map_or(0, |i| self.steps[i].base).max(listed_after.unwrap_or(0));
         if written_after >= base {
             Fate::Closed
-        } else if from_layer.slot <= base && !in_last {
+        } else if from_layer.slot <= base && listed_after.is_none() {
             Fate::Unchanged
         } else {
             Fate::Unclear
         }
+    }
+
+    /// The same for an account that is exact at X, if we remember the last layer with this base: `own`. `None` if
+    /// it does not tell.
+    pub fn fate_after(&self, own: &LastLayer, key: &Key, row: Option<&StoredAccount>) -> Option<Fate> {
+        let Some(row) = row.filter(|row| row.lamports > 0) else {
+            return Some(Fate::Unchanged);
+        };
+        if own.of.contains_key(key) {
+            // It was written after the base, so it would be listed if it were still there.
+            return Some(Fate::Closed);
+        }
+        let doubted = own.lost.get(key);
+        if row.slot <= own.slot {
+            // It had this value already, and `own` did not list it either. So it is as old as the base, and it
+            // would be listed if anybody had written it since. But if `own` has left it in doubt, it was perhaps
+            // closed then and has been opened again as it was.
+            return doubted.is_none().then_some(Fate::Unchanged);
+        }
+        // A layer with another base came after `own` and has changed it, or was the first one ever to list it. Both
+        // say that it was written after `own`, unless that layer goes back behind the full snapshot, or nobody knew
+        // the value before.
+        let changed_by = self.steps.binary_search_by_key(&row.slot, |step| step.slot).ok()?;
+        let was_known = doubted.is_none_or(|since| *since >= own.base);
+        (was_known && !self.is_below_full(self.steps[changed_by].base)).then_some(Fate::Closed)
     }
 
     /// The same view with one more layer.
@@ -955,6 +980,8 @@ pub struct ExactState {
     /// Accounts that the runtime writes without a transaction, see `runtime_written`.
     pub runtime: ArcSwap<HashSet<Key>>,
     pub last: Mutex<Arc<LastLayer>>,
+    /// The last layers of the two bases before, if we come back to them.
+    pub left: Mutex<Vec<Arc<LastLayer>>>,
     pub unfinished: Mutex<Unfinished>,
     /// Accounts that are not in doubt any more and have new rows. Subscribers hear of them with the next layer.
     pub settled: Mutex<Vec<Key>>,
@@ -973,6 +1000,8 @@ pub struct LastLayer {
     pub base: u64,
     pub slot: u64,
     pub of: KeyMap<u64>,
+    /// The accounts that were in doubt after it.
+    pub lost: Arc<HashMap<Key, u64>>,
 }
 
 impl ExactState {
@@ -987,6 +1016,7 @@ impl ExactState {
             touch,
             runtime: ArcSwap::from_pointee(HashSet::new()),
             last: Mutex::default(),
+            left: Mutex::default(),
             unfinished: Mutex::default(),
             settled: Mutex::default(),
             #[cfg(test)]
@@ -1316,7 +1346,9 @@ pub mod tests {
             ..View::default()
         };
         let row = |slot| account(slot, 5, b"");
-        let fate = |base, row: Option<StoredAccount>, in_last| view.fate(base, row.as_ref(), in_last);
+        let fate = |base, row: Option<StoredAccount>, in_last: bool| {
+            view.fate(base, row.as_ref(), in_last.then_some(250))
+        };
         // The same base: what the last layer listed is closed, everything else unchanged.
         assert_eq!(fate(250, Some(row(400)), true), Fate::Closed);
         assert_eq!(fate(250, Some(row(200)), true), Fate::Closed);
@@ -1337,12 +1369,38 @@ pub mod tests {
         assert_eq!(fate(80, Some(account(300, 0, b"")), true), Fate::Unchanged);
         // As long as the full snapshot is not in, it may have an account that we have not seen.
         let half = View { full: 0, ..view.clone() };
-        assert_eq!(half.fate(80, None, false), Fate::Unclear);
-        assert_eq!(half.fate(250, None, false), Fate::Unchanged);
+        assert_eq!(half.fate(80, None, None), Fate::Unclear);
+        assert_eq!(half.fate(250, None, None), Fate::Unchanged);
 
         assert!(view.follows(400, false) && view.follows(300, false) && view.follows(250, false));
         assert!(!view.follows(100, false) && !view.follows(401, false));
         assert!(view.follows(100, true) && view.follows(401, true));
+    }
+
+    #[test]
+    fn the_last_layer_with_the_same_base_tells_what_has_become_of_an_account() {
+        // Full snapshot 100. The state stood on the base 250, and since then came the bases 100 and 80.
+        let steps = [step(100, 100), step(100, 250), step(250, 300), step(100, 400), step(80, 500)];
+        let view = View { slot: 500, first: 101, full: 100, steps: Arc::new(steps.to_vec()), ..View::default() };
+        let [listed, other, known, unknown] = [1u8, 2, 3, 4].map(|n| [n; 32]);
+        let own = LastLayer {
+            base: 250,
+            slot: 300,
+            of: [(listed, 0)].into_iter().collect(),
+            lost: Arc::new(HashMap::from([(known, 260), (unknown, 240)])),
+        };
+        let fate = |key: Key, slot: u64| view.fate_after(&own, &key, Some(&account(slot, 5, b"")));
+        assert_eq!([90, 250, 300, 400].map(|slot| fate(listed, slot)), [Some(Fate::Closed); 4]);
+        assert_eq!([90, 250, 300].map(|slot| fate(other, slot)), [Some(Fate::Unchanged); 3]);
+        assert_eq!([90, 250, 300].map(|slot| fate(known, slot)), [None; 3]);
+        // It has another value since then, so it was opened after the base.
+        assert_eq!((fate(other, 400), fate(known, 400)), (Some(Fate::Closed), Some(Fate::Closed)));
+        // Or it was written before the base, and only that layer has told us.
+        assert_eq!((fate(other, 500), fate(unknown, 400)), (None, None));
+        // Nobody knows where this row comes from.
+        assert_eq!(fate(other, 350), None);
+        assert_eq!(view.fate_after(&own, &listed, None), Some(Fate::Unchanged));
+        assert_eq!(view.fate_after(&own, &listed, Some(&account(400, 0, b""))), Some(Fate::Unchanged));
     }
 
     #[test]

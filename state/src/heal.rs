@@ -1,7 +1,9 @@
 //! Keeps the accounts exact: again and again the newest incremental snapshot of a peer goes on top of the
 //! stored rows, as the next layer (`exact.rs` says what that means).
 //!
-//! * We follow the newest base that a peer has, because its layers are the smallest.
+//! * We follow the newest base that a peer has, because its layers are the smallest. Peers make their full
+//!   snapshots up to an hour apart. Once we stand on the newer base, the layers of those that are behind are left
+//!   alone, even if they are newer: they are large, and what only they list is in doubt when we come back.
 //! * A peer that has made a new full snapshot offers layers on that one only. But it has one more layer that
 //!   ends exactly where the new base begins: the link. Its name follows from the names of the two full
 //!   snapshots. It starts from the peer's last full snapshot or from an older one, so we ask for it with
@@ -50,6 +52,8 @@ const FAR_BEHIND: u64 = 500;
 /// minutes. The smallest layers come every 300 slots, a new full snapshot takes a minute, and readers get no
 /// lists any more if the exact slot is 1,500 slots old.
 const PATIENCE: u64 = 1_000;
+/// At most so often we go back to an older base because it settles what is in doubt.
+const STEP_BACK_EVERY: Duration = Duration::from_secs(900);
 /// Between two downloads, even if something is wrong.
 const SHORTEST_PAUSE: Duration = Duration::from_secs(20);
 /// Links that stay on the disk, about 330 MB each. One comes every 90 minutes.
@@ -179,13 +183,15 @@ impl Offer {
 }
 
 /// The best of the offers that follow the exact slot: what follows by itself goes before what could leave
-/// accounts in doubt, then what starts before the accounts that are in doubt already (`doubt` is the oldest
-/// slot at which one of them was right), because it settles them. Then a link goes before the layers that do
-/// not lead to a newer base, then the newest base, whose layers are the smallest, then the newest slot.
-/// `rested` says which of the peers with the same file had more time since we were there.
+/// accounts in doubt, then what does not go back to a base before `stand`, then what starts before the accounts
+/// that are in doubt already (`doubt` is the oldest slot at which one of them was right), because it settles them.
+/// Then a link goes before the layers that do not lead to a newer base, then the newest base, whose layers are the
+/// smallest, then the newest slot. `rested` says which of the peers with the same file had more time since we were
+/// there.
 fn choose<T: Ord>(
     offers: &[Offer],
     exact_slot: u64,
+    stand: u64,
     doubt: Option<u64>,
     fit: impl Fn(&Name) -> Fit,
     rested: impl Fn(&Offer) -> T,
@@ -203,7 +209,8 @@ fn choose<T: Ord>(
             let name = &offer.name;
             let is_here = matches!(offer.place, Place::Disk(_));
             let settles = doubt.is_some_and(|slot| name.base <= slot);
-            (*fit, settles, leads_on(name), name.base, name.slot, is_here, rested(offer))
+            let goes_on = name.base >= stand || leads_on(name);
+            (*fit, goes_on, settles, leads_on(name), name.base, name.slot, is_here, rested(offer))
         })
         .map(|(_, offer)| offer)
 }
@@ -263,6 +270,8 @@ struct Healer {
     /// Our own database, when it could not take a layer.
     store: PeerNote,
     strangers_asked: Option<Instant>,
+    /// Then we went back to an older base the last time.
+    stepped_back: Option<Instant>,
     /// The exact slot that nothing follows, for how long, and when we have seen that for the last time.
     nothing_follows: Option<(u64, Duration, Instant)>,
     last_download: Option<Instant>,
@@ -315,6 +324,7 @@ impl Healer {
             broken: HashMap::new(),
             store: PeerNote::default(),
             strangers_asked: None,
+            stepped_back: None,
             nothing_follows: None,
             last_download: None,
             next: Instant::now(),
@@ -386,7 +396,7 @@ impl Healer {
             }
             if starts_over {
                 chosen =
-                    choose(&offers, exact, None, |_| Fit::Clean, |o| Reverse(self.note(o).used)).cloned();
+                    choose(&offers, exact, 0, None, |_| Fit::Clean, |o| Reverse(self.note(o).used)).cloned();
             } else {
                 self.db.update_heal_status(|status| {
                     status.last_error = Some(format!("no layer follows the exact slot {exact}"));
@@ -397,6 +407,7 @@ impl Healer {
             return Ok(false);
         };
         let leads_on = offers.iter().any(|next| next.name.base == offer.name.slot);
+        let steps_back = !leads_on && offer.name.base < self.stand(&offers, exact);
         let is_quick = leads_on || matches!(offer.place, Place::Disk(_));
         if Instant::now() < self.next && !is_quick {
             let rested = self.last_download.is_none_or(|at| at.elapsed() >= SHORTEST_PAUSE);
@@ -421,6 +432,9 @@ impl Healer {
             }
         };
         self.store = PeerNote::default();
+        if steps_back {
+            self.stepped_back = Some(began);
+        }
         if let Place::Peer { label, .. } = &offer.place {
             self.last_download = Some(began);
             self.peers.insert(label.clone(), PeerNote { used: Some(began), ..PeerNote::default() });
@@ -466,8 +480,24 @@ impl Healer {
     }
 
     fn best(&self, offers: &[Offer], exact: u64) -> Option<Offer> {
-        let doubt = self.db.oldest_doubt();
-        choose(offers, exact, doubt, |name| self.fit(name), |offer| Reverse(self.note(offer).used)).cloned()
+        let stand = self.stand(offers, exact);
+        // The base on which we stand has not settled it.
+        let doubt = self.db.oldest_doubt().map(|slot| slot.min(stand.saturating_sub(1)));
+        let goes_on = if doubt.is_some() && self.can_step_back() { 0 } else { stand };
+        let rested = |offer: &Offer| Reverse(self.note(offer).used);
+        choose(offers, exact, goes_on, doubt, |name| self.fit(name), rested).cloned()
+    }
+
+    fn can_step_back(&self) -> bool {
+        self.stepped_back.is_none_or(|at| at.elapsed() >= STEP_BACK_EVERY)
+    }
+
+    /// The base on which we stand: that of the newest layer, or the exact slot itself if a link has led to it.
+    fn stand(&self, offers: &[Offer], exact: u64) -> u64 {
+        let is_base = |offer: &Offer| {
+            offer.name.base == exact || offer.name.slot == exact && matches!(offer.place, Place::Disk(_))
+        };
+        if offers.iter().any(is_base) { exact } else { self.db.layer_base() }
     }
 
     fn fit(&self, name: &Name) -> Fit {
@@ -475,9 +505,17 @@ impl Healer {
     }
 
     /// Whether to leave the best offer for now, because something may come that leaves nothing in doubt: the
-    /// next layer on a base of ours, or the link to the new full snapshot of a peer.
+    /// next layer on a base of ours, or the link to the new full snapshot of a peer. Nor do we go back to an
+    /// older base so soon, unless it settles what is in doubt: its layers are the big ones.
     fn can_wait(&self, offer: &Offer, offers: &[Offer], exact: u64) -> bool {
         let is_early = offer.name.slot <= exact + PATIENCE;
+        let leads_on = offers.iter().any(|next| next.name.base == offer.name.slot);
+        if !leads_on && offer.name.base < self.stand(offers, exact) {
+            let settles = self.db.oldest_doubt().is_some_and(|slot| offer.name.base <= slot);
+            if !(settles && self.can_step_back()) {
+                return is_early;
+            }
+        }
         match self.fit(&offer.name) {
             Fit::Clean | Fit::StartsOver => false,
             Fit::Above | Fit::Below => is_early,
@@ -783,6 +821,7 @@ mod tests {
     use super::*;
     use crate::exact::tests::{account, file};
     use crate::exact::Touches;
+    use crate::exact_tests::record;
     use crate::solana::AddressTableLookup;
     use crate::types::{StoredAccount, StoredBlock};
     use axum::body::Body;
@@ -841,7 +880,7 @@ mod tests {
             _ => Fit::StartsOver,
         };
         let pick = |offers: &[Offer]| {
-            choose(offers, 150, None, fit, |_| 0).map(|o| (o.name.base, o.name.slot, o.label().to_string()))
+            choose(offers, 150, 0, None, fit, |_| 0).map(|o| (o.name.base, o.name.slot, o.label().to_string()))
         };
         let own = |base, slot, peer: &str| Some((base, slot, peer.to_string()));
         assert_eq!(pick(&[]), None);
@@ -859,15 +898,18 @@ mod tests {
 
         // At the very beginning everything will do, and the newest base is the fastest.
         let first = [at(100, 160, "a"), at(160, 180, "b"), at(50, 190, "c")];
-        assert_eq!(choose(&first, 0, None, |_| Fit::Clean, |_| 0), Some(&first[1]));
+        assert_eq!(choose(&first, 0, 0, None, |_| Fit::Clean, |_| 0), Some(&first[1]));
         // A layer that starts before the accounts in doubt settles them.
-        assert_eq!(choose(&first, 0, Some(110), |_| Fit::Clean, |_| 0), Some(&first[0]));
+        assert_eq!(choose(&first, 0, 0, Some(110), |_| Fit::Clean, |_| 0), Some(&first[0]));
+        // But not if it leads back to an older base.
+        let stand = first[1].name.base;
+        assert_eq!(choose(&first, 0, stand, Some(110), |_| Fit::Clean, |_| 0), Some(&first[1]));
         // Peers with the same file take turns, and a file on the disk costs nobody anything.
         let same = [at(100, 170, "a"), at(100, 170, "b"), at(100, 170, "c")];
-        assert_eq!(choose(&same, 150, None, fit, |o| o.label() == "b"), Some(&same[1]));
+        assert_eq!(choose(&same, 150, 0, None, fit, |o| o.label() == "b"), Some(&same[1]));
         let disk = Offer { place: Place::Disk("x".into()), ..same[0].clone() };
         let with_disk = [same[0].clone(), disk.clone(), same[1].clone()];
-        assert_eq!(choose(&with_disk, 150, None, fit, |o| o.label() == "b"), Some(&disk));
+        assert_eq!(choose(&with_disk, 150, 0, None, fit, |o| o.label() == "b"), Some(&disk));
     }
 
     fn archive(slot: u64, accounts: &[(Key, StoredAccount)]) -> Vec<u8> {
@@ -1468,6 +1510,109 @@ mod tests {
         peer.offer(1_000, 1_100, &[has(A, 2)]);
         bench.round().await.unwrap();
         assert_eq!(bench.exact(&[A, B]), (1_100, vec![Some(2), None]));
+    }
+
+    #[tokio::test]
+    async fn on_a_new_base_a_peer_that_is_a_base_behind_is_left_alone() {
+        let (new, old) = (Peer::start().await, Peer::start().await);
+        let mut bench = bench(&[&new, &old]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1), has(C, 1)]);
+        bench.db.set_snapshot_ready(1_000).unwrap();
+        new.keep(1_000, 2_000, &[has(A, 2)]);
+        new.offer(2_000, 2_100, &[has(C, 2_100)]);
+        while bench.round().await.unwrap() {}
+        assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![Some(2), Some(1), Some(2_100)]));
+        new.asked();
+
+        // Their layers come in turns. In every block a transaction names A, but none of them goes through.
+        let mut last = 2_100;
+        for slot in (2_150..=2_500).step_by(50) {
+            record(&bench.db, slot, last, &[A, C]);
+            last = slot;
+            let exact = if slot % 100 == 0 {
+                new.offer(2_000, slot, &[has(C, slot)]);
+                slot
+            } else {
+                old.offer(1_000, slot, &[has(A, 2), has(C, slot)]);
+                slot - 50
+            };
+            bench.round().await.unwrap();
+            assert_eq!(bench.exact(&[A, B, C]), (exact, vec![Some(2), Some(1), Some(exact)]));
+            assert_eq!((bench.db.heal_status().lost, bench.db.lists_exact()), (0, true));
+        }
+        assert_eq!((new.asked().len(), old.asked().len()), (4, 0));
+
+        // Nobody has the newer base any more. That is no reason to go back, until our accounts are too old.
+        for slot in [2_500, 2_501, 2_600].map(|slot| slot + PATIENCE) {
+            record(&bench.db, slot, last, &[A, C]);
+            last = slot;
+        }
+        old.offer(1_000, 2_500 + PATIENCE, &[has(A, 2), has(C, 3)]);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!((bench.db.exact_slot(), old.asked().len()), (2_500, 0));
+        old.offer(1_000, 2_501 + PATIENCE, &[has(A, 2), has(C, 3)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A, B, C]), (2_501 + PATIENCE, vec![Some(2), Some(1), Some(3)]));
+        // From now on it is the base on which we stand, until the newer one comes back. Though a block has named A
+        // again, it is not in doubt.
+        old.offer(1_000, 2_600 + PATIENCE, &[has(A, 2), has(C, 4)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[C]), (2_600 + PATIENCE, vec![Some(4)]));
+        record(&bench.db, 2_700 + PATIENCE, last, &[A, B, C]);
+        new.offer(2_000, 2_700 + PATIENCE, &[has(C, 5)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A, B, C]), (2_700 + PATIENCE, vec![Some(2), Some(1), Some(5)]));
+        assert_eq!((bench.db.heal_status().lost, bench.db.lists_exact()), (0, true));
+    }
+
+    #[tokio::test]
+    async fn a_step_back_settles_what_is_in_doubt_but_not_all_the_time() {
+        let (new, old) = (Peer::start().await, Peer::start().await);
+        let mut bench = bench(&[&new, &old]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        old.offer(1_000, 2_050, &[has(A, 2)]);
+        bench.round().await.unwrap();
+        // The next peer has a newer base, and nobody knows whether A was written before or after it.
+        record(&bench.db, 2_100, 2_050, &[A]);
+        record(&bench.db, 2_100 + PATIENCE, 2_100, &[A]);
+        bench.healer.cfg.peers.remove(1);
+        new.offer(2_000, 2_100 + PATIENCE, &[has(C, 1)]);
+        bench.round().await.unwrap();
+        let lost = |bench: &Bench| (bench.db.exact_slot(), bench.db.heal_status().lost);
+        assert_eq!(lost(&bench), (2_100 + PATIENCE, 1));
+
+        // Both have a next one. The old base settles it, and what was not in doubt cannot come into it any more.
+        bench.healer.cfg.peers.push(old.addr.clone());
+        for (by, keys, asked) in [(100, vec![A, B], 1), (200, vec![B, C], 0), (300, vec![B, C], 0)] {
+            let slot = 2_100 + PATIENCE + by;
+            record(&bench.db, slot, slot - 100, &keys);
+            new.offer(2_000, slot, &[has(C, by)]);
+            old.offer(1_000, slot, &[has(A, 2), has(C, by)]);
+            old.asked();
+            bench.round().await.unwrap();
+            assert_eq!((lost(&bench), old.asked().len()), ((slot, 0), asked));
+            assert_eq!(bench.exact(&[A, B]).1, vec![Some(2), Some(1)]);
+        }
+        // If there is a next doubt soon, the newer base goes first all the same.
+        assert!(!bench.healer.can_step_back());
+    }
+
+    #[tokio::test]
+    async fn after_a_link_the_old_base_counts_as_left_too() {
+        let (new, old) = (Peer::start().await, Peer::start().await);
+        let mut bench = bench(&[&new, &old]);
+        bench.load_full(1_000, &[has(A, 1)]);
+        new.keep(1_000, 2_000, &[has(A, 2)]);
+        new.offer(2_000, 2_100, &[has(A, 3)]);
+        assert!(bench.round().await.unwrap());
+        // The peer with the new base is gone before we have its first layer.
+        bench.healer.cfg.peers.remove(0);
+        old.offer(1_000, 2_200, &[has(A, 4)]);
+        assert!(!bench.round().await.unwrap());
+        assert_eq!((bench.exact(&[A]), old.asked().len()), ((2_000, vec![Some(2)]), 0));
+        old.offer(1_000, 2_001 + PATIENCE, &[has(A, 5)]);
+        bench.round().await.unwrap();
+        assert_eq!(bench.exact(&[A]), (2_001 + PATIENCE, vec![Some(5)]));
     }
 
     #[tokio::test]

@@ -1212,6 +1212,112 @@ fn without_an_exact_slot_the_old_marks_still_count() {
 }
 
 #[test]
+fn a_layer_of_an_older_base_in_between_leaves_nothing_in_doubt() {
+    const E: Key = [0xE; 32];
+    let (dir, db) = with_full(&[(A, 1), (B, 1)]);
+    db.set_snapshot_ready(100).unwrap();
+    // The state stands on the base 200. A was written before it, B never.
+    db.apply_layer(layer(100, 200, &[(A, sol(2))]), false).unwrap();
+    let last = AtomicU64::new(200);
+    // Every block names all of them, but not every transaction goes through.
+    let next = |db: &StateDb, base: u64, rows: &[(Key, StoredAccount)]| {
+        let slot = last.fetch_add(10, Ordering::Relaxed) + 10;
+        record(db, slot, slot - 10, &[A, B, C, D, E]);
+        let report = db.apply_layer(layer(base, slot, rows), false).unwrap();
+        assert!(report.told);
+        assert_eq!((report.lost, db.lists_exact()), (0, true), "{base}..{slot}");
+        [A, B, C, D, E].map(|key| right(db, key).map(|(lamports, at)| (lamports, slot - at)))
+    };
+    let now = |lamports: [Option<u64>; 5]| lamports.map(|lamports| Some((lamports, 0)));
+    assert_eq!(next(&db, 200, &[(C, sol(3))]), now([Some(2), Some(1), Some(3), None, None]));
+    // Somebody whose base is the older one, where everything counts that was written since then.
+    let rows = [(A, sol(2)), (C, sol(3)), (D, sol(4))];
+    assert_eq!(next(&db, 100, &rows), now([Some(2), Some(1), Some(3), Some(4), None]));
+    // C and D are closed, and the next validators do not list them any more.
+    assert_eq!(next(&db, 200, &[(E, sol(5))]), now([Some(2), Some(1), None, None, Some(5)]));
+    assert_eq!(next(&db, 200, &[(E, sol(5))]), now([Some(2), Some(1), None, None, Some(5)]));
+    assert_eq!(next(&db, 100, &[(A, sol(2)), (E, sol(5))]), now([Some(2), Some(1), None, None, Some(5)]));
+    assert_eq!(next(&db, 200, &[(E, sol(6)), (B, sol(7))]), now([Some(2), Some(7), None, None, Some(6)]));
+    drop((db, dir));
+}
+
+#[test]
+fn what_two_layers_with_the_same_base_leave_out_was_not_written() {
+    let (dir, db) = with_full(&[(A, 1)]);
+    db.apply_layer(layer(100, 220, &[(A, sol(2)), (B, sol(3))]), false).unwrap();
+    // The next one has a newer base, and nobody knows whether A was written before or after it.
+    record(&db, 230, 220, &[A]);
+    let report = db.apply_layer(layer(200, 230, &[(C, sol(1))]), false).unwrap();
+    assert_eq!((report.told, report.lost, right(&db, A)), (true, 1, Some((Some(2), 220))));
+    // But B was there at 230 and not listed, so it is as old as the base. A failed transaction does not change that.
+    record(&db, 240, 230, &[A, B]);
+    let report = db.apply_layer(layer(200, 240, &[(C, sol(2))]), false).unwrap();
+    assert_eq!((report.lost, right(&db, B)), (1, Some((Some(3), 240))));
+    // The same after a restart.
+    record(&db, 250, 240, &[A, B]);
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    let report = db.apply_layer(layer(200, 250, &[(C, sol(2))]), false).unwrap();
+    assert_eq!((report.told, report.lost, right(&db, B)), (true, 1, Some((Some(3), 250))));
+}
+
+/// What the peers with the new base do not list has not been written since, or it was opened after the base and is
+/// closed again. An account that the last layer on the old base has can be such a one, even if its value is old.
+#[test]
+fn what_was_closed_and_opened_again_with_the_same_content_stays_in_doubt() {
+    let (_dir, db) = with_full(&[(B, 1)]);
+    db.apply_layer(layer(100, 200, &[(A, sol(10))]), false).unwrap();
+    // A is closed, the new full snapshot of 202 does not have it, and it is opened again as it was.
+    for (slot, keys) in [(201, vec![A]), (202, vec![]), (203, vec![A])] {
+        record(&db, slot, slot - 1, &keys);
+    }
+    db.apply_layer(layer(100, 203, &[(A, sol(10))]), false).unwrap();
+    assert_eq!((lamports(&read(&db, A)), read(&db, A).slot), (Some(10), 203));
+    // It is closed once more. A validator can leave out what it neither has now nor had at the new base.
+    for (slot, keys) in [(204, vec![A, C]), (205, vec![C]), (206, vec![C])] {
+        record(&db, slot, slot - 1, &keys);
+        db.apply_layer(layer(202, slot, &[(C, sol(slot))]), false).unwrap();
+        assert_eq!((db.exact_slot(), read(&db, A).slot, db.in_doubt().1.len()), (slot, 203, 1));
+    }
+}
+
+/// The same with a layer on the old base in between, which lists the account just as it was before.
+#[test]
+fn what_was_in_doubt_and_comes_back_as_it_was_can_be_in_doubt_again() {
+    let (_dir, db) = with_full(&[(B, 1)]);
+    db.apply_layer(layer(100, 200, &[(A, sol(10))]), false).unwrap();
+    let last = AtomicU64::new(200);
+    let block = |slot: u64| record(&db, slot, last.swap(slot, Ordering::Relaxed), &[A, C]);
+    let next = |slot: u64, base: u64, rows: &[(Key, StoredAccount)]| {
+        block(slot);
+        db.apply_layer(layer(base, slot, rows), false).unwrap();
+        (db.in_doubt().1.len(), right(&db, A))
+    };
+    // A is closed before the new full snapshot of 202. The next layer does not tell that.
+    block(201);
+    assert_eq!(next(204, 202, &[(C, sol(1))]), (1, Some((Some(10), 200))));
+    // Opened again, closed again.
+    assert_eq!(next(206, 100, &[(A, sol(10)), (C, sol(1))]), (0, Some((Some(10), 206))));
+    assert_eq!(next(208, 202, &[(C, sol(2))]), (1, Some((Some(10), 206))));
+    assert_eq!(next(210, 202, &[(C, sol(3))]), (1, Some((Some(10), 206))));
+    assert_eq!(next(212, 100, &[(C, sol(3))]), (0, Some((None, 212))));
+}
+
+#[test]
+fn a_layer_from_behind_the_full_snapshot_does_not_make_an_account_look_new() {
+    // B was written at 90. The first layer that lists it has the base 80, and gives its row a new slot.
+    let (_dir, db) = with_full(&[(A, 1), (B, 1)]);
+    record(&db, 110, 100, &[]);
+    db.apply_layer(layer(100, 110, &[(A, sol(2))]), false).unwrap();
+    record(&db, 120, 110, &[]);
+    db.apply_layer(layer(80, 120, &[(A, sol(2)), (B, sol(1))]), false).unwrap();
+    record(&db, 130, 120, &[B]);
+    db.apply_layer(layer(100, 130, &[(A, sol(2))]), false).unwrap();
+    // It is not closed. Whether that is known is another question.
+    assert_ne!(right(&db, B).map(|(lamports, _)| lamports), Some(None));
+}
+
+#[test]
 fn a_block_with_an_unknown_address_table_is_completed_when_a_layer_brings_the_table() {
     let (dir, db) = with_full(&[(A, 1), (B, 2)]);
     let (payer, unknown) = ([1u8; 32], [3u8; 32]);
