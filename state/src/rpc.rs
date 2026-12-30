@@ -7,11 +7,13 @@
 
 mod blocks;
 mod chain;
+mod instructions;
+mod refusal;
+mod transactions;
 
-use self::blocks::{
-    is_lasting, SampleCache, ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED,
-};
+use self::blocks::{is_lasting, SampleCache};
 use self::chain::{asks_for_newest, epoch_info, RecentBlockhash};
+use self::refusal::{ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED};
 use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
 use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
@@ -28,7 +30,7 @@ use crate::schedule::{
     NUM_CONSECUTIVE_LEADER_SLOTS, SIMD_0180_ACTIVATION_EPOCH,
 };
 use crate::solana::{
-    parse_transaction, parse_v1_transaction, rent_exempt_minimum, MAX_LEGACY_TX_BYTES,
+    parse_v1_transaction, rent_exempt_minimum, MAX_LEGACY_TX_BYTES,
     MAX_V1_TX_BYTES, TX_V1_PREFIX,
 };
 use crate::types::{
@@ -1628,7 +1630,10 @@ impl RpcEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or("json");
         let outcome = self
-            .rpc_get_transaction(Value::Null, &json!([sig, { "encoding": enc }]))
+            .rpc_get_transaction(
+                Value::Null,
+                &json!([sig, { "encoding": enc, "maxSupportedTransactionVersion": u8::MAX }]),
+            )
             .await;
 
         let source = outcome.source;
@@ -1710,7 +1715,13 @@ impl RpcEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or("full");
         let outcome = self
-            .rpc_get_block(Value::Null, &json!([slot, { "transactionDetails": details }]))
+            .rpc_get_block(
+                Value::Null,
+                &json!([slot, {
+                    "transactionDetails": details,
+                    "maxSupportedTransactionVersion": u8::MAX,
+                }]),
+            )
             .await;
 
         let source = outcome.source;
@@ -3754,136 +3765,6 @@ impl RpcEngine {
             }),
             source,
         )
-    }
-
-    async fn rpc_get_transaction(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(sig_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Invalid transaction signature",
-                "blood-state",
-            );
-        };
-        let Some(sig_bytes) = decode_signature(sig_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Invalid transaction signature",
-                "blood-state",
-            );
-        };
-
-        let mut encoding = "json";
-        let mut commitment = CommitmentLevel::Confirmed;
-        if let Some(cfg_val) = param_arr_get(params, 1).filter(|v| !v.is_null()) {
-            if let Some(enc_str) = cfg_val.as_str() {
-                encoding = enc_str;
-            } else if let Some(cfg) = cfg_val.as_object() {
-                if let Some(enc_val) = cfg.get("encoding").filter(|v| !v.is_null()) {
-                    let Some(s) = enc_val.as_str() else {
-                        return err_outcome(
-                            id,
-                            ERR_INVALID_PARAMS,
-                            "encoding must be a string",
-                            "blood-state",
-                        );
-                    };
-                    encoding = s;
-                }
-                match parse_commitment_from_value(Some(cfg_val)) {
-                    Ok(c) => commitment = c,
-                    Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-                }
-            } else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Optional config parameter must be an object or encoding string",
-                    "blood-state",
-                );
-            }
-        }
-        if !matches!(
-            encoding,
-            "json" | "jsonParsed" | "base64" | "base58" | "base64+zstd"
-        ) {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Unsupported transaction encoding",
-                "blood-state",
-            );
-        }
-
-        let db = Arc::clone(&self.db);
-        let db_res = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let tx = db.get_tx(&sig_bytes)?;
-            Ok::<_, anyhow::Error>((head, tx))
-        })
-        .await;
-
-        let (head, maybe_tx) = match db_res {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
-        };
-
-        if let Some(tx) = maybe_tx {
-            if commitment == CommitmentLevel::Finalized {
-                let tip = head.max(self.current_slot().await);
-                let fin_slot = self.resolve_finalized_slot(tip).await;
-                if tx.slot > fin_slot {
-                    return ok_outcome(id, Value::Null, "blood-state");
-                }
-            }
-
-            // Format from local RocksDB; when `tx.exec_verified == false` this strictly sets
-            // `"meta": null` and NEVER fabricates `"err": null` / `"status": { "Ok": null }`.
-            let db_fmt = Arc::clone(&self.db);
-            let sig_owned = sig_str.to_string();
-            let enc_owned = encoding.to_string();
-            let formatted = tokio::task::spawn_blocking(move || {
-                format_stored_tx_as_rpc(&sig_owned, &tx, &enc_owned, &db_fmt)
-            })
-            .await;
-            return match formatted {
-                Ok(val) => ok_outcome(id, val, "blood-state"),
-                Err(err) => err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                ),
-            };
-        }
-
-        // Localhost Blood SVM explorer fallback (0 external RPC).
-        if let Some(svm_tx) = self
-            .fetch_node_json(&format!("/market/explorer/tx/{sig_str}"), false)
-            .await
-        {
-            if let Some(formatted) = format_svm_tx_as_rpc(sig_str, &svm_tx) {
-                return ok_outcome(id, formatted, "blood-svm");
-            }
-        }
-
-        ok_outcome(id, Value::Null, "blood-state")
     }
 
     // -----------------------------------------------------------------------
@@ -9838,135 +9719,6 @@ fn err_option_to_json(err: Option<String>) -> Value {
     }
 }
 
-fn build_stored_tx_meta(tx: &crate::types::StoredTx) -> Value {
-    if !tx.exec_verified {
-        // Standard Solana representation when execution metadata has not been verified:
-        // NEVER fabricate `"err": null` / `"status": { "Ok": null }` for unexecuted txs!
-        return Value::Null;
-    }
-    let err_val = err_option_to_json(tx.err.clone());
-    let status_val = if err_val.is_null() {
-        json!({ "Ok": Value::Null })
-    } else {
-        json!({ "Err": &err_val })
-    };
-    json!({
-        "err": err_val,
-        "status": status_val,
-        "fee": tx.fee,
-        "preBalances": [],
-        "postBalances": [],
-        "preTokenBalances": [],
-        "postTokenBalances": [],
-        "logMessages": [],
-    })
-}
-
-fn format_stored_tx_as_rpc(
-    sig: &str,
-    tx: &crate::types::StoredTx,
-    encoding: &str,
-    db: &StateDb,
-) -> Value {
-    let block_time = if tx.block_time > 0 {
-        json!(tx.block_time)
-    } else {
-        Value::Null
-    };
-    let meta = build_stored_tx_meta(tx);
-
-    if encoding == "base64" && !tx.raw.is_empty() {
-        return json!({
-            "slot": tx.slot,
-            "blockTime": block_time,
-            "meta": meta,
-            "transaction": [
-                base64::engine::general_purpose::STANDARD.encode(&tx.raw),
-                "base64"
-            ],
-        });
-    }
-
-    if encoding == "base64+zstd" && !tx.raw.is_empty() {
-        if let Ok(compressed) = zstd::encode_all(tx.raw.as_slice(), 3) {
-            return json!({
-                "slot": tx.slot,
-                "blockTime": block_time,
-                "meta": meta,
-                "transaction": [
-                    base64::engine::general_purpose::STANDARD.encode(&compressed),
-                    "base64+zstd"
-                ],
-            });
-        }
-    }
-
-    if encoding == "base58" && !tx.raw.is_empty() {
-        return json!({
-            "slot": tx.slot,
-            "blockTime": block_time,
-            "meta": meta,
-            "transaction": [bs58::encode(&tx.raw).into_string(), "base58"],
-        });
-    }
-
-    if !tx.raw.is_empty() {
-        if let Some(parsed) = parse_transaction(&tx.raw, db) {
-            let version = match parsed.tx_version {
-                Some(v) => json!(v),
-                None => json!("legacy"),
-            };
-            let signatures: Vec<String> = parsed.signatures.iter().map(encode_signature).collect();
-            let account_keys: Vec<String> = parsed.all_keys.iter().map(encode_pubkey).collect();
-            let instructions: Vec<Value> = parsed
-                .instructions
-                .iter()
-                .map(|ix| {
-                    json!({
-                        "programIdIndex": ix.program_id_index,
-                        "accounts": ix.accounts,
-                        "data": bs58::encode(&ix.data).into_string(),
-                    })
-                })
-                .collect();
-            return json!({
-                "slot": tx.slot,
-                "blockTime": block_time,
-                "version": version,
-                "meta": meta,
-                "transaction": {
-                    "signatures": signatures,
-                    "message": {
-                        "accountKeys": account_keys,
-                        "recentBlockhash": encode_pubkey(&parsed.recent_blockhash),
-                        "instructions": instructions,
-                    }
-                }
-            });
-        }
-    }
-
-    let mut account_keys: Vec<String> = Vec::with_capacity(tx.signers.len() + tx.programs.len());
-    let mut seen: HashSet<[u8; 32]> = HashSet::new();
-    for k in tx.signers.iter().chain(tx.programs.iter()) {
-        if seen.insert(*k) {
-            account_keys.push(encode_pubkey(k));
-        }
-    }
-
-    json!({
-        "slot": tx.slot,
-        "blockTime": block_time,
-        "meta": meta,
-        "transaction": {
-            "signatures": [sig],
-            "message": {
-                "accountKeys": account_keys,
-            }
-        }
-    })
-}
-
 fn extract_vote_account_commission(data: &[u8]) -> Option<u8> {
     if data.len() < 4 {
         return None;
@@ -9982,247 +9734,6 @@ fn extract_vote_account_commission(data: &[u8]) -> Option<u8> {
         return Some((bps / 100).min(100) as u8);
     }
     None
-}
-
-fn format_stored_tx_as_block_full(
-    sig: &str,
-    tx: &crate::types::StoredTx,
-    encoding: &str,
-    db: &StateDb,
-) -> Value {
-    let meta = build_stored_tx_meta(tx);
-
-    if encoding == "base64" && !tx.raw.is_empty() {
-        return json!({
-            "meta": meta,
-            "transaction": [
-                base64::engine::general_purpose::STANDARD.encode(&tx.raw),
-                "base64"
-            ],
-        });
-    }
-
-    if encoding == "base64+zstd" && !tx.raw.is_empty() {
-        if let Ok(compressed) = zstd::encode_all(tx.raw.as_slice(), 3) {
-            return json!({
-                "meta": meta,
-                "transaction": [
-                    base64::engine::general_purpose::STANDARD.encode(&compressed),
-                    "base64+zstd"
-                ],
-            });
-        }
-    }
-
-    if encoding == "base58" && !tx.raw.is_empty() {
-        return json!({
-            "meta": meta,
-            "transaction": [bs58::encode(&tx.raw).into_string(), "base58"],
-        });
-    }
-
-    if !tx.raw.is_empty() {
-        if let Some(parsed) = parse_transaction(&tx.raw, db) {
-            let version = match parsed.tx_version {
-                Some(v) => json!(v),
-                None => json!("legacy"),
-            };
-            let signatures: Vec<String> = parsed.signatures.iter().map(encode_signature).collect();
-            let account_keys: Vec<String> = parsed.all_keys.iter().map(encode_pubkey).collect();
-            let instructions: Vec<Value> = parsed
-                .instructions
-                .iter()
-                .map(|ix| {
-                    json!({
-                        "programIdIndex": ix.program_id_index,
-                        "accounts": ix.accounts,
-                        "data": bs58::encode(&ix.data).into_string(),
-                    })
-                })
-                .collect();
-            return json!({
-                "version": version,
-                "meta": meta,
-                "transaction": {
-                    "signatures": signatures,
-                    "message": {
-                        "accountKeys": account_keys,
-                        "recentBlockhash": encode_pubkey(&parsed.recent_blockhash),
-                        "instructions": instructions,
-                    }
-                }
-            });
-        }
-    }
-
-    let mut account_keys: Vec<String> =
-        Vec::with_capacity(tx.signers.len() + tx.writable.len() + tx.programs.len());
-    let mut seen: HashSet<[u8; 32]> = HashSet::new();
-    for k in tx
-        .signers
-        .iter()
-        .chain(tx.writable.iter())
-        .chain(tx.programs.iter())
-    {
-        if seen.insert(*k) {
-            account_keys.push(encode_pubkey(k));
-        }
-    }
-
-    json!({
-        "meta": meta,
-        "transaction": {
-            "signatures": [sig],
-            "message": {
-                "accountKeys": account_keys,
-            }
-        }
-    })
-}
-
-fn format_stored_tx_as_block_accounts(
-    sig: &str,
-    tx: &crate::types::StoredTx,
-    db: &StateDb,
-) -> Value {
-    let meta = build_stored_tx_meta(tx);
-
-    if !tx.raw.is_empty() {
-        if let Some(parsed) = parse_transaction(&tx.raw, db) {
-            let version = match parsed.tx_version {
-                Some(v) => json!(v),
-                None => json!("legacy"),
-            };
-            let signatures: Vec<String> = parsed.signatures.iter().map(encode_signature).collect();
-            let account_keys: Vec<Value> = parsed
-                .all_keys
-                .iter()
-                .enumerate()
-                .map(|(idx, k)| {
-                    json!({
-                        "pubkey": encode_pubkey(k),
-                        "signer": idx < parsed.num_required_signatures,
-                        "source": if idx < parsed.static_key_count { "transaction" } else { "lookupTable" },
-                        "writable": parsed.effective_writable.get(idx).copied().unwrap_or(false),
-                    })
-                })
-                .collect();
-            return json!({
-                "version": version,
-                "meta": meta,
-                "transaction": {
-                    "accountKeys": account_keys,
-                    "signatures": signatures,
-                }
-            });
-        }
-    }
-
-    let mut account_keys: Vec<Value> = Vec::new();
-    let mut seen: HashSet<[u8; 32]> = HashSet::new();
-    for k in &tx.signers {
-        if seen.insert(*k) {
-            account_keys.push(json!({
-                "pubkey": encode_pubkey(k),
-                "signer": true,
-                "source": "transaction",
-                "writable": tx.writable.contains(k),
-            }));
-        }
-    }
-    for k in &tx.writable {
-        if seen.insert(*k) {
-            account_keys.push(json!({
-                "pubkey": encode_pubkey(k),
-                "signer": false,
-                "source": "transaction",
-                "writable": true,
-            }));
-        }
-    }
-    for k in &tx.programs {
-        if seen.insert(*k) {
-            account_keys.push(json!({
-                "pubkey": encode_pubkey(k),
-                "signer": false,
-                "source": "transaction",
-                "writable": false,
-            }));
-        }
-    }
-
-    json!({
-        "meta": meta,
-        "transaction": {
-            "accountKeys": account_keys,
-            "signatures": [sig],
-        }
-    })
-}
-
-fn format_svm_tx_as_rpc(sig: &str, raw: &Value) -> Option<Value> {
-    let obj = raw.as_object()?;
-    let slot = json_u64_any(raw, &["slot"])?;
-    let at_ms = json_u64_any(raw, &["at"]);
-    let block_time = at_ms.map(|v| if v > 1_000_000_000_000 { v / 1000 } else { v });
-    let fee = json_u64_any(raw, &["fee"]).unwrap_or(5_000);
-    let logs = obj
-        .get("logs")
-        .cloned()
-        .filter(Value::is_array)
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-
-    let meta = match obj.get("ok").and_then(Value::as_bool) {
-        Some(true) => json!({
-            "err": Value::Null,
-            "status": { "Ok": Value::Null },
-            "fee": fee,
-            "preBalances": [],
-            "postBalances": [],
-            "preTokenBalances": [],
-            "postTokenBalances": [],
-            "logMessages": logs,
-        }),
-        Some(false) => {
-            let err_val = obj
-                .get("err")
-                .cloned()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| json!({ "Custom": 0 }));
-            json!({
-                "err": err_val,
-                "status": { "Err": &err_val },
-                "fee": fee,
-                "preBalances": [],
-                "postBalances": [],
-                "preTokenBalances": [],
-                "postTokenBalances": [],
-                "logMessages": logs,
-            })
-        }
-        None => Value::Null,
-    };
-
-    let mut account_keys = Vec::new();
-    for k in ["signer", "mint", "program"] {
-        if let Some(s) = obj.get(k).and_then(Value::as_str) {
-            if decode_pubkey(s).is_some() {
-                account_keys.push(s.to_string());
-            }
-        }
-    }
-
-    Some(json!({
-        "slot": slot,
-        "blockTime": block_time,
-        "meta": meta,
-        "transaction": {
-            "signatures": [sig],
-            "message": {
-                "accountKeys": account_keys,
-            }
-        }
-    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -12210,7 +11721,7 @@ mod tests {
 
         // getTransaction & getBlock
         let req_tx_blk = serde_json::to_vec(&json!([
-            { "jsonrpc": "2.0", "id": 3, "method": "getTransaction", "params": [sig1_b58, { "encoding": "json" }] },
+            { "jsonrpc": "2.0", "id": 3, "method": "getTransaction", "params": [sig1_b58, { "encoding": "json", "maxSupportedTransactionVersion": 0 }] },
             { "jsonrpc": "2.0", "id": 4, "method": "getBlock", "params": [318_000_000u64, { "transactionDetails": "signatures" }] }
         ]))
         .unwrap();
@@ -13490,7 +13001,7 @@ mod tests {
         .unwrap();
 
         let req_gb = serde_json::to_vec(&json!([
-            { "jsonrpc": "2.0", "id": 1, "method": "getBlock", "params": [320_000_500u64, { "transactionDetails": "full" }] },
+            { "jsonrpc": "2.0", "id": 1, "method": "getBlock", "params": [320_000_500u64, { "transactionDetails": "full", "maxSupportedTransactionVersion": 0 }] },
             { "jsonrpc": "2.0", "id": 2, "method": "getBlock", "params": [320_000_500u64, { "transactionDetails": "accounts" }] }
         ]))
         .unwrap();

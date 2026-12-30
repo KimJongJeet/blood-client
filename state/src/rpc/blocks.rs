@@ -5,11 +5,14 @@
 //! blocks is refused if one may be missing among them, because whoever reads it takes what is not there for
 //! skipped, and whoever looks for payments would never learn of those in it.
 
+use super::refusal::{
+    commitment_param, missing_slots, no_params, slot_param, word_param, Refusal,
+    ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED,
+};
+use super::transactions::TxForm;
 use super::{
-    encode_pubkey, err_outcome, err_outcome_with_data, format_stored_tx_as_block_accounts,
-    format_stored_tx_as_block_full, ok_outcome, param_arr_get, parse_commitment_from_value,
-    validate_optional_config_arg, CommitmentLevel, DispatchOutcome, RpcEngine, ERR_INTERNAL_ERROR,
-    ERR_INVALID_PARAMS, ERR_SERVER_ERROR, MAX_GET_BLOCKS_RANGE, RPC_API_VERSION,
+    encode_pubkey, ok_outcome, param_arr_get, CommitmentLevel, DispatchOutcome, RpcEngine,
+    ERR_SERVER_ERROR, MAX_GET_BLOCKS_RANGE, RPC_API_VERSION,
 };
 use crate::db::{ChainBlock, SlotState, StateDb};
 use crate::schedule::ScheduleManager;
@@ -18,10 +21,6 @@ use anyhow::{anyhow, Context};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-
-pub(super) const ERR_BLOCK_CLEANED_UP: i64 = -32001;
-pub(super) const ERR_BLOCK_NOT_AVAILABLE: i64 = -32004;
-pub(super) const ERR_SLOT_SKIPPED: i64 = -32007;
 
 /// When the first bank of mainnet was made. Solana gives it as the time of slot 0.
 const GENESIS_TIME: i64 = 1_584_368_940;
@@ -36,137 +35,61 @@ const SAMPLE_SECS: i64 = 60;
 /// So many slots are read at a time on the way back through the minutes.
 const SAMPLE_SLOTS: u64 = 16_384;
 
-/// Why a call is not answered, in the numbers and words of Solana.
-#[derive(Debug)]
-struct Refusal {
-    code: i64,
-    message: String,
-    data: Option<Value>,
+fn not_available(slot: u64) -> Refusal {
+    Refusal::new(
+        ERR_BLOCK_NOT_AVAILABLE,
+        format!("Block not available for slot {slot}"),
+    )
 }
 
-impl Refusal {
-    fn new(code: i64, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            data: None,
-        }
-    }
+/// The slots from `first` to `last` are a hole in the recorded blocks.
+fn hole(first: u64, last: u64) -> Refusal {
+    not_available(first).with(missing_slots(first, last))
+}
 
-    fn params(message: impl Into<String>) -> Self {
-        Self::new(ERR_INVALID_PARAMS, message)
-    }
-
-    fn not_available(slot: u64) -> Self {
-        Self::new(
-            ERR_BLOCK_NOT_AVAILABLE,
-            format!("Block not available for slot {slot}"),
-        )
-    }
-
-    /// The slots from `first` to `last` are a hole in the recorded blocks.
-    fn hole(first: u64, last: u64) -> Self {
-        Self {
-            data: Some(json!({ "firstMissingSlot": first, "lastMissingSlot": last })),
-            ..Self::not_available(first)
-        }
-    }
-
-    /// Why there is no block at `slot`.
-    fn no_block(db: &StateDb, slot: u64) -> Self {
-        match db.slot_state(slot) {
-            Ok(SlotState::Skipped) => Self::new(
-                ERR_SLOT_SKIPPED,
-                format!("Slot {slot} was skipped, or missing due to ledger jump to recent snapshot"),
+/// Why there is no block at `slot`.
+fn no_block(db: &StateDb, slot: u64) -> Refusal {
+    match db.slot_state(slot) {
+        Ok(SlotState::Skipped) => Refusal::new(
+            ERR_SLOT_SKIPPED,
+            format!("Slot {slot} was skipped, or missing due to ledger jump to recent snapshot"),
+        ),
+        Ok(SlotState::Before) => Refusal::new(
+            ERR_BLOCK_CLEANED_UP,
+            format!(
+                "Block {slot} cleaned up, does not exist on node. First available block: {}",
+                db.first_recorded_slot().unwrap_or(0)
             ),
-            Ok(SlotState::Before) => Self::new(
-                ERR_BLOCK_CLEANED_UP,
-                format!(
-                    "Block {slot} cleaned up, does not exist on node. First available block: {}",
-                    db.first_recorded_slot().unwrap_or(0)
-                ),
-            ),
-            Ok(_) => Self::not_available(slot),
-            Err(err) => err.into(),
-        }
-    }
-
-    fn outcome(self, id: Value) -> DispatchOutcome {
-        match self.data {
-            Some(data) => {
-                err_outcome_with_data(id, self.code, &self.message, data, "blood-state")
-            }
-            None => err_outcome(id, self.code, &self.message, "blood-state"),
-        }
+        ),
+        Ok(_) => not_available(slot),
+        Err(err) => err.into(),
     }
 }
 
-impl From<anyhow::Error> for Refusal {
-    fn from(err: anyhow::Error) -> Self {
-        Self::new(ERR_INTERNAL_ERROR, format!("state db error: {err}"))
-    }
-}
-
-fn slot_param(params: &Value, index: usize, message: &str) -> Result<u64, Refusal> {
-    param_arr_get(params, index)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| Refusal::params(message))
-}
-
-/// The commitment in the config at `index` of the parameters.
-fn commitment_param(params: &Value, index: usize) -> Result<CommitmentLevel, Refusal> {
-    validate_optional_config_arg(params, index).map_err(Refusal::params)?;
-    parse_commitment_from_value(param_arr_get(params, index)).map_err(Refusal::params)
-}
-
-fn no_params(params: &Value, method: &str) -> Result<(), Refusal> {
-    match params {
-        Value::Null => Ok(()),
-        Value::Array(list) if list.is_empty() => Ok(()),
-        _ => Err(Refusal::params(format!("{method} does not accept parameters"))),
-    }
-}
-
-/// How much of a block a call wants.
+/// How much of a block a call wants, and how.
 #[derive(Debug, Clone)]
 struct BlockForm {
     commitment: CommitmentLevel,
     details: String,
-    encoding: String,
+    transactions: TxForm,
 }
 
 impl BlockForm {
     fn read(params: &Value) -> Result<Self, Refusal> {
         let commitment = commitment_param(params, 1)?;
-        let option = |name: &str, default: &str, known: &[&str]| -> Result<String, Refusal> {
-            match param_arr_get(params, 1).and_then(|config| config.get(name)) {
-                None | Some(Value::Null) => Ok(default.to_string()),
-                Some(Value::String(value)) if known.contains(&value.as_str()) => Ok(value.clone()),
-                Some(Value::String(_)) => {
-                    Err(Refusal::params(format!("Unsupported {name} option")))
-                }
-                Some(_) => Err(Refusal::params(format!("{name} must be a string"))),
-            }
-        };
+        let config = param_arr_get(params, 1);
+        let known = ["full", "signatures", "accounts", "none"];
         Ok(Self {
             commitment,
-            details: option(
-                "transactionDetails",
-                "full",
-                &["full", "signatures", "accounts", "none"],
-            )?,
-            encoding: option(
-                "encoding",
-                "json",
-                &["json", "jsonParsed", "base64", "base58", "base64+zstd"],
-            )?,
+            details: word_param(config, "transactionDetails", "full", &known)?.to_string(),
+            transactions: TxForm::read(config)?,
         })
     }
 
     /// The block of `slot`. Rewards are not recorded, so they are left out like in an answer without them.
     fn answer(&self, db: &StateDb, slot: u64) -> Result<Value, Refusal> {
         let Some(chain) = db.chain_block(slot)? else {
-            return Err(Refusal::no_block(db, slot));
+            return Err(no_block(db, slot));
         };
         let block = db
             .get_block(slot)?
@@ -192,9 +115,9 @@ impl BlockForm {
                         format!("transaction {text} of slot {slot} is not recorded")
                     })?;
                     transactions.push(if details == "accounts" {
-                        format_stored_tx_as_block_accounts(text, &tx, db)
+                        self.transactions.write_accounts(&tx, db)?
                     } else {
-                        format_stored_tx_as_block_full(text, &tx, &self.encoding, db)
+                        self.transactions.write(&tx, db)?
                     });
                 }
                 answer["transactions"] = Value::Array(transactions);
@@ -247,7 +170,7 @@ fn blocks_between(
     let mut open = from;
     for block in blocks.iter().chain(&next) {
         if block.slot > open && block.parent_slot >= open {
-            return Err(Refusal::hole(open, block.parent_slot.min(block.slot - 1).min(to)));
+            return Err(hole(open, block.parent_slot.min(block.slot - 1).min(to)));
         }
         open = block.slot + 1;
         if open > to {
@@ -384,7 +307,7 @@ fn production(
     }
     let from = from.max(first);
     if from > last {
-        return Err(Refusal::no_block(db, last));
+        return Err(no_block(db, last));
     }
 
     let mut made = blocks.iter().map(|block| block.slot).skip_while(|slot| *slot < from).peekable();
@@ -414,23 +337,6 @@ fn production(
 }
 
 impl RpcEngine {
-    /// Answers from the database, on a thread that may block.
-    async fn answer_from_db(
-        &self,
-        id: Value,
-        read: impl FnOnce(&StateDb) -> Result<Value, Refusal> + Send + 'static,
-    ) -> DispatchOutcome {
-        let db = Arc::clone(&self.db);
-        match tokio::task::spawn_blocking(move || read(&db)).await {
-            Ok(Ok(answer)) => ok_outcome(id, answer, "blood-state"),
-            Ok(Err(refusal)) => refusal.outcome(id),
-            Err(err) => {
-                let message = format!("blocking task error: {err}");
-                err_outcome(id, ERR_INTERNAL_ERROR, &message, "blood-state")
-            }
-        }
-    }
-
     pub(super) async fn rpc_get_block(&self, id: Value, params: &Value) -> DispatchOutcome {
         let slot = slot_param(params, 0, "slot must be a non-negative integer");
         let (slot, form) = match slot.and_then(|slot| Ok((slot, BlockForm::read(params)?))) {
@@ -440,7 +346,7 @@ impl RpcEngine {
         if form.commitment == CommitmentLevel::Finalized
             && slot > self.chain_slot(form.commitment).await
         {
-            return Refusal::not_available(slot).outcome(id);
+            return not_available(slot).outcome(id);
         }
         self.answer_from_db(id, move |db| form.answer(db, slot)).await
     }
@@ -453,7 +359,7 @@ impl RpcEngine {
         self.answer_from_db(id, move |db| match db.chain_block(slot)? {
             Some(block) => Ok(json!(block_time(&block))),
             None if slot == 0 => Ok(json!(GENESIS_TIME)),
-            None => Err(Refusal::no_block(db, slot)),
+            None => Err(no_block(db, slot)),
         })
         .await
     }
