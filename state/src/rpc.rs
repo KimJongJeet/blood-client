@@ -5099,7 +5099,10 @@ impl RpcEngine {
         let accounts = match &wanted {
             None => Value::Null,
             Some(wanted) if !err_val.is_null() => json!(vec![Value::Null; wanted.addresses.len()]),
-            Some(wanted) => self.simulated_accounts(&sim, slot, wanted).await,
+            Some(wanted) => match self.simulated_accounts(&id, &sim, slot, wanted).await {
+                Ok(accounts) => accounts,
+                Err(refusal) => return refusal,
+            },
         };
 
         let mut val_obj = Map::new();
@@ -5153,31 +5156,42 @@ impl RpcEngine {
     }
 
     /// The accounts that the caller asked for as they stand after the run, in the order asked. What the engine cannot
-    /// say is not named by the transaction, so it is as the chain has it.
-    async fn simulated_accounts(&self, sim: &Value, slot: u64, wanted: &SimulatedAccounts) -> Value {
-        let mut out = vec![Value::Null; wanted.addresses.len()];
+    /// say is not named by the transaction, so it is as the chain has it. If one of them is not known, the whole
+    /// question is refused: `null` would say that there is no such account.
+    async fn simulated_accounts(
+        &self,
+        id: &Value,
+        sim: &Value,
+        slot: u64,
+        wanted: &SimulatedAccounts,
+    ) -> Result<Value, DispatchOutcome> {
+        let count = wanted.addresses.len();
+        let after = sim["after"].as_array().map_or(&[][..], Vec::as_slice);
+        if after.len() != count {
+            let why = "The engine does not tell how the accounts stand after the run";
+            return Err(err_outcome(id.clone(), ERR_SERVER_ERROR, why, "blood-svm"));
+        }
+        let mut out = vec![Value::Null; count];
         let mut rest = Vec::new();
-        for (i, entry) in out.iter_mut().enumerate() {
-            let told = &sim["after"][i];
+        for (i, told) in after.iter().enumerate() {
             if told["known"].as_bool() != Some(true) {
                 rest.push(i);
             } else if let Some(account) = parse_simulated_account(&told["account"], slot) {
-                *entry = encode_pushed_account(&account, wanted.encoding, Some(&self.db));
+                out[i] = encode_pushed_account(&account, wanted.encoding, Some(&self.db));
             }
         }
         if !rest.is_empty() {
             let keys: Vec<&str> = rest.iter().map(|i| wanted.addresses[*i].as_str()).collect();
             let params = json!([keys, { "encoding": wanted.encoding_name }]);
-            let answer = self
-                .rpc_get_multiple_accounts(Value::Null, &params)
-                .await
-                .payload
-                .into_value();
-            for (at, i) in rest.into_iter().enumerate() {
-                out[i] = answer["result"]["value"][at].clone();
+            let DispatchOutcome { payload, source } =
+                self.rpc_get_multiple_accounts(id.clone(), &params).await;
+            let mut answer = payload.into_value();
+            match answer.pointer_mut("/result/value").and_then(Value::as_array_mut) {
+                Some(found) => rest.into_iter().zip(found).for_each(|(i, value)| out[i] = value.take()),
+                None => return Err(DispatchOutcome { payload: RpcResponsePayload::Json(answer), source }),
             }
         }
-        Value::Array(out)
+        Ok(Value::Array(out))
     }
 
     async fn rpc_send_bundle(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -11678,6 +11692,28 @@ mod tests {
             assert_eq!(body["error"]["code"], ERR_INVALID_PARAMS, "{body}");
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn simulate_transaction_never_says_that_there_is_no_account_if_it_does_not_know() {
+        let config = json!({ "encoding": "base64", "accounts": { "addresses": [encode_pubkey(&[0xA1u8; 32])] } });
+        for (after, code) in [
+            (json!([{ "known": false, "account": null }]), ERR_ACCOUNT_STALE),
+            (json!([]), ERR_SERVER_ERROR),
+            (Value::Null, ERR_SERVER_ERROR),
+        ] {
+            let said = json!({
+                "slot": 420_000_007u64, "sure": true, "doubt": false, "err": null, "logs": [], "unitsConsumed": 150u64,
+                "loadedAccountsDataSize": 0u64, "returnData": null, "innerInstructions": [], "missing": [], "stale": [], "after": after
+            });
+            let (url, _, server) = spawn_simulator(said).await;
+            // The full snapshot is not in yet.
+            let (engine, _db, _dir) = build_engine(url, "");
+            let body = simulate(&engine, config.clone()).await;
+            assert_eq!((&body["error"]["code"], &body["id"]), (&json!(code), &json!(1)), "{body}");
+            assert!(body.get("result").is_none());
+            server.abort();
+        }
     }
 
     #[tokio::test]
