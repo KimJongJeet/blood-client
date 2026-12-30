@@ -38,9 +38,10 @@ export class Gantry {
   private readonly waves = new Int8Array(32);
   private readonly found: Lit[] = [];
 
-  constructor(still: Field, private readonly x: number, private readonly ground: number, moon: { x: number; y: number; r: number }) {
+  /** `free` leaves out the castle, for a picture that has something of its own to the right of the rocket. */
+  constructor(still: Field, private readonly x: number, private readonly ground: number, moon: { x: number; y: number; r: number }, free = false) {
     const far = Math.round(moon.x + moon.r * 1.36);
-    const panes = still.width - far > 26 ? castle(still, far, ground - 6, 0.7) : [];
+    const panes = still.width - far > 26 && !free ? castle(still, far, ground - 6, 0.7) : [];
     hills(still, ground - 2, 13, 21, 1, 4);
     for (const [px, py, high] of panes) still.rect(px, py, 1, high, 11);
     this.floor(still, moon);
