@@ -4,7 +4,6 @@ import { ArrowUpRight, GithubLogo, XLogo } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { usePathname, useSelectedLayoutSegment } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import { useCoin } from "@/lib/coin";
 import { count } from "@/lib/format";
 import { BARS, CROSS, DOWN, GLYPHS, TRACKER } from "@/lib/glyphs";
 import { BLOOD, type Entry, leaves, ON_X, OURS } from "@/lib/pages";
@@ -64,8 +63,9 @@ const TOOL = "pixel-box flex h-10 min-w-10 shrink-0 items-center justify-center 
 /** The words of the menu, light enough for the black and for the blood behind them. */
 const WORD = "font-pixel leading-none [text-shadow:0_2px_0_rgba(20,3,8,0.55)]";
 
+/** What stands in it at which width is said here once, in the classes: the picture of the server has the same shape as the
+ *  page with its scripts, and nothing moves when they come. */
 export function Header() {
-  const coin = useCoin();
   const path = usePathname();
   // Not the path: the screener's own address has another one for the same page.
   const here = `/${useSelectedLayoutSegment() ?? ""}`;
@@ -102,15 +102,15 @@ export function Header() {
       <div className="mx-auto flex h-[61px] w-full max-w-[1600px] items-center gap-3 px-3.5 sm:px-5 xl:gap-4 2xl:gap-6">
         <Way href="/" aria-label="Blood Client" className="flex shrink-0 items-center gap-2.5">
           <Mark className="h-[40px] sm:h-[46px]" />
-          <span className={`whitespace-nowrap font-pixel text-[25px] leading-none sm:text-[30px] ${coin ? "max-sm:text-[22px] max-[21.4rem]:hidden" : "max-[22.9rem]:text-[23px] max-[21rem]:hidden"}`}>Blood Client</span>
+          <span className="whitespace-nowrap font-pixel text-[22px] leading-none max-[21.4rem]:hidden sm:text-[30px]">Blood Client</span>
         </Way>
 
-        <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap text-[23px] min-[1500px]:text-[24px] ${coin ? "max-xl:hidden" : "max-lg:hidden"}`}>
+        <nav aria-label="Main" className="flex h-full items-center whitespace-nowrap text-[23px] max-xl:hidden min-[1500px]:text-[24px]">
           {MAIN.map(([href, name]) => {
             const active = here === href;
             return (
               <Way key={href} href={href} aria-current={active ? "page" : undefined} data-tab={active ? "on" : href === "/rpc" ? "warm" : ""} className={`relative flex h-full items-center gap-2 px-2.5 min-[1700px]:px-3 ${href === "/launchpad" ? "hover:[&>svg]:animate-lift" : ""} ${active ? "text-white" : "text-white/85 hover:text-white"}`}>
-                <Pixels art={GLYPHS[href]} className={`size-[22px] shrink-0 ${coin ? "max-[1439px]:hidden" : "max-xl:hidden"}`} />
+                <Pixels art={GLYPHS[href]} className="size-[22px] shrink-0 max-[1439px]:hidden" />
                 <span className={WORD}>{name}</span>
               </Way>
             );
@@ -142,9 +142,8 @@ export function Header() {
           </div>
         </nav>
 
-        {/* The coin takes the place of the words beside the GitHub mark, and some room from the others. */}
         <div className="ml-auto flex min-w-0 items-center gap-3">
-          {coin && <CoinChip />}
+          <CoinChip />
           <button
             type="button"
             data-tracker-trigger="true"
@@ -156,23 +155,23 @@ export function Header() {
             {tracker}
             {unreadCount > 0 && <span aria-hidden className="size-2 shrink-0 bg-accent" />}
           </button>
-          <a href={OURS} target="_blank" rel="noreferrer" aria-label="Blood Client on GitHub" className={`${TOOL} max-sm:hidden ${coin ? "xl:max-[1599px]:hidden" : ""}`}>
+          <a href={OURS} target="_blank" rel="noreferrer" aria-label="Blood Client on GitHub" className={`${TOOL} max-sm:hidden xl:max-[1599px]:hidden`}>
             <GithubLogo size={22} weight="fill" />
           </a>
           {ON_X && (
-            <a href={ON_X} target="_blank" rel="noreferrer" aria-label="Blood Client on X" className={`${TOOL} ${coin ? "max-[1599px]:hidden" : "max-[72rem]:hidden"}`}>
+            <a href={ON_X} target="_blank" rel="noreferrer" aria-label="Blood Client on X" className={`${TOOL} max-[1599px]:hidden`}>
               <XLogo size={20} weight="bold" />
             </a>
           )}
-          <WalletButton brief={coin !== null} />
-          <button type="button" onClick={() => setOpen(open === "all" ? null : "all")} aria-expanded={open === "all"} aria-label="Menu" className={`${TOOL} ${coin ? "xl:hidden" : "lg:hidden"}`}>
+          <WalletButton />
+          <button type="button" onClick={() => setOpen(open === "all" ? null : "all")} aria-expanded={open === "all"} aria-label="Menu" className={`${TOOL} xl:hidden`}>
             <Pixels art={open === "all" ? CROSS : BARS} className="size-[22px]" />
           </button>
         </div>
       </div>
       <AnimatePresence>
         {open === "all" && (
-          <motion.nav aria-label="All pages" initial={{ height: 0 }} animate={{ height: "auto" }} exit={{ height: 0 }} transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }} className={`relative max-h-[calc(100dvh-61px)] overflow-y-auto overflow-x-hidden bg-ink ${coin ? "xl:hidden" : "lg:hidden"}`}>
+          <motion.nav aria-label="All pages" initial={{ height: 0 }} animate={{ height: "auto" }} exit={{ height: 0 }} transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }} className="relative max-h-[calc(100dvh-61px)] overflow-y-auto overflow-x-hidden bg-ink xl:hidden">
             <div className="mx-auto w-full max-w-[1600px] px-3.5 pb-6 pt-4 sm:px-5">
               <ul className="grid grid-cols-4 gap-2.5 sm:gap-3">
                 {MAIN.map(([href, name]) => <li key={href}><Tile href={href} name={name} active={here === href} /></li>)}

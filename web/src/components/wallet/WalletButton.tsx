@@ -47,8 +47,8 @@ const SLOW_MS = 7_000;
 
 type ModalTab = "instant" | "external";
 
-/** In the header: "Connect wallet", or the active wallet (Instant 0-popup SOL readout or connected extension). */
-export function WalletButton({ brief }: { brief: boolean }) {
+/** In the header: "Connect", or the active wallet (Instant 0-popup SOL readout or connected extension). */
+export function WalletButton() {
   const { address, walletId, instant, instantAddress, externalAddress, externalWalletId, open, dialogView, removed } = wallet.use();
   const options = useWalletOptions();
   const { sol } = useHoldings();
@@ -129,10 +129,8 @@ export function WalletButton({ brief }: { brief: boolean }) {
         </button>
       ) : (
         <Button onClick={() => openWalletDialog()} label="Connect wallet" className="pixel-box !h-10 !rounded-none font-pixel !text-[23px] !font-normal [--edge:#ff6f68] [--fill:#bf1c2b] max-[479px]:px-3.5">
-          <Pixels art={PURSE} className={`h-[18px] w-[22px] shrink-0 ${brief ? "" : "max-[479px]:hidden"}`} />
-          <span className={brief ? "max-[479px]:hidden" : ""}>
-            Connect{!brief && <span className="max-[479px]:hidden"> wallet</span>}
-          </span>
+          <Pixels art={PURSE} className="h-[18px] w-[22px] shrink-0" />
+          <span className="max-[479px]:hidden">Connect</span>
         </Button>
       )}
 

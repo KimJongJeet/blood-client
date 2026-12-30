@@ -5,7 +5,7 @@ import { ArrowRight, ArrowUpRight, Check, Copy } from "@phosphor-icons/react";
 import { motion, useReducedMotion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { toClipboard } from "@/lib/clipboard";
-import { buyAt, type Coin, useCoin } from "@/lib/coin";
+import { buyAt, type Coin, KNOWN, useCoin } from "@/lib/coin";
 import { short } from "@/lib/format";
 import { usePixels } from "@/lib/use-pixels";
 import { bloodBag } from "./bank/bag";
@@ -14,7 +14,7 @@ import { Mark } from "./Mark";
 import { Picture } from "./Picture";
 import { Way } from "./Way";
 
-// The coin, wherever the site shows it. Nothing here draws anything until the coin is launched.
+// The coin, wherever the site shows it. Only the header has it before the first answer: everything beside it would move.
 
 const WHOLE: Format = { style: "currency", currency: "USD", maximumFractionDigits: 0 };
 const BRIEF: Format = { style: "currency", currency: "USD", notation: "compact", maximumSignificantDigits: 3 };
@@ -27,20 +27,18 @@ const ticker = ({ symbol }: Coin) => `$${symbol.replace(/^\$/, "")}`;
 
 /** In the header. When room is short the figure goes first, then the picture, and a long symbol is cut. */
 export function CoinChip() {
-  const coin = useCoin();
-  if (!coin) return null;
+  const coin = useCoin() ?? KNOWN;
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.5 }} className="min-w-0">
-      <Way
-        href={`/screener/${coin.mint}`}
-        aria-label={`Trade ${ticker(coin)} on Blood Screener`}
-        className="pixel-box flex h-10 min-w-0 items-center gap-2 whitespace-nowrap px-2.5 font-pixel text-[23px] leading-none transition-colors max-[374px]:px-2 xl:px-3"
-      >
-        <Picture mint={coin.mint} className="size-7 rounded-full max-[410px]:hidden">{LABEL}</Picture>
-        <span className="truncate">{ticker(coin)}</span>
-        {coin.cap > 0 && <span className="tabular-nums text-accent max-md:hidden xl:max-[1535px]:hidden"><NumberFlow value={coin.cap} locales="en-US" format={BRIEF} /></span>}
-      </Way>
-    </motion.div>
+    <Way
+      href={`/screener/${coin.mint}`}
+      aria-label={`Trade ${ticker(coin)} on Blood Screener`}
+      className="pixel-box flex h-10 min-w-0 items-center gap-2 whitespace-nowrap px-2.5 font-pixel text-[23px] leading-none transition-colors max-[374px]:px-2 xl:px-3"
+    >
+      <Picture mint={coin.mint} className="size-7 rounded-full max-[410px]:hidden">{LABEL}</Picture>
+      <span className="truncate">{ticker(coin)}</span>
+      {/* As wide without the figure as with it. */}
+      <span className="min-w-[46px] tabular-nums text-accent max-md:hidden xl:max-[1535px]:hidden">{coin.cap > 0 ? <NumberFlow value={coin.cap} locales="en-US" format={BRIEF} /> : "…"}</span>
+    </Way>
   );
 }
 

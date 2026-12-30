@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import "./draw.ts";
+import "./site.ts";
 import { DOWN, BARS, CROSS, GLYPHS, PURSE, TRACKER } from "../src/lib/glyphs.ts";
 import { Field } from "../src/lib/pixels.ts";
 import { ground, paint, type Tab } from "../src/lib/vein.ts";
@@ -27,6 +31,17 @@ test("every page of the menu has a picture of eleven by eleven pixels in the ink
 test("every page in the menu can be gone to, the launchpad as well", () => {
   assert.ok(list("MAIN").includes('"/launchpad"'));
   assert.doesNotMatch(header, /aria-disabled|SHUT/);
+});
+
+test("the header has its shape before any script runs", async () => {
+  // Our coin has its place in the picture of the server, under its name and to be seen, before anybody has asked for it.
+  const { CoinChip } = await import("../src/components/Coin.tsx");
+  const chip = renderToStaticMarkup(createElement(CoinChip));
+  assert.match(chip, /href="\/screener\/SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump"/);
+  assert.match(chip, />\$BLOOD</);
+  assert.doesNotMatch(chip, /style="opacity:0/);
+  // What else stands there goes by the width alone and never waits for the coin.
+  assert.doesNotMatch(header, /useCoin/);
 });
 
 test("blood fills the tab it is wanted behind and leaves the others alone", () => {

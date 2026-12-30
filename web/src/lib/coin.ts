@@ -9,6 +9,9 @@ import type { BankCoin } from "./bank-types";
  *  until the first trade is counted. */
 export type Coin = Omit<BankCoin, "quote" | "progress"> & { progress: number | null };
 
+/** Our coin before anybody has answered. Its address and its name stay as they are, what it is worth is asked for. */
+export const KNOWN: Coin = { mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", name: "Blood Client", symbol: "BLOOD", image: null, price: 0, cap: 0, stage: "pool", progress: 1 };
+
 let coin: Coin | null = null;
 const watchers = new Set<() => void>();
 let timer: ReturnType<typeof setTimeout> | undefined;

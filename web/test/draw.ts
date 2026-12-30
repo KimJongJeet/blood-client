@@ -18,10 +18,12 @@ const HOME = pathToFileURL(SRC).href;
 const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
 const compilerOptions = { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 };
 const ICONS = "virtual:icons?";
+const PICTURE = "virtual:picture";
 
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier.startsWith(ICONS)) return { shortCircuit: true, url: specifier };
+    if (/\.(png|jpg|webp|svg)$/.test(specifier)) return { shortCircuit: true, url: PICTURE };
     const parent = context.parentURL ?? "";
     if (parent.startsWith(ICONS)) return next(specifier, { ...context, parentURL: import.meta.url });
     if (!parent.startsWith(HOME)) return next(specifier, context);
@@ -31,6 +33,7 @@ registerHooks({
     return file ? { shortCircuit: true, url: pathToFileURL(file).href + new URL(parent).search } : next(specifier, context);
   },
   load(url, context, next) {
+    if (url === PICTURE) return { shortCircuit: true, format: "module", source: 'export default { src: "/picture", width: 1, height: 1 };' };
     if (url.startsWith(ICONS)) {
       const drawn = url.slice(ICONS.length).split(",").map((name) => `export const ${name} = () => createElement("i", null, "[${name}]");`);
       return { shortCircuit: true, format: "module", source: `import { createElement } from "react";\n${drawn.join("\n")}` };
