@@ -1,5 +1,5 @@
 use super::*;
-use crate::exact_tests::layer;
+use crate::exact_tests::{call, layer};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tempfile::{tempdir, TempDir};
@@ -226,6 +226,32 @@ fn a_place_that_is_new_in_the_table_is_filled_by_itself() {
         filling.await.unwrap();
     });
     assert_eq!(found(&db, &ours), (vec![1], 1));
+}
+
+#[test]
+fn it_is_known_with_which_accounts_the_blocks_after_the_exact_slot_call_a_program() {
+    let (_dir, db) = store(&[(1, split(true, &US))]);
+    let key = |n: u8| [n; 32];
+    let called = |program: &Address| db.called_since_exact(program);
+    db.note_calls(100, &[call(FEES, &[key(9)], &[])]);
+    db.note_calls(101, &[call(FEES, &[key(2), key(1)], &[key(3)]), call([9; 32], &[key(4)], &[]), call(PUMP, &[key(5)], &[])]);
+    db.note_calls(103, &[call(FEES, &[key(1)], &[key(2)])]);
+    assert_eq!(called(&FEES), [(key(1), 103), (key(2), 101)]);
+    assert_eq!((called(&PUMP), called(&[9; 32])), (vec![(key(5), 101)], vec![]));
+
+    // Of two blocks with one slot each can be the one that counts. And as long as its address table is not known, a
+    // transaction names only the accounts that stand in it.
+    let half = ParsedTx { alt_resolved: false, static_key_count: 1, ..call(PUMP, &[key(6), key(7)], &[]) };
+    db.note_calls(103, &[half]);
+    assert_eq!((called(&FEES).len(), called(&PUMP)), (2, vec![(key(6), 103), (key(5), 101)]));
+
+    // The lists of the next layer have the accounts up to there.
+    change(&db, 102, &[(2, split(true, &US))]);
+    assert_eq!((called(&FEES), called(&PUMP)), (vec![(key(1), 103)], vec![(key(6), 103)]));
+    for slot in 104..104 + 2 * MOST_CALLS as u64 {
+        db.note_calls(slot, &[call(FEES, &[key(slot as u8)], &[])]);
+    }
+    assert_eq!(db.calls.lock().unwrap().len(), MOST_CALLS);
 }
 
 /// Whoever writes accounts does not wait for the one who fills the lists, and the other way round.

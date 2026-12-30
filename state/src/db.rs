@@ -1745,6 +1745,7 @@ pub struct StateDb {
     empty_holders: AtomicBool,
     /// The places of `fields.rs` that are listed, a bit for each.
     fields: AtomicU64,
+    calls: Mutex<fields::Calls>,
     snapshot_slot: AtomicU64,
     indexed_slot: AtomicU64,
     latest_proof_slot: AtomicU64,
@@ -1929,6 +1930,7 @@ impl StateDb {
             indexes_ready: AtomicBool::new(indexes_ready),
             empty_holders: AtomicBool::new(empty_holders),
             fields: AtomicU64::new(fields.0),
+            calls: Mutex::default(),
             snapshot_slot: AtomicU64::new(snapshot_slot),
             indexed_slot: AtomicU64::new(indexed_slot),
             latest_proof_slot: AtomicU64::new(latest_proof_slot),

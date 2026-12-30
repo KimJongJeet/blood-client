@@ -149,7 +149,7 @@ impl Wanted {
         amount
     }
 
-    fn fits(&self, account: &StoredAccount) -> bool {
+    pub fn fits(&self, account: &StoredAccount) -> bool {
         account.lamports > 0
             && account.owner == self.program
             && account.slot >= self.changed_since
