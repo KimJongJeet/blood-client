@@ -190,6 +190,8 @@ pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passe
     let place = s.place(key)
     if place == NO_PLACE { return }
     let (owner, lamports, size) = (s.kept[place].account.owner, s.kept[place].account.lamports, s.kept[place].account.data.len())
+    // Every other transaction names the mint of SOL, some as if they wrote to it. Nobody can.
+    if key == WRAPPED { return }
     // A program, or the settings of one: whoever trades names them, and next to nobody can change them.
     if s.kept[place].used == FOREVER && size > 0 && owner != TOKEN && owner != TOKEN_2022 && s.kept[place].changed <= s.settled { return }
     let open = if owner == SYSTEM && size == 0 { signer || lamports == 0 } else { holds(keys, owner) }

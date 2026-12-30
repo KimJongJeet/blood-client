@@ -1546,6 +1546,13 @@ fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses)
         } else if held.place != NO_PLACE {
             let place = held.place
             let owner = store.kept[place].account.owner
+            if owner == THIRD_LOADER && store.kept[place].account.data.len() > 45 {
+                // The data of a program. Whoever names them before the program itself takes them out from under it, so it is read now.
+                for k in i + 1..t.keys.len() {
+                    let program = store.place(t.keys[k])
+                    if program != NO_PLACE && store.kept[program].account.executable && store.kept[program].account.owner.loads() { let _ = store.code(program) }
+                }
+            }
             if owner.loads() {
                 if store.kept[place].account.executable { held.code = store.code(place) }
                 if owner == THIRD_LOADER && store.kept[place].account.data.len() >= 36 {
@@ -1553,7 +1560,7 @@ fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses)
                     let home = key_at(data, 4)
                     if std.bytes.load_u32_le(data, 0) == 2 && !holds(t.keys, home) && !holds(homes, home) {
                         let at = store.place(home)
-                        if at != NO_PLACE { size += ACCOUNT_SIZE + store.kept[at].account.data.len() }
+                        if at != NO_PLACE && store.kept[at].account.lamports > 0 { size += ACCOUNT_SIZE + store.kept[at].account.data.len() }
                         homes.push(home)
                     }
                 }
@@ -1562,12 +1569,13 @@ fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses)
             held.lamports = store.kept[place].account.lamports
             held.executable = store.kept[place].account.executable
             held.data = std.mem.take(mut store.kept[place].account.data)
-            size += ACCOUNT_SIZE + held.data.len()
+            // An account without a lamport is none, and counts for nothing. Whoever sets the limit to what the transaction needs relies on that.
+            if held.lamports > 0 { size += ACCOUNT_SIZE + held.data.len() }
         }
         if r.generous && held.lamports == 0 && (i == 0 || g.rich && i < t.signers) {
             held.lamports = RICHES
             held.guess = true
-            if held.place == NO_PLACE { size += ACCOUNT_SIZE }
+            size += ACCOUNT_SIZE
         }
         held.was_owner = held.owner
         held.was_lamports = held.lamports

@@ -1003,8 +1003,9 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         return
     }
     l.count.ran += 1
-    // What nobody knows is guessed. If everything is known, there is nothing to guess.
-    l.bank.generous = !sure
+    // What nobody knows is guessed. If everything is known, there is nothing to guess. Nor in a replay: what is in doubt there is most likely right,
+    // and nobody comes to put a wrong guess right.
+    l.bank.generous = !sure && !l.fill.frozen
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
     l.bank.generous = true
     // Where nobody ever tells what has become of an account in doubt, what we have made of it is the best there is, and the doubt does not spread.

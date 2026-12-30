@@ -290,6 +290,53 @@ test "a wallet opens a token account, fills it, and closes it again, with the re
     assert b.store.balance(purse) == 0 && b.store.balance(who(1)) == 10 * SOL - 10_000
 }
 
+test "what is not there counts for nothing among what a transaction loads" {
+    let b = small_bank()
+    // Somebody has looked: there is no such account. Whoever sends SOL to it sets the limit to what the payer and the two programs count for.
+    b.store.put_empty_at(who(6), 99)
+    let size: u64 = 0
+    for one in [who(1), SYSTEM, COMPUTE_BUDGET] { if b.store.account(one) is .Some(a) { size += 64 + a.data.len() } }
+    let limit = Step { program: COMPUTE_BUDGET, accounts: [], data: [4] }
+    limit.data.push_u32_le(size.to_u32())
+    let o = b.run(draft(who(1), [limit.clone(), sending(who(1), who(6), 3 * SOL)], who(99)))
+    assert went(o) && b.store.balance(who(6)) == 3 * SOL
+    // Now it is there, and counts.
+    let o = b.run(draft(who(1), [limit, sending(who(1), who(6), SOL)], who(99)))
+    assert o.refusal == .Some(LOADED_TOO_MUCH) && b.store.balance(who(6)) == 3 * SOL
+}
+
+test "a program whose data the transaction names before it" {
+    let b = small_bank()
+    let home = who(50)
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        let data: Vec<u8> = Vec.zeroed_u8(45)
+        data[0] = 3
+        data.push_bytes(programs[3])
+        let pointer: Vec<u8> = [2, 0, 0, 0]
+        pointer.push_bytes(home.bytes)
+        b.store.put(home, Account { owner: THIRD_LOADER, lamports: SOL, data: move data, executable: false })
+        b.store.put(TOKEN, Account { owner: THIRD_LOADER, lamports: SOL, data: move pointer, executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    b.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+    // How large an account for a coin is: the token program answers that, and takes no notice of the account behind the coin.
+    let asked = Step { program: TOKEN, accounts: [(WRAPPED, false, false), (home, false, false)], data: [21] }
+    for _ in 0..2 { assert went(b.run(draft(who(1), [asked.clone()], who(99)))) }
+}
+
+test "nobody can write to the mint of SOL" {
+    let store = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    for one in [WRAPPED, who(7)] { store.put(one, Account { owner: TOKEN, lamports: SOL, data: Vec.zeroed_u8(82), executable: false }) }
+    for one in [WRAPPED, who(7)] { store.cast_doubt(one, false, [TOKEN, WRAPPED, who(7)], false) }
+    assert store.sure(WRAPPED) && !store.firm(who(7))
+}
+
 test "a block has only so much time" {
     let b = small_bank()
     b.patience = 1
