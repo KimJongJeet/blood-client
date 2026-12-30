@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHighlighter } from "shiki";
 import grammar from "@/content/blood.tmLanguage.json";
@@ -29,12 +29,21 @@ async function pieces(): Promise<string> {
   }).join("\n\n");
 }
 
+/** Files and lines of the node, without its tests. */
+async function size(): Promise<[files: number, lines: number]> {
+  const folder = join(process.cwd(), "..", "node");
+  const files = (await readdir(folder)).filter((name) => name.endsWith(".blood") && !name.endsWith("_tests.blood"));
+  const lines = await Promise.all(files.map(async (name) => (await readFile(join(folder, name), "utf8")).split("\n").length - 1));
+  return [files.length, lines.reduce((sum, n) => sum + n, 0)];
+}
+
 export async function Source() {
   const highlighter = await createHighlighter({ themes: [theme], langs: [{ ...grammar, name: "blood" } as never] });
   const html = highlighter.codeToHtml(await pieces(), { lang: "blood", theme: "smear" });
+  const [files, lines] = await size();
   const facts = [
-    ["1 MB", "the whole program"],
-    ["10 MB", "of memory while it runs"],
+    [lines.toLocaleString("en-US"), "lines of Blood"],
+    [String(files), "files"],
     ["0", "outside libraries"],
   ];
 

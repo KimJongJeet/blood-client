@@ -4,14 +4,14 @@ import NumberFlow from "@number-flow/react";
 import { Heart } from "@phosphor-icons/react";
 import { motion, useReducedMotion } from "motion/react";
 import type { Bank } from "@/lib/bank-types";
-import { amount, digits, ticker, unit } from "./figures";
+import { amount, digits, unit } from "./figures";
 
 /** Where on the barrel the mark is. */
 const MARK = 0.82;
 /** Graduations up to the mark. */
 const LINES = 5;
 
-/** What has come together for the next buy, and the rules the heart keeps. */
+/** What has come together for the next buy. */
 export function NextBuy({ bank }: { bank: Bank | null }) {
   const { has, needs } = bank?.next ?? { has: 0, needs: 0.1 };
   // No mark yet: nobody launched the coin, or its pair has no price at the moment.
@@ -41,11 +41,6 @@ export function NextBuy({ bank }: { bank: Bank | null }) {
       </div>
 
       <Syringe share={marked ? Math.min(has / needs, 1) : 0} mark={bank?.coin && marked ? `Buys at ${amount(needs)}${unit(bank)}` : bank ? "Buys here" : ""} label={marked ? `${amount(has)} of ${amount(needs)}${unit(bank)} are in` : "The next buy"} lines={bank?.coin && marked ? needs : null} fed={Boolean(bank?.coin)} />
-
-      <div className="grid gap-x-12 gap-y-3 border-t border-white/10 p-5 text-[17px] leading-relaxed text-white/70 sm:px-8 sm:py-7 lg:grid-cols-2">
-        <p>The bank keeps every {bank?.coin ? ticker(bank) : "coin"} it buys. All creator fees go into these buys.</p>
-        <p>A buy spends all that is there. Only if that would move the price by more than <strong className="font-semibold text-white">25%</strong>, the heart buys less and does the rest later.</p>
-      </div>
     </section>
   );
 }
