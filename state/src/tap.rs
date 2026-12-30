@@ -2280,7 +2280,7 @@ mod tests {
                 .unwrap();
         }
         let filter = ProgramSubFilter {
-            encoding: AccountEncoding::Base64,
+            form: AccountEncoding::Base64.into(),
             data_size: Some(4),
             memcmp: Vec::new(),
         };

@@ -24,7 +24,7 @@ use self::refusal::{ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIP
 use self::units::MintUnits;
 use crate::db::lists::ListOf;
 use crate::db::{CachedOwnerToken, Picture, StateDb, SYSVAR_CLOCK_ID, SYSVAR_STAKE_HISTORY_ID};
-use crate::events::{FeeOracleSnapshot, SubscriptionHub};
+use crate::events::{AccountForm, FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
 use crate::manifest::decode_bank_inflation_json;
 use crate::proof::{
@@ -7871,7 +7871,7 @@ enum AccountEncoding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DataSlice {
+pub struct DataSlice {
     offset: usize,
     length: usize,
 }
@@ -7918,26 +7918,27 @@ fn parse_account_config(
         },
     };
 
-    let data_slice = match cfg.get("dataSlice").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => {
-            let Some(ds) = v.as_object() else {
-                return Err("dataSlice must be an object with offset and length");
-            };
-            let Some(offset) = ds.get("offset").and_then(Value::as_u64) else {
-                return Err("dataSlice.offset must be a non-negative integer");
-            };
-            let Some(length) = ds.get("length").and_then(Value::as_u64) else {
-                return Err("dataSlice.length must be a non-negative integer");
-            };
-            Some(DataSlice {
-                offset: offset.min(usize::MAX as u64) as usize,
-                length: length.min(usize::MAX as u64) as usize,
-            })
-        }
-    };
+    Ok((encoding, parse_data_slice(cfg)?))
+}
 
-    Ok((encoding, data_slice))
+/// Which part of the data somebody wants to have.
+pub(crate) fn parse_data_slice(cfg: &Map<String, Value>) -> Result<Option<DataSlice>, &'static str> {
+    let Some(v) = cfg.get("dataSlice").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(ds) = v.as_object() else {
+        return Err("dataSlice must be an object with offset and length");
+    };
+    let Some(offset) = ds.get("offset").and_then(Value::as_u64) else {
+        return Err("dataSlice.offset must be a non-negative integer");
+    };
+    let Some(length) = ds.get("length").and_then(Value::as_u64) else {
+        return Err("dataSlice.length must be a non-negative integer");
+    };
+    Ok(Some(DataSlice {
+        offset: offset.min(usize::MAX as u64) as usize,
+        length: length.min(usize::MAX as u64) as usize,
+    }))
 }
 
 fn parse_spl_mint_account(owner: &[u8; 32], data: &[u8]) -> Option<ParsedSplMint> {
@@ -8114,11 +8115,12 @@ fn known_mint_decimals(
 /// An account for the subscribers, in the same form as in an answer to a question.
 pub(crate) fn encode_pushed_account(
     acct: &StoredAccount,
-    encoding: crate::events::AccountEncoding,
+    form: impl Into<AccountForm>,
     db: Option<&StateDb>,
 ) -> Value {
     use crate::events::AccountEncoding as Wanted;
-    let encoding = match encoding {
+    let form = form.into();
+    let encoding = match form.encoding {
         Wanted::Base64 => AccountEncoding::Base64,
         Wanted::Base64Zstd => AccountEncoding::Base64Zstd,
         Wanted::JsonParsed => AccountEncoding::JsonParsed,
@@ -8129,7 +8131,7 @@ pub(crate) fn encode_pushed_account(
         Vec::new()
     };
     let units = db.and_then(|db| units::units_at(db, &mints, acct.slot).ok()).unwrap_or_default();
-    encode_account_value(acct, encoding, None, &units).unwrap_or(Value::Null)
+    encode_account_value(acct, encoding, form.slice, &units).unwrap_or(Value::Null)
 }
 
 /// Encodes a list as `{ pubkey, account }` entries. The inner error is a mistake of the caller.

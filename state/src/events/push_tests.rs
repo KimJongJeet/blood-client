@@ -61,7 +61,7 @@ impl Bench {
 
     fn watch_program(&self, program: Key) -> u64 {
         let filter = ProgramSubFilter {
-            encoding: AccountEncoding::Base64,
+            form: AccountEncoding::Base64.into(),
             data_size: None,
             memcmp: Vec::new(),
         };
@@ -119,6 +119,37 @@ impl Bench {
             })
             .collect()
     }
+}
+
+#[test]
+fn everybody_gets_the_part_of_the_data_that_they_want() {
+    let row = |data: &[u8]| StoredAccount { data: data.to_vec(), ..owned_by(PROGRAM, 5) };
+    let mut bench = bench(&[(A, row(&[0; 6]))]);
+    let part = |offset: usize, length: usize| {
+        let config = json!({ "dataSlice": { "offset": offset, "length": length } });
+        let slice = crate::rpc::parse_data_slice(config.as_object().unwrap()).unwrap();
+        AccountForm { encoding: AccountEncoding::Base64, slice }
+    };
+    let watch = |form: AccountForm| {
+        bench.hub.subscribe_account_with_commitment(bench.client, A, form, Commitment::Confirmed).unwrap()
+    };
+    let [whole, some, none] = [AccountEncoding::Base64.into(), part(2, 3), part(9, 1)].map(watch);
+    // The filters look at all of the data.
+    let first = MemcmpFilter { offset: 0, bytes: vec![1] };
+    let filter = ProgramSubFilter { form: part(4, 9), data_size: Some(6), memcmp: vec![first] };
+    let program = bench.hub.subscribe_program(bench.client, PROGRAM, filter).unwrap();
+
+    bench.new_layer(100, 150, &[(A, row(&[1, 2, 3, 4, 5, 6]))]);
+    let base64 = &base64::engine::general_purpose::STANDARD;
+    let heard = bench.messages().into_iter().map(|message| {
+        let value = &message["params"]["result"]["value"];
+        let account = value.get("account").unwrap_or(value);
+        let data = base64.decode(account["data"][0].as_str().unwrap()).unwrap();
+        (message["params"]["subscription"].as_u64().unwrap(), data, account["space"].as_u64())
+    });
+    let expected = [(whole, vec![1, 2, 3, 4, 5, 6]), (some, vec![3, 4, 5]), (none, vec![]), (program, vec![5, 6])];
+    let expected = expected.map(|(subscription, data)| (subscription, data, Some(6)));
+    assert_eq!(heard.collect::<Vec<_>>(), expected);
 }
 
 #[test]

@@ -1,9 +1,9 @@
 use crate::db::StateDb;
 use crate::events::{
-    AccountEncoding, Commitment, LogsFilter, MemcmpFilter, ProgramSubFilter, SpecEvent,
+    AccountEncoding, AccountForm, Commitment, LogsFilter, MemcmpFilter, ProgramSubFilter, SpecEvent,
     SubscriptionHub,
 };
-use crate::rpc::RpcEngine;
+use crate::rpc::{parse_data_slice, RpcEngine};
 use crate::types::{decode_pubkey, decode_signature};
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
@@ -364,7 +364,7 @@ pub(crate) enum ParsedWsMethod {
     SignatureUnsubscribe(u64),
     AccountSubscribe {
         pubkey: [u8; 32],
-        encoding: AccountEncoding,
+        form: AccountForm,
         commitment: Commitment,
     },
     AccountUnsubscribe(u64),
@@ -884,11 +884,11 @@ async fn execute_ws_method(
         }
         ParsedWsMethod::AccountSubscribe {
             pubkey,
-            encoding,
+            form,
             commitment,
         } => {
             let sub_id = hub
-                .subscribe_account_with_commitment(client_id, pubkey, encoding, commitment)
+                .subscribe_account_with_commitment(client_id, pubkey, form, commitment)
                 .ok_or_else(RpcFailure::sub_limit)?;
             Ok(json!(sub_id))
         }
@@ -1140,19 +1140,23 @@ fn parse_optional_commitment(cfg: &Map<String, Value>) -> Result<Commitment, Rpc
     }
 }
 
-fn parse_optional_account_encoding(cfg: &Map<String, Value>) -> Result<AccountEncoding, RpcFailure> {
-    match cfg.get("encoding") {
-        None | Some(Value::Null) => Ok(AccountEncoding::Base64),
+fn parse_account_form(cfg: &Map<String, Value>) -> Result<AccountForm, RpcFailure> {
+    let encoding = match cfg.get("encoding") {
+        None | Some(Value::Null) => AccountEncoding::Base64,
         Some(Value::String(s)) => match s.as_str() {
-            "base64" => Ok(AccountEncoding::Base64),
-            "base64+zstd" => Ok(AccountEncoding::Base64Zstd),
-            "jsonParsed" => Ok(AccountEncoding::JsonParsed),
-            other => Err(RpcFailure::invalid_params(format!(
-                "unsupported account encoding: {other}"
-            ))),
+            "base64" => AccountEncoding::Base64,
+            "base64+zstd" => AccountEncoding::Base64Zstd,
+            "jsonParsed" => AccountEncoding::JsonParsed,
+            other => {
+                return Err(RpcFailure::invalid_params(format!(
+                    "unsupported account encoding: {other}"
+                )))
+            }
         },
-        Some(_) => Err(RpcFailure::invalid_params("encoding must be a string")),
-    }
+        Some(_) => return Err(RpcFailure::invalid_params("encoding must be a string")),
+    };
+    let slice = parse_data_slice(cfg).map_err(RpcFailure::invalid_params)?;
+    Ok(AccountForm { encoding, slice })
 }
 
 fn parse_block_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
@@ -1279,17 +1283,14 @@ fn parse_account_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailur
     let pubkey = decode_pubkey(pk_str)
         .ok_or_else(|| RpcFailure::invalid_params("invalid base58 account pubkey"))?;
 
-    let (encoding, commitment) = match parse_optional_config("accountSubscribe", params)? {
-        Some(cfg) => (
-            parse_optional_account_encoding(cfg)?,
-            parse_optional_commitment(cfg)?,
-        ),
-        None => (AccountEncoding::Base64, Commitment::Confirmed),
+    let (form, commitment) = match parse_optional_config("accountSubscribe", params)? {
+        Some(cfg) => (parse_account_form(cfg)?, parse_optional_commitment(cfg)?),
+        None => (AccountEncoding::Base64.into(), Commitment::Confirmed),
     };
 
     Ok(ParsedWsMethod::AccountSubscribe {
         pubkey,
-        encoding,
+        form,
         commitment,
     })
 }
@@ -1346,14 +1347,14 @@ fn parse_program_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailur
     let program_id = decode_pubkey(prog_str)
         .ok_or_else(|| RpcFailure::invalid_params("invalid base58 programId"))?;
 
-    let mut encoding = AccountEncoding::Base64;
+    let mut form = AccountEncoding::Base64.into();
     let mut commitment = Commitment::Confirmed;
     let mut data_size: Option<usize> = None;
     let mut memcmp: Vec<MemcmpFilter> = Vec::new();
 
     if let Some(cfg) = parse_optional_config("programSubscribe", params)? {
         commitment = parse_optional_commitment(cfg)?;
-        encoding = parse_optional_account_encoding(cfg)?;
+        form = parse_account_form(cfg)?;
 
         if let Some(filters_val) = cfg.get("filters") {
             if !filters_val.is_null() {
@@ -1407,7 +1408,7 @@ fn parse_program_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailur
     Ok(ParsedWsMethod::ProgramSubscribe {
         program_id,
         filter: ProgramSubFilter {
-            encoding,
+            form,
             data_size,
             memcmp,
         },
@@ -1734,7 +1735,7 @@ mod tests {
             parse_ws_method("accountSubscribe", &[json!(pk_a_str)]).unwrap(),
             ParsedWsMethod::AccountSubscribe {
                 pubkey: pk_a,
-                encoding: AccountEncoding::Base64,
+                form: AccountEncoding::Base64.into(),
                 commitment: Commitment::Confirmed,
             }
         );
@@ -1746,7 +1747,7 @@ mod tests {
             .unwrap(),
             ParsedWsMethod::AccountSubscribe {
                 pubkey: pk_a,
-                encoding: AccountEncoding::Base64Zstd,
+                form: AccountEncoding::Base64Zstd.into(),
                 commitment: Commitment::Processed,
             }
         );
@@ -1758,10 +1759,13 @@ mod tests {
             .unwrap(),
             ParsedWsMethod::AccountSubscribe {
                 pubkey: pk_a,
-                encoding: AccountEncoding::JsonParsed,
+                form: AccountEncoding::JsonParsed.into(),
                 commitment: Commitment::Confirmed,
             }
         );
+        let config = json!({ "encoding": "base64", "dataSlice": { "offset": 1 } });
+        let half_a_slice = parse_ws_method("accountSubscribe", &[json!(pk_a_str), config]);
+        assert_eq!(half_a_slice.unwrap_err().code, RPC_ERR_INVALID_PARAMS);
         assert_eq!(
             parse_ws_method("accountUnsubscribe", &[json!(3)]).unwrap(),
             ParsedWsMethod::AccountUnsubscribe(3)
@@ -1830,7 +1834,7 @@ mod tests {
             ParsedWsMethod::ProgramSubscribe {
                 program_id: SPL_TOKEN_PROGRAM_ID,
                 filter: ProgramSubFilter {
-                    encoding: AccountEncoding::Base64Zstd,
+                    form: AccountEncoding::Base64Zstd.into(),
                     data_size: Some(165),
                     memcmp: vec![
                         MemcmpFilter {

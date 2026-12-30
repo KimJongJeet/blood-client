@@ -8,6 +8,7 @@
 mod lowest_fees;
 
 use crate::db::StateDb;
+use crate::rpc::DataSlice;
 use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
 use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta, SpecTxOutcome};
 use crate::types::{
@@ -881,6 +882,19 @@ pub enum AccountEncoding {
     JsonParsed,
 }
 
+/// How a subscriber wants to have the accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountForm {
+    pub encoding: AccountEncoding,
+    pub slice: Option<DataSlice>,
+}
+
+impl From<AccountEncoding> for AccountForm {
+    fn from(encoding: AccountEncoding) -> Self {
+        Self { encoding, slice: None }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogsFilter {
     All,
@@ -896,7 +910,7 @@ pub struct MemcmpFilter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramSubFilter {
-    pub encoding: AccountEncoding,
+    pub form: AccountForm,
     pub data_size: Option<usize>,
     pub memcmp: Vec<MemcmpFilter>,
 }
@@ -967,7 +981,7 @@ struct SignatureSub {
 struct AccountSub {
     sub_id: u64,
     client_id: u64,
-    encoding: AccountEncoding,
+    form: AccountForm,
     commitment: Commitment,
 }
 
@@ -1137,7 +1151,7 @@ impl Default for SubscriptionHub {
 /// The account as the answer to `getAccountInfo` has it.
 fn format_account_value(
     acct: &LiveAccountChange,
-    encoding: AccountEncoding,
+    form: AccountForm,
     db: Option<&StateDb>,
 ) -> Value {
     let row = StoredAccount {
@@ -1150,7 +1164,7 @@ fn format_account_value(
         stale: false,
         data: acct.data.clone(),
     };
-    crate::rpc::encode_pushed_account(&row, encoding, db)
+    crate::rpc::encode_pushed_account(&row, form, db)
 }
 
 impl SubscriptionHub {
@@ -2124,7 +2138,7 @@ impl SubscriptionHub {
         &self,
         client_id: u64,
         pubkey: [u8; 32],
-        encoding: AccountEncoding,
+        form: impl Into<AccountForm>,
         commitment: Commitment,
     ) -> Option<u64> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -2137,7 +2151,7 @@ impl SubscriptionHub {
             .push(AccountSub {
                 sub_id,
                 client_id,
-                encoding,
+                form: form.into(),
                 commitment,
             });
         Some(sub_id)
@@ -2773,15 +2787,6 @@ impl SubscriptionHub {
     }
 }
 
-#[inline]
-fn encoding_idx(encoding: AccountEncoding) -> usize {
-    match encoding {
-        AccountEncoding::Base64 => 0,
-        AccountEncoding::Base64Zstd => 1,
-        AccountEncoding::JsonParsed => 2,
-    }
-}
-
 fn err_to_json(err: Option<&str>) -> Value {
     match err {
         None => Value::Null,
@@ -3132,6 +3137,15 @@ fn matches_program_filter(data: &[u8], filter: &ProgramSubFilter) -> bool {
     true
 }
 
+/// What has been made for a form. It is made only once.
+fn in_form<T>(made: &mut Vec<(AccountForm, T)>, form: AccountForm, make: impl FnOnce() -> T) -> &T {
+    let at = made.iter().position(|(of, _)| *of == form).unwrap_or_else(|| {
+        made.push((form, make()));
+        made.len() - 1
+    });
+    &made[at].1
+}
+
 fn collect_account_deliveries(
     inner: &HubInner,
     acct: &LiveAccountChange,
@@ -3139,18 +3153,16 @@ fn collect_account_deliveries(
     db: Option<&StateDb>,
     deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
 ) {
-    let mut cached_acct_val: [Option<Value>; 3] = [None, None, None];
+    let mut values = Vec::new();
 
     if let Some(subs) = inner.account_subs.get(&acct.pubkey) {
-        let mut cached_acct_result: [Option<String>; 3] = [None, None, None];
+        let mut results = Vec::new();
         for sub in subs.iter().filter(|sub| reach.has(sub.commitment)) {
             let Some(client) = inner.clients.get(&sub.client_id) else {
                 continue;
             };
-            let idx = encoding_idx(sub.encoding);
-            let result_str = cached_acct_result[idx].get_or_insert_with(|| {
-                let val = cached_acct_val[idx]
-                    .get_or_insert_with(|| format_account_value(acct, sub.encoding, db));
+            let result_str = in_form(&mut results, sub.form, || {
+                let val = in_form(&mut values, sub.form, || format_account_value(acct, sub.form, db));
                 json!({
                     "context": { "slot": acct.slot },
                     "value": val,
@@ -3167,7 +3179,7 @@ fn collect_account_deliveries(
     // A closed account belongs to no program.
     if let Some(subs) = inner.program_subs.get(&acct.owner).filter(|_| acct.lamports > 0) {
         let mut pubkey_b58: Option<String> = None;
-        let mut cached_prog_result: [Option<String>; 3] = [None, None, None];
+        let mut results = Vec::new();
         for sub in subs.iter().filter(|sub| reach.has(sub.commitment)) {
             if !matches_program_filter(&acct.data, &sub.filter) {
                 continue;
@@ -3175,11 +3187,10 @@ fn collect_account_deliveries(
             let Some(client) = inner.clients.get(&sub.client_id) else {
                 continue;
             };
-            let idx = encoding_idx(sub.filter.encoding);
-            let result_str = cached_prog_result[idx].get_or_insert_with(|| {
+            let form = sub.filter.form;
+            let result_str = in_form(&mut results, form, || {
                 let pk_str = pubkey_b58.get_or_insert_with(|| encode_pubkey(&acct.pubkey));
-                let val = cached_acct_val[idx]
-                    .get_or_insert_with(|| format_account_value(acct, sub.filter.encoding, db));
+                let val = in_form(&mut values, form, || format_account_value(acct, form, db));
                 json!({
                     "context": { "slot": acct.slot },
                     "value": {
@@ -3786,7 +3797,7 @@ mod tests {
                 c1,
                 prog,
                 ProgramSubFilter {
-                    encoding: AccountEncoding::Base64,
+                    form: AccountEncoding::Base64.into(),
                     data_size: Some(16),
                     memcmp: vec![
                         MemcmpFilter {
@@ -3808,7 +3819,7 @@ mod tests {
                 c2,
                 prog,
                 ProgramSubFilter {
-                    encoding: AccountEncoding::Base64,
+                    form: AccountEncoding::Base64.into(),
                     data_size: None,
                     memcmp: vec![MemcmpFilter {
                         offset: usize::MAX,
@@ -3925,7 +3936,7 @@ mod tests {
                 c1,
                 prog1,
                 ProgramSubFilter {
-                    encoding: AccountEncoding::Base64,
+                    form: AccountEncoding::Base64.into(),
                     data_size: None,
                     memcmp: vec![],
                 },
@@ -3940,7 +3951,7 @@ mod tests {
                 c2,
                 prog2,
                 ProgramSubFilter {
-                    encoding: AccountEncoding::Base64,
+                    form: AccountEncoding::Base64.into(),
                     data_size: None,
                     memcmp: vec![],
                 },
@@ -4375,7 +4386,7 @@ mod tests {
                 c_proc,
                 watched_prog,
                 ProgramSubFilter {
-                    encoding: AccountEncoding::Base64,
+                    form: AccountEncoding::Base64.into(),
                     data_size: Some(4),
                     memcmp: Vec::new(),
                 },
@@ -4407,7 +4418,7 @@ mod tests {
                 c_conf,
                 watched_prog,
                 ProgramSubFilter {
-                    encoding: AccountEncoding::Base64,
+                    form: AccountEncoding::Base64.into(),
                     data_size: Some(4),
                     memcmp: Vec::new(),
                 },
