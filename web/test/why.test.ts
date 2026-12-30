@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CLOSED, why } from "../src/lib/why.ts";
+import { CLOSED, reason, refuser, why } from "../src/lib/why.ts";
 
 // What the chain says about a swap that failed, in words.
 
 const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const PUMP_SWAP = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
 const BLOOD = "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm";
+const ORCA = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+const SYSTEM = "11111111111111111111111111111111";
 const refused = (program: string, code: number) => ({
   err: { InstructionError: [3, { Custom: code }] },
   logs: [`Program ${program} invoke [1]`, `Program ${program} failed: custom program error: 0x${code.toString(16)}`],
@@ -33,21 +35,39 @@ test("without the logs the list of programs says whose number it is", () => {
   const { err } = refused("", 6040);
   assert.notEqual(why({ err }, [BLOOD, BLOOD, BLOOD, PUMP]), MOVED);
   assert.equal(why({ err }, [BLOOD, BLOOD, BLOOD, PUMP_SWAP]), MOVED);
-  // Nobody knows: the likelier one.
-  assert.equal(why({ err }), MOVED);
+});
+
+test("a number is told only in the words of the program that gave it", () => {
+  const { err } = refused("", 6004);
+  assert.equal(why({ err }, [SYSTEM, SYSTEM, SYSTEM, PUMP_SWAP]), MOVED);
+  const plain = "The chain refused it with the number 6004. Try again.";
+  assert.equal(why({ err }), plain, "nobody says whose number it is");
+  assert.equal(why({ err }, [PUMP_SWAP]), plain, "nobody knows what is called at that place");
+  assert.equal(why({ err }, [PUMP_SWAP, PUMP_SWAP, PUMP_SWAP, ORCA]), plain);
+  assert.equal(why(refused(ORCA, 6004), [PUMP_SWAP, PUMP_SWAP, PUMP_SWAP, PUMP_SWAP]), plain);
+  assert.deepEqual([reason({ err }, [ORCA, ORCA, ORCA, ORCA]), refuser({ err }, [SYSTEM, SYSTEM, SYSTEM, ORCA]), refuser({ err })], [null, ORCA, undefined]);
+  // One within the other: the inner one has refused, and the outer one only hands its number on.
+  const { logs } = refused(ORCA, 6004);
+  assert.equal(why({ err, logs: [`Program ${PUMP_SWAP} invoke [1]`, ...logs, `Program ${PUMP_SWAP} failed: custom program error: 0x1774`] }), plain);
+  assert.equal(why({ err: { InstructionError: [0, { Custom: 11 }] } }, [BLOOD]), MOVED);
 });
 
 test("too little in the wallet, however it is said", () => {
   assert.equal(why({ err: { InstructionError: [2, { Custom: 1 }] }, logs: ["Transfer: insufficient lamports 5000, need 500000000"] }), POOR);
   assert.equal(why({ message: "Attempt to debit an account but found no record of a prior credit." }), POOR);
   assert.equal(why({ err: { InsufficientFundsForRent: { account_index: 0 } } }), POOR);
+  // The number of SOL and of the tokens, alone or handed on by who called them.
+  const err = { InstructionError: [0, { Custom: 1 }] };
+  for (const program of [SYSTEM, PUMP, PUMP_SWAP]) assert.equal(why({ err }, [program]), POOR);
+  assert.notEqual(why({ err }, [BLOOD]), POOR, "our pools mean something else by it");
+  assert.notEqual(why({ err }, [ORCA]), POOR);
 });
 
 test("everything else", () => {
   assert.equal(why({ message: "Blockhash not found" }), "It took too long to sign. Try again.");
   assert.equal(why({ err: "ProgramAccountNotFound" }), CLOSED);
-  assert.equal(why(refused(PUMP, 6999)), "The chain refused it. Try again.");
-  assert.equal(why(null), "The chain refused it. Try again.");
+  assert.equal(why(refused(PUMP, 6999)), "The chain refused it with the number 6999. Try again.");
+  for (const nothing of [null, {}, { err: "Unknown", logs: null }]) assert.equal(why(nothing), "The chain refused it. Try again.");
 });
 
 test("nobody is sent to a name that the page does not use", () => {

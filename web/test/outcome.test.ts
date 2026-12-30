@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { mock, test } from "node:test";
-import { Keypair, type Transaction } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, VersionedTransaction } from "@solana/web3.js";
 import type { Deal } from "../src/components/screener/quick-buy-notice.ts";
 import type { Stage } from "../src/lib/carry.ts";
 import type { Quote } from "../src/lib/quote.ts";
@@ -11,12 +11,29 @@ import { draw } from "./draw.ts";
 import { mute, type Page, site } from "./site.ts";
 
 const SLOT = 487_865_398;
+const [AMM, POOL, ORCA] = ["PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm", "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA", "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"];
+/** A number of the pools of pump.fun, from the fourth of the programs that a transaction calls. */
 const REFUSED = { InstructionError: [3, { Custom: 6004 }] };
 const MOVED = "The price moved. Try again or allow more slippage.";
 
 const key = () => Keypair.generate().publicKey.toBase58();
 const [mine, theirs] = [Keypair.generate(), Keypair.generate()];
 const [me, them] = [mine.publicKey.toBase58(), theirs.publicKey.toBase58()];
+
+/** The bytes of a transaction whose fourth instruction calls this program. */
+function calls(program: string): string {
+  const nothing = SystemProgram.transfer({ fromPubkey: mine.publicKey, toPubkey: mine.publicKey, lamports: 0 });
+  const transaction = new Transaction({ feePayer: mine.publicKey, blockhash: key(), lastValidBlockHeight: 1 }).add(nothing, nothing, nothing, new TransactionInstruction({ programId: new PublicKey(program), keys: [] }));
+  transaction.sign(mine);
+  return transaction.serialize().toString("base64");
+}
+/** Our own pools say no to a transaction that calls them, because the price has moved. */
+function no(asked: string): Response {
+  const [bytes] = JSON.parse(asked) as [string];
+  const { message } = VersionedTransaction.deserialize(Buffer.from(bytes, "base64"));
+  const at = message.compiledInstructions.findIndex(({ programIdIndex }) => message.staticAccountKeys[programIdIndex].toBase58() === AMM);
+  return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32_002, message: "It would fail.", data: { err: { InstructionError: [at, { Custom: 11 }] }, logs: [] } } });
+}
 
 // ---------------------------------------------------------------- the node, and the browser
 
@@ -40,7 +57,7 @@ const take = (): void => {
 
 const { load, open } = site({
   "/send": (body) => script.send?.(body) ?? (take(), {}),
-  "rpc sendTransaction": () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32_002, message: "It would fail.", data: { err: REFUSED, logs: [] } } }),
+  "rpc sendTransaction": no,
   "/state/jito/transactions": () => (take(), { ok: true, signature: "of-jito", bundleId: "b".repeat(64) }),
   "/sent/*": () => (script.send ? NONE() : at() < 600 ? { leaders: 1, state: "waiting" } : { leaders: 1, state: "read", slot: SLOT, ms: 612 }),
   "/market/explorer/tx/*": () => script.engine?.(at()) ?? NONE(),
@@ -144,7 +161,7 @@ const heard = { tx: { slot: SLOT, ok: true, units: 0 } };
 const ranWell = { tx: { slot: SLOT, ok: true, units: 61_204 } };
 const undecided = { slot: SLOT, execVerified: false, status: "unknown" };
 const wentWell = { slot: SLOT, execVerified: true, status: "ok", err: null };
-const failed = { slot: SLOT, execVerified: true, status: "failed", err: REFUSED };
+const failed = { slot: SLOT, execVerified: true, status: "failed", err: REFUSED, rawBase64: calls(POOL) };
 const inBlock = (stages: Stage[]) => stages.filter((stage) => stage.at === "sending" && stage.journey.slot === SLOT);
 
 for (const what of Object.keys(SIGNED)) {
@@ -253,10 +270,14 @@ test("/api/tx says that something went through or failed only when the engine ra
   assert.deepEqual(await ask(null, undecided, false), ["unknown", SLOT, "blood-node"]);
   assert.deepEqual(await ask({ tx: { ...ranWell.tx, sure: false } }, { ...wentWell, execVerified: false }), ["unknown", SLOT, "blood-node"]);
   assert.deepEqual(await ask(ranWell, undecided), ["done", SLOT, "blood-svm"]);
-  assert.deepEqual(await ask({ tx: { ...ranWell.tx, ok: false, err: REFUSED } }, null), ["failed", SLOT, MOVED]);
+  assert.deepEqual(await ask({ tx: { ...ranWell.tx, ok: false, err: REFUSED } }, { ...undecided, rawBase64: calls(POOL) }), ["failed", SLOT, MOVED]);
   assert.deepEqual(await ask(null, wentWell), ["done", SLOT, "blood-state"]);
   // What the validators recorded counts before what we have reckoned.
   assert.deepEqual(await ask(ranWell, failed), ["failed", SLOT, MOVED]);
+  // The number of another program is not told in the words of pump.fun, nor one that nobody says the program of.
+  const number = "The chain refused it with the number 6004. Try again.";
+  for (const rawBase64 of [calls(ORCA), "bm8=", undefined]) assert.deepEqual(await ask(null, { ...failed, rawBase64 }), ["failed", SLOT, number]);
+  assert.deepEqual(await ask(null, { ...failed, rawBase64: calls(AMM), err: { InstructionError: [3, { Custom: 11 }] } }), ["failed", SLOT, MOVED]);
 });
 
 test("a transaction that somebody may have is looked for, whatever became of the answer", async () => {

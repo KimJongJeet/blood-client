@@ -2,6 +2,10 @@ import { FAULTS } from "./curve.ts";
 
 // Turns what the chain says about a transaction that failed into a sentence.
 
+/** Those of SOL and of the tokens, which all others call. */
+const SYSTEM = "11111111111111111111111111111111";
+const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const PROGRAM = "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm";
 /** Pump.fun's two programs: the one with the curves, and PumpSwap with the pools behind them. */
 const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
@@ -27,8 +31,12 @@ const HALTED = "Pump.fun has stopped its trades for now. Try again later.";
 const SHUT = "This pool does not trade right now. Try again later.";
 const EMPTY = "There is not enough in your wallet for this, fees included.";
 
+/** An account with too little in it, in the numbers of SOL and of the tokens. Whoever calls them fails with the same number. */
+const INSIDE = { 1: EMPTY };
+
 /** What the curves refuse with. */
 const ON_CURVE: Record<number, string> = {
+  ...INSIDE,
   6002: MOVED,
   6003: MOVED,
   6005: SOLD_OUT,
@@ -47,6 +55,7 @@ const ON_CURVE: Record<number, string> = {
 
 /** What the pools refuse with. The same numbers, but other reasons. */
 const IN_POOL: Record<number, string> = {
+  ...INSIDE,
   6001: SMALL,
   6002: SMALL,
   6004: MOVED,
@@ -64,30 +73,60 @@ const IN_POOL: Record<number, string> = {
  *  brings all accounts it needs lacks one (3005, 6023, 6024) only if the price has gone where nobody expected it. */
 const IN_VENUE: Record<string, Record<number, string>> = {
   [RAYDIUM]: { 22: SHUT, 29: SMALL, 30: MOVED, 36: FEWER, 38: EMPTY, 40: EMPTY },
-  [CPMM]: { 3012: EMPTY, 6000: SHUT, 6005: MOVED, 6006: SMALL, 6012: FEWER },
-  [CLMM]: { 3012: EMPTY, 6000: SHUT, 6016: FEWER, 6018: MOVED, 6020: SMALL, 6022: SMALL, 6023: MOVED, 6024: MOVED, 6035: FEWER, 6036: FEWER },
-  [DAMM]: { 3012: EMPTY, 6002: MOVED, 6003: SHUT, 6006: SMALL, 6015: FEWER, 6023: FEWER, 6069: SMALL, 6075: SHUT },
-  [DLMM]: { 3005: MOVED, 3012: EMPTY, 6003: MOVED, 6012: FEWER, 6037: FEWER, 6038: FEWER, 6039: SMALL, 6042: SHUT, 6112: SMALL },
-  [LAUNCHLAB]: { 3012: EMPTY, 6000: SHUT, 6001: MOVED, 6002: SMALL, 6003: SOLD_OUT, 6004: FEWER, 6005: MOVED },
-  [METEORA_DBC]: { 3012: EMPTY, 6001: SHUT, 6002: MOVED, 6003: SMALL, 6004: FEWER, 6005: SOLD_OUT, 6009: MOVED },
+  [CPMM]: { ...INSIDE, 3012: EMPTY, 6000: SHUT, 6005: MOVED, 6006: SMALL, 6012: FEWER },
+  [CLMM]: { ...INSIDE, 3012: EMPTY, 6000: SHUT, 6016: FEWER, 6018: MOVED, 6020: SMALL, 6022: SMALL, 6023: MOVED, 6024: MOVED, 6035: FEWER, 6036: FEWER },
+  [DAMM]: { ...INSIDE, 3012: EMPTY, 6002: MOVED, 6003: SHUT, 6006: SMALL, 6015: FEWER, 6023: FEWER, 6069: SMALL, 6075: SHUT },
+  [DLMM]: { ...INSIDE, 3005: MOVED, 3012: EMPTY, 6003: MOVED, 6012: FEWER, 6037: FEWER, 6038: FEWER, 6039: SMALL, 6042: SHUT, 6112: SMALL },
+  [LAUNCHLAB]: { ...INSIDE, 3012: EMPTY, 6000: SHUT, 6001: MOVED, 6002: SMALL, 6003: SOLD_OUT, 6004: FEWER, 6005: MOVED },
+  [METEORA_DBC]: { ...INSIDE, 3012: EMPTY, 6001: SHUT, 6002: MOVED, 6003: SMALL, 6004: FEWER, 6005: SOLD_OUT, 6009: MOVED },
 };
 
-/** For when nobody says whose number it is. Where both have one, the likelier reason of the two. */
-const EITHER: Record<number, string> = { ...IN_POOL, ...ON_CURVE, 6040: MOVED };
+/** The numbers of everybody we have words for. Any other program may mean anything by the same ones. */
+const WORDS: Record<string, Record<number, string>> = {
+  ...IN_VENUE,
+  [PROGRAM]: FAULTS,
+  [PUMP]: ON_CURVE,
+  [PUMP_SWAP]: IN_POOL,
+  ...Object.fromEntries([SYSTEM, TOKEN, TOKEN_2022].map((program) => [program, INSIDE])),
+};
 
-/** `programs` are those the transaction calls, in order, to know whose number a refusal is. */
-export function why(data: unknown, programs?: string[]): string {
-  const { err, logs = [], message = "" } = (data ?? {}) as { err?: unknown; logs?: string[]; message?: string };
+/** What went wrong, as the chain says it, with the programs that the transaction calls, in its order. */
+interface Refusal {
+  err?: unknown;
+  logs?: string[] | null;
+  message?: string;
+}
+
+/** Everything that was said, the place in the transaction where it failed, and the number that the program gave there. */
+function read(data: unknown): { all: string; at?: number; number?: number } {
+  const { err, logs, message = "" } = (data ?? {}) as Refusal;
   const all = `${JSON.stringify(err ?? "")}\n${message}\n${(logs ?? []).join("\n")}`;
   const [, at, number] = /"InstructionError":\[(\d+),\{"Custom":(\d+)\}/.exec(all) ?? [];
-  const code = Number(number);
-  const by = (program: string) => all.includes(`Program ${program} failed: custom program error`) || (number !== undefined && programs?.[Number(at)] === program);
-  // A token program that refuses inside a call gives its own number: 1 is an account with too little in it.
+  return number === undefined ? { all } : { all, at: Number(at), number: Number(number) };
+}
+
+/**
+ * Whose number it is. The first program that fails is the one that refused, and those that called it fail with it. Without the
+ * logs it is the one that the transaction calls at that place, as far as anybody can tell. Undefined if nobody says it.
+ */
+export function refuser(data: unknown, programs: readonly string[] = []): string | undefined {
+  const { all, at } = read(data);
+  return /Program (\w{32,44}) failed/.exec(all)?.[1] ?? (at === undefined ? undefined : programs[at] || undefined);
+}
+
+/** Why it failed. Null if there are no words for it. */
+export function reason(data: unknown, programs?: readonly string[]): string | null {
+  const { all, number } = read(data);
   if (POOR.test(all)) return EMPTY;
-  const venue = Object.keys(IN_VENUE).find(by);
-  const said = (by(PROGRAM) ? FAULTS : by(PUMP) ? ON_CURVE : by(PUMP_SWAP) ? IN_POOL : venue ? IN_VENUE[venue] : EITHER)[code];
+  const said = number === undefined ? undefined : WORDS[refuser(data, programs) ?? ""]?.[number];
   if (said) return said;
   if (/BlockhashNotFound|Blockhash not found|block height exceeded/i.test(all)) return "It took too long to sign. Try again.";
   if (/ProgramAccountNotFound|InvalidProgramForExecution|program that does not exist/i.test(all)) return CLOSED;
-  return "The chain refused it. Try again.";
+  return null;
+}
+
+/** The same for whoever has signed it. A number without words is told as what it is. */
+export function why(data: unknown, programs?: readonly string[]): string {
+  const { number } = read(data);
+  return reason(data, programs) ?? (number === undefined ? "The chain refused it. Try again." : `The chain refused it with the number ${number}. Try again.`);
 }

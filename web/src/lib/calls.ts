@@ -3,7 +3,7 @@
 import { type ExplorerTxDetailData, programLabel } from "./explorer-read";
 import { short } from "./format";
 import { type Run, runOf } from "./machine";
-import { why } from "./why";
+import { reason, refuser } from "./why";
 
 /** `asked` is the name of the instruction as the program has it, `did` the same in words. `units` is all that the call used, the
  *  calls it made itself included; null when nobody knows. */
@@ -125,22 +125,14 @@ export function same(run: { ok?: unknown; err?: unknown; units_consumed?: unknow
   return chain.units === null ? !chain.ok : Math.abs(units - chain.units) <= Math.max(chain.units * 0.005, 5);
 }
 
-const NOBODY_KNOWS = why({});
-
-/** Whose refusals `why` knows by their numbers. Another program may mean anything by the same number. */
-const KNOWN = /^(pump\.fun|PumpSwap|Blood AMM|Raydium (AMM v4|CPMM|CLMM|LaunchLab)|Meteora (DAMM v2|DLMM|DBC))$/;
-
-/** Why a transaction failed, in a sentence. `why` speaks to the one who traded, with what to do next. Here it may be anybody's,
- *  so it only says what happened. */
+/** Why a transaction failed, in a sentence. `reason` speaks to the one who traded, with what to do next. Here it may be
+ *  anybody's, so it only says what happened. */
 export function reasonOf(err: unknown, logs: string[] = [], programs: string[] = []): string | null {
-  const at = record(err).InstructionError;
-  // The first that fails is the one that refused, and those that called it fail with it.
-  const who = logs.map((line) => /^Program (\w{32,44}) failed/.exec(line)?.[1]).find(Boolean) ?? (Array.isArray(at) ? programs[Number(at[0])] : undefined);
-  const said = why({ err, logs }, programs);
-  if (said.includes("your wallet")) return "There was not enough in the wallet.";
-  const name = who === undefined ? null : named(who);
-  if (said === NOBODY_KNOWS || (name && !KNOWN.test(name))) return name && `${name} refused it.`;
-  return `${said.split(". ")[0].replace(/\.$/, "")}.`;
+  const said = reason({ err, logs }, programs);
+  if (said?.includes("your wallet")) return "There was not enough in the wallet.";
+  if (said) return `${said.split(". ")[0].replace(/\.$/, "")}.`;
+  const who = refuser({ err, logs }, programs);
+  return who === undefined ? null : `${named(who)} refused it.`;
 }
 
 /** What the explorer keeps as text. */
