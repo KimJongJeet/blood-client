@@ -130,9 +130,16 @@ priv struct JitNonStackStub {
 }
 
 /// Compiles a validated, lowered `Program` into native x86_64 W^X machine code.
-@overflow(wrap)
 pub fn Jit.compile(program: Program) -> Jit needs { JitOs, std.Unsafe } fails { JitError } {
+    Jit.compile_deep(program, FRAMES)?
+}
+
+/// `Jit.compile` for a host with a lower limit than Solana's 64 calls inside each other: the call that makes them
+/// `deepest` is one too many.
+@overflow(wrap)
+pub fn Jit.compile_deep(program: Program, deepest: u64) -> Jit needs { JitOs, std.Unsafe } fails { JitError } {
     if !std.os.linux() && !std.os.macos() { fail JitError.UnsupportedArch }
+    if deepest > FRAMES { fail JitError.TooManyFrames }
     let text: [u64] = program.text.view_of()
     let total_words = text.len()
     if total_words < 2 { fail JitError.EmptyCode }
@@ -615,21 +622,28 @@ pub fn Jit.compile(program: Program) -> Jit needs { JitOs, std.Unsafe } fails { 
             CALL => {
                 let target = w >> 32
                 let ret_pc = cur_pc + 1
-                jit_emit_push_frame(mut b, ret_pc, mut pc_patches)
-                let je_deep = b.jcc_rel32(X64_CC_E)
-                fault_stubs.push(JitFaultStub { patch_off: je_deep, next_pc: ret_pc, refund: 0, fault_code: JIT_FAULT_TOO_DEEP, pc_in_rax: false })
+                jit_emit_push_frame(mut b, ret_pc, deepest, mut pc_patches)
+                let jae_deep = b.jcc_rel32(X64_CC_AE)
+                fault_stubs.push(JitFaultStub { patch_off: jae_deep, next_pc: ret_pc, refund: 0, fault_code: JIT_FAULT_TOO_DEEP, pc_in_rax: false })
                 if program.frame != 0 {
                     b.add_r64_imm32(X64_RBP, program.frame.to_i32())
                 }
-                let p = b.jmp_rel32()
-                pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+                if target < n_words {
+                    let p = b.jmp_rel32()
+                    pc_patches.push(JitPcPatch { patch_off: p, target_pc: target })
+                } else {
+                    // Our own loader refuses such a program. A host with its own (`jit_host.blood`) may not.
+                    b.mov_r64_imm(X64_RAX, target)
+                    let p = b.jmp_rel32()
+                    fault_stubs.push(JitFaultStub { patch_off: p, next_pc: 0, refund: 0, fault_code: JIT_FAULT_CALL_OUTSIDE, pc_in_rax: true })
+                }
             }
             CALLX => {
                 // Exact LiteSVM 1.6.5 ordering: push frame & check TooDeep BEFORE validating target address.
                 let ret_pc = cur_pc + 1
-                jit_emit_push_frame(mut b, ret_pc, mut pc_patches)
-                let je_deep = b.jcc_rel32(X64_CC_E)
-                fault_stubs.push(JitFaultStub { patch_off: je_deep, next_pc: ret_pc, refund: 0, fault_code: JIT_FAULT_TOO_DEEP, pc_in_rax: false })
+                jit_emit_push_frame(mut b, ret_pc, deepest, mut pc_patches)
+                let jae_deep = b.jcc_rel32(X64_CC_AE)
+                fault_stubs.push(JitFaultStub { patch_off: jae_deep, next_pc: ret_pc, refund: 0, fault_code: JIT_FAULT_TOO_DEEP, pc_in_rax: false })
                 if program.frame != 0 {
                     b.add_r64_imm32(X64_RBP, program.frame.to_i32())
                 }
@@ -877,8 +891,8 @@ pub fn Jit.free(mut j: Jit) needs { JitOs } { j.mem.free() }
 /// Returns the emitted native x86_64 code size in bytes.
 pub fn Jit.code_size(j: Jit) -> u64 { j.mem.code_len }
 
-/// Emits caller-frame push for `CALL` / `CALLX`, leaving `cmp call_depth, 64` flags set.
-priv fn jit_emit_push_frame(mut b: X64Buf, ret_pc: u64, mut pc_patches: Vec<JitPcPatch>) {
+/// Emits caller-frame push for `CALL` / `CALLX`, leaving `cmp call_depth, deepest` flags set.
+priv fn jit_emit_push_frame(mut b: X64Buf, ret_pc: u64, deepest: u64, mut pc_patches: Vec<JitPcPatch>) {
     b.load_u64(X64_RAX, X64_RDI, JIT_OFF_CALL_DEPTH)
     b.mov_r64_r64(X64_RDX, X64_RAX)
     b.shl_r64_imm8(X64_RDX, 6)
@@ -896,7 +910,7 @@ priv fn jit_emit_push_frame(mut b: X64Buf, ret_pc: u64, mut pc_patches: Vec<JitP
     b.store_u64(X64_RDX, 48, X64_RCX)
     b.add_r64_imm32(X64_RAX, 1)
     b.store_u64(X64_RDI, JIT_OFF_CALL_DEPTH, X64_RAX)
-    b.cmp_r64_imm32(X64_RAX, FRAMES.to_i32())
+    b.cmp_r64_imm32(X64_RAX, deepest.to_i32())
 }
 
 /// Maps a conditional jump opcode to its x86_64 condition code.
@@ -1019,15 +1033,43 @@ priv fn jit_emit_mem(
 
 // ---- Runtime Execution Driver (`Jit.run`) ----
 
+/// The next `count` instructions of `words` from `from` on as machine code of their own, for the end of a run that
+/// has units left, but not enough for the block it is in. That block has more than `count` instructions from there
+/// on, so its last one is not among these, and none of them leads anywhere but to the next. Behind the last of
+/// them the machine code asks for one more unit, and there is none.
+priv fn jit_piece(words: [u64], from: u64, count: u64) -> Jit needs { JitOs, std.Unsafe } fails { JitError } {
+    let text: Vec<u64> = Vec.with_capacity<u64>(2 * count + 1)
+    let at = from
+    for _ in 0u64..count {
+        let w = words[at]
+        text.push(w)
+        at += 1
+        if w.to_u8() == LDDW {
+            text.push(words[at])
+            at += 1
+        }
+    }
+    text.push(BEHIND.to_u64())
+    Jit.compile(Program { version: 3, text: move text, entry: 0, text_at: 0, frame: 0, data: [], data_at: 0 })?
+}
+
 /// Runs `m` using the compiled native x86_64 code in `jit`, preserving 100% bit-for-bit parity with
 /// `Machine.run`. Re-enters native code automatically after `PURE` syscalls and slow-path memory misses.
+pub fn Jit.run(jit: Jit, mut m: Machine, program: Program) -> Stop needs { JitOs, std.Unsafe } {
+    let handed: u64 = 0
+    jit.run_counted(mut m, program, mut handed)
+}
+
+/// `Jit.run`, which adds one to `handed` if `Machine.run` had to end what the machine code began. That happens only
+/// when the system has no memory for a piece of code (`jit_piece`).
 @overflow(wrap)
-pub fn Jit.run(jit: Jit, mut m: Machine, program: Program) -> Stop needs { JitOs } {
+pub fn Jit.run_counted(jit: Jit, mut m: Machine, program: Program, mut handed: u64) -> Stop needs { JitOs, std.Unsafe } {
     if m.units == 0 {
         return .Fault { why: .OutOfUnits, inside: false }
     }
     if m.place >= jit.pc_off.len() {
-        return m.run(program)
+        // Only a program that already ended this way stands there.
+        return .Fault { why: .CallOutside, inside: false }
     }
 
     let ctx = JitCtx.zero()
@@ -1087,6 +1129,29 @@ pub fn Jit.run(jit: Jit, mut m: Machine, program: Program) -> Stop needs { JitOs
             mut m.input,
             program.data.view_of(),
         ).to_i32()
+
+        if kind == JIT_EXIT_OOB && ctx.units != 0 {
+            let from = ctx.pc
+            let piece = try { jit_piece(program.text.view_of(), from, ctx.units)? } catch {
+                _ => {
+                    jit_sync_all(mut m, ctx)
+                    handed += 1
+                    return m.run(program)
+                }
+            }
+            ctx.entry_addr = piece.mem.base + piece.pc_off[0]
+            kind = jit_enter_native(
+                piece.mem,
+                mut ctx,
+                mut m.stack,
+                mut m.heap,
+                mut m.input,
+                program.data.view_of(),
+            ).to_i32()
+            piece.free()
+            // The piece counts its places from its own beginning.
+            ctx.pc += from
+        }
 
         if kind == JIT_EXIT_DONE {
             jit_sync_all(mut m, ctx)
@@ -1155,10 +1220,8 @@ pub fn Jit.run(jit: Jit, mut m: Machine, program: Program) -> Stop needs { JitOs
         }
 
         if kind == JIT_EXIT_OOB {
-            // Fewer than `bb_len` CUs remain: hand off the exact remaining partial block to `Machine.run`
-            // for 100% bit-for-bit per-instruction OOB/fault parity.
             jit_sync_all(mut m, ctx)
-            return m.run(program)
+            return .Fault { why: .OutOfUnits, inside: false }
         }
 
         // `JIT_EXIT_FAULT`

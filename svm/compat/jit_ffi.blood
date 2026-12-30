@@ -1,0 +1,41 @@
+/// The JIT of `svm/jit_host.blood` for a host in another language: three functions without a state of their own. A
+/// result of 0 means that the library itself failed; `blood_last_trap_msg` says why.
+namespace blood_svm
+
+/// 1 if `image` and `words` are ready to run, 2 if the program breaks a rule, 3 if the system has no memory.
+@export("blood_jit_compile")
+pub fn blood_jit_compile(
+    text: [u8],
+    functions: [u64],
+    syscalls: [u32],
+    spec: svm.JitSpec,
+    mut words: [u64],
+    mut image: svm.JitImage,
+) -> i32 {
+    provide { std.Unsafe } {
+        provide { svm.JitOs } {
+            svm.jit_host_compile(text, functions, syscalls, spec, mut words, mut image)
+        }
+    }
+}
+
+/// Why the machine code stopped: 1 the program is through, 3 a system call of the host, 4 no units left, 5 an access
+/// to memory outside of the windows, 6 a fault, 7 no memory from the system.
+@export("blood_jit_run")
+pub fn blood_jit_run(image: svm.JitImage, words: [u64], mut ctx: svm.JitCtx) -> i32 {
+    provide { std.Unsafe } {
+        provide { svm.JitOs } {
+            svm.jit_host_run(image, words, mut ctx)
+        }
+    }
+}
+
+/// 0 if the pages of the machine code went back to the system.
+@export("blood_jit_free")
+pub fn blood_jit_free(image: svm.JitImage) -> i32 {
+    provide { std.Unsafe } {
+        provide { svm.JitOs } {
+            svm.jit_host_free(image)
+        }
+    }
+}

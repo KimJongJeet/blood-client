@@ -18,6 +18,8 @@ pub enum JitError {
     MprotectFailed
     EmptyCode
     UnsupportedArch
+    /// A limit of calls inside each other that `JitCtx.call_stack` has no room for.
+    TooManyFrames
 }
 
 /// ABI-stable context block passed in `RDI` to compiled sBPF native code.
@@ -131,6 +133,8 @@ pub extern service JitOs {
         @ptr mut input: [u8],
         @ptr rodata: [u8],
     ) -> u64
+    /// The same entry for a host that has the addresses of its memory instead of slices (`jit_host.blood`).
+    @indirect fn enter_host(fp: u64, mut ctx: JitCtx, stack: u64, heap: u64, input: u64, rodata: u64) -> u64
 }
 
 /// Owned W^X executable mapping holding compiled machine code and its read-only PC dispatch table.

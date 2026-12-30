@@ -82,12 +82,16 @@ PY
 
 cp "$HERE/package.blood" "$WS/compat/package.blood"
 cp "$HERE/compat_ffi.blood" "$WS/compat/compat_ffi.blood"
+cp "$HERE/jit_ffi.blood" "$WS/compat/jit_ffi.blood"
 if [[ -f "$SVM_DIR/package.lock" ]]; then
     cp "$SVM_DIR/package.lock" "$WS/package.lock"
 fi
 
 echo "==> Building libblood_svm.so + blood_svm.h (release cdylib)..."
 (
+    # The packages of package.lock, for a machine that does not have them yet.
+    cd "$WS"
+    blood pkg fetch
     cd "$WS/compat"
     blood build blood_svm --release --emit cdylib \
         --emit-header "$OUT_DIR/blood_svm.h" \
@@ -100,8 +104,8 @@ gcc -O2 -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L \
 
 echo "==> Built artifacts:"
 ls -lh "$OUT_DIR/libblood_svm.so" "$OUT_DIR/blood_svm.h" "$OUT_DIR/test_dlopen"
-echo "==> Exported sol_compat symbols:"
-nm -D "$OUT_DIR/libblood_svm.so" | grep ' T sol_compat_' || true
+echo "==> Exported symbols:"
+nm -D "$OUT_DIR/libblood_svm.so" | grep -E ' T (sol_compat|blood_jit)_' || true
 
 if [[ "$RUN_TEST" -eq 1 ]]; then
     echo "==> Running C dlopen verification & benchmark..."
