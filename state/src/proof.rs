@@ -11,6 +11,7 @@
 
 use crate::db::StateDb;
 use crate::manifest::EpochBlsSet;
+use crate::schedule::SolanaEpochSchedule;
 use crate::types::{
     encode_pubkey, encode_signature, AddrSigEntry, StoredAccount, StoredBlock, StoredTx,
 };
@@ -18,6 +19,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Explicit Tier-1 proof label for independently verifiable L1 block/blockhash/tx proofs.
@@ -2016,13 +2018,7 @@ pub fn build_tier1_block_proof_json_with_shreds(
     if let Some(sc) = shred_count_unverified {
         unverified.insert("shredCount".to_string(), json!(sc));
     }
-    if let Some(ep) = epoch_bls {
-        unverified.insert("epoch".to_string(), json!(ep.epoch));
-        unverified.insert(
-            "epochValidatorSetRoot".to_string(),
-            json!(encode_pubkey(&ep.epoch_validator_set_root)),
-        );
-    }
+    note_epoch(&mut unverified, epoch_bls, record.slot);
 
     let mut obj = serde_json::Map::new();
     obj.insert("proofVersion".to_string(), json!(PROOF_VERSION_V2));
@@ -2345,13 +2341,7 @@ pub fn build_tier2_account_proof_json(
     if let Some(cs) = closed_at_slot {
         unverified.insert("closedAtSlot".to_string(), json!(cs));
     }
-    if let Some(ep) = epoch_bls {
-        unverified.insert("epoch".to_string(), json!(ep.epoch));
-        unverified.insert(
-            "epochValidatorSetRoot".to_string(),
-            json!(encode_pubkey(&ep.epoch_validator_set_root)),
-        );
-    }
+    note_epoch(&mut unverified, epoch_bls, slot);
 
     // Serialize `rentEpoch` as a canonical decimal string when > JS `Number.MAX_SAFE_INTEGER`
     // (such as Solana's rent-exempt `u64::MAX = 18446744073709551615`) so browser/Node JSON.parse
@@ -2397,83 +2387,210 @@ pub fn build_tier2_account_proof_json(
     })
 }
 
-/// Builds the `/v1/proof/epoch` & `blood_getEpochValidators` JSON payload.
+/// Says beside a proof which epoch `slot` is in, if `set` is the one of that epoch: the schedule may
+/// already hold the next one, or still the last.
+fn note_epoch(unverified: &mut serde_json::Map<String, Value>, set: Option<&EpochBlsSet>, slot: u64) {
+    let epoch = SolanaEpochSchedule::default().get_epoch(slot);
+    let Some(set) = set.filter(|set| set.epoch == epoch) else {
+        return;
+    };
+    unverified.insert("epoch".to_string(), json!(epoch));
+    unverified.insert(
+        "epochValidatorSetRoot".to_string(),
+        json!(encode_pubkey(&set.epoch_validator_set_root)),
+    );
+}
+
+/// The validators of one epoch with the stake that counts in it.
+///
+/// The stakes are the ones that the bank of a snapshot has frozen for the epoch. The leader schedule is
+/// made of them as well, so the leader of every slot of the epoch is in this list.
+#[derive(Debug, Clone)]
+pub struct EpochValidators {
+    /// `(vote, node, stake)` in the order of SIMD-0357: the highest stake first, then the higher vote key.
+    pub stakes: Vec<([u8; 32], [u8; 32], u64)>,
+    /// Those of them that have a BLS key, if somebody has read the keys.
+    pub bls: Option<EpochBlsSet>,
+}
+
+impl EpochValidators {
+    /// `None` if no snapshot has brought the stakes of `epoch`. `active` is the set that the schedule holds.
+    pub fn read(
+        db: &StateDb,
+        epoch: u64,
+        active: Option<EpochBlsSet>,
+    ) -> anyhow::Result<Option<Self>> {
+        let mut stakes = db.get_epoch_vote_stakes(epoch)?.unwrap_or_default();
+        stakes.retain(|(_, _, stake)| *stake > 0);
+        if stakes.is_empty() {
+            return Ok(None);
+        }
+        stakes.sort_unstable_by(|a, b| (b.2, b.0).cmp(&(a.2, a.0)));
+
+        // A set can also be made of stakes that were only estimated. Its order is the same as here.
+        let is_made_of_these = |set: &EpochBlsSet| {
+            let mut rest = stakes.iter();
+            set.validators
+                .iter()
+                .all(|v| rest.any(|row| *row == (v.vote_pubkey, v.node_pubkey, v.stake)))
+        };
+        let bls = active
+            .into_iter()
+            .chain(db.get_epoch_bls_validators(epoch)?)
+            .find(|set| set.epoch == epoch && is_made_of_these(set));
+        Ok(Some(Self { stakes, bls }))
+    }
+
+    pub fn total_stake(&self) -> u64 {
+        self.stakes.iter().map(|(_, _, stake)| stake).sum()
+    }
+
+    /// How much of the stake has a BLS key, in basis points.
+    pub fn bls_stake_bps(&self) -> Option<u64> {
+        let part = u128::from(self.bls.as_ref()?.bls_stake);
+        Some((part * 10_000 / u128::from(self.total_stake())) as u64)
+    }
+
+    /// The root of the set of BLS keys. Without a single key there is none.
+    pub fn bls_root(&self) -> Option<[u8; 32]> {
+        let set = self.bls.as_ref().filter(|set| !set.validators.is_empty())?;
+        Some(set.epoch_validator_set_root)
+    }
+}
+
+/// Builds the `/v1/proof/epoch` & `blood_getEpochValidators` JSON payload. What is not known is `null`.
 pub fn build_epoch_validators_json(
     db: &StateDb,
     signer: &ProofSigner,
-    epoch_bls: Option<&EpochBlsSet>,
+    epoch: Option<u64>,
+    known: Option<&EpochValidators>,
     limit: Option<usize>,
 ) -> Value {
-    let max_validators = limit.unwrap_or(500).clamp(1, 5_000);
-    match epoch_bls {
-        Some(set) => {
-            let bls_stake_bps = if set.total_stake > 0 {
-                (((set.bls_stake as u128) * 10_000) / (set.total_stake as u128)) as u64
-            } else {
-                0
-            };
-            let validators: Vec<Value> = set
-                .validators
-                .iter()
-                .take(max_validators)
-                .enumerate()
-                .map(|(rank, v)| {
-                    json!({
-                        "rank": rank,
-                        "votePubkey": encode_pubkey(&v.vote_pubkey),
-                        "nodePubkey": encode_pubkey(&v.node_pubkey),
-                        "stake": v.stake,
-                        "blsPubkeyHex": encode_hex(&v.bls_pubkey),
-                        "blsPubkeyBase58": bs58::encode(&v.bls_pubkey).into_string(),
-                    })
-                })
-                .collect();
+    let bls = known.and_then(|known| known.bls.as_ref());
+    let keys: HashMap<&[u8; 32], (usize, &[u8; 48])> = bls
+        .into_iter()
+        .flat_map(|set| set.validators.iter().enumerate())
+        .map(|(rank, v)| (&v.vote_pubkey, (rank, &v.bls_pubkey)))
+        .collect();
+    let validators: Vec<Value> = known
+        .into_iter()
+        .flat_map(|known| known.stakes.iter().enumerate())
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|(rank, (vote, node, stake))| {
+            let mut row = json!({
+                "rank": rank,
+                "votePubkey": encode_pubkey(vote),
+                "nodePubkey": encode_pubkey(node),
+                "stake": stake,
+            });
+            if let Some((bls_rank, key)) = keys.get(vote) {
+                row["blsRank"] = json!(bls_rank);
+                row["blsPubkeyHex"] = json!(encode_hex(&key[..]));
+                row["blsPubkeyBase58"] = json!(bs58::encode(key).into_string());
+            }
+            row
+        })
+        .collect();
+    let root = known.and_then(EpochValidators::bls_root);
 
-            json!({
-                "ok": true,
-                "epoch": set.epoch,
-                "epochValidatorSetRoot": encode_pubkey(&set.epoch_validator_set_root),
-                "epochValidatorSetRootHex": encode_hex(&set.epoch_validator_set_root),
-                "totalStakeLamports": set.total_stake,
-                "blsStakeLamports": set.bls_stake,
-                "blsStakeCoverageBps": bls_stake_bps,
-                "totalValidators": set.total_validators,
-                "blsValidatorCount": set.validators.len(),
-                "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
-                "attestationPubkey": signer.pubkey_base58(),
-                "attestationAlgorithm": "Ed25519",
-                "proofsStoredCount": db.proofs_count(),
-                "latestProofSlot": db.latest_proof_slot(),
-                "maxStoredProofSlots": crate::db::MAX_STORED_PROOF_SLOTS,
-                "validators": validators,
-            })
-        }
-        None => json!({
-            "ok": true,
-            "epoch": 0,
-            "epochValidatorSetRoot": Value::Null,
-            "epochValidatorSetRootHex": Value::Null,
-            "totalStakeLamports": 0,
-            "blsStakeLamports": 0,
-            "blsStakeCoverageBps": 0,
-            "totalValidators": 0,
-            "blsValidatorCount": 0,
-            "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
-            "attestationPubkey": signer.pubkey_base58(),
-            "attestationAlgorithm": "Ed25519",
-            "proofsStoredCount": db.proofs_count(),
-            "latestProofSlot": db.latest_proof_slot(),
-            "maxStoredProofSlots": crate::db::MAX_STORED_PROOF_SLOTS,
-            "validators": [],
-        }),
-    }
+    json!({
+        "ok": true,
+        "epoch": epoch,
+        "epochValidatorSetRoot": root.map(|root| encode_pubkey(&root)),
+        "epochValidatorSetRootHex": root.map(|root| encode_hex(&root)),
+        "totalStakeLamports": known.map(EpochValidators::total_stake),
+        "blsStakeLamports": bls.map(|set| set.bls_stake),
+        "blsStakeCoverageBps": known.and_then(EpochValidators::bls_stake_bps),
+        "totalValidators": known.map(|known| known.stakes.len()),
+        "blsValidatorCount": bls.map(|set| set.validators.len()),
+        "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
+        "attestationPubkey": signer.pubkey_base58(),
+        "attestationAlgorithm": "Ed25519",
+        "proofsStoredCount": db.proofs_count(),
+        "latestProofSlot": db.latest_proof_slot(),
+        "maxStoredProofSlots": crate::db::MAX_STORED_PROOF_SLOTS,
+        "validators": validators,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
     use crate::types::SYSTEM_PROGRAM_ID;
     use tempfile::tempdir;
+
+    #[test]
+    fn the_keys_of_an_epoch_count_only_with_the_frozen_stakes() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 16).unwrap();
+        let entry = |n: u8, stake: u64, key: Option<u8>| VoteAccountStake {
+            vote_pubkey: [n; 32],
+            node_pubkey: [n + 100; 32],
+            stake,
+            bls_pubkey: key.map(|key| [key; 48]),
+        };
+        let entries = [
+            entry(1, 50, Some(11)),
+            entry(2, 300, None),
+            entry(3, 50, Some(13)),
+            entry(4, 0, Some(14)),
+        ];
+        let stakes: Vec<_> = entries
+            .iter()
+            .map(|e| (e.vote_pubkey, e.node_pubkey, e.stake))
+            .collect();
+        let set = collect_epoch_bls_validators(1129, &entries);
+        assert!(EpochValidators::read(&db, 1129, Some(set.clone())).unwrap().is_none());
+
+        db.put_epoch_vote_stakes(1129, &stakes).unwrap();
+        let known = EpochValidators::read(&db, 1129, Some(set.clone())).unwrap().unwrap();
+        assert_eq!(known.stakes, [stakes[1], stakes[2], stakes[0]]);
+        assert_eq!((known.total_stake(), known.bls_stake_bps()), (400, Some(2_500)));
+        assert_eq!(known.bls_root(), Some(set.epoch_validator_set_root));
+
+        // The set of another epoch, and one whose stakes are the lamports of the vote accounts.
+        let guessed = [entry(1, 27_074_400, Some(11)), entry(3, 27_074_400, Some(13))];
+        for other in [
+            collect_epoch_bls_validators(1130, &entries),
+            collect_epoch_bls_validators(1129, &guessed),
+        ] {
+            let known = EpochValidators::read(&db, 1129, Some(other.clone())).unwrap().unwrap();
+            assert_eq!((known.stakes.len(), known.bls_stake_bps(), known.bls), (3, None, None));
+            // The stored one is used then.
+            db.put_epoch_bls_set(1129, &set).unwrap();
+            let known = EpochValidators::read(&db, 1129, Some(other)).unwrap().unwrap();
+            assert_eq!(known.bls.as_ref(), Some(&set));
+            db.put_epoch_bls_set(1129, &collect_epoch_bls_validators(1129, &guessed)).unwrap();
+        }
+
+        // Nobody has a key: a set is known, but there is nothing to make a root of.
+        let bare = collect_epoch_bls_validators(1129, &[entry(1, 50, None), entry(2, 300, None)]);
+        let known = EpochValidators::read(&db, 1129, Some(bare)).unwrap().unwrap();
+        assert_eq!((known.bls_root(), known.bls_stake_bps()), (None, Some(0)));
+    }
+
+    #[test]
+    fn a_proof_names_the_epoch_of_its_own_slot_or_none() {
+        let entry = VoteAccountStake {
+            vote_pubkey: [1; 32],
+            node_pubkey: [2; 32],
+            stake: 5,
+            bls_pubkey: Some([3; 48]),
+        };
+        let set = collect_epoch_bls_validators(1129, &[entry]);
+        for (slot, noted) in [
+            (1129 * 432_000 - 1, false),
+            (1129 * 432_000, true),
+            (1130 * 432_000 - 1, true),
+            (1130 * 432_000, false),
+        ] {
+            let mut unverified = serde_json::Map::new();
+            note_epoch(&mut unverified, Some(&set), slot);
+            let epoch = unverified.get("epoch").and_then(Value::as_u64);
+            assert_eq!(epoch, noted.then_some(1129), "slot {slot}");
+        }
+    }
 
     #[test]
     fn sha256_matches_nist_test_vectors() {

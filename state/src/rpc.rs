@@ -14,8 +14,8 @@ use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
 use crate::manifest::decode_bank_inflation_json;
 use crate::proof::{
     build_epoch_validators_json, build_tier1_block_proof_json, build_tier2_account_proof_json,
-    build_unanchored_block_fallback_json, decode_hex, ProofSigner, L1_BOUNDARY_NOTE,
-    PROOF_TIER_ATTESTATION, PROOF_TIER_L1, PROOF_TIER_ZK,
+    build_unanchored_block_fallback_json, decode_hex, EpochValidators, ProofSigner,
+    L1_BOUNDARY_NOTE, PROOF_TIER_ATTESTATION, PROOF_TIER_L1, PROOF_TIER_ZK,
 };
 use crate::schedule::{
     aggregate_vote_stakes, compute_epoch_leader_schedule_with_first_slot,
@@ -8734,6 +8734,10 @@ impl RpcEngine {
             };
         }
 
+        if matches!(resolved_type.as_str(), "epoch" | "validators") {
+            return self.answer_epoch_validators(id, epoch_opt, limit_opt).await;
+        }
+
         let db = Arc::clone(&self.db);
         let signer = Arc::clone(&self.proof_signer);
         let zk = self.zk_watcher();
@@ -8817,24 +8821,6 @@ impl RpcEngine {
                         None => Ok(Value::Null),
                     }
                 }
-                "epoch" | "validators" => {
-                    let bls = match epoch_opt {
-                        Some(ep) => {
-                            if active_bls.as_ref().is_some_and(|s| s.epoch == ep) {
-                                active_bls
-                            } else {
-                                db.get_epoch_bls_validators(ep).ok().flatten()
-                            }
-                        }
-                        None => active_bls,
-                    };
-                    Ok(build_epoch_validators_json(
-                        &db,
-                        &signer,
-                        bls.as_ref(),
-                        limit_opt,
-                    ))
-                }
                 _ => Err((
                     ERR_INVALID_PARAMS,
                     "Unsupported proof type: use block, tx, account, compressedAccount, or epoch",
@@ -8850,6 +8836,44 @@ impl RpcEngine {
                 id,
                 ERR_INTERNAL_ERROR,
                 &format!("proof worker failed: {e}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    /// The validators of `epoch` (without it the one of the newest slot) and the key of our receipts.
+    pub(crate) async fn epoch_validators(
+        &self,
+        epoch: Option<u64>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Value> {
+        let db = Arc::clone(&self.db);
+        let signer = Arc::clone(&self.proof_signer);
+        let active_bls = self.schedule.active_bls_set();
+        let head = Some(self.head_slot_local()).filter(|slot| *slot > 0);
+        let epoch = epoch.or(head.map(|slot| self.schedule.epoch_schedule().get_epoch(slot)));
+        tokio::task::spawn_blocking(move || {
+            let known = match epoch {
+                Some(epoch) => EpochValidators::read(&db, epoch, active_bls)?,
+                None => None,
+            };
+            Ok(build_epoch_validators_json(&db, &signer, epoch, known.as_ref(), limit))
+        })
+        .await?
+    }
+
+    async fn answer_epoch_validators(
+        &self,
+        id: Value,
+        epoch: Option<u64>,
+        limit: Option<usize>,
+    ) -> DispatchOutcome {
+        match self.epoch_validators(epoch, limit).await {
+            Ok(val) => ok_outcome(id, val, "blood-state"),
+            Err(err) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("epoch validators failed: {err:#}"),
                 "blood-state",
             ),
         }
@@ -8881,38 +8905,7 @@ impl RpcEngine {
             }
         }
 
-        let db = Arc::clone(&self.db);
-        let signer = Arc::clone(&self.proof_signer);
-        let active_bls = self.schedule.active_bls_set();
-        let current_epoch = self
-            .schedule
-            .epoch_schedule()
-            .get_epoch(self.head_slot_local());
-
-        match tokio::task::spawn_blocking(move || {
-            let bls = match epoch_opt {
-                Some(ep) => {
-                    if active_bls.as_ref().is_some_and(|s| s.epoch == ep) {
-                        active_bls
-                    } else {
-                        db.get_epoch_bls_validators(ep).ok().flatten()
-                    }
-                }
-                None => active_bls
-                    .or_else(|| db.get_epoch_bls_validators(current_epoch).ok().flatten()),
-            };
-            build_epoch_validators_json(&db, &signer, bls.as_ref(), limit_opt)
-        })
-        .await
-        {
-            Ok(val) => ok_outcome(id, val, "blood-state"),
-            Err(e) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("epoch validator worker failed: {e}"),
-                "blood-state",
-            ),
-        }
+        self.answer_epoch_validators(id, epoch_opt, limit_opt).await
     }
 
     async fn rpc_get_compressed_account(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -14826,9 +14819,11 @@ mod tests {
         let schedule = Arc::new(ScheduleManager::new());
         let zk = Arc::new(ZkWatcher::new());
 
-        // Populate Epoch BLS validator set in ScheduleManager.
+        // The stakes of the first epoch as a snapshot has frozen them, and the BLS key of the only validator.
+        db.put_epoch_vote_stakes(0, &[([0xA1u8; 32], [0xB1u8; 32], 50_000_000_000)])
+            .unwrap();
         let bls_set = collect_epoch_bls_validators(
-            900,
+            0,
             &[VoteAccountStake {
                 vote_pubkey: [0xA1u8; 32],
                 node_pubkey: [0xB1u8; 32],
@@ -14990,24 +14985,21 @@ mod tests {
             true
         );
 
-        // 3. `blood_getEpochValidators` returns SIMD-0357 validator set + attestation pubkey!
-        let req_ep = Bytes::from(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "blood_getEpochValidators",
-                "params": []
-            }))
-            .unwrap(),
-        );
-        let (_, _, body_ep) =
-            read_response_json(engine.handle_post(&HeaderMap::new(), req_ep).await).await;
-        assert_eq!(body_ep["result"]["epoch"], 900u64);
-        assert_eq!(body_ep["result"]["blsValidatorCount"], 1u64);
-        assert_eq!(
-            body_ep["result"]["attestationPubkey"],
-            engine.proof_signer().pubkey_base58()
-        );
+        // 3. `blood_getEpochValidators` and the epoch proof are the same answer.
+        for (method, params) in [
+            ("blood_getEpochValidators", json!([])),
+            ("blood_getEpochValidators", json!([0])),
+            ("blood_getEpochValidators", json!([{ "epoch": 0 }])),
+            ("blood_getProof", json!([{ "type": "epoch" }])),
+            ("blood_getProof", json!([{ "epoch": 0 }])),
+        ] {
+            let answer = engine.call(method, params).await.unwrap();
+            assert_eq!(answer["epoch"], 0);
+            assert_eq!(answer["totalValidators"], 1);
+            assert_eq!(answer["blsValidatorCount"], 1);
+            assert_eq!(answer["validators"][0]["nodePubkey"], encode_pubkey(&[0xB1; 32]));
+            assert_eq!(answer["attestationPubkey"], engine.proof_signer().pubkey_base58());
+        }
 
         // 4. `blood_getProof` for tx & account
         let req_p = Bytes::from(

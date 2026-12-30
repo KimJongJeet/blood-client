@@ -5,8 +5,8 @@ use crate::jito::{
     JITO_TIP_ACCOUNTS,
 };
 use crate::proof::{
-    build_epoch_validators_json, build_tier1_block_proof_json,
-    build_unanchored_block_fallback_json, encode_hex, PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
+    build_tier1_block_proof_json, build_unanchored_block_fallback_json, encode_hex,
+    EpochValidators, PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
 };
 use crate::rpc::exact::{self, NotExact, ReadAt};
 use crate::rpc::{
@@ -1966,59 +1966,28 @@ async fn handle_v1_alpenglow(State(state): State<Arc<AppState>>) -> Response {
     let head = head_slot(&state.db);
     let current_epoch = state.schedule.epoch_schedule().get_epoch(head);
     let active_bls = state.schedule.active_bls_set();
-    let db_clone = Arc::clone(&state.db);
-    let bls_set = match active_bls {
-        Some(set) => Some(set),
-        None => tokio::task::spawn_blocking(move || {
-            db_clone.get_epoch_bls_validators(current_epoch).ok().flatten()
-        })
-        .await
-        .ok()
-        .flatten(),
-    };
+    let db = Arc::clone(&state.db);
+    let known = tokio::task::spawn_blocking(move || {
+        EpochValidators::read(&db, current_epoch, active_bls).ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    let bls = known.as_ref().and_then(|known| known.bls.as_ref());
+    let root = known.as_ref().and_then(EpochValidators::bls_root);
     let push_stats = state.schedule.bls_push_stats();
-
-    let (
-        epoch,
-        root_b58,
-        root_hex,
-        total_validators,
-        bls_validator_count,
-        total_stake,
-        bls_stake,
-        bls_coverage_bps,
-    ) = match bls_set {
-        Some(ref set) => {
-            let bps = if set.total_stake > 0 {
-                (((set.bls_stake as u128) * 10_000) / (set.total_stake as u128)) as u64
-            } else {
-                0
-            };
-            (
-                set.epoch,
-                Some(encode_pubkey(&set.epoch_validator_set_root)),
-                Some(encode_hex(&set.epoch_validator_set_root)),
-                set.total_validators,
-                set.validators.len(),
-                set.total_stake,
-                set.bls_stake,
-                bps,
-            )
-        }
-        None => (current_epoch, None, None, 0, 0, 0, 0, 0),
-    };
 
     let payload = serde_json::json!({
         "ok": true,
         "slot": head,
-        "epoch": epoch,
-        "epochValidatorSetRoot": root_b58,
-        "epochValidatorSetRootHex": root_hex,
-        "totalValidators": total_validators,
-        "blsValidatorCount": bls_validator_count,
-        "totalStakeLamports": total_stake,
-        "blsStakeLamports": bls_stake,
-        "blsStakeCoverageBps": bls_coverage_bps,
+        "epoch": current_epoch,
+        "epochValidatorSetRoot": root.map(|root| encode_pubkey(&root)),
+        "epochValidatorSetRootHex": root.map(|root| encode_hex(&root)),
+        "totalValidators": known.as_ref().map(|known| known.stakes.len()),
+        "blsValidatorCount": bls.map(|set| set.validators.len()),
+        "totalStakeLamports": known.as_ref().map(EpochValidators::total_stake),
+        "blsStakeLamports": bls.map(|set| set.bls_stake),
+        "blsStakeCoverageBps": known.as_ref().and_then(EpochValidators::bls_stake_bps),
         "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
         "attestationPubkey": state.rpc.proof_signer().pubkey_base58(),
         "bblsPush": {
@@ -2157,44 +2126,24 @@ async fn handle_v1_bankhash(State(state): State<Arc<AppState>>) -> Response {
     )
 }
 
-/// `GET /v1/proof/epoch` (& `/state/v1/proof/epoch`) — SIMD-0357 epoch BLS validator set & attestation key.
+/// `GET /v1/proof/epoch` (& `/state/v1/proof/epoch`) — every validator of an epoch with its stake and node
+/// identity, to pin the leader of a block proof with, and the key that signs our receipts.
 async fn handle_v1_proof_epoch(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ProofEpochQuery>,
 ) -> Response {
-    let db = Arc::clone(&state.db);
-    let signer = Arc::clone(state.rpc.proof_signer());
-    let active_bls = state.schedule.active_bls_set();
-    let cur_epoch = state.schedule.epoch_schedule().get_epoch(head_slot(&db));
-    let requested_epoch = q.epoch;
-    let limit = q.limit;
-
-    match tokio::task::spawn_blocking(move || {
-        let bls = match requested_epoch {
-            Some(ep) => {
-                if active_bls.as_ref().is_some_and(|s| s.epoch == ep) {
-                    active_bls
-                } else {
-                    db.get_epoch_bls_validators(ep).ok().flatten()
-                }
-            }
-            None => active_bls.or_else(|| db.get_epoch_bls_validators(cur_epoch).ok().flatten()),
-        };
-        build_epoch_validators_json(&db, &signer, bls.as_ref(), limit)
-    })
-    .await
-    {
+    match state.rpc.epoch_validators(q.epoch, q.limit).await {
         Ok(val) => cors_json_response(
             StatusCode::OK,
             "public, max-age=5, stale-while-revalidate=30",
             None,
             val.to_string(),
         ),
-        Err(e) => cors_json_response(
+        Err(err) => cors_json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "no-store",
             None,
-            serde_json::json!({ "ok": false, "error": format!("proof epoch task error: {e}") })
+            serde_json::json!({ "ok": false, "error": format!("epoch validators failed: {err:#}") })
                 .to_string(),
         ),
     }
@@ -6688,8 +6637,19 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
         let schedule = Arc::new(ScheduleManager::new());
 
+        // Slot 900,001 is in epoch 2. More validators than any default number of rows.
+        let mut stakes = vec![
+            ([0xA1u8; 32], [0xB1u8; 32], 80_000_000_000),
+            ([0xA2u8; 32], [0xB2u8; 32], 19_999_999_401),
+        ];
+        stakes.extend((1..600u16).map(|n| {
+            let mut key = [0xA3u8; 32];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            (key, sha256(&key), 1)
+        }));
+        db.put_epoch_vote_stakes(2, &stakes).unwrap();
         let bls_set = collect_epoch_bls_validators(
-            901,
+            2,
             &[
                 VoteAccountStake {
                     vote_pubkey: [0xA1u8; 32],
@@ -6700,7 +6660,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                 VoteAccountStake {
                     vote_pubkey: [0xA2u8; 32],
                     node_pubkey: [0xB2u8; 32],
-                    stake: 20_000_000_000,
+                    stake: 19_999_999_401,
                     bls_pubkey: None,
                 },
             ],
@@ -6874,7 +6834,9 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             assert_eq!(r.headers().get("access-control-allow-origin").unwrap(), "*");
             let j: Value = r.json().await.unwrap();
             assert_eq!(j["ok"], true);
-            assert_eq!(j["epoch"], 901u64);
+            assert_eq!(j["epoch"], 2);
+            assert_eq!(j["totalValidators"], 601);
+            assert_eq!(j["totalStakeLamports"], 100_000_000_000u64);
             assert_eq!(j["blsValidatorCount"], 1u64);
             assert_eq!(j["blsStakeCoverageBps"], 8000u64);
             assert_eq!(j["nodeReachable"], true);
@@ -6901,8 +6863,35 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             .unwrap();
         assert_eq!(r_ep.status(), StatusCode::OK);
         let j_ep: Value = r_ep.json().await.unwrap();
-        assert_eq!(j_ep["epoch"], 901u64);
+        assert_eq!(j_ep["epoch"], 2);
+        assert_eq!(j_ep["totalValidators"], 601);
+        assert_eq!(j_ep["totalStakeLamports"], 100_000_000_000u64);
+        assert_eq!(j_ep["blsStakeCoverageBps"], 8_000);
         assert_eq!(j_ep["attestationPubkey"], rpc.proof_signer().pubkey_base58());
+        let rows = j_ep["validators"].as_array().unwrap();
+        assert_eq!(rows.len(), 601);
+        assert_eq!(rows[0]["nodePubkey"], encode_pubkey(&[0xB1; 32]));
+        assert_eq!((&rows[0]["blsRank"], &rows[1]["blsRank"]), (&serde_json::json!(0), &Value::Null));
+        assert!(stakes.iter().all(|(vote, node, stake)| rows.iter().any(|row| {
+            row["votePubkey"] == encode_pubkey(vote)
+                && row["nodePubkey"] == encode_pubkey(node)
+                && row["stake"] == *stake
+        })));
+
+        // An epoch that no snapshot has brought: its own number, and nothing that looks like a count.
+        let other: Value = client
+            .get(format!("{base}/v1/proof/epoch?epoch=3"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!((&other["epoch"], &other["validators"]), (&serde_json::json!(3), &serde_json::json!([])));
+        for name in ["totalValidators", "totalStakeLamports", "blsValidatorCount", "epochValidatorSetRoot"] {
+            assert!(other[name].is_null(), "{name}");
+        }
+        assert_eq!(other["attestationPubkey"], rpc.proof_signer().pubkey_base58());
 
         // 4. /v1/proof/block/:slot
         let r_blk = client

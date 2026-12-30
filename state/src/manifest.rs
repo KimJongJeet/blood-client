@@ -2193,6 +2193,42 @@ mod tests {
         assert_eq!(parse_accounts_lthash_tail(&[1u8; 1_000]), None);
     }
 
+    /// What `/v1/proof/epoch` shows is what the bank of the snapshot has frozen.
+    #[test]
+    fn the_validators_of_an_epoch_come_out_of_the_manifest_with_their_keys() {
+        let mut specs = build_five_epoch_specs();
+        specs.truncate(1);
+        specs[0].epoch = 1129;
+        let mut map = encode_epoch_stakes_map(&specs);
+        let vote = pk(0xA1, 2);
+        let data = map.windows(32).position(|w| w == vote).unwrap() + 56;
+        map[data + 144] = 1;
+        map[data + 145..data + 193].copy_from_slice(&[0xB7; 48]);
+        let mut manifest = make_deterministic_noise(127, 0xCAFE_BABE);
+        manifest.extend_from_slice(&map);
+        manifest.extend_from_slice(&[0; 34]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::StateDb::open(dir.path(), 16).unwrap();
+        crate::snapshot::persist_manifest(&db, 487_728_100, &manifest).unwrap();
+
+        let known = crate::proof::EpochValidators::read(&db, 1129, None).unwrap().unwrap();
+        let staked = |votes: &[SyntheticVoteEntry]| -> Vec<_> {
+            let mut rows: Vec<_> = votes
+                .iter()
+                .filter(|v| v.stake > 0)
+                .map(|v| (v.vote_pubkey, v.node_pubkey, v.stake))
+                .collect();
+            rows.sort_unstable_by_key(|(vote, _, stake)| std::cmp::Reverse((*stake, *vote)));
+            rows
+        };
+        assert_eq!(known.stakes, staked(&specs[0].votes));
+        let keys = known.bls.unwrap().validators;
+        assert_eq!(keys.len(), 1);
+        assert_eq!((keys[0].vote_pubkey, keys[0].bls_pubkey), (vote, [0xB7; 48]));
+        assert!(crate::proof::EpochValidators::read(&db, 1130, None).unwrap().is_none());
+    }
+
     #[test]
     fn accounts_lthash_identity_checksum_matches_official_blake3_and_none_prefix_tail() {
         // Official BLAKE3-256 of 2,048 zero bytes (SIMD-0215 LtHash::identity().checksum()):

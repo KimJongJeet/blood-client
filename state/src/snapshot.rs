@@ -19,8 +19,9 @@ use crate::appendvec::{
 };
 use crate::db::StateDb;
 use crate::manifest::{
-    encode_bank_inflation_json, extract_manifest_bytes_from_tar, parse_manifest_bank_header,
-    parse_manifest_epoch_stakes, ManifestBankHeader, ManifestEpochStakes, MAX_MANIFEST_BYTES,
+    collect_epoch_bls_validators, encode_bank_inflation_json, extract_manifest_bytes_from_tar,
+    parse_manifest_bank_header, parse_manifest_epoch_stakes, ManifestBankHeader,
+    ManifestEpochStakes, MAX_MANIFEST_BYTES,
 };
 use crate::types::{SnapshotProgress, StoredAccount};
 use self::fetch::{Growth, GrowingFile, Offer};
@@ -1725,6 +1726,11 @@ pub(crate) fn persist_manifest(db: &StateDb, slot: u64, manifest: &[u8]) -> Resu
                 if !ep.node_stakes.is_empty() {
                     db.put_epoch_stakes(ep.epoch, &ep.node_stakes)
                         .context("failed persisting manifest node stakes")?;
+                }
+                if !ep.vote_account_stakes.is_empty() {
+                    let bls = collect_epoch_bls_validators(ep.epoch, &ep.vote_account_stakes);
+                    db.put_epoch_bls_validators(ep.epoch, &bls)
+                        .context("failed persisting manifest BLS keys")?;
                 }
                 if !ep.vote_stakes.is_empty() || !ep.node_stakes.is_empty() {
                     persisted_epochs.push(ep.epoch);
