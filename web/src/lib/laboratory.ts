@@ -59,6 +59,9 @@ export class Laboratory implements Show {
   private told = true;
   private clock = 0;
 
+  /** With `aside` the great window is only behind the vessels, and the wall beside it is free for words. */
+  constructor(private readonly aside = false) {}
+
   private glasses: Glass[] = [];
   private veins: [x: number, y: number][][] = [];
   private bench = 0;
@@ -90,8 +93,9 @@ export class Laboratory implements Show {
     const { bench } = this;
 
     // The great window, and the night behind it.
-    const middle = Math.round(right / 2);
-    const half = Math.round(Math.min(right / 2 - 13, 76, (bench - room.top) * 0.62));
+    const left = this.aside ? room.left - 2 : 0;
+    const middle = Math.round((left + right) / 2);
+    const half = Math.round(Math.min((right - left) / 2 - 13, 76, (bench - room.top) * 0.62));
     const reach = half * 1.22;
     const spring = Math.round(room.top + (phone ? 6 : 8) + half * 1.2);
     this.out = (x, y) => (y >= spring ? Math.abs(x - middle) - half : Math.max(Math.hypot(x - middle - reach + half, y - spring), Math.hypot(x - middle + reach - half, y - spring)) - reach);

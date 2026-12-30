@@ -1,16 +1,15 @@
 import { ArrowLeft, ArrowRight, Hash } from "@phosphor-icons/react/dist/ssr";
 import Link from "next/link";
-import { Banner } from "@/components/Banner";
-import { ART } from "@/lib/docs/art";
 import { beside, type Chapter as About, chapterOf, hrefOf, type PartOf, type Slug } from "@/lib/docs/chapters";
 import { OnThisPage } from "./OnThisPage";
+import { Top } from "./Top";
 
-/** A chapter with its banner, its headings on the right, and the ways on at its foot. */
+/** A chapter with its picture, its headings on the right, and the ways on at its foot. */
 export function Chapter({ slug, children }: { slug: Slug; children: React.ReactNode }) {
   const chapter = chapterOf(slug)!;
   return (
     <main>
-      <Banner title={chapter.title} lead={chapter.lead} cells={ART[slug]()} />
+      <Top slug={slug} title={chapter.title} lead={chapter.lead} />
       <div className="mt-10 grid gap-x-11 xl:grid-cols-[minmax(0,1fr)_188px]">
         <article className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-14">
           {children}

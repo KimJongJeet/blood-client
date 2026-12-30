@@ -266,7 +266,7 @@ export const CHAPTERS = [
     group: "The AMM",
     name: "Swaps and fees",
     title: "Swaps and fees",
-    lead: "The fee comes off first, the rest moves along x · y = k. Three quarters of a fee stay with the shares, one quarter goes to the house.",
+    lead: "The fee comes off first, the rest moves along x\u00a0·\u00a0y\u00a0=\u00a0k. Three quarters of a fee stay with the shares, one quarter goes to the house.",
     files: ["amm/curve.blood", "amm/pool.blood"],
     parts: [
       ["curve", "One swap on the curve"],
@@ -334,6 +334,8 @@ export type Slug = (typeof CHAPTERS)[number]["slug"];
 export type PartOf<S extends Slug> = Extract<(typeof CHAPTERS)[number], { slug: S }>["parts"][number][0];
 
 export const hrefOf = (slug: string) => (slug ? `/docs/${slug}` : "/docs");
+/** A chapter's picture on its card. `scripts/docs-stills.mjs` paints them. */
+export const stillOf = (slug: string) => `/docs/${slug || "how-it-works"}.webp`;
 
 export const chapterOf = (slug: string): Chapter | undefined => CHAPTERS.find((chapter) => chapter.slug === slug);
 
