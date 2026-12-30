@@ -32,7 +32,7 @@ export const RACE_PROOF_FILENAME = "blood-ws-race-proof.png";
 export type RaceCompetitorPreset = "publicnode" | "solana" | "custom";
 export type RaceFilterKey = "pump" | "pumpswap" | "raydium" | "jupiter" | "all";
 export type RaceSide = "blood" | "competitor";
-export type BloodArrivalChannel = "logs" | "spec";
+export type BloodArrivalChannel = "logs" | "spec" | "block";
 
 export const RACE_COMPETITOR_PRESETS = {
   publicnode: {
@@ -252,55 +252,86 @@ export function validateCustomWssUrl(
   return { ok: true, url: parsed.href };
 }
 
+const CHANNELS: Readonly<Record<string, BloodArrivalChannel>> = {
+  logsNotification: "logs",
+  bloodSpecNotification: "spec",
+  specNotification: "spec",
+  blockNotification: "block",
+};
+
+function asList(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
 /**
- * Extracts a mainnet transaction signature and slot from Solana `logsNotification`
- * or Blood `bloodSpecNotification` / `specNotification` WebSocket JSON frames.
+ * Every transaction that a frame of either rail names: the one of a `logsNotification`, or all of a
+ * `blockNotification` and of the part of a block in a `bloodSpecNotification`.
  */
-export function extractWsTxArrival(rawMessage: string): ExtractedTxArrival | null {
+export function extractWsTxArrivals(rawMessage: string): ExtractedTxArrival[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawMessage);
   } catch {
-    return null;
+    return [];
   }
 
   const msg = asPlainObj(parsed);
-  if (!msg || typeof msg.method !== "string") return null;
+  const channel = typeof msg?.method === "string" ? CHANNELS[msg.method] : undefined;
+  const result = asPlainObj(asPlainObj(msg?.params)?.result);
+  if (!channel || !result) return [];
 
-  const isLogs = msg.method === "logsNotification";
-  const isSpec =
-    msg.method === "bloodSpecNotification" || msg.method === "specNotification";
-  if (!isLogs && !isSpec) return null;
-
-  const params = asPlainObj(msg.params);
-  const result = asPlainObj(params?.result);
-  if (!result) return null;
-
-  const context = asPlainObj(result.context);
   const value = asPlainObj(result.value);
-
-  const rawSig =
-    (typeof value?.signature === "string" && value.signature) ||
-    (typeof result.signature === "string" && result.signature) ||
-    "";
-  const signature = rawSig.trim();
-  if (!SIG_RE.test(signature)) return null;
-
-  const rawSlot = context?.slot ?? value?.slot ?? result.slot;
+  const rawSlot = asPlainObj(result.context)?.slot ?? value?.slot ?? result.slot;
   const slot =
     typeof rawSlot === "number" && Number.isFinite(rawSlot) && rawSlot > 0
       ? Math.floor(rawSlot)
       : null;
 
-  const errVal = value ? value.err : result.err;
-  const failed = errVal !== undefined && errVal !== null;
+  const holder = asPlainObj(value?.block) ?? value ?? result;
+  const named: { signature: unknown; err?: unknown }[] = [
+    ...asList(holder.signatures).map((signature) => ({ signature })),
+    ...[...asList(holder.transactions), ...asList(holder.txs)].map((item) => {
+      const tx = asPlainObj(item);
+      const signature = tx?.signature ?? asList(asPlainObj(tx?.transaction)?.signatures)[0];
+      return { signature, err: tx?.err ?? asPlainObj(tx?.meta)?.err };
+    }),
+  ];
+  if (named.length === 0) named.push({ signature: holder.signature, err: holder.err });
 
-  return {
-    signature,
-    slot,
-    channel: isSpec ? "spec" : "logs",
-    failed,
-  };
+  const arrivals: ExtractedTxArrival[] = [];
+  for (const { signature: raw, err } of named) {
+    const signature = typeof raw === "string" ? raw.trim() : "";
+    if (!SIG_RE.test(signature)) continue;
+    arrivals.push({ signature, slot, channel, failed: err !== undefined && err !== null });
+  }
+  return arrivals;
+}
+
+/**
+ * What the two rails ask for. Both want the logs. Blood is also asked for the signatures of a block as soon as
+ * the node has it, and for those of its parts before that if `early` is wanted.
+ */
+export function raceRequests(
+  programId: string | null,
+  early: boolean,
+): { blood: string[]; competitor: string[] } {
+  const ask = (id: number, method: string, params: unknown[]) =>
+    JSON.stringify({ jsonrpc: "2.0", id, method, params });
+  const filter = programId ? { mentions: [programId] } : "all";
+  const processed = { commitment: "processed" };
+  const logs = ask(1, "logsSubscribe", [filter, processed]);
+  const blocks = ask(3, "blockSubscribe", [
+    programId ? { mentionsAccountOrProgram: programId } : "all",
+    {
+      commitment: "confirmed",
+      encoding: "base64",
+      transactionDetails: "signatures",
+      showRewards: false,
+      maxSupportedTransactionVersion: 1,
+    },
+  ]);
+  const spec = early ? [ask(2, "bloodSpecSubscribe", [filter, processed])] : [];
+  return { blood: [logs, ...spec, blocks], competitor: [logs] };
 }
 
 /**
@@ -565,7 +596,7 @@ export function formatRaceProof(
   const stats = computeRaceStats(matches);
   const lines: string[] = [
     `Blood Client Pre-Block Time Machine: Blood Client WebSocket vs ${safeCompetitor}`,
-    `Filter: ${filterLabel} | Commitment: processed | Client-clock deltaMs = competitor - blood`,
+    `Filter: ${filterLabel} | Blood sends signatures, ${safeCompetitor} sends logs (processed) | Client-clock deltaMs = competitor - blood`,
   ];
 
   if (stats.matchedCount === 0) {
@@ -644,7 +675,9 @@ const COMPETITOR_TABS: readonly { key: RaceCompetitorPreset; label: string }[] =
 
 type RailStatus = "idle" | "connecting" | "subscribed" | "error" | "closed";
 
-const MAX_STORED_MATCHES = 200;
+const MAX_STORED_MATCHES = 2_000;
+/** Half a minute of the busiest program: the slower rail can be seconds behind. */
+const MAX_WAITING_SIGNATURES = 30_000;
 const OSCILLOSCOPE_WINDOW = 20;
 
 function safeHostFromUrl(rawUrl: string): string {
@@ -815,7 +848,7 @@ function renderRaceProofCanvas(opts: {
   ctx.font = `500 12px ${fonts.mono}`;
   ctx.fillStyle = PROOF_PALETTE.subtle;
   ctx.fillText(
-    `${formatUtcTimestamp(new Date())} · ${opts.specEnabled ? "logs + spec" : "logsSubscribe"} · processed`,
+    `${formatUtcTimestamp(new Date())} · ${opts.specEnabled ? "bloodSpecSubscribe" : "blockSubscribe"} vs logsSubscribe`,
     rightEdge,
     74,
   );
@@ -1053,7 +1086,8 @@ export function RaceClient() {
   const [competitorPreset, setCompetitorPreset] = useState<RaceCompetitorPreset>("publicnode");
   const [customWssUrl, setCustomWssUrl] = useState("");
   const [customTouched, setCustomTouched] = useState(false);
-  const [filterKey, setFilterKey] = useState<RaceFilterKey>("pump");
+  // Little traffic, so that the lead is that of the network and not that of the smaller stream.
+  const [filterKey, setFilterKey] = useState<RaceFilterKey>("raydium");
   const [useSpecSubscribe, setUseSpecSubscribe] = useState(true);
 
   const [racing, setRacing] = useState(false);
@@ -1078,7 +1112,10 @@ export function RaceClient() {
 
   const bloodWsRef = useRef<WebSocket | null>(null);
   const compWsRef = useRef<WebSocket | null>(null);
-  const joinerRef = useRef<SignatureJoiner>(createSignatureJoiner());
+  const joinerRef = useRef<SignatureJoiner>(
+    createSignatureJoiner({ maxPending: MAX_WAITING_SIGNATURES, maxMatchedMemory: MAX_WAITING_SIGNATURES }),
+  );
+  const freshMatchesRef = useRef<RaceMatch[]>([]);
   const sessionIdRef = useRef(0);
   const customInputRef = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -1179,6 +1216,7 @@ export function RaceClient() {
     sessionIdRef.current = sid;
 
     joinerRef.current.reset();
+    freshMatchesRef.current = [];
     setMatches([]);
     setBloodSeen(0);
     setCompSeen(0);
@@ -1193,21 +1231,7 @@ export function RaceClient() {
     setBloodStatus("connecting");
     setCompStatus("connecting");
 
-    const filterArg = activeFilter.programId
-      ? { mentions: [activeFilter.programId] }
-      : "all";
-    const logsSubscribePayload = JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "logsSubscribe",
-      params: [filterArg, { commitment: "processed" }],
-    });
-    const specSubscribePayload = JSON.stringify({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "bloodSpecSubscribe",
-      params: [filterArg, { commitment: "processed" }],
-    });
+    const requests = raceRequests(activeFilter.programId, useSpecSubscribe);
 
     const handleArrival = (side: RaceSide, rawData: string, arrivedMs: number) => {
       if (sessionIdRef.current !== sid) return;
@@ -1244,30 +1268,28 @@ export function RaceClient() {
         }
       }
 
-      const arrival = extractWsTxArrival(rawData);
-      if (!arrival) return;
+      const arrivals = extractWsTxArrivals(rawData);
+      if (arrivals.length === 0) return;
 
       if (side === "blood") setBloodStatus("subscribed");
       else setCompStatus("subscribed");
 
-      const matched = joinerRef.current.record(
-        side,
-        arrival.signature,
-        arrivedMs,
-        arrival.slot,
-        arrival.channel,
-      );
-      if (matched) {
-        setMatches((prev) => [matched, ...prev].slice(0, MAX_STORED_MATCHES));
+      for (const { signature, slot, channel } of arrivals) {
+        const matched = joinerRef.current.record(side, signature, arrivedMs, slot, channel);
+        if (matched) freshMatchesRef.current.push(matched);
       }
     };
 
-    // Periodically flush high-frequency unseen counters to React state without re-rendering per frame.
+    // Hundreds of frames a second come in: a render for each would hold up the next one and with it the clock.
     countFlushTimerRef.current = setInterval(() => {
       if (sessionIdRef.current !== sid) return;
       const counts = joinerRef.current.getCounts();
       setBloodSeen(counts.bloodSeen);
       setCompSeen(counts.competitorSeen);
+      const fresh = freshMatchesRef.current;
+      if (fresh.length === 0) return;
+      freshMatchesRef.current = [];
+      setMatches((prev) => [...fresh.reverse(), ...prev].slice(0, MAX_STORED_MATCHES));
     }, 350);
 
     // 1. Open Blood WebSocket directly from browser
@@ -1278,10 +1300,7 @@ export function RaceClient() {
       bws.onopen = () => {
         if (sessionIdRef.current !== sid) return;
         try {
-          bws.send(logsSubscribePayload);
-          if (useSpecSubscribe) {
-            bws.send(specSubscribePayload);
-          }
+          for (const request of requests.blood) bws.send(request);
         } catch {
           setBloodError("Failed to send subscribe frame");
           setBloodStatus("error");
@@ -1321,7 +1340,7 @@ export function RaceClient() {
       cws.onopen = () => {
         if (sessionIdRef.current !== sid) return;
         try {
-          cws.send(logsSubscribePayload);
+          for (const request of requests.competitor) cws.send(request);
         } catch {
           setCompError("Failed to send subscribe frame");
           setCompStatus("error");
@@ -1356,6 +1375,7 @@ export function RaceClient() {
 
   const handleReset = () => {
     joinerRef.current.reset();
+    freshMatchesRef.current = [];
     setMatches([]);
     setBloodSeen(0);
     setCompSeen(0);
@@ -1675,10 +1695,7 @@ export function RaceClient() {
             <div className="min-w-0 bg-ink px-3.5 py-2.5 font-mono text-[12px]">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-accent">Left Rail · Blood Client</span>
-                <span className="tabular-nums text-white/60">
-                  {count(bloodSeen)} seen
-                  {specSupported === true ? " · spec active" : ""}
-                </span>
+                <span className="tabular-nums text-white/60">{count(bloodSeen)} signatures</span>
               </div>
               <p className="mt-0.5 truncate text-bone">{BLOOD_RAIL_URL}</p>
               {bloodError && <p className="mt-0.5 truncate text-down">{bloodError}</p>}
@@ -1689,7 +1706,7 @@ export function RaceClient() {
                 <span className="font-semibold text-white/80">
                   Right Rail · {displayCompShort}
                 </span>
-                <span className="tabular-nums text-white/60">{count(compSeen)} seen</span>
+                <span className="tabular-nums text-white/60">{count(compSeen)} logs</span>
               </div>
               <p className="mt-0.5 truncate text-white/80">
                 {competitorPreset === "custom" && !customValidation.ok
@@ -1933,9 +1950,9 @@ export function RaceClient() {
                       <span className="text-white/55 sm:hidden">Blood</span>
                       <span className={bloodOffset === 0 ? "font-semibold text-up" : "text-bone"}>
                         {bloodOffset === 0
-                          ? row.bloodChannel === "spec"
-                            ? "0.0 ms · spec"
-                            : "0.0 ms"
+                          ? row.bloodChannel === "logs"
+                            ? "0.0 ms"
+                            : `0.0 ms · ${row.bloodChannel}`
                           : `+${bloodOffset.toFixed(1)} ms`}
                       </span>
                     </div>
@@ -1991,9 +2008,10 @@ export function RaceClient() {
             <span className="font-mono font-semibold text-white/75">Geography &amp; Fairness:</span>{" "}
             Blood ingests shreds in <span className="font-mono text-bone">EU Amsterdam</span>. Active
             EU slot leaders favor Blood, while US West or Tokyo leaders can narrow or flip individual
-            slots against regionally closer competitor edges. Both rails run directly from your
-            browser on identical <span className="font-mono text-white/75">processed</span>{" "}
-            subscriptions.
+            slots against regionally closer competitor edges. Blood sends the signatures of a block as
+            soon as our node has it, the other rail sends the logs of each transaction (
+            <span className="font-mono text-white/75">logsSubscribe</span>, processed). Logs are the larger
+            stream: on a busy program a part of the lead is their size.
           </p>
           <Link
             href="/shreds"

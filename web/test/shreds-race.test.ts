@@ -145,7 +145,7 @@ interface RaceMatch {
   competitorArrivedMs: number;
   deltaMs: number;
   winner: "blood" | "competitor" | "tie";
-  bloodChannel: "logs" | "spec";
+  bloodChannel: "logs" | "spec" | "block";
   matchedAt: number;
 }
 
@@ -160,12 +160,13 @@ interface RaceModule {
   validateCustomWssUrl: (
     raw: string,
   ) => { ok: true; url: string } | { ok: false; reason: string };
-  extractWsTxArrival: (rawMessage: string) => {
+  extractWsTxArrivals: (rawMessage: string) => {
     signature: string;
     slot: number | null;
-    channel: "logs" | "spec";
+    channel: "logs" | "spec" | "block";
     failed: boolean;
-  } | null;
+  }[];
+  raceRequests: (programId: string | null, early: boolean) => { blood: string[]; competitor: string[] };
   computePercentile: (values: readonly number[], percentile: number) => number | null;
   computeRaceStats: (matches: readonly RaceMatch[]) => {
     matchedCount: number;
@@ -188,7 +189,7 @@ interface RaceModule {
       signature: string,
       arrivedMs: number,
       slot?: number | null,
-      channel?: "logs" | "spec",
+      channel?: "logs" | "spec" | "block",
       nowWallMs?: number,
     ) => RaceMatch | null;
     getCounts: () => {
@@ -281,7 +282,7 @@ test("createSignatureJoiner computes exact deltaMs = competitorArrivedMs - blood
   });
 });
 
-test("extractWsTxArrival parses logsNotification and bloodSpecNotification frames and ignores non-tx notifications", () => {
+test("extractWsTxArrivals parses logsNotification and bloodSpecNotification frames and ignores non-tx notifications", () => {
   const logsFrame = JSON.stringify({
     jsonrpc: "2.0",
     method: "logsNotification",
@@ -297,12 +298,9 @@ test("extractWsTxArrival parses logsNotification and bloodSpecNotification frame
       },
     },
   });
-  assert.deepEqual(raceMod.extractWsTxArrival(logsFrame), {
-    signature: SIG_A,
-    slot: 350_200_100,
-    channel: "logs",
-    failed: false,
-  });
+  assert.deepEqual(raceMod.extractWsTxArrivals(logsFrame), [
+    { signature: SIG_A, slot: 350_200_100, channel: "logs", failed: false },
+  ]);
 
   const specFrame = JSON.stringify({
     jsonrpc: "2.0",
@@ -316,22 +314,49 @@ test("extractWsTxArrival parses logsNotification and bloodSpecNotification frame
       },
     },
   });
-  assert.deepEqual(raceMod.extractWsTxArrival(specFrame), {
-    signature: SIG_B,
-    slot: 350_200_101,
-    channel: "spec",
-    failed: true,
-  });
+  assert.deepEqual(raceMod.extractWsTxArrivals(specFrame), [
+    { signature: SIG_B, slot: 350_200_101, channel: "spec", failed: true },
+  ]);
 
   // Ignores slotNotification, subscribe acks, and malformed JSON
-  assert.equal(
-    raceMod.extractWsTxArrival(
+  assert.deepEqual(
+    raceMod.extractWsTxArrivals(
       JSON.stringify({ jsonrpc: "2.0", method: "slotNotification", params: { result: { slot: 1 } } }),
     ),
-    null,
+    [],
   );
-  assert.equal(raceMod.extractWsTxArrival(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 42 })), null);
-  assert.equal(raceMod.extractWsTxArrival("not-json"), null);
+  assert.deepEqual(raceMod.extractWsTxArrivals(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 42 })), []);
+  assert.deepEqual(raceMod.extractWsTxArrivals("not-json"), []);
+});
+
+test("our rail of the race hears every signature of a block and of a part of one, not only logs", () => {
+  const frame = (method: string, result: unknown) => JSON.stringify({ jsonrpc: "2.0", method, params: { subscription: 9, result } });
+  const seen = (raw: string) => raceMod.extractWsTxArrivals(raw).map(({ signature, slot, channel, failed }) => [signature, slot, channel, failed]);
+
+  // As our node writes a block with `transactionDetails: "signatures"`, and as other nodes write it.
+  const block = { blockHeight: null, blockTime: 1, parentSlot: 6, transactions: [SIG_A, SIG_B].map((signature) => ({ meta: null, transaction: { signatures: [signature] } })) };
+  assert.deepEqual(seen(frame("blockNotification", { context: { slot: 7 }, value: { block } })), [[SIG_A, 7, "block", false], [SIG_B, 7, "block", false]]);
+  assert.deepEqual(seen(frame("blockNotification", { context: { slot: 7 }, value: { slot: 7, block: { signatures: [SIG_C] }, err: null } })), [[SIG_C, 7, "block", false]]);
+
+  // A part of a block that nobody has run yet, and what the engine says about one that it has run.
+  assert.deepEqual(seen(frame("bloodSpecNotification", { kind: "seen", slot: 8, receivedNs: 1, signatures: [SIG_A, "no signature", SIG_B] })), [[SIG_A, 8, "spec", false], [SIG_B, 8, "spec", false]]);
+  assert.deepEqual(seen(frame("bloodSpecNotification", { kind: "delta", slot: 8, signature: SIG_A, txs: [{ signature: SIG_A, err: null }, { signature: SIG_C, err: "AccountInUse" }] })), [[SIG_A, 8, "spec", false], [SIG_C, 8, "spec", true]]);
+  for (const nothing of [frame("bloodSpecNotification", { kind: "rollback", slot: 8, reason: 1 }), frame("blockNotification", { context: { slot: 9 }, value: { block: null } }), frame("slotNotification", { slot: 9 }), "{"]) {
+    assert.deepEqual(seen(nothing), []);
+  }
+});
+
+test("our rail asks for blocks beside the logs, and the other one gets the plain request for logs", () => {
+  const program = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
+  const asked = (id: string | null, early: boolean) => raceMod.raceRequests(id, early).blood.map((text) => JSON.parse(text) as { id: number; method: string; params: unknown[] });
+  assert.deepEqual(asked(program, true).map(({ id, method, params }) => [id, method, params[0]]), [
+    [1, "logsSubscribe", { mentions: [program] }],
+    [2, "bloodSpecSubscribe", { mentions: [program] }],
+    [3, "blockSubscribe", { mentionsAccountOrProgram: program }],
+  ]);
+  assert.deepEqual(asked(null, false).map(({ method, params }) => [method, params[0]]), [["logsSubscribe", "all"], ["blockSubscribe", "all"]]);
+  assert.equal((asked(program, false)[1].params[1] as { transactionDetails: string }).transactionDetails, "signatures");
+  assert.deepEqual(raceMod.raceRequests(program, true).competitor, [raceMod.raceRequests(program, true).blood[0]]);
 });
 
 // ---------------------------------------------------------------------------
