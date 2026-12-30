@@ -16,7 +16,7 @@ import {
 import { base58, decodeBase58 } from "../src/lib/base58.ts";
 import {
   checkTradeWalletStorage,
-  clearInstantWallet,
+  clearTradeWalletStorageError,
   createEncryptedTradeWallet,
   createInstantWallet,
   decryptSecretKey,
@@ -135,7 +135,8 @@ function withMockWindowStorage<T>(
   }
 
   const restore = () => {
-    clearInstantWallet();
+    lockTradeWallet();
+    clearTradeWalletStorageError();
     if (previousWindow) {
       Object.defineProperty(globalThis, "window", previousWindow);
     } else {
@@ -462,7 +463,8 @@ test("encrypted trade wallet lifecycle: create, lock, unlock, wrong-passcode rej
     assert.equal(storedAfterImport.includes(extB58), false);
     assert.equal(parseEncryptedEnvelope(storedAfterImport)?.publicKey, ext.publicKey.toBase58());
 
-    clearInstantWallet();
+    removeEncryptedTradeWallet(ext.publicKey.toBase58());
+    removeEncryptedTradeWallet(created.address);
     assert.equal(backing.size, 0);
     assert.equal(getTradeWalletStatus(), "empty");
   }, { origin: "https://bloodclient.app" });

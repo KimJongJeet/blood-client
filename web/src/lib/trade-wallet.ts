@@ -3,6 +3,8 @@ import { base58, decodeBase58 } from "./base58.ts";
 export const INSTANT_WALLET_ID = "blood-instant";
 export const INSTANT_STORAGE_KEY = "blood.instantWallet.v2";
 export const LEGACY_INSTANT_STORAGE_KEY = "blood.instantWallet.v1";
+/** Tells the other tabs which wallet somebody removes on purpose. It stands in the storage only while that happens. */
+export const REMOVED_STORAGE_KEY = "blood.instantWallet.removed";
 
 export const PBKDF2_ITERATIONS = 210_000;
 export const MIN_PASSCODE_LENGTH = 6;
@@ -15,9 +17,33 @@ const GCM_TAG_BYTES = 16;
 const SECRET_KEY_BYTES = 64;
 const PUBLIC_KEY_OFFSET = 32;
 const STORAGE_PROBE_KEY = "blood.instantWallet.storageProbe";
-const INVALID_SECRET_INPUT_ERROR = "Enter a valid 64-byte Solana private key (Base58 or JSON array).";
+const STORAGE_LOCK = "blood.instantWallet";
+/** How long a tab waits for another one that is storing a wallet. */
+const LOCK_WAIT_MS = 3_000;
+/** After this long, what another tab wrote at the same moment has arrived here. */
+const SETTLE_MS = 40;
+const SETTLE_TRIES = 5;
+
+const INVALID_SECRET_INPUT_ERROR = "This is not a Solana private key. Paste the whole key.";
+const INVALID_BACKUP_ERROR = "This is not a wallet backup. Paste the whole text that you copied.";
+const NEWER_BACKUP_ERROR = "This backup is from a newer version of this page. Reload the page and try again.";
 const PASSCODE_MIN_ERROR = `Passcode must be at least ${MIN_PASSCODE_LENGTH} characters.`;
-const WRONG_PASSCODE_ERROR = "Incorrect passcode or corrupted encrypted wallet data.";
+const WRONG_PASSCODE_ERROR = "Wrong passcode.";
+const BLOCKED_STORAGE_ERROR =
+  "This browser does not let the page save anything (a private window, or site data is blocked). Do not deposit funds here.";
+const UNREAD_STORAGE_ERROR = "This page cannot read what this browser has saved. Do not deposit funds until it can.";
+const UNSAVED_ERROR =
+  "This browser did not save the change: its storage is full or blocked. Do not deposit funds until saving works.";
+const LOST_WALLET_ERROR =
+  "This browser no longer has this wallet saved. It is only open in this page: save it again before you close it.";
+const UNREADABLE_ERROR =
+  "The wallet stored in this browser cannot be read by this page and is still there. Copy the stored text and keep it.";
+const NEWER_ERROR =
+  "The wallet stored in this browser is from a newer version. It cannot be read by this page and is still there. Reload the page.";
+const PLAIN_COPY_LEFT_ERROR =
+  "The wallet is encrypted now, but its old unencrypted copy could not be deleted. Reload the page and encrypt it once more.";
+const OTHER_PAYER_ERROR = "This was prepared for another wallet. Nothing was signed. Try again.";
+const PLAIN_SLOT_ERROR = "This browser still has a wallet that is not encrypted. Encrypt that one first.";
 
 export type InstantWalletRecord = {
   address: string;
@@ -45,7 +71,7 @@ export interface TradeWalletSummary {
   isUnlocked: boolean;
 }
 
-export type TradeWalletStatus = "empty" | "legacy_unencrypted" | "locked" | "unlocked";
+export type TradeWalletStatus = "empty" | "legacy_unencrypted" | "unreadable" | "locked" | "unlocked";
 
 export interface TradeWalletStateSnapshot {
   status: TradeWalletStatus;
@@ -55,6 +81,12 @@ export interface TradeWalletStateSnapshot {
   envelopeVersion: 1 | 2 | 3 | null;
   wallets: readonly TradeWalletSummary[];
   legacyPublicKey: string | null;
+  /** How many wallets lie in this browser that this page cannot read. They stay as they are. */
+  unreadable: number;
+  /** Whether those are from a newer version of this page: then it helps to reload it. */
+  newer: boolean;
+  /** Whether the open wallet is no longer stored in this browser, so that this page holds the last copy of its key. */
+  unsaved: boolean;
 }
 
 const EMPTY_WALLETS: readonly TradeWalletSummary[] = Object.freeze([]);
@@ -67,6 +99,9 @@ export const SERVER_TRADE_WALLET_STATE: TradeWalletStateSnapshot = Object.freeze
   envelopeVersion: null,
   wallets: EMPTY_WALLETS,
   legacyPublicKey: null,
+  unreadable: 0,
+  newer: false,
+  unsaved: false,
 });
 
 /** Thrown when browser storage cannot persist or read back the encrypted trade wallet vault. */
@@ -93,10 +128,23 @@ export class TradeWalletPasscodeError extends Error {
   }
 }
 
+/** Thrown instead of writing over a stored text that this page cannot read. */
+export class TradeWalletUnreadableError extends Error {
+  readonly code: "TRADE_WALLET_UNREADABLE";
+
+  constructor(newer: boolean) {
+    super(newer ? NEWER_ERROR : UNREADABLE_ERROR);
+    this.name = "TradeWalletUnreadableError";
+    this.code = "TRADE_WALLET_UNREADABLE";
+  }
+}
+
 // Decrypted secret key material is kept ONLY in module memory while unlocked.
 let unlockedRecord: InstantWalletRecord | null = null;
 // Tracks the last handed-out buffer so lockTradeWallet() zeroes it in place even if a caller cached a reference.
 let sessionBuffer: { address: string; buffer: Uint8Array } | null = null;
+/** The encrypted entry of the open wallet, as it is stored. With it the wallet can be stored again without the passcode. */
+let unlockedEntry: string | null = null;
 let lastStorageError: string | null = null;
 
 const listeners = new Set<() => void>();
@@ -107,10 +155,17 @@ function notifyListeners(): void {
   for (const listener of listeners) listener();
 }
 
+/** Notes what is wrong with the storage, so that the page shows it, and makes the error to throw. */
+function storageFailed(message: string, cause?: unknown): TradeWalletStorageError {
+  lastStorageError = message;
+  notifyListeners();
+  return new TradeWalletStorageError(message, cause);
+}
+
 function getWebCrypto(): Crypto {
   const cryptoObj = globalThis.crypto;
   if (!cryptoObj || !cryptoObj.subtle || typeof cryptoObj.getRandomValues !== "function") {
-    throw new Error("WebCrypto AES-256-GCM is unavailable in this environment.");
+    throw new Error("This browser cannot encrypt a wallet. Open the page in another browser.");
   }
   return cryptoObj;
 }
@@ -173,29 +228,14 @@ function getStorageOrNull(): Storage | null {
 }
 
 function requireStorage(): Storage {
-  if (typeof window === "undefined") {
-    const msg = "Browser localStorage is unavailable outside a browser context. Do not deposit funds until storage works.";
-    lastStorageError = msg;
-    notifyListeners();
-    throw new TradeWalletStorageError(msg);
-  }
-  let storage: Storage | undefined;
+  let storage: Storage | null = null;
+  let cause: unknown;
   try {
-    storage = window.localStorage;
+    storage = typeof window === "undefined" ? null : (window.localStorage ?? null);
   } catch (err) {
-    const msg =
-      "Browser localStorage access was denied (private browsing or site data disabled). Do not deposit funds until storage is enabled or your key is backed up.";
-    lastStorageError = msg;
-    notifyListeners();
-    throw new TradeWalletStorageError(msg, err);
+    cause = err;
   }
-  if (!storage) {
-    const msg =
-      "Browser localStorage is unavailable. Do not deposit funds until storage is enabled or your key is backed up.";
-    lastStorageError = msg;
-    notifyListeners();
-    throw new TradeWalletStorageError(msg);
-  }
+  if (!storage) throw storageFailed(BLOCKED_STORAGE_ERROR, cause);
   return storage;
 }
 
@@ -207,9 +247,11 @@ function clearUnlockedInMemory(): void {
   if (sessionBuffer) {
     sessionBuffer.buffer.fill(0);
   }
+  unlockedEntry = null;
 }
 
-function setUnlockedInMemory(address: string, secretBytes: Uint8Array): InstantWalletRecord {
+/** Opens a wallet for this page. `entry` is the text of the encrypted entry that it is stored under. */
+function setUnlockedInMemory(address: string, secretBytes: Uint8Array, entry: string): InstantWalletRecord {
   const copy = new Uint8Array(SECRET_KEY_BYTES);
   copy.set(secretBytes);
 
@@ -222,6 +264,7 @@ function setUnlockedInMemory(address: string, secretBytes: Uint8Array): InstantW
     sessionBuffer = { address, buffer: copy };
     unlockedRecord = { address, secret: copy };
   }
+  unlockedEntry = entry;
 
   return { address, secret: new Uint8Array(unlockedRecord.secret) };
 }
@@ -278,53 +321,160 @@ function parseSingleEnvelopeObject(parsed: unknown): EncryptedWalletEnvelope | n
   };
 }
 
-/** Validates and parses a serialized v3 multi-wallet vault (or upgrades a v2 single-wallet envelope). */
-export function parseEncryptedVault(raw: string | null | undefined): EncryptedWalletVault | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{")) return null;
+// ---------------------------------------------------------------------------
+// What is stored. People keep money behind it, so three things hold on every path:
+//
+// 1. A text that this page cannot read is never written over and never removed. If it can read a vault only in part, the
+//    text of the other entries goes into every later save as it is, letter by letter.
+// 2. An entry gives way only to one that was opened with the passcode a moment ago and holds the key of its address.
+// 3. Every save starts from what is stored at that moment, because another tab may have stored something since.
+// ---------------------------------------------------------------------------
 
-  let parsed: unknown;
+/** One entry of a vault, with the text it has in there. `wallet` is null if this page cannot read it. */
+interface VaultEntry {
+  readonly text: string;
+  readonly wallet: EncryptedWalletEnvelope | null;
+}
+
+interface Vault {
+  readonly kind: "vault";
+  /** 2 is a single wallet, stored without a list around it. */
+  readonly version: 2 | 3;
+  /** The address that the vault names as the chosen one. */
+  readonly active: string;
+  readonly entries: readonly VaultEntry[];
+  /** Whatever else a vault holds, as it is written there. */
+  readonly rest: readonly string[];
+}
+
+type Slot =
+  | { readonly kind: "empty" }
+  /** An unencrypted key of the first version. */
+  | { readonly kind: "plain"; readonly address: string }
+  | { readonly kind: "unreadable"; readonly newer: boolean }
+  | Vault;
+
+/** A wallet on its way into the vault. `proven` says that the passcode has just opened it. */
+interface Added extends VaultEntry {
+  readonly wallet: EncryptedWalletEnvelope;
+  readonly proven: boolean;
+}
+
+const EMPTY_VAULT: Vault = { kind: "vault", version: 3, active: "", entries: [], rest: [] };
+
+/** Cuts the text of a JSON object or array into the texts of its members. The text has to be valid JSON. */
+function membersOf(json: string): string[] {
+  const members: string[] = [];
+  let [depth, start, quoted] = [0, 1, false];
+  for (let i = 0; i < json.length; i++) {
+    const letter = json[i];
+    if (quoted) {
+      if (letter === "\\") i++;
+      else if (letter === '"') quoted = false;
+      continue;
+    }
+    if (letter === '"') quoted = true;
+    else if (letter === "{" || letter === "[") depth++;
+    else if (letter === "}" || letter === "]") depth--;
+    if (depth === 0 || (depth === 1 && letter === ",")) {
+      members.push(json.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  return members.filter((member) => member !== "");
+}
+
+/** The members of a JSON object by their names, each as it is written. Null if the text is no such object or has a name twice. */
+function objectOf(text: string): Map<string, string> | null {
+  if (!text.startsWith("{")) return null;
   try {
-    parsed = JSON.parse(trimmed);
+    JSON.parse(text);
   } catch {
     return null;
   }
+  const found = new Map<string, string>();
+  for (const member of membersOf(text)) {
+    let end = 1;
+    while (member[end] !== '"') end += member[end] === "\\" ? 2 : 1;
+    const name = JSON.parse(member.slice(0, end + 1)) as string;
+    if (found.has(name)) return null;
+    found.set(name, member.slice(member.indexOf(":", end + 1) + 1).trim());
+  }
+  return found;
+}
 
-  if (!isPlainObject(parsed)) return null;
+function readSlot(raw: string | null | undefined): Slot {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (text === "") return { kind: "empty" };
 
-  if (parsed.version === 2) {
-    const single = parseSingleEnvelopeObject(parsed);
-    if (!single) return null;
+  const plain = parseSecretKeyInput(text);
+  if (plain) {
+    const address = publicKeyFromSecret(plain);
+    plain.fill(0);
+    return { kind: "plain", address };
+  }
+
+  const members = objectOf(text);
+  const version: unknown = JSON.parse(members?.get("version") ?? "null");
+  if (version === 2) {
+    const wallet = parseSingleEnvelopeObject(JSON.parse(text));
+    if (wallet) return { kind: "vault", version, active: wallet.publicKey, entries: [{ text, wallet }], rest: [] };
+  }
+  const list = members?.get("wallets");
+  if (members && version === 3 && list?.startsWith("[")) {
+    const active: unknown = JSON.parse(members.get("activePublicKey") ?? "null");
     return {
-      version: 3,
-      activePublicKey: single.publicKey,
-      wallets: [single],
+      kind: "vault",
+      version,
+      active: typeof active === "string" ? active : "",
+      entries: membersOf(list).map((entry) => ({ text: entry, wallet: parseSingleEnvelopeObject(JSON.parse(entry)) })),
+      rest: [...members]
+        .filter(([name]) => name !== "version" && name !== "activePublicKey" && name !== "wallets")
+        .map(([name, value]) => `${JSON.stringify(name)}:${value}`),
     };
   }
+  return { kind: "unreadable", newer: typeof version === "number" && version > 3 };
+}
 
-  if (parsed.version !== 3) return null;
-  if (typeof parsed.activePublicKey !== "string" || !Array.isArray(parsed.wallets) || parsed.wallets.length === 0) {
-    return null;
+const textOf = ({ active, entries, rest }: Vault): string =>
+  `{${[
+    '"version":3',
+    `"activePublicKey":${JSON.stringify(active)}`,
+    `"wallets":[${entries.map(({ text }) => text).join(",")}]`,
+    ...rest,
+  ].join(",")}}`;
+
+/** The wallets of a vault that this page can read, each address once. */
+function readableIn(vault: Vault): EncryptedWalletEnvelope[] {
+  const found = new Map<string, EncryptedWalletEnvelope>();
+  for (const { wallet } of vault.entries) {
+    if (wallet && !found.has(wallet.publicKey)) found.set(wallet.publicKey, wallet);
   }
+  return [...found.values()];
+}
 
-  const seen = new Set<string>();
-  const wallets: EncryptedWalletEnvelope[] = [];
-  for (const item of parsed.wallets) {
-    const entry = parseSingleEnvelopeObject(item);
-    if (!entry) return null;
-    if (seen.has(entry.publicKey)) continue;
-    seen.add(entry.publicKey);
-    wallets.push(entry);
-  }
+/** The chosen wallet of a vault: the one it names, or else the first one this page can read. */
+function activeIn(vault: Vault): string | null {
+  const wallets = readableIn(vault);
+  return (wallets.find(({ publicKey }) => publicKey === vault.active) ?? wallets[0])?.publicKey ?? null;
+}
 
-  if (wallets.length === 0 || !seen.has(parsed.activePublicKey)) return null;
+/** Counts the entries that cannot be read. One whose wallet is there a second time, in a form that can be, is not missed. */
+function unreadableIn(vault: Vault): number {
+  const known = new Set(readableIn(vault).map(({ publicKey }) => publicKey));
+  return vault.entries.filter(({ text, wallet }) => {
+    if (wallet) return false;
+    const entry: unknown = JSON.parse(text);
+    return !(isPlainObject(entry) && typeof entry.publicKey === "string" && known.has(entry.publicKey));
+  }).length;
+}
 
-  return {
-    version: 3,
-    activePublicKey: parsed.activePublicKey,
-    wallets,
-  };
+/** Reads the readable part of a serialized v3 multi-wallet vault or v2 single-wallet envelope. Null if nothing in it can be read. */
+export function parseEncryptedVault(raw: string | null | undefined): EncryptedWalletVault | null {
+  const slot = readSlot(raw);
+  const activePublicKey = slot.kind === "vault" ? activeIn(slot) : null;
+  if (slot.kind !== "vault" || activePublicKey === null) return null;
+  return { version: 3, activePublicKey, wallets: readableIn(slot) };
 }
 
 /**
@@ -332,249 +482,219 @@ export function parseEncryptedVault(raw: string | null | undefined): EncryptedWa
  * When given a v3 multi-wallet vault JSON string, returns its active wallet's v2 envelope.
  */
 export function parseEncryptedEnvelope(raw: string | null | undefined): EncryptedWalletEnvelope | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{")) return null;
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-
-  if (!isPlainObject(parsed)) return null;
-  if (parsed.version === 2) {
-    return parseSingleEnvelopeObject(parsed);
-  }
-  if (parsed.version === 3) {
-    const vault = parseEncryptedVault(trimmed);
-    if (!vault) return null;
-    return vault.wallets.find((entry) => entry.publicKey === vault.activePublicKey) ?? null;
-  }
-  return null;
+  const vault = parseEncryptedVault(raw);
+  return vault?.wallets.find(({ publicKey }) => publicKey === vault.activePublicKey) ?? null;
 }
 
-function readStoredVaultRaw(): { raw: string; vault: EncryptedWalletVault; rawVersion: 2 | 3 } | null {
+let lastRead: { raw: string | null; slot: Slot } | null = null;
+
+/** What the browser has stored. Null if it does not say. */
+function readStored(): Slot | null {
+  if (typeof window === "undefined") return { kind: "empty" };
   const storage = getStorageOrNull();
   if (!storage) return null;
-  let raw: string | null = null;
+  let raw: string | null;
   try {
     raw = storage.getItem(INSTANT_STORAGE_KEY);
   } catch {
     return null;
   }
-  if (!raw) return null;
-  const vault = parseEncryptedVault(raw);
-  if (!vault) return null;
-  let rawVersion: 2 | 3 = 3;
-  try {
-    const parsed = JSON.parse(raw.trim()) as { version?: unknown };
-    if (parsed.version === 2) rawVersion = 2;
-  } catch {
-    // Default to 3.
-  }
-  return { raw, vault, rawVersion };
+  if (lastRead?.raw !== raw) lastRead = { raw, slot: readSlot(raw) };
+  return lastRead!.slot;
 }
 
-function readLegacyPlaintextEntry(): { key: string; secret: Uint8Array; address: string } | null {
+/** The unencrypted keys of the first version. They stood in a slot of their own, and an entry in ours is read as well. */
+function readPlainKeys(): Uint8Array[] {
   const storage = getStorageOrNull();
-  if (!storage) return null;
-
-  const candidateKeys = [LEGACY_INSTANT_STORAGE_KEY, INSTANT_STORAGE_KEY];
-  for (const key of candidateKeys) {
-    let raw: string | null = null;
+  const keys: Uint8Array[] = [];
+  for (const slot of [LEGACY_INSTANT_STORAGE_KEY, INSTANT_STORAGE_KEY]) {
     try {
-      raw = storage.getItem(key);
+      const secret = parseSecretKeyInput(storage?.getItem(slot) ?? "");
+      if (secret) keys.push(secret);
     } catch {
-      continue;
-    }
-    if (!raw) continue;
-    const trimmed = raw.trim();
-    // Skip valid v2/v3 encrypted JSON vaults.
-    if (trimmed.startsWith("{") && parseEncryptedVault(trimmed)) continue;
-    const secret = parseSecretKeyInput(trimmed);
-    if (secret && secret.length === SECRET_KEY_BYTES) {
-      return { key, secret, address: publicKeyFromSecret(secret) };
+      // A slot that cannot be read holds nothing to encrypt.
     }
   }
-
-  return null;
+  return keys;
 }
 
-function writeVaultPayloadStrict(vault: EncryptedWalletVault): string {
+/** What stands in the slot of the first version, if it is no key that this page can read. Nothing here ever touches it. */
+function readStrayText(): string | null {
+  try {
+    const text = getStorageOrNull()?.getItem(LEGACY_INSTANT_STORAGE_KEY);
+    return text?.trim() && !parseSecretKeyInput(text) ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The address of the unencrypted key that is to be encrypted next, if there is one. */
+function readPlainAddress(): string | null {
+  const keys = readPlainKeys();
+  const address = keys.length > 0 ? publicKeyFromSecret(keys[0]) : null;
+  for (const key of keys) key.fill(0);
+  return address;
+}
+
+/**
+ * The vault in a slot, if more wallets may go into it. An unencrypted key gives way only to its own encrypted copy, a text
+ * that cannot be read to nothing.
+ */
+function vaultToFill(slot: Slot, added: readonly Added[]): Vault {
+  if (slot.kind === "empty") return EMPTY_VAULT;
+  if (slot.kind === "unreadable") throw new TradeWalletUnreadableError(slot.newer);
+  if (slot.kind === "plain") {
+    if (added.some(({ wallet, proven }) => proven && wallet.publicKey === slot.address)) return EMPTY_VAULT;
+    throw new Error(PLAIN_SLOT_ERROR);
+  }
+  if (slot.entries.length > 0 && readableIn(slot).length === 0) throw new TradeWalletUnreadableError(false);
+  return slot;
+}
+
+/** Refuses early, before anybody makes a key for a vault that cannot take it. */
+function refuseUnlessFillable(): void {
+  const slot = readStored();
+  if (slot) vaultToFill(slot, []);
+}
+
+/** The vault with more wallets in it. One that is there already stays, unless the new copy of it is proven. */
+function withWallets(vault: Vault, added: readonly Added[], active: string): Vault {
+  let entries = [...vault.entries];
+  for (const { text, wallet, proven } of added) {
+    const same = (entry: VaultEntry) => entry.wallet?.publicKey === wallet.publicKey;
+    const at = entries.findIndex(same);
+    if (at < 0) entries.push({ text, wallet });
+    else if (proven) entries = entries.flatMap((entry, i) => (i === at ? { text, wallet } : same(entry) ? [] : entry));
+  }
+  return { ...vault, active, entries };
+}
+
+/**
+ * The one place where the slot is written. Reads what is stored now, changes it and stores it again, all in one go. If the
+ * browser stores half of it or nothing, what was there before is there again.
+ */
+function changeSlot(change: (slot: Slot) => Vault | null): void {
   const storage = requireStorage();
-  if (vault.wallets.length === 0 || !vault.wallets.some((entry) => entry.publicKey === vault.activePublicKey)) {
-    throw new TradeWalletStorageError("Cannot persist an invalid encrypted wallet vault.");
-  }
-
-  const payload = JSON.stringify(vault);
-
+  let before: string | null;
   try {
-    storage.setItem(INSTANT_STORAGE_KEY, payload);
+    before = storage.getItem(INSTANT_STORAGE_KEY);
   } catch (err) {
-    const msg =
-      "Failed to save encrypted trade wallet to localStorage (storage full, private mode, or disabled). Do not deposit funds until storage works or your key is backed up.";
-    lastStorageError = msg;
-    notifyListeners();
-    throw new TradeWalletStorageError(msg, err);
+    throw storageFailed(UNREAD_STORAGE_ERROR, err);
   }
 
-  let readBack: string | null = null;
+  const slot = readSlot(before);
+  const next = change(slot);
+  if (next === null) return;
+  const kept = slot.kind === "vault" ? slot.entries : [];
+  if (kept.some((entry) => entry.wallet === null && !next.entries.includes(entry)) || slot.kind === "unreadable") {
+    throw new TradeWalletUnreadableError(false);
+  }
+
+  const text = next.entries.length + next.rest.length > 0 ? textOf(next) : null;
+  let after: string | null = null;
+  let cause: unknown;
   try {
-    readBack = storage.getItem(INSTANT_STORAGE_KEY);
+    if (text === null) storage.removeItem(INSTANT_STORAGE_KEY);
+    else storage.setItem(INSTANT_STORAGE_KEY, text);
   } catch (err) {
-    const msg =
-      "Failed to verify saved trade wallet in localStorage. Do not deposit funds until browser storage works or your key is backed up.";
-    lastStorageError = msg;
-    notifyListeners();
-    throw new TradeWalletStorageError(msg, err);
+    cause = err;
+  }
+  try {
+    after = storage.getItem(INSTANT_STORAGE_KEY);
+  } catch (err) {
+    cause ??= err;
+  }
+  if (cause === undefined && after === text) {
+    lastStorageError = null;
+    return;
   }
 
-  if (readBack !== payload) {
-    const msg =
-      "Browser storage read-back verification failed: your encrypted wallet did not persist. Do not deposit funds until storage works or your key is backed up.";
-    lastStorageError = msg;
-    notifyListeners();
-    throw new TradeWalletStorageError(msg);
+  // What was there comes back, if half of ours stands in its place or a wallet is missing. If there was nothing, only our own
+  // half goes: anything else was stored by another tab in the meantime.
+  const left = readSlot(after);
+  const whole = left.kind === "vault" && kept.every((entry) => left.entries.some((one) => one.text === entry.text));
+  const half = after !== null && text !== null && text.startsWith(after);
+  if (before === null ? half : after !== before && !whole) {
+    try {
+      if (before === null) storage.removeItem(INSTANT_STORAGE_KEY);
+      else storage.setItem(INSTANT_STORAGE_KEY, before);
+    } catch {
+      // The error below says that the browser does not save.
+    }
   }
+  throw storageFailed(UNSAVED_ERROR, cause);
+}
 
-  const parsedReadBack = parseEncryptedVault(readBack);
-  if (
-    !parsedReadBack ||
-    parsedReadBack.activePublicKey !== vault.activePublicKey ||
-    !vault.wallets.every((expected) =>
-      parsedReadBack.wallets.some((stored) => stored.publicKey === expected.publicKey),
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Lets one tab at a time store wallets, in browsers that can arrange that. */
+async function oneTabAtATime<T>(run: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (!locks) return run();
+  let running = false;
+  try {
+    return await locks.request(STORAGE_LOCK, { signal: AbortSignal.timeout(LOCK_WAIT_MS) }, () => {
+      running = true;
+      return run();
+    });
+  } catch (err) {
+    // Without the lock a save is still one step that starts from what is stored, and it is looked after once it is done.
+    if (running) throw err;
+    return run();
+  }
+}
+
+/** Whether these wallets are stored: a proven one as it was given, any other in whatever form it was there before. */
+function areStored(added: readonly Added[]): boolean {
+  const slot = readStored();
+  return (
+    slot?.kind === "vault" &&
+    added.every(({ text, wallet, proven }) =>
+      slot.entries.some((entry) => (proven ? entry.text === text : entry.wallet?.publicKey === wallet.publicKey)),
     )
-  ) {
-    const msg =
-      "Browser storage read-back verification failed: saved vault contents did not match. Do not deposit funds until storage works or your key is backed up.";
-    lastStorageError = msg;
-    notifyListeners();
-    throw new TradeWalletStorageError(msg);
-  }
-
-  lastStorageError = null;
-  return payload;
+  );
 }
 
-/**
- * Deletes legacy unencrypted `blood.instantWallet.v1` ONLY when the exact same address from v1
- * is encrypted, written to the vault, and verified via exact read-back.
- * NEVER deletes a legacy v1 key whose address is not safely persisted in the encrypted vault.
- */
-function maybeRemoveLegacyV1IfVerified(
-  storage: Storage,
-  verifiedRawPayload: string,
-  options?: { strictDelete?: boolean },
-): void {
-  let legacyRaw: string | null = null;
+/** Removes the unencrypted key of the first version, once the very same key is stored encrypted and has been opened there. */
+function dropPlainKey(added: readonly Added[]): void {
+  const storage = getStorageOrNull();
+  if (!storage) return;
   try {
-    legacyRaw = storage.getItem(LEGACY_INSTANT_STORAGE_KEY);
-  } catch {
-    return;
-  }
-  if (!legacyRaw) return;
-
-  const legacySecret = parseSecretKeyInput(legacyRaw.trim());
-  if (!legacySecret || legacySecret.length !== SECRET_KEY_BYTES) return;
-  const legacyAddress = publicKeyFromSecret(legacySecret);
-  legacySecret.fill(0);
-
-  let readBack: string | null = null;
-  try {
-    readBack = storage.getItem(INSTANT_STORAGE_KEY);
-  } catch {
-    return;
-  }
-  if (readBack !== verifiedRawPayload) return;
-
-  const verifiedVault = parseEncryptedVault(readBack);
-  if (!verifiedVault) return;
-
-  const hasExactMatch = verifiedVault.wallets.some((entry) => entry.publicKey === legacyAddress);
-  if (!hasExactMatch) {
-    // Legacy v1 holds a different wallet address that has NOT been encrypted into the vault yet.
-    return;
-  }
-
-  try {
+    const plain = parseSecretKeyInput(storage.getItem(LEGACY_INSTANT_STORAGE_KEY) ?? "");
+    if (!plain) return;
+    const address = publicKeyFromSecret(plain);
+    plain.fill(0);
+    const copy = added.filter(({ wallet, proven }) => proven && wallet.publicKey === address);
+    if (copy.length === 0 || !areStored(copy)) return;
     storage.removeItem(LEGACY_INSTANT_STORAGE_KEY);
-    if (options?.strictDelete && storage.getItem(LEGACY_INSTANT_STORAGE_KEY) !== null) {
-      throw new Error("Legacy key remained after removeItem.");
-    }
-  } catch (err) {
-    if (options?.strictDelete) {
-      const msg =
-        "Encrypted vault was saved, but clearing the legacy plaintext key failed. Clear browser site data after copying your encrypted backup.";
-      lastStorageError = msg;
-      notifyListeners();
-      throw new TradeWalletStorageError(msg, err);
-    }
+    if (storage.getItem(LEGACY_INSTANT_STORAGE_KEY) === null) return;
+  } catch {
+    // It is still there.
   }
+  lastStorageError = PLAIN_COPY_LEFT_ERROR;
 }
 
 /**
- * Merges one or more encrypted wallets into the multi-wallet v3 vault without EVER overwriting
- * another existing wallet address, verifies persistence via read-back, and cleans up legacy v1
- * ONLY if the exact legacy v1 address is verified in the persisted vault.
+ * Stores wallets and opens one of them. Another tab may write at the very same moment and not know of them, so they are
+ * looked for once more a moment later, and put beside what that tab has stored if they are gone.
  */
-function upsertWalletsIntoVaultStrict(
-  envelopesToAdd: readonly EncryptedWalletEnvelope[],
-  nextActivePublicKey: string,
-  options?: { strictLegacyDelete?: boolean },
-): { vault: EncryptedWalletVault; payload: string } {
-  const storage = requireStorage();
-  let existingRaw: string | null = null;
-  try {
-    existingRaw = storage.getItem(INSTANT_STORAGE_KEY);
-  } catch (err) {
-    const msg =
-      "Failed to inspect existing encrypted trade wallet storage. Do not deposit funds until browser storage works.";
-    lastStorageError = msg;
+async function storeAndOpen(added: readonly Added[], address: string, secret: Uint8Array): Promise<InstantWalletRecord> {
+  const save = () => changeSlot((slot) => withWallets(vaultToFill(slot, added), added, address));
+  const entry = added.find(({ wallet, proven }) => proven && wallet.publicKey === address)!.text;
+  return oneTabAtATime(async () => {
+    save();
+    const record = setUnlockedInMemory(address, secret, entry);
     notifyListeners();
-    throw new TradeWalletStorageError(msg, err);
-  }
-
-  let baseWallets: EncryptedWalletEnvelope[] = [];
-  if (existingRaw && existingRaw.trim().length > 0) {
-    const existingVault = parseEncryptedVault(existingRaw);
-    if (existingVault) {
-      baseWallets = [...existingVault.wallets];
-    } else {
-      const legacyInV2Slot = parseSecretKeyInput(existingRaw.trim());
-      if (legacyInV2Slot && legacyInV2Slot.length === SECRET_KEY_BYTES) {
-        const legacySlotAddr = publicKeyFromSecret(legacyInV2Slot);
-        legacyInV2Slot.fill(0);
-        const migratingSameKey = envelopesToAdd.some((entry) => entry.publicKey === legacySlotAddr);
-        if (!migratingSameKey) {
-          throw new Error(
-            "An unencrypted legacy wallet is stored in this slot. Encrypt and migrate it first before adding another wallet.",
-          );
-        }
-      }
+    await pause(SETTLE_MS);
+    for (let tries = 0; !areStored(added); tries++) {
+      if (tries === SETTLE_TRIES) throw storageFailed(UNSAVED_ERROR);
+      save();
+      await pause(SETTLE_MS);
     }
-  }
-
-  const nextWallets = [...baseWallets];
-  for (const envelope of envelopesToAdd) {
-    const idx = nextWallets.findIndex((existing) => existing.publicKey === envelope.publicKey);
-    if (idx >= 0) {
-      nextWallets[idx] = envelope;
-    } else {
-      nextWallets.push(envelope);
-    }
-  }
-
-  const nextVault: EncryptedWalletVault = {
-    version: 3,
-    activePublicKey: nextActivePublicKey,
-    wallets: nextWallets,
-  };
-
-  const payload = writeVaultPayloadStrict(nextVault);
-  maybeRemoveLegacyV1IfVerified(storage, payload, { strictDelete: options?.strictLegacyDelete });
-  return { vault: nextVault, payload };
+    dropPlainKey(added);
+    notifyListeners();
+    return record;
+  });
 }
 
 function walletsEqual(a: readonly TradeWalletSummary[], b: readonly TradeWalletSummary[]): boolean {
@@ -591,66 +711,52 @@ function walletsEqual(a: readonly TradeWalletSummary[], b: readonly TradeWalletS
   return true;
 }
 
+/** What the page has to show: the open wallet, or else what is stored. */
+function statusOf(slot: Slot | null, open: boolean, plain: boolean): TradeWalletStatus {
+  if (open) return "unlocked";
+  if (slot?.kind === "unreadable") return "unreadable";
+  if (slot?.kind === "vault" && slot.entries.length > 0) return activeIn(slot) === null ? "unreadable" : "locked";
+  return plain ? "legacy_unencrypted" : "empty";
+}
+
 function computeSnapshot(): TradeWalletStateSnapshot {
-  const origin = getCurrentOrigin();
-  const stored = readStoredVaultRaw();
-  const legacy = readLegacyPlaintextEntry();
-  const legacyPublicKey = legacy ? legacy.address : null;
-  if (legacy) legacy.secret.fill(0);
+  const slot = readStored();
+  const vault = slot?.kind === "vault" ? slot : null;
+  const stored = vault ? readableIn(vault).map(({ publicKey }) => publicKey) : [];
+  const chosen = vault ? activeIn(vault) : null;
+  const legacyPublicKey = readPlainAddress();
+  const stray = readStrayText() === null ? 0 : 1;
 
-  if (stored) {
-    const activePubkey = stored.vault.activePublicKey;
-    const isUnlocked =
-      unlockedRecord !== null &&
-      unlockedRecord.address === activePubkey &&
-      !unlockedRecord.secret.every((b) => b === 0);
-
-    // Never allow a stale in-memory record whose address does not match the active vault wallet.
-    if (unlockedRecord && !isUnlocked) {
-      clearUnlockedInMemory();
-    }
-
-    const wallets: TradeWalletSummary[] = stored.vault.wallets.map((entry) => ({
-      publicKey: entry.publicKey,
-      isActive: entry.publicKey === activePubkey,
-      isUnlocked: isUnlocked && entry.publicKey === activePubkey,
-    }));
-
-    return {
-      status: isUnlocked ? "unlocked" : "locked",
-      publicKey: activePubkey,
-      origin,
-      storageError: lastStorageError,
-      envelopeVersion: stored.rawVersion,
-      wallets,
-      legacyPublicKey,
-    };
-  }
-
-  if (unlockedRecord) {
+  // The key goes from memory when another tab has chosen another wallet: it is stored. If the browser has lost it, this
+  // is the last copy there is, and it stays until the person has saved it or locks the wallet.
+  if (unlockedRecord && unlockedRecord.secret.every((byte) => byte === 0)) clearUnlockedInMemory();
+  if (unlockedRecord && chosen !== unlockedRecord.address && stored.includes(unlockedRecord.address)) {
     clearUnlockedInMemory();
   }
+  const open = unlockedRecord?.address ?? null;
+  const unsaved = open !== null && slot !== null && !stored.includes(open);
+  const status = statusOf(slot, open !== null, legacyPublicKey !== null);
+  const publicKey = open ?? chosen ?? (status === "legacy_unencrypted" ? legacyPublicKey : null);
+  const newer = slot?.kind === "unreadable" && slot.newer;
 
-  if (legacyPublicKey) {
-    return {
-      status: "legacy_unencrypted",
-      publicKey: legacyPublicKey,
-      origin,
-      storageError: lastStorageError,
-      envelopeVersion: 1,
-      wallets: EMPTY_WALLETS,
-      legacyPublicKey,
-    };
-  }
+  let storageError = lastStorageError;
+  if (slot === null) storageError ??= UNREAD_STORAGE_ERROR;
+  else if (unsaved) storageError ??= LOST_WALLET_ERROR;
+  else if (status === "unreadable") storageError ??= newer ? NEWER_ERROR : UNREADABLE_ERROR;
 
   return {
-    status: "empty",
-    publicKey: null,
-    origin,
-    storageError: lastStorageError,
-    envelopeVersion: null,
-    wallets: EMPTY_WALLETS,
-    legacyPublicKey: null,
+    status,
+    publicKey,
+    origin: getCurrentOrigin(),
+    storageError,
+    envelopeVersion: vault && chosen ? vault.version : status === "legacy_unencrypted" ? 1 : null,
+    wallets: stored.length
+      ? stored.map((one) => ({ publicKey: one, isActive: one === publicKey, isUnlocked: one === open }))
+      : EMPTY_WALLETS,
+    legacyPublicKey,
+    unreadable: stray + (slot?.kind === "unreadable" ? 1 : vault ? unreadableIn(vault) : 0),
+    newer,
+    unsaved,
   };
 }
 
@@ -663,6 +769,9 @@ function refreshSnapshot(): TradeWalletStateSnapshot {
     cachedSnapshot.storageError === next.storageError &&
     cachedSnapshot.envelopeVersion === next.envelopeVersion &&
     cachedSnapshot.legacyPublicKey === next.legacyPublicKey &&
+    cachedSnapshot.unreadable === next.unreadable &&
+    cachedSnapshot.newer === next.newer &&
+    cachedSnapshot.unsaved === next.unsaved &&
     walletsEqual(cachedSnapshot.wallets, next.wallets)
   ) {
     return cachedSnapshot;
@@ -678,14 +787,9 @@ async function deriveAesGcmKey(
   usages: KeyUsage[],
 ): Promise<CryptoKey> {
   const cryptoObj = getWebCrypto();
-  const passphraseBytes = new TextEncoder().encode(passcode);
-  const keyMaterial = await cryptoObj.subtle.importKey(
-    "raw",
-    toArrayBuffer(passphraseBytes),
-    "PBKDF2",
-    false,
-    ["deriveKey"],
-  );
+  const passphraseBytes = toArrayBuffer(new TextEncoder().encode(passcode));
+  const keyMaterial = await cryptoObj.subtle.importKey("raw", passphraseBytes, "PBKDF2", false, ["deriveKey"]);
+  new Uint8Array(passphraseBytes).fill(0);
   return cryptoObj.subtle.deriveKey(
     {
       name: "PBKDF2",
@@ -713,7 +817,7 @@ async function validateSolanaKeypairBytes(bytes: Uint8Array): Promise<{ address:
       throw new Error("Derived public key mismatch.");
     }
   } catch {
-    throw new Error("Invalid Solana private key: secret seed and public key do not match.");
+    throw new Error("This private key is damaged. Copy it again, all of it.");
   }
   return {
     address: kp.publicKey.toBase58(),
@@ -764,6 +868,8 @@ export function parseSecretKeyInput(input: string): Uint8Array | null {
     }
   }
 
+  // A key has at most 88 letters. Anything much longer is something else and not worth decoding.
+  if (trimmed.length > 100) return null;
   try {
     const decoded = decodeBase58(trimmed);
     return decoded.length === SECRET_KEY_BYTES ? decoded : null;
@@ -786,11 +892,9 @@ export async function encryptSecretKey(secret: Uint8Array, passcode: string): Pr
   const salt = cryptoObj.getRandomValues(new Uint8Array(SALT_BYTES));
   const iv = cryptoObj.getRandomValues(new Uint8Array(IV_BYTES));
   const aesKey = await deriveAesGcmKey(passcode, salt, PBKDF2_ITERATIONS, ["encrypt"]);
-  const encryptedBuf = await cryptoObj.subtle.encrypt(
-    { name: "AES-GCM", iv: toArrayBuffer(iv) },
-    aesKey,
-    toArrayBuffer(secret),
-  );
+  const plain = toArrayBuffer(secret);
+  const encryptedBuf = await cryptoObj.subtle.encrypt({ name: "AES-GCM", iv: toArrayBuffer(iv) }, aesKey, plain);
+  new Uint8Array(plain).fill(0);
 
   return {
     version: 2,
@@ -842,6 +946,35 @@ export async function decryptSecretKey(envelope: EncryptedWalletEnvelope, passco
   return secret;
 }
 
+/** Opens an entry with a passcode and checks that it holds the whole key of its address. Null if the passcode does not fit. */
+async function openEnvelope(wallet: EncryptedWalletEnvelope, passcode: string): Promise<Uint8Array | null> {
+  let secret: Uint8Array;
+  try {
+    secret = await decryptSecretKey(wallet, passcode);
+  } catch (err) {
+    if (err instanceof TradeWalletPasscodeError) return null;
+    throw err;
+  }
+  try {
+    const { address, secret: validated } = await validateSolanaKeypairBytes(secret);
+    return address === wallet.publicKey ? validated : null;
+  } catch {
+    return null;
+  } finally {
+    secret.fill(0);
+  }
+}
+
+/** Encrypts a key and opens it again with the same passcode. What does not open now must not be the only copy later. */
+async function sealSecretKey(secret: Uint8Array, passcode: string): Promise<Added> {
+  const wallet = await encryptSecretKey(secret, passcode);
+  const opened = await openEnvelope(wallet, passcode);
+  const same = opened !== null && opened.every((byte, i) => byte === secret[i]);
+  opened?.fill(0);
+  if (!same) throw new Error("This browser did not encrypt the wallet correctly. Nothing was changed.");
+  return { text: JSON.stringify(wallet), wallet, proven: true };
+}
+
 /** Returns the current trade wallet status without reading or exposing decrypted secret bytes. */
 export function getTradeWalletStatus(): TradeWalletStatus {
   return refreshSnapshot().status;
@@ -852,8 +985,22 @@ export function getTradeWalletState(): TradeWalletStateSnapshot {
   return refreshSnapshot();
 }
 
+let hearsOtherTabs = false;
+
+/** Follows what other tabs store, so that no tab goes on showing a wallet that another one has removed or switched away from. */
+function hearOtherTabs(): void {
+  if (hearsOtherTabs || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  hearsOtherTabs = true;
+  window.addEventListener("storage", ({ key, newValue }) => {
+    if (key === REMOVED_STORAGE_KEY && newValue !== null && newValue === unlockedRecord?.address) clearUnlockedInMemory();
+    // Without a key the whole storage was cleared.
+    if (key === null || key.startsWith("blood.instantWallet")) refreshTradeWalletState();
+  });
+}
+
 /** Subscribes to trade wallet lock/unlock/switch/migration/storage-error state changes. */
 export function subscribeTradeWallet(listener: () => void): () => void {
+  hearOtherTabs();
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -885,61 +1032,58 @@ export function checkTradeWalletStorage(): { ok: true } | { ok: false; error: st
     storage.setItem(STORAGE_PROBE_KEY, probe);
     const readBack = storage.getItem(STORAGE_PROBE_KEY);
     storage.removeItem(STORAGE_PROBE_KEY);
-    if (readBack !== probe) {
-      const msg =
-        "Browser storage read-back probe failed. Do not deposit funds until browser storage persists reliably.";
-      lastStorageError = msg;
-      notifyListeners();
-      return { ok: false, error: msg };
-    }
-    if (lastStorageError !== null) {
-      lastStorageError = null;
-      notifyListeners();
-    }
+    if (readBack !== probe) return { ok: false, error: storageFailed(UNSAVED_ERROR).message };
+    clearTradeWalletStorageError();
     return { ok: true };
   } catch (err) {
-    const msg =
-      err instanceof TradeWalletStorageError
-        ? err.message
-        : "Browser localStorage write failed. Do not deposit funds until storage is enabled or your key is backed up.";
-    lastStorageError = msg;
-    notifyListeners();
-    return { ok: false, error: msg };
+    return { ok: false, error: err instanceof TradeWalletStorageError ? err.message : storageFailed(UNSAVED_ERROR, err).message };
   }
 }
 
 /** Returns true when a legacy v1 unencrypted plaintext key is detected in browser storage. */
 export function hasLegacyPlaintextWallet(): boolean {
-  const legacy = readLegacyPlaintextEntry();
-  if (!legacy) return false;
-  legacy.secret.fill(0);
-  return true;
+  return readPlainAddress() !== null;
+}
+
+/** The unencrypted key of the first version, for somebody who wants to save it before it is encrypted. */
+export function exportLegacySecretKey(): string | null {
+  const keys = readPlainKeys();
+  const text = keys.length > 0 ? encodeSecretKey(keys[0]) : null;
+  for (const key of keys) key.fill(0);
+  return text;
 }
 
 /** Returns the active wallet's encrypted envelope (public key + ciphertext metadata only), or null. */
 export function getStoredEncryptedEnvelope(): EncryptedWalletEnvelope | null {
-  const stored = readStoredVaultRaw();
-  if (!stored) return null;
-  return stored.vault.wallets.find((entry) => entry.publicKey === stored.vault.activePublicKey) ?? null;
+  const slot = readStored();
+  if (slot?.kind !== "vault") return null;
+  const active = activeIn(slot);
+  return readableIn(slot).find(({ publicKey }) => publicKey === active) ?? null;
 }
 
-/** Returns all encrypted wallet envelopes stored in the multi-wallet vault (public metadata + ciphertext only). */
-export function listEncryptedTradeWallets(): EncryptedWalletEnvelope[] {
-  return readStoredVaultRaw()?.vault.wallets ?? [];
+/** What is stored, letter by letter, whether or not this page can read it. */
+export function exportStoredText(): string | null {
+  try {
+    const texts = [getStorageOrNull()?.getItem(INSTANT_STORAGE_KEY), readStrayText()].filter((text) => text);
+    return texts.length > 0 ? texts.join("\n") : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Exports the encrypted vault JSON string for safe backup or cross-origin transfer.
  * Pass `publicKey` to export a single wallet's v2 envelope, or omit to export the full stored vault.
+ * Of an open wallet that the browser has lost, this page still has the encrypted entry.
  */
 export function exportEncryptedBackup(publicKey?: string): string | null {
-  const stored = readStoredVaultRaw();
-  if (!stored) return null;
-  if (publicKey) {
-    const found = stored.vault.wallets.find((entry) => entry.publicKey === publicKey);
-    return found ? JSON.stringify(found) : null;
-  }
-  return stored.raw;
+  const slot = readStored();
+  const vault = slot?.kind === "vault" && activeIn(slot) !== null ? slot : null;
+  const open = unlockedRecord?.address;
+  const stored = vault?.entries.find(({ wallet }) => wallet && wallet.publicKey === (publicKey ?? open ?? activeIn(vault)));
+  if (!stored && open && (publicKey ?? open) === open) return unlockedEntry;
+  if (publicKey) return stored?.text ?? null;
+  return vault && getStorageOrNull()!.getItem(INSTANT_STORAGE_KEY);
 }
 
 /**
@@ -948,64 +1092,53 @@ export function exportEncryptedBackup(publicKey?: string): string | null {
  */
 export async function createEncryptedTradeWallet(passcode: string): Promise<InstantWalletRecord> {
   validatePasscode(passcode);
+  refuseUnlessFillable();
   const { Keypair } = await import("@solana/web3.js");
   const kp = Keypair.generate();
   const secret = new Uint8Array(kp.secretKey);
-  const address = kp.publicKey.toBase58();
 
   try {
-    const envelope = await encryptSecretKey(secret, passcode);
-    upsertWalletsIntoVaultStrict([envelope], address);
-
-    const record = setUnlockedInMemory(address, secret);
-    notifyListeners();
-    return record;
+    return await storeAndOpen([await sealSecretKey(secret, passcode)], kp.publicKey.toBase58(), secret);
   } finally {
     secret.fill(0);
   }
 }
 
 /**
- * Imports an encrypted v2 single-wallet or v3 multi-wallet JSON backup, validates the passcode,
- * merges wallets into the multi-wallet vault without overwriting existing wallets, verifies persistence,
- * and unlocks the active imported wallet in memory.
+ * Imports an encrypted v2 single-wallet or v3 multi-wallet JSON backup and unlocks the wallet that the passcode opens (the
+ * backup's active one, if it opens that). The other wallets in it come along, as they may have passcodes of their own. A
+ * wallet that is in this browser already is replaced only if the passcode has just opened the copy in the backup.
  */
 export async function importEncryptedBackup(backupJson: string, passcode: string): Promise<InstantWalletRecord> {
   validatePasscode(passcode);
-  const backupVault = parseEncryptedVault(backupJson);
-  if (!backupVault) {
-    throw new Error("Invalid encrypted wallet backup JSON.");
-  }
+  const backup = readSlot(backupJson);
+  if (backup.kind === "unreadable" && backup.newer) throw new Error(NEWER_BACKUP_ERROR);
+  if (backup.kind !== "vault" || activeIn(backup) === null) throw new Error(INVALID_BACKUP_ERROR);
+  refuseUnlessFillable();
 
-  const targetEnvelope = backupVault.wallets.find((entry) => entry.publicKey === backupVault.activePublicKey);
-  if (!targetEnvelope) {
-    throw new Error("Invalid encrypted wallet backup JSON.");
-  }
-
-  const secret = await decryptSecretKey(targetEnvelope, passcode);
+  const found = await Promise.all(
+    backup.entries.map(async ({ text, wallet }) => wallet && { text, wallet, secret: await openEnvelope(wallet, passcode) }),
+  );
+  const wallets = found.filter((one) => one !== null);
   try {
-    const validated = await validateSolanaKeypairBytes(secret);
-    if (validated.address !== targetEnvelope.publicKey) {
-      validated.secret.fill(0);
-      throw new TradeWalletPasscodeError(WRONG_PASSCODE_ERROR);
-    }
-    try {
-      upsertWalletsIntoVaultStrict(backupVault.wallets, validated.address);
-      const record = setUnlockedInMemory(validated.address, validated.secret);
-      notifyListeners();
-      return record;
-    } finally {
-      validated.secret.fill(0);
-    }
+    const opened = wallets.filter(({ secret }) => secret !== null);
+    const target = opened.find(({ wallet }) => wallet.publicKey === backup.active) ?? opened[0];
+    if (!target) throw new TradeWalletPasscodeError(WRONG_PASSCODE_ERROR);
+    return await storeAndOpen(
+      wallets.map(({ text, wallet, secret }) => ({ text, wallet, proven: secret !== null })),
+      target.wallet.publicKey,
+      target.secret!,
+    );
   } finally {
-    secret.fill(0);
+    for (const { secret } of wallets) secret?.fill(0);
   }
 }
 
 /**
  * Validates and imports a Solana private key (Base58 or 64-byte JSON array) or an encrypted v2/v3 backup JSON,
  * stores ONLY the AES-256-GCM encrypted envelope in the multi-wallet vault with read-back verification
- * (preserving all existing wallets), and unlocks it in memory.
+ * (preserving all existing wallets), and unlocks it in memory. Whoever has the private key of a wallet that is stored
+ * here sets a new passcode for it this way.
  */
 export async function importEncryptedTradeWallet(secretInput: string, passcode: string): Promise<InstantWalletRecord> {
   validatePasscode(passcode);
@@ -1021,18 +1154,15 @@ export async function importEncryptedTradeWallet(secretInput: string, passcode: 
   const bytes = parseSecretKeyInput(trimmed);
   if (!bytes) throw new Error(INVALID_SECRET_INPUT_ERROR);
 
-  const validated = await validateSolanaKeypairBytes(bytes);
-  bytes.fill(0);
-
   try {
-    const envelope = await encryptSecretKey(validated.secret, passcode);
-    upsertWalletsIntoVaultStrict([envelope], validated.address);
-
-    const record = setUnlockedInMemory(validated.address, validated.secret);
-    notifyListeners();
-    return record;
+    const { address, secret } = await validateSolanaKeypairBytes(bytes);
+    try {
+      return await storeAndOpen([await sealSecretKey(secret, passcode)], address, secret);
+    } finally {
+      secret.fill(0);
+    }
   } finally {
-    validated.secret.fill(0);
+    bytes.fill(0);
   }
 }
 
@@ -1041,42 +1171,43 @@ export async function importEncryptedTradeWallet(secretInput: string, passcode: 
  * switches `activePublicKey` to it if different, and holds the secret key strictly in in-memory module state.
  */
 export async function unlockTradeWallet(passcode: string, targetPublicKey?: string): Promise<InstantWalletRecord> {
-  const stored = readStoredVaultRaw();
-  if (!stored) {
+  const slot = readStored();
+  if (slot === null) throw storageFailed(UNREAD_STORAGE_ERROR);
+  const address = slot.kind === "vault" ? (targetPublicKey ?? activeIn(slot)) : null;
+  if (slot.kind === "unreadable" || (slot.kind === "vault" && slot.entries.length > 0 && activeIn(slot) === null)) {
+    throw new TradeWalletUnreadableError(slot.kind === "unreadable" && slot.newer);
+  }
+  if (slot.kind !== "vault" || address === null) {
     if (hasLegacyPlaintextWallet()) {
-      throw new Error("Legacy unencrypted wallet detected. Set a passcode to encrypt and migrate it first.");
+      throw new Error("This wallet is not encrypted yet. Set a passcode for it first.");
     }
-    throw new Error("No encrypted trade wallet found in this browser.");
+    throw new Error("There is no wallet in this browser yet.");
   }
 
-  const resolvedPublicKey = targetPublicKey ?? stored.vault.activePublicKey;
-  const targetEnvelope = stored.vault.wallets.find((entry) => entry.publicKey === resolvedPublicKey);
-  if (!targetEnvelope) {
-    throw new Error("Selected wallet was not found in this browser's encrypted vault.");
+  const entries = slot.entries.flatMap(({ text, wallet }) => (wallet?.publicKey === address ? { text, wallet } : []));
+  if (entries.length === 0) {
+    throw new Error("This wallet is no longer in this browser.");
   }
 
-  const secret = await decryptSecretKey(targetEnvelope, passcode);
+  let opened: { text: string; secret: Uint8Array } | null = null;
+  for (const { text, wallet } of entries) {
+    const secret = await openEnvelope(wallet, passcode);
+    if (secret) {
+      opened = { text, secret };
+      break;
+    }
+  }
+  if (!opened) throw new TradeWalletPasscodeError(WRONG_PASSCODE_ERROR);
+
+  const { text, secret } = opened;
   try {
-    const validated = await validateSolanaKeypairBytes(secret);
-    if (validated.address !== targetEnvelope.publicKey) {
-      validated.secret.fill(0);
-      throw new TradeWalletPasscodeError(WRONG_PASSCODE_ERROR);
-    }
-    try {
-      if (stored.vault.activePublicKey !== validated.address) {
-        writeVaultPayloadStrict({
-          version: 3,
-          activePublicKey: validated.address,
-          wallets: stored.vault.wallets,
-        });
-      }
-      const record = setUnlockedInMemory(validated.address, validated.secret);
+    return await oneTabAtATime(async () => {
+      chooseStored(address);
+      const record = setUnlockedInMemory(address, secret, text);
       lastStorageError = null;
       notifyListeners();
       return record;
-    } finally {
-      validated.secret.fill(0);
-    }
+    });
   } finally {
     secret.fill(0);
   }
@@ -1087,69 +1218,66 @@ export async function switchTradeWallet(publicKey: string, passcode: string): Pr
   return unlockTradeWallet(passcode, publicKey);
 }
 
+/** Names a wallet of the vault as the chosen one. Changes nothing if it is that already or is not there. */
+function chooseStored(publicKey: string): void {
+  changeSlot((slot) => {
+    if (slot.kind !== "vault" || activeIn(slot) === publicKey) return null;
+    return slot.entries.some(({ wallet }) => wallet?.publicKey === publicKey) ? { ...slot, active: publicKey } : null;
+  });
+}
+
 /** Changes the selected active wallet in the vault without unlocking it; locks memory if switching away from the unlocked wallet. */
 export function selectActiveTradeWallet(publicKey: string): void {
-  const stored = readStoredVaultRaw();
-  if (!stored) throw new Error("No encrypted trade wallet found in this browser.");
-  if (!stored.vault.wallets.some((entry) => entry.publicKey === publicKey)) {
-    throw new Error("Selected wallet was not found in this browser's encrypted vault.");
+  const slot = readStored();
+  if (slot?.kind !== "vault" || !readableIn(slot).some((wallet) => wallet.publicKey === publicKey)) {
+    throw new Error("This wallet is no longer in this browser.");
   }
-  if (stored.vault.activePublicKey === publicKey) return;
-
-  writeVaultPayloadStrict({
-    version: 3,
-    activePublicKey: publicKey,
-    wallets: stored.vault.wallets,
-  });
-
+  chooseStored(publicKey);
   if (unlockedRecord && unlockedRecord.address !== publicKey) {
     clearUnlockedInMemory();
   }
   notifyListeners();
 }
 
-/** Removes a single encrypted wallet from the multi-wallet vault without touching any other saved wallets. */
+/**
+ * Removes a single encrypted wallet from the multi-wallet vault without touching any other saved wallets, and forgets its
+ * key if it is open. Other tabs are told that this is meant, so that they forget it as well.
+ */
 export function removeEncryptedTradeWallet(publicKey: string): void {
-  const stored = readStoredVaultRaw();
-  if (!stored) {
-    clearUnlockedInMemory();
-    notifyListeners();
-    return;
+  const storage = getStorageOrNull();
+  try {
+    storage?.setItem(REMOVED_STORAGE_KEY, publicKey);
+  } catch {
+    // Another tab that has this wallet open then says that it is no longer stored.
   }
-
-  const remaining = stored.vault.wallets.filter((entry) => entry.publicKey !== publicKey);
-  if (unlockedRecord && unlockedRecord.address === publicKey) {
-    clearUnlockedInMemory();
-  }
-
-  if (remaining.length === 0) {
-    const storage = getStorageOrNull();
-    if (storage) {
-      try {
-        storage.removeItem(INSTANT_STORAGE_KEY);
-      } catch {
-        // Storage may be restricted.
-      }
+  try {
+    changeSlot((slot) => {
+      if (slot.kind !== "vault") return null;
+      const entries = slot.entries.filter(({ wallet }) => wallet?.publicKey !== publicKey);
+      if (entries.length === slot.entries.length) return null;
+      const next = { ...slot, entries };
+      return { ...next, active: activeIn(next) ?? "" };
+    });
+  } finally {
+    try {
+      storage?.removeItem(REMOVED_STORAGE_KEY);
+    } catch {
+      // It names a wallet that is gone and does no harm.
     }
-    clearUnlockedInMemory();
-    notifyListeners();
-    return;
   }
+  if (unlockedRecord?.address === publicKey) clearUnlockedInMemory();
+  notifyListeners();
+}
 
-  const nextActive =
-    stored.vault.activePublicKey === publicKey || !remaining.some((entry) => entry.publicKey === stored.vault.activePublicKey)
-      ? remaining[0].publicKey
-      : stored.vault.activePublicKey;
-
-  writeVaultPayloadStrict({
-    version: 3,
-    activePublicKey: nextActive,
-    wallets: remaining,
-  });
-
-  if (unlockedRecord && unlockedRecord.address !== nextActive) {
-    clearUnlockedInMemory();
+/** Stores the open wallet once more, after the browser has lost it. Its entry is encrypted with the passcode it had. */
+export function saveOpenTradeWallet(): void {
+  const entry = unlockedEntry && readSlot(unlockedEntry);
+  if (!unlockedRecord || !unlockedEntry || !entry || entry.kind !== "vault") {
+    throw new Error("No wallet is open in this page.");
   }
+  const added: Added[] = [{ text: unlockedEntry, wallet: entry.entries[0].wallet!, proven: true }];
+  const { address } = unlockedRecord;
+  changeSlot((slot) => withWallets(vaultToFill(slot, added), added, address));
   notifyListeners();
 }
 
@@ -1160,33 +1288,28 @@ export function lockTradeWallet(): void {
 }
 
 /**
- * Encrypts a detected legacy v1 plaintext key with AES-256-GCM (PBKDF2-SHA256, 210,000 iterations),
+ * Encrypts every detected legacy v1 plaintext key with AES-256-GCM (PBKDF2-SHA256, 210,000 iterations),
  * preserves any existing encrypted wallets, verifies exact read-back persistence in `localStorage`,
  * then permanently removes the legacy plaintext entry for that exact verified address.
  */
 export async function migrateLegacyPlaintextWallet(passcode: string): Promise<InstantWalletRecord> {
   validatePasscode(passcode);
-  const legacy = readLegacyPlaintextEntry();
-  if (!legacy) {
-    throw new Error("No legacy unencrypted wallet found to migrate.");
+  const keys = readPlainKeys();
+  if (keys.length === 0) {
+    throw new Error("There is no unencrypted wallet in this browser.");
   }
 
+  const secrets: Uint8Array[] = [];
   try {
-    const validated = await validateSolanaKeypairBytes(legacy.secret);
-    try {
-      const envelope = await encryptSecretKey(validated.secret, passcode);
-      upsertWalletsIntoVaultStrict([envelope], validated.address, {
-        strictLegacyDelete: legacy.key === LEGACY_INSTANT_STORAGE_KEY,
-      });
-
-      const record = setUnlockedInMemory(validated.address, validated.secret);
-      notifyListeners();
-      return record;
-    } finally {
-      validated.secret.fill(0);
+    const added: Added[] = [];
+    for (const key of keys) {
+      const { secret } = await validateSolanaKeypairBytes(key);
+      secrets.push(secret);
+      added.push(await sealSecretKey(secret, passcode));
     }
+    return await storeAndOpen(added, added[0].wallet.publicKey, secrets[0]);
   } finally {
-    legacy.secret.fill(0);
+    for (const key of [...keys, ...secrets]) key.fill(0);
   }
 }
 
@@ -1194,11 +1317,6 @@ export async function migrateLegacyPlaintextWallet(passcode: string): Promise<In
  * Creates a new encrypted Instant Trade Wallet. Requires a passcode of at least 6 characters at compile time and runtime.
  */
 export async function createInstantWallet(passcode: string): Promise<InstantWalletRecord> {
-  if (typeof passcode !== "string" || passcode.length < MIN_PASSCODE_LENGTH) {
-    throw new TradeWalletPasscodeError(
-      `Set a passcode (at least ${MIN_PASSCODE_LENGTH} characters) to create an encrypted Instant Trade Wallet.`,
-    );
-  }
   return createEncryptedTradeWallet(passcode);
 }
 
@@ -1206,26 +1324,16 @@ export async function createInstantWallet(passcode: string): Promise<InstantWall
  * Imports and encrypts an Instant Trade Wallet. Requires a passcode of at least 6 characters at compile time and runtime.
  */
 export async function importInstantWallet(input: string, passcode: string): Promise<InstantWalletRecord> {
-  if (typeof passcode !== "string" || passcode.length < MIN_PASSCODE_LENGTH) {
-    throw new TradeWalletPasscodeError(
-      `Set a passcode (at least ${MIN_PASSCODE_LENGTH} characters) to import and encrypt an Instant Trade Wallet.`,
-    );
-  }
   return importEncryptedTradeWallet(input, passcode);
 }
 
 /**
- * Returns the unlocked in-memory trade wallet record ONLY when it matches the active vault address,
- * or `null` when locked, mismatched, unmigrated, or absent.
- * Never loads or exposes unencrypted plaintext keys from `localStorage`.
+ * Returns the unlocked in-memory trade wallet record, or `null` when locked, unmigrated, or absent, or when another tab
+ * has chosen another wallet since. Never loads or exposes unencrypted plaintext keys from `localStorage`.
  */
 export function loadInstantWallet(): InstantWalletRecord | null {
-  if (!unlockedRecord || unlockedRecord.secret.every((b) => b === 0)) return null;
-  const stored = readStoredVaultRaw();
-  if (!stored || stored.vault.activePublicKey !== unlockedRecord.address) {
-    clearUnlockedInMemory();
-    return null;
-  }
+  if (!unlockedRecord) return null;
+  refreshSnapshot();
   return unlockedRecord;
 }
 
@@ -1235,24 +1343,7 @@ export function exportInstantSecretKey(): string | null {
   return record ? encodeSecretKey(record.secret) : null;
 }
 
-/** Permanently wipes in-memory secret bytes and removes all encrypted and legacy v1 storage entries. */
-export function clearInstantWallet(): void {
-  clearUnlockedInMemory();
-  sessionBuffer = null;
-  const storage = getStorageOrNull();
-  if (storage) {
-    try {
-      storage.removeItem(INSTANT_STORAGE_KEY);
-      storage.removeItem(LEGACY_INSTANT_STORAGE_KEY);
-    } catch {
-      // Storage may be unavailable in restricted browser contexts.
-    }
-  }
-  lastStorageError = null;
-  notifyListeners();
-}
-
-/** Signs a legacy `Transaction` or `VersionedTransaction` locally with an unlocked 64-byte Solana secret key. */
+/** Signs a legacy `Transaction` or `VersionedTransaction` locally with the unlocked key of the wallet that pays for it. */
 export async function signWithSecret<T>(transaction: T, secret: Uint8Array): Promise<T> {
   if (secret.length !== SECRET_KEY_BYTES) {
     throw new Error("Solana secret key must be exactly 64 bytes.");
@@ -1262,14 +1353,19 @@ export async function signWithSecret<T>(transaction: T, secret: Uint8Array): Pro
   }
 
   const web3 = await import("@solana/web3.js");
+  if (secret.every((byte) => byte === 0)) {
+    throw new Error("Trade wallet is locked. Unlock with your passcode to sign.");
+  }
   const keypair = web3.Keypair.fromSecretKey(secret, { skipValidation: false });
 
   if (transaction instanceof web3.VersionedTransaction) {
+    if (!transaction.message.staticAccountKeys[0]?.equals(keypair.publicKey)) throw new Error(OTHER_PAYER_ERROR);
     transaction.sign([keypair]);
     return transaction;
   }
 
   if (transaction instanceof web3.Transaction) {
+    if (!transaction.feePayer?.equals(keypair.publicKey)) throw new Error(OTHER_PAYER_ERROR);
     transaction.partialSign(keypair);
     return transaction;
   }
