@@ -33,7 +33,7 @@ export function Fees({ bank, vein, className = "" }: { bank: Bank | null; vein: 
       <p className="figures mt-4 whitespace-nowrap text-[clamp(3.1rem,6.2vw,5.4rem)]">
         {bank ? <NumberFlow value={bank.earned} format={{ maximumFractionDigits: digits(bank.earned) }} suffix={unit(bank)} locales="en-US" /> : "…"}
       </p>
-      <p className="mt-2 min-h-7 text-[18px] text-white/70">{bank && (bank.coin ? `About ${dollars(bank.earned * bank.usd)}, all since the launch` : "Every trade on pump.fun leaves one behind.")}</p>
+      <p className="mt-2 min-h-7 text-[18px] text-white/70">{bank && (bank.coin ? `${dollars(bank.earned * bank.usd)} since the launch` : "Every trade on pump.fun leaves one behind.")}</p>
 
       <Rack bank={bank} view={view} />
       {/* The vein is drawn in here, out to the edge of the card. */}

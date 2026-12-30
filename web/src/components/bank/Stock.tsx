@@ -5,13 +5,11 @@ import { ArrowDown, LockKey } from "@phosphor-icons/react";
 import type { RefObject } from "react";
 import type { Bank } from "@/lib/bank-types";
 import { Button } from "../Button";
-import { BAG } from "./circuit";
 import { coins, COMPACT, digits, ticker, unit } from "./figures";
 
 /** The card the bag hangs in. The heart beats in its lower left corner, so the words stay above it. */
 export function Stock({ bank, room, onLook }: { bank: Bank | null; room: RefObject<HTMLElement | null>; onLook: () => void }) {
   const bought = bank?.bought ?? 0;
-  const full = Math.floor(bought / BAG);
   // The wallet launched the coin as well, so it may hold coins that no fee has paid for. Those are not the bank's.
   const locked = bank?.locked?.coins ? bank.locked : null;
   const all = (bank?.held ?? 0) + (locked?.coins ?? 0) >= bought * 0.999999;
@@ -24,10 +22,10 @@ export function Stock({ bank, room, onLook }: { bank: Bank | null; room: RefObje
         </p>
         {bank?.coin ? (
           <>
-            <p className="mt-2 text-[17px] leading-snug text-white/85">{full ? `${full} full ${full === 1 ? "bag" : "bags"}, and one is filling` : bought ? "The first bag is filling" : "The first bag waits for its first buy"}</p>
             {locked && (
-              <a href={locked.page} target="_blank" rel="noreferrer" className="group mt-3 inline-flex items-center gap-2 text-[17px] font-semibold leading-snug text-white transition-colors hover:text-accent">
-                <LockKey size={20} weight="fill" className="shrink-0 text-accent" /> <span>{coins(locked.coins)} locked, {(locked.share * 100).toFixed(1).replace(/\.0$/, "")}% of the supply</span>
+              <a href={locked.page} target="_blank" rel="noreferrer" className="group mt-5 flex w-fit items-start gap-2.5 text-[17px] leading-snug transition-colors hover:text-accent">
+                <LockKey size={22} weight="fill" className="shrink-0 text-accent" />
+                <span className="whitespace-nowrap font-semibold">{coins(locked.coins)} locked<span className="block font-normal text-white/75">{(locked.share * 100).toFixed(1).replace(/\.0$/, "")}% of supply</span></span>
               </a>
             )}
             {bought > 0 && !(locked && all) && (

@@ -21,7 +21,8 @@ export function Ledger({ bank, tab, onTab, place }: { bank: Bank; tab: Tab; onTa
   const buys = tab === "buys";
   const all = buys ? bank.buys : bank.claims;
   const shown = Math.min(room, all.length);
-  const most = Math.max(...all.map((row) => (buys ? row[3] ?? 0 : row[2])), 0) || 1;
+  // The bars compare the rows that are in sight: beside the very first buy, all others would be nothing.
+  const most = Math.max(...all.slice(0, shown).map((row) => (buys ? row[3] ?? 0 : row[2])), 0) || 1;
   const columns = `grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 px-5 sm:px-8 ${buys ? "lg:grid-cols-[1.1fr_1.7fr_1fr_1.1fr_24px]" : "lg:grid-cols-[1.1fr_1.7fr_1.1fr_24px]"}`;
 
   return (

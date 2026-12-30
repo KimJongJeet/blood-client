@@ -1,7 +1,6 @@
 "use client";
 
 import NumberFlow from "@number-flow/react";
-import { Heart } from "@phosphor-icons/react";
 import { motion, useReducedMotion } from "motion/react";
 import type { Bank } from "@/lib/bank-types";
 import { amount, digits, unit } from "./figures";
@@ -20,20 +19,8 @@ export function NextBuy({ bank }: { bank: Bank | null }) {
   const missing = Math.max(needs - has, 0);
   return (
     <section className="card overflow-hidden">
-      <div className="grid gap-x-10 gap-y-6 p-5 sm:p-8 lg:grid-cols-[1fr_auto]">
-        <div>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
-            <h2 className="font-display text-[28px] leading-[1.13]">Next buy</h2>
-            {bank?.coin && (
-              <p className="flex h-10 items-center gap-2 whitespace-nowrap rounded-full border border-white/15 px-3.5 text-[16px] font-medium text-white/85">
-                <Heart size={18} weight="fill" className="animate-throb text-accent" style={{ animationDuration: full ? "0.5s" : "1.05s" }} /> {full ? "Buying" : "Filling"}
-              </p>
-            )}
-          </div>
-          <p className="mt-3 min-h-8 max-w-[56ch] text-[18px] leading-relaxed text-white/70">
-            {bank && (!bank.coin ? "Every fee runs in here. At the mark, the heart buys." : full ? "The mark is reached. The heart buys now." : "At the mark, the heart buys by itself.")}
-          </p>
-        </div>
+      <div className="flex flex-wrap items-start justify-between gap-x-10 gap-y-6 p-5 sm:p-8">
+        <h2 className="font-display text-[28px] leading-[1.13]">{bank?.coin && full ? "Buying now" : "Next buy"}</h2>
         <dl className="flex gap-x-10 sm:gap-x-12">
           <Fact name="Ready for it">{bank ? <NumberFlow value={has} format={{ maximumFractionDigits: digits(has) }} suffix={unit(bank)} locales="en-US" /> : "…"}</Fact>
           {bank?.coin && marked && <Fact name="Still missing"><NumberFlow value={missing} format={{ maximumFractionDigits: digits(missing) }} suffix={unit(bank)} locales="en-US" /></Fact>}
