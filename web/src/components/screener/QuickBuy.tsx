@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowUpRight, CaretDown, Check, Lightning, ShieldCheck, SpinnerGap, WarningCircle, X } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { elsewhere } from "@/lib/block";
 import { doSwap, type Stage } from "@/lib/carry";
 import { readHoldings } from "@/lib/holdings";
@@ -11,6 +11,11 @@ import { quote } from "@/lib/quote";
 import { createStore } from "@/lib/store";
 import { nice, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN } from "@/lib/tokens";
+import {
+  getTradeWalletState,
+  SERVER_TRADE_WALLET_STATE,
+  subscribeTradeWallet,
+} from "@/lib/trade-wallet";
 import { useMevShield } from "@/lib/use-mev-shield";
 import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { SolMark } from "../icons/BrandIcons";
@@ -256,9 +261,20 @@ async function executeQuickBuy(line: Line) {
     return;
   }
 
+  const vaultState = getTradeWalletState();
   let user = wallet.get().address;
   if (!user) {
-    user = await connectWallet();
+    if (vaultState.storageError) {
+      openWalletDialog("instant");
+      showNotice(line.mint, label, "error", "Browser storage failed. Check your encrypted vault before trading.");
+      return;
+    }
+    if (vaultState.status === "legacy_unencrypted") {
+      openWalletDialog("instant");
+      showNotice(line.mint, label, "error", "Encrypt your legacy unencrypted Trade Wallet with a passcode first.");
+      return;
+    }
+    user = await connectWallet(vaultState.status === "locked" ? "instant" : "default");
     if (!user) return;
   }
 
@@ -364,6 +380,11 @@ async function executeQuickBuy(line: Line) {
 /** Compact toolbar control placed beside Filters to set Quick Buy SOL amount and slippage. */
 export function QuickBuyControl() {
   const { address, instant, instantAddress } = wallet.use();
+  const vault = useSyncExternalStore(
+    subscribeTradeWallet,
+    getTradeWalletState,
+    () => SERVER_TRADE_WALLET_STATE,
+  );
   const isInstant = Boolean(address && instant);
   const config = useQuickBuyConfig();
   const mev = useMevShield();
@@ -713,33 +734,55 @@ export function QuickBuyControl() {
                   <Lightning size={12} weight="fill" aria-hidden className="shrink-0 text-up" />
                   Instant · 0 popups
                 </span>
+              ) : vault.storageError ? (
+                <span className="font-medium text-down">Storage error</span>
+              ) : vault.legacyPublicKey ? (
+                <span className="font-medium text-accent">Legacy wallet</span>
+              ) : vault.status === "locked" ? (
+                <span>Vault locked</span>
               ) : (
                 <span>Wallet popup</span>
               )}
             </div>
             {isInstant ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setOpen(false);
-                  openWalletDialog("fund");
-                }}
-                className="mt-2 flex h-8 w-full items-center justify-center rounded-[8px] border border-white/15 bg-well text-[12.5px] font-semibold text-white/90 transition-colors hover:border-white/35 hover:text-white"
-              >
-                Manage / Fund
-              </button>
+              <div className="mt-2 grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    openWalletDialog("fund");
+                  }}
+                  className="flex h-8 w-full items-center justify-center rounded-[8px] border border-white/15 bg-well text-[12.5px] font-semibold text-white/90 transition-colors hover:border-white/35 hover:text-white"
+                >
+                  Fund
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    openWalletDialog("instant");
+                  }}
+                  className="flex h-8 w-full items-center justify-center rounded-[8px] border border-white/15 bg-well text-[12.5px] font-semibold text-white/90 transition-colors hover:border-white/35 hover:text-white"
+                >
+                  Vault / Lock
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
                 onClick={() => {
                   setOpen(false);
-                  if (instantAddress) setWalletMode("instant");
+                  if (vault.status === "unlocked" && instantAddress) setWalletMode("instant");
                   else openWalletDialog("instant");
                 }}
                 className="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-[8px] border border-white/15 bg-well text-[12.5px] font-semibold text-white/90 transition-colors hover:border-up/50 hover:bg-[#0f1a15] hover:text-up"
               >
                 <Lightning size={12} weight="fill" aria-hidden className="shrink-0 text-up" />
-                Enable 1-click
+                {vault.legacyPublicKey
+                  ? "Encrypt legacy wallet"
+                  : vault.status === "locked"
+                    ? "Unlock 1-click vault"
+                    : "Enable 1-click"}
               </button>
             )}
           </div>

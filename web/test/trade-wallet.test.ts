@@ -39,10 +39,13 @@ import {
   migrateLegacyPlaintextWallet,
   MIN_PASSCODE_LENGTH,
   parseEncryptedEnvelope,
+  parseEncryptedVault,
   parseSecretKeyInput,
   PBKDF2_ITERATIONS,
   publicKeyFromSecret,
+  removeEncryptedTradeWallet,
   signWithSecret,
+  switchTradeWallet,
   TradeWalletPasscodeError,
   TradeWalletStorageError,
   unlockTradeWallet,
@@ -110,11 +113,26 @@ function withMockWindowStorage<T>(
   }
 
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const previousLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "window", {
     value: mockWindow,
     configurable: true,
     writable: true,
   });
+  if (options?.denyStorageAccess) {
+    Object.defineProperty(globalThis, "localStorage", {
+      get() {
+        throw new Error("SecurityError: localStorage access denied");
+      },
+      configurable: true,
+    });
+  } else {
+    Object.defineProperty(globalThis, "localStorage", {
+      value: localStorageMock,
+      configurable: true,
+      writable: true,
+    });
+  }
 
   const restore = () => {
     clearInstantWallet();
@@ -122,6 +140,11 @@ function withMockWindowStorage<T>(
       Object.defineProperty(globalThis, "window", previousWindow);
     } else {
       delete (globalThis as Record<string, unknown>).window;
+    }
+    if (previousLocalStorage) {
+      Object.defineProperty(globalThis, "localStorage", previousLocalStorage);
+    } else {
+      delete (globalThis as Record<string, unknown>).localStorage;
     }
   };
 
@@ -368,10 +391,18 @@ test("encrypted trade wallet lifecycle: create, lock, unlock, wrong-passcode rej
   await withMockWindowStorage(async (backing) => {
     assert.equal(getTradeWalletStatus(), "empty");
 
-    // Calling legacy wrappers without a passcode MUST refuse and NEVER store plaintext.
-    await assert.rejects(() => createInstantWallet(), TradeWalletPasscodeError);
+    // Calling wrappers with empty/short or missing passcode MUST refuse and NEVER store plaintext.
+    await assert.rejects(() => createInstantWallet(""), TradeWalletPasscodeError);
     await assert.rejects(
-      () => importInstantWallet(encodeSecretKey(Keypair.generate().secretKey)),
+      () => (createInstantWallet as unknown as () => Promise<unknown>)(),
+      TradeWalletPasscodeError,
+    );
+    await assert.rejects(
+      () => importInstantWallet(encodeSecretKey(Keypair.generate().secretKey), "short"),
+      TradeWalletPasscodeError,
+    );
+    await assert.rejects(
+      () => (importInstantWallet as unknown as (input: string) => Promise<unknown>)(encodeSecretKey(Keypair.generate().secretKey)),
       TradeWalletPasscodeError,
     );
     assert.equal(backing.size, 0);
@@ -597,6 +628,7 @@ test("storage write failures and read-back verification mismatches throw TradeWa
 type TxRouteMocks = {
   seenByNode: (sig: string) => Promise<unknown>;
   readMarket: (path: string, ttl: number) => Promise<string | null>;
+  readState: (path: string, ttl: number) => Promise<string | null>;
   bloodGetSignatureStatuses: (sigs: readonly string[]) => Promise<{
     value: Array<{
       slot: number;
@@ -618,6 +650,7 @@ type TxRouteMocks = {
 const activeTxMocks: TxRouteMocks = {
   seenByNode: async () => null,
   readMarket: async () => null,
+  readState: async () => null,
   bloodGetSignatureStatuses: async () => ({ value: [null], source: "blood-svm", rpcCalls: 0 }),
   rpc: async () => null,
 };
@@ -671,6 +704,19 @@ registerHooksFn?.({
       const target = resolve(WEB_ROOT, "src", `${specifier.slice(2)}.ts`);
       return { shortCircuit: true, url: pathToFileURL(target).href };
     }
+    if (
+      specifier.startsWith("./") &&
+      typeof context.parentURL === "string" &&
+      context.parentURL.startsWith("file:") &&
+      !specifier.endsWith(".ts") &&
+      !specifier.endsWith(".tsx") &&
+      !specifier.endsWith(".js")
+    ) {
+      const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`);
+      if (existsSync(candidate)) {
+        return { shortCircuit: true, url: pathToFileURL(candidate).href };
+      }
+    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
@@ -714,6 +760,7 @@ registerHooksFn?.({
         format: "module",
         source: `
           export const readMarket = (path, ttl) => globalThis.__BLOOD_TX_ROUTE_MOCKS__.readMarket(path, ttl);
+          export const readState = (path, ttl) => globalThis.__BLOOD_TX_ROUTE_MOCKS__.readState(path, ttl);
         `,
       };
     }
@@ -764,29 +811,23 @@ test("/api/tx/[signature] NEVER returns 'done' for failed, meta:null, bloodUnver
   activeTxMocks.seenByNode = async () => ({ leaders: 3, slot: 350_000_001, ms: 210, over: false });
   activeTxMocks.readMarket = async () =>
     JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_001, ok: false, err: { InstructionError: [0, { Custom: 6002 }] } } });
+  activeTxMocks.readState = async () => null;
   activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-svm", rpcCalls: 0 });
   activeTxMocks.rpc = async () => {
-    throw new Error("should not be needed for decoded SVM failure");
+    throw new Error("external RPC must never be called by /api/tx");
   };
   const c1 = await callTx();
   assert.equal(c1.status, 200);
   assert.equal(c1.body.status, "failed");
   assert.ok(c1.body.error);
 
-  // Case 2: Blood SVM returns ok: false without detailed err, RPC confirms InstructionError -> "failed"
+  // Case 2: Blood SVM returns ok: false without detailed err -> still "failed" (never "done", never calls external RPC)
   activeTxMocks.readMarket = async () => JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_002, ok: false } });
-  activeTxMocks.rpc = async (method) => {
-    if (method === "getSignatureStatuses") {
-      return { value: [{ slot: 350_000_002, err: { InstructionError: [2, { Custom: 6002 }] }, confirmationStatus: "confirmed" }] };
-    }
-    return null;
-  };
   const c2 = await callTx();
   assert.equal(c2.body.status, "failed");
   assert.notEqual(c2.body.status, "done");
 
-  // Case 3: Blood SVM returns ok: true with meta: null (unverified!) while real chain failed -> cross-checks RPC -> "failed"
-  let rpcChecked = 0;
+  // Case 3: Blood SVM returns ok: true with meta: null (unverified!) -> "unknown" (never "done", never calls external RPC)
   activeTxMocks.readMarket = async () =>
     JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_003, ok: true, meta: null } });
   activeTxMocks.bloodGetSignatureStatuses = async () => ({
@@ -794,18 +835,12 @@ test("/api/tx/[signature] NEVER returns 'done' for failed, meta:null, bloodUnver
     source: "blood-state",
     rpcCalls: 0,
   });
-  activeTxMocks.rpc = async (method) => {
-    rpcChecked++;
-    if (method === "getSignatureStatuses") {
-      return { value: [{ slot: 350_000_003, err: { InstructionError: [1, "InsufficientFunds"] }, confirmationStatus: "finalized" }] };
-    }
-    return null;
-  };
   const c3 = await callTx();
-  assert.ok(rpcChecked >= 1);
-  assert.equal(c3.body.status, "failed");
+  assert.equal(c3.body.status, "unknown");
+  assert.equal(c3.body.unverified, true);
+  assert.equal(c3.headers.get("X-Blood-Verified"), "0");
 
-  // Case 4: Blood SVM returns bloodUnverified: true and verified RPC is offline -> "pending" (unverified), NEVER "done"!
+  // Case 4: Blood SVM returns bloodUnverified: true -> "unknown" (unverified), NEVER "done"!
   activeTxMocks.readMarket = async () =>
     JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_004, ok: true, bloodUnverified: true } });
   activeTxMocks.bloodGetSignatureStatuses = async () => ({
@@ -813,51 +848,42 @@ test("/api/tx/[signature] NEVER returns 'done' for failed, meta:null, bloodUnver
     source: "blood-state",
     rpcCalls: 0,
   });
-  activeTxMocks.rpc = async () => {
-    throw new Error("RPC timeout");
-  };
   const c4 = await callTx();
   assert.equal(c4.status, 200);
-  assert.equal(c4.body.status, "pending");
+  assert.equal(c4.body.status, "unknown");
   assert.equal(c4.body.unverified, true);
   assert.equal(c4.headers.get("X-Blood-Verified"), "0");
 
-  // Case 5: Blood State NVMe claims err: null + confirmed, verified RPC getSignatureStatuses returns [null],
-  // falls through to getTransaction which shows meta.err != null -> "failed" (NEVER "done"!)
+  // Case 5: Blood State `/state/tx` returns execVerified: true with err != null -> "failed" (NEVER "done"!)
   activeTxMocks.readMarket = async () => null;
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({
-    value: [{ slot: 350_000_005, confirmations: null, err: null, confirmationStatus: "confirmed" }],
-    source: "blood-state",
-    rpcCalls: 0,
-  });
-  activeTxMocks.rpc = async (method) => {
-    if (method === "getSignatureStatuses") return { value: [null] };
-    if (method === "getTransaction") {
-      return { slot: 350_000_005, meta: { err: { InstructionError: [0, { Custom: 1 }] }, logMessages: ["Program log: insufficient funds"] } };
-    }
-    return null;
-  };
+  activeTxMocks.readState = async () =>
+    JSON.stringify({
+      signature: TEST_SIG,
+      slot: 350_000_005,
+      execVerified: true,
+      err: { InstructionError: [0, { Custom: 1 }] },
+      logs: ["Program log: insufficient funds"],
+    });
+  activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-state", rpcCalls: 0 });
   const c5 = await callTx();
   assert.equal(c5.body.status, "failed");
   assert.match(c5.body.error ?? "", /not enough|wallet/i);
 
-  // Case 6: Blood Node claims confirmed (non-executing shred reader), verified RPC getTransaction returns meta: null -> "pending" (NEVER "done"!)
+  // Case 6: Blood Node/State claims confirmed without execVerified -> "unknown" (NEVER "done"!)
+  activeTxMocks.readState = async () =>
+    JSON.stringify({ signature: TEST_SIG, slot: 350_000_006, execVerified: false, meta: null });
   activeTxMocks.bloodGetSignatureStatuses = async () => ({
     value: [{ slot: 350_000_006, confirmations: null, err: null, confirmationStatus: "confirmed" }],
     source: "blood-node",
     rpcCalls: 0,
   });
-  activeTxMocks.rpc = async (method) => {
-    if (method === "getSignatureStatuses") return { value: [null] };
-    if (method === "getTransaction") return { slot: 350_000_006, meta: null };
-    return null;
-  };
   const c6 = await callTx();
-  assert.equal(c6.body.status, "pending");
+  assert.equal(c6.body.status, "unknown");
   assert.equal(c6.body.unverified, true);
   assert.equal(c6.headers.get("X-Blood-Verified"), "0");
 
   // Case 7: Blood Chain returns err != null directly -> "failed" immediately
+  activeTxMocks.readState = async () => null;
   activeTxMocks.bloodGetSignatureStatuses = async () => ({
     value: [{ slot: 350_000_007, confirmations: null, err: "BlockhashNotFound", confirmationStatus: "confirmed" }],
     source: "blood-svm",
@@ -866,31 +892,17 @@ test("/api/tx/[signature] NEVER returns 'done' for failed, meta:null, bloodUnver
   const c7 = await callTx();
   assert.equal(c7.body.status, "failed");
 
-  // Case 8: Unverified Blood SVM `{ ok: true }` without verified/executed/meta proof while RPC says "processed" -> "pending" (NEVER "done"!)
+  // Case 8: Unverified Blood SVM `{ ok: true }` without verified/executed/meta proof -> "unknown" (NEVER "done"!)
   activeTxMocks.readMarket = async () => JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_008, ok: true } });
   activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-svm", rpcCalls: 0 });
-  activeTxMocks.rpc = async (method) => {
-    if (method === "getSignatureStatuses") {
-      return { value: [{ slot: 350_000_008, err: null, confirmationStatus: "processed" }] };
-    }
-    return null;
-  };
   const c8 = await callTx();
-  assert.equal(c8.body.status, "pending");
+  assert.equal(c8.body.status, "unknown");
 
-  // Case 9: Verified upstream RPC explicitly confirms err: null + confirmed -> "done" with X-Blood-Verified: 1
+  // Case 9: Blood State `/state/tx` explicitly confirms execVerified: true, ok: true, err: null -> "done" with X-Blood-Verified: 1 at 0 external RPC
   activeTxMocks.readMarket = async () => null;
-  activeTxMocks.bloodGetSignatureStatuses = async () => ({
-    value: [{ slot: 350_000_009, confirmations: null, err: null, confirmationStatus: "confirmed" }],
-    source: "blood-state",
-    rpcCalls: 0,
-  });
-  activeTxMocks.rpc = async (method) => {
-    if (method === "getSignatureStatuses") {
-      return { value: [{ slot: 350_000_009, err: null, confirmationStatus: "confirmed" }] };
-    }
-    return null;
-  };
+  activeTxMocks.readState = async () =>
+    JSON.stringify({ signature: TEST_SIG, slot: 350_000_009, execVerified: true, ok: true, err: null });
+  activeTxMocks.bloodGetSignatureStatuses = async () => ({ value: [null], source: "blood-state", rpcCalls: 0 });
   const c9 = await callTx();
   assert.equal(c9.body.status, "done");
   assert.equal(c9.body.slot, 350_000_009);
@@ -899,9 +911,7 @@ test("/api/tx/[signature] NEVER returns 'done' for failed, meta:null, bloodUnver
   // Case 10: Blood SVM explicitly verified execution (ok: true, executed: true, meta: { err: null }) -> "done" at 0 RPC
   activeTxMocks.readMarket = async () =>
     JSON.stringify({ tx: { sig: TEST_SIG, slot: 350_000_010, ok: true, executed: true, meta: { err: null } } });
-  activeTxMocks.rpc = async () => {
-    throw new Error("should not call RPC for explicitly verified SVM execution");
-  };
+  activeTxMocks.readState = async () => null;
   const c10 = await callTx();
   assert.equal(c10.body.status, "done");
   assert.equal(c10.headers.get("X-Blood-Source"), "blood-svm");
@@ -985,8 +995,8 @@ test("next.config.ts sets required HTTP security headers, /swap redirects cleanl
   assert.ok(csp.includes("object-src 'none'"));
   assert.ok(csp.includes("https://rpc.bloodclient.app"));
   assert.ok(csp.includes("wss://rpc.bloodclient.app"));
-  assert.ok(csp.includes("https://*.helius-rpc.com"));
-  assert.ok(csp.includes("https://api.jup.ag"));
+  assert.ok(!csp.includes("helius-rpc.com"), "CSP must not allow external Helius endpoints");
+  assert.ok(!csp.includes("jup.ag"), "CSP must not allow external Jupiter endpoints");
 
   // /swap page exists and redirects to "/"
   const swapPagePath = resolve(WEB_ROOT, "src/app/swap/page.tsx");
@@ -1003,5 +1013,274 @@ test("next.config.ts sets required HTTP security headers, /swap redirects cleanl
     const content = readFileSync(resolve(tradeDir, file), "utf8");
     assert.equal(emojiRe.exec(content), null, `${file} must contain zero emojis`);
     assert.equal(sub12pxRe.exec(content), null, `${file} must not contain font sizes below 12px`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Item 1 Regression Tests (1a, 1b, 1c, 1d)
+// ---------------------------------------------------------------------------
+
+test("1a: single state owner — importing, creating, or switching to wallet B immediately replaces active wallet A in wallet store and signer", async () => {
+  const walletMod = await import(pathToFileURL(resolve(WEB_ROOT, "src/lib/wallet.ts")).href);
+  const {
+    enableInstantWallet,
+    signInstantTransaction,
+    signTransaction,
+    signTransactions,
+    wallet,
+  } = walletMod as typeof import("../src/lib/wallet.ts");
+
+  await withMockWindowStorage(async () => {
+    // 1. Activate wallet A
+    const walletA = await createEncryptedTradeWallet("passcode-A1");
+    const enabledA = await enableInstantWallet();
+    assert.equal(enabledA, walletA.address);
+    assert.equal(wallet.get().address, walletA.address);
+    assert.equal(wallet.get().instantAddress, walletA.address);
+    assert.equal(wallet.get().instant, true);
+
+    const recipient = Keypair.generate().publicKey;
+    const blockhash = Keypair.generate().publicKey.toBase58();
+    const makeTx = (payerBase58: string) =>
+      new Transaction({ feePayer: new PublicKey(payerBase58), recentBlockhash: blockhash }).add(
+        SystemProgram.transfer({
+          fromPubkey: new PublicKey(payerBase58),
+          toPubkey: recipient,
+          lamports: 100_000,
+        }),
+      );
+
+    const signedByA = await signTransaction(makeTx(walletA.address));
+    assert.equal(signedByA.verifySignatures(), true);
+    assert.equal(
+      verifyEd25519(signedByA.serializeMessage(), decodeBase58(walletA.address), signedByA.signature!),
+      true,
+    );
+
+    // 2. Import wallet B while wallet A is active (exact TradeWalletVault sequence)
+    const kpB = Keypair.generate();
+    const walletB = await importEncryptedTradeWallet(encodeSecretKey(kpB.secretKey), "passcode-B2");
+    const enabledB = await enableInstantWallet();
+
+    // Header, Fund, Deposit, and wallet store MUST immediately reflect B (never stale A)
+    assert.equal(enabledB, walletB.address);
+    assert.equal(wallet.get().address, walletB.address);
+    assert.equal(wallet.get().instantAddress, walletB.address);
+    assert.equal(wallet.get().instant, true);
+
+    // Signers MUST immediately sign with B (never stale A)
+    const signedByB = await signTransaction(makeTx(walletB.address));
+    assert.equal(signedByB.verifySignatures(), true);
+    assert.equal(
+      verifyEd25519(signedByB.serializeMessage(), kpB.publicKey.toBytes(), signedByB.signature!),
+      true,
+    );
+
+    const instantSignedByB = await signInstantTransaction(makeTx(walletB.address));
+    assert.equal(instantSignedByB.verifySignatures(), true);
+    assert.equal(
+      verifyEd25519(instantSignedByB.serializeMessage(), kpB.publicKey.toBytes(), instantSignedByB.signature!),
+      true,
+    );
+
+    const [batchSignedByB] = await signTransactions([makeTx(walletB.address)]);
+    assert.equal(batchSignedByB.verifySignatures(), true);
+    assert.equal(
+      verifyEd25519(batchSignedByB.serializeMessage(), kpB.publicKey.toBytes(), batchSignedByB.signature!),
+      true,
+    );
+
+    // 3. Creating wallet C while B is active MUST immediately replace B everywhere (even without calling enableInstantWallet again)
+    const walletC = await createEncryptedTradeWallet("passcode-C3");
+    assert.equal(wallet.get().address, walletC.address);
+    assert.equal(wallet.get().instantAddress, walletC.address);
+    const signedByC = await signTransaction(makeTx(walletC.address));
+    assert.equal(
+      verifyEd25519(signedByC.serializeMessage(), decodeBase58(walletC.address), signedByC.signature!),
+      true,
+    );
+
+    // 4. Locking the vault MUST immediately revoke active signing and never sign with a stale cached key
+    lockTradeWallet();
+    assert.equal(wallet.get().instantAddress, null);
+    assert.equal(wallet.get().instant, false);
+    await assert.rejects(() => signInstantTransaction(makeTx(walletC.address)), /locked|unlock|create/i);
+  });
+});
+
+test("1b: multi-wallet vault NEVER silently overwrites an existing wallet and NEVER deletes legacy v1 for a different address", async () => {
+  const walletMod = await import(pathToFileURL(resolve(WEB_ROOT, "src/lib/wallet.ts")).href);
+  const { wallet } = walletMod as typeof import("../src/lib/wallet.ts");
+
+  await withMockWindowStorage(async (backing) => {
+    // 1. Seed a legacy v1 plaintext wallet V1
+    const legacyKp = Keypair.generate();
+    const legacyAddr = legacyKp.publicKey.toBase58();
+    const legacyB58 = encodeSecretKey(legacyKp.secretKey);
+    backing.set(LEGACY_INSTANT_STORAGE_KEY, legacyB58);
+
+    // 2. Creating a NEW wallet A must NOT delete legacy v1 (different address!)
+    const walletA = await createEncryptedTradeWallet("pass-A-111");
+    assert.equal(
+      backing.has(LEGACY_INSTANT_STORAGE_KEY),
+      true,
+      "Creating a new wallet must NEVER delete a legacy v1 key with a different address",
+    );
+    assert.equal(
+      publicKeyFromSecret(parseSecretKeyInput(backing.get(LEGACY_INSTANT_STORAGE_KEY) ?? "")!),
+      legacyAddr,
+    );
+
+    // 3. Importing a DIFFERENT wallet B must NOT overwrite wallet A AND must NOT delete legacy v1
+    const kpB = Keypair.generate();
+    const walletB = await importEncryptedTradeWallet(encodeSecretKey(kpB.secretKey), "pass-B-222");
+    assert.equal(
+      backing.has(LEGACY_INSTANT_STORAGE_KEY),
+      true,
+      "Importing a different wallet must NEVER delete a legacy v1 key with a different address",
+    );
+    assert.equal(
+      publicKeyFromSecret(parseSecretKeyInput(backing.get(LEGACY_INSTANT_STORAGE_KEY) ?? "")!),
+      legacyAddr,
+    );
+
+    // 4. Importing an encrypted backup for wallet C must preserve A, B, AND legacy v1
+    const kpC = Keypair.generate();
+    const envC = await encryptSecretKey(kpC.secretKey, "pass-C-333");
+    const walletC = await importEncryptedBackup(JSON.stringify(envC), "pass-C-333");
+    assert.equal(
+      backing.has(LEGACY_INSTANT_STORAGE_KEY),
+      true,
+      "Importing an encrypted backup for another wallet must NEVER delete legacy v1",
+    );
+    assert.equal(
+      publicKeyFromSecret(parseSecretKeyInput(backing.get(LEGACY_INSTANT_STORAGE_KEY) ?? "")!),
+      legacyAddr,
+    );
+
+    // Verify all 3 encrypted wallets (A, B, C) are preserved in storage
+    const storedVault = parseEncryptedVault(backing.get(INSTANT_STORAGE_KEY));
+    assert.ok(storedVault, "Vault should persist multi-wallet version 3 format");
+    assert.equal(storedVault.version, 3);
+    assert.equal(storedVault.activePublicKey, walletC.address);
+    const storedPubkeys = new Set(storedVault.wallets.map((entry) => entry.publicKey));
+    assert.equal(storedPubkeys.has(walletA.address), true, "Wallet A must be preserved in vault");
+    assert.equal(storedPubkeys.has(walletB.address), true, "Wallet B must be preserved in vault");
+    assert.equal(storedPubkeys.has(walletC.address), true, "Wallet C must be preserved in vault");
+
+    // 5. Migrating legacy v1 encrypts V1 into the vault, preserves A/B/C, AND ONLY NOW deletes v1
+    const migratedV1 = await migrateLegacyPlaintextWallet("pass-V1-444");
+    assert.equal(migratedV1.address, legacyAddr);
+    assert.equal(backing.has(LEGACY_INSTANT_STORAGE_KEY), false, "Legacy v1 deleted after same address verified in vault");
+
+    const vaultAfterMigrate = parseEncryptedVault(backing.get(INSTANT_STORAGE_KEY));
+    assert.ok(vaultAfterMigrate);
+    const allPubkeys = new Set(vaultAfterMigrate.wallets.map((entry) => entry.publicKey));
+    assert.equal(allPubkeys.size, 4);
+    assert.equal(allPubkeys.has(walletA.address), true);
+    assert.equal(allPubkeys.has(walletB.address), true);
+    assert.equal(allPubkeys.has(walletC.address), true);
+    assert.equal(allPubkeys.has(legacyAddr), true);
+
+    // 6. Switch back to wallet A -> wallet A still decrypts cleanly and becomes active everywhere
+    const unlockedA = await switchTradeWallet(walletA.address, "pass-A-111");
+    assert.equal(unlockedA.address, walletA.address);
+    assert.deepEqual(unlockedA.secret, walletA.secret);
+    assert.equal(getTradeWalletState().publicKey, walletA.address);
+    assert.equal(wallet.get().instantAddress, walletA.address);
+
+    // 7. Removing ONE wallet (wallet B) leaves A, C, and V1 completely untouched
+    removeEncryptedTradeWallet(walletB.address);
+    const vaultAfterRemove = parseEncryptedVault(backing.get(INSTANT_STORAGE_KEY));
+    assert.ok(vaultAfterRemove);
+    assert.equal(vaultAfterRemove.wallets.length, 3);
+    assert.equal(vaultAfterRemove.wallets.some((w) => w.publicKey === walletB.address), false);
+    assert.equal(vaultAfterRemove.wallets.some((w) => w.publicKey === walletA.address), true);
+    assert.equal(vaultAfterRemove.wallets.some((w) => w.publicKey === walletC.address), true);
+    assert.equal(vaultAfterRemove.wallets.some((w) => w.publicKey === legacyAddr), true);
+  });
+
+  // 8. Importing the exact same key as legacy v1 encrypts it, verifies read-back, and cleans up v1
+  await withMockWindowStorage(async (backing) => {
+    const sameKp = Keypair.generate();
+    const sameB58 = encodeSecretKey(sameKp.secretKey);
+    backing.set(LEGACY_INSTANT_STORAGE_KEY, sameB58);
+    const imported = await importEncryptedTradeWallet(sameB58, "same-key-pass");
+    assert.equal(imported.address, sameKp.publicKey.toBase58());
+    assert.equal(backing.has(LEGACY_INSTANT_STORAGE_KEY), false);
+    assert.equal(parseEncryptedEnvelope(backing.get(INSTANT_STORAGE_KEY))?.publicKey, sameKp.publicKey.toBase58());
+  });
+
+  // 9. Backwards-compatible upgrade from a single stored v2 envelope preserves the v2 wallet when importing another
+  await withMockWindowStorage(async (backing) => {
+    const kpOld = Keypair.generate();
+    const envOld = await encryptSecretKey(kpOld.secretKey, "old-pass-1");
+    backing.set(INSTANT_STORAGE_KEY, JSON.stringify(envOld));
+
+    const kpNew = Keypair.generate();
+    await importEncryptedTradeWallet(encodeSecretKey(kpNew.secretKey), "new-pass-2");
+
+    // Both old v2 wallet and new wallet MUST exist and be unlockable
+    const restoredOld = await unlockTradeWallet("old-pass-1", kpOld.publicKey.toBase58());
+    assert.equal(restoredOld.address, kpOld.publicKey.toBase58());
+    assert.deepEqual(restoredOld.secret, kpOld.secretKey);
+  });
+});
+
+test("1c & 1d: passcode is required at compile time, vault form is exposed in Connect modal and InstantWalletPanel without overflow, and unrecoverable passcode warning is present", () => {
+  const tradeWalletSrc = readFileSync(resolve(WEB_ROOT, "src/lib/trade-wallet.ts"), "utf8");
+  const walletLibSrc = readFileSync(resolve(WEB_ROOT, "src/lib/wallet.ts"), "utf8");
+  const walletButtonSrc = readFileSync(resolve(WEB_ROOT, "src/components/wallet/WalletButton.tsx"), "utf8");
+  const instantPanelSrc = readFileSync(resolve(WEB_ROOT, "src/components/wallet/InstantWalletPanel.tsx"), "utf8");
+  const vaultSrc = readFileSync(resolve(WEB_ROOT, "src/components/trade/TradeWalletVault.tsx"), "utf8");
+  const tradeBoxSrc = readFileSync(resolve(WEB_ROOT, "src/components/market/TradeBox.tsx"), "utf8");
+  const quickBuySrc = readFileSync(resolve(WEB_ROOT, "src/components/screener/QuickBuy.tsx"), "utf8");
+
+  // 1c-i: Required passcode parameter (no optional `?`) on createInstantWallet & importInstantWallet
+  assert.match(tradeWalletSrc, /export async function createInstantWallet\s*\(\s*passcode:\s*string\s*\)/);
+  assert.match(
+    tradeWalletSrc,
+    /export async function importInstantWallet\s*\(\s*input:\s*string\s*,\s*passcode:\s*string\s*\)/,
+  );
+  // wallet.ts must NOT cache a stale `let instantRecord` or call passcode-less createInstantWallet()
+  assert.doesNotMatch(walletLibSrc, /let instantRecord\b/);
+  assert.doesNotMatch(walletLibSrc, /createInstantWallet\s*\(\s*\)/);
+  assert.match(
+    walletLibSrc,
+    /export async function importAndEnableInstantWallet\s*\(\s*secretInput:\s*string\s*,\s*passcode:\s*string\s*\)/,
+  );
+
+  // 1c-ii: Full encrypted TradeWalletVault rendered inside Connect modal (WalletButton) AND InstantWalletPanel
+  assert.match(walletButtonSrc, /<TradeWalletVault\b/);
+  assert.match(instantPanelSrc, /<TradeWalletVault\b/);
+  // WalletButton and InstantWalletPanel must NOT call passcode-less importAndEnableInstantWallet(trimmed)
+  assert.doesNotMatch(instantPanelSrc, /importAndEnableInstantWallet\s*\(\s*trimmed\s*\)/);
+  // TradeBox (coin pages) and QuickBuy (screener.bloodclient.app) subscribe to trade-wallet vault state
+  assert.match(tradeBoxSrc, /subscribeTradeWallet/);
+  assert.match(quickBuySrc, /subscribeTradeWallet/);
+
+  // 1c-iii: Error wrapping & horizontal overflow protection in modal components
+  assert.match(walletButtonSrc, /overflow-x-hidden/);
+  assert.match(walletButtonSrc, /break-words/);
+  assert.match(walletButtonSrc, /whitespace-normal/);
+  assert.match(instantPanelSrc, /overflow-x-hidden/);
+  assert.match(instantPanelSrc, /break-words/);
+  assert.match(vaultSrc, /overflow-x-hidden/);
+  assert.match(vaultSrc, /break-words/);
+
+  // 1d: Plain-English unrecoverable passcode warning where passcode is set & beside backup button
+  assert.match(vaultSrc, /lost passcode cannot be recovered/i);
+  assert.match(vaultSrc, /save your backup before depositing/i);
+
+  // Global UI rules across all wallet & trade components: zero emojis, >=12px text
+  const emojiRe = /\p{Extended_Pictographic}/u;
+  const sub12pxRe = /text-\[(?:max\()?(?:[0-9]|1[01])(?:\.\d+)?px/g;
+  for (const dir of [resolve(WEB_ROOT, "src/components/wallet"), resolve(WEB_ROOT, "src/components/trade")]) {
+    for (const file of readdirSync(dir)) {
+      if (!file.endsWith(".ts") && !file.endsWith(".tsx")) continue;
+      const content = readFileSync(resolve(dir, file), "utf8");
+      assert.equal(emojiRe.exec(content), null, `${file} must contain zero emojis`);
+      assert.equal(sub12pxRe.exec(content), null, `${file} must not contain font sizes below 12px`);
+    }
   }
 });

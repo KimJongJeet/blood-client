@@ -4,7 +4,6 @@ import {
   ArrowDownLeft,
   ArrowsClockwise,
   ArrowUpRight,
-  CaretDown,
   Check,
   CheckCircle,
   CircleNotch,
@@ -13,11 +12,12 @@ import {
   EyeSlash,
   Key,
   Lightning,
+  Lock,
   Trash,
   Warning,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ask } from "@/lib/ask";
 import { elsewhere } from "@/lib/block";
 import { depositSolToInstant, type Stage, withdrawSolFromInstant, withdrawTokenFromInstant } from "@/lib/carry";
@@ -26,19 +26,24 @@ import { short } from "@/lib/format";
 import { readHoldings, useHoldings } from "@/lib/holdings";
 import { dollars, fromUnits, type Held, nice, SOL_MINT, toNumber, toUnits } from "@/lib/token";
 import { useCommon } from "@/lib/tokens";
-import { exportInstantSecretKey } from "@/lib/trade-wallet";
+import {
+  exportInstantSecretKey,
+  getTradeWalletState,
+  lockTradeWallet,
+  SERVER_TRADE_WALLET_STATE,
+  subscribeTradeWallet,
+} from "@/lib/trade-wallet";
 import {
   chooseWallet,
   closeWalletDialog,
   deleteInstantWallet,
-  enableInstantWallet,
-  importAndEnableInstantWallet,
   setWalletMode,
   wallet,
   type WalletOption,
 } from "@/lib/wallet";
 import { SolMark } from "../icons/BrandIcons";
 import { TokenFace } from "../trade/TokenPicker";
+import { TradeWalletVault } from "../trade/TradeWalletVault";
 import { Way } from "../Way";
 
 type ActionPanel = "overview" | "deposit" | "withdraw" | "backup";
@@ -82,17 +87,13 @@ export interface InstantWalletPanelProps {
 /** Self-custodial in-browser 1-click trade wallet setup, funding, withdrawal, and backup panel. */
 export function InstantWalletPanel({ initialAction = "overview", options, onLinkExternal }: InstantWalletPanelProps) {
   const { instant, instantAddress, externalAddress, externalWalletId } = wallet.use();
+  const vault = useSyncExternalStore(
+    subscribeTradeWallet,
+    getTradeWalletState,
+    () => SERVER_TRADE_WALLET_STATE,
+  );
   const held = useHoldings();
   const common = useCommon();
-
-  // Empty-state setup & import controls.
-  const [creating, setCreating] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
-  const [showEmptyImport, setShowEmptyImport] = useState(false);
-  const [emptyImportValue, setEmptyImportValue] = useState("");
-  const [showEmptySecret, setShowEmptySecret] = useState(false);
-  const [importingEmpty, setImportingEmpty] = useState(false);
-  const [emptyImportError, setEmptyImportError] = useState<string | null>(null);
 
   // Live balances for Instant and External wallets.
   const [instantSnap, setInstantSnap] = useState<WalletSnapshot>(EMPTY_SNAPSHOT);
@@ -124,12 +125,6 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [copiedKey, setCopiedKey] = useState(false);
-  const [showReplace, setShowReplace] = useState(false);
-  const [replaceInput, setReplaceInput] = useState("");
-  const [showReplaceSecret, setShowReplaceSecret] = useState(false);
-  const [confirmReplace, setConfirmReplace] = useState(false);
-  const [replacing, setReplacing] = useState(false);
-  const [replaceError, setReplaceError] = useState<string | null>(null);
   const [confirmWipe, setConfirmWipe] = useState(false);
 
   const externalOption = options.find(({ id }) => id === externalWalletId);
@@ -185,10 +180,6 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
       setSecondsLeft(0);
       setCopiedKey(false);
       setConfirmWipe(false);
-      setShowReplace(false);
-      setConfirmReplace(false);
-      setReplaceInput("");
-      setReplaceError(null);
     }
   }, [action, instantAddress]);
 
@@ -305,154 +296,39 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const hasProtectedFunds = instantSol === null || instantSol > SAFETY_SOL_THRESHOLD || nonSolTokens.length > 0;
   const protectedSummary = summarizeProtectedFunds(instantSol, nonSolTokens.length);
 
-  // --- Empty State (no Instant Trade Wallet created yet) ---
+  // --- Locked / Empty / Legacy v1 State: always render the full encrypted TradeWalletVault ---
   if (!instantAddress) {
-    const handleCreate = async () => {
-      if (creating) return;
-      setCreating(true);
-      setSetupError(null);
-      try {
-        await enableInstantWallet();
-        setAction("deposit");
-        void readHoldings();
-      } catch (error) {
-        setSetupError(error instanceof Error ? error.message : "Could not create Instant Trade Wallet.");
-      } finally {
-        setCreating(false);
-      }
-    };
-
-    const handleEmptyImport = async (event: React.FormEvent) => {
-      event.preventDefault();
-      if (importingEmpty) return;
-      const trimmed = emptyImportValue.trim();
-      if (!trimmed) {
-        setEmptyImportError("Paste a Base58 private key or 64-byte JSON array.");
-        return;
-      }
-      setImportingEmpty(true);
-      setEmptyImportError(null);
-      try {
-        await importAndEnableInstantWallet(trimmed);
-        setEmptyImportValue("");
-        setShowEmptyImport(false);
-        void readHoldings();
-      } catch (error) {
-        setEmptyImportError(error instanceof Error ? error.message : "Invalid Solana private key.");
-      } finally {
-        setImportingEmpty(false);
-      }
-    };
-
     return (
-      <div className="mt-4 flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:thin]">
-        <div className="rounded-[15px] border border-white/12 bg-well/75 p-4">
-          <div className="flex items-center gap-3">
-            <span className="grid size-11 shrink-0 place-items-center rounded-[12px] border border-up/30 bg-[#101c16] text-up">
-              <Lightning size={22} weight="fill" />
+      <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden pr-0.5 [scrollbar-width:thin]">
+        <div className="min-w-0 rounded-[15px] border border-white/12 bg-well/75 p-3.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="grid size-10 shrink-0 place-items-center rounded-[12px] border border-up/30 bg-[#101c16] text-up">
+              <Lightning size={20} weight="fill" />
             </span>
-            <div className="min-w-0">
-              <p className="text-[17px] font-semibold leading-tight text-white">Instant Trade Wallet</p>
-              <p className="mt-0.5 text-[13.5px] text-white/55">0-popup execution · stored locally</p>
+            <div className="min-w-0 flex-1">
+              <p className="text-[16px] font-semibold leading-tight text-white">Instant Trade Wallet</p>
+              <p className="mt-0.5 whitespace-normal break-words text-[13px] text-white/60">
+                0-popup execution · AES-256-GCM encrypted locally
+              </p>
             </div>
           </div>
-
-          <p className="mt-3.5 text-[14.5px] leading-relaxed text-white/75">
-            Self-custodial trading wallet kept only in this browser. Deposit SOL once from Phantom, then every buy and sell executes in 1 click with zero popups.
+          <p className="mt-2.5 whitespace-normal break-words text-[13.5px] leading-relaxed text-white/75">
+            Self-custodial trading wallet encrypted in this browser. Unlock, migrate, import, or create a passcode-protected vault below.
           </p>
-
-          <button
-            type="button"
-            disabled={creating}
-            onClick={() => void handleCreate()}
-            className="mt-4 flex h-[48px] w-full items-center justify-center gap-2 rounded-[12px] bg-blood px-4 text-[16px] font-semibold text-white transition-colors hover:bg-[#e12733] disabled:opacity-60"
-          >
-            {creating ? (
-              <>
-                <CircleNotch size={18} weight="bold" className="animate-spin" />
-                Creating wallet…
-              </>
-            ) : (
-              <>
-                <Lightning size={18} weight="fill" />
-                Create Instant Trade Wallet
-              </>
-            )}
-          </button>
-
-          {setupError && (
-            <p className="mt-2.5 flex items-start gap-2 text-[13.5px] text-down">
-              <WarningCircle size={16} weight="fill" className="mt-0.5 shrink-0" />
-              <span>{setupError}</span>
-            </p>
-          )}
         </div>
 
-        <div className="mt-3">
-          <button
-            type="button"
-            onClick={() => {
-              setShowEmptyImport((prev) => !prev);
-              setEmptyImportError(null);
-            }}
-            aria-expanded={showEmptyImport}
-            className="flex h-11 w-full items-center justify-center gap-2 rounded-[12px] border border-white/12 bg-well/45 text-[14.5px] font-semibold text-white/80 transition-colors hover:border-white/25 hover:text-white"
-          >
-            <Key size={16} weight="bold" />
-            Import private key
-          </button>
-
-          {showEmptyImport && (
-            <form onSubmit={(event) => void handleEmptyImport(event)} className="mt-2.5 rounded-[13px] border border-white/12 bg-well/65 p-3.5">
-              <label htmlFor="instant-empty-import-key" className="block text-[13px] font-medium text-white/70">
-                Base58 secret or 64-byte JSON array
-              </label>
-              <div className="relative mt-2">
-                <input
-                  id="instant-empty-import-key"
-                  type={showEmptySecret ? "text" : "password"}
-                  value={emptyImportValue}
-                  onChange={(event) => {
-                    setEmptyImportValue(event.target.value);
-                    if (emptyImportError) setEmptyImportError(null);
-                  }}
-                  placeholder="Paste private key…"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="h-11 w-full rounded-[10px] border border-white/15 bg-ink pl-3 pr-10 font-mono text-[13px] text-bone outline-none placeholder:font-sans placeholder:text-white/40 focus:border-accent"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowEmptySecret((prev) => !prev)}
-                  aria-label={showEmptySecret ? "Hide private key input" : "Show private key input"}
-                  className="absolute right-1.5 top-1/2 grid size-8 -translate-y-1/2 place-items-center rounded-[7px] text-white/55 transition-colors hover:text-white"
-                >
-                  {showEmptySecret ? <EyeSlash size={16} /> : <Eye size={16} />}
-                </button>
-              </div>
-              {emptyImportError && (
-                <p className="mt-2 flex items-start gap-1.5 text-[13px] text-down">
-                  <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" />
-                  <span>{emptyImportError}</span>
-                </p>
-              )}
-              <button
-                type="submit"
-                disabled={importingEmpty}
-                className="mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-[10px] border border-accent/50 bg-[#2b070c] text-[14.5px] font-semibold text-white transition-colors hover:border-accent hover:bg-blood disabled:opacity-55"
-              >
-                {importingEmpty ? (
-                  <>
-                    <CircleNotch size={16} weight="bold" className="animate-spin" />
-                    Importing…
-                  </>
-                ) : (
-                  "Import & enable"
-                )}
-              </button>
-            </form>
-          )}
-        </div>
+        <TradeWalletVault
+          open
+          embedded
+          onOpenChange={() => {}}
+          onActivated={(_, kind) => {
+            if (kind === "created") {
+              userPickedAction.current = true;
+              setAction("deposit");
+            }
+            void readHoldings();
+          }}
+        />
       </div>
     );
   }
@@ -559,46 +435,18 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
     setCopiedKey(false);
   };
 
-  const handleReplaceSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (replacing) return;
-    const trimmed = replaceInput.trim();
-    if (!trimmed) {
-      setReplaceError("Paste a Base58 private key or 64-byte JSON array.");
-      return;
-    }
-    if (hasProtectedFunds && !confirmReplace) {
-      setConfirmReplace(true);
-      setReplaceError(null);
-      return;
-    }
-    setReplacing(true);
-    setReplaceError(null);
-    try {
-      await importAndEnableInstantWallet(trimmed);
-      setReplaceInput("");
-      setConfirmReplace(false);
-      setShowReplace(false);
-      handleHideKey();
-      void refreshBalances();
-    } catch (error) {
-      setReplaceError(error instanceof Error ? error.message : "Invalid Solana private key.");
-    } finally {
-      setReplacing(false);
-    }
-  };
-
   const handleConfirmWipe = () => {
     handleHideKey();
     setConfirmWipe(false);
-    deleteInstantWallet();
+    deleteInstantWallet(instantAddress);
     void readHoldings();
   };
 
   const installedExternals = options.filter(({ installed }) => installed);
+  const otherSavedCount = Math.max(0, vault.wallets.length - 1);
 
   return (
-    <div className="mt-4 flex min-h-0 flex-1 flex-col">
+    <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
       {/* Top balance & address bar */}
       <div className="rounded-[14px] border border-white/12 bg-well/75 p-3.5">
         <div className="flex items-start justify-between gap-3">
@@ -671,7 +519,19 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             </span>
           </button>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            {vault.wallets.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  userPickedAction.current = true;
+                  setAction("backup");
+                }}
+                className="inline-flex h-7 items-center text-[12.5px] font-semibold text-white/70 transition-colors hover:text-white"
+              >
+                {vault.wallets.length} wallets
+              </button>
+            )}
             <a
               href={elsewhere("address", instantAddress)}
               target="_blank"
@@ -682,6 +542,15 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             >
               Explorer <ArrowUpRight size={14} weight="bold" />
             </a>
+            <button
+              type="button"
+              onClick={() => lockTradeWallet()}
+              aria-label="Lock instant wallet"
+              title="Lock instant wallet"
+              className="grid size-7 place-items-center rounded-[7px] text-white/55 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <Lock size={14} weight="bold" />
+            </button>
             <button
               type="button"
               onClick={() => void refreshBalances()}
@@ -739,7 +608,18 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
       </div>
 
       {/* Scrollable sub-panel body */}
-      <div className="mt-3 min-h-0 flex-1 overflow-y-auto pr-0.5 [scrollbar-width:thin]">
+      <div className="mt-3 min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden pr-0.5 [scrollbar-width:thin]">
+        {/* Always surface storage alerts or unmigrated legacy v1 wallets even outside the Backup tab */}
+        {action !== "backup" && (vault.storageError !== null || vault.legacyPublicKey !== null) && (
+          <div className="mb-3">
+            <TradeWalletVault
+              open
+              embedded
+              onOpenChange={() => {}}
+              onActivated={() => void refreshBalances()}
+            />
+          </div>
+        )}
         {/* OVERVIEW: Live Instant Wallet holdings */}
         {action === "overview" && (
           <ul className="-mx-1 border-t border-white/10 py-1.5">
@@ -881,9 +761,9 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                 )}
 
                 {depositStage?.at === "failed" && (
-                  <p className="mt-2.5 flex items-start gap-1.5 text-[13px] text-down">
+                  <p className="mt-2.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] text-down">
                     <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" />
-                    <span>{depositStage.why}</span>
+                    <span className="min-w-0 flex-1 break-words">{depositStage.why}</span>
                   </p>
                 )}
 
@@ -1090,9 +970,9 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               )}
 
               {withdrawStage?.at === "failed" && (
-                <p className="mt-2.5 flex items-start gap-1.5 text-[13px] text-down">
+                <p className="mt-2.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] text-down">
                   <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" />
-                  <span>{withdrawStage.why}</span>
+                  <span className="min-w-0 flex-1 break-words">{withdrawStage.why}</span>
                 </p>
               )}
             </div>
@@ -1138,7 +1018,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                           </button>
                         </div>
                         {st?.at === "failed" && (
-                          <p className="mt-1.5 text-[12px] text-down">{st.why}</p>
+                          <p className="mt-1.5 whitespace-normal break-words text-[12px] text-down">{st.why}</p>
                         )}
                       </li>
                     );
@@ -1151,185 +1031,86 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
 
         {/* KEY / BACKUP SUB-PANEL */}
         {action === "backup" && (
-          <div className="grid min-w-0 gap-3">
-            {/* Unified Backup & Replace Container */}
-            <div className="min-w-0 divide-y divide-white/10 overflow-hidden rounded-[14px] border border-white/12 bg-well/55">
-              {/* Private Key Export */}
-              <div className="p-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[13.5px] font-semibold text-white">Private key backup</p>
-                  {revealedKey && (
-                    <span className="text-[12px] tabular-nums text-white/60">
-                      Auto-hides in {secondsLeft}s
-                    </span>
-                  )}
-                </div>
+          <div className="grid min-w-0 gap-3 overflow-x-hidden">
+            {/* Full AES-256-GCM Vault Manager (Lock, Encrypted Backup, Switch, Create, Import, Legacy v1 Migration) */}
+            <TradeWalletVault
+              open
+              embedded
+              onOpenChange={() => {}}
+              onActivated={() => {
+                handleHideKey();
+                void refreshBalances();
+              }}
+            />
 
-                {revealedKey ? (
-                  <>
-                    <div className="mt-2.5 rounded-[10px] border border-blood/50 bg-ink p-2.5 font-mono text-[12px] leading-relaxed break-all select-all text-bone">
-                      {revealedKey}
-                    </div>
-                    <div className="mt-2.5 grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void toClipboard(revealedKey).then((ok) => ok && setCopiedKey(true))}
-                        className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white transition-colors hover:border-white/35"
-                      >
-                        {copiedKey ? (
-                          <>
-                            <Check size={15} weight="bold" className="text-up" />
-                            Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy size={15} />
-                            Copy key
-                          </>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleHideKey}
-                        className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/80 transition-colors hover:border-white/35 hover:text-white"
-                      >
-                        <EyeSlash size={15} />
-                        Hide
-                      </button>
-                    </div>
-                    <p className="mt-2 text-[12px] leading-snug text-white/60">
-                      Never share this key. Anyone with it can move funds out of this Instant Wallet.
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <div
-                      aria-hidden
-                      className="mt-2.5 w-full select-none overflow-hidden text-ellipsis whitespace-nowrap rounded-[10px] border border-white/10 bg-ink px-3 py-2.5 font-mono text-[12.5px] tracking-[0.18em] text-white/35"
-                    >
-                      ••••••••••••••••••••••••••••••••••
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleRevealKey}
-                      className="mt-2.5 flex h-10 w-full items-center justify-center gap-2 rounded-[10px] border border-white/15 bg-ink text-[14px] font-semibold text-white transition-colors hover:border-accent/60 hover:bg-[#2a0b0f]"
-                    >
-                      <Eye size={16} weight="bold" />
-                      Reveal private key
-                    </button>
-                  </>
+            {/* Raw Private Key Export */}
+            <div className="min-w-0 overflow-hidden rounded-[14px] border border-white/12 bg-well/55 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[13.5px] font-semibold text-white">Raw private key export</p>
+                {revealedKey && (
+                  <span className="text-[12px] tabular-nums text-white/60">
+                    Auto-hides in {secondsLeft}s
+                  </span>
                 )}
               </div>
 
-              {/* Import Different Key */}
-              <div className="p-3.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowReplace((prev) => !prev);
-                    setConfirmReplace(false);
-                    setReplaceError(null);
-                  }}
-                  aria-expanded={showReplace}
-                  className="flex min-h-7 w-full items-center justify-between text-left text-[13.5px] font-semibold text-white/85 transition-colors hover:text-white"
-                >
-                  <span>Import different key</span>
-                  <span className="inline-flex items-center gap-1 text-[12.5px] font-medium text-white/55">
-                    {showReplace ? "Close" : "Replace"}
-                    <CaretDown
-                      size={13}
-                      weight="bold"
-                      className={`transition-transform duration-150 ${showReplace ? "rotate-180" : ""}`}
-                    />
-                  </span>
-                </button>
-
-              {showReplace && (
-                <form onSubmit={(event) => void handleReplaceSubmit(event)} className="mt-2.5">
-                  <div className="relative">
-                    <input
-                      type={showReplaceSecret ? "text" : "password"}
-                      value={replaceInput}
-                      onChange={(event) => {
-                        setReplaceInput(event.target.value);
-                        setConfirmReplace(false);
-                        if (replaceError) setReplaceError(null);
-                      }}
-                      placeholder="Base58 secret or 64-byte JSON array"
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-10 w-full rounded-[10px] border border-white/15 bg-ink pl-3 pr-10 font-mono text-[12.5px] text-bone outline-none placeholder:font-sans placeholder:text-white/40 focus:border-accent"
-                    />
+              {revealedKey ? (
+                <>
+                  <div className="mt-2.5 rounded-[10px] border border-blood/50 bg-ink p-2.5 font-mono text-[12px] leading-relaxed break-all select-all text-bone">
+                    {revealedKey}
+                  </div>
+                  <div className="mt-2.5 grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => setShowReplaceSecret((prev) => !prev)}
-                      aria-label={showReplaceSecret ? "Hide key input" : "Show key input"}
-                      className="absolute right-1.5 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-[6px] text-white/55 transition-colors hover:text-white"
+                      onClick={() => void toClipboard(revealedKey).then((ok) => ok && setCopiedKey(true))}
+                      className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white transition-colors hover:border-white/35"
                     >
-                      {showReplaceSecret ? <EyeSlash size={15} /> : <Eye size={15} />}
-                    </button>
-                  </div>
-
-                  {confirmReplace && (
-                    <div className="mt-2.5 rounded-[10px] border border-down/45 bg-down/10 p-2.5 text-[12.5px] leading-snug text-white/85">
-                      <p className="flex items-start gap-1.5 font-semibold text-down">
-                        <Warning size={15} weight="fill" className="mt-0.5 shrink-0" />
-                        <span>
-                          {protectedSummary
-                            ? `This wallet holds ${protectedSummary}.`
-                            : "Balance is still loading."}
-                        </span>
-                      </p>
-                      <p className="mt-1 text-white/75">
-                        Importing a different key overwrites the local wallet stored in this browser. Back up your current key first.
-                      </p>
-                    </div>
-                  )}
-
-                  {replaceError && (
-                    <p className="mt-2 flex items-start gap-1.5 text-[12.5px] text-down">
-                      <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" />
-                      <span>{replaceError}</span>
-                    </p>
-                  )}
-
-                  <div className="mt-2.5 flex gap-2">
-                    {confirmReplace && (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmReplace(false)}
-                        className="h-9 flex-1 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/80 transition-colors hover:text-white"
-                      >
-                        Cancel
-                      </button>
-                    )}
-                    <button
-                      type="submit"
-                      disabled={replacing}
-                      className={`flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[9px] text-[13.5px] font-semibold text-white transition-colors disabled:opacity-55 ${
-                        confirmReplace
-                          ? "bg-down hover:bg-[#ff5660]"
-                          : "border border-white/15 bg-ink hover:border-accent/60 hover:bg-[#2a0b0f]"
-                      }`}
-                    >
-                      {replacing ? (
+                      {copiedKey ? (
                         <>
-                          <CircleNotch size={15} weight="bold" className="animate-spin" />
-                          Importing…
+                          <Check size={15} weight="bold" className="text-up" />
+                          Copied
                         </>
-                      ) : confirmReplace ? (
-                        "Confirm replace"
                       ) : (
-                        "Import & switch"
+                        <>
+                          <Copy size={15} />
+                          Copy key
+                        </>
                       )}
                     </button>
+                    <button
+                      type="button"
+                      onClick={handleHideKey}
+                      className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/80 transition-colors hover:border-white/35 hover:text-white"
+                    >
+                      <EyeSlash size={15} />
+                      Hide
+                    </button>
                   </div>
-                </form>
+                  <p className="mt-2 whitespace-normal break-words text-[12px] leading-snug text-white/60">
+                    Never share this key. Anyone with it can move funds out of this Instant Wallet.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div
+                    aria-hidden
+                    className="mt-2.5 w-full select-none overflow-hidden text-ellipsis whitespace-nowrap rounded-[10px] border border-white/10 bg-ink px-3 py-2.5 font-mono text-[12.5px] tracking-[0.18em] text-white/35"
+                  >
+                    ••••••••••••••••••••••••••••••••••
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRevealKey}
+                    className="mt-2.5 flex h-10 w-full items-center justify-center gap-2 rounded-[10px] border border-white/15 bg-ink text-[14px] font-semibold text-white transition-colors hover:border-accent/60 hover:bg-[#2a0b0f]"
+                  >
+                    <Eye size={16} weight="bold" />
+                    Reveal private key
+                  </button>
+                </>
               )}
-              </div>
             </div>
 
-            {/* Wipe Local Wallet (standalone destructive ghost action with explicit 2-step confirmation) */}
+            {/* Remove Active Wallet (explicit 2-step confirmation; preserves any other saved wallets) */}
             {!confirmWipe ? (
               <button
                 type="button"
@@ -1337,39 +1118,41 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                 className="flex h-10 w-full items-center justify-center gap-2 rounded-[11px] border border-down/30 bg-down/[0.06] text-[14px] font-semibold text-down/90 transition-colors hover:border-down/70 hover:bg-down/15 hover:text-down"
               >
                 <Trash size={16} weight="bold" />
-                Wipe local wallet
+                {otherSavedCount > 0 ? "Remove this wallet from vault" : "Wipe local wallet"}
               </button>
             ) : (
               <div className="rounded-[12px] border border-down/50 bg-down/10 p-3.5">
-                  {hasProtectedFunds && (
-                    <p className="mb-1.5 flex items-start gap-1.5 text-[13px] font-semibold text-down">
-                      <Warning size={16} weight="fill" className="mt-0.5 shrink-0" />
-                      <span>
-                        {protectedSummary
-                          ? `This wallet still holds ${protectedSummary}.`
-                          : "Balance could not be verified yet."}
-                      </span>
-                    </p>
-                  )}
-                  <p className="text-[13px] leading-snug text-white/85">
-                    Make sure you withdrew funds or backed up your key. Confirm wipe to permanently remove this wallet from this browser.
+                {hasProtectedFunds && (
+                  <p className="mb-1.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] font-semibold text-down">
+                    <Warning size={16} weight="fill" className="mt-0.5 shrink-0" />
+                    <span className="min-w-0 flex-1 break-words">
+                      {protectedSummary
+                        ? `This wallet still holds ${protectedSummary}.`
+                        : "Balance could not be verified yet."}
+                    </span>
                   </p>
-                  <div className="mt-3 grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmWipe(false)}
-                      className="h-9 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/85 transition-colors hover:text-white"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleConfirmWipe}
-                      className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] bg-down text-[13.5px] font-semibold text-white transition-colors hover:bg-[#ff5660]"
-                    >
-                      <Trash size={14} weight="bold" />
-                      Confirm wipe
-                    </button>
+                )}
+                <p className="whitespace-normal break-words text-[13px] leading-snug text-white/85">
+                  {otherSavedCount > 0
+                    ? `Make sure you withdrew funds or backed up ${short(instantAddress, 4)}. Your other ${otherSavedCount} saved ${otherSavedCount === 1 ? "wallet" : "wallets"} will remain untouched.`
+                    : "Make sure you withdrew funds or backed up your key. Confirm wipe to permanently remove this wallet from this browser."}
+                </p>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmWipe(false)}
+                    className="h-9 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/85 transition-colors hover:text-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmWipe}
+                    className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] bg-down text-[13.5px] font-semibold text-white transition-colors hover:bg-[#ff5660]"
+                  >
+                    <Trash size={14} weight="bold" />
+                    {otherSavedCount > 0 ? "Confirm remove" : "Confirm wipe"}
+                  </button>
                 </div>
               </div>
             )}

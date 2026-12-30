@@ -3,13 +3,18 @@
 import type { Transaction, VersionedTransaction } from "@solana/web3.js";
 import { createStore } from "./store";
 import {
-  clearInstantWallet,
   createInstantWallet,
+  getTradeWalletState,
   importInstantWallet,
   INSTANT_WALLET_ID,
   type InstantWalletRecord,
   loadInstantWallet,
+  migrateLegacyPlaintextWallet,
+  removeEncryptedTradeWallet,
   signWithSecret,
+  subscribeTradeWallet,
+  TradeWalletPasscodeError,
+  unlockTradeWallet,
 } from "./trade-wallet";
 
 type Key = { toString(): string };
@@ -409,18 +414,30 @@ function rememberedMode(): WalletMode | null {
 let active: InjectedWallet | null = null;
 let externalAddress: string | null = null;
 let externalWalletId: string | null = null;
-/** The loaded local Blood Instant Wallet, kept strictly in memory and localStorage. */
-let instantRecord: InstantWalletRecord | null = null;
-let instantLoaded = false;
 
 const watched = new WeakSet<InjectedWallet>();
 
-/** Derives the active wallet state cleanly from `instantRecord`, external wallet state, and preferred mode. */
+/**
+ * Single source of truth for the active unlocked Instant Trade Wallet.
+ * Always reads live from `trade-wallet.ts` and verifies the address matches the active vault state;
+ * NEVER caches a stale copy in `wallet.ts`.
+ */
+function getActiveInstantRecord(): InstantWalletRecord | null {
+  const vaultState = getTradeWalletState();
+  if (vaultState.status !== "unlocked" || !vaultState.publicKey) return null;
+  const record = loadInstantWallet();
+  if (!record) return null;
+  if (record.address !== vaultState.publicKey) return null;
+  if (record.secret.every((byte) => byte === 0)) return null;
+  return record;
+}
+
+/** Derives the active wallet state cleanly from the live trade-wallet vault, external wallet state, and preferred mode. */
 function syncState(modePref?: WalletMode, extra?: Partial<WalletState>): void {
   const current = wallet.get();
   const desired: WalletMode =
     modePref ?? (current.instant ? "instant" : current.address ? "external" : rememberedMode() ?? (remembered() ? "external" : "instant"));
-  const instantAddr = instantRecord?.address ?? null;
+  const instantAddr = getActiveInstantRecord()?.address ?? null;
   const extAddr = externalAddress;
   const extId = externalWalletId;
 
@@ -452,6 +469,11 @@ function syncState(modePref?: WalletMode, extra?: Partial<WalletState>): void {
     externalWalletId: extId,
   });
 }
+
+// Keep `wallet` store strictly synchronized with every vault unlock, create, import, switch, migrate, lock, or removal.
+subscribeTradeWallet(() => {
+  syncState();
+});
 
 function watch(provider: InjectedWallet): void {
   if (watched.has(provider) || !provider.on) return;
@@ -509,10 +531,10 @@ export function closeWalletDialog(): void {
  * Asks for a wallet. Resolves to its address: at once when one is connected, otherwise after the
  * visitor has chosen one in the window. Resolves to null when the window is closed without one.
  */
-export function connectWallet(): Promise<string | null> {
+export function connectWallet(view: WalletDialogView = "default"): Promise<string | null> {
   const current = wallet.get().address;
   if (current) return Promise.resolve(current);
-  openWalletDialog("default");
+  openWalletDialog(view);
   return new Promise((resolve) => waiting.push(resolve));
 }
 
@@ -547,7 +569,7 @@ export async function chooseWallet(id: string): Promise<void> {
     if (!wanted()) return;
     if (!address) throw new Error("The wallet named no account");
     const current = wallet.get();
-    const stayInstant = current.instant && instantRecord !== null;
+    const stayInstant = current.instant && getActiveInstantRecord() !== null;
     const keepDialogOpen = stayInstant && current.dialogView !== "default";
     active = provider;
     externalAddress = address;
@@ -581,7 +603,7 @@ export async function disconnectExternalWallet(): Promise<void> {
   externalAddress = null;
   externalWalletId = null;
   remember(null);
-  if (instantRecord) {
+  if (getActiveInstantRecord()) {
     rememberMode("instant");
     syncState("instant");
   } else {
@@ -602,7 +624,7 @@ export async function disconnectWallet(): Promise<void> {
   externalAddress = null;
   externalWalletId = null;
   remember(null);
-  if (instantRecord) {
+  if (getActiveInstantRecord()) {
     rememberMode("instant");
     syncState("instant", { open: false, connecting: null, dialogView: "default" });
   } else {
@@ -616,39 +638,54 @@ export async function disconnectWallet(): Promise<void> {
   }
 }
 
-/** Creates or loads the browser-local Instant Trade Wallet, activates instant mode, and returns its address. */
-export async function enableInstantWallet(): Promise<string> {
-  const record = instantRecord ?? loadInstantWallet() ?? (await createInstantWallet());
-  instantRecord = record;
-  instantLoaded = true;
+/**
+ * Activates instant signing mode for the currently unlocked vault wallet.
+ * If the vault is not yet unlocked, requires `passcode` to unlock, migrate, or create an encrypted wallet.
+ */
+export async function enableInstantWallet(passcode?: string): Promise<string> {
+  let record = getActiveInstantRecord();
+  if (!record) {
+    if (typeof passcode !== "string") {
+      throw new TradeWalletPasscodeError(
+        "Unlock or create your encrypted Trade Wallet with a passcode first.",
+      );
+    }
+    const vaultState = getTradeWalletState();
+    if (vaultState.status === "locked") {
+      record = await unlockTradeWallet(passcode);
+    } else if (vaultState.status === "legacy_unencrypted") {
+      record = await migrateLegacyPlaintextWallet(passcode);
+    } else {
+      record = await createInstantWallet(passcode);
+    }
+  }
+  const verified = getActiveInstantRecord();
+  if (!verified || verified.address !== record.address) {
+    throw new Error("Active Trade Wallet state changed before activation completed.");
+  }
   rememberMode("instant");
   syncState("instant", { connecting: null, refused: null });
-  settle(record.address);
-  return record.address;
+  settle(verified.address);
+  return verified.address;
 }
 
-/** Imports an existing secret key into the browser-local Instant Trade Wallet, activates instant mode, and returns its address. */
-export async function importAndEnableInstantWallet(secretInput: string): Promise<string> {
-  const record = await importInstantWallet(secretInput);
-  instantRecord = record;
-  instantLoaded = true;
+/** Imports an existing secret key or encrypted backup with a required passcode, activates instant mode, and returns its address. */
+export async function importAndEnableInstantWallet(secretInput: string, passcode: string): Promise<string> {
+  const record = await importInstantWallet(secretInput, passcode);
+  const verified = getActiveInstantRecord();
+  if (!verified || verified.address !== record.address) {
+    throw new Error("Active Trade Wallet state changed after import.");
+  }
   rememberMode("instant");
   syncState("instant", { connecting: null, refused: null });
-  settle(record.address);
-  return record.address;
+  settle(verified.address);
+  return verified.address;
 }
 
 /** Switches seamlessly between instant and external signing modes without disconnecting the linked external wallet. */
 export function setWalletMode(mode: WalletMode): void {
   if (mode === "instant") {
-    if (!instantRecord) {
-      const loaded = loadInstantWallet();
-      if (loaded) {
-        instantRecord = loaded;
-        instantLoaded = true;
-      }
-    }
-    if (!instantRecord) return;
+    if (!getActiveInstantRecord()) return;
     rememberMode("instant");
     syncState("instant");
     return;
@@ -658,11 +695,12 @@ export function setWalletMode(mode: WalletMode): void {
   syncState("external");
 }
 
-/** Permanently deletes the browser-local Instant Trade Wallet and falls back to the external wallet if connected. */
-export function deleteInstantWallet(): void {
-  clearInstantWallet();
-  instantRecord = null;
-  instantLoaded = true;
+/** Removes the active (or specified) local Instant Trade Wallet without touching other saved wallets, falling back to external if connected. */
+export function deleteInstantWallet(targetPublicKey?: string): void {
+  const publicKey = targetPublicKey ?? getActiveInstantRecord()?.address ?? getTradeWalletState().publicKey;
+  if (publicKey) {
+    removeEncryptedTradeWallet(publicKey);
+  }
   if (externalAddress && active) {
     rememberMode("external");
     syncState("external");
@@ -674,17 +712,16 @@ export function deleteInstantWallet(): void {
 
 let restoring = false;
 
-/** Loads the local Instant Wallet immediately and silently reconnects any remembered external wallet in parallel. */
+/** Syncs any unlocked local Instant Wallet and silently reconnects any remembered external wallet in parallel. */
 export async function restoreWallet(): Promise<void> {
-  if (!instantLoaded) {
-    instantLoaded = true;
-    instantRecord = loadInstantWallet();
-    if (instantRecord) {
-      const savedMode = rememberedMode();
-      const hasExternal = Boolean(remembered());
-      const preferInstant = savedMode === "instant" || (!savedMode && !hasExternal);
-      syncState(preferInstant ? "instant" : "external");
-    }
+  const live = getActiveInstantRecord();
+  if (live) {
+    const savedMode = rememberedMode();
+    const hasExternal = Boolean(remembered());
+    const preferInstant = savedMode === "instant" || (!savedMode && !hasExternal);
+    syncState(preferInstant ? "instant" : "external");
+  } else {
+    syncState();
   }
 
   const id = remembered();
@@ -701,8 +738,9 @@ export async function restoreWallet(): Promise<void> {
     externalWalletId = id;
     watch(provider);
     const savedMode = rememberedMode();
+    const hasInstant = getActiveInstantRecord() !== null;
     const desired: WalletMode =
-      savedMode === "instant" ? "instant" : savedMode === "external" ? "external" : instantRecord ? "instant" : "external";
+      savedMode === "instant" ? "instant" : savedMode === "external" ? "external" : hasInstant ? "instant" : "external";
     syncState(desired);
   } catch {
     // It trusts this site no longer: nothing to restore.
@@ -717,34 +755,54 @@ export async function signExternalTransaction<T>(transaction: T): Promise<T> {
   return active.signTransaction(transaction);
 }
 
-/** Signs a transaction strictly with the browser-local Instant Trade Wallet (zero popup). */
+function requireActiveInstantSigner(expectedAddress?: string | null): InstantWalletRecord {
+  const state = getTradeWalletState();
+  const record = getActiveInstantRecord();
+  if (!record) {
+    if (state.status === "locked") {
+      throw new Error("Trade wallet is locked. Unlock with your passcode to sign.");
+    }
+    if (state.status === "legacy_unencrypted") {
+      throw new Error("Encrypt your legacy unencrypted Trade Wallet with a passcode before signing.");
+    }
+    throw new Error("Create or import an Instant Trade Wallet first.");
+  }
+  if (expectedAddress && record.address !== expectedAddress) {
+    throw new Error("Active Trade Wallet address mismatch. Refresh and verify your active wallet before signing.");
+  }
+  return record;
+}
+
+/** Signs a transaction strictly with the active unlocked browser-local Instant Trade Wallet (zero popup). */
 export async function signInstantTransaction<T>(transaction: T): Promise<T> {
-  const record = instantRecord ?? loadInstantWallet();
-  if (!record) throw new Error("Create or import an Instant Trade Wallet first.");
-  instantRecord = record;
-  instantLoaded = true;
+  const record = requireActiveInstantSigner(wallet.get().instantAddress);
   return signWithSecret(transaction, record.secret);
 }
 
 /**
  * Has the active wallet sign a transaction and returns the signed one. In instant mode, signs locally
- * with zero popup; otherwise delegates to the linked external wallet. Throws when signing fails or is refused.
+ * with zero popup using the verified active vault wallet; otherwise delegates to the linked external wallet.
  */
 export async function signTransaction<T>(transaction: T): Promise<T> {
-  if (wallet.get().instant && instantRecord) return signWithSecret(transaction, instantRecord.secret);
+  const current = wallet.get();
+  if (current.instant) {
+    const record = requireActiveInstantSigner(current.address);
+    return signWithSecret(transaction, record.secret);
+  }
   if (!active?.signTransaction) throw new Error("The wallet cannot sign transactions");
   return active.signTransaction(transaction);
 }
 
 /**
- * Has the active wallet sign several transactions. In instant mode, signs all locally with zero popup;
- * otherwise uses the external wallet's batch signer or signs each in turn.
+ * Has the active wallet sign several transactions. In instant mode, signs all locally with zero popup
+ * using the verified active vault wallet; otherwise uses the external wallet's batch signer or signs each in turn.
  */
 export async function signTransactions<T>(transactions: T[]): Promise<T[]> {
-  if (wallet.get().instant && instantRecord) {
-    const secret = instantRecord.secret;
+  const current = wallet.get();
+  if (current.instant) {
+    const record = requireActiveInstantSigner(current.address);
     const signed: T[] = [];
-    for (const transaction of transactions) signed.push(await signWithSecret(transaction, secret));
+    for (const transaction of transactions) signed.push(await signWithSecret(transaction, record.secret));
     return signed;
   }
   if (!active?.signTransaction) throw new Error("The wallet cannot sign transactions");

@@ -2,7 +2,7 @@
 
 import { ArrowUpRight, CaretDown, CaretRight, Check, Lightning, PencilSimple, Shield, ShieldCheck, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { doSwap, type Stage } from "@/lib/carry";
 import { amountOf, readHoldings, useHoldings } from "@/lib/holdings";
 import type { Market } from "@/lib/market";
@@ -12,6 +12,11 @@ import type { WalletPosition } from "@/lib/position";
 import { pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
+import {
+  getTradeWalletState,
+  SERVER_TRADE_WALLET_STATE,
+  subscribeTradeWallet,
+} from "@/lib/trade-wallet";
 import { useMevShield } from "@/lib/use-mev-shield";
 import { connectWallet, openWalletDialog, setWalletMode, useWalletOptions, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
@@ -206,6 +211,11 @@ export function TradeBox({
   onOpenPosition?: () => void;
 }) {
   const { address, instant, instantAddress, externalAddress, externalWalletId } = wallet.use();
+  const vault = useSyncExternalStore(
+    subscribeTradeWallet,
+    getTradeWalletState,
+    () => SERVER_TRADE_WALLET_STATE,
+  );
   const walletOptions = useWalletOptions();
   const isInstant = Boolean(address && instant);
   const externalWalletName = externalWalletId
@@ -574,7 +584,29 @@ export function TradeBox({
   };
 
   const act = async () => {
-    const user = address ?? (await connectWallet());
+    const vaultState = getTradeWalletState();
+    if (vaultState.storageError && (isInstant || !address)) {
+      openWalletDialog("instant");
+      return setStage({
+        at: "failed",
+        why: "Browser storage failed. Do not deposit funds until storage works or your encrypted backup is saved.",
+      });
+    }
+    if (vaultState.status === "legacy_unencrypted" && !address) {
+      openWalletDialog("instant");
+      return setStage({
+        at: "failed",
+        why: "Encrypt your legacy unencrypted Trade Wallet with a passcode before trading.",
+      });
+    }
+    if (isInstant && vaultState.status === "locked") {
+      openWalletDialog("instant");
+      return setStage({
+        at: "failed",
+        why: "Trade Wallet is locked. Unlock it with your passcode to sign.",
+      });
+    }
+    const user = address ?? (await connectWallet(vaultState.status === "locked" ? "instant" : "default"));
     if (!user || !address) return;
     if (instantLowSol) {
       openWalletDialog("fund");
@@ -667,7 +699,7 @@ export function TradeBox({
       </div>
 
       {/* Compact 1-click Instant Wallet mode bar (28px height, clean bare-text interactive controls, zero pill chips) */}
-      {address && (
+      {(address || vault.status !== "empty" || vault.storageError !== null) && (
         <div className="flex h-[28px] items-center justify-between gap-2 border-b border-white/10 bg-[#101012] px-2.5 text-[12px]">
           {isInstant ? (
             <>
@@ -681,7 +713,9 @@ export function TradeBox({
                 <span className="truncate">
                   <span className="font-semibold text-up">Instant</span>
                   <span className="mx-1 text-white/35">·</span>
-                  <span className="text-white/65 transition-colors group-hover/inst:text-white">0 popups</span>
+                  <span className="text-white/65 transition-colors group-hover/inst:text-white">
+                    {vault.status === "locked" ? "Locked" : "0 popups"}
+                  </span>
                 </span>
                 <CaretRight size={11} weight="bold" aria-hidden className="shrink-0 text-white/35 transition-transform group-hover/inst:translate-x-0.5 group-hover/inst:text-white/75" />
               </button>
@@ -712,22 +746,50 @@ export function TradeBox({
             </>
           ) : (
             <>
-              <span className="truncate text-white/55">Wallet popup mode</span>
+              <span
+                className={`truncate ${
+                  vault.storageError
+                    ? "text-down"
+                    : vault.legacyPublicKey
+                      ? "text-accent"
+                      : "text-white/55"
+                }`}
+              >
+                {vault.storageError
+                  ? "Vault storage error"
+                  : vault.legacyPublicKey
+                    ? "Unencrypted legacy wallet"
+                    : vault.status === "locked"
+                      ? "Encrypted vault locked"
+                      : address
+                        ? "Wallet popup mode"
+                        : "Encrypted Trade Wallet"}
+              </span>
               <button
                 type="button"
                 onClick={() => {
-                  if (instantAddress) setWalletMode("instant");
+                  if (vault.status === "unlocked" && instantAddress) setWalletMode("instant");
                   else openWalletDialog("instant");
                 }}
                 title={
-                  instantAddress
-                    ? "Switch to your Blood Instant Wallet for 1-click zero-popup trades"
-                    : "Create a self-custodial Instant Wallet for 1-click zero-popup trades"
+                  vault.legacyPublicKey
+                    ? "Encrypt your legacy unencrypted Trade Wallet with a passcode"
+                    : vault.status === "locked"
+                      ? "Unlock your Blood Instant Wallet with your passcode"
+                      : instantAddress
+                        ? "Switch to your Blood Instant Wallet for 1-click zero-popup trades"
+                        : "Create or unlock a self-custodial Instant Wallet for 1-click zero-popup trades"
                 }
                 className="group/en inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[12px] font-semibold text-up transition-colors hover:text-white focus-visible:outline-offset-1"
               >
                 <Lightning size={12} weight="fill" aria-hidden className="shrink-0 text-up" />
-                <span>Enable 1-click</span>
+                <span>
+                  {vault.legacyPublicKey
+                    ? "Encrypt wallet"
+                    : vault.status === "locked"
+                      ? "Unlock 1-click"
+                      : "Enable 1-click"}
+                </span>
                 <CaretRight size={11} weight="bold" aria-hidden className="shrink-0 transition-transform group-hover/en:translate-x-0.5" />
               </button>
             </>

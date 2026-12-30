@@ -2,6 +2,7 @@
 
 import {
   ArrowUpRight,
+  CaretDown,
   CaretRight,
   Check,
   CircleNotch,
@@ -12,7 +13,7 @@ import {
   Wallet,
 } from "@phosphor-icons/react";
 import { motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ask } from "@/lib/ask";
 import { elsewhere } from "@/lib/block";
 import { toClipboard } from "@/lib/clipboard";
@@ -20,6 +21,11 @@ import { short } from "@/lib/format";
 import { useHoldings } from "@/lib/holdings";
 import { dollars, type Held, nice, SOL_MINT, toNumber } from "@/lib/token";
 import { useCommon } from "@/lib/tokens";
+import {
+  getTradeWalletState,
+  SERVER_TRADE_WALLET_STATE,
+  subscribeTradeWallet,
+} from "@/lib/trade-wallet";
 import {
   chooseWallet,
   closeWalletDialog,
@@ -37,6 +43,7 @@ import {
 import { Button } from "../Button";
 import { SolMark } from "../icons/BrandIcons";
 import { TokenFace } from "../trade/TokenPicker";
+import { TradeWalletVault, type VaultActivationKind } from "../trade/TradeWalletVault";
 import { Way } from "../Way";
 import { Window } from "../Window";
 import { InstantWalletPanel } from "./InstantWalletPanel";
@@ -209,9 +216,9 @@ export function WalletButton({ brief }: { brief: boolean }) {
           <Wallets
             options={options}
             includeInstant
-            onInstantActivated={() => {
+            onInstantActivated={(kind) => {
               setTab("instant");
-              openWalletDialog("fund");
+              openWalletDialog(kind === "created" ? "fund" : "instant");
             }}
           />
         )}
@@ -234,9 +241,9 @@ function Logo({ option, className }: { option: WalletOption | undefined; classNa
 }
 
 const ROW =
-  "group flex min-h-[68px] w-full items-center gap-4 rounded-[15px] border px-3.5 text-left text-[18px] font-semibold transition-[background-color,border-color,opacity] duration-150";
+  "group flex min-h-[68px] w-full min-w-0 items-center gap-4 rounded-[15px] border px-3.5 py-2.5 text-left text-[18px] font-semibold transition-[background-color,border-color,opacity] duration-150";
 
-/** Wallet picker rows: optional Blood Instant Wallet at the top, followed by browser extensions. */
+/** Wallet picker rows: optional Blood Instant Wallet (with full encrypted vault form) at the top, followed by browser extensions. */
 function Wallets({
   options,
   includeInstant,
@@ -244,11 +251,17 @@ function Wallets({
 }: {
   options: WalletOption[];
   includeInstant: boolean;
-  onInstantActivated?: () => void;
+  onInstantActivated?: (kind: VaultActivationKind) => void;
 }) {
   const { connecting, refused } = wallet.use();
+  const vault = useSyncExternalStore(
+    subscribeTradeWallet,
+    getTradeWalletState,
+    () => SERVER_TRADE_WALLET_STATE,
+  );
   const [slow, setSlow] = useState<string | null>(null);
-  const [creatingInstant, setCreatingInstant] = useState(false);
+  const [activatingInstant, setActivatingInstant] = useState(false);
+  const [instantVaultOpen, setInstantVaultOpen] = useState(false);
   const [instantError, setInstantError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -261,32 +274,58 @@ function Wallets({
   const list = [...options].sort((a, b) => Number(b.installed) - Number(a.installed));
   const none = !options.some(({ installed }) => installed);
 
+  const showInlineVault =
+    includeInstant &&
+    (instantVaultOpen || vault.legacyPublicKey !== null || vault.storageError !== null);
+
   const handleInstantClick = async () => {
-    if (creatingInstant) return;
-    setCreatingInstant(true);
+    if (activatingInstant) return;
     setInstantError(null);
-    try {
-      await enableInstantWallet();
-      onInstantActivated?.();
-    } catch (error) {
-      setInstantError(error instanceof Error ? error.message : "Could not start Blood Instant Wallet.");
-    } finally {
-      setCreatingInstant(false);
+    if (vault.status === "unlocked" && vault.legacyPublicKey === null && vault.storageError === null) {
+      setActivatingInstant(true);
+      try {
+        await enableInstantWallet();
+        onInstantActivated?.("unlocked");
+      } catch (error) {
+        setInstantError(error instanceof Error ? error.message : "Could not activate Blood Instant Wallet.");
+        setInstantVaultOpen(true);
+      } finally {
+        setActivatingInstant(false);
+      }
+      return;
     }
+    setInstantVaultOpen((prev) => !prev);
   };
+
+  const instantSubtitle = instantError
+    ? instantError
+    : vault.storageError
+      ? "Storage error · open vault to review"
+      : vault.legacyPublicKey
+        ? "Legacy wallet detected · set a passcode to encrypt"
+        : vault.status === "locked"
+          ? `Encrypted vault locked${vault.publicKey ? ` · ${short(vault.publicKey, 4)}` : ""}`
+          : vault.status === "unlocked"
+            ? "0-popup 1-click · self-custodial in browser"
+            : "0-popup 1-click · AES-256-GCM encrypted in browser";
 
   return (
     <motion.ul
       initial="out"
       animate="in"
       variants={{ in: { transition: { staggerChildren: 0.045 } } }}
-      className="mt-4 grid gap-2.5 overflow-y-auto [scrollbar-width:thin]"
+      className="mt-4 grid min-w-0 gap-2.5 overflow-y-auto overflow-x-hidden pr-0.5 [scrollbar-width:thin]"
     >
       {includeInstant && (
-        <motion.li variants={{ out: { opacity: 0, y: 10 }, in: { opacity: 1, y: 0 } }} transition={{ duration: 0.24, ease: "easeOut" }}>
+        <motion.li
+          variants={{ out: { opacity: 0, y: 10 }, in: { opacity: 1, y: 0 } }}
+          transition={{ duration: 0.24, ease: "easeOut" }}
+          className="min-w-0"
+        >
           <button
             type="button"
-            disabled={creatingInstant}
+            disabled={activatingInstant}
+            aria-expanded={showInlineVault}
             onClick={() => void handleInstantClick()}
             className={`${ROW} border-up/35 bg-[#0f1a15] hover:border-up/70 hover:bg-[#14251d] ${
               connecting ? "opacity-55" : ""
@@ -297,16 +336,37 @@ function Wallets({
             </span>
             <span className="min-w-0 flex-1">
               <span className="block leading-tight text-white">Blood Instant Wallet</span>
-              <span className="mt-0.5 block truncate text-[13px] font-normal leading-snug text-white/65">
-                {instantError ?? "0-popup 1-click · self-custodial in browser"}
+              <span
+                className={`mt-0.5 block whitespace-normal break-words text-[13px] font-normal leading-snug ${
+                  instantError || vault.storageError ? "text-down" : "text-white/65"
+                }`}
+              >
+                {instantSubtitle}
               </span>
             </span>
-            {creatingInstant ? (
+            {activatingInstant ? (
               <CircleNotch size={22} weight="bold" className="shrink-0 animate-spin text-up" />
+            ) : showInlineVault ? (
+              <CaretDown size={20} weight="bold" className="shrink-0 text-up" />
             ) : (
               <CaretRight size={20} weight="bold" className="shrink-0 text-up transition-transform group-hover:translate-x-1" />
             )}
           </button>
+
+          {showInlineVault && (
+            <div className="mt-2 min-w-0 overflow-x-hidden">
+              <TradeWalletVault
+                open={showInlineVault}
+                embedded
+                onOpenChange={setInstantVaultOpen}
+                onActivated={(_, kind) => {
+                  setInstantVaultOpen(false);
+                  setInstantError(null);
+                  onInstantActivated?.(kind);
+                }}
+              />
+            </div>
+          )}
         </motion.li>
       )}
 
