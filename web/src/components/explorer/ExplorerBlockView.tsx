@@ -87,7 +87,6 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
           <Figures items={figures} />
           <Facts
             items={[
-              ["Slot", count(slot)],
               ["Blockhash", block?.hash && <Hash value={block.hash} />],
               ["Block id", seen && <Hash value={seen[1]} />],
               ["Leader", block?.leader && <Hash value={block.leader} href={`/explorer/address/${block.leader}`} note={block.leaderName} />],
@@ -96,7 +95,6 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               ["Time", block?.at && new Date(block.at).toLocaleString("en-US", TIME)],
               ["Shreds", (seen?.[3] ?? block?.shreds) && count(seen?.[3] ?? block!.shreds!)],
               ["Signatures", (seen?.[5] ?? block?.signatures) && count(seen?.[5] ?? block!.signatures!)],
-              ["Checked by", block?.lateMs != null && `Our own node, ${count(block.lateMs)} ms after it was made`],
               ["Run by", block?.ran ? `Our own SVM: ${count(block.ran)} transactions${block.passed !== null ? `, ${count(block.passed)} passed` : ""}${block.execUs ? `, in ${(block.execUs / 1000).toFixed(1)} ms` : ""}` : null],
             ]}
           />
