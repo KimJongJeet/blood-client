@@ -185,15 +185,7 @@ priv fn tale_differs(a: Market, b: Market, mint: Key) -> str {
     for t in y.wallets {
         let .Some(at) = x.who.get_cloned(t.key) else { return "a wallet is missing" }
         let s = x.wallets[at.to_u64()]
-        if s.amount != t.amount {
-            let n = 99u64
-            for f in 0u64..24 { if tale_fan(f) == t.key { n = f } }
-            let text = "${x.symbol} ${s.amount / 1_024_000_000} ${t.amount / 1_024_000_000}"
-            for q in x.transfers { if x.wallets[q.from.to_u64()].key == t.key || x.wallets[q.to.to_u64()].key == t.key { if q.slot > 9_000 { text = "$text ${q.from}>${q.to} ${q.amount / 1_024_000_000} ${q.slot}" } } }
-            text = "$text AND "
-            for q in y.transfers { if y.wallets[q.from.to_u64()].key == t.key || y.wallets[q.to.to_u64()].key == t.key { if q.slot > 9_000 { text = "$text ${q.from}>${q.to} ${q.amount / 1_024_000_000} ${q.slot}" } } }
-            return text
-        }
+        if s.amount != t.amount { return "a wallet has ${s.amount} and not ${t.amount}" }
         if s.buys != t.buys || s.sells != t.sells || s.bought != t.bought || s.sold != t.sold || s.coins_bought != t.coins_bought || s.coins_sold != t.coins_sold { return "the books of a wallet" }
         if s.first != t.first || s.last != t.last || s.early != t.early || s.first_slot != t.first_slot || s.received != t.received { return "since when a wallet is there" }
     }
@@ -219,4 +211,65 @@ test "a market that has been away has everything again with the help of one that
         assert market.trades == t.all.market.trades && market.made == t.all.market.made
         for n in [0u64, 1] { assert market.makers.get_cloned(tale_fan(n)) == t.all.market.makers.get_cloned(tale_fan(n)) }
     }
+}
+
+/// The bars of one list that begin before second `to` of the story, or that begin at `from` or later.
+priv fn tale_bars(list: [CoinBar], from: u64, to: u64) -> Vec<CoinBar> {
+    let out: Vec<CoinBar> = []
+    for bar in list { if bar.at.to_u64() >= TALE_ZERO + from && bar.at.to_u64() < TALE_ZERO + to { out.push(bar) } }
+    out
+}
+
+test "what nobody has seen stays open, and what is on both sides of it is right" {
+    // This time it is back only half an hour after the other one has ended.
+    let t = tale_told(tale(), 7_800)
+    let live = tale_again(t.live.market)
+    let _ = live.graft(tale_again(t.donor.market), TALE_ZERO + TALE_FROM - 1)?
+    for n in [0u64, 2] {
+        let (.Some(i), .Some(k)) = (live.find(tale_coin(n)), t.all.market.find(tale_coin(n))) else { assert false; return }
+        // The one that it had never heard of begins with the first trade after it was back.
+        let back = if n == 0 { TALE_ZERO + 7_800 } else { tale_bars(live.coins[i].seconds, 7_800, TALE_LAST)[0].at.to_u64() }
+        let holes = live.coins[i].holes.clone()
+        assert holes.len() == 1 && holes[0].from.to_u64() == TALE_ZERO + TALE_END - 1 && holes[0].to.to_u64() == back
+        // Who has some of it by now nobody knows.
+        assert !live.coins[i].whole && live.coins[i].made == t.all.market.coins[k].made && live.coins[i].maker == t.all.market.coins[k].maker
+        for (from, to) in [(0u64, TALE_END), (7_800, TALE_LAST)] {
+            assert bars_differ(tale_bars(live.coins[i].seconds, from, to), tale_bars(t.all.market.coins[k].seconds, from, to)) == ""
+        }
+        assert tale_bars(live.coins[i].seconds, TALE_END, 7_800).len() == 0
+        // The minutes in which one ends and the other begins have what there is of them, once.
+        let (few, all) = (tale_bars(live.coins[i].seconds, 0, TALE_LAST), tale_bars(live.coins[i].minutes, 0, TALE_LAST))
+        let (some, sum): (u32, u32) = (0, 0)
+        for bar in few { some += bar.buys + bar.sells }
+        for bar in all { sum += bar.buys + bar.sells }
+        assert some == sum
+        sum = 0
+        for bar in live.coins[i].hours { sum += bar.buys + bar.sells }
+        assert some == sum && live.coins[i].traded == sum.to_u64() && live.coins[i].trades.len() == sum.to_u64()
+    }
+}
+
+test "where the lists of trades and seconds no longer go back so far, they stay ours and the candles are right nevertheless" {
+    let story = tale()
+    let t = tale_told(story, TALE_BACK)
+    let live = tale_again(t.live.market)
+    let i = live.find(tale_coin(0)) ?? 0
+    // Others trade so much that the list has lost its beginning.
+    let late = TALE_ZERO + 7_000
+    let kept: Vec<CoinTrade> = []
+    for one in live.coins[i].trades { if one.at.to_u64() >= late { kept.push(one) } }
+    let first = kept[0].seal
+    live.coins[i].trades = kept.clone()
+    let few = tale_bars(live.coins[i].seconds, 7_000, TALE_LAST)
+    live.coins[i].seconds = few.clone()
+    let _ = live.graft(tale_again(t.donor.market), TALE_ZERO + TALE_FROM - 1)?
+    let all: view Coin = t.all.market.coins[t.all.market.find(tale_coin(0)) ?? 0]
+    let c: view Coin = live.coins[live.find(tale_coin(0)) ?? 0]
+    assert c.trades.len() == kept.len() && c.trades[0].seal == first && bars_differ(c.seconds, few) == ""
+    assert !c.whole && c.traded == all.traded && c.holes.len() == 0
+    // Only the minute in which both meet has to be one of the two.
+    let (a, b) = (c.minutes.clone(), all.minutes.clone())
+    assert a.len() == b.len()
+    for k in 0..a.len() { assert a[k].same_but_holders(b[k]) || a[k].at.to_u64() == TALE_ZERO + TALE_END - TALE_END % 60 }
+    for w in c.wallets { if c.trades[0].at > 0 && w.buys > 0 { assert w.first.to_u64() >= TALE_ZERO } }
 }
