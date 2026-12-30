@@ -1,0 +1,124 @@
+diff --git a/src/jit.rs b/src/jit.rs
+index 84fedd3..8e8aad1 100644
+--- a/src/jit.rs
++++ b/src/jit.rs
+@@ -61,6 +61,20 @@ impl<C: ContextObject> Executable<C> {
+     /// and is only guaranteed to start returning the newly compiled `JitProgram` after this
+     /// function returns.
+     pub fn jit_compile(&self) -> Result<(), crate::error::EbpfError> {
++        let Some(compiled) = crate::blood_jit::compile(self) else {
++            return crate::blood_jit::count(self.jit_compile_agave());
++        };
++        let compiled = std::sync::Arc::new(crate::blood_jit::count(compiled)?);
++        let mut guard = self
++            .compiled_program
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        *guard = Some(compiled);
++        Ok(())
++    }
++
++    /// [`Self::jit_compile`] with the JIT of this crate, whatever `SBPF_JIT_BACKEND` says.
++    pub fn jit_compile_agave(&self) -> Result<(), crate::error::EbpfError> {
+         let jit = JitCompiler::<C>::new(self)?;
+         let compiled = std::sync::Arc::new(jit.compile()?);
+         let mut guard = self
+@@ -79,6 +93,10 @@ impl JitProgram {
+         vm: &mut EbpfVm<C>,
+         registers: [u64; 12],
+     ) {
++        if let Some(program) = &self.blood {
++            return program.run(vm, registers);
++        }
++        crate::blood_jit::count_run();
+         unsafe {
+             let instruction_meter =
+                 (vm.previous_instruction_meter as i64).wrapping_add(registers[11] as i64);
+diff --git a/src/lib.rs b/src/lib.rs
+index 5e665fb..9b499ac 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -26,6 +26,8 @@ extern crate thiserror;
+ pub mod aligned_memory;
+ mod asm_parser;
+ pub mod assembler;
++#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
++mod blood_jit;
+ #[cfg(feature = "debugger")]
+ pub mod debugger;
+ pub mod disassembler;
+diff --git a/src/program.rs b/src/program.rs
+index 501e0cd..40daf65 100644
+--- a/src/program.rs
++++ b/src/program.rs
+@@ -378,6 +378,8 @@ impl UnsealedJitProgram {
+         Ok(JitProgram {
+             pc_section: pc_section.protect(),
+             text_section: text_section.protect(),
++            #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
++            blood: None,
+         })
+     }
+ }
+@@ -390,9 +392,19 @@ pub struct JitProgram {
+     pc_section: Mapping<Read>,
+     /// The executable machine code.
+     text_section: Mapping<ReadExecute>,
++    /// The program if Blood Client's JIT compiled it. The two sections are empty then.
++    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
++    pub(crate) blood: Option<crate::blood_jit::Program>,
+ }
+ 
+ impl JitProgram {
++    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
++    pub(crate) fn from_blood(program: crate::blood_jit::Program) -> Result<Self, EbpfError> {
++        let mut empty = UnsealedJitProgram::new(0, 1).seal(0)?;
++        empty.blood = Some(program);
++        Ok(empty)
++    }
++
+     /// Offset in `text_section` for each BPF instruction.
+     #[inline]
+     pub fn pc_section(&self) -> &[u32] {
+@@ -413,6 +425,10 @@ impl JitProgram {
+ 
+     /// The length of the host machinecode in bytes
+     pub fn machine_code_length(&self) -> usize {
++        #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
++        if let Some(program) = &self.blood {
++            return program.machine_code_length();
++        }
+         self.text_section().len()
+     }
+ 
+diff --git a/tests/jit.rs b/tests/jit.rs
+index b7d54b6..ac9b5c9 100644
+--- a/tests/jit.rs
++++ b/tests/jit.rs
+@@ -53,7 +53,7 @@ fn test_code_length_estimate() {
+                 ..Config::default()
+             };
+             let executable = create_mockup_executable(config, &prog[0..0]);
+-            Executable::<TestContextObject>::jit_compile(&executable).unwrap();
++            Executable::<TestContextObject>::jit_compile_agave(&executable).unwrap();
+             executable
+                 .get_compiled_program()
+                 .as_ref()
+@@ -77,7 +77,7 @@ fn test_code_length_estimate() {
+             ..Config::default()
+         };
+         let executable = create_mockup_executable(config, &prog);
+-        Executable::<TestContextObject>::jit_compile(&executable).unwrap();
++        Executable::<TestContextObject>::jit_compile_agave(&executable).unwrap();
+         *machine_code_length = (executable
+             .get_compiled_program()
+             .as_ref()
+@@ -139,7 +139,7 @@ fn test_code_length_estimate() {
+                 ..Config::default()
+             };
+             let executable = create_mockup_executable(config, &prog);
+-            let result = Executable::<TestContextObject>::jit_compile(&executable);
++            let result = Executable::<TestContextObject>::jit_compile_agave(&executable);
+             if let Err(err) = result {
+                 assert!(matches!(err, EbpfError::UnsupportedInstruction));
+                 continue;
