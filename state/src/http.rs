@@ -459,7 +459,7 @@ impl IpTokenBucketLimiter {
         if identity.exempt_loopback {
             return true;
         }
-        self.consume_bucket(identity.client_ip, now)
+        self.consume_bucket(identity.client_ip, 1.0, now)
     }
 
     /// Checks and consumes one token for direct `ip` at `now`. Direct loopback IPs are exempt.
@@ -467,10 +467,11 @@ impl IpTokenBucketLimiter {
         if ip.is_loopback() {
             return true;
         }
-        self.consume_bucket(ip, now)
+        self.consume_bucket(ip, 1.0, now)
     }
 
-    fn consume_bucket(&self, ip: IpAddr, now: Instant) -> bool {
+    /// Takes so many tokens of `ip`, or none if it does not have them.
+    fn consume_bucket(&self, ip: IpAddr, tokens: f64, now: Instant) -> bool {
         let mut map = self.buckets.lock();
         if !map.contains_key(&ip) && map.len() >= RATE_LIMIT_MAX_BUCKETS {
             // Evict idle buckets that have fully refilled to bound memory under IP-spoofing floods.
@@ -500,8 +501,8 @@ impl IpTokenBucketLimiter {
             bucket.tokens = (bucket.tokens + elapsed * self.rps).min(self.burst);
             bucket.last_refill = now;
         }
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
+        if bucket.tokens >= tokens {
+            bucket.tokens -= tokens;
             true
         } else {
             false
@@ -658,6 +659,50 @@ pub fn extract_rate_limit_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> I
 #[derive(Clone, Copy)]
 struct Ours;
 
+pub(crate) const TOO_FAST_MSG: &str = "Rate limit exceeded. Slow down and retry.";
+
+/// How many questions a caller may still ask. The router counts one for each request. What comes on top, in a batch
+/// or over a socket, is taken here.
+#[derive(Clone)]
+pub struct Allowance {
+    address: IpAddr,
+    /// Nobody counts what `Ours` ask.
+    counted_by: Option<Arc<IpTokenBucketLimiter>>,
+}
+
+impl Allowance {
+    pub fn unlimited(address: IpAddr) -> Self {
+        Self { address, counted_by: None }
+    }
+
+    pub fn address(&self) -> IpAddr {
+        self.address
+    }
+
+    /// The address, if somebody counts what comes from there.
+    pub fn counted_address(&self) -> Option<IpAddr> {
+        self.counted_by.as_ref().map(|_| self.address)
+    }
+
+    /// Takes so many questions, or none if there are not so many left.
+    pub fn take(&self, questions: usize) -> bool {
+        self.counted_by
+            .as_ref()
+            .map_or(true, |limiter| limiter.consume_bucket(self.address, questions as f64, Instant::now()))
+    }
+}
+
+pub(crate) fn too_many_questions() -> Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": { "code": -32005, "message": TOO_FAST_MSG }
+    });
+    let mut resp = cors_json_response(StatusCode::TOO_MANY_REQUESTS, "no-store", None, body.to_string());
+    resp.headers_mut().insert(HeaderName::from_static("retry-after"), HeaderValue::from_static("1"));
+    resp
+}
+
 async fn rate_limit_middleware(
     State((limiter, send_key)): State<(Arc<IpTokenBucketLimiter>, Arc<str>)>,
     mut req: Request<axum::body::Body>,
@@ -670,29 +715,15 @@ async fn rate_limit_middleware(
     let is_unix_peer = req.extensions().get::<TrustedUnixPeer>().is_some();
     let identity = resolve_rate_limit_identity(req.headers(), peer, is_unix_peer);
     let has_key = !send_key.is_empty() && verify_send_key(req.headers(), &send_key).is_ok();
+    let mut allowance = Allowance::unlimited(identity.client_ip);
     if identity.exempt_loopback || has_key {
         req.extensions_mut().insert(Ours);
-    } else if !limiter.check_identity(identity, Instant::now()) {
-        let mut resp = cors_json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "no-store",
-            None,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32005,
-                    "message": "Rate limit exceeded. Slow down and retry."
-                }
-            })
-            .to_string(),
-        );
-        resp.headers_mut().insert(
-            HeaderName::from_static("retry-after"),
-            HeaderValue::from_static("1"),
-        );
-        return resp;
+    } else if limiter.check_identity(identity, Instant::now()) {
+        allowance.counted_by = Some(limiter);
+    } else {
+        return too_many_questions();
     }
+    req.extensions_mut().insert(allowance);
     req.extensions_mut().insert(identity);
     next.run(req).await
 }
@@ -1601,41 +1632,34 @@ struct V1BlockQuery {
 
 async fn handle_root_get(
     ws: Option<WebSocketUpgrade>,
-    identity: Option<Extension<RateLimitIdentity>>,
+    allowance: Option<Extension<Allowance>>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     query: Query<RpcGetQuery>,
 ) -> Response {
-    let caller = identity.map(|Extension(id)| id.client_ip);
     if let Some(ws) = ws {
-        let client_ip = caller.unwrap_or_else(|| extract_rate_limit_ip(&headers, None));
-        return crate::ws::handle_ws_upgrade(
-            ws,
-            Arc::clone(&state.hub),
-            Arc::clone(&state.db),
-            Arc::clone(&state.rpc),
-            client_ip,
-        )
-        .await;
+        return ws_endpoint(ws, allowance, State(state), headers).await;
     }
+    let caller = allowance.map(|Extension(allowance)| allowance.address());
     crate::rpc::programs::asked_by(caller, handle_rpc_get(State(state), headers, query)).await
 }
 
 async fn ws_endpoint(
     ws: WebSocketUpgrade,
-    identity: Option<Extension<RateLimitIdentity>>,
+    allowance: Option<Extension<Allowance>>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let client_ip = identity
-        .map(|Extension(id)| id.client_ip)
-        .unwrap_or_else(|| extract_rate_limit_ip(&headers, None));
+    let allowance = allowance.map_or_else(
+        || Allowance::unlimited(extract_rate_limit_ip(&headers, None)),
+        |Extension(allowance)| allowance,
+    );
     crate::ws::handle_ws_upgrade(
         ws,
         Arc::clone(&state.hub),
         Arc::clone(&state.db),
         Arc::clone(&state.rpc),
-        client_ip,
+        allowance,
     )
     .await
 }
@@ -4585,6 +4609,7 @@ async fn handle_jito_inflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ws::tests::RawWsClient;
     use crate::rpc::exact::tests::{block, complete_snapshot, snapshot};
     use crate::jito::{JitoConfig, JITO_BUNDLE_ID_HEADER};
     use crate::types::{StoredBlock, StoredTx};
@@ -6704,6 +6729,165 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(ask(0..1, "203.0.113.5", "the-kex").await.0, 200);
         assert_eq!(ask(0..1, "203.0.113.5", "the-kex").await.0, 429);
         assert_eq!(ask(0..1, "203.0.113.5", "").await.0, 429);
+    }
+
+    /// The doors of `state` with so many questions for each address, and hardly any more after them.
+    async fn doors_with(state: &Arc<AppState>, questions: f64) -> SocketAddr {
+        let limiter = Arc::new(IpTokenBucketLimiter::new(1.0 / 3_600.0, questions));
+        let router = build_router_with_rate_limiter(Arc::clone(state), limiter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = router.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    fn health_question(id: u64) -> Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "getVersion" })
+    }
+
+    #[tokio::test]
+    async fn every_question_of_a_batch_counts() {
+        let (_base, state, _dir) = spawn_test_server("the-key").await;
+        let addr = doors_with(&state, 7.0).await;
+        let client = reqwest::Client::new();
+        let ask = |from: &'static str, key: &'static str, questions: u64| {
+            let request = client
+                .post(format!("http://{addr}/"))
+                .header("x-blood-real-peer", from)
+                .header("x-send-key", key)
+                .json(&(0..questions).map(health_question).collect::<Vec<_>>());
+            async move {
+                let answer = request.send().await.unwrap();
+                (answer.status().as_u16(), answer.json::<Value>().await.unwrap())
+            }
+        };
+        assert_eq!(ask("203.0.113.1", "", 5).await.1.as_array().unwrap().len(), 5);
+        let (status, refused) = ask("203.0.113.1", "", 4).await;
+        assert_eq!((status, &refused["error"]["code"]), (429, &serde_json::json!(-32005)));
+        // One has gone for the refused batch, and there is one left.
+        assert_eq!(ask("203.0.113.1", "", 1).await.0, 200);
+        assert_eq!(ask("203.0.113.1", "", 1).await.0, 429);
+        assert_eq!(ask("203.0.113.2", "", 7).await.0, 200);
+        // Our own site and this machine may ask as much as they like.
+        for _ in 0..3 {
+            assert_eq!(ask("203.0.113.3", "the-key", 50).await.0, 200);
+        }
+        let own = client.post(format!("http://{addr}/")).json(&(0..50).map(health_question).collect::<Vec<_>>());
+        assert_eq!(own.send().await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn questions_over_a_socket_count_too() {
+        let (_base, state, _dir) = spawn_test_server("the-key").await;
+        let addr = doors_with(&state, 6.0).await;
+        let from = "x-blood-real-peer: 203.0.113.1\r\n";
+        let mut socket = RawWsClient::connect_with(addr, "/ws", from).await.unwrap();
+        for id in 1..=2 {
+            socket.send_text(&health_question(id).to_string()).await;
+            assert!(socket.recv_json().await["result"].is_object());
+        }
+        // One was for the socket itself. A batch of four does not fit any more, and each question hears of it.
+        let batch: Vec<_> = (10..14).map(health_question).collect();
+        socket.send_text(&serde_json::json!(batch).to_string()).await;
+        let refused = socket.recv_json().await;
+        let ids: Vec<_> = refused.as_array().unwrap().iter().map(|one| one["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [10, 11, 12, 13]);
+        assert!(refused.as_array().unwrap().iter().all(|one| one["error"]["code"] == -32005));
+        // Subscriptions are questions as well.
+        for (id, is_answered) in [(3, true), (4, true), (5, true), (6, false)] {
+            let question = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "slotSubscribe" });
+            socket.send_text(&question.to_string()).await;
+            let answer = socket.recv_json().await;
+            assert_eq!((&answer["id"], answer["result"].is_u64()), (&serde_json::json!(id), is_answered), "{answer}");
+        }
+        assert_eq!(RawWsClient::connect_with(addr, "/ws", from).await.err().unwrap(), "HTTP/1.1 429 Too Many Requests");
+
+        let ours = "x-blood-real-peer: 203.0.113.2\r\nx-send-key: the-key\r\n";
+        let mut socket = RawWsClient::connect_with(addr, "/", ours).await.unwrap();
+        for id in 0..30 {
+            socket.send_text(&health_question(id).to_string()).await;
+            assert!(socket.recv_json().await["result"].is_object());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_with_too_many_sockets_gets_no_more() {
+        let (_base, state, _dir) = spawn_test_server("the-key").await;
+        let addr = doors_with(&state, 1_000.0).await;
+        let crowd: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+        let mut sockets: Vec<_> = (0..crate::events::MAX_WS_CLIENTS_OF_ONE)
+            .map(|_| state.hub.register_socket(Some(crowd)).unwrap())
+            .collect();
+        let connect = |headers: &'static str| RawWsClient::connect_with(addr, "/ws", headers);
+        let from_there = "x-blood-real-peer: 203.0.113.1\r\n";
+        assert_eq!(connect(from_there).await.err().unwrap(), "HTTP/1.1 429 Too Many Requests");
+        assert!(connect("x-blood-real-peer: 203.0.113.2\r\n").await.is_ok());
+        assert!(connect("x-blood-real-peer: 203.0.113.1\r\nx-send-key: the-key\r\n").await.is_ok());
+        state.hub.unregister_client(sockets.pop().unwrap().0);
+        // A socket that is closed makes room for the next one.
+        for _ in 0..3 {
+            drop(connect(from_there).await.ok().expect("a free socket"));
+            let of_all = state.hub.stats().clients;
+            for _ in 0..200 {
+                if state.hub.stats().clients < of_all {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_read_loses_its_socket() {
+        let (_base, state, _dir) = spawn_test_server("").await;
+        let addr = doors_with(&state, 1_000.0).await;
+        let subscribe = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "accountSubscribe",
+            "params": [encode_pubkey(&[7; 32]), { "encoding": "base64" }],
+        });
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let mut socket = RawWsClient::connect_with(addr, "/ws", "").await.unwrap();
+            socket.send_text(&subscribe.to_string()).await;
+            assert!(socket.recv_json().await["result"].is_u64());
+            sockets.push(socket);
+        }
+        let _asleep = sockets.pop().unwrap();
+        let mut awake = sockets.pop().unwrap();
+        let reader = tokio::spawn(async move {
+            let mut messages = 0;
+            while let Some((opcode, _)) = awake.recv_frame().await {
+                messages += u32::from(opcode == 1);
+                if messages == 30 {
+                    return true;
+                }
+            }
+            false
+        });
+        // Four megabytes with every change, more than the lines and all that may wait hold.
+        for slot in 0..30 {
+            state.hub.publish_accounts(&[crate::events::LiveAccountChange {
+                pubkey: [7; 32],
+                slot: 1_000 + slot,
+                lamports: slot,
+                owner: [8; 32],
+                executable: false,
+                rent_epoch: 0,
+                data: vec![1; 3 << 20],
+            }]);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert!(reader.await.unwrap(), "whoever reads misses nothing");
+        for _ in 0..500 {
+            if state.hub.stats().clients == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the socket of the one asleep is still there");
     }
 
     /// Everybody has one long look at a time, whichever way the question comes in.

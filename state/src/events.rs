@@ -6,6 +6,7 @@
 //! non-blocking backpressure (`try_send` only; slow clients never stall fast ones).
 
 mod lowest_fees;
+mod outbox;
 
 use crate::db::StateDb;
 use crate::rpc::DataSlice;
@@ -17,25 +18,24 @@ use crate::types::{
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
 use lowest_fees::LowestFees;
+pub use outbox::{Held, Inbox, Outbox};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 /// Maximum simultaneous WebSocket clients allowed in the hub.
-#[allow(dead_code)]
-pub const MAX_WS_CLIENTS: usize = 4_096;
+pub const MAX_WS_CLIENTS: usize = 20_000;
+
+/// So many of them can come from one address, or from one network of IPv6, which is a single line or machine.
+pub const MAX_WS_CLIENTS_OF_ONE: usize = 200;
 
 /// Maximum simultaneous active subscriptions allowed per WebSocket client.
-#[allow(dead_code)]
 pub const MAX_SUBS_PER_CLIENT: usize = 128;
-
-/// Bounded per-client outbound notification channel capacity.
-#[allow(dead_code)]
-pub const CLIENT_CHANNEL_CAPACITY: usize = 512;
 
 /// Bounded broadcast channel capacity for `bloodStateSubscribe` snapshots.
 const BLOOD_STATE_CHANNEL_CAPACITY: usize = 256;
@@ -939,7 +939,9 @@ enum SubKind {
 
 #[derive(Debug)]
 struct ClientEntry {
-    sender: mpsc::Sender<String>,
+    /// Where it comes from, if its sockets are counted.
+    from: Option<IpAddr>,
+    sender: Outbox,
     subs: HashMap<u64, (SubKind, Commitment)>,
 }
 
@@ -1122,6 +1124,8 @@ pub struct SubscriptionHub {
     pub fee_oracle: Arc<FeeOracle>,
     pub tip_oracle: Arc<TipFloorOracle>,
     inner: RwLock<HubInner>,
+    /// What all clients together have not taken yet.
+    waiting_bytes: Arc<AtomicUsize>,
     next_client_id: AtomicU64,
     next_sub_id: AtomicU64,
     notifications_sent: AtomicU64,
@@ -1167,12 +1171,25 @@ fn format_account_value(
     crate::rpc::encode_pushed_account(&row, form, db)
 }
 
-impl SubscriptionHub {
-    #[allow(dead_code)]
-    pub const MAX_WS_CLIENTS: usize = 4_096;
-    #[allow(dead_code)]
-    pub const MAX_SUBS_PER_CLIENT: usize = 128;
+/// Why nobody gets one more socket now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoSocket {
+    TooManyOfOne,
+    AllTaken,
+}
 
+/// All addresses of one line: an IPv6 network has more of them than anybody can count.
+fn line_of(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V4(address) => IpAddr::V4(address),
+        IpAddr::V6(address) => {
+            let [a, b, c, d, ..] = address.segments();
+            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+    }
+}
+
+impl SubscriptionHub {
     /// Creates a new empty `SubscriptionHub` with an attached in-process [`FeeOracle`],
     /// [`TipFloorOracle`], `bloodStateSubscribe`, Yellowstone gRPC, ShredStream, and speculative
     /// `bloodSpecSubscribe` broadcast channels.
@@ -1185,6 +1202,7 @@ impl SubscriptionHub {
             fee_oracle: Arc::new(FeeOracle::new()),
             tip_oracle: Arc::new(TipFloorOracle::new()),
             inner: RwLock::new(HubInner::default()),
+            waiting_bytes: Arc::default(),
             next_client_id: AtomicU64::new(1),
             next_sub_id: AtomicU64::new(1),
             notifications_sent: AtomicU64::new(0),
@@ -1601,7 +1619,7 @@ impl SubscriptionHub {
 
         self.push_accounts(&live_accounts, PushedFrom::EarlyBlock);
 
-        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         let mut matched_sig_indices: Vec<usize> = Vec::new();
 
         {
@@ -1847,24 +1865,28 @@ impl SubscriptionHub {
         let _ = self.db.set(db);
     }
 
-    /// Registers a new WebSocket client and returns its `(client_id, receiver)`.
-    ///
-    /// Returns `None` if the hub is already at [`MAX_WS_CLIENTS`].
-    pub fn register_client(&self) -> Option<(u64, mpsc::Receiver<String>)> {
+    /// Registers the socket of a client that comes from this address, or from one that nobody counts. Gives its number,
+    /// the way to it, and what its socket has to send.
+    pub fn register_socket(&self, from: Option<IpAddr>) -> Result<(u64, Outbox, Inbox), NoSocket> {
+        let from = from.map(line_of);
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if inner.clients.len() >= MAX_WS_CLIENTS {
-            return None;
+            return Err(NoSocket::AllTaken);
+        }
+        if from.is_some() && inner.clients.values().filter(|other| other.from == from).count() >= MAX_WS_CLIENTS_OF_ONE {
+            return Err(NoSocket::TooManyOfOne);
         }
         let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(CLIENT_CHANNEL_CAPACITY);
-        inner.clients.insert(
-            client_id,
-            ClientEntry {
-                sender: tx,
-                subs: HashMap::new(),
-            },
-        );
-        Some((client_id, rx))
+        let (outbox, inbox) = Outbox::new(&self.waiting_bytes);
+        let sender = outbox.clone();
+        inner.clients.insert(client_id, ClientEntry { from, sender, subs: HashMap::new() });
+        Ok((client_id, outbox, inbox))
+    }
+
+    #[cfg(test)]
+    pub fn register_client(&self) -> Option<(u64, Inbox)> {
+        let (client_id, _, inbox) = self.register_socket(None).ok()?;
+        Some((client_id, inbox))
     }
 
     /// Removes a client and cleanly tears down every subscription owned by `client_id`
@@ -1959,7 +1981,7 @@ impl SubscriptionHub {
         if root_slot == 0 {
             return;
         }
-        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         {
             let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             if root_slot <= inner.last_root_slot {
@@ -1995,7 +2017,7 @@ impl SubscriptionHub {
         if votes.is_empty() {
             return;
         }
-        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if inner.clients.is_empty() || inner.vote_subs.is_empty() {
@@ -2312,7 +2334,7 @@ impl SubscriptionHub {
         if self.processed_subs.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         {
             let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             if inner.clients.is_empty() || inner.slot_subs.is_empty() {
@@ -2444,7 +2466,7 @@ impl SubscriptionHub {
         }
         // Their streams get early values by themselves.
         let has_streams = from != PushedFrom::EarlyBlock && self.grpc_tx.receiver_count() > 0;
-        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         let mut for_streams: Vec<LiveAccountChange> = Vec::new();
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -2495,7 +2517,7 @@ impl SubscriptionHub {
                 }));
         }
         let rooted_slot = block.slot.saturating_sub(32);
-        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         let mut matched_sig_tx_indices: Vec<usize> = Vec::new();
         let mut need_root_advance = false;
 
@@ -3151,7 +3173,7 @@ fn collect_account_deliveries(
     acct: &LiveAccountChange,
     reach: Reach,
     db: Option<&StateDb>,
-    deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
+    deliveries: &mut Vec<(Outbox, String)>,
 ) {
     let mut values = Vec::new();
 
@@ -3274,6 +3296,7 @@ mod push_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
     use crate::types::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
 
     fn make_block(slot: u64) -> LiveBlockEvent {
@@ -3296,7 +3319,7 @@ mod tests {
         data
     }
 
-    fn parse_frame(rx: &mut mpsc::Receiver<String>) -> Value {
+    fn parse_frame(rx: &mut Inbox) -> Value {
         let raw = rx.try_recv().expect("expected notification frame");
         serde_json::from_str(&raw).expect("valid JSON-RPC 2.0 notification")
     }
@@ -4063,7 +4086,7 @@ mod tests {
     }
 
     #[test]
-    fn full_channel_slow_client_never_blocks_or_drops_fast_client() {
+    fn a_slow_client_loses_nothing_and_never_holds_up_the_others() {
         let hub = SubscriptionHub::new();
         let (slow_id, mut rx_slow) = hub.register_client().unwrap();
         let (fast_id, mut rx_fast) = hub.register_client().unwrap();
@@ -4071,11 +4094,10 @@ mod tests {
         let _slow_sub = hub.subscribe_slot(slow_id).unwrap();
         let _fast_sub = hub.subscribe_slot(fast_id).unwrap();
 
-        let total_blocks = CLIENT_CHANNEL_CAPACITY + 75;
+        let total_blocks = 2_000;
         let mut fast_received = 0usize;
 
         for i in 0..total_blocks {
-            // Must never block even after slow client's bounded channel fills completely.
             hub.publish_block(&make_block(10_000 + i as u64), &[]);
             while rx_fast.try_recv().is_ok() {
                 fast_received += 1;
@@ -4084,16 +4106,36 @@ mod tests {
 
         assert_eq!(fast_received, total_blocks);
 
-        // Slow client retains exactly CLIENT_CHANNEL_CAPACITY frames; excess frames were cleanly dropped.
         let mut slow_received = 0usize;
         while rx_slow.try_recv().is_ok() {
             slow_received += 1;
         }
-        assert_eq!(slow_received, CLIENT_CHANNEL_CAPACITY);
-        assert_eq!(
-            hub.stats().notifications_sent,
-            (total_blocks + CLIENT_CHANNEL_CAPACITY) as u64
-        );
+        assert_eq!(slow_received, total_blocks);
+        assert_eq!(hub.stats().notifications_sent, 2 * total_blocks as u64);
+    }
+
+    #[test]
+    fn one_address_cannot_take_all_sockets() {
+        let hub = SubscriptionHub::new();
+        let open = |from: &str| hub.register_socket(Some(from.parse().unwrap()));
+        let refused = |from: &str| open(from).err() == Some(NoSocket::TooManyOfOne);
+        let mut sockets: Vec<_> = ["203.0.113.1", "::ffff:203.0.113.1"]
+            .iter()
+            .cycle()
+            .take(MAX_WS_CLIENTS_OF_ONE)
+            .map(|from| open(from).unwrap())
+            .collect();
+        assert!(refused("203.0.113.1") && open("203.0.113.2").is_ok());
+        // Nobody counts those of this machine and of our own site.
+        assert!(hub.register_socket(None).is_ok());
+        hub.unregister_client(sockets.pop().unwrap().0);
+        assert!(open("203.0.113.1").is_ok() && refused("203.0.113.1"));
+
+        // One line has a whole network of IPv6.
+        for n in 0..MAX_WS_CLIENTS_OF_ONE {
+            open(&format!("2001:db8:1:2:{n:x}::1")).unwrap();
+        }
+        assert!(refused("2001:db8:1:2:ffff::1") && open("2001:db8:1:3::1").is_ok());
     }
 
     #[test]

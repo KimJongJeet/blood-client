@@ -37,7 +37,7 @@ struct Bench {
     db: Arc<StateDb>,
     hub: SubscriptionHub,
     client: u64,
-    inbox: mpsc::Receiver<String>,
+    inbox: Inbox,
 }
 
 /// One client, and the full snapshot of slot 100.

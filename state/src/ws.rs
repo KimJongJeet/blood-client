@@ -1,23 +1,25 @@
 use crate::db::StateDb;
 use crate::events::{
-    AccountEncoding, AccountForm, Commitment, LogsFilter, MemcmpFilter, ProgramSubFilter, SpecEvent,
-    SubscriptionHub,
+    AccountEncoding, AccountForm, Commitment, Held, Inbox, LogsFilter, MemcmpFilter, NoSocket, Outbox,
+    ProgramSubFilter, SpecEvent, SubscriptionHub,
 };
+use crate::http::{Allowance, TOO_FAST_MSG};
 use crate::rpc::{parse_data_slice, RpcEngine};
 use crate::types::{decode_pubkey, decode_signature};
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, Semaphore};
-use tracing::{debug, warn};
+use tokio::sync::{broadcast, Semaphore};
+use tracing::debug;
 
 /// Maximum inbound WebSocket frame / message size (64 KiB) for DoS protection.
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -29,8 +31,10 @@ pub const MAX_PROGRAM_FILTERS: usize = 8;
 pub const MAX_MEMCMP_BYTES: usize = 128;
 /// Maximum concurrent in-flight unary JSON-RPC calls per WebSocket connection.
 const MAX_WS_CONCURRENT_RPC: usize = 16;
-/// Bounded per-socket outbound channel capacity for async unary RPC replies.
-const WS_RPC_REPLY_CHANNEL_CAPACITY: usize = 64;
+/// Within this time a message must be on its way, and a large one gets a second more for so many bytes.
+const SEND_TIME: Duration = Duration::from_secs(30);
+const SLOWEST_LINE: usize = 64 << 10;
+const WAITS_MSG: &str = "too many questions wait on this socket; ask again when the last ones are answered";
 /// Pre-decode character cap for `memcmp.bytes` (128 bytes in base58 <= 177 chars, base64 <= 172 chars).
 const MAX_MEMCMP_ENCODED_LEN: usize = 256;
 /// Keep-alive Ping heartbeat cadence.
@@ -78,38 +82,25 @@ pub async fn handle_ws_upgrade(
     hub: Arc<SubscriptionHub>,
     db: Arc<StateDb>,
     rpc: Arc<RpcEngine>,
-    client_ip: IpAddr,
+    allowance: Allowance,
 ) -> Response {
+    let (client_id, outbox, inbox) = match hub.register_socket(allowance.counted_address()) {
+        Ok(socket) => socket,
+        Err(NoSocket::TooManyOfOne) => {
+            return (StatusCode::TOO_MANY_REQUESTS, "too many sockets from one address").into_response();
+        }
+        Err(NoSocket::AllTaken) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "all sockets are taken, try again later").into_response();
+        }
+    };
+    let guard = ClientGuard { hub: Arc::clone(&hub), client_id };
+    debug!(client_id, client_ip = %allowance.address(), "registered websocket client");
     ws.max_frame_size(MAX_WS_FRAME_BYTES)
         .max_message_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, hub, db, rpc, client_ip))
-}
-
-async fn handle_socket(
-    mut socket: WebSocket,
-    hub: Arc<SubscriptionHub>,
-    db: Arc<StateDb>,
-    rpc: Arc<RpcEngine>,
-    client_ip: IpAddr,
-) {
-    let Some((client_id, rx)) = hub.register_client() else {
-        warn!("rejecting websocket connection: subscription hub client capacity reached");
-        let _ = socket
-            .send(Message::Close(Some(CloseFrame {
-                code: close_code::POLICY,
-                reason: Cow::Borrowed("subscription capacity reached"),
-            })))
-            .await;
-        return;
-    };
-
-    let _guard = ClientGuard {
-        hub: Arc::clone(&hub),
-        client_id,
-    };
-    debug!(client_id, %client_ip, "registered websocket client");
-
-    run_ws_loop(socket, client_id, rx, hub, db, rpc, client_ip).await;
+        .on_upgrade(move |socket| async move {
+            let _guard = guard;
+            run_ws_loop(socket, client_id, outbox, inbox, hub, db, rpc, allowance).await;
+        })
 }
 
 async fn recv_blood_state(
@@ -152,14 +143,27 @@ fn build_blood_spec_notification(sub_id: u64, spec_json: &str) -> String {
     out
 }
 
+/// Whether the client has taken the message. It gets the time that a slow line needs, but not if so much more waits
+/// for it that it cannot be reading.
+async fn send(socket: &mut WebSocket, inbox: &Inbox, message: Message) -> bool {
+    let bytes = if let Message::Text(text) = &message { text.len() } else { 0 };
+    let time = SEND_TIME + Duration::from_secs((bytes / SLOWEST_LINE) as u64);
+    tokio::select! {
+        sent = tokio::time::timeout(time, socket.send(message)) => matches!(sent, Ok(Ok(()))),
+        () = inbox.too_much() => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_ws_loop(
     mut socket: WebSocket,
     client_id: u64,
-    mut rx: mpsc::Receiver<String>,
+    outbox: Outbox,
+    mut inbox: Inbox,
     hub: Arc<SubscriptionHub>,
     db: Arc<StateDb>,
     rpc: Arc<RpcEngine>,
-    client_ip: IpAddr,
+    allowance: Allowance,
 ) {
     let mut heartbeat = tokio::time::interval(WS_PING_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -167,8 +171,7 @@ async fn run_ws_loop(
     heartbeat.tick().await;
     let mut awaiting_pong = false;
 
-    let (rpc_tx, mut rpc_rx) = mpsc::channel::<String>(WS_RPC_REPLY_CHANNEL_CAPACITY);
-    let rpc_sem = Arc::new(Semaphore::new(MAX_WS_CONCURRENT_RPC));
+    let places = Arc::new(Semaphore::new(MAX_WS_CONCURRENT_RPC));
     let mut blood_state_subs: HashSet<u64> = HashSet::new();
     let mut blood_state_rx: Option<broadcast::Receiver<Arc<String>>> = None;
     let mut blood_spec_subs: HashMap<u64, LogsFilter> = HashMap::new();
@@ -176,29 +179,9 @@ async fn run_ws_loop(
 
     loop {
         tokio::select! {
-            maybe_outbound = rx.recv() => {
-                match maybe_outbound {
-                    Some(payload) => {
-                        if socket.send(Message::Text(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => {
-                        let _ = socket
-                            .send(Message::Close(Some(CloseFrame {
-                                code: close_code::AWAY,
-                                reason: Cow::Borrowed("subscription channel closed"),
-                            })))
-                            .await;
-                        break;
-                    }
-                }
-            }
-            maybe_rpc_reply = rpc_rx.recv() => {
-                if let Some(payload) = maybe_rpc_reply {
-                    if socket.send(Message::Text(payload)).await.is_err() {
-                        break;
-                    }
+            Some(payload) = inbox.recv() => {
+                if !send(&mut socket, &inbox, Message::Text(payload)).await {
+                    break;
                 }
             }
             state_res = recv_blood_state(&mut blood_state_rx), if !blood_state_subs.is_empty() => {
@@ -206,7 +189,7 @@ async fn run_ws_loop(
                     Ok(state_json) => {
                         for &sub_id in &blood_state_subs {
                             let frame = build_blood_state_notification(sub_id, &state_json);
-                            if socket.send(Message::Text(frame)).await.is_err() {
+                            if !send(&mut socket, &inbox, Message::Text(frame)).await {
                                 return;
                             }
                         }
@@ -225,7 +208,7 @@ async fn run_ws_loop(
                         for (&sub_id, &filter) in &blood_spec_subs {
                             let Some(spec_json) = spec_ev.json_for(filter) else { continue };
                             let frame = build_blood_spec_notification(sub_id, &spec_json);
-                            if socket.send(Message::Text(frame)).await.is_err() {
+                            if !send(&mut socket, &inbox, Message::Text(frame)).await {
                                 return;
                             }
                         }
@@ -241,16 +224,11 @@ async fn run_ws_loop(
             _ = heartbeat.tick() => {
                 if awaiting_pong {
                     debug!(client_id, "closing unresponsive websocket peer after missed pong");
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: close_code::AWAY,
-                            reason: Cow::Borrowed("keep-alive ping timeout"),
-                        })))
-                        .await;
-                    break;
+                    say_goodbye(&mut socket, close_code::AWAY, "keep-alive ping timeout").await;
+                    return;
                 }
                 awaiting_pong = true;
-                if socket.send(Message::Ping(b"blood-ws".to_vec())).await.is_err() {
+                if !send(&mut socket, &inbox, Message::Ping(b"blood-ws".to_vec())).await {
                     break;
                 }
             }
@@ -260,12 +238,12 @@ async fn run_ws_loop(
                         let frames = dispatch_ws_text(
                             &txt,
                             client_id,
-                            client_ip,
+                            &allowance,
                             &hub,
                             &db,
                             &rpc,
-                            &rpc_tx,
-                            &rpc_sem,
+                            &outbox,
+                            &places,
                             &mut blood_state_subs,
                             &mut blood_state_rx,
                             &mut blood_spec_subs,
@@ -273,7 +251,7 @@ async fn run_ws_loop(
                         )
                         .await;
                         for frame in frames {
-                            if socket.send(Message::Text(frame)).await.is_err() {
+                            if !send(&mut socket, &inbox, Message::Text(frame)).await {
                                 return;
                             }
                         }
@@ -285,7 +263,7 @@ async fn run_ws_loop(
                             "binary websocket frames are not supported; send JSON-RPC text",
                         )
                         .to_string();
-                        if socket.send(Message::Text(err)).await.is_err() {
+                        if !send(&mut socket, &inbox, Message::Text(err)).await {
                             break;
                         }
                     }
@@ -306,6 +284,16 @@ async fn run_ws_loop(
             }
         }
     }
+    if inbox.has_too_much() {
+        debug!(client_id, "closing a websocket whose client does not read");
+        say_goodbye(&mut socket, close_code::POLICY, "too much waits for this client, it does not read").await;
+    }
+}
+
+/// Tells a client why its socket is closed, if it still listens.
+async fn say_goodbye(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let goodbye = Message::Close(Some(CloseFrame { code, reason: Cow::Borrowed(reason) }));
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(goodbye)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -472,18 +460,18 @@ enum ClassifiedItem {
 /// Subscription calls execute inline and return immediate outbound frames (reply first,
 /// followed by any immediate notifications such as already-confirmed `signatureNotification`
 /// or `bloodStateNotification` snapshot). Non-subscription unary JSON-RPC calls are spawned
-/// asynchronously onto `rpc.execute_ws_item(...)` bounded by `rpc_sem` (16 permits) and send
-/// their reply over `rpc_tx` with zero head-of-line blocking on live subscriptions.
+/// asynchronously onto `rpc.execute_ws_item(...)`, as many at once as there are `places`, and put
+/// their reply into `outbox` with zero head-of-line blocking on live subscriptions.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_ws_text(
     txt: &str,
     client_id: u64,
-    client_ip: IpAddr,
+    allowance: &Allowance,
     hub: &Arc<SubscriptionHub>,
     db: &Arc<StateDb>,
     rpc: &Arc<RpcEngine>,
-    rpc_tx: &mpsc::Sender<String>,
-    rpc_sem: &Arc<Semaphore>,
+    outbox: &Outbox,
+    places: &Arc<Semaphore>,
     blood_state_subs: &mut HashSet<u64>,
     blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
     blood_spec_subs: &mut HashMap<u64, LogsFilter>,
@@ -501,9 +489,15 @@ async fn dispatch_ws_text(
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
         Err(_) => {
+            allowance.take(1);
             return vec![rpc_error(Value::Null, RPC_ERR_PARSE, "Parse error").to_string()];
         }
     };
+    let questions = parsed.as_array().map_or(1, |items| items.len().clamp(1, MAX_WS_BATCH_SIZE));
+    if !allowance.take(questions) {
+        return vec![refuse(&parsed, TOO_FAST_MSG)];
+    }
+    let client_ip = allowance.address();
 
     match parsed {
         Value::Object(obj) => {
@@ -528,16 +522,15 @@ async fn dispatch_ws_text(
                     frames
                 }
                 ClassifiedItem::UnaryRpc { id, method, params } => {
+                    let Some(room) = outbox.room_for(txt.len()) else {
+                        return vec![rpc_error(id, RPC_ERR_SUB_LIMIT, WAITS_MSG).to_string()];
+                    };
                     let rpc_clone = Arc::clone(rpc);
-                    let tx_clone = rpc_tx.clone();
-                    let sem_clone = Arc::clone(rpc_sem);
-                    tokio::spawn(async move {
-                        let Ok(_permit) = sem_clone.acquire_owned().await else {
-                            return;
-                        };
-                        let reply = rpc_clone.execute_ws_item(client_ip, id, method, params).await;
-                        let _ = tx_clone.send(reply).await;
-                    });
+                    let is_deed = is_deed(&method);
+                    let reply = async move {
+                        (rpc_clone.execute_ws_item(client_ip, id, method, params).await, Vec::new())
+                    };
+                    answer_in_turn(outbox, places, room, is_deed, reply);
                     Vec::new()
                 }
             }
@@ -560,6 +553,9 @@ async fn dispatch_ws_text(
                 .to_string()];
             }
 
+            let Some(room) = outbox.room_for(txt.len()) else {
+                return vec![refuse(&Value::Array(items), WAITS_MSG)];
+            };
             let mut replies: Vec<Option<String>> = vec![None; items.len()];
             let mut unary_jobs: Vec<(usize, Value, String, Value)> = Vec::new();
             let mut immediate_notifications = Vec::new();
@@ -610,12 +606,8 @@ async fn dispatch_ws_text(
                 frames
             } else {
                 let rpc_clone = Arc::clone(rpc);
-                let tx_clone = rpc_tx.clone();
-                let sem_clone = Arc::clone(rpc_sem);
-                tokio::spawn(async move {
-                    let Ok(_permit) = sem_clone.acquire_owned().await else {
-                        return;
-                    };
+                let has_deed = unary_jobs.iter().any(|(_, _, method, _)| is_deed(method));
+                let reply = async move {
                     let results = join_all(unary_jobs.into_iter().map(
                         |(idx, id, method, params)| {
                             let rpc_ref = Arc::clone(&rpc_clone);
@@ -634,15 +626,9 @@ async fn dispatch_ws_text(
                     let batch_frame = assemble_json_array_strings(
                         replies.into_iter().map(|r| r.unwrap_or_else(|| "null".to_string())),
                     );
-                    if tx_clone.send(batch_frame).await.is_err() {
-                        return;
-                    }
-                    for notif in immediate_notifications {
-                        if tx_clone.send(notif).await.is_err() {
-                            break;
-                        }
-                    }
-                });
+                    (batch_frame, immediate_notifications)
+                };
+                answer_in_turn(outbox, places, room, has_deed, reply);
                 Vec::new()
             }
         }
@@ -652,6 +638,55 @@ async fn dispatch_ws_text(
             "Invalid Request: expected JSON object or array",
         )
         .to_string()],
+    }
+}
+
+/// What has to be done even if the client goes before it hears of it.
+fn is_deed(method: &str) -> bool {
+    method.starts_with("send")
+}
+
+/// Answers a question when it is its turn, and what comes after the answer goes out after it. If the client goes,
+/// nobody works for it any more, except on its deeds.
+fn answer_in_turn(
+    outbox: &Outbox,
+    places: &Arc<Semaphore>,
+    room: Held,
+    is_deed: bool,
+    reply: impl Future<Output = (String, Vec<String>)> + Send + 'static,
+) {
+    let (outbox, places) = (outbox.clone(), Arc::clone(places));
+    tokio::spawn(async move {
+        let answered = async {
+            let place = places.acquire_owned().await.ok()?;
+            let (answer, after) = reply.await;
+            Some((place, answer, after))
+        };
+        tokio::select! {
+            Some((place, answer, after)) = answered => {
+                let _ = outbox.answer(answer, place);
+                for message in after {
+                    let _ = outbox.try_send(message);
+                }
+            }
+            () = outbox.gone(), if !is_deed => {}
+            else => {}
+        }
+        drop(room);
+    });
+}
+
+/// The refusal of a question, or one for each question of a batch.
+fn refuse(asked: &Value, message: &str) -> String {
+    let one = |question: &Value| {
+        let id = question.get("id").filter(|id| id.is_string() || id.is_number());
+        rpc_error(id.cloned().unwrap_or(Value::Null), RPC_ERR_SUB_LIMIT, message)
+    };
+    match asked {
+        Value::Array(all) if (1..=MAX_WS_BATCH_SIZE).contains(&all.len()) => {
+            Value::Array(all.iter().map(one).collect()).to_string()
+        }
+        _ => one(asked).to_string(),
     }
 }
 
@@ -1485,7 +1520,7 @@ fn parse_memcmp_filter(val: &Value) -> Result<MemcmpFilter, RpcFailure> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rpc::exact::tests::complete_snapshot;
     use crate::events::{
@@ -1523,16 +1558,22 @@ mod tests {
     // Minimal RFC 6455 WebSocket Test Client (zero extra dev-dependencies)
     // -----------------------------------------------------------------------
 
-    struct RawWsClient {
+    pub(crate) struct RawWsClient {
         stream: TcpStream,
     }
 
     impl RawWsClient {
         async fn connect(addr: SocketAddr, path: &str) -> Self {
+            Self::connect_with(addr, path, "").await.expect("expected 101 Switching Protocols")
+        }
+
+        /// With more headers, each with its line end. Gives the first line of the answer if there is no socket.
+        pub(crate) async fn connect_with(addr: SocketAddr, path: &str, headers: &str) -> Result<Self, String> {
             let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
             let req = format!(
                 "GET {path} HTTP/1.1\r\n\
                  Host: {addr}\r\n\
+                 {headers}\
                  Upgrade: websocket\r\n\
                  Connection: Upgrade\r\n\
                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -1553,11 +1594,11 @@ mod tests {
                 assert!(resp.len() < 4096, "oversized HTTP upgrade response");
             }
             let hdr = String::from_utf8(resp).expect("utf8 headers");
-            assert!(
-                hdr.starts_with("HTTP/1.1 101"),
-                "expected 101 Switching Protocols, got: {hdr}"
-            );
-            Self { stream }
+            if hdr.starts_with("HTTP/1.1 101") {
+                Ok(Self { stream })
+            } else {
+                Err(hdr.lines().next().unwrap_or_default().to_string())
+            }
         }
 
         async fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
@@ -1581,7 +1622,7 @@ mod tests {
             self.stream.flush().await.expect("flush ws frame");
         }
 
-        async fn send_text(&mut self, text: &str) {
+        pub(crate) async fn send_text(&mut self, text: &str) {
             self.send_frame(0x1, text.as_bytes()).await;
         }
 
@@ -1589,7 +1630,7 @@ mod tests {
             self.send_frame(0x8, &1000u16.to_be_bytes()).await;
         }
 
-        async fn recv_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        pub(crate) async fn recv_frame(&mut self) -> Option<(u8, Vec<u8>)> {
             let mut hdr = [0u8; 2];
             if self.stream.read_exact(&mut hdr).await.is_err() {
                 return None;
@@ -1628,7 +1669,7 @@ mod tests {
             Some((opcode, payload))
         }
 
-        async fn recv_json(&mut self) -> Value {
+        pub(crate) async fn recv_json(&mut self) -> Value {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let (opcode, payload) = self
@@ -2130,7 +2171,7 @@ mod tests {
                     Arc::clone(&hub_for_route),
                     Arc::clone(&db_for_route),
                     Arc::clone(&rpc_for_route),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    Allowance::unlimited(Ipv4Addr::LOCALHOST.into()),
                 )
             }),
         );
@@ -2300,7 +2341,7 @@ mod tests {
                     Arc::clone(&hub_for_route),
                     Arc::clone(&db_for_route),
                     Arc::clone(&rpc_for_route),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    Allowance::unlimited(Ipv4Addr::LOCALHOST.into()),
                 )
             }),
         );
@@ -2504,7 +2545,7 @@ mod tests {
                     Arc::clone(&hub_for_route),
                     Arc::clone(&db_for_route),
                     Arc::clone(&rpc_for_route),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    Allowance::unlimited(Ipv4Addr::LOCALHOST.into()),
                 )
             }),
         );
@@ -2703,7 +2744,7 @@ mod tests {
                     Arc::clone(&hub_for_route),
                     Arc::clone(&db_for_route),
                     Arc::clone(&rpc_for_route),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    Allowance::unlimited(Ipv4Addr::LOCALHOST.into()),
                 )
             }),
         );
@@ -2804,7 +2845,7 @@ mod tests {
             "/ws",
             get(move |ws: WebSocketUpgrade| {
                 let (hub, db, rpc) = parts.clone();
-                handle_ws_upgrade(ws, hub, db, rpc, IpAddr::V4(Ipv4Addr::LOCALHOST))
+                handle_ws_upgrade(ws, hub, db, rpc, Allowance::unlimited(Ipv4Addr::LOCALHOST.into()))
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2933,7 +2974,7 @@ mod tests {
                     Arc::clone(&hub_for_route),
                     Arc::clone(&db_for_route),
                     Arc::clone(&rpc_for_route),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    Allowance::unlimited(Ipv4Addr::LOCALHOST.into()),
                 )
             }),
         );
@@ -2994,7 +3035,7 @@ mod tests {
                     Arc::clone(&hub_for_route),
                     Arc::clone(&db_for_route),
                     Arc::clone(&rpc_for_route),
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    Allowance::unlimited(Ipv4Addr::LOCALHOST.into()),
                 )
             }),
         );

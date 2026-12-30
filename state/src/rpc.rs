@@ -6962,12 +6962,23 @@ pub async fn handle_rpc_get(
 /// Native single-hop JSON-RPC 2.0 POST handler (`POST /`, `POST /rpc`, `POST /state/rpc`).
 pub async fn handle_rpc_post(
     State(state): State<Arc<crate::http::AppState>>,
-    identity: Option<Extension<crate::http::RateLimitIdentity>>,
+    allowance: Option<Extension<crate::http::Allowance>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let caller = identity.map(|Extension(identity)| identity.client_ip);
+    let caller = allowance.as_ref().map(|Extension(allowance)| allowance.address());
+    if allowance.is_some_and(|Extension(allowance)| !allowance.take(questions_in(&body) - 1)) {
+        return crate::http::too_many_questions();
+    }
     programs::asked_by(caller, state.rpc.handle_post(&headers, body)).await
+}
+
+/// How many questions a body asks, at least one.
+fn questions_in(body: &[u8]) -> usize {
+    if trim_ascii_start(body).first() != Some(&b'[') {
+        return 1;
+    }
+    serde_json::from_slice::<Vec<&RawValue>>(body).map_or(1, |batch| batch.len().clamp(1, MAX_BATCH_SIZE))
 }
 
 // ---------------------------------------------------------------------------
