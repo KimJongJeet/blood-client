@@ -1,63 +1,35 @@
 mod compiler;
 mod presets;
+mod queue;
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::compiler::{
     check_source, compile_source, run_in_svm, CompilerCache, ToolchainConfig, ValidationError,
-    BLOOD_VERSION, MAX_SOURCE_BYTES, SANDBOX_UNAVAILABLE_CODE,
+    BLOOD_VERSION, MAX_ELF_BYTES, MAX_SOURCE_BYTES, SANDBOX_UNAVAILABLE_CODE,
 };
+use crate::queue::{Queue, Turn, Visitor};
 
-const MAX_HTTP_BODY_BYTES: usize = 128 * 1024;
-const RATE_WINDOW: Duration = Duration::from_secs(60);
-
-pub struct RateLimiter {
-    per_minute: usize,
-    buckets: DashMap<IpAddr, VecDeque<Instant>>,
-}
-
-impl RateLimiter {
-    pub fn new(per_minute: usize) -> Self {
-        Self {
-            per_minute: per_minute.max(1),
-            buckets: DashMap::new(),
-        }
-    }
-
-    pub fn allow(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut entry = self.buckets.entry(ip).or_default();
-        while let Some(&front) = entry.front() {
-            if now.duration_since(front) >= RATE_WINDOW {
-                entry.pop_front();
-            } else {
-                break;
-            }
-        }
-        if entry.len() >= self.per_minute {
-            return false;
-        }
-        entry.push_back(now);
-        true
-    }
-}
+const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+const _: () = assert!(MAX_HTTP_BODY_BYTES > MAX_ELF_BYTES / 3 * 4 + MAX_SOURCE_BYTES * 2, "the largest program has to fit, as base64 with its source beside it");
+/// The site asks for all of its visitors, and says here for which one.
+const VISITOR: &str = "x-studio-visitor";
 
 pub struct AppState {
     pub toolchain: ToolchainConfig,
     pub cache: CompilerCache,
-    pub rate_limiter: RateLimiter,
+    pub queue: Arc<Queue>,
     pub started_at: Instant,
 }
 
@@ -103,7 +75,7 @@ fn error_status_for(err: &ValidationError) -> StatusCode {
     match err.code.as_str() {
         SANDBOX_UNAVAILABLE_CODE => StatusCode::SERVICE_UNAVAILABLE,
         "source_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "rate_limited" | "studio_busy" => StatusCode::TOO_MANY_REQUESTS,
+        "studio_busy" => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::BAD_REQUEST,
     }
 }
@@ -126,6 +98,11 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> IpAddr {
         }
     }
     peer.map(|s| s.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+fn turn_of(state: &AppState, headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>) -> Turn {
+    let behind = headers.get(VISITOR).and_then(|v| v.to_str().ok()?.trim().parse().ok());
+    Turn::new(&state.queue, Visitor::new(client_ip(headers, peer.map(|c| c.0)), behind))
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -167,17 +144,8 @@ async fn handle_check(
     peer: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<SourceRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ip = client_ip(&headers, peer.map(|c| c.0));
-    if !state.rate_limiter.allow(ip, Instant::now()) {
-        return err_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            ValidationError {
-                code: "rate_limited".into(),
-                message: "Rate limit exceeded. Slow down and retry.".into(),
-            },
-        );
-    }
-    match check_source(&state.toolchain, &state.cache, &req.source).await {
+    let turn = turn_of(&state, &headers, peer);
+    match check_source(&state.toolchain, &state.cache, &turn, &req.source).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
         Err(err) => err_response(error_status_for(&err), err),
     }
@@ -189,17 +157,8 @@ async fn handle_compile(
     peer: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<SourceRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ip = client_ip(&headers, peer.map(|c| c.0));
-    if !state.rate_limiter.allow(ip, Instant::now()) {
-        return err_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            ValidationError {
-                code: "rate_limited".into(),
-                message: "Rate limit exceeded. Slow down and retry.".into(),
-            },
-        );
-    }
-    match compile_source(&state.toolchain, &state.cache, &req.source).await {
+    let turn = turn_of(&state, &headers, peer);
+    match compile_source(&state.toolchain, &state.cache, &turn, &req.source).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
         Err(err) => err_response(error_status_for(&err), err),
     }
@@ -211,16 +170,7 @@ async fn handle_run(
     peer: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<RunRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ip = client_ip(&headers, peer.map(|c| c.0));
-    if !state.rate_limiter.allow(ip, Instant::now()) {
-        return err_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            ValidationError {
-                code: "rate_limited".into(),
-                message: "Rate limit exceeded. Slow down and retry.".into(),
-            },
-        );
-    }
+    let turn = turn_of(&state, &headers, peer);
 
     let so_bytes = if let Some(b64) = req.so_base64.as_deref().filter(|s| !s.trim().is_empty()) {
         match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
@@ -236,7 +186,7 @@ async fn handle_run(
             }
         }
     } else if let Some(source) = req.source.as_deref() {
-        match compile_source(&state.toolchain, &state.cache, source).await {
+        match compile_source(&state.toolchain, &state.cache, &turn, source).await {
             Ok(compiled) if compiled.ok => match base64::engine::general_purpose::STANDARD.decode(&compiled.so_base64) {
                 Ok(bytes) => bytes,
                 Err(_) => {
@@ -303,7 +253,7 @@ async fn handle_run(
         _ => vec![0u8; 16],
     };
 
-    match run_in_svm(&state.toolchain, &so_bytes, &state_before, &ix_data).await {
+    match run_in_svm(&state.toolchain, &turn, &so_bytes, &state_before, &ix_data).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
         Err(err) => err_response(error_status_for(&err), err),
     }
@@ -333,15 +283,11 @@ async fn main() {
         .init();
 
     let bind = std::env::var("STUDIO_BIND").unwrap_or_else(|_| "127.0.0.1:4795".to_string());
-    let per_min = std::env::var("STUDIO_RATE_LIMIT_PER_MIN")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(60);
 
     let state = Arc::new(AppState {
         toolchain: ToolchainConfig::from_env(),
         cache: CompilerCache::new(),
-        rate_limiter: RateLimiter::new(per_min),
+        queue: Arc::default(),
         started_at: Instant::now(),
     });
 
@@ -394,11 +340,11 @@ mod tests {
     use http::Request;
     use tower::ServiceExt;
 
-    fn test_state(per_min: usize) -> Arc<AppState> {
+    fn test_state() -> Arc<AppState> {
         Arc::new(AppState {
             toolchain: ToolchainConfig::from_env(),
             cache: CompilerCache::new(),
-            rate_limiter: RateLimiter::new(per_min),
+            queue: Arc::default(),
             started_at: Instant::now(),
         })
     }
@@ -537,20 +483,9 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
         assert!(parsed[0].hint.as_deref().unwrap().contains("consume `receipt`"));
     }
 
-    #[test]
-    fn rate_limiter_enforces_per_ip_quota() {
-        let limiter = RateLimiter::new(2);
-        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        let t0 = Instant::now();
-        assert!(limiter.allow(ip, t0));
-        assert!(limiter.allow(ip, t0 + Duration::from_secs(1)));
-        assert!(!limiter.allow(ip, t0 + Duration::from_secs(2)));
-        assert!(limiter.allow(ip, t0 + Duration::from_secs(61)));
-    }
-
     #[tokio::test]
     async fn api_routes_health_presets_and_sandbox_rejection() {
-        let app = build_router(test_state(30));
+        let app = build_router(test_state());
 
         // GET /health
         let resp = app
@@ -632,7 +567,7 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
         let state = Arc::new(AppState {
             toolchain,
             cache: CompilerCache::new(),
-            rate_limiter: RateLimiter::new(30),
+            queue: Arc::default(),
             started_at: Instant::now(),
         });
         let app = build_router(state);
@@ -675,14 +610,15 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
 
     #[tokio::test]
     async fn live_compiler_and_svm_end_to_end_when_toolchain_installed() {
-        let state = test_state(60);
+        let state = test_state();
         if !state.toolchain.blood_available() || !state.toolchain.solana_llvm_available() {
             return;
         }
         let flash = presets::find_preset("linear-flash-loan").unwrap();
+        let turn = Turn::alone();
 
         // 1. Safe flash loan compiles cleanly inside bubblewrap and hits cache on second compile
-        let c1 = compile_source(&state.toolchain, &state.cache, flash.safe_source)
+        let c1 = compile_source(&state.toolchain, &state.cache, &turn, flash.safe_source)
             .await
             .expect("safe flash loan should compile");
         assert!(c1.ok);
@@ -694,14 +630,14 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
         assert!(c1.elf_size_bytes > 500 && c1.elf_size_bytes < 2048);
         assert!(c1.annotated_disassembly.contains("0xb6fc1a11 -> abort"));
 
-        let c2 = compile_source(&state.toolchain, &state.cache, flash.safe_source)
+        let c2 = compile_source(&state.toolchain, &state.cache, &turn, flash.safe_source)
             .await
             .expect("cached compile should succeed");
         assert!(c2.cache_hit);
         assert!(c2.elapsed_ms <= 5, "cache hit took {} ms", c2.elapsed_ms);
 
         // 2. Exploit flash loan is refused at compile time with linear_not_consumed
-        let exp = check_source(&state.toolchain, &state.cache, flash.exploit_source.unwrap())
+        let exp = check_source(&state.toolchain, &state.cache, &turn, flash.exploit_source.unwrap())
             .await
             .expect("exploit check should complete");
         assert!(!exp.ok);
@@ -714,7 +650,7 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
                 .unwrap();
             let state_before = hex::decode(flash.state_before_hex).unwrap();
             let ix_data = hex::decode(flash.ix_data_hex).unwrap();
-            let run = run_in_svm(&state.toolchain, &so_bytes, &state_before, &ix_data)
+            let run = run_in_svm(&state.toolchain, &turn, &so_bytes, &state_before, &ix_data)
                 .await
                 .expect("Blood SVM execution should succeed");
             assert!(run.ok);

@@ -178,7 +178,7 @@ test("what a program wrote has the names of the program, as long as there is no 
 // The way to the compiler
 
 const post = (action: string, body: unknown) =>
-  studioPost(new Request(`http://localhost/api/studio/${action}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), { params: Promise.resolve({ action }) });
+  studioPost(new Request(`http://localhost/api/studio/${action}`, { method: "POST", headers: { "content-type": "application/json", "x-real-ip": "203.0.113.7" }, body: JSON.stringify(body) }), { params: Promise.resolve({ action }) });
 const health = () => studioGet(new Request("http://localhost/api/studio/health"), { params: Promise.resolve({ action: "health" }) });
 
 test("the route refuses what may not reach the compiler", async () => {
@@ -188,6 +188,7 @@ test("the route refuses what may not reach the compiler", async () => {
   assert.equal((await post("compile", { source: "namespace studio\nallow_ffi" })).status, 400);
   assert.equal((await post("run", { source: "namespace studio\nallow_ffi", so_base64: "f0VMRg==" })).status, 400);
   assert.equal((await post("deploy", { source: "namespace studio" })).status, 404);
+  for (let n = 0; n < 500; n++) assert.equal((await post("compile", { source: "" })).status, 400, "nobody clicks so often that he is sent away");
   assert.equal(resolveStudioEndpoint("https://studio.bloodclient.app/", "compile"), "https://studio.bloodclient.app/compile");
   assert.equal(resolveStudioEndpoint("https://rpc.bloodclient.app/studio-api/", "health"), "https://rpc.bloodclient.app/studio-api/health");
 });
@@ -220,7 +221,9 @@ test("what the compiler answers goes through as it is, and a missing sandbox is 
     "/studio-api/check": [503, { ok: false, code: "SANDBOX_UNAVAILABLE", error: "bubblewrap is required" }],
     "/studio-api/run": [429, { ok: false, code: "studio_busy", error: "busy" }],
   };
+  const asked: unknown[] = [];
   const server = createServer((request, response) => {
+    asked.push(request.headers["x-studio-visitor"]);
     const [status, body] = say[request.url ?? ""] ?? [404, {}];
     response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   });
@@ -244,6 +247,8 @@ test("what the compiler answers goes through as it is, and a missing sandbox is 
     const busy = await post("run", { source });
     assert.equal(busy.status, 429);
     assert.equal((await busy.json()).code, "studio_busy");
+
+    assert.deepEqual(asked, [undefined, ...Array(3).fill("203.0.113.7")], "the compiler hears for whom each program is, so nobody waits for the others");
   } finally {
     if (before === undefined) delete process.env.STUDIO_COMPILER_URL;
     else process.env.STUDIO_COMPILER_URL = before;

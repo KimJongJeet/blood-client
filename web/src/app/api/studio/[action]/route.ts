@@ -4,9 +4,10 @@ export const dynamic = "force-dynamic";
 
 export const MAX_STUDIO_SOURCE_BYTES = 32 * 1024;
 export const AWAY = "The studio cannot build right now.";
-const STUDIO_RATE_LIMIT_PER_MIN = 120;
+/** Far more than anybody clicks. It only slows down a script: who gets the compiler is decided by the line in front of it. */
+const STUDIO_RATE_LIMIT_PER_MIN = 600;
 const PROXY_TIMEOUT_MS = 6_000;
-/** A step of the compiler may wait ten seconds for its turn and run for twenty: with less patience than this a busy compiler looks like none at all. */
+/** A program may wait twenty seconds for its turn: with less patience than this a busy compiler looks like none at all. */
 const WORK_TIMEOUT_MS = 45_000;
 export const maxDuration = 60;
 
@@ -81,13 +82,15 @@ async function proxyToStudioBackend(
   action: string,
   method: "GET" | "POST",
   body?: unknown,
+  visitor = "",
 ): Promise<{ status: number; data: unknown } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), method === "POST" ? WORK_TIMEOUT_MS : PROXY_TIMEOUT_MS);
   try {
     const res = await fetch(resolveStudioEndpoint(compilerUrl, action), {
       method,
-      headers: method === "POST" ? { "content-type": "application/json" } : undefined,
+      // All of our visitors come to the compiler from the few addresses of this server. It has to know them apart.
+      headers: method === "POST" ? { "content-type": "application/json", "x-studio-visitor": visitor } : undefined,
       body: method === "POST" ? JSON.stringify(body) : undefined,
       signal: controller.signal,
       cache: "no-store",
@@ -148,7 +151,7 @@ export async function POST(request: Request, { params }: Call) {
   }
 
   const compilerUrl = getCompilerUrl();
-  const upstream = compilerUrl ? await proxyToStudioBackend(compilerUrl, action, "POST", body) : null;
+  const upstream = compilerUrl ? await proxyToStudioBackend(compilerUrl, action, "POST", body, request.headers.get("x-real-ip") ?? "") : null;
   if (!upstream) return away();
   const data = isRecord(upstream.data) ? upstream.data : { ok: false, error: "Invalid upstream response" };
   // The compiler builds nothing without its sandbox, and says so.

@@ -9,7 +9,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+
+use crate::queue::{Place, Turn};
 
 pub const BLOOD_VERSION: &str = "0.0.23";
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
@@ -20,9 +21,6 @@ pub const HARD_TIMEOUT: Duration = Duration::from_secs(20);
 /// What one process of the pipeline may take of the machine. The compiler needs a third of this memory. Its addresses are
 /// not limited: it reserves 2 GB of them and uses few.
 pub const PROCESS_LIMITS: &[&str] = &["--data=1073741824", "--cpu=20", "--fsize=67108864", "--core=0"];
-/// Processes of visitors that run at the same time. The others wait for their turn.
-pub const MAX_PARALLEL: usize = 3;
-pub const TURN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CACHE_ENTRIES: usize = 256;
 pub const SANDBOX_UNAVAILABLE_CODE: &str = "SANDBOX_UNAVAILABLE";
 pub const SANDBOX_UNAVAILABLE_MESSAGE: &str =
@@ -32,8 +30,6 @@ pub const SANDBOX_UNAVAILABLE_MESSAGE: &str =
 /// cache: the image has it (deploy/studio/Dockerfile), and a build takes half a second of the processor. Without it, it would take
 /// 30. Then a check in the same sandbox comes first, whose work the build finds in the cache, and both take two seconds.
 const BUILD: &str = r#"[ -d "$HOME/.cache/blood/k2-std" ] || "$0" check >&2 || exit; exec "$0" build "$@""#;
-
-static TURNS: Semaphore = Semaphore::const_new(MAX_PARALLEL);
 
 /// Exact sBPF v3 linker script matching Solana's official v3 program layout.
 pub const PROGRAM_LD: &str = r#"/* The shape of a program of version 3, as in Solana's own compiler. */
@@ -373,6 +369,16 @@ impl CompilerCache {
 
     pub fn len(&self) -> usize {
         self.checks.len() + self.compiles.len()
+    }
+
+    fn check(&self, key: &str, started: Instant) -> Option<CheckResponse> {
+        let known = self.checks.get(key)?.clone();
+        Some(CheckResponse { cache_hit: true, elapsed_ms: started.elapsed().as_millis() as u64, ..known })
+    }
+
+    fn compile(&self, key: &str, started: Instant) -> Option<CompileResponse> {
+        let known = self.compiles.get(key)?.clone();
+        Some(CompileResponse { cache_hit: true, elapsed_ms: started.elapsed().as_millis() as u64, ..known })
     }
 
     pub fn insert_check(&self, key: String, val: CheckResponse) {
@@ -1100,18 +1106,16 @@ fn write_own(path: &Path, text: &str) -> Result<(), ValidationError> {
         .map_err(|e| ValidationError { code: "sandbox_io".into(), message: e.to_string() })
 }
 
+/// Nothing of a visitor runs without a place.
 async fn run_cmd_timeout(
     cfg: &ToolchainConfig,
+    _place: &Place,
     program: &Path,
     args: &[&str],
     cwd: &Path,
     failure_code: &str,
 ) -> Result<(i32, String, String), ValidationError> {
     let bwrap_opt = cfg.resolve_sandbox()?;
-    let _turn = tokio::time::timeout(TURN_TIMEOUT, TURNS.acquire()).await.map_err(|_| ValidationError {
-        code: "studio_busy".into(),
-        message: "The compiler is busy with other programs. Try again in a few seconds.".into(),
-    })?;
 
     let mut cmd = match bwrap_opt {
         Some(bwrap) => {
@@ -1248,6 +1252,7 @@ async fn run_cmd_timeout(
 pub async fn check_source(
     cfg: &ToolchainConfig,
     cache: &CompilerCache,
+    turn: &Turn,
     source: &str,
 ) -> Result<CheckResponse, ValidationError> {
     let validated = validate_source(source)?;
@@ -1255,11 +1260,13 @@ pub async fn check_source(
     let key = compute_cache_key("check", source, "");
     let started = Instant::now();
 
-    if let Some(cached) = cache.checks.get(&key) {
-        let mut resp = cached.clone();
-        resp.cache_hit = true;
-        resp.elapsed_ms = started.elapsed().as_millis() as u64;
-        return Ok(resp);
+    if let Some(known) = cache.check(&key, started) {
+        return Ok(known);
+    }
+    let place = turn.begin().await?;
+    // Meanwhile somebody else may have sent the same program.
+    if let Some(known) = cache.check(&key, started) {
+        return Ok(known);
     }
 
     let tmp = TempDir::new().map_err(|e| ValidationError {
@@ -1279,6 +1286,7 @@ pub async fn check_source(
 
     let (_, stdout, stderr) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.blood_bin,
         &["--json", "check"],
         tmp.path(),
@@ -1328,6 +1336,7 @@ pub async fn check_source(
 pub async fn compile_source(
     cfg: &ToolchainConfig,
     cache: &CompilerCache,
+    turn: &Turn,
     source: &str,
 ) -> Result<CompileResponse, ValidationError> {
     let validated = validate_source(source)?;
@@ -1335,15 +1344,16 @@ pub async fn compile_source(
     let key = compute_cache_key("compile", source, "");
     let started = Instant::now();
 
-    if let Some(cached) = cache.compiles.get(&key) {
-        let mut resp = cached.clone();
-        resp.cache_hit = true;
-        resp.elapsed_ms = started.elapsed().as_millis() as u64;
-        return Ok(resp);
+    if let Some(known) = cache.compile(&key, started) {
+        return Ok(known);
+    }
+    let place = turn.begin().await?;
+    if let Some(known) = cache.compile(&key, started) {
+        return Ok(known);
     }
 
     // Run check first so compile errors return clean Blood 0.0.23 structured diagnostics.
-    let check = check_source(cfg, cache, source).await?;
+    let check = check_source(cfg, cache, turn, source).await?;
     if !check.ok {
         return Ok(CompileResponse {
             ok: false,
@@ -1397,6 +1407,7 @@ pub async fn compile_source(
     let blood_s = cfg.blood_bin.to_string_lossy().to_string();
     let (status, stdout, stderr) = run_cmd_timeout(
         cfg,
+        place,
         Path::new("/bin/sh"),
         &["-c", BUILD, &blood_s, &entry_sym, "--target", "linux-arm64", "--emit", "ir", "-o", &ir_dir_s],
         dir,
@@ -1436,6 +1447,7 @@ pub async fn compile_source(
     link_args.extend(["-o", &linked_s]);
     let (st, _, err) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.llvm_bin.join("llvm-link"),
         &link_args,
         dir,
@@ -1459,6 +1471,7 @@ pub async fn compile_source(
     let small_s = small_path.to_string_lossy().to_string();
     let (st, _, err) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.llvm_bin.join("opt"),
         &[
             "-S",
@@ -1489,6 +1502,7 @@ pub async fn compile_source(
 
     let (st, _, err) = run_cmd_timeout(
         cfg,
+        place,
         &clang_bin,
         &[
             "--target=sbf-solana-solana",
@@ -1541,6 +1555,7 @@ pub async fn compile_source(
 
     let (st, _, err) = run_cmd_timeout(
         cfg,
+        place,
         &clang_bin,
         &[
             "--target=sbf-solana-solana",
@@ -1568,6 +1583,7 @@ pub async fn compile_source(
 
     let (_, sym_out, _) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.solana_llvm_bin.join("llvm-readelf"),
         &["--syms", "--wide", &out_o_s],
         dir,
@@ -1589,6 +1605,7 @@ pub async fn compile_source(
 
     let (st, _, err) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.solana_llvm_bin.join("ld.lld"),
         &[
             "--threads=1",
@@ -1618,6 +1635,7 @@ pub async fn compile_source(
     let so_bytes = read_own(&out_so, "elf_read_failed")?;
     let (_, objdump_out, _) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.solana_llvm_bin.join("llvm-objdump"),
         &["-d", &out_so_s],
         dir,
@@ -1626,6 +1644,7 @@ pub async fn compile_source(
     .await?;
     let (_, sections_out, _) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.solana_llvm_bin.join("llvm-readelf"),
         &["-S", &out_so_s],
         dir,
@@ -1769,6 +1788,7 @@ fn build_svm_world_and_trace(so_bytes: &[u8], state_before: &[u8], ix_data: &[u8
 /// Executes a compiled sBPF v3 ELF inside Blood's pure-Blood SVM binary (`svm compare`).
 pub async fn run_in_svm(
     cfg: &ToolchainConfig,
+    turn: &Turn,
     so_bytes: &[u8],
     state_before: &[u8],
     ix_data: &[u8],
@@ -1781,6 +1801,7 @@ pub async fn run_in_svm(
     }
     cfg.resolve_sandbox()?;
     let started = Instant::now();
+    let place = turn.begin().await?;
     let tmp = TempDir::new().map_err(|e| ValidationError {
         code: "sandbox_io".into(),
         message: e.to_string(),
@@ -1801,6 +1822,7 @@ pub async fn run_in_svm(
     let trace_s = trace_path.to_string_lossy().to_string();
     let (st, stdout, stderr) = run_cmd_timeout(
         cfg,
+        place,
         &cfg.svm_bin,
         &["compare", &world_s, &trace_s, "0"],
         tmp.path(),
@@ -1926,14 +1948,15 @@ pub fn main() {}
         cfg.allow_unsandboxed_dev = false;
 
         let cache = CompilerCache::new();
+        let turn = Turn::alone();
 
-        let compile_err = compile_source(&cfg, &cache, minimal_valid_blood_source())
+        let compile_err = compile_source(&cfg, &cache, &turn, minimal_valid_blood_source())
             .await
             .expect_err("compile_source must fail closed when bwrap_bin is None");
         assert_eq!(compile_err.code, SANDBOX_UNAVAILABLE_CODE);
         assert_eq!(compile_err.message, SANDBOX_UNAVAILABLE_MESSAGE);
 
-        let check_err = check_source(&cfg, &cache, minimal_valid_blood_source())
+        let check_err = check_source(&cfg, &cache, &turn, minimal_valid_blood_source())
             .await
             .expect_err("check_source must fail closed when bwrap_bin is None");
         assert_eq!(check_err.code, SANDBOX_UNAVAILABLE_CODE);
@@ -1941,7 +1964,7 @@ pub fn main() {}
 
         let mut fake_elf = vec![0u8; 64];
         fake_elf[0..4].copy_from_slice(b"\x7fELF");
-        let run_err = run_in_svm(&cfg, &fake_elf, &[0u8; 64], &[0u8; 16])
+        let run_err = run_in_svm(&cfg, &turn, &fake_elf, &[0u8; 64], &[0u8; 16])
             .await
             .expect_err("run_in_svm must fail closed when bwrap_bin is None");
         assert_eq!(run_err.code, SANDBOX_UNAVAILABLE_CODE);
@@ -1949,14 +1972,14 @@ pub fn main() {}
 
         // Nonexistent bwrap path must also fail closed.
         cfg.bwrap_bin = Some(PathBuf::from("/nonexistent/path/to/bwrap"));
-        let missing_err = compile_source(&cfg, &cache, minimal_valid_blood_source())
+        let missing_err = compile_source(&cfg, &cache, &turn, minimal_valid_blood_source())
             .await
             .expect_err("compile_source must fail closed when bwrap binary does not exist");
         assert_eq!(missing_err.code, SANDBOX_UNAVAILABLE_CODE);
 
         // Setting use_bwrap = false without STUDIO_ALLOW_UNSANDBOXED_DEV=1 must also fail closed.
         cfg.use_bwrap = false;
-        let disabled_err = compile_source(&cfg, &cache, minimal_valid_blood_source())
+        let disabled_err = compile_source(&cfg, &cache, &turn, minimal_valid_blood_source())
             .await
             .expect_err("compile_source must refuse unsandboxed execution unless allow_unsandboxed_dev is true");
         assert_eq!(disabled_err.code, SANDBOX_UNAVAILABLE_CODE);
