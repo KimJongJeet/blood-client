@@ -558,10 +558,10 @@ export function lockSays({ from, until, cancelable }: Lock, now: number): string
 /** What nobody knows stands at the end, whichever way the rest goes. */
 const inOrder = (up: boolean) => (a: number | null, b: number | null) => (a === null || b === null ? Number(a === null) - Number(b === null) : up ? a - b : b - a);
 
-/** Within so many slots of the coin's first one somebody is a sniper, by the engine as well as by the map. */
-const AT_ONCE = 4;
 /** Whoever is not among the first buyers of the tape came after all of them. */
 const LATER = 1e6;
+/** A sniper whose block nobody wrote down reads "At once", so he stands behind the first block and before all that have a time. */
+const AT_ONCE = LATER + 0.5;
 /** Puts rows in another order. Those that are alike in it stay as they were. That nobody has seen somebody buy or sell says nothing
  *  if not all of its trades were seen. */
 export function sorted(rows: Row[], { sort, up }: Pick<View, "sort" | "up">, price: number | null, supply: number): Row[] {
@@ -583,7 +583,7 @@ export function sorted(rows: Row[], { sort, up }: Pick<View, "sort" | "up">, pri
     held: ({ did }) => (did?.first && !did.part ? -did.first : null),
     traded: ({ did }) => did?.last ?? null,
     sol: ({ sol }) => sol,
-    came: ({ came, marks }) => (came ? -(came.turn ?? LATER + (came.slots ?? 0)) : marks.includes("sniper") ? -LATER - AT_ONCE : null),
+    came: ({ came, marks }) => (came ? -(came.turn ?? LATER + (came.slots ?? 0)) : marks.includes("sniper") ? -AT_ONCE : null),
   };
   return rows.map((row) => ({ row, n: value[sort](row) })).sort((a, b) => order(a.n, b.n)).map(({ row }) => row);
 }

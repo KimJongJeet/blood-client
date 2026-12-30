@@ -523,6 +523,9 @@ test("a list goes in every order, and what nobody knows stands at its end", () =
   const both = (sort: "sold" | "bought") => [false, true].map((up) => sorted(sales, { sort, up }, 0.3, SUPPLY).map(({ place }) => place));
   assert.deepEqual(both("sold"), [[1, 4, 2, 3], [2, 4, 1, 3]]);
   assert.deepEqual(both("bought").map((order) => order[3]), [4, 4]);
+  // The first buyers in their order, then the first block, those who came "at once", and the others by their block.
+  const came = [{ slots: 4, ms: 866, turn: null }, null, { slots: 0, ms: 0, turn: null }, null, { slots: 0, ms: 0, turn: 1 }].map((some, i) => row([A, B, C, POOL, FROM][i], 1, { place: i + 1, came: some, marks: i === 1 ? ["sniper"] : [] }));
+  assert.deepEqual(sorted(came, { sort: "came", up: false }, 0.3, SUPPLY).map(({ place }) => place), [5, 3, 2, 1, 4]);
 });
 
 test("coins that somebody burned are gone without a sale, and the books still add up", () => {
