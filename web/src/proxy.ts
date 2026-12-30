@@ -1,8 +1,9 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { isScreener, mainOf } from "@/lib/hosts";
+import { isTooMuch } from "@/lib/pace";
 
-// A shared link shows only a picture: preview bots receive `public/og.jpg` and nothing else
-// (no title, no description, no site_name) so social cards render a clean full-bleed image.
+// A shared link shows only a picture: preview bots receive the card of a coin, or `public/og.jpg` for every other page, and
+// nothing else (no title, no description, no site_name) so social cards render a clean full-bleed image.
 const PREVIEW_BOTS =
   /TelegramBot|Twitterbot|Discordbot|facebookexternalhit|Facebot|Slackbot|WhatsApp|LinkedInBot|SkypeUriPreview|Pinterest|redditbot|Embedly|Iframely|vkShare|Mastodon|Bluesky/i;
 
@@ -10,9 +11,18 @@ const PREVIEW_BOTS =
 const PICTURE = "/og.jpg?v=9";
 /** A coin's address. */
 const COIN = /^\/[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const OG_IMAGE_ROUTE = /\/(opengraph-image|twitter-image)$/;
+/** Apps keep a picture for as long as they like, so the card of a coin gets a new address every ten minutes. */
+const CARD_MS = 600_000;
+/** So long a bot may wait for its answer while the coin's own picture is on its way to us, and so often in a minute. */
+const [HEAD_START_MS, HEAD_STARTS] = [1_000, 60];
 const WIDTH = 1200;
 const HEIGHT = 630;
+
+/** The coin of a page, with the slash before it, or null. Right behind the first slash it stands only at the screener's own address. */
+function coinOf(path: string, host: string): string | null {
+  const coin = path.startsWith("/screener/") ? path.slice("/screener".length) : isScreener(host) ? path : "";
+  return COIN.test(coin) ? coin : null;
+}
 
 function escapeAttr(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -27,16 +37,21 @@ function previewOriginFor(request: NextRequest): string {
   return request.nextUrl.origin;
 }
 
-export function proxy(request: NextRequest) {
-  const pathname = request.nextUrl.pathname;
-  if (OG_IMAGE_ROUTE.test(pathname)) return NextResponse.next();
+export async function proxy(request: NextRequest) {
   if (!PREVIEW_BOTS.test(request.headers.get("user-agent") ?? "")) return lead(request);
+
+  const [origin, coin] = [previewOriginFor(request), coinOf(request.nextUrl.pathname, request.headers.get("host") ?? "")];
+  // A moment later the bot comes for the card. What its maker has put somewhere far away is fetched before that.
+  if (coin && !isTooMuch(request, "head-start", HEAD_STARTS)) {
+    const own = fetch(`${origin}/api/coin-image${coin}`, { signal: AbortSignal.timeout(HEAD_START_MS) });
+    await own.then((answer) => answer.arrayBuffer()).catch(() => undefined);
+  }
 
   const meta = (property: string, content: string | number) =>
     `<meta property="${property}" content="${escapeAttr(String(content))}">`;
   const named = (name: string, content: string) =>
     `<meta name="${name}" content="${escapeAttr(content)}">`;
-  const picture = new URL(PICTURE, previewOriginFor(request)).toString();
+  const picture = `${origin}${coin ? `/screener${coin}/card.jpg?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
   const tags =
     meta("og:image", picture) +
     meta("og:image:type", "image/jpeg") +

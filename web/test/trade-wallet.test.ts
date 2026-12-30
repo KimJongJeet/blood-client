@@ -697,12 +697,12 @@ registerHooksFn?.({
   },
 });
 
-test("proxy.ts answers preview bots with ONLY image tags (og:image + twitter:image) and ZERO title, description, or site_name", async () => {
+test("proxy.ts answers preview bots with ONLY image tags (og:image + twitter:image) and ZERO title, description, or site_name", async (t) => {
   const proxyMod = await import(pathToFileURL(resolve(WEB_ROOT, "src/proxy.ts")).href);
   const proxy = proxyMod.proxy as (request: {
     headers: Headers;
     nextUrl: URL & { clone(): URL };
-  }) => Response;
+  }) => Promise<Response>;
 
   const bots = [
     "Twitterbot/1.0",
@@ -710,13 +710,20 @@ test("proxy.ts answers preview bots with ONLY image tags (og:image + twitter:ima
     "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
     "Slackbot-LinkExpanding 1.0",
   ];
+  // The link of a coin shows its card, and every other one the picture of the site.
+  const [SITE, CARD] = ["og\\.jpg\\?v=9", "screener/So11111111111111111111111111111111111111112/card\\.jpg\\?\\d+"];
   const routes = [
-    { url: "https://bloodclient.app/", host: "bloodclient.app" },
-    { url: "https://bloodclient.app/rpc", host: "bloodclient.app" },
-    { url: "https://bloodclient.app/screener/So11111111111111111111111111111111111111112", host: "bloodclient.app" },
-    { url: "https://screener.bloodclient.app/So11111111111111111111111111111111111111112", host: "screener.bloodclient.app" },
-    { url: "https://bloodclient.app/explorer/address/7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", host: "bloodclient.app" },
+    { url: "https://bloodclient.app/", host: "bloodclient.app", shows: SITE },
+    { url: "https://bloodclient.app/rpc", host: "bloodclient.app", shows: SITE },
+    { url: "https://bloodclient.app/screener/So11111111111111111111111111111111111111112", host: "bloodclient.app", shows: CARD },
+    { url: "https://screener.bloodclient.app/So11111111111111111111111111111111111111112", host: "screener.bloodclient.app", shows: CARD },
+    { url: "https://bloodclient.app/explorer/address/7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", host: "bloodclient.app", shows: SITE },
   ];
+
+  // Before the answer it fetches the coin's own picture, and here there is none.
+  const { fetch: realFetch } = globalThis;
+  globalThis.fetch = async () => new Response(null, { status: 404 });
+  t.after(() => void (globalThis.fetch = realFetch));
 
   for (const ua of bots) {
     for (const route of routes) {
@@ -725,18 +732,18 @@ test("proxy.ts answers preview bots with ONLY image tags (og:image + twitter:ima
           return new URL(route.url);
         },
       });
-      const res = proxy({
+      const res = await proxy({
         headers: new Headers({ "user-agent": ua, host: route.host }),
         nextUrl,
       });
       const html = await res.text();
 
-      assert.match(html, /<meta property="og:image" content="https:\/\/bloodclient\.app\/og\.jpg\?v=9">/);
+      assert.match(html, new RegExp(`<meta property="og:image" content="https://bloodclient\\.app/${route.shows}">`));
       assert.match(html, /<meta property="og:image:type" content="image\/jpeg">/);
       assert.match(html, /<meta property="og:image:width" content="1200">/);
       assert.match(html, /<meta property="og:image:height" content="630">/);
       assert.match(html, /<meta name="twitter:card" content="summary_large_image">/);
-      assert.match(html, /<meta name="twitter:image" content="https:\/\/bloodclient\.app\/og\.jpg\?v=9">/);
+      assert.match(html, new RegExp(`<meta name="twitter:image" content="https://bloodclient\\.app/${route.shows}">`));
 
       // STRICT: zero title, description, site_name, or <title> tag!
       assert.doesNotMatch(html, /og:site_name/i);

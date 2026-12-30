@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -169,24 +169,18 @@ test('screener/Strip.tsx does not render "behind the block" lag text', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 5. Open Graph Image Routes & Root Metadata (`layout.tsx`)
+// 5. Pictures of shared links & Root Metadata (`layout.tsx`)
 // ---------------------------------------------------------------------------
 
-test("a coin has a preview picture of its own, and every other page shows public/og.jpg", () => {
-  const ogRoutes = ["src/app/screener/[mint]/opengraph-image.tsx"] as const;
+// What is on the card of a coin, and who gets it: `coin-card.test.ts`.
+test("a coin has a card of its own, and every other page shows public/og.jpg", () => {
   assert.equal(existsSync(resolve(WEB_ROOT, "public/og.jpg")), true);
   assert.match(readWebFile("src/app/layout.tsx"), /url: "\/og\.jpg/);
-
-  for (const rel of ogRoutes) {
-    const absPath = resolve(WEB_ROOT, rel);
-    assert.equal(existsSync(absPath), true, `Open Graph image route must exist: ${rel}`);
-    const ogSrc = readFileSync(absPath, "utf8");
-    assert.match(
-      ogSrc,
-      /export\s+default\b/,
-      `${rel} must default-export its Open Graph image handler`,
-    );
-  }
+  assert.equal(existsSync(resolve(WEB_ROOT, "src/app/screener/[mint]/card.jpg/route.ts")), true);
+  assert.match(readWebFile("src/app/screener/[mint]/page.tsx"), /images: \[\{ url: `\/screener\/\$\{mint\}\/card\.jpg`, width: 1200, height: 630 \}\]/);
+  // Next would put a picture with such a name into the head of the page by itself, beside that one.
+  const named = (readdirSync(resolve(WEB_ROOT, "src/app"), { recursive: true }) as string[]).filter((name) => /(opengraph|twitter)-image\./.test(name));
+  assert.deepEqual(named, []);
 
   const layoutSrc = readWebFile("src/app/layout.tsx");
   const layoutCode = stripComments(layoutSrc);
