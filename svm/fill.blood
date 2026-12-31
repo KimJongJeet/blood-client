@@ -1397,8 +1397,10 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         let purse = l.bank.store.only_coins(place)
         // And whoever is only given something by a plain transfer gets it whatever stands in his account, as long as that one is there for certain.
         let given = l.bank.store.only_stake(place) && !t.uses(raw, keys, i)
+        // Bots also name what says how an epoch has begun, and do not read it.
+        let epoch = l.bank.store.only_epoch(place)
         if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place]) && (!ballots || l.bank.store.kept[place].vague)) { certain = false }
-        if sure && (!certain && !l.bank.store.firm(one) && !ballots && !purse && !given || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one); unknown = place == NO_PLACE; first = i }
+        if sure && (!certain && !l.bank.store.firm(one) && !ballots && !purse && !given && !epoch || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one); unknown = place == NO_PLACE; first = i }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }

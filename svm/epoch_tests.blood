@@ -83,6 +83,56 @@ test "what the chain pays by itself when an epoch begins is in doubt until the s
     assert l.fill.fine == fine + 1 && l.bank.store.sure(who(1)) && l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == f.has(l.fill.at, who(2))
 }
 
+test "whoever names what says how an epoch has begun is in doubt only if a program looks at it" {
+    // Two that look at nothing, one that looks whether the chain pays rewards right now, and one that looks which epoch was the last one.
+    let cases: [(Vec<u64>, Key, bool); 4] = [
+        ([word(0xb7, 0, 0, 0, 0), LEAVE], REWARDS, true),
+        ([word(0xb7, 0, 0, 0, 0), LEAVE], STAKE_HISTORY, true),
+        ([word(0x71, 6, 1, 176, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 1), word(0xb7, 0, 0, 0, 0), LEAVE], REWARDS, false),
+        ([word(0x71, 6, 1, 104, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 1), word(0xb7, 0, 0, 0, 0), LEAVE], STAKE_HISTORY, false),
+    ]
+    for i in 0..cases.len() {
+        let (named, counts) = (cases[i].1, cases[i].2)
+        let f = Fake.new(4_061, [(who(3), 30 * SOL), (who(4), SOL)])
+        staked(mut f, 1)
+        f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(cases[i].0), executable: true })
+        let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+        l.fill.heard = 0
+        for mark in 1u8..=2 {
+            f.open.push(spec_t_tx_with_sig(who(3), [Step { program: who(70), accounts: [(named, false, false), (who(4), false, true)], data: [] }], who(99), mark))
+            f.costs(who(3), 0)
+            l.receive(f.shut())
+            if mark == 1 { l.receive(f.shut()) }
+            f.serves(mut l, true)
+            if mark == 1 { assert l.fill.at == 4_063 && l.fill.fine == 1 && l.fill.tried == 0 && l.bank.store.sure(who(4)) }
+        }
+        assert l.fill.at == 4_064 && l.bank.store.only_epoch(l.bank.store.place(named)) && l.fill.tried == 1 && l.fill.hung == (if counts { 0 } else { 1 })
+        assert l.fill.fine == (if counts { 2 } else { 1 }) && l.fill.shaky == (if counts { 0 } else { 1 })
+        assert l.bank.store.sure(who(3)) == counts && l.bank.store.sure(who(4)) == counts && l.bank.store.balance(who(3)) == f.has(4_064, who(3))
+        // What we know of the account itself is what stood there before.
+        let data: [u8] = l.bank.store.sysvar(named) ?? b""
+        assert data.len() == (if named == REWARDS { 81 } else { 40 }) && data[0] == 1 && data[8] == 1
+    }
+}
+
+test "when an epoch has begun the chain pays rewards, and the history of all stakes has one more in front" {
+    let rewards = Vec.zeroed_u8(81)
+    rewards.put_u64_le(72, 7)
+    let paying = other_epoch(REWARDS, rewards)
+    assert paying.len() == 81 && paying[80] == 1 && std.bytes.load_u64_le(paying, 72) != 7 && other_epoch(REWARDS, paying).view_of().eq(rewards)
+    // Room for three epochs, and two of them are there.
+    let history = Vec.zeroed_u8(8 + 3 * 32)
+    history.put_u64_le(0, 2)
+    for i in 0u64..8 { history.put_u64_le(8 + i * 8, 900 + i) }
+    let more = other_epoch(STAKE_HISTORY, history)
+    assert more.len() == history.len() && std.bytes.load_u64_le(more, 0) == 3 && std.bytes.load_u64_le(more, 8) == 901 && more.view_of()[16..40].eq(history.view_of()[16..40])
+    assert more.view_of()[40..104].eq(history.view_of()[8..72])
+    // The oldest one goes when there is no more room.
+    let full = other_epoch(STAKE_HISTORY, more)
+    assert full.len() == history.len() && std.bytes.load_u64_le(full, 0) == 3 && std.bytes.load_u64_le(full, 8) == 902 && full.view_of()[72..104].eq(history.view_of()[8..40])
+    assert other_epoch(STAKE_HISTORY, b"").len() == 0
+}
+
 test "an engine that starts while the chain is still paying takes none of it for certain, and a second run from behind it does" {
     let f = Fake.new(4_070, [(who(1), 500 * SOL), (who(2), 20 * SOL)])
     staked(mut f, 1)

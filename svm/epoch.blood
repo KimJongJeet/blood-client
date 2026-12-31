@@ -10,10 +10,18 @@
 /// Of a stake that is in doubt about what stands in its account and how many lamports it has, but not whether it is there. So whoever only gives something to
 /// it is not in doubt himself (`tries.blood`). And only a stake that somebody has delegated earns anything. The stake pools keep what they have not delegated
 /// yet in accounts of the same program, and bots name those all day long.
+///
+/// Some of them also name the account that says whether the chain is paying rewards right now, six times in every block, and none of their programs looks at
+/// it. All that they trade with was in doubt then, and within half a minute so was every other transaction. So whoever names such an account is tried with
+/// what may stand there when an epoch has begun.
 namespace svm
 
 /// So many slots after the beginning of an epoch everything has been paid. The last time it took 508 blocks.
 pub const EPOCH_PAYS: u64 = 1_000
+
+/// Where in the account of the rewards stands whether the chain is paying any, and how much the history of all stakes says of one epoch.
+priv const PAYING_AT: u64 = 80
+priv const ONE_EPOCH: u64 = 32
 
 /// Whether the account says something else about the chain when an epoch begins, and hardly ever at any other time.
 fn Key.by_epoch(k: Key) -> bool { k == REWARDS || k == STAKE_HISTORY }
@@ -36,9 +44,35 @@ fn Store.paid_until(s: Store, one: Key, owner: Key, data: [u8], slot: u64) -> u6
 fn Store.doubt_paid(mut s: Store, one: Key) {
     let place = s.place(one)
     if place == NO_PLACE { return }
-    if s.kept[place].account.owner != STAKE { s.spoil(one); return }
-    s.doubt_stake(place)
-    s.blur(place)
+    if s.kept[place].account.owner == STAKE {
+        s.doubt_stake(place)
+        s.blur(place)
+        return
+    }
+    s.sicken(place)
+    s.kept[place].votes = s.only_epoch(place) || !s.kept[place].stale && !s.kept[place].guessed
+    s.kept[place].stale = true
+}
+
+/// Whether nothing of the account at `place` is in doubt but what the chain has written there because an epoch has begun.
+fn Store.only_epoch(s: Store, place: u64) -> bool {
+    place != NO_PLACE && s.kept[place].stale && s.kept[place].votes && !s.kept[place].guessed && s.kept[place].key.by_epoch()
+}
+
+/// What may stand in such an account when an epoch has begun: the chain pays rewards if it does not now, and the history of all stakes has one more epoch in
+/// front of the others.
+fn other_epoch(key: Key, data: [u8]) -> Vec<u8> {
+    let out = data.to_vec()
+    if key != STAKE_HISTORY {
+        for i in 0..out.len() { out[i] = out[i] ^ (if i == PAYING_AT { 1 } else { 0x3f }) }
+        return out
+    }
+    if data.len() < 8 + ONE_EPOCH { return out }
+    let rooms = (data.len() - 8) / ONE_EPOCH
+    out.put_u64_le(0, less(std.bytes.load_u64_le(data, 0), rooms - 1) + 1)
+    out.put_u64_le(8, std.bytes.load_u64_le(data, 8).wrapping_add(1))
+    for i in 8..data.len() - ONE_EPOCH { out[i + ONE_EPOCH] = data[i] }
+    out
 }
 
 /// The chain may write to the account up to slot `until`. No word of the server that is older counts.

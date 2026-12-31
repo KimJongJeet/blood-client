@@ -214,7 +214,7 @@ fn Store.loose(s: Store, t: Transaction, raw: [u8], keys: [Key]) -> Vec<Stake> {
     let out: Vec<Stake> = []
     for i in 0..keys.len() {
         let place = s.place(keys[i])
-        if place == NO_PLACE || !s.kept[place].vague && !s.only_votes(place) && !s.only_coins(place) || keys[i].native() { continue }
+        if place == NO_PLACE || !s.kept[place].vague && !s.only_votes(place) && !s.only_coins(place) && !s.only_epoch(place) || keys[i].native() { continue }
         if !t.uses(raw, keys, i) { continue }
         let at = sum_at(s.kept[place].account.owner, s.kept[place].account.data)
         out.push(Stake { key: keys[i], lamports: s.kept[place].account.lamports, coins: if at == NO_PLACE { 0 } else { std.bytes.load_u64_le(s.kept[place].account.data, at) } })
@@ -239,9 +239,10 @@ priv fn Bank.tries(mut b: Bank, raw: [u8], other: [Stake]) -> Option<Tried> {
             if r.held[i].key != one.key { continue }
             r.held[i].lamports = one.lamports
             r.held[i].was_lamports = one.lamports
-            let votes = b.store.only_votes(r.held[i].place)
-            if !votes && !b.store.only_coins(r.held[i].place) { continue }
-            r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, if votes { other_votes(r.held[i].data) } else { with_sum(r.held[i].owner, r.held[i].data, one.coins) }))
+            let (votes, epoch) = (b.store.only_votes(r.held[i].place), b.store.only_epoch(r.held[i].place))
+            if !votes && !epoch && !b.store.only_coins(r.held[i].place) { continue }
+            let other = if votes { other_votes(r.held[i].data) } else if epoch { other_epoch(one.key, r.held[i].data) } else { with_sum(r.held[i].owner, r.held[i].data, one.coins) }
+            r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, move other))
         }
     }
     let refusal = r.charge_payer(b.store, prep.fee)
