@@ -32,6 +32,16 @@ pub struct JustRun {
     raw: Bytes,
 }
 
+/// How a transaction ended by the word of the engine.
+pub(super) struct Said {
+    /// Its place in the block.
+    pub place: u32,
+    /// Whether the engine cannot be wrong about what its accounts had. If it can, others have to tell the same first.
+    pub is_sure: bool,
+    /// What went wrong.
+    pub err: Option<Box<str>>,
+}
+
 /// One of its transactions, and what it did.
 pub(crate) struct Ran<'a> {
     pub tx: StoredTx,
@@ -98,9 +108,15 @@ impl JustRun {
         Self { slot, raw: raw.into() }
     }
 
-    /// The block with those of its transactions that count, in their order. `None` if it is not recorded as a block of the
-    /// chain.
+    /// Only those of its transactions that count.
+    #[cfg(test)]
     pub(super) fn read(&self, db: &StateDb) -> Result<Option<(ChainBlock, Vec<Ran<'_>>)>> {
+        Ok(self.read_all(db)?.map(|(chain, ran, _)| (chain, ran)))
+    }
+
+    /// The block with those of its transactions that count, and how all ended of which the engine says something that can be
+    /// true, both in their order. `None` if it is not recorded as a block of the chain.
+    pub(super) fn read_all(&self, db: &StateDb) -> Result<Option<(ChainBlock, Vec<Ran<'_>>, Vec<Said>)>> {
         let frame = Frame::read(&self.raw)?;
         let chain = db.chain_block(self.slot)?.filter(|chain| chain.blockhash == frame.blockhash);
         let Some((chain, txs)) = chain.zip(db.txs_in(self.slot)?) else {
@@ -108,7 +124,7 @@ impl JustRun {
         };
         let mut paid = Paid::new(db, self.slot)?;
         let mut told: HashMap<[u8; 64], Effect<'_>> = frame.txs.into_iter().collect();
-        let mut ran = Vec::with_capacity(told.len());
+        let (mut ran, mut said) = (Vec::with_capacity(told.len()), Vec::with_capacity(told.len()));
         for tx in txs {
             let Some(effect) = told.remove(&tx.signature) else { continue };
             let Some(parsed) = parse_transaction(&tx.raw, db).filter(|parsed| parsed.alt_resolved) else { continue };
@@ -118,6 +134,7 @@ impl JustRun {
             for (key, sum) in parsed.all_keys.iter().zip(&effect.before) {
                 in_doubt = in_doubt || paid.is_in_doubt(key, *sum)?;
             }
+            said.push(Said { place: tx.tx_index, is_sure: !in_doubt, err: effect.err.map(Box::from) });
             if in_doubt {
                 continue;
             }
@@ -131,7 +148,7 @@ impl JustRun {
             }
             ran.push(Ran { tx, parsed, effect });
         }
-        Ok(Some((chain, ran)))
+        Ok(Some((chain, ran, said)))
     }
 }
 

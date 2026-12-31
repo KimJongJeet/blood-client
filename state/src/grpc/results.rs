@@ -1,6 +1,6 @@
 //! Tells the streams, and those who have subscribed to logs, what became of the transactions.
 //!
-//! A validator tells it together with the block. Here a result counts when two others have told the same, and what a
+//! A validator tells it together with the block. Here a result counts when two witnesses have told the same, and what a
 //! transaction did when it fits the chain, see `results.rs` and `effects.rs`. Both come with the next snapshot layer, so
 //! the blocks go out one to three minutes late. A transaction whose result nobody tells is left out: it must not look as
 //! if it had gone well.

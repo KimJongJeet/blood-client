@@ -357,7 +357,7 @@ impl<'a> Window<'a> {
     }
 }
 
-/// Whether two peers have told how a transaction has ended, and its error if it has failed.
+/// Whether it is settled how a transaction has ended, see `results.rs` of the store, and its error if it has failed.
 type Ending = (bool, Option<String>);
 
 fn has_failed((is_known, err): &Ending) -> bool {

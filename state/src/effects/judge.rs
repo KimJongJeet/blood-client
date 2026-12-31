@@ -7,7 +7,7 @@
 //!    before, every other one is what the transaction before it has left there, and the last one is that of the next
 //!    exact slot. An account for which that does not hold is broken. Mostly somebody else has changed it, a vote for
 //!    example or the fees of a block, and then nobody can tell whether the engine was right about the rest of it.
-//! 2. It takes its fee out of its accounts and nothing else, and it has ended as two peers say. If they say that it has
+//! 2. It takes its fee out of its accounts and nothing else, and it has ended as the peers say. If they say that it has
 //!    failed, then the first account has paid the fee, and nothing else has happened. That is so whatever the engine says
 //!    of it, even if that is nothing. So it leaves nothing in doubt.
 //! 3. An account that is emptied says nothing any more about what was in it. That has gone to other accounts of the

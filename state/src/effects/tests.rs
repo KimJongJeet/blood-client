@@ -3,8 +3,9 @@
 use super::super::frame::Head;
 use super::super::judge::Judge;
 use super::super::just_run::is_other_epoch;
-use super::super::listen::{is_ready, keep_asking, look, put, Told, Waiting};
+use super::super::listen::{has_to_wait, is_ready, keep_asking, look, put, Told, Waiting, JUDGED_WITHIN};
 use super::super::{Effects, JustRun, Ran, TOLD_WITHIN};
+use crate::db::result_tests::{status_cache_of, CUSTOM_1};
 use crate::db::ChainBlock;
 use super::*;
 use crate::exact::{Touches, EVERY_SLOT_SYSVARS};
@@ -1248,11 +1249,87 @@ fn a_window_is_judged_when_its_last_exact_slot_is_there() {
     assert_eq!(last_window(), (0, 0, 0, 0));
 
     db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
-    assert!(is_ready(&db, &waiting, X2) && !is_ready(&db, &waiting, X2 + 1));
+    assert!(is_ready(&db, &waiting, X1, X2) && !is_ready(&db, &waiting, X1, X2 + 1));
     let next = look(Some(first)).unwrap();
     assert_eq!((next.slot, waiting.lock().keys().copied().collect::<Vec<_>>()), (X2, vec![105]));
     assert!([101, 102, 103].iter().all(|slot| db.effects(*slot).unwrap().is_some()));
     assert_eq!(last_window(), (X1, X2, 4, 4));
+}
+
+/// The window with a store in which no peer has told yet how the transactions ended. The engine has told all of them, and
+/// the chain can have paid these accounts without a transaction.
+fn window_without_results(paid_without: &[Key]) -> (TempDir, StateDb, Waiting) {
+    let mut blocks = blocks();
+    blocks.values_mut().flatten().for_each(|tx| tx.ending = None);
+    let (dir, db) = store();
+    db.exact.runtime.store(Arc::new(paid_without.iter().copied().collect::<HashSet<_>>()));
+    blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
+    let frames = frames(&blocks);
+    for (slot, frame) in &frames {
+        db.hear(&JustRun::new(*slot, zstd::decode_all(&frame[..]).unwrap())).unwrap();
+    }
+    (dir, db, Waiting::new(frames))
+}
+
+/// What a peer tells about the three blocks.
+fn hear_peer(db: &StateDb, peer: &str, blocks: &[(u64, &[(u8, Option<&[u8]>)])]) {
+    db.hear_results(peer, &status_cache_of(blocks, 0, |slot, place| signature(slot, place.into()))).unwrap();
+}
+
+const ENDINGS: [(u64, &[(u8, Option<&[u8]>)]); 3] =
+    [(101, &[(0, None)]), (102, &[(0, None), (1, Some(CUSTOM_1))]), (103, &[(0, None)])];
+
+#[test]
+fn with_one_peer_and_the_engine_everything_counts() {
+    let (_dir, db, waiting) = window_without_results(&[LOOKER]);
+    let first = db.settled_picture(0).unwrap();
+    db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
+    assert!(has_to_wait(&db, &waiting, X1, X2));
+    // The engine is not sure what this one had, so nobody hears its word at once. As a second witness it counts.
+    assert_eq!(db.first_word(&db.chain_block(103).unwrap().unwrap(), 0), None);
+    hear_peer(&db, "10.0.0.1", &ENDINGS);
+    assert!(is_ready(&db, &waiting, X1, X2) && !has_to_wait(&db, &waiting, X1, X2));
+    assert_eq!(look(&db, &waiting, &AtomicBool::new(false), Some(first)).unwrap().slot, X2);
+    let last = db.last_window();
+    assert_eq!((last.from, last.to, last.transactions, last.told, db.judged_slot()), (X1, X2, 4, 4, X2));
+}
+
+#[test]
+fn the_verdict_waits_until_somebody_tells_the_results() {
+    let (_dir, db, waiting) = window_without_results(&[]);
+    let first = db.settled_picture(0).unwrap();
+    db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
+    let block = db.chain_block(102).unwrap().unwrap();
+    let said = |db: &StateDb| db.first_effects(&block).unwrap().map(|effects| effects.read().unwrap().len());
+    // The peer says something else about the payment than the engine.
+    hear_peer(&db, "10.0.0.1", &[ENDINGS[0], (102, &[(0, Some(CUSTOM_1)), (1, Some(CUSTOM_1))]), ENDINGS[2]]);
+    // It goes on being told by the word of the engine as long as the chain is not too far ahead.
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let judge = scope.spawn(|| look(&db, &waiting, &stop, Some(first)).unwrap().slot);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!judge.is_finished() && has_to_wait(&db, &waiting, X1, X2));
+        assert_eq!((said(&db), db.effects(102).unwrap().is_some(), db.judged_slot()), (Some(2), false, 0));
+        hear_peer(&db, "10.0.0.2", &ENDINGS);
+        assert_eq!(judge.join().unwrap(), X2);
+    });
+    assert_eq!((db.last_window().told, db.judged_slot()), (4, X2));
+    assert_eq!(db.effects(102).unwrap().unwrap().read().unwrap().len(), 2);
+}
+
+#[test]
+fn the_verdict_does_not_wait_for_ever() {
+    let (_dir, db, waiting) = window_without_results(&[]);
+    let first = db.settled_picture(0).unwrap();
+    db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
+    put_block(&db, X2 + JUDGED_WITHIN - 1, &[]);
+    assert!(has_to_wait(&db, &waiting, X1, X2));
+    put_block(&db, X2 + JUDGED_WITHIN, &[]);
+    assert!(!has_to_wait(&db, &waiting, X1, X2));
+    look(&db, &waiting, &AtomicBool::new(false), Some(first)).unwrap();
+    // The word of the engine alone settles nothing.
+    assert_eq!((db.last_window().transactions, db.last_window().told, db.judged_slot()), (4, 0, X2));
+    assert!([101, 102, 103].iter().all(|slot| db.effects(*slot).unwrap().is_none()));
 }
 
 /// Answers like the engine's side of the node, out of `blocks`, and writes down what it is asked. The first question for

@@ -3,8 +3,12 @@
 //!
 //! The status cache of a bank tells about its last 300 blocks, and it stands near the front of every snapshot
 //! archive, right behind the bank itself. The way there is about 72 MB of download. So a peer is only asked
-//! for its archive when most of the 300 blocks are new to us, and left as soon as the cache is there. Two peers
-//! have to tell the same, which makes that two such downloads a minute.
+//! for its archive when most of the 300 blocks are new to us, and left as soon as the cache is there. If our own
+//! engine has told the same as the first peer, nobody else is asked. Otherwise it takes a second one, which makes that two
+//! such downloads a minute.
+//!
+//! Right after a new full snapshot a peer has no archive for a short while, and most of them write theirs at the same slot.
+//! So a peer without one is soon asked again.
 //!
 //! Some blocks are recorded late, above all after a restart, when the newest archives do not reach back to them any
 //! more. A peer only says the name of its newest archive, but for some minutes it still hands out the ones before it.
@@ -66,8 +70,12 @@ const PEERS_ASKED: usize = 24;
 /// The peers of the gossip are read again after this time.
 const PEERS_EVERY: Duration = Duration::from_secs(60);
 
-/// A peer that failed, or that has nothing for us, is left alone for so long.
+/// A peer that failed, or whose archive has nothing for us, is left alone for so long.
 const LEAVE_FOR: Duration = Duration::from_secs(600);
+
+/// One that has no archive is asked again after this time, and every further time in a row after twice as long, up to
+/// [`LEAVE_FOR`].
+const NONE_YET: Duration = Duration::from_secs(20);
 
 /// Longest wait for one status cache.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(40);
@@ -118,6 +126,9 @@ struct Learner {
     peers_read: Option<Instant>,
     /// Hosts that are left alone until then.
     left: HashMap<String, Instant>,
+    /// Hosts that had no archive: until when nobody asks them for one, and how often in a row that was so. What is known of
+    /// their older ones can still be fetched.
+    without: HashMap<String, (Instant, u32)>,
     /// When an archive of every host was read last.
     read: HashMap<String, Instant>,
     /// The archives that the hosts had, the newest and those before it.
@@ -149,6 +160,7 @@ impl Learner {
             peers: Vec::new(),
             peers_read: None,
             left: HashMap::new(),
+            without: HashMap::new(),
             read: HashMap::new(),
             asked: BTreeMap::new(),
         })
@@ -246,6 +258,18 @@ impl Learner {
         self.left.insert(host.to_string(), Instant::now() + LEAVE_FOR);
     }
 
+    /// The host has said that it has no archive, or nothing at all.
+    fn has_none(&mut self, host: &str) {
+        let times = self.without.get(host).map_or(0, |(_, times)| *times);
+        let pause = NONE_YET.saturating_mul(1 << times.min(16)).min(LEAVE_FOR);
+        self.without.insert(host.to_string(), (Instant::now() + pause, times + 1));
+    }
+
+    fn may_be_asked(&self, host: &str) -> bool {
+        let has_rested = self.without.get(host).is_none_or(|(until, _)| *until <= Instant::now());
+        has_rested && !self.left.contains_key(host)
+    }
+
     /// The archive that tells about the most blocks that its peer has not told us about yet, if there is one
     /// that is worth the download. Among equals it is the turn of the peer that had the longest rest.
     fn choose(&self) -> Result<Option<Offer>> {
@@ -288,7 +312,7 @@ impl Learner {
             .peers
             .iter()
             .map(|peer| (host_of(peer), peer.clone()))
-            .filter(|(host, _)| !self.left.contains_key(host) && hosts.insert(host.clone()))
+            .filter(|(host, _)| self.may_be_asked(host) && hosts.insert(host.clone()))
             .take(PEERS_ASKED)
             .collect();
         let answers = stream::iter(asked).map(|(host, peer)| {
@@ -303,9 +327,10 @@ impl Learner {
         for (host, answer) in answers {
             match answer {
                 HeadProbeOutcome::Found { final_url, snapshot_slot, compression_hint, .. } => {
+                    self.without.remove(&host);
                     offers.push(Offer { host, url: final_url, slot: snapshot_slot, compression_hint });
                 }
-                _ => self.leave(&host),
+                _ => self.has_none(&host),
             }
         }
         offers
@@ -389,6 +414,7 @@ mod tests {
     use axum::response::{IntoResponse, Redirect};
     use axum::Router;
     use serde_json::{json, Value};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, OnceLock};
     use tempfile::{tempdir, TempDir};
 
@@ -425,6 +451,10 @@ mod tests {
     struct Served {
         archives: Mutex<Vec<(u64, Bytes)>>,
         downloads: Mutex<Vec<u64>>,
+        /// So often it was asked for the name of its newest one.
+        asked: AtomicUsize,
+        /// It has just written a full snapshot, and there is none that goes with it.
+        has_none: AtomicBool,
         /// So many bytes of an archive come, and whoever wants the rest waits for good.
         only: OnceLock<usize>,
     }
@@ -448,6 +478,10 @@ mod tests {
             async move {
                 let archives = peer.archives.lock().unwrap().clone();
                 if uri.path() == "/incremental-snapshot.tar.bz2" {
+                    peer.asked.fetch_add(1, Ordering::SeqCst);
+                    if peer.has_none.load(Ordering::SeqCst) {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
                     return Redirect::to(&name(archives.last().unwrap().0)).into_response();
                 }
                 let Some((slot, archive)) = archives.into_iter().find(|(slot, _)| name(*slot) == uri.path()) else {
@@ -589,6 +623,95 @@ mod tests {
         assert!(known(&learner, SLOT + 700) && !known(&learner, SLOT + 350));
         assert!(learner.left.is_empty());
         assert!(learner.seen.iter().all(|seen| seen.slot != SLOT + 500), "{:?}", learner.seen);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_has_no_archive_for_a_while_is_soon_asked_again() {
+        let old = archive_of_successes(SLOT + 300);
+        let (one, first) = peer("127.0.0.1", SLOT + 300, &old).await;
+        let (other, second) = peer("localhost", SLOT + 300, &old).await;
+        let (mut learner, _dir) = learner(&[&one, &other]);
+        for slot in SLOT + 1..=SLOT + 300 {
+            record(&learner.db, slot, 1);
+        }
+        learner.round().await.unwrap();
+        assert!(known(&learner, SLOT + 1) && known(&learner, SLOT + 300) && learner.without.is_empty());
+
+        // Both write a new full snapshot at the same slot, and the first one is done with it earlier.
+        for slot in SLOT + 301..=SLOT + 500 {
+            record(&learner.db, slot, 1);
+        }
+        let new = archive_of_successes(SLOT + 500);
+        first.archives.lock().unwrap().push((SLOT + 500, new.clone()));
+        second.has_none.store(true, Ordering::SeqCst);
+        learner.round().await.unwrap();
+        assert!(!known(&learner, SLOT + 500) && learner.left.is_empty());
+        let asked = || second.asked.load(Ordering::SeqCst);
+        let pause = |learner: &Learner| learner.without["localhost"].0.duration_since(Instant::now()).as_secs_f64().ceil();
+        let rest = |learner: &mut Learner| learner.without.get_mut("localhost").unwrap().0 = Instant::now();
+        assert_eq!((asked(), pause(&learner)), (2, 20.0));
+        // Not before the time is over, and then after twice as long.
+        learner.round().await.unwrap();
+        assert_eq!(asked(), 2);
+        rest(&mut learner);
+        learner.round().await.unwrap();
+        assert_eq!((asked(), pause(&learner)), (3, 40.0));
+
+        // As soon as it has one it is the second peer again.
+        second.archives.lock().unwrap().push((SLOT + 500, new));
+        second.has_none.store(false, Ordering::SeqCst);
+        rest(&mut learner);
+        learner.round().await.unwrap();
+        assert!(known(&learner, SLOT + 301) && known(&learner, SLOT + 500) && learner.without.is_empty());
+
+        // Whoever never has one is asked less and less.
+        let mut pauses = Vec::new();
+        for _ in 0..8 {
+            learner.has_none("localhost");
+            pauses.push(pause(&learner));
+        }
+        assert_eq!(pauses, [20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0, 600.0]);
+    }
+
+    #[tokio::test]
+    async fn an_older_archive_of_a_peer_without_a_new_one_is_still_read() {
+        let old = archive_of_successes(SLOT + 300);
+        let (one, first) = peer("127.0.0.1", SLOT + 300, &old).await;
+        let (other, second) = peer("localhost", SLOT + 300, &old).await;
+        let (mut learner, _dir) = learner(&[&one, &other]);
+        let late = SLOT + 10..=SLOT + 31;
+        for slot in (SLOT + 1..=SLOT + 300).filter(|slot| !late.contains(slot)) {
+            record(&learner.db, slot, 1);
+        }
+        learner.round().await.unwrap();
+        // The state starts anew, and blocks come in late. Neither of the two has a new archive.
+        let mut learner = learner_of(Arc::clone(&learner.db), &[&one, &other]);
+        [&first, &second].iter().for_each(|peer| peer.has_none.store(true, Ordering::SeqCst));
+        for slot in late.clone() {
+            record(&learner.db, slot, 1);
+        }
+        learner.round().await.unwrap();
+        assert_eq!((learner.without.len(), learner.left.len()), (2, 0));
+        assert!(late.clone().all(|slot| known(&learner, slot)));
+    }
+
+    #[tokio::test]
+    async fn if_our_engine_has_told_the_same_nobody_else_is_asked() {
+        let archive = archive_of_successes(SLOT + 300);
+        let (one, first) = peer("127.0.0.1", SLOT + 300, &archive).await;
+        let (other, second) = peer("localhost", SLOT + 300, &archive).await;
+        let (mut learner, _dir) = learner(&[&one, &other]);
+        for slot in SLOT + 1..=SLOT + 300 {
+            record(&learner.db, slot, 1);
+            learner.db.engine_says(slot, &[(0, None)]);
+        }
+        let (client, mut messages) = learner.hub.register_client().unwrap();
+        learner.hub.subscribe_signature(client, signature(SLOT + 7, 0)).unwrap();
+        assert!(!known(&learner, SLOT + 7));
+        learner.round().await.unwrap();
+        assert!(known(&learner, SLOT + 1) && known(&learner, SLOT + 300));
+        assert_eq!(first.downloads().len() + second.downloads().len(), 1);
+        assert!(messages.try_recv().unwrap().contains("signatureNotification"));
     }
 
     #[tokio::test]

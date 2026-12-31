@@ -27,15 +27,17 @@ use tracing::{info, warn};
 /// Between two questions if there is no new block, and if there was no answer.
 const NEXT_BLOCK: Duration = Duration::from_millis(200);
 const NO_ANSWER: Duration = Duration::from_secs(2);
-/// So long the judge waits behind a layer for the last blocks up to it, and for their results. The second peer can tell
-/// those up to a minute after the first one. Without them it could believe little of what came before.
-const PATIENCE: Duration = Duration::from_secs(120);
+/// So far the chain may go on behind a layer while the judge waits for the last blocks up to it, and for their results.
+/// Without them it could believe little of what came before, and what it does not believe is gone for good. Until the
+/// verdict everybody who asks gets the word of the engine. Peers have handed out no results for some minutes.
+pub(super) const JUDGED_WITHIN: u64 = 1_000;
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// So many blocks we ask for at once if there is more than one. On a busy machine an answer can take seconds.
 const MOST_AT_ONCE: u64 = 8;
-/// So many bytes may wait, which is about 1,500 blocks. A window with the time that the judge waits has up to a thousand.
-const MOST_WAITING: usize = 512 * 1024 * 1024;
+/// So many bytes may wait. If the judge always waits as long as it may there are up to 1,800 blocks, and one takes 200 to 310
+/// KB. Blocks that are older than [`TOLD_WITHIN`] do not wait in any case.
+const MOST_WAITING: usize = 640 * 1024 * 1024;
 
 /// The blocks that wait, each one packed.
 pub(super) type Waiting = Mutex<BTreeMap<u64, Vec<u8>>>;
@@ -185,8 +187,7 @@ pub(super) fn look<'a>(
         db.set_judged(last.slot);
         return Some(last);
     };
-    let began = Instant::now();
-    while began.elapsed() < PATIENCE && !stop.load(Ordering::Acquire) && !is_ready(db, waiting, last.slot) {
+    while !stop.load(Ordering::Acquire) && has_to_wait(db, waiting, first.slot, last.slot) {
         std::thread::sleep(LOOK_EVERY);
     }
     let began = Instant::now();
@@ -207,10 +208,15 @@ pub(super) fn look<'a>(
     Some(last)
 }
 
-/// Whether everything is there that is said about the blocks up to `slot`.
-pub(super) fn is_ready(db: &StateDb, waiting: &Waiting, slot: u64) -> bool {
-    let is_told = waiting.lock().last_key_value().is_some_and(|(newest, _)| *newest >= slot);
-    is_told && db.settled_slot().is_ok_and(|settled| settled >= slot)
+/// Whether somebody can still say more about the blocks after `first` up to `last`.
+pub(super) fn has_to_wait(db: &StateDb, waiting: &Waiting, first: u64, last: u64) -> bool {
+    db.indexed_slot() < last + JUDGED_WITHIN && !is_ready(db, waiting, first, last)
+}
+
+/// Whether everything is there that is said about these blocks.
+pub(super) fn is_ready(db: &StateDb, waiting: &Waiting, first: u64, last: u64) -> bool {
+    let is_told = waiting.lock().last_key_value().is_some_and(|(newest, _)| *newest >= last);
+    is_told && db.is_all_settled(first, last).unwrap_or(false)
 }
 
 /// The blocks up to `slot`. They wait no longer.

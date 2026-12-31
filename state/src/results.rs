@@ -1,11 +1,12 @@
-//! How the recorded transactions ended: as two peers tell it, or unknown.
+//! How the recorded transactions ended: as two witnesses tell it, or unknown.
 //!
 //! A block lists its transactions, but not what became of them. Every validator remembers that for the last 300
 //! blocks in its status cache, and a copy of the cache is in every snapshot it hands out: a piece of each
 //! signature, with the error of the transaction or without one.
 //!
 //! Nothing in an archive proves this copy, the hash in its name covers the accounts only. So a result counts
-//! when two different peers tell the same. A transaction that a cache does not name is unknown and not fine:
+//! when two witnesses tell the same: two different peers, or one peer and our own engine, which has run the block
+//! itself. The engine alone settles nothing. A transaction that a cache does not name is unknown and not fine:
 //! some validators write caches without signatures and without errors.
 //!
 //! The results of a block are one small row in the meta column family, and everybody who reads a transaction
@@ -17,6 +18,7 @@
 //! [`StateDb::settled_slot`] everything is known, and [`StateDb::deadline_slot`] is the one for whoever asks
 //! whether a time is over.
 
+use super::effects::is_same;
 use super::height::{key, ChainBlock};
 use super::{StateDb, CF_META};
 use crate::types::{decode_signature, StoredBlock, StoredTx};
@@ -26,10 +28,15 @@ use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
 const ROW_PREFIX: &[u8; 4] = b"res:";
+
+/// The same row for a block of which one peer and our engine have not settled every transaction. The readers tell what is
+/// in it, but the block stays open for a second peer.
+const PART_PREFIX: &[u8; 4] = b"rsp:";
 
 /// The archives that the peers had at last, see `snapshot/results.rs`.
 const META_ARCHIVES: &[u8] = b"result_archives";
@@ -53,7 +60,7 @@ const HEAD_START: Duration = Duration::from_secs(5);
 const PIECE: usize = 20;
 
 /// How a transaction ended: with an error, in the JSON of Solana, or without one.
-type Ending = Option<String>;
+pub(super) type Ending = Option<String>;
 
 /// The results of one block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +148,8 @@ impl Results<'_> {
 struct Telling {
     peer: String,
     blockhash: [u8; 32],
+    /// So many transactions of the block are stored.
+    stored: usize,
     endings: Vec<Option<Ending>>,
 }
 
@@ -148,6 +157,8 @@ struct Telling {
 #[derive(Default)]
 pub(super) struct Told {
     blocks: Mutex<BTreeMap<u64, Vec<Telling>>>,
+    /// The newest block that a peer has told of.
+    newest: AtomicU64,
     settled: Mutex<Settled>,
 }
 
@@ -160,14 +171,18 @@ struct Settled {
     before: VecDeque<(Option<Instant>, u64)>,
 }
 
-/// The endings that two of the peers agree about, and whether the peers contradict each other elsewhere.
-fn agreed(told: &[Telling]) -> (Vec<Option<Ending>>, bool) {
+/// The endings that two witnesses agree about, and whether they contradict each other elsewhere. The witnesses are the
+/// peers and our own engine. What two peers say goes first.
+fn agreed(told: &[Telling], engine: &HashMap<u32, Ending>) -> (Vec<Option<Ending>>, bool) {
     let mut disputed = false;
     let endings = (0..told[0].endings.len()).map(|place| {
         let heard: Vec<&Ending> = told.iter().filter_map(|t| t.endings[place].as_ref()).collect();
-        let twice = heard.iter().enumerate().find(|(n, ending)| heard[..*n].contains(ending));
-        disputed |= twice.is_none() && heard.len() > 1;
-        twice.map(|(_, ending)| (*ending).clone())
+        let ours = engine.get(&(place as u32));
+        let is_ours = |ending: &&&Ending| ours.is_some_and(|ours| is_same(ending.as_deref(), ours.as_deref()));
+        let by_two = heard.iter().enumerate().find(|(n, ending)| heard[..*n].contains(ending)).map(|(_, ending)| ending);
+        let twice = by_two.or_else(|| heard.iter().find(is_ours));
+        disputed |= twice.is_none() && heard.len() + usize::from(ours.is_some()) > 1;
+        twice.map(|ending| (*ending).clone())
     });
     let endings = endings.collect();
     (endings, disputed)
@@ -225,10 +240,22 @@ impl StateDb {
         Ok(places)
     }
 
-    /// The results of the block that the chain has at `slot`.
+    /// The results of the block that the chain has at `slot`, as far as they are known.
     fn results_row(&self, slot: u64) -> Result<Option<Row>> {
+        Ok(match self.row_under(ROW_PREFIX, slot)? {
+            None => self.row_under(PART_PREFIX, slot)?,
+            row => row,
+        })
+    }
+
+    /// Whether nobody is waited for any more who could tell the results of a block.
+    fn is_settled(&self, block: &ChainBlock) -> Result<bool> {
+        Ok(!self.has_results(block)? || self.row_under(ROW_PREFIX, block.slot)?.is_some())
+    }
+
+    fn row_under(&self, prefix: &[u8; 4], slot: u64) -> Result<Option<Row>> {
         let meta = self.cf(CF_META)?;
-        let Some(raw) = self.db.get_cf(&meta, key(ROW_PREFIX, slot))? else {
+        let Some(raw) = self.db.get_cf(&meta, key(prefix, slot))? else {
             return Ok(None);
         };
         let row: Row = bincode::deserialize(&raw).context("failed to decode the results of a block")?;
@@ -256,17 +283,20 @@ impl StateDb {
         for (place, ending) in known {
             endings[place as usize] = Some(ending);
         }
-        self.put_results(batch, block.slot, &Row::new(blockhash, &endings))
+        self.put_results(batch, ROW_PREFIX, block.slot, &Row::new(blockhash, &endings))
     }
 
     pub(super) fn forget_results_before(&self, batch: &mut WriteBatch, first: u64) -> Result<()> {
-        batch.delete_range_cf(&self.cf(CF_META)?, key(ROW_PREFIX, 0), key(ROW_PREFIX, first));
+        let meta = self.cf(CF_META)?;
+        for prefix in [ROW_PREFIX, PART_PREFIX] {
+            batch.delete_range_cf(&meta, key(prefix, 0), key(prefix, first));
+        }
         Ok(())
     }
 
-    fn put_results(&self, batch: &mut WriteBatch, slot: u64, row: &Row) -> Result<()> {
+    fn put_results(&self, batch: &mut WriteBatch, prefix: &[u8; 4], slot: u64, row: &Row) -> Result<()> {
         let raw = bincode::serialize(row).context("failed to encode the results of a block")?;
-        batch.put_cf(&self.cf(CF_META)?, key(ROW_PREFIX, slot), raw);
+        batch.put_cf(&self.cf(CF_META)?, key(prefix, slot), raw);
         Ok(())
     }
 
@@ -285,12 +315,25 @@ impl StateDb {
         }
         while let Some(next) = self.chain_block_above(settled.slot)? {
             let is_missed = next.parent_slot > settled.slot;
-            if is_missed || self.has_results(&next)? && self.results_row(next.slot)?.is_none() {
+            if is_missed || !self.is_settled(&next)? {
                 break;
             }
             settled.slot = next.slot;
         }
         Ok(settled.slot)
+    }
+
+    /// Whether every block behind the one of `after` up to that of `slot` is recorded and has its results. Here nothing is
+    /// passed over because it is open for too long.
+    pub(super) fn is_all_settled(&self, after: u64, slot: u64) -> Result<bool> {
+        let mut parent = after;
+        for block in self.chain_blocks(after + 1, slot, usize::MAX)? {
+            if block.parent_slot != parent || !self.is_settled(&block)? {
+                return Ok(false);
+            }
+            parent = block.slot;
+        }
+        Ok(parent == slot)
     }
 
     /// The slot by which a caller learns whether the time of a transaction is over. The settled one, but a moment
@@ -320,7 +363,7 @@ impl StateDb {
             drop(told);
             match told_by {
                 Some(told_by) => open.push(OpenBlock { slot: block.slot, told_by }),
-                None if self.results_row(block.slot)?.is_none() => {
+                None if self.row_under(ROW_PREFIX, block.slot)?.is_none() => {
                     open.push(OpenBlock { slot: block.slot, told_by: Vec::new() });
                 }
                 None => {}
@@ -345,7 +388,7 @@ impl StateDb {
         })?;
 
         let mut heard = Heard::default();
-        let mut batch = WriteBatch::default();
+        let mut slots = Vec::with_capacity(tellings.len());
         let mut blocks = self.told.blocks.lock();
         for (slot, listener) in tellings {
             let named = listener.endings.iter().flatten().count();
@@ -357,36 +400,76 @@ impl StateDb {
             let telling = Telling {
                 peer: peer.to_string(),
                 blockhash: listener.blockhash,
+                stored: listener.stored.len(),
                 endings: listener.endings,
             };
             let told = blocks.entry(slot).or_default();
             told.retain(|other| other.peer != peer && other.blockhash == telling.blockhash);
             told.push(telling);
-            if told.len() < 2 {
-                continue;
-            }
-            let (endings, disputed) = agreed(told);
-            if disputed {
-                let peers: Vec<&str> = told.iter().map(|t| t.peer.as_str()).collect();
-                warn!(slot, ?peers, "the peers contradict each other about the results of a block");
-            }
-            self.put_results(&mut batch, slot, &Row::new(told[0].blockhash, &endings))?;
-            if !disputed || told.len() >= MOST_PEERS {
-                blocks.remove(&slot);
-            }
-            heard.settled.push(slot);
+            slots.push(slot);
         }
-        if !heard.settled.is_empty() {
-            let before = self.settled_slot()?;
-            self.told.settled.lock().before.push_back((None, before));
-            let written = self.db.write(batch);
-            if let Some((when, _)) = self.told.settled.lock().before.back_mut() {
-                *when = Some(Instant::now());
-            }
-            written?;
-        }
+        self.told.newest.fetch_max(slots.iter().copied().max().unwrap_or(0), Ordering::SeqCst);
+        heard.settled = self.settle_results(&mut blocks, &slots)?;
         *blocks = blocks.split_off(&newest.saturating_sub(TOLD_SLOTS));
         Ok(heard)
+    }
+
+    /// Our own engine has told how the transactions of a block ended. That is the second word if a peer was faster.
+    pub(super) fn settle_with_engine(&self, slot: u64) -> Result<()> {
+        if slot <= self.told.newest.load(Ordering::SeqCst) {
+            self.settle_results(&mut self.told.blocks.lock(), &[slot])?;
+        }
+        Ok(())
+    }
+
+    /// Writes down what the witnesses agree about in the blocks of these `slots`. Gives those that have their results now:
+    /// two peers have told them, or one peer and our engine agree about every transaction.
+    fn settle_results(&self, blocks: &mut BTreeMap<u64, Vec<Telling>>, slots: &[u64]) -> Result<Vec<u64>> {
+        let (mut batch, mut settled) = (WriteBatch::default(), Vec::new());
+        for slot in slots.iter().copied() {
+            let Some(told) = blocks.get(&slot) else { continue };
+            let blockhash = told[0].blockhash;
+            let (mut endings, disputed) = agreed(told, &self.engine_endings(slot, &blockhash));
+            if disputed {
+                let peers: Vec<&str> = told.iter().map(|t| t.peer.as_str()).collect();
+                warn!(slot, ?peers, "the witnesses contradict each other about the results of a block");
+            }
+            // What two have agreed about once stays, even if one of them is not heard any more.
+            if let Some(old) = self.results_row(slot)?.filter(|old| old.blockhash == blockhash) {
+                for (place, ending) in (0..).zip(&mut endings).filter(|(_, ending)| ending.is_none()) {
+                    *ending = old.ending(place);
+                }
+            }
+            let known = endings.iter().flatten().count();
+            let is_whole = known >= told[0].stored;
+            let row = Row::new(blockhash, &endings);
+            if told.len() < 2 && !is_whole {
+                if known > 0 {
+                    self.put_results(&mut batch, PART_PREFIX, slot, &row)?;
+                }
+                continue;
+            }
+            self.put_results(&mut batch, ROW_PREFIX, slot, &row)?;
+            batch.delete_cf(&self.cf(CF_META)?, key(PART_PREFIX, slot));
+            if is_whole || !disputed || told.len() >= MOST_PEERS {
+                blocks.remove(&slot);
+            }
+            settled.push(slot);
+        }
+        if settled.is_empty() {
+            if !batch.is_empty() {
+                self.db.write(batch)?;
+            }
+            return Ok(settled);
+        }
+        let before = self.settled_slot()?;
+        self.told.settled.lock().before.push_back((None, before));
+        let written = self.db.write(batch);
+        if let Some((when, _)) = self.told.settled.lock().before.back_mut() {
+            *when = Some(Instant::now());
+        }
+        written?;
+        Ok(settled)
     }
 
     /// Keeps the names of the archives that the peers had at last, for the time after a restart.
@@ -768,6 +851,15 @@ pub(crate) mod tests {
 
     /// The status cache of a validator that has these blocks: in each the place of a transaction, and its error.
     pub(crate) fn status_cache(blocks: &[(u64, &[(u8, Option<&[u8]>)])], from: usize) -> Vec<u8> {
+        status_cache_of(blocks, from, signature)
+    }
+
+    /// The same, if the transactions have other signatures.
+    pub(crate) fn status_cache_of(
+        blocks: &[(u64, &[(u8, Option<&[u8]>)])],
+        from: usize,
+        signature: impl Fn(u64, u8) -> [u8; 64],
+    ) -> Vec<u8> {
         let mut out = (blocks.len() as u64).to_le_bytes().to_vec();
         for (slot, txs) in blocks {
             out.extend(slot.to_le_bytes());
@@ -839,6 +931,92 @@ pub(crate) mod tests {
         drop(db);
         let db = StateDb::open(dir.path(), 8).unwrap();
         assert_eq!(endings(&db, SLOT, 4), ["ok", CUSTOM_1_JSON, "ok", "?"]);
+    }
+
+    /// The same error as the engine writes it.
+    const CUSTOM_1_OF_OURS: &str = r#"{"InstructionError": [0, {"Custom": 1}]}"#;
+
+    #[test]
+    fn our_own_engine_is_a_witness_like_a_peer() {
+        let told: &[(u8, Option<&[u8]>)] = &[(0, None), (1, Some(CUSTOM_1)), (2, None)];
+        let ours = [(0, None), (1, Some(CUSTOM_1_OF_OURS)), (2, None)];
+        for is_engine_first in [true, false] {
+            let (dir, db) = open();
+            put(&db, SLOT - 1, [1; 32], 1, true);
+            record(&db, SLOT, 3);
+            record(&db, SLOT + 1, 3);
+            let hear = || db.hear_results("10.0.0.1", &status_cache(&[(SLOT, told), (SLOT + 1, told)], 0)).unwrap();
+            if is_engine_first {
+                db.engine_says(SLOT, &ours);
+                // Its word alone settles nothing.
+                assert_eq!((endings(&db, SLOT, 3), db.settled_slot().unwrap()), (vec!["?".to_string(); 3], SLOT - 1));
+                assert_eq!(hear().settled, [SLOT]);
+            } else {
+                assert!(hear().settled.is_empty());
+                assert_eq!(endings(&db, SLOT, 3), ["?", "?", "?"]);
+                db.engine_says(SLOT, &ours);
+            }
+            assert_eq!(endings(&db, SLOT, 3), ["ok", CUSTOM_1_JSON, "ok"]);
+            // Nobody else is asked for this block, and the next one still waits for its second witness.
+            assert_eq!(db.settled_slot().unwrap(), SLOT);
+            let open = db.blocks_without_results(600).unwrap();
+            assert_eq!(open, [OpenBlock { slot: SLOT + 1, told_by: vec!["10.0.0.1".to_string()] }]);
+            assert_eq!(endings(&db, SLOT + 1, 3), ["?", "?", "?"]);
+            drop(db);
+            assert_eq!(endings(&StateDb::open(dir.path(), 8).unwrap(), SLOT, 3), ["ok", CUSTOM_1_JSON, "ok"]);
+        }
+    }
+
+    #[test]
+    fn when_a_peer_and_our_engine_contradict_each_other_a_second_peer_decides() {
+        let fine: &[(u8, Option<&[u8]>)] = &[(0, None), (1, None), (2, None)];
+        let failed: &[(u8, Option<&[u8]>)] = &[(0, None), (1, Some(CUSTOM_1)), (2, None)];
+        let ours = [(0, None), (1, Some(CUSTOM_1_OF_OURS))];
+        for (second, decided) in [(fine, "ok"), (failed, CUSTOM_1_JSON)] {
+            let (dir, db) = open();
+            put(&db, SLOT - 1, [1; 32], 1, true);
+            record(&db, SLOT, 3);
+            db.engine_says(SLOT, &ours);
+            assert!(db.hear_results("10.0.0.1", &status_cache(&[(SLOT, fine)], 0)).unwrap().settled.is_empty());
+            // What the two agree about is known at once. Of the last one the engine says nothing.
+            let is_open = |db: &StateDb, told_by: &[&str]| {
+                assert_eq!(endings(db, SLOT, 3), ["ok", "?", "?"]);
+                assert_eq!(db.blocks_without_results(600).unwrap()[0].told_by, told_by);
+                assert_eq!(db.settled_slot().unwrap(), SLOT - 1);
+                assert!(!db.is_all_settled(SLOT - 1, SLOT).unwrap());
+            };
+            is_open(&db, &["10.0.0.1"]);
+            drop(db);
+            // It is still known after a restart, and the block is still open.
+            let db = StateDb::open(dir.path(), 8).unwrap();
+            is_open(&db, &[]);
+            db.engine_says(SLOT, &ours);
+            db.hear_results("10.0.0.1", &status_cache(&[(SLOT, fine)], 0)).unwrap();
+            is_open(&db, &["10.0.0.1"]);
+            assert_eq!(db.hear_results("10.0.0.2", &status_cache(&[(SLOT, second)], 0)).unwrap().settled, [SLOT]);
+            assert_eq!(endings(&db, SLOT, 3), ["ok", decided, "ok"]);
+            assert!(db.blocks_without_results(600).unwrap().is_empty() && db.is_all_settled(SLOT - 1, SLOT).unwrap());
+            assert_eq!(db.settled_slot().unwrap(), SLOT);
+        }
+    }
+
+    #[test]
+    fn what_two_witnesses_have_agreed_about_stays() {
+        let (_dir, db) = open();
+        record(&db, SLOT, 3);
+        db.engine_says(SLOT, &[(0, None)]);
+        db.hear_results("10.0.0.1", &status_cache(&[(SLOT, &[(0, None), (1, None), (2, None)])], 0)).unwrap();
+        // The engine takes back what it has said, and the second peer does not name everything.
+        db.engine_says(SLOT, &[]);
+        db.hear_results("10.0.0.2", &status_cache(&[(SLOT, &[(1, None)])], 0)).unwrap();
+        assert_eq!(endings(&db, SLOT, 3), ["ok", "ok", "?"]);
+        // Two peers go before the engine.
+        record(&db, SLOT + 1, 1);
+        for peer in ["10.0.0.1", "10.0.0.2", "10.0.0.3"] {
+            let err = (peer != "10.0.0.1").then_some(CUSTOM_1);
+            db.hear_results(peer, &status_cache(&[(SLOT + 1, &[(0, err)])], 0)).unwrap();
+        }
+        assert_eq!(endings(&db, SLOT + 1, 1), [CUSTOM_1_JSON]);
     }
 
     #[test]
