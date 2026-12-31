@@ -125,8 +125,8 @@ export async function BloodRpcApi() {
             ["An account that nobody wrote", "now"],
             ["An account that was just written", "now with `confirmed` or `processed`, out of our own engine. With `finalized` at `context.slot`, up to a minute back"],
             ["Holders, accounts of a wallet or of a program", "at `context.slot`, up to a minute back"],
-            ["How a transaction ended", "about a minute after its block, when two validators have told the same"],
-            ["Its balances, calls and logs", "a minute or two after its block, if what our engine saw fits the chain. That is so for more than 99 of 100 transactions"],
+            ["How a transaction ended", "about a second after its block, by the word of our engine. About a minute later two validators have told the same, and with `finalized` you wait for them"],
+            ["Its balances, calls and logs", "with the result. A minute or two later they are held against the chain, and more than 99 of 100 transactions fit"],
             ["What we do not know exactly", "never guessed: the error `-32016`"],
           ])}
         />
@@ -173,7 +173,7 @@ export async function BloodRpcApi() {
           widths="minmax(0,0.8fr) minmax(0,1.2fr)"
           dense
           rows={rows([
-            ["`getTransaction`, `getBlock`", "`meta` is `null` until the result is known. Then it has the error and the fee, and soon after the balances, calls and logs of our engine, if they fit the chain. Otherwise these stay empty."],
+            ["`getTransaction`, `getBlock`", "`meta` has the result, fee, balances, calls and logs of our engine as soon as it has run the block. `blood.engine` beside it says whether they are held against the chain yet. With `finalized` you only get what is. `meta` is `null` while our engine is not sure."],
             ["`getSignatureStatuses`", "`processed` is what our own engine says, about a second behind the block. `confirmed` and `finalized` come when two validators agree. `null` until one of them is sure, `-32016` if nobody can tell it any more. `includeUnverified: true` shows it all the same."],
             ["`getSignaturesForAddress`", "One with an unknown result is not in the list. It stands in `blood.unverifiedSignatures`."],
             ["`getBlockHeight`, `getEpochInfo`, `isBlockhashValid`", "Speak for the last block with known results, so that nobody signs twice."],
