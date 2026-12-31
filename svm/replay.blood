@@ -357,6 +357,10 @@ priv fn Clerk.fetch(c: Clerk, slot: u64) -> Option<Vec<u8>> {
 fn Live.replay_begin(mut l: Live, crew: u64, first: [u8]) {
     l.fill.frozen = true
     l.fill_begin(crew)
+    // No newer block is late if this one takes long. Whatever is left out here is wrong until the end, also if the machine only stood still for a while.
+    l.bank.patience = 0
+    // What the blocks of the chain hold has been checked by those who made them, and a wallet does not pay for a proof that is wrong.
+    l.bank.store.trusts_proofs = true
     // Nothing waits yet, and that does not mean that it has come to the newest block.
     l.fill.caught = true
     l.receive(first)

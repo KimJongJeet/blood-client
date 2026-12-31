@@ -30,6 +30,7 @@ pub fn Run.native(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wr
         r.bpf_loader_upgradeable(store, frame, data)?
         return
     }
+    if frame.id == ZK_PROOFS { r.zk_proofs(frame, data)?; return }
     // Nobody trades with the legacy loaders or the vote program.
     r.doubt = true
     let cost: u64 = if frame.id == SECOND_LOADER { 570 } else if frame.id == FIRST_LOADER { 1140 } else { 2100 }
@@ -179,7 +180,7 @@ priv fn read_seed_text(mut it: std.bytes.Reader) -> Option<Vec<u8>> {
     if std.bytes.is_valid_utf8(text) { .Some(text.to_vec()) } else { .None }
 }
 
-priv fn Run.key_of(r: Run, frame: Frame, i: u64) -> Key { r.held[frame.roles[i].index].key }
+fn Run.key_of(r: Run, frame: Frame, i: u64) -> Key { r.held[frame.roles[i].index].key }
 
 /// Whether the account `i` of the instruction signs, under any of its places.
 priv fn Run.signed(r: Run, frame: Frame, i: u64) -> bool { r.signs(frame, r.key_of(frame, i)) }
@@ -273,7 +274,7 @@ priv fn Run.move_lamports(mut r: Run, frame: Frame, from: u64, to: u64, lamports
     r.add_lamports(frame.roles[to], lamports)?
 }
 
-priv fn Run.add_lamports(mut r: Run, role: Role, lamports: u64) fails { Wrong } {
+fn Run.add_lamports(mut r: Run, role: Role, lamports: u64) fails { Wrong } {
     let have = r.held[role.index].lamports
     if lamports > std.u64.MAX - have { fail OVERFLOW }
     r.set_lamports(SYSTEM, role, have + lamports)?

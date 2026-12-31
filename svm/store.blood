@@ -66,6 +66,8 @@ pub struct Store {
     /// Whether every transaction runs here (`fill.blood`): then `sick` collects the accounts that we knew as they are and do not any more.
     whole: bool = false
     sick: Vec<Key> = []
+    /// Whether the proofs about encrypted amounts are taken as right. We do not check them, so otherwise what hangs on one is in doubt.
+    trusts_proofs: bool = false
     /// Whether the store has come to the newest block with every transaction since it was filled. What is neither stale nor guessed is right then.
     current: bool = false
     /// Whether nobody has confirmed yet what has run since the last beginning.

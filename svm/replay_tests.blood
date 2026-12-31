@@ -21,6 +21,15 @@ priv fn Feed.asks(mut f: Feed, most: u64) -> Vec<u64> {
     out
 }
 
+test "a replay leaves no transaction out because a block has taken long, and takes the proofs in it as right" {
+    // The live engine gives up on what is left of a block if a newer one would be late. A machine that stood still for a while looks the same to it.
+    let l = calm_live()
+    assert l.bank.patience > 0 || !l.bank.store.trusts_proofs
+    l.bank.patience = 1
+    l.replay_begin(1, filled(STILL, STILL - 1, []))
+    assert l.bank.patience == 0 && l.bank.store.trusts_proofs
+}
+
 test "blocks run in their order, whichever comes first, and those that the chain has dropped do not" {
     let f = Feed.behind(100, std.u64.MAX)
     f.rest_ns = 0

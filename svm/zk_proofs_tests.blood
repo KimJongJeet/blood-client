@@ -1,0 +1,79 @@
+/// The program that checks proofs about encrypted amounts, with the lengths that its calls on mainnet have.
+namespace svm
+
+/// A bank with the program, a payer, an account of the program's for something of `said` bytes, and whether proofs are taken as right.
+priv fn zp_bank(said: u64, trusts: bool) -> Bank {
+    let b = pc_test_bank()
+    b.store.put(ZK_PROOFS, Account { owner: NATIVE_LOADER, lamports: 1, data: std.bytes.of_str("zk_elgamal_proof_program").clone(), executable: true })
+    b.store.put(pc_test_key(8, 1), Account { owner: ZK_PROOFS, lamports: 1_094_375, data: Vec.zeroed_u8(33 + said), executable: false })
+    b.store.trusts_proofs = trusts
+    b
+}
+
+/// The proof of the kind `kind` with `length` bytes, all of them others.
+priv fn zp_proof(kind: u8, length: u64) -> Vec<u8> {
+    let data: Vec<u8> = [kind]
+    for i in 0..length { data.push((i % 251 + 1).to_u8()) }
+    data
+}
+
+priv fn zp_run(mut b: Bank, accounts: [(Key, bool, bool)], data: [u8]) -> Outcome {
+    let (named, bytes): (Vec<(Key, bool, bool)>, Vec<u8>) = ([], [])
+    for one in accounts { named.push(one) }
+    bytes.push_bytes(data)
+    let step = PcStep { program: ZK_PROOFS, accounts: move named, data: move bytes }
+    b.run(pc_test_draft(pc_test_key(1, 1), [move step], pc_test_key(9, 100)))
+}
+
+test "what a proof says is written down for Token-2022, and the account of it can be closed again" {
+    let (payer, state, other) = (pc_test_key(1, 1), pc_test_key(8, 1), pc_test_key(1, 2))
+    for (kind, said, all) in [(4u8, 32u64, 96u64), (3, 128, 320), (12, 352, 544), (7, 264, 1_000)] {
+        let b = zp_bank(said, true)
+        // Without an account the proof is only checked.
+        assert zp_run(mut b, [], zp_proof(kind, all)).refusal is .None
+        let done = zp_run(mut b, [(state, false, true), (payer, false, false)], zp_proof(kind, all))
+        assert done.refusal is .None && !done.doubt
+        let .Some(now) = b.store.account(state) else { assert false; return }
+        assert now.data.len() == 33 + said && key_at(now.data, 0) == payer && now.data[32] == kind && now.lamports == 1_094_375
+        for i in 0..said { assert now.data[33 + i] == (i % 251 + 1).to_u8() }
+        // It is taken now, and only its owner may close it.
+        assert lt_why(zp_run(mut b, [(state, false, true), (payer, false, false)], zp_proof(kind, all))) == .Some(INITIALIZED)
+        assert lt_why(zp_run(mut b, [(state, false, true), (other, false, true), (other, false, false)], [0u8])) == .Some(MISSING_SIGNATURE)
+        assert lt_why(zp_run(mut b, [(state, false, true), (state, false, true), (payer, true, true)], [0u8])) == .Some(INVALID_INSTRUCTION)
+        let before = b.store.balance(other)
+        assert zp_run(mut b, [(state, false, true), (other, false, true), (payer, true, true)], [0u8]).refusal is .None
+        assert b.store.balance(state) == 0 && b.store.balance(other) == before + 1_094_375
+    }
+}
+
+test "a proof of another length or for another account is refused" {
+    let (payer, state) = (pc_test_key(1, 1), pc_test_key(8, 1))
+    let b = zp_bank(32, true)
+    for (data, why) in [
+        (zp_proof(4, 95), INVALID_INSTRUCTION), (zp_proof(4, 97), INVALID_INSTRUCTION), (zp_proof(13, 96), INVALID_INSTRUCTION),
+        (zp_proof(3, 320), INVALID_ACCOUNT), ([0u8], MISSING_ACCOUNT),
+    ] {
+        assert lt_why(zp_run(mut b, [(state, false, true), (payer, false, false)], data)) == .Some(why)
+    }
+    assert lt_why(zp_run(mut b, [(state, false, true), (payer, true, true), (payer, true, true)], [0u8])) == .Some(UNINITIALIZED)
+    assert lt_why(zp_run(mut b, [(state, false, false), (payer, false, false)], zp_proof(4, 96))) == .Some(READONLY_DATA)
+    assert lt_why(zp_run(mut b, [(payer, true, true), (payer, false, false)], zp_proof(4, 96))) == .Some(INVALID_OWNER)
+
+    // It can lie in an account of anybody's, from some byte on.
+    let page: Vec<u8> = Vec.zeroed_u8(7)
+    page.push_bytes(zp_proof(4, 96)[1..97])
+    b.store.put(pc_test_key(8, 3), Account { owner: TOKEN, lamports: 5_000_000, data: move page, executable: false })
+    let from = [(pc_test_key(8, 3), false, false), (state, false, true), (payer, false, false)]
+    assert lt_why(zp_run(mut b, from, [4u8, 8, 0, 0, 0])) == .Some(INVALID_ACCOUNT)
+    assert zp_run(mut b, from, [4u8, 7, 0, 0, 0]).refusal is .None
+    let .Some(now) = b.store.account(state) else { assert false; return }
+    assert now.data[32] == 4 && now.data[33] == 1 && now.data[64] == 32
+}
+
+test "nobody says how a transaction with a proof has ended as long as proofs are not taken as right" {
+    let b = zp_bank(32, false)
+    let done = zp_run(mut b, [(pc_test_key(8, 1), false, true), (pc_test_key(1, 1), false, false)], zp_proof(4, 96))
+    assert done.doubt && lt_why(done) == .Some(UNSUPPORTED_PROGRAM)
+    let .Some(now) = b.store.account(pc_test_key(8, 1)) else { assert false; return }
+    assert now.data[32] == 0
+}

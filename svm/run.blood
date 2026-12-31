@@ -218,9 +218,9 @@ pub fn Run.step(mut r: Run, store: Store, program: u64, move roles: Vec<Role>, m
 
 /// Whether the account that an instruction calls is no program that runs. Solana says so as well, of a wallet for example. Where only we cannot run it, or
 /// know nothing of it, the outcome is in doubt.
-priv fn Run.no_program(mut r: Run, frame: Frame) -> bool {
+priv fn Run.no_program(mut r: Run, store: Store, frame: Frame) -> bool {
     let owner = r.held[frame.program].owner
-    let ours = if owner == NATIVE_LOADER { !frame.id.native() } else { owner == FOURTH_LOADER }
+    let ours = if owner == NATIVE_LOADER { !frame.id.native() && !(store.trusts_proofs && frame.id == ZK_PROOFS) } else { owner == FOURTH_LOADER }
     if ours || r.held[frame.program].place == NO_PLACE { r.doubt = true }
     ours || owner != NATIVE_LOADER && !owner.loads()
 }
@@ -229,7 +229,7 @@ priv fn Run.no_program(mut r: Run, frame: Frame) -> bool {
 priv fn Run.perform(mut r: Run, store: Store, mut frame: Frame, data: [u8]) -> Option<Wrong> {
     let owner = r.held[frame.program].owner
     let native = owner == NATIVE_LOADER
-    if r.no_program(frame) { return .Some(UNSUPPORTED_PROGRAM) }
+    if r.no_program(store, frame) { return .Some(UNSUPPORTED_PROGRAM) }
     r.answer.clear()
     r.answerer = frame.id
     if r.logging { r.say_key("Program ", frame.id, " invoke [${r.stack.len()}]") }
@@ -365,7 +365,7 @@ priv fn Run.step_traced(mut r: Run, store: Store, program: u64, move roles: Vec<
 priv fn Run.perform_traced(mut r: Run, store: Store, mut frame: Frame, data: [u8]) -> Option<Wrong> {
     let owner = r.held[frame.program].owner
     let native = owner == NATIVE_LOADER
-    if r.no_program(frame) { return .Some(UNSUPPORTED_PROGRAM) }
+    if r.no_program(store, frame) { return .Some(UNSUPPORTED_PROGRAM) }
     r.answer.clear()
     r.answerer = frame.id
 

@@ -95,6 +95,8 @@ pub const RESTART: Key = key("SysvarLastRestartS1ot1111111111111111111111")
 /// The program that all stake accounts belong to.
 pub const STAKE: Key = key("Stake11111111111111111111111111111111111111")
 pub const INSTRUCTIONS: Key = key("Sysvar1nstructions1111111111111111111111111")
+/// The program that checks what somebody has proven about encrypted amounts (`zk_proofs.blood`).
+pub const ZK_PROOFS: Key = key("ZkE1Gama1Proof11111111111111111111111111111")
 
 /// Accounts that nobody may write to, whatever a transaction says.
 priv const RESERVED: [Key; 31] = [
@@ -108,7 +110,7 @@ priv const RESERVED: [Key; 31] = [
     key("Feature111111111111111111111111111111111111"),
     key("Stake11111111111111111111111111111111111111"),
     key("StakeConfig11111111111111111111111111111111"),
-    key("ZkE1Gama1Proof11111111111111111111111111111"),
+    ZK_PROOFS,
     key("ZkTokenProof1111111111111111111111111111111"),
 ]
 
