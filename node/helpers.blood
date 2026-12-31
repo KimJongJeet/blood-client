@@ -1,8 +1,8 @@
 /// The nodes we ask for the pieces of blocks: who they are, whose turn it is, and who answers. Like the
 /// rest of the decisions this touches no socket.
 ///
-/// To read every block takes about 3,000 questions a second. A few hundred near nodes share them, so that
-/// each gets a handful a second and hardly notices.
+/// To read every block by asking alone takes about 5,000 questions a second. A few hundred near nodes share them, so that
+/// each gets a dozen or two a second and hardly notices.
 namespace bloodclient
 
 /// A node we ask for pieces. `tag` goes into every question to it and comes back behind the answer, so

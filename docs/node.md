@@ -566,5 +566,7 @@ The 269 tests run with `npm test`:
 | 30 December 2026 | Our server in Amsterdam, 68 minutes with Turbine and repair together | 18,664 blocks in a row, none missed, none refused. The list of leaders was right for every one of them |
 | | What came in | 3,100 shreds a second over Turbine, and 1,700 a second worked out from coding shreds. 5,400 questions a second besides |
 | | Memory, after two and a half hours | 1.6 GiB. 1 GiB of it are the blocks of the last minutes, which it keeps for a state server that was away (`TAP_KEEP_MB`) |
+| 31 December 2026 | A second node on the same server, five minutes with repair alone | 1,327 blocks in a row, none missed, none refused. The node beside it had the same id, parent, shreds, transactions and signatures for each |
+| | Load on that server | 4,800 questions a second, 98% of them answered, 39% of one core |
 
 A line that carries less than the blocks need fills the lane, and the node leaves blocks out.

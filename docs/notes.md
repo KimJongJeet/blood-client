@@ -56,7 +56,7 @@ Every signature in a block can be good, and the network goes on without it. You 
 
 ### A window of questions, not a pace
 
-A shred has 1,203 bytes. The question for one has 160, and the answer 1,207: the shred, and behind it the four bytes of your nonce. Reading every block takes about 3,000 questions a second.
+A shred has 1,203 bytes. The question for one has 160, and the answer 1,207: the shred, and behind it the four bytes of your nonce. Reading every block by asking alone took 3,200 questions a second on 27 December 2026, and 4,800 four days later.
 
 We sent them in bursts, and then at a set rate. Both fetched more than the line carried. The rest got lost, was asked for again, and made it worse.
 
