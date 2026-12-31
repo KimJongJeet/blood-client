@@ -78,7 +78,7 @@ pub enum FillPhase {
 
 /// What a question is about.
 @derive(Copy, Eq)
-priv enum Aim { Look, Block, Start, Named, Side, Count, Purse, Owner, Payees, Void }
+priv enum Aim { Look, Block, Start, Named, Side, Count, Purse, Owner, Payees, Ends, Void }
 
 /// A block that has not been run. `read`: whether its lookup tables were asked for, and everything else that it names. It runs when question `wait` is
 /// answered. `dark`: some of its lookup tables were not there, or too short, when it was read.
@@ -200,6 +200,15 @@ pub struct Fill {
     payees_from: u64 = 0
     payees_at: u64 = 0
     earned: Earned = Earned { base: 0, tips: 0, open: false }
+    /// Transactions in doubt whose trades stand in the books, those that somebody asks about right now, and when that was. How many have gone through on the
+    /// chain, have failed there, and how many trades have been taken back for those. Of some nobody ever knew (`open.blood`).
+    open: Vec<OpenBatch> = []
+    asking: Option<OpenBatch> = .None
+    open_ns: u64 = 0
+    held: u64 = 0
+    untrue: u64 = 0
+    taken_back: u64 = 0
+    never: u64 = 0
     /// The second run (`twin.blood`): nothing begins before the server has a snapshot that is younger than this slot.
     after: u64 = 0
     /// Accounts that nobody has written to since the last snapshot, but since they were compared with one.
@@ -237,7 +246,7 @@ pub fn Fill.behind(f: Fill) -> bool { f.phase != .Off && (f.phase != .Run || !f.
 
 /// From now on the engine runs every transaction. It begins with nothing.
 pub fn Live.fill_begin(mut l: Live, crew: u64) {
-    if !l.fill.on() { l.fill.start = std.mem.take(mut l.doubts.first) }
+    if !l.fill.on() { l.fill.start = std.mem.take(mut l.doubts.first); l.open_last() }
     l.fill.crew = crew
     l.start_over("starting")
 }
@@ -253,6 +262,7 @@ fn Live.start_over(mut l: Live, why: str) {
     l.doubts.ready = false
     for i in 0..l.fill.road.len() { l.fill.road[i].aim = .Void }
     for i in 0..l.fill.side.len() { l.fill.side[i].aim = .Void }
+    l.ends_lost()
     for i in 0..l.fill.parcels.len() { l.fill.parcels[i].read = 0; l.fill.parcels[i].wait = 0 }
     l.fill.plans = []
     l.fill.asked = std.SecureMap.with_key(secret)
@@ -1032,6 +1042,7 @@ pub fn Live.fill_busy(l: Live) -> bool {
 /// coins that nobody has traded since we began.
 pub fn Live.side_next(mut l: Live) -> Option<Ask> {
     if l.fill.phase != .Run || l.fill.side.len() >= FILL_SIDE || std.perf.now_ns() < l.fill.side_pause { return .None }
+    if l.ask_ends() is .Some(ask) { return .Some(move ask) }
     let until = 1 + if l.fill.parcels.len() > 0 { l.fill.parcels[l.fill.parcels.len() - 1].slot } else { l.fill.at }
     let keys: Vec<Key> = []
     let coins: Vec<Key> = []
@@ -1102,6 +1113,7 @@ priv fn Live.side_unsent(mut l: Live) {
 /// Nobody has answered the question. Whatever it was about is asked for again.
 priv fn Live.side_lost(mut l: Live, errand: Errand) {
     l.fill.side_pause = std.perf.now_ns() + FILL_PAUSE_NS
+    if errand.aim == .Ends { l.ends_lost(); return }
     if errand.aim == .Count { l.fill.counted = 0; return }
     if errand.aim == .Owner { l.fill.owned = 0; l.fill.owned_in = 0; return }
     if errand.aim == .Purse { for i in 0..errand.keys.len() { l.market.odd.push((errand.coins[2 * i], errand.coins[2 * i + 1])) }; return }
@@ -1221,6 +1233,7 @@ fn Store.holds_coins(s: Store, one: Key) -> u64 {
 pub fn Live.side_back(mut l: Live, move answer: Answer) {
     let .Some(errand) = taken(mut l.fill.side, 0) else { return }
     if errand.aim == .Void { return }
+    if errand.aim == .Ends { l.take_ends(answer.ends); return }
     if answer.slot == 0 || answer.accounts.len() != errand.keys.len() { l.side_lost(errand); return }
     let from = answer.since()
     l.fill.newest = std.num.max(l.fill.newest, from)
@@ -1427,6 +1440,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         if plain { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) } else { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
     }
     l.market.hand_over()
+    if !known { l.leave_open(seal) }
     l.meet(o.events)
     if want_coin || want_venue {
         l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
@@ -1559,5 +1573,5 @@ pub fn Fill.report(f: Fill) -> str {
 pub fn Fill.text(f: Fill, sick: u64) -> str {
     if !f.on() { return "" }
     let phase = match f.phase { .Off => "off", .Look => "look", .Fetch => "fetch", .Read => "read", .Run => "run" }
-    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"sick\":${sick + f.heal.len()},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondUnripe\":${f.unripe},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"secondRight\":${f.run_right},\"secondWrong\":${f.run_wrong},\"secondDoubt\":${f.run_doubt},\"secondRefused\":${f.refused},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
+    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"sick\":${sick + f.heal.len()},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondUnripe\":${f.unripe},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"secondRight\":${f.run_right},\"secondWrong\":${f.run_wrong},\"secondDoubt\":${f.run_doubt},\"secondRefused\":${f.refused},\"cured\":${f.cured},\"toCompare\":${f.check.len()}${f.open_text()}"
 }

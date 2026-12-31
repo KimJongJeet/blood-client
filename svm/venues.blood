@@ -694,6 +694,7 @@ pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdi
         let base_whole = base_delta.to_f64() / sample.base_small
         let trade_usd = if rate > 0.0 { quote_whole * rate } else { 0.0 }
         m.venues.pools[vplace].record_hour(m.now, was_price, sample.price, trade_usd)
+        m.notes.pools.push((sample.address, m.now, trade_usd))
         // Track SOL/USDC as a venue pool only; skip creating a meme-coin entry for wrapped SOL or USDC.
         if sample.base == WRAPPED || sample.base == USDC { continue }
         let who = m.find_venue_trader(store, holdings, sample.base, sample.vault_base, buy, keys)

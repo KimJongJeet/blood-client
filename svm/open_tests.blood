@@ -1,0 +1,246 @@
+/// Trades of transactions that have failed on the chain although they went through here (`open.blood`).
+namespace svm
+
+test "what the server says about the end of a transaction is read, whatever a failure looks like" {
+    let said = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"apiVersion\":\"2.0.0\",\"slot\":9},\"value\":[null,{\"slot\":5,\"confirmations\":null,\"err\":null,\"status\":{\"Ok\":null}},{\"slot\":5,\"status\":{\"Err\":{\"InstructionError\":[3,{\"Custom\":6001}]}},\"err\":{\"InstructionError\":[3,{\"Custom\":6001}]}},{\"slot\":5,\"err\":\"AccountInUse\"},{\"slot\":5,\"execVerified\":false,\"confirmationStatus\":\"finalized\"}]}}"
+    assert std.bytes.eq(read_ends_reply(std.bytes.of_str(said), 5), [END_UNKNOWN, END_PASSED, END_FAILED, END_FAILED, END_UNKNOWN])
+    // It is about others than the ones that somebody has asked for, or it is no answer at all.
+    assert read_ends_reply(std.bytes.of_str(said), 4).is_empty() && read_ends_reply(std.bytes.of_str(said), 6).is_empty()
+    assert read_ends_reply(std.bytes.of_str(said)[0..200], 5).is_empty() && read_ends_reply([], 5).is_empty()
+    assert read_ends_reply(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32016,\"message\":\"not yet\"}}", 5).is_empty()
+}
+
+/// The next number below `most`, so that a test can look at many courses.
+priv fn drawn(mut seed: u64, most: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (seed >> 33) % most
+}
+
+/// Whether two sums are the same but for what is lost in adding up.
+priv fn alike(a: f32, b: f32) -> bool { (a - b).abs() <= std.f32.max(std.f32.max(a.abs(), b.abs()) * 0.000_1, 0.01) }
+
+/// Candles without the sums in them.
+priv fn drawn_bars(list: [CoinBar]) -> str {
+    let out = "".clone()
+    for b in list { out.push("${b.at}: ${b.open} ${b.high} ${b.low} ${b.close}, ${b.buys} and ${b.sells}\n") }
+    out
+}
+
+priv fn alike_bars(a: [CoinBar], b: [CoinBar]) -> bool {
+    for i in 0..a.len() { if !alike(a[i].bought, b[i].bought) || !alike(a[i].sold, b[i].sold) { return false } }
+    true
+}
+
+test "a coin looks as if nobody had ever told the trades that failed on the chain, in whichever order that comes out" {
+    let seed: u64 = 7
+    for course in 0..60 {
+        let (a, mint, place) = one_coin()
+        let (b, _, _) = one_coin()
+        let false_ones: Vec<u8> = []
+        let many = 3 + drawn(mut seed, 40)
+        for n in 0..many {
+            let wait = [0u64, 0, 0, 1, 1, 2, 30, 70, 4_000][drawn(mut seed, 9)]
+            let is_false = drawn(mut seed, 3) == 0
+            let (buy, by, money) = (drawn(mut seed, 2) == 0, who(30 + drawn(mut seed, 5).to_u8()), 1_000_000 + drawn(mut seed, 3_000_000_000))
+            let (coins, inside) = (1_000_000 + drawn(mut seed, 40_000_000_000_000), 31_000_000_000 + drawn(mut seed, 50_000_000_000))
+            let coins_inside = 300_000_000_000_000 + drawn(mut seed, 700_000_000_000_000)
+            let deal = CoinDeal { at: 0, slot: 0, buy, who: .Some(by), money, coins, inside, imagined: 0, coins_inside, seal: [100 + n.to_u8(); 64], origin: ORIGIN_EMPTY }
+            a.market.now += wait
+            a.market.slot += wait * 4
+            b.market.now = a.market.now
+            b.market.slot = a.market.slot
+            deal.at = a.market.now
+            deal.slot = a.market.slot
+            a.market.note(place, deal)
+            if is_false { false_ones.push(100 + n.to_u8()) } else { b.market.note(place, deal) }
+        }
+        while false_ones.len() > 0 {
+            let mark = false_ones.swap_remove(drawn(mut seed, false_ones.len())) ?? 0
+            assert a.market.unsay(mint, [mark; 64], 0) == 1 && a.market.unsay(mint, [mark; 64], 0) == 0
+        }
+        let (x, y): (view Coin, view Coin) = (a.market.coins[place], b.market.coins[place])
+        assert a.market.trades == b.market.trades && x.traded == y.traded && x.trades.len() == y.trades.len()
+        for i in 0..x.trades.len() { assert x.trades[i].seal == y.trades[i].seal && x.trades[i].price == y.trades[i].price }
+        assert drawn_bars(x.seconds) == drawn_bars(y.seconds)
+        assert drawn_bars(x.minutes) == drawn_bars(y.minutes)
+        assert drawn_bars(x.hours) == drawn_bars(y.hours)
+        assert alike_bars(x.seconds, y.seconds) && alike_bars(x.minutes, y.minutes) && alike_bars(x.hours, y.hours)
+        assert x.price.to_f32() == y.price.to_f32() && x.heard == y.heard
+        for w in x.wallets {
+            let Some(at) = y.who.get_cloned(w.key) else {
+                assert w.buys + w.sells == 0 && w.bought == 0.0 && w.sold == 0.0 && w.paid == 0.0 && w.got == 0.0 && w.last == 0 && !w.early
+                continue
+            }
+            let v = y.wallets[at.to_u64()]
+            assert w.buys == v.buys && w.sells == v.sells && w.first == v.first && w.last == v.last && alike(w.bought, v.bought) && alike(w.sold, v.sold)
+            assert alike(w.paid, v.paid) && alike(w.got, v.got) && alike(w.coins_bought, v.coins_bought) && alike(w.coins_sold, v.coins_sold)
+        }
+    }
+}
+
+/// Wallet 1 buys coins of `who(50)` in the pool of `met_in_pool` for a SOL. Wallet 2 pays for it. The signature is made of this mark.
+priv fn swap_paid_by_two(mark: u8) -> Vec<u8> {
+    let (sol, coins): (Vec<u8>, Vec<u8>) = ([3], [3])
+    sol.push_u64_le(SOL)
+    coins.push_u64_le(250_000_000)
+    let out = draft(who(2), [
+        Step { program: TOKEN, accounts: [(who(72), false, true), (who(62), false, true), (who(1), true, false)], data: move sol },
+        Step { program: TOKEN, accounts: [(who(61), false, true), (who(71), false, true), (who(60), true, false), (METEORA_DAMM, false, false)], data: move coins },
+    ], who(99))
+    for i in 1..193 { out[i] = mark }
+    out
+}
+
+/// The chain of `begun` with a coin that is traded in a pool of Meteora, where wallet 1 has bought some in two blocks, twice in each. Nobody knows what
+/// wallet 2 has, so all of that is in doubt.
+priv fn bought_in_doubt() -> (Fake, Live, u64) needs { std.sys.Fs } fails { BadSeed, std.sys.IoError } {
+    let (f, l) = begun()?
+    let r = std.bytes.Reader.new(std.sys.Fs.read("fixtures/real.bin")?)
+    let programs: Vec<Vec<u8>> = []
+    for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+    f.others.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    met_in_pool(mut l.market, mut f.others, 60, who(50), 0.004, 100)
+    put_spl_vault(mut f.others, who(71), who(50), who(1), 0)
+    put_spl_vault(mut f.others, who(72), WRAPPED, who(1), 5 * SOL)
+    let place = l.market.find(who(50)) ?? NO_PLACE
+    for mark in [150u8, 152] {
+        l.bank.store.spoil(who(2))
+        for i in 0u8..2 { f.open.push(swap_paid_by_two(mark + i)); f.costs(who(2), 0); f.costs(who(2), 0); f.costs(who(2), 0) }
+        l.receive(f.shut())
+        f.serves(mut l, true)
+    }
+    (move f, move l, place)
+}
+
+/// The server has a snapshot of this slot, and somebody whom nobody knew before gets something, so that the engine hears of it.
+priv fn Fake.younger(mut f: Fake, mut l: Live, at: u64, mark: u8) {
+    f.at = at
+    f.sends(who(3), who(mark), SOL, mark, false)
+    l.receive(f.shut())
+    l.fill.open_ns = 0
+    l.fill.side_pause = 0
+    f.serves(mut l, true)
+}
+
+test "a trade that went through here in doubt is taken back when the chain says that its transaction has failed" {
+    let (f, l, place) = provide { std.sys.Host } { bought_in_doubt()? }
+    assert l.fill.at == 103 && l.fill.shaky == 4 && l.market.coins[place].traded == 5 && l.market.trades == 5
+    let sol_in = l.market.venues.pools[0].stats_24h(l.market.now).volume_usd
+    assert near(sol_in, 400.0 + 0.0004) && l.market.venues.pools[0].stats_24h(l.market.now).trades == 5
+    // One has gone through, one has failed, and of one the server does not know it yet. It has no snapshot from behind the second block.
+    f.ends = [(150, END_PASSED), (151, END_FAILED)]
+    f.younger(mut l, 102, 80)
+    assert l.fill.newest == 102 && l.market.coins[place].traded == 5 && l.fill.held + l.fill.untrue == 0
+    f.younger(mut l, 103, 81)
+    assert l.fill.newest == 103 && l.market.coins[place].traded == 5
+    f.younger(mut l, 104, 82)
+    let c: view Coin = l.market.coins[place]
+    assert c.traded == 4 && l.market.trades == 4 && l.fill.held == 1 && l.fill.untrue == 1 && l.fill.taken_back == 1
+    for t in c.trades { assert t.seal != [151; 64] }
+    let buyer = c.wallets[(c.who.get_cloned(who(1)) ?? 0).to_u64()]
+    assert buyer.buys == 3 && near(buyer.paid.to_f64(), 3.0) && near(buyer.coins_bought.to_f64(), 750.0)
+    assert near(l.market.venues.pools[0].stats_24h(l.market.now).volume_usd, 300.0 + 0.0004) && l.market.venues.pools[0].stats_24h(l.market.now).trades == 4
+    // Whoever asks for the two hears it as well.
+    assert l.market.explorer.vouched([150; 64]) && l.market.explorer.vouched([151; 64]) && !l.market.explorer.vouched([152; 64])
+    let (_, _, went) = l.market.explorer.get_sig([150; 64]) ?? (0, 0, false)
+    let (_, _, failed) = l.market.explorer.get_sig([151; 64]) ?? (0, 0, true)
+    assert went && !failed
+    let .Some(shown) = l.market.explorer.get_tx([151; 64]) else { assert false; return }
+    assert !shown.ok && shown.usd == 0.0 && shown.tokens == 0.0 && shown.kind == EXP_KIND_OTHER
+    let page = l.fill.text(0)
+    assert page.contains("\"openTxs\":2,\"openTrue\":1,\"openFalse\":1,\"takenBack\":1,\"openNever\":0")
+    // The next snapshot tells about the others.
+    f.ends = [(152, END_FAILED), (153, END_PASSED)]
+    f.younger(mut l, 105, 83)
+    assert l.market.coins[place].traded == 3 && l.fill.held == 2 && l.fill.untrue == 2 && l.fill.open.is_empty() && l.fill.asking is .None
+}
+
+test "nobody forgets such a transaction while the server is away, or when the engine has to begin again" {
+    let (f, l, place) = provide { std.sys.Host } { bought_in_doubt()? }
+    f.at = 103
+    l.fill.newest = 104
+    let .Some(first) = l.side_next() else { assert false; return }
+    assert first.seals.len() == 4 && first.seals[0] == [150; 64] && l.fill.open.is_empty()
+    // The server says nothing.
+    l.side_back(Answer { slot: 0, keys: [], accounts: [], number: first.number })
+    assert l.fill.open.len() == 1 && l.fill.asking is .None && l.side_next() is .None
+    l.fill.side_pause = 0
+    l.fill.open_ns = 0
+    let .Some(second) = l.side_next() else { assert false; return }
+    assert second.seals.len() == 4 && l.fill.open.is_empty()
+    // The engine begins again before the answer comes, and has no use for that one any more.
+    l.start_over("a test")
+    assert l.fill.open.len() == 1 && l.fill.asking is .None && l.market.coins[place].traded == 5
+    let late: Vec<u8> = [END_FAILED, END_FAILED, END_FAILED, END_FAILED]
+    l.side_back(Answer { slot: 0, keys: [], accounts: [], number: second.number, ends: move late })
+    assert l.market.coins[place].traded == 5 && l.fill.open.len() == 1
+    f.ends = [(150, END_FAILED), (151, END_FAILED), (152, END_FAILED), (153, END_FAILED)]
+    f.younger(mut l, 104, 80)
+    assert l.fill.phase == .Run && l.market.coins[place].traded == 1 && l.fill.taken_back == 4 && l.fill.open.is_empty()
+}
+
+test "whoever is asked too often about a transaction is not asked for ever" {
+    let (_, l, _) = provide { std.sys.Host } { bought_in_doubt()? }
+    for turn in 0..2 {
+        l.fill.newest = if turn == 0 { 101 + OPEN_OVER } else { 103 + OPEN_OVER }
+        l.fill.side_pause = 0
+        l.fill.open_ns = 0
+        let .Some(ask) = l.side_next() else { assert false; return }
+        let ends: Vec<u8> = []
+        for _ in ask.seals { ends.push(END_UNKNOWN) }
+        l.side_back(Answer { slot: 0, keys: [], accounts: [], number: ask.number, ends: move ends })
+        assert l.fill.never == (if turn == 0 { 0 } else { 4 }) && l.fill.open.len() == (if turn == 0 { 1 } else { 0 })
+    }
+}
+
+test "what was traded in the last minutes before the engine stopped is looked at once more, and whatever somebody has a list of" {
+    let then = fake_live()?
+    then.market.now = 1_800_000_000 - OPEN_LAST - 1
+    then.market.births(then.bank.store, [birth(who(40), who(41))])
+    let place = then.market.find(who(40)) ?? NO_PLACE
+    for n in 0u8..4 {
+        then.market.note(place, CoinDeal {
+            at: then.market.now, slot: 5, buy: true, who: .Some(who(42)), money: SOL, coins: 1_000_000, inside: 40 * SOL, imagined: 0, coins_inside: 800_000_000_000_000, seal: [n + 1; 64], origin: ORIGIN_EMPTY,
+        })
+        then.market.now += if n == 0 { 1 } else { OPEN_LAST / 2 }
+    }
+    then.market.now = 1_800_000_000
+    let l = Live.new(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([9; 16]))?
+    l.apply_scale(Scale.bare_metal())
+    assert l.load_market(then.market.snapshot())
+    l.fill_begin(1)
+    l.fill.heard = 0
+    // The first one is older than that.
+    assert l.fill.open.len() == 1 && l.fill.open[0].txs.len() == 3
+    let list = "no coin here\n${who(40).text()} 1798671732 ${page_seal([1; 64])} 1 0.64 whole=0\r\n\n${who(40).text()} nothing\n${page_seal([9; 64])}\t${who(43).text()}"
+    assert l.open_listed(std.bytes.of_str(list)) == 2
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    put_spl_mint(mut f.others, who(40), 1_000_000_000_000_000, 6)
+    f.sends(who(1), who(2), SOL, 1, false)
+    f.ends = [(1, END_FAILED), (2, END_PASSED), (3, END_FAILED), (4, END_PASSED), (9, END_FAILED)]
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    let c: view Coin = l.market.coins[l.market.find(who(40)) ?? 0]
+    assert l.fill.phase == .Run && c.traded == 2 && c.trades[0].seal == [2; 64] && c.trades[1].seal == [4; 64] && l.fill.untrue == 3 && l.fill.taken_back == 2
+}
+
+test "transactions in doubt are asked about a few at a time" {
+    let (_, l) = begun()?
+    for n in 0..600 {
+        let slot = 200 + n / 10
+        l.open_up(OpenTx { seal: [(n % 251).to_u8(); 64], slot, coins: [who(1)] })
+    }
+    // Ten in each of sixty slots: no question is about more than 32 slots, and it waits for the last of them.
+    assert l.fill.open.len() == 3 && l.fill.open[0].txs.len() == 256 && l.fill.open[0].after == 225 && l.fill.open[1].txs.len() == 256
+    l.fill.newest = 225
+    assert l.side_next() is .None
+    l.fill.newest = 226
+    let .Some(ask) = l.side_next() else { assert false; return }
+    // One question at a time.
+    assert ask.seals.len() == 256 && l.fill.open.len() == 2 && l.side_next() is .None
+    // Whatever is beyond all measure is dropped, the oldest first.
+    for n in 0..OPEN_MOST { l.open_up(OpenTx { seal: [1; 64], slot: 1_000 + n * OPEN_SLOTS, coins: [who(1)] }) }
+    assert l.fill.open.len() == OPEN_MOST && l.fill.open[0].after == 1_000 + 0
+}

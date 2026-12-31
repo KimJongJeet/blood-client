@@ -814,3 +814,46 @@ test "a graft knows who bought together while the engine was away, and what that
         assert market.coins[k].fees == all.market.coins[all.market.find(other) ?? 0].fees && market.coins[k].fees > 0 && market.coins[k].fees != std.u64.MAX
     }
 }
+
+test "what has failed on the chain is no part of a group, and what is left of one with a single wallet is none" {
+    let (l, mint, place) = launch()
+    let (all, fees) = (l.market.trades, l.market.coins[place].fees)
+    // One of the four in the bundle, and then the tip of it.
+    assert l.market.unsay(mint, seal_at(1000, 12), 5_000) == 1 && l.market.trades == all - 1 && l.market.coins[place].fees == fees - 5_000
+    let g: view CoinGroup = l.market.coins[place].groups[0]
+    assert g.kind == GROUP_BUNDLE && g.of == 3 && g.txs == 3 && g.seals.len() == 3 && g.payers.len() == 3 && g.buys.len() == 3
+    for i in 0u64..3 {
+        let n = if i < 2 { i } else { 3u64 }
+        assert g.seals[i] == seal_at(1000, 10 + n.to_u32()) && g.payers[i] == who(2 + n.to_u8()) && g.buys[i].tx.to_u64() == i
+        assert l.market.coins[place].wallets[g.buys[i].who.to_u64()].key == who(2 + n.to_u8())
+    }
+    assert near(g.coins.to_f64(), 32_000_000.0) && near(g.money.to_f64(), 1.2) && near(g.dollars.to_f64(), 120.0) && g.tips == 1 && g.tip == TIP
+    // The two others of it, and then it is gone. The one of all that bought while the coin was launched stays with a single wallet.
+    for at in [11u32, 13] { assert l.market.unsay(mint, seal_at(1000, at), 5_000) == 1 }
+    assert l.market.coins[place].groups.len() == 1 && l.market.coins[place].groups[0].kind == GROUP_SLOT && l.market.coins[place].groups[0].of == 3
+    for at in [15u32, 17] { assert l.market.unsay(mint, seal_at(1000, at), 5_000) == 1 }
+    let s: view CoinGroup = l.market.coins[place].groups[0]
+    assert s.of == 1 && s.txs == 1 && s.seals.len() == 1 && s.seals[0] == seal_at(1001, 3) && near(s.coins.to_f64(), 1_000_000.0)
+    // Nobody has heard of this one.
+    assert l.market.unsay(mint, seal_at(1000, 99), 5_000) == 0 && l.market.unsay(who(200), seal_at(1000, 10), 5_000) == 0
+    let c: view Coin = l.market.coins[place]
+    assert c.traded == 2 && c.trades.len() == 2 && c.trades[0].seal == seal_at(1000, 10) && c.trades[1].seal == seal_at(1001, 3) && c.heard == 1_800_000_001
+}
+
+test "coins that somebody has sent on or paid for in a transaction that failed have not been sent or paid for" {
+    let (l, mint, place) = launch()
+    l.begins(1010)
+    // Wallet 3 pays and signs, wallet 20 gets the coins, and what wallet 4 has goes to wallet 21.
+    l.goes(1, 1, 100, [LONB], 0, [bought(mint, LONA, 5_000_000, 100_000_000)], [gets(mint, LONA, 5_000_000)])
+    l.goes(2, 2, 100, [who(4)], 0, [sold(mint, who(4), 400_000_000_000, 40_000_000)], [has(mint, who(4), 1_000_000_000_000, 0), gets(mint, who(21), 600_000_000_000), has(mint, curve_of(mint), 900_000_000_000_000, 900_400_000_000_000)])
+    l.market.group_up()
+    let c: view Coin = l.market.coins[place]
+    let (giver, taker) = (c.who.get_cloned(who(4)) ?? 0, c.who.get_cloned(who(21)) ?? 0)
+    assert c.paid.len() == 1 && c.paid[0].payer == LONB && c.transfers.len() == 1 && c.wallets[giver.to_u64()].gave == 600_000_000_000
+    assert c.wallets[taker.to_u64()].received == 600_000_000_000 && c.wallets[giver.to_u64()].sells == 1
+    for at in 1u32..3 { assert l.market.unsay(mint, seal_at(1010, at), 5_000) == 1 }
+    let c: view Coin = l.market.coins[place]
+    assert c.paid.len() == 0 && c.transfers.len() == 0 && c.wallets[giver.to_u64()].gave == 0 && c.wallets[taker.to_u64()].received == 0
+    let w: view CoinWallet = c.wallets[giver.to_u64()]
+    assert w.sells == 0 && w.sold == 0.0 && w.got == 0.0 && w.coins_sold == 0.0 && w.buys == 1 && w.last == 1_800_000_000 && w.first == 1_800_000_000
+}

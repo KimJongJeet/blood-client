@@ -1,0 +1,370 @@
+/// Transactions in doubt whose trades stand in the books.
+///
+/// A transaction that names an account in doubt runs with what we think is in there, and what it tells is written down at once: most of it is right. But
+/// some of these have failed on the chain, and then nobody has traded anything. A minute later the state server knows how every transaction of the block
+/// has ended. So it is asked about them then, and whatever the books have from one that has failed is taken back.
+namespace svm
+
+/// How a transaction has ended, as far as the state server knows.
+pub const END_UNKNOWN: u8 = 0
+pub const END_PASSED: u8 = 1
+pub const END_FAILED: u8 = 2
+
+/// So many of them go into one question, all from so many slots, and so long it takes until the next question.
+priv const OPEN_MANY: u64 = 256
+priv const OPEN_SLOTS: u64 = 32
+priv const OPEN_NS: u64 = 100_000_000
+/// So many questions wait at the most. Beyond that the oldest one is dropped, and what it was about stays in the books.
+priv const OPEN_MOST: u64 = 4_000
+/// If the server still does not know the end of a transaction after so many slots, it never will.
+priv const OPEN_OVER: u64 = 20_000
+/// Whatever was traded within so many seconds before the engine stopped may have been in doubt, and nobody has written down what was.
+pub const OPEN_LAST: u64 = 600
+/// A list of others is no longer than that, in bytes.
+pub const OPEN_LIST_MOST: u64 = 64_000_000
+
+/// Such a transaction: its first signature, its slot, the coins whose books know of it, what it has cost, and the pools of other venues in which it has
+/// traded, with the time and how many dollars that were.
+struct OpenTx { seal: [u8; 64], slot: u64, coins: Vec<Key>, fee: u64 = 0, pools: Vec<(Key, u64, f64)> = [] }
+
+/// Some that are asked about together, once the server has a snapshot that is younger than slot `after`.
+struct OpenBatch { after: u64, txs: Vec<OpenTx> }
+
+/// The last transaction has gone through here, and nobody knows whether it did so on the chain.
+fn Live.leave_open(mut l: Live, seal: [u8; 64]) {
+    if l.fill.frozen { return }
+    let coins: Vec<Key> = []
+    let (last, i) = (l.market.notes.steps.len(), l.market.notes.deals.len())
+    while i > 0 && l.market.notes.deals[i - 1].step.to_u64() + 1 == last {
+        i -= 1
+        let mint = l.market.notes.deals[i].mint
+        if !holds(coins, mint) { coins.push(mint) }
+    }
+    for h in l.market.notes.shifts { if !holds(coins, h.mint) && l.market.find(h.mint) is .Some(_) { coins.push(h.mint) } }
+    if coins.is_empty() && l.market.notes.pools.is_empty() { return }
+    let fee = if last > 0 { l.market.notes.steps[last - 1].fee } else { 0 }
+    l.open_up(OpenTx { seal, slot: l.market.slot, coins: move coins, fee, pools: l.market.notes.pools.clone() })
+}
+
+/// Remembers a transaction until the server knows how it has ended.
+fn Live.open_up(mut l: Live, move tx: OpenTx) {
+    let last = l.fill.open.len()
+    if last > 0 {
+        let b: view OpenBatch = l.fill.open[last - 1]
+        if b.txs.len() < OPEN_MANY && b.after == tx.slot || b.txs.len() < OPEN_MANY && tx.slot > b.after && tx.slot - b.txs[0].slot < OPEN_SLOTS {
+            l.fill.open[last - 1].after = tx.slot
+            l.fill.open[last - 1].txs.push(move tx)
+            return
+        }
+    }
+    if last >= OPEN_MOST { let _ = taken(mut l.fill.open, 0) }
+    l.fill.open.push(OpenBatch { after: tx.slot, txs: [move tx] })
+}
+
+/// Whatever was traded in the last minutes before the engine stopped is looked at once more.
+fn Live.open_last(mut l: Live) {
+    let from = l.market.now - less(OPEN_LAST, l.market.now)
+    for i in 0..l.market.coins.len() {
+        let k = l.market.coins[i].trades.len()
+        while k > 0 && l.market.coins[i].trades[k - 1].at.to_u64() >= from {
+            k -= 1
+            l.open_up(OpenTx { seal: l.market.coins[i].trades[k].seal, slot: l.market.slot, coins: [l.market.coins[i].mint] })
+        }
+    }
+}
+
+/// The same for whatever stands in a list, one in each line: a coin and the signature of a transaction, and anything else somewhere between them.
+pub fn Live.open_listed(mut l: Live, list: [u8]) -> u64 {
+    let (out, from) = (0u64, 0u64)
+    let coin: Option<Key> = .None
+    let seal: Option<[u8; 64]> = .None
+    for i in 0..list.len() + 1 {
+        let ends = i == list.len() || list[i] == '\n'
+        if !ends && list[i] != ' ' && list[i] != '\t' && list[i] != '\r' { continue }
+        if coin is .None { coin = page_key(list[from..i]) }
+        if seal is .None { seal = exp_parse_seal(list[from..i]) }
+        from = i + 1
+        if !ends { continue }
+        if coin is .Some(mint) { if seal is .Some(one) { l.open_up(OpenTx { seal: one, slot: l.market.slot, coins: [mint] }); out += 1 } }
+        coin = .None
+        seal = .None
+    }
+    out
+}
+
+/// The next question about how some of them have ended, if it is time for one.
+fn Live.ask_ends(mut l: Live) -> Option<Ask> {
+    if l.fill.asking is .Some(_) || l.fill.open.len() == 0 || std.perf.now_ns() < l.fill.open_ns { return .None }
+    for i in 0..l.fill.open.len() {
+        if l.fill.open[i].after >= l.fill.newest { continue }
+        let .Some(batch) = taken(mut l.fill.open, i) else { return .None }
+        let seals: Vec<[u8; 64]> = []
+        for one in batch.txs { seals.push(one.seal) }
+        l.fill.asking = .Some(move batch)
+        l.fill.open_ns = std.perf.now_ns() + OPEN_NS
+        l.fill.side.push(Errand { number: 0, aim: .Ends, keys: [], block: 0, until: 0, coins: [] })
+        return .Some(Ask { keys: [], least: 0, seals: move seals })
+    }
+    .None
+}
+
+/// Nobody has answered it. It is asked again.
+fn Live.ends_lost(mut l: Live) { if l.fill.asking.take() is .Some(batch) { l.fill.open.push(move batch) } }
+
+/// The server has said how they have ended.
+fn Live.take_ends(mut l: Live, ends: [u8]) {
+    let .Some(batch) = l.fill.asking.take() else { return }
+    if ends.len() != batch.txs.len() {
+        l.fill.side_pause = std.perf.now_ns() + FILL_PAUSE_NS
+        l.fill.open.push(move batch)
+        return
+    }
+    let left: Vec<OpenTx> = []
+    let i: u64 = 0
+    for tx in move batch.txs {
+        let end = ends[i]
+        i += 1
+        if end == END_UNKNOWN {
+            if tx.slot + OPEN_OVER > l.fill.newest { left.push(move tx) } else { l.fill.never += 1 }
+            continue
+        }
+        l.market.explorer.settle(tx.seal, end == END_PASSED)
+        if end == END_PASSED { l.fill.held += 1; continue }
+        l.fill.untrue += 1
+        for mint in tx.coins { l.fill.taken_back += l.market.unsay(mint, tx.seal, tx.fee) }
+        for one in tx.pools { if l.market.venues.find_pool(one.0) is .Some(at) { l.market.venues.pools[at].unsay(one.1, one.2) } }
+    }
+    // With the next snapshot.
+    if left.len() > 0 { l.fill.open.push(OpenBatch { after: l.fill.newest, txs: move left }) }
+}
+
+/// For the state page: how many transactions wait for that, how many of the others had gone through on the chain and how many had failed, how many trades
+/// have been taken back for those, and of how many the server never knew.
+fn Fill.open_text(f: Fill) -> str {
+    let waiting: u64 = if f.asking is .Some(b) { b.txs.len() } else { 0 }
+    for one in f.open { waiting += one.txs.len() }
+    ",\"openTxs\":$waiting,\"openTrue\":${f.held},\"openFalse\":${f.untrue},\"takenBack\":${f.taken_back},\"openNever\":${f.never}"
+}
+
+/// The transaction has failed on the chain: whatever the books of a coin have from it is taken back. Gives how many trades that were. How many coins
+/// somebody has is put right by the second run (`twin.blood`).
+fn Market.unsay(mut m: Market, mint: Key, seal: [u8; 64], fee: u64) -> u64 {
+    let .Some(place) = m.place_of(mint) else { return 0 }
+    let out = m.coins[place].unsay(seal)
+    if out > 0 && m.coins[place].fees != std.u64.MAX { m.coins[place].fees -= less(fee, m.coins[place].fees) }
+    m.trades -= less(out, m.trades)
+    out
+}
+
+fn Coin.unsay(mut c: Coin, seal: [u8; 64]) -> u64 {
+    let (out, i) = (0u64, c.trades.len())
+    while i > 0 {
+        i -= 1
+        if !std.bytes.eq(c.trades[i].seal, seal) { continue }
+        let was = c.price_before(i)
+        let is_last = i + 1 == c.trades.len()
+        let .Some(t) = taken(mut c.trades, i) else { break }
+        out += 1
+        // Until somebody else trades it, or the chain says how it stands, the coin costs again what it did before.
+        if is_last && was > 0.0 && was != t.price && c.price.to_f32() == t.price {
+            c.price = was.to_f64()
+            if t.buy { c.inside = std.f64.max(c.inside - t.money.to_f64(), 0.0) } else { c.inside += t.money.to_f64() }
+        }
+        c.traded -= less(1, c.traded)
+        if t.who.to_u64() < c.wallets.len() { c.undo_wallet(t) }
+        c.undo_bars(t, was)
+    }
+    if out > 0 && c.trades.len() > 0 { c.heard = less(c.heard, std.num.max(c.trades[c.trades.len() - 1].at.to_u64(), c.made)) }
+    let k: u64 = 0
+    while k < c.groups.len() {
+        if !c.groups[k].lose(seal) || c.groups[k].of > 1 || c.groups[k].of > 0 && c.groups[k].kind == GROUP_SLOT && !c.groups[k].near { k += 1; continue }
+        // One wallet alone is no group.
+        let _ = taken(mut c.groups, k)
+    }
+    k = 0
+    while k < c.paid.len() { if c.paid[k].times == 1 && std.bytes.eq(c.paid[k].seal, seal) { let _ = taken(mut c.paid, k) } else { k += 1 } }
+    k = 0
+    while k < c.transfers.len() {
+        let one = c.transfers[k]
+        if one.times > 1 || !std.bytes.eq(one.seal, seal) { k += 1; continue }
+        let _ = taken(mut c.transfers, k)
+        let (from, to) = (one.from.to_u64(), one.to.to_u64())
+        if from < c.wallets.len() { if c.wallets[from].gave != std.u64.MAX { c.wallets[from].gave -= less(one.amount, c.wallets[from].gave) } }
+        if to < c.wallets.len() && to != from { c.wallets[to].received -= less(one.amount, c.wallets[to].received) }
+    }
+    out
+}
+
+/// What the coin cost before the trade at place `i`.
+priv fn Coin.price_before(c: Coin, i: u64) -> f32 {
+    let t = c.trades[i]
+    if i > 0 && c.trades[i - 1].at == t.at { return c.trades[i - 1].price }
+    let k = c.seconds.len()
+    while k > 0 && c.seconds[k - 1].at >= t.at { k -= 1; if c.seconds[k].at == t.at { return c.seconds[k].open } }
+    if i > 0 { c.trades[i - 1].price } else { t.price }
+}
+
+/// What is left of a sum without a part of it. `none`: nothing. No number stays no number.
+priv fn rest_of(sum: f32, part: f32, none: bool) -> f32 {
+    let left = sum - part
+    if left.is_nan() { left } else if none || left < 0.0 { 0.0 } else { left }
+}
+
+/// The wallet has not made this trade.
+priv fn Coin.undo_wallet(mut c: Coin, t: CoinTrade) {
+    let at = t.who.to_u64()
+    let (w, dollars) = (c.wallets[at], t.money * t.rate)
+    if t.buy {
+        w.buys -= less(1, w.buys.to_u64()).to_u32()
+        w.bought = rest_of(w.bought, dollars, w.buys == 0)
+        w.paid = rest_of(w.paid, t.money, w.buys == 0)
+        w.coins_bought = rest_of(w.coins_bought, t.coins, w.buys == 0)
+    } else {
+        w.sells -= less(1, w.sells.to_u64()).to_u32()
+        w.sold = rest_of(w.sold, dollars, w.sells == 0)
+        w.got = rest_of(w.got, t.money, w.sells == 0)
+        w.coins_sold = rest_of(w.coins_sold, t.coins, w.sells == 0)
+    }
+    if w.buys + w.sells == 0 { w.early = false }
+    if w.last == t.at {
+        w.last = 0
+        let k = c.trades.len()
+        while k > 0 { k -= 1; if c.trades[k].who == t.who { w.last = c.trades[k].at; break } }
+    }
+    if w.first == t.at {
+        // Whatever it has traded since is still in the list.
+        for one in c.trades {
+            if one.who != t.who || one.at < t.at { continue }
+            w.first = one.at
+            w.early = w.early && one.buy && one.at <= t.at + 1
+            break
+        }
+    }
+    c.wallets[at] = w
+}
+
+/// Takes a trade out of the candles. `was`: what the coin cost before it.
+priv fn Coin.undo_bars(mut c: Coin, t: CoinTrade, was: f32) {
+    let seconds = std.mem.take(mut c.seconds)
+    c.undo_in(mut seconds, 1, t, was)
+    c.seconds = move seconds
+    let minutes = std.mem.take(mut c.minutes)
+    c.undo_in(mut minutes, 60, t, was)
+    c.minutes = move minutes
+    let hours = std.mem.take(mut c.hours)
+    c.undo_in(mut hours, 3_600, t, was)
+    c.hours = move hours
+}
+
+/// The same for the candles of one width. The ones after that trade may have begun at the price that it made.
+priv fn Coin.undo_in(c: Coin, mut list: Vec<CoinBar>, wide: u32, t: CoinTrade, was: f32) {
+    let start = t.at - t.at % wide
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let b = list[i]
+        if b.at < start { break }
+        let mine = b.at == start
+        if !mine && b.open != t.price && b.high != t.price && b.low != t.price { continue }
+        if mine && t.buy {
+            b.buys -= less(1, b.buys.to_u64()).to_u32()
+            b.bought = rest_of(b.bought, t.money, b.buys == 0)
+        }
+        if mine && !t.buy {
+            b.sells -= less(1, b.sells.to_u64()).to_u32()
+            b.sold = rest_of(b.sold, t.money, b.sells == 0)
+        }
+        if !mine && b.open == t.price { b.open = was }
+        if c.span(b.at, b.at + wide, b.open) is .Some((high, low, last)) {
+            if b.close == t.price { b.close = last }
+            // Whatever the chain has put right in the meantime has its place, too.
+            if b.high == t.price { b.high = std.f32.max(high, b.close) }
+            if b.low == t.price { b.low = std.f32.min(low, b.close) }
+        }
+        if b.open > b.high { b.high = b.open }
+        if b.open < b.low { b.low = b.open }
+        list[i] = b
+        if b.buys + b.sells == 0 && b.open == b.close && b.high == b.low { let _ = taken(mut list, i) }
+    }
+}
+
+/// The highest, the lowest and the last price between `from` and `to` for one that began at `open`, if the trades or the shorter candles reach back so far.
+priv fn Coin.span(c: Coin, from: u32, to: u32, open: f32) -> Option<(f32, f32, f32)> {
+    let (high, low, last, seen) = (open, open, open, false)
+    if c.trades.len() == c.traded || c.trades.len() > 0 && c.trades[0].at < from {
+        let i = c.trades.len()
+        while i > 0 && c.trades[i - 1].at >= from {
+            i -= 1
+            let one = c.trades[i]
+            if one.at >= to { continue }
+            if !seen { last = one.price; seen = true }
+            high = std.f32.max(high, one.price)
+            low = std.f32.min(low, one.price)
+        }
+        return .Some((high, low, last))
+    }
+    for minutes in [false, true] {
+        let many = if minutes { c.minutes.len() } else { c.seconds.len() }
+        if many == 0 { continue }
+        let i = many
+        if (if minutes { c.minutes[0].at } else { c.seconds[0].at }) > from { continue }
+        while i > 0 {
+            i -= 1
+            let one = if minutes { c.minutes[i] } else { c.seconds[i] }
+            if one.at < from { break }
+            if one.at >= to { continue }
+            if !seen { last = one.close; seen = true }
+            high = std.f32.max(high, one.high)
+            low = std.f32.min(low, one.low)
+        }
+        return .Some((high, low, last))
+    }
+    .None
+}
+
+/// One of the transactions of a group has failed. Whether it was one of them, as far as it is written down.
+priv fn CoinGroup.lose(mut g: CoinGroup, seal: [u8; 64]) -> bool {
+    let tx = NO_PLACE
+    for i in 0..g.seals.len() { if std.bytes.eq(g.seals[i], seal) { tx = i; break } }
+    if tx == NO_PLACE { return false }
+    let _ = taken(mut g.seals, tx)
+    if tx < g.payers.len() { let _ = taken(mut g.payers, tx) }
+    g.txs -= less(1, g.txs.to_u64()).to_u32()
+    let gone: Vec<GroupBuy> = []
+    let k: u64 = 0
+    while k < g.buys.len() {
+        if g.buys[k].tx.to_u64() == tx {
+            if taken(mut g.buys, k) is .Some(one) { gone.push(one) }
+            continue
+        }
+        if g.buys[k].tx.to_u64() > tx { g.buys[k].tx -= 1 }
+        k += 1
+    }
+    for one in gone {
+        g.coins = rest_of(g.coins, one.coins, g.buys.len() == 0)
+        g.money = rest_of(g.money, one.money, g.buys.len() == 0)
+        g.dollars = rest_of(g.dollars, one.dollars, g.buys.len() == 0)
+        let still = for other in g.buys { if other.who == one.who { break true } } else { false }
+        if !still { g.of -= less(1, g.of.to_u64()).to_u32() }
+    }
+    if std.bytes.eq(g.tip_seal, seal) {
+        g.tips -= less(1, g.tips.to_u64()).to_u32()
+        g.tip = 0
+        g.relay = 0
+        g.tip_seal = [0; 64]
+        g.tip_payer = SYSTEM
+    }
+    true
+}
+
+/// Nobody has traded for `dollars` in this pool at that time.
+priv fn VenuePool.unsay(mut p: VenuePool, at: u64, dollars: f64) {
+    let i = p.hours.len()
+    while i > 0 {
+        i -= 1
+        if p.hours[i].at.to_u64() != at - at % 3_600 { continue }
+        p.hours[i].trades -= less(1, p.hours[i].trades.to_u64()).to_u32()
+        p.hours[i].volume_usd = rest_of(p.hours[i].volume_usd, dollars.to_f32(), p.hours[i].trades == 0)
+        return
+    }
+}

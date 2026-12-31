@@ -1972,6 +1972,13 @@ pub fn follow(
     let cold: Option<ColdFiles> = if state_path != "" { l.open_cold(state_path) } else { .None }
     defer { if move cold is .Some(files) { files.close() } }
     if fills { l.fill_begin(crew.len()) }
+    // Whatever else is thought to have failed on the chain although it stands in the books (`open.blood`).
+    if fills && std.sys.Env.var_non_empty("SVM_RECHECK") is .Some(path) {
+        match (try std.sys.Fs.read_regular_bounded(path, OPEN_LIST_MOST)) {
+            .Ok(list) => { std.sys.Stdio.eprintln("${l.open_listed(list)} transactions out of $path are looked at once more") },
+            .Err(why) => { std.sys.Stdio.eprintln("nobody can read $path: $why") },
+        }
+    }
     let saver: Option<Saver> = if state_path != "" {
         match (try Saver.of_market(state_path, ours)) {
             .Ok(s) => .Some(move s),

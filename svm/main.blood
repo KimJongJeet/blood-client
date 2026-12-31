@@ -23,7 +23,8 @@
 ///   svm live LIST HOST:PORT                    runs the live price & zero-RPC engine behind `node/pipe.blood`.
 ///                                              Env: SEND_KEY, STATE_URL, MARKET_STATE, SVM_STORE_STATE, SVM_BARE_METAL=1,
 ///                                              SVM_STORE_MAX_ACCOUNTS, SVM_STORE_MAX_BYTES, SVM_REPLAY_SLOTS,
-///                                              SVM_REPLAY_MAX_BYTES, SVM_SAVE_EVERY_SECS
+///                                              SVM_REPLAY_MAX_BYTES, SVM_SAVE_EVERY_SECS, SVM_RECHECK=FILE (transactions that
+///                                              may have failed on the chain, a coin and a signature in each line)
 ///   svm replay IN OUT ACCOUNTS BLOCKS [LAST]   closes a hole in the market file IN with what our own state server has recorded, and writes OUT
 ///                                              (`replay.blood`). ACCOUNTS: where the accounts of one slot in the hole are served, BLOCKS: where
 ///                                              the blocks are, LAST: the last slot, otherwise all up to now, or `stay`: goes on until it is

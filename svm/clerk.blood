@@ -9,8 +9,9 @@ namespace svm
 pub const DEFAULT_LOCAL_STATE_URL: str = "http://127.0.0.1:8090"
 
 /// Accounts to read, and the slot that the local state server has to have come to; 0 for whichever it is in. With `block`, a whole block instead, and with
-/// `payees` who gets the fees of the blocks from that slot on (`income.blood`). The answer carries the same `number`.
-pub struct Ask { keys: Vec<Key>, least: u64, block: u64 = 0, number: u64 = 0, payees: u64 = 0 }
+/// `payees` who gets the fees of the blocks from that slot on (`income.blood`). With `seals` how the transactions with these signatures have ended
+/// (`open.blood`). The answer carries the same `number`.
+pub struct Ask { keys: Vec<Key>, least: u64, block: u64 = 0, number: u64 = 0, payees: u64 = 0, seals: Vec<[u8; 64]> = [] }
 
 /// What an answer is worth for one account: the server does not know it, has it out of a snapshot that is not complete, or knows it exactly.
 pub const GRADE_UNKNOWN: u8 = 0
@@ -22,10 +23,10 @@ pub const GRADE_EXACT: u8 = 2
 /// `grades` says what each of them is worth; without any, all are exact. `from`: from that slot on each exact one was as it is at `slot` (0: the
 /// same as `slot`). `block`: the block that was asked for, and `frame` that block the way the node's pipe sends one, empty if the server has none.
 /// `payees`: one for each slot, none if the server does not know. `collectors`: who gets the rewards of validators at the end of an epoch, besides their
-/// vote accounts.
+/// vote accounts. `ends`: how the transactions have ended that were asked for, nothing at all if nobody has said so.
 pub struct Answer {
     slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>>, grades: Vec<u8> = [], from: u64 = 0, block: u64 = 0, frame: Vec<u8> = [], number: u64 = 0,
-    payees: Vec<Payee> = [], collectors: Vec<Key> = [],
+    payees: Vec<Payee> = [], collectors: Vec<Key> = [], ends: Vec<u8> = [],
 }
 
 /// What the answer is worth for its account number `i`.
@@ -238,6 +239,11 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
                         let _ = answers.send(move told)
                         continue
                     }
+                    if ask.seals.len() > 0 {
+                        let ends: Vec<u8> = if local_ok { fetch_ends(url, ask.seals) } else { [] }
+                        let _ = answers.send(Answer { slot: 0, keys: [], accounts: [], number: ask.number, ends: move ends })
+                        continue
+                    }
                     if ask.keys.len() == 0 {
                         let info: Option<(u64, u64, u64)> = if local_ok {
                             fetch_epoch_info(url)
@@ -380,6 +386,36 @@ priv fn fetch_payees(url: str, from: u64) -> Answer needs { http.Client } {
     let collectors: Vec<Key> = []
     for i in 0..accounts.len() { if accounts[i] is .Some(a) && read_collector(voters[i].1, a) is .Some(one) && !holds(collectors, one) { collectors.push(one) } }
     Answer { slot: 0, keys: [], accounts: [], payees: payees_of(leaders, voters, accounts), collectors: move collectors }
+}
+
+/// How the transactions with these signatures have ended.
+priv fn fetch_ends(url: str, seals: [[u8; 64]]) -> Vec<u8> needs { http.Client } {
+    let body = std.bytes.Bytes.with_capacity(160 + seals.len() * 92)
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSignatureStatuses\",\"params\":[[")
+    for i in 0..seals.len() {
+        body.push_str(if i > 0 { ",\"" } else { "\"" })
+        body.push_str(page_seal(seals[i]))
+        body.push_byte('"')
+    }
+    body.push_str("],{\"searchTransactionHistory\":true,\"includeUnverified\":true}]}")
+    read_ends_reply(ask_rpc(url, std.bytes.Bytes.into_str(move body) ?? ""), seals.len())
+}
+
+/// Decodes the reply to a `getSignatureStatuses` about so many transactions. One that is in no block, or whose end nobody can tell yet, has no `err`.
+/// Nothing at all if it is not about all of them.
+pub fn read_ends_reply(text: [u8], many: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(many)
+    try {
+        let list = std.json.Cursor.new(text).field("result")?.field("value")?
+        while list.next_elem()? is .Some(one) {
+            let end = END_UNKNOWN
+            if one.kind()? == .Object {
+                if one.get_field("err")? is .Some(why) { end = if why.kind()? == .Null { END_PASSED } else { END_FAILED } }
+            }
+            out.push(end)
+        }
+    } catch { std.json.Bad { .. } => return [] }
+    if out.len() == many { out } else { [] }
 }
 
 /// Puts together who makes the blocks and what the vote accounts of those say. `voters`: the wallet that votes, and its vote account.

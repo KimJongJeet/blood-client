@@ -69,6 +69,8 @@ pub struct Notes {
     signers: Vec<Key>
     shifts: Vec<Shift>
     burnt: Vec<(Key, u64)>
+    /// The pools of other venues in which the last one has traded, when, and how many dollars that were.
+    pools: Vec<(Key, u64, f64)> = []
     served: std.SecureMap<Key, Served>
 }
 
@@ -150,6 +152,7 @@ pub fn Market.landed(mut m: Market, t: Transaction, raw: [u8], keys: [Key], seal
     m.notes.shifts.clear()
     m.notes.burnt.clear()
     m.notes.signers.clear()
+    m.notes.pools.clear()
     if keys.len() == 0 { return }
     for i in 0..less(t.signers, keys.len()) { m.notes.signers.push(keys[i]) }
     m.notes.steps.push(Landed {

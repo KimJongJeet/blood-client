@@ -346,6 +346,23 @@ fn Explorer.vouch(mut e: Explorer, seal: [u8; 64]) {
     if e.tx_index.get_cloned(k) is .Some(i) { if i.to_u64() < e.txs.len() && std.bytes.eq(e.txs[i.to_u64()].seal, seal) { e.txs[i.to_u64()].sure = true } }
 }
 
+/// The chain says how a transaction has ended that was in doubt here. If it has failed, nothing has come of it.
+fn Explorer.settle(mut e: Explorer, seal: [u8; 64], ok: bool) {
+    let k = exp_seal_key(seal)
+    if e.sig_index.get_cloned(k) is .Some(i) { if i.to_u64() < e.sigs.len() && std.bytes.eq(e.sigs[i.to_u64()].seal, seal) { e.sigs[i.to_u64()].ok = ok } }
+    if !ok && e.tx_index.get_cloned(k) is .Some(i) {
+        let at = i.to_u64()
+        if at < e.txs.len() && std.bytes.eq(e.txs[at].seal, seal) {
+            e.txs[at].ok = false
+            e.txs[at].kind = EXP_KIND_OTHER
+            e.txs[at].sol_lamports = 0
+            e.txs[at].usd = 0.0
+            e.txs[at].tokens = 0.0
+        }
+    }
+    e.vouch(seal)
+}
+
 /// Whether what the index of signatures says of its end holds for the chain as well.
 fn Explorer.vouched(e: Explorer, seal: [u8; 64]) -> bool {
     let .Some(i) = e.sig_index.get_cloned(exp_seal_key(seal)) else { return false }

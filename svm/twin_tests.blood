@@ -12,6 +12,8 @@ struct Fake {
     payees: Vec<Payee> = [], base: u64 = 0, tips: u64 = 0,
     /// Who gets something when an epoch begins.
     collectors: Vec<Key> = [],
+    /// What the server says about how transactions have ended, by the first byte of their signatures. It has not heard of any other one.
+    ends: Vec<(u8, u8)> = [],
 }
 
 priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
@@ -125,6 +127,15 @@ fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
         f.fetched.push(ask.block)
         let there = ask.block >= f.first && ask.block <= f.last() && ask.block != f.lost
         return Answer { slot: 0, keys: [], accounts: [], block: ask.block, frame: if there { f.blocks[ask.block - f.first].clone() } else { [] }, number: ask.number }
+    }
+    if ask.seals.len() > 0 {
+        let ends: Vec<u8> = []
+        for seal in ask.seals {
+            let end = END_UNKNOWN
+            for one in f.ends { if one.0 == seal[0] { end = one.1 } }
+            ends.push(end)
+        }
+        return Answer { slot: 0, keys: [], accounts: [], number: ask.number, ends: move ends }
     }
     if ask.payees > 0 {
         let payees: Vec<Payee> = []
