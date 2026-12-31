@@ -31,7 +31,7 @@ A test in the same folder. Tests of the node stand beside the code in `*_tests.b
 | `amm/` | `npm run amm test`, `npm run amm check`, `npm run amm lint` |
 | `web/` | `npm --prefix web test`, `npm --prefix web run build` |
 
-The [README](README.md#tests) has the tests of the other folders. Of Firedancer's vectors for the loader 186 do not agree yet, so `official.mjs` still ends with an error. With your change there should be no more of them.
+The [README](README.md#tests) has the tests of the other folders. All 9,531 of Firedancer's vectors for system calls and for the loader agree, and `official.mjs` ends with an error as soon as one does not.
 
 The formulas of the AMM exist twice, in `amm/curve.blood` and in `web/src/lib/curve.ts`. Change both. If you touch something that the docs on the site quote, `node web/src/lib/docs/check.mjs` tells you.
 
