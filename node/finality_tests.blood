@@ -2,7 +2,7 @@ namespace bloodclient
 
 priv const MAINNET_SHREDS: u16 = 50093
 
-/// The last markers of four blocks of 30 December, as the leaders wrote them.
+/// The last markers of four blocks of 31 December, as the leaders wrote them.
 priv fn footers() -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let out: Vec<(u64, Vec<u8>)> = []
     for line in std.sys.Fs.read_text("fixtures/footers.hex")?.trim().split("\n") {
