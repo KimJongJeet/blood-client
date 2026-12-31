@@ -8,6 +8,9 @@
 /// it begins, the one in which it ends, what the coin cost then, and how much money its pool had. The last two are 0 if nobody can say. A line with nothing
 /// but a coin says that its wallets are not those of the chain, and nobody knows when that began. One that begins with `#` says nothing.
 ///
+/// A line can also take something out: a coin, the signature of a transaction, and `failed`. The engine had thought that this one had gone through, and on the
+/// chain it has not. Its trades leave the books (`untrade.blood`). That says nothing about whether the coin is whole.
+///
 /// Of all these coins nobody knows any more who has some, so they are not whole, unless somebody has held the wallets against the chain since and found them
 /// right: then `held` stands behind the hole, and only what was traded in it is not known. If another line says something else about the same coin, that
 /// counts. Holes that touch become one, and of too many the shortest leaves. Coins come in from the folder for it. One that the market does not have is left
@@ -15,7 +18,7 @@
 ///
 /// MARKET is the file of an engine that has been stopped, in its place beside `market.cold`. It is only read, and so is that folder. OUT must not be there
 /// yet and has to lie beside the same folder, for it goes on naming those files. No file is written unless an engine can read it, and unless it has every
-/// coin of MARKET at the same place, bit for bit but for the holes.
+/// coin of MARKET at the same place, bit for bit but for the holes and for what has failed.
 namespace svm
 
 /// A list of that many bytes has a hole for each of a million coins.
@@ -24,13 +27,14 @@ priv const HOLES_LIST_MOST: u64 = 100_000_000
 priv const HOLES_NAMES: u64 = 10
 
 /// A stretch of time in which a coin was traded without us. `None`: somebody has some of it of whom we do not know, or has none any more. `held`: its wallets
-/// are those of the chain all the same.
+/// are those of the chain all the same. `failed`: there is no hole, but this transaction has not gone through.
 @derive(Copy)
-pub struct ToldHole { mint: Key, hole: Option<CoinHole>, held: bool = false }
+pub struct ToldHole { mint: Key, hole: Option<CoinHole>, held: bool = false, failed: Option<[u8; 64]> = .None }
 
 /// What has come of a list: how many holes went into how many coins, how many of those came from the disk and how many were called whole before and are now,
-/// and how many lines are about coins that the market does not have.
-pub struct HolesTold { holes: u64 = 0, coins: Vec<Key> = [], woken: u64 = 0, whole: u64 = 0, still: u64 = 0, absent: u64 = 0 }
+/// and how many lines are about coins that the market does not have. How many trades have left because they had failed, and how many transactions that should
+/// have made some are in no list.
+pub struct HolesTold { holes: u64 = 0, coins: Vec<Key> = [], woken: u64 = 0, whole: u64 = 0, still: u64 = 0, absent: u64 = 0, failed: u64 = 0, unseen: u64 = 0 }
 
 /// The holes in a list.
 pub fn read_holes(text: [u8]) -> Vec<ToldHole> fails { NoGraft } {
@@ -51,6 +55,9 @@ priv fn hole_told(line: [u8]) -> Option<ToldHole> {
     let words: Vec<Vec<u8>> = [[]]
     for b in line { if b == ' ' { words.push([]) } else { words[words.len() - 1].push(b) } }
     if words.len() == 1 { return .Some(ToldHole { mint: page_key(words[0])?, hole: .None }) }
+    if words.len() == 3 && words[2] == std.bytes.of_str("failed") {
+        return .Some(ToldHole { mint: page_key(words[0])?, hole: .None, held: true, failed: .Some(exp_parse_seal(words[1])?) })
+    }
     let held = words.len() == 6 && words[5] == std.bytes.of_str("held")
     if words.len() != 5 && !held { return .None }
     let (from, to) = (page_number(words[1])?, page_number(words[2])?)
@@ -95,18 +102,36 @@ pub fn Market.tell_holes(mut m: Market, list: [ToldHole]) -> HolesTold {
             if woken { out.woken += 1 }
             if m.coins[place].whole { out.whole += 1 }
         }
+        if one.failed is .Some(_) { continue }
         let held = m.coins[place].whole && one.held
         if one.hole is .Some(hole) { m.coins[place].add_hole(hole); out.holes += 1 }
         m.coins[place].whole = held
     }
-    for mint in out.coins { if m.coins[m.find(mint) ?? continue].whole { out.still += 1 } }
+    for mint in out.coins {
+        let place = m.find(mint) ?? continue
+        let seals = failed_ones(list, mint)
+        for one in seals {
+            let seen = false
+            for t in m.coins[place].trades { if t.seal == one { seen = true } }
+            if !seen { out.unseen += 1 }
+        }
+        out.failed += m.untrade(place, seals)
+        if m.coins[place].whole { out.still += 1 }
+    }
+    out
+}
+
+/// The transactions about this coin that have failed.
+priv fn failed_ones(list: [ToldHole], mint: Key) -> Vec<[u8; 64]> {
+    let out: Vec<[u8; 64]> = []
+    for one in list { if one.mint == mint { if one.failed is .Some(seal) { out.push(seal) } } }
     out
 }
 
 /// Fails unless `now` is the market `was` with holes in those coins, of which only those are still whole that every line of the list calls `held`: every coin
-/// at its place, bit for bit but for that, and behind those what has come from the disk.
-priv fn holes_check(mut was: Market, now: Market, told: [Key], list: [ToldHole]) fails { NoGraft } {
-    if was.since != now.since || was.now != now.now || was.slot != now.slot || was.sol_at != now.sol_at || was.made != now.made || was.trades != now.trades { fail NoGraft { why: "the new market is another one" } }
+/// at its place, bit for bit but for that and for the `failed` trades, and behind those what has come from the disk.
+priv fn holes_check(mut was: Market, now: Market, told: [Key], list: [ToldHole], failed: u64) fails { NoGraft } {
+    if was.since != now.since || was.now != now.now || was.slot != now.slot || was.sol_at != now.sol_at || was.made != now.made || was.trades != now.trades + failed { fail NoGraft { why: "the new market is another one" } }
     if was.makers.len() != now.makers.len() || was.venues.pools.len() != now.venues.pools.len() || was.funders.ring.len() != now.funders.ring.len() || was.cold.files.len() != now.cold.files.len() {
         fail NoGraft { why: "the new market has not everything that the old one has" }
     }
@@ -118,6 +143,7 @@ priv fn holes_check(mut was: Market, now: Market, told: [Key], list: [ToldHole])
         if holed.contains(was.coins[i].mint) {
             was.coins[i].holes = now.coins[i].holes.clone()
             if !(holed.get(was.coins[i].mint) ?? false) { was.coins[i].whole = false }
+            let _ = was.untrade(i, failed_ones(list, was.coins[i].mint))
         }
         let (a, b): (view Coin, view Coin) = (was.coins[i], now.coins[i])
         if a.known_at != b.known_at || a.known_slot != b.known_slot || cold_bytes(a, keeps) != cold_bytes(b, keeps) { fail NoGraft { why: "${a.mint.text()} has changed" } }
@@ -130,7 +156,7 @@ priv fn holes_check(mut was: Market, now: Market, told: [Key], list: [ToldHole])
 
 /// What the log hears about it.
 pub fn HolesTold.report(h: HolesTold, m: Market) -> str {
-    let out = "holes: ${h.holes} went into ${h.coins.len()} coins, ${h.woken} of them from the disk. ${h.whole} of them were called whole, and ${h.still} still are. ${h.absent} lines are about coins that are not here\n"
+    let out = "holes: ${h.holes} went into ${h.coins.len()} coins, ${h.woken} of them from the disk. ${h.whole} of them were called whole, and ${h.still} still are. ${h.failed} trades that have failed on the chain left them, and ${h.unseen} more such transactions are in no list. ${h.absent} lines are about coins that are not here\n"
     let order: Vec<(u64, Key)> = Vec.with_capacity(h.coins.len())
     for mint in h.coins { if m.find(mint) is .Some(place) { order.push((m.coins[place].wallets.len(), mint)) } }
     order.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
@@ -166,7 +192,7 @@ fn holes_files(from: str, to: str, list: str, scale: Scale) needs { std.sys.Fs, 
     let key = graft_secret()?
     let was = file_mark(from)?
     let bytes: Vec<u8> = []
-    let coins: Vec<Key> = []
+    let (coins, failed): (Vec<Key>, u64) = ([], 0)
     {
         let m = graft_read(from, key, scale)?
         let notes: Vec<str> = []
@@ -177,12 +203,13 @@ fn holes_files(from: str, to: str, list: str, scale: Scale) needs { std.sys.Fs, 
         let done = m.tell_holes(told)
         if m.cold.lost > 0 { fail NoGraft { why: "${m.cold.lost} coins in the folder cannot be read" } }
         std.sys.Stdio.eprintln(done.report(m))
+        failed = done.failed
         coins = move done.coins
         bytes = m.snapshot()
     }
     let back = Market.restore_with(bytes, key, scale) ?? fail NoGraft { why: "no engine could read what has come out" }
     let before = graft_read(from, key, scale)?
-    holes_check(mut before, back, coins, told)?
+    holes_check(mut before, back, coins, told, failed)?
     std.sys.Stdio.eprintln("holes: held against $from after ${graft_ms(start)} ms")
     graft_put(to, bytes, from, was)?
     std.sys.Stdio.eprintln("holes: $to has ${bytes.len()} bytes, written after ${graft_ms(start)} ms")

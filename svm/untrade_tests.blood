@@ -1,0 +1,90 @@
+namespace svm
+
+// Trades that have never happened. The story is the one of `graft_tests.blood`: one engine hears it as it was, the other one hears some more now and then that
+// have failed on the chain. Once these are taken out the two have to say the same.
+
+/// How the curve of the first coin stands after second `at`.
+priv fn lie_curve(tale: [TaleStep], at: u64) -> (u64, u64) {
+    let out = (30_000_000_000u64, 1_073_000_000_000_000u64)
+    for s in tale { if s.at <= at && s.coin == 0 && s.other == NO_PLACE { out = (s.inside, s.coins_inside) } }
+    out
+}
+
+/// The engine thinks that `who` has traded the first coin, and nobody has. What lies in the accounts it has read again since.
+priv fn lie(mut l: Live, tale: [TaleStep], at: u64, who: Key, buy: bool, coins: u64, number: u8) -> [u8; 64] {
+    let (mint, money, seal) = (tale_coin(0), 750_000_000u64, [number; 64])
+    let (inside, rest) = lie_curve(tale, at)
+    tale_clock(mut l, at)
+    let place = l.market.find(mint) ?? 0
+    let had = if l.market.coins[place].who.get_cloned(who) is .Some(i) { l.market.coins[place].wallets[i.to_u64()].amount } else { 0 }
+    let has = if buy { had + coins } else { had - less(coins, had) }
+    let (then, there) = if buy { (inside + money, rest - coins) } else { (inside - money, rest + coins) }
+    l.market.hold([
+        Holding { account: tale_purse(who), mint, owner: who, before: had, after: has },
+        Holding { account: tale_purse(curve_of(mint)), mint, owner: curve_of(mint), before: rest, after: there },
+    ])
+    l.market.hear(l.bank.store, [deal_told(mint, who, buy, money, coins, then, there, 0, SYSTEM, (0, 0))], seal)
+    l.market.hold([
+        Holding { account: tale_purse(who), mint, owner: who, before: has, after: had },
+        Holding { account: tale_purse(curve_of(mint)), mint, owner: curve_of(mint), before: there, after: rest },
+    ])
+    seal
+}
+
+test "trades that have failed leave the books as if nobody had ever thought of them" {
+    let story = tale()
+    let (good, bad) = (calm_live(), calm_live())
+    let seals: Vec<[u8; 64]> = []
+    for at in 0u64..4_100 {
+        tale_hear(mut good, story, at, at + 1)
+        tale_hear(mut bad, story, at, at + 1)
+        // Now and then, in a second in which somebody has traded and in one in which nobody has, one of those who trade anyway.
+        if at < 200 || at > 3_900 || at % 131 > 1 { continue }
+        let place = bad.market.find(tale_coin(0)) ?? 0
+        let last = bad.market.coins[place].trades.len() - 1
+        let who = bad.market.coins[place].trades[last - at % 5].who.to_u64()
+        let (key, has) = (bad.market.coins[place].wallets[who].key, bad.market.coins[place].wallets[who].amount)
+        let buy = seals.len() % 3 != 0 || has < 2_048_000_000
+        seals.push(lie(mut bad, story, at, key, buy, 2_048_000_000, (seals.len() + 1).to_u8()))
+    }
+    assert seals.len() > 40
+    let place = bad.market.find(tale_coin(0)) ?? 0
+    assert tale_differs(bad.market, good.market, tale_coin(0)) != "" && bad.market.trades == good.market.trades + seals.len()
+    assert bad.market.untrade(place, seals) == seals.len()
+    // How much money was in the pool at the end of an old candle nobody can say.
+    let is: view Coin = good.market.coins[good.market.find(tale_coin(0)) ?? 0]
+    let (seconds, minutes, hours) = (bad.market.coins[place].seconds.clone(), bad.market.coins[place].minutes.clone(), bad.market.coins[place].hours.clone())
+    for i in 0..less(seconds.len(), is.seconds.len()) { seconds[i].pool = is.seconds[i].pool }
+    for i in 0..less(minutes.len(), is.minutes.len()) { minutes[i].pool = is.minutes[i].pool }
+    for i in 0..less(hours.len(), is.hours.len()) { hours[i].pool = is.hours[i].pool }
+    bad.market.coins[place].seconds = move seconds
+    bad.market.coins[place].minutes = move minutes
+    bad.market.coins[place].hours = move hours
+    for n in 0u64..4 { assert "$n ${tale_differs(bad.market, good.market, tale_coin(n))}" == "$n " }
+    assert bad.market.trades == good.market.trades
+    // There is nothing more to take out.
+    assert bad.market.untrade(place, seals) == 0
+}
+
+test "whoever has only traded what failed has bought and sold nothing, and what he has is what lies in his account" {
+    let story = tale()
+    let l = calm_live()
+    tale_hear(mut l, story, 0, 900)
+    let place = l.market.find(tale_coin(0)) ?? 0
+    let (traded, heard) = (l.market.coins[place].traded, l.market.coins[place].heard)
+    let nobody = who(77)
+    let seals = [lie(mut l, story, 900, nobody, true, 2_048_000_000, 7), lie(mut l, story, 901, nobody, true, 1_024_000_000, 8), lie(mut l, story, 902, nobody, false, 3_072_000_000, 9)]
+    let at = (l.market.coins[place].who.get_cloned(nobody) ?? 0).to_u64()
+    assert l.market.coins[place].wallets[at].buys == 2 && l.market.coins[place].wallets[at].sells == 1
+    l.market.coins[place].wallets[at].amount = 12_345
+    // One of the three has gone through.
+    assert l.market.untrade(place, [seals[1], seals[2]]) == 2
+    let w = l.market.coins[place].wallets[at]
+    assert w.buys == 1 && w.sells == 0 && w.amount == 12_345 && w.coins_bought == 2_048.0f32 && w.coins_sold == 0.0f32 && w.paid == 0.75f32 && w.got == 0.0f32
+    assert l.market.untrade(place, seals) == 1
+    let w = l.market.coins[place].wallets[at]
+    assert w.buys == 0 && w.sells == 0 && w.amount == 12_345 && w.bought == 0.0f32 && w.sold == 0.0f32 && w.paid == 0.0f32 && w.last == 0 && !w.early
+    let c: view Coin = l.market.coins[place]
+    assert c.traded == traded && c.heard == heard
+    assert c.minutes[c.minutes.len() - 1].at.to_u64() < TALE_ZERO + 900 && c.seconds[c.seconds.len() - 1].at.to_u64() < TALE_ZERO + 900
+}

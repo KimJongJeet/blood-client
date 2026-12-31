@@ -132,7 +132,7 @@ test "the new market is held against the old one, and any other difference is to
         if wrong == 4 { now.coins[1].whole = true }
         if wrong == 5 { now.trades += 1 }
         if wrong == 6 { now.coins.truncate(2) }
-        let says = try { holes_check(mut before, now, done.coins, [hole])?; "" } catch { NoGraft { why } => why }
+        let says = try { holes_check(mut before, now, done.coins, [hole], 0)?; "" } catch { NoGraft { why } => why }
         assert if wrong == 0 { says == "" } else if wrong == 4 { says.contains("has changed") || says.contains("still called whole") } else if wrong == 5 { says.contains("another one") } else if wrong == 6 { says.contains("has 2 coins") } else { says.contains("has changed") }
     }
 }
@@ -162,7 +162,31 @@ test "a coin whose wallets somebody has held against the chain keeps them, and o
         if wrong == 1 { now.coins[0].whole = false }
         if wrong == 2 { now.coins[1].whole = true }
         if wrong == 3 { now.coins[2].whole = true }
-        let says = try { holes_check(mut before, now, done.coins, list)?; "" } catch { NoGraft { why } => why }
+        let says = try { holes_check(mut before, now, done.coins, list, 0)?; "" } catch { NoGraft { why } => why }
         assert if wrong == 0 { says == "" } else { says.contains("has changed") }
     }
+}
+
+test "a line can say of a transaction that it has failed, and then its trades leave the coin and nothing else changes" {
+    let story = tale()
+    let l = calm_live()
+    tale_hear(mut l, story, 0, 1_200)
+    let place = l.market.find(tale_coin(0)) ?? 0
+    let seal = l.market.coins[place].trades[20].seal
+    let text = rpc_base58(seal)
+    let mint = tale_coin(0).text()
+    let list = read_holes(std.bytes.of_str("$mint $text failed\n$mint ${rpc_base58([9u8; 64])} failed\n"))?
+    assert list.len() == 2 && list[0].failed == .Some(seal) && list[0].hole is .None
+    for wrong in ["$mint $text", "$mint failed", "$mint $text fail", "$mint x$text failed", "$text $mint failed"] { assert list_says(wrong) == "line 1 of the list is no hole" }
+
+    let (was, now) = (tale_again(l.market), tale_again(l.market))
+    let done = now.tell_holes(list)
+    assert done.failed == 1 && done.unseen == 1 && done.holes == 0 && done.whole == 1 && done.still == 1 && done.coins.len() == 1
+    assert now.trades + 1 == was.trades && now.coins[place].traded + 1 == was.coins[place].traded && now.coins[place].holes.len() == 0
+    for t in now.coins[place].trades { assert t.seal != seal }
+    holes_check(mut was, now, done.coins, list, 1)?
+    // One more thing that has changed is noticed.
+    let other = tale_again(l.market)
+    now.coins[place].wallets[3].sells += 1
+    assert (try { holes_check(mut other, now, done.coins, list, 1)?; "" } catch { NoGraft { why } => why }).contains("has changed")
 }

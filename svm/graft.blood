@@ -493,7 +493,7 @@ priv fn graft_amount(amount: u64, s: GraftSum, came: u64, went: u64, small: f64)
 priv fn graft_less(all: f32, part: f64) -> f32 { if all.is_finite() { std.f64.max(all.to_f64() - part, 0.0).to_f32() } else { all } }
 
 /// The books of a wallet before it did `s`.
-priv fn CoinWallet.without(w: CoinWallet, s: GraftSum, small: f64) -> CoinWallet {
+fn CoinWallet.without(w: CoinWallet, s: GraftSum, small: f64) -> CoinWallet {
     if s.buys + s.sells == 0 { return w }
     let out = w
     out.buys = (w.buys.to_u64() - less(w.buys.to_u64(), s.buys.to_u64())).to_u32()

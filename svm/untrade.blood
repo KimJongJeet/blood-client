@@ -1,0 +1,96 @@
+/// Takes trades out of the books that have never happened. The engine had run a transaction and thought that it had gone through, and the chain says that it has
+/// failed. Until somebody takes it out it is in the list of trades, in the candles, and in what its wallet has bought, sold, paid and got.
+///
+/// How much a wallet has stays as it is: that is what lies in its accounts, and those have been put right as soon as the engine has read them again. What the
+/// books do not tell any more stays too: the money in the pool and the number of holders at the end of an old candle, and what `groups.blood` has written down.
+namespace svm
+
+/// Takes out every trade of the coin at `place` that one of these transactions has made. Gives back how many those were.
+pub fn Market.untrade(mut m: Market, place: u64, seals: [[u8; 64]]) -> u64 {
+    let (gone, left): (Vec<CoinTrade>, Vec<CoinTrade>) = ([], [])
+    for t in m.coins[place].trades { if seals_have(seals, t.seal) { gone.push(t) } else { left.push(t) } }
+    let many = gone.len()
+    if many == 0 { return 0 }
+    let small = m.coins[place].small
+    let sums = graft_sums(gone, m.coins[place].wallets.len(), 0)
+    for i in 0..sums.len() {
+        if sums[i].buys + sums[i].sells == 0 { continue }
+        let was = m.coins[place].wallets[i]
+        let now = was.without(sums[i], small)
+        now.amount = was.amount
+        let (first, last) = (0u32, 0u32)
+        for t in left { if t.who.to_u64() == i { if first == 0 { first = t.at }; last = t.at } }
+        if last > 0 || now.buys + now.sells == 0 { now.last = last }
+        for t in gone { if t.who.to_u64() == i && t.at == was.first && first != t.at { now.early = false; if first > t.at { now.first = first } } }
+        m.coins[place].wallets[i] = now
+    }
+    let (seconds, minutes, hours) = (m.coins[place].seconds.clone(), m.coins[place].minutes.clone(), m.coins[place].hours.clone())
+    let fine = bars_without(seconds, gone, left, 1, [], std.u64.MAX)
+    let joined = bars_without(minutes, gone, [], 60, fine, graft_begin(seconds, minutes, 60))
+    m.coins[place].hours = bars_without(hours, gone, [], 3_600, joined, graft_begin(minutes, hours, 3_600))
+    m.coins[place].minutes = move joined
+    m.coins[place].seconds = move fine
+    if left.len() > 0 && m.coins[place].heard == gone[many - 1].at.to_u64() { m.coins[place].heard = left[left.len() - 1].at.to_u64() }
+    m.coins[place].trades = move left
+    m.coins[place].traded -= less(many, m.coins[place].traded)
+    m.trades -= less(many, m.trades)
+    many
+}
+
+priv fn seals_have(seals: [[u8; 64]], seal: [u8; 64]) -> bool {
+    for one in seals { if one == seal { return true } }
+    false
+}
+
+/// Bars of so many seconds without the trades in `gone`. What a single second looked like says the list of those that are `left`, and what a longer time did say
+/// the narrower bars in `fine`, which are all there from second `fine_from` on. Before that only the sums can be put right.
+priv fn bars_without(bars: [CoinBar], gone: [CoinTrade], left: [CoinTrade], wide: u64, fine: [CoinBar], fine_from: u64) -> Vec<CoinBar> {
+    let out: Vec<CoinBar> = Vec.with_capacity(bars.len())
+    let k: u64 = 0
+    // The price at which the bar before was over, and the one at which it was in truth. The next one begins there.
+    let (thought, truth) = (0.0f32, 0.0f32)
+    for bar in bars {
+        let (from, to) = (bar.at.to_u64(), bar.at.to_u64() + wide)
+        let one = bar
+        let (bought, sold, less_now) = (bar.bought.to_f64(), bar.sold.to_f64(), false)
+        while k < gone.len() && gone[k].at.to_u64() < to {
+            let t = gone[k]
+            k += 1
+            if t.at.to_u64() < from { continue }
+            less_now = true
+            if t.buy { bought -= t.money.to_f64(); if one.buys > 0 { one.buys -= 1 } } else { sold -= t.money.to_f64(); if one.sells > 0 { one.sells -= 1 } }
+        }
+        if less_now {
+            one.bought = if one.buys == 0 { 0.0 } else { std.f64.max(bought, 0.0).to_f32() }
+            one.sold = if one.sells == 0 { 0.0 } else { std.f64.max(sold, 0.0).to_f32() }
+        }
+        let begins = thought != truth && bar.open.to_bits() == thought.to_bits()
+        if begins { one.open = truth }
+        if one.buys + one.sells == 0 && less_now {
+            thought = bar.close
+            truth = one.open
+            continue
+        }
+        if less_now || begins {
+            if wide > 1 {
+                if fine_from <= from {
+                    if graft_sum(fine, from, to) is .Some(sum) { one.open = sum.open; one.high = sum.high; one.low = sum.low; one.close = sum.close }
+                }
+            } else {
+                let (many, high, low, close) = (0u32, one.open, one.open, one.open)
+                for t in left {
+                    if t.at != bar.at { continue }
+                    many += 1
+                    close = t.price
+                    if t.price > high { high = t.price }
+                    if t.price < low { low = t.price }
+                }
+                if many == one.buys + one.sells { one.high = high; one.low = low; one.close = close }
+            }
+        }
+        thought = bar.close
+        truth = one.close
+        out.push(one)
+    }
+    out
+}

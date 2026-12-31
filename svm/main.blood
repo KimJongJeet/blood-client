@@ -31,7 +31,8 @@
 ///                                              asked to stop
 ///   svm graft LIVE DONOR OUT BASE              puts into the market file LIVE what DONOR knows better, and writes OUT. BASE: the market out of which
 ///                                              both have come (`graft.blood`)
-///   svm holes MARKET OUT LIST                  writes the holes of a list into the coins of a market file, and writes OUT (`holes.blood`)
+///   svm holes MARKET OUT LIST                  writes the holes of a list into the coins of a market file, takes out what has failed, and writes OUT
+///                                              (`holes.blood`)
 namespace svm
 
 pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
