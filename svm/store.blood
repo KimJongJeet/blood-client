@@ -723,6 +723,12 @@ pub fn read_account(mut r: std.bytes.Reader) -> Option<(Key, Account)> {
     .Some((key, Account { owner, lamports, data: move data, executable }))
 }
 
+/// What was sent to the incinerator is gone at the end of the block.
+pub fn Store.burn(mut s: Store) {
+    let place = s.place(INCINERATOR)
+    if place != NO_PLACE && s.kept[place].account.lamports > 0 { s.empty(place) }
+}
+
 /// Leaves nothing in an account, but remembers that it is empty.
 pub fn Store.empty(mut s: Store, place: u64) {
     if s.track_lthash && s.kept[place].account.lamports > 0 {

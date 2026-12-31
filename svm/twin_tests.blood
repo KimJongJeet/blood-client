@@ -982,6 +982,16 @@ test "whoever was forgotten is not taken for what he was before the blocks that 
     assert l.bank.store.balance(who(3)) == f.has(112, who(3))
 }
 
+test "what is sent to the incinerator is gone at the end of the block" {
+    let (f, l) = begun()?
+    for i in 0u8..2 {
+        f.sends(who(1), INCINERATOR, 1, 60 + i, false)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+        assert l.fill.failed == 0 && l.bank.store.sure(INCINERATOR) && l.bank.store.balance(INCINERATOR) == 0
+    }
+}
+
 test "whom the store has forgotten nobody compares with the snapshot" {
     let (f, l) = hundred()?
     f.at += 1

@@ -1142,7 +1142,7 @@ priv fn Live.finish_block(
     parallel_waves: u64,
     mode_override: Option<str>,
 ) {
-    if l.fill.on() { l.pay_maker() }
+    if l.fill.on() { l.pay_maker(); l.bank.store.burn() }
     l.bank.leave_block_slot(l.last_made_ns)
     l.results.end(last, l.unproven())
     l.bank.tracker.last_block_had_gap = gap
