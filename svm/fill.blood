@@ -833,12 +833,13 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         // The blocks that name it do not wait for the same word again and again.
         if grade != GRADE_EXACT { l.fill.absent.insert(one, from) }
         if grade == GRADE_UNKNOWN { if known { l.bank.store.sick.push(one) }; continue }
-        // No transaction may have written to it between `from` and now.
+        // No transaction may have written to it between `from` and now. If `from` is the last block that ran, that is certain. So it is with whatever was asked
+        // for when a start goes over to a younger snapshot, though the block that it was asked for need not run any more.
         let voted = (l.fill.voters.get_cloned(one) ?? 0) > from
         let still = if known {
             l.bank.store.touched(one) <= from && from <= l.fill.at
         } else {
-            from < errand.until && (side || l.fill.at < errand.until) && from >= std.num.max(l.fill.base, l.bank.store.swept)
+            (from == l.fill.at || from < errand.until && (side || l.fill.at < errand.until)) && from >= std.num.max(l.fill.base, l.bank.store.swept)
         }
         // What a validator has voted changes its vote account, and not every vote is a transaction.
         let votes = if answer.accounts[i] is .Some(a) { a.owner == VOTE } else { false }

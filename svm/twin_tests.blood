@@ -469,6 +469,36 @@ test "programs see what every block since the snapshot names as its bank hash, a
     for slot in 99u64..102 { assert slot_hashes_get(hashes, slot) == .Some(told_by(slot)) }
 }
 
+test "whatever a start has asked for counts as a younger snapshot says that it goes over to meanwhile" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL)])
+    let l = fake_live()?
+    // The first block and the last one name wallets 3 and 4, and the question about them is still under way when the server has a younger snapshot.
+    f.sends(who(3), who(4), SOL, 1, false)
+    l.receive(f.shut())
+    f.sends(who(1), who(2), SOL, 2, false)
+    l.receive(f.shut())
+    f.sends(who(3), who(4), SOL, 3, false)
+    l.receive(f.shut())
+    let held: Option<Ask> = .None
+    for _ in 0..50 {
+        l.fill_turn()
+        while l.fill_next() is .Some((_, ask)) { if held is .None && holds(ask.keys, who(3)) { held = .Some(move ask) } else { l.fill_back(f.answers(move ask)) } }
+        if held is .Some(_) { break }
+    }
+    let .Some(late) = move held else { assert false; return }
+    assert l.fill.phase == .Read && l.fill.base == 100
+    f.at = 102
+    l.fill.first = l.errand(.Start, [who(8)], 0, NO_PLACE)
+    let .Some((_, ask)) = l.fill_next() else { assert false; return }
+    l.fill_back(f.answers(move ask))
+    l.fill_turn()
+    assert l.fill.phase == .Read && l.fill.base == 102 && !l.bank.store.knows(who(3))
+    l.fill_back(f.answers(move late))
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && l.fill.fine == 1 && l.fill.shaky == 0
+    for one in [who(3), who(4)] { assert l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(103, one) }
+}
+
 test "what the server said before it went over to a younger snapshot is asked for once more" {
     let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
     // Two questions about what has to be there before anything runs. Wallet 2 is in the second one.
