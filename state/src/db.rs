@@ -152,6 +152,9 @@ const META_EXACT: &[u8] = b"exact_state";
 const META_EXACT_LOST: &[u8] = b"exact_lost";
 /// Accounts that have changed without a word of the blocks, one after the other.
 const META_UNTOLD: &[u8] = b"untold_accounts";
+/// Accounts that an older version has closed because a layer was silent about them, one after the other. If the row is
+/// there, they have been looked for.
+const META_SILENCED: &[u8] = b"closed_by_silence";
 /// Rows in `dirty_slots` with the accounts that the newest layer has listed: this byte, base, slot, part.
 const LAYER_KEYS: u8 = 0xff;
 /// In the part number of such a row: the accounts were not there at the slot of the row, see `ExactState::opened`.
@@ -5656,11 +5659,11 @@ impl StateDb {
             }
         }
         as_before.iter().for_each(|key| layer.leave_out(key));
-        // For no other base will anybody ask.
+        // For no other base will anybody ask, and what is closed stays so if a layer is silent about it.
         let bases = left.iter().map(|own| own.base).chain([last.base, layer.base]);
         let oldest = bases.min().unwrap_or(0);
         let mut noted = self.exact.opened.lock();
-        noted.retain(|_, before| *before >= oldest);
+        noted.retain(|key, before| *before >= oldest && layer.find(key).is_none_or(|a| a.lamports > 0));
         noted.extend(opened.into_iter().map(|key| (key, old.slot)));
         Ok(as_before.len())
     }
@@ -5703,8 +5706,55 @@ impl StateDb {
     }
 
     fn untold(&self) -> Result<HashSet<Key>> {
-        let row = self.db.get_cf(&self.cf(CF_META)?, META_UNTOLD)?.unwrap_or_default();
+        self.noted_keys(META_UNTOLD)
+    }
+
+    fn noted_keys(&self, name: &[u8]) -> Result<HashSet<Key>> {
+        let row = self.db.get_cf(&self.cf(CF_META)?, name)?.unwrap_or_default();
         Ok(row.chunks_exact(32).map(|key| Key::try_from(key).unwrap()).collect())
+    }
+
+    /// Accounts that an older version has closed by the silence of a layer, and of which we do not know yet what they are.
+    /// The lists did without them all the time, so they must not wait for them.
+    pub(super) fn silenced(&self) -> Result<HashSet<Key>> {
+        self.noted_keys(META_SILENCED)
+    }
+
+    /// Once: whatever has become closed without a word of the blocks is in doubt, until a layer or the full snapshot
+    /// below it says what it is. The older versions took the silence of a layer for that, and nobody would ever tell
+    /// them that such an account is still there.
+    fn doubt_what_silence_has_closed(&self) -> Result<()> {
+        let cf_meta = self.cf(CF_META)?;
+        if self.db.get_cf(&cf_meta, META_SILENCED)?.is_some() {
+            return Ok(());
+        }
+        let mut view = View::clone(&self.exact.view.load());
+        let mut lost = HashMap::clone(&view.lost);
+        let mut keys: Vec<Key> = Vec::new();
+        if view.covers_all() {
+            keys.extend(self.untold()?);
+            let rows = layer_pool().install(|| self.stored_rows(CF_ACCOUNTS, &keys))?;
+            let mut rows = rows.into_iter();
+            keys.retain(|key| {
+                let lamports = rows.next().flatten().and_then(|row| Some(u64::from_le_bytes(*row.get(8..)?.first_chunk()?)));
+                lamports == Some(0) && lost.get(key).is_none_or(|since| *since == 0)
+            });
+        }
+        if !keys.is_empty() {
+            tracing::warn!(accounts = keys.len(), "accounts that were closed by the silence of a layer are in doubt");
+            lost.extend(keys.iter().map(|key| (*key, 0)));
+            view.lost = Arc::new(lost);
+            self.save_view(&view)?;
+            self.exact.view.store(Arc::new(view));
+        }
+        self.db.put_cf(&cf_meta, META_SILENCED, keys.concat())?;
+        Ok(())
+    }
+
+    /// The store looks as if an older version had written it.
+    #[cfg(test)]
+    pub fn make_older_for_tests(&self) {
+        self.db.delete_cf(&self.cf(CF_META).unwrap(), META_SILENCED).unwrap();
     }
 
     /// Which accounts that `layer` does not list are closed, and which are in doubt after it. Besides, how many of these
@@ -5748,7 +5798,7 @@ impl StateDb {
             let before = written.into_iter().filter(|(key, slot)| *slot <= layer.base && is_new(key));
             lost.extend(before.map(|(key, _)| (key, old.slot)));
         } else if layer.base < old.slot {
-            let unlisted = last.of.keys().filter(|key| is_open(key));
+            let unlisted = last.of.keys().filter(|key| is_new(key));
             doubts.extend(unlisted.map(|key| (*key, old.slot)));
         }
         doubts.sort_unstable();
@@ -6174,6 +6224,7 @@ impl StateDb {
             self.exact.touch.record(&touches);
         }
         self.load_runtime_written()?;
+        self.doubt_what_silence_has_closed()?;
 
         let cf = self.cf(CF_DIRTY_SLOTS)?;
         let mut lists: Vec<(Step, Vec<Key>)> = Vec::new();

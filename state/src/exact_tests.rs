@@ -1090,6 +1090,38 @@ fn what_one_validator_lists_as_it_was_is_not_closed_by_the_silence_of_the_next_o
 }
 
 #[test]
+fn what_an_older_version_has_closed_by_silence_is_in_doubt_until_somebody_knows_it() {
+    let (dir, db) = with_full(&[(A, 1), (B, 2), (C, 3)]);
+    db.set_snapshot_ready(100).unwrap();
+    record(&db, 200, 100, &[]);
+    let mut silent = layer(100, 200, &[(D, sol(4))]);
+    [A, B, E].into_iter().for_each(|key| silent.close(key));
+    db.apply_layer(silent, false).unwrap();
+    assert_eq!([A, B, C, E].map(|key| right(&db, key)), [None, None, Some(3), None].map(|sum| Some((sum, 200))));
+    db.make_older_for_tests();
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    let now = |db: &StateDb| [A, B, C, D].map(|key| right(db, key).map(|(sum, _)| sum));
+    assert_eq!(now(&db), [None, None, Some(Some(3)), Some(Some(4))]);
+    // Nobody waits for the lists, they did without these accounts all the time.
+    assert!(db.lists_exact());
+    // One validator lists A. Of the others only the full snapshot knows something.
+    db.apply_layer(layer(100, 210, &[(A, sol(1)), (D, sol(4))]), false).unwrap();
+    assert_eq!(now(&db), [Some(Some(1)), None, Some(Some(3)), Some(Some(4))]);
+    assert!(db.lists_exact());
+    let mut full = layer(0, 100, &[(A, sol(1)), (B, sol(2))]);
+    full.close(E);
+    db.settle_doubts(&full).unwrap();
+    assert_eq!((now(&db), db.in_doubt().1.len()), ([1, 2, 3, 4].map(|sum| Some(Some(sum))), 0));
+    // That is done once. What is closed without a word of the blocks later on is closed.
+    record(&db, 220, 200, &[]);
+    db.apply_layer(layer(100, 220, &[(C, sol(0)), (D, sol(4))]), false).unwrap();
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    assert_eq!(now(&db), [Some(Some(1)), Some(Some(2)), Some(None), Some(Some(4))]);
+}
+
+#[test]
 fn an_account_of_which_we_do_not_know_what_it_was_at_the_base_is_never_closed_by_silence() {
     let next = |named: Option<&[Key]>| {
         let (dir, db) = open();

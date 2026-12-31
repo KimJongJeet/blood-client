@@ -312,15 +312,18 @@ impl StateDb {
 
     /// What the accounts in doubt of this view were, by the rows that stand in the database.
     pub(super) fn doubts_of(&self, view: &View) -> Result<Doubts> {
+        let mut lost: Vec<(Key, u64)> = view.lost.iter().map(|(key, since)| (*key, *since)).collect();
+        if lost.iter().any(|(_, since)| *since == 0) {
+            let silenced = self.silenced()?;
+            lost.retain(|(key, since)| *since > 0 || !silenced.contains(key));
+        }
         let mut doubts = Doubts {
-            all: view.lost.len() > MOST_KNOWN_DOUBTS
-                || view.lost.values().any(|since| view.could_be_anything(*since)),
+            all: lost.len() > MOST_KNOWN_DOUBTS || lost.iter().any(|(_, since)| view.could_be_anything(*since)),
             ..Doubts::default()
         };
         if doubts.all {
             return Ok(doubts);
         }
-        let lost: Vec<(Key, u64)> = view.lost.iter().map(|(key, since)| (*key, *since)).collect();
         for part in lost.chunks(4_096) {
             let keys: Vec<Key> = part.iter().map(|(key, _)| *key).collect();
             for ((_, since), row) in part.iter().zip(self.stored_rows(CF_ACCOUNTS, &keys)?) {
