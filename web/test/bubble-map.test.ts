@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PublicKey } from "@solana/web3.js";
 import { type Books, readBooks } from "../src/lib/forensics/books.ts";
-import { type Holding, judge, type Picture } from "../src/lib/forensics/judge.ts";
+import { AT_ONCE, type Holding, judge, type Picture } from "../src/lib/forensics/judge.ts";
 import { besides, fit, keep, lay, type Map2D, radius } from "../src/lib/forensics/lay.ts";
 import { holdingOf } from "../src/lib/forensics/holdings.ts";
 import { MAYHEM_AGENT, MAYHEM_NAME, whoIs } from "../src/lib/forensics/known.ts";
@@ -273,6 +273,30 @@ test("all bundles count, at the launch and later, but not the small change of a 
   assert.equal(see({ groups: [dust({})] }, holders).verdict?.wallets, 2);
 });
 
+test("a figure says what they have now and the most that they had at once, and nothing about a launch that nobody saw", () => {
+  const books = { first: LAUNCH, firstSlot: BORN + 1 };
+  const [early, late] = [{ first: LAUNCH, firstSlot: BORN + AT_ONCE }, { first: LAUNCH + 90, firstSlot: BORN + 400 }];
+  const some = {
+    wallets: [trader(901, { ...books, wallet: MAKER, bought: 900_000, sold: 900_000 }), trader(1, { ...early, bought: 200_000 }), trader(2, { ...early, bought: 50_000 }), trader(3, late), trader(4, late)],
+    // The creator goes in and out twice, and the second early one buys what the first one sells.
+    moves: [[0, LAUNCH, 500_000, 9], [1, LAUNCH, 140_000, 3], [0, LAUNCH + 5, -500_000, 20], [1, LAUNCH + 6, -60_000, 2], [2, LAUNCH + 7, 50_000, 2], [0, LAUNCH + 8, 400_000, 9], [0, LAUNCH + 9, -400_000, 20], [1, LAUNCH + 10, 60_000, 2]],
+    transfers: [{ from: W(3), to: W(4), coins: 30_000, times: 1, at: LAUNCH + 99, signature: TX(8) }],
+  };
+  const holders = [has(1, 90_000), has(4, 20_000), has(9, 5_000)];
+  const { makerTook, makerHeld, snipers, linked } = judge(readBooks(page(some))!, holders, true);
+  assert.deepEqual([makerTook, makerHeld, snipers, linked], [50, 0, { wallets: 2, took: 19, held: 9 }, { wallets: 2, took: 3, held: 2 }]);
+  // Nobody was there at once, and nobody is linked: that is known. Of a coin whose launch nobody saw it is not.
+  const [quiet, unseen] = [see({}, holders), see({ seen: {}, launch: null }, holders)];
+  assert.deepEqual([quiet.makerTook, quiet.snipers, quiet.linked], [0, { wallets: 0, took: 0, held: 0 }, { wallets: 0, took: 0, held: 0 }]);
+  assert.deepEqual([unseen.makerTook, unseen.snipers, unseen.linked], [null, null, null]);
+  // What somebody saw is said all the same: here the first purchase of the creator, before a hole in the books.
+  const hole = see({ seen: {}, wallets: [trader(901, { ...books, wallet: MAKER, bought: 80_000, part: 1 })], moves: [[0, LAUNCH, 80_000, 2]] }, holders);
+  assert.deepEqual([hole.makerTook, hole.snipers, see({ seen: {}, wallets: [trader(901, { ...late, wallet: MAKER, bought: 80_000, part: 1 })] }, holders).makerTook], [8, null, null]);
+  // Who bundled is not linked, too.
+  const both = see({ ...some, groups: [together("tx", 1, [1], [[1, 60_000, 2, 0], [2, 40_000, 1, 0]])] }, holders);
+  assert.deepEqual([bundledOf(both), both.linked?.wallets], [{ wallets: 2, took: 10, held: 9 }, 2]);
+});
+
 test("a group says first how much it is about, and one that splits its coins is told apart from two that pass them to and fro", () => {
   const sent = (from: number, to: number, coins: number) => ({ from: W(from), to: W(to), coins, times: 1, first: LAUNCH + 60, at: LAUNCH + 60, slot: BORN + 150, signature: TX(from * 50 + to) });
   const picture = see({
@@ -436,7 +460,7 @@ test("the rest of the page gets the same groups, numbers and shares as the map",
   }, [has(1, 31_000), has(3, 20_000), has(4, 30_000), has(6, 9_000), has(7, 8_000)]);
   const report = asReport(picture);
   assert.deepEqual(report.clusters.map(({ id, label, totalPct, count }) => [id, label, totalPct, count]), [[1, "Group 1", 5.1, 3], [2, "Group 2", 3, 2]]);
-  assert.deepEqual([report.clusteredPct, report.launch], [8.1, { groups: 1, wallets: 2, took: 12, held: 3.1, passed: 2 }]);
+  assert.deepEqual([report.clusteredPct, report.launch], [8.1, { groups: 2, wallets: 4, took: 18, held: 6.1, passed: 2, later: true }]);
   const roles = new Map(report.nodes.map(({ address, roles, clusterId }) => [address, [clusterId, ...roles]]));
   assert.deepEqual([1, 3, 4, 6, 7].map((who) => roles.get(W(who))), [[1, "bundler"], [1, "hidden"], [2, "delayed"], [null, "fresh"], [null]]);
   const fresh = newOnes(picture);

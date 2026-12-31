@@ -70,6 +70,8 @@ export type Group = {
   payers: { address: string; name: string | null; sol: number | null; wallets: number; children: number | null }[];
   proofs: Proof[];
 };
+/** What some wallets have: how many they are, the most that they had together at once, and what is left of it. In percent of the supply. */
+export type Stake = { wallets: number; took: number; held: number };
 /** What a trader wants to know first. */
 export type Verdict = { wallets: number; took: number; paid: number; held: number; passed: number; passedTo: number };
 export type Holding = { address: string; coins: number; place: Omit<Place, "address" | "share"> | null };
@@ -83,6 +85,12 @@ export type Picture = {
   maker: string | null;
   /** What the creator has by its accounts, in percent of the supply. Null if nobody has asked them. */
   makerHeld: number | null;
+  /** The most that the creator ever had. Null if nobody saw it begin. */
+  makerTook: number | null;
+  /** Those who bought in the first moments, the creator apart. Null if nobody knows who they are. */
+  snipers: Stake | null;
+  /** Those who belong together without a proof. Null if nobody looked for them and none is known. */
+  linked: Stake | null;
   /** Who gave the creator its first SOL, and who gave that one its: up to three steps back. */
   origin: { address: string; sol: number; at: number | null }[];
   launch: Books["launch"];
@@ -111,6 +119,11 @@ const FEW = 100;
 const CRUMB = 0.05;
 /** For so many seconds after its first trade it is still the launch. */
 const AT_LAUNCH = 4;
+/** Whoever bought within so many slots of the coin's own one was there before anybody could have seen it. The engine counts them the same way. */
+export const AT_ONCE = 4;
+/** Those who did, the creator apart. */
+export const firstIn = ({ traders, launch, maker }: Books): string[] =>
+  launch ? traders.flatMap(({ wallet, buys, firstSlot }) => (buys && firstSlot !== null && firstSlot - launch.slot <= AT_ONCE && wallet !== maker ? [wallet] : [])) : [];
 /** Nobody can look at more bubbles than these. */
 export const MOST = 300;
 
@@ -300,6 +313,11 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
     const coins = counted(address);
     return coins === null ? traders.get(address)?.part === false : leaves(address, coins);
   };
+  /** All of these wallets as one. What one of them sells to another is no new purchase, so this never runs over. */
+  const stakeOf = (them: readonly string[], least = 0): Stake => {
+    const held = sum(them, heldBy);
+    return { wallets: them.length, took: Math.max(percent(mostOf(books, new Set(them))), held, least), held };
+  };
   const peaks = peaksOf(books);
   const peakOf = (address: string) => Math.max(heldBy(address) ?? 0, took.get(address) ?? 0, percent(peaks.get(address) ?? 0));
   const groups = [...rooms.values()].filter((wallets) => wallets.length > 1).map((wallets): Group => {
@@ -387,6 +405,12 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
   for (let one = payer.get(books.maker ?? ""); one && origin.length < 3; one = payer.get(one.funder)) origin.push({ address: one.funder, sol: one.sol, at: one.at });
 
   const makerCoins = books.maker === null ? null : counted(books.maker);
+  const makes = traders.get(books.maker ?? "");
+  const watched = books.launch !== null && books.seen.tx;
+  // Whoever bought at the launch was seen to begin there, even if later something is missing.
+  const begins = makes ? !makes.part || (books.launch !== null && makes.first !== null && makes.first - books.launch.at <= AT_LAUNCH) : watched;
+  const early = firstIn(books).filter(isPerson);
+  const hints = groups.filter(({ proven }) => !proven);
   const rootOf = new Map(groups.map(({ id, wallets }) => [circles.root(wallets[0]), id]));
   const kept = links.filter(({ from }) => rootOf.has(circles.root(from)));
   return {
@@ -398,11 +422,14 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
     supply,
     maker: books.maker,
     makerHeld: makerCoins === null ? null : percent(makerCoins),
+    makerTook: books.maker !== null && begins ? stakeOf([books.maker]).took : null,
+    snipers: early.length || watched ? stakeOf(early) : null,
+    linked: hints.length || (watched && books.seen.bundle) ? stakeOf(hints.flatMap(({ wallets }) => wallets), Math.max(0, ...hints.map(({ sent }) => sent.share))) : null,
     origin,
     launch: books.launch,
     pace: books.pace,
-    watched: books.launch !== null && books.seen.tx,
-    searched: books.launch !== null && books.seen.tx && books.seen.bundle,
+    watched,
+    searched: watched && books.seen.bundle,
     verdict: verdictOf(groups, bubbles),
     groups,
     bubbles,
@@ -445,6 +472,21 @@ function peaksOf(books: Books): Map<string, number> {
   };
   for (const { who, coins } of books.moves) if (books.traders[who]) change(books.traders[who].wallet, coins);
   for (const { to, coins } of books.passed) most.set(to, Math.max(most.get(to) ?? 0, coins));
+  return most;
+}
+
+/** The most coins that these wallets had together at once, by what they traded. */
+function mostOf({ moves, traders }: Books, them: ReadonlySet<string>): number {
+  const now = new Map<number, number>();
+  let [all, most] = [0, 0];
+  for (const { who, coins } of moves) {
+    if (!them.has(traders[who]?.wallet)) continue;
+    const had = now.get(who) ?? 0;
+    const has = Math.max(had + coins, 0);
+    now.set(who, has);
+    all += has - had;
+    most = Math.max(most, all);
+  }
   return most;
 }
 

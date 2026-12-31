@@ -185,10 +185,10 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
   const [maker, sniper] = [firstKnown?.maker ?? null, snipers ?? (firstKnown?.early.size ? [...firstKnown.early] : null)];
   const bundled = new Set([...(drawn?.tied ?? [])].flatMap(([wallet, { kind }]) => (kind === "bundle" ? [wallet] : [])));
   // Where nobody looked for bundles, some may belong together and nobody knows it.
-  const linked = new Set(drawn?.tied.keys());
+  const linked = new Set([...(drawn?.tied.keys() ?? [])].filter((wallet) => !bundled.has(wallet)));
   const carriers: Facts["carriers"] = {
     ...(maker ? { dev: new Set([maker]) } : {}),
-    ...(sniper ? { sniper: new Set(sniper) } : {}),
+    ...(sniper ? { sniper: new Set(sniper.filter((wallet) => wallet !== maker)) } : {}),
     ...(drawn?.searched || bundled.size ? { bundled } : {}),
     ...(drawn?.searched || linked.size ? { linked } : {}),
     ...(drawn?.fresh ? { fresh: new Set(drawn.fresh) } : {}),

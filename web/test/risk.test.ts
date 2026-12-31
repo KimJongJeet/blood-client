@@ -180,11 +180,14 @@ test("a launch bundle weighs by what it dumped and by what it still has", () => 
   const all = scored({ groups: 2, wallets: 12, took: 27, held: 24, passed: 0 });
   assert.equal(all.score, 65);
   assert.equal(all.risks[0].bad, true);
+  // What was bundled later weighs the same, but nobody says that it was the launch.
+  assert.equal(scored({ groups: 1, wallets: 4, took: 12, held: 3.1, passed: 0, later: true }).risks[0].says, "4 wallets bundled 12% of it. They hold 3.1% now.");
 });
 
 test("a figure that is orange above has its word below, and one that is red is bad", () => {
   const facts: Record<keyof typeof LIMITS, (share: number) => Partial<Facts>> = {
     top10: (top10Pct) => ({ top10Pct }),
+    top1: (top1Pct) => ({ top1Pct }),
     maker: (devPct) => ({ devPct }),
     snipers: (snipersPct) => ({ snipersPct }),
     left: (held) => ({ forensics: people({ groups: [held], launch: { groups: 1, wallets: 3, took: held, held, passed: 0 } }) }),

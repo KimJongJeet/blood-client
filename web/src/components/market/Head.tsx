@@ -69,8 +69,8 @@ function togetherOf(picture: Picture | null, score: number | null): { name: stri
   const ink = (share: number, [orange, red]: readonly [number, number]) => (share >= red ? "text-down" : share >= orange ? "text-accent" : clean(share) ? "text-up" : "text-bone");
   const found = picture && bundledOf(picture);
   if (found?.wallets) return { name: `Bundled ${part(found.took)}`, value: `holds ${rest(found.held)}`, ink: ink(found.held, LIMITS.left), good: clean(found.held), says: `${wallets(found.wallets)} bundled ${part(found.took)} and hold ${rest(found.held)} now. Open the bubble map` };
-  if (picture?.groups.length) {
-    const held = picture.groups.reduce((sum, group) => sum + group.held, 0);
+  if (picture?.linked?.wallets) {
+    const { held } = picture.linked;
     return { name: "Linked hold", value: rest(held), ink: ink(held, LIMITS.linked), good: clean(held), says: `${Object.values(verdict(picture, "SOL")).join(" ")} Open the bubble map` };
   }
   if (found) return { name: "Bundled", value: "0%", ink: "text-up", good: true, says: "Nobody bundled the launch. Open the bubble map" };

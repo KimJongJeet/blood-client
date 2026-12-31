@@ -1,6 +1,8 @@
 import type { CreatorFunderSummary, ForensicsBucket, ForensicsNode, ForensicsReport, HolderRole } from "../forensics-read.ts";
-import type { Bubble, Group, Picture, Tie } from "./judge.ts";
+import { AT_ONCE, type Bubble, type Group, type Picture, type Stake, type Tie } from "./judge.ts";
 import { whoIs } from "./known.ts";
+
+export { AT_ONCE };
 
 // The same picture in the shape that the risk, the trades, the early buyers and the wallet's card read, so that all of the page
 // says the same as the map.
@@ -26,37 +28,34 @@ export function newOnes({ bubbles, launch }: Picture): { wallets: string[]; held
 }
 
 /** What was bought in bundles, at the launch and ever since, by how many, and what these have now. Zero if nobody did, and null if nobody can tell. */
-export function bundledOf({ groups, searched }: Picture): { wallets: number; took: number; held: number } | null {
+export function bundledOf({ groups, searched }: Picture): Stake | null {
   const proven = groups.filter((group) => group.proven);
   const all = (of: (group: Group) => number) => proven.reduce((sum, group) => sum + of(group), 0);
   return proven.length || searched ? { wallets: all(({ buyers }) => buyers), took: all(({ took }) => took), held: all(({ held }) => held) } : null;
 }
 
-/** Whoever bought within so many slots of the coin's own one was there before anybody could have seen it. The engine counts them the same way. */
-export const AT_ONCE = 4;
-
 /** What the ten largest have, the largest alone, the creator, and those who were there at once, in percent of the supply. Pools, locks and
  *  pump.fun's agent are none of them. Null is not known. `listed`: more of it lies on exchanges than in pools. */
-export function standingOf({ bubbles, places, watched, makerHeld }: Picture): { top10: number; top1: number; maker: number | null; snipers: number | null; listed: boolean } {
+export function standingOf({ bubbles, places, snipers, makerHeld }: Picture): { top10: number; top1: number; maker: number | null; snipers: number | null; listed: boolean } {
   const all = (some: readonly Bubble[]) => some.reduce((sum, { held }) => sum + (held ?? 0), 0);
   const [onExchanges, inPools] = (["exchange", "pool"] as const).map((kind) => places.reduce((sum, one) => sum + (one.kind === kind ? one.share : 0), 0));
   return {
     top10: all(bubbles.slice(0, 10)),
     top1: bubbles[0]?.held ?? 0,
     maker: makerHeld ?? null,
-    snipers: watched ? all(bubbles.filter(({ late, buys, maker }) => !maker && buys && late !== null && late <= AT_ONCE)) : null,
+    snipers: snipers?.held ?? null,
     listed: onExchanges > inPools,
   };
 }
 
 /** From so many percent of the supply on a figure turns orange, and from so many on red. The risk counts from the same places, so that
  *  it never says that there is nothing while a figure above it is red. */
-export const LIMITS = { top10: [35, 55], maker: [5, 15], snipers: [10, 25], left: [2, 8], linked: [6, 15], fresh: [10, 20] } as const;
+export const LIMITS = { top10: [35, 55], top1: [13, 24], maker: [5, 15], snipers: [10, 25], left: [2, 8], linked: [6, 15], fresh: [10, 20] } as const;
 
 const round = (share: number) => Math.min(Math.round(Math.max(share, 0) * 1000) / 1000, 100);
 
 export function asReport(picture: Picture): ForensicsReport {
-  const { groups, bubbles, links, launch, pace, verdict, origin } = picture;
+  const { groups, bubbles, links, launch, pace, origin } = picture;
   const number = new Map(groups.map(({ id }, i) => [id, i + 1]));
   const groupOf = (one: Bubble): Group | null => groups.find(({ id }) => id === one.group) ?? null;
   const bucket = (them: readonly Bubble[]): ForensicsBucket => ({ count: them.length, pct: round(them.reduce((sum, { held }) => sum + (held ?? 0), 0)), wallets: them.map(({ address }) => address) });
@@ -103,7 +102,10 @@ export function asReport(picture: Picture): ForensicsReport {
   const rank = (one: Bubble) => (one.group ? 0 : isEarly(one) ? 1 : 2);
   const nodes = bubbles.filter(({ held }) => held !== null).map((one, i) => ({ one, i })).sort((a, b) => rank(a.one) - rank(b.one) || a.i - b.i).slice(0, MOST).map(({ one }) => nodeOf(one));
 
-  const launched = groups.filter((group) => group.launch);
+  const proven = groups.filter((group) => group.proven);
+  const theirs = bubbles.filter((one) => groupOf(one)?.proven);
+  const all = (some: readonly Bubble[], of: (one: Bubble) => number | null) => round(some.reduce((sum, one) => sum + (of(one) ?? 0), 0));
+  const [buyers, kept] = [theirs.filter(({ took }) => took > 0), theirs.filter(({ took }) => took === 0)];
   const clustered = round(groups.reduce((sum, { held }) => sum + held, 0));
   return {
     birthSlot: launch?.slot ?? null,
@@ -115,7 +117,7 @@ export function asReport(picture: Picture): ForensicsReport {
     bridgeFunded: bucket(bubbles.filter(({ funder }) => funder && ["bridge", "mixer"].includes(whoIs(funder.address)?.kind ?? ""))),
     clusteredPct: clustered,
     cabalPct: clustered,
-    launch: verdict && { groups: launched.length, wallets: verdict.wallets, took: round(verdict.took), held: round(verdict.held), passed: round(verdict.passed) },
+    launch: proven.length ? { groups: proven.length, wallets: buyers.length, took: all(buyers, ({ took }) => took), held: all(buyers, ({ held }) => held), passed: all(kept, ({ held }) => held), ...(proven.some((group) => !group.launch) ? { later: true } : {}) } : null,
     clusters: groups.map((group, i) => ({
       id: i + 1,
       kind: KIND[group.ties[0]],

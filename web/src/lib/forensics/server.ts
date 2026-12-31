@@ -4,7 +4,7 @@ import { list, number, record } from "../market-read";
 import { readMarket } from "../node";
 import { readBooks } from "./books";
 import { holdingOf } from "./holdings";
-import { judge, type Picture } from "./judge";
+import { firstIn, judge, type Picture } from "./judge";
 import { strangersIn } from "./strangers-server";
 import { booksOfToday } from "./today";
 
@@ -54,9 +54,10 @@ async function draw(mint: string): Promise<Picture | null | undefined> {
   const picture = judge(books, holdings, held?.exact, strangers);
   // On the map the books stand in for the accounts, but what only they give the creator is no reason to warn of anybody.
   if (!held) return { ...picture, makerHeld: null };
-  // Whoever belongs to a group and is not among the largest is asked for by name, and so is the creator, whatever the books say that they have.
+  // Whoever belongs to a group and is not among the largest is asked for by name, and so are the creator and those who were there at once,
+  // whatever the books say that they have.
   const among = new Set(holdings.map(({ address }) => address));
-  const named = new Set([...picture.bubbles.map(({ address }) => address), ...(picture.maker ? [picture.maker] : [])]);
+  const named = new Set([...picture.bubbles.map(({ address }) => address), ...(picture.maker ? [picture.maker] : []), ...firstIn(books)]);
   const missing = held.exact ? [] : [...named].filter((address) => !among.has(address));
   const parts = Array.from({ length: Math.ceil(missing.length / ASKED) }, (_, i) => missing.slice(i * ASKED, (i + 1) * ASKED));
   const more = (await Promise.all(parts.map(async (part) => {

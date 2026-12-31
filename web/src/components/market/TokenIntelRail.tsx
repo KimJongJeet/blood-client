@@ -3,8 +3,7 @@
 import { ArrowUpRight, CheckCircle } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { elsewhere } from "@/lib/block";
-import type { Group, Picture } from "@/lib/forensics/judge";
-import { whoIs } from "@/lib/forensics/known";
+import type { Group, Picture, Stake } from "@/lib/forensics/judge";
 import { bundledOf, LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
 import { EMPTY, how, isEmpty, isGone, line, part, rest, UNSEEN, wallets } from "@/lib/forensics/words";
@@ -69,14 +68,15 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <Figures market={market} safety={safety} picture={picture} />
-      {/* Lower than 110 px the map is a smudge. There the groups have its room, as many whole rows as it holds. */}
-      <div className="flex overflow-hidden max-xl:h-[190px] xl:min-h-0 xl:flex-1 xl:basis-0 [@container_(height<358px)]:hidden">
+      <Figures safety={safety} picture={picture} />
+      {/* Lower than this the map is a smudge, so what stands below gives way: only as many whole rows as there is room for. In a window that has
+          no room for it at all they take its place. */}
+      <div className="flex overflow-hidden max-xl:h-[190px] xl:min-h-[116px] xl:flex-1 xl:basis-[116px] [@container_(height<388px)]:hidden">
         <Net of={mint} instead={null}>{picture?.bubbles.length ? <SmallMap picture={picture} onOpen={onMap} /> : picture && isEmpty(picture) ? <p className="m-auto text-[13px] text-white/60">{EMPTY}</p> : !asked && <Waiting />}</Net>
       </div>
-      <div className="flex shrink-0 flex-col border-t border-white/10 px-3 py-1 [@container_(height<358px)]:min-h-0 [@container_(height<358px)]:flex-1">
-        <ul className="text-[12.5px] max-xl:[&>li:nth-child(n+4)]:hidden [@container_(height<358px)]:flex [@container_(height<358px)]:min-h-0 [@container_(height<358px)]:flex-1 [@container_(height<358px)]:flex-col [@container_(height<358px)]:flex-wrap [@container_(height<358px)]:content-start [@container_(height<358px)]:overflow-hidden [@container_(height>=358px)]:[&>li:nth-child(n+4)]:hidden [@container_(358px<=height<406px)]:[&>li:nth-child(n+3)]:hidden [@container_(358px<=height<382px)]:[&>li:nth-child(n+2)]:hidden [&>li]:w-full [&>li]:shrink-0">
-          {groups.map((group) => <GroupRow key={group.id} group={group} onOpen={() => onMap(group.wallets[0])} />)}
+      <div className="flex shrink-0 flex-col border-t border-white/10 px-3 py-1 xl:min-h-[33px] xl:shrink [@container_(height<388px)]:flex-1">
+        <ul className="flex min-h-0 flex-col flex-wrap content-start overflow-hidden text-[12.5px] [&>li]:w-full [&>li]:shrink-0">
+          {groups.map((group, i) => <GroupRow key={group.id} group={group} spare={i >= 3} onOpen={() => onMap(group.wallets[0])} />)}
           {!groups.length && picture?.searched && !picture.verdict && (
             <li className="flex min-h-[22px] items-center gap-2 text-white/85">
               <CheckCircle size={14} weight="fill" aria-hidden className="shrink-0 text-up" />
@@ -86,18 +86,18 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
           {picture && !picture.searched && !picture.verdict && !isEmpty(picture) && (
             <li title={UNSEEN} className="flex min-h-[22px] items-center text-white/65">Launch not seen. A bundle in it would not show.</li>
           )}
+          {(clean.length > 0 || tax !== null) && (
+            <li className="truncate pt-1 text-[12px] leading-tight text-white/65">
+              {clean.join(" · ")}
+              {tax !== null && (
+                <>
+                  {clean.length > 0 && <span className="mx-1 text-white/40">·</span>}
+                  <span className={tax > 5 ? "text-down" : "text-accent"}>Tax {percent(tax, false)}</span>
+                </>
+              )}
+            </li>
+          )}
         </ul>
-        {(clean.length > 0 || tax !== null) && (
-          <p className="shrink-0 truncate pt-1 text-[12px] leading-tight text-white/65 [@container_(height<282px)]:hidden [@container_(358px<=height<424px)]:hidden">
-            {clean.join(" · ")}
-            {tax !== null && (
-              <>
-                {clean.length > 0 && <span className="mx-1 text-white/40">·</span>}
-                <span className={tax > 5 ? "text-down" : "text-accent"}>Tax {percent(tax, false)}</span>
-              </>
-            )}
-          </p>
-        )}
       </div>
       <div className="grid shrink-0 gap-1.5 border-t border-white/10 px-3 py-1.5">
         <div className="flex items-center gap-2.5 text-[12px] leading-none">
@@ -121,73 +121,70 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
 /** What the number is made of, the heaviest first. The pointer on one of them says how much it is. `seen`: somebody has looked at the launch, null
  *  while nobody knows that. */
 const Weighs = ({ risks, seen }: { risks: SafetyReport["risks"]; seen: boolean | null }) => (
-  <p className="truncate text-[12px] leading-[14px] text-white/85">
+  <p className="line-clamp-2 text-pretty text-[12px] leading-[15px] text-white/85">
     {risks.length ? risks.slice(0, 3).map(({ name, says }, i) => (
-      <span key={name} title={says}>{i > 0 && <span className="mx-1 text-white/40">·</span>}{name}</span>
+      <span key={name} title={says}>{i > 0 && <span className="mx-1 text-white/40"> · </span>}{name}</span>
     )) : <span className="text-white/65">{seen === null ? TIGHT : seen ? "Nothing found against it" : "Nothing found, but the launch was not seen"}</span>}
   </p>
 );
 
-/** One group with the number that it has on the map. */
-const GroupRow = ({ group, onOpen }: { group: Group; onOpen: () => void }) => (
-  <li>
+/** One group with the number that it has on the map. `spare`: it is only there while the map is not. */
+const GroupRow = ({ group, spare, onOpen }: { group: Group; spare: boolean; onOpen: () => void }) => (
+  <li className={spare ? "max-xl:hidden [@container_(height>=388px)]:hidden" : ""}>
     <button type="button" onClick={onOpen} title={`${wallets(group.wallets.length)} ${how(group)}`} className="-mx-1.5 flex min-h-[24px] w-[calc(100%+12px)] items-center gap-2 rounded-[6px] px-1.5 text-left transition-colors hover:bg-white/[0.06]">
       <Tag group={group} />
       <span className="min-w-0 flex-1 truncate leading-tight text-white/85">
         {line(group)}
       </span>
-      <span className="shrink-0 font-semibold tabular-nums text-white">{isGone(group.held) ? "sold all" : `holds ${part(group.held)}`}</span>
+      <span className="shrink-0 font-semibold tabular-nums text-white">{isGone(group.held) ? "sold all" : `hold ${part(group.held)}`}</span>
     </button>
   </li>
 );
 
 /** Orange and red from its limits on, and green if it is nothing. */
-const tone = (share: number | null, [orange, red]: readonly [number, number]) =>
+const tone = (share: number | null, [orange, red]: Limits) =>
   share === null ? "text-white/35" : share >= red ? "text-down" : share >= orange ? "text-accent" : isGone(share) ? "text-up" : "text-white";
 
-function Figures({ market, safety, picture }: { market: Market | null; safety: SafetyReport | null; picture: Picture | null }) {
+type Limits = readonly [number, number];
+
+/** Six figures by one rule: large is what they have now, and below it what they had at the most. What nobody has seen says so. */
+function Figures({ safety, picture }: { safety: SafetyReport | null; picture: Picture | null }) {
   const standing = picture && standingOf(picture);
-  const top = standing?.top10 ?? market?.top ?? safety?.top10Pct ?? null;
+  const top = standing?.top10 ?? null;
   const maker = standing?.maker ?? safety?.devPct ?? null;
-  const snipers = standing ? standing.snipers : (market?.snipers ?? safety?.snipersPct ?? null);
-  const payer = picture?.origin.map(({ address }) => whoIs(address)).find(Boolean) ?? null;
-  const bundled = picture && bundledOf(picture);
-  const groups = picture?.groups ?? [];
-  // Where nobody looked for bundles, finding no group does not mean that there is none.
-  const linked = groups.length || picture?.searched ? groups.reduce((sum, { held }) => sum + held, 0) : null;
   const fresh = picture && newOnes(picture);
   const blank = picture ? "not seen" : "-";
+  /** Many wallets as one. Green is only what somebody has looked for. */
+  const many = (name: string, stake: Stake | null, now: Limits, then: Limits, says: string, unseen: string, seen = true) => (
+    <Figure
+      name={name}
+      value={rest(stake?.held ?? null)}
+      ink={!seen && isGone(stake?.held ?? null) ? "text-white" : tone(stake?.held ?? null, now)}
+      more={stake ? (stake.wallets ? `${stake.wallets} took ${part(stake.took)}` : "none") : blank}
+      moreInk={hot(stake?.took ?? 0, then)}
+      says={stake || !picture ? says : `${UNSEEN}, so ${unseen}`}
+    />
+  );
   return (
     <dl className="grid shrink-0 grid-cols-3 gap-px bg-white/10">
-      <Figure name="Top 10" value={part(top)} ink={tone(top, LIMITS.top10)} says="What the ten largest holders have, without pools and locks" />
-      <Figure
-        name="Creator"
-        value={part(maker)}
-        ink={tone(maker, LIMITS.maker)}
-        more={payer ? `via ${payer.label}` : undefined}
-        moreInk={payer?.kind === "mixer" ? "text-down" : payer?.kind === "bridge" ? "text-accent" : undefined}
-        says={`What the creator still holds${payer ? `. Its first SOL came from ${payer.label}` : ""}`}
-      />
-      <Figure name="Snipers" value={part(snipers)} ink={tone(snipers, LIMITS.snipers)} says="What those who bought in the first moments still hold" />
-      <Figure
-        name="Bundled"
-        value={part(bundled?.took)}
-        ink={bundled ? (bundled.wallets ? "text-white" : "text-up") : "text-white/35"}
-        more={bundled ? (bundled.wallets ? `holds ${rest(bundled.held)}` : "nobody") : blank}
-        moreInk={bundled?.wallets ? tone(bundled.held, LIMITS.left) : undefined}
-        says={bundled?.wallets ? `${wallets(bundled.wallets)} bundled ${part(bundled.took)}, and this is what they hold now` : bundled || !picture ? "Bought in one transaction or in one bundle" : `${UNSEEN}, so a bundle in the launch would not show`}
-      />
-      <Figure name="Linked" value={rest(linked)} ink={isGone(linked) && !picture?.searched ? "text-white" : tone(linked, LIMITS.linked)} more={linked === null ? blank : `${groups.length} ${groups.length === 1 ? "group" : "groups"}`} says={linked === null && picture ? `${UNSEEN}, so nobody can say who belongs together` : "What all wallets hold that belong together"} />
-      <Figure name="New wallets" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? wallets(fresh.wallets.length) : blank} says={fresh || !picture ? "Holders that got their first SOL less than a day before they bought" : "Nobody has seen who gave its holders their first SOL"} />
+      <Figure name="Top 10" value={part(top)} ink={tone(top, LIMITS.top10)} more={standing?.top1 ? `largest ${part(standing.top1)}` : picture ? "none" : "-"} moreInk={hot(standing?.top1 ?? 0, LIMITS.top1)} says="What the ten largest holders have now, and the largest of them alone. Pools and locks are none of them" />
+      <Figure name="Dev" value={part(maker)} ink={tone(maker, LIMITS.maker)} more={picture?.makerTook == null ? blank : `took ${part(picture.makerTook)}`} moreInk={hot(picture?.makerTook ?? 0, LIMITS.maker)} says={picture && picture.makerTook === null ? `What the creator has now. ${UNSEEN}, so nobody can say what it took` : "What the creator has now, and the most that it had"} />
+      {many("Snipers", picture && picture.snipers, LIMITS.snipers, LIMITS.snipers, "What those who bought in the first moments have now, and the most that they had together", "nobody can say who was there first", picture?.watched)}
+      {many("Bundled", picture && bundledOf(picture), LIMITS.left, LIMITS.maker, "What those who bought in one transaction or in one bundle have now, and what they bought like that", "a bundle in the launch would not show", picture?.searched)}
+      {many("Linked", picture && picture.linked, LIMITS.linked, LIMITS.linked, "What wallets have now that sent each other coins or were paid by the same one, and the most that they had together", "nobody can say who belongs together", picture?.searched)}
+      <Figure name="Fresh" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? (fresh.wallets.length ? wallets(fresh.wallets.length) : "none") : blank} says={fresh || !picture ? "What wallets have that got their first SOL less than a day before they bought" : "Nobody has seen who gave its holders their first SOL"} />
     </dl>
   );
 }
 
-const Figure = ({ name, value, ink, more, moreInk = "text-white/65", says }: { name: string; value: string; ink: string; more?: string; moreInk?: string; says: string }) => (
-  <div title={says} className="flex min-w-0 flex-col items-center bg-panel px-2 py-1 text-center">
+/** What was taken is only loud if it was much. */
+const hot = (share: number, [orange, red]: Limits) => (share >= red ? "text-down" : share >= orange ? "text-accent" : "text-white/65");
+
+const Figure = ({ name, value, ink, more, moreInk = "text-white/65", says }: { name: string; value: string; ink: string; more: string; moreInk?: string; says: string }) => (
+  <div title={says} className="flex min-w-0 flex-col items-center bg-panel px-1 py-1 text-center">
     <dt className="max-w-full truncate text-[12px] leading-none text-white/65">{name}</dt>
     <dd className={`mt-0.5 text-[13.5px] font-semibold leading-tight tabular-nums ${ink}`}>{value}</dd>
-    {more !== undefined && <dd className={`mt-0.5 w-full truncate text-[12px] leading-none tabular-nums ${more === "-" || more === "not seen" ? "text-white/45" : moreInk}`}>{more}</dd>}
+    <dd className={`mt-0.5 w-full truncate text-[12px] leading-none tabular-nums ${more === "-" || more === "not seen" ? "text-white/45" : moreInk}`}>{more}</dd>
   </div>
 );
 

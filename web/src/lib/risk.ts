@@ -161,12 +161,12 @@ function weigh({ forensics, market, defaultFrozen, closeAuthority, ...facts }: F
   const dead = Math.max(still, little);
   take(35 * dead, dead >= 0.5 ? "Dead market" : "Hardly traded", still > little ? `The last trade was ${age(quiet ?? 0)} ago.` : `Only ${dollars(hour)} was traded in the last hour.`);
 
-  // Who bought together at the launch: what they have sold hit everybody, and what they still have can.
+  // Who bought together: what they have sold hit everybody, and what they still have can.
   const launch = forensics?.launch ?? null;
   const left = launch ? launch.held + launch.passed : 0;
   if (launch) {
     const now = left < 0.005 ? "They have sold all of it." : `They hold ${share(launch.held)} now${launch.passed >= 0.005 ? `, and ${share(launch.passed)} lies with wallets they sent coins to` : ""}.`;
-    take(both(held(left, LIMITS.left, 65), 45 * slope(launch.took - left, 3, 30)), left < launch.took / 10 ? "Bundled and dumped" : `Bundle still holds ${about(left)}`, `${launch.wallets} wallets bundled ${share(launch.took)} of it at the launch. ${now}`);
+    take(both(held(left, LIMITS.left, 65), 45 * slope(launch.took - left, 3, 30)), left < launch.took / 10 ? "Bundled and dumped" : `Bundle still holds ${about(left)}`, `${launch.wallets} wallets bundled ${share(launch.took)} of it${launch.later ? "" : " at the launch"}. ${now}`);
   }
 
   // Who can sell a lot at once.
@@ -179,7 +179,7 @@ function weigh({ forensics, market, defaultFrozen, closeAuthority, ...facts }: F
   }
   const { top10Pct, top1Pct, devPct, snipersPct, locked, transferFeePct } = facts;
   if (top10Pct !== null) take(held(top10Pct, LIMITS.top10, 45), `Top 10 hold ${about(top10Pct)}`, `The ten largest wallets hold ${share(top10Pct)} of it.`);
-  if (top1Pct !== null) take(45 * slope(top1Pct, 10, 35), `One wallet holds ${about(top1Pct)}`, `The largest wallet holds ${share(top1Pct)} of it.`);
+  if (top1Pct !== null) take(held(top1Pct, LIMITS.top1, 45), `One wallet holds ${about(top1Pct)}`, `The largest wallet holds ${share(top1Pct)} of it.`);
   if (devPct !== null) take(held(devPct, LIMITS.maker, 40), `Creator holds ${about(devPct)}`, `The creator still holds ${share(devPct)} of it.`);
   if (snipersPct !== null) take(held(snipersPct, LIMITS.snipers, 30), `Snipers hold ${about(snipersPct)}`, `Those who bought in the first moments hold ${share(snipersPct)} of it.`);
 

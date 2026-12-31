@@ -98,8 +98,9 @@ export interface ForensicsReport {
   multiHopTrees?: ForensicsBucket;
   syncWaves?: ForensicsBucket;
   creatorFunder?: CreatorFunderSummary | null;
-  /** What was bought together at the launch, in percent of the supply, and what is left of it: with those who bought it, and with those they sent it to. */
-  launch?: { groups: number; wallets: number; took: number; held: number; passed: number } | null;
+  /** What was bought in bundles, in percent of the supply, and what is left of it: with those who bought it, and with those they sent it to.
+   *  `later`: some of it was not bought at the launch. */
+  launch?: { groups: number; wallets: number; took: number; held: number; passed: number; later?: boolean } | null;
 }
 
 export interface KnownFunderInfo {
