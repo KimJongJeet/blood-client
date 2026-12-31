@@ -11,7 +11,8 @@
 /// makes the next blocks empties the tip accounts first of all.
 ///
 /// The same goes for the accounts that validators vote with. What votes change there nobody knows here, and bots name such accounts all the time without
-/// anybody reading them. They are tried with other data.
+/// anybody reading them. They are tried with other data. Some validators have the tips of their blocks paid into theirs: the tip program names it as one
+/// that it writes to then, but only the vote program could change more of it than its lamports, and nobody runs that one here.
 namespace svm
 
 /// An account that a transaction may write to, as it stood after a try.
@@ -124,7 +125,10 @@ fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [(Key, u64)]) -> Option<Tried>
     let (less_of, more_of): (Vec<(Key, u64)>, Vec<(Key, u64)>) = ([], [])
     let rent = b.store.rent_sysvar()
     for one in loose {
-        let least = rent.minimum_balance(b.store.kept[b.store.place(one.0)].account.data.len())
+        let place = b.store.place(one.0)
+        // Of this one only the votes are in doubt.
+        if !b.store.kept[place].vague { less_of.push(one); more_of.push(one); continue }
+        let least = rent.minimum_balance(b.store.kept[place].account.data.len())
         let more = one.1.saturating_mul(4).saturating_add(TRY_MORE)
         less_of.push((one.0, if one.1 > least { std.num.max(one.1 / 2, least) } else { more }))
         more_of.push((one.0, more))
@@ -147,7 +151,7 @@ fn Tried.like(p: Tried, o: Outcome, store: Store, mut hung: Vec<Key>, mut even: 
         let is: view Account = store.kept[place].account
         if (is.lamports == 0) != (one.lamports == 0) { return false }
         if is.lamports == 0 { continue }
-        if is.owner != one.owner || !is.data.view_of().eq(one.data) { return false }
+        if is.owner != one.owner || !store.only_votes(place) && !is.data.view_of().eq(one.data) { return false }
         if is.lamports != one.lamports { hung.push(one.key) } else { even.push(one.key) }
     }
     true

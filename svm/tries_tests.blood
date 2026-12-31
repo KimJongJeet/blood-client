@@ -313,10 +313,27 @@ test "whoever votes by a transaction, or does something else with the account, c
     }
 }
 
-test "a program that might write to an account somebody votes with is in doubt" {
-    let (f, l) = with_voter([word(0xb7, 0, 0, 0, 0), LEAVE])?
-    f.calls_voter(true, 1)
-    l.receive(f.shut())
-    f.serves(mut l, false)
-    assert l.fill.at == 101 && l.fill.shaky == 1 && !l.bank.store.sure(who(4))
+test "a validator may have the tips of his blocks paid into the account that he votes with, and nobody is in doubt for that" {
+    // It gives half of what is in account 20 to the validator's account. The other one looks at his votes before.
+    let gives: [Vec<u64>; 2] = [
+        [
+            word(0x79, 6, 1, 80, 0), word(0xbf, 7, 6, 0, 0), word(0x77, 7, 0, 0, 1), word(0x1f, 6, 7, 0, 0), word(0x7b, 1, 6, 80, 0),
+            word(0x79, 8, 1, 10_416, 0), word(0x0f, 8, 7, 0, 0), word(0x7b, 1, 8, 10_416, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
+        ],
+        [word(0x71, 6, 1, 10_440, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 7), word(0xb7, 0, 0, 0, 0), LEAVE],
+    ]
+    for i in 0..2 {
+        let (f, l) = with_voter(gives[i])?
+        f.others.put(who(20), of_program(who(70), 10 * SOL, 0))
+        f.calls(who(20), who(71), 1)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        let place = l.bank.store.place(who(71))
+        assert l.fill.at == 101 && l.bank.store.only_votes(place) && l.bank.store.kept[place].account.data.len() == 400
+        if i == 0 {
+            // What is his is known as well: nobody votes with lamports.
+            assert l.bank.store.sure(who(20)) && l.bank.store.balance(who(20)) == 5 * SOL && l.bank.store.balance(who(71)) == 6 * SOL
+            assert !l.bank.store.kept[place].vague && l.fill.tried == 1 && l.fill.hung == 0 && l.fill.shaky + l.fill.shaky_failed == 0
+        } else { assert !l.bank.store.sure(who(20)) && l.fill.hung == 1 && l.fill.shaky == 1 }
+    }
 }
