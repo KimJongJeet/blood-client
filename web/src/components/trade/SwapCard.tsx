@@ -301,7 +301,7 @@ export function SwapCard() {
         </Hatch>
         <Hatch name="Route and fees" open={hatch === "route"} onClose={close}>
           <dl className="grid gap-2 text-[16px] leading-snug">
-            <Line name="Route">{best ? best.way.join(", then ") : "Our pools, pump.fun, Raydium or Meteora"}</Line>
+            <Line name="Route">{best ? best.way.join(", then ") : "Our pools, pump.fun, Raydium, Meteora or Orca"}</Line>
             <Line name="You get at least">{best ? `${nice(toNumber(best.least, best.to.decimals))} ${best.to.symbol}` : `${percent(1 - slippage / 10_000)} of the price shown`}</Line>
             <Line name="Moves the price by">{best ? percent(best.impact) : "…"}</Line>
             <Line name="Swap fee">{best ? percent(best.fee) : "…"}</Line>

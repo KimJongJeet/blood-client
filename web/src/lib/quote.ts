@@ -8,7 +8,7 @@ import { type PoolSide, type PoolView, percent, SOL_MINT, type Token, toNumber, 
 import { EXCHANGE, fillAt, takeOf, type Venue } from "./venue.ts";
 
 // What a swap would bring: from the pools of this AMM, on pump.fun, where a coin has a curve first and a pool later, and
-// from the pools of Raydium and Meteora. The best one wins. A coin of pump.fun may be paired with another one: then pump.fun
+// from the pools of Raydium, Meteora and Orca. The best one wins. A coin of pump.fun may be paired with another one: then pump.fun
 // goes through all of them at once.
 
 export interface Quote {
@@ -32,7 +32,7 @@ export interface Quote {
   pump: { coin: PumpCoin; buys: boolean } | null;
   /** Set when pump.fun does, through several of its coins at once. The one that is meant comes first. */
   through?: { way: PumpCoin[]; buys: boolean } | null;
-  /** Set when a pool of Raydium or Meteora does. `forward` is a swap of its first token into its second, and `turns` says how
+  /** Set when a pool of Raydium, Meteora or Orca does. `forward` is a swap of its first token into its second, and `turns` says how
    *  much work it is. */
   venue: { at: Venue; forward: boolean; turns: number } | null;
   /** Set when a Raydium LaunchLab or Meteora DBC bonding curve does. */
@@ -168,7 +168,7 @@ export function fromWay(coin: PumpCoin, from: Token, to: Token, amount: bigint, 
   return { from, to, amount, pays, out, least: least(out, slippage), impact, fee: feeOver(way), way: buys ? steps.reverse() : steps, pool: null, pump: null, through: { way, buys }, venue: null, hop: null };
 }
 
-/** The best of the pools of Raydium and Meteora, or null if none of them can do it. */
+/** The best of the pools of Raydium, Meteora and Orca, or null if none of them can do it. */
 export function fromVenues(venues: Venue[], from: Token, to: Token, amount: bigint, slippage: number): Quote | null {
   let best: Quote | null = null;
   for (const at of venues) {
@@ -313,7 +313,7 @@ export async function pumpCoin(mint: string, signal?: AbortSignal): Promise<Pump
   }
 }
 
-/** What Raydium and Meteora have for two tokens. Without a pool it says what the coin of the two trades against, if it does. */
+/** What Raydium, Meteora and Orca have for two tokens. Without a pool it says what the coin of the two trades against, if it does. */
 export interface Elsewhere {
   venues: Venue[];
   against: string | null;

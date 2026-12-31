@@ -373,7 +373,7 @@ test("says what a coin of another exchange can be paid with, and what is wrong w
 
 /** Builds a venue with valid Solana public keys so transaction assembly and byte-size measurement run end to end. */
 function realVenue(kind: Venue["kind"], a: Token, hasA: bigint, b: Token, hasB: bigint, take = 2_500_000, stepCount = 0): Venue {
-  const moreCount = kind === "cpmm" || kind === "clmm" ? 2 : kind === "dlmm" ? 1 : 0;
+  const moreCount = kind === "cpmm" || kind === "clmm" ? 2 : kind === "dlmm" || kind === "orca" ? 1 : 0;
   const steps = Array.from({ length: stepCount }, () => PublicKey.unique().toBase58());
   return {
     kind,

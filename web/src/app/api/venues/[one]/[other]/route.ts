@@ -17,7 +17,7 @@ const MOST = 90;
 
 const answers = lastGood<Elsewhere & { from: Record<string, string> }>(({ venues, against }) => venues.length > 0 || against !== null);
 
-/** The pools of Raydium and Meteora for two tokens. If there are none, it says what the coin of the two trades against. */
+/** The pools of Raydium, Meteora and Orca for two tokens. If there are none, it says what the coin of the two trades against. */
 export async function GET(request: Request, { params }: RouteContext<"/api/venues/[one]/[other]">) {
   if (isTooMuch(request, "venues", MOST)) return refuse("Too much at once. Wait a minute.", 429);
   const names = Object.values(await params);

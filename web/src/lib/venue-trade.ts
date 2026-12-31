@@ -2,13 +2,14 @@ import { type AccountMeta, PublicKey, TransactionInstruction } from "@solana/web
 import { accountOf, makeAccount, type MintOf, TOKEN, TOKEN_2022, unwrap, WSOL, wrap } from "./amm.ts";
 import type { Kind, Venue, VenueSide } from "./venue.ts";
 
-// How to swap in a pool of Raydium or Meteora: one instruction to the program that the pool belongs to.
+// How to swap in a pool of Raydium, Meteora or Orca: one instruction to the program that the pool belongs to.
 
 export const RAYDIUM = new PublicKey("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
 export const CPMM = new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
 export const CLMM = new PublicKey("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
 export const DAMM = new PublicKey("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
 export const DLMM = new PublicKey("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
+export const ORCA = new PublicKey("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
 const MEMO = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 /** The addresses that sign for all pools of a program. What is in these pools belongs to them. In the others it is the pool itself. */
 export const SIGNS = {
@@ -50,7 +51,7 @@ interface Place extends MintOf {
   mine: PublicKey;
 }
 
-const CALLS: Record<Kind, { program: PublicKey; tag: string; rest?: string; keys: (parts: Parts) => AccountMeta[] }> = {
+const CALLS: Record<Kind, { program: PublicKey; tag: string; rest?: string | ((forward: boolean) => string); keys: (parts: Parts) => AccountMeta[] }> = {
   raydium: {
     program: RAYDIUM,
     tag: "10",
@@ -144,6 +145,29 @@ const CALLS: Record<Kind, { program: PublicKey; tag: string; rest?: string; keys
       ...steps.map(write),
     ],
   },
+  orca: {
+    program: ORCA,
+    tag: "2b04ed0b1ac91e62",
+    // The price may go anywhere, the amount is that of what comes in, then which way it goes, and that no other accounts follow.
+    rest: (forward) => `${"00".repeat(16)}01${forward ? "01" : "00"}00`,
+    keys: ({ user, pool, a, b, more: [fees], steps }) => [
+      read(a.program),
+      read(b.program),
+      read(MEMO),
+      sign(user),
+      write(pool),
+      read(a.mint),
+      read(b.mint),
+      write(a.mine),
+      write(a.vault),
+      write(b.mine),
+      write(b.vault),
+      // It wants three parts in any case. At the very end of the prices the last one stands for those that there cannot be.
+      ...[0, 1, 2].map((i) => write(steps[Math.min(i, steps.length - 1)])),
+      write(fees),
+      read(ORCA),
+    ],
+  },
 };
 
 /** The most work that a swap needs which goes through so many turns: on mainnet 27 of them took 301,081 units at Raydium, and
@@ -176,7 +200,7 @@ export function venueCore(user: PublicKey, { venue, forward, amount, least }: Ve
   const swap = new TransactionInstruction({
     programId: program,
     keys: keys({ user, pool: new PublicKey(venue.address), a, b, into, outOf, more, steps }),
-    data: data(tag, amount, least, rest),
+    data: data(tag, amount, least, typeof rest === "string" ? rest : rest(forward)),
   });
   return [makeAccount(user, user, outOf), swap];
 }

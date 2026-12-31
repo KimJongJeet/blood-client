@@ -13,7 +13,7 @@ const MEMO = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 const UNKNOWN = "Vote111111111111111111111111111111111111111";
 
 test("exports expected swap and transfer-only program allowlists", () => {
-  assert.equal(SWAPS.length, 10);
+  assert.equal(SWAPS.length, 11);
   assert.deepEqual(new Set(TRANSFER_ONLY_PROGRAMS), new Set([SYSTEM, SPL_TOKEN, SPL_TOKEN_2022, ATA, COMPUTE]));
 });
 

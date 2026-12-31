@@ -328,7 +328,7 @@ line(`/api/venues/${COIN}/${SOL}`, (answer) => `${list(of(answer).venues).length
 line(`/api/venues/${SOL}/${USDC}`, async (answer) => {
   const { sol } = await chain;
   const prices = list(of(answer).venues).flatMap(({ kind, a, holds }) => {
-    const inB = kind === "clmm" ? (Number(holds.root) / 2 ** 64) ** 2 : kind === "dlmm" ? (1 + holds.width / 1e4) ** holds.at : 0;
+    const inB = kind === "clmm" || kind === "orca" ? (Number(holds.root) / 2 ** 64) ** 2 : kind === "dlmm" ? (1 + holds.width / 1e4) ** holds.at : 0;
     return inB ? [(a.mint === SOL ? inB : 1 / inB) * 1000] : [];
   });
   const near = prices.filter((usd) => !far(usd, sol, SOL_OFF));

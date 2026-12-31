@@ -4,10 +4,10 @@ import { type Book, book, type Get, type Raw, taxOf, unread } from "./book.ts";
 import { PUMP_SWAP } from "./pump-trade.ts";
 import { SOL_MINT, USDC_MINT } from "./token.ts";
 import type { Kind, Venue, VenueSide } from "./venue.ts";
-import { CLMM, CPMM, DAMM, DLMM, RAYDIUM, SIGNS } from "./venue-trade.ts";
-import { type Bin, type Bins, binFee, type Swing, type Tick, tickFee, type Ticks } from "./venue-walk.ts";
+import { CLMM, CPMM, DAMM, DLMM, ORCA, RAYDIUM, SIGNS } from "./venue-trade.ts";
+import { type Bin, type Bins, binFee, LAST_TICK, type Swing, type Tick, tickFee, type Ticks } from "./venue-walk.ts";
 
-// Finds the pools that Raydium and Meteora have for two tokens and reads them, for /api/venues. Nobody is asked for a list:
+// Finds the pools that Raydium, Meteora and Orca have for two tokens and reads them, for /api/venues. Nobody is asked for a list:
 // a pool keeps its tokens in accounts of its own, and one that matters is among those who have the most of a coin.
 
 /** Asks a program for its accounts of one size that have these keys in these places. Of each it gets one part. For that somebody
@@ -31,9 +31,10 @@ type Numbers = Pick<Venue, "takes" | "holds">;
 /** Some pools have their money in steps along the price, and many steps together in an account of their own: a part. The
  *  parts are counted from the price of one to one. */
 interface InParts {
-  /** Where the pool says which step has the price now, and where a bit for every part that has something in it. */
+  /** Where the pool says which step has the price now. */
   now: number;
-  bits: number;
+  /** And where a bit for every part that has something in it. Orca has none: there a swap goes through so many parts in a row. */
+  bits: number | null;
   /** How far a part reaches. */
   span: (pool: Book) => number;
   address: (pool: PublicKey, part: number, span: number) => PublicKey;
@@ -50,8 +51,11 @@ interface Layout {
   vaults: [number, number];
   /** And where it names what else its program wants to see, its settings first if it has any. */
   more: number[];
+  /** What the program keeps for a pool that the pool does not name. It may not be there, and neither may a part: then nothing
+   *  is in it, and a swap still has to bring its address. */
+  own?: (pool: PublicKey) => PublicKey;
   /** What its price is read from besides the pool itself. */
-  beside: ("vaults" | "settings")[];
+  beside: ("vaults" | "settings" | "own")[];
   /** Where it says how much liquidity it has, if it does. In an empty one there may still lie fees that nobody fetched. */
   liquidity?: number;
   parts?: InParts;
@@ -68,8 +72,8 @@ const partOf = (program: PublicKey, word: string, pool: PublicKey, number: Buffe
 const inEight = (n: number) => Buffer.from(new BigInt64Array([BigInt(n)]).buffer);
 const inFour = (n: number) => Buffer.from(new Int32Array([n]).buffer).reverse();
 
-/** So many bins and ticks are in a part. */
-const [BINS, TICKS] = [70, 60];
+/** So many bins and ticks are in a part, the last ones those of Orca. */
+const [BINS, TICKS, ORCA_TICKS] = [70, 60, 88];
 /** So many steps are handed out each way. A swap through more of them would be too much work for one transaction. */
 const STEPS = 40;
 
@@ -106,6 +110,32 @@ function ticksOf(parts: [number, Book][], width: number, now: number, forward: b
     }).flat(),
   );
   return inOrder(all, forward);
+}
+
+/** The same at Orca. A part of the newer sort leaves out what a tick that nobody uses would have to say. Behind the last tick
+ *  that is in use a swap still gets to the end of the parts that it has brought. */
+function orcaTicks(parts: [number, Book][], spacing: number, now: number, forward: boolean): Tick[] {
+  const all = parts.flatMap(([part, ticks]) => {
+    const short = ticks.kind === "11d8f68ee1c7da38";
+    let at = short ? 60 : 12;
+    return Array.from({ length: ORCA_TICKS }, (_, i): Tick[] => {
+      const [id, used, change] = [(part * ORCA_TICKS + i) * spacing, ticks.flag(at), ticks.i128(at + 1)];
+      at += used || !short ? 113 : 1;
+      return used && (forward ? id <= now : id > now) ? [[id, String(change), "0"]] : [];
+    }).flat();
+  });
+  const last = parts.at(-1);
+  const end = last && (forward ? Math.max(last[0] * ORCA_TICKS * spacing, -LAST_TICK) : Math.min((last[0] + 1) * ORCA_TICKS * spacing - 1, LAST_TICK));
+  return [...inOrder(all, forward), ...(end !== undefined && all.length < STEPS ? [[end, "0", "0"] as Tick] : [])];
+}
+
+/** How much a price has swung at Orca, which keeps it beside the pool, and after an hour counts anew in any case. */
+function orcaSwing(rules: Book, group: number, time: bigint): Swing {
+  const [calm, forgets, keeps, factor, most] = [rules.u16(48), rules.u16(50), rules.u16(52), rules.u32(54), rules.u32(58)];
+  const [counted, jumped] = [rules.u64(82), rules.u64(90)];
+  const idle = time - counted > 3_600n ? time : time - (counted > jumped ? counted : jumped);
+  if (idle < BigInt(calm)) return { factor, most, rest: rules.u32(98), from: rules.i32(102) };
+  return { factor, most, rest: idle < BigInt(forgets) ? Math.floor((rules.u32(106) * keeps) / 10_000) : 0, from: group };
 }
 
 const inOrder = <T extends Bin | Tick>(steps: T[], forward: boolean) => steps.sort(([x], [y]) => (forward ? y - x : x - y)).slice(0, STEPS);
@@ -213,6 +243,30 @@ const LAYOUTS: Record<Kind, Layout> = {
       return { holds, takes: [holds.inB ? [0, share] : [share, 0], [share, 0]] };
     },
   },
+  orca: {
+    program: ORCA,
+    size: 653,
+    mints: [101, 181],
+    vaults: [133, 213],
+    more: [],
+    own: (pool) => PublicKey.findProgramAddressSync([Buffer.from("oracle"), pool.toBuffer()], ORCA)[0],
+    beside: ["own"],
+    liquidity: 49,
+    parts: { now: 81, bits: null, span: (pool) => ORCA_TICKS * pool.u16(41), address: (pool, part, span) => partOf(ORCA, "tick_array", pool, Buffer.from(String(part * span))) },
+    read(pool, [rules], { time }, [down, up]) {
+      // Only a pool with a fee that moves has rules for it, and a day from which on it lets anybody swap.
+      if (time < rules.u64(40)) return null;
+      const [at, spacing, wide] = [pool.i32(81), pool.u16(41), rules.u16(62)];
+      const width = wide || spacing;
+      const group = Math.floor(at / width);
+      const holds: Ticks = {
+        ...{ at, width, root: String(pool.u128(65)), liquidity: String(pool.u128(49)), base: pool.u16(45), swing: wide ? orcaSwing(rules, group, time) : null, takesIn: "paid", orca: true },
+        ...{ down: orcaTicks(down, spacing, at, true), up: orcaTicks(up, spacing, at, false) },
+      };
+      const share = Number(tickFee(holds, group)) * 1_000;
+      return { holds, takes: [[share, 0], [share, 0]] };
+    },
+  },
 };
 
 const KINDS = Object.keys(LAYOUTS) as Kind[];
@@ -247,13 +301,20 @@ function dammFee(pool: Book, point: bigint): bigint {
   return all < most ? all : most;
 }
 
-/** So many parts are looked at each way. */
-const PARTS = 2;
+/** So many parts are looked at each way, and so many of Orca, which wants to see three. */
+const [PARTS, ROW] = [2, 3];
 
 /** The next parts with something in them, from the one with the price on. The few pools with a price so far out that it has
  *  its bits elsewhere are left out. */
 function waysOf({ now, bits, span }: InParts, pool: Book): Ways<number> {
-  const here = Math.floor(pool.i32(now) / span(pool));
+  const [at, wide] = [pool.i32(now), span(pool)];
+  const here = Math.floor(at / wide);
+  if (bits === null) {
+    // On the way up Orca begins with the tick behind the price, and that one may already be in the next part.
+    const from = [here, Math.floor((at + wide / ORCA_TICKS) / wide)];
+    const isThere = (part: number) => part * wide <= LAST_TICK && (part + 1) * wide > -LAST_TICK;
+    return [-1, 1].map((by, way) => Array.from({ length: ROW }, (_, i) => from[way] + i * by).filter(isThere)) as Ways<number>;
+  }
   const next = (by: number) => {
     const found: number[] = [];
     for (let part = here; Math.abs(part + 0.5) < 512 && found.length < PARTS; part += by) {
@@ -288,11 +349,11 @@ const LEAST: Record<string, bigint> = { [SOL_MINT]: 200_000_000n, [USDC_MINT]: 2
 
 /** A pool, out of its account or out of the part that starts at `from`. Nothing if nobody has put anything into it. */
 function spotIn(kind: Kind, address: PublicKey, data: Uint8Array, from = 0): Spot[] {
-  const { mints, vaults, more, liquidity } = LAYOUTS[kind];
+  const { mints, vaults, more, own, liquidity } = LAYOUTS[kind];
   const pool = book({ data });
   if (liquidity !== undefined && pool.u128(liquidity - from) === 0n) return [];
   const key = (at: number) => pool.key(at - from);
-  return [{ kind, address, mints: [key(mints[0]), key(mints[1])], vaults: [key(vaults[0]), key(vaults[1])], more: more.map(key), parts: new Map() }];
+  return [{ kind, address, mints: [key(mints[0]), key(mints[1])], vaults: [key(vaults[0]), key(vaults[1])], more: [...more.map(key), ...(own ? [own(address)] : [])], parts: new Map() }];
 }
 
 const spotsAt = async (kind: Kind, keys: [number, PublicKey][], find: Find): Promise<Spot[]> => {
@@ -468,10 +529,13 @@ interface Look {
   ways: Ways<{ part: number; address: PublicKey; account: Raw }>;
 }
 
+/** What an account is read as that is not there, if its program takes that for an empty one. */
+const NOTHING: Raw = { owner: "", data: new Uint8Array() };
+
 /** All that the pools consist of, with the two tokens and the clock, everything as it was at one and the same moment. */
 async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ mints: (Raw | null | undefined)[]; clock: Raw | null | undefined; looks: Look[] }> {
   const besides = spots.map(({ kind, vaults, more }) => LAYOUTS[kind].beside.flatMap((what) => (what === "vaults" ? vaults : more.slice(0, 1))));
-  const still = [...tokens, ...spots.flatMap(({ more }) => more)];
+  const still = [...tokens, ...spots.flatMap(({ kind, more }) => (LAYOUTS[kind].own ? [] : more))];
   for (let turn = 1; ; turn++) {
     // While this one waits for its answer, another one may put other parts in there.
     const known = spots.map(({ parts }) => parts);
@@ -479,9 +543,10 @@ async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ m
     const [one, other, clock, ...rest] = await get([...tokens, SYSVAR_CLOCK_PUBKEY, ...needs.flat()], still);
     let missed = false;
     const looks = spots.map((spot, i): Look => {
-      const [pool, ...accounts] = rest.splice(0, needs[i].length);
+      const { parts, own } = LAYOUTS[spot.kind];
+      const [pool, ...others] = rest.splice(0, needs[i].length);
+      const accounts = own ? others.map((account) => (account === null ? NOTHING : account)) : others;
       const beside = accounts.splice(0, besides[i].length);
-      const { parts } = LAYOUTS[spot.kind];
       if (!parts || !pool) return { spot, pool, beside, ways: [[], []] };
       const wanted = waysOf(parts, book(pool));
       const all = [...new Set(wanted.flat())];

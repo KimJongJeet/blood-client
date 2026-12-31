@@ -6,11 +6,12 @@ import { PublicKey } from "@solana/web3.js";
 import type { Get } from "../src/lib/book.ts";
 import { USDC_MINT } from "../src/lib/token.ts";
 import { fillAt, type Kind, type Venue } from "../src/lib/venue.ts";
+import { LAST_TICK, orcaRootAt, type Ticks } from "../src/lib/venue-walk.ts";
 import { type Find, type Held, readVenues, tradesAgainst } from "../src/lib/venue-read.ts";
 import { venueSwap, workOf } from "../src/lib/venue-trade.ts";
 import { took } from "./clock.ts";
 
-// The pools of Raydium and Meteora. The accounts are recorded from mainnet, and beside them stands what the programs there
+// The pools of Raydium, Meteora and Orca. The accounts are recorded from mainnet, and beside them stands what the programs there
 // made of a swap at the same moment, so every figure here has to come out to the last unit.
 
 interface Pair {
@@ -21,7 +22,7 @@ interface Pair {
   trades: { venue: string; forward: boolean; amount: string; out: string; units?: number }[];
 }
 
-const SIZES: Record<Kind, number> = { raydium: 752, cpmm: 637, clmm: 1544, damm: 1112, dlmm: 904 };
+const SIZES: Record<Kind, number> = { raydium: 752, cpmm: 637, clmm: 1544, damm: 1112, dlmm: 904, orca: 653 };
 const pairs: Pair[] = JSON.parse(readFileSync(new URL("./fixtures/venues.json", import.meta.url), "utf8"));
 /** The long accounts are packed, and none of the others has the zeros at its end. */
 function bytesOf([, length, text]: [string, number, string]): Buffer {
@@ -67,8 +68,8 @@ test("a swap brings what the chain says, to the last unit", async () => {
       count++;
     }
   }
-  assert.ok(count >= 80 && most >= 15, `only ${count} swaps, ${most} turns`);
-  assert.deepEqual([...kinds].sort(), ["clmm", "cpmm", "damm", "dlmm", "raydium"]);
+  assert.ok(count >= 110 && most >= 45, `only ${count} swaps, ${most} turns`);
+  assert.deepEqual([...kinds].sort(), ["clmm", "cpmm", "damm", "dlmm", "orca", "raydium"]);
 });
 
 test("whoever asks for a pair the other way round gets the same pools", async () => {
@@ -95,11 +96,13 @@ test("a swap that goes further than the known steps has no price", async () => {
   for (const pair of pairs) {
     for (const venue of await read(pair)) {
       if (!venue.steps.some((some) => some.length)) continue;
+      // In a pool whose ticks lie at the two ends of all prices there is always more.
+      if (Math.abs((venue.holds as Ticks).down?.at(-1)?.[0] ?? 0) === LAST_TICK) continue;
       for (const forward of [true, false]) assert.equal(fillAt(venue, 10n ** 19n, forward), null);
       kinds.add(venue.kind);
     }
   }
-  assert.deepEqual([...kinds].sort(), ["clmm", "dlmm"]);
+  assert.deepEqual([...kinds].sort(), ["clmm", "dlmm", "orca"]);
 });
 
 test("a pool with next to nothing in it does not count", async () => {
@@ -230,7 +233,7 @@ test("the pools of a coin are found by who has the most of it, and only one that
     assert.deepEqual([addressesOf(named), second.chain.asked], [addressesOf(pair.pools), []]);
     for (const { kind } of found) kinds.add(kind);
   }
-  assert.deepEqual([...kinds].sort(), ["clmm", "cpmm", "damm", "dlmm", "raydium"]);
+  assert.deepEqual([...kinds].sort(), ["clmm", "cpmm", "damm", "dlmm", "orca", "raydium"]);
 });
 
 test("nobody goes through a whole program for a pool with next to nothing of the coin, nor for a coin that lies in none", async () => {
@@ -296,18 +299,21 @@ test("the numbers of a pool are asked for as they are right now", async () => {
     });
     for (const { address, steps } of venues) for (const key of [address, ...steps.flat()]) assert.ok(asked.has(key) && !calm.has(key), key);
     for (const { kind, a, b } of venues) if (kind === "raydium" || kind === "cpmm") assert.ok([a.vault, b.vault].every((key) => asked.has(key) && !calm.has(key)));
+    // Beside a pool of Orca stands how much its price has swung, and every swap changes that.
+    for (const { kind, more } of venues) if (kind === "orca") assert.ok(asked.has(more[0]) && !calm.has(more[0]));
   }
 });
 
 test("every key of a swap is one that the pool names", async () => {
   const user = new PublicKey(new Uint8Array(32).fill(7));
-  const size: Record<Kind, number> = { raydium: 8, cpmm: 13, clmm: 13, damm: 14, dlmm: 16 };
+  const size: Record<Kind, number> = { raydium: 8, cpmm: 13, clmm: 13, damm: 14, dlmm: 16, orca: 13 };
   for (const pair of pairs) {
     for (const venue of await read(pair)) {
       for (const forward of [true, false]) {
         const calls = venueSwap(user, { venue, forward, amount: 5n, least: 4n });
         const swap = calls.find(({ keys }) => keys.some(({ pubkey }) => pubkey.toBase58() === venue.address))!;
-        assert.equal(swap.keys.length, size[venue.kind] + venue.steps[forward ? 0 : 1].length);
+        // Orca wants to see three parts, even where there are no more of them.
+        assert.equal(swap.keys.length, size[venue.kind] + (venue.kind === "orca" ? 3 : venue.steps[forward ? 0 : 1].length));
         assert.deepEqual(swap.keys.filter(({ isSigner }) => isSigner).map(({ pubkey }) => pubkey), [user]);
         assert.ok([venue.a.vault, venue.b.vault].every((vault) => swap.keys.some(({ pubkey, isWritable }) => isWritable && pubkey.toBase58() === vault)));
         const numbers = new DataView(swap.data.buffer, swap.data.byteOffset + (venue.kind === "raydium" ? 1 : 8), 16);
@@ -318,9 +324,10 @@ test("every key of a swap is one that the pool names", async () => {
 });
 
 test("a pool that is shut is no offer", async () => {
-  const flags: Record<Exclude<Kind, "raydium">, [byte: number, at: number]> = { cpmm: [4, 329], clmm: [16, 389], damm: [1, 481], dlmm: [1, 82] };
-  const shut = ({ kind }: Venue, bytes: Buffer) => (kind === "raydium" ? bytes.writeBigUInt64LE(2n, 0) : bytes.writeUInt8(...flags[kind]));
-  for (const pair of pairs) {
+  const flags: Record<Exclude<Kind, "raydium" | "orca">, [byte: number, at: number]> = { cpmm: [4, 329], clmm: [16, 389], damm: [1, 481], dlmm: [1, 82] };
+  const shut = ({ kind }: Venue, bytes: Buffer) => (kind === "raydium" ? bytes.writeBigUInt64LE(2n, 0) : kind !== "orca" && bytes.writeUInt8(...flags[kind]));
+  // A pool of Orca cannot be shut.
+  for (const pair of pairs.filter(({ pools }) => pools.every(({ kind }) => kind !== "orca"))) {
     const venues = await read(pair);
     const accounts = { ...pair.accounts };
     for (const venue of venues) {
@@ -332,4 +339,47 @@ test("a pool that is shut is no offer", async () => {
     const { find, get } = chainOf({ accounts });
     assert.deepEqual(await readVenues(new PublicKey(pair.coin), new PublicKey(pair.other), find, get), []);
   }
+});
+
+/** The recorded pools of Orca, those whose fee moves and the others. */
+async function orcas() {
+  const some = await Promise.all(pairs.filter(({ pools }) => pools[0].kind === "orca").map(async (pair) => ({ pair, venue: (await read(pair))[0] })));
+  const moves = ({ venue }: (typeof some)[number]) => (venue.holds as Ticks).swing !== null;
+  return { moving: some.filter(moves), still: some.filter((one) => !moves(one)) };
+}
+
+test("a pool of Orca with a day of its own lets nobody swap before it", async () => {
+  const { moving, still } = await orcas();
+  assert.ok(moving.length >= 2 && still.length >= 2);
+  for (const { pair, venue } of moving) {
+    const opens = async (from: bigint) => {
+      const [owner, length] = pair.accounts[venue.more[0]];
+      const rules = bytesOf(pair.accounts[venue.more[0]]);
+      rules.writeBigUInt64LE(from, 40);
+      const { find, get } = chainOf({ accounts: { ...pair.accounts, [venue.more[0]]: [owner, length, rules.toString("base64")] } });
+      return (await readVenues(new PublicKey(pair.coin), new PublicKey(pair.other), find, get)).length;
+    };
+    const now = bytesOf(pair.accounts.SysvarC1ock11111111111111111111111111111111).readBigUInt64LE(32);
+    assert.deepEqual([await opens(now + 1n), await opens(now)], [0, 1]);
+  }
+});
+
+test("a part of a pool of Orca that is not there has no ticks, and behind one that nobody can read there is no price", async () => {
+  const { still: [{ pair, venue }] } = await orcas();
+  const last = venue.steps[0].at(-1)!;
+  assert.equal(venue.steps[0].length, 3);
+  const { find, get } = chainOf(pair);
+  const by = (is: null | undefined): Get => async (keys) => (await get(keys)).map((account, i) => (keys[i].toBase58() === last ? is : account));
+  const [[gone], [dark]] = await Promise.all([null, undefined].map((is) => readVenues(new PublicKey(pair.coin), new PublicKey(pair.other), find, by(is))));
+  assert.deepEqual([gone.steps, dark.steps[0]], [venue.steps, venue.steps[0].slice(0, 2)]);
+  const ends = [venue, gone, dark].map(({ holds }) => (holds as Ticks).down.at(-1)![0]);
+  assert.ok(ends[1] === ends[0] && ends[1] < ends[2]);
+  const some = 10n ** 9n;
+  assert.ok(fillAt(venue, some, true)!.out > 0n);
+  assert.deepEqual(fillAt(gone, some, true), fillAt(venue, some, true));
+});
+
+test("the prices of Orca's ticks end where its program says", () => {
+  assert.deepEqual([0, LAST_TICK, -LAST_TICK].map(orcaRootAt), [1n << 64n, 79226673515401279992447579055n, 4295048016n]);
+  for (let tick = -LAST_TICK; tick < LAST_TICK; tick += 9_973) assert.ok(orcaRootAt(tick) < orcaRootAt(tick + 1));
 });

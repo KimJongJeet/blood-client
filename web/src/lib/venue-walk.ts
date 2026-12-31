@@ -1,5 +1,5 @@
-// Two kinds of pools keep their money in steps along the price: Meteora's DLMM in bins, Raydium's CLMM between ticks. A swap
-// walks from one step to the next until all that was paid is used up. This is that walk, with every rounding as the two
+// Three kinds of pools keep their money in steps along the price: Meteora's DLMM in bins, Raydium's CLMM and Orca between ticks.
+// A swap walks from one step to the next until all that was paid is used up. This is that walk, with every rounding as the
 // programs do it. No Solana library in here, as in pump.ts.
 
 /** The part of a fee that grows with every step the price has gone from where it came to rest. */
@@ -33,10 +33,10 @@ export interface Bins {
 /** A tick: its number, by how much the liquidity grows when the price rises past it, and what is for sale right there. */
 export type Tick = [id: number, change: string, orders: string];
 
-/** Raydium's CLMM. Between two ticks the product of the two amounts stays the same, and at a tick the liquidity changes. */
+/** Raydium's CLMM, and Orca. Between two ticks the product of the two amounts stays the same, and at a tick the liquidity changes. */
 export interface Ticks {
   at: number;
-  /** Only ticks that are so many apart are in use. */
+  /** So many ticks are one step for the fee, if it moves. */
   width: number;
   /** The root of how many b there are for an a, in parts of 2^64, and the liquidity around it. */
   root: string;
@@ -46,6 +46,8 @@ export interface Ticks {
   swing: Swing | null;
   /** What the fee is taken in: whatever comes in, always a, or always b. */
   takesIn: "paid" | "a" | "b";
+  /** Orca has roots of its own for the ticks, and another way to pass over those where the fee stands still. */
+  orca?: true;
   down: Tick[];
   up: Tick[];
 }
@@ -116,13 +118,43 @@ const ROOTS = [
   0xfe5dee046a9a3800n, 0xfcbe86c7900bb000n, 0xf987a7253ac65800n, 0xf3392b0822bb6000n, 0xe7159475a2caf000n, 0xd097f3bdfd2f2000n, 0xa9f746462d9f8000n,
   0x70d869a156f31c00n, 0x31be135f97ed3200n, 0x9aa508b5b85a500n, 0x5d6af8dedc582cn, 0x2216e584f5fan,
 ];
-const LAST_TICK = 443_636;
+/** Orca's: the roots of 1.0001, of its square and so on in parts of 2^96, and what one divided by each of them is in parts of 2^64. */
+const ABOVE = [
+  79232123823359799118286999567n, 79236085330515764027303304731n, 79244008939048815603706035061n, 79259858533276714757314932305n, 79291567232598584799939703904n,
+  79355022692464371645785046466n, 79482085999252804386437311141n, 79736823300114093921829183326n, 80248749790819932309965073892n, 81282483887344747381513967011n,
+  83390072131320151908154831281n, 87770609709833776024991924138n, 97234110755111693312479820773n, 119332217159966728226237229890n, 179736315981702064433883588727n,
+  407748233172238350107850275304n, 2098478828474011932436660412517n, 55581415166113811149459800483533n, 38992368544603139932233054999993551n,
+];
+const BELOW = [
+  18445821805675392311n, 18444899583751176498n, 18443055278223354162n, 18439367220385604838n, 18431993317065449817n, 18417254355718160513n, 18387811781193591352n,
+  18329067761203520168n, 18212142134806087854n, 17980523815641551639n, 17526086738831147013n, 16651378430235024244n, 15030750278693429944n, 12247334978882834399n,
+  8131365268884726200n, 3584323654723342297n, 696457651847595233n, 26294789957452057n, 37481735321082n,
+];
+export const LAST_TICK = 443_636;
 
 /** The root of the price at a tick. */
 export function rootAt(tick: number): bigint {
   const far = Math.abs(tick);
   const root = ROOTS.reduce((so, one, i) => ((far >> i) & 1 ? (so * one) >> 64n : so), Q64);
   return tick > 0 ? ((1n << 128n) - 1n) / root : root;
+}
+
+/** The same at Orca. */
+export function orcaRootAt(tick: number): bigint {
+  const far = Math.abs(tick);
+  const all = (roots: bigint[], parts: bigint) => roots.reduce((so, one, i) => ((far >> i) & 1 ? (so * one) >> parts : so), 1n << parts);
+  return tick < 0 ? all(BELOW, 64n) : all(ABOVE, 96n) >> 32n;
+}
+
+/** The tick where a step has to end because the fee is another one from there on. Null if nothing changes up to the next tick in use. */
+function edgeOf({ width, swing, orca }: Ticks, group: number, liquidity: bigint, forward: boolean): number | null {
+  if (!swing || liquidity === 0n) return null;
+  const next = (forward ? group : group + 1) * width;
+  if (!orca) return moved(swing, group) === swing.most ? null : next;
+  // Far enough from where it came to rest the fee is at its most, and Orca goes over all that in one step.
+  const [far, reach] = [group - swing.from, Math.ceil((swing.most - swing.rest) / 10_000)];
+  if (swing.factor === 0 || (forward ? far < -reach : far > reach)) return null;
+  return forward ? Math.min(group, swing.from + reach + 1) * width : Math.max(group + 1, swing.from - reach) * width;
 }
 
 interface Step extends Omit<Walked, "turns"> {
@@ -167,7 +199,8 @@ function buyOrders(orders: bigint, root: bigint, left: bigint, rate: bigint, ofP
 
 /** Null if what is known of the pool does not reach that far. */
 export function walkTicks(pool: Ticks, amount: bigint, forward: boolean): Walked | null {
-  const { at, width, swing } = pool;
+  const { at, width } = pool;
+  const rootOf = pool.orca ? orcaRootAt : rootAt;
   const ofPaid = pool.takesIn === "paid" || (pool.takesIn === "a") === forward;
   let [now, liquidity, left] = [BigInt(pool.root), BigInt(pool.liquidity), amount];
   const sum: Walked = { net: 0n, gross: 0n, out: 0n, turns: 0 };
@@ -180,13 +213,13 @@ export function walkTicks(pool: Ticks, amount: bigint, forward: boolean): Walked
   // The fee may grow with every group of ticks. Then a step ends at the edge of a group, unless there is nothing to gain.
   let group = Math.floor(at / width);
   for (const [tick, change, waiting] of forward ? pool.down : pool.up) {
-    const goal = rootAt(tick);
+    const goal = rootOf(tick);
     do {
       sum.turns++;
       const rate = tickFee(pool, group);
-      const free = !swing || liquidity === 0n || moved(swing, group) === swing.most;
-      const edge = free ? goal : rootAt(Math.max(-LAST_TICK, Math.min((forward ? group : group + 1) * width, LAST_TICK)));
-      const next = forward === edge > goal ? edge : goal;
+      const edge = edgeOf(pool, group, liquidity, forward) ?? tick;
+      const stop = forward ? Math.max(edge, tick) : Math.min(edge, tick);
+      const next = stop === tick ? goal : rootOf(stop);
       if (next !== now) {
         const step = stepTo(next, now, liquidity, left, rate, ofPaid, forward);
         take(step);
@@ -201,7 +234,7 @@ export function walkTicks(pool: Ticks, amount: bigint, forward: boolean): Walked
         }
         if (orders === 0n) liquidity += forward ? -BigInt(change) : BigInt(change);
       }
-      group = free ? tick / width - (forward ? 1 : 0) : group + (forward ? -1 : 1);
+      group = stop / width - (forward ? 1 : 0);
     } while (left > 0n && now !== goal);
     if (left === 0n) return sum;
   }

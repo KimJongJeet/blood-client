@@ -393,7 +393,7 @@ export function TradeBox({
   const units = toUnits(text, from.decimals);
   const key = `${from.mint} ${to.mint} ${units} ${slippage}`;
 
-  // Fetch live quotes across Blood pools, pump.fun, Raydium, Meteora, LaunchLab & DBC.
+  // Fetch live quotes across Blood pools, pump.fun, Raydium, Meteora, Orca, LaunchLab & DBC.
   useEffect(() => {
     if (!units) return;
     const stop = new AbortController();

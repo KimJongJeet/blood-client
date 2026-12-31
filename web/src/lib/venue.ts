@@ -1,13 +1,13 @@
 import { drop, type Fill, landing, type Tax } from "./pump.ts";
 import { type Bins, type Ticks, type Walked, walkBins, walkTicks } from "./venue-walk.ts";
 
-// What a swap brings in a pool of Raydium or Meteora, to the last unit. The figures come from /api/venues; here is only the
+// What a swap brings in a pool of Raydium, Meteora or Orca, to the last unit. The figures come from /api/venues; here is only the
 // arithmetic of their programs, with every rounding as they do it. No Solana library in here, as in pump.ts.
 
-/** Raydium's older pools, its newer ones and those with ticks, then Meteora's and those of it with bins. */
-export type Kind = "raydium" | "cpmm" | "clmm" | "damm" | "dlmm";
+/** Raydium's older pools, its newer ones and those with ticks, then Meteora's and those of it with bins, and Orca's, with ticks. */
+export type Kind = "raydium" | "cpmm" | "clmm" | "damm" | "dlmm" | "orca";
 
-export const EXCHANGE: Record<Kind, string> = { raydium: "Raydium", cpmm: "Raydium", clmm: "Raydium", damm: "Meteora", dlmm: "Meteora" };
+export const EXCHANGE: Record<Kind, string> = { raydium: "Raydium", cpmm: "Raydium", clmm: "Raydium", damm: "Meteora", dlmm: "Meteora", orca: "Orca" };
 
 /** One of a pool's two tokens. */
 export interface VenueSide {

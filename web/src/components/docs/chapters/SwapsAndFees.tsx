@@ -29,7 +29,7 @@ export function SwapsAndFees() {
           The fee is always taken in the token you pay with. The house is this project. What it is owed stays in the vault until somebody sends <C>collect</C>. It can only go to one address, and that stands in the program itself.
         </P>
         <Callout title="A swap outside of our pools">
-          A coin of pump.fun is swapped on its curve, or in its pool once the curve is sold out. Any other coin is swapped in its pool at Raydium or Meteora. The card writes that transaction itself and nobody stands in between, except Jito with the MEV Shield. This site takes nothing on top of it. What the pool and the coin's creator take is already in the price you see.
+          A coin of pump.fun is swapped on its curve, or in its pool once the curve is sold out. Any other coin is swapped in its pool at Raydium, Meteora or Orca. The card writes that transaction itself and nobody stands in between, except Jito with the MEV Shield. This site takes nothing on top of it. What the pool and the coin's creator take is already in the price you see.
         </Callout>
       </Part>
 
@@ -64,7 +64,7 @@ export function SwapsAndFees() {
       <Part id="quote">
         <BestPrice />
         <P>
-          The formula of the program exists a second time, in the browser. The ones of pump.fun, Raydium and Meteora are there as well. So the card can price them all at once, and what it shows is what the program pays, to the last unit, as long as nobody trades in between.
+          The formula of the program exists a second time, in the browser. The ones of pump.fun, Raydium, Meteora and Orca are there as well. So the card can price them all at once, and what it shows is what the program pays, to the last unit, as long as nobody trades in between.
         </P>
         <P>
           Slippage is how far the price may move until your swap runs. The card turns it into the least you get and puts that into the instruction. Below it, the program refuses with number 11 and the tokens stay where they were.

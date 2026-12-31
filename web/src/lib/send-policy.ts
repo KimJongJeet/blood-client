@@ -1,13 +1,13 @@
 import { ComputeBudgetProgram, SystemProgram } from "@solana/web3.js";
 import { ASSOCIATED, PROGRAM, TOKEN, TOKEN_2022 } from "./amm.ts";
 import { PUMP, PUMP_SWAP } from "./pump-trade.ts";
-import { CLMM, CPMM, DAMM, DLMM, RAYDIUM } from "./venue-trade.ts";
+import { CLMM, CPMM, DAMM, DLMM, ORCA, RAYDIUM } from "./venue-trade.ts";
 
 /** Raydium LaunchLab and Meteora Dynamic Bonding Curve programs. */
 const LAUNCHLAB = "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj";
 const DBC = "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN";
 
-/** Our own AMM, pump.fun curves and pools, and Raydium and Meteora pools and launch curves. */
+/** Our own AMM, pump.fun curves and pools, Raydium and Meteora pools and launch curves, and Orca pools. */
 export const SWAPS: readonly string[] = [
   PROGRAM,
   PUMP,
@@ -17,6 +17,7 @@ export const SWAPS: readonly string[] = [
   CLMM,
   DAMM,
   DLMM,
+  ORCA,
   LAUNCHLAB,
   DBC,
 ].map(String);
