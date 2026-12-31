@@ -99,7 +99,7 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             }
             return
         }
-        if args.len() == 5 && args[0] == "graft" { graft(args); return }
+        if (args.len() == 5 || args.len() == 7) && args[0] == "graft" { graft(args); return }
         if args.len() == 4 && args[0] == "holes" { holes(args); return }
         if args.len() >= 1 && args[0] == "trace" {
             let input: Vec<u8> = if args.len() >= 2 {

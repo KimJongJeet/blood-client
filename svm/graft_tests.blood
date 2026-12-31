@@ -287,7 +287,7 @@ priv fn graft_stands(mut l: Live, bought: bool) {
 
 /// What the command says about these files. Nothing if it has made one of them.
 priv fn graft_says(live: str, donor: str, to: str, base: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
-    try { graft_files(live, donor, to, base, Scale.bare_metal())?; "" } catch {
+    try { graft_files(live, donor, to, base, "", "", Scale.bare_metal())?; "" } catch {
         NoGraft { why } => why,
         std.sys.IoError { path, .. } => path,
         std.os.Errno { .. } => "no chance",
@@ -422,4 +422,139 @@ test "a hole that was told of the time before the donor stays, although the dono
         assert c.whole == !told && c.holes.len() == (if told { 1 } else { 0 })
         if told { assert c.holes[0].from == hole.from && c.holes[0].to == hole.to }
     }
+}
+
+/// The story as an engine hears it that ends some transactions of the stretch otherwise than the chain: some trades have not happened for it, some were for
+/// other sums, and some are those of somebody else. `stray`: a few are of one whom nobody else has ever met. The place in the story is what a trade is signed
+/// with, so none leaves it: what has not happened gets an hour that nobody listens to.
+priv fn tale_wrong(tale: [TaleStep], stray: bool) -> Vec<TaleStep> {
+    let out: Vec<TaleStep> = []
+    let n: u64 = 0
+    for s in tale {
+        let one = s
+        if s.at >= TALE_FROM && s.at < TALE_BACK && s.coin <= 1 {
+            n += 1
+            let deal = s.other == NO_PLACE && s.coins > 0
+            if n % 5 == 0 { one.at = 0 }
+            if n % 5 == 1 && deal { one.money += s.money / 100 }
+            if n % 5 == 2 && deal {
+                one.fan = (s.fan + 1) % TALE_FANS
+                one.buy = true
+                one.had = 0
+            }
+            if stray && n % 50 == 3 {
+                one.fan = TALE_FANS + 7
+                one.other = NO_PLACE
+                one.buy = true
+                one.money = 1_000_000_000
+                one.coins = 1_024_000_000
+                one.had = 0
+            }
+        }
+        out.push(one)
+    }
+    out
+}
+
+test "a stretch that was written down wrongly becomes that of an engine that was right" {
+    let story = tale()
+    let all = calm_live()
+    tale_hear(mut all, story, 0, TALE_LAST)
+    tale_clock(mut all, TALE_LAST)
+    let base = {
+        let l = calm_live()
+        tale_hear(mut l, story, 0, TALE_FROM)
+        tale_clock(mut l, TALE_FROM - 1)
+        l.market.snapshot()
+    }
+    let donor = tale_engine(base)
+    tale_back(mut donor, story, TALE_FROM)
+    tale_hear(mut donor, story, TALE_FROM, TALE_END)
+    tale_clock(mut donor, TALE_END - 1)
+    let only = [tale_coin(0), tale_coin(1)]
+    let (from, last) = (TALE_ZERO + TALE_FROM - 1, TALE_ZERO + TALE_BACK + 200)
+    for stray in [false, true] {
+        let live = tale_engine(base)
+        tale_back(mut live, story, TALE_FROM)
+        tale_hear(mut live, tale_wrong(story, stray), TALE_FROM, TALE_LAST)
+        tale_clock(mut live, TALE_LAST)
+        for n in [0u64, 1] { assert tale_differs(live.market, all.market, tale_coin(n)) != "" }
+        let m = tale_again(live.market)
+        let (joined, refused, why) = (0u64, 0u64, "")
+        try {
+            let done = m.graft_part(tale_again(donor.market), from, only, last)?
+            joined = done.joined
+            refused = done.refused.len()
+            graft_part_check(tale_again(live.market), tale_again(m), only, from, last - 1)?
+        } catch { NoGraft { why: one } => { why = one } }
+        assert "$stray $joined $refused $why" == "$stray 2 0 "
+        for n in 0u64..6 {
+            let was = tale_differs(m, all.market, tale_coin(n))
+            if !stray || n > 1 { assert "$n $was" == "$n "; continue }
+            // Whoever was never there stays with nothing.
+            let c: view Coin = m.coins[m.find(tale_coin(n)) ?? 0]
+            let w = c.wallets[(c.who.get_cloned(tale_fan(TALE_FANS + 7)) ?? 0).to_u64()]
+            assert w.key == tale_fan(TALE_FANS + 7) && w.amount == 0 && w.buys + w.sells == 0 && w.bought == 0.0
+            assert c.holders == all.market.coins[all.market.find(tale_coin(n)) ?? 0].holders
+        }
+        assert m.trades == all.market.trades
+    }
+}
+
+test "a coin of which the two know other things from before keeps our past, and one where the donor was blind stays as it is" {
+    let story = tale()
+    let base = {
+        let l = calm_live()
+        tale_hear(mut l, story, 0, TALE_FROM)
+        tale_clock(mut l, TALE_FROM - 1)
+        l.market.snapshot()
+    }
+    let donor = tale_engine(base)
+    tale_back(mut donor, story, TALE_FROM)
+    tale_hear(mut donor, story, TALE_FROM, TALE_END)
+    tale_clock(mut donor, TALE_END - 1)
+    let live = tale_engine(base)
+    tale_back(mut live, story, TALE_FROM)
+    tale_hear(mut live, tale_wrong(story, false), TALE_FROM, TALE_LAST)
+    tale_clock(mut live, TALE_LAST)
+    let i = live.market.find(tale_coin(0)) ?? 0
+    live.market.coins[i].minutes[3].buys += 1
+    // What has happened to this one until second 1500 its list no longer says, and so nobody knows what the stretch has done to its wallets.
+    let short = tale_engine(donor.market.snapshot())
+    let s = short.market.find(tale_coin(0)) ?? 0
+    let gone: u64 = 0
+    for t in short.market.coins[s].trades { if t.at.to_u64() < TALE_ZERO + TALE_FROM + 50 { gone += 1 } }
+    Vec.drop_front(mut short.market.coins[s].trades, gone)
+    let candles = tale_again(live.market)
+    // From the beginning of a minute to the end of one, for only whole ones change hands.
+    let told = candles.graft_part(tale_again(short.market), TALE_ZERO + 1_979, [tale_coin(0)], TALE_ZERO + 5_220)?
+    assert told.joined == 0 && told.refused.len() == 1 && told.refused[0].1.contains("only its candles")
+    graft_part_check(tale_again(live.market), tale_again(candles), [tale_coin(0)], TALE_ZERO + 1_979, TALE_ZERO + 5_219)?
+    {
+        let right = calm_live()
+        tale_hear(mut right, story, 0, TALE_LAST)
+        let (x, y): (view Coin, view Coin) = (candles.coins[candles.find(tale_coin(0)) ?? 0], right.market.coins[right.market.find(tale_coin(0)) ?? 0])
+        assert bars_differ(x.seconds, y.seconds) == "" && x.traded == y.traded && x.minutes.len() == y.minutes.len() && x.hours.len() == y.hours.len()
+        for j in 4..x.minutes.len() { assert "$j ${x.minutes[j].same_but_holders(y.minutes[j])}" == "$j true" }
+    }
+    let k = donor.market.find(tale_coin(1)) ?? 0
+    donor.market.coins[k].holes = [CoinHole { from: (TALE_ZERO + TALE_BACK).to_u32(), to: (TALE_ZERO + TALE_BACK + 90).to_u32(), price: 0.0, pool: 0.0 }]
+    let only = [tale_coin(0), tale_coin(1), tale_coin(77)]
+    let m = tale_again(live.market)
+    let done = m.graft_part(tale_again(donor.market), TALE_ZERO + TALE_FROM - 1, only, TALE_ZERO + TALE_BACK + 200)?
+    assert done.joined == 1 && done.refused.len() == 2
+    let all = calm_live()
+    tale_hear(mut all, story, 0, TALE_LAST)
+    tale_clock(mut all, TALE_LAST)
+    let (was, is): (view Coin, view Coin) = (all.market.coins[all.market.find(tale_coin(0)) ?? 0], m.coins[m.find(tale_coin(0)) ?? 0])
+    assert is.minutes[3].buys == was.minutes[3].buys + 1 && is.traded == was.traded && is.trades.len() == was.trades.len()
+    for j in 0..is.trades.len() { assert is.trades[j].seal[0..8] == was.trades[j].seal[0..8] && is.trades[j].money == was.trades[j].money }
+    // The hour in which both meet is put together out of minutes.
+    assert bars_differ(is.seconds, was.seconds) == "" && is.hours[0].buys == was.hours[0].buys + 1 && bars_differ(is.hours.view_of()[1..], was.hours.view_of()[1..]) == "" && is.minutes.len() == was.minutes.len()
+    for n in 1u64..6 { assert "$n ${tale_differs(m, live.market, tale_coin(n))}" == "$n " }
+    // And what is no longer the same is noticed.
+    let same = tale_again(live.market)
+    assert try { graft_part_check(same, tale_again(m), only, TALE_ZERO + TALE_FROM - 1, TALE_ZERO + TALE_BACK)?; true } catch { NoGraft { .. } => false }
+    m.coins[m.find(tale_coin(5)) ?? 0].traded += 1
+    assert try { graft_part_check(same, tale_again(m), only, TALE_ZERO + TALE_FROM - 1, TALE_ZERO + TALE_BACK)?; false } catch { NoGraft { why } => why.contains("has changed") }
 }

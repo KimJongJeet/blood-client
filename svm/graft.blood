@@ -1,12 +1,17 @@
 /// Puts into the market what another one knows better:
 ///
-///   svm graft LIVE DONOR OUT BASE
+///   svm graft LIVE DONOR OUT BASE [LIST LAST]
 ///
 /// While the engine is blind, or misses some of the blocks, its market has holes. A replay makes one that has none (`replay.blood`), but only up to the
 /// block with which it ended, and the live one has gone on since. This takes both. BASE is the market out of which both have come. DONOR has seen every
 /// block since, and has ended some time after that. Up to there everything about a coin is DONOR's: candles, trades, holders, who bought it together, when it
 /// was made and by whom. Behind that everything is LIVE's. The candle in which the one ends and the other begins is put together anew out of narrower ones, so
 /// nothing is counted twice. Coins that only DONOR has come in as they are, and no coin of LIVE's leaves.
+///
+/// With LIST and LAST it is about a stretch in which the live engine was there, but has written down what never happened: on 31 December, from 06:54:47 to
+/// 07:02:11, one transaction in eighty ended otherwise in it than on the chain. LIST names the coins, one in a line, and all others stay bit for bit as they
+/// are. DONOR has run beside it and was right, and its word counts until second LAST at the most. BASE can be `@` and a second as well: up to there both
+/// have written down the same. What only LIVE knows of the stretch leaves. DONOR's coins on the disk are not looked at.
 ///
 /// LIVE is the file of an engine that has been stopped, in its place beside `market.cold`. It is only read, and so is that folder. OUT must not be there
 /// yet and has to lie beside the same folder, for it goes on naming those files. Of BASE only the head is read, which says when it ended.
@@ -18,6 +23,8 @@ namespace svm
 
 /// So many coins are named in the report, those first into which the most has come.
 priv const GRAFT_NAMES: u64 = 16
+/// A list of that many bytes names a million coins.
+priv const GRAFT_LIST_MOST: u64 = 50_000_000
 /// Sums of coins are kept with seven digits. What is left of a wallet's coins behind the last one of them is nothing.
 priv const GRAFT_DUST: f64 = 0.000_001
 
@@ -47,6 +54,8 @@ pub struct Grafted {
     pools: u64 = 0
     funders: u64 = 0
     lines: Vec<GraftLine> = []
+    /// Those that were asked for by name and stay as they are, and why.
+    refused: Vec<(Key, str)> = []
 }
 
 /// What a wallet has traded in a stretch of time: how often, for how many dollars, how many whole coins, and for how many of what the coin trades against.
@@ -58,16 +67,29 @@ priv struct GraftSum { buys: u32 = 0, sells: u32 = 0, bought: f64 = 0.0, sold: f
 priv struct GraftMove { came: u64 = 0, went: u64 = 0, came_before: u64 = 0, went_before: u64 = 0 }
 
 /// Takes in what `d` knows better. Both have come out of the same market, which ended in second `from`.
-pub fn Market.graft(mut m: Market, move d: Market, from: u64) -> Grafted fails { NoGraft } {
+pub fn Market.graft(mut m: Market, move d: Market, from: u64) -> Grafted fails { NoGraft } { m.graft_part(move d, from, [], std.u64.MAX)? }
+
+/// The same for the coins in `only`, if there are any, and up to second `last` at the most.
+pub fn Market.graft_part(mut m: Market, move d: Market, from: u64, only: [Key], last: u64) -> Grafted fails { NoGraft } {
+    let part = only.len() > 0
     if d.since != m.since { fail NoGraft { why: "they are two markets: one begins at ${m.since}, the other one at ${d.since}" } }
     if d.now <= from || m.now <= d.now { fail NoGraft { why: "the donor knows the time from $from to ${d.now}, and the live one ends at ${m.now}" } }
-    if d.cold.any() { fail NoGraft { why: "some of the donor's coins lie in a folder" } }
+    if !part && d.cold.any() { fail NoGraft { why: "some of the donor's coins lie in a folder" } }
     let out = Grafted {}
     let end = d.now
-    m.graft_makers(d, end)
-    for one in move std.mem.replace(mut d.coins, []) { m.graft_coin(move one, from, end, mut out)? }
+    if !part { m.graft_makers(d, end) }
+    let wanted: std.SecureMap<Key, bool> = std.SecureMap.with_key(m.secret)
+    for one in only { wanted.insert(one, true) }
+    for one in only { if d.find(one) is .None { out.refused.push((one, "the donor does not have it")) } }
+    for one in move std.mem.replace(mut d.coins, []) {
+        if part && !wanted.contains(one.mint) { continue }
+        m.graft_coin(move one, from, end, last, part, mut out)?
+    }
     if m.cold.lost > 0 { fail NoGraft { why: "${m.cold.lost} coins in the folder cannot be read" } }
-    for one in move std.mem.replace(mut d.venues.pools, []) { m.graft_pool(move one, from, mut out) }
+    for one in move std.mem.replace(mut d.venues.pools, []) {
+        if part && (!(wanted.contains(one.base) || wanted.contains(one.quote)) || m.venues.find_pool(one.address) is .Some(_)) { continue }
+        m.graft_pool(move one, from, mut out)
+    }
     // The first one who gives a wallet something counts, and those are the ones that we have not seen.
     for i in 0..d.funders.ring.len() {
         let e = d.funders.ring[i]
@@ -79,29 +101,151 @@ pub fn Market.graft(mut m: Market, move d: Market, from: u64) -> Grafted fails {
 }
 
 /// One coin of the donor's, which ended in second `end`.
-priv fn Market.graft_coin(mut m: Market, move d: Coin, from: u64, end: u64, mut out: Grafted) fails { NoGraft } {
+priv fn Market.graft_coin(mut m: Market, move d: Coin, from: u64, end: u64, last: u64, part: bool, mut out: Grafted) fails { NoGraft } {
     // Up to when its word counts: until it did not follow the coin any more, or was blind itself.
-    let until = less(d.known_at, end)
+    let until = less(less(d.known_at, end), last)
     for hole in d.holes { if hole.to.to_u64() > from + PRICE_FRESH { until = less(until, hole.from.to_u64()) } }
     let news = d.minutes.len() > 0 && d.minutes[d.minutes.len() - 1].at.to_u64() + 60 > from
     if !m.index.contains(d.mint) {
-        if !m.cold.has(d.mint) { m.graft_new(move d, from, mut out); return }
+        if !m.cold.has(d.mint) { if part && d.made > from { m.count_maker(d) }; m.graft_new(move d, from, mut out); return }
         // Nobody has traded it since. It stays on the disk.
         if !news || until <= from { return }
         out.woken += 1
     }
     let .Some(place) = m.place_of(d.mint) else { return }
-    if until == 0 || m.coins[place].quote != d.quote || m.coins[place].small != d.small || m.coins[place].quote_small != d.quote_small || !m.coins[place].known_to(d, from) {
+    let alike = until > 0 && m.coins[place].quote == d.quote && m.coins[place].small == d.small && m.coins[place].quote_small == d.quote_small
+    let known = alike && m.coins[place].known_to(d, from)
+    if !known && !(part && alike && d.line_up(m.coins[place], from, m.coin_trades_max)) {
         let usd = graft_usd(d.minutes, from)
         if usd > 0.0 { out.left += 1; out.left_usd += usd }
+        if part && alike && until >= last {
+            m.mend_bars(place, d, from, until - 1)
+            out.refused.push((d.mint, "one of the two lists of trades does not go back so far, only its candles are the donor's"))
+        } else if part { out.refused.push((d.mint, "the donor cannot say anything of it")) }
         return
     }
     let holed = false
     for hole in m.coins[place].holes { if hole.to.to_u64() > from && hole.from.to_u64() < until { holed = true } }
     // It was here before, has left, and has come back as if it were new.
     let lacks = d.minutes.len() > 0 && (m.coins[place].minutes.len() == 0 || m.coins[place].minutes[0].at > d.minutes[0].at)
+    if part && until < last { out.refused.push((d.mint, "the donor was blind before the end of the stretch")); return }
     if !(until > from && (news || holed)) && !lacks && !(m.coins[place].made == 0 && d.made > 0) { return }
-    m.join_coin(place, move d, from, until, mut out)?
+    m.join_coin(place, move d, from, until, part, known, mut out)?
+}
+
+/// Puts our past in the place of the donor's own. Both were there before second `from`, and each of them has seen a little that the other one has not. False if
+/// one of the two lists of trades does not go back so far; then nothing has changed.
+priv fn Coin.line_up(mut d: Coin, c: Coin, from: u64, trades_max: u64) -> bool {
+    if graft_since(c) > from || graft_since(d) > from { return false }
+    d.seconds = graft_past(c.seconds, d.seconds, from, 1)
+    d.minutes = graft_past(c.minutes, d.minutes, from, 60)
+    let hours = graft_past(c.hours, d.hours, from, 3_600)
+    let hour = from - from % 3_600
+    if graft_begin(c.minutes, c.hours, 3_600) <= hour {
+        for i in 0..hours.len() { if hours[i].at.to_u64() == hour && graft_sum(d.minutes, hour, hour + 3_600) is .Some(bar) { hours[i] = bar } }
+    }
+    d.hours = move hours
+
+    // What a wallet has done is what it did for us until then, and for the donor since then.
+    let (ours, theirs) = (graft_sums(c.trades, c.wallets.len(), from), graft_sums(d.trades, d.wallets.len(), from))
+    for i in 0..d.wallets.len() {
+        let (w, s) = (d.wallets[i], theirs[i])
+        let had = w
+        had.buys = 0
+        had.sells = 0
+        had.bought = 0.0
+        had.sold = 0.0
+        had.coins_bought = 0.0
+        had.coins_sold = 0.0
+        had.paid = 0.0
+        had.got = 0.0
+        if c.who.get_cloned(w.key) is .Some(at) {
+            had = c.wallets[at.to_u64()].without(ours[at.to_u64()], d.small)
+            had.last = w.last
+            if had.buys + had.sells == 0 { had.first = w.first; had.early = w.early }
+        }
+        had.amount = w.amount
+        had.buys += s.buys
+        had.sells += s.sells
+        had.bought = (had.bought.to_f64() + s.bought).to_f32()
+        had.sold = (had.sold.to_f64() + s.sold).to_f32()
+        had.coins_bought = (had.coins_bought.to_f64() + s.coins_bought).to_f32()
+        had.coins_sold = (had.coins_sold.to_f64() + s.coins_sold).to_f32()
+        had.paid = (had.paid.to_f64() + s.paid).to_f32()
+        had.got = (had.got.to_f64() + s.got).to_f32()
+        d.wallets[i] = had
+    }
+
+    let list: Vec<CoinTrade> = []
+    let (own, gone) = (0u64, 0u64)
+    for t in c.trades {
+        if t.at.to_u64() > from { gone += 1; continue }
+        let one = t
+        if t.who != std.u32.MAX {
+            let w = c.wallets[t.who.to_u64()]
+            let place = d.who.get_cloned(w.key) ?? std.u32.MAX
+            if place == std.u32.MAX {
+                place = d.wallets.len().to_u32()
+                d.who.insert(w.key, place)
+                d.wallets.push(w.without(ours[t.who.to_u64()], d.small))
+            }
+            one.who = place
+        }
+        list.push(one)
+    }
+    for t in d.trades { if t.at.to_u64() > from { own += 1; list.push(t) } }
+    d.traded = c.traded - less(gone, c.traded) + own
+    if list.len() > trades_max { Vec.drop_front(mut list, list.len() - trades_max) }
+    d.trades = move list
+    // Who has bought together lies in what was before, but for a coin that is made in the stretch. So ours stay.
+    d.noted = false
+    d.groups = []
+    true
+}
+
+/// The donor's candles of the stretch behind second `from` up to second `cut` in the place of ours, and nothing else. Of the minutes only whole ones.
+priv fn Market.mend_bars(mut m: Market, place: u64, d: Coin, from: u64, cut: u64) {
+    let c: view Coin = m.coins[place]
+    let seconds = if c.seconds.len() > 0 && c.seconds[0].at.to_u64() <= from { graft_between(c.seconds, d.seconds, from, cut, 1) } else { c.seconds.clone() }
+    let minutes = graft_between(c.minutes, d.minutes, from, cut, 60)
+    let hours = graft_between(c.hours, d.hours, from, cut, 3_600)
+    let hour = from - from % 3_600
+    while hour <= cut {
+        for i in 0..hours.len() { if hours[i].at.to_u64() == hour && graft_sum(minutes, hour, hour + 3_600) is .Some(bar) { hours[i] = bar } }
+        hour += 3_600
+    }
+    let (was, is) = (graft_many(c.minutes), graft_many(minutes))
+    m.coins[place].seconds = move seconds
+    m.coins[place].minutes = move minutes
+    m.coins[place].hours = move hours
+    let traded = m.coins[place].traded
+    m.coins[place].traded = add_sat_u64(traded, is) - less(was, add_sat_u64(traded, is))
+    m.trades = m.trades + m.coins[place].traded - traded
+}
+
+/// How many trades there are in bars.
+priv fn graft_many(bars: [CoinBar]) -> u64 {
+    let out: u64 = 0
+    for bar in bars { out += bar.buys.to_u64() + bar.sells.to_u64() }
+    out
+}
+
+/// `ours`, but for those that lie behind second `from` and up to second `cut`: these are `theirs`. One that reaches out of the stretch stays ours.
+priv fn graft_between(ours: [CoinBar], theirs: [CoinBar], from: u64, cut: u64, wide: u64) -> Vec<CoinBar> {
+    let out: Vec<CoinBar> = Vec.with_capacity(ours.len() + 16)
+    for bar in ours { if bar.at.to_u64() + wide <= from + 1 { out.push(bar) } }
+    for bar in ours { if bar.at.to_u64() <= from && bar.at.to_u64() + wide > from + 1 { out.push(bar) } }
+    for bar in theirs { if bar.at.to_u64() > from && bar.at.to_u64() + wide - 1 <= cut { out.push(bar) } }
+    for bar in ours { if bar.at.to_u64() > from && bar.at.to_u64() + wide - 1 > cut { out.push(bar) } }
+    out
+}
+
+/// Those of `ours` that were over before second `from`, and `theirs` from there on.
+priv fn graft_past(ours: [CoinBar], theirs: [CoinBar], from: u64, wide: u64) -> Vec<CoinBar> {
+    let out: Vec<CoinBar> = Vec.with_capacity(ours.len() + 16)
+    for bar in ours { if bar.at.to_u64() + wide <= from { out.push(bar) } }
+    for bar in theirs { if bar.at.to_u64() + wide > from { out.push(bar) } }
+    out
 }
 
 /// A coin that only the donor has.
@@ -111,6 +255,12 @@ priv fn Market.graft_new(mut m: Market, move d: Coin, from: u64, mut out: Grafte
     for bar in d.minutes { if bar.at.to_u64() + 60 > from { m.trades += bar.buys.to_u64() + bar.sells.to_u64() } }
     if d.made > from { m.made += 1 }
     m.add(move d)
+}
+
+/// One more coin of its maker's.
+priv fn Market.count_maker(mut m: Market, d: Coin) {
+    let had = m.makers.get_cloned(d.maker) ?? (0, 0)
+    m.makers.insert(d.maker, (had.0 + 1, had.1 + (if d.bonded > 0 { 1u32 } else { 0u32 })))
 }
 
 /// Who has made how many coins, and how many of them have come to a pool: the donor has counted that up to second `end`, and behind it we have.
@@ -132,7 +282,7 @@ priv fn Market.graft_makers(mut m: Market, d: Market, end: u64) {
 }
 
 /// The coin at `place` has been the donor's up to second `until`, and ours behind that.
-priv fn Market.join_coin(mut m: Market, place: u64, move d: Coin, from: u64, until: u64, mut out: Grafted) fails { NoGraft } {
+priv fn Market.join_coin(mut m: Market, place: u64, move d: Coin, from: u64, until: u64, part: bool, alike: bool, mut out: Grafted) fails { NoGraft } {
     let (known, _) = m.true_at(place)
     let older = known < until
     let blind = older
@@ -141,6 +291,9 @@ priv fn Market.join_coin(mut m: Market, place: u64, move d: Coin, from: u64, unt
     let cut = if blind { until } else { until - 1 }
     let small = d.small
     let max = m.coin_trades_max
+    // What it says of who has how many is of its end, and it may have been blind on the way there.
+    let sure = alike
+    if part { for hole in d.holes { if hole.to.to_u64() > until { sure = false } } }
     let line = GraftLine {
         mint: d.mint, until, usd_was: graft_usd(m.coins[place].minutes, 0), usd: 0.0, trades_was: m.coins[place].traded, trades: 0,
         minutes_was: m.coins[place].minutes.len(), minutes: 0, holders_was: m.coins[place].holders, holders: 0, holes_was: m.coins[place].holes.len(), holes: 0,
@@ -154,19 +307,49 @@ priv fn Market.join_coin(mut m: Market, place: u64, move d: Coin, from: u64, unt
     let own = m.coins[place].pool ?? m.coins[place].curve
     let alone = !m.venues.by_mint.contains(d.mint)
     let had = m.coins[place].wallets.len()
+    let met: Vec<bool> = Vec.filled(had, false)
     for i in 0..d.wallets.len() {
         let at = m.coins[place].meet(d.wallets[i].key, until, m.coin_wallets_max)
+        if at < had { met[at] = true }
         if at != NO_PLACE && at >= had { m.coins[place].wallets[at] = d.wallets[i].without(late[i], small) }
         seats.push(if at == NO_PLACE { std.u32.MAX } else { at.to_u32() })
     }
+    if part { m.drop_transfers(place, d.transfers, seats, from, cut) }
     let (moves, clear) = m.join_transfers(place, d.transfers, seats, d.known_slot)
     for i in 0..d.wallets.len() {
         let at = seats[i].to_u64()
         if at >= had { continue }
         let (w, ours) = (d.wallets[i].without(late[i], small), m.coins[place].wallets[at])
-        m.coins[place].wallets[at] = if far { ours.joined(w, after[at], moves[at], small) } else { ours.at_least(w, cut) }
+        m.coins[place].wallets[at] = if far { ours.joined(w, after[at], moves[at], small, part, sure) } else { ours.at_least(w, cut) }
         // What others buy comes out of its own pool, and nobody says so there.
-        if far && alone && w.key == own { m.coins[place].wallets[at].amount = graft_amount(w.amount, graft_other(m.coins[place].trades, cut), 0, 0, small) }
+        if far && alone && w.key == own {
+            let then = graft_amount(w.amount, graft_other(d.trades, cut).turned(), 0, 0, small)
+            m.coins[place].wallets[at].amount = graft_amount(then, graft_other(m.coins[place].trades, cut), 0, 0, small)
+        }
+    }
+
+    if part && far {
+        // Since when somebody is there, and since when no longer, may be the hour of something that has never happened.
+        let firsts: Vec<u32> = Vec.filled(had, 0)
+        for t in m.coins[place].trades { if t.at.to_u64() > cut && t.who != std.u32.MAX && firsts[t.who.to_u64()] == 0 { firsts[t.who.to_u64()] = t.at } }
+        for i in 0..d.wallets.len() {
+            let at = seats[i].to_u64()
+            if at >= had { continue }
+            let w = d.wallets[i]
+            if m.coins[place].wallets[at].last.to_u64() <= cut { m.coins[place].wallets[at].last = w.last }
+            if w.buys + w.sells - late[i].buys - late[i].sells == 0 && firsts[at] > 0 { m.coins[place].wallets[at].first = firsts[at] }
+        }
+        // Whom the donor has never met has done nothing in the stretch, whatever our list says.
+        let never: Vec<CoinTrade> = []
+        for t in m.coins[place].trades { if t.at.to_u64() > from && t.at.to_u64() <= cut { never.push(t) } }
+        let sums = graft_sums(never, had, 0)
+        for i in 0..had {
+            if met[i] || sums[i].buys + sums[i].sells == 0 { continue }
+            let w = m.coins[place].wallets[i].without(sums[i], small)
+            if w.amount.to_f64() <= sums[i].coins_bought * small * GRAFT_DUST { w.amount = 0 }
+            if firsts[i] > 0 { w.first = firsts[i] } else { w.last = 0 }
+            m.coins[place].wallets[i] = w
+        }
     }
 
     let gone = m.coins[place].traded
@@ -189,9 +372,18 @@ priv fn Market.join_coin(mut m: Market, place: u64, move d: Coin, from: u64, unt
     }
     m.trades = m.trades + m.coins[place].traded - gone
 
+    if part && m.coins[place].made == 0 && d.made > from { m.count_maker(d) }
+    let (fees, missed, forgotten) = (m.coins[place].fees, m.coins[place].missed, m.coins[place].forgotten)
     m.join_facts(place, d, from, until, older)
     m.join_notes(place, mut d, seats, cut, gone)
-    m.join_holes(place, d, from, until, far && clear, mut out)
+    // A few in a hundred of that sum are from the stretch, if any. It is better than none.
+    if part {
+        m.coins[place].fees = fees
+        // What the donor has missed it has missed at another time.
+        m.coins[place].missed = missed
+        m.coins[place].forgotten = forgotten
+    }
+    m.join_holes(place, d, from, until, far && clear, part, mut out)
 
     // Its candles. As many more holders as there are now, there were in all of ours.
     m.count_holders(place)
@@ -325,11 +517,12 @@ priv fn Market.join_notes(mut m: Market, place: u64, mut d: Coin, seats: [u32], 
 
 /// The stretches without anybody: up to the cut those of the donor's, all of which are from before it began in second `from`, and behind it ours. `clear`:
 /// whether we can say what every wallet has.
-priv fn Market.join_holes(mut m: Market, place: u64, d: Coin, from: u64, until: u64, clear: bool, mut out: Grafted) {
+priv fn Market.join_holes(mut m: Market, place: u64, d: Coin, from: u64, until: u64, clear: bool, part: bool, mut out: Grafted) {
     let c: view Coin = m.coins[place]
     let holes: Vec<CoinHole> = []
     let long = false
-    for hole in d.holes { if hole.to.to_u64() <= until { holes.push(hole) } }
+    // If both were there before the stretch, each of them has its own from there, and ours stay.
+    for hole in d.holes { if hole.to.to_u64() <= until && (!part || hole.to.to_u64() > from) { holes.push(hole) } }
     // The donor has seen no block from before it began. One of ours that it does not have has been told since (`svm holes`), and nobody has filled it.
     let told = false
     for hole in c.holes {
@@ -427,6 +620,19 @@ priv fn Market.join_transfers(mut m: Market, place: u64, theirs: [CoinTransfer],
     (out, clear)
 }
 
+/// Forgets whom ours has seen send some to somebody for the first time between `from` and `cut`, if the donor has not.
+priv fn Market.drop_transfers(mut m: Market, place: u64, theirs: [CoinTransfer], seats: [u32], from: u64, cut: u64) {
+    let known: std.SecureMap<u64, bool> = std.SecureMap.with_key(m.secret)
+    for one in theirs { known.insert(seats[one.from.to_u64()].to_u64() << 32 | seats[one.to.to_u64()].to_u64(), true) }
+    let left: Vec<CoinTransfer> = []
+    for one in m.coins[place].transfers {
+        let at = one.at.to_u64()
+        if at > from && at <= cut && !known.contains(one.from.to_u64() << 32 | one.to.to_u64()) { continue }
+        left.push(one)
+    }
+    m.coins[place].transfers = move left
+}
+
 /// A pool of another venue. In every hour the one counts that has seen more.
 priv fn Market.graft_pool(mut m: Market, move p: VenuePool, from: u64, mut out: Grafted) {
     let .Some(at) = m.venues.find_pool(p.address) else {
@@ -504,8 +710,13 @@ fn CoinWallet.without(w: CoinWallet, s: GraftSum, small: f64) -> CoinWallet {
     out.coins_sold = std.f64.max(w.coins_sold.to_f64() - s.coins_sold, 0.0).to_f32()
     out.paid = graft_less(w.paid, s.paid)
     out.got = graft_less(w.got, s.got)
-    out.amount = graft_amount(w.amount, GraftSum { buys: s.sells, sells: s.buys, bought: s.sold, sold: s.bought, coins_bought: s.coins_sold, coins_sold: s.coins_bought }, 0, 0, small)
+    out.amount = graft_amount(w.amount, s.turned(), 0, 0, small)
     out
+}
+
+/// The same on the other side: what undoes it.
+priv fn GraftSum.turned(s: GraftSum) -> GraftSum {
+    GraftSum { buys: s.sells, sells: s.buys, bought: s.sold, sold: s.bought, coins_bought: s.coins_sold, coins_sold: s.coins_bought, paid: s.got, got: s.paid }
 }
 
 /// The books of a wallet that both have met: `theirs` hold everything up to the cut, and `after` and `moved` are what we have seen of it behind that. Where
@@ -514,14 +725,26 @@ fn CoinWallet.without(w: CoinWallet, s: GraftSum, small: f64) -> CoinWallet {
 /// What it has can be reckoned from both ends: from what the donor says and what has come after that, and from what we say and what we have missed. If it
 /// has burnt some or lent it to a pool, nobody writes that down, and only one of the two knows. So the smaller one is right. It also is where it has
 /// sold what it had bought without us: we have never let it have less than nothing.
-priv fn CoinWallet.joined(ours: CoinWallet, theirs: CoinWallet, after: GraftSum, moved: GraftMove, small: f64) -> CoinWallet {
+///
+/// `strict`: as often as it has traded for us as well, it may have been for another sum. `sure`: the donor has seen everything up to its end.
+priv fn CoinWallet.joined(ours: CoinWallet, theirs: CoinWallet, after: GraftSum, moved: GraftMove, small: f64, strict: bool, sure: bool) -> CoinWallet {
     let out = ours
     let (buys, sells) = (theirs.buys + after.buys, theirs.sells + after.sells)
     let missed = GraftSum {}
-    if buys != ours.buys || sells != ours.sells {
+    let other = strict && !(
+        graft_near(theirs.bought.to_f64() + after.bought, ours.bought.to_f64()) && graft_near(theirs.sold.to_f64() + after.sold, ours.sold.to_f64())
+            && graft_near(theirs.coins_bought.to_f64() + after.coins_bought, ours.coins_bought.to_f64()) && graft_near(theirs.coins_sold.to_f64() + after.coins_sold, ours.coins_sold.to_f64())
+    )
+    if buys != ours.buys || sells != ours.sells || other {
         missed.buys = 1
-        missed.coins_bought = std.f64.max(theirs.coins_bought.to_f64() + after.coins_bought - ours.coins_bought.to_f64(), 0.0)
-        missed.coins_sold = std.f64.max(theirs.coins_sold.to_f64() + after.coins_sold - ours.coins_sold.to_f64(), 0.0)
+        let (more, fewer) = (theirs.coins_bought.to_f64() + after.coins_bought - ours.coins_bought.to_f64(), theirs.coins_sold.to_f64() + after.coins_sold - ours.coins_sold.to_f64())
+        missed.coins_bought = std.f64.max(more, 0.0)
+        missed.coins_sold = std.f64.max(fewer, 0.0)
+        // What it has never bought leaves again, and what it has never sold comes back.
+        if strict {
+            missed.coins_bought += std.f64.max(0.0 - fewer, 0.0)
+            missed.coins_sold += std.f64.max(0.0 - more, 0.0)
+        }
         out.buys = buys
         out.sells = sells
         out.bought = (theirs.bought.to_f64() + after.bought).to_f32()
@@ -535,7 +758,7 @@ priv fn CoinWallet.joined(ours: CoinWallet, theirs: CoinWallet, after: GraftSum,
     if out.spot == 0 { out.spot = theirs.spot }
     out.amount = graft_amount(ours.amount, missed, moved.came_before, moved.went_before, small)
     let has = graft_amount(theirs.amount, after, moved.came, moved.went, small)
-    if has.to_f64() < out.amount.to_f64() * (1.0 - GRAFT_DUST) { out.amount = has }
+    if sure && has.to_f64() < out.amount.to_f64() * (1.0 - GRAFT_DUST) { out.amount = has }
     out.met_first(ours, theirs)
     if add_sat_u64(theirs.received, moved.came) > out.received { out.received = add_sat_u64(theirs.received, moved.came) }
     if add_sat_u64(ours.received, moved.came_before) > out.received { out.received = add_sat_u64(ours.received, moved.came_before) }
@@ -544,6 +767,9 @@ priv fn CoinWallet.joined(ours: CoinWallet, theirs: CoinWallet, after: GraftSum,
     if add_sat_u64(ours.gave, moved.went_before) > out.gave { out.gave = add_sat_u64(ours.gave, moved.went_before) }
     out
 }
+
+/// Whether two sums that were added up in another order are the same.
+priv fn graft_near(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000_01 * std.f64.max(a.abs(), b.abs()) + 0.000_001 }
 
 /// The same if our trades do not go back to the cut: it has done at least what either of the two has seen.
 priv fn CoinWallet.at_least(ours: CoinWallet, theirs: CoinWallet, cut: u64) -> CoinWallet {
@@ -718,6 +944,7 @@ pub fn Grafted.report(g: Grafted, m: Market) -> str {
     let out = "graft: ${g.joined} coins are joined, ${g.woken} of them from the disk: ${usd_was.to_u64()} dollars were traded of them, now ${usd.to_u64()}, and of $holes_was holes $holes are left\n"
     out = "${out}graft: ${g.fresh} coins are new, with ${g.fresh_usd.to_u64()} dollars since then; ${g.left} stay as they are, although ${g.left_usd.to_u64()} dollars were traded of them\n"
     out = "${out}graft: of ${g.whole} coins we know again who has them; ${g.pools} pools and ${g.funders} first SOL came in; ${m.coins.len()} coins, ${m.made} made, ${m.trades} trades\n"
+    for (mint, why) in g.refused { out = "${out}graft: ${mint.text()} stays as it is: $why\n" }
     for (more, i) in order.view_of()[0..less(order.len(), GRAFT_NAMES)] {
         let one = g.lines[i]
         let name = if m.find(one.mint) is .Some(place) { m.coins[place].symbol.clone() } else { "" }
@@ -729,7 +956,8 @@ pub fn Grafted.report(g: Grafted, m: Market) -> str {
 /// The command. It ends the program: with 0 if OUT is there, and otherwise with 1 and the reason in the log.
 pub fn graft(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } {
     let wrong: Option<str> = try {
-        graft_files(args[1], args[2], args[3], args[4], Scale.bare_metal())?
+        let part = args.len() == 7
+        graft_files(args[1], args[2], args[3], args[4], if part { args[5] } else { "" }, if part { args[6] } else { "" }, Scale.bare_metal())?
         .None
     } catch {
         NoGraft { why } => .Some(why),
@@ -756,13 +984,62 @@ priv fn graft_end(path: str, since: u64) -> u64 needs { std.sys.Fs } fails { NoG
     std.bytes.load_u64_le(head, 20)
 }
 
+/// The coins in a list, one in a line.
+priv fn graft_names(text: [u8]) -> Vec<Key> fails { NoGraft } {
+    let out: Vec<Key> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text[i] != '\n' { continue }
+        let line = text[from..i]
+        from = i + 1
+        if line.len() == 0 { continue }
+        out.push(page_key(line) ?? fail NoGraft { why: "line ${out.len() + 1} of the list is no coin" })
+    }
+    if out.len() == 0 { fail NoGraft { why: "there is no coin in the list" } }
+    out
+}
+
+/// Fails unless every coin that is not in the list is bit for bit what it was, and each of those in it has just what it had before `from` and behind `cut`.
+priv fn graft_part_check(was: Market, now: Market, only: [Key], from: u64, cut: u64) fails { NoGraft } {
+    let wanted: std.SecureMap<Key, bool> = std.SecureMap.with_key(was.secret)
+    for one in only { wanted.insert(one, true) }
+    if now.coins.len() < was.coins.len() { fail NoGraft { why: "the new market has ${now.coins.len()} coins, the old one ${was.coins.len()}" } }
+    let keeps = was.keeps()
+    for i in 0..was.coins.len() {
+        let (a, b): (view Coin, view Coin) = (was.coins[i], now.coins[i])
+        if a.mint != b.mint { fail NoGraft { why: "${a.mint.text()} is not at its place" } }
+        if !wanted.contains(a.mint) {
+            if a.known_at != b.known_at || a.known_slot != b.known_slot || cold_bytes(a, keeps) != cold_bytes(b, keeps) { fail NoGraft { why: "${a.mint.text()} has changed" } }
+            continue
+        }
+        // The list only holds so many, so one of the two can go back further.
+        let since = std.num.max(graft_since(a), graft_since(b))
+        let (k, many) = (0u64, 0u64)
+        for t in a.trades {
+            let at = t.at.to_u64()
+            if at <= since || at > from && at <= cut { continue }
+            while k < b.trades.len() && (b.trades[k].at.to_u64() <= since || b.trades[k].at.to_u64() > from && b.trades[k].at.to_u64() <= cut) { k += 1 }
+            if k >= b.trades.len() { fail NoGraft { why: "${a.mint.text()} lacks a trade" } }
+            let s = b.trades[k]
+            if s.seal != t.seal || s.at != t.at || s.buy != t.buy || s.money != t.money || s.coins != t.coins || a.wallets[t.who.to_u64()].key != b.wallets[s.who.to_u64()].key { fail NoGraft { why: "${a.mint.text()} has another trade" } }
+            k += 1
+            many += 1
+        }
+    }
+}
+
+/// Behind this second the list of a coin's trades has all of them.
+priv fn graft_since(c: Coin) -> u64 { if c.trades.len() >= c.traded || c.trades.len() == 0 { 0 } else { c.trades[0].at.to_u64() } }
+
 /// Makes the market file `to` out of `live` and `donor`, which have both come out of the one in `base`.
-fn graft_files(live: str, donor: str, to: str, base: str, scale: Scale) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { NoGraft, std.os.Errno, std.sys.IoError } {
+fn graft_files(live: str, donor: str, to: str, base: str, list: str, last: str, scale: Scale) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { NoGraft, std.os.Errno, std.sys.IoError } {
     let start = std.perf.now_ns()
     graft_ready(to, live)?
     let key = graft_secret()?
     let was = file_mark(live)?
-    let bytes: Vec<u8> = []
+    let only: Vec<Key> = if list == "" { [] } else { graft_names(std.sys.Fs.read_regular_bounded(list, GRAFT_LIST_MOST)?)? }
+    let last_at = if last == "" { std.u64.MAX } else { page_number(std.bytes.of_str(last)) ?? fail NoGraft { why: "$last is no second" } }
+    let (bytes, from): (Vec<u8>, u64) = ([], 0)
     {
         let m = graft_read(live, key, scale)?
         let notes: Vec<str> = []
@@ -772,14 +1049,18 @@ fn graft_files(live: str, donor: str, to: str, base: str, scale: Scale) needs { 
         std.sys.Stdio.eprintln("graft: $live has ${m.coins.len()} coins and ${m.cold.len()} on the disk, ${m.trades} trades, up to slot ${m.slot} at ${moment(m.now)}. Read after ${graft_ms(start)} ms")
         let d = graft_read(donor, key, scale)?
         std.sys.Stdio.eprintln("graft: $donor has ${d.coins.len()} coins and ${d.trades} trades, up to slot ${d.slot} at ${moment(d.now)}. Read after ${graft_ms(start)} ms")
-        let from = graft_end(base, m.since)?
+        from = if base.starts_with("@") { page_number(std.bytes.of_str(base).view_of()[1..]) ?? fail NoGraft { why: "$base is no second" } } else { graft_end(base, m.since)? }
         std.sys.Stdio.eprintln("graft: both have come out of $base, which ended at ${moment(from)}")
-        let done = m.graft(move d, from)?
+        let done = m.graft_part(move d, from, only, last_at)?
         std.sys.Stdio.eprintln(done.report(m))
         bytes = m.snapshot()
         std.sys.Stdio.eprintln("graft: joined after ${graft_ms(start)} ms")
     }
-    if Market.restore_with(bytes, key, scale) is .None { fail NoGraft { why: "no engine could read what has come out" } }
+    let back = Market.restore_with(bytes, key, scale) ?? fail NoGraft { why: "no engine could read what has come out" }
+    if only.len() > 0 {
+        graft_part_check(graft_read(live, key, scale)?, back, only, from, last_at - 1)?
+        std.sys.Stdio.eprintln("graft: held against $live after ${graft_ms(start)} ms")
+    }
     graft_put(to, bytes, live, was)?
     std.sys.Stdio.eprintln("graft: $to has ${bytes.len()} bytes, written after ${graft_ms(start)} ms")
 }
