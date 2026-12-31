@@ -278,6 +278,8 @@ fn voting(payee: Key) -> Account {
     for i in 0..32 { data[100 + i] = payee.bytes[i] }
     data[134] = 0x10
     data[135] = 0x27
+    // The slot of the last vote.
+    data[170] = 7
     Account { owner: VOTE, lamports: SOL, data: move data, executable: false }
 }
 
@@ -288,11 +290,12 @@ priv fn Fake.calls_voter(mut f: Fake, writes: bool, mark: u8) {
 }
 
 test "a transaction that only names an account somebody votes with leaves nobody in doubt, unless a program looks at the votes" {
-    // One that looks at nothing, one that looks at the number of the version and at the lamports, and one that looks at what is behind that.
-    let cases: [(Vec<u64>, bool); 3] = [
+    // One that looks at nothing, one that looks at the number of the version, one that looks at who votes with it, and one that looks at the votes.
+    let cases: [(Vec<u64>, bool); 4] = [
         ([word(0xb7, 0, 0, 0, 0), LEAVE], true),
         ([word(0x61, 6, 1, 96, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 3), word(0xb7, 0, 0, 0, 0), LEAVE], true),
-        ([word(0x71, 6, 1, 104, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 7), word(0xb7, 0, 0, 0, 0), LEAVE], false),
+        ([word(0x71, 6, 1, 104, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 7), word(0xb7, 0, 0, 0, 0), LEAVE], true),
+        ([word(0x71, 6, 1, 266, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 7), word(0xb7, 0, 0, 0, 0), LEAVE], false),
     ]
     for i in 0..cases.len() {
         let (f, l) = with_voter(cases[i].0)?
@@ -333,7 +336,7 @@ test "a validator may have the tips of his blocks paid into the account that he 
             word(0x79, 6, 1, 80, 0), word(0xbf, 7, 6, 0, 0), word(0x77, 7, 0, 0, 1), word(0x1f, 6, 7, 0, 0), word(0x7b, 1, 6, 80, 0),
             word(0x79, 8, 1, 10_416, 0), word(0x0f, 8, 7, 0, 0), word(0x7b, 1, 8, 10_416, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
         ],
-        [word(0x71, 6, 1, 10_440, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 7), word(0xb7, 0, 0, 0, 0), LEAVE],
+        [word(0x71, 6, 1, 10_602, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 7), word(0xb7, 0, 0, 0, 0), LEAVE],
     ]
     for i in 0..2 {
         let (f, l) = with_voter(gives[i])?
@@ -348,5 +351,204 @@ test "a validator may have the tips of his blocks paid into the account that he 
             assert l.bank.store.sure(who(20)) && l.bank.store.balance(who(20)) == 5 * SOL && l.bank.store.balance(who(71)) == 6 * SOL
             assert !l.bank.store.kept[place].vague && l.fill.tried == 1 && l.fill.hung == 0 && l.fill.shaky + l.fill.shaky_failed == 0
         } else { assert !l.bank.store.sure(who(20)) && l.fill.hung == 1 && l.fill.shaky == 1 }
+        // If nobody knows how such a transaction has ended, it is only the lamports that nobody knows, also when somebody has voted since.
+        f.others.put(who(22), of_program(who(70), SOL, 0))
+        f.hides(who(1), who(20), 3)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        l.bank.store.spoil(who(20))
+        f.calls(who(20), who(71), 4)
+        f.open.push(spec_t_tx_with_sig(who(1), [Step { program: VOTE, accounts: [(who(71), false, true), (who(1), true, true)], data: [14, 0, 0, 0] }], who(99), 5))
+        f.costs(who(1), 0)
+        f.calls(who(22), who(71), 6)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 103 && l.bank.store.only_votes(place) && l.bank.store.kept[place].vague
+        assert l.fill.shaky == i + 1 + i && l.bank.store.sure(who(22)) == (i == 0)
     }
+}
+
+test "of a vote account that was read late only the votes are in doubt, unless somebody has done more than to vote since" {
+    for votes in [true, false] {
+        let (f, l) = with_voter([word(0xb7, 0, 0, 0, 0), LEAVE])?
+        // Nobody has asked for it when somebody votes with it, or takes something out, and what the server says of it is older than that.
+        f.open.push(spec_t_tx_with_sig(who(1), [Step { program: VOTE, accounts: [(who(71), false, true), (who(1), true, true)], data: if votes { [14, 0, 0, 0] } else { [3, 0, 0, 0] } }], who(99), 1))
+        f.costs(who(1), 0)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 101 && !l.bank.store.knows(who(71))
+        f.calls_voter(false, 2)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 102 && l.bank.store.only_votes(l.bank.store.place(who(71))) == votes && l.fill.shaky == (if votes { 0 } else { 1 }) && l.bank.store.sure(who(4)) == votes
+    }
+}
+
+test "with other votes there is as much of everything in a vote account as before, and it is as long" {
+    // Two votes, a slot that is final, two epochs with somebody who may vote, one with credits, and the last vote.
+    let data = voting(who(9)).data
+    data.truncate(145)
+    data.push_u64_le(2)
+    for i in 0u8..26 { data.push(i) }
+    data.push(1)
+    data.push_u64_le(488_000_000)
+    data.push_u64_le(2)
+    for i in 0u8..80 { data.push(i) }
+    data.push_u64_le(1)
+    for i in 0u8..24 { data.push(i) }
+    data.push_u64_le(488_000_031)
+    data.push_u64_le(1_798_000_000)
+    let other = other_votes(data)
+    assert other.len() == data.len()
+    // Whose it is, who gets what, how much there is of everything, and who may vote.
+    assert other.view_of()[0..153].eq(data.view_of()[0..153]) && other[179] == 1 && other.view_of()[188..276].eq(data.view_of()[188..276]) && std.bytes.load_u64_le(other, 276) == 1
+    // The slots of the votes, the final one, the credits, and the last vote.
+    for at in [154u64, 167, 180, 292, 308, 316] { assert std.bytes.load_u64_le(other, at) != std.bytes.load_u64_le(data, at) }
+    // One that nobody can read to its end has other data from there on.
+    data.truncate(200)
+    assert other_votes(data).len() == 200 && !other_votes(data).view_of().eq(data)
+}
+
+/// Moves as many coins from the first account to the second as the order says. If there are not enough, it fails. With 77 it leaves 77 in the second one,
+/// whatever was in there.
+priv fn mover() -> Vec<u64> {
+    [
+        word(0x79, 8, 1, 21_024, 0), word(0x55, 8, 0, 3, 77), word(0x7b, 1, 8, 10_664, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
+        word(0x79, 6, 1, 160, 0), word(0x3d, 6, 8, 2, 0), word(0xb7, 0, 0, 0, 1), LEAVE,
+        word(0x1f, 6, 8, 0, 0), word(0x7b, 1, 6, 160, 0), word(0x79, 7, 1, 10_664, 0), word(0x0f, 7, 8, 0, 0), word(0x7b, 1, 7, 10_664, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
+    ]
+}
+
+/// `from` pays for a transaction in which that program moves so many coins from one account to another.
+priv fn Fake.shifts(mut f: Fake, payer: Key, from: Key, to: Key, coins: u64, mark: u8) {
+    let data: Vec<u8> = []
+    data.push_u64_le(coins)
+    f.open.push(spec_t_tx_with_sig(payer, [Step { program: TOKEN, accounts: [(from, false, true), (to, false, true)], data: move data }], who(99), mark))
+    f.costs(payer, 0)
+}
+
+/// Token accounts 41 of wallet 1, 43 of wallet 2, and 44 and 45 of wallet 3 with 1,000 coins each. The coin is account 40. A program that nobody can run
+/// here is called by wallet 1 with accounts 41 and 43, and with that of the coin.
+priv fn after_purses() -> (Fake, Live) fails { BadSeed } {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL)])
+    f.others.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(mover()), executable: true })
+    for one in [(who(41), who(1)), (who(43), who(2)), (who(44), who(3)), (who(45), who(3))] {
+        f.others.put(one.0, Account { owner: TOKEN, lamports: SOL, data: test_spl_token_data(who(40), one.1, 1_000, .None, .None), executable: false })
+    }
+    let coin = Vec.zeroed_u8(82)
+    coin.put_u64_le(36, 4_000_000)
+    coin[45] = 1
+    f.others.put(who(40), Account { owner: TOKEN, lamports: SOL, data: move coin, executable: false })
+    let l = fake_live()?
+    f.open.push(spec_t_tx_with_sig(who(1), [Step {
+        program: key("Secret1111111111111111111111111111111111111"),
+        accounts: [(who(1), true, true), (who(41), false, true), (who(43), false, true), (who(40), false, true), (TOKEN, false, false)], data: [1],
+    }], who(99), 1))
+    f.costs(who(1), 0)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    (move f, move l)
+}
+
+test "of an account for coins only the sum is in doubt if nobody who signs has a say over it, and whoever pays in is not in doubt" {
+    let (f, l) = after_purses()?
+    assert l.fill.unknown == 1
+    // Wallet 1 has signed it, and may have closed its own.
+    assert !l.bank.store.firm(who(41)) && !l.bank.store.only_coins(l.bank.store.place(who(41)))
+    for one in [who(43), who(40)] { assert !l.bank.store.sure(one) && !l.bank.store.firm(one) && l.bank.store.only_coins(l.bank.store.place(one)) }
+    // Whoever pays in has the same after it whatever was in there. So does whoever gets a part that is there for certain.
+    f.shifts(who(3), who(44), who(43), 10, 2)
+    f.shifts(who(2), who(43), who(45), 20, 3)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 102 && l.fill.tried == 2 && l.fill.hung == 0 && l.fill.shaky + l.fill.shaky_failed == 0
+    assert l.bank.store.sure(who(44)) && l.bank.store.holds_coins(who(44)) == 990 && l.bank.store.sure(who(45)) && l.bank.store.holds_coins(who(45)) == 1_020
+    // The sum stays in doubt all the same, and with it what is worth something.
+    assert l.bank.store.holds_coins(who(43)) == 990 && l.bank.store.only_coins(l.bank.store.place(who(43))) && l.bank.store.is_stale(who(43))
+    // Whoever takes out more than half of it is in doubt, and so is whoever gets that. Again it is only the sum.
+    f.shifts(who(2), who(43), who(45), 700, 4)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.firm(who(45)) && l.bank.store.only_coins(l.bank.store.place(who(45)))
+    // A second run is as sure as the first one.
+    let .Some(hand) = f.over_again()? else { assert false; return }
+    assert hand.at == 103 && hand.store.sure(who(44)) && !hand.store.sure(who(43)) && !hand.store.sure(who(45))
+}
+
+test "a sum that a transaction leaves whatever was there before is in doubt no longer, and one that it takes from another in doubt is" {
+    let (f, l) = after_purses()?
+    f.shifts(who(3), who(44), who(43), 77, 2)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 102 && l.fill.tried == 1 && l.fill.hung == 0 && l.bank.store.sure(who(43)) && l.bank.store.holds_coins(who(43)) == 77
+    // Another program leaves in the second account what is in the first.
+    let (f, l) = after_purses()?
+    f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf([word(0xb7, 0, 0, 0, 0), LEAVE]), executable: true })
+    f.open.push(spec_t_tx_with_sig(who(3), [Step { program: who(70), accounts: [(who(43), false, true), (who(45), false, true)], data: [] }], who(99), 2))
+    f.costs(who(3), 0)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    // Whoever only names it is not in doubt, and nor is it in doubt less than before.
+    assert l.fill.at == 102 && l.fill.tried == 1 && l.fill.hung == 0 && l.bank.store.sure(who(45)) && l.bank.store.only_coins(l.bank.store.place(who(43)))
+}
+
+/// Token account 43 with so many coins, as a try leaves it.
+priv fn left_with(coins: u64) -> TriedStand {
+    TriedStand { key: who(43), owner: TOKEN, lamports: SOL, data: with_sum(TOKEN, test_spl_token_data(who(40), who(2), 1_000, .None, .None), coins) }
+}
+
+test "a try says nothing if a sum that was certain comes out as another, or one in doubt has moved by something else" {
+    let (_, l) = after_purses()?
+    let loose = [Stake { key: who(43), lamports: SOL, coins: 990 }]
+    let o = Outcome { refusal: .None, units: 10, events: [], holdings: [], doubt: false, origin: ORIGIN_EMPTY, log: [] }
+    // It has 1,000 now, ten more than before. In the try it had 495.
+    for one in [(505u64, true), (504, false), (1_000, true)] {
+        let (hung, even): (Vec<Key>, Vec<Key>) = ([], [])
+        let p = Tried { refusal: .None, before: [Stake { key: who(43), lamports: SOL, coins: 495 }], stands: [left_with(one.0)] }
+        assert p.like(o, l.bank.store, loose, mut hung, mut even) == one.1 && hung.len() == 0 && even.len() == (if one.0 == 1_000 { 1 } else { 0 })
+        // Nobody was in doubt about it before.
+        assert p.like(o, l.bank.store, [], mut hung, mut even) == (one.0 == 1_000)
+    }
+}
+
+/// An account of wallet 1 with so many coins. `state` is 1, or 2 if somebody has frozen it.
+priv fn purse(coins: u64, state: u8) -> Account {
+    let data = test_spl_token_data(who(40), who(1), coins, .None, .None)
+    data[108] = state
+    Account { owner: TOKEN, lamports: SOL, data: move data, executable: false }
+}
+
+test "a purse is the same purse only if nothing but what is in it is another" {
+    let s = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    s.put(who(41), purse(1_000, 1))
+    let looks = s.shape(s.place(who(41)))
+    assert looks != 0
+    s.put(who(41), purse(7, 1))
+    assert s.shape(s.place(who(41))) == looks
+    s.put(who(41), purse(7, 2))
+    assert s.shape(s.place(who(41))) != looks && s.shape(s.place(who(41))) != 0
+    // How many there are of a coin counts, and an account of 355 bytes is that of several who sign together.
+    let coin = Vec.zeroed_u8(82)
+    coin[45] = 1
+    s.put(who(40), Account { owner: TOKEN, lamports: SOL, data: coin.clone(), executable: false })
+    let looks = s.shape(s.place(who(40)))
+    coin[36] = 9
+    s.put(who(40), Account { owner: TOKEN, lamports: SOL, data: coin.clone(), executable: false })
+    assert looks != 0 && s.shape(s.place(who(40))) != looks && !s.in_hand(s.place(who(40)), [who(1)])
+    // Whoever may make more of it.
+    for i in 0..32 { coin[4 + i] = who(1).bytes[i] }
+    s.put(who(40), Account { owner: TOKEN, lamports: SOL, data: coin.clone(), executable: false })
+    assert s.in_hand(s.place(who(40)), [who(2), who(1)]) && !s.in_hand(s.place(who(40)), [who(2)])
+    // The younger kind names more who have a say behind the rest.
+    let younger = Vec.zeroed_u8(300)
+    younger[45] = 1
+    younger[165] = 1
+    for i in 0..32 { younger[203 + i] = who(5).bytes[i] }
+    s.put(who(42), Account { owner: TOKEN_2022, lamports: SOL, data: younger.clone(), executable: false })
+    assert s.shape(s.place(who(42))) != 0 && s.in_hand(s.place(who(42)), [who(5)]) && !s.in_hand(s.place(who(42)), [who(6)])
+    let several = Vec.zeroed_u8(355)
+    several[45] = 1
+    several[165] = 1
+    s.put(who(42), Account { owner: TOKEN_2022, lamports: SOL, data: move several, executable: false })
+    assert s.shape(s.place(who(42))) == 0
 }

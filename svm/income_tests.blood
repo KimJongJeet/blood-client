@@ -44,8 +44,8 @@ test "a vote account says who gets the fees of a block" {
     let (voter, itself, another) = (key("AgasPtDaFpC1b9Zuj2xG5CzppnnySEE6F59Yk9KszXzZ"), key("JUPiTERkf97eKN222JwY7bkpWuJnwqKtT44fsbJfhkr"), key("GnC339vkyXRm1jRX69dt9mapPPu2LbzXfSDoxc91qta6"))
     let (voter_with, itself_with, another_with) = (key("CcaHc2L43ZWjwCHART3oZoJvHLAe9hzT2DJNUpBzoTN1"), key("CatzoSMUkTRidT5DwBxAC2pEtnwMBTpkCepHkFgZDiqb"), key("FKsC411dik9ktS6xPADxs4Fk2SCENvAiuccQHLAPndvk"))
     assert read_payee(voter, voter_with, vote_head(TO_VOTER)) == Payee { who: voter, certain: true }
-    // What is in a vote account nobody follows here.
-    assert read_payee(itself, itself_with, vote_head(TO_ITSELF)) == Payee { who: SYSTEM, certain: true }
+    // This one keeps them in the account that he votes with.
+    assert read_payee(itself, itself_with, vote_head(TO_ITSELF)) == Payee { who: itself_with, certain: true, itself: true }
     assert read_payee(another, another_with, vote_head(TO_ANOTHER)) == Payee { who: key("2FL6757bjpBe1datbq91eKDCp7Jqpce5HC8aZ6eTYpef"), certain: true }
     // Somebody else has a share in the fees.
     let shared = vote_head(TO_VOTER)
@@ -109,7 +109,31 @@ test "what is too little for an account of its own nobody gets" {
     assert l.fill.at == 101 && l.bank.store.knows(who(8)) && l.bank.store.balance(who(8)) == 0
 }
 
-test "whoever has only a share in the fees of his blocks is in doubt, and nobody follows a vote account" {
+test "a validator who keeps the fees of his blocks in the account that he votes with is not in doubt about them" {
+    let payees: Vec<Payee> = []
+    for _ in 0..20 { payees.push(Payee { who: who(71), certain: true, itself: true }) }
+    let (f, l) = earning(payees)?
+    f.others.put(who(71), voting(who(71)))
+    f.sends(who(1), who(2), SOL, 1, false)
+    f.tips(who(3), 700, 2)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    let place = l.bank.store.place(who(71))
+    assert l.fill.at == 101 && l.bank.store.balance(who(71)) == SOL + 5_000 + 700
+    // What he has voted since is all that nobody knows of it.
+    assert l.bank.store.only_votes(place) && !l.bank.store.kept[place].vague
+    // The same account of a program is not one that anybody votes with, and gets nothing.
+    let payees: Vec<Payee> = []
+    for _ in 0..20 { payees.push(Payee { who: who(71), certain: true }) }
+    let (f, l) = earning(payees)?
+    f.others.put(who(71), voting(who(71)))
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.bank.store.balance(who(71)) == SOL && l.bank.store.kept[l.bank.store.place(who(71))].vague
+}
+
+test "whoever has only a share in the fees of his blocks is in doubt" {
     let payees = all_for(who(9), false, 2)
     payees.push(Payee { who: SYSTEM, certain: true })
     payees.push(Payee { who: SYSTEM, certain: true })

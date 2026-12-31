@@ -13,18 +13,69 @@
 /// The same goes for the accounts that validators vote with. What votes change there nobody knows here, and bots name such accounts all the time without
 /// anybody reading them. They are tried with other data. Some validators have the tips of their blocks paid into theirs: the tip program names it as one
 /// that it writes to then, but only the vote program could change more of it than its lamports, and nobody runs that one here.
+///
+/// And of the accounts that hold coins it is often only how many. Everybody who trades on pump.fun pays into the same few accounts for its fees. After one
+/// transaction in doubt nobody knows what is in those, and still it makes no difference to anybody who only pays in. They are tried with other sums, and
+/// the same has to come in or go out each time. With the coin itself it is how many there are of it: bots name it as if they wrote to it.
 namespace svm
 
 /// An account that a transaction may write to, as it stood after a try.
 priv struct TriedStand { key: Key, owner: Key, lamports: u64, data: Vec<u8> }
 
-/// How a transaction ended that was only tried, and how the accounts stood then if it went through.
-struct Tried { refusal: Option<Refusal>, stands: Vec<TriedStand> }
+/// What an account has: so many lamports, and so many coins if it holds some.
+@derive(Copy) priv struct Stake { key: Key, lamports: u64, coins: u64 }
+
+/// How a transaction ended that was only tried, what the accounts in doubt had before it, and how the accounts stood then if it went through.
+struct Tried { refusal: Option<Refusal>, before: Vec<Stake>, stands: Vec<TriedStand> }
 
 /// So much more than four times of what we think is there when it is tried with a lot.
 priv const TRY_MORE: u64 = 1_000_000_000_000
 /// How the orders of the vote program begin that only vote.
 priv const BALLOTS: [u32; 8] = [2, 6, 8, 9, 12, 13, 14, 15]
+
+/// Where in an account for coins stands how many are in it, and whether they are SOL. And where in that of a coin how many there are of it.
+priv const COINS_AT: u64 = 64
+priv const NATIVE_AT: u64 = 109
+priv const SUPPLY_AT: u64 = 36
+
+/// Where in the youngest kind of a vote account stands whether there is a key for votes that are put together, and how long that one is.
+priv const VOTE_BLS: u64 = 144
+priv const VOTE_BLS_SIZE: u64 = 48
+
+/// What may be in an account that a validator votes with after some other votes. They change neither whose it is nor who gets what, and there is as much of
+/// everything as before. So whoever only reads that, like the program that shares out the tips, reads the same.
+fn other_votes(data: [u8]) -> Vec<u8> {
+    let out = data.to_vec()
+    let kind = if data.len() < VOTE_BLS + VOTE_BLS_SIZE + 9 { 0u32 } else { std.bytes.load_u32_le(data, 0) }
+    let at: u64 = if kind != 3 { 4 } else if data[VOTE_BLS] == 1 { VOTE_BLS + 1 + VOTE_BLS_SIZE } else { VOTE_BLS + 1 }
+    let spots: Vec<u64> = []
+    let end = at
+    let whole = kind == 3
+    // The votes: how late, which slot, and how often confirmed. The last slot that is final, if any. Who may vote in which epoch. What they have earned in
+    // each epoch. The slot and the time of the last one.
+    for part in 0u64..4 {
+        if part == 1 {
+            if whole && end < data.len() && data[end] == 1 { spots.push(end + 1); end += 8 }
+            end += 1
+            continue
+        }
+        if !whole || end + 8 > data.len() { whole = false; break }
+        let many = std.bytes.load_u64_le(data, end)
+        let size: u64 = if part == 0 { 13 } else if part == 2 { 40 } else { 24 }
+        if many > data.len() / size { whole = false; break }
+        end += 8
+        for i in 0..many {
+            if part == 0 { spots.push(end + i * size + 1) } else if part == 3 { spots.push(end + i * size + 8) }
+        }
+        end += many * size
+    }
+    if whole && end + 16 <= data.len() {
+        spots.push(end)
+        spots.push(end + 8)
+        for one in spots { out[one] = out[one] ^ 0x3f }
+    } else { for k in at..out.len() { out[k] = out[k] ^ 0xff } }
+    out
+}
 
 /// Whether an order of the transaction only gives lamports of whoever has signed it to somebody else, or settles what it costs.
 priv fn only_gives(raw: [u8], keys: [Key], order: Order) -> bool {
@@ -63,20 +114,95 @@ fn Transaction.uses(t: Transaction, raw: [u8], keys: [Key], i: u64) -> bool {
     false
 }
 
-/// The accounts that the transaction names and of which only the lamports are in doubt, or what somebody votes, with what we think they have. Somebody who is
-/// only given something by a plain transfer is none of them: it ends the same way whatever he has.
-fn Store.loose(s: Store, t: Transaction, raw: [u8], keys: [Key]) -> Vec<(Key, u64)> {
-    let out: Vec<(Key, u64)> = []
+/// Where in an account of a token program stands the sum that everybody changes who has to do with it, `NO_PLACE` for any other account.
+fn sum_at(owner: Key, data: [u8]) -> u64 {
+    if owner != TOKEN && owner != TOKEN_2022 || data.len() < 82 { return NO_PLACE }
+    if read_holding(owner, data) is .Some(_) { return COINS_AT }
+    // Several who only sign together have an account of 355 bytes.
+    let coin = data[45] == 1 && (data.len() == 82 || data.len() > 165 && data.len() != 355 && data[165] == 1)
+    if coin { SUPPLY_AT } else { NO_PLACE }
+}
+
+/// How such an account looks apart from its sum, 0 for any other account. Next to nobody changes how many there are of a coin. Whoever does so here may well
+/// have done it on the chain, so there the sum counts too.
+fn Store.shape(s: Store, place: u64) -> u64 {
+    if place == NO_PLACE { return 0 }
+    let a: view Account = s.kept[place].account
+    let at = sum_at(a.owner, a.data)
+    if a.lamports == 0 || at == NO_PLACE { return 0 }
+    let from = if at == COINS_AT { at + 8 } else { at }
+    std.hash.xxh64(a.data[from..a.data.len()], std.hash.xxh64(a.data[0..at], a.data.len())) | 1
+}
+
+/// Whether somebody who has signed the transaction, or whom nobody sees, may do more with the account at `place` than to change its sum: close it, hand it
+/// over or change how the coin works.
+fn Store.in_hand(s: Store, place: u64, signers: [Key]) -> bool {
+    let data: [u8] = s.kept[place].account.data
+    let at = sum_at(s.kept[place].account.owner, data)
+    if at == NO_PLACE { return true }
+    if at == COINS_AT { return holds(signers, key_at(data, 32)) || std.bytes.load_u32_le(data, 72) != 0 || std.bytes.load_u32_le(data, 129) != 0 }
+    if holds(signers, key_at(data, 4)) || holds(signers, key_at(data, 50)) { return true }
+    // Whoever has a say over one of the younger kind stands somewhere behind the rest.
+    for i in 166..std.num.max(data.len(), 197) - 31 { for one in signers { if data[i] == one.bytes[0] && key_at(data, i) == one { return true } } }
+    false
+}
+
+/// Whether nothing of the account at `place` is in doubt but its sum, and its lamports if it is vague as well.
+fn Store.only_coins(s: Store, place: u64) -> bool {
+    if place == NO_PLACE || !s.kept[place].stale || !s.kept[place].votes || s.kept[place].guessed { return false }
+    let owner = s.kept[place].account.owner
+    owner == TOKEN || owner == TOKEN_2022
+}
+
+/// Nobody knows the sum of the account at `place`. All else about it is as certain as before.
+fn Store.doubt_coins(mut s: Store, place: u64) {
+    s.sicken(place)
+    s.kept[place].votes = s.only_coins(place) || !s.kept[place].stale && !s.kept[place].guessed
+    s.kept[place].stale = true
+}
+
+/// A transaction has left it with this sum, whatever it was before.
+fn Store.settle_coins(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place == NO_PLACE || !s.kept[place].votes || s.kept[place].account.owner == VOTE && s.kept[place].account.lamports > 0 { return }
+    s.kept[place].stale = false
+    s.kept[place].votes = false
+}
+
+/// The same account with another sum.
+priv fn with_sum(owner: Key, data: [u8], sum: u64) -> Vec<u8> {
+    let out = data.to_vec()
+    let at = sum_at(owner, data)
+    if at != NO_PLACE { for i in 0u64..8 { out[at + i] = (sum >> (8 * i) & 0xff).to_u8() } }
+    out
+}
+
+/// By how much the sum has changed from `was` to that of `data`, whichever way.
+priv fn sum_moved(owner: Key, data: [u8], was: u64) -> u64 { std.bytes.load_u64_le(data, sum_at(owner, data)).wrapping_sub(was) }
+
+/// Whether both are the same account but for the sum.
+priv fn only_other_sum(owner: Key, a: [u8], b: [u8]) -> bool {
+    let at = sum_at(owner, a)
+    if at == NO_PLACE || a.len() != b.len() || sum_at(owner, b) != at { return false }
+    a[0..at].eq(b[0..at]) && a[at + 8..a.len()].eq(b[at + 8..b.len()])
+}
+
+/// The accounts that the transaction names and of which only the lamports are in doubt, the sum, or what somebody votes, with what we think they have.
+/// Somebody who is only given something by a plain transfer is none of them: it ends the same way whatever he has.
+fn Store.loose(s: Store, t: Transaction, raw: [u8], keys: [Key]) -> Vec<Stake> {
+    let out: Vec<Stake> = []
     for i in 0..keys.len() {
         let place = s.place(keys[i])
-        if place == NO_PLACE || !s.kept[place].vague && !s.only_votes(place) || keys[i].native() { continue }
-        if t.uses(raw, keys, i) { out.push((keys[i], s.kept[place].account.lamports)) }
+        if place == NO_PLACE || !s.kept[place].vague && !s.only_votes(place) && !s.only_coins(place) || keys[i].native() { continue }
+        if !t.uses(raw, keys, i) { continue }
+        let at = sum_at(s.kept[place].account.owner, s.kept[place].account.data)
+        out.push(Stake { key: keys[i], lamports: s.kept[place].account.lamports, coins: if at == NO_PLACE { 0 } else { std.bytes.load_u64_le(s.kept[place].account.data, at) } })
     }
     out
 }
 
-/// Tries a transaction with other lamports in the accounts of `other`, and leaves everything as it is. `None` if that says nothing.
-fn Bank.tries(mut b: Bank, raw: [u8], other: [(Key, u64)]) -> Option<Tried> {
+/// Tries a transaction with other lamports or coins in the accounts of `other`, and leaves everything as it is. `None` if that says nothing.
+priv fn Bank.tries(mut b: Bank, raw: [u8], other: [Stake]) -> Option<Tried> {
     let prep = match b.sim_prepare(raw) { .Ok(p) => move p, .Err(_) => return .None }
     let start = std.perf.now_ns()
     let g = Guesses { rich: false, looked: false, purses: [], units: prep.terms.units, sums: [], prices: [] }
@@ -89,14 +215,12 @@ fn Bank.tries(mut b: Bank, raw: [u8], other: [(Key, u64)]) -> Option<Tried> {
     // From here on the store misses the data of these accounts, until `restore`.
     for i in 0..r.held.len() {
         for one in other {
-            if r.held[i].key != one.0 { continue }
-            r.held[i].lamports = one.1
-            r.held[i].was_lamports = one.1
-            if !b.store.only_votes(r.held[i].place) { continue }
-            // Whatever stands behind the number of the version may be something else.
-            let other = r.held[i].data.clone()
-            for k in 4..other.len() { other[k] = other[k] ^ 0xff }
-            r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, move other))
+            if r.held[i].key != one.key { continue }
+            r.held[i].lamports = one.lamports
+            r.held[i].was_lamports = one.lamports
+            let votes = b.store.only_votes(r.held[i].place)
+            if !votes && !b.store.only_coins(r.held[i].place) { continue }
+            r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, if votes { other_votes(r.held[i].data) } else { with_sum(r.held[i].owner, r.held[i].data, one.coins) }))
         }
     }
     let refusal = r.charge_payer(b.store, prep.fee)
@@ -113,7 +237,7 @@ fn Bank.tries(mut b: Bank, raw: [u8], other: [(Key, u64)]) -> Option<Tried> {
     let dark = r.doubt || r.dim || refusal == .Some(.Unknown)
     r.restore(mut b.store)
     b.spent += std.perf.now_ns() - start
-    if dark { .None } else { .Some(Tried { refusal, stands: move stands }) }
+    if dark { .None } else { .Some(Tried { refusal, before: other.to_vec(), stands: move stands }) }
 }
 
 /// How the transaction ends if the accounts of `loose` have half of what we think. If it fails like that, it has to fail in the same way if they have a lot
@@ -121,17 +245,27 @@ fn Bank.tries(mut b: Bank, raw: [u8], other: [(Key, u64)]) -> Option<Tried> {
 ///
 /// An account that is there has what its data costs, or it would be gone, and programs count on that. The tip accounts have no more than that after every
 /// time that somebody has emptied them. One of which we think that it has no more is tried with more than that at once.
-fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [(Key, u64)]) -> Option<Tried> {
-    let (less_of, more_of): (Vec<(Key, u64)>, Vec<(Key, u64)>) = ([], [])
+fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [Stake]) -> Option<Tried> {
+    let (less_of, more_of): (Vec<Stake>, Vec<Stake>) = ([], [])
     let rent = b.store.rent_sysvar()
     for one in loose {
-        let place = b.store.place(one.0)
-        // Of this one only the votes are in doubt.
-        if !b.store.kept[place].vague { less_of.push(one); more_of.push(one); continue }
-        let least = rent.minimum_balance(b.store.kept[place].account.data.len())
-        let more = one.1.saturating_mul(4).saturating_add(TRY_MORE)
-        less_of.push((one.0, if one.1 > least { std.num.max(one.1 / 2, least) } else { more }))
-        more_of.push((one.0, more))
+        let (place, key, lamports) = (b.store.place(one.key), one.key, one.lamports)
+        let data: [u8] = b.store.kept[place].account.data
+        let vague = b.store.kept[place].vague
+        let least = rent.minimum_balance(data.len())
+        let plenty = lamports.saturating_mul(4).saturating_add(TRY_MORE)
+        let (low, high) = if !vague { (lamports, lamports) } else { (if lamports > least { std.num.max(lamports / 2, least) } else { plenty }, plenty) }
+        let at = if b.store.only_coins(place) { sum_at(b.store.kept[place].account.owner, data) } else { NO_PLACE }
+        // Of a coin somebody has burnt a little, if anything. It has no more than before.
+        if at == SUPPLY_AT { let few = one.coins - one.coins / 1_000; less_of.push(Stake { key, lamports: low, coins: few }); more_of.push(Stake { key, lamports: high, coins: few }); continue }
+        if at == NO_PLACE { less_of.push(Stake { key, lamports: low, coins: one.coins }); more_of.push(Stake { key, lamports: high, coins: one.coins }); continue }
+        let many = one.coins.saturating_mul(4).saturating_add(TRY_MORE)
+        let few = if one.coins > 1 { one.coins / 2 } else { many }
+        if std.bytes.load_u32_le(data, NATIVE_AT) == 0 { less_of.push(Stake { key, lamports: low, coins: few }); more_of.push(Stake { key, lamports: high, coins: many }); continue }
+        // If the coins are SOL they are lamports of the account.
+        let bare = lamports - less(one.coins, lamports)
+        less_of.push(Stake { key, lamports: bare.saturating_add(few), coins: few })
+        more_of.push(Stake { key, lamports: bare.saturating_add(many).saturating_add(if vague { TRY_MORE } else { 0 }), coins: many })
     }
     let low = b.tries(raw, less_of)?
     if low.refusal is .Some {
@@ -141,17 +275,25 @@ fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [(Key, u64)]) -> Option<Tried>
     .Some(move low)
 }
 
-/// Whether it ended like that when it really ran, and left the same behind. Whose lamports came out differently comes into `hung`, and who has the same
-/// again into `even`.
-fn Tried.like(p: Tried, o: Outcome, store: Store, mut hung: Vec<Key>, mut even: Vec<Key>) -> bool {
+/// Whether it ended like that when it really ran, and left the same behind. Of a sum in doubt the same has to have come in or gone out. `loose` is what the
+/// accounts in doubt had before it. Whose lamports came out differently comes into `hung`, and who has the same again into `even`.
+fn Tried.like(p: Tried, o: Outcome, store: Store, loose: [Stake], mut hung: Vec<Key>, mut even: Vec<Key>) -> bool {
     if p.refusal != o.refusal { return false }
     for one in p.stands {
         let place = store.place(one.key)
         if place == NO_PLACE { if one.lamports > 0 { return false }; continue }
         let is: view Account = store.kept[place].account
         if (is.lamports == 0) != (one.lamports == 0) { return false }
-        if is.lamports == 0 { continue }
-        if is.owner != one.owner || !store.only_votes(place) && !is.data.view_of().eq(one.data) { return false }
+        if is.lamports == 0 { even.push(one.key); continue }
+        if is.owner != one.owner { return false }
+        if !store.only_votes(place) && !is.data.view_of().eq(one.data) {
+            if !only_other_sum(one.owner, is.data, one.data) { return false }
+            let same = for i in 0..loose.len() {
+                if loose[i].key == one.key { break sum_moved(is.owner, is.data, loose[i].coins) == sum_moved(one.owner, one.data, p.before[i].coins) && is.lamports.wrapping_sub(loose[i].lamports) == one.lamports.wrapping_sub(p.before[i].lamports) }
+            } else { false }
+            if !same { return false }
+            continue
+        }
         if is.lamports != one.lamports { hung.push(one.key) } else { even.push(one.key) }
     }
     true

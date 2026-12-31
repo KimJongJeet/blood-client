@@ -174,11 +174,11 @@ test "what the votes have earned goes into the vote accounts when an epoch begin
     l.receive(f.shut())
     f.serves(mut l, false)
     assert l.fill.at == 4_063 && l.fill.shaky == 0
-    for one in [who(71), who(73)] { assert l.bank.store.only_votes(l.bank.store.place(one)) }
-    assert !l.bank.store.vague(who(71)) && l.bank.store.vague(who(73))
+    for one in [who(71), who(73)] { assert l.bank.store.only_votes(l.bank.store.place(one)) && !l.bank.store.vague(one) }
     l.receive(f.shut())
     f.serves(mut l, false)
-    assert l.fill.at == 4_064 && l.bank.store.vague(who(71)) && l.bank.store.only_votes(l.bank.store.place(who(71)))
+    assert l.fill.at == 4_064
+    for one in [who(71), who(73)] { assert l.bank.store.only_votes(l.bank.store.place(one)) && l.bank.store.vague(one) }
     // What the server knows of this one is from before.
     f.sends(who(1), who(72), SOL, 3, false)
     l.receive(f.shut())
@@ -190,6 +190,6 @@ test "what the votes have earned goes into the vote accounts when an epoch begin
         l.receive(f.shut())
         f.serves(mut l, true)
     }
-    for one in [who(71), who(72)] { assert l.bank.store.only_votes(l.bank.store.place(one)) && !l.bank.store.vague(one) }
-    assert l.bank.store.vague(who(73)) && l.fill.shaky == 0
+    for one in [who(71), who(72), who(73)] { assert l.bank.store.only_votes(l.bank.store.place(one)) && !l.bank.store.vague(one) }
+    assert l.fill.shaky == 0
 }

@@ -23,17 +23,28 @@ pub const GRADE_EXACT: u8 = 2
 /// `grades` says what each of them is worth; without any, all are exact. `from`: from that slot on each exact one was as it is at `slot` (0: the
 /// same as `slot`). `block`: the block that was asked for, and `frame` that block the way the node's pipe sends one, empty if the server has none.
 /// `payees`: one for each slot, none if the server does not know. `collectors`: who gets the rewards of validators at the end of an epoch, besides their
-/// vote accounts. `ends`: how the transactions have ended that were asked for, nothing at all if nobody has said so.
+/// vote accounts. `ends`: how the transactions have ended that were asked for, nothing at all if nobody has said so. `aged`: the accounts of
+/// which the newest snapshot says nothing, although somebody may have written to them (`Answer.unlisted`).
 pub struct Answer {
     slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>>, grades: Vec<u8> = [], from: u64 = 0, block: u64 = 0, frame: Vec<u8> = [], number: u64 = 0,
-    payees: Vec<Payee> = [], collectors: Vec<Key> = [], ends: Vec<u8> = [],
+    payees: Vec<Payee> = [], collectors: Vec<Key> = [], ends: Vec<u8> = [], aged: Vec<Aged> = [],
 }
+
+/// An account of an answer, the one in `place`, that was right at `slot`, and what it is there for certain since `changed` (0: it was gone at `slot`).
+@derive(Copy, std.Eq) pub struct Aged { place: u64, slot: u64, changed: u64 }
 
 /// What the answer is worth for its account number `i`.
 pub fn Answer.grade(a: Answer, i: u64) -> u8 { if a.grades.len() == 0 { GRADE_EXACT } else if i < a.grades.len() { a.grades[i] } else { GRADE_UNKNOWN } }
 
 /// The slot at which all exact accounts of the answer are right.
 pub fn Answer.since(a: Answer) -> u64 { if a.from > 0 { a.from } else { a.slot } }
+
+/// A snapshot that is built on the full one of slot `base` lists every account that anybody has written to since then, and those that were there at `base`
+/// and are gone now. So one that was right after `base` and does not stand in it is still the same. Only one that came after `base` can be gone again
+/// without a word.
+pub fn Answer.unlisted(mut a: Answer, base: u64) {
+    for one in a.aged { if one.slot >= base && one.changed <= base && one.place < a.grades.len() { a.grades[one.place] = GRADE_EXACT } }
+}
 
 /// Our end of the line to the clerk. `idle`: there is no state server that he could ask.
 pub linear struct Clerk {
@@ -77,7 +88,7 @@ priv const CLERK_LINE: u64 = 8
 }
 
 /// One account of a reply. `exact`: its value is right at `slot`; a server that does not say so yet means it with `known`, `sure` and not `stale`.
-/// `partial`: out of a snapshot that is still being loaded.
+/// `partial`: out of a snapshot that is still being loaded. `changedSlot`: the slot of the snapshot that has brought the value.
 @derive(std.Json) priv struct StateAccountItem {
     slot: u64
     known: bool
@@ -85,6 +96,7 @@ priv const CLERK_LINE: u64 = 8
     stale: bool
     exact: Option<bool> = .None
     partial: bool = false
+    changedSlot: Option<u64> = .None
     account: Option<StateAccountData> = .None
 }
 
@@ -94,6 +106,10 @@ priv const CLERK_LINE: u64 = 8
     exactSlot: Option<u64> = .None
     accounts: Vec<StateAccountItem>
 }
+
+/// What the server says about its snapshots. `exactSlot`: the slot of the newest one, and `baseSlot`: that of the full one on which it is built.
+@derive(Copy, std.Json) priv struct StateLayers { exactSlot: u64, baseSlot: u64 }
+@derive(std.Json) priv struct StateHealth { heal: Option<StateLayers> = .None }
 
 @derive(std.Json) priv struct RpcBlockTx { transaction: Vec<str> }
 @derive(std.Json) priv struct RpcBlock { blockhash: str, parentSlot: u64, blockTime: Option<u64> = .None, transactions: Vec<RpcBlockTx> }
@@ -224,6 +240,8 @@ pub fn Clerk.epoch_info(c: Clerk) -> Option<(u64, u64, u64)> {
 priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let ClerkDesk { url, asks, answers, epochs } = move desk
     let local_ok = clerk_is_local_url(url)
+    // The newest snapshot that the server has told of, and the one on which that is built.
+    let layers = (0u64, 0u64)
     provide { http.ClientFetch(clerk_reach(url)) } {
         while true {
             match (try asks.recv()) {
@@ -257,6 +275,10 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
                         fetch_local_state_accounts(url, ask)
                     } else {
                         Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
+                    }
+                    if out.aged.len() > 0 {
+                        if layers.0 != out.from { layers = fetch_layers(url) }
+                        if layers.0 == out.from { out.unlisted(layers.1) }
                     }
                     out.number = ask.number
                     let _ = answers.send(move out)
@@ -313,6 +335,22 @@ priv fn fetch_local_state_accounts(url: str, ask: Ask) -> Answer needs { http.Cl
 
     // Local mock / loopback JSON-RPC server without `/state/accounts` route: query same loopback `url` only.
     fetch_local_rpc_accounts(url, ask)
+}
+
+/// The slot of the server's newest snapshot and that of the full one on which it is built, 0 if it does not say so.
+priv fn fetch_layers(url: str) -> (u64, u64) needs { http.Client } {
+    let request = http.ClientRequest.get(if url.ends_with("/") { "${url}state/health" } else { "$url/state/health" })
+        .with_timeout(http.ClientTimeout { total_ms: EPOCH_REPLY_MS }).with_max_response_bytes(EPOCH_REPLY_MOST)
+    match (try http.Client.execute(request)) {
+        .Ok(reply) => if reply.status == 200 { read_layers_reply(reply.body) } else { (0, 0) },
+        .Err(_) => (0, 0),
+    }
+}
+
+/// Finds the two slots in what the server says about its health.
+pub fn read_layers_reply(text: [u8]) -> (u64, u64) {
+    let reply: Option<StateHealth> = try { .Some(std.json.decode_bytes<StateHealth>(text)?) } catch { std.json.Bad { .. } => .None }
+    if reply is .Some(said) && said.heal is .Some(is) { (is.exactSlot, is.baseSlot) } else { (0, 0) }
 }
 
 /// Local loopback JSON-RPC `getMultipleAccounts` fallback (strictly refuses non-local URLs).
@@ -536,7 +574,11 @@ pub fn read_state_accounts_reply(text: [u8], ask: Ask) -> Option<Answer> {
     let newest = said.exactSlot ?? 0
     for item in said.accounts {
         // What was right at an older slot than that of the newest snapshot has been touched since, and that snapshot has nothing about it.
-        let exact = (item.exact ?? (item.known && item.sure && !item.stale)) && item.slot >= newest
+        let right = item.exact ?? (item.known && item.sure && !item.stale)
+        let exact = right && item.slot >= newest
+        if right && !exact && item.slot > 0 {
+            out.aged.push(Aged { place: out.grades.len(), slot: item.slot, changed: if item.account is .Some { item.changedSlot ?? NO_PLACE } else { 0 } })
+        }
         let grade = if exact { GRADE_EXACT } else if item.partial || item.known && item.account is .Some { GRADE_PARTIAL } else { GRADE_UNKNOWN }
         if exact { least = less(least, item.slot) }
         out.grades.push(grade)

@@ -1117,9 +1117,28 @@ test "TDD-6: clerk.blood has zero external RPC URLs, enforces local blood-state 
     let .Some(old) = read_state_accounts_reply(std.bytes.of_str(old_state), ask) else { assert false; return }
     assert old.since() == 499 && old.grade(0) == GRADE_EXACT
     // It names the slot of its newest snapshot too. What it knows of an account for an older slot only does not make the rest older.
-    let mixed_state = "{\"slot\":555,\"exactSlot\":540,\"accounts\":[{\"slot\":520,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":true,\"account\":{\"lamports\":42000,\"owner\":\"${TOKEN.text()}\",\"executable\":false,\"space\":3,\"dataBase64\":\"AQID\"}},{\"slot\":540,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":true,\"account\":null}]}"
+    let mixed_state = "{\"slot\":555,\"exactSlot\":540,\"accounts\":[{\"slot\":520,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":true,\"changedSlot\":510,\"account\":{\"lamports\":42000,\"owner\":\"${TOKEN.text()}\",\"executable\":false,\"space\":3,\"dataBase64\":\"AQID\"}},{\"slot\":540,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":true,\"account\":null}]}"
     let .Some(mixed) = read_state_accounts_reply(std.bytes.of_str(mixed_state), ask) else { assert false; return }
     assert mixed.since() == 540 && mixed.grade(0) == GRADE_PARTIAL && mixed.grade(1) == GRADE_EXACT
+    // Its newest snapshot lists whatever has changed since the full one on which it is built. So one that was right after that, and is not listed, is still
+    // the same. If it was right before that only, somebody may have written to it in between.
+    assert mixed.aged == [Aged { place: 0, slot: 520, changed: 510 }]
+    mixed.unlisted(521)
+    assert mixed.grade(0) == GRADE_PARTIAL && mixed.grade(1) == GRADE_EXACT
+    // One that has come after the full one may be gone again without standing in the newest.
+    mixed.unlisted(509)
+    assert mixed.grade(0) == GRADE_PARTIAL && mixed.grade(1) == GRADE_EXACT
+    mixed.unlisted(510)
+    assert mixed.since() == 540 && mixed.grade(0) == GRADE_EXACT && mixed.grade(1) == GRADE_EXACT
+    // The same goes for one that was gone then. One that was never right stays unknown.
+    let gone_state = "{\"slot\":555,\"exactSlot\":540,\"accounts\":[{\"slot\":520,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":true,\"changedSlot\":515,\"account\":null},{\"slot\":520,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":false,\"account\":null}]}"
+    let .Some(gone) = read_state_accounts_reply(std.bytes.of_str(gone_state), ask) else { assert false; return }
+    assert gone.grade(0) == GRADE_UNKNOWN
+    gone.unlisted(500)
+    assert gone.grade(0) == GRADE_EXACT && gone.grade(1) == GRADE_UNKNOWN
+    // The server names both slots when it is asked for its health.
+    assert read_layers_reply(b"{\"ready\":true,\"heal\":{\"exactSlot\":540,\"lagSlots\":15,\"baseSlot\":500}}") == (540, 500)
+    assert read_layers_reply(b"{\"ready\":true}") == (0, 0) && read_layers_reply(b"no") == (0, 0)
     // A reply that does not fit the question says nothing.
     assert read_state_accounts_reply(std.bytes.of_str(good_state), Ask { keys: [k1], least: 0 }) is .None
 

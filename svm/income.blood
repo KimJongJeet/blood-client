@@ -10,9 +10,9 @@
 namespace svm
 
 /// Who gets the fees of a block at its end. `certain`: he gets all of them. If not, somebody else has a share in them, or we know no more than who has made
-/// the block. `SYSTEM` for one that puts them into its vote account: what is in those nobody follows here.
+/// the block. `itself`: it is the account that he votes with.
 @derive(Copy, Eq)
-pub struct Payee { who: Key, certain: bool }
+pub struct Payee { who: Key, certain: bool, itself: bool = false }
 
 /// What a block has brought so far: what its signatures cost, and its tips. `open`: nobody knows whether all of that was really paid.
 @derive(Copy)
@@ -42,7 +42,7 @@ pub fn read_payee(leader: Key, vote: Key, account: Account) -> Payee {
     if kind < VOTE_KIND { return Payee { who: leader, certain: true } }
     if kind > VOTE_KIND { return Payee { who: leader, certain: false } }
     let who = key_at(data, VOTE_PAYEE)
-    Payee { who: if who == vote { SYSTEM } else { who }, certain: std.bytes.load_u16_le(data, VOTE_SHARE) == 10_000 }
+    Payee { who, certain: std.bytes.load_u16_le(data, VOTE_SHARE) == 10_000, itself: who == vote }
 }
 
 /// Who gets the rewards of the validator that votes with the account `vote`, if it is somebody else than that account.
@@ -108,18 +108,19 @@ fn Live.pay_maker(mut l: Live) {
     let place = l.bank.store.place(payee.who)
     // Nobody has told us in time what he had. From now on the server's word about him is too old, as if he had voted.
     if place == NO_PLACE { l.fill.voters.insert(payee.who, l.market.slot); return }
-    l.bank.store.take_fees(place, earned, payee.certain)
+    l.bank.store.take_fees(place, earned, payee)
 }
 
 /// Puts the fees of a block into the account at `place`.
-priv fn Store.take_fees(mut s: Store, place: u64, earned: Earned, certain: bool) {
-    let mine = s.kept[place].account.owner == SYSTEM
+priv fn Store.take_fees(mut s: Store, place: u64, earned: Earned, payee: Payee) {
+    let mine = s.kept[place].account.owner == (if payee.itself { VOTE } else { SYSTEM })
     if mine {
-        let is = settle_fees_simd0096(earned.base, earned.tips, s.kept[place].account.lamports, s.rent_sysvar().minimum_balance(0))
+        let least = s.rent_sysvar().minimum_balance(s.kept[place].account.data.len())
+        let is = settle_fees_simd0096(earned.base, earned.tips, s.kept[place].account.lamports, least)
         s.kept[place].account.lamports = is.new_collector_lamports
         s.kept[place].changed = s.slot
     }
     s.wrote_to(place)
     // A program's account gets nothing, or so it is said.
-    if !mine || !certain || earned.open { s.blur(place) }
+    if !mine || !payee.certain || earned.open { s.blur(place) }
 }

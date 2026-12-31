@@ -43,6 +43,9 @@ priv const FILL_DIM_OLD: u64 = 600
 priv const FILL_LEAP: u64 = 400
 /// How often the log hears how things go.
 priv const FILL_TELL_NS: u64 = 60_000_000_000
+/// The log hears of so many accounts and transactions in a block with which a doubt begins, and of so many altogether.
+priv const ROOTS_EACH: u64 = 6
+priv const ROOTS_MOST: u64 = 2_000
 /// How often a block that is missing is asked for before everything begins once more.
 priv const FILL_TRIES: u64 = 5
 /// So long an engine that runs waits for blocks that the server does not have yet. The node digs for what it has missed, and whoever begins once more never
@@ -129,6 +132,8 @@ pub struct Fill {
     absent: std.SecureMap<Key, u64>
     /// Accounts that votes write to, and in which slot the last one did. Votes are not run: they only cost their voter the fee.
     voters: std.SecureMap<Key, u64>
+    /// The same for those with which the vote program has done something else than to vote.
+    movers: std.SecureMap<Key, u64>
     /// Questions that wait for a clerk, and those that somebody is at. The number of the next one, and the one up to which all are answered.
     out: Vec<Errand> = []
     road: Vec<Errand> = []
@@ -189,6 +194,11 @@ pub struct Fill {
     /// Transactions that name somebody whose lamports are in doubt, and for how many of them that made a difference.
     tried: u64 = 0
     hung: u64 = 0
+    /// So many times something was in doubt that did not get it from anybody.
+    roots: u64 = 0
+    root_slot: u64 = 0
+    root_said: u64 = 0
+    roots_said: u64 = 0
     fared: Vec<Fared> = []
     taints: Vec<Taint> = []
     told: u64 = 0
@@ -235,7 +245,7 @@ pub struct Fill {
 
 pub fn Fill.off() -> Fill {
     let secret = std.crypto.SipKey.from_bytes([0x5c; 16])
-    Fill { asked: std.SecureMap.with_key(secret), absent: std.SecureMap.with_key(secret), voters: std.SecureMap.with_key(secret) }
+    Fill { asked: std.SecureMap.with_key(secret), absent: std.SecureMap.with_key(secret), voters: std.SecureMap.with_key(secret), movers: std.SecureMap.with_key(secret) }
 }
 
 /// Whether every transaction runs here.
@@ -268,6 +278,7 @@ fn Live.start_over(mut l: Live, why: str) {
     l.fill.asked = std.SecureMap.with_key(secret)
     l.fill.absent = std.SecureMap.with_key(secret)
     l.fill.voters = std.SecureMap.with_key(secret)
+    l.fill.movers = std.SecureMap.with_key(secret)
     for i in 0..l.doubts.wishes.len() { l.doubts.wishes[i].asked = 0 }
     l.fill.out = []
     l.fill.extra = []
@@ -823,7 +834,8 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         if grade != GRADE_EXACT { l.fill.absent.insert(one, from) }
         if grade == GRADE_UNKNOWN { if known { l.bank.store.sick.push(one) }; continue }
         // No transaction may have written to it between `from` and now.
-        let still = (l.fill.voters.get_cloned(one) ?? 0) <= from && if known {
+        let voted = (l.fill.voters.get_cloned(one) ?? 0) > from
+        let still = if known {
             l.bank.store.touched(one) <= from && from <= l.fill.at
         } else {
             from < errand.until && (side || l.fill.at < errand.until) && from >= std.num.max(l.fill.base, l.bank.store.swept)
@@ -832,8 +844,8 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         let votes = if answer.accounts[i] is .Some(a) { a.owner == VOTE } else { false }
         // Nor is what the chain pays after the beginning of an epoch.
         let paid = if answer.accounts[i] is .Some(a) { l.bank.store.paid_until(one, a.owner, l.fill.at) } else { 0 }
-        let right = grade == GRADE_EXACT && still && !votes && from >= paid
-        if known && !right && !(votes && still) { l.bank.store.sick.push(one); continue }
+        let right = grade == GRADE_EXACT && still && !voted && !votes && from >= paid
+        if known && !right && !(votes && still && !voted) { l.bank.store.sick.push(one); continue }
         let is = std.mem.take(mut answer.accounts[i]) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
         let after = read_holding(is.owner, is.data)
         let before = after
@@ -850,7 +862,14 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         l.bank.store.put_at(one, move is, from)
         if l.bank.store.home(l.bank.store.place(one)) is .Some(home) { homes.push(home) }
         if errand.aim == .Start { l.bank.store.pin(one) }
-        if right { l.bank.store.prove(one, from) } else if votes && grade == GRADE_EXACT && still { l.bank.store.ballots(one, from) } else { l.bank.store.spoil(one) }
+        if right { l.bank.store.prove(one, from) } else if votes && grade == GRADE_EXACT && still && (l.fill.movers.get_cloned(one) ?? 0) <= from {
+            l.bank.store.ballots(one, from)
+            // Some block may have paid its fees into it since.
+            if voted { l.bank.store.blur(l.bank.store.place(one)) }
+        } else {
+            l.bank.store.spoil(one)
+            l.told_root("${one.text()} of ${(l.bank.store.owner(one) ?? SYSTEM).text()}, as it was in $from: grade $grade, still $still, voted $voted, until ${errand.until}")
+        }
         if paid > from { l.bank.store.pay_later(one, paid) }
         if before == after || l.fill.at < l.fill.heard { continue }
         // One at a time: nobody has sent anything to anybody.
@@ -1344,6 +1363,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
             if !writes[i] || keys[i].reserved() { continue }
             if i == 0 { l.bank.store.pay(keys[0], fee, l.fill.payee(l.market.slot) is .Some); continue }
             l.fill.voters.insert(keys[i], l.market.slot)
+            if !only { l.fill.movers.insert(keys[i], l.market.slot) }
             l.bank.store.fade(keys[i], only)
         }
         return
@@ -1351,30 +1371,37 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     let sure = !blind
     if blind { l.fill.blind = l.market.slot }
     let (want_coin, want_venue) = (false, false)
+    let (unknown, first) = (false, 0u64)
     // The sums that it finds have to be right as well, or the state's server hears nothing of it.
     let certain = !blind
     for i in 0..keys.len() {
         let one = keys[i]
         if one == INSTRUCTIONS || one.native() { continue }
         let place = l.bank.store.place(one)
-        if l.bank.store.ahead(place, l.market.slot) { l.bank.store.spoil(one) }
+        if l.bank.store.ahead(place, l.market.slot) {
+            if l.bank.store.sure(one) { l.told_root("${one.text()} of ${(l.bank.store.owner(one) ?? SYSTEM).text()}, which is only known as it was later") }
+            l.bank.store.spoil(one)
+        }
         // Bots name the account that a validator votes with just so, and some validators have the tips of their blocks paid into it. What votes change
         // there is always in doubt, but next to nobody reads it, and whether this one does shows below (`tries.blood`).
         let ballots = l.bank.store.only_votes(place)
+        // The same goes for one of which nobody knows how many coins are in it, but that its sum is not certain then.
+        let purse = l.bank.store.only_coins(place)
         if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place]) && (!ballots || l.bank.store.kept[place].vague)) { certain = false }
-        if sure && (!certain && !l.bank.store.firm(one) && !ballots || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one) }
+        if sure && (!certain && !l.bank.store.firm(one) && !ballots && !purse || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one); unknown = place == NO_PLACE; first = i }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }
     let told = l.results.open() && certain
     if l.unproven() > 0 { certain = false }
     let seal = exp_read_seal(raw, t.signers) ?? [0; 64]
+    if unknown { l.told_root("${page_seal(seal)} names ${keys[first].text()}, and nobody knows it") }
     if sure && !told && !want_coin && !want_venue && try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
         stats.executed += 1
         l.fill.fine += 1
         l.earn_from(t, raw, true, true)
         l.bank.tracker.sig_count += t.signers
-        l.wrote(t, raw, keys, writes, true, true)
+        l.wrote(t, raw, keys, writes, true, true, [])
         l.sign_off(seal, keys, writes, true, certain)
         if !l.fill.deaf { l.market.landed(t, raw, keys, seal, 0, plain_tips(t, raw, keys), false) }
         return
@@ -1385,9 +1412,12 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     l.bank.generous = !sure && !l.fill.frozen
     if told { l.results.before(l.bank.store, keys) }
     let pays = l.bank.store.sure(keys[0])
+    // How the accounts for coins look before it, to see afterwards whether more than what is in them can be another.
+    let shapes: Vec<u64> = []
+    if !l.fill.frozen { for i in 0..keys.len() { shapes.push(if writes[i] { l.bank.store.shape(l.bank.store.place(keys[i])) } else { 0 }) } }
     let (base, tips) = (l.bank.tracker.slot_base_fees, l.bank.tracker.slot_priority_fees)
-    // Of some accounts only the lamports are in doubt. What hangs on those shows if they are others (`tries.blood`).
-    let loose: Vec<(Key, u64)> = if sure && !l.fill.frozen { l.bank.store.loose(t, raw, keys) } else { [] }
+    // Of some accounts only the lamports are in doubt, or the coins. What hangs on those shows if they are others (`tries.blood`).
+    let loose: Vec<Stake> = if sure && !l.fill.frozen { l.bank.store.loose(t, raw, keys) } else { [] }
     let tried: Option<Tried> = if loose.len() > 0 { l.bank.tries_both(raw, loose) } else { .None }
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
     base = l.bank.tracker.slot_base_fees - base
@@ -1400,12 +1430,19 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if known && loose.len() > 0 {
         l.fill.tried += 1
         let (hung, even): (Vec<Key>, Vec<Key>) = ([], [])
-        known = if tried is .Some(p) { p.like(o, l.bank.store, mut hung, mut even) } else { false }
+        known = if tried is .Some(p) { p.like(o, l.bank.store, loose, mut hung, mut even) } else { false }
         if known {
-            for one in hung { l.bank.store.blur(l.bank.store.place(one)) }
             // Not whoever was only given something: he had the same each time.
-            for one in loose { if holds(even, one.0) { l.bank.store.even(one.0) } }
-        } else { l.fill.hung += 1; sure = false }
+            for one in loose {
+                if holds(even, one.key) { l.bank.store.even(one.key) }
+                if holds(even, one.key) || holds(hung, one.key) { l.bank.store.settle_coins(one.key) }
+            }
+            for one in hung { l.bank.store.blur(l.bank.store.place(one)) }
+        } else {
+            l.fill.hung += 1
+            sure = false
+            l.told_root("${page_seal(seal)} hangs on ${loose[0].key.text()} and ${loose.len() - 1} more", true)
+        }
     }
     // The fees of a block go to whoever has made it. As long as we do not know who that is, such a wallet has more than we know of. So where a transfer finds
     // too little, nobody is told that it has failed for certain.
@@ -1423,7 +1460,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     l.fare(t, keys, o, known, sure)
     if known { stats.executed += 1 } else { stats.unknown += 1 }
     if known && o.refusal is .Some { stats.failed += 1 }
-    l.wrote(t, raw, keys, writes, o.refusal is .None, known)
+    l.wrote(t, raw, keys, writes, o.refusal is .None, known, shapes)
     if l.fill.deaf { return }
     if !known && !l.fill.frozen { l.hold_off(keys, writes) }
     if o.refusal is .Some {
@@ -1472,6 +1509,16 @@ priv fn Live.told_odd(mut l: Live, keys: [Key], seal: [u8; 64], o: Outcome) {
     l.fill.notes.push("fill: odd: $why in slot ${l.market.slot}, ${keys[0].text()} pays and has $has, last touched in ${l.bank.store.touched(keys[0])}, ${page_seal(seal)}")
 }
 
+/// Something is in doubt that did not get it from anybody. The log hears of a few in each block. `hangs`: it did get it, but only from lamports or a sum.
+priv fn Live.told_root(mut l: Live, what: str, hangs: bool = false) {
+    l.fill.roots += 1
+    if l.fill.root_slot != l.market.slot { l.fill.root_slot = l.market.slot; l.fill.root_said = 0 }
+    if l.fill.frozen || l.fill.root_said >= (if hangs { 1 } else { ROOTS_EACH }) || l.fill.roots_said >= (if hangs { ROOTS_MOST / 4 } else { ROOTS_MOST }) { return }
+    l.fill.root_said += 1
+    l.fill.roots_said += 1
+    l.fill.notes.push("${if l.fill.deaf { "second run" } else { "fill" }}: in doubt by itself in slot ${l.market.slot}: $what")
+}
+
 /// Whether it failed because a plain transfer wants more than there is.
 priv fn Outcome.short(o: Outcome, t: Transaction, keys: [Key]) -> bool {
     let .Some(.Instruction { index, why }) = o.refusal else { return false }
@@ -1489,15 +1536,19 @@ priv fn Outcome.never_ran(o: Outcome) -> bool {
 }
 
 /// A transaction has come by that may have written to these accounts. `passed`: it went through here, and `known`: so it did on the chain, or failed
-/// there as it did here.
-priv fn Live.wrote(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], passed: bool, known: bool) {
+/// there as it did here. `shapes`: how the accounts for coins looked before it (`Store.shape`).
+priv fn Live.wrote(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], passed: bool, known: bool, shapes: [u64]) {
     // Whoever pays has a wallet before and after it. There are only fewer lamports in it, and nobody knows how many.
     let first = if known || t.gives_wallet_away(raw, keys) { 0u64 } else { 1 }
     for i in 0..keys.len() {
         if !writes[i] || keys[i].reserved() { continue }
         l.bank.store.touch(keys[i])
         if known { continue }
-        l.bank.store.cast_doubt(keys[i], i >= first && i < t.signers, keys, passed)
+        // It has either left the account like this or not touched it at all. If it has not run here, only whoever has signed it can have done more to such an
+        // account than to change what is in it.
+        let place = l.bank.store.place(keys[i])
+        let purse = i < shapes.len() && shapes[i] > 0 && l.bank.store.shape(place) == shapes[i] && (passed || !l.bank.store.in_hand(place, keys[0..t.signers]))
+        l.bank.store.cast_doubt(keys[i], i >= first && i < t.signers, keys, passed, purse)
     }
 }
 

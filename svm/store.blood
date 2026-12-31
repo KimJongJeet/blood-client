@@ -32,7 +32,8 @@ priv enum Code {
 /// changed it. `guessed`: its balance or data came from speculative execution and has not been confirmed from the chain. `touched`: the slot of the
 /// last transaction that may have written to it, whatever became of that one. `vague`: only its lamports may differ a little from what we think, all
 /// else about it is right. The transactions that it takes part in end in the same way nevertheless. `proven`: up to this slot what we have of it goes
-/// back to what the chain said, or was compared with that (`twin.blood`). `votes`: it is stale, but for nothing else than what a validator votes.
+/// back to what the chain said, or was compared with that (`twin.blood`). `votes`: it is stale, but for nothing else than what a validator votes, or than how
+/// many coins are in it (`tries.blood`).
 priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool, touched: u64 = 0, vague: bool = false, proven: u64 = 0, votes: bool = false }
 
 /// A program that is ready to run. The younger loader keeps its bytes in a second account, `home`; `size` is what loading that
@@ -202,8 +203,9 @@ fn Store.blur(mut s: Store, place: u64) {
 fn Store.even(mut s: Store, key: Key) { if s.place(key) != NO_PLACE { s.kept[s.place(key)].vague = false } }
 
 /// A transaction may have written to the account, and nobody knows how it ended. `keys` is what it names, `signer` whether it has the account's word for
-/// more than to pay, and `passed` whether it went through here. Data changes only through the program that the account belongs to.
-pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passed: bool) {
+/// more than to pay, and `passed` whether it went through here. Data changes only through the program that the account belongs to. `purse`: the account holds
+/// coins, and how many is all that the transaction can have changed.
+pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passed: bool, purse: bool = false) {
     let place = s.place(key)
     if place == NO_PLACE { return }
     let (owner, lamports, size) = (s.kept[place].account.owner, s.kept[place].account.lamports, s.kept[place].account.data.len())
@@ -212,6 +214,9 @@ pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passe
     // Nothing but the lamports of a tip account ever changes. Whoever makes the next blocks names all eight of them at once, and nearly everybody pays into
     // one: if more than that were in doubt after a single transaction of his, everybody would be within a few blocks.
     if relay_of(key) == RELAY_JITO { s.blur(place); return }
+    if purse { s.doubt_coins(place); return }
+    // The same goes for an account that a validator votes with, as long as the vote program is not there.
+    if owner == VOTE && size > 0 && !holds(keys, VOTE) { s.blur(place); return }
     // A program, or the settings of one: whoever trades names them, and next to nobody can change them.
     if s.kept[place].used == FOREVER && size > 0 && owner != TOKEN && owner != TOKEN_2022 && s.kept[place].changed <= s.settled { return }
     // If it has another owner or other data after it went through here, it may still be what it was on the chain.
@@ -226,19 +231,19 @@ pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passe
 pub fn Store.fade(mut s: Store, key: Key, only: bool) {
     let place = s.place(key)
     if place == NO_PLACE { return }
-    s.kept[place].votes = only && (s.only_votes(place) || no_doubt(s.kept[place]))
+    s.kept[place].votes = only && (s.only_votes(place) || !s.kept[place].stale && !s.kept[place].guessed)
     s.kept[place].stale = true
     s.wrote_to(place)
 }
 
 /// The account is the one that a validator votes with, as it was in slot `from`. A vote need not be a transaction, so what votes change there is always
-/// older than the last block. Its lamports are right as long as no block pays its fees into it and no epoch has begun since.
+/// older than the last block. Its lamports are right as long as whoever makes blocks with it keeps all of their fees and no epoch has begun since.
 fn Store.ballots(mut s: Store, key: Key, from: u64) {
     s.spoil(key)
     let place = s.place(key)
     if place == NO_PLACE { return }
     let payee = read_payee(key, key, s.kept[place].account)
-    if payee.who == SYSTEM || !payee.certain || from < s.epoch_start(s.slot) { s.kept[place].vague = true }
+    if !payee.certain || from < s.epoch_start(s.slot) { s.kept[place].vague = true }
     s.kept[place].votes = true
 }
 
