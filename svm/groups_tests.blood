@@ -818,7 +818,7 @@ test "a graft knows who bought together while the engine was away, and what that
 test "what has failed on the chain is no part of a group, and what is left of one with a single wallet is none" {
     let (l, mint, place) = launch()
     let (all, fees) = (l.market.trades, l.market.coins[place].fees)
-    // One of the four in the bundle, and then the tip of it.
+    // One of the four in the bundle.
     assert l.market.unsay(mint, seal_at(1000, 12), 5_000) == 1 && l.market.trades == all - 1 && l.market.coins[place].fees == fees - 5_000
     let g: view CoinGroup = l.market.coins[place].groups[0]
     assert g.kind == GROUP_BUNDLE && g.of == 3 && g.txs == 3 && g.seals.len() == 3 && g.payers.len() == 3 && g.buys.len() == 3
@@ -838,6 +838,20 @@ test "what has failed on the chain is no part of a group, and what is left of on
     assert l.market.unsay(mint, seal_at(1000, 99), 5_000) == 0 && l.market.unsay(who(200), seal_at(1000, 10), 5_000) == 0
     let c: view Coin = l.market.coins[place]
     assert c.traded == 2 && c.trades.len() == 2 && c.trades[0].seal == seal_at(1000, 10) && c.trades[1].seal == seal_at(1001, 3) && c.heard == 1_800_000_001
+}
+
+test "the tip of a group is gone with the transaction that paid it, if that one has failed on the chain" {
+    let (l, mint, place) = launch()
+    l.begins(1010)
+    for n in 30u8..33 { l.buys(n.to_u32(), 5, 100, who(n), mint, if n == 31 { TIP } else { 0 }) }
+    l.market.group_up()
+    let last = l.market.coins[place].groups.len() - 1
+    assert l.market.coins[place].groups[last].of == 3 && l.market.coins[place].groups[last].tip == TIP && l.market.coins[place].groups[last].tips == 1
+    assert l.market.unsay(mint, seal_at(1010, 31), 5_000) == 1
+    let payers = l.market.coins[place].groups[last].payers.clone()
+    assert payers.len() == 2 && payers[0] == who(30) && payers[1] == who(32)
+    let g: view CoinGroup = l.market.coins[place].groups[last]
+    assert g.of == 2 && g.tip == 0 && g.tips == 0 && g.relay == 0 && g.tip_seal == [0; 64] && g.tip_payer == SYSTEM
 }
 
 test "coins that somebody has sent on or paid for in a transaction that failed have not been sent or paid for" {
