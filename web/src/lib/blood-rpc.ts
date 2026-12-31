@@ -4779,7 +4779,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
       default:
         return {
-          response: makeRpcError(id, RPC_ERR.METHOD_NOT_FOUND, `Method not found: ${method}`),
+          response: makeRpcError(id, RPC_ERR.METHOD_NOT_FOUND, `Method not found: ${method}. This one answers the site only, https://node.bloodclient.app/state/rpc has all methods`),
           source: "blood-node",
           rpcCalls: 0,
         };
