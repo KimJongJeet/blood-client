@@ -118,6 +118,16 @@ export const rpc = <T>(method: string, ...params: unknown[]) => ask<T>(method, p
 /** For what takes our RPC long, because it goes through all accounts of a program. It gets the time, and nobody makes it do that twice. */
 export const rpcSlowly = <T>(method: string, ...params: unknown[]) => ask<T>(method, params, RPC_SLOW_MS, false);
 
+/** Asks our RPC the same about many things in one go. What it had no answer for is null. */
+export async function rpcEach<T>(method: string, each: readonly unknown[][]): Promise<(T | null)[]> {
+  if (!each.length) return [];
+  const body = JSON.stringify(each.map((params, id) => ({ jsonrpc: "2.0", id, method, params })));
+  const answer = await fetch(DOORS[0], { method: "POST", headers: headersFor(DOORS[0]), body, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
+  if (!answer.ok) throw new RpcError(`Blood RPC HTTP ${answer.status}`);
+  const told = new Map(((await answer.json()) as { id: number; result?: T }[]).map(({ id, result }) => [id, result ?? null]));
+  return each.map((_, id) => told.get(id) ?? null);
+}
+
 async function ask<T>(method: string, params: unknown[], timeLimitMs: number, again: boolean): Promise<T> {
   let error: Error = new RpcError("Blood RPC endpoint is not configured.");
   const until = Date.now() + timeLimitMs;

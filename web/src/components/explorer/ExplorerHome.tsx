@@ -17,7 +17,7 @@ import { List, Row, tint } from "./Rows";
 import { Train } from "./Train";
 
 const POLL_MS = 4_000;
-const ROWS = 6;
+const ROWS = 10;
 /** What a trade has to be worth to stand in the list. */
 const LEAST = 1;
 const WHAT: Partial<Record<ExplorerTxSummary["kind"], string>> = { buy: "Bought", sell: "Sold", create: "Launched" };
@@ -61,14 +61,14 @@ export function ExplorerHome() {
         <ExplorerSearch />
       </Train>
 
-      <dl className="card mt-5 grid gap-px overflow-hidden bg-white/10 md:grid-cols-2">
-        <Large label="accounts on Solana" value={data?.accounts} />
-        <Large label="of them hold coins" value={data?.tokenAccounts} />
-        <Large label="transactions a second" value={second} />
-        <Large label="trades we priced" value={data?.svmTrades} />
+      <dl className="card mt-4 grid grid-cols-2 gap-px overflow-hidden bg-white/10 lg:grid-cols-4">
+        <Large label="Accounts on Solana" value={data?.accounts} />
+        <Large label="Of them hold coins" value={data?.tokenAccounts} />
+        <Large label="Transactions a second" value={second} />
+        <Large label="Trades we priced" value={data?.svmTrades} />
       </dl>
 
-      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
+      <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
         <Blocks past={past} held={held} />
         <Trades txs={data?.txs} held={held} away={away || data?.svmReady === false} />
       </div>
@@ -78,9 +78,9 @@ export function ExplorerHome() {
 
 function Large({ label, value }: { label: string; value: number | null | undefined }) {
   return (
-    <div className="flex flex-col-reverse justify-end gap-2.5 bg-panel p-5 sm:px-8 sm:py-7">
-      <dt className="text-[17px] leading-tight text-white/65 sm:text-[19px]">{label}</dt>
-      <dd className="figures min-h-[1.1em] text-[clamp(2.3rem,4.9vw,4.2rem)] leading-[1.1]">{value ? <NumberFlow value={Math.round(value)} locales="en-US" /> : "…"}</dd>
+    <div className="bg-panel px-5 py-3.5">
+      <dt className="truncate text-[14px] text-white/55">{label}</dt>
+      <dd className="figures min-h-[1.2em] text-[clamp(1.2rem,2vw,1.65rem)] leading-[1.2]">{value ? <NumberFlow value={Math.round(value)} locales="en-US" /> : "…"}</dd>
     </div>
   );
 }
@@ -95,9 +95,9 @@ function Blocks({ past, held }: { past: Past[]; held: boolean }) {
     <List title="Newest blocks" rows={ROWS}>
       {rows.map(([slot, , [, leader], , transactions], i) => (
         <Row key={slot} at={i}>
-          <Link href={`/explorer/block/${slot}`} prefetch={false} className="flex h-[63px] items-center gap-4 text-[17px] transition-colors hover:text-accent">
-            <Pixels art={WAGONS[Math.min(Math.round((transactions / 1_400) * (WAGONS.length - 1)), WAGONS.length - 1)]} className="h-10 w-8 shrink-0" />
-            <span className="figures text-[19px]">{count(slot)}</span>
+          <Link href={`/explorer/block/${slot}`} prefetch={false} className="flex h-[45px] items-center gap-3 text-[15px] tabular-nums transition-colors hover:text-accent">
+            <Pixels art={WAGONS[Math.min(Math.round((transactions / 1_400) * (WAGONS.length - 1)), WAGONS.length - 1)]} className="h-[30px] w-6 shrink-0" />
+            <span className="font-semibold">{count(slot)}</span>
             <span className="min-w-0 flex-1 truncate text-right text-white/60 max-sm:hidden">{short(leader, 4)}</span>
             <span className="ml-auto text-right tabular-nums sm:w-[72px]">{count(transactions)}</span>
           </Link>
@@ -117,13 +117,13 @@ function Trades({ txs, held, away }: { txs: ExplorerTxSummary[] | undefined; hel
     <List title="Newest trades" rows={ROWS} empty={away && !rows.length ? "There is no answer right now." : undefined}>
       {rows.map((tx, i) => (
         <Row key={tx.sig} at={i}>
-          <Link href={`/explorer/tx/${tx.sig}`} prefetch={false} className="flex h-[63px] items-center gap-4 text-[17px] transition-colors hover:text-accent">
-            {tx.mint ? <Face mint={tx.mint} className="size-10 rounded-[9px]" /> : <span className="size-10 shrink-0" />}
+          <Link href={`/explorer/tx/${tx.sig}`} prefetch={false} className="flex h-[45px] items-center gap-3 text-[15px] tabular-nums transition-colors hover:text-accent">
+            {tx.mint ? <Face mint={tx.mint} className="size-7 rounded-[7px]" /> : <span className="size-7 shrink-0" />}
             <span className="min-w-0 flex-1 truncate">
               <span className={tint(tx)}>{WHAT[tx.kind]}</span> <span className="font-semibold">{plain(tx.symbol ?? "", 14) || (tx.mint ? short(tx.mint, 4) : "SOL")}</span>
             </span>
             <span className="w-[120px] truncate text-white/60 max-sm:hidden">{tx.signer ? short(tx.signer, 4) : ""}</span>
-            <span className="figures w-[86px] text-right text-[19px]">{dollars(tx.usd)}</span>
+            <span className="w-[80px] text-right font-semibold">{dollars(tx.usd)}</span>
             <span className="w-9 text-right tabular-nums text-white/60 max-sm:hidden">{tx.at && at - tx.at >= 2_000 ? age((at - tx.at) / 1000) : "now"}</span>
           </Link>
         </Row>

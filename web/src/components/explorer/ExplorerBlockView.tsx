@@ -3,7 +3,6 @@
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { Figures } from "@/components/Figures";
 import { Panorama } from "@/components/Panorama";
 import type { ExplorerBlockDetailData } from "@/lib/explorer-read";
 import { since } from "@/lib/explorer-words";
@@ -13,7 +12,7 @@ import { clientName } from "@/lib/clients";
 import { count, short } from "@/lib/format";
 import { Wagon, type Load } from "@/lib/wagon";
 import { ExplorerSearch } from "./ExplorerSearch";
-import { Facts, Hash, List, TIME, TxRow, useRead } from "./Rows";
+import { Facts, Hash, List, Strip, TIME, TxRow, useRead } from "./Rows";
 
 const ROWS = 8;
 const LABEL = "figures absolute inset-x-0 bottom-[14px] text-center text-[17px] sm:bottom-[26px] sm:text-[20px]";
@@ -64,10 +63,10 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
 
   const lead = skipped ? "Its leader made no block here." : gone ? gone : block ? `Made${block.leader ? ` by ${block.leaderName || short(block.leader, 4)},` : ""} ${since(block.at)}.` : "One block of Solana.";
   // Only an engine that has run a block knows its trades and new coins. Of an older one the chain tells no more than what was in it.
-  const known: [number | null, string][] = block ? (block.ran === null ? [[block.txCount, "transactions"], [block.signatures, "signatures"]] : [[block.txCount, "transactions"], [block.swaps, "trades"], [block.births, "new coins"], [block.lateMs, "ms to reach us"]]) : [];
+  const known: [number | null, string][] = block ? (block.ran === null ? [[block.txCount, "Transactions"], [block.signatures, "Signatures"]] : [[block.txCount, "Transactions"], [block.swaps, "Trades"], [block.births, "New coins"], [block.lateMs, "Reached us in ms"]]) : [];
   const figures: [string, string][] = block
     ? known.filter((one): one is [number, string] => one[0] !== null).map(([n, label]) => [count(n), label])
-    : ["transactions", "trades", "new coins", "ms to reach us"].map((label) => ["…", label]);
+    : ["Transactions", "Trades", "New coins", "Reached us in ms"].map((label) => ["…", label]);
 
   return (
     <main className="wrap pt-6 sm:pt-7">
@@ -86,21 +85,22 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
 
       {!gone && (
         <>
-          <Figures items={figures} />
+          <Strip items={figures} />
           <Facts
+            two
             items={[
-              ["Blockhash", block?.hash && <Hash value={block.hash} />],
-              ["Block id", seen && <Hash value={seen[1]} />],
-              ["Leader", block?.leader && <Hash value={block.leader} href={`/explorer/address/${block.leader}`} note={block.leaderName} />],
+              ["Blockhash", block?.hash && <Hash value={block.hash} />, "long"],
+              ["Block id", seen && <Hash value={seen[1]} />, "long"],
+              ["Leader", block?.leader && <Hash brief value={block.leader} href={`/explorer/address/${block.leader}`} note={block.leaderName} />],
               ["Its client", seen && clientName(seen[2][2])],
               ["Block before it", block?.parent && <Link href={`/explorer/block/${block.parent}`} prefetch={false} className="transition-colors hover:text-accent">{count(block.parent)}</Link>],
               ["Time", block?.at && new Date(block.at).toLocaleString("en-US", TIME)],
               ["Shreds", (seen?.[3] ?? block?.shreds) && count(seen?.[3] ?? block!.shreds!)],
               ["Signatures", block?.ran !== null && (seen?.[5] ?? block?.signatures) && count(seen?.[5] ?? block!.signatures!)],
-              ["Run by", block?.ran ? `Our own SVM: ${count(block.ran)} transactions${block.passed !== null ? `, ${count(block.passed)} passed` : ""}${block.execUs ? `, in ${(block.execUs / 1000).toFixed(1)} ms` : ""}` : null],
+              ["Run by", block?.ran ? `Our own SVM: ${count(block.ran)} transactions${block.passed !== null ? `, ${count(block.passed)} passed` : ""}${block.execUs ? `, in ${(block.execUs / 1000).toFixed(1)} ms` : ""}` : null, true],
             ]}
           />
-          <div className="mt-5">
+          <div className="mt-4">
             <List title="In this block" rows={Math.min(data ? txs.length : ROWS, ROWS)} empty={data && !txs.length && "No trades and no payments."} more={{ left: Math.max(txs.length - many, 0), open: () => setMany(txs.length) }}>
               {txs.slice(0, many).map((tx, i) => <TxRow key={tx.sig} tx={tx} at={i} />)}
             </List>

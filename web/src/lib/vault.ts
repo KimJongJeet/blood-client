@@ -58,12 +58,12 @@ export class Vault implements Show {
     this.window = { x, top, half, spring: top + Math.round(half * 1.73), foot: floor - HIGH - LID + 1 };
     moon(still, x + 3, top + Math.round(half * 1.35), phone ? 14 : 17);
     this.torches = [[x - (phone ? 52 : 66), floor - 62], [x + (phone ? 52 : 66), floor - 62]];
-    this.candles = phone ? [] : [[34, floor + 4], [42, floor + 8], [51, floor + 5]];
+    this.candles = phone ? [] : [[88, floor + 4], [96, floor + 8], [105, floor + 5]];
     this.wall(still, phone ? { left: 0, top: 0, right: 0, bottom: 0 } : room);
     this.ground(still);
     for (const [tx, ty] of this.torches) holder(still, tx, ty);
     for (const [i, [cx, cy]] of this.candles.entries()) candle(still, cx, cy, 9 + ((i * 5) % 9));
-    if (!phone) skull(still, 64, floor + 1);
+    if (!phone) skull(still, 70, floor + 1);
     if (this.kind === "wallet" || this.kind === null) this.chest(still);
     if (this.kind === "coin") still.rect(x - 34, floor - 1, 69, 6, 2), still.rect(x - 34, floor - 1, 69, 1, 9);
     this.fill(phone);

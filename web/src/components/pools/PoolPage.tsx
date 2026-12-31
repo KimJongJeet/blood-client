@@ -50,9 +50,9 @@ export function PoolPage({ address }: { address: string }) {
         <Figures items={pool ? figures(pool) : ["in the pool", "for one", "fee on a swap", "grown by fees"].map((label) => ["…", label])} />
         <Facts
           items={[
-            ["Pool", <Hash key="p" value={address} href={`/explorer/address/${address}`} />],
-            ...(sides ?? []).map((side): [string, React.ReactNode] => [`${side.symbol} in it`, <Hash key={side.vault} value={side.vault} href={`/explorer/address/${side.vault}`} />]),
-            ["Its shares", pool && <Hash value={pool.sharesMint} href={`/explorer/address/${pool.sharesMint}`} />],
+            ["Pool", <Hash key="p" brief value={address} href={`/explorer/address/${address}`} />],
+            ...(sides ?? []).map((side): [string, React.ReactNode] => [`${side.symbol} in it`, <Hash key={side.vault} brief value={side.vault} href={`/explorer/address/${side.vault}`} />]),
+            ["Its shares", pool && <Hash brief value={pool.sharesMint} href={`/explorer/address/${pool.sharesMint}`} />],
           ]}
         />
       </div>

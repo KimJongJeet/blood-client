@@ -5,7 +5,6 @@ import { motion } from "motion/react";
 import Link from "next/link";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Button, ButtonLink } from "@/components/Button";
-import { Figures } from "@/components/Figures";
 import { Panorama } from "@/components/Panorama";
 import { Face } from "@/components/Picture";
 import type { ExplorerAddressData } from "@/lib/explorer-read";
@@ -18,7 +17,7 @@ import { Vault } from "@/lib/vault";
 import { AddressLists } from "./AddressLists";
 import { ExplorerSearch } from "./ExplorerSearch";
 import { Glyph, Mask } from "./Mask";
-import { Facts, Hash, TIME, useRead } from "./Rows";
+import { Facts, Hash, Strip, TIME, useRead } from "./Rows";
 
 const at = (address: string) => `/explorer/address/${address}`;
 
@@ -48,7 +47,7 @@ export function ExplorerAddressView({ address }: { address: string }) {
   return (
     <main className="wrap pt-6 sm:pt-7">
       <div className="relative">
-        <Panorama title={title} lead={lead} show={vault} high="lg:min-h-[640px]">
+        <Panorama title={title} lead={lead} show={vault} high="lg:min-h-[420px]">
           <ExplorerSearch />
           <div className="mt-4 min-h-[46px]">
             {traded && <ButtonLink look="bone" icon={ChartLineUp} href={`/screener/${traded}`}>See its chart</ButtonLink>}
@@ -62,10 +61,10 @@ export function ExplorerAddressView({ address }: { address: string }) {
         ))}
       </div>
 
-      {!gone && data?.kind !== "program" && <Figures items={data ? figures(data) : ["SOL", "coins", "trades"].map((label) => ["…", label])} />}
+      {!gone && data?.kind !== "program" && <Strip items={data ? figures(data) : ["SOL", "Coins", "Worth"].map((label) => ["…", label])} />}
       {data?.maskEvents.map(({ real, decoy, maskKind, count: times }) => <Mask key={`${real} ${decoy} ${maskKind}`} real={real} decoy={decoy} maskKind={maskKind} times={times} />)}
-      <Facts items={[["Address", <Hash key="a" value={address} />], ...(data ? facts(data) : [])]} />
-      {!gone && <AddressLists data={data} />}
+      <Facts two items={[["Address", <Hash key="a" value={address} />, "long"], ...(data ? facts(data) : [])]} />
+      {!gone && <AddressLists address={address} data={data} />}
     </main>
   );
 }
@@ -87,17 +86,20 @@ function Track({ address, name }: { address: string; name?: string }) {
   );
 }
 
-/** The numbers that say the most about this kind of address. What it is worth stands above them. */
-function figures(data: ExplorerAddressData): [ReactNode, string][] {
-  const { kind, mintInfo: coin, solBalance, nvmeTokens, nvmeTokensComplete, stats } = data;
-  const known = (all: [ReactNode, string][]) => all.filter(([value]) => value !== null && value !== undefined);
-  if (kind === "mint") return known([[coin?.mcapUsd ? dollars(coin.mcapUsd) : null, "market cap"], [coin?.priceUsd ? <span key="p" className="max-sm:text-[23px]">{price(coin.priceUsd)}</span> : null, "a coin"], [coin?.holders ? count(coin.holders) : null, "holders"], [coin?.supply ? amount(coin.supply) : null, "coins"]]);
-  if (kind === "pool" && nvmeTokens?.length) return nvmeTokens.slice(0, 3).map((one) => [amount(one.uiAmount), coinName(one) ?? "SOL"]);
-  const [gain, trades] = [won(data), stats.buys + stats.sells];
+/** The numbers that say the most about this kind of address, each with what stands behind it. */
+function figures(data: ExplorerAddressData): [ReactNode, string, ReactNode?][] {
+  const { kind, mintInfo: coin, solBalance, solPrice, nvmeTokens, nvmeTokensComplete, stats } = data;
+  const known = (all: [ReactNode, string, ReactNode?][]) => all.filter(([value]) => value !== null && value !== undefined);
+  if (kind === "mint") return known([[coin?.mcapUsd ? dollars(coin.mcapUsd) : null, "Market cap"], [coin?.priceUsd ? price(coin.priceUsd) : null, "Price"], [coin?.holders ? count(coin.holders) : null, "Holders"], [coin?.supply ? amount(coin.supply) : null, "Supply"]]);
+  if (kind === "pool" && nvmeTokens?.length) return [...nvmeTokens.slice(0, 3).map((one): [ReactNode, string, ReactNode?] => [amount(one.uiAmount), coinName(one) ?? "SOL", one.valueUsd ? dollars(one.valueUsd) : null]), [dollars(worth(data)), "Worth"]];
+  const [gain, trades, all] = [won(data), stats.buys + stats.sells, worth(data)];
+  const inSol = (solBalance ?? 0) * (solPrice ?? 0);
   return known([
-    [solBalance === null ? null : sol(solBalance), "SOL"],
-    [`${count(nvmeTokens?.length ?? stats.holdingsCount)}${nvmeTokensComplete === false ? "+" : ""}`, "coins"],
-    gain === null ? [trades ? count(trades) : null, "trades"] : [<span key="g" className={gain < 0 ? "text-down" : "text-up"}>{dollars(Math.abs(gain))}</span>, gain < 0 ? "lost" : "won"],
+    [solBalance === null ? null : sol(solBalance), "SOL", inSol ? dollars(inSol) : null],
+    [`${count(nvmeTokens?.length ?? stats.holdingsCount)}${nvmeTokensComplete === false ? "+" : ""}`, "Coins", all - inSol >= 0.01 ? dollars(all - inSol) : null],
+    [dollars(all), "Worth"],
+    [trades ? count(trades) : null, "Trades", `${count(stats.buys)} bought, ${count(stats.sells)} sold`],
+    [gain === null ? null : <span key="g" className={gain < 0 ? "text-down" : "text-up"}>{dollars(Math.abs(gain))}</span>, gain !== null && gain < 0 ? "Lost" : "Won"],
   ]);
 }
 
@@ -107,15 +109,15 @@ function facts({ kind, account, mintInfo: coin, fundingChain, maker, terminals }
   const risks = safety && [safety.permanentDelegate && "a permanent delegate", safety.transferHook && "a transfer hook", safety.defaultFrozen && "accounts that start frozen", safety.closeAuthority && "a close authority"].filter(Boolean).join(", ");
   return [
     ["Name", coin?.name],
-    ["Creator", coin?.maker && <Hash value={coin.maker} href={at(coin.maker)} />],
+    ["Creator", coin?.maker && <Hash brief value={coin.maker} href={at(coin.maker)} />],
     ["Created", coin?.made && new Date(coin.made).toLocaleString("en-US", TIME)],
     ["In block", coin?.slot && <Link href={`/explorer/block/${coin.slot}`} prefetch={false} className="transition-colors hover:text-accent">{count(coin.slot)}</Link>],
-    ["Pool", coin?.pool && <Hash value={coin.pool} href={at(coin.pool)} />],
+    ["Pool", coin?.pool && <Hash brief value={coin.pool} href={at(coin.pool)} />],
     ["Liquidity", safety?.lockKind && `${count(Math.round(safety.locked ?? 100))}% ${safety.lockKind === "burned" ? "burned" : "locked in the curve"}`],
-    ["LP mint", safety?.lpMint && <Hash value={safety.lpMint} href={at(safety.lpMint)} />],
+    ["LP mint", safety?.lpMint && <Hash brief value={safety.lpMint} href={at(safety.lpMint)} />],
     ["Mint authority", safety && (safety.mintable ? <span className="text-down">Can make more coins</span> : "None")],
     ["Freeze authority", safety && (safety.freezable ? <span className="text-down">Can freeze wallets</span> : "None")],
-    ["Name and picture", safety && safety.mutable !== null && (safety.mutable ? "Can still change" : "Can never change")],
+    ["Name, picture", safety && safety.mutable !== null && (safety.mutable ? "Can still change" : "Can never change")],
     ["Transfer fee", safety?.transferFeePct && `${safety.transferFeePct}%`],
     ["It also has", risks && <span className="text-down">{risks}</span>],
     ["Funded by", fundingChain.length > 0 && (
@@ -123,14 +125,14 @@ function facts({ kind, account, mintInfo: coin, fundingChain, maker, terminals }
         {fundingChain.map(({ funder, funderLabel, sol: sent, at: when }, i) => (
           <li key={funder} className="flex items-start gap-2.5 py-0.5">
             {i > 0 && <ArrowElbowDownRight size={20} className="mt-2 shrink-0 text-white/45" style={{ marginLeft: (i - 1) * 16 }} />}
-            <span className="min-w-0"><Hash value={funder} href={at(funder)} /><span className="text-white/65">{[funderLabel, `${sol(sent)} SOL`, since(when)].filter(Boolean).join(", ")}</span></span>
+            <span className="min-w-0"><Hash brief value={funder} href={at(funder)} /><span className="text-white/65">{[funderLabel, `${sol(sent)} SOL`, since(when)].filter(Boolean).join(", ")}</span></span>
           </li>
         ))}
       </ol>
     )],
     ["Coins launched", maker && maker.made > 0 && `${count(maker.made)}${maker.bonded ? `, ${count(maker.bonded)} of them graduated` : ""}`],
     ["Trades with", terminals.length > 0 && <span className="flex flex-wrap gap-x-6 gap-y-1">{terminals.map(({ code, count: times }) => <span key={code} className="inline-flex items-center gap-2"><Glyph code={code} /> {terminalMeta(code)?.name ?? "Something else"} <span className="text-white/65">{count(times)}</span></span>)}</span>],
-    ["Owner program", account && kind !== "wallet" && <Hash value={account.owner} href={at(account.owner)} note={account.ownerName} />],
+    ["Owner program", account && kind !== "wallet" && <Hash brief value={account.owner} href={at(account.owner)} note={account.ownerName} />],
     ["Balance", account && `${count(account.lamports)} lamports`],
     ["Data", account && kind !== "wallet" && `${count(account.dataLen)} bytes${account.executable ? ", executable" : ""}`],
   ];

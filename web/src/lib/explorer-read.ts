@@ -565,6 +565,9 @@ export function programLabel(address: string): string | null {
   return PROGRAM_LABELS.get(address) ?? null;
 }
 
+/** Whether coins are traded with this program. */
+export const isTrader = (program: string | null): boolean => program !== null && DEX_AND_ROUTER_PROGRAMS.has(program);
+
 /** Converts Blood SVM explorer transaction kind codes into canonical ExplorerTxSummary kind names. */
 export function explorerKindName(code: number): ExplorerTxSummary["kind"] {
   switch (code) {
