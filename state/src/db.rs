@@ -2363,6 +2363,32 @@ impl StateDb {
         Ok(rows)
     }
 
+    /// That there is no such account is passed on as exact and stays in memory. So it takes a second, plain read of each
+    /// row that a batch has not found. If the account is not there, the filters of RocksDB know that in microseconds.
+    fn look_again(&self, keys: &[(Key, u64)], found: &mut [Option<Arc<StoredAccount>>]) -> Result<()> {
+        let absent: Vec<usize> = (0..keys.len()).filter(|i| found[*i].is_none()).collect();
+        let look = |i: &usize| -> Result<Option<(usize, StoredAccount)>> {
+            let row = self.db.get_pinned_cf(&self.cf(CF_ACCOUNTS)?, keys[*i].0)?;
+            let row = row.map(|raw| bincode::deserialize(&raw).context("failed to decode StoredAccount"));
+            Ok(row.transpose()?.map(|row| (*i, row)))
+        };
+        let rows: Vec<_> = if absent.len() < PARALLEL_MULTI_GET_THRESHOLD {
+            absent.iter().map(look).collect::<Result<_>>()?
+        } else {
+            absent.par_iter().map(look).collect::<Result<_>>()?
+        };
+        for (i, row) in rows.into_iter().flatten() {
+            let mut status = self.exact.status.write();
+            status.absent_corrected += 1;
+            if status.absent_corrected <= 10 {
+                let key = bs58::encode(keys[i].0).into_string();
+                tracing::warn!(%key, slot = row.slot, "a batched read has not found an account that is there");
+            }
+            found[i] = Some(Arc::new(row));
+        }
+        Ok(())
+    }
+
     fn stored_accounts(&self, keys: &[[u8; 32]]) -> Result<Vec<Option<Arc<StoredAccount>>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -2466,6 +2492,12 @@ impl StateDb {
                 };
             }
         }
+
+        #[cfg(test)]
+        if let Some(id) = self.exact.overlooked.lock().take().and_then(|key| miss_index_by_key.get(&key)) {
+            fetched[*id] = None;
+        }
+        self.look_again(&unique_misses, &mut fetched)?;
 
         for ((key, epoch_before), acct) in unique_misses.iter().zip(fetched.iter()) {
             self.hot_accounts
@@ -6373,6 +6405,12 @@ impl StateDb {
     #[cfg(test)]
     pub fn break_next_write_for_tests(&self, broken: Broken) {
         *self.exact.broken.lock() = Some(broken);
+    }
+
+    /// The next batched read does not find this account.
+    #[cfg(test)]
+    pub fn overlook_for_tests(&self, key: Key) {
+        *self.exact.overlooked.lock() = Some(key);
     }
 
     #[cfg(test)]

@@ -1109,6 +1109,18 @@ fn over_a_gap_the_blocks_tell_what_was_there_at_the_new_base() {
 }
 
 #[test]
+fn that_there_is_no_such_account_is_said_only_after_a_second_look() {
+    let (_dir, db) = with_full(&[(A, 1), (B, 2)]);
+    db.overlook_for_tests(A);
+    let batch = db.read_exact(&[A, B, D]).unwrap();
+    assert_eq!(batch.accounts.iter().map(lamports).collect::<Vec<_>>(), [Some(1), Some(2), None]);
+    assert!(batch.accounts.iter().all(|account| account.exact));
+    assert_eq!(db.heal_status().absent_corrected, 1);
+    // Nor is it kept in memory.
+    assert_eq!(right(&db, A), Some((Some(1), 100)));
+}
+
+#[test]
 fn what_an_older_version_has_closed_by_silence_is_in_doubt_until_somebody_knows_it() {
     let (dir, db) = with_full(&[(A, 1), (B, 2), (C, 3)]);
     db.set_snapshot_ready(100).unwrap();
