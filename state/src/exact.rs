@@ -969,7 +969,8 @@ pub struct HealStatus {
     pub silent_now: u64,
     /// Accounts that the newest layer has listed although they are as they were at its base.
     pub as_before: u64,
-    /// Accounts that a batched read has not found and a plain one has, since the process started. There should be none.
+    /// Accounts older than the newest layer that a batched read has not found and a plain one has, since the process
+    /// started. There should be none.
     pub absent_corrected: u64,
     /// Accounts that changed although no recorded block named them, since the process started.
     pub untold: u64,

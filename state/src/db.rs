@@ -2377,12 +2377,16 @@ impl StateDb {
         } else {
             absent.par_iter().map(look).collect::<Result<_>>()?
         };
+        // The newest layer may be on its way into the store: its rows can come between the two reads.
+        let newest = self.exact.view.load().slot;
         for (i, row) in rows.into_iter().flatten() {
-            let mut status = self.exact.status.write();
-            status.absent_corrected += 1;
-            if status.absent_corrected <= 10 {
-                let key = bs58::encode(keys[i].0).into_string();
-                tracing::warn!(%key, slot = row.slot, "a batched read has not found an account that is there");
+            if row.slot < newest {
+                let mut status = self.exact.status.write();
+                status.absent_corrected += 1;
+                if status.absent_corrected <= 10 {
+                    let key = bs58::encode(keys[i].0).into_string();
+                    tracing::warn!(%key, slot = row.slot, "a batched read has not found an account that is there");
+                }
             }
             found[i] = Some(Arc::new(row));
         }
@@ -6409,8 +6413,8 @@ impl StateDb {
 
     /// The next batched read does not find this account.
     #[cfg(test)]
-    pub fn overlook_for_tests(&self, key: Key) {
-        *self.exact.overlooked.lock() = Some(key);
+    pub fn overlook_for_tests(&self, key: Key) -> Option<Key> {
+        self.exact.overlooked.lock().replace(key)
     }
 
     #[cfg(test)]
