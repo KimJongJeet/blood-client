@@ -663,13 +663,16 @@ async fn the_engine_is_asked_only_for_numbers_that_the_database_does_not_have() 
     }
     assert_eq!(asked.load(Ordering::SeqCst), before + 1);
 
-    // The snapshot is in: nobody asks the engine, not even for what a block has touched.
+    // The snapshot is in: the engine is asked only for what a block has written since, see `now`.
     snapshot(&db, X, &world());
-    block(&db, X + 3, X + 2, &[ALICE]);
     let before = asked.load(Ordering::SeqCst);
     let answer = ask(&engine, "getBalance", json!([alice])).await;
-    assert_eq!((slot_of(&answer), &answer["result"]["value"]), (X, &json!(10)));
+    assert_eq!((slot_of(&answer), &answer["result"]["value"]), (X + 2, &json!(10)));
     assert_eq!(asked.load(Ordering::SeqCst), before);
+    block(&db, X + 3, X + 2, &[ALICE]);
+    let answer = ask(&engine, "getBalance", json!([alice])).await;
+    assert_eq!((slot_of(&answer), &answer["result"]["value"]), (X + 7, &json!(77)));
+    assert_eq!(asked.load(Ordering::SeqCst), before + 1);
 }
 
 #[tokio::test]

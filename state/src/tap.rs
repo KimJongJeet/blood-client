@@ -61,6 +61,8 @@ const BTAP_BLOCK_SHREDS_MIN_PAYLOAD_LEN: usize = 1 + 8;
 const BTAP_MAX_FRAME_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_HYDRATION_QUEUE: usize = 4_096;
 const SVM_ACCOUNTS_BATCH_MAX: usize = 100;
+/// The engine is asked for so many accounts of one block that somebody watches.
+const WATCHED_MAX: usize = 10 * SVM_ACCOUNTS_BATCH_MAX;
 const MAX_CONCURRENT_WATCHED_SVM_TASKS: usize = 4;
 /// Live blocks that wait while the disk is busy with a snapshot layer. The shared memory ring holds only the last
 /// seconds, so what does not fit in here is lost and has to be fetched again.
@@ -597,7 +599,8 @@ struct PreparedBlockPublish {
     watched: Vec<[u8; 32]>,
 }
 
-/// Those of `written` that somebody watches, by address or by the program that owned them so far.
+/// Those of `written` that somebody watches, by address or by the program that owned them so far. A new account can
+/// belong to any program, so all of these are in it as well if somebody watches programs.
 fn watched_among<'a>(
     db: &StateDb,
     hub: &SubscriptionHub,
@@ -607,15 +610,18 @@ fn watched_among<'a>(
     let (mut found, others): (Vec<[u8; 32]>, Vec<[u8; 32]>) =
         written.copied().filter(|key| seen.insert(*key)).partition(|key| hub.watches_account(key));
     if hub.watches_programs() {
-        let rows = db.multi_get_accounts_arc(&others)?;
-        let of_programs = others
-            .into_iter()
-            .zip(rows)
-            .filter(|(_, row)| row.as_ref().is_some_and(|row| hub.watches_program(&row.owner)));
-        found.extend(of_programs.map(|(key, _)| key));
+        let (mut new, rows) = (Vec::new(), db.multi_get_accounts_arc(&others)?);
+        for (key, row) in others.into_iter().zip(rows) {
+            match row.filter(|row| row.lamports > 0) {
+                Some(row) if hub.watches_program(&row.owner) => found.push(key),
+                Some(_) => {}
+                None => new.push(key),
+            }
+        }
+        found.append(&mut new);
     }
-    // What does not fit into one question comes with the next layer.
-    found.truncate(SVM_ACCOUNTS_BATCH_MAX);
+    // What is too much comes with the next layer.
+    found.truncate(WATCHED_MAX);
     Ok(found)
 }
 
@@ -1268,14 +1274,14 @@ pub fn apply_svm_accounts_response(
 }
 
 /// What the engine says about accounts that the block of `slot` could have written, as soon as it has that
-/// block too. It is empty if the engine is not sure of itself, see `accounts_of_engine`.
+/// block too, and whether its bank hash was checked, see `sure_accounts_of_engine`.
 async fn written_by(
     client: &reqwest::Client,
     accounts_url: &str,
     send_key: &str,
     slot: u64,
     keys: &[[u8; 32]],
-) -> Vec<([u8; 32], u64, Option<StoredAccount>)> {
+) -> (Vec<([u8; 32], u64, Option<StoredAccount>)>, bool) {
     let question = keys.iter().map(encode_pubkey).collect::<Vec<_>>().join("\n");
     for wait_ms in [0, 200, 400, 800] {
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -1290,23 +1296,47 @@ async fn written_by(
             Ok(resp) => resp.json::<serde_json::Value>().await,
             Err(err) => Err(err),
         };
-        let known = match answer {
-            Ok(answer) => crate::rpc::accounts_of_engine(&answer, keys.len()).unwrap_or_default(),
+        let (known, is_checked) = match answer {
+            Ok(answer) => crate::rpc::sure_accounts_of_engine(&answer, keys.len()).unwrap_or_default(),
             Err(err) => {
                 debug!("the engine does not answer about watched accounts: {err}");
-                return Vec::new();
+                return Default::default();
             }
         };
         let is_behind = known.iter().flatten().any(|(at, _)| *at < slot);
         if !is_behind {
-            return keys
+            let known = keys
                 .iter()
                 .zip(known)
                 .filter_map(|(key, known)| known.map(|(at, row)| (*key, at, row)))
                 .collect();
+            return (known, is_checked);
         }
     }
-    Vec::new()
+    Default::default()
+}
+
+/// Tells the subscribers what the engine has said about accounts of a block that is recorded already.
+fn tell_watched(
+    db: &StateDb,
+    hub: &SubscriptionHub,
+    known: &[([u8; 32], u64, Option<StoredAccount>)],
+    is_checked: bool,
+) {
+    // Without the bank hash nobody knows whether the engine has seen what the runtime writes by itself.
+    let by_transaction = |key: &[u8; 32]| {
+        db.read_exact(&[*key]).is_ok_and(|read| read.accounts.iter().all(|account| account.written.is_some()))
+    };
+    let accounts: Vec<LiveAccountChange> = known
+        .iter()
+        .filter(|(key, ..)| is_checked || by_transaction(key))
+        .filter_map(|(key, at, row)| LiveAccountChange::of_engine(db, *key, *at, row.as_ref()))
+        .collect();
+    if is_checked {
+        hub.publish_accounts(&accounts);
+    } else {
+        hub.publish_sure_accounts(&accounts);
+    }
 }
 
 async fn run_svm_hydration_loop(
@@ -1504,19 +1534,13 @@ fn spawn_ordered_block_committer(
                             let (db, hub) = (Arc::clone(&db), Arc::clone(&hub));
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let values =
-                                    written_by(&client, &url, &key, report.slot, &prepared.watched)
-                                        .await;
-                                let publish = move || {
-                                    let accounts: Vec<LiveAccountChange> = values
-                                        .iter()
-                                        .filter_map(|(key, at, row)| {
-                                            LiveAccountChange::of_engine(&db, *key, *at, row.as_ref())
-                                        })
-                                        .collect();
-                                    hub.publish_accounts(&accounts);
-                                };
-                                let _ = tokio::task::spawn_blocking(publish).await;
+                                for part in prepared.watched.chunks(SVM_ACCOUNTS_BATCH_MAX) {
+                                    let (known, is_checked) =
+                                        written_by(&client, &url, &key, report.slot, part).await;
+                                    let (db, hub) = (Arc::clone(&db), Arc::clone(&hub));
+                                    let tell = move || tell_watched(&db, &hub, &known, is_checked);
+                                    let _ = tokio::task::spawn_blocking(tell).await;
+                                }
                             });
                         }
                     }
@@ -2429,7 +2453,9 @@ mod tests {
             m["method"] == "accountNotification" || m["method"] == "programNotification"
         };
         assert_eq!(messages.iter().find(is_about_accounts), None);
-        assert_eq!(HashSet::from_iter(prepared.watched), HashSet::from([alice, charlie, dex_pool]));
+        //    The voter and its account are new here, so they could belong to the program.
+        let new = [[0xF1; 32], [0xF2; 32]];
+        assert_eq!(HashSet::from_iter(prepared.watched), HashSet::from([alice, charlie, dex_pool, new[0], new[1]]));
 
         assert!(hub.stats().notifications_sent >= 2);
     }
@@ -2437,7 +2463,7 @@ mod tests {
     /// The engine answers with a value of its own slot. It can be behind the block, and it can be wrong as long
     /// as its bank hash is not checked.
     #[tokio::test]
-    async fn the_engine_is_asked_until_it_has_the_block_and_believed_only_if_it_was_checked() {
+    async fn the_engine_is_asked_until_it_has_the_block_and_believed_only_where_it_is_sure() {
         use axum::{extract::State, routing::post, Json, Router};
         use std::collections::VecDeque;
 
@@ -2470,21 +2496,22 @@ mod tests {
         let ask = |next: Vec<(u64, bool)>| {
             answers.lock().unwrap().extend(next);
             async {
-                let values = written_by(&client, &url, "", 701, &keys).await;
+                let (values, is_checked) = written_by(&client, &url, "", 701, &keys).await;
                 let left = std::mem::take(&mut *answers.lock().unwrap()).len();
                 let values: Vec<_> = values
                     .into_iter()
                     .map(|(key, slot, row)| (key[0], slot, row.unwrap().lamports))
                     .collect();
-                (values, left)
+                (values, is_checked, left)
             }
         };
 
-        assert_eq!(ask(vec![(702, true)]).await, (vec![(1, 702, 7_020), (3, 702, 7_022)], 0));
-        assert_eq!(ask(vec![(700, true), (701, true)]).await, (vec![(1, 701, 7_010), (3, 701, 7_012)], 0));
-        assert_eq!(ask(vec![(701, false)]).await, (vec![], 0));
+        assert_eq!(ask(vec![(702, true)]).await, (vec![(1, 702, 7_020), (3, 702, 7_022)], true, 0));
+        let of_701 = vec![(1, 701, 7_010), (3, 701, 7_012)];
+        assert_eq!(ask(vec![(700, true), (701, true)]).await, (of_701.clone(), true, 0));
+        assert_eq!(ask(vec![(701, false)]).await, (of_701, false, 0));
         // It does not get any further.
-        assert_eq!(ask(vec![(700, true); 5]).await, (vec![], 1));
+        assert_eq!(ask(vec![(700, true); 5]).await, (vec![], false, 1));
     }
 
     fn build_tx_with_cu_price(

@@ -80,6 +80,13 @@ impl Bench {
         self.hub.publish_accounts(&[change]);
     }
 
+    /// The engine is sure of a value, but its bank hash was not checked.
+    fn sure_engine(&self, key: Key, slot: u64, lamports: u64) {
+        let row = sol(lamports);
+        let change = LiveAccountChange::of_engine(&self.db, key, slot, Some(&row)).unwrap();
+        self.hub.publish_sure_accounts(&[change]);
+    }
+
     /// The engine has a value of a block that still comes in.
     fn early(&self, key: Key, slot: u64, lamports: u64) {
         self.hub.publish_spec_delta(&SpecDeltaFrame {
@@ -229,6 +236,31 @@ fn nobody_hears_an_older_value_after_a_newer_one() {
     assert_eq!(bench.heard(), both(130, 30));
     bench.engine(A, 128, 28);
     assert_eq!(bench.heard(), []);
+}
+
+#[test]
+fn what_nobody_has_checked_goes_only_to_those_who_do_not_wait_for_the_end() {
+    let mut bench = bench(&[(A, sol(1))]);
+    let [processed, confirmed, finalized] =
+        [Commitment::Processed, Commitment::Confirmed, Commitment::Finalized].map(|commitment| bench.watch(A, commitment));
+
+    bench.sure_engine(A, 110, 10);
+    assert_eq!(bench.heard(), [(processed, 110, 10), (confirmed, 110, 10)]);
+    // The layers go on for the third one, and the others hear nothing older than what they have.
+    bench.new_layer(100, 105, &[(A, sol(5))]);
+    assert_eq!(bench.heard(), [(finalized, 105, 5)]);
+    bench.new_layer(100, 112, &[(A, sol(10))]);
+    assert_eq!(bench.heard(), [(processed, 112, 10), (confirmed, 112, 10), (finalized, 112, 10)]);
+    bench.sure_engine(A, 111, 11);
+    assert_eq!(bench.heard(), []);
+
+    // It says nothing about blocks that still come in.
+    bench.sure_engine(A, 120, 20);
+    bench.early(A, 121, 21);
+    assert_eq!(bench.heard(), [(processed, 120, 20), (confirmed, 120, 20)]);
+    // Checked is checked.
+    bench.engine(A, 122, 22);
+    assert_eq!(bench.heard(), [(processed, 122, 22), (confirmed, 122, 22), (finalized, 122, 22)]);
 }
 
 #[test]

@@ -14,6 +14,7 @@ pub(crate) mod holders;
 mod instructions;
 mod native;
 mod newer;
+mod now;
 mod preflight;
 pub(crate) mod programs;
 mod refusal;
@@ -658,6 +659,17 @@ struct BorrowedRpcRequest<'a> {
 // Public RpcEngine & Locked Axum Entrypoints
 // ---------------------------------------------------------------------------
 
+/// What an account answer may take out of the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskEngine {
+    Never,
+    /// Accounts that a block after X has written, see [`now`].
+    ForNewer,
+    /// The same, and accounts that the database does not know at all. Of these the engine cannot tell the rent epoch, so
+    /// that is only for an answer that does not show it.
+    ForNumbers,
+}
+
 /// Native single-hop JSON-RPC 2.0 execution engine backed by RocksDB NVMe,
 /// in-process `ScheduleManager` / `JitoRelay` / `FeeOracle`, pre-baked `ArcSwap`
 /// templates, zero-DOM token streaming, and localhost Blood Node / SVM.
@@ -684,6 +696,7 @@ pub struct RpcEngine {
     sample_cache: Arc<SampleCache>,
     looks: programs::Looks,
     newer: newer::Newer,
+    now: Arc<now::Now>,
     supply: supply::LastCount,
     holders: holders::Kept,
 }
@@ -1142,6 +1155,7 @@ impl RpcEngine {
             hub,
             zk,
             proof_signer,
+            now: now::Now::new(client.clone(), normalized_node_url.clone(), normalized_send_key.clone()),
             node_url: normalized_node_url,
             send_key: normalized_send_key,
             client,
@@ -2005,6 +2019,10 @@ impl RpcEngine {
                 // Only what is in RAM is answered here, everything else goes the normal way.
                 self.db.get_account_hot_arc(&key)?;
                 let read = exact::read_accounts(&self.db, &[key], ReadAt::default()).ok()?;
+                if read.slot <= self.db.exact_slot() && !self.node_url.is_empty() {
+                    // A block after X may have written it, and the engine knows more then.
+                    return None;
+                }
                 let lamports = read.rows[0].as_ref().map_or(0, |acct| acct.lamports);
                 Some((
                     splice_balance_response_raw(id_raw, read.slot, lamports),
@@ -2578,7 +2596,8 @@ impl RpcEngine {
         id: Value,
         params: &Value,
     ) -> (DispatchOutcome, Option<&'static str>) {
-        let (outcome, read) = self.answer_accounts(method, id, params).await;
+        // A receipt signs only what a snapshot has said.
+        let (outcome, read) = self.answer_accounts(method, id, params, AskEngine::Never).await;
         let Some((keys, read)) = read.filter(|(_, read)| read.source == "blood-state") else {
             return (outcome, None);
         };
@@ -2853,15 +2872,15 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
 
     async fn rpc_get_balance(&self, id: Value, params: &Value) -> DispatchOutcome {
-        self.answer_accounts("getBalance", id, params).await.0
+        self.answer_accounts("getBalance", id, params, AskEngine::ForNumbers).await.0
     }
 
     async fn rpc_get_account_info(&self, id: Value, params: &Value) -> DispatchOutcome {
-        self.answer_accounts("getAccountInfo", id, params).await.0
+        self.answer_accounts("getAccountInfo", id, params, AskEngine::ForNewer).await.0
     }
 
     async fn rpc_get_multiple_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
-        self.answer_accounts("getMultipleAccounts", id, params).await.0
+        self.answer_accounts("getMultipleAccounts", id, params, AskEngine::ForNewer).await.0
     }
 
     /// Answers `getBalance`, `getAccountInfo` and `getMultipleAccounts`, and hands out the accounts
@@ -2871,6 +2890,7 @@ impl RpcEngine {
         method: &str,
         id: Value,
         params: &Value,
+        engine: AskEngine,
     ) -> (DispatchOutcome, Option<(Vec<[u8; 32]>, ExactAccounts)>) {
         let refuse =
             |id: Value, msg: &str| (err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"), None);
@@ -2911,7 +2931,7 @@ impl RpcEngine {
             return (ok_outcome(id, result, "blood-state"), None);
         }
 
-        let read = match self.read_accounts(&keys, at, method == "getBalance").await {
+        let read = match self.read_accounts(&keys, at, engine).await {
             Ok(read) => read,
             Err(why) => return (why.outcome(id), None),
         };
@@ -2980,14 +3000,13 @@ impl RpcEngine {
         })
     }
 
-    /// Reads accounts at one slot at which every one of them is right: out of the database, or, with
-    /// `or_engine`, out of the engine if the database does not know all of them. The engine does
-    /// not tell the rent epoch, so an answer that shows whole accounts must not ask it.
+    /// Reads accounts at one slot at which every one of them is right: out of the database, and out of the
+    /// engine what `engine` allows.
     async fn read_accounts(
         &self,
         keys: &[[u8; 32]],
         at: ReadAt,
-        or_engine: bool,
+        engine: AskEngine,
     ) -> Result<ExactAccounts, NotExact> {
         let read = if self.db.get_accounts_hot_all(keys).is_some() {
             exact::read_accounts(&self.db, keys, at)
@@ -2999,8 +3018,14 @@ impl RpcEngine {
                     Err(NotExact::Failed(format!("blocking task error: {err}")))
                 })
         };
+        let is_newest = matches!(&read, Ok(found) if found.slot > self.db.exact_slot());
+        if engine != AskEngine::Never && !is_newest {
+            if let Some(found) = self.now.accounts(&self.db, keys, at).await {
+                return Ok(found);
+            }
+        }
         match read {
-            Err(NotExact::Unknown { .. }) if or_engine => {
+            Err(NotExact::Unknown { .. }) if engine == AskEngine::ForNumbers => {
                 match self.read_accounts_from_engine(keys, at).await {
                     Some(found) => Ok(found),
                     None => read,
@@ -3079,18 +3104,27 @@ impl RpcEngine {
         let found = if self.db.get_accounts_hot_all(&mints).is_some() {
             units::plain_units(&self.db, &mints)
         } else {
-            let db = Arc::clone(&self.db);
-            tokio::task::spawn_blocking(move || units::plain_units(&db, &mints))
+            let (db, asked) = (Arc::clone(&self.db), mints.clone());
+            tokio::task::spawn_blocking(move || units::plain_units(&db, &asked))
                 .await
                 .unwrap_or_else(|err| Err(anyhow::anyhow!("blocking task error: {err}")))
         };
         let (mut units, timed) =
             found.map_err(|err| NotExact::Failed(format!("state db error: {err}")))?;
+        // A mint that a block after X has made.
+        let is_new = |mint: &&[u8; 32]| !units.contains_key(*mint) && !timed.contains(*mint);
+        let new: Vec<[u8; 32]> = mints.iter().filter(is_new).copied().collect();
+        if !new.is_empty() {
+            if let Ok(found) = self.read_accounts(&new, ReadAt::default(), AskEngine::ForNewer).await {
+                let known = new.iter().zip(&found.rows);
+                units.extend(known.filter_map(|(mint, row)| Some((*mint, units::plain_of(row.as_deref()?)?))));
+            }
+        }
         if timed.is_empty() {
             return Ok((read, units));
         }
         let all = [keys, &timed, &[SYSVAR_CLOCK_ID]].concat();
-        let mut read = self.read_accounts(&all, at, false).await?;
+        let mut read = self.read_accounts(&all, at, AskEngine::Never).await?;
         units::add_timed(&mut units, &timed, &read.rows.split_off(keys.len()));
         Ok((read, units))
     }
@@ -3200,7 +3234,7 @@ impl RpcEngine {
             Ok(at) => at,
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        let read = match self.read_accounts(&[token_key], at, true).await {
+        let read = match self.read_accounts(&[token_key], at, AskEngine::ForNumbers).await {
             Ok(read) => read,
             Err(why) => return why.outcome(id),
         };
@@ -3232,7 +3266,7 @@ impl RpcEngine {
             .map(|(_, _, amount, _)| amount);
         let (Some(amount), Some(units)) = (amount, units.get(&mint)) else {
             // Either the mint is really gone, or the database has not got it yet.
-            return match self.read_accounts(&[mint], ReadAt::default(), false).await {
+            return match self.read_accounts(&[mint], ReadAt::default(), AskEngine::ForNewer).await {
                 Ok(_) => err_outcome(
                     id,
                     ERR_INVALID_PARAMS,
@@ -3269,7 +3303,7 @@ impl RpcEngine {
             Ok(at) => at,
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        let read = match self.read_accounts(&[mint_key], at, true).await {
+        let read = match self.read_accounts(&[mint_key], at, AskEngine::ForNumbers).await {
             Ok(read) => read,
             Err(why) => return why.outcome(id),
         };
@@ -4035,7 +4069,7 @@ impl RpcEngine {
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
         let feature = [STAKE_RAISE_MINIMUM_DELEGATION_TO_1_SOL];
-        let read = match self.read_accounts(&feature, at, false).await {
+        let read = match self.read_accounts(&feature, at, AskEngine::Never).await {
             Ok(read) => read,
             Err(why) => return why.outcome(id),
         };
@@ -4074,7 +4108,7 @@ impl RpcEngine {
 
         // The history decides how much of a stake is warmed up, so both have to be right.
         let read = match self
-            .read_accounts(&[stake_key, SYSVAR_STAKE_HISTORY_ID], at, true)
+            .read_accounts(&[stake_key, SYSVAR_STAKE_HISTORY_ID], at, AskEngine::ForNumbers)
             .await
         {
             Ok(read) => read,
@@ -5715,7 +5749,7 @@ impl RpcEngine {
         };
         let mint_keys = [mint_key];
         let (read, svm_opt) = tokio::join!(
-            self.read_accounts(&mint_keys, ReadAt::default(), true),
+            self.read_accounts(&mint_keys, ReadAt::default(), AskEngine::ForNumbers),
             svm_fut
         );
         let read = match read {
@@ -8227,6 +8261,17 @@ pub(crate) fn accounts_of_engine(raw: &Value, count: usize) -> Option<Vec<Option
         .map(|item| parse_svm_account_response_with_batch(item, slot, verified))
         .collect();
     (items.len() == count).then_some(known)
+}
+
+/// The accounts of an answer of the engine that it is sure of, and whether its bank hash was checked. If it was not,
+/// only what transactions have written counts, see `ExactAccount::written`.
+pub(crate) fn sure_accounts_of_engine(raw: &Value, count: usize) -> Option<(Vec<Option<EngineAccount>>, bool)> {
+    if svm_bank_hash_verified(raw) {
+        return Some((accounts_of_engine(raw, count)?, true));
+    }
+    let slot = json_u64_any(raw, &["slot"])?;
+    let items = raw.get("accounts").and_then(Value::as_array).filter(|items| items.len() == count)?;
+    Some((items.iter().map(|item| sure_account_of_engine(item, slot)).collect(), false))
 }
 
 fn parse_svm_account_response(

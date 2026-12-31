@@ -3,7 +3,7 @@ use crate::exact::{
     Layer, Step, Touches, Unfinished, View, TOUCH_KEY_LEN,
 };
 use crate::types::{
-    decode_base58_32, decode_stored_tx,
+    decode_base58_32, decode_stored_tx, INCINERATOR_ID,
     parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress, StateStats,
     StoredAccount, StoredBlock, StoredTx, ALT_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID,
     SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022,
@@ -5193,8 +5193,11 @@ impl StateDb {
                     });
                     let exact = was_right || view.exact(key, row.as_deref());
                     let partial = view.partial(key, row.as_deref());
-                    let touched =
-                        since.is_some() || self.exact.touched(view, tip, key, row.as_deref());
+                    let written = self.exact.written(view, key);
+                    let is_of_runtime = self.exact.is_of_runtime(view, tip, key, row.as_deref());
+                    let touched = since.is_some() || written.is_some() || is_of_runtime;
+                    // The runtime burns what the incinerator has at the end of each block.
+                    let written = written.filter(|_| !is_of_runtime && *key != INCINERATOR_ID);
                     let changed_slot = row.as_deref().map(|row| row.slot);
                     let row = row.filter(|row| row.lamports > 0);
                     ExactAccount {
@@ -5209,6 +5212,7 @@ impl StateDb {
                         exact,
                         partial,
                         touched,
+                        written,
                     }
                 })
                 .collect();

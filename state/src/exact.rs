@@ -1103,12 +1103,21 @@ impl ExactState {
 
     /// Whether anything could have written the account after X, up to the newest recorded block `tip`.
     pub fn touched(&self, view: &View, tip: u64, key: &Key, row: Option<&StoredAccount>) -> bool {
-        self.touch.last(key).is_some_and(|slot| slot > view.slot)
-            || (tip > view.slot
-                && (EVERY_SLOT_SYSVARS.contains(key)
-                    || self.runtime.load().contains(key)
-                    || (epoch_began(view.slot, tip)
-                        && row.is_some_and(|row| EPOCH_START_OWNERS.contains(&row.owner)))))
+        self.written(view, key).is_some() || self.is_of_runtime(view, tip, key, row)
+    }
+
+    /// The newest recorded block after X with a transaction that could have written the account.
+    pub fn written(&self, view: &View, key: &Key) -> Option<u64> {
+        self.touch.last(key).filter(|slot| *slot > view.slot)
+    }
+
+    /// Whether the runtime could have written the account after X without a transaction.
+    pub fn is_of_runtime(&self, view: &View, tip: u64, key: &Key, row: Option<&StoredAccount>) -> bool {
+        tip > view.slot
+            && (EVERY_SLOT_SYSVARS.contains(key)
+                || self.runtime.load().contains(key)
+                || (epoch_began(view.slot, tip)
+                    && row.is_some_and(|row| EPOCH_START_OWNERS.contains(&row.owner))))
     }
 }
 
@@ -1133,6 +1142,9 @@ pub struct ExactAccount {
     pub exact: bool,
     pub partial: bool,
     pub touched: bool,
+    /// The newest recorded block after X with a transaction that could have written it, if nothing but
+    /// transactions could: whoever has executed the blocks up to a slot knows how it was then.
+    pub written: Option<u64>,
 }
 
 /// Accounts read at one moment, all from the same view.

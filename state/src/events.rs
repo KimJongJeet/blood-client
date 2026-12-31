@@ -1015,6 +1015,9 @@ enum PushedFrom {
     EarlyBlock,
     /// The engine, after a block, with a checked bank hash.
     Engine,
+    /// The engine, after a block, sure of the account, but nobody has checked its bank hash. That is not for those who
+    /// want `finalized`.
+    SureEngine,
     /// A new layer, so it is exact.
     Layer,
 }
@@ -1023,14 +1026,16 @@ enum PushedFrom {
 #[derive(Debug, Clone, Copy)]
 struct Reach {
     processed: bool,
-    others: bool,
+    confirmed: bool,
+    finalized: bool,
 }
 
 impl Reach {
     fn has(self, commitment: Commitment) -> bool {
         match commitment {
             Commitment::Processed => self.processed,
-            _ => self.others,
+            Commitment::Confirmed => self.confirmed,
+            Commitment::Finalized => self.finalized,
         }
     }
 }
@@ -1040,6 +1045,8 @@ impl Reach {
 struct Ahead {
     /// To everybody.
     checked: u64,
+    /// To everybody but those who want `finalized`.
+    sure: u64,
     /// While the block still came in.
     early: u64,
 }
@@ -1059,9 +1066,11 @@ impl Told {
     fn reach(&mut self, key: &[u8; 32], slot: u64, from: PushedFrom) -> Reach {
         let ahead = self.ahead.get(key).copied().unwrap_or_default();
         let is_new = slot >= ahead.checked.max(self.layer);
+        let is_newest = is_new && slot >= ahead.sure;
         let reach = Reach {
-            processed: is_new && slot >= ahead.early,
-            others: is_new && from != PushedFrom::EarlyBlock,
+            processed: is_newest && slot >= ahead.early,
+            confirmed: is_newest && from != PushedFrom::EarlyBlock,
+            finalized: is_new && matches!(from, PushedFrom::Engine | PushedFrom::Layer),
         };
         if is_new && from != PushedFrom::Layer {
             if self.ahead.len() >= TOLD_AHEAD_MAX {
@@ -1070,6 +1079,7 @@ impl Told {
             let ahead = self.ahead.entry(*key).or_default();
             match from {
                 PushedFrom::EarlyBlock => ahead.early = ahead.early.max(slot),
+                PushedFrom::SureEngine => ahead.sure = ahead.sure.max(slot),
                 _ => ahead.checked = slot,
             }
         }
@@ -2571,6 +2581,11 @@ impl SubscriptionHub {
         self.push_accounts(accounts, PushedFrom::Engine);
     }
 
+    /// Pushes values that the engine has after a block and is sure of, though nobody has checked its bank hash.
+    pub fn publish_sure_accounts(&self, accounts: &[LiveAccountChange]) {
+        self.push_accounts(accounts, PushedFrom::SureEngine);
+    }
+
     /// Pushes what a new layer has changed: `news`, see [`crate::db::LayerReport`]. The accounts are read
     /// anew, so everything that goes out is exact at its slot. One thread calls this for one layer after the
     /// other. It takes its time, because a layer can have more for a client than fits in its queue.
@@ -2609,7 +2624,7 @@ impl SubscriptionHub {
         }
         let mut told = self.told.lock();
         let layer = told.layer;
-        told.ahead.retain(|_, ahead| ahead.checked.max(ahead.early) > layer);
+        told.ahead.retain(|_, ahead| ahead.checked.max(ahead.sure).max(ahead.early) > layer);
         Ok(())
     }
 
@@ -2621,7 +2636,7 @@ impl SubscriptionHub {
         // Held until everything is sent, so that the values of two threads cannot change places.
         let mut told = self.told.lock();
         match from {
-            PushedFrom::EarlyBlock => {}
+            PushedFrom::EarlyBlock | PushedFrom::SureEngine => {}
             PushedFrom::Engine => told.engine = told.engine.max(newest),
             PushedFrom::Layer => told.layer = told.layer.max(newest),
         }
@@ -2638,7 +2653,8 @@ impl SubscriptionHub {
                     continue;
                 }
                 let reach = told.reach(&account.pubkey, account.slot, from);
-                if reach.others && has_streams {
+                // A stream that wants `finalized` keeps it until then.
+                if reach.confirmed && has_streams {
                     for_streams.push(account.clone());
                 }
                 let db = self.db.get().map(AsRef::as_ref);
