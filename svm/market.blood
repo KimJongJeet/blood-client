@@ -202,6 +202,8 @@ pub struct Market {
     gaps: u64 = 0
     gap_from: u64 = 0
     gap_to: u64 = 0
+    /// How many times a doubt about a coin has ended with figures other than ours (`Market.lacks`).
+    lacked: u64 = 0
     /// How many coins have left because the chain has never had them.
     unmade: u64 = 0
     /// Coins and wallets of which the books say more than anybody could tell where from (`Coin.take_back`).
@@ -547,7 +549,7 @@ pub fn Market.truth_text(m: Market) -> str {
         if m.coins[i].followed && m.coins[i].open_at > 0 { open += 1; since = less(since, m.coins[i].open_at) }
         if m.is_old(i) { old += 1 }
     }
-    ",\"solAt\":${m.sol_at},\"followed\":$followed,\"old\":$old,\"inDoubt\":$open,\"oldestDoubt\":${m.now - since},\"gaps\":${m.gaps},\"gapFrom\":${m.gap_from},\"gapTo\":${m.gap_to}"
+    ",\"solAt\":${m.sol_at},\"followed\":$followed,\"old\":$old,\"inDoubt\":$open,\"oldestDoubt\":${m.now - since},\"gaps\":${m.gaps},\"gapFrom\":${m.gap_from},\"gapTo\":${m.gap_to},\"lacked\":${m.lacked}"
 }
 
 /// What a whole coin costs in dollars now, 0 if we do not know that.
@@ -619,17 +621,33 @@ pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
         }
         m.coins[place].unsold = less(is.left, m.coins[place].for_sale)
     }
+    let since = m.coins[place].open_at
     m.coins[place].open_at = 0
     m.coins[place].open_slot = 0
     m.count_supply(store, place)
-    let was = m.coins[place].price
+    let (was, inside) = (m.coins[place].price, m.coins[place].inside)
     let blind = m.is_blind(place)
-    let gone = if m.coins[place].followed { m.coins[place].restate(is); false } else { m.coins[place].come_back(is, m.now, blind) }
+    let gone = if m.coins[place].followed {
+        m.coins[place].restate(is)
+        if since > 0 && !(coin_same(was, m.coins[place].price) && coin_same(inside, m.coins[place].inside)) { m.lacks(place, since, was) } else { false }
+    } else { m.coins[place].come_back(is, m.now, blind) }
     // Accounts from before that price are no news.
     if !gone && was > 0.0 && m.coins[place].known_at <= m.now && !coin_same(was, m.coins[place].price) {
         m.coins[place].missed = m.coins[place].missed.saturating_add(1)
         m.redraw(place, was)
     }
+    true
+}
+
+/// A doubt about the coin is over that began at `since`, and it does not stand as we had reckoned: somebody has traded it of whom the books do not know, or
+/// not for as much as they say. Which trades those were nobody tells, so the whole time is a hole. Always true.
+fn Market.lacks(mut m: Market, place: u64, since: u64, was: f64) -> bool {
+    m.lacked += 1
+    let c: view Coin = m.coins[place]
+    let hole = CoinHole { from: since.to_u32(), to: std.num.max(m.now, since + 1).to_u32(), price: c.price.to_f32(), pool: c.inside.to_f32() }
+    let moved = was > 0.0 && !coin_same(was, c.price)
+    m.coins[place].add_hole(hole)
+    if moved { m.redraw(place, was) }
     true
 }
 
@@ -700,7 +718,7 @@ priv fn shortest_hole(holes: [CoinHole]) -> u64 {
 pub fn Coin.money(c: Coin) -> f64 { if c.curve != SYSTEM && c.pool is .None { c.real } else { c.inside } }
 
 /// Whether two figures are the same but for what is lost in reckoning.
-priv fn coin_same(a: f64, b: f64) -> bool { (a - b).abs() <= std.f64.max(a.abs(), b.abs()) * 0.000_001 }
+fn coin_same(a: f64, b: f64) -> bool { (a - b).abs() <= std.f64.max(a.abs(), b.abs()) * 0.000_001 }
 
 /// Forgets what a SOL cost when that was said too long ago.
 pub fn Market.forget_sol(mut m: Market) { if m.sol > 0.0 && m.sol_at + SOL_FRESH <= m.now { m.sol = 0.0 } }

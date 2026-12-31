@@ -616,12 +616,18 @@ pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
     if m.now == 0 || m.spots.contains(pool_key) || m.in_pad_pool(store, pool_key, [], [], [0; 64], ORIGIN_EMPTY) { return }
     let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now) else { m.empty_venue(store, pool_key); return }
     let liq_usd = venue_usd(sample.base_reserve, sample.quote_reserve, sample.price, m.rate(sample.quote))
+    // Whether the price of a coin comes from it that is in doubt, and how the pool stood as far as we knew.
+    let led = m.led_by(pool_key)
+    let (since, was): (u64, f64) = if led == NO_PLACE { (0, 0.0) } else { (m.coins[led].open_at, m.coins[led].price) }
+    let (base_had, quote_had): (f64, f64) = if m.venues.find_pool(pool_key) is .Some(at) { (m.venues.pools[at].base_reserve, m.venues.pools[at].quote_reserve) } else { (0.0, 0.0) }
     let place = m.venues.upsert(
         sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
         sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve, sample.deep,
     )
     m.met_venue(store, place)
     m.follow(store, place)
+    if since == 0 || m.coins[led].open_at > 0 || !m.coins[led].followed || coin_same(base_had, sample.base_reserve) && coin_same(quote_had, sample.quote_reserve) { return }
+    let _ = m.lacks(led, since, was)
 }
 
 /// The accounts that tell how the pool at `at` stands, and the mints of what is in it.

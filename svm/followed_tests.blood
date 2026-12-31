@@ -122,7 +122,7 @@ test "a price from before a stop is not handed out as the one of now" {
     for path in ["/market/new", "/market/top/5m", "/market/top/1h", "/market/top/24h"] { assert !paged(l, path).contains(mint.text()) }
     // Whoever asks for it still finds it, and what was traded back then.
     assert paged(l, "/market/find/drop").contains(mint.text()) && paged(l, "/market/trades/${mint.text()}").contains(who(3).text())
-    assert paged(l, "/market/state").ends_with(",\"solAt\":1800003600,\"followed\":0,\"old\":1,\"inDoubt\":0,\"oldestDoubt\":0,\"gaps\":1,\"gapFrom\":1800000000,\"gapTo\":1800003600}")
+    assert paged(l, "/market/state").ends_with(",\"solAt\":1800003600,\"followed\":0,\"old\":1,\"inDoubt\":0,\"oldestDoubt\":0,\"gaps\":1,\"gapFrom\":1800000000,\"gapTo\":1800003600,\"lacked\":0}")
     // No candle since.
     let candles = paged(l, "/market/candles/${mint.text()}/60/100")
     assert candles.contains("\"known\":1800000000,\"knownSlot\":1000,\"holes\":[]") && l.market.coins[place].minutes.len() == 1
@@ -233,6 +233,30 @@ test "a transaction that nobody can run holds a price back only if the chain doe
     assert cells(l, mint)[4] == "null" && cells(l, mint)[26] == "1800000000"
     put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
     assert l.confirm(place) && near(figure(cells(l, mint)[4]), PRICE_NOW * 100.0) && l.market.coins[place].open_at == 0
+}
+
+test "a doubt that ends with figures other than ours leaves a hole, and one that ends with ours leaves nothing" {
+    for other in [false, true] {
+        let (l, mint, place) = one_coin()
+        assert l.market.is_whole(place) && l.market.coins[place].holes.is_empty()
+        let keys: Vec<Key> = [who(5), curve_of(mint), PUMP]
+        let raw = build_system_tx([who(5)], [curve_of(mint)], [(0, 1, sys_transfer_data(1))])
+        let .Some(t) = read_transaction(raw) else { assert false; return }
+        let had = l.bank.store.account(curve_of(mint)) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
+        let is = Account { owner: had.owner, lamports: had.lamports, data: had.data.clone(), executable: had.executable }
+        let was = l.market.coins[place].price
+        l.doubt(t, raw, keys, [true, true, false], [9; 64], false)
+        assert l.market.coins[place].open_at == 1_800_000_000
+        l.market.now += 7
+        // Somebody has traded it in the meantime, but what we ran of him has failed here.
+        if other { put_curve(mut l.bank.store, mint, 700_000_000_000_000, 46_000_000_000, false) } else { l.bank.store.put(curve_of(mint), move is) }
+        l.confirm_keys([curve_of(mint)])
+        let c: view Coin = l.market.coins[place]
+        assert c.open_at == 0 && c.followed && c.missed == 0 && l.market.lacked == (if other { 1u64 } else { 0 }) && l.market.is_whole(place) == !other
+        if !other { assert c.holes.is_empty() && c.price == was; continue }
+        assert c.holes.len() == 1 && c.holes[0].from == 1_800_000_000 && c.holes[0].to == 1_800_000_007
+        assert c.price != was && near(c.holes[0].price.to_f64(), c.price) && c.seconds[c.seconds.len() - 1].at == 1_800_000_007
+    }
 }
 
 test "no change is reckoned from a time in which nobody was looking" {
@@ -375,7 +399,17 @@ test "a price waits while nobody knows what has become of the pool that makes it
     // The chain says that nothing has changed.
     put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 25_000_000_000)
     l.confirm_keys([purse])
-    assert l.market.coins[place].open_at == 0 && !l.market.is_old(place)
+    assert l.market.coins[place].open_at == 0 && !l.market.is_old(place) && l.market.coins[place].holes.is_empty() && l.market.lacked == 0
+    // The next time somebody has bought from it, and we have not seen who.
+    l.bank.store.spoil(purse)
+    l.hold_off([who(74), purse], [true, true])
+    let since = l.market.now
+    l.market.now += 3
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 27_000_000_000)
+    l.confirm_keys([purse])
+    let c: view Coin = l.market.coins[place]
+    assert c.open_at == 0 && c.holes.len() == 1 && (c.holes[0].from.to_u64(), c.holes[0].to.to_u64()) == (since, since + 3) && !c.whole && l.market.lacked == 1
+    assert near(c.price, 27.0 / 100_000.0)
 }
 
 test "a pool that is paid with a coin is worth something as soon as that one is, whichever was read first" {
