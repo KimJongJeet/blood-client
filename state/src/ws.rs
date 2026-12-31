@@ -1035,10 +1035,12 @@ pub(crate) fn parse_ws_method(method: &str, params: &[Value]) -> Result<ParsedWs
     }
 }
 
+/// Without a wish a slot is told when its first shred is here, as every validator does it, and not a whole slot later when
+/// its block is complete.
 fn parse_slot_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
     if params.is_empty() {
         return Ok(ParsedWsMethod::SlotSubscribe {
-            commitment: Commitment::Confirmed,
+            commitment: Commitment::Processed,
         });
     }
     if params.len() > 1 {
@@ -1048,10 +1050,13 @@ fn parse_slot_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> 
     }
     match &params[0] {
         Value::Null => Ok(ParsedWsMethod::SlotSubscribe {
-            commitment: Commitment::Confirmed,
+            commitment: Commitment::Processed,
         }),
         Value::Object(cfg) => {
-            let commitment = parse_optional_commitment(cfg)?;
+            let commitment = match cfg.get("commitment") {
+                None | Some(Value::Null) => Commitment::Processed,
+                Some(_) => parse_optional_commitment(cfg)?,
+            };
             Ok(ParsedWsMethod::SlotSubscribe { commitment })
         }
         _ => Err(RpcFailure::invalid_params(
@@ -1711,18 +1716,14 @@ pub(crate) mod tests {
         let sig_str = encode_signature(&sig_bytes);
 
         // 1 & 2. slotSubscribe / slotUnsubscribe
-        assert_eq!(
-            parse_ws_method("slotSubscribe", &[]).unwrap(),
-            ParsedWsMethod::SlotSubscribe {
-                commitment: Commitment::Confirmed
-            }
-        );
-        assert_eq!(
-            parse_ws_method("slotSubscribe", &[json!({ "commitment": "processed" })]).unwrap(),
-            ParsedWsMethod::SlotSubscribe {
-                commitment: Commitment::Processed
-            }
-        );
+        let told = |commitment| ParsedWsMethod::SlotSubscribe { commitment };
+        for params in [vec![], vec![Value::Null], vec![json!({})], vec![json!({ "commitment": "processed" })]] {
+            assert_eq!(parse_ws_method("slotSubscribe", &params).unwrap(), told(Commitment::Processed));
+        }
+        for wish in ["confirmed", "finalized"] {
+            let is_told = parse_ws_method("slotSubscribe", &[json!({ "commitment": wish })]).unwrap();
+            assert_ne!(is_told, told(Commitment::Processed), "{wish}");
+        }
         assert_eq!(
             parse_ws_method("slotUnsubscribe", &[json!(7)]).unwrap(),
             ParsedWsMethod::SlotUnsubscribe(7)
