@@ -389,8 +389,8 @@ priv fn Market.page_rows(m: Market, store: Store, places: [u64]) -> Vec<u8> {
 /// was last traded. Then for each stretch of time what happened in it. At last when its price was last true and in which slot, since when we have seen
 /// every trade, 0 if since it was made or since we began, 1 if what all of it is worth at that price says nothing and must not be shown, and where it was
 /// made: 0 pump.fun, 1 Meteora DBC, 2 Raydium LaunchLab. Then the SOL that all transactions which traded it have cost, with the tips; null if we have not
-/// seen the first of them or have missed more than a hundredth of the time since. Prices, and whatever is reckoned from them, are null if they are none of
-/// now.
+/// seen the first of them or have missed more than a hundredth of the time since. At the end the dollars in all of its curves and pools that we read
+/// together. Prices, and whatever is reckoned from them, are null if they are none of now.
 priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.Bytes) {
     let c: view Coin = m.coins[place]
     let rate = m.rate(c.quote)
@@ -453,6 +453,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     // Of a coin whose curve we have never met nobody knows where it was made.
     if c.curve == SYSTEM && c.pad() == 0 { out.push_str(",null") } else { page_count(mut out, c.pad().to_u64()) }
     page_next(mut out, if c.fees != std.u64.MAX && c.nearly_whole(m.now) { c.fees.to_f64() / 1_000_000_000.0 } else { std.f64.NAN })
+    page_next(mut out, if known { m.liquid_in_all(place) } else { std.f64.NAN })
     out.push_byte(']')
 }
 
@@ -463,6 +464,22 @@ priv fn Market.liquid(m: Market, place: u64) -> f64 {
         if m.venues.find_pool(c.lead) is .Some(at) { return m.venues.pools[at].quote_reserve * m.rate(m.venues.pools[at].quote) }
     }
     if c.money() >= 0.0 { c.money() * m.rate(c.quote) } else { std.f64.NAN }
+}
+
+/// The same with whatever lies in its other pools, as far as we know how they stand now.
+priv fn Market.liquid_in_all(m: Market, place: u64) -> f64 {
+    let c: view Coin = m.coins[place]
+    let lead = m.liquid(place)
+    let sum = if c.curve != SYSTEM && c.money() > 0.0 { c.money() * m.rate(c.quote) } else { 0.0 }
+    let at = m.venues.by_mint.get_cloned(c.mint) ?? NO_PLACE
+    let steps: u64 = 0
+    while at != NO_PLACE && steps < m.venues.cap {
+        let p: view VenuePool = m.venues.pools[at]
+        if c.pool != .Some(p.address) && p.quote_reserve > 0.0 && !m.is_old_venue(p) { sum += p.quote_reserve * m.rate(p.quote) }
+        at = p.next
+        steps += 1
+    }
+    if sum > 0.0 && !(lead > sum) { sum } else { lead }
 }
 
 /// Whether the market cap of a coin says nothing, because next to nobody could sell at the price that it is reckoned with. A curve always pays, so this is

@@ -98,6 +98,8 @@ test "a trade elsewhere counts at the price of the coin and for no more than was
     let (dear, cheap) = (trades[trades.len() - 2], trades[trades.len() - 1])
     assert near(dear.money.to_f64(), 0.004_25) && near(cheap.money.to_f64(), 0.000_425)
     assert near(dear.price.to_f64(), PRICE_GROWN) && near(cheap.price.to_f64(), PRICE_GROWN)
+    // 85 SOL lie where its price comes from, and ten more in the two others.
+    assert cells(l, mint).len() == 33 && near(figure(cells(l, mint)[7]), 8_500.0) && near(figure(cells(l, mint)[32]), 9_500.0)
 }
 
 test "the deepest pool makes the price once its money has stayed for a minute" {
@@ -112,7 +114,7 @@ test "the deepest pool makes the price once its money has stayed for a minute" {
     l.market.now = start + 60
     l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 500 * SOL))
     assert near(l.market.coins[place].price, dear) && l.market.coins[place].lead == who(60)
-    assert near(figure(cells(l, mint)[7]), 50_000.0)
+    assert near(figure(cells(l, mint)[7]), 50_000.0) && near(figure(cells(l, mint)[32]), 58_500.0)
     // A trade in its own pool counts at that price from now on, and does not move it.
     l.market.now += 1
     l.own_swap(place, true, SOL, 2_300_000_000_000, (197_700_000_000_000, 86 * SOL))
@@ -124,7 +126,7 @@ test "the deepest pool makes the price once its money has stayed for a minute" {
     put_side(mut l.bank.store, 60, mint, root, (1_000_000, SOL))
     l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(60)], [], [5; 64])
     assert l.market.coins[place].lead == SYSTEM && near(l.market.coins[place].price, 86.0 / 197_700_000.0)
-    assert near(figure(cells(l, mint)[7]), 8_600.0)
+    assert near(figure(cells(l, mint)[7]), 8_600.0) && near(figure(cells(l, mint)[32]), 8_700.0)
 }
 
 test "money that comes and goes does not make a pool a deep one" {
