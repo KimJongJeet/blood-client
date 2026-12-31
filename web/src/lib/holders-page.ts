@@ -1,5 +1,6 @@
 import "server-only";
 import { holdingOf } from "./forensics/holdings";
+import { isAlike } from "./forensics/judge";
 import { MAYHEM_AGENT, MAYHEM_NAME } from "./forensics/known";
 import { newOnes } from "./forensics/report";
 import { readPicture } from "./forensics/server";
@@ -69,7 +70,7 @@ type Drawn = { tied: ReadonlyMap<string, Tied>; strange: ReadonlyMap<string, Str
 async function drawnOf(mint: string): Promise<Drawn | null> {
   const picture = await readPicture(mint).catch(() => null);
   if (!picture) return null;
-  const tied = picture.groups.flatMap(({ id, name, colour, proven, wallets }) => wallets.map((wallet) => [wallet, { id, name, colour, kind: proven ? "bundle" : "linked" }] as [string, Tied]));
+  const tied = picture.groups.filter((one) => !isAlike(one)).flatMap(({ id, name, colour, proven, wallets }) => wallets.map((wallet) => [wallet, { id, name, colour, kind: proven ? "bundle" : "linked" }] as [string, Tied]));
   const held = picture.bubbles.flatMap(({ address, held }) => (held && !isGone(held) ? [[address, held] as [string, number]] : []));
   const late = picture.bubbles.flatMap(({ address, late }) => (late === null ? [] : [[address, late] as [string, number]]));
   return { tied: new Map(tied), strange: new Map(strangersOf(picture.places).map(({ address, kind, name }) => [address, { kind, name }])), held: new Map(held), fresh: newOnes(picture)?.wallets ?? null, late: new Map(late), watched: picture.watched, searched: picture.searched };

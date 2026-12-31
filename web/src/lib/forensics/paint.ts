@@ -44,9 +44,9 @@ export const seen = ({ camera, width, height }: Pick<Scene, "camera" | "width" |
 /** A group with more lines than this is a star of thin ones, or nobody would see its wallets for the lines. */
 const CROWD = 40;
 /** Only what really went from one to the other gets a head. */
-const HEADS: Record<Tie, boolean> = { tx: false, bundle: false, side: false, coins: true, money: true, funder: true };
+const HEADS: Record<Tie, boolean> = { tx: false, bundle: false, side: false, coins: true, spread: true, money: true, funder: true, size: false };
 /** A hint is a broken line, a fact a whole one. */
-const DASH: Record<Tie, number[]> = { tx: [], bundle: [], side: [3, 4], coins: [], money: [], funder: [3, 4] };
+const DASH: Record<Tie, number[]> = { tx: [], bundle: [], side: [3, 4], coins: [], spread: [7, 3], money: [], funder: [3, 4], size: [1.5, 4] };
 
 export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
   const { picture, map, camera, width, height, aim, group: looked, tied, shares, font, words } = scene;
@@ -233,7 +233,7 @@ export function drawStar(ctx: CanvasRenderingContext2D, x: number, y: number, in
   ctx.fill();
 }
 
-/** A transaction is a small square, a bundle is a larger one with four in it, two bars stand side by side, and a purse is a diamond. */
+/** A transaction is a small square, a bundle is a larger one with four in it, two bars stand side by side or lie there as "as much", and a purse is a diamond. */
 function drawKnot(ctx: CanvasRenderingContext2D, { x, y }: Spot, tie: Tie, ink: string, hot: boolean, small: number) {
   const s = (n: number) => n * small;
   ctx.fillStyle = INK;
@@ -242,7 +242,7 @@ function drawKnot(ctx: CanvasRenderingContext2D, { x, y }: Spot, tie: Tie, ink: 
   ctx.beginPath();
   if (tie === "tx") ctx.rect(x - s(5), y - s(5), s(10), s(10));
   else if (tie === "bundle") ctx.rect(x - s(8), y - s(8), s(16), s(16));
-  else if (tie === "side") ctx.rect(x - s(6.5), y - s(6.5), s(13), s(13));
+  else if (tie === "side" || tie === "size") ctx.rect(x - s(6.5), y - s(6.5), s(13), s(13));
   else {
     ctx.moveTo(x, y - s(9));
     ctx.lineTo(x + s(9), y);
@@ -255,6 +255,7 @@ function drawKnot(ctx: CanvasRenderingContext2D, { x, y }: Spot, tie: Tie, ink: 
   ctx.fillStyle = hot ? WHITE : ink;
   if (tie === "bundle") for (const [i, j] of [[-5, -5], [1, -5], [-5, 1], [1, 1]]) ctx.fillRect(x + s(i), y + s(j), s(4), s(4));
   else if (tie === "side") for (const i of [-4, 1]) ctx.fillRect(x + s(i), y - s(4), s(3), s(8));
+  else if (tie === "size") for (const j of [-3.5, 1]) ctx.fillRect(x - s(4), y + s(j), s(8), s(2.5));
   else ctx.fillRect(x - s(2), y - s(2), s(4), s(4));
 }
 

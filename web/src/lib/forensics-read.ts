@@ -101,6 +101,10 @@ export interface ForensicsReport {
   /** What was bought in bundles, in percent of the supply, and what is left of it: with those who bought it, and with those they sent it to.
    *  `later`: some of it was not bought at the launch. */
   launch?: { groups: number; wallets: number; took: number; held: number; passed: number; later?: boolean } | null;
+  /** What was handed on through the pool in groups that are none of those, by how many, to how many, and what these groups have now. */
+  spread?: { groups: number; by: number; wallets: number; took: number; held: number; maker: boolean } | null;
+  /** Many stakes of one size that nothing else ties. */
+  alike?: { groups: number; wallets: number; held: number } | null;
 }
 
 export interface KnownFunderInfo {

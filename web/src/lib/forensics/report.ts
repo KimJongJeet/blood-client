@@ -1,5 +1,5 @@
 import type { CreatorFunderSummary, ForensicsBucket, ForensicsNode, ForensicsReport, HolderRole } from "../forensics-read.ts";
-import { AT_ONCE, type Bubble, type Group, type Picture, type Stake, type Tie } from "./judge.ts";
+import { AT_ONCE, type Bubble, type Group, isAlike, type Picture, type Stake, type Tie } from "./judge.ts";
 import { whoIs } from "./known.ts";
 
 export { AT_ONCE };
@@ -12,7 +12,7 @@ const DAY = 86_400;
 const MOST = 80;
 /** For so many seconds after its first block somebody still counts as early. */
 const EARLY = 60;
-const KIND = { tx: "bundle", bundle: "bundle", side: "sync", coins: "transfer", money: "transfer", funder: "funder" } as const satisfies Record<Tie, string>;
+const KIND = { tx: "bundle", bundle: "bundle", side: "sync", coins: "transfer", spread: "transfer", money: "transfer", funder: "funder", size: "sync" } as const satisfies Record<Tie, string>;
 
 /** Its first SOL came less than a day before it bought, or before the launch if nobody knows when it bought. Null if nobody knows who paid. */
 export function isNew({ funder, first }: Bubble, launch: Picture["launch"]): boolean | null {
@@ -104,8 +104,9 @@ export function asReport(picture: Picture): ForensicsReport {
 
   const proven = groups.filter((group) => group.proven);
   const theirs = bubbles.filter((one) => groupOf(one)?.proven);
-  const all = (some: readonly Bubble[], of: (one: Bubble) => number | null) => round(some.reduce((sum, one) => sum + (of(one) ?? 0), 0));
+  const all = <T,>(some: readonly T[], of: (one: T) => number | null) => round(some.reduce((sum, one) => sum + (of(one) ?? 0), 0));
   const [buyers, kept] = [theirs.filter(({ took }) => took > 0), theirs.filter(({ took }) => took === 0)];
+  const [spread, alike] = [groups.filter((group) => group.spread && !group.proven), groups.filter(isAlike)];
   const clustered = round(groups.reduce((sum, { held }) => sum + held, 0));
   return {
     birthSlot: launch?.slot ?? null,
@@ -118,6 +119,8 @@ export function asReport(picture: Picture): ForensicsReport {
     clusteredPct: clustered,
     cabalPct: clustered,
     launch: proven.length ? { groups: proven.length, wallets: buyers.length, took: all(buyers, ({ took }) => took), held: all(buyers, ({ held }) => held), passed: all(kept, ({ held }) => held), ...(proven.some((group) => !group.launch) ? { later: true } : {}) } : null,
+    spread: spread.length ? { groups: spread.length, by: all(spread, (one) => one.spread!.by), wallets: all(spread, (one) => one.spread!.others), took: all(spread, (one) => one.spread!.share), held: all(spread, ({ held }) => held), maker: spread.some((one) => one.spread!.maker) } : null,
+    alike: alike.length ? { groups: alike.length, wallets: all(alike, ({ wallets }) => wallets.length), held: all(alike, ({ held }) => held) } : null,
     clusters: groups.map((group, i) => ({
       id: i + 1,
       kind: KIND[group.ties[0]],

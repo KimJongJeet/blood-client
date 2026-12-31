@@ -1,15 +1,16 @@
 import { type Bought, type Books, type Funding, type Trader } from "./books.ts";
 import { whoIs } from "./known.ts";
+import { handedOn, ofOneSize } from "./spread.ts";
 import { type Stranger, STRANGE } from "./strangers.ts";
 
 // Which wallets belong together, and how sure that is. Wallets that bought in one transaction, or in one bundle, did it
 // together: that is a proof. Coins that one sent the other, money that ends up in one place, a purse that paid for both: that
 // links them, and so do purchases side by side in the block. An exchange, a bridge or a bot that has started thousands of
-// wallets links nobody, and neither does a slot.
+// wallets links nobody, and neither does a slot. What spread.ts finds are signs as well.
 
-export type Tie = "tx" | "bundle" | "side" | "coins" | "money" | "funder";
+export type Tie = "tx" | "bundle" | "side" | "coins" | "spread" | "money" | "funder" | "size";
 /** The first two are proofs, the others are hints, the strongest one first. */
-export const TIES_BY_WEIGHT: readonly Tie[] = ["bundle", "tx", "coins", "side", "money", "funder"];
+export const TIES_BY_WEIGHT: readonly Tie[] = ["bundle", "tx", "coins", "spread", "side", "money", "funder", "size"];
 
 /** Somebody who holds the coin, or held it. Shares are percent of the supply. */
 export type Bubble = {
@@ -60,6 +61,8 @@ export type Group = {
   tookFor: number;
   /** The most that one of them gave the others, or got from them, without a sale, how many others that were, and whether that one is the creator. */
   sent: { share: number; others: number; gave: boolean; maker: boolean };
+  /** What some of them handed on to others through the pool: how many did that, to how many, and whether the creator is one who did. */
+  spread: { share: number; by: number; others: number; maker: boolean } | null;
   held: number;
   paid: number | null;
   got: number | null;
@@ -112,6 +115,9 @@ export type Picture = {
   movesSince: number | null;
   movesUntil: number | null;
 };
+
+/** Nothing but the size of their stakes gives them away. That is the weakest sign of all, so they do not count as linked. */
+export const isAlike = ({ ties }: Pick<Group, "ties">): boolean => ties[0] === "size";
 
 /** Who has started more wallets than this is no private purse any more. */
 const FEW = 100;
@@ -237,6 +243,12 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
     tie({ from: one.from, to: one.to, tie: "coins", coins: percent(one.coins), sol: null, at: one.at, signature: one.signature });
   }
 
+  // Coins that went from one hand to others through the pool. Whoever is tied to others by now is one hand with them.
+  for (const link of handedOn(books, isPerson, (one) => circles.root(one))) {
+    members.add(link.from).add(link.to);
+    tie(link);
+  }
+
   // Money of several that ends up in one place after they have sold.
   for (const one of books.collected) {
     const from = one.from.filter(({ wallet }) => isPerson(wallet));
@@ -274,6 +286,16 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
         }
         if (at.funder === purse) break;
       }
+    }
+  }
+
+  // Stakes of one size, of those that nothing else ties. Of a coin that is older than our books nobody here knows how its coins were
+  // given out: its own team may hold them like that.
+  for (const { knot, links: stakes } of books.launch ? ofOneSize(holdings, supply, (one) => isPerson(one) && !members.has(one)) : []) {
+    knots.set(knot.id, knot);
+    for (const link of stakes) {
+      members.add(link.from);
+      tie(link);
     }
   }
 
@@ -356,6 +378,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
       bought: sure(them, (one) => (one?.bought == null ? null : percent(one.bought))),
       tookFor: sum(mine, ({ tie: kind, sol }) => (kind === "tx" || kind === "bundle" ? sol : 0)),
       sent: mostSent(mine.filter(({ tie: kind }) => kind === "coins"), books.maker),
+      spread: spreadOf(mine.filter(({ tie: kind }) => kind === "spread"), books.maker),
       held: sum(wallets, heldBy),
       paid: sure(them, (one) => one?.paid),
       got: sure(them, (one) => one?.got),
@@ -410,7 +433,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
   // Whoever bought at the launch was seen to begin there, even if later something is missing.
   const begins = makes ? !makes.part || (books.launch !== null && makes.first !== null && makes.first - books.launch.at <= AT_LAUNCH) : watched;
   const early = firstIn(books).filter(isPerson);
-  const hints = groups.filter(({ proven }) => !proven);
+  const hints = groups.filter((group) => !group.proven && !isAlike(group));
   const rootOf = new Map(groups.map(({ id, wallets }) => [circles.root(wallets[0]), id]));
   const kept = links.filter(({ from }) => rootOf.has(circles.root(from)));
   return {
@@ -460,6 +483,12 @@ function mostSent(links: readonly Link[], maker: string | null): Group["sent"] {
     for (const [one, { share, others }] of each) if (share > most.share) most = { share, others: others.size, gave, maker: one === maker };
   }
   return most;
+}
+
+/** All that was handed on through the pool. */
+function spreadOf(links: readonly Link[], maker: string | null): Group["spread"] {
+  const [by, others] = [new Set(links.map(({ from }) => from)), new Set(links.map(({ to }) => to))];
+  return links.length ? { share: sum(links, ({ coins }) => coins), by: by.size, others: others.size, maker: maker !== null && by.has(maker) } : null;
 }
 
 /** The most coins that each of them had at once, out of what it bought, sold, got and gave away. */

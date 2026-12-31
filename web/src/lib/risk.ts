@@ -27,6 +27,8 @@ export type Standing = {
   quiet: number | null;
   /** It left its curve, so its pools alone pay for it. */
   bonded: boolean;
+  /** How many seconds after its first trade the curve was full, and how many seconds ago that was. */
+  full?: { after: number; ago: number } | null;
   /** How many other coins its creator has launched that never got that far. */
   failed: number | null;
 };
@@ -60,7 +62,7 @@ const BACKED: Readonly<Record<string, string>> = {
 };
 export const backerOf = (mint: string): string | null => BACKED[mint] ?? null;
 
-const HOUR = 3_600;
+const [HOUR, DAY] = [3_600, 86_400];
 
 /** The market out of the engine's row for the coin, its pools and its hourly candles. `unread` are the pools that the engine does not read,
  *  null if nobody can tell, and `listed` says that more of the coin lies on exchanges than in pools. */
@@ -69,7 +71,7 @@ export function marketOf(page: unknown, pools: unknown, candles: unknown, unread
   const market = read?.coins[0]?.market;
   if (!read || !market) return null;
   const row = list(list(record(page).rows)[0]);
-  const [made, last, hole] = [3, 20, 28].map((at) => number(row[at], 0) ?? 0);
+  const [made, left, last, hole] = [3, 13, 20, 28].map((at) => number(row[at], 0) ?? 0);
   const [now, since] = [read.at / 1000, read.since / 1000];
   // Nobody can say that a coin was not traded while the engine was away.
   const from = Math.max(hole, made || since);
@@ -94,6 +96,7 @@ export function marketOf(page: unknown, pools: unknown, candles: unknown, unread
     hour: seen && now - from >= HOUR ? bought + sold : null,
     quiet: seen ? Math.max(now - Math.max(last, from), 0) : null,
     bonded: market.curve === null || market.pool !== null,
+    full: made && left ? { after: Math.max(left - made, 0), ago: Math.max(now - left, 0) } : null,
     failed: market.makerCoins === null ? null : Math.max(market.makerCoins - (market.makerBonded ?? 0) - (market.pool ? 0 : 1), 0),
   };
 }
@@ -108,6 +111,8 @@ const share = (value: number) => `${Number(value.toFixed(value < 1 ? 2 : 1))}%`;
 
 /** What takes less than this is not worth a word, and what takes more than that is bad by itself. */
 const [LEAST, BAD] = [5, 25];
+/** Nobody but somebody who planned it buys all of a curve in so many seconds. */
+const BOUGHT_OUT = 2;
 /** Above this nobody takes a coin for a safe one. */
 const LOOKS_SAFE = 30;
 /** What somebody holds takes as much as is worth a word where its figure turns orange, and as much as is bad where it turns red. */
@@ -143,7 +148,7 @@ export function scoreSafety({ defaultFrozen, closeAuthority, forensics = null, m
 
 function weigh({ forensics, market, defaultFrozen, closeAuthority, ...facts }: Facts, take: Take): void {
   // Whether anybody gets out of it again, and whether anybody still wants in.
-  const { money = null, only = true, seen = true, cap = null, top = null, hour = null, quiet = null, bonded = false, failed = null } = market ?? {};
+  const { money = null, only = true, seen = true, cap = null, top = null, hour = null, quiet = null, bonded = false, full = null, failed = null } = market ?? {};
   if (money !== null && only) {
     const weight = 65 * zeros(money, 10_000, 100);
     take(weight, weight >= 45 ? "Pool almost empty" : weight >= 20 ? "Little in the pool" : "Small pool", `All its holders together can get no more than ${dollars(money)} for it.`);
@@ -169,10 +174,20 @@ function weigh({ forensics, market, defaultFrozen, closeAuthority, ...facts }: F
     take(both(held(left, LIMITS.left, 65), 45 * slope(launch.took - left, 3, 30)), left < launch.took / 10 ? "Bundled and dumped" : `Bundle still holds ${about(left)}`, `${launch.wallets} wallets bundled ${share(launch.took)} of it${launch.later ? "" : " at the launch"}. ${now}`);
   }
 
+  // Who gave it to others so that it looks as if many had bought it. That says as much as a bundle does.
+  const { spread = null, alike = null } = forensics ?? {};
+  if (spread) {
+    const who = spread.maker ? (spread.by > 1 ? "Dev and others" : "Dev") : spread.by > 1 ? `${spread.by} wallets` : "One wallet";
+    take(both(held(spread.held, LIMITS.left, 65), 45 * slope(spread.took - spread.held, 3, 30)), `${who} spread it over ${spread.wallets} wallets`,
+      `${share(spread.took)} of it was sold in parts, and each time a wallet that never had it bought as much in the same second. Together they hold ${share(spread.held)} now.`);
+  }
+  if (alike) take(45 * slope(alike.held, 10, 40), `${alike.wallets} wallets of one size hold ${about(alike.held)}`, `Each of them holds about ${share(alike.held / alike.wallets)} of it. So many stakes of one size are rarely chance.`);
+  if (full && full.after <= BOUGHT_OUT) take(BAD * (1 - slope(full.ago, DAY, 7 * DAY)), "Bought out at launch", `Its curve was full ${full.after ? `${full.after} ${full.after === 1 ? "second" : "seconds"} after` : "in the same second as"} its first trade.`);
+
   // Who can sell a lot at once.
   if (forensics) {
-    const groups = Math.max(forensics.clusters.length - (launch?.groups ?? 0), 0);
-    const linked = groups ? Math.max(forensics.clusteredPct - left, 0) : 0;
+    const groups = Math.max(forensics.clusters.length - (launch?.groups ?? 0) - (spread?.groups ?? 0) - (alike?.groups ?? 0), 0);
+    const linked = groups ? Math.max(forensics.clusteredPct - left - (spread?.held ?? 0) - (alike?.held ?? 0), 0) : 0;
     take(held(linked, LIMITS.linked, 45), `Linked wallets hold ${about(linked)}`, `${groups} ${groups === 1 ? "group" : "groups"} of linked wallets ${groups === 1 ? "holds" : "hold"} ${share(linked)} of it.`);
     const { count, pct } = forensics.freshWallets;
     take(held(pct, LIMITS.fresh, 30), `New wallets hold ${about(pct)}`, `${count} ${count === 1 ? "wallet that got its" : "wallets that got their"} first SOL less than a day before buying ${count === 1 ? "holds" : "hold"} ${share(pct)} of it.`);

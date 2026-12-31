@@ -1,6 +1,6 @@
 import { short } from "../format.ts";
 import { amount, percent } from "../money.ts";
-import { type Bubble, type Group, type Link, type Picture, type Tie, TIES_BY_WEIGHT } from "./judge.ts";
+import { type Bubble, type Group, isAlike, type Link, type Picture, type Tie, TIES_BY_WEIGHT } from "./judge.ts";
 import { whoIs } from "./known.ts";
 import type { Aim } from "./paint.ts";
 
@@ -39,7 +39,7 @@ export function when(at: number | null, launch: Picture["launch"]): string {
 }
 
 /** What a line on the map stands for. */
-export const TIES: Record<Tie, string> = { tx: "One transaction", bundle: "One bundle", side: "Side by side", coins: "Coins sent", money: "Money collected", funder: "First SOL" };
+export const TIES: Record<Tie, string> = { tx: "One transaction", bundle: "One bundle", side: "Side by side", coins: "Coins sent", spread: "Handed on", money: "Money collected", funder: "First SOL", size: "One size" };
 
 /** Why there is a line. `of` is the wallet that is spoken about already. */
 export function linkSays(link: Link, picture: Picture, symbol: string, of?: string): string {
@@ -54,6 +54,8 @@ export function linkSays(link: Link, picture: Picture, symbol: string, of?: stri
   }
   if (link.tie === "side") return `${verb("bought")} ${part(link.coins)} for ${sums(link.sol, symbol)} right beside ${others(picture.links.filter((one) => one.to === link.to).length - 1)} in the block${end}`;
   if (link.tie === "coins") return of === link.to ? `Got ${part(link.coins)} from ${from} without buying${end}` : `${verb("sent")} ${part(link.coins)} to ${to} without selling${end}`;
+  if (link.tie === "spread") return of === link.to ? `Bought ${part(link.coins)} in the same second in which ${from} sold as much${end}` : `${verb("sold")} ${part(link.coins)} in the same second in which ${to} bought as much${end}`;
+  if (link.tie === "size") return `${verb("holds")} ${part(link.coins)}, about as much as ${others(picture.links.filter((one) => one.to === link.to).length - 1)} do${end}`;
   if (link.tie === "money") return `${verb("sent")} ${sums(link.sol, "SOL")} to ${to} after selling${end}`;
   return of === link.to ? `Got its first ${sums(link.sol, "SOL")} from ${from}${end}` : `${verb("gave")} ${to} its first ${sums(link.sol, "SOL")}${end}`;
 }
@@ -110,6 +112,7 @@ export function tell(aim: NonNullable<Aim>, picture: Picture, symbol: string): T
     knot.tie === "tx" ? `${wallets(into.length)} bought ${part(coins)} for ${sums(sol, symbol)} in this one transaction${time ? `, ${time}` : ""}.`
     : knot.tie === "bundle" ? `${into.length} transactions landed as one bundle${knot.tip ? ` with one tip of ${sums(knot.tip.sol, "SOL")}${knot.tip.to ? ` to ${knot.tip.to}` : ""}` : ""}${time ? `, ${time}` : ""}.`
     : knot.tie === "side" ? `${wallets(into.length)} bought ${part(coins)} for ${sums(sol, symbol)} side by side in one block${time ? `, ${time}` : ""}.`
+    : knot.tie === "size" ? `${wallets(into.length)} hold about ${part(coins / into.length)} each. So many stakes of one size are rarely chance.`
     : knot.tie === "money" ? `Got ${sums(sol, "SOL")} from ${wallets(into.length)} after they sold.`
     : `Gave ${wallets(outOf.length)} their first SOL.`;
   return { title: knot.address ? nameOf(knot.address) : TIES[knot.tie], address: knot.address, mark: null, group: groupBy(knot.group), figures: [], reasons: [{ says, signature: knot.signature }] };
@@ -122,14 +125,28 @@ function tellWallet(bubble: Bubble, picture: Picture, symbol: string, group: Gro
   if (bubble.bought) figures.push([`Bought${least}`, `${part(bubble.bought)}${bubble.paid ? ` for ${sums(bubble.paid, symbol)}` : ""}`]);
   if (bubble.got) figures.push([`Sold for${least}`, sums(bubble.got, symbol)]);
   if (bubble.funder && !links.some(({ tie, to }) => tie === "funder" && to === bubble.address)) figures.push(["First SOL from", nameOf(bubble.funder.address)]);
+  // Fifty times the same sentence says less than how often it was.
+  const handed = links.filter(({ tie, from }) => tie === "spread" && from === bubble.address);
+  const reasons = links.filter((link) => handed.length < 2 || !handed.includes(link)).map((link): Reason => ({ says: linkSays(link, picture, symbol, bubble.address), signature: link.signature }));
+  const all = part(handed.reduce((sum, { coins }) => sum + (coins ?? 0), 0));
+  if (handed.length > 1) reasons.unshift({ says: `Sold ${all} in ${handed.length} parts, and each time a wallet that never had the coin bought as much in the same second.`, signature: null });
   return {
     title: short(bubble.address, 4),
     address: bubble.address,
     mark: bubble.maker ? "Creator" : null,
     group,
     figures,
-    reasons: links.map((link) => ({ says: linkSays(link, picture, symbol, bubble.address), signature: link.signature })),
+    reasons,
   };
+}
+
+const RARELY = "So many stakes of one size are rarely chance.";
+/** What each of them has in a group of stakes of one size. */
+const each = ({ held, wallets }: Group) => part(held / wallets.length);
+/** Who handed how much on, and over how many it is spread now. */
+function handed({ share, by, others: to, maker }: NonNullable<Group["spread"]>, one: string): string {
+  const who = by === 1 ? (maker ? "Dev" : one) : maker ? `Dev and ${others(by - 1)}` : wallets(by);
+  return `${who} spread ${part(share)} over ${wallets(to)}`;
 }
 
 /** What the wallets of a group have in common, the strongest first. `much`: with how much it was. */
@@ -143,8 +160,10 @@ function reasons(group: Group, much = false): string[] {
     tx: count > 1 ? `bought in ${count} transactions together` : "bought in one transaction",
     side: "bought side by side in one block",
     coins: much ? sent : "sent each other coins",
+    spread: much && group.spread ? handed(group.spread, "one").toLowerCase() : "handed coins on through the pool",
     money: "sent their money to one wallet",
     funder: "paid by the same wallet",
+    size: much ? `hold ${each(group)} each` : "hold stakes of one size",
   };
   return group.ties.filter((tie) => tie !== "tx" || !group.ties.includes("bundle")).map((tie) => words[tie]);
 }
@@ -159,6 +178,7 @@ export function why(group: Group): string {
 export function line(group: Group): string {
   const { share, others, gave, maker } = group.sent;
   if (group.proven) return `${wallets(group.buyers)} bundled ${part(group.took)}`;
+  if (group.spread && group.spread.share >= share) return handed(group.spread, "1 wallet");
   if (group.ties[0] === "coins" && others > 2) return gave ? `${maker ? "Creator" : "1 wallet"} sent ${part(share)} to ${others} others` : `${others} wallets sent ${part(share)} to ${maker ? "the creator" : "one"}`;
   return `${wallets(group.wallets.length)} ${reasons(group, true)[0]}`;
 }
@@ -168,10 +188,18 @@ export function how(group: Group): string {
   const said = reasons(group, true);
   // What was bought side by side is a part of all that they bought, and that sum may not be known.
   const beside = group.proofs.reduce((sum, { tie, coins }) => sum + (tie === "side" ? coins : 0), 0);
-  const much = group.proven ? group.took : said[0].startsWith("bought") ? beside : (group.bought ?? 0);
+  // And where coins were handed on, all purchases together are more than there ever was.
+  const much = group.proven ? group.took : said[0].startsWith("bought") ? beside : group.spread ? 0 : (group.bought ?? 0);
   if (isGone(much)) return said.join(", ");
   const [first, ...more] = said[0].startsWith("bought") ? [said[0].replace("bought", `bought ${part(much)}${group.proven && !said[0].endsWith("together") ? " together" : ""}`), ...said.slice(1)] : [`bought ${part(much)}`, ...said];
   return [first, ...more].join(", ");
+}
+
+/** The same for whoever points at it. A sign that is no proof says here what it goes by. */
+export function tells(group: Group): string {
+  if (isAlike(group)) return `${line(group)}. ${RARELY}`;
+  if (group.spread && !group.proven && group.spread.share >= group.sent.share) return `${line(group)}. It was sold in parts, and each time a wallet that never had the coin bought as much in the same second.`;
+  return `${wallets(group.wallets.length)} ${how(group)}`;
 }
 
 /** Whoever sent its coins to more than so many may have handed them out to strangers. What it did is certain, and that they belong together is not. */
@@ -193,34 +221,39 @@ function left({ bubbles }: Picture, held: number, took: number, passed = false):
 /** The first thing that a trader wants to know, and what else there is to say. A launch that nobody has seen never sounds like a clean one. */
 export function verdict(picture: Picture, symbol: string): { bold: string; rest: string } {
   const { verdict: found, groups, launch, searched } = picture;
-  const [later, hints] = [groups.filter((one) => one.proven && !one.launch), groups.filter(({ proven }) => !proven)];
+  const [later, hints] = [groups.filter((one) => one.proven && !one.launch), groups.filter((one) => !one.proven && !isAlike(one))];
   const [took, now] = [total(later, (one) => one.took), total(later, (one) => one.held)];
   const bundled = Math.max(took, now) >= MATTERS ? `${wallets(total(later, ({ buyers }) => buyers))} bundled ${part(took)}` : "";
   if (found) {
     const passed = found.passed >= 0.05;
     const none = passed && isGone(found.held);
+    const gave = groups.some((one) => one.launch && one.spread) ? "handed" : "sent";
     return {
       bold: `${wallets(found.wallets)} bundled ${part(found.took)} at launch for ${sums(found.paid, symbol)}.`,
       rest: say(
         left(picture, found.held, found.took, passed),
-        passed ? `${none ? "" : "Another "}${part(found.passed)} lies with ${wallets(found.passedTo)} they sent coins to.` : "",
+        passed ? `${none ? "" : "Another "}${part(found.passed)} lies with ${wallets(found.passedTo)} they ${gave} coins to.` : "",
         bundled && `Later ${bundled}.`,
       ),
     };
   }
-  const people = total(groups, (one) => one.wallets.length);
-  const held = total(groups, (one) => one.held);
   const [first, ...others] = groups;
+  const more = others.length ? `${others.length} more ${others.length === 1 ? "group holds" : "groups hold"} ${rest(total(others, (one) => one.held))}.` : "";
+  const alike = groups.filter(isAlike).map((one) => `${line(one)}.`).join(" ");
+  const unseen = searched ? "" : "The launch was not seen, so a bundle in it would not show.";
+  if (first?.spread && !first.proven && first.spread.share >= first.sent.share)
+    return { bold: `${handed(first.spread, "One wallet")}.`, rest: say(`Each of them bought in the same second in which as much was sold. Together they hold ${rest(first.held)}.`, more) };
+  if (first && isAlike(first)) return { bold: `${line(first)}.`, rest: say(`Together that is ${rest(first.held)}. ${RARELY}`, more, unseen) };
   if (first?.sent.gave && first.sent.others > HANDED_OUT) {
-    const more = others.length ? ` ${others.length} more ${others.length === 1 ? "group holds" : "groups hold"} ${rest(held - first.held)}.` : "";
-    return { bold: `${first.sent.maker ? "The creator" : "One wallet"} sent ${part(first.sent.share)} to ${wallets(first.sent.others)}.`, rest: `Together they hold ${rest(first.held)}.${more}` };
+    return { bold: `${first.sent.maker ? "The creator" : "One wallet"} sent ${part(first.sent.share)} to ${wallets(first.sent.others)}.`, rest: say(`Together they hold ${rest(first.held)}.`, more) };
   }
   if (bundled) {
     const time = later.length === 1 ? when(later[0].at, launch) : launch ? "after the launch" : "";
     const paid = total(later, (one) => one.tookFor);
-    const more = hints.length ? `${total(hints, (one) => one.wallets.length)} more wallets in ${hints.length} ${hints.length === 1 ? "group" : "groups"} belong together. They hold ${rest(held - now)}.` : "";
-    return { bold: `${say(bundled, time, paid ? `for ${sums(paid, symbol)}` : "")}.`, rest: say(left(picture, now, took), more, searched ? "" : "The launch itself was not seen.") };
+    const more = hints.length ? `${total(hints, (one) => one.wallets.length)} more wallets in ${hints.length} ${hints.length === 1 ? "group" : "groups"} belong together. They hold ${rest(total(hints, (one) => one.held))}.` : "";
+    return { bold: `${say(bundled, time, paid ? `for ${sums(paid, symbol)}` : "")}.`, rest: say(left(picture, now, took), more, alike, searched ? "" : "The launch itself was not seen.") };
   }
-  const says = people ? `${wallets(people)} in ${groups.length} ${groups.length === 1 ? "group" : "groups"} belong together. They hold ${rest(held)}.` : "";
-  return searched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No tie between its holders is known.", rest: "The launch was not seen, so a bundle in it would not show." };
+  const tied = groups.filter((one) => !isAlike(one));
+  const says = tied.length ? `${wallets(total(tied, (one) => one.wallets.length))} in ${tied.length} ${tied.length === 1 ? "group" : "groups"} belong together. They hold ${rest(total(tied, (one) => one.held))}.` : "";
+  return searched ? { bold: "Nobody bundled the launch.", rest: say(says, alike) } : { bold: says || "No tie between its holders is known.", rest: say(alike, unseen) };
 }

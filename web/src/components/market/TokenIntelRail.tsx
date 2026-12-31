@@ -6,7 +6,7 @@ import { elsewhere } from "@/lib/block";
 import type { Group, Picture, Stake } from "@/lib/forensics/judge";
 import { bundledOf, LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
-import { EMPTY, how, isEmpty, isGone, line, part, rest, UNSEEN, wallets } from "@/lib/forensics/words";
+import { EMPTY, isEmpty, isGone, line, part, rest, tells, UNSEEN, wallets } from "@/lib/forensics/words";
 import { hasLeft } from "@/lib/left-curve";
 import type { Market } from "@/lib/market";
 import { percent } from "@/lib/money";
@@ -131,7 +131,7 @@ const Weighs = ({ risks, seen }: { risks: SafetyReport["risks"]; seen: boolean |
 /** One group with the number that it has on the map. `spare`: it is only there while the map is not. */
 const GroupRow = ({ group, spare, onOpen }: { group: Group; spare: boolean; onOpen: () => void }) => (
   <li className={spare ? "max-xl:hidden [@container_(height>=388px)]:hidden" : ""}>
-    <button type="button" onClick={onOpen} title={`${wallets(group.wallets.length)} ${how(group)}`} className="-mx-1.5 flex min-h-[24px] w-[calc(100%+12px)] items-center gap-2 rounded-[6px] px-1.5 text-left transition-colors hover:bg-white/[0.06]">
+    <button type="button" onClick={onOpen} title={tells(group)} className="-mx-1.5 flex min-h-[24px] w-[calc(100%+12px)] items-center gap-2 rounded-[6px] px-1.5 text-left transition-colors hover:bg-white/[0.06]">
       <Tag group={group} />
       <span className="min-w-0 flex-1 truncate leading-tight text-white/85">
         {line(group)}

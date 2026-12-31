@@ -209,7 +209,7 @@ test("what the creator has comes out of the accounts in every place, whatever th
 
 test("the map's holders stand in the list until it has come, without what is not known yet", () => {
   const bubble = (address: string, held: number | null, group: string | null = null) => ({ address, held, group }) as Parameters<typeof fromMap>[0]["bubbles"][number];
-  const group = { id: "1", name: "Group 1", colour: "#3b82f6", proven: true, wallets: [B, C] } as Parameters<typeof fromMap>[0]["groups"][number];
+  const group = { id: "1", name: "Group 1", colour: "#3b82f6", proven: true, ties: ["tx"], wallets: [B, C] } as Parameters<typeof fromMap>[0]["groups"][number];
   const rows = fromMap({ bubbles: [bubble(A, 0.5), bubble(B, 4, "1"), bubble(C, 0, "1"), bubble(FROM, null)], places: [{ address: POOL, kind: "exchange", name: "Kraken", share: 2 }, { address: TX.slice(0, 44), kind: "pool", name: "PumpSwap", share: 9 }], groups: [group], maker: A, supply: SUPPLY });
   // An exchange is among them, but it is nobody's place.
   assert.deepEqual(rows.map(({ address, place, kind, coins, name, marks, tied, did }) => [address, place, kind, coins, name, marks, tied?.name, did]), [

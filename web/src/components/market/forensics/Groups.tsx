@@ -6,7 +6,7 @@ import { elsewhere } from "@/lib/block";
 import { short } from "@/lib/format";
 import type { Group, Picture } from "@/lib/forensics/judge";
 import type { Aim } from "@/lib/forensics/paint";
-import { didSays, how, isGone, linkSays, nameOf, part, sums, wallets, when } from "@/lib/forensics/words";
+import { didSays, how, isGone, linkSays, nameOf, part, sums, tells, wallets, when } from "@/lib/forensics/words";
 import { Tag } from "./Says";
 
 // The groups in words, the largest first: what they bought, what is left of it, what it brought them, who they are, and the
@@ -44,7 +44,7 @@ function Row({ group, open, onOpen, ...shared }: Shared & { group: Group; open: 
   }, [open]);
   return (
     <li ref={here} className={open ? "bg-white/[0.03]" : ""}>
-      <button type="button" onClick={onOpen} aria-expanded={open} className="grid w-full grid-cols-[auto_1fr_auto_auto] gap-x-2 px-3 py-2 text-left transition-colors hover:bg-white/[0.05]">
+      <button type="button" onClick={onOpen} title={tells(group)} aria-expanded={open} className="grid w-full grid-cols-[auto_1fr_auto_auto] gap-x-2 px-3 py-2 text-left transition-colors hover:bg-white/[0.05]">
         <Tag group={group} className="mt-px" />
         <span className="min-w-0 truncate text-[14px] font-semibold leading-5 text-white">
           {group.maker ? <><span className="text-accent">Creator</span> + {wallets(group.wallets.length - 1)}</> : wallets(group.wallets.length)}

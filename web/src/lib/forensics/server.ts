@@ -4,7 +4,7 @@ import { list, number, record } from "../market-read";
 import { readMarket } from "../node";
 import { readBooks } from "./books";
 import { holdingOf } from "./holdings";
-import { firstIn, judge, type Picture } from "./judge";
+import { firstIn, isAlike, judge, type Picture } from "./judge";
 import { strangersIn } from "./strangers-server";
 import { booksOfToday } from "./today";
 
@@ -94,7 +94,7 @@ export type Mark = { id: string; name: string; colour: string; kind: "bundle" | 
 export async function readGroups(mint: string): Promise<ReadonlyMap<string, Mark> | null> {
   const picture = await readPicture(mint);
   if (!picture) return null;
-  return new Map(picture.groups.flatMap(({ id, name, colour, proven, wallets, held }) => {
+  return new Map(picture.groups.filter((one) => !isAlike(one)).flatMap(({ id, name, colour, proven, wallets, held }) => {
     const mark: Mark = { id, name, colour, kind: proven ? "bundle" : "linked", wallets: wallets.length, share: held };
     return wallets.map((wallet) => [wallet, mark] as const);
   }));

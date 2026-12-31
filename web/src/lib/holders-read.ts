@@ -1,4 +1,4 @@
-import type { Picture } from "./forensics/judge.ts";
+import { isAlike, type Picture } from "./forensics/judge.ts";
 import { MAYHEM_AGENT } from "./forensics/known.ts";
 import { isGone } from "./forensics/words.ts";
 import { type FunderKind, KNOWN_FUNDERS } from "./forensics-read.ts";
@@ -471,7 +471,7 @@ export const SERVES: Record<Stranger["kind"], string> = {
 
 /** The largest holders by the map, which is there first: what they have, and who belongs together. All else is still on its way. */
 export function fromMap({ bubbles, places, groups, maker, supply }: Pick<Picture, "bubbles" | "places" | "groups" | "maker" | "supply">): Row[] {
-  const tied = new Map(groups.flatMap(({ id, name, colour, proven, wallets }) => wallets.map((wallet) => [wallet, { id, name, colour, kind: proven ? "bundle" : "linked" }] as [string, Tied])));
+  const tied = new Map(groups.filter((one) => !isAlike(one)).flatMap(({ id, name, colour, proven, wallets }) => wallets.map((wallet) => [wallet, { id, name, colour, kind: proven ? "bundle" : "linked" }] as [string, Tied])));
   const owners = [...bubbles.map(({ address, held }) => ({ address, kind: "wallet" as const, name: null, held })), ...strangersOf(places).map(({ address, name, share }) => ({ address, kind: "vault" as const, name, held: share }))];
   let people = 0;
   return owners
