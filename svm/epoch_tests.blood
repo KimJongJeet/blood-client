@@ -165,8 +165,8 @@ test "whoever writes down what stands in a stake in doubt leaves nobody else in 
     let f = Fake.new(4_061, [(who(3), 30 * SOL), (who(4), SOL)])
     staked(mut f, 1)
     let pools = venue_program(1)
-    for one in [(who(80), 156i64), (who(81), 0), (pools, 156)] { f.others.put(one.0, copies(one.1)) }
-    for one in [(who(82), who(80)), (who(83), who(80)), (who(84), who(81)), (who(85), pools)] { f.others.put(one.0, of_program(one.1, SOL, 200)) }
+    for one in [(who(80), 156i64), (who(81), 0), (pools, 156), (POOLS, 156)] { f.others.put(one.0, copies(one.1)) }
+    for one in [(who(82), who(80)), (who(83), who(80)), (who(84), who(81)), (who(85), pools), (who(86), POOLS)] { f.others.put(one.0, of_program(one.1, SOL, 200)) }
     let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
     let second = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([8; 16]), 1)?
     l.fill.heard = 0
@@ -201,13 +201,15 @@ test "whoever writes down what stands in a stake in doubt leaves nobody else in 
     assert l.fill.fine == 4 && l.fill.hung == 0 && l.bank.store.sure(who(82)) && l.bank.store.kept[l.bank.store.place(who(82))].other.len() == 0
     // If it stands in the account of a pool, nobody knows what a coin costs there.
     copying(mut f, pools, who(85), who(60), 5)
+    copying(mut f, POOLS, who(86), who(60), 6)
     l.receive(f.shut())
     f.serves(mut l, true)
-    assert l.fill.fine == 4 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.sure(who(3)) && !l.bank.store.firm(who(85))
+    assert l.fill.fine == 4 && l.fill.hung == 2 && l.fill.shaky == 2 && !l.bank.store.sure(who(3)) && !l.bank.store.firm(who(85)) && !l.bank.store.firm(who(86))
+    for one in [who(85), who(86)] { assert !l.bank.store.only_other(l.bank.store.place(one)) }
     // The server knows what stands there.
     f.others.put(who(84), of_program(who(81), 2 * SOL, 200))
     f.at = 4_066
-    f.sends(who(4), who(9), 1, 6, false)
+    f.sends(who(4), who(9), 1, 7, false)
     l.receive(f.shut())
     f.serves(mut l, true)
     assert l.fill.at == 4_067 && l.bank.store.sure(who(84)) && l.bank.store.balance(who(84)) == 2 * SOL && l.bank.store.kept[place].other.len() == 0

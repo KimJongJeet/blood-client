@@ -170,7 +170,7 @@ fn Store.only_stake(s: Store, place: u64) -> bool {
 
 /// Whether what stands in an account of this owner is for nobody but his program, and says nothing of what a coin costs.
 priv fn opaque(owner: Key) -> bool {
-    for one in [SYSTEM, SYSVAR, VOTE, STAKE, TOKEN, TOKEN_2022, FIRST_LOADER, SECOND_LOADER, THIRD_LOADER, FOURTH_LOADER, PUMP, BLOOD_AMM] { if owner == one { return false } }
+    for one in [SYSTEM, SYSVAR, VOTE, STAKE, TOKEN, TOKEN_2022, LOOKUP_TABLE, FIRST_LOADER, SECOND_LOADER, THIRD_LOADER, FOURTH_LOADER, PUMP, POOLS, BLOOD_AMM] { if owner == one { return false } }
     !is_pad(owner) && !is_venue_program(owner)
 }
 
