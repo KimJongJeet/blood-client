@@ -1627,7 +1627,7 @@ impl RpcEngine {
     ) -> (&'static str, Option<&'static str>) {
         let slot = answer.get("slot").or(asked).and_then(Value::as_u64);
         let finalized = self.resolve_finalized_slot(self.db.indexed_slot());
-        if slot.is_some_and(|slot| is_lasting(answer, slot, finalized)) {
+        if slot.is_some_and(|slot| is_lasting(answer, slot, finalized, self.db.judged_slot())) {
             (
                 "public, max-age=60, s-maxage=86400, immutable",
                 Some("public, max-age=86400, immutable"),

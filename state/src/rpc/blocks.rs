@@ -9,7 +9,7 @@ use super::refusal::{
     commitment_param, missing_slots, no_params, slot_param, word_param, Refusal,
     ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED,
 };
-use super::transactions::{effect_of, has_balances, note_of, TxForm};
+use super::transactions::{effect_of, effects_of, has_balances, note_of, with_first_word, TxForm};
 use super::{
     encode_pubkey, ok_outcome, param_arr_get, CommitmentLevel, DispatchOutcome, RpcEngine,
     ERR_SERVER_ERROR, MAX_GET_BLOCKS_RANGE, RPC_API_VERSION,
@@ -110,7 +110,7 @@ impl BlockForm {
             "none" => {}
             "signatures" => answer["signatures"] = json!(block.signatures),
             details => {
-                let effects = db.effects(slot)?;
+                let effects = effects_of(db, &chain, self.commitment)?;
                 let list = effects.as_ref().map(Effects::read).transpose()?.unwrap_or_default();
                 let mut transactions = Vec::with_capacity(block.signatures.len());
                 for text in &block.signatures {
@@ -119,6 +119,7 @@ impl BlockForm {
                     let tx = db.get_tx(&signature)?.with_context(|| {
                         format!("transaction {text} of slot {slot} is not recorded")
                     })?;
+                    let tx = with_first_word(tx, effects.as_ref(), &list);
                     let effect = effect_of(&tx, &list);
                     transactions.push(if details == "accounts" {
                         self.transactions.write_accounts(&tx, effect, db)?
@@ -140,13 +141,14 @@ fn block_time(block: &ChainBlock) -> Option<i64> {
 }
 
 /// Whether an answer about the block of `slot` or a transaction in it stays as it is: the slot is finalized,
-/// and nothing is missing in the answer that may become known later.
-pub(super) fn is_lasting(answer: &Value, slot: u64, finalized: u64) -> bool {
+/// and nothing is missing in the answer that may become known later. What the transactions did is certain up to `judged`.
+pub(super) fn is_lasting(answer: &Value, slot: u64, finalized: u64, judged: u64) -> bool {
     let is_open = |name: &str| answer.get(name).is_some_and(Value::is_null);
     let parent_unknown = answer.get("previousBlockhash").and_then(Value::as_str)
         == Some(encode_pubkey(&NO_BLOCKHASH).as_str());
     let transactions = answer.get("transactions").and_then(Value::as_array);
-    let is_whole = |meta: &Value| !meta.is_null() && (has_balances(meta) || slot + TOLD_WITHIN <= finalized);
+    let is_told = |meta: &Value| slot <= judged && has_balances(meta);
+    let is_whole = |meta: &Value| !meta.is_null() && (is_told(meta) || slot + TOLD_WITHIN <= finalized);
     slot <= finalized
         && !answer.is_null()
         && !parent_unknown
@@ -748,16 +750,19 @@ mod tests {
     #[test]
     fn a_transaction_whose_balances_may_still_come_is_not_cached_for_good() {
         const SLOT: u64 = 487_790_446;
-        let is_lasting_at = |meta: Value, finalized: u64| {
+        let is_lasting_when = |meta: Value, finalized: u64, judged: u64| {
             let block = json!({ "blockHeight": 5, "blockTime": 6, "transactions": [{ "meta": meta }] });
             let alone = json!({ "slot": SLOT, "blockTime": 6, "meta": meta });
-            let lasting = is_lasting(&alone, SLOT, finalized);
-            assert_eq!(is_lasting(&block, SLOT, finalized), lasting, "{meta} {finalized}");
+            let lasting = is_lasting(&alone, SLOT, finalized, judged);
+            assert_eq!(is_lasting(&block, SLOT, finalized, judged), lasting, "{meta} {finalized}");
             lasting
         };
+        let is_lasting_at = |meta: Value, finalized: u64| is_lasting_when(meta, finalized, finalized);
         let known = json!({ "err": null, "preBalances": [7, 1], "postBalances": [6, 1] });
         let open = json!({ "err": null, "preBalances": [], "postBalances": [] });
-        assert!(is_lasting_at(known.clone(), SLOT) && !is_lasting_at(known, SLOT - 1));
+        assert!(is_lasting_at(known.clone(), SLOT) && !is_lasting_at(known.clone(), SLOT - 1));
+        // Only the engine has told them so far.
+        assert!(!is_lasting_when(known, SLOT + 9, SLOT - 1));
         assert!(!is_lasting_at(open.clone(), SLOT) && !is_lasting_at(open.clone(), SLOT + TOLD_WITHIN - 1));
         assert!(is_lasting_at(open, SLOT + TOLD_WITHIN));
         assert!(!is_lasting_at(Value::Null, SLOT + 9 * TOLD_WITHIN));

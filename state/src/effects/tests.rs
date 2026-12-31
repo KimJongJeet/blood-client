@@ -686,7 +686,7 @@ fn went(
         judge(&db, &first, &db.settled_picture(X1).unwrap(), frames).unwrap()
     };
     let places = |effects: Effects| {
-        assert_eq!(effects.window, (X1, X2));
+        assert_eq!(effects.window, Some((X1, X2)));
         effects.read().unwrap().iter().map(|effect| effect.place).collect()
     };
     let counting = [101, 102, 103].map(|slot| db.effects(slot).unwrap().map_or_else(Vec::new, places));

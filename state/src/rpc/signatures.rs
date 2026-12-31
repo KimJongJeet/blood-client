@@ -305,7 +305,7 @@ impl RpcEngine {
 mod tests {
     use super::super::chain::tests::{build_engine, call, hash};
     use super::*;
-    use crate::db::effects::tests::{effect, frame};
+    use crate::db::effects::tests::{effect, frame, put_effects};
     use crate::db::effects::Effect;
     use crate::db::JustRun;
     use crate::types::{encode_pubkey, StoredBlock, MEMO_V2_PROGRAM_ID};
@@ -425,6 +425,63 @@ mod tests {
             let refused = call(&engine, "getSignatureStatuses", wrong).await;
             assert_eq!(refused["error"]["code"], -32602, "{refused}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_young_transaction_is_told_by_the_word_of_our_engine() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let failed = r#"{"InstructionError":[0,{"Custom":1}]}"#;
+        let [fine, bad, unsure] = [0, 1, 2].map(|index| tx(SLOT, index, None, None));
+        put(&db, SLOT, SLOT - 1, &[fine.clone(), bad.clone(), unsure.clone()]);
+        engine.set_votor_finalized_slot(SLOT);
+        let ask = |tx: &StoredTx, commitment: &str| {
+            let params = json!([encode_signature(&tx.signature), { "commitment": commitment }]);
+            let engine = &engine;
+            async move { call(engine, "getTransaction", params).await }
+        };
+        assert_eq!(ask(&fine, "confirmed").await["result"]["meta"], Value::Null);
+
+        run(&db, SLOT, &[(&fine, pays(None)), (&bad, pays(Some(failed)))]);
+        let err = json!({ "InstructionError": [0, { "Custom": 1 }] });
+        for (tx, err) in [(&fine, Value::Null), (&bad, err.clone())] {
+            let answer = ask(tx, "confirmed").await;
+            let meta = &answer["result"]["meta"];
+            assert_eq!([&meta["err"], &meta["fee"]], [&err, &json!(5_000)]);
+            assert_eq!([&meta["preBalances"], &meta["postBalances"]], [&json!([1_000_000, 1]), &json!([995_000, 1])]);
+            // The note says that nobody has held them against the chain yet.
+            let note = json!({ "engine": { "transactions": 1, "balancesCheckedBetweenSlots": null } });
+            assert_eq!(answer["blood"], note);
+            // Whoever wants to be certain waits.
+            assert_eq!(ask(tx, "finalized").await["result"], Value::Null);
+        }
+        assert_eq!(ask(&unsure, "confirmed").await["result"]["meta"], Value::Null);
+        let metas = |block: &Value| {
+            let txs = block["result"]["transactions"].as_array().unwrap_or_else(|| panic!("{block}"));
+            txs.iter().map(|tx| !tx["meta"].is_null()).collect::<Vec<_>>()
+        };
+        for (commitment, known) in [("confirmed", [true, true, false]), ("finalized", [false; 3])] {
+            let block = call(&engine, "getBlock", json!([SLOT, { "commitment": commitment }])).await;
+            assert_eq!(metas(&block), known, "{commitment}");
+        }
+
+        // Nobody believes the engine while another run has come to something else.
+        db.set_engine_wrong(true);
+        assert_eq!(ask(&fine, "confirmed").await["result"]["meta"], Value::Null);
+        db.set_engine_wrong(false);
+        // The others say that this one went well: then it is not known what it did.
+        db.update_tx_verified_status(&bad.signature, None).unwrap();
+        for commitment in ["confirmed", "finalized"] {
+            let meta = &ask(&bad, commitment).await["result"]["meta"];
+            assert_eq!([&meta["err"], &meta["preBalances"]], [&Value::Null, &json!([])], "{commitment}");
+        }
+        // What is held against the chain takes the place of its word.
+        put_effects(&db, SLOT, &[pays(None)], &[true]);
+        let answer = ask(&fine, "confirmed").await;
+        assert_eq!(answer["blood"]["engine"]["balancesCheckedBetweenSlots"], Value::Null, "nobody else has told it yet");
+        db.update_tx_verified_status(&fine.signature, None).unwrap();
+        let answer = ask(&fine, "finalized").await;
+        assert_eq!(answer["blood"]["engine"]["balancesCheckedBetweenSlots"], json!([SLOT - 1, SLOT]));
+        assert_eq!(answer["result"]["meta"]["postBalances"], json!([995_000, 1]));
     }
 
     /// Before, whoever asked heard nothing until two others had told the result.

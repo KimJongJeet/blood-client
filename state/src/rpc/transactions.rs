@@ -2,8 +2,9 @@
 //!
 //! The bytes of a transaction tell everything but what became of it, and what is not known of that stays open:
 //! `meta` is null until the result is known. The balances, the logs and the calls of the programs come from our own
-//! engine, and only if they fit the chain, see `effects.rs`. Until then the lists of the balances are empty and the others
-//! null.
+//! engine. In the first minute or two after the block they are its word alone, like the result, and the note beside the
+//! answer says so. After that they are only told if they fit the chain, see `effects.rs`: else the lists of the balances are
+//! empty and the others null. Whoever asks with `finalized` only gets what is held against the chain.
 //!
 //! The addresses that a transaction takes from a lookup table stand in the table, not in its bytes. If we do not have the
 //! table, because it was closed before our first slot, they are not known. Then the transaction is written as with
@@ -19,8 +20,8 @@ use super::{
     DispatchOutcome, RpcEngine,
 };
 use super::units::Units;
-use crate::db::effects::{is_same, Call, Effect, Effects, Purse};
-use crate::db::StateDb;
+use crate::db::effects::{is_same, Call, Effect, Effects, Purse, TOLD_WITHIN};
+use crate::db::{ChainBlock, StateDb};
 use crate::solana::{parse_transaction, parse_transaction_with_lookup, ParsedTx};
 use crate::types::{
     decode_signature, encode_signature, StoredTx, MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID,
@@ -222,14 +223,39 @@ pub(crate) fn effect_of<'e, 'a>(tx: &StoredTx, effects: &'e [Effect<'a>]) -> Opt
     Some(&effects[at]).filter(|effect| tx.exec_verified && is_same(tx.err.as_deref(), effect.err))
 }
 
+/// What the transactions of `block` did. Whoever does not ask with `finalized` need not wait until that is held against the
+/// chain: before, he gets the word of our engine.
+pub(super) fn effects_of(db: &StateDb, block: &ChainBlock, commitment: CommitmentLevel) -> anyhow::Result<Option<Effects>> {
+    let checked = db.effects(block.slot)?;
+    if checked.is_some() || commitment == CommitmentLevel::Finalized {
+        return Ok(checked);
+    }
+    db.first_effects(block)
+}
+
+/// The transaction with its result by the word of the engine, if `effects` are its word and nobody else has told the
+/// result yet.
+pub(super) fn with_first_word(mut tx: StoredTx, effects: Option<&Effects>, list: &[Effect<'_>]) -> StoredTx {
+    if tx.exec_verified || effects.is_none_or(|effects| effects.window.is_some()) {
+        return tx;
+    }
+    if let Ok(at) = list.binary_search_by_key(&tx.tx_index, |effect| effect.place) {
+        tx.exec_verified = true;
+        tx.err = list[at].err.map(str::to_string);
+        tx.fee = list[at].fee;
+    }
+    tx
+}
+
 /// Says beside a result where the balances, the logs and the calls in it come from: our own engine has run so many of
-/// its `transactions`, and between two exact slots all their sums fit the chain.
+/// its `transactions`, and between two exact slots all their sums fit the chain. Null instead of the two slots says that
+/// this is not known yet.
 pub(super) fn note_of(effects: Option<&Effects>, transactions: usize) -> Map<String, Value> {
     let Some(effects) = effects.filter(|_| transactions > 0) else {
         return Map::new();
     };
-    let (after, up_to) = effects.window;
-    let note = json!({ "transactions": transactions, "balancesCheckedBetweenSlots": [after, up_to] });
+    let checked = effects.window.map(|(after, up_to)| [after, up_to]);
+    let note = json!({ "transactions": transactions, "balancesCheckedBetweenSlots": checked });
     Map::from_iter([("engine".to_string(), note)])
 }
 
@@ -494,11 +520,18 @@ impl RpcEngine {
                 return Ok((Value::Null, Map::new()));
             };
             // The chain has gone on without the block of this transaction.
-            if db.chain_block(tx.slot)?.is_none() {
+            let Some(block) = db.chain_block(tx.slot)? else {
+                return Ok((Value::Null, Map::new()));
+            };
+            // Whoever asks with `finalized` waits until the result is certain, just as he waits for the votes: he would take
+            // one without a result for one that has none.
+            let is_certain = tx.exec_verified || tx.slot + TOLD_WITHIN <= db.indexed_slot();
+            if commitment == CommitmentLevel::Finalized && !is_certain {
                 return Ok((Value::Null, Map::new()));
             }
-            let effects = if tx.exec_verified { db.effects(tx.slot)? } else { None };
+            let effects = effects_of(db, &block, commitment)?;
             let list = effects.as_ref().map(Effects::read).transpose()?.unwrap_or_default();
+            let tx = with_first_word(tx, effects.as_ref(), &list);
             let effect = effect_of(&tx, &list);
             let mut answer = form.write(&tx, effect, db)?;
             answer["slot"] = json!(tx.slot);

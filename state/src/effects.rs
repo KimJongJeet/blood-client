@@ -5,8 +5,8 @@
 //! block after block. But an engine can be wrong. So a block waits until the next layer of the exact accounts is there,
 //! and then everything between the two exact slots is held against the chain, see `judge.rs`. What does not fit is not
 //! told. What the chain can vouch for are the balances and the result. The units, the log, the calls and what was returned
-//! are the engine's word, of a transaction whose balances are right. Whoever wants `processed` gets that word at once, see
-//! `just_run.rs`.
+//! are the engine's word, of a transaction whose balances are right. Whoever does not want to wait gets all of it by its
+//! word at once, see `just_run.rs` and `first_word.rs`.
 //!
 //! Every block has one row, in a family of its own for each volume of the history. It goes with the volume at the latest,
 //! and earlier if the disk gets full, see `history.rs`.
@@ -127,9 +127,10 @@ struct Row<'a> {
 
 /// What the transactions of one block did.
 pub struct Effects {
-    /// The two exact slots between which everything fits.
-    pub window: (u64, u64),
-    counts: Vec<bool>,
+    /// The two exact slots between which everything fits. `None` as long as only our engine says it.
+    pub window: Option<(u64, u64)>,
+    /// Which ones count, or `None` if all do.
+    counts: Option<Vec<bool>>,
     body: Vec<u8>,
 }
 
@@ -137,7 +138,9 @@ impl Effects {
     /// Those that count, in the order of the block.
     pub fn read(&self) -> Result<Vec<Effect<'_>>> {
         let all: Vec<Effect<'_>> = bincode::deserialize(&self.body).context("failed to decode what a block did")?;
-        let counts = self.counts.iter();
+        let Some(counts) = &self.counts else {
+            return Ok(all);
+        };
         Ok(all.into_iter().zip(counts).filter(|(_, counts)| **counts).map(|(effect, _)| effect).collect())
     }
 }
@@ -200,7 +203,7 @@ impl StateDb {
             return Ok(None);
         }
         let body = zstd::decode_all(row.body).context("failed to unpack the effects of a block")?;
-        Ok(Some(Effects { window: row.window, counts: row.counts, body }))
+        Ok(Some(Effects { window: Some(row.window), counts: Some(row.counts), body }))
     }
 
     fn effects_family(&self, slot: u64) -> Option<Arc<BoundColumnFamily<'_>>> {
