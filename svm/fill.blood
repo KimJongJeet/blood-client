@@ -843,7 +843,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         // What a validator has voted changes its vote account, and not every vote is a transaction.
         let votes = if answer.accounts[i] is .Some(a) { a.owner == VOTE } else { false }
         // Nor is what the chain pays after the beginning of an epoch.
-        let paid = if answer.accounts[i] is .Some(a) { l.bank.store.paid_until(one, a.owner, l.fill.at) } else { 0 }
+        let paid = if answer.accounts[i] is .Some(a) { l.bank.store.paid_until(one, a.owner, a.data, l.fill.at) } else { 0 }
         let right = grade == GRADE_EXACT && still && !voted && !votes && from >= paid
         if known && !right && !(votes && still && !voted) { l.bank.store.sick.push(one); continue }
         let is = std.mem.take(mut answer.accounts[i]) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
@@ -866,6 +866,8 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
             l.bank.store.ballots(one, from)
             // Some block may have paid its fees into it since.
             if voted { l.bank.store.blur(l.bank.store.place(one)) }
+        } else if from < paid && grade == GRADE_EXACT && still && !voted {
+            l.bank.store.doubt_paid(one)
         } else {
             l.bank.store.spoil(one)
             l.told_root("${one.text()} of ${(l.bank.store.owner(one) ?? SYSTEM).text()}, as it was in $from: grade $grade, still $still, voted $voted, until ${errand.until}")

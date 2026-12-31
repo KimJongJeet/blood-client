@@ -5,18 +5,22 @@ namespace svm
 /// What is there before anything runs: the clock, and what changes with an epoch.
 priv const EPOCH_WORLD: [u8] = b"SysvarC1ock11111111111111111111111111111111\nSysvarEpochRewards1111111111111111111111111\nSysvarStakeHistory1111111111111111111111111"
 
-/// How a stake account stands on that chain, and what the chain says about rewards and stakes. `n` is in all of them.
+/// How a stake account stands on that chain, and what the chain says about rewards and stakes. `n` is in all of them. Account 61 belongs to a stake pool, and
+/// what is in there nobody has delegated. Program 70 does nothing.
 priv fn staked(mut f: Fake, n: u8) {
-    f.others.put(who(60), Account { owner: STAKE, lamports: n.to_u64() * SOL, data: Vec.filled(200, n), executable: false })
+    let delegated = Vec.filled(200, n)
+    delegated.put_u32_le(0, 2)
+    f.others.put(who(60), Account { owner: STAKE, lamports: n.to_u64() * SOL, data: move delegated, executable: false })
+    f.others.put(who(61), of_program(STAKE, 9 * SOL, 200))
+    f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf([word(0xb7, 0, 0, 0, 0), LEAVE]), executable: true })
     f.others.put(REWARDS, Account { owner: SYSVAR, lamports: SOL, data: Vec.filled(81, n), executable: false })
     f.others.put(STAKE_HISTORY, Account { owner: SYSVAR, lamports: SOL, data: Vec.filled(40, n), executable: false })
 }
 
-/// A transfer that names the stake account besides.
+/// A transfer, and a program that is shown the stake account.
 priv fn names_stake(mut f: Fake, mark: u8) {
-    let step = sending(who(1), who(2), SOL)
-    step.accounts.push((who(60), false, false))
-    f.open.push(spec_t_tx_with_sig(who(1), [move step], who(99), mark))
+    let shows = Step { program: who(70), accounts: [(who(60), false, false)], data: [] }
+    f.open.push(spec_t_tx_with_sig(who(1), [sending(who(1), who(2), SOL), move shows], who(99), mark))
     f.costs(who(1), 0)
     f.moves(who(1), 0, SOL)
     f.moves(who(2), SOL, 0)
@@ -42,10 +46,19 @@ test "what the chain pays by itself when an epoch begins is in doubt until the s
     // The first block of the next one. Whoever names the stake account is told otherwise than the chain would tell him.
     names_stake(mut f, 2)
     f.sends(who(3), who(4), SOL, 3, false)
+    // Whoever only gives something to it is told the same, and so is whoever has to do with a stake that earns nothing.
+    f.open.push(spec_t_tx_with_sig(who(3), [sending(who(3), who(60), 1), sending(who(3), who(4), SOL)], who(99), 7))
+    f.costs(who(3), 0)
+    f.moves(who(3), 0, SOL + 1)
+    f.moves(who(4), SOL, 0)
+    f.open.push(spec_t_tx_with_sig(who(3), [Step { program: who(70), accounts: [(who(61), false, true)], data: [] }], who(99), 8))
+    f.costs(who(3), 0)
     l.receive(f.shut())
     f.serves(mut l, true)
-    assert l.fill.at == 4_064 && sure_of_stakes(l) == 0 && l.fill.fine == 2 && l.fill.shaky == 1 && noted(l, "an epoch begins with slot 4064: 3 accounts") == 1
-    assert l.bank.store.sure(who(3)) && l.bank.store.sure(who(4))
+    assert l.fill.at == 4_064 && sure_of_stakes(l) == 0 && l.fill.fine == 4 && l.fill.shaky == 1 && noted(l, "an epoch begins with slot 4064: 3 accounts") == 1
+    for one in [who(3), who(4), who(61)] { assert l.bank.store.sure(one) }
+    for one in [who(3), who(4)] { assert l.bank.store.balance(one) == f.has(4_064, one) }
+    assert l.bank.store.only_stake(l.bank.store.place(who(60))) && l.bank.store.vague(who(60))
     // A snapshot from the middle of it does not say what comes after it.
     staked(mut f, 2)
     for _ in 4_065u64..=4_300 { l.receive(f.shut()) }
@@ -79,6 +92,7 @@ test "an engine that starts while the chain is still paying takes none of it for
     l.receive(f.shut())
     f.serves(mut l, false)
     assert l.fill.at == 4_071 && l.bank.store.knows(who(60)) && sure_of_stakes(l) == 0 && l.bank.store.sure(who(1)) == false
+    assert l.bank.store.only_stake(l.bank.store.place(who(60))) && l.bank.store.vague(who(60))
     staked(mut f, 2)
     for _ in 4_072..=4_064 + EPOCH_PAYS { l.receive(f.shut()) }
     f.at = 4_064 + EPOCH_PAYS

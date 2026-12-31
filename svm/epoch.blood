@@ -6,6 +6,10 @@
 ///
 /// No transaction says any of this. An engine that only runs transactions would go on with what all those accounts were, and call it certain. So they are
 /// in doubt from the first block of an epoch on, until the server has a snapshot from behind all of it.
+///
+/// Of a stake that is in doubt about what stands in its account and how many lamports it has, but not whether it is there. So whoever only gives something to
+/// it is not in doubt himself (`tries.blood`). And only a stake that somebody has delegated earns anything. The stake pools keep what they have not delegated
+/// yet in accounts of the same program, and bots name those all day long.
 namespace svm
 
 /// So many slots after the beginning of an epoch everything has been paid. The last time it took 508 blocks.
@@ -20,8 +24,22 @@ fn Store.epoch_start(s: Store, slot: u64) -> u64 {
     schedule.get_first_slot_in_epoch(schedule.get_epoch(slot))
 }
 
+/// Whether it is the account of a stake that is with some validator.
+fn is_delegated(owner: Key, data: [u8]) -> bool { owner == STAKE && data.len() >= 4 && std.bytes.load_u32_le(data, 0) == 2 }
+
 /// Up to which slot the chain may write to such an account by itself, as things stand in slot `slot`. 0 for all others.
-fn Store.paid_until(s: Store, one: Key, owner: Key, slot: u64) -> u64 { if owner == STAKE || one.by_epoch() { s.epoch_start(slot) + EPOCH_PAYS } else { 0 } }
+fn Store.paid_until(s: Store, one: Key, owner: Key, data: [u8], slot: u64) -> u64 {
+    if is_delegated(owner, data) || one.by_epoch() { s.epoch_start(slot) + EPOCH_PAYS } else { 0 }
+}
+
+/// The chain may have written to the account by itself, or will.
+fn Store.doubt_paid(mut s: Store, one: Key) {
+    let place = s.place(one)
+    if place == NO_PLACE { return }
+    if s.kept[place].account.owner != STAKE { s.spoil(one); return }
+    s.doubt_stake(place)
+    s.blur(place)
+}
 
 /// The chain may write to the account up to slot `until`. No word of the server that is older counts.
 fn Store.pay_later(mut s: Store, one: Key, until: u64) {
@@ -38,9 +56,9 @@ fn Live.enter_epoch(mut l: Live, slot: u64, parent: u64) {
         let one = l.bank.store.kept[place].key
         // What the votes have earned goes into the vote accounts at once.
         if l.bank.store.kept[place].account.owner == VOTE { l.bank.store.blur(place); l.bank.store.wrote_to(place); continue }
-        let until = l.bank.store.paid_until(one, l.bank.store.kept[place].account.owner, slot)
+        let until = l.bank.store.paid_until(one, l.bank.store.kept[place].account.owner, l.bank.store.kept[place].account.data, slot)
         if until == 0 || l.bank.store.place(one) != place { continue }
-        l.bank.store.spoil(one)
+        l.bank.store.doubt_paid(one)
         l.bank.store.pay_later(one, until)
         waits += 1
     }
