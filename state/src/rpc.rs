@@ -2396,59 +2396,6 @@ impl RpcEngine {
         }
     }
 
-    /// Hydrates missing/stale accounts from in-process RocksDB NVMe directly into localhost Blood SVM
-    /// via binary `POST /market/rpc/seed` (0 external RPC). Skips individual stale/unsure NVMe entries
-    /// (allowing `blood-svm` to use its own live RAM copy for those) while still seeding all fresh NVMe
-    /// accounts. Returns `true` if at least one fresh account was seeded successfully.
-    async fn hydrate_svm_from_nvme(&self, needed_keys: &[String]) -> bool {
-        if needed_keys.is_empty() || needed_keys.len() > MAX_ACCOUNTS_BATCH {
-            return false;
-        }
-        let mut decoded_keys = Vec::with_capacity(needed_keys.len());
-        for k in needed_keys {
-            if let Some(pk) = decode_pubkey(k) {
-                decoded_keys.push(pk);
-            }
-        }
-        if decoded_keys.is_empty() {
-            return false;
-        }
-
-        let db = Arc::clone(&self.db);
-        let seed = tokio::task::spawn_blocking(move || {
-            let read = db.read_exact(&decoded_keys).ok()?;
-            // Touched accounts stay out: the engine has newer copies of its own.
-            let records: Vec<([u8; 32], Option<StoredAccount>)> = decoded_keys
-                .into_iter()
-                .zip(read.accounts)
-                .filter(|(_, account)| account.exact && !account.touched)
-                .map(|(key, account)| {
-                    let row = account.row.filter(|row| row.lamports > 0);
-                    (key, row.map(|row| (*row).clone()))
-                })
-                .collect();
-            Some((read.contiguous.max(read.exact_slot), records))
-        })
-        .await;
-        let Ok(Some((seed_slot, seed_records))) = seed else {
-            return false;
-        };
-        if seed_records.is_empty() || seed_slot == 0 {
-            return false;
-        }
-        let payload = encode_binary_seed_batch(seed_slot, &seed_records);
-        if payload.len() <= 10 {
-            return false;
-        }
-        self.post_node_ok(
-            "/market/rpc/seed",
-            "application/octet-stream",
-            payload,
-            true,
-        )
-        .await
-    }
-
     // -----------------------------------------------------------------------
     // Core JSON-RPC 2.0 Method Dispatch
     // -----------------------------------------------------------------------
@@ -5048,8 +4995,11 @@ impl RpcEngine {
         let after = wanted.as_ref().map_or(&[][..], |wanted| &wanted.keys);
         let sim_path = simulation_path("/market/rpc/simulate", want_inner, after);
 
-        let mut sim = match self
-            .post_node_json(&sim_path, "application/octet-stream", wire.clone(), true)
+        // The engine reads by itself what it lacks before it answers, and its word stands. Nothing is ever written into it
+        // from here: until 31 December it was handed what it still lacked or doubted, as that was some blocks ago, and on
+        // top of what it had executed since, thousands of its accounts became others than those of the chain.
+        let sim = match self
+            .post_node_json(&sim_path, "application/octet-stream", wire, true)
             .await
         {
             Some(v) => v,
@@ -5062,19 +5012,6 @@ impl RpcEngine {
                 );
             }
         };
-
-        // The engine reads by itself what it lacks before it answers. What it still lacks or doubts is handed to it if it
-        // is known exactly here, and it runs again. For the others its word stands.
-        let mut hydrated_from_state = false;
-        if self.hydrate_svm_from_nvme(&collect_missing_and_stale_keys(&sim)).await {
-            if let Some(retried) = self
-                .post_node_json(&sim_path, "application/octet-stream", wire, true)
-                .await
-            {
-                sim = retried;
-                hydrated_from_state = true;
-            }
-        }
 
         if !simulation_ran(&sim) {
             return err_outcome(id, ERR_SERVER_ERROR, &simulation_refusal(&sim), "blood-svm");
@@ -5146,11 +5083,7 @@ impl RpcEngine {
                 },
                 "value": Value::Object(val_obj),
             }),
-            if hydrated_from_state {
-                "blood-state"
-            } else {
-                "blood-svm"
-            },
+            "blood-svm",
         )
     }
 
@@ -5521,23 +5454,11 @@ impl RpcEngine {
         let sim_path = simulation_path("/market/rpc/simulate-bundle", want_inner, &wanted.keys);
         let payload = encode_simulate_bundle_payload(&wire_txs);
 
-        let mut hydrated_from_state = false;
-        let run = || self.post_node_json(&sim_path, "application/octet-stream", payload.clone(), true);
-        if let Some(mut sim) = run().await {
-            // The same, but it may stop at each of the transactions for want of an account.
-            for _ in 0..wire_txs.len() {
-                if !self.hydrate_svm_from_nvme(&collect_missing_and_stale_keys(&sim)).await {
-                    break;
-                }
-                let Some(retried) = run().await else { break };
-                sim = retried;
-                hydrated_from_state = true;
-            }
-
+        if let Some(sim) = self.post_node_json(&sim_path, "application/octet-stream", payload, true).await {
             if !simulation_ran(&sim) {
                 return err_outcome(id, ERR_SERVER_ERROR, &simulation_refusal(&sim), "blood-svm");
             }
-            let source = if hydrated_from_state { "blood-state" } else { "blood-svm" };
+            let source = "blood-svm";
             let Some(mut formatted) = format_svm_simulate_bundle(&sim, &tx_sigs, want_inner) else {
                 return err_outcome(id, ERR_SERVER_ERROR, "The engine has not run the whole bundle", source);
             };
@@ -8846,29 +8767,6 @@ fn tx_contains_jito_tip(tx_bytes: &[u8]) -> bool {
     false
 }
 
-fn encode_binary_seed_batch(slot: u64, records: &[([u8; 32], Option<StoredAccount>)]) -> Vec<u8> {
-    let count = records.len().min(MAX_ACCOUNTS_BATCH);
-    let mut out = Vec::with_capacity(10 + count * 128);
-    out.extend_from_slice(&slot.to_le_bytes());
-    out.extend_from_slice(&(count as u16).to_le_bytes());
-    for (key, maybe_acct) in records.iter().take(count) {
-        out.extend_from_slice(key);
-        match maybe_acct {
-            None => out.push(0),
-            Some(acct) if acct.lamports == 0 => out.push(0),
-            Some(acct) => {
-                out.push(1);
-                out.extend_from_slice(&acct.owner);
-                out.extend_from_slice(&acct.lamports.to_le_bytes());
-                out.push(u8::from(acct.executable));
-                out.extend_from_slice(&(acct.data.len() as u32).to_le_bytes());
-                out.extend_from_slice(&acct.data);
-            }
-        }
-    }
-    out
-}
-
 fn encode_simulate_bundle_payload(wire_txs: &[Vec<u8>]) -> Vec<u8> {
     let count = wire_txs.len().min(255);
     let total: usize = 1 + wire_txs.iter().take(count).map(|t| 4 + t.len()).sum::<usize>();
@@ -8902,23 +8800,6 @@ fn simulation_refusal(sim: &Value) -> String {
     } else {
         format!("Simulation needs accounts that are not known here yet: {}", missing.join(", "))
     }
-}
-
-fn collect_missing_and_stale_keys(sim: &Value) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut seen = HashSet::new();
-    for field in ["missing", "stale"] {
-        if let Some(arr) = sim.get(field).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if decode_pubkey(s).is_some() && seen.insert(s.to_string()) {
-                        keys.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-    keys
 }
 
 /// The transaction of a bundle that has failed, as the engine tells it.
@@ -11359,134 +11240,6 @@ mod tests {
             assert_eq!(hdr_405.get(header::ALLOW).unwrap(), "POST, OPTIONS");
             assert_eq!(val_405["error"]["code"], ERR_INVALID_REQUEST);
         }
-    }
-
-    #[tokio::test]
-    async fn hydrate_svm_from_nvme_skips_stale_accounts_and_seeds_fresh_ones() {
-        let fresh_pk = [0xE1u8; 32];
-        let stale_pk = [0xE2u8; 32];
-        let fresh_b58 = encode_pubkey(&fresh_pk);
-        let stale_b58 = encode_pubkey(&stale_pk);
-
-        let seeded_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-        let sim_calls = Arc::new(AtomicUsize::new(0));
-
-        let sp = Arc::clone(&seeded_payloads);
-        let sc = Arc::clone(&sim_calls);
-        let fresh_s = fresh_b58.clone();
-        let stale_s = stale_b58.clone();
-
-        let router = Router::new()
-            .route(
-                "/market/rpc/simulate",
-                post(move |_body: Bytes| {
-                    let calls = Arc::clone(&sc);
-                    let f = fresh_s.clone();
-                    let s = stale_s.clone();
-                    async move {
-                        let n = calls.fetch_add(1, Ordering::SeqCst);
-                        if n == 0 {
-                            // First attempt asks StateDb to hydrate BOTH a fresh account and a stale account.
-                            Json(json!({
-                                "slot": 420_000_000u64,
-                                "sure": false,
-                                "missing": [f],
-                                "stale": [s]
-                            }))
-                        } else {
-                            // Second attempt succeeds once fresh account was seeded while SVM kept live copy of stale_pk!
-                            Json(json!({
-                                "slot": 420_000_000u64,
-                                "sure": true,
-                                "err": null,
-                                "logs": ["Program 11111111111111111111111111111111 success"],
-                                "unitsConsumed": 300u64,
-                                "loadedAccountsDataSize": 128u64
-                            }))
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/market/rpc/seed",
-                post(move |body: Bytes| {
-                    let sp_c = Arc::clone(&sp);
-                    async move {
-                        sp_c.lock().unwrap().push(body.to_vec());
-                        (StatusCode::OK, Json(json!({ "ok": true })))
-                    }
-                }),
-            );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-
-        let (engine, db, _dir) = build_engine(format!("http://{addr}"), "seed-key");
-        db.put_accounts_batch(&[
-            (
-                fresh_pk,
-                StoredAccount {
-                    slot: 420_000_000,
-                    lamports: 9_000_000,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: false,
-                    data: Vec::new(),
-                },
-            ),
-            (
-                stale_pk,
-                StoredAccount {
-                    slot: 419_999_990,
-                    lamports: 4_000_000,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: false,
-                    data: Vec::new(),
-                },
-            ),
-        ])
-        .unwrap();
-        complete_snapshot(&db, 420_000_000);
-        block(&db, 420_000_001, 420_000_000, &[stale_pk]);
-
-        let (wire, _) = build_minimal_signed_tx(0x99);
-        let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&wire);
-        let req = Bytes::from(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "simulateTransaction",
-                "params": [tx_b64]
-            }))
-            .unwrap(),
-        );
-
-        let headers = HeaderMap::new();
-        let (status, resp_hdrs, body) =
-            read_response_json(engine.handle_post(&headers, req).await).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.get("error").is_none(), "must not abort with -32000: {body}");
-        assert_eq!(resp_hdrs.get("x-blood-source").unwrap(), "blood-state");
-        assert_eq!(body["result"]["value"]["unitsConsumed"], 300u64);
-        assert_eq!(sim_calls.load(Ordering::SeqCst), 2);
-
-        // Verify `/market/rpc/seed` received ONLY the 1 fresh account (fresh_pk), skipping stale_pk!
-        let payloads = seeded_payloads.lock().unwrap();
-        assert_eq!(payloads.len(), 1);
-        let raw_seed = &payloads[0];
-        let count = u16::from_le_bytes(raw_seed[8..10].try_into().unwrap());
-        assert_eq!(count, 1, "seed batch must contain only the 1 fresh account");
-        assert_eq!(&raw_seed[10..42], &fresh_pk);
-
-        srv.abort();
     }
 
     /// A node whose simulations always answer `said`, and the paths that it was asked with.

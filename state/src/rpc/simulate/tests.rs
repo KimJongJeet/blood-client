@@ -197,89 +197,41 @@ async fn a_bundle_shows_the_accounts_that_the_caller_asks_for() {
 }
 
 #[tokio::test]
-async fn a_bundle_that_stops_at_an_account_in_doubt_gets_the_account_and_runs_again() {
-    // At each of the first two transactions it doubts another account, until it has been told how that stands.
-    let doubted = [[0xB1; 32], [0xB2; 32]];
-    let seeds = Arc::new(Mutex::new(Vec::<[u8; 32]>::new()));
-    let (seen, heard) = (Arc::clone(&seeds), Arc::clone(&seeds));
-    let router = Router::new()
-        .route(
-            "/market/rpc/simulate-bundle",
-            post(move || async move {
-                let known = seen.lock().unwrap().len();
-                let results = vec![json!({ "err": null, "logs": [], "unitsConsumed": 150 }); (known + 1).min(3)];
-                let stale: Vec<String> = doubted.iter().skip(known).take(1).map(encode_pubkey).collect();
-                Json(json!({ "slot": SLOT, "sure": stale.is_empty(), "doubt": false, "failedIndex": null, "results": results, "missing": [], "stale": stale }))
-            }),
-        )
-        .route(
-            "/market/rpc/seed",
-            post(move |body: Bytes| async move {
-                heard.lock().unwrap().push(body[10..42].try_into().unwrap());
-                Json(json!({ "ok": true }))
-            }),
-        );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    let (engine, db, _dir) = build_engine(url, "seed-key");
-    let row = |lamports| StoredAccount { lamports, rent_epoch: u64::MAX, ..nobody(SLOT - 7) };
-    db.put_accounts_batch(&doubted.map(|key| (key, row(5_000_000)))).unwrap();
-    complete_snapshot(&db, SLOT - 7);
-
-    let wires = [signed(0, 1), signed(1, 1), signed(2, 1)].map(|wire| text(&wire));
-    let answer = ask(&engine, "simulateBundle", json!([{ "encodedTransactions": wires }])).await;
-    assert_eq!(answer["result"]["value"]["summary"], "succeeded", "{answer}");
-    assert_eq!(answer["result"]["value"]["transactionResults"].as_array().map(Vec::len), Some(3));
-    assert_eq!(*seeds.lock().unwrap(), doubted);
-}
-
-#[tokio::test]
-async fn the_engine_gets_an_account_that_it_doubts_even_if_it_could_run_without() {
-    // Both may have changed since the engine has seen them. One is known here, the other one was written to by a block.
-    let (known, hot) = ([0xC1; 32], [0xC2; 32]);
-    let seeds = Arc::new(Mutex::new(Vec::<Bytes>::new()));
-    let run = || {
-        let seeds = Arc::clone(&seeds);
-        post(move || async move {
-            let is_told = !seeds.lock().unwrap().is_empty();
-            let units = if is_told { 200 } else { 150 };
-            let stale: Vec<String> = [hot, known].iter().take(2 - usize::from(is_told)).map(encode_pubkey).collect();
-            let mut said = json!({ "err": null, "logs": [], "unitsConsumed": units });
-            said["results"] = json!([said.clone()]);
-            for (name, value) in [("slot", json!(SLOT)), ("sure", json!(false)), ("doubt", json!(false)), ("missing", json!([])), ("stale", json!(stale))] {
-                said[name] = value;
-            }
-            Json(said)
-        })
+async fn nothing_is_written_into_the_engine_for_a_simulation() {
+    // It doubts one account, and later it lacks another one as well. Both are known here, and what it says stands all the same.
+    let (lacked, doubted) = ([0xC1; 32], [0xC2; 32]);
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let missing = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (heard, lacks) = (Arc::clone(&asked), Arc::clone(&missing));
+    let answer = move |uri: Uri| {
+        heard.lock().unwrap().push(uri.path().to_string());
+        let ran = json!({ "err": null, "logs": [], "unitsConsumed": 150 });
+        let mut said = json!({
+            "slot": SLOT, "sure": false, "doubt": false, "results": [ran],
+            "missing": *lacks.lock().unwrap(), "stale": [encode_pubkey(&doubted)],
+        });
+        said.as_object_mut().unwrap().extend(ran.as_object().unwrap().clone());
+        async move { Json(said) }
     };
-    let heard = Arc::clone(&seeds);
-    let seed = post(move |body: Bytes| async move {
-        heard.lock().unwrap().push(body);
-        Json(json!({ "ok": true }))
-    });
-    let router = Router::new()
-        .route("/market/rpc/simulate", run())
-        .route("/market/rpc/simulate-bundle", run())
-        .route("/market/rpc/seed", seed);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    let (engine, db, _dir) = build_engine(url, "seed-key");
+    tokio::spawn(async move { axum::serve(listener, Router::new().fallback(answer)).await });
+    let (engine, db, _dir) = build_engine(url, "");
     let row = StoredAccount { lamports: 5_000_000, rent_epoch: u64::MAX, ..nobody(SLOT - 7) };
-    db.put_accounts_batch(&[(known, row.clone()), (hot, row)]).unwrap();
+    db.put_accounts_batch(&[(lacked, row.clone()), (doubted, row)]).unwrap();
     complete_snapshot(&db, SLOT - 7);
-    block(&db, SLOT - 6, SLOT - 7, &[hot]);
 
     let wire = text(&signed(0, 1));
-    for (method, params, units) in [
-        ("simulateTransaction", json!([wire]), "/result/value/unitsConsumed"),
-        ("simulateBundle", json!([[wire]]), "/result/value/transactionResults/0/unitsConsumed"),
+    for (method, params, units, path) in [
+        ("simulateTransaction", json!([wire]), "/result/value/unitsConsumed", "/market/rpc/simulate"),
+        ("simulateBundle", json!([[wire]]), "/result/value/transactionResults/0/unitsConsumed", "/market/rpc/simulate-bundle"),
     ] {
-        seeds.lock().unwrap().clear();
+        missing.lock().unwrap().clear();
+        let answer = ask(&engine, method, params.clone()).await;
+        assert_eq!(answer.pointer(units), Some(&json!(150)), "{answer}");
+        missing.lock().unwrap().push(encode_pubkey(&lacked));
         let answer = ask(&engine, method, params).await;
-        assert_eq!(answer.pointer(units), Some(&json!(200)), "{answer}");
-        let given = seeds.lock().unwrap();
-        assert_eq!((given.len(), &given[0][8..10], &given[0][10..42]), (1, &[1, 0][..], &known[..]), "{method}");
+        assert_eq!(answer["error"]["code"], ERR_SERVER_ERROR, "{answer}");
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [path, path]);
     }
 }
