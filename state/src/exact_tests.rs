@@ -893,13 +893,13 @@ fn over_a_gap_a_link_knows_who_was_not_written_in_it() {
         (dir, db)
     };
     let values = |db: &StateDb| [A, B, C, D, F].map(|key| right(db, key));
-    // At 150 all were what we have. Our layer from 120 has listed D, but not C and F. D is not in the link, so it was
-    // gone at 200, and F was changed.
+    // At 150 all were what we have. Our layer from 120 has listed D as it was, but not C and F. D is not in the link, so
+    // it still was the same at 200, and F was changed.
     let link = |from| layer(from, 200, &[(B, sol(22)), (F, sol(66))]);
     let (_dir, db) = start(120);
     assert_eq!(db.in_doubt().1.len(), 5);
     assert_eq!(db.settle_by_link(&link(120)).unwrap(), 5);
-    let is = [(Some(1), 230), (Some(22), 230), (Some(3), 230), (None, 230), (Some(66), 230)].map(Some);
+    let is = [(Some(1), 230), (Some(22), 230), (Some(3), 230), (Some(4), 230), (Some(66), 230)].map(Some);
     assert_eq!((values(&db), db.in_doubt().1.len()), (is, 0));
 
     // After a restart nobody knows any more what the layer that ended at 150 has listed. Perhaps C was closed by then
@@ -1045,13 +1045,71 @@ fn only_what_has_changed_is_written_and_silent_changes_are_reported() {
     let report = db.apply_layer(layer(70, 203, &older), false).unwrap();
     assert_eq!((report.changed, report.untold), (1, vec![]));
     // An account that is closed without a word of the blocks is a silent change too.
-    record(&db, 204, 203, &[A]);
-    let report = db.apply_layer(layer(70, 204, &older[1..]), false).unwrap();
-    assert_eq!((report.closed, report.untold), (1, vec![]));
-    record(&db, 205, 204, &[]);
-    let without_c = [&older[1..2], &older[3..]].concat();
-    let report = db.apply_layer(layer(70, 205, &without_c), false).unwrap();
-    assert_eq!((report.closed, report.untold), (1, vec![C]));
+    record(&db, 204, 203, &[]);
+    older[0].1 = sol(0);
+    let report = db.apply_layer(layer(70, 204, &older), false).unwrap();
+    assert_eq!((report.closed, report.untold), (0, vec![A]));
+    assert_eq!(right(&db, A), Some((None, 204)));
+}
+
+/// One validator lists accounts that nobody has written since the base, and the next one rightly does not. On mainnet
+/// 760 nonce accounts were closed by that at every second layer, and our engine let a trade fail that went through.
+#[test]
+fn what_one_validator_lists_as_it_was_is_not_closed_by_the_silence_of_the_next_one() {
+    for (blocks, listed_at_once) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (dir, db) = with_full(&[(A, 1), (B, 2)]);
+        let last = AtomicU64::new(100);
+        let next = |db: &StateDb, slot: u64, rows: &[(Key, StoredAccount)]| {
+            // Transactions that fail name them as well.
+            if blocks {
+                record(db, slot, last.swap(slot, Ordering::Relaxed), &[A, D]);
+            }
+            let report = db.apply_layer(layer(100, slot, rows), false).unwrap();
+            assert_eq!((report.told, report.closed, report.lost), (blocks, 0, 0), "at {slot}");
+            assert!(report.untold.is_empty() || !blocks);
+            ([A, B].map(|key| right(db, key)), report.as_before)
+        };
+        let same = |slot: u64| [Some((Some(1), slot)), Some((Some(2), slot))];
+        let (without, with) = ([(D, sol(4))], [(A, sol(1)), (B, sol(2)), (D, sol(4))]);
+        if !listed_at_once {
+            assert_eq!(next(&db, 200, &without), (same(200), 0));
+        }
+        assert_eq!(next(&db, 210, &with), (same(210), 2));
+        assert_eq!(next(&db, 220, &without), (same(220), 0));
+        assert_eq!(next(&db, 230, &with), (same(230), 2));
+        // The same after a restart.
+        drop(db);
+        let db = StateDb::open(dir.path(), 16).unwrap();
+        assert_eq!(next(&db, 240, &without), (same(240), 0));
+        assert_eq!(next(&db, 250, &with), (same(250), 2));
+        assert_eq!(next(&db, 260, &without), (same(260), 0));
+        // When one of them is written or closed, all of them list it.
+        assert_eq!(next(&db, 270, &[(A, sol(7)), (D, sol(4))]).0, [Some((Some(7), 270)), Some((Some(2), 270))]);
+        assert_eq!(next(&db, 280, &[(A, sol(0)), (D, sol(4))]).0, [Some((None, 280)), Some((Some(2), 280))]);
+    }
+}
+
+#[test]
+fn an_account_of_which_we_do_not_know_what_it_was_at_the_base_is_never_closed_by_silence() {
+    let next = |named: Option<&[Key]>| {
+        let (dir, db) = open();
+        db.apply_layer(layer(80, 200, &[(A, sol(10)), (B, sol(20))]), false).unwrap();
+        if let Some(named) = named {
+            record(&db, 210, 200, named);
+        }
+        let report = db.apply_layer(layer(80, 210, &[(B, sol(21))]), false).unwrap();
+        let found = (report.closed, report.silent, report.lost, right(&db, A));
+        // As soon as a layer lists it again, all is well.
+        db.apply_layer(layer(80, 220, &[(A, sol(10)), (B, sol(21))]), false).unwrap();
+        assert_eq!((right(&db, A), db.in_doubt().1.len()), (Some((Some(10), 220)), 0));
+        drop((db, dir));
+        found
+    };
+    let in_doubt = (0, 1, 1, Some((Some(10), 200)));
+    assert_eq!(next(None), in_doubt);
+    assert_eq!(next(Some(&[A, B])), in_doubt);
+    // Nobody can close an account without naming it.
+    assert_eq!(next(Some(&[B])), (0, 0, 0, Some((Some(10), 210))));
 }
 
 #[test]
@@ -1104,7 +1162,7 @@ fn everything_survives_a_restart_and_the_time_in_between_is_a_hole() {
     }
     assert!(read(&db, B).slot <= 201);
     assert_eq!(db.missing_block(), Some(210));
-    db.apply_layer(layer(80, 215, &[(A, sol(11))]), false).unwrap();
+    db.apply_layer(layer(80, 215, &[(A, sol(11)), (B, sol(20))]), false).unwrap();
     assert_eq!((read(&db, A).slot, read(&db, B).slot), (230, 230));
 }
 

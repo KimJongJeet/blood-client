@@ -154,6 +154,8 @@ const META_EXACT_LOST: &[u8] = b"exact_lost";
 const META_UNTOLD: &[u8] = b"untold_accounts";
 /// Rows in `dirty_slots` with the accounts that the newest layer has listed: this byte, base, slot, part.
 const LAYER_KEYS: u8 = 0xff;
+/// In the part number of such a row: the accounts were not there at the slot of the row, see `ExactState::opened`.
+const OPENED: u32 = 1 << 31;
 /// Beside the files of the store between a stop and the next start: fingerprints of what those accounts have.
 const PRINTS_FILE: &str = "last-layer";
 const PRINTS_FILE_NEW: &str = "last-layer.new";
@@ -1688,6 +1690,11 @@ pub struct LayerReport {
     pub news: Vec<Key>,
     /// Accounts that are closed because the layer does not list them any more.
     pub closed: usize,
+    /// Accounts in doubt because the layer does not list them any more, and we do not know that they were opened after
+    /// its base.
+    pub silent: usize,
+    /// Accounts that the layer lists although they are as they were at its base.
+    pub as_before: usize,
     /// Changed accounts that no recorded block between the two layers had named, if that could be told.
     pub untold: Vec<Key>,
     /// Accounts in doubt after the layer.
@@ -5444,6 +5451,7 @@ impl StateDb {
             ..LastLayer::default()
         });
         self.exact.left.lock().clear();
+        self.exact.opened.lock().clear();
         *self.exact.unfinished.lock() = Unfinished::default();
         self.forget_layer_keys(&[])?;
         self.keep_layer_keys(slot, slot, &[])?;
@@ -5506,8 +5514,10 @@ impl StateDb {
         let follows = old.follows(layer.base, report.told)
             && (report.told || layer.base == old.slot || last_is_known);
         if old.slot > 0 && follows {
-            let (closed, lost) = self.judge_unlisted(&old, &layer, &last, &runtime, report.told)?;
+            let (closed, lost, silent) = self.judge_unlisted(&old, &layer, &last, &runtime, report.told)?;
             report.closed = closed.len();
+            report.silent = silent;
+            report.as_before = self.leave_out_as_before(&old, &mut layer, &last)?;
             closed.into_iter().for_each(|key| layer.close(key));
             view.lost = Arc::new(lost);
         } else if old.slot == 0 || start_over_from == Some(old.slot) {
@@ -5605,6 +5615,56 @@ impl StateDb {
         Ok(report)
     }
 
+    /// Looks at the accounts that no layer on this base has listed before. Takes those out of `layer` that are as they
+    /// were at its base, and returns how many. Notes those that were not there at the exact slot.
+    fn leave_out_as_before(&self, old: &View, layer: &mut Layer, last: &LastLayer) -> Result<usize> {
+        let left = self.exact.left.lock().clone();
+        let on_its_base = |own: &&LastLayer| own.base == layer.base && own.slot > 0;
+        let known = std::iter::once(last).chain(left.iter().map(Arc::as_ref));
+        let own = known.filter(|own| own.slot <= old.slot).find(on_its_base);
+        // Whether an account had this value at the base of the layer. It has it at the exact slot.
+        let is_from_base = |key: &Key, row: &StoredAccount| {
+            layer.base == old.slot
+                || own.is_some_and(|own| {
+                    row.slot <= own.slot && !own.of.contains_key(key) && !own.lost.contains_key(key)
+                })
+        };
+        // Half of them are the traces of accounts that were closed long ago. These say nothing new.
+        let is_new = |key: &&Key| {
+            (last.base != layer.base || !last.of.contains_key(*key)) && layer.find(key).is_some_and(|a| a.lamports > 0)
+        };
+        let keys: Vec<Key> = layer.keys().filter(is_new).copied().collect();
+        let mut as_before: Vec<Key> = Vec::new();
+        let mut opened: Vec<Key> = Vec::new();
+        for part in keys.chunks(LAYER_WRITE_BATCH) {
+            let rows = layer_pool().install(|| self.stored_rows(CF_ACCOUNTS, part))?;
+            for (key, raw) in part.iter().zip(rows) {
+                let row = raw.as_deref().map(bincode::deserialize::<StoredAccount>).transpose()?;
+                if !old.exact(key, row.as_ref()) {
+                    continue;
+                }
+                match row.filter(|row| row.lamports > 0) {
+                    None => opened.push(*key),
+                    Some(row) if is_from_base(key, &row) => {
+                        let now = layer.find(key).expect("the layer has its own keys");
+                        let is_same = (row.lamports, row.owner, row.executable) == (now.lamports, now.owner, now.executable)
+                            && row.data == now.data;
+                        as_before.extend(is_same.then_some(*key));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        as_before.iter().for_each(|key| layer.leave_out(key));
+        // For no other base will anybody ask.
+        let bases = left.iter().map(|own| own.base).chain([last.base, layer.base]);
+        let oldest = bases.min().unwrap_or(0);
+        let mut noted = self.exact.opened.lock();
+        noted.retain(|_, before| *before >= oldest);
+        noted.extend(opened.into_iter().map(|key| (key, old.slot)));
+        Ok(as_before.len())
+    }
+
     /// Those of `keys` that `layer` gives another value than the stored one. Validators also list accounts that were
     /// closed long ago, or that were written again as they were.
     fn with_other_values(&self, layer: &Layer, mut keys: Vec<Key>) -> Result<Vec<Key>> {
@@ -5647,7 +5707,8 @@ impl StateDb {
         Ok(row.chunks_exact(32).map(|key| Key::try_from(key).unwrap()).collect())
     }
 
-    /// Which accounts that `layer` does not list are closed, and which are in doubt after it.
+    /// Which accounts that `layer` does not list are closed, and which are in doubt after it. Besides, how many of these
+    /// would be closed if everything that a layer lists was written after its base.
     fn judge_unlisted(
         &self,
         old: &View,
@@ -5655,10 +5716,13 @@ impl StateDb {
         last: &LastLayer,
         runtime: &HashSet<Key>,
         told: bool,
-    ) -> Result<(Vec<Key>, HashMap<Key, u64>)> {
+    ) -> Result<(Vec<Key>, HashMap<Key, u64>, usize)> {
         #[cfg(test)]
         self.break_here(Broken::Judge)?;
         let left = self.judge_left_behind(old, layer, runtime, told)?;
+        let opened = self.exact.opened.lock().clone();
+        let is_opened = |key: &Key| opened.get(key).is_some_and(|before| *before >= layer.base);
+        let mut silent = 0;
         let behind = self.exact.left.lock().clone();
         let known = || std::iter::once(last).chain(behind.iter().map(Arc::as_ref));
         let own = known().find(|own| own.base == layer.base && own.slot > 0);
@@ -5674,20 +5738,16 @@ impl StateDb {
                 lost.insert(*key, *since);
             }
         }
-        if told && layer.base != old.slot {
+        let is_new = |key: &Key| is_open(key) && !old.lost.contains_key(key);
+        if told && layer.base < old.slot {
+            // What the chain writes by itself is still there, so the layer would list it.
+            let named = self.touched_between(old.slot, layer.slot, &HashSet::new())?;
+            doubts.extend(named.into_keys().filter(|key| is_new(key)).map(|key| (key, old.slot)));
+        } else if told && layer.base > old.slot {
             let written = self.touched_between(old.slot, layer.slot, runtime)?;
-            for (key, slot) in written {
-                if !is_open(&key) || old.lost.contains_key(&key) {
-                    continue;
-                }
-                if layer.base < old.slot {
-                    doubts.push((key, old.slot));
-                } else if slot <= layer.base {
-                    lost.insert(key, old.slot);
-                }
-            }
-        }
-        if layer.base < old.slot && (!told || layer.base <= last.base) {
+            let before = written.into_iter().filter(|(key, slot)| *slot <= layer.base && is_new(key));
+            lost.extend(before.map(|(key, _)| (key, old.slot)));
+        } else if layer.base < old.slot {
             let unlisted = last.of.keys().filter(|key| is_open(key));
             doubts.extend(unlisted.map(|key| (*key, old.slot)));
         }
@@ -5705,8 +5765,11 @@ impl StateDb {
                 });
                 match fate {
                     Fate::Unchanged => {}
-                    Fate::Closed => closed.push(*key),
-                    Fate::Unclear => _ = lost.insert(*key, *since),
+                    Fate::Closed if is_opened(key) => closed.push(*key),
+                    _ => {
+                        silent += usize::from(fate == Fate::Closed);
+                        lost.insert(*key, *since);
+                    }
                 }
             }
         }
@@ -5720,11 +5783,14 @@ impl StateDb {
         for (key, (fate, since)) in left {
             match fate {
                 Fate::Unchanged => {}
-                Fate::Closed => closed.push(key),
-                Fate::Unclear => _ = lost.insert(key, since),
+                Fate::Closed if is_opened(&key) => closed.push(key),
+                _ => {
+                    silent += usize::from(fate == Fate::Closed);
+                    lost.insert(key, since);
+                }
             }
         }
-        Ok((closed, lost))
+        Ok((closed, lost, silent))
     }
 
     /// The accounts whose rows an unfinished layer has left behind and which `layer` does not list, each with
@@ -5791,6 +5857,7 @@ impl StateDb {
     /// stay in doubt.
     pub fn settle_by_link(&self, link: &Layer) -> Result<usize> {
         let left = self.exact.left.lock().clone();
+        let opened = self.exact.opened.lock().clone();
         let mut gone = Layer::new(link.base, link.slot);
         self.in_doubt().1.keys().for_each(|key| gone.close(*key));
         self.settle(link.slot, |view, key, since, row| {
@@ -5817,7 +5884,10 @@ impl StateDb {
                     _ => return None,
                 },
             };
-            if is_closed { gone.row(key) } else { Some(row.clone()) }
+            match is_closed {
+                false => Some(row.clone()),
+                true => gone.row(key).filter(|_| opened.get(key).is_some_and(|before| *before >= link.base)),
+            }
         })
     }
 
@@ -6005,6 +6075,20 @@ impl StateDb {
                 self.db.write(std::mem::take(&mut batch))?;
             }
         }
+        // Those of them that were not there before, by the exact slot at which that was so. All that belong to such a slot
+        // are written together, so it does not matter if they are there already.
+        let opened = self.exact.opened.lock().clone();
+        let slots: HashSet<u64> = keys.iter().filter_map(|key| opened.get(key)).copied().collect();
+        let mut parts: HashMap<u64, Vec<Key>> = HashMap::new();
+        for (key, before) in opened.iter().filter(|(_, before)| **before >= base && slots.contains(*before)) {
+            parts.entry(*before).or_default().push(*key);
+        }
+        for (before, keys) in parts {
+            for (part, keys) in keys.chunks(LAYER_WRITE_BATCH).enumerate() {
+                let row = layer_keys_row(base, before, OPENED | part as u32);
+                batch.put_cf(&self.cf(CF_DIRTY_SLOTS)?, row, keys.concat());
+            }
+        }
         self.db.write(batch)?;
         Ok(())
     }
@@ -6104,6 +6188,14 @@ impl StateDb {
                     slot: u64::from_be_bytes(row[9..17].try_into().unwrap()),
                 };
                 let keys = keys.chunks_exact(32).map(|key| Key::try_from(key).unwrap());
+                if row[17] & 0x80 != 0 {
+                    let mut opened = self.exact.opened.lock();
+                    for key in keys {
+                        let before = opened.entry(key).or_default();
+                        *before = step.slot.max(*before);
+                    }
+                    continue;
+                }
                 lists.push((step, keys.collect()));
             }
         }
@@ -6234,12 +6326,11 @@ impl StateDb {
 
     /// What is on disk if the process ends after some rows of a layer: the rows, but not the new exact slot.
     #[cfg(test)]
-    pub fn write_half_a_layer_for_tests(&self, layer: Layer) {
-        let new: Vec<Key> = {
-            let last = self.exact.last.lock();
-            let listed = |key: &&Key| layer.base == last.base && last.of.contains_key(*key);
-            layer.keys().filter(|key| !listed(key)).copied().collect()
-        };
+    pub fn write_half_a_layer_for_tests(&self, mut layer: Layer) {
+        let last = Arc::clone(&self.exact.last.lock());
+        self.leave_out_as_before(&self.exact.view.load(), &mut layer, &last).unwrap();
+        let listed = |key: &&Key| layer.base == last.base && last.of.contains_key(*key);
+        let new: Vec<Key> = layer.keys().filter(|key| !listed(key)).copied().collect();
         self.keep_layer_keys(layer.base, layer.slot, &new).unwrap();
         let source = RowSource::Layer {
             slot: layer.slot,

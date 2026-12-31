@@ -10,6 +10,10 @@
 //! again before S: there was no such account at B, and there is none at S. An account that existed at B and
 //! was closed is listed with 0 lamports.
 //!
+//! The other way round it does not hold: a listed account was not always written after B. Some validators also list
+//! accounts that are as they were at B, and the layer of the next validator is rightly silent about those. On mainnet
+//! that were 760 nonce accounts, which were called closed at every second layer.
+//!
 //! * X, the exact slot: the slot of the newest layer. Every known value is right at X.
 //! * touched: a recorded block after X could have written the account. Its value is right at X, not later.
 //! * C, the contiguous slot: the recorded blocks connect parent by parent from X up to C, and of every one of
@@ -24,28 +28,33 @@
 //!
 //! 1. B = X. We know the value at B, so it is exact at S. The peers offer such a layer for each new full
 //!    snapshot: the last one on the old base ends exactly where the new base begins (the "link").
-//! 2. B = base of the layer before. Whatever that layer listed was written after B, so it is closed now.
-//!    Everything else has not changed since B.
+//! 2. B = base of the layer before. What that layer listed is closed now if it was opened after B, see below, and
+//!    in doubt if we do not know that. Everything else has not changed since B.
 //! 3. The recorded blocks connect from X up to S and all their touched accounts are known ("told"). Then
-//!    only those can have changed. If B < X, such an account is closed if it was written after B, unchanged
-//!    if it was there at B already, and in doubt if we cannot tell. It was there at B if it had the same value
-//!    at the end of two layers before B and still has it at X. If B > X, it is in doubt if a block up
-//!    to B has touched it. The last layer with the base B can tell, even if others with other bases came after
-//!    it: what it has listed was written after B, and what it has not listed was there at B if we knew that it
-//!    was there when that layer ended.
+//!    only those can have changed: nobody can close an account without naming it. If B < X, such an account is
+//!    closed if it was opened after B, unchanged if it was there at B already, and in doubt if we cannot tell. It
+//!    was there at B if it had the same value at the end of two layers before B and still has it at X. If B > X, it
+//!    is in doubt if a block up to B has touched it. The last layer with the base B can tell, even if others with
+//!    other bases came after it: what it has not listed was there at B if we knew that it was there when that layer
+//!    ended.
 //! 4. Neither, but the base of the layer before < B < X. As in 2, only what that layer listed can be closed
 //!    now, and it is judged as in 3.
 //! 5. Otherwise the layer starts over: exact is what it lists, and nothing else. Only when nothing better is
 //!    to be had.
+//!
+//! An account was opened after B if it was not there at an exact slot X1 >= B and a later layer has listed it. We
+//! remember X1 for each of them (`opened`). Only those are ever closed by the silence of a layer.
+//!
+//! What a layer lists for the first time on its base, and just as it was at that base, is taken out of it: this
+//! layer has nothing to say about it, and the silence of the next one must not mean anything.
 //!
 //! An account in doubt goes into `lost` with the slot at which its value was right for the last time. It
 //! stays there until a layer lists it, or until rule 3 can settle it with the base of a later layer. If that
 //! takes too long, the full snapshot of slot B is read for it: it has the value at B, and so the one at S.
 //!
 //! If the process ends while the rows of a layer (B1, S1] are written, some rows are newer than X. For those the
-//! value at X is gone, but the one at S1 is known, and that it was written after B1. What the next layer (B, S]
-//! does not list of them is closed if B <= B1, unchanged if no recorded block has touched it since S1, and in
-//! doubt since S1 otherwise.
+//! value at X is gone, but the one at S1 is known. What the next layer (B, S] does not list of them is closed if it
+//! was opened after B, unchanged if no recorded block has touched it since S1, and in doubt since S1 otherwise.
 //!
 //! A row that comes only from the full snapshot F is exact if a layer with base F has been applied and all
 //! later ones have followed without starting over. With a lower base it would not do: an account that was
@@ -294,6 +303,11 @@ impl Layer {
     /// From now on the layer lists `key` as closed.
     pub fn close(&mut self, key: Key) {
         self.index.insert(key, CLOSED);
+    }
+
+    /// From now on the layer is silent about `key`.
+    pub fn leave_out(&mut self, key: &Key) {
+        self.index.remove(key);
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Key> {
@@ -949,6 +963,12 @@ pub struct HealStatus {
     pub changed: u64,
     /// Accounts that a layer has closed by not listing them any more, since the process started.
     pub closed: u64,
+    /// Accounts that were in doubt because a block has named them and a layer did not list them any more, since the
+    /// process started, and how many the newest layer has left in doubt.
+    pub silent: u64,
+    pub silent_now: u64,
+    /// Accounts that the newest layer has listed although they are as they were at its base.
+    pub as_before: u64,
     /// Accounts that changed although no recorded block named them, since the process started.
     pub untold: u64,
     pub untold_example: Option<String>,
@@ -1012,6 +1032,9 @@ pub struct ExactState {
     /// The last layers of the two bases before, if we come back to them.
     pub left: Mutex<Vec<Arc<LastLayer>>>,
     pub unfinished: Mutex<Unfinished>,
+    /// Accounts that were not there at this exact slot and are listed by a layer that came after it. If a layer with a
+    /// base up to that slot is silent about one of them, it is closed again.
+    pub opened: Mutex<KeyMap<u64>>,
     /// Accounts that are not in doubt any more and have new rows. Subscribers hear of them with the next layer.
     pub settled: Mutex<Vec<Key>>,
     #[cfg(test)]
@@ -1092,6 +1115,7 @@ impl ExactState {
             last: Mutex::default(),
             left: Mutex::default(),
             unfinished: Mutex::default(),
+            opened: Mutex::default(),
             settled: Mutex::default(),
             #[cfg(test)]
             broken: Mutex::default(),

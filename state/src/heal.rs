@@ -750,6 +750,8 @@ impl Healer {
             accounts = report.accounts,
             changed = report.changed,
             closed = report.closed,
+            silent = report.silent,
+            as_before = report.as_before,
             lost = report.lost,
             untold = report.untold.len(),
             started_over = report.started_over,
@@ -770,6 +772,9 @@ impl Healer {
             status.accounts = report.accounts as u64;
             status.changed = report.changed as u64;
             status.closed += report.closed as u64;
+            status.silent += report.silent as u64;
+            status.silent_now = report.silent as u64;
+            status.as_before = report.as_before as u64;
             status.untold += report.untold.len() as u64;
             if let Some(key) = report.untold.first() {
                 status.untold_example = Some(bs58::encode(key).into_string());
