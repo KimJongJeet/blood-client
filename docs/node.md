@@ -349,6 +349,7 @@ Plain JSON over HTTP/1.1, `GET` for everything but `/send` ([`web.blood`](../nod
 | `/blockhash/<hash>` | when asked for | Whether that one is still good |
 | `/schedule` | when asked for | The leaders of the turns ahead |
 | `/physics`, `/physics/<slot>` | when asked for | How the last 64 slots came in, set by set |
+| `/finality` | when asked for | The newest block that is final: `slot`, `blockId`, the `stake` that voted for it, `of` how much, in how many `rounds`, and `checkUs`, how long the check of the votes took |
 | `/alpenglow` | when asked for | How many validators' keys and how much stake it knows, and what [`rotor.blood`](../node/rotor.blood) reckons |
 | `/ws` | as it happens | A WebSocket with `slotSubscribe`, `blocksSubscribe` and `signatureSubscribe`, which needs the engine ([how a transaction ended](#how-a-transaction-ended)) |
 | `/market/…` | when asked for | What the engine in [`svm/`](../svm) knows. The node hands the question on. 503 without an engine |
@@ -378,6 +379,7 @@ Times are milliseconds since 1970. What `/live` has:
 | `prophet` | The list of leaders: its `epoch`, the `turns` it reaches ahead, `strict` if it follows from the stakes that the network froze, `overruled` while our helpers count for more, `hits`, the slots it named the leader of, and `strict_rejects` and `misses`, the shreds of another key that were thrown away while it was strict and while it was not |
 | `tvuShreds`, `codingShreds`, `fecRecovered` | Shreds that Turbine brought, coding shreds, and data shreds worked out from them |
 | `verifyWorkers`, `verifyParallel`, `verifyMidSlotHits` | Threads for signatures, signatures they checked, and how many of those were done before the block was whole |
+| `finality` | What `/finality` says |
 | `bankHash` | The bank hash in the footer of the last block. Not checked |
 
 `block` has `slot`, `parent`, `id`, `phase`, `leader`, `transactions`, `signatures`, `checked`, `made` and `late`, and also: `have`, a 32-bit number for every set with a bit for every shred; `loads`, the transactions of every entry; `sealed`, the number of sets under a good signature; `heir` and `next`, the block built on it and its leader; `flaw`, what was wrong with a refused one.
@@ -434,7 +436,8 @@ A row on a tape:
 | [`dig.blood`](../node/dig.blood), [`dig_main.blood`](../node/dig_main.blood) | A program of its own that asks other validators for old blocks |
 | [`shelf.blood`](../node/shelf.blood), [`shelf_main.blood`](../node/shelf_main.blood) | A server of its own that keeps the pictures and texts of the launchpad's coins |
 | [`shelf_keeper.blood`](../node/shelf_keeper.blood) | Asks the state server which of those coins are out, and lets go what nobody launched with |
-| [`votor.blood`](../node/votor.blood), [`bls12381.blood`](../node/bls12381.blood) | The certificates of Alpenglow and their signatures. Tested, and nothing brings it a live one yet |
+| [`finality.blood`](../node/finality.blood) | The proof in the footer of a block that an older one is final |
+| [`votor.blood`](../node/votor.blood), [`bls12381.blood`](../node/bls12381.blood) | The certificates of Alpenglow and their signatures |
 | [`rotor.blood`](../node/rotor.blood) | Alpenglow's way of spreading shreds, reckoned with the round trips we measure |
 | [`watch.blood`](../node/watch.blood) | The time of day |
 | [`wire.blood`](../node/wire.blood) | Varints, keys, IP addresses |
@@ -442,7 +445,7 @@ A row on a tape:
 | [`package.blood`](../node/package.blood) | Name, version and entry of the package |
 | [`blood.sh`](../node/blood.sh) | Runs `test`, `check`, `lint` and `build` on a copy of the package |
 
-The 277 tests run with `npm test`:
+The 293 tests run with `npm test`:
 
 | File | What it tests |
 |---|---|
@@ -464,6 +467,7 @@ The 277 tests run with `npm test`:
 | [`pipe_tests.blood`](../node/pipe_tests.blood), [`tap_tests.blood`](../node/tap_tests.blood), [`shm_ring_tests.blood`](../node/shm_ring_tests.blood) | Blocks on their way to the engine and the state server |
 | [`dig_tests.blood`](../node/dig_tests.blood), [`dig_main_tests.blood`](../node/dig_main_tests.blood) | Asking for old blocks |
 | [`shelf_tests.blood`](../node/shelf_tests.blood) | Pictures and texts that come in whole, cut, slowly, too long or many at once, and which of them stay |
+| [`finality_tests.blood`](../node/finality_tests.blood) | The proofs out of four blocks of mainnet, and the same ones with something changed |
 | [`votor_tests.blood`](../node/votor_tests.blood), [`rotor_tests.blood`](../node/rotor_tests.blood) | Alpenglow's certificates and relays |
 | [`main_tests.blood`](../node/main_tests.blood) | The node hears that it is to end |
 | [`watch_tests.blood`](../node/watch_tests.blood) | The clock |
@@ -563,7 +567,7 @@ The 277 tests run with `npm test`:
 ## What it cannot check yet
 
 - **The stakes behind the list of leaders.** The leader's signature proves who made a block, and the list says that it was this node's turn. The list follows from the stakes, and those we take from the snapshots of the validators. To work them out ourselves, every transaction would have to run here. Without the list, the node relies on three helpers that show the same first set.
-- **The validators' certificate** that says the network agreed on a block. The node sees agreement only in that the next block names this one as its parent. [`votor.blood`](../node/votor.blood) can check a certificate, but nothing brings it one yet.
+- **Who the voters are.** The footer of a block brings the votes for an older one, and the node checks their signatures and adds up the stake behind them ([`finality.blood`](../node/finality.blood)). The keys and the stakes of the validators come from the snapshots, like the stakes behind the list of leaders.
 - **The bank hash** in the footer, the state of all accounts after the block. That takes replay: running every transaction of every block.
 - **What a transaction did.** The node knows no balances and no prices, and not whether a transaction went through. For one that somebody waits for it takes the engine's word. The keys that a transaction names through a lookup table stay hidden, too.
 
