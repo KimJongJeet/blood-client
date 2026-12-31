@@ -113,9 +113,8 @@ const MORE: Column[] = [
   {
     id: "bought", name: "Bought", sort: "bought", least: 72, grow: 1,
     cell: ({ did }, { since }) => {
-      if (!did || did.buys === null) return <Nobody />;
-      if (did.buys) return <Two top={least(unpriced(did.paid, did.bought) ?? dollars(did.paid), did.part)} below={times(did.buys, "buy", did.part)} says={leastSays(did.part, since)} />;
-      return did.received ? <Two top={amount(did.received)} below="received" /> : <Nobody />;
+      if (did?.buys) return <Two top={least(unpriced(did.paid, did.bought) ?? dollars(did.paid), did.part)} below={times(did.buys, "buy", did.part)} says={leastSays(did.part, since)} />;
+      return did?.received ? <Two top={amount(did.received)} below="received" /> : <Nobody />;
     },
   },
   { id: "sold", name: "Sold", sort: "sold", least: 72, grow: 1, cell: ({ did }, { since }) => (did?.sells ? <Two top={least(unpriced(did.got, did.sold) ?? dollars(did.got), did.part)} below={times(did.sells, "sell", did.part)} says={leastSays(did.part, since)} /> : did?.sells === 0 && !did.part ? <None /> : <Nobody />) },
@@ -148,7 +147,7 @@ const ORDER: Record<Whom, readonly string[]> = { holders: [], traders: ["profit"
 
 /** The columns that fit into so many pixels. What is not known of anybody takes nobody's room. */
 export function columnsFor(who: Whom, width: number, rows: readonly Row[] | null): Column[] {
-  const known: Record<string, (row: Row) => unknown> = { from: ({ from }) => from, held: ({ did }) => did?.first && !did.part, entry: ({ did }) => did?.entry, bought: ({ did }) => did?.buys, sold: ({ did }) => did?.sells, profit: ({ did }) => did?.realized !== null && did, sol: ({ sol }) => sol !== null, came: ({ came, marks }) => came !== null || marks.includes("sniper") };
+  const known: Record<string, (row: Row) => unknown> = { from: ({ from }) => from, held: ({ did }) => did?.first && !did.part, entry: ({ did }) => did?.entry, bought: ({ did }) => did?.buys || did?.received, sold: ({ did }) => did?.sells, profit: ({ did }) => did?.realized !== null && did, sol: ({ sol }) => sol !== null, came: ({ came, marks }) => came !== null || marks.includes("sniper") };
   const cut = (column: Column): Column => (width < 380 && column.slim ? { ...column, least: column.slim } : column);
   const [number, wallet, ...others] = [PLACE, WALLET, ...MORE].map(cut);
   let room = width - number.least - wallet.least - 2 * GAP - TAIL;

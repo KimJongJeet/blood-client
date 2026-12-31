@@ -253,7 +253,7 @@ function Numbers({ row, trades, price, sol, supply, since, waits, now, inDollars
   ];
   const cells: Cell[] = servesOthers ? its : [
     did?.received && !did.buys
-      ? { name: "Received", value: amount(did.received), below: "without buying" }
+      ? { name: "Received", value: amount(did.received), below: did.buys === 0 ? "without buying" : undefined }
       : { name: "Bought", value: did?.buys || (did && !did.part) ? (bought && bought + more) || <Money of={all?.bought ?? null} inDollars={inDollars} more={more} /> : null, below: did?.buys ? times(did.buys, "buy", did.part) : undefined, says: lacks ?? dark },
     { name: "Sold", value: did?.sells || (did && !did.part) ? (sold && sold + more) || <Money of={all?.sold ?? null} inDollars={inDollars} more={more} /> : null, below: did?.sells ? times(did.sells, "sell", did.part) : undefined, says: lacks ?? dark },
     { name: "Profit", value: profit && <Money of={profit} inDollars={inDollars} signed />, below: profit?.percent == null ? undefined : percent(profit.percent), tone: !profit || !profit.usd ? undefined : profit.usd > 0 ? "text-up" : "text-down", says: profit ? madeSays(did, since) : dark },
