@@ -1109,6 +1109,21 @@ fn over_a_gap_the_blocks_tell_what_was_there_at_the_new_base() {
 }
 
 #[test]
+fn a_link_closes_only_what_was_opened_after_its_base() {
+    let (_dir, db) = with_full(&[(A, 1), (B, 2)]);
+    db.apply_layer(layer(100, 120, &[(D, sol(4))]), false).unwrap();
+    // This one begins before 120, so nobody knows whether A was the same at 110 already. C was not there at 120.
+    db.apply_layer(layer(110, 150, &[(A, sol(1)), (C, sol(3)), (D, sol(4))]), false).unwrap();
+    record(&db, 151, 150, &[A, C]);
+    record(&db, 230, 151, &[]);
+    db.apply_layer(layer(200, 230, &[(E, sol(5))]), false).unwrap();
+    assert_eq!(db.in_doubt().1.len(), 2);
+    // The link lists neither of them. So C is closed. But A may be as it was at 110, and then many leave it out.
+    assert_eq!(db.settle_by_link(&layer(110, 200, &[(D, sol(4))])).unwrap(), 1);
+    assert_eq!([A, C].map(|key| right(&db, key)), [Some((Some(1), 150)), Some((None, 230))]);
+}
+
+#[test]
 fn that_there_is_no_such_account_is_said_only_after_a_second_look() {
     let (_dir, db) = with_full(&[(A, 1), (B, 2)]);
     db.apply_layer(layer(100, 200, &[(C, sol(3))]), false).unwrap();
