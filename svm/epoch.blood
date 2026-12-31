@@ -14,14 +14,47 @@
 /// Some of them also name the account that says whether the chain is paying rewards right now, six times in every block, and none of their programs looks at
 /// it. All that they trade with was in doubt then, and within half a minute so was every other transaction. So whoever names such an account is tried with
 /// what may stand there when an epoch has begun.
+///
+/// The stake program does look at it, and asks for it without naming it. Whoever hides where his money comes from sends it through a stake account into fresh
+/// wallets and trades with those four transactions later. One of those was enough to put 800 coins in doubt. But whether the chain is paying can be known. It
+/// does so in the first blocks of an epoch, one after the other without a break, and the account itself says in how many. So the blocks are counted. Whoever
+/// begins in the middle of it reads in the chain's own history of slots how many there were before.
 namespace svm
 
-/// So many slots after the beginning of an epoch everything has been paid. The last time it took 508 blocks.
+/// So many slots after the beginning of an epoch everything has been paid, whatever we know of it. The last time it took 508 blocks.
 pub const EPOCH_PAYS: u64 = 1_000
 
-/// Where in the account of the rewards stands whether the chain is paying any, and how much the history of all stakes says of one epoch.
+/// Where in the account of the rewards stands in how many blocks the chain pays them, and whether it is doing so. How much the history of all stakes says of
+/// one epoch.
+priv const PARTS_AT: u64 = 8
 priv const PAYING_AT: u64 = 80
 priv const ONE_EPOCH: u64 = 32
+
+/// Where in the account of a stake that somebody has delegated stands how much it is, and for how many votes of its validator it has been paid.
+priv const STAKED_AT: u64 = 156
+priv const CREDITS_AT: u64 = 188
+
+/// How far the chain is with paying what the last epoch has earned.
+@derive(Copy) struct Paying {
+    /// The first slot of the epoch in which it pays, 0 as long as none has begun here.
+    start: u64 = 0
+    /// How many blocks that epoch has, the one that runs now among them. 0 if nobody knows.
+    blocks: u64 = 0
+    /// In so many of them the chain says that it is paying, from the first one on. 0 as long as nobody has told us.
+    parts: u64 = 0
+    /// There are at least so many: every four thousand stakes take one, and there are about as many as the last time.
+    least: u64 = 0
+    /// The slot of a block before whose first transaction everything was paid, 0 as long as there is none.
+    over: u64 = 0
+}
+
+/// Whether the chain says to those who trade in the block that runs now that it is paying. `None` if nobody knows.
+fn Paying.on(p: Paying) -> Option<bool> {
+    if p.over > 0 { return .Some(false) }
+    if p.blocks == 0 { return .None }
+    if p.parts > 0 { return .Some(p.blocks <= p.parts) }
+    if p.blocks <= p.least { .Some(true) } else { .None }
+}
 
 /// Whether the account says something else about the chain when an epoch begins, and hardly ever at any other time.
 fn Key.by_epoch(k: Key) -> bool { k == REWARDS || k == STAKE_HISTORY }
@@ -35,9 +68,13 @@ fn Store.epoch_start(s: Store, slot: u64) -> u64 {
 /// Whether it is the account of a stake that is with some validator.
 fn is_delegated(owner: Key, data: [u8]) -> bool { owner == STAKE && data.len() >= 4 && std.bytes.load_u32_le(data, 0) == 2 }
 
-/// Up to which slot the chain may write to such an account by itself, as things stand in slot `slot`. 0 for all others.
+/// Up to which slot the chain may write to such an account by itself, as things stand in slot `slot`. 0 for all others. What it says of itself it writes in the
+/// first block, and what becomes of that later we know.
 fn Store.paid_until(s: Store, one: Key, owner: Key, data: [u8], slot: u64) -> u64 {
-    if is_delegated(owner, data) || one.by_epoch() { s.epoch_start(slot) + EPOCH_PAYS } else { 0 }
+    if !is_delegated(owner, data) && !one.by_epoch() { return 0 }
+    let start = s.epoch_start(slot)
+    if one.by_epoch() { return start }
+    if s.paying.start == start && s.paying.over > 0 { s.paying.over } else { start + EPOCH_PAYS }
 }
 
 /// The chain may have written to the account by itself, or will.
@@ -59,19 +96,31 @@ fn Store.only_epoch(s: Store, place: u64) -> bool {
     place != NO_PLACE && s.kept[place].stale && s.kept[place].votes && !s.kept[place].guessed && s.kept[place].key.by_epoch()
 }
 
-/// What may stand in such an account when an epoch has begun: the chain pays rewards if it does not now, and the history of all stakes has one more epoch in
-/// front of the others.
-fn other_epoch(key: Key, data: [u8]) -> Vec<u8> {
+/// What may stand in such an account when an epoch has begun. Of the rewards everything may be another, but whether the chain is paying them only if that is
+/// not `known`. The history of all stakes has one more epoch in front of the others, and nobody knows how much was at stake in it.
+fn other_epoch(key: Key, data: [u8], known: bool) -> Vec<u8> {
     let out = data.to_vec()
     if key != STAKE_HISTORY {
-        for i in 0..out.len() { out[i] = out[i] ^ (if i == PAYING_AT { 1 } else { 0x3f }) }
+        for i in 0..out.len() { if i != PAYING_AT { out[i] = out[i] ^ 0x3f } else if !known { out[i] = out[i] ^ 1 } }
         return out
     }
     if data.len() < 8 + ONE_EPOCH { return out }
     let rooms = (data.len() - 8) / ONE_EPOCH
     out.put_u64_le(0, less(std.bytes.load_u64_le(data, 0), rooms - 1) + 1)
     out.put_u64_le(8, std.bytes.load_u64_le(data, 8).wrapping_add(1))
+    out.put_u64_le(16, std.bytes.load_u64_le(data, 16) / 2 + 1)
+    for at in [24u64, 32] { out.put_u64_le(at, std.bytes.load_u64_le(data, at).saturating_mul(2).saturating_add(1)) }
     for i in 8..data.len() - ONE_EPOCH { out[i + ONE_EPOCH] = data[i] }
+    out
+}
+
+/// What may stand in the account of a stake once the chain has paid it.
+fn other_stake(data: [u8]) -> Vec<u8> {
+    let out = data.to_vec()
+    if data.len() < CREDITS_AT + 8 { return out }
+    let staked = std.bytes.load_u64_le(data, STAKED_AT)
+    out.put_u64_le(STAKED_AT, staked.saturating_add(staked / 1_000 + 1))
+    out.put_u64_le(CREDITS_AT, std.bytes.load_u64_le(data, CREDITS_AT).wrapping_add(1_000_000))
     out
 }
 
@@ -81,10 +130,108 @@ fn Store.pay_later(mut s: Store, one: Key, until: u64) {
     if place != NO_PLACE { s.kept[place].touched = std.num.max(s.kept[place].touched, until) }
 }
 
+/// In how many blocks the chain pays, as the account of the rewards says.
+priv fn parts_of(data: [u8]) -> u64 { if data.len() > PAYING_AT { std.bytes.load_u64_le(data, PARTS_AT) } else { 0 } }
+
+/// Writes into the account of the rewards whether the chain is paying them.
+priv fn Store.say_paying(mut s: Store, on: bool) {
+    let data = (s.sysvar(REWARDS) ?? b"").to_vec()
+    if data.len() <= PAYING_AT { return }
+    data[PAYING_AT] = if on { 1 } else { 0 }
+    s.set_sysvar(REWARDS, data)
+}
+
+/// The next block of an epoch that has begun is about to run. If everything is paid by now, the chain says so from its first transaction on.
+priv fn Store.pay_on(mut s: Store, slot: u64) {
+    if s.paying.start == 0 || s.paying.over > 0 { return }
+    if s.paying.blocks > 0 { s.paying.blocks += 1 }
+    if s.paying.on() == .Some(false) { s.all_paid(slot) }
+}
+
+/// Everything was paid before the first transaction of block `slot`, and the chain writes to none of the accounts any more. So what the server says of the end
+/// of that block or a later one counts.
+priv fn Store.all_paid(mut s: Store, slot: u64) {
+    let until = s.paying.start + EPOCH_PAYS
+    s.paying.over = slot
+    s.say_paying(false)
+    s.pay_later(REWARDS, slot)
+    for i in 0..s.kept.len() { if s.kept[i].touched == until { s.kept[i].touched = slot } }
+}
+
+/// Another engine that stands at the end of the same block knows this of it.
+fn Store.share_paying(mut s: Store, other: Paying) {
+    if other.start == 0 || other.start != s.paying.start || s.paying.over > 0 { return }
+    if s.paying.blocks == 0 { s.paying.blocks = other.blocks }
+    if s.paying.parts == 0 { s.paying.parts = other.parts }
+    if other.over > 0 { s.all_paid(other.over) } else if s.paying.on() == .Some(false) { s.all_paid(s.slot) }
+}
+
+/// The server says how such an account stood at the end of block `from`. What it says of the stakes stays like that until the next epoch, and so do the rewards
+/// once all of them are paid. Until then only the count of the blocks says whether the chain is still at it. `false` if it is of no use.
+fn Live.hear_epoch(mut l: Live, one: Key, move told: Account, from: u64) -> bool {
+    let start = l.bank.store.epoch_start(l.fill.at)
+    if from < start || from > l.fill.at || !l.bank.store.knows(one) { return false }
+    let parts = parts_of(told.data)
+    let paying = one == REWARDS && parts > 0 && told.data[PAYING_AT] == 1
+    l.bank.store.put_at(one, move told, from)
+    l.bank.store.prove(one, from)
+    let place = l.bank.store.place(one)
+    l.bank.store.kept[place].votes = false
+    l.bank.store.kept[place].touched = from
+    l.bank.store.read_sysvars()
+    if one != REWARDS { return true }
+    if l.bank.store.paying.start != start { l.bank.store.paying = Paying { start } }
+    l.bank.store.paying.parts = parts
+    if !paying {
+        if l.bank.store.paying.over == 0 { l.bank.store.all_paid(from) }
+        return true
+    }
+    if l.bank.store.paying.over > 0 && l.bank.store.paying.over <= from {
+        // Then we have not counted right. The server has to say when it is over.
+        l.fill.notes.push("fill: the chain still pays in slot $from, and we took it to be over since slot ${l.bank.store.paying.over}")
+        l.bank.store.paying = Paying { start, parts }
+    }
+    l.bank.store.doubt_paid(one)
+    // The next snapshot may say more, but not this one.
+    l.bank.store.pay_later(one, std.num.max(from + 1, l.bank.store.paying.over))
+    if l.bank.store.paying.over > 0 { l.bank.store.say_paying(false); return true }
+    // The word may be some blocks old, and the last of those that pay may have come since.
+    if l.bank.store.paying.on() == .Some(false) { if from < l.fill.at { l.bank.store.all_paid(l.fill.at) } else { l.bank.store.paying.blocks = 0 } }
+    true
+}
+
+/// Everything is there as it was at the end of the block that the engine begins with. If the epoch has only just begun by then, the chain may still be paying.
+fn Live.join_paying(mut l: Live) {
+    let base = l.fill.base
+    let start = l.bank.store.epoch_start(base)
+    if base >= start + EPOCH_PAYS { return }
+    let blocks: u64 = 0
+    if l.bank.store.account(SLOT_HISTORY) is .Some(history) {
+        if slot_history_next_slot(history.data) == .Some(base + 1) { for slot in start..=base { if slot_history_get_bit(history.data, slot) == .Some(true) { blocks += 1 } } }
+    }
+    l.bank.store.remove(SLOT_HISTORY)
+    l.bank.store.paying = Paying { start, blocks }
+    for one in [STAKE_HISTORY, REWARDS] { if l.bank.store.account(one) is .Some(told) { let _ = l.hear_epoch(one, told.clone(), base) } }
+    if l.bank.store.paying.over == 0 { return }
+    // It is over. So the server's word about the stakes is the last one, unless it goes back to a snapshot before this one.
+    for place in 0..l.bank.store.kept.len() {
+        if l.bank.store.kept[place].touched != base || l.bank.store.kept[place].changed != base || !l.bank.store.only_stake(place) { continue }
+        let one = l.bank.store.kept[place].key
+        l.bank.store.fresh(one)
+        l.bank.store.kept[place].votes = false
+        l.bank.store.prove(one, base)
+    }
+}
+
 /// The block in `slot` is about to run. If it is the first one of an epoch, whatever the chain writes to by itself now is in doubt from here on.
 fn Live.enter_epoch(mut l: Live, slot: u64, parent: u64) {
     let start = l.bank.store.epoch_start(slot)
-    if parent >= start { return }
+    if parent >= start {
+        let was = l.bank.store.paying.over
+        l.bank.store.pay_on(slot)
+        if l.bank.store.paying.over != was { l.fill.notes.push("fill: everything is paid before slot $slot, it took ${l.bank.store.paying.parts} blocks") }
+        return
+    }
     let waits: u64 = 0
     for place in 0..l.bank.store.kept.len() {
         let one = l.bank.store.kept[place].key
@@ -104,5 +251,9 @@ fn Live.enter_epoch(mut l: Live, slot: u64, parent: u64) {
         l.bank.store.wrote_to(place)
         waits += 1
     }
+    // The chain is paying from the first transaction on, for about as long as the last time.
+    let was = parts_of(l.bank.store.sysvar(REWARDS) ?? b"")
+    l.bank.store.paying = Paying { start, blocks: 1, least: std.num.max(was - was / 8, 1) }
+    l.bank.store.say_paying(true)
     l.fill.notes.push("fill: an epoch begins with slot $slot: $waits accounts are in doubt until the server knows what the chain has paid them")
 }

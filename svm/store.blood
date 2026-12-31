@@ -80,6 +80,10 @@ pub struct Store {
     settled: u64 = 0
     /// The last block whose bank hash nobody has told us, 0 if there is none among those that programs see.
     unhashed: u64 = 0
+    /// How far the chain is with paying the rewards of the last epoch (`epoch.blood`).
+    paying: Paying = Paying {}
+    /// Accounts about the chain itself that are in doubt, for whose sake the transaction that runs now is also tried as if they said something else.
+    weighed: Vec<Key> = []
 }
 
 /// So many more than twice of all accounts may stand among those that we have lost track of, before they are put together anew.

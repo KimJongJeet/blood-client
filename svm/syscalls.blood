@@ -246,8 +246,8 @@ priv fn Run.tell(mut r: Run, store: Store, mut m: Machine, frame: Frame, key: Ke
     0
 }
 
-/// Whether the chain may say something else there now than we do.
-priv fn unclear(store: Store, key: Key) -> bool { (key == SLOT_HASHES || key == REWARDS || key == STAKE_HISTORY) && store.is_stale(key) }
+/// Whether the chain may say something else there now than we do, and nobody finds out whether that makes a difference.
+priv fn unclear(store: Store, key: Key) -> bool { (key == SLOT_HASHES || key.by_epoch()) && store.is_stale(key) && !holds(store.weighed, key) }
 
 /// Tells a program a part of what one of them says: which one, where to, from where, how many bytes.
 priv fn Run.tell_part(mut r: Run, store: Store, mut m: Machine, program: Program, frame: Frame) -> u64 fails { Wrong, Broke, Words } {

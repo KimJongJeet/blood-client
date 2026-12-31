@@ -576,6 +576,8 @@ priv fn Live.ask_start(mut l: Live) {
     let start = std.mem.take(mut l.fill.start)
     for one in start { l.fill.first = std.num.max(l.fill.first, l.want(one, mut list)) }
     l.fill.start = move start
+    // If the epoch has only just begun, the chain may still be paying, and this says in how many blocks it has done so (`epoch.blood`).
+    if l.fill.at < l.bank.store.epoch_start(l.fill.at) + EPOCH_PAYS { l.fill.first = std.num.max(l.fill.first, l.want(SLOT_HISTORY, mut list)) }
     l.ask_list(.Start, list, NO_PLACE)
     let coins: Vec<Key> = []
     for place in l.first_coins() {
@@ -833,6 +835,12 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         // The blocks that name it do not wait for the same word again and again.
         if grade != GRADE_EXACT { l.fill.absent.insert(one, from) }
         if grade == GRADE_UNKNOWN { if known { l.bank.store.sick.push(one) }; continue }
+        // Nobody but the chain writes to these, and we know when.
+        if known && one.by_epoch() && grade == GRADE_EXACT && l.fill.phase == .Run {
+            if std.mem.take(mut answer.accounts[i]) is .Some(told) { if l.hear_epoch(one, told.clone(), from) { continue } }
+            l.bank.store.sick.push(one)
+            continue
+        }
         // No transaction may have written to it between `from` and now. If `from` is the last block that ran, that is certain. So it is with whatever was asked
         // for when a start goes over to a younger snapshot, though the block that it was asked for need not run any more.
         let voted = (l.fill.voters.get_cloned(one) ?? 0) > from
@@ -956,6 +964,7 @@ priv fn Live.go(mut l: Live) {
     l.bank.store.settle()
     l.bank.store.slot = l.fill.base
     l.bank.store.settled = l.fill.base
+    l.join_paying()
     l.doubts.ready = true
     // The blocks between the last one and these accounts nobody has seen. That is so after a start as well, if the market is older than they are.
     if l.fill.heard > 0 && l.fill.base > l.fill.heard {
@@ -1396,12 +1405,13 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         let ballots = l.bank.store.only_votes(place)
         // The same goes for one of which nobody knows how many coins are in it, but that its sum is not certain then.
         let purse = l.bank.store.only_coins(place)
-        // And whoever is only given something by a plain transfer gets it whatever stands in his account, as long as that one is there for certain.
-        let given = l.bank.store.only_stake(place) && !t.uses(raw, keys, i)
+        // As long as the chain is paying the stake program does nothing for anybody, whatever stands in the account of his stake. And whoever is only given
+        // something by a plain transfer gets it whatever that is, as long as the account is there for certain.
+        let stake = l.bank.store.only_stake(place)
         // Bots also name what says how an epoch has begun, and do not read it.
         let epoch = l.bank.store.only_epoch(place)
         if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place]) && (!ballots || l.bank.store.kept[place].vague)) { certain = false }
-        if sure && (!certain && !l.bank.store.firm(one) && !ballots && !purse && !given && !epoch || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one); unknown = place == NO_PLACE; first = i }
+        if sure && (!certain && !l.bank.store.firm(one) && !ballots && !purse && !stake && !epoch || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one); unknown = place == NO_PLACE; first = i }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }
@@ -1432,7 +1442,9 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     // Of some accounts only the lamports are in doubt, or the coins. What hangs on those shows if they are others (`tries.blood`).
     let loose: Vec<Stake> = if sure && !l.fill.frozen { l.bank.store.loose(t, raw, keys) } else { [] }
     let tried: Option<Tried> = if loose.len() > 0 { l.bank.tries_both(raw, loose) } else { .None }
+    if tried is .Some(_) { l.bank.store.weighed = told_unnamed(loose) }
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
+    l.bank.store.weighed = []
     base = l.bank.tracker.slot_base_fees - base
     tips = l.bank.tracker.slot_priority_fees - tips
     l.bank.generous = true

@@ -209,16 +209,30 @@ priv fn only_other_sum(owner: Key, a: [u8], b: [u8]) -> bool {
 }
 
 /// The accounts that the transaction names and of which only the lamports are in doubt, the sum, or what somebody votes, with what we think they have.
-/// Somebody who is only given something by a plain transfer is none of them: it ends the same way whatever he has.
+/// Somebody who is only given something by a plain transfer is none of them: it ends the same way whatever he has. The stake program looks at what the chain
+/// says of an epoch without anybody naming that.
 fn Store.loose(s: Store, t: Transaction, raw: [u8], keys: [Key]) -> Vec<Stake> {
     let out: Vec<Stake> = []
     for i in 0..keys.len() {
         let place = s.place(keys[i])
-        if place == NO_PLACE || !s.kept[place].vague && !s.only_votes(place) && !s.only_coins(place) && !s.only_epoch(place) || keys[i].native() { continue }
+        if place == NO_PLACE || keys[i].native() { continue }
+        if !s.kept[place].vague && !s.only_votes(place) && !s.only_coins(place) && !s.only_epoch(place) && !s.only_stake(place) { continue }
         if !t.uses(raw, keys, i) { continue }
         let at = sum_at(s.kept[place].account.owner, s.kept[place].account.data)
         out.push(Stake { key: keys[i], lamports: s.kept[place].account.lamports, coins: if at == NO_PLACE { 0 } else { std.bytes.load_u64_le(s.kept[place].account.data, at) } })
     }
+    if !holds(keys, STAKE) { return out }
+    for one in [REWARDS, STAKE_HISTORY] {
+        let there = for had in out { if had.key == one { break true } } else { false }
+        if !there && s.only_epoch(s.place(one)) { out.push(Stake { key: one, lamports: s.balance(one), coins: 0 }) }
+    }
+    out
+}
+
+/// Those of them that programs may ask for without naming them.
+fn told_unnamed(loose: [Stake]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for one in loose { if one.key.by_epoch() { out.push(one.key) } }
     out
 }
 
@@ -233,15 +247,23 @@ priv fn Bank.tries(mut b: Bank, raw: [u8], other: [Stake]) -> Option<Tried> {
         generous: false, lack: .Nothing, logging: false, log: [], log_most: b.log_most, logged: 0, full: false,
     }
     let size = r.load(mut b.store, prep.t, raw, g)
+    let known = b.store.paying.on() is .Some(_)
+    b.store.weighed = told_unnamed(other)
+    let spared: Vec<(u64, Vec<u8>)> = []
+    for i in 0..b.store.sysvars.len() {
+        if !holds(b.store.weighed, b.store.sysvars[i].0) { continue }
+        let is = other_epoch(b.store.sysvars[i].0, b.store.sysvars[i].1, known)
+        spared.push((i, std.mem.replace(mut b.store.sysvars[i].1, move is)))
+    }
     // From here on the store misses the data of these accounts, until `restore`.
     for i in 0..r.held.len() {
         for one in other {
             if r.held[i].key != one.key { continue }
             r.held[i].lamports = one.lamports
             r.held[i].was_lamports = one.lamports
-            let (votes, epoch) = (b.store.only_votes(r.held[i].place), b.store.only_epoch(r.held[i].place))
-            if !votes && !epoch && !b.store.only_coins(r.held[i].place) { continue }
-            let other = if votes { other_votes(r.held[i].data) } else if epoch { other_epoch(one.key, r.held[i].data) } else { with_sum(r.held[i].owner, r.held[i].data, one.coins) }
+            let (votes, epoch, stake) = (b.store.only_votes(r.held[i].place), b.store.only_epoch(r.held[i].place), b.store.only_stake(r.held[i].place))
+            if !votes && !epoch && !stake && !b.store.only_coins(r.held[i].place) { continue }
+            let other = if votes { other_votes(r.held[i].data) } else if epoch { other_epoch(one.key, r.held[i].data, known) } else if stake { other_stake(r.held[i].data) } else { with_sum(r.held[i].owner, r.held[i].data, one.coins) }
             r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, move other))
         }
     }
@@ -258,6 +280,8 @@ priv fn Bank.tries(mut b: Bank, raw: [u8], other: [Stake]) -> Option<Tried> {
     }
     let dark = r.doubt || r.dim || refusal == .Some(.Unknown)
     r.restore(mut b.store)
+    for one in move spared { b.store.sysvars[one.0].1 = one.1 }
+    b.store.weighed = []
     b.spent += std.perf.now_ns() - start
     if dark { .None } else { .Some(Tried { refusal, before: other.to_vec(), stands: move stands }) }
 }

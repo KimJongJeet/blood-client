@@ -220,6 +220,7 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     }
     l.fill.newest = std.num.max(l.fill.newest, hand.base)
     l.bank.store.read_sysvars()
+    l.bank.store.share_paying(hand.store.paying)
     l.doubts.right += right
     l.doubts.wrong += wrong
     l.confirm_keys(told)

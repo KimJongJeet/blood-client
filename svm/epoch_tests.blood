@@ -5,15 +5,25 @@ namespace svm
 /// What is there before anything runs: the clock, and what changes with an epoch.
 priv const EPOCH_WORLD: [u8] = b"SysvarC1ock11111111111111111111111111111111\nSysvarEpochRewards1111111111111111111111111\nSysvarStakeHistory1111111111111111111111111"
 
+/// What the chain says of the rewards: in how many blocks it pays, whether it is doing so, and how much it has paid.
+priv fn paying(parts: u64, on: bool, so_far: u64) -> Account {
+    let data = Vec.zeroed_u8(81)
+    data.put_u64_le(0, 465_726_885)
+    data.put_u64_le(8, parts)
+    data.put_u64_le(72, so_far)
+    data[80] = if on { 1 } else { 0 }
+    Account { owner: SYSVAR, lamports: SOL, data: move data, executable: false }
+}
+
 /// How a stake account stands on that chain, and what the chain says about rewards and stakes. `n` is in all of them. Account 61 belongs to a stake pool, and
-/// what is in there nobody has delegated. Program 70 does nothing.
+/// what is in there nobody has delegated. Program 70 does nothing. Everybody has been paid.
 priv fn staked(mut f: Fake, n: u8) {
     let delegated = Vec.filled(200, n)
     delegated.put_u32_le(0, 2)
     f.others.put(who(60), Account { owner: STAKE, lamports: n.to_u64() * SOL, data: move delegated, executable: false })
     f.others.put(who(61), of_program(STAKE, 9 * SOL, 200))
     f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf([word(0xb7, 0, 0, 0, 0), LEAVE]), executable: true })
-    f.others.put(REWARDS, Account { owner: SYSVAR, lamports: SOL, data: Vec.filled(81, n), executable: false })
+    f.others.put(REWARDS, paying(508, false, n.to_u64()))
     f.others.put(STAKE_HISTORY, Account { owner: SYSVAR, lamports: SOL, data: Vec.filled(40, n), executable: false })
 }
 
@@ -55,18 +65,19 @@ test "what the chain pays by itself when an epoch begins is in doubt until the s
     f.costs(who(3), 0)
     l.receive(f.shut())
     f.serves(mut l, true)
-    assert l.fill.at == 4_064 && sure_of_stakes(l) == 0 && l.fill.fine == 4 && l.fill.shaky == 1 && noted(l, "an epoch begins with slot 4064: 3 accounts") == 1
+    assert l.fill.at == 4_064 && sure_of_stakes(l) == 0 && l.fill.fine == 5 && l.fill.shaky == 0 && noted(l, "an epoch begins with slot 4064: 3 accounts") == 1
     for one in [who(3), who(4), who(61)] { assert l.bank.store.sure(one) }
     for one in [who(3), who(4)] { assert l.bank.store.balance(one) == f.has(4_064, one) }
     assert l.bank.store.only_stake(l.bank.store.place(who(60))) && l.bank.store.vague(who(60))
-    // A snapshot from the middle of it does not say what comes after it.
+    // A snapshot from the middle of it does not say what comes after it, but for the history of all stakes.
     staked(mut f, 2)
+    f.others.put(REWARDS, paying(1_000, true, 2))
     for _ in 4_065u64..=4_300 { l.receive(f.shut()) }
     f.at = 4_300
     f.sends(who(3), who(5), SOL, 4, false)
     l.receive(f.shut())
     f.serves(mut l, true)
-    assert l.fill.at == 4_301 && l.fill.newest == 4_300 && sure_of_stakes(l) == 0
+    assert l.fill.at == 4_301 && l.fill.newest == 4_300 && sure_of_stakes(l) == 1 && l.bank.store.sure(STAKE_HISTORY)
     staked(mut f, 3)
     for _ in 4_302..=4_064 + EPOCH_PAYS { l.receive(f.shut()) }
     f.at = 4_064 + EPOCH_PAYS
@@ -75,7 +86,7 @@ test "what the chain pays by itself when an epoch begins is in doubt until the s
     f.serves(mut l, true)
     assert l.fill.at == 4_065 + EPOCH_PAYS && sure_of_stakes(l) == 3 && l.bank.store.balance(who(60)) == 3 * SOL
     let (rewards, history): ([u8], [u8]) = (l.bank.store.sysvar(REWARDS) ?? b"", l.bank.store.sysvar(STAKE_HISTORY) ?? b"")
-    assert rewards.len() == 81 && rewards[0] == 3 && history.len() == 40 && history[0] == 3
+    assert rewards.len() == 81 && rewards[72] == 3 && rewards[80] == 0 && history.len() == 40 && history[0] == 2
     let fine = l.fill.fine
     names_stake(mut f, 6)
     l.receive(f.shut())
@@ -84,11 +95,13 @@ test "what the chain pays by itself when an epoch begins is in doubt until the s
 }
 
 test "whoever names what says how an epoch has begun is in doubt only if a program looks at it" {
-    // Two that look at nothing, one that looks whether the chain pays rewards right now, and one that looks which epoch was the last one.
-    let cases: [(Vec<u64>, Key, bool); 4] = [
+    // Two that look at nothing, one that refuses while the chain pays rewards, which we know, one that looks how much it has paid so far, and one that looks
+    // which epoch was the last one.
+    let cases: [(Vec<u64>, Key, bool); 5] = [
         ([word(0xb7, 0, 0, 0, 0), LEAVE], REWARDS, true),
         ([word(0xb7, 0, 0, 0, 0), LEAVE], STAKE_HISTORY, true),
-        ([word(0x71, 6, 1, 176, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 1), word(0xb7, 0, 0, 0, 0), LEAVE], REWARDS, false),
+        ([word(0x71, 0, 1, 176, 0), LEAVE], REWARDS, true),
+        ([word(0x71, 6, 1, 168, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 1), word(0xb7, 0, 0, 0, 0), LEAVE], REWARDS, false),
         ([word(0x71, 6, 1, 104, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 1), word(0xb7, 0, 0, 0, 0), LEAVE], STAKE_HISTORY, false),
     ]
     for i in 0..cases.len() {
@@ -107,41 +120,48 @@ test "whoever names what says how an epoch has begun is in doubt only if a progr
             if mark == 1 { assert l.fill.at == 4_063 && l.fill.fine == 1 && l.fill.tried == 0 && l.bank.store.sure(who(4)) }
         }
         assert l.fill.at == 4_064 && l.bank.store.only_epoch(l.bank.store.place(named)) && l.fill.tried == 1 && l.fill.hung == (if counts { 0 } else { 1 })
-        assert l.fill.fine == (if counts { 2 } else { 1 }) && l.fill.shaky == (if counts { 0 } else { 1 })
+        assert l.fill.fine == (if counts && i != 2 { 2 } else { 1 }) && l.fill.failed == (if i == 2 { 1 } else { 0 }) && l.fill.shaky == (if counts { 0 } else { 1 })
         assert l.bank.store.sure(who(3)) == counts && l.bank.store.sure(who(4)) == counts && l.bank.store.balance(who(3)) == f.has(4_064, who(3))
-        // What we know of the account itself is what stood there before.
+        // What we know of the account itself is what stood there before, and that the chain is paying.
         let data: [u8] = l.bank.store.sysvar(named) ?? b""
-        assert data.len() == (if named == REWARDS { 81 } else { 40 }) && data[0] == 1 && data[8] == 1
+        if named == REWARDS { assert data.len() == 81 && data[72] == 1 && data[80] == 1 } else { assert data.len() == 40 && data[0] == 1 && data[8] == 1 }
     }
 }
 
 test "when an epoch has begun the chain pays rewards, and the history of all stakes has one more in front" {
     let rewards = Vec.zeroed_u8(81)
     rewards.put_u64_le(72, 7)
-    let paying = other_epoch(REWARDS, rewards)
-    assert paying.len() == 81 && paying[80] == 1 && std.bytes.load_u64_le(paying, 72) != 7 && other_epoch(REWARDS, paying).view_of().eq(rewards)
+    let paying = other_epoch(REWARDS, rewards, false)
+    assert paying.len() == 81 && paying[80] == 1 && std.bytes.load_u64_le(paying, 72) != 7 && other_epoch(REWARDS, paying, false).view_of().eq(rewards)
+    // If we know whether it pays, only the rest of it is in doubt.
+    let known = other_epoch(REWARDS, rewards, true)
+    assert known[80] == 0 && known.view_of()[0..80].eq(paying.view_of()[0..80])
     // Room for three epochs, and two of them are there.
     let history = Vec.zeroed_u8(8 + 3 * 32)
     history.put_u64_le(0, 2)
     for i in 0u64..8 { history.put_u64_le(8 + i * 8, 900 + i) }
-    let more = other_epoch(STAKE_HISTORY, history)
-    assert more.len() == history.len() && std.bytes.load_u64_le(more, 0) == 3 && std.bytes.load_u64_le(more, 8) == 901 && more.view_of()[16..40].eq(history.view_of()[16..40])
+    let more = other_epoch(STAKE_HISTORY, history, true)
+    assert more.len() == history.len() && std.bytes.load_u64_le(more, 0) == 3 && std.bytes.load_u64_le(more, 8) == 901
+    // Nobody knows how much was at stake in it.
+    for at in [16u64, 24, 32] { assert std.bytes.load_u64_le(more, at) != std.bytes.load_u64_le(history, at) }
     assert more.view_of()[40..104].eq(history.view_of()[8..72])
     // The oldest one goes when there is no more room.
-    let full = other_epoch(STAKE_HISTORY, more)
+    let full = other_epoch(STAKE_HISTORY, more, true)
     assert full.len() == history.len() && std.bytes.load_u64_le(full, 0) == 3 && std.bytes.load_u64_le(full, 8) == 902 && full.view_of()[72..104].eq(history.view_of()[8..40])
-    assert other_epoch(STAKE_HISTORY, b"").len() == 0
+    assert other_epoch(STAKE_HISTORY, b"", true).len() == 0
 }
 
 test "an engine that starts while the chain is still paying takes none of it for certain, and a second run from behind it does" {
     let f = Fake.new(4_070, [(who(1), 500 * SOL), (who(2), 20 * SOL)])
     staked(mut f, 1)
+    f.others.put(REWARDS, paying(508, true, 1))
     let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
     l.fill.heard = 0
     names_stake(mut f, 1)
     l.receive(f.shut())
     f.serves(mut l, false)
-    assert l.fill.at == 4_071 && l.bank.store.knows(who(60)) && sure_of_stakes(l) == 0 && l.bank.store.sure(who(1)) == false
+    // What was at stake in the last epoch it knows.
+    assert l.fill.at == 4_071 && l.bank.store.knows(who(60)) && sure_of_stakes(l) == 1 && l.bank.store.sure(STAKE_HISTORY)
     assert l.bank.store.only_stake(l.bank.store.place(who(60))) && l.bank.store.vague(who(60))
     staked(mut f, 2)
     for _ in 4_072..=4_064 + EPOCH_PAYS { l.receive(f.shut()) }
@@ -153,11 +173,11 @@ test "an engine that starts while the chain is still paying takes none of it for
     let second = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([8; 16]), 1)?
     second.receive(frame)
     f.serves(mut second, false)
-    assert sure_of_stakes(l) == 0 && sure_of_stakes(second) == 3
+    assert sure_of_stakes(l) == 1 && sure_of_stakes(second) == 3
     let .Some(hand) = second.hand_over() else { assert false; return }
     l.take_over(mut hand)
     let rewards: [u8] = l.bank.store.sysvar(REWARDS) ?? b""
-    assert sure_of_stakes(l) == 3 && l.bank.store.balance(who(60)) == 2 * SOL && rewards.len() == 81 && rewards[0] == 2
+    assert sure_of_stakes(l) == 3 && l.bank.store.balance(who(60)) == 2 * SOL && rewards.len() == 81 && rewards[72] == 2
 }
 
 test "nobody knows how much whoever collects the rewards of a validator has when an epoch has begun" {
@@ -187,6 +207,156 @@ test "nobody knows how much whoever collects the rewards of a validator has when
     l.receive(f.shut())
     f.serves(mut l, true)
     for one in [who(2), who(7), who(4)] { assert l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(4_066, one) }
+}
+
+test "the chain pays in as many blocks as its account says, from the first one of the epoch on" {
+    // The last time: the first block of the epoch was the one of height 465,726,884, and the account said that the stakes get theirs from the next one on, in
+    // 508 blocks. Whoever makes a block looks before its first transaction whether the last of them has come, and writes it down then.
+    let (first, begins, parts) = (465_726_884u64, 465_726_885u64, 508u64)
+    let p = Paying { start: 487_728_000, parts }
+    assert p.on() is .None
+    for height in first..first + 600 {
+        p.blocks += 1
+        assert p.on() == .Some(height + 1 < begins + parts)
+    }
+    // Before the account has told in how many, it is about as many as the time before that.
+    let early = Paying { start: 487_728_000, blocks: 445, least: 508 - 508 / 8 }
+    assert early.on() == .Some(true)
+    early.blocks += 1
+    assert early.on() is .None
+}
+
+/// A stake program that only does what the real one does first: it asks whether the chain is paying, and refuses if it is. Nobody names what it asks for.
+priv fn refuses(mut f: Fake) {
+    let ask = word(0x85, 0, 0, 0, syscall("sol_get_epoch_rewards_sysvar").to_i64())
+    let elf = trace_build_v3_elf([word(0xbf, 1, 10, 0, 0), word(0x07, 1, 0, 0, -96), ask, word(0x71, 0, 10, -16, 0), LEAVE])
+    f.others.put(STAKE, Account { owner: SECOND_LOADER, lamports: SOL, data: move elf, executable: true })
+}
+
+/// Somebody has the stake program look at an account, and sends a SOL to wallet `to` in the same transaction. `on`: the chain is paying, so it fails.
+priv fn stakes(mut f: Fake, to: Key, mark: u8, on: bool) {
+    f.open.push(spec_t_tx_with_sig(who(1), [Step { program: STAKE, accounts: [(who(60), false, false)], data: [] }, sending(who(1), to, SOL)], who(99), mark))
+    f.costs(who(1), 0)
+    if on { return }
+    f.moves(who(1), 0, SOL)
+    f.moves(to, SOL, 0)
+}
+
+test "what the stake program does while the chain is paying is certain, and so is the block in which it works again" {
+    let f = Fake.new(4_061, [(who(1), 5_000 * SOL), (who(2), 20 * SOL)])
+    staked(mut f, 1)
+    refuses(mut f)
+    f.others.put(REWARDS, paying(508, false, 7))
+    let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    l.fill.heard = 0
+    stakes(mut f, who(2), 1, false)
+    l.receive(f.shut())
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 4_063 && l.fill.fine == 1 && l.fill.tried == 0 && l.bank.store.paying.start == 0
+    // From the first block of the epoch on it refuses, though the server still says what was before that. It has not told yet in how many blocks.
+    for slot in 4_064u64..4_300 {
+        if slot % 20 == 4 { stakes(mut f, who(2), (slot % 200).to_u8(), true) }
+        l.receive(f.shut())
+    }
+    f.serves(mut l, true)
+    assert l.fill.at == 4_299 && l.fill.failed == 12 && l.fill.fine == 1 && l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
+    assert l.bank.store.paying.blocks == 236 && l.bank.store.paying.parts == 0 && !l.bank.store.sure(REWARDS)
+    // This time it takes three more. The history of all stakes is what it will be until the next epoch, but nobody has paid everybody yet.
+    staked(mut f, 2)
+    refuses(mut f)
+    f.others.put(REWARDS, paying(511, true, 9))
+    f.at = 4_299
+    for slot in 4_300u64..=4_574 {
+        if slot > 4_572 { stakes(mut f, who(2), (slot - 4_400).to_u8(), true) }
+        if slot == 4_300 { f.sends(who(1), who(3), SOL, 190, false) }
+        l.receive(f.shut())
+        if slot == 4_300 { f.serves(mut l, true) }
+    }
+    f.serves(mut l, true)
+    assert l.fill.at == 4_574 && l.fill.failed == 14 && l.fill.fine == 2 && l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
+    assert l.bank.store.paying.parts == 511 && l.bank.store.paying.blocks == 511 && l.bank.store.paying.over == 0
+    assert l.bank.store.sure(STAKE_HISTORY) && !l.bank.store.sure(REWARDS) && l.bank.store.only_stake(l.bank.store.place(who(60)))
+    // In the block that pays the last part it works again.
+    stakes(mut f, who(2), 180, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 4_575 && l.fill.fine == 3 && l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0 && l.bank.store.paying.over == 4_575
+    assert l.bank.store.sure(who(1)) && l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == f.has(4_575, who(2)) && noted(l, "everything is paid before slot 4575, it took 511 blocks") == 1
+    // And what the server says of the end of that block is the last word about whoever was paid.
+    staked(mut f, 3)
+    refuses(mut f)
+    f.others.put(REWARDS, paying(511, false, 11))
+    f.at = 4_575
+    f.sends(who(1), who(4), SOL, 181, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 4_576 && sure_of_stakes(l) == 3 && l.bank.store.balance(who(60)) == 3 * SOL
+    let rewards: [u8] = l.bank.store.sysvar(REWARDS) ?? b""
+    assert rewards.len() == 81 && rewards[72] == 11 && rewards[80] == 0
+}
+
+/// The chain's own history of slots, up to `last`: `none` of them had no block.
+priv fn slots_up_to(last: u64, none: [u64]) -> Account {
+    let data = Vec.zeroed_u8(SLOT_HISTORY_BYTES)
+    data[0] = 1
+    data.put_u64_le(1, SLOT_HISTORY_WORDS)
+    data.put_u64_le(SLOT_HISTORY_LEN_OFFSET, SLOT_HISTORY_MAX_ENTRIES)
+    for slot in 4_000..=last { if !(for one in none { if one == slot { break true } } else { false }) { let _ = slot_history_add(mut data, slot) } }
+    Account { owner: SYSVAR, lamports: SOL, data: move data, executable: false }
+}
+
+test "an engine that starts while the chain is paying counts the blocks before it in the chain's history of slots" {
+    // Up to the snapshot the epoch has 230 blocks. In seven slots there was none.
+    for told in [true, false] {
+        let f = Fake.new(4_300, [(who(1), 500 * SOL), (who(2), 20 * SOL)])
+        staked(mut f, 1)
+        refuses(mut f)
+        f.others.put(REWARDS, paying(232, true, 7))
+        if told { f.others.put(SLOT_HISTORY, slots_up_to(4_300, [4_063, 4_065, 4_070, 4_071, 4_072, 4_100, 4_200, 4_299])) }
+        let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+        l.fill.heard = 0
+        for mark in 1u8..=4 {
+            stakes(mut f, who(2), mark, mark <= 2)
+            l.receive(f.shut())
+        }
+        f.serves(mut l, false)
+        assert l.fill.at == 4_304 && !l.bank.store.knows(SLOT_HISTORY) && l.bank.store.sure(STAKE_HISTORY) && !l.bank.store.sure(REWARDS)
+        assert l.bank.store.only_stake(l.bank.store.place(who(60)))
+        if !told { assert l.fill.fine + l.fill.failed == 0 && l.bank.store.paying.blocks == 0 && !l.bank.store.sure(who(1)); continue }
+        assert l.fill.failed == 2 && l.fill.fine == 2 && l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
+        assert l.bank.store.paying.over == 4_303 && l.bank.store.sure(who(1)) && l.bank.store.balance(who(2)) == f.has(4_304, who(2))
+    }
+}
+
+test "an engine that starts when everybody has been paid is certain of it, and so is the one that it hands its accounts to" {
+    let f = Fake.new(4_061, [(who(1), 500 * SOL), (who(2), 20 * SOL)])
+    staked(mut f, 1)
+    refuses(mut f)
+    f.others.put(REWARDS, paying(5, false, 7))
+    let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    l.fill.heard = 0
+    names_stake(mut f, 1)
+    l.receive(f.shut())
+    for _ in 4_063u64..=4_072 { l.receive(f.shut()) }
+    f.serves(mut l, false)
+    // It has seen the beginning, and nobody has told it how long it takes this time.
+    assert l.fill.at == 4_072 && sure_of_stakes(l) == 0 && l.bank.store.paying.blocks == 9 && l.bank.store.paying.on() is .None
+    staked(mut f, 2)
+    refuses(mut f)
+    f.others.put(REWARDS, paying(6, false, 9))
+    f.at = 4_072
+    names_stake(mut f, 2)
+    let frame = f.shut()
+    l.receive(frame)
+    f.serves(mut l, false)
+    let second = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    second.receive(frame)
+    f.serves(mut second, false)
+    assert second.fill.at == 4_073 && second.fill.base == 4_072 && sure_of_stakes(second) == 3 && second.bank.store.paying.over == 4_072
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    l.take_over(mut hand)
+    assert sure_of_stakes(l) == 3 && l.bank.store.balance(who(60)) == 2 * SOL && l.bank.store.paying.over == 4_072 && l.bank.store.paying.parts == 6
 }
 
 test "a program that asks how the paying goes on is in doubt as long as nobody knows" {
