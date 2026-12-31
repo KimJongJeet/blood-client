@@ -36,6 +36,9 @@ test "a coin looks as if nobody had ever told the trades that failed on the chai
     for course in 0..60 {
         let (a, mint, place) = one_coin()
         let (b, _, _) = one_coin()
+        // Whoever buys first counts as early.
+        a.market.coins[place].slot = a.market.slot
+        b.market.coins[place].slot = a.market.slot
         let false_ones: Vec<u8> = []
         let many = 3 + drawn(mut seed, 40)
         for n in 0..many {
@@ -76,6 +79,19 @@ test "a coin looks as if nobody had ever told the trades that failed on the chai
             assert alike(w.paid, v.paid) && alike(w.got, v.got) && alike(w.coins_bought, v.coins_bought) && alike(w.coins_sold, v.coins_sold)
         }
     }
+}
+
+test "what a coin cost before a false trade is in its candles as well, if the list of trades does not reach back so far" {
+    let (l, mint, place) = one_coin()
+    let before = l.market.coins[place].price
+    l.market.now += 40
+    l.market.note(place, CoinDeal {
+        at: l.market.now, slot: l.market.slot, buy: true, who: .Some(who(30)), money: SOL, coins: 9_000_000, inside: 60 * SOL, imagined: 0,
+        coins_inside: 600_000_000_000_000, seal: [150; 64], origin: ORIGIN_EMPTY,
+    })
+    assert l.market.coins[place].price > 1.5 * before && l.market.coins[place].trades.len() == 2
+    let _ = taken(mut l.market.coins[place].trades, 0)
+    assert l.market.unsay(mint, [150; 64], 0) == 1 && l.market.coins[place].price.to_f32() == before.to_f32()
 }
 
 /// Wallet 1 buys coins of `who(50)` in the pool of `met_in_pool` for a SOL. Wallet 2 pays for it. The signature is made of this mark.
@@ -149,6 +165,8 @@ test "a trade that went through here in doubt is taken back when the chain says 
     assert went && !failed
     let .Some(shown) = l.market.explorer.get_tx([151; 64]) else { assert false; return }
     assert !shown.ok && shown.usd == 0.0 && shown.tokens == 0.0 && shown.kind == EXP_KIND_OTHER
+    // The two others are asked about again with the next snapshot, not before.
+    assert l.fill.open.len() == 1 && l.fill.open[0].after == 104 && l.fill.open[0].txs.len() == 2
     let page = l.fill.text(0)
     assert page.contains("\"openTxs\":2,\"openTrue\":1,\"openFalse\":1,\"takenBack\":1,\"openNever\":0")
     // The next snapshot tells about the others.
