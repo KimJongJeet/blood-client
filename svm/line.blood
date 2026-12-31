@@ -905,11 +905,13 @@ pub fn Live.replay_recent(mut l: Live, since_slot: u64, keys: [Key]) {
 }
 
 /// Whether every instruction in `t` invokes only the Solana Vote program. One without any instruction is no vote: it runs, and pays the tip in its terms.
-priv fn is_vote_only(t: Transaction, keys: [Key]) -> bool {
+priv fn is_vote_only(t: Transaction, raw: [u8], keys: [Key]) -> bool {
     if t.orders.len() == 0 { return false }
     for order in t.orders {
         if order.program >= keys.len() { return false }
         if keys[order.program] != VOTE { return false }
+        // That much of the program runs here (`Run.take_out`).
+        if takes_out(raw[order.data..order.data + order.length]) { return false }
     }
     true
 }
@@ -1059,7 +1061,7 @@ priv fn Live.finish_full_replay_txs(
             if !want_venue && l.cares_venue(one) { want_venue = true }
             if want_coin && want_venue { break }
         }
-        if !is_vote_only(t, keys) { l.market.landed(t, raw, keys, seal, o.fee, o.tips, want_coin || want_venue) }
+        if !is_vote_only(t, raw, keys) { l.market.landed(t, raw, keys, seal, o.fee, o.tips, want_coin || want_venue) }
         if want_coin || want_venue || o.events.len() > 0 || o.holdings.len() > 0 {
             let made_before = l.market.made
             let trades_before = l.market.trades
@@ -1105,7 +1107,7 @@ priv fn Live.observe_full_replay_txs(
         if read_transaction(raw) is .Some(t) {
             if t.keys.len() > 0 {
                 l.market.price_sol(t.keys[0], raw)
-                if !is_vote_only(t, keys) && ring_slot.bytes + raw.len() <= l.scale.replay_max_bytes {
+                if !is_vote_only(t, raw, keys) && ring_slot.bytes + raw.len() <= l.scale.replay_max_bytes {
                     ring_slot.bytes += raw.len()
                     ring_slot.txs.push(raw.to_vec())
                 }
@@ -1416,7 +1418,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
         }
     }
     if blind { l.count.dark += 1 }
-    if !is_vote_only(t, keys) && ring_slot.bytes + raw.len() <= l.scale.replay_max_bytes {
+    if !is_vote_only(t, raw, keys) && ring_slot.bytes + raw.len() <= l.scale.replay_max_bytes {
         ring_slot.bytes += raw.len()
         ring_slot.txs.push(raw.to_vec())
     }

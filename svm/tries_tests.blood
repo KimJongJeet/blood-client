@@ -419,6 +419,45 @@ test "a validator may have the tips of his blocks paid into the account that he 
     }
 }
 
+test "a validator who takes out what his account has got leaves nobody in doubt, neither there nor among those who give it their tips" {
+    // It gives half of what is in account 20 to the validator's account, as the tip program does when somebody else begins to make blocks.
+    let gives = [
+        word(0x79, 6, 1, 80, 0), word(0xbf, 7, 6, 0, 0), word(0x77, 7, 0, 0, 1), word(0x1f, 6, 7, 0, 0), word(0x7b, 1, 6, 80, 0),
+        word(0x79, 8, 1, 10_416, 0), word(0x0f, 8, 7, 0, 0), word(0x7b, 1, 8, 10_416, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
+    ]
+    // Some of it, the same by somebody who may not, more than there is, so much that the rest does not pay for the account, and all of it. Whether he may do
+    // the last one hangs on his votes, and nobody follows those.
+    let all = 10 * SOL
+    let cases = [(4 * SOL, true, true, true), (4 * SOL, false, false, true), (all + 1, true, false, true), (all - 1_000, true, false, true), (all, true, false, false)]
+    for (lamports, his, goes, known) in cases {
+        let f = Fake.new(100, [(who(1), 50 * SOL), (who(3), 30 * SOL), (who(4), SOL), (who(8), SOL)])
+        f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(gives), executable: true })
+        let data = voting(who(9)).data
+        let taker = if his { who(8) } else { who(1) }
+        for i in 0..32 { data[36 + i] = taker.bytes[i] }
+        f.others.put(who(71), Account { owner: VOTE, lamports: all, data: move data, executable: false })
+        f.others.put(who(20), of_program(who(70), 10 * SOL, 0))
+        let l = fake_live()?
+        let order: Vec<u8> = [3, 0, 0, 0]
+        order.push_u64_le(lamports)
+        f.open.push(spec_t_tx_with_sig(who(8), [Step { program: VOTE, accounts: [(who(71), false, true), (who(4), false, true), (who(8), true, false)], data: move order }], who(99), 1))
+        f.costs(who(8), 0)
+        if goes { f.moves(who(4), lamports, 0) }
+        f.calls(who(20), who(71), 2)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        let place = l.bank.store.place(who(71))
+        assert l.fill.at == 101 && l.bank.store.balance(who(8)) == f.has(101, who(8))
+        if !known { assert !l.bank.store.sure(who(20)) && l.fill.unknown == 1; continue }
+        assert l.bank.store.only_votes(place) && !l.bank.store.kept[place].vague && l.fill.unknown + l.fill.hung + l.fill.shaky + l.fill.shaky_failed == 0
+        for one in [who(3), who(4), who(8), who(20)] { assert l.bank.store.sure(one) }
+        assert l.bank.store.balance(who(4)) == f.has(101, who(4)) && l.bank.store.balance(who(71)) == all + 5 * SOL - (if goes { lamports } else { 0 })
+        // A second run is as sure as the first one.
+        let .Some(hand) = f.over_again()? else { assert false; return }
+        assert hand.at == 101 && hand.store.sure(who(4)) && hand.store.sure(who(20)) && hand.store.balance(who(4)) == f.has(101, who(4))
+    }
+}
+
 test "of a vote account that was read late only the votes are in doubt, unless somebody has done more than to vote since" {
     for votes in [true, false] {
         let (f, l) = with_voter([word(0xb7, 0, 0, 0, 0), LEAVE])?

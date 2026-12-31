@@ -10,6 +10,9 @@ priv const SEED_MISMATCH: Wrong = custom(5)
 priv const NO_BLOCKHASHES: Wrong = custom(6)
 priv const NONCE_FRESH: Wrong = custom(7)
 
+/// What an instruction of the vote program costs.
+priv const VOTE_UNITS: u64 = 2100
+
 /// The most bytes of an instruction it reads.
 priv const PACKET: u64 = 1232
 
@@ -31,12 +34,48 @@ pub fn Run.native(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wr
         return
     }
     if frame.id == ZK_PROOFS { r.zk_proofs(frame, data)?; return }
-    // Nobody trades with the legacy loaders or the vote program.
+    if frame.id == VOTE && takes_out(data) {
+        if r.left < VOTE_UNITS { r.left = 0; fail NO_UNITS }
+        r.left -= VOTE_UNITS
+        r.take_out(store, frame, std.bytes.load_u64_le(data, 4))?
+        return
+    }
+    // Nobody trades with the legacy loaders or with the rest of the vote program.
     r.doubt = true
     let cost: u64 = if frame.id == SECOND_LOADER { 570 } else if frame.id == FIRST_LOADER { 1140 } else { 2100 }
     if r.left < cost { r.left = 0; fail NO_UNITS }
     r.left -= cost
     fail UNSUPPORTED_PROGRAM
+}
+
+/// Whether that is the instruction of the vote program with which a validator takes lamports out of the account that he votes with.
+fn takes_out(data: [u8]) -> bool { data.len() >= 12 && std.bytes.load_u32_le(data, 0) == 3 }
+
+/// Gives `lamports` of a vote account to the second account. After every epoch hundreds of validators do that, many of them have the tips of their blocks paid
+/// into the same account, and whoever else names a tip account would be in doubt with it. It looks at nothing that votes change, but for one case: whether
+/// somebody may take out everything hangs on when the account voted last. That one stays as unknown as the rest of the program.
+priv fn Run.take_out(mut r: Run, store: Store, frame: Frame, lamports: u64) fails { Wrong } {
+    need(frame, 1)?
+    let role = frame.roles[0]
+    if r.held[role.index].owner != VOTE { fail INVALID_OWNER }
+    need(frame, 2)?
+    let size = r.held[role.index].data.len()
+    let kind: u32 = if size < 144 { 0 } else { std.bytes.load_u32_le(r.held[role.index].data, 0) }
+    if kind < 1 || kind > 3 { r.doubt = true; fail UNSUPPORTED_PROGRAM }
+    if !r.signs(frame, key_at(r.held[role.index].data, 36)) { fail MISSING_SIGNATURE }
+    let have = r.held[role.index].lamports
+    if lamports > have { fail INSUFFICIENT_FUNDS }
+    if lamports == have { r.doubt = true; fail UNSUPPORTED_PROGRAM }
+    // What is set aside for those who have delegated to him stays in there. Only the youngest kind of the account knows such a thing.
+    let aside: u64 = if kind == 3 { std.bytes.load_u64_le(r.held[role.index].data, 136) } else { 0 }
+    let least = store.rent_sysvar().minimum_balance(size)
+    if aside > std.u64.MAX - least { fail OVERFLOW }
+    if have - lamports < least + aside { fail INSUFFICIENT_FUNDS }
+    r.set_lamports(VOTE, role, have - lamports)?
+    let to = frame.roles[1]
+    let had = r.held[to.index].lamports
+    if lamports > std.u64.MAX - had { fail OVERFLOW }
+    r.set_lamports(VOTE, to, had + lamports)?
 }
 
 /// An instruction of the system program, field by field.

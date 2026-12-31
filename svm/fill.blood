@@ -765,7 +765,7 @@ priv fn Live.read_parcel(mut l: Live, i: u64, mut list: Vec<Key>) {
         let .Some((from, to)) = next_tx(frame, mut at) else { break }
         let raw: [u8] = frame.view_of()[from..to]
         let .Some(t) = read_transaction(raw) else { continue }
-        if is_vote_only(t, t.keys) {
+        if is_vote_only(t, raw, t.keys) {
             // It is not run, but somebody pays for it.
             if read > 0 && t.keys.len() > 0 { wait = std.num.max(wait, l.want(t.keys[0], mut list)) }
             continue
@@ -1401,7 +1401,7 @@ priv fn Live.weighs(mut l: Live, a: Apart) -> bool {
 
 /// A transaction, while every one of them runs here.
 fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], blind: bool, mut acc: ExpBlockAcc, mut stats: BlockExecStats) {
-    if is_vote_only(t, keys) {
+    if is_vote_only(t, raw, keys) {
         stats.unknown += 1
         let fee = t.signers * SIGNATURE_FEE
         l.earn(fee, 0, l.bank.store.balance(keys[0]) >= fee)
