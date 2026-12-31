@@ -1,15 +1,17 @@
 //! `getSignatureStatuses` and `getSignaturesForAddress`: which transactions are on the chain, and how they
 //! ended.
 //!
-//! That a transaction is in a block is known at once, how it ended about a minute later. Until then its status
-//! is null, like that of one which has not landed. Every client waits on after that, while an error ends the
-//! wait of most. None of them gives the transaction up before its time is over, and the answers about that wait
-//! for the results as well (`chain.rs`).
+//! That a transaction is in a block is known at once, how it ended one to three minutes later, when two others
+//! have told the same. On Solana `processed` says less than that: the node has run the transaction itself. So this
+//! is its status as soon as our own engine has run the block, a second behind it, with the result that the engine
+//! has seen. If the engine is not sure, the status stays null until the two others have spoken, like that of one
+//! which has not landed. Every client waits on after that, while an error ends the wait of most. None of them gives
+//! the transaction up before its time is over, and the answers about that wait for the results as well (`chain.rs`).
 //!
 //! Some results never come, for one because the block is from a time when nobody asked for them. Null would
 //! then stand until the time is over, and who believes that such a transaction has not landed pays twice. So a
-//! call that comes to one of these is refused, and told which ones they are. With `includeUnverified` it gets
-//! every transaction that is in a block, without `err` where that is unknown.
+//! call that comes to one of these is refused, and told which ones they are, unless the engine has its word. With
+//! `includeUnverified` it gets every transaction that is in a block, without `err` where that is unknown.
 //!
 //! A list leaves out the newest blocks, whose results are still on their way. Else there would be none for an
 //! address that is in every block. It also leaves out a transaction whose result nobody will tell any more, for
@@ -24,7 +26,7 @@ use super::{
     encode_signature, err_option_to_json, param_arr_get, validate_optional_config_arg,
     CommitmentLevel, DispatchOutcome, RpcEngine, RPC_API_VERSION,
 };
-use crate::db::StateDb;
+use crate::db::{StateDb, TxStatus};
 use crate::types::{decode_pubkey, decode_signature, StoredTx};
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -112,26 +114,26 @@ pub(super) fn on_chain(db: &StateDb, signature: &[u8; 64]) -> Result<Option<Stor
     }
 }
 
-fn status_of(db: &StateDb, tx: &StoredTx, finalized: u64) -> Result<Value> {
-    // Null stands for more than Solana counts.
-    let confirmations = if tx.slot <= finalized {
-        None
-    } else {
-        Some(db.chain_blocks(tx.slot + 1, u64::MAX, MAX_CONFIRMATIONS)?.len())
-    };
-    let mut status = json!({
-        "slot": tx.slot,
-        "confirmations": confirmations,
-        "confirmationStatus": confirmation_status(tx.slot, finalized),
-    });
-    if tx.exec_verified {
-        let err = err_option_to_json(tx.err.clone());
-        status["status"] = if err.is_null() { json!({ "Ok": null }) } else { json!({ "Err": err }) };
-        status["err"] = err;
-    } else {
-        status["execVerified"] = json!(false);
+/// A status with how the transaction ended, or without that if nobody knows it.
+fn status_of(slot: u64, confirmations: Option<usize>, confirmed: &str, ending: Option<Option<String>>) -> Value {
+    let mut status = json!({ "slot": slot, "confirmations": confirmations, "confirmationStatus": confirmed });
+    match ending {
+        Some(err) => {
+            let err = err_option_to_json(err);
+            status["status"] = if err.is_null() { json!({ "Ok": null }) } else { json!({ "Err": err }) };
+            status["err"] = err;
+        }
+        None => status["execVerified"] = json!(false),
     }
-    Ok(status)
+    status
+}
+
+/// How many blocks are on top of this one, as Solana counts them: null stands for more than it counts.
+fn confirmations(db: &StateDb, slot: u64, finalized: u64) -> Result<Option<usize>> {
+    if slot <= finalized {
+        return Ok(None);
+    }
+    Ok(Some(db.chain_blocks(slot + 1, u64::MAX, MAX_CONFIRMATIONS)?.len()))
 }
 
 impl RpcEngine {
@@ -160,22 +162,38 @@ impl RpcEngine {
             let settled = db.settled_slot()?;
             let mut open = Open::default();
             let mut statuses = Vec::with_capacity(signatures.len());
-            for signature in &signatures {
-                let tx = on_chain(db, signature)?;
-                let Some(tx) = tx.filter(|tx| tx.exec_verified || include || tx.slot <= settled) else {
+            let mut may_change = false;
+            for (signature, tx) in signatures.iter().zip(db.statuses(&signatures)?) {
+                let block = tx.as_ref().map(|tx| db.chain_block(tx.slot)).transpose()?.flatten();
+                let Some((tx, block)) = tx.zip(block) else {
+                    may_change |= !include;
                     statuses.push(Value::Null);
                     continue;
                 };
-                if !tx.exec_verified {
-                    open.add(signature, tx.slot);
+                let TxStatus { slot, place, verified, err } = tx;
+                if !verified && !include {
+                    may_change = true;
+                    if let Some(err) = db.first_word(&block, place) {
+                        statuses.push(status_of(slot, Some(0), "processed", Some(err)));
+                        continue;
+                    }
+                    if slot > settled {
+                        statuses.push(Value::Null);
+                        continue;
+                    }
                 }
-                statuses.push(status_of(db, &tx, finalized)?);
+                if !verified {
+                    open.add(signature, slot);
+                }
+                let confirmations = confirmations(db, slot, finalized)?;
+                let confirmed = confirmation_status(slot, finalized);
+                statuses.push(status_of(slot, confirmations, confirmed, verified.then_some(err)));
             }
             open.refuse_unless(include)?;
             // Null says that the transaction has not landed by this slot. web3.js asks again while the slot is
-            // below the one where it saw the nonce of the transaction used.
-            let is_open = !include && statuses.contains(&Value::Null);
-            let slot = if is_open { settled } else { db.indexed_slot() };
+            // below the one where it saw the nonce of the transaction used, and takes one that is only processed
+            // by then for lost.
+            let slot = if may_change { settled } else { db.indexed_slot() };
             Ok(json!({
                 "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
                 "value": statuses,
@@ -287,6 +305,9 @@ impl RpcEngine {
 mod tests {
     use super::super::chain::tests::{build_engine, call, hash};
     use super::*;
+    use crate::db::effects::tests::{effect, frame};
+    use crate::db::effects::Effect;
+    use crate::db::JustRun;
     use crate::types::{encode_pubkey, StoredBlock, MEMO_V2_PROGRAM_ID};
 
     const SLOT: u64 = 487_790_400;
@@ -333,6 +354,18 @@ mod tests {
             signatures: txs.iter().map(|tx| encode_signature(&tx.signature)).collect(),
         };
         db.put_block_and_txs(&block, txs).unwrap();
+    }
+
+    /// Our engine has run a block, and says this of its transactions.
+    fn run(db: &StateDb, slot: u64, said: &[(&StoredTx, Effect<'_>)]) {
+        let said: Vec<_> = said.iter().map(|(tx, effect)| (tx.signature, effect.clone())).collect();
+        let blockhash = decode_pubkey(&hash(slot)).unwrap();
+        db.hear(&JustRun::new(slot, frame(2, [slot, slot - 1], blockhash, &said))).unwrap().unwrap();
+    }
+
+    /// What a transaction does that pays its fee and nothing else.
+    fn pays(err: Option<&'static str>) -> Effect<'static> {
+        Effect { err, ..effect(&[1_000_000, 1], &[(0, 995_000)]) }
     }
 
     fn names(txs: &[&StoredTx]) -> Vec<String> {
@@ -388,6 +421,80 @@ mod tests {
             let refused = call(&engine, "getSignatureStatuses", wrong).await;
             assert_eq!(refused["error"]["code"], -32602, "{refused}");
         }
+    }
+
+    /// Before, whoever asked heard nothing until two others had told the result.
+    #[tokio::test]
+    async fn a_status_is_processed_as_soon_as_our_own_engine_has_run_the_block() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let failed = r#"{"InstructionError":[0,{"Custom":1}]}"#;
+        let [fine, bad, unsure, untold] = [0, 1, 2, 3].map(|index| tx(SLOT + 1, index, None, None));
+        put(&db, SLOT, SLOT - 1, &[]);
+        put(&db, SLOT + 1, SLOT, &[fine.clone(), bad.clone(), unsure.clone(), untold.clone()]);
+        put(&db, SLOT + 2, SLOT + 1, &[]);
+        let ask = |txs: &[&StoredTx], config: Value| {
+            call(&engine, "getSignatureStatuses", json!([names(txs), config]))
+        };
+        let all = [&fine, &bad, &unsure, &untold];
+        assert_eq!(ask(&all, json!({})).await["result"]["value"], json!([null, null, null, null]));
+
+        // What it says of the third one cannot be true.
+        let wrong = effect(&[1_000_000, 1], &[(0, 994_000)]);
+        run(&db, SLOT + 1, &[(&fine, pays(None)), (&bad, pays(Some(failed))), (&unsure, wrong)]);
+        let err = json!({ "InstructionError": [0, { "Custom": 1 }] });
+        let status = |err: &Value, status: Value| {
+            json!({
+                "slot": SLOT + 1,
+                "confirmations": 0,
+                "confirmationStatus": "processed",
+                "err": err,
+                "status": status,
+            })
+        };
+        let went_well = status(&Value::Null, json!({ "Ok": null }));
+        let processed = json!([went_well, status(&err, json!({ "Err": err })), null, null]);
+        let told = ask(&all, json!({ "searchTransactionHistory": true })).await;
+        assert_eq!(told["result"]["value"], processed);
+        // By the slot of an answer everything in it is certain. web3.js takes one that is not confirmed by the slot
+        // where its nonce was used for lost.
+        assert_eq!(told["result"]["context"]["slot"], SLOT);
+        assert_eq!(ask(&[&fine], json!({})).await["result"]["context"]["slot"], SLOT);
+        let with = &ask(&[&fine], json!({ "includeUnverified": true })).await["result"]["value"][0];
+        assert_eq!((&with["execVerified"], with.get("err")), (&json!(false), None));
+
+        // Only the two others can make more of it, no matter how old it is.
+        for slot in SLOT + 3..SLOT + 50 {
+            put(&db, slot, slot - 1, &[]);
+        }
+        engine.set_votor_finalized_slot(SLOT + 40);
+        assert_eq!(ask(&all, json!({})).await["result"]["value"], processed);
+        db.update_tx_verified_status(&fine.signature, None).unwrap();
+        db.update_tx_verified_status(&bad.signature, Some(failed.to_string())).unwrap();
+        let told = ask(&[&fine, &bad], json!({})).await;
+        assert_eq!(told["result"]["context"]["slot"], SLOT + 49);
+        for (n, err) in [Value::Null, err].into_iter().enumerate() {
+            let status = &told["result"]["value"][n];
+            assert_eq!((&status["confirmationStatus"], &status["err"]), (&json!("finalized"), &err));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_processed_transaction_has_not_landed_if_the_chain_leaves_its_block() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let (dropped, kept) = (tx(SLOT + 1, 0, None, None), tx(SLOT + 2, 0, None, None));
+        put(&db, SLOT, SLOT - 1, &[]);
+        put(&db, SLOT + 1, SLOT, &[dropped.clone()]);
+        run(&db, SLOT + 1, &[(&dropped, pays(None))]);
+        let ask = || async {
+            let both = json!([names(&[&dropped, &kept])]);
+            let value = call(&engine, "getSignatureStatuses", both).await["result"]["value"].clone();
+            [0, 1].map(|n| value[n]["confirmationStatus"].clone())
+        };
+        assert_eq!(ask().await, [json!("processed"), Value::Null]);
+        // The chain goes on from the block below.
+        put(&db, SLOT + 2, SLOT, &[kept.clone()]);
+        run(&db, SLOT + 2, &[(&kept, pays(None))]);
+        assert_eq!(ask().await, [Value::Null, json!("processed")]);
     }
 
     #[tokio::test]
@@ -508,6 +615,10 @@ mod tests {
             refused["error"]["data"]["unverifiedSignatures"],
             json!([{ "signature": encode_signature(&open.signature), "slot": SLOT + 1 }])
         );
+        // The word of the engine is better than none.
+        run(&db, SLOT + 1, &[(&open, pays(None))]);
+        let told = ask(&[&known, &open], json!({})).await;
+        assert_eq!(told["result"]["value"][1]["confirmationStatus"], "processed");
         db.update_tx_verified_status(&open.signature, None).unwrap();
         let told = ask(&[&known, &open], json!({})).await;
         assert_eq!(told["result"]["value"][1]["status"], json!({ "Ok": null }));

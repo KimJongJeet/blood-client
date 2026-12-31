@@ -588,12 +588,50 @@ async fn whoever_wants_processed_hears_at_once_what_the_engine_is_sure_of() {
 }
 
 #[tokio::test]
+async fn the_word_of_the_engine_only_goes_out_while_somebody_wants_it() {
+    let node = Node::start().await;
+    let statuses = |commitment| SubscribeRequest {
+        transactions_status: named([("all", SubscribeRequestFilterTransactions::default())]),
+        commitment: Some(commitment),
+        ..Default::default()
+    };
+    let (client, _inbox) = node.hub.register_client().unwrap();
+    let logs = |filter, commitment| node.hub.subscribe_logs_with_commitment(client, filter, commitment).unwrap();
+    let ends = |commitment| node.hub.subscribe_signature_with_commitment(client, signature(0), commitment).unwrap();
+    let mut stream = node.ask(statuses(CONFIRMED)).await;
+    (logs(LogsFilter::All, Commitment::Confirmed), ends(Commitment::Finalized));
+    // Blocks go out before the engine has run them.
+    let blocks = SubscribeRequest { blocks: named([("all", Default::default())]), ..Default::default() };
+    let _blocks = node.ask(blocks).await;
+    assert!(!node.hub.wants_at_once());
+    for (commitment, is_wanted) in [(PROCESSED, true), (FINALIZED, false)] {
+        stream.to.send(statuses(commitment)).await.unwrap();
+        stream.rest().await;
+        assert_eq!(node.hub.wants_at_once(), is_wanted);
+    }
+    let subscriptions: [&dyn Fn() -> u64; 3] = [
+        &|| logs(LogsFilter::All, Commitment::Processed),
+        &|| logs(LogsFilter::Mentions(SHOP), Commitment::Processed),
+        &|| ends(Commitment::Processed),
+    ];
+    for subscribe in subscriptions {
+        let subscription = subscribe();
+        assert!(node.hub.wants_at_once());
+        assert!(node.hub.unsubscribe(client, subscription));
+        assert!(!node.hub.wants_at_once());
+    }
+}
+
+#[tokio::test]
 async fn nobody_who_wants_processed_hears_of_a_block_that_was_run_before_he_came() {
     let node = Node::start().await;
     let slot = FIRST + 1;
     let pays = || effect(&[10_000_000, 1, 1], &[(0, 9_994_000), (1, 1_001)]);
     node.record(slot, FIRST, vec![transfer(0, SHOP)]);
     node.run(slot, &[(signature(0), pays())]);
+    // But whoever asks for the status hears it.
+    let block = node.db.chain_block(slot).unwrap().unwrap();
+    assert_eq!(node.db.first_word(&block, 0), Some(None));
     let (client, mut inbox) = node.hub.register_client().unwrap();
     let logs = |commitment| node.hub.subscribe_logs_with_commitment(client, LogsFilter::All, commitment).unwrap();
     let (first, later) = (logs(Commitment::Processed), logs(Commitment::Finalized));

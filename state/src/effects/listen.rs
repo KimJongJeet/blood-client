@@ -91,6 +91,9 @@ pub(super) async fn keep_asking(
             match answer {
                 Ok(Some((told, raw))) => {
                     let Head { slot, wrong_from } = told.head;
+                    if wrong_from > 0 {
+                        db.take_back(wrong_from..=slot);
+                    }
                     if slot > newest && (wrong_from == 0 || slot < wrong_from) {
                         // If too many wait already, nobody hears of it before it is judged.
                         let _ = just_run.try_send(JustRun::new(slot, raw));

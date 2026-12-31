@@ -31,6 +31,13 @@ pub(crate) struct Ran<'a> {
     pub effect: Effect<'a>,
 }
 
+impl Ran<'_> {
+    /// Whether it can be told how much of each coin it moved.
+    pub fn knows_decimals(&self) -> bool {
+        self.effect.purses.iter().all(|purse| purse.decimals != NO_DECIMALS)
+    }
+}
+
 impl JustRun {
     pub(crate) fn new(slot: u64, raw: impl Into<Bytes>) -> Self {
         Self { slot, raw: raw.into() }
@@ -38,7 +45,7 @@ impl JustRun {
 
     /// The block with those of its transactions that count, in their order. `None` if it is not recorded as a block of the
     /// chain.
-    pub(crate) fn read(&self, db: &StateDb) -> Result<Option<(ChainBlock, Vec<Ran<'_>>)>> {
+    pub(super) fn read(&self, db: &StateDb) -> Result<Option<(ChainBlock, Vec<Ran<'_>>)>> {
         let frame = Frame::read(&self.raw)?;
         let chain = db.chain_block(self.slot)?.filter(|chain| chain.blockhash == frame.blockhash);
         let Some((chain, txs)) = chain.zip(db.txs_in(self.slot)?) else {
@@ -64,9 +71,7 @@ impl JustRun {
                 let mint = db.get_account(&purse.mint)?;
                 purse.decimals = mint.as_ref().and_then(decimals_of).unwrap_or(NO_DECIMALS);
             }
-            if effect.purses.iter().all(|purse| purse.decimals != NO_DECIMALS) {
-                ran.push(Ran { tx, parsed, effect });
-            }
+            ran.push(Ran { tx, parsed, effect });
         }
         Ok(Some((chain, ran)))
     }

@@ -24,6 +24,8 @@ use std::time::Instant;
 
 #[path = "effects/frame.rs"]
 mod frame;
+#[path = "effects/first_word.rs"]
+mod first_word;
 #[path = "effects/judge.rs"]
 mod judge;
 #[path = "effects/just_run.rs"]
@@ -32,7 +34,9 @@ mod just_run;
 mod listen;
 #[path = "effects/window.rs"]
 mod window;
+pub use first_word::FirstWords;
 pub use just_run::JustRun;
+pub(crate) use just_run::Ran;
 pub use listen::keep_effects_known;
 pub(crate) use window::is_same;
 #[cfg(test)]

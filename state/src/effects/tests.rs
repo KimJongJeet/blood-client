@@ -3,7 +3,8 @@
 use super::super::frame::Head;
 use super::super::judge::Judge;
 use super::super::listen::{is_ready, keep_asking, look, put, Told, Waiting};
-use super::super::{Effects, JustRun, TOLD_WITHIN};
+use super::super::{Effects, JustRun, Ran, TOLD_WITHIN};
+use crate::db::ChainBlock;
 use super::*;
 use crate::exact::{Touches, EVERY_SLOT_SYSVARS};
 use crate::exact_tests::layer;
@@ -1056,8 +1057,6 @@ fn what_the_engine_says_at_once_counts_if_it_is_sure_and_if_it_can_be_true() {
         (sends.err, sends.after) = (None, vec![(0, 984_980), (1, 70)]);
     };
     assert_eq!(told_at_once(&[], sends), [0, 1]);
-    // Nobody knows the decimals of the coin.
-    without(0, &|pays| pays.purses[1].mint = [99; 32]);
 
     // The chain pays somebody without a transaction, like a validator for his blocks.
     assert_eq!(told_at_once(&[LOOKER, MINT], |_| ()), [1]);
@@ -1091,11 +1090,73 @@ fn what_the_engine_says_at_once_comes_in_the_order_of_solana_and_with_its_decima
     assert!(is_same(ran[1].effect.err, Some(FAILED)));
     // Solana names no token accounts of a transaction without a token program.
     assert!(read(103).read(&db).unwrap().unwrap().1[0].effect.purses.is_empty());
+    // How it ended is known even if nobody knows the decimals of the coin.
+    let mut blocks = blocks;
+    blocks.get_mut(&102).unwrap()[0].said.as_mut().unwrap().purses[1].mint = [99; 32];
+    let told = JustRun::new(102, zstd::decode_all(&frames(&blocks)[&102][..]).unwrap());
+    let (_, ran) = told.read(&db).unwrap().unwrap();
+    assert_eq!(ran.iter().map(Ran::knows_decimals).collect::<Vec<_>>(), [false, true]);
 
     // The engine has run another block than the chain has, or it is not here yet.
     for (slot, blockhash) in [(102, [0xEE; 32]), (105, blockhash(105))] {
         assert!(JustRun::new(slot, frame(2, [slot, slot - 1], blockhash, &[])).read(&db).unwrap().is_none());
     }
+}
+
+/// The first transaction of a block, in which nobody but its payer has something to lose.
+fn raw_tx(slot: u64) -> Vec<u8> {
+    raw(signature(slot, 0), &[PAYER, FRIEND, SYSTEM_PROGRAM_ID], 1, &[])
+}
+
+/// The engine has run a block with only that transaction, and it went well.
+fn hear_one(db: &StateDb, slot: u64) {
+    put_block(db, slot, &[Tx { raw: raw_tx(slot), ending: None, said: None }]);
+    let told = [(signature(slot, 0), effect(&[1_000_000, 50, 1], &[(0, 995_000)]))];
+    db.hear(&JustRun::new(slot, frame(2, [slot, slot - 1], blockhash(slot), &told))).unwrap();
+}
+
+#[test]
+fn the_first_word_of_the_engine_is_kept_until_it_takes_it_back() {
+    let blocks = blocks();
+    let (_dir, db) = store();
+    blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
+    let packed = frames(&blocks);
+    let hear = |slot: u64| {
+        let block = JustRun::new(slot, zstd::decode_all(&packed[&slot][..]).unwrap());
+        let heard = db.hear(&block).unwrap().map(|(_, ran)| ran.len());
+        heard
+    };
+    let chain = |slot: u64| db.chain_block(slot).unwrap().unwrap();
+    let said = |slot: u64| [0, 1].map(|place| db.first_word(&chain(slot), place));
+    assert_eq!(said(102), [None, None]);
+    assert_eq!([101, 102].map(hear), [Some(1), Some(2)]);
+    let well = Some(None);
+    assert_eq!(said(101), [well.clone(), None]);
+    let [first, second] = said(102);
+    assert!(first == well && is_same(second.unwrap().as_deref(), Some(FAILED)));
+    // It was another block that the engine has run for this slot.
+    assert_eq!(db.first_word(&ChainBlock { blockhash: [0xEE; 32], ..chain(101) }, 0), None);
+
+    db.take_back(102..=103);
+    // One of them was still on its way.
+    assert_eq!(hear(103), Some(1));
+    assert_eq!([101, 102, 103].map(said), [[well, None], [None, None], [None, None]]);
+}
+
+#[test]
+fn only_the_first_words_of_the_newest_blocks_are_kept() {
+    let (_dir, db) = store();
+    let slots = [101, 102, 101 + TOLD_WITHIN, 102 + TOLD_WITHIN];
+    let mut kept = Vec::new();
+    for slot in slots {
+        hear_one(&db, slot);
+        let is_kept = |slot: &u64| {
+            let block = db.chain_block(*slot).unwrap();
+            block.is_some_and(|block| db.first_word(&block, 0).is_some())
+        };
+        kept.push(slots.iter().filter(|slot| is_kept(slot)).count());
+    }
+    assert_eq!(kept, [1, 2, 3, 3]);
 }
 
 #[test]
@@ -1199,11 +1260,15 @@ async fn the_engine_is_asked_for_every_block() {
     wait_for(105).await;
     assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [101, 102, 104, 105]);
     // With this one the engine says that it was wrong before.
+    hear_one(&db, 105);
+    let block = db.chain_block(105).unwrap().unwrap();
+    assert_eq!(db.first_word(&block, 0), Some(None));
     let mut takes_back = raw(106);
     takes_back[8..16].copy_from_slice(&105u64.to_le_bytes());
     told.lock().extend([(106, takes_back), (107, raw(107))]);
     wait_for(107).await;
     assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [101, 102, 104, 107]);
+    assert_eq!(db.first_word(&block, 0), None);
     // After a long pause the old ones are of no use any more.
     told.lock().insert(2_103, raw(2_103));
     wait_for(2_103).await;

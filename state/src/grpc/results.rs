@@ -7,11 +7,11 @@
 //!
 //! On Solana `processed` only says that a node has run a transaction itself. So whoever wants that hears what our own
 //! engine says as soon as it has run a block, about a second behind it, see `just_run.rs`. Later he only hears of those
-//! transactions that the engine was not sure of.
+//! transactions that the engine was not sure of. The same word is kept for those who ask, see `first_word.rs`.
 
 use super::block::{Outcome, StreamBlock, StreamTx};
 use super::geyser::storage;
-use crate::db::effects::{Call, Effect, Effects, Purse, TOLD_WITHIN};
+use crate::db::effects::{Call, Effect, Effects, Purse, Ran, TOLD_WITHIN};
 use crate::db::fastload::lower_priority;
 use crate::db::{error_in_bincode, ChainBlock, JustRun, StateDb};
 use crate::events::SubscriptionHub;
@@ -97,7 +97,7 @@ fn keep_telling_at_once(
     }
 }
 
-/// Tells those who want `processed` what the engine says of a block.
+/// Keeps what the engine says of a block, and tells it to those who want `processed`.
 pub(super) fn tell_at_once(
     db: &StateDb,
     hub: &SubscriptionHub,
@@ -105,20 +105,23 @@ pub(super) fn tell_at_once(
     told: &Mutex<Told>,
     stop: &AtomicBool,
 ) -> Result<()> {
-    if !hub.wants_at_once() {
+    let is_wanted = hub.wants_at_once();
+    if !is_wanted {
         let mut told = told.lock();
         told.unwanted = told.unwanted.max(block.slot);
-        return Ok(());
     }
     let since = Instant::now();
     while db.indexed_slot() < block.slot && since.elapsed() < MOST_UNTIL_RECORDED && !stop.load(Ordering::Acquire) {
         std::thread::sleep(PART_OF_A_BLOCK);
     }
-    let Some((block, ran)) = block.read(db)? else {
+    let Some((block, ran)) = db.hear(block)? else {
         return Ok(());
     };
+    if !is_wanted {
+        return Ok(());
+    }
     let mut txs = Vec::with_capacity(ran.len());
-    for mut ran in ran {
+    for mut ran in ran.into_iter().filter(Ran::knows_decimals) {
         ran.tx.exec_verified = true;
         ran.tx.err = ran.effect.err.map(str::to_string);
         ran.tx.fee = ran.effect.fee;

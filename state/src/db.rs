@@ -1764,6 +1764,17 @@ fn layer_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// Where a recorded transaction is, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxStatus {
+    pub slot: u64,
+    /// Its place in the block.
+    pub place: u32,
+    /// Whether two others have told how it ended.
+    pub verified: bool,
+    pub err: Option<String>,
+}
+
 /// Thread-safe RocksDB NVMe state and archive engine backing Level 3 Blood RPC.
 pub struct StateDb {
     /// What is exactly right, and at which slot.
@@ -1783,6 +1794,8 @@ pub struct StateDb {
     told: results::Told,
     /// Up to this slot it is settled what the transactions did, see `effects.rs`.
     judged: AtomicU64,
+    /// What the engine says of the newest blocks before that, see `effects/first_word.rs`.
+    first_words: effects::FirstWords,
     hot_accounts: HotAccountCache,
     alt_cache: AltTableCache,
     pending_alt_reindex: RwLock<PendingAltReindex>,
@@ -1972,6 +1985,7 @@ impl StateDb {
             chain,
             told,
             judged: AtomicU64::new(0),
+            first_words: Default::default(),
             hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
             alt_cache: AltTableCache::new(),
             pending_alt_reindex: RwLock::new(PendingAltReindex::default()),
@@ -3857,22 +3871,20 @@ impl StateDb {
         &self,
         sigs: &[[u8; 64]],
     ) -> Result<Vec<Option<(u64, Option<String>, bool)>>> {
-        if sigs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::with_capacity(sigs.len());
-        let mut endings = self.results();
-        for row in self.tx_rows(sigs)? {
-            match row {
-                Some(raw) => {
-                    let tx = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
-                    let (verified, err) = endings.of(tx.slot, tx.tx_index)?;
-                    out.push(Some((tx.slot, err, verified)));
-                }
-                None => out.push(None),
-            }
-        }
-        Ok(out)
+        let statuses = self.statuses(sigs)?.into_iter();
+        Ok(statuses.map(|tx| tx.map(|tx| (tx.slot, tx.err, tx.verified))).collect())
+    }
+
+    /// Where these transactions are recorded, and how they ended.
+    pub fn statuses(&self, signatures: &[[u8; 64]]) -> Result<Vec<Option<TxStatus>>> {
+        let mut results = self.results();
+        let status = |row: Option<Vec<u8>>| {
+            let Some(raw) = row else { return Ok(None) };
+            let StoredTx { slot, tx_index: place, .. } = decode_stored_tx(&raw).context("failed to decode StoredTx")?;
+            let (verified, err) = results.of(slot, place)?;
+            Ok(Some(TxStatus { slot, place, verified, err }))
+        };
+        self.tx_rows(signatures)?.into_iter().map(status).collect()
     }
 
     /// Returns newest-first transaction signatures touching `addr`, supporting Solana `before` and `until` cursors.
