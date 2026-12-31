@@ -43,7 +43,8 @@ async function browser(): Promise<Browser & { asked: string[] }> {
   const asked: string[] = [];
   globalThis.document = { hidden: false, addEventListener: () => undefined } as unknown as Document;
   globalThis.fetch = (async (input: string) => {
-    asked.push(input);
+    // The server that was here before may still be busy with something of its own.
+    if (input.startsWith("/")) asked.push(input);
     return Response.json("asked");
   }) as typeof fetch;
   const [{ wire, ahead }, { bring }] = await Promise.all([load<Wire>("lib/wire.ts"), load<Browser>("lib/brought.ts")]);
@@ -66,6 +67,22 @@ test("the coin, its trades and the candles for its age come along with the page,
     assert.deepEqual(await told(wire(candles[0])), JSON.parse(candles[1]));
     assert.deepEqual(asked, []);
   }
+});
+
+test("nobody asks for candles that are still on their way once the coin is here", async () => {
+  const { first } = await look(engine(row(5 * HOUR)));
+  const [said, candles] = await Promise.all([first.row, first.candles]);
+  if (!said || !candles) return assert.fail("Something has not come along");
+  const { wire, bring, asked } = await browser();
+  await took(async () => {
+    const later = new Promise<typeof candles>((give) => setTimeout(give, 900, candles));
+    bring(COIN, { row: Promise.resolve(said), trades: Promise.resolve(null), candles: later });
+    await told(wire(`/api/market/of/${COIN}`));
+    assert.deepEqual(await told(wire(candles[0])), JSON.parse(candles[1]));
+    // Somebody who has chosen another step does not wait for these.
+    assert.equal(await told(wire(candles[0].replace("step=1m", "step=5m"))), "asked");
+    assert.deepEqual(asked, [candles[0].replace("step=1m", "step=5m")]);
+  });
 });
 
 test("a coin without a market cap has candles of its price, and one that nobody knows has none", async () => {

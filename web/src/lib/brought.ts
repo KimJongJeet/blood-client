@@ -1,7 +1,8 @@
 "use client";
 
 import { candlesAt, FIRST, firstCut } from "./candles";
-import { marketNow } from "./market";
+import { type Market, marketNow } from "./market";
+import { readCoins } from "./ours-read";
 import { keep } from "./wire";
 
 /** What the page of a coin has brought along, or still brings: what our server says of the coin, its trades, and its first candles with the
@@ -17,9 +18,15 @@ export function bring(mint: string, first: FirstLook) {
   had.add(first);
   keep(`/api/market/of/${mint}`, first.row);
   keep(`/api/market/trades/${mint}`, first.trades);
-  // Which candles these are depends on the age of the coin. Somebody who comes from a list knows that already, and may ask before they are here.
-  const known = marketNow(mint);
-  const expected = known && candlesAt(firstCut(known), FIRST);
-  if (expected) keep(expected, Promise.resolve(first.candles).then((one) => (one?.[0] === expected ? one[1] : null)));
-  void Promise.resolve(first.candles).then((one) => one && one[0] !== expected && keep(one[0], Promise.resolve(one[1])));
+  // Which candles these are depends on the age of the coin. Whoever knows it, from a list or since its row is here, may ask before they are.
+  const [row, candles] = [Promise.resolve(first.row), Promise.resolve(first.candles)];
+  let expected: string | null = null;
+  const expect = (market: Market | null | undefined) => {
+    if (expected || !market) return;
+    const address = (expected = candlesAt(firstCut(market), FIRST));
+    keep(address, candles.then((one) => (one?.[0] === address ? one[1] : null)));
+  };
+  expect(marketNow(mint));
+  void row.then((text) => text && expect(readCoins(JSON.parse(text))?.coins[0]?.market));
+  void candles.then((one) => one && one[0] !== expected && keep(one[0], Promise.resolve(one[1])));
 }
