@@ -9,7 +9,7 @@ mod lowest_fees;
 mod outbox;
 
 use crate::db::StateDb;
-use crate::grpc::StreamBlock;
+use crate::grpc::{StreamBlock, StreamTx};
 use crate::rpc::DataSlice;
 use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
 use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta, SpecTxOutcome};
@@ -1156,6 +1156,24 @@ struct HubInner {
     early_slots_set: HashSet<u64>,
     early_sigs_ring: VecDeque<[u8; 64]>,
     early_sigs_set: HashSet<[u8; 64]>,
+}
+
+impl HubInner {
+    /// The subscriptions that want the logs of a transaction, each once, and the way to their clients.
+    fn wanted_logs(&self, tx: &StreamTx) -> Vec<(&Outbox, u64)> {
+        let of_all = self.logs_all_subs.iter().filter(|sub| !tx.is_vote || sub.include_votes);
+        let of_all = of_all.map(|sub| (sub.sub_id, sub.client_id, sub.commitment));
+        let of_some = tx.keys.iter().filter_map(|key| self.logs_mention_subs.get(key)).flatten();
+        let of_some = of_some.map(|sub| (sub.sub_id, sub.client_id, sub.commitment));
+        // Those who want `processed` may have them from the engine already.
+        let is_told = self.early_sigs_set.contains(&tx.signature);
+        let mut seen = HashSet::new();
+        of_all
+            .chain(of_some)
+            .filter(|(sub, _, commitment)| !(is_told && *commitment == Commitment::Processed) && seen.insert(*sub))
+            .filter_map(|(sub, client, _)| Some((&self.clients.get(&client)?.sender, sub)))
+            .collect()
+    }
 }
 
 /// Thread-safe (`Send + Sync`) real-time WebSocket + Yellowstone gRPC + ShredStream + speculative
@@ -2397,6 +2415,41 @@ impl SubscriptionHub {
     /// Whether a gRPC stream wants to know what became of transactions.
     pub fn wants_results(&self) -> bool {
         self.stream_watches.read().results > 0
+    }
+
+    /// Whether somebody has subscribed to logs.
+    pub fn wants_logs(&self) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        !inner.logs_all_subs.is_empty() || !inner.logs_mention_subs.is_empty()
+    }
+
+    /// Tells the subscribers of logs what became of the transactions of an older block. If it is not certain what one has
+    /// logged, it comes without its logs and says so: many only want to hear that there is one.
+    pub fn publish_logs(&self, block: &StreamBlock) {
+        let mut deliveries: Vec<(Outbox, String)> = Vec::new();
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            for tx in block.txs.iter().flatten() {
+                let Some(outcome) = &tx.outcome else { continue };
+                let wanted = inner.wanted_logs(tx);
+                if wanted.is_empty() {
+                    continue;
+                }
+                let mut value = json!({
+                    "signature": encode_signature(&tx.signature),
+                    "err": err_to_json(outcome.err_json.as_deref()),
+                    "logs": outcome.meta.log_messages,
+                });
+                if outcome.meta.log_messages_none {
+                    value["blood"] = json!({ "logsUnknown": true });
+                }
+                let result = json!({ "context": { "slot": block.slot }, "value": value }).to_string();
+                let message = |sub| build_notification("logsNotification", &result, sub);
+                deliveries.extend(wanted.into_iter().map(|(to, sub)| (to.clone(), message(sub))));
+            }
+        }
+        let sent = deliveries.into_iter().filter_map(|(to, message)| to.send_part(message, &block.taken).ok());
+        self.notifications_sent.fetch_add(sent.count() as u64, Ordering::Relaxed);
     }
 
     /// Tells the gRPC streams of a new block.

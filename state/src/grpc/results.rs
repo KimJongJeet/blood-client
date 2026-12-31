@@ -1,4 +1,4 @@
-//! Tells the streams what became of the transactions.
+//! Tells the streams, and those who have subscribed to logs, what became of the transactions.
 //!
 //! A validator tells it together with the block. Here a result counts when two others have told the same, and what a
 //! transaction did when it fits the chain, see `results.rs` and `effects.rs`. Both come with the next snapshot layer, so
@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 const LOOK_EVERY: Duration = Duration::from_millis(500);
-/// The results of a hundred blocks and more come at once. Then the next block waits until every stream has handed on this
-/// one, but no longer than this, so that they still go out faster than new ones come in.
+/// The results of a hundred blocks and more come at once. Then the next block waits until every client has taken this one,
+/// but no longer than this, so that they still go out faster than new ones come in.
 const MOST_FOR_A_BLOCK: Duration = Duration::from_millis(150);
 const PART_OF_A_BLOCK: Duration = Duration::from_millis(5);
 
@@ -35,7 +35,7 @@ pub fn keep_results_told(db: &StateDb, hub: &SubscriptionHub, stop: &AtomicBool)
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(LOOK_EVERY);
         if let Err(err) = tell_new_ones(db, hub, stop, &mut told) {
-            warn!(error = format!("{err:#}"), after = told, "the streams do not hear what became of a block");
+            warn!(error = format!("{err:#}"), after = told, "nobody hears what became of a block");
         }
     }
 }
@@ -46,14 +46,16 @@ pub(super) fn tell_new_ones(db: &StateDb, hub: &SubscriptionHub, stop: &AtomicBo
     // What nobody has judged by then stays unknown.
     let judged = db.judged_slot().max(newest.saturating_sub(TOLD_WITHIN));
     let known = db.settled_slot()?.min(judged).min(newest.saturating_sub(FINALIZED_SLOT_LAG));
-    if *told > 0 && hub.wants_results() {
+    let is_wanted = || hub.wants_results() || hub.wants_logs();
+    if *told > 0 && is_wanted() {
         for block in db.chain_blocks(*told + 1, known, usize::MAX)? {
-            if stop.load(Ordering::Acquire) || !hub.wants_results() {
+            if stop.load(Ordering::Acquire) || !is_wanted() {
                 break;
             }
             *told = block.slot;
             let Some(block) = with_results(db, &block)? else { continue };
             let taken = Arc::clone(&block.taken);
+            hub.publish_logs(&block);
             hub.publish_results(block);
             let since = Instant::now();
             while Arc::strong_count(&taken) > 1 && since.elapsed() < MOST_FOR_A_BLOCK {
@@ -118,7 +120,7 @@ fn outcome(tx: &StoredTx, parsed: &ParsedTx, effect: Option<&Effect<'_>>) -> Opt
             add_effect(&mut meta, effect);
         }
     }
-    Some(Outcome { err, meta })
+    Some(Outcome { err, err_json: tx.err.clone(), meta })
 }
 
 fn add_effect(meta: &mut storage::TransactionStatusMeta, effect: &Effect<'_>) {

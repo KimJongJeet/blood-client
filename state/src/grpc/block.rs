@@ -63,6 +63,8 @@ pub struct StreamTx {
 pub struct Outcome {
     /// Why it failed, in Solana's bincode. `None` if it went through.
     pub err: Option<Vec<u8>>,
+    /// The same as JSON.
+    pub err_json: Option<String>,
     pub meta: storage::TransactionStatusMeta,
 }
 

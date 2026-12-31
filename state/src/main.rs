@@ -495,14 +495,14 @@ async fn async_main() -> Result<()> {
         grpc_token,
         shredstream_max_subs,
     );
-    // Tells the gRPC streams what became of the transactions.
+    // Tells the gRPC streams and the subscribers of logs what became of the transactions.
     let results_told = {
         let (db, hub, stop) = (Arc::clone(&db), Arc::clone(&hub), Arc::clone(&shutdown_flag));
         let tell = move || grpc::keep_results_told(&db, &hub, &stop);
-        std::thread::Builder::new().name("grpc-results".to_string()).spawn(tell)
+        std::thread::Builder::new().name("results-told".to_string()).spawn(tell)
     };
     if let Err(err) = results_told {
-        warn!(error = %err, "the gRPC streams do not hear what became of the transactions");
+        warn!(error = %err, "nobody hears what became of the transactions");
     }
 
     #[cfg(unix)]

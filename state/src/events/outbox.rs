@@ -42,6 +42,8 @@ struct Message {
     held: Held,
     /// The next question of the client is not run before the answer to this one has been taken.
     place: Option<OwnedSemaphorePermit>,
+    /// What it is a part of, if somebody waits until all parts have been taken.
+    of: Option<Arc<()>>,
 }
 
 /// The client has gone, or it does not read.
@@ -71,14 +73,23 @@ impl Outbox {
 
     /// A message that the client has subscribed to. Nobody waits for the client: if it does not read, its socket goes.
     pub fn try_send(&self, text: String) -> Result<(), NotTaken> {
+        self.send(text, None)
+    }
+
+    /// The same for a part of something. The message keeps its copy of `of` until the client has taken it.
+    pub fn send_part(&self, text: String, of: &Arc<()>) -> Result<(), NotTaken> {
+        self.send(text, Some(Arc::clone(of)))
+    }
+
+    fn send(&self, text: String, of: Option<Arc<()>>) -> Result<(), NotTaken> {
         let held = self.hold(text.len(), MOST_OF_ONE).ok_or_else(|| self.give_up())?;
-        self.to.send(Message { text, held, place: None }).map_err(|_| NotTaken)
+        self.to.send(Message { text, held, place: None, of }).map_err(|_| NotTaken)
     }
 
     /// The answer to a question, which keeps its place until the client has taken the answer.
     pub fn answer(&self, text: String, place: OwnedSemaphorePermit) -> Result<(), NotTaken> {
         let held = self.hold(text.len(), usize::MAX).ok_or_else(|| self.give_up())?;
-        self.to.send(Message { text, held, place: Some(place) }).map_err(|_| NotTaken)
+        self.to.send(Message { text, held, place: Some(place), of: None }).map_err(|_| NotTaken)
     }
 
     /// Room for a question of so many bytes, if not too much of this client waits already.
@@ -113,7 +124,7 @@ pub struct Inbox {
     from: mpsc::UnboundedReceiver<Message>,
     waiting: Arc<Waiting>,
     /// The message that is being sent. It counts until the next one is asked for.
-    in_hand: Option<(Held, Option<OwnedSemaphorePermit>)>,
+    in_hand: Option<(Held, Option<OwnedSemaphorePermit>, Option<Arc<()>>)>,
 }
 
 impl Inbox {
@@ -131,7 +142,7 @@ impl Inbox {
     }
 
     fn take(&mut self, message: Message) -> String {
-        self.in_hand = Some((message.held, message.place));
+        self.in_hand = Some((message.held, message.place, message.of));
         message.text
     }
 
@@ -188,6 +199,20 @@ mod tests {
         assert_eq!(of_all.load(Ordering::Relaxed), 0);
         assert_eq!(outbox.try_send(String::new()), Err(NotTaken));
         assert_eq!(of_all.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_part_counts_until_it_has_been_taken() {
+        let (outbox, mut inbox) = Outbox::new(&all());
+        let whole = Arc::new(());
+        outbox.send_part("one".into(), &whole).unwrap();
+        outbox.send_part("two".into(), &whole).unwrap();
+        for (text, waiting) in [("one", 2), ("two", 1)] {
+            assert_eq!(inbox.try_recv().unwrap(), text);
+            assert_eq!(Arc::strong_count(&whole), 1 + waiting);
+        }
+        assert!(inbox.try_recv().is_err());
+        assert_eq!(Arc::strong_count(&whole), 1);
     }
 
     #[test]

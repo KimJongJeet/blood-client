@@ -11,7 +11,7 @@ use super::*;
 use crate::db::effects::tests::{effect, purse, put_effects};
 use crate::db::effects::Call;
 use crate::db::result_tests::{CUSTOM_1, CUSTOM_1_JSON};
-use crate::events::{LiveAccountChange, MAX_WS_CLIENTS_OF_ONE};
+use crate::events::{Commitment, LiveAccountChange, LogsFilter, MAX_WS_CLIENTS_OF_ONE};
 use crate::jito::{JitoConfig, JitoRelay};
 use crate::schedule::ScheduleManager;
 use crate::spec_shm::SpecRollbackFrame;
@@ -144,7 +144,7 @@ async fn connect(address: &str) -> Channel {
     Endpoint::from_shared(address.to_string()).unwrap().connect().await.unwrap()
 }
 
-async fn subscribe(
+pub(super) async fn subscribe(
     channel: &Channel,
     from: Option<&str>,
     requests: impl Stream<Item = SubscribeRequest> + Send + 'static,
@@ -159,7 +159,7 @@ async fn subscribe(
     Ok(client.streaming(request, path, ProstCodec::default()).await?.into_inner())
 }
 
-fn named<F>(filters: impl IntoIterator<Item = (&'static str, F)>) -> HashMap<String, F> {
+pub(super) fn named<F>(filters: impl IntoIterator<Item = (&'static str, F)>) -> HashMap<String, F> {
     filters.into_iter().map(|(name, filter)| (name.to_string(), filter)).collect()
 }
 
@@ -402,6 +402,51 @@ async fn what_became_of_a_transaction_is_told_only_when_it_is_known() {
         assert!(meta.inner_instructions_none && meta.log_messages_none && meta.return_data_none);
         assert_eq!((meta.pre_balances.len(), meta.compute_units_consumed), (0, None));
     }
+}
+
+/// Before, nobody who had subscribed to logs ever heard anything.
+#[tokio::test]
+async fn subscribers_of_logs_hear_of_every_transaction_whose_result_is_known() {
+    let node = Node::start().await;
+    let (client, mut inbox) = node.hub.register_client().unwrap();
+    let ask = |filter, commitment| node.hub.subscribe_logs_with_commitment(client, filter, commitment).unwrap();
+    let all = ask(LogsFilter::All, Commitment::Processed);
+    let shop = ask(LogsFilter::Mentions(SHOP), Commitment::Finalized);
+    let nobody = ask(LogsFilter::Mentions([77; 32]), Commitment::Confirmed);
+    let slot = FIRST + 1;
+    node.record(slot, FIRST, vec![transfer(0, SHOP), transfer(1, DEX), transfer(2, DEX), transfer(3, SHOP)]);
+    node.record(slot + 40, slot, Vec::new());
+    node.db.update_tx_verified_status(&signature(0), None).unwrap();
+    node.db.update_tx_verified_status(&signature(1), Some(CUSTOM_1_JSON.to_string())).unwrap();
+    node.db.update_tx_verified_status(&signature(2), None).unwrap();
+    let (mut good, mut bad) = (effect(&[10_000_000, 1, 1], &[]), effect(&[10_000_000, 1, 1], &[]));
+    good.log = Some(vec![b"Program log: paid"]);
+    (bad.place, bad.err) = (1, Some(CUSTOM_1_JSON));
+    bad.log = Some(vec![b"Program log: no"]);
+    put_effects(&node.db, slot, &[good, bad], &[true, true]);
+    node.db.set_judged(slot + 40);
+    assert!(inbox.try_recv().is_err());
+    node.tell_results(&mut { FIRST }).await;
+
+    let told: Vec<_> = std::iter::from_fn(|| inbox.try_recv().ok())
+        .map(|text| {
+            let told: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(told["method"], "logsNotification");
+            assert_eq!(told["params"]["result"]["context"]["slot"], slot);
+            (told["params"]["subscription"].as_u64().unwrap(), told["params"]["result"]["value"].clone())
+        })
+        .collect();
+    let value = |n, err: Option<&str>, logs: &[&str]| {
+        let err = err.map(|err| serde_json::from_str::<serde_json::Value>(err).unwrap());
+        serde_json::json!({ "signature": encode_signature(&signature(n)), "err": err, "logs": logs })
+    };
+    let paid = value(0, None, &["Program log: paid"]);
+    let mut unknown = value(2, None, &[]);
+    unknown["blood"] = serde_json::json!({ "logsUnknown": true });
+    // Nobody has told what became of the last one.
+    let expected = [(all, paid.clone()), (shop, paid), (all, value(1, Some(CUSTOM_1_JSON), &["Program log: no"])), (all, unknown)];
+    assert_eq!(told, expected);
+    assert!(told.iter().all(|(sub, _)| *sub != nobody));
 }
 
 #[tokio::test]
