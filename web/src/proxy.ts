@@ -2,7 +2,7 @@ import { type NextRequest, NextResponse } from "next/server";
 import { isScreener, mainOf } from "@/lib/hosts";
 import { isTooMuch } from "@/lib/pace";
 
-// A shared link shows only a picture: preview bots receive the card of a coin, or `public/og.jpg` for every other page, and
+// A shared link shows only a picture: preview bots receive the card of a coin, the count of /replay, or `public/og.jpg` for every other page, and
 // nothing else (no title, no description, no site_name) so social cards render a clean full-bleed image.
 const PREVIEW_BOTS =
   /TelegramBot|Twitterbot|Discordbot|facebookexternalhit|Facebot|Slackbot|WhatsApp|LinkedInBot|SkypeUriPreview|Pinterest|redditbot|Embedly|Iframely|vkShare|Mastodon|Bluesky/i;
@@ -41,11 +41,18 @@ export async function proxy(request: NextRequest) {
   if (!PREVIEW_BOTS.test(request.headers.get("user-agent") ?? "")) return lead(request);
 
   const [origin, coin] = [previewOriginFor(request), coinOf(request.nextUrl.pathname, request.headers.get("host") ?? "")];
-  const picture = `${origin}${coin ? `/screener${coin}/card.jpg?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
+  let picture = `${origin}${coin ? `/screener${coin}/card.jpg?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
   // A moment later the bot comes for the card, so it is drawn right now: what belongs on it can take a while the first time.
   if (coin && !isTooMuch(request, "head-start", HEAD_STARTS)) {
     const card = fetch(picture, { signal: AbortSignal.timeout(HEAD_START_MS) });
     await card.then((answer) => answer.arrayBuffer()).catch(() => undefined);
+  }
+  // The count of /replay has a picture only while somebody says how many blocks it is.
+  if (request.nextUrl.pathname === "/replay" && !isTooMuch(request, "head-start", HEAD_STARTS)) {
+    const card = `${origin}/replay/card.jpg?${Math.floor(Date.now() / CARD_MS)}`;
+    const answer = await fetch(card, { signal: AbortSignal.timeout(HEAD_START_MS) }).catch(() => null);
+    if (answer?.ok) picture = card;
+    await answer?.arrayBuffer().catch(() => undefined);
   }
 
   const meta = (property: string, content: string | number) =>

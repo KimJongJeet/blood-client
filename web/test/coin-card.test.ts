@@ -300,14 +300,22 @@ describe("the link of a coin", () => {
 
 const [main, screener] = ["bloodclient.app", "screener.bloodclient.app"];
 const CARD = `https://bloodclient.app/screener/${COIN}/card.jpg?`;
-async function bots(card: Page = () => new Response("", { status: 404 })) {
-  const { load, asked } = site({ [`${CARD}*`]: card });
+async function bots(card: Page = () => new Response("", { status: 404 }), count: Page = card) {
+  const { load, asked } = site({ [`${CARD}*`]: card, "https://bloodclient.app/replay/card.jpg?*": count });
   const { NextRequest } = await import("next/server.js");
   const { proxy } = await load<{ proxy: (request: object) => Promise<Response> }>("proxy.ts");
   return { asked, ask: (host: string, path: string, agent: string) => proxy(new NextRequest(`https://${host}${path}`, { headers: { host, "user-agent": agent } })) };
 }
 
 describe("the bots that make a preview of a link", () => {
+  test("get the count of /replay, and the picture of the site while nobody says how many blocks it is", async () => {
+    for (const [status, wanted] of [[200, /^https:\/\/bloodclient\.app\/replay\/card\.jpg\?\d+$/], [503, /^https:\/\/bloodclient\.app\/og\.jpg/]] as const) {
+      const { ask } = await bots(undefined, () => new Response("x", { status }));
+      const page = await (await ask(main, "/replay", "Twitterbot/1.0")).text();
+      assert.match(page.match(/og:image" content="([^"]*)"/)![1], wanted, `${status}`);
+    }
+  });
+
   test("get the card of a coin at both addresses, the picture of the site everywhere else, and never a word", async () => {
     const { ask, asked } = await bots();
     const card = new RegExp(`^https://bloodclient\\.app/screener/${COIN}/card\\.jpg\\?\\d+$`);

@@ -57,7 +57,8 @@ export class Tally implements Show {
     if (this.silent) moon(still, Math.round(phone ? still.width / 2 : still.width * 0.56), Math.round((room.top + room.bottom) / 2), Math.round((room.bottom - room.top) * 0.42));
     // Low enough to pass under the words, and the castle stands beside them.
     hills(still, this.sea + 2, phone ? 8 : 9, 31, 2, 5);
-    this.panes = castle(still, Math.round(still.width * (phone ? 0.72 : 0.79)), this.sea - (phone ? 2 : 4), phone ? 0.62 : 1.12);
+    const beside = Math.min(Math.max(still.width * 0.72, also!.right + 5), still.width - 33);
+    this.panes = castle(still, Math.round(phone ? beside : still.width * 0.79), this.sea - (phone ? 2 : 4), phone ? 0.62 : 1.12);
     lake(still, this.sea);
   }
 
