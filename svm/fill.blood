@@ -840,7 +840,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         l.bank.store.put_at(one, move is, from)
         if l.bank.store.home(l.bank.store.place(one)) is .Some(home) { homes.push(home) }
         if errand.aim == .Start { l.bank.store.pin(one) }
-        if right { l.bank.store.prove(one, from) } else { l.bank.store.spoil(one) }
+        if right { l.bank.store.prove(one, from) } else if votes && grade == GRADE_EXACT && still { l.bank.store.ballots(one, from) } else { l.bank.store.spoil(one) }
         if paid > from { l.bank.store.pay_later(one, paid) }
         if before == after || l.fill.at < l.fill.heard { continue }
         // One at a time: nobody has sent anything to anybody.
@@ -1326,11 +1326,12 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         stats.unknown += 1
         let fee = t.signers * SIGNATURE_FEE
         l.earn(fee, 0, l.bank.store.balance(keys[0]) >= fee)
+        let only = t.only_ballots(raw)
         for i in 0..keys.len() {
             if !writes[i] || keys[i].reserved() { continue }
             if i == 0 { l.bank.store.pay(keys[0], fee, l.fill.payee(l.market.slot) is .Some); continue }
             l.fill.voters.insert(keys[i], l.market.slot)
-            l.bank.store.fade(keys[i])
+            l.bank.store.fade(keys[i], only)
         }
         return
     }
@@ -1339,12 +1340,16 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     let (want_coin, want_venue) = (false, false)
     // The sums that it finds have to be right as well, or the state's server hears nothing of it.
     let certain = !blind
-    for one in keys {
+    for i in 0..keys.len() {
+        let one = keys[i]
         if one == INSTRUCTIONS || one.native() { continue }
         let place = l.bank.store.place(one)
         if l.bank.store.ahead(place, l.market.slot) { l.bank.store.spoil(one) }
-        if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place])) { certain = false }
-        if sure && (!certain && !l.bank.store.firm(one) || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one) }
+        // Bots name the account that a validator votes with just so. What votes change there is always in doubt, but next to nobody reads it, and whether
+        // this one does shows below (`tries.blood`).
+        let ballots = l.bank.store.only_votes(place) && (!writes[i] || !t.uses(raw, keys, i))
+        if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place]) && (!ballots || l.bank.store.kept[place].vague)) { certain = false }
+        if sure && (!certain && !l.bank.store.firm(one) && !ballots || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one) }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }

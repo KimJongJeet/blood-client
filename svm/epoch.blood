@@ -36,6 +36,8 @@ fn Live.enter_epoch(mut l: Live, slot: u64, parent: u64) {
     let waits: u64 = 0
     for place in 0..l.bank.store.kept.len() {
         let one = l.bank.store.kept[place].key
+        // What the votes have earned goes into the vote accounts at once.
+        if l.bank.store.kept[place].account.owner == VOTE { l.bank.store.blur(place); l.bank.store.wrote_to(place); continue }
         let until = l.bank.store.paid_until(one, l.bank.store.kept[place].account.owner, slot)
         if until == 0 || l.bank.store.place(one) != place { continue }
         l.bank.store.spoil(one)

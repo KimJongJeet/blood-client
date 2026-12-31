@@ -1289,7 +1289,7 @@ test "where a transfer finds too little nobody is told that it has failed for ce
 }
 
 /// What a second run brings that goes from the server's newest snapshot over all blocks since then.
-priv fn Fake.over_again(mut f: Fake) -> Option<Hand> fails { BadSeed } {
+fn Fake.over_again(mut f: Fake) -> Option<Hand> fails { BadSeed } {
     let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
     for slot in f.at + 1..=f.last() { second.receive(f.blocks[slot - f.first]) }
     f.serves(mut second, false)

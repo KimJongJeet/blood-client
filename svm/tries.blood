@@ -8,6 +8,9 @@
 /// So a transaction that names one is tried before it runs, as if there were other lamports in those accounts: once with half of what we think they have,
 /// and if it fails like that, also with a lot more. If it ends the same way each time and leaves the same behind, then its end counts, and only whose
 /// lamports came out differently is in doubt about those as well.
+///
+/// The same goes for the accounts that validators vote with. What votes change there nobody knows here, and bots name such accounts all the time without
+/// anybody reading them. They are tried with other data.
 namespace svm
 
 /// An account that a transaction may write to, as it stood after a try.
@@ -18,6 +21,8 @@ struct Tried { refusal: Option<Refusal>, stands: Vec<TriedStand> }
 
 /// So much more than four times of what we think is there when it is tried with a lot.
 priv const TRY_MORE: u64 = 1_000_000_000_000
+/// How the orders of the vote program begin that only vote.
+priv const BALLOTS: [u32; 8] = [2, 6, 8, 9, 12, 13, 14, 15]
 
 /// Whether an order of the transaction only gives lamports of whoever has signed it to somebody else, or settles what it costs.
 priv fn only_gives(raw: [u8], keys: [Key], order: Order) -> bool {
@@ -34,19 +39,36 @@ fn Transaction.gives_wallet_away(t: Transaction, raw: [u8], keys: [Key]) -> bool
     false
 }
 
-/// The accounts that the transaction names and of which only the lamports are in doubt, with what we think they have. Somebody who is only given something by
-/// a plain transfer is none of them: it ends the same way whatever he has.
+/// Whether the transaction only votes. The same program does other things with such an account as well.
+fn Transaction.only_ballots(t: Transaction, raw: [u8]) -> bool {
+    for order in t.orders {
+        if order.length < 4 { return false }
+        let tag = std.bytes.load_u32_le(raw, order.data)
+        let votes = for one in BALLOTS { if one == tag { break true } } else { false }
+        if !votes { return false }
+    }
+    true
+}
+
+/// Whether the transaction does more with the account that it names in place `i` than to give it something with a plain transfer.
+fn Transaction.uses(t: Transaction, raw: [u8], keys: [Key], i: u64) -> bool {
+    if i < t.signers { return true }
+    for order in t.orders {
+        if order.program == i { return true }
+        if only_gives(raw, keys, order) { continue }
+        for k in 0..order.count { if raw[order.accounts + k].to_u64() == i { return true } }
+    }
+    false
+}
+
+/// The accounts that the transaction names and of which only the lamports are in doubt, or what somebody votes, with what we think they have. Somebody who is
+/// only given something by a plain transfer is none of them: it ends the same way whatever he has.
 fn Store.loose(s: Store, t: Transaction, raw: [u8], keys: [Key]) -> Vec<(Key, u64)> {
     let out: Vec<(Key, u64)> = []
     for i in 0..keys.len() {
         let place = s.place(keys[i])
-        if place == NO_PLACE || !s.kept[place].vague || keys[i].native() { continue }
-        let seen = i < t.signers || for order in t.orders {
-            if only_gives(raw, keys, order) { continue }
-            let named = for k in 0..order.count { if raw[order.accounts + k].to_u64() == i { break true } } else { false }
-            if named { break true }
-        } else { false }
-        if seen { out.push((keys[i], s.kept[place].account.lamports)) }
+        if place == NO_PLACE || !s.kept[place].vague && !s.only_votes(place) || keys[i].native() { continue }
+        if t.uses(raw, keys, i) { out.push((keys[i], s.kept[place].account.lamports)) }
     }
     out
 }
@@ -68,6 +90,11 @@ fn Bank.tries(mut b: Bank, raw: [u8], other: [(Key, u64)]) -> Option<Tried> {
             if r.held[i].key != one.0 { continue }
             r.held[i].lamports = one.1
             r.held[i].was_lamports = one.1
+            if !b.store.only_votes(r.held[i].place) { continue }
+            // Whatever stands behind the number of the version may be something else.
+            let other = r.held[i].data.clone()
+            for k in 4..other.len() { other[k] = other[k] ^ 0xff }
+            r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, move other))
         }
     }
     let refusal = r.charge_payer(b.store, prep.fee)

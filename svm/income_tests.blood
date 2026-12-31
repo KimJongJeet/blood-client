@@ -294,7 +294,9 @@ test "nobody knows for certain what a vote account has, but it stands as the new
     f.sends(who(1), who(70), SOL, 1, false)
     l.receive(f.shut())
     f.serves(mut l, true)
-    assert l.fill.at == 101 && l.bank.store.knows(who(70)) && !l.bank.store.sure(who(70)) && l.fill.shaky == 1
+    assert l.fill.at == 101 && l.bank.store.knows(who(70)) && !l.bank.store.sure(who(70))
+    // Whoever gives it something goes through whatever it has voted.
+    assert l.fill.shaky == 0 && l.fill.fine == 1 && l.bank.store.sure(who(1))
     let voted = vote_head(TO_VOTER)
     voted.lamports = 12 * SOL
     f.others.put(who(70), move voted)

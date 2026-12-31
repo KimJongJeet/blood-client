@@ -215,3 +215,75 @@ test "an account that has another owner since a transaction in doubt may still h
     f.serves(mut l, false)
     assert l.fill.shaky == 1 && l.bank.store.owner(who(2)) == .Some(who(70)) && !l.bank.store.firm(who(2)) && l.bank.store.firm(ITS_VAULT)
 }
+
+/// The same program on a chain where nobody is in doubt. Account 71 is one that a validator votes with.
+priv fn with_voter(code: [u64]) -> (Fake, Live) fails { BadSeed } {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(3), 30 * SOL), (who(4), SOL)])
+    f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(code), executable: true })
+    f.others.put(who(71), voting(who(9)))
+    (move f, fake_live()?)
+}
+
+/// An account that a validator votes with, of the youngest kind. All fees of its blocks go to `payee`.
+fn voting(payee: Key) -> Account {
+    let data = Vec.zeroed_u8(400)
+    data[0] = 3
+    data[8] = 7
+    for i in 0..32 { data[100 + i] = payee.bytes[i] }
+    data[134] = 0x10
+    data[135] = 0x27
+    Account { owner: VOTE, lamports: SOL, data: move data, executable: false }
+}
+
+/// Wallet 3 calls that program with account 71 and wallet 4. `writes`: it might write to account 71.
+priv fn Fake.calls_voter(mut f: Fake, writes: bool, mark: u8) {
+    f.open.push(spec_t_tx_with_sig(who(3), [Step { program: who(70), accounts: [(who(71), false, writes), (who(4), false, true)], data: [] }], who(99), mark))
+    f.costs(who(3), 0)
+}
+
+test "a transaction that only names an account somebody votes with leaves nobody in doubt, unless a program looks at the votes" {
+    // One that looks at nothing, one that looks at the number of the version and at the lamports, and one that looks at what is behind that.
+    let cases: [(Vec<u64>, bool); 3] = [
+        ([word(0xb7, 0, 0, 0, 0), LEAVE], true),
+        ([word(0x61, 6, 1, 96, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 3), word(0xb7, 0, 0, 0, 0), LEAVE], true),
+        ([word(0x71, 6, 1, 104, 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, 7), word(0xb7, 0, 0, 0, 0), LEAVE], false),
+    ]
+    for i in 0..cases.len() {
+        let (f, l) = with_voter(cases[i].0)?
+        f.calls_voter(false, 1)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        let counts = cases[i].1
+        assert l.fill.at == 101 && l.bank.store.only_votes(l.bank.store.place(who(71))) && l.fill.tried == 1 && l.fill.hung == (if counts { 0 } else { 1 })
+        assert l.fill.fine == (if counts { 1 } else { 0 }) && l.fill.shaky == (if counts { 0 } else { 1 })
+        assert l.bank.store.sure(who(3)) == counts && l.bank.store.sure(who(4)) == counts && l.bank.store.balance(who(3)) == f.has(101, who(3))
+        // A second run is as sure as the first one.
+        let .Some(hand) = f.over_again()? else { assert false; return }
+        assert hand.at == 101 && hand.store.sure(who(3)) == counts && hand.store.sure(who(4)) == counts
+    }
+}
+
+test "whoever votes by a transaction, or does something else with the account, changes what others may count on" {
+    for votes in [true, false] {
+        let (f, l) = with_voter([word(0xb7, 0, 0, 0, 0), LEAVE])?
+        f.calls_voter(false, 1)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.shaky == 0 && l.fill.fine == 1
+        // Somebody votes with it, or takes out what is in there.
+        f.open.push(spec_t_tx_with_sig(who(1), [Step { program: VOTE, accounts: [(who(71), false, true), (who(1), true, true)], data: if votes { [14, 0, 0, 0] } else { [3, 0, 0, 0] } }], who(99), 2))
+        f.costs(who(1), 0)
+        f.calls_voter(false, 3)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 102 && l.bank.store.only_votes(l.bank.store.place(who(71))) == votes && l.fill.shaky == (if votes { 0 } else { 1 }) && l.bank.store.sure(who(4)) == votes
+    }
+}
+
+test "a program that might write to an account somebody votes with is in doubt" {
+    let (f, l) = with_voter([word(0xb7, 0, 0, 0, 0), LEAVE])?
+    f.calls_voter(true, 1)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 101 && l.fill.shaky == 1 && !l.bank.store.sure(who(4))
+}

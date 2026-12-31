@@ -32,8 +32,8 @@ priv enum Code {
 /// changed it. `guessed`: its balance or data came from speculative execution and has not been confirmed from the chain. `touched`: the slot of the
 /// last transaction that may have written to it, whatever became of that one. `vague`: only its lamports may differ a little from what we think, all
 /// else about it is right. The transactions that it takes part in end in the same way nevertheless. `proven`: up to this slot what we have of it goes
-/// back to what the chain said, or was compared with that (`twin.blood`).
-priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool, touched: u64 = 0, vague: bool = false, proven: u64 = 0 }
+/// back to what the chain said, or was compared with that (`twin.blood`). `votes`: it is stale, but for nothing else than what a validator votes.
+priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool, touched: u64 = 0, vague: bool = false, proven: u64 = 0, votes: bool = false }
 
 /// A program that is ready to run. The younger loader keeps its bytes in a second account, `home`; `size` is what loading that
 /// one counts for.
@@ -161,6 +161,7 @@ pub fn Store.spoil(mut s: Store, key: Key) {
     if place == NO_PLACE { return }
     s.sicken(place)
     s.kept[place].stale = true
+    s.kept[place].votes = false
 }
 
 /// Remembers the account at `place` if it was known as it is up to now.
@@ -212,14 +213,33 @@ pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passe
     if !open { s.blur(place); return }
     s.sicken(place)
     if passed { s.kept[place].guessed = true } else { s.kept[place].stale = true }
+    s.kept[place].votes = false
 }
 
-/// The account is one that only votes write to, and nobody runs those here.
-pub fn Store.fade(mut s: Store, key: Key) {
+/// The account is one that votes write to, and nobody runs those here. `only`: the transaction does nothing else than to vote.
+pub fn Store.fade(mut s: Store, key: Key, only: bool) {
     let place = s.place(key)
     if place == NO_PLACE { return }
+    s.kept[place].votes = only && (s.only_votes(place) || no_doubt(s.kept[place]))
     s.kept[place].stale = true
     s.wrote_to(place)
+}
+
+/// The account is the one that a validator votes with, as it was in slot `from`. A vote need not be a transaction, so what votes change there is always
+/// older than the last block. Its lamports are right as long as no block pays its fees into it and no epoch has begun since.
+fn Store.ballots(mut s: Store, key: Key, from: u64) {
+    s.spoil(key)
+    let place = s.place(key)
+    if place == NO_PLACE { return }
+    let payee = read_payee(key, key, s.kept[place].account)
+    if payee.who == SYSTEM || !payee.certain || from < s.epoch_start(s.slot) { s.kept[place].vague = true }
+    s.kept[place].votes = true
+}
+
+/// Whether nothing of the account at `place` is in doubt but what a validator votes. It is there for certain, and so are its lamports, unless it is vague
+/// as well.
+fn Store.only_votes(s: Store, place: u64) -> bool {
+    place != NO_PLACE && s.kept[place].stale && s.kept[place].votes && !s.kept[place].guessed && s.kept[place].account.owner == VOTE
 }
 
 /// A transaction that may write to the account has come by in this slot.
@@ -248,7 +268,7 @@ pub fn Store.gone(s: Store, key: Key) -> bool {
 }
 
 /// Blocks are missing: whatever somebody may write to can be another one by now. What is pinned stays, the programs and settings.
-pub fn Store.spoil_all(mut s: Store) { for i in 0..s.kept.len() { if s.kept[i].used != FOREVER { s.kept[i].stale = true } } }
+pub fn Store.spoil_all(mut s: Store) { for i in 0..s.kept.len() { if s.kept[i].used != FOREVER { s.kept[i].stale = true; s.kept[i].votes = false } } }
 
 /// Programs see the bank hash of block `parent` from now on, and some draw lots from it. Without the right one nobody knows what they do, until it is no
 /// longer among the hashes that they see.

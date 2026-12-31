@@ -160,3 +160,36 @@ test "a vote account says who collects the rewards of its validator" {
     account.owner = SYSTEM
     assert read_collector(vote, account) is .None
 }
+
+test "what the votes have earned goes into the vote accounts when an epoch begins" {
+    let f = Fake.new(4_061, [(who(1), 50 * SOL)])
+    // The third one gets the fees of its blocks itself.
+    f.others.put(who(71), voting(who(9)))
+    f.others.put(who(72), voting(who(9)))
+    f.others.put(who(73), voting(who(73)))
+    let l = fake_live()?
+    f.sends(who(1), who(71), SOL, 1, false)
+    f.sends(who(1), who(73), SOL, 2, false)
+    l.receive(f.shut())
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 4_063 && l.fill.shaky == 0
+    for one in [who(71), who(73)] { assert l.bank.store.only_votes(l.bank.store.place(one)) }
+    assert !l.bank.store.vague(who(71)) && l.bank.store.vague(who(73))
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 4_064 && l.bank.store.vague(who(71)) && l.bank.store.only_votes(l.bank.store.place(who(71)))
+    // What the server knows of this one is from before.
+    f.sends(who(1), who(72), SOL, 3, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 4_065 && l.bank.store.vague(who(72))
+    f.at = 4_065
+    for i in 4u8..6 {
+        f.sends(who(1), who(4 + i), SOL, i, false)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+    }
+    for one in [who(71), who(72)] { assert l.bank.store.only_votes(l.bank.store.place(one)) && !l.bank.store.vague(one) }
+    assert l.bank.store.vague(who(73)) && l.fill.shaky == 0
+}
