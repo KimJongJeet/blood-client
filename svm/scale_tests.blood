@@ -23,17 +23,6 @@ priv fn bare_metal_live() -> Live {
     l
 }
 
-/// Builds a pipe POST frame (type 3) for end-to-end `Live.take` testing.
-priv fn scale_post_frame(number: u64, path: str, body: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(16 + path.len() + body.len())
-    out.push_byte(3)
-    out.push_u64_le(number)
-    out.push_u16_le(path.len().to_u16())
-    out.push_str(path)
-    out.push_bytes(body)
-    out.into_vec()
-}
-
 test "Scale profiles and env override parsing keep standard low-RAM defaults and unlock full bare-metal caps" {
     let std_s = Scale.standard()
     let bm = Scale.bare_metal()
@@ -126,13 +115,13 @@ test "bare-metal Store holds multi-MiB accounts inline for RPC while batch respo
     assert !batch.accounts[3].sure && batch.accounts[3].truncated
 }
 
-test "bare-metal 128-slot replay ring catches up a seed 35 blocks behind tip and caps cleanly at 128 slots" {
+test "bare-metal 128-slot replay ring catches up an answer 35 blocks behind tip and caps cleanly at 128 slots" {
     let l = bare_metal_live()
     let sender = synth_key(1, 0xd2)
     let receiver = synth_key(2, 0xd2)
     let blk_hash = synth_key(3, 0xd2)
 
-    // Pre-populate sender so replay fast-path has sure balances; receiver starts unknown until delayed seed!
+    // Pre-populate sender so replay fast-path has sure balances; receiver starts unknown until a late answer!
     l.bank.store.put_at(sender, Account { owner: SYSTEM, lamports: 100_000_000_000, data: [], executable: false }, 700_000)
 
     // Stream 40 contiguous blocks (700_001..700_040), far deeper than standard 16-slot ring.
@@ -159,15 +148,10 @@ test "bare-metal 128-slot replay ring catches up a seed 35 blocks behind tip and
     assert l.replay_covers(700_005)
     assert l.bank.store.is_stale(sender) // spoiled when receiver was unknown during live block
 
-    // Now seed both sender (100 SOL) and receiver (5 SOL) as of slot 700_005 (35 slots behind tip 700_040!).
-    let wire = std.bytes.Bytes.with_capacity(256)
-    wire.push_u64_le(700_005)
-    wire.push_u16_le(2)
-    test_seed_push_present(mut wire, sender, SYSTEM, 100_000_000_000, false, [])
-    test_seed_push_present(mut wire, receiver, SYSTEM, 5_000_000_000, false, [])
-
-    let .Some(seed_frame) = l.take(scale_post_frame(1, "/market/rpc/seed", wire.into_vec())) else { assert false; return }
-    assert seed_frame.byte(12) == 1
+    // Now the server says how both were at the end of slot 700_005 (35 slots behind tip 700_040!): sender 100 SOL, receiver 5 SOL.
+    l.bank.store.put_at(sender, Account { owner: SYSTEM, lamports: 100_000_000_000, data: [], executable: false }, 700_005)
+    l.bank.store.put_at(receiver, Account { owner: SYSTEM, lamports: 5_000_000_000, data: [], executable: false }, 700_005)
+    l.replay_recent(700_005, [sender, receiver])
     // Replay caught up across BOTH slot 700_010 (+1 SOL, 5000 fee) and slot 700_035 (+2 SOL, 5000 fee)!
     assert l.bank.store.sure(sender) && l.bank.store.sure(receiver)
     assert l.bank.store.balance(sender) == 100_000_000_000 - 3_000_010_000

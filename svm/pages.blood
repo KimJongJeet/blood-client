@@ -35,7 +35,6 @@
 ///   POST /market/rpc/simulate[?inner=1]   zero-RPC transaction simulation against live Store (pipe frame 3 in line.blood)
 ///   POST /market/rpc/simulate-bundle      the same for up to 5 transactions in a row, each on what those before it did
 ///        `after=ADDRESS,ADDRESS` in the path of either: how these accounts stand behind it (a bundle: in front of it and behind each transaction)
-///   POST /market/rpc/seed                 read-through account seeding + 16-slot replay catch-up (pipe frame 3 in line.blood)
 ///
 /// `whole` is 1 on the pages of a coin that we have seen from its first trade on. `known` and `knownSlot` are when its price was last true and in
 /// which slot: that is the last block, as long as the coin is followed. A price older than a minute is not handed out as the one of now: it is null,

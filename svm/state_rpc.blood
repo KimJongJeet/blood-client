@@ -15,7 +15,6 @@
 ///   - `POST /market/rpc/statuses`
 ///   - `POST /market/rpc/simulate`
 ///   - `POST /market/rpc/simulate-bundle`
-///   - `POST /market/rpc/seed`
 namespace svm
 
 priv const RPC_ACCOUNT_DATA_MAX: u64 = 524_288
@@ -23,7 +22,6 @@ priv const RPC_ACCOUNT_DATA_MAX: u64 = 524_288
 priv const RPC_BATCH_RESPONSE_MAX: u64 = 12_000_000
 priv const RPC_ACCOUNTS_BATCH_MAX: u64 = 100
 priv const RPC_STATUSES_BATCH_MAX: u64 = 256
-priv const RPC_SEED_BATCH_MAX: u64 = 100
 priv const RPC_BUNDLE_TX_MAX: u64 = 5
 priv const RPC_BUNDLE_TX_BYTES_MAX: u64 = 4_096
 priv const RPC_SLOTS_PER_EPOCH: u64 = 432_000
@@ -1774,81 +1772,6 @@ fn Bank.page_bundle_trial(mut b: Bank, slot: u64, body: [u8], want_inner: bool, 
     }
     let bundle = b.simulate_bundle_for(txs, want_inner, after)
     (rpc_format_bundle_outcome(slot, bundle), std.mem.take(mut bundle.unknown))
-}
-
-/// Pre-validates a binary `/market/rpc/seed` payload before mutating `Store`.
-priv fn rpc_seed_validate(body: [u8]) -> Option<(u64, u64)> {
-    let r = std.bytes.Reader.new(body)
-    let slot = r.u64_le()?
-    let count = r.u16_le()?.to_u64()
-    if count > RPC_SEED_BATCH_MAX { return .None }
-    for _ in 0..count {
-        let _ = r.take(32)?
-        let present = r.u8()?
-        if present == 0 { continue }
-        if present != 1 { return .None }
-        let _ = r.take(32)?
-        let _ = r.u64_le()?
-        let exec_b = r.u8()?
-        if exec_b > 1 { return .None }
-        let data_len = r.u32_le()?.to_u64()
-        if data_len > LARGEST_ACCOUNT { return .None }
-        let _ = r.take(data_len)?
-    }
-    .Some((slot, count))
-}
-
-/// `POST /market/rpc/seed`: decodes the binary account seed batch and writes records into `store`
-/// without overwriting fresher non-stale state (`!knows || is_stale || changed <= slot`).
-/// Returns `(slot, seeded_keys, json_bytes)` so the caller can replay buffered slots over `seeded_keys`.
-pub fn apply_rpc_seed(mut store: Store, body: [u8]) -> (u64, Vec<Key>, Vec<u8>) {
-    let .Some((slot, count)) = rpc_seed_validate(body) else {
-        return (0, [], std.bytes.of_str("{\"ok\":false,\"seeded\":0,\"slot\":0}"))
-    }
-
-    let r = std.bytes.Reader.new(body)
-    let _ = r.u64_le()
-    let _ = r.u16_le()
-    let seeded_keys: Vec<Key> = Vec.with_capacity(count)
-
-    for _ in 0..count {
-        let .Some(kb) = r.take(32) else { break }
-        let key = key_at(kb, 0)
-        let .Some(present) = r.u8() else { break }
-
-        if present == 0 {
-            if key != INSTRUCTIONS && (!store.knows(key) || store.is_stale(key) || store.changed(key) <= slot) {
-                store.put_empty_at(key, slot)
-                if store.knows(key) { seeded_keys.push(key) }
-            }
-            continue
-        }
-
-        let .Some(ob) = r.take(32) else { break }
-        let owner = key_at(ob, 0)
-        let .Some(lamports) = r.u64_le() else { break }
-        let .Some(exec_b) = r.u8() else { break }
-        let .Some(dl) = r.u32_le() else { break }
-        let .Some(data_slice) = r.take(dl.to_u64()) else { break }
-
-        if key == INSTRUCTIONS { continue }
-        if !store.knows(key) || store.is_stale(key) || store.changed(key) <= slot {
-            if lamports == 0 {
-                store.put_empty_at(key, slot)
-            } else {
-                store.put_at(key, Account { owner, lamports, data: data_slice.to_vec(), executable: exec_b == 1 }, slot)
-            }
-            if store.knows(key) { seeded_keys.push(key) }
-        }
-    }
-
-    let out = std.bytes.Bytes.with_capacity(96)
-    out.push_str("{\"ok\":true,\"seeded\":")
-    out.push_u64(seeded_keys.len())
-    out.push_str(",\"slot\":")
-    out.push_u64(slot)
-    out.push_byte('}')
-    (slot, move seeded_keys, out.into_vec())
 }
 
 /// `GET /market/rpc/epoch`: the epoch, and with `anchored` the true height of the newest block and all transactions of the chain; `null` for what is

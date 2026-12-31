@@ -48,13 +48,6 @@ priv struct RpcStatusesBatchResp {
 }
 
 @derive(Copy, std.Json)
-priv struct RpcSeedResp {
-    ok: bool
-    seeded: u64
-    slot: u64
-}
-
-@derive(Copy, std.Json)
 priv struct RpcEpochResp {
     slot: u64
     blockHeight: Option<u64> = .None
@@ -828,21 +821,6 @@ priv fn test_spl_amount(store: Store, key: Key) -> u64 {
     std.bytes.load_u64_le(acc.data, 64)
 }
 
-priv fn test_seed_push_present(mut out: std.bytes.Bytes, key: Key, owner: Key, lamports: u64, executable: bool, data: [u8]) {
-    out.push_bytes(key.bytes)
-    out.push_byte(1)
-    out.push_bytes(owner.bytes)
-    out.push_u64_le(lamports)
-    out.push_byte(if executable { 1 } else { 0 })
-    out.push_u32_le(data.len().to_u32())
-    out.push_bytes(data)
-}
-
-priv fn test_seed_push_absent(mut out: std.bytes.Bytes, key: Key) {
-    out.push_bytes(key.bytes)
-    out.push_byte(0)
-}
-
 test "try_apply_native_fastpath handles multi-transfer System.Transfer, Memo, ComputeBudget, multi-signer, and atomic rollback" {
     let store = Store.new(std.crypto.SipKey.from_bytes([7; 16]))
     let alice = synth_key(1, 0xb1)
@@ -1193,53 +1171,7 @@ test "page_rpc_accounts_batch and page_rpc_statuses_batch serve atomic batches w
     assert capped_st.statuses.len() == 256
 }
 
-test "apply_rpc_seed decodes binary wire format safely and page_rpc_epoch formats epoch boundaries" {
-    let store = Store.new(std.crypto.SipKey.from_bytes([10; 16]))
-    let k_new = synth_key(1, 0xb5)
-    let k_absent = synth_key(2, 0xb5)
-    let k_newer = synth_key(3, 0xb5)
-    let k_stale = synth_key(4, 0xb5)
-    let k_older = synth_key(5, 0xb5)
-
-    // Pre-existing accounts to test monotonic freshness guard:
-    store.put_at(k_newer, Account { owner: SYSTEM, lamports: 9_999_999, data: [], executable: false }, 500_010)
-    store.put_at(k_stale, Account { owner: SYSTEM, lamports: 1_111_111, data: [], executable: false }, 500_020)
-    store.spoil(k_stale)
-    store.put_at(k_older, Account { owner: SYSTEM, lamports: 2_222_222, data: [], executable: false }, 500_000)
-
-    let wire = std.bytes.Bytes.with_capacity(512)
-    wire.push_u64_le(500_005) // slot
-    wire.push_u16_le(5)       // count
-    test_seed_push_present(mut wire, k_new, PUMP, 4_200_000, false, [0xaa, 0xbb, 0xcc, 0xdd])
-    test_seed_push_absent(mut wire, k_absent)
-    test_seed_push_present(mut wire, k_newer, SYSTEM, 123, false, [])         // must be skipped (changed 500_010 > 500_005)
-    test_seed_push_present(mut wire, k_stale, SYSTEM, 7_777_777, false, [])   // must overwrite (was stale)
-    test_seed_push_present(mut wire, k_older, TOKEN, 3_333_333, true, [9, 8]) // must overwrite (changed 500_000 <= 500_005)
-
-    let (seed_slot, keys, json) = apply_rpc_seed(mut store, wire.into_vec())
-    let resp = std.json.decode_bytes<RpcSeedResp>(json)?
-    assert seed_slot == 500_005 && resp.ok && resp.seeded == 4 && resp.slot == 500_005 && keys.len() == 4
-    let .Some(new_acc) = store.account(k_new) else { assert false; return }
-    let .Some(older_acc) = store.account(k_older) else { assert false; return }
-    assert store.sure(k_new) && store.balance(k_new) == 4_200_000 && new_acc.owner == PUMP && store.changed(k_new) == 500_005
-    assert std.bytes.eq(new_acc.data, [0xaa, 0xbb, 0xcc, 0xdd])
-    assert store.sure(k_absent) && store.balance(k_absent) == 0 && store.changed(k_absent) == 500_005
-    assert store.sure(k_newer) && store.balance(k_newer) == 9_999_999 && store.changed(k_newer) == 500_010 // preserved!
-    assert store.sure(k_stale) && store.balance(k_stale) == 7_777_777 && store.changed(k_stale) == 500_005
-    assert store.sure(k_older) && store.balance(k_older) == 3_333_333 && older_acc.executable
-
-    // Malformed payloads (truncated, count > 100, invalid present byte) fail atomically with ok=false.
-    let (_, bad_keys1, bad_json1) = apply_rpc_seed(mut store, [1, 2, 3])
-    let bad1 = std.json.decode_bytes<RpcSeedResp>(bad_json1)?
-    assert !bad1.ok && bad1.seeded == 0 && bad_keys1.is_empty()
-
-    let bad_count = std.bytes.Bytes.with_capacity(16)
-    bad_count.push_u64_le(500_005)
-    bad_count.push_u16_le(101)
-    let (_, bad_keys2, bad_json2) = apply_rpc_seed(mut store, bad_count.into_vec())
-    let bad2 = std.json.decode_bytes<RpcSeedResp>(bad_json2)?
-    assert !bad2.ok && bad2.seeded == 0 && bad_keys2.is_empty()
-
+test "page_rpc_epoch formats epoch boundaries" {
     // Epoch endpoint exact math & anchored flag.
     let ep_json = page_rpc_epoch(432_000 * 712 + 123_456, 290_111_222, 987_654_321, true)
     let ep = std.json.decode_bytes<RpcEpochResp>(ep_json)?

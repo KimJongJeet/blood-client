@@ -581,17 +581,6 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
         .Some(page_rpc_accounts_batch_verified(l.bank.store, l.market.slot, body, l.is_bank_hash_verified()))
     } else if path.eq(b"/market/rpc/statuses") {
         .Some(page_rpc_statuses_batch(l.market, body))
-    } else if path.eq(b"/market/rpc/seed") {
-        let rb_slot = match l.bank.spec_slot() { .Some((ss, _)) => ss, .None => l.market.slot }
-        if l.bank.spec_rollback(SPEC_ABORT_SUPERSEDED) is .Some(rb) {
-            l.spec_rollbacks += 1
-            l.pending_spec_rollbacks.push((rb_slot, move rb))
-        }
-        let (seed_slot, keys, json) = apply_rpc_seed(mut l.bank.store, body)
-        if keys.len() > 0 && seed_slot > 0 && seed_slot < l.market.slot {
-            l.replay_recent(seed_slot, keys)
-        }
-        .Some(move json)
     } else {
         .None
     }
