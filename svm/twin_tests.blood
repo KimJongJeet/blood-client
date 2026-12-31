@@ -684,6 +684,24 @@ test "a block that was read before the store forgot half of its accounts asks fo
     }
 }
 
+test "while nobody answers the store forgets nobody, for nobody could bring him back" {
+    let (f, l) = begun()?
+    // Nobody has named wallet 77 before, so there is a question on its way.
+    f.sends(who(1), who(77), SOL, 20, false)
+    l.receive(f.shut())
+    l.fill_turn()
+    l.bank.store.full = l.bank.store.len()
+    let had = l.bank.store.len()
+    let spoke = l.fill.spoke
+    l.fill.spoke = 0
+    l.fill_turn()
+    assert l.bank.store.len() >= had && l.bank.store.swept == 0
+    // Somebody answers again.
+    l.fill.spoke = spoke
+    l.fill_turn()
+    assert l.bank.store.swept > 0
+}
+
 test "a transaction whose payer has nothing is in a block, does nothing, and leaves nobody in doubt" {
     let (f, l) = begun()?
     f.open.push(spec_t_tx_with_sig(who(7), [sending(who(7), who(2), SOL)], who(99), 3))

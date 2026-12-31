@@ -547,6 +547,18 @@ test "the code of a program stays as long as somebody calls the program, and a l
     assert size > 100_000 && b.simulate(asked, false).loaded_size == size
 }
 
+test "an account that grows while there is no room is forgotten, and nobody takes it for what it was before" {
+    let b = small_bank()
+    b.store.whole = true
+    b.store.slot = 100
+    b.store.full = 0
+    b.store.margin = 0
+    let more = Step { program: SYSTEM, accounts: [(who(1), true, true)], data: [8, 0, 0, 0] }
+    more.data.push_u64_le(64)
+    assert went(b.run(draft(who(1), [more], who(99))))
+    assert !b.store.knows(who(1)) && b.store.swept == 100
+}
+
 test "a bundle leaves every mark of an account as it was" {
     let b = small_bank()
     let (a, second, third) = (who(1), who(95), who(96))
