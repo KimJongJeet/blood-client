@@ -12,7 +12,7 @@
 # them for each version of the format, by default 50,000.
 #
 # Usage: bash svm/sbpf-suite/run.sh [seed ...]
-# Needs Linux on x86-64, git, Rust, gcc, python3, rsync and Blood 0.0.23.
+# Needs Linux on x86-64, git, Rust, gcc, python3, rsync and Blood 0.0.28.
 # It works in $SBPF_SUITE_WORK, by default ~/.cache/blood-sbpf-suite, and begins with throwing away what it left
 # there the last time. Prints a table; the whole output of every row is in the folder `log` there.
 set -euo pipefail

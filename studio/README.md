@@ -1,6 +1,6 @@
 # Blood Studio Compiler Microservice (`studio/`)
 
-Sandboxed bare-metal Blood 0.0.23 to Solana sBPF v3 compiler and Blood SVM execution backend powering `bloodclient.app/studio`.
+Sandboxed bare-metal Blood 0.0.28 to Solana sBPF v3 compiler and Blood SVM execution backend powering `bloodclient.app/studio`.
 
 ## Endpoints
 
@@ -8,7 +8,7 @@ Sandboxed bare-metal Blood 0.0.23 to Solana sBPF v3 compiler and Blood SVM execu
 |---|---|---|
 | `GET` | `/health` | Toolchain readiness (`blood`, Solana LLVM v3, `svm`, `bwrap`), cache count, uptime |
 | `GET` | `/presets` | Returns the 6 built-in Blood Studio presets with safe and exploit variants |
-| `POST` | `/check` | Validates sandbox policy and runs `blood --json check` (~25 ms warm, <2 ms cached) |
+| `POST` | `/check` | Validates sandbox policy and runs `blood --json check` (0.2 to 0.6 s for a new source, answered at once when it was seen before) |
 | `POST` | `/compile` | Runs `blood build --target linux-arm64 --emit ir` -> `llvm-link` -> Blood IR retarget -> `opt` -> Solana `clang -mcpu=v3 -Oz` -> `ld.lld` -> `llvm-objdump -d` with SHA-256 content-addressed cache |
 | `POST` | `/run` | Executes a compiled `.so` ELF inside Blood's pure-Blood `svm` interpreter returning exact compute units, logs, and return code |
 
@@ -27,7 +27,7 @@ Sandboxed bare-metal Blood 0.0.23 to Solana sBPF v3 compiler and Blood SVM execu
 | Variable | Default | Description |
 |---|---|---|
 | `STUDIO_BIND` | `127.0.0.1:4795` | Bind address for the Axum HTTP listener |
-| `BLOOD_BIN` | `$HOME/.blood/bin/blood` | Path to Blood 0.0.23 compiler binary |
+| `BLOOD_BIN` | `$HOME/.blood/bin/blood` | Path to Blood 0.0.28 compiler binary |
 | `LLVM_BIN` | `/usr/bin` | Directory containing `llvm-link` and `opt` |
 | `SOLANA_LLVM_BIN` | `$HOME/.cache/solana/v1.57/platform-tools/llvm/bin` | Solana platform-tools LLVM directory (`clang`, `ld.lld`, `llvm-objdump`, `llvm-readelf`) |
 | `SVM_BIN` | `$HOME/.cache/blood-svm/runtime/bin/svm` | Path to Blood SVM binary |

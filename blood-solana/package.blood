@@ -11,4 +11,5 @@ Package {
         ]
     }
     unloaded: ["exploits/*.blood"]
+    toolchain: "0.0.28"
 }

@@ -1,0 +1,568 @@
+/// Times the hot paths of the node, on the block captured in `fixtures/`. No part of the node that ships: nothing in it calls
+/// `bench_main`.
+///
+///   node/blood.sh bench                                 builds the node with a way into this file and runs it
+///   ROUNDS=30 ONLY=certificate node/blood.sh bench      more rounds, one group: every line shows the fastest, the middle and
+///                                                       the slowest round
+///
+/// `ONLY` is one of ed25519, sign, sha, merkle, shred, block, reed-solomon, quic, x25519, turbine, packets, certificate, pool.
+/// To compare two compilers or two versions of the code, let their binaries (`$BLOOD_CLIENT_WORK/bin/bench`) take turns: a machine
+/// that does something else as well is up to three times slower from one minute to the next.
+namespace bloodclient
+
+/// One round is long enough that the clock and a switch of the scheduler do not matter.
+priv const BENCH_ROUND_NS: u64 = 40_000_000
+
+/// Prints one line: the name, how many a second in the fastest round, and nanoseconds each for the fastest, the middle and the slowest.
+priv fn bench_line(name: str, mut each: Vec<u64>) needs { std.sys.Stdio } {
+    each.sort_u64()
+    let low = each[0]
+    let mid = each[each.len() / 2]
+    let high = each[each.len() - 1]
+    let per_s = if low > 0 { 1_000_000_000_000 / low } else { 0 }
+    std.sys.Stdio.write_out("$name\t$per_s\t${low / 1000}.${low % 1000 / 100}\t${mid / 1000}.${mid % 1000 / 100}\t${high / 1000}.${high % 1000 / 100}\n") ?? ()
+}
+
+/// Whether the line `name` is asked for: `ONLY` holds a piece of its name, or nothing.
+priv fn bench_wants(only: str, name: str) -> bool { only.is_empty() || name.contains(only) }
+
+/// How often a piece of work that took `took` ns fits into a round.
+priv fn bench_times(took: u64) -> u64 { std.num.max(BENCH_ROUND_NS / std.num.max(took, 1), 1) }
+
+/// The real block, its shreds and everything that is signed in it.
+priv struct BenchData {
+    shreds: Vec<Vec<u8>>
+    block: Block
+    reading: Reading
+    start: [u8; 32]
+    maker: [u8; 32]
+}
+
+priv fn bench_shreds(name: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read("fixtures/$name.bin")?
+    let out: Vec<Vec<u8>> = []
+    for i in 0..file.len() / SHRED_SIZE { out.push(file.view_range(i * SHRED_SIZE, (i + 1) * SHRED_SIZE).to_vec()) }
+    out
+}
+
+priv fn bench_key(text: str) -> [u8; 32] fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_hex_decoded(text)?
+    key_of(bytes)
+}
+
+/// Puts the block together from all of its shreds, the leader's signature on every set included.
+priv fn bench_build(shreds: Vec<Vec<u8>>, maker: [u8; 32], cache: FecCache) -> Block {
+    let b = Block.new(486108995, maker)
+    for i in 0..shreds.len() {
+        let .Some(s) = read_shred(shreds[i]) else { continue }
+        let _ = b.take_cached(s, shreds[i], cache)
+    }
+    b
+}
+
+priv fn bench_data() -> BenchData needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let maker = bench_key("8137ad4edc6ae2fbeebc7285db96b48ef9a656ae03191b913ea8bce06845f4ee")?
+    let around = bench_shreds("neighbours")?
+    let parent = Block.new(486108994, maker)
+    for i in 0u64..2 { if read_shred(around[1 - i]) is .Some(s) { let _ = parent.take(s, around[1 - i]) } }
+    let start = parent.last_hash() ?? [0; 32]
+    let shreds = bench_shreds("block")?
+    let cache = FecCache.new()
+    let block = bench_build(shreds, maker, cache)
+    let reading = try { block.read(.Some(start))? } catch { Flaw.Unreadable => Reading.empty(), Flaw.Unordered => Reading.empty(), Flaw.BrokenChain => Reading.empty(), Flaw.BadSignature => Reading.empty() }
+    BenchData { shreds: move shreds, block: move block, reading: move reading, start, maker }
+}
+
+/// Every signature of the block once. `ours` is `ed25519.blood`, otherwise the one of Blood's library.
+priv fn bench_signatures(x: Reading, ours: bool) -> u64 {
+    let good: u64 = 0
+    for i in 0..x.signed.len() {
+        let s = x.signed[i]
+        let key = key_of(x.body[s.key..s.key + 32])
+        let seal = x.body[s.seal..s.seal + SIGNATURE]
+        let text = x.body[s.from..s.to]
+        let is_good = if ours { is_signed_by(key, text, seal) } else { std.crypto.ed25519_verify_bytes(key, text, seal) == .Valid }
+        if is_good { good += 1 }
+    }
+    good
+}
+
+/// The nanoseconds that one of `n` pieces of work takes, times 1000.
+priv fn bench_each(from: u64, to: u64, n: u64) -> u64 { (to - from) * 1000 / n }
+
+pub fn bench_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Threads } {
+    let why: str = try { bench_run()?; "" } catch {
+        std.sys.IoError { path, .. } => "cannot read $path",
+        std.Malformed { .. } => "a key is malformed",
+    }
+    if why.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("bench stopped: $why")
+    1
+}
+
+priv fn bench_run() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError, std.Malformed } {
+    let rounds = std.num.parse_u64(std.sys.Env.var_non_empty("ROUNDS") ?? "15") ?? 15
+    let only = std.sys.Env.var_non_empty("ONLY") ?? ""
+    let d = bench_data()?
+    let count = d.reading.signed.len()
+    let sink: u64 = 0
+    std.sys.Stdio.write_out("path\tper second\tfastest ns\tmiddle ns\tslowest ns\n") ?? ()
+
+    // Ed25519, on the signatures of the real block.
+    for ours in [true, false] {
+        let name = if ours { "ed25519 check, ours" } else { "ed25519 check, library" }
+        if !bench_wants(only, name) { continue }
+        let each: Vec<u64> = []
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            let good: u64 = 0
+            for _ in 0u64..4 { good += bench_signatures(d.reading, ours) }
+            let to = std.perf.now_ns()
+            if good != count * 4 { std.sys.Stdio.eprintln("a signature of the real block does not hold: $good of ${count * 4}") }
+            each.push(bench_each(from, to, count * 4))
+        }
+        bench_line(name, mut each)
+    }
+
+    // Signing: every question for a shred and every ping carries one.
+    let ask: [u8; 160] = [3; 160]
+    if bench_wants(only, "sign, ours") {
+        let me = Identity.from_seed([7; 32])
+        let each: Vec<u64> = []
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for i in 0u64..2000 {
+                ask[i % 160] = i.to_u8()
+                sink = sink.wrapping_add(me.sign(ask)[0].to_u64())
+            }
+            let to = std.perf.now_ns()
+            each.push(bench_each(from, to, 2000))
+        }
+        bench_line("sign, ours", mut each)
+    }
+    if bench_wants(only, "sign, library") {
+        let slow: Vec<u64> = []
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for i in 0u64..1000 {
+                ask[i % 160] = i.to_u8()
+                sink = sink.wrapping_add(std.crypto.ed25519_sign_bytes([7; 32], ask)[0].to_u64())
+            }
+            let to = std.perf.now_ns()
+            slow.push(bench_each(from, to, 1000))
+        }
+        bench_line("sign, library", mut slow)
+    }
+
+    // SHA-256 and SHA-512 over a small, a middle and a large piece.
+    for size in [40u64, 1000, 65536] {
+        if !bench_wants(only, "sha") { break }
+        let text: Vec<u8> = []
+        for i in 0..size { text.push((i * 7).to_u8()) }
+        let n = bench_times(size * 1 + 100)
+        let each: Vec<u64> = []
+        let wide: Vec<u64> = []
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for i in 0..n {
+                text[i % size] = i.to_u8()
+                sink = sink.wrapping_add(std.crypto.sha256(text)[0].to_u64())
+            }
+            let to = std.perf.now_ns()
+            each.push(bench_each(from, to, n))
+            let some = n / 2 + 1
+            for i in 0..some {
+                text[i % size] = i.to_u8()
+                let h = std.crypto.Sha512.new()
+                h.update(text)
+                let out: [u8; 64] = [0; 64]
+                h.finish_into_wipe(mut out)
+                sink = sink.wrapping_add(out[0].to_u64())
+            }
+            wide.push(bench_each(to, std.perf.now_ns(), some))
+        }
+        bench_line("sha256 of $size bytes", mut each)
+        bench_line("sha512 of $size bytes", mut wide)
+    }
+
+    // The tree over the 64 shreds of a set.
+    if bench_wants(only, "merkle") {
+        let each: Vec<u64> = []
+        let tops: Vec<u64> = []
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for _ in 0u64..200 {
+                let leaves: Vec<[u8; 32]> = Vec.with_capacity(64)
+                for i in 0u64..64 { leaves.push(shred_leaf_hash(d.shreds[i][64..1083])) }
+                sink = sink.wrapping_add(merkle_root_of_leaves(leaves)[0].to_u64())
+            }
+            let to = std.perf.now_ns()
+            each.push(bench_each(from, to, 200))
+            let leaves: Vec<[u8; 32]> = Vec.with_capacity(64)
+            for i in 0u64..64 { leaves.push(shred_leaf_hash(d.shreds[i][64..1083])) }
+            let again = std.perf.now_ns()
+            for i in 0u64..4000 {
+                leaves[i % 64][0] = i.to_u8()
+                sink = sink.wrapping_add(merkle_root_of_leaves(leaves)[0].to_u64())
+            }
+            tops.push(bench_each(again, std.perf.now_ns(), 4000))
+        }
+        bench_line("merkle, 64 shreds and tree", mut each)
+        bench_line("merkle, tree of 64 leaves", mut tops)
+    }
+
+    // Shreds: shape and proof of one.
+    if bench_wants(only, "shred") {
+        let each: Vec<u64> = []
+        let n = d.shreds.len()
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for _ in 0u64..40 {
+                for i in 0..n { if read_shred(d.shreds[i]) is .Some(s) { sink = sink.wrapping_add(s.root[0].to_u64()) } }
+            }
+            each.push(bench_each(from, std.perf.now_ns(), n * 40))
+        }
+        bench_line("shred, shape and proof", mut each)
+    }
+
+    // The whole block: out of its shreds, and then read, without the signatures of its transactions.
+    if bench_wants(only, "block") {
+        let cache = FecCache.new()
+        let each: Vec<u64> = []
+        let reads: Vec<u64> = []
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for _ in 0u64..8 { sink = sink.wrapping_add(bench_build(d.shreds, d.maker, cache).size()) }
+            let to = std.perf.now_ns()
+            each.push(bench_each(from, to, 8))
+            for _ in 0u64..40 {
+                let done = try { d.block.read(.Some(d.start))?.transactions } catch { Flaw.Unreadable => 0, Flaw.Unordered => 0, Flaw.BrokenChain => 0, Flaw.BadSignature => 0 }
+                if done != 247 { std.sys.Stdio.eprintln("the real block was read wrong") }
+            }
+            reads.push(bench_each(to, std.perf.now_ns(), 40))
+        }
+        bench_line("block, out of 416 shreds", mut each)
+        bench_line("block, read 247 transactions", mut reads)
+    }
+
+    // Reed-Solomon: a set of 32 and 32 with some of the first gone.
+    if bench_wants(only, "reed-solomon") {
+        let cache = FecCache.new()
+        let whole: Vec<Vec<u8>> = []
+        for i in 0u64..32 { whole.push(d.shreds[i][64..64 + 987].to_vec()) }
+        let parity = fec_encode_with_cache(cache, whole, 32) ?? []
+        for gone in [1u64, 8, 16, 32] {
+            let each: Vec<u64> = []
+            for _ in 0..rounds {
+                let all: u64 = 0
+                let times = 400 / gone + 8
+                for _ in 0..times {
+                    let shards: Vec<Vec<u8>> = Vec.with_capacity(64)
+                    let present: Vec<bool> = Vec.with_capacity(64)
+                    for i in 0u64..32 {
+                        shards.push(if i < gone { [] } else { whole[i].clone() })
+                        present.push(i >= gone)
+                    }
+                    for p in 0u64..32 {
+                        shards.push(if p < gone { parity[p].clone() } else { [] })
+                        present.push(p < gone)
+                    }
+                    let from = std.perf.now_ns()
+                    let is_done = fec_reconstruct_with_cache(cache, 32, 32, mut shards, mut present, false)
+                    all += std.perf.now_ns() - from
+                    if !is_done || shards[0] != whole[0] { std.sys.Stdio.eprintln("Reed-Solomon gave back something else") }
+                }
+                each.push(all * 1000 / times)
+            }
+            bench_line("reed-solomon, $gone of 32 gone", mut each)
+        }
+        let each: Vec<u64> = []
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for _ in 0u64..20 { sink = sink.wrapping_add((fec_encode_with_cache(cache, whole, 32) ?? []).len()) }
+            each.push(bench_each(from, std.perf.now_ns(), 20))
+        }
+        bench_line("reed-solomon, write 32", mut each)
+    }
+
+    // What a line to a leader is made of: the cover over a packet, on and off, and the key of a new line.
+    if bench_wants(only, "quic") {
+        let shield = Shield.new([5; 32])
+        let head: [u8; 20] = [0x41; 20]
+        let text: Vec<u8> = []
+        for i in 0u64..1200 { text.push(i.to_u8()) }
+        let each: Vec<u64> = []
+        let opens: Vec<u64> = []
+        let sealed = std.bytes.Bytes.with_capacity(2048)
+        let plain = std.bytes.Bytes.with_capacity(2048)
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for i in 0u64..8000 {
+                sealed.clear()
+                shield.seal(head, i, text, mut sealed)
+                sink = sink.wrapping_add(sealed.len())
+            }
+            let to = std.perf.now_ns()
+            each.push(bench_each(from, to, 8000))
+            for _ in 0u64..8000 {
+                plain.clear()
+                let _ = shield.open(sealed, 18, 7999, mut plain)
+                sink = sink.wrapping_add(plain.len())
+            }
+            opens.push(bench_each(to, std.perf.now_ns(), 8000))
+        }
+        bench_line("quic, seal 1200 bytes", mut each)
+        bench_line("quic, open 1200 bytes", mut opens)
+    }
+    if bench_wants(only, "x25519, one key") {
+        let each: Vec<u64> = []
+        let mine: [u8; 32] = [3; 32]
+        for _ in 0..rounds {
+            let from = std.perf.now_ns()
+            for i in 0u64..200 {
+                mine[0] = i.to_u8()
+                sink = sink.wrapping_add(std.crypto.x25519_public(mine)[0].to_u64())
+            }
+            each.push(bench_each(from, std.perf.now_ns(), 200))
+        }
+        bench_line("x25519, one key", mut each)
+    }
+    if bench_wants(only, "turbine") { bench_turbine(rounds, d) }
+    if bench_wants(only, "packets") { bench_packets(rounds, d.shreds)? }
+    if bench_wants(only, "certificate") { bench_certificate(rounds) }
+    if bench_wants(only, "pool") { bench_pool(rounds, d.reading) }
+    if sink == 1 { std.sys.Stdio.eprintln("$sink") }
+}
+
+/// The parity pieces of the real block as its leader sent them: made again from the data, and good only if they lead to the
+/// root the leader signed. A set whose pieces do not is left empty.
+priv fn bench_parity(shreds: Vec<Vec<u8>>, cache: FecCache) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let len = erasure_shard_len(false)
+    for set in 0..shreds.len() / 32 {
+        let first = shreds[set * 32]
+        let shards: Vec<Vec<u8>> = []
+        let leaves: Vec<[u8; 32]> = []
+        for i in 0u64..32 {
+            let one = shreds[set * 32 + i]
+            shards.push(one[64..64 + len].to_vec())
+            leaves.push(shred_leaf_hash(one[64..64 + len + 32]))
+        }
+        let parity = fec_encode_with_cache(cache, shards, 32) ?? []
+        let texts: Vec<Vec<u8>> = []
+        for i in 0u64..32 {
+            let t = std.bytes.Bytes.with_capacity(CODING_SHRED_SIZE)
+            t.push_byte(0x66)
+            t.push_bytes(first[65..73])
+            t.push_u32_le((set * 32 + i).to_u32())
+            t.push_bytes(first[77..79])
+            t.push_u32_le((set * 32).to_u32())
+            t.push_u16_le(32)
+            t.push_u16_le(32)
+            t.push_u16_le(i.to_u16())
+            t.push_bytes(parity[i])
+            t.push_bytes(first[64 + len..64 + len + 32])
+            leaves.push(shred_leaf_hash(t))
+            texts.push(t.into_vec())
+        }
+        let is_real = if read_shred(first) is .Some(s) { s.root == merkle_root_of_leaves(leaves) } else { false }
+        for i in 0u64..32 {
+            let packet: Vec<u8> = []
+            if is_real {
+                packet.push_bytes(first[0..64])
+                packet.push_bytes(texts[i])
+                let branch = merkle_branch_packed(leaves, 32 + i)
+                for step in 0u64..6 { packet.push_bytes(branch[step * 21 + 1..step * 21 + 21]) }
+            }
+            out.push(move packet)
+        }
+    }
+    out
+}
+
+/// The block as turbine brings it: the 64 pieces of a set in any order. Whatever is missing when 32 of them are here is
+/// worked out, and the rest is dropped unread.
+priv fn bench_turbine(rounds: u64, d: BenchData) needs { std.sys.Stdio } {
+    let cache = FecCache.new()
+    let parity = bench_parity(d.shreds, cache)
+    let real: u64 = 0
+    for one in parity { if one.len() == CODING_SHRED_SIZE { real += 1 } }
+    // The last set carries a second signature and has another shape, so its data comes in alone.
+    if real + 32 != parity.len() { std.sys.Stdio.eprintln("only $real of ${parity.len()} parity pieces are those of the leader") }
+    let rng = std.rand.seeded(7)
+    let each: Vec<u64> = []
+    let worked: u64 = 0
+    for _ in 0..rounds {
+        let order: Vec<u64> = []
+        for set in 0..d.shreds.len() / 32 {
+            let some: Vec<u64> = []
+            for i in 0u64..64 { some.push(set * 64 + i) }
+            for i in 0u64..63 { let j = i + rng.below(64 - i); let x = some[i]; some[i] = some[j]; some[j] = x }
+            for x in some { order.push(x) }
+        }
+        let from = std.perf.now_ns()
+        for _ in 0u64..4 {
+            let b = Block.new(486108995, d.maker)
+            for x in order {
+                let set = x / 64
+                if b.set_complete(set) { continue }
+                let i = set * 32 + x % 32
+                if x % 64 < 32 {
+                    let .Some(s) = read_shred(d.shreds[i]) else { continue }
+                    let _ = b.take_cached(s, d.shreds[i], cache)
+                } else {
+                    let .Some(cs) = read_coding_shred(parity[i]) else { continue }
+                    let (_, some) = b.take_coding_cached(cs, parity[i], cache)
+                    worked += some
+                }
+            }
+            if !b.is_whole() || b.size() != d.block.size() { std.sys.Stdio.eprintln("the block did not come together") }
+        }
+        each.push(bench_each(from, std.perf.now_ns(), 4))
+    }
+    bench_line("turbine, block out of mixed pieces", mut each)
+    if worked == 0 { std.sys.Stdio.eprintln("nothing was worked out") }
+}
+
+/// The way of a packet into the loop, from one socket of this machine to another: bursts of 32, each with one question to
+/// the kernel about which socket has something, and that question alone.
+priv fn bench_packets(rounds: u64, shreds: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let there = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move there)
+    let here = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move here)
+    std.sys.Net.set_nonblocking(here, true)?
+    let door = std.sys.SocketAddr.localhost(std.sys.Net.local_port(here)?)
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, here.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let inbox = std.bytes.Bytes.with_capacity(2048)
+    let ins: Vec<u64> = []
+    let outs: Vec<u64> = []
+    let asks: Vec<u64> = []
+    for _ in 0..rounds {
+        let took: u64 = 0
+        let gave: u64 = 0
+        let got: u64 = 0
+        for burst in 0u64..200 {
+            let from = std.perf.now_ns()
+            for i in 0u64..32 { let _ = std.sys.Net.send_to(there, door, shreds[(burst * 32 + i) % shreds.len()])? }
+            let sent = std.perf.now_ns()
+            gave += sent - from
+            std.sys.Poll.wait(mut poll, mut ready, .Some(0))?
+            for event in ready {
+                if event.token.raw != 1 { continue }
+                while next_packet(here, mut inbox) is .Some(_) { got += 1 }
+            }
+            took += std.perf.now_ns() - sent
+        }
+        if got != 6400 { std.sys.Stdio.eprintln("$got of 6400 packets arrived") }
+        ins.push(took * 1000 / 6400)
+        outs.push(gave * 1000 / 6400)
+        let from = std.perf.now_ns()
+        for _ in 0u64..20000 { std.sys.Poll.wait(mut poll, mut ready, .Some(0))? }
+        asks.push(bench_each(from, std.perf.now_ns(), 20000))
+    }
+    bench_line("packets, one in", mut ins)
+    bench_line("packets, one out", mut outs)
+    bench_line("packets, which socket has some", mut asks)
+}
+
+/// A certificate as the network makes one for every block: 646 of 680 validators with one signature, against the table of
+/// their keys, and the parts of that work.
+priv fn bench_certificate(rounds: u64) needs { std.sys.Stdio } {
+    let epoch = VotorEpoch.new(7)
+    let keys: Vec<[u8; 48]> = []
+    let point = bls_sk_to_pk_g1(bls_scalar_from_u64(1000))
+    let sum: u64 = 0
+    let signers: Vec<u64> = []
+    for i in 0u64..680 {
+        keys.push(bls_g1_compress(point))
+        if i < 646 { sum += 1000 + i; signers.push(i) }
+        point = bls_g1_add(point, bls_g1_generator())
+    }
+    let table: Vec<u64> = []
+    let from = std.perf.now_ns()
+    for key in keys { if !epoch.add_validator(key, 1000) { std.sys.Stdio.eprintln("a key of the table does not hold") } }
+    table.push(bench_each(from, std.perf.now_ns(), 680))
+    let text = votor_signing_message(7, .FinalizeFast, 486108994, [9; 32])
+    let seal = bls_g2_compress(bls_sign_g2(bls_scalar_from_u64(sum), text))
+    let cert = VotorCertificate {
+        epoch: 7
+        kind: .FinalizeFast
+        slot: 486108994
+        block_hash: [9; 32]
+        bitset_kind: .Base2
+        signers: votor_encode_base2(signers, 680)
+        signature: seal
+    }
+    let whole: Vec<u64> = []
+    let adds: Vec<u64> = []
+    let texts: Vec<u64> = []
+    let pairs: Vec<u64> = []
+    let minus = bls_g1_neg(bls_g1_generator())
+    let sig = bls_g2_decompress(seal) ?? bls_g2_infinity()
+    for _ in 0..rounds {
+        let from = std.perf.now_ns()
+        for _ in 0u64..4 { if votor_verify_certificate(epoch, cert).status != .Accepted { std.sys.Stdio.eprintln("the certificate does not hold") } }
+        let checked = std.perf.now_ns()
+        whole.push(bench_each(from, checked, 4))
+        let all = bls_g1_infinity()
+        for _ in 0u64..4 {
+            all = bls_g1_infinity()
+            for i in 0u64..646 { all = bls_g1_add(all, epoch.validators[i].pk_point) }
+        }
+        let added = std.perf.now_ns()
+        adds.push(bench_each(checked, added, 4))
+        let there = bls_g2_infinity()
+        for _ in 0u64..4 { there = bls_hash_to_g2(text) }
+        let mapped = std.perf.now_ns()
+        texts.push(bench_each(added, mapped, 4))
+        for _ in 0u64..4 { if !bls_pairing_product_is_one(all, there, minus, sig) { std.sys.Stdio.eprintln("the pairing does not hold") } }
+        pairs.push(bench_each(mapped, std.perf.now_ns(), 4))
+    }
+    bench_line("certificate, 646 validators", mut whole)
+    bench_line("certificate, their keys added", mut adds)
+    bench_line("certificate, text on the curve", mut texts)
+    bench_line("certificate, two pairings", mut pairs)
+    bench_line("certificate, one key of the table", mut table)
+}
+
+/// The signatures of the block in pieces of 16 through four threads, and an empty piece there and back.
+priv fn bench_pool(rounds: u64, x: Reading) needs { std.sys.Threads, std.sys.Stdio } {
+    let pool = VerifyPool.start(4)
+    let whole: Vec<u64> = []
+    let empties: Vec<u64> = []
+    for _ in 0..rounds {
+        let from = std.perf.now_ns()
+        let jobs: u64 = 0
+        let at: u64 = 0
+        while at < x.signed.len() {
+            let items: Vec<VerifyItem> = []
+            while at < x.signed.len() && items.len() < 16 {
+                let s = x.signed[at]
+                let seal: [u8; 64] = [0; 64]
+                for i in 0u64..64 { seal[i] = x.body[s.seal + i] }
+                items.push(VerifyItem { key: key_of(x.body[s.key..s.key + 32]), seal, msg: x.body[s.from..s.to].to_vec() })
+                at += 1
+            }
+            if pool.try_submit(VerifyJob { slot: 1, kind: .BlockChunk, raw_txs: [], items: move items }) is .None { jobs += 1 }
+        }
+        let done: Vec<VerifyResult> = []
+        while done.len() < jobs { let _ = pool.drain_results(mut done) }
+        for one in done { if one.failed { std.sys.Stdio.eprintln("the pool refused a good signature") } }
+        whole.push(bench_each(from, std.perf.now_ns(), 1))
+        let again = std.perf.now_ns()
+        for _ in 0u64..200 {
+            let none: Vec<VerifyResult> = []
+            if pool.try_submit(VerifyJob { slot: 1, kind: .BlockChunk, raw_txs: [], items: [] }) is .Some(_) { continue }
+            while none.is_empty() { let _ = pool.drain_results(mut none) }
+        }
+        empties.push(bench_each(again, std.perf.now_ns(), 200))
+    }
+    VerifyPool.close(move pool)
+    bench_line("pool, signatures of a block", mut whole)
+    bench_line("pool, empty there and back", mut empties)
+}

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 // WSL only hands on the variables that WSLENV names.
-const HANDED_ON = ["RPC_URL", "WALLET", "BLOOD_CLIENT_WORK", "LLVM_BIN", "SOLANA_LLVM_BIN", "SOLANA_BIN", "SEND_KEY"];
+const HANDED_ON = ["RPC_URL", "WALLET", "BLOOD_CLIENT_WORK", "LLVM_BIN", "SOLANA_LLVM_BIN", "SOLANA_BIN", "SEND_KEY", "BLOOD_TOOLCHAIN"];
 
 /** The command and arguments that run a Bash line in Linux, with `$1` standing for the project folder. */
 export function linux(line) {

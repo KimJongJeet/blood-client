@@ -3,9 +3,9 @@
 // against published Solana mainnet constant-product AMM ranges.
 //
 // Knuth Algorithm D (2-step 32-bit native sBPF v3 `div64` in `amm/wide.blood`) reduced
-// swap own CU from 6,005 -> 3,497 (-2,508 CU / -41.8%), SPL-SPL swap total from 6,215 -> 3,707,
-// SPL-T22 swap total from 8,663 -> 6,151, deposit own CU from 9,819 -> 5,025 (-4,794 CU),
-// and withdraw own CU from 7,240 -> 4,726 (-2,514 CU).
+// swap own CU from 6,005 -> 3,493 (-2,512 CU / -41.8%), SPL-SPL swap total from 6,215 -> 3,703,
+// SPL-T22 swap total from 8,663 -> 6,147, deposit own CU from 9,819 -> 5,020 (-4,799 CU),
+// and withdraw own CU from 7,240 -> 4,721 (-2,519 CU).
 //
 // Run via: bash amm/amm.sh bench   (or: node amm/test/bench-compare.ts [--json])
 import { createHash } from "node:crypto";

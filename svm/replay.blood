@@ -399,7 +399,7 @@ fn Live.replay_blocks(mut l: Live, mut feed: Feed, crew: Vec<Clerk>, side: Clerk
         let now = std.perf.now_ns()
         if feed.rests() && now >= look && !feed.closing && (!running || line.len() + l.fill.parcels.len() == 0) {
             look = now + REPLAY_REST_NS
-            let tip = provide { http.ClientFetch(clerk_reach(blocks)) } { newest_slot(blocks) }
+            let tip = provide { tls.Disabled, http.ClientFetch(clerk_reach(blocks)) } { newest_slot(blocks) }
             if tip is .Some(slot) {
                 feed.tip = std.num.max(feed.tip, slot)
                 if feed.tip <= feed.last + REPLAY_SURE + REPLAY_NEAR && feed.rests() {
@@ -411,7 +411,7 @@ fn Live.replay_blocks(mut l: Live, mut feed: Feed, crew: Vec<Clerk>, side: Clerk
         if feed.tries >= REPLAY_TRIES {
             // If it answers and has nothing, that is the end.
             feed.tries = 0
-            let there = provide { http.ClientFetch(clerk_reach(blocks)) } { newest_slot(blocks) } is .Some
+            let there = provide { tls.Disabled, http.ClientFetch(clerk_reach(blocks)) } { newest_slot(blocks) } is .Some
             if there { std.sys.Stdio.eprintln("replay: ${feed.lacks}"); if goal == .End { feed.close() } }
         }
         if !running && l.fill.phase == .Run && (line.len() >= REPLAY_FIRST || feed.over()) {

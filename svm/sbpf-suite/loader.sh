@@ -11,7 +11,7 @@
 #
 # Usage: bash svm/sbpf-suite/loader.sh [batches]
 # A batch has 40,000 programs and its number is its seed. By default there are 25 of them, a million programs.
-# Needs Linux, git, Rust, gcc, rsync and Blood 0.0.23. Works in $SBPF_SUITE_WORK/loader, by default
+# Needs Linux, git, Rust, gcc, rsync and Blood 0.0.28. Works in $SBPF_SUITE_WORK/loader, by default
 # ~/.cache/blood-sbpf-suite/loader. Ends with 0 only if there was no difference.
 set -euo pipefail
 

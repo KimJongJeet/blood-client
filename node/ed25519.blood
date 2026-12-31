@@ -1,5 +1,5 @@
-/// Checking and writing Ed25519 signatures. This is the code of Blood's own library (`std/crypto/ed25519.blood`, version
-/// 0.0.23, MIT, copyright 2026 Anomaly) but for its smallest steps, `add_on` and `take_off`.
+/// Checking and writing Ed25519 signatures. This is the code of Blood's own library (`std/crypto/ed25519.blood` in
+/// version 0.0.23 of Blood, MIT, copyright 2026 Anomaly) but for its smallest steps, `add_on` and `take_off`.
 ///
 /// The compiler cuts a program into parts, and the library's two are not at hand in all of them. Where they are missing,
 /// every addition is a call, and a check takes 160 microseconds in place of 40. Which parts have them changes with

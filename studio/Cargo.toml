@@ -2,7 +2,7 @@
 name = "blood-studio"
 version = "0.1.0"
 edition = "2021"
-description = "Sandboxed bare-metal Blood 0.0.23 -> Solana sBPF v3 compiler and Blood SVM runner microservice"
+description = "Sandboxed bare-metal Blood 0.0.28 -> Solana sBPF v3 compiler and Blood SVM runner microservice"
 
 [[bin]]
 name = "blood-studio"

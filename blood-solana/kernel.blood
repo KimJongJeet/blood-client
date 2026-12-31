@@ -2,7 +2,7 @@
 ///
 /// This is the ONLY file in `blood-solana` that touches `std.Unsafe`, raw pointers, or
 /// Solana C-ABI syscalls. Every capability service (`SolRead`, `SolWrite`, `SolCpi`, `SolSysvar`)
-/// compiles with zero runtime dispatch overhead under Blood 0.0.23 -> LLVM -> sBPF v3 `-Oz`,
+/// compiles with zero runtime dispatch overhead under Blood 0.0.28 -> LLVM -> sBPF v3 `-Oz`,
 /// while letting user DeFi programs remain 100% free of `std.Unsafe`.
 namespace sol.kernel
 

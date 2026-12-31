@@ -12,7 +12,7 @@ use tokio::process::Command;
 
 use crate::queue::{Place, Turn};
 
-pub const BLOOD_VERSION: &str = "0.0.23";
+pub const BLOOD_VERSION: &str = "0.0.28";
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
 pub const MAX_ELF_BYTES: usize = 256 * 1024;
 pub const MAX_CMD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -605,7 +605,7 @@ pub fn validate_source(source: &str) -> Result<ValidatedSource, ValidationError>
 
     let entry_pkg = "studio".to_string();
     let package_manifest = format!(
-        "Package {{\n    name: \"{entry_pkg}\"\n    version: \"0.1.0\"\n    caps: []\n    entry: \"{entry_pkg}.main\"\n    ffi: Ffi {{ symbols: [{quoted_syms}] }}\n}}\n"
+        "Package {{\n    name: \"{entry_pkg}\"\n    version: \"0.1.0\"\n    toolchain: \"{BLOOD_VERSION}\"\n    caps: []\n    entry: \"{entry_pkg}.main\"\n    ffi: Ffi {{ symbols: [{quoted_syms}] }}\n}}\n"
     );
 
     Ok(ValidatedSource {
@@ -629,7 +629,7 @@ fn extract_quoted_string(s: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Parses Blood 0.0.23 `--json check` diagnostic strings into structured diagnostics.
+/// Parses Blood 0.0.28 `--json check` diagnostic strings into structured diagnostics.
 pub fn parse_blood_diagnostics(raw_diags: &[String]) -> Vec<DiagnosticItem> {
     raw_diags.iter().map(|raw| parse_one_diagnostic(raw)).collect()
 }
@@ -1049,6 +1049,8 @@ pub fn build_bwrap_args(
         "--setenv".into(), "PATH".into(), "/usr/bin:/bin".into(),
         "--setenv".into(), "TMPDIR".into(), "/tmp".into(),
         "--setenv".into(), "HOME".into(), home,
+        // There is no network in here, and Blood does not even start git or curl to look for one.
+        "--setenv".into(), "BLOOD_OFFLINE".into(), "1".into(),
         "--".into(),
         "/usr/bin/prlimit".into(),
     ]);
@@ -1332,7 +1334,7 @@ pub async fn check_source(
     Ok(resp)
 }
 
-/// Runs the complete Blood 0.0.23 -> LLVM IR strip -> Solana LLVM sBPF v3 -> ld.lld -> llvm-objdump pipeline.
+/// Runs the complete Blood 0.0.28 -> LLVM IR strip -> Solana LLVM sBPF v3 -> ld.lld -> llvm-objdump pipeline.
 pub async fn compile_source(
     cfg: &ToolchainConfig,
     cache: &CompilerCache,
@@ -1352,7 +1354,7 @@ pub async fn compile_source(
         return Ok(known);
     }
 
-    // Run check first so compile errors return clean Blood 0.0.23 structured diagnostics.
+    // Run check first so compile errors return clean Blood 0.0.28 structured diagnostics.
     let check = check_source(cfg, cache, turn, source).await?;
     if !check.ok {
         return Ok(CompileResponse {
@@ -1377,7 +1379,7 @@ pub async fn compile_source(
             rodata_size_bytes: 0,
             so_base64: String::new(),
             diagnostics: check.diagnostics,
-            error: Some("Blood 0.0.23 refused compilation at type/safety check.".into()),
+            error: Some("Blood 0.0.28 refused compilation at type/safety check.".into()),
             mode: cfg.execution_mode().to_string(),
             sandboxed: cfg.sandbox_active(),
         });
@@ -2025,6 +2027,7 @@ pub fn main() {}
             "--clearenv",
             "--bind",
             "--chdir",
+            "BLOOD_OFFLINE",
             "--",
         ] {
             assert!(

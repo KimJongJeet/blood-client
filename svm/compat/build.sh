@@ -44,7 +44,7 @@ rsync -a --delete \
     --exclude '*' \
     "$SVM_DIR/" "$WS/svm/"
 
-# Move `grants` out of staged `svm/package.blood` into `workspace.blood` (Blood workspace rule)
+# Move `grants` and `toolchain` out of staged `svm/package.blood` into `workspace.blood` (Blood workspace rule)
 # without ever modifying the repository's `svm/package.blood`.
 python3 - "$SVM_DIR/package.blood" "$WS/svm/package.blood" "$WS/workspace.blood" <<'PY'
 import re, sys
@@ -72,10 +72,15 @@ if m:
     line_start = text.rfind("\n", 0, start)
     cut_start = line_start if line_start != -1 else start
     pkg_clean = text[:cut_start] + text[end:]
+pin = re.search(r'^[ \t]*toolchain: "[\d.]+"\n', pkg_clean, re.M)
+if pin:
+    pkg_clean = pkg_clean.replace(pin.group(0), "")
 open(dst_pkg, "w", encoding="utf-8").write(pkg_clean)
 ws = 'Workspace {\n    members: ["svm", "compat"]\n'
 if grants_block:
     ws += f"    {grants_block}\n"
+if pin:
+    ws += pin.group(0)
 ws += "}\n"
 open(dst_ws, "w", encoding="utf-8").write(ws)
 PY

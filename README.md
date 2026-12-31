@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://bloodclient.app/verify"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fbloodclient.app%2Fapi%2Flive&query=%24.passed&label=blocks%20verified&color=d3202b&labelColor=111111" alt="Blocks verified since the node's last start"></a>
   <a href="https://bloodclient.app/nodes"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fbloodclient.app%2Fapi%2Flive&query=%24.nodes&label=nodes%20seen&color=d3202b&labelColor=111111" alt="Solana nodes seen"></a>
-  <img src="https://img.shields.io/badge/written%20in-Blood%200.0.23-d3202b?labelColor=111111" alt="Written in Blood 0.0.23">
+  <img src="https://img.shields.io/badge/written%20in-Blood%200.0.28-d3202b?labelColor=111111" alt="Written in Blood 0.0.28">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-d3202b?labelColor=111111" alt="MIT license"></a>
 </p>
 
@@ -143,11 +143,12 @@ In 21 of the 32 benchmarks of their crate our JIT is faster than theirs in the v
 
 Blood builds for Linux, not for Solana. [`amm/build.mjs`](amm/build.mjs) takes the LLVM code that Blood writes, cuts its runtime out, and has Solana's own LLVM make a program of it.
 
-Mainnet runs **version 1** at `PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm`: 16,496 bytes, built from commit `3085332`. This branch holds **version 2**, 17,464 bytes, which needs 42% fewer compute units of its own for a swap and is not on mainnet. So a build of this branch does not match mainnet, and one of that commit does:
+Mainnet runs **version 1** at `PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm`: 16,496 bytes, built from commit `3085332`. This branch holds **version 2**, 17,408 bytes, which needs 42% fewer compute units of its own for a swap and is not on mainnet. So a build of this branch does not match mainnet, and one of that commit does, with the compiler of that day, version 0.0.23 of Blood:
 
 ```sh
 git checkout 3085332
-RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
+blood toolchain install 0.0.23   # version 0.0.23 of Blood goes beside the one you have
+BLOOD_TOOLCHAIN=0.0.23 RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
 ```
 
 [docs/amm.md](docs/amm.md) has the formulas, the instructions and the tests.
@@ -171,10 +172,10 @@ RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
 You need Linux, or Windows with Ubuntu in WSL, and:
 
 - Node.js 24
-- Blood 0.0.23 for `node/`, `svm/` and the programs:
+- Blood 0.0.28 for `node/`, `svm/` and the programs:
   ```sh
   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-  sh install.sh --version 0.0.23
+  sh install.sh --version 0.0.28
   ```
 - Rust, `clang`, `libclang-dev`, `cmake`, `pkg-config` and `liburing-dev` for `state/`, `studio/` and `blood-edge/`
 - LLVM and Solana's platform tools v1.57 to build the programs ([docs/amm.md](docs/amm.md#build-it-yourself))
@@ -224,7 +225,7 @@ docker run --rm -p 8090:8090 -v blood-state-data:/data bloodclient state
 ## Before you put money in
 
 - Nobody from outside has audited `amm/`, `propamm/` or `blood-solana/`. The swap program can still be changed by its deploy key.
-- Blood 0.0.23 is young, and so is this project.
+- Blood 0.0.28 is young, and so is this project.
 - The Instant Wallet of the site lives in your browser and nowhere else. Export its key before you put money in: whoever clears the browser's data without a copy loses it.
 - Blocks from before our database began are not here, and neither are compressed NFTs.
 

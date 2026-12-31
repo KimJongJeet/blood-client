@@ -73,7 +73,7 @@ export function Refusals() {
           between="This is still open"
           open={[
             ["An audit", "No outside firm has gone through the code."],
-            ["The compiler", "Blood is at 0.0.23, and our own script finishes its output for Solana."],
+            ["The compiler", "Blood is at 0.0.28, and our own script finishes its output for Solana."],
             ["The upgrade key", "Whoever holds it can put other code in the program's place."],
             ["Frozen tokens", "The maker of some tokens can freeze any account, a vault as well. USDC is one of them."],
           ]}

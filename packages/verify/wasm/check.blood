@@ -1,0 +1,59 @@
+/// The checks of a served proof that need arithmetic, for a visitor's browser: the seal of a leader (Ed25519, the node's own check in
+/// `node/ed25519.blood`) and the way from a shred up to the block's id (SHA-256, each step cut to 20 bytes). Same answers as `../index.ts`.
+namespace plasma.proof
+
+priv const STEP: u64 = 20
+priv const SEAL: u64 = 64
+
+/// Checks one shred of a block. `shred` is the raw one, from its seal to the end of what its leaf covers.
+/// 1: it is in the block of that id, and the leader has sealed it. 0: something has a wrong length. -1: it is not in the set of that
+/// root. -2: the seal is not the leader's. -3: the set is not in the block of that id.
+@export("proof_block")
+pub fn block(leader: [u8], shred: [u8], place: u32, shred_steps: [u8], root: [u8], seal: [u8], set: u32, set_steps: [u8], id: [u8]) -> i32 {
+    if leader.len != 32 || root.len != 32 || id.len != 32 || shred.len <= SEAL { return 0 }
+    if shred_steps.len % STEP != 0 || set_steps.len % STEP != 0 { return 0 }
+    let h = std.crypto.Sha256.new()
+    h.update(b"\x00SOLANA_MERKLE_SHREDS_LEAF")
+    h.update(shred[SEAL..shred.len])
+    if !leads(h.finish(), place, shred_steps, root) { return -1 }
+    if sealed(leader, root, seal) != 1 { return -2 }
+    if !leads(first32(root), set, set_steps, id) { return -3 }
+    1
+}
+
+/// 1: the way of `steps` (20 bytes each) goes from `leaf`, the `index`th one, to `root`. 0: it does not.
+@export("proof_branch")
+pub fn branch(leaf: [u8], index: u32, steps: [u8], root: [u8]) -> i32 {
+    if leaf.len != 32 || root.len != 32 || steps.len % STEP != 0 { return 0 }
+    if leads(first32(leaf), index, steps, root) { 1 } else { 0 }
+}
+
+/// 1: the signature over the message is the key's own. 0: it is not.
+@export("proof_seal")
+pub fn sealed(key: [u8], message: [u8], signature: [u8]) -> i32 {
+    if key.len != 32 { return 0 }
+    match plasma.ed25519.check(first32(key), message, signature) { .Valid => 1, .Invalid => 0 }
+}
+
+priv fn leads(leaf: [u8; 32], index: u32, steps: [u8], root: [u8]) -> bool requires root.len == 32 && steps.len % STEP == 0 {
+    let at = leaf
+    let place = index
+    let from: u64 = 0
+    while from < steps.len {
+        let other = steps[from..from + STEP]
+        let h = std.crypto.Sha256.new()
+        h.update(b"\x01SOLANA_MERKLE_SHREDS_NODE")
+        if place & 1 == 0 { h.update(at[0..STEP]); h.update(other) } else { h.update(other); h.update(at[0..STEP]) }
+        at = h.finish()
+        place = place >> 1
+        from = from + STEP
+    }
+    // An index that is not used up would make two names for the same leaf.
+    place == 0 && at[0..32] == root
+}
+
+priv fn first32(from: [u8]) -> [u8; 32] requires from.len == 32 {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = from[i] }
+    out
+}

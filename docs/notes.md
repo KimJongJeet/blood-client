@@ -123,7 +123,7 @@ On the PC we compared the number of signatures as well, and it was the same in a
 
 ## Writing Blood
 
-This is about Blood 0.0.23. Blood is pre-alpha and promises no compatibility before 1.0, so some of it will be out of date soon.
+This is about Blood 0.0.28. Blood is pre-alpha and promises no compatibility before 1.0, so some of it will be out of date soon.
 
 Start with `blood guide`. It prints short cards about the language from the binary itself, without a network. `blood guide traps` lists what it commonly refuses, and what to write instead.
 

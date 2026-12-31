@@ -28,7 +28,7 @@ Some things are known already. The node checks neither the validators' certifica
 Do not put in what you cannot lose.
 
 - Nobody outside has audited it. The [tests](docs/amm.md#build-it-yourself) look for the mistakes somebody thought of, and only for those.
-- Blood is pre-alpha. The program is compiled with version 0.0.23, and [a script](amm/build.mjs) rewrites what the compiler prints before Solana's tools finish it. A mistake there would not show in the source.
+- Blood is pre-alpha. The program is compiled with version 0.0.28, and [a script](amm/build.mjs) rewrites what the compiler prints before Solana's tools finish it. A mistake there would not show in the source.
 - The program can still be changed. Whoever holds its deploy key can put other code in its place, and that code could empty every pool.
 - The same key can close the program. Its address can then never be used again, and what is in the pools stays there for good.
 - A vault can be frozen. Mints with a freeze authority are allowed, because USDC has one. While a vault is frozen, nobody can swap in that pool or withdraw from it.

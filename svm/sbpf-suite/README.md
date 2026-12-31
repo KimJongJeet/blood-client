@@ -8,7 +8,7 @@
 bash svm/sbpf-suite/run.sh
 ```
 
-It needs Linux on x86-64 with git, Rust, gcc, python3, rsync and Blood 0.0.23, and starts from a fresh clone of the crate at commit `d7b943f6`. What it printed on 30 December 2026, after 2 min 33 s on two cores of a Ryzen 9 7950X:
+It needs Linux on x86-64 with git, Rust, gcc, python3, rsync and Blood 0.0.28, and starts from a fresh clone of the crate at commit `d7b943f6`. What it printed on 31 December 2026, after 2 min 22 s on eight of the 32 processors of a Ryzen 9 7950X:
 
 ```
                         passed  failed  ignored  exit   programs  refused     runs    began    ended
@@ -45,7 +45,7 @@ The script ends with an error if one of the rows is not what it has to be.
 bash svm/sbpf-suite/speed.sh
 ```
 
-The crate has a benchmark of its own, `benches/vm_execution.rs`, with 32 cases. There our JIT stands against the crate's own in two versions, and the cases are the same in both:
+The crate has a benchmark of its own, `benches/vm_execution.rs`, with 32 cases. There our JIT, built with version 0.0.23 of Blood, stands against the crate's own in two versions, and the cases are the same in both:
 
 - **0.29.0** is commit `d7b943f6`, the one that the suite above runs on. Its `Cargo.toml` still says 0.28.0, but its sources are those that were published as 0.29.0.
 - **0.32.0** is commit `d4c63c04`, the newest release on 31 December 2026. Its JIT has a faster way to memory.

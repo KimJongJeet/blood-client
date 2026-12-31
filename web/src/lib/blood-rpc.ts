@@ -43,7 +43,7 @@ export const MAX_BUNDLE_STATUS_IDS = 5;
 const MOST_RUNS = MAX_BUNDLE_STATUS_IDS * MAX_BUNDLE_TXS;
 
 /** The same as in state/src/rpc.rs. */
-export const BLOOD_SOLANA_CORE_VERSION = "2.2.0+blood-client-0.0.23";
+export const BLOOD_SOLANA_CORE_VERSION = "2.2.0+blood-client-0.0.28";
 export const BLOOD_DIRECT_RPC_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_RPC_URL?.trim()) ||
   "https://rpc.bloodclient.app";

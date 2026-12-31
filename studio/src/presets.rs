@@ -738,7 +738,7 @@ pub fn main() { if std.perf.now_ns() == 0 { let _ = entrypoint(0) } }
         title: "888-Byte Minimal Solana Program",
         category: "Bare-Metal sBPF v3",
         summary: "Sub-kilobyte 632-byte sBPF v3 ELF executing in 12 CU with 0 globals, 0 TLS, and 8 B .rodata.",
-        safe_source: r#"/// Minimal Bare-Metal Solana sBPF v3 Program in Blood 0.0.23.
+        safe_source: r#"/// Minimal Bare-Metal Solana sBPF v3 Program in Blood 0.0.28.
 /// Compiles with 0 globals, 0 TLS, 0 .rodata bloat, and sub-kilobyte ELF footprint.
 namespace studio
 

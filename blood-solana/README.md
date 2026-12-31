@@ -1,6 +1,6 @@
 # blood-solana
 
-A library for writing Solana programs in [Blood](https://blood-lang.org) 0.0.23. Its types make the compiler refuse a program that forgets certain checks. What comes out is an ordinary sBPF v3 program.
+A library for writing Solana programs in [Blood](https://blood-lang.org) 0.0.28. Its types make the compiler refuse a program that forgets certain checks. What comes out is an ordinary sBPF v3 program.
 
 It is an experiment: no program on the chain is written with it, and nobody from outside has audited it.
 
@@ -53,7 +53,7 @@ Not there at all: PDAs with more than one seed, calls other than `TransferChecke
 
 ## Try it
 
-It needs Blood 0.0.23 and Solana's LLVM, on Linux or in WSL.
+It needs Blood 0.0.28 and Solana's LLVM, on Linux or in WSL.
 
 ```bash
 node blood-solana/verify-exploits.mjs

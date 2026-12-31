@@ -36,7 +36,7 @@ export function BloodToSbpf() {
           caption="The first bar is mostly Blood's standard library. The program reaches next to nothing of it."
         />
         <P>
-          The way was found by <A href="https://github.com/arihantbansal/blood-token">blood-token</A>, a token program in Blood. We wrote the script anew for Blood 0.0.23 and for version 3 of sBPF, the only one Solana still takes for new programs. Whatever it does not expect stops the build.
+          The way was found by <A href="https://github.com/arihantbansal/blood-token">blood-token</A>, a token program in Blood. We wrote the script anew for Blood 0.0.28 and for version 3 of sBPF, the only one Solana still takes for new programs. Whatever it does not expect stops the build.
         </P>
       </Part>
 

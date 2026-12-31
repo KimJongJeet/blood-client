@@ -6,9 +6,9 @@
 # Next.js web frontend and docs consistency checker (`web/`), public-repo hygiene,
 # and Docker / CLI smoke checks.
 #
-# Note on Blood 0.0.23 packages (`node/`, `svm/`, `amm/`):
-# Blood 0.0.23 is pre-alpha and is not distributed via Ubuntu apt repositories.
-# Those suites are verified with the Blood 0.0.23 toolchain via:
+# Note on Blood 0.0.28 packages (`node/`, `svm/`, `amm/`):
+# Blood 0.0.28 is pre-alpha and is not distributed via Ubuntu apt repositories.
+# Those suites are verified with the Blood 0.0.28 toolchain via:
 #   bash node/blood.sh test
 #   bash svm/blood.sh test
 #   bash amm/amm.sh test

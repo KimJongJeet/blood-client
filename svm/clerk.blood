@@ -242,7 +242,8 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
     let local_ok = clerk_is_local_url(url)
     // The newest snapshot that the server has told of, and the one on which that is built.
     let layers = (0u64, 0u64)
-    provide { http.ClientFetch(clerk_reach(url)) } {
+    // Plain HTTP to our own state server and nothing else: `tls.Disabled` refuses every other door.
+    provide { tls.Disabled, http.ClientFetch(clerk_reach(url)) } {
         while true {
             match (try asks.recv()) {
                 .Ok(ask) => {

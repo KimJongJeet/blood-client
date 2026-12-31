@@ -10,7 +10,7 @@ Solana's two validator clients, Agave and Firedancer, keep what they have to do 
 node svm/conformance/official.mjs
 ```
 
-It needs Linux, git, Node and Blood 0.0.23. On 31 December 2026 this came out, after 38 s with six processes on a Ryzen 9 7950X, download and build included:
+It needs Linux, git, Node and Blood 0.0.28. On 31 December 2026 this came out, after 38 s with six processes on a Ryzen 9 7950X, download and build included:
 
 | Folder | Agree | Of |
 | --- | ---: | ---: |

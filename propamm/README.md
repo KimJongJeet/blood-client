@@ -1,6 +1,6 @@
 # Prop-AMM
 
-A market maker program for Solana, written in [Blood](https://blood-lang.org) 0.0.23. One maker writes the price, everybody swaps at it. A maker rewrites his price all the time, so that has to be cheap: here it takes 76 compute units.
+A market maker program for Solana, written in [Blood](https://blood-lang.org) 0.0.28. One maker writes the price, everybody swaps at it. A maker rewrites his price all the time, so that has to be cheap: here it takes 76 compute units.
 
 **This is a demonstration.** It is not on the chain and nobody from outside has audited it. It should not hold real money:
 
@@ -68,7 +68,7 @@ Every rounding is in favour of the pool. A test tries 20,000 random swaps there 
 
 ## Try it
 
-It needs Blood 0.0.23, Node.js and Solana's LLVM, on Linux or in WSL.
+It needs Blood 0.0.28, Node.js and Solana's LLVM, on Linux or in WSL.
 
 ```bash
 bash propamm/propamm.sh test     # the tests, the build and the bench

@@ -202,7 +202,7 @@ Blood cannot build for Solana. `blood build --emit ir` prints the LLVM code it m
 5. The three system calls, `sol_invoke_signed_c`, `sol_try_find_program_address` and `abort`, are written into the code as numbers: the Murmur3 hash of their names.
 6. `ld.lld` lays out two segments after [`program.ld`](../amm/program.ld): read-only data at 0 and code at `0x1_0000_0000`.
 
-The build stops at whatever the script does not expect: another Blood than 0.0.23, a global that is written to, code for Arm only, a name Solana does not have, or a function besides the entrypoint that uses thread state or an arena.
+The build stops at whatever the script does not expect: another Blood than 0.0.28, a global that is written to, code for Arm only, a name Solana does not have, or a function besides the entrypoint that uses thread state or an arena.
 
 | | Bytes |
 |---|---|
@@ -237,7 +237,7 @@ You need Linux, or Windows with Ubuntu in WSL. On Windows all of this belongs in
 
 | | For | Where the script looks for it |
 |---|---|---|
-| Blood 0.0.23 ([how to install it](../README.md#run-it)), `rsync` | Everything | `~/.blood/bin`, then your PATH |
+| Blood 0.0.28 ([how to install it](../README.md#run-it)), `rsync` | Everything | `~/.blood/bin`, then your PATH |
 | Node.js 24 or newer | Everything | Your PATH |
 | LLVM, for `llvm-link` and `opt` | `build` | `/usr/bin`, or the folder in `LLVM_BIN` |
 | Solana's platform tools v1.57 | `build`, `figures` | `~/.cache/solana/v1.57/platform-tools/llvm/bin`, or the folder in `SOLANA_LLVM_BIN` |
@@ -275,13 +275,14 @@ The formulas exist twice, in [`curve.blood`](../amm/curve.blood) and in [`curve.
 | Deployed bytecode | **AMM v1** (`16,496` bytes, built from commit `308533212e6e99e97e2d8a2c579562a3e53063c9`) |
 | sha256 (v1) | `2d8fd39d6eb755774ca98180323db0e28d1b66daf12a482078be8734f8de8bb9` |
 
-Current `main` holds **AMM v2** (`17,464` bytes, Knuth Algorithm D `div64` in `amm/wide.blood`, `-41.8%` own CU on swap), which is LiteSVM-verified and pending mainnet program upgrade. Compiling current `main` will not match the deployed v1 mainnet sha256 until the on-chain program is upgraded.
+Current `main` holds **AMM v2** (`17,408` bytes, Knuth Algorithm D `div64` in `amm/wide.blood`, `-41.8%` own CU on swap), which is LiteSVM-verified and pending mainnet program upgrade. Compiling current `main` will not match the deployed v1 mainnet sha256 until the on-chain program is upgraded.
 
-To verify the deployed mainnet v1 binary byte-for-byte (built with Blood 0.0.23, LLVM 21.1.8, and platform tools v1.57):
+To verify the deployed mainnet v1 binary byte-for-byte (built with version 0.0.23 of Blood, LLVM 21.1.8, and platform tools v1.57):
 
 ```sh
+blood toolchain install 0.0.23   # version 0.0.23 of Blood goes beside the one you have
 git checkout 3085332
-RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
+BLOOD_TOOLCHAIN=0.0.23 RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
 ```
 
 It ends with `Mainnet holds exactly this program.` if every byte is the same.

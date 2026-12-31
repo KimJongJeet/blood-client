@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Standalone Blood 0.0.23 -> LLVM IR -> Solana LLVM v1.57 -> sBPF v3 ELF compiler for `blood-solana`.
+// Standalone Blood 0.0.28 -> LLVM IR -> Solana LLVM v1.57 -> sBPF v3 ELF compiler for `blood-solana`.
 //
 // Works directly inside Linux/WSL, or transparently delegates into WSL when invoked from Windows.
 // Reuses the proven zero-bloat LLVM IR retargeting pipeline from `amm/build.mjs`.
@@ -14,7 +14,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const BLOOD_VERSION = "0.0.23";
+// The version that the SDK pins in its own manifest. A program that is built with the SDK (--dir) has to pin the same one.
+const BLOOD_VERSION = /^\s*toolchain: "([\d.]+)"/m.exec(readFileSync(join(HERE, "package.blood"), "utf8"))?.[1];
 const SYSCALLS = [
   "abort",
   "sol_invoke_signed_c",
@@ -197,16 +198,17 @@ const SOLANA = process.env.SOLANA_LLVM_BIN ?? join(homedir(), ".cache/solana/v1.
 const LLVM = process.env.LLVM_BIN ?? "/usr/bin";
 const BLOOD_BIN = process.env.BLOOD_BIN ?? (existsSync(join(homedir(), ".blood/bin/blood")) ? join(homedir(), ".blood/bin/blood") : "blood");
 
-const bloodVer = run(BLOOD_BIN, ["--version"]).trim();
-if (!bloodVer.split(/\s+/).includes(BLOOD_VERSION)) {
-  stop(`Blood ${BLOOD_VERSION} is required; found: ${bloodVer}`);
-}
-
 const cacheRoot = process.env.BLOOD_SOLANA_WORK ?? join(homedir(), ".cache/blood-solana-build");
 const workSrc = join(cacheRoot, "src");
 const outDir = opts.out || join(cacheRoot, "out");
 stageLinuxPackage(opts.dir, workSrc);
 mkdirSync(outDir, { recursive: true });
+
+// Asked in the package's folder: there `blood` is the version that the manifest pins.
+const bloodVer = run(BLOOD_BIN, ["--version"], workSrc).trim();
+if (!bloodVer.split(/\s+/).includes(BLOOD_VERSION)) {
+  stop(`Blood ${BLOOD_VERSION} is required (toolchain: in package.blood); found: ${bloodVer}`);
+}
 
 const at = (name) => join(outDir, name);
 rmSync(at("ir"), { recursive: true, force: true });

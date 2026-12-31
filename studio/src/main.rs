@@ -206,7 +206,7 @@ async fn handle_run(
                         code: "compile_failed".into(),
                         message: compiled
                             .error
-                            .unwrap_or_else(|| "Source failed Blood 0.0.23 compilation.".into()),
+                            .unwrap_or_else(|| "Source failed Blood 0.0.28 compilation.".into()),
                     },
                 )
             }

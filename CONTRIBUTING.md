@@ -2,7 +2,7 @@
 
 ## Set up
 
-You need Linux, or Windows with Ubuntu in WSL, Node.js 24 or newer, `rsync`, and Blood 0.0.23. The [README](README.md#run-it) has the commands. Then `npm run play` builds the node, starts it and opens the site on http://localhost:4710.
+You need Linux, or Windows with Ubuntu in WSL, Node.js 24 or newer, `rsync`, and Blood 0.0.28. The [README](README.md#run-it) has the commands. Then `npm run play` builds the node, starts it and opens the site on http://localhost:4710.
 
 If your distribution in WSL is not called Ubuntu, put its name into `WSL_DISTRO`. Builds go to `~/.cache/blood-client`. Set `BLOOD_CLIENT_WORK` to another folder if a build should not disturb a node that is running.
 

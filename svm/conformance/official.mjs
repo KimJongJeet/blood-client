@@ -13,7 +13,7 @@
  * every vector that does not is named. One that cannot be read, or that stops the virtual machine, does not agree either.
  * The command ends with 0 only if all of them agree.
  *
- * Needs Linux, git, Node and Blood 0.0.23. It runs $JOBS processes at a time, by default one for every two processors and
+ * Needs Linux, git, Node and Blood 0.0.28. It runs $JOBS processes at a time, by default one for every two processors and
  * at most 8.
  */
 

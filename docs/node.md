@@ -430,7 +430,7 @@ A row on a tape:
 | [`package.blood`](../node/package.blood) | Name, version and entry of the package |
 | [`blood.sh`](../node/blood.sh) | Runs `test`, `check`, `lint` and `build` on a copy of the package |
 
-The 269 tests run with `npm test`:
+The 277 tests run with `npm test`:
 
 | File | What it tests |
 |---|---|

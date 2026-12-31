@@ -7,7 +7,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const NAME = "propamm";
-const BLOOD = "0.0.23";
+// The version that package.blood pins, and that `blood` takes for this folder.
+const BLOOD = /^\s*toolchain: "([\d.]+)"/m.exec(readFileSync("package.blood", "utf8"))?.[1];
 const SYSCALLS = [
   "abort",
   "sol_invoke_signed_c",

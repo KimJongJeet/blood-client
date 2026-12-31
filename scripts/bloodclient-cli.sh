@@ -80,11 +80,11 @@ find_bin() {
 
 print_blood_build_hint() {
   cat >&2 <<'EOF'
-Blood 0.0.23 native binary not found.
+Blood 0.0.28 native binary not found.
 
-Install Blood 0.0.23 on Linux (or WSL Ubuntu) and compile from source:
+Install Blood 0.0.28 on Linux (or WSL Ubuntu) and compile from source:
   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-  sh install.sh --version 0.0.23
+  sh install.sh --version 0.0.28
   bash node/blood.sh build --release
   bash svm/blood.sh build
 

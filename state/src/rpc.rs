@@ -89,7 +89,7 @@ use self::exact::{parse_min_context_slot, ExactAccounts, NotExact, ReadAt};
 const RPC_API_VERSION: &str = "2.2.0";
 /// The version of the RPC that is spoken here, and behind the plus who speaks it. Clients written in Rust read it
 /// as semantic versioning and stop at anything else.
-pub(crate) const BLOOD_SOLANA_CORE_VERSION: &str = "2.2.0+blood-client-0.0.23";
+pub(crate) const BLOOD_SOLANA_CORE_VERSION: &str = "2.2.0+blood-client-0.0.28";
 const RPC_PUBLIC_ENDPOINT: &str = "https://rpc.bloodclient.app";
 const WS_PUBLIC_ENDPOINT: &str = "wss://rpc.bloodclient.app";
 
