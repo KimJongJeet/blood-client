@@ -353,6 +353,20 @@ ddddddddddd
 99999999999
 98989899898
 .8....8..8.`;
+/** Three levers, for the filters. */
+export const LEVERS = `
+...88......
+ddd88dddddd
+...77......
+...........
+.......88..
+ddddddd88dd
+.......77..
+...........
+..88.......
+dd88ddddddd
+..77.......`;
+
 export const CROSS = `
 dd.......dd
 ddd.....ddd

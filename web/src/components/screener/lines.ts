@@ -2,7 +2,7 @@ import { plain, short } from "@/lib/format";
 import { type Launch, PADS } from "@/lib/launch";
 import type { Frame, Market } from "@/lib/market";
 import { traded } from "@/lib/market-read";
-import { type Bounds, orderOf, type Sort, type Tab, type View } from "./view";
+import { type Bounds, orderOf, type Range, RANGES, type Sort, type Tab, type View } from "./view";
 
 /** A coin as its row shows it, in plain values that are rounded like the row writes them. Null is not known. */
 export type Line = {
@@ -50,6 +50,9 @@ export type Line = {
   launchpad: string | null;
   curve: number | null;
   bonded: number | null;
+  /** How many coins its creator has made, and how many of them got to the end of their curve. */
+  coins: number | null;
+  bonds: number | null;
 };
 
 /** What new coins are paired with besides SOL and each other. */
@@ -97,6 +100,8 @@ function figures(market: Market | undefined, frame: Frame) {
     launchpad: market?.launchpad ?? null,
     curve: round(market?.curve),
     bonded: market?.bonded ?? null,
+    coins: market?.makerCoins ?? null,
+    bonds: market?.makerBonded ?? null,
   };
 }
 
@@ -167,22 +172,37 @@ const BELONGS: Record<Tab, (line: Line, frame: Frame) => boolean> = {
 
 const inside = (n: number | null, [least, most]: Bounds) => n !== null && (least === null || n >= least) && (most === null || n <= most);
 
+/** What a range asks of a coin. Whatever is not known fits into none. */
+function figureOf(line: Line, range: Range, frame: Frame, now: number): number | null {
+  if (range === "age") return line.made === null ? null : (now - line.made) / 60_000;
+  if (range === "change") return line[frame];
+  if (range === "txs") return valueOf(line, range);
+  if (range === "curve") return line.bonded === null ? line.curve : 100;
+  // Where the holders are known and none of them is the creator, the creator holds nothing.
+  if (range === "dev") return line.dev ?? (line.top === null ? null : 0);
+  return line[range];
+}
+
+const words = (text: string) => text.toLowerCase().split(",").map((one) => one.trim()).filter(Boolean);
+const isCalled = ({ name, symbol }: Line, some: string[]) => some.some((one) => `${name}\n${symbol}`.toLowerCase().includes(one));
+
 const ticker = ({ symbol }: Line) => symbol.replace(/^\$/, "").toLowerCase();
 
 /** The lines a view shows, in its order. `now` is the node's time. */
 export function pick(lines: Line[], view: View, now: number): Line[] {
-  const { cap, liquidity, volume, txs, holders, age } = view.bounds;
+  const [has, lacks] = [words(view.has), words(view.lacks)];
   let left = lines.filter((line) => BELONGS[view.tab](line, view.frame));
   if (view.pads.length) left = left.filter((line) => view.pads.some((pad) => pad === line.launchpad));
-  if (cap) left = left.filter((line) => inside(line.cap, cap));
-  if (liquidity) left = left.filter((line) => inside(line.liquidity, liquidity));
-  if (volume) left = left.filter((line) => inside(line.volume, volume));
-  if (txs) left = left.filter((line) => inside(valueOf(line, "txs"), txs));
-  if (holders) left = left.filter((line) => inside(line.holders, holders));
-  if (age) left = left.filter((line) => inside(line.made === null ? null : (now - line.made) / 60_000, age));
+  if (view.pairs.length) left = left.filter(({ against }) => view.pairs.includes(against === null ? "SOL" : against === "USDC" ? "USDC" : "Other"));
+  if (has.length) left = left.filter((line) => isCalled(line, has));
+  if (lacks.length) left = left.filter((line) => !isCalled(line, lacks));
+  for (const range of RANGES) {
+    const bounds = view.bounds[range];
+    if (bounds) left = left.filter((line) => inside(figureOf(line, range, view.frame, now), bounds));
+  }
   if (view.links) left = left.filter((line) => line.site ?? line.x ?? line.telegram);
-  // Where market feeds know the holders and name no share for the creator, the creator holds nothing.
-  if (view.clean) left = left.filter((line) => (line.dev === null ? line.top !== null : line.dev < 5));
+  for (const link of ["site", "x", "telegram"] as const) if (view[link]) left = left.filter((line) => line[link]);
+  if (view.calm) left = left.filter((line) => !line.mayhem);
   if (view.unique) {
     const largest = new Map<string, Line>();
     for (const line of lines) {

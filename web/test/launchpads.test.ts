@@ -165,16 +165,18 @@ test("a row says what its coin comes from and trades against before the engine's
 test("a coin that nobody saw being made does not count as new, and stands in the other tabs", async () => {
   const { load } = site({});
   const { ourLine, pick } = await load<typeof import("../src/components/screener/lines.ts")>("components/screener/lines.ts");
+  const { NONE } = await load<typeof import("../src/components/screener/view.ts")>("components/screener/view.ts");
   const lines = [ofPump(9), ofOthers(8, 1, 0)].map((coin) => ourLine(coin, undefined, "1h", new Map()));
-  const shown = (tab: View["tab"]) => pick(lines, { tab, frame: "1h", sort: null, up: false, pads: [], bounds: {}, links: false, clean: false, unique: false }, 0).map(({ mint }) => mint);
+  const shown = (tab: View["tab"]) => pick(lines, { ...NONE, tab, frame: "1h", sort: null, up: false }, 0).map(({ mint }) => mint);
   assert.deepEqual([shown("new"), shown("active").length], [[mint(9)], 2]);
 });
 
 test("the table shows the coins of the launchpads that somebody picks, and of all if he picks none", async () => {
   const { load } = site({});
   const { ourLine, pick } = await load<typeof import("../src/components/screener/lines.ts")>("components/screener/lines.ts");
+  const { NONE } = await load<typeof import("../src/components/screener/view.ts")>("components/screener/view.ts");
   const lines = [ofPump(9), ofOthers(8, 1), ofOthers(7, 2)].map((coin) => ourLine(coin, undefined, "1h", new Map()));
-  const shown = (...pads: View["pads"]) => pick(lines, { tab: "new", frame: "1h", sort: null, up: false, pads, bounds: {}, links: false, clean: false, unique: false }, 0).map(({ launchpad }) => launchpad);
+  const shown = (...pads: View["pads"]) => pick(lines, { ...NONE, tab: "new", frame: "1h", sort: null, up: false, pads }, 0).map(({ launchpad }) => launchpad);
   assert.deepEqual([shown().length, shown("Meteora DBC"), shown("pump.fun", "Raydium LaunchLab").sort()], [3, ["Meteora DBC"], ["Raydium LaunchLab", "pump.fun"]]);
 });
 

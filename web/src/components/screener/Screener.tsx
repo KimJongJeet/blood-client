@@ -12,14 +12,14 @@ import { Button } from "../Button";
 import { Pixels } from "../Pixels";
 import { now, setClock, useMedia } from "./clock";
 import { ALL_SPAN, type Column, GRID, marketColumns, OUR_SPAN, OURS, THEIR_AGE, THEIR_GRID, THEIR_SPAN, WIDTHS } from "./columns";
-import { Chips, Filters, NONE } from "./Filters";
+import { Chips, Filters } from "./Filters";
 import { anyLine, type Line, ourLine, pick, starLine, steady } from "./lines";
 import { QuickBuyControl, QuickBuyToast } from "./QuickBuy";
 import { HIGH, HIGH_SMALL, Row, SmallRow, TINT } from "./Row";
 import { nextSort } from "./sort-cycle";
 import { Strip } from "./Strip";
 import { Ticker, TICKER } from "./Ticker";
-import { isFiltered, isOurs, orderOf, type Sort, type Tab, TABS, useView, type View } from "./view";
+import { isFiltered, isOurs, NONE, orderOf, type Sort, type Tab, TABS, useView, type View } from "./view";
 
 /** Rows on the page at first, and how many more a click brings. */
 const ROOM = 50;
