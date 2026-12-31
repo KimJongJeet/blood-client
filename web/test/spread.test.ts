@@ -136,6 +136,8 @@ test("the risk names it once: who spread it, stakes of one size, and a curve tha
 
   const alike = of(report({ clusters: [cluster(35.3)], clusteredPct: 35.3, alike: { groups: 1, wallets: 24, held: 35.3 } }));
   assert.deepEqual(alike.risks, [{ name: "24 wallets of one size hold 35%", says: "Each of them holds about 1.5% of it. So many stakes of one size are rarely chance.", bad: true }]);
+  const sizes = of(report({ clusters: [cluster(29.6), cluster(19.8)], clusteredPct: 49.4, alike: { groups: 2, wallets: 40, held: 49.4 } }));
+  assert.deepEqual(sizes.risks, [{ name: "40 wallets of 2 sizes hold 49%", says: "Those of one size hold almost the same. So many stakes of one size are rarely chance.", bad: true }]);
 
   const DAY = 86_400;
   const full = (after: number, ago: number) => of(null, { full: { after, ago } });

@@ -181,7 +181,10 @@ function weigh({ forensics, market, defaultFrozen, closeAuthority, ...facts }: F
     take(both(held(spread.held, LIMITS.left, 65), 45 * slope(spread.took - spread.held, 3, 30)), `${who} spread it over ${spread.wallets} wallets`,
       `${share(spread.took)} of it was sold in parts, and each time a wallet that never had it bought as much in the same second. Together they hold ${share(spread.held)} now.`);
   }
-  if (alike) take(45 * slope(alike.held, 10, 40), `${alike.wallets} wallets of one size hold ${about(alike.held)}`, `Each of them holds about ${share(alike.held / alike.wallets)} of it. So many stakes of one size are rarely chance.`);
+  if (alike) {
+    const [sizes, each] = alike.groups > 1 ? [`${alike.groups} sizes`, "Those of one size hold almost the same."] : ["one size", `Each of them holds about ${share(alike.held / alike.wallets)} of it.`];
+    take(45 * slope(alike.held, 10, 40), `${alike.wallets} wallets of ${sizes} hold ${about(alike.held)}`, `${each} So many stakes of one size are rarely chance.`);
+  }
   if (full && full.after <= BOUGHT_OUT) take(BAD * (1 - slope(full.ago, DAY, 7 * DAY)), "Bought out at launch", `Its curve was full ${full.after ? `${full.after} ${full.after === 1 ? "second" : "seconds"} after` : "in the same second as"} its first trade.`);
 
   // Who can sell a lot at once.
