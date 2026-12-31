@@ -879,6 +879,9 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
             if voted { l.bank.store.blur(l.bank.store.place(one)) }
         } else if from < paid && grade == GRADE_EXACT && still && !voted {
             l.bank.store.doubt_paid(one)
+        } else if voted && !votes && grade == GRADE_EXACT && still && from >= paid {
+            // It has paid for votes since, or got the fees of a block, and nobody could book that. All the rest is as the server says.
+            l.bank.store.blur(l.bank.store.place(one))
         } else {
             l.bank.store.spoil(one)
             l.told_root("${one.text()} of ${(l.bank.store.owner(one) ?? SYSTEM).text()}, as it was in $from: grade $grade, still $still, voted $voted, until ${errand.until}")
@@ -1405,7 +1408,12 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         let only = t.only_ballots(raw)
         for i in 0..keys.len() {
             if !writes[i] || keys[i].reserved() { continue }
-            if i == 0 { l.bank.store.pay(keys[0], fee, l.fill.payee(l.market.slot) is .Some); continue }
+            if i == 0 {
+                // Nobody can book it if nobody knows yet what he had. What the server says of a slot before this one leaves it out.
+                if l.bank.store.place(keys[0]) == NO_PLACE { l.fill.voters.insert(keys[0], l.market.slot) }
+                l.bank.store.pay(keys[0], fee, l.fill.payee(l.market.slot) is .Some)
+                continue
+            }
             l.fill.voters.insert(keys[i], l.market.slot)
             if !only { l.fill.movers.insert(keys[i], l.market.slot) }
             l.bank.store.fade(keys[i], only)

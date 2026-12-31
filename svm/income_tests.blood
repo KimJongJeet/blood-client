@@ -264,6 +264,36 @@ test "whom nobody could tell us about in time is not taken for certain with what
     assert agrees(f, l, who(9))
 }
 
+test "whoever has paid for votes, or got fees, that nobody could book is uncertain in his lamports, and nobody whom he pays is in doubt" {
+    for votes in [true, false] {
+        let (f, l) = earning(all_for(who(9), true, if votes { 0 } else { 3 }))?
+        // The server does not know him at first. He votes or makes the block, and its next snapshot is one of before the last time.
+        f.mute.push(who(9))
+        for mark in 1u8..3 {
+            if votes { f.votes(who(9), who(71), mark) } else { f.sends(who(1), who(3), SOL, mark, false) }
+            l.receive(f.shut())
+            f.serves(mut l, false)
+        }
+        assert l.fill.at == 102 && !l.bank.store.knows(who(9))
+        f.mute = []
+        f.at = 101
+        l.fill.newest = 101
+        let _ = l.fill.absent.remove(who(9))
+        f.payees = []
+        l.fill.payees = []
+        f.sends(who(9), who(2), SOL, 3, false)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 103 && l.bank.store.vague(who(9)) && !l.bank.store.kept[l.bank.store.place(who(9))].stale
+        assert l.bank.store.balance(who(9)) != f.has(103, who(9)) && agrees(f, l, who(2))
+        // A snapshot from behind all that says what he has.
+        f.at = 103
+        l.fill.newest = 103
+        f.serves(mut l, true)
+        assert agrees(f, l, who(9))
+    }
+}
+
 test "a start that goes over to a younger snapshot asks once more what the makers of the blocks up to there have" {
     let (f, l) = earning(all_for(who(9), true, 20))?
     for i in 0u8..3 { f.sends(who(1), who(2), SOL, 1 + i, false); l.receive(f.shut()) }
