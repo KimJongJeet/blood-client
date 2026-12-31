@@ -458,10 +458,11 @@ test "with other votes there is as much of everything in a vote account as befor
 }
 
 /// Moves as many coins from the first account to the second as the order says. If there are not enough, it fails. With 77 it leaves 77 in the second one,
-/// whatever was in there.
+/// whatever was in there. With 78 it moves none and fails like a token program that is to close the first one, unless that one is empty.
 priv fn mover() -> Vec<u64> {
     [
-        word(0x79, 8, 1, 21_024, 0), word(0x55, 8, 0, 3, 77), word(0x7b, 1, 8, 10_664, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
+        word(0x79, 8, 1, 21_024, 0), word(0x55, 8, 0, 5, 78), word(0x79, 6, 1, 160, 0), word(0xb7, 0, 0, 0, 0), word(0x15, 6, 0, 1, 0), word(0xb7, 0, 0, 0, 11), LEAVE,
+        word(0x55, 8, 0, 3, 77), word(0x7b, 1, 8, 10_664, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
         word(0x79, 6, 1, 160, 0), word(0x3d, 6, 8, 2, 0), word(0xb7, 0, 0, 0, 1), LEAVE,
         word(0x1f, 6, 8, 0, 0), word(0x7b, 1, 6, 160, 0), word(0x79, 7, 1, 10_664, 0), word(0x0f, 7, 8, 0, 0), word(0x7b, 1, 7, 10_664, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
     ]
@@ -521,6 +522,21 @@ test "of an account for coins only the sum is in doubt if nobody who signs has a
     // A second run is as sure as the first one.
     let .Some(hand) = f.over_again()? else { assert false; return }
     assert hand.at == 103 && hand.store.sure(who(44)) && !hand.store.sure(who(43)) && !hand.store.sure(who(45))
+}
+
+test "whoever closes an account for coins of which nobody knows the sum may have done it, for it may be empty" {
+    let (f, l) = after_purses()?
+    // Nobody is in doubt about this one: there are coins in it, so it fails for certain.
+    f.shifts(who(3), who(44), who(45), 78, 2)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 102 && l.fill.tried == 0 && l.fill.failed == 1 && l.bank.store.sure(who(3)) && l.bank.store.sure(who(44))
+    // More than there are fails for certain as well, but with 43 nobody can say so.
+    f.shifts(who(2), who(43), who(45), 78, 3)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && l.fill.tried == 1 && l.fill.hung == 1 && l.fill.failed == 1 && l.fill.shaky_failed == 1
+    assert !l.bank.store.sure(who(2)) && !l.bank.store.firm(who(45)) && l.bank.store.is_stale(who(43))
 }
 
 test "a sum that a transaction leaves whatever was there before is in doubt no longer, and one that it takes from another in doubt is" {
