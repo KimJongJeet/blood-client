@@ -42,7 +42,8 @@ export function ExplorerAddressView({ address }: { address: string }) {
   }, [vault, data, coin, faces]);
 
   const { title, lead } = data ? about(data) : { title: "Address", lead: gone ?? "One address on Solana." };
-  const traded = coin?.mint ?? (data?.kind === "pool" ? data.nvmeTokens?.find(coinName)?.mint : undefined);
+  // Of USDC and SOL we only know the name. Coins that our books follow have a pool there, or what their mint allows.
+  const traded = (coin?.pool || coin?.safety ? coin.mint : undefined) ?? (data?.kind === "pool" ? data.nvmeTokens?.find(coinName)?.mint : undefined);
 
   return (
     <main className="wrap pt-6 sm:pt-7">
